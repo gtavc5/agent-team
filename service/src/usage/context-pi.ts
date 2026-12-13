@@ -32,8 +32,10 @@ import {
   shortToolTag,
   sliceTimelineSteps,
   summarizeOneLine,
+  unionIntervalMs,
   type ByteBudget,
   type JsonRecord,
+  type TimeInterval,
 } from "./context-shared";
 import { piSessionHeaderId } from "./workspace-bindings";
 
@@ -953,9 +955,15 @@ function applyLifecycleTiming(
     }
   });
 
-  const resolveToolDuration: ToolDurationResolver = (stepIndex, toolCallId, fallbackDurationMs) => {
+  const resolveToolTiming = (
+    stepIndex: number,
+    toolCallId: string,
+    fallbackDurationMs: number | null,
+  ): { durationMs: number; interval: TimeInterval | null } | null => {
+    const fallback =
+      fallbackDurationMs !== null ? { durationMs: fallbackDurationMs, interval: null } : null;
     const turnId = stepGroups[stepIndex]?.turnId ?? null;
-    if (turnId === null) return fallbackDurationMs;
+    if (turnId === null) return fallback;
     const toolKey = compositeKey(turnId, toolCallId);
     const span = toolSpans.get(toolKey);
     const turn = steps[stepIndex]?.turn;
@@ -963,16 +971,18 @@ function applyLifecycleTiming(
       toolCallOccurrences.get(toolKey) !== 1 ||
       (turn != null && unmatchedTurnToolCalls.has(compositeKey(turn, toolCallId)))
     ) {
-      return fallbackDurationMs;
+      return fallback;
     }
     return span?.startCount === 1 &&
       span.endCount === 1 &&
       span.startAt !== null &&
       span.endAt !== null &&
       span.endAt >= span.startAt
-      ? span.endAt - span.startAt
-      : fallbackDurationMs;
+      ? { durationMs: span.endAt - span.startAt, interval: [span.startAt, span.endAt] }
+      : fallback;
   };
+  const resolveToolDuration: ToolDurationResolver = (stepIndex, toolCallId, fallbackDurationMs) =>
+    resolveToolTiming(stepIndex, toolCallId, fallbackDurationMs)?.durationMs ?? null;
 
   let ttftTotalMs = 0;
   let ttftCallCount = 0;
@@ -980,7 +990,8 @@ function applyLifecycleTiming(
   let decodeCallCount = 0;
   let fallbackModelTotalMs = 0;
   let fallbackModelCallCount = 0;
-  let toolTotalMs = 0;
+  const allToolIntervals: TimeInterval[] = [];
+  let fallbackToolTotalMs = 0;
   let toolRunCount = 0;
   let hasThreePartTiming = false;
   let outputTokensWithDecode = 0;
@@ -994,47 +1005,64 @@ function applyLifecycleTiming(
     const stepStart = markers?.get("stepStart") ?? null;
     const firstDelta = markers?.get("firstDelta") ?? null;
     const stepEnd = markers?.get("stepEnd") ?? null;
-    const ttftMs =
+    const nativeModelMs = nonNegativeNumber(finiteNumber(aux.message.durationMs));
+    const lifecycleTtftMs =
       stepStart !== null && firstDelta !== null && firstDelta >= stepStart
         ? firstDelta - stepStart
         : null;
-    const decodeMs =
+    const lifecycleDecodeMs =
       firstDelta !== null && stepEnd !== null && stepEnd >= firstDelta
         ? stepEnd - firstDelta
         : null;
-    const isThreePartStep = ttftMs !== null && decodeMs !== null;
-    const fallbackModelMs = isThreePartStep
-      ? null
-      : nonNegativeNumber(finiteNumber(aux.message.durationMs));
-    const resolvedToolDurations = aux.toolCalls.map((call) =>
-      resolveToolDuration(stepIndex, call.toolCallId, call.durationMs),
-    );
-    const stepToolMs = resolvedToolDurations.some((duration) => duration !== null)
-      ? resolvedToolDurations.reduce<number>((sum, duration) => sum + (duration ?? 0), 0)
-      : null;
-    const modelDurationMs = isThreePartStep ? (ttftMs ?? 0) + (decodeMs ?? 0) : fallbackModelMs;
+    // Pi emits message_start after server prefill begins streaming, while JSONL durationMs
+    // uses pi-ai's monotonic clock from stream creation. Recover real TTFT as durationMs - decodeMs.
+    let threePart: { ttftMs: number; decodeMs: number } | null = null;
+    if (lifecycleDecodeMs !== null && nativeModelMs !== null) {
+      const decodeMs = Math.min(lifecycleDecodeMs, nativeModelMs);
+      threePart = { ttftMs: nativeModelMs - decodeMs, decodeMs };
+    } else if (lifecycleTtftMs !== null && lifecycleDecodeMs !== null) {
+      threePart = { ttftMs: lifecycleTtftMs, decodeMs: lifecycleDecodeMs };
+    }
+    const fallbackModelMs = threePart ? null : nativeModelMs;
+    const stepToolIntervals: TimeInterval[] = [];
+    let stepFallbackToolMs = 0;
+    let measuredToolRuns = 0;
+    for (const call of aux.toolCalls) {
+      const resolved = resolveToolTiming(stepIndex, call.toolCallId, call.durationMs);
+      if (!resolved) continue;
+      measuredToolRuns++;
+      if (resolved.interval) {
+        stepToolIntervals.push(resolved.interval);
+        allToolIntervals.push(resolved.interval);
+      } else {
+        stepFallbackToolMs += resolved.durationMs;
+        fallbackToolTotalMs += resolved.durationMs;
+      }
+    }
+    const stepToolMs =
+      measuredToolRuns > 0 ? unionIntervalMs(stepToolIntervals) + stepFallbackToolMs : null;
+    const modelDurationMs = threePart ? threePart.ttftMs + threePart.decodeMs : fallbackModelMs;
 
-    step.ttftMs = isThreePartStep ? ttftMs : null;
-    step.decodeMs = isThreePartStep ? decodeMs : null;
+    step.ttftMs = threePart ? threePart.ttftMs : null;
+    step.decodeMs = threePart ? threePart.decodeMs : null;
     step.toolMs = stepToolMs;
     step.durationMs =
       modelDurationMs === null && stepToolMs === null
         ? null
         : (modelDurationMs ?? 0) + (stepToolMs ?? 0);
 
-    const measuredToolRuns = resolvedToolDurations.filter((duration) => duration !== null).length;
-    if (isThreePartStep) {
+    if (threePart) {
       hasThreePartTiming = true;
-      ttftTotalMs += ttftMs;
+      ttftTotalMs += threePart.ttftMs;
       ttftCallCount += 1;
-      decodeTotalMs += decodeMs;
+      decodeTotalMs += threePart.decodeMs;
       decodeCallCount += 1;
     }
     const validOutputTokens =
       step.outputTokens !== null && step.outputTokens >= 0 ? step.outputTokens : null;
-    if (isThreePartStep && validOutputTokens !== null && decodeMs > 0) {
+    if (threePart && validOutputTokens !== null && threePart.decodeMs > 0) {
       outputTokensWithDecode += validOutputTokens;
-      decodeMsWithOutput += decodeMs;
+      decodeMsWithOutput += threePart.decodeMs;
     }
     fallbackModelTotalMs += fallbackModelMs ?? 0;
     if (fallbackModelMs !== null) {
@@ -1044,7 +1072,6 @@ function applyLifecycleTiming(
         fallbackModelMsWithOutput += fallbackModelMs;
       }
     }
-    toolTotalMs += stepToolMs ?? 0;
     toolRunCount += measuredToolRuns;
   });
 
@@ -1060,6 +1087,8 @@ function applyLifecycleTiming(
     return { timing: withCompactions(emptyTiming()), resolveToolDuration };
   }
 
+  const toolTotalMs = unionIntervalMs(allToolIntervals) + fallbackToolTotalMs;
+  const hasModelTiming = hasThreePartTiming || fallbackModelCallCount > 0;
   const tpsTokens = hasThreePartTiming ? outputTokensWithDecode : outputTokensWithFallbackModel;
   const tpsDurationMs = hasThreePartTiming ? decodeMsWithOutput : fallbackModelMsWithOutput;
   const tps = tpsDurationMs > 0 ? tpsTokens / (tpsDurationMs / 1000) : null;
@@ -1067,6 +1096,7 @@ function applyLifecycleTiming(
     ...emptyTiming(),
     available: true,
     mode: hasThreePartTiming ? "3-part" : "2-part",
+    basis: hasModelTiming ? "active" : "partial",
     totalActiveMs: hasThreePartTiming
       ? ttftTotalMs + decodeTotalMs + fallbackModelTotalMs + toolTotalMs
       : fallbackModelTotalMs + toolTotalMs,

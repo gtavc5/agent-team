@@ -6,10 +6,9 @@ type Fields = Record<string, unknown>;
 const samples = new Map<string, Fields>();
 for (const fixture of [
   "steer",
-  "resume",
+  "session-lifecycle",
   "interrupt",
   "tools",
-  "commands",
   "bad-model",
   "usage-limit",
   "steer-interrupt",

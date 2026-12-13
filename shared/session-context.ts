@@ -36,9 +36,13 @@ export interface SessionContextSummary {
   hasRecordedSystem: boolean;
 }
 
+export type TimingBasis = "active" | "elapsed" | "partial";
+
 export interface SessionContextTiming {
   available: boolean;
   mode: "3-part" | "2-part" | "none";
+  /** Denominator basis: "active" (Pi/ACP), "elapsed" (Codex turn wall-clock), or "partial" (observed subset without model/turn denominator). */
+  basis?: TimingBasis;
   totalActiveMs: number;
   ttftMs: number | null;
   ttftCalls: number;

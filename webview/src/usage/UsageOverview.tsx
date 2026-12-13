@@ -660,6 +660,24 @@ function TrendChart({
 const fmtCalls = (calls: number) => (calls >= 10_000 ? compact.format(calls) : count.format(calls));
 const fmtCachePct = (cacheRead: number, prompt: number) =>
   prompt > 0 ? `${((cacheRead / prompt) * 100).toFixed(1)}%` : "—";
+function formatUnattributedBreakdown(
+  unattributed?: OverviewData["unattributed"],
+): string | undefined {
+  if (!unattributed || unattributed.calls <= 0) return undefined;
+  const callsText = (n: number) => `${count.format(n)} ${n === 1 ? "call" : "calls"}`;
+  const parts = Object.entries(unattributed.sources)
+    .filter((entry): entry is [string, { calls: number; tokens: number }] =>
+      Boolean(entry[1] && entry[1].calls > 0),
+    )
+    .sort(
+      (a, b) => b[1].tokens - a[1].tokens || b[1].calls - a[1].calls || a[0].localeCompare(b[0]),
+    )
+    .map(
+      ([source, entry]) => `${source} (${callsText(entry.calls)}, ${compact.format(entry.tokens)})`,
+    );
+  const head = `${count.format(unattributed.calls)} unattributed ${unattributed.calls === 1 ? "call" : "calls"}`;
+  return parts.length ? `${head} · ${parts.join(", ")}` : head;
+}
 function Ranking({
   entity,
   rows,
@@ -667,7 +685,8 @@ function Ranking({
   onSpot,
   onSelect,
   workspaces,
-  remainder,
+  otherSessions,
+  unattributed,
   modelColors,
   filterControl,
 }: {
@@ -677,7 +696,8 @@ function Ranking({
   onSpot: (model: string) => void;
   onSelect?: (row: OverviewData["sessionRanking"][number]) => void;
   workspaces?: readonly WorkspaceRef[];
-  remainder?: number;
+  otherSessions?: OverviewData["otherSessions"];
+  unattributed?: OverviewData["unattributed"];
   modelColors?: ReadonlyMap<string | null, number>;
   filterControl?: ReactNode;
 }) {
@@ -685,13 +705,25 @@ function Ranking({
   const visible = rows.slice(0, 6);
   const maxTokens = Math.max(0, ...visible.map((r) => r.tokens));
   const liveById = workspaces !== undefined ? new Map(workspaces.map((w) => [w.id, w])) : null;
+  const unattributedTitle = isSession ? formatUnattributedBreakdown(unattributed) : undefined;
   return (
     <div className="usage-rank-pane">
-      <div className="usage-rank-head">
+      <div className={`usage-rank-head${isSession ? " usage-rank-head-session" : ""}`}>
         <h3>Top {isSession ? "sessions" : "models"}</h3>
         {filterControl || (
-          <span>
+          <span className={isSession ? "usage-rank-hint" : undefined}>
             {isSession ? "Click to open workspace" : "Click row to spotlight at stack base"}
+          </span>
+        )}
+        {isSession && unattributed && unattributed.calls > 0 && (
+          <span
+            className="usage-rank-unattributed"
+            tabIndex={0}
+            title={unattributedTitle}
+            aria-label={unattributedTitle}
+          >
+            <span className="usage-rank-unattributed-dot" aria-hidden="true" />
+            {`${compact.format(unattributed.tokens)} unattributed`}
           </span>
         )}
       </div>
@@ -776,19 +808,19 @@ function Ranking({
               );
             })}
           </div>
+          {isSession && otherSessions && (
+            <div className="usage-rank-foot">
+              <span>
+                {otherSessions.count > 0
+                  ? `Other ${otherSessions.count} ${otherSessions.count === 1 ? "workspace" : "workspaces"}`
+                  : `All ${visible.length} ${visible.length === 1 ? "workspace" : "workspaces"} listed`}
+              </span>
+              <strong>{compact.format(otherSessions.count > 0 ? otherSessions.tokens : 0)}</strong>
+            </div>
+          )}
         </>
       ) : (
         <p>No {entity} totals returned</p>
-      )}
-      {isSession && remainder !== undefined && (
-        <div className="usage-rank-foot">
-          <span>
-            {remainder > 0
-              ? "Unattributed / unranked sessions"
-              : "All tokens attributed to listed workspaces"}
-          </span>
-          <strong>{remainder > 0 ? compact.format(remainder) : "0"}</strong>
-        </div>
       )}
     </div>
   );
@@ -826,8 +858,6 @@ export function UsageOverview({
       kind === "reported" ? "Reported" : kind === "channel-estimate" ? "Channel" : "API-equiv";
     return [{ kind, label, amount }];
   });
-  const rankedTokens = data.sessionRanking.reduce((sum, row) => sum + row.tokens, 0);
-  const remainder = Math.max(0, total - rankedTokens);
   const modelColors = new Map<string | null, number>();
   for (const row of data.ranking.slice(0, 6))
     if (!modelColors.has(row.model)) modelColors.set(row.model, modelColors.size);
@@ -930,7 +960,8 @@ export function UsageOverview({
           onSpot={toggleSpotlight}
           onSelect={onSessionSelect}
           workspaces={workspaces}
-          remainder={remainder}
+          otherSessions={data.otherSessions}
+          unattributed={data.unattributed}
         />
       </div>
     </section>

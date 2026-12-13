@@ -112,6 +112,11 @@ export function SessionOverviewCards({
       : formatDuration(durationMs),
   });
 
+  const timingBasis =
+    timing.basis ?? (timing.decodeMs === null && timing.ttftMs === null ? "partial" : "active");
+  const isElapsedTiming = timingBasis === "elapsed";
+  const isPartialTiming = timingBasis === "partial";
+
   const timingBuckets: TimingBucket[] = [];
   const compactionMs =
     timing.compactionRuns > 0 && (timing.compactionMs ?? 0) > 0 ? (timing.compactionMs ?? 0) : 0;
@@ -145,18 +150,22 @@ export function SessionOverviewCards({
     }
   } else if (timing.mode === "2-part" && timing.decodeMs !== null) {
     timingBuckets.push(
-      createTimingBucket(
-        "Model",
-        timing.decodeMs,
-        "var(--timing-model)",
-        timing.decodeCalls,
-        "calls",
-      ),
+      isElapsedTiming
+        ? createTimingBucket("Model & other", timing.decodeMs, "var(--timing-model)")
+        : createTimingBucket(
+            "Model",
+            timing.decodeMs,
+            "var(--timing-model)",
+            timing.decodeCalls,
+            "calls",
+          ),
     );
   }
-  timingBuckets.push(
-    createTimingBucket("Tool runs", timing.toolMs, "var(--timing-tool)", timing.toolRuns, "runs"),
-  );
+  if (!isPartialTiming || timing.toolRuns > 0) {
+    timingBuckets.push(
+      createTimingBucket("Tool runs", timing.toolMs, "var(--timing-tool)", timing.toolRuns, "runs"),
+    );
+  }
   if (compactionMs > 0) {
     timingBuckets.push(
       createTimingBucket(
@@ -172,17 +181,30 @@ export function SessionOverviewCards({
   const observedCallCount =
     timing.mode === "3-part" ? timing.ttftCalls || timing.decodeCalls : timing.decodeCalls;
   const totalActiveMs = timing.totalActiveMs;
-  const activeDurationLabel = formatDuration(totalActiveMs);
+  const activeDurationLabel = isPartialTiming ? "—" : formatDuration(totalActiveMs);
   const activeDurationFontSize =
     activeDurationLabel.length <= 5 ? 12 : activeDurationLabel.length <= 7 ? 10.5 : 9.5;
+  const donutCenterSubtitle = isPartialTiming ? "Partial" : isElapsedTiming ? "Elapsed" : "Active";
   const circumference = 2 * Math.PI * 38;
   let cumulativeArcOffset = 0;
-  const donutArcs = timingBuckets.map((bucket) => {
-    const arcLength = totalActiveMs > 0 ? (bucket.durationMs / totalActiveMs) * circumference : 0;
-    const arc = { bucket, arcLength, offset: cumulativeArcOffset };
-    cumulativeArcOffset += arcLength;
-    return arc;
-  });
+  const donutArcs = isPartialTiming
+    ? []
+    : timingBuckets.map((bucket) => {
+        const arcLength =
+          totalActiveMs > 0 ? (bucket.durationMs / totalActiveMs) * circumference : 0;
+        const arc = { bucket, arcLength, offset: cumulativeArcOffset };
+        cumulativeArcOffset += arcLength;
+        return arc;
+      });
+  const timingSubtitle = !timing.available
+    ? "Observed timing unavailable"
+    : isPartialTiming
+      ? timing.toolRuns > 0
+        ? `Partial · ${timing.toolRuns} tools · model n/a`
+        : `Partial · ${timing.compactionRuns} ${timing.compactionRuns === 1 ? "compaction" : "compactions"} · model n/a`
+      : isElapsedTiming
+        ? `Observed · ${summary.totalTurns > 0 ? `${summary.totalTurns} ${summary.totalTurns === 1 ? "turn" : "turns"} · ` : ""}${timing.toolRuns} tools`
+        : `Observed · ${observedCallCount} calls · ${timing.toolRuns} tools`;
 
   const timingDonut = (
     <svg width={92} height={92} viewBox="0 0 92 92" role="img" aria-label="Active time breakdown">
@@ -209,7 +231,7 @@ export function SessionOverviewCards({
         {activeDurationLabel}
       </CenteredSvgText>
       <CenteredSvgText x={46} y={54.5} {...DONUT_CENTER_SUBTITLE_STYLE}>
-        Active
+        {donutCenterSubtitle}
       </CenteredSvgText>
     </svg>
   );
@@ -268,11 +290,7 @@ export function SessionOverviewCards({
       <section className="ctx-pane" aria-label="Timing stats">
         <SectionHeader
           title="Timing Stats"
-          subtitle={
-            timing.available
-              ? `Observed · ${observedCallCount} calls · ${timing.toolRuns} tools`
-              : "Observed timing unavailable"
-          }
+          subtitle={timingSubtitle}
           trailing={
             <span
               className="ctx-sec-sub ctx-tnum ctx-tps"
@@ -302,7 +320,9 @@ export function SessionOverviewCards({
                       {bucket.subtitle}
                     </span>
                     <span className="ctx-tg-pct ctx-tnum">
-                      {formatPercentage(bucket.durationMs, totalActiveMs) ?? "—"}
+                      {isPartialTiming
+                        ? "—"
+                        : (formatPercentage(bucket.durationMs, totalActiveMs) ?? "—")}
                     </span>
                   </div>
                 ))}

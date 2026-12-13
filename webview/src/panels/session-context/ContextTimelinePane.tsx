@@ -111,7 +111,8 @@ export function ContextTimelinePane({
 }: ContextTimelinePaneProps) {
   const viewportWidth =
     timelineViewportBox.scrollWidth || timelineScrollRef.current?.clientWidth || 600;
-  const effectiveShowDuration = showDurationOverlay && timing.available;
+  const canShowDurationOverlay = timing.available && steps.some((step) => step.durationMs !== null);
+  const effectiveShowDuration = showDurationOverlay && canShowDurationOverlay;
   const baseChartHeight = effectiveShowDuration ? 228 : 194;
   // In desktop maximized mode `.ctx-tl-wrap` flexes to fill the exact space left after
   // SectionHeader, legend, and pane padding (`flex: 1; min-height: 0; overflow: hidden`), so
@@ -417,7 +418,7 @@ export function ContextTimelinePane({
           {loadOlderButtonText}
         </PanelButton>
       )}
-      {timing.available && (
+      {canShowDurationOverlay && (
         <button
           type="button"
           className="bp-chip"
@@ -491,8 +492,7 @@ export function ContextTimelinePane({
               )}
               {gridLines}
               {stepBars}
-              {showDurationOverlay &&
-                timing.available &&
+              {effectiveShowDuration &&
                 (
                   [
                     [2.4, "var(--bg-primary)", undefined],
@@ -512,7 +512,7 @@ export function ContextTimelinePane({
               {turnPillElements}
             </svg>
           </div>
-          {showDurationOverlay && timing.available && (
+          {effectiveShowDuration && (
             <TimelineAxis
               width={34}
               labelX={6}

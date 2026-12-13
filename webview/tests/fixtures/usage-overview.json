@@ -44,5 +44,7 @@
       "prompt": 100
     },
     { "workspaceId": "ws-deleted", "tokens": 6, "calls": 1, "cacheRead": 0, "prompt": 4 }
-  ]
+  ],
+  "otherSessions": { "count": 0, "tokens": 0 },
+  "unattributed": { "tokens": 0, "calls": 0, "sources": {} }
 }

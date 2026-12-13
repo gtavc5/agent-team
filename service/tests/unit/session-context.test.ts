@@ -941,6 +941,79 @@ describe("Pi lifecycle timing & TPS", () => {
     expect(res.timing.tpsBasis).toBe("output / decode");
     expect(res.timing.tps).toBeCloseTo(150 / 0.7);
   });
+  it("recovers real Pi TTFT from native durationMs minus lifecycle decode and unions parallel tool spans", () => {
+    const p = piSession([
+      hdr("x"),
+      uRow("u1", null, "q1"),
+      aRow("a1", "u1", [callBlock("c1"), callBlock("c2")], {
+        usage: usage(1000, 100),
+        responseId: "r-ttft",
+        stopReason: "toolUse",
+        durationMs: 2500,
+        timestamp: 1000,
+      }),
+      toolResRow("t1", "a1", "c1", { durationMs: 500, timestamp: 4000 }),
+      toolResRow("t2", "a1", "c2", { durationMs: 500, timestamp: 4200 }),
+      uRow("u2", "t2", "q2"),
+      aRow("a2", "u2", "fast reply", {
+        usage: usage(1200, 50),
+        responseId: "r-jitter",
+        durationMs: 995,
+        timestamp: 5000,
+      }),
+    ]);
+    const w = seedLife(p.base, "ws-pi-ttft");
+    // message_start fires only 6ms before firstDelta while real prefill took 1494ms earlier.
+    modelSpan(w, "t1", "s1", 2494, 2500, 3500, { inferenceId: J(["pi", SID, "prov", "r-ttft"]) });
+    // Overlapping parallel tool calls: [3600..4100] and [3800..4300] -> union is 700ms, not 1000ms.
+    toolSpan(w, "t1", "c1", "c1", 3600, 4100);
+    toolSpan(w, "t1", "c2", "c2", 3800, 4300);
+    // Minor IPC jitter where lifecycle decode (1000ms) slightly exceeds native durationMs (995ms).
+    modelSpan(w, "t2", "s2", 5000, 5005, 6005, { inferenceId: J(["pi", SID, "prov", "r-jitter"]) });
+    const res = p.read({ workspaceId: "ws-pi-ttft" });
+    expect(res.timeline.steps[0]).toMatchObject({
+      ttftMs: 1500,
+      decodeMs: 1000,
+      toolMs: 700,
+      durationMs: 3200,
+    });
+    expect(res.timeline.steps[1]).toMatchObject({
+      ttftMs: 0,
+      decodeMs: 995,
+      toolMs: null,
+      durationMs: 995,
+    });
+    expect(res.timing).toMatchObject({
+      available: true,
+      mode: "3-part",
+      basis: "active",
+      ttftMs: 1500,
+      ttftCalls: 2,
+      decodeMs: 1995,
+      decodeCalls: 2,
+      toolMs: 700,
+      toolRuns: 2,
+      totalActiveMs: 4195,
+      tpsBasis: "output / decode",
+    });
+    expect(res.timing.tps).toBeCloseTo(150 / 1.995);
+
+    // Tool-only timing without any measured model calls reports basis: "partial".
+    const toolOnly = piSession([
+      hdr("x"),
+      uRow("u1", null, "q1"),
+      aRow("a1", "u1", [callBlock("c1")], { stopReason: "toolUse" }),
+      toolResRow("t1", "a1", "c1", { durationMs: 400 }),
+    ]).read();
+    expect(toolOnly.timing).toMatchObject({
+      available: true,
+      mode: "2-part",
+      basis: "partial",
+      decodeMs: null,
+      toolMs: 400,
+      toolRuns: 1,
+    });
+  });
   it("2-part fallback from JSONL durationMs (output/model TPS)", () => {
     const solo = piSession([
       hdr("x"),
@@ -1028,6 +1101,162 @@ describe("ACP native transcript, full-body & ledger fallback", () => {
     const result = ctx(a.base, "ws-fork");
     expect(result.sourceKind).toBe("acp-transcript");
     expect(result.timeline.steps.map((step) => step.promptTokens)).toEqual([1000]);
+  });
+  it("reads native DB CortexStepMetadata for 3-part ACP timing with zero planner/tool overlap and unions transcript fallback", () => {
+    const varint = (value: number): number[] => {
+      const out: number[] = [];
+      let v = BigInt(value);
+      while (v >= 0x80n) {
+        out.push(Number((v & 0x7fn) | 0x80n));
+        v >>= 7n;
+      }
+      out.push(Number(v));
+      return out;
+    };
+    const fieldBytes = (field: number, payload: Uint8Array): Uint8Array =>
+      Uint8Array.from([...varint((field << 3) | 2), ...varint(payload.length), ...payload]);
+    const tsProto = (ms: number): Uint8Array => {
+      const sec = Math.floor(ms / 1000);
+      const nanos = (ms % 1000) * 1_000_000;
+      return Uint8Array.from([
+        ...varint((1 << 3) | 0),
+        ...varint(sec),
+        ...(nanos > 0 ? [...varint((2 << 3) | 0), ...varint(nanos)] : []),
+      ]);
+    };
+    const metaBlob = (fieldsMap: Record<number, number>): Uint8Array =>
+      Buffer.concat(
+        Object.entries(fieldsMap).map(([field, ms]) => fieldBytes(Number(field), tsProto(ms))),
+      );
+
+    const t0 = Date.UTC(2026, 11, 13, 10, 0, 0);
+    const transcriptRows = [
+      acpRow(0, "USER_INPUT", t0, { content: "run tools and reply" }),
+      // Planner 1 streams for 12s (TTFT 3s, decode 9s) and emits two tool calls mid-stream.
+      planner(1, t0, 1000, 0, 900, "Calling tools", {
+        tool_calls: [
+          { name: "bash", args: { cmd: "a" } },
+          { name: "bash", args: { cmd: "b" } },
+        ],
+      }),
+      // Transcript Created At reflects streaming creation (t0+4s / t0+6s), NOT real execution start (t0+12s).
+      acpRow(2, "GENERIC", t0 + 4_000, {
+        content: `Created At: ${iso(t0 + 4_000)}\nCompleted At: ${iso(t0 + 15_000)}\nok1`,
+      }),
+      acpRow(3, "GENERIC", t0 + 6_000, {
+        content: `Created At: ${iso(t0 + 6_000)}\nCompleted At: ${iso(t0 + 17_000)}\nok2`,
+      }),
+      // Canceled/invalid tools without started_at (missing field 32 OR omitted DB row) must not be billed.
+      acpRow(4, "GENERIC", t0 + 8_000, {
+        status: "INVALID",
+        content: `Created At: ${iso(t0 + 8_000)}\nCompleted At: ${iso(t0 + 12_000)}\ninvalid`,
+      }),
+      acpRow(5, "GENERIC", t0 + 9_000, {
+        status: "INVALID",
+        content: `Created At: ${iso(t0 + 9_000)}\nCompleted At: ${iso(t0 + 12_000)}\nomitted-meta`,
+      }),
+      // Final text reply with NO tools — still gets full 3-part timing from DB metadata!
+      planner(6, t0 + 17_000, 1400, 600, 600, "Final summary"),
+    ];
+
+    const a = acpSession(transcriptRows);
+    const dbPath = join(
+      a.base,
+      "state",
+      "acp-home",
+      "antigravity-acp",
+      "conversations",
+      `${ACP_SID}.db`,
+    );
+    mkdirSync(dirname(dbPath), { recursive: true });
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB)");
+      const insert = db.prepare("INSERT INTO steps VALUES (?, ?)");
+      insert.run(
+        1,
+        metaBlob({ 1: t0, 6: t0 + 3_000, 7: t0 + 12_000, 8: t0 + 12_000, 32: t0 + 12_000 }),
+      );
+      // Real execution: tool 2 runs [12s..15s], tool 3 runs [13s..17s] -> union = 5s, 0s overlap with planner!
+      insert.run(
+        2,
+        metaBlob({
+          1: t0 + 4_000,
+          6: t0 + 12_000,
+          7: t0 + 12_000,
+          32: t0 + 12_000,
+          8: t0 + 15_000,
+        }),
+      );
+      insert.run(
+        3,
+        metaBlob({
+          1: t0 + 6_000,
+          6: t0 + 12_000,
+          7: t0 + 12_000,
+          32: t0 + 13_000,
+          8: t0 + 17_000,
+        }),
+      );
+      insert.run(4, metaBlob({ 1: t0 + 8_000, 6: t0 + 12_000, 7: t0 + 12_000, 8: t0 + 12_000 }));
+      // Step 5 intentionally omitted from DB metadata; DB-backed segment must not fall back to transcript.
+      insert.run(
+        6,
+        metaBlob({
+          1: t0 + 17_000,
+          6: t0 + 19_000,
+          7: t0 + 25_000,
+          8: t0 + 25_000,
+          32: t0 + 25_000,
+        }),
+      );
+    } finally {
+      db.close();
+    }
+    seedWs(a.base, "ws-acp-db", sess(PI_SID, null));
+
+    const withDb = ctx(a.base, "ws-acp-db");
+    expect(withDb.timing).toMatchObject({
+      available: true,
+      mode: "3-part",
+      basis: "active",
+      ttftMs: 5_000,
+      ttftCalls: 2,
+      decodeMs: 15_000,
+      decodeCalls: 2,
+      toolMs: 5_000,
+      toolRuns: 2,
+      totalActiveMs: 25_000,
+      tpsBasis: "output / decode",
+    });
+    expect(withDb.timing.tps).toBeCloseTo(1500 / 15);
+    expect(withDb.timeline.steps[0]).toMatchObject({
+      ttftMs: 3_000,
+      decodeMs: 9_000,
+      toolMs: 5_000,
+      durationMs: 17_000,
+    });
+    expect(withDb.timeline.steps[1]).toMatchObject({
+      ttftMs: 2_000,
+      decodeMs: 6_000,
+      toolMs: null,
+      durationMs: 8_000,
+    });
+
+    // When the archived .db is removed, transcript fallback skips INVALID tools and unions parallel tools ([4s..17s] = 13s).
+    fs.rmSync(dbPath);
+    const pruned = ctx(a.base, "ws-acp-db");
+    expect(pruned.timing).toMatchObject({
+      available: true,
+      mode: "2-part",
+      basis: "active",
+      decodeMs: 4_000,
+      decodeCalls: 1,
+      toolMs: 13_000,
+      toolRuns: 2,
+      totalActiveMs: 17_000,
+      tpsBasis: "output / model",
+    });
   });
   it("native transcript: CHECKPOINT eviction, 2-part timing, transcript_full lazy items, acp:host fail-closed", () => {
     const a = acpSession();
@@ -1267,8 +1496,16 @@ describe("ACP native transcript, full-body & ledger fallback", () => {
 });
 describe("Native Codex context", () => {
   const workspace = "ws-native";
-  const rel = `sessions/2026/01/01/rollout-2026-01-01T00-00-00-${PI_SID}.jsonl`;
-  const recording = readFileSync(join(__dirname, "fixtures/codex-rollout-0.177.3.jsonl"), "utf8");
+  const thread = "00000000-0000-4000-8000-000000000001";
+  const rel = `sessions/2026/01/01/rollout-2026-01-01T00-00-00-${thread}.jsonl`;
+  const recording = readFileSync(
+    join(__dirname, "../snap/codex/session-lifecycle.rollout.jsonl"),
+    "utf8",
+  );
+  const rows = recording.trim().split("\n");
+  const prefix = jl(
+    rows.slice(0, rows.findIndex((line) => line.includes('"response_id":"resp_0002"')) + 1),
+  );
   function fixture() {
     const base = testDirectory("ctx-native-");
     vi.stubEnv("CODEX_HOME", base);
@@ -1277,15 +1514,13 @@ describe("Native Codex context", () => {
     });
     const file = join(base, rel);
     mkdirSync(dirname(file), { recursive: true });
-    const bind = (codexRollout: string) =>
-      seedWs(base, workspace, sess(PI_SID, null, "codex", { codexRollout }));
+    const bind = (codexRollout?: string) =>
+      seedWs(base, workspace, sess(thread, null, "codex", { codexRollout }));
     bind(rel);
     return { base, file, bind };
   }
 
-  it("counts only the selected workspace's native inference rows without a rollout", () => {
-    const base = testDirectory("ctx-codex-ledger-");
-    seedWs(base, workspace, sess(PI_SID, null, "codex"), "gpt-6-luna[1m]");
+  function seedCodexLedger(base: string) {
     withLedger(base, (db) => {
       const add = (id: string, patch: Partial<UsageObservation> = {}) =>
         insertObservation(
@@ -1293,7 +1528,7 @@ describe("Native Codex context", () => {
           acpObs(id, 1, 40, 50, 4, {
             source: "codex",
             workspaceId: workspace,
-            sessionId: PI_SID,
+            sessionId: thread,
             model: "gpt-6-luna",
             channel: "openai",
             cacheWrite: 10,
@@ -1307,6 +1542,12 @@ describe("Native Codex context", () => {
       add("child", { sessionId: ACP_SID });
       add("mirror", { source: "pi" });
     });
+  }
+
+  it("counts only the selected workspace's native inference rows without a rollout", () => {
+    const { base } = fixture();
+    seedWs(base, workspace, sess(thread, null, "codex"), "gpt-6-luna[1m]");
+    seedCodexLedger(base);
     const res = ctx(base, workspace, { limit: 1 });
     expect(res).toMatchObject({
       sourceKind: "codex-usage-fallback",
@@ -1333,34 +1574,297 @@ describe("Native Codex context", () => {
     });
   });
 
-  it("uses measured steps and only previously visible outputs, with safe drill-down", () => {
+  it("reads unbound history from the Codex WAL without changing the host database", () => {
+    const { base, file, bind } = fixture();
+    writeFileSync(file, recording);
+    const bound = ctx(base, workspace);
+    bind();
+    const path = join(base, "state_5.sqlite");
+    const db = new DatabaseSync(path);
+    try {
+      db.exec("PRAGMA journal_mode=WAL; CREATE TABLE threads(id TEXT, rollout_path TEXT)");
+      db.prepare("INSERT INTO threads VALUES (?, ?)").run(thread, file);
+      const snapshot = () =>
+        readdirSync(base)
+          .filter((name) => name.startsWith("state_5"))
+          .sort()
+          .map((name) => [name, readFileSync(join(base, name))]);
+      const before = snapshot();
+      const historical = ctx(base, workspace);
+      expect(historical).toMatchObject({
+        sourceKind: "codex",
+        status: "ok",
+        sessionKey: bound.sessionKey,
+      });
+      expect(findItem(historical, "system:base")).toBeDefined();
+      const body = item(base, workspace, "system:base");
+      expect(body?.content).toBe("Base instructions placeholder.");
+      expect(body?.sessionKey).toBe(bound.sessionKey);
+      expect(snapshot()).toEqual(before);
+      db.exec("BEGIN EXCLUSIVE; ROLLBACK");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("never rescues an explicit binding or trusts ambiguous, unsafe or foreign history", () => {
+    const { base, file, bind } = fixture();
+    seedCodexLedger(base);
+    writeFileSync(file, recording);
+    const path = join(base, "state_5.sqlite");
+    function rejected() {
+      expect(ctx(base, workspace)).toMatchObject({
+        sourceKind: "codex-usage-fallback",
+        browser: null,
+      });
+      expect(item(base, workspace, "system:base")).toBeNull();
+    }
+    const db = new DatabaseSync(path);
+    try {
+      db.exec("CREATE TABLE threads(id TEXT, rollout_path TEXT)");
+      const add = db.prepare("INSERT INTO threads VALUES (?, ?)");
+      add.run(thread, rel);
+      for (const invalid of [
+        "",
+        file,
+        rel.replace(thread, ACP_SID),
+        rel.replace("2026/", "2025/"),
+      ]) {
+        bind(invalid);
+        rejected();
+      }
+      bind();
+      expect(ctx(base, workspace).status).toBe("ok");
+      add.run(thread, rel);
+      rejected();
+      db.exec("DELETE FROM threads");
+      add.run(thread, `${base}/sessions/../${rel}`);
+      rejected();
+      db.prepare("UPDATE threads SET rollout_path = ?").run(file);
+    } finally {
+      db.close();
+    }
+    writeFileSync(file, recording.replace(thread, ACP_SID));
+    rejected();
+    writeFileSync(file, recording);
+    fs.renameSync(path, `${path}.real`);
+    if (tryFileSymlink(`${path}.real`, path)) rejected();
+  });
+
+  it("scopes 0.172.0 turn models to usage turns and prefers the recorded inference model", () => {
     const { base, file } = fixture();
-    const content = recording.replace(
-      '"text":"Do it"}',
-      '"text":"Do it"},{"type":"input_image","image_url":"data:image/png;base64,PRIVATE_IMAGE"}',
+    const first = prefix
+      .trim()
+      .split("\n")
+      .filter((l) => !l.includes('"type":"turn_context"'))
+      .map((l) => l.replace(',"model":"gpt-6.3-astra"', ""));
+    const second = first
+      .pop()!
+      .replace('"turn_id":"00000000-0000-4000-8000-000000000002"', '"turn_id":"next"');
+    first.splice(1, 0, J({ type: "turn_context", payload: { model: "gpt-6" } }));
+    writeFileSync(file, jl([...first, second]));
+    expect(ctx(base, workspace).timeline.steps.map((s) => s.model)).toEqual(["gpt-6", null]);
+    const next = J({ type: "turn_context", payload: { turn_id: "next", model: "gpt-6-luna" } });
+    writeFileSync(file, jl([...first, next, second]));
+    const switched = ctx(base, workspace);
+    expect(switched).toMatchObject({
+      summary: { modelSwitchCount: 1 },
+      timeline: { steps: [{ model: "gpt-6" }, { model: "gpt-6-luna", event: "model" }] },
+    });
+    expect(switched.contextWindow).not.toBe(828400);
+    writeFileSync(
+      file,
+      jl([...first, next, second.replace('"response_id"', '"model":"gpt-6","response_id"')]),
     );
-    writeFileSync(file, content);
-    const first = ctx(base, workspace, { step: 1 });
-    expect(first).toMatchObject({
+    expect(ctx(base, workspace)).toMatchObject({
+      model: "gpt-6",
+      contextWindow: 828400,
+      summary: { modelSwitchCount: 0 },
+    });
+  });
+
+  it("replays verified compaction, model and effort changes with overlapping tool intervals", () => {
+    const { base, file } = fixture();
+    writeFileSync(file, recording);
+    const live = ctx(base, workspace);
+    expect(live).toMatchObject({
       status: "ok",
       partial: false,
       sourceKind: "codex",
       contextWindow: 258400,
+      summary: { totalSteps: 14, totalTurns: 5, compactionCount: 1, modelSwitchCount: 1 },
+      // The first three concurrent tools span 8 ms, not their summed 10 ms.
+      timing: {
+        available: true,
+        mode: "2-part",
+        basis: "elapsed",
+        toolRuns: 14,
+        toolMs: 16,
+        compactionRuns: 1,
+        compactionMs: 7027,
+        totalActiveMs: 52425,
+        ttftMs: null,
+        decodeMs: 45382,
+        decodeCalls: 0,
+        tps: null,
+      },
+    });
+    const steps = live.timeline.steps;
+    expect(steps.slice(-2)).toMatchObject([
+      { turn: 4, model: "gpt-6-luna", event: "model" },
+      { turn: 5, model: "gpt-6-luna", event: null },
+    ]);
+    for (const step of steps)
+      expect(step.categories.reduce((sum, c) => sum + c.tokens, step.unestimatedTokens)).toBe(
+        step.promptTokens,
+      );
+    const compact = steps.find((step) => step.event === "compact")!;
+    expect(compact.turn).toBe(3);
+    const prior = ctx(base, workspace, { step: compact.step - 1 });
+    const old = allItems(prior).find((i) => i.category === "tool")!;
+    expect(item(base, workspace, old.id, compact.step - 1)?.content).toContain("Script completed");
+    const rebuilt = ctx(base, workspace, { step: compact.step });
+    expect(allItems(rebuilt).some((i) => i.category === "tool")).toBe(false);
+    expect(findItem(rebuilt, "system:base")).toBeDefined();
+    expect(allItems(rebuilt).some((i) => i.category === "schema")).toBe(true);
+    expect(item(base, workspace, old.id, compact.step)).toBeNull();
+    expect(item(base, workspace, old.id)).toBeNull();
+    expect(item(base, workspace, "schema:exec", compact.step - 1)?.content).toContain("exec");
+    expect(item(base, workspace, "schema:exec")).toBeNull();
+    // Without the final checkpoint, the effort-only turn retains the previous window.
+    writeFileSync(file, jl(rows.slice(0, -2)));
+    expect(ctx(base, workspace).contextWindow).toBe(258400);
+  });
+
+  it("attributes Codex elapsed timing via Compaction > Tool runs > Model & other, counts all tool kinds, and degrades to partial without turn bounds", () => {
+    const { base, file } = fixture();
+    const header = rows[0];
+    const usageLine = rows.find((line) => line.includes('"response_id":"resp_0001"'))!;
+    // Turn 1 uses native task_complete.duration_ms (10s), includes CollabAgentToolCall + McpToolCall,
+    // and overlaps a tool with compaction so compaction takes priority without double counting.
+    const t0 = Date.UTC(2026, 11, 13, 12, 0, 0);
+    const fullTurn = [
+      header,
+      J({
+        timestamp: iso(t0),
+        type: "event_msg",
+        payload: { type: "task_started", turn_id: "turn-1" },
+      }),
+      usageLine,
+      J({
+        timestamp: iso(t0 + 4_000),
+        type: "event_msg",
+        payload: {
+          type: "item_completed",
+          turn_id: "turn-1",
+          started_at_ms: t0 + 1_000,
+          completed_at_ms: t0 + 4_000,
+          item: { id: "c1", type: "ContextCompaction" },
+        },
+      }),
+      J({
+        timestamp: iso(t0 + 6_000),
+        type: "event_msg",
+        payload: {
+          type: "item_completed",
+          turn_id: "turn-1",
+          started_at_ms: t0 + 3_000,
+          completed_at_ms: t0 + 6_000,
+          item: { id: "t-collab", type: "CollabAgentToolCall" },
+        },
+      }),
+      J({
+        timestamp: iso(t0 + 7_000),
+        type: "event_msg",
+        payload: {
+          type: "item_completed",
+          turn_id: "turn-1",
+          started_at_ms: t0 + 5_000,
+          completed_at_ms: t0 + 7_000,
+          item: { id: "t-mcp", type: "McpToolCall" },
+        },
+      }),
+      J({
+        timestamp: iso(t0 + 10_000),
+        type: "event_msg",
+        payload: { type: "task_complete", turn_id: "turn-1", duration_ms: 10_000 },
+      }),
+      // Turn 2 ends via turn_aborted without duration_ms -> uses timestamp span (4s).
+      J({
+        timestamp: iso(t0 + 12_000),
+        type: "event_msg",
+        payload: { type: "task_started", turn_id: "turn-2" },
+      }),
+      J({
+        timestamp: iso(t0 + 16_000),
+        type: "event_msg",
+        payload: { type: "turn_aborted", turn_id: "turn-2" },
+      }),
+    ];
+    writeFileSync(file, jl(fullTurn));
+    // Compaction = [1s..4s] (3s); Tool union minus compaction = [4s..7s] (3s); Total elapsed = 14s -> Model & other = 8s.
+    expect(ctx(base, workspace).timing).toMatchObject({
+      available: true,
+      mode: "2-part",
+      basis: "elapsed",
+      totalActiveMs: 14_000,
+      compactionMs: 3_000,
+      compactionRuns: 1,
+      toolMs: 3_000,
+      toolRuns: 2,
+      decodeMs: 8_000,
+      decodeCalls: 0,
+      tps: null,
+    });
+
+    // Without task_started / task_complete boundaries, observed tools report basis: "partial" (no fake 100%).
+    writeFileSync(file, jl([header, usageLine, fullTurn[4], fullTurn[5]]));
+    expect(ctx(base, workspace).timing).toMatchObject({
+      available: true,
+      mode: "2-part",
+      basis: "partial",
+      totalActiveMs: 4_000,
+      decodeMs: null,
+      decodeCalls: 0,
+      toolMs: 4_000,
+      toolRuns: 2,
+    });
+  });
+  it("counts a verified boundary before the next inference and ignores duplicate completions", () => {
+    const { base, file } = fixture();
+    const end = rows.findIndex((line) => line.includes('"type":"ContextCompaction"'));
+    const tool = rows.find((line) => line.includes('"type":"DynamicToolCall"'))!;
+    writeFileSync(file, jl([...rows.slice(0, end + 1), rows[end], tool]));
+    expect(ctx(base, workspace)).toMatchObject({
+      partial: false,
+      summary: { compactionCount: 1 },
+      timing: { toolRuns: 12, toolMs: 14, compactionRuns: 1, compactionMs: 7027 },
+    });
+  });
+
+  it("uses measured steps and only previously visible outputs, with safe drill-down", () => {
+    const { base, file } = fixture();
+    const content = prefix.replace(
+      '"role":"user","content":[',
+      '"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,PRIVATE_IMAGE"},',
+    );
+    writeFileSync(file, content);
+    const first = ctx(base, workspace, { step: 1 });
+    expect(first).toMatchObject({
+      partial: false,
+      contextWindow: 828400,
+      timing: { available: false },
       summary: {
         totalSteps: 2,
         totalTurns: 1,
-        cumulativeInput: 2000,
-        cumulativeOutput: 80,
-        cumulativeTotal: 3080,
+        cumulativeInput: 12570,
+        cumulativeOutput: 103,
+        cumulativeTotal: 24833,
       },
     });
-    expect(allItems(first).map((i) => i.category)).toEqual([
-      "system",
-      "system",
-      "schema",
-      "schema",
-      "user",
-    ]);
+    expect(allItems(first).some((i) => i.category === "assistant" || i.category === "tool")).toBe(
+      false,
+    );
     const lines = content.trim().split("\n");
     fs.appendFileSync(
       file,
@@ -1372,60 +1876,60 @@ describe("Native Codex context", () => {
       partial: true,
       summary: first.summary,
     });
-    expect(live.timeline.steps[1].categories).toHaveLength(5);
-    for (const step of live.timeline.steps)
-      expect(step.categories.reduce((sum, c) => sum + c.tokens, step.unestimatedTokens)).toBe(
-        step.promptTokens,
-      );
     const items = allItems(live);
     expect(items.filter((i) => i.category === "assistant").map((i) => i.tag)).toEqual([
       "reply",
-      "check",
+      "exec",
     ]);
     const tool = items.find((i) => i.category === "tool")!;
-    expect(tool).toMatchObject({ ok: null, preview: "Finished" });
     expect(item(base, workspace, tool.id, 1)).toBeNull();
-    const bodies = items.map((i) => item(base, workspace, i.id, 2));
-    expect(bodies).toContainEqual(
-      expect.objectContaining({
-        title: "Base instructions",
-        content: "Base rules",
-        source: "codex-rollout",
-        sessionKey: live.sessionKey,
-      }),
-    );
-    expect(bodies).toContainEqual(expect.objectContaining({ content: "Developer rules" }));
-    expect(bodies).toContainEqual(
-      expect.objectContaining({
-        itemId: "schema:lookup",
-        language: "json",
-        previewKind: "code",
-      }),
-    );
-    expect(bodies.find((b) => b?.itemId === "schema:lookup")?.content).toContain("inputSchema");
-    expect(JSON.stringify({ live, bodies })).not.toContain("PRIVATE_");
+    expect(item(base, workspace, tool.id, 2)?.content).toContain("Script completed");
+    const schema = item(base, workspace, "schema:read_note", 2);
+    expect(schema).toMatchObject({
+      language: "json",
+      previewKind: "code",
+      source: "codex-rollout",
+    });
+    expect(schema?.content).toContain("inputSchema");
+    const user = items.find((i) => i.category === "user")!;
+    const body = item(base, workspace, user.id, 2);
+    expect(body?.content).toContain("[image]");
+    expect(JSON.stringify({ live, body })).not.toContain("PRIVATE_");
     expect(item(base, workspace, tool.id, 2, { maxSessionBytes: 100 })).toBeNull();
   });
 
   it("does not carry an old or uncorroborated window into the latest inference", () => {
     const { base, file } = fixture();
-    writeFileSync(file, recording.replace("last_token_usage", "missing"));
-    expect(ctx(base, workspace).contextWindow).not.toBe(258400);
+    writeFileSync(file, prefix.replace("last_token_usage", "missing"));
+    expect(ctx(base, workspace).contextWindow).not.toBe(828400);
     writeFileSync(
       file,
-      recording.replace(
-        '"response_id":"r2","model":"gpt-6"',
-        '"response_id":"r2","model":"gpt-6-luna"',
+      prefix.replace(
+        '"response_id":"resp_0002","model":"gpt-6.3-astra"',
+        '"response_id":"resp_0002","model":"gpt-6-luna"',
       ),
     );
-    expect(ctx(base, workspace).contextWindow).not.toBe(258400);
-    fs.appendFileSync(file, recording.replaceAll(PI_SID, ACP_SID));
-    expect(ctx(base, workspace)).toMatchObject({
-      partial: true,
-      browser: null,
-      summary: { totalSteps: 2 },
-    });
-    expect(item(base, workspace, "system:base")).toBeNull();
+    expect(ctx(base, workspace).contextWindow).not.toBe(828400);
+  });
+
+  it("disables inspection across ambiguous history and foreign thread boundaries", () => {
+    const { base, file } = fixture();
+    for (const boundary of [
+      J({ type: "compacted", payload: { message: "unknown" } }),
+      J({ type: "event_msg", payload: { type: "context_compacted" } }),
+      J({ type: "event_msg", payload: { type: "thread_rolled_back" } }),
+      rows[0],
+      rows.find((l) => l.includes('"type":"DynamicToolCall"'))!.replace(thread, ACP_SID),
+    ]) {
+      writeFileSync(file, prefix + boundary + "\n");
+      expect(ctx(base, workspace)).toMatchObject({
+        partial: true,
+        browser: null,
+        summary: { totalSteps: 2 },
+        timing: { available: false },
+      });
+      expect(item(base, workspace, "system:base")).toBeNull();
+    }
   });
   it("requires relative path, filename, first header and thread ownership for snapshots and bodies", () => {
     const { base, file, bind } = fixture();
@@ -1433,10 +1937,10 @@ describe("Native Codex context", () => {
       expect(ctx(base, workspace).status).toBe("unavailable");
       expect(item(base, workspace, "system:base")).toBeNull();
     }
-    writeFileSync(file, recording.replace(PI_SID, ACP_SID).replace('"parent"', J(PI_SID)));
+    writeFileSync(file, recording.replace(thread, ACP_SID));
     rejected();
     writeFileSync(file, recording);
-    const wrong = rel.replace(PI_SID, ACP_SID);
+    const wrong = rel.replace(thread, ACP_SID);
     writeFileSync(join(base, wrong), recording);
     for (const path of [wrong, file, "sessions/../" + rel]) {
       bind(path);

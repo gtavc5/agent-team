@@ -634,14 +634,18 @@ it("Usage hugs content on tall desktop (2285x1165) with aligned 5-column ranking
     "3,266,510,681 / 3,435,382,122 prompt tokens",
   );
 
-  // 5-column ranking alignment: rightmost token cell aligns with pane & Unattributed footer.
+  // 5-column ranking alignment: rightmost token cell aligns with pane & workspace tail footer.
   const sessionPane = frame.querySelectorAll<HTMLElement>(".usage-rank-pane")[1];
   const row = sessionPane.querySelector<HTMLElement>(".usage-rank-row")!;
   const tokRect = row.querySelector<HTMLElement>(".usage-rank-tok")!.getBoundingClientRect();
   const rowRect = row.getBoundingClientRect();
   expect(rowRect.right - tokRect.right).toBeLessThanOrEqual(16);
-  const footVal = sessionPane.querySelector<HTMLElement>(".usage-rank-foot strong")!;
+  const foot = sessionPane.querySelector<HTMLElement>(".usage-rank-foot")!;
+  expect(foot.textContent).toContain("All 2 workspaces listed");
+  const footVal = foot.querySelector<HTMLElement>("strong")!;
+  expect(footVal.textContent).toBe("0");
   expect(Math.abs(footVal.getBoundingClientRect().right - tokRect.right)).toBeLessThanOrEqual(2);
+  expect(sessionPane.querySelector(".usage-rank-unattributed")).toBeNull();
 
   // Undistorted pixel-space SVG with crisp circular node markers.
   const svg = frame.querySelector<SVGSVGElement>(".usage-plot svg")!;
@@ -650,6 +654,75 @@ it("Usage hugs content on tall desktop (2285x1165) with aligned 5-column ranking
   expect(Math.abs(cr.width - cr.height)).toBeLessThanOrEqual(0.5);
   expectNoHorizontalOverflow(1, frame, frame.querySelector(".usage-scroll")!);
 });
+
+it.each(viewports)(
+  "Top sessions renders tail footer and unattributed header indicator with zero height change and no overflow at $width",
+  async ({ width, height, theme, mobile }) => {
+    await themedViewport(width, height, theme);
+    boot((url) => {
+      const { pathname, searchParams } = usageUrl(url);
+      if (pathname !== "/api/usage/overview") return Promise.resolve(notFound());
+      if (!searchParams.has("refresh")) return Promise.resolve(overviewResponse());
+      return Promise.resolve(
+        overviewResponse({
+          otherSessions: { count: 2, tokens: 15_000 },
+          unattributed: {
+            tokens: 48_200,
+            calls: 3,
+            sources: {
+              pi: { calls: 2, tokens: 40_000 },
+              codex: { calls: 1, tokens: 8_200 },
+            },
+          },
+        }),
+      );
+    });
+    await openMobileSidebar(mobile);
+    await page.getByRole("button", { name: "Usage", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "Usage" });
+    await expect.element(dialog.getByRole("heading", { name: "Top sessions" })).toBeVisible();
+
+    const frame = dialog.element() as HTMLElement;
+    await Promise.all(frame.getAnimations().map((a) => a.finished));
+    const sessionPane = frame.querySelectorAll<HTMLElement>(".usage-rank-pane")[1];
+    const sessionHead = sessionPane.querySelector<HTMLElement>(".usage-rank-head")!;
+    expect(sessionPane.querySelector(".usage-rank-unattributed")).toBeNull();
+    await expect.element(dialog.getByText("All 2 workspaces listed")).toBeVisible();
+
+    const paneHeightBefore = sessionPane.getBoundingClientRect().height;
+    const headHeightBefore = sessionHead.getBoundingClientRect().height;
+
+    await dialog.getByRole("button", { name: "Refresh", exact: true }).click();
+    await expect.element(dialog.getByText("48.2K unattributed")).toBeVisible();
+    await expect.element(dialog.getByText("Other 2 workspaces")).toBeVisible();
+    expect(sessionPane.querySelector(".usage-rank-foot strong")?.textContent).toBe("15K");
+
+    const warn = sessionPane.querySelector<HTMLElement>(".usage-rank-unattributed")!;
+    const expectedTitle = "3 unattributed calls · pi (2 calls, 40K), codex (1 call, 8.2K)";
+    expect(warn.getAttribute("title")).toBe(expectedTitle);
+    expect(warn.getAttribute("aria-label")).toBe(expectedTitle);
+    expect(warn.tabIndex).toBe(0);
+
+    // Zero height increase on the Top sessions pane and header.
+    expect(
+      Math.abs(sessionPane.getBoundingClientRect().height - paneHeightBefore),
+    ).toBeLessThanOrEqual(0.5);
+    expect(
+      Math.abs(sessionHead.getBoundingClientRect().height - headHeightBefore),
+    ).toBeLessThanOrEqual(0.5);
+
+    // Single-line non-overlapping header items and zero horizontal overflow on desktop and mobile.
+    sessionHead.scrollIntoView({ block: "nearest" });
+    const headingRect = sessionHead.querySelector("h3")!.getBoundingClientRect();
+    const hintRect = sessionHead.querySelector(".usage-rank-hint")!.getBoundingClientRect();
+    const warnRect = warn.getBoundingClientRect();
+    expect(rectsOverlap(headingRect, hintRect)).toBe(false);
+    expect(rectsOverlap(hintRect, warnRect)).toBe(false);
+    expect(rectsOverlap(headingRect, warnRect)).toBe(false);
+    expectInViewport(warn, 1);
+    expectNoHorizontalOverflow(1, frame, frame.querySelector(".usage-scroll")!, sessionHead);
+  },
+);
 
 it("Session Context fits 371px docked timing cleanly without overlap and expands timeline when maximized at 2285x1165", async () => {
   await themedViewport(2285, 1165, "light");

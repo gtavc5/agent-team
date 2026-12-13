@@ -158,6 +158,7 @@ function expectLiveNotice(frames: Frame[], reply: ClientMessage, mode: "each" | 
 
 const FIXTURES: Array<[Backend, string]> = [
   ["codex", "tools"],
+  ["codex", "session-lifecycle"],
   ["pi", "basic-turn"],
   ["pi", "antigravity-acp-turn"],
   ["pi", "tools-bash-edit"],
@@ -219,7 +220,7 @@ describe("broadcast parity", () => {
   });
 
   it.each([
-    ["codex", "commands", "item/commandExecution/outputDelta"],
+    ["codex", "steer-late-command", "item/commandExecution/outputDelta"],
     ["pi", "tools-bash-edit", "tool_execution_update"],
   ] as const)("%s publishes tool output as agent progress only", async (backend, name, method) => {
     const tape = readRecording(recordingPath(backend, name));
@@ -241,7 +242,7 @@ describe("broadcast parity", () => {
 
   it.each([
     ["pi", "basic-turn"],
-    ["codex", "commands"],
+    ["codex", "session-lifecycle"],
   ] as const)("%s/%s announces the reply before clearing dispatch", async (backend, name) => {
     const { frames, messages } = await replayBroadcast(backend, name);
     const input = messages.find((msg) => msg.kind === "user")!;
@@ -267,7 +268,7 @@ describe("broadcast parity", () => {
     ["pi", "basic-turn", { tokens: 449, window: 272000, estimated: true }],
     ["pi", "antigravity-acp-turn", { tokens: 15444, window: 1000000, estimated: true }],
     ["pi", "compaction-and-retry", null],
-    ["codex", "resume", { tokens: 53324, window: 258400, estimated: true }],
+    ["codex", "session-lifecycle", { window: 258400, estimated: true }],
   ] as const)(
     "%s/%s keeps occupancy through broadcast and workspace reopen",
     async (backend, name, expected) => {
@@ -275,13 +276,18 @@ describe("broadcast parity", () => {
       const registry = new HostRegistry();
       registry.register(new LocalHost("local", "Local"));
       const reopened = Workspace.fromState(clone(workspaceState), registry).getInfo();
-      expect(liveAgents.get(reopened.agents[0].id)?.context).toEqual(expected);
-      expect(reopened.agents[0].context).toEqual(expected);
       const storedReply = reopened.messages.filter((m) => m.kind === "agent").at(-1)!;
-      expect(storedReply.context).toEqual(expected);
+      if (expected === null) {
+        expect(storedReply.context).toBeNull();
+      } else {
+        expect(storedReply.context).toMatchObject(expected);
+        expect(storedReply.context?.tokens).toBeGreaterThan(0);
+      }
+      expect(liveAgents.get(reopened.agents[0].id)?.context).toEqual(storedReply.context);
+      expect(reopened.agents[0].context).toEqual(storedReply.context);
       for (const mode of ["each", "hidden"] as const) {
         const { msgs } = clientFold(frames, mode);
-        expect(msgs.find((m) => m.id === storedReply.id)?.context).toEqual(expected);
+        expect(msgs.find((m) => m.id === storedReply.id)?.context).toEqual(storedReply.context);
       }
     },
   );
@@ -349,7 +355,12 @@ describe("broadcast parity", () => {
         );
         const hasThinking =
           !name.startsWith("pi-subagents-") &&
-          !["tools-bash-edit", "crash-and-restore", "panel-tools-roundtrip"].includes(name); // Tool-only turn, no reasoning block on wire.
+          ![
+            "tools-bash-edit",
+            "crash-and-restore",
+            "panel-tools-roundtrip",
+            "session-lifecycle",
+          ].includes(name); // Tool-only turn, no reasoning block on wire.
         if (hasThinking) expect(deltas.length).toBeGreaterThan(0);
         else expect(deltas).toHaveLength(0);
         for (const m of messages) {

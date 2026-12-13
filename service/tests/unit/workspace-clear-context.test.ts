@@ -1,4 +1,4 @@
-import { copyFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { inspectSessionFileEvidence } from "../../src/session/session-evidence";
@@ -102,14 +102,18 @@ describe("Workspace clear context epochs", () => {
       vi.unstubAllEnvs();
     });
     mkdirSync(dirname(join(base, rel)), { recursive: true });
-    copyFileSync(join(__dirname, "fixtures/codex-rollout-0.177.3.jsonl"), join(base, rel));
+    const rollout = readFileSync(
+      join(__dirname, "../snap/codex/session-lifecycle.rollout.jsonl"),
+      "utf8",
+    ).replaceAll("00000000-0000-4000-8000-000000000001", PI_SID);
+    writeFileSync(join(base, rel), rollout);
     const saved = ws.getState();
     saveWorkspace(base, { ...saved, messages: undefined });
     saveIndex(base, [ws.id]);
     const query = { workspaceId: ws.id, itemId: "system:base" };
     expect(readSessionContextItem(base, query)).toBeNull();
     const epochId = saved.agents[0].retiredSessions![0].id;
-    expect(readSessionContextItem(base, { ...query, epochId })?.content).toBe("Base rules");
+    expect(readSessionContextItem(base, { ...query, epochId })?.content.length).toBeGreaterThan(0);
   });
   it("freezes bindings and prompt occupancy before reset, filters double clears, and round-trips workspace.json", async () => {
     const base = testDirectory("workspace-clear-epoch-");

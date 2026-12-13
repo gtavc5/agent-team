@@ -61,18 +61,32 @@ it("records each native Codex thread's last sample once, only after native owner
 });
 
 it("keeps stable Codex usage identity across restore", async () => {
-  const { usage, result } = await fixture("codex", "resume", (rec) => {
-    const indices = tokenFrameIndices(rec);
-    // Redeliver the first inference after replay's workspace has rebuilt the session.
-    rec.entries.splice(indices[1], 0, rec.entries[indices[0]]);
-  });
+  const { usage, result } = await fixture("codex", "session-lifecycle");
   expect(result.sessions).toHaveLength(2);
-  expect(usage).toHaveLength(4);
-  expect(usage[0]).toEqual(usage[1]);
+  // Codex re-emits the prior turn's tokenUsage checkpoint upon thread/resume after restart.
+  const counts = new Map<string, number>();
+  for (const row of usage) counts.set(row.id, (counts.get(row.id) ?? 0) + 1);
+  const redeliveredId = [...counts.entries()].find(([, count]) => count > 1)?.[0];
+  expect(redeliveredId).toBeDefined();
+  const pair = usage.filter((row) => row.id === redeliveredId);
+  expect(pair).toHaveLength(2);
+  expect(pair[1]).toMatchObject({
+    id: pair[0].id,
+    source: pair[0].source,
+    sessionId: pair[0].sessionId,
+    turnId: pair[0].turnId,
+    input: pair[0].input,
+    cacheRead: pair[0].cacheRead,
+    cacheWrite: pair[0].cacheWrite,
+    output: pair[0].output,
+  });
+
   const baseDir = mkdtempSync(join(tmpdir(), "yaat-codex-usage-"));
   try {
     for (const row of usage) recordUsage(baseDir, row);
-    expect(queryUsage(baseDir)).toEqual([usage[0], usage[2], usage[3]]);
+    const stored = queryUsage(baseDir);
+    expect(stored).toHaveLength(counts.size);
+    expect(stored.filter((row) => row.id === redeliveredId)).toEqual([pair[0]]);
   } finally {
     rmSync(baseDir, { recursive: true, force: true });
   }

@@ -11,6 +11,8 @@ export type Step =
   | { op: "send"; text: string; requeued?: true }
   | { op: "wait"; for: "result" | "idle" | number | { frame: string } }
   | { op: "end" | "abort" | "interrupt" | "compact" }
+  | { op: "model"; model: string; effort?: string }
+  | { op: "effort"; level: string }
   | { op: "image"; text: string; seed: number }
   | { op: "uiDialogResponse"; requestId: string; confirmed: boolean }
   | { op: "panelCall"; callId: string }
@@ -56,6 +58,14 @@ export interface PiCheckpoint {
   generation?: number;
 }
 
+export interface ToolReversePair {
+  /** Only wait when the incoming call's arguments match this; otherwise any non-peer call waits. */
+  argMatch?: Record<string, unknown>;
+  /** Wait for a concurrent peer call matching these arguments to complete first. */
+  peerArgMatch: Record<string, unknown>;
+  timeoutMs?: number;
+}
+
 // A tool the client defines (thread/start dynamicTools) and answers itself
 // when the model calls it (item/tool/call).
 export interface CodexTool {
@@ -63,9 +73,15 @@ export interface CodexTool {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
-  reply: string;
+  reply?: string;
+  replyFor?: (args: Record<string, unknown>) => { text: string; success?: boolean } | string;
   success?: boolean;
+  deferLoading?: boolean;
+  delayMs?: number;
+  reversePair?: ToolReversePair;
 }
+
+export type ToolSpec = CodexTool;
 
 export interface Fixture {
   description: string;
@@ -82,14 +98,30 @@ export interface Fixture {
   // OpenAI. "usage-limit" refuses each one as a spent usage limit does, so a
   // limit is recorded without spending the account's.
   api?: "usage-limit";
+  // Capture and sanitize paired rollout sidecar alongside the RPC tape.
+  pairedRollout?: boolean;
   steps: Step[];
   // Runs real project tools over panel RPC at the tape's tool anchors.
   piProject?: true;
   verify?: (replay: Replay) => void;
 }
 
-// A fixture's tools as the panel's: JSON Schema properties of strings and
-// numbers, all the fixtures use.
+export function resolveToolReply(
+  tool: CodexTool,
+  args: Record<string, unknown>,
+): { text: string; success: boolean } {
+  if (tool.replyFor) {
+    const res = tool.replyFor(args);
+    if (typeof res === "string") {
+      return { text: res, success: tool.success ?? true };
+    }
+    return { text: res.text, success: res.success ?? tool.success ?? true };
+  }
+  return { text: tool.reply ?? "unknown tool", success: tool.success ?? true };
+}
+
+// A fixture's tools as the panel's: JSON Schema properties of strings,
+// numbers, and booleans.
 export function panelTools(tools: CodexTool[], instructions?: string): PanelToolset {
   return {
     instructions: instructions ?? "Panel tools of a recorded fixture.",
@@ -98,17 +130,24 @@ export function panelTools(tools: CodexTool[], instructions?: string): PanelTool
       const required = new Set((t.inputSchema.required ?? []) as string[]);
       const shape: Record<string, z.ZodType> = {};
       for (const [k, p] of Object.entries(props)) {
-        const type = p.type === "number" ? z.number() : z.string();
+        const type =
+          p.type === "number" || p.type === "integer"
+            ? z.number()
+            : p.type === "boolean"
+              ? z.boolean()
+              : z.string();
         shape[k] = required.has(k) ? type : type.optional();
       }
       return {
-        tier: "core",
+        tier: t.deferLoading ? "deferred" : "core",
         access: "write",
         name: t.name,
         description: t.description,
         shape,
-        handler: () =>
-          t.success === false ? Promise.reject(new Error(t.reply)) : Promise.resolve(t.reply),
+        handler: (args) => {
+          const { text, success } = resolveToolReply(t, args);
+          return success ? Promise.resolve(text) : Promise.reject(new Error(text));
+        },
       };
     }),
   };
@@ -143,12 +182,19 @@ export const end = (): Step => ({ op: "end" });
 export const abort = (): Step => ({ op: "abort" });
 export const interrupt = (): Step => ({ op: "interrupt" });
 export const compact = (): Step => ({ op: "compact" });
+export const switchModel = (model: string, effort?: string): Step => ({
+  op: "model",
+  model,
+  ...(effort !== undefined && { effort }),
+});
+export const effort = (level: string): Step => ({ op: "effort", level });
 
 export const DEFAULT_MODEL: Record<Backend, string> = {
   codex: "gpt-6-luna",
   pi: "pi-e2e/scenario",
 };
 export const RECORD_CWD = "/tmp/sdk-capture";
+export const PAIRED_RECORD_CWD = "/tmp/yaat-codex-capture";
 
 export interface Header {
   backend: Backend;

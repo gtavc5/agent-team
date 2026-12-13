@@ -168,6 +168,43 @@ function decodeTimestamp(field: Field | undefined): number | null {
   return stamp.has(1) && nanos < 1_000_000_000 && timestampMs <= 8.64e15 ? timestampMs : null;
 }
 
+/** CortexStepMetadata timestamp fields decoded from agy's embedded protobuf descriptor. */
+export interface AcpStepTiming {
+  /** field 1: created_at */
+  createdAt: number | null;
+  /** field 6: viewable_at (first visible token/thought on planner steps) */
+  viewableAt: number | null;
+  /** field 7: finished_generating_at (model generation end) */
+  finishedGeneratingAt: number | null;
+  /** field 8: completed_at (step execution end) */
+  completedAt: number | null;
+  /** field 32: started_at (tool execution start) */
+  startedAt: number | null;
+}
+
+export function decodeAcpStepTiming(metadata: Uint8Array): AcpStepTiming | null {
+  try {
+    const timing = fields(metadata, [1, 6, 7, 8, 32]);
+    const createdAt = decodeTimestamp(timing.get(1));
+    const viewableAt = decodeTimestamp(timing.get(6));
+    const finishedGeneratingAt = decodeTimestamp(timing.get(7));
+    const completedAt = decodeTimestamp(timing.get(8));
+    const startedAt = decodeTimestamp(timing.get(32));
+    if (
+      createdAt === null &&
+      viewableAt === null &&
+      finishedGeneratingAt === null &&
+      completedAt === null &&
+      startedAt === null
+    ) {
+      return null;
+    }
+    return { createdAt, viewableAt, finishedGeneratingAt, completedAt, startedAt };
+  } catch {
+    return null;
+  }
+}
+
 // Provenance: ws-1795577437371-4836k1 (#14555 embedded agy descriptor; #14561/#14772
 // storage and envelope paths). Neon gen_metadata samples 26e2c834:1 and be7d71fc:70
 // confirm the numeric projection. Usage fields 9/10 subdivide field 3, not extra tokens.

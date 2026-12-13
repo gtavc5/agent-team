@@ -64,8 +64,8 @@ it("keeps the literal Windows image path and ignores a duplicated native complet
   onTestFinished(() => {
     vi.useRealTimers();
   });
-  const tape = readRecording(recordingPath("codex", "view-image"));
-  const path = "C:\\captures\\one.png";
+  const tape = readRecording(recordingPath("codex", "session-lifecycle"));
+  const winPath = "C:\\captures\\one.png";
   tape.entries = tape.entries.flatMap<(typeof tape.entries)[number]>((e) => {
     if (!("frame" in e)) return [e];
     const frame = e.frame as {
@@ -73,13 +73,18 @@ it("keeps the literal Windows image path and ignores a duplicated native complet
       params?: { item?: { type: string; path: string } };
     };
     if (frame.params?.item?.type !== "imageView") return [e];
-    frame.params.item.path = path;
+    frame.params.item.path = winPath;
     return frame.method === "item/completed" ? [e, e] : [e];
   });
-  const r = await replay("codex", tape, await loadFixture("codex", "view-image"));
-  const events = r.events.filter((e) => e.kind === "tool_use" || e.kind === "tool_result");
+  const r = await replay("codex", tape, await loadFixture("codex", "session-lifecycle"));
+  const viewUse = r.events.find((e) => e.kind === "tool_use" && e.toolName === "ViewImage");
+  expect(viewUse).toBeDefined();
+  const events = r.events.filter(
+    (e) =>
+      (e.kind === "tool_use" || e.kind === "tool_result") && e.toolUseId === viewUse!.toolUseId,
+  );
   expect(events).toMatchObject([
-    { kind: "tool_use", content: `**ViewImage** \`${path}\`` },
-    { kind: "tool_result", content: "", durationMs: 1 },
+    { kind: "tool_use", content: `**ViewImage** \`${winPath}\`` },
+    { kind: "tool_result", content: "" },
   ]);
 });

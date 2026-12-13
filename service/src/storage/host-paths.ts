@@ -23,12 +23,16 @@ export function hostAgyOauthTokenPath(env: NodeJS.ProcessEnv = process.env): str
   return join(hostPaths(env).gemini, "antigravity-cli", "antigravity-oauth-token");
 }
 
+export function isCodexThreadUuid(thread: unknown): thread is string {
+  return typeof thread === "string" && /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(thread);
+}
+
 // thread/start can precede file creation. Bind only the host-relative name here.
 // The context worker verifies file ownership and header on every read.
 export function codexRolloutBinding(thread: string, file: unknown): string | undefined {
   if (
     typeof file !== "string" ||
-    !/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(thread) ||
+    !isCodexThreadUuid(thread) ||
     file.split(/[\\/]/).some((part) => part === ".." || part === ".")
   )
     return;

@@ -107,6 +107,12 @@ export interface UsageOverview extends TokenCounts {
   } & TokenCounts)[];
   ranking: (UsageRankTotals & { model: string | null })[];
   sessionRanking: (UsageRankTotals & { workspaceId: string; workspaceName?: string })[];
+  otherSessions: { count: number; tokens: number };
+  unattributed: {
+    tokens: number;
+    calls: number;
+    sources: Partial<Record<UsageObservation["source"], { calls: number; tokens: number }>>;
+  };
 }
 
 export interface UsageOverviewResponse extends UsageOverview, UsageSourceStatus {}

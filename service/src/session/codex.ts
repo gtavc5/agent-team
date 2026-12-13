@@ -63,7 +63,7 @@ export { codexProcessEnv, type CodexAuthState, type CodexAuthStatus };
 
 // The panel's tools reach Codex as client-defined tools of this namespace,
 // declared when the thread starts (the thread keeps them across resumes;
-// snap fixture codex/resume) and answered here. A subagent's thread does not
+// snap fixture codex/session-lifecycle) and answered here. A subagent's thread does not
 // get them (codex/tools), so nothing needs refusing to subagents.
 const questionGuidance =
   "In YAAT, use panel.ask_questions when the next step needs a user decision or authorization. Do not use request_user_input_async: YAAT renders it as plain chat text which subsequent tool steps can bury. If functions.exec yields, wait on the same cell until the answer arrives. Do not repeat the question or take dependent actions without an answer. If the tool is unavailable, ask clearly in plain text and end the turn. Optional clarifications may stay in plain text.";
@@ -1131,7 +1131,7 @@ export class CodexSession extends HostSessionBase {
       }
       turn.compactionItems.delete(item.id);
       this.syncSteerTurn();
-      // The compacted-context update can arrive before item/completed (codex/resume).
+      // The compacted-context update can arrive before item/completed (codex/session-lifecycle).
       this.context = turn.context;
       this.emitEvent({
         kind: "compact",

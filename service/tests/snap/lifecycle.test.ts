@@ -65,7 +65,7 @@ it("measures ACP streaming without inventing usage and keeps Pi compaction in th
 });
 
 it("records Codex usage and lifecycle compaction/tool markers by source, thread, turn and step ID", async () => {
-  const { rows, usage } = await fixture("codex", "resume");
+  const { rows, usage } = await fixture("codex", "session-lifecycle");
   const inferred = rows.filter(({ inferenceId }) => inferenceId);
   expect(inferred.map(({ inferenceId }) => inferenceId)).toEqual(usage.map(({ id }) => id));
   expect(inferred.map(({ promptTokens }) => promptTokens)).toEqual(
@@ -74,6 +74,7 @@ it("records Codex usage and lifecycle compaction/tool markers by source, thread,
   const projectedItems = rows.filter(
     ({ marker }) => marker === "toolStart" || marker === "compaction",
   );
+  expect(projectedItems.some(({ marker }) => marker === "toolStart")).toBe(true);
   expect(projectedItems.some(({ marker }) => marker === "compaction")).toBe(true);
 });
 

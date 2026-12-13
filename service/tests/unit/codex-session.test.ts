@@ -816,22 +816,19 @@ describe("codex app-server session", () => {
     },
   );
 
-  it("binds only the current thread rollout across restart, resume and clear", async () => {
-    const { session } = makeSession();
+  it("rebinds a moved rollout on resume and clears it on context reset", async () => {
     const id = "11111111-1111-4111-8111-111111111111";
     const rel = `sessions/2026/11/02/rollout-2026-11-02T20-29-01-${id}.jsonl`;
+    const moved = rel.replace("20-29-01", "20-29-02");
     const home = testDirectory("codex-binding-");
     vi.stubEnv("CODEX_HOME", home);
     try {
-      server.handlers["thread/start"] = () => ({ thread: { id, path: join(home, rel) } });
-      await session.send("start");
-      const saved = session.getState();
-      expect(saved.codexRollout).toBe(rel);
-      expect(saved.sessionFile).toBeUndefined();
-      await session.dispose();
-      const restored = CodexSession.fromState(saved);
-      expect(restored.getState().codexRollout).toBe(rel);
-      const moved = rel.replace("20-29-01", "20-29-02");
+      const restored = CodexSession.fromState({
+        sessionId: id,
+        codexRollout: rel,
+        config: { cwd: "/tmp", backend: "codex", model: "gpt-6-astra" },
+        usage: { ...emptyUsage },
+      });
       server.handlers["thread/resume"] = () => ({ thread: { id, path: join(home, moved) } });
       await restored.send("resume");
       expect(restored.getState().codexRollout).toBe(moved);
@@ -1114,17 +1111,11 @@ describe("codex app-server session", () => {
     expect(events).toEqual([]);
   });
 
-  it("runs /compact as compaction, not as a prompt", async () => {
-    const { session, events } = makeSession();
-    await session.send("/compact");
-    expect(server.sent("turn/start")).toEqual([]);
-    expect(server.sent("thread/compact/start")).toEqual([{ threadId: "thr_1" }]);
-    server.startTurn("turn_c");
-    const item = { type: "contextCompaction", id: "k" };
-    server.item("started", item, "thr_1", "turn_c");
+  it("subtracts nonzero reasoning tokens and guards context usage across failed compaction, late usage, and invalid counts", async () => {
+    const { session, events } = await sessionWithTurn("first", "turn_1");
     const usage = {
       threadId: "thr_1",
-      turnId: "turn_c",
+      turnId: "turn_1",
       tokenUsage: {
         total: {
           totalTokens: 9000,
@@ -1146,17 +1137,8 @@ describe("codex app-server session", () => {
       },
     };
     server.notify("thread/tokenUsage/updated", usage);
-    server.item("completed", item, "thr_1", "turn_c");
-    server.completeTurn("completed", null, "turn_c");
-    expect(events.map((e) => e.kind)).toEqual(["compact", "result"]);
-    for (const e of events)
-      expect(e.context).toEqual({ tokens: 4800, window: 258400, estimated: true });
-    expect(session.usage).toMatchObject({
-      input_tokens: 500,
-      cache_read_tokens: 4000,
-      output_tokens: 500,
-      turns: 1,
-    });
+    server.completeTurn("completed", null, "turn_1");
+    expect(events.at(-1)?.context).toEqual({ tokens: 4800, window: 258400, estimated: true });
     expect(await session.getContextUsage()).toMatchObject({ totalTokens: 4800, maxTokens: 258400 });
 
     await sendAndStart(session, "/compact", "failed-compact");

@@ -335,6 +335,31 @@ it("keeps pre-snapshot names, disables deleted last workspace after snapshot, an
   expect(deletedButtons.every((b) => b.disabled)).toBe(true);
   unmount();
 });
+
+it.each([
+  ["missing otherSessions", { otherSessions: undefined }],
+  ["non-integer otherSessions count", { otherSessions: { count: 1.5, tokens: 0 } }],
+  ["negative otherSessions count", { otherSessions: { count: -1, tokens: 0 } }],
+  ["negative otherSessions tokens", { otherSessions: { count: 1, tokens: -5 } }],
+  ["missing unattributed", { unattributed: undefined }],
+  ["non-integer unattributed calls", { unattributed: { tokens: 0, calls: 1.5, sources: {} } }],
+  ["non-object unattributed sources", { unattributed: { tokens: 0, calls: 0, sources: [] } }],
+  [
+    "unknown unattributed source key",
+    { unattributed: { tokens: 10, calls: 1, sources: { unknown: { calls: 1, tokens: 10 } } } },
+  ],
+  [
+    "invalid unattributed source entry",
+    { unattributed: { tokens: 10, calls: 1, sources: { pi: { calls: 1, tokens: -1 } } } },
+  ],
+] as const)("rejects malformed %s before caching", async (_label, patch) => {
+  const { unmount } = mountDash(okFetch(patch));
+  expect(await screen.findByText(/Could not load usage\. Use Refresh to try again\./)).toBeTruthy();
+  unmount();
+
+  mountDash(seqFetch(deferred<Response>().promise));
+  expect(screen.getByText("Loading usage…")).toBeTruthy();
+});
 describe("SessionContext", () => {
   type CtxStep = SessionContextResponse["timeline"]["steps"][number];
   type CtxBrowser = NonNullable<SessionContextResponse["browser"]>;
@@ -600,6 +625,84 @@ describe("SessionContext", () => {
     expect(
       container.querySelector('circle[data-bucket="Compaction"]')?.getAttribute("stroke"),
     ).toBe("var(--timing-compaction)");
+  });
+  it("renders Codex elapsed timing as Model & other + Elapsed without 0 calls or an empty Duration toggle", async () => {
+    const timing: SessionContextResponse["timing"] = {
+      ...ctxTiming,
+      available: true,
+      mode: "2-part",
+      basis: "elapsed",
+      totalActiveMs: 100_000,
+      decodeMs: 53_100,
+      decodeCalls: 0,
+      toolMs: 46_900,
+      toolRuns: 12,
+    };
+    const codexStep = {
+      ...ctxStep(1),
+      durationMs: null,
+      ttftMs: null,
+      decodeMs: null,
+      toolMs: null,
+    };
+    const request = ctxFetch(() =>
+      res([codexStep], {
+        sourceKind: "codex",
+        timing,
+        summary: { ...ctxSummary, totalTurns: 2 },
+      }),
+    );
+    const { container, unmount } = renderCtx(request);
+    const modelRow = (
+      await screen.findByText("Model & other", { exact: true })
+    ).closest<HTMLElement>(".ctx-tg-row")!;
+    expect(within(modelRow).getByText("53.1%")).toBeTruthy();
+    expect(within(modelRow).queryByText(/calls/)).toBeNull();
+    expect(screen.getByText("Observed · 2 turns · 12 tools")).toBeTruthy();
+    expect(screen.getByText("Elapsed")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Duration" })).toBeNull();
+    const timelinePane = container.querySelector<HTMLElement>(
+      'section[aria-label="Context timeline"]',
+    )!;
+    // Only the left token axis should render; no empty 0s-5s duration axis or polyline.
+    expect(timelinePane.querySelectorAll(".ctx-tl-axis")).toHaveLength(1);
+    expect(timelinePane.querySelector("polyline")).toBeNull();
+    expect(container.querySelectorAll("circle[data-bucket]")).toHaveLength(2);
+    unmount();
+  });
+  it("renders partial timing without a fake 100% ring or percentage", async () => {
+    const timing: SessionContextResponse["timing"] = {
+      ...ctxTiming,
+      available: true,
+      mode: "2-part",
+      basis: "partial",
+      totalActiveMs: 42_000,
+      decodeMs: null,
+      decodeCalls: 0,
+      toolMs: 42_000,
+      toolRuns: 7,
+    };
+    const codexStep = {
+      ...ctxStep(1),
+      durationMs: null,
+      ttftMs: null,
+      decodeMs: null,
+      toolMs: null,
+    };
+    const request = ctxFetch(() => res([codexStep], { sourceKind: "codex", timing }));
+    const { container, unmount } = renderCtx(request);
+    const toolRow = (await screen.findByText("Tool runs", { exact: true })).closest<HTMLElement>(
+      ".ctx-tg-row",
+    )!;
+    const timingPane = container.querySelector<HTMLElement>('section[aria-label="Timing stats"]')!;
+    expect(within(toolRow).getByText("42s · 7 runs")).toBeTruthy();
+    expect(within(toolRow).getByText("—")).toBeTruthy();
+    expect(within(timingPane).queryByText("100.0%")).toBeNull();
+    expect(within(timingPane).queryByText("100%")).toBeNull();
+    expect(within(timingPane).getByText("Partial · 7 tools · model n/a")).toBeTruthy();
+    expect(within(timingPane).getByText("Partial")).toBeTruthy();
+    expect(timingPane.querySelectorAll("circle[data-bucket]")).toHaveLength(0);
+    unmount();
   });
   it("keeps retired epochs reachable while current Codex context is unavailable, scopes requests and raw items, surfaces the retention cap, and resets on agent switches", async () => {
     const retiredEpochs: SessionContextResponse["epochs"] = Array.from({ length: 15 }, (_, i) => ({

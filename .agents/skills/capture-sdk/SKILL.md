@@ -33,8 +33,8 @@ Each fixture has three files under `service/tests/snap/<backend>/`: `<name>.ts` 
 ## Record: Codex
 
 ```bash
-npm run capture -- codex commands                              # writes service/tests/snap/codex/commands.jsonl
-npm run summarize -- service/tests/snap/codex/commands.jsonl   # folds consecutive Codex deltas
+npm run capture -- codex session-lifecycle                     # writes service/tests/snap/codex/session-lifecycle.jsonl (+ .rollout.jsonl for paired fixtures)
+npm run summarize -- service/tests/snap/codex/session-lifecycle.jsonl   # folds consecutive Codex deltas
 ```
 
 - **Steps & options:** `send`, `wait`, `end`, `abort`, `interrupt`, `compact`, `requeued`, plus `tools` (`dynamicTools`), `instructions`, `options`, and `files`. A `send` mid-turn is `turn/steer`; `end` restarts the app-server and resumes the thread.

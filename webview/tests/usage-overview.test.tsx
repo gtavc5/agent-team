@@ -252,16 +252,76 @@ it("summarises KPIs, omits zero Reported cost, compacts cache-read subtitle, and
   expect(screen.queryByText("Reported")).toBeNull();
 });
 
-it("opens ranked sessions, disables deleted workspaces, and shows the unattributed remainder", () => {
+it("opens ranked sessions, disables deleted workspaces, and renders workspace tail footer and unattributed header", () => {
   const firstRanking = overview.sessionRanking.slice(0, 1);
-  const { container, props } = mount({ data: mkData({ sessionRanking: firstRanking }) });
+  const { container, props, rerender } = mount({
+    data: mkData({ sessionRanking: firstRanking }),
+  });
   const ranking = pane(container, "session");
   fireEvent.click(ranking.getByRole("button", { name: /^Design workspace/ }));
   expect(props.onSessionSelect).toHaveBeenCalledWith(ws123);
   expect(container.querySelector(".usage-rank-foot")?.textContent).toContain(
-    "Unattributed / unranked sessions",
+    "All 1 workspace listed",
   );
-  expect(container.querySelector(".usage-rank-foot strong")?.textContent).toBe("6");
+  expect(container.querySelector(".usage-rank-foot strong")?.textContent).toBe("0");
+  expect(container.querySelector(".usage-rank-unattributed")).toBeNull();
+
+  rerender(el(mkProps()));
+  expect(container.querySelector(".usage-rank-foot")?.textContent).toContain(
+    "All 2 workspaces listed",
+  );
+  expect(container.querySelector(".usage-rank-foot strong")?.textContent).toBe("0");
+
+  rerender(el(mkProps({ data: mkData({ otherSessions: { count: 1, tokens: 450 } }) })));
+  expect(container.querySelector(".usage-rank-foot")?.textContent).toContain("Other 1 workspace");
+  expect(container.querySelector(".usage-rank-foot strong")?.textContent).toBe("450");
+
+  rerender(
+    el(
+      mkProps({
+        data: mkData({
+          otherSessions: { count: 3, tokens: 12_400 },
+          unattributed: {
+            tokens: 48_200,
+            calls: 3,
+            sources: {
+              codex: { calls: 1, tokens: 8_200 },
+              pi: { calls: 2, tokens: 40_000 },
+            },
+          },
+        }),
+      }),
+    ),
+  );
+  expect(container.querySelector(".usage-rank-foot")?.textContent).toContain("Other 3 workspaces");
+  expect(container.querySelector(".usage-rank-foot strong")?.textContent).toBe("12.4K");
+  const warn = container.querySelector<HTMLElement>(".usage-rank-unattributed")!;
+  expect(warn).toBeTruthy();
+  expect(warn.textContent).toBe("48.2K unattributed");
+  expect(warn.tabIndex).toBe(0);
+  expect(warn.getAttribute("title")).toBe(
+    "3 unattributed calls · pi (2 calls, 40K), codex (1 call, 8.2K)",
+  );
+  expect(warn.getAttribute("aria-label")).toBe(
+    "3 unattributed calls · pi (2 calls, 40K), codex (1 call, 8.2K)",
+  );
+
+  // Zero-token unattributed calls still show the warning indicator.
+  rerender(
+    el(
+      mkProps({
+        data: mkData({
+          sessionRanking: [],
+          unattributed: { tokens: 0, calls: 1, sources: { acp: { calls: 1, tokens: 0 } } },
+        }),
+      }),
+    ),
+  );
+  expect(screen.getByText("No session totals returned")).toBeTruthy();
+  expect(container.querySelector(".usage-rank-foot")).toBeNull();
+  const zeroWarn = container.querySelector<HTMLElement>(".usage-rank-unattributed")!;
+  expect(zeroWarn.textContent).toBe("0 unattributed");
+  expect(zeroWarn.getAttribute("title")).toBe("1 unattributed call · acp (1 call, 0)");
 
   const archivedWs = [{ id: "ws-123456789", archivedAt: jun(3) }];
   const archived = mount({ workspaces: archivedWs });

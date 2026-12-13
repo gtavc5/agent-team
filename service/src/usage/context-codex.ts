@@ -4,7 +4,8 @@ import type * as SC from "../../../shared/session-context";
 import { codexContextWindow, codexModelId } from "../config/presets";
 import type { SessionState } from "../session/types";
 import { isTokenCount } from "../session/usage-observation";
-import { codexRolloutBinding, hostPaths } from "../storage/host-paths";
+import { codexRolloutBinding, hostPaths, isCodexThreadUuid } from "../storage/host-paths";
+import { withReadOnlySqliteUnderRoot } from "../storage/regular";
 import {
   CONTROL_CHAR,
   MAX_PARAM_LENGTH,
@@ -82,8 +83,9 @@ function inference(
   };
 }
 
-function summarize(steps: Step[]) {
+function summarize(steps: Step[], compactionCount = 0) {
   const s = shared.emptySummary();
+  s.compactionCount = compactionCount;
   for (const step of steps) {
     s.totalSteps++;
     s.totalTurns = Math.max(s.totalTurns, step.turn ?? 0);
@@ -93,7 +95,8 @@ function summarize(steps: Step[]) {
     s.cumulativeOutput += step.outputTokens ?? 0;
     s.livePromptTokens = step.promptTokens;
     s.peakPromptTokens = Math.max(s.peakPromptTokens ?? 0, step.promptTokens ?? 0);
-    if (step.event === "model") s.modelSwitchCount++;
+    const previous = steps[step.step - 2]?.model;
+    if (previous && step.model && previous !== step.model) s.modelSwitchCount++;
     s.hasRecordedSystem ||= step.categories.some((c) => c.id === "system");
   }
   const prompt = s.cumulativeInput + s.cumulativeCacheRead + s.cumulativeCacheWrite;
@@ -132,7 +135,138 @@ function blocks(value: unknown) {
   return { text: sanitized(parts.join("\n")), images };
 }
 
+const toolTypes = new Set([
+  "CommandExecution",
+  "DynamicToolCall",
+  "FileChange",
+  "ImageView",
+  "CollabAgentToolCall",
+  "McpToolCall",
+  "WebSearch",
+  "ImageGeneration",
+  "Sleep",
+]);
+
+class Timing {
+  private readonly tools = new Map<string, { interval: shared.TimeInterval; turnId: string }>();
+  private readonly compactions = new Map<
+    string,
+    { interval: shared.TimeInterval; turnId: string }
+  >();
+  private readonly turnStarts = new Map<string, number>();
+  private readonly completedTurns = new Map<string, number>();
+
+  turnStarted(p: Rec, timestamp: number | null) {
+    const turnId = str(p.turn_id);
+    if (turnId && timestamp !== null && !this.turnStarts.has(turnId)) {
+      this.turnStarts.set(turnId, timestamp);
+    }
+  }
+
+  turnEnded(p: Rec, timestamp: number | null) {
+    const turnId = str(p.turn_id);
+    if (!turnId || this.completedTurns.has(turnId)) return;
+    const nativeDuration =
+      typeof p.duration_ms === "number" && Number.isSafeInteger(p.duration_ms) && p.duration_ms >= 0
+        ? p.duration_ms
+        : null;
+    const start = this.turnStarts.get(turnId);
+    const spanDuration =
+      start !== undefined && timestamp !== null && timestamp >= start ? timestamp - start : null;
+    const duration = nativeDuration ?? spanDuration;
+    if (duration !== null) this.completedTurns.set(turnId, duration);
+  }
+
+  completed(p: Rec) {
+    const { item, started_at_ms: start, completed_at_ms: end } = p;
+    if (
+      !record(item) ||
+      !str(item.id) ||
+      typeof start !== "number" ||
+      typeof end !== "number" ||
+      !Number.isSafeInteger(start) ||
+      !Number.isSafeInteger(end) ||
+      end < start
+    )
+      return;
+    const runs =
+      item.type === "ContextCompaction"
+        ? this.compactions
+        : toolTypes.has(str(item.type))
+          ? this.tools
+          : null;
+    const id = str(item.id);
+    if (runs && !runs.has(id)) runs.set(id, { interval: [start, end], turnId: str(p.turn_id) });
+  }
+
+  summary(): SC.SessionContextTiming {
+    const compEntries = [...this.compactions.values()];
+    const toolEntries = [...this.tools.values()];
+    const compInts = compEntries.map((entry) => entry.interval);
+    const toolInts = toolEntries.map((entry) => entry.interval);
+    // Single-point attribution priority: Compaction > Tool runs > Model & other.
+    const compactionMs = shared.unionIntervalMs(compInts);
+    const compAndToolMs = shared.unionIntervalMs([...compInts, ...toolInts]);
+    const toolOnlyMs = compAndToolMs - compactionMs;
+
+    let turnElapsedMs = 0;
+    let hasTurnElapsed = false;
+    for (const duration of this.completedTurns.values()) {
+      turnElapsedMs += duration;
+      hasTurnElapsed = true;
+    }
+    // Bound any still-open turn that already produced completed items so those items
+    // are attributed to the open turn instead of subtracted from earlier completed turns.
+    const openTurnMaxEnd = new Map<string, number>();
+    for (const entry of [...compEntries, ...toolEntries]) {
+      if (!entry.turnId || this.completedTurns.has(entry.turnId)) continue;
+      const prev = openTurnMaxEnd.get(entry.turnId) ?? -Infinity;
+      if (entry.interval[1] > prev) openTurnMaxEnd.set(entry.turnId, entry.interval[1]);
+    }
+    for (const [turnId, maxEnd] of openTurnMaxEnd) {
+      const start = this.turnStarts.get(turnId);
+      if (start !== undefined && maxEnd >= start) {
+        turnElapsedMs += maxEnd - start;
+        hasTurnElapsed = true;
+      }
+    }
+
+    if (!hasTurnElapsed && !toolInts.length && !compInts.length) return shared.emptyTiming();
+    if (!hasTurnElapsed) {
+      return {
+        ...shared.emptyTiming(),
+        available: true,
+        mode: "2-part",
+        basis: "partial",
+        totalActiveMs: compAndToolMs,
+        toolMs: toolOnlyMs,
+        toolRuns: toolInts.length,
+        compactionMs: compInts.length ? compactionMs : null,
+        compactionRuns: compInts.length,
+      };
+    }
+
+    const totalElapsedMs = Math.max(turnElapsedMs, compAndToolMs);
+    return {
+      ...shared.emptyTiming(),
+      available: true,
+      mode: "2-part",
+      basis: "elapsed",
+      totalActiveMs: totalElapsedMs,
+      decodeMs: totalElapsedMs - compAndToolMs,
+      decodeCalls: 0,
+      toolMs: toolOnlyMs,
+      toolRuns: toolInts.length,
+      compactionMs: compInts.length ? compactionMs : null,
+      compactionRuns: compInts.length,
+    };
+  }
+}
+
 class Prompt {
+  epoch = 0;
+  private readonly stepEpochs: number[] = [];
+  private readonly itemEpochs = new Map<string, number>();
   private readonly totals = { system: 0, schema: 0, user: 0, assistant: 0, tool: 0 };
   private readonly items: SC.SessionContextBrowserItem[] = [];
   private readonly schemas = new Set<string>();
@@ -187,6 +321,7 @@ class Prompt {
       ...shared.buildPreview(content),
     };
     this.items.push(item);
+    this.itemEpochs.set(id, this.epoch);
     if (step === this.next) this.totals[category] += estimatedTokens;
     else this.pending.push(item);
     if (id === this.wanted)
@@ -206,7 +341,7 @@ class Prompt {
       for (const tool of Array.isArray(group.tools) ? group.tools : [group]) {
         if (!record(tool)) continue;
         const name = str(tool.name),
-          id = "schema:" + name;
+          id = this.epoch ? `epoch:${this.epoch}:schema:${name}` : "schema:" + name;
         if (!name || sanitized(name) !== name || this.schemas.has(name)) continue;
         if (
           id.length > MAX_PARAM_LENGTH ||
@@ -246,8 +381,25 @@ class Prompt {
     this.tools(p.dynamic_tools);
   }
 
+  compact(history: unknown[], message: string, timestamp: number | null) {
+    this.epoch++;
+    for (const category of categories) this.totals[category] = 0;
+    const base = this.items[0];
+    if (base?.id === "system:base") this.totals.system = base.estimatedTokens;
+    this.pending.length = 0;
+    this.calls.clear();
+    this.schemas.clear();
+    this.userSummary = this.replySummary = this.toolSummary = "";
+    this.toolName = null;
+    this.timestamp = timestamp;
+    for (const entry of history) if (record(entry)) this.response(entry, timestamp, true);
+    if (message) this.add("assistant", "compaction", message, this.next);
+  }
+
   // response_item is canonical. event_msg.item_completed mirrors those items.
-  response(p: Rec, timestamp: number | null) {
+  response(p: Rec, timestamp: number | null, replay = false) {
+    // Replacement history is already input, including any prior outputs.
+    const outputStep = replay ? this.next : this.next + 1;
     this.timestamp = timestamp;
     if (this.items.length >= MAX_ITEMS) {
       this.partial = true;
@@ -257,6 +409,9 @@ class Prompt {
       case "additional_tools":
         this.tools(p.tools);
         break;
+      case "agent_message":
+        this.add("assistant", "reply", blocks(p.content), this.next);
+        break;
       case "message": {
         const message = blocks(p.content);
         if (p.role === "developer") this.add("system", "developer", message, this.next);
@@ -265,22 +420,24 @@ class Prompt {
           this.add("user", "user", message, this.next);
         }
         if (p.role === "assistant") {
-          this.replySummary = oneLine(message.text);
-          this.add("assistant", "reply", message, this.next + 1);
+          if (!replay) this.replySummary = oneLine(message.text);
+          this.add("assistant", "reply", message, outputStep);
         }
         break;
       }
       case "reasoning":
-        this.add("assistant", "thinking", blocks(p.summary), this.next + 1);
+        this.add("assistant", "thinking", blocks(p.summary), outputStep);
         break;
       case "function_call":
       case "custom_tool_call": {
         const name = sanitized(str(p.name)).slice(0, 128) || "tool";
         const text = sanitized(name + " " + str(p.arguments ?? p.input));
         if (str(p.call_id)) this.calls.set(digest(str(p.call_id)), { name, step: this.next });
-        this.toolName = name;
-        this.toolSummary = oneLine(text);
-        this.add("assistant", shared.shortToolTag(name), text, this.next + 1);
+        if (!replay) {
+          this.toolName = name;
+          this.toolSummary = oneLine(text);
+        }
+        this.add("assistant", shared.shortToolTag(name), text, outputStep);
         break;
       }
       case "function_call_output":
@@ -290,7 +447,7 @@ class Prompt {
           "tool",
           shared.shortToolTag(call?.name ?? "tool"),
           blocks(p.output),
-          Math.max(this.next, (call?.step ?? 0) + 1),
+          replay ? this.next : Math.max(this.next, (call?.step ?? 0) + 1),
           call?.name,
         );
         break;
@@ -299,6 +456,8 @@ class Prompt {
   }
 
   snapshot(step: Step) {
+    if (this.epoch > (this.stepEpochs.at(-1) ?? 0)) step.event = "compact";
+    this.stepEpochs.push(this.epoch);
     Object.assign(
       step,
       shared.capCategoriesToPrompt(
@@ -320,9 +479,18 @@ class Prompt {
     this.toolName = null;
   }
 
+  visible(id: string, added: number, step: number) {
+    return (
+      added <= step &&
+      (id === "system:base" || this.itemEpochs.get(id) === this.stepEpochs[step - 1])
+    );
+  }
+
   browser(step: Step, total: number): SC.SessionContextBrowser {
     const groups = categories.map((id) => {
-      const items = this.items.filter((item) => item.category === id && item.step <= step.step);
+      const items = this.items.filter(
+        (item) => item.category === id && this.visible(item.id, item.step, step.step),
+      );
       return {
         id,
         name: shared.PI_CATEGORY_NAMES[id],
@@ -342,14 +510,23 @@ class Prompt {
   }
 }
 
+function lookupRollout(root: string, thread: string) {
+  return withReadOnlySqliteUnderRoot(root, join(root, "state_5.sqlite"), (db) => {
+    const rows = db.prepare("SELECT rollout_path FROM threads WHERE id = ? LIMIT 2").all(thread);
+    if (rows.length === 1) return codexRolloutBinding(thread, rows[0].rollout_path);
+  });
+}
+
 function readRollout(session: SessionState, budget: shared.ByteBudget, itemId?: string) {
-  const { sessionId: thread, codexRollout: file } = session;
-  if (!thread || !file || codexRolloutBinding(thread, file) !== file) return;
+  const { sessionId: thread, codexRollout } = session;
+  if (!isCodexThreadUuid(thread)) return;
   const root = hostPaths().codex;
   const steps: Step[] = [];
   const seen = new Set<string>(),
     turns = new Map<string, number>();
   const prompt = new Prompt(itemId);
+  const timing = new Timing();
+  let awaitingCompactionNotice = false;
   let key = "",
     channel: string | null = null,
     window: number | null = null;
@@ -357,6 +534,9 @@ function readRollout(session: SessionState, budget: shared.ByteBudget, itemId?: 
     uncertain = false;
   let checkpoint: ReturnType<typeof usage>;
   try {
+    const file = codexRollout ?? lookupRollout(root, thread);
+    if (!file || codexRolloutBinding(thread, file) !== file) return;
+    let turnContext: { turn: string; model: string } | null = null;
     const scan = shared.scanCompleteLines(
       join(root, file),
       root,
@@ -381,20 +561,54 @@ function readRollout(session: SessionState, budget: shared.ByteBudget, itemId?: 
           prompt.header(p, timestamp);
           return;
         }
-        // Fork histories can contain parent headers and unscoped messages.
-        // Keep only thread-attributed measurements across ambiguous boundaries.
+        const foreign = p.thread_id != null && p.thread_id !== thread;
+        const boundary = row.type === "compacted";
+        const notice = row.type === "event_msg" && p.type === "context_compacted";
+        if (row.type === "event_msg" && (p.type === "task_started" || p.type === "task_complete"))
+          awaitingCompactionNotice = false;
+        if (notice && awaitingCompactionNotice && !foreign) {
+          awaitingCompactionNotice = false;
+          return;
+        }
+        // Only a verified replacement history can restart prompt reconstruction.
         if (
+          foreign ||
           row.type === "session_meta" ||
-          row.type === "compacted" ||
-          p.type === "context_compacted" ||
-          p.type === "thread_rolled_back"
+          boundary ||
+          notice ||
+          p.type === "thread_rolled_back" ||
+          (row.type === "token_usage_record" && p.thread_id !== thread)
         ) {
-          uncertain = partial = true;
           checkpoint = undefined;
+          window = null;
+          turnContext = null;
+          if (
+            boundary &&
+            !foreign &&
+            !uncertain &&
+            Array.isArray(p.replacement_history) &&
+            p.replacement_history.length
+          ) {
+            prompt.compact(p.replacement_history, str(p.message), timestamp);
+            awaitingCompactionNotice = true;
+          } else uncertain = partial = true;
+        } else if (row.type === "event_msg" && p.type === "task_started" && !uncertain) {
+          timing.turnStarted(p, timestamp);
+        } else if (
+          row.type === "event_msg" &&
+          (p.type === "task_complete" || p.type === "turn_aborted") &&
+          !uncertain
+        ) {
+          timing.turnEnded(p, timestamp);
+        } else if (row.type === "event_msg" && p.type === "item_completed" && !uncertain) {
+          timing.completed(p);
+        } else if (row.type === "turn_context" && !uncertain) {
+          const model = str(p.model);
+          turnContext = model ? { turn: str(p.turn_id), model } : null;
         } else if (row.type === "response_item" && !uncertain) {
           prompt.response(p, timestamp);
         } else if (row.type === "event_msg" && p.type === "token_count" && record(p.info)) {
-          if (!checkpoint) return;
+          if (uncertain || !checkpoint) return;
           const last = usage(p.info.last_token_usage);
           if (
             !last ||
@@ -409,11 +623,7 @@ function readRollout(session: SessionState, budget: shared.ByteBudget, itemId?: 
           if (isTokenCount(p.info.model_context_window) && p.info.model_context_window > 0)
             window = p.info.model_context_window;
         } else if (row.type === "token_usage_record") {
-          if (p.thread_id !== thread) {
-            uncertain = partial = true;
-            checkpoint = undefined;
-            return;
-          }
+          awaitingCompactionNotice = false;
           const counts = usage(p.usage);
           if (!counts || !str(p.response_id) || !str(p.turn_id)) {
             partial = true;
@@ -427,9 +637,13 @@ function readRollout(session: SessionState, budget: shared.ByteBudget, itemId?: 
           }
           seen.add(id);
           checkpoint = counts;
-          const turn = digest(str(p.turn_id));
+          const turnId = str(p.turn_id);
+          const turn = digest(turnId);
           if (!turns.has(turn)) turns.set(turn, turns.size + 1);
-          const step = inference(steps, id, str(p.model) || null, timestamp, counts);
+          // Older rollouts record the model only on turn_context, sometimes without a turn ID.
+          if (turnContext && !turnContext.turn) turnContext.turn = turnId;
+          const model = str(p.model) || (turnContext?.turn === turnId ? turnContext.model : null);
+          const step = inference(steps, id, model, timestamp, counts);
           if (steps.at(-1)?.model !== step.model) window = null;
           step.turn = turns.get(turn)!;
           if (!uncertain) prompt.snapshot(step);
@@ -444,6 +658,8 @@ function readRollout(session: SessionState, budget: shared.ByteBudget, itemId?: 
       key,
       channel,
       window,
+      compactionCount: prompt.epoch,
+      timing: timing.summary(),
       prompt: uncertain ? null : prompt,
       partial:
         partial ||
@@ -540,8 +756,8 @@ export function readCodexContext(
     model: latest,
     channel,
     contextWindow: shared.inferContextWindow(latest, rollout?.window ?? configured),
-    summary: summarize(steps),
-    timing: shared.emptyTiming(),
+    summary: summarize(steps, rollout?.compactionCount),
+    timing: rollout?.timing ?? shared.emptyTiming(),
     timeline: q.browserOnly
       ? { ...shared.emptyTimeline(), totalSteps: steps.length }
       : shared.sliceTimelineSteps(steps, q.beforeStep, q.limit),
@@ -563,5 +779,7 @@ export function readCodexContextItem(
   const step = q.step ?? result.steps.length;
   if (step > result.steps.length) throw new RangeError("Step out of range");
   const body = result.prompt?.body;
-  return body && body.step <= step ? { ...body, sessionKey: result.key } : null;
+  return body && result.prompt?.visible(body.itemId, body.step, step)
+    ? { ...body, sessionKey: result.key }
+    : null;
 }

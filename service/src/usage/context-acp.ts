@@ -1,9 +1,11 @@
+import { join } from "node:path";
 import type * as SC from "../../../shared/session-context";
 import type { UsageObservation } from "../../../shared/usage";
 import { readLifecycle } from "../session/lifecycle";
 import { readAcpBindings } from "../storage/acp-registry";
 import * as layout from "../storage/layout";
 import * as regular from "../storage/regular";
+import { decodeAcpStepTiming, type AcpStepTiming } from "./acp";
 import * as shared from "./context-shared";
 import {
   OBSERVATION_SELECT,
@@ -47,7 +49,12 @@ export interface AcpContextResult {
 
 type JsonRecord = shared.JsonRecord;
 type TranscriptRow = { step_index: number; type: string; [key: string]: unknown };
-type ToolBit = { name: string; summary: string; durationMs: number | null };
+type ToolBit = {
+  name: string;
+  summary: string;
+  durationMs: number | null;
+  interval: shared.TimeInterval | null;
+};
 type PiCompaction = {
   id: string;
   details?: JsonRecord;
@@ -56,9 +63,18 @@ type PiCompaction = {
   previousAcpSessionId: string | null;
 };
 type PiEvents = { compactions: PiCompaction[]; contextEditCount: number; partial: boolean };
-type Segment = { id: string; rows: TranscriptRow[]; compactBefore: boolean };
+type Segment = {
+  id: string;
+  rows: TranscriptRow[];
+  compactBefore: boolean;
+  stepTimings: Map<number, AcpStepTiming> | null;
+};
 type ChainOptions = Pick<AcpContextReadOptions, "baseDir" | "sessionFile" | "acpSessionIds">;
 type Chain = { segments: Segment[]; pi: PiEvents; sessionKey: string; partial: boolean };
+
+const MAX_ACP_STEP_METADATA_BYTES = 4 * 1024 * 1024;
+const MAX_ACP_DB_TIMING_ROWS = 100_000;
+const MAX_ACP_DB_STEP_DURATION_MS = 3_600_000;
 
 const NO_RECORDS_REASON = "No ACP transcript or usage records found for this session.";
 const HOST_PREVIEW =
@@ -113,12 +129,51 @@ function stripTimingPrefix(content: string): string {
   return text;
 }
 
-function toolDurationMs(content: string): number | null {
+function toolTimingFromTranscript(
+  content: string,
+): { durationMs: number; interval: shared.TimeInterval } | null {
   const created = tsOf(content.match(/^Created At:\s*(.+)$/m)?.[1]);
   const completed = tsOf(content.match(/^Completed At:\s*(.+)$/m)?.[1]);
   if (created === null || completed === null) return null;
-  const duration = completed - created;
-  return duration >= 0 && duration <= 1_800_000 ? duration : null;
+  const durationMs = completed - created;
+  return durationMs >= 0 && durationMs <= 1_800_000
+    ? { durationMs, interval: [created, completed] }
+    : null;
+}
+
+function readSegmentStepTimings(
+  baseDir: string,
+  segmentId: string,
+): Map<number, AcpStepTiming> | null {
+  const { root, acpConversationsDir } = layout.yaatLayout(baseDir);
+  const dbPath = join(acpConversationsDir, `${segmentId}.db`);
+  try {
+    return regular.withReadOnlySqliteUnderRoot(root, dbPath, (db) => {
+      if (
+        !db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'steps'").get()
+      ) {
+        return null;
+      }
+      const timings = new Map<number, AcpStepTiming>();
+      const rows = db
+        .prepare(
+          `SELECT idx,
+            CASE WHEN typeof(metadata) = 'blob' AND length(metadata) <= ? THEN metadata END AS metadata
+          FROM steps ORDER BY idx LIMIT ?`,
+        )
+        .iterate(MAX_ACP_STEP_METADATA_BYTES, MAX_ACP_DB_TIMING_ROWS);
+      for (const row of rows) {
+        const idx = Number(row.idx);
+        const metadata = row.metadata;
+        if (!isSafeNonNegativeInt(idx) || !(metadata instanceof Uint8Array)) continue;
+        const decoded = decodeAcpStepTiming(metadata);
+        if (decoded) timings.set(idx, decoded);
+      }
+      return timings.size > 0 ? timings : null;
+    });
+  } catch {
+    return null;
+  }
 }
 
 function summaryFrom(source: JsonRecord): string | null {
@@ -448,6 +503,7 @@ function scanChain(
   pinned: regular.PinnedDir,
   resolved: ReturnType<typeof resolveChain>,
   budget: shared.ByteBudget,
+  baseDir?: string,
 ): Chain {
   const segments: Segment[] = [];
   let { partial } = resolved;
@@ -457,7 +513,8 @@ function scanChain(
     const boundaries = resolved.retired.get(id);
     const rows = boundaries ? withoutCheckpointTail(parsed.rows, boundaries) : parsed.rows;
     partial ||= parsed.partial || (Boolean(boundaries) && rows.length === 0);
-    segments.push({ id, rows, compactBefore });
+    const stepTimings = baseDir && rows.length > 0 ? readSegmentStepTimings(baseDir, id) : null;
+    segments.push({ id, rows, compactBefore, stepTimings });
     if (rows.some((row) => row.type === "PLANNER_RESPONSE")) compactBefore = false;
     if (boundaries) compactBefore = true;
     if (budget.exceeded) break;
@@ -664,27 +721,63 @@ interface ProjectedAcpTranscript {
 }
 
 function summarizeAcpTiming(totals: {
+  hasThreePart: boolean;
+  ttftMsSum: number;
+  ttftCalls: number;
   decodeMsSum: number;
   decodeCalls: number;
-  timingToolMs: number;
+  fallbackModelMsSum: number;
+  fallbackModelCalls: number;
+  toolIntervals: readonly shared.TimeInterval[];
   timingToolRuns: number;
-  tpsOutput: number;
-  tpsModelMs: number;
+  tps3Output: number;
+  tps3DecodeMs: number;
+  tps2Output: number;
+  tps2ModelMs: number;
 }): SC.SessionContextTiming {
-  if (totals.decodeCalls <= 0 && totals.timingToolRuns <= 0) return shared.emptyTiming();
+  const {
+    hasThreePart,
+    ttftMsSum,
+    ttftCalls,
+    decodeMsSum,
+    decodeCalls,
+    fallbackModelMsSum,
+    fallbackModelCalls,
+    toolIntervals,
+    timingToolRuns,
+    tps3Output,
+    tps3DecodeMs,
+    tps2Output,
+    tps2ModelMs,
+  } = totals;
+  if (!hasThreePart && fallbackModelCalls <= 0 && timingToolRuns <= 0) return shared.emptyTiming();
+  const toolMs = shared.unionIntervalMs(toolIntervals);
+  const hasModelTiming = hasThreePart || fallbackModelCalls > 0;
+  const tpsTokens = hasThreePart ? tps3Output : tps2Output;
+  const tpsDurMs = hasThreePart ? tps3DecodeMs : tps2ModelMs;
+  const tps = tpsDurMs > 0 ? tpsTokens / (tpsDurMs / 1000) : null;
   return {
     ...shared.emptyTiming(),
     available: true,
-    mode: "2-part",
-    totalActiveMs: totals.decodeMsSum + totals.timingToolMs,
-    ttftMs: null,
-    ttftCalls: 0,
-    decodeMs: totals.decodeCalls > 0 ? totals.decodeMsSum : null,
-    decodeCalls: totals.decodeCalls,
-    toolMs: totals.timingToolMs,
-    toolRuns: totals.timingToolRuns,
-    tps: totals.tpsModelMs > 0 ? totals.tpsOutput / (totals.tpsModelMs / 1000) : null,
-    tpsBasis: totals.tpsModelMs > 0 ? "output / model" : null,
+    mode: hasThreePart ? "3-part" : "2-part",
+    basis: hasModelTiming ? "active" : "partial",
+    totalActiveMs: hasThreePart
+      ? ttftMsSum + decodeMsSum + fallbackModelMsSum + toolMs
+      : fallbackModelMsSum + toolMs,
+    ttftMs: hasThreePart && ttftCalls > 0 ? ttftMsSum : null,
+    ttftCalls: hasThreePart ? ttftCalls : 0,
+    decodeMs: hasThreePart
+      ? decodeCalls > 0
+        ? decodeMsSum
+        : null
+      : fallbackModelCalls > 0
+        ? fallbackModelMsSum
+        : null,
+    decodeCalls: hasThreePart ? decodeCalls : fallbackModelCalls,
+    toolMs,
+    toolRuns: timingToolRuns,
+    tps,
+    tpsBasis: tps === null ? null : hasThreePart ? "output / decode" : "output / model",
   };
 }
 
@@ -707,13 +800,22 @@ function projectTranscriptChain(chain: Chain): ProjectedAcpTranscript {
   let currentCalls: JsonRecord[] = [];
   let acceptingTools = false;
   let postPlannerToolCount = 0;
+  let plannerHasDbTiming = false;
+  let stepToolIntervals: shared.TimeInterval[] = [];
   let pendingTools: ToolBit[] = [];
-  let timingToolMs = 0;
+  const allToolIntervals: shared.TimeInterval[] = [];
   let timingToolRuns = 0;
+  let hasThreePart = false;
+  let ttftMsSum = 0;
+  let ttftCalls = 0;
   let decodeMsSum = 0;
   let decodeCalls = 0;
-  let tpsOutput = 0;
-  let tpsModelMs = 0;
+  let fallbackModelMsSum = 0;
+  let fallbackModelCalls = 0;
+  let tps3Output = 0;
+  let tps3DecodeMs = 0;
+  let tps2Output = 0;
+  let tps2ModelMs = 0;
   let plannerItem: SC.SessionContextBrowserItem | null = null;
   let plannerLabelPending = false;
 
@@ -742,6 +844,8 @@ function projectTranscriptChain(chain: Chain): ProjectedAcpTranscript {
       toolAcc = 0;
       hostOverhead = 0;
       acceptingTools = false;
+      plannerHasDbTiming = false;
+      stepToolIntervals = [];
       currentUserSummary = "";
       pendingTools = [];
       contextStart = items.length;
@@ -787,6 +891,8 @@ function projectTranscriptChain(chain: Chain): ProjectedAcpTranscript {
         userAcc += estimateTextTokens(content);
       }
       acceptingTools = false;
+      plannerHasDbTiming = false;
+      stepToolIntervals = [];
       previewText = row.type === "USER_INPUT" ? cleaned : content;
       category = "user";
       tag = row.type === "USER_INPUT" ? "user" : row.type === "CHECKPOINT" ? "compact" : "system";
@@ -836,9 +942,58 @@ function projectTranscriptChain(chain: Chain): ProjectedAcpTranscript {
       const calls = Array.isArray(row.tool_calls) ? (row.tool_calls as JsonRecord[]) : [];
       const contentSummary = shared.summarizeOneLine(content);
       const thinkingSummary = shared.summarizeOneLine(thinking);
-      const pendingToolMs = pendingTools.some((tool) => tool.durationMs !== null)
-        ? pendingTools.reduce((sum, tool) => sum + (tool.durationMs ?? 0), 0)
-        : null;
+
+      // Prefer native DB CortexStepMetadata (created_at -> viewable_at -> finished_generating_at).
+      // This covers all planner steps including final text replies with zero overlap against tool started_at..completed_at.
+      let stepTtftMs: number | null = null;
+      let stepDecodeMs: number | null = null;
+      let stepFallbackModelMs: number | null = null;
+      plannerHasDbTiming = false;
+      const dbTiming = segment.stepTimings?.get(row.step_index) ?? null;
+      if (
+        dbTiming?.createdAt != null &&
+        dbTiming.finishedGeneratingAt != null &&
+        dbTiming.finishedGeneratingAt >= dbTiming.createdAt
+      ) {
+        const modelTotalMs = dbTiming.finishedGeneratingAt - dbTiming.createdAt;
+        if (modelTotalMs <= MAX_ACP_DB_STEP_DURATION_MS) {
+          if (
+            dbTiming.viewableAt != null &&
+            dbTiming.viewableAt >= dbTiming.createdAt &&
+            dbTiming.finishedGeneratingAt >= dbTiming.viewableAt
+          ) {
+            stepTtftMs = dbTiming.viewableAt - dbTiming.createdAt;
+            stepDecodeMs = dbTiming.finishedGeneratingAt - dbTiming.viewableAt;
+            hasThreePart = true;
+            ttftMsSum += stepTtftMs;
+            ttftCalls++;
+            decodeMsSum += stepDecodeMs;
+            decodeCalls++;
+            if (outputTokens !== null && stepDecodeMs > 0) {
+              tps3Output += outputTokens;
+              tps3DecodeMs += stepDecodeMs;
+            }
+          } else {
+            stepFallbackModelMs = modelTotalMs;
+            fallbackModelMsSum += modelTotalMs;
+            fallbackModelCalls++;
+            if (outputTokens !== null && modelTotalMs > 0) {
+              tps2Output += outputTokens;
+              tps2ModelMs += modelTotalMs;
+            }
+          }
+          plannerHasDbTiming = true;
+          itemDurationMs = modelTotalMs;
+        }
+      }
+
+      stepToolIntervals = pendingTools.flatMap((tool) => (tool.interval ? [tool.interval] : []));
+      const pendingToolMs =
+        stepToolIntervals.length > 0 ? shared.unionIntervalMs(stepToolIntervals) : null;
+      const stepModelMs =
+        stepTtftMs !== null && stepDecodeMs !== null
+          ? stepTtftMs + stepDecodeMs
+          : stepFallbackModelMs;
       const pendingFirstSummary = pendingTools[0]?.summary ?? "";
       steps.push({
         ...blankStep(),
@@ -864,8 +1019,13 @@ function projectTranscriptChain(chain: Chain): ProjectedAcpTranscript {
           .map((tool) => tool.summary)
           .filter((summary) => summary.length > 0)
           .join("; "),
+        ttftMs: stepTtftMs,
+        decodeMs: stepDecodeMs ?? stepFallbackModelMs,
         toolMs: pendingToolMs,
-        durationMs: pendingToolMs,
+        durationMs:
+          stepModelMs === null && pendingToolMs === null
+            ? null
+            : (stepModelMs ?? 0) + (pendingToolMs ?? 0),
         replySummary: contentSummary || thinkingSummary,
       });
       label = contentSummary || thinkingSummary || pendingFirstSummary || "Assistant reply";
@@ -886,29 +1046,55 @@ function projectTranscriptChain(chain: Chain): ProjectedAcpTranscript {
           ? "thinking"
           : "reply";
     } else {
-      const durationMs = toolDurationMs(content);
+      // When native DB metadata is available for this segment, use only DB started_at (field 32)
+      // -> completed_at (field 8) so unstarted/empty-metadata rows are never billed from streaming
+      // transcript Created At. In transcript-only fallback, still skip INVALID unexecuted rows.
+      let toolInterval: shared.TimeInterval | null = null;
+      let durationMs: number | null = null;
+      if (segment.stepTimings !== null) {
+        const dbTiming = segment.stepTimings.get(row.step_index);
+        if (
+          dbTiming !== undefined &&
+          dbTiming.startedAt !== null &&
+          dbTiming.completedAt !== null &&
+          dbTiming.completedAt >= dbTiming.startedAt &&
+          dbTiming.completedAt - dbTiming.startedAt <= MAX_ACP_DB_STEP_DURATION_MS
+        ) {
+          toolInterval = [dbTiming.startedAt, dbTiming.completedAt];
+          durationMs = dbTiming.completedAt - dbTiming.startedAt;
+        }
+      } else if (row.status !== "INVALID") {
+        const parsedTiming = toolTimingFromTranscript(content);
+        if (parsedTiming) {
+          toolInterval = parsedTiming.interval;
+          durationMs = parsedTiming.durationMs;
+        }
+      }
       step = acceptingTools ? steps[steps.length - 1].step : steps.length + 1;
       const call = acceptingTools ? currentCalls[postPlannerToolCount] : undefined;
       const info = toolInfo(call, row, content);
-      if (durationMs !== null) {
-        timingToolMs += durationMs;
+      if (toolInterval !== null && durationMs !== null) {
+        allToolIntervals.push(toolInterval);
         timingToolRuns++;
       }
       if (acceptingTools) {
         const stepObj = steps[steps.length - 1];
         if (postPlannerToolCount === 0) {
-          const modelDur =
-            stepObj.timestamp !== null && timestamp !== null ? timestamp - stepObj.timestamp : null;
-          if (modelDur !== null && modelDur >= 0 && modelDur <= 900_000) {
-            stepObj.decodeMs = modelDur;
-            stepObj.durationMs = modelDur + (stepObj.toolMs ?? 0);
-            decodeMsSum += modelDur;
-            decodeCalls++;
-            if (stepObj.outputTokens !== null && modelDur > 0) {
-              tpsOutput += stepObj.outputTokens;
-              tpsModelMs += modelDur;
+          if (!plannerHasDbTiming) {
+            const modelDur =
+              stepObj.timestamp !== null && timestamp !== null
+                ? timestamp - stepObj.timestamp
+                : null;
+            if (modelDur !== null && modelDur >= 0 && modelDur <= 900_000) {
+              stepObj.decodeMs = modelDur;
+              fallbackModelMsSum += modelDur;
+              fallbackModelCalls++;
+              if (stepObj.outputTokens !== null && modelDur > 0) {
+                tps2Output += stepObj.outputTokens;
+                tps2ModelMs += modelDur;
+              }
+              if (plannerItem !== null) plannerItem.durationMs = modelDur;
             }
-            if (plannerItem !== null) plannerItem.durationMs = modelDur;
           }
           if (plannerLabelPending && info.summary && plannerItem !== null) {
             plannerItem.label = info.summary;
@@ -921,12 +1107,23 @@ function projectTranscriptChain(chain: Chain): ProjectedAcpTranscript {
             : info.summary;
         }
         if (stepObj.toolName === null) stepObj.toolName = info.name;
-        if (durationMs !== null) {
-          stepObj.toolMs = (stepObj.toolMs ?? 0) + durationMs;
-          stepObj.durationMs = (stepObj.decodeMs ?? 0) + stepObj.toolMs;
+        if (toolInterval !== null) {
+          stepToolIntervals.push(toolInterval);
+          stepObj.toolMs = shared.unionIntervalMs(stepToolIntervals);
         }
+        const hasStepModel = stepObj.ttftMs !== null || stepObj.decodeMs !== null;
+        const stepModelDur = (stepObj.ttftMs ?? 0) + (stepObj.decodeMs ?? 0);
+        stepObj.durationMs =
+          !hasStepModel && stepObj.toolMs === null
+            ? null
+            : (hasStepModel ? stepModelDur : 0) + (stepObj.toolMs ?? 0);
       } else {
-        pendingTools.push({ name: info.name, summary: info.summary, durationMs });
+        pendingTools.push({
+          name: info.name,
+          summary: info.summary,
+          durationMs,
+          interval: toolInterval,
+        });
       }
       toolAcc += estimateTextTokens(content);
       const stripped = stripTimingPrefix(content);
@@ -974,12 +1171,19 @@ function projectTranscriptChain(chain: Chain): ProjectedAcpTranscript {
     modelSwitchCount,
     previousModel,
     timing: summarizeAcpTiming({
+      hasThreePart,
+      ttftMsSum,
+      ttftCalls,
       decodeMsSum,
       decodeCalls,
-      timingToolMs,
+      fallbackModelMsSum,
+      fallbackModelCalls,
+      toolIntervals: allToolIntervals,
       timingToolRuns,
-      tpsOutput,
-      tpsModelMs,
+      tps3Output,
+      tps3DecodeMs,
+      tps2Output,
+      tps2ModelMs,
     }),
   };
 }
@@ -1072,7 +1276,9 @@ export function readAcpContext(opts: AcpContextReadOptions): AcpContextResult {
   if (resolved.ids.length) {
     try {
       chain =
-        withVerifiedAcpRoot(opts.baseDir, (pinned) => scanChain(pinned, resolved, budget)) ?? chain;
+        withVerifiedAcpRoot(opts.baseDir, (pinned) =>
+          scanChain(pinned, resolved, budget, opts.baseDir),
+        ) ?? chain;
     } catch {
       chain.partial = true;
     }

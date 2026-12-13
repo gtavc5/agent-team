@@ -25,14 +25,36 @@ export function clearUsageOverviewCache() {
   overviewCache.clear();
 }
 const COST_KINDS = ["reported", "channel-estimate", "api-equivalent"] as const;
+const USAGE_SOURCES = new Set<string>(["acp", "pi", "codex"]);
+const isPlainObject = (v: unknown): v is Record<string, unknown> => {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+  const proto: unknown = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+};
+const nonNeg = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
+const nonNegInt = (v: unknown): v is number =>
+  typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+const validOtherSessions = (v: unknown) =>
+  isPlainObject(v) && nonNegInt(v.count) && nonNeg(v.tokens);
+const validUnattributed = (v: unknown) =>
+  isPlainObject(v) &&
+  nonNeg(v.tokens) &&
+  nonNegInt(v.calls) &&
+  isPlainObject(v.sources) &&
+  Object.entries(v.sources).every(
+    ([source, entry]) =>
+      USAGE_SOURCES.has(source) &&
+      isPlainObject(entry) &&
+      nonNegInt(entry.calls) &&
+      nonNeg(entry.tokens),
+  );
 function validateOverview(payload: unknown): UsageOverviewResponse {
   const d = payload as UsageOverviewResponse | null;
-  const nonNeg = (v: unknown) => typeof v === "number" && Number.isFinite(v) && v >= 0;
   const costOk = (v: unknown) => v === null || (typeof v === "number" && Number.isFinite(v));
   const bad =
-    !(d && typeof d === "object" && !Array.isArray(d)) ||
+    !isPlainObject(d) ||
     typeof d.sourcesPending !== "boolean" ||
-    ![d.incompleteSources, d.since, d.until].every((v) => Number.isSafeInteger(v) && v >= 0) ||
+    ![d.incompleteSources, d.since, d.until].every(nonNegInt) ||
     ![d.count, d.promptBearing, d.unpriced].every(nonNeg) ||
     ![d.input, d.cacheRead, d.cacheWrite, d.output].every(nonNeg) ||
     d.since >= d.until ||
@@ -40,6 +62,8 @@ function validateOverview(payload: unknown): UsageOverviewResponse {
     ![d.since, d.until].every((ms) => Number.isFinite(new Date(ms).getTime())) ||
     d.availableChannels?.every((c) => typeof c === "string") !== true ||
     [d.trend, d.ranking, d.sessionRanking].some((a) => !Array.isArray(a)) ||
+    !validOtherSessions(d.otherSessions) ||
+    !validUnattributed(d.unattributed) ||
     COST_KINDS.some((k) => !costOk(d.costs?.[k]));
   if (bad) throw new Error("Usage overview missing");
   return d;

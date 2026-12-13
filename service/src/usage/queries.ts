@@ -1,5 +1,10 @@
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
-import { CODEX_CLI_CHANNEL, type UsageFilters, type UsageOverview } from "../../../shared/usage";
+import {
+  CODEX_CLI_CHANNEL,
+  type UsageFilters,
+  type UsageObservation,
+  type UsageOverview,
+} from "../../../shared/usage";
 import { readWorkspaceMetadata } from "../workspace/state";
 import { withUsageSnapshot } from "./ledger";
 import { modelFamily } from "./pricing";
@@ -155,21 +160,38 @@ export function overview(baseDir: string, q: UsageFilters): UsageOverview {
       )
       .get(...args)!;
 
-    const sessionRanking = db
-      .prepare(
-        `
-        SELECT ${resolvedWorkspace} AS workspaceId, ${rankSums}
-        FROM ${observations} ${uniqueWorkspaceJoin} ${selection}
-        GROUP BY workspaceId HAVING workspaceId IS NOT NULL
-        ORDER BY tokens DESC, workspaceId LIMIT 6
-      `,
-      )
-      .all(...args)
-      .map((row) => {
+    const sessionRanking: UsageOverview["sessionRanking"] = [];
+    const otherSessions: UsageOverview["otherSessions"] = { count: 0, tokens: 0 };
+    const unattributed: UsageOverview["unattributed"] = { tokens: 0, calls: 0, sources: {} };
+    const sessionRows = db.prepare(`
+      SELECT ${resolvedWorkspace} AS workspaceId,
+        CASE WHEN ${resolvedWorkspace} IS NULL THEN u.source END AS missingSource,
+        ${rankSums}
+      FROM ${observations} ${uniqueWorkspaceJoin} ${selection}
+      GROUP BY workspaceId, missingSource
+      ORDER BY tokens DESC, workspaceId, missingSource
+    `);
+    for (const row of sessionRows.iterate(...args)) {
+      if (row.workspaceId === null) {
+        const calls = Number(row.calls);
+        const tokens = Number(row.tokens);
+        const source = String(row.missingSource) as UsageObservation["source"];
+        unattributed.calls += calls;
+        unattributed.tokens += tokens;
+        const prev = unattributed.sources[source];
+        unattributed.sources[source] = {
+          calls: (prev?.calls ?? 0) + calls,
+          tokens: (prev?.tokens ?? 0) + tokens,
+        };
+      } else if (sessionRanking.length < 6) {
         const workspaceId = String(row.workspaceId);
         const workspaceName = workspaceNames.get(workspaceId);
-        return { workspaceId, workspaceName, ...rankTotals(row) };
-      });
+        sessionRanking.push({ workspaceId, workspaceName, ...rankTotals(row) });
+      } else {
+        otherSessions.count += 1;
+        otherSessions.tokens += Number(row.tokens);
+      }
+    }
 
     // Fold model families in JS from SQL (bucket, model) aggregates to avoid per-row JS UDF calls
     // and compute both top-6 ranking and trend in one pass.
@@ -278,6 +300,8 @@ export function overview(baseDir: string, q: UsageFilters): UsageOverview {
       trend,
       ranking,
       sessionRanking,
+      otherSessions,
+      unattributed,
       availableChannels: availableChannels(db),
     };
   });

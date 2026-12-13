@@ -79,6 +79,8 @@ it("aggregates inference only, disjoint counts, and UTC trend buckets", () => {
     costs: { reported: null, "channel-estimate": null, "api-equivalent": null },
     availableChannels: ["gateway"],
     sessionRanking: [],
+    otherSessions: { count: 0, tokens: 0 },
+    unattributed: { tokens: 120, calls: 2, sources: { pi: { calls: 2, tokens: 120 } } },
     trend: [
       bucket("2026-04-10", [{ model: "example", tokens: 110 }], {
         input: 3,
@@ -593,4 +595,113 @@ it("matches literal substrings in model, session and workspace without guessing 
   expect(overview(dir, { ...scope, turn: "TURN" }).count).toBe(0);
   expect(overview(dir, { ...scope, turn: "ur" }).count).toBe(0);
   expect(overview(dir, { ...scope, turn: "turn" }).count).toBe(2);
+});
+
+it("splits top-6 workspaces, attributed tail, and unattributed source usage without double-counting sources", () => {
+  expect(overview(dir, q)).toMatchObject({
+    sessionRanking: [],
+    otherSessions: { count: 0, tokens: 0 },
+    unattributed: { tokens: 0, calls: 0, sources: {} },
+  });
+
+  // 8 attributed workspaces: ws-1 spans pi, codex, and acp; ws-7 spans pi and codex.
+  const wsTotals = [
+    {
+      id: "ws-1",
+      parts: [
+        ["pi", 40],
+        ["codex", 30],
+        ["acp", 30],
+      ] as const,
+    },
+    { id: "ws-2", parts: [["codex", 90]] as const },
+    { id: "ws-3", parts: [["pi", 80]] as const },
+    { id: "ws-4", parts: [["acp", 70]] as const },
+    { id: "ws-5", parts: [["pi", 60]] as const },
+    { id: "ws-6", parts: [["codex", 50]] as const },
+    {
+      id: "ws-7",
+      parts: [
+        ["pi", 25],
+        ["codex", 15],
+      ] as const,
+    },
+    { id: "ws-8", parts: [["acp", 10]] as const },
+  ];
+  for (const { id, parts } of wsTotals) {
+    for (const [index, [source, input]] of parts.entries()) {
+      recordUsage(dir, {
+        ...obs,
+        id: `${id}-${source}-${index}`,
+        source,
+        sessionId: `${id}-sess-${index}`,
+        workspaceId: id,
+        input,
+        cacheRead: 0,
+        cacheWrite: 0,
+        output: 0,
+      });
+    }
+  }
+
+  // Unique native binding attributes to ws-2; ambiguous binding is unattributed; explicit overrides ambiguity.
+  recordUsage(dir, {
+    ...obs,
+    id: "explicit-over-ambig",
+    source: "pi",
+    sessionId: "sess-explicit-ambig",
+    workspaceId: "ws-1",
+    input: 5,
+    cacheRead: 0,
+    cacheWrite: 0,
+    output: 0,
+  });
+  withLedger(dir, (db) => {
+    const bind = db.prepare(
+      "INSERT OR IGNORE INTO usage_workspace(source,session,workspace) VALUES(?,?,?)",
+    );
+    bind.run("pi", "sess-explicit-ambig", "ws-3");
+    bind.run("codex", "sess-unique", "ws-2");
+    bind.run("codex", "sess-ambig", "ws-1");
+    bind.run("codex", "sess-ambig", "ws-2");
+  });
+  for (const fact of [
+    { id: "native-unique", source: "codex", sessionId: "sess-unique", input: 5 },
+    { id: "native-ambig", source: "codex", sessionId: "sess-ambig", input: 150 },
+    { id: "missing-pi", source: "pi", sessionId: "sess-missing-pi", input: 200 },
+    { id: "zero-acp", source: "acp", sessionId: "sess-zero-acp", input: 0 },
+  ] as const) {
+    recordUsage(dir, {
+      ...obs,
+      ...fact,
+      workspaceId: undefined,
+      cacheRead: 0,
+      cacheWrite: 0,
+      output: 0,
+    });
+  }
+
+  const result = overview(dir, q);
+  expect(result.sessionRanking.map((r) => [r.workspaceId, r.tokens, r.calls])).toEqual([
+    ["ws-1", 105, 4],
+    ["ws-2", 95, 2],
+    ["ws-3", 80, 1],
+    ["ws-4", 70, 1],
+    ["ws-5", 60, 1],
+    ["ws-6", 50, 1],
+  ]);
+  expect(result.otherSessions).toEqual({ count: 2, tokens: 50 });
+  expect(result.unattributed).toEqual({
+    tokens: 350,
+    calls: 3,
+    sources: {
+      pi: { calls: 1, tokens: 200 },
+      codex: { calls: 1, tokens: 150 },
+      acp: { calls: 1, tokens: 0 },
+    },
+  });
+
+  const top6Tokens = result.sessionRanking.reduce((sum, r) => sum + r.tokens, 0);
+  const totalTokens = result.input + result.cacheRead + result.cacheWrite + result.output;
+  expect(top6Tokens + result.otherSessions.tokens + result.unattributed.tokens).toBe(totalTokens);
 });

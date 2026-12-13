@@ -105,6 +105,21 @@ export function emptySummary(): SC.SessionContextSummary {
   };
 }
 
+export type TimeInterval = readonly [start: number, end: number];
+
+/** Wall-clock duration of the union of closed intervals, counting overlapping spans once. */
+export function unionIntervalMs(intervals: Iterable<TimeInterval>): number {
+  const sorted = [...intervals].sort(([a], [b]) => a - b);
+  let total = 0;
+  let until = -Infinity;
+  for (const [start, end] of sorted) {
+    if (end <= start) continue;
+    total += Math.max(0, end - Math.max(start, until));
+    until = Math.max(until, end);
+  }
+  return total;
+}
+
 export function emptyTiming(): SC.SessionContextTiming {
   return {
     available: false,
@@ -156,10 +171,12 @@ export function addCompactionTiming(
     compactionRuns++;
   }
   if (compactionRuns === 0) return timing;
+  const wasNone = timing.mode === "none";
   return {
     ...timing,
     available: true,
-    mode: timing.mode === "none" ? "2-part" : timing.mode,
+    mode: wasNone ? "2-part" : timing.mode,
+    basis: wasNone ? "partial" : timing.basis,
     totalActiveMs: timing.totalActiveMs + compactionMs,
     compactionMs,
     compactionRuns,

@@ -366,6 +366,38 @@ button.usage-legend-btn:hover,
   gap: 10px;
   margin-bottom: 8px;
 }
+.usage-rank-head-session {
+  flex-wrap: nowrap;
+}
+.usage-rank-head-session h3 {
+  flex-shrink: 0;
+}
+.usage-rank-hint {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.usage-rank-head > .usage-rank-unattributed {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  white-space: nowrap;
+  color: var(--warning);
+  border-radius: var(--radius-xs);
+}
+.usage-rank-unattributed:focus-visible {
+  outline-offset: 2px;
+}
+.usage-rank-unattributed-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--warning);
+  flex: none;
+}
 .usage-subchannels {
   margin-left: auto;
 }

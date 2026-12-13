@@ -136,7 +136,9 @@ export function isValidSessionContextResponse(body: unknown): body is SessionCon
   }
   if (
     !isBoolean(timing.available) ||
-    !["3-part", "2-part", "none"].includes(timing.mode as string)
+    !["3-part", "2-part", "none"].includes(timing.mode as string) ||
+    (timing.basis !== undefined &&
+      !["active", "elapsed", "partial"].includes(timing.basis as string))
   ) {
     return false;
   }
