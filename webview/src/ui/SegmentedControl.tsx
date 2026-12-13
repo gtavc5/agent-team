@@ -10,16 +10,16 @@ export interface SegmentedOption<T extends string> {
 export function SegmentedControl<T extends string>({
   label,
   value,
+  values,
   options,
   onChange,
   className,
 }: {
   label: string;
-  value: T;
   options: readonly SegmentedOption<T>[];
   onChange: (next: T) => void;
   className?: string;
-}) {
+} & ({ value: T; values?: never } | { value?: never; values: readonly T[] })) {
   const groupRef = useRef<HTMLDivElement>(null);
   const [thumb, setThumb] = useState<{ left: number; width: number; animate: boolean } | null>(
     null,
@@ -28,13 +28,21 @@ export function SegmentedControl<T extends string>({
 
   const measure = useCallback((animate: boolean) => {
     const group = groupRef.current;
-    const active = group?.querySelector<HTMLButtonElement>('button[aria-pressed="true"]');
-    if (!group || !active || active.offsetWidth === 0) {
+    const active = Array.from(
+      group?.querySelectorAll<HTMLButtonElement>('button[aria-pressed="true"]') ?? [],
+    );
+    const first = active[0];
+    const last = active.at(-1);
+    if (
+      !first?.offsetWidth ||
+      !last ||
+      active.slice(1).some((button, index) => active[index].nextElementSibling !== button)
+    ) {
       setThumb(null);
       return;
     }
-    const left = active.offsetLeft;
-    const width = active.offsetWidth;
+    const left = first.offsetLeft;
+    const width = last.offsetLeft + last.offsetWidth - left;
     setThumb((prev) =>
       prev && prev.left === left && prev.width === width ? prev : { left, width, animate },
     );
@@ -43,7 +51,7 @@ export function SegmentedControl<T extends string>({
 
   useLayoutEffect(() => {
     measure(hasMeasured.current);
-  }, [value, options, measure]);
+  }, [value, values, options, measure]);
 
   useLayoutEffect(() => {
     const group = groupRef.current;
@@ -65,8 +73,7 @@ export function SegmentedControl<T extends string>({
           className="bp-thumb"
           aria-hidden="true"
           style={{
-            width: `${thumb.width}px`,
-            transform: `translateX(${thumb.left}px)`,
+            transform: `translateX(${thumb.left}px) scaleX(${thumb.width})`,
             ...(thumb.animate ? {} : { transition: "none" }),
           }}
         />
@@ -76,7 +83,7 @@ export function SegmentedControl<T extends string>({
           key={opt.value}
           type="button"
           title={opt.title}
-          aria-pressed={value === opt.value}
+          aria-pressed={values?.includes(opt.value) ?? value === opt.value}
           onClick={() => onChange(opt.value)}
         >
           {opt.label}

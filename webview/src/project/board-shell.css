@@ -68,12 +68,12 @@
     position: absolute;
     inset-block: 0;
     left: 0;
+    width: 1px;
+    transform-origin: left center;
     background: var(--bg-active);
     pointer-events: none;
     z-index: 0;
-    transition:
-      transform var(--motion-fade) var(--ease-out),
-      width var(--motion-fade) var(--ease-out);
+    transition: transform var(--motion-fade) var(--ease-out);
   }
   & button {
     position: relative;

@@ -224,6 +224,7 @@ export interface UserInput {
 }
 
 export interface CodexThread {
+  path?: string | null;
   id: string;
 }
 

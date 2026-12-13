@@ -1,6 +1,7 @@
 export type ContextCategoryId = "system" | "schema" | "user" | "assistant" | "tool";
 
-export type ContextSourceKind = "pi" | "acp-transcript" | "acp-usage-fallback" | "codex" | "none";
+export type ContextSourceKind =
+  "pi" | "acp-transcript" | "acp-usage-fallback" | "codex" | "codex-usage-fallback" | "none";
 
 export type ContextStatus = "ok" | "fallback" | "unavailable";
 
@@ -100,7 +101,7 @@ export interface SessionContextBrowserItem {
   label: string;
   timestamp: number | null;
   estimatedTokens: number;
-  ok: boolean;
+  ok: boolean | null;
   durationMs: number | null;
   lineCount: number;
   preview: string;
@@ -170,7 +171,7 @@ export interface SessionContextItemBody {
   estimatedTokens: number;
   lineCount: number;
   truncated: boolean;
-  source: "pi-session" | "acp-transcript-full" | "acp-transcript";
+  source: "pi-session" | "acp-transcript-full" | "acp-transcript" | "codex-rollout";
   /** Opaque session identity matching the parent snapshot's sessionKey. */
   sessionKey?: string | null;
   previewKind: ContextPreviewKind;

@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { UsageOverview as OverviewData } from "../../../shared/usage";
 import { SegmentedControl } from "../ui/SegmentedControl";
@@ -677,6 +678,7 @@ function Ranking({
   workspaces,
   remainder,
   modelColors,
+  filterControl,
 }: {
   entity: "model" | "session";
   rows: OverviewData["ranking" | "sessionRanking"];
@@ -686,6 +688,7 @@ function Ranking({
   workspaces?: readonly WorkspaceRef[];
   remainder?: number;
   modelColors?: ReadonlyMap<string | null, number>;
+  filterControl?: ReactNode;
 }) {
   const isSession = entity === "session";
   const visible = rows.slice(0, 6);
@@ -695,9 +698,11 @@ function Ranking({
     <div className="usage-rank-pane">
       <div className="usage-rank-head">
         <h3>Top {isSession ? "sessions" : "models"}</h3>
-        <span>
-          {isSession ? "Click to open workspace" : "Click row to spotlight at stack base"}
-        </span>
+        {filterControl || (
+          <span>
+            {isSession ? "Click to open workspace" : "Click row to spotlight at stack base"}
+          </span>
+        )}
       </div>
       {visible.length > 0 ? (
         <>
@@ -803,6 +808,7 @@ export function UsageOverview({
   until,
   granularity,
   channelLabel = "",
+  modelFilter,
   mode,
   setMode,
   onSessionSelect,
@@ -813,6 +819,7 @@ export function UsageOverview({
   until: number;
   granularity: "day" | "hour";
   channelLabel?: string;
+  modelFilter?: ReactNode;
   mode: TrendMode;
   setMode: (mode: TrendMode) => void;
   onSessionSelect: (session: OverviewData["sessionRanking"][number]) => void;
@@ -924,6 +931,7 @@ export function UsageOverview({
           spotlight={spotlight}
           onSpot={toggleSpotlight}
           modelColors={modelColors}
+          filterControl={modelFilter}
         />
         <Ranking
           entity="session"

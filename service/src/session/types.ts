@@ -208,6 +208,7 @@ export interface SessionState {
   sessionId: string | null;
   config: SessionConfig;
   usage: UsageStats;
+  codexRollout?: string;
   sessionFile?: string | null;
   acpBound?: boolean;
   // Codex dynamic panel tools are bound at thread/start and cannot be added on thread/resume.

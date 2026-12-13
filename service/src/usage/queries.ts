@@ -1,9 +1,9 @@
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
-import type { UsageFilters, UsageOverview } from "../../../shared/usage";
+import { CODEX_CLI_CHANNEL, type UsageFilters, type UsageOverview } from "../../../shared/usage";
 import { readWorkspaceMetadata } from "../workspace/state";
 import { withUsageSnapshot } from "./ledger";
 import { modelFamily } from "./pricing";
-import { isValidUsageFilterValue } from "./request";
+import { isValidUsageFilterValue, validateUsageChannels } from "./request";
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -15,6 +15,8 @@ function validateWindow({ since, until }: UsageFilters) {
   if (!valid || since >= until || until - since > 90 * DAY)
     throw new RangeError("Usage window must be positive and at most 90 days");
 }
+
+const legacyCodex = "(u.source = 'codex' AND (u.channel IS NULL OR u.channel = ''))";
 
 function filter(q: UsageFilters) {
   // A NULL timestamp has no position in a dated view and is excluded by the range.
@@ -31,10 +33,17 @@ function filter(q: UsageFilters) {
     args.push(...expressions.map(() => value.toLowerCase()));
   };
   contains(q.model, "usage_contains(u.model, ?)");
-  if (q.channel !== undefined) {
-    if (!isValidUsageFilterValue(q.channel)) throw new RangeError("Invalid channel filter");
-    where.push("u.channel = ?");
-    args.push(q.channel);
+  if (q.channels !== undefined) {
+    if (q.channel !== undefined) throw new RangeError("Conflicting channel filters");
+    validateUsageChannels(q.channels);
+  }
+  if (q.channel !== undefined && !isValidUsageFilterValue(q.channel))
+    throw new RangeError("Invalid channel filter");
+  const channels = q.channels ?? (q.channel === undefined ? undefined : [q.channel]);
+  if (channels) {
+    const exact = `u.channel IN (${channels.map(() => "?").join(", ")})`;
+    where.push(channels.includes(CODEX_CLI_CHANNEL) ? `(${exact} OR ${legacyCodex})` : exact);
+    args.push(...channels);
   }
   match("u.source", q.source);
   contains(q.session, "usage_contains(u.session, ?)", "usage_contains(u.pi_session_id, ?)");
@@ -67,11 +76,17 @@ const resolvedWorkspace = "coalesce(u.workspace_id, uw.workspace)";
 export function availableChannels(db: DatabaseSync): string[] {
   return db
     .prepare(
-      `SELECT channel FROM observations
-       WHERE unit = 'inference' AND channel IS NOT NULL AND channel != ''
-       GROUP BY channel ORDER BY count(*) DESC, channel ASC`,
+      `SELECT channel FROM (
+         SELECT u.channel, count(*) AS facts FROM ${observations}
+         WHERE u.unit = 'inference' AND u.channel IS NOT NULL AND u.channel != ''
+         GROUP BY u.channel
+         UNION ALL
+         SELECT ?, count(*) FROM ${observations}
+         WHERE u.unit = 'inference' AND ${legacyCodex}
+         HAVING count(*) > 0
+       ) GROUP BY channel ORDER BY sum(facts) DESC, channel ASC`,
     )
-    .all()
+    .all(CODEX_CLI_CHANNEL)
     .map((row) => String(row.channel))
     .filter(isValidUsageFilterValue);
 }

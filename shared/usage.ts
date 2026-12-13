@@ -1,3 +1,38 @@
+export const CODEX_CLI_CHANNEL = "openai";
+
+export const USAGE_VENDORS = [
+  {
+    id: "antigravity-acp",
+    label: "Google",
+    channels: [
+      { id: "antigravity-acp", label: "Agy" },
+      { id: "google-ai-ultra", label: "Pi-Native" },
+    ],
+  },
+  {
+    id: CODEX_CLI_CHANNEL,
+    label: "OpenAI",
+    channels: [
+      { id: CODEX_CLI_CHANNEL, label: "Codex" },
+      { id: "openai-codex", label: "Pi-Native" },
+    ],
+  },
+  { id: "kimi-coding", label: "Kimi", channels: [{ id: "kimi-coding", label: "Kimi" }] },
+  { id: "xai", label: "xAI", channels: [{ id: "xai", label: "xAI" }] },
+] as const;
+
+export function usageVendors(availableChannels: readonly string[]) {
+  const available = new Set(availableChannels);
+  return USAGE_VENDORS.flatMap<{
+    id: string;
+    label: string;
+    channels: { id: string; label: string }[];
+  }>(({ id, label, channels }) => {
+    const present = channels.filter((channel) => available.delete(channel.id));
+    return present.length ? [{ id, label, channels: present }] : [];
+  }).concat([...available].map((id) => ({ id, label: id, channels: [{ id, label: id }] })));
+}
+
 export type UsagePrice = {
   kind: "api-equivalent" | "channel-estimate" | "reported" | "unpriced";
   usd: number | null;
@@ -32,6 +67,7 @@ export interface UsageFilters {
   until: number;
   source?: UsageObservation["source"];
   channel?: string;
+  channels?: readonly string[];
   model?: string;
   workspace?: string;
   /** Exact panel session ID, independent of the workspace text filter. */
@@ -61,7 +97,7 @@ export interface UsageOverview extends TokenCounts {
   promptBearing: number;
   unpriced: number;
   costs: Record<Exclude<UsagePrice["kind"], "unpriced">, number | null>;
-  /** Distinct non-empty channels present in the ledger, independent of channel/window filters. */
+  /** Distinct inference channels, including historical Codex CLI, independent of channel/window filters. */
   availableChannels: string[];
   trend: ({
     day: string;

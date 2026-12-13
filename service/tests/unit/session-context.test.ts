@@ -17,7 +17,7 @@ import { DatabaseSync } from "node:sqlite";
 import { buildSync } from "esbuild";
 import * as pi from "@earendil-works/pi-coding-agent";
 import { getCurrentSystemMessage } from "@earendil-works/pi-ai";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import type * as SC from "../../../shared/session-context";
 import type { Backend } from "../../src/config/presets";
 import { Auth } from "../../src/server/auth";
@@ -1265,9 +1265,197 @@ describe("ACP native transcript, full-body & ledger fallback", () => {
     },
   );
 });
+describe("Native Codex context", () => {
+  const workspace = "ws-native";
+  const rel = `sessions/2026/01/01/rollout-2026-01-01T00-00-00-${PI_SID}.jsonl`;
+  const recording = readFileSync(join(__dirname, "fixtures/codex-rollout-0.177.3.jsonl"), "utf8");
+  function fixture() {
+    const base = testDirectory("ctx-native-");
+    vi.stubEnv("CODEX_HOME", base);
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+    });
+    const file = join(base, rel);
+    mkdirSync(dirname(file), { recursive: true });
+    const bind = (codexRollout: string) =>
+      seedWs(base, workspace, sess(PI_SID, null, "codex", { codexRollout }));
+    bind(rel);
+    return { base, file, bind };
+  }
+
+  it("counts only the selected workspace's native inference rows without a rollout", () => {
+    const base = testDirectory("ctx-codex-ledger-");
+    seedWs(base, workspace, sess(PI_SID, null, "codex"), "gpt-6-luna[1m]");
+    withLedger(base, (db) => {
+      const add = (id: string, patch: Partial<UsageObservation> = {}) =>
+        insertObservation(
+          db,
+          acpObs(id, 1, 40, 50, 4, {
+            source: "codex",
+            workspaceId: workspace,
+            sessionId: PI_SID,
+            model: "gpt-6-luna",
+            channel: "openai",
+            cacheWrite: 10,
+            ...patch,
+          }),
+          EMPTY_PRICES,
+        );
+      add("one");
+      add("two", { timestamp: 2 });
+      add("other", { workspaceId: "elsewhere" });
+      add("child", { sessionId: ACP_SID });
+      add("mirror", { source: "pi" });
+    });
+    const res = ctx(base, workspace, { limit: 1 });
+    expect(res).toMatchObject({
+      sourceKind: "codex-usage-fallback",
+      status: "fallback",
+      contextWindow: 872000,
+      browser: null,
+      channel: "openai",
+      model: "gpt-6-luna",
+      timing: { available: false },
+      summary: { totalSteps: 2, cumulativeTotal: 208, cacheHitRate: 0.5 },
+      timeline: {
+        hasOlder: true,
+        steps: [
+          {
+            step: 2,
+            turn: null,
+            inputTokens: 40,
+            promptTokens: 100,
+            outputTokens: 4,
+            unestimatedTokens: 100,
+          },
+        ],
+      },
+    });
+  });
+
+  it("uses measured steps and only previously visible outputs, with safe drill-down", () => {
+    const { base, file } = fixture();
+    const content = recording.replace(
+      '"text":"Do it"}',
+      '"text":"Do it"},{"type":"input_image","image_url":"data:image/png;base64,PRIVATE_IMAGE"}',
+    );
+    writeFileSync(file, content);
+    const first = ctx(base, workspace, { step: 1 });
+    expect(first).toMatchObject({
+      status: "ok",
+      partial: false,
+      sourceKind: "codex",
+      contextWindow: 258400,
+      summary: {
+        totalSteps: 2,
+        totalTurns: 1,
+        cumulativeInput: 2000,
+        cumulativeOutput: 80,
+        cumulativeTotal: 3080,
+      },
+    });
+    expect(allItems(first).map((i) => i.category)).toEqual([
+      "system",
+      "system",
+      "schema",
+      "schema",
+      "user",
+    ]);
+    const lines = content.trim().split("\n");
+    fs.appendFileSync(
+      file,
+      [lines.at(-1), lines.find((l) => l.includes("token_count")), '{"unfinished"'].join("\n"),
+    );
+    const live = ctx(base, workspace);
+    expect(live).toMatchObject({
+      sessionKey: first.sessionKey,
+      partial: true,
+      summary: first.summary,
+    });
+    expect(live.timeline.steps[1].categories).toHaveLength(5);
+    for (const step of live.timeline.steps)
+      expect(step.categories.reduce((sum, c) => sum + c.tokens, step.unestimatedTokens)).toBe(
+        step.promptTokens,
+      );
+    const items = allItems(live);
+    expect(items.filter((i) => i.category === "assistant").map((i) => i.tag)).toEqual([
+      "reply",
+      "check",
+    ]);
+    const tool = items.find((i) => i.category === "tool")!;
+    expect(tool).toMatchObject({ ok: null, preview: "Finished" });
+    expect(item(base, workspace, tool.id, 1)).toBeNull();
+    const bodies = items.map((i) => item(base, workspace, i.id, 2));
+    expect(bodies).toContainEqual(
+      expect.objectContaining({
+        title: "Base instructions",
+        content: "Base rules",
+        source: "codex-rollout",
+        sessionKey: live.sessionKey,
+      }),
+    );
+    expect(bodies).toContainEqual(expect.objectContaining({ content: "Developer rules" }));
+    expect(bodies).toContainEqual(
+      expect.objectContaining({
+        itemId: "schema:lookup",
+        language: "json",
+        previewKind: "code",
+      }),
+    );
+    expect(bodies.find((b) => b?.itemId === "schema:lookup")?.content).toContain("inputSchema");
+    expect(JSON.stringify({ live, bodies })).not.toContain("PRIVATE_");
+    expect(item(base, workspace, tool.id, 2, { maxSessionBytes: 100 })).toBeNull();
+  });
+
+  it("does not carry an old or uncorroborated window into the latest inference", () => {
+    const { base, file } = fixture();
+    writeFileSync(file, recording.replace("last_token_usage", "missing"));
+    expect(ctx(base, workspace).contextWindow).not.toBe(258400);
+    writeFileSync(
+      file,
+      recording.replace(
+        '"response_id":"r2","model":"gpt-6"',
+        '"response_id":"r2","model":"gpt-6-luna"',
+      ),
+    );
+    expect(ctx(base, workspace).contextWindow).not.toBe(258400);
+    fs.appendFileSync(file, recording.replaceAll(PI_SID, ACP_SID));
+    expect(ctx(base, workspace)).toMatchObject({
+      partial: true,
+      browser: null,
+      summary: { totalSteps: 2 },
+    });
+    expect(item(base, workspace, "system:base")).toBeNull();
+  });
+  it("requires relative path, filename, first header and thread ownership for snapshots and bodies", () => {
+    const { base, file, bind } = fixture();
+    function rejected() {
+      expect(ctx(base, workspace).status).toBe("unavailable");
+      expect(item(base, workspace, "system:base")).toBeNull();
+    }
+    writeFileSync(file, recording.replace(PI_SID, ACP_SID).replace('"parent"', J(PI_SID)));
+    rejected();
+    writeFileSync(file, recording);
+    const wrong = rel.replace(PI_SID, ACP_SID);
+    writeFileSync(join(base, wrong), recording);
+    for (const path of [wrong, file, "sessions/../" + rel]) {
+      bind(path);
+      rejected();
+    }
+    bind(rel);
+    const target = join(base, "original");
+    fs.renameSync(file, target);
+    linkSync(target, file);
+    rejected();
+    fs.unlinkSync(file);
+    if (process.platform !== "win32") {
+      symlinkSync(target, file);
+      rejected();
+    }
+  });
+});
 describe("Source classification, fail-closed ACP identity & request parsing", () => {
   it.each([
-    ["codex", "codex"],
     [undefined, "none"],
     ["claude", "none"],
   ] as const)(

@@ -113,6 +113,38 @@ it("availableChannels includes undated inference facts while dated totals exclud
   expect(r).toMatchObject({ count: 1, input: 3, cacheRead: 96, output: 10 });
 });
 
+it("includes legacy Codex inference rows in single and multi-channel overviews", () => {
+  for (const fact of [
+    { id: "legacy-null", source: "codex", channel: undefined },
+    { id: "legacy-empty", source: "codex", channel: "" },
+    { id: "native", source: "pi", channel: "openai-codex" },
+    { id: "other", source: "pi", channel: undefined },
+    { id: "named", source: "codex", channel: "another-channel" },
+  ] as const) {
+    recordUsage(dir, { ...obs, ...fact, model: fact.id, workspaceId: fact.id });
+  }
+  const single = overview(dir, { ...q, channel: "openai" });
+  expect(single.count).toBe(2);
+  expect(single.availableChannels).toEqual(["openai", "another-channel", "openai-codex"]);
+
+  const { filters } = parseUsageRequest(
+    new URLSearchParams({
+      channels: "openai,openai-codex",
+      until: String(q.until),
+    }),
+  );
+  const both = overview(dir, filters);
+  expect(both).toMatchObject({ count: 3, input: 9, output: 30 });
+  expect(both.trend).toMatchObject([{ input: 9, output: 30 }]);
+  expect(both.ranking.map((row) => row.model)).toEqual(["legacy-empty", "legacy-null", "native"]);
+  expect(both.sessionRanking.map((row) => row.workspaceId)).toEqual([
+    "legacy-empty",
+    "legacy-null",
+    "native",
+  ]);
+  expect(overview(dir, { ...filters, source: "pi" }).count).toBe(1);
+});
+
 it("returns only the top six models without dropping other models from token and cost totals", () => {
   for (let i = 1; i <= 20; i++)
     recordUsage(dir, {

@@ -71,6 +71,8 @@ const PT = 24;
 const PB = 30;
 const MP = 18;
 const TL_BASIS: Record<string, string> = {
+  codex: "Codex rollout",
+  "codex-usage-fallback": "Codex · ledger fallback",
   "acp-transcript": "Measured prompt · native transcript",
   "acp-usage-fallback": "Measured prompt · ledger fallback",
   pi: "Measured prompt · 5-category stack",
@@ -244,9 +246,21 @@ const optStrOrNull = (v: unknown): boolean => v === undefined || strOrNull(v);
 const fields = (r: Record<string, unknown>, ks: readonly string[], ok: (v: unknown) => boolean) =>
   ks.every((k) => ok(r[k]));
 const STATUS_SET = new Set(["ok", "fallback", "unavailable"]);
-const SOURCE_SET = new Set(["pi", "acp-transcript", "acp-usage-fallback", "codex", "none"]);
+const SOURCE_SET = new Set([
+  "pi",
+  "acp-transcript",
+  "acp-usage-fallback",
+  "codex",
+  "codex-usage-fallback",
+  "none",
+]);
 const PREVIEW_SET = new Set(["text", "diff", "code"]);
-const ITEM_SRC_SET = new Set(["pi-session", "acp-transcript-full", "acp-transcript"]);
+const ITEM_SRC_SET = new Set([
+  "pi-session",
+  "codex-rollout",
+  "acp-transcript-full",
+  "acp-transcript",
+]);
 const STEP_NUMNULL = ["timestamp", "promptTokens", "deltaTokens", "durationMs"];
 const STEP_STR = ["userSummary", "toolSummary", "replySummary"];
 const outOfRange = (steps: readonly Stp[], total: number) =>
@@ -309,6 +323,10 @@ function validResp(b: unknown): b is Resp {
         c.items.every(
           (it) =>
             isRec(it) &&
+            isStr(it.id) &&
+            isInt(it.step) &&
+            it.category === c.id &&
+            (isBool(it.ok) || it.ok === null) &&
             isStr(it.label) &&
             isStr(it.tag) &&
             isStr(it.preview) &&
@@ -377,6 +395,14 @@ function sameSession(prev: Idn, b: Resp): boolean {
   );
 }
 
+// A verified usage timeline can outlive the reconstructable prompt in a Codex rollout.
+const usageOnly = (body: Resp) =>
+  body.sourceKind === "codex" &&
+  body.status === "ok" &&
+  body.partial &&
+  !body.browser &&
+  !!body.statusReason;
+
 // Snapshot range/browser consistency for initial (want=undefined, with the
 // working-browser preservation check) and per-step loads.
 function snapErr(body: Resp, work: Idn | null, want?: number): string | null {
@@ -394,7 +420,12 @@ function snapErr(body: Resp, work: Idn | null, want?: number): string | null {
     last === null
   )
     return "Snapshot unavailable";
-  if (work && (body.partial || body.status === "unavailable") && sameSession(work, body))
+  if (
+    work &&
+    !usageOnly(body) &&
+    (body.partial || body.status === "unavailable") &&
+    sameSession(work, body)
+  )
     return "Snapshot unavailable";
   if (body.status === "ok" && body.browser && body.browser.step !== last)
     return "Snapshot step mismatch";
@@ -444,10 +475,16 @@ function ErrBar(p: { msg: string; action: string; onAction: () => void; cls?: st
 }
 
 type Buck = { name: string; ms: number; color: string; sub: string };
-type TopP = { sm: Resp["summary"]; tm: Resp["timing"]; showT: boolean; cw: number | null };
+type TopP = {
+  codex: boolean;
+  sm: Resp["summary"];
+  tm: Resp["timing"];
+  showT: boolean;
+  cw: number | null;
+};
 const CB = { fontSize: 12, fill: "var(--text-strong)", fontWeight: 700 } as const;
 const CT = { fontSize: 9, fill: "var(--text-muted)" } as const;
-function TopCards({ sm, tm, showT, cw }: TopP) {
+function TopCards({ codex, sm, tm, showT, cw }: TopP) {
   const hitPct = sm.cacheHitRate != null ? `${(sm.cacheHitRate * 100).toFixed(1)}%` : null;
   const heroSuf =
     cw == null
@@ -469,9 +506,14 @@ function TopCards({ sm, tm, showT, cw }: TopP) {
     sm.peakPromptTokens !== null && cw != null
       ? `${pctText(sm.peakPromptTokens, cw) ?? "—"} window`
       : "—";
-  const evTxt = `${sm.compactionCount} ✂ · ${sm.contextEditCount} E`;
-  const evSub =
-    sm.compactionCount > 0 ? "compacted" : sm.contextEditCount > 0 ? "pruned" : "clean run";
+  const evTxt = codex ? "—" : `${sm.compactionCount} ✂ · ${sm.contextEditCount} E`;
+  const evSub = codex
+    ? "unverified"
+    : sm.compactionCount > 0
+      ? "compacted"
+      : sm.contextEditCount > 0
+        ? "pruned"
+        : "clean run";
   const uo = fmtTok(sm.cumulativeInput + sm.cumulativeCacheWrite + sm.cumulativeOutput);
   const tiles = [
     ["var(--usage-cacheRead)", "Cache read", fmtTok(sm.cumulativeCacheRead), hitPct ?? "—"],
@@ -925,7 +967,8 @@ export function SessionContext({ workspaceId, connected, agents, maximized }: Se
   const innerW = Math.max(viewW, steps.length * MP + 8);
   const colW = steps.length ? (innerW - 8) / steps.length : innerW;
   const bw = Math.min(34, Math.max(8, colW * 0.7));
-  const showT = data?.sourceKind !== "acp-usage-fallback";
+  const codex = data?.sourceKind === "codex" || data?.sourceKind === "codex-usage-fallback";
+  const showT = data?.status !== "fallback";
   const tSpans: { turn: number; start: number; end: number }[] = [];
   if (showT) {
     steps.forEach((s, i) => {
@@ -1068,7 +1111,7 @@ export function SessionContext({ workspaceId, connected, agents, maximized }: Se
     setF({ brChg: false });
     cancelPend();
     revealStep(sn, "step");
-    if (data?.status === "fallback") {
+    if (data && (data.status === "fallback" || usageOnly(data))) {
       setBrowser(null);
       setF({ brLd: false, brErr: null });
       return;
@@ -1158,7 +1201,12 @@ export function SessionContext({ workspaceId, connected, agents, maximized }: Se
         const url = ctxUrl([...reqParams, ["itemId", it.id], ["step", String(tgt)]], true);
         const body = (await fetchResp(url, ctl.signal, true)) as ItBd;
         if (g !== genR.current || ctl.signal.aborted) return;
-        if (body.itemId !== it.id) throw new Error("Item response mismatch");
+        if (
+          body.itemId !== it.id ||
+          (body.source === "codex-rollout") !== codex ||
+          (codex && (body.category !== it.category || body.step !== it.step))
+        )
+          throw new Error("Item response mismatch");
         if (keyMismatch(expKey, body.sessionKey)) {
           fail("Session source changed — refresh to reload", true);
           return;
@@ -1246,9 +1294,10 @@ export function SessionContext({ workspaceId, connected, agents, maximized }: Se
   const effBr = browser ?? data?.browser ?? null;
   const scStep: Stp | null = effBr ? (steps.find((s) => s.step === effBr.step) ?? null) : selRow;
   const liveStep = !effBr?.isLive ? lastSt : null;
-  const tlBasis = data?.timeline.hasOlder
-    ? `Showing latest ${steps.length} of ${data.timeline.totalSteps} steps`
-    : (TL_BASIS[data?.sourceKind ?? ""] ?? "Measured prompt");
+  const tlBasis =
+    !codex && data?.timeline.hasOlder
+      ? `Showing latest ${steps.length} of ${data.timeline.totalSteps} steps`
+      : (TL_BASIS[data?.sourceKind ?? ""] ?? "Measured prompt");
   const durPts = steps
     .map((s, i) =>
       s.durationMs === null
@@ -1600,7 +1649,7 @@ export function SessionContext({ workspaceId, connected, agents, maximized }: Se
                             >
                               <span className="ctx-item-chev">{exp ? "▼" : "▶"}</span>
                               <span className="ctx-tool-pill">
-                                {!it.ok && <span className="ctx-err-dot" />}
+                                {it.ok === false && <span className="ctx-err-dot" />}
                                 {it.tag}
                               </span>
                               <span className="ctx-item-label" title={it.label}>
@@ -1617,9 +1666,11 @@ export function SessionContext({ workspaceId, connected, agents, maximized }: Se
                             {exp && (
                               <div className="ctx-item-preview">
                                 <div className="ctx-prev-meta ctx-tnum">
-                                  <span className={it.ok ? "ctx-prev-ok" : "ctx-prev-err"}>
-                                    {it.ok ? "● OK" : "● Error"}
-                                  </span>
+                                  {it.ok !== null && (
+                                    <span className={it.ok ? "ctx-prev-ok" : "ctx-prev-err"}>
+                                      {it.ok ? "● OK" : "● Error"}
+                                    </span>
+                                  )}
                                   <span>
                                     {`Step ${it.step}${it.timestamp !== null ? ` · ${formatMessageTime(it.timestamp)}` : ""} · ${it.lineCount} lines${it.durationMs !== null ? ` · ${formatRunTime(it.durationMs)}` : ""}`}
                                   </span>
@@ -1806,7 +1857,7 @@ export function SessionContext({ workspaceId, connected, agents, maximized }: Se
       )}
       {data && data.status !== "unavailable" && sm && tm && (
         <>
-          <TopCards sm={sm} tm={tm} showT={showT} cw={data.contextWindow} />
+          <TopCards codex={codex} sm={sm} tm={tm} showT={showT} cw={data.contextWindow} />
           <div className="ctx-split ctx-bottom">
             <section className="ctx-pane ctx-timeline-pane" aria-label="Context timeline">
               <SecHead t="Context Timeline" s={tlBasis} sc="ctx-sec-sub" r={tlActions} />
@@ -1901,7 +1952,11 @@ export function SessionContext({ workspaceId, connected, agents, maximized }: Se
               ) : (
                 <>
                   <SecHead t="Context Browser" />
-                  <Note>No browser snapshot for this session yet.</Note>
+                  <Note>
+                    {usageOnly(data)
+                      ? data.statusReason
+                      : "No browser snapshot for this session yet."}
+                  </Note>
                 </>
               )}
             </section>

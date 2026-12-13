@@ -1,3 +1,4 @@
+import { codexRolloutBinding } from "../storage/host-paths";
 import { z } from "zod";
 import { READ_ONLY_ADVISOR_INSTRUCTIONS } from "../../../shared/aside";
 import { estimatedContext } from "../../../shared/context-usage";
@@ -217,6 +218,7 @@ export class CodexSession extends HostSessionBase {
     string,
     { turnId: string; manual: boolean; resolve(taken: boolean): void }
   >();
+  private codexRollout?: string;
   private context: ContextUsage | null = null;
   private rateLimits: RateLimitSnapshot | null = null;
   // Codex repeats a warning on every turn (a model without metadata): each
@@ -361,6 +363,7 @@ export class CodexSession extends HostSessionBase {
       if (client !== this.client) throw new Error("The app-server was replaced while starting.");
       this.observation.openThread(opened, this.sessionId);
       this.sessionId = threadId;
+      this.codexRollout = codexRolloutBinding(threadId, opened.path);
     } catch (e) {
       if (this.client === client) this.client = null;
       client.close();
@@ -416,7 +419,7 @@ export class CodexSession extends HostSessionBase {
   private async openThread(
     client: AppServerClient,
     requireExistingThread: boolean,
-  ): Promise<UsageThreadModel & { threadId: string }> {
+  ): Promise<UsageThreadModel & { threadId: string; path?: string | null }> {
     const threadId = this.sessionId;
     if (threadId) {
       try {
@@ -427,7 +430,12 @@ export class CodexSession extends HostSessionBase {
         });
         if (requireExistingThread && res?.thread?.id !== threadId)
           throw new Error("Could not verify the resumed Codex thread for recovery");
-        return { threadId, model: res?.model, modelProvider: res?.modelProvider };
+        return {
+          threadId: res?.thread?.id ?? threadId,
+          path: res?.thread?.path,
+          model: res?.model,
+          modelProvider: res?.modelProvider,
+        };
       } catch (e) {
         if (
           requireExistingThread ||
@@ -450,7 +458,12 @@ export class CodexSession extends HostSessionBase {
       }),
     });
     this.panelToolsDeclared = tools.length > 0;
-    return { threadId: res.thread.id, model: res.model, modelProvider: res.modelProvider };
+    return {
+      threadId: res.thread.id,
+      path: res.thread.path,
+      model: res.model,
+      modelProvider: res.modelProvider,
+    };
   }
 
   private panelNamespace(tools: PanelToolset["tools"]): Record<string, unknown> {
@@ -766,6 +779,15 @@ export class CodexSession extends HostSessionBase {
     if (this.turn) this.recovery.discardProof();
     this.closeProcess();
     if (this.turn) this.endTurn();
+  }
+
+  resetContext(): void {
+    this.abort();
+    this.sessionId = null;
+    this.codexRollout = undefined;
+    this.context = null;
+    this.recovery.discardProof();
+    this.panelToolsDeclared = false;
   }
 
   get deployBusy(): boolean {
@@ -1184,6 +1206,7 @@ export class CodexSession extends HostSessionBase {
       sessionId: this.sessionId,
       config: { ...this.config },
       usage: { ...this.usage },
+      ...(this.codexRollout && { codexRollout: this.codexRollout }),
       ...(this.panelToolsDeclared && { panelToolsDeclared: true }),
       ...(proof && { codexRecoveryProof: proof }),
     };
@@ -1192,6 +1215,7 @@ export class CodexSession extends HostSessionBase {
   static fromState(state: SessionState, usageRecorder?: UsageRecorder): CodexSession {
     const session = new CodexSession(state.config, usageRecorder);
     session.sessionId = state.sessionId;
+    session.codexRollout = state.codexRollout;
     session.panelToolsDeclared = state.panelToolsDeclared === true;
     session.usage = { ...state.usage };
     session.recovery.restore(state.codexRecoveryProof, state.sessionId);

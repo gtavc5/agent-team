@@ -47,6 +47,13 @@ describe("bounded usage requests", () => {
     expect(filters.until).toBe(now + day / 24);
     expect(filters.since).toBe(filters.until - days * day);
   });
+  it("accepts multiple exact channels and preserves comma-containing single channel IDs", () => {
+    expect(parseUsageRequest(params("channels=openai,openai-codex")).filters.channels).toEqual([
+      "openai",
+      "openai-codex",
+    ]);
+    expect(parseUsageRequest(params("channel=one%2Ctwo")).filters.channel).toBe("one,two");
+  });
   it("accepts explicit refresh", () => {
     expect(parseUsageRequest(params("refresh=1"))).toMatchObject({ refresh: true });
   });
@@ -62,6 +69,12 @@ describe("bounded usage requests", () => {
     "range=91d",
     "channel=x&channel=y",
     "channel=",
+    "channel=openai&channels=openai,openai-codex",
+    "channels=openai&channels=openai-codex",
+    "channels=openai,openai",
+    "channels=openai,",
+    "channels=openai,%20openai-codex",
+    "channels=openai,%00openai-codex",
     "source=unknown",
     "since=0",
     "until=abc",

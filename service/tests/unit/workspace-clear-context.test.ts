@@ -1,6 +1,6 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { describe, expect, it, onTestFinished } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { yaatLayout } from "../../src/storage/layout";
 import { readSessionContext, readSessionContextItem } from "../../src/usage/session-context";
 import { readWorkspaceMetadata, saveIndex, saveWorkspace } from "../../src/workspace/state";
@@ -66,6 +66,50 @@ function writeRetiredFile(base: string): string {
 }
 
 describe("Workspace clear context epochs", () => {
+  it("retires a native thread independently of Pi files and estimated occupancy", async () => {
+    const base = testDirectory("clear-codex-");
+    const { ws, session, agent } = makeClearFixture(base, "gpt-6");
+    const rel = `sessions/rollout-2026-01-01T00-00-00-${PI_SID}.jsonl`;
+    session.sessionId = PI_SID;
+    const state = session.getState.bind(session);
+    session.getState = () => ({
+      ...state(),
+      config: { ...state().config, backend: "codex" },
+      ...(session.sessionId === PI_SID && { codexRollout: rel }),
+    });
+    resetImmediately(session);
+    await ws.sendMessage("hello");
+    session.emit("event", { kind: "result", content: "", context: { tokens: 321, window: 1000 } });
+    session.isRunning = false;
+    expect(ws.clearContext(agent.id)).toBe(true);
+    session.sessionId = ACP_SID;
+    expect(ws.getState().agents[0]).toMatchObject({
+      clearCount: 1,
+      retiredSessions: [
+        {
+          backend: "codex",
+          sessionId: PI_SID,
+          sessionFile: null,
+          codexRollout: rel,
+          lastPromptTokens: null,
+          model: "gpt-6",
+        },
+      ],
+    });
+    vi.stubEnv("CODEX_HOME", base);
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+    });
+    mkdirSync(dirname(join(base, rel)), { recursive: true });
+    copyFileSync(join(__dirname, "fixtures/codex-rollout-0.177.3.jsonl"), join(base, rel));
+    const saved = ws.getState();
+    saveWorkspace(base, { ...saved, messages: undefined });
+    saveIndex(base, [ws.id]);
+    const query = { workspaceId: ws.id, itemId: "system:base" };
+    expect(readSessionContextItem(base, query)).toBeNull();
+    const epochId = saved.agents[0].retiredSessions![0].id;
+    expect(readSessionContextItem(base, { ...query, epochId })?.content).toBe("Base rules");
+  });
   it("freezes bindings and prompt occupancy before reset, filters double clears, and round-trips workspace.json", async () => {
     const base = testDirectory("workspace-clear-epoch-");
     const { ws, agent, session } = makeClearFixture(base);

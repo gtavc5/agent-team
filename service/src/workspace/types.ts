@@ -212,6 +212,7 @@ export interface RetiredAgentSession {
   model: string | null;
   physicalModel?: string | null;
   sessionId: string | null;
+  codexRollout?: string;
   sessionFile: string | null;
   /** Newest binding first, frozen before ACP's registry can evict it. */
   acpSessionIds?: string[];

@@ -54,11 +54,11 @@ it("loads aggregates only after Usage opens, refetches with exact channel/granul
   const request = okFetch();
   const { unmount } = mountDash(request);
   await screen.findByText("92.31%");
-  expect(button("Antigravity")).toBeTruthy(); // compact channel labels
+  expect(button("Google")).toBeTruthy();
   const expectQuery = async (query: Record<string, string>) => {
     await waitFor(() => expect(lastQuery(request)).toEqual(query));
   };
-  fireEvent.click(button("Codex"));
+  fireEvent.click(button("OpenAI"));
   await expectQuery({ range: "30d", granularity: "day", channel: "openai-codex" });
   fireEvent.click(button("7d"));
   await expectQuery({ range: "7d", granularity: "hour", channel: "openai-codex" });
@@ -87,6 +87,98 @@ it("loads aggregates only after Usage opens, refetches with exact channel/granul
   expect(onSelectWorkspace).toHaveBeenCalledTimes(1);
   fireEvent.click(await screen.findByRole("button", { name: /^Design workspace archived/ }));
   expect(onSelectWorkspace).toHaveBeenLastCalledWith("ws-123456789");
+});
+it("keeps vendor subchannels non-empty and restores the matching cached overview", async () => {
+  const availableChannels = [
+    "google-ai-ultra",
+    "antigravity-acp",
+    "kimi-coding",
+    "openai",
+    "openai-codex",
+    "xai",
+  ];
+  const request = vi.fn<typeof fetch>((url) => {
+    const { searchParams } = usageUrl(url);
+    const channel = searchParams.get("channel");
+    const group = searchParams.get("channels") ?? channel ?? "all";
+    const output = channel === "google-ai-ultra" ? 42 : overview.output;
+    return Promise.resolve(
+      overviewResponse({
+        availableChannels,
+        output,
+        trend: [{ ...overview.trend[0], output }],
+        ranking: [{ ...overview.ranking[0], model: group }],
+        sessionRanking: [{ ...overview.sessionRanking[0], workspaceName: `Workspace ${group}` }],
+      }),
+    );
+  });
+  mountDash(request);
+  await screen.findByText("92.31%");
+  expect(screen.queryByRole("group", { name: "Google channels" })).toBeNull();
+  expect(button("xAI")).toBeTruthy();
+  fireEvent.click(button("Google"));
+  const models = within(screen.getByRole("group", { name: "Google channels" }));
+  const agy = models.getByRole("button", { name: "Agy" });
+  const native = models.getByRole("button", { name: "Pi-Native" });
+  expect(agy.getAttribute("aria-pressed")).toBe("true");
+  expect(native.getAttribute("aria-pressed")).toBe("true");
+  expect(lastQuery(request).channels).toBe("antigravity-acp,google-ai-ultra");
+  await screen.findByRole("button", { name: /^Workspace antigravity-acp,google-ai-ultra/ });
+  fireEvent.click(agy);
+  expect(lastQuery(request).channel).toBe("google-ai-ultra");
+  await screen.findByRole("button", { name: /^Workspace google-ai-ultra/ });
+  expect(screen.getByText("UTC day · Google · Pi-Native")).toBeTruthy();
+  expect(screen.getByText(/42 output$/)).toBeTruthy();
+  expect(screen.getByRole("button", { name: /^google-ai-ultra/ })).toBeTruthy();
+  expect(screen.getByRole("img").textContent).toContain("Output: 42");
+  fireEvent.click(native);
+  expect(lastQuery(request).channel).toBe("antigravity-acp");
+  expect(agy.getAttribute("aria-pressed")).toBe("true");
+  expect(native.getAttribute("aria-pressed")).toBe("false");
+  await screen.findByRole("button", { name: /^Workspace antigravity-acp / });
+  fireEvent.click(native);
+  expect(lastQuery(request).channels).toBe("antigravity-acp,google-ai-ultra");
+  expect(
+    screen.getByRole("button", { name: /^Workspace antigravity-acp,google-ai-ultra/ }),
+  ).toBeTruthy();
+
+  fireEvent.click(button("OpenAI"));
+  expect(screen.getByRole("button", { name: "Codex", pressed: true })).toBeTruthy();
+  expect(lastQuery(request).channels).toBe("openai,openai-codex");
+  fireEvent.click(button("Kimi"));
+  expect(screen.queryByRole("group", { name: /channels$/ })).toBeNull();
+  expect(lastQuery(request).channel).toBe("kimi-coding");
+  await screen.findByRole("button", { name: /^Workspace kimi-coding/ });
+});
+it("keeps newly available channels and keyboard focus when showing cached aggregates", async () => {
+  const agyOnly = { availableChannels: ["antigravity-acp"] };
+  const both = { availableChannels: ["antigravity-acp", "google-ai-ultra"] };
+  const singleRequest = deferred<Response>();
+  const request = seqFetch(
+    overviewResponse(agyOnly),
+    overviewResponse(agyOnly),
+    overviewResponse(both),
+    overviewResponse(both),
+    singleRequest.promise,
+  );
+  mountDash(request);
+  await screen.findByText("92.31%");
+  fireEvent.click(button("Google"));
+  await screen.findByText("UTC day · Google");
+  expect(screen.queryByRole("group", { name: "Google channels" })).toBeNull();
+  fireEvent.click(button("All"));
+  await waitFor(() => expect(scrollBusy(screen.getByText("92.31%"))).toBe("false"));
+  fireEvent.click(button("Google"));
+  const native = await screen.findByRole("button", { name: "Pi-Native", pressed: true });
+  native.focus();
+  fireEvent.click(native);
+  expect(lastQuery(request).channel).toBe("antigravity-acp");
+  expect(screen.getByText("UTC day · Google · Agy")).toBeTruthy();
+  expect(document.activeElement).toBe(native);
+  expect(native.getAttribute("aria-pressed")).toBe("false");
+  singleRequest.resolve(new Response(null, { status: 503 }));
+  await screen.findByText("Update failed; showing previous results");
+  expect(document.activeElement).toBe(native);
 });
 it("aborts stale requests, keeps previous data on failure, recovers via Refresh, and a failed first load is recoverable", async () => {
   const first = deferred<Response>();
@@ -525,7 +617,7 @@ describe("SessionContext", () => {
     const unavailableCurrent = mkCtx([], {
       status: "unavailable",
       sourceKind: "codex",
-      statusReason: "Native Codex sessions do not expose a local context transcript.",
+      statusReason: "No verified Codex usage available.",
       clearCount: 17,
       epochs,
     });
@@ -553,9 +645,7 @@ describe("SessionContext", () => {
       return Response.json(unavailableCurrent);
     });
     const { container, unmount } = renderCtx(request);
-    expect(
-      await screen.findByText("Native Codex sessions do not expose a local context transcript."),
-    ).toBeTruthy();
+    expect(await screen.findByText("No verified Codex usage available.")).toBeTruthy();
     const epochSelect = () =>
       screen.getByRole<HTMLSelectElement>("combobox", { name: "Context epoch" });
     expect(epochSelect().options).toHaveLength(16);
@@ -566,9 +656,7 @@ describe("SessionContext", () => {
     fireEvent.change(epochSelect(), { target: { value: "epoch-1" } });
     await waitFor(() => expect(lastQuery(request).epochId).toBe("epoch-1"));
     await waitFor(() => expect(lastQuery(request).epochId).toBeUndefined());
-    expect(
-      await screen.findByText("Native Codex sessions do not expose a local context transcript."),
-    ).toBeTruthy();
+    expect(await screen.findByText("No verified Codex usage available.")).toBeTruthy();
     expect(epochSelect().value).toBe("current");
 
     fireEvent.change(epochSelect(), { target: { value: "epoch-0" } });
@@ -589,9 +677,7 @@ describe("SessionContext", () => {
     expect(usageUrl(rawCall[0]).searchParams.get("epochId")).toBe("epoch-0");
 
     fireEvent.change(epochSelect(), { target: { value: "current" } });
-    expect(
-      await screen.findByText("Native Codex sessions do not expose a local context transcript."),
-    ).toBeTruthy();
+    expect(await screen.findByText("No verified Codex usage available.")).toBeTruthy();
     expect(screen.queryByRole("button", { name: /Back to browser/ })).toBeNull();
     expect(epochSelect().value).toBe("current");
 
@@ -604,9 +690,7 @@ describe("SessionContext", () => {
     expect(screen.queryByRole("combobox", { name: "Context epoch" })).toBeNull();
 
     clickBtn("Agent A");
-    expect(
-      await screen.findByText("Native Codex sessions do not expose a local context transcript."),
-    ).toBeTruthy();
+    expect(await screen.findByText("No verified Codex usage available.")).toBeTruthy();
     expect(lastQuery(request).epochId).toBeUndefined();
     expect(epochSelect().value).toBe("current");
     unmount();
@@ -898,6 +982,55 @@ describe("SessionContext", () => {
     await alertClick("Refresh");
     expect(await screen.findByText("label-5")).toBeTruthy();
     expect(hits(view2.container)).toEqual(["1", "2", "3", "4", "5"]);
+  });
+  it("refreshes measured Codex steps when the prompt can no longer be reconstructed", async () => {
+    let changed = false;
+    const view = renderCtx(
+      ctxFetch(() =>
+        res(changed ? range(1, 3) : two(), {
+          sourceKind: "codex",
+          sessionKey: "thread",
+          ...(changed && {
+            browser: null,
+            partial: true,
+            statusReason: "Prompt history unavailable.",
+          }),
+        }),
+      ),
+    );
+    await screen.findByText("label-2");
+    changed = true;
+    clickBtn("Refresh");
+    await waitFor(() => expect(hits(view.container)).toEqual(["1", "2", "3"]));
+    expect(screen.queryByText("label-2")).toBeNull();
+    expect(screen.getByText("Prompt history unavailable.")).toBeTruthy();
+  });
+  it("shows Codex sources without implying verified edits or tool success", async () => {
+    const browser = ctxBrowser(2);
+    browser.categories[0].items[0].ok = null;
+    const view = renderCtx(
+      ctxFetch((p) =>
+        p.has("itemId")
+          ? Response.json(
+              rawBody(p, "rollout body", { source: "codex-rollout", sessionKey: "thread" }),
+            )
+          : res(two(), { sourceKind: "codex", sessionKey: "thread", browser }),
+      ),
+    );
+    await screen.findByText("Codex rollout");
+    expect(screen.queryByText("clean run")).toBeNull();
+    clickBtn(/label-2/);
+    expect(view.container.querySelector(".ctx-err-dot,.ctx-prev-ok,.ctx-prev-err")).toBeNull();
+    clickBtn(/Open raw viewer/);
+    await screen.findByText("rollout body");
+    view.unmount();
+    renderCtx(
+      ctxFetch(() =>
+        res(two(), { sourceKind: "codex-usage-fallback", status: "fallback", browser: null }),
+      ),
+    );
+    await screen.findByText("Codex · ledger fallback");
+    expect(screen.queryByText("clean run")).toBeNull();
   });
   it("ACP ledger fallback suppresses bands/tooltips and keeps selection local, and step fetch 503 with a null browser offers Retry before Back aborts pending raw", async () => {
     const acpPatch = { turn: null, categories: [], unestimatedTokens: 1000 };

@@ -28,6 +28,19 @@ export function isValidUsageFilterValue(value: string): boolean {
   );
 }
 
+export function validateUsageChannels(channels: readonly string[]): void {
+  if (
+    channels.length === 0 ||
+    channels.join(",").length > 256 ||
+    new Set(channels).size !== channels.length ||
+    channels.some(
+      (channel) =>
+        !isValidUsageFilterValue(channel) || channel.trim() !== channel || channel.includes(","),
+    )
+  )
+    throw new RangeError("Invalid channel filter");
+}
+
 /** Windows have an exclusive UTC end. Pin `until` to continue a page across midnight. */
 export function parseUsageRequest(params: URLSearchParams, now = Date.now()): UsageRequest {
   const allowed = new Set([
@@ -37,6 +50,7 @@ export function parseUsageRequest(params: URLSearchParams, now = Date.now()): Us
     "until",
     "source",
     "channel",
+    "channels",
     "model",
     "workspace",
     "workspaceId",
@@ -78,6 +92,13 @@ export function parseUsageRequest(params: URLSearchParams, now = Date.now()): Us
   for (const key of ["channel", "model", "workspace", "workspaceId", "session", "turn"] as const) {
     const value = params.get(key);
     if (value !== null) filters[key] = value;
+  }
+
+  const channels = params.get("channels");
+  if (channels !== null) {
+    if (filters.channel !== undefined) throw new RangeError("Conflicting channel filters");
+    filters.channels = channels.split(",");
+    validateUsageChannels(filters.channels);
   }
 
   return {

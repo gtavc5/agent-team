@@ -2262,8 +2262,9 @@ export class Workspace {
     const state = entry.session.getState();
     const backend = state.config.backend ?? backendForModel(entry.info.model);
     const sessionId = state.sessionId || null;
-    const sessionFile = state.sessionFile || null;
-    const lastPromptTokens = this.lastContext(entry)?.tokens ?? null;
+    const sessionFile = backend === "pi" ? state.sessionFile || null : null;
+    // Native Codex occupancy includes retained output, not just request input.
+    const lastPromptTokens = backend === "codex" ? null : (this.lastContext(entry)?.tokens ?? null);
     const evidence = inspectSessionFileEvidence(sessionFile);
     const acpIds: string[] = [...evidence.previousAcpSessionIds];
     if (backend === "pi" && sessionId && this.storage) {
@@ -2278,7 +2279,8 @@ export class Workspace {
     }
     const acpSessionIds = [...new Set(acpIds.filter((id) => ACP_SESSION_ID.test(id)))];
     entry.clearCount++;
-    if (!evidence.materialized && acpSessionIds.length === 0) return;
+    if (backend === "codex" ? !sessionId : !evidence.materialized && acpSessionIds.length === 0)
+      return;
     const retired: RetiredAgentSession = {
       id: genId("epoch"),
       backend,
@@ -2286,6 +2288,7 @@ export class Workspace {
       physicalModel: state.config.model || null,
       sessionId,
       sessionFile,
+      ...(backend === "codex" && state.codexRollout && { codexRollout: state.codexRollout }),
       ...(acpSessionIds.length > 0 && { acpSessionIds }),
       clearedAt: Date.now(),
       lastPromptTokens,

@@ -24,7 +24,7 @@
 }
 .usage-kpi-label,
 .usage-chart-sub,
-.usage-rank-head span,
+.usage-rank-head > span,
 .usage-rank-foot {
   font-size: var(--fs-meta);
   color: var(--text-muted);
@@ -361,10 +361,13 @@ button.usage-legend-btn:hover,
 }
 .usage-rank-head {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   flex-wrap: wrap;
   gap: 10px;
   margin-bottom: 8px;
+}
+.usage-subchannels {
+  margin-left: auto;
 }
 .usage-rank-columns,
 .usage-rank-row {

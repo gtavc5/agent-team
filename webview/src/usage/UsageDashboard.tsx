@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import type { UsageOverviewResponse } from "../../../shared/usage";
+import { type UsageOverviewResponse, usageVendors } from "../../../shared/usage";
 import { Icon } from "../ui/Icon";
 import { SegmentedControl, type SegmentedOption } from "../ui/SegmentedControl";
 import { useDialogKeys } from "../workspace/DialogFrame";
@@ -8,16 +8,11 @@ import { UsageOverview, type TrendMode, type WorkspaceRef } from "./UsageOvervie
 import "./UsageDashboard.css";
 type Range = "24h" | "7d" | "30d" | "90d";
 const RANGES = (["24h", "7d", "30d", "90d"] as const).map((v) => ({ value: v, label: v }));
-const channelLabels = new Map<string, string>([
-  ["openai-codex", "Codex"],
-  ["antigravity-acp", "Antigravity"],
-  ["kimi-coding", "Kimi"],
-]);
-const compactChannel = (channel: string) => channelLabels.get(channel) ?? channel;
-type Retained = { data: UsageOverviewResponse; granularity: "hour" | "day"; channel: string };
+type Retained = { data: UsageOverviewResponse; granularity: "hour" | "day"; channelLabel: string };
 const OVERVIEW_CACHE_LIMIT = 24;
 const overviewCache = new Map<string, Retained>();
-const cacheKey = (range: Range, channel: string) => `${range}|${channel}`;
+const cacheKey = (range: Range, channels: readonly string[]) =>
+  JSON.stringify([range, [...channels].sort()]);
 function putCachedOverview(key: string, value: Retained) {
   overviewCache.delete(key);
   overviewCache.set(key, value);
@@ -58,21 +53,35 @@ export function UsageDashboard({ onClose, onSelectWorkspace, workspaces }: Dashb
   const page = useRef<HTMLDivElement>(null);
   useDialogKeys(page, { onEscape: onClose });
   const [mode, setMode] = useState<TrendMode>("types");
-  const [st, setSt] = useState({ range: "30d" as Range, channel: "", version: 0, refresh: false });
-  const key = cacheKey(st.range, st.channel);
+  const [st, setSt] = useState({
+    range: "30d" as Range,
+    vendor: "",
+    channels: [] as string[],
+    channelLabel: "",
+    version: 0,
+    refresh: false,
+  });
+  const key = cacheKey(st.range, st.channels);
   const [shown, setShown] = useState<Retained | null>(() => overviewCache.get(key) ?? null);
+  const [availableChannels, setAvailableChannels] = useState(
+    () => shown?.data.availableChannels ?? [],
+  );
   const apply = (patch: Partial<typeof st>) => {
     const nextRange = patch.range ?? st.range;
-    const nextChannel = patch.channel ?? st.channel;
+    const nextChannels = patch.channels ?? st.channels;
     if (!patch.refresh) {
-      const cached = overviewCache.get(cacheKey(nextRange, nextChannel));
-      if (cached) setShown(cached);
+      const cached = overviewCache.get(cacheKey(nextRange, nextChannels));
+      if (cached) setShown({ ...cached, channelLabel: patch.channelLabel ?? st.channelLabel });
     }
     setSt((p) => ({ ...p, ...patch, refresh: patch.refresh ?? false, version: p.version + 1 }));
   };
   const [keys, setKeys] = useState({ ready: "", failed: "", pending: "" });
   const granularity = st.range === "24h" || st.range === "7d" ? "hour" : "day";
-  const url = `api/usage/overview?range=${st.range}&granularity=${granularity}${st.channel ? `&channel=${encodeURIComponent(st.channel)}` : ""}${st.refresh ? "&refresh=1" : ""}`;
+  const params = new URLSearchParams({ range: st.range, granularity });
+  if (st.channels.length === 1) params.set("channel", st.channels[0]);
+  if (st.channels.length > 1) params.set("channels", [...st.channels].sort().join(","));
+  if (st.refresh) params.set("refresh", "1");
+  const url = `api/usage/overview?${params}`;
   useEffect(() => {
     const controller = new AbortController();
     setKeys((k) => ({ ...k, pending: url }));
@@ -83,15 +92,17 @@ export function UsageDashboard({ onClose, onSelectWorkspace, workspaces }: Dashb
           overviewCache.clear();
           if (controller.signal.aborted) return;
           setShown(null);
+          setAvailableChannels([]);
           setKeys((k) => ({ ...k, failed: url, pending: k.pending === url ? "" : k.pending }));
           return;
         }
         if (!response.ok) throw new Error("Usage request failed");
         const payload = validateOverview(await response.json());
         if (controller.signal.aborted) return;
-        const next: Retained = { data: payload, granularity, channel: st.channel };
+        const next: Retained = { data: payload, granularity, channelLabel: st.channelLabel };
         putCachedOverview(key, next);
         setShown(next);
+        setAvailableChannels(payload.availableChannels);
         setKeys((k) => ({ ...k, ready: url, failed: k.failed === url ? "" : k.failed }));
       } catch {
         if (controller.signal.aborted) return;
@@ -100,7 +111,7 @@ export function UsageDashboard({ onClose, onSelectWorkspace, workspaces }: Dashb
       setKeys((k) => (k.pending === url ? { ...k, pending: "" } : k));
     })();
     return () => controller.abort();
-  }, [url, key, granularity, st.channel, st.version]);
+  }, [url, key, granularity, st.channelLabel, st.version]);
   const data = shown?.data ?? null;
   const fetching = keys.pending === url,
     isFailed = keys.failed === url;
@@ -109,11 +120,44 @@ export function UsageDashboard({ onClose, onSelectWorkspace, workspaces }: Dashb
       data && fetching && "Updating usage…",
       data && isFailed && "Update failed; showing previous results",
     ].find(Boolean) ?? "";
-  const channels = shown?.data.availableChannels ?? [];
+  const vendors = usageVendors(availableChannels);
+  const vendor = vendors.find(({ id }) => id === st.vendor);
   const channelOptions: SegmentedOption<string>[] = [
     { value: "", label: "All", title: "All channels" },
-    ...channels.map((id) => ({ value: id, label: compactChannel(id), title: id })),
+    ...vendors.map(({ id, label }) => ({ value: id, label })),
   ];
+  const selectVendor = (id: string) => {
+    const next = vendors.find((candidate) => candidate.id === id);
+    apply({
+      vendor: id,
+      channels: next?.channels.map((channel) => channel.id) ?? [],
+      channelLabel: next?.label ?? "",
+    });
+  };
+  const subchannels = vendor && vendor.channels.length > 1 && (
+    <SegmentedControl
+      className="usage-subchannels"
+      label={`${vendor.label} channels`}
+      values={st.channels}
+      options={vendor.channels.map(({ id, label }) => ({ value: id, label }))}
+      onChange={(id) => {
+        const active = vendor.channels.filter((channel) => st.channels.includes(channel.id));
+        const removing = active.some((channel) => channel.id === id);
+        const next = vendor.channels.filter((channel) =>
+          removing
+            ? channel.id !== id && (active.length === 1 || st.channels.includes(channel.id))
+            : channel.id === id || st.channels.includes(channel.id),
+        );
+        apply({
+          channels: next.map((channel) => channel.id),
+          channelLabel:
+            next.length === vendor.channels.length
+              ? vendor.label
+              : `${vendor.label} · ${next.map((channel) => channel.label).join(" + ")}`,
+        });
+      }}
+    />
+  );
   const emptyText =
     fetching || !isFailed ? "Loading usage…" : "Could not load usage. Use Refresh to try again.";
   const partialTitle = `${data?.incompleteSources ?? 0} source(s) unavailable or partially read`;
@@ -152,10 +196,10 @@ export function UsageDashboard({ onClose, onSelectWorkspace, workspaces }: Dashb
           />
           <SegmentedControl
             className="usage-channel"
-            label="Channel"
-            value={st.channel}
+            label="Vendor"
+            value={st.vendor}
             options={channelOptions}
-            onChange={(next) => apply({ channel: next })}
+            onChange={selectVendor}
           />
           <div className="usage-head-actions">
             <span className="usage-load-state" role="status" aria-live="polite" aria-atomic="true">
@@ -186,7 +230,8 @@ export function UsageDashboard({ onClose, onSelectWorkspace, workspaces }: Dashb
               since={data.since}
               granularity={shown.granularity}
               until={data.until}
-              channelLabel={compactChannel(shown.channel) || (st.channel ? "All channels" : "")}
+              channelLabel={shown.channelLabel || (st.vendor ? "All channels" : "")}
+              modelFilter={subchannels}
               mode={mode}
               setMode={setMode}
               workspaces={workspaces}

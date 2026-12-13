@@ -10,6 +10,7 @@ import {
   type WorkspaceState,
 } from "../workspace/types";
 import { readAcpContext, readAcpContextItem, type AcpContextResult } from "./context-acp";
+import { readCodexContext, readCodexContextItem } from "./context-codex";
 import { readPiContext, readPiContextItem, type PiContextResult } from "./context-pi";
 import { ContextNotFoundError, type ContextItemQuery, type ContextQuery } from "./context-request";
 import * as shared from "./context-shared";
@@ -117,6 +118,7 @@ function agentAtEpoch(selected: AgentState, retired: RetiredAgentSession | undef
       ...selected.session,
       sessionId: retired.sessionId,
       sessionFile: retired.sessionFile,
+      codexRollout: retired.codexRollout,
       acpBound: retired.acpSessionIds?.length ? true : undefined,
       config: {
         ...selected.session.config,
@@ -316,7 +318,7 @@ export function readSessionContext(
     SC.SessionContextResponse,
     "clearCount" | "selectedEpochId" | "epochs" | "retiredSessionsLimit"
   >;
-  const unavailable = (patch: Partial<BaseResp> = {}): SC.SessionContextResponse => {
+  const responseWithDefaults = (patch: Partial<BaseResp> = {}): SC.SessionContextResponse => {
     const response: BaseResp = {
       workspaceId: ws.id,
       workspaceName: ws.name,
@@ -341,16 +343,18 @@ export function readSessionContext(
       ...epochResponseFields(selected, epoch, currentModel, response.summary.livePromptTokens),
     };
   };
-  if (!selected || !sourceAgent) return unavailable({ statusReason: "Workspace has no agents." });
+  if (!selected || !sourceAgent)
+    return responseWithDefaults({ statusReason: "Workspace has no agents." });
   const backend = sourceAgent.session?.config?.backend;
-  if (backend === "codex")
-    return unavailable({
-      sourceKind: "codex",
-      statusReason: "Native Codex sessions do not expose a local context transcript.",
-    });
-  if (backend !== "pi")
-    return unavailable({ statusReason: "Context inspection is not available for this backend." });
   const jobBudget = opts?.byteBudget ?? shared.createByteBudget(opts?.maxSessionBytes);
+  if (backend === "codex")
+    return responseWithDefaults(
+      readCodexContext(baseDir, query, sourceAgent.session, model, liveWindow, jobBudget),
+    );
+  if (backend !== "pi")
+    return responseWithDefaults({
+      statusReason: "Context inspection is not available for this backend.",
+    });
   const unverifiedReason = jobBudget.exceeded
     ? "Session transcript exceeds inspection size budget."
     : "Session transcript could not be fully read to verify its source.";
@@ -387,7 +391,7 @@ export function readSessionContext(
   };
   if (sourceClass.kind === "acp") return readAsAcp(sourceClass.probeFailed);
   if (sourceClass.kind === "mirror-failed")
-    return unavailable({ partial: true, statusReason: unverifiedReason });
+    return responseWithDefaults({ partial: true, statusReason: unverifiedReason });
   let detected: string | null | undefined;
   let unverified = false;
   const result = readPiContext({
@@ -404,7 +408,10 @@ export function readSessionContext(
   });
   if (detected !== undefined) return readAsAcp(sourceClass.probeFailed, detected);
   if (unverified)
-    return unavailable({ partial: true, statusReason: result.statusReason ?? unverifiedReason });
+    return responseWithDefaults({
+      partial: true,
+      statusReason: result.statusReason ?? unverifiedReason,
+    });
   return shell({ ...result, sourceKind: "pi" }, result.partial || sourceClass.probeFailed);
 }
 export function readSessionContextItem(
@@ -416,8 +423,10 @@ export function readSessionContextItem(
   const { selected } = loadWorkspace(baseDir, query.workspaceId, query.agentId);
   const epoch = resolveEpoch(selected, query.epochId);
   const sourceAgent = selected ? agentAtEpoch(selected, epoch.retired) : undefined;
-  if (!sourceAgent || sourceAgent.session?.config?.backend !== "pi") return null;
   const jobBudget = opts?.byteBudget ?? shared.createByteBudget(opts?.maxSessionBytes);
+  if (sourceAgent?.session?.config?.backend === "codex")
+    return readCodexContextItem(query, sourceAgent.session, jobBudget);
+  if (sourceAgent?.session?.config?.backend !== "pi") return null;
   const sourceClass = classifyAgent(baseDir, sourceAgent, jobBudget);
   const piSessionId = sourceClass.piSessionId;
   const readItemAsAcp = (detectedId?: string | null) =>

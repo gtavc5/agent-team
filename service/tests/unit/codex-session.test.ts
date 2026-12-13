@@ -813,6 +813,33 @@ describe("codex app-server session", () => {
     },
   );
 
+  it("binds only the current thread rollout across restart, resume and clear", async () => {
+    const { session } = makeSession();
+    const id = "11111111-1111-4111-8111-111111111111";
+    const rel = `sessions/2026/11/02/rollout-2026-11-02T20-29-01-${id}.jsonl`;
+    const home = testDirectory("codex-binding-");
+    vi.stubEnv("CODEX_HOME", home);
+    try {
+      server.handlers["thread/start"] = () => ({ thread: { id, path: join(home, rel) } });
+      await session.send("start");
+      const saved = session.getState();
+      expect(saved.codexRollout).toBe(rel);
+      expect(saved.sessionFile).toBeUndefined();
+      await session.dispose();
+      const restored = CodexSession.fromState(saved);
+      expect(restored.getState().codexRollout).toBe(rel);
+      const moved = rel.replace("20-29-01", "20-29-02");
+      server.handlers["thread/resume"] = () => ({ thread: { id, path: join(home, moved) } });
+      await restored.send("resume");
+      expect(restored.getState().codexRollout).toBe(moved);
+      restored.resetContext();
+      expect(restored.getState().codexRollout).toBeUndefined();
+      await restored.dispose();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("starts a fresh thread, saying so, when the stored one is gone", async () => {
     server.handlers["thread/resume"] = (p) => {
       throw new Error(`no rollout found for thread id ${String(p.threadId)}`);

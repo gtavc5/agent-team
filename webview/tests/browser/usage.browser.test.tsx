@@ -9,6 +9,7 @@ import type {
 import { initFrame } from "../fakeSocket";
 import {
   cleanupSocketApp,
+  emulateMotion,
   expectInViewport,
   expectNoHorizontalOverflow,
   mountSocketApp,
@@ -110,9 +111,9 @@ it.each(viewports)(
     await expect
       .element(range.getByRole("button", { name: "30d" }))
       .toHaveAttribute("aria-pressed", "true");
-    const channelGroup = dialog.getByRole("group", { name: "Channel" });
-    await channelGroup.getByRole("button", { name: "Codex" }).click();
-    await expect.element(dialog.getByText("UTC day · Codex")).toBeVisible();
+    const channelGroup = dialog.getByRole("group", { name: "Vendor" });
+    await channelGroup.getByRole("button", { name: "OpenAI" }).click();
+    await expect.element(dialog.getByText("UTC day · OpenAI")).toBeVisible();
     let last = usageUrl(request.mock.lastCall![0]).searchParams;
     expect(last.get("channel")).toBe("openai-codex");
     expect(last.get("range")).toBe("30d");
@@ -121,7 +122,7 @@ it.each(viewports)(
     const hourChart = dialog.getByRole("img", { name: "Token types by UTC hour" });
     await expect.element(hourChart).toBeVisible();
     await expect
-      .element(dialog.getByText(mobile ? "UTC 6h · hourly · Codex" : "UTC 4h · hourly · Codex"))
+      .element(dialog.getByText(mobile ? "UTC 6h · hourly · OpenAI" : "UTC 4h · hourly · OpenAI"))
       .toBeVisible();
     expect(hourChart.element().querySelectorAll("g.usage-col")).toHaveLength(mobile ? 28 : 42);
     last = usageUrl(request.mock.lastCall![0]).searchParams;
@@ -172,6 +173,62 @@ it.each(viewports)(
   },
 );
 
+it.each(viewports)(
+  "slides and resizes the subchannel thumb without header overlap at $width",
+  async ({ width, height, theme, mobile }) => {
+    await themedViewport(width, height, theme);
+    boot(() =>
+      Promise.resolve(
+        overviewResponse({ availableChannels: ["antigravity-acp", "google-ai-ultra"] }),
+      ),
+    );
+    await openMobileSidebar(mobile);
+    await page.getByRole("button", { name: "Usage", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "Usage" });
+    await dialog.getByRole("button", { name: "Google" }).click();
+    const group = dialog.getByRole("group", { name: "Google channels" }).element();
+    const heading = dialog.getByRole("heading", { name: "Top models" }).element();
+    const head = heading.parentElement!;
+    const agy = group.querySelectorAll("button")[0];
+    const native = group.querySelectorAll("button")[1];
+    const thumb = group.querySelector(".bp-thumb")!;
+    const box = (element: Element) => element.getBoundingClientRect();
+    expect(heading.parentElement).toBe(group.parentElement);
+    expect(box(heading).right).toBeLessThanOrEqual(box(group).left);
+    expectNoHorizontalOverflow(1, head, dialog.element().querySelector(".usage-scroll")!);
+    const covers = (first: Element, last: Element) => {
+      expect(Math.abs(box(thumb).left - box(first).left)).toBeLessThan(1);
+      expect(Math.abs(box(thumb).right - box(last).right)).toBeLessThan(1);
+    };
+    covers(agy, native);
+    const chart = dialog.getByRole("img", { name: "Token types by UTC day" }).element();
+    await emulateMotion("no-preference");
+    const transitions: string[] = [];
+    const ended = (event: Event) => transitions.push((event as TransitionEvent).propertyName);
+    thumb.addEventListener("transitionend", ended);
+    try {
+      for (const button of [agy, native]) {
+        transitions.length = 0;
+        button.click();
+        await expect.poll(() => transitions).toContain("transform");
+        const selected = button === agy ? native : agy;
+        covers(selected, selected);
+        expect(dialog.getByRole("img", { name: "Token types by UTC day" }).element()).toBe(chart);
+      }
+      if (mobile) {
+        await emulateMotion("reduce");
+        native.click();
+        await expect.poll(() => native.getAttribute("aria-pressed")).toBe("true");
+        covers(agy, native);
+        expect(thumb.getAnimations()).toHaveLength(0);
+      }
+    } finally {
+      thumb.removeEventListener("transitionend", ended);
+      await emulateMotion();
+    }
+  },
+);
+
 it("keeps all six mobile channels reachable in the scrolling selector at 390px", async () => {
   await themedViewport(390, 760, "dark");
   const channels = [
@@ -194,7 +251,7 @@ it("keeps all six mobile channels reachable in the scrolling selector at 390px",
   const selector = frame.querySelector<HTMLElement>(".usage-channel")!;
   expect(selector.scrollWidth).toBeGreaterThan(selector.clientWidth);
   const final = dialog
-    .getByRole("group", { name: "Channel" })
+    .getByRole("group", { name: "Vendor" })
     .getByRole("button", { name: "a-very-long-custom-channel-id" });
   selector.scrollLeft = selector.scrollWidth;
   await expect.element(final).toBeVisible();
@@ -377,11 +434,16 @@ it.each([...viewports, { ...viewports[1], theme: "light" }])(
     };
     const older = deferred<Response>();
     let requestedOlder = false;
+    let native: SessionContextResponse | null = null;
     const contextPath = `/api/workspaces/${encodeURIComponent(session.id)}/context`;
     const itemPath = `${contextPath}/item`;
     boot(async (url) => {
       const { pathname, searchParams } = usageUrl(url);
-      if (pathname === itemPath) return Response.json(rawBody);
+      if (pathname === itemPath)
+        return Response.json(
+          native ? { ...rawBody, source: "codex-rollout", sessionKey: native.sessionKey } : rawBody,
+        );
+      if (pathname === contextPath && native) return Response.json(native);
       if (pathname !== contextPath) return notFound();
       if (!searchParams.get("beforeStep")) return Response.json(basePayload(true));
       if (!requestedOlder) {
@@ -432,6 +494,15 @@ it.each([...viewports, { ...viewports[1], theme: "light" }])(
 
     await panel.getByRole("button", { name: "Close Session context" }).click();
     await expect.element(panel).not.toBeInTheDocument();
+    native = { ...basePayload(true), sourceKind: "codex", sessionKey: "thread" };
+    native.browser!.categories[0].items[0].ok = null;
+    await opener.click();
+    await expect.element(panel.getByText("Codex rollout")).toBeVisible();
+    await panel.getByRole("button", { name: /webview\/vite\.budget\.ts/ }).click();
+    expect(panel.element().querySelector(".ctx-err-dot,.ctx-prev-ok,.ctx-prev-err")).toBeNull();
+    expectNoHorizontalOverflow(1, panel.element().querySelector(".side-panel-body")!);
+    await panel.getByRole("button", { name: "Open raw viewer ↗" }).click();
+    await expect.element(panel.getByText("export const OK = true;")).toBeVisible();
   },
 );
 
