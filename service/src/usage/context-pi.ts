@@ -1,31 +1,42 @@
 import { createHash } from "node:crypto";
 import { getCurrentSystemMessage } from "@earendil-works/pi-ai";
 import { buildSessionProjection, type SessionEntry } from "@earendil-works/pi-coding-agent";
-import { InvalidRegularFile, yaatLayout } from "../storage/layout";
 import type * as SC from "../../../shared/session-context";
 import { readLifecycle, type LifecycleRecord } from "../session/lifecycle";
+import { yaatLayout } from "../storage/layout";
 import { CONTROL_CHAR, MAX_PARAM_LENGTH } from "./context-request";
 import {
   addCompactionTiming,
+  asRecord,
   buildPreview,
-  capCategoriesToPrompt as capCats,
+  capCategoriesToPrompt,
   capRawBody,
   countLines,
   createByteBudget,
-  detectPreviewKind as kindOf,
+  detectPreviewKind,
   emptySummary,
   emptyTimeline,
   emptyTiming,
+  finiteNumber,
   inferContextWindow,
+  isAbsentOrRejectedPathError,
   isAcpAssistantMessage,
+  isRecord,
+  nonEmptyString,
+  nonNegativeNumber,
+  parseTimestampMs,
   PI_CATEGORY_NAMES,
+  safeJsonStringify,
+  safeNonNegativeInt,
   scanCompleteLines,
   shortToolTag,
   sliceTimelineSteps,
-  summarizeOneLine as oneLine,
+  summarizeOneLine,
   type ByteBudget,
+  type JsonRecord,
 } from "./context-shared";
 import { piSessionHeaderId } from "./workspace-bindings";
+
 export interface PiContextReadOptions {
   baseDir: string;
   workspaceId: string;
@@ -39,9 +50,9 @@ export interface PiContextReadOptions {
   browserOnly?: boolean;
   maxSessionBytes?: number;
   byteBudget?: ByteBudget;
-  onAcpMirrorDetected?: (headerId: string | null) => void;
-  onUnverifiedSource?: () => void;
+  preloaded?: PiTranscriptLoadResult;
 }
+
 export type PiContextResult = Omit<
   SC.SessionContextResponse,
   | "workspaceId"
@@ -54,725 +65,1123 @@ export type PiContextResult = Omit<
   | "epochs"
   | "retiredSessionsLimit"
 > & { sessionKey: string | null; logicalSessionKey: string | null };
+
+type SessionEntryMap = Map<string, SessionEntry>;
+type SkippedParentMap = Map<string, string | null>;
+
+export interface LoadedPiTranscript {
+  ok: true;
+  entries: SessionEntry[];
+  entriesById: SessionEntryMap;
+  skippedParentById: SkippedParentMap;
+  headerId: string;
+  partial: boolean;
+  lastEntryId: string | null;
+}
+
+export type PiTranscriptFailureReason =
+  "missing" | "mismatch" | "oversized" | "oversized-line" | "acp-mirror";
+
+export interface PiTranscriptLoadFailure {
+  ok: false;
+  reason: PiTranscriptFailureReason;
+  partial: boolean;
+  headerId: string | null;
+  headerParseFailed: boolean;
+  unverifiedSource: boolean;
+}
+
+export type PiTranscriptLoadResult = LoadedPiTranscript | PiTranscriptLoadFailure;
+
 const ESTIMATED_IMAGE_CHARS = 4800;
 const CATEGORY_ORDER: SC.ContextCategoryId[] = ["system", "schema", "user", "assistant", "tool"];
-const NO_TIMING = { durationMs: null, ttftMs: null, decodeMs: null, toolMs: null };
-const BND_R = "user,system,custom,branchSummary,compactionSummary".split(",");
-const BND_T = "compaction,branch_summary,custom_message,context_edit,model_change".split(",");
-type Cat = "user" | "assistant" | "tool";
-type Rec = Record<string, unknown>;
-type EMap = Map<string, SessionEntry>;
-type SNMap = Map<string, string | null>;
-const isRec = (v: unknown): v is Rec => typeof v === "object" && v !== null && !Array.isArray(v);
-const rec = (v: unknown): Rec => (isRec(v) ? v : {});
-const isStr = (v: unknown): v is string => typeof v === "string";
-const str = (v: unknown): string | null => (isStr(v) && v.length > 0 ? v : null);
-const fin = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
-const tok = (v: unknown): number | null =>
-  typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : null;
-const nonNeg = (n: number | null): number | null => (n !== null && n >= 0 ? n : null);
-function js(v: unknown, space?: number): string {
-  try {
-    return JSON.stringify(v, null, space) ?? "";
-  } catch {
-    return "";
-  }
+const EMPTY_STEP_TIMING = { durationMs: null, ttftMs: null, decodeMs: null, toolMs: null };
+const TURN_BOUNDARY_ROLES = new Set([
+  "user",
+  "system",
+  "custom",
+  "branchSummary",
+  "compactionSummary",
+]);
+const TURN_BOUNDARY_ENTRY_TYPES = new Set([
+  "compaction",
+  "branch_summary",
+  "custom_message",
+  "context_edit",
+  "model_change",
+]);
+
+type TrackedMessageCategory = "user" | "assistant" | "tool";
+
+function getOrInsert<K, V>(map: Map<K, V>, key: K, createValue: () => V): V {
+  const existing = map.get(key);
+  if (existing !== undefined) return existing;
+  const created = createValue();
+  map.set(key, created);
+  return created;
 }
-const put = <K, V>(mp: Map<K, V>, k: K, make: () => V): V =>
-  mp.get(k) ?? (mp.set(k, make()).get(k) as V);
-const parseTs = (v: unknown): number | null =>
-  isStr(v) && Number.isFinite(Date.parse(v)) ? Date.parse(v) : null;
-const txtB = (b: Rec): b is Rec & { text: string } => b.type === "text" && isStr(b.text);
-const userB = (b: Rec) => txtB(b) || (b.type === "image" && !!str(b.data) && !!str(b.mimeType));
-const asstB = (b: Rec) =>
-  txtB(b) ||
-  (b.type === "thinking" && isStr(b.thinking)) ||
-  (b.type === "toolCall" && !!str(b.name) && !!str(b.id) && isRec(b.arguments));
-const blkOk = (v: unknown, p: (b: Rec) => boolean) =>
-  isStr(v) || (Array.isArray(v) && v.every((x) => isRec(x) && p(rec(x))));
-const blocksOf = (c: unknown): Rec[] => (Array.isArray(c) ? c.map(rec) : []);
-const undefOrStr = (v: unknown) => v === undefined || isStr(v);
-function validSysMsg(msg: unknown): boolean {
-  if (!isRec(msg) || msg.role !== "system") return false;
-  if (fin(msg.timestamp) === null || !blkOk(msg.content, txtB)) return false;
-  const secOk =
-    msg.sections === undefined ||
-    (isRec(msg.sections) && Object.values(msg.sections).every((v) => v === null || isStr(v)));
-  const toolsOk = (v: unknown) =>
-    v === undefined || (Array.isArray(v) && v.every((t) => isRec(t) && isStr(t.name)));
-  return secOk && toolsOk(msg.toolsAdded) && toolsOk(msg.toolsRemoved);
+
+function isTextBlock(block: JsonRecord): block is JsonRecord & { text: string } {
+  return block.type === "text" && typeof block.text === "string";
 }
-function validMsg(msg: unknown): boolean {
-  if (!isRec(msg) || !str(msg.role)) return false;
-  if (msg.role === "system") return validSysMsg(msg);
-  if (msg.role === "assistant")
-    return Array.isArray(msg.content) && msg.content.every((b) => isRec(b) && asstB(rec(b)));
-  if (msg.role === "user" || msg.role === "custom") return blkOk(msg.content, userB);
-  if (msg.role === "toolResult")
-    return !!str(msg.toolCallId) && !!str(msg.toolName) && blkOk(msg.content, userB);
+
+function isValidUserContentBlock(block: JsonRecord): boolean {
   return (
-    (msg.role === "bashExecution" && undefOrStr(msg.command) && undefOrStr(msg.output)) ||
-    ((msg.role === "branchSummary" || msg.role === "compactionSummary") && undefOrStr(msg.summary))
+    isTextBlock(block) ||
+    (block.type === "image" &&
+      nonEmptyString(block.data) !== null &&
+      nonEmptyString(block.mimeType) !== null)
   );
 }
+
+function isValidAssistantContentBlock(block: JsonRecord): boolean {
+  return (
+    isTextBlock(block) ||
+    (block.type === "thinking" && typeof block.thinking === "string") ||
+    (block.type === "toolCall" &&
+      nonEmptyString(block.name) !== null &&
+      nonEmptyString(block.id) !== null &&
+      isRecord(block.arguments))
+  );
+}
+
+function hasValidContentBlocks(
+  content: unknown,
+  predicate: (block: JsonRecord) => boolean,
+): boolean {
+  return (
+    typeof content === "string" ||
+    (Array.isArray(content) && content.every((item) => isRecord(item) && predicate(item)))
+  );
+}
+
+function contentBlocksOf(content: unknown): JsonRecord[] {
+  return Array.isArray(content) ? content.map(asRecord) : [];
+}
+
+function isOptionalString(value: unknown): boolean {
+  return value === undefined || typeof value === "string";
+}
+
+function isValidSystemMessage(message: unknown): boolean {
+  if (!isRecord(message) || message.role !== "system") return false;
+  if (
+    finiteNumber(message.timestamp) === null ||
+    !hasValidContentBlocks(message.content, isTextBlock)
+  ) {
+    return false;
+  }
+  const sectionsValid =
+    message.sections === undefined ||
+    (isRecord(message.sections) &&
+      Object.values(message.sections).every(
+        (value) => value === null || typeof value === "string",
+      ));
+  const isToolListValid = (tools: unknown) =>
+    tools === undefined ||
+    (Array.isArray(tools) &&
+      tools.every((tool) => isRecord(tool) && typeof tool.name === "string"));
+  return (
+    sectionsValid && isToolListValid(message.toolsAdded) && isToolListValid(message.toolsRemoved)
+  );
+}
+
+function isValidSessionMessage(message: unknown): boolean {
+  if (!isRecord(message) || !nonEmptyString(message.role)) return false;
+  if (message.role === "system") return isValidSystemMessage(message);
+  if (message.role === "assistant") {
+    return (
+      Array.isArray(message.content) &&
+      message.content.every((block) => isRecord(block) && isValidAssistantContentBlock(block))
+    );
+  }
+  if (message.role === "user" || message.role === "custom") {
+    return hasValidContentBlocks(message.content, isValidUserContentBlock);
+  }
+  if (message.role === "toolResult") {
+    return (
+      nonEmptyString(message.toolCallId) !== null &&
+      nonEmptyString(message.toolName) !== null &&
+      hasValidContentBlocks(message.content, isValidUserContentBlock)
+    );
+  }
+  return (
+    (message.role === "bashExecution" &&
+      isOptionalString(message.command) &&
+      isOptionalString(message.output)) ||
+    ((message.role === "branchSummary" || message.role === "compactionSummary") &&
+      isOptionalString(message.summary))
+  );
+}
+
 /** Matches pi-coding-agent `estimateTokens` for session messages (CJS bundle cannot import it). */
-export function estimateMessageTokens(m: Rec): number {
-  if (m.role === "bashExecution") {
-    if (m.excludeFromContext) return 0;
-    return Math.ceil(((str(m.command) ?? "").length + (str(m.output) ?? "").length) / 4);
+export function estimateMessageTokens(message: JsonRecord): number {
+  if (message.role === "bashExecution") {
+    if (message.excludeFromContext) return 0;
+    const commandLength = (nonEmptyString(message.command) ?? "").length;
+    const outputLength = (nonEmptyString(message.output) ?? "").length;
+    return Math.ceil((commandLength + outputLength) / 4);
   }
-  if (m.role === "branchSummary" || m.role === "compactionSummary")
-    return Math.ceil((isStr(m.summary) ? m.summary.length : 0) / 4);
-  if (m.role === "assistant") {
-    let n = 0;
-    for (const b of blocksOf(m.content)) {
-      if (txtB(b)) n += b.text.length;
-      else if (b.type === "thinking" && isStr(b.thinking)) n += b.thinking.length;
-      else if (b.type === "toolCall")
-        n += (isStr(b.name) ? b.name.length : 0) + js(b.arguments).length;
-    }
-    return Math.ceil(n / 4);
+  if (message.role === "branchSummary" || message.role === "compactionSummary") {
+    return Math.ceil((typeof message.summary === "string" ? message.summary.length : 0) / 4);
   }
-  if (m.role === "system" || m.role === "user" || m.role === "custom" || m.role === "toolResult") {
-    let n = 0;
-    if (isStr(m.content)) n = m.content.length;
-    else
-      for (const b of blocksOf(m.content))
-        n += txtB(b) ? b.text.length : b.type === "image" ? ESTIMATED_IMAGE_CHARS : 0;
-    if (m.role === "system") {
-      if (isRec(m.sections)) for (const v of Object.values(m.sections)) if (isStr(v)) n += v.length;
-      if (m.toolsAdded) n += js(m.toolsAdded).length;
+  if (message.role === "assistant") {
+    let charCount = 0;
+    for (const block of contentBlocksOf(message.content)) {
+      if (isTextBlock(block)) charCount += block.text.length;
+      else if (block.type === "thinking" && typeof block.thinking === "string") {
+        charCount += block.thinking.length;
+      } else if (block.type === "toolCall") {
+        const nameLength = typeof block.name === "string" ? block.name.length : 0;
+        charCount += nameLength + safeJsonStringify(block.arguments).length;
+      }
     }
-    return Math.ceil(n / 4);
+    return Math.ceil(charCount / 4);
+  }
+  if (
+    message.role === "system" ||
+    message.role === "user" ||
+    message.role === "custom" ||
+    message.role === "toolResult"
+  ) {
+    let charCount = 0;
+    if (typeof message.content === "string") {
+      charCount = message.content.length;
+    } else {
+      for (const block of contentBlocksOf(message.content)) {
+        charCount += isTextBlock(block)
+          ? block.text.length
+          : block.type === "image"
+            ? ESTIMATED_IMAGE_CHARS
+            : 0;
+      }
+    }
+    if (message.role === "system") {
+      if (isRecord(message.sections)) {
+        for (const sectionValue of Object.values(message.sections)) {
+          if (typeof sectionValue === "string") charCount += sectionValue.length;
+        }
+      }
+      if (message.toolsAdded) charCount += safeJsonStringify(message.toolsAdded).length;
+    }
+    return Math.ceil(charCount / 4);
   }
   return 0;
 }
-const est = estimateMessageTokens;
-function fmtMsg(m: Rec, mode: "preview" | "body" | "summary"): string {
-  const role = m.role;
+
+function formatSessionMessage(message: JsonRecord, mode: "preview" | "body" | "summary"): string {
+  const role = message.role;
   if (role === "assistant") {
     const pieces: string[] = [];
-    for (const b of blocksOf(m.content)) {
-      if (txtB(b) && b.text) pieces.push(b.text);
-      else if (b.type === "thinking" && isStr(b.thinking) && b.thinking)
-        pieces.push(`[Thinking]\n${b.thinking}`);
-      else if (b.type === "toolCall") {
-        const name = isStr(b.name) ? b.name : "tool";
-        const args = js(b.arguments ?? {});
-        pieces.push(args ? `[Tool call: ${name}] ${args}` : `[Tool call: ${name}]`);
+    for (const block of contentBlocksOf(message.content)) {
+      if (isTextBlock(block) && block.text) {
+        pieces.push(block.text);
+      } else if (
+        block.type === "thinking" &&
+        typeof block.thinking === "string" &&
+        block.thinking
+      ) {
+        pieces.push(`[Thinking]\n${block.thinking}`);
+      } else if (block.type === "toolCall") {
+        const toolName = typeof block.name === "string" ? block.name : "tool";
+        const serializedArgs = safeJsonStringify(block.arguments ?? {});
+        pieces.push(
+          serializedArgs
+            ? `[Tool call: ${toolName}] ${serializedArgs}`
+            : `[Tool call: ${toolName}]`,
+        );
       }
     }
     return pieces.join("\n\n");
   }
   if (role === "bashExecution") {
-    const cmd = str(m.command) ?? "",
-      out = str(m.output) ?? "";
-    let text = `Ran \`${cmd}\`\n${out ? `\`\`\`\n${out}\n\`\`\`` : "(no output)"}`;
-    if (m.cancelled) text += "\n\n(command cancelled)";
-    else if (typeof m.exitCode === "number" && m.exitCode !== 0)
-      text += `\n\nCommand exited with code ${m.exitCode}`;
-    if (m.truncated) {
-      const p = str(m.fullOutputPath),
-        e = str(m.fullOutputError);
-      if (p) text += `\n\n[Output truncated. Full output: ${p}]`;
-      else if (e) text += `\n\n[Output truncated. Could not save the full output: ${e}]`;
-      else text += "\n\n[Output truncated]";
+    const command = nonEmptyString(message.command) ?? "";
+    const output = nonEmptyString(message.output) ?? "";
+    let formatted = `Ran \`${command}\`\n${output ? `\`\`\`\n${output}\n\`\`\`` : "(no output)"}`;
+    if (message.cancelled) {
+      formatted += "\n\n(command cancelled)";
+    } else if (typeof message.exitCode === "number" && message.exitCode !== 0) {
+      formatted += `\n\nCommand exited with code ${message.exitCode}`;
     }
-    return text;
+    if (message.truncated) {
+      const fullOutputPath = nonEmptyString(message.fullOutputPath);
+      const fullOutputError = nonEmptyString(message.fullOutputError);
+      if (fullOutputPath) {
+        formatted += `\n\n[Output truncated. Full output: ${fullOutputPath}]`;
+      } else if (fullOutputError) {
+        formatted += `\n\n[Output truncated. Could not save the full output: ${fullOutputError}]`;
+      } else {
+        formatted += "\n\n[Output truncated]";
+      }
+    }
+    return formatted;
   }
-  if (role === "branchSummary" || role === "compactionSummary")
-    return isStr(m.summary) ? m.summary : "";
-  if (isStr(m.content)) return m.content;
+  if (role === "branchSummary" || role === "compactionSummary") {
+    return typeof message.summary === "string" ? message.summary : "";
+  }
+  if (typeof message.content === "string") return message.content;
   const parts: string[] = [];
-  const imgLabel =
+  const fixedImageLabel =
     mode === "summary"
       ? "[image]"
       : mode === "preview"
         ? "[Image attachment (~1,200 tok est)]"
         : null;
-  for (const b of blocksOf(m.content)) {
-    if (txtB(b)) parts.push(b.text);
-    else if (b.type === "image")
-      parts.push(imgLabel ?? `[Image: ${str(b.mimeType) ?? "image"} (~1,200 tok est)]`);
+  for (const block of contentBlocksOf(message.content)) {
+    if (isTextBlock(block)) {
+      parts.push(block.text);
+    } else if (block.type === "image") {
+      parts.push(
+        fixedImageLabel ?? `[Image: ${nonEmptyString(block.mimeType) ?? "image"} (~1,200 tok est)]`,
+      );
+    }
   }
   return parts.join("\n");
 }
-type Origin = { v: string; step: number };
-type Ents = ReadonlyArray<readonly [string, string]>;
-/** System state: base text plus per-section/tool origins; secChars/toolChars are O(1) running totals. */
-function systemState(track = false) {
-  const s = {
-    bc: 0,
-    bt: "",
-    bs: null as number | null,
+
+type SystemOrigin = { value: string; step: number };
+type NamedEntries = ReadonlyArray<readonly [string, string]>;
+
+/** System state: base text plus per-section/tool origins; sectionChars/toolChars are O(1) running totals. */
+function createSystemStateTracker(trackBaseText = false) {
+  const state = {
+    baseChars: 0,
+    baseText: "",
+    baseStep: null as number | null,
     recorded: false,
-    secChars: 0,
+    sectionChars: 0,
     toolChars: 0,
-    sec: new Map<string, Origin>(),
-    tools: new Map<string, Origin>(),
+    sections: new Map<string, SystemOrigin>(),
+    tools: new Map<string, SystemOrigin>(),
   };
+
   const clear = () => {
-    Object.assign(s, { bc: 0, bt: "", bs: null, secChars: 0, toolChars: 0 });
-    for (const mp of [s.sec, s.tools]) mp.clear();
+    state.baseChars = 0;
+    state.baseText = "";
+    state.baseStep = null;
+    state.sectionChars = 0;
+    state.toolChars = 0;
+    state.sections.clear();
+    state.tools.clear();
   };
-  const addChars = (mp: Map<string, Origin>, delta: number) => {
-    if (mp === s.sec) s.secChars += delta;
-    else s.toolChars += delta;
+
+  const adjustCharTotal = (targetMap: Map<string, SystemOrigin>, delta: number) => {
+    if (targetMap === state.sections) state.sectionChars += delta;
+    else state.toolChars += delta;
   };
-  const set = (mp: Map<string, Origin>, k: string, v: string | null | undefined, step: number) => {
-    if (v === undefined) return;
-    const prev = mp.get(k);
-    if (v === null) {
-      if (prev) {
-        mp.delete(k);
-        addChars(mp, -prev.v.length);
+
+  const setOrigin = (
+    targetMap: Map<string, SystemOrigin>,
+    key: string,
+    value: string | null | undefined,
+    step: number,
+  ) => {
+    if (value === undefined) return;
+    const previous = targetMap.get(key);
+    if (value === null) {
+      if (previous) {
+        targetMap.delete(key);
+        adjustCharTotal(targetMap, -previous.value.length);
       }
-    } else if (prev?.v !== v) {
-      mp.set(k, { v, step });
-      addChars(mp, v.length - (prev?.v.length ?? 0));
+    } else if (previous?.value !== value) {
+      targetMap.set(key, { value, step });
+      adjustCharTotal(targetMap, value.length - (previous?.value.length ?? 0));
     }
   };
-  const rebuild = (mp: Map<string, Origin>, ents: Ents, step: number) => {
-    const old = new Map(mp);
-    mp.clear();
-    let total = 0;
-    for (const [k, v] of ents) {
-      const origin = old.get(k);
-      mp.set(k, origin?.v === v ? origin : { v, step });
-      total += v.length;
+
+  const rebuildOrigins = (
+    targetMap: Map<string, SystemOrigin>,
+    entries: NamedEntries,
+    step: number,
+  ) => {
+    const previousMap = new Map(targetMap);
+    targetMap.clear();
+    let totalChars = 0;
+    for (const [key, value] of entries) {
+      const existing = previousMap.get(key);
+      targetMap.set(key, existing?.value === value ? existing : { value, step });
+      totalChars += value.length;
     }
-    if (mp === s.sec) s.secChars = total;
-    else s.toolChars = total;
+    if (targetMap === state.sections) state.sectionChars = totalChars;
+    else state.toolChars = totalChars;
   };
-  const apply = (m: Rec, step: number) => {
-    s.recorded = true;
-    const text = fmtMsg({ role: "user", content: m.content }, "body");
+
+  const apply = (message: JsonRecord, step: number) => {
+    state.recorded = true;
+    const text = formatSessionMessage({ role: "user", content: message.content }, "body");
     if (text) {
-      if (s.bs === null) s.bs = step;
-      if (track) s.bt = s.bt ? `${s.bt}\n\n${text}` : text;
-      s.bc += (s.bc > 0 ? 2 : 0) + text.length;
+      if (state.baseStep === null) state.baseStep = step;
+      if (trackBaseText) state.baseText = state.baseText ? `${state.baseText}\n\n${text}` : text;
+      state.baseChars += (state.baseChars > 0 ? 2 : 0) + text.length;
     }
-    if (isRec(m.sections))
-      for (const [k, v] of Object.entries(m.sections))
-        set(s.sec, k, isStr(v) ? v : v === null ? null : undefined, step);
-    const applyTools = (list: unknown, remove: boolean) => {
+    if (isRecord(message.sections)) {
+      for (const [key, rawValue] of Object.entries(message.sections)) {
+        const nextValue =
+          typeof rawValue === "string" ? rawValue : rawValue === null ? null : undefined;
+        setOrigin(state.sections, key, nextValue, step);
+      }
+    }
+    const applyToolDelta = (list: unknown, remove: boolean) => {
       if (!Array.isArray(list)) return;
-      for (const t of list) {
-        const n = isStr(t) ? t || null : str(rec(t).name);
-        if (n) set(s.tools, n, remove ? null : js(t), step);
+      for (const tool of list) {
+        const name = typeof tool === "string" ? tool || null : nonEmptyString(asRecord(tool).name);
+        if (name) setOrigin(state.tools, name, remove ? null : safeJsonStringify(tool), step);
       }
     };
-    applyTools(m.toolsRemoved, true);
-    applyTools(m.toolsAdded, false);
+    applyToolDelta(message.toolsRemoved, true);
+    applyToolDelta(message.toolsAdded, false);
   };
-  const replace = (m: Rec, step: number) => {
-    s.recorded = true;
-    const text = fmtMsg({ role: "user", content: m.content }, "body");
-    if (!text) clear();
-    else if (!(text === s.bt && s.bs !== null)) Object.assign(s, { bt: text, bs: step });
-    if (text) s.bc = text.length;
-    const se: Ents = isRec(m.sections)
-      ? Object.entries(m.sections).flatMap(([k, v]) => (isStr(v) ? [[k, v] as const] : []))
+
+  const replace = (message: JsonRecord, step: number) => {
+    state.recorded = true;
+    const text = formatSessionMessage({ role: "user", content: message.content }, "body");
+    if (!text) {
+      clear();
+    } else {
+      if (!(text === state.baseText && state.baseStep !== null)) {
+        state.baseText = text;
+        state.baseStep = step;
+      }
+      state.baseChars = text.length;
+    }
+    const sectionEntries: NamedEntries = isRecord(message.sections)
+      ? Object.entries(message.sections).flatMap(([key, value]) =>
+          typeof value === "string" ? [[key, value] as const] : [],
+        )
       : [];
-    rebuild(s.sec, se, step);
-    const te: Ents = Array.isArray(m.toolsAdded)
-      ? m.toolsAdded.flatMap((t) => {
-          const n = str(rec(t).name);
-          return n ? [[n, js(t)] as const] : [];
+    rebuildOrigins(state.sections, sectionEntries, step);
+    const toolEntries: NamedEntries = Array.isArray(message.toolsAdded)
+      ? message.toolsAdded.flatMap((tool) => {
+          const name = nonEmptyString(asRecord(tool).name);
+          return name ? [[name, safeJsonStringify(tool)] as const] : [];
         })
       : [];
-    rebuild(s.tools, te, step);
+    rebuildOrigins(state.tools, toolEntries, step);
   };
-  return Object.assign(s, { apply, replace, clear });
+
+  return Object.assign(state, { apply, replace, clear });
 }
-type Call = [id: string, dur: number | null];
-type SysSnap = { bs: number | null; sec: Map<string, Origin>; tools: Map<string, Origin> };
-type Aux = [msg: Rec, calls: Call[]];
+
+interface ToolCallTiming {
+  toolCallId: string;
+  durationMs: number | null;
+}
+
+interface SystemStateSnapshot {
+  baseStep: number | null;
+  sections: Map<string, SystemOrigin>;
+  tools: Map<string, SystemOrigin>;
+}
+
+interface StepAuxiliaryData {
+  message: JsonRecord;
+  toolCalls: ToolCallTiming[];
+}
+
 /** Replay system state once, up to the target assistant entry, for the single selected browser step. */
 function replaySystemState(
-  path: SessionEntry[],
-  stepBy: Map<string, number>,
-  target: number,
+  activePath: SessionEntry[],
+  stepByEntryId: Map<string, number>,
+  targetStep: number,
   targetEntryId: string | undefined,
-): SysSnap {
-  const sys = systemState(true);
-  for (const e of path) {
-    if (e.id === targetEntryId) break;
-    const step = stepBy.get(e.id) ?? target;
-    if (e.type === "message") {
-      const m = rec(e.message);
-      if (m.role === "system") sys.apply(m, step);
-    } else if (e.type === "compaction") {
-      if (e.systemMessage) sys.replace(rec(e.systemMessage), step);
-      else sys.clear();
+): SystemStateSnapshot {
+  const system = createSystemStateTracker(true);
+  for (const entry of activePath) {
+    if (entry.id === targetEntryId) break;
+    const step = stepByEntryId.get(entry.id) ?? targetStep;
+    if (entry.type === "message") {
+      const message = asRecord(entry.message);
+      if (message.role === "system") system.apply(message, step);
+    } else if (entry.type === "compaction") {
+      if (entry.systemMessage) system.replace(asRecord(entry.systemMessage), step);
+      else system.clear();
     }
   }
-  return { bs: sys.bs, sec: sys.sec, tools: sys.tools };
+  return { baseStep: system.baseStep, sections: system.sections, tools: system.tools };
 }
-function walkActivePath(path: SessionEntry[]) {
-  const stepBy = new Map<string, number>(),
-    matched = new Map<string, number>();
-  const steps: SC.SessionContextStep[] = [],
-    aux: Aux[] = [];
-  const pathIdx = new Map(path.map((e, i) => [e.id, i] as const)),
-    hist = new Map<string, [Cat, number, Rec]>();
-  const trees: Record<Cat, number[]> = { user: [], assistant: [], tool: [] };
-  for (const c of ["user", "assistant", "tool"] as const)
-    trees[c] = Array.from({ length: path.length + 1 }, () => 0);
-  const bitAdd = (cat: Cat, idx: number, delta: number) => {
-    const tree = trees[cat];
-    for (let i = idx + 1; i < tree.length; i += i & -i) tree[i] += delta;
+
+interface TrackedHistoryEntry {
+  category: TrackedMessageCategory;
+  pathIndex: number;
+  message: JsonRecord;
+}
+
+function walkActivePath(activePath: SessionEntry[]) {
+  const stepByEntryId = new Map<string, number>();
+  const matchedToolResultStep = new Map<string, number>();
+  const steps: SC.SessionContextStep[] = [];
+  const stepAux: StepAuxiliaryData[] = [];
+  const pathIndexById = new Map(activePath.map((entry, index) => [entry.id, index] as const));
+  const entryHistory = new Map<string, TrackedHistoryEntry>();
+  const categoryTrees: Record<TrackedMessageCategory, number[]> = {
+    user: Array.from({ length: activePath.length + 1 }, () => 0),
+    assistant: Array.from({ length: activePath.length + 1 }, () => 0),
+    tool: Array.from({ length: activePath.length + 1 }, () => 0),
   };
-  const bitPrefix = (cat: Cat, index: number) => {
-    const tree = trees[cat];
+
+  const fenwickAdd = (category: TrackedMessageCategory, pathIndex: number, delta: number) => {
+    const tree = categoryTrees[category];
+    for (let i = pathIndex + 1; i < tree.length; i += i & -i) tree[i] += delta;
+  };
+  const fenwickPrefix = (category: TrackedMessageCategory, pathIndex: number) => {
+    const tree = categoryTrees[category];
     let sum = 0;
-    for (let i = index + 1; i > 0; i -= i & -i) sum += tree[i];
+    for (let i = pathIndex + 1; i > 0; i -= i & -i) sum += tree[i];
     return sum;
   };
-  const bitSuffix = (cat: Cat, from: number) =>
-    from >= path.length ? 0 : bitPrefix(cat, path.length - 1) - bitPrefix(cat, from - 1);
-  const add = (id: string, cat: Cat, m: Rec, idx: number) => {
-    hist.set(id, [cat, idx, m]);
-    bitAdd(cat, idx, est(m));
+  const fenwickSuffix = (category: TrackedMessageCategory, fromIndex: number) =>
+    fromIndex >= activePath.length
+      ? 0
+      : fenwickPrefix(category, activePath.length - 1) - fenwickPrefix(category, fromIndex - 1);
+
+  const recordCategoryEntry = (
+    entryId: string,
+    category: TrackedMessageCategory,
+    message: JsonRecord,
+    pathIndex: number,
+  ) => {
+    entryHistory.set(entryId, { category, pathIndex, message });
+    fenwickAdd(category, pathIndex, estimateMessageTokens(message));
   };
-  const sys = systemState(true);
-  let stepNo = 0,
-    turn = 1,
-    userCarry = false,
-    lastUser = "",
-    cutoff = 0,
-    baseTok = 0;
-  let editPend = false,
-    modelPend = false,
-    atBnd = false;
-  let pendTok: number | null | undefined,
-    curModel: string | null = null;
-  let curProvider: string | null = null,
-    lastProvider: string | null = null;
-  const sum = emptySummary(),
-    slots = new Map<string, { slots: number[]; head: number }>();
-  for (let i = 0; i < path.length; i++) {
-    const e = path[i],
-      m = e.type === "message" ? rec(e.message) : null,
-      isA = m?.role === "assistant",
-      bnd = m
-        ? BND_R.includes(m.role as string) || (m.role === "bashExecution" && !m.excludeFromContext)
-        : BND_T.includes(e.type);
-    if (isA) stepNo++;
-    if (isA) atBnd = false;
-    else if (bnd) atBnd = true;
-    const stepForEntry = isA ? stepNo : atBnd || stepNo === 0 ? stepNo + 1 : stepNo;
-    stepBy.set(e.id, stepForEntry);
-    if (isA || bnd) slots.clear();
-    if (m) {
-      if (m.role === "system") sys.apply(m, stepForEntry);
-      else if (m.role === "user") {
-        turn += stepNo > 0 && !userCarry ? 1 : 0;
-        userCarry = stepNo > 0;
-        lastUser = oneLine(fmtMsg(m, "summary"));
-        add(e.id, "user", m, i);
-      } else if (m.role === "assistant") {
-        const u = rec(m.usage);
-        const [inp, cr, cw, out] = [u.input, u.cacheRead, u.cacheWrite, u.output].map(tok);
-        const allTok = inp !== null && cr !== null && cw !== null && out !== null;
-        const prompt =
-          allTok && (inp + cr + cw + out > 0 || isStr(m.responseId)) ? inp + cr + cw : null;
-        const model = str(m.model) ?? curModel,
-          provider = str(m.provider) ?? curProvider,
-          prev = steps.at(-1);
-        const switched =
-          stepNo > 1 &&
-          (modelPend || (prev?.model != null && model !== null && model !== prev.model));
-        if (switched) sum.modelSwitchCount++;
+
+  const system = createSystemStateTracker(true);
+  let currentStep = 0;
+  let currentTurn = 1;
+  let hasUserInCurrentStep = false;
+  let latestUserSummary = "";
+  let compactionCutoffIndex = 0;
+  let compactionSummaryTokens = 0;
+  let contextEditPending = false;
+  let modelChangePending = false;
+  let atStepBoundary = false;
+  let pendingCompactionTokensBefore: number | null | undefined;
+  let currentModel: string | null = null;
+  let currentProvider: string | null = null;
+  let lastProvider: string | null = null;
+  const summary = emptySummary();
+  const toolCallSlots = new Map<string, { indices: number[]; head: number }>();
+
+  for (let index = 0; index < activePath.length; index++) {
+    const entry = activePath[index];
+    const message = entry.type === "message" ? asRecord(entry.message) : null;
+    const isAssistant = message?.role === "assistant";
+    const isBoundary = message
+      ? TURN_BOUNDARY_ROLES.has(message.role as string) ||
+        (message.role === "bashExecution" && !message.excludeFromContext)
+      : TURN_BOUNDARY_ENTRY_TYPES.has(entry.type);
+
+    if (isAssistant) {
+      currentStep++;
+      atStepBoundary = false;
+    } else if (isBoundary) {
+      atStepBoundary = true;
+    }
+
+    const stepForEntry = isAssistant
+      ? currentStep
+      : atStepBoundary || currentStep === 0
+        ? currentStep + 1
+        : currentStep;
+    stepByEntryId.set(entry.id, stepForEntry);
+    if (isAssistant || isBoundary) toolCallSlots.clear();
+
+    if (message) {
+      if (message.role === "system") {
+        system.apply(message, stepForEntry);
+      } else if (message.role === "user") {
+        if (currentStep > 0 && !hasUserInCurrentStep) currentTurn++;
+        hasUserInCurrentStep = currentStep > 0;
+        latestUserSummary = summarizeOneLine(formatSessionMessage(message, "summary"));
+        recordCategoryEntry(entry.id, "user", message, index);
+      } else if (message.role === "assistant") {
+        const usage = asRecord(message.usage);
+        const inputTokens = safeNonNegativeInt(usage.input);
+        const cacheReadTokens = safeNonNegativeInt(usage.cacheRead);
+        const cacheWriteTokens = safeNonNegativeInt(usage.cacheWrite);
+        const outputTokens = safeNonNegativeInt(usage.output);
+        const hasAllTokenCounts =
+          inputTokens !== null &&
+          cacheReadTokens !== null &&
+          cacheWriteTokens !== null &&
+          outputTokens !== null;
+        const promptTokens =
+          hasAllTokenCounts &&
+          (inputTokens + cacheReadTokens + cacheWriteTokens + outputTokens > 0 ||
+            typeof message.responseId === "string")
+            ? inputTokens + cacheReadTokens + cacheWriteTokens
+            : null;
+        const model = nonEmptyString(message.model) ?? currentModel;
+        const provider = nonEmptyString(message.provider) ?? currentProvider;
+        const previousStep = steps.at(-1);
+        const switchedModel =
+          currentStep > 1 &&
+          (modelChangePending ||
+            (previousStep?.model != null && model !== null && model !== previousStep.model));
+        if (switchedModel) summary.modelSwitchCount++;
+
         let eventNote: string | undefined;
-        if (pendTok != null && prompt !== null)
-          eventNote = `Compacted · reclaimed ${Math.max(0, pendTok - prompt)} tokens`;
-        else if (pendTok != null) eventNote = `Compacted · ${pendTok} tokens before`;
-        const blks = blocksOf(m.content);
-        const callBlks = blks.filter((b) => b.type === "toolCall");
-        const firstCall = callBlks[0];
-        const toolName = firstCall ? str(firstCall.name) : null;
-        const firstArgs = firstCall ? js(firstCall.arguments) : "";
-        let toolSummary = "";
-        if (firstCall) {
-          const suffix = callBlks.length > 1 ? ` +${callBlks.length - 1}` : "";
-          const label = `${toolName ?? "tool"}${firstArgs && firstArgs !== "{}" ? ` ${firstArgs}` : ""}${suffix}`;
-          toolSummary = oneLine(label);
+        if (pendingCompactionTokensBefore != null && promptTokens !== null) {
+          eventNote = `Compacted · reclaimed ${Math.max(0, pendingCompactionTokensBefore - promptTokens)} tokens`;
+        } else if (pendingCompactionTokensBefore != null) {
+          eventNote = `Compacted · ${pendingCompactionTokensBefore} tokens before`;
         }
-        const calls: Call[] = callBlks.flatMap((b) => {
-          const id = str(b.id);
-          return id !== null ? [[id, null] as Call] : [];
+
+        const blocks = contentBlocksOf(message.content);
+        const toolCallBlocks = blocks.filter((block) => block.type === "toolCall");
+        const firstToolCall = toolCallBlocks[0];
+        const toolName = firstToolCall ? nonEmptyString(firstToolCall.name) : null;
+        const firstToolArgs = firstToolCall ? safeJsonStringify(firstToolCall.arguments) : "";
+        let toolSummary = "";
+        if (firstToolCall) {
+          const extraSuffix = toolCallBlocks.length > 1 ? ` +${toolCallBlocks.length - 1}` : "";
+          const label = `${toolName ?? "tool"}${firstToolArgs && firstToolArgs !== "{}" ? ` ${firstToolArgs}` : ""}${extraSuffix}`;
+          toolSummary = summarizeOneLine(label);
+        }
+
+        const toolCalls: ToolCallTiming[] = toolCallBlocks.flatMap((block) => {
+          const toolCallId = nonEmptyString(block.id);
+          return toolCallId !== null ? [{ toolCallId, durationMs: null }] : [];
         });
-        const reply = blks.flatMap((b) => (txtB(b) ? [b.text] : [])).join("\n");
-        const schemaTok =
-          sys.tools.size === 0
+        const replyText = blocks
+          .flatMap((block) => (isTextBlock(block) ? [block.text] : []))
+          .join("\n");
+        const schemaTokens =
+          system.tools.size === 0
             ? 0
-            : Math.ceil((sys.toolChars + 2 + Math.max(0, sys.tools.size - 1)) / 4);
-        const { categories: cats, unestimatedTokens: unest } = capCats(
+            : Math.ceil((system.toolChars + 2 + Math.max(0, system.tools.size - 1)) / 4);
+        const { categories, unestimatedTokens } = capCategoriesToPrompt(
           [
-            { id: "system", tokens: Math.ceil((sys.bc + sys.secChars) / 4) },
-            { id: "schema", tokens: schemaTok },
-            { id: "user", tokens: bitSuffix("user", cutoff) + baseTok },
-            { id: "assistant", tokens: bitSuffix("assistant", cutoff) },
-            { id: "tool", tokens: bitSuffix("tool", cutoff) },
+            { id: "system", tokens: Math.ceil((system.baseChars + system.sectionChars) / 4) },
+            { id: "schema", tokens: schemaTokens },
+            {
+              id: "user",
+              tokens: fenwickSuffix("user", compactionCutoffIndex) + compactionSummaryTokens,
+            },
+            { id: "assistant", tokens: fenwickSuffix("assistant", compactionCutoffIndex) },
+            { id: "tool", tokens: fenwickSuffix("tool", compactionCutoffIndex) },
           ],
-          prompt,
+          promptTokens,
         );
+
         steps.push({
-          step: stepNo,
-          turn,
-          entryId: e.id,
-          timestamp: fin(m.timestamp) ?? parseTs(m.timestamp) ?? parseTs(e.timestamp),
+          step: currentStep,
+          turn: currentTurn,
+          entryId: entry.id,
+          timestamp:
+            finiteNumber(message.timestamp) ??
+            parseTimestampMs(message.timestamp) ??
+            parseTimestampMs(entry.timestamp),
           model,
-          promptTokens: prompt,
-          inputTokens: inp,
-          cacheReadTokens: cr,
-          cacheWriteTokens: cw,
-          outputTokens: out,
+          promptTokens,
+          inputTokens,
+          cacheReadTokens,
+          cacheWriteTokens,
+          outputTokens,
           deltaTokens:
-            prompt !== null && prev?.promptTokens != null ? prompt - prev.promptTokens : null,
-          ...NO_TIMING,
-          event: pendTok !== undefined ? "compact" : editPend ? "edit" : switched ? "model" : null,
+            promptTokens !== null && previousStep?.promptTokens != null
+              ? promptTokens - previousStep.promptTokens
+              : null,
+          ...EMPTY_STEP_TIMING,
+          event:
+            pendingCompactionTokensBefore !== undefined
+              ? "compact"
+              : contextEditPending
+                ? "edit"
+                : switchedModel
+                  ? "model"
+                  : null,
           ...(eventNote !== undefined ? { eventNote } : {}),
-          categories: cats,
-          unestimatedTokens: unest,
-          userSummary: lastUser,
+          categories,
+          unestimatedTokens,
+          userSummary: latestUserSummary,
           toolName,
           toolSummary,
-          replySummary: oneLine(reply),
+          replySummary: summarizeOneLine(replyText),
         });
-        aux.push([m, calls]);
-        calls.forEach((c, s2) => put(slots, c[0], () => ({ slots: [], head: 0 })).slots.push(s2));
-        sum.cumulativeInput += inp ?? 0;
-        sum.cumulativeCacheRead += cr ?? 0;
-        sum.cumulativeCacheWrite += cw ?? 0;
-        sum.cumulativeOutput += out ?? 0;
-        if (prompt !== null) {
-          sum.livePromptTokens = prompt;
-          sum.peakPromptTokens = Math.max(sum.peakPromptTokens ?? 0, prompt);
+        stepAux.push({ message, toolCalls });
+        toolCalls.forEach((call, callSlotIndex) => {
+          getOrInsert(toolCallSlots, call.toolCallId, () => ({
+            indices: [],
+            head: 0,
+          })).indices.push(callSlotIndex);
+        });
+
+        summary.cumulativeInput += inputTokens ?? 0;
+        summary.cumulativeCacheRead += cacheReadTokens ?? 0;
+        summary.cumulativeCacheWrite += cacheWriteTokens ?? 0;
+        summary.cumulativeOutput += outputTokens ?? 0;
+        if (promptTokens !== null) {
+          summary.livePromptTokens = promptTokens;
+          summary.peakPromptTokens = Math.max(summary.peakPromptTokens ?? 0, promptTokens);
         }
-        add(e.id, "assistant", m, i);
-        pendTok = undefined;
-        editPend = modelPend = userCarry = false;
+        recordCategoryEntry(entry.id, "assistant", message, index);
+        pendingCompactionTokensBefore = undefined;
+        contextEditPending = false;
+        modelChangePending = false;
+        hasUserInCurrentStep = false;
         lastProvider = provider;
-      } else if (m.role === "toolResult") {
-        add(e.id, "tool", m, i);
-        const slot = slots.get(str(m.toolCallId) ?? "");
-        if (slot && slot.head < slot.slots.length) {
-          const s2 = slot.slots[slot.head++],
-            dv = nonNeg(fin(m.durationMs));
-          matched.set(e.id, aux.length - 1);
-          if (dv !== null) aux[aux.length - 1][1][s2][1] = dv;
+      } else if (message.role === "toolResult") {
+        recordCategoryEntry(entry.id, "tool", message, index);
+        const slot = toolCallSlots.get(nonEmptyString(message.toolCallId) ?? "");
+        if (slot && slot.head < slot.indices.length) {
+          const callSlotIndex = slot.indices[slot.head++];
+          const measuredDuration = nonNegativeNumber(finiteNumber(message.durationMs));
+          matchedToolResultStep.set(entry.id, stepAux.length - 1);
+          if (measuredDuration !== null) {
+            stepAux[stepAux.length - 1].toolCalls[callSlotIndex].durationMs = measuredDuration;
+          }
         }
-      } else if (bnd) add(e.id, "user", m, i);
-    } else if (e.type === "compaction") {
-      sum.compactionCount++;
-      pendTok = nonNeg(fin(e.tokensBefore));
-      baseTok = est({ ...e, role: "compactionSummary" });
-      if (e.systemMessage) sys.replace(rec(e.systemMessage), stepForEntry);
-      else sys.clear();
-      const fk = isStr(e.firstKeptEntryId) ? (pathIdx.get(e.firstKeptEntryId) ?? -1) : -1;
-      cutoff = fk >= 0 && fk <= i ? fk : i + 1;
-    } else if (e.type === "branch_summary") add(e.id, "user", { ...e, role: "branchSummary" }, i);
-    else if (e.type === "custom_message") add(e.id, "user", { ...e, role: "custom" }, i);
-    else if (e.type === "context_edit") {
-      sum.contextEditCount++;
-      editPend = true;
-      const t = hist.get(e.targetId),
-        repl = e.replacement;
-      if (t && repl === null) {
-        bitAdd(t[0], t[1], -est(t[2]));
-        t[2] = { ...t[2], content: "" };
-      } else if (t && repl && "content" in repl) {
-        let c: unknown = repl.content;
-        if ((t[2].role === "assistant" || t[2].role === "toolResult") && isStr(c))
-          c = [{ type: "text", text: c }];
-        bitAdd(t[0], t[1], est({ ...t[2], content: c }) - est(t[2]));
-        t[2] = { ...t[2], content: c };
+      } else if (isBoundary) {
+        recordCategoryEntry(entry.id, "user", message, index);
       }
-    } else if (e.type === "model_change") {
-      modelPend = true;
-      curModel = str(e.modelId) ?? curModel;
-      curProvider = str(e.provider) ?? curProvider;
+    } else if (entry.type === "compaction") {
+      summary.compactionCount++;
+      pendingCompactionTokensBefore = nonNegativeNumber(finiteNumber(entry.tokensBefore));
+      compactionSummaryTokens = estimateMessageTokens({ ...entry, role: "compactionSummary" });
+      if (entry.systemMessage) system.replace(asRecord(entry.systemMessage), stepForEntry);
+      else system.clear();
+      const firstKeptIndex =
+        typeof entry.firstKeptEntryId === "string"
+          ? (pathIndexById.get(entry.firstKeptEntryId) ?? -1)
+          : -1;
+      compactionCutoffIndex =
+        firstKeptIndex >= 0 && firstKeptIndex <= index ? firstKeptIndex : index + 1;
+    } else if (entry.type === "branch_summary") {
+      recordCategoryEntry(entry.id, "user", { ...entry, role: "branchSummary" }, index);
+    } else if (entry.type === "custom_message") {
+      recordCategoryEntry(entry.id, "user", { ...entry, role: "custom" }, index);
+    } else if (entry.type === "context_edit") {
+      summary.contextEditCount++;
+      contextEditPending = true;
+      const target = entryHistory.get(entry.targetId);
+      const replacement = entry.replacement;
+      if (target && replacement === null) {
+        fenwickAdd(target.category, target.pathIndex, -estimateMessageTokens(target.message));
+        target.message = { ...target.message, content: "" };
+      } else if (target && replacement && "content" in replacement) {
+        let nextContent: unknown = replacement.content;
+        if (
+          (target.message.role === "assistant" || target.message.role === "toolResult") &&
+          typeof nextContent === "string"
+        ) {
+          nextContent = [{ type: "text", text: nextContent }];
+        }
+        const tokenDelta =
+          estimateMessageTokens({ ...target.message, content: nextContent }) -
+          estimateMessageTokens(target.message);
+        fenwickAdd(target.category, target.pathIndex, tokenDelta);
+        target.message = { ...target.message, content: nextContent };
+      }
+    } else if (entry.type === "model_change") {
+      modelChangePending = true;
+      currentModel = nonEmptyString(entry.modelId) ?? currentModel;
+      currentProvider = nonEmptyString(entry.provider) ?? currentProvider;
     }
   }
-  sum.totalSteps = steps.length;
-  sum.totalTurns = steps.at(-1)?.turn ?? 0;
-  const cpSum = sum.cumulativeInput + sum.cumulativeCacheRead + sum.cumulativeCacheWrite;
-  sum.cumulativeTotal = cpSum + sum.cumulativeOutput;
-  sum.cacheHitRate = cpSum > 0 ? sum.cumulativeCacheRead / cpSum : null;
-  sum.hasRecordedSystem = sys.recorded;
+
+  summary.totalSteps = steps.length;
+  summary.totalTurns = steps.at(-1)?.turn ?? 0;
+  const cumulativePromptTokens =
+    summary.cumulativeInput + summary.cumulativeCacheRead + summary.cumulativeCacheWrite;
+  summary.cumulativeTotal = cumulativePromptTokens + summary.cumulativeOutput;
+  summary.cacheHitRate =
+    cumulativePromptTokens > 0 ? summary.cumulativeCacheRead / cumulativePromptTokens : null;
+  summary.hasRecordedSystem = system.recorded;
+
   return {
-    stepByEntryId: stepBy,
-    matchedToolResultStep: matched,
+    stepByEntryId,
+    matchedToolResultStep,
     steps,
-    aux,
-    summary: sum,
+    stepAux,
+    summary,
     lastProvider,
   };
 }
-type ResolveTool = (i: number, id: string, fb: number | null) => number | null;
-type Group = { turnId: string | null; m: Map<string, number>; key: string | null };
-type Span = { s: number | null; e: number | null; ns: number; ne: number };
-const jkey = (...parts: unknown[]): string => JSON.stringify(parts);
-const bump = (mp: Map<string, number>, k: string) => mp.set(k, (mp.get(k) ?? 0) + 1);
-const piDigest = (m: Rec) => createHash("sha256").update(js(m)).digest("hex");
-const STEP_MARKS = new Set(["stepStart", "firstDelta", "stepEnd"]);
-const newSpan = (): Span => ({ s: null, e: null, ns: 0, ne: 0 });
+
+type ToolDurationResolver = (
+  stepIndex: number,
+  toolCallId: string,
+  fallbackDurationMs: number | null,
+) => number | null;
+
+interface ModelLifecycleGroup {
+  turnId: string | null;
+  markers: Map<string, number>;
+  messageKey: string | null;
+}
+
+interface ToolLifecycleSpan {
+  startAt: number | null;
+  endAt: number | null;
+  startCount: number;
+  endCount: number;
+}
+
+const compositeKey = (...parts: unknown[]): string => JSON.stringify(parts);
+const incrementCount = (counts: Map<string, number>, key: string) =>
+  counts.set(key, (counts.get(key) ?? 0) + 1);
+const piMessageDigest = (message: JsonRecord) =>
+  createHash("sha256").update(safeJsonStringify(message)).digest("hex");
+const STEP_TIMING_MARKERS = new Set(["stepStart", "firstDelta", "stepEnd"]);
+const createToolLifecycleSpan = (): ToolLifecycleSpan => ({
+  startAt: null,
+  endAt: null,
+  startCount: 0,
+  endCount: 0,
+});
+
 function applyLifecycleTiming(
-  base: string,
-  ws: string,
-  filter: string,
-  entries: SessionEntry[],
+  baseDir: string,
+  workspaceId: string,
+  sessionIdFilter: string,
+  allEntries: SessionEntry[],
   activePath: SessionEntry[],
   steps: SC.SessionContextStep[],
-  aux: Aux[],
-): { timing: SC.SessionContextTiming; resolveToolDuration: ResolveTool } {
-  let records: LifecycleRecord[] = [];
+  stepAux: StepAuxiliaryData[],
+): { timing: SC.SessionContextTiming; resolveToolDuration: ToolDurationResolver } {
+  let lifecycleRecords: LifecycleRecord[] = [];
   try {
-    records = readLifecycle(base, ws);
+    lifecycleRecords = readLifecycle(baseDir, workspaceId);
   } catch {}
+
   // Tool markers pair only within one (turnId, toolCallId) key; duplicates stay ambiguous.
-  const groups = new Map<string, Group>(),
-    join = new Map<string, Group | null>();
-  const spans = new Map<string, Span>();
-  const poison = (k: string, g: Group) => join.set(k, join.has(k) && join.get(k) !== g ? null : g);
-  for (const r of records.filter((x) => x.source === "pi" && (!filter || x.sessionId === filter))) {
-    if (r.kind === "tool") {
-      const tid = str(r.toolCallId);
-      if (!tid || (r.marker !== "toolStart" && r.marker !== "toolResult")) continue;
-      const span = put(spans, jkey(isStr(r.turnId) ? r.turnId : "", tid), newSpan);
-      const at = fin(r.at);
-      if (r.marker === "toolStart") span.ns++;
-      else span.ne++;
-      if (at !== null && r.marker === "toolStart" && span.s === null) span.s = at;
-      if (at !== null && r.marker !== "toolStart" && span.e === null) span.e = at;
+  const modelGroups = new Map<string, ModelLifecycleGroup>();
+  const joinedGroupsByKey = new Map<string, ModelLifecycleGroup | null>();
+  const toolSpans = new Map<string, ToolLifecycleSpan>();
+  const registerUniqueGroup = (key: string, group: ModelLifecycleGroup) => {
+    joinedGroupsByKey.set(
+      key,
+      joinedGroupsByKey.has(key) && joinedGroupsByKey.get(key) !== group ? null : group,
+    );
+  };
+
+  for (const record of lifecycleRecords) {
+    if (record.source !== "pi" || (sessionIdFilter && record.sessionId !== sessionIdFilter)) {
       continue;
     }
-    if (r.kind !== "model") continue;
-    const turnId = isStr(r.turnId) ? r.turnId : null;
-    const g = put(groups, jkey(r.turnId, r.stepId), () => ({ turnId, m: new Map(), key: null }));
-    const at = fin(r.at);
-    if (at !== null && STEP_MARKS.has(r.marker) && !g.m.has(r.marker)) g.m.set(r.marker, at);
-    const infId = str(r.inferenceId);
-    if (infId) poison(infId, g);
-    const msgKey = str(r.piMessageKey);
-    if (msgKey && !g.key) g.key = msgKey;
-    if (msgKey && g.key === msgKey) poison(`m:${msgKey}`, g);
+    if (record.kind === "tool") {
+      const toolCallId = nonEmptyString(record.toolCallId);
+      if (!toolCallId || (record.marker !== "toolStart" && record.marker !== "toolResult")) {
+        continue;
+      }
+      const turnKey = typeof record.turnId === "string" ? record.turnId : "";
+      const span = getOrInsert(
+        toolSpans,
+        compositeKey(turnKey, toolCallId),
+        createToolLifecycleSpan,
+      );
+      const timestamp = finiteNumber(record.at);
+      if (record.marker === "toolStart") span.startCount++;
+      else span.endCount++;
+      if (timestamp !== null && record.marker === "toolStart" && span.startAt === null) {
+        span.startAt = timestamp;
+      }
+      if (timestamp !== null && record.marker !== "toolStart" && span.endAt === null) {
+        span.endAt = timestamp;
+      }
+      continue;
+    }
+    if (record.kind !== "model") continue;
+    const turnId = typeof record.turnId === "string" ? record.turnId : null;
+    const group = getOrInsert(modelGroups, compositeKey(record.turnId, record.stepId), () => ({
+      turnId,
+      markers: new Map(),
+      messageKey: null,
+    }));
+    const timestamp = finiteNumber(record.at);
+    if (
+      timestamp !== null &&
+      STEP_TIMING_MARKERS.has(record.marker) &&
+      !group.markers.has(record.marker)
+    ) {
+      group.markers.set(record.marker, timestamp);
+    }
+    const inferenceId = nonEmptyString(record.inferenceId);
+    if (inferenceId) registerUniqueGroup(inferenceId, group);
+    const messageKey = nonEmptyString(record.piMessageKey);
+    if (messageKey && !group.messageKey) group.messageKey = messageKey;
+    if (messageKey && group.messageKey === messageKey) {
+      registerUniqueGroup(`m:${messageKey}`, group);
+    }
   }
-  const counts = new Map<string, number>();
-  const compKey = (m: Rec) => jkey("pi", filter, str(m.provider), str(m.responseId));
+
+  const identityCounts = new Map<string, number>();
+  const inferenceCompositeKey = (message: JsonRecord) =>
+    compositeKey(
+      "pi",
+      sessionIdFilter,
+      nonEmptyString(message.provider),
+      nonEmptyString(message.responseId),
+    );
   // Count identities across ALL entries so an abandoned sibling cannot appear unique.
-  for (const e of entries) {
-    const m = e.type === "message" ? rec(e.message) : null;
-    if (m?.role !== "assistant") continue;
-    const rid = str(m.responseId);
-    if (rid) {
-      bump(counts, `r:${rid}`);
-      bump(counts, `c:${compKey(m)}`);
+  for (const entry of allEntries) {
+    const message = entry.type === "message" ? asRecord(entry.message) : null;
+    if (message?.role !== "assistant") continue;
+    const responseId = nonEmptyString(message.responseId);
+    if (responseId) {
+      incrementCount(identityCounts, `r:${responseId}`);
+      incrementCount(identityCounts, `c:${inferenceCompositeKey(message)}`);
     }
-    bump(counts, `d:${piDigest(m)}`);
+    incrementCount(identityCounts, `d:${piMessageDigest(message)}`);
   }
-  const tN = new Map<string, number>(),
-    unm = new Set<string>();
-  const sGrps: Array<Group | null> = [];
-  aux.forEach((x, i) => {
-    const rid = str(x[0].responseId),
-      ck = rid ? compKey(x[0]) : null,
-      dg = piDigest(x[0]);
-    let g: Group | null = null;
-    if (ck && counts.get(`c:${ck}`) === 1) g = join.get(ck) ?? null;
-    if (!g && rid && counts.get(`r:${rid}`) === 1) g = join.get(rid) ?? null;
-    if (!g && counts.get(`d:${dg}`) === 1) g = join.get(`m:${dg}`) ?? null;
-    sGrps.push(g);
-    const tid = g?.turnId ?? null;
-    for (const c of x[1])
-      if (tid === null) unm.add(jkey(steps[i].turn, c[0]));
-      else bump(tN, jkey(tid, c[0]));
+
+  const toolCallOccurrences = new Map<string, number>();
+  const unmatchedTurnToolCalls = new Set<string>();
+  const stepGroups: Array<ModelLifecycleGroup | null> = [];
+  stepAux.forEach((aux, stepIndex) => {
+    const responseId = nonEmptyString(aux.message.responseId);
+    const compositeId = responseId ? inferenceCompositeKey(aux.message) : null;
+    const digest = piMessageDigest(aux.message);
+    let matchedGroup: ModelLifecycleGroup | null = null;
+    if (compositeId && identityCounts.get(`c:${compositeId}`) === 1) {
+      matchedGroup = joinedGroupsByKey.get(compositeId) ?? null;
+    }
+    if (!matchedGroup && responseId && identityCounts.get(`r:${responseId}`) === 1) {
+      matchedGroup = joinedGroupsByKey.get(responseId) ?? null;
+    }
+    if (!matchedGroup && identityCounts.get(`d:${digest}`) === 1) {
+      matchedGroup = joinedGroupsByKey.get(`m:${digest}`) ?? null;
+    }
+    stepGroups.push(matchedGroup);
+    const turnId = matchedGroup?.turnId ?? null;
+    for (const call of aux.toolCalls) {
+      if (turnId === null) {
+        unmatchedTurnToolCalls.add(compositeKey(steps[stepIndex].turn, call.toolCallId));
+      } else {
+        incrementCount(toolCallOccurrences, compositeKey(turnId, call.toolCallId));
+      }
+    }
   });
-  const resolveToolDuration: ResolveTool = (idx, tid, fb) => {
-    const turnId = sGrps[idx]?.turnId ?? null;
-    if (turnId === null) return fb;
-    const tk = jkey(turnId, tid),
-      span = spans.get(tk),
-      turn = steps[idx]?.turn;
-    if (tN.get(tk) !== 1 || (turn != null && unm.has(jkey(turn, tid)))) return fb;
-    return span?.ns === 1 && span.ne === 1 && span.s !== null && span.e !== null && span.e >= span.s
-      ? span.e - span.s
-      : fb;
+
+  const resolveToolDuration: ToolDurationResolver = (stepIndex, toolCallId, fallbackDurationMs) => {
+    const turnId = stepGroups[stepIndex]?.turnId ?? null;
+    if (turnId === null) return fallbackDurationMs;
+    const toolKey = compositeKey(turnId, toolCallId);
+    const span = toolSpans.get(toolKey);
+    const turn = steps[stepIndex]?.turn;
+    if (
+      toolCallOccurrences.get(toolKey) !== 1 ||
+      (turn != null && unmatchedTurnToolCalls.has(compositeKey(turn, toolCallId)))
+    ) {
+      return fallbackDurationMs;
+    }
+    return span?.startCount === 1 &&
+      span.endCount === 1 &&
+      span.startAt !== null &&
+      span.endAt !== null &&
+      span.endAt >= span.startAt
+      ? span.endAt - span.startAt
+      : fallbackDurationMs;
   };
-  const acc1 = { ttft: 0, ttftN: 0, dec: 0, decN: 0, model: 0, modelN: 0 };
-  const acc2 = { tool: 0, runs: 0, three: false, outDec: 0, decOut: 0, outMod: 0, modOut: 0 };
-  aux.forEach((x, i) => {
-    const st = steps[i];
-    const [start, first, end] = [...STEP_MARKS].map((k) => sGrps[i]?.m.get(k) ?? null);
-    const ttft = start !== null && first !== null && first >= start ? first - start : null,
-      dec = first !== null && end !== null && end >= first ? end - first : null,
-      has3 = ttft !== null && dec !== null,
-      modelMs = has3 ? null : nonNeg(fin(x[0].durationMs));
-    const vals = x[1].map((c) => resolveToolDuration(i, c[0], c[1]));
-    const toolMs = vals.some((v) => v !== null)
-      ? vals.reduce<number>((s, v) => s + (v ?? 0), 0)
+
+  let ttftTotalMs = 0;
+  let ttftCallCount = 0;
+  let decodeTotalMs = 0;
+  let decodeCallCount = 0;
+  let fallbackModelTotalMs = 0;
+  let fallbackModelCallCount = 0;
+  let toolTotalMs = 0;
+  let toolRunCount = 0;
+  let hasThreePartTiming = false;
+  let outputTokensWithDecode = 0;
+  let decodeMsWithOutput = 0;
+  let outputTokensWithFallbackModel = 0;
+  let fallbackModelMsWithOutput = 0;
+
+  stepAux.forEach((aux, stepIndex) => {
+    const step = steps[stepIndex];
+    const markers = stepGroups[stepIndex]?.markers;
+    const stepStart = markers?.get("stepStart") ?? null;
+    const firstDelta = markers?.get("firstDelta") ?? null;
+    const stepEnd = markers?.get("stepEnd") ?? null;
+    const ttftMs =
+      stepStart !== null && firstDelta !== null && firstDelta >= stepStart
+        ? firstDelta - stepStart
+        : null;
+    const decodeMs =
+      firstDelta !== null && stepEnd !== null && stepEnd >= firstDelta
+        ? stepEnd - firstDelta
+        : null;
+    const isThreePartStep = ttftMs !== null && decodeMs !== null;
+    const fallbackModelMs = isThreePartStep
+      ? null
+      : nonNegativeNumber(finiteNumber(aux.message.durationMs));
+    const resolvedToolDurations = aux.toolCalls.map((call) =>
+      resolveToolDuration(stepIndex, call.toolCallId, call.durationMs),
+    );
+    const stepToolMs = resolvedToolDurations.some((duration) => duration !== null)
+      ? resolvedToolDurations.reduce<number>((sum, duration) => sum + (duration ?? 0), 0)
       : null;
-    const modelDur = has3 ? (ttft ?? 0) + (dec ?? 0) : modelMs;
-    st.ttftMs = has3 ? ttft : null;
-    st.decodeMs = has3 ? dec : null;
-    st.toolMs = toolMs;
-    st.durationMs = modelDur === null && toolMs === null ? null : (modelDur ?? 0) + (toolMs ?? 0);
-    const runs = vals.filter((v) => v !== null).length;
-    if (has3) acc2.three = true;
-    acc1.ttft += has3 ? ttft : 0;
-    acc1.ttftN += has3 ? 1 : 0;
-    acc1.dec += has3 ? dec : 0;
-    acc1.decN += has3 ? 1 : 0;
-    const outTok = st.outputTokens !== null && st.outputTokens >= 0 ? st.outputTokens : null;
-    if (has3 && outTok !== null && dec > 0) {
-      acc2.outDec += outTok;
-      acc2.decOut += dec;
+    const modelDurationMs = isThreePartStep ? (ttftMs ?? 0) + (decodeMs ?? 0) : fallbackModelMs;
+
+    step.ttftMs = isThreePartStep ? ttftMs : null;
+    step.decodeMs = isThreePartStep ? decodeMs : null;
+    step.toolMs = stepToolMs;
+    step.durationMs =
+      modelDurationMs === null && stepToolMs === null
+        ? null
+        : (modelDurationMs ?? 0) + (stepToolMs ?? 0);
+
+    const measuredToolRuns = resolvedToolDurations.filter((duration) => duration !== null).length;
+    if (isThreePartStep) {
+      hasThreePartTiming = true;
+      ttftTotalMs += ttftMs;
+      ttftCallCount += 1;
+      decodeTotalMs += decodeMs;
+      decodeCallCount += 1;
     }
-    acc1.model += modelMs ?? 0;
-    acc1.modelN += modelMs === null ? 0 : 1;
-    if (modelMs !== null && outTok !== null && modelMs > 0) {
-      acc2.outMod += outTok;
-      acc2.modOut += modelMs;
+    const validOutputTokens =
+      step.outputTokens !== null && step.outputTokens >= 0 ? step.outputTokens : null;
+    if (isThreePartStep && validOutputTokens !== null && decodeMs > 0) {
+      outputTokensWithDecode += validOutputTokens;
+      decodeMsWithOutput += decodeMs;
     }
-    acc2.tool += toolMs ?? 0;
-    acc2.runs += runs;
+    fallbackModelTotalMs += fallbackModelMs ?? 0;
+    if (fallbackModelMs !== null) {
+      fallbackModelCallCount += 1;
+      if (validOutputTokens !== null && fallbackModelMs > 0) {
+        outputTokensWithFallbackModel += validOutputTokens;
+        fallbackModelMsWithOutput += fallbackModelMs;
+      }
+    }
+    toolTotalMs += stepToolMs ?? 0;
+    toolRunCount += measuredToolRuns;
   });
+
   const withCompactions = (timing: SC.SessionContextTiming) =>
     addCompactionTiming(
       timing,
-      activePath.filter((e) => e.type === "compaction"),
-      records,
-      filter,
+      activePath.filter((entry) => entry.type === "compaction"),
+      lifecycleRecords,
+      sessionIdFilter,
     );
-  if (!acc2.three && acc1.modelN === 0 && acc2.runs === 0)
+
+  if (!hasThreePartTiming && fallbackModelCallCount === 0 && toolRunCount === 0) {
     return { timing: withCompactions(emptyTiming()), resolveToolDuration };
-  const three = acc2.three;
-  const num = three ? acc2.outDec : acc2.outMod,
-    den = three ? acc2.decOut : acc2.modOut,
-    tps = den > 0 ? num / (den / 1000) : null;
+  }
+
+  const tpsTokens = hasThreePartTiming ? outputTokensWithDecode : outputTokensWithFallbackModel;
+  const tpsDurationMs = hasThreePartTiming ? decodeMsWithOutput : fallbackModelMsWithOutput;
+  const tps = tpsDurationMs > 0 ? tpsTokens / (tpsDurationMs / 1000) : null;
   const timing: SC.SessionContextTiming = {
     ...emptyTiming(),
     available: true,
-    mode: three ? "3-part" : "2-part",
-    totalActiveMs: three ? acc1.ttft + acc1.dec + acc1.model + acc2.tool : acc1.model + acc2.tool,
-    ttftMs: three && acc1.ttftN > 0 ? acc1.ttft : null,
-    ttftCalls: three ? acc1.ttftN : 0,
-    decodeMs: three ? (acc1.decN > 0 ? acc1.dec : null) : acc1.modelN > 0 ? acc1.model : null,
-    decodeCalls: three ? acc1.decN : acc1.modelN,
-    toolMs: acc2.tool,
-    toolRuns: acc2.runs,
+    mode: hasThreePartTiming ? "3-part" : "2-part",
+    totalActiveMs: hasThreePartTiming
+      ? ttftTotalMs + decodeTotalMs + fallbackModelTotalMs + toolTotalMs
+      : fallbackModelTotalMs + toolTotalMs,
+    ttftMs: hasThreePartTiming && ttftCallCount > 0 ? ttftTotalMs : null,
+    ttftCalls: hasThreePartTiming ? ttftCallCount : 0,
+    decodeMs: hasThreePartTiming
+      ? decodeCallCount > 0
+        ? decodeTotalMs
+        : null
+      : fallbackModelCallCount > 0
+        ? fallbackModelTotalMs
+        : null,
+    decodeCalls: hasThreePartTiming ? decodeCallCount : fallbackModelCallCount,
+    toolMs: toolTotalMs,
+    toolRuns: toolRunCount,
     tps,
-    tpsBasis: tps === null ? null : three ? "output / decode" : "output / model",
+    tpsBasis: tps === null ? null : hasThreePartTiming ? "output / decode" : "output / model",
   };
   return { timing: withCompactions(timing), resolveToolDuration };
 }
+
 function boundedItemId(prefix: "sys:section:" | "schema:" | "entry:", rawKey: string): string {
   const plain = `${prefix}${rawKey}`;
-  const ok =
+  const isSafePlain =
     plain.length <= MAX_PARAM_LENGTH &&
     !CONTROL_CHAR.test(plain) &&
     !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(rawKey) &&
     !rawKey.startsWith("h:");
-  if (ok) return plain;
+  if (isSafePlain) return plain;
   // Hash raw UTF-16 code units so distinct unpaired surrogates do not collapse to U+FFFD.
   return `${prefix}h:${createHash("sha256").update(Buffer.from(rawKey, "utf16le")).digest("hex")}`;
 }
-type ItemDesc = SC.SessionContextBrowserItem & { content: string; truncated: boolean };
-type RawItem = Omit<ItemDesc, "content" | "truncated" | "lineCount" | "preview" | "hasMoreBody"> & {
+
+type BuiltContextItem = SC.SessionContextBrowserItem & { content: string; truncated: boolean };
+type ContextItemDraft = Omit<
+  BuiltContextItem,
+  "content" | "truncated" | "lineCount" | "preview" | "hasMoreBody"
+> & {
   body: string;
   previewSource: string;
 };
-type PK = SC.SessionContextBrowserItem["previewKind"];
-type CCat = SC.ContextCategoryId;
-type SysRaw = [string, CCat, number, string, string, number | null, number, string, PK, string?];
+
 /** Single shared builder for sys:/schema:/entry: items used by the browser and the item reader. */
-function buildItems(
-  active: { path: SessionEntry[]; pathById: EMap },
+function buildContextItems(
+  active: { path: SessionEntry[]; pathById: SessionEntryMap },
   walk: {
     stepByEntryId: Map<string, number>;
     matchedToolResultStep: Map<string, number>;
     steps: SC.SessionContextStep[];
-    aux: Aux[];
   },
-  target: number,
-  resolve?: ResolveTool,
-): { items: ItemDesc[]; hasSys: boolean } | null {
-  const { path, pathById } = active,
-    { stepByEntryId: stepBy, matchedToolResultStep: matched, steps } = walk;
-  const rev = [...path].reverse();
-  const bnd = rev.find((e) => stepBy.get(e.id) === target)?.id ?? rev[0]?.id ?? null;
-  if (!bnd) return null;
-  let proj: ReturnType<typeof buildSessionProjection>,
-    sys: ReturnType<typeof getCurrentSystemMessage>;
+  targetStep: number,
+  resolveToolDuration?: ToolDurationResolver,
+): { items: BuiltContextItem[]; hasSystemMessage: boolean } | null {
+  const { path, pathById } = active;
+  const { stepByEntryId, matchedToolResultStep, steps } = walk;
+  const reversedPath = [...path].reverse();
+  const boundaryEntryId =
+    reversedPath.find((entry) => stepByEntryId.get(entry.id) === targetStep)?.id ??
+    reversedPath[0]?.id ??
+    null;
+  if (!boundaryEntryId) return null;
+
+  let projection: ReturnType<typeof buildSessionProjection>;
+  let systemMessage: ReturnType<typeof getCurrentSystemMessage>;
   try {
-    proj = buildSessionProjection(path, bnd, pathById);
-    sys = getCurrentSystemMessage(proj.messages);
+    projection = buildSessionProjection(path, boundaryEntryId, pathById);
+    systemMessage = getCurrentSystemMessage(projection.messages);
   } catch {
     return null;
   }
-  const items: ItemDesc[] = [];
-  const add = (r: RawItem) => {
-    const { body, previewSource, language, ...rest } = r,
-      cap = capRawBody(body),
-      prev = buildPreview(previewSource);
+
+  const items: BuiltContextItem[] = [];
+  const pushItem = (draft: ContextItemDraft) => {
+    const { body, previewSource, language, ...rest } = draft;
+    const cappedBody = capRawBody(body);
+    const preview = buildPreview(previewSource);
     items.push({
       ...rest,
       ...(language ? { language } : {}),
-      lineCount: countLines(cap.content),
-      preview: prev.preview,
-      hasMoreBody: prev.hasMoreBody || cap.truncated,
-      content: cap.content,
-      truncated: cap.truncated,
+      lineCount: countLines(cappedBody.content),
+      preview: preview.preview,
+      hasMoreBody: preview.hasMoreBody || cappedBody.truncated,
+      content: cappedBody.content,
+      truncated: cappedBody.truncated,
     });
   };
-  if (sys) {
-    const st = replaySystemState(path, stepBy, target, steps[target - 1]?.entryId),
-      sts = fin(sys.timestamp);
-    const raw: SysRaw[] = [],
-      base = fmtMsg({ role: "user", content: sys.content }, "body");
-    if (base.length > 0) {
-      const k = kindOf(base);
-      raw.push([
-        "sys:base",
-        "system",
-        st.bs ?? target,
-        "section",
-        "Base system prompt",
-        sts,
-        Math.ceil(base.length / 4),
-        base,
-        k.previewKind,
-        k.language,
-      ]);
-    }
-    for (const [name, value] of Object.entries(sys.sections ?? {})) {
-      if (!isStr(value)) continue;
-      const k = kindOf(value),
-        id = boundedItemId("sys:section:", name),
-        step = st.sec.get(name)?.step ?? target,
-        tk = Math.ceil(value.length / 4);
-      raw.push([id, "system", step, "section", name, sts, tk, value, k.previewKind, k.language]);
-    }
-    for (const tool of sys.toolsAdded ?? []) {
-      const name = str(rec(tool).name);
-      if (!name) continue;
-      const body = js(tool, 2),
-        id = boundedItemId("schema:", name),
-        step = st.tools.get(name)?.step ?? target,
-        tk = Math.ceil((st.tools.get(name)?.v.length ?? body.length) / 4);
-      raw.push([id, "schema", step, "schema", name, null, tk, body, "code", "json"]);
-    }
-    for (const [id, category, step, tag, label, ts, tokN, body, previewKind, language] of raw)
-      add({
+
+  if (systemMessage) {
+    const systemState = replaySystemState(
+      path,
+      stepByEntryId,
+      targetStep,
+      steps[targetStep - 1]?.entryId,
+    );
+    const systemTimestamp = finiteNumber(systemMessage.timestamp);
+    const pushSystemDraft = (
+      id: string,
+      category: SC.ContextCategoryId,
+      step: number,
+      tag: string,
+      label: string,
+      timestamp: number | null,
+      estimatedTokens: number,
+      body: string,
+      previewKind: SC.ContextPreviewKind,
+      language?: string,
+    ) => {
+      pushItem({
         id,
         category,
         step,
         tag,
         label,
-        timestamp: ts,
-        estimatedTokens: tokN,
+        timestamp,
+        estimatedTokens,
         ok: true,
         durationMs: null,
         body,
@@ -780,357 +1189,610 @@ function buildItems(
         previewKind,
         language,
       });
-  }
-  for (const pe of proj.entries) {
-    const vis = pe.messages
-      .map(rec)
-      .filter((m) => !(m.role === "bashExecution" && m.excludeFromContext));
-    const all = vis.some((m) => m.role !== "system") ? vis.filter((m) => m.role !== "system") : vis;
-    if (all.length === 0) continue;
-    const p = all[0];
-    const blks = blocksOf(p.content);
-    let category: SC.ContextCategoryId = "user";
-    if (p.role === "assistant") category = "assistant";
-    else if (p.role === "toolResult") category = "tool";
-    else if (pe.sourceEntry.type === "message" && p.role === "system") category = "system";
-    if (category === "system") continue;
-    const step = stepBy.get(pe.sourceEntry.id) ?? target;
-    const pv = fmtMsg(p, "preview");
-    let tag = "user";
-    let label = oneLine(pv, 80) || "Message";
-    if (pe.sourceEntry.type === "compaction" || p.role === "compactionSummary")
-      [tag, label] = ["compact", "Compaction summary"];
-    else if (pe.sourceEntry.type === "branch_summary" || p.role === "branchSummary")
-      [tag, label] = ["branch", "Branch summary"];
-    else if (p.role === "assistant") {
-      const tc = blks.find((b) => b.type === "toolCall");
-      const th = blks.find((b) => b.type === "thinking");
-      if (tc) {
-        const n = str(tc.name) ?? "tool";
-        const args = js(tc.arguments);
-        [tag, label] = [shortToolTag(n), oneLine(args && args !== "{}" ? `${n} ${args}` : n, 80)];
-      } else if (blks.some((b) => txtB(b) && b.text.trim()))
-        [tag, label] = ["reply", oneLine(pv, 80) || "Assistant reply"];
-      else if (th)
-        [tag, label] = [
-          "thinking",
-          oneLine(isStr(th.thinking) ? th.thinking : "", 80) || "Thinking",
-        ];
-      else [tag, label] = ["reply", "Assistant reply"];
-    } else if (p.role === "toolResult")
-      [tag, label] = [shortToolTag(str(p.toolName) ?? "tool"), str(p.toolName) ?? "Tool result"];
-    else if (p.role === "bashExecution")
-      [tag, label] = ["bash", oneLine(str(p.command) ?? "", 80) || "Bash command"];
-    else if (p.role === "custom") [tag, label] = ["custom", oneLine(pv, 80) || "Custom message"];
-    else if (p.role === "user") [tag, label] = ["user", oneLine(pv, 80) || "User prompt"];
-    let durationMs: number | null = null;
-    if (category === "assistant") durationMs = steps[step - 1]?.durationMs ?? null;
-    else if (p.role === "toolResult") {
-      const tid = str(p.toolCallId),
-        fb = nonNeg(fin(p.durationMs)),
-        mt = matched.get(pe.sourceEntry.id);
-      durationMs = tid && mt !== undefined && resolve ? resolve(mt, tid, fb) : fb;
+    };
+
+    const basePrompt = formatSessionMessage(
+      { role: "user", content: systemMessage.content },
+      "body",
+    );
+    if (basePrompt.length > 0) {
+      const detected = detectPreviewKind(basePrompt);
+      pushSystemDraft(
+        "sys:base",
+        "system",
+        systemState.baseStep ?? targetStep,
+        "section",
+        "Base system prompt",
+        systemTimestamp,
+        Math.ceil(basePrompt.length / 4),
+        basePrompt,
+        detected.previewKind,
+        detected.language,
+      );
     }
-    const previewText = all.map((m) => fmtMsg(m, "preview")).join("\n\n");
-    const hasImg = all.some((m) => blocksOf(m.content).some((b) => b.type === "image"));
-    const bodyText = hasImg ? all.map((m) => fmtMsg(m, "body")).join("\n\n") : previewText;
-    const k = kindOf(bodyText);
-    add({
-      id: boundedItemId("entry:", pe.sourceEntry.id),
+
+    for (const [sectionName, sectionText] of Object.entries(systemMessage.sections ?? {})) {
+      if (typeof sectionText !== "string") continue;
+      const detected = detectPreviewKind(sectionText);
+      pushSystemDraft(
+        boundedItemId("sys:section:", sectionName),
+        "system",
+        systemState.sections.get(sectionName)?.step ?? targetStep,
+        "section",
+        sectionName,
+        systemTimestamp,
+        Math.ceil(sectionText.length / 4),
+        sectionText,
+        detected.previewKind,
+        detected.language,
+      );
+    }
+
+    for (const tool of systemMessage.toolsAdded ?? []) {
+      const toolName = nonEmptyString(asRecord(tool).name);
+      if (!toolName) continue;
+      const prettyBody = safeJsonStringify(tool, 2);
+      const trackedOrigin = systemState.tools.get(toolName);
+      pushSystemDraft(
+        boundedItemId("schema:", toolName),
+        "schema",
+        trackedOrigin?.step ?? targetStep,
+        "schema",
+        toolName,
+        null,
+        Math.ceil((trackedOrigin?.value.length ?? prettyBody.length) / 4),
+        prettyBody,
+        "code",
+        "json",
+      );
+    }
+  }
+
+  for (const projectedEntry of projection.entries) {
+    const visibleMessages = projectedEntry.messages
+      .map(asRecord)
+      .filter((message) => !(message.role === "bashExecution" && message.excludeFromContext));
+    const entryMessages = visibleMessages.some((message) => message.role !== "system")
+      ? visibleMessages.filter((message) => message.role !== "system")
+      : visibleMessages;
+    if (entryMessages.length === 0) continue;
+
+    const primaryMessage = entryMessages[0];
+    const primaryBlocks = contentBlocksOf(primaryMessage.content);
+    let category: SC.ContextCategoryId = "user";
+    if (primaryMessage.role === "assistant") category = "assistant";
+    else if (primaryMessage.role === "toolResult") category = "tool";
+    else if (projectedEntry.sourceEntry.type === "message" && primaryMessage.role === "system") {
+      category = "system";
+    }
+    if (category === "system") continue;
+
+    const step = stepByEntryId.get(projectedEntry.sourceEntry.id) ?? targetStep;
+    const primaryPreview = formatSessionMessage(primaryMessage, "preview");
+    let tag = "user";
+    let label = summarizeOneLine(primaryPreview, 80) || "Message";
+    if (
+      projectedEntry.sourceEntry.type === "compaction" ||
+      primaryMessage.role === "compactionSummary"
+    ) {
+      tag = "compact";
+      label = "Compaction summary";
+    } else if (
+      projectedEntry.sourceEntry.type === "branch_summary" ||
+      primaryMessage.role === "branchSummary"
+    ) {
+      tag = "branch";
+      label = "Branch summary";
+    } else if (primaryMessage.role === "assistant") {
+      const toolCallBlock = primaryBlocks.find((block) => block.type === "toolCall");
+      const thinkingBlock = primaryBlocks.find((block) => block.type === "thinking");
+      if (toolCallBlock) {
+        const toolName = nonEmptyString(toolCallBlock.name) ?? "tool";
+        const serializedArgs = safeJsonStringify(toolCallBlock.arguments);
+        tag = shortToolTag(toolName);
+        label = summarizeOneLine(
+          serializedArgs && serializedArgs !== "{}" ? `${toolName} ${serializedArgs}` : toolName,
+          80,
+        );
+      } else if (primaryBlocks.some((block) => isTextBlock(block) && block.text.trim())) {
+        tag = "reply";
+        label = summarizeOneLine(primaryPreview, 80) || "Assistant reply";
+      } else if (thinkingBlock) {
+        tag = "thinking";
+        label =
+          summarizeOneLine(
+            typeof thinkingBlock.thinking === "string" ? thinkingBlock.thinking : "",
+            80,
+          ) || "Thinking";
+      } else {
+        tag = "reply";
+        label = "Assistant reply";
+      }
+    } else if (primaryMessage.role === "toolResult") {
+      const toolName = nonEmptyString(primaryMessage.toolName);
+      tag = shortToolTag(toolName ?? "tool");
+      label = toolName ?? "Tool result";
+    } else if (primaryMessage.role === "bashExecution") {
+      tag = "bash";
+      label = summarizeOneLine(nonEmptyString(primaryMessage.command) ?? "", 80) || "Bash command";
+    } else if (primaryMessage.role === "custom") {
+      tag = "custom";
+      label = summarizeOneLine(primaryPreview, 80) || "Custom message";
+    } else if (primaryMessage.role === "user") {
+      tag = "user";
+      label = summarizeOneLine(primaryPreview, 80) || "User prompt";
+    }
+
+    let durationMs: number | null = null;
+    if (category === "assistant") {
+      durationMs = steps[step - 1]?.durationMs ?? null;
+    } else if (primaryMessage.role === "toolResult") {
+      const toolCallId = nonEmptyString(primaryMessage.toolCallId);
+      const fallbackDuration = nonNegativeNumber(finiteNumber(primaryMessage.durationMs));
+      const matchedStepIndex = matchedToolResultStep.get(projectedEntry.sourceEntry.id);
+      durationMs =
+        toolCallId && matchedStepIndex !== undefined && resolveToolDuration
+          ? resolveToolDuration(matchedStepIndex, toolCallId, fallbackDuration)
+          : fallbackDuration;
+    }
+
+    const previewText = entryMessages
+      .map((message) => formatSessionMessage(message, "preview"))
+      .join("\n\n");
+    const hasImage = entryMessages.some((message) =>
+      contentBlocksOf(message.content).some((block) => block.type === "image"),
+    );
+    const bodyText = hasImage
+      ? entryMessages.map((message) => formatSessionMessage(message, "body")).join("\n\n")
+      : previewText;
+    const detected = detectPreviewKind(bodyText);
+    pushItem({
+      id: boundedItemId("entry:", projectedEntry.sourceEntry.id),
       category,
       step,
       tag,
       label,
-      timestamp: fin(p.timestamp) ?? parseTs(p.timestamp) ?? parseTs(pe.sourceEntry.timestamp),
-      estimatedTokens: all.reduce((sum2, m) => sum2 + est(m), 0),
-      ok: !p.isError,
+      timestamp:
+        finiteNumber(primaryMessage.timestamp) ??
+        parseTimestampMs(primaryMessage.timestamp) ??
+        parseTimestampMs(projectedEntry.sourceEntry.timestamp),
+      estimatedTokens: entryMessages.reduce(
+        (sum, message) => sum + estimateMessageTokens(message),
+        0,
+      ),
+      ok: !primaryMessage.isError,
       durationMs,
       body: bodyText,
       previewSource: previewText,
-      previewKind: k.previewKind,
-      language: k.language,
+      previewKind: detected.previewKind,
+      language: detected.language,
     });
   }
-  return { items, hasSys: Boolean(sys) };
+
+  return { items, hasSystemMessage: Boolean(systemMessage) };
 }
-type LB = {
-  ok: true;
-  es: SessionEntry[];
-  by: EMap;
-  skp: SNMap;
-  hid: string;
-  part: boolean;
-  last: string | null;
-};
-type LoadFail = "missing" | "mismatch" | "oversized" | "oversized-line" | "acp-mirror";
-type LE = { ok: false; reason: LoadFail; part: boolean; hid?: string | null };
-type Loaded = LB | LE;
-function loadPi(base: string, file: string, expected: string | null, budget: ByteBudget): Loaded {
-  const entries: SessionEntry[] = [],
-    byId: EMap = new Map(),
-    skp: SNMap = new Map();
-  let hid: string | null = null,
-    fail: "missing" | "mismatch" | "acp-mirror" | null = null,
-    last: string | null = null,
-    part = false,
-    idx = 0;
-  const skip = () => {
-    part = true;
+
+export function loadPiTranscript(
+  baseDir: string,
+  sessionFile: string,
+  expectedSessionId: string | null,
+  budget: ByteBudget,
+  options?: { isAcpSessionId?: (headerId: string) => boolean },
+): PiTranscriptLoadResult {
+  const entries: SessionEntry[] = [];
+  const entriesById: SessionEntryMap = new Map();
+  const skippedParentById: SkippedParentMap = new Map();
+  let headerId: string | null = null;
+  let headerParseFailed = false;
+  let failureReason: "missing" | "mismatch" | "acp-mirror" | null = null;
+  let lastEntryId: string | null = null;
+  let partial = false;
+  let lineCount = 0;
+  const markSkipped = () => {
+    partial = true;
   };
+
   let scan: ReturnType<typeof scanCompleteLines>;
   try {
     scan = scanCompleteLines(
-      file,
-      yaatLayout(base).root,
+      sessionFile,
+      yaatLayout(baseDir).root,
       (line) => {
-        const i = idx++;
-        let raw: unknown;
+        const lineIndex = lineCount++;
+        let rawEntry: unknown = null;
+        let parseFailed = false;
         try {
-          raw = JSON.parse(line) as unknown;
+          rawEntry = JSON.parse(line) as unknown;
         } catch {
-          raw = null;
+          parseFailed = true;
         }
-        if (i === 0) {
-          const id = piSessionHeaderId(rec(raw), false);
-          fail = !id ? "missing" : expected && id !== expected ? "mismatch" : null;
-          if (fail) return false;
-          hid = id as string;
+        if (lineIndex === 0) {
+          headerParseFailed = parseFailed;
+          const parsedHeaderId = piSessionHeaderId(asRecord(rawEntry), false) ?? null;
+          if (!parsedHeaderId) {
+            failureReason = "missing";
+            return expectedSessionId !== null ? false : undefined;
+          }
+          if (expectedSessionId && parsedHeaderId !== expectedSessionId) {
+            headerId = parsedHeaderId;
+            failureReason = "mismatch";
+            return false;
+          }
+          headerId = parsedHeaderId;
+          if (expectedSessionId === null && options?.isAcpSessionId?.(parsedHeaderId)) {
+            failureReason = "acp-mirror";
+            return false;
+          }
           return;
         }
-        if (!isRec(raw)) return skip();
-        if (raw.type === "message" && isRec(raw.message) && isAcpAssistantMessage(raw.message)) {
-          fail = "acp-mirror";
+        if (!isRecord(rawEntry)) {
+          if (!failureReason) markSkipped();
+          return;
+        }
+        if (
+          rawEntry.type === "message" &&
+          isRecord(rawEntry.message) &&
+          isAcpAssistantMessage(rawEntry.message)
+        ) {
+          failureReason = "acp-mirror";
           return false;
         }
-        if (str(raw.id) === null) return skip();
-        const id = raw.id as string;
-        if (byId.has(id)) {
-          last = id;
-          return skip();
+        if (failureReason) return;
+
+        const entryId = nonEmptyString(rawEntry.id);
+        if (entryId === null) return markSkipped();
+        if (entriesById.has(entryId)) {
+          lastEntryId = entryId;
+          return markSkipped();
         }
-        const parentOk = raw.parentId === null || str(raw.parentId) !== null;
-        if (parentOk) last = id;
-        let valid = parentOk && str(raw.type) !== null && raw.type !== "session";
-        if (valid) {
-          if (raw.type === "message") valid = validMsg(raw.message);
-          else if (raw.type === "custom_message")
-            valid =
-              !!str(raw.customType) &&
-              typeof raw.display === "boolean" &&
-              blkOk(raw.content, userB);
-          else if (raw.type === "compaction")
-            valid =
-              isStr(raw.summary) && (raw.systemMessage == null || validSysMsg(raw.systemMessage));
-          else if (raw.type === "context_edit") {
-            const t =
-              isStr(raw.targetId) && raw.targetId.length > 0 ? byId.get(raw.targetId) : undefined;
-            const role = t?.type === "message" ? rec(t.message).role : null;
-            valid =
-              !!t &&
-              (t.type === "custom_message" ||
-                role === "user" ||
-                role === "assistant" ||
-                role === "toolResult") &&
-              (raw.replacement === null ||
-                (isRec(raw.replacement) &&
-                  blkOk(raw.replacement.content, role === "assistant" ? asstB : userB)));
+        const parentValid =
+          rawEntry.parentId === null || nonEmptyString(rawEntry.parentId) !== null;
+        if (parentValid) lastEntryId = entryId;
+        let entryValid =
+          parentValid && nonEmptyString(rawEntry.type) !== null && rawEntry.type !== "session";
+        if (entryValid) {
+          if (rawEntry.type === "message") {
+            entryValid = isValidSessionMessage(rawEntry.message);
+          } else if (rawEntry.type === "custom_message") {
+            entryValid =
+              nonEmptyString(rawEntry.customType) !== null &&
+              typeof rawEntry.display === "boolean" &&
+              hasValidContentBlocks(rawEntry.content, isValidUserContentBlock);
+          } else if (rawEntry.type === "compaction") {
+            entryValid =
+              typeof rawEntry.summary === "string" &&
+              (rawEntry.systemMessage == null || isValidSystemMessage(rawEntry.systemMessage));
+          } else if (rawEntry.type === "context_edit") {
+            const targetEntry =
+              typeof rawEntry.targetId === "string" && rawEntry.targetId.length > 0
+                ? entriesById.get(rawEntry.targetId)
+                : undefined;
+            const targetRole =
+              targetEntry?.type === "message" ? asRecord(targetEntry.message).role : null;
+            entryValid =
+              Boolean(targetEntry) &&
+              (targetEntry!.type === "custom_message" ||
+                targetRole === "user" ||
+                targetRole === "assistant" ||
+                targetRole === "toolResult") &&
+              (rawEntry.replacement === null ||
+                (isRecord(rawEntry.replacement) &&
+                  hasValidContentBlocks(
+                    rawEntry.replacement.content,
+                    targetRole === "assistant"
+                      ? isValidAssistantContentBlock
+                      : isValidUserContentBlock,
+                  )));
           }
         }
         if (
-          raw.type === "compaction" &&
-          "firstKeptEntryId" in raw &&
-          !isStr(raw.firstKeptEntryId)
+          rawEntry.type === "compaction" &&
+          "firstKeptEntryId" in rawEntry &&
+          typeof rawEntry.firstKeptEntryId !== "string"
         ) {
-          delete raw.firstKeptEntryId;
-          part = true;
+          delete rawEntry.firstKeptEntryId;
+          partial = true;
         }
-        if (!valid) {
-          skp.set(id, isStr(raw.parentId) && raw.parentId ? raw.parentId : null);
-          return skip();
+        if (!entryValid) {
+          const parentId = nonEmptyString(rawEntry.parentId);
+          skippedParentById.set(entryId, parentId);
+          return markSkipped();
         }
-        entries.push(raw as unknown as SessionEntry);
-        byId.set(id, raw as unknown as SessionEntry);
-        skp.delete(id);
+        const validEntry = rawEntry as unknown as SessionEntry;
+        entries.push(validEntry);
+        entriesById.set(entryId, validEntry);
+        skippedParentById.delete(entryId);
       },
       { budget, stopOnOversizedLine: false },
     );
-  } catch (err) {
-    const ben = ["ENOENT", "ELOOP", "ENOTDIR", "EISDIR"].includes(
-      (err as NodeJS.ErrnoException)?.code ?? "",
-    );
-    const part = idx > 0 || (!ben && !(err instanceof InvalidRegularFile));
-    return { ok: false, reason: "missing", part };
+  } catch (error) {
+    const nonBenignError = lineCount > 0 || !isAbsentOrRejectedPathError(error);
+    return {
+      ok: false,
+      reason: "missing",
+      partial: nonBenignError,
+      headerId,
+      headerParseFailed,
+      unverifiedSource: nonBenignError,
+    };
   }
-  part ||= scan.partial;
-  if (fail && fail !== "acp-mirror") return { ok: false, reason: fail, part };
-  if (fail) return { ok: false, reason: "acp-mirror", part: false, hid };
-  if (scan.budgetExceeded) return { ok: false, reason: "oversized", part: true };
-  if (scan.oversized) return { ok: false, reason: "oversized-line", part: true };
-  if (scan.incomplete) return { ok: false, reason: "missing", part: true };
-  if (!hid) return { ok: false, reason: "missing", part };
-  return { ok: true, es: entries, by: byId, skp, hid, part, last };
+
+  partial ||= scan.partial;
+  const scanUnverified = scan.budgetExceeded || scan.oversized || scan.incomplete;
+  if (failureReason === "acp-mirror") {
+    return {
+      ok: false,
+      reason: "acp-mirror",
+      partial: false,
+      headerId,
+      headerParseFailed,
+      unverifiedSource: false,
+    };
+  }
+  if (failureReason === "mismatch") {
+    return {
+      ok: false,
+      reason: "mismatch",
+      partial,
+      headerId,
+      headerParseFailed,
+      unverifiedSource: false,
+    };
+  }
+  if (scan.budgetExceeded) {
+    return {
+      ok: false,
+      reason: "oversized",
+      partial: true,
+      headerId,
+      headerParseFailed,
+      unverifiedSource: true,
+    };
+  }
+  if (scan.oversized) {
+    return {
+      ok: false,
+      reason: "oversized-line",
+      partial: true,
+      headerId,
+      headerParseFailed,
+      unverifiedSource: true,
+    };
+  }
+  if (scan.incomplete) {
+    return {
+      ok: false,
+      reason: "missing",
+      partial: true,
+      headerId,
+      headerParseFailed,
+      unverifiedSource: true,
+    };
+  }
+  if (failureReason || !headerId) {
+    const unverified = scanUnverified || (expectedSessionId === null && headerParseFailed);
+    return {
+      ok: false,
+      reason: failureReason ?? "missing",
+      partial,
+      headerId,
+      headerParseFailed,
+      unverifiedSource: unverified,
+    };
+  }
+  return {
+    ok: true,
+    entries,
+    entriesById,
+    skippedParentById,
+    headerId,
+    partial,
+    lastEntryId,
+  };
 }
-function loadWalk(
-  o: Pick<PiContextReadOptions, "baseDir" | "sessionId" | "byteBudget" | "maxSessionBytes"> & {
-    sessionFile: string;
-  },
-) {
-  const budget = o.byteBudget ?? createByteBudget(o.maxSessionBytes);
-  const loaded = loadPi(o.baseDir, o.sessionFile, o.sessionId, budget);
+
+function loadAndWalkPiTranscript(options: {
+  baseDir: string;
+  sessionFile: string;
+  sessionId: string | null;
+  maxSessionBytes?: number;
+  byteBudget?: ByteBudget;
+  preloaded?: PiTranscriptLoadResult;
+}) {
+  const loaded =
+    options.preloaded ??
+    loadPiTranscript(
+      options.baseDir,
+      options.sessionFile,
+      options.sessionId,
+      options.byteBudget ?? createByteBudget(options.maxSessionBytes),
+    );
   if (!loaded.ok) return { ok: false as const, loaded };
-  const { es: entries, by: byId, skp: skipped, last: lastId } = loaded;
-  const raw: SessionEntry[] = [],
-    seen = new Set<string>();
-  let cyclic = false,
-    missing = false;
+
+  const { entries, entriesById, skippedParentById, lastEntryId } = loaded;
+  const reversedBranch: SessionEntry[] = [];
+  const visitedIds = new Set<string>();
+  let cyclic = false;
+  let missingParent = false;
+
   // Bridge over skipped invalid entries, guarded against cycles.
-  const bridge = (start: string | null): string | null => {
-    const local = new Set<string>();
-    let id = start;
-    while (id !== null && !byId.has(id) && skipped.has(id)) {
-      if (local.has(id) || seen.has(id)) {
+  const resolveValidAncestor = (startId: string | null): string | null => {
+    const localVisited = new Set<string>();
+    let currentId = startId;
+    while (currentId !== null && !entriesById.has(currentId) && skippedParentById.has(currentId)) {
+      if (localVisited.has(currentId) || visitedIds.has(currentId)) {
         cyclic = true;
         return null;
       }
-      local.add(id);
-      id = skipped.get(id) ?? null;
+      localVisited.add(currentId);
+      currentId = skippedParentById.get(currentId) ?? null;
     }
-    return id;
+    return currentId;
   };
-  const leaf = bridge(lastId ?? entries.at(-1)?.id ?? null);
-  let path: SessionEntry[] = [];
-  let pathById: EMap = new Map();
-  if (leaf !== null && byId.has(leaf)) {
-    let entry: SessionEntry | undefined = byId.get(leaf);
-    while (entry) {
-      if (seen.has(entry.id)) {
+
+  const leafId = resolveValidAncestor(lastEntryId ?? entries.at(-1)?.id ?? null);
+  let activePath: SessionEntry[] = [];
+  let activePathById: SessionEntryMap = new Map();
+  if (leafId !== null && entriesById.has(leafId)) {
+    let currentEntry: SessionEntry | undefined = entriesById.get(leafId);
+    while (currentEntry) {
+      if (visitedIds.has(currentEntry.id)) {
         cyclic = true;
         break;
       }
-      seen.add(entry.id);
-      raw.push(entry);
-      const pid = bridge(
-        isStr(entry.parentId) && entry.parentId.length > 0 ? entry.parentId : null,
-      );
-      if (pid !== null && !byId.has(pid)) missing = true;
-      entry = pid ? byId.get(pid) : undefined;
+      visitedIds.add(currentEntry.id);
+      reversedBranch.push(currentEntry);
+      const parentId = resolveValidAncestor(nonEmptyString(currentEntry.parentId));
+      if (parentId !== null && !entriesById.has(parentId)) missingParent = true;
+      currentEntry = parentId ? entriesById.get(parentId) : undefined;
     }
-    raw.reverse();
-    path = raw.map((e, i) => ({
-      ...e,
-      parentId: i === 0 ? null : raw[i - 1].id,
+    reversedBranch.reverse();
+    activePath = reversedBranch.map((entry, index) => ({
+      ...entry,
+      parentId: index === 0 ? null : reversedBranch[index - 1].id,
     })) as SessionEntry[];
-    pathById = new Map(path.map((e) => [e.id, e] as const));
-  } else missing = leaf !== null || cyclic;
-  const active = { path, pathById, cyclic, missingParent: missing };
-  return { ok: true as const, loaded, active, walk: walkActivePath(path) };
+    activePathById = new Map(activePath.map((entry) => [entry.id, entry] as const));
+  } else {
+    missingParent = leafId !== null || cyclic;
+  }
+
+  const active = { path: activePath, pathById: activePathById, cyclic, missingParent };
+  return { ok: true as const, loaded, active, walk: walkActivePath(activePath) };
 }
-function unavailable(o: PiContextReadOptions, reason: string, part: boolean): PiContextResult {
+
+function unavailablePiContextResult(
+  options: PiContextReadOptions,
+  statusReason: string,
+  partial: boolean,
+): PiContextResult {
+  const model = nonEmptyString(options.model);
   return {
     status: "unavailable",
-    statusReason: reason,
-    sessionKey: o.sessionId ?? null,
-    logicalSessionKey: o.sessionId ?? null,
-    partial: part,
-    model: str(o.model),
+    statusReason,
+    sessionKey: options.sessionId ?? null,
+    logicalSessionKey: options.sessionId ?? null,
+    partial,
+    model,
     channel: null,
-    contextWindow: inferContextWindow(str(o.model), o.contextWindow),
+    contextWindow: inferContextWindow(model, options.contextWindow),
     summary: emptySummary(),
     timing: emptyTiming(),
     timeline: emptyTimeline(),
     browser: null,
   };
 }
-export function readPiContext(o: PiContextReadOptions): PiContextResult {
-  if (!o.sessionFile) return unavailable(o, "No active session transcript yet.", false);
-  const lw = loadWalk({ ...o, sessionFile: o.sessionFile });
-  if (!lw.ok) {
-    if (lw.loaded.reason === "acp-mirror") o.onAcpMirrorDetected?.(lw.loaded.hid ?? null);
-    if (lw.loaded.reason === "oversized-line") o.onUnverifiedSource?.();
-    const reasons: Record<string, string> = {
-      mismatch: "Session transcript header does not match active session.",
-      oversized: "Session transcript exceeds inspection size budget.",
-      "oversized-line": "Session transcript contains an oversized line and cannot be verified.",
-      "acp-mirror": "Session transcript belongs to an ACP session.",
-    };
-    const reason = reasons[lw.loaded.reason] ?? "Session transcript file is missing or unreadable.";
-    return unavailable(o, reason, lw.loaded.part);
+
+const FAILURE_STATUS_REASONS: Partial<Record<PiTranscriptFailureReason, string>> = {
+  mismatch: "Session transcript header does not match active session.",
+  oversized: "Session transcript exceeds inspection size budget.",
+  "oversized-line": "Session transcript contains an oversized line and cannot be verified.",
+  "acp-mirror": "Session transcript belongs to an ACP session.",
+};
+
+export function readPiContext(options: PiContextReadOptions): PiContextResult {
+  if (!options.sessionFile) {
+    return unavailablePiContextResult(options, "No active session transcript yet.", false);
   }
-  const { loaded, active, walk } = lw;
-  const { steps, aux } = walk,
-    total = walk.steps.length,
-    eid = o.sessionId ?? loaded.hid,
-    part = loaded.part || active.cyclic || active.missingParent;
-  const tr = applyLifecycleTiming(
-    o.baseDir,
-    o.workspaceId,
-    eid,
-    loaded.es,
+  const evaluated = loadAndWalkPiTranscript({ ...options, sessionFile: options.sessionFile });
+  if (!evaluated.ok) {
+    const reason =
+      FAILURE_STATUS_REASONS[evaluated.loaded.reason] ??
+      "Session transcript file is missing or unreadable.";
+    return unavailablePiContextResult(options, reason, evaluated.loaded.partial);
+  }
+
+  const { loaded, active, walk } = evaluated;
+  const { steps, stepAux } = walk;
+  const totalSteps = steps.length;
+  const effectiveSessionId = options.sessionId ?? loaded.headerId;
+  const partial = loaded.partial || active.cyclic || active.missingParent;
+  const { timing, resolveToolDuration } = applyLifecycleTiming(
+    options.baseDir,
+    options.workspaceId,
+    effectiveSessionId,
+    loaded.entries,
     active.path,
     steps,
-    aux,
+    stepAux,
   );
-  const { timing, resolveToolDuration: resolve } = tr;
-  const limit = Number.isFinite(o.limit) && o.limit > 0 ? Math.floor(o.limit) : 60;
-  const timeline = o.browserOnly
-    ? { ...emptyTimeline(), totalSteps: total }
-    : sliceTimelineSteps(steps, o.beforeStep, limit);
+  const limit =
+    Number.isFinite(options.limit) && options.limit > 0 ? Math.floor(options.limit) : 60;
+  const timeline = options.browserOnly
+    ? { ...emptyTimeline(), totalSteps }
+    : sliceTimelineSteps(steps, options.beforeStep, limit);
+
   let browser: SC.SessionContextBrowser | null = null;
-  if (o.browserOnly || o.beforeStep === undefined || o.step !== undefined) {
-    const target = o.step ?? total;
-    if (Number.isInteger(target) && target >= 1 && target <= total) {
-      const built = buildItems(active, walk, target, resolve);
+  if (options.browserOnly || options.beforeStep === undefined || options.step !== undefined) {
+    const targetStep = options.step ?? totalSteps;
+    if (Number.isInteger(targetStep) && targetStep >= 1 && targetStep <= totalSteps) {
+      const built = buildContextItems(active, walk, targetStep, resolveToolDuration);
       if (built) {
-        const groups = new Map<CCat, SC.SessionContextCategoryGroup>();
-        for (const id of CATEGORY_ORDER)
-          groups.set(id, {
-            id,
-            name: PI_CATEGORY_NAMES[id],
+        const categoryGroups = new Map<SC.ContextCategoryId, SC.SessionContextCategoryGroup>();
+        for (const categoryId of CATEGORY_ORDER) {
+          categoryGroups.set(categoryId, {
+            id: categoryId,
+            name: PI_CATEGORY_NAMES[categoryId],
             estimatedTokens: 0,
             recorded: false,
             items: [],
           });
-        const grp = (id: CCat) => groups.get(id) as SC.SessionContextCategoryGroup;
-        if (built.hasSys) grp("system").recorded = true;
-        if (built.hasSys) grp("schema").recorded = true;
+        }
+        const groupFor = (id: SC.ContextCategoryId) =>
+          categoryGroups.get(id) as SC.SessionContextCategoryGroup;
+        if (built.hasSystemMessage) {
+          groupFor("system").recorded = true;
+          groupFor("schema").recorded = true;
+        }
         for (const item of built.items) {
-          const { content: _c, truncated: _t, ...rest } = item;
-          grp(item.category).items.push(rest);
+          const { content: _content, truncated: _truncated, ...browserItem } = item;
+          groupFor(item.category).items.push(browserItem);
         }
-        const ordered = CATEGORY_ORDER.map((id) => grp(id));
-        for (const g of ordered) {
-          g.estimatedTokens = g.items.reduce((s, x) => s + x.estimatedTokens, 0);
-          if (g.id !== "system" && g.id !== "schema") g.recorded = g.items.length > 0;
+        const orderedCategories = CATEGORY_ORDER.map(groupFor);
+        for (const group of orderedCategories) {
+          group.estimatedTokens = group.items.reduce((sum, item) => sum + item.estimatedTokens, 0);
+          if (group.id !== "system" && group.id !== "schema") {
+            group.recorded = group.items.length > 0;
+          }
         }
-        const estTotal = ordered.reduce((s, g) => s + g.estimatedTokens, 0),
-          measured = steps[target - 1]?.promptTokens ?? null;
+        const estimatedTotalTokens = orderedCategories.reduce(
+          (sum, group) => sum + group.estimatedTokens,
+          0,
+        );
+        const measuredPromptTokens = steps[targetStep - 1]?.promptTokens ?? null;
         browser = {
-          step: target,
-          isLive: target === total,
-          measuredPromptTokens: measured,
-          estimatedTotalTokens: estTotal,
-          unestimatedTokens: measured !== null ? Math.max(0, measured - estTotal) : 0,
-          categories: ordered,
+          step: targetStep,
+          isLive: targetStep === totalSteps,
+          measuredPromptTokens,
+          estimatedTotalTokens,
+          unestimatedTokens:
+            measuredPromptTokens !== null
+              ? Math.max(0, measuredPromptTokens - estimatedTotalTokens)
+              : 0,
+          categories: orderedCategories,
         };
       }
-    } else if (o.step !== undefined) throw new RangeError("Step out of range");
+    } else if (options.step !== undefined) {
+      throw new RangeError("Step out of range");
+    }
   }
-  const model = str(o.model) ?? steps.at(-1)?.model ?? null;
+
+  const model = nonEmptyString(options.model) ?? steps.at(-1)?.model ?? null;
   return {
     status: "ok",
-    sessionKey: eid,
-    logicalSessionKey: eid,
-    partial: part,
+    sessionKey: effectiveSessionId,
+    logicalSessionKey: effectiveSessionId,
+    partial,
     model,
     channel: walk.lastProvider,
-    contextWindow: inferContextWindow(model, o.contextWindow),
+    contextWindow: inferContextWindow(model, options.contextWindow),
     summary: walk.summary,
     timing,
     timeline,
     browser,
   };
 }
-export function readPiContextItem(o: {
+
+export function readPiContextItem(options: {
   baseDir: string;
   sessionFile: string | null;
   sessionId: string | null;
@@ -1138,35 +1800,39 @@ export function readPiContextItem(o: {
   step?: number;
   maxSessionBytes?: number;
   byteBudget?: ByteBudget;
-  onAcpMirrorDetected?: (headerId: string | null) => void;
-  onUnverifiedSource?: () => void;
+  preloaded?: PiTranscriptLoadResult;
 }): SC.SessionContextItemBody | null {
-  if (!o.sessionFile || !o.itemId) return null;
-  const lw = loadWalk({ ...o, sessionFile: o.sessionFile });
-  if (!lw.ok) {
-    if (lw.loaded.reason === "acp-mirror") o.onAcpMirrorDetected?.(lw.loaded.hid ?? null);
-    return null;
-  }
-  const { loaded, active, walk } = lw,
-    total = walk.steps.length;
-  if (o.step !== undefined && (!Number.isInteger(o.step) || o.step < 1 || o.step > total))
+  if (!options.sessionFile || !options.itemId) return null;
+  const evaluated = loadAndWalkPiTranscript({ ...options, sessionFile: options.sessionFile });
+  if (!evaluated.ok) return null;
+
+  const { loaded, active, walk } = evaluated;
+  const totalSteps = walk.steps.length;
+  if (
+    options.step !== undefined &&
+    (!Number.isInteger(options.step) || options.step < 1 || options.step > totalSteps)
+  ) {
     throw new RangeError("Step out of range");
-  const target = o.step ?? total;
-  if (!Number.isInteger(target) || target < 1 || target > total) return null;
-  const d = buildItems(active, walk, target)?.items.find((x) => x.id === o.itemId);
-  if (!d) return null;
+  }
+  const targetStep = options.step ?? totalSteps;
+  if (!Number.isInteger(targetStep) || targetStep < 1 || targetStep > totalSteps) return null;
+
+  const matchedItem = buildContextItems(active, walk, targetStep)?.items.find(
+    (item) => item.id === options.itemId,
+  );
+  if (!matchedItem) return null;
   return {
-    itemId: d.id,
-    title: d.label,
-    step: d.step,
-    category: d.category,
-    estimatedTokens: d.estimatedTokens,
-    lineCount: d.lineCount,
-    truncated: d.truncated,
+    itemId: matchedItem.id,
+    title: matchedItem.label,
+    step: matchedItem.step,
+    category: matchedItem.category,
+    estimatedTokens: matchedItem.estimatedTokens,
+    lineCount: matchedItem.lineCount,
+    truncated: matchedItem.truncated,
     source: "pi-session",
-    sessionKey: o.sessionId ?? loaded.hid,
-    previewKind: d.previewKind,
-    ...(d.language ? { language: d.language } : {}),
-    content: d.content,
+    sessionKey: options.sessionId ?? loaded.headerId,
+    previewKind: matchedItem.previewKind,
+    ...(matchedItem.language ? { language: matchedItem.language } : {}),
+    content: matchedItem.content,
   };
 }

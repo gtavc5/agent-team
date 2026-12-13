@@ -16,6 +16,7 @@ import {
 import { themedViewport } from "../helpers/browser";
 import { deferred } from "../helpers/deferred";
 import { workspace } from "../helpers/fixtures";
+import { clearUsageOverviewCache } from "../../src/usage/UsageDashboard";
 import { overview, overviewResponse, recordsUntil, usageUrl } from "../usageFixtures";
 import "../../src/styles.css";
 
@@ -47,7 +48,10 @@ async function tabTo(element: HTMLElement) {
   expect(element.matches(":focus-visible")).toBe(true);
 }
 
-afterEach(cleanupSocketApp);
+afterEach(() => {
+  clearUsageOverviewCache();
+  cleanupSocketApp();
+});
 
 it.each(viewports)(
   "Usage opens as a BoardPage sheet with switching, spotlight, failure retention and session jump at $width",

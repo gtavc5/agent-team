@@ -119,10 +119,8 @@
     animation: var(--motion-animation, pulse) 1.5s infinite;
   }
   &.agent-status-waiting {
-    animation: var(--motion-animation, pulse) 1.5s infinite;
-  }
-  &:is(.agent-status-waiting, .agent-status-sleeping) {
     background: var(--purple);
+    animation: var(--motion-animation, pulse) 1.5s infinite;
   }
 }
 .workspace-info-bar {

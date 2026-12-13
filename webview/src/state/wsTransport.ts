@@ -28,8 +28,6 @@ export function wsTelemetryAction(data: {
       return "chat.cancel_queued";
     case "steer_queued":
       return "chat.steer_queued";
-    case "cancel_wakeup":
-      return "chat.cancel_wakeup";
     case "load_message_details":
       return "trace.load_details";
     case "archive_workspace":

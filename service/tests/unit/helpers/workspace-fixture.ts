@@ -20,14 +20,13 @@ export function createWorkspace(
   callbacks: Partial<WorkspaceCallbacks> = {},
   model = "gpt-5.6-terra",
   options: Parameters<Workspace["addAgent"]>[4] = { backend: "codex" },
-  account?: string,
 ) {
   const registry = workspaceRegistry(host);
   const ws = new Workspace("ws-1", "test", "project", host.id, "/tmp", registry, {
     ...workspaceCallbacks,
     ...callbacks,
   });
-  const agent = ws.addAgent("A", model, "a", "#888", options, account);
+  const agent = ws.addAgent("A", model, "a", "#888", options);
   const emit = (event: Partial<StreamEvent>) =>
     ws.agents.get(agent.id)!.session.emit("event", event);
   return { ws, agent, registry, emit };

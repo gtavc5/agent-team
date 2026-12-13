@@ -5,12 +5,7 @@ import type { StreamEvent } from "../../src/session/types";
 import { LocalHost, HostRegistry } from "../../src/session/host";
 import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
 import { type AgentRuntimeInfo } from "../../src/workspace/types";
-import {
-  summarizeMessage,
-  summarizeMessages,
-  toWireEvent,
-  toWireMessage,
-} from "../../src/workspace/summary";
+import { summarizeMessages, toWireEvent, wireMessage } from "../../src/workspace/summary";
 import { streamEventFrame } from "../../src/server/transcript-wire";
 import { readTracePage } from "../../../shared/subagent-trace";
 import { splitEvents } from "../../../webview/src/chat/events";
@@ -44,7 +39,7 @@ async function captureBroadcast(backend: Backend, rec: Recording, fixture: Fixtu
       frames.push({ type: "agent_updated", t: at(), agent: clone(agent) });
     },
     onNewMessage: (_ws, message) =>
-      frames.push({ type: "new_message", t: at(), message: clone(toWireMessage(message)) }),
+      frames.push({ type: "new_message", t: at(), message: clone(wireMessage(message)) }),
     onStreamEvent: (...args) => {
       const frame = streamEventFrame(...args);
       frames.push({ ...clone(frame), t: at() });
@@ -56,7 +51,7 @@ async function captureBroadcast(backend: Backend, rec: Recording, fixture: Fixtu
       }
       if (frame.event.kind === "thinking_delta") {
         const live = clientFold(frames, "each").msgs.find((m) => m.id === frame.messageId);
-        const snapshot = summarizeMessage(args[1]);
+        const snapshot = summarizeMessages([args[1]])[0];
         expect(snapshot.liveThinking).toBe(live?.liveThinking);
         expect(snapshot.liveThinkingSince).toBe(live?.liveThinkingSince);
       }
@@ -205,7 +200,7 @@ describe("broadcast parity", () => {
       onMessageDone: () => {},
       onStreamEvent(_id, message, event) {
         if (event.kind !== "thinking_delta") return;
-        const row = summarizeMessage(message);
+        const row = summarizeMessages([message])[0];
         clocks.push([Date.now(), row.liveThinkingSince, row.waitingSince, row.liveThinking]);
         if (event.durationMs == null) {
           expectedLive += event.content;

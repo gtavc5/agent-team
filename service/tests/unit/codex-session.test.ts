@@ -14,7 +14,7 @@ import type { RpcMessage, Transport, UserInput } from "../../src/session/codex-r
 import type { StreamEvent, UiDialogRequest } from "../../src/session/types";
 import { HostRegistry, LocalHost } from "../../src/session/host";
 import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
-import { toWireMessage } from "../../src/workspace/summary";
+import { wireMessage } from "../../src/workspace/summary";
 import { standaloneToolset } from "../../src/project/tools";
 import { type PanelToolset } from "../../src/session/panel-tools";
 import { scheduleMessageTool } from "../../src/project/schedule-tool";
@@ -1684,9 +1684,9 @@ describe("codex steering through the workspace", () => {
         rollback: noop,
         committed: noop,
       });
-    const live: ReturnType<typeof toWireMessage>[] = [];
+    const live: ReturnType<typeof wireMessage>[] = [];
     const { ws, agent } = makeWorkspace({
-      onNewMessage: (_ws, msg) => live.push(toWireMessage(msg)),
+      onNewMessage: (_ws, msg) => live.push(wireMessage(msg)),
       prepareManualInput,
     });
     await sendWorkspaceTurn(ws, "First");
@@ -1712,7 +1712,12 @@ describe("codex steering through the workspace", () => {
       outageId: "outage-batch",
       supersedes: ["prior-attempt"],
     });
-    expect(ws.getInfo().messages.slice(-2).map(toWireMessage)).toEqual(rows);
+    expect(
+      ws
+        .getInfo()
+        .messages.slice(-2)
+        .map((m) => wireMessage(m)),
+    ).toEqual(rows);
 
     server.completeTurn();
     await vi.waitFor(() => expect(server.turns()).toBe(2));
@@ -1773,7 +1778,7 @@ describe("codex steering through the workspace", () => {
       const queued = ws
         .getMessages()
         .filter((m) => m.status === "queued")
-        .map(toWireMessage);
+        .map((m) => wireMessage(m));
       expect(queued).toMatchObject([
         { content: "second", canPromote: true },
         { content: "third", canPromote: true },

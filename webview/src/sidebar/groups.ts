@@ -23,7 +23,7 @@ export interface WorkspaceGroup {
 
 function groupStatus(workspaces: Workspace[], asideBusyIds?: ReadonlySet<string>): GroupStatus {
   const states = workspaces.map((w) => workspaceStatus(w, asideBusyIds));
-  for (const s of ["working", "waiting", "sleeping", "aside"] as const) {
+  for (const s of ["working", "waiting", "aside"] as const) {
     if (states.includes(s)) return s;
   }
   return "idle";

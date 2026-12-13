@@ -69,7 +69,7 @@ export type {
   ToolInput,
 } from "../../../shared/stream-events";
 
-export type RunState = "idle" | "working" | "waiting" | "sleeping";
+export type RunState = "idle" | "working" | "waiting";
 
 export interface GitInfo {
   branch: string | null;
@@ -324,14 +324,14 @@ export interface AgentInfo {
   effectiveEffort?: string;
   // The levels /effort takes for its model.
   effortLevels?: string[];
+  // Fast mode on (/fast) and the Codex goal being pursued (/goal).
   fast?: boolean;
+  goal?: string | null;
   // Background work the agent is waiting on (background Bash, subagents,
   // Monitor); the CLI reports back on its own when it finishes.
   backgroundTasks?: BackgroundTask[];
   // Context occupancy at its latest backend boundary, when known.
   context?: ContextUsage | null;
-  // The scheduled wake-up it sleeps until.
-  wake?: { at: number; reason: string } | null;
   backend?: "pi" | "codex";
   handoff?: AgentHandoffSeed;
 }
@@ -348,7 +348,7 @@ export interface BackgroundTask {
 export interface HostInfo {
   id: string;
   label: string;
-  type: "local" | "remote";
+  type: "local";
   connected: boolean;
 }
 

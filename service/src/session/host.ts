@@ -16,14 +16,14 @@ import type { UsageRecorder } from "./usage-observation";
 export interface HostInfo {
   id: string;
   label: string;
-  type: "local" | "remote";
+  type: "local";
   connected: boolean;
 }
 
 export interface Host {
   readonly id: string;
   readonly label: string;
-  readonly type: "local" | "remote";
+  readonly type: "local";
   readonly connected: boolean;
   getInfo(): HostInfo;
   createSession(agentId: string, config: SessionConfig): HostSessionHandle;

@@ -3,7 +3,7 @@ import type { BoundarySteer, HostSessionHandle } from "../../src/session/handle"
 import { makeUserMessage } from "../../src/workspace/dispatcher";
 import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
 import type { WorkspaceState } from "../../src/workspace/types";
-import { summarizeMessages, toWireMessage, wireMessage } from "../../src/workspace/summary";
+import { summarizeMessages, wireMessage } from "../../src/workspace/summary";
 import { FakeHost, FakeSession } from "./fakes";
 import { createWorkspace } from "./helpers/workspace-fixture";
 
@@ -86,7 +86,7 @@ describe("WorkspaceDispatcher boundary steers", () => {
     const steer = promote();
     expect(ws.cancelQueued(row.id)).toBe(false);
     steer.finish("rejected");
-    expect(toWireMessage(row)).toMatchObject({ status: "queued", canPromote: true });
+    expect(wireMessage(row)).toMatchObject({ status: "queued", canPromote: true });
     expect(ws.cancelQueued(first.id)).toBe(true);
     endBoundaryTurn(ws, agent.id, session);
     steer.finish("rejected");
@@ -212,7 +212,7 @@ describe("WorkspaceDispatcher boundary steers", () => {
       "queued",
     );
     const leadMsg = ws.messages.find((m) => m.content === "lead follow-up")!;
-    expect(toWireMessage(leadMsg)).toMatchObject({ status: "queued", canPromote: true });
+    expect(wireMessage(leadMsg)).toMatchObject({ status: "queued", canPromote: true });
     expect(summarizeMessages([leadMsg])[0]).toMatchObject({ status: "queued", canPromote: true });
     expect(wireMessage(leadMsg, { unreported: true }).canPromote).toBeUndefined();
     expect(session.nextBoundarySteer?.()).toBeUndefined();
@@ -222,7 +222,7 @@ describe("WorkspaceDispatcher boundary steers", () => {
     expect(ws.promoteQueuedToCurrentTurn(leadMsg.id, "turn-1")).toBe(false);
     ws.projectLink = { projectId: "p1", role: "worker" };
     expect(ws.promoteQueuedToCurrentTurn(leadMsg.id, "turn-1")).toBe(true);
-    expect(toWireMessage(leadMsg).canPromote).toBeUndefined();
+    expect(wireMessage(leadMsg).canPromote).toBeUndefined();
     ws.projectLink = { projectId: "p1", role: "worker", unreported: true };
     expect(session.nextBoundarySteer?.()).toBeUndefined();
 
@@ -256,7 +256,7 @@ describe("WorkspaceDispatcher boundary steers", () => {
       }),
     );
     for (const msg of ws.messages.filter((m) => m.from && m.status === "queued")) {
-      expect(toWireMessage(msg).canPromote).toBeUndefined();
+      expect(wireMessage(msg).canPromote).toBeUndefined();
       expect(ws.promoteQueuedToCurrentTurn(msg.id, "turn-1")).toBe(false);
     }
     expect(session.nextBoundarySteer?.()).toBeUndefined();

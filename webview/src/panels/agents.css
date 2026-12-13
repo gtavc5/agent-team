@@ -73,10 +73,8 @@
     animation: var(--motion-animation, pulse) 1.5s infinite;
   }
   &.ss-waiting {
-    animation: var(--motion-animation, pulse) 1.5s infinite;
-  }
-  &:is(.ss-waiting, .ss-sleeping) {
     background: var(--purple);
+    animation: var(--motion-animation, pulse) 1.5s infinite;
   }
 }
 .ap-session-name {
@@ -211,8 +209,8 @@
 .ap-agent.as-working .ap-agent-state {
   color: var(--accent-text);
 }
-.ap-brief-meta:is(.as-waiting, .as-sleeping),
-.ap-agent:is(.as-waiting, .as-sleeping) .ap-agent-state {
+.ap-brief-meta.as-waiting,
+.ap-agent.as-waiting .ap-agent-state {
   color: var(--purple);
 }
 .ap-brief-tasks {
@@ -292,7 +290,8 @@
   }
 }
 .ap-meta,
-.ap-agent-state {
+.ap-agent-state,
+.ap-goal {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -431,10 +430,6 @@
   &.t-local_agent {
     color: var(--success);
     background: var(--success-soft);
-  }
-  &.t-wake {
-    color: var(--purple);
-    background: var(--purple-soft);
   }
 }
 .tp-desc {

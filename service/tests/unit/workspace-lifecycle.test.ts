@@ -1,6 +1,6 @@
 import { describe, it, expect, onTestFinished, vi } from "vitest";
 import { LIVE_THINKING_MAX_CHARS } from "../../../shared/stream-events";
-import { summarizeMessage } from "../../src/workspace/summary";
+import { summarizeMessages } from "../../src/workspace/summary";
 import { FakeHost, FakeSession } from "./fakes";
 import {
   createWorkspace,
@@ -10,18 +10,9 @@ import {
 import { historyMessage, userMessage } from "./helpers/history";
 import { Workspace, WorkspaceCallbacks } from "../../src/workspace/workspace";
 import type { SessionConfig, StreamEvent } from "../../src/session/types";
+import type { Message } from "../../src/workspace/types";
 
-function signalWake(session: FakeSession) {
-  let pending = true;
-  Object.defineProperty(session, "wakeDue", { get: () => pending && !session.isRunning });
-  Object.assign(session, {
-    takeWake() {
-      pending = false;
-      return { prompt: "Check the runs.", reason: "runs" };
-    },
-  });
-  session.emit("wakeDue");
-}
+const summarizeMessage = (m: Message) => summarizeMessages([m])[0];
 
 class LifecycleHost extends FakeHost {
   sessions = new Map<string, FakeSession>();
@@ -315,53 +306,4 @@ it("a reply cut off by a restart is marked interrupted, and orphaned queue entri
   expect(reply.status).toBe("done");
   expect(reply.content).toBe("half\n\n*\\[interrupted\\]*");
   expect(ws.messages.map((m) => m.id)).toEqual(["u", "r", "q1"]);
-});
-
-describe("Workspace wake-ups", () => {
-  it("sends a due wake-up after queued prompts", async () => {
-    const { ws, session } = makeWorkspace();
-    await ws.sendMessage("first");
-    await ws.sendMessage("queued");
-    signalWake(session);
-    await tick();
-    expect(session.sent).toEqual(["first"]);
-    const order = ["first", "queued", "Check the runs."];
-    for (const count of [2, 3]) {
-      session.isRunning = false;
-      session.emit("event", { kind: "result", content: "" });
-      await tick();
-      expect(session.sent).toEqual(order.slice(0, count));
-    }
-    const reply = ws.messages.at(-1)!;
-    expect(reply.kind).toBe("agent");
-    expect(reply.events?.[0]).toMatchObject({ kind: "notice", level: "wakeup" });
-    expect(ws.messages.filter((m) => m.kind === "user").map((m) => m.content)).toEqual([
-      "first",
-      "queued",
-    ]);
-  });
-
-  it.each(["paused", "retry"])("does not let a wake-up overtake %s", async (guard) => {
-    const { ws, agent, session, emit } = makeWorkspace();
-    const prior = guard === "retry" ? ["first"] : [];
-    if (guard === "retry") {
-      await ws.sendMessage("first");
-      session.isRunning = false;
-      emit({ kind: "error", content: "Usage limit reached (session)." });
-      await tick();
-    }
-    ws.pauseAgent(agent.id, Date.now() + (guard === "retry" ? -1 : 60_000), guard === "retry");
-    signalWake(session);
-    await tick();
-    expect(session.sent).toEqual(prior);
-    if (guard === "retry") {
-      expect(ws.retryLast(agent.id)).toBe(true);
-      prior.push("first");
-      expect(session.sent).toEqual(prior);
-      session.isRunning = false;
-      emit({ kind: "result", content: "" });
-    } else ws.endPause(agent.id);
-    await tick();
-    expect(session.sent).toEqual([...prior, "Check the runs."]);
-  });
 });

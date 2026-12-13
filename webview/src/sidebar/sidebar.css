@@ -829,9 +829,6 @@
     background: var(--purple);
     opacity: 1;
     animation: var(--motion-animation, pulse) 1.5s infinite;
-    &.sleeping {
-      animation: none;
-    }
   }
   &.aside {
     background: color-mix(in srgb, var(--accent) 32%, transparent);
@@ -852,9 +849,6 @@
     }
     &.waiting {
       animation: none;
-    }
-    &.sleeping {
-      border-radius: 2px;
     }
     &.aside {
       background: color-mix(in srgb, var(--on-solid) 38%, transparent);

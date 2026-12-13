@@ -20,7 +20,6 @@ export function agentsActions(
     onSetModel: action(),
     onSetEffort: action(),
     onStopTask: action(),
-    onCancelWake: action(),
     onStopAll: action(),
     ...fields,
   };

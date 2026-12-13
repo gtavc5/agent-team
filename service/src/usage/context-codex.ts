@@ -16,12 +16,15 @@ import { readOnlyUsageSnapshot } from "./ledger";
 
 type Step = SC.SessionContextStep;
 type Category = SC.ContextCategoryId;
-type Rec = Record<string, unknown>;
-const record = (v: unknown): v is Rec => !!v && typeof v === "object" && !Array.isArray(v);
-const str = (v: unknown) => (typeof v === "string" ? v : "");
+type Rec = shared.JsonRecord;
+const {
+  isRecord: record,
+  parseTimestampMs,
+  stringOrEmpty: str,
+  summarizeOneLine: oneLine,
+} = shared;
 const digest = (s: string) => createHash("sha256").update(s).digest("hex");
 const categories = Object.keys(shared.PI_CATEGORY_NAMES) as Category[];
-const oneLine = shared.summarizeOneLine;
 
 function usage(raw: unknown) {
   if (!record(raw)) return;
@@ -370,8 +373,7 @@ function readRollout(session: SessionState, budget: shared.ByteBudget, itemId?: 
           return false;
         }
         const p = row.payload;
-        const time = Date.parse(str(row.timestamp));
-        const timestamp = Number.isFinite(time) ? time : null;
+        const timestamp = parseTimestampMs(row.timestamp);
         if (!key) {
           if (row.type !== "session_meta" || p.id !== thread) return false;
           key = digest(file + "\n" + line);

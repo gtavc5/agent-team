@@ -48,6 +48,12 @@ The eager CSS entry point, `webview/src/styles.css`, imports shared controls and
 subsystem styles in cascade order. The Board and Usage keep view-specific CSS
 in their lazy chunks and share eager rules with their loading surfaces.
 
+Webview imports, including type-only dependencies, point down the following layers (lowest first), with root entries (`App.tsx`, `main.tsx`) at the `shell` layer.
+
+`domain / ui → dev → state → viewport / workspace → chat / composer / usage → panels → project → sidebar → shell`
+
+The static contract checks in `npm run check` enforce both the service and webview layers and detect import cycles within each subsystem.
+
 | Cross-package or tooling source | Owns                                                                                                                                                                                                                                                                                                        |
 | ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `shared/`                       | Flat TypeScript contracts and host-message stream folding, shared across service and webview. No server startup or DOM.                                                                                                                                                                                     |

@@ -119,7 +119,6 @@ export interface AsideAdvisorSpec {
   avatar: string;
   color: string;
   effort?: string;
-  account?: string;
   carryForward?: boolean;
   contextMode?: AsideContextMode;
 }

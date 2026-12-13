@@ -37,7 +37,7 @@ export const TELEMETRY_ACTIONS = [
   "chat.diagram_preview",
   "chat.cancel_queued",
   "chat.steer_queued",
-  "chat.cancel_wakeup",
+  "chat.cancel_wakeup", // Legacy event; current clients do not emit it.
   "trace.step_toggle",
   "trace.subagent_toggle",
   "trace.subagent_page",

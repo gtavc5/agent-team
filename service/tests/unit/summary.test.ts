@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { summarizeEvent, summarizeMessage } from "../../src/workspace/summary";
+import { summarizeEvent, summarizeMessages } from "../../src/workspace/summary";
 import { StreamEvent } from "../../src/session/types";
 import { Message } from "../../src/workspace/types";
 import { userMessage } from "./helpers/history";
@@ -208,12 +208,12 @@ describe("summarizeEvent", () => {
   });
 });
 
-describe("summarizeMessage", () => {
+describe("summarizeMessages", () => {
   it("marks summarised messages and leaves event-less ones untouched", () => {
     const plain = userMessage("m", "hi", 0);
-    expect(summarizeMessage(plain)).toBe(plain);
+    expect(summarizeMessages([plain])[0]).toBe(plain);
     const rich: Message = { ...plain, kind: "agent", events: [ev("thinking", { content: "x" })] };
-    const out = summarizeMessage(rich);
+    const out = summarizeMessages([rich])[0];
     expect(out.detail).toBe("summary");
     expect(out.events![0].content).toBe("");
     expect(rich.events![0].content).toBe("x");

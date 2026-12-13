@@ -1770,7 +1770,7 @@ describe("Security boundaries, ByteBudget, read-only SQLite & worker isolation",
       expectTiming(p);
     }
   });
-  it("ByteBudget: aggregate Pi budget fails closed (shared classification+read)", () => {
+  it("ByteBudget: single-pass Pi transcript (>50% of budget) succeeds without double-charging while oversized and ACP-contaminated files fail closed", () => {
     const p = piSession([
       hdr("x"),
       uRow("u1", null, "first line ".repeat(12)),
@@ -1786,17 +1786,90 @@ describe("Security boundaries, ByteBudget, read-only SQLite & worker isolation",
     expect(p.read({ maxSessionBytes: 500 }).statusReason).toContain("size budget");
     seedWs(p.base, "ws-budget", sess(SID, p.file), "anthropic/claude-sonnet-4-6");
     const fileBytes = statSync(p.file).size;
-    const limit = fileBytes + Math.floor(fileBytes / 2);
-    const budget = createByteBudget(limit);
-    const res = readSessionContext(
+    // File is ~80% of the job budget (> half); a double scan would exceed this budget.
+    const singlePassLimit = fileBytes + Math.floor(fileBytes / 4);
+    expect(fileBytes).toBeGreaterThan(singlePassLimit / 2);
+
+    const ctxBudget = createByteBudget(singlePassLimit);
+    const okRes = readSessionContext(
       p.base,
       { workspaceId: "ws-budget", limit: 60, browserOnly: false },
       undefined,
-      { byteBudget: budget },
+      { byteBudget: ctxBudget },
     );
-    expect(res).toMatchObject({ status: "unavailable", partial: true, browser: null });
-    expect(res.statusReason).toContain("size budget");
-    expect(budget).toMatchObject({ exceeded: true });
+    expect(okRes).toMatchObject({
+      status: "ok",
+      sourceKind: "pi",
+      partial: false,
+      summary: { totalSteps: 2 },
+    });
+    expect(ctxBudget).toMatchObject({ consumed: fileBytes, exceeded: false });
+
+    const itemBudget = createByteBudget(singlePassLimit);
+    const okItem = readSessionContextItem(
+      p.base,
+      { workspaceId: "ws-budget", itemId: "entry:a2" },
+      { byteBudget: itemBudget },
+    );
+    expect(okItem).toMatchObject({ source: "pi-session", content: "ans2" });
+    expect(itemBudget).toMatchObject({ consumed: fileBytes, exceeded: false });
+
+    const tightBudget = createByteBudget(fileBytes - 1);
+    const overRes = readSessionContext(
+      p.base,
+      { workspaceId: "ws-budget", limit: 60, browserOnly: false },
+      undefined,
+      { byteBudget: tightBudget },
+    );
+    expect(overRes).toMatchObject({
+      status: "unavailable",
+      sourceKind: "none",
+      partial: true,
+      browser: null,
+    });
+    expect(overRes.statusReason).toContain("size budget");
+    expect(tightBudget).toMatchObject({ exceeded: true });
+    expect(
+      readSessionContextItem(
+        p.base,
+        { workspaceId: "ws-budget", itemId: "entry:a2" },
+        { byteBudget: createByteBudget(fileBytes - 1) },
+      ),
+    ).toBeNull();
+
+    // ACP-contaminated transcript under the same >50% budget classifies as ACP and never leaks as Pi.
+    const acpContaminatedBase = testDirectory("ctx-acp-budget-");
+    const acpContaminatedFile = writeSession(acpContaminatedBase, [
+      hdr(acpContaminatedBase, PI_SID),
+      uRow("u1", null, "first line ".repeat(12)),
+      aRow("a1", "u1", "ans"),
+      uRow("u2", "a1", "second line ".repeat(12)),
+      aRow("a2", "u2", "acp mirror", { provider: "antigravity-acp" }),
+    ]);
+    seedWs(
+      acpContaminatedBase,
+      "ws-acp-budget",
+      sess(PI_SID, acpContaminatedFile),
+      "anthropic/claude-sonnet-4-6",
+    );
+    const acpFileBytes = statSync(acpContaminatedFile).size;
+    const acpLimit = acpFileBytes + Math.floor(acpFileBytes / 4);
+    const acpRes = readSessionContext(
+      acpContaminatedBase,
+      { workspaceId: "ws-acp-budget", limit: 60, browserOnly: false },
+      undefined,
+      { maxSessionBytes: acpLimit },
+    );
+    expect(acpRes.sourceKind).toBe("acp-usage-fallback");
+    expect(acpRes.status).toBe("unavailable");
+    expect(acpRes.partial).toBe(true);
+    expect(
+      readSessionContextItem(
+        acpContaminatedBase,
+        { workspaceId: "ws-acp-budget", itemId: "entry:a1" },
+        { maxSessionBytes: acpLimit },
+      ),
+    ).toBeNull();
   });
   it("read-only SQLite: idle immutable no sidecars; active WAL copied to external scratch unseen in root; symlinked -wal rejected", () => {
     const base = testDirectory("ctx-sqlite-idle-");

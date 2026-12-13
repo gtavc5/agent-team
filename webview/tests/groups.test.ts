@@ -55,26 +55,26 @@ it("renders the aside indicator on busy-aside rows and collapsed groups while hi
   expect(collapsedHeader.querySelector(".task-status.aside")).not.toBeNull();
 });
 
-it("hides Archive when a sleeping parent has a busy aside or when a child aside is queued-only", () => {
-  const sleepingParent = workspace("sleep-parent", {
-    name: "Sleeping parent",
+it("hides Archive when a waiting parent has a busy aside or when a child aside is queued-only", () => {
+  const waitingParent = workspace("wait-parent", {
+    name: "Waiting parent",
     cwd: "/repo/one",
-    agents: [agent("a", { state: "sleeping" })],
+    agents: [agent("a", { state: "waiting" })],
   });
   render(
     createElement(
       Sidebar,
       sidebarProps({
-        workspaces: [sleepingParent],
-        asideBusyIds: new Set([sleepingParent.id]),
+        workspaces: [waitingParent],
+        asideBusyIds: new Set([waitingParent.id]),
         now: NOW,
         onArchiveWorkspace: vi.fn(),
       }),
     ),
   );
-  const sleepingRow = screen.getByText("Sleeping parent").closest<HTMLElement>(".task-item")!;
-  expect(sleepingRow.querySelector(".task-status.sleeping")).not.toBeNull();
-  expect(within(sleepingRow).queryByRole("button", { name: "Archive session" })).toBeNull();
+  const waitingRow = screen.getByText("Waiting parent").closest<HTMLElement>(".task-item")!;
+  expect(waitingRow.querySelector(".task-status.waiting")).not.toBeNull();
+  expect(within(waitingRow).queryByRole("button", { name: "Archive session" })).toBeNull();
 
   // Queued-only (non-busy) child aside through SidebarPane must still flag the parent and hide Archive.
   const queuedParent = workspace("queued-parent", {

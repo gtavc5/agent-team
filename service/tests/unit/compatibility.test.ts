@@ -188,20 +188,85 @@ describe("server and command compatibility", () => {
     await server.close();
   });
 
-  it("disables /goal in both command discovery and Workspace", async () => {
-    expect(mergeLocalCommands([]).some((command) => command.name === "goal")).toBe(false);
+  it("supports /goal set, show, and clear on Codex and rejects non-Codex models", async () => {
+    expect(mergeLocalCommands([])).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          name: "goal",
+          source: "panel",
+          argumentHint: "[objective|show|clear]",
+        }),
+      ]),
+    );
     expect(
-      mergeLocalCommands([{ name: "goal", description: "legacy", argumentHint: "" }]).some(
-        (command) => command.name === "goal",
-      ),
-    ).toBe(false);
+      mergeLocalCommands([
+        { name: "goal", description: "ext", argumentHint: "", source: "extension" },
+      ]),
+    ).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: "goal", source: "panel" }),
+        expect.objectContaining({ name: "goal", source: "extension" }),
+      ]),
+    );
+
     const host = new FakeHost();
-    const { ws } = createWorkspace(host, {}, "gpt-6-astra");
+    const updated: Array<string | null> = [];
+    const { ws } = createWorkspace(
+      host,
+      {
+        onAgentUpdated: (_wsId, info) => updated.push(info.goal),
+      },
+      "gpt-6-astra",
+    );
+    const session = host.lastSession!;
+
+    await ws.sendMessage("/goal");
+    expect(session.sent).toEqual([]);
+    expect(ws.messages.at(-1)?.content).toContain("has no active goal");
+
+    await ws.sendMessage("/goal clear");
+    expect(session.sent).toEqual([]);
+    expect(ws.messages.at(-1)?.content).toContain("has no active goal");
+
     await ws.sendMessage("/goal finish everything");
-    expect(host.lastSession?.sent).toEqual([]);
-    expect(host.lastSession?.getState().config.goal).toBeUndefined();
-    expect(ws.messages.at(-1)?.content).toContain("/goal is disabled");
+    expect(session.getState().config.goal).toBe("finish everything");
+    expect(ws.getState().agents[0].session.config.goal).toBe("finish everything");
+    expect(ws.getInfo().agents[0].goal).toBe("finish everything");
+    expect(updated).toEqual(["finish everything"]);
+    expect(session.sent).toHaveLength(1);
+    expect(session.sent[0]).toContain("create_goal");
+    expect(session.sent[0]).toContain("Objective:\nfinish everything");
+    expect(
+      ws.messages.find((m) => m.kind === "user" && m.content === "/goal finish everything"),
+    ).toBeTruthy();
+
+    session.isRunning = false;
+    session.emit("event", { kind: "result", content: "Started goal." });
+
+    await ws.sendMessage("/goal show");
+    expect(session.sent).toHaveLength(1);
+    expect(ws.messages.at(-1)?.content).toContain("> finish everything");
+
+    await ws.sendMessage("/goal clear");
+    expect(session.getState().config.goal).toBeUndefined();
+    expect(ws.getState().agents[0].session.config.goal).toBeUndefined();
+    expect(ws.getInfo().agents[0].goal).toBeNull();
+    expect(updated).toEqual(["finish everything", null]);
+    expect(session.sent).toHaveLength(2);
+    expect(session.sent[1]).toContain("update_goal");
     await ws.dispose();
+
+    const piHost = new FakeHost();
+    const { ws: piWs } = createWorkspace(piHost, {}, "antigravity-acp/gemini-4-neon", {
+      backend: "pi",
+    });
+    await piWs.sendMessage("/goal finish everything");
+    expect(piHost.lastSession?.sent).toEqual([]);
+    expect(piHost.lastSession?.getState().config.goal).toBeUndefined();
+    expect(piWs.messages.at(-1)?.content).toContain(
+      "does not support goals; they are a Codex feature.",
+    );
+    await piWs.dispose();
   });
 
   it("disables macOS restart without restart_command and closes asynchronously", async () => {

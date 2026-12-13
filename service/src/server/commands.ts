@@ -18,14 +18,18 @@ const LOCAL_COMMANDS: CommandInfo[] = [
     description: "Toggle fast mode (quicker responses, higher usage)",
     argumentHint: "[on|off]",
   },
+  {
+    name: "goal",
+    description: "Set, show, or clear a Codex goal the agent keeps working toward",
+    argumentHint: "[objective|show|clear]",
+  },
   { name: "context", description: "Show context window usage", argumentHint: "" },
   { name: "usage", description: "Show session token usage and cost", argumentHint: "" },
 ];
 
 export function mergeLocalCommands(commands: CommandInfo[]): CommandInfo[] {
-  const active = commands.filter((c) => c.name !== "goal");
   return [
     ...LOCAL_COMMANDS.map((command): CommandInfo => ({ ...command, source: "panel" })),
-    ...active,
+    ...commands,
   ];
 }

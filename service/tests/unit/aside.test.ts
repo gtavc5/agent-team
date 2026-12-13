@@ -206,7 +206,6 @@ function makeFamily(opts: FamilyOptions = {}) {
       avatar,
       color,
       { backend: "codex", ...(effort ? { effort } : {}) } as never,
-      undefined,
       { announce: false },
     );
   const parentAgent = addAdvisor(
@@ -619,7 +618,6 @@ function makePriorAside(
     opts.avatar ?? "p",
     opts.color ?? "#222",
     { backend: "codex" },
-    undefined,
     { announce: false },
   );
   if (opts.withMessages !== false) {
@@ -1353,7 +1351,6 @@ describe("Workspace handoff and bundle quote", () => {
       opts.avatar ?? "p.jpg",
       opts.color ?? "#ccc",
       { backend: "codex" },
-      undefined,
       opts.handoff === false
         ? undefined
         : {
@@ -2490,7 +2487,6 @@ describe("Aside family lifecycle", () => {
       "p",
       "#222",
       { backend: "codex" },
-      undefined,
       { announce: false },
     );
     aside.aside!.promoted = {
@@ -2600,7 +2596,7 @@ describe("Aside family lifecycle", () => {
 });
 
 describe("Aside routing and delivery", () => {
-  it("rejects invalid spec.effort and strips client-supplied account", async () => {
+  it("rejects invalid spec.effort and ignores client-supplied identity", async () => {
     const { hosts, parent, registry } = makeFamily(family5Options);
     const { hub } = makeAsideHub(registry, hosts);
     await expect(
@@ -2613,7 +2609,6 @@ describe("Aside routing and delivery", () => {
             avatar: "b",
             color: "#999",
             effort: "bogus",
-            account: "evil-account",
           },
         ],
       }),
@@ -2629,7 +2624,6 @@ describe("Aside routing and delivery", () => {
           avatar: "s",
           color: "#888",
           effort: "low",
-          account: "evil-account",
         },
       ],
     });
@@ -2638,7 +2632,6 @@ describe("Aside routing and delivery", () => {
     expect(stripMe).toBeDefined();
     // Identity is server-resolved (parent persona), never client-claimed.
     expect(stripMe.info.name).not.toBe("StripMe");
-    expect(stripMe.info.account).toBeUndefined();
   });
 
   it("rebuilds a queued aside turn at dispatch when the prior turn fails", async () => {

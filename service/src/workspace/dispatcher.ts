@@ -253,7 +253,6 @@ export class WorkspaceDispatcher {
         this.requeueOrDropUnreported(stale);
       }
     });
-    session.on("wakeDue", () => this.dequeueNext(agentId));
   }
 
   removingAgent(entry: AgentEntry): void {
@@ -1211,7 +1210,6 @@ export class WorkspaceDispatcher {
     if (
       route?.retryAt !== undefined &&
       (this.queue.hasQueued(agentId) ||
-        entry.session.wakeDue ||
         this.cb?.schedules
           ?.list(this.workspace.id)
           .some(
@@ -1267,24 +1265,6 @@ export class WorkspaceDispatcher {
       }
       if (!this.cancelQueued(msg.id)) break;
       this.cb?.onMessageRemoved?.(this.workspace.id, msg.id);
-    }
-    // After the queue, as the CLI orders its own wake-ups.
-    const wake = entry.session.wakeDue ? entry.session.takeWake?.() : null;
-    if (wake) {
-      void this.dispatchPrompt(
-        entry,
-        wake.prompt,
-        undefined,
-        {
-          kind: "notice",
-          level: "wakeup",
-          content:
-            "Scheduled wake-up fired — sent by the panel: the CLI process that held it is gone.",
-        },
-        "auto",
-        preferredPhysical,
-      );
-      return;
     }
     try {
       this.dispatchScheduled(entry, preferredPhysical);

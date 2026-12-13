@@ -45,13 +45,11 @@ const SEALED_BLOCKED_WS_TYPES = new Set([
   "delete_workspace",
   "cancel_queued",
   "steer_queued",
-  "debug_rate_limit",
   "archive_workspace",
   "unarchive_workspace",
   "cancel_subagent",
   "abort",
   "interrupt",
-  "cancel_wakeup",
   "aside_send",
   "aside_invite",
   "aside_promote",
@@ -61,12 +59,10 @@ const ASIDE_BLOCKED_WS_TYPES = new Set([
   "send_message",
   "add_agent",
   "remove_agent",
-  "rename_workspace",
   "archive_workspace",
   "unarchive_workspace",
   "delete_workspace",
   "clear_context",
-  "create_schedule",
   "schedule_create",
   "schedule_cancel",
   "schedule_send_now",
@@ -74,7 +70,6 @@ const ASIDE_BLOCKED_WS_TYPES = new Set([
   "set_reporting",
   "mark_seen",
   "steer_queued",
-  "cancel_wakeup",
 ]);
 
 export type RemoteImage = { name: string; url: string; path: string };
@@ -512,7 +507,7 @@ export class WsMessageRouter {
         else anyWorkspace?.abortAll();
         return;
 
-      // Stop the running turn only; background tasks and wake-ups go on.
+      // Stop the running turn only; background tasks go on.
       case "interrupt": {
         const agentId = msg.agentId as string | undefined;
         if (!anyWorkspace) return;
@@ -532,14 +527,6 @@ export class WsMessageRouter {
         return void this.deps
           .track(agentId ? anyWorkspace.interruptAgent(agentId) : anyWorkspace.interruptAll())
           .catch((e: unknown) => wsHub.sendError(ws, `Stop failed: ${errorMessage(e)}`));
-      }
-
-      case "cancel_wakeup": {
-        const refused = workspace
-          ? workspace.cancelWake(msg.agentId as string)
-          : "No wake-up to cancel";
-        if (refused) wsHub.sendError(ws, refused);
-        return;
       }
 
       // A client showed the session: its messages are read on every device.
@@ -658,16 +645,6 @@ export class WsMessageRouter {
           cancelled,
           cancelled && queued && canRestoreQueuedDraft(queued) ? queued : undefined,
         );
-      }
-
-      case "debug_rate_limit": {
-        if (process.env.AGENT_TEAM_DEBUG !== "1") return;
-        const entry = workspace?.agents.get(msg.agentId as string);
-        entry?.session.simulateRateLimit?.({
-          rateLimitType: msg.rateLimitType as string | undefined,
-          resetsAt: msg.resetsAt as number | undefined,
-        });
-        return;
       }
 
       case "cancel_subagent": {

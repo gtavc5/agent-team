@@ -70,10 +70,9 @@ export interface StreamEvent extends SharedStreamEvent {
 }
 
 // What an agent is doing from the user's point of view. "waiting" = the
-// turn ended but background work (subagents, tasks) will re-invoke it;
-// "sleeping" = a scheduled wake-up is pending. Messages can be sent in every
-// state but "working" (where they queue).
-export type RunState = "idle" | "working" | "waiting" | "sleeping";
+// turn ended but background work (subagents, tasks) will re-invoke it.
+// Messages can be sent in every state but "working" (where they queue).
+export type RunState = "idle" | "working" | "waiting";
 
 export interface SubAgentInfo extends SharedSubAgentInfo {
   prompt?: string;
@@ -168,7 +167,7 @@ export interface SessionConfig {
   effort?: string;
   // Fast mode (codex: the model's fast service tier).
   fast?: boolean;
-  // Retained for backward-compatible state deserialization only; /goal is disabled.
+  // Codex goal objective in force, if set with /goal.
   goal?: string;
   permissionMode?: string;
   systemPrompt?: string;

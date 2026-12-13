@@ -87,23 +87,17 @@ function checkGuides() {
   }
 }
 
-function checkServiceLayers() {
-  const root = resolve(REPO_ROOT, "service/src");
-  const layers = [
-    ["quota", "storage"],
-    ["repo", "config", "acp-proxy", "acp-provider"],
-    ["session"],
-    ["workspace"],
-    ["project", "usage", "push"],
-    ["server"],
-    ["<entry>"],
-  ];
+function checkImportLayers(
+  root: string,
+  layers: readonly (readonly string[])[],
+  rootOwner: string,
+) {
   const sources = globSync("**/*.{ts,tsx,mts,cts,js,mjs,cjs}", { cwd: root });
   const files = new Set(sources.map((file) => resolve(root, file)));
   const done = new Set<string>();
   const active = new Set<string>();
   const owner = (file: string) =>
-    dirname(file) === root ? "<entry>" : relative(root, file).split(sep)[0];
+    dirname(file) === root ? rootOwner : relative(root, file).split(sep)[0];
   const level = (file: string) => layers.findIndex((layer) => layer.includes(owner(file)));
   function visit(file: string) {
     if (done.has(file)) return;
@@ -124,6 +118,40 @@ function checkServiceLayers() {
   files.forEach(visit);
 }
 
+function checkServiceLayers() {
+  checkImportLayers(
+    resolve(REPO_ROOT, "service/src"),
+    [
+      ["quota", "storage"],
+      ["repo", "config", "acp-proxy", "acp-provider"],
+      ["session"],
+      ["workspace"],
+      ["project", "usage", "push"],
+      ["server"],
+      ["<entry>"],
+    ],
+    "<entry>",
+  );
+}
+
+function checkWebviewLayers() {
+  checkImportLayers(
+    resolve(REPO_ROOT, "webview/src"),
+    [
+      ["domain", "ui"],
+      ["dev"],
+      ["state"],
+      ["viewport", "workspace"],
+      ["chat", "composer", "usage"],
+      ["panels"],
+      ["project"],
+      ["sidebar"],
+      ["shell"],
+    ],
+    "shell",
+  );
+}
+
 function checkFontAssets() {
   for (const face of ["regular", "bold", "italic", "bold-italic"]) {
     const folder = resolve(REPO_ROOT, "webview/src/fonts/sarasa-mono-sc", face);
@@ -141,4 +169,5 @@ function checkFontAssets() {
 
 checkGuides();
 checkServiceLayers();
+checkWebviewLayers();
 checkFontAssets();

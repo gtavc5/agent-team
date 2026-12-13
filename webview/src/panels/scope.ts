@@ -22,13 +22,13 @@ export function scopeSessions(
     );
 }
 
-export type SessionState = "working" | "waiting" | "sleeping" | "idle" | "archived";
+export type SessionState = "working" | "waiting" | "idle" | "archived";
 
 // The busiest state among a session's agents.
 export function sessionState(w: Workspace): SessionState {
   if (w.archivedAt != null) return "archived";
   const states = w.agents.map(agentState);
-  for (const s of ["working", "waiting", "sleeping"] as const) if (states.includes(s)) return s;
+  for (const s of ["working", "waiting"] as const) if (states.includes(s)) return s;
   return "idle";
 }
 
@@ -50,7 +50,7 @@ export function sessionWork(
 // "2 working, 1 waiting", or "idle": the counts of sessions (or agents, for
 // a single workspace) by state, busiest first.
 export function stateSummary(states: SessionState[]): string {
-  const order: SessionState[] = ["working", "waiting", "sleeping"];
+  const order: SessionState[] = ["working", "waiting"];
   const parts = order
     .map((s) => [s, states.filter((x) => x === s).length] as const)
     .filter(([, n]) => n > 0)

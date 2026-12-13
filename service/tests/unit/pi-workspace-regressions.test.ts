@@ -29,7 +29,7 @@ import { connectClient, startSeededServer } from "./helpers/seeded-server";
 import { workspaceCallbacks } from "./helpers/workspace-fixture";
 import type { Message } from "../../src/workspace/types";
 import type { DispatchAttempt, PromptEnvelope, SendReceipt } from "../../src/session/types";
-import { summarizeEvent, summarizeMessage, toWireMessage } from "../../src/workspace/summary";
+import { summarizeEvent, summarizeMessages, wireMessage } from "../../src/workspace/summary";
 import { decideIsolationResume } from "../../src/workspace/dispatcher";
 import { ScheduleStore } from "../../src/workspace/schedule-store";
 import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
@@ -159,7 +159,7 @@ it("publishes one slow-start reply whether acceptance or output opens it", async
       write();
       expect(restore()).toBe("outcome_unknown");
       expect(agentMsgs()).toEqual([]);
-      const wire = toWireMessage(input);
+      const wire = wireMessage(input);
       expect(wire).not.toHaveProperty("dispatchAttempt");
       expect(wire).not.toHaveProperty("queuedEnvelope");
       expect(wire).toMatchObject({
@@ -471,7 +471,7 @@ it("shows transport retries through recovery without mistaking them for model pr
   const { ws } = makeWorkspace(
     {
       onNewMessage: (_, m) => {
-        if (m.kind === "agent") live = structuredClone(toWireMessage(m));
+        if (m.kind === "agent") live = structuredClone(wireMessage(m));
       },
       onStreamEvent: (...args) => {
         const { event, streamAt, retryLabel } = streamEventFrame(...args);
@@ -500,7 +500,7 @@ it("shows transport retries through recovery without mistaking them for model pr
     expect(live.events?.filter((e) => e.kind === "retry").map((e) => e.content)).toEqual(
       label ? [label] : [],
     );
-    expect(summarizeMessage(live as Message)).toEqual(
+    expect(summarizeMessages([live as Message])[0]).toEqual(
       workspaceMessagesFrame(ws, null, 1).messages.at(-1),
     );
     expect(clocks()).toEqual(initial);

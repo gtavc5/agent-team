@@ -1,7 +1,9 @@
 import type { ReactNode } from "react";
-import { useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
 import type { UsageOverview as OverviewData } from "../../../shared/usage";
 import { SegmentedControl } from "../ui/SegmentedControl";
+import { useMedia } from "../ui/useMedia";
+import { PHONE } from "../ui/viewportFacts";
 import "./UsageOverview.css";
 export const count = new Intl.NumberFormat("en");
 const compact = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
@@ -25,17 +27,6 @@ const dtf = (options: Intl.DateTimeFormatOptions) =>
 const shortDate = dtf({ month: "short", day: "numeric" });
 const shortHour = dtf({ month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 const hourOnly = dtf({ hour: "2-digit", minute: "2-digit" });
-function useMedia(query: string): boolean {
-  return useSyncExternalStore(
-    (cb) => {
-      const mq = typeof window !== "undefined" ? window.matchMedia?.(query) : undefined;
-      mq?.addEventListener?.("change", cb);
-      return () => mq?.removeEventListener?.("change", cb);
-    },
-    () => typeof window !== "undefined" && window.matchMedia?.(query).matches === true,
-    () => false,
-  );
-}
 // Copy-safe rolling digits: one real text node at rest; aria-hidden reel overlay on change (320ms, skipped if reduced).
 function RollingText({ value }: { value: string }) {
   const reduced = useMedia("(prefers-reduced-motion: reduce)");
@@ -151,7 +142,7 @@ function TrendChart({
 }) {
   const { mode, setMode, label: channelLabel, spot: rawSpot, onSpot, colors } = ui;
   const chartId = useId();
-  const mobile = useMedia("(max-width: 768px), (max-height: 500px)");
+  const mobile = useMedia(PHONE);
   const reduced = useMedia("(prefers-reduced-motion: reduce)");
   const wrapRef = useRef<HTMLDivElement>(null);
   const [measuredW, setMeasuredW] = useState(0);

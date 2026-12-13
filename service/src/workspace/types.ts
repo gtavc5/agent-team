@@ -168,8 +168,6 @@ export interface AgentInfo {
   avatar: string;
   color: string;
   isDefault: boolean;
-  // Named account from config [accounts.*]; undefined = local login.
-  account?: string;
   handoff?: AgentHandoffSeed;
   backend?: Backend;
 }
@@ -193,13 +191,13 @@ export interface AgentRuntimeInfo extends AgentInfo {
   // The levels /effort takes for its model.
   effortLevels: string[];
   fast: boolean;
+  // Codex goal objective in force, if one was set with /goal.
+  goal: string | null;
   // Background work the agent is waiting on (see RunState "waiting").
   backgroundTasks: BackgroundTask[];
   // Context occupancy at its latest backend boundary. Undefined means there
   // is no occupancy to show (fresh, cleared, or an archived/unloaded history).
   context?: ContextUsage | null;
-  // A scheduled wake-up it is sleeping until.
-  wake: { at: number; reason: string } | null;
 }
 
 export const MAX_RETIRED_SESSIONS = 15;

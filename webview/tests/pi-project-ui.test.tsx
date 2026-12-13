@@ -133,8 +133,9 @@ it("advertises commands per Pi agent across startup, removal and reconnect", asy
     ).toEqual(expect.arrayContaining(["panel:model", "skill:model", "skill:w2-a"]));
     const { init } = await connectClient(port);
     const first = commandsFor(init.commandsByAgent, "w2-a");
+    expect(first).toContain("panel:goal");
     expect(first).toContain("skill:w2-a");
-    expect(first).not.toContain("extension:goal");
+    expect(first).toContain("extension:goal");
     expect(first).not.toContain("skill:w2-b");
     expect(commandsFor(init.commandsByAgent, "w2-b")).toContain("skill:w2-b");
     observer.send({ type: "remove_agent", workspaceId: "w2", agentId: "w2-a" });

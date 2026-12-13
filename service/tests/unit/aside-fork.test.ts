@@ -102,7 +102,7 @@ function makeForkFamily(opts: { uploadsDir?: string } = {}) {
   const parent = new Workspace(WS_PARENT, "Main", "proj", host.id, parentCwd, hosts, callbacks);
   registry.add(parent);
   const lowCfg = { backend: "pi", effort: "low" } as never;
-  const parentAgent = parent.addAgent("Main", "mock/test", "a", "#111", lowCfg, undefined, QUIET);
+  const parentAgent = parent.addAgent("Main", "mock/test", "a", "#111", lowCfg, QUIET);
   const sessionId = "parent-session";
   const seedDir = tempDir("yaat-aside-fork-parent-");
   const seed = [piMsgEntry("u1", null, "user", "q"), piMsgEntry("a1", "u1", "assistant", "anchor")];
@@ -515,7 +515,7 @@ describe("aside fork creation (happy paths)", () => {
     const setup = () => {
       const f = makeForkFamily();
       f.parentAgent.name = "Laffey";
-      const al = f.parent.addAgent("Allen", "mock/test", "a.jpg", "#ccc", PI_CFG, undefined, QUIET);
+      const al = f.parent.addAgent("Allen", "mock/test", "a.jpg", "#ccc", PI_CFG, QUIET);
       Object.assign(f.sessions.get(al.id)!, { sessionId: f.sessionId, sessionFile: f.sessionFile });
       f.anchorMsg.agentId = al.id;
       return { f, al };

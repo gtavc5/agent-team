@@ -169,14 +169,9 @@ export interface HostSessionHandle extends EventEmitter {
   setGoal?(goal: string | null): void;
   interrupt?(): Promise<boolean>;
   readonly interruptPending?: boolean;
-  cancelWake?(): string | null;
-  readonly wake?: { at: number; reason: string } | null;
-  readonly wakeDue?: boolean;
-  takeWake?(): { prompt: string; reason: string } | null;
   setPanelTools?(tools: PanelToolset | null): void;
   setPiConfig?(config: Pick<SessionConfig, "piPackages" | "piExcludePackages" | "piOffline">): void;
   stopTask?(taskId: string): Promise<void>;
-  simulateRateLimit?(info: { rateLimitType?: string; resetsAt?: number }): void;
   getState(): SessionState;
   getContextUsage?(): Promise<Record<string, unknown> | null>;
   getUsageInfo?(): Promise<Record<string, unknown> | null>;

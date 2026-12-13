@@ -18,7 +18,6 @@ import {
   AgentTasks,
   hasWork,
   outstandingBackgroundTasks,
-  soon,
   workCount,
   type TaskActions,
 } from "./SessionTasks";
@@ -43,7 +42,6 @@ export interface AgentsPanelActions extends TaskActions {
 const STATE_LABEL = {
   working: "working",
   waiting: "waiting on background work",
-  sleeping: "sleeping",
   idle: "idle",
   archived: "archived",
 };
@@ -137,8 +135,7 @@ function SessionCard({
   const state = sessionState(w);
   const readOnly = project?.status === "sealed";
   const work = project ? sessionWork(w.id, project.objectives) : [];
-  // Stop ends a running turn; background work has its own stops, and a
-  // sleeping session archives like an idle one.
+  // Stop ends a running turn; background work has its own stops.
   const busy = state === "working" || state === "waiting";
   const canStop =
     state === "working" ||
@@ -282,7 +279,7 @@ function SessionCard({
                   {tasks > 0 && (
                     <button
                       className="panel-btn danger"
-                      title="Stop the turn, every background task and the wake-ups of this session"
+                      title="Stop the turn and every background task of this session"
                       onClick={() => actions.onStopAll(w.id)}
                     >
                       Stop everything
@@ -323,14 +320,10 @@ function brief(a: AgentInfo, connected: boolean): string {
   return a.context ? formatTokens(a.context.tokens) : a.context === null ? "ctx unknown" : "";
 }
 
-// A folded card's background work: how much runs, and the next wake-up.
+// A folded card's background work: how much runs.
 function tasksTag(w: Workspace): string {
   const running = w.agents.reduce((n, a) => n + outstandingBackgroundTasks(a).length, 0);
-  const wakes = w.agents.flatMap((a) => (a.wake ? [a.wake.at] : []));
-  const parts: string[] = [];
-  if (running > 0) parts.push(`${running} in background`);
-  if (wakes.length > 0) parts.push(`wake in ${soon(Math.min(...wakes) - Date.now())}`);
-  return parts.join(", ");
+  return running > 0 ? `${running} in background` : "";
 }
 
 function AgentRow({
@@ -467,6 +460,11 @@ function AgentRow({
             <div className="ap-agent-state">
               {archived ? "archived" : stateLabel(a, connected)}
               {bg.length > 0 && state !== "waiting" && `, ${bg.length} in background`}
+            </div>
+          )}
+          {a.goal && (
+            <div className="ap-goal" title={a.goal}>
+              🎯 {a.goal}
             </div>
           )}
           {a.handoff && (

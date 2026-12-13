@@ -384,13 +384,6 @@ export class AsideHub {
     );
   }
 
-  private matchParticipantModelMention(
-    candidate: string,
-    participantModels: readonly string[],
-  ): string | undefined {
-    return matchParticipantModelMention(candidate, participantModels);
-  }
-
   private priorPersonaForModel(
     parentWorkspaceId: string,
     modelId: string,
@@ -574,7 +567,6 @@ export class AsideHub {
           readOnly: true,
           ...(backend === "pi" && this.deps.piConfig()),
         },
-        spec.account,
         {
           announce: false,
           ...(branched
@@ -982,7 +974,6 @@ export class AsideHub {
         avatar: fallback.info.avatar,
         color: fallback.info.color,
         effort: state.config.effort,
-        account: fallback.info.account,
       });
     }
 
@@ -1036,7 +1027,7 @@ export class AsideHub {
       }
       if (matched) continue;
       for (const candidate of candidates) {
-        const modelId = this.matchParticipantModelMention(candidate, participantModels);
+        const modelId = matchParticipantModelMention(candidate, participantModels);
         if (!modelId) continue;
         const existingByModel = aside && findAdvisorByModel(aside, modelId);
         if (existingByModel) {
@@ -1336,7 +1327,6 @@ export class AsideHub {
         effort: entry.session.getState().config.effort,
         ...(backend === "pi" && this.deps.piConfig()),
       },
-      entry.info.account,
       {
         announceText: `${entry.info.avatar} **${uniqueName}** joined the team · from aside`,
         handoff: {

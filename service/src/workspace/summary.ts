@@ -166,10 +166,6 @@ export function wireMessage(m: Message, opts?: WireMessageOptions): Message {
   return { ...wireFields(m, opts), ...(hasSubagent && { events: m.events?.map(toWireEvent) }) };
 }
 
-export function toWireMessage(m: Message): Message {
-  return wireMessage(m);
-}
-
 function wireFields(m: Message, opts?: WireMessageOptions): Message {
   // Strip server-only fields (including legacy persisted piForkAnchor paths).
   const {
@@ -183,10 +179,6 @@ function wireFields(m: Message, opts?: WireMessageOptions): Message {
     ...wire,
     ...(canPromoteQueued(m, opts) && { canPromote: true }),
   };
-}
-
-export function summarizeMessage(m: Message): Message {
-  return summarizeWireMessage(m);
 }
 
 function summarizeWireMessage(m: Message, opts?: WireMessageOptions): Message {

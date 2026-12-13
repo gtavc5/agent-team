@@ -443,7 +443,7 @@ export class ServerClient {
   abort = (workspaceId: string, agentId?: string): boolean =>
     this.send({ type: "abort", workspaceId, agentId }, true);
 
-  // A stop intent may fan out to several running turns; tasks and wake-ups go on.
+  // A stop intent may fan out to several running turns; background tasks go on.
   interrupt = (workspaceId: string, agentIds?: string[], dialog?: UiDialogRequest): void => {
     for (const [i, agentId] of (agentIds ?? [undefined]).entries()) {
       this.send(
@@ -472,9 +472,6 @@ export class ServerClient {
 
   removeAgent = (workspaceId: string, agentId: string): boolean =>
     this.send({ type: "remove_agent", workspaceId, agentId });
-
-  cancelWakeup = (workspaceId: string, agentId: string): boolean =>
-    this.send({ type: "cancel_wakeup", workspaceId, agentId }, true);
 
   clearContext = (workspaceId: string, agentId: string): boolean =>
     this.send({ type: "clear_context", workspaceId, agentId });

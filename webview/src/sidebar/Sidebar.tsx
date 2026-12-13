@@ -140,7 +140,6 @@ function SessionCue({
 function statusDotClass(state: GroupStatus): string {
   if (state === "working") return "running";
   if (state === "waiting") return "waiting";
-  if (state === "sleeping") return "waiting sleeping";
   if (state === "aside") return "aside";
   return "idle";
 }

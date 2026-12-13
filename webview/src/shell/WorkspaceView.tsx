@@ -149,6 +149,7 @@ function sameAgentPanelMetadata(a: AgentInfo, b: AgentInfo): boolean {
       a.effort === b.effort &&
       a.effortLevels === b.effortLevels &&
       a.fast === b.fast &&
+      a.goal === b.goal &&
       a.busy === b.busy &&
       a.state === b.state &&
       a.activity === b.activity &&
@@ -157,7 +158,6 @@ function sameAgentPanelMetadata(a: AgentInfo, b: AgentInfo): boolean {
       a.retryPending === b.retryPending &&
       a.context === b.context &&
       a.backgroundTasks === b.backgroundTasks &&
-      a.wake === b.wake &&
       a.handoff === b.handoff)
   );
 }
@@ -770,7 +770,6 @@ export const WorkspaceView = memo(function WorkspaceView({
       onSetModel: (id, agentId, model) => void client.sendMessage(id, `/model ${model}`, agentId),
       onSetEffort: client.setEffort,
       onStopTask: client.cancelSubagent,
-      onCancelWake: client.cancelWakeup,
       onStopAll: client.abort,
     }),
     [openWorkspace, hidePanelOnPhone, openAddAgent, client],
@@ -1412,7 +1411,7 @@ function chipStatus(ws: Workspace, connected: boolean): string {
   return stateSummary(
     ws.agents.map((a) => {
       const s = agentState(a);
-      return s === "working" || s === "waiting" || s === "sleeping" ? s : "idle";
+      return s === "working" || s === "waiting" ? s : "idle";
     }),
   );
 }
@@ -1420,6 +1419,6 @@ function chipStatus(ws: Workspace, connected: boolean): string {
 function chipDot(ws: Workspace, connected: boolean): string {
   const s = sessionState(ws);
   if (s === "working") return "busy";
-  if (s === "waiting" || s === "sleeping") return s;
+  if (s === "waiting") return s;
   return connected ? "online" : "offline";
 }

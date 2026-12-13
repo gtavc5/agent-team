@@ -92,14 +92,14 @@ Use TLS and keep authentication enabled when exposing the panel beyond localhost
 - **Side panels**, floating or pinned beside the chat:
   - _Agents_ — from a lead, every session of the project in a two-line card
     to unfold; from any other session, that session alone: its agents'
-    models and context, background tasks and wake-ups, and the buttons to
-    stop them.
+    models, active Codex goal and context, background tasks, and the buttons
+    to stop them.
   - _Files_ — the workspace's tree and its uncommitted changes as diffs; a
     file a reply names opens here.
   - _Objectives_ — the project's board.
-- **Run state per agent** — idle, working, waiting on background work, or
-  sleeping until a scheduled wake-up. The context figure is the size of the
-  turn's last request against the model's window, not a running total.
+- **Run state per agent** — idle, working, or waiting on background work.
+  The context figure is the size of the turn's last request against the
+  model's window, not a running total.
 - **Messages sent while busy** wait in order for a later turn. Use ✕ on a
   queued message to withdraw it. When available, ↑ (**Send into current turn**)
   sends just that message into the active turn. A **steering** message can no longer
@@ -109,10 +109,10 @@ Use TLS and keep authentication enabled when exposing the panel beyond localhost
   outcome unknown** and never resends it automatically. Native Pi steers at
   a tool boundary; Antigravity ACP remains queue-only.
 - **Slash commands** handled by the panel itself: `/effort <level>`,
-  `/model <id>`, `/fast [on|off]` (Codex's priority tier), `/context` and
-  `/usage`. `/goal` is disabled.
-- **Scheduled wake-ups** — an agent can put itself to sleep and come back
-  later; the banner says what it is waiting for and when it returns.
+  `/model <id>`, `/fast [on|off]` (Codex's priority tier),
+  `/goal [objective|show|clear]` (native Codex goals), `/context`, `/usage`,
+  and `/schedule` (one-off timed follow-ups; see
+  [scheduled follow-ups](docs/ARCHITECTURE.md#one-off-scheduled-follow-ups)).
 - **Git awareness** — branch, dirty count and open PRs per folder.
 - **Search** across every workspace's messages from the sidebar.
 - **[Native notifications](docs/NOTIFICATIONS.md)** — opt in with the sidebar bell for background alerts on desktop, Android Chrome, and iOS Home-Screen apps.

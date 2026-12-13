@@ -127,7 +127,7 @@ export function originLabel(from: MessageOrigin): string {
   return from.role === "peer" ? `${from.name} · lead` : from.name;
 }
 
-type CommandOutcome = string | null;
+type CommandOutcome = string | { forward: string } | null;
 
 export interface WorkspaceRateLimit {
   rateLimitType?: string;
@@ -351,7 +351,7 @@ export class Workspace {
         ? "rate_limit_hold"
         : "background_task";
     }
-    return [...this.agents.values()].some((entry) => entry.session.deployBusy || entry.session.wake)
+    return [...this.agents.values()].some((entry) => entry.session.deployBusy)
       ? "session_busy"
       : undefined;
   }
@@ -1157,7 +1157,6 @@ export class Workspace {
     avatar: string,
     color: string,
     config: Partial<SessionConfig>,
-    account?: string,
     options?: {
       announce?: boolean;
       announceText?: string;
@@ -1180,7 +1179,6 @@ export class Workspace {
       avatar,
       color,
       isDefault,
-      account,
       ...(options?.handoff && { handoff: options.handoff }),
     };
     const selected = this.selectGeminiModel(
@@ -1291,7 +1289,6 @@ export class Workspace {
       updateAgent(true);
     });
     session.on("compaction_changed", () => updateAgent(true));
-    session.on("wake", () => updateAgent(true));
     session.on("runState", (state: RunState) => {
       const entry = this.agents.get(agentId);
       if (entry) {
@@ -1304,12 +1301,11 @@ export class Workspace {
       }
       if (entry?.turns.input) {
         if (state === "working") delete entry.turns.input.stopped;
-        if (state === "waiting" || state === "sleeping") entry.turns.input.waiting = true;
+        if (state === "waiting") entry.turns.input.waiting = true;
         else delete entry.turns.input.waiting;
       }
       if (state !== "idle") this.cb?.onDeployActivity?.();
       this.cb?.onAgentState?.(this.id, agentId, state);
-      // The pending wake-up (and its time) comes and goes with the state.
       if (entry) this.cb?.onAgentUpdated?.(this.id, this.agentInfo(entry), true);
       // A turn a session's abort ended has no terminal event; this is the
       // one signal that the queue may move.
@@ -1420,8 +1416,47 @@ export class Workspace {
     if (text === "/fast" || text.startsWith("/fast ")) {
       return this.handleFastCommand(text.slice("/fast".length).trim(), agent);
     }
-    if (text === "/goal" || text.startsWith("/goal ")) return "/goal is disabled.";
+    if (text === "/goal" || text.startsWith("/goal ")) {
+      return this.handleGoalCommand(text.slice("/goal".length).trim(), agent);
+    }
     return null;
+  }
+
+  // Codex goals: the objective lives in the codex thread (create_goal /
+  // update_goal tools), so setting or clearing one is a prompt to the agent;
+  // the server only remembers the text for display.
+  private handleGoalCommand(arg: string, agent: AgentEntry): CommandOutcome {
+    const name = agent.info.name;
+    const state = agent.session.getState();
+    const backend = state.config.backend ?? backendForModel(agent.info.model);
+    if (backend !== "codex" || !agent.session.setGoal) {
+      return `**${name}** (${agent.info.model}) does not support goals; they are a Codex feature.`;
+    }
+    const current = state.config.goal ?? null;
+    if (arg === "" || arg.toLowerCase() === "show") {
+      return current
+        ? `**${name}** is pursuing the goal:\n\n> ${current.replace(/\n/g, "\n> ")}\n\nUse \`/goal <objective>\` to replace it or \`/goal clear\` to end it.`
+        : `**${name}** has no active goal. Use \`/goal <objective>\` to set one.`;
+    }
+    if (arg.toLowerCase() === "clear") {
+      if (!current) return `**${name}** has no active goal.`;
+      agent.session.setGoal(null);
+      this.cb?.onAgentUpdated?.(this.id, this.agentInfo(agent));
+      return {
+        forward:
+          "The user ended the current goal. Mark it complete with the update_goal tool " +
+          "(if this thread has no goal, just say so), summarise where things stand, and stop.",
+      };
+    }
+    agent.session.setGoal(arg);
+    this.cb?.onAgentUpdated?.(this.id, this.agentInfo(agent));
+    return {
+      forward:
+        "Start a goal for this thread with the create_goal tool using the objective below, " +
+        "then begin working toward it. If the create_goal tool is not available, say so and " +
+        "treat the objective as your standing task for this session instead.\n\n" +
+        `Objective:\n${arg}`,
+    };
   }
 
   private handleFastCommand(arg: string, agent: AgentEntry): string {
@@ -1697,8 +1732,8 @@ export class Workspace {
 
   private appliesWhen(agent: AgentEntry): string {
     const state = this.agentState(agent);
-    return agent.session.optionsPending && (state === "waiting" || state === "sleeping")
-      ? `Applies once **${agent.info.name}** has no background work or pending wake-up.`
+    return agent.session.optionsPending && state === "waiting"
+      ? `Applies once **${agent.info.name}** has no background work.`
       : "Applies from the next message.";
   }
 
@@ -1725,7 +1760,12 @@ export class Workspace {
 
     // A prompt must enter the queue before a later /model can test for an empty session.
     const command = this.tryHandleCommand(cleanContent.trim(), agent);
-    const cmdResult = command instanceof Promise ? await command : command;
+    let cmdResult = command instanceof Promise ? await command : command;
+    if (cmdResult !== null && typeof cmdResult !== "string") {
+      cleanContent = cmdResult.forward;
+      cmdResult = null;
+      this.cb?.onSaveNow?.();
+    }
     if (cmdResult !== null) {
       const userMsg = makeUserMessage(content, "done");
       this.pushMessage(userMsg);
@@ -2221,18 +2261,6 @@ export class Workspace {
     await Promise.all([...this.agents.keys()].map((id) => this.interruptAgent(id)));
   }
 
-  // Drops an agent's pending wake-up; null once dropped, else why not.
-  cancelWake(agentId: string): string | null {
-    const entry = this.agents.get(agentId);
-    if (!entry?.session.cancelWake) return "No wake-up to cancel";
-    const refused = entry.session.cancelWake();
-    if (refused) return refused;
-    if (entry.turns.input) entry.turns.input.stopped = "user";
-    entry.turns.pendingFailures = [];
-    this.cb?.onAgentUpdated?.(this.id, this.agentInfo(entry), true);
-    return null;
-  }
-
   private finalizeAbort(
     entry: AgentEntry,
     busy: boolean,
@@ -2343,10 +2371,10 @@ export class Workspace {
         effectiveEffort: effectiveEffort || undefined,
         effortLevels: this.effortLevels(a, a.info.model) ?? [],
         fast: Boolean(state.config.fast),
+        goal: state.config.goal ?? null,
         backgroundTasks: a.session.backgroundTaskList ?? [],
         backend: state.config.backend,
         context,
-        wake: a.session.wake ?? null,
       }),
     };
   }
@@ -2584,7 +2612,6 @@ export class Workspace {
           avatar: agentState.avatar,
           color: agentState.color,
           isDefault: agentState.isDefault,
-          account: agentState.account,
           ...(agentState.handoff && { handoff: agentState.handoff }),
         },
         session,
@@ -2743,7 +2770,12 @@ function isLegacyLocalCommandReply(input: Message | undefined, reply: Message): 
     return reply.content.startsWith("## Session Usage") || reply.content === NO_ACTIVE_SESSION;
   if (prompt === "/context")
     return reply.content.startsWith("## Context Usage") || reply.content === NO_ACTIVE_SESSION;
-  return hasArgs("/goal") && reply.content === "/goal is disabled.";
+  return (
+    hasArgs("/goal") &&
+    /^(?:\/goal is disabled\.|\*\*.*\*\* (?:is pursuing the goal:|has no active goal\.|.*does not support goals))/.test(
+      reply.content,
+    )
+  );
 }
 
 function formatUsageInfo(data: Record<string, unknown>): string {
