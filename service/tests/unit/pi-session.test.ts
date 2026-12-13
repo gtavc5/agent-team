@@ -8,6 +8,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { ccpaObservation } from "../../src/acp-proxy/limit-evidence";
+import { classifyNetworkFailure } from "../../src/session/network-failure";
 import { ACP_PREPARE_STEP } from "../../src/acp-provider/constants";
 import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
 import { closeHistory, loadAll, saveIndex, saveWorkspace } from "../../src/workspace/state";
@@ -946,6 +947,78 @@ describe("PiSession dispatch and stream state", () => {
     adapter.retry();
     stale(paused);
     expect(adapter.explain(error)).toBe(error);
+
+    // loadCodeAssist proxy failures and their downstream "Unknown model ID" manifestation.
+    const unknownModel = "Antigravity ACP error -32602: Unknown model ID: gemini-4-neon-high";
+    // Genuine Unknown model ID with no bootstrap proxy failure stays untouched and non-transient.
+    const genuine = adapter.diagnose(unknownModel);
+    expect(genuine).toEqual({ raw: unknownModel, content: unknownModel });
+    expect(
+      classifyNetworkFailure({
+        backend: "pi",
+        errorMessage: genuine.raw,
+        proxyFailure: genuine.proxyFailure,
+      }),
+    ).toBe("not-transient");
+
+    const load503 = {
+      kind: "proxy_error",
+      operation: "loadCodeAssist",
+      model: "unknown",
+      status: 503,
+      attempts: 2,
+      errorClass: "circuit_breaker",
+      retryAfterMs: 12_000,
+    } as const;
+    clock.mockReturnValue(0);
+    observe("loadCodeAssist")(load503);
+    expect(adapter.explain("loadCodeAssist failed")).toMatch(/loadCodeAssist.*503.*12s/i);
+    const diagnosed503 = adapter.diagnose(unknownModel);
+    expect(diagnosed503.content).toMatch(/Unknown model ID.*loadCodeAssist.*503.*12s/i);
+    expect(diagnosed503.proxyFailure).toMatchObject(load503);
+    expect(
+      classifyNetworkFailure({
+        backend: "pi",
+        errorMessage: diagnosed503.raw,
+        proxyFailure: diagnosed503.proxyFailure,
+      }),
+    ).toBe("transient");
+
+    const load502 = {
+      kind: "proxy_error",
+      operation: "loadCodeAssist",
+      model: "unknown",
+      status: 502,
+      attempts: 2,
+      errorClass: "pre_header_eof",
+    } as const;
+    observe("loadCodeAssist")(load502);
+    const diagnosed502 = adapter.diagnose(unknownModel);
+    expect(diagnosed502.content).toMatch(
+      /Unknown model ID.*loadCodeAssist.*502.*closed before response headers/i,
+    );
+    expect(diagnosed502.proxyFailure).toMatchObject(load502);
+    expect(
+      classifyNetworkFailure({
+        backend: "pi",
+        errorMessage: diagnosed502.raw,
+        proxyFailure: diagnosed502.proxyFailure,
+      }),
+    ).toBe("transient");
+
+    // A subsequent 200 on loadCodeAssist clears its metadata failure; fallback checks fetchAvailableModels.
+    observe("loadCodeAssist")(ccpaObservation("loadCodeAssist", "unknown", 200, {}));
+    expect(adapter.diagnose(unknownModel)).toEqual({ raw: unknownModel, content: unknownModel });
+    observe("fetchAvailableModels")(paused);
+    const diagnosedModels = adapter.diagnose(unknownModel);
+    expect(diagnosedModels.content).toMatch(/Unknown model ID.*fetchAvailableModels.*503/i);
+    expect(
+      classifyNetworkFailure({
+        backend: "pi",
+        errorMessage: diagnosedModels.raw,
+        proxyFailure: diagnosedModels.proxyFailure,
+      }),
+    ).toBe("transient");
   });
 
   it("binds ACP transport evidence to the admitted request's turn and final provider failure", async () => {

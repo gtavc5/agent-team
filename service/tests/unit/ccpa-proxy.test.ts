@@ -96,6 +96,83 @@ it.each(["fetchAvailableModels", "retrieveUserQuotaSummary"] as const)(
   10000,
 );
 
+it("uses 15s cooldown for loadCodeAssist, observes its failures without fake quota events, and unblocks on upstream 2xx recovery", async () => {
+  let time = 0,
+    calls = 0,
+    mode: "fail" | "429" | "ok" = "fail";
+  using _clock = vi.spyOn(performance, "now").mockImplementation(() => time);
+  const { proxy } = await setup((req, res) => {
+    calls++;
+    if (req.url?.includes("loadCodeAssist") || req.url?.includes("fetchUserInfo")) {
+      if (mode === "fail") return void req.socket.destroy();
+      res
+        .writeHead(200, { "content-type": "application/json" })
+        .end('{"cloudaicompanionProject":"p"}');
+      return;
+    }
+    res.writeHead(mode === "429" ? 429 : 200).end("{}");
+  });
+  const first = vi.fn<(o: CcpaObservation) => void>();
+  const second = vi.fn<(o: CcpaObservation) => void>();
+  const one = proxy.registerSession(() => first);
+  const two = proxy.registerSession(() => second);
+  const load = (url: string) =>
+    postOp(url, "loadCodeAssist", { metadata: { ideType: "ANTIGRAVITY" } });
+
+  // 2 transport blips trip loadCodeAssist with 15s initialCooldown (not 180s).
+  const failed = await load(one.url);
+  expect(failed.status).toBe(502);
+  expect(await failed.json()).toEqual({ error: "pre_header_eof" });
+  expect(first).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      kind: "proxy_error",
+      operation: "loadCodeAssist",
+      status: 502,
+      errorClass: "pre_header_eof",
+      attempts: 2,
+    }),
+  );
+
+  // Other non-generation bootstrap RPCs (e.g. fetchUserInfo) also use 15s cooldown.
+  const userInfoFailed = await postOp(one.url, "fetchUserInfo", {});
+  expect(userInfoFailed.status).toBe(502);
+  time = 15_000 - 1001;
+  await expectPaused(await postOp(two.url, "fetchUserInfo", {}), 1001, 2);
+
+  // Inside the 15s window, a non-2xx (429) on another operation must NOT clear loadCodeAssist's breaker.
+  mode = "429";
+  const limited = await postOp(two.url, "fetchAvailableModels", {});
+  expect(limited.status).toBe(429);
+  await limited.text();
+  await expectPaused(await load(two.url), 1001, 2);
+  expect(second).toHaveBeenCalledWith(
+    expect.objectContaining({
+      kind: "proxy_error",
+      operation: "loadCodeAssist",
+      status: 503,
+      errorClass: "circuit_breaker",
+      retryAfterMs: 1001,
+      attempts: 2,
+    }),
+  );
+
+  // Genuine upstream 2xx on streamGenerateContent immediately clears the open non-generation breaker.
+  mode = "ok";
+  const recovered = await postOp(two.url, "streamGenerateContent", { model: "sample" });
+  expect(recovered.status).toBe(200);
+  await recovered.text();
+
+  // Still inside the original 15s window (time < 15_000), loadCodeAssist now succeeds immediately!
+  const loadCallsBefore = calls;
+  const unblocked = await load(two.url);
+  expect(unblocked.status).toBe(200);
+  expect(await unblocked.json()).toEqual({ cloudaicompanionProject: "p" });
+  expect(calls).toBe(loadCallsBefore + 1);
+  // loadCodeAssist 200 emits a status-only response observation (never a fake quota event).
+  expect(second).toHaveBeenLastCalledWith({ kind: "response", model: "unknown", limited: false });
+  expect(second.mock.calls.filter(([o]) => o.kind === "quota")).toHaveLength(1); // Only from the 429 fetchAvailableModels call, never from loadCodeAssist.
+}, 10000);
+
 it("isolates session routes, observes only model-specific exhaustion, and forwards the original URL and bytes", async () => {
   let body: unknown,
     status = 200;

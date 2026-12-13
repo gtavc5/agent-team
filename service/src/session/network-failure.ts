@@ -64,6 +64,9 @@ export function isTransientTransportFailure(text: string): boolean {
   if (hasAuthOrQuotaFailure(text)) return false;
   const error = text.trimStart();
   return (
+    /(?:^|:\s*)Antigravity login status check (?:timed out \(ETIMEDOUT\)|failed \(transient network error\))(?::|\.)/.test(
+      error,
+    ) ||
     /(?:^|[:(=\["']\s*|\b(?:connect|read|write|getaddrinfo)\s+)(?:ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|EPIPE|UND_ERR_(?:SOCKET|CONNECT_TIMEOUT|HEADERS_TIMEOUT|BODY_TIMEOUT)|ERR_STREAM_PREMATURE_CLOSE)\b/.test(
       error,
     ) ||
@@ -71,6 +74,9 @@ export function isTransientTransportFailure(text: string): boolean {
       error,
     ) ||
     /(?:^|:\s*)(?:connection aborted\.?(?=$|:)|ConnectionAbortedError(?=\(|:)|\(['"]connection aborted\.['"],\s*ConnectionAbortedError\()/i.test(
+      error,
+    ) ||
+    /(?:^|:\s*)(?:i\/o timeout|context deadline exceeded|no such host|temporary failure in name resolution)\b/i.test(
       error,
     ) ||
     /\b(?:TLS handshake (?:failed|failure|timed out|timeout|error)|socket (?:hang up|disconnected|closed unexpectedly|timed out)|(?:response )?stream (?:disconnected|closed prematurely|ended unexpectedly|reset)|connection (?:reset|refused|timed out|closed unexpectedly))\b/i.test(

@@ -78,13 +78,25 @@ export class PiProviderAdapter {
           ? "fetchAvailableModels"
           : /\bretrieveUserQuotaSummary failed\b/i.test(prefix)
             ? "retrieveUserQuotaSummary"
-            : undefined;
-    if (!operation) return raw;
-    const observation =
-      operation === "streamGenerateContent"
+            : /\bloadCodeAssist failed\b/i.test(prefix)
+              ? "loadCodeAssist"
+              : undefined;
+    const unknownModel = !operation && /\bUnknown model ID\b/i.test(prefix);
+    if (!operation && !unknownModel) return raw;
+    const observation = unknownModel
+      ? (this.metadata.get("loadCodeAssist")?.failure ??
+        this.metadata.get("fetchAvailableModels")?.failure)
+      : operation === "streamGenerateContent"
         ? this.turn?.observation
-        : this.metadata.get(operation)?.failure;
-    if (observation?.kind !== "proxy_error" || observation.operation !== operation) return raw;
+        : this.metadata.get(operation!)?.failure;
+    if (
+      observation?.kind !== "proxy_error" ||
+      (unknownModel
+        ? observation.operation !== "loadCodeAssist" &&
+          observation.operation !== "fetchAvailableModels"
+        : observation.operation !== operation)
+    )
+      return raw;
     const status =
       /\b(?:HTTP(?:\/\d(?:\.\d)?)?\s+|status(?: code)?[ :=]+|failed:\s*)([45]\d\d)\b/i.exec(prefix);
     if (status && Number(status[1]) !== observation.status) return raw;
@@ -97,9 +109,8 @@ export class PiProviderAdapter {
     if (observation.status === 503) {
       const remainingSec = Math.ceil((observation.deadline - performance.now()) / 1000);
       const wait = remainingSec > 0 ? ` Retry after ${remainingSec}s.` : "";
-      return diagnosed(
-        `YAAT's local proxy paused retries for ${observation.operation} (HTTP 503, circuit breaker). No upstream connection was attempted.${wait}`,
-      );
+      const detail = `YAAT's local proxy paused retries for ${observation.operation} (HTTP 503, circuit breaker). No upstream connection was attempted.${wait}`;
+      return diagnosed(unknownModel ? `agy reported Unknown model ID because ${detail}` : detail);
     }
     const reasons: Record<string, string> = {
       pre_header_eof: "upstream closed before response headers",
@@ -111,8 +122,11 @@ export class PiProviderAdapter {
       upstream_error: "upstream request failed before response headers",
       proxy_error: "local proxy failed before sending response headers",
     };
+    const reason = reasons[observation.errorClass] ?? observation.errorClass;
     return diagnosed(
-      `YAAT proxy HTTP 502 for ${observation.operation}: ${reasons[observation.errorClass] ?? observation.errorClass}.`,
+      unknownModel
+        ? `agy reported Unknown model ID because YAAT's local proxy failed ${observation.operation} (HTTP 502: ${reason}).`
+        : `YAAT proxy HTTP 502 for ${observation.operation}: ${reason}.`,
     );
   }
 
