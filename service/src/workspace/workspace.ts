@@ -1524,9 +1524,11 @@ export class Workspace {
     ];
     const choices = canSwitchBackend ? catalog : catalog.filter((m) => m.backend === backend);
     const label = (id: string) => choices.find((m) => m.id === id)?.label ?? id;
+    const pending = backend === "pi" && agent.session.optionsPending;
+    const selection = `**${label(current)}** (\`${current}\`) is selected for **${name}**. Pi settings are pending.`;
     if (!arg) {
       return [
-        `**${name}** runs on **${label(current)}** (\`${current}\`).`,
+        pending ? selection : `**${name}** runs on **${label(current)}** (\`${current}\`).`,
         `Available: ${choices.map((m) => (m.id === current ? `**${m.id}**` : `\`${m.id}\``)).join(" · ")}`,
         "",
         canSwitchBackend
@@ -1535,6 +1537,7 @@ export class Workspace {
       ].join("\n");
     }
     const next = arg;
+    if (next === current && pending) return selection;
     if (next === current) return `**${name}** already runs on **${label(current)}**.`;
     const target = catalog.find((m) => m.id === next);
     const nextBackend = target?.backend ?? backendForModel(next);
@@ -1589,7 +1592,11 @@ export class Workspace {
       this.cb?.onSessionReplaced?.(this, session);
       this.cb?.onCommandsUpdate?.(agent.info.id, session.getCommands?.() ?? []);
     } else {
-      agent.session.setModel!(physical, physicalEffort, fast);
+      try {
+        agent.session.setModel!(physical, physicalEffort, fast);
+      } catch (error) {
+        return error instanceof Error ? error.message : String(error);
+      }
     }
     agent.info.model = next;
     if (agent.dispatch.hold.kind === "rate_limit_retry" && agent.dispatch.hold.gemini) {
@@ -1599,7 +1606,9 @@ export class Workspace {
     this.cb?.onAgentUpdated?.(this.id, this.agentInfo(agent));
     const known = choices.some((m) => m.id === next);
     return [
-      `**${name}** moves from ${label(current)} to **${label(next)}**${crossesBackend ? "." : "; the conversation carries over."} ${this.appliesWhen(agent)}`,
+      nextBackend === "pi" && agent.session.optionsPending
+        ? `Selected **${label(next)}** for **${name}**. ${this.appliesWhen(agent)}`
+        : `**${name}** moves from ${label(current)} to **${label(next)}**${crossesBackend ? "." : "; the conversation carries over."} ${this.appliesWhen(agent)}`,
       ...(known
         ? []
         : [

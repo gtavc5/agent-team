@@ -164,11 +164,180 @@ it("adds the bash default and explains only its actual timeout status", async ()
   for (const end of ["Command exited with code 1", "Command aborted"])
     expect(result(`${status}\n\n${end}`)).toBeUndefined();
 });
-it("leaves Pi compaction hooks to the ACP provider", { tags: ["fast"] }, async () => {
-  const { hooks } = await fixture(undefined, undefined, { provider: ACP, api: ACP });
-  expect(hooks.has("session_before_compact")).toBe(false);
-  expect(hooks.has("session_compact")).toBe(false);
-});
+it(
+  "uses low for Pi summaries without taking over ACP or losing prior files",
+  { tags: ["fast"] },
+  async () => {
+    const { run, ctx } = await fixture();
+    const signal = new AbortController().signal;
+    const notify = vi.fn();
+    const levels: (string | undefined)[] = [];
+    const modelRegistry = {
+      streamSimple(_model: unknown, _context: unknown, options: { reasoning?: string }) {
+        levels.push(options.reasoning);
+        return {
+          result: () => ({
+            stopReason: "stop",
+            content: [{ type: "text", text: "summary" }],
+            usage: { totalTokens: 17 },
+          }),
+        };
+      },
+    };
+    const summarize = (reason: string, model: object, previous?: { summary: string }) =>
+      run(
+        "session_before_compact",
+        {
+          reason,
+          signal,
+          branchEntries: previous ? [{ ...previous, type: "compaction", fromHook: true }] : [],
+          preparation: {
+            firstKeptEntryId: "tail",
+            tokensBefore: 4000,
+            messagesToSummarize: [{ role: "user", content: "Keep the decision", timestamp: 1 }],
+            previousSummary: previous?.summary,
+            fileOps: {
+              read: new Set(previous ? [] : ["README.md"]),
+              edited: new Set(),
+              written: new Set(),
+            },
+          },
+        },
+        { ...ctx, model, modelRegistry, ui: { notify } },
+      );
+    expect(await summarize("manual", { provider: ACP, reasoning: true })).toBeUndefined();
+    const first = (await summarize("manual", {
+      reasoning: true,
+      contextWindow: 131_072,
+      maxTokens: 131_072,
+    })) as {
+      compaction: { summary: string };
+    };
+    expect(first.compaction).toMatchObject({
+      firstKeptEntryId: "tail",
+      usage: { totalTokens: 17 },
+    });
+    const next = await summarize("threshold", { reasoning: true }, first.compaction);
+    expect(next).toMatchObject({ compaction: { details: { readFiles: ["README.md"] } } });
+    await summarize("overflow", {
+      reasoning: true,
+      thinkingLevelMap: { low: null, minimal: null },
+    });
+    await summarize("manual", { reasoning: false });
+    expect(levels).toEqual(["low", "low", "medium", undefined]);
+    expect(notify).not.toHaveBeenCalled();
+
+    modelRegistry.streamSimple = () => {
+      throw new Error("offline");
+    };
+    expect(await summarize("manual", { reasoning: true })).toEqual({ cancel: true });
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining("offline"), "error");
+  },
+);
+
+it.each(["complete", "abort", "error"] as const)(
+  "handles oversized rolling Pi summaries through %s",
+  { tags: ["fast"] },
+  async (outcome) => {
+    const { run, ctx } = await fixture();
+    const controller = new AbortController();
+    const notify = vi.fn();
+    const calls: string[] = [];
+    const usage = {
+      input: 11,
+      output: 2,
+      cacheRead: 3,
+      cacheWrite: 0,
+      totalTokens: 16,
+      reasoning: 1,
+      cost: { input: 1, output: 2, cacheRead: 3, cacheWrite: 0, total: 6 },
+    };
+    const model = { contextWindow: 7000, maxTokens: 1000, reasoning: true };
+    const modelRegistry = {
+      streamSimple(
+        _model: unknown,
+        context: { messages: UserMessage[] },
+        options: { reasoning?: string },
+      ) {
+        expect(options.reasoning).toBe("low");
+        const message = context.messages.at(-1)!;
+        const payload =
+          typeof message.content === "string"
+            ? message.content
+            : message.content
+                .flatMap((block) => (block.type === "text" ? [block.text] : []))
+                .join("");
+        calls.push(payload);
+        if (calls.length === 2 && outcome === "abort") controller.abort();
+        return {
+          result: () =>
+            calls.length === 2 && outcome === "error"
+              ? { stopReason: "error", errorMessage: "invalid request", content: [], usage }
+              : {
+                  stopReason: "stop",
+                  content: [{ type: "text", text: `Summary ${calls.length}` }],
+                  usage,
+                },
+        };
+      },
+    };
+    const checkpoint = "Earlier checkpoint";
+    const user = (content: string) => ({ role: "user", content, timestamp: 1 });
+    const result = await run(
+      "session_before_compact",
+      {
+        customInstructions: "Keep the decisions",
+        signal: controller.signal,
+        branchEntries: [
+          {
+            type: "compaction",
+            summary: checkpoint,
+            fromHook: true,
+            details: { readFiles: ["README.md"] },
+          },
+        ],
+        preparation: {
+          firstKeptEntryId: "tail",
+          tokensBefore: 8300,
+          messagesToSummarize: ["first", "second", "third"].map((name) =>
+            user(name + "诊断".repeat(1700)),
+          ),
+          previousSummary: checkpoint,
+          fileOps: { read: new Set(), edited: new Set(["file.ts"]), written: new Set() },
+          isSplitTurn: true,
+          turnPrefixMessages: [user("Current turn prefix")],
+        },
+      },
+      { ...ctx, model, modelRegistry, ui: { notify } },
+    );
+    expect(calls[0]).toContain(checkpoint);
+    expect(calls[0]).toContain("first");
+    expect(calls[1]).toContain("Summary 1");
+    expect(calls[1]).toContain("second");
+    expect(calls[0]).not.toContain("second");
+    if (outcome !== "complete") {
+      expect(result).toEqual({ cancel: true });
+      expect(calls).toHaveLength(2);
+      if (outcome === "abort") expect(notify).not.toHaveBeenCalled();
+      else expect(notify).toHaveBeenCalledWith(expect.stringContaining("invalid request"), "error");
+      return;
+    }
+    expect(calls).toHaveLength(4);
+    expect(calls[2]).toContain("Summary 2");
+    expect(calls[2]).toContain("third");
+    expect(calls[3]).toContain("Current turn prefix");
+    expect(calls.every((call) => call.includes("Keep the decisions"))).toBe(true);
+    expect(result).toMatchObject({
+      compaction: {
+        summary: expect.stringMatching(/Summary 3.*Summary 4/s) as unknown,
+        firstKeptEntryId: "tail",
+        tokensBefore: 8300,
+        details: { readFiles: ["README.md"], modifiedFiles: ["file.ts"] },
+        usage: { input: 44, totalTokens: 64, reasoning: 4, cost: { total: 24 } },
+      },
+    });
+  },
+);
 
 it.skipIf(process.platform !== "linux").each(["~/bin/bash", "file:///bin/bash"])(
   "uses the configured shell %s and the native agy deadline only for ACP at execution time",

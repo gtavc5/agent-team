@@ -8,6 +8,8 @@ import { once } from "node:events";
 import { realpathSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { replayNeedsCompaction } from "./pi-replay-context";
+import piCompactLow from "./pi-compact-low";
 import piBashTimeout from "./pi-bash-timeout";
 import piTransientRetry from "./pi-transient-retry";
 import { PanelSocket, type ToPi } from "./panel-socket";
@@ -72,13 +74,11 @@ function registryFingerprint(agentDir: string | undefined) {
 async function registerChildExtensions(root: string, sessionId: string, acpEntry?: string) {
   const module = pathToFileURL(join(root, "bundle/required-child-extensions.js"));
   // @ts-expect-error The service checks CommonJS types, but esbuild emits this entry as ESM.
-  const bashTimeout = new URL("./pi-bash-timeout.mjs", import.meta.url);
-  // @ts-expect-error The service checks CommonJS types, but esbuild emits this entry as ESM.
-  const transientRetry = new URL("./pi-transient-retry.mjs", import.meta.url);
-  const extensions = [
-    { id: "yaat-bash-timeout", path: realpathSync(fileURLToPath(bashTimeout)) },
-    { id: "yaat-transient-retry", path: realpathSync(fileURLToPath(transientRetry)) },
-  ];
+  const base = import.meta.url;
+  const extensions = ["bash-timeout", "transient-retry", "compact-low"].map((name) => ({
+    id: `yaat-${name}`,
+    path: realpathSync(fileURLToPath(new URL(`./pi-${name}.mjs`, base))),
+  }));
   if (acpEntry) extensions.push({ id: ACP, path: realpathSync(acpEntry) });
   const options = { sessionId, extensions };
   type Register = (opts: typeof options) => { dispose(): void };
@@ -87,6 +87,7 @@ async function registerChildExtensions(root: string, sessionId: string, acpEntry
 }
 
 export default function piExtension(pi: ExtensionAPI) {
+  piCompactLow(pi);
   piBashTimeout(pi);
   piTransientRetry(pi);
   const registry = new QuotaAdapterRegistry<QuotaContext>(oauthAdapters());
@@ -294,7 +295,9 @@ export default function piExtension(pi: ExtensionAPI) {
       const result =
         f.kind === "quota"
           ? await registry.read(f.provider, quota(ctx), socket.signal, f)
-          : await subagents(f.method, f.params);
+          : f.kind === "replay_check"
+            ? replayNeedsCompaction(ctx.model, ctx.sessionManager, ctx.modelRegistry, f.target)
+            : await subagents(f.method, f.params);
       if (!socket.signal.aborted) socket.send({ ...reply, result });
     } catch (error) {
       if (!socket.signal.aborted) socket.send({ ...reply, error: String(error).slice(0, 1024) });
@@ -381,7 +384,11 @@ export default function piExtension(pi: ExtensionAPI) {
             report.ownerToolNames = names();
             socket.send({ kind: "ready", report });
           } else if (frame.kind === "call_reply") socket.resolve(frame);
-          else if (frame.kind === "quota" || frame.kind === "subagents")
+          else if (
+            frame.kind === "quota" ||
+            frame.kind === "subagents" ||
+            frame.kind === "replay_check"
+          )
             void answer(socket, frame, ctx);
         });
         await once(socket.socket, "close");

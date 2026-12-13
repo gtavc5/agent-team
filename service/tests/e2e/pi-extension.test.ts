@@ -48,6 +48,7 @@ it(
         "pi-extension.mjs",
         "pi-bash-timeout.mjs",
         "pi-transient-retry.mjs",
+        "pi-compact-low.mjs",
       ]) {
         const output = path.join(built, file);
         const map = JSON.parse(fs.readFileSync(`${output}.map`, "utf8")) as { sources: string[] };
@@ -56,7 +57,7 @@ it(
         const importsPi = /(?:require\(|import\(|from\s+)["']@earendil-works\/pi-coding-agent/.test(
           code,
         );
-        expect(importsPi).toBe(file === "pi-extension.mjs");
+        expect(importsPi).toBe(file === "pi-extension.mjs" || file === "pi-compact-low.mjs");
         if (file === "server.js") {
           expect(code).not.toMatch(
             /(?:require\(|import\(|from\s+)["']@earendil-works\/pi-(?:ai|coding-agent)/,
@@ -225,6 +226,10 @@ it(
             {
               id: "yaat-transient-retry",
               path: fs.realpathSync(path.join(dir, "pi-transient-retry.mjs")),
+            },
+            {
+              id: "yaat-compact-low",
+              path: fs.realpathSync(path.join(dir, "pi-compact-low.mjs")),
             },
             { id: "antigravity-acp", path: fs.realpathSync(fixture) },
           ],

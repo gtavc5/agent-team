@@ -89,7 +89,8 @@ export type PanelOp =
   | { kind: "steer"; id: string; until: number };
 export type PanelRequest =
   | { kind: "quota"; provider: string; force: boolean }
-  | { kind: "subagents"; method: string; params?: unknown };
+  | { kind: "subagents"; method: string; params?: unknown }
+  | { kind: "replay_check"; target: string };
 
 export function panelToolset(version: number, tools: PanelToolset | null) {
   return {

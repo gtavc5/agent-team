@@ -4,7 +4,7 @@ import type { CcpaOperation } from "../../../src/acp-proxy/limit-evidence";
 import type { CcpaProxy } from "../../../src/acp-proxy/proxy";
 import { PiProviderAdapter } from "../../../src/session/acp/adapter";
 import { PanelBridge } from "../../../src/session/panel-bridge";
-import type { PanelToolsetFrame } from "../../../src/session/panel-dispatch";
+import type { PanelRequest, PanelToolsetFrame } from "../../../src/session/panel-dispatch";
 import { PiRpcClient, type PiRpcSpawnOptions } from "../../../src/session/pi-rpc";
 import { PiSession, type PiSessionOptions } from "../../../src/session/pi";
 import type { SessionConfig, SessionState, StreamEvent } from "../../../src/session/types";
@@ -34,10 +34,15 @@ export type PiHarnessOverrides = {
   // Withhold the automatic response for this RPC command until the test
   // releases it via clients[i].respond(frame) (startup race tests).
   holdCommand?: string;
+  replayCheck?: (
+    request: Extract<PanelRequest, { kind: "replay_check" }>,
+    sessionFile: string,
+  ) => boolean;
   startupModel?: { provider: string; id: string };
   models?: Array<{
     provider: string;
     id: string;
+    api?: string;
     contextWindow?: number;
     reasoning?: boolean;
     thinkingLevelMap?: Partial<Record<string, string | null>>;
@@ -101,6 +106,17 @@ export function piHarness(
         report.requiredExtensionsRegistered = override.requiredExtensionsRegistered ?? true;
         peer.send({ kind: "ready", report });
       } else if (frame.kind === "call_reply") peer.resolve(frame);
+      else if (frame.kind === "replay_check" && override.replayCheck) {
+        try {
+          peer.send({
+            kind: "reply",
+            id: frame.id,
+            result: override.replayCheck(frame, sessionFile),
+          });
+        } catch (error) {
+          peer.send({ kind: "reply", id: frame.id, error: String(error) });
+        }
+      }
     });
     cleanup.push(() => peer.close());
     const wire: Frame[] = [];

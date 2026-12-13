@@ -14,6 +14,8 @@ import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspac
 import { closeHistory, loadAll, saveIndex, saveWorkspace } from "../../src/workspace/state";
 import type { SessionEventMeta } from "../../src/session/handle";
 import { PiRpcResponseError } from "../../src/session/pi-rpc";
+import { GeminiPoolRouter } from "../../src/quota/gemini-pools";
+import { replayNeedsCompaction } from "../../src/session/pi-replay-context";
 import { PiSession } from "../../src/session/pi";
 import { readLifecycle } from "../../src/session/lifecycle";
 import {
@@ -96,7 +98,11 @@ function assistantEnd(
   return { ...frame, message: { ...frame.message, content, stopReason, ...fields } };
 }
 
-function workspaceWithPi(h: SessionHarness, callbacks: Partial<WorkspaceCallbacks> = {}) {
+function workspaceWithPi(
+  h: SessionHarness,
+  callbacks: Partial<WorkspaceCallbacks> = {},
+  logicalModel = "mock/test",
+) {
   const registry = stubLocalRegistry("Local", {
     createSession: () => h.session,
     restoreSession: (_id, state) => PiSession.fromState(state),
@@ -105,7 +111,7 @@ function workspaceWithPi(h: SessionHarness, callbacks: Partial<WorkspaceCallback
     ...workspaceCallbacks,
     ...callbacks,
   });
-  const agent = ws.addAgent("Pi", "mock/test", "", "", { backend: "pi" });
+  const agent = ws.addAgent("Pi", logicalModel, "", "", { backend: "pi" });
   return { ws, registry, agent };
 }
 function workspaceContext(ws: Workspace) {
@@ -709,6 +715,70 @@ describe("PiSession dispatch and stream state", () => {
     expect(workspaceContext(ws)).toBeNull();
     expect(workspaceContext(Workspace.fromState(ws.getState(), registry))).toBeNull();
   });
+
+  it(
+    "applies updated Pi model filters to /model and /compact in the same session",
+    { tags: ["fast"] },
+    async () => {
+      const target = { provider: "openai-codex", id: "gpt-6.3-astra", reasoning: true };
+      const id = `${target.provider}/${target.id}`;
+      const h = harness({ models: [{ provider: "mock", id: "test" }, target] });
+      const { ws, agent } = workspaceWithPi(h, {
+        modelOptions: () => [{ id, label: "Astra", backend: "pi" }],
+      });
+      const allow = (...enabledModels: string[]) =>
+        fs.writeFileSync(
+          path.join(h.dir, "home", "settings.json"),
+          JSON.stringify({ enabledModels }),
+        );
+      allow("mock/*");
+      await h.session.ensureStarted();
+      const client = h.clients[0];
+      expect(h.session.getAvailableModels().map((m) => m.id)).toEqual(["mock/test"]);
+      await ws.sendMessage(`/model ${id}`, agent.id);
+      expect(ws.getInfo().agents[0].model).toBe("mock/test");
+      expect(ws.getMessages().at(-1)?.content).toContain("Pi model not available");
+
+      allow("openai-codex/gpt-6.3-*");
+      h.session.setPiConfig({});
+      expect(h.session.getAvailableModels().map((m) => m.id)).toEqual([id]);
+      await ws.sendMessage(`/model ${id}`, agent.id);
+      const sending = h.session.send("/compact");
+      const compact = await waitForWrite(h, "compact");
+      expect(requests(client.wire, "set_model")).toMatchObject([
+        { provider: target.provider, modelId: target.id },
+      ]);
+      client.respond(compact);
+      await expect(sending).resolves.toEqual({ disposition: "handled" });
+      await ws.sendMessage("/model mock/test", agent.id);
+      expect(ws.getInfo().agents[0].model).toBe(id);
+      expect(ws.getMessages().at(-1)?.content).toContain("Pi model not available");
+    },
+  );
+
+  it(
+    "reports a rejected Pi model change before another prompt is sent",
+    { tags: ["fast"] },
+    async () => {
+      const h = harness({
+        models: [
+          { provider: "mock", id: "test" },
+          { provider: "mock", id: "other" },
+        ],
+        holdCommand: "set_model",
+      });
+      const { ws, agent } = workspaceWithPi(h);
+      await h.session.ensureStarted();
+      await ws.sendMessage("/model mock/other", agent.id);
+      const request = await waitForWrite(h, "set_model");
+      h.clients[0].respond(request, undefined, false);
+      await vi.waitFor(() =>
+        expect(ws.getMessages().at(-1)?.content).toContain("preflight denied"),
+      );
+      await ws.sendMessage("/model", agent.id);
+      expect(ws.getMessages().at(-1)?.content).toContain("pending");
+    },
+  );
 
   it("discovers levels from each model's metadata, not the catalog session level list", async () => {
     const thinkingLevelMap = { off: null, xhigh: "extra", max: "max" };
@@ -1577,5 +1647,186 @@ describe("PiSession.setRoutedModel", { tags: ["fast"] }, () => {
     );
     expect(h.session.getState().config.model).toBeUndefined();
     expect(client.wire.find(({ type }) => type === "prompt")).toBeUndefined();
+  });
+});
+
+describe("cross-provider Pi replay", { tags: ["fast"] }, () => {
+  const target = {
+    ...ultra,
+    name: ultra.id,
+    api: "google-interactions" as const,
+    baseUrl: "https://example.invalid",
+    reasoning: false,
+    input: ["text" as const],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 1_048_576,
+    maxTokens: 1_048_576,
+  };
+  it.each([
+    "routed",
+    "manual",
+    "cold",
+    "normal",
+    "same provider",
+    "smaller window",
+    "cancelled",
+    "stopped",
+    "oversized retained tail",
+    "mistral replay",
+  ])("dispatches safely after %s selection", async (scenario) => {
+    const selected =
+      scenario === "mistral replay" ? { ...target, api: "mistral-conversations" as const } : target;
+    const previous =
+      scenario === "same provider"
+        ? selected
+        : scenario === "smaller window"
+          ? { ...target, id: "larger", contextWindow: target.contextWindow * 2 }
+          : { ...target, ...acp };
+    const source = scenario === "cold" ? target : previous;
+    const check = (request: { target: string }, file: string) =>
+      replayNeedsCompaction(
+        selected,
+        SessionManager.open(file),
+        { find: () => previous },
+        request.target,
+      );
+    const h = harness({
+      startupModel: source,
+      models: [selected, previous],
+      retire: {},
+      replayCheck: check,
+      state(config) {
+        const state = confirmed({ ...config, model: model(source) });
+        const historical = assistantEnd([{ type: "text", text: "previous answer" }], "stop", {
+          provider: previous.provider,
+          model: previous.id,
+        });
+        const block = '诊断日志：{"status":200,"message":"finished"}\n';
+        const history = Array.from({ length: scenario === "normal" ? 34 : 63 }, (_, index) =>
+          sessionMessage(`old-${index}`, index ? `old-${index - 1}` : null, {
+            role: "user",
+            content: block.repeat(1000),
+          }),
+        );
+        writeSession(state.sessionFile!, state.sessionId!, config.cwd, [
+          ...history,
+          sessionMessage("answer", history.at(-1)!.id, {
+            ...historical.message,
+            usage: { totalTokens: 207_592 },
+          }),
+          sessionMessage("kept", "answer", {
+            role: "user",
+            content: block.repeat(scenario === "oversized retained tail" ? 63_000 : 2100),
+          }),
+        ]);
+        return state;
+      },
+    });
+
+    const routed = scenario === "routed";
+    const geminiPools = routed
+      ? new GeminiPoolRouter({
+          priority: () => ["google-ai-ultra", "antigravity-acp"],
+          acpReady: () => true,
+          acpRows: () => [],
+          changed: () => {},
+        })
+      : undefined;
+    geminiPools?.setModels([acp, ultra].map((physical) => ({ id: model(physical) })));
+    const { ws, agent } = workspaceWithPi(h, { geminiPools }, model(source));
+    const accepted = vi.fn();
+    h.session.on("user_message_accepted", accepted);
+    if (scenario !== "cold") await h.session.ensureStarted();
+    if (scenario !== "cold" && scenario !== "same provider" && !routed) {
+      await ws.sendMessage(`/model ${model(target)}`, agent.id);
+      expect(ws.getInfo().agents[0].model).toBe(model(target));
+    }
+    const sending = ws.sendMessage("One user prompt", agent.id);
+
+    if (scenario !== "normal" && scenario !== "same provider") {
+      const compact = await waitForWrite(h, "compact");
+      const client = h.clients[0];
+      client.event({ ...piFrame("compaction_start"), reason: "manual" });
+      expect(ws.getMessages().flatMap((msg) => msg.events ?? [])).toContainEqual(
+        expect.objectContaining({
+          kind: "compact",
+          content: expect.stringContaining("Compacting context") as unknown,
+        }),
+      );
+      expect(promptTexts(client.wire)).toEqual([]);
+      expect(ws.getMessages().find((msg) => msg.content === "One user prompt")?.status).toBe(
+        "starting",
+      );
+      expect(accepted).not.toHaveBeenCalled();
+      expect(h.done).not.toHaveBeenCalled();
+
+      if (scenario === "cancelled" || scenario === "stopped") {
+        if (scenario === "cancelled") {
+          client.event({
+            ...piFrame("compaction_end"),
+            reason: "manual",
+            aborted: true,
+            result: undefined,
+          });
+          client.respond(compact, undefined, false);
+        } else await ws.interruptAgent(agent.id);
+        await sending;
+        expect(promptTexts(client.wire)).toEqual([]);
+        expect(accepted).not.toHaveBeenCalled();
+        expect(ws.getMessages().find((msg) => msg.content === "One user prompt")?.status).toBe(
+          "error",
+        );
+        expect(fs.readFileSync(client.sessionFile, "utf8")).not.toContain('"type":"compaction"');
+        expect(h.session.isRunning).toBe(false);
+        return;
+      }
+
+      const result = {
+        summary: "Kept history",
+        firstKeptEntryId: "kept",
+        tokensBefore: 1_180_000,
+        estimatedTokensAfter: 23,
+      };
+      fs.appendFileSync(
+        client.sessionFile,
+        JSON.stringify({
+          id: "checkpoint",
+          parentId: "kept",
+          type: "compaction",
+          timestamp: new Date().toISOString(),
+          ...result,
+        }) + "\n",
+      );
+      client.event({ ...piFrame("compaction_end"), reason: "manual", result });
+      expect(promptTexts(client.wire)).toEqual([]);
+      client.respond(compact, result);
+    }
+
+    await sending;
+    const client = h.clients[0];
+    if (scenario === "oversized retained tail") {
+      expect(ws.getMessages().find((msg) => msg.content === "One user prompt")?.status).toBe(
+        "error",
+      );
+      for (const cold of [false, true]) {
+        if (cold) await h.session.retireIdleProcess(new AbortController().signal);
+        await expect(h.session.send("Retry the input")).resolves.toMatchObject({
+          disposition: "rejected",
+          error: expect.stringContaining("retained Pi context exceeds") as unknown,
+        });
+      }
+      expect(h.clients.flatMap(({ wire }) => promptTexts(wire))).toEqual([]);
+      expect(h.clients.flatMap(({ wire }) => requests(wire, "compact"))).toHaveLength(1);
+      return;
+    }
+    expect(promptTexts(client.wire)).toEqual(["One user prompt"]);
+    if (scenario === "normal" || scenario === "same provider")
+      expect(requests(client.wire, "compact")).toEqual([]);
+    client.event(piFrame("agent_start"));
+    client.event(capturedUserEnd("One user prompt"));
+    finishRecordedAssistant(client.event);
+    expect(accepted).toHaveBeenCalledOnce();
+    expect(h.session.isRunning).toBe(false);
+    expect(ws.getMessages().find((msg) => msg.content === "One user prompt")?.status).toBe("done");
   });
 });

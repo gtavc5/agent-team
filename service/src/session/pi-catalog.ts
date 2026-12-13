@@ -1,3 +1,4 @@
+import { statelessPiReplay } from "./pi-token-estimate";
 import { ACP } from "../acp-provider/constants";
 import * as path from "node:path";
 import { readJson } from "../storage/atomic-write";
@@ -47,7 +48,10 @@ function metadata(model: Model): PiAvailableModel {
 }
 
 export class PiCatalog {
-  models: PiAvailableModel[] = [];
+  private agentDir?: string;
+  private available: PiAvailableModel[] = [];
+  private filtered?: PiAvailableModel[];
+  private replayModels = new Set<string>();
   applied?: string;
   effort?: string;
   levels?: string[];
@@ -60,19 +64,41 @@ export class PiCatalog {
     });
     this.commands = [compact, ...native];
 
+    this.agentDir = agentDir;
+    this.available = models.map(metadata);
+    this.replayModels = new Set(
+      models
+        .filter(({ provider, api }) => statelessPiReplay(provider, api))
+        .map(({ provider, id }) => `${provider}/${id}`),
+    );
+    this.invalidateFilter();
+    if (catalogOnly && models.length && !this.models.length)
+      throw new PiModelsFilteredError("No Pi models matched enabledModels");
+  }
+
+  // A config reload changes the allowlist without restarting the live Pi process.
+  invalidateFilter() {
+    this.filtered = undefined;
+  }
+
+  get models() {
+    if (this.filtered) return this.filtered;
+    if (!this.agentDir) return this.available;
     const { enabledModels: filters } =
-      readJson<{ enabledModels?: unknown }>(agentDir, "settings.json") ?? {};
-    this.models = models.map(metadata);
+      readJson<{ enabledModels?: unknown }>(this.agentDir, "settings.json") ?? {};
     if (Array.isArray(filters) && filters.length) {
       // path.matchesGlob treats '/' as a directory separator, so flatten provider/model
       // separators first so a single '*' wildcard can span across 'provider/model'.
       const flat = (id: string) => id.replaceAll("/", ":");
       const match = (id: string) =>
         filters.some((p) => typeof p === "string" && path.matchesGlob(flat(id), flat(p)));
-      this.models = this.models.filter((m) => match(m.id) || match(m.modelId));
-    }
-    if (catalogOnly && models.length && !this.models.length)
-      throw new PiModelsFilteredError("No Pi models matched enabledModels");
+      this.filtered = this.available.filter((m) => match(m.id) || match(m.modelId));
+    } else this.filtered = this.available;
+    return this.filtered;
+  }
+
+  replaysContext(id: string) {
+    return this.replayModels.has(id);
   }
 
   find(id = this.applied) {

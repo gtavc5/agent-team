@@ -56,6 +56,7 @@ type Engine = {
   acpBoundarySteer: boolean;
   acpTarget?: AcpProcessTarget;
   applying?: Promise<void>;
+  replayModel?: string;
 };
 
 function resolvePackageRoot(entryPath: string): string {
@@ -120,7 +121,7 @@ type Life =
   | { phase: "idle" }
   | { phase: "starting"; boot: Promise<void>; cancel?: () => Promise<void> }
   | { phase: "ready"; engine: Engine }
-  | { phase: "running" | "compacting"; engine: Engine; turn: Turn }
+  | { phase: "running" | "compacting" | "precompacting"; engine: Engine; turn: Turn }
   | { phase: "closing"; closed: Promise<void>; isolating?: boolean };
 
 // Owns one `pi --mode rpc` process paired with an authenticated PanelBridge TCP
@@ -337,20 +338,33 @@ export class PiSession extends HostSessionBase {
 
   setPiConfig = (config: Partial<host.SessionConfig>) => {
     Object.assign(this.config, config);
+    this.catalog.invalidateFilter();
   };
 
   setModel(model: string, effort?: string) {
-    const next = this.catalog.find(model)?.id ?? model;
+    const switching = this.engine && model !== this.config.model;
+    if (switching) this.catalog.invalidateFilter();
+    const selected = this.catalog.find(model);
+    if (switching && !selected) throw Error(`Pi model not available: ${model}`);
+    const next = selected?.id ?? model;
     if (next !== this.config.model) this.routed = false;
     this.config.model = next;
     this.config.effort = effort;
     if (this.life.phase === "ready" && !this.opening && !this.routing) {
       const generation = this.generation;
       void this.applyOptions(this.life.engine)
-        .catch(() => undefined)
-        .finally(() => {
+        .then(() => {
           if (this.generation === generation && this.life.phase === "ready")
             this.emit("config_applied");
+        })
+        .catch((error: unknown) => {
+          if (this.generation !== generation || this.config.model !== next) return;
+          const reason = error instanceof Error ? error.message : String(error);
+          this.event({
+            kind: "notice",
+            level: "warning",
+            content: `Could not apply Pi settings for ${next}: ${reason}`,
+          });
         });
     }
   }
@@ -364,6 +378,7 @@ export class PiSession extends HostSessionBase {
       throw Error("Pi is not idle for a routed model change");
     if (this.life.phase !== "idle" && this.life.phase !== "ready")
       throw Error("Pi is not ready for a routed model change");
+    if (this.engine && model !== this.catalog.applied) this.catalog.invalidateFilter();
     const target = { model: this.catalog.find(model)?.id ?? model, effort };
     if (this.life.phase === "ready") {
       const engine = this.life.engine;
@@ -443,6 +458,7 @@ export class PiSession extends HostSessionBase {
     const id = (this.sessionId ??= randomUUID());
     if (this.native) verifySessionHeader(this.native, cwd);
 
+    const resuming = !!this.file;
     const args = this.file ? ["--session", this.file] : ["--session-dir", dir, "--session-id", id];
     const home = c.piAgentDir ? undefined : prepareControlledPiAgentHome(c, layout.root);
     const agentDir = c.piAgentDir ?? home!.piAgentDir;
@@ -577,7 +593,7 @@ export class PiSession extends HostSessionBase {
       const { rpcFactory } = options;
       const spawnOptions = { binary, cwd, env, args };
       rpc = rpcFactory ? rpcFactory(spawnOptions) : PiRpcClient.spawn(spawnOptions);
-      const engine = { rpc, key, token, acpBoundarySteer, acpTarget };
+      const engine: Engine = { rpc, key, token, acpBoundarySteer, acpTarget };
       if (this.life.phase === "starting") this.life.cancel = cancel;
 
       // Pi creates the session JSONL file lazily on the first persisted message; harden it once it appears.
@@ -627,6 +643,7 @@ export class PiSession extends HostSessionBase {
         if (generation !== this.generation) throw new Error("Pi startup identity mismatch");
       }
 
+      if (!resuming) engine.replayModel = this.catalog.applied;
       this.set({ phase: "ready", engine });
       this.emit("commands", this.catalog.commands);
       this.emit("thinking_levels");
@@ -669,6 +686,9 @@ export class PiSession extends HostSessionBase {
       if (this.opening !== turn || this.life.phase !== "ready" || this.engine !== engine)
         throw new Error("Pi is already processing a turn");
 
+      if (!compact) await this.precompactReplay(engine, turn, envelope);
+      if (this.opening !== turn || this.engine !== engine || (this.turn && this.turn !== turn))
+        throw new Error("Prompt dispatch cancelled");
       const wire = encodePrompt(envelope, engine.token);
       this.set({ phase: compact ? "compacting" : "running", engine, turn });
       const onBeforeWrite = () => {
@@ -710,6 +730,7 @@ export class PiSession extends HostSessionBase {
       const disposition = receipt?.disposition;
       if (disposition === "started") return { disposition };
       if (disposition !== "handled") throw new Error("Pi returned an unknown prompt disposition");
+      engine.replayModel = undefined; // An extension command can change the active branch.
       this.releasePrompt(turn);
       return envelope.panelContext !== undefined
         ? rejected("Pi did not run the paired prompt")
@@ -731,6 +752,53 @@ export class PiSession extends HostSessionBase {
         this.syncRunState();
       }
     }
+  }
+
+  private async precompactReplay(engine: Engine, turn: Turn, envelope: host.PromptEnvelope) {
+    const target = this.catalog.applied;
+    if (!target || target === engine.replayModel || !this.catalog.replaysContext(target)) return;
+    const command = envelope.panelContext === undefined && /^\/([^\s]+)/.exec(envelope.text);
+    if (
+      command &&
+      this.catalog.commands.some(
+        ({ name, source }) => source === "extension" && name === command[1],
+      )
+    )
+      return;
+
+    const current = () => {
+      if (this.opening !== turn || this.engine !== engine || this.catalog.applied !== target)
+        throw new Error("Prompt dispatch cancelled");
+    };
+    const checkReplay = async () => {
+      const result = await this.bridge.request(engine.key, {
+        kind: "replay_check",
+        target,
+      });
+      current();
+      if (typeof result !== "boolean") throw new Error("Pi replay estimation returned no result");
+      return result;
+    };
+    const needsCompaction = await checkReplay();
+    if (this.life.phase !== "ready") throw new Error("Pi is already processing a turn");
+    if (needsCompaction) {
+      // Compaction writes only a checkpoint. The delivery fence belongs to the prompt below.
+      this.set({ phase: "precompacting", engine, turn });
+      try {
+        await engine.rpc.call("compact", undefined, {
+          timeoutMs: 15 * 60_000,
+          onBeforeWrite: current,
+        });
+        current();
+      } catch (error) {
+        if (!(error instanceof PiRpcResponseError) && this.turn === turn && this.engine === engine)
+          await this.close("Pi pre-dispatch compaction did not complete");
+        throw error;
+      }
+      if (await checkReplay())
+        throw new Error("The retained Pi context still exceeds the replay budget after compaction");
+    }
+    engine.replayModel = target;
   }
 
   private beginProviderTurn() {
@@ -930,7 +998,7 @@ export class PiSession extends HostSessionBase {
     }
 
     const msg = obj(f.message);
-    if (!turn) return;
+    if (!turn || this.life.phase === "precompacting") return;
 
     if (f.type === "message_start" && msg.role === "assistant") {
       const provider = str(msg.provider);
@@ -1015,6 +1083,16 @@ export class PiSession extends HostSessionBase {
         turn.reply.update(i, `${b.type}_end`, str(b[b.type]) ?? "", this.event);
     });
     const message = msg as unknown as AssistantMessage;
+    const { totalTokens, input, output, cacheRead, cacheWrite } = obj(message.usage);
+    this.engine!.replayModel =
+      message.provider &&
+      message.model &&
+      message.stopReason !== "error" &&
+      message.stopReason !== "aborted" &&
+      (Number(totalTokens) ||
+        Number(input) + Number(output) + Number(cacheRead) + Number(cacheWrite)) > 0
+        ? `${message.provider}/${message.model}`
+        : undefined;
     if (message.provider === ACP || str(msg.api) === ACP) this.acpBound = true;
     turn.stoppedMessage = message.stopReason === "stop" ? message : undefined;
     const classified = message.stopReason === "error" ? this.provider.classify(message) : undefined;
@@ -1232,6 +1310,7 @@ export class PiSession extends HostSessionBase {
     const engine = this.engine;
     if (!engine || !this.turn) return Promise.resolve(false);
     if (this.stopping) return this.stopping;
+    if (this.life.phase === "precompacting") return this.stopProcess().then(() => true);
     const timeoutMs = this.options.interruptTimeoutMs ?? 2000;
     const interrupt = async () => {
       const settled = once(this, "done", { signal: AbortSignal.timeout(timeoutMs) });
@@ -1257,7 +1336,7 @@ export class PiSession extends HostSessionBase {
   }
 
   private async stopProcess() {
-    if (this.turn) this.settle(this.turn, true);
+    if (this.turn && this.life.phase !== "precompacting") this.settle(this.turn, true);
     if (this.turn?.settling) {
       const owner = this.engine;
       await once(this, "done");
@@ -1311,7 +1390,7 @@ export class PiSession extends HostSessionBase {
       turn = this.turn;
     this.children.endForeground();
     if (this.opening && this.opening !== turn) this.uncertain(this.opening, reason);
-    if (turn && !isolate) {
+    if (turn && !isolate && this.life.phase !== "precompacting") {
       turn.steerCycleId = undefined;
       this.syncSteerTurn();
       for (const [toolUseId, call] of turn.tools)

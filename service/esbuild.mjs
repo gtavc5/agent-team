@@ -78,6 +78,7 @@ const builds = [
     entryPoints: {
       "pi-extension": "src/session/pi-extension.ts",
       "pi-bash-timeout": "src/session/pi-bash-timeout.ts",
+      "pi-compact-low": "src/session/pi-compact-low.ts",
       "pi-transient-retry": "src/session/pi-transient-retry.ts",
       "pi-antigravity-acp-sdk": "src/acp-provider/sdk.ts",
       "agy-acp-supervisor": "src/acp-provider/acp/supervisor.mjs",
