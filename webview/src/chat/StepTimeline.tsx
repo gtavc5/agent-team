@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { type StreamEvent } from "../domain/client";
 import { toolNameOf } from "../state/stream";
 import { telemetryTarget } from "../ui/telemetryEvents";
-import { timelineBlocks, type TimelineBlock } from "./events";
+import { timelineBlocks, type TimelineBlock, type TimelineEvent } from "./events";
 import {
   TranscriptChoiceScope,
   useResetTranscriptChoices,
@@ -92,7 +92,7 @@ function StepBox({
   onLoadDetails,
   defaultOpen = false,
 }: {
-  events: StreamEvent[];
+  events: TimelineEvent[];
   live?: string;
   liveSince?: number;
   onLoadDetails?: () => void;

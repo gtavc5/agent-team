@@ -1,3 +1,4 @@
+import { messageProse } from "../../../shared/reply-workflow";
 import * as path from "path";
 import {
   clipAsidePreview,
@@ -405,7 +406,7 @@ export class WorkspaceHub {
           ...(agent?.model ? { agentModel: agent.model } : {}),
           ...(agent?.avatar !== undefined && { agentAvatar: agent.avatar }),
           ...(agent?.color !== undefined && { agentColor: agent.color }),
-          content: msg.content,
+          content: messageProse(msg),
           contextMode,
           ...(forkedFromAgentId ? { forkedFromAgentId } : {}),
           ...(asked ? { asked } : {}),
@@ -435,6 +436,7 @@ export class WorkspaceHub {
         const anchorIdx = parent.messages.findIndex((m) => m.id === asideState.anchorMessageId);
         const anchorMsg = anchorIdx >= 0 ? parent.messages[anchorIdx] : undefined;
         if (anchorMsg) {
+          if (anchorPreview === anchorMsg.content) anchorPreview = messageProse(anchorMsg);
           if (anchorMsg.kind === "agent") {
             anchorAuthor =
               (anchorMsg.agentId && parent.agents.get(anchorMsg.agentId)?.info.name) ||

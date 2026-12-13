@@ -84,9 +84,14 @@ function spawnToolUseIds(events: StreamEvent[]): Set<string> {
   return ids;
 }
 
-function isOrdinary(e: StreamEvent, spawns: Set<string>): boolean {
+export type TimelineEvent = StreamEvent & { workflowScript?: string };
+
+function isOrdinary(e: TimelineEvent, spawns: Set<string>): boolean {
   if (isSubagentEvent(e) || isBannerEvent(e) || panelAction(e) || isScheduleCreate(e)) return false;
-  return !(e.kind === "tool_use" && e.toolUseId != null && spawns.has(e.toolUseId));
+  // Child cards show their own tasks. The parent workflow call owns its script.
+  return (
+    !!e.workflowScript || !(e.kind === "tool_use" && e.toolUseId != null && spawns.has(e.toolUseId))
+  );
 }
 
 export function splitEvents(events: StreamEvent[]): {
@@ -105,18 +110,18 @@ export function splitEvents(events: StreamEvent[]): {
 // boundary that sits where it happened. A subagent sits where it started;
 // its later progress/done events fold into that card.
 export type TimelineBlock =
-  | { kind: "steps"; events: StreamEvent[] }
+  | { kind: "steps"; events: TimelineEvent[] }
   | { kind: "banner"; ev: StreamEvent }
   | { kind: "action"; ev: StreamEvent; action: string }
   | { kind: "schedule"; ev: StreamEvent }
   | { kind: "subagent"; ev: StreamEvent };
 
-export function timelineBlocks(events: StreamEvent[]): TimelineBlock[] {
+export function timelineBlocks(events: TimelineEvent[]): TimelineBlock[] {
   const folded = foldSubagents(events);
   const spawns = spawnToolUseIds(events);
   const placed = new Set<string>();
   const blocks: TimelineBlock[] = [];
-  let run: StreamEvent[] = [];
+  let run: TimelineEvent[] = [];
   const flush = () => {
     if (run.length > 0) blocks.push({ kind: "steps", events: run });
     run = [];

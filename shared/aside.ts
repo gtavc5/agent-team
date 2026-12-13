@@ -1,3 +1,5 @@
+import type { StreamEvent } from "./stream-events";
+import { messageProse } from "./reply-workflow";
 export type ReadOnlyEnforcement = "hard" | "advisory";
 
 export type AsideContextMode = "fresh" | "fork";
@@ -514,6 +516,7 @@ export interface AsideSummaryMessage {
   queuedFor?: string;
   replyTo?: string;
   content: string;
+  events?: readonly StreamEvent[];
   timestamp: number;
   status: string;
   localCommand?: boolean;
@@ -665,8 +668,9 @@ export function computeAsideSummary(
       continue;
     }
     if (m.kind === "agent") {
+      const prose = messageProse(m);
       if (isAcceptedAsideReply(m)) {
-        latestAgentPreview = clipAsidePreview(m.content);
+        latestAgentPreview = clipAsidePreview(prose);
         if (m.agentId) {
           const agent = agentById.get(m.agentId);
           if (agent) {
@@ -678,7 +682,7 @@ export function computeAsideSummary(
               ...(agent.avatar !== undefined ? { agentAvatar: agent.avatar } : undefined),
               ...(agent.color !== undefined ? { agentColor: agent.color } : undefined),
               timestamp: m.timestamp,
-              preview: clipAsidePreview(m.content, 120),
+              preview: clipAsidePreview(prose, 120),
             };
             lastReplyByAdvisor[agent.name] = entry;
             if (agent.model) {
@@ -686,8 +690,8 @@ export function computeAsideSummary(
             }
           }
         }
-      } else if (m.status === "streaming" && m.content.trim()) {
-        latestFallbackPreview = clipAsidePreview(m.content);
+      } else if (m.status === "streaming" && prose.trim()) {
+        latestFallbackPreview = clipAsidePreview(prose);
       }
     }
   }

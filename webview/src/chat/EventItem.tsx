@@ -8,6 +8,7 @@ import { formatDuration, formatRunTime } from "../ui/format";
 import { PlainText } from "../ui/PlainText";
 import { telemetryTarget } from "../ui/telemetryEvents";
 import { CodeBlock, CopyButton, FileRefCode, MdBlock, StreamingMdBlock } from "./markdown";
+import type { TimelineEvent } from "./events";
 import { BannerItem } from "./TimelineBanners";
 import { useTranscriptChoice } from "./transcriptChoices";
 
@@ -123,7 +124,7 @@ export const EventItem = memo(function EventItem({
   onLoadDetails,
   liveThinking = false,
 }: {
-  ev: StreamEvent;
+  ev: TimelineEvent;
   liveThinking?: boolean;
   // Set while the message is a summary: called on first expand so the
   // bodies get fetched.
@@ -308,6 +309,11 @@ export const EventItem = memo(function EventItem({
               label="Hide details"
               action="trace.tool_toggle"
             />
+          )}
+          {ev.workflowScript && (
+            <div className="event-content">
+              <MdBlock>{ev.workflowScript}</MdBlock>
+            </div>
           )}
           {hasResult && resultOpen && ev.toolResult != null && (
             <div className="event-content event-result">

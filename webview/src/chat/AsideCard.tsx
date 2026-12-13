@@ -1,3 +1,4 @@
+import { messageProse } from "../../../shared/reply-workflow";
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import {
   isAcceptedAsideReply,
@@ -41,7 +42,7 @@ function collectBundleSources(aside: Workspace): AsideQuoteSource[] {
         agentName: agent.name,
         agentAvatar: agent.avatar,
         agentColor: agent.color,
-        content: msg.content,
+        content: messageProse(msg),
         ...(contextMode ? { contextMode } : {}),
       });
       continue;

@@ -1,5 +1,5 @@
 import type { CodexAuthState, ModelOption } from "../domain/client";
-export { modelLabels, parseModelId, shortModel } from "../../../shared/models";
+export { modelLabels, parseModelId, sharedGeminiSlug, shortModel } from "../../../shared/models";
 
 export const CODEX_SETUP_VALUE = "__codex_setup__";
 

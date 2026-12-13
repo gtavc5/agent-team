@@ -1,18 +1,22 @@
+import { replyWorkflowPresentation } from "../../../shared/reply-workflow";
 import { isBackgroundToolActivity } from "../../../shared/stream-events";
 import { type StreamEvent } from "../domain/client";
 
-type Segment = { text: string; events: StreamEvent[] };
+import type { TimelineEvent } from "./events";
+
+type Segment = { text: string; events: TimelineEvent[] };
 
 export function messageSegments(body: string, detailEvents: StreamEvent[], streaming: boolean) {
   // Interleaved segments, using contentOffset to split msg.content. One
   // layout whatever has arrived so far: switching shapes when the first text
   // lands would remount the step boxes and fold whatever the reader opened.
   const segments: Segment[] = [];
+  const { scripts, prose } = replyWorkflowPresentation(body, detailEvents, streaming);
   // A thinking block that starts now lands at the current end of the text:
   // with the last events if no text followed them.
   let joinsLastEvents = false;
   if (detailEvents.length === 0 && body) {
-    segments.push({ text: body, events: [] });
+    segments.push({ text: prose(), events: [] });
   } else if (detailEvents.length > 0) {
     // Events without an offset (older logs, error events) belong after all
     // the text rather than nowhere; subagent lifecycle events always sit
@@ -53,12 +57,17 @@ export function messageSegments(body: string, detailEvents: StreamEvent[], strea
 
     let prevOff = 0;
     for (const off of uniqueOffsets) {
-      const text = body.substring(prevOff, off).trim();
-      const evtsAtOff = detailEvents.filter((e) => offsetOf(e) === off);
+      const text = prose(prevOff, off).trim();
+      const evtsAtOff = detailEvents
+        .filter((e) => offsetOf(e) === off)
+        .map((e) => {
+          const workflowScript = scripts.get(e);
+          return workflowScript ? { ...e, workflowScript } : e;
+        });
       segments.push({ text, events: evtsAtOff });
       prevOff = off;
     }
-    const trailing = body.substring(prevOff).trim();
+    const trailing = prose(prevOff).trim();
     if (trailing || streaming) {
       segments.push({ text: trailing, events: [] });
     }
@@ -70,5 +79,5 @@ export function messageSegments(body: string, detailEvents: StreamEvent[], strea
     if (segments.length === 0) segments.push({ text: "", events: [] });
     tailAt = joinsLastEvents ? segments.length - 2 : segments.length - 1;
   }
-  return { segments, tailAt };
+  return { segments, tailAt, prose: prose() };
 }

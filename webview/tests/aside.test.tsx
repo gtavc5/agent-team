@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { act, cleanup, fireEvent, render } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, within } from "@testing-library/react";
 import {
   ASIDE_GUEST_LIMIT,
   ASIDE_GUEST_POOL,
@@ -467,13 +467,14 @@ describe("Message-Anchored Aside v11", () => {
   });
 
   it("supports model-first draft aside scope, inline effort, modelId-keyed carry-forward dismissal, and draft-to-live transition", async () => {
+    const carbonAlias = "google-ai-ultra/gemini-4-carbon";
     const allen = presetAgent("a1", "Allen", "openai-codex/gpt-5.4");
     const perseus = presetAgent("adv-p0", "Perseus", "claude-opus-5-5");
     const laffey = presetAgent("adv-l0", "Laffey", "claude-sonnet-5-5");
     const denia = adv("adv-ly0", "Denia", {
       avatar: "avatars/Denia.jpg",
       color: "#FBBF24",
-      model: "gemini-4-carbon",
+      model: carbonAlias,
     });
     const parent = workspace("w1", { name: "fix-lock", agents: [allen] });
 
@@ -514,11 +515,11 @@ describe("Message-Anchored Aside v11", () => {
               agentColor: "#D8A0D8",
             },
           ),
-          "gemini-4-carbon": lastReply(
+          [carbonAlias]: lastReply(
             "pr3",
             "adv-ly0",
             "Denia",
-            "gemini-4-carbon",
+            carbonAlias,
             1_700_000_600_000,
             "Prior Carbon conclusion",
             {
@@ -532,7 +533,17 @@ describe("Message-Anchored Aside v11", () => {
 
     const app = bootProjectApp([parent], [], "w1", {
       asides: [priorAside],
-      config: asideTestConfig(models, true),
+      config: asideTestConfig(
+        models.flatMap((model) =>
+          model.id === "gemini-4-carbon"
+            ? [
+                modelOpt("antigravity-acp/gemini-4-carbon", "gemini 4 carbon (antigravity-acp)"),
+                { ...model, id: carbonAlias, label: "gemini 4 carbon (google-ai-ultra)" },
+              ]
+            : [model],
+        ),
+        true,
+      ),
     });
 
     const m0 = rMsg("m0", "a1", "Earlier message", 100);
@@ -629,7 +640,7 @@ describe("Message-Anchored Aside v11", () => {
       expect.objectContaining({ name: "Laffey", model: "claude-sonnet-5-5", carryForward: true }),
       expect.objectContaining({
         name: "Denia",
-        model: "gemini-4-carbon",
+        model: carbonAlias,
         avatar: "avatars/Denia.jpg",
         effort: "high",
         carryForward: true,
@@ -645,7 +656,7 @@ describe("Message-Anchored Aside v11", () => {
       agents: [
         adv("adv1", "Perseus", { avatar: "avatars/Perseus.jpg", model: "claude-opus-5-5" }),
         adv("adv2", "Laffey", { avatar: "avatars/Laffey.jpg", model: "claude-sonnet-5-5" }),
-        adv("adv3", "Ayanami", { avatar: "avatars/Ayanami.jpg", model: "gemini-4-carbon" }),
+        adv("adv3", "Ayanami", { avatar: "avatars/Ayanami.jpg", model: carbonAlias }),
         presetAgent("adv4", "Shorekeeper", "antigravity-acp/gemini-3-pro"),
       ],
       aside: makeAsideInfo("w1", "m1", { advisoryReadOnly: true }),
@@ -1495,6 +1506,41 @@ describe("Message-Anchored Aside v11", () => {
     ...extra,
   });
   const allenForkable = () => presetAgent("a1", "Allen", "openai-codex/gpt-5.4", { backend: "pi" });
+  it("keeps a picked Gemini pool alias until deselected and offers forks on the parent model", () => {
+    const presetModel = "antigravity-acp/gemini-4-neon";
+    const parentModel = "google-ai-ultra/gemini-4-neon";
+    const allen = { ...allenForkable(), model: presetModel };
+    const { app } = bootAnchoredAside({
+      parentAgents: [allen],
+      history: [rMsg("m1", "a1", "Anchor", 100)],
+      noAside: true,
+      bootFields: {
+        config: {
+          ...asideTestConfig([
+            modelOpt(presetModel, "gemini 4 neon (antigravity-acp)"),
+            modelOpt(parentModel, "gemini 4 neon (google-ai-ultra)"),
+          ]),
+          presets: [preset(allen.name, allen.color, presetModel)],
+        },
+      },
+    });
+
+    clickButton(app, "Ask aside");
+    clickButton(app, /gemini 4 neon.*Allen/);
+    app.recv({ type: "agent_updated", workspaceId: "w1", agent: { ...allen, model: parentModel } });
+    const picker = within(app.getByRole("region", { name: "Select aside models" }));
+    expect(picker.getAllByRole("button", { name: /gemini 4 neon/ })).toHaveLength(2);
+    fireEvent.click(picker.getByRole("button", { name: /gemini 4 neon/, pressed: true }));
+
+    const parentRow = picker.getByRole("button", { name: /gemini 4 neon/ });
+    expect(parentRow.textContent).toContain("Allen");
+    fireEvent.click(parentRow);
+    clickButton(app, "Fresh context. Switch to fork context");
+    expect(
+      app.getByRole("button", { name: "Fork context active. Switch to fresh context" }),
+    ).toBeTruthy();
+  });
+
   const LIVE_ANCHOR = { messageId: "m1", agentId: "a1", author: "Allen", content: "Anchor" };
   const bootLivePicker = (opts: AsideBootOpts = {}) => {
     const booted = bootAnchoredAside({
@@ -1586,13 +1632,16 @@ describe("Message-Anchored Aside v11", () => {
         history: [badAnchor],
       });
       clickButton(appBad, /gpt 5\.4/i);
-      expect(ctxToggle(appBad, "gpt 5.4")).toBeNull();
+      expect(ctxToggle(appBad, "gpt 5.4")).toMatchObject({
+        disabled: true,
+        title: "Fork requires a completed, uninterrupted reply",
+      });
     }
   });
 
   it("stale fork picks stay marked is-fork-stale in draft and live (incl. removed models) until switched to fresh", () => {
     for (const mode of ["draft", "live"] as const)
-      for (const trigger of ["moved-on", "removed"] as const) {
+      for (const trigger of ["backend-changed", "removed"] as const) {
         reboot();
         const allen = allenForkable();
         const app =
@@ -1600,12 +1649,11 @@ describe("Message-Anchored Aside v11", () => {
         clickButton(app, /gpt 5\.4/i);
         fireEvent.click(ctxToggle(app, "gpt 5.4")!);
         app.recv(
-          trigger === "moved-on"
+          trigger === "backend-changed"
             ? {
-                type: "agent_busy",
+                type: "agent_updated",
                 workspaceId: "w1",
-                agentId: allen.id,
-                streamAt: Date.now(),
+                agent: { ...allen, backend: "codex" },
               }
             : {
                 type: "models_update",
@@ -1615,7 +1663,15 @@ describe("Message-Anchored Aside v11", () => {
         const stale = ctxToggle(app, "gpt 5.4")!;
         expect(stale.classList.contains("is-fork-stale")).toBe(true);
         fireEvent.click(stale);
-        expect(ctxToggle(app, "gpt 5.4")).toBeNull();
+        const fresh = ctxToggle(app, "gpt 5.4");
+        if (trigger === "removed") {
+          expect(fresh).toMatchObject({
+            disabled: true,
+            title: "The author's model is unavailable",
+          });
+        } else {
+          expect(fresh).toBeNull();
+        }
         expect(modelRow(app, "gpt 5.4")?.classList.contains("selected")).toBe(true);
         if (mode === "draft")
           expect(scopeChip(app, "gpt 5.4")?.querySelector(".aside-scope-chip-context")).toBeNull();
@@ -1778,7 +1834,7 @@ describe("Message-Anchored Aside v11", () => {
     expect([store.getSnapshot().asideScope, store.isAsideInviting]).toEqual([null, false]);
   });
 
-  it("fork toggle derives directly from Pi backend, idle state, and context-clear boundaries without forkableSessionId", () => {
+  it("keeps the historical fork toggle enabled while busy and explains why it becomes disabled after clear", () => {
     const app = bootDraftPicker({
       parentAgents: [
         presetAgent("a1", "Allen", "openai-codex/gpt-5.4", { backend: "pi", busy: true }),
@@ -1786,9 +1842,10 @@ describe("Message-Anchored Aside v11", () => {
       history: [rMsg("m1", "a1", "Anchor", 100)],
     });
     clickButton(app, /gpt 5\.4/i);
-    expect(ctxToggle(app, "gpt 5.4")).toBeNull();
-    app.recv({ type: "agent_idle", workspaceId: "w1", agentId: "a1" });
-    expect(ctxToggle(app, "gpt 5.4")).not.toBeNull();
+    expect(ctxToggle(app, "gpt 5.4")?.disabled).toBe(false);
+    fireEvent.click(ctxToggle(app, "gpt 5.4")!);
+    expect(ctxLabel(app, "gpt 5.4")).toBe("fork");
+    fireEvent.click(ctxToggle(app, "gpt 5.4")!);
     const ctxMsg = { ...rMsg("c1", "a1", "Ctx", 200), localCommand: true };
     app.recv({ type: "new_message", workspaceId: "w1", message: ctxMsg });
     expect(ctxToggle(app, "gpt 5.4")).not.toBeNull();
@@ -1808,10 +1865,13 @@ describe("Message-Anchored Aside v11", () => {
         status: "done",
       },
     });
-    expect(ctxToggle(app, "gpt 5.4")).toBeNull();
+    const toggle = ctxToggle(app, "gpt 5.4")!;
+    const reason = "The author's context was cleared after this reply";
+    expect(toggle).toMatchObject({ disabled: true, title: reason });
+    expect(toggle.getAttribute("aria-label")).toBe(reason);
   });
 
-  it("historical message fork enables toggle on an earlier clean reply and marks staged fork stale when author goes busy, switches backend, or clears context", () => {
+  it("historical message fork enables toggle on an earlier clean reply and marks staged fork stale when the author switches backend or clears context", () => {
     const allen = allenForkable();
     const history = [
       rMsg("m1", "a1", "Earlier clean reply", 100, { model: "openai-codex/gpt-5.4" }),
@@ -1819,7 +1879,6 @@ describe("Message-Anchored Aside v11", () => {
       rMsg("m3", "a1", "Later reply", 300, { model: "openai-codex/gpt-5.4" }),
     ];
     for (const frame of [
-      { type: "agent_busy", workspaceId: "w1", agentId: "a1", streamAt: 400 },
       { type: "agent_updated", workspaceId: "w1", agent: { ...allen, backend: "codex" as const } },
       {
         type: "new_message",
@@ -1843,12 +1902,12 @@ describe("Message-Anchored Aside v11", () => {
       app.recv(frame);
       const stale = ctxToggle(app, "gpt 5.4")!;
       expect(stale.classList.contains("is-fork-stale")).toBe(true);
-      expect(stale.getAttribute("aria-label")).toBe(
-        "Fork is no longer available for this message — click to switch to fresh",
-      );
-      expect(stale.title).toBe(
-        "Fork is no longer available for this message — click to switch to fresh",
-      );
+      const reason =
+        frame.type === "new_message"
+          ? "The author's context was cleared after this reply"
+          : "Fork is no longer available for this message";
+      expect(stale.title).toBe(`${reason} — click to switch to fresh`);
+      expect(stale.getAttribute("aria-label")).toBe(stale.title);
     }
   });
 

@@ -179,7 +179,7 @@ export function AsideTurnRow({
   const detailEvents = events.filter(
     (e) => e.kind !== "text" && e.kind !== "text_delta" && e.kind !== "thinking_delta",
   );
-  const { segments, tailAt } = messageSegments(body, detailEvents, streaming);
+  const { segments, tailAt, prose } = messageSegments(body, detailEvents, streaming);
   const liveSince = msg.liveThinkingSince;
   const headerLiveSince = advisor?.activity ? undefined : liveSince;
   const liveBlock = headerLiveSince != null ? (msg.liveThinking ?? "") : msg.closingThinking;
@@ -212,7 +212,7 @@ export function AsideTurnRow({
         className="aside-advisor-menu-item"
         onClick={() => {
           onCloseMenu();
-          onQuoteSingle(aside, msg);
+          onQuoteSingle(aside, prose === body ? msg : { ...msg, content: prose });
         }}
       >
         Quote this reply
@@ -221,10 +221,10 @@ export function AsideTurnRow({
         type="button"
         role="menuitem"
         className="aside-advisor-menu-item"
-        disabled={!body.trim()}
+        disabled={!prose.trim()}
         onClick={() => {
           onCloseMenu();
-          void copyText(body);
+          void copyText(prose);
         }}
       >
         Copy
@@ -325,14 +325,14 @@ export function AsideTurnRow({
                       title="Quote this reply"
                       onClick={(e) => {
                         e.stopPropagation();
-                        onQuoteSingle(aside, msg);
+                        onQuoteSingle(aside, prose === body ? msg : { ...msg, content: prose });
                       }}
                     >
                       ↩
                     </button>
                   )}
-                  {COPYABLE_STATUSES.has(msg.status) && body.trim() && (
-                    <CopyButton className="btn-copy-message" label="Copy" text={() => body} />
+                  {COPYABLE_STATUSES.has(msg.status) && prose.trim() && (
+                    <CopyButton className="btn-copy-message" label="Copy" text={() => prose} />
                   )}
                   <div className="aside-advisor-menu-wrap">
                     <button

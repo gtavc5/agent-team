@@ -33,7 +33,7 @@ export function MessageActions({
         {...telemetryTarget("chat.quote")}
         aria-label="Quote this message"
         title="Quote this message"
-        onClick={() => onQuote(msg)}
+        onClick={() => onQuote(body === msg.content ? msg : { ...msg, content: body })}
       >
         ↩
       </button>

@@ -258,8 +258,8 @@ export const MessageItem = memo(function MessageItem({
   );
 
   const body = msg.content ?? "";
-  const { segments, tailAt } = isUser
-    ? { segments: [], tailAt: -1 }
+  const { segments, tailAt, prose } = isUser
+    ? { segments: [], tailAt: -1, prose: body }
     : messageSegments(body, detailEvents, streaming);
   const liveSince = msg.liveThinkingSince;
   const headerLiveSince = agent?.activity ? undefined : liveSince;
@@ -273,7 +273,7 @@ export const MessageItem = memo(function MessageItem({
   const actions = (
     <MessageActions
       msg={msg}
-      body={body}
+      body={prose}
       canQuote={!isUser && segments.length > 0}
       canAside={settled && !pending}
       pending={starting || sending}

@@ -285,6 +285,51 @@ describe("aside fork creation (happy paths)", () => {
     expect("piForkAnchor" in wireMessage(withLegacy)).toBe(false);
     expect(f.parent.agentInfo(entryOf(f)).backend).toBe("pi");
   });
+  it("forks a completed reply into a cold read-only advisor while Pi streams a later turn", async () => {
+    const f = makeForkFamily();
+    f.parentSession.isRunning = true;
+    f.parent.messages.push(
+      testMsg("m-later", "Still writing", 2, { agentId: f.parentAgent.id, status: "streaming" }),
+    );
+    const laterInput = JSON.stringify(piMsgEntry("u2", "a1", "user", "later question"));
+    fs.appendFileSync(f.sessionFile, laterInput + '\n{"type":"message","id":"a2"');
+    const parentLog = fs.readFileSync(f.sessionFile, "utf8");
+
+    const { aside } = await sendAside(f.hub, "check original reply", { advisors: [f.forkSpec()] });
+    const [advisor] = aside.agents.values();
+    const state = advisor.session.getState();
+    expect(state.config.readOnly).toBe(true);
+    const records = readPiFile(state.sessionFile!);
+    expect(records[0].yaatInheritedEndId).toBe("a1");
+    expect(records[0].yaatForkSourceId).toBeUndefined();
+    expect(records.slice(1).map((r) => r.id)).toEqual(["u1", "a1"]);
+    expect(fs.readFileSync(f.sessionFile, "utf8")).toBe(parentLog);
+
+    fs.appendFileSync(f.sessionFile, "\n" + laterInput + "\n");
+    await expect(
+      sendAside(f.hub, "reject malformed complete line", {
+        advisors: [f.forkSpec()],
+      }),
+    ).rejects.toThrow(/missing or unreadable/);
+  });
+
+  it("invites a fork while Pi has background work and a queued prompt", async () => {
+    const f = makeForkFamily();
+    const { aside } = await sendAside(f.hub, "ask a peer first", { advisors: [freshOther()] });
+    entryOf(f).live.runState = "waiting";
+    f.parent.messages.push(
+      testMsg("m-queued", "Follow up", 2, {
+        kind: "user",
+        queuedFor: f.parentAgent.id,
+        status: "queued",
+      }),
+    );
+    const { agent } = await f.hub.inviteAdvisor(aside.id, f.forkSpec());
+    expect(aside.aside!.advisors[agent.id].forkedFrom?.messageId).toBe(ANCHOR);
+    const file = aside.agents.get(agent.id)!.session.getState().sessionFile!;
+    expect(readPiFile(file)[0].yaatForkSourceId).toBeUndefined();
+  });
+
   it("forks an earlier historical Pi reply after later turns and after compaction, truncating at its leaf", async () => {
     const f = makeForkFamily();
     const laterEntries = [
@@ -510,15 +555,6 @@ describe("aside fork creation (fail-closed)", () => {
       }),
     );
   };
-  const busyAuthor: Setup = (f) => (f.parentSession.isRunning = true);
-  const queuedAuthor: Setup = (f) =>
-    f.parent.messages.push(
-      testMsg("m-q", "queued", 2, {
-        kind: "user",
-        queuedFor: f.parentAgent.id,
-        status: "queued",
-      }),
-    );
   const missingReplyInJsonl: Setup = (f) => {
     f.anchorMsg.content = "reply not present in jsonl";
   };
@@ -561,8 +597,15 @@ describe("aside fork creation (fail-closed)", () => {
     ["reply missing from JSONL", missingReplyInJsonl, null, /not found in the author's Pi/, null],
     ["aborted turn in JSONL", abortedTurn, null, /not found in the author's Pi/, null],
     ["broken leaf chain", brokenLeaf, null, /broken/, null],
-    ["busy author", busyAuthor, null, /busy/, null],
-    ["queued for author", queuedAuthor, null, /busy/, null],
+    [
+      "archived parent",
+      (f) => {
+        f.parent.archivedAt = 2;
+      },
+      null,
+      /active parent workspace/,
+      null,
+    ],
     ["invalid contextMode", null, badMode, /Invalid aside contextMode/, null],
     ["repeated model fresh-first", null, dupFreshFirst, /already has a mock\/test advisor/, null],
     ["repeated model fork-first", null, dupForkFirst, /already has a mock\/test advisor/, null],

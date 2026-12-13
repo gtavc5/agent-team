@@ -1,3 +1,4 @@
+import { messageProse } from "../../../shared/reply-workflow";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
@@ -109,7 +110,7 @@ function anchorSnapshot(parent: Workspace, msg: Message): AsideAnchorSnapshot {
     messageId: msg.id,
     ...(msg.kind === "agent" && msg.agentId ? { agentId: msg.agentId } : undefined),
     author,
-    content: msg.content,
+    content: messageProse(msg),
     ...(replyTo?.content ? { replyToContent: replyTo.content } : undefined),
     ...(images ? { images } : undefined),
     ...(replyToImages ? { replyToImages } : undefined),
@@ -214,16 +215,12 @@ export class AsideHub {
       throw new Error(`Invalid aside contextMode: ${String(m)}`);
   }
 
-  // Fail-closed: anchor author must be an idle Pi agent on the requested model
-  // with a valid on-disk leaf chain for the anchored reply.
-  private validateForkRequest(
-    parent: Workspace,
-    anchorMsg: Message,
-    spec: AsideAdvisorSpec,
-  ): { entry: AgentEntry; native: NativeSession; leafId: string; origin: AsideForkOrigin } {
+  // The anchored reply must resolve to a valid leaf on disk before branching.
+  private validateForkRequest(parent: Workspace, anchorMsg: Message, spec: AsideAdvisorSpec) {
     function fail(msg: string): never {
       throw new Error(msg);
     }
+    if (parent.isArchived) fail("Fork aside requires an active parent workspace");
     if (anchorMsg.kind !== "agent" || !anchorMsg.agentId)
       fail("Fork aside requires an anchored agent reply; a user message cannot be forked");
     if (
@@ -243,8 +240,11 @@ export class AsideHub {
       fail(
         `Fork aside model ${spec.model.trim()} does not match the anchored reply author's model ${entry.info.model}`,
       );
+    // A busy source can be read from disk, but must never seed an ACP warm fork.
     const busy =
       entry.session.isRunning ||
+      entry.session.isCompacting ||
+      (entry.live.runState !== undefined && entry.live.runState !== "idle") ||
       !!entry.live.currentMsg ||
       entry.dispatch.phase.kind !== "idle" ||
       isRetryPending(entry.dispatch.hold) ||
@@ -256,7 +256,6 @@ export class AsideHub {
           (m.queuedFor === entry.info.id &&
             (m.status === "queued" || m.status === "starting" || m.status === "dispatching")),
       );
-    if (busy) fail("Fork aside author is busy; wait for the current turn to finish");
     if (!state.sessionId || !state.sessionFile)
       fail("Fork aside requires an active Pi session for the anchored reply author");
 
@@ -311,7 +310,7 @@ export class AsideHub {
     const native = { id: state.sessionId, file: state.sessionFile };
     let allEntries;
     try {
-      allEntries = entriesStrict(native, parent.cwd);
+      allEntries = entriesStrict(native, parent.cwd, busy);
     } catch (error) {
       // Keep raw filesystem / JSONL path diagnostics server-side only.
       console.warn(`[aside] failed to read Pi session for ${parent.id}/${anchorMsg.id}:`, error);
@@ -334,7 +333,8 @@ export class AsideHub {
       );
     }
     const origin = { workspaceId: parent.id, agentId: entry.info.id, messageId: anchorMsg.id };
-    return { entry, native, leafId, origin };
+    const source = { id: native.id, entries: allEntries, allowWarmFork: !busy };
+    return { entry, source, leafId, origin };
   }
 
   private findLatestPriorReply(
@@ -545,7 +545,7 @@ export class AsideHub {
       const layout = yaatLayout(resolveInstanceDir(this.deps.baseDir, parent.cwd));
       try {
         branched = createPiBranchedSession({
-          source: fork.native,
+          source: fork.source,
           cwd: parent.cwd,
           leafId: fork.leafId,
           targetDir: layout.piSessionDir(aside.id),
@@ -726,7 +726,7 @@ export class AsideHub {
         sourceAsideId === aside.id ? aside : this.deps.registry.aside(sourceAsideId);
       if (sourceAside && sourceAside !== aside) this.deps.residency.load(sourceAside);
       const sourceMsg = sourceAside?.findMessage(quote.messageId);
-      const content = sourceMsg?.content ?? quote.content;
+      const content = sourceMsg ? messageProse(sourceMsg) : quote.content;
       const author = authorFrom(sourceAside, sourceMsg, "Advisor", "◆");
       const anchorMessageId = sourceAside?.aside?.anchorMessageId ?? quote.anchorMessageId;
       const forwardRef: ForwardRef = {
@@ -755,7 +755,7 @@ export class AsideHub {
 
     if (!quote.workspaceId || quote.workspaceId === parent.id) {
       const sourceMsg = parent.findMessage(quote.messageId);
-      const content = sourceMsg?.content ?? quote.content;
+      const content = sourceMsg ? messageProse(sourceMsg) : quote.content;
       const author = authorFrom(parent, sourceMsg, parent.name || "Agent", "◆");
       const forwardRef: ForwardRef = {
         messageId: quote.messageId,
@@ -773,7 +773,7 @@ export class AsideHub {
 
     const sourceWs = this.deps.registry.root(quote.workspaceId);
     const sourceMsg = sourceWs?.findMessage(quote.messageId);
-    const content = sourceMsg?.content ?? quote.content;
+    const content = sourceMsg ? messageProse(sourceMsg) : quote.content;
     const author = authorFrom(sourceWs, sourceMsg, sourceWs?.name || "Another session", "◆");
     const forwardRef: ForwardRef = {
       messageId: quote.messageId,

@@ -1,3 +1,4 @@
+import { isReplyWorkflowCall } from "../../../shared/reply-workflow";
 import { isBackgroundToolActivity } from "../../../shared/stream-events";
 import type { Message } from "./types";
 import { canPromoteQueued } from "./delivery-queue";
@@ -95,6 +96,7 @@ export function summarizeEvent(e: StreamEvent): StreamEvent {
   switch (e.kind) {
     case "tool_use": {
       const body = e.content ?? "";
+      if (isReplyWorkflowCall(e)) base.replyWorkflow = true;
       // The panel's calls show as lines of their own (a session started, a
       // message sent, a scheduled message created): what was sent and answered, like a banner's text.
       const panel = panelActionOf(e);

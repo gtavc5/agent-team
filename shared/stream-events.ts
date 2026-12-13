@@ -46,6 +46,8 @@ export interface StreamEvent {
   toolName?: string;
   level?: NoticeLevel;
   toolInput?: ToolInput;
+  // Summary pages omit the JSON arguments used to identify reply workflow calls.
+  replyWorkflow?: true;
   step?: number;
   contentOffset?: number;
   backgroundToolActivity?: boolean;

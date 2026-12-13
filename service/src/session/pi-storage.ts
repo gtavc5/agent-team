@@ -80,7 +80,7 @@ export function entries(
   session: NativeSession | undefined,
   cwd: string,
   mode?: "append",
-  strict = false,
+  strict: boolean | "complete-lines" = false,
 ): SessionEntry[] {
   // A new native session has no file until Pi persists the first user message.
   if (!session || (mode === "append" && !fs.lstatSync(session.file, { throwIfNoEntry: false })))
@@ -93,7 +93,10 @@ export function entries(
   });
   const records: SessionEntry[] = [];
   let malformed = 0;
-  for (const line of raw.split("\n")) {
+  const lines = raw.split("\n");
+  // Pi appends newline-terminated records. The last write may still be in progress.
+  if (strict === "complete-lines") lines.pop();
+  for (const line of lines) {
     if (!line.trim()) continue;
     const entry = parseJson<SessionEntry>(line);
     if (entry && typeof entry === "object" && !Array.isArray(entry)) records.push(entry);
@@ -104,8 +107,8 @@ export function entries(
   return records;
 }
 
-export const entriesStrict = (session: NativeSession | undefined, cwd: string, mode?: "append") =>
-  entries(session, cwd, mode, true);
+export const entriesStrict = (session: NativeSession, cwd: string, mayBeAppending = false) =>
+  entries(session, cwd, undefined, mayBeAppending ? "complete-lines" : true);
 
 export function validatePiLeafChain(list: readonly SessionEntry[], leafId: string): SessionEntry[] {
   const byId = new Map<string, SessionEntry>();
@@ -359,14 +362,15 @@ export function resolvePiForkLeaf(
 
 type PiBranchedEntry = SessionEntry & Record<string, unknown>;
 export function createPiBranchedSession(opts: {
-  source: NativeSession;
+  source: NativeSession | { id: string; entries: readonly SessionEntry[]; allowWarmFork: boolean };
   cwd: string;
   leafId: string;
   targetDir: string;
   instanceRoot?: string;
 }): NativeSession {
   const { source, cwd, leafId, targetDir, instanceRoot } = opts;
-  const list = entriesStrict(source, cwd) as PiBranchedEntry[];
+  const list = "entries" in source ? source.entries : entriesStrict(source, cwd);
+  const allowWarmFork = !("entries" in source) || source.allowWarmFork;
   const labelsById = new Map<string, { label: string; timestamp: string }>();
   for (const entry of list) {
     if (entry.type !== "label") continue;
@@ -411,7 +415,11 @@ export function createPiBranchedSession(opts: {
   // Only attest to an active-branch ancestor. A historical sibling can still
   // be copied, but must be reconstructed from the copied entries alone.
   const tail = list.at(-1);
-  if (tail && optional(() => validatePiLeafChain(list, tail.id).some((e) => e.id === leafId)))
+  if (
+    allowWarmFork &&
+    tail &&
+    optional(() => validatePiLeafChain(list, tail.id).some((e) => e.id === leafId))
+  )
     Object.assign(header, { yaatForkSourceId: source.id });
   ensurePrivateDir(targetDir, instanceRoot ?? targetDir);
   const fileName = `${timestamp.replace(/[:.]/g, "-")}_${newSessionId}.jsonl`;

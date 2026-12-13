@@ -1490,3 +1490,43 @@ it("keeps transcript attachment bounds on desktop and compact viewports", async 
     ]);
   }
 });
+
+it.each([
+  { width: 1280, theme: "light" },
+  { width: 1280, theme: "dark" },
+  { width: 390, theme: "light" },
+  { width: 390, theme: "dark" },
+])(
+  "keeps workflow source inside its disclosure at $width px in $theme",
+  async ({ width, theme }) => {
+    await page.viewport(width, 800);
+    applyTheme(theme);
+    const content = "Starting review.\n\n```js workflow\nconst reviewResult = 42;\n```";
+    const row = message("workflow", {
+      content,
+      events: [
+        {
+          kind: "tool_use",
+          toolName: "subagent",
+          toolUseId: "workflow",
+          content: '**subagent**\n```json\n{"workflow":true}\n```',
+          contentOffset: content.length,
+        },
+        {
+          kind: "subagent_start",
+          content: "",
+          toolUseId: "workflow",
+          contentOffset: content.length,
+          subagent: { taskId: "review", description: "Review", status: "running" },
+        },
+      ],
+    });
+    render(<MessageItem msg={row} agents={[]} />);
+    await expect.element(page.getByText("Starting review.")).toBeVisible();
+    expect(get("#msg-workflow").textContent).not.toContain("const reviewResult = 42;");
+    await page.getByRole("button", { name: "Expand steps" }).click();
+    const code = get(".event-tool_use pre .language-js");
+    expect(code.textContent).toContain("const reviewResult = 42;");
+    expectInViewport(code);
+  },
+);

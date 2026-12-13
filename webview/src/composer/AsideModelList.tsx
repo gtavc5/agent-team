@@ -24,7 +24,7 @@ import { Icon } from "../ui/Icon";
 import { formatMessageTime } from "../ui/format";
 import { Avatar } from "../workspace/avatar";
 import { EffortSelect, selectableLevels } from "../workspace/EffortSelect";
-import { shortModel, usableModels } from "../workspace/models";
+import { sharedGeminiSlug, shortModel, usableModels } from "../workspace/models";
 import type { AsideScope, DraftAsidePick } from "./draftStore";
 
 interface ModelRowEntry {
@@ -33,6 +33,7 @@ interface ModelRowEntry {
   mappedPreset?: AgentPreset;
   priorHint?: AsideAdvisorLastReply;
   isParentModel: boolean;
+  missingFromCatalog?: boolean;
 }
 
 export function AsideModelList({
@@ -218,18 +219,29 @@ export function AsideModelList({
       });
     }
 
-    // A selected pick whose model left the catalog keeps its row (toggle
-    // reads stale, no parent to fork from) until deselected, any contextMode.
+    // Keep selected rows and their author identity when the model leaves the catalog.
     const activePicks = scope.kind === "draft" ? scope.picks : stagedLivePicks;
     for (const pick of activePicks) {
       if (seenModels.has(pick.model) || modelById.has(pick.model)) continue;
       seenModels.add(pick.model);
+      const parentAgent = parentAgentByModel.get(pick.model);
       mapped.push({
         model: { id: pick.model, label: shortModel(pick.model), backend: "pi" as const },
-        isParentModel: false,
+        parentAgent,
+        isParentModel: Boolean(parentAgent),
+        missingFromCatalog: true,
       });
     }
 
+    const selectedModels = new Set([
+      ...activePicks.map((pick) => pick.model),
+      ...(activeAside?.agents ?? []).map((agent) => agent.model).filter((id) => modelById.has(id)),
+    ]);
+    // Named rows and current selections take precedence over bare pool siblings.
+    const listedGeminiSlugs = new Set([
+      ...mapped.map((row) => sharedGeminiSlug(row.model.id)),
+      ...Array.from(selectedModels, sharedGeminiSlug),
+    ]);
     const unmappedPrior: ModelRowEntry[] = [];
     const unmappedRest: ModelRowEntry[] = [];
     for (const opt of catalog) {
@@ -244,7 +256,13 @@ export function AsideModelList({
 
     return {
       presetRows: mapped,
-      otherRows: [...unmappedPrior, ...unmappedRest],
+      otherRows: [...unmappedPrior, ...unmappedRest].filter(({ model }) => {
+        const slug = sharedGeminiSlug(model.id);
+        if (!slug || selectedModels.has(model.id)) return true;
+        if (listedGeminiSlugs.has(slug)) return false;
+        listedGeminiSlugs.add(slug);
+        return true;
+      }),
     };
   }, [
     models,
@@ -255,6 +273,7 @@ export function AsideModelList({
     anchorAgentId,
     scope,
     stagedLivePicks,
+    activeAside?.agents,
   ]);
 
   const allRowsCount = presetRows.length + otherRows.length;
@@ -448,32 +467,27 @@ export function AsideModelList({
             m.agentId === anchorAgentId &&
             m.content.endsWith("context cleared"),
         );
-    const authorBusy = Boolean(
-      entry.parentAgent &&
-      (entry.parentAgent.busy ||
-        (entry.parentAgent.state !== undefined && entry.parentAgent.state !== "idle") ||
-        entry.parentAgent.retryPending ||
-        parentWorkspace.messages.some(
-          (m) =>
-            (m.agentId === entry.parentAgent!.id && m.status === "streaming") ||
-            (m.queuedFor === entry.parentAgent!.id &&
-              (m.status === "queued" || m.status === "starting" || m.status === "dispatching")),
-        )),
-    );
-    const canFork = Boolean(
-      !parentWorkspace.archivedAt &&
-      anchorAgentId &&
-      entry.parentAgent?.id === anchorAgentId &&
-      entry.parentAgent.backend === "pi" &&
-      !authorBusy &&
-      !clearedAfterAnchor &&
-      resolvedAnchorMessage &&
-      isForkableAnchorReply(resolvedAnchorMessage),
-    );
+    const isAnchorAuthor =
+      entry.parentAgent?.id === anchorAgentId && entry.parentAgent?.backend === "pi";
+    const forkUnavailableReason = !isAnchorAuthor
+      ? "Fork is no longer available for this message"
+      : entry.missingFromCatalog
+        ? "The author's model is unavailable"
+        : parentWorkspace.archivedAt
+          ? "Fork requires an active parent workspace"
+          : clearedAfterAnchor
+            ? "The author's context was cleared after this reply"
+            : !resolvedAnchorMessage || !isForkableAnchorReply(resolvedAnchorMessage)
+              ? "Fork requires a completed, uninterrupted reply"
+              : undefined;
+    const canFork = !forkUnavailableReason;
     const isFork = activePick?.contextMode === "fork";
     // A fork picked while it was available must stay visible (never silently
     // downgraded to fresh) if the thread moves on before Send/Add.
     const isForkStale = isFork && !canFork;
+    const unavailableLabel = isForkStale
+      ? `${forkUnavailableReason} — click to switch to fresh`
+      : forkUnavailableReason;
     const joinedFork =
       Boolean(joinedAgent) && activeAside?.aside?.advisors[joinedAgent!.id]?.contextMode === "fork";
 
@@ -509,8 +523,9 @@ export function AsideModelList({
           <div
             className="aside-model-main"
             title={isAdvisorCapped ? `Guest limit reached (${ASIDE_GUEST_LIMIT} max)` : undefined}
-            onClick={() => {
-              if (!isDisabled) handleRowClick(entry);
+            onClick={(e) => {
+              if (!isDisabled && !(e.target as Element).closest(".aside-model-ctx-toggle"))
+                handleRowClick(entry);
             }}
           >
             <button
@@ -539,25 +554,23 @@ export function AsideModelList({
                 <span className="aside-model-fresh-tag aside-model-fork-tag">(fork)</span>
               )}
             </button>
-            {Boolean(activePick) && !joinedAgent && (canFork || isFork) && (
+            {Boolean(activePick) && !joinedAgent && (isAnchorAuthor || isFork) && (
               <button
                 type="button"
                 className={`aside-model-ctx-toggle${isFork ? " is-fork" : ""}${isForkStale ? " is-fork-stale" : ""}`}
-                disabled={inviting}
+                disabled={inviting || (!canFork && !isFork)}
                 aria-pressed={isFork}
                 aria-label={
-                  isForkStale
-                    ? "Fork is no longer available for this message — click to switch to fresh"
-                    : isFork
-                      ? "Fork context active. Switch to fresh context"
-                      : "Fresh context. Switch to fork context"
+                  unavailableLabel ??
+                  (isFork
+                    ? "Fork context active. Switch to fresh context"
+                    : "Fresh context. Switch to fork context")
                 }
                 title={
-                  isForkStale
-                    ? "Fork is no longer available for this message — click to switch to fresh"
-                    : isFork
-                      ? "Forked from the anchored reply — switch to fresh context"
-                      : "Fresh context — switch to fork from the anchored reply"
+                  unavailableLabel ??
+                  (isFork
+                    ? "Forked from the anchored reply — switch to fresh context"
+                    : "Fresh context — switch to fork from the anchored reply")
                 }
                 onClick={toggleContextMode}
               >

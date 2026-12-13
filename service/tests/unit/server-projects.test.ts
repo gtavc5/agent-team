@@ -202,9 +202,8 @@ const HISTORY = [
 // A project "demo" with its lead, one archived worker with history, one live
 // worker, and a workspace still linked to a project that no longer exists.
 function seed(opts: { leadArchived?: boolean; piWorkers?: boolean } = {}) {
-  const { base, root, web } = serverDirectories("agent-team-server-projects-", (dir) =>
-    seededDirs.add(dir),
-  );
+  // The instance path must leave room for run/deploy.sock under macOS TMPDIR.
+  const { base, root, web } = serverDirectories("yaat-proj-", (dir) => seededDirs.add(dir));
 
   const pdir = path.join(base, "projects", "proj-1");
   fs.mkdirSync(path.join(pdir, "notes"), { recursive: true });

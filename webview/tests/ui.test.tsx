@@ -887,3 +887,108 @@ describe("Aside composer, selectors, and protocol", () => {
     expect(view.container.querySelector(".quote-bar-bundle")).toBeNull();
   });
 });
+
+describe("reply workflow scripts", () => {
+  it("buffers a streamed script and keeps retries inside their own tool steps after reload", () => {
+    const first = "Starting.\n\n```js workflow\nconst firstAttempt = 1;\n```";
+    const retry = "Retrying.\n\n~~~~js workflow\nconst secondAttempt = 2;\n~~~~";
+    const call = tool("subagent", { workflow: true });
+    const beforeCall = applyEventsToMessage(streaming("workflow"), [
+      { kind: "text_delta", content: first.slice(0, -3) },
+    ]);
+    const quote = vi.fn<(message: Message) => void>();
+    const view = render(viewMessage(beforeCall, { onQuote: quote }));
+    expect(view.getByText("Starting.")).toBeTruthy();
+    expect(view.container.textContent).not.toContain("firstAttempt");
+
+    const awaitingCall = applyEventsToMessage(beforeCall, [
+      { kind: "text_delta", content: first.slice(-3) },
+    ]);
+    view.rerender(viewMessage(awaitingCall));
+    expect(view.container.textContent).not.toContain("firstAttempt");
+
+    const retryOffset = first.length + retry.length;
+    const completed = applyEventsToMessage(awaitingCall, [
+      { ...call, toolUseId: "first", contentOffset: first.length },
+      { kind: "tool_result", toolUseId: "first", content: "Failed", isError: true },
+      { kind: "text_delta", content: retry },
+      { ...tool("read", { path: "example.ts" }), contentOffset: retryOffset },
+      {
+        ...tool("subagent", { workflow: "true", options: { script: "null" } }),
+        toolUseId: "retry",
+        contentOffset: retryOffset,
+      },
+      {
+        kind: "subagent_start",
+        content: "",
+        toolUseId: "retry",
+        contentOffset: retryOffset,
+        subagent: { taskId: "review", description: "Review", status: "running" },
+      },
+      { kind: "text_delta", content: "Finished." },
+    ]);
+    view.rerender(viewMessage(completed, { onQuote: quote }));
+    const assertCollapsed = () => {
+      expect(view.getByText("Retrying.")).toBeTruthy();
+      expect(view.getByText("Finished.")).toBeTruthy();
+      expect(view.container.textContent).not.toMatch(/firstAttempt|secondAttempt/);
+    };
+    const assertExpanded = () => {
+      fireEvent.click(view.getAllByRole("button", { name: "Expand steps" })[0]);
+      expect(view.container.querySelector(".event-tool_use")?.textContent).toContain(
+        "firstAttempt",
+      );
+      expect(view.container.textContent).not.toContain("secondAttempt");
+      fireEvent.click(view.getByRole("button", { name: "Expand steps" }));
+      const scripts = view.container.querySelectorAll(".event-tool_use .language-js");
+      expect(scripts[1].textContent).toContain("secondAttempt");
+      expect(scripts[1].textContent).not.toContain("firstAttempt");
+    };
+    assertCollapsed();
+    assertExpanded();
+    view.unmount();
+
+    const persisted = { ...completed, status: "done" as const };
+    const load = vi.fn();
+    const snapshot = render(
+      viewMessage(
+        {
+          ...persisted,
+          detail: "summary",
+          events: persisted.events?.map((event) =>
+            summarizeEvent({
+              ...event,
+              kind: event.kind === "subagent_start" ? "subagent_start" : "tool_use",
+            }),
+          ),
+        },
+        { onLoadDetails: load, onQuote: quote },
+      ),
+    );
+    expect(snapshot.container.textContent).not.toMatch(/firstAttempt|secondAttempt/);
+    fireEvent.click(snapshot.getByRole("button", { name: "Quote this message" }));
+    expect(quote.mock.lastCall?.[0].content).toBe("Starting.\n\nRetrying.\n\nFinished.");
+    fireEvent.click(snapshot.getAllByRole("button", { name: "Expand steps" })[0]);
+    expect(load).toHaveBeenCalledOnce();
+    expect(snapshot.container.querySelector(".event-tool_use")?.textContent).toContain(
+      "firstAttempt",
+    );
+    fireEvent.click(snapshot.getByRole("button", { name: "Expand steps" }));
+    expect(
+      snapshot.container.querySelectorAll(".event-tool_use .language-js")[1].textContent,
+    ).toContain("secondAttempt");
+  });
+
+  it("keeps regular and nested examples in prose and restores an unpaired workflow at settlement", () => {
+    const content =
+      "````md\n```js workflow\nnested example\n```\n````\n\n" +
+      "```js\nordinary example\n```\n\n```js workflow\ndocumented example\n```";
+    const live = streaming("docs", { content });
+    const view = render(viewMessage(live));
+    expect(view.getByText(/nested example/)).toBeTruthy();
+    expect(view.getByText(/ordinary example/)).toBeTruthy();
+    expect(view.queryByText(/documented example/)).toBeNull();
+    view.rerender(viewMessage({ ...live, status: "done" }));
+    expect(view.getByText(/documented example/)).toBeTruthy();
+  });
+});

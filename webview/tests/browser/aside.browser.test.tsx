@@ -831,8 +831,22 @@ describe("Aside v11 visual & reading-anchor contract", () => {
       await themedViewport(width, height, theme);
       if (mobile) await emulateTouch(true);
 
-      const allen = presetAgent("a1", "Allen", "openai-codex/gpt-5.4", "#8AB4F8", {
+      const presetModel = "antigravity-acp/gemini-4-neon";
+      const parentModel = "google-ai-ultra/gemini-4-neon";
+      const config = {
+        ...browserAsideConfig(true),
+        presets: presets.map((preset) =>
+          preset.name === "Allen" ? { ...preset, model: presetModel } : preset,
+        ),
+        models: [
+          ...models.filter((model) => model.id !== presetModel && model.id !== parentModel),
+          { id: presetModel, label: "gemini 4 neon (antigravity-acp)", backend: "pi" as const },
+          { id: parentModel, label: "gemini 4 neon (google-ai-ultra)", backend: "pi" as const },
+        ],
+      };
+      const allen = presetAgent("a1", "Allen", parentModel, "#8AB4F8", {
         backend: "pi",
+        busy: true,
       });
       const perseus = presetAgent("adv1", "Perseus", "claude-opus-5-5", "#C0C0C0");
       const parent = workspace("w1", { name: "Fork toggle aside", agents: [allen] });
@@ -848,9 +862,9 @@ describe("Aside v11 visual & reading-anchor contract", () => {
       const anchor = rMsg("m1", "a1", "Anchor reply to fork from.", 50);
       // Draft phase boots without the aside (its button on m1 would enter the
       // live aside instead); the live phase reboots with the aside present.
-      await bootBrowserAside({
+      const draftSocket = await bootBrowserAside({
         parent,
-        config: browserAsideConfig(true),
+        config,
         history: [anchor],
       });
 
@@ -889,31 +903,53 @@ describe("Aside v11 visual & reading-anchor contract", () => {
       let popup = get(".aside-model-popup");
       expectInViewport(popup);
       expectNoHorizontalOverflow(0, document.documentElement, popup);
-      let gptRow = rowWith(popup, "gpt 5.4");
-      expect(gptRow.textContent).toContain("(fresh)");
-      await pressInPopup(get(".aside-model-btn", gptRow), popup);
+      expect(
+        page
+          .elementLocator(popup)
+          .getByRole("button", { name: /gemini 4 neon/ })
+          .elements(),
+      ).toHaveLength(1);
+      let parentRow = rowWith(popup, "gemini 4 neon");
+      expect(parentRow.textContent).toContain("(fresh)");
+      await pressInPopup(get(".aside-model-btn", parentRow), popup);
       await expect
-        .poll(() => gptRow.querySelector(".aside-model-ctx-label")?.textContent)
+        .poll(() => parentRow.querySelector(".aside-model-ctx-label")?.textContent)
         .toBe("fresh");
-      expectAligned(gptRow);
-      expectLegible(get(".aside-model-ctx-label", gptRow));
-      expect(gptRow.querySelector(".aside-model-dot")).toBeNull();
-      const freshHeight = box(gptRow).height;
-      const draftToggle = get(".aside-model-ctx-toggle", gptRow);
+      expectAligned(parentRow);
+      expectLegible(get(".aside-model-ctx-label", parentRow));
+      expect(parentRow.querySelector(".aside-model-dot")).toBeNull();
+      const freshHeight = box(parentRow).height;
+      const draftToggle = get(".aside-model-ctx-toggle", parentRow);
       await ensureVisible(draftToggle, popup);
       expectHittable(draftToggle);
       await pressInPopup(draftToggle, popup);
       await expect
-        .poll(() => gptRow.querySelector(".aside-model-ctx-label")?.textContent)
+        .poll(() => parentRow.querySelector(".aside-model-ctx-label")?.textContent)
         .toBe("fork");
-      expect(Math.abs(box(gptRow).height - freshHeight)).toBeLessThanOrEqual(1);
-      expectAligned(gptRow);
-      expectLegible(get(".aside-model-ctx-label", gptRow));
+      expect(Math.abs(box(parentRow).height - freshHeight)).toBeLessThanOrEqual(1);
+      expectAligned(parentRow);
+      expectLegible(get(".aside-model-ctx-label", parentRow));
+      await pressInPopup(draftToggle, popup);
+      const clearReason = "The author's context was cleared after this reply";
+      socketReceiver(draftSocket).receive({
+        type: "new_message",
+        workspaceId: parent.id,
+        message: message("clear", {
+          kind: "system",
+          agentId: allen.id,
+          timestamp: 60,
+          content: "Allen context cleared",
+        }),
+      });
+      await expect.element(page.getByRole("button", { name: clearReason })).toBeDisabled();
+      expect(draftToggle.getAttribute("title")).toBe(clearReason);
+      expect(Math.abs(box(parentRow).height - freshHeight)).toBeLessThanOrEqual(1);
+      expectAligned(parentRow);
       cleanupSocketApp();
       const sock = await bootBrowserAside({
         parent,
         asides: [aside],
-        config: browserAsideConfig(true),
+        config,
         history: [anchor],
       });
 
@@ -926,8 +962,8 @@ describe("Aside v11 visual & reading-anchor contract", () => {
       popup = get(".aside-model-popup");
       expectInViewport(popup);
       expect(sock.frames("aside_invite")).toEqual([]);
-      gptRow = rowWith(popup, "gpt 5.4");
-      await pressInPopup(get(".aside-model-btn", gptRow), popup);
+      parentRow = rowWith(popup, "gemini 4 neon");
+      await pressInPopup(get(".aside-model-btn", parentRow), popup);
       await expect
         .poll(() => popup.querySelector(".aside-model-confirm-add")?.textContent)
         .toBe("Add Allen");
@@ -945,16 +981,16 @@ describe("Aside v11 visual & reading-anchor contract", () => {
       }
       expectHittable(get(".aside-model-confirm-cancel", footer));
       expectHittable(get(".aside-model-confirm-add", footer));
-      expectAligned(gptRow);
-      const liveToggle = get(".aside-model-ctx-toggle", gptRow);
+      expectAligned(parentRow);
+      const liveToggle = get(".aside-model-ctx-toggle", parentRow);
       await ensureVisible(liveToggle, popup);
       expectHittable(liveToggle);
       await pressInPopup(liveToggle, popup);
       await expect
-        .poll(() => gptRow.querySelector(".aside-model-ctx-label")?.textContent)
+        .poll(() => parentRow.querySelector(".aside-model-ctx-label")?.textContent)
         .toBe("fork");
-      expectLegible(get(".aside-model-ctx-label", gptRow));
-      expectAligned(gptRow);
+      expectLegible(get(".aside-model-ctx-label", parentRow));
+      expectAligned(parentRow);
       expectNoHorizontalOverflow(0, document.documentElement, popup, footer);
 
       await pressEl(get(".aside-model-confirm-cancel", footer), mobile);
@@ -962,12 +998,12 @@ describe("Aside v11 visual & reading-anchor contract", () => {
       expect(sock.frames("aside_invite")).toEqual([]);
 
       popup = get(".aside-model-popup");
-      gptRow = rowWith(popup, "gpt 5.4");
-      await pressInPopup(get(".aside-model-btn", gptRow), popup);
+      parentRow = rowWith(popup, "gemini 4 neon");
+      await pressInPopup(get(".aside-model-btn", parentRow), popup);
       await expect.poll(() => popup.querySelector(".aside-model-confirm-add")).not.toBeNull();
-      await pressInPopup(get(".aside-model-ctx-toggle", gptRow), popup);
+      await pressInPopup(get(".aside-model-ctx-toggle", parentRow), popup);
       await expect
-        .poll(() => gptRow.querySelector(".aside-model-ctx-label")?.textContent)
+        .poll(() => parentRow.querySelector(".aside-model-ctx-label")?.textContent)
         .toBe("fork");
       await pressEl(get(".aside-model-confirm-add", popup), mobile);
       const invite = sock.frames("aside_invite").at(-1)!;
@@ -975,7 +1011,7 @@ describe("Aside v11 visual & reading-anchor contract", () => {
         type: "aside_invite",
         asideId: "aside-1",
         advisor: {
-          model: "openai-codex/gpt-5.4",
+          model: parentModel,
           contextMode: "fork",
           carryForward: false,
         },
