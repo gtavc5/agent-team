@@ -188,6 +188,80 @@ describe.skipIf(process.platform === "win32")("two-version deploy", () => {
     expect(restart).toHaveBeenCalledTimes(1);
   });
 
+  it.each([true, false])(
+    "only runs npm ci under seal and unseals on failure (expired: %s)",
+    async (expired) => {
+      await seedAll("gen-old");
+      point("current", "gen-old");
+      write(path.join(dir, "package-lock.json"), '{"packages":{}}');
+      const trace = path.join(dir, "order");
+      const npm = executable(dir, "npm", `echo "$1" >> ${shellQuote(trace)}; exit 1`);
+      let sealed = false;
+      const result = deferredRun("sync", {
+        resolveBuildRuntime: () => {
+          if (expired) sealed = false;
+          return { node: process.execPath, npm, pi: "", env: process.env };
+        },
+        request: (_base, msg) => {
+          const { cmd } = msg as { cmd: string };
+          if (cmd !== "status") {
+            fs.appendFileSync(trace, cmd + "\n");
+            sealed = cmd === "seal";
+          }
+          return Promise.resolve({
+            ...idleStatus(),
+            sealed,
+            deployId: "sync",
+            commitReady: sealed,
+          });
+        },
+      });
+      await expect(result).rejects.toThrow(expired ? "seal lost" : "npm ci");
+      expect(read(trace)).toBe(expired ? "seal\nunseal\n" : "seal\nci\nunseal\n");
+      expect(pointers()).toEqual(["gen-old", null]);
+      expect(restart).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["Darwin", "Linux"] as const)(
+    "reconciles %s registration without changing the host",
+    async (os) => {
+      const trace = path.join(dir, "manager");
+      const ctl = executable(
+        dir,
+        "ctl",
+        `echo "$*" >> ${shellQuote(trace)}; if [[ $1 == print ]]; then exit 1; fi`,
+      );
+      unit = { ...unit, os, launchctl: ctl, systemctl: ctl };
+      await register(unit, true, true);
+      const file = path.join(dir, unit.label + (os === "Darwin" ? ".plist" : ".service"));
+      const original = read(file);
+      const stale = original
+        .replace("Interactive", "Background")
+        .replace("RestartSec=3", "RestartSec=5");
+      fs.writeFileSync(file, stale);
+      unit.host = "0.0.0.0";
+      await seedAll("gen-old");
+      point("current", "gen-old");
+      if (os === "Darwin") {
+        const state = await deferredRun("safe", {
+          request: () => Promise.resolve({ ...idleStatus(), deployId: "safe", commitReady: true }),
+        });
+        expect(state.unitDrift).toBe(true);
+        expect(state.hint).toContain("install --no-build");
+        expect(fs.existsSync(trace)).toBe(false);
+      } else {
+        unit.systemctl = executable(dir, "fail-reload", "exit 1");
+        await expect(forceRun("fail", { request: enoent })).rejects.toThrow("daemon-reload");
+        unit.systemctl = ctl;
+      }
+      expect(read(file)).toBe(stale);
+      await expectPhase(forceRun("refresh", { request: enoent }), "succeeded");
+      expect(read(file)).toBe(original);
+      expect(read(trace)).toContain(os === "Darwin" ? "bootstrap" : "daemon-reload");
+    },
+  );
+
   it.each(["agy-mcp-stdio.mjs", "agy-hook.mjs"])(
     "rejects a new release missing %s before cutover",
     async (missing) => {

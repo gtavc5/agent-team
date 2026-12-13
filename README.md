@@ -12,9 +12,9 @@ provides the orchestration and UI, not a model of its own.
 
 ## Quick Deploy & Quick Update
 
-**Fresh install:** `git clone https://github.com/nzh10/agent-team.git`, enter `agent-team`, and follow the [three-command setup](docs/CHEATSHEET.md#quick-deploy-fresh-install). It builds the panel, creates a login and starts a macOS or Linux user service on port 9800.
+**Fresh install:** `git clone https://github.com/nzh10/agent-team.git`, enter `agent-team`, and follow the [setup guide](docs/CHEATSHEET.md#quick-deploy-fresh-install). It builds the panel, creates a login and starts a macOS or Linux user service on port 9800.
 
-**Update:** for a code-only change, pull with `git pull --ff-only` in the installed checkout, then run `./scripts/yaat-service.sh deploy-deferred --when-idle --timeout 600`. Save the job ID; check its terminal status before treating the new release as live. For dependencies or an older install, use the [update decision table](docs/CHEATSHEET.md#quick-update-choose-the-path-before-building), not an in-place rebuild of a staged release.
+**Update:** run `git pull --ff-only` in the installed checkout, then `./scripts/yaat-service.sh deploy-deferred --when-idle --timeout 600`. Check `deploy-status` for the result. See the [update guide](docs/CHEATSHEET.md#quick-update) for external-shell deployment and rollback.
 
 Use TLS and keep authentication enabled when exposing the panel beyond localhost: agents have filesystem access as the service user.
 

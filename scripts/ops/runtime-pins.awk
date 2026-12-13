@@ -71,7 +71,7 @@ BEGIN {
     in_runtime = line ~ /^[[:blank:]]*\[[[:blank:]]*(runtime|"runtime"|\047runtime\047)[[:blank:]]*\][[:space:]]*$/
     if (in_runtime) {
       if (table++) invalid()
-    } else if (line ~ /^[[:blank:]]*\[\[?[[:blank:]]*(runtime|"runtime"|\047runtime\047)[[:blank:]]*(\.|\])/) invalid()
+    } else if (line ~ /^[[:blank:]]*\[\[?[[:blank:]]*(runtime|"runtime"|\047runtime\047)([^[:alnum:]_-]|$)/) invalid()
     header = 1
   } else if (top && in_runtime && line !~ /^[[:space:]]*$/) {
     if (!match(line, /^[[:blank:]]*(node|npm|pi|"node"|"npm"|"pi"|\047node\047|\047npm\047|\047pi\047)[[:blank:]]*=[[:blank:]]*/)) invalid()
@@ -96,7 +96,7 @@ BEGIN {
   if (write) print $0
 }
 END {
-  if (bad || (write && (multi || depth != 0))) exit 1
+  if (bad || multi || depth != 0) exit 1
   if (write) {
     if (!table) print cr "\n[runtime]" cr
     if (!table || in_runtime) add_pins()

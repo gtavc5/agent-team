@@ -202,7 +202,7 @@ unixSuite("deployment scripts", shellTest, () => {
     expect(phase).toBe(exit ? "failed" : "queued");
   });
 
-  it.skipIf(process.platform !== "linux")("routes systemd logs only to the journal", () => {
+  it("queues the Linux worker with the selected instance and private log", () => {
     executable(bin, "systemctl", '[ "$*" = "--user show-environment" ]');
     executable(bin, "systemd-run", traceArgs);
     ok("yaat-service", deployArgs());
@@ -217,7 +217,7 @@ unixSuite("deployment scripts", shellTest, () => {
         "600",
       ]),
     );
-    expectAbsent(base);
+    expect(modeOf(join(base, "logs/deploy", id + ".log"))).toBe(0o600);
   });
 
   it("boots out launchd deploy worker even when worker fails", () => {
@@ -434,13 +434,92 @@ unixSuite("deployment scripts", shellTest, () => {
     const dev = { PATH: prependPath(`${devBin}:${dirname(old.node)}`) };
     rmSync(nvm.pi);
     expect(start(["--doctor"], dev)).toMatchObject(nvm);
-    expect(run("setup-prereqs", ["--check"], dev).status).toBe(1);
+    expectContains(ok("setup-prereqs", ["--check"], dev), "[stale-pin]", old.pi);
     rmSync(nvm.node);
-    expectFailure(run("start-server", ["--doctor"], dev), nvm.node);
+    expect(start(["--doctor"], dev)).toMatchObject({ node: old.node, pi: nvm.pi });
+    expectFailure(run("start-server", ["--doctor"]), nvm.node);
     const before = traces();
     seedFile(file, toml({ ...nvm, node: '$(printf evaluated >> "$TRACE")' }));
     expectFailure(run("start-server", ["--doctor"], dev), "invalid runtime pins");
     expect(traces()).toBe(before);
+  });
+
+  it("survives Homebrew upgrades and repairs stale pins on install", () => {
+    const brew = join(root, "opt/homebrew");
+    const cellar = runtime(join(brew, "Cellar/node/26/bin"), "v26.1.0", "brew");
+    const opt = join(brew, "opt/node");
+    link(dirname(dirname(cellar.node)), opt);
+    for (const [name, file] of Object.entries(cellar)) link(file, join(brew, "bin", name));
+    for (const dir of [join(brew, "bin"), join(opt, "bin"), dirname(cellar.node)]) {
+      install({ PATH: prependPath(dir) });
+      expect(read(configAt())).not.toContain("/Cellar/");
+    }
+    const stale = read(configAt()).replaceAll(opt, dirname(dirname(cellar.node)));
+    writeFileSync(configAt(), stale);
+    rmSync(dirname(cellar.node), { recursive: true });
+    stubBundle();
+    expect(start()).toMatchObject({ node: nvm.node });
+    seedFile(join(home, ".pi/agent/auth.json"), '{"test":{}}');
+    const check = ok("setup-prereqs", ["--check"]);
+    expectContains(check, "[stale-pin]", cellar.node + " -> " + nvm.node, "[ok] Pi auth.json");
+    expect(read(configAt())).toBe(stale);
+    install();
+    expectPins(nvm);
+  });
+
+  it("rejects malformed runtime tables before startup or repair", () => {
+    stubBundle();
+    for (const text of [
+      "[runtime node]\r\n",
+      "list = [\n[runtime]\n",
+      '[runtime]\nnode = "unterminated\n',
+    ]) {
+      seedFile(configAt(), text);
+      expectFailure(run("start-server", []), "invalid runtime pins");
+      expectFailure(run("yaat-service", ["install-deps"]), "invalid runtime pins");
+      expect(read(configAt())).toBe(text);
+    }
+    expectAbsent(trace);
+  });
+
+  it("syncs changed dependencies once and reports private deploy logs on failure", () => {
+    install();
+    const lock = join(root, "package-lock.json");
+    const pkg = (version: string) =>
+      JSON.stringify({ packages: { "node_modules/test": { version } } });
+    seedFile(lock, pkg("1"));
+    seedFile(join(root, "node_modules/.package-lock.json"), pkg("1"));
+    seedFile(join(root, "node_modules/test/package.json"), "{}");
+    const stale = read(configAt()).replace(nvm.node, join(root, "Cellar/node/26/bin/node"));
+    writeFileSync(configAt(), stale);
+    executable(
+      dirname(nvm.npm),
+      "npm",
+      `echo "$*" >> "$TRACE"
+if [[ $1 == ci ]]; then cat package-lock.json > node_modules/.package-lock.json; exit 0; fi
+echo "build stdout"; echo "build failed here" >&2; exit 42`,
+    );
+    const args = ["deploy", "--force", "--json"];
+    const preview = () => JSON.parse(ok("yaat-service", [...args, "--dry-run"])) as unknown;
+    expect(preview()).toMatchObject({ dependencySync: false });
+    seedFile(lock, pkg("2"));
+    expect(preview()).toMatchObject({ dependencySync: true });
+    expect(read(configAt())).toBe(stale);
+    const failed = run("yaat-service", [...args, "--offline"]);
+    expectPins(nvm);
+    const logFile = join(base, "logs/deploy", deployState().id + ".log");
+    for (const result of [failed.stdout, ok("yaat-service", ["deploy-status", "--json"])]) {
+      const state = JSON.parse(result) as { errorDetail: string };
+      expect(state).toMatchObject({ phase: "failed", logFile });
+      expect(state.errorDetail).toContain("build failed here");
+    }
+    expect(modeOf(logFile)).toBe(0o600);
+    expectContains(read(logFile), "build stdout", "build failed here");
+    const retry = run("yaat-service", ["deploy", "--force"]);
+    expectContains(retry.stdout, "build stdout", "build failed here");
+    expect(traceLines().filter((l) => l.startsWith("ci"))).toEqual([
+      "ci --no-audit --no-fund --offline",
+    ]);
   });
 
   it("pins fnm before its transient bin disappears", () => {
@@ -449,6 +528,9 @@ unixSuite("deployment scripts", shellTest, () => {
     const multishell = join(root, "fnm_multishells/transient");
     link(installation, multishell);
     install({ PATH: prependPath(join(multishell, "bin")), FNM_MULTISHELL_PATH: multishell });
+    expectPins(fnm);
+    writeFileSync(configAt(), read(configAt()).replaceAll(installation, multishell));
+    ok("yaat-service", ["install-deps", "--json"]);
     expectPins(fnm);
     rmSync(multishell);
     stubBundle();
@@ -484,7 +566,6 @@ printf '%s/%s\\n' ${shellQuote(target)} "$2"`,
     ok("yaat-service", [...installArgs, ...args]);
     const before = inventory(instance, "preflight");
     const other = alternateRuntime();
-    rmSync(nvm.pi);
     writeFileSync(trace, "");
     const caller = { PATH: prependPath(dirname(other.node)), YAAT_NODE_BIN: other.node };
     ok("yaat-service", deps, caller, home);
@@ -496,7 +577,7 @@ printf '%s/%s\\n' ${shellQuote(target)} "$2"`,
   it("previews without writes and rejects conflicting options before any actions", () => {
     const preview = ok("yaat-service", ["deploy", "--force", "--dry-run", "--verify"]);
     expectContains(preview, "npm run check", "auto-prune");
-    for (const command of ["start", "deploy-deferred", "rollback"])
+    for (const command of ["start", "rollback"])
       expectFailure(run("yaat-service", ["--offline", command]), "only supported with deploy");
     expectFailure(run("yaat-service", ["deploy", "--offline", "--no-build"]), "--no-build");
     expectFailure(run("yaat-service", ["deploy", "--force", "--no-build"]), "--no-build");

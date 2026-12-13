@@ -88,7 +88,16 @@ export class DeployControl {
 
   async request(msg: Record<string, unknown>) {
     const state = this.status();
-    if (msg.cmd === "status") return state;
+    if (msg.cmd === "status") {
+      // A sealed dependency install can outlast the crash-recovery lease.
+      const lease = this.lease;
+      if (lease?.ready && msg.renew === lease.id && msg.bootId === this.bootId) {
+        lease.expires = performance.now() + this.leaseMs;
+        lease.timer?.refresh();
+        return this.status();
+      }
+      return state;
+    }
     if (this.closed || !["seal", "unseal"].includes(String(msg.cmd)))
       throw new Error("Unavailable command");
     for (const key of [

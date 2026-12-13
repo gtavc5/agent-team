@@ -84,7 +84,12 @@ it("expires a seal lease and resumes queued work", async () => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const { control, seal, resumed } = setup(undefined, 100);
   await control.request(seal);
-  await vi.advanceTimersByTimeAsync(101);
+  await vi.advanceTimersByTimeAsync(80);
+  await control.request({ cmd: "status", renew: "job", bootId: seal.bootId });
+  await vi.advanceTimersByTimeAsync(80);
+  expect(control.sealed).toBe(true);
+  await control.request({ cmd: "status", renew: "other", bootId: seal.bootId });
+  await vi.advanceTimersByTimeAsync(21);
   expect(control.sealed).toBe(false);
   expect(resumed).toHaveBeenCalledOnce();
 });

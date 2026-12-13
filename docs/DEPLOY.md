@@ -1,12 +1,11 @@
 # Deploying YAAT (Agent Team)
 
-For copy-paste commands and the update decision table, start with the [operator cheatsheet](CHEATSHEET.md). This manual covers configuration, manager-specific behavior and recovery.
+For copy-paste commands, start with the [operator cheatsheet](CHEATSHEET.md). This manual covers configuration, manager-specific behavior and recovery.
 
-Three commands from a fresh clone:
+From a fresh clone:
 
 ```bash
 ./scripts/setup-prereqs.sh --install
-./scripts/yaat-service.sh install-deps
 ./scripts/yaat-service.sh install
 ```
 
@@ -29,9 +28,9 @@ Verify the server is serving on `http://127.0.0.1:9800`:
 
 The shell entry point locates Node.js 26+ and hands off to the typed operator CLI. `install-deps` and `init-config` work before checkout dependencies are installed. If no compatible Node can be found, `stop` and `status` still work for emergency recovery: pass the installed `--label` (default labels still apply). The fallback accepts target selectors (`--base-dir`, `--port`, `--host`, `--label`, `--plist-dir`, `--unit-dir`) and `--dry-run`, and only calls the registered OS manager. It never loads a new registration or deploys.
 
-When installing with an existing `config.toml`, YAAT checks authentication, restart settings and user language using the checkout TOML parser (`smol-toml`) if installed. Without it, bootstrap can continue, but those settings are unverified: the installer binds to loopback unless you explicitly select a host. Run `install-deps` first if you need the checks.
+When installing with an existing `config.toml`, YAAT checks authentication, restart settings and user language using the checkout TOML parser (`smol-toml`) if installed. Without it, bootstrap can continue, but those settings are unverified: the installer binds to loopback unless you explicitly select a host.
 
-Run installation from a shell where your preferred Node 26+ and Pi are available. Service startup and deferred deploy use the instance's verified executables without loading a login shell. After removing or moving a pinned installation, run the installer again with the intended toolchain. Python/pip and OpenSSL are not server prerequisites; Node crypto can generate login secrets.
+Run installation from a shell where your preferred Node 26+ and Pi are available. Service startup and deferred deploy use the instance's verified executables without loading a login shell. Homebrew tools use stable links. If a pin disappears or Node becomes unsupported, startup can discover another supported Node. `setup-prereqs.sh --check` reports replacements with `[stale-pin]`. Install and deploy commands refresh stale pins when valid replacements are available. Malformed runtime tables still block startup. Python/pip and OpenSSL are not server prerequisites; Node crypto can generate login secrets.
 
 ### Diagnose a new installation
 
@@ -131,7 +130,7 @@ ps -M -o pid,pri,stat,comm -p <server-pid>
 
 **How to fix (external shell, when sessions are idle):**
 
-`deploy-deferred --when-idle` and `restart` (`launchctl kickstart -k`) reuse `launchd`'s already-loaded in-memory job definition—they **do not** rewrite or re-read `~/Library/LaunchAgents/com.yaat.server.plist`. Whenever the plist template changes (or an older installation predates `ProcessType = Interactive`), drain active sessions and reload the registration once from an **external terminal** in the installed checkout (never from inside a YAAT session, because `bootout` immediately terminates the server and active agent processes):
+`deploy-deferred --when-idle` and `restart` (`launchctl kickstart -k`) reuse `launchd`'s already-loaded in-memory job definition—they **do not** rewrite or re-read `~/Library/LaunchAgents/com.yaat.server.plist`. If `deploy-status` reports `unitDrift` or the loaded job still has stale scheduling settings, drain active sessions and reload the registration once from an **external terminal** in the installed checkout (never from inside a YAAT session, because `bootout` immediately terminates the server and active agent processes):
 
 ```bash
 ./scripts/yaat-service.sh install --no-build
@@ -153,7 +152,11 @@ This keeps your existing `~/.yaat/config.toml`, rewrites `com.yaat.server.plist`
 
 ## Updating & Self-Deployment
 
-YAAT keeps strictly **two release versions on disk** (`current` and `previous`) plus `state.json` under `.yaat/releases/`. Every completed deploy or rollback automatically prunes unused `gen-*` directories and legacy deploy files. Run deployment commands from the **installed checkout** (pass `--base-dir`, `--label`, and `--port` if non-default). All operator commands emit concise human output (`<= 20` lines) by default and structured JSON with `--json` (required for agents). See [CHEATSHEET.md](CHEATSHEET.md#quick-update-choose-the-path-before-building) for the update decision table.
+YAAT keeps strictly **two release versions on disk** (`current` and `previous`) plus `state.json` under `.yaat/releases/`. Every completed deploy or rollback automatically prunes unused `gen-*` directories and legacy deploy files. Run deployment commands from the **installed checkout** (pass `--base-dir`, `--label`, and `--port` if non-default). All operator commands emit concise human output (`<= 20` lines) by default and structured JSON with `--json` (required for agents). See [Quick update](CHEATSHEET.md#quick-update).
+
+`install` and deployments check the lockfile before building. Missing or changed dependencies trigger `npm ci --no-audit --no-fund`. Use `--dry-run` to preview the decision or `--offline` for cached packages only. `install-deps` forces a clean sync and falls back to `npm install` only without a lockfile. `install --no-build` skips dependency sync.
+
+Both deploy modes save command output to `<instance>/logs/deploy/<id>.log` (0600). Check `deploy-status` for `logFile` and the bounded failure tail in `errorDetail`. Immediate `deploy --force` refreshes a changed service definition during cutover. Linux also reloads changed units on deferred cutover via `daemon-reload` followed by restart. On macOS, deferred deployment leaves registration intact and reports `unitDrift` with an external-shell command.
 
 ### Immediate force deployment & rollback
 
@@ -176,7 +179,7 @@ git pull --ff-only && ./scripts/yaat-service.sh deploy-deferred --when-idle --ti
 ./scripts/yaat-service.sh deploy-cancel
 ```
 
-The worker builds the candidate, polls `deploy.sock` until active workspaces drain (recording `blockingWorkspaces` for `deploy-status`), seals the server, and runs the same cutover, verification, rollback, and auto-prune path.
+With dependencies in sync the worker builds before waiting for idle. When dependencies drift, it waits for idle and seals the server before running npm and building. The worker renews the seal while npm runs and unseals on failure. Older servers cannot renew the lease. If the lease is expiring, the worker stops before cutover. Use an external shell for `deploy --force` once idle. Check `blockingWorkspaces` in `deploy-status` while waiting.
 
 ---
 

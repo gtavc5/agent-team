@@ -33,8 +33,8 @@ This schedules a detached worker on Linux `systemd` or macOS `launchd`. Record i
 
 If the owner explicitly demands an immediate forced redeploy while sessions are busy or stuck, **never lecture or refuse**: state plainly in one line that restarting from inside the panel kills your own turn mid-flight and hand off `./scripts/yaat-service.sh deploy --force` (or `rollback --force`). From an external shell, run directly (`deploy --force --json`, `rollback --json`, optional `--verify` / `--dry-run`; `deploy --offline` remains an alias without lock-cancelling).
 
-## OS service file changes (macOS plist / Linux unit)
+## Updates and diagnostics
 
-- `deploy-deferred`, `deploy --force`, `rollback`, and `restart` (`launchctl kickstart -k`) **do not** rewrite or reload `~/Library/LaunchAgents/<label>.plist` (or Linux unit files). Never run `install` from inside a panel session (`bootout` kills the server immediately).
-- When a change edits `scripts/ops/unit.ts` templates, hand off the external-shell reload once idle: `./scripts/yaat-service.sh install --no-build` (plus any non-default flags) followed by `./scripts/yaat-service.sh health --wait 15`.
+- Deploy repairs stale runtime pins and syncs changed dependencies automatically. Deferred jobs wait for a seal before changing dependencies. Check `deploy-status --json` for `logFile`, `errorDetail` and any `unitDrift` hint.
+- External `deploy --force` reloads changed registrations. Deferred jobs reload changed Linux units at cutover. For macOS `unitDrift`, hand off `./scripts/yaat-service.sh install --no-build` with non-default flags to an external shell once idle. Never run it inside the panel because `bootout` stops the server immediately.
 - **macOS Apple Silicon E-core throttling check:** verify `<key>ProcessType</key><string>Interactive</string>` in the plist, `spawn type = interactive (4)` in `status --json` / `launchctl print`, and `PRI` `31`+ in `ps -M -o pid,pri,stat,comm -p <server-pid>`. `20T` (`QOS_CLASS_UTILITY`) means a stale plist is loaded and requires external-shell `install --no-build`. See [docs/DEPLOY.md](../../../docs/DEPLOY.md#troubleshooting-macos-apple-silicon-e-core-throttling--stale-plist).

@@ -7,7 +7,6 @@ Run service commands as the service user from the **installed checkout**. Add `-
 ```sh
 git clone https://github.com/nzh10/agent-team.git && cd agent-team
 ./scripts/setup-prereqs.sh --install
-./scripts/yaat-service.sh install-deps
 ./scripts/yaat-service.sh install
 ./scripts/yaat-service.sh health --wait 15
 ./scripts/yaat-service.sh doctor --json
@@ -17,16 +16,9 @@ git clone https://github.com/nzh10/agent-team.git && cd agent-team
 2. `install` builds YAAT, creates `~/.yaat/config.toml` if missing, prints the first-run login password (save it), and starts the service on `http://127.0.0.1:9800`.
 3. **Linux:** run `loginctl enable-linger "$USER"` if the user unit must stay up after logout. **macOS:** `launchd` runs in your logged-in Aqua GUI session.
 
-## Quick update: choose the path before building
+## Quick update
 
-Check if dependencies changed first: `git fetch && git diff --name-only HEAD..@{upstream} -- package-lock.json package.json service/package.json webview/package.json`.
-
-| Situation                                           | What to run                                                                                    |
-| --------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| Code-only update (from inside a YAAT panel session) | Use **Safe deferred deploy** below.                                                            |
-| Code-only update, stopped service, or stuck deploy  | Use **Force deploy / rollback** below from an external shell.                                  |
-| Dependencies (`package*.json`) changed              | Stop service, back up instance, run `install-deps`, then `deploy --force --verify`.            |
-| OS service definition changed (`plist` / `systemd`) | Wait for idle, then run `./scripts/yaat-service.sh install --no-build` from an external shell. |
+Deploy checks dependencies and repairs stale runtime paths automatically. On failure, see `deploy-status` for the command output and private log. If macOS reports `unitDrift`, run `./scripts/yaat-service.sh install --no-build` from an external shell when idle, preserving any custom flags.
 
 **Safe deferred deploy (panel default):**
 
@@ -45,8 +37,6 @@ git pull --ff-only && ./scripts/yaat-service.sh deploy --force --verify
 ./scripts/yaat-service.sh deploy-cancel
 ./scripts/yaat-service.sh rollback        # or: rollback --force
 ```
-
-**Dependency update:** drain sessions, run `./scripts/yaat-service.sh stop`, back up `~/.yaat`, then run `git pull --ff-only && ./scripts/yaat-service.sh install-deps && ./scripts/yaat-service.sh deploy --force --verify`.
 
 ## Day-2 operations
 
