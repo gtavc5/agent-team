@@ -252,14 +252,78 @@ it("does not send or highlight a rejected switch", async () => {
   );
 });
 
-it("does not relax hard read-only restrictions on quota exhaustion", async () => {
-  const { ws, session } = harness(ultra, true);
-  await ws.sendMessage("work");
-  session.limit(8000);
-  await advance(7999);
-  expect(session.sent).toEqual(["work"]);
+it("does not relax hard read-only restrictions on initial selection, /model, or quota exhaustion", async () => {
+  vi.useFakeTimers({ now });
+  const host = new Host();
+  const pools = new GeminiPoolRouter({
+    // Prioritize ACP first while ACP is healthy and Ultra is already exhausted.
+    priority: () => DEFAULT_GEMINI_POOL_PRIORITY,
+    acpReady: () => true,
+    acpRows: () => [],
+    changed: () => {},
+  });
+  pools.setModels(catalog);
+  pools.exhausted(ultra, now + 5000);
+
+  const ref: { ws?: Workspace } = {};
+  const retries = new RateLimitRetryScheduler({
+    workspace: () => ref.ws,
+    loadWorkspace: () => true,
+    schedulePersist: () => {},
+    takeStartSlot: (ms = 0) => ms,
+    onWorkerIdle: () => {},
+  });
+  const callbacks = {
+    ...workspaceCallbacks,
+    geminiPools: pools,
+    onRateLimit: retries.handleRateLimit.bind(retries),
+    onRouteWake: (id: string, agent: string, ms?: number) =>
+      ms === undefined ? retries.cancelRetry(id, agent) : retries.scheduleRetry(id, agent, ms),
+  };
+
+  // 1. Initial selection on a read-only Ultra agent stays pinned to Ultra even when ACP is priority #1.
+  const room = createWorkspace(host, callbacks, ultra, {
+    backend: "pi",
+    effort: "xhigh",
+    readOnly: true,
+  });
+  const ws = (ref.ws = room.ws);
+  const session = host.lastSession as RoutedSession;
+  expect(session.getState().config.model).toBe(ultra);
+
+  // Dispatch waits for Ultra reset instead of failing over to healthy ACP.
+  await ws.sendMessage("initial read-only query");
+  expect(session.sent).toEqual([]);
+  await advance(5000);
+  expect(session.sent).toEqual(["initial read-only query"]);
+  expect(session.routedModel).toBe(ultra);
+  session.settle();
+
+  // 2. Switching via /model back to Ultra while Ultra is exhausted keeps physical model pinned to Ultra.
+  await ws.sendMessage(`/model ${acp}`);
+  expect(session.getState().config.model).toBe(acp);
+  pools.exhausted(ultra, Date.now() + 6000);
+  await ws.sendMessage(`/model ${ultra}`);
+  expect(session.getState().config.model).toBe(ultra);
+
+  await ws.sendMessage("after /model switch");
+  expect(session.sent).toEqual(["initial read-only query"]);
+  await advance(5999);
+  expect(session.sent).toEqual(["initial read-only query"]);
   await advance(1);
-  expect(session.sent).toEqual(["work", "work"]);
+  expect(session.sent).toEqual(["initial read-only query", "after /model switch"]);
+  expect(session.routedModel).toBe(ultra);
+
+  // 3. Mid-turn rate-limit exhaustion retries strictly on Ultra after reset, never failing over to ACP.
+  session.settle({ limit: { resetsAt: (Date.now() + 8000) / 1000 } });
+  await advance(7999);
+  expect(session.sent).toHaveLength(2);
+  await advance(1);
+  expect(session.sent).toEqual([
+    "initial read-only query",
+    "after /model switch",
+    "after /model switch",
+  ]);
   expect(session.routedModel).toBe(ultra);
 });
 

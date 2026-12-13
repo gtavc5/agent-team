@@ -300,7 +300,7 @@ export class TraceTracker {
     };
   }
 
-  deliver(msg: Record<string, unknown>): boolean {
+  deliver(msg: TracePage): boolean {
     if (typeof msg.requestId !== "number") return false;
     const receive = this.receivers.get(msg.requestId);
     if (!receive) return false;
@@ -311,7 +311,7 @@ export class TraceTracker {
       traceBytes(msg) > TRACE_MAX_BYTES
     )
       return false;
-    receive(msg as unknown as TracePage);
+    receive(msg);
     return true;
   }
 

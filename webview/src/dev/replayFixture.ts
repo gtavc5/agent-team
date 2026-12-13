@@ -1,4 +1,5 @@
 import { readTracePage, type TraceTarget, type TraceWindow } from "../../../shared/subagent-trace";
+import type { ServerWsMessage } from "../../../shared/ws-protocol";
 import type { StreamEvent, SubAgentInfo } from "../domain/client";
 
 // Synthetic replay for reviewing every event-rendering path by eye.
@@ -597,9 +598,7 @@ export function frameDelay(frame: Frame): number {
   return 220;
 }
 
-export async function startDemoReplay(
-  dispatch: (msg: Record<string, unknown>) => void,
-): Promise<void> {
+export async function startDemoReplay(dispatch: (msg: ServerWsMessage) => void): Promise<void> {
   const runId = ++activeReplayRun;
   const frames = buildFrames();
   demoTraces.clear();
@@ -631,7 +630,7 @@ export async function startDemoReplay(
     if (runId !== activeReplayRun) return;
     const { delayAfterMs: _delay, ...wire } = frame;
     const frameStart = performance.now();
-    dispatch(projectDemoTrace(wire));
+    dispatch(projectDemoTrace(wire) as unknown as ServerWsMessage);
     const delay =
       pacing.mode === "raf" || pacing.speed === 0
         ? 0
@@ -723,10 +722,7 @@ export function demoTracePage(id: number, target: TraceTarget, window: TraceWind
 
 // The demo has no real server task behind it, so Cancel is emulated locally:
 // emit the same subagent_done(stopped) frame a real stopTask would produce.
-export function cancelDemoSubagent(
-  dispatch: (msg: Record<string, unknown>) => void,
-  taskId: string,
-): void {
+export function cancelDemoSubagent(dispatch: (msg: ServerWsMessage) => void, taskId: string): void {
   dispatch(
     projectDemoTrace(
       ev(
@@ -737,6 +733,6 @@ export function cancelDemoSubagent(
           "Stopped by user (demo — a real run would call `Query.stopTask`).",
         ),
       ),
-    ),
+    ) as unknown as ServerWsMessage,
   );
 }

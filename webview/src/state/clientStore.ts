@@ -6,28 +6,25 @@ import {
   type CommandInfo,
   type CommandsByAgent,
   type DialogClientState,
-  type GitInfo,
   type HostInfo,
   type IssueModules,
-  type Message,
-  type MessageQuote,
   type ModelOption,
-  type PrInfo,
   type Project,
-  type RunState,
   type SearchHit,
-  type StreamEvent,
   type SystemStatus,
   type UiDialogRequest,
   type Workspace,
 } from "../domain/client";
-import {
-  sameAgent,
-  type ExtensionUiEvent,
-  type ExtensionUiSnapshot,
-} from "../../../shared/extension-ui";
+import { sameAgent } from "../../../shared/extension-ui";
 import type { QuotaState } from "../../../shared/quota";
 import type { UiDialogRequest as WireDialog } from "../../../shared/ui-dialog";
+import type { UiDialogIdentity } from "../../../shared/workspace-types";
+import type {
+  InitFrame,
+  MessageDoneFrame,
+  ServerWsMessage,
+  WorkspaceMessagesFrame,
+} from "../../../shared/ws-protocol";
 import { emptyUi, receiveUi, withoutOwner, type LiveNotice, type LiveUi } from "./extensionUi";
 import {
   applyStreamBatch,
@@ -107,10 +104,10 @@ export interface ClientStoreOptions {
   scheduler?: FlushScheduler;
   now?: () => number;
   onReconcileQuestionDrafts?: (dialogs: WireDialog[]) => void;
-  onClearQuestionDraft?: (dialog: UiDialogRequest) => void;
+  onClearQuestionDraft?: (dialog: UiDialogIdentity) => void;
 }
 
-function sameDialog(a: UiDialogRequest, b: WireDialog | Record<string, unknown>): boolean {
+function sameDialog(a: UiDialogIdentity, b: UiDialogIdentity): boolean {
   return (
     a.workspaceId === b.workspaceId &&
     a.agentId === b.agentId &&
@@ -179,14 +176,14 @@ function keepUi(previous: LiveUi, next: LiveUi): LiveUi {
 
 function applyMessagesPageToWorkspace(
   w: Workspace,
-  frame: Record<string, unknown>,
+  frame: WorkspaceMessagesFrame,
   downgraded: string[],
   epoch: number,
 ): Workspace {
-  const incoming = frame.messages as Message[];
-  const hasMore = frame.hasMore as boolean;
+  const incoming = frame.messages;
+  const hasMore = Boolean(frame.hasMore);
   // Set on older-page replies; null/absent on a fetch of the newest page.
-  const before = (frame.before as number | null | undefined) ?? null;
+  const before = frame.before ?? null;
   if (before != null) {
     // An older page cannot prepend to a dropped cache or a different cursor.
     if (!w.messagesLoaded || before !== w.messages[0]?.timestamp) return w;
@@ -487,7 +484,7 @@ export class ClientStore {
     this.commit(this.retainBoth(nextWorkspaces, asides));
   }
 
-  updateDialog(identity: WireDialog | Record<string, unknown>, patch: DialogClientState): void {
+  updateDialog(identity: UiDialogIdentity, patch: DialogClientState): void {
     const { pendingDialogs } = this.state;
     this.commit({
       pendingDialogs: keepList(
@@ -532,19 +529,14 @@ export class ClientStore {
     this.noticeTimer = { expiresAt, cancel };
   }
 
-  applyFrame(
-    msg: Record<string, unknown>,
-    epoch?: number,
-  ): { downgradedMessageIds: string[] } | void {
-    const workspaceId = msg.workspaceId as string;
-    const agentId = msg.agentId as string;
+  applyFrame(msg: ServerWsMessage, epoch?: number): { downgradedMessageIds: string[] } | void {
     switch (msg.type) {
       case "init":
         this.applyInit(msg, epoch);
         break;
 
       case "workspace_updated": {
-        const info = msg.workspace as Workspace;
+        const info = msg.workspace;
         this.flushStreamEvents();
         const isAside = !!info.aside || this.state.asides.some((w) => w.id === info.id);
         const merge = (w: Workspace) => ({
@@ -582,19 +574,20 @@ export class ClientStore {
         break;
       }
 
-      case "workspace_attention": {
-        const unread = msg.unread as number;
-        const lastResult = msg.lastResult as Workspace["lastResult"];
-        this.updateWorkspace(workspaceId, (w) => ({ ...w, unread, lastResult }));
+      case "workspace_attention":
+        this.updateWorkspace(msg.workspaceId, (w) => ({
+          ...w,
+          unread: msg.unread,
+          lastResult: msg.lastResult,
+        }));
         break;
-      }
 
       case "workspace_seen":
-        this.updateWorkspace(workspaceId, (w) => ({ ...w, unread: 0 }));
+        this.updateWorkspace(msg.workspaceId, (w) => ({ ...w, unread: 0 }));
         break;
 
       case "project_deleted": {
-        const projectId = msg.projectId as string;
+        const { projectId } = msg;
         const { projects, issues } = this.state;
         const next = { ...issues };
         delete next[projectId];
@@ -609,15 +602,14 @@ export class ClientStore {
       }
 
       case "project_issues": {
-        const projectId = msg.projectId as string;
-        const modules = msg.modules as IssueModules;
+        const { projectId, modules } = msg;
         const { issues } = this.state;
         this.commit({ issues: keepRecord(issues, { ...issues, [projectId]: modules }) });
         break;
       }
 
       case "project_updated": {
-        const project = msg.project as Project;
+        const { project } = msg;
         const { projects } = this.state;
         this.commit({
           projects: projects.some((p) => p.id === project.id)
@@ -630,21 +622,17 @@ export class ClientStore {
         break;
       }
 
-      case "hosts_update": {
-        const hosts = msg.hosts as HostInfo[];
-        this.commit({ hosts: keepList(this.state.hosts, hosts) });
+      case "hosts_update":
+        this.commit({ hosts: keepList(this.state.hosts, msg.hosts) });
         break;
-      }
 
-      case "commands_update": {
+      case "commands_update":
         // Older servers have one global command list.
-        const commands = msg.commands as CommandInfo[];
-        this.commit({ globalCommands: keepList(this.state.globalCommands, commands) });
+        this.commit({ globalCommands: keepList(this.state.globalCommands, msg.commands) });
         break;
-      }
 
       case "agent_commands_update": {
-        const commands = msg.commands as CommandInfo[];
+        const { workspaceId, agentId, commands } = msg;
         const { commandsByAgent } = this.state;
         const previous = commandsByAgent[workspaceId]?.[agentId];
         if (previous && keepList(previous, commands) === previous) break;
@@ -657,39 +645,31 @@ export class ClientStore {
         break;
       }
 
-      case "identities_update": {
-        const user = msg.user as typeof DEFAULT_USER;
-        const presets = msg.presets as AgentPreset[];
+      case "identities_update":
         this.commit({
-          user: keepRecord(this.state.user, user),
-          presets: keepList(this.state.presets, presets),
+          user: keepRecord(this.state.user, msg.user),
+          presets: keepList(this.state.presets, msg.presets),
         });
         break;
-      }
 
-      case "models_update": {
-        const models = msg.models as ModelOption[];
-        this.commit({ models: keepList(this.state.models, models) });
+      case "models_update":
+        this.commit({ models: keepList(this.state.models, msg.models) });
         break;
-      }
 
-      case "codex_auth_update": {
-        const codexAuth = (msg.codexAuth as CodexAuthState | undefined) ?? null;
-        this.commit({ codexAuth, recheckingCodexAuth: false });
+      case "codex_auth_update":
+        this.commit({ codexAuth: msg.codexAuth ?? null, recheckingCodexAuth: false });
         break;
-      }
 
       case "extension_ui": {
-        const event = msg.event as ExtensionUiEvent;
         const { extensionUi } = this.state;
         this.commit({
-          extensionUi: keepUi(extensionUi, receiveUi(extensionUi, event, this.now())),
+          extensionUi: keepUi(extensionUi, receiveUi(extensionUi, msg.event, this.now())),
         });
         break;
       }
 
       case "ui_dialog_request": {
-        const dialog = msg.dialog as UiDialogRequest;
+        const { dialog } = msg;
         const { pendingDialogs } = this.state;
         if (pendingDialogs.some((d) => sameDialog(d, dialog))) break;
         this.commit({ pendingDialogs: [...pendingDialogs, dialog] });
@@ -703,7 +683,7 @@ export class ClientStore {
       case "ui_dialog_resolved": {
         // Current servers replay the request; accepting the identity fields
         // directly also makes resolution tolerant of older broadcasts.
-        const dialog = (msg.dialog ?? msg) as UiDialogRequest;
+        const dialog: UiDialogIdentity = msg.dialog ?? msg;
         this.options.onClearQuestionDraft?.(dialog);
         const { pendingDialogs } = this.state;
         this.commit({
@@ -719,7 +699,7 @@ export class ClientStore {
         return { downgradedMessageIds: this.applyWorkspaceMessages(msg) };
 
       case "workspace_created": {
-        const ws = msg.workspace as Workspace;
+        const ws = msg.workspace;
         if (ws.aside) break;
         this.flushStreamEvents();
         const { workspaces, workspaceIds } = this.state;
@@ -731,7 +711,7 @@ export class ClientStore {
       }
 
       case "aside_created": {
-        const incoming = msg.aside as Workspace | undefined;
+        const incoming = msg.aside;
         if (!incoming?.aside) break;
         this.flushStreamEvents();
         const { asides } = this.state;
@@ -761,17 +741,15 @@ export class ClientStore {
       }
 
       case "workspace_deleted":
-        this.applyWorkspaceDeleted(workspaceId);
+        this.applyWorkspaceDeleted(msg.workspaceId);
         break;
 
-      case "agent_added": {
-        const agent = msg.agent as AgentInfo;
-        this.updateWorkspace(workspaceId, (w) => ({ ...w, agents: [...w.agents, agent] }));
+      case "agent_added":
+        this.updateWorkspace(msg.workspaceId, (w) => ({ ...w, agents: [...w.agents, msg.agent] }));
         break;
-      }
 
       case "agent_updated": {
-        const agent = msg.agent as AgentInfo;
+        const { workspaceId, agent } = msg;
         this.flushStreamEvents();
         this.updateAgent(workspaceId, agent.id, (a) => ({
           ...a,
@@ -786,54 +764,49 @@ export class ClientStore {
       }
 
       case "agent_removed":
-        this.applyAgentRemoved(workspaceId, agentId);
+        this.applyAgentRemoved(msg.workspaceId, msg.agentId);
         break;
 
-      case "new_message": {
-        const message = msg.message as Message;
-        const queued = msg.queued as boolean | undefined;
+      case "new_message":
         this.flushStreamEvents();
-        this.updateWorkspace(workspaceId, (w) => ({
+        this.updateWorkspace(msg.workspaceId, (w) => ({
           ...w,
-          messages: [...w.messages, message],
-          lastMessageAt: Math.max(w.lastMessageAt ?? w.createdAt, message.timestamp),
-          queued: queued ?? w.queued,
+          messages: [...w.messages, msg.message],
+          lastMessageAt: Math.max(w.lastMessageAt ?? w.createdAt, msg.message.timestamp),
+          queued: msg.queued ?? w.queued,
         }));
         break;
-      }
 
       case "stream_event":
         if (!msg.event) break;
         this.enqueueStreamEvent({
-          wsId: workspaceId,
-          messageId: msg.messageId as string,
-          event: msg.event as StreamEvent,
-          agentId: msg.agentId as string | undefined,
-          streamAt: msg.streamAt as number | undefined,
-          retryLabel: msg.retryLabel as string | null | undefined,
+          wsId: msg.workspaceId,
+          messageId: msg.messageId,
+          event: msg.event,
+          agentId: msg.agentId ?? undefined,
+          streamAt: msg.streamAt,
+          retryLabel: msg.retryLabel,
         });
         break;
 
       case "message_done":
-        this.applyMessageDone(workspaceId, msg);
+        this.applyMessageDone(msg);
         break;
 
-      case "agent_busy": {
-        const streamAt = msg.streamAt as number | undefined;
+      case "agent_busy":
         this.flushStreamEvents();
-        this.updateAgent(workspaceId, agentId, (a) => ({
+        this.updateAgent(msg.workspaceId, msg.agentId, (a) => ({
           ...a,
           busy: true,
           canSwitchBackend: false,
-          lastStreamAt: streamAt,
+          lastStreamAt: msg.streamAt,
           retryLabel: undefined,
         }));
         break;
-      }
 
       case "agent_idle":
         this.flushStreamEvents();
-        this.updateAgent(workspaceId, agentId, (a) => ({
+        this.updateAgent(msg.workspaceId, msg.agentId, (a) => ({
           ...a,
           busy: false,
           compacting: undefined,
@@ -842,18 +815,18 @@ export class ClientStore {
         }));
         break;
 
-      case "agent_activity": {
-        const activity = (msg.activity as string | null) ?? null;
-        this.updateAgent(workspaceId, agentId, (a) => ({ ...a, activity }));
+      case "agent_activity":
+        this.updateAgent(msg.workspaceId, msg.agentId, (a) => ({
+          ...a,
+          activity: msg.activity ?? null,
+        }));
         break;
-      }
 
-      case "workspace_archived": {
-        const archivedAt = msg.archivedAt as number;
+      case "workspace_archived":
         // The server dropped the history; forget ours so reopening reloads.
-        this.updateWorkspace(workspaceId, (w) => ({
+        this.updateWorkspace(msg.workspaceId, (w) => ({
           ...w,
-          archivedAt,
+          archivedAt: msg.archivedAt,
           agents: keepList(
             w.agents,
             w.agents.map((a) => keepRecord(a, { ...a, context: undefined })),
@@ -864,112 +837,102 @@ export class ClientStore {
           loadingOlder: false,
         }));
         break;
-      }
 
       case "workspace_unarchived":
-        this.updateWorkspace(workspaceId, (w) => ({ ...w, archivedAt: null }));
+        this.updateWorkspace(msg.workspaceId, (w) => ({ ...w, archivedAt: null }));
         break;
 
-      case "message_details": {
-        const messageId = msg.messageId as string;
-        const events = msg.events as StreamEvent[];
+      case "message_details":
         this.flushStreamEvents();
-        this.updateWorkspace(workspaceId, (w) => {
-          const index = w.messages.findIndex((m) => m.id === messageId);
+        this.updateWorkspace(msg.workspaceId, (w) => {
+          const index = w.messages.findIndex((m) => m.id === msg.messageId);
           if (index < 0) return w;
           const current = w.messages[index];
-          const message = keepRecord(current, { ...current, events, detail: undefined });
+          const message = keepRecord(current, {
+            ...current,
+            events: msg.events,
+            detail: undefined,
+          });
           if (message === current) return w;
           const messages = w.messages.slice();
           messages[index] = message;
           return { ...w, messages };
         });
         break;
-      }
 
-      case "workspace_git_update": {
-        const git = (msg.git as GitInfo | null) ?? null;
-        const pr = (msg.pr as PrInfo | null) ?? null;
-        this.updateWorkspace(workspaceId, (w) => ({ ...w, git, pr }));
-        break;
-      }
-
-      case "agent_state": {
-        const state = msg.state as RunState;
-        this.updateAgent(workspaceId, agentId, (a) => ({ ...a, state }));
-        break;
-      }
-
-      case "message_removed": {
-        const messageId = msg.messageId as string;
-        const queued = msg.queued as boolean | undefined;
-        this.flushStreamEvents();
-        this.updateWorkspace(workspaceId, (w) => ({
+      case "workspace_git_update":
+        this.updateWorkspace(msg.workspaceId, (w) => ({
           ...w,
-          queued: queued ?? w.queued,
+          git: msg.git ?? null,
+          pr: msg.pr ?? null,
+        }));
+        break;
+
+      case "agent_state":
+        this.updateAgent(msg.workspaceId, msg.agentId, (a) => ({ ...a, state: msg.state }));
+        break;
+
+      case "message_removed":
+        this.flushStreamEvents();
+        this.updateWorkspace(msg.workspaceId, (w) => ({
+          ...w,
+          queued: msg.queued ?? w.queued,
           messages: keepList(
             w.messages,
-            w.messages.filter((m) => m.id !== messageId),
+            w.messages.filter((m) => m.id !== msg.messageId),
           ),
         }));
         break;
-      }
 
       case "search_results": {
-        const query = msg.query as string;
-        const hits = msg.hits as SearchHit[];
         const { searchResults } = this.state;
         this.commit({
           searchResults: keepRecord(searchResults, {
-            query,
-            hits: keepList(searchResults.hits, hits),
+            query: msg.query,
+            hits: keepList(searchResults.hits, msg.hits),
           }),
         });
         break;
       }
 
       case "dirs": {
-        const prefix = msg.prefix as string;
-        const dirs = msg.dirs as string[];
         const { dirSuggestions } = this.state;
         this.commit({
           dirSuggestions: keepRecord(dirSuggestions, {
-            prefix,
-            dirs: keepList(dirSuggestions.dirs, dirs),
+            prefix: msg.prefix,
+            dirs: keepList(dirSuggestions.dirs, msg.dirs),
           }),
         });
         break;
       }
 
-      case "quota_snapshot": {
-        const quota = msg.quota as QuotaState;
-        this.commit({ quota });
+      case "quota_snapshot":
+        this.commit({ quota: msg.quota });
         break;
-      }
 
       case "system_status":
         this.commit({
           systemStatus: {
-            osName: msg.osName as string,
-            osArch: msg.osArch as string,
-            cpuModel: msg.cpuModel as string,
-            cpuCores: msg.cpuCores as number,
-            cpuUsage: msg.cpuUsage as number,
-            memTotal: msg.memTotal as number,
-            memUsed: msg.memUsed as number,
-            uptime: msg.uptime as number,
-            hostname: msg.hostname as string,
+            osName: msg.osName,
+            osArch: msg.osArch,
+            cpuModel: msg.cpuModel,
+            cpuCores: msg.cpuCores,
+            cpuUsage: msg.cpuUsage,
+            memTotal: msg.memTotal,
+            memUsed: msg.memUsed,
+            uptime: msg.uptime,
+            hostname: msg.hostname,
           },
         });
         break;
     }
   }
 
-  private applyInit(msg: Record<string, unknown>, epoch?: number): void {
+  private applyInit(msg: InitFrame, epoch?: number): void {
     this.flushStreamEvents();
     const { workspaces: previous, asides: previousAsides, pendingDialogs, hosts } = this.state;
-    const incoming = ((msg.workspaces as Workspace[] | undefined) ?? []).filter((w) => !w.aside);
-    const incomingAsides = ((msg.asides as Workspace[] | undefined) ?? []).filter((w) => !!w.aside);
+    const incoming: Workspace[] = (msg.workspaces ?? []).filter((w) => !w.aside);
+    const incomingAsides: Workspace[] = (msg.asides ?? []).filter((w) => !!w.aside);
     const prevMap = new Map(previous.map((w) => [w.id, w]));
     const workspaces =
       previous.length === 0
@@ -1006,15 +969,8 @@ export class ClientStore {
                 })
               : a;
           });
-    const config = msg.config as {
-      presets?: AgentPreset[];
-      user?: typeof DEFAULT_USER;
-      models: ModelOption[];
-      codexAuth?: CodexAuthState;
-      commands?: CommandInfo[];
-      archiveAfterDays?: number;
-    };
-    const dialogs = (msg.pendingDialogs as WireDialog[] | undefined) ?? [];
+    const { config } = msg;
+    const dialogs = msg.pendingDialogs ?? [];
     this.options.onReconcileQuestionDrafts?.(dialogs);
     this.commit({
       ...this.retainBoth(keepList(previous, workspaces), keepList(previousAsides, asides)),
@@ -1025,20 +981,20 @@ export class ClientStore {
       user: config.user ?? DEFAULT_USER,
       presets: config.presets ?? [],
       models: config.models,
-      codexAuth: (msg.codexAuth as CodexAuthState | undefined) ?? config.codexAuth ?? null,
+      codexAuth: msg.codexAuth ?? config.codexAuth ?? null,
       recheckingCodexAuth: false,
       archiveAfterDays: config.archiveAfterDays ?? 0,
-      globalCommands: (msg.commands as CommandInfo[] | undefined) ?? config.commands ?? [],
-      commandsByAgent: (msg.commandsByAgent as CommandsByAgent | undefined) ?? {},
+      globalCommands: msg.commands ?? config.commands ?? [],
+      commandsByAgent: msg.commandsByAgent ?? {},
       extensionUi: {
-        agents: (msg.extensionUi as ExtensionUiSnapshot[] | undefined) ?? [],
+        agents: msg.extensionUi ?? [],
         notices: [],
       },
       pendingDialogs: keepList(pendingDialogs, reconcileDialogs(pendingDialogs, dialogs, epoch)),
-      hosts: (msg.hosts as HostInfo[] | undefined) || hosts,
-      projects: (msg.projects as Project[] | undefined) ?? [],
-      issues: (msg.issues as Record<string, IssueModules> | undefined) ?? {},
-      quota: (msg.quota as QuotaState | undefined) ?? null,
+      hosts: msg.hosts || hosts,
+      projects: msg.projects ?? [],
+      issues: msg.issues ?? {},
+      quota: msg.quota ?? null,
       snapshotReady: true,
     });
   }
@@ -1077,19 +1033,17 @@ export class ClientStore {
     });
   }
 
-  private applyWorkspaceMessages(msg: Record<string, unknown>): string[] {
+  private applyWorkspaceMessages(msg: WorkspaceMessagesFrame): string[] {
     this.flushStreamEvents();
-    const bundledAsides = Array.isArray(msg.asides)
-      ? (msg.asides as Record<string, unknown>[])
-      : [];
-    const allFrames = [msg, ...bundledAsides];
+    const bundledAsides = Array.isArray(msg.asides) ? msg.asides : [];
+    const allFrames: WorkspaceMessagesFrame[] = [msg, ...bundledAsides];
 
     let nextExtensionUi = this.state.extensionUi;
     let nextDialogs = this.state.pendingDialogs;
     for (const frame of allFrames) {
-      const frameWsId = frame.workspaceId as string;
+      const frameWsId = frame.workspaceId;
       if (Array.isArray(frame.extensionUi)) {
-        const agents = frame.extensionUi as ExtensionUiSnapshot[];
+        const agents = frame.extensionUi;
         nextExtensionUi = keepUi(nextExtensionUi, {
           agents: [...nextExtensionUi.agents.filter((a) => a.workspaceId !== frameWsId), ...agents],
           notices: nextExtensionUi.notices.filter(
@@ -1100,10 +1054,9 @@ export class ClientStore {
         });
       }
       if (Array.isArray(frame.pendingDialogs)) {
-        const dialogs = frame.pendingDialogs as WireDialog[];
         nextDialogs = keepList(nextDialogs, [
           ...nextDialogs.filter((d) => d.workspaceId !== frameWsId),
-          ...reconcileDialogs(this.state.pendingDialogs, dialogs),
+          ...reconcileDialogs(this.state.pendingDialogs, frame.pendingDialogs),
         ]);
       }
     }
@@ -1112,11 +1065,9 @@ export class ClientStore {
     if (nextExtensionUi !== this.state.extensionUi) patch.extensionUi = nextExtensionUi;
     if (nextDialogs !== this.state.pendingDialogs) patch.pendingDialogs = nextDialogs;
 
-    const frameById = new Map<string, Record<string, unknown>>();
+    const frameById = new Map<string, WorkspaceMessagesFrame>();
     for (const frame of allFrames) {
-      if (typeof frame.workspaceId === "string") {
-        frameById.set(frame.workspaceId, frame);
-      }
+      frameById.set(frame.workspaceId, frame);
     }
 
     const downgraded: string[] = [];
@@ -1174,19 +1125,14 @@ export class ClientStore {
     });
   }
 
-  private applyMessageDone(workspaceId: string, msg: Record<string, unknown>): void {
-    const { messageId, status, content, events, context, effort, thinking } = msg as Pick<
-      Message,
-      "status" | "content" | "events" | "context" | "effort" | "thinking"
-    > & { messageId: string };
+  private applyMessageDone(msg: MessageDoneFrame): void {
+    const { workspaceId, messageId, status, content, events, context, effort, thinking } = msg;
     const pendingDelivery =
-      status === "starting" || status === "dispatching"
-        ? (msg.pendingDelivery as Message["pendingDelivery"])
-        : undefined;
+      status === "starting" || status === "dispatching" ? msg.pendingDelivery : undefined;
     this.flushStreamEvents();
     this.updateWorkspace(workspaceId, (w) => ({
       ...w,
-      queued: (msg.queued as boolean | undefined) ?? w.queued,
+      queued: msg.queued ?? w.queued,
       messages: keepList(
         w.messages,
         w.messages.map((m) =>
@@ -1197,14 +1143,13 @@ export class ClientStore {
                 status,
                 content,
                 ...("queuedFor" in msg && {
-                  queuedFor: (msg.queuedFor as string | null) ?? undefined,
+                  queuedFor: msg.queuedFor ?? undefined,
                   canPromote: msg.canPromote === true || undefined,
                 }),
                 ...("steering" in msg && { steering: msg.steering === true || undefined }),
-                ...("quote" in msg && {
-                  quote: (msg.quote as MessageQuote | null) ?? undefined,
-                }),
-                ...("aside" in msg && { aside: msg.aside as Message["aside"] }),
+                ...("quote" in msg && { quote: msg.quote ?? undefined }),
+                ...("aside" in msg && { aside: msg.aside }),
+                ...(msg.interrupted !== undefined && { interrupted: msg.interrupted }),
                 ...(m.kind === "user" && { pendingDelivery }),
                 ...(events && { events }),
                 ...(context !== undefined && { context }),

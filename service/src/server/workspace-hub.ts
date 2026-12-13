@@ -7,6 +7,7 @@ import {
   type AsideQuoteSource,
 } from "../../../shared/aside";
 import { shortModel } from "../../../shared/models";
+import type { InitFrame } from "../../../shared/ws-protocol";
 import type { AppConfig } from "../config/config";
 import {
   MODEL_OPTIONS,
@@ -87,7 +88,7 @@ export class WorkspaceHub {
     return this.deps.projects().awaitsUser(w) ? { ...info, awaitsUser: true } : info;
   }
 
-  initPayload(buildId: string, telemetryEnabled: boolean) {
+  initPayload(buildId: string, telemetryEnabled: boolean): InitFrame {
     const config = this.deps.config();
     const { registry } = this.deps;
     const commandsByAgent = Object.fromEntries(

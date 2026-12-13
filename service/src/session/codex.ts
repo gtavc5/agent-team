@@ -1135,6 +1135,7 @@ export class CodexSession extends HostSessionBase {
       this.context = turn.context;
       this.emitEvent({
         kind: "compact",
+        phase: "completed",
         content: "Context compacted",
         context: this.context,
       });

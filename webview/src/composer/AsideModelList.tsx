@@ -4,6 +4,7 @@ import {
   asidePrimaryModelId,
   countAsideOtherAdvisors,
   isAsideModelCapped,
+  isContextClearedMessage,
   isForkableAnchorReply,
   resolveAsidePersona,
   type AgentInfo,
@@ -461,12 +462,7 @@ export function AsideModelList({
       Boolean(anchorAgentId) &&
       parentWorkspace.messages
         .slice(anchorIdx + 1)
-        .some(
-          (m) =>
-            m.kind === "system" &&
-            m.agentId === anchorAgentId &&
-            m.content.endsWith("context cleared"),
-        );
+        .some((m) => m.agentId === anchorAgentId && isContextClearedMessage(m));
     const isAnchorAuthor =
       entry.parentAgent?.id === anchorAgentId && entry.parentAgent?.backend === "pi";
     const forkUnavailableReason = !isAnchorAuthor

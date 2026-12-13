@@ -966,7 +966,11 @@ export class PiSession extends HostSessionBase {
       this.emit("compaction_changed");
       this.syncSteerTurn();
       if (this.log) turn.compactionFloor = history()?.length;
-      this.event({ kind: "compact", content: `Compacting context (${String(f.reason)})` });
+      this.event({
+        kind: "compact",
+        phase: "started",
+        content: `Compacting context (${String(f.reason)})`,
+      });
       return;
     }
 

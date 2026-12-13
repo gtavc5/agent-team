@@ -1,3 +1,4 @@
+import type { ServerWsMessage } from "../../../shared/ws-protocol";
 import type { QuotaState } from "../../../shared/quota";
 import type { ProjectsConfig } from "../config/config";
 import type { AgentPreset, ModelOption } from "../config/presets";
@@ -67,7 +68,7 @@ export interface ProjectHost {
     inputIds: string[],
   ): void;
   onWorkersSettling?(lead: Workspace): void;
-  broadcast(msg: unknown): void;
+  broadcast(msg: ServerWsMessage): void;
 }
 
 export type ProjectInfo = Project & { objectives: Array<Objective | BrokenObjective> };

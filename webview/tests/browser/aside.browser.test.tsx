@@ -205,7 +205,7 @@ function browserAsideConfig(withCodexAuth = false) {
           codexAuth: {
             cliAvailable: true,
             authenticated: true,
-            status: "authenticated",
+            status: "authenticated" as const,
             checkedAt: 1,
           },
         }

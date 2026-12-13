@@ -25,7 +25,7 @@ export function completedCompaction(
       ? "Context compacted"
       : "Compaction ended";
   const content = string(frame.errorMessage) ?? `${status} (${String(frame.reason)})${count}`;
-  const event: StreamEvent = { kind: "compact", content };
+  const event: StreamEvent = { kind: "compact", content, phase: success ? "completed" : "failed" };
   if (success) event.context = estimatedContext(after, window);
   const evidence = { type: "compaction", firstKeptEntryId, summary, tokensBefore: before };
   const matches = (entry: unknown) =>

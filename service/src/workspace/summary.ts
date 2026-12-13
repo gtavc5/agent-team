@@ -131,6 +131,7 @@ export function summarizeEvent(e: StreamEvent): StreamEvent {
     case "notice":
     case "retry":
     case "error": {
+      if (e.kind === "compact" && e.phase) base.phase = e.phase;
       const text = e.content ?? "";
       base.content = capped(text);
       if (text.length > BANNER_MAX) base.contentLength = text.length;

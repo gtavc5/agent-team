@@ -1,4 +1,5 @@
 import { WebSocket } from "ws";
+import type { ServerWsMessage } from "../../../shared/ws-protocol";
 import type { ModelDiscoveryIssue } from "../session/model-selection";
 import type { CommandInfo } from "../session/types";
 import type { AgentRuntimeInfo } from "../workspace/types";
@@ -33,7 +34,7 @@ export class WsClientHub {
     for (const ws of this.clients) ws.terminate();
   }
 
-  attach(ws: WebSocket, onMessage: (ws: WebSocket, msg: Record<string, unknown>) => void): void {
+  attach(ws: WebSocket, onMessage: (ws: WebSocket, msg: unknown) => void): void {
     this.clients.add(ws);
     this.alive.add(ws);
     ws.on("pong", () => this.alive.add(ws));
@@ -48,7 +49,7 @@ export class WsClientHub {
           : Array.isArray(raw)
             ? Buffer.concat(raw)
             : Buffer.from(raw);
-        const msg = JSON.parse(buf.toString()) as Record<string, unknown>;
+        const msg: unknown = JSON.parse(buf.toString());
         onMessage(ws, msg);
       } catch (e) {
         this.sendError(ws, `Invalid message: ${String(e)}`);
@@ -60,7 +61,7 @@ export class WsClientHub {
     });
   }
 
-  sendJson(ws: WebSocket, msg: unknown): void {
+  sendJson(ws: WebSocket, msg: ServerWsMessage): void {
     if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
   }
 
@@ -76,14 +77,14 @@ export class WsClientHub {
     this.broadcastUI({ type: "error", message });
   }
 
-  broadcastUI(msg: unknown): void {
+  broadcastUI(msg: ServerWsMessage): void {
     const data = JSON.stringify(msg);
     for (const ws of this.clients) {
       if (ws.readyState === WebSocket.OPEN) ws.send(data);
     }
   }
 
-  broadcastMessageRemoved(workspaceId: string, messageId: unknown, queued?: boolean): void {
+  broadcastMessageRemoved(workspaceId: string, messageId: string, queued?: boolean): void {
     this.broadcastUI({ type: "message_removed", workspaceId, messageId, queued });
   }
 

@@ -8,16 +8,8 @@ import {
   type Transport,
 } from "./codex-rpc";
 
-export type CodexAuthStatus = "authenticated" | "unauthenticated" | "unavailable" | "error";
-
-export interface CodexAuthState {
-  cliAvailable: boolean;
-  authenticated: boolean;
-  status: CodexAuthStatus;
-  accountType?: string | null;
-  error?: string;
-  checkedAt: number;
-}
+import type { CodexAuthState, CodexAuthStatus } from "../../../shared/workspace-types";
+export type { CodexAuthState, CodexAuthStatus };
 
 export function codexProcessEnv(overrides?: Record<string, string>): NodeJS.ProcessEnv {
   const env = { ...process.env, ...overrides };

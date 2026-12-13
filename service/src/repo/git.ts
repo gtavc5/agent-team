@@ -4,28 +4,8 @@ import * as path from "path";
 // Branch/PR lookups run on a timer across every live workspace folder, so
 // they must never block the event loop and must tolerate failures quietly.
 
-export interface GitInfo {
-  branch: string | null;
-  // Modified + untracked entries in the working tree.
-  dirty: number;
-  ahead: number;
-  behind: number;
-}
-
-export type PrState = "open" | "merged" | "closed";
-export type CheckState = "success" | "failure" | "pending";
-
-export interface PrInfo {
-  number: number;
-  url: string;
-  title: string;
-  state: PrState;
-  draft: boolean;
-  // Rolled-up CI status; null when the PR has no checks.
-  checks: CheckState | null;
-  // The branch it merges into.
-  base?: string | null;
-}
+import type { CheckState, GitInfo, PrInfo, PrState } from "../../../shared/workspace-types";
+export type { CheckState, GitInfo, PrInfo, PrState };
 
 function run(cmd: string, args: string[], cwd: string, timeout: number): Promise<string | null> {
   return new Promise((resolve) => {

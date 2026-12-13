@@ -15,65 +15,20 @@ import { DirWatcher, filesSignature, filesSize, listCachedProjectFiles } from ".
 // reason only, so it is not proposed again), priorities, and which
 // objectives need which first. A done objective is deleted.
 
-export const OBJECTIVE_STATUSES = ["active", "later", "done", "dropped"] as const;
-export const PRIORITIES = ["high", "normal", "low"] as const;
-export const TASK_STATES = ["todo", "doing", "review", "done", "dropped"] as const;
-
-export type ObjectiveStatus = (typeof OBJECTIVE_STATUSES)[number];
-export type Priority = (typeof PRIORITIES)[number];
-export type TaskState = (typeof TASK_STATES)[number];
-
-export interface Task {
-  id: string;
-  text: string;
-  state: TaskState;
-  // The worker session carrying it out.
-  session?: string;
-}
-
-// A question to settle; settled once it has an outcome.
-export interface Decision {
-  id: string;
-  question: string;
-  outcome?: string;
-}
-
-export interface Objective {
-  id: string;
-  area: string;
-  title: string;
-  // What it is for, in a sentence or two.
-  goal: string;
-  status: ObjectiveStatus;
-  priority: Priority;
-  // Why it is put off or dropped, or why the priority.
-  reason?: string;
-  // Where things stand now (markdown), and when and at which commit of the
-  // writer's folder it was written.
-  context?: string;
-  contextWritten?: number;
-  contextCommit?: string;
-  // Objectives that must come first.
-  dependsOn: string[];
-  tasks: Task[];
-  decisions: Decision[];
-  // Worker sessions that worked on it.
-  sessions: string[];
-  // Links to design docs (markdown).
-  notes?: string;
-  updatedAt: number;
-  // In the archive, out of the board's main view: read and deleted, never
-  // written. Where the file lives, not a field in it.
-  archived?: boolean;
-}
-
-// A file that could not be read stays visible (and is never written over)
-// until someone fixes it.
-export interface BrokenObjective {
-  id: string;
-  error: string;
-  archived?: boolean;
-}
+import {
+  OBJECTIVE_STATUSES,
+  PRIORITIES,
+  TASK_STATES,
+  type BrokenObjective,
+  type Objective,
+  type ObjectiveDecision as Decision,
+  type ObjectiveStatus,
+  type ObjectiveTask as Task,
+  type Priority,
+  type TaskState,
+} from "../../../shared/workspace-types";
+export { OBJECTIVE_STATUSES, PRIORITIES, TASK_STATES };
+export type { BrokenObjective, Decision, Objective, ObjectiveStatus, Priority, Task, TaskState };
 
 // What the tools accept, in characters: the board holds where things stand,
 // not how they got there. Text already longer still reads.

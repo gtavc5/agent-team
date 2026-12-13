@@ -13,12 +13,15 @@
 //   speed=<n>      time compression factor (default 20x)
 //   maxdelay=<ms>  cap between consecutive events (default 400ms)
 
+import type { StreamEvent } from "../../../shared/stream-events";
+import type { ServerWsMessage } from "../../../shared/ws-protocol";
+
 // Logs also carry `{ timestamp, agentId, unhandled }` lines for SDK frames
 // the session could not map; those have no message to replay into.
 interface LogEntry {
   timestamp: number;
   messageId?: string;
-  event?: Record<string, unknown>;
+  event?: StreamEvent;
 }
 
 const WS_ID = "replay";
@@ -31,7 +34,7 @@ const AGENT = {
   isDefault: true,
 };
 
-export async function startReplay(dispatch: (msg: Record<string, unknown>) => void): Promise<void> {
+export async function startReplay(dispatch: (msg: ServerWsMessage) => void): Promise<void> {
   const params = new URLSearchParams(window.location.search);
   const url = params.get("replay") || "/replay.jsonl";
   const speed = Number(params.get("speed")) || 20;
@@ -72,9 +75,8 @@ export async function startReplay(dispatch: (msg: Record<string, unknown>) => vo
         messagesLoaded: true,
       },
     ],
-    config: { projects: {}, presets: [], models: [], commands: [], hosts: {} },
+    config: { presets: [], models: [], commands: [], hosts: {} },
     hosts: [],
-    hostAvailable: false,
   });
 
   const seenMsgs = new Set<string>();
@@ -117,7 +119,7 @@ export async function startReplay(dispatch: (msg: Record<string, unknown>) => vo
       latest = entry.messageId;
     }
     if (entry.event.kind === "text_delta") {
-      const text = (entry.event.content as string | undefined) ?? "";
+      const text = entry.event.content ?? "";
       content.set(entry.messageId, (content.get(entry.messageId) ?? "") + text);
     }
     dispatch({

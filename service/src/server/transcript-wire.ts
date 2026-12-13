@@ -6,27 +6,38 @@ import {
   type WireMessageOptions,
 } from "../workspace/summary";
 import { readTracePage } from "../../../shared/subagent-trace";
+import type {
+  ClientWsMessage,
+  MessageDoneFrame,
+  ServerWsMessage,
+  WorkspaceMessagesFrame,
+} from "../../../shared/ws-protocol";
 import { appendLog, isLoggedEvent } from "../workspace/state";
-import type { ExtensionUiSnapshot, UiDialogRequest } from "../session/types";
 import type { HistoryResidency } from "../workspace/history-residency";
 import { sidebarHits } from "../workspace/history-service";
 import type { Message } from "../workspace/types";
 import type { Workspace, WorkspaceCallbacks } from "../workspace/workspace";
 import type { WorkspaceRegistry } from "./workspace-registry";
 
-export function newMessageFrame(workspaceId: string, message: Message, opts?: WireMessageOptions) {
+export type { WorkspaceMessagesFrame };
+
+export function newMessageFrame(
+  workspaceId: string,
+  message: Message,
+  opts?: WireMessageOptions,
+): Extract<ServerWsMessage, { type: "new_message" }> {
   return {
     type: "new_message",
     workspaceId,
     message: wireMessage(message, opts),
     ...(message.status === "queued" && { queued: true }),
-  } as const;
+  };
 }
 
 type StreamArgs = Parameters<WorkspaceCallbacks["onStreamEvent"]>;
 export function streamEventFrame(
   ...[workspaceId, message, event, streamAt, retryLabel]: StreamArgs
-) {
+): Extract<ServerWsMessage, { type: "stream_event" }> {
   return {
     type: "stream_event",
     workspaceId,
@@ -35,14 +46,14 @@ export function streamEventFrame(
     ...(streamAt != null && { streamAt }),
     ...(retryLabel !== undefined && { retryLabel }),
     ...((streamAt != null || retryLabel !== undefined) && { agentId: message.agentId }),
-  } as const;
+  };
 }
 
 type DoneArgs = Parameters<WorkspaceCallbacks["onMessageDone"]>;
 export function messageDoneFrame(
   [workspaceId, messageId, status, content, events, patch]: DoneArgs,
   hasQueuedInput: (workspaceId: string) => boolean | undefined,
-) {
+): MessageDoneFrame {
   return {
     type: "message_done",
     workspaceId,
@@ -52,27 +63,16 @@ export function messageDoneFrame(
     events: events?.map(toWireEvent),
     ...patch,
     ...(patch && "queuedFor" in patch && { queued: hasQueuedInput(workspaceId) }),
-  } as const;
-}
-
-export interface WorkspaceMessagesFrame {
-  type: "workspace_messages";
-  workspaceId: string;
-  messages: Message[];
-  hasMore: boolean;
-  extensionUi: ExtensionUiSnapshot[];
-  pendingDialogs: UiDialogRequest[];
-  before: number | null;
-  asides?: WorkspaceMessagesFrame[];
+  };
 }
 
 export function workspaceMessagesFrame(
   workspace: Workspace,
-  cursor: unknown,
-  requested: unknown,
+  cursor: number | null | undefined,
+  requested: number | undefined,
   asides?: WorkspaceMessagesFrame[],
 ): WorkspaceMessagesFrame {
-  const before = (cursor as number) ?? Infinity;
+  const before = cursor ?? Infinity;
   const limit =
     typeof requested === "number" && Number.isFinite(requested)
       ? Math.min(200, Math.max(0, Math.trunc(requested)))
@@ -92,20 +92,28 @@ export function workspaceMessagesFrame(
   };
 }
 
-export function messageDetailsFrame(workspaceId: string, message: Message) {
+export function messageDetailsFrame(
+  workspaceId: string,
+  message: Message,
+): Extract<ServerWsMessage, { type: "message_details" }> {
   return {
     type: "message_details",
     workspaceId,
     messageId: message.id,
     events: (message.events ?? []).map(toWireEvent),
-  } as const;
+  };
 }
 
 interface ClientSearchState {
   seq: number;
   inFlight: boolean;
-  pending?: { seq: number; query: string; reply: (frame: unknown) => void };
+  pending?: { seq: number; query: string; reply: (frame: ServerWsMessage) => void };
 }
+
+type TranscriptRequest = Extract<
+  ClientWsMessage,
+  { type: "open_workspace" | "load_messages" | "load_message_details" | "load_subagent_trace" }
+>;
 
 export class TranscriptWire {
   private readonly searchState = new WeakMap<object, ClientSearchState>();
@@ -117,7 +125,7 @@ export class TranscriptWire {
   ) {}
 
   callbacks(
-    broadcast: (frame: unknown) => void,
+    broadcast: (frame: ServerWsMessage) => void,
   ): Pick<
     WorkspaceCallbacks,
     "onNewMessage" | "onStreamEvent" | "onMessageDone" | "onUnhandled" | "onAttention"
@@ -152,23 +160,17 @@ export class TranscriptWire {
     };
   }
 
-  reply(msg: Record<string, unknown>, workspace: Workspace | undefined) {
+  reply(msg: TranscriptRequest, workspace: Workspace | undefined): ServerWsMessage | undefined {
     if (msg.type === "load_subagent_trace") {
-      if (typeof msg.requestId !== "number" || !Number.isSafeInteger(msg.requestId)) return;
       const message =
-        workspace && this.residency.load(workspace) && typeof msg.messageId === "string"
+        workspace && this.residency.load(workspace)
           ? workspace.findMessage(msg.messageId)
           : undefined;
-      return readTracePage(
-        msg.requestId,
-        message?.events,
-        typeof msg.taskId === "string" ? msg.taskId : "",
-        msg,
-      );
+      return readTracePage(msg.requestId, message?.events, msg.taskId, msg);
     }
     if (!workspace || !this.residency.load(workspace)) return;
     if (msg.type === "load_message_details") {
-      const message = workspace.findMessage(msg.messageId as string);
+      const message = workspace.findMessage(msg.messageId);
       return message && messageDetailsFrame(workspace.id, message);
     }
     const frame = workspaceMessagesFrame(workspace, msg.before, msg.limit);
@@ -195,7 +197,7 @@ export class TranscriptWire {
     return frame;
   }
 
-  search(client: object, query: string, reply: (frame: unknown) => void): void {
+  search(client: object, query: string, reply: (frame: ServerWsMessage) => void): void {
     let state = this.searchState.get(client);
     if (!state) {
       state = { seq: 0, inFlight: false };
@@ -230,7 +232,7 @@ export class TranscriptWire {
     state: ClientSearchState,
     seq: number,
     query: string,
-    reply: (frame: unknown) => void,
+    reply: (frame: ServerWsMessage) => void,
   ): void {
     state.inFlight = true;
     const sessions = [...this.registry.roots()].map(({ id, name }) => ({ id, name }));

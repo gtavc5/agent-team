@@ -12,51 +12,18 @@ import { DirWatcher, filesSignature, filesSize, listCachedProjectFiles } from ".
 // and notes on top, its issues in groups that one fix would settle together.
 // A fixed issue is deleted; the call that closed it stays in the history.
 
-export const ISSUE_STATES = ["open", "decision", "accepted"] as const;
-export const EVIDENCE = ["R", "V", "H", "S", "C"] as const;
-
-export type IssueState = (typeof ISSUE_STATES)[number];
-export type Evidence = (typeof EVIDENCE)[number];
-
-export interface Issue {
-  id: string;
-  // open: to fix; decision: whether it is a defect is the user's call;
-  // accepted: recorded, not to be fixed.
-  state: IssueState;
-  // How it is known: R reproduced by a script, V confirmed by a probe, H read
-  // from the code only, S still there on an earlier re-test, C another
-  // agent's probe not checked here.
-  evidence?: Evidence;
-  tags: string[];
-  // What goes wrong, how common, where in the code (markdown), and when and
-  // at which commit of the writer's folder it was written.
-  text: string;
-  written?: number;
-  commit?: string;
-  objectives: string[];
-}
-
-export interface IssueGroup {
-  id: string;
-  title: string;
-  // What its issues have in common (markdown).
-  notes?: string;
-  objectives: string[];
-  issues: Issue[];
-}
-
-export interface IssueModule extends IssueGroup {
-  // Issues in no group, then the groups.
-  groups: IssueGroup[];
-  updatedAt: number;
-}
-
-// A file that could not be read stays visible (and is never written over)
-// until someone fixes it.
-export interface BrokenModule {
-  id: string;
-  error: string;
-}
+import {
+  EVIDENCE,
+  ISSUE_STATES,
+  type BrokenIssueModule as BrokenModule,
+  type Evidence,
+  type Issue,
+  type IssueGroup,
+  type IssueModule,
+  type IssueState,
+} from "../../../shared/workspace-types";
+export { EVIDENCE, ISSUE_STATES };
+export type { BrokenModule, Evidence, Issue, IssueGroup, IssueModule, IssueState };
 
 export type ModuleEntry = IssueModule | BrokenModule;
 

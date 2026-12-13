@@ -1,6 +1,7 @@
 import { copyFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { inspectSessionFileEvidence } from "../../src/session/session-evidence";
 import { yaatLayout } from "../../src/storage/layout";
 import { readSessionContext, readSessionContextItem } from "../../src/usage/session-context";
 import { readWorkspaceMetadata, saveIndex, saveWorkspace } from "../../src/workspace/state";
@@ -312,5 +313,72 @@ describe("Workspace clear context epochs", () => {
     expect(state.retiredSessions![0].sessionId).toBe("session-16");
     expect(state.retiredSessions!.at(-1)!.sessionId).toBe("session-2");
     expect(new Set(state.retiredSessions!.map((retired) => retired.id)).size).toBe(15);
+  });
+
+  it("extracts bounded tail compaction ACP bindings newest-first without workspace JSONL coupling", () => {
+    const base = testDirectory("workspace-clear-tail-evidence-");
+    const olderAcp = "44444444-4444-4444-8444-444444444444";
+    expect(inspectSessionFileEvidence(null)).toEqual({
+      materialized: false,
+      previousAcpSessionIds: [],
+      acpSessionIds: [],
+    });
+    const emptyFile = join(base, "empty.jsonl");
+    writeFileSync(emptyFile, "");
+    expect(inspectSessionFileEvidence(emptyFile)).toEqual({
+      materialized: false,
+      previousAcpSessionIds: [],
+      acpSessionIds: [],
+    });
+
+    const largeFile = join(base, "large.jsonl");
+    const filler = JSON.stringify({
+      type: "message",
+      id: "pad",
+      message: { role: "user", content: "x".repeat(1_100_000) },
+    });
+    writeFileSync(
+      largeFile,
+      [
+        JSON.stringify({ type: "session", version: 3, id: PI_SID, timestamp: 1, cwd: base }),
+        filler,
+        JSON.stringify({
+          type: "compaction",
+          id: "c1",
+          details: { previousAcpSessionId: olderAcp },
+        }),
+        JSON.stringify({
+          type: "compaction",
+          id: "c2",
+          details: { previousAcpSessionId: "not-a-uuid" },
+        }),
+        JSON.stringify({
+          type: "compaction",
+          id: "c3",
+          details: { previousAcpSessionId: PREVIOUS_ACP_SID },
+        }),
+      ].join("\n") + "\n",
+    );
+
+    const layout = yaatLayout(base);
+    mkdirSync(dirname(layout.acpSessionRegistry), { recursive: true });
+    writeFileSync(
+      layout.acpSessionRegistry,
+      JSON.stringify([{ piSessionId: PI_SID, acpSessionId: ACP_SID }]),
+    );
+
+    const { ws, agent, session } = makeClearFixture(base);
+    resetImmediately(session);
+    session.sessionId = PI_SID;
+    session.sessionFile = largeFile;
+
+    expect(ws.clearContext(agent.id)).toBe(true);
+    expect(ws.getState().agents[0].retiredSessions).toMatchObject([
+      {
+        sessionId: PI_SID,
+        sessionFile: largeFile,
+        acpSessionIds: [PREVIOUS_ACP_SID, olderAcp, ACP_SID],
+      },
+    ]);
   });
 });

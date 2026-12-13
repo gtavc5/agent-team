@@ -8,6 +8,7 @@ import { type AgentRuntimeInfo } from "../../src/workspace/types";
 import { summarizeMessages, toWireEvent, wireMessage } from "../../src/workspace/summary";
 import { streamEventFrame } from "../../src/server/transcript-wire";
 import { readTracePage } from "../../../shared/subagent-trace";
+import type { ServerWsMessage } from "../../../shared/ws-protocol";
 import { splitEvents } from "../../../webview/src/chat/events";
 import {
   type Backend,
@@ -129,10 +130,10 @@ function clientFold(frames: Frame[], mode: "each" | "hidden") {
     if (f.type === "message_done") {
       store.flushStreamEvents();
       observe(f.t, "flush-before-done");
-      store.applyFrame({ ...f, workspaceId: "ws" });
+      store.applyFrame({ ...f, workspaceId: "ws" } as unknown as ServerWsMessage);
       observe(f.t, "message_done");
     } else {
-      store.applyFrame({ ...f, workspaceId: "ws" });
+      store.applyFrame({ ...f, workspaceId: "ws" } as unknown as ServerWsMessage);
       if (f.type === "stream_event" && mode === "each") {
         store.flushStreamEvents();
         observe(f.t, (f.event as StreamEvent).kind);

@@ -330,6 +330,49 @@ describe("aside fork creation (happy paths)", () => {
     expect(readPiFile(file)[0].yaatForkSourceId).toBeUndefined();
   });
 
+  it.each([
+    "idle",
+    "compacting",
+    "retrying",
+    "session_waiting",
+    "stopped_turn",
+    "dispatching_msg",
+  ] as const)(
+    "gates warm-fork seeding through Workspace.isAgentBusyForFork (%s) while keeping cold disk fork available",
+    async (mode) => {
+      const f = makeForkFamily();
+      const agentId = f.parentAgent.id;
+      if (mode === "compacting") {
+        Object.assign(f.parentSession, { isCompacting: true });
+      } else if (mode === "retrying") {
+        f.parent.scheduleRateLimitPause(agentId, Date.now() + 30_000);
+      } else if (mode === "session_waiting") {
+        Object.assign(f.parentSession, { runState: "waiting" });
+      } else if (mode === "stopped_turn") {
+        entryOf(f).turns.input = { id: "u-prev", replies: [ANCHOR], stopped: "user" };
+      } else if (mode === "dispatching_msg") {
+        f.parent.messages.push(
+          testMsg("m-dispatching", "In flight", 2, {
+            kind: "user",
+            queuedFor: agentId,
+            status: "dispatching",
+          }),
+        );
+      }
+
+      expect(f.parent.isAgentBusyForFork(agentId)).toBe(mode !== "idle");
+      expect(f.parent.isAgentBusyForFork("missing-agent")).toBe(true);
+
+      const { aside } = await sendAside(f.hub, "review anchored turn", {
+        advisors: [f.forkSpec()],
+      });
+      const [advisor] = aside.agents.values();
+      const header = readPiFile(advisor.session.getState().sessionFile!)[0];
+      expect(header.yaatInheritedEndId).toBe("a1");
+      expect(header.yaatForkSourceId).toBe(mode === "idle" ? f.sessionId : undefined);
+    },
+  );
+
   it("forks an earlier historical Pi reply after later turns and after compaction, truncating at its leaf", async () => {
     const f = makeForkFamily();
     const laterEntries = [

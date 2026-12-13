@@ -12,8 +12,13 @@ export type {
   ThinkingStats,
   ToolInput,
 } from "../../../shared/stream-events";
-import type { SubagentStatus } from "../../../shared/subagent-status";
 export type { ContextUsage } from "../../../shared/context-usage";
+export type {
+  BackgroundTask,
+  CommandInfo,
+  MessageStatus,
+  RunState,
+} from "../../../shared/workspace-types";
 
 /** Project optional fields without confusing omission with empty strings, false or null. */
 export function definedFields<T extends object>(fields: T): T {
@@ -21,14 +26,6 @@ export function definedFields<T extends object>(fields: T): T {
 }
 export function isActiveBackend(b: string | undefined): b is Backend {
   return b === "pi" || b === "codex";
-}
-
-export interface CommandInfo {
-  name: string;
-  description: string;
-  argumentHint: string;
-  aliases?: string[];
-  source?: "panel" | "pi" | "extension" | "skill" | "prompt";
 }
 
 export type ToolSource = "panel" | "builtin" | "extension" | "mcp";
@@ -69,11 +66,6 @@ export interface StreamEvent extends SharedStreamEvent {
   subagent?: SubAgentInfo;
 }
 
-// What an agent is doing from the user's point of view. "waiting" = the
-// turn ended but background work (subagents, tasks) will re-invoke it.
-// Messages can be sent in every state but "working" (where they queue).
-export type RunState = "idle" | "working" | "waiting";
-
 export interface SubAgentInfo extends SharedSubAgentInfo {
   prompt?: string;
   events?: StreamEvent[];
@@ -98,19 +90,6 @@ export const emptyUsage = (): UsageStats => ({
   turns: 0,
   duration_ms: 0,
 });
-
-export interface BackgroundTask {
-  id: string;
-  type: string;
-  description: string;
-  // Epoch ms when the panel first saw it.
-  since: number;
-  status?: SubagentStatus;
-  cancellable?: boolean;
-}
-
-export type MessageStatus =
-  "done" | "streaming" | "error" | "queued" | "starting" | "dispatching" | "outcome_unknown";
 
 export type InputTrigger = "user" | "lead" | "worker" | "peer" | "system" | "auto" | "retry";
 

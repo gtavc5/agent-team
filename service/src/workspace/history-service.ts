@@ -264,15 +264,8 @@ export class HistoryService {
   }
 }
 
-// A hit of the sidebar's search: what was said in a conversation itself (a
-// subagent's reply is not shown where the hit leads), with a snippet.
-export interface SearchHit {
-  workspaceId: string;
-  workspaceName: string;
-  messageId: string;
-  timestamp: number;
-  snippet: string;
-}
+import type { SearchHit } from "../../../shared/workspace-types";
+export type { SearchHit };
 
 const SNIPPET_BEFORE = 24;
 const SNIPPET_AFTER = 56;

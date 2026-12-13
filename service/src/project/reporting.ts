@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import type { Message, MessageOrigin } from "../workspace/types";
+import { stripInterruptedReplyMarker } from "../../../shared/aside";
+import { isInterruptedMessage, type Message, type MessageOrigin } from "../workspace/types";
 import type { Workspace } from "../workspace/workspace";
 import type { ProjectBoard } from "./board";
 import type { ProjectCommitLock } from "./commit-lock";
@@ -13,7 +14,7 @@ import {
   type FrozenReportPlan,
   type ReportLeadDelivery,
 } from "./report-journal";
-import { INTERRUPTED, oneLine, projectLead, projectMembers } from "./session-view";
+import { oneLine, projectLead, projectMembers } from "./session-view";
 import type { Project, ProjectStore } from "./store";
 import type { FinishPatch } from "./tools";
 
@@ -590,8 +591,7 @@ export function awaitsUser(w: Workspace): boolean {
     const from = asked(messages, input);
     if (from.from && from.id !== task.id) return false;
     const last = replies[replies.length - 1];
-    if (stopped || finished || last?.status !== "done" || last.content.endsWith(INTERRUPTED))
-      return false;
+    if (stopped || finished || last?.status !== "done" || isInterruptedMessage(last)) return false;
     if (lastFinish >= 0 && messages.indexOf(last) <= lastFinish) return false;
     return !replies.some(finishedTask);
   });
@@ -673,8 +673,7 @@ function silentNoticeHeader(name: string, id: string): string {
 }
 
 function replyText(reply: Message): string {
-  const text = reply.content;
-  return (text.endsWith(INTERRUPTED) ? text.slice(0, -INTERRUPTED.length) : text).trim();
+  return stripInterruptedReplyMarker(reply.content);
 }
 
 function lastReplyContext(text?: string): string {

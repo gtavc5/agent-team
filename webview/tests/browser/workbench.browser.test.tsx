@@ -126,7 +126,7 @@ it.each(viewports)(
         name: longText.replaceAll(" ", "-"),
         description: longText,
         argumentHint: "",
-        source: "skill",
+        source: "skill" as const,
       },
     ];
     const config = { presets: [], models: [], hosts: {}, commands };

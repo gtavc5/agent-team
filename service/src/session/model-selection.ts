@@ -1,15 +1,8 @@
 import { catalogMatch } from "../../../shared/models";
 import { inspectAcpRuntime } from "../acp-provider/agy";
 
-export interface DiagnosticIssue {
-  severity?: "info" | "warning";
-  stage: string;
-  code: string;
-  value: string | null;
-  source: string;
-  impact: string;
-  nextStep: string;
-}
+import type { DiagnosticIssue } from "../../../shared/workspace-types";
+export type { DiagnosticIssue };
 
 export interface ModelDiscoveryIssue extends DiagnosticIssue {
   stage: "model-discovery" | "model-selection";

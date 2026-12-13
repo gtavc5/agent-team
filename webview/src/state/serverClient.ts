@@ -1,5 +1,6 @@
 import type { TracePage, TraceTarget, TraceWindow } from "../../../shared/subagent-trace";
 import type { UiDialogAnswer } from "../../../shared/ui-dialog";
+import type { ClientWsMessage, ServerWsMessage } from "../../../shared/ws-protocol";
 import {
   AUTO_RELOAD,
   AUTO_RELOAD_TARGET,
@@ -138,11 +139,10 @@ export class ServerClient {
     this.asideTracker.failAll();
   }
 
-  private send = (data: { type: string; [key: string]: unknown }, userIntent = false): boolean =>
+  private send = (data: ClientWsMessage, userIntent = false): boolean =>
     this.transport.send(data, userIntent);
 
-  handleServerMessage = (msg: Record<string, unknown>): void => {
-    const workspaceId = msg.workspaceId as string;
+  handleServerMessage = (msg: ServerWsMessage): void => {
     switch (msg.type) {
       case "init": {
         this.sendReceipt = msg.sendReceipt === true;
@@ -177,8 +177,7 @@ export class ServerClient {
             } catch {}
           }
         }
-        const config = msg.config as { telemetryEnabled?: boolean };
-        configureTelemetry(config.telemetryEnabled === true);
+        configureTelemetry(msg.config?.telemetryEnabled === true);
         this.store.applyFrame(msg, this.transport.getEpoch());
         break;
       }
@@ -188,12 +187,13 @@ export class ServerClient {
         break;
 
       case "workspace_messages": {
+        const { workspaceId } = msg;
         // Only a first-page reply retires an initial load; a paged (older)
         // reply must not clear a still-pending first page.
         if (!msg.before) this.initialLoads.delete(workspaceId);
         if (Array.isArray(msg.asides)) {
-          for (const child of msg.asides as Array<{ workspaceId?: unknown; before?: unknown }>) {
-            if (typeof child.workspaceId === "string" && !child.before) {
+          for (const child of msg.asides) {
+            if (!child.before) {
               this.initialLoads.delete(child.workspaceId);
             }
           }
@@ -203,8 +203,8 @@ export class ServerClient {
           const downgradedSet = new Set(downgraded);
           const affectedIds = new Set<string>([workspaceId]);
           if (Array.isArray(msg.asides)) {
-            for (const child of msg.asides as Array<{ workspaceId?: unknown }>) {
-              if (typeof child.workspaceId === "string") affectedIds.add(child.workspaceId);
+            for (const child of msg.asides) {
+              affectedIds.add(child.workspaceId);
             }
           }
           const state = this.store.getState();
@@ -225,7 +225,7 @@ export class ServerClient {
       }
 
       case "workspace_deleted":
-        this.initialLoads.delete(workspaceId);
+        this.initialLoads.delete(msg.workspaceId);
         this.store.applyFrame(msg);
         break;
 
@@ -253,22 +253,18 @@ export class ServerClient {
         break;
 
       case "message_removed":
-        this.cancelTracker.noteMessageRemoved(workspaceId, msg.messageId as string);
+        this.cancelTracker.noteMessageRemoved(msg.workspaceId, msg.messageId);
         this.store.applyFrame(msg);
         break;
 
       case "cancel_queued_result":
-        this.cancelTracker.resolve(
-          String(msg.requestId),
-          msg.cancelled,
-          msg.message as Message | undefined,
-        );
+        this.cancelTracker.resolve(String(msg.requestId), msg.cancelled, msg.message);
         break;
 
       case "steer_queued_result":
         this.steerTracker.resolve(
-          workspaceId,
-          msg.messageId as string,
+          msg.workspaceId,
+          msg.messageId,
           msg.requestId,
           msg.expectedTurnId,
           msg.ok,
@@ -285,7 +281,7 @@ export class ServerClient {
         break;
 
       case "schedule_created":
-        this.scheduleTracker.resolveCreated(String(msg.requestId), msg.runAt as number);
+        this.scheduleTracker.resolveCreated(String(msg.requestId), msg.runAt);
         break;
 
       case "error":
@@ -300,9 +296,9 @@ export class ServerClient {
           // not poison initial-load dedupe for the rest of this socket epoch.
           // A failed root refresh also releases cached open asides waiting
           // on that root's epoch so they can load themselves standalone.
-          if (typeof workspaceId === "string" && workspaceId) {
-            this.store.markRefreshAttempted([workspaceId]);
-            this.initialLoads.delete(workspaceId);
+          if (typeof msg.workspaceId === "string" && msg.workspaceId) {
+            this.store.markRefreshAttempted([msg.workspaceId]);
+            this.initialLoads.delete(msg.workspaceId);
           } else {
             this.store.markRefreshAttempted(this.initialLoads);
             this.initialLoads.clear();
@@ -574,7 +570,14 @@ export class ServerClient {
     source?: "composer",
   ): Promise<SendOutcome> => {
     if (this.transport.isProbing()) await this.transport.waitForProbe();
-    const data = { type: "send_message", workspaceId: wsId, content, target, images, quote };
+    const data: Extract<ClientWsMessage, { type: "send_message" }> = {
+      type: "send_message",
+      workspaceId: wsId,
+      content,
+      target,
+      images,
+      quote,
+    };
     if (source === "composer") {
       const origin = quote?.workspaceId;
       recordTelemetry(
@@ -603,7 +606,10 @@ export class ServerClient {
   };
 
   private requestAside = (
-    payload: { type: string; [key: string]: unknown },
+    payload:
+      | Omit<Extract<ClientWsMessage, { type: "aside_send" }>, "requestId">
+      | Omit<Extract<ClientWsMessage, { type: "aside_invite" }>, "requestId">
+      | Omit<Extract<ClientWsMessage, { type: "aside_promote" }>, "requestId">,
     userIntent = true,
   ): Promise<AsideResult> => {
     const requestId = this.asideTracker.nextId();

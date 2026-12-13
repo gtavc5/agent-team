@@ -399,8 +399,21 @@ export function resolveAsidePersona(opts: {
 
 export const INTERRUPTED_REPLY_MARKER = "*\\[interrupted\\]*";
 
-export function isInterruptedReplyContent(content: string): boolean {
+export function hasInterruptedReplyMarker(content: string): boolean {
   return content.trimEnd().endsWith(INTERRUPTED_REPLY_MARKER);
+}
+
+export function isInterruptedMessage(msg: { content: string; interrupted?: boolean }): boolean {
+  if (msg.interrupted !== undefined) return msg.interrupted === true;
+  // Disk-compat fallback for persisted messages written before `interrupted` existed.
+  return hasInterruptedReplyMarker(msg.content);
+}
+
+export function stripInterruptedReplyMarker(content: string): string {
+  const trimmed = content.trimEnd();
+  return trimmed.endsWith(INTERRUPTED_REPLY_MARKER)
+    ? trimmed.slice(0, -INTERRUPTED_REPLY_MARKER.length).trim()
+    : content.trim();
 }
 
 export function hasAssistantTurnEvidence(msg: {
@@ -415,6 +428,7 @@ export function isForkableAnchorReply(msg: {
   kind: string;
   status?: string;
   localCommand?: boolean;
+  interrupted?: boolean;
   content: string;
   events?: ReadonlyArray<{ kind: string }>;
 }): boolean {
@@ -422,7 +436,7 @@ export function isForkableAnchorReply(msg: {
     msg.kind === "agent" &&
     msg.status === "done" &&
     !msg.localCommand &&
-    !isInterruptedReplyContent(msg.content) &&
+    !isInterruptedMessage(msg) &&
     hasAssistantTurnEvidence(msg)
   );
 }

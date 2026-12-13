@@ -13,12 +13,8 @@ import { PiSession } from "./pi";
 
 import type { UsageRecorder } from "./usage-observation";
 
-export interface HostInfo {
-  id: string;
-  label: string;
-  type: "local";
-  connected: boolean;
-}
+import type { HostInfo } from "../../../shared/workspace-types";
+export type { HostInfo };
 
 export interface Host {
   readonly id: string;

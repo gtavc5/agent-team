@@ -431,4 +431,87 @@ describe("/model", () => {
     expect(ws.getInfo(false).agents[0].model).toBe("gpt-7-unknown");
     expect(agentMsgs().at(-1)?.content).toContain("is not in the model list");
   });
+
+  it("formats /usage, /context, and forwards /goal while saving only on mutating local commands", async () => {
+    const host = new FakeHost();
+    const onSaveNow = vi.fn();
+    const { ws, emit } = createWorkspace(host, { onSaveNow }, "gpt-6-astra[1m]", {
+      backend: "codex",
+      effort: "high",
+    });
+    const session = host.lastSession!;
+    Object.assign(session, {
+      setEffort: (effort: string) => {
+        session.getState().config.effort = effort;
+      },
+      setGoal: (goal: string | null) => {
+        session.getState().config.goal = goal ?? undefined;
+      },
+      getUsageInfo: vi.fn(() =>
+        Promise.resolve({
+          session: {
+            total_cost_usd: 1.25,
+            total_duration_ms: 42_400,
+            total_lines_added: 18,
+            total_lines_removed: 4,
+          },
+          subscription_type: "Pro",
+          rate_limits: {
+            five_hour: { utilization: 25 },
+            seven_day: { utilization: 50 },
+          },
+        }),
+      ),
+    });
+    const lastReply = () => ws.messages.filter((m) => m.kind === "agent").at(-1)!;
+
+    // Read-only local commands (/usage, /context, /model, /effort, /goal show) must not call onSaveNow.
+    await ws.sendMessage("/usage");
+    expect(lastReply().localCommand).toBe(true);
+    expect(lastReply().content).toContain("**Session cost:** $1.2500");
+    expect(lastReply().content).toContain("**5-hour:** █████░░░░░░░░░░░░░░░ 25.0%");
+    expect(onSaveNow).not.toHaveBeenCalled();
+
+    await ws.sendMessage("work");
+    emit({
+      kind: "result",
+      content: "",
+      context: { tokens: 50_000, window: 200_000, estimated: true },
+    });
+    session.isRunning = false;
+    onSaveNow.mockClear();
+
+    await ws.sendMessage("/context");
+    expect(lastReply().content).toContain(
+      "**Tokens (estimate):** 50.0k / 200.0k █████░░░░░░░░░░░░░░░ 25.0%",
+    );
+    await ws.sendMessage("/model");
+    await ws.sendMessage("/effort");
+    await ws.sendMessage("/goal");
+    expect(lastReply().content).toContain("has no active goal");
+    expect(onSaveNow).not.toHaveBeenCalled();
+
+    // Mutating local commands (/fast, /effort <level>, /model <id>) trigger onSaveNow.
+    await ws.sendMessage("/fast on");
+    expect(onSaveNow).toHaveBeenCalledTimes(1);
+    await ws.sendMessage("/effort xhigh");
+    expect(onSaveNow).toHaveBeenCalledTimes(2);
+    await ws.sendMessage("/model gpt-6.1-terra[1m]");
+    expect(onSaveNow).toHaveBeenCalledTimes(3);
+
+    // /goal <objective> and /goal clear persist and forward synthesized instructions to Codex.
+    const sentBeforeGoal = session.sent.length;
+    await ws.sendMessage("/goal ship slice 4");
+    expect(session.getState().config.goal).toBe("ship slice 4");
+    expect(session.sent.at(-1)).toContain("Objective:\nship slice 4");
+    expect(session.sent).toHaveLength(sentBeforeGoal + 1);
+    session.isRunning = false;
+
+    await ws.sendMessage("/goal show");
+    expect(lastReply().content).toContain("> ship slice 4");
+
+    await ws.sendMessage("/goal clear");
+    expect(session.getState().config.goal).toBeUndefined();
+    expect(session.sent.at(-1)).toContain("Mark it complete with the update_goal tool");
+  });
 });

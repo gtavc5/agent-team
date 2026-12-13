@@ -5,11 +5,8 @@ import {
   countAsideTurns,
   defaultAsideTargetId,
   extractAsideMentions,
-  hasAssistantTurnEvidence,
   isAcceptedAsideReply,
   isAsideGuestName,
-  isForkableAnchorReply,
-  isInterruptedReplyContent,
   readOnlyEnforcementFor,
   resolveAsidePersona,
   type AsideAdvisorSpec,
@@ -27,13 +24,6 @@ import {
   type ModelOption,
 } from "../config/presets";
 import { prepareSessionAttachments, type AttachedImage } from "../session/handle";
-import {
-  createPiBranchedSession,
-  entriesStrict,
-  resolvePiForkLeaf,
-  type NativeSession,
-} from "../session/pi-storage";
-import { resolveInstanceDir, yaatLayout } from "../storage/layout";
 import type { HostRegistry } from "../session/host";
 import type { PromptEnvelope } from "../session/types";
 import type { SessionConfig } from "../session/types";
@@ -52,7 +42,6 @@ import type {
   MessageQuote,
   WorkspaceInfo,
 } from "../workspace/types";
-import { isRetryPending } from "../workspace/types";
 import { originLabel, Workspace, type WorkspaceCallbacks } from "../workspace/workspace";
 import type { WorkspaceRegistry } from "./workspace-registry";
 import type { WsClientHub } from "./ws-hub";
@@ -213,128 +202,6 @@ export class AsideHub {
     const m = spec.contextMode;
     if (m !== undefined && m !== "fresh" && m !== "fork")
       throw new Error(`Invalid aside contextMode: ${String(m)}`);
-  }
-
-  // The anchored reply must resolve to a valid leaf on disk before branching.
-  private validateForkRequest(parent: Workspace, anchorMsg: Message, spec: AsideAdvisorSpec) {
-    function fail(msg: string): never {
-      throw new Error(msg);
-    }
-    if (parent.isArchived) fail("Fork aside requires an active parent workspace");
-    if (anchorMsg.kind !== "agent" || !anchorMsg.agentId)
-      fail("Fork aside requires an anchored agent reply; a user message cannot be forked");
-    if (
-      anchorMsg.status !== "done" ||
-      anchorMsg.localCommand ||
-      !hasAssistantTurnEvidence(anchorMsg)
-    )
-      fail("Fork aside requires a completed agent reply");
-    if (isInterruptedReplyContent(anchorMsg.content))
-      fail("Fork aside requires a completed, uninterrupted agent reply");
-    const entry = parent.agents.get(anchorMsg.agentId);
-    if (!entry) fail("Fork aside author not found in the parent workspace");
-    const state = entry.session.getState();
-    if (state.config.backend !== "pi")
-      fail("Fork aside requires the anchored reply's author to be a Pi agent");
-    if (spec.model.trim() !== entry.info.model)
-      fail(
-        `Fork aside model ${spec.model.trim()} does not match the anchored reply author's model ${entry.info.model}`,
-      );
-    // A busy source can be read from disk, but must never seed an ACP warm fork.
-    const busy =
-      entry.session.isRunning ||
-      entry.session.isCompacting ||
-      (entry.live.runState !== undefined && entry.live.runState !== "idle") ||
-      !!entry.live.currentMsg ||
-      entry.dispatch.phase.kind !== "idle" ||
-      isRetryPending(entry.dispatch.hold) ||
-      Boolean(entry.turns.input?.stopped) ||
-      (entry.session.runState !== undefined && entry.session.runState !== "idle") ||
-      parent.messages.some(
-        (m) =>
-          (m.agentId === entry.info.id && m.status === "streaming") ||
-          (m.queuedFor === entry.info.id &&
-            (m.status === "queued" || m.status === "starting" || m.status === "dispatching")),
-      );
-    if (!state.sessionId || !state.sessionFile)
-      fail("Fork aside requires an active Pi session for the anchored reply author");
-
-    const anchorIdx = parent.messages.findIndex((m) => m.id === anchorMsg.id);
-    if (
-      anchorIdx >= 0 &&
-      parent.messages
-        .slice(anchorIdx + 1)
-        .some(
-          (m) =>
-            m.kind === "system" &&
-            m.agentId === entry.info.id &&
-            m.content.endsWith("context cleared"),
-        )
-    ) {
-      fail("Fork aside anchor reply is from before context was cleared");
-    }
-
-    let lastClearIdx = -1;
-    for (let i = parent.messages.length - 1; i >= 0; i--) {
-      const m = parent.messages[i];
-      if (
-        m.kind === "system" &&
-        m.agentId === entry.info.id &&
-        m.content.endsWith("context cleared")
-      ) {
-        lastClearIdx = i;
-        break;
-      }
-    }
-    const postClearMessages = parent.messages.slice(lastClearIdx + 1);
-    const sessionTurns = postClearMessages.filter(
-      (m) =>
-        m.kind === "agent" &&
-        m.agentId === entry.info.id &&
-        m.status === "done" &&
-        !m.localCommand &&
-        hasAssistantTurnEvidence(m),
-    );
-    const turnPos = sessionTurns.findIndex((m) => m.id === anchorMsg.id);
-    const nextTurnTimestamp =
-      turnPos >= 0 && turnPos + 1 < sessionTurns.length
-        ? sessionTurns[turnPos + 1].timestamp
-        : undefined;
-    const forkableReplies = sessionTurns.filter(isForkableAnchorReply);
-    const isEmptyAnchor = anchorMsg.content.trim().length === 0;
-    const sameTextReplies = forkableReplies.filter((m) =>
-      isEmptyAnchor ? m.content.trim().length === 0 : m.content === anchorMsg.content,
-    );
-    const anchorOrdinal = sameTextReplies.findIndex((m) => m.id === anchorMsg.id);
-
-    const native = { id: state.sessionId, file: state.sessionFile };
-    let allEntries;
-    try {
-      allEntries = entriesStrict(native, parent.cwd, busy);
-    } catch (error) {
-      // Keep raw filesystem / JSONL path diagnostics server-side only.
-      console.warn(`[aside] failed to read Pi session for ${parent.id}/${anchorMsg.id}:`, error);
-      fail("Author's Pi session file is missing or unreadable");
-    }
-    let leafId: string;
-    try {
-      leafId = resolvePiForkLeaf(allEntries, anchorMsg, {
-        nextTurnTimestamp,
-        ...(anchorOrdinal >= 0 && {
-          anchorOrdinal,
-          totalMatchingReplies: sameTextReplies.length,
-        }),
-      });
-    } catch (error) {
-      fail(
-        error instanceof Error
-          ? error.message
-          : "Fork aside anchor leaf is no longer valid in the author's Pi session",
-      );
-    }
-    const origin = { workspaceId: parent.id, agentId: entry.info.id, messageId: anchorMsg.id };
-    const source = { id: native.id, entries: allEntries, allowWarmFork: !busy };
-    return { entry, source, leafId, origin };
   }
 
   private findLatestPriorReply(
@@ -518,7 +385,7 @@ export class AsideHub {
     const modelPreset = MODEL_OPTIONS.find((m) => m.id === spec.model);
     const forked = spec.contextMode === "fork";
     let forkOrigin: AsideForkOrigin | undefined;
-    let branched: NativeSession | undefined;
+    let branched: { sessionId: string; sessionFile: string } | undefined;
     if (forked) {
       const existing = findAdvisorByModel(aside, spec.model.trim());
       if (existing) {
@@ -532,22 +399,10 @@ export class AsideHub {
         throw new Error("Parent workspace could not be loaded");
       const anchorMsg = parent.findMessage(aside.aside!.anchorMessageId);
       if (!anchorMsg) throw new Error("Fork aside anchor message not found");
-      const fork = this.validateForkRequest(parent, anchorMsg, spec);
+      const fork = parent.preparePiFork(anchorMsg, spec.model);
       forkOrigin = fork.origin;
       // Branch now: the advisor's Pi session starts from this file, never fresh.
-      const layout = yaatLayout(resolveInstanceDir(this.deps.baseDir, parent.cwd));
-      try {
-        branched = createPiBranchedSession({
-          source: fork.source,
-          cwd: parent.cwd,
-          leafId: fork.leafId,
-          targetDir: layout.piSessionDir(aside.id),
-          instanceRoot: layout.root,
-        });
-      } catch (error) {
-        console.warn(`[aside] failed to create Pi branched session for ${aside.id}:`, error);
-        throw new Error("Fork aside could not create branched Pi session");
-      }
+      branched = fork.branch(this.deps.baseDir, aside.id);
     }
     const prior = forked
       ? undefined
@@ -569,15 +424,13 @@ export class AsideHub {
         },
         {
           announce: false,
-          ...(branched
-            ? { initialSession: { sessionId: branched.id, sessionFile: branched.file } }
-            : undefined),
+          ...(branched ? { initialSession: branched } : undefined),
         },
       );
     } catch (error) {
       if (branched) {
         try {
-          fs.rmSync(branched.file, { force: true });
+          fs.rmSync(branched.sessionFile, { force: true });
         } catch {
           /* preserve original error */
         }
@@ -917,7 +770,7 @@ export class AsideHub {
           `Aside already has a ${modelKey} advisor in this request; fork into a new aside instead`,
         );
       if (rawSpec.contextMode === "fork") {
-        this.validateForkRequest(parent, anchorMsg, { ...rawSpec, model: modelKey });
+        parent.preparePiFork(anchorMsg, modelKey);
         const seated = aside && findAdvisorByModel(aside, modelKey);
         if (seated)
           throw new Error(
@@ -1223,8 +1076,8 @@ export class AsideHub {
         throw new Error("Parent workspace could not be loaded");
       const anchorMsg = parent.findMessage(aside.aside.anchorMessageId);
       if (!anchorMsg) throw new Error("Fork aside anchor message not found");
-      const fork = this.validateForkRequest(parent, anchorMsg, { ...advisor, model: modelKey });
-      forkAuthorId = fork.entry.info.id;
+      const fork = parent.preparePiFork(anchorMsg, modelKey);
+      forkAuthorId = fork.author.id;
       const seated = findAdvisorByModel(aside, modelKey);
       if (seated) {
         throw new Error(

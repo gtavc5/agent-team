@@ -41,10 +41,8 @@ export interface Project {
   archivedAt?: number | null;
 }
 
-export interface ProjectLead {
-  hostId: string;
-  workspaceId: string;
-}
+import type { ProjectLead } from "../../../shared/workspace-types";
+export type { ProjectLead };
 
 export class ProjectStore {
   private readonly layout: YaatLayout;

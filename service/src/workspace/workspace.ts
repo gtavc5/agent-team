@@ -1,9 +1,8 @@
-import { clampGeminiEffort } from "../quota/gemini-pools";
+import { clampGeminiEffort, selectGeminiModelRoute } from "../quota/gemini-pools";
 import { sharedGeminiSlug } from "../../../shared/models";
 import {
-  holdDeadline,
-  isAgentHeld,
-  isRetryPending,
+  isContextClearedMessage,
+  originLabel,
   type AgentHandoffSeed,
   type AsideDividerMeta,
   type AsideInfo,
@@ -14,6 +13,7 @@ import {
   type TurnInput,
   type ManualInputAdmission,
   type WorkspaceInfo,
+  type WorkspaceRateLimit,
   type WorkspaceState,
   type AgentInfo,
   type AgentRuntimeInfo,
@@ -37,6 +37,7 @@ import {
   type AsideSummaryAgent,
 } from "../../../shared/aside";
 import { isOutstandingSubagentStatus } from "../../../shared/subagent-status";
+import { isCompletedCompactEvent } from "../../../shared/stream-events";
 import { toolCallFor } from "../../../shared/stream-projection";
 import { applyExtensionUi } from "../../../shared/extension-ui";
 import {
@@ -56,9 +57,6 @@ import {
   definedFields,
 } from "../session/types";
 
-import { readAcpBindings } from "../storage/acp-registry";
-import { yaatLayout } from "../storage/layout";
-import { readRegular } from "../storage/regular";
 import type { GitInfo, PrInfo } from "../repo/git";
 import {
   prepareSessionAttachments,
@@ -67,6 +65,16 @@ import {
   type SessionEventMeta,
 } from "../session/handle";
 import { HostRegistry } from "../session/host";
+import { inspectSessionFileEvidence } from "../session/session-evidence";
+import { prepareWorkspacePiFork, type PreparedPiFork } from "./aside-fork";
+import {
+  agentEffortLevels,
+  applyEffortChange,
+  isLegacyLocalCommandReply,
+  shouldPersistLocalCommand,
+  tryHandleCommand,
+  type WorkspaceCommandContext,
+} from "./commands";
 import {
   WorkspaceDispatcher,
   canPromoteQueued,
@@ -75,14 +83,7 @@ import {
   makeUserMessage,
 } from "./dispatcher";
 
-import {
-  MODEL_OPTIONS,
-  type ModelOption,
-  backendForModel,
-  defaultEffortForModel,
-  effortLevelsForModel,
-  supportsFastMode,
-} from "../config/presets";
+import { backendForModel, type Backend, type ModelOption } from "../config/presets";
 
 import {
   clearRetry,
@@ -120,22 +121,9 @@ function quoteProvenance(workspaceId: string, source?: QuoteSource): string {
   return `another session ${JSON.stringify(quoteLabel(source.sessionName))} (${project}cwd: ${quoteLabel(source.cwd)})`;
 }
 
-// How the panel names a message's sender (the client's label matches).
-export function originLabel(from: MessageOrigin): string {
-  if (from.role === "lead") return "Lead";
-  if (from.role === "panel") return `Panel · ${from.name}`;
-  return from.role === "peer" ? `${from.name} · lead` : from.name;
-}
-
-type CommandOutcome = string | { forward: string } | null;
-
-export interface WorkspaceRateLimit {
-  rateLimitType?: string;
-  resetsAt?: number;
-  turnFinal?: true;
-  // Absolute local wake time. An available alternate can be used immediately.
-  geminiRetry?: { model: string; at: number };
-}
+// How the panel names a message's sender (canonical format shared with webview).
+export { originLabel };
+export type { PreparedPiFork, WorkspaceRateLimit };
 
 export interface WorkspaceCallbacks extends DispatchCallbacks {
   onStreamEvent: (
@@ -152,7 +140,7 @@ export interface WorkspaceCallbacks extends DispatchCallbacks {
     status: MessageStatus,
     content: string,
     events?: StreamEvent[],
-    patch?: Partial<Pick<Message, "context" | "effort" | "thinking">> & {
+    patch?: Partial<Pick<Message, "context" | "effort" | "thinking" | "interrupted">> & {
       queuedFor?: string | null;
       quote?: MessageQuote | null;
       steering?: boolean;
@@ -307,47 +295,39 @@ export class Workspace {
     return this.archivedAt !== null;
   }
 
+  // Workspace has no active or blocked dispatch, no agent waiting on background
+  // tasks, and no unsettled transcript inputs/replies (archive & idle boundary).
   get isIdle(): boolean {
     for (const a of this.agents.values()) {
       if (this.dispatcher.dispatchHeld(a)) return false;
       if (this.agentState(a) === "waiting") return false;
     }
-    return !this.messages.some(
-      (m) =>
-        m.status === "queued" ||
-        m.status === "streaming" ||
-        m.status === "starting" ||
-        m.status === "dispatching",
-    );
+    return !this.messages.some((m) => isUnsettledMessageStatus(m.status));
   }
 
   // Nothing will run here until a message arrives: no turn, queued message,
-  // background task, scheduled wake-up or rate-limit pause.
+  // background task, scheduled wake-up or rate-limit/spacing pause.
   get isQuiet(): boolean {
     if (!this.isIdle) return false;
     const now = Date.now();
     for (const a of this.agents.values()) {
       if (this.agentState(a) !== "idle") return false;
-      if (isAgentHeld(a.dispatch.hold, now)) return false;
+      if (this.dispatcher.held(a, now)) return false;
     }
     return true;
   }
 
+  // Classifies why a staged service cutover must wait on this workspace.
   get deployBusyReason(): string | undefined {
     if (this.disposed) return undefined;
     if (this.hasPendingDialogs) return "pending_dialog";
     if (!this.isIdle) {
-      if (
-        this.messages.some(
-          (m) => m.status === "streaming" || m.status === "starting" || m.status === "dispatching",
-        )
-      )
-        return "active_turn";
+      if (this.messages.some((m) => isInFlightMessageStatus(m.status))) return "active_turn";
       return this.messages.some((m) => m.status === "queued") ? "queued_messages" : "agent_busy";
     }
     if (!this.isQuiet) {
       const now = Date.now();
-      return [...this.agents.values()].some((a) => isAgentHeld(a.dispatch.hold, now))
+      return [...this.agents.values()].some((a) => this.dispatcher.held(a, now))
         ? "rate_limit_hold"
         : "background_task";
     }
@@ -474,8 +454,7 @@ export class Workspace {
     for (const a of this.agents.values()) {
       a.turns.pendingFailures = [];
       if (!isLeadInput(this.messages.find((m) => m.id === a.turns.input?.id)?.from)) continue;
-      this.dispatcher.dropRetry(a);
-      a.dispatch.lastEnvelope = undefined;
+      this.dispatcher.dropRetry(a, true);
     }
   }
 
@@ -505,20 +484,15 @@ export class Workspace {
   }
 
   isRetryPending(agentId: string): boolean {
-    const entry = this.agents.get(agentId);
-    return !!entry && isRetryPending(entry.dispatch.hold);
+    return this.dispatcher.isRetryPending(agentId);
   }
 
   retryDeadline(agentId: string): number | undefined {
-    const entry = this.agents.get(agentId);
-    return entry && isRetryPending(entry.dispatch.hold)
-      ? holdDeadline(entry.dispatch.hold)
-      : undefined;
+    return this.dispatcher.retryDeadline(agentId);
   }
 
   clearRetry(agentId: string): void {
-    const entry = this.agents.get(agentId);
-    if (entry) this.dispatcher.dropRetry(entry);
+    this.dispatcher.clearRetry(agentId);
   }
 
   // Encapsulates rate-limit pause admission so server/ never mutates AgentEntry internals.
@@ -528,40 +502,45 @@ export class Workspace {
     now = Date.now(),
     retryPhysical?: string,
   ): { hasEnvelope: boolean } | null {
-    const entry = this.agents.get(agentId);
-    if (!entry) return null;
-    if (
-      !entry.live.currentMsg &&
-      entry.dispatch.phase.kind === "idle" &&
-      !isRetryPending(entry.dispatch.hold)
-    ) {
-      entry.dispatch.lastEnvelope = undefined;
-    }
-    if (
-      isRetryPending(entry.dispatch.hold) &&
-      (retryPhysical || (holdDeadline(entry.dispatch.hold) ?? 0) > now)
-    ) {
-      return null;
-    }
-    this.dispatcher.pauseAgent(
-      agentId,
-      until,
-      true,
-      retryPhysical ? { mode: "resume", physicalModel: retryPhysical } : undefined,
-    );
-    const hasEnvelope =
-      entry.dispatch.hold.kind === "rate_limit_retry" && !!entry.dispatch.hold.envelope;
-    return { hasEnvelope };
+    return this.dispatcher.scheduleRateLimitPause(agentId, until, now, retryPhysical);
   }
 
+  // Per-agent project dispatch occupancy: running turn, active hold/retry, or
+  // queued/active delivery owned by DeliveryQueue.
   isAgentOccupied(agentId: string, now = Date.now()): boolean {
     const entry = this.agents.get(agentId);
     if (!entry) return true;
     return (
       entry.session.isRunning ||
-      isAgentHeld(entry.dispatch.hold, now) ||
+      this.dispatcher.held(entry, now) ||
       this.dispatcher.hasActiveForAgent(agentId)
     );
+  }
+
+  // Strict warm-fork fence for Aside branching: any live turn, compaction,
+  // non-idle session/live runState, unsettled message, non-idle dispatch phase,
+  // pending retry, or stopped last input downgrades branching to cold disk-only.
+  isAgentBusyForFork(agentId: string): boolean {
+    const entry = this.agents.get(agentId);
+    if (!entry) return true;
+    return (
+      entry.session.isRunning ||
+      Boolean(entry.session.isCompacting) ||
+      (entry.live.runState !== undefined && entry.live.runState !== "idle") ||
+      (entry.session.runState !== undefined && entry.session.runState !== "idle") ||
+      Boolean(entry.live.currentMsg) ||
+      this.dispatcher.isBusyForFork(entry) ||
+      Boolean(entry.turns.input?.stopped) ||
+      this.messages.some(
+        (m) =>
+          (m.agentId === entry.info.id && m.status === "streaming") ||
+          (m.queuedFor === entry.info.id && isUnsettledMessageStatus(m.status)),
+      )
+    );
+  }
+
+  preparePiFork(anchorMsg: Message, requestedModel: string): PreparedPiFork {
+    return prepareWorkspacePiFork(this, anchorMsg, requestedModel);
   }
 
   agentInput(agentId: string): TurnInput | undefined {
@@ -643,7 +622,7 @@ export class Workspace {
   private finishMessage(
     msg: Message,
     status: MessageStatus,
-    patch?: Partial<Pick<Message, "context" | "effort" | "thinking">>,
+    patch?: Partial<Pick<Message, "context" | "effort" | "thinking" | "interrupted">>,
   ): void {
     this.finished(msg, status, msg.content, msg.events, patch);
   }
@@ -690,7 +669,7 @@ export class Workspace {
 
   private pushSystemMessage(
     content: string,
-    extra?: Pick<Message, "agentId" | "events" | "context">,
+    extra?: Pick<Message, "agentId" | "events" | "context" | "systemKind">,
   ): void {
     const msg: Message = definedFields({
       id: genId("msg"),
@@ -701,6 +680,7 @@ export class Workspace {
       status: "done",
       events: extra?.events ?? undefined,
       context: extra?.context,
+      systemKind: extra?.systemKind,
     });
     this.pushMessage(msg);
   }
@@ -711,7 +691,7 @@ export class Workspace {
     const effort = config?.effort ?? session?.effectiveEffort ?? undefined;
     const entry = this.agents.get(agentId);
     const model =
-      entry?.dispatch.geminiTurn?.logicalModel ??
+      this.dispatcher.geminiLogicalModel(entry) ??
       (entry && this.cb?.geminiPools && sharedGeminiSlug(entry.info.model)
         ? entry.info.model
         : config?.model) ??
@@ -738,7 +718,7 @@ export class Workspace {
     if (msg.status !== "streaming") return;
     msg.status = status;
     clearLiveTiming(msg);
-    this.finishMessage(msg, status);
+    this.finishMessage(msg, status, msg.interrupted ? { interrupted: true } : undefined);
   }
 
   // Every reply of the agent left streaming that no running turn will finish.
@@ -754,11 +734,7 @@ export class Workspace {
 
   private ensureAgentMsg(entry: AgentEntry): Message {
     if (!entry.live.currentMsg) {
-      const opening = this.dispatcher.opening(entry);
-      // A turn the CLI started itself: no prompt of ours to retry, unless
-      // one is still waiting for its retry.
-      if (opening) this.dispatcher.replyOpened(entry);
-      else if (!isRetryPending(entry.dispatch.hold)) entry.dispatch.lastEnvelope = undefined;
+      const opening = this.dispatcher.replyOpened(entry);
       entry.live.currentMsg = this.makeAgentMsg(entry.info.id);
       if (opening?.input) entry.live.currentMsg.replyTo = opening.input.id;
       else if (opening?.envelope.inputId) {
@@ -968,7 +944,7 @@ export class Workspace {
           // visible event is a failure (CLI crash, network drop, spawn
           // problem) — render a diagnostic instead of a silent empty bubble.
           if (event.interrupted) {
-            currentMsg.content = withInterrupted(currentMsg.content);
+            markInterrupted(currentMsg);
           } else if (!currentMsg.content.trim() && !(currentMsg.events ?? []).length) {
             currentMsg.content =
               "*(no output — the session ended without producing anything; check network/credentials or server logs)*";
@@ -993,20 +969,11 @@ export class Workspace {
               context: currentMsg.context,
               effort: event.effort || undefined,
               thinking: event.thinking || undefined,
+              interrupted: currentMsg.interrupted,
             }),
           );
           this.cb?.onLeadTerminal?.(this, entry.info.id, currentMsg, !!event.interrupted, true);
-          // A turn the model answered while a retry waits (a wake-up, a
-          // task's report): the limit is over. That turn saw the cut prompt,
-          // so the retry carries on rather than sending it again, and now.
-          if (entry.dispatch.hold.kind === "rate_limit_retry" && answered(currentMsg)) {
-            entry.dispatch.lastEnvelope = undefined;
-            entry.dispatch.hold = {
-              ...entry.dispatch.hold,
-              until: entry.dispatch.hold.gemini ? entry.dispatch.hold.until : Date.now(),
-              envelope: undefined,
-            };
-          }
+          if (answered(currentMsg)) this.dispatcher.onTurnAnswered(entry, true);
         }
         this.finishReply(entry);
         if (event.interrupted && this.projectLink?.role === "worker") this.cb?.onSaveNow?.();
@@ -1019,6 +986,7 @@ export class Workspace {
         // another failed turn. A usage-limit error awaiting retry is not final.
         const activeTurn =
           entry.live.currentMsg || (opening ? !opening.replied : entry.live.lastStreamAt != null);
+        const rateLimitEligible = activeTurn || this.dispatcher.hasGeminiTurn(entry);
         const input = entry.turns.input;
         const msg = this.ensureAgentMsg(entry);
         const from = input && this.findMessage(input.id)?.from;
@@ -1026,11 +994,8 @@ export class Workspace {
         // The refusal remains in the transcript; only its exact final span is
         // omitted from the progress check. Tools/thinking and earlier text count.
         const retry =
-          rateLimit &&
-          (activeTurn || entry.dispatch.geminiTurn) &&
-          this.dispatcher.isWritable() &&
-          !input?.stopped
-            ? this.planTurnLimit(entry, rateLimit)
+          rateLimit && rateLimitEligible && this.dispatcher.isWritable() && !input?.stopped
+            ? this.dispatcher.planTurnLimit(entry, rateLimit)
             : undefined;
         const confirmed = !!retry;
         const refusal =
@@ -1044,7 +1009,7 @@ export class Workspace {
             ? msg.content.slice(0, -refusal.length)
             : msg.content,
         );
-        if (confirmed && progress) entry.dispatch.lastEnvelope = undefined;
+        if (confirmed && progress) this.dispatcher.clearLastEnvelope(entry);
         const recovery =
           isolation && this.dispatcher.handleProcessIsolation(entry, isolation, progress);
         if (recovery?.repeated)
@@ -1057,22 +1022,15 @@ export class Workspace {
           input &&
           !input.stopped &&
           !confirmed &&
-          !isRetryPending(entry.dispatch.hold) &&
+          !this.dispatcher.hasPendingRetry(entry) &&
           this.projectLink?.role === "worker" &&
           !this.projectLink.unreported &&
           isLeadInput(from);
         if (failedWorkerTurn) {
           entry.turns.pendingFailures.push({ inputId: input.id, replyId: msg.id });
         }
-        // The model saw the prompt a waiting retry would send: it carries on.
-        if (
-          !confirmed &&
-          !isolation &&
-          entry.dispatch.hold.kind === "rate_limit_retry" &&
-          answered(msg)
-        ) {
-          entry.dispatch.lastEnvelope = undefined;
-          entry.dispatch.hold = { ...entry.dispatch.hold, envelope: undefined };
+        if (!confirmed && !isolation && answered(msg)) {
+          this.dispatcher.onTurnAnswered(entry, false);
         }
         msg.status = "error";
         this.recordResult("failed");
@@ -1110,7 +1068,6 @@ export class Workspace {
 
   private finishReply(entry: AgentEntry): void {
     entry.live.currentMsg = null;
-    entry.dispatch.geminiTurn = undefined;
     this.dispatcher.finishReply(entry);
   }
 
@@ -1136,10 +1093,7 @@ export class Workspace {
         networkWaiting: false,
         context: { resolved: false, revision: 0 },
       },
-      dispatch: {
-        phase: { kind: "idle" },
-        hold: { kind: "none" },
-      },
+      dispatch: WorkspaceDispatcher.initialState(),
       turns: {
         pendingFailures: [],
       },
@@ -1395,91 +1349,6 @@ export class Workspace {
     return first.done ? null : first.value;
   }
 
-  // A slash command handled here answers locally; other commands go to the backend.
-  private tryHandleCommand(text: string, agent: AgentEntry): CommandOutcome | Promise<string> {
-    if (text === "/usage" || text === "/cost") {
-      return (
-        agent.session
-          .getUsageInfo?.()
-          .then((data) => (data ? formatUsageInfo(data) : NO_ACTIVE_SESSION)) ?? NO_ACTIVE_SESSION
-      );
-    }
-    if (text === "/context") {
-      return formatContextUsage(this.lastContext(agent), agent.info.model);
-    }
-    if (text === "/effort" || text.startsWith("/effort ")) {
-      return this.handleEffortCommand(text.slice("/effort".length).trim(), agent);
-    }
-    if (text === "/model" || text.startsWith("/model ")) {
-      return this.handleModelCommand(text.slice("/model".length).trim(), agent);
-    }
-    if (text === "/fast" || text.startsWith("/fast ")) {
-      return this.handleFastCommand(text.slice("/fast".length).trim(), agent);
-    }
-    if (text === "/goal" || text.startsWith("/goal ")) {
-      return this.handleGoalCommand(text.slice("/goal".length).trim(), agent);
-    }
-    return null;
-  }
-
-  // Codex goals: the objective lives in the codex thread (create_goal /
-  // update_goal tools), so setting or clearing one is a prompt to the agent;
-  // the server only remembers the text for display.
-  private handleGoalCommand(arg: string, agent: AgentEntry): CommandOutcome {
-    const name = agent.info.name;
-    const state = agent.session.getState();
-    const backend = state.config.backend ?? backendForModel(agent.info.model);
-    if (backend !== "codex" || !agent.session.setGoal) {
-      return `**${name}** (${agent.info.model}) does not support goals; they are a Codex feature.`;
-    }
-    const current = state.config.goal ?? null;
-    if (arg === "" || arg.toLowerCase() === "show") {
-      return current
-        ? `**${name}** is pursuing the goal:\n\n> ${current.replace(/\n/g, "\n> ")}\n\nUse \`/goal <objective>\` to replace it or \`/goal clear\` to end it.`
-        : `**${name}** has no active goal. Use \`/goal <objective>\` to set one.`;
-    }
-    if (arg.toLowerCase() === "clear") {
-      if (!current) return `**${name}** has no active goal.`;
-      agent.session.setGoal(null);
-      this.cb?.onAgentUpdated?.(this.id, this.agentInfo(agent));
-      return {
-        forward:
-          "The user ended the current goal. Mark it complete with the update_goal tool " +
-          "(if this thread has no goal, just say so), summarise where things stand, and stop.",
-      };
-    }
-    agent.session.setGoal(arg);
-    this.cb?.onAgentUpdated?.(this.id, this.agentInfo(agent));
-    return {
-      forward:
-        "Start a goal for this thread with the create_goal tool using the objective below, " +
-        "then begin working toward it. If the create_goal tool is not available, say so and " +
-        "treat the objective as your standing task for this session instead.\n\n" +
-        `Objective:\n${arg}`,
-    };
-  }
-
-  private handleFastCommand(arg: string, agent: AgentEntry): string {
-    const model = agent.info.model;
-    const name = agent.info.name;
-    if (!supportsFastMode(model) || !agent.session.setFastMode) {
-      return `**${name}** (${model}) does not support fast mode.`;
-    }
-    const current = Boolean(agent.session.getState().config.fast);
-    const want = arg === "" ? !current : arg.toLowerCase();
-    if (want !== true && want !== false && want !== "on" && want !== "off") {
-      return `Usage: \`/fast [on|off]\` — fast mode in this session for **${name}** is currently **${current ? "on" : "off"}**.`;
-    }
-    const on = want === true || want === "on";
-    if (on === current) {
-      return `Fast mode in this session for **${name}** is already **${on ? "on" : "off"}**.`;
-    }
-    agent.session.setFastMode(on);
-    this.cb?.onAgentUpdated?.(this.id, this.agentInfo(agent));
-    const cost = on ? " Faster responses at higher usage." : "";
-    return `Fast mode in this session for **${name}** turned **${on ? "on" : "off"}**.${cost} ${this.appliesWhen(agent)}`;
-  }
-
   private canSwitchBackend(agent: AgentEntry, state: SessionState): boolean {
     return (
       this.messagesLoaded &&
@@ -1506,218 +1375,57 @@ export class Workspace {
     );
   }
 
-  private planTurnLimit(
-    entry: AgentEntry,
-    limit: WorkspaceRateLimit,
-  ): WorkspaceRateLimit | undefined {
-    const now = Date.now();
-    const resetsAt = limit.resetsAt;
-    const future = resetsAt !== undefined && Number.isFinite(resetsAt) && resetsAt * 1000 > now;
-    const unavailable = limit.rateLimitType === "ultra_unavailable";
-    if (!future && !unavailable) return;
-    const pools = this.cb?.geminiPools;
-    if (pools) {
-      const config = entry.session.getState().config;
-      const physical = entry.dispatch.geminiTurn?.physicalModel ?? config.model;
-      const logical = entry.dispatch.geminiTurn?.logicalModel ?? entry.info.model;
-      if (physical) {
-        if (unavailable) pools.unavailable(physical);
-        else if (future)
-          pools.exhausted(physical, resetsAt * 1000, limit.rateLimitType === "ultra_cooldown");
-      }
-      if (sharedGeminiSlug(logical)) {
-        if (this.isArchived || this.leadOutage || entry.info.model !== logical) return;
-        const route = this.selectGeminiModel(logical, physical, config.readOnly);
-        if (!route || (route.model === physical && route.retryAt === undefined)) return;
-        return { turnFinal: true, geminiRetry: { model: route.model, at: route.retryAt ?? now } };
-      }
-    }
-    if (future) return { resetsAt, turnFinal: true };
-  }
-
   private selectGeminiModel(logicalModel: string, preferredPhysical?: string, readOnly?: boolean) {
-    return this.cb?.geminiPools?.select(
-      logicalModel,
+    return selectGeminiModelRoute(this.cb?.geminiPools, logicalModel, {
       preferredPhysical,
-      readOnly && logicalModel.startsWith("google-ai-ultra/") ? "google-ai-ultra" : undefined,
-    );
+      readOnly: Boolean(this.aside || readOnly),
+    });
   }
 
-  private handleModelCommand(arg: string, agent: AgentEntry): string {
-    const { name, model: current } = agent.info;
-    const state = agent.session.getState();
-    const backend =
-      state.config.backend === "pi" || state.config.backend === "codex"
-        ? state.config.backend
-        : backendForModel(current);
-    const canSwitchBackend = this.canSwitchBackend(agent, state);
-    const catalog: ModelOption[] = this.cb?.modelOptions?.() ?? [
-      ...MODEL_OPTIONS,
-      ...(agent.session.getAvailableModels?.() ?? [])
-        .filter((m) => !MODEL_OPTIONS.some((preset) => preset.id === m.id))
-        .map((m) => ({ id: m.id, label: m.name ?? m.id, backend: "pi" as const })),
-    ];
-    const choices = canSwitchBackend ? catalog : catalog.filter((m) => m.backend === backend);
-    const label = (id: string) => choices.find((m) => m.id === id)?.label ?? id;
-    const pending = backend === "pi" && agent.session.optionsPending;
-    const selection = `**${label(current)}** (\`${current}\`) is selected for **${name}**. Pi settings are pending.`;
-    if (!arg) {
-      return [
-        pending ? selection : `**${name}** runs on **${label(current)}** (\`${current}\`).`,
-        `Available: ${choices.map((m) => (m.id === current ? `**${m.id}**` : `\`${m.id}\``)).join(" · ")}`,
-        "",
-        canSwitchBackend
-          ? "Use `/model <id>` to switch, including to another backend before the first turn."
-          : "Use `/model <id>` to switch; the conversation carries over.",
-      ].join("\n");
-    }
-    const next = arg;
-    if (next === current && pending) return selection;
-    if (next === current) return `**${name}** already runs on **${label(current)}**.`;
-    const target = catalog.find((m) => m.id === next);
-    const nextBackend = target?.backend ?? backendForModel(next);
-    const crossesBackend = backend !== nextBackend;
-    if (crossesBackend && !canSwitchBackend) {
-      const [kind, of] = {
-        pi: ["Pi session", "Pi"],
-        codex: ["Codex thread", "Codex"],
-      }[backend];
-      return `**${name}** cannot move to \`${next}\`: a ${kind} continues only on a ${of} model.`;
-    }
-    if (crossesBackend && !target) return `\`${next}\` is not in the model list.`;
-    if (!crossesBackend && !agent.session.setModel) {
-      return `**${name}** cannot switch models; add an agent on \`${next}\` instead.`;
-    }
-
-    const declared = crossesBackend
-      ? effortLevelsForModel(next, catalog)
-      : this.effortLevels(agent, next);
-    const effort = state.config.effort;
-    const fallback = target?.effort ?? target?.defaultEffort ?? defaultEffortForModel(next);
-    const keep =
-      effort && declared?.includes(effort)
-        ? effort
-        : fallback && declared?.includes(fallback) !== false
-          ? fallback
-          : undefined;
-    const fast = Boolean(state.config.fast) && supportsFastMode(next);
-    const selected = this.selectGeminiModel(next, undefined, state.config.readOnly);
-    const physical = selected?.model ?? next;
-    const physicalEffort = selected
-      ? clampGeminiEffort(physical, keep, agent.session.getAvailableThinkingLevels?.(physical))
-      : keep;
-    if (crossesBackend) {
-      const host = this.hostRegistry.get(this.hostId);
-      if (!host?.connected || !host.replaceSession) return `Host not connected: ${this.hostId}`;
-      const session = host.replaceSession(agent.info.id, {
-        ...state.config,
-        ...(nextBackend === "pi" && this.cb?.piConfig?.()),
-        backend: nextBackend,
-        model: physical,
-        effort: physicalEffort,
-        fast,
-        ...this.sessionStorage(),
-      });
-      this.clearProgressTimer(agent);
-      this.dispatcher.clearTimers(agent);
-      agent.session = session;
-      agent.handler = this.attachSession(agent.info.id, session);
-      agent.live.runState = undefined;
-      agent.live.activity = null;
-      this.cb?.onSessionReplaced?.(this, session);
-      this.cb?.onCommandsUpdate?.(agent.info.id, session.getCommands?.() ?? []);
-    } else {
-      try {
-        agent.session.setModel!(physical, physicalEffort, fast);
-      } catch (error) {
-        return error instanceof Error ? error.message : String(error);
-      }
-    }
-    agent.info.model = next;
-    if (agent.dispatch.hold.kind === "rate_limit_retry" && agent.dispatch.hold.gemini) {
-      this.dispatcher.dropRetry(agent);
-      this.dispatcher.scheduleDequeueLater(agent);
-    }
-    this.cb?.onAgentUpdated?.(this.id, this.agentInfo(agent));
-    const known = choices.some((m) => m.id === next);
-    return [
-      nextBackend === "pi" && agent.session.optionsPending
-        ? `Selected **${label(next)}** for **${name}**. ${this.appliesWhen(agent)}`
-        : `**${name}** moves from ${label(current)} to **${label(next)}**${crossesBackend ? "." : "; the conversation carries over."} ${this.appliesWhen(agent)}`,
-      ...(known
-        ? []
-        : [
-            "",
-            `\`${next}\` is not in the model list: if the CLI does not know it, the next turn fails.`,
-          ]),
-    ].join("\n");
-  }
-
-  private effortLevels(agent: AgentEntry, model: string) {
-    if (model === agent.info.model && sharedGeminiSlug(model))
-      model = agent.session.routedModel ?? agent.session.getState().config.model ?? model;
-    return (
-      agent.session.getAvailableThinkingLevels?.(model) ??
-      effortLevelsForModel(model, this.cb?.modelOptions?.())
-    );
-  }
-
-  private effortAvailabilityProblem(agent: AgentEntry, model: string): string | undefined {
-    const levels = this.effortLevels(agent, model);
-    if (!levels) return `Effort levels for ${model} are not yet known.`;
-    if (levels.length === 0) {
-      return `**${agent.info.name}** (${model}) does not support effort levels.`;
-    }
+  private replaceBackendSession(
+    agent: AgentEntry,
+    params: {
+      stateConfig: SessionConfig;
+      nextBackend: Backend;
+      model: string;
+      effort: string | undefined;
+      fast: boolean;
+    },
+  ): string | undefined {
+    const host = this.hostRegistry.get(this.hostId);
+    if (!host?.connected || !host.replaceSession) return `Host not connected: ${this.hostId}`;
+    const session = host.replaceSession(agent.info.id, {
+      ...params.stateConfig,
+      ...(params.nextBackend === "pi" && this.cb?.piConfig?.()),
+      backend: params.nextBackend,
+      model: params.model,
+      effort: params.effort,
+      fast: params.fast,
+      ...this.sessionStorage(),
+    });
+    this.clearProgressTimer(agent);
+    this.dispatcher.clearTimers(agent);
+    agent.session = session;
+    agent.handler = this.attachSession(agent.info.id, session);
+    agent.live.runState = undefined;
+    agent.live.activity = null;
+    this.cb?.onSessionReplaced?.(this, session);
+    this.cb?.onCommandsUpdate?.(agent.info.id, session.getCommands?.() ?? []);
     return undefined;
   }
 
-  private handleEffortCommand(arg: string, agent: AgentEntry): string {
-    const model = agent.info.model;
-    const unavailable = this.effortAvailabilityProblem(agent, model);
-    if (unavailable) return unavailable;
-    const levels = this.effortLevels(agent, model)!;
-
-    const current = agent.session.getState().config.effort;
-    const levelList = levels.map((l) => (l === current ? `**${l}**` : `\`${l}\``)).join(" · ");
-
-    if (!arg) {
-      return [
-        `**${agent.info.name}** (${model})`,
-        `Effort: ${current ?? "*(default)*"}`,
-        `Available: ${levelList}`,
-        "",
-        "Use `/effort <level>` to change it.",
-      ].join("\n");
-    }
-
-    const level = arg.toLowerCase();
-    if (!levels.includes(level)) {
-      return `Invalid effort level \`${arg}\` for ${model}. Available: ${levelList}`;
-    }
-    if (level === current) {
-      return `Effort for **${agent.info.name}** is already **${level}**.`;
-    }
-    const problem = this.applyEffortChange(agent, level);
-    if (problem) return problem;
-    return `Effort for **${agent.info.name}** set to **${level}**${current ? ` (was ${current})` : ""}. ${this.appliesWhen(agent)}`;
-  }
-
-  private applyEffortChange(agent: AgentEntry, level: string): string | undefined {
-    const model = agent.info.model;
-    const unavailable = this.effortAvailabilityProblem(agent, model);
-    if (unavailable) return unavailable;
-    const levels = this.effortLevels(agent, model)!;
-    if (!levels.includes(level)) {
-      const current = agent.session.getState().config.effort;
-      const levelList = levels.map((l) => (l === current ? `**${l}**` : `\`${l}\``)).join(" · ");
-      return `Invalid effort level \`${level}\` for ${model}. Available: ${levelList}`;
-    }
-    if (!agent.session.setEffort) {
-      return `**${agent.info.name}** does not support changing the effort level.`;
-    }
-    agent.session.setEffort(level);
-    this.cb?.onAgentUpdated?.(this.id, this.agentInfo(agent));
-    return undefined;
+  private commandContext(): WorkspaceCommandContext {
+    return {
+      lastContext: (agent) => this.lastContext(agent),
+      agentState: (agent) => this.agentState(agent),
+      canSwitchBackend: (agent, state) => this.canSwitchBackend(agent, state),
+      modelOptions: () => this.cb?.modelOptions?.(),
+      selectGeminiModel: (logicalModel, readOnly) =>
+        this.selectGeminiModel(logicalModel, undefined, readOnly),
+      replaceBackendSession: (agent, params) => this.replaceBackendSession(agent, params),
+      onModelChanged: (agent) => this.dispatcher.onModelChanged(agent),
+      notifyAgentUpdated: (agent) => this.cb?.onAgentUpdated?.(this.id, this.agentInfo(agent)),
+    };
   }
 
   setAgentEffort(agentId: string, effort: string): void {
@@ -1726,15 +1434,8 @@ export class Workspace {
     const level = effort.trim().toLowerCase();
     if (!level) throw new Error("Invalid effort level");
     if (level === agent.session.getState().config.effort) return;
-    const problem = this.applyEffortChange(agent, level);
+    const problem = applyEffortChange(agent, level, this.commandContext());
     if (problem) throw new Error(problem);
-  }
-
-  private appliesWhen(agent: AgentEntry): string {
-    const state = this.agentState(agent);
-    return agent.session.optionsPending && state === "waiting"
-      ? `Applies once **${agent.info.name}** has no background work.`
-      : "Applies from the next message.";
   }
 
   async sendMessage(
@@ -1759,7 +1460,7 @@ export class Workspace {
       throw new Error(resolvedTarget ? `Agent not found: ${resolvedTarget}` : "No default agent");
 
     // A prompt must enter the queue before a later /model can test for an empty session.
-    const command = this.tryHandleCommand(cleanContent.trim(), agent);
+    const command = tryHandleCommand(cleanContent.trim(), agent, this.commandContext());
     let cmdResult = command instanceof Promise ? await command : command;
     if (cmdResult !== null && typeof cmdResult !== "string") {
       cleanContent = cmdResult.forward;
@@ -1777,8 +1478,7 @@ export class Workspace {
       clearLiveTiming(agentMsg);
       this.pushMessage(agentMsg);
       this.finished(agentMsg, "done", cmdResult);
-      const text = cleanContent.trim();
-      if (/^\/fast(?: |$)|^\/(?:model|effort) +\S/.test(text)) this.cb?.onSaveNow?.();
+      if (shouldPersistLocalCommand(cleanContent.trim())) this.cb?.onSaveNow?.();
       onAccepted?.();
       return;
     }
@@ -1979,9 +1679,6 @@ export class Workspace {
     } else if (current) {
       this.settle(current);
     }
-    // The model has seen every prompt so far: a usage limit from here on
-    // is retried by carrying on, not by sending one of them again.
-    if (!isRetryPending(entry.dispatch.hold)) entry.dispatch.lastEnvelope = undefined;
     if (!msg.from) entry.turns.pendingFailures = [];
     entry.turns.input = { id: msg.id, replies: [] };
     if (msg.from) entry.turns.delivered = entry.turns.input;
@@ -2207,10 +1904,11 @@ export class Workspace {
     this.finalizeAbort(entry, busy, by);
   }
 
-  // A turn, background task or wake-up that a stop would cut short.
+  // Per-agent interruptible activity (opening dispatch, streaming reply, or
+  // non-idle runState) that Stop, abort, or clearContext records as stopped.
   private hasWork(entry: AgentEntry): boolean {
     return (
-      entry.dispatch.phase.kind === "opening" ||
+      this.dispatcher.isOpening(entry) ||
       entry.live.currentMsg?.status === "streaming" ||
       this.agentState(entry) !== "idle"
     );
@@ -2277,7 +1975,7 @@ export class Workspace {
     // carry-forward; root workspaces keep the done settlement untouched.
     const staleStatus: MessageStatus = by === "restart" && this.aside ? "outcome_unknown" : "done";
     if (entry.live.currentMsg && entry.live.currentMsg.status === "streaming") {
-      entry.live.currentMsg.content = withInterrupted(entry.live.currentMsg.content);
+      markInterrupted(entry.live.currentMsg);
       this.settle(entry.live.currentMsg, staleStatus);
     }
     entry.live.currentMsg = null;
@@ -2293,22 +1991,12 @@ export class Workspace {
     const sessionFile = backend === "pi" ? state.sessionFile || null : null;
     // Native Codex occupancy includes retained output, not just request input.
     const lastPromptTokens = backend === "codex" ? null : (this.lastContext(entry)?.tokens ?? null);
-    const evidence = inspectSessionFileEvidence(sessionFile);
-    const acpIds: string[] = [...evidence.previousAcpSessionIds];
-    if (backend === "pi" && sessionId && this.storage) {
-      try {
-        const layout = yaatLayout(this.storage.dataDir);
-        const registry = readAcpBindings(layout.acpSessionRegistry, layout.root);
-        const current = registry.status === "ok" ? registry.bindings.get(sessionId) : undefined;
-        if (current) acpIds.push(current);
-      } catch {
-        // Clearing stays available when the external ACP registry is unreadable.
-      }
-    }
-    const acpSessionIds = [...new Set(acpIds.filter((id) => ACP_SESSION_ID.test(id)))];
+    const { materialized, acpSessionIds } = inspectSessionFileEvidence(
+      sessionFile,
+      backend === "pi" ? { sessionId, dataDir: this.storage?.dataDir } : undefined,
+    );
     entry.clearCount++;
-    if (backend === "codex" ? !sessionId : !evidence.materialized && acpSessionIds.length === 0)
-      return;
+    if (backend === "codex" ? !sessionId : !materialized && acpSessionIds.length === 0) return;
     const retired: RetiredAgentSession = {
       id: genId("epoch"),
       backend,
@@ -2342,6 +2030,7 @@ export class Workspace {
     this.updateLastContext(entry, undefined);
     this.pushSystemMessage(`${entry.info.avatar} **${entry.info.name}** context cleared`, {
       agentId,
+      systemKind: "context_cleared",
     });
     return true;
   }
@@ -2359,9 +2048,9 @@ export class Workspace {
       steerTurnId: this.dispatcher.steerTurnId(a),
       ...definedFields({
         canSwitchBackend: this.canSwitchBackend(a, state),
-        busy: a.session.isRunning || a.dispatch.phase.kind === "opening",
+        busy: a.session.isRunning || this.dispatcher.isOpening(a),
         networkWaiting: a.live.networkWaiting,
-        retryPending: isRetryPending(a.dispatch.hold),
+        retryPending: this.dispatcher.hasPendingRetry(a),
         state: this.agentState(a),
         activity: a.live.activity,
         lastStreamAt: a.live.lastStreamAt ?? undefined,
@@ -2369,7 +2058,7 @@ export class Workspace {
         retryLabel: a.live.retryLabel || undefined,
         effort: state.config.effort ?? null,
         effectiveEffort: effectiveEffort || undefined,
-        effortLevels: this.effortLevels(a, a.info.model) ?? [],
+        effortLevels: agentEffortLevels(a, a.info.model, this.cb?.modelOptions?.()) ?? [],
         fast: Boolean(state.config.fast),
         goal: state.config.goal ?? null,
         backgroundTasks: a.session.backgroundTaskList ?? [],
@@ -2481,11 +2170,7 @@ export class Workspace {
           ...(a.retiredSessions.length > 0 && { retiredSessions: a.retiredSessions }),
           ...(delivered && { delivered }),
           ...(a.turns.pendingFailures.length && { pendingTurnFailures: a.turns.pendingFailures }),
-          ...(a.dispatch.hold.kind === "rate_limit_retry" && {
-            pausedUntil: a.dispatch.hold.until,
-            lastEnvelope: a.dispatch.hold.envelope,
-            ...(a.dispatch.hold.gemini && { geminiRetry: a.dispatch.hold.gemini }),
-          }),
+          ...this.dispatcher.persistedHold(a),
         };
       }),
       messages: this.messagesLoaded ? this.messages.map(withoutLiveTiming) : undefined,
@@ -2577,7 +2262,7 @@ export class Workspace {
       }
       // Cut off by a server restart or crash mid-turn.
       if (m.status === "streaming") {
-        msg.content = withInterrupted(m.content);
+        markInterrupted(msg);
         ws.changed.add(m.id);
         cut.add(m.id);
       }
@@ -2621,15 +2306,7 @@ export class Workspace {
       const restoredEnvelope =
         agentState.lastEnvelope ??
         (legacyPrompt != null ? { inputId: genId("input"), text: legacyPrompt } : undefined);
-      entry.dispatch.lastEnvelope = restoredEnvelope;
-      if (agentState.pausedUntil !== undefined) {
-        entry.dispatch.hold = {
-          kind: "rate_limit_retry",
-          until: agentState.pausedUntil,
-          envelope: restoredEnvelope,
-          ...(agentState.geminiRetry && { gemini: agentState.geminiRetry }),
-        };
-      }
+      ws.dispatcher.restoreHold(entry, agentState, restoredEnvelope);
       entry.turns.pendingFailures = agentState.pendingTurnFailures
         ? [...agentState.pendingTurnFailures]
         : [];
@@ -2648,57 +2325,12 @@ export class Workspace {
   }
 }
 
-const ACP_SESSION_ID = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
-const ACP_HISTORY_SCAN_BYTES = 1024 * 1024;
+function isInFlightMessageStatus(status: MessageStatus): boolean {
+  return status === "streaming" || status === "starting" || status === "dispatching";
+}
 
-function inspectSessionFileEvidence(sessionFile: string | null): {
-  materialized: boolean;
-  previousAcpSessionIds: string[];
-} {
-  const empty = { materialized: false, previousAcpSessionIds: [] as string[] };
-  if (!sessionFile) return empty;
-  try {
-    const stat = fs.lstatSync(sessionFile);
-    if (!stat.isFile() || stat.size === 0) return empty;
-  } catch {
-    return empty;
-  }
-  const previousAcpSessionIds: string[] = [];
-  try {
-    readRegular(sessionFile, (fd, size) => {
-      // Compaction bindings are near the tail. Bound the synchronous clear-time
-      // probe instead of reading an arbitrarily large native transcript.
-      const length = Math.min(size, ACP_HISTORY_SCAN_BYTES);
-      const bytes = Buffer.alloc(length);
-      let read = 0;
-      while (read < length) {
-        const count = fs.readSync(fd, bytes, read, length - read, size - length + read);
-        if (count === 0) break;
-        read += count;
-      }
-      let text = bytes.toString("utf8", 0, read);
-      if (size > length) {
-        const firstNewline = text.indexOf("\n");
-        text = firstNewline === -1 ? "" : text.slice(firstNewline + 1);
-      }
-      for (const line of text.split("\n")) {
-        try {
-          const row = JSON.parse(line) as {
-            type?: unknown;
-            details?: { previousAcpSessionId?: unknown };
-          } | null;
-          const previous = row?.details?.previousAcpSessionId;
-          if (row?.type === "compaction" && typeof previous === "string")
-            previousAcpSessionIds.push(previous);
-        } catch {
-          // Ignore a partial trailing line or unrelated malformed history.
-        }
-      }
-    });
-  } catch {
-    // A non-empty file still proves materialization if its tail is unreadable.
-  }
-  return { materialized: true, previousAcpSessionIds: previousAcpSessionIds.reverse() };
+function isUnsettledMessageStatus(status: MessageStatus): boolean {
+  return status === "queued" || isInFlightMessageStatus(status);
 }
 
 function dialogKey(agentId: string, generation: number, requestId: string): string {
@@ -2739,111 +2371,14 @@ function concludingText(msg: Message): boolean {
   return !!msg.content.slice(after).trim();
 }
 
-const NO_ACTIVE_SESSION = "No active session — send a message first to start a session.";
-
-function isLegacyLocalCommandReply(input: Message | undefined, reply: Message): boolean {
-  if (
-    input?.kind !== "user" ||
-    input.from ||
-    input.status !== "done" ||
-    reply.status !== "done" ||
-    !reply.turnId ||
-    reply.events?.length !== 0
-  )
-    return false;
-  const prompt = input.content.replace(/(?:^|\s)@\S+\s*/, " ").trim();
-  const hasArgs = (name: string) => prompt === name || prompt.startsWith(`${name} `);
-  // Older local commands wrote adjacent user/reply pairs with no localCommand marker.
-  if (hasArgs("/model"))
-    return /^\*\*.*\*\* (?:runs on|already runs on|moves from|cannot move to|cannot switch models)\b/.test(
-      reply.content,
-    );
-  if (hasArgs("/effort"))
-    return /^(?:Effort (?:levels for|for)|Invalid effort level|\*\*[^\n]+(?:does not support|\nEffort:))/.test(
-      reply.content,
-    );
-  if (hasArgs("/fast"))
-    return /^(?:Fast mode (?:in this session )?for |Usage: `\/fast|\*\*.*\*\* .*does not support fast mode)/.test(
-      reply.content,
-    );
-  if (prompt === "/usage" || prompt === "/cost")
-    return reply.content.startsWith("## Session Usage") || reply.content === NO_ACTIVE_SESSION;
-  if (prompt === "/context")
-    return reply.content.startsWith("## Context Usage") || reply.content === NO_ACTIVE_SESSION;
-  return (
-    hasArgs("/goal") &&
-    /^(?:\/goal is disabled\.|\*\*.*\*\* (?:is pursuing the goal:|has no active goal\.|.*does not support goals))/.test(
-      reply.content,
-    )
-  );
-}
-
-function formatUsageInfo(data: Record<string, unknown>): string {
-  const lines: string[] = ["## Session Usage"];
-
-  const session = data.session as Record<string, unknown> | undefined;
-  if (session) {
-    const cost = session.total_cost_usd as number | undefined;
-    if (cost != null) lines.push(`**Session cost:** $${cost.toFixed(4)}`);
-    const dur = session.total_duration_ms as number | undefined;
-    if (dur != null) lines.push(`**Duration:** ${Math.round(dur / 1000)}s`);
-    const added = session.total_lines_added as number | undefined;
-    const removed = session.total_lines_removed as number | undefined;
-    if (added != null || removed != null)
-      lines.push(`**Lines:** +${added ?? 0} / -${removed ?? 0}`);
-  }
-
-  const sub = data.subscription_type as string | undefined;
-  if (sub) lines.push(`**Plan:** ${sub}`);
-
-  const rl = data.rate_limits as Record<string, unknown> | undefined;
-  if (rl) {
-    lines.push("", "### Rate Limits");
-    for (const key of ["five_hour", "seven_day"] as const) {
-      const w = rl[key] as Record<string, unknown> | undefined;
-      if (!w) continue;
-      const util = w.utilization as number;
-      const resets = w.resets_at as string | undefined;
-      const label = key === "five_hour" ? "5-hour" : "7-day";
-      const bar = renderBar(util);
-      const resetStr = resets ? ` (resets ${new Date(resets).toLocaleTimeString()})` : "";
-      lines.push(`**${label}:** ${bar} ${util.toFixed(1)}%${resetStr}`);
-    }
-  }
-
-  return lines.join("\n");
-}
-
-function formatContextUsage(context: ContextUsage | null | undefined, model: string): string {
-  const lines = ["## Context Usage", `**Model:** ${model}`];
-  if (context === undefined) return [...lines, "**Occupancy:** Empty"].join("\n");
-  if (context === null) return [...lines, "**Occupancy:** Unknown"].join("\n");
-  const { tokens, window, estimated } = context;
-  const pct = (tokens / window) * 100;
-  lines.push(
-    `**Tokens${estimated ? " (estimate)" : ""}:** ${(tokens / 1000).toFixed(1)}k / ${(window / 1000).toFixed(1)}k ${renderBar(pct)} ${pct.toFixed(1)}%`,
-  );
-  return lines.join("\n");
-}
-
-function renderBar(pct: number): string {
-  const filled = Math.max(0, Math.min(20, Math.round(pct / 5)));
-  return "█".repeat(filled) + "░".repeat(20 - filled);
-}
-
-// A turn the user stopped keeps what it said, marked.
-function withInterrupted(content: string): string {
-  return content ? `${content}\n\n${INTERRUPTED_REPLY_MARKER}` : INTERRUPTED_REPLY_MARKER;
-}
-
-function isContextClearedMessage(msg: Message): boolean {
-  return msg.kind === "system" && msg.content.endsWith(" context cleared");
-}
-
-function isCompactedEvent(event: StreamEvent): boolean {
-  return event.kind === "compact" && /^Context compacted\b/.test(event.content);
+// A turn the user stopped keeps what it said, marked both structurally and visibly.
+function markInterrupted(msg: Message): void {
+  msg.content = msg.content
+    ? `${msg.content}\n\n${INTERRUPTED_REPLY_MARKER}`
+    : INTERRUPTED_REPLY_MARKER;
+  msg.interrupted = true;
 }
 
 function isCompactedMessage(msg: Message): boolean {
-  return Boolean(msg.events?.some(isCompactedEvent));
+  return Boolean(msg.events?.some(isCompletedCompactEvent));
 }

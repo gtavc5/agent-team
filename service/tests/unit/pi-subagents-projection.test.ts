@@ -5,6 +5,7 @@ import { expect, it, vi } from "vitest";
 import { Server } from "../../src/server/server";
 import { LocalHost } from "../../src/session/host";
 import type { PiSession } from "../../src/session/pi";
+import type { ServerWsMessage } from "../../../shared/ws-protocol";
 import { ClientStore } from "../../../webview/src/state/clientStore";
 import { connectClient, startSeededServer } from "./helpers/seeded-server";
 import {
@@ -164,7 +165,7 @@ it("keeps the connected browser and a fresh page in sync when async status disap
   const fresh = await open(await connectClient(client.port));
   const store = new ClientStore({ retainInactive: false });
   try {
-    for (const frame of client.frames) store.applyFrame(frame);
+    for (const frame of client.frames) store.applyFrame(frame as unknown as ServerWsMessage);
     store.flushStreamEvents();
     const projected = store.getState().workspaces[0];
     expect(projected.messages).toEqual(fresh.messages);

@@ -1,3 +1,4 @@
+import type { ServerWsMessage } from "../../../shared/ws-protocol";
 import { spawn } from "child_process";
 import * as fs from "fs";
 import * as http from "http";
@@ -414,7 +415,7 @@ export class Server {
     return registry;
   }
 
-  private getSystemStatus(): Record<string, unknown> {
+  private getSystemStatus(): Extract<ServerWsMessage, { type: "system_status" }> {
     return { type: "system_status", ...this.system.snapshot() };
   }
 

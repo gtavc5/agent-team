@@ -1,0 +1,1225 @@
+import type { AsideAdvisorSpec } from "./aside";
+import type { ContextUsage } from "./context-usage";
+import type { ExtensionUiEvent, ExtensionUiSnapshot } from "./extension-ui";
+import type { QuestionAnswer } from "./questions";
+import type { QuotaState } from "./quota";
+import type { StreamEvent, ThinkingStats } from "./stream-events";
+import type { TracePage, TraceTarget, TraceWindow } from "./subagent-trace";
+import type { UiDialogRequest } from "./ui-dialog";
+import type {
+  AgentPreset,
+  AsideResult,
+  CodexAuthState,
+  CommandInfo,
+  CommandsByAgent,
+  DiagnosticIssue,
+  GitInfo,
+  HostInfo,
+  IssueModules,
+  MessageImage,
+  MessageQuote,
+  MessageStatus,
+  ModelOption,
+  PrInfo,
+  RunState,
+  SearchHit,
+  SystemStatus,
+  UiDialogIdentity,
+  UserProfile,
+  WireAgentInfo,
+  WireMessage,
+  WireProjectInfo,
+  WireWorkspaceInfo,
+} from "./workspace-types";
+
+// ---- Client → Server frames ------------------------------------------------
+
+export type ScheduleClientActionType = "schedule_cancel" | "schedule_send_now" | "schedule_dismiss";
+
+export type ClientWsMessage =
+  | { type: "ping" }
+  | { type: "refresh_quota"; force?: boolean; providers?: string[] }
+  | { type: "recheck_codex_auth" }
+  | { type: "open_workspace"; workspaceId: string; before?: number | null; limit?: number }
+  | { type: "load_messages"; workspaceId: string; before?: number | null; limit?: number }
+  | { type: "load_message_details"; workspaceId: string; messageId: string }
+  | ({ type: "load_subagent_trace"; requestId: number } & TraceTarget & TraceWindow)
+  | {
+      type: "schedule_create";
+      workspaceId: string;
+      text: string;
+      runAt: number;
+      agentId?: string;
+      requestId?: string;
+    }
+  | {
+      type: ScheduleClientActionType;
+      workspaceId: string;
+      id: string;
+      requestId?: string;
+    }
+  | {
+      type: "create_workspace";
+      name?: string;
+      path: string;
+      hostId?: string;
+      projectName?: string;
+    }
+  | {
+      type: "create_project";
+      name?: string;
+      root?: string | null;
+      path?: string | null;
+      model?: string;
+      cwd?: string;
+    }
+  | { type: "seal_project"; projectId: string; reason?: string }
+  | {
+      type: "ui_dialog_response";
+      workspaceId: string;
+      agentId: string;
+      processGeneration: number;
+      requestId: string;
+      answers?: QuestionAnswer[];
+      value?: string;
+      confirmed?: boolean;
+      cancelled?: boolean;
+    }
+  | { type: "rename_project"; projectId: string; name: string }
+  | { type: "delete_project"; projectId: string }
+  | { type: "list_dirs"; prefix?: string }
+  | { type: "search"; query?: string }
+  | { type: "delete_workspace"; workspaceId: string }
+  | {
+      type: "add_agent";
+      workspaceId: string;
+      name: string;
+      model: string;
+      avatar: string;
+      color: string;
+      permissionMode?: string;
+      effort?: string;
+    }
+  | {
+      type: "set_effort";
+      workspaceId: string;
+      agentId: string;
+      effort: string;
+      requestId?: string;
+    }
+  | { type: "remove_agent"; workspaceId: string; agentId: string }
+  | {
+      type: "send_message";
+      workspaceId: string;
+      content: string;
+      target?: string;
+      images?: MessageImage[];
+      quote?: MessageQuote;
+      requestId?: string;
+    }
+  | { type: "abort"; workspaceId: string; agentId?: string }
+  | {
+      type: "interrupt";
+      workspaceId: string;
+      agentId?: string;
+      requestId?: string;
+      processGeneration?: number;
+    }
+  | { type: "mark_seen"; workspaceId: string }
+  | { type: "archive_workspace"; workspaceId: string }
+  | { type: "unarchive_workspace"; workspaceId: string }
+  | { type: "purge_archived"; projectId?: string | null }
+  | { type: "archive_project"; projectId: string; archived?: boolean }
+  | { type: "set_reporting"; workspaceId: string; reports: boolean }
+  | {
+      type: "steer_queued";
+      workspaceId: string;
+      messageId: string;
+      expectedTurnId: string;
+      requestId?: string;
+    }
+  | { type: "cancel_queued"; workspaceId: string; messageId: string; requestId?: string }
+  | { type: "cancel_subagent"; workspaceId: string; agentId: string; taskId: string }
+  | { type: "clear_context"; workspaceId: string; agentId: string }
+  | {
+      type: "aside_send";
+      parentWorkspaceId: string;
+      anchorMessageId: string;
+      content: string;
+      advisors?: AsideAdvisorSpec[];
+      targetAgentIds?: string[];
+      retryTargetsOnly?: boolean;
+      quote?: MessageQuote;
+      requestId?: string;
+    }
+  | {
+      type: "aside_invite";
+      asideId?: string;
+      workspaceId?: string;
+      advisor: AsideAdvisorSpec;
+      requestId?: string;
+    }
+  | {
+      type: "aside_promote";
+      asideId?: string;
+      workspaceId?: string;
+      agentId: string;
+      requestId?: string;
+    }
+  | { type: "restart_server" };
+
+export type ClientWsType = ClientWsMessage["type"];
+
+const CLIENT_WS_TYPE_LIST: readonly ClientWsType[] = [
+  "ping",
+  "refresh_quota",
+  "recheck_codex_auth",
+  "open_workspace",
+  "load_messages",
+  "load_message_details",
+  "load_subagent_trace",
+  "schedule_create",
+  "schedule_cancel",
+  "schedule_send_now",
+  "schedule_dismiss",
+  "create_workspace",
+  "create_project",
+  "seal_project",
+  "ui_dialog_response",
+  "rename_project",
+  "delete_project",
+  "list_dirs",
+  "search",
+  "delete_workspace",
+  "add_agent",
+  "set_effort",
+  "remove_agent",
+  "send_message",
+  "abort",
+  "interrupt",
+  "mark_seen",
+  "archive_workspace",
+  "unarchive_workspace",
+  "purge_archived",
+  "archive_project",
+  "set_reporting",
+  "steer_queued",
+  "cancel_queued",
+  "cancel_subagent",
+  "clear_context",
+  "aside_send",
+  "aside_invite",
+  "aside_promote",
+  "restart_server",
+];
+
+export const CLIENT_WS_TYPES: ReadonlySet<ClientWsType> = new Set(CLIENT_WS_TYPE_LIST);
+
+export function isClientWsType(value: unknown): value is ClientWsType {
+  return typeof value === "string" && CLIENT_WS_TYPES.has(value as ClientWsType);
+}
+
+// ---- Server → Client frames ------------------------------------------------
+
+export interface InitConfigPayload {
+  presets?: AgentPreset[];
+  user?: UserProfile;
+  models: ModelOption[];
+  codexAuth?: CodexAuthState | null;
+  commands?: CommandInfo[];
+  hosts?: Record<string, { label: string; type: "local" }>;
+  archiveAfterDays?: number;
+  telemetryEnabled?: boolean;
+}
+
+export interface WorkspaceMessagesFrame {
+  type: "workspace_messages";
+  workspaceId: string;
+  messages: WireMessage[];
+  hasMore?: boolean;
+  extensionUi?: ExtensionUiSnapshot[];
+  pendingDialogs?: UiDialogRequest[];
+  before?: number | null;
+  asides?: WorkspaceMessagesFrame[];
+}
+
+export interface MessageDoneFrame {
+  type: "message_done";
+  workspaceId: string;
+  messageId: string;
+  status: MessageStatus;
+  content: string;
+  events?: StreamEvent[];
+  queued?: boolean;
+  queuedFor?: string | null;
+  canPromote?: boolean;
+  steering?: boolean;
+  quote?: MessageQuote | null;
+  pendingDelivery?: WireMessage["pendingDelivery"];
+  aside?: WireMessage["aside"];
+  context?: ContextUsage | null;
+  effort?: string;
+  thinking?: ThinkingStats;
+  interrupted?: boolean;
+}
+
+export interface InitFrame {
+  type: "init";
+  sendReceipt?: boolean;
+  quota?: QuotaState;
+  buildId?: string;
+  workspaces?: WireWorkspaceInfo[];
+  asides?: WireWorkspaceInfo[];
+  models?: ModelOption[];
+  codexAuth?: CodexAuthState | null;
+  commands?: CommandInfo[];
+  commandsByAgent?: CommandsByAgent;
+  extensionUi?: ExtensionUiSnapshot[];
+  pendingDialogs?: UiDialogRequest[];
+  config: InitConfigPayload;
+  hosts?: HostInfo[];
+  projects?: WireProjectInfo[];
+  issues?: Record<string, IssueModules>;
+}
+
+export type ServerWsMessage =
+  | InitFrame
+  | { type: "telemetry_config"; telemetryEnabled: boolean }
+  | { type: "workspace_updated"; workspace: WireWorkspaceInfo }
+  | {
+      type: "workspace_attention";
+      workspaceId: string;
+      unread: number;
+      lastResult?: "done" | "failed";
+    }
+  | { type: "workspace_seen"; workspaceId: string }
+  | { type: "workspace_created"; workspace: WireWorkspaceInfo }
+  | { type: "workspace_deleted"; workspaceId: string }
+  | { type: "workspace_archived"; workspaceId: string; archivedAt: number }
+  | { type: "workspace_unarchived"; workspaceId: string }
+  | { type: "workspace_git_update"; workspaceId: string; git: GitInfo | null; pr: PrInfo | null }
+  | WorkspaceMessagesFrame
+  | { type: "aside_created"; aside: WireWorkspaceInfo }
+  | ({ type: "aside_result"; requestId: string } & AsideResult)
+  | { type: "project_deleted"; projectId: string }
+  | { type: "project_issues"; projectId: string; modules: IssueModules }
+  | { type: "project_updated"; project: WireProjectInfo }
+  | { type: "hosts_update"; hosts: HostInfo[] }
+  | { type: "commands_update"; commands: CommandInfo[] }
+  | {
+      type: "agent_commands_update";
+      workspaceId: string;
+      agentId: string;
+      commands: CommandInfo[];
+    }
+  | { type: "identities_update"; user: UserProfile; presets: AgentPreset[] }
+  | { type: "models_update"; models: ModelOption[] }
+  | { type: "codex_auth_update"; codexAuth?: CodexAuthState | null }
+  | { type: "extension_ui"; event: ExtensionUiEvent }
+  | { type: "ui_dialog_request"; dialog: UiDialogRequest }
+  | ({ type: "ui_dialog_rejected"; reason: string } & UiDialogIdentity)
+  | ({ type: "ui_dialog_resolved"; dialog?: UiDialogRequest } & UiDialogIdentity)
+  | { type: "agent_added"; workspaceId: string; agent: WireAgentInfo }
+  | { type: "agent_updated"; workspaceId: string; agent: WireAgentInfo }
+  | { type: "agent_removed"; workspaceId: string; agentId: string }
+  | { type: "agent_busy"; workspaceId: string; agentId: string; streamAt?: number }
+  | { type: "agent_idle"; workspaceId: string; agentId: string }
+  | { type: "agent_activity"; workspaceId: string; agentId: string; activity: string | null }
+  | { type: "agent_state"; workspaceId: string; agentId: string; state: RunState }
+  | { type: "new_message"; workspaceId: string; message: WireMessage; queued?: boolean }
+  | {
+      type: "stream_event";
+      workspaceId: string;
+      messageId: string;
+      event: StreamEvent;
+      agentId?: string | null;
+      streamAt?: number;
+      retryLabel?: string | null;
+    }
+  | MessageDoneFrame
+  | { type: "message_details"; workspaceId: string; messageId: string; events: StreamEvent[] }
+  | { type: "message_removed"; workspaceId: string; messageId: string; queued?: boolean }
+  | {
+      type: "cancel_queued_result";
+      requestId: string;
+      workspaceId: string;
+      messageId: string;
+      cancelled: boolean;
+      message?: WireMessage;
+    }
+  | {
+      type: "steer_queued_result";
+      workspaceId: string;
+      messageId: string;
+      expectedTurnId: string;
+      requestId?: string;
+      ok: boolean;
+      error?: string;
+    }
+  | { type: "send_receipt"; requestId: string }
+  | {
+      type: "schedule_created";
+      workspaceId: string;
+      requestId?: string;
+      id: string;
+      runAt: number;
+    }
+  | {
+      type: "set_effort_result";
+      workspaceId: string;
+      agentId?: string;
+      effort?: string;
+      requestId: string;
+      ok: boolean;
+      error?: string;
+    }
+  | TracePage
+  | { type: "search_results"; query: string; hits: SearchHit[] }
+  | { type: "dirs"; prefix: string; dirs: string[] }
+  | { type: "quota_snapshot"; quota: QuotaState }
+  | ({ type: "system_status" } & SystemStatus)
+  | { type: "pong" }
+  | {
+      type: "error";
+      message: string;
+      retryable?: boolean;
+      requestId?: unknown;
+      workspaceId?: string;
+      issue?: DiagnosticIssue;
+    };
+
+export type ServerWsType = ServerWsMessage["type"];
+
+const SERVER_WS_TYPE_LIST: readonly ServerWsType[] = [
+  "init",
+  "telemetry_config",
+  "workspace_updated",
+  "workspace_attention",
+  "workspace_seen",
+  "workspace_created",
+  "workspace_deleted",
+  "workspace_archived",
+  "workspace_unarchived",
+  "workspace_git_update",
+  "workspace_messages",
+  "aside_created",
+  "aside_result",
+  "project_deleted",
+  "project_issues",
+  "project_updated",
+  "hosts_update",
+  "commands_update",
+  "agent_commands_update",
+  "identities_update",
+  "models_update",
+  "codex_auth_update",
+  "extension_ui",
+  "ui_dialog_request",
+  "ui_dialog_rejected",
+  "ui_dialog_resolved",
+  "agent_added",
+  "agent_updated",
+  "agent_removed",
+  "agent_busy",
+  "agent_idle",
+  "agent_activity",
+  "agent_state",
+  "new_message",
+  "stream_event",
+  "message_done",
+  "message_details",
+  "message_removed",
+  "cancel_queued_result",
+  "steer_queued_result",
+  "send_receipt",
+  "schedule_created",
+  "set_effort_result",
+  "subagent_trace_page",
+  "search_results",
+  "dirs",
+  "quota_snapshot",
+  "system_status",
+  "pong",
+  "error",
+];
+
+export const SERVER_WS_TYPES: ReadonlySet<ServerWsType> = new Set(SERVER_WS_TYPE_LIST);
+
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function isServerWsMessage(value: unknown): value is ServerWsMessage {
+  if (!isRecord(value) || typeof value.type !== "string") return false;
+  if (!SERVER_WS_TYPES.has(value.type as ServerWsType)) return false;
+  const type = value.type as ServerWsType;
+  switch (type) {
+    case "init":
+      return isRecord(value.config) && Array.isArray(value.config.models);
+    case "telemetry_config":
+      return typeof value.telemetryEnabled === "boolean";
+    case "workspace_updated":
+    case "workspace_created":
+      return isRecord(value.workspace) && typeof value.workspace.id === "string";
+    case "workspace_attention":
+      return typeof value.workspaceId === "string" && typeof value.unread === "number";
+    case "workspace_seen":
+    case "workspace_deleted":
+    case "workspace_unarchived":
+    case "workspace_git_update":
+      return typeof value.workspaceId === "string";
+    case "workspace_archived":
+      return typeof value.workspaceId === "string" && typeof value.archivedAt === "number";
+    case "workspace_messages":
+      return typeof value.workspaceId === "string" && Array.isArray(value.messages);
+    case "aside_created":
+      return isRecord(value.aside) && typeof value.aside.id === "string";
+    case "aside_result":
+      return typeof value.ok === "boolean" && value.requestId !== undefined;
+    case "project_deleted":
+      return typeof value.projectId === "string";
+    case "project_issues":
+      return typeof value.projectId === "string" && Array.isArray(value.modules);
+    case "project_updated":
+      return isRecord(value.project) && typeof value.project.id === "string";
+    case "hosts_update":
+      return Array.isArray(value.hosts);
+    case "commands_update":
+      return Array.isArray(value.commands);
+    case "agent_commands_update":
+      return (
+        typeof value.workspaceId === "string" &&
+        typeof value.agentId === "string" &&
+        Array.isArray(value.commands)
+      );
+    case "identities_update":
+      return isRecord(value.user) && Array.isArray(value.presets);
+    case "models_update":
+      return Array.isArray(value.models);
+    case "codex_auth_update":
+      return value.codexAuth === undefined || value.codexAuth === null || isRecord(value.codexAuth);
+    case "extension_ui":
+      return isRecord(value.event);
+    case "ui_dialog_request":
+      return isRecord(value.dialog) && typeof value.dialog.requestId === "string";
+    case "ui_dialog_rejected":
+      return (
+        typeof value.workspaceId === "string" &&
+        typeof value.agentId === "string" &&
+        typeof value.processGeneration === "number" &&
+        typeof value.requestId === "string"
+      );
+    case "ui_dialog_resolved":
+      return (
+        (isRecord(value.dialog) && typeof value.dialog.requestId === "string") ||
+        (typeof value.workspaceId === "string" &&
+          typeof value.agentId === "string" &&
+          typeof value.processGeneration === "number" &&
+          typeof value.requestId === "string")
+      );
+    case "agent_added":
+    case "agent_updated":
+      return (
+        typeof value.workspaceId === "string" &&
+        isRecord(value.agent) &&
+        typeof value.agent.id === "string"
+      );
+    case "agent_removed":
+    case "agent_busy":
+    case "agent_idle":
+    case "agent_activity":
+      return typeof value.workspaceId === "string" && typeof value.agentId === "string";
+    case "agent_state":
+      return (
+        typeof value.workspaceId === "string" &&
+        typeof value.agentId === "string" &&
+        typeof value.state === "string"
+      );
+    case "new_message":
+      return (
+        typeof value.workspaceId === "string" &&
+        isRecord(value.message) &&
+        typeof value.message.id === "string"
+      );
+    case "stream_event":
+      return (
+        typeof value.workspaceId === "string" &&
+        typeof value.messageId === "string" &&
+        isRecord(value.event)
+      );
+    case "message_done":
+      return (
+        typeof value.workspaceId === "string" &&
+        typeof value.messageId === "string" &&
+        typeof value.status === "string" &&
+        typeof value.content === "string"
+      );
+    case "message_details":
+      return (
+        typeof value.workspaceId === "string" &&
+        typeof value.messageId === "string" &&
+        Array.isArray(value.events)
+      );
+    case "message_removed":
+      return typeof value.workspaceId === "string" && typeof value.messageId === "string";
+    case "cancel_queued_result":
+      return typeof value.workspaceId === "string" && typeof value.messageId === "string";
+    case "steer_queued_result":
+      return (
+        typeof value.workspaceId === "string" &&
+        typeof value.messageId === "string" &&
+        typeof value.ok === "boolean"
+      );
+    case "send_receipt":
+      return value.requestId !== undefined;
+    case "schedule_created":
+      return typeof value.runAt === "number";
+    case "set_effort_result":
+      return (
+        typeof value.workspaceId === "string" &&
+        typeof value.requestId === "string" &&
+        typeof value.ok === "boolean"
+      );
+    case "subagent_trace_page":
+      return typeof value.requestId === "number" && Array.isArray(value.events);
+    case "search_results":
+      return typeof value.query === "string" && Array.isArray(value.hits);
+    case "dirs":
+      return typeof value.prefix === "string" && Array.isArray(value.dirs);
+    case "quota_snapshot":
+      return isRecord(value.quota);
+    case "system_status":
+      return typeof value.osName === "string" && typeof value.hostname === "string";
+    case "pong":
+      return true;
+    case "error":
+      return typeof value.message === "string";
+    default: {
+      const _exhaustive: never = type;
+      return _exhaustive;
+    }
+  }
+}
+
+// ---- Runtime boundary parser for inbound client frames ---------------------
+
+export type ParseClientWsResult =
+  { ok: true; message: ClientWsMessage } | { ok: false; error: string; silent?: true };
+
+const optString = (v: unknown): string | undefined => (typeof v === "string" ? v : undefined);
+const optNumber = (v: unknown): number | undefined =>
+  typeof v === "number" && Number.isFinite(v) ? v : undefined;
+
+function parseMessageQuote(raw: unknown): MessageQuote | null {
+  if (!isRecord(raw) || typeof raw.messageId !== "string" || typeof raw.content !== "string") {
+    return null;
+  }
+  const q = raw as Partial<MessageQuote>;
+  return {
+    ...q,
+    messageId: raw.messageId,
+    agentId: typeof q.agentId === "string" ? q.agentId : null,
+    content: raw.content,
+  };
+}
+
+function parseImages(raw: unknown): MessageImage[] | undefined | null {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw)) return null;
+  const images: MessageImage[] = [];
+  for (const item of raw) {
+    if (!isRecord(item) || typeof item.name !== "string" || typeof item.url !== "string") {
+      return null;
+    }
+    images.push({ name: item.name, url: item.url });
+  }
+  return images;
+}
+
+function parseAsideAdvisorSpec(raw: unknown): AsideAdvisorSpec | null {
+  if (!isRecord(raw) || typeof raw.name !== "string" || typeof raw.model !== "string") {
+    return null;
+  }
+  if (raw.contextMode !== undefined && raw.contextMode !== "fresh" && raw.contextMode !== "fork") {
+    return null;
+  }
+  return raw as unknown as AsideAdvisorSpec;
+}
+
+export function parseClientWsMessage(raw: Record<string, unknown>): ParseClientWsResult {
+  const type = raw.type;
+  if (!isClientWsType(type)) {
+    return { ok: false, error: `Unknown message type: ${String(type)}` };
+  }
+
+  switch (type) {
+    case "ping":
+      return { ok: true, message: { type } };
+
+    case "recheck_codex_auth":
+      return { ok: true, message: { type } };
+
+    case "restart_server":
+      return { ok: true, message: { type } };
+
+    case "refresh_quota": {
+      if (raw.providers !== undefined) {
+        if (!Array.isArray(raw.providers) || raw.providers.length > 32) {
+          return { ok: false, error: "Invalid quota providers" };
+        }
+        if (raw.providers.some((v) => typeof v !== "string")) {
+          return { ok: false, error: "Invalid quota providers" };
+        }
+      }
+      return {
+        ok: true,
+        message: {
+          type,
+          force: raw.force === true,
+          ...(raw.providers !== undefined ? { providers: raw.providers as string[] } : {}),
+        },
+      };
+    }
+
+    case "open_workspace":
+    case "load_messages": {
+      if (typeof raw.workspaceId !== "string") {
+        return { ok: false, error: `Invalid ${type} payload` };
+      }
+      const before =
+        raw.before === null ? null : typeof raw.before === "number" ? raw.before : undefined;
+      return {
+        ok: true,
+        message: {
+          type,
+          workspaceId: raw.workspaceId,
+          ...(before !== undefined ? { before } : {}),
+          ...(optNumber(raw.limit) !== undefined ? { limit: optNumber(raw.limit) } : {}),
+        },
+      };
+    }
+
+    case "load_message_details": {
+      if (typeof raw.workspaceId !== "string" || typeof raw.messageId !== "string") {
+        return { ok: false, error: "Invalid load_message_details payload" };
+      }
+      return {
+        ok: true,
+        message: { type, workspaceId: raw.workspaceId, messageId: raw.messageId },
+      };
+    }
+
+    case "load_subagent_trace": {
+      if (typeof raw.requestId !== "number" || !Number.isSafeInteger(raw.requestId)) {
+        return { ok: false, error: "Invalid load_subagent_trace payload", silent: true };
+      }
+      const direction =
+        raw.direction === "before" || raw.direction === "after" ? raw.direction : undefined;
+      const path = Array.isArray(raw.path)
+        ? raw.path.filter((v): v is string => typeof v === "string")
+        : undefined;
+      return {
+        ok: true,
+        message: {
+          type,
+          requestId: raw.requestId,
+          workspaceId: typeof raw.workspaceId === "string" ? raw.workspaceId : "",
+          messageId: typeof raw.messageId === "string" ? raw.messageId : "",
+          taskId: typeof raw.taskId === "string" ? raw.taskId : "",
+          ...(typeof raw.cursor === "number" ? { cursor: raw.cursor } : {}),
+          ...(direction ? { direction } : {}),
+          ...(path ? { path } : {}),
+          ...(typeof raw.limit === "number" ? { limit: raw.limit } : {}),
+          ...(typeof raw.maxBytes === "number" ? { maxBytes: raw.maxBytes } : {}),
+        },
+      };
+    }
+
+    case "schedule_create": {
+      if (typeof raw.workspaceId !== "string") {
+        return { ok: false, error: "Workspace not found" };
+      }
+      if (typeof raw.runAt !== "number" || typeof raw.text !== "string") {
+        return { ok: false, error: "Expected a message and a future time" };
+      }
+      if (raw.agentId !== undefined && typeof raw.agentId !== "string") {
+        return { ok: false, error: "Schedule target agent not found" };
+      }
+      return {
+        ok: true,
+        message: {
+          type,
+          workspaceId: raw.workspaceId,
+          text: raw.text,
+          runAt: raw.runAt,
+          ...(raw.agentId !== undefined ? { agentId: raw.agentId } : {}),
+          ...(optString(raw.requestId) !== undefined
+            ? { requestId: optString(raw.requestId) }
+            : {}),
+        },
+      };
+    }
+
+    case "schedule_cancel":
+    case "schedule_send_now":
+    case "schedule_dismiss": {
+      if (typeof raw.workspaceId !== "string") {
+        return { ok: false, error: "Workspace not found" };
+      }
+      if (typeof raw.id !== "string") {
+        return { ok: false, error: "Expected a schedule ID" };
+      }
+      return {
+        ok: true,
+        message: {
+          type,
+          workspaceId: raw.workspaceId,
+          id: raw.id,
+          ...(optString(raw.requestId) !== undefined
+            ? { requestId: optString(raw.requestId) }
+            : {}),
+        },
+      };
+    }
+
+    case "create_workspace": {
+      if (typeof raw.path !== "string") {
+        return { ok: false, error: `Not a directory: ${String(raw.path)}` };
+      }
+      return {
+        ok: true,
+        message: {
+          type,
+          path: raw.path,
+          ...(optString(raw.name) !== undefined ? { name: optString(raw.name) } : {}),
+          ...(optString(raw.hostId) !== undefined ? { hostId: optString(raw.hostId) } : {}),
+          ...(optString(raw.projectName) !== undefined
+            ? { projectName: optString(raw.projectName) }
+            : {}),
+        },
+      };
+    }
+
+    case "create_project": {
+      if (raw.cwd !== undefined && typeof raw.cwd !== "string") {
+        return { ok: false, error: "Invalid cwd: expected a directory path" };
+      }
+      const pathInput = raw.root === undefined ? raw.path : raw.root;
+      if (pathInput !== null && typeof pathInput !== "string") {
+        return { ok: false, error: "Invalid project root: expected a directory path" };
+      }
+      return {
+        ok: true,
+        message: {
+          type,
+          ...(optString(raw.name) !== undefined ? { name: optString(raw.name) } : {}),
+          ...(raw.root !== undefined ? { root: raw.root as string | null } : {}),
+          ...(raw.path !== undefined ? { path: raw.path as string | null } : {}),
+          ...(optString(raw.model) !== undefined ? { model: optString(raw.model) } : {}),
+          ...(raw.cwd !== undefined ? { cwd: raw.cwd } : {}),
+        },
+      };
+    }
+
+    case "seal_project": {
+      if (typeof raw.projectId !== "string") {
+        return { ok: false, error: "Invalid seal_project payload" };
+      }
+      return {
+        ok: true,
+        message: {
+          type,
+          projectId: raw.projectId,
+          ...(optString(raw.reason) !== undefined ? { reason: optString(raw.reason) } : {}),
+        },
+      };
+    }
+
+    case "ui_dialog_response": {
+      if (
+        typeof raw.workspaceId !== "string" ||
+        typeof raw.agentId !== "string" ||
+        typeof raw.processGeneration !== "number" ||
+        typeof raw.requestId !== "string"
+      ) {
+        return { ok: false, error: "Invalid ui_dialog_response payload", silent: true };
+      }
+      return {
+        ok: true,
+        message: {
+          type,
+          workspaceId: raw.workspaceId,
+          agentId: raw.agentId,
+          processGeneration: raw.processGeneration,
+          requestId: raw.requestId,
+          ...(Array.isArray(raw.answers) ? { answers: raw.answers as QuestionAnswer[] } : {}),
+          ...(typeof raw.value === "string" ? { value: raw.value } : {}),
+          ...(typeof raw.confirmed === "boolean" ? { confirmed: raw.confirmed } : {}),
+          ...(raw.cancelled === true ? { cancelled: true } : {}),
+        },
+      };
+    }
+
+    case "rename_project": {
+      if (typeof raw.projectId !== "string" || typeof raw.name !== "string") {
+        return { ok: false, error: "Invalid rename_project payload" };
+      }
+      return { ok: true, message: { type, projectId: raw.projectId, name: raw.name } };
+    }
+
+    case "delete_project": {
+      if (typeof raw.projectId !== "string") {
+        return { ok: false, error: "Invalid delete_project payload" };
+      }
+      return { ok: true, message: { type, projectId: raw.projectId } };
+    }
+
+    case "list_dirs":
+      return {
+        ok: true,
+        message: {
+          type,
+          ...(optString(raw.prefix) !== undefined ? { prefix: optString(raw.prefix) } : {}),
+        },
+      };
+
+    case "search":
+      return {
+        ok: true,
+        message: {
+          type,
+          ...(optString(raw.query) !== undefined ? { query: optString(raw.query) } : {}),
+        },
+      };
+
+    case "delete_workspace":
+    case "mark_seen":
+    case "archive_workspace":
+    case "unarchive_workspace": {
+      if (typeof raw.workspaceId !== "string") {
+        return { ok: false, error: `Invalid ${type} payload` };
+      }
+      return { ok: true, message: { type, workspaceId: raw.workspaceId } };
+    }
+
+    case "add_agent": {
+      if (
+        typeof raw.workspaceId !== "string" ||
+        typeof raw.name !== "string" ||
+        typeof raw.model !== "string"
+      ) {
+        return { ok: false, error: "Invalid add_agent payload" };
+      }
+      return {
+        ok: true,
+        message: {
+          type,
+          workspaceId: raw.workspaceId,
+          name: raw.name,
+          model: raw.model,
+          avatar: typeof raw.avatar === "string" ? raw.avatar : "",
+          color: typeof raw.color === "string" ? raw.color : "",
+          ...(optString(raw.permissionMode) !== undefined
+            ? { permissionMode: optString(raw.permissionMode) }
+            : {}),
+          ...(optString(raw.effort) ? { effort: optString(raw.effort) } : {}),
+        },
+      };
+    }
+
+    case "set_effort": {
+      if (typeof raw.workspaceId !== "string") {
+        return { ok: false, error: "Workspace not found" };
+      }
+      if (typeof raw.agentId !== "string" || typeof raw.effort !== "string" || !raw.effort.trim()) {
+        return { ok: false, error: "Invalid set_effort payload" };
+      }
+      return {
+        ok: true,
+        message: {
+          type,
+          workspaceId: raw.workspaceId,
+          agentId: raw.agentId,
+          effort: raw.effort,
+          ...(optString(raw.requestId) !== undefined
+            ? { requestId: optString(raw.requestId) }
+            : {}),
+        },
+      };
+    }
+
+    case "remove_agent":
+    case "clear_context": {
+      if (typeof raw.workspaceId !== "string" || typeof raw.agentId !== "string") {
+        return { ok: false, error: `Invalid ${type} payload` };
+      }
+      return { ok: true, message: { type, workspaceId: raw.workspaceId, agentId: raw.agentId } };
+    }
+
+    case "send_message": {
+      if (typeof raw.workspaceId !== "string" || typeof raw.content !== "string") {
+        return { ok: false, error: "Invalid send_message payload" };
+      }
+      const images = parseImages(raw.images);
+      if (images === null) {
+        return { ok: false, error: "Invalid images" };
+      }
+      let quote: MessageQuote | undefined;
+      if (raw.quote !== undefined) {
+        const parsedQuote = parseMessageQuote(raw.quote);
+        if (!parsedQuote) return { ok: false, error: "Invalid quote" };
+        quote = parsedQuote;
+      }
+      return {
+        ok: true,
+        message: {
+          type,
+          workspaceId: raw.workspaceId,
+          content: raw.content,
+          ...(optString(raw.target) !== undefined ? { target: optString(raw.target) } : {}),
+          ...(images !== undefined ? { images } : {}),
+          ...(quote ? { quote } : {}),
+          ...(optString(raw.requestId) !== undefined
+            ? { requestId: optString(raw.requestId) }
+            : {}),
+        },
+      };
+    }
+
+    case "abort": {
+      if (typeof raw.workspaceId !== "string") {
+        return { ok: false, error: "Invalid abort payload" };
+      }
+      return {
+        ok: true,
+        message: {
+          type,
+          workspaceId: raw.workspaceId,
+          ...(optString(raw.agentId) !== undefined ? { agentId: optString(raw.agentId) } : {}),
+        },
+      };
+    }
+
+    case "interrupt": {
+      if (typeof raw.workspaceId !== "string") {
+        return { ok: false, error: "Invalid interrupt payload" };
+      }
+      return {
+        ok: true,
+        message: {
+          type,
+          workspaceId: raw.workspaceId,
+          ...(optString(raw.agentId) !== undefined ? { agentId: optString(raw.agentId) } : {}),
+          ...(optString(raw.requestId) !== undefined
+            ? { requestId: optString(raw.requestId) }
+            : {}),
+          ...(typeof raw.processGeneration === "number"
+            ? { processGeneration: raw.processGeneration }
+            : {}),
+        },
+      };
+    }
+
+    case "purge_archived": {
+      const projectId =
+        raw.projectId === null
+          ? null
+          : typeof raw.projectId === "string"
+            ? raw.projectId
+            : undefined;
+      return {
+        ok: true,
+        message: {
+          type,
+          ...(projectId !== undefined ? { projectId } : {}),
+        },
+      };
+    }
+
+    case "archive_project": {
+      if (typeof raw.projectId !== "string") {
+        return { ok: false, error: "Invalid archive_project payload" };
+      }
+      return {
+        ok: true,
+        message: {
+          type,
+          projectId: raw.projectId,
+          ...(typeof raw.archived === "boolean" ? { archived: raw.archived } : {}),
+        },
+      };
+    }
+
+    case "set_reporting": {
+      if (typeof raw.workspaceId !== "string") {
+        return { ok: false, error: "Invalid set_reporting payload" };
+      }
+      return {
+        ok: true,
+        message: { type, workspaceId: raw.workspaceId, reports: raw.reports === true },
+      };
+    }
+
+    case "steer_queued": {
+      if (
+        typeof raw.workspaceId !== "string" ||
+        typeof raw.messageId !== "string" ||
+        typeof raw.expectedTurnId !== "string"
+      ) {
+        return { ok: false, error: "This message can no longer steer that turn." };
+      }
+      return {
+        ok: true,
+        message: {
+          type,
+          workspaceId: raw.workspaceId,
+          messageId: raw.messageId,
+          expectedTurnId: raw.expectedTurnId,
+          ...(optString(raw.requestId) !== undefined
+            ? { requestId: optString(raw.requestId) }
+            : {}),
+        },
+      };
+    }
+
+    case "cancel_queued": {
+      if (typeof raw.workspaceId !== "string" || typeof raw.messageId !== "string") {
+        return { ok: false, error: "Invalid cancel_queued payload" };
+      }
+      return {
+        ok: true,
+        message: {
+          type,
+          workspaceId: raw.workspaceId,
+          messageId: raw.messageId,
+          ...(optString(raw.requestId) !== undefined
+            ? { requestId: optString(raw.requestId) }
+            : {}),
+        },
+      };
+    }
+
+    case "cancel_subagent": {
+      if (
+        typeof raw.workspaceId !== "string" ||
+        typeof raw.agentId !== "string" ||
+        typeof raw.taskId !== "string"
+      ) {
+        return { ok: false, error: "Invalid cancel_subagent payload" };
+      }
+      return {
+        ok: true,
+        message: {
+          type,
+          workspaceId: raw.workspaceId,
+          agentId: raw.agentId,
+          taskId: raw.taskId,
+        },
+      };
+    }
+
+    case "aside_send": {
+      if (
+        typeof raw.parentWorkspaceId !== "string" ||
+        typeof raw.anchorMessageId !== "string" ||
+        typeof raw.content !== "string"
+      ) {
+        return { ok: false, error: "Invalid aside_send payload" };
+      }
+      let advisors: AsideAdvisorSpec[] | undefined;
+      if (Array.isArray(raw.advisors)) {
+        const validated: AsideAdvisorSpec[] = [];
+        for (const item of raw.advisors) {
+          if (!isRecord(item)) {
+            return { ok: false, error: "Invalid aside_send payload" };
+          }
+          if (
+            item.contextMode !== undefined &&
+            item.contextMode !== "fresh" &&
+            item.contextMode !== "fork"
+          ) {
+            return { ok: false, error: "Invalid aside contextMode" };
+          }
+          if (typeof item.model !== "string") {
+            return { ok: false, error: "Invalid aside_send payload" };
+          }
+          validated.push(item as unknown as AsideAdvisorSpec);
+        }
+        advisors = validated;
+      }
+      const targetAgentIds = Array.isArray(raw.targetAgentIds)
+        ? raw.targetAgentIds.filter((v): v is string => typeof v === "string")
+        : undefined;
+      let quote: MessageQuote | undefined;
+      if (raw.quote !== undefined) {
+        const parsedQuote = parseMessageQuote(raw.quote);
+        if (!parsedQuote) return { ok: false, error: "Invalid aside quote" };
+        quote = parsedQuote;
+      }
+      return {
+        ok: true,
+        message: {
+          type,
+          parentWorkspaceId: raw.parentWorkspaceId,
+          anchorMessageId: raw.anchorMessageId,
+          content: raw.content,
+          ...(advisors !== undefined ? { advisors } : {}),
+          ...(targetAgentIds !== undefined ? { targetAgentIds } : {}),
+          ...(raw.retryTargetsOnly === true ? { retryTargetsOnly: true } : {}),
+          ...(quote ? { quote } : {}),
+          ...(optString(raw.requestId) !== undefined
+            ? { requestId: optString(raw.requestId) }
+            : {}),
+        },
+      };
+    }
+
+    case "aside_invite": {
+      const targetAsideId =
+        typeof raw.asideId === "string"
+          ? raw.asideId
+          : typeof raw.workspaceId === "string"
+            ? raw.workspaceId
+            : "";
+      const advisor = parseAsideAdvisorSpec(raw.advisor);
+      if (!targetAsideId || !advisor) {
+        return { ok: false, error: "Invalid aside_invite payload" };
+      }
+      return {
+        ok: true,
+        message: {
+          type,
+          asideId: targetAsideId,
+          advisor,
+          ...(optString(raw.requestId) !== undefined
+            ? { requestId: optString(raw.requestId) }
+            : {}),
+        },
+      };
+    }
+
+    case "aside_promote": {
+      const targetAsideId =
+        typeof raw.asideId === "string"
+          ? raw.asideId
+          : typeof raw.workspaceId === "string"
+            ? raw.workspaceId
+            : "";
+      const agentId = typeof raw.agentId === "string" ? raw.agentId : "";
+      if (!targetAsideId || !agentId) {
+        return { ok: false, error: "Invalid aside_promote payload" };
+      }
+      return {
+        ok: true,
+        message: {
+          type,
+          asideId: targetAsideId,
+          agentId,
+          ...(optString(raw.requestId) !== undefined
+            ? { requestId: optString(raw.requestId) }
+            : {}),
+        },
+      };
+    }
+  }
+}

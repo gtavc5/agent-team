@@ -1,7 +1,8 @@
 import { geminiEffortLevels } from "../quota/gemini-pools";
 import { codexBinary } from "./codex-binary";
 
-export type Backend = "pi" | "codex";
+import type { AgentPreset, Backend, ModelOption } from "../../../shared/workspace-types";
+export type { AgentPreset, Backend, ModelOption };
 
 export interface PiAvailableModel {
   /** Exact CCPA server models advertised by the ACP thinking-level map. */
@@ -15,15 +16,6 @@ export interface PiAvailableModel {
   contextWindow?: number;
 }
 
-export interface AgentPreset {
-  name: string;
-  avatar: string;
-  color: string;
-  model?: string;
-  effort?: string;
-  when_to_use?: string;
-}
-
 export const AGENT_PRESETS: AgentPreset[] = [
   { name: "Laffey", avatar: "avatars/Laffey.jpg", color: "#D8A0D8" },
   { name: "Allen", avatar: "avatars/Allen.jpg", color: "#8AB4F8" },
@@ -31,17 +23,6 @@ export const AGENT_PRESETS: AgentPreset[] = [
   { name: "Shorekeeper", avatar: "avatars/Shorekeeper.jpg", color: "#7DD3FC" },
   { name: "Ayanami", avatar: "avatars/Ayanami.jpg", color: "#A5B4FC" },
 ];
-
-export interface ModelOption {
-  id: string;
-  label: string;
-  backend: Backend;
-  effort?: string;
-  effortLevels?: string[];
-  contextWindow?: number;
-  fastTier?: string;
-  defaultEffort?: string;
-}
 
 const CODEX_EFFORT = ["low", "medium", "high", "xhigh"];
 const CODEX_EFFORT_MAX = [...CODEX_EFFORT, "max"];

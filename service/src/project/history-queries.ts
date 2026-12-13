@@ -13,12 +13,13 @@ import {
   type SqlValue,
 } from "../workspace/history-index";
 import type { HistoryService } from "../workspace/history-service";
+import { isInterruptedMessage } from "../workspace/types";
 import { originLabel, type Workspace } from "../workspace/workspace";
 import { issueSummary } from "./issue-board";
 import type { IssueStore } from "./issues";
 import type { ObjectiveStore } from "./objectives";
 import { canonicalPath, containsFolder, sameRoot } from "./paths";
-import { INTERRUPTED, oneLine, projectLead, projectMembers, sessionState } from "./session-view";
+import { oneLine, projectLead, projectMembers, sessionState } from "./session-view";
 import type { Project, ProjectStore } from "./store";
 import type { PanelApi } from "./tools";
 
@@ -177,7 +178,7 @@ export function projectQueries(deps: ProjectQueryDeps): QueryTools {
         const last = w.messagesLoaded
           ? [...w.getMessages()].reverse().find((m) => m.kind === "agent")
           : undefined;
-        const cut = last && (last.status === "error" || last.content.endsWith(INTERRUPTED));
+        const cut = last && (last.status === "error" || isInterruptedMessage(last));
         const state = `${sessionState(w)}${cut ? ", its last turn did not finish" : ""}`;
         const dialog = w.hasPendingDialogs ? "; pending dialog waiting for the user" : "";
         const tasks = workBySession.get(w.id);

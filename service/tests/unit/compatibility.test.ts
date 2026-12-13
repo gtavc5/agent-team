@@ -4,6 +4,7 @@ import { testDirectory } from "./helpers/temp-directory";
 import * as path from "node:path";
 import { LocalHost } from "../../src/session/host";
 import { PiSession } from "../../src/session/pi";
+import { completedCompaction } from "../../src/session/pi-compaction";
 import type { SessionConfig, SessionState } from "../../src/session/types";
 import { mergeLocalCommands } from "../../src/server/commands";
 import { Server } from "../../src/server/server";
@@ -16,7 +17,18 @@ import {
   saveIndex,
   saveWorkspace,
 } from "../../src/workspace/state";
-import type { Message, WorkspaceState } from "../../src/workspace/types";
+import { summarizeEvent } from "../../src/workspace/summary";
+import {
+  isContextClearedMessage,
+  isInterruptedMessage,
+  type Message,
+  type MessageOrigin,
+  type WorkspaceState,
+} from "../../src/workspace/types";
+import { originLabel as serverOriginLabel, Workspace } from "../../src/workspace/workspace";
+import { INTERRUPTED_REPLY_MARKER, isForkableAnchorReply } from "../../../shared/aside";
+import { isCompletedCompactEvent } from "../../../shared/stream-events";
+import { originLabel as webviewOriginLabel } from "../../../webview/src/domain/client";
 import { yaatLayout } from "../../src/storage/layout";
 import type { WorkspaceRegistry } from "../../src/server/workspace-registry";
 
@@ -289,5 +301,200 @@ describe("server and command compatibility", () => {
     await closing;
     expect(close).toHaveBeenCalledTimes(1);
     expect(httpServer.listening).toBe(false);
+  });
+});
+
+describe("structured state fields, legacy disk compatibility, and unified originLabel", () => {
+  it("handles both structured and legacy context-cleared messages identically", async () => {
+    expect(
+      isContextClearedMessage({
+        kind: "system",
+        content: "上下文已清空",
+        systemKind: "context_cleared",
+      }),
+    ).toBe(true);
+    expect(
+      isContextClearedMessage({
+        kind: "system",
+        content: "A **Main** context cleared",
+      }),
+    ).toBe(true);
+    expect(
+      isContextClearedMessage({
+        kind: "agent",
+        content: "A **Main** context cleared",
+      }),
+    ).toBe(false);
+
+    const host = new FakeHost();
+    const { ws, agent, registry } = createWorkspace(host);
+    ws.messages.push({
+      id: "m-before-clear",
+      kind: "agent",
+      agentId: agent.id,
+      content: "done",
+      timestamp: 1,
+      status: "done",
+      context: { tokens: 1200, window: 10000 },
+    });
+    expect(ws.clearContext(agent.id)).toBe(true);
+    const clearMsg = ws.messages.at(-1)!;
+    expect(clearMsg.systemKind).toBe("context_cleared");
+    expect(isContextClearedMessage(clearMsg)).toBe(true);
+
+    // Persisting and reloading preserves structured systemKind; legacy messages without it also work.
+    const dir = testDirectory("yaat-structured-compat-");
+    const legacyState: WorkspaceState = {
+      ...ws.getState(),
+      messages: [
+        ws.messages[0],
+        {
+          id: "m-legacy-clear",
+          kind: "system",
+          agentId: agent.id,
+          content: `${agent.avatar} **${agent.name}** context cleared`,
+          timestamp: 2,
+          status: "done",
+        },
+      ],
+    };
+    try {
+      saveWorkspace(dir, legacyState);
+      closeHistory(dir);
+      const reloaded = loadWorkspaceMessages(dir, ws.id);
+      expect(isContextClearedMessage(reloaded[1])).toBe(true);
+    } finally {
+      closeHistory(dir);
+    }
+
+    const restored = Workspace.fromState(legacyState, registry);
+    expect(restored.getInfo().agents[0].context).toBeUndefined();
+    await ws.dispose();
+    await restored.dispose();
+  });
+
+  it("handles both structured and legacy interrupted replies identically and emits interrupted on abort", async () => {
+    expect(
+      isInterruptedMessage({ content: "partial reply without English suffix", interrupted: true }),
+    ).toBe(true);
+    expect(
+      isInterruptedMessage({
+        content: `quoted ${INTERRUPTED_REPLY_MARKER}`,
+        interrupted: false,
+      }),
+    ).toBe(false);
+    expect(isInterruptedMessage({ content: `partial\n\n${INTERRUPTED_REPLY_MARKER}` })).toBe(true);
+    expect(
+      isForkableAnchorReply({
+        kind: "agent",
+        status: "done",
+        content: "partial without suffix",
+        interrupted: true,
+      }),
+    ).toBe(false);
+    expect(
+      isForkableAnchorReply({
+        kind: "agent",
+        status: "done",
+        content: `partial\n\n${INTERRUPTED_REPLY_MARKER}`,
+      }),
+    ).toBe(false);
+
+    const donePatches: Array<Record<string, unknown> | undefined> = [];
+    const host = new FakeHost();
+    const { ws, agent, registry } = createWorkspace(host, {
+      onMessageDone: (_wsId, _msgId, _status, _content, _events, patch) => {
+        donePatches.push(patch);
+      },
+    });
+    const session = host.lastSession!;
+    await ws.sendMessage("start", agent.id);
+    session.emit("event", { kind: "text_delta", content: "working..." });
+    ws.abortAgent(agent.id);
+
+    const aborted = ws.messages.find((m) => m.kind === "agent")!;
+    expect(aborted.interrupted).toBe(true);
+    expect(aborted.content).toContain(INTERRUPTED_REPLY_MARKER);
+    expect(isInterruptedMessage(aborted)).toBe(true);
+    expect(donePatches.at(-1)).toMatchObject({ interrupted: true });
+
+    // Crash-restore of an in-flight streaming message also marks interrupted: true.
+    const crashRestored = Workspace.fromState(
+      {
+        ...ws.getState(),
+        messages: [
+          {
+            id: "m-crash",
+            kind: "agent",
+            agentId: agent.id,
+            content: "cut mid-turn",
+            timestamp: 10,
+            status: "streaming",
+          },
+        ],
+      },
+      registry,
+    );
+    const cut = crashRestored.messages[0];
+    expect(cut.interrupted).toBe(true);
+    expect(cut.content).toContain(INTERRUPTED_REPLY_MARKER);
+    expect(isInterruptedMessage(cut)).toBe(true);
+    await ws.dispose();
+    await crashRestored.dispose();
+  });
+
+  it("handles structured compact phase and legacy compaction prose identically", () => {
+    expect(
+      isCompletedCompactEvent({ kind: "compact", content: "上下文已压缩", phase: "completed" }),
+    ).toBe(true);
+    expect(
+      isCompletedCompactEvent({ kind: "compact", content: "Context compacted", phase: "started" }),
+    ).toBe(false);
+    expect(
+      isCompletedCompactEvent({ kind: "compact", content: "Context compacted", phase: "failed" }),
+    ).toBe(false);
+    expect(
+      isCompletedCompactEvent({
+        kind: "compact",
+        content: "Context compacted (overflow): 5000 → ~2000 tokens",
+      }),
+    ).toBe(true);
+    expect(
+      isCompletedCompactEvent({ kind: "compact", content: "Compacting context (overflow)" }),
+    ).toBe(false);
+
+    const ok = completedCompaction(
+      {
+        reason: "overflow",
+        aborted: false,
+        result: { tokensBefore: 5000, estimatedTokensAfter: 2000 },
+      },
+      100_000,
+      () => undefined,
+    );
+    expect(ok.event.phase).toBe("completed");
+    expect(isCompletedCompactEvent(ok.event)).toBe(true);
+    expect(summarizeEvent(ok.event).phase).toBe("completed");
+
+    const aborted = completedCompaction(
+      { reason: "manual", aborted: true },
+      100_000,
+      () => undefined,
+    );
+    expect(aborted.event.phase).toBe("failed");
+    expect(isCompletedCompactEvent(aborted.event)).toBe(false);
+  });
+
+  it("formats originLabel identically across server and webview", () => {
+    const cases: Array<[MessageOrigin, string]> = [
+      [{ workspaceId: "ws-lead", name: "Main", role: "lead" }, "Lead"],
+      [{ workspaceId: "ws-w1", name: "Worker 1", role: "panel" }, "Panel: Worker 1"],
+      [{ workspaceId: "ws-peer", name: "Other", role: "peer", projectId: "p2" }, "Other (lead)"],
+      [{ workspaceId: "ws-w2", name: "Worker 2", role: "worker" }, "Worker 2"],
+    ];
+    for (const [origin, expected] of cases) {
+      expect(serverOriginLabel(origin)).toBe(expected);
+      expect(webviewOriginLabel(origin)).toBe(expected);
+    }
   });
 });
