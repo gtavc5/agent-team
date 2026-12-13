@@ -91,13 +91,13 @@ When there are no usage windows, **Ultra** shows **Ready** or **Not available**.
 
 Run from the repository root in a development checkout (not the live installed checkout).
 
-| Task                                               | Command                                                       |
-| -------------------------------------------------- | ------------------------------------------------------------- |
-| Format check, Oxlint type-aware lint, TS7 check    | `npm run check`                                               |
-| Fast usability suite (no Chromium)                 | `npm run test:fast`                                           |
-| One Fast file (workspace-relative)                 | `npm run test:fast -w webview -- tests/docs-contract.test.ts` |
-| Slow stability, browser geometry, and E2E journeys | `npm run test:slow`                                           |
-| Full cross-platform CI suite                       | `npm run test:ci`                                             |
-| Build webview then service bundles                 | `npm run build`                                               |
+| Task                                                      | Command                                              |
+| --------------------------------------------------------- | ---------------------------------------------------- |
+| Format, lint, types, docs, service layers and font assets | `npm run check`                                      |
+| Fast usability suite (no Chromium)                        | `npm run test:fast`                                  |
+| One Fast file (workspace-relative)                        | `npm run test:fast -w webview -- tests/app.test.tsx` |
+| Slow stability, browser geometry, and E2E journeys        | `npm run test:slow`                                  |
+| Full cross-platform CI suite                              | `npm run test:ci`                                    |
+| Build webview then service bundles                        | `npm run build`                                      |
 
 Useful flags: `VERBOSE=1` (detailed Vitest output), `YAAT_TEST_LOCK=0` (bypass local Slow/CI lock), `YAAT_TEST_MAX_WORKERS=2` (reduce parallelism). See [DEPLOY.md](DEPLOY.md#macos-launchd) for macOS service troubleshooting and [DEPLOY.md](DEPLOY.md#immediate-force-deployment--rollback) for recovery details.

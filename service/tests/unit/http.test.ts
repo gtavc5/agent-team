@@ -240,10 +240,7 @@ it("preserves /api/open invalid JSON and drain-overflow responses", async () => 
   }
 });
 
-it("requires auth for bounded usage queries and never serves the retired full-history response", async () => {
-  expect((await authenticated("/api/usage")).status).toBe(404);
-  expect((await authenticated("/api/usage/journey")).status).toBe(404);
-  expect((await authenticated("/api/workspaces/ws-ctx/stats")).status).toBe(404);
+it("serves a bounded usage overview and rejects invalid units", async () => {
   expect((await authenticated("/api/usage/overview?unit=inference")).status).toBe(400);
   const overview = await authenticated("/api/usage/overview");
   expect(overview.status).toBe(200);

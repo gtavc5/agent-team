@@ -27,22 +27,22 @@ const slash = (path) => path.replaceAll("\\", "/");
 const clean = (text) => stripVTControlCharacters(String(text));
 const seconds = (ms) => `${(ms / 1000).toFixed(2)}s`;
 
-function quote(arg, platform) {
+function quote(arg) {
   if (/^[a-zA-Z0-9_./:-]+$/.test(arg)) return arg;
-  return platform === "win32"
+  return process.platform === "win32"
     ? `'${arg.replaceAll("'", "''")}'` // PowerShell (the Windows CI shell)
     : `'${arg.replaceAll("'", "'\\''")}'`;
 }
 
-export function rerunCommand(workspace, tier, args, platform = process.platform) {
+export function rerunCommand(workspace, tier, args) {
   const command = tier === "unit" ? "test" : `run test:${tier}`;
-  return `npm ${command} -w ${workspace}${args.length ? ` -- ${args.map((arg) => quote(arg, platform)).join(" ")}` : ""}`;
+  return `npm ${command} -w ${workspace}${args.length ? ` -- ${args.map(quote).join(" ")}` : ""}`;
 }
 
-export function testPattern(name, platform = process.platform) {
+function testPattern(name) {
   // Windows npm shims can consume nested quotes; encode shell metacharacters in the regex.
   const escaped =
-    platform === "win32"
+    process.platform === "win32"
       ? name.replace(
           /[^a-zA-Z0-9 _-]/g,
           (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`,
@@ -78,7 +78,7 @@ function errorText(error) {
     .join("\n");
 }
 
-export function formatFailure({ location, name, errors, logs = [], rerun }, logDir = tmpdir()) {
+function formatFailure({ location, name, errors, logs = [], rerun }) {
   const detail = clean(
     errors
       .map((error) => [error.message ?? error, error.diff].filter(Boolean).join("\n"))
@@ -96,7 +96,7 @@ export function formatFailure({ location, name, errors, logs = [], rerun }, logD
   const result = [clean(`FAIL ${location} ${name}`), preview || "No assertion message available."];
   if (preview !== detail || logs.length) {
     try {
-      const path = join(mkdtempSync(join(logDir, "yaat-test-")), "failure.log");
+      const path = join(mkdtempSync(join(tmpdir(), "yaat-test-")), "failure.log");
       writeFileSync(path, full, { mode: 0o600 });
       result.push(`Full failure log: ${path}`);
     } catch (error) {

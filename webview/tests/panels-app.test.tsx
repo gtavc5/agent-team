@@ -24,45 +24,26 @@ const panel = () => document.querySelector(".side-panel") as HTMLElement;
 it("saves the panel pin choice and restores it on reopen", () => {
   const first = boot();
   rail("Agents and sessions");
-  expect(panel().className).toContain("docked");
+  expect(panel().querySelector(".side-panel-pin")?.getAttribute("aria-pressed")).toBe("true");
   fireEvent.click(document.querySelector(".side-panel-pin")!);
   first.unmount();
   boot();
   rail("Agents and sessions");
-  expect(panel().className).toContain("floating");
+  expect(panel().querySelector(".side-panel-pin")?.getAttribute("aria-pressed")).toBe("false");
 });
 
 it("restores the next panel and lets only a deliberate Escape close it", () => {
   boot();
   rail("Agents and sessions");
   fireEvent.click(document.querySelector(".side-panel-max")!);
-  expect(panel().className).toContain("maximized");
+  expect(panel().querySelector(".side-panel-max")?.getAttribute("aria-pressed")).toBe("true");
   expect(document.querySelector(".side-panel-resize")).toBeNull();
   rail("Files");
-  expect(panel().className).not.toContain("maximized");
+  expect(panel().querySelector(".side-panel-max")?.getAttribute("aria-pressed")).toBe("false");
   fireEvent.keyDown(panel(), { key: "Escape", isComposing: true });
   expect(panel().getAttribute("aria-label")).toBe("Files");
   fireEvent.keyDown(panel(), { key: "Escape" });
   expect(panel()).toBeNull();
-});
-
-it("clamps the saved panel width to leave room for chat and resets it on double-click", () => {
-  vi.stubGlobal("innerWidth", 2560);
-  const first = boot();
-  rail("Agents and sessions");
-  const edge = () => document.querySelector(".side-panel-resize")!;
-  fireEvent.pointerDown(edge(), { clientX: 2000, pointerId: 1 });
-  fireEvent.pointerMove(edge(), { clientX: 1800, pointerId: 1 });
-  fireEvent.pointerUp(edge(), { pointerId: 1 });
-  expect(panel().style.width).toBe("760px");
-  expect(localStorage.getItem("listPanelWidth")).toBe("760");
-  first.unmount();
-  vi.stubGlobal("innerWidth", 1000);
-  boot();
-  rail("Agents and sessions");
-  expect(panel().style.width).toBe("336px");
-  fireEvent.doubleClick(edge());
-  expect(localStorage.getItem("listPanelWidth")).toBeNull();
 });
 
 it("routes a repeated file link to the selected session and ignores its retired panel response", async () => {

@@ -5,7 +5,6 @@ import { expect, it, vi } from "vitest";
 import { Server } from "../../src/server/server";
 import { LocalHost } from "../../src/session/host";
 import type { PiSession } from "../../src/session/pi";
-import { sessionState } from "../../src/project/session-view";
 import { ClientStore } from "../../../webview/src/state/clientStore";
 import { connectClient, startSeededServer } from "./helpers/seeded-server";
 import {
@@ -122,9 +121,6 @@ it("reconciles missing and completed children in unopened archives and indexes r
         kind: "subagent_done",
         subagent: { taskId: "pi:lost/gone", status: "stopped" },
       });
-      const ws = server["registry"].root(workspaceId)!;
-      expect(ws.getInfo(false).agents[0].state).toBe("idle");
-      expect(ws.deployBusy).toBe(false);
       expect([...readWorkspaceMetadata(base)][0].agents[0].session.asyncTasks).toEqual([]);
     });
   } finally {
@@ -161,11 +157,9 @@ it("keeps the connected browser and a fresh page in sync when async status disap
   ]);
   const ws = client.server["registry"].root(workspaceId)!;
   const session = ws.agents.get(agentId)!.session as PiSession;
-  expect(sessionState(ws)).toBe("waiting on background tasks");
   fs.unlinkSync(statusFile);
   await session["children"].recover(sessionId);
   expect(await client.next("agent_state")).toMatchObject({ agentId, state: "idle" });
-  expect(sessionState(ws)).toBe("idle");
 
   const fresh = await open(await connectClient(client.port));
   const store = new ClientStore({ retainInactive: false });

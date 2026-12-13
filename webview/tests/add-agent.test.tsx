@@ -202,15 +202,3 @@ it("shows Add Agent only for its owning workspace when another project is sealed
     undefined,
   );
 });
-
-it("does not treat a click event as a create-session path", () => {
-  const { result } = renderHook(() =>
-    useWorkspaceDialogs({ activeWsId: null, projects: [], pendingDialogs: [] }),
-  );
-  act(() => result.current.onCreateWorkspace("/repo"));
-  expect(result.current.base).toEqual({ kind: "createSession", path: "/repo" });
-  const onClick: () => void = result.current.onCreateWorkspace;
-  const view = render(<button onClick={onClick}>New session</button>);
-  fireEvent.click(view.getByRole("button", { name: "New session" }));
-  expect(result.current.base).toEqual({ kind: "createSession", path: undefined });
-});

@@ -1020,7 +1020,8 @@ describe("SessionContext", () => {
     await screen.findByText("Codex rollout");
     expect(screen.queryByText("clean run")).toBeNull();
     clickBtn(/label-2/);
-    expect(view.container.querySelector(".ctx-err-dot,.ctx-prev-ok,.ctx-prev-err")).toBeNull();
+    expect(screen.queryByText(/^● (OK|Error)$/)).toBeNull();
+    expect(screen.queryByRole("img", { name: "Tool error" })).toBeNull();
     clickBtn(/Open raw viewer/);
     await screen.findByText("rollout body");
     view.unmount();

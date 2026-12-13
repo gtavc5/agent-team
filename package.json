@@ -12,6 +12,7 @@
     "build": "npm run build -w webview && npm run build -w service",
     "test:fast": "node scripts/dev/run-tests.mjs root fast",
     "test": "node scripts/dev/run-tests.mjs root unit",
+    "test:unit": "node scripts/dev/run-tests.mjs root unit",
     "test:browser": "node scripts/dev/run-tests.mjs root browser",
     "test:e2e": "node scripts/dev/run-tests.mjs root e2e",
     "bench:demo": "tsx scripts/dev/bench-demo.ts",

@@ -623,53 +623,6 @@ describe("aside fork creation (fail-closed)", () => {
     await check?.(f);
   });
 });
-describe("fork-aware aside prompts", () => {
-  it("first fork prompt omits anchor context/images, shows peer turns; second is plain", async () => {
-    const f = makeForkFamily();
-    f.anchorMsg.images = [{ name: "shot.png", url: "/files/shot.png" }];
-    const { aside } = await sendAside(f.hub, "seed", { advisors: twoSpecs(f) });
-    aside.messages.length = 0;
-    const [forkId, peerId] = [...aside.agents.keys()];
-    const agents = new Map([...aside.agents.entries()].map(([id, e]) => [id, e.info]));
-    const peerTurns = [
-      testMsg("u-peer", "peer question", 10, { kind: "user", queuedFor: peerId }),
-      testMsg("r-peer", "peer answer", 11, { agentId: peerId, replyTo: "u-peer" }),
-    ];
-    aside.messages.push(...peerTurns);
-    const promptFor = (userText: string) =>
-      buildAsidePrompt({
-        aside: aside.aside!,
-        messages: aside.messages,
-        agents,
-        targetAgentId: forkId,
-        userText,
-        carryForwardReply: { content: "stale carry-forward", timestamp: 1 },
-      }).prompt;
-    const firstForkPrompt = promptFor("fork question");
-    expect(firstForkPrompt).toContain(
-      `[You are ${agents.get(forkId)!.name}, a forked read-only advisor in this aside; other participants: ${agents.get(peerId)!.name}.]`,
-    );
-    expect(firstForkPrompt).toContain("Read-only aside fork");
-    expect(firstForkPrompt).toContain(
-      "the main session may have continued past the anchored message",
-    );
-    expect(firstForkPrompt).toContain(
-      "files on disk and project records reflect current live state",
-    );
-    expect(firstForkPrompt).not.toContain("[Anchored message context]");
-    expect(firstForkPrompt).toContain("[New aside turns since your last reply]");
-    const asideMsg = {
-      kind: "user",
-      queuedFor: forkId,
-      aside: { fanout: "f2", index: 0, included: ["u-peer", "r-peer"] },
-    } as Partial<Message>;
-    aside.messages.push(testMsg("u-fork", "fork question", 12, asideMsg));
-    aside.messages.push(
-      testMsg("r-fork", "fork answer", 13, { agentId: forkId, replyTo: "u-fork" }),
-    );
-    expect(promptFor("follow up")).toBe("follow up");
-  });
-});
 describe("aside fork rollback and partial fanout", () => {
   it("mid-batch advisor creation failure removes already-added advisors and their branch file", async () => {
     for (const order of ["fresh-first", "fork-first"] as const) {

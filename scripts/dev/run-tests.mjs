@@ -3,6 +3,7 @@ import { createRequire } from "node:module";
 import { availableParallelism, totalmem } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { fastFiles, mixedFiles, offlinePiJourneys } from "./test-tiers.mjs";
 import { entryHint, isCI, rerunCommand, useNativeReporter } from "./test-reporter.mjs";
 import {
   browserWorkers,
@@ -83,6 +84,7 @@ function runCheck(concurrency = workerSlots()) {
       webviewTc,
       serviceTc,
       rootTc,
+      { name: "contracts", args: ["scripts/dev/check-contracts.ts"], cwd: repo },
     ],
     { label: "check", concurrency },
   );
@@ -111,27 +113,16 @@ async function runRoot() {
     return 0;
   };
   const workerFlag = `--maxWorkers=${workers}`;
-  const tooling = () =>
-    runAsync(
-      [
-        "--test",
-        "scripts/dev/capture-tooling.test.ts",
-        "scripts/dev/lint-config.test.mjs",
-        "scripts/dev/source-syntax.test.ts",
-        "scripts/dev/test-loc-ratio.test.mjs",
-        "scripts/dev/test-resources.test.mjs",
-      ],
-      repo,
-    );
+  const tooling = () => runAsync(["--test", "scripts/dev/*.test.{ts,mjs}"], repo);
   const chromiumWorkers = tier === "ci" && isCI(process.env) ? workers : browserWorkers();
   const browser = () =>
     workspaceRun("webview", "browser", ["--from-suite", `--maxWorkers=${chromiumWorkers}`]);
-  const browserE2e = (files) =>
+  const localJourneys = () =>
     workspaceRun("service", "e2e", [
       "--from-suite",
       "--fileParallelism",
       `--maxWorkers=${Math.min(2, chromiumWorkers)}`,
-      ...files,
+      ...offlinePiJourneys.map((file) => `--exclude=${file}`),
     ]);
   switch (tier) {
     case "typecheck":
@@ -146,59 +137,40 @@ async function runRoot() {
         (await workspaceRun("webview", tier, args)) ||
         (args.length ? 0 : tooling())
       );
-    case "fast": {
-      const guard = async () => {
-        const { assessTestLoc, measureTestLoc } = await import("./test-loc-ratio.mjs");
-        const { level, message } = assessTestLoc(measureTestLoc(repo));
-        if (message) console.error(message);
-        return level === "error" ? 1 : 0;
-      };
+    case "fast":
       if (args.length)
-        return (
-          (await guard()) ||
-          (await workspaceRun("service", tier, args)) ||
-          workspaceRun("webview", tier, args)
-        );
+        return (await workspaceRun("service", tier, args)) || workspaceRun("webview", tier, args);
       return timed("fast", () =>
-        parallel(
-          pools(
-            () => workspaceRun("service", tier),
-            () => workspaceRun("webview", tier),
-          ),
-          guard(),
+        pools(
+          () => workspaceRun("service", tier),
+          () => workspaceRun("webview", tier),
         ),
       );
-    }
     case "browser":
       return workspaceRun("webview", tier, args);
     case "e2e":
       return workspaceRun("service", tier, args);
     case "slow": {
       if (args.length) throw new Error("Use npm run test:slow without filters.");
-      const stabilityE2e = async () =>
-        // Build once before either worker can read dist/webview.
-        (await buildWebview()) ||
-        browserE2e([
-          "demo-browser.test.ts",
-          "journey-markdown-images.test.ts",
-          "journey-mermaid.test.ts",
-          "journey-pilot-subagent.test.ts",
-          "pi-extension.test.ts",
-        ]);
+      const stabilityE2e = async () => (await buildWebview()) || localJourneys();
+      const exclude = (globs) => globs.map((glob) => `--exclude=${glob}`);
+      const remainingUnits = async (workspace) => {
+        const whole = fastFiles[workspace];
+        const mixed = mixedFiles[workspace];
+        return (
+          (await workspaceRun(workspace, "unit", [workerFlag, ...exclude([...whole, ...mixed])])) ||
+          workspaceRun(workspace, "unit", [
+            workerFlag,
+            "--config=vitest.fast.config.mjs",
+            ...exclude(whole),
+            "--tagsFilter=mixed-tier and !fast",
+          ])
+        );
+      };
       const units = () =>
         pools(
-          () =>
-            workspaceRun("service", "unit", [
-              workerFlag,
-              "--exclude",
-              "**/{deterministic-process-exit,export-anon-corpus,git-env,test-output-governance}.test.*",
-            ]),
-          () =>
-            workspaceRun("webview", "unit", [
-              workerFlag,
-              "--exclude",
-              "**/{queue-journey,telemetry,pwa,browser-server,events,format,textKeys}.test.*",
-            ]),
+          () => remainingUnits("service"),
+          () => remainingUnits("webview"),
           tooling,
         );
       const otherSlowSlots = 2 * workers + chromiumWorkers + Math.min(2, chromiumWorkers);
@@ -206,13 +178,8 @@ async function runRoot() {
         const built = await buildPiExtensions();
         if (built) return built;
         if (totalmem() <= 24 * 2 ** 30 || workerSlots() <= otherSlowSlots)
-          return (await runCheck()) || (await units()) || (await browser()) || stabilityE2e();
-        return parallel(
-          runCheck(workerSlots() - otherSlowSlots),
-          units(),
-          browser(),
-          stabilityE2e(),
-        );
+          return (await units()) || (await browser()) || stabilityE2e();
+        return parallel(units(), browser(), stabilityE2e());
       });
     }
     case "ci": {
@@ -267,13 +234,6 @@ async function runRoot() {
             run: () => workspaceRun("webview", "unit", [workerFlag]),
           },
         ];
-        const journeys = () =>
-          browserE2e([
-            "demo-browser.test.ts",
-            "journey-",
-            "telemetry-browser.test.ts",
-            "pi-extension.test.ts",
-          ]);
         const common = await runCiTestPhases({
           chromiumReady,
           chromiumActive,
@@ -281,16 +241,12 @@ async function runRoot() {
           unitJobs,
           tooling,
           browser,
-          journeys,
+          journeys: localJourneys,
         });
         if (common) return common;
         if (process.platform !== "linux") return 0;
         // Pi takes a host-level port baseline. Run it after all other test listeners close.
-        return workspaceRun("service", "e2e", [
-          "--from-suite",
-          "pi-deterministic.test.ts",
-          "pi-recovery-context.test.ts",
-        ]);
+        return workspaceRun("service", "e2e", ["--from-suite", ...offlinePiJourneys]);
       });
     }
   }

@@ -1,27 +1,34 @@
 ---
 name: capture-sdk
-description: Snap fixtures — record a real Codex or Pi interaction once, anonymize it, and replay it as a test with a pinned transcript. Read BEFORE changing how backend frames map to events, and whenever you are unsure what a backend actually emits — record, don't guess.
+description: Record, anonymize, and replay real Codex or Pi RPC backend streams as pinned snap fixtures. Read before changing backend frame-to-event mapping, updating .snap.md snapshots, or whenever unsure what a backend actually emits — record or extract, never fabricate protocol frames.
 ---
 
 # Snap fixtures: record real backend streams
 
-Frame shapes and order from `codex app-server` and `pi --mode rpc` (including third-party Pi providers like Antigravity ACP) are not documented well enough to code against from memory; past bugs (missing `null` optional args, foreground vs async subagent cards, phantom results on resume) all came from guessing. **If a fix depends on what the stream looks like, record it first — never fabricate protocol frames out of thin air.**
+Frame shapes and ordering from `codex app-server` and `pi --mode rpc` (including third-party providers like Antigravity ACP) shift across releases; past bugs came from guessing. **If a fix depends on what a stream emits, record or extract it first — never fabricate frames.**
 
-## Rate limit — read first
+## Quota and rate limits — read first
 
-Every live recording is a real session on the user's account. Bursts of sessions can get the account **banned**. Record only the fixture the current bug needs (one or two), never "all of them"; the recorder refuses more than 4 per run and enforces a cooldown between them — do not shorten that; never loop recordings to "try again". Reuse an existing recording whenever one shows the frames you need (`ls service/tests/snap/{codex,pi}`).
+Live recordings run real sessions on the user's account; bursts risk rate limits or account bans. Reuse an existing fixture whenever one already shows the frames (`ls service/tests/snap/{codex,pi}`), and prefer offline Pi captures over live turns.
 
-Before recording an Antigravity ACP Pi turn, check `pgrep -a agy` so you do not collide with another run spending shared Gemini quota, and keep prompts short and original.
+- **Recorder guards:** Codex caps runs at `MAX_PER_RUN = 4` with a 30 s pause (`scripts/dev/capture-sdk.ts`). Live Pi allows **1 fixture per run**, uses an atomic per-user lock (`${tmpdir}/pi-capture-<uid>.lock`) with a 30 s post-run cooldown (`scripts/dev/capture-pi.ts`), and accepts only reviewed prompts allowlisted in `service/tests/snap/pi-captures.ts`. Never shorten cooldowns or loop retries.
+- **Antigravity ACP concurrency:** Before capturing an ACP turn, check for competing runs with `pgrep -lf agy` on macOS (BSD `-a` omits command lines and includes ancestors) or `pgrep -af agy` on Linux. Keep prompts short and original so the model does not trip recitation retries.
 
-## Anatomy
+## Anatomy and test tiers
 
-One fixture = three files in `service/tests/snap/<backend>/`:
+Each fixture has three files under `service/tests/snap/<backend>/`: `<name>.ts` (`description`, `steps`, `verify()`), `<name>.jsonl` (header with truthful `source` for Pi + `{t, step|frame|sent|close|error|panel|control}` entries), and `<name>.snap.md` (Vitest `toMatchFileSnapshot` under `TZ=UTC`).
 
-- `<name>.ts` — the script and the intent. Steps drive the recorder _and_ the replay; `description` is the test name; `verify()` states why the fixture exists.
-- `<name>.jsonl` — the recording: a header line (backend, model, CLI version, date, and for Pi the truthful `source`) followed by `{t, frame}` entries interleaved with `{t, step}` markers, `{t, sent}` lines written to the process, plus `{t, close}` and `{t, error}`.
-- `<name>.snap.md` — the transcript the replay produced, pinned by vitest (`toMatchFileSnapshot`). Reviewed like code; regenerate with `npm test -w service -- -u` only after you understand every changed line.
-
-`service/tests/snap/snap.test.ts` globs `codex` and `pi` fixtures. For each: replay through the real session (`CodexSession` / `PiSession` wired to a player of the recorded frames with `Date` advanced per frame), the real `Workspace`, then `verify()`, the snapshot, and the client/server transcript convergence. `service/tests/snap/broadcast.test.ts` and `service/tests/snap/sentinel.test.ts` also enforce broadcast convergence and privacy/anonymization gates.
+- **Fast tier** (run after projection or fixture edits):
+  ```bash
+  npm run test:fast -w service -- tests/snap/snap.test.ts tests/snap/broadcast.test.ts tests/snap/lifecycle.test.ts
+  npm run test:fast -w service -- tests/snap/snap.test.ts -u   # update snapshots after explaining diff
+  ```
+  `snap.test.ts` checks `replay()`, `verify()`, and `.snap.md`; `broadcast.test.ts` checks live WS vs. `ClientStore` convergence; `lifecycle.test.ts` checks lifecycle/usage markers.
+- **Unit/Slow tier** (not in `test:fast` — run whenever recordings or usage change):
+  ```bash
+  npm test -w service -- tests/snap/sentinel.test.ts tests/snap/usage-observation.test.ts
+  ```
+  `sentinel.test.ts` enforces privacy/anonymization and provenance (and pins the exact Pi `.snap.md` count — update it when adding a new Pi fixture); `usage-observation.test.ts` verifies terminal usage ownership.
 
 ## Record: Codex
 
@@ -30,45 +37,41 @@ npm run capture -- codex commands                              # writes service/
 npm run summarize -- service/tests/snap/codex/commands.jsonl   # folds consecutive Codex deltas
 ```
 
-- Steps: `send`, `wait`, `end`, `abort`, `interrupt`, `compact` (`thread/compact/start`), and `requeued` (a steered message the stopped turn never read). A `send` while a turn runs is `turn/steer`; `end` stops the app-server and the next step resumes the thread in a new one. `tools` declares client-defined tools (`dynamicTools`) answered with each one's `reply`.
-- `api: "usage-limit"` points Codex at a local stand-in returning `usage_limit_reached` and `x-codex-*` headers so a limit is recorded without spending quota.
-- Default model `gpt-6-luna` at low effort (`model:` in the fixture overrides). Recording cwd is `/tmp/sdk-capture`; strings are trimmed and base64 payloads replaced.
+- **Steps & options:** `send`, `wait`, `end`, `abort`, `interrupt`, `compact`, `requeued`, plus `tools` (`dynamicTools`), `instructions`, `options`, and `files`. A `send` mid-turn is `turn/steer`; `end` restarts the app-server and resumes the thread.
+- **Quota-free usage limit:** `api: "usage-limit"` routes Codex through a local HTTP stand-in returning HTTP 429 (`usage_limit_reached` + `x-codex-*` headers).
+- **Defaults & redaction:** `gpt-6-luna` at low effort (`model:` overrides), cwd `/tmp/sdk-capture`, strings > 400 chars trimmed, `"data"` > 100 chars replaced with `<base64 N>`, sensitive keys redacted; failed runs write `<name>.failed.jsonl`.
 
-## Record & Extract: Pi
+## Record and extract: Pi
 
-See [Pi recordings](../../../service/tests/snap/PI-CAPTURE.md) for provenance and anonymization rules.
+See [Pi recordings](../../../service/tests/snap/PI-CAPTURE.md) for provenance and anonymization details.
 
 ```bash
-# Live account-backed Pi RPC capture (spends quota; per-user lock + cooldown):
-npm run capture -- pi basic-turn
-npm run capture -- pi tools-bash-edit
-# For ACP: PI_ACP_EXTENSION=/path/to/provider npm run capture -- pi antigravity-acp-turn
-
-# Offline deterministic E2E RPC tap (no online account quota):
+# Offline deterministic E2E RPC taps (zero quota — re-run these when panel/subagent schemas change):
 npm run capture -- pi scenario
 npm run capture -- pi scenario-widgets
 
-# Offline retry/compaction fault recordings under real Pi CLI:
+# Offline retry/compaction faults under real Pi CLI (zero quota):
 npm run capture -- pi compaction-and-retry
 npm run capture -- pi retry-failed
 
-# Passive anonymized get_messages excerpt from an existing Pi v3 session transcript:
-npm run --silent capture -- pi extract ~/.yaat/logs/pi-sessions/<ws>/<file>.jsonl <1-based-line>
-npm run summarize -- service/tests/snap/pi/basic-turn.jsonl   # Pi RPC commands and events
+# Passive anonymized get_messages excerpt from an existing Pi v3 transcript:
+npm run --silent capture -- pi extract <SESSION.jsonl> <1-based-line>
+
+# Live Pi RPC capture (1 per run; allowlisted in service/tests/snap/pi-captures.ts):
+npm run capture -- pi basic-turn        # or tools-bash-edit, single-queue-order, image-prompt, extension-ui-dialog, interrupt-abort
+PI_ACP_EXTENSION=/path/to/provider npm run capture -- pi antigravity-acp-turn
+npm run summarize -- service/tests/snap/pi/basic-turn.jsonl
 ```
 
-- **Do not reconstruct RPC deltas** from `~/.yaat/logs/workspaces/*/stream.jsonl` (Workspace projections) or Pi v3 transcripts (final messages only). Use live `pi --mode rpc`, offline `pi scenario`, or `pi extract` (which restores the redacted entry inside a credential-free offline Pi to serialize its true `get_messages` RPC shape).
-- Inspect every changed `.jsonl` (including object keys) before committing; run `snap.test.ts`, `broadcast.test.ts`, and `sentinel.test.ts`.
+- Live Pi capture runs in a disposable temp dir with `--thinking high` (`openai-codex/gpt-6.2-astra` or `antigravity-acp/gemini-4-neon`). Pi replay and offline scenario fixtures also support Pi-specific ops (`image`, `uiDialogResponse`, `panelCall`, `check`) and `piProject` (`service/tests/snap/fixture.ts`).
+- Never reconstruct RPC deltas from `stream.jsonl` (Workspace projection) or Pi v3 transcripts (final messages only).
+- **Sanitizer allowlist:** `scripts/dev/capture-pi.ts`'s `sanitizer()` renames unknown keys to `fieldN` and scrubs unknown previews to `"sample"`. When adding offline scenario fields or tool previews consumed by production, extend the allowlist in `capture-pi.ts` instead of hand-patching `.jsonl`. Inspect every changed `.jsonl` (including object keys) before committing.
 
-## Workflow for a stream bug
+## Workflow and re-record triggers
 
-1. Find or write the fixture; `verify()` states the expected outcome; run `npm test -w service`.
-2. No recording → record or extract it (respecting rate limits above). Read the summary end to end.
-3. Watch it fail, fix the server side, then make the client aggregation agree if the convergence check complains — never fork the logic.
-4. Review the `.snap.md` diff; accept with `-u` only for lines you can explain.
+1. Find or add the fixture (`verify()` states the expected outcome) and run the Fast snap suite.
+2. Record or extract missing frames, read `npm run summarize` end to end, and document newly learned frame contracts in the stream-debug skill.
+3. Fix server projection first, then align client aggregation if `broadcast.test.ts` fails — never fork the logic.
+4. Explain every `.snap.md` diff before accepting with `-u`, and run `sentinel.test.ts`. The checked-in tape — not the live model — is the reproducible input.
 
-## Re-record when
-
-- `@openai/codex`, `pi`, `pi-subagents`, or a Pi provider package (e.g. `pi-antigravity-acp-provider`) is bumped.
-- A live run or screenshot shows a scenario no fixture covers.
-- The mapping needs a frame field you cannot point to in an existing recording.
+Re-record when `@openai/codex`, `pi`, `pi-subagents`, panel tool schemas, or a Pi provider package changes, or when a live bug exposes uncovered frames.

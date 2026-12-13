@@ -192,7 +192,7 @@ it.each([
         .stream.result();
     if (which === "prompt error") {
       expect((await send()).stopReason).toBe("error");
-      expect(JSON.stringify(requests.at(-1)?.params.prompt)).not.toContain("Prior conversation");
+      expect(JSON.stringify(requests.at(-1)?.params.prompt)).not.toContain("author question");
     }
     const result = await send();
     expect(result.stopReason, result.errorMessage).toBe("stop");
@@ -207,7 +207,6 @@ it.each([
     const prompt = JSON.stringify(requests.at(-1)?.params.prompt);
     expect(prompt).toContain("advisor instructions");
     expect(prompt).toContain("advisor question");
-    expect(prompt.includes("Prior conversation")).toBe(which !== "warm");
     expect(prompt.includes(which === "edited" ? "edited question" : "author question")).toBe(
       which !== "warm",
     );

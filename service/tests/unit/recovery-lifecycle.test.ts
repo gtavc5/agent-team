@@ -1,17 +1,14 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { START_SPACING_MS } from "../../src/project/manager";
+import { START_SPACING_MS, ProjectManager } from "../../src/project/manager";
 import { Server } from "../../src/server/server";
-import { WorkspaceRegistry } from "../../src/server/workspace-registry";
-import type { Workspace } from "../../src/workspace/workspace";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { LocalHost } from "../../src/session/host";
+import * as codex from "../../src/session/codex";
+import { readWorkspaceMetadata, saveIndex, saveWorkspace } from "../../src/workspace/state";
+import { FakeHost } from "./fakes";
+import { deferred } from "./helpers/async";
 import { failNetwork, setupProjects, useRecoveryClock } from "./projectHarness";
-
-// The real registry over the harness workspaces: partial registry fakes
-// drift from WorkspaceRegistry (as the old `workspaces` mock did).
-function registryOf(workspaces: ReadonlyMap<string, Workspace>): WorkspaceRegistry {
-  const registry = new WorkspaceRegistry();
-  for (const workspace of workspaces.values()) registry.add(workspace);
-  return registry;
-}
 
 async function waitingLead() {
   useRecoveryClock();
@@ -25,7 +22,10 @@ async function waitingLead() {
   return { ...h, project, lead, outage, session };
 }
 
-afterEach(() => vi.useRealTimers());
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
 
 it("defers a due recovery behind the deploy seal without shortening the window", async () => {
   const { host, outage, session } = await waitingLead();
@@ -45,48 +45,6 @@ it("still reaches the original cutoff when dispatch never reopens", async () => 
   vi.advanceTimersByTime(outage.deadline - Date.now());
   expect(outage).toMatchObject({ phase: "held", attempts: 0 });
   expect(session.sent).toEqual(["start work"]);
-});
-
-it("server close cancels recovery before waiting for deploy retirement", async () => {
-  const { base, host, lead, manager, outage, saved, session, workspaces } = await waitingLead();
-  const count = saved.length;
-  let finishRetirement!: () => void;
-  const retiring = new Promise<void>((resolve) => (finishRetirement = resolve));
-  const socket = { close: (done: () => void) => done() };
-  const server = {
-    baseDir: base,
-    closing: false,
-    deploy: { close: () => retiring },
-    git: { pending: undefined },
-    catalog: { close: () => {} },
-    residency: { close: () => {} },
-    hostRegistry: { getAll: () => [] },
-    httpServer: socket,
-    projects: manager,
-    quota: { stop: () => {} },
-    restored: true,
-    retries: { close: () => {} },
-    schedules: { close: vi.fn() },
-    telemetry: { close: () => {} },
-    wsHub: { stopHeartbeat: () => {}, terminateAll: () => {} },
-    registry: registryOf(workspaces),
-    wss: socket,
-  };
-  host.dispatchAllowed = () => !server.closing;
-  const closing = (Server.prototype as unknown as { closeOnce(): Promise<void> }).closeOnce.call(
-    server,
-  );
-  try {
-    expect(server.schedules.close).toHaveBeenCalledOnce();
-    manager.recovery.restore(lead);
-    await vi.advanceTimersByTimeAsync(outage.deadline - Date.now());
-    expect(outage).toMatchObject({ phase: "waiting", attempts: 0 });
-    expect(saved).toHaveLength(count);
-    expect(session.sent).toEqual(["start work"]);
-  } finally {
-    finishRetirement();
-    await closing;
-  }
 });
 
 it("deleting the project cancels recovery and never saves the removed lead", async () => {
@@ -115,35 +73,63 @@ it("sealing the project holds recovery before sealing its workspace, not at the 
   expect(session.sent).toEqual(["start work"]);
 });
 
-it("does not arm an overdue restored wake until the server finishes inbox restoration", async () => {
-  const { host, lead, manager, outage, restart, workspaces } = await waitingLead();
-  manager.recovery.cancel(lead);
-  vi.setSystemTime(outage.next + 1);
-  const restored = restart(lead);
-  const dispatch = vi.spyOn(restored, "startRecovery");
-  let finishInbox!: () => void;
-  const inbox = new Promise<void>((resolve) => (finishInbox = resolve));
-  const drain = vi.spyOn(manager, "drainInbox").mockReturnValueOnce(inbox);
-  const restore = vi.spyOn(manager.recovery, "restore");
-  const server = {
-    closing: false,
-    recoveryReady: false,
-    projects: manager,
-    registry: registryOf(workspaces),
-    isProjectSealed: () => false,
-  };
-  host.recoveryReady = () => server.recoveryReady;
-  const startup = (
-    Server.prototype as unknown as { resumeRestoredWork(): Promise<void> }
-  ).resumeRestoredWork.call(server);
-
-  expect(drain).toHaveBeenCalled();
-  await vi.advanceTimersByTimeAsync(1000);
-  expect(restore).not.toHaveBeenCalled();
-  expect(dispatch).not.toHaveBeenCalled();
-  finishInbox();
-  await startup;
-  expect(restore).toHaveBeenCalledWith(restored);
-  await vi.advanceTimersByTimeAsync(restored.leadOutage!.next - Date.now() + 1);
-  expect(dispatch).toHaveBeenCalledOnce();
-});
+it.each(["resume", "close"])(
+  "withholds recovery while the restored inbox is pending, then handles %s",
+  async (action) => {
+    const { base, lead, manager, outage } = await waitingLead();
+    manager.close();
+    saveWorkspace(base, lead.getState());
+    saveIndex(base, [lead.id]);
+    vi.setSystemTime(outage.next + 1);
+    writeFileSync(
+      join(base, "config.toml"),
+      "[pi]\nenabled=false\n[pi.acp.proxy]\nenabled=false\n",
+    );
+    const host = new FakeHost();
+    vi.spyOn(LocalHost.prototype, "restoreSession").mockImplementation(
+      host.restoreSession.bind(host),
+    );
+    vi.spyOn(codex, "probeCodexAuth").mockResolvedValue({
+      cliAvailable: false,
+      authenticated: false,
+      status: "unavailable",
+      checkedAt: 1,
+    });
+    const entered = deferred();
+    const release = deferred();
+    vi.spyOn(ProjectManager.prototype, "drainInbox").mockImplementationOnce(async () => {
+      entered.resolve();
+      await release.promise;
+    });
+    const server = new Server(0, base, base);
+    const retirement = deferred();
+    try {
+      await entered.promise;
+      const backend = host.lastSession!;
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(backend.sent).toEqual([]);
+      release.resolve();
+      await server.listening;
+      if (action === "close") {
+        // Hold deployment retirement open while the recovery timer would expire.
+        Object.defineProperty(server, "deploy", { value: { close: () => retirement.promise } });
+        const closing = server.close();
+        await vi.advanceTimersByTimeAsync(outage.deadline - Date.now());
+        expect(backend.sent).toEqual([]);
+        expect([...readWorkspaceMetadata(base)][0].leadOutage).toMatchObject({
+          phase: "waiting",
+          attempts: 0,
+        });
+        retirement.resolve();
+        await closing;
+      } else {
+        await vi.advanceTimersByTimeAsync(START_SPACING_MS + 1000);
+        expect(backend.sent).toHaveLength(1);
+      }
+    } finally {
+      retirement.resolve();
+      release.resolve();
+      await server.close();
+    }
+  },
+);

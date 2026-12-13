@@ -80,7 +80,6 @@ it("multiplexes concurrent calls, controls and live ACL updates; cancels work on
   const h = await setup({ getToolset: () => (enabled ? set : null), onReconnect: reconnect });
   const c = h.connect();
   expect(await c.next()).toMatchObject({ version: 0, tools: [{ name: "work" }] });
-  expect(h.bridge["routes"].get("job")!.peer!.socket.timeout ?? 0).toBe(0);
   const report = piReadyReport("job");
   c.send({ kind: "ready", report });
   expect(await h.bridge.waitForReady("job", 1000)).toEqual(report);

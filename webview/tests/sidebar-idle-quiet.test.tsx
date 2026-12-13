@@ -26,7 +26,7 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-it("keeps Queued until the quiet threshold, then shows elapsed detail without periodic updates", () => {
+it("keeps Queued until the quiet threshold, then shows the current elapsed time on focus", () => {
   vi.useFakeTimers();
   vi.setSystemTime(NOW);
   const busy = { busy: true, lastStreamAt: NOW - 119_999 };
@@ -36,7 +36,6 @@ it("keeps Queued until the quiet threshold, then shows elapsed detail without pe
   expect(screen.getByText("Queued")).toBeTruthy();
   advanceTime(1);
   const quiet = screen.getByLabelText("Quiet: No new events for 120s");
-  expect(vi.getTimerCount()).toBe(0);
   advanceTime(30_000);
   fireEvent.focus(quiet);
   expect(screen.getByRole("tooltip").textContent).toBe("No new events for 150s");

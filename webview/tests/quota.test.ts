@@ -1,75 +1,12 @@
 import { act, fireEvent, within } from "@testing-library/react";
-import { afterEach, expect, expectTypeOf, it, vi } from "vitest";
-import {
-  QUOTA_STALE_AFTER,
-  type QuotaRow,
-  type QuotaSnapshot,
-  type QuotaState,
-} from "../../shared/quota";
-import type {
-  QuotaSnapshot as ServiceQuotaSnapshot,
-  QuotaState as ServiceQuotaState,
-} from "../../service/src/quota/schema";
-import {
-  isQuotaStale,
-  quotaRowLabels,
-  quotaTone,
-  selectSummaryWindows,
-  shortWindowLabel,
-} from "../src/sidebar/quota";
-
+import { afterEach, expect, it, vi } from "vitest";
+import type { QuotaRow } from "../../shared/quota";
 import { initFrame } from "./fakeSocket";
 import { geminiPoolQuota } from "./helpers/fixtures";
 import { stubAppSocket } from "./helpers/projectApp";
 import { latestSocket, mountStateApp, openSocket, receive } from "./helpers/stateTestKit";
 
 afterEach(() => vi.unstubAllGlobals());
-
-it("matches the standalone service wire types without a browser runtime dependency", () => {
-  expectTypeOf<QuotaSnapshot>().toEqualTypeOf<ServiceQuotaSnapshot>();
-  expectTypeOf<QuotaState>().toEqualTypeOf<ServiceQuotaState>();
-});
-
-it.each([
-  [49, "normal"],
-  [50, "warn"],
-  [79, "warn"],
-  [80, "danger"],
-] as const)("uses shared emphasis thresholds at %i%%", (pct, expected) =>
-  expect(quotaTone(pct)).toBe(expected),
-);
-
-it("marks only observed, available rows stale at the exact boundary", () => {
-  const row: QuotaRow = {
-    provider: "native-codex",
-    name: "Codex",
-    observedAt: 1000,
-    availability: "available",
-    windows: [{ label: "week", usedPct: 10 }],
-  };
-  const now = row.observedAt + QUOTA_STALE_AFTER;
-  expect(isQuotaStale(row, now - 1)).toBe(false);
-  expect(isQuotaStale(row, now)).toBe(true);
-  expect(isQuotaStale({ ...row, availability: "unavailable" }, now)).toBe(false);
-  expect(isQuotaStale({ ...row, observedAt: 0 }, now)).toBe(false);
-  expect(quotaRowLabels([row, { ...row, provider: "openai-codex" }])).toEqual([
-    "Codex (native)",
-    "Codex (Pi)",
-  ]);
-  expect(
-    quotaRowLabels([
-      { ...row, provider: "antigravity-acp", name: "Claude and GPT models" },
-      { ...row, provider: "antigravity-acp", name: "Gemini" },
-    ]),
-  ).toEqual(["Agy: Claude", "Agy: Gemini"]);
-  expect(shortWindowLabel("monthly")).toBe("mo");
-});
-
-it("takes the two highest-usage windows without reordering equal windows or mutating the input", () => {
-  const windows = [20, 80, 80, 50].map((usedPct, i) => ({ usedPct, label: String(i) }));
-  expect(selectSummaryWindows(windows)).toEqual([windows[1], windows[2]]);
-  expect(windows.map((w) => w.usedPct)).toEqual([20, 80, 80, 50]);
-});
 
 it("refreshes quota independently by provider and replaces the snapshot after reconnect", () => {
   stubAppSocket();

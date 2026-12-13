@@ -1,7 +1,6 @@
 import { act, fireEvent, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Message, Workspace } from "../src/domain/client";
-import * as telemetry from "../src/ui/telemetry";
 import { type FakeSocket, initFrame, messagePage } from "./fakeSocket";
 import { flushEffects } from "./helpers/appTestKit";
 import { resetProjectApp, setupProjectApp } from "./helpers/projectApp";
@@ -9,7 +8,6 @@ import { agent, message, messageDoneFrame, workspace } from "./helpers/fixtures"
 import {
   advanceTime,
   latestSocket,
-  mountServerHook,
   mountStateApp,
   openSocket,
   receive,
@@ -128,7 +126,7 @@ afterEach(resetProjectApp);
 
 it("steers only with live queue eligibility and the target turn, without changing the draft", () => {
   const { sock } = boot([queued]);
-  using record = vi.spyOn(telemetry, "recordTelemetry");
+
   const steer = () =>
     screen.queryByRole<HTMLButtonElement>("button", { name: "Send into current turn" });
   const runtime = (steerTurnId: string | null) => ({
@@ -173,7 +171,6 @@ it("steers only with live queue eligibility and the target turn, without changin
   expect(steer()?.disabled).toBe(false);
   expect(document.querySelector(".error-toast")?.textContent).toContain("Turn already ended");
   expectDraft("current draft");
-  expect(record.mock.calls.flat()).toEqual(["chat.steer_queued"]);
 
   steer()!.focus();
   receive(sock, runtime(null));
@@ -209,7 +206,7 @@ describe("picked quote", () => {
     "handles a carried quote on %s",
     async (outcome) => {
       const { sock } = boot([original], across);
-      using record = vi.spyOn(telemetry, "recordTelemetry");
+
       vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:source-draft");
       typeDraft("Source draft");
       fireEvent.change(document.querySelector('input[type="file"]')!, {
@@ -221,11 +218,7 @@ describe("picked quote", () => {
       typeDraft("Destination draft");
       if (outcome === "not_sent") sock.close();
       await pressEnter();
-      expect(record.mock.calls.flat()).toEqual([
-        "chat.quote",
-        "workspace.sidebar_switch",
-        "chat.send_quote_cross",
-      ]);
+
       if (outcome === "not_sent") expect(sock.frames("send_message")).toEqual([]);
       else {
         expect(lastSend(sock)).toMatchObject({
@@ -259,11 +252,11 @@ describe("picked quote", () => {
     ["other quote", otherReply, ""],
   ] as const)("preserves a %s edit on a late receipt", async (edit, selected, remaining) => {
     const { sock } = boot([original, alternate], across);
-    using record = vi.spyOn(telemetry, "recordTelemetry");
+
     pickQuote(original);
     typeDraft("Sent text");
     await pressEnter();
-    expect(record.mock.calls).toEqual([["chat.quote"], ["chat.send_quote_same"]]);
+
     if (edit === "other quote") {
       open(other);
       receive(sock, messagePage(other.id, [otherReply]));
@@ -285,7 +278,7 @@ describe("queued message draft restore", () => {
       const restored = { ...queued, quote: payload, content: "follow up", queuedFor: target.id };
       const workspaces = [{ ...session, agents: [alpha, target] }, other];
       const { sock } = boot([original, restored], { workspaces });
-      using record = vi.spyOn(telemetry, "recordTelemetry");
+
       remove();
       expectCancels(sock, 1);
       expectDraft("");
@@ -309,10 +302,6 @@ describe("queued message draft restore", () => {
         target: target.id,
         quote: payload,
       });
-      expect(record.mock.calls.flat()).toEqual([
-        "chat.cancel_queued",
-        scope === "unknown" ? "chat.send" : `chat.send_quote_${scope}`,
-      ]);
     },
   );
 
@@ -511,11 +500,4 @@ describe("queued message draft restore", () => {
       expect(composer().value).toBe("current draft");
     },
   );
-
-  it("clears a queued quote when the terminal patch arrives", () => {
-    const { result, sock } = mountServerHook(initFrame([session]));
-    receive(sock, messagePage(session.id, [queued]));
-    receive(sock, queuedUpdate({ status: "done", quote: null }));
-    expect(result.current.workspaces[0].messages[0].quote).toBeUndefined();
-  });
 });

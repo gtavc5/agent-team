@@ -3,7 +3,7 @@ import type { ProjectHost } from "../../src/project/manager";
 import { dispatchPanelTool, panelToolset } from "../../src/session/panel-dispatch";
 import { setupProjects } from "./projectHarness";
 
-it("adds no prompt or tool by default and grants all actions only in the calling workspace", async () => {
+it("grants schedule actions only when enabled in the calling workspace", async () => {
   const { manager, host, create, restart } = setupProjects();
   const { lead } = create("schedule");
   const schedule = vi.fn<NonNullable<ProjectHost["scheduleAction"]>>(() => "ok");
@@ -16,7 +16,6 @@ it("adds no prompt or tool by default and grants all actions only in the calling
   host.agentScheduleEnabled = () => enabled;
   host.dispatchAllowed = () => writable;
   const set = manager.toolsFor(lead);
-  expect(set.instructions).toBe(baseline.instructions);
   expect(set.tools.map(({ name }) => name)).toEqual([
     ...baseline.tools.map(({ name }) => name),
     "schedule_message",

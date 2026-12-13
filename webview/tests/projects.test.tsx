@@ -1,14 +1,11 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { render, fireEvent } from "@testing-library/react";
-import { groupWorkspaces } from "../src/sidebar/groups";
 import { Sidebar, type SidebarProps } from "../src/sidebar/Sidebar";
 import { MessageItem } from "../src/chat/messages";
 import type { Message } from "../src/domain/client";
-import { initFrame, messagePage } from "./fakeSocket";
 import { renderCreateDialog } from "./helpers/appTestKit";
 import { agent, message, workspace } from "./helpers/fixtures";
-import { cliceProject, cliceSessions, stubAppSocket } from "./helpers/projectApp";
-import { mountServerHook, receive } from "./helpers/stateTestKit";
+import { cliceProject, cliceSessions } from "./helpers/projectApp";
 import { sidebarProps as makeSidebarProps } from "./helpers/sidebar";
 
 const NOW = 1_800_000_000_000;
@@ -24,16 +21,6 @@ const sidebarProps = (fields: Partial<SidebarProps> = {}) =>
   );
 
 describe("project groups", () => {
-  it("fold a project's sessions under it wherever they work, lead first, projects on top", () => {
-    const groups = groupWorkspaces(
-      [workspace("other", { lastMessageAt: NOW }), worker, lead],
-      [project],
-    );
-    expect(groups.map((g) => g.label)).toEqual(["clice", "repo"]);
-    expect(groups[0].project).toBe(project);
-    expect(groups[0].workspaces.map((w) => w.id)).toEqual(["lead", "w1"]);
-  });
-
   it("creates sessions in their project or folder without selecting or toggling either row", () => {
     const props = sidebarProps({ workspaces: [lead, worker, workspace("loose")] });
     const { getByTitle } = render(<Sidebar {...props} />);
@@ -107,24 +94,6 @@ describe("messages from the project", () => {
     expect(queryByText("You")).toBeNull();
     fireEvent.click(getByText("Lead"));
     expect(onOpen).toHaveBeenCalledWith("lead");
-  });
-});
-
-describe("project frames", () => {
-  beforeEach(stubAppSocket);
-  afterEach(() => vi.unstubAllGlobals());
-
-  it("unlink sessions and drop a deleted project, keeping loaded history", () => {
-    const { result, sock } = mountServerHook(initFrame([lead, worker], { projects: [project] }));
-    const history = message("m", { kind: "user", agentId: null, content: "hi", timestamp: NOW });
-    receive(sock, messagePage("w1", [history]));
-    expect(result.current.projects).toEqual([project]);
-    receive(sock, { type: "workspace_updated", workspace: { ...worker, projectLink: undefined } });
-    receive(sock, { type: "project_deleted", projectId: "p1" });
-    const w1 = result.current.workspaces.find((w) => w.id === "w1")!;
-    expect(w1.projectLink).toBeUndefined();
-    expect(w1.messages).toEqual([history]);
-    expect(result.current.projects).toEqual([]);
   });
 });
 

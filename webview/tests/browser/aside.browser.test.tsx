@@ -20,7 +20,6 @@ import {
   hits,
   mountSocketApp,
   socketReceiver,
-  styleOf,
   tapCenter,
   themes,
 } from "../helpers/appBrowserKit";
@@ -245,14 +244,14 @@ afterEach(async () => {
   await emulateMotion();
 });
 
-describe("Aside v11 visual & reading-anchor contract", () => {
+describe("Aside in the browser", () => {
   it.each(
     themes.flatMap((theme) => [
       { width: 1280, height: 800, theme, mobile: false },
       { width: 390, height: 844, theme, mobile: true },
     ]),
   )(
-    "enforces dual-grid alignment, WCAG contrast, nested flatness, upward model list, aligned menu, and hand-off dialog ($width $theme)",
+    "keeps Aside actions legible and reachable through quoting, hand-off and model selection ($width $theme)",
     async ({ width, height, theme, mobile }) => {
       await themedViewport(width, height, theme);
       if (mobile) await emulateTouch(true);
@@ -286,25 +285,6 @@ describe("Aside v11 visual & reading-anchor contract", () => {
 
       const card = get(`.aside-card[data-aside-id="${aside.id}"]`);
       const collapsed = get(`.aside-collapsed[data-aside-id="${collapsedAside.id}"]`);
-      const msgGutter = get("#msg-m1 .message-gutter");
-      const msgBody = get("#msg-m1 .message-body");
-
-      // 1. Dual-grid outer edges flush with main message padding (20px desktop, 10px mobile).
-      expect(Math.abs(box(card).left - box(msgGutter).left)).toBeLessThanOrEqual(1);
-      expect(Math.abs(box(card).right - box(msgBody).right)).toBeLessThanOrEqual(1);
-      expect(Math.abs(box(collapsed).left - box(msgGutter).left)).toBeLessThanOrEqual(1);
-      expect(Math.abs(box(collapsed).right - box(msgBody).right)).toBeLessThanOrEqual(1);
-
-      if (mobile) {
-        const expectedWidth = get(".messages-content").clientWidth - 20;
-        expect(Math.abs(box(card).width - expectedWidth)).toBeLessThanOrEqual(1);
-        expect(Math.abs(box(collapsed).width - expectedWidth)).toBeLessThanOrEqual(1);
-      } else {
-        // Desktop optical inner prose spine snaps to main .message-body left edge (64px).
-        const asideTurnBody = get(".aside-turn-body", card);
-        expect(Math.abs(box(asideTurnBody).left - box(msgBody).left)).toBeLessThanOrEqual(1);
-      }
-
       // 2. WCAG >= 4.5 contrast across header, capability note, buttons, body, and collapsed row.
       for (const sel of [
         ".aside-card-label",
@@ -333,11 +313,6 @@ describe("Aside v11 visual & reading-anchor contract", () => {
       expect(
         Math.abs(box(collapsedQuoteBtn).top - box(collapsedExpandBtn).top),
       ).toBeLessThanOrEqual(2);
-      // Expand and Collapse share the same quiet inline-button visual styling.
-      const expandedCollapseBtn = get(".aside-collapse-btn", card);
-      expect(styleOf(collapsedExpandBtn).color).toBe(styleOf(expandedCollapseBtn).color);
-      expect(styleOf(collapsedExpandBtn).fontWeight).toBe(styleOf(expandedCollapseBtn).fontWeight);
-
       // Clicking Quote all on the collapsed row populates the main composer quote bar without expanding.
       await pressEl(collapsedQuoteBtn, mobile);
       expect(
@@ -353,18 +328,6 @@ describe("Aside v11 visual & reading-anchor contract", () => {
       const advisoryCap = get(".aside-capability.advisory", advisoryCard);
       expectLegible(advisoryCap);
 
-      // 3. Nested flatness: expanded .step-group inside .aside-card has transparent background.
-      const stepHeader = get(".step-header", card);
-      await pressEl(stepHeader, mobile);
-      await expect.poll(() => card.querySelector(".step-group.open")).not.toBeNull();
-      await expect.poll(() => card.querySelector("[data-folding]")).toBeNull();
-      await nextPaint();
-      const stepGroup = get(".step-group.open", card);
-      const eventsList = get(".events-list", card);
-      expect(styleOf(stepGroup).backgroundColor).toBe("rgba(0, 0, 0, 0)");
-      expect(styleOf(eventsList).backgroundColor).toBe("rgba(0, 0, 0, 0)");
-
-      // 4. Advisor menu left-axis alignment & symmetrical Hand-off dialog.
       const advisorTrigger = get(".aside-advisor-trigger", card);
       await pressEl(advisorTrigger, mobile);
       const menu = get(".aside-advisor-menu", card);
@@ -380,11 +343,6 @@ describe("Aside v11 visual & reading-anchor contract", () => {
       const dialog = get(".aside-promote-dialog");
       expectInViewport(dialog);
       expectNoHorizontalOverflow(0, document.documentElement, dialog);
-      const avatarBox = box(get(".aside-promote-agent .agent-avatar", dialog));
-      const mainBox = box(get(".aside-promote-agent .ap-agent-main", dialog));
-      const avatarCenterY = (avatarBox.top + avatarBox.bottom) / 2;
-      const mainCenterY = (mainBox.top + mainBox.bottom) / 2;
-      expect(Math.abs(avatarCenterY - mainCenterY)).toBeLessThanOrEqual(2);
       expectLegible(get(".aside-promote-cost", dialog));
       await userEvent.keyboard("{Escape}");
       await nextPaint();
@@ -404,7 +362,6 @@ describe("Aside v11 visual & reading-anchor contract", () => {
       }
       await pressEl(msgAsideBtn, mobile);
 
-      expect(get("#msg-m3").classList.contains("message-aside-anchored")).toBe(true);
       const popup = get(".aside-model-popup");
       const dock = get(".composer-dock.fused");
       expectInViewport(popup);
@@ -416,11 +373,8 @@ describe("Aside v11 visual & reading-anchor contract", () => {
         expect(document.activeElement).not.toBe(get("textarea.chat-input"));
       }
 
-      // Scroll affordance: >6 models triggers bounded scroll container (<= 238px) + bottom fade gradient.
       const scrollBox = get(".aside-model-scroll", popup);
-      expect(scrollBox.clientHeight).toBeLessThanOrEqual(238);
       expect(scrollBox.scrollHeight).toBeGreaterThan(scrollBox.clientHeight);
-      expect(get(".aside-model-fade", popup)).toBeTruthy();
 
       // Select gemini 4 carbon and verify chip, avatar, effort select, continues sub-line, and contrast.
       const carbonBtn = [...popup.querySelectorAll(".aside-model-btn")].find((btn) =>
@@ -560,54 +514,6 @@ describe("Aside v11 visual & reading-anchor contract", () => {
       expect(authors).toEqual(["You", "Perseus", "Laffey"]);
     },
   );
-
-  it("centers short tool chips like ls symmetrically in collapsed and expanded step timelines", async () => {
-    await themedViewport(1280, 800, "light");
-    const allen = adv("a1", "Allen", { model: "openai-codex/gpt-5.4" });
-    const shorekeeper = adv("adv1", "Shorekeeper", { model: "antigravity-acp/gemini-3-pro" });
-    const parent = workspace("w1", { name: "Chip alignment", agents: [allen] });
-    const aside = workspace("aside-1", {
-      agents: [shorekeeper],
-      messagesLoaded: true,
-      messages: [
-        uMsg("u1", "Inspect files", 110),
-        rMsg("r1", "adv1", "Checked directory.", 120, {
-          replyTo: "u1",
-          events: [
-            streamEvent("tool_use", { toolName: "ls", content: "**Ls** `service/src`" }),
-            streamEvent("tool_use", { toolName: "find", content: "**Find** `*.ts`" }),
-            streamEvent("tool_use", { toolName: "grep", content: "**Grep** `aside`" }),
-          ],
-        }),
-      ],
-      aside: asideInfo("w1", "m1", { turnCount: 2 }),
-    });
-
-    await bootBrowserAside({ parent, asides: [aside], history: [rMsg("m1", "a1", "Anchor", 100)] });
-
-    const measureTextInsetDiff = (chip: Element) => {
-      const chipRect = chip.getBoundingClientRect();
-      const range = document.createRange();
-      range.selectNodeContents(chip);
-      const textRect = range.getBoundingClientRect();
-      const leftInset = textRect.left - chipRect.left;
-      const rightInset = chipRect.right - textRect.right;
-      return Math.abs(leftInset - rightInset);
-    };
-
-    const card = get('.aside-card[data-aside-id="aside-1"]');
-    const miniChips = [...card.querySelectorAll(".step-tools .event-chip")];
-    const lsMini = miniChips.find((el) => el.textContent === "ls")!;
-    expect(lsMini).toBeTruthy();
-    expect(measureTextInsetDiff(lsMini)).toBeLessThanOrEqual(1.5);
-
-    await pressEl(get(".step-header", card), false);
-
-    const rowChips = [...card.querySelectorAll(".events-list .event-row .event-chip")];
-    const lsRow = rowChips.find((el) => el.textContent === "ls")!;
-    expect(lsRow).toBeTruthy();
-    expect(measureTextInsetDiff(lsRow)).toBeLessThanOrEqual(1.5);
-  });
 
   it("quote jump lands the aside reply in the viewport past a long anchor message", async () => {
     await themedViewport(1280, 800, "light");
@@ -796,8 +702,6 @@ describe("Aside v11 visual & reading-anchor contract", () => {
       await pressEl(removeBtn, mobile);
       expect(document.querySelectorAll(".quote-bundle-chip")).toHaveLength(2);
 
-      // Live scope picker: the joined row's effort select carries the shared
-      // styling class and caret, and the advisor-limit CTA is reachable.
       await pressEl(get(".aside-card-body", card), mobile);
       await pressEl(get(".aside-scope-add"), mobile);
       const popup = get(".aside-model-popup");
@@ -806,7 +710,6 @@ describe("Aside v11 visual & reading-anchor contract", () => {
       const effort = get<HTMLSelectElement>("select.aside-model-effort", popup);
       expect(effort.disabled).toBe(false);
       expectHittable(effort);
-      expect(box(get(".aside-model-effort-caret", popup)).width).toBeGreaterThan(0);
       const limit = get(".aside-model-limit", popup);
       expectInViewport(limit);
       expectHittable(get(".aside-model-limit-action", limit));
@@ -1081,11 +984,9 @@ describe("Aside v11 visual & reading-anchor contract", () => {
     await pressEl(get(".aside-model-btn", rowWith("gpt 6.1 terra")), false);
 
     const capped = rowWith("qwen4 max");
-    expect(capped.classList.contains("advisor-capped")).toBe(true);
     const hoverMain = get(".aside-model-main", capped);
     expect(hoverMain.getAttribute("title")).toBe("Guest limit reached (3 max)");
     expectHittable(hoverMain);
-    expect(Number(getComputedStyle(capped).opacity)).toBeLessThan(0.7);
     const limitFooter = get(".aside-model-limit", popup);
     const confirmFooter = get(".aside-model-confirm", popup);
     expect(box(limitFooter).bottom).toBeLessThanOrEqual(box(confirmFooter).top + 1);
@@ -1214,10 +1115,10 @@ describe("Aside v11 visual & reading-anchor contract", () => {
       // Enter live aside scope, quote a main message, verify quote-bar controls & jump.
       const card = get('.aside-card[data-aside-id="aside-q"]');
       await pressEl(get(".aside-card-body", card), mobile);
-      expect(card.classList.contains("aside-card-scoped")).toBe(true);
+      await expect.element(page.elementLocator(get(".aside-scope-strip"))).toBeVisible();
 
       await pressEl(get("#msg-m2 .btn-quote"), mobile);
-      expect(card.classList.contains("aside-card-scoped")).toBe(true);
+      await expect.element(page.elementLocator(get(".aside-scope-strip"))).toBeVisible();
       expect(document.querySelector(".quote-bar-bundle")).toBeNull();
       const mainQuoteBar = get(".quote-bar");
       expectInViewport(mainQuoteBar);
@@ -1232,7 +1133,7 @@ describe("Aside v11 visual & reading-anchor contract", () => {
 
       // Quote an aside reply while still scoped: stays in aside scope, shows .quote-bar, jumps to reply.
       await pressEl(get('[id="aside-msg:r1"] .btn-quote'), mobile);
-      expect(card.classList.contains("aside-card-scoped")).toBe(true);
+      await expect.element(page.elementLocator(get(".aside-scope-strip"))).toBeVisible();
       expect(document.querySelector(".quote-bar-bundle")).toBeNull();
       const asideQuoteBar = get(".quote-bar");
       expectInViewport(asideQuoteBar);

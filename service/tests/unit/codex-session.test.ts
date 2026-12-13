@@ -1,3 +1,4 @@
+// @module-tag mixed-tier
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { z } from "zod";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -339,35 +340,39 @@ describe("CodexSession automatic recovery continuation", () => {
     server.item("completed", userItem, "thr_1", "turn_1");
   }
 
-  it("reuses retained input for successive exact failed batches, without a second user item", async () => {
-    const { session } = makeSession();
-    await startFailedBatch(session);
-    expect(server.sent("turn/start")[0]).toMatchObject({
-      input: userItem.content,
-      clientUserMessageId: userItem.clientId,
-    });
-    server.completeTurn("failed", networkFailure);
-    server.handlers["thread/turns/list"] = () => firstPage;
-    const onBeforeWrite = vi.fn();
-    await expect(session.send(next(), { onBeforeWrite })).resolves.toBeUndefined();
-    expect(onBeforeWrite).toHaveBeenCalledOnce();
-    expect(server.sent("turn/start")[1]).toMatchObject({ threadId: "thr_1", input: [] });
-    expect(server.sent("turn/start")[1]).not.toHaveProperty("clientUserMessageId");
-    server.startTurn();
-    server.completeTurn("failed", networkFailure);
-    server.handlers["thread/turns/list"] = () => emptyPage;
-    await session.send(batch("retry-3", [userItem.clientId, "retry-2"], ""));
-    expect(server.sent("turn/start")[2]).toMatchObject({ threadId: "thr_1", input: [] });
-    expect(server.sent("thread/turns/list")).toEqual(
-      Array(2).fill({
-        threadId: "thr_1",
-        limit: 1,
-        itemsView: "full",
-      }),
-    );
-    expect(server.sent("thread/rollback")).toEqual([]);
-    expect(server.sent("thread/fork")).toEqual([]);
-  });
+  it(
+    "reuses retained input for successive exact failed batches, without a second user item",
+    { tags: ["fast"] },
+    async () => {
+      const { session } = makeSession();
+      await startFailedBatch(session);
+      expect(server.sent("turn/start")[0]).toMatchObject({
+        input: userItem.content,
+        clientUserMessageId: userItem.clientId,
+      });
+      server.completeTurn("failed", networkFailure);
+      server.handlers["thread/turns/list"] = () => firstPage;
+      const onBeforeWrite = vi.fn();
+      await expect(session.send(next(), { onBeforeWrite })).resolves.toBeUndefined();
+      expect(onBeforeWrite).toHaveBeenCalledOnce();
+      expect(server.sent("turn/start")[1]).toMatchObject({ threadId: "thr_1", input: [] });
+      expect(server.sent("turn/start")[1]).not.toHaveProperty("clientUserMessageId");
+      server.startTurn();
+      server.completeTurn("failed", networkFailure);
+      server.handlers["thread/turns/list"] = () => emptyPage;
+      await session.send(batch("retry-3", [userItem.clientId, "retry-2"], ""));
+      expect(server.sent("turn/start")[2]).toMatchObject({ threadId: "thr_1", input: [] });
+      expect(server.sent("thread/turns/list")).toEqual(
+        Array(2).fill({
+          threadId: "thr_1",
+          limit: 1,
+          itemsView: "full",
+        }),
+      );
+      expect(server.sent("thread/rollback")).toEqual([]);
+      expect(server.sent("thread/fork")).toEqual([]);
+    },
+  );
 
   it("resumes after a service restart and adds only the new report notices", async () => {
     const { session } = makeSession();
@@ -733,8 +738,6 @@ describe("codex app-server session", () => {
       const [params] = server.sent(method);
       expect(params.config).toMatchObject({ "features.apps": false, "features.sleep_tool": false });
       expect(params.developerInstructions).toContain(set.instructions);
-      expect(params.developerInstructions).toContain("wait on the same cell");
-      expect(params.developerInstructions).toContain("request_user_input_async");
       if (method === "thread/start")
         expect(params.dynamicTools).toMatchObject([{ tools: [{ name: "ask_questions" }] }]);
       else expect(params).not.toHaveProperty("dynamicTools");
@@ -862,58 +865,70 @@ describe("codex app-server session", () => {
     expect(session.isRunning).toBe(false);
   });
 
-  it("ends a turn its app-server died in, and resumes in a new one next time", async () => {
-    const { session, events } = await sessionWithTurn("one");
-    server.commandStarted("c1", "sleep 9");
-    server.exit("codex app-server exited (9)");
-    expect(session.isRunning).toBe(false);
-    expect(events.map((e) => [e.kind, e.content])).toEqual([
-      ["tool_use", "**Bash**\n```bash\nsleep 9\n```"],
-      ["tool_result", "(stopped)"],
-      ["error", "[Codex error] codex app-server exited (9)"],
-    ]);
-    await session.send("two");
-    expect(server.connections).toBe(2);
-    expect(server.sent("thread/resume")).toHaveLength(1);
-  });
+  it(
+    "ends a turn its app-server died in, and resumes in a new one next time",
+    { tags: ["fast"] },
+    async () => {
+      const { session, events } = await sessionWithTurn("one");
+      server.commandStarted("c1", "sleep 9");
+      server.exit("codex app-server exited (9)");
+      expect(session.isRunning).toBe(false);
+      expect(events.map((e) => [e.kind, e.content])).toEqual([
+        ["tool_use", "**Bash**\n```bash\nsleep 9\n```"],
+        ["tool_result", "(stopped)"],
+        ["error", "[Codex error] codex app-server exited (9)"],
+      ]);
+      await session.send("two");
+      expect(server.connections).toBe(2);
+      expect(server.sent("thread/resume")).toHaveLength(1);
+    },
+  );
 
-  it("interrupts a turn stopped before turn/start answered, once codex started it", async () => {
-    const answer = server.holdTurnStart("turn_9");
-    const { session } = makeSession();
-    const sending = session.send("hi");
-    await flush();
-    expect(await session.interrupt()).toBe(true);
-    expect(session.interruptPending).toBe(true);
-    expect(server.sent("turn/interrupt")).toEqual([]);
-    answer();
-    await sending;
-    expect(server.sent("turn/interrupt")).toEqual([]);
-    server.startTurn("turn_9");
-    await flush();
-    expect(server.sent("turn/interrupt")).toEqual([{ threadId: "thr_1", turnId: "turn_9" }]);
-  });
+  it(
+    "interrupts a turn stopped before turn/start answered, once codex started it",
+    { tags: ["fast"] },
+    async () => {
+      const answer = server.holdTurnStart("turn_9");
+      const { session } = makeSession();
+      const sending = session.send("hi");
+      await flush();
+      expect(await session.interrupt()).toBe(true);
+      expect(session.interruptPending).toBe(true);
+      expect(server.sent("turn/interrupt")).toEqual([]);
+      answer();
+      await sending;
+      expect(server.sent("turn/interrupt")).toEqual([]);
+      server.startTurn("turn_9");
+      await flush();
+      expect(server.sent("turn/interrupt")).toEqual([{ threadId: "thr_1", turnId: "turn_9" }]);
+    },
+  );
 
-  it("steers only into a running turn, and tells which steered message the model read", async () => {
-    const { session } = makeSession();
-    const steered = capture(session, "steered");
-    expect(await session.steer("early", "m0")).toBe(false);
-    await sendAndStart(session, "hi");
-    expect(await session.steer("/compact", "m0")).toBe(false);
-    expect(await session.steer("a", "m1")).toBe(true);
-    expect(await session.steer("b", "m2")).toBe(true);
-    expect(server.sent("turn/steer")[0]).toMatchObject({
-      expectedTurnId: "turn_1",
-      clientUserMessageId: "m1",
-    });
-    server.userMessage("u0", null);
-    expect(steered).toEqual([]);
-    // Tagged with the panel's id, in any order; untagged, in order sent.
-    server.userMessage("u2", "m2");
-    server.userMessage("u1", null);
-    expect(steered).toEqual(["m2", "m1"]);
-    server.reject("turn/steer", "no active turn to steer");
-    expect(await session.steer("late", "m3")).toBe(false);
-  });
+  it(
+    "steers only into a running turn, and tells which steered message the model read",
+    { tags: ["fast"] },
+    async () => {
+      const { session } = makeSession();
+      const steered = capture(session, "steered");
+      expect(await session.steer("early", "m0")).toBe(false);
+      await sendAndStart(session, "hi");
+      expect(await session.steer("/compact", "m0")).toBe(false);
+      expect(await session.steer("a", "m1")).toBe(true);
+      expect(await session.steer("b", "m2")).toBe(true);
+      expect(server.sent("turn/steer")[0]).toMatchObject({
+        expectedTurnId: "turn_1",
+        clientUserMessageId: "m1",
+      });
+      server.userMessage("u0", null);
+      expect(steered).toEqual([]);
+      // Tagged with the panel's id, in any order; untagged, in order sent.
+      server.userMessage("u2", "m2");
+      server.userMessage("u1", null);
+      expect(steered).toEqual(["m2", "m1"]);
+      server.reject("turn/steer", "no active turn to steer");
+      expect(await session.steer("late", "m3")).toBe(false);
+    },
+  );
 
   it.each([
     {

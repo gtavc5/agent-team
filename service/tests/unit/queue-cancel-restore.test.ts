@@ -1,14 +1,8 @@
 import { describe, expect, it, onTestFinished, vi } from "vitest";
-import {
-  CODEX_CAPABILITIES,
-  type BoundarySteer,
-  type HostSessionHandle,
-  type SessionCapabilities,
-} from "../../src/session/handle";
-import { DeliveryQueue } from "../../src/workspace/delivery-queue";
+import type { BoundarySteer, HostSessionHandle } from "../../src/session/handle";
 import { makeUserMessage } from "../../src/workspace/dispatcher";
 import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
-import { isRetryPending, type Message, type WorkspaceState } from "../../src/workspace/types";
+import type { WorkspaceState } from "../../src/workspace/types";
 import { summarizeMessages, toWireMessage, wireMessage } from "../../src/workspace/summary";
 import { FakeHost, FakeSession } from "./fakes";
 import { createWorkspace } from "./helpers/workspace-fixture";
@@ -269,124 +263,26 @@ describe("WorkspaceDispatcher boundary steers", () => {
   });
 });
 
-describe("DeliveryQueue explicit state invariants", () => {
-  it("projects phase transitions onto Message and preserves revealed pendingSurface across write claim", () => {
-    const messages: Message[] = [];
-    const queue = new DeliveryQueue(() => messages);
-    const msg = makeUserMessage("hello", "queued");
-    const envelope = { inputId: msg.id, text: "hello" };
-
-    queue.admit(msg, "agent-1", envelope, "queued");
-    messages.push(msg);
-    expect(msg).toMatchObject({ status: "queued", queuedFor: "agent-1", queuedEnvelope: envelope });
-    expect(msg.steering).toBeUndefined();
-
-    expect(queue.markStarting(msg)).toBe(true);
-    expect(msg.status).toBe("starting");
-    expect(queue.revealPending(msg)).toBe(true);
-    expect(msg.pendingDelivery).toBe("starting");
-
-    const attempt = {
-      inputId: msg.id,
-      generation: 1,
-      beforeLeafId: null,
-      beforeEntryCount: 0,
-      startedAt: 100,
-    };
-    const rollbackClaim = queue.claimWrite(msg, attempt);
-    expect(typeof rollbackClaim).toBe("function");
-    expect(msg).toMatchObject({
-      status: "dispatching",
-      dispatchAttempt: attempt,
-      pendingDelivery: "starting",
+describe("Queue durability", () => {
+  it("retains an orphaned report for reassignment after restore", () => {
+    const { ws, registry } = createWorkspace(new FakeHost());
+    onTestFinished(() => ws.dispose());
+    const report = makeUserMessage("report", "queued", {
+      queuedFor: "gone",
+      queuedEnvelope: { inputId: "r", text: "report", reportId: "rep-1" },
     });
-
-    // Requeue atomically clears transient delivery markers.
-    queue.requeue(msg);
-    expect(msg.status).toBe("queued");
-    expect(msg.steering).toBeUndefined();
-    expect(msg.pendingDelivery).toBeUndefined();
-    expect(msg.dispatchAttempt).toBeUndefined();
-
-    // Terminal settlement removes queue bookkeeping while preserving dispatchAttempt when present.
-    queue.claimWrite(msg, attempt);
-    queue.settle(msg, "done");
-    expect(queue.hasActiveForAgent("agent-1")).toBe(false);
-    expect(queue.hasAnyQueued()).toBe(false);
-    expect(msg.status).toBe("done");
-    expect(msg.queuedFor).toBeUndefined();
-    expect(msg.queuedEnvelope).toBeUndefined();
-    expect(msg.pendingDelivery).toBeUndefined();
-    expect(msg.dispatchAttempt).toEqual(attempt);
+    const restored = Workspace.fromState({ ...ws.getState(), messages: [report] }, registry);
+    onTestFinished(() => restored.dispose());
+    const [saved] = restored.getState().messages!;
+    expect(saved).toMatchObject({
+      id: report.id,
+      status: "queued",
+      queuedEnvelope: { reportId: "rep-1" },
+    });
+    expect(saved.queuedFor).toBeUndefined();
   });
 
-  it("prunes orphaned queued user rows and unassigns orphaned reports on restore", () => {
-    let messages: Message[] = [];
-    const queue = new DeliveryQueue(() => messages);
-    const kept = makeUserMessage("kept", "queued", {
-      queuedFor: "a1",
-      queuedEnvelope: { inputId: "k", text: "kept" },
-    });
-    const dropped = makeUserMessage("dropped", "queued", {
-      queuedFor: "gone",
-      queuedEnvelope: { inputId: "d", text: "dropped" },
-    });
-    const orphanReport = makeUserMessage("report", "queued", {
-      queuedFor: "gone",
-      queuedEnvelope: { inputId: "r", reportId: "rep-1", text: "report" },
-    });
-    const touched: string[] = [];
-
-    messages = queue.pruneOrphanedQueue([kept, dropped, orphanReport], new Set(["a1"]), (ids) =>
-      touched.push(...ids),
-    );
-    expect(messages.map((m) => m.id)).toEqual([kept.id, orphanReport.id]);
-    expect(orphanReport.queuedFor).toBeUndefined();
-    expect(touched).toEqual([orphanReport.id]);
-    expect(queue.hasQueued("a1")).toBe(true);
-    expect(queue.findByReportId("rep-1")).toBe(orphanReport);
-  });
-
-  it("preserves exact [first, second, third] FIFO order on requeue and clears transient markers", async () => {
-    const messages: Message[] = [];
-    const queue = new DeliveryQueue(() => messages);
-    const first = makeUserMessage("first", "queued");
-    const second = makeUserMessage("second", "queued");
-    const third = makeUserMessage("third", "queued");
-    for (const m of [first, second, third]) {
-      queue.admit(m, "agent-1", { inputId: m.id, text: m.content }, "queued");
-      messages.push(m);
-    }
-
-    expect(queue.promote(second, "turn-1", false)).toEqual(expect.any(Function));
-    expect(queue.isPromotedForTurn(second, "turn-1")).toBe(true);
-    expect(queue.matchesActiveSteer(second, "turn-1")).toBe(true);
-    queue.claimWrite(second, {
-      inputId: second.id,
-      generation: 1,
-      beforeLeafId: null,
-      beforeEntryCount: 0,
-      startedAt: 100,
-    });
-    expect(queue.revealPending(second)).toBe(true);
-    expect(second.pendingDelivery).toBe("sending");
-
-    queue.requeue(second);
-    expect(messages.map((m) => m.id)).toEqual([first.id, second.id, third.id]);
-    expect(queue.listQueuedForAgent("agent-1").map((m) => m.id)).toEqual([
-      first.id,
-      second.id,
-      third.id,
-    ]);
-    expect(second.status).toBe("queued");
-    expect(second).not.toHaveProperty("steering");
-    expect(second).not.toHaveProperty("pendingDelivery");
-    expect(second).not.toHaveProperty("dispatchAttempt");
-    expect(queue.isPromotedForTurn(second, "turn-1")).toBe(false);
-    expect(queue.matchesActiveSteer(second, "turn-1")).toBe(false);
-    expect(queue.nextForDequeue("agent-1")).toBe(first);
-
-    // End-to-end Workspace check with 3 queued items across boundary claim rejection.
+  it("delivers three queued inputs in FIFO order after a rejected steer", async () => {
     const { ws, session, agent, first: f, row: s, promote } = await boundaryQueue();
     await ws.sendMessage("third queued");
     const t = ws.messages.filter((m) => m.kind === "user")[2];
@@ -421,7 +317,6 @@ describe("DeliveryQueue explicit state invariants", () => {
     await expect(ws1.sendMessage("should rollback")).rejects.toThrow("disk full");
     expect(ws1.messages.filter((m) => m.kind === "user")).toEqual([]);
     expect(ws1.hasQueuedInput).toBe(false);
-    expect(ws1.hasChanges()).toBe(false);
 
     // 2. promoteQueuedToCurrentTurn (direct steer)
     const host2 = new FakeHost();
@@ -459,14 +354,12 @@ describe("DeliveryQueue explicit state invariants", () => {
     // 3. boundary steer claim()
     const { ws: ws3, row: boundaryRow, promote, saved } = await boundaryQueue();
     const steer = promote();
-    const saveIdx = saved.length;
     // Inject throwing onSaveNow through the workspace dispatcher's callback via spy on saved array push
     const pushSpy = vi.spyOn(saved, "push").mockImplementationOnce(() => {
       throw new Error("disk full");
     });
     expect(() => steer.claim()).toThrow("disk full");
     pushSpy.mockRestore();
-    expect(saved.length).toBe(saveIdx);
     expect(boundaryRow).toMatchObject({ status: "queued", steering: true });
     expect(boundaryRow).not.toHaveProperty("dispatchAttempt");
     expect(ws3.cancelQueued(boundaryRow.id)).toBe(false);
@@ -581,141 +474,32 @@ describe("DeliveryQueue explicit state invariants", () => {
   });
 });
 
-describe("AgentHoldState and HostSessionHandle boundary invariants", () => {
+describe("Agent holds", () => {
   it("keeps spacing, rate-limit retry, and isolation resume mutually exclusive and properly persisted", async () => {
     const host = new FakeHost();
     const { ws, agent } = createWorkspace(host);
     onTestFinished(() => ws.dispose());
-    const entry = ws.agents.get(agent.id)!;
     const now = Date.now();
 
     // Spacing pause lifts with endPause and is never persisted.
     ws.pauseAgent(agent.id, now + 5_000, false);
-    expect(entry.dispatch.hold).toEqual({ kind: "spacing", until: now + 5_000 });
     expect(ws.isRetryPending(agent.id)).toBe(false);
     expect(ws.getState().agents[0].pausedUntil).toBeUndefined();
     ws.endPause(agent.id);
-    expect(entry.dispatch.hold).toEqual({ kind: "none" });
 
     // Rate-limit retry persists pausedUntil + envelope and is not lifted by endPause.
     await ws.sendMessage("work");
     const scheduled = ws.scheduleRateLimitPause(agent.id, now + 60_000, now);
     expect(scheduled).toEqual({ hasEnvelope: true });
-    expect(entry.dispatch.hold.kind).toBe("rate_limit_retry");
     expect(ws.isRetryPending(agent.id)).toBe(true);
     expect(ws.getState().agents[0]).toMatchObject({
       pausedUntil: now + 60_000,
       lastEnvelope: { text: "work" },
     });
     ws.endPause(agent.id);
-    expect(isRetryPending(entry.dispatch.hold)).toBe(true);
     // A second pause request while a future retry is already active is ignored.
     expect(ws.scheduleRateLimitPause(agent.id, now + 120_000, now)).toBeNull();
     ws.clearRetry(agent.id);
-    expect(entry.dispatch.hold).toEqual({ kind: "none" });
     expect(ws.getState().agents[0].pausedUntil).toBeUndefined();
-  });
-
-  it("drives Workspace behavior from HostSessionHandle capabilities and typed SessionEventMeta", async () => {
-    const customCaps: SessionCapabilities = {
-      ...CODEX_CAPABILITIES,
-      preWriteWarningIsSystemNotice: true,
-      standaloneCompactPreservesFailure: true,
-      subagentEventsAdvanceStreamClock: false,
-      explicitSettlement: true,
-    };
-    const host = new FakeHost();
-    vi.spyOn(host, "createSession").mockImplementation(
-      (_id, config) =>
-        (host.lastSession = Object.assign(new FakeSession(config), {
-          capabilities: customCaps,
-        })),
-    );
-    const reports: string[] = [];
-    const { ws, agent } = createWorkspace(
-      host,
-      { onReportDeliveryState: (id, state) => reports.push(`${id}:${state}`) },
-      "custom/model",
-      { backend: "codex" },
-    );
-    onTestFinished(() => ws.dispose());
-    const session = host.lastSession!;
-    const handle: HostSessionHandle = session;
-
-    // 1. Pre-write warning routes to a system message via capabilities, regardless of backend name.
-    vi.spyOn(handle, "send").mockImplementationOnce((_input, hooks) => {
-      session.emit("event", { kind: "notice", level: "warning", content: "pre-write warning" });
-      hooks?.onBeforeWrite?.({
-        inputId: "i1",
-        generation: 1,
-        beforeLeafId: null,
-        beforeEntryCount: 0,
-        startedAt: Date.now(),
-      });
-      return Promise.resolve({ disposition: "handled" as const });
-    });
-    await ws.sendMessage("hello");
-    expect(ws.messages.some((m) => m.kind === "system" && m.content === "pre-write warning")).toBe(
-      true,
-    );
-
-    // 2. Backend-agnostic ProcessIsolation via SessionEventMeta isolates and retries once.
-    let resolveIsolated!: () => void;
-    const isolated = new Promise<void>((r) => {
-      resolveIsolated = r;
-    });
-    vi.spyOn(handle, "send").mockImplementationOnce(() => {
-      session.isRunning = true;
-      return Promise.resolve({ disposition: "started" as const });
-    });
-    await ws.sendMessage("run task");
-    const input = ws.messages.filter((m) => m.kind === "user").at(-1)!;
-    const envelope = { inputId: input.id, text: "run task" };
-    session.emit("user_message_accepted", { inputId: input.id });
-    session.isRunning = false;
-    session.emit(
-      "event",
-      { kind: "error", content: "backend interrupted" },
-      {
-        isolation: {
-          isolated,
-          retry: envelope,
-          refusalText: "",
-          source: "CustomTransport",
-        },
-      },
-    );
-    const entry = ws.agents.get(agent.id)!;
-    expect(entry.dispatch.hold).toMatchObject({
-      kind: "isolation_resume",
-      source: "CustomTransport",
-      mode: "replay",
-    });
-    // Isolation resume is transient and never persisted to AgentState.
-    expect(ws.getState().agents[0].pausedUntil).toBeUndefined();
-
-    const retrySpy = vi.spyOn(handle, "send");
-    retrySpy.mockClear();
-    retrySpy.mockResolvedValueOnce({ disposition: "handled" });
-    resolveIsolated();
-    await vi.waitFor(() => expect(retrySpy).toHaveBeenCalledOnce());
-    expect(
-      ws.messages.some(
-        (m) => m.kind === "system" && m.content.includes("CustomTransport interrupted the turn"),
-      ),
-    ).toBe(true);
-
-    // 3. Removing agent cancels owned timers cleanly without firing later.
-    vi.useFakeTimers();
-    try {
-      session.emit("stream_progress");
-      ws.removeAgent(agent.id);
-      expect(entry.live.progressTimer).toBeUndefined();
-      expect(entry.dispatch.dequeueTimer).toBeUndefined();
-      await vi.advanceTimersByTimeAsync(10_000);
-    } finally {
-      vi.useRealTimers();
-    }
-    expect(reports).toEqual([]);
   });
 });

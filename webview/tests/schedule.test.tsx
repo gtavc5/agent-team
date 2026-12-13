@@ -181,6 +181,19 @@ it("opens the required-input form locally and confirms the server's acknowledged
   expect(screen.getByText(`Message scheduled for ${display}.`)).toBeTruthy();
 });
 
+it("keeps an unconfirmed schedule visible after its acknowledgement arrives late", async () => {
+  const { sock } = boot();
+  const form = openForm();
+  fill(form.text, "Keep my text");
+  fireEvent.click(form.button());
+  const [{ requestId, runAt }] = sock.frames("schedule_create");
+  await flushEffects(() => advanceTime(9_999));
+  expect(form.button("Scheduling…").disabled).toBe(true);
+  await flushEffects(() => advanceTime(1));
+  await reply(sock, { type: "schedule_created", requestId, runAt });
+  expect(screen.getByRole("alert").textContent).toContain("Could not confirm scheduling");
+});
+
 it("does not replay an unconfirmed creation across reconnect", async () => {
   const { sock } = boot();
   const form = openForm();

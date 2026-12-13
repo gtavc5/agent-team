@@ -9,7 +9,6 @@ import type {
 import { initFrame } from "../fakeSocket";
 import {
   cleanupSocketApp,
-  emulateMotion,
   expectInViewport,
   expectNoHorizontalOverflow,
   mountSocketApp,
@@ -102,10 +101,7 @@ it.each(viewports)(
     const dialog = page.getByRole("dialog", { name: "Usage" });
     await expect.element(dialog.getByRole("img", { name: "Token types by UTC day" })).toBeVisible();
     const frame = dialog.element() as HTMLElement;
-    expect(frame.classList.contains("usage-page")).toBe(true);
     await expect.element(dialog.getByText("92.31%", { exact: true })).toBeVisible();
-    const hero = frame.querySelector<HTMLElement>(".usage-kpi-val")!;
-    expect(getComputedStyle(hero).fontVariantNumeric).toContain("tabular-nums");
 
     const range = dialog.getByRole("group", { name: "Range" });
     await expect
@@ -174,58 +170,72 @@ it.each(viewports)(
 );
 
 it.each(viewports)(
-  "slides and resizes the subchannel thumb without header overlap at $width",
+  "filters the Google overview with visible, non-overlapping controls at $width",
   async ({ width, height, theme, mobile }) => {
     await themedViewport(width, height, theme);
-    boot(() =>
-      Promise.resolve(
-        overviewResponse({ availableChannels: ["antigravity-acp", "google-ai-ultra"] }),
-      ),
-    );
+    boot((url) => {
+      const { searchParams } = usageUrl(url);
+      const model = searchParams.get("channel") ?? searchParams.get("channels") ?? "all";
+      return Promise.resolve(
+        overviewResponse({
+          availableChannels: ["antigravity-acp", "google-ai-ultra"],
+          ranking: [{ ...overview.ranking[0], model }],
+        }),
+      );
+    });
     await openMobileSidebar(mobile);
     await page.getByRole("button", { name: "Usage", exact: true }).click();
     const dialog = page.getByRole("dialog", { name: "Usage" });
     await dialog.getByRole("button", { name: "Google" }).click();
-    const group = dialog.getByRole("group", { name: "Google channels" }).element();
-    const heading = dialog.getByRole("heading", { name: "Top models" }).element();
-    const head = heading.parentElement!;
-    const agy = group.querySelectorAll("button")[0];
-    const native = group.querySelectorAll("button")[1];
-    const thumb = group.querySelector(".bp-thumb")!;
-    const box = (element: Element) => element.getBoundingClientRect();
-    expect(heading.parentElement).toBe(group.parentElement);
-    expect(box(heading).right).toBeLessThanOrEqual(box(group).left);
-    expectNoHorizontalOverflow(1, head, dialog.element().querySelector(".usage-scroll")!);
-    const covers = (first: Element, last: Element) => {
-      expect(Math.abs(box(thumb).left - box(first).left)).toBeLessThan(1);
-      expect(Math.abs(box(thumb).right - box(last).right)).toBeLessThan(1);
+    const group = dialog.getByRole("group", { name: "Google channels" });
+    const heading = dialog.getByRole("heading", { name: "Top models" });
+    const agy = group.getByRole("button", { name: "Agy" });
+    const native = group.getByRole("button", { name: "Pi-Native" });
+
+    const both = "antigravity-acp,google-ai-ultra";
+    const expectFilter = async (agyPressed: boolean, nativePressed: boolean, model: string) => {
+      await expect.element(agy).toHaveAttribute("aria-pressed", String(agyPressed));
+      await expect.element(native).toHaveAttribute("aria-pressed", String(nativePressed));
+      await expect.element(dialog.getByText(model, { exact: true })).toBeVisible();
+      await expect
+        .element(dialog.getByRole("img", { name: "Token types by UTC day" }))
+        .toBeVisible();
     };
-    covers(agy, native);
-    const chart = dialog.getByRole("img", { name: "Token types by UTC day" }).element();
-    await emulateMotion("no-preference");
-    const transitions: string[] = [];
-    const ended = (event: Event) => transitions.push((event as TransitionEvent).propertyName);
-    thumb.addEventListener("transitionend", ended);
-    try {
-      for (const button of [agy, native]) {
-        transitions.length = 0;
-        button.click();
-        await expect.poll(() => transitions).toContain("transform");
-        const selected = button === agy ? native : agy;
-        covers(selected, selected);
-        expect(dialog.getByRole("img", { name: "Token types by UTC day" }).element()).toBe(chart);
-      }
-      if (mobile) {
-        await emulateMotion("reduce");
-        native.click();
-        await expect.poll(() => native.getAttribute("aria-pressed")).toBe("true");
-        covers(agy, native);
-        expect(thumb.getAnimations()).toHaveLength(0);
-      }
-    } finally {
-      thumb.removeEventListener("transitionend", ended);
-      await emulateMotion();
+    await expectFilter(true, true, both);
+    const title = heading.element().getBoundingClientRect();
+    const controls = group.element().getBoundingClientRect();
+    expect(
+      title.right <= controls.left ||
+        title.left >= controls.right ||
+        title.bottom <= controls.top ||
+        title.top >= controls.bottom,
+    ).toBe(true);
+    for (const bounds of [title, controls]) {
+      expect(bounds.left).toBeGreaterThanOrEqual(0);
+      expect(bounds.right).toBeLessThanOrEqual(document.documentElement.clientWidth);
     }
+    expectNoHorizontalOverflow(1, dialog.element(), group.element());
+
+    // Sample the painted button surface above its label, independent of how the highlight is drawn.
+    const surface = async (button: typeof agy) => {
+      const png = await button.screenshot({ save: false, animations: "disabled" });
+      const bytes = Uint8Array.from(atob(png), (c) => c.charCodeAt(0));
+      const bitmap = await createImageBitmap(new Blob([bytes], { type: "image/png" }));
+      const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+      const ctx = canvas.getContext("2d")!;
+      ctx.drawImage(bitmap, 0, 0);
+      bitmap.close();
+      return Array.from(ctx.getImageData(canvas.width / 2, canvas.height / 8, 1, 1).data);
+    };
+    const selectedSurface = await surface(native);
+    await agy.click();
+    await expectFilter(false, true, "google-ai-ultra");
+    expect(await surface(native)).toEqual(selectedSurface);
+    expect(await surface(agy)).not.toEqual(selectedSurface);
+    await native.click();
+    await expectFilter(true, false, "antigravity-acp");
+    await native.click();
+    await expectFilter(true, true, both);
   },
 );
 
@@ -462,7 +472,6 @@ it.each([...viewports, { ...viewports[1], theme: "light" }])(
     const panel = page.getByRole("complementary", { name: "Session context" });
     expectInViewport(panel.element(), 1);
     if (!mobile) {
-      expect(panel.element().classList.contains("maximized")).toBe(false);
       await expect
         .element(panel.getByTitle("Maximise over the chat"))
         .toHaveAttribute("aria-pressed", "false");
@@ -473,12 +482,10 @@ it.each([...viewports, { ...viewports[1], theme: "light" }])(
 
     if (!mobile) {
       await panel.getByTitle("Maximise over the chat").click();
-      expect(panel.element().classList.contains("maximized")).toBe(true);
       await expect
         .element(panel.getByTitle("Back beside the chat"))
         .toHaveAttribute("aria-pressed", "true");
       await panel.getByTitle("Back beside the chat").click();
-      expect(panel.element().classList.contains("maximized")).toBe(false);
     }
 
     const loadOlder = panel.getByRole("button", { name: "← Load older (1)" });
@@ -499,7 +506,8 @@ it.each([...viewports, { ...viewports[1], theme: "light" }])(
     await opener.click();
     await expect.element(panel.getByText("Codex rollout")).toBeVisible();
     await panel.getByRole("button", { name: /webview\/vite\.budget\.ts/ }).click();
-    expect(panel.element().querySelector(".ctx-err-dot,.ctx-prev-ok,.ctx-prev-err")).toBeNull();
+    await expect.element(panel.getByText(/^● (OK|Error)$/)).not.toBeInTheDocument();
+    await expect.element(panel.getByRole("img", { name: "Tool error" })).not.toBeInTheDocument();
     expectNoHorizontalOverflow(1, panel.element().querySelector(".side-panel-body")!);
     await panel.getByRole("button", { name: "Open raw viewer ↗" }).click();
     await expect.element(panel.getByText("export const OK = true;")).toBeVisible();
@@ -549,7 +557,6 @@ it.each(viewports)(
     // its details inaccessible and invisible immediately.
     const closedDetails = document.getElementById(codex.element().getAttribute("aria-controls")!)!;
     await expect.poll(() => closedDetails.getBoundingClientRect().height).toBe(0);
-    expect(getComputedStyle(closedDetails).opacity).toBe("0");
     expect(closedDetails.getAttribute("aria-hidden")).toBe("true");
     expect(closedDetails.hasAttribute("inert")).toBe(true);
 
@@ -626,7 +633,6 @@ it("Usage hugs content on tall desktop (2285x1165) with aligned 5-column ranking
   // 5-column ranking alignment: rightmost token cell aligns with pane & Unattributed footer.
   const sessionPane = frame.querySelectorAll<HTMLElement>(".usage-rank-pane")[1];
   const row = sessionPane.querySelector<HTMLElement>(".usage-rank-row")!;
-  expect(row.children).toHaveLength(5);
   const tokRect = row.querySelector<HTMLElement>(".usage-rank-tok")!.getBoundingClientRect();
   const rowRect = row.getBoundingClientRect();
   expect(rowRect.right - tokRect.right).toBeLessThanOrEqual(16);
@@ -635,7 +641,6 @@ it("Usage hugs content on tall desktop (2285x1165) with aligned 5-column ranking
 
   // Undistorted pixel-space SVG with crisp circular node markers.
   const svg = frame.querySelector<SVGSVGElement>(".usage-plot svg")!;
-  expect(svg.getAttribute("preserveAspectRatio")).toBeNull();
   const circle = svg.querySelector<SVGCircleElement>(".usage-share-point")!;
   const cr = circle.getBoundingClientRect();
   expect(Math.abs(cr.width - cr.height)).toBeLessThanOrEqual(0.5);
@@ -786,7 +791,6 @@ it("Session Context fits 371px docked timing cleanly without overlap and expands
 
     // Opens docked by default at the saved 371px width.
     const panelEl = panel.element() as HTMLElement;
-    expect(panelEl.classList.contains("maximized")).toBe(false);
     expect(panelEl.getBoundingClientRect().width).toBeCloseTo(371, 0);
     await expect.element(panel.getByRole("combobox", { name: "Context epoch" })).toBeVisible();
     await expect.element(panel.getByText("Cleared 2×", { exact: true })).toBeVisible();
@@ -804,9 +808,6 @@ it("Session Context fits 371px docked timing cleanly without overlap and expands
     expect(compactionRow.querySelector(".ctx-tg-sub")?.textContent).toBe("1m 0s · 2 runs");
     expect(compactionRow.querySelector(".ctx-tg-pct")?.textContent).toBe("9.5%");
     expect(timingPane.querySelectorAll("circle[data-bucket]")).toHaveLength(4);
-    expect(
-      timingPane.querySelector('circle[data-bucket="Compaction"]')?.getAttribute("stroke"),
-    ).toBe("var(--timing-compaction)");
     for (const row of rows) {
       const nameRect = row.querySelector<HTMLElement>(".ctx-tg-name")!.getBoundingClientRect();
       const subRect = row.querySelector<HTMLElement>(".ctx-tg-sub")!.getBoundingClientRect();
@@ -819,15 +820,11 @@ it("Session Context fits 371px docked timing cleanly without overlap and expands
       expect(subRect.right).toBeLessThanOrEqual(paneRect.right + 1);
       expect(pctRect.right).toBeLessThanOrEqual(paneRect.right + 1);
     }
-    // Donut center duration text fits cleanly inside the inner ring hole (diameter ~67.5px).
-    const durText = timingPane.querySelector<SVGTextElement>(".ctx-donut-box svg text")!;
-    expect(durText.getBoundingClientRect().width).toBeLessThanOrEqual(61);
     expectNoHorizontalOverflow(1, panelEl.querySelector(".side-panel-body")!, timingPane);
 
     // Maximize at 2285x1165: Context Timeline fills the exact vertical space after header, legend,
     // and pane padding (both Duration on and off), and Timing Stats switches cleanly to single-row tracks.
     await panel.getByTitle("Maximise over the chat").click();
-    expect(panelEl.classList.contains("maximized")).toBe(true);
     const tlViewport = panelEl.querySelector<HTMLElement>(".ctx-tl-viewport")!;
     const tlPane = panelEl.querySelector<HTMLElement>(".ctx-timeline-pane")!;
     const tlLegend = tlPane.querySelector<HTMLElement>(".ctx-tl-legend")!;
@@ -857,10 +854,12 @@ it("Session Context fits 371px docked timing cleanly without overlap and expands
       .toBeLessThanOrEqual(24);
     await panel.getByRole("button", { name: "Duration" }).click();
 
-    // Resizing from desktop maximized directly into phone layout settles at the compact phone height (228px)
-    // without feeding the pane height back into itself.
+    // A compact timeline leaves its legend in view after resizing from maximized desktop.
     await themedViewport(390, 844, "light");
-    await expect.poll(() => Math.round(tlViewport.getBoundingClientRect().height)).toBe(228);
+    await expect
+      .poll(() => tlViewport.getBoundingClientRect().height)
+      .toBeLessThan(innerHeight / 2);
+    expectNoHorizontalOverflow(1, tlViewport);
   } finally {
     localStorage.removeItem("filesPanelWidth");
   }

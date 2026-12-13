@@ -1,0 +1,144 @@
+import assert from "node:assert/strict";
+import { globSync, readFileSync, statSync } from "node:fs";
+import { dirname, relative, resolve, sep } from "node:path";
+import Markdown, { type ExtraProps } from "react-markdown";
+import remarkGfm from "remark-gfm";
+import { REPO_ROOT } from "./script-paths.mjs";
+import { importSpecifiers, resolveSource } from "./source-syntax.ts";
+
+type Element = NonNullable<ExtraProps["node"]>;
+
+// Use the panel's GFM parser so references, formatted headings, tables and
+// code examples have Markdown semantics. No DOM or browser render is needed.
+function scanMarkdown(source: string) {
+  const links: string[] = [];
+  const anchors = new Set<string>();
+  function visit(node: Element["children"][number]): string {
+    if (node.type === "text") return node.value;
+    if (node.type !== "element") return "";
+    const value = node.children.map(visit).join("");
+    const url = node.properties.href ?? node.properties.src;
+    if (typeof url === "string") links.push(url);
+    if (/^h[1-6]$/.test(node.tagName)) {
+      const base = value
+        .trim()
+        .toLowerCase()
+        .replace(/[^\p{L}\p{M}\p{N}_\s-]/gu, "")
+        .replace(/ /g, "-");
+      let slug = base;
+      for (let i = 1; anchors.has(slug); i++) slug = `${base}-${i}`;
+      anchors.add(slug);
+    }
+    return value;
+  }
+  Markdown({
+    children: source,
+    remarkPlugins: [remarkGfm],
+    rehypePlugins: [
+      () => (tree: Pick<Element, "children">) => {
+        tree.children.forEach(visit);
+      },
+    ],
+  });
+  return { links, anchors };
+}
+
+const skills = globSync(".agents/skills/*/SKILL.md", { cwd: REPO_ROOT }).map((p) =>
+  p.replaceAll("\\", "/"),
+);
+const guides = [
+  "README.md",
+  "AGENTS.md",
+  "docs/ARCHITECTURE.md",
+  "docs/UI_ZEN.md",
+  "docs/CHEATSHEET.md",
+  "docs/DEPLOY.md",
+  "docs/NOTIFICATIONS.md",
+  "service/src/usage/README.md",
+  ...skills,
+];
+const read = (file: string) => readFileSync(resolve(REPO_ROOT, file), "utf8");
+const cache = new Map<string, ReturnType<typeof scanMarkdown>>();
+function doc(file: string) {
+  const key = resolve(REPO_ROOT, file);
+  if (!cache.has(key)) cache.set(key, scanMarkdown(read(key)));
+  return cache.get(key)!;
+}
+
+function checkGuides() {
+  const manifest = JSON.parse(read("package.json")) as { scripts: Record<string, string> };
+  const dispatch = read("scripts/ops/yaat-service.ts");
+  const commands = new Set([...dispatch.matchAll(/^\s*case "([\w-]+)":/gm)].map((m) => m[1]));
+  for (const file of guides) {
+    const from = resolve(REPO_ROOT, file);
+    for (const url of doc(file).links) {
+      if (/^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(url)) continue;
+      const [location, anchor] = url.split("#");
+      const pathname = decodeURIComponent(location.split("?")[0]);
+      const target = pathname ? resolve(dirname(from), pathname) : from;
+      assert(statSync(target, { throwIfNoEntry: false })?.isFile(), `${file}: ${url}`);
+      if (anchor) assert(doc(target).anchors.has(decodeURIComponent(anchor)), `${file}: ${url}`);
+    }
+    const source = read(file);
+    for (const m of source.matchAll(/\bnpm run\s+(?:--silent\s+)?([\w.:-]+)/g))
+      assert(Object.hasOwn(manifest.scripts, m[1]), `${file}: ${m[0]}`);
+    for (const m of source.matchAll(/\byaat-service\.sh[ \t]+([\w-]+)/g))
+      assert(commands.has(m[1]), `${file}: ${m[0]}`);
+  }
+}
+
+function checkServiceLayers() {
+  const root = resolve(REPO_ROOT, "service/src");
+  const layers = [
+    ["quota", "storage"],
+    ["repo", "config", "acp-proxy", "acp-provider"],
+    ["session"],
+    ["workspace"],
+    ["project", "usage", "push"],
+    ["server"],
+    ["<entry>"],
+  ];
+  const sources = globSync("**/*.{ts,tsx,mts,cts,js,mjs,cjs}", { cwd: root });
+  const files = new Set(sources.map((file) => resolve(root, file)));
+  const done = new Set<string>();
+  const active = new Set<string>();
+  const owner = (file: string) =>
+    dirname(file) === root ? "<entry>" : relative(root, file).split(sep)[0];
+  const level = (file: string) => layers.findIndex((layer) => layer.includes(owner(file)));
+  function visit(file: string) {
+    if (done.has(file)) return;
+    if (active.has(file))
+      throw Error("Import cycle: " + [...active, file].map((f) => relative(root, f)).join(" -> "));
+    active.add(file);
+    const rank = level(file);
+    if (rank < 0) throw Error("Unknown subsystem: " + file);
+    for (const specifier of importSpecifiers(file, readFileSync(file, "utf8"))) {
+      const dep = resolveSource(file, specifier);
+      if (!dep || !files.has(dep)) continue;
+      if (owner(file) !== owner(dep) && level(dep) >= rank) throw Error(file + " imports " + dep);
+      visit(dep);
+    }
+    active.delete(file);
+    done.add(file);
+  }
+  files.forEach(visit);
+}
+
+function checkFontAssets() {
+  for (const face of ["regular", "bold", "italic", "bold-italic"]) {
+    const folder = resolve(REPO_ROOT, "webview/src/fonts/sarasa-mono-sc", face);
+    const css = readFileSync(resolve(folder, "result.css"), "utf8");
+    const slices = [...css.matchAll(/url\(\s*["']?([^"')]+?\.woff2)["']?\s*\)/gi)];
+    assert(slices.length, `No .woff2 slices referenced by ${face}/result.css`);
+    for (const [, slice] of slices) {
+      assert(
+        statSync(resolve(folder, slice), { throwIfNoEntry: false })?.isFile(),
+        `${face}: ${slice}`,
+      );
+    }
+  }
+}
+
+checkGuides();
+checkServiceLayers();
+checkFontAssets();

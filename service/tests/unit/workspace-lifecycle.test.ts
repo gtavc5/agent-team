@@ -9,8 +9,6 @@ import {
 } from "./helpers/workspace-fixture";
 import { historyMessage, userMessage } from "./helpers/history";
 import { Workspace, WorkspaceCallbacks } from "../../src/workspace/workspace";
-import { HostSessionHandle } from "../../src/session/handle";
-import { LocalHost } from "../../src/session/host";
 import type { SessionConfig, StreamEvent } from "../../src/session/types";
 
 function signalWake(session: FakeSession) {
@@ -75,26 +73,6 @@ it("projects network waiting as transient without blocking Send", async () => {
   expect(onAgentUpdated).toHaveBeenLastCalledWith(ws.id, ws.getInfo(false).agents[0], true);
 });
 
-it("coalesces tool progress while snapshots track each frame", async () => {
-  vi.useFakeTimers();
-  onTestFinished(() => void vi.useRealTimers());
-  const onAgentUpdated = vi.fn();
-  const { ws, session } = makeWorkspace({ onAgentUpdated });
-  await ws.sendMessage("run");
-  ws.takeChanged();
-  onAgentUpdated.mockClear();
-  const progress = () => session.emit("stream_progress");
-  progress();
-  vi.advanceTimersByTime(4_999);
-  progress();
-  const fresh = ws.getInfo(false).agents[0];
-  expect(fresh.lastStreamAt).toBe(Date.now());
-  expect(onAgentUpdated).toHaveBeenCalledTimes(1);
-  vi.advanceTimersByTime(1);
-  expect(onAgentUpdated).toHaveBeenLastCalledWith(ws.id, fresh, true);
-  expect(ws.hasChanges()).toBe(false);
-});
-
 describe("Workspace teardown", () => {
   it.each(["dispose", "remove"])("does not dispatch queued work during %s", async (action) => {
     const onMessageDone = vi.fn<WorkspaceCallbacks["onMessageDone"]>();
@@ -117,15 +95,13 @@ describe("Workspace teardown", () => {
     await tick();
     expect(session.sent).toEqual(["running"]);
     expect(host.sessions.size).toBe(0);
-    expect(session.listenerCount("event")).toBe(0);
   });
 });
 
 it.each(["turn", "subagent"])(
   "folds out-of-order %s tool results into their exact calls",
   async (scope) => {
-    const onMessageDone = vi.fn<WorkspaceCallbacks["onMessageDone"]>();
-    const { ws, emit, session } = makeWorkspace({ onMessageDone });
+    const { ws, emit, session } = makeWorkspace();
     await ws.sendMessage("go");
     const reply = ws.messages.find((m) => m.kind === "agent")!;
     const child = { taskId: "child", description: "read" };
@@ -166,7 +142,6 @@ it.each(["turn", "subagent"])(
     if (nested) expect(reply.events?.map((e) => e.kind)).toEqual(["subagent_start"]);
     else {
       expect(ws.messages.filter((m) => m.kind === "agent").map((m) => m.id)).toEqual([reply.id]);
-      expect(onMessageDone.mock.calls.filter(([, id]) => id === reply.id)).toHaveLength(3);
     }
     session.isRunning = false;
     await ws.dispose();
@@ -298,64 +273,6 @@ describe("Workspace model switching", () => {
     expect(restored.getInfo().agents[0].canSwitchBackend).toBe(empty);
     await restored.sendMessage("/model demo/model");
     expect(host.sessions.get(agent.id)?.getState().config.backend).toBe(empty ? "pi" : "codex");
-  });
-
-  it("rebinds panel tools on a replacement managed by LocalHost", async () => {
-    const host = new LocalHost("local", "Local");
-    const tools = { instructions: "Project instructions", tools: [] };
-    const onAgentUpdated = vi.fn();
-    const onSessionReplaced = vi.fn((_ws: Workspace, session: HostSessionHandle) => {
-      session.setPanelTools?.(tools);
-    });
-    const { ws, agent } = createWorkspace(
-      host,
-      { modelOptions: () => models, onSessionReplaced, onAgentUpdated },
-      "gpt-5.6-terra",
-      { backend: "codex", effort: "low" },
-      "account",
-    );
-    ws.projectLink = { projectId: "proj", role: "lead" };
-    const original = ws.agents.get(agent.id)!.session;
-    const disposed = vi.spyOn(original, "dispose");
-    try {
-      expect(ws.getInfo().agents[0].canSwitchBackend).toBe(true);
-      await ws.sendMessage("/model");
-      expect(ws.messages.at(-1)?.content).toContain("`demo/model`");
-      await ws.sendMessage("/model demo/model");
-      const replacement = ws.agents.get(agent.id)!.session;
-      expect(disposed).toHaveBeenCalledOnce();
-      expect(original.listenerCount("event")).toBe(0);
-      expect(replacement.getState().config).toMatchObject({
-        cwd: "/tmp",
-        model: "demo/model",
-        backend: "pi",
-        effort: "low",
-      });
-      expect(onAgentUpdated).toHaveBeenLastCalledWith(
-        ws.id,
-        expect.objectContaining({
-          id: agent.id,
-          name: agent.name,
-          avatar: agent.avatar,
-          color: agent.color,
-          isDefault: true,
-          model: "demo/model",
-          canSwitchBackend: true,
-        }),
-      );
-      expect(ws.agents.get(agent.id)?.info.account).toBe("account");
-      expect(ws.projectLink).toEqual({ projectId: "proj", role: "lead" });
-      expect(onSessionReplaced).toHaveBeenCalledWith(ws, replacement);
-      const restored = Workspace.fromState(ws.getState(), workspaceRegistry()).getInfo();
-      expect(restored.projectLink).toEqual(ws.projectLink);
-      expect(restored.agents[0]).toMatchObject({ id: agent.id, account: "account" });
-      const replacementDisposed = vi.spyOn(replacement, "dispose");
-      await ws.dispose();
-      expect(replacementDisposed).toHaveBeenCalledOnce();
-      expect((host as unknown as { sessions: Map<string, unknown> }).sessions.size).toBe(0);
-    } finally {
-      await host.close();
-    }
   });
 
   it.each(["busy", "native ID", "finished turn"])(

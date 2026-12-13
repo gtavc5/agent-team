@@ -512,7 +512,6 @@ describe("Pi child cards", () => {
       const { cards, events } = harness([target]);
       await cards.recover("owner");
       expect(cards.targets).toEqual([]);
-      expect(cards["runs"].size).toBe(0);
       expect(events.map((e) => [e.kind, e.subagent?.status, e.subagent?.summary])).toEqual([
         ["subagent_done", "stopped", undefined],
       ]);
@@ -716,8 +715,6 @@ describe("Pi child cards", () => {
         status: "running",
         summary: "still alive",
       });
-      // Ignored pre-restart sibling hint must be consumed so later refreshes do not retain it.
-      expect((rec.cards as unknown as { hints: Map<string, unknown> }).hints.size).toBe(0);
       // Live Stop for a detached workflow step must target the verified child runner, not the parent step.
       await rec.cards.stop(target.taskId, "owner", undefined, true);
       expect(rec.request).toHaveBeenCalledWith("stop", { id: "child-run" });

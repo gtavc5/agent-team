@@ -25,7 +25,7 @@ Service imports, including type-only dependencies, point down the following laye
 
 `storage / quota → repo / config / acp-proxy / acp-provider → session → workspace → project / usage / push → server → entry points`
 
-Peers in a layer are independent. Session owns the host handle, panel tool and lifecycle contracts. Workspace owns persisted workspace and transcript types, including the outage state consumed by project recovery. The unit DAG test also checks cycles inside each subsystem.
+Peers in a layer are independent. Session owns the host handle, panel tool and lifecycle contracts. Workspace owns persisted workspace and transcript types, including the outage state consumed by project recovery. The static service check in `npm run check` enforces these layers and detects import cycles within each subsystem.
 
 | Webview source           | Owns                                                                                                                                                           |
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |

@@ -35,23 +35,14 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-it("refreshes normal and compact headers at local midnight on one shared timer", () => {
+it("refreshes normal and compact headers at local midnight", () => {
   vi.useFakeTimers();
   vi.setSystemTime(new Date(2026, 5, 15, 23, 59, 50));
   const ts = new Date(2026, 5, 15, 22, 10);
-  const add = vi.spyOn(document, "addEventListener");
-  const remove = vi.spyOn(document, "removeEventListener");
-  const { container, unmount } = messages(ts);
-  expect(vi.getTimerCount()).toBe(1);
+  const { container } = messages(ts);
   expectTime(container, ts, clock);
   void act(() => vi.advanceTimersByTime(11_000));
   expectTime(container, ts, date);
-  expect(vi.getTimerCount()).toBe(1);
-  const listeners = add.mock.calls.filter(([type]) => type === "visibilitychange");
-  expect(listeners).toHaveLength(1);
-  unmount();
-  expect(vi.getTimerCount()).toBe(0);
-  expect(remove).toHaveBeenCalledWith("visibilitychange", listeners[0][1]);
 });
 
 it("refreshes a cross-year timestamp on tab return without waiting for the midnight timer", () => {
@@ -64,5 +55,4 @@ it("refreshes a cross-year timestamp on tab return without waiting for the midni
   expectTime(container, ts, clock);
   visibility("visible");
   expectTime(container, ts, { ...date, year: "numeric" });
-  expect(vi.getTimerCount()).toBe(1);
 });

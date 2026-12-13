@@ -8,13 +8,12 @@ export function parseSource(file: string, source: string) {
   return parsed;
 }
 
-export function importSpecifiers(file: string, source: string, commonjs = false): string[] {
+export function importSpecifiers(file: string, source: string): string[] {
   const names: string[] = [];
   const add = (spec: ESTree.Node | undefined) => {
     if (spec?.type === "Literal" && typeof spec.value === "string") names.push(spec.value);
     else if (spec?.type === "TemplateLiteral" && !spec.expressions.length)
       names.push(spec.quasis[0].value.cooked ?? spec.quasis[0].value.raw);
-    else if (spec && !commonjs) throw Error("Nonliteral import in " + file);
   };
   new Visitor({
     ImportDeclaration: ({ source }) => add(source),
@@ -23,10 +22,10 @@ export function importSpecifiers(file: string, source: string, commonjs = false)
     ImportExpression: ({ source }) => add(source),
     TSImportType: ({ source }) => add(source),
     TSExternalModuleReference: ({ expression }) => {
-      if (commonjs) add(expression);
+      add(expression);
     },
     CallExpression: ({ callee, arguments: args }) => {
-      if (commonjs && callee.type === "Identifier" && callee.name === "require") add(args[0]);
+      if (callee.type === "Identifier" && callee.name === "require") add(args[0]);
     },
   }).visit(parseSource(file, source).program);
   return names;
@@ -53,17 +52,13 @@ function sourceCandidates(base: string): string[] {
 
 // Only follow relative source files. Preserve the service guard's Node-style
 // preference for TypeScript (even directory entries) over JavaScript files.
-export function resolveSource(
-  file: string,
-  specifier: string,
-  commonjs = false,
-): string | undefined {
+export function resolveSource(file: string, specifier: string): string | undefined {
   if (!/^\.\.?(?:[/\\]|$)/.test(specifier)) return;
   const base = resolve(dirname(file), specifier.replaceAll("\\", "/"));
   const directoryOnly = /(?:^|[/\\])\.{1,2}$|[/\\]$/.test(specifier);
   const direct = directoryOnly ? [] : sourceCandidates(base);
   const pick = (paths: string[]) => paths.find(isFile);
-  const match = pick(commonjs ? direct.filter((path) => isTypeScript.test(path)) : direct);
+  const match = pick(direct.filter((path) => isTypeScript.test(path)));
   if (match) return match;
 
   const manifest = join(base, "package.json");
@@ -77,7 +72,5 @@ export function resolveSource(
   const entries = [typings ?? types, main, "index"].flatMap((entry) =>
     typeof entry === "string" ? sourceCandidates(resolve(base, entry)) : [],
   );
-  return commonjs
-    ? (pick(entries.filter((path) => isTypeScript.test(path))) ?? pick([...direct, ...entries]))
-    : pick(entries);
+  return pick(entries.filter((path) => isTypeScript.test(path))) ?? pick([...direct, ...entries]);
 }

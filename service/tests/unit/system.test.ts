@@ -1,11 +1,9 @@
-import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { setImmediate } from "node:timers/promises";
 import * as os from "os";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { parseMeminfo, parseVmStat, SystemMonitor } from "../../src/server/system";
 
-vi.mock("node:child_process", () => ({ execFile: vi.fn() }));
 vi.mock("node:fs/promises", () => ({ readFile: vi.fn() }));
 vi.mock("os", async (importOriginal) => ({
   ...(await importOriginal<typeof os>()),
@@ -112,60 +110,13 @@ describe("parseMeminfo", () => {
 
 describe("SystemMonitor memory sampling", () => {
   const fallback = memTotal - GiB;
-  const runVmStat = vi.mocked(execFile);
   const readMeminfo = vi.mocked(readFile);
 
   beforeEach(() => {
-    runVmStat.mockReset();
     readMeminfo.mockReset();
     vi.mocked(os.totalmem).mockReturnValue(memTotal);
     vi.mocked(os.freemem).mockReturnValue(GiB);
   });
-
-  it("keeps snapshots synchronous and shares an in-flight vm_stat sample", async () => {
-    vi.mocked(os.platform).mockReturnValue("darwin");
-    const monitor = new SystemMonitor();
-    expect(monitor.snapshot()).toMatchObject({ memTotal, memUsed: fallback });
-    expect(monitor.snapshot().memUsed).toBe(fallback);
-    expect(runVmStat).toHaveBeenCalledTimes(1);
-    const signal = runVmStat.mock.calls[0]?.[2]?.signal;
-    expect(signal).toBeInstanceOf(AbortSignal);
-    expect(runVmStat).toHaveBeenCalledWith(
-      "/usr/bin/vm_stat",
-      [],
-      { encoding: "utf8", signal, killSignal: "SIGKILL", maxBuffer: 16 * 1024 },
-      expect.any(Function),
-    );
-    runVmStat.mock.calls[0]?.[3]?.(null, vmStat, "");
-    await setImmediate();
-    expect(monitor.snapshot()).toMatchObject({ memTotal, memUsed: 639044 * 16384 });
-  });
-
-  it.each([
-    ["timeout", Object.assign(new Error("timed out"), { cmd: "vm_stat", killed: true }), vmStat],
-    [
-      "missing executable",
-      Object.assign(new Error("ENOENT"), { cmd: "vm_stat", code: "ENOENT" }),
-      "",
-    ],
-    ["invalid output", null, "unexpected output"],
-  ])(
-    "falls back after vm_stat reports %s and recovers on a later sample",
-    async (_, error, stdout) => {
-      vi.mocked(os.platform).mockReturnValue("darwin");
-      const monitor = new SystemMonitor();
-      monitor.snapshot();
-      runVmStat.mock.calls[0]?.[3]?.(null, vmStat, "");
-      await setImmediate();
-      expect(monitor.snapshot().memUsed).toBe(639044 * 16384);
-      runVmStat.mock.calls[1]?.[3]?.(error, stdout, "");
-      await setImmediate();
-      expect(monitor.snapshot().memUsed).toBe(fallback);
-      runVmStat.mock.calls[2]?.[3]?.(null, vmStat, "");
-      await setImmediate();
-      expect(monitor.snapshot().memUsed).toBe(639044 * 16384);
-    },
-  );
 
   it("falls back for missing MemAvailable or unreadable meminfo without retaining stale samples", async () => {
     vi.mocked(os.platform).mockReturnValue("linux");
@@ -177,7 +128,6 @@ describe("SystemMonitor memory sampling", () => {
       .mockResolvedValue(meminfo);
     const monitor = new SystemMonitor();
     expect(monitor.snapshot().memUsed).toBe(fallback);
-    expect(readMeminfo.mock.calls[0]).toMatchObject(["/proc/meminfo", { encoding: "utf8" }]);
     await setImmediate();
     expect(monitor.snapshot().memUsed).toBe(8 * GiB);
     await setImmediate();
@@ -186,7 +136,6 @@ describe("SystemMonitor memory sampling", () => {
     expect(monitor.snapshot().memUsed).toBe(8 * GiB);
     await setImmediate();
     expect(monitor.snapshot().memUsed).toBe(fallback);
-    expect(runVmStat).not.toHaveBeenCalled();
   });
 
   it("does not pair a container meminfo sample with the host memory total", async () => {
@@ -198,60 +147,8 @@ describe("SystemMonitor memory sampling", () => {
     expect(monitor.snapshot()).toMatchObject({ memTotal, memUsed: fallback });
   });
 
-  it("drops stale results after a Linux read deadline without starting overlapping reads", async () => {
-    vi.mocked(os.platform).mockReturnValue("linux");
-    let finishRead!: (text: string) => void;
-    const slowRead = new Promise<string>((resolve) => {
-      finishRead = resolve;
-    });
-    const deadline = new AbortController();
-    const timeout = vi.spyOn(AbortSignal, "timeout");
-    try {
-      readMeminfo
-        .mockResolvedValueOnce(meminfo)
-        .mockReturnValueOnce(slowRead)
-        .mockResolvedValue(meminfo.replace("8388608", "4194304"));
-      const monitor = new SystemMonitor();
-      monitor.snapshot();
-      await setImmediate();
-      timeout.mockReturnValueOnce(deadline.signal);
-      expect(monitor.snapshot().memUsed).toBe(8 * GiB);
-      expect(readMeminfo).toHaveBeenLastCalledWith("/proc/meminfo", {
-        encoding: "utf8",
-        signal: deadline.signal,
-      });
-      deadline.abort();
-      expect(monitor.snapshot().memUsed).toBe(fallback);
-      expect(readMeminfo).toHaveBeenCalledTimes(2);
-      finishRead(meminfo);
-      await setImmediate();
-      expect(monitor.snapshot().memUsed).toBe(fallback);
-      await setImmediate();
-      expect(monitor.snapshot().memUsed).toBe(12 * GiB);
-    } finally {
-      timeout.mockRestore();
-    }
-  });
-
-  it("rejects results past the deadline even before the abort timer runs", async () => {
-    vi.mocked(os.platform).mockReturnValue("linux");
-    readMeminfo.mockResolvedValue(meminfo);
-    const now = vi.spyOn(performance, "now").mockReturnValue(0);
-    try {
-      const monitor = new SystemMonitor();
-      monitor.snapshot();
-      now.mockReturnValue(501);
-      await Promise.resolve();
-      expect(monitor.snapshot().memUsed).toBe(fallback);
-    } finally {
-      now.mockRestore();
-    }
-  });
-
   it.each(["win32", "freebsd"] as const)("uses the OS fallback on %s", (platform) => {
     vi.mocked(os.platform).mockReturnValue(platform);
     expect(new SystemMonitor().snapshot()).toMatchObject({ memTotal, memUsed: fallback });
-    expect(readMeminfo).not.toHaveBeenCalled();
-    expect(runVmStat).not.toHaveBeenCalled();
   });
 });

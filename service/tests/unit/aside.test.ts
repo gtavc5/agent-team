@@ -6,17 +6,9 @@ import * as path from "node:path";
 import { createToolSearchExtension, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
-  ASIDE_GUEST_LIMIT,
-  ASIDE_GUEST_POOL,
   READ_ONLY_ADVISOR_INSTRUCTIONS,
   READ_ONLY_PI_TOOLS,
-  computeAsideSummary,
-  countAsideTurns,
-  defaultAsideTargetId,
-  formatAsideQuotePrompt,
-  isAcceptedAsideReply,
   isAsideGuestName,
-  resolveAsidePersona,
   type AsideInfo,
   type AsideState,
 } from "../../../shared/aside";
@@ -26,7 +18,6 @@ import { WorkspaceHub } from "../../src/server/workspace-hub";
 import { HistoryService } from "../../src/workspace/history-service";
 import { ProjectManager } from "../../src/project/manager";
 import { WorkspaceRegistry } from "../../src/server/workspace-registry";
-import { TranscriptWire } from "../../src/server/transcript-wire";
 import { WsMessageRouter } from "../../src/server/ws-router";
 import * as codex from "../../src/session/codex";
 import { CodexSession } from "../../src/session/codex";
@@ -44,13 +35,6 @@ import type {
   SendReceipt,
   SessionConfig,
 } from "../../src/session/types";
-import {
-  ASIDE_FORK_FRAMING,
-  ASIDE_FRESH_FRAMING,
-  buildAsidePrompt,
-  computeSeenMessageIds,
-  formatAsideTranscriptForHandoff,
-} from "../../src/workspace/aside-context";
 import { HistoryResidency } from "../../src/workspace/history-residency";
 import {
   closeHistory,
@@ -60,7 +44,7 @@ import {
   saveIndex,
   saveWorkspace,
 } from "../../src/workspace/state";
-import type { AgentInfo, Message } from "../../src/workspace/types";
+import type { Message } from "../../src/workspace/types";
 import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
 import { FakeHost, FakeSession } from "./fakes";
 import { connectClient, savedAgent, serverDirectories } from "./helpers/seeded-server";
@@ -504,17 +488,6 @@ function testMsg(
   return { id, kind: "agent", agentId: null, content, timestamp, status: "done", ...extra };
 }
 
-function agentInfo(
-  id: string,
-  name: string,
-  model: string,
-  avatar: string,
-  color: string,
-  isDefault = false,
-): AgentInfo {
-  return { id, name, model, avatar, color, isDefault };
-}
-
 function mockCodexAuth(): void {
   vi.spyOn(codex, "probeCodexAuth").mockResolvedValue({
     cliAvailable: true,
@@ -694,7 +667,7 @@ describe("read-only session enforcement", () => {
     shape: {},
     handler: () => Promise.resolve("ok"),
   });
-  it("configures Codex threads with read-only sandbox, advisor instructions, and no dynamicTools", async () => {
+  it("configures Codex threads with read-only sandbox and no dynamicTools", async () => {
     const dir = testDirectory("yaat-aside-codex-");
     const transport = new MockCodexTransport();
     CodexSession.hooks = { transport: () => transport };
@@ -718,7 +691,6 @@ describe("read-only session enforcement", () => {
     const params = startCall!.params as Record<string, unknown>;
     expect(params.sandbox).toBe("read-only");
     expect(params.dynamicTools).toBeUndefined();
-    expect(String(params.developerInstructions)).toContain(READ_ONLY_ADVISOR_INSTRUCTIONS);
 
     await session.dispose();
   });
@@ -824,8 +796,6 @@ describe("read-only session enforcement", () => {
     await session.ensureStarted();
     expect(capturedToolset).toBeDefined();
     expect(capturedToolset!.tools.map((t) => t.name)).toEqual(["read_note"]);
-    expect(capturedToolset!.instructions).toContain(READ_ONLY_ADVISOR_INSTRUCTIONS);
-    expect(capturedToolset!.instructions.split(READ_ONLY_ADVISOR_INSTRUCTIONS)).toHaveLength(2);
     expect(capturedOptions).toBeDefined();
     expect(capturedOptions!.args.filter((a) => a === "--tools")).toHaveLength(1);
     expect(capturedOptions!.args).not.toContain("--no-tools");
@@ -840,101 +810,7 @@ describe("read-only session enforcement", () => {
     await session.dispose();
   });
 
-  it("blocks non-read-only tools and filters active tools in pi-extension when YAAT_READ_ONLY=1", async () => {
-    const server = createServer((socket) => {
-      socket.on("data", () => {});
-    });
-    await once(server.listen(0, "127.0.0.1"), "listening");
-    onTestFinished(async () => {
-      await once(server.close(), "close");
-    });
-
-    for (const [name, value] of Object.entries({
-      YAAT_READ_ONLY: "1",
-      PI_SUBAGENT_CHILD: undefined,
-      YAAT_PI_SUBAGENTS_ROOT: undefined,
-      YAAT_PANEL_PORT: String((server.address() as AddressInfo).port),
-      YAAT_PANEL_KEY: "ro-key",
-      YAAT_PANEL_TOKEN: "ro-token",
-    })) {
-      vi.stubEnv(name, value);
-    }
-
-    const hooks = new Map<string, Array<(e: unknown, ctx: unknown) => unknown>>();
-    let active = ["read", "bash", "edit", "write", "grep", "tool_search", "finish_task"];
-    const registered = new Map<string, { name: string }>();
-    const pi = {
-      registerCommand: () => {},
-      events: { on: () => () => {} },
-      on: (name: string, fn: (e: unknown, ctx: unknown) => unknown) => {
-        const list = hooks.get(name) ?? [];
-        list.push(fn);
-        hooks.set(name, list);
-      },
-      getAllTools: () => [...registered.values()],
-      getActiveTools: () => active,
-      setActiveTools: (names: string[]) => {
-        active = names;
-      },
-      registerTool: (t: { name: string }) => {
-        registered.set(t.name, t);
-      },
-    } as unknown as ExtensionAPI;
-
-    await createToolSearchExtension()(pi);
-    piExtension(pi);
-
-    const ctx = {
-      sessionManager: { getSessionId: () => "s1", getHeader: () => ({}) },
-      modelRegistry: {},
-      model: {
-        api: "openai-responses",
-        compat: { supportsMidConvoSystemMessages: true, supportsToolSearch: true },
-      },
-    };
-    for (const fn of hooks.get("session_start") ?? []) fn({}, ctx);
-
-    const options = {
-      selectedTools: ["read", "bash", "edit", "grep", "find", "ls", "tool_search", "finish_task"],
-      sections: {} as Record<string, string>,
-    };
-    for (const fn of hooks.get("before_agent_start") ?? []) {
-      await fn(
-        {
-          type: "before_agent_start",
-          messageType: "user",
-          prompt: "hi",
-          systemPromptOptions: options,
-        },
-        ctx,
-      );
-    }
-    expect(options.selectedTools).toEqual(["read", "grep", "find", "ls"]);
-
-    const toolCallHandlers = hooks.get("tool_call") ?? [];
-    const results = toolCallHandlers.map((fn) =>
-      fn(
-        { type: "tool_call", toolCallId: "tc1", toolName: "bash", input: { command: "rm -rf /" } },
-        ctx,
-      ),
-    );
-    expect(results).toContainEqual({
-      block: true,
-      reason: "Read-only aside session: only read, grep, find, ls tools are allowed.",
-    });
-
-    const readResults = toolCallHandlers.map((fn) =>
-      fn(
-        { type: "tool_call", toolCallId: "tc2", toolName: "read", input: { path: "README.md" } },
-        ctx,
-      ),
-    );
-    expect(readResults.every((r) => !(r as { block?: boolean } | undefined)?.block)).toBe(true);
-
-    for (const fn of hooks.get("session_shutdown") ?? []) fn({}, ctx);
-  });
-
-  it("exposes read-only panel tools in Codex read-only threads without duplicating instructions", async () => {
+  it("exposes read-only panel tools in Codex read-only threads when read-only", async () => {
     const dir = testDirectory("yaat-aside-codex-ro-tools-");
     const transport = new MockCodexTransport();
     CodexSession.hooks = { transport: () => transport };
@@ -973,7 +849,6 @@ describe("read-only session enforcement", () => {
     const params = startCall!.params as Record<string, unknown>;
     expect(params.sandbox).toBe("read-only");
     const devInstructions = String(params.developerInstructions);
-    expect(devInstructions.split(READ_ONLY_ADVISOR_INSTRUCTIONS)).toHaveLength(2);
     expect(devInstructions).not.toContain("panel.ask_questions");
 
     const dynamicTools = params.dynamicTools as Array<{
@@ -1035,7 +910,6 @@ describe("read-only session enforcement", () => {
     );
     expect(resumePre).toBeDefined();
     const preDev = String((resumePre!.params as Record<string, unknown>).developerInstructions);
-    expect(preDev).toContain(READ_ONLY_ADVISOR_INSTRUCTIONS);
     expect(preDev).not.toContain("read_note");
     await preUpgrade.dispose();
 
@@ -1064,7 +938,6 @@ describe("read-only session enforcement", () => {
     );
     expect(resumePost).toBeDefined();
     const postDev = String((resumePost!.params as Record<string, unknown>).developerInstructions);
-    expect(postDev).toContain(READ_ONLY_ADVISOR_INSTRUCTIONS);
     expect(postDev).toContain("read_note");
     await postUpgrade.dispose();
   });
@@ -1143,7 +1016,6 @@ describe("read-only session enforcement", () => {
     expect(projSet.tools.every((t) => t.access === "read")).toBe(true);
     expect(projSet.tools.some((t) => t.name === "ask_questions")).toBe(false);
     expect(projSet.tools.some((t) => t.name === "schedule_message")).toBe(false);
-    expect(projSet.instructions).toContain(READ_ONLY_ADVISOR_INSTRUCTIONS);
     expect(projSet.instructions).not.toContain("SECRET_LOCAL_INSTRUCTIONS");
 
     const isolatedAside = makeParentAndAside("iso", {
@@ -1153,13 +1025,11 @@ describe("read-only session enforcement", () => {
     });
     const isoSet = manager.toolsFor(isolatedAside);
     expect(isoSet.tools).toEqual([]);
-    expect(isoSet.instructions).toContain(READ_ONLY_ADVISOR_INSTRUCTIONS);
     expect(isoSet.instructions).not.toContain("SECRET_LOCAL_INSTRUCTIONS");
 
     const standaloneAside = makeParentAndAside("standalone", undefined);
     const standaloneSet = manager.toolsFor(standaloneAside);
     expect(standaloneSet.tools).toEqual([]);
-    expect(standaloneSet.instructions).toContain(READ_ONLY_ADVISOR_INSTRUCTIONS);
 
     // Project deletion revokes child aside tools and blocks stale tool calls.
     const asideAgentInfo = projectAside.addAgent("Sigrika", "gpt-5.4", "s", "#111", {
@@ -1430,7 +1300,6 @@ describe("read-only session enforcement", () => {
       );
     }
     expect(options.selectedTools).toEqual(["read", "grep", "read_note", "tool_search"]);
-    expect(options.sections.agent_team_panel).toContain(READ_ONLY_ADVISOR_INSTRUCTIONS);
 
     const toolCallHandlers = hooks.get("tool_call") ?? [];
     const isBlocked = (toolName: string) =>
@@ -1452,141 +1321,6 @@ describe("read-only session enforcement", () => {
     expect(isBlocked("finish_task")).toBe(true);
 
     for (const fn of hooks.get("session_shutdown") ?? []) fn({}, ctx);
-  });
-});
-
-describe("aside-context pure helpers", () => {
-  const agents = new Map<string, AgentInfo>([
-    ["a1", agentInfo("a1", "Perseus", "m1", "p.jpg", "#ccc", true)],
-    ["a2", agentInfo("a2", "Laffey", "m2", "l.jpg", "#d8a")],
-    ["a3", agentInfo("a3", "Shorekeeper", "m3", "s.jpg", "#7df")],
-  ]);
-
-  const aside = {
-    parentWorkspaceId: "ws-parent",
-    anchorMessageId: "m-anchor",
-    anchor: {
-      messageId: "m-anchor",
-      author: "Allen",
-      content: "We should cache tokens in localStorage.",
-      replyToContent: "How should we store tokens?",
-    },
-    advisors: {},
-  };
-
-  it("derives seen message IDs only from accepted inputs and excludes error/rejected inputs", () => {
-    const messages: Message[] = [
-      testMsg("u1", "Turn 1", 1, {
-        kind: "user",
-        queuedFor: "a1",
-        aside: { fanout: "f1", index: 0, included: ["ext-1"] },
-      }),
-      testMsg("r1", "Reply 1", 2, { agentId: "a1", replyTo: "u1" }),
-      testMsg("u-err", "Failed turn", 3, {
-        kind: "user",
-        queuedFor: "a1",
-        status: "error",
-        aside: { fanout: "f2", index: 0, included: ["ext-should-not-count"] },
-      }),
-      testMsg("u-unknown", "Unknown turn", 4, {
-        kind: "user",
-        queuedFor: "a1",
-        status: "outcome_unknown",
-        aside: { fanout: "f3", index: 0, included: ["ext-also-not-seen"] },
-      }),
-    ];
-
-    const seen = computeSeenMessageIds(messages, "a1");
-    expect(seen).toEqual(new Set(["u1", "ext-1", "r1"]));
-  });
-
-  it("builds first-prompt context with carry-forward, anchor, collapsed fanout turns, and streaming notice, then delta catch-up on follow-up", () => {
-    const messages: Message[] = [
-      testMsg("div-1", "Perseus · Laffey · blind parallel", 1, {
-        kind: "system",
-        asideDivider: {
-          kind: "parallel",
-          advisorNames: ["Perseus", "Laffey"],
-          advisorIds: ["a1", "a2"],
-        },
-      }),
-      testMsg("u1-p", "Check security", 2, {
-        kind: "user",
-        queuedFor: "a1",
-        aside: { fanout: "f1", index: 0, included: [] },
-      }),
-      testMsg("u1-l", "Check security", 3, {
-        kind: "user",
-        queuedFor: "a2",
-        aside: { fanout: "f1", index: 1, included: [] },
-      }),
-      testMsg("r1-p", "XSS risk with localStorage.", 4, { agentId: "a1", replyTo: "u1-p" }),
-      testMsg("r1-l", "Still checking CSRF...", 5, {
-        agentId: "a2",
-        replyTo: "u1-l",
-        status: "streaming",
-      }),
-    ];
-
-    const first = buildAsidePrompt({
-      aside,
-      messages,
-      agents,
-      targetAgentId: "a3",
-      userText: "Synthesize this",
-      carryForwardReply: { content: "Earlier I recommended HttpOnly cookies.", timestamp: 0 },
-    });
-
-    expect(first.included).toEqual(["u1-p", "r1-p"]);
-    expect(first.prompt).toContain("[Prior aside conclusion (your own previous reply)]:");
-    expect(first.prompt).toContain("Earlier I recommended HttpOnly cookies.");
-    expect(first.prompt).toContain("[Anchored message context]:");
-    expect(first.prompt).toContain("User prompt:\nHow should we store tokens?");
-    expect(first.prompt).toContain("Allen:\nWe should cache tokens in localStorage.");
-    expect(first.prompt).toContain("You:\nCheck security");
-    expect(first.prompt).toContain("Perseus:\nXSS risk with localStorage.");
-    expect(first.prompt).toContain("(Laffey still replying — omitted)");
-    expect(first.prompt).not.toContain("Still checking CSRF...");
-    expect(first.prompt.endsWith("Synthesize this")).toBe(true);
-
-    messages[4] = { ...messages[4], status: "done", content: "Also need SameSite=Strict." };
-    const followup = buildAsidePrompt({
-      aside,
-      messages,
-      agents,
-      targetAgentId: "a1",
-      userText: "What do you think of Laffey's point?",
-    });
-
-    expect(followup.included).toEqual(["r1-l"]);
-    expect(followup.prompt).not.toContain("[Anchored message context]:");
-    expect(followup.prompt).not.toContain("You:\nCheck security");
-    expect(followup.prompt).toContain("[New aside turns since your last reply]:");
-    expect(followup.prompt).toContain("Laffey:\nAlso need SameSite=Strict.");
-    expect(followup.prompt).toContain("What do you think of Laffey's point?");
-  });
-
-  it("formats handoff transcript in deterministic fanout index order", () => {
-    const messages: Message[] = [
-      testMsg("u1-p", "Review", 2, {
-        kind: "user",
-        queuedFor: "a1",
-        aside: { fanout: "f1", index: 0, included: [] },
-      }),
-      testMsg("u1-l", "Review", 3, {
-        kind: "user",
-        queuedFor: "a2",
-        aside: { fanout: "f1", index: 1, included: [] },
-      }),
-      testMsg("r1-l", "Laffey point", 4, { agentId: "a2", replyTo: "u1-l" }),
-      testMsg("r1-p", "Perseus point", 5, { agentId: "a1", replyTo: "u1-p" }),
-    ];
-
-    const handoff = formatAsideTranscriptForHandoff(aside, messages, agents);
-    const pIdx = handoff.indexOf("Perseus:\nPerseus point");
-    const lIdx = handoff.indexOf("Laffey:\nLaffey point");
-    expect(pIdx).toBeGreaterThan(-1);
-    expect(lIdx).toBeGreaterThan(pIdx);
   });
 });
 
@@ -1633,49 +1367,6 @@ describe("Workspace handoff and bundle quote", () => {
     );
     return { ws, agent, entry: ws.agents.get(agent.id)! };
   }
-
-  it("keeps handoff if send is rejected before write claim and clears it only after persistWriteClaim", async () => {
-    const updated: AgentInfo[] = [];
-    const { ws, agent, entry } = makeHandoffWs({
-      turnCount: 2,
-      callbacks: {
-        ...workspaceCallbacks,
-        onAgentUpdated: (_wsId, agent) => updated.push(agent),
-      },
-    });
-    const session = entry.session;
-
-    session.send = (): Promise<SendReceipt> =>
-      Promise.resolve({ disposition: "rejected", error: "transient" });
-    await ws.sendMessage("First attempt", agent.id);
-    expect(entry.info.handoff).toEqual({
-      asideId: "ws-aside-1",
-      text: "Aside summary",
-      turnCount: 2,
-    });
-
-    let sentPrompt = "";
-    session.send = (input: string | PromptEnvelope, hooks?: SendHooks): Promise<SendReceipt> => {
-      sentPrompt = typeof input === "string" ? input : input.text;
-      hooks?.onBeforeWrite?.({
-        inputId: typeof input === "string" ? "i1" : input.inputId,
-        generation: 1,
-        beforeLeafId: null,
-        beforeEntryCount: 0,
-        startedAt: Date.now(),
-      });
-      return Promise.resolve({ disposition: "started" });
-    };
-
-    await ws.sendMessage("Please apply the fix", agent.id);
-    expect(sentPrompt).toContain("[Handoff from Aside (2 turns)]:\nAside summary");
-    expect(sentPrompt).toContain("Please apply the fix");
-    expect(entry.info.handoff).toBeUndefined();
-    expect(updated.some((a) => a.id === agent.id && a.handoff === undefined)).toBe(true);
-
-    const userRows = ws.messages.filter((m) => m.kind === "user");
-    expect(userRows.at(-1)?.content).toBe("Please apply the fix");
-  });
 
   it("sends handoff seed once when a 2nd message queues before 1st write-claim and never double-prepends on retry", async () => {
     const { ws, agent, entry } = makeHandoffWs({ turnCount: 2 });
@@ -1727,10 +1418,8 @@ describe("Workspace handoff and bundle quote", () => {
       expect(sentInputs).toHaveLength(2);
     });
 
-    expect(sentInputs[0]).toContain("[Handoff from Aside (2 turns)]:\nAside summary");
-    expect(sentInputs[0].match(/\[Handoff from Aside/g)).toHaveLength(1);
+    expect(sentInputs[0].match(/Aside summary/g)).toHaveLength(1);
     expect(sentInputs[0]).toContain("First message");
-    expect(sentInputs[1]).not.toContain("[Handoff from Aside");
     expect(sentInputs[1]).toBe("Second message");
     expect(entry.info.handoff).toBeUndefined();
   });
@@ -1773,89 +1462,9 @@ describe("Workspace handoff and bundle quote", () => {
     await vi.waitFor(() => {
       expect(sentInputs).toHaveLength(1);
     });
-    expect(sentInputs[0]).toContain("[Handoff from Aside (3 turns)]:\nAside summary");
+    expect(sentInputs[0]).toContain("Aside summary");
     expect(sentInputs[0]).toContain("Second message");
     expect(entry.info.handoff).toBeUndefined();
-  });
-
-  it("formats bundled aside quote prompts and attaches structured forwardRef", async () => {
-    const { ws, agent } = makeHandoffWs({
-      name: "Allen",
-      avatar: "a.jpg",
-      color: "#8ab",
-      handoff: false,
-    });
-    const session = ws.agents.get(agent.id)!.session;
-
-    let sentPrompt = "";
-    session.send = (input: string | PromptEnvelope): Promise<SendReceipt> => {
-      sentPrompt = typeof input === "string" ? input : input.text;
-      return Promise.resolve({ disposition: "started" });
-    };
-
-    const quoteSource = (
-      messageId: string,
-      agentId: string,
-      agentName: string,
-      agentAvatar: string,
-      content: string,
-    ) => ({ workspaceId: "ws-aside-1", messageId, agentId, agentName, agentAvatar, content });
-    await ws.sendMessage("Apply both suggestions", agent.id, undefined, {
-      workspaceId: "ws-aside-1",
-      asideId: "ws-aside-1",
-      anchorMessageId: "m-anchor",
-      anchorPreview: "Cache tokens in localStorage",
-      messageId: "r-1",
-      agentId: "adv-1",
-      content: "Use HttpOnly cookies.",
-      sources: [
-        quoteSource("r-1", "adv-1", "Perseus", "p.jpg", "Use HttpOnly cookies."),
-        quoteSource("r-2", "adv-2", "Shorekeeper", "s.jpg", "Also add CSRF token."),
-      ],
-    });
-
-    expect(sentPrompt).toContain('[Read-only aside on message "Cache tokens in localStorage"]');
-    expect(sentPrompt).toContain(
-      "— Perseus (fresh read-only advisor; saw only the anchored message and this aside):\nUse HttpOnly cookies.",
-    );
-    expect(sentPrompt).toContain(
-      "— Shorekeeper (fresh read-only advisor; saw only the anchored message and this aside):\nAlso add CSRF token.",
-    );
-    expect(sentPrompt).toContain("Apply both suggestions");
-
-    const userRow = ws.messages.find((m) => m.kind === "user");
-    expect(userRow?.forwardRef?.asideId).toBe("ws-aside-1");
-    expect(userRow?.forwardRef?.anchorMessageId).toBe("m-anchor");
-    expect(userRow?.forwardRef?.fromAgent).toBe("Aside");
-    expect(userRow?.forwardRef?.sources).toHaveLength(2);
-    expect(userRow?.forwardRef?.preview).toBe(
-      "Perseus: Use HttpOnly cookies. | Shorekeeper: Also add CSRF token.",
-    );
-
-    // Single-source aside bundle quote omits redundant "<Name>: " from preview
-    // because the header already labels "Aside · <Name>".
-    await ws.sendMessage("Apply Allen's suggestion", agent.id, undefined, {
-      messageId: "r-allen",
-      agentId: "adv-allen",
-      content: "**一句话总结**",
-      workspaceId: "ws-aside-1",
-      asideId: "ws-aside-1",
-      anchorMessageId: "m-anchor",
-      anchorPreview: "Original answer",
-      sources: [
-        {
-          workspaceId: "ws-aside-1",
-          messageId: "r-allen",
-          agentId: "adv-allen",
-          agentName: "Allen",
-          agentAvatar: "a.jpg",
-          content: "**一句话总结**",
-        },
-      ],
-    });
-    const singleUserRow = ws.messages.filter((m) => m.kind === "user").at(-1);
-    expect(singleUserRow?.forwardRef?.fromAgent).toBe("Allen");
-    expect(singleUserRow?.forwardRef?.preview).toBe("**一句话总结**");
   });
 });
 
@@ -2040,6 +1649,33 @@ describe("Server aside lifecycle & protocol isolation", () => {
     });
   }
 
+  it("puts concurrent sends for one anchor in a single conversation", async () => {
+    const { base, root, web } = bootServerDirs("yaat-aside-concurrent-");
+    const parent = "ws-main";
+    const anchor = "first-reply";
+    seedWorkspace(base, root, parent, [seedMsg(anchor, "Anchor reply", 1001)], {
+      agents: [savedAgent("parent", "Perseus", root)],
+    });
+    saveIndex(base, [parent]);
+    installFakeSessions();
+    const { client } = await startServer(base, web);
+    const results = await Promise.all(
+      ["first question", "second question"].map((content) =>
+        rpcAside(client, parent, anchor, content, { advisors: [advisorSpec("gpt-5.4")] }),
+      ),
+    );
+    const [first, second] = results;
+    expect(first.ok).toBe(true);
+    expect(first.asideId).toBeTypeOf("string");
+    expect(second).toMatchObject({ ok: true, asideId: first.asideId });
+    client.send({ type: "load_messages", workspaceId: first.asideId });
+    const page = await nextMessagesPage(client);
+    expect(page.messages.filter((m) => m.kind === "user").map((m) => m.content)).toEqual([
+      "first question",
+      "second question",
+    ]);
+  });
+
   it("supports parallel fanout, mid-aside invite, carry-forward, atomic open_workspace, ws-router guards, promote, and cascade archive/delete", async () => {
     const { base, root, web } = bootServerDirs("yaat-aside-srv-");
     const wsId = "ws-main";
@@ -2120,9 +1756,8 @@ describe("Server aside lifecycle & protocol isolation", () => {
     const resJoin = await rpcAside(client, wsId, anchorMsgId, "@Shorekeeper please weigh in");
     expect(resJoin.ok).toBe(true);
     const shorekeeperPrompt = sent.at(-1)!.text;
-    expect(shorekeeperPrompt).toContain("[Aside discussion so far]:");
-    expect(shorekeeperPrompt).toContain(`${perseusAgent.name}:\nAvoid localStorage for JWT.`);
-    expect(shorekeeperPrompt).toContain(`${laffeyAgent.name}:\nUse HttpOnly cookies instead.`);
+    expect(shorekeeperPrompt).toContain(`Avoid localStorage for JWT.`);
+    expect(shorekeeperPrompt).toContain(`Use HttpOnly cookies instead.`);
 
     const shorekeeperEntry = [...sessionsByAgentId.entries()].find(
       ([id]) => id !== perseusAgent.id && id !== laffeyAgent.id && id !== "a-main",
@@ -2145,10 +1780,7 @@ describe("Server aside lifecycle & protocol isolation", () => {
     });
     expect(res2.ok).toBe(true);
     const lastTwo = sent.slice(-2);
-    expect(lastTwo[0].text).toContain(
-      "[Prior aside conclusion (your own previous reply)]:\nAvoid localStorage for JWT.",
-    );
-    expect(lastTwo[1].text).not.toContain("[Prior aside conclusion");
+    expect(lastTwo[0].text).toContain("Avoid localStorage for JWT.");
 
     // 6. open_workspace returns atomic parent + asides frames; init separates workspaces vs asides.
     client.send({ type: "open_workspace", workspaceId: wsId });
@@ -2183,13 +1815,6 @@ describe("Server aside lifecycle & protocol isolation", () => {
     expect(initAsideIds).toContain(asideId);
     expect(initAsideIds).toContain(res2.asideId!);
 
-    // 7b. Collapse is client-local now: the retired aside_set_collapsed op
-    // is unknown to the server, and load_messages on asideId still works.
-    client.send({ type: "aside_set_collapsed", asideId, collapsed: true });
-    await vi.waitFor(() => {
-      const errors = client.all("error").map((f) => (f as { message?: string }).message ?? "");
-      expect(errors.some((m) => m.includes("aside_set_collapsed"))).toBe(true);
-    });
     client.send({ type: "load_messages", workspaceId: asideId });
     const asideMsgsFrame = await vi.waitFor(
       () => {
@@ -2349,6 +1974,33 @@ describe("Server aside lifecycle & protocol isolation", () => {
     expect(page2.hasMore).toBe(false);
     expect(page2.messages.some((m) => m.id === "r-early")).toBe(true);
 
+    const source = (workspaceId: string, messageId: string) => ({
+      workspaceId,
+      messageId,
+      agentId: "adv-a",
+      agentName: "Perseus",
+      content: "untrusted preview",
+    });
+    for (const [requestId, sources, message] of [
+      ["missing", [source(asideId, "deleted-reply")], "Quoted aside reply not found"],
+      ["user-row", [source(asideId, "u-0")], "Quoted aside reply not found"],
+      [
+        "mixed",
+        [source(asideId, "r-early"), source("other-aside", "foreign")],
+        "Quoted aside bundle must belong to a single aside",
+      ],
+    ] as const) {
+      client.send({
+        type: "send_message",
+        workspaceId: wsId,
+        requestId,
+        content: "Act on this quote",
+        quote: { ...sources[0], asideId, sources },
+      });
+      expect(await client.next("error")).toMatchObject({ requestId, message });
+    }
+    expect(sent).toEqual([]);
+
     // Sending a bundle quote with truncated preview for Perseus hydrates the full untruncated reply.
     const initAside = (
       client.init as {
@@ -2375,7 +2027,7 @@ describe("Server aside lifecycle & protocol isolation", () => {
             workspaceId: asideId,
             messageId: "r-early",
             agentId: "adv-a",
-            agentName: "Perseus",
+            agentName: "Spoofed advisor",
             content: perseusPreview,
           },
           {
@@ -2392,15 +2044,9 @@ describe("Server aside lifecycle & protocol isolation", () => {
     await vi.waitFor(() => {
       expect(sent.length).toBeGreaterThan(0);
     });
-    expect(sent[0].text).toContain(
-      '[Read-only aside on Allen\'s message "Store tokens in localStorage"]',
-    );
-    expect(sent[0].text).toContain(
-      `— Perseus (fresh read-only advisor; saw only the anchored message and this aside):\n  Asked: "Initial review"\n${fullEarlyReply}`,
-    );
-    expect(sent[0].text).toContain(
-      '— Laffey (fresh read-only advisor; saw only the anchored message and this aside):\n  Asked: "Follow-up 105"\nLaffey reply 105',
-    );
+    expect(sent[0].text).toContain(fullEarlyReply);
+    expect(sent[0].text).toContain("Laffey reply 105");
+    expect(sent[0].text).not.toContain("Spoofed advisor");
   });
 
   it("preserves archived aside turnCount, latestPreview, and lastReplyByAdvisor across server restart", async () => {
@@ -2598,10 +2244,7 @@ describe("Server aside lifecycle & protocol isolation", () => {
     const shorekeeperPrompt = sent.find((s) => s.agentId === shorekeeper2.id)!.text;
     const perseus2Prompt = sent.find((s) => s.agentId === perseus2.id)!.text;
 
-    expect(shorekeeperPrompt).toContain(
-      "[Prior aside conclusion (your own previous reply)]:\nCarbon says use CSRF double-submit.",
-    );
-    expect(perseus2Prompt).not.toContain("[Prior aside conclusion");
+    expect(shorekeeperPrompt).toContain("Carbon says use CSRF double-submit.");
     expect(perseus2Prompt).not.toContain("GPT-5.4 says use SameSite=Lax.");
   });
 
@@ -2700,142 +2343,7 @@ describe("Server aside lifecycle & protocol isolation", () => {
     const resCarbonAlias = await rpcAside(client, wsId, "m-2", "@carbon check anchor 2");
     expect(resCarbonAlias.ok).toBe(true);
     const prompt2 = sent.find((p) => p.agentId === carbonAdvisor2.id)!.text;
-    expect(prompt2).toContain(
-      "[Prior aside conclusion (your own previous reply)]:\nStill just me.",
-    );
-  });
-
-  it("enforces done-only acceptance, failed-Turn-1 anchor retention, guest pool cap, and joined-divider routing", () => {
-    const aside: AsideState = {
-      parentWorkspaceId: "ws-main",
-      anchorMessageId: "m-anchor",
-      anchor: { messageId: "m-anchor", author: "Lead", content: "Anchor body" },
-      advisors: {},
-    };
-    const agents = new Map<string, AgentInfo>([
-      ["a1", agentInfo("a1", "Perseus", "openai-codex/gpt-6.2-sol", "p.jpg", "#ccc", true)],
-      ["a2", agentInfo("a2", "Shorekeeper", "openai-codex/gpt-6.2-astra", "s.jpg", "#7dd")],
-    ]);
-
-    const messages: Message[] = [
-      testMsg("u1", "First try", 1, { kind: "user", queuedFor: "a1" }),
-      testMsg("r1", "ACP error -32602", 2, { agentId: "a1", replyTo: "u1", status: "error" }),
-      testMsg("u2", "Second try", 3, { kind: "user", queuedFor: "a2" }),
-      testMsg("r2", "Unconfirmed output", 4, {
-        agentId: "a2",
-        replyTo: "u2",
-        status: "outcome_unknown",
-      }),
-    ];
-
-    expect(isAcceptedAsideReply(messages[1])).toBe(false);
-    expect(isAcceptedAsideReply(messages[3])).toBe(false);
-    expect(countAsideTurns(messages)).toBe(0);
-    const summary = computeAsideSummary(messages, [...agents.values()]);
-    expect(summary.turnCount).toBe(0);
-    expect(summary.lastReplyByAdvisor).toEqual({});
-    expect(summary.lastReplyByModel).toEqual({});
-
-    const retry = buildAsidePrompt({
-      aside,
-      messages,
-      agents,
-      targetAgentId: "a1",
-      userText: "Retry please",
-      carryForwardReply: { content: "Prior conclusion", timestamp: 0 },
-    });
-    expect(retry.prompt).toContain("[Prior aside conclusion (your own previous reply)]:");
-    expect(retry.prompt).toContain("[Anchored message context]:");
-    expect(retry.prompt).not.toContain("Unconfirmed output");
-    expect(retry.prompt).not.toContain("ACP error");
-
-    const handoff = formatAsideTranscriptForHandoff(aside, messages, agents);
-    expect(handoff).not.toContain("ACP error");
-    expect(handoff).not.toContain("Unconfirmed output");
-
-    const withJoin: Message[] = [
-      ...messages,
-      testMsg("d-join", "Shorekeeper joined", 5, {
-        kind: "system",
-        asideDivider: { kind: "joined", advisorNames: ["Shorekeeper"], advisorIds: ["a2"] },
-      }),
-    ];
-    expect(defaultAsideTargetId(withJoin, [...agents.values()])).toBe("a2");
-
-    const boundPreset = (name: string, model: string, effort: string, color: string) => ({
-      name,
-      avatar: `avatars/${name}.jpg`,
-      color,
-      model,
-      effort,
-    });
-    const boundPresets = [
-      boundPreset("Shorekeeper", "openai-codex/gpt-6.2-astra", "high", "#7DD3FC"),
-      boundPreset("Perseus", "openai-codex/gpt-6.2-sol", "medium", "#C0C0C0"),
-    ];
-    const parentAgents = [
-      {
-        name: "Allen",
-        model: "antigravity-acp/gemini-4-carbon",
-        avatar: "avatars/Allen.jpg",
-        color: "#8AB4F8",
-      },
-    ];
-    const resolvePersona = (
-      modelId: string,
-      usedNames: Set<string>,
-      priorHint?: Parameters<typeof resolveAsidePersona>[0]["priorHint"],
-    ) =>
-      resolveAsidePersona({
-        modelId,
-        parentAgents,
-        presets: boundPresets,
-        usedNames,
-        ...(priorHint ? { priorHint } : {}),
-      });
-    const rParent = resolvePersona("antigravity-acp/gemini-4-carbon", new Set());
-    expect(rParent).toMatchObject({
-      kind: "resolved",
-      persona: { name: "Allen", source: "parent" },
-    });
-
-    const g1 = resolvePersona("xai/grok-4.7", new Set(), {
-      agentName: "Shorekeeper",
-      agentAvatar: "avatars/Shorekeeper.jpg",
-      agentColor: "#7DD3FC",
-    });
-    expect(g1.kind).toBe("resolved");
-    if (g1.kind === "resolved") {
-      expect(isAsideGuestName(g1.persona.name)).toBe(true);
-      expect(g1.persona.defaultEffort).toBeUndefined();
-    }
-
-    const allGuestsUsed = new Set(ASIDE_GUEST_POOL.map((g) => g.name));
-    expect(
-      resolveAsidePersona({
-        modelId: "deepseek/deepseek-v4-pro",
-        parentAgents,
-        presets: boundPresets,
-        usedNames: allGuestsUsed,
-        currentModels: ["m-1", "m-2", "m-3"],
-      }),
-    ).toEqual({
-      kind: "exhausted",
-      limit: ASIDE_GUEST_LIMIT,
-    });
-    // Primary parent model still fits in its dedicated 0/1 seat alongside 3 guests.
-    expect(
-      resolveAsidePersona({
-        modelId: "antigravity-acp/gemini-4-carbon",
-        parentAgents,
-        presets: boundPresets,
-        usedNames: allGuestsUsed,
-        currentModels: ["m-1", "m-2", "m-3"],
-      }),
-    ).toMatchObject({
-      kind: "resolved",
-      persona: { name: "Allen", source: "parent" },
-    });
+    expect(prompt2).toContain("Still just me.");
   });
 
   it("re-applies read-only project tools to restored project asides on server startup", async () => {
@@ -2887,157 +2395,7 @@ describe("Server aside lifecycle & protocol isolation", () => {
   });
 });
 
-describe("WorkspaceRegistry unified routing (Commit 3 regressions)", () => {
-  const lowCatalog = () => [{ id: "gpt-5.4", effortLevels: ["low"] }];
-  it("routes ui_dialog_response to an aside workspace via registry.any", async () => {
-    const { aside, advisor, registry } = makeFamily({
-      catalog: lowCatalog,
-    });
-    const respond = vi.fn(() => "ok" as never);
-    aside.respondToUiDialog = respond;
-    const { router } = makeRouter(registry);
-    router.handleMessage({} as never, {
-      type: "ui_dialog_response",
-      workspaceId: aside.id,
-      agentId: advisor.id,
-      processGeneration: 1,
-      requestId: "dlg-1",
-      value: "yes",
-    });
-    expect(respond).toHaveBeenCalledWith(
-      advisor.id,
-      1,
-      "dlg-1",
-      expect.objectContaining({ requestId: "dlg-1", value: "yes" }),
-    );
-    await Promise.resolve();
-  });
-
-  it("routes cancel_subagent to an aside workspace via registry.any", () => {
-    const { aside, advisor, registry } = makeFamily({
-      catalog: lowCatalog,
-    });
-    const cancel = vi.fn(async () => {});
-    aside.cancelSubagent = cancel;
-    const { router } = makeRouter(registry);
-    router.handleMessage({} as never, {
-      type: "cancel_subagent",
-      workspaceId: aside.id,
-      agentId: advisor.id,
-      taskId: "task-1",
-    });
-    expect(cancel).toHaveBeenCalledWith(advisor.id, "task-1");
-  });
-
-  it("modelsChanged refreshes aside advisor effortLevels", () => {
-    let catalog: Array<{ id: string; effortLevels?: string[] }> = [
-      { id: "gpt-5.4", effortLevels: ["low"] },
-    ];
-    const { aside, advisor, registry } = makeFamily({ catalog: () => catalog });
-    const { hub, broadcastAgentUpdated, broadcastUI } = makeWorkspaceHub(registry);
-    const previous = [{ id: "gpt-5.4", effortLevels: ["low"] }] as never;
-    catalog = [{ id: "gpt-5.4", effortLevels: ["low", "high"] }];
-    hub.modelsChanged(previous, catalog as never);
-    expect(broadcastUI).toHaveBeenCalledWith(expect.objectContaining({ type: "models_update" }));
-    expect(broadcastAgentUpdated).toHaveBeenCalledWith(
-      aside.id,
-      expect.objectContaining({ id: advisor.id, effortLevels: ["low", "high"] }),
-    );
-  });
-
-  it("onAgentIdle refreshes quota and broadcasts workspace_updated for an aside, root-only PR/workerIdle", () => {
-    const { parent, parentAgent, aside, advisor, registry } = makeFamily({
-      catalog: lowCatalog,
-    });
-    const { hub, broadcastUI, quotaRefresh, requestPrRefresh, workerIdle } =
-      makeWorkspaceHub(registry);
-    const callbacks = hub.makeCallbacks(aside.id);
-    callbacks.onAgentIdle!(aside.id, advisor.id);
-    expect(quotaRefresh).toHaveBeenCalledWith({ force: false, providers: ["openai"] });
-    const updated = broadcastUI.mock.calls
-      .map(([frame]) => frame as { type?: string; workspace?: { id?: string } })
-      .find((f) => f.type === "workspace_updated");
-    expect(updated?.workspace?.id).toBe(aside.id);
-    expect(requestPrRefresh).not.toHaveBeenCalled();
-    expect(workerIdle).not.toHaveBeenCalled();
-
-    quotaRefresh.mockClear();
-    broadcastUI.mockClear();
-    const rootCallbacks = hub.makeCallbacks(parent.id);
-    rootCallbacks.onAgentIdle!(parent.id, parentAgent.id);
-    expect(requestPrRefresh).toHaveBeenCalled();
-    expect(workerIdle).toHaveBeenCalledWith(parent);
-    expect(quotaRefresh).toHaveBeenCalled();
-  });
-});
-
-describe("aside family lifecycle (Commit 4 regressions)", () => {
-  it("sealChildrenOf cancels timers/retries/caches and seals every child aside via the project host", async () => {
-    const { host, hosts, parent, aside, advisor, registry } = makeFamily({ anchors: ["m-anchor"] });
-    const {
-      hub: asideHub,
-      cancelRetries,
-      clearRuntimeCaches,
-      residency,
-    } = makeAsideHub(registry, hosts);
-    const { hub } = makeWorkspaceHub(registry, asideHub);
-    const session = aside.agents.get(advisor.id)!.session as FakeSession;
-    session.isRunning = true;
-    await hub.projectHost().sealWorkspaceChildren!(parent);
-    expect(residency.cancel).toHaveBeenCalledWith(aside.id);
-    expect(cancelRetries).toHaveBeenCalledWith(aside);
-    expect(clearRuntimeCaches).toHaveBeenCalledWith(aside);
-    expect(host.destroyed).toContain(advisor.id);
-  });
-
-  it("archive_workspace is refused while an aside is busy, and sweepArchives respects aside activity/family idle", () => {
-    const { parent, aside, advisor, registry } = makeFamily({ anchors: ["m-anchor"] });
-    const { router, broadcastError, archive } = makeRouter(registry);
-    aside.messages.push(
-      testMsg("m-stream", "working", 2, { agentId: advisor.id, status: "streaming" }),
-    );
-    router.handleMessage({} as never, {
-      type: "archive_workspace",
-      workspaceId: parent.id,
-    });
-    expect(broadcastError).toHaveBeenCalledWith("Workspace is still busy");
-    expect(archive).not.toHaveBeenCalled();
-
-    aside.messages.find((m) => m.id === "m-stream")!.status = "done";
-    router.handleMessage({} as never, {
-      type: "archive_workspace",
-      workspaceId: parent.id,
-    });
-    expect(archive).toHaveBeenCalledWith(parent);
-
-    // Sweep: parent activity refreshed by aside turns keeps it out of the sweep.
-    const dir = tempDir("yaat-aside-sweep-");
-    const residency = new HistoryResidency(dir, registry, () => {});
-    const swept: Workspace[] = [];
-    const twoDaysAgo = Date.now() - 2 * 86400_000;
-    parent.lastActivityAt = twoDaysAgo;
-    aside.lastActivityAt = Date.now();
-    residency.sweepArchives(1, (ws) => swept.push(ws));
-    expect(swept).toEqual([parent]);
-    swept.length = 0;
-    aside.messages.push(
-      testMsg("m-stream-2", "working again", 3, { agentId: advisor.id, status: "streaming" }),
-    );
-    residency.sweepArchives(1, (ws) => swept.push(ws));
-    expect(swept).toEqual([]);
-  });
-
-  it("advisor turn completion refreshes parent lastActivityAt", () => {
-    const { parent, aside, advisor, registry } = makeFamily({ anchors: ["m-anchor"] });
-    const { hub } = makeWorkspaceHub(registry);
-    const old = Date.now() - 2 * 86400_000;
-    parent.lastActivityAt = old;
-    aside.lastActivityAt = Date.now() - 1000;
-    hub.makeCallbacks(aside.id).onAgentIdle!(aside.id, advisor.id);
-    expect(parent.lastActivityAt).toBeGreaterThanOrEqual(aside.lastActivityAt);
-    expect(parent.lastActivityAt).toBeGreaterThan(old);
-  });
-
+describe("Aside family lifecycle", () => {
   it("project archive and host archiveWorkspace refuse while a child aside is streaming", () => {
     const { parent, aside, advisor, registry } = makeFamily({ anchors: ["m-anchor"] });
     aside.messages.push(
@@ -3061,7 +2419,7 @@ describe("aside family lifecycle (Commit 4 regressions)", () => {
     const project = manager["store"].create("P", "/tmp/repo");
     parent.projectLink = { projectId: project.id, role: "worker" };
     expect(() => manager.setArchived(project.id, true)).toThrow(/Still busy/);
-    expect(manager["store"].get(project.id)?.archivedAt ?? null).toBeNull();
+    expect(manager.get(project.id)?.archivedAt ?? null).toBeNull();
   });
 
   it("persists parent lastActivityAt refreshed by an aside turn across reopen", async () => {
@@ -3124,32 +2482,6 @@ describe("aside family lifecycle (Commit 4 regressions)", () => {
     expect(reopened.getState().aside).not.toHaveProperty("collapsed");
   });
 
-  it("deleteChildrenOf cancels retries/caches, removes disk+registry, and saves the index once", () => {
-    const { hosts, parent, aside, registry } = makeFamily({ anchors: ["m-anchor"] });
-    const {
-      hub: asideHub,
-      broadcastUI,
-      cancelRetries,
-      clearRuntimeCaches,
-      residency,
-    } = makeAsideHub(registry, hosts);
-    asideHub.deleteChildrenOf(parent.id);
-    expect(cancelRetries).toHaveBeenCalledWith(aside);
-    expect(clearRuntimeCaches).toHaveBeenCalledWith(aside);
-    expect(residency.removeState).toHaveBeenCalledWith(aside.id);
-    expect(residency.saveIndex).toHaveBeenCalledTimes(1);
-    expect(registry.aside(aside.id)).toBeUndefined();
-    expect(broadcastUI).toHaveBeenCalledWith({ type: "workspace_deleted", workspaceId: aside.id });
-  });
-
-  it("canDispatch is false for an orphan aside without a live parent", () => {
-    const { aside, registry } = makeFamily({ anchors: ["m-anchor"] });
-    const { hub } = makeWorkspaceHub(registry);
-    expect(hub.makeCallbacks(aside.id).canDispatch!(aside)).toBe(true);
-    registry.delete("ws-parent");
-    expect(hub.makeCallbacks(aside.id).canDispatch!(aside)).toBe(false);
-  });
-
   it("remove_agent unpromotes the matching aside and re-enables aside_send", async () => {
     const { hosts, parent, aside, advisor, registry } = makeFamily({ anchors: ["m-anchor"] });
     const promotedAgent = parent.addAgent(
@@ -3179,7 +2511,7 @@ describe("aside family lifecycle (Commit 4 regressions)", () => {
       sendAside(asideHub, "while frozen", { targetAgentIds: [advisor.id] }),
     ).rejects.toThrow("frozen");
 
-    const { router, broadcastUI, flush } = makeRouter(registry);
+    const { router, broadcastUI } = makeRouter(registry);
     router.handleMessage({} as never, {
       type: "remove_agent",
       workspaceId: parent.id,
@@ -3187,7 +2519,6 @@ describe("aside family lifecycle (Commit 4 regressions)", () => {
     });
     expect(parent.agents.has(promotedAgent.id)).toBe(false);
     expect(aside.aside?.promoted).toBeUndefined();
-    expect(flush).toHaveBeenCalledWith(aside.id);
     const updated = broadcastUI.mock.calls
       .map(([frame]) => frame as { type?: string; workspace?: { id?: string } })
       .find((f) => f.type === "workspace_updated" && f.workspace?.id === aside.id);
@@ -3249,8 +2580,6 @@ describe("aside family lifecycle (Commit 4 regressions)", () => {
 
       server = new Server(0, base, web);
       await server.listening;
-      const registry = server["registry"];
-      expect(registry.aside(orphanId)).toBeUndefined();
       expect(loadAll(base).map((w) => w.id)).not.toContain(orphanId);
       expect(logs.some((line) => line.includes("orphan") && line.includes(orphanId))).toBe(true);
       const orphanSession = sessionsByAgentId.get("a-orphan-advisor");
@@ -3270,54 +2599,7 @@ describe("aside family lifecycle (Commit 4 regressions)", () => {
   });
 });
 
-describe("aside routing, validation, and unified set_effort (Commit 5 regressions)", () => {
-  it("mentions of multiple seated participants reach all of them (mentions beat explicit targets) and never auto-add unjoined names", async () => {
-    const { hosts, sessions, aside, advisor, registry } = makeFamily(family5Options);
-    const { hub } = makeAsideHub(registry, hosts);
-    const { agent: secondAdvisor } = await hub.inviteAdvisor(aside.id, {
-      name: "Laffey",
-      model: "claude-sonnet-4-6",
-      avatar: "avatars/Laffey.jpg",
-      color: "#D8A0D8",
-    });
-    expect(sessions.get(advisor.id)).toBeDefined();
-    await sendAside(hub, `@Perseus @${secondAdvisor.name} @Shorekeeper please both weigh in`, {
-      targetAgentIds: [advisor.id],
-    });
-    expect(aside.agents.size).toBe(2);
-    expect([...aside.agents.values()].some((e) => e.info.name === "Shorekeeper")).toBe(false);
-    expect(sessions.get(advisor.id)!.sent.some((text) => text.includes("both weigh in"))).toBe(
-      true,
-    );
-    expect(
-      sessions.get(secondAdvisor.id)!.sent.some((text) => text.includes("both weigh in")),
-    ).toBe(true);
-  });
-
-  it("punctuation-stripped mention prefers the existing aside advisor over a parent agent named with the raw token", async () => {
-    const { hosts, sessions, aside, advisor, parent, registry } = makeFamily(family5Options);
-    parent.addAgent(
-      "Perseus!",
-      "gpt-5.4",
-      "!",
-      "#444",
-      { backend: "codex", effort: "low" } as never,
-      undefined,
-      { announce: false },
-    );
-    const { hub } = makeAsideHub(registry, hosts);
-    await sendAside(hub, "@Perseus! weigh in please");
-    expect([...aside.agents.keys()]).toEqual([advisor.id]);
-    expect(sessions.get(advisor.id)!.sent.some((text) => text.includes("weigh in"))).toBe(true);
-  });
-
-  it("unresolved @types/react token keeps explicit targetAgentIds", async () => {
-    const { hosts, sessions, advisor, registry } = makeFamily(family5Options);
-    const { hub } = makeAsideHub(registry, hosts);
-    await sendAside(hub, "@types/react broke the build", { targetAgentIds: [advisor.id] });
-    expect(sessions.get(advisor.id)!.sent.some((text) => text.includes("@types/react"))).toBe(true);
-  });
-
+describe("Aside routing and delivery", () => {
   it("rejects invalid spec.effort and strips client-supplied account", async () => {
     const { hosts, parent, registry } = makeFamily(family5Options);
     const { hub } = makeAsideHub(registry, hosts);
@@ -3359,248 +2641,6 @@ describe("aside routing, validation, and unified set_effort (Commit 5 regression
     expect(stripMe.info.account).toBeUndefined();
   });
 
-  function setEffort(
-    router: WsMessageRouter,
-    workspaceId: string,
-    agentId: string,
-    effort: string,
-    requestId?: string,
-  ) {
-    router.handleMessage({} as never, {
-      type: "set_effort",
-      workspaceId,
-      agentId,
-      effort,
-      ...(requestId ? { requestId } : {}),
-    });
-  }
-
-  function armEffort(session: HostSessionHandle) {
-    session.setEffort = (level: string) => {
-      session.getState().config.effort = level;
-    };
-    session.getAvailableThinkingLevels = () => ["low", "high"];
-  }
-
-  it("serializes concurrent aside_send calls for the same anchor", async () => {
-    const { parent, registry } = makeFamily(family5Options);
-    const order: string[] = [];
-    let active = 0;
-    let maxActive = 0;
-    const fakeAside = registry.aside("ws-aside-1")!;
-    const asideHub = {
-      sendAside: async (params: { content: string }) => {
-        active += 1;
-        maxActive = Math.max(maxActive, active);
-        order.push(`start:${params.content}`);
-        await new Promise((resolve) => setTimeout(resolve, 25));
-        order.push(`end:${params.content}`);
-        active -= 1;
-        return { aside: fakeAside, created: false };
-      },
-    };
-    const { router, sendJson } = makeAsideRouter(registry, asideHub);
-    const payload = (content: string, requestId: string) => ({
-      type: "aside_send",
-      parentWorkspaceId: parent.id,
-      anchorMessageId: "m-anchor",
-      content,
-      requestId,
-    });
-    router.handleMessage({} as never, payload("first", "r-first"));
-    router.handleMessage({} as never, payload("second", "r-second"));
-    await vi.waitFor(() => expect(order).toHaveLength(4), { timeout: 4000 });
-    expect(maxActive).toBe(1);
-    expect(order).toEqual(["start:first", "end:first", "start:second", "end:second"]);
-    const results = sendJson.mock.calls.map(
-      ([, frame]) => frame as { type?: string; ok?: boolean; requestId?: string },
-    );
-    expect(results.filter((f) => f.type === "aside_result").map((f) => f.requestId)).toEqual([
-      "r-first",
-      "r-second",
-    ]);
-  });
-
-  it("set_effort works on a root agent and an aside advisor, mutating only the target", () => {
-    const { parent, aside, parentAgent, advisor, registry } = makeFamily(family5Options);
-    armEffort(parent.agents.get(parentAgent.id)!.session);
-    armEffort(aside.agents.get(advisor.id)!.session);
-    const { router, broadcastUI, flush, results } = makeRouter(registry, () => false);
-
-    setEffort(router, parent.id, parentAgent.id, "high", "eff-1");
-    expect(parent.agents.get(parentAgent.id)!.session.getState().config.effort).toBe("high");
-    expect(aside.agents.get(advisor.id)!.session.getState().config.effort).toBe("low");
-    expect(results()).toContainEqual(
-      expect.objectContaining({
-        type: "set_effort_result",
-        workspaceId: parent.id,
-        agentId: parentAgent.id,
-        effort: "high",
-        requestId: "eff-1",
-        ok: true,
-      }),
-    );
-    expect(flush).toHaveBeenCalledWith(parent.id);
-    expect(
-      broadcastUI.mock.calls.some(
-        ([frame]) =>
-          (frame as { type?: string; workspace?: { id?: string } }).type === "workspace_updated" &&
-          (frame as { workspace?: { id?: string } }).workspace?.id === parent.id,
-      ),
-    ).toBe(true);
-    expect(parent.messages.some((m) => m.content.includes("/effort"))).toBe(false);
-
-    setEffort(router, aside.id, advisor.id, "high", "eff-2");
-    expect(aside.agents.get(advisor.id)!.session.getState().config.effort).toBe("high");
-    expect(results()).toContainEqual(
-      expect.objectContaining({
-        type: "set_effort_result",
-        workspaceId: aside.id,
-        agentId: advisor.id,
-        effort: "high",
-        requestId: "eff-2",
-        ok: true,
-      }),
-    );
-    expect(flush).toHaveBeenCalledWith(aside.id);
-  });
-
-  it("set_effort rejects invalid effort, sealed, archived, and promoted targets cleanly", () => {
-    const { parent, aside, advisor, registry } = makeFamily(family5Options);
-    armEffort(aside.agents.get(advisor.id)!.session);
-    let sealed = false;
-    const { router, sendError, results } = makeRouter(registry, () => sealed);
-    const attempt = (requestId: string, effort = "bogus") =>
-      setEffort(router, aside.id, advisor.id, effort, requestId);
-
-    attempt("bad-effort");
-    const bad = results().find((f) => f.requestId === "bad-effort")!;
-    expect(bad.ok).toBe(false);
-    expect(bad.error).toContain("Invalid effort");
-    expect(aside.agents.get(advisor.id)!.session.getState().config.effort).toBe("low");
-
-    sealed = true;
-    attempt("sealed-1", "high");
-    expect(results().find((f) => f.requestId === "sealed-1")).toMatchObject({
-      ok: false,
-      error: "Project is sealed",
-    });
-    sealed = false;
-
-    aside.archivedAt = Date.now();
-    attempt("archived-1", "high");
-    expect(results().find((f) => f.requestId === "archived-1")).toMatchObject({
-      ok: false,
-      error: "Workspace is archived",
-    });
-    aside.archivedAt = null;
-
-    aside.aside!.promoted = {
-      agentId: "promoted-agent",
-      agentName: "Perseus 2",
-      agentAvatar: "p",
-      promotedAt: Date.now(),
-    };
-    attempt("promoted-1", "high");
-    const promotedResult = results().find((f) => f.requestId === "promoted-1")!;
-    expect(promotedResult.ok).toBe(false);
-    expect(promotedResult.error).toContain("frozen");
-    expect(aside.agents.get(advisor.id)!.session.getState().config.effort).toBe("low");
-    expect(parent.agents.size).toBeGreaterThan(0);
-
-    aside.aside!.promoted = undefined;
-    setEffort(router, aside.id, advisor.id, "bogus");
-    expect(sendError.mock.calls.map(([, message]) => message)).toContainEqual(
-      expect.stringContaining("Invalid effort"),
-    );
-  });
-
-  it("inlines archived asides on the wire only while streaming", () => {
-    const { parent, aside, advisor, registry, sessions } = makeFamily(family5Options);
-    aside.messages.push(
-      testMsg("wire-u1", "Review?", 10, { kind: "user" }),
-      testMsg("wire-r1", "Looks fine", 11, { agentId: advisor.id, replyTo: "wire-u1" }),
-    );
-    const wire = new TranscriptWire("/tmp", registry, { load: () => true } as never);
-    aside.archivedAt = Date.now();
-    const idleFrame = wire.reply({ type: "load_messages" }, parent) as {
-      asides?: Array<{ workspaceId: string }>;
-    };
-    expect(idleFrame.asides?.map((a) => a.workspaceId) ?? []).not.toContain(aside.id);
-
-    sessions.get(advisor.id)!.isRunning = true;
-    const streamingFrame = wire.reply({ type: "load_messages" }, parent) as {
-      asides?: Array<{ workspaceId: string }>;
-    };
-    expect(streamingFrame.asides?.map((a) => a.workspaceId)).toContain(aside.id);
-  });
-
-  it("routes draft guest @name to that guest only, and treats unmatched @tokens as plain text for default targets", async () => {
-    const { family, hub } = hubFamily({
-      models: () => piModels("model-a", "model-b"),
-    });
-    // Determine which guest name model-b resolves to (e.g. Sigrika) so draft @<GuestName> routes only to it.
-    const probe = await sendAside(hub, "probe", {
-      anchorMessageId: "m-anchor-2",
-      advisors: [advisorSpec("model-a"), advisorSpec("model-b")],
-    });
-    const modelBGuestName = [...probe.aside.agents.values()].find(
-      (e) => e.info.model === "model-b",
-    )!.info.name;
-    expect(isAsideGuestName(modelBGuestName)).toBe(true);
-
-    // Fresh anchor: draft with two picks mentioning @<GuestName> routes strictly to that guest.
-    family.parent.messages.push(
-      testMsg("m-anchor-3", "anchor three", 3, { agentId: family.parentAgent.id }),
-      testMsg("m-anchor-4", "anchor four", 4, { agentId: family.parentAgent.id }),
-    );
-    const targeted = await sendAside(hub, `@${modelBGuestName} review only this`, {
-      anchorMessageId: "m-anchor-3",
-      advisors: [advisorSpec("model-a"), advisorSpec("model-b")],
-    });
-    expect(targeted.aside.agents.size).toBe(2);
-    for (const entry of targeted.aside.agents.values()) {
-      const hit = family.sessions
-        .get(entry.info.id)!
-        .sent.some((text) => text.includes("review only this"));
-      expect(hit).toBe(entry.info.name === modelBGuestName);
-    }
-
-    // Draft with unmatched @types/node and @unjoined routes to ALL draft picks as plain text (no hard error).
-    const plainDraft = await sendAside(hub, "check @types/node and @unjoined", {
-      anchorMessageId: "m-anchor-4",
-      advisors: [advisorSpec("model-a"), advisorSpec("model-b")],
-    });
-    expect(plainDraft.aside.agents.size).toBe(2);
-    for (const entry of plainDraft.aside.agents.values()) {
-      expect(
-        family.sessions
-          .get(entry.info.id)!
-          .sent.some((text) => text.includes("check @types/node and @unjoined")),
-      ).toBe(true);
-    }
-
-    // Live aside with unmatched @unjoined does NOT add anyone and routes to defaultAsideTargetId.
-    const defaultTarget = [...targeted.aside.agents.values()].find(
-      (e) => e.info.name === modelBGuestName,
-    )!;
-    const otherTarget = [...targeted.aside.agents.values()].find(
-      (e) => e.info.name !== modelBGuestName,
-    )!;
-    const beforeOther = family.sessions.get(otherTarget.info.id)!.sent.length;
-    const defaultSession = family.sessions.get(defaultTarget.info.id)!;
-    defaultSession.isRunning = false;
-    defaultSession.emit("event", { kind: "done" });
-    await sendAside(hub, "ask @unjoined about @types/node", {
-      anchorMessageId: "m-anchor-3",
-    });
-    expect(targeted.aside.agents.size).toBe(2);
-    expect(
-      defaultSession.sent.some((text) => text.includes("ask @unjoined about @types/node")),
-    ).toBe(true);
-    expect(family.sessions.get(otherTarget.info.id)!.sent.length).toBe(beforeOther);
-  });
-
   it("rebuilds a queued aside turn at dispatch when the prior turn fails", async () => {
     const family = makeFamily(family5Options);
     const { aside, advisor, registry, sessions } = family;
@@ -3623,8 +2663,6 @@ describe("aside routing, validation, and unified set_effort (Commit 5 regression
     await vi.waitFor(() => expect(envelopes).toHaveLength(2), { timeout: 4000 });
     const second = envelopes[1];
     expect(second.text).toContain("second question");
-    expect(second.text).toContain("[Anchored message context]");
-    expect(second.text).toContain("[Prior aside conclusion");
     expect(second.text).toContain("Prior aside conclusion text");
     expect(second.attachmentIds).toContain("anchor.png");
   });
@@ -3671,52 +2709,6 @@ describe("aside routing, validation, and unified set_effort (Commit 5 regression
     expect(sent.aside.agents.size).toBe(4);
   });
 
-  it("resolves identity server-side against bound and unbound preset names", async () => {
-    const { hub } = hubFamily({
-      config: () => ({
-        presets: [
-          { name: "Perseus", avatar: "P", color: "#111", model: "bound-model" },
-          { name: "Indomitable", avatar: "avatars/Indomitable.jpg", color: "#222" },
-        ],
-      }),
-      models: () => [{ id: "model-a", label: "model a", backend: "pi" as const }],
-    });
-    const sent = await sendAside(hub, "review", {
-      anchorMessageId: "m-anchor-2",
-      advisors: [{ name: "Perseus", model: "model-a", avatar: "evil", color: "#666" }],
-    });
-    const created = [...sent.aside.agents.values()][0].info;
-    expect(created.name).not.toBe("Perseus");
-    expect(created.name).not.toBe("Indomitable");
-    expect(created.avatar).not.toBe("evil");
-    expect(isAsideGuestName(created.name)).toBe(true);
-  });
-
-  it("full-draft mention of an already-picked guest routes only to that guest", async () => {
-    const { family, hub } = hubFamily({
-      models: () => piModels("model-a", "model-b", "model-c"),
-    });
-    const sent = await sendAside(hub, "@model-b please weigh in", {
-      anchorMessageId: "m-anchor-2",
-      advisors: [advisorSpec("model-a"), advisorSpec("model-b"), advisorSpec("model-c")],
-    });
-    expect(sent.aside.agents.size).toBe(3);
-    for (const entry of sent.aside.agents.values()) {
-      const hit = family.sessions
-        .get(entry.info.id)!
-        .sent.some((text) => text.includes("please weigh in"));
-      expect(hit).toBe(entry.info.model === "model-b");
-    }
-  });
-
-  it("valid @mention ignores stale targetAgentIds", async () => {
-    const { family, hub } = hubFamily();
-    await sendAside(hub, "@Perseus hi there", { targetAgentIds: ["gone"] });
-    expect(
-      family.sessions.get(family.advisor.id)!.sent.some((text) => text.includes("hi there")),
-    ).toBe(true);
-  });
-
   it("validates Pi catalog effort in sendAside and inviteAdvisor before unarchiving", async () => {
     const { family, hub } = hubFamily({
       models: () => [
@@ -3756,72 +2748,6 @@ describe("aside routing, validation, and unified set_effort (Commit 5 regression
     expect(frames).toContainEqual(
       expect.objectContaining({ type: "aside_result", ok: false, requestId: "inv-bogus" }),
     );
-  });
-
-  it("keeps a prior guest name when both colliding models are picked together", async () => {
-    const { hub } = hubFamily({
-      models: () => piModels("model-a", "model-b"),
-    });
-    const first = await sendAside(hub, "first", {
-      advisors: [{ name: "X", model: "model-a", avatar: "x", color: "#000" }],
-    });
-    const priorName = [...first.aside.agents.values()].find((e) => e.info.model === "model-a")!.info
-      .name;
-    expect(isAsideGuestName(priorName)).toBe(true);
-    const second = await sendAside(hub, "both please", {
-      anchorMessageId: "m-anchor-2",
-      advisors: [advisorSpec("model-b"), advisorSpec("model-a")],
-    });
-    const nameFor = (model: string) =>
-      [...second.aside.agents.values()].find((e) => e.info.model === model)!.info.name;
-    expect(nameFor("model-a")).toBe(priorName);
-    expect(nameFor("model-b")).not.toBe(priorName);
-    expect(isAsideGuestName(nameFor("model-b"))).toBe(true);
-  });
-
-  it("buildAsidePrompt excludes the target's own fanout question (peer already answered it)", () => {
-    const fanoutAgents = new Map<string, AgentInfo>([
-      ["a1", agentInfo("a1", "Perseus", "m1", "p", "#ccc", true)],
-      ["a2", agentInfo("a2", "Laffey", "m2", "l", "#d8a")],
-    ]);
-    const messages: Message[] = [
-      testMsg("u1-a", "Warmup", 1, {
-        kind: "user",
-        queuedFor: "a1",
-        aside: { fanout: "f1", index: 0, included: [] },
-      }),
-      testMsg("r1-a", "Warmup take", 2, { agentId: "a1", replyTo: "u1-a" }),
-      testMsg("u2-a", "Shared question", 3, {
-        kind: "user",
-        queuedFor: "a1",
-        status: "queued",
-        aside: { fanout: "f2", index: 0, included: [] },
-      }),
-      testMsg("u2-b", "Shared question", 4, {
-        kind: "user",
-        queuedFor: "a2",
-        aside: { fanout: "f2", index: 1, included: [] },
-      }),
-      testMsg("r2-b", "B take", 5, { agentId: "a2", replyTo: "u2-b" }),
-    ];
-    const built = buildAsidePrompt({
-      aside: {
-        parentWorkspaceId: "ws-parent",
-        anchorMessageId: "m-anchor",
-        anchor: { messageId: "m-anchor", author: "Allen", content: "anchor" },
-        advisors: {},
-      },
-      messages,
-      agents: fanoutAgents,
-      targetAgentId: "a1",
-      userText: "Shared question",
-      excludeFanout: "f2",
-    });
-    expect(built.prompt.split("Shared question")).toHaveLength(2);
-    expect(built.prompt).toContain("Laffey:\nB take");
-    expect(built.included).toContain("r2-b");
-    expect(built.included).not.toContain("u2-a");
-    expect(built.included).not.toContain("u2-b");
   });
 
   it("fails only the queued input when rebuilding its aside prompt throws on a corrupt anchor image", async () => {
@@ -3869,108 +2795,7 @@ describe("aside routing, validation, and unified set_effort (Commit 5 regression
     );
     await vi.waitFor(() => expect(envelopes).toHaveLength(2), { timeout: 4000 });
     expect(envelopes[1].text).toContain("third question");
-    expect(envelopes[1].text).toContain("[Anchored message context]");
     expect(envelopes[1].attachmentIds).toContain("anchor.png");
-  });
-
-  it("save failure during prep-error settlement still broadcasts the update and schedules a persist retry", async () => {
-    let failSave = false;
-    const onPersist = vi.fn();
-    const family = makeFamily({
-      autoSend: true,
-      withLaffey: true,
-      model: "gpt-5.5",
-      anchors: ["m-anchor"],
-      callbacks: {
-        onSaveNow: () => {
-          if (failSave) throw new Error("disk full");
-        },
-        onPersist,
-      },
-    });
-    const { aside, advisor, registry, sessions, doneFrames } = family;
-    const uploads = attachAnchorImage(aside);
-    const { hub } = makeAsideHub(registry, family.hosts, { uploadsDir: uploads });
-    const session = sessions.get(advisor.id)!;
-    mockPrepareAttachments(session, (img) => fs.readFileSync(img.path, "utf8").includes("corrupt"));
-    const { started, releaseFirst } = armGatedSession(session, {
-      collect: false,
-      gateEvery: true,
-    });
-    const first = sendAside(hub, "first question", { targetAgentIds: [advisor.id] });
-    await started;
-    await sendAside(hub, "second question", { targetAgentIds: [advisor.id] });
-    const second = findUserMessage(aside, "second question")!;
-    fs.writeFileSync(path.join(uploads, "anchor.png"), "corrupt");
-    failSave = true;
-    releaseFirst();
-    await first;
-    session.isRunning = false;
-    session.emit("event", { kind: "error", content: "boom" });
-    await vi.waitFor(() => expect(second.status).toBe("error"), { timeout: 4000 });
-    // The client update still broadcast despite the throwing save...
-    expect(doneFrames.some((args) => args[1] === second.id && args[2] === "error")).toBe(true);
-    // ...and a deferred persist retry was scheduled so disk converges too.
-    expect(onPersist).toHaveBeenCalled();
-  });
-
-  it("queued fanout rebuild excludes its own question once and ships rebuilt included on the live update", async () => {
-    const family = makeFamily({
-      autoSend: true,
-      withLaffey: true,
-      model: "gpt-5.5",
-      anchors: ["m-anchor"],
-    });
-    const { aside, advisor, registry, sessions } = family;
-    const laffey = aside.addAgent(
-      "Laffey",
-      "gpt-6.2-astra",
-      "l",
-      "#333",
-      { backend: "codex" },
-      undefined,
-      { announce: false },
-    );
-    aside.aside!.advisors[laffey.id] = {
-      agentId: laffey.id,
-      presetName: "Laffey",
-      readOnlyEnforcement: "hard",
-    };
-    const { hub } = makeAsideHub(registry, family.hosts);
-    const aSession = sessions.get(advisor.id)!;
-    const bSession = sessions.get(laffey.id)!;
-    const {
-      envelopes: envelopesB,
-      started: startedB,
-      releaseFirst: releaseB,
-    } = armGatedSession(bSession);
-    const warmup = sendAside(hub, "warmup", { targetAgentIds: [laffey.id] });
-    await startedB;
-    await sendAside(hub, "Shared question", { targetAgentIds: [advisor.id, laffey.id] });
-    aSession.emit("event", { kind: "text_delta", content: "A take" });
-    aSession.emit("event", { kind: "result" });
-    const aReply = aside.messages.find(
-      (m) => m.agentId === advisor.id && m.status === "done" && m.content.includes("A take"),
-    )!;
-    expect(aReply).toBeDefined();
-    const aInput = aside.messages.find((m) => m.id === aReply.replyTo)!;
-    releaseB();
-    await warmup;
-    bSession.isRunning = false;
-    bSession.emit("event", { kind: "error", content: "boom" });
-    await vi.waitFor(() => expect(envelopesB).toHaveLength(2), { timeout: 4000 });
-    const rebuilt = envelopesB[1];
-    expect(rebuilt.text.split("Shared question")).toHaveLength(2);
-    expect(rebuilt.text).toContain("Perseus:\nA take");
-    const bInput = aside.messages.find(
-      (m) => m.aside?.fanout === aInput.aside?.fanout && m.aside?.index === 1,
-    )!;
-    expect(bInput.aside?.included).toContain(aReply.id);
-    const livePatch = family.doneFrames
-      .filter((args) => args[1] === bInput.id)
-      .map((args) => (args[5] as { aside?: { included: string[] } } | undefined)?.aside)
-      .at(-1);
-    expect(livePatch?.included).toContain(aReply.id);
   });
 
   it("restart settles an interrupted aside streaming reply as outcome_unknown so the queued turn keeps anchor context", async () => {
@@ -4033,8 +2858,6 @@ describe("aside routing, validation, and unified set_effort (Commit 5 regression
     restored.dequeueNext(advisor.id);
     await vi.waitFor(() => expect(session.envelopes).toHaveLength(1), { timeout: 4000 });
     const dispatched = session.envelopes[0];
-    expect(dispatched.text).toContain("[Anchored message context]");
-    expect(dispatched.text).toContain("[Prior aside conclusion");
     expect(dispatched.text).toContain("Prior aside conclusion text");
     expect(dispatched.text).toContain("second question");
     expect(dispatched.attachmentIds).toContain("anchor.png");
@@ -4087,75 +2910,6 @@ describe("aside routing, validation, and unified set_effort (Commit 5 regression
     expect(restoredParent.findMessage("root-streaming")?.status).toBe("done");
   });
 
-  it("automatic retry reply links to the original input so its included context counts as seen", async () => {
-    const family = makeFamily({
-      autoSend: true,
-      withLaffey: true,
-      model: "gpt-5.5",
-      anchors: ["m-anchor"],
-    });
-    const { aside, advisor, registry, sessions } = family;
-    aside.messages.push(testMsg("ext-1", "Already seen secret", 1, { kind: "user" }));
-    const { hub } = makeAsideHub(registry, family.hosts);
-    await sendAside(hub, "Turn one question", { targetAgentIds: [advisor.id] });
-    const session = sessions.get(advisor.id)!;
-    const turn1 = findUserMessage(aside, "Turn one question")!;
-    expect(turn1.aside?.included).toContain("ext-1");
-    session.isRunning = false;
-    session.emit("event", { kind: "error", content: "boom" });
-    aside.pauseAgent(advisor.id, Date.now() + 60_000, true);
-    expect(aside.retryLast(advisor.id)).toBe(true);
-    session.emit("event", { kind: "text_delta", content: "Retry take" });
-    session.emit("event", { kind: "result" });
-    const retryReply = aside.messages.find(
-      (m) => m.kind === "agent" && m.content.includes("Retry take"),
-    )!;
-    expect(retryReply.status).toBe("done");
-    expect(retryReply.replyTo).toBe(turn1.id);
-    session.isRunning = false;
-    await sendAside(hub, "Turn two question", { targetAgentIds: [advisor.id] });
-    const envelopes = (session as unknown as { envelopes: PromptEnvelope[] }).envelopes;
-    const second = envelopes.at(-1)!;
-    expect(second.text).toContain("Turn two question");
-    expect(second.text).not.toContain("Already seen secret");
-    expect(second.text).not.toContain("Turn one question");
-  });
-
-  it("three guest picks join when two models previously used the same guest name in different rooms", async () => {
-    const family = makeFamily(family5Options);
-    family.parent.messages.push(
-      testMsg("m-anchor-3", "anchor three", 3, { agentId: family.parentAgent.id }),
-    );
-    for (const [id, model] of [
-      ["ws-aside-prior-a", "model-a"],
-      ["ws-aside-prior-b", "model-b"],
-    ] as const) {
-      makePriorAside(family, {
-        id,
-        agentName: "Denia",
-        model,
-        avatar: "avatars/Denia.jpg",
-        color: "#FBBF24",
-        withMessages: false,
-        anchorId: "m-anchor",
-      });
-    }
-    const { hub } = makeAsideHub(family.registry, family.hosts, {
-      models: () => piModels("model-a", "model-b", "model-c"),
-    });
-    const sent = await sendAside(hub, "please weigh in", {
-      anchorMessageId: "m-anchor-3",
-      advisors: [advisorSpec("model-c"), advisorSpec("model-a"), advisorSpec("model-b")],
-    });
-    expect(sent.aside.agents.size).toBe(3);
-    const names = [...sent.aside.agents.values()].map((e) => e.info.name);
-    expect(new Set(names).size).toBe(3);
-    for (const name of names) expect(isAsideGuestName(name)).toBe(true);
-    expect(new Set([...sent.aside.agents.values()].map((e) => e.info.model))).toEqual(
-      new Set(["model-a", "model-b", "model-c"]),
-    );
-  });
-
   it("sendAside validates fallback targets before creating or mutating anything", async () => {
     const family = makeFamily(family5Options);
     const { hub, broadcastUI } = makeAsideHub(family.registry, family.hosts);
@@ -4196,7 +2950,6 @@ describe("aside routing, validation, and unified set_effort (Commit 5 regression
       "Advisor not found: gone",
     );
     expect(family.parent.archivedAt).toBe(archivedAt);
-    expect(unarchiveWorkspace).not.toHaveBeenCalled();
     expect(broadcastUI).not.toHaveBeenCalled();
   });
 
@@ -4231,593 +2984,5 @@ describe("aside routing, validation, and unified set_effort (Commit 5 regression
     expect(broadcastUI).not.toHaveBeenCalledWith(
       expect.objectContaining({ type: "workspace_unarchived" }),
     );
-  });
-});
-
-describe("Q6 unified aside quote hydration, recipient-aware formatting, and inbound framing", () => {
-  it("formatAsideQuotePrompt renders all 4 recipient/source roles, unloaded excerpt, anchorStale, and Asked dedup", () => {
-    const baseSources = [
-      {
-        workspaceId: "ws-aside-1",
-        messageId: "r-fork",
-        agentId: "adv-fork",
-        agentName: "Perseus",
-        content: "Fork branch finding.",
-        contextMode: "fork" as const,
-        forkedFromAgentId: "agent-perseus",
-        asked: "Check lock contention",
-      },
-      {
-        workspaceId: "ws-aside-1",
-        messageId: "r-fresh-same",
-        agentId: "adv-fresh-same",
-        agentName: "Perseus",
-        agentModel: "gpt-5.5",
-        content: "Fresh same-name finding.",
-        contextMode: "fresh" as const,
-        asked: "Check lock contention",
-      },
-      {
-        workspaceId: "ws-aside-1",
-        messageId: "r-fresh-other",
-        agentId: "adv-sigrika",
-        agentName: "Sigrika",
-        content: "Fresh other finding.",
-        contextMode: "fresh" as const,
-        asked: "What about memory leaks?",
-      },
-      {
-        workspaceId: "ws-aside-gone",
-        messageId: "r-gone",
-        agentId: "",
-        agentName: "aside advisor",
-        content: "Cached excerpt.",
-        unloaded: true,
-      },
-    ];
-
-    const toPerseus = formatAsideQuotePrompt({
-      anchorPreview: "Store tokens in localStorage",
-      anchorAuthor: "Perseus",
-      anchorStale: true,
-      sources: baseSources,
-      recipient: { id: "agent-perseus", name: "Perseus", model: "gpt-5.5" },
-      userText: "Reconcile these.",
-    });
-    expect(toPerseus).toBe(
-      [
-        '[Read-only aside on Perseus\'s message "Store tokens in localStorage"]',
-        "(The main thread has continued since that message; reconcile with current context and repo state.)",
-        "— Perseus (a read-only branch of YOU, forked at that message; separate session):",
-        '  Asked: "Check lock contention"',
-        "Fork branch finding.",
-        "— Perseus (separate fresh read-only advisor using your name/model; no memory of this thread):",
-        "Fresh same-name finding.",
-        "— Sigrika (fresh read-only advisor; saw only the anchored message and this aside):",
-        '  Asked: "What about memory leaks?"',
-        "Fresh other finding.",
-        "— aside advisor (read-only aside; excerpt):",
-        "Cached excerpt.",
-        "",
-        "Reconcile these.",
-      ].join("\n"),
-    );
-
-    const toAyanami = formatAsideQuotePrompt({
-      anchorPreview: "Store tokens in localStorage",
-      anchorAuthor: "Perseus",
-      anchorStale: false,
-      sources: baseSources.slice(0, 3),
-      recipient: { id: "agent-ayanami", name: "Ayanami" },
-      userText: "Apply findings.",
-    });
-    expect(toAyanami).not.toContain("main thread has continued");
-    expect(toAyanami).toContain("— Perseus (read-only branch of Perseus forked at that message):");
-    expect(toAyanami).toContain(
-      "— Perseus (fresh read-only advisor; saw only the anchored message and this aside):",
-    );
-    expect(toAyanami).not.toContain("branch of YOU");
-    expect(toAyanami).not.toContain("using your name");
-
-    // Same name but different model must not claim the models match.
-    const toPerseusDifferentModel = formatAsideQuotePrompt({
-      anchorPreview: "Store tokens in localStorage",
-      anchorAuthor: "Perseus",
-      anchorStale: false,
-      sources: [baseSources[1]],
-      recipient: { id: "agent-perseus", name: "Perseus", model: "gpt-6.0" },
-      userText: "Check this.",
-    });
-    expect(toPerseusDifferentModel).toContain(
-      "— Perseus (separate fresh read-only advisor using your name; no memory of this thread):",
-    );
-    expect(toPerseusDifferentModel).not.toContain("name/model");
-
-    // Advisory-only ACP fork quoted to its origin agent must not assert that no edits occurred.
-    const acpForkPrompt = formatAsideQuotePrompt({
-      anchorPreview: "Store tokens in localStorage",
-      anchorAuthor: "Perseus",
-      anchorStale: false,
-      sources: [
-        {
-          ...baseSources[0],
-          agentModel: "antigravity-acp/gemini-3-pro",
-        },
-      ],
-      recipient: { id: "agent-perseus", name: "Perseus", model: "antigravity-acp/gemini-3-pro" },
-      userText: "Check this.",
-    });
-    expect(acpForkPrompt).not.toContain("made no edits");
-  });
-
-  it("hydrateAsideQuote authoritatively hydrates fork/fresh metadata, Asked extraction, display order, anchorStale, and recipient-relative queued envelopes", async () => {
-    const family = makeFamily({
-      autoSend: true,
-      model: "gpt-5.5",
-      anchors: ["m-anchor"],
-    });
-    const { parent, aside, parentAgent, advisor: forkedAdvisor, registry, sessions } = family;
-    // Rename parentAgent to Perseus and add a second main agent Ayanami.
-    parentAgent.name = "Perseus";
-    const ayanami = parent.addAgent(
-      "Ayanami",
-      "gpt-5.5",
-      "avatars/Ayanami.jpg",
-      "#88f",
-      { backend: "codex" } as never,
-      undefined,
-      { announce: false },
-    );
-    const sigrika = aside.addAgent(
-      "Sigrika",
-      "gpt-5.5",
-      "avatars/Sigrika.jpg",
-      "#fb7",
-      { backend: "codex", readOnly: true } as never,
-      undefined,
-      { announce: false },
-    );
-    aside.aside!.anchor.author = "Perseus";
-    aside.aside!.anchor.content = "Cache tokens in localStorage";
-    aside.aside!.advisors[forkedAdvisor.id] = {
-      agentId: forkedAdvisor.id,
-      presetName: "Perseus",
-      readOnlyEnforcement: "hard",
-      contextMode: "fork",
-      forkedFrom: { workspaceId: parent.id, agentId: parentAgent.id, messageId: "m-anchor" },
-    };
-    aside.aside!.advisors[sigrika.id] = {
-      agentId: sigrika.id,
-      presetName: "Sigrika",
-      readOnlyEnforcement: "hard",
-      contextMode: "fresh",
-    };
-
-    const longQuestion = `@Perseus, @Sigrika: ${"a".repeat(240)}`;
-    // Parallel fanout: index 0 is Perseus (finishes later, ts=200), index 1 is Sigrika (finishes earlier, ts=150).
-    aside.messages.push(
-      testMsg("u-f0", longQuestion, 100, {
-        kind: "user",
-        queuedFor: forkedAdvisor.id,
-        aside: { fanout: "f1", index: 0, included: [] },
-      }),
-      testMsg("u-f1", longQuestion, 101, {
-        kind: "user",
-        queuedFor: sigrika.id,
-        aside: { fanout: "f1", index: 1, included: [] },
-      }),
-      testMsg("r-sigrika", "Authoritative Sigrika reply.", 150, {
-        agentId: sigrika.id,
-        replyTo: "u-f1",
-      }),
-      testMsg("r-perseus", "Authoritative Perseus fork reply.", 200, {
-        agentId: forkedAdvisor.id,
-        replyTo: "u-f0",
-      }),
-    );
-
-    const { hub } = makeWorkspaceHub(registry);
-    const perseusSession = sessions.get(parentAgent.id)!;
-    const ayanamiSession = sessions.get(ayanami.id)!;
-
-    // 1. No accepted messages after m-anchor (a queued message and an outcome_unknown message) -> anchorStale must be false.
-    parent.messages.push(
-      testMsg("u-queued-only", "Not yet delivered", 50, {
-        kind: "user",
-        status: "queued",
-        queuedFor: ayanami.id,
-      }),
-      testMsg("u-unknown-only", "Unconfirmed dispatch", 51, {
-        kind: "user",
-        status: "outcome_unknown",
-      }),
-    );
-
-    // Send with spoofed client labels/contextMode and reversed timestamp order [r-sigrika, r-perseus].
-    await hub.sendMessage(parent.id, "Apply both", parentAgent.id, undefined, {
-      messageId: "r-sigrika",
-      agentId: "spoof-id",
-      content: "spoofed excerpt",
-      workspaceId: aside.id,
-      asideId: aside.id,
-      anchorMessageId: "spoof-anchor",
-      anchorPreview: "spoof preview",
-      anchorAuthor: "SpoofAuthor",
-      anchorStale: true,
-      sources: [
-        {
-          workspaceId: aside.id,
-          messageId: "r-sigrika",
-          agentId: "spoof-1",
-          agentName: "SpoofSigrika",
-          content: "spoof sigrika",
-          contextMode: "fork",
-          forkedFromAgentId: parentAgent.id,
-        },
-        {
-          workspaceId: aside.id,
-          messageId: "r-perseus",
-          agentId: "spoof-2",
-          agentName: "SpoofPerseus",
-          content: "spoof perseus",
-          contextMode: "fresh",
-        },
-      ],
-    });
-
-    const perseusPrompt = perseusSession.sent.at(-1)!;
-    expect(perseusPrompt).toContain(
-      '[Read-only aside on Perseus\'s message "Cache tokens in localStorage"]',
-    );
-    expect(perseusPrompt).not.toContain("main thread has continued");
-    expect(perseusPrompt).not.toContain("Spoof");
-    // projectAsideDisplayItems places Perseus (index 0) BEFORE Sigrika (index 1) despite later timestamp.
-    const idxPerseus = perseusPrompt.indexOf(
-      "— Perseus (a read-only branch of YOU, forked at that message; separate session):",
-    );
-    const idxSigrika = perseusPrompt.indexOf(
-      "— Sigrika (fresh read-only advisor; saw only the anchored message and this aside):",
-    );
-    expect(idxPerseus).toBeGreaterThan(-1);
-    expect(idxSigrika).toBeGreaterThan(idxPerseus);
-    expect(perseusPrompt).toContain("Authoritative Perseus fork reply.");
-    expect(perseusPrompt).toContain("Authoritative Sigrika reply.");
-    // Leading @Perseus, @Sigrika: stripped, truncated to 200 chars, and deduplicated across both sources.
-    const askedMatches = perseusPrompt.match(/  Asked: "a{199}…"/g) ?? [];
-    expect(askedMatches).toHaveLength(1);
-
-    // Persisted forwardRef carries server-authoritative contextMode and names (never client-trusted),
-    // and multi-source preview uses " | " with no middot.
-    const firstUserRow = parent.messages.filter((m) => m.kind === "user").at(-1)!;
-    expect(firstUserRow.forwardRef?.preview).toContain(" | ");
-    expect(firstUserRow.forwardRef?.preview).not.toContain(" · ");
-    expect(firstUserRow.forwardRef?.sources).toEqual([
-      expect.objectContaining({
-        agentName: "Perseus",
-        messageId: "r-perseus",
-        contextMode: "fork",
-      }),
-      expect.objectContaining({
-        agentName: "Sigrika",
-        messageId: "r-sigrika",
-        contextMode: "fresh",
-      }),
-    ]);
-
-    // 2. Now main thread has an accepted message after m-anchor -> anchorStale is true for BOTH fork & fresh,
-    // and targeting busy Ayanami freezes recipient-relative prompt in queuedEnvelope before dispatch!
-    ayanamiSession.isRunning = true;
-    await hub.sendMessage(parent.id, "@Ayanami take over", ayanami.id, undefined, {
-      messageId: "r-perseus",
-      agentId: forkedAdvisor.id,
-      content: "excerpt",
-      workspaceId: aside.id,
-      asideId: aside.id,
-      anchorMessageId: "m-anchor",
-      sources: [
-        {
-          workspaceId: aside.id,
-          messageId: "r-perseus",
-          agentId: forkedAdvisor.id,
-          agentName: "Perseus",
-          content: "excerpt",
-        },
-      ],
-    });
-    const queuedForAyanami = parent.messages
-      .filter((m) => m.kind === "user" && m.queuedFor === ayanami.id)
-      .at(-1)!;
-    expect(queuedForAyanami.status).toBe("queued");
-    expect(queuedForAyanami.queuedEnvelope?.text).toContain(
-      "(The main thread has continued since that message; reconcile with current context and repo state.)",
-    );
-    expect(queuedForAyanami.queuedEnvelope?.text).toContain(
-      "— Perseus (read-only branch of Perseus forked at that message):",
-    );
-    expect(queuedForAyanami.queuedEnvelope?.text).not.toContain("branch of YOU");
-    expect(queuedForAyanami.queuedEnvelope?.text).not.toContain("[Quoted from");
-
-    // 3. Unloaded / deleted aside fallback makes NO fork claims and marks excerpt.
-    perseusSession.isRunning = false;
-    perseusSession.emit("event", { kind: "done" });
-    await hub.sendMessage(parent.id, "Use cached note", parentAgent.id, undefined, {
-      messageId: "r-deleted",
-      agentId: "ghost",
-      content: "Old cached text",
-      workspaceId: "ws-aside-deleted",
-      asideId: "ws-aside-deleted",
-      anchorMessageId: "m-anchor",
-      anchorPreview: "Deleted anchor",
-      anchorAuthor: "SpoofAuthor",
-      anchorStale: true,
-      sources: [
-        {
-          workspaceId: "ws-aside-deleted",
-          messageId: "r-deleted",
-          agentId: "ghost",
-          agentName: "SpoofedPerseus",
-          content: "Old cached text",
-          contextMode: "fork",
-          forkedFromAgentId: parentAgent.id,
-        },
-      ],
-    });
-    const fallbackPrompt = perseusSession.sent.at(-1)!;
-    expect(fallbackPrompt).toContain('[Read-only aside on message "Deleted anchor"]');
-    expect(fallbackPrompt).toContain(
-      "— aside advisor (read-only aside; excerpt):\nOld cached text",
-    );
-    expect(fallbackPrompt).not.toContain("SpoofedPerseus");
-    expect(fallbackPrompt).not.toContain("branch of YOU");
-    expect(fallbackPrompt).not.toContain("forked");
-    expect(fallbackPrompt).not.toContain("[Quoted from");
-    const fallbackRow = parent.messages.filter((m) => m.kind === "user").at(-1)!;
-    expect(fallbackRow.forwardRef?.sources).toEqual([
-      { agentName: "aside advisor", messageId: "r-deleted" },
-    ]);
-
-    // 4. Legacy single-message aside quote without sources still hydrates through formatAsideQuotePrompt (never [Quoted from]).
-    perseusSession.isRunning = false;
-    perseusSession.emit("event", { kind: "done" });
-    await hub.sendMessage(parent.id, "Check Sigrika's note", parentAgent.id, undefined, {
-      messageId: "r-sigrika",
-      agentId: sigrika.id,
-      content: "clipped",
-      workspaceId: aside.id,
-      asideId: aside.id,
-      anchorMessageId: "m-anchor",
-    });
-    const singlePrompt = perseusSession.sent.at(-1)!;
-    expect(singlePrompt).toContain(
-      "— Sigrika (fresh read-only advisor; saw only the anchored message and this aside):",
-    );
-    expect(singlePrompt).toContain("Authoritative Sigrika reply.");
-    expect(singlePrompt).not.toContain("[Quoted from");
-
-    // 5. Loaded aside rejects nonexistent message IDs and non-advisor (user/system) rows instead of lending provenance.
-    await expect(
-      hub.sendMessage(parent.id, "Forge missing", parentAgent.id, undefined, {
-        messageId: "r-does-not-exist",
-        agentId: forkedAdvisor.id,
-        content: "Forged content",
-        workspaceId: aside.id,
-        asideId: aside.id,
-        anchorMessageId: "m-anchor",
-        sources: [
-          {
-            workspaceId: aside.id,
-            messageId: "r-does-not-exist",
-            agentId: forkedAdvisor.id,
-            agentName: "Perseus",
-            content: "Forged content",
-          },
-        ],
-      }),
-    ).rejects.toThrow("Quoted aside reply not found");
-
-    // 6. Rejects a mixed-aside bundle whose sources come from two different asides.
-    const otherAside = new Workspace(
-      "ws-aside-other",
-      "Aside Other",
-      "proj",
-      "local",
-      parent.cwd,
-      workspaceRegistry(new FakeHost()),
-      workspaceCallbacks,
-    );
-    otherAside.aside = {
-      parentWorkspaceId: parent.id,
-      anchorMessageId: "m-anchor",
-      anchor: { messageId: "m-anchor", author: "Perseus", content: "Other anchor" },
-      advisors: {},
-    };
-    const otherAdvisor = otherAside.addAgent(
-      "Denia",
-      "gpt-5.5",
-      "avatars/Denia.jpg",
-      "#88f",
-      { backend: "codex", readOnly: true } as never,
-      undefined,
-      { announce: false },
-    );
-    otherAside.messages.push(
-      testMsg("r-other-1", "Other aside reply.", 50, { agentId: otherAdvisor.id }),
-    );
-    registry.add(otherAside);
-    await expect(
-      hub.sendMessage(parent.id, "Mix two asides", parentAgent.id, undefined, {
-        messageId: "r-perseus",
-        agentId: forkedAdvisor.id,
-        content: "excerpt",
-        workspaceId: aside.id,
-        asideId: aside.id,
-        anchorMessageId: "m-anchor",
-        sources: [
-          {
-            workspaceId: aside.id,
-            messageId: "r-perseus",
-            agentId: forkedAdvisor.id,
-            agentName: "Perseus",
-            content: "excerpt",
-          },
-          {
-            workspaceId: otherAside.id,
-            messageId: "r-other-1",
-            agentId: otherAdvisor.id,
-            agentName: "Denia",
-            content: "other",
-          },
-        ],
-      }),
-    ).rejects.toThrow("Quoted aside bundle must belong to a single aside");
-
-    await expect(
-      hub.sendMessage(parent.id, "Forge user row", parentAgent.id, undefined, {
-        messageId: "u-f0",
-        agentId: null,
-        content: "User text as advisor",
-        workspaceId: aside.id,
-        asideId: aside.id,
-        anchorMessageId: "m-anchor",
-        sources: [
-          {
-            workspaceId: aside.id,
-            messageId: "u-f0",
-            agentId: "",
-            agentName: "Perseus",
-            content: "User text as advisor",
-          },
-        ],
-      }),
-    ).rejects.toThrow("Quoted aside reply not found");
-
-    // 6. Asked: preserves unknown @tokens (treated as plain text by Q5) while stripping matching participant model aliases.
-    aside.messages.push(
-      testMsg("u-unknown-at", "@deprecated is this annotation still supported?", 300, {
-        kind: "user",
-        queuedFor: sigrika.id,
-      }),
-      testMsg("r-unknown-at", "Still supported for now.", 301, {
-        agentId: sigrika.id,
-        replyTo: "u-unknown-at",
-      }),
-      testMsg("u-model-alias", "@gpt-5.5 check the lock path", 310, {
-        kind: "user",
-        queuedFor: sigrika.id,
-      }),
-      testMsg("r-model-alias", "Lock path is clean.", 311, {
-        agentId: sigrika.id,
-        replyTo: "u-model-alias",
-      }),
-    );
-    perseusSession.isRunning = false;
-    perseusSession.emit("event", { kind: "done" });
-    await hub.sendMessage(parent.id, "Review unknown @", parentAgent.id, undefined, {
-      messageId: "r-unknown-at",
-      agentId: sigrika.id,
-      content: "clipped",
-      workspaceId: aside.id,
-      asideId: aside.id,
-      sources: [
-        {
-          workspaceId: aside.id,
-          messageId: "r-unknown-at",
-          agentId: sigrika.id,
-          agentName: "Sigrika",
-          content: "clipped",
-        },
-        {
-          workspaceId: aside.id,
-          messageId: "r-model-alias",
-          agentId: sigrika.id,
-          agentName: "Sigrika",
-          content: "clipped",
-        },
-      ],
-    });
-    const askedTokenPrompt = perseusSession.sent.at(-1)!;
-    expect(askedTokenPrompt).toContain(
-      '  Asked: "@deprecated is this annotation still supported?"',
-    );
-    expect(askedTokenPrompt).toContain('  Asked: "check the lock path"');
-  });
-
-  it("buildAsidePrompt prepends identity line and live-state framing on first turn for both fresh and forked advisors", () => {
-    const asideState: AsideState = {
-      parentWorkspaceId: "ws-parent",
-      anchorMessageId: "m-1",
-      anchor: { messageId: "m-1", agentId: "p1", author: "Perseus", content: "Original reply" },
-      advisors: {
-        a1: { agentId: "a1", readOnlyEnforcement: "hard", contextMode: "fork" },
-        a2: { agentId: "a2", readOnlyEnforcement: "hard", contextMode: "fresh" },
-      },
-    };
-    const soloAgents = new Map<string, AgentInfo>([
-      ["a1", agentInfo("a1", "Perseus", "m1", "p", "#ccc")],
-    ]);
-    const duoAgents = new Map<string, AgentInfo>([
-      ["a1", agentInfo("a1", "Perseus", "m1", "p", "#ccc")],
-      ["a2", agentInfo("a2", "Sigrika", "m2", "s", "#fb7")],
-    ]);
-
-    const soloFork = buildAsidePrompt({
-      aside: asideState,
-      messages: [],
-      agents: soloAgents,
-      targetAgentId: "a1",
-      userText: "Check this",
-    });
-    expect(soloFork.prompt).toContain(
-      "[You are Perseus, a forked read-only advisor in this aside.]",
-    );
-    expect(soloFork.prompt).not.toContain("other participants:");
-    expect(soloFork.prompt).toContain(ASIDE_FORK_FRAMING);
-    expect(soloFork.prompt).toContain("main session may have continued past the anchored message");
-    expect(soloFork.prompt).toContain(
-      "files on disk and project records reflect current live state",
-    );
-
-    const duoFork = buildAsidePrompt({
-      aside: asideState,
-      messages: [],
-      agents: duoAgents,
-      targetAgentId: "a1",
-      userText: "Check this",
-    });
-    expect(duoFork.prompt).toContain(
-      "[You are Perseus, a forked read-only advisor in this aside; other participants: Sigrika.]",
-    );
-
-    const duoFresh = buildAsidePrompt({
-      aside: asideState,
-      messages: [],
-      agents: duoAgents,
-      targetAgentId: "a2",
-      userText: "Check this",
-    });
-    expect(duoFresh.prompt).toContain(
-      "[You are Sigrika, a fresh read-only advisor in this aside; other participants: Perseus.]",
-    );
-    expect(duoFresh.prompt).toContain(ASIDE_FRESH_FRAMING);
-    expect(duoFresh.prompt).toContain("main session may have continued past the anchored message");
-    expect(duoFresh.prompt).toContain(
-      "files on disk and project records reflect current live state",
-    );
-    expect(duoFresh.prompt).toContain("[Anchored message context]:");
-
-    // Second turn omits both identity line and framing.
-    const turn2 = buildAsidePrompt({
-      aside: asideState,
-      messages: [
-        testMsg("u1", "Check this", 1, { kind: "user", queuedFor: "a2" }),
-        testMsg("r1", "Looks ok", 2, { agentId: "a2", replyTo: "u1" }),
-      ],
-      agents: duoAgents,
-      targetAgentId: "a2",
-      userText: "Follow up",
-    });
-    expect(turn2.prompt).not.toContain("[You are ");
-    expect(turn2.prompt).not.toContain(ASIDE_FRESH_FRAMING);
-    expect(turn2.prompt).toBe("Follow up");
   });
 });

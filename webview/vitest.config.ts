@@ -12,20 +12,13 @@ export default defineConfig({
     // Required for @testing-library/react's automatic DOM cleanup between tests.
     globals: true,
     tags: [
+      { name: "mixed-tier", description: "Fast selects tagged cases in this file" },
+      { name: "fast", description: "A Fast regression in a mixed-tier file" },
       { name: "history-stress", description: "Large transcript paging for Slow and CI" },
-      {
-        name: "app-detail",
-        description: "Secondary panels, telemetry and render cost for Slow and CI",
-      },
     ],
     include: ["tests/**/*.test.{ts,tsx}"],
     exclude: [...configDefaults.exclude, "tests/browser/**"],
-    // Otherwise every stylesheet reads as empty, even with ?raw.
-    css: {
-      include: [
-        /(?:styles|BoardPage|UsageDashboard|UsageOverview)\.css/,
-        /sarasa-mono-sc\/[\w-]+\/result\.css/,
-      ],
-    },
+    // jsdom needs the rendered ranking layout to compute accessible button names.
+    css: { include: [/UsageOverview\.css$/] },
   },
 });

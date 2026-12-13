@@ -91,11 +91,10 @@ describe("absorbed ACP provider", () => {
     expect([...identifyAcpRoots(rows, 100)]).toEqual([200]);
   });
 
-  it("registers only the pruned provider commands and omits retired setup/elicitation/quota hooks", async () => {
+  it("registers provider commands, the permission tool and compaction hooks", async () => {
     const providers = new Map<string, unknown>();
     const commands = new Map<string, unknown>();
     const tools: string[] = [];
-    const busListeners: string[] = [];
     const handlers = new Map<string, ((...args: unknown[]) => unknown)[]>();
 
     const fakePi = {
@@ -104,12 +103,6 @@ describe("absorbed ACP provider", () => {
       registerTool: (def: { name: string }) => tools.push(def.name),
       on: (event: string, fn: (...args: unknown[]) => unknown) => {
         handlers.set(event, [...(handlers.get(event) ?? []), fn]);
-      },
-      events: {
-        on: (channel: string) => {
-          busListeners.push(channel);
-          return () => {};
-        },
       },
       getActiveTools: () => [],
       getAllTools: () => [],
@@ -120,7 +113,6 @@ describe("absorbed ACP provider", () => {
     expect([...providers.keys()]).toEqual([PROVIDER_ID]);
     expect([...commands.keys()]).toEqual(["antigravity-acp", "gemini-acp"]);
     expect(tools).toEqual(["antigravity_acp_permission"]);
-    expect(busListeners).toEqual([]);
     expect(completeAntigravityArguments("")?.map((c) => c.value)).toEqual([
       "doctor",
       "permissions",

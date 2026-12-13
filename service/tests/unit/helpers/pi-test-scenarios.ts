@@ -16,7 +16,7 @@ export function piSessionTestFiles(prefix: string) {
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
   });
-  return { cleanup, tempDir: () => testDirectory(prefix) };
+  return { cleanup, tempDir: () => fs.realpathSync(testDirectory(prefix)) };
 }
 
 export function piTestConfig(dir: string, workspaceId: string, agentId: string): SessionConfig {

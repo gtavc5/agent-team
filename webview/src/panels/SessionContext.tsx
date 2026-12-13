@@ -1649,7 +1649,13 @@ export function SessionContext({ workspaceId, connected, agents, maximized }: Se
                             >
                               <span className="ctx-item-chev">{exp ? "▼" : "▶"}</span>
                               <span className="ctx-tool-pill">
-                                {it.ok === false && <span className="ctx-err-dot" />}
+                                {it.ok === false && (
+                                  <span
+                                    className="ctx-err-dot"
+                                    role="img"
+                                    aria-label="Tool error"
+                                  />
+                                )}
                                 {it.tag}
                               </span>
                               <span className="ctx-item-label" title={it.label}>

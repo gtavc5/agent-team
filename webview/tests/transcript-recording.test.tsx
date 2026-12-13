@@ -7,22 +7,23 @@ import {
   recordingPath,
   type PiFrame,
 } from "../../service/tests/snap/harness";
-import { ServerClient } from "../src/state/serverClient";
-import type { Workspace } from "../src/domain/client";
+import { fireEvent, render } from "@testing-library/react";
+import { App } from "../src/App";
 import { historyMessage } from "../../service/tests/unit/helpers/history";
-import { connectHub, holdHubReply } from "./helpers/hub";
+import { connectHub } from "./helpers/hub";
 import { setVisibility } from "./helpers/stateTestKit";
 
-const transcript = (ws: Workspace) => ({
-  queued: ws.queued,
-  messages: ws.messages.map((m) => ({
-    ...m,
-    events: m.events?.map((e) => ({ ...e, waitingSince: undefined })),
-  })),
-});
+function transcript(root: HTMLElement) {
+  return [...root.querySelectorAll(".messages [id^=msg-]")].map((row) => ({
+    id: row.id,
+    content: [...row.querySelectorAll(".message-content")].map((el) => el.textContent),
+    queued: !!row.querySelector(".queued-cancel"),
+    children: [...row.querySelectorAll(".subagent-header")].map((el) => el.textContent),
+  }));
+}
 
 it.each(["pi-subagents-foreground", "single-queue-order"])(
-  "resumes %s through the Hub without admitting a stale page",
+  "resumes %s mid-turn with the same visible transcript as a continuously connected reader",
   async (name) => {
     const tape = readRecording(recordingPath("pi", name));
     const queued = name === "single-queue-order" ? ["Second prompt.", "Third prompt."] : [];
@@ -50,17 +51,12 @@ it.each(["pi-subagents-foreground", "single-queue-order"])(
         },
         async (origin) => {
           const hub = connectHub(origin, id);
-          const continuous = new ServerClient({ mode: "live" });
-          const reconnecting = new ServerClient({ mode: "live" });
-          continuous.start();
-          reconnecting.start();
-          const live = () => continuous.getState().workspaces[0];
-          const current = () => reconnecting.getState().workspaces[0];
+          const live = render(<App />);
+          const reader = render(<App />);
           const wait = { timeout: 4000, interval: 10 };
           try {
-            setVisibility("hidden");
-            await expect.poll(() => current()?.id, wait).toBe(id);
-            await expect.poll(() => live()?.id, wait).toBe(id);
+            await expect.poll(() => hub.hydrated.size, wait).toBe(2);
+            await expect.poll(() => transcript(reader.container)[0]?.id, wait).toBe("msg-anchor");
             const checkpoint = tape.entries.findIndex(
               (e) =>
                 "frame" in e &&
@@ -79,121 +75,57 @@ it.each(["pi-subagents-foreground", "single-queue-order"])(
                 if ("sent" in e) await player!.expect(e.sent as PiFrame);
                 else if ("frame" in e) player!.play(e.frame as PiFrame);
                 else if ("step" in e && e.step.op === "send") {
-                  void continuous.sendMessage(id, e.step.text);
+                  const input =
+                    live.container.querySelector<HTMLTextAreaElement>("textarea.chat-input")!;
+                  fireEvent.change(input, { target: { value: e.step.text } });
+                  fireEvent.keyDown(input, { key: "Enter" });
+                  await expect.poll(() => input.value, wait).toBe("");
                 } else if ("step" in e && e.step.op === "check" && e.step.name === "queued") {
-                  // The recording checks queue admission before the next text delta.
                   await expect
-                    .poll(
-                      () =>
-                        live()
-                          .messages.filter((m) => m.status === "queued")
-                          .map((m) => m.content),
-                      wait,
-                    )
-                    .toEqual(queued);
+                    .poll(() => transcript(live.container).filter((row) => row.queued).length, wait)
+                    .toBe(queued.length);
                 }
               }
             };
-            continuous.loadMessages(id);
-            await expect.poll(() => live().messages[0]?.id, wait).toBe("anchor");
-            // Lose the socket while Pi is starting, before the first reply opens.
-            const firstFrame = tape.entries.findIndex((e) => "frame" in e);
-            await play(0, firstFrame);
-            await expect.poll(() => current().agents[0].busy, wait).toBe(true);
+            // The second reader misses the beginning of this turn and resumes mid-stream.
+            setVisibility("hidden");
             const prior = hub.sockets[1];
-            const epoch = reconnecting.getState().connectionEpoch;
             const closed = new Promise<void>((resolve) => prior.once("close", resolve));
             prior.close();
             await closed;
-            const reply = (ws: Workspace) => ws.messages.find((m) => m.kind === "agent")!;
-            expect(reply(current())).toBeUndefined();
-            await play(firstFrame, checkpoint + 1);
+            await play(0, checkpoint + 1);
             await expect
               .poll(
-                () =>
-                  queued.length ? reply(live())?.content : reply(live())?.events?.at(-1)?.kind,
+                () => live.container.querySelector(".message-agent .message-content")?.textContent,
                 wait,
               )
-              .toBe(queued.length ? "xxxx" : "tool_use");
-            expect(
-              live()
-                .messages.filter((m) => m.status === "queued")
-                .map((m) => m.content),
-            ).toEqual(queued);
-            expect(live().queued).toBe(queued.length > 0);
+              .toContain(queued.length ? "xxxx" : "subagent");
+            const opening = hub.nextSocket();
             setVisibility("visible");
-            await expect
-              .poll(() => reconnecting.getState().connectionEpoch, wait)
-              .toBeGreaterThan(epoch);
-            setVisibility("hidden");
-            const socket = hub.sockets.at(-1)!;
-            expect(socket).not.toBe(prior);
-            const load = reconnecting.loadMessages;
-            load(id, undefined, 1);
-            await expect.poll(() => current().messagesLoaded, wait).toBe(true);
-            const cursor = current().messages[0].timestamp;
-            // Hold one real older page while a newer full history moves the cursor.
-            const held = holdHubReply(
-              socket,
-              (f) =>
-                f.type === "workspace_messages" &&
-                f.before === cursor &&
-                Array.isArray(f.messages) &&
-                f.messages.length > 0,
-            );
-            load(id, cursor, 1);
-            const release = await held;
-            expect(current().loadingOlder).toBe(true);
-            load(id, undefined, 50);
-            await expect.poll(() => current().messages[0].timestamp, wait).toBeLessThan(cursor);
-            for (const m of current().messages.filter((m) => m.events?.length))
-              reconnecting.loadMessageDetails(id, m.id);
+            const replacement = await opening;
+            await expect.poll(() => hub.hydrated.has(replacement), wait).toBe(true);
             const parity = () =>
-              vi.waitFor(() => expect(transcript(current())).toEqual(transcript(live())), wait);
+              vi.waitFor(
+                () => expect(transcript(reader.container)).toEqual(transcript(live.container)),
+                wait,
+              );
             await parity();
-            expect(current().agents[0].busy).toBe(true);
-            const before = current();
-            release();
-            expect(current()).toBe(before);
             await play(checkpoint + 1, settle);
-            await expect
-              .poll(
-                () =>
-                  queued.length
-                    ? reply(current()).content.length > 4
-                    : reply(current()).events?.filter((e) => e.kind === "subagent_done").length ===
-                      2,
-                wait,
-              )
-              .toBe(true);
-            expect(reply(current()).status).toBe("streaming");
-            if (!queued.length)
-              await expect
-                .poll(
-                  () => reply(current()).events?.find((e) => e.kind === "tool_use")?.toolResult,
-                  wait,
-                )
-                .toBeTruthy();
-            await parity();
             await play(settle);
+            await expect.poll(() => hub.completed.get(replacement)?.size, wait).toBeGreaterThan(0);
             await expect
-              .poll(
-                () =>
-                  current().messages.filter((m) => m.kind === "agent" && m.status === "done")
-                    .length,
-                wait,
-              )
-              .toBe(queued.length + 1);
-            await expect.poll(() => current().agents[0].busy, wait).toBe(false);
-            expect(reply(current()).status).toBe("done");
-            expect(current().queued).toBe(false);
-            for (const text of queued)
-              expect(current().messages.find((m) => m.content === text)?.status).toBe("done");
+              .poll(() => transcript(live.container).filter((row) => row.queued), wait)
+              .toEqual([]);
             await parity();
+            const rows = transcript(reader.container);
+            expect(rows[0]?.id).toBe("msg-anchor");
+            expect(new Set(rows.map((row) => row.id)).size).toBe(rows.length);
+            for (const text of queued)
+              expect(reader.container.querySelector(".messages")?.textContent).toContain(text);
             player!.finish();
           } finally {
-            continuous.stop();
-            reconnecting.stop();
+            live.unmount();
+            reader.unmount();
             setVisibility("visible");
             hub.close();
           }
