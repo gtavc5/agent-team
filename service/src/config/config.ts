@@ -31,8 +31,12 @@ export interface WorkspaceConfig {
   // "Archived" section. 0 disables the sweep.
   archive_after_days: number;
   agent_schedule: boolean;
+  idle_retire_seconds: number;
+  max_live_backends: number;
 }
 
+export const DEFAULT_IDLE_RETIRE_SECONDS = 600;
+export const DEFAULT_MAX_LIVE_BACKENDS = 4;
 export const DEFAULT_ARCHIVE_AFTER_DAYS = 14;
 
 export interface AuthConfig {
@@ -85,6 +89,13 @@ const serverFieldsSchema = z.object({
 const workspaceSchema = z.object({
   archive_after_days: z.number().finite().min(0).catch(DEFAULT_ARCHIVE_AFTER_DAYS),
   agent_schedule: z.boolean().default(false),
+  idle_retire_seconds: z
+    .number()
+    .int()
+    .nonnegative()
+    .max(2_147_483)
+    .default(DEFAULT_IDLE_RETIRE_SECONDS),
+  max_live_backends: z.number().int().nonnegative().max(1024).default(DEFAULT_MAX_LIVE_BACKENDS),
 });
 
 const telemetrySchema = tomlTableSchema("must be a table").pipe(

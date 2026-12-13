@@ -170,7 +170,13 @@ export interface HostSessionHandle extends EventEmitter {
   interrupt?(): Promise<boolean>;
   readonly interruptPending?: boolean;
   setPanelTools?(tools: PanelToolset | null): void;
-  setPiConfig?(config: Pick<SessionConfig, "piPackages" | "piExcludePackages" | "piOffline">): void;
+  setIdleRetireSeconds?(seconds: number): void;
+  setPiConfig?(
+    config: Pick<
+      SessionConfig,
+      "piPackages" | "piExcludePackages" | "piOffline" | "piAcpBindingIdleMs"
+    >,
+  ): void;
   stopTask?(taskId: string): Promise<void>;
   getState(): SessionState;
   getContextUsage?(): Promise<Record<string, unknown> | null>;

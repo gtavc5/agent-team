@@ -20,7 +20,6 @@ export interface QuotaSnapshot {
   reason?:
     | "not configured"
     | "waiting for ACP setup"
-    | "waiting for Pi session"
     | "checking usage"
     | "usage unavailable"
     | "no quota adapter";

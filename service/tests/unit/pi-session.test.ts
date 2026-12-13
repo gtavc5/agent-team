@@ -6,7 +6,7 @@ import { performance } from "node:perf_hooks";
 import { emptyUsage } from "./fakes";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ccpaObservation } from "../../src/acp-proxy/limit-evidence";
 import { classifyNetworkFailure } from "../../src/session/network-failure";
 import { ACP_PREPARE_STEP } from "../../src/acp-provider/constants";
@@ -16,6 +16,7 @@ import type { SessionEventMeta } from "../../src/session/handle";
 import { PiRpcResponseError } from "../../src/session/pi-rpc";
 import { GeminiPoolRouter } from "../../src/quota/gemini-pools";
 import { replayNeedsCompaction } from "../../src/session/pi-replay-context";
+import { BackendLifecycleCoordinator } from "../../src/session/backend-lifecycle";
 import { PiSession } from "../../src/session/pi";
 import { readLifecycle } from "../../src/session/lifecycle";
 import {
@@ -88,6 +89,11 @@ function assistantEnd(
   stopReason = "stop",
   fields?: {
     errorMessage?: string;
+    diagnostics?: Array<{
+      type: string;
+      timestamp: number;
+      error: { code: string; message: string };
+    }>;
     provider?: string;
     model?: string;
     api?: string;
@@ -162,15 +168,20 @@ it("resumes the exact saved Pi leaf without sending a new prompt", async () => {
 
 describe("ACP binding idle timeout", () => {
   it.each([
-    [undefined, "600000"],
-    ["5000", "5000"],
-  ] as const)("defaults to 600000 ms with environment override %s", async (override, expected) => {
-    const { session, factory } = harness({
-      options: { env: { PI_ANTIGRAVITY_BINDING_IDLE_MS: override } },
-    });
-    await session.ensureStarted();
-    expect(factory.mock.lastCall![0].env?.PI_ANTIGRAVITY_BINDING_IDLE_MS).toBe(expected);
-  });
+    [undefined, undefined, "300000"],
+    [45000, undefined, "45000"],
+    [45000, "5000", "5000"],
+  ] as const)(
+    "applies timeout %s with environment override %s",
+    async (piAcpBindingIdleMs, override, expected) => {
+      const { session, factory } = harness({
+        config: { piAcpBindingIdleMs },
+        options: { env: { PI_ANTIGRAVITY_BINDING_IDLE_MS: override } },
+      });
+      await session.ensureStarted();
+      expect(factory.mock.lastCall![0].env?.PI_ANTIGRAVITY_BINDING_IDLE_MS).toBe(expected);
+    },
+  );
 });
 
 describe("Pi question deadlines", () => {
@@ -257,6 +268,208 @@ it("awaits startup RPC shutdown before disposal resolves", async () => {
   expect(stop).toHaveBeenCalledOnce();
 });
 
+describe("Pi idle retirement", { tags: ["fast"] }, () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    PiSession.hooks = { idleTimeoutMs: 40 };
+  });
+  afterEach(() => {
+    PiSession.hooks = null;
+    vi.useRealTimers();
+  });
+
+  it("retires quietly after stats settle and resumes the persisted file on send", async () => {
+    const h = harness({ retire: {}, holdCommand: "get_session_stats" });
+    const errors: StreamEvent[] = [];
+    h.session.on("event", (event: StreamEvent) => {
+      if (event.kind === "error") errors.push(event);
+    });
+    await h.session.send("first");
+    readRecordedPrompt(h.emit);
+    await vi.advanceTimersByTimeAsync(80);
+    expect(h.clients[0].end).not.toHaveBeenCalled();
+    finishRecordedAssistant(h.emit);
+    await vi.advanceTimersByTimeAsync(80);
+    const first = h.clients[0];
+    expect(first.end).not.toHaveBeenCalled();
+    first.respond(requests(first.wire, "get_session_stats")[0], {});
+    await vi.advanceTimersByTimeAsync(40);
+    expect(first.end).toHaveBeenCalledOnce();
+    expect(h.session.backendLive).toBe(false);
+    await expect(h.session.send("next")).resolves.toEqual({ disposition: "started" });
+    expect(h.factory.mock.lastCall![0].args).toEqual(
+      expect.arrayContaining(["--session", first.sessionFile]),
+    );
+    expect(errors).toEqual([]);
+  });
+
+  it("retains the id but never persists a pre-turn path Pi has not created", async () => {
+    const h = harness({ retire: {} });
+    // The wire harness normally writes a header eagerly, unlike Pi before turn one.
+    const spawn = h.factory.getMockImplementation()!;
+    h.factory.mockImplementationOnce((options) => {
+      const rpc = spawn(options);
+      fs.unlinkSync(h.clients[0].sessionFile);
+      return rpc;
+    });
+    await h.session.ensureStarted();
+    const id = h.session.sessionId!;
+    expect(h.session.getState().sessionFile).toBeNull();
+    await vi.advanceTimersByTimeAsync(40);
+    expect(h.session.backendLive).toBe(false);
+    expect(h.session.getState().sessionFile).toBeNull();
+    await expect(h.session.send("first")).resolves.toEqual({ disposition: "started" });
+    const args = h.factory.mock.lastCall![0].args!;
+    expect(args).not.toContain("--session");
+    expect(args).toContain("--session-dir");
+    expect(args[args.indexOf("--session-id") + 1]).toBe(id);
+  });
+
+  it("protects goals and extension dialogs until both clear", async () => {
+    const { session, emit } = harness({ retire: {} });
+    await session.ensureStarted();
+    session.setGoal("keep working");
+    await vi.advanceTimersByTimeAsync(80);
+    expect(session.backendLive).toBe(true);
+    emit({ type: "extension_ui_request", id: "ui", method: "confirm", title: "Continue?" });
+    session.setGoal(null);
+    await vi.advanceTimersByTimeAsync(80);
+    expect(session.backendLive).toBe(true);
+    expect(session.respondToUiDialog("ui", { requestId: "ui", confirmed: true })).toBe("accepted");
+    await vi.advanceTimersByTimeAsync(40);
+    expect(session.backendLive).toBe(false);
+  });
+
+  it("starts the idle clock only after the last async child settles", async () => {
+    const h = harness({
+      retire: {},
+      state(config) {
+        const state = confirmed(config);
+        fs.writeFileSync(
+          path.join(config.cwd, "status.json"),
+          JSON.stringify({
+            sessionId: state.sessionFile,
+            runId: "run",
+            steps: [{ status: "running" }],
+          }),
+        );
+        return {
+          ...state,
+          asyncTasks: [{ runId: "run", asyncDir: config.cwd, taskId: "pi:run/step%3A0" }],
+        };
+      },
+    });
+    await h.session.ensureStarted();
+    await vi.advanceTimersByTimeAsync(80);
+    expect(h.session.runState).toBe("waiting");
+    expect(h.session.backendLive).toBe(true);
+    fs.unlinkSync(path.join(h.dir, "status.json"));
+    await h.register.mock.calls[0][0].onReconnect!();
+    expect(h.session.runState).toBe("idle");
+    await vi.advanceTimersByTimeAsync(40);
+    expect(h.session.backendLive).toBe(false);
+  });
+
+  it("waits for in-flight retirement before writing to a fresh process", async () => {
+    const h = harness({ retire: {} });
+    await h.session.ensureStarted();
+    const { rpc, wire } = h.clients[0];
+    const release = deferred();
+    const retire = rpc.retire.bind(rpc);
+    const retireSpy = vi
+      .spyOn(rpc, "retire")
+      .mockImplementation(() => release.promise.then(retire));
+    await vi.advanceTimersByTimeAsync(40);
+    expect(retireSpy).toHaveBeenCalledOnce();
+    const send = h.session.send("racing");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(h.clients).toHaveLength(1);
+    release.resolve();
+    await expect(send).resolves.toEqual({ disposition: "started" });
+    expect(promptTexts(wire)).toEqual([]);
+    expect(promptTexts(h.clients[1].wire)).toHaveLength(1);
+  });
+
+  it("evicts only the oldest eligible process at 30 seconds without another event", async () => {
+    PiSession.hooks = null;
+    const lines: string[] = [];
+    const cap = new BackendLifecycleCoordinator({
+      idleRetireSeconds: 0,
+      maxLiveBackends: 4,
+      log: (line) => lines.push(line),
+    });
+    cleanup.push(() => cap.close());
+    const [recent, busy, goal, dialog, oldest] = Array.from({ length: 5 }, (_, i) => {
+      const h = harness({ retire: {} });
+      cap.track(h.session, { workspaceId: `ws${i}`, agentId: "a", backend: "pi" });
+      return h;
+    });
+    await oldest.session.ensureStarted();
+    await busy.session.send("private prompt");
+    goal.session.setGoal("private goal");
+    await goal.session.ensureStarted();
+    await dialog.session.ensureStarted();
+    dialog.emit({ type: "extension_ui_request", id: "ui", method: "confirm", title: "Continue?" });
+    await vi.advanceTimersByTimeAsync(10_000);
+    await recent.session.ensureStarted();
+    await vi.advanceTimersByTimeAsync(19_999);
+    expect(cap.liveCount).toBe(5);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(cap.liveCount).toBe(4);
+    expect(oldest.session.backendLive).toBe(false);
+    expect(lines).toHaveLength(6);
+    expect(lines[0]).toMatch(
+      /^\[backend\] spawn pi ws=ws4 agent=a mode=cold startupMs=\d+ live=1$/,
+    );
+    expect(lines.at(-1)).toBe(
+      "[backend] retire pi ws=ws4 agent=a reason=lru_cap idleSec=30.0 live=4",
+    );
+    expect(lines.join("\n")).not.toMatch(/private|[\\/]/);
+
+    // With several eligible processes, order by idle time, not registration order.
+    cap.configure({ idleRetireSeconds: 0, maxLiveBackends: 0 });
+    await oldest.session.ensureStarted();
+    await vi.advanceTimersByTimeAsync(1);
+    goal.session.setGoal(null);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(cap.liveCount).toBe(5);
+    cap.configure({ idleRetireSeconds: 0, maxLiveBackends: 3 });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(cap.liveCount).toBe(3);
+    expect(recent.session.backendLive).toBe(false);
+    expect(oldest.session.backendLive).toBe(false);
+    expect(goal.session.backendLive).toBe(true);
+  });
+
+  it.each(["exit", "timeout"] as const)(
+    "contains double-fault retire (%s) and shutdown failures without an unhandled rejection",
+    async (fault) => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown) => unhandled.push(reason);
+      process.on("unhandledRejection", onUnhandled);
+      try {
+        const h = harness(fault === "exit" ? { retire: { code: 1 } } : undefined);
+        await h.session.ensureStarted();
+        if (fault === "timeout") {
+          vi.spyOn(h.clients[0].rpc, "retire").mockRejectedValueOnce(new Error("retire timed out"));
+        }
+        vi.spyOn(h.clients[0].rpc, "shutdown").mockRejectedValueOnce(new Error("shutdown failed"));
+        await vi.advanceTimersByTimeAsync(40);
+        await Promise.resolve();
+        expect(unhandled).toEqual([]);
+        expect(warn).toHaveBeenCalled();
+        expect(h.session.backendLive).toBe(false);
+        expect(h.session.deployBusy).toBe(false);
+        await expect(h.session.send("recover")).resolves.toEqual({ disposition: "started" });
+        expect(h.clients).toHaveLength(2);
+      } finally {
+        process.off("unhandledRejection", onUnhandled);
+      }
+    },
+  );
+});
+
 describe("Pi deployment retirement", () => {
   it("holds a busy turn and can start a replacement after clean idle retirement", async () => {
     const active = harness({ retire: {} });
@@ -312,6 +525,103 @@ describe("Pi deployment retirement", () => {
     });
     await expect(session.retireIdleProcess(lease.signal)).rejects.toThrow("seal revoked");
   });
+
+  it(
+    "closes a half-dead idle Pi process after deploy retireOnEof timeout without wedging retries or sends",
+    { tags: ["fast"] },
+    async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const { session, clients } = harness({ retire: { ignoreEof: true } });
+      try {
+        await session.ensureStarted();
+        const shutdown = vi.spyOn(clients[0].rpc, "shutdown").mockImplementation(() => {
+          clients[0].exit?.(0);
+          return Promise.resolve();
+        });
+
+        const retiring = session.retireIdleProcess(new AbortController().signal);
+        const caught = retiring.catch((error: unknown) => error);
+        await vi.advanceTimersByTimeAsync(5000);
+        expect(await caught).toMatchObject({ message: "Idle backend did not retire" });
+        expect(clients[0].rpc.stdinEnded).toBe(true);
+        expect(shutdown).toHaveBeenCalledOnce();
+        expect(session.backendLive).toBe(false);
+        expect(session.deployBusy).toBe(false);
+
+        // Next deploy seal retry succeeds immediately instead of hanging another 5s.
+        await session.retireIdleProcess(new AbortController().signal);
+
+        // Future user send spawns a fresh Pi process.
+        await expect(session.send("after timeout")).resolves.toEqual({ disposition: "started" });
+        expect(clients).toHaveLength(2);
+      } finally {
+        for (const client of clients) client.exit?.(0);
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it(
+    "preserves unsolicited Pi work during a timed-out deploy retireOnEof and recovers once idle",
+    { tags: ["fast"] },
+    async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const created: SessionClient[] = [];
+      try {
+        for (const nextAction of ["retire", "send"] as const) {
+          const { session, clients } = harness({ retire: { ignoreEof: true } });
+          try {
+            await session.ensureStarted();
+            const shutdown = vi.spyOn(clients[0].rpc, "shutdown").mockImplementation(() => {
+              clients[0].exit?.(0);
+              return Promise.resolve();
+            });
+            const lease = new AbortController();
+            session.on("runState", (state: string) => {
+              if (state === "working") lease.abort(new Error("seal revoked"));
+            });
+
+            const retiring = session.retireIdleProcess(lease.signal);
+            const caught = retiring.catch((error: unknown) => error);
+            await vi.advanceTimersByTimeAsync(10);
+            clients[0].event(piFrame("agent_start"));
+            await vi.advanceTimersByTimeAsync(5000);
+            expect(await caught).toMatchObject({ message: "Idle backend did not retire" });
+            expect(lease.signal.aborted).toBe(true);
+            expect(shutdown).not.toHaveBeenCalled();
+            expect(session.isRunning).toBe(true);
+            expect(session.deployBusy).toBe(true);
+
+            finishRecordedAssistant(clients[0].event);
+            await vi.advanceTimersByTimeAsync(1);
+            expect(session.isRunning).toBe(false);
+            expect(session.deployBusy).toBe(false);
+            expect(clients[0].rpc.stdinEnded).toBe(true);
+
+            if (nextAction === "retire") {
+              await expect(session.retireIdleProcess(new AbortController().signal)).rejects.toThrow(
+                "Pi retirement unavailable",
+              );
+              expect(shutdown).toHaveBeenCalledOnce();
+              expect(session.backendLive).toBe(false);
+              await session.retireIdleProcess(new AbortController().signal);
+            } else {
+              await expect(session.send("after unsolicited")).resolves.toEqual({
+                disposition: "started",
+              });
+              expect(shutdown).toHaveBeenCalledOnce();
+              expect(clients).toHaveLength(2);
+            }
+          } finally {
+            created.push(...clients);
+          }
+        }
+      } finally {
+        for (const client of created) client.exit?.(0);
+        vi.useRealTimers();
+      }
+    },
+  );
 });
 
 describe("Pi boundary steering", { tags: ["fast"] }, () => {
@@ -525,22 +835,16 @@ describe("PiSession ACP readiness", () => {
     },
   );
 
-  it.each([
-    ["RPC error -32000: Authentication required", "antigravity-acp", true],
-    ["RPC error -32000: Rate limit exceeded", "antigravity-acp", false],
-    ["RPC error -32000: Authentication required", "mock", false],
-  ])("makes %s actionable only for ACP (model %s)", async (errorMessage, provider, acp) => {
-    const model = { provider, id: "test" };
+  it("preserves uncorroborated ACP errors without prescribing login", async () => {
+    const model = { provider: "antigravity-acp", id: "test" };
     const options = { env: stubAgy(temp()) };
     const { session, emit, done } = harness({ startupModel: model, models: [model], options });
     await session.send("hello");
     readRecordedPrompt(emit);
+    const errorMessage = "RPC error -32000: Authentication required";
     emit(assistantEnd([], "error", { errorMessage }));
     emit(piFrame("agent_settled"));
-    expect(done.mock.lastCall?.[0]).toMatchObject({
-      kind: "error",
-      content: acp ? (expect.stringContaining("Run agy login") as unknown) : errorMessage,
-    });
+    expect(done.mock.lastCall?.[0]).toMatchObject({ kind: "error", content: errorMessage });
   });
 
   it("redirects setup and policy changes for both ACP aliases even with a ready runtime", async () => {
@@ -906,10 +1210,18 @@ describe("PiSession dispatch and stream state", () => {
     expect(adapter.explain(error)).toMatch(/503.*no upstream connection was attempted.*2s/i);
     observe("streamGenerateContent")({ ...failure, operation: "streamGenerateContent" });
     expect(adapter.explain("streamGenerateContent failed")).toMatch(/502/);
-    expect(adapter.explain(error + ": authentication required")).toMatch(
-      /^Antigravity ACP authentication failed/,
-    );
     for (const raw of [
+      "fetchAvailableModels failed: HTTP 403",
+      "streamGenerateContent failed: HTTP 401",
+      "streamGenerateContent failed: HTTP 504",
+    ]) {
+      const diagnostics = [
+        { type: "antigravity-acp:error", timestamp: 1, error: { code: "protocol", message: raw } },
+      ];
+      expect(adapter.diagnose(raw, diagnostics).content).toBe(raw);
+    }
+    for (const raw of [
+      error + ": authentication required",
       error + ": 429 quota exceeded",
       error + ": certificate verification failed",
       error + ": HTTP 403",
@@ -1020,6 +1332,52 @@ describe("PiSession dispatch and stream state", () => {
       }),
     ).toBe("transient");
   });
+
+  it.each(["auth", "quota", "overflow", "invalid_input", "aborted", "spawn", "protocol"])(
+    "uses ACP %s diagnostics before primary transport evidence",
+    async (code) => {
+      const model = { provider: "antigravity-acp", id: "test" };
+      const { provider, observe } = privateAcpRoute();
+      const h = harness({
+        startupModel: model,
+        models: [model],
+        options: { env: { ...stubAgy(temp()), AGY_ACP_CCPA_BASE_URL: undefined }, provider },
+      });
+      await h.session.send("work");
+      readRecordedPrompt(h.emit);
+      observe("streamGenerateContent")({
+        kind: "proxy_error",
+        operation: "streamGenerateContent",
+        model: model.id,
+        status: 502,
+        attempts: 2,
+        errorClass: "connect_error",
+      });
+      const errorMessage = code === "protocol" ? "Opaque ACP failure" : "read ECONNRESET";
+      h.emit(
+        assistantEnd([], "error", {
+          provider: model.provider,
+          model: model.id,
+          errorMessage,
+          diagnostics: [
+            { type: "antigravity-acp:error", timestamp: 1, error: { code, message: errorMessage } },
+          ],
+        }),
+      );
+      h.emit(piFrame("agent_settled"));
+      const terminal = h.done.mock.lastCall?.[0];
+      expect(terminal).toMatchObject({ kind: "error" });
+      if (code === "protocol")
+        expect(terminal).toMatchObject({
+          networkFailure: true,
+          content: expect.stringContaining("HTTP 502") as unknown,
+        });
+      else {
+        expect(terminal).toMatchObject({ content: errorMessage });
+        expect(terminal).not.toHaveProperty("networkFailure");
+      }
+    },
+  );
 
   it("binds ACP transport evidence to the admitted request's turn and final provider failure", async () => {
     const model = { provider: "antigravity-acp", id: "test" };

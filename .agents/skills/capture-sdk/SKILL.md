@@ -64,7 +64,7 @@ npm run summarize -- service/tests/snap/pi/basic-turn.jsonl
 ```
 
 - Live Pi capture runs in a disposable temp dir with `--thinking high` (`openai-codex/gpt-6.2-astra` or `antigravity-acp/gemini-4-neon`). Pi replay and offline scenario fixtures also support Pi-specific ops (`image`, `uiDialogResponse`, `panelCall`, `check`) and `piProject` (`service/tests/snap/fixture.ts`).
-- Never reconstruct RPC deltas from `stream.jsonl` (Workspace projection) or Pi v3 transcripts (final messages only).
+- Never reconstruct RPC deltas from Pi v3 transcripts (final messages only).
 - **Sanitizer allowlist:** `scripts/dev/capture-pi.ts`'s `sanitizer()` renames unknown keys to `fieldN` and scrubs unknown previews to `"sample"`. When adding offline scenario fields or tool previews consumed by production, extend the allowlist in `capture-pi.ts` instead of hand-patching `.jsonl`. Inspect every changed `.jsonl` (including object keys) before committing.
 
 ## Workflow and re-record triggers

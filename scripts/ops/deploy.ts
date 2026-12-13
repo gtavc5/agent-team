@@ -418,6 +418,59 @@ function prepareLog(unit: Unit, id: string, exclusive = true) {
   return file;
 }
 
+function formatBlockerEntries(blockers: Record<string, number> | undefined): string {
+  return Object.entries(blockers ?? {})
+    .filter(([, n]) => typeof n === "number" && n > 0)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, n]) => `${k}=${String(n)}`)
+    .join(", ");
+}
+
+function formatBlockingWorkspaces(workspaces: BlockingWorkspace[] | undefined): string {
+  return (workspaces ?? [])
+    .map((w) => {
+      const title = w.title ? ` "${w.title.replace(/[\r\n]+/g, " ")}"` : "";
+      const reason = w.reason ? ` (${w.reason})` : "";
+      return `${w.id}${title}${reason}`;
+    })
+    .join("; ");
+}
+
+function formatWaitingSummary(
+  sealed: unknown,
+  blockers: Record<string, number>,
+  blockingWorkspaces: BlockingWorkspace[] | undefined,
+): string | null {
+  const parts: string[] = [];
+  if (sealed) parts.push("sealed=true");
+  const blockerText = formatBlockerEntries(blockers);
+  if (blockerText) parts.push(`blockers=${blockerText}`);
+  const wsText = formatBlockingWorkspaces(blockingWorkspaces);
+  if (wsText) parts.push(`workspaces=[${wsText}]`);
+  return parts.length ? `waiting: ${parts.join(" ")}` : null;
+}
+
+function formatSealRetrySummary(sealed: unknown, deployId: string): string {
+  if (!isRecord(sealed)) return `seal retry: invalid response (${typeof sealed})`;
+  const parts = [
+    `sealed=${String(Boolean(sealed.sealed))}`,
+    `commitReady=${String(Boolean(sealed.commitReady))}`,
+  ];
+  if (typeof sealed.deployId === "string" && sealed.deployId && sealed.deployId !== deployId)
+    parts.push(`deployId=${sealed.deployId}`);
+  const blockerText = isRecord(sealed.blockers)
+    ? formatBlockerEntries(sealed.blockers as Record<string, number>)
+    : "";
+  if (blockerText) parts.push(`blockers=${blockerText}`);
+  const wsText = Array.isArray(sealed.blockingWorkspaces)
+    ? formatBlockingWorkspaces(sealed.blockingWorkspaces as BlockingWorkspace[])
+    : "";
+  if (wsText) parts.push(`workspaces=[${wsText}]`);
+  if (typeof sealed.error === "string" && sealed.error)
+    parts.push(`error=${sealed.error.replace(/[\r\n]+/g, " ")}`);
+  return `seal retry: ${parts.join(" ")}`;
+}
+
 const buildRuntime = (unit: Unit) =>
   runtime(unit.repo, unit.instance.root, { npm: true, optionalPi: true, repair: true });
 
@@ -535,26 +588,60 @@ export async function runDeploy(
       return (await verify(release, priorBoot)) ?? undefined;
     };
 
+    const appendLog = (line: string) => {
+      if (!logFile) return;
+      try {
+        fs.appendFileSync(logFile, `[${new Date(now()).toISOString()}] ${line}\n`);
+      } catch {}
+    };
+
     const seal = async () => {
+      let lastWaiting = "";
+      let lastSealRetry = "";
       while (!stopReason()) {
         const raw = await rpc({ cmd: "status" }, 1500);
         if (!isRecord(raw) || !matchIdentity(raw, priorBoot!) || !isRecord(raw.blockers))
           throw new Error("Running server identity changed while waiting");
         const blockers = raw.blockers as Record<string, number>;
-        setPhase("waiting", {
-          blockers,
-          blockingWorkspaces: Array.isArray(raw.blockingWorkspaces)
-            ? (raw.blockingWorkspaces as BlockingWorkspace[])
-            : undefined,
-        });
+        const blockingWorkspaces = Array.isArray(raw.blockingWorkspaces)
+          ? (raw.blockingWorkspaces as BlockingWorkspace[])
+          : undefined;
+        setPhase("waiting", { blockers, blockingWorkspaces });
+        const waitingLine = formatWaitingSummary(raw.sealed, blockers, blockingWorkspaces);
+        if (waitingLine) {
+          if (waitingLine !== lastWaiting) {
+            appendLog(waitingLine);
+            lastWaiting = waitingLine;
+            lastSealRetry = "";
+          }
+        } else if (lastWaiting) {
+          appendLog("waiting: cleared");
+          lastWaiting = "";
+          lastSealRetry = "";
+        }
         if (!raw.sealed && !Object.values(blockers).some(Boolean)) {
-          const sealed = await rpc(
-            { cmd: "seal", ...priorBoot, deployId: id },
-            Math.max(1000, Math.min(10_000, deadline - now())),
-          );
+          let sealed: unknown;
+          try {
+            sealed = await rpc(
+              { cmd: "seal", ...priorBoot, deployId: id },
+              Math.max(1000, Math.min(10_000, deadline - now())),
+            );
+          } catch (err) {
+            appendLog(`seal error: ${errorMessage(err).replace(/[\r\n]+/g, " ")}`);
+            throw err;
+          }
           if (isRecord(sealed) && sealed.deployId === id && sealed.commitReady && !stopReason()) {
             sealedByUs = true;
+            appendLog("seal: sealed");
             break;
+          }
+          if (!stopReason()) {
+            const retryLine = formatSealRetrySummary(sealed, id);
+            if (retryLine !== lastSealRetry) {
+              appendLog(retryLine);
+              lastSealRetry = retryLine;
+              lastWaiting = "";
+            }
           }
           await rpc({ cmd: "unseal", ...priorBoot, deployId: id }).catch(() => {});
         }

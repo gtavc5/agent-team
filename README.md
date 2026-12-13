@@ -87,8 +87,8 @@ Use TLS and keep authentication enabled when exposing the panel beyond localhost
   the composer, grouped by agent. They survive a browser refresh, not a Pi
   process restart. Omit `statusText` or `widgetLines` to clear its key.
   `setTitle` targets a terminal, and `set_editor_text` would overwrite a user's
-  local draft: the panel does neither. These and unknown methods are logged
-  as unhandled (method and request ID only), never answered as dialogs.
+  local draft: the panel does neither. These and unknown methods are ignored,
+  never answered as dialogs.
 - **Side panels**, floating or pinned beside the chat:
   - _Agents_ — from a lead, every session of the project in a two-line card
     to unfold; from any other session, that session alone: its agents'
@@ -121,9 +121,15 @@ Use TLS and keep authentication enabled when exposing the panel beyond localhost
   and replaces a socket the phone silently dropped, so a turn that finished
   while the screen was off shows as finished. One bundled font (Sarasa Mono
   SC) for Latin and Chinese, so both line up the same on every device.
-- **Housekeeping** — workspaces and active projects idle past `archive_after_days`
-  are archived (never deleted): history leaves memory (still on disk) and idle
-  CLI processes shut down. Restoring or sending a message brings them back.
+- **Housekeeping** — idle backend CLI processes retire automatically after
+  `idle_retire_seconds` (default 10 minutes), excess idle backends above
+  `max_live_backends` (default 4, after a 30-second idle hysteresis window)
+  evict in LRU order, and idle Antigravity ACP child bindings close after
+  `[pi.acp].binding_idle_seconds` (default 5 minutes) — all resuming
+  transparently on the next message without touching active turns, subagents,
+  dialogs, or goals. Workspaces and active projects idle past
+  `archive_after_days` are archived (never deleted): history leaves memory
+  (still on disk) and restoring or sending a message brings them back.
 
 ### Session attention
 
@@ -133,7 +139,7 @@ Switching sessions keeps the reader at the same message, or follows the latest r
 
 ### Account quota
 
-The sidebar keeps the last-observed account limits visible in a compact summary. Open a quota row to see observation time and the manual Refresh button. CPU and memory are under Debug tools. Refresh reads native Codex limits, queries Antigravity ACP usage directly via `agy usage --json`, and asks one connected Pi session for its registered OAuth providers. Pi OAuth logins for `openai-codex` and `kimi-coding` use their respective read-only account usage endpoints. None starts a model turn. An unconfigured backend is neutral, not a quota failure. While Pi or ACP is getting ready, the sidebar shows what it is waiting for. A transient read failure retries that provider at most twice; last-known values retain their original observation time. Pi providers without a verified quota reader report unsupported.
+The sidebar keeps the last-observed account limits visible in a compact summary. Open a quota row to see observation time and the manual Refresh button. CPU and memory are under Debug tools. Refresh reads native Codex limits, queries Antigravity ACP usage directly via `agy usage --json`, and reads Pi OAuth logins (`openai-codex` and `kimi-coding`, refreshing expired tokens under Pi's credential file lock) without requiring a live Pi session. None starts a model turn. An unconfigured backend is neutral, not a quota failure. While ACP is getting ready, the sidebar shows what it is waiting for. A transient read failure retries that provider at most twice; last-known values retain their original observation time. Pi providers without a verified quota reader report unsupported.
 
 Pi sessions load `/quota` automatically. To use the same command in standalone Pi, run `pi -e /path/to/release/pi-extension.mjs` from an installed checkout. `/quota` checks registered Pi OAuth providers regardless of the current model. OAuth quota comes from Pi’s credential resolver, not from the native Codex login. No account pooling or credential switching is performed.
 

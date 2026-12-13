@@ -50,6 +50,10 @@ export class AcpOperationTimeoutError extends AntigravityAcpError {
   }
 }
 
+export function isAuthFailure(error: unknown): boolean {
+  return error instanceof AntigravityAcpError && error.code === "auth";
+}
+
 export function abortError(message = "Antigravity ACP request aborted"): AntigravityAcpError {
   return new AntigravityAcpError("aborted", message);
 }

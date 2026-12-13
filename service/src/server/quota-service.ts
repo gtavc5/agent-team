@@ -5,31 +5,17 @@ import {
   type GeminiPool,
 } from "../quota/gemini-pools";
 import { backendForModel } from "../config/presets";
-import {
-  QuotaMonitor,
-  quotaRoutes,
-  type QuotaReader,
-  type QuotaRefreshOptions,
-} from "../quota/monitor";
-import { oauthAdapters } from "../quota/oauth";
+import { QuotaMonitor, type QuotaRefreshOptions } from "../quota/monitor";
+import { oauthAdapters, type OAuthQuotaContext } from "../quota/oauth";
 import { QuotaAdapterRegistry } from "../quota/registry";
-import {
-  NATIVE_CODEX,
-  providerId,
-  unavailable,
-  type QuotaReadOptions,
-  type QuotaSnapshot,
-} from "../quota/schema";
+import { NATIVE_CODEX, providerId, unavailable, type QuotaSnapshot } from "../quota/schema";
 import { normalizeAcpGroupName, normalizeAcpNamedItems } from "../session/acp/adapter";
 import { ACP, ACP_PREPARE_STEP } from "../acp-provider/constants";
 import { inspectAcpRuntime } from "../acp-provider/agy";
-import type { HostRegistry, LocalHost } from "../session/host";
+import type { LocalHost } from "../session/host";
 import { AcpQuotaSource } from "./acp-quota-source";
 import { CodexQuotaSource } from "./native-codex-quota";
-
-export interface QuotaReadContext {
-  reader: QuotaReader | undefined;
-}
+import { PiOAuthCredentialStore } from "./pi-oauth-auth";
 
 export interface ServerQuotaServiceDeps {
   geminiPriority: () => readonly GeminiPool[] | undefined;
@@ -38,7 +24,8 @@ export interface ServerQuotaServiceDeps {
   dispatchAllowed: () => boolean;
   isClosing: () => boolean;
   hasClients: () => boolean;
-  hostRegistry: () => HostRegistry;
+  piHomeDir?: string;
+  hostPiAgentDir?: string;
   broadcastQuota: (quota: ReturnType<ServerQuotaService["state"]>) => void;
 }
 
@@ -48,7 +35,8 @@ const hasAcpModel = (models: readonly { id: string }[]) =>
 export class ServerQuotaService {
   private readonly codexQuota: CodexQuotaSource;
   private readonly acpQuota: AcpQuotaSource;
-  readonly monitor: QuotaMonitor<QuotaReadContext>;
+  private readonly oauthStore: PiOAuthCredentialStore;
+  readonly monitor: QuotaMonitor<OAuthQuotaContext>;
   readonly geminiPools: GeminiPoolRouter;
 
   constructor(private readonly deps: ServerQuotaServiceDeps) {
@@ -60,24 +48,14 @@ export class ServerQuotaService {
     });
     this.codexQuota = new CodexQuotaSource(deps.hasCodexQuota);
     this.acpQuota = new AcpQuotaSource(deps.hasAcpQuota ?? (() => false));
+    this.oauthStore = new PiOAuthCredentialStore({
+      piHomeDir: deps.piHomeDir,
+      hostPiAgentDir: deps.hostPiAgentDir,
+    });
     this.monitor = new QuotaMonitor(
       (quota) => deps.broadcastQuota(this.state(quota)),
-      new QuotaAdapterRegistry<QuotaReadContext>(
-        [
-          this.codexQuota,
-          this.acpQuota,
-          ...oauthAdapters().map((a) => ({
-            id: a.id,
-            isConfigured: ({ reader }: QuotaReadContext) => !!reader?.configured.includes(a.id),
-            unconfiguredReason: ({ reader }: QuotaReadContext) =>
-              reader ? ("not configured" as const) : ("waiting for Pi session" as const),
-            fetchQuota: (
-              { reader }: QuotaReadContext,
-              _signal: AbortSignal,
-              options?: QuotaReadOptions,
-            ) => reader!.read(a.id, options),
-          })),
-        ],
+      new QuotaAdapterRegistry<OAuthQuotaContext>(
+        [this.codexQuota, this.acpQuota, ...oauthAdapters()],
         55_000,
       ),
       deps.dispatchAllowed,
@@ -85,7 +63,7 @@ export class ServerQuotaService {
   }
 
   get inFlight(): boolean {
-    return this.monitor.inFlight;
+    return this.monitor.inFlight || this.oauthStore.inFlight;
   }
 
   stop(): void {
@@ -108,10 +86,8 @@ export class ServerQuotaService {
           row.provider === "openai-codex" &&
           (row.availability === "available" ||
             row.windows.length > 0 ||
-            (row.reason !== undefined &&
-              row.reason !== "not configured" &&
-              row.reason !== "waiting for Pi session") ||
-            Boolean(this.piQuotaReader()?.configured.includes("openai-codex"))),
+            (row.reason !== undefined && row.reason !== "not configured") ||
+            this.oauthStore.hasOAuth("openai-codex")),
       );
     const dropCodex = openaiActive ? NATIVE_CODEX : hasNative ? "openai-codex" : undefined;
     const filtered = dropCodex
@@ -149,8 +125,7 @@ export class ServerQuotaService {
   }
 
   refresh(options?: QuotaRefreshOptions): void {
-    if (!this.deps.isClosing())
-      void this.monitor.refresh(() => ({ reader: this.piQuotaReader() }), options);
+    if (!this.deps.isClosing()) void this.monitor.refresh(() => this.oauthStore.context(), options);
   }
 
   providerForModel(model: string): string | undefined {
@@ -180,26 +155,11 @@ export class ServerQuotaService {
         if (s.provider !== ACP || inspectAcpRuntime().ready)
           this.monitor.accept(normalizeAcpSnapshot(s));
       },
-      piReaderReady: (providers) => this.refresh({ newlyReadable: providers }),
       codex: (limits) => {
         if (this.codexQuota.isConfigured())
           this.monitor.accept(this.codexQuota.snapshot(limits, Date.now(), true));
       },
     };
-  }
-
-  private piQuotaReader(): QuotaReader | undefined {
-    const readers = this.deps
-      .hostRegistry()
-      .getAll()
-      .flatMap((host) => host.quotaReader?.() ?? [])
-      .sort((a, b) => b.configured.length - a.configured.length);
-    if (readers.length <= 1) return readers[0];
-    return quotaRoutes(
-      readers,
-      (r) => r.configured,
-      (r, id, o) => r.read(id, o),
-    );
   }
 }
 

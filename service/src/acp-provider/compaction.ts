@@ -1,4 +1,3 @@
-import { prepareAgy } from "./home";
 import {
   buildSessionProjection,
   convertToLlm,
@@ -7,7 +6,7 @@ import {
   type SessionBeforeCompactEvent,
 } from "@earendil-works/pi-coding-agent";
 import { contentText, type Message } from "@earendil-works/pi-ai";
-import { errorMessage } from "./acp/errors";
+import { errorMessage, isAuthFailure } from "./acp/errors";
 import { API_ID, PROVIDER_ID } from "./models";
 import type { AntigravityRuntime } from "./runtime";
 import { MAX_PROMPT_BYTES, neutralizeSlashCommands, utf8Bytes } from "./stream/context";
@@ -32,8 +31,6 @@ export function registerCompaction(pi: ExtensionAPI, runtime: AntigravityRuntime
       signal.throwIfAborted();
       const piSessionId = ctx.sessionManager.getSessionId();
       const previousAcpSessionId = runtime.getActiveAcpSessionId(piSessionId);
-      const credential = await prepareAgy(signal);
-      signal.throwIfAborted();
       const span = prepareSpan(event);
       const deadline = () => AbortSignal.any([signal, AbortSignal.timeout(CHECKPOINT_TIMEOUT_MS)]);
       const warm = reason !== "overflow" ? warmPrompt(event, span) : undefined;
@@ -45,21 +42,18 @@ export function registerCompaction(pi: ExtensionAPI, runtime: AntigravityRuntime
               span.branch,
               span.discardedCount,
               warm,
-              credential,
               deadline(),
             )
-            .catch(() => undefined)
+            .catch((error: unknown) => {
+              if (isAuthFailure(error)) throw error;
+              return undefined;
+            })
         : undefined;
       signal.throwIfAborted();
+      if (!warmResult) runtime.continuationIdentity(piSessionId, span.branch);
       const result =
         warmResult ??
-        (await runtime.summarizeFreshSession(
-          model,
-          ctx.cwd,
-          coldPrompt(event, span),
-          credential,
-          deadline(),
-        ));
+        (await runtime.summarizeFreshSession(model, ctx.cwd, coldPrompt(event, span), deadline()));
       signal.throwIfAborted();
       const files = span.files;
       let summary = omitImageData(result.summary).trim();

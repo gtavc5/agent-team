@@ -54,7 +54,6 @@ createInterface({ input: panel }).on("line", (line) => {
     kind: "ready",
     report: {
       ownerToolNames: [],
-      quotaProviders: [],
       requiredExtensionsRegistered: false,
       subagentsSessionId: null,
     },

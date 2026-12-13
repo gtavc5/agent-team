@@ -1,9 +1,16 @@
+import type { AssistantMessage } from "@earendil-works/pi-ai";
+import { ERROR_DIAGNOSTIC_TYPE } from "../acp-provider/constants";
 import type { DispatchedReportProbeResult, SendReceipt } from "./types";
 import type { ProxyFailure } from "../acp-proxy/limit-evidence";
 import type { CodexErrorInfo } from "./codex-rpc";
 // Pass terminal backend evidence, not a retry banner or transcript text.
 export type NetworkFailureEvidence =
-  | { backend: "pi"; errorMessage?: string | null; proxyFailure?: ProxyFailure }
+  | {
+      backend: "pi";
+      errorMessage?: string | null;
+      proxyFailure?: ProxyFailure;
+      diagnostics?: AssistantMessage["diagnostics"];
+    }
   | { backend: "codex"; codexErrorInfo?: CodexErrorInfo | null; errorMessage?: string | null };
 
 export type NetworkFailure = "transient" | "not-transient";
@@ -46,7 +53,29 @@ function codexTransportFailure(info: CodexErrorInfo | null | undefined): boolean
   );
 }
 
-export function hasAuthOrQuotaFailure(text: string): boolean {
+export function acpDiagnostic(diagnostics: AssistantMessage["diagnostics"]) {
+  return Array.isArray(diagnostics)
+    ? diagnostics.find((item) => item?.type === ERROR_DIAGNOSTIC_TYPE)
+    : undefined;
+}
+
+export function blocksTransportRetry(code: unknown): boolean {
+  return (
+    code === "auth" ||
+    code === "quota" ||
+    code === "overflow" ||
+    code === "invalid_input" ||
+    code === "aborted" ||
+    code === "spawn"
+  );
+}
+
+export function hasAuthOrQuotaFailure(
+  text: string,
+  diagnostics?: AssistantMessage["diagnostics"],
+): boolean {
+  const code = acpDiagnostic(diagnostics)?.error?.code;
+  if (code === "auth" || code === "quota") return true;
   // OAuth and token endpoints can themselves have transport failures. Reject
   // denial evidence, not the name of the operation that failed.
   if (
@@ -64,9 +93,6 @@ export function isTransientTransportFailure(text: string): boolean {
   if (hasAuthOrQuotaFailure(text)) return false;
   const error = text.trimStart();
   return (
-    /(?:^|:\s*)Antigravity login status check (?:timed out \(ETIMEDOUT\)|failed \(transient network error\))(?::|\.)/.test(
-      error,
-    ) ||
     /(?:^|[:(=\["']\s*|\b(?:connect|read|write|getaddrinfo)\s+)(?:ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|EPIPE|UND_ERR_(?:SOCKET|CONNECT_TIMEOUT|HEADERS_TIMEOUT|BODY_TIMEOUT)|ERR_STREAM_PREMATURE_CLOSE)\b/.test(
       error,
     ) ||
@@ -87,6 +113,9 @@ export function isTransientTransportFailure(text: string): boolean {
 
 export function classifyNetworkFailure(evidence: NetworkFailureEvidence): NetworkFailure {
   const message = evidence.errorMessage ?? "";
+  const code =
+    evidence.backend === "pi" ? acpDiagnostic(evidence.diagnostics)?.error?.code : undefined;
+  if (blocksTransportRetry(code)) return "not-transient";
   const transient =
     evidence.backend === "codex" && evidence.codexErrorInfo != null
       ? !hasAuthOrQuotaFailure(message) && codexTransportFailure(evidence.codexErrorInfo)

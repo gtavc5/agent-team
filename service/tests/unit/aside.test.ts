@@ -755,7 +755,6 @@ describe("read-only session enforcement", () => {
                 kind: "ready",
                 report: {
                   ownerToolNames: capturedToolset.tools.map((t) => t.name),
-                  quotaProviders: [],
                   requiredExtensionsRegistered: false,
                   subagentsSessionId: null,
                 },

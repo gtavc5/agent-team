@@ -11,7 +11,6 @@ export interface PiExtensionUiHost {
   onExtensionUi(event: host.ExtensionUiEvent): void;
   onDialogRequest(request: host.UiDialogRequest): void;
   onDialogResolved(request: host.UiDialogRequest & { cancelled: boolean }): void;
-  onUnhandled(frame: unknown): void;
 }
 
 // `.slice(0, n)` operates on UTF-16 code units; strip any trailing split lead surrogate.
@@ -49,11 +48,10 @@ export class PiExtensionUi {
 
   handle(f: RpcExtensionUIRequest): void {
     const { method, id } = f;
-    const invalid = () => this.host.onUnhandled({ type: f.type, method, id });
     const show = (change: host.UiChange) =>
       this.host.onExtensionUi({ ...this.host.identity(), change });
 
-    if (!validKey(id)) return invalid();
+    if (!validKey(id)) return;
     const createdAt = Date.now();
     if (method === "notify" && typeof f.message === "string") {
       show({
@@ -64,18 +62,15 @@ export class PiExtensionUi {
       });
     } else if (method === "setStatus" && validKey(f.statusKey)) {
       const raw = f.statusText;
-      if (raw !== undefined && typeof raw !== "string") return invalid();
+      if (raw !== undefined && typeof raw !== "string") return;
       show({ kind: "status", key: f.statusKey, text: raw && cleanText(raw, 256) });
     } else if (method === "setWidget" && validKey(f.widgetKey)) {
       const { widgetKey: key, widgetLines: raw, widgetPlacement: placement = "aboveEditor" } = f;
       // PiSubagents already projects structured child cards; suppress duplicate TUI widget lines.
       if (key === "subagent-async") return;
-      if (raw !== undefined && !Array.isArray(raw)) return invalid();
+      if (raw !== undefined && !Array.isArray(raw)) return;
       const valid = raw?.filter((l) => typeof l === "string");
-      if (valid?.length !== raw?.length) {
-        invalid();
-        if (!valid?.length) return;
-      }
+      if (valid?.length !== raw?.length && !valid?.length) return;
       const lines = valid?.slice(0, 12).map((l) => cleanText(l, 256));
       show({ kind: "widget", key, placement, lines });
     } else if (
@@ -95,8 +90,6 @@ export class PiExtensionUi {
       const timer = setTimeout(() => this.cancel(id), timeoutMs).unref();
       this.dialogs.set(id, { request, timer });
       this.host.onDialogRequest(request);
-    } else {
-      invalid();
     }
   }
 

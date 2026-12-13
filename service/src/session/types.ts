@@ -164,6 +164,8 @@ export interface SessionConfig {
   piPackages?: string[];
   piExcludePackages?: string[];
   piOffline?: boolean;
+  piAcpBindingIdleMs?: number;
+  idleRetireSeconds?: number;
   piBinary?: string;
   piArgs?: string[];
   workspaceId?: string;

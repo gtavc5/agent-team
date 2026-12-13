@@ -5,12 +5,10 @@ import { afterEach, beforeEach, expect, it } from "vitest";
 import { HostRegistry, LocalHost } from "../../src/session/host";
 import { initializePrivateStorage, yaatLayout } from "../../src/storage/layout";
 import {
-  appendLog,
   closeHistory,
   deleteWorkspaceState,
   historyFile,
   historyOf,
-  isLoggedEvent,
   loadAll,
   loadWorkspaceMessages,
   saveIndex,
@@ -208,44 +206,35 @@ it.each([false, true])(
   },
 );
 
-it("checkpoints closed history, then deletes both durable rows and workspace files", () => {
+it("checkpoints closed history, then deletes both durable rows and workspace metadata", () => {
   const layout = yaatLayout(base);
   const state = workspace();
   saveWorkspace(base, state);
-  appendLog(base, id, { event: "sample" });
   closeHistory(base);
   const wal = `${historyFile(base)}-wal`;
   expect(fs.existsSync(wal) ? fs.statSync(wal).size : 0).toBe(0);
   expect(loadWorkspaceMessages(base, id)).toEqual(state.messages);
   deleteWorkspaceState(base, id);
   expect(fs.existsSync(layout.workspaceMetadataFile(id))).toBe(false);
-  expect(fs.existsSync(path.dirname(layout.workspaceLogFile(id)))).toBe(false);
   expect(stored()).toEqual([]);
 });
 
-it.skipIf(process.platform === "win32")(
-  "keeps workspace state, log and SQLite files private",
-  () => {
-    const layout = yaatLayout(base);
-    saveWorkspace(base, workspace());
-    saveIndex(base, [id]);
-    appendLog(base, id, { event: "sample" });
-    const metadata = layout.workspaceMetadataFile(id);
-    const log = layout.workspaceLogFile(id);
-    for (const dir of [path.dirname(metadata), path.dirname(log)])
-      expect(fs.statSync(dir).mode & 0o777).toBe(0o700);
-    const history = historyFile(base);
-    for (const file of [
-      metadata,
-      layout.workspaceIndexFile,
-      log,
-      history,
-      `${history}-wal`,
-      `${history}-shm`,
-    ])
-      expect(fs.statSync(file).mode & 0o777).toBe(0o600);
-  },
-);
+it.skipIf(process.platform === "win32")("keeps workspace state and SQLite files private", () => {
+  const layout = yaatLayout(base);
+  saveWorkspace(base, workspace());
+  saveIndex(base, [id]);
+  const metadata = layout.workspaceMetadataFile(id);
+  expect(fs.statSync(path.dirname(metadata)).mode & 0o777).toBe(0o700);
+  const history = historyFile(base);
+  for (const file of [
+    metadata,
+    layout.workspaceIndexFile,
+    history,
+    `${history}-wal`,
+    `${history}-shm`,
+  ])
+    expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+});
 
 it.skipIf(process.platform === "win32")("never chmods an outside hard link on startup", () => {
   const layout = yaatLayout(base);
@@ -275,14 +264,39 @@ it("scrubs provider credentials persisted by older builds and tightens file perm
   if (process.platform !== "win32") expect(fs.statSync(file).mode & 0o077).toBe(0);
 });
 
-it.each([
-  [{ kind: "thinking_delta", content: "" }, true],
-  [{ kind: "thinking_delta", content: "", durationMs: 900 }, true],
-  [{ kind: "thinking_delta", content: "fragment" }, false],
-  [{ kind: "thinking", content: "finished" }, true],
-] as const)(
-  "logs thinking boundaries and completed blocks, not fragments (%j)",
-  (event, logged) => {
-    expect(isLoggedEvent(event)).toBe(logged);
-  },
-);
+it("forgets in-memory history maps while preserving seq ordering and incremental saves", () => {
+  const a = userMessage("a", "one");
+  const b = userMessage("b", "two");
+  const c = userMessage("c", "three");
+  const d = userMessage("d", "four");
+  const e = userMessage("e", "five");
+
+  saveWorkspace(base, workspace([a, b, c]));
+  // Remove the middle row so seq has a gap (0, 2) before forgetting.
+  saveWorkspace(base, workspace([a, c]), new Set());
+
+  const history = historyOf(base);
+  const caches = history as unknown as {
+    written: Map<string, Map<string, string>>;
+    nextSeq: Map<string, number>;
+  };
+  history.forget(id);
+  expect(caches.written.has(id)).toBe(false);
+  expect(caches.nextSeq.has(id)).toBe(false);
+
+  // Direct saveWorkspace after forget() preserves seq=2 for c and assigns seq=3 to d.
+  const cEdited = { ...c, content: "three edited" };
+  expect(saveWorkspace(base, workspace([a, cEdited, d]), new Set(["c"]))).toBe(true);
+  expect(stored()).toEqual([a, cEdited, d]);
+
+  // loadWorkspaceMessages() -> saveWorkspace() after forget() also preserves seq ordering and incremental edits.
+  history.forget(id);
+  expect(caches.written.has(id)).toBe(false);
+  expect(caches.nextSeq.has(id)).toBe(false);
+
+  const loaded = loadWorkspaceMessages(base, id);
+  expect(loaded).toEqual([a, cEdited, d]);
+  const dEdited = { ...loaded[2], content: "four edited" };
+  expect(saveWorkspace(base, workspace([loaded[1], dEdited, e]), new Set(["d"]))).toBe(true);
+  expect(stored()).toEqual([cEdited, dEdited, e]);
+});

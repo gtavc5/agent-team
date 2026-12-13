@@ -6,8 +6,7 @@ import { createAntigravityProvider } from "../../src/acp-provider/provider";
 import { stubAgy } from "../agy-stub";
 import { PiProviderAdapter } from "../../src/session/acp/adapter";
 import { testDirectory } from "./helpers/temp-directory";
-import { inspectAcpRuntime, requireAgyLogin } from "../../src/acp-provider/agy";
-import { classifyNetworkFailure } from "../../src/session/network-failure";
+import { inspectAcpRuntime } from "../../src/acp-provider/agy";
 import { syncAgyLogin } from "../../src/acp-provider/auth";
 import { configureAgyHome, agyLaunch } from "../../src/acp-provider/home";
 import { hostAgyOauthTokenPath } from "../../src/storage/host-paths";
@@ -32,13 +31,12 @@ function login(email = "one@example.test", refresh = "first", access = "short") 
     }),
   );
 }
-function runtime(version: string, status = 0, loginBody?: string) {
+function runtime(version: string) {
   const file = path.join(root, "path-bin", "agy");
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const loginHandler = loginBody ?? `exit ${status}`;
   fs.writeFileSync(
     file,
-    `#!/bin/sh\ncase "$*" in\n--version) echo '${version}' ;;\n'login --status') ${loginHandler} ;;\n*) exit 20 ;;\nesac\n`,
+    `#!/bin/sh\ncase "$*" in\n--version) echo '${version}' ;;\n*) exit 20 ;;\nesac\n`,
     { mode: 0o700 },
   );
   return file;
@@ -51,81 +49,6 @@ it.skipIf(process.platform === "win32").each(["1.5.27", "1.4.99", "1.5.28-beta",
   (version) => {
     runtime(version);
     expect(inspectAcpRuntime(env).error).toContain("1.5.28");
-  },
-);
-it.skipIf(process.platform === "win32")(
-  "checks actual CLI login for OAuth, not for API keys",
-  async () => {
-    const command = runtime("1.5.28", 1);
-    expect(inspectAcpRuntime(env).error).toContain("agy login");
-    login();
-    expect(inspectAcpRuntime(env).ready).toBe(true);
-    await expect(requireAgyLogin(home, env)).rejects.toThrow("agy login");
-    await expect(requireAgyLogin(home, { ...env, GEMINI_API_KEY: "key" })).resolves.toMatchObject({
-      command,
-      credentialId: expect.stringMatching(/^api-key:/) as unknown,
-    });
-  },
-);
-it.skipIf(process.platform === "win32")(
-  "classifies agy login --status timeouts as transient instead of logged out",
-  async () => {
-    runtime("1.5.28", 0, `exec "${process.execPath}" -e "setTimeout(() => {}, 30000)"`);
-    login();
-    const error = await requireAgyLogin(home, env, undefined, 50).catch((e: unknown) => e);
-    expect(error).toBeInstanceOf(Error);
-    const message = (error as Error).message;
-    expect(message).toContain("ETIMEDOUT");
-    expect(message).not.toContain("agy login");
-    expect(classifyNetworkFailure({ backend: "pi", errorMessage: message })).toBe("transient");
-  },
-);
-it
-  .skipIf(process.platform === "win32")
-  .each([
-    'Post "https://oauth2.googleapis.com/token": dial tcp 142.250.72.10:443: i/o timeout',
-    "read tcp 10.0.0.2:51234->142.250.72.10:443: read: ECONNRESET",
-    'Post "https://oauth2.googleapis.com/token": net/http: TLS handshake timeout',
-    "oauth2: cannot fetch token: 503 Service Unavailable",
-  ])("classifies transient agy login --status stderr as transient: %s", async (stderr) => {
-  runtime("1.5.28", 1, `echo '${stderr}' >&2; exit 1`);
-  login();
-  const error = await requireAgyLogin(home, env).catch((e: unknown) => e);
-  expect(error).toBeInstanceOf(Error);
-  const message = (error as Error).message;
-  expect(message).not.toContain("agy login");
-  expect(classifyNetworkFailure({ backend: "pi", errorMessage: message })).toBe("transient");
-});
-it
-  .skipIf(process.platform === "win32")
-  .each([
-    "Not signed in. Run agy login to authenticate.",
-    'oauth2: "invalid_grant" "Token has been expired or revoked."',
-    "TLS handshake failed: certificate verification failed",
-    "HTTP 401 Unauthorized: dial tcp 142.250.72.10:443: i/o timeout",
-  ])("keeps explicit auth or certificate denial as login required: %s", async (stderr) => {
-  runtime("1.5.28", 1, `echo '${stderr}' >&2; exit 1`);
-  login();
-  const error = await requireAgyLogin(home, env).catch((e: unknown) => e);
-  expect(error).toBeInstanceOf(Error);
-  const message = (error as Error).message;
-  expect(message).toContain("agy login");
-  expect(classifyNetworkFailure({ backend: "pi", errorMessage: message })).toBe("not-transient");
-});
-it.skipIf(process.platform === "win32")(
-  "prefers explicit auth denial over timeout when agy login --status prints denial then hangs",
-  async () => {
-    runtime(
-      "1.5.28",
-      0,
-      `echo 'Not signed in. Run agy login to authenticate.' >&2; exec "${process.execPath}" -e "setTimeout(() => {}, 30000)"`,
-    );
-    login();
-    const error = await requireAgyLogin(home, env, undefined, 50).catch((e: unknown) => e);
-    expect(error).toBeInstanceOf(Error);
-    const message = (error as Error).message;
-    expect(message).toContain("agy login");
-    expect(classifyNetworkFailure({ backend: "pi", errorMessage: message })).toBe("not-transient");
   },
 );
 it("retains private refreshes, invalidates on email or refresh-token changes, and propagates logout", () => {
@@ -146,6 +69,17 @@ it("retains private refreshes, invalidates on email or refresh-token changes, an
   expect(() => syncAgyLogin(home, env)).toThrow("agy login");
   expect(fs.existsSync(copy)).toBe(false);
 });
+it("clears the private OAuth copy when switching to an API key", () => {
+  login();
+  syncAgyLogin(home, env);
+  const keyEnv = { ...env, GEMINI_API_KEY: "offline" };
+  const id = syncAgyLogin(home, keyEnv);
+  expect(id).toMatch(/^api-key:/);
+  expect(fs.existsSync(copy)).toBe(false);
+  fs.unlinkSync(host);
+  expect(syncAgyLogin(home, keyEnv)).toBe(id);
+});
+
 it("propagates logout even when Pi preflight blocks startup", () => {
   login();
   syncAgyLogin(home, env);

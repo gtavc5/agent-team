@@ -2,9 +2,11 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { writeAtomicText } from "../storage/atomic-write";
 import { acpProfileLayout, ensurePrivateDir, restrictPrivateFile } from "../storage/layout";
-import { requireAgyLogin } from "./agy";
+import { inspectAcpRuntime } from "./agy";
+import { syncAgyLogin } from "./auth";
+import { AntigravityAcpError } from "./acp/errors";
 import { resolvePiAgentDir } from "./config";
-import { ACP, ACP_MCP_TIMEOUT_SECONDS } from "./constants";
+import { ACP, ACP_MCP_TIMEOUT_SECONDS, ACP_PREPARE_STEP } from "./constants";
 import { resolveNodeBinary, resolveSupervisorEntry } from "./acp/process";
 import { nativeAgyPermissionPolicy } from "./acp/native-cli";
 import type { PermissionMode } from "./config";
@@ -41,13 +43,16 @@ export function configureAgyHome(home: string, dist: string, node: string) {
   });
 }
 
-export async function prepareAgy(signal?: AbortSignal) {
+export function prepareAgy(signal?: AbortSignal) {
   const home = acpProfileLayout(resolvePiAgentDir()).acpGeminiDir;
-  const auth = await requireAgyLogin(home, process.env, signal);
+  signal?.throwIfAborted();
+  const runtime = inspectAcpRuntime();
+  if (runtime.error === ACP_PREPARE_STEP) throw new AntigravityAcpError("spawn", runtime.error);
+  const credentialId = syncAgyLogin(home, process.env);
   configureAgyHome(home, path.dirname(resolveSupervisorEntry()), resolveNodeBinary());
-  return { ...auth, home };
+  return { command: runtime.value, credentialId, home };
 }
-export type AgySession = Awaited<ReturnType<typeof prepareAgy>>;
+export type AgySession = ReturnType<typeof prepareAgy>;
 
 export function agyLaunch(session: AgySession, mode: PermissionMode, bridge?: NodeJS.ProcessEnv) {
   const { command, home } = session;

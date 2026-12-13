@@ -12,7 +12,6 @@ import type {
   ServerWsMessage,
   WorkspaceMessagesFrame,
 } from "../../../shared/ws-protocol";
-import { appendLog, isLoggedEvent } from "../workspace/state";
 import type { HistoryResidency } from "../workspace/history-residency";
 import { sidebarHits } from "../workspace/history-service";
 import type { Message } from "../workspace/types";
@@ -119,17 +118,13 @@ export class TranscriptWire {
   private readonly searchState = new WeakMap<object, ClientSearchState>();
 
   constructor(
-    private readonly baseDir: string,
     private readonly registry: WorkspaceRegistry,
     private readonly residency: HistoryResidency,
   ) {}
 
   callbacks(
     broadcast: (frame: ServerWsMessage) => void,
-  ): Pick<
-    WorkspaceCallbacks,
-    "onNewMessage" | "onStreamEvent" | "onMessageDone" | "onUnhandled" | "onAttention"
-  > {
+  ): Pick<WorkspaceCallbacks, "onNewMessage" | "onStreamEvent" | "onMessageDone" | "onAttention"> {
     return {
       onNewMessage: (wsId, message) =>
         broadcast(
@@ -142,10 +137,7 @@ export class TranscriptWire {
         if (lastResult === undefined) this.residency.schedule(workspaceId);
       },
       onStreamEvent: (...args) => {
-        const [wsId, message, event] = args;
-        if (isLoggedEvent(event)) {
-          appendLog(this.baseDir, wsId, { timestamp: Date.now(), messageId: message.id, event });
-        }
+        const [wsId, message] = args;
         broadcast(streamEventFrame(...args));
         // A finished message changed later: its turn will not save it.
         if (message.status !== "streaming") this.residency.schedule(wsId);
@@ -153,9 +145,6 @@ export class TranscriptWire {
       onMessageDone: (...args) => {
         broadcast(messageDoneFrame(args, (id) => this.registry.any(id)?.hasQueuedInput));
         this.residency.schedule(args[0]);
-      },
-      onUnhandled: (wsId, agentId, unhandled) => {
-        appendLog(this.baseDir, wsId, { timestamp: Date.now(), agentId, unhandled });
       },
     };
   }

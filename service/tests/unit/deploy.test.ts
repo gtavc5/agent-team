@@ -188,6 +188,84 @@ describe.skipIf(process.platform === "win32")("two-version deploy", () => {
     expect(restart).toHaveBeenCalledTimes(1);
   });
 
+  it("logs deduplicated waiting blockers and seal retries to the deferred deploy log", async () => {
+    await seedAll("gen-old");
+    point("current", "gen-old");
+    writeDeployState("w-obs", "queued");
+
+    let fakeNow = Date.parse("2026-12-13T21:00:00.000Z");
+    const statusQueue = [
+      // Initial target identity probe
+      idleStatus(),
+      // Repeated identical waiting polls (should log once)
+      ident("gen-old", {
+        sealed: false,
+        blockers: { workspaces: 1, requests: 0 },
+        blockingWorkspaces: [{ id: "ws-1", title: "Deploy\nLead", reason: "active_turn" }],
+      }),
+      ident("gen-old", {
+        sealed: false,
+        blockers: { requests: 0, workspaces: 1 },
+        blockingWorkspaces: [{ id: "ws-1", title: "Deploy\nLead", reason: "active_turn" }],
+      }),
+      // Blocker state changes (should log new line)
+      ident("gen-old", {
+        sealed: false,
+        blockers: { workspaces: 1, requests: 2 },
+        blockingWorkspaces: [{ id: "ws-1", title: "Deploy Lead", reason: "session_busy" }],
+      }),
+      // Idle -> seal retries fail identically twice, then differently, then succeed
+      idleStatus(),
+      idleStatus(),
+      idleStatus(),
+      idleStatus(),
+    ];
+    const sealQueue = [
+      ident("gen-old", { sealed: false, commitReady: false, blockers: { workspaces: 0 } }),
+      ident("gen-old", { sealed: false, commitReady: false, blockers: { workspaces: 0 } }),
+      ident("gen-old", {
+        sealed: false,
+        commitReady: false,
+        blockers: { workspaces: 1 },
+        blockingWorkspaces: [{ id: "ws-2", title: "Worker", reason: "session_busy" }],
+      }),
+      ident("gen-old", { sealed: true, deployId: "w-obs", commitReady: true }),
+    ];
+
+    const state = await deferredRun("w-obs", {
+      now: () => fakeNow,
+      pause: () => {
+        fakeNow += 500;
+        return Promise.resolve();
+      },
+      request: (_base, msg) => {
+        const cmd = (msg as Record<string, unknown>).cmd;
+        if (cmd === "status") return Promise.resolve(statusQueue.shift() ?? idleStatus());
+        if (cmd === "seal") return Promise.resolve(sealQueue.shift()!);
+        return Promise.resolve(idleStatus());
+      },
+    });
+
+    expect(state).toMatchObject({
+      id: "w-obs",
+      phase: "succeeded",
+      mode: "deferred",
+      candidate: "gen-w-obs",
+      prior: "gen-old",
+      recoveryRequired: false,
+    });
+    expect(state.logFile).toBeTruthy();
+    const lines = read(state.logFile!).trim().split("\n");
+    expect(lines).toEqual([
+      '[2026-12-13T21:00:00.000Z] waiting: blockers=workspaces=1 workspaces=[ws-1 "Deploy Lead" (active_turn)]',
+      '[2026-12-13T21:00:01.000Z] waiting: blockers=requests=2, workspaces=1 workspaces=[ws-1 "Deploy Lead" (session_busy)]',
+      "[2026-12-13T21:00:01.500Z] waiting: cleared",
+      "[2026-12-13T21:00:01.500Z] seal retry: sealed=false commitReady=false",
+      '[2026-12-13T21:00:02.500Z] seal retry: sealed=false commitReady=false blockers=workspaces=1 workspaces=[ws-2 "Worker" (session_busy)]',
+      "[2026-12-13T21:00:03.000Z] seal: sealed",
+    ]);
+  });
+
   it.each([true, false])(
     "only runs npm ci under seal and unseals on failure (expired: %s)",
     async (expired) => {

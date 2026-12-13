@@ -88,8 +88,6 @@ it("only stages allowlisted source roots; ignores instance data and misplaced ar
       ".agent-team/lifecycle-overflow/workspace/fact.json",
       "state/lifecycle-pending/workspace/fact.json",
     ],
-    [".agent-team/logs/workspace/stream.jsonl", "logs/workspaces/workspace/stream.jsonl"],
-    [".agent-team/logs/unknown.log", "logs/workspaces/unknown.log"],
     [".agent-team/debug/debug.json", "logs/debug/debug.json"],
     [".agent-team/ccpa-proxy-metrics.jsonl", "logs/ccpa-proxy-metrics.jsonl"],
     [".agent-team/ccpa-proxy-metrics.jsonl.1", "logs/ccpa-proxy-metrics.jsonl.1"],
@@ -102,7 +100,9 @@ it("only stages allowlisted source roots; ignores instance data and misplaced ar
     run/deploy.sock releases/current/server.js`.split(/\s+/);
   const stale = `.agent-team/releases/current/server.js .yaat-runtime-paths .cache/history.db
     .logs/stream.jsonl usage-pricing.json telemetry.db-wal telemetry.db-shm
-    pi-sessions/session.jsonl deploy-control/control.sock`.split(/\s+/);
+    pi-sessions/session.jsonl deploy-control/control.sock
+    .agent-team/logs/workspace/stream.jsonl logs/workspaces/workspace/stream.jsonl
+    .agent-team/logs/unknown.log logs/workspaces/unknown.log`.split(/\s+/);
   const allowed =
     `README.md .oxlintrc.json config.example.toml scripts/new-script.mjs service/src/new-source.ts
     webview/src/new-source.ts`.split(/\s+/);

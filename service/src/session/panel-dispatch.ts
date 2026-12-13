@@ -21,7 +21,6 @@ function parameters(shape: z.ZodRawShape) {
 const names = z.array(z.string().min(1).max(256)).max(2048);
 export const readySchema = z.object({
   ownerToolNames: names,
-  quotaProviders: names,
   requiredExtensionsRegistered: z.boolean(),
   subagentsSessionId: z.string().nullable(),
 });
@@ -88,7 +87,6 @@ export type PanelOp =
   | { kind: "reply"; id: string; result: unknown; error?: string }
   | { kind: "steer"; id: string; until: number };
 export type PanelRequest =
-  | { kind: "quota"; provider: string; force: boolean }
   | { kind: "subagents"; method: string; params?: unknown }
   | { kind: "replay_check"; target: string };
 

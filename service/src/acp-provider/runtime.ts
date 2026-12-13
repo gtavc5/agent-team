@@ -23,7 +23,7 @@ import { existsSync } from "node:fs";
 import { compileFunction, constants } from "node:vm";
 
 import type { AntigravityAcpConnection, AntigravityConnectionOptions } from "./acp/connection";
-import { abortError, AntigravityAcpError } from "./acp/errors";
+import { abortError, AntigravityAcpError, isAuthFailure } from "./acp/errors";
 import { nativeAgyPermissionPolicy } from "./acp/native-cli";
 import { contextOverflow, quotaExhaustion } from "./acp/quota";
 import {
@@ -40,6 +40,7 @@ import {
   type AcpNewSessionResponse,
 } from "./acp/session-state";
 import {
+  login,
   DEFAULT_BINDING_IDLE_MS,
   DEFAULT_MAX_BINDINGS,
   PERMISSION_RESULT_KIND,
@@ -47,6 +48,7 @@ import {
 } from "./constants";
 export { PERMISSION_RESULT_KIND, PERMISSION_TOOL_NAME } from "./constants";
 import { mapSessionUpdate } from "./acp/events";
+import { localCredentialId } from "./auth";
 import { prepareAgy, agyLaunch, type AgySession } from "./home";
 import type { PiMcpBridge, ToolOmission, PiToolInvocation } from "./mcp/bridge";
 import { resolveUtilityCwd, type PermissionMode, type ToolActivityMode } from "./config";
@@ -119,6 +121,7 @@ interface Binding {
   pendingAnchor?: { messageId: string; timestamp: number };
   inheritedThrough?: number;
   forkPrefix?: number;
+  home: string;
   credentialId: string;
   cwd: string;
   connection: AntigravityAcpConnection;
@@ -304,7 +307,7 @@ export class AntigravityRuntime {
     if (signal?.aborted) throw abortError();
     this.assertEpoch(epoch);
     const cwd = resolveUtilityCwd();
-    const credential = await prepareAgy(signal);
+    const credential = prepareAgy(signal);
     const connection = this.createConnection(await loadSdk(), { cwd }, credential);
     try {
       await connection.initialize(signal);
@@ -523,20 +526,37 @@ export class AntigravityRuntime {
     if (binding) await this.invalidateBinding(binding);
   }
 
+  // Pi can compact before it sends a parked result. Keep the call parked on
+  // mismatch so the next stream cancels it and emits the terminal diagnostic.
+  continuationIdentity(piSessionId: string, messages: Message[]): string {
+    const id = localCredentialId(process.env);
+    if (!id) throw new AntigravityAcpError("auth", login);
+    for (const binding of this.resolvedBindings) {
+      if (binding.piSessionId === piSessionId && binding.credentialId !== id && isParked(binding))
+        throw accountChanged();
+    }
+    // A dead process can leave the registry as the only witness to the
+    // account that issued a tool call. Never rebuild that step as another user.
+    if (messages.at(-1)?.role === "toolResult" && !this.discardedSessions.has(piSessionId)) {
+      const saved = this.sessionStore?.get(piSessionId);
+      if (saved && saved.credentialId !== id) throw accountChanged();
+    }
+    return id;
+  }
+
   async summarizeWarmSession(
     model: AntigravityModel,
     piSessionId: string,
     branch: Message[],
     discardedCount: number,
     prompt: string,
-    credential: AgySession,
     signal: AbortSignal,
   ): Promise<SummaryResult | undefined> {
     const key = `sid:${piSessionId}`;
     const epoch = this.bindingEpoch;
     const sessionEpoch = this.sessionEpoch(key);
     const history = nonSystemMessages(branch);
-    const { credentialId } = credential;
+    const credentialId = this.continuationIdentity(piSessionId, branch);
     const existing = this.bindings.get(key);
     this.retainBusyKey(key);
     try {
@@ -554,16 +574,9 @@ export class AntigravityRuntime {
           !matchesCompletedHistory(saved, history)
         )
           return;
-        binding = await this.getBinding(
-          key,
-          model,
-          saved.acpModelId,
-          credential,
-          undefined,
-          [],
-          signal,
-          { restoreOnly: saved },
-        );
+        binding = await this.getBinding(key, model, saved.acpModelId, undefined, [], signal, {
+          restoreOnly: saved,
+        });
       }
       this.assertSessionEpoch(key, epoch, sessionEpoch);
       if (
@@ -634,7 +647,6 @@ export class AntigravityRuntime {
     model: AntigravityModel,
     cwd: string,
     prompt: string,
-    credential: AgySession,
     signal: AbortSignal,
   ): Promise<SummaryResult> {
     signal.throwIfAborted();
@@ -647,7 +659,6 @@ export class AntigravityRuntime {
         key,
         model,
         resolveAcpModelId(model, "low"),
-        credential,
         undefined,
         [],
         signal,
@@ -741,12 +752,10 @@ export class AntigravityRuntime {
       this.assertSessionEpoch(key, epoch, sessionEpoch);
       const tools = context.tools ?? [];
       const acpModelId = resolveAcpModelId(model, options.reasoning);
-      const credential = await prepareAgy(options.signal);
       let binding = await this.getBinding(
         key,
         model,
         acpModelId,
-        credential,
         writer,
         tools,
         options.signal,
@@ -764,27 +773,11 @@ export class AntigravityRuntime {
       ) {
         await this.invalidateBinding(binding);
         this.assertSessionEpoch(key, epoch, sessionEpoch);
-        binding = await this.getBinding(
-          key,
-          model,
-          acpModelId,
-          credential,
-          writer,
-          tools,
-          options.signal,
-        );
+        binding = await this.getBinding(key, model, acpModelId, writer, tools, options.signal);
       } else if (isConnectionDead(binding.connection)) {
         await this.dropBinding(key, binding, false);
         this.assertSessionEpoch(key, epoch, sessionEpoch);
-        binding = await this.getBinding(
-          key,
-          model,
-          acpModelId,
-          credential,
-          writer,
-          tools,
-          options.signal,
-        );
+        binding = await this.getBinding(key, model, acpModelId, writer, tools, options.signal);
       }
 
       // Permission and Pi tool results resume the still-running ACP prompt rather than
@@ -799,9 +792,7 @@ export class AntigravityRuntime {
       }
       let replayFrom: number | undefined;
       const completion = binding.turnCompletion;
-      const parked =
-        completion !== undefined &&
-        (binding.permission !== undefined || binding.pendingTools.size > 0);
+      const parked = completion !== undefined && isParked(binding);
       const parkedStart = parked ? parkedContextStart(binding, context.messages) : undefined;
       const hasUserAfterParked =
         parkedStart !== undefined &&
@@ -844,15 +835,7 @@ export class AntigravityRuntime {
           cancelPiTools(binding, "Pi continued without returning every requested tool result");
           await this.dropBinding(key, binding);
           this.assertSessionEpoch(key, epoch, sessionEpoch);
-          binding = await this.getBinding(
-            key,
-            model,
-            acpModelId,
-            credential,
-            writer,
-            tools,
-            options.signal,
-          );
+          binding = await this.getBinding(key, model, acpModelId, writer, tools, options.signal);
         } else {
           binding.writer = writer;
           // A tool-use slice is a different Pi entry, never the final anchor.
@@ -917,15 +900,7 @@ export class AntigravityRuntime {
         await this.modeChanges;
         this.assertSessionEpoch(key, epoch, sessionEpoch);
         // A queued caller may hold an obsolete binding after shutdown/mode changes.
-        binding = await this.getBinding(
-          key,
-          model,
-          acpModelId,
-          credential,
-          writer,
-          tools,
-          options.signal,
-        );
+        binding = await this.getBinding(key, model, acpModelId, writer, tools, options.signal);
         if (binding.checkpoint)
           throw new AntigravityAcpError("protocol", "Antigravity is checkpointing this session");
         if (
@@ -939,15 +914,7 @@ export class AntigravityRuntime {
         ) {
           await this.dropBinding(key, binding, true);
           this.assertSessionEpoch(key, epoch, sessionEpoch);
-          binding = await this.getBinding(
-            key,
-            model,
-            acpModelId,
-            credential,
-            writer,
-            tools,
-            options.signal,
-          );
+          binding = await this.getBinding(key, model, acpModelId, writer, tools, options.signal);
         }
         binding.writer = writer;
         if (binding.modelId !== acpModelId) {
@@ -1014,7 +981,7 @@ export class AntigravityRuntime {
         binding.checkpointEligible &&= !parts.historyTruncated;
         delete binding.messageId;
         delete binding.pendingAnchor;
-        binding.slices = new SliceUsage(credential.home, binding.session.sessionId, model);
+        binding.slices = new SliceUsage(binding.home, binding.session.sessionId, model);
         binding.turnCompletion = new Promise<"returned" | "failed">((resolve) => {
           completeTurn = resolve;
         });
@@ -1237,21 +1204,23 @@ export class AntigravityRuntime {
     key: string,
     model: AntigravityModel,
     acpModelId: string,
-    credential: AgySession,
     writer: PiEventWriter | undefined,
     tools: Context["tools"],
     signal?: AbortSignal,
     checkpoint?: CheckpointBindingOptions,
     context?: Context,
   ): Promise<Binding> {
-    const { credentialId } = credential;
     for (;;) {
       this.assertActive();
       const existing = this.bindings.get(key);
       if (!existing) break;
       const resolved = await existing;
+      const credentialId = localCredentialId(process.env);
       if (resolved.credentialId !== credentialId) {
+        const parked = isParked(resolved);
         await this.invalidateBinding(resolved);
+        if (!credentialId) throw new AntigravityAcpError("auth", login);
+        if (parked) throw accountChanged();
         continue;
       }
       if (!isConnectionDead(resolved.connection)) {
@@ -1265,11 +1234,13 @@ export class AntigravityRuntime {
     const created: Promise<Binding> = (async () => {
       await this.evictForCapacity();
       this.assertSessionEpoch(key, epoch, sessionEpoch);
+      if (context?.messages.at(-1)?.role === "toolResult" && key.startsWith("sid:"))
+        this.continuationIdentity(key.slice(4), context.messages);
       return this.createBinding(
         key,
         model,
         acpModelId,
-        credential,
+        prepareAgy(signal),
         writer,
         tools ?? [],
         () => created,
@@ -1358,7 +1329,8 @@ export class AntigravityRuntime {
             const resumed = await connection.resumeSession(saved.acpSessionId, cwd, signal);
             session = { sessionId: saved.acpSessionId, ...resumed };
             restored = true;
-          } catch {
+          } catch (error) {
+            if (isAuthFailure(error)) throw error;
             // Some Antigravity builds advertise the draft method before implementing it.
           }
         }
@@ -1367,7 +1339,8 @@ export class AntigravityRuntime {
             const loaded = await connection.loadSession(saved.acpSessionId, cwd, signal);
             session = { sessionId: saved.acpSessionId, ...loaded };
             restored = true;
-          } catch {
+          } catch (error) {
+            if (isAuthFailure(error)) throw error;
             this.sessionStore?.remove(saved.piSessionId);
           }
         }
@@ -1448,6 +1421,7 @@ export class AntigravityRuntime {
         ...(inheritedThrough !== undefined && { inheritedThrough }),
         ...(forkPrefix !== undefined && { forkPrefix }),
         credentialId,
+        home: credential.home,
         cwd,
         connection,
         initialize,
@@ -1503,7 +1477,7 @@ export class AntigravityRuntime {
       return createdBinding;
     } catch (error) {
       await Promise.allSettled([connection?.close(), bridge?.close() ?? Promise.resolve()]);
-      if (attemptingFork && !signal?.aborted) {
+      if (attemptingFork && !signal?.aborted && !isAuthFailure(error)) {
         // Even a timeout may have closed the transport. Rebuild once without
         // fork provenance; never retry -32602 at the session head.
         this.assertSessionEpoch(key, epoch, sessionEpoch);
@@ -2126,6 +2100,20 @@ function cancelPermission(binding: Binding): void {
 
 function instructionFingerprint(context: Context): string {
   return createHash("sha256").update(currentSystemInstructions(context)).digest("hex");
+}
+
+function accountChanged() {
+  return new AntigravityAcpError(
+    "auth",
+    "Antigravity account changed while waiting for a tool or permission. Start a new turn.",
+  );
+}
+
+function isParked(binding: Binding): boolean {
+  return (
+    binding.turnCompletion !== undefined &&
+    (binding.permission !== undefined || binding.pendingTools.size > 0)
+  );
 }
 
 function abortTurn(binding: Binding): void {

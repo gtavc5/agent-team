@@ -19,7 +19,13 @@ import { PI_CAPABILITIES, type BoundarySteer, type SessionEventMeta } from "./ha
 import { HostSessionBase } from "./session-base";
 import { PanelBridge } from "./panel-bridge";
 import { allowsBoundarySteer, PiProviderAdapter, type PiFailure } from "./acp/adapter";
-import { ACP, ACP_MCP_TIMEOUT_SECONDS } from "../acp-provider/constants";
+import { DEFAULT_IDLE_RETIRE_SECONDS } from "../config/config";
+import type {
+  BackendRetireReason,
+  BackendSessionEvents,
+  ManagedBackend,
+} from "./backend-lifecycle";
+import { ACP, ACP_MCP_TIMEOUT_SECONDS, DEFAULT_BINDING_IDLE_MS } from "../acp-provider/constants";
 import { resolveAgyCliBinary } from "../acp-provider/agy";
 import type { AcpProcessTarget } from "./acp/process-exit";
 import { discoverLocalPiPackages, prepareControlledPiAgentHome } from "./pi-agent-home";
@@ -127,7 +133,15 @@ type Life =
 // Owns one `pi --mode rpc` process paired with an authenticated PanelBridge TCP
 // route. `generation` advances on every close() so late RPC or bridge callbacks
 // from a retired process cannot mutate a replacement engine.
-export class PiSession extends HostSessionBase {
+export class PiSession extends HostSessionBase implements ManagedBackend {
+  static hooks: { idleTimeoutMs?: number } | null = null;
+  private idleRetireSeconds: number;
+  private idleTimer?: NodeJS.Timeout;
+  private idleRetirement?: Promise<void>;
+  private idleSince: number | null = null;
+  private activeApplies = 0;
+  private observer: BackendSessionEvents | null = null;
+  private fileMaterialized = false;
   readonly capabilities = PI_CAPABILITIES;
   readonly canSteer = false; // Only the explicit Pi turn boundary can claim a queued input.
   private file: string | null = null;
@@ -173,6 +187,7 @@ export class PiSession extends HostSessionBase {
     restored?: host.SessionState,
   ) {
     super();
+    this.idleRetireSeconds = config.idleRetireSeconds ?? DEFAULT_IDLE_RETIRE_SECONDS;
     this.bridge = options.panel ?? new PanelBridge();
     this.provider = options.provider ?? new PiProviderAdapter();
     this.catalog = new PiCatalog(config, (content) => {
@@ -186,9 +201,14 @@ export class PiSession extends HostSessionBase {
           void this.engine?.rpc.sendExtensionUIResponse(payload).catch(() => undefined);
         },
         onExtensionUi: (event) => this.emit("extension_ui", event),
-        onDialogRequest: (request) => this.emit("ui_dialog_request", request),
-        onDialogResolved: (request) => this.emit("ui_dialog_resolved", request),
-        onUnhandled: (frame) => this.emit("unhandled", frame),
+        onDialogRequest: (request) => {
+          this.refreshIdleState();
+          this.emit("ui_dialog_request", request);
+        },
+        onDialogResolved: (request) => {
+          this.refreshIdleState();
+          this.emit("ui_dialog_resolved", request);
+        },
       },
       options.dialogFallbackTimeoutMs ?? 110_000,
     );
@@ -203,6 +223,7 @@ export class PiSession extends HostSessionBase {
     this.file = restored
       ? (restored.sessionFile ?? (str(anchor.sessionFile) || null))
       : (config.initialSession?.sessionFile ?? null);
+    this.fileMaterialized = !!this.file;
     this.acpBound = restored?.acpBound === true;
     if (restored) this.usage = { ...restored.usage };
     this.log = lifecycleWriter(config, "pi", () => this.sessionId);
@@ -297,6 +318,8 @@ export class PiSession extends HostSessionBase {
 
   get deployBusy() {
     return (
+      !!this.idleRetirement ||
+      this.activeApplies > 0 ||
       this.runState !== "idle" ||
       !!this.extUi.size ||
       this.routing ||
@@ -305,10 +328,155 @@ export class PiSession extends HostSessionBase {
     );
   }
 
+  get backendLive(): boolean {
+    return (
+      !this.options.catalogOnly &&
+      (!!this.engine || this.life.phase === "starting" || this.life.phase === "closing")
+    );
+  }
+
+  get canAutoRetire(): boolean {
+    return (
+      !this.options.catalogOnly &&
+      !this.disposed &&
+      this.life.phase === "ready" &&
+      !this.deployBusy &&
+      !this.pendingUiDialogs.length &&
+      !this.config.goal &&
+      !this.stopping &&
+      !this.resetting &&
+      !this.life.engine.rpc.hasPendingRequests
+    );
+  }
+
+  get idleSinceMs(): number | null {
+    return this.canAutoRetire ? this.idleSince : null;
+  }
+
+  setLifecycleObserver(observer: BackendSessionEvents | null): void {
+    this.observer = observer;
+  }
+
+  setGoal(goal: string | null): void {
+    this.config.goal = goal ?? undefined;
+    this.refreshIdleState();
+  }
+
+  setIdleRetireSeconds(seconds: number): void {
+    this.idleRetireSeconds = seconds;
+    this.scheduleIdleRetirement();
+  }
+
+  protected override syncRunState(): void {
+    super.syncRunState();
+    this.refreshIdleState();
+  }
+
+  private refreshIdleState(): void {
+    const previous = this.idleSince;
+    this.idleSince = this.canAutoRetire ? (previous ?? Date.now()) : null;
+    if (previous === this.idleSince) return;
+    this.scheduleIdleRetirement();
+    this.observer?.onStateChange();
+  }
+
+  private clearIdleTimer(): void {
+    clearTimeout(this.idleTimer);
+    this.idleTimer = undefined;
+  }
+
+  private scheduleIdleRetirement(): void {
+    this.clearIdleTimer();
+    const timeoutMs = PiSession.hooks?.idleTimeoutMs ?? this.idleRetireSeconds * 1000;
+    const since = this.idleSinceMs;
+    if (timeoutMs <= 0 || since === null) return;
+    const remaining = Math.max(1, timeoutMs - (Date.now() - since));
+    this.idleTimer = setTimeout(() => {
+      void this.tryAutoRetire("idle_ttl").catch((error: unknown) => {
+        console.warn("[pi] automatic idle retirement failed:", error);
+      });
+    }, remaining).unref();
+  }
+
+  async tryAutoRetire(reason: "idle_ttl" | "lru_cap"): Promise<boolean> {
+    if (!this.canAutoRetire || this.life.phase !== "ready") {
+      this.scheduleIdleRetirement();
+      return false;
+    }
+    await this.retireEngine(this.life.engine, reason);
+    return true;
+  }
+
+  private hasActiveEngineWork(engine: Engine): boolean {
+    return (
+      this.life.phase !== "ready" ||
+      this.life.engine !== engine ||
+      !!this.opening ||
+      this.runState !== "idle" ||
+      this.pendingUiDialogs.length > 0 ||
+      this.routing ||
+      this.activeApplies > 0 ||
+      engine.rpc.hasPendingRequests
+    );
+  }
+
+  private retireEngine(engine: Engine, reason: BackendRetireReason): Promise<void> {
+    const idleMs = Math.max(0, Date.now() - (this.idleSince ?? Date.now()));
+    this.clearIdleTimer();
+    let retired = false;
+    let closed = false;
+    // Publish a non-rejecting settlement fence for concurrent sends/dispose before EOF can trigger close callbacks.
+    const task = Promise.resolve().then(async () => {
+      try {
+        await engine.rpc.retire();
+        if (this.engine === engine) await this.close("Pi retired");
+        else if (this.life.phase === "closing") await this.life.closed;
+        retired = true;
+      } catch (error) {
+        if (reason === "deploy") {
+          // retireOnEof ends stdin before waiting; tear down an idle half-dead engine
+          // so subsequent seal retries and user turns do not wedge, while keeping active
+          // unsolicited work intact and still failing this seal attempt closed.
+          try {
+            if (this.engine === engine && !this.hasActiveEngineWork(engine)) {
+              await this.close("Pi closed after failed deploy retirement");
+              closed = true;
+            } else if (this.life.phase === "closing") {
+              await this.life.closed;
+              closed = true;
+            } else if (this.engine !== engine) {
+              closed = true;
+            }
+          } catch (closeError) {
+            closed = this.engine !== engine;
+            console.warn("[pi] deploy retirement cleanup failed:", closeError);
+          }
+          throw error;
+        }
+        try {
+          if (this.engine === engine) await this.close("Pi closed during idle retirement");
+          else if (this.life.phase === "closing") await this.life.closed;
+          retired = true;
+        } catch (closeError) {
+          console.warn("[pi] idle retirement cleanup failed:", closeError);
+        }
+      } finally {
+        this.idleRetirement = undefined;
+        this.refreshIdleState();
+        if (!retired && closed) this.observer?.onClose();
+      }
+      if (retired) this.observer?.onRetire({ reason, idleMs });
+      else if (!closed) this.observer?.onClose();
+    });
+    this.idleRetirement = task.catch(() => undefined);
+    this.refreshIdleState();
+    return task;
+  }
+
   getState(): host.SessionState {
     return {
       sessionId: this.sessionId,
-      sessionFile: this.file,
+      sessionFile: this.fileMaterialized ? this.file : null,
       ...(this.acpBound ? { acpBound: true } : {}),
       config: { ...this.config },
       usage: { ...this.usage },
@@ -350,7 +518,13 @@ export class PiSession extends HostSessionBase {
     if (next !== this.config.model) this.routed = false;
     this.config.model = next;
     this.config.effort = effort;
-    if (this.life.phase === "ready" && !this.opening && !this.routing) {
+    if (
+      this.life.phase === "ready" &&
+      !this.opening &&
+      !this.routing &&
+      !this.idleRetirement &&
+      !this.life.engine.rpc.stdinEnded
+    ) {
       const generation = this.generation;
       void this.applyOptions(this.life.engine)
         .then(() => {
@@ -373,7 +547,17 @@ export class PiSession extends HostSessionBase {
     return this.routed && this.engine ? this.catalog.applied : undefined;
   }
 
+  private async waitForRetirement(): Promise<boolean> {
+    // A normal close advances the generation once, unless it has already begun.
+    const generation = this.generation + (this.engine ? 1 : 0);
+    const id = this.sessionId;
+    await this.idleRetirement;
+    return generation === this.generation && id === this.sessionId;
+  }
+
   async setRoutedModel(model: string, effort?: string): Promise<void> {
+    if (this.idleRetirement && !(await this.waitForRetirement()))
+      throw Error("Pi routed model change cancelled");
     if (this.disposed || this.dispatchBlocked || this.isRunning || this.routing)
       throw Error("Pi is not idle for a routed model change");
     if (this.life.phase !== "idle" && this.life.phase !== "ready")
@@ -381,14 +565,21 @@ export class PiSession extends HostSessionBase {
     if (this.engine && model !== this.catalog.applied) this.catalog.invalidateFilter();
     const target = { model: this.catalog.find(model)?.id ?? model, effort };
     if (this.life.phase === "ready") {
-      const engine = this.life.engine;
-      this.routing = true;
-      try {
-        await this.applyOptions(engine, target);
-        if (this.life.phase !== "ready" || this.engine !== engine)
-          throw Error("Pi process changed during routed model selection");
-      } finally {
-        this.routing = false;
+      if (this.life.engine.rpc.stdinEnded) {
+        await this.close("Pi stdin ended");
+        if (this.disposed || this.dispatchBlocked || this.isRunning || this.routing)
+          throw Error("Pi is not idle for a routed model change");
+      } else {
+        const engine = this.life.engine;
+        this.routing = true;
+        try {
+          await this.applyOptions(engine, target);
+          if (this.life.phase !== "ready" || this.engine !== engine)
+            throw Error("Pi process changed during routed model selection");
+        } finally {
+          this.routing = false;
+          this.refreshIdleState();
+        }
       }
     }
     this.routed = true;
@@ -405,9 +596,14 @@ export class PiSession extends HostSessionBase {
         () => this.engine === engine && this.life.phase === "ready",
       );
     };
+    this.activeApplies++;
+    this.refreshIdleState();
     const pending = (engine.applying ?? Promise.resolve()).then(apply);
     engine.applying = pending.catch(() => undefined);
-    return pending;
+    return pending.finally(() => {
+      this.activeApplies--;
+      this.refreshIdleState();
+    });
   }
 
   setEffort(level: string) {
@@ -427,13 +623,20 @@ export class PiSession extends HostSessionBase {
   }
 
   async ensureStarted(): Promise<void> {
+    if (this.idleRetirement && !(await this.waitForRetirement()))
+      throw Error("Pi startup cancelled");
     if (this.disposed) throw new Error("Pi session is disposed");
     if (this.isolationFailed) throw new Error("ACP process isolation was not confirmed");
     if (this.resetting) {
       await this.resetting;
       return this.ensureStarted();
     }
-    if (this.engine) return;
+    if (this.engine) {
+      if (!this.engine.rpc.stdinEnded) return;
+      if (this.life.phase !== "ready") return;
+      await this.close("Pi stdin ended");
+      return this.ensureStarted();
+    }
     if (this.life.phase === "starting") return this.life.boot;
     if (this.life.phase === "closing") {
       await this.life.closed;
@@ -449,6 +652,7 @@ export class PiSession extends HostSessionBase {
   }
 
   private async start(generation: number) {
+    const startedAt = performance.now();
     const c = this.config,
       options = this.options,
       cwd = fs.realpathSync(c.cwd),
@@ -522,7 +726,9 @@ export class PiSession extends HostSessionBase {
       if (c.piOffline !== false || options.catalogOnly) env.PI_OFFLINE = "1";
       else delete env.PI_OFFLINE;
 
-      env.PI_ANTIGRAVITY_BINDING_IDLE_MS ??= "600000";
+      env.PI_ANTIGRAVITY_BINDING_IDLE_MS ??= String(
+        c.piAcpBindingIdleMs ?? DEFAULT_BINDING_IDLE_MS,
+      );
       this.acpQuestionCapMs = (ACP_MCP_TIMEOUT_SECONDS - 10) * 1000;
       const extraArgs = options.piArgs ?? c.piArgs ?? [];
       const extensionsDisabled = extraArgs.some(
@@ -600,14 +806,19 @@ export class PiSession extends HostSessionBase {
       let hardened = !!c.piSessionDir;
       rpc.on("event", (frame) => {
         if (this.engine !== engine || !current()) return;
-        if (!hardened && this.file && path.dirname(this.file) === dir && fs.existsSync(this.file)) {
+        if (!this.fileMaterialized && this.file && fs.existsSync(this.file))
+          this.fileMaterialized = true;
+        if (!hardened && this.fileMaterialized && this.file && path.dirname(this.file) === dir) {
           storage.restrictPrivateFile(this.file, layout.root);
           hardened = true;
         }
         this.frame(obj(frame));
       });
       rpc.once("closed", (error: Error) => {
-        if (this.engine === engine) void this.close(error.message);
+        if (this.engine === engine)
+          void this.close(error.message).catch((closeError: unknown) => {
+            console.warn("[pi] process close cleanup failed:", closeError);
+          });
         else this.bridge.unregisterSession(key);
       });
 
@@ -630,6 +841,7 @@ export class PiSession extends HostSessionBase {
         throw new Error("Pi subagent RPC unavailable");
 
       this.file = state.sessionFile ?? null;
+      if (this.file && fs.existsSync(this.file)) this.fileMaterialized = true;
       this.catalog.effort = state.thinkingLevel;
       this.catalog.levels = levels?.levels;
       this.catalog.applied = state.model && `${state.model.provider}/${state.model.id}`;
@@ -645,9 +857,15 @@ export class PiSession extends HostSessionBase {
 
       if (!resuming) engine.replayModel = this.catalog.applied;
       this.set({ phase: "ready", engine });
+      if (!options.catalogOnly)
+        this.observer?.onSpawn({
+          mode: resuming ? "resume" : "cold",
+          startupMs: performance.now() - startedAt,
+        });
       this.emit("commands", this.catalog.commands);
       this.emit("thinking_levels");
-      if (this.childRoot || this.children.targets.length) void reconcile();
+      if (this.childRoot || this.children.targets.length)
+        void reconcile().finally(() => this.refreshIdleState());
     } catch (e) {
       await cancel();
       if (generation === this.generation) this.provider.dispose();
@@ -659,9 +877,17 @@ export class PiSession extends HostSessionBase {
     input: string | host.PromptEnvelope,
     hooks?: host.SendHooks,
   ): Promise<host.SendReceipt> {
+    if (this.idleRetirement && !(await this.waitForRetirement()))
+      return rejected("Pi dispatch cancelled");
     if (this.dispatchBlocked) return rejected("ACP process isolation is not confirmed");
     if (this.disposed || this.isRunning || this.routing)
       return rejected("Pi session is busy or disposed", !this.disposed);
+    if (this.life.phase === "ready" && this.life.engine.rpc.stdinEnded) {
+      await this.close("Pi stdin ended");
+      if (this.dispatchBlocked) return rejected("ACP process isolation is not confirmed");
+      if (this.disposed || this.isRunning || this.routing)
+        return rejected("Pi session is busy or disposed", !this.disposed);
+    }
     const envelope = typeof input === "string" ? { inputId: randomUUID(), text: input } : input;
     const turn = (this.opening = new Turn(envelope));
     const compact =
@@ -879,6 +1105,8 @@ export class PiSession extends HostSessionBase {
       });
     } catch {
       this.finishSteer(turn, pending, pending.writing ? "outcome_unknown" : "rejected");
+    } finally {
+      this.refreshIdleState();
     }
   }
 
@@ -1061,7 +1289,7 @@ export class PiSession extends HostSessionBase {
       // Pi echoes the terminal assistant error here, except on cancellation.
       // A replacement error has no corroborating observation from message_end.
       if (f.success === false && raw && raw !== turn.failure?.raw) {
-        turn.failure = this.provider.diagnose(raw, false);
+        turn.failure = { raw, content: raw };
         turn.reset = 0;
         turn.ultraLimit = undefined;
       }
@@ -1102,7 +1330,10 @@ export class PiSession extends HostSessionBase {
     const classified = message.stopReason === "error" ? this.provider.classify(message) : undefined;
     turn.failure =
       msg.stopReason === "error"
-        ? this.provider.diagnose(str(msg.errorMessage) || "Pi assistant failed")
+        ? this.provider.diagnose(
+            str(msg.errorMessage) || "Pi assistant failed",
+            message.diagnostics,
+          )
         : undefined;
     turn.refusal = turn.failure ? userText(msg.content) : "";
     const ultra = message.provider === GOOGLE_AI_ULTRA;
@@ -1241,6 +1472,7 @@ export class PiSession extends HostSessionBase {
                 backend: "pi",
                 errorMessage: failure.raw,
                 proxyFailure: failure.proxyFailure,
+                diagnostics: failure.diagnostics,
               }) === "transient" && { networkFailure: true }),
           }
         : { kind: "result", content: turn.reply.text, effort: this.catalog.effort, interrupted };
@@ -1264,7 +1496,6 @@ export class PiSession extends HostSessionBase {
     const compact = this.life.phase === "compacting";
     const ready: Life = { phase: "ready", engine };
     this.provider.end();
-    this.set(ready);
     const readContext = async () => {
       const stats = await engine.rpc.getSessionStats();
       const { tokens, contextWindow, window } = obj(stats.contextUsage);
@@ -1277,7 +1508,13 @@ export class PiSession extends HostSessionBase {
       }
       return context;
     };
-    const contextPending = compact ? undefined : readContext().catch(() => null);
+    const contextPending =
+      compact || engine.rpc.stdinEnded
+        ? undefined
+        : readContext()
+            .catch(() => null)
+            .finally(() => this.refreshIdleState());
+    this.set(ready);
     terminal.context = compact ? this.context : null;
     const meta: SessionEventMeta | undefined =
       contextPending || limit || rateLimit ? { contextPending, limit, rateLimit } : undefined;
@@ -1326,6 +1563,7 @@ export class PiSession extends HostSessionBase {
         return false;
       } finally {
         this.stopping = undefined;
+        this.refreshIdleState();
         this.syncSteerTurn();
       }
     };
@@ -1336,7 +1574,10 @@ export class PiSession extends HostSessionBase {
   }
 
   abort() {
-    if (this.life.phase !== "closing") void this.stopProcess();
+    if (this.life.phase !== "closing")
+      void this.stopProcess().catch((error: unknown) => {
+        console.warn("[pi] abort cleanup failed:", error);
+      });
   }
 
   private async stopProcess() {
@@ -1360,6 +1601,7 @@ export class PiSession extends HostSessionBase {
     });
     void this.resetting.catch(() => undefined);
     this.file = this.sessionId = null;
+    this.fileMaterialized = false;
     this.acpBound = false;
     this.context = null;
     // Old runners belong to the retired conversation, not the next session file.
@@ -1370,11 +1612,13 @@ export class PiSession extends HostSessionBase {
 
   async retireIdleProcess(signal: AbortSignal) {
     signal.throwIfAborted();
+    if (this.idleRetirement) {
+      await this.idleRetirement;
+      signal.throwIfAborted();
+    }
     if (this.deployBusy) throw new Error("Pi is busy");
-    const engine = this.engine;
-    if (!engine) return;
-    await engine.rpc.retire();
-    if (this.engine === engine) await this.close("Pi retired");
+    if (!this.engine) return;
+    await this.retireEngine(this.engine, "deploy");
     signal.throwIfAborted();
   }
 
@@ -1389,6 +1633,11 @@ export class PiSession extends HostSessionBase {
 
   private async close(reason: string, isolate = false) {
     if (this.life.phase === "closing") return this.life.closed;
+    this.clearIdleTimer();
+    if (this.file && !this.fileMaterialized) {
+      if (fs.existsSync(this.file)) this.fileMaterialized = true;
+      else this.file = null;
+    }
     const starting = this.life.phase === "starting" ? this.life : undefined;
     const engine = this.engine,
       turn = this.turn;
@@ -1428,11 +1677,14 @@ export class PiSession extends HostSessionBase {
       throw error;
     } finally {
       this.set({ phase: "idle" });
+      if (!this.idleRetirement && (engine || starting)) this.observer?.onClose();
     }
   }
 
   async dispose() {
     this.disposed = true;
+    this.clearIdleTimer();
+    if (this.idleRetirement) await this.idleRetirement;
     this.children.closed = true;
     // Detached package runners have their own control inbox, outside the parent process group.
     await Promise.allSettled(this.children.targets.map((t) => this.stopTask(t.taskId)));

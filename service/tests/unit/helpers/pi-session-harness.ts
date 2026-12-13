@@ -29,7 +29,7 @@ export type PiHarnessOverrides = {
   disposition?: string;
   delayedQuota?: boolean;
   requiredExtensionsRegistered?: boolean;
-  retire?: { trailing?: object; code?: number };
+  retire?: { trailing?: object; code?: number; ignoreEof?: boolean };
   holdPromptReply?: boolean;
   // Withhold the automatic response for this RPC command until the test
   // releases it via clients[i].respond(frame) (startup race tests).
@@ -81,6 +81,7 @@ export function piHarness(
     event: (frame: object) => void;
     respond: (frame: Frame, data?: unknown, success?: boolean) => void;
     end: ReturnType<typeof vi.fn>;
+    exit?: (code?: number, trailing?: () => void) => void;
     sessionFile: string;
     disconnect: () => void;
   }[] = [];
@@ -172,6 +173,7 @@ export function piHarness(
     const end = vi.fn(() => {
       if (!retired) return void stdout.end();
       stdin.emit("close"); // Writable EOF can precede trailing stdout on OS pipes.
+      if (override.retire?.ignoreEof) return;
       retired.exit(override.retire?.code ?? 0, () => {
         if (override.retire?.trailing) event(override.retire.trailing);
       });
@@ -197,7 +199,17 @@ export function piHarness(
       event(f);
     };
     const disconnect = () => stdout.destroy(new Error("transport closed"));
-    clients.push({ rpc, peer, event: play, wire, respond, end, sessionFile, disconnect });
+    clients.push({
+      rpc,
+      peer,
+      event: play,
+      wire,
+      respond,
+      end,
+      exit: retired ? (code = 0, trailing) => retired.exit(code, trailing) : undefined,
+      sessionFile,
+      disconnect,
+    });
     return rpc;
   });
   const options = {

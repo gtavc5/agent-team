@@ -738,7 +738,7 @@ describe("server project boundaries", () => {
     const { base, start, writeConfig } = seed({ piWorkers: true });
     vi.spyOn(LocalHost.prototype, "discoverPiModels").mockResolvedValue([]);
     writeConfig(
-      '[pi]\noffline = true\nexclude_packages = ["private-extension"]\n[pi.acp]\npermissions = "auto_edit"\nruntime_updates = "notify"\n[pi.acp.proxy]\nenabled = false\n',
+      '[workspace]\nidle_retire_seconds = 180\nmax_live_backends = 3\n[pi]\noffline = true\nexclude_packages = ["private-extension"]\n[pi.acp]\npermissions = "auto_edit"\nruntime_updates = "notify"\nbinding_idle_seconds = 120\n[pi.acp.proxy]\nenabled = false\n',
     );
     vi.spyOn(LocalHost.prototype, "restoreSession").mockRestore();
     const { server, port } = await start();
@@ -748,12 +748,17 @@ describe("server project boundaries", () => {
     expect(pi.getState().config).toMatchObject({
       piOffline: true,
       piExcludePackages: ["private-extension"],
+      piAcpBindingIdleMs: 120_000,
+    });
+    expect(server["config"].workspace).toMatchObject({
+      idle_retire_seconds: 180,
+      max_live_backends: 3,
     });
     const startupPolicy = { YAAT_ACP_PERMISSIONS: "auto_edit", YAAT_ACP_RUNTIME_UPDATES: "notify" };
     expect(process.env).toMatchObject(startupPolicy);
     expect(await diagnostics()).toMatchObject({ ccpaProxy: null });
     writeConfig(
-      '[pi.acp]\npermissions = "default"\nruntime_updates = "automatic"\n[pi.acp.proxy]\nenabled = true\n',
+      '[workspace]\nidle_retire_seconds = 0\nmax_live_backends = 6\n[pi.acp]\npermissions = "default"\nruntime_updates = "automatic"\nbinding_idle_seconds = 450\n[pi.acp.proxy]\nenabled = true\n',
     );
     const updated = new Date(Date.now() + 5000);
     fs.utimesSync(path.join(base, "config.toml"), updated, updated);
@@ -762,9 +767,14 @@ describe("server project boundaries", () => {
         expect(pi.getState().config).toMatchObject({
           piOffline: undefined,
           piExcludePackages: undefined,
+          piAcpBindingIdleMs: 120_000,
         }),
       { timeout: 3500 },
     );
+    expect(server["config"].workspace).toMatchObject({
+      idle_retire_seconds: 0,
+      max_live_backends: 6,
+    });
     expect(process.env).toMatchObject(startupPolicy);
     expect(await diagnostics()).toMatchObject({ ccpaProxy: null });
   });
@@ -1589,27 +1599,44 @@ describe("server quota and retry wiring", () => {
         },
       },
     });
-    const read = vi.fn((id: string) =>
-      Promise.resolve({
-        provider: id,
-        observedAt: Date.now(),
-        availability: "available" as const,
-        groups: [{ name: "Plan", windows: [{ label: "weekly", usedPct: 42 }] }],
+    const realFetch = globalThis.fetch;
+    let kimiReads = 0;
+    const piHome = path.join(base, "state/pi-home");
+    fs.mkdirSync(piHome, { recursive: true });
+    fs.writeFileSync(
+      path.join(piHome, "auth.json"),
+      JSON.stringify({
+        "kimi-coding": {
+          type: "oauth",
+          access: "synthetic-access",
+          refresh: "synthetic-refresh",
+          expires: Date.now() + 300_000,
+        },
       }),
+      { mode: 0o600 },
     );
-    vi.spyOn(LocalHost.prototype, "quotaReader").mockReturnValue({
-      configured: ["kimi-coding"],
-      read,
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url === "https://api.kimi.com/coding/v1/usages") {
+        kimiReads++;
+        return Promise.resolve(Response.json({ usages: { limit_5h: { used_ratio: 0.25 } } }));
+      }
+      return realFetch(input, init);
     });
     const { server, init, frames, send, prompt } = await start();
     const row = (quota: QuotaState) => quota.rows.find((r) => r.provider === provider);
+    const kimiRow = (quota: QuotaState) => quota.rows.find((r) => r.provider === "kimi-coding");
     const latest = () =>
       (frames.filter(frameOfType("quota_snapshot")).at(-1)?.quota ?? init.quota) as QuotaState;
     expect((init.quota as QuotaState).acpPrepareStep).toBe(ACP_PREPARE_STEP);
     await until(
-      () => row(latest())?.reason === "waiting for ACP setup",
-      "ACP models discovered before runtime setup",
+      () =>
+        row(latest())?.reason === "waiting for ACP setup" &&
+        kimiRow(latest())?.availability === "available",
+      "ACP models and standalone file-backed OAuth quota discovered without live Pi sessions",
     );
+    expect(kimiRow(latest())?.windows).toEqual([{ label: "5h", usedPct: 25 }]);
+    expect(kimiReads).toBe(1);
     const refresh = vi.spyOn(server["quota"], "refresh");
     send({ type: "refresh_quota", force: true, providers: [provider] });
     await until(
@@ -1621,7 +1648,7 @@ describe("server quota and retry wiring", () => {
       providers: [provider],
     });
     expect(agyUsageSpy).not.toHaveBeenCalled();
-    expect(read.mock.calls.flat()).not.toContain(provider);
+    expect(kimiReads).toBe(1);
 
     installAgyStub(agy.YAAT_AGY_BIN);
     send({ type: "refresh_quota", force: true, providers: [provider] });

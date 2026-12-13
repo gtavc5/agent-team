@@ -102,7 +102,6 @@ export function quotaWaitingHint(row: QuotaRow): string | undefined {
       return "not configured";
     case "waiting for ACP setup":
       return "waiting for setup";
-    case "waiting for Pi session":
     case "checking usage":
       return "warming up";
     default:

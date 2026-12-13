@@ -7,8 +7,7 @@ import { PanelBridge, type PanelSessionRegistration } from "../../src/session/pa
 import { piReadyReport } from "./helpers/pi-wire-harness";
 
 async function setup(options: Partial<PanelSessionRegistration> = {}) {
-  const quotaReady = vi.fn(),
-    bridge = new PanelBridge(quotaReady);
+  const bridge = new PanelBridge();
   onTestFinished(() => bridge.close());
   const { port } = await bridge.listen();
   const register = () =>
@@ -29,7 +28,7 @@ async function setup(options: Partial<PanelSessionRegistration> = {}) {
     c.send(auth);
     return c;
   };
-  return { bridge, quotaReady, register, open, auth, connect };
+  return { bridge, register, open, auth, connect };
 }
 it("rejects invalid first frames, limits partial frames and expires silent unauthenticated sockets", async () => {
   const h = await setup();
@@ -115,7 +114,7 @@ it("multiplexes concurrent calls, controls and live ACL updates; cancels work on
   c.send({ kind: "cancel", id: "slow" });
   await vi.waitFor(() => expect(handler.mock.calls[0][1]?.aborted).toBe(true));
   const pending = expect(
-    h.bridge.request("job", { kind: "quota", provider: "p", force: false }),
+    h.bridge.request("job", { kind: "subagents", method: "status" }),
   ).rejects.toThrow();
   await c.next();
   const fresh = h.connect();
@@ -138,24 +137,18 @@ it("routes Pi quota only and acknowledges steer after processing an open boundar
   const h = await setup({ onOp });
   const c = h.connect();
   await c.next();
-  c.send({ kind: "ready", report: { ...piReadyReport("job"), quotaProviders: ["p"] } });
-  await h.bridge.waitForReady("job", 1000);
-  expect(h.quotaReady).toHaveBeenCalledWith(["p"]);
-  const read = h.bridge.quotaReader()!.read("p", { force: true });
-  const op = await c.next();
-  expect(op).toMatchObject({ kind: "quota", provider: "p", force: true });
   const snapshot = {
     provider: "p",
     availability: "unavailable",
     observedAt: Date.now(),
     groups: [],
   };
-  c.send({ kind: "reply", id: op!.id, result: snapshot });
-  expect(await read).toEqual(snapshot);
   c.send({ kind: "quota", snapshot: { ...snapshot, provider: "native-codex" } });
   c.send({ kind: "steer", id: "expired", until: Date.now() - 1 });
   expect(await c.next()).toMatchObject({ kind: "call_reply", id: "expired" });
   expect(onOp).not.toHaveBeenCalled();
+  c.send({ kind: "quota", snapshot });
+  await vi.waitFor(() => expect(onOp).toHaveBeenCalledWith({ kind: "quota", snapshot }));
   c.send({ kind: "steer", id: "open", until: Date.now() + 5000 });
   expect(await c.next()).toMatchObject({ kind: "call_reply", id: "open" });
   expect(onOp).toHaveBeenCalledWith({ kind: "steer", open: expect.any(Function) as unknown });

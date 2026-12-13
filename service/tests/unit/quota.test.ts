@@ -476,20 +476,16 @@ it("gates CodexQuotaSource.isConfigured() on Codex auth state and recovers immed
 
 it("deduplicates Codex rows in ServerQuotaService.state() while preserving providerForModel and normalizing ACP Claude labels", async () => {
   let nativeConfigured = false;
-  let piConfigured: string[] = [];
+  const piHomeDir = testDirectory("quota-pi-");
+  const auth = path.join(piHomeDir, "auth.json");
   const service = new ServerQuotaService({
     geminiPriority: () => undefined,
     hasCodexQuota: () => nativeConfigured,
     dispatchAllowed: () => true,
     isClosing: () => false,
     hasClients: () => false,
-    hostRegistry: () =>
-      ({
-        getAll: () =>
-          piConfigured.length
-            ? [{ quotaReader: () => ({ configured: piConfigured, read: vi.fn() }) }]
-            : [],
-      }) as never,
+    piHomeDir,
+    hostPiAgentDir: piHomeDir,
     broadcastQuota: () => {},
   });
   const codexProviders = () =>
@@ -503,11 +499,16 @@ it("deduplicates Codex rows in ServerQuotaService.state() while preserving provi
   expect(service.providerForModel("openai-codex/gpt-5.4")).toBe("openai-codex");
 
   // Cold start / unconfigured native-codex falls back to openai-codex once Pi openai-codex is configured or observed.
-  piConfigured = ["openai-codex"];
+  fs.writeFileSync(
+    auth,
+    JSON.stringify({
+      "openai-codex": { type: "oauth", access: "a", refresh: "r", expires: Date.now() + 60_000 },
+    }),
+  );
   expect(codexProviders()).toEqual(["openai-codex"]);
   service.onCodexQuotaChanged(false, false);
   service.monitor.accept(currentGroup("Codex", 25, "openai-codex"));
-  piConfigured = [];
+  fs.unlinkSync(auth);
   expect(codexProviders()).toEqual(["openai-codex"]);
 
   // Once native-codex is configured, it wins over openai-codex while providerForModel stays intact.

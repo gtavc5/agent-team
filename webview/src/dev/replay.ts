@@ -2,10 +2,9 @@
 // visually verifying rendering against recorded agent runs.
 //
 // Usage:
-//   1. Pick a run: server logs live in <yaat-dir>/logs/workspaces/<workspace-id>/stream.jsonl
-//      (every stream event is appended there automatically).
-//   2. Copy it to webview/public/replay.jsonl
-//   3. `npm run dev` in webview, open http://localhost:5173/?replay
+//   1. Place a `{ timestamp, messageId, event }` JSONL capture at
+//      webview/public/replay.jsonl
+//   2. `npm run dev` in webview, open http://localhost:5173/?replay
 //      and select the "Replay" workspace.
 //
 // Query params:
@@ -16,8 +15,7 @@
 import type { StreamEvent } from "../../../shared/stream-events";
 import type { ServerWsMessage } from "../../../shared/ws-protocol";
 
-// Logs also carry `{ timestamp, agentId, unhandled }` lines for SDK frames
-// the session could not map; those have no message to replay into.
+// Lines lacking both `messageId` and `event` have no message to replay into and are skipped.
 interface LogEntry {
   timestamp: number;
   messageId?: string;
@@ -43,7 +41,7 @@ export async function startReplay(dispatch: (msg: ServerWsMessage) => void): Pro
   const res = await fetch(url);
   if (!res.ok) {
     throw new Error(
-      `Failed to fetch ${url} (${res.status}). Copy <yaat-dir>/logs/workspaces/<ws>/stream.jsonl to webview/public/replay.jsonl`,
+      `Failed to fetch ${url} (${res.status}). Place a { timestamp, messageId, event } JSONL capture at webview/public/replay.jsonl`,
     );
   }
   const entries: Array<Required<LogEntry>> = [];

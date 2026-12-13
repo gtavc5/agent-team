@@ -35,9 +35,6 @@ describe("classifyNetworkFailure", () => {
     "upstream error: response stream disconnected before completion",
     'TypeError: fetch failed {"cause":{"code":"UND_ERR_SOCKET"}}',
     "[Codex error] failed to send /token (EAI_AGAIN)",
-    "Antigravity login status check timed out (ETIMEDOUT).",
-    'Antigravity login status check failed (transient network error): Post "https://oauth2.googleapis.com/token": dial tcp 142.250.72.10:443: i/o timeout',
-    "Antigravity login status check failed (transient network error): oauth2: cannot fetch token: 503 Service Unavailable",
     'Post "https://oauth2.googleapis.com/token": context deadline exceeded',
   ])("accepts explicit wrapped transport evidence: %s", (errorMessage) => {
     expect(isTransientTransportFailure(errorMessage)).toBe(true);

@@ -569,6 +569,24 @@ describe("codex app-server session", () => {
       expect(onBeforeWrite).toHaveBeenCalledTimes(1);
     },
   );
+  it("disables idle retirement and reloads the timeout from the original idle time", async () => {
+    vi.useRealTimers();
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const { session } = makeSession({ idleRetireSeconds: 0 });
+    await sendAndStart(session, "first");
+    server.completeTurn();
+    await vi.advanceTimersByTimeAsync(601_000);
+    expect(session.backendLive).toBe(true);
+    session.setIdleRetireSeconds(602);
+    await vi.advanceTimersByTimeAsync(999);
+    expect(session.backendLive).toBe(true);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(session.backendLive).toBe(false);
+    await session.send("next");
+    expect(server.connections).toBe(2);
+    expect(server.sent("thread/resume")).toMatchObject([{ threadId: "thr_1" }]);
+  });
+
   it("resets idle recycling on activity, waits through a busy turn, and resumes quietly", async () => {
     const { session, events } = makeSession();
     CodexSession.hooks!.idleTimeoutMs = 40;
@@ -623,6 +641,263 @@ describe("codex app-server session", () => {
     expect(server.connections).toBe(2);
     expect(server.sent("thread/resume")).toEqual([expect.objectContaining({ threadId: "thr_1" })]);
   });
+
+  it(
+    "clears interrupted and failed command executions from deployBusy while keeping normal background commands",
+    { tags: ["fast"] },
+    async () => {
+      const { session } = makeSession();
+      await sendAndStart(session, "interrupt me");
+      server.commandStarted("cmd_int", "sleep 30");
+      expect(session.deployBusy).toBe(true);
+      server.completeTurn("interrupted");
+      expect(session.deployBusy).toBe(false);
+      expect(session.canAutoRetire).toBe(true);
+      await session.retireIdleProcess(new AbortController().signal);
+      expect(session.backendLive).toBe(false);
+
+      await sendAndStart(session, "fail me");
+      server.commandStarted("cmd_fail", "sleep 30");
+      server.completeTurn("failed", {
+        message: "upstream failed",
+        codexErrorInfo: null,
+        additionalDetails: null,
+      });
+      expect(session.deployBusy).toBe(false);
+      expect(session.canAutoRetire).toBe(true);
+      await session.retireIdleProcess(new AbortController().signal);
+      expect(session.backendLive).toBe(false);
+
+      // A background command that outlives a normal completed turn stays busy until item/completed,
+      // even if a later turn is interrupted with its own command.
+      await sendAndStart(session, "start background");
+      server.commandStarted("cmd_bg", "tail -f app.log");
+      server.completeTurn("completed");
+      expect(session.deployBusy).toBe(true);
+      expect(session.canAutoRetire).toBe(false);
+      await expect(session.retireIdleProcess(new AbortController().signal)).rejects.toThrow("busy");
+
+      await sendAndStart(session, "interrupt second");
+      server.commandStarted("cmd_int2", "sleep 30");
+      server.completeTurn("interrupted");
+      expect(session.deployBusy).toBe(true);
+      expect(session.canAutoRetire).toBe(false);
+
+      server.item("completed", {
+        type: "commandExecution",
+        id: "cmd_bg",
+        command: "tail -f app.log",
+        commandActions: [],
+        status: "completed",
+        aggregatedOutput: "",
+        exitCode: 0,
+        durationMs: 1200,
+      });
+      expect(session.deployBusy).toBe(false);
+      expect(session.canAutoRetire).toBe(true);
+      await session.retireIdleProcess(new AbortController().signal);
+      expect(session.backendLive).toBe(false);
+    },
+  );
+
+  it(
+    "closes a half-dead idle Codex process on deploy retirement timeout without wedging retries or sends",
+    { tags: ["fast"] },
+    async () => {
+      const exited = deferred<void>();
+      let stdinEnded = false;
+      let closedCount = 0;
+      CodexSession.hooks = {
+        transport: () => {
+          const base = server.transport();
+          if (server.connections > 1) return base;
+          return {
+            ...base,
+            exited: exited.promise,
+            get stdinEnded() {
+              return stdinEnded;
+            },
+            retireProcess: () => {
+              if (stdinEnded) throw new Error("Codex retirement unavailable");
+              stdinEnded = true;
+              return Promise.reject(new Error("Idle backend did not retire"));
+            },
+            close: () => {
+              closedCount++;
+              base.close();
+            },
+          };
+        },
+      };
+      const { session } = makeSession();
+      await sendAndStart(session, "first");
+      server.completeTurn();
+
+      await expect(session.retireIdleProcess(new AbortController().signal)).rejects.toThrow(
+        "Idle backend did not retire",
+      );
+      expect(closedCount).toBe(1);
+      // Wait for the SIGTERM'd process to exit before allowing the next seal.
+      expect(session.deployBusy).toBe(true);
+      exited.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(session.deployBusy).toBe(false);
+      expect(session.backendLive).toBe(false);
+
+      // Next deploy seal retry succeeds cleanly instead of looping on "Codex retirement unavailable".
+      await session.retireIdleProcess(new AbortController().signal);
+
+      // Next user turn spawns a fresh app-server and resumes the thread.
+      await sendAndStart(session, "second");
+      expect(server.connections).toBe(2);
+      expect(server.sent("thread/resume")).toEqual([
+        expect.objectContaining({ threadId: "thr_1" }),
+      ]);
+    },
+  );
+
+  it(
+    "preserves unsolicited Codex work during a timed-out deploy retirement and recovers once idle",
+    { tags: ["fast"] },
+    async () => {
+      for (const nextAction of ["retire", "send"] as const) {
+        server = new FakeServer();
+        let stdinEnded = false;
+        let closedCount = 0;
+        CodexSession.hooks = {
+          transport: () => {
+            const base = server.transport();
+            if (server.connections > 1) return base;
+            return {
+              ...base,
+              get stdinEnded() {
+                return stdinEnded;
+              },
+              retireProcess: () => {
+                if (stdinEnded) throw new Error("Codex retirement unavailable");
+                stdinEnded = true;
+                server.startTurn("turn_auto");
+                return Promise.reject(new Error("Idle backend did not retire"));
+              },
+              close: () => {
+                closedCount++;
+                base.close();
+              },
+            };
+          },
+        };
+        const { session } = makeSession();
+        const deployActivity = vi.fn();
+        session.on("deploy_activity", deployActivity);
+        await sendAndStart(session, "first");
+        server.completeTurn();
+        deployActivity.mockClear();
+
+        await expect(session.retireIdleProcess(new AbortController().signal)).rejects.toThrow(
+          "Idle backend did not retire",
+        );
+        expect(deployActivity).toHaveBeenCalled();
+        expect(closedCount).toBe(0);
+        expect(session.isRunning).toBe(true);
+        expect(session.deployBusy).toBe(true);
+
+        server.completeTurn("completed", null, "turn_auto");
+        expect(session.isRunning).toBe(false);
+        expect(session.deployBusy).toBe(false);
+
+        if (nextAction === "retire") {
+          await expect(session.retireIdleProcess(new AbortController().signal)).rejects.toThrow(
+            "Codex retirement unavailable",
+          );
+          expect(closedCount).toBe(1);
+          expect(session.backendLive).toBe(false);
+          await session.retireIdleProcess(new AbortController().signal);
+        } else {
+          await sendAndStart(session, "after unsolicited");
+          expect(closedCount).toBe(1);
+          expect(server.connections).toBe(2);
+          expect(server.sent("thread/resume")).toEqual([
+            expect.objectContaining({ threadId: "thr_1" }),
+          ]);
+        }
+      }
+    },
+  );
+
+  it(
+    "does not kill an active background command on an ended-stdin Codex process when a new send arrives",
+    { tags: ["fast"] },
+    async () => {
+      let stdinEnded = false;
+      let closedCount = 0;
+      CodexSession.hooks = {
+        transport: () => {
+          const base = server.transport();
+          if (server.connections > 1) return base;
+          return {
+            ...base,
+            get stdinEnded() {
+              return stdinEnded;
+            },
+            retireProcess: () => {
+              if (stdinEnded) throw new Error("Codex retirement unavailable");
+              stdinEnded = true;
+              server.startTurn("turn_auto");
+              return Promise.reject(new Error("Idle backend did not retire"));
+            },
+            close: () => {
+              closedCount++;
+              base.close();
+            },
+          };
+        },
+      };
+      const { session } = makeSession();
+      await sendAndStart(session, "first");
+      server.completeTurn();
+
+      await expect(session.retireIdleProcess(new AbortController().signal)).rejects.toThrow(
+        "Idle backend did not retire",
+      );
+      server.commandStarted("cmd_bg", "tail -f app.log");
+      server.completeTurn("completed", null, "turn_auto");
+      expect(session.isRunning).toBe(false);
+      expect(session.deployBusy).toBe(true);
+      expect(closedCount).toBe(0);
+
+      // Sending while the background command is still active on the ended-stdin process must
+      // reject retryably without closing the process or dropping command tracking.
+      await expect(session.send("too early", {})).resolves.toEqual({
+        disposition: "rejected",
+        error: expect.stringContaining("background work") as string,
+        retryable: true,
+      });
+      await expect(session.send("too early")).rejects.toThrow("background work");
+      expect(closedCount).toBe(0);
+      expect(session.deployBusy).toBe(true);
+      expect(server.connections).toBe(1);
+
+      // Once the background command completes, the next send cleanly replaces the ended-stdin process.
+      server.item("completed", {
+        type: "commandExecution",
+        id: "cmd_bg",
+        command: "tail -f app.log",
+        commandActions: [],
+        status: "completed",
+        aggregatedOutput: "",
+        exitCode: 0,
+        durationMs: 500,
+      });
+      expect(session.deployBusy).toBe(false);
+      await sendAndStart(session, "after background");
+      expect(closedCount).toBe(1);
+      expect(server.connections).toBe(2);
+      expect(server.sent("thread/resume")).toEqual([
+        expect.objectContaining({ threadId: "thr_1" }),
+      ]);
+    },
+  );
   it("reads project-local instructions on thread start and each thread resume", async () => {
     const h = setupProjects();
     const { project, lead } = h.create("project");

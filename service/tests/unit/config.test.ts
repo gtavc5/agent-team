@@ -103,50 +103,44 @@ describe("loadConfig", () => {
     if (expected === undefined) expect(presets[0]).not.toHaveProperty("when_to_use");
   });
 
-  it.each([false, true])(
-    "reads Pi and restart settings with explicit enabled default and mutually exclusive package lists (Ultra first: %s)",
-    (ultraFirst) => {
-      const priority = ultraFirst
-        ? ["google-ai-ultra", "antigravity-acp"]
-        : ["antigravity-acp", "google-ai-ultra"];
-      const restart_command = ["launchctl", "kickstart", "-k", "gui/501/test"];
-      expect(config().pi).toEqual({
-        enabled: true,
-        gemini_pool_priority: ["antigravity-acp", "google-ai-ultra"],
-      });
-      expect(config({ pi: { enabled: false } }).pi).toEqual({
-        enabled: false,
-        gemini_pool_priority: ["antigravity-acp", "google-ai-ultra"],
-      });
+  it.each([
+    [undefined, ["antigravity-acp", "google-ai-ultra"]],
+    [
+      ["google-ai-ultra", "antigravity-acp"],
+      ["google-ai-ultra", "antigravity-acp"],
+    ],
+  ] as const)("reads Pi pool priority %j", (priority, expected) => {
+    const pi = priority ? { gemini_pool_priority: [...priority] } : {};
+    expect(config({ pi }).pi).toEqual({ enabled: true, gemini_pool_priority: expected });
+  });
 
-      const withPackages = config({
-        pi: {
-          packages: ["pkg:a", "pkg:b"],
-          offline: true,
-          ...(ultraFirst && { gemini_pool_priority: priority }),
-        },
-        server: { restart_command },
-      });
-      expect(withPackages.pi).toEqual({
-        enabled: true,
-        gemini_pool_priority: priority,
-        packages: ["pkg:a", "pkg:b"],
-        offline: true,
-      });
-      expect(withPackages.server.restart_command).toEqual(restart_command);
+  it("reads restart settings and mutually exclusive Pi package lists", () => {
+    const defaults = config().pi;
+    expect(config({ pi: { enabled: false } }).pi).toEqual({ ...defaults, enabled: false });
+    const restart_command = ["launchctl", "kickstart", "-k", "gui/501/test"];
+    const pi = { packages: ["pkg:a", "pkg:b"], offline: true };
+    const loaded = config({ pi, server: { restart_command } });
+    expect(loaded.pi).toEqual({ ...defaults, ...pi });
+    expect(loaded.server.restart_command).toEqual(restart_command);
+    const excluded = { exclude_packages: ["pkg:c"], offline: false };
+    expect(config({ pi: excluded }).pi).toEqual({ ...defaults, ...excluded });
+    expect(() => config({ pi: { ...pi, ...excluded } })).toThrow(
+      "Cannot set both pi.packages and pi.exclude_packages",
+    );
+    expect(() => config({ pi: { enabled: "false" } })).toThrow("pi.enabled");
+  });
 
-      const withExclusions = config({ pi: { exclude_packages: ["pkg:c"], offline: false } });
-      expect(withExclusions.pi).toEqual({
-        enabled: true,
-        gemini_pool_priority: ["antigravity-acp", "google-ai-ultra"],
-        exclude_packages: ["pkg:c"],
-        offline: false,
-      });
+  it("leaves the ACP binding timeout unset unless configured", () => {
+    expect(config("[pi.acp]").pi.acp).not.toHaveProperty("binding_idle_seconds");
+    expect(config("[pi.acp]\nbinding_idle_seconds = 45").pi.acp?.binding_idle_seconds).toBe(45);
+  });
 
-      expect(() => config({ pi: { packages: ["pkg:a"], exclude_packages: ["pkg:c"] } })).toThrow(
-        "Cannot set both pi.packages and pi.exclude_packages",
+  it.each([0, -1, 1.5, 2_147_484, "30"])(
+    "rejects ACP binding timeout %j",
+    (binding_idle_seconds) => {
+      expect(() => config({ pi: { acp: { binding_idle_seconds } } })).toThrow(
+        "pi.acp.binding_idle_seconds must be an integer from 1 to 2147483",
       );
-      expect(() => config({ pi: { enabled: "false" } })).toThrow("pi.enabled");
     },
   );
 
@@ -332,9 +326,31 @@ it("round-trips the slash-command cache", () => {
   expect(loadCachedCommands(d)).toEqual(commands);
 });
 
+const retirementDefaults = { idle_retire_seconds: 600, max_live_backends: 4 };
+
+it.each([
+  ["idle_retire_seconds", 2_147_483],
+  ["max_live_backends", 1024],
+] as const)("validates workspace.%s and supports disabling it independently", (key, max) => {
+  expect(config().workspace).toMatchObject(retirementDefaults);
+  for (const value of [0, max]) {
+    expect(config({ workspace: { [key]: value } }).workspace).toMatchObject({
+      ...retirementDefaults,
+      [key]: value,
+    });
+  }
+  for (const value of [-1, 0.5, "10", max + 1]) {
+    expect(() => config({ workspace: { [key]: value } })).toThrow(`Invalid workspace.${key}:`);
+  }
+});
+
 it.each([0, 30])("overrides archive_after_days with %d (0 disables)", (archive_after_days) => {
   const workspace = { archive_after_days };
-  expect(config({ workspace }).workspace).toEqual({ ...workspace, agent_schedule: false });
+  expect(config({ workspace }).workspace).toEqual({
+    ...workspace,
+    agent_schedule: false,
+    ...retirementDefaults,
+  });
 });
 
 it("exposes the agent schedule tool only on explicit boolean opt-in", () => {
@@ -432,6 +448,7 @@ describe("lenient non-ACP section fallbacks", () => {
       expect(config(`[workspace]\narchive_after_days = ${badDays}\n`).workspace).toEqual({
         archive_after_days: 14,
         agent_schedule: false,
+        ...retirementDefaults,
       });
     },
   );
@@ -470,7 +487,7 @@ describe("lenient non-ACP section fallbacks", () => {
     ).toMatchObject({
       user: { name: "You", avatar: "avatars/header.jpg" },
       projects: { quota_details_in_context: false },
-      workspace: { archive_after_days: 14, agent_schedule: false },
+      workspace: { archive_after_days: 14, agent_schedule: false, ...retirementDefaults },
     });
   });
 });

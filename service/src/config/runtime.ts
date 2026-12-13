@@ -35,6 +35,7 @@ export interface AcpProxyConfig {
 
 export interface AcpConfig {
   ignoredBinary?: true;
+  binding_idle_seconds?: number;
   permissions?: "default" | "auto_edit" | "yolo";
   runtime_updates?: "automatic" | "notify" | "manual";
   proxy?: AcpProxyConfig;
@@ -104,11 +105,23 @@ export function readAcp(input: unknown): AcpConfig | undefined {
     ["manual", "notify", "automatic"],
     "pi.acp.runtime_updates must be manual, notify, or automatic",
   );
+  const { binding_idle_seconds } = raw;
+  if (
+    binding_idle_seconds !== undefined &&
+    (typeof binding_idle_seconds !== "number" ||
+      !Number.isSafeInteger(binding_idle_seconds) ||
+      binding_idle_seconds < 1 ||
+      binding_idle_seconds > 2_147_483)
+  )
+    throw new RuntimeConfigError(
+      "pi.acp.binding_idle_seconds must be an integer from 1 to 2147483",
+    );
   const proxy = readAcpProxy(raw.proxy);
   return {
     ...(Object.hasOwn(raw, "binary") && { ignoredBinary: true }),
     permissions,
     runtime_updates,
+    ...(binding_idle_seconds !== undefined && { binding_idle_seconds }),
     ...(proxy && { proxy }),
   };
 }

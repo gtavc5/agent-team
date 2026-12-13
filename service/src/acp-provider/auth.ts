@@ -9,6 +9,7 @@ import {
   privateDirectoryExists,
   restrictPrivateFile,
 } from "../storage/layout";
+import { AntigravityAcpError } from "./acp/errors";
 import { ACP, login } from "./constants";
 
 function fingerprint(value: unknown): string | undefined {
@@ -17,18 +18,23 @@ function fingerprint(value: unknown): string | undefined {
   const refresh = record?.token?.refresh_token;
   if (typeof email !== "string" || !email.trim() || typeof refresh !== "string" || !refresh.trim())
     return;
-  return createHash("sha256").update(email).update(refresh).digest("hex");
+  return `agy-cli:${createHash("sha256").update(email).update(refresh).digest("hex")}`;
+}
+
+function readCredential(env: NodeJS.ProcessEnv): { id: string; token?: unknown } | undefined {
+  const key = env.GEMINI_API_KEY?.trim();
+  if (key) return { id: `api-key:${createHash("sha256").update(key).digest("hex")}` };
+  try {
+    const token = readJson(hostAgyOauthTokenPath(env));
+    const id = fingerprint(token);
+    if (id) return { id, token };
+  } catch {
+    // Missing or malformed host credentials are unavailable.
+  }
 }
 
 export function localCredentialId(env: NodeJS.ProcessEnv): string | undefined {
-  const key = env.GEMINI_API_KEY?.trim();
-  if (key) return `api-key:${createHash("sha256").update(key).digest("hex")}`;
-  try {
-    const id = fingerprint(readJson(hostAgyOauthTokenPath(env)));
-    return id && `agy-cli:${id}`;
-  } catch {
-    return undefined;
-  }
+  return readCredential(env)?.id;
 }
 
 // A logged-out account fails the adapter preflight before the provider can start.
@@ -52,20 +58,13 @@ export function syncAgyLogin(home: string, env: NodeJS.ProcessEnv): string {
   const file = path.join(dir, "antigravity-oauth-token");
   ensurePrivateDir(dir, home);
   restrictPrivateFile(file, home);
-  const host = hostAgyOauthTokenPath(env);
-  if (!fs.existsSync(host) || env.GEMINI_API_KEY?.trim()) {
-    fs.rmSync(file, { force: true });
-    if (env.GEMINI_API_KEY?.trim()) return localCredentialId(env)!;
-    throw new Error(login);
+  const credential = readCredential(env);
+  if (!credential?.token) {
+    if (credential || !fs.existsSync(hostAgyOauthTokenPath(env))) fs.rmSync(file, { force: true });
+    if (!credential) throw new AntigravityAcpError("auth", login);
+    return credential.id;
   }
-  let token: unknown;
-  try {
-    token = readJson(host);
-  } catch {
-    throw new Error(login);
-  }
-  const id = fingerprint(token);
-  if (!id) throw new Error(login);
+  const { id, token } = credential;
   let current: string | undefined;
   try {
     current = fingerprint(readJson(file));
@@ -73,5 +72,5 @@ export function syncAgyLogin(home: string, env: NodeJS.ProcessEnv): string {
     /* Replace an incomplete private copy. */
   }
   if (id !== current) writeAtomicJson(file, token);
-  return `agy-cli:${id}`;
+  return id;
 }

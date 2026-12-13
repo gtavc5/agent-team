@@ -178,9 +178,6 @@ export interface WorkspaceCallbacks extends DispatchCallbacks {
   onRateLimit?: (wsId: string, agentId: string, info: WorkspaceRateLimit) => void;
   onAgentActivity?: (wsId: string, agentId: string, activity: string | null) => void;
   onAgentState?: (wsId: string, agentId: string, state: RunState) => void;
-  // An SDK message the session did not know how to render; logged so a
-  // missing rendering is diagnosable instead of silent.
-  onUnhandled?: (wsId: string, agentId: string, msg: unknown) => void;
   modelOptions?(): ModelOption[];
   piConfig?: () => Partial<SessionConfig>;
   onSessionReplaced?: (workspace: Workspace, session: HostSessionHandle) => void;
@@ -1269,9 +1266,6 @@ export class Workspace {
       const entry = this.agents.get(agentId);
       if (entry) entry.live.activity = activity;
       this.cb?.onAgentActivity?.(this.id, agentId, activity);
-    });
-    session.on("unhandled", (msg: unknown) => {
-      this.cb?.onUnhandled?.(this.id, agentId, msg);
     });
     return handler;
   }

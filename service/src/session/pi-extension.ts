@@ -293,11 +293,9 @@ export default function piExtension(pi: ExtensionAPI) {
     const reply = { kind: "reply" as const, id: f.id };
     try {
       const result =
-        f.kind === "quota"
-          ? await registry.read(f.provider, quota(ctx), socket.signal, f)
-          : f.kind === "replay_check"
-            ? replayNeedsCompaction(ctx.model, ctx.sessionManager, ctx.modelRegistry, f.target)
-            : await subagents(f.method, f.params);
+        f.kind === "replay_check"
+          ? replayNeedsCompaction(ctx.model, ctx.sessionManager, ctx.modelRegistry, f.target)
+          : await subagents(f.method, f.params);
       if (!socket.signal.aborted) socket.send({ ...reply, result });
     } catch (error) {
       if (!socket.signal.aborted) socket.send({ ...reply, error: String(error).slice(0, 1024) });
@@ -362,7 +360,6 @@ export default function piExtension(pi: ExtensionAPI) {
     }
 
     const report: Wire.PanelReadyReport = {
-      quotaProviders: registry.ids.filter((id) => registry.configured(id, quota(ctx))),
       subagentsSessionId,
       ownerToolNames: [],
       requiredExtensionsRegistered: !!required,
@@ -384,11 +381,7 @@ export default function piExtension(pi: ExtensionAPI) {
             report.ownerToolNames = names();
             socket.send({ kind: "ready", report });
           } else if (frame.kind === "call_reply") socket.resolve(frame);
-          else if (
-            frame.kind === "quota" ||
-            frame.kind === "subagents" ||
-            frame.kind === "replay_check"
-          )
+          else if (frame.kind === "subagents" || frame.kind === "replay_check")
             void answer(socket, frame, ctx);
         });
         await once(socket.socket, "close");

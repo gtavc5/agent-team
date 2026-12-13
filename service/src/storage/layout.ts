@@ -78,7 +78,6 @@ export function yaatLayout(instanceDir: string) {
     acpTranscriptFile,
     acpFullTranscriptFile,
   } = acpProfileLayout(piHomeDir);
-  const workspaceLogsDir = path.join(logsDir, "workspaces");
   const runDir = path.join(root, "run");
   const releasesDir = path.join(root, "releases");
   return {
@@ -116,8 +115,6 @@ export function yaatLayout(instanceDir: string) {
     logsDir,
     piSessionsDir,
     piSessionDir: (id: string) => path.join(piSessionsDir, id),
-    workspaceLogsDir,
-    workspaceLogFile: (id: string) => path.join(workspaceLogsDir, id, "stream.jsonl"),
     proxyMetricsFile: path.join(logsDir, "ccpa-proxy-metrics.jsonl"),
     proxyMetricsRotatedFile: path.join(logsDir, "ccpa-proxy-metrics.jsonl.1"),
     debugDir: path.join(logsDir, "debug"),
@@ -269,7 +266,6 @@ export function initializePrivateStorage(layout: YaatLayout): void {
     layout.uploadsDir,
     layout.usagePendingDir,
     layout.lifecyclePendingDir,
-    layout.workspaceLogsDir,
     layout.piSessionsDir,
     layout.debugDir,
     path.join(logsDir, "deploy"),

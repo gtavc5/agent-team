@@ -127,6 +127,7 @@ export class HistoryResidency {
     // Archive metadata still needs a save if the history is already unloaded.
     this.flush(ws.id, true);
     ws.unloadMessages();
+    historyOf(this.baseDir).forget(ws.id);
   }
 
   archive(ws: Workspace): number {

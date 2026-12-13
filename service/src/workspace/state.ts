@@ -9,7 +9,7 @@ import {
 import { HistoryDb } from "./history-db";
 import { readJson as readStoredJson } from "../storage/atomic-write";
 import { Message, WorkspaceState } from "./types";
-import type { CommandInfo, StreamEvent } from "../session/types";
+import type { CommandInfo } from "../session/types";
 
 interface StateIndex {
   workspaceIds: string[];
@@ -92,9 +92,6 @@ export function loadWorkspaceMessages(baseDir: string, workspaceId: string): Mes
 export function deleteWorkspaceState(baseDir: string, workspaceId: string): void {
   historyOf(baseDir).delete(workspaceId);
   fs.rmSync(metaPath(baseDir, workspaceId), { force: true });
-  const logs = path.dirname(yaatLayout(baseDir).workspaceLogFile(workspaceId));
-  fs.rmSync(logs, { recursive: true, force: true });
-  ensuredLogDirs.delete(logs);
 }
 
 export function saveIndex(baseDir: string, workspaceIds: string[]): void {
@@ -152,35 +149,6 @@ function stripProviderEnv(ws: WorkspaceState): number {
     }
   }
   return removed;
-}
-
-// Thinking fragments are live-view only: the finished block is logged, and
-// so are the empty markers of a block's start and end, which date a long
-// think or a stalled request.
-export function isLoggedEvent(event: StreamEvent): boolean {
-  return event.kind !== "thinking_delta" || !event.content;
-}
-
-// appendLog runs on every stream event; only stat the directory once per workspace.
-const ensuredLogDirs = new Set<string>();
-const { O_APPEND, O_CREAT, O_WRONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
-const LOG_FLAGS = O_APPEND | O_CREAT | O_WRONLY | O_NOFOLLOW | O_NONBLOCK;
-
-export function appendLog(baseDir: string, workspaceId: string, entry: unknown): void {
-  const layout = yaatLayout(baseDir);
-  const file = layout.workspaceLogFile(workspaceId);
-  const dir = path.dirname(file);
-  if (!ensuredLogDirs.has(dir)) {
-    ensurePrivateDir(dir, layout.root);
-    restrictPrivateFile(file, layout.root);
-    ensuredLogDirs.add(dir);
-  }
-  const fd = fs.openSync(file, LOG_FLAGS, PRIVATE_FILE_MODE);
-  try {
-    fs.appendFileSync(fd, JSON.stringify(entry) + "\n");
-  } finally {
-    fs.closeSync(fd);
-  }
 }
 
 export function loadCachedCommands(baseDir: string): CommandInfo[] {

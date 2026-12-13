@@ -356,8 +356,10 @@ describe("a real server saving histories", () => {
       session.emit("runState", "idle");
       expect(rows(base, "ws-a")[0].content).toBe("first");
 
+      const forgetSpy = vi.spyOn(HistoryDb.prototype, "forget");
       send({ type: "archive_workspace", workspaceId: "ws-a" });
       await running.next("workspace_archived");
+      expect(forgetSpy).toHaveBeenCalledWith("ws-a");
       expect(rows(base, "ws-a")[0].content).toBe("first, edited");
       expect(rows(base, "ws-c")[0].content).toBe("other");
       running.open();
@@ -389,17 +391,20 @@ describe("a real server saving histories", () => {
     const workspace = live(workspaceId);
     workspace.messages[0].content = "an edit kept in memory";
     workspace.touch([workspace.messages[0].id]);
+    const forgetSpy = vi.spyOn(HistoryDb.prototype, "forget");
     vi.spyOn(HistoryDb.prototype, "save").mockImplementationOnce(() => {
       throw new Error("simulated archive write failure");
     });
     send({ type: "archive_workspace", workspaceId });
     expect((await next("error")).message).toContain("archive write failure");
+    expect(forgetSpy).not.toHaveBeenCalled();
     expect(workspace.messagesLoaded).toBe(true);
     expect(workspace.hasChanges()).toBe(true);
     expect(rows(seeded.base, workspaceId)[0].content).toBe("first");
     expect(running.all("workspace_archived")).toEqual([]);
 
     server["sweepArchives"]();
+    expect(forgetSpy).toHaveBeenCalledWith(workspaceId);
     expect(workspace.messagesLoaded).toBe(false);
     expect(rows(seeded.base, workspaceId)[0].content).toBe("an edit kept in memory");
     running.open(workspaceId);

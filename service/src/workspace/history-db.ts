@@ -100,8 +100,7 @@ export class HistoryDb {
     } catch (e) {
       // What is cached may no longer match the file; SQLite may have rolled
       // back already (a full disk does).
-      this.written.delete(session);
-      this.nextSeq.delete(session);
+      this.forget(session);
       if (this.db.isTransaction) this.db.exec("rollback");
       throw e;
     }
@@ -111,6 +110,10 @@ export class HistoryDb {
 
   delete(session: string): void {
     this.db.prepare("delete from messages where session = ?").run(session);
+    this.forget(session);
+  }
+
+  forget(session: string): void {
     this.written.delete(session);
     this.nextSeq.delete(session);
   }

@@ -217,11 +217,24 @@ export function writeHomeSettings(
   );
   const settingsPath = path.join(piAgentDir, "settings.json");
   const values = Object.entries(settings).filter(([key]) => managedSettings.has(key));
-  writeAtomicJson(settingsPath, {
+  const next = {
     ...Object.fromEntries(values),
     defaultProjectTrust: "always",
     packages,
-  });
+  };
+  const nextText = `${JSON.stringify(next, null, 2)}\n`;
+  const stat = fs.lstatSync(settingsPath, { throwIfNoEntry: false });
+  if (stat && !stat.isFile()) {
+    fs.rmSync(settingsPath, { recursive: true, force: true });
+  }
+  const unchanged =
+    stat?.isFile() &&
+    stat.nlink === 1 &&
+    (process.platform === "win32" || (stat.mode & 0o777) === storage.PRIVATE_FILE_MODE) &&
+    optional(() => fs.readFileSync(settingsPath, "utf8")) === nextText;
+  if (!unchanged) {
+    writeAtomicJson(settingsPath, next);
+  }
   const env: Record<string, string> = { PI_CODING_AGENT_DIR: piAgentDir };
   if (config.piOffline !== false) env.PI_OFFLINE = "1";
   return {

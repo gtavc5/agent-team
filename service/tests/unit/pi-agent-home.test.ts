@@ -7,6 +7,7 @@ import {
   DEFAULT_SUBAGENT_TOOL_DESCRIPTION,
   prepareControlledPiAgentHome,
   resolveBundledAcpEntry,
+  writeHomeSettings,
 } from "../../src/session/pi-agent-home";
 import { yaatLayout } from "../../src/storage/layout";
 import { testDirectory } from "./helpers/temp-directory";
@@ -168,4 +169,69 @@ it("loads bundled ACP without provisioning a provider profile or mapping host lo
   expect(prepare().resolvedPackages.piAntigravityEntryPath).toBe(resolveBundledAcpEntry());
   expect(fs.readFileSync(existing, "utf8")).toBe("{");
   expect(fs.readFileSync(hostProfile, "utf8")).toBe('{"permissions":"default"}');
+});
+
+it("deduplicates unchanged settings.json writes and rewrites on content, mode, or symlink changes", () => {
+  const root = testDirectory("pi-agent-home-settings-");
+  const source = path.join(root, "agent");
+  const instance = path.join(root, "instance");
+  fs.mkdirSync(source, { recursive: true });
+  fs.writeFileSync(path.join(source, "settings.json"), JSON.stringify({ enabledModels: ["m1"] }));
+
+  const first = prepareControlledPiAgentHome({}, instance, source);
+  const settingsPath = first.settingsPath;
+  expect(JSON.parse(fs.readFileSync(settingsPath, "utf8"))).toEqual({
+    enabledModels: ["m1"],
+    defaultProjectTrust: "always",
+    packages: [],
+  });
+  if (process.platform !== "win32") expect(fs.lstatSync(settingsPath).mode & 0o777).toBe(0o600);
+
+  const sentinelTime = new Date(1_000_000);
+  fs.utimesSync(settingsPath, sentinelTime, sentinelTime);
+  const before = fs.lstatSync(settingsPath);
+
+  // Unchanged calls (including undefined optional fields) must not rewrite settings.json.
+  writeHomeSettings(
+    first.piAgentDir,
+    source,
+    {},
+    { enabledModels: ["m1"], defaultModel: undefined },
+  );
+  prepareControlledPiAgentHome({}, instance, source);
+  const afterUnchanged = fs.lstatSync(settingsPath);
+  expect(afterUnchanged.ino).toBe(before.ino);
+  expect(afterUnchanged.mtimeMs).toBe(sentinelTime.getTime());
+
+  // Changed settings rewrite atomically.
+  writeHomeSettings(first.piAgentDir, source, {}, { enabledModels: ["m2"] });
+  const afterChanged = fs.lstatSync(settingsPath);
+  expect(afterChanged.mtimeMs).not.toBe(sentinelTime.getTime());
+  if (process.platform !== "win32") expect(afterChanged.mode & 0o777).toBe(0o600);
+  expect(JSON.parse(fs.readFileSync(settingsPath, "utf8"))).toEqual({
+    enabledModels: ["m2"],
+    defaultProjectTrust: "always",
+    packages: [],
+  });
+
+  if (process.platform !== "win32") {
+    // Loose permissions (0o644) must trigger an atomic 0o600 rewrite even when content matches.
+    fs.chmodSync(settingsPath, 0o644);
+    fs.utimesSync(settingsPath, sentinelTime, sentinelTime);
+    writeHomeSettings(first.piAgentDir, source, {}, { enabledModels: ["m2"] });
+    const afterMode = fs.lstatSync(settingsPath);
+    expect(afterMode.mtimeMs).not.toBe(sentinelTime.getTime());
+    expect(afterMode.mode & 0o777).toBe(0o600);
+
+    // Symlink at settingsPath with identical target contents must be replaced with a 0o600 regular file.
+    const external = path.join(root, "external-settings.json");
+    fs.writeFileSync(external, fs.readFileSync(settingsPath, "utf8"), { mode: 0o600 });
+    fs.unlinkSync(settingsPath);
+    fs.symlinkSync(external, settingsPath, "file");
+    writeHomeSettings(first.piAgentDir, source, {}, { enabledModels: ["m2"] });
+    const afterLink = fs.lstatSync(settingsPath);
+    expect(afterLink.isSymbolicLink()).toBe(false);
+    expect(afterLink.isFile()).toBe(true);
+    expect(afterLink.mode & 0o777).toBe(0o600);
+  }
 });

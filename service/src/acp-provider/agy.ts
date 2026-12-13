@@ -1,12 +1,10 @@
-import { execFile, execFileSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { promisify } from "node:util";
 import { hostPaths } from "../storage/host-paths";
-import { localCredentialId, syncAgyLogin } from "./auth";
+import { localCredentialId } from "./auth";
 import { ACP_PREPARE_STEP, login } from "./constants";
 
-const run = promisify(execFile);
 function executable(file: string) {
   if (!path.isAbsolute(file)) return false;
   try {
@@ -49,7 +47,7 @@ function validVersion(file: string, env: NodeJS.ProcessEnv): boolean {
   }
 }
 
-// Startup and doctor are offline: login --status may refresh over the network.
+// Startup and doctor only inspect the installed version and local credentials.
 export function inspectAcpRuntime(env = process.env) {
   const value = resolveAgyCliBinary(env) ?? "";
   const error =
@@ -59,87 +57,4 @@ export function inspectAcpRuntime(env = process.env) {
         ? login
         : undefined;
   return { ready: !error, value, source: value ? "agy CLI" : "missing", error };
-}
-
-type ExecFailure = NodeJS.ErrnoException & {
-  killed?: boolean;
-  signal?: NodeJS.Signals | null;
-  stdout?: string | Buffer;
-  stderr?: string | Buffer;
-};
-
-const AGY_AUTH_DENIAL_RE =
-  /\b(?:not (?:signed|logged) in|run ['"`]?agy login|invalid[_ -](?:grant|client|token|credentials?)|unauthenticated|unauthori[sz]ed|forbidden|401|403|revoked|authentication required|no saved google login|certificate|self[- ]signed|unknown ca|cert_has_expired|err_tls_cert_altname_invalid)\b/i;
-
-const AGY_TRANSIENT_NETWORK_RE =
-  /\b(?:ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|EPIPE|ECONNABORTED|TLS handshake|dial tcp|context deadline exceeded|i\/o timeout|unexpected EOF|connection reset|connection refused|connection timed out|no such host|temporary failure in name resolution|socket hang up|(?:HTTP(?:\/\d(?:\.\d)?)?\s+|status(?: code)?[:= ]+)50[234]|502 Bad Gateway|503 Service Unavailable|504 Gateway Timeout)\b/i;
-
-const ANSI_CSI_RE = new RegExp(`${String.fromCharCode(0x1b)}\\[[0-9;]*[A-Za-z]`, "g");
-
-function execText(value: string | Buffer | undefined): string {
-  if (typeof value === "string") return value;
-  if (Buffer.isBuffer(value)) return value.toString("utf8");
-  return "";
-}
-
-function sanitizeExecSummary(text: string): string {
-  const clean = text
-    .replace(ANSI_CSI_RE, "")
-    .replace(/[^\x20-\x7e\u00a0-\uffff]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-  return clean.length > 240 ? `${clean.slice(0, 237)}...` : clean;
-}
-
-export async function requireAgyLogin(
-  home: string,
-  env = process.env,
-  signal?: AbortSignal,
-  timeoutMs = 15000,
-) {
-  const runtime = inspectAcpRuntime(env);
-  if (runtime.error === ACP_PREPARE_STEP) throw new Error(runtime.error);
-  const id = syncAgyLogin(home, env);
-  if (!env.GEMINI_API_KEY?.trim()) {
-    const childEnv = { ...env };
-    delete childEnv.GEMINI_HOME;
-    try {
-      await run(runtime.value, ["login", "--status"], {
-        env: childEnv,
-        timeout: timeoutMs,
-        windowsHide: true,
-        signal,
-      });
-    } catch (error) {
-      signal?.throwIfAborted();
-      const execErr = error as ExecFailure;
-      const code = typeof execErr?.code === "string" ? execErr.code : "";
-      const output = [execText(execErr?.stderr), execText(execErr?.stdout)]
-        .map((part) => part.trim())
-        .filter(Boolean)
-        .join("\n");
-      const message = error instanceof Error ? error.message : String(error);
-      const inspectText = [code, output || message].filter(Boolean).join("\n");
-      if (AGY_AUTH_DENIAL_RE.test(inspectText)) throw new Error(login);
-      if (
-        (execErr?.killed === true && code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") ||
-        code === "ETIMEDOUT"
-      ) {
-        const summary = sanitizeExecSummary(output);
-        throw new Error(
-          `Antigravity login status check timed out (ETIMEDOUT)${summary ? `: ${summary}` : "."}`,
-        );
-      }
-      if (AGY_TRANSIENT_NETWORK_RE.test(inspectText)) {
-        const summary = sanitizeExecSummary(output || message);
-        throw new Error(
-          `Antigravity login status check failed (transient network error): ${summary}`,
-        );
-      }
-      throw new Error(login);
-    }
-    if (id !== syncAgyLogin(home, env))
-      throw new Error("agy account changed during startup. Retry the request.");
-  }
-  return { command: runtime.value, credentialId: id };
 }

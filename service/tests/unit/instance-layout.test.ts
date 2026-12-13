@@ -228,7 +228,6 @@ it.each(["foreground", "explicit"])(
         "state/pi-home/settings.json",
         "state/usage.sqlite",
         "state/lifecycle.sqlite",
-        `logs/workspaces/${workspaceId}/stream.jsonl`,
         "logs/ccpa-proxy-metrics.jsonl",
         `projects/${onlyEntry(at("projects"))}/project.json`,
       ];
@@ -237,6 +236,7 @@ it.each(["foreground", "explicit"])(
         () => expected.filter((file) => !fs.existsSync(at(file))),
         (missing) => missing.length === 0,
       );
+      expect(fs.existsSync(at("logs/workspaces"))).toBe(false);
       if (installed) {
         await waitForState("deploy socket", () => fs.existsSync(at("run/deploy.sock")), Boolean);
         const identity = { pid: child.pid, baseDir: base, releaseId: "legacy", sealed: false };

@@ -11,7 +11,9 @@ import { ProjectManager } from "../project/manager";
 import { PushCues } from "../push/cues";
 import { PushStore } from "../push/store";
 import type { QuotaMonitor } from "../quota/monitor";
+import type { OAuthQuotaContext } from "../quota/oauth";
 import { GitScanner } from "../repo/scanner";
+import { BackendLifecycleCoordinator } from "../session/backend-lifecycle";
 import { HostRegistry, LocalHost } from "../session/host";
 import { isActiveBackend } from "../session/types";
 import {
@@ -32,7 +34,7 @@ import { DeployControl, type DeployTarget } from "./deploy-control";
 import { serviceReport } from "./diagnostics";
 import { HttpHandler } from "./http";
 import { ModelCatalog, type ModelDiscoverySnapshot } from "./model-discovery";
-import { ServerQuotaService, type QuotaReadContext } from "./quota-service";
+import { ServerQuotaService } from "./quota-service";
 import { RateLimitRetryScheduler } from "./retry-scheduler";
 import { SystemMonitor } from "./system";
 import { TranscriptWire } from "./transcript-wire";
@@ -72,7 +74,8 @@ export class Server {
   private cues: PushCues;
   private readonly wsHub = new WsClientHub();
   private readonly quotaService: ServerQuotaService;
-  private readonly quota: QuotaMonitor<QuotaReadContext>;
+  private readonly quota: QuotaMonitor<OAuthQuotaContext>;
+  private readonly backendLifecycle: BackendLifecycleCoordinator;
   private readonly retries: RateLimitRetryScheduler;
   private readonly workspaceHub: WorkspaceHub;
   private readonly asideHub: AsideHub;
@@ -125,7 +128,7 @@ export class Server {
     this.residency = new HistoryResidency(baseDir, this.registry, (message) =>
       this.wsHub.broadcastError(message),
     );
-    this.transcript = new TranscriptWire(baseDir, this.registry, this.residency);
+    this.transcript = new TranscriptWire(this.registry, this.residency);
     this.catalog = new ModelCatalog({
       sessionModels: () =>
         this.registry
@@ -152,10 +155,14 @@ export class Server {
       dispatchAllowed: () => this.dispatchAllowed,
       isClosing: () => this.closing,
       hasClients: () => this.wsHub.size > 0,
-      hostRegistry: () => this.hostRegistry,
+      piHomeDir: layout.piHomeDir,
       broadcastQuota: (quota) => this.wsHub.broadcastUI({ type: "quota_snapshot", quota }),
     });
     this.quota = this.quotaService.monitor;
+    this.backendLifecycle = new BackendLifecycleCoordinator({
+      idleRetireSeconds: this.config.workspace.idle_retire_seconds,
+      maxLiveBackends: this.config.workspace.max_live_backends,
+    });
     this.hostRegistry = this.initHosts();
     this.auth = new Auth(() => this.config.auth);
     this.git = new GitScanner(
@@ -404,6 +411,7 @@ export class Server {
             recordUsage: (observation) => recordUsage(this.baseDir, observation),
           },
           () => this.ccpaProxy,
+          this.backendLifecycle,
         ),
       );
     }
@@ -514,6 +522,10 @@ export class Server {
           telemetryEnabled: this.telemetry.enabled,
         });
       }
+      this.backendLifecycle.configure({
+        idleRetireSeconds: this.config.workspace.idle_retire_seconds,
+        maxLiveBackends: this.config.workspace.max_live_backends,
+      });
       const piConfig = this.workspaceHub.piConfig();
       for (const workspace of this.registry.all()) {
         for (const agent of workspace.agents.values()) agent.session.setPiConfig?.(piConfig);
@@ -667,6 +679,7 @@ export class Server {
 
   private async closeOnce(): Promise<void> {
     this.closing = true;
+    this.backendLifecycle.close();
     this.schedules.close();
     this.catalog.close();
     this.projects.recovery.close();

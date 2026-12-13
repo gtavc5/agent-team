@@ -1,13 +1,13 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { bypassLoopbackProxy } from "../../config/runtime";
 import { performance } from "node:perf_hooks";
-import { ACP, ACP_PREPARE_STEP, login } from "../../acp-provider/constants";
+import { ACP, ACP_PREPARE_STEP } from "../../acp-provider/constants";
 import { inspectAcpRuntime } from "../../acp-provider/agy";
 import { propagateAgyLogout } from "../../acp-provider/auth";
 import type { CcpaObservation, CcpaOperation, ProxyFailure } from "../../acp-proxy/limit-evidence";
 import type { CcpaProxy } from "../../acp-proxy/proxy";
 import { futureReset, notRecoverable } from "../../quota/reset";
-import { hasAuthOrQuotaFailure } from "../network-failure";
+import { acpDiagnostic, blocksTransportRetry, hasAuthOrQuotaFailure } from "../network-failure";
 import type { UsageRecorder } from "../usage-observation";
 
 const instructions = [
@@ -29,7 +29,12 @@ function atReceipt(failure: ProxyFailure) {
 
 type ObservedFailure = ReturnType<typeof atReceipt>;
 type TurnObservation = Exclude<CcpaObservation, ProxyFailure> | ObservedFailure;
-export type PiFailure = { raw: string; content: string; proxyFailure?: ProxyFailure };
+export type PiFailure = {
+  raw: string;
+  content: string;
+  proxyFailure?: ProxyFailure;
+  diagnostics?: AssistantMessage["diagnostics"];
+};
 
 export class PiProviderAdapter {
   private route?: ReturnType<CcpaProxy["registerSession"]>;
@@ -50,16 +55,20 @@ export class PiProviderAdapter {
     return this.diagnose(error).content;
   }
 
-  diagnose(error: string, matchProxy = true): PiFailure {
-    const raw = { raw: error, content: error };
+  diagnose(error: string, diagnostics?: AssistantMessage["diagnostics"]): PiFailure {
+    const raw = { raw: error, content: error, diagnostics };
+    const diagnostic = acpDiagnostic(diagnostics);
+    const code = diagnostic?.error?.code;
+    if (blocksTransportRetry(code)) {
+      const summary = diagnostic?.details?.summary;
+      return code === "auth" && typeof summary === "string" && summary
+        ? { ...raw, content: `${error}\n${summary}` }
+        : raw;
+    }
     // agy appends stderr on the same line after the timeout duration, or on later lines.
     const prefix = error.split(/(?<=\dms):\s|[\r\n]/, 1)[0];
-    if (/authentication required|no saved google login/i.test(prefix))
-      return this.turn
-        ? { ...raw, content: `Antigravity ACP authentication failed. ${login}\n${error}` }
-        : raw;
+    const primary = code !== undefined && this.turn?.observation?.kind === "proxy_error";
     if (
-      !matchProxy ||
       hasAuthOrQuotaFailure(prefix) ||
       notRecoverable(prefix) ||
       /\b(?:429|quota|authentication|resource[_ ]exhausted|(?:rate|usage)[_ -]limit(?:ed)?)\b/i.test(
@@ -71,7 +80,7 @@ export class PiProviderAdapter {
     const timeout = /\bAntigravity ACP session\/prompt timed out: no progress for \d+ms$/i.test(
       prefix,
     );
-    const operation =
+    const reported =
       timeout || /\bstreamGenerateContent failed\b/i.test(prefix)
         ? "streamGenerateContent"
         : /\bfetchAvailableModels failed\b/i.test(prefix)
@@ -81,7 +90,8 @@ export class PiProviderAdapter {
             : /\bloadCodeAssist failed\b/i.test(prefix)
               ? "loadCodeAssist"
               : undefined;
-    const unknownModel = !operation && /\bUnknown model ID\b/i.test(prefix);
+    const unknownModel = !reported && /\bUnknown model ID\b/i.test(prefix);
+    const operation = reported ?? (primary && !unknownModel ? "streamGenerateContent" : undefined);
     if (!operation && !unknownModel) return raw;
     const observation = unknownModel
       ? (this.metadata.get("loadCodeAssist")?.failure ??
@@ -101,7 +111,7 @@ export class PiProviderAdapter {
       /\b(?:HTTP(?:\/\d(?:\.\d)?)?\s+|status(?: code)?[ :=]+|failed:\s*)([45]\d\d)\b/i.exec(prefix);
     if (status && Number(status[1]) !== observation.status) return raw;
     const diagnosed = (diagnosis: string): PiFailure => ({
-      raw: error,
+      ...raw,
       content: timeout ? `${diagnosis}\n${error}` : `${error}. ${diagnosis}`,
       proxyFailure: this.turn ? observation : undefined,
     });
@@ -281,6 +291,8 @@ export class PiProviderAdapter {
   classify(message: AssistantMessage) {
     const observation = this.turn?.observation;
     if (!observation || message.provider !== ACP || message.model !== this.turn?.model) return;
+    const code = acpDiagnostic(message.diagnostics)?.error?.code;
+    if (code !== "quota" && blocksTransportRetry(code)) return;
     if (observation.kind === "response" && observation.limited && message.stopReason === "error")
       return { resetsAt: futureReset(observation.resetsAt) };
 

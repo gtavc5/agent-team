@@ -2,13 +2,13 @@ import type { HostSessionHandle } from "./handle";
 import type { CcpaProxy } from "../acp-proxy/proxy";
 import type { QuotaSnapshot } from "../quota/schema";
 import { PiProviderAdapter } from "./acp/adapter";
+import type { BackendObserver } from "./backend-lifecycle";
 import type { RateLimitSnapshot } from "./codex-rpc";
 
 import type { SessionConfig, SessionState } from "./types";
 import type { PiAvailableModel } from "../config/presets";
 import { CodexSession } from "./codex";
 import { PanelBridge } from "./panel-bridge";
-import type { QuotaReader } from "../quota/monitor";
 import { PiSession } from "./pi";
 
 import type { UsageRecorder } from "./usage-observation";
@@ -26,7 +26,6 @@ export interface Host {
   replaceSession?(agentId: string, config: SessionConfig): HostSessionHandle;
   destroySession(agentId: string): Promise<void>;
   restoreSession(agentId: string, state: SessionState): HostSessionHandle;
-  quotaReader?(): QuotaReader | undefined;
   readonly pendingCleanup?: number;
   discoverPiModels?(config: SessionConfig): Promise<PiAvailableModel[]>;
   close?(): Promise<void>;
@@ -51,11 +50,11 @@ export class LocalHost implements Host {
     label: string,
     private readonly quota?: {
       pi: (snapshot: QuotaSnapshot) => void;
-      piReaderReady: (providers: string[]) => void;
       codex: (limits: RateLimitSnapshot) => void;
     },
     private readonly usageRecorder?: UsageRecorder,
     private readonly ccpaProxy?: () => CcpaProxy | undefined,
+    private readonly backendObserver?: BackendObserver,
   ) {
     this.id = id;
     this.label = label;
@@ -65,25 +64,34 @@ export class LocalHost implements Host {
     return { id: this.id, label: this.label, type: this.type, connected: this.connected };
   }
 
-  quotaReader() {
-    return this.panel?.quotaReader();
-  }
-
   private piOptions() {
     return {
-      panel: (this.panel ??= new PanelBridge(this.quota?.piReaderReady)),
+      panel: (this.panel ??= new PanelBridge()),
       provider: new PiProviderAdapter(this.ccpaProxy?.()),
     };
   }
 
-  private track(agentId: string, session: HostSessionHandle) {
+  private track(agentId: string, session: HostSessionHandle, workspaceId?: string) {
     if (this.quota && session instanceof CodexSession)
       session.on("quota", (_local: RateLimitSnapshot, update: RateLimitSnapshot) =>
         this.quota!.codex(update),
       );
     if (this.quota && session instanceof PiSession) session.on("piQuota", this.quota.pi);
+    if (this.backendObserver && (session instanceof CodexSession || session instanceof PiSession)) {
+      this.backendObserver.track(session, {
+        workspaceId,
+        agentId,
+        backend: session instanceof CodexSession ? "codex" : "pi",
+      });
+    }
     this.sessions.set(agentId, session);
     return session;
+  }
+
+  private untrackBackend(session: HostSessionHandle) {
+    if (this.backendObserver && (session instanceof CodexSession || session instanceof PiSession)) {
+      this.backendObserver.untrack(session);
+    }
   }
 
   protected workspaceUsageRecorder(workspaceId?: string): UsageRecorder | undefined {
@@ -105,6 +113,7 @@ export class LocalHost implements Host {
     if (old) {
       // Detach events immediately so the retired process cannot emit stale frames into the
       // replacement session, while tracking disposal so host shutdown still awaits child exit.
+      this.untrackBackend(old);
       old.removeAllListeners();
       const retirement = this.disposeSession(old);
       this.retiring.add(retirement);
@@ -121,6 +130,7 @@ export class LocalHost implements Host {
     const session = this.sessions.get(agentId);
     if (!session) return;
     this.sessions.delete(agentId);
+    this.untrackBackend(session);
     await this.disposeSession(session);
   }
 
@@ -157,7 +167,7 @@ export class LocalHost implements Host {
     } else {
       throw new Error(`Backend "${cfg.backend ?? "unknown"}" cannot create new sessions`);
     }
-    return this.track(agentId, session);
+    return this.track(agentId, session, cfg.workspaceId);
   }
 
   async discoverPiModels(config: SessionConfig): Promise<PiAvailableModel[]> {

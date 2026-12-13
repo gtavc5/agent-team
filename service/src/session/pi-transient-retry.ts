@@ -33,7 +33,7 @@ export function normalizeTransientBackendError<T extends TransientRetryMessage>(
     isRetryableAssistantError(assistant) ||
     isContextOverflow(assistant) ||
     notRecoverable(errorMessage) ||
-    hasAuthOrQuotaFailure(errorMessage) ||
+    hasAuthOrQuotaFailure(errorMessage, assistant.diagnostics) ||
     clientError.test(errorMessage) ||
     clientValidationError.test(errorMessage) ||
     !transientBackendUnavailable.some((pattern) => pattern.test(errorMessage))

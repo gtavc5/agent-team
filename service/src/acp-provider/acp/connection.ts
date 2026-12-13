@@ -581,9 +581,13 @@ function classifyError(error: unknown): Error {
     const detail = structuredErrorDetail(structured.data);
     const message = detail ? `${structured.message}: ${detail}` : structured.message;
     if (structured.code === -32000) {
-      return new AntigravityAcpError("auth", `Antigravity authentication required: ${message}`, {
-        cause: error,
-      });
+      // agy returns the same code for invalid grants and unreachable OAuth.
+      // Pi scans errorMessage for retry hints, so keep server prose in diagnostics.
+      return new AntigravityAcpError(
+        "auth",
+        "Antigravity could not verify authentication. Check the network or run agy login.",
+        { cause: error, details: { rpcCode: structured.code, summary: redact(message) } },
+      );
     }
     return new AntigravityAcpError(
       "protocol",

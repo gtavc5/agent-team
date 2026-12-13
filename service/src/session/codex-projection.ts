@@ -41,10 +41,12 @@ export class CodexStreamProjector {
     );
   }
 
-  // Calls the turn left without a completion: an interrupted command gets
-  // no item/completed (codex/interrupt).
-  closeOpenTools(content: string): void {
+  // Calls the turn left without a completion: an interrupted or failed turn
+  // gets no item/completed for its open commands (codex/interrupt), whereas a
+  // normal completed turn may leave a background command running.
+  closeOpenTools(content: string, { clearCommands = false } = {}): void {
     for (const id of this.openTools) {
+      if (clearCommands) this.commandsInFlight.delete(id);
       this.emit({ kind: "tool_result", content, toolUseId: id, isError: true });
     }
     this.openTools.clear();

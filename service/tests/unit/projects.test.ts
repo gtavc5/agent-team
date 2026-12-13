@@ -130,7 +130,7 @@ describe("project status", () => {
           provider: "empty",
           name: "",
           availability: "unavailable",
-          reason: "waiting for Pi session",
+          reason: "not configured",
           observedAt,
           windows: [],
         },
@@ -154,7 +154,7 @@ describe("project status", () => {
           "- kimi-coding: unavailable (checking usage); last known monthly 0% left",
           "- stale: weekly 0% left (past) (stale, 15m ago)",
           "- antigravity-acp/Claude: monthly 0% left; weekly 0% left (past); 5h 0% left (in 2.3h)",
-          "- empty: unavailable (waiting for Pi session)",
+          "- empty: unavailable (not configured)",
         ].join("\n"),
       );
       expect(detailedLead.indexOf("## Quota")).toBeGreaterThan(detailedLead.indexOf("## Dispatch"));

@@ -71,6 +71,12 @@ max_age_days = 30 # session cookie lifetime in days (default: 30)
 # and the sidebar folds them under Archived. Restoring or sending a message brings
 # them back. Set 0 to disable both workspace and project auto-archiving.
 archive_after_days = 14
+# Retire idle Pi and Codex processes; the next message resumes transparently.
+# Active turns, subagents, dialogs and goals are never interrupted.
+idle_retire_seconds = 600 # 0 disables timed retirement only
+# Across workspaces, retire the longest-idle processes first, but only after
+# at least 30 seconds idle. This soft cap can be disabled independently with 0.
+max_live_backends = 4
 # Opt in to the agent's own-workspace schedule tool (`schedule_message`).
 # Default: false. See docs/AGENT_SCHEDULE.md for tool actions and semantics.
 # agent_schedule = true
@@ -114,6 +120,9 @@ type = "local"
 # ACP home, stdio bridge, and hook. A stale [pi.acp].binary is ignored and warned about.
 # See docs/DEPLOY.md#optional-antigravity-acp-runtime (policy changes require a restart).
 # [pi.acp]
+# Binding timeout: positive integer seconds, default 300 (5 minutes).
+# PI_ANTIGRAVITY_BINDING_IDLE_MS wins. Changes to [pi.acp] require a restart.
+# binding_idle_seconds = 300
 # permissions = "auto_edit"  # default | auto_edit | yolo
 # runtime_updates = "manual" # manual | notify | automatic
 

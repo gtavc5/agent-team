@@ -9,6 +9,7 @@ import type {
 } from "@earendil-works/pi-ai";
 
 import { inspectAcpRuntime } from "./agy";
+import { AntigravityAcpError } from "./acp/errors";
 import { login } from "./constants";
 import { loadConfig, type AntigravityAcpConfig } from "./config";
 import {
@@ -41,15 +42,19 @@ export function createAntigravityProvider(
     id,
     name: "Google Antigravity (agy CLI)",
     auth: {
+      // Pi resolves auth before each stream. Validate in the runtime so logout can cancel
+      // parked calls and reach Pi as an assistant diagnostic.
       // Pi selects OAuth exclusively when the host auth store has a record for this
       // provider. Never consume its contents or return a credential for Pi to persist.
       oauth: {
         name: "Authentication managed by agy",
-        login: () => Promise.reject(new Error(login)),
-        refresh: () => Promise.reject(new Error(`Remove the expired Pi ACP credential. ${login}`)),
+        login: () => Promise.reject(new AntigravityAcpError("auth", login)),
+        refresh: () =>
+          Promise.reject(
+            new AntigravityAcpError("auth", `Remove the expired Pi ACP credential. ${login}`),
+          ),
         toAuth() {
-          const { error } = inspectAcpRuntime();
-          return error ? Promise.reject(new Error(error)) : Promise.resolve({});
+          return Promise.resolve({});
         },
       },
       apiKey: {
@@ -60,8 +65,6 @@ export function createAntigravityProvider(
           );
         },
         resolve() {
-          const { error } = inspectAcpRuntime();
-          if (error) return Promise.reject(new Error(error));
           return Promise.resolve({ auth: {}, source: "agy CLI" });
         },
       },

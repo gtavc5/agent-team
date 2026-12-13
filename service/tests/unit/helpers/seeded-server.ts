@@ -9,6 +9,17 @@ import WebSocket from "ws";
 import { emptyUsage } from "../fakes";
 import type { AgentState } from "../../../src/workspace/types";
 
+function isolateHome(home: string) {
+  for (const key of ["HOME", "USERPROFILE"]) {
+    const previous = process.env[key];
+    process.env[key] = home;
+    onTestFinished(() => {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    });
+  }
+}
+
 export function serverDirectories(prefix: string, register: (base: string) => void) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   register(base);
@@ -18,7 +29,7 @@ export function serverDirectories(prefix: string, register: (base: string) => vo
   for (const dir of [root, web, home]) fs.mkdirSync(dir);
   fs.writeFileSync(path.join(web, "index.html"), "<html></html>");
   fs.writeFileSync(path.join(base, "config.toml"), "[pi]\nenabled = false\n");
-  process.env.HOME = home;
+  isolateHome(home);
   return { base, root, web };
 }
 
@@ -77,6 +88,7 @@ export async function connectClient(port: number, cookie?: string) {
 }
 
 export async function startSeededServer(base: string, web = base) {
+  isolateHome(base);
   const server = new Server(0, base, web);
   try {
     const port = await server.listening;
