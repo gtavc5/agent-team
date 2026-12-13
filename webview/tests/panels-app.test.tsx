@@ -23,18 +23,18 @@ const rail = (label: string) =>
 const panel = () => document.querySelector(".side-panel") as HTMLElement;
 it("saves the panel pin choice and restores it on reopen", () => {
   const first = boot();
-  rail("Agents and sessions");
+  fireEvent.click(document.querySelector(".agents-chip")!);
   expect(panel().querySelector(".side-panel-pin")?.getAttribute("aria-pressed")).toBe("true");
   fireEvent.click(document.querySelector(".side-panel-pin")!);
   first.unmount();
   boot();
-  rail("Agents and sessions");
+  fireEvent.click(document.querySelector(".agents-chip")!);
   expect(panel().querySelector(".side-panel-pin")?.getAttribute("aria-pressed")).toBe("false");
 });
 
 it("restores the next panel and lets only a deliberate Escape close it", () => {
   boot();
-  rail("Agents and sessions");
+  fireEvent.click(document.querySelector(".agents-chip")!);
   fireEvent.click(document.querySelector(".side-panel-max")!);
   expect(panel().querySelector(".side-panel-max")?.getAttribute("aria-pressed")).toBe("true");
   expect(document.querySelector(".side-panel-resize")).toBeNull();

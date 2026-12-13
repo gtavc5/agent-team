@@ -90,7 +90,7 @@ function SessionWait({ workspace }: { workspace: Workspace }) {
   if (retry) {
     const attempt = retry.match(/\bRetrying (?:in \d+s )?\((\d+)\b/)?.[1];
     return (
-      <span className="session-silence" title={retry}>
+      <span className="session-silence tnum" title={retry}>
         <span className="clip">{attempt ? `Retrying (attempt ${attempt})` : "Retrying"}</span>
       </span>
     );
@@ -622,6 +622,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
         onDebugSnapshot={p.onDebugSnapshot}
       >
         <div className="search-bar">
+          <Icon name="search" />
           <input
             type="text"
             value={searchQuery}
@@ -682,7 +683,9 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
                   onToggle={() => setShelfOpen((v) => !v)}
                   title="Projects filed away. Their leads and history are still there."
                 />
-                {showShelf && shelved.map((g) => renderGroup(g, true))}
+                {showShelf && (
+                  <div className="ws-group-items">{shelved.map((g) => renderGroup(g, true))}</div>
+                )}
               </div>
             )}
             {archived.length > 0 && (

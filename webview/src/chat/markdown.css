@@ -153,8 +153,8 @@ code code,
   opacity: 0;
   user-select: none;
   transition:
-    opacity var(--motion-fade) var(--ease-out),
-    scale var(--motion-press) var(--ease-out);
+    opacity var(--motion-std) var(--ease-out),
+    scale var(--motion-fast) var(--ease-out);
   &:focus-visible {
     opacity: 1;
   }

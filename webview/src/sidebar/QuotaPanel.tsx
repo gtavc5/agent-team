@@ -52,7 +52,7 @@ export function QuotaPanel({
   };
 
   return (
-    <section className="quota-panel system-status-panel" aria-label="Quota used">
+    <section className="quota-panel system-status-panel tnum" aria-label="Quota used">
       <header className="quota-header">
         <span className="quota-heading">Quota used</span>
         {quota.rows.length === 0 && <span className="quota-detail-meta">No quota data</span>}

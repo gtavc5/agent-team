@@ -269,7 +269,9 @@ export class TranscriptReader {
       observer = new ResizeObserver((entries) => {
         const hadSlack = slack.active;
         slack.reconcile();
-        const wsId = this.ctx.activeWs?.id;
+        // Measure provisional pages but don't turn their spacer into a new
+        // reading request while backfill is still locating the saved row.
+        const wsId = this.sessionId === this.ctx.activeWs?.id ? this.sessionId : undefined;
         this.win.observeResize(
           host,
           list,

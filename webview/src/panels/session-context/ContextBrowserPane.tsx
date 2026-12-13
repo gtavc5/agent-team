@@ -114,7 +114,7 @@ export function ContextBrowserPane({
 
   const durationText = scopeStep?.durationMs != null ? formatRunTime(scopeStep.durationMs) : "—";
   const timestampText = scopeStep?.timestamp != null ? formatMessageTime(scopeStep.timestamp) : "";
-  const deltaClassName = `ctx-sd-delta ctx-tnum${scopeStep?.deltaTokens == null ? "" : scopeStep.deltaTokens < 0 ? " neg" : " pos"}`;
+  const deltaClassName = `ctx-sd-delta tnum${scopeStep?.deltaTokens == null ? "" : scopeStep.deltaTokens < 0 ? " neg" : " pos"}`;
   const unestimatedMeterStyle = {
     width: `${scopeDenominator > 0 ? ((activeBrowser?.unestimatedTokens ?? 0) / scopeDenominator) * 100 : 0}%`,
     background: "var(--cat-unest)",
@@ -127,23 +127,23 @@ export function ContextBrowserPane({
         {scopeStep && (
           <span className={deltaClassName}>Δ {formatTokenDelta(scopeStep.deltaTokens)}</span>
         )}
-        <span className="ctx-sd-dur ctx-tnum">{durationText}</span>
+        <span className="ctx-sd-dur tnum">{durationText}</span>
         {scopeStep?.event && (
           <span className={SCOPE_EVENT_BADGES[scopeStep.event].className}>
             {SCOPE_EVENT_BADGES[scopeStep.event].text}
           </span>
         )}
-        <span className="ctx-sd-time ctx-tnum">{timestampText}</span>
+        <span className="ctx-sd-time tnum">{timestampText}</span>
       </div>
       <div className="ctx-scope-gauge">
-        <div className="ctx-scope-gauge-row ctx-tnum">
+        <div className="ctx-scope-gauge-row tnum">
           <span>
             <strong>{scopeMeasuredText}</strong>
             {scopeWindowSuffix}
           </span>
           <span>{`Est. ≈ ${formatTokenCount(activeBrowser.estimatedTotalTokens)} + ${formatTokenCount(activeBrowser.unestimatedTokens)} unest.`}</span>
         </div>
-        <div className="ctx-scope-meter" aria-hidden="true">
+        <div className="meter ctx-scope-meter" aria-hidden="true">
           {activeBrowser.categories.map((category) => (
             <span
               key={category.id}
@@ -211,8 +211,8 @@ export function ContextBrowserPane({
               <span className="ctx-acc-chev">▶</span>
               <span className="ctx-acc-dot" style={{ background: categoryColor(group.id) }} />
               <span className="ctx-acc-title">{group.name}</span>
-              <span className="ctx-acc-count ctx-tnum">{group.items.length}</span>
-              <span className="ctx-acc-right ctx-tnum">
+              <span className="ctx-acc-count tnum">{group.items.length}</span>
+              <span className="ctx-acc-right tnum">
                 <strong>≈ {formatTokenCount(group.estimatedTokens)}</strong>
                 <span>{categoryShareText}</span>
               </span>
@@ -274,16 +274,16 @@ export function ContextBrowserPane({
                                 )}{" "}
                                 {item.label}
                               </span>
-                              <span className="ctx-item-time ctx-tnum">{itemClockText}</span>
+                              <span className="ctx-item-time tnum">{itemClockText}</span>
                               <span
-                                className={`ctx-item-tok ctx-tnum${item.estimatedTokens >= 5000 ? " heavy" : ""}`}
+                                className={`ctx-item-tok tnum${item.estimatedTokens >= 5000 ? " heavy" : ""}`}
                               >
                                 ≈ {formatTokenCount(item.estimatedTokens)}
                               </span>
                             </button>
                             {isExpanded && (
                               <div className="ctx-item-preview">
-                                <div className="ctx-prev-meta ctx-tnum">
+                                <div className="ctx-prev-meta tnum">
                                   {item.ok !== null && (
                                     <span className={item.ok ? "ctx-prev-ok" : "ctx-prev-err"}>
                                       {item.ok ? "● OK" : "● Error"}
@@ -370,7 +370,7 @@ export function ContextBrowserPane({
               {copiedRawItem ? "Copied" : "Copy"}
             </PanelButton>
           </div>
-          <div className="ctx-sec-sub ctx-tnum ctx-raw-meta">{rawItemMetadata}</div>
+          <div className="ctx-sec-sub tnum ctx-raw-meta">{rawItemMetadata}</div>
           {rawItemView.loading && <BrowserNote role="status">Loading raw item…</BrowserNote>}
           {rawItemView.error && (
             <ErrorBanner

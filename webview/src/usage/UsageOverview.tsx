@@ -797,11 +797,8 @@ function Ranking({
                   </span>
                   <span className="usage-rank-num">{fmtCalls(row.calls)}</span>
                   <span className="usage-rank-num">{fmtCachePct(row.cacheRead, row.prompt)}</span>
-                  <span className="usage-rank-bar" aria-hidden="true">
-                    <span
-                      className="usage-rank-bar-fill"
-                      style={{ width: `${barPct}%`, background: paint }}
-                    />
+                  <span className="meter usage-rank-bar" aria-hidden="true">
+                    <span style={{ width: `${barPct}%`, background: paint }} />
                   </span>
                   <span className="usage-rank-tok">{compact.format(row.tokens)}</span>
                 </button>
@@ -870,7 +867,7 @@ export function UsageOverview({
   const sub2Exact = `${count.format(data.cacheRead)} / ${count.format(prompt)} prompt tokens`;
   const sub3 = `${count.format(data.count - data.unpriced)} / ${count.format(data.count)} priced`;
   return (
-    <section className="usage-overview" aria-label="Overview">
+    <section className="usage-overview tnum" aria-label="Overview">
       <div className="usage-kpis">
         <div className="usage-kpi">
           <div className="usage-kpi-label">
@@ -881,7 +878,7 @@ export function UsageOverview({
             <RollingText value={compact.format(total)} />
           </div>
           <div className="usage-kpi-sub">{sub1}</div>
-          <div className="usage-mini-stack" aria-hidden="true">
+          <div className="meter usage-mini-stack" aria-hidden="true">
             {total > 0 &&
               tokenKeys
                 .filter((key) => key !== "cacheWrite" || data.cacheWrite > 0)

@@ -23,9 +23,9 @@
     color: var(--accent-text);
     transform-origin: bottom right;
     transition:
-      opacity var(--motion-quick) var(--ease-out),
-      scale var(--motion-quick) var(--ease-spring),
-      border-color var(--motion-quick) var(--ease-out);
+      opacity var(--motion-fast) var(--ease-out),
+      scale var(--motion-fast) var(--ease-out),
+      border-color var(--motion-fast) var(--ease-out);
     @starting-style {
       opacity: 0;
       scale: 0.94;
@@ -52,7 +52,7 @@
 .fp-bar {
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: var(--space-1);
   min-height: 39px;
   padding: 6px 8px 6px 10px;
   border-bottom: 1px solid var(--border);
@@ -70,6 +70,7 @@
 }
 .fp-path {
   flex: 1 1 auto;
+  padding-inline: var(--space-1);
   direction: rtl;
   text-align: left;
   font-family: var(--font-mono);
@@ -193,10 +194,13 @@
 .file-image {
   display: flex;
   justify-content: center;
-  padding: 16px;
+  margin-block: auto;
+  padding: var(--space-4);
   & img {
     max-width: 100%;
     height: auto;
+    border-radius: var(--radius);
+    box-shadow: var(--shadow-elevated);
   }
 }
 .md-image-btn {

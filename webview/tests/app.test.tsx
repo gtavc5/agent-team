@@ -110,8 +110,7 @@ const frame = () => advanceTime(20);
 const composer = () => document.querySelector("textarea")!;
 const searchInput = () => screen.getByPlaceholderText<HTMLInputElement>("Search messages…");
 const typeSearch = (value: string) => fireEvent.change(searchInput(), { target: { value } });
-const railButton = (label: string) => document.querySelector(`.side-rail [aria-label="${label}"]`)!;
-const openAgents = () => fireEvent.click(railButton("Agents and sessions"));
+const openAgents = () => fireEvent.click(document.querySelector(".agents-chip")!);
 const workspaceRow = (name: string) =>
   [...document.querySelectorAll(".task-item")].find(
     (el) => el.querySelector(".task-name-text")!.firstChild!.textContent === name,

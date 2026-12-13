@@ -1,4 +1,68 @@
 @layer primitives {
+  .tnum {
+    font-variant-numeric: tabular-nums;
+  }
+  .meter {
+    display: flex;
+    height: var(--space-1);
+    border-radius: 99px;
+    background: var(--glass-divider);
+    overflow: hidden;
+    & > * {
+      transition: width var(--motion-std) var(--ease-out);
+    }
+    & > :only-child {
+      border-radius: inherit;
+    }
+  }
+  .segmented {
+    position: relative;
+    display: inline-flex;
+    flex: none;
+    max-width: 100%;
+    padding: 2px;
+    border: 1px solid var(--glass-divider);
+    border-radius: 9px;
+    background: var(--glass-well);
+    overflow-x: auto;
+    scrollbar-width: none;
+    & > button {
+      position: relative;
+      flex: none;
+      padding: var(--space-1) 10px;
+      font-size: var(--fs-meta);
+      border-radius: 7px;
+      color: var(--text-secondary);
+      white-space: nowrap;
+      transition: color var(--motion-fast) var(--ease-out);
+      &:hover {
+        color: var(--text-primary);
+      }
+      &[aria-pressed="true"] {
+        color: var(--accent-text);
+        font-weight: 600;
+      }
+      @media (max-width: 768px), (max-height: 500px) {
+        min-height: var(--hit-control);
+      }
+    }
+    &:not(.has-thumb) > button[aria-pressed="true"] {
+      background: var(--bg-elevated);
+    }
+  }
+  .segmented-thumb {
+    position: absolute;
+    inset-block: 2px;
+    left: 0;
+    border-radius: 7px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--island-border);
+    box-shadow: 0 1px 3px rgb(0 0 0 / 12%);
+    pointer-events: none;
+    transition:
+      transform var(--motion-std) var(--ease-out),
+      width var(--motion-std) var(--ease-out);
+  }
   .clip {
     min-width: 0;
     overflow: hidden;

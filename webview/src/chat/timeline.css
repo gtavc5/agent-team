@@ -3,7 +3,7 @@
   margin: 4px 0;
   border-left: 2px solid var(--border-strong);
   padding-left: 10px;
-  transition: border-left-color var(--motion-quick) var(--ease-out);
+  transition: border-left-color var(--motion-fast) var(--ease-out);
   &.open {
     border-left-color: var(--accent-soft);
   }
@@ -20,7 +20,7 @@
   padding: 2px 0;
   min-width: 0;
   min-height: 22px;
-  transition: color var(--motion-quick) var(--ease-out);
+  transition: color var(--motion-fast) var(--ease-out);
   &:hover {
     color: var(--text-secondary);
   }
@@ -593,7 +593,7 @@
   font-size: 12px;
   user-select: none;
   min-width: 0;
-  transition: opacity var(--motion-quick) var(--ease-out);
+  transition: opacity var(--motion-fast) var(--ease-out);
 }
 .subagent-status-icon {
   font-size: 11px;

@@ -119,7 +119,7 @@ async function expectMenuReachable() {
 
 async function expectComposerSettled(before: ReturnType<typeof composerGeometry>) {
   // Touch tap holds :active press scale briefly (~150 ms in Blink) and transitions
-  // scale back over --motion-press (90 ms); surrounding layout must never shift,
+  // scale back on release. Surrounding layout must never shift,
   // and the Stop button must return to its exact resting box once released.
   const immediate = composerGeometry();
   expect({
@@ -167,6 +167,8 @@ async function narrowStop() {
   await expect.element(trigger()).toHaveFocus();
   await userEvent.keyboard("{Enter}{ArrowDown}");
   await expect.element(stopMenu().getByRole("button", { name: "Stop Alpha" })).toHaveFocus();
+  await userEvent.keyboard("{ArrowUp}");
+  await expect.element(stopMenu().getByRole("button", { name: "Stop all (2)" })).toHaveFocus();
   await userEvent.keyboard("{Escape}");
   await expect.element(trigger()).toHaveFocus();
   await expect.element(stopMenu()).not.toBeInTheDocument();
@@ -595,19 +597,20 @@ function expectVisibleFocus(element: Element) {
 
 async function disabledPin() {
   render(
-    <SidePanel
-      title="Files"
-      pinned={false}
-      maximized={false}
-      inset={230}
-      width={null}
-      onPin={no}
-      onMaximize={no}
-      onClose={no}
-      onWidth={no}
-    >
-      Repository files
-    </SidePanel>,
+    <div style={{ position: "relative", height: "100dvh", width: "65vw" }}>
+      <SidePanel
+        title="Files"
+        pinned={false}
+        maximized={false}
+        width={null}
+        onPin={no}
+        onMaximize={no}
+        onClose={no}
+        onWidth={no}
+      >
+        Repository files
+      </SidePanel>
+    </div>,
   );
   const maximize = page.getByRole("button", { name: "Maximise over the chat" });
   const close = page.getByRole("button", { name: "Close Files" });
@@ -651,7 +654,6 @@ async function filesFallbackGeometry() {
         kind="wide"
         pinned
         maximized={false}
-        inset={desktopMode ? 260 : 0}
         width={desktopMode ? 520 : null}
         flush
         onPin={no}

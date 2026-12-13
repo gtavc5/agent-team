@@ -624,7 +624,6 @@ export const ChatComposer = memo(function ChatComposer({
           <AsideComposerBar
             asideScope={asideScope}
             resolvedAside={resolvedAside}
-            isDraftAside={isDraftAside}
             asideFrozen={asideFrozen}
             projectSealed={projectSealed}
             anchorMessageId={anchorMessageId}

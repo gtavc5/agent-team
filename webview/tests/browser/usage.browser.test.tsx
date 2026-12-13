@@ -13,6 +13,7 @@ import {
   expectNoHorizontalOverflow,
   mountSocketApp,
 } from "../helpers/appBrowserKit";
+import { expectSegmentHighlight } from "../helpers/segmented";
 import { themedViewport } from "../helpers/browser";
 import { deferred } from "../helpers/deferred";
 import { workspace } from "../helpers/fixtures";
@@ -83,10 +84,11 @@ it.each(viewports)(
         ],
       },
     ];
+    const end = recordsUntil + 13 * 3_600_000;
     const windowed = (range: string) =>
       overviewResponse({
-        since: recordsUntil - (spans[range] ?? spans["30d"]),
-        until: recordsUntil,
+        since: end - (spans[range] ?? spans["30d"]),
+        until: end,
         trend,
       });
     const request = vi.fn<typeof fetch>(async (url) => {
@@ -129,6 +131,23 @@ it.each(viewports)(
     expect(last.get("range")).toBe("7d");
     expect(last.get("granularity")).toBe("hour");
 
+    const labels = () =>
+      Array.from(
+        hourChart.element().querySelectorAll(".usage-x-axis text"),
+        (node) => node.textContent,
+      );
+    if (mobile) {
+      await range.getByRole("button", { name: "24h" }).click();
+      await expect.element(dialog.getByText("UTC 2h · hourly · OpenAI")).toBeVisible();
+      const hours = labels();
+      expect(hours.length).toBeGreaterThan(1);
+      expect(hours.every((label) => /^\d{2}:\d{2}$/.test(label ?? ""))).toBe(true);
+      expect(new Set(hours).size).toBe(hours.length);
+      await range.getByRole("button", { name: "90d" }).click();
+      await expect.element(dialog.getByText("UTC week · OpenAI")).toBeVisible();
+    } else {
+      expect(labels()).toEqual(expect.arrayContaining(["29 May", "4 Jun"]));
+    }
     await range.getByRole("button", { name: "30d" }).click();
     await expect.element(dialog.getByRole("img", { name: "Token types by UTC day" })).toBeVisible();
 
@@ -162,7 +181,10 @@ it.each(viewports)(
     await expect.element(dialog.getByRole("button", { name: /Deleted workspace/ })).toBeDisabled();
     await dialog.getByRole("button", { name: /^Design workspace/ }).click();
     await expect.element(dialog).not.toBeInTheDocument();
-    expect(document.querySelector(".sidebar")?.classList.contains("sidebar-open")).toBe(false);
+    if (mobile)
+      await expect
+        .element(page.getByRole("button", { name: /^Open workspace menu/ }))
+        .toBeVisible();
 
     await openMobileSidebar(mobile);
     await opener.click();
@@ -182,7 +204,13 @@ it.each(viewports)(
       const model = searchParams.get("channel") ?? searchParams.get("channels") ?? "all";
       return Promise.resolve(
         overviewResponse({
-          availableChannels: ["antigravity-acp", "google-ai-ultra"],
+          availableChannels: [
+            "antigravity-acp",
+            "google-ai-ultra",
+            "openai",
+            "openai-codex",
+            "kimi-coding",
+          ],
           ranking: [{ ...overview.ranking[0], model }],
         }),
       );
@@ -201,6 +229,7 @@ it.each(viewports)(
       await expect.element(agy).toHaveAttribute("aria-pressed", String(agyPressed));
       await expect.element(native).toHaveAttribute("aria-pressed", String(nativePressed));
       await expect.element(dialog.getByText(model, { exact: true })).toBeVisible();
+      await expectSegmentHighlight(group.element());
       await expect
         .element(dialog.getByRole("img", { name: "Token types by UTC day" }))
         .toBeVisible();
@@ -240,6 +269,12 @@ it.each(viewports)(
     await expectFilter(true, false, "antigravity-acp");
     await native.click();
     await expectFilter(true, true, both);
+    const vendor = dialog.getByRole("group", { name: "Vendor" });
+    await vendor.getByRole("button", { name: "OpenAI" }).click();
+    await expect.element(dialog.getByText("openai,openai-codex", { exact: true })).toBeVisible();
+    await vendor.getByRole("button", { name: "Kimi" }).click();
+    await expect.element(dialog.getByText("kimi-coding", { exact: true })).toBeVisible();
+    await expect.element(dialog.getByRole("group", { name: /channels$/ })).not.toBeInTheDocument();
   },
 );
 

@@ -413,14 +413,17 @@ export async function runDemoBrowserSuite(options: DemoSuiteOptions = {}) {
     };
     await checkDiagrams();
 
-    const themeButton = (pressed: boolean) =>
-      page.getByRole("button", { name: "Dark theme", pressed });
-    await themeButton(false).click();
-    await themeButton(true).waitFor();
+    const selectTheme = async (name: "Light" | "Dark") => {
+      await page.getByRole("button", { name: "Appearance", exact: true }).click();
+      const theme = page.getByRole("group", { name: "Theme" });
+      await theme.getByRole("button", { name, exact: true }).click();
+      await theme.getByRole("button", { name, pressed: true }).waitFor();
+      await page.keyboard.press("Escape");
+    };
+    await selectTheme("Dark");
     await checkMessageCopy();
     await checkDiagrams();
-    await themeButton(true).click();
-    await themeButton(false).waitFor();
+    await selectTheme("Light");
     strictEqual(await page.locator("html").getAttribute("data-theme"), "light");
     await workerReply.waitFor();
 
@@ -537,7 +540,7 @@ export async function runDemoBrowserSuite(options: DemoSuiteOptions = {}) {
 
     // Agents panel from Lead (project overview: sessions, models, effort, context, quota/system).
     await lead.click();
-    await page.locator('nav.side-rail button[aria-label="Agents and sessions"]').click();
+    await page.getByRole("button", { name: "Agents and sessions" }).click();
     const agents = page.getByRole("complementary", { name: "Agents", exact: true });
     await visible(agents, 10_000);
     const mobileCard = agents.getByRole("region", { name: "mobile panels", exact: true });

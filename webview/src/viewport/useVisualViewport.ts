@@ -72,6 +72,7 @@ export function useVisualViewport(
       const f = facts();
       const keyboard = keyboardOpen(f);
       const afterResize = beforeResize(document.activeElement === textareaRef.current);
+      el.toggleAttribute("data-keyboard", keyboard);
       const vars = viewportVars(f);
       if (vars.height) el.style.setProperty("--app-height", vars.height);
       else el.style.removeProperty("--app-height");
@@ -84,6 +85,7 @@ export function useVisualViewport(
     vv.addEventListener("resize", apply);
     vv.addEventListener("scroll", apply);
     return () => {
+      document.documentElement.removeAttribute("data-keyboard");
       vv.removeEventListener("resize", apply);
       vv.removeEventListener("scroll", apply);
       window.removeEventListener("resize", onWindowResize);

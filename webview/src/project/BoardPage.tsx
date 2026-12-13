@@ -4,6 +4,7 @@ import { IssueRefContext, ProsePathContext } from "../chat/markdown";
 import type { IssueModules, Project } from "../domain/client";
 import { FileOpenContext, splitFileRef } from "../ui/fileRef";
 import { Icon } from "../ui/Icon";
+import { SegmentedControl } from "../ui/SegmentedControl";
 import { recordTelemetry } from "../ui/telemetry";
 import { inVSCode } from "../ui/vscode";
 import type { SessionInfo } from "./board";
@@ -205,25 +206,22 @@ export const BoardPage = memo(function BoardPage({
               Sealed (read-only)
             </span>
           )}
-          <div className="bp-views bp-modes" role="group" aria-label="Show">
-            <button aria-pressed={mode === "objectives"} onClick={() => choose("objectives")}>
-              Objectives
-            </button>
-            <button
-              className="bp-mode-secondary"
-              aria-pressed={showIssues}
-              onClick={() => choose("issues")}
-            >
-              Issues{openIssues > 0 && <span className="bp-count">{openIssues}</span>}
-            </button>
-            <button
-              className="bp-mode-secondary"
-              aria-pressed={showNotes}
-              onClick={() => choose("notes")}
-            >
-              Notes
-            </button>
-          </div>
+          <SegmentedControl
+            className="bp-modes"
+            label="Show"
+            value={mode}
+            onChange={choose}
+            options={[
+              { value: "objectives", label: "Objectives" },
+              {
+                value: "issues",
+                label: (
+                  <>Issues{openIssues > 0 && <span className="bp-count">{openIssues}</span>}</>
+                ),
+              },
+              { value: "notes", label: "Notes" },
+            ]}
+          />
           {!showNotes && (
             <span className="bp-summary">
               {showIssues
@@ -246,14 +244,15 @@ export const BoardPage = memo(function BoardPage({
             />
           )}
           {mode === "objectives" && (
-            <div className="bp-views" role="group" aria-label="View">
-              <button aria-pressed={view === "list"} onClick={() => setView("list")}>
-                List
-              </button>
-              <button aria-pressed={view === "graph"} onClick={() => setView("graph")}>
-                Dependencies
-              </button>
-            </div>
+            <SegmentedControl
+              label="View"
+              value={view}
+              onChange={setView}
+              options={[
+                { value: "list", label: "List" },
+                { value: "graph", label: "Dependencies" },
+              ]}
+            />
           )}
           <button className="side-panel-btn bp-close" aria-label="Close" onClick={onClose}>
             <Icon name="close" />

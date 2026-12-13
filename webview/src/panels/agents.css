@@ -12,7 +12,7 @@
   background: var(--bg-primary);
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  transition: border-color var(--motion-quick) var(--ease-out);
+  transition: border-color var(--motion-fast) var(--ease-out);
   &.active {
     border-color: var(--accent-soft);
     box-shadow: inset 2px 0 0 var(--accent);
@@ -95,7 +95,7 @@
 }
 .ap-info,
 .ap-agents {
-  transition: opacity var(--motion-quick) var(--ease-out);
+  transition: opacity var(--motion-fast) var(--ease-out);
   @starting-style {
     opacity: 0;
   }
@@ -364,7 +364,7 @@
   gap: 2px;
   margin: -2px calc(-1 * min(5px, var(--ap-pad))) -2px auto;
   opacity: 0;
-  transition: opacity var(--motion-quick) var(--ease-out);
+  transition: opacity var(--motion-fast) var(--ease-out);
   & button {
     display: inline-flex;
     align-items: center;

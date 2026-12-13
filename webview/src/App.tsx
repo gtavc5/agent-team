@@ -1,6 +1,16 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type ReactNode,
+} from "react";
 import { flushSync } from "react-dom";
 import { SessionLinkContext } from "./chat/messages";
+import { MobileMenuButton } from "./sidebar/MobileMenuButton";
 import { SidebarPane } from "./shell/SidebarPane";
 import {
   BoardFallback,
@@ -22,13 +32,14 @@ import {
 import { recordTelemetry } from "./ui/telemetry";
 import { recordTelemetryEvent } from "./ui/telemetryEvents";
 import { installMacTextKeys } from "./ui/textKeys";
+import { useMedia } from "./ui/useMedia";
 import { PHONE } from "./ui/viewportFacts";
 import type { BaseModal } from "./workspace/useWorkspaceDialogs";
 
 export { BoardFallback };
 
-const SIDEBAR_DEFAULT = 260;
-const SIDEBAR_MIN = 188;
+const SIDEBAR_DEFAULT = 256;
+const SIDEBAR_MIN = 220;
 const SIDEBAR_MAX = 500;
 const SIDEBAR_SNAP = 132;
 
@@ -155,6 +166,7 @@ function AppShell() {
   useEffect(() => installMacTextKeys(), []);
 
   const appRef = useRef<HTMLDivElement>(null);
+  const dragOrigin = useRef(0);
   const sidebarRef = useRef<HTMLDivElement>(null);
   const shellActionsRef = useRef<WorkspaceShellActions>(NOOP_SHELL_ACTIONS);
 
@@ -303,13 +315,36 @@ function AppShell() {
     shellActionsRef.current.appendTextForWorkspace(wsId, append);
   }, []);
 
-  const openWorkspaceMenu = useCallback(() => {
-    if (window.matchMedia?.(PHONE).matches) setSidebarOpen(true);
+  const phone = useMedia(PHONE);
+  const toggleWorkspaceMenu = useCallback(() => {
+    if (phone) setSidebarOpen((open) => !open);
     else {
-      flushSync(() => setDesktopSidebar((sidebar) => ({ ...sidebar, collapsed: false })));
-      sidebarRef.current?.querySelector<HTMLElement>("button")?.focus();
+      flushSync(() =>
+        setDesktopSidebar((sidebar) => ({ ...sidebar, collapsed: !sidebar.collapsed })),
+      );
+      if (!desktopSidebar.collapsed) return;
+      sidebarRef.current?.querySelector<HTMLElement>("button")?.focus({ preventScroll: true });
     }
-  }, []);
+  }, [phone, desktopSidebar.collapsed]);
+
+  useEffect(() => {
+    const shortcut = (event: KeyboardEvent) => {
+      if (
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.altKey ||
+        event.shiftKey ||
+        !(event.metaKey || event.ctrlKey) ||
+        event.key.toLowerCase() !== "b" ||
+        document.querySelector('[aria-modal="true"]')
+      )
+        return;
+      event.preventDefault();
+      if (!event.repeat) toggleWorkspaceMenu();
+    };
+    document.addEventListener("keydown", shortcut);
+    return () => document.removeEventListener("keydown", shortcut);
+  }, [toggleWorkspaceMenu]);
 
   useEffect(() => {
     const sw = navigator.serviceWorker;
@@ -378,10 +413,17 @@ function AppShell() {
       <div
         className={desktopSidebar.collapsed ? "app sidebar-collapsed" : "app"}
         ref={appRef}
+        style={{ "--sidebar-preferred": sidebarWidth + "px" } as CSSProperties}
         onClickCapture={recordTelemetryEvent}
       >
         {!hasActiveWs && toasts}
         <WorkspaceDialogAlertHost activeWsId={activeWsId} onSelectWorkspace={onSelectWorkspace} />
+        <MobileMenuButton
+          activeWsId={activeWsId}
+          expanded={phone ? sidebarOpen : !desktopSidebar.collapsed}
+          compact={!phone && sidebarWidth > 0 && sidebarWidth < SIDEBAR_DEFAULT}
+          onClick={toggleWorkspaceMenu}
+        />
         {(sidebarOpen || sidebarShield) && (
           <div
             className={`sidebar-overlay${sidebarOpen ? "" : " closing"}`}
@@ -392,7 +434,6 @@ function AppShell() {
           className={`sidebar${sidebarOpen ? " sidebar-open" : ""}`}
           ref={sidebarRef}
           id="workspace-sidebar"
-          style={{ width: sidebarWidth }}
         >
           <SidebarPane
             activeWsId={activeWsId}
@@ -422,11 +463,18 @@ function AppShell() {
           aria-valuenow={sidebarWidth}
           tabIndex={0}
           onPointerDown={(event) => {
-            if (event.button === 0) event.currentTarget.setPointerCapture(event.pointerId);
+            if (event.button !== 0) return;
+            // Snapping the sidebar shut removes its box while the handle keeps capture.
+            const handle = event.currentTarget;
+            dragOrigin.current =
+              handle.getBoundingClientRect().left +
+              handle.offsetWidth / 2 -
+              (sidebarRef.current?.offsetWidth ?? 0);
+            handle.setPointerCapture(event.pointerId);
           }}
           onPointerMove={(event) => {
             if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
-            const rawWidth = event.clientX - appRef.current!.getBoundingClientRect().left;
+            const rawWidth = Math.round(event.clientX - dragOrigin.current);
             setDesktopSidebar((sidebar) =>
               rawWidth < SIDEBAR_SNAP
                 ? { ...sidebar, collapsed: true }
@@ -451,10 +499,8 @@ function AppShell() {
           appRef={appRef}
           activeWsId={activeWsId}
           selectedWsId={selectedWsId}
-          sidebarWidth={sidebarWidth}
           boardProjectId={boardProjectId}
           openBoard={openBoard}
-          openWorkspaceMenu={openWorkspaceMenu}
           openWorkspace={openWorkspace}
           selectWorkspace={selectWorkspace}
           openAddAgent={openAddAgent}

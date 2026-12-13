@@ -97,7 +97,7 @@ export const SNAPSHOT_SELECTORS = [
   ".app",
   ".sidebar",
   ".main-panel",
-  ".panel-header",
+  ".chat-header",
   ".messages",
   ".messages-content",
   ".input-area",

@@ -1,12 +1,12 @@
-import { useCallback, useLayoutEffect, useRef, useState } from "react";
+import { type ReactNode, useCallback, useLayoutEffect, useRef, useState } from "react";
 
 export interface SegmentedOption<T extends string> {
   value: T;
-  label: string;
+  label: ReactNode;
   title?: string;
 }
 
-/** Reuses `.bp-views` with a compositor-only sliding `.bp-thumb` indicator. */
+/** Only contiguous selections can share a thumb. Disjoint selections keep per-button fills. */
 export function SegmentedControl<T extends string>({
   label,
   value,
@@ -58,22 +58,26 @@ export function SegmentedControl<T extends string>({
     if (!group || typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(() => measure(false));
     ro.observe(group);
+    // Labels can change size within a fixed-width, scrollable selector.
+    for (const button of group.querySelectorAll("button"))
+      ro.observe(button, { box: "border-box" });
     return () => ro.disconnect();
-  }, [measure]);
+  }, [measure, options]);
 
   return (
     <div
       ref={groupRef}
-      className={`bp-views${thumb ? " has-thumb" : ""}${className ? ` ${className}` : ""}`}
+      className={`segmented${thumb ? " has-thumb" : ""}${className ? ` ${className}` : ""}`}
       role="group"
       aria-label={label}
     >
       {thumb && (
         <span
-          className="bp-thumb"
+          className="segmented-thumb"
           aria-hidden="true"
           style={{
-            transform: `translateX(${thumb.left}px) scaleX(${thumb.width})`,
+            transform: `translateX(${thumb.left}px)`,
+            width: thumb.width,
             ...(thumb.animate ? {} : { transition: "none" }),
           }}
         />

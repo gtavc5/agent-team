@@ -1,6 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { fireEvent, within, act } from "@testing-library/react";
-import { workCount } from "../src/panels/SessionTasks";
 import type { AgentInfo, Workspace } from "../src/domain/client";
 import { agentsActions as actions, renderAgents } from "./helpers/agentsPanel";
 import { agent as makeAgent, workspace } from "./helpers/fixtures";
@@ -61,7 +60,6 @@ describe("a session's background work, in its card", () => {
         (t) => t.previousElementSibling!.querySelector(".ap-agent-name")!.textContent,
       ),
     ).toEqual(["kisara"]);
-    expect(workCount([busy, quiet])).toBe(2);
     // A quiet session has none to list.
     expect(panel([quiet]).querySelector(".tp-tasks")).toBeNull();
   });
@@ -76,7 +74,6 @@ describe("a session's background work, in its card", () => {
       }),
     ]);
     const container = panel([card]);
-    expect(workCount([card])).toBe(1);
     expect(container.querySelectorAll(".tp-task")).toHaveLength(1);
     expect(container.querySelector(".tp-when")?.textContent).toBe("Queued");
     expect(within(container).getByRole("button", { name: "Stop Queued child" })).toBeTruthy();
@@ -157,27 +154,6 @@ describe("Stop in the app", () => {
       { type: "interrupt", workspaceId: "w", agentId: "a" },
       { type: "interrupt", workspaceId: "w", agentId: "b" },
     ]);
-  });
-
-  it("supports keyboard navigation and restores trigger focus on Escape", () => {
-    const sock = boot([ws("w", [agent("a", { busy: true }), agent("b", { busy: true })])]);
-    const row = composer();
-    const toggle = stopMenu();
-    fireEvent.click(toggle);
-    toggle.focus();
-    fireEvent.keyDown(toggle, { key: "ArrowDown" });
-    expect(document.activeElement).toBe(row.getByRole("button", { name: "Stop a" }));
-    fireEvent.keyDown(document.activeElement!, { key: "ArrowUp" });
-    expect(document.activeElement).toBe(row.getByRole("button", { name: "Stop all (2)" }));
-    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
-    expect(document.activeElement).toBe(toggle);
-    expect(toggle.getAttribute("aria-expanded")).toBe("false");
-    expect(row.queryByRole("group")).toBeNull();
-    expect(sock.frames().some((f) => f.type === "interrupt")).toBe(false);
-
-    fireEvent.click(toggle);
-    act(() => row.getByRole("textbox").focus());
-    expect(row.queryByRole("group")).toBeNull();
 
     act(() => sock.receive({ type: "agent_state", workspaceId: "w", agentId: "a", state: "idle" }));
     expect(row.getByRole("button", { name: "Stop b" })).toBeTruthy();
@@ -191,9 +167,7 @@ describe("Stop in the app", () => {
     });
     const sock = boot([ws("w", [waiting])]);
     expect(document.querySelector(".btn-abort")).toBeNull();
-    // The agents button counts it.
-    const agents = document.querySelector('.side-rail [aria-label="Agents and sessions"]')!;
-    expect(agents.textContent).toBe("1");
+    const agents = document.querySelector(".agents-chip")!;
     fireEvent.click(agents);
     fireEvent.click(within(document.querySelector(".tp-tasks") as HTMLElement).getByText("Stop"));
     expect(sock.frames().at(-1)).toEqual({

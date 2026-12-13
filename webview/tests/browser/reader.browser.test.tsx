@@ -118,10 +118,14 @@ it("keeps the reader's anchor through keyboard resize and an older page", async 
     historyPage(chat.id, history(20, 20), { hasMore: true });
     await bottom(scroll);
     const fullHeight = scroll.clientHeight;
+    const rail = get(".header-rail");
+    expect(box(rail).height).toBeGreaterThan(0);
     await resize(innerHeight - 260);
+    expect(box(rail).height).toBe(0);
     expect(scroll.clientHeight).toBeLessThan(fullHeight);
     await bottom(scroll);
     await resize(innerHeight);
+    expect(box(rail).height).toBeGreaterThan(0);
     await scrollAndPaint(scroll, 0);
     const offset = rowOffset(scroll, row("m20"));
     get("textarea").focus({ preventScroll: true });
@@ -493,6 +497,8 @@ it("retries the cursor for a missing reader anchor after reconnect without follo
   const next = reconnect(sock, [chat]);
   await expect.poll(() => requests(next).length).toBe(1);
   show(next);
+  // Let the newest page paint at the top of its spacer before backfill arrives.
+  await scrollAndPaint(scroll, 0);
   expect(requests(next)).toHaveLength(1);
   scrollTo(scroll, scroll.scrollHeight);
   expect(get(".jump-latest")).toBeNull();
@@ -653,6 +659,7 @@ it("lets the reader cancel a pending quote seek and focus the actual search resu
   expect([...document.querySelectorAll(".message-highlight")]).toEqual([row("m7")]);
   expect(document.activeElement).not.toBe(row("m7"));
   expectVisibleRow(scroll, "m7");
+  await click(get(".mobile-menu-btn"));
   await expect.element(search).toHaveValue("needle");
   await expect.element(page.elementLocator(get(".search-results"))).toBeVisible();
   await search.fill("");

@@ -523,7 +523,7 @@ export function ContextTimelinePane({
           )}
         </div>
         {tooltipStep && tooltip && (
-          <div className="ctx-tip ctx-tnum" style={{ left: tooltip.left, top: 8 }}>
+          <div className="ctx-tip tnum" style={{ left: tooltip.left, top: 8 }}>
             <div className="ctx-tip-head">
               <span>
                 {showTurns && tooltipStep.turn !== null

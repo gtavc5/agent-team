@@ -247,31 +247,26 @@ export function SessionOverviewCards({
             </>
           }
           trailing={
-            cacheHitPercent && (
-              <span className="ctx-sec-sub ctx-tnum">Cache hit {cacheHitPercent}</span>
-            )
+            cacheHitPercent && <span className="ctx-sec-sub tnum">Cache hit {cacheHitPercent}</span>
           }
         />
         <div className="ctx-hero">
           <div>
-            <span className="ctx-hero-num ctx-tnum">
-              {formatTokenCount(summary.cumulativeTotal)}
-            </span>
-            <span className="ctx-hero-cap ctx-tnum">cumulative total</span>
+            <span className="ctx-hero-num tnum">{formatTokenCount(summary.cumulativeTotal)}</span>
+            <span className="ctx-hero-cap tnum">cumulative total</span>
           </div>
-          <div className="ctx-hero-right ctx-tnum">
+          <div className="ctx-hero-right tnum">
             <strong>
               {summary.livePromptTokens !== null ? formatTokenCount(summary.livePromptTokens) : "—"}
             </strong>
             {heroWindowSuffix}
           </div>
         </div>
-        <div className="ctx-meter" aria-hidden="true">
+        <div className="meter ctx-meter" aria-hidden="true">
           {summary.cumulativeTotal > 0 &&
             meterSegments.map(({ tokens, color, title }) => (
               <span
                 key={title}
-                className="ctx-meter-seg"
                 style={{ width: `${(tokens / summary.cumulativeTotal) * 100}%`, background: color }}
                 title={title}
               />
@@ -281,8 +276,8 @@ export function SessionOverviewCards({
           {tokenTiles.map(([borderColor, tileName, tileValue, tileSubtitle, subtitleClass]) => (
             <div key={tileName} className="ctx-tile" style={{ borderLeftColor: borderColor }}>
               <span className="ctx-tile-name">{tileName}</span>
-              <span className="ctx-tile-val ctx-tnum">{tileValue}</span>
-              <span className={subtitleClass ?? "ctx-tile-sub ctx-tnum"}>{tileSubtitle}</span>
+              <span className="ctx-tile-val tnum">{tileValue}</span>
+              <span className={subtitleClass ?? "ctx-tile-sub tnum"}>{tileSubtitle}</span>
             </div>
           ))}
         </div>
@@ -293,7 +288,7 @@ export function SessionOverviewCards({
           subtitle={timingSubtitle}
           trailing={
             <span
-              className="ctx-sec-sub ctx-tnum ctx-tps"
+              className="ctx-sec-sub tnum ctx-tps"
               title={timing.tpsBasis ? `Basis: ${timing.tpsBasis}` : undefined}
             >
               {timing.tps !== null ? `TPS ${Math.round(timing.tps)} tok/s` : "TPS —"}
@@ -316,10 +311,10 @@ export function SessionOverviewCards({
                     <span className="ctx-tg-name" title={bucket.name}>
                       {bucket.name}
                     </span>
-                    <span className="ctx-tg-sub ctx-tnum" title={bucket.subtitle}>
+                    <span className="ctx-tg-sub tnum" title={bucket.subtitle}>
                       {bucket.subtitle}
                     </span>
-                    <span className="ctx-tg-pct ctx-tnum">
+                    <span className="ctx-tg-pct tnum">
                       {isPartialTiming
                         ? "—"
                         : (formatPercentage(bucket.durationMs, totalActiveMs) ?? "—")}

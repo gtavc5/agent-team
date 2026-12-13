@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import type { RawViewRequest } from "../ui/planSource";
 import { splitFileRef, type FileOpenOptions, type FileRef } from "../ui/fileRef";
 import type { RailItem } from "./Rail";
+import { panelWidth } from "./SidePanel";
 import type { Project, Workspace } from "../domain/client";
 import { recordTelemetry } from "../ui/telemetry";
 import { PHONE } from "../ui/viewportFacts";
@@ -49,14 +50,12 @@ export function useWorkspacePanels({
   activeWsId,
   activeWs,
   activeProject,
-  sidebarWidth,
   boardProjectId,
   openBoard,
 }: {
   activeWsId: string | null;
   activeWs: Workspace | undefined;
   activeProject: Project | undefined;
-  sidebarWidth: number;
   boardProjectId: string | null;
   openBoard: (id: string) => void;
 }) {
@@ -134,7 +133,11 @@ export function useWorkspacePanels({
     writeSetting("panelDock", panelPinned ? "0" : "1");
     setPanelPinned(!panelPinned);
   }, [panelPinned]);
-  function panelItem(id: PanelId, label: string, extra?: Pick<RailItem, "quiet">): RailItem {
+  function panelItem(
+    id: Exclude<PanelId, "agents">,
+    label: string,
+    extra?: Pick<RailItem, "quiet">,
+  ): RailItem {
     const visible = !activeRawView && openPanel === id;
     return {
       id,
@@ -159,7 +162,6 @@ export function useWorkspacePanels({
           },
         ]
       : []),
-    panelItem("agents", "Agents and sessions"),
     panelItem("files", "Files"),
     panelItem("changes", "Changes", { quiet: true }),
     panelItem("stats", "Session context"),
@@ -178,7 +180,6 @@ export function useWorkspacePanels({
     pinned: panelPinned,
     maximized: panelMax,
     inert: !!activeRawView,
-    inset: sidebarWidth,
     onPin: togglePin,
     onMaximize: toggleMax,
     onClose: closePanel,
@@ -192,7 +193,12 @@ export function useWorkspacePanels({
     onWidth: setFilesWidth,
   };
 
+  const panelStyle = {
+    "--panel-target":
+      openPanel === "agents" ? panelWidth("list", listWidth) : panelWidth("wide", filesWidth),
+  } as CSSProperties;
   return {
+    panelStyle,
     openPanel,
     activeRawView,
     openRawView,

@@ -68,7 +68,6 @@ export function useAsideScope(args: {
 export function AsideComposerBar({
   asideScope,
   resolvedAside,
-  isDraftAside,
   asideFrozen,
   projectSealed,
   anchorMessageId,
@@ -80,7 +79,6 @@ export function AsideComposerBar({
 }: {
   asideScope: AsideScope;
   resolvedAside?: Workspace;
-  isDraftAside: boolean;
   asideFrozen: boolean;
   projectSealed: boolean;
   anchorMessageId?: string;
@@ -90,6 +88,46 @@ export function AsideComposerBar({
   onTogglePicker: (open: boolean) => void;
   onExitAsideScope: () => void;
 }) {
+  const chips =
+    asideScope.kind === "draft"
+      ? asideScope.picks.map((pick) => (
+          <button
+            key={pick.model}
+            type="button"
+            className="aside-scope-chip"
+            title={`${pick.name} (${shortModel(pick.model)})`}
+            onClick={() => onTogglePicker(!asideScope.pickerOpen)}
+          >
+            <Avatar avatar={pick.avatar} color={pick.color} name={pick.name} size={18} inline />
+            <span className="aside-scope-chip-name">{shortModel(pick.model)}</span>
+            {pick.contextMode === "fork" && (
+              <span className="aside-scope-chip-context">(fork)</span>
+            )}
+          </button>
+        ))
+      : resolvedAside!.agents.map((a) => {
+          const isSelected = asideScope.targetAgentId === a.id;
+          const isStreaming = agentQueues(a) || (!!a.busy && a.lastStreamAt != null);
+          return (
+            <button
+              key={a.id}
+              type="button"
+              className={`aside-scope-chip${isSelected ? " active" : ""}`}
+              aria-pressed={isSelected}
+              title={isSelected ? `Clear reply target ${a.name}` : `Reply to ${a.name}`}
+              onClick={() => onSelectAsideAgent(isSelected ? null : a.id)}
+            >
+              <span className="aside-scope-avatar">
+                <AgentAvatar agent={a} size={18} inline />
+                {isStreaming && <span className="aside-scope-dot" aria-hidden="true" />}
+              </span>
+              <span className="aside-scope-chip-name">{shortModel(a.model)}</span>
+              {resolvedAside?.aside?.advisors[a.id]?.contextMode === "fork" && (
+                <span className="aside-scope-chip-context">(fork)</span>
+              )}
+            </button>
+          );
+        });
   return (
     <div className="aside-scope-strip" role="region" aria-label="Aside composer scope">
       <button
@@ -103,57 +141,23 @@ export function AsideComposerBar({
         ↳
       </button>
       <div className="aside-scope-chips">
-        {isDraftAside
-          ? asideScope.kind === "draft" &&
-            asideScope.picks.map((pick) => (
-              <button
-                key={pick.model}
-                type="button"
-                className="aside-scope-chip"
-                title={`${pick.name} (${shortModel(pick.model)})`}
-                onClick={() => onTogglePicker(!asideScope.pickerOpen)}
-              >
-                <Avatar avatar={pick.avatar} color={pick.color} name={pick.name} size={18} inline />
-                <span className="aside-scope-chip-name">{shortModel(pick.model)}</span>
-                {pick.contextMode === "fork" && (
-                  <span className="aside-scope-chip-context">(fork)</span>
-                )}
-              </button>
-            ))
-          : resolvedAside!.agents.map((a) => {
-              const isSelected = asideScope.kind === "live" && asideScope.targetAgentId === a.id;
-              const isStreaming = agentQueues(a) || (!!a.busy && a.lastStreamAt != null);
-              return (
-                <button
-                  key={a.id}
-                  type="button"
-                  className={`aside-scope-chip${isSelected ? " active" : ""}`}
-                  aria-pressed={isSelected}
-                  title={isSelected ? `Clear reply target ${a.name}` : `Reply to ${a.name}`}
-                  onClick={() => onSelectAsideAgent(isSelected ? null : a.id)}
-                >
-                  <AgentAvatar agent={a} size={18} inline />
-                  <span className="aside-scope-chip-name">{shortModel(a.model)}</span>
-                  {resolvedAside?.aside?.advisors[a.id]?.contextMode === "fork" && (
-                    <span className="aside-scope-chip-context">(fork)</span>
-                  )}
-                  {isStreaming && <span className="aside-scope-dot" aria-hidden="true" />}
-                </button>
-              );
-            })}
-        {!asideFrozen && !projectSealed && (
-          <button
-            type="button"
-            className={`aside-scope-add${asideScope.pickerOpen ? " active" : ""}`}
-            aria-label="Add or remove models"
-            aria-expanded={asideScope.pickerOpen}
-            title="Add or remove models"
-            disabled={inviting}
-            onClick={() => onTogglePicker(!asideScope.pickerOpen)}
-          >
-            <Icon name="plus" />
-          </button>
-        )}
+        {chips.slice(0, -1)}
+        <div className="aside-scope-tail">
+          {chips.at(-1)}
+          {!asideFrozen && !projectSealed && (
+            <button
+              type="button"
+              className={`aside-scope-add${asideScope.pickerOpen ? " active" : ""}`}
+              aria-label="Add or remove models"
+              aria-expanded={asideScope.pickerOpen}
+              title="Add or remove models"
+              disabled={inviting}
+              onClick={() => onTogglePicker(!asideScope.pickerOpen)}
+            >
+              <Icon name="plus" />
+            </button>
+          )}
+        </div>
       </div>
       <div className="aside-scope-actions">
         <kbd className="aside-scope-esc" aria-hidden="true">

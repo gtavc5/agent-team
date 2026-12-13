@@ -4,6 +4,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { cdp, page, userEvent } from "vitest/browser";
 import type {} from "@vitest/browser-playwright";
 import { DiagramCache, DiagramCacheContext, DiagramCacheScope } from "../../src/chat/diagramCache";
+import { ImageLightbox } from "../../src/chat/ImageLightbox";
 import { MdBlock } from "../../src/chat/markdown";
 import { MessageItem } from "../../src/chat/messages";
 import { TranscriptChoiceScope } from "../../src/chat/transcriptChoices";
@@ -118,7 +119,7 @@ it.each(viewports)(
       agent("a"),
       agent("b", { name: longText, model: `p/${longText}`, isDefault: false }),
     ];
-    const lead = workspace("lead", { agents, projectLink });
+    const lead = workspace("lead", { name: longText, agents, projectLink });
     const boardProject = project("p", { name: "Workbench", objectives });
     const commands = [
       { name: "review", description: "Review", argumentHint: "" },
@@ -167,7 +168,20 @@ it.each(viewports)(
     const changes = page.getByRole("complementary", { name: "Changes", exact: true });
     await expect.element(changes).toBeVisible();
     const changesPanel = get(".files-panel", changes.element());
-    const loadingBar = bounds(get(".fp-bar", changesPanel));
+    const toolbar = get(".fp-bar", changesPanel);
+    // Measure after the sheet entrance, before releasing the pending file list.
+    await Promise.all(
+      changes
+        .element()
+        .getAnimations({ subtree: true })
+        .filter((animation) => animation instanceof CSSTransition)
+        .map((animation) => animation.finished),
+    );
+    const loadingBar = bounds(toolbar);
+    const subtitle = get(".side-panel-sub", changes.element());
+    const firstAction = changes.getByRole("button").first().element();
+    expect(subtitle.scrollWidth).toBeGreaterThan(subtitle.clientWidth);
+    expect(box(firstAction).left - box(subtitle).right).toBeGreaterThanOrEqual(8);
     expect(loadingBar.height).toBeGreaterThan(0);
     const diffFileRow = { path: "src/a.ts", status: "modified", added: 1, removed: 7 } as const;
     changesReply.resolve(jsonReply(changesAt("/repo", [diffFileRow])));
@@ -205,7 +219,7 @@ it.each(viewports)(
     (boardRail.element() as HTMLElement).focus();
     await focused(boardRail);
     // Windows Server CI defaults to prefers-reduced-motion: reduce; force normal
-    // motion and observe transitionrun so a slow frame cannot outrun a 130 ms fade.
+    // motion and observe transitionrun so a slow frame cannot outrun the fade.
     await emulateMotion("no-preference");
     const transitions: string[] = [];
     const onTransition = (event: TransitionEvent) => {
@@ -343,6 +357,15 @@ it.each(viewports)(
       const bar = get(barSelector, host);
       try {
         if (width === 1280 && barSelector === ".fp-bar") bar.style.width = "300px";
+        if (barSelector === ".fp-bar") {
+          const path = get(".fp-path", bar);
+          const action = within.getByTitle("Copy path");
+          await action.hover();
+          expect(path.scrollWidth).toBeGreaterThan(path.clientWidth);
+          expect(box(action.element()).left - box(get("bdi", path)).right).toBeGreaterThanOrEqual(
+            8,
+          );
+        }
         for (const control of bar.querySelectorAll(".fp-btn, .bn-path, .fp-path")) {
           expectHorizontalFit(box(control), box(bar));
           if (control.matches(".fp-path, .bn-path"))
@@ -547,6 +570,7 @@ it("keeps a background extension request reachable above the phone composer and 
 
 it("stacks phone side-panel sheets above Jump to latest and below toasts without horizontal overflow", async () => {
   await themedViewport(390, 740, "dark");
+  await emulateMotion("reduce");
   stubWorkbenchFiles();
   const worker = workspace("worker", {
     agents: [
@@ -578,18 +602,31 @@ it("stacks phone side-panel sheets above Jump to latest and below toasts without
   for (const [buttonName, panelName] of [
     ["Agents and sessions", "Agents"],
     ["Files", "Files"],
+    ["Changes", "Changes"],
   ] as const) {
-    await page.getByRole("button", { name: buttonName, exact: true }).first().click();
+    await button(buttonName).click();
     const panel = page.getByRole("complementary", { name: panelName, exact: true });
     await expect.element(panel).toBeVisible();
     const el = panel.element();
-    expect(bounds(el)).toMatchObject({ x: 0, width: 390 });
+    if (panelName === "Files") await expect.element(panel.getByText(imageName)).toBeVisible();
+    const rect = box(el);
+    expect(rect.left).toBeGreaterThan(0);
+    expect(rect.left).toBeCloseTo(innerWidth - rect.right, 1);
+    expect(rect.left).toBeCloseTo(innerHeight - rect.bottom, 1);
+    if (panelName === "Changes") {
+      expect(rect.top).toBeGreaterThan(rect.left);
+      expect(rect.height).toBeGreaterThan(innerHeight * 0.8);
+    } else {
+      expect(rect.height).toBeLessThan(innerHeight * 0.5);
+    }
+    expect(hits(get(".side-panel-close", el))).toBe(true);
     if (panelName === "Agents") {
       expect(get(".ap-session-flat", el)).toBeTruthy();
       expect(el.querySelector(".ap-session-head")).toBeNull();
     }
     expectNoHorizontalOverflow(0, el, get(".side-panel-body", el));
-    expect(hits(el, jumpRect)).toBe(true);
+    // A short directory can end below Jump. Its scrim still intercepts that tap.
+    expect(hits(el, jumpRect) || hits(get(".sheet-scrim"), jumpRect)).toBe(true);
     expect(hits(jump.element(), jumpRect)).toBe(false);
     receive({ type: "error", message: "Toast pierces sheet" });
     expect(hits(get(".error-toast"))).toBe(true);
@@ -598,6 +635,33 @@ it("stacks phone side-panel sheets above Jump to latest and below toasts without
     await expect.element(panel).not.toBeInTheDocument();
   }
 });
+
+it.each(["light", "dark"])(
+  "centres the phone lightbox and keeps its title legible in %s",
+  async (theme) => {
+    await themedViewport(375, 812, theme);
+    await emulateMotion("reduce");
+    const src = `data:image/svg+xml,${encodeURIComponent(imageBytes)}`;
+    render(<ImageLightbox src={src} alt={imageName} onClose={noop} />);
+    const dialog = page.getByRole("dialog", { name: imageName });
+    const img = dialog.getByRole("img").element() as HTMLImageElement;
+    await img.decode();
+    const frame = box(img);
+    expect(frame.width).toBeGreaterThan(0);
+    expect(frame.width).toBeLessThan(innerWidth);
+    expect((frame.left + frame.right) / 2).toBeCloseTo(innerWidth / 2, 0);
+    expect(Math.abs((frame.top + frame.bottom) / 2 - innerHeight / 2)).toBeLessThan(
+      innerHeight * 0.05,
+    );
+    const overlay = getComputedStyle(dialog.element().parentElement!).backgroundColor;
+    const title = getComputedStyle(get(".lightbox-title")).color;
+    const behind = theme === "light" ? "black" : "white";
+    expect(paintedContrast(behind, [behind, overlay])).toBeGreaterThan(4.5);
+    expect(paintedContrast(title, [behind, overlay])).toBeGreaterThanOrEqual(4.5);
+    expect(hits(button("Close", dialog).element())).toBe(true);
+    expectNoHorizontalOverflow(0, dialog.element());
+  },
+);
 
 function DiagramMessage({ children }: { children: ReactNode }) {
   return (

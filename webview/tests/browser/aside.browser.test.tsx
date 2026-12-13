@@ -11,6 +11,8 @@ import type {
 import { initFrame } from "../fakeSocket";
 import {
   box,
+  bounds,
+  centerY,
   cleanupSocketApp,
   emulateMotion,
   emulateTouch,
@@ -84,6 +86,31 @@ function expectHittable(element: Element) {
   expectInViewport(element);
   expect(Math.min(rect.width, rect.height)).toBeGreaterThan(0);
   expect(hits(element, rect)).toBe(true);
+}
+
+function expectSeparateTargets(controls: Element[], expanded: Element[]) {
+  // Compare the hit boxes, including outward touch padding, not just visible marks.
+  const targets = controls.map((el) => {
+    expectHittable(el);
+    const r = box(el);
+    const after = getComputedStyle(el, "::after");
+    const left = r.left + (parseFloat(after.left) || 0);
+    const top = r.top + (parseFloat(after.top) || 0);
+    const right = r.right - (parseFloat(after.right) || 0);
+    const bottom = r.bottom - (parseFloat(after.bottom) || 0);
+    if (expanded.includes(el)) {
+      expect(Math.min(right - left, bottom - top)).toBeGreaterThanOrEqual(40);
+      for (const x of [left + 1, right - 1])
+        for (const y of [top + 1, bottom - 1])
+          expect(el.contains(document.elementFromPoint(x, y))).toBe(true);
+    }
+    return { left, right, top, bottom };
+  });
+  for (const [i, a] of targets.entries())
+    for (const b of targets.slice(i + 1))
+      expect(a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top).toBe(
+        true,
+      );
 }
 
 function asideInfo(
@@ -245,6 +272,118 @@ afterEach(async () => {
 });
 
 describe("Aside in the browser", () => {
+  it.each(themes.flatMap((theme) => [320, 375, 390, 430, 1280].map((width) => ({ theme, width }))))(
+    "keeps the Aside composer controls on their rows ($width $theme)",
+    async ({ theme, width }) => {
+      const mobile = width < 768;
+      await emulateMotion("reduce");
+      await themedViewport(width, 844, theme);
+      if (mobile) await emulateTouch(true);
+      const { parent, aside, anchor } = buildScenario();
+      const long = [
+        "gpt-6.3-astra[1m]",
+        "antigravity-acp/gemini-4-neon",
+        "gemini-4-hydrogen",
+        "gemini-4-nitrogen",
+      ];
+      const short = ["claude-opus-5-5", "claude-sonnet-5-5", "gpt-5.4"];
+      parent.agents[0].model = long[1];
+      const sock = await bootBrowserAside({ parent, asides: [aside], history: [anchor] });
+      await pressEl(get(".aside-card-body"), mobile);
+      const strip = get(".aside-scope-strip");
+      const recv = socketReceiver(sock, aside.id);
+      function show(ids: string[], fork: boolean, streaming = false) {
+        const agents = ids.map((model, i) =>
+          adv("adv" + (i + 1), presets[i].name, {
+            model,
+            avatar: presets[i].avatar,
+            ...(i === 1 && streaming ? { busy: true, lastStreamAt: 100 } : {}),
+          }),
+        );
+        recv.receive({
+          type: "workspace_updated",
+          workspace: {
+            ...aside,
+            agents,
+            aside: asideInfo(parent.id, anchor.id, {
+              advisors: !fork
+                ? {}
+                : { adv2: { agentId: "adv2", contextMode: "fork", readOnlyEnforcement: "hard" } },
+            }),
+          },
+        });
+      }
+      const geometry = () => [strip, ...strip.querySelectorAll("button")].map(bounds);
+      for (const { ids, fork, wrapBelow } of [
+        { ids: long.slice(0, 1), fork: false, wrapBelow: 0 },
+        { ids: long.slice(0, 2), fork: true, wrapBelow: 375 },
+        { ids: short, fork: false, wrapBelow: 390 },
+        { ids: long.slice(0, 3), fork: true, wrapBelow: 768 },
+        { ids: long, fork: true, wrapBelow: 768 },
+        { ids: long, fork: false, wrapBelow: 768 },
+      ]) {
+        show(ids, fork);
+        await document.fonts.ready;
+        await nextPaint();
+        const chips = [...strip.querySelectorAll(".aside-scope-chip")];
+        expect(chips).toHaveLength(ids.length);
+        const jump = get(".aside-scope-jump", strip);
+        const close = get(".aside-scope-close", strip);
+        const add = get(".aside-scope-add", strip);
+        const rows = chips.map((chip) => centerY(box(chip)));
+        const single = width >= wrapBelow;
+        if (single) expect(new Set(rows).size).toBe(1);
+        else {
+          expect(rows.at(-1)).toBeGreaterThan(rows[0]);
+          expect(new Set(rows).size).toBeLessThanOrEqual(width === 320 && ids.length === 4 ? 3 : 2);
+          if (ids.length === 4 && width >= 375) {
+            expect(rows[0]).toBe(rows[1]);
+            expect(rows[2]).toBe(rows[3]);
+          }
+        }
+        expect(centerY(box(jump))).toBe(rows[0]);
+        expect(centerY(box(close))).toBe(rows[0]);
+        expect(centerY(box(add))).toBe(rows.at(-1));
+        expectNoHorizontalOverflow(0, document.documentElement, strip, get(".aside-scope-chips"));
+        const controls = [jump, ...chips, add, close];
+        if (mobile) {
+          expect(box(jump).width).toBeGreaterThanOrEqual(28);
+          expect(box(close).width).toBeGreaterThanOrEqual(32);
+          expect(box(add).width).toBeGreaterThanOrEqual(30);
+          for (const el of controls) {
+            expect(box(el).height).toBeGreaterThanOrEqual(el === jump || el === add ? 30 : 32);
+            expect(box(el).height).toBeLessThanOrEqual(34);
+          }
+        }
+        expectSeparateTargets(controls, mobile ? [jump, close] : []);
+        for (const label of strip.querySelectorAll<HTMLElement>(
+          ".aside-scope-chip-name,.aside-scope-chip-context",
+        )) {
+          expectLegible(label);
+          if ((single && ids.length !== 2) || !mobile || label.textContent === "(fork)")
+            expect(label.scrollWidth).toBe(label.clientWidth);
+        }
+        if (ids.length === 2) {
+          expect(get(".aside-scope-chip-context", strip).textContent).toBe("(fork)");
+          await pressEl(chips[1], mobile);
+          expectLegible(get(".aside-scope-chip.active .aside-scope-chip-context"));
+          const before = geometry();
+          show(ids, fork, true);
+          await nextPaint();
+          const dot = get(".aside-scope-dot", strip);
+          expect(geometry()).toEqual(before);
+          expect(
+            paintedContrast(getComputedStyle(dot).backgroundColor, backgrounds(chips[1])),
+          ).toBeGreaterThanOrEqual(4.5);
+          show(ids, fork);
+          await nextPaint();
+          expect(strip.querySelector(".aside-scope-dot")).toBeNull();
+          expect(geometry()).toEqual(before);
+        }
+      }
+    },
+  );
+
   it.each(
     themes.flatMap((theme) => [
       { width: 1280, height: 800, theme, mobile: false },

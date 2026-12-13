@@ -37,16 +37,31 @@
   border: 1px solid var(--border);
   color: var(--text-muted);
 }
+.chat-lane {
+  container: transcript / inline-size;
+  border-radius: var(--island-radius);
+  border: 1px solid var(--island-border);
+  background: var(--island-bg);
+  box-shadow: var(--island-shadow);
+  backdrop-filter: var(--glass-filter);
+}
 .messages {
+  min-height: 0;
+  min-width: 0;
   flex: 1;
   overflow-y: auto;
   overflow-x: hidden;
   scrollbar-gutter: stable;
-  padding: 12px 0 16px;
+  padding: 8px 0 12px;
   display: flex;
   flex-direction: column;
 }
 .messages-content {
+  min-width: 0;
+  & > * {
+    flex-shrink: 0;
+    min-width: 0;
+  }
   display: flex;
   flex: none;
   flex-direction: column;
@@ -58,7 +73,11 @@
   display: flex;
   gap: var(--chat-gutter-gap);
   padding: 8px var(--chat-gutter-x);
-  line-height: 1.55;
+  line-height: 1.58;
+  /* Keep virtualized text rows on the same grid as integral scroll offsets. */
+  & :is(.message-header, .message-content) {
+    line-height: round(nearest, 1.58em, 1px);
+  }
   &:hover .message-actions button {
     opacity: 1;
   }
@@ -81,7 +100,8 @@
     inset: 0;
     pointer-events: none;
     background: var(--bg-highlight);
-    animation: var(--motion-animation, highlight-release) 300ms var(--ease-out) 1000ms forwards;
+    animation: var(--motion-animation, highlight-release) var(--motion-slow) var(--ease-out) 1000ms
+      forwards;
   }
 }
 
@@ -111,6 +131,16 @@
 }
 :is(.message-user, .message-agent) .message-header {
   flex-wrap: nowrap;
+}
+/* A pinned panel can give the desktop reader less room than a phone. */
+@container transcript (max-width: 320px) {
+  :is(.message-user, .message-agent) .message-header {
+    flex-wrap: wrap;
+    row-gap: 2px;
+    & .message-author {
+      max-width: 100%;
+    }
+  }
 }
 .message-author {
   font-size: 13px;
@@ -301,9 +331,9 @@
   color: var(--text-muted);
   opacity: 0;
   transition:
-    opacity var(--motion-fade) var(--ease-out),
-    border-color var(--motion-quick) var(--ease-out),
-    scale var(--motion-press) var(--ease-out);
+    opacity var(--motion-std) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out),
+    scale var(--motion-fast) var(--ease-out);
   &:focus-visible {
     opacity: 1;
   }
@@ -399,7 +429,7 @@
   flex-shrink: 0;
 }
 .history-cold-reveal .spinner {
-  transition: opacity var(--motion-quick) var(--ease-out);
+  transition: opacity var(--motion-fast) var(--ease-out);
   @starting-style {
     opacity: 0.65;
   }
@@ -454,7 +484,7 @@
     }
   }
   & img {
-    max-width: 300px;
+    max-width: min(100%, 300px);
     max-height: 200px;
     display: block;
     object-fit: contain;
@@ -476,7 +506,7 @@
   &:is(button) {
     width: 100%;
     text-align: left;
-    transition: background-color var(--motion-quick) var(--ease-out);
+    transition: background-color var(--motion-fast) var(--ease-out);
     &:hover {
       background: color-mix(in srgb, var(--text-primary) 6%, var(--bg-secondary));
     }
@@ -620,7 +650,7 @@
   flex: none;
   width: 0;
   pointer-events: none;
-  transition: width var(--motion-quick) var(--ease-out);
+  transition: width var(--motion-fast) var(--ease-out);
 }
 .queued-confirm-glyph {
   display: inline-flex;
@@ -631,7 +661,7 @@
   overflow: hidden;
   opacity: 0;
   pointer-events: none;
-  transition: opacity var(--motion-quick) var(--ease-out);
+  transition: opacity var(--motion-fast) var(--ease-out);
 }
 .queued-badge-confirm {
   & .queued-confirm-action {
@@ -668,10 +698,6 @@
     width: 28px !important;
     height: 28px !important;
   }
-  .messages {
-    min-height: 0;
-    padding: 8px 0 12px;
-  }
   .message {
     padding: 6px var(--chat-gutter-x);
     gap: var(--chat-gutter-gap);
@@ -690,7 +716,7 @@
     display: none;
   }
   .msg-images img {
-    max-width: 200px;
+    max-width: min(100%, 200px);
     max-height: 150px;
   }
 }

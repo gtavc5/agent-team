@@ -3,12 +3,8 @@
   min-height: 0;
   overflow-x: hidden;
   overflow-y: auto;
-  background: var(--bg-primary);
   color: var(--text-primary);
   font-size: var(--fs-text);
-}
-.ctx-tnum {
-  font-variant-numeric: tabular-nums;
 }
 /* Narrow layout is the base (docked or phone); wide maximized rules close the file. */
 :is(.ctx-root, .ctx-pane, .ctx-tile, .ctx-timing-wrap, .ctx-empty) {
@@ -26,14 +22,14 @@
   align-items: center;
 }
 :is(.ctx-toolbar, .ctx-inline-error, .ctx-sec-title-group, .ctx-sd-head) {
-  gap: 8px;
+  gap: var(--space-2);
 }
 :is(.ctx-split, .ctx-toolbar, .ctx-inline-error, .ctx-donut-box, .ctx-tl-axis) {
   flex-shrink: 0;
 }
 .ctx-toolbar {
   flex-wrap: wrap;
-  padding: 8px 14px;
+  padding: var(--space-2) 14px;
   border-bottom: 1px solid var(--border);
 }
 .ctx-epoch-select {
@@ -94,7 +90,7 @@
   flex-shrink: 0;
 }
 .ctx-fallback-banner {
-  padding: 8px 14px;
+  padding: var(--space-2) 14px;
   font-size: var(--fs-meta);
 }
 :is(.ctx-empty, .ctx-honest-empty, .ctx-item-chev, .ctx-browser-note) {
@@ -172,18 +168,12 @@
 :is(.ctx-hero-right strong, .ctx-tip-row strong, .ctx-acc-right strong) {
   color: var(--text-strong);
 }
-:is(.ctx-meter, .ctx-scope-meter, .ctx-acc-right, .ctx-tip-head, .ctx-tip-row) {
+:is(.ctx-acc-right, .ctx-tip-head, .ctx-tip-row) {
   display: flex;
 }
 .ctx-meter {
   height: 10px;
-  border-radius: 5px;
-  background: var(--border);
-  overflow: hidden;
-  margin-bottom: 12px;
-}
-.ctx-meter-seg {
-  height: 100%;
+  margin-bottom: var(--space-3);
 }
 .ctx-tile-strip {
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -329,7 +319,7 @@
   display: flex;
   align-items: stretch;
   width: 100%;
-  transition: height var(--motion-fade) var(--ease-out);
+  transition: height var(--motion-std) var(--ease-out);
 }
 .ctx-tl-scroll {
   overflow-x: auto;
@@ -341,9 +331,9 @@
 }
 .ctx-tl-band-glide {
   transition:
-    x 220ms var(--ease-out),
-    width 220ms var(--ease-out),
-    opacity 180ms var(--ease-out);
+    x var(--motion-std) var(--ease-out),
+    width var(--motion-std) var(--ease-out),
+    opacity var(--motion-std) var(--ease-out);
 }
 :is(.ctx-tl-turn-pill, .ctx-tl-hit) {
   cursor: pointer;
@@ -371,7 +361,7 @@
   }
 }
 .ctx-tl-origin-ring {
-  animation: ctx-origin-pulse 360ms var(--ease-out) both;
+  animation: ctx-origin-pulse var(--motion-slow) var(--ease-out) both;
 }
 :is(.ctx-tip, .ctx-scope-gauge-row, .ctx-tool-pill, .ctx-prev-inspect) {
   color: var(--text-secondary);
@@ -390,7 +380,7 @@
 :is(.ctx-tip-head, .ctx-tip-row, .ctx-scope-gauge-row) {
   display: flex;
   justify-content: space-between;
-  gap: 8px;
+  gap: var(--space-2);
 }
 .ctx-tip-head {
   margin-bottom: 4px;
@@ -454,13 +444,7 @@
   border: 1px solid var(--border);
 }
 .ctx-scope-meter {
-  height: 8px;
-  border-radius: 4px;
-  overflow: hidden;
-}
-.ctx-scope-meter > span {
-  height: 100%;
-  transition: width 220ms var(--ease-out);
+  height: var(--space-2);
 }
 .ctx-scope-meter-free {
   background: repeating-linear-gradient(
@@ -519,7 +503,7 @@
 }
 .ctx-acc-chev {
   width: 12px;
-  transition: transform var(--motion-quick) var(--ease-out);
+  transition: transform var(--motion-fast) var(--ease-out);
 }
 .ctx-acc-group.open .ctx-acc-chev {
   transform: rotate(90deg);
@@ -541,10 +525,11 @@
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-sm);
   background: var(--bg-primary);
-}
-.ctx-browser-search:focus {
-  outline: 1.5px solid var(--accent);
-  outline-offset: -1px;
+  &:focus {
+    outline: 2px solid transparent;
+    border-color: var(--focus-ring);
+    box-shadow: var(--focus-halo);
+  }
 }
 .ctx-item-btn {
   width: 100%;
@@ -668,7 +653,7 @@
 }
 /* In-place right-pane raw viewer (timeline stays visible and steppable). */
 .ctx-raw-view {
-  gap: 8px;
+  gap: var(--space-2);
   min-height: 0;
 }
 .ctx-raw-view .ctx-code-box {
@@ -708,7 +693,7 @@
   }
   .side-panel.maximized .ctx-tile-strip {
     grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 8px;
+    gap: var(--space-2);
     padding-top: 0;
     border-top: 0;
   }
@@ -751,7 +736,6 @@
 @media (prefers-reduced-motion: reduce) {
   .ctx-tl-viewport,
   .ctx-tl-band-glide,
-  .ctx-scope-meter > span,
   .ctx-acc-chev,
   .ctx-tl-origin-ring {
     transition: none;

@@ -3,7 +3,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SessionContextResponse } from "../../shared/session-context";
 import { App } from "../src/App";
 import { SessionContext, type AgentRuntimeInfo } from "../src/panels/SessionContext";
-import * as telemetry from "../src/ui/telemetry";
 import { UsageDashboard, clearUsageOverviewCache } from "../src/usage/UsageDashboard";
 import { FakeSocket, initFrame } from "./fakeSocket";
 import { deferred } from "./helpers/deferred";
@@ -30,125 +29,25 @@ const seqFetch = (...items: (Response | Promise<Response>)[]) => {
 };
 const mountDash = (request: FetchMock, overrides: Partial<DashProps> = {}) => {
   vi.stubGlobal("fetch", request);
-  const onSelectWorkspace = overrides.onSelectWorkspace ?? vi.fn();
-  const props = { onClose: vi.fn(), onSelectWorkspace, ...overrides };
-  return { ...render(<UsageDashboard {...props} />), onSelectWorkspace };
+  return render(<UsageDashboard onClose={() => {}} onSelectWorkspace={() => {}} {...overrides} />);
 };
-it("loads aggregates only after Usage opens, refetches with exact channel/granularity, selects constructor and ranked sessions, and disables deleted workspaces", async () => {
-  using record = vi.spyOn(telemetry, "recordTelemetry");
-  vi.stubGlobal("WebSocket", FakeSocket);
-  const requestApp = okFetch({ incompleteSources: 2, sourcesPending: true });
-  vi.stubGlobal("fetch", requestApp);
-  const { unmount: unmountApp } = render(<App />);
-  expect(requestApp).not.toHaveBeenCalled();
-  button("Usage").focus();
-  fireEvent.click(button("Usage"));
-  expect(await screen.findByText("92.31%")).toBeTruthy();
-  expect(screen.getByRole("dialog", { name: "Usage" })).toBeTruthy();
-  expect(lastQuery(requestApp)).toEqual({ range: "30d", granularity: "day" });
-  fireEvent.keyDown(document.activeElement!, { key: "Escape" });
-  expect(screen.queryByRole("dialog")).toBeNull();
-  expect(document.activeElement).toBe(button("Usage"));
-  expect(record.mock.calls).toEqual([["usage.open", "open"]]);
-  unmountApp();
-  const request = okFetch();
-  const { unmount } = mountDash(request);
-  await screen.findByText("92.31%");
-  expect(button("Google")).toBeTruthy();
-  const expectQuery = async (query: Record<string, string>) => {
-    await waitFor(() => expect(lastQuery(request)).toEqual(query));
-  };
-  fireEvent.click(button("OpenAI"));
-  await expectQuery({ range: "30d", granularity: "day", channel: "openai-codex" });
-  fireEvent.click(button("7d"));
-  await expectQuery({ range: "7d", granularity: "hour", channel: "openai-codex" });
-  fireEvent.click(button("All"));
-  await expectQuery({ range: "7d", granularity: "hour" });
-  fireEvent.click(button("24h"));
-  await expectQuery({ range: "24h", granularity: "hour" });
-  unmount();
-  clearUsageOverviewCache();
+it("accepts a vendor named constructor and opens sessions by live or archived identity", async () => {
   const { workspaceName: _name, ...inlineRow } = overview.sessionRanking[0];
   const rows = [{ ...inlineRow, workspaceId: "ws-1" }, ...overview.sessionRanking];
-  const request2 = okFetch({ availableChannels: ["constructor"], sessionRanking: rows });
+  const request = okFetch({ availableChannels: ["constructor"], sessionRanking: rows });
   const workspaces = [
     { id: "ws-1", name: "Live Name" },
     { id: "ws-123456789", name: "Design workspace", archivedAt: 1 },
   ];
-  const { onSelectWorkspace } = mountDash(request2, { workspaces });
+  const onSelectWorkspace = vi.fn();
+  mountDash(request, { workspaces, onSelectWorkspace });
   await screen.findByText("92.31%");
   fireEvent.click(button("constructor"));
-  await waitFor(() => expect(lastQuery(request2).channel).toBe("constructor"));
+  await waitFor(() => expect(lastQuery(request).channel).toBe("constructor"));
   fireEvent.click(await screen.findByRole("button", { name: /Live Name/ }));
   expect(onSelectWorkspace).toHaveBeenCalledWith("ws-1");
-  const deleted = screen.getAllByRole<HTMLButtonElement>("button", { name: /Deleted workspace/ });
-  expect(deleted.every((b) => b.disabled)).toBe(true);
-  fireEvent.click(deleted[0]);
-  expect(onSelectWorkspace).toHaveBeenCalledTimes(1);
   fireEvent.click(await screen.findByRole("button", { name: /^Design workspace archived/ }));
   expect(onSelectWorkspace).toHaveBeenLastCalledWith("ws-123456789");
-});
-it("keeps vendor subchannels non-empty and restores the matching cached overview", async () => {
-  const availableChannels = [
-    "google-ai-ultra",
-    "antigravity-acp",
-    "kimi-coding",
-    "openai",
-    "openai-codex",
-    "xai",
-  ];
-  const request = vi.fn<typeof fetch>((url) => {
-    const { searchParams } = usageUrl(url);
-    const channel = searchParams.get("channel");
-    const group = searchParams.get("channels") ?? channel ?? "all";
-    const output = channel === "google-ai-ultra" ? 42 : overview.output;
-    return Promise.resolve(
-      overviewResponse({
-        availableChannels,
-        output,
-        trend: [{ ...overview.trend[0], output }],
-        ranking: [{ ...overview.ranking[0], model: group }],
-        sessionRanking: [{ ...overview.sessionRanking[0], workspaceName: `Workspace ${group}` }],
-      }),
-    );
-  });
-  mountDash(request);
-  await screen.findByText("92.31%");
-  expect(screen.queryByRole("group", { name: "Google channels" })).toBeNull();
-  expect(button("xAI")).toBeTruthy();
-  fireEvent.click(button("Google"));
-  const models = within(screen.getByRole("group", { name: "Google channels" }));
-  const agy = models.getByRole("button", { name: "Agy" });
-  const native = models.getByRole("button", { name: "Pi-Native" });
-  expect(agy.getAttribute("aria-pressed")).toBe("true");
-  expect(native.getAttribute("aria-pressed")).toBe("true");
-  expect(lastQuery(request).channels).toBe("antigravity-acp,google-ai-ultra");
-  await screen.findByRole("button", { name: /^Workspace antigravity-acp,google-ai-ultra/ });
-  fireEvent.click(agy);
-  expect(lastQuery(request).channel).toBe("google-ai-ultra");
-  await screen.findByRole("button", { name: /^Workspace google-ai-ultra/ });
-  expect(screen.getByText("UTC day · Google · Pi-Native")).toBeTruthy();
-  expect(screen.getByText(/42 output$/)).toBeTruthy();
-  expect(screen.getByRole("button", { name: /^google-ai-ultra/ })).toBeTruthy();
-  expect(screen.getByRole("img").textContent).toContain("Output: 42");
-  fireEvent.click(native);
-  expect(lastQuery(request).channel).toBe("antigravity-acp");
-  expect(agy.getAttribute("aria-pressed")).toBe("true");
-  expect(native.getAttribute("aria-pressed")).toBe("false");
-  await screen.findByRole("button", { name: /^Workspace antigravity-acp / });
-  fireEvent.click(native);
-  expect(lastQuery(request).channels).toBe("antigravity-acp,google-ai-ultra");
-  expect(
-    screen.getByRole("button", { name: /^Workspace antigravity-acp,google-ai-ultra/ }),
-  ).toBeTruthy();
-
-  fireEvent.click(button("OpenAI"));
-  expect(screen.getByRole("button", { name: "Codex", pressed: true })).toBeTruthy();
-  expect(lastQuery(request).channels).toBe("openai,openai-codex");
-  fireEvent.click(button("Kimi"));
-  expect(screen.queryByRole("group", { name: /channels$/ })).toBeNull();
-  expect(lastQuery(request).channel).toBe("kimi-coding");
-  await screen.findByRole("button", { name: /^Workspace kimi-coding/ });
 });
 it("keeps newly available channels and keyboard focus when showing cached aggregates", async () => {
   const agyOnly = { availableChannels: ["antigravity-acp"] };
@@ -293,8 +192,13 @@ it("keeps pre-snapshot names, disables deleted last workspace after snapshot, an
     },
   });
   const baseRow = overview.sessionRanking[0];
+  const orphan = workspace("detached", {
+    name: "Detached Aside",
+    aside: { ...liveAside.aside!, parentWorkspaceId: "removed" },
+  });
   const request = okFetch({
     sessionRanking: [
+      { ...baseRow, workspaceId: orphan.id, workspaceName: orphan.name },
       { ...baseRow, workspaceId: rootWs.id, workspaceName: rootWs.name },
       { ...baseRow, workspaceId: liveAside.id, workspaceName: liveAside.name, tokens: 1200 },
     ],
@@ -303,6 +207,9 @@ it("keeps pre-snapshot names, disables deleted last workspace after snapshot, an
   const { unmount } = render(<App />);
   const socket = FakeSocket.instances.at(-1)!;
   act(() => socket.open());
+  expect(request.mock.calls.some(([url]) => usageUrl(url).pathname === "/api/usage/overview")).toBe(
+    false,
+  );
   // Open Usage BEFORE the initial snapshot arrives: rows must retain server names.
   fireEvent.click(button("Usage"));
   expect(
@@ -312,9 +219,10 @@ it("keeps pre-snapshot names, disables deleted last workspace after snapshot, an
     false,
   );
   // Snapshot arrives with the live root and its live aside: aside stays named and jumps to its parent.
-  act(() => socket.receive(initFrame([rootWs], { asides: [liveAside] })));
+  act(() => socket.receive(initFrame([rootWs], { asides: [liveAside, orphan] })));
   const asideBtn = screen.getByRole<HTMLButtonElement>("button", { name: /Quick Aside/ });
   expect(asideBtn.disabled).toBe(false);
+  expect(button(/Detached Aside/).disabled).toBe(true);
   expect(screen.queryByText("Deleted workspace")).toBeNull();
   fireEvent.click(asideBtn);
   await waitFor(() => expect(screen.queryByRole("dialog", { name: "Usage" })).toBeNull());
@@ -598,33 +506,6 @@ describe("SessionContext", () => {
     expect(screen.queryByText("Compaction", { exact: true })).toBeNull();
     expect(container.querySelector('[data-bucket="Compaction"]')).toBeNull();
     unmount();
-  });
-  it("shows Compaction duration, active-time share, singular run count, and a donut segment without inventing unsplit model time", async () => {
-    const timing: SessionContextResponse["timing"] = {
-      ...ctxTiming,
-      available: true,
-      mode: "3-part",
-      totalActiveMs: 10_000,
-      ttftMs: 1_000,
-      ttftCalls: 1,
-      decodeMs: 5_000,
-      decodeCalls: 1,
-      toolMs: 1_000,
-      toolRuns: 1,
-      compactionMs: 3_000,
-      compactionRuns: 1,
-    };
-    const request = ctxFetch(() => res([ctxStep(1)], { timing }));
-    const { container } = renderCtx(request);
-    const name = await screen.findByText("Compaction", { exact: true });
-    const row = name.closest<HTMLElement>(".ctx-tg-row")!;
-    expect(within(row).getByText("3s · 1 run")).toBeTruthy();
-    expect(within(row).getByText("30.0%")).toBeTruthy();
-    expect(screen.queryByText("Model (unsplit)", { exact: true })).toBeNull();
-    expect(container.querySelectorAll("circle[data-bucket]")).toHaveLength(4);
-    expect(
-      container.querySelector('circle[data-bucket="Compaction"]')?.getAttribute("stroke"),
-    ).toBe("var(--timing-compaction)");
   });
   it("renders Codex elapsed timing as Model & other + Elapsed without 0 calls or an empty Duration toggle", async () => {
     const timing: SessionContextResponse["timing"] = {

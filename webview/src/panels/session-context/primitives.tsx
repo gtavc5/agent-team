@@ -69,7 +69,7 @@ export function SectionHeader({
       {subtitle ? (
         <div className="ctx-sec-title-group">
           {titleElement}
-          <span className={subtitleClassName ?? "ctx-sec-sub ctx-tnum"}>{subtitle}</span>
+          <span className={subtitleClassName ?? "ctx-sec-sub tnum"}>{subtitle}</span>
         </div>
       ) : (
         titleElement

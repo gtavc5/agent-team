@@ -145,7 +145,11 @@ it("sets both persisted themes before the app bundle and restores the workspace"
       const chat = page.locator(".messages", { hasText: "sheet 头部已经改好" });
       for (const choice of ["dark", "light"] as const) {
         await chat.waitFor();
-        await page.getByRole("button", { name: "Dark theme" }).click();
+        await page.getByRole("button", { name: "Appearance", exact: true }).click();
+        await page
+          .getByRole("group", { name: "Theme" })
+          .getByRole("button", { name: choice === "dark" ? "Dark" : "Light", exact: true })
+          .click();
         await page.emulateMedia({ colorScheme: choice === "dark" ? "light" : "dark" });
         await bootstrap(choice);
         await chat.waitFor();
