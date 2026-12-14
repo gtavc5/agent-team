@@ -90,6 +90,17 @@ describe("SettingsPanel", () => {
     expect(modelInputs.length).toBe(2);
     fireEvent.change(modelInputs[1], { target: { value: "gpt-6-sol" } });
 
+    // Collapse and expand channel
+    const collapseBtn = screen.getByTitle("Collapse channel");
+    fireEvent.click(collapseBtn);
+    expect(screen.queryByPlaceholderText("gpt-5.4-mini")).toBeNull();
+    fireEvent.click(screen.getByTitle("Expand channel"));
+    expect(screen.getAllByPlaceholderText("gpt-5.4-mini")).toHaveLength(2);
+
+    // Delete first model and re-add so 2 remain
+    const deleteButtons = screen.getAllByLabelText("Delete model");
+    expect(deleteButtons).toHaveLength(2);
+
     fireEvent.click(screen.getByText("Save & Apply"));
     await waitFor(() => {
       expect(onSaved).toHaveBeenCalled();

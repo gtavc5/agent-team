@@ -48,6 +48,7 @@ export function SettingsPanel({ serverModels = [], onSaved }: SettingsPanelProps
   const [error, setError] = useState<string | null>(null);
   const [banner, setBanner] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
+  const [collapsedProviders, setCollapsedProviders] = useState<Record<number, boolean>>({});
 
   const [providers, setProviders] = useState<PiProviderConfigEntry[]>([]);
   const [projects, setProjects] = useState({ model: "", effort: "" });
@@ -151,9 +152,26 @@ export function SettingsPanel({ serverModels = [], onSaved }: SettingsPanelProps
     setBanner(null);
   };
 
+  const toggleProviderCollapsed = (index: number) => {
+    setCollapsedProviders((prev) => ({ ...prev, [index]: !prev[index] }));
+  };
+
+  const allProvidersCollapsed =
+    providers.length > 0 && providers.every((_, idx) => Boolean(collapsedProviders[idx]));
+
+  const toggleAllProvidersCollapsed = () => {
+    const nextState = !allProvidersCollapsed;
+    const nextMap: Record<number, boolean> = {};
+    for (let i = 0; i < providers.length; i++) {
+      nextMap[i] = nextState;
+    }
+    setCollapsedProviders(nextMap);
+  };
+
   const handleAddProvider = () => {
     const nextIdx = providers.length + 1;
     const newId = `channel-${nextIdx}`;
+    setCollapsedProviders((prev) => ({ ...prev, [providers.length]: false }));
     setProviders((prev) => [
       ...prev,
       {
@@ -183,6 +201,15 @@ export function SettingsPanel({ serverModels = [], onSaved }: SettingsPanelProps
 
   const handleDeleteProvider = (index: number) => {
     setProviders((prev) => prev.filter((_, i) => i !== index));
+    setCollapsedProviders((prev) => {
+      const next: Record<number, boolean> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        const num = Number(k);
+        if (num < index) next[num] = v;
+        else if (num > index) next[num - 1] = v;
+      }
+      return next;
+    });
     setDirty(true);
     setBanner(null);
   };
@@ -215,6 +242,7 @@ export function SettingsPanel({ serverModels = [], onSaved }: SettingsPanelProps
         return;
       }
       let addedCount = 0;
+      setCollapsedProviders((prev) => ({ ...prev, [index]: false }));
       updateProvider(index, (prev) => {
         const existingIds = new Set(prev.models.map((m) => m.id));
         const merged = [...prev.models];
@@ -243,6 +271,7 @@ export function SettingsPanel({ serverModels = [], onSaved }: SettingsPanelProps
   };
 
   const handleAddModel = (providerIdx: number) => {
+    setCollapsedProviders((prev) => ({ ...prev, [providerIdx]: false }));
     updateProvider(providerIdx, (prev) => ({
       ...prev,
       models: [
@@ -274,6 +303,13 @@ export function SettingsPanel({ serverModels = [], onSaved }: SettingsPanelProps
     updateProvider(providerIdx, (prev) => ({
       ...prev,
       models: prev.models.filter((_, j) => j !== modelIdx),
+    }));
+  };
+
+  const handleClearModels = (providerIdx: number) => {
+    updateProvider(providerIdx, (prev) => ({
+      ...prev,
+      models: [],
     }));
   };
 
@@ -382,253 +418,313 @@ export function SettingsPanel({ serverModels = [], onSaved }: SettingsPanelProps
           <>
             <div className="sp-section-head">
               <p className="sp-hint">{t("settingsProvidersHint")}</p>
-              <button type="button" className="panel-btn" onClick={handleAddProvider}>
-                {t("settingsAddProvider")}
-              </button>
+              <div className="sp-toolbar-actions">
+                {providers.length > 1 && (
+                  <button type="button" className="panel-btn" onClick={toggleAllProvidersCollapsed}>
+                    {allProvidersCollapsed ? t("settingsExpandAll") : t("settingsCollapseAll")}
+                  </button>
+                )}
+                <button type="button" className="panel-btn" onClick={handleAddProvider}>
+                  {t("settingsAddProvider")}
+                </button>
+              </div>
             </div>
 
             {providers.length === 0 ? (
               <div className="sp-empty">{t("settingsNoProviders")}</div>
             ) : (
-              providers.map((provider, pIdx) => (
-                <section key={pIdx} className="sp-card" data-testid={`provider-card-${pIdx}`}>
-                  <div className="sp-card-head">
-                    <div className="sp-card-title">
-                      <span className="clip">{provider.name || provider.id || `#${pIdx + 1}`}</span>
-                    </div>
-                    <div className="sp-toolbar-actions">
+              providers.map((provider, pIdx) => {
+                const isCollapsed = Boolean(collapsedProviders[pIdx]);
+                return (
+                  <section key={pIdx} className="sp-card" data-testid={`provider-card-${pIdx}`}>
+                    <div className="sp-card-head">
                       <button
                         type="button"
-                        className="panel-btn"
-                        disabled={probingIndex === pIdx}
-                        onClick={() => void handleProbeModels(pIdx)}
+                        className="sp-card-toggle"
+                        aria-expanded={!isCollapsed}
+                        title={
+                          isCollapsed ? t("settingsExpandChannel") : t("settingsCollapseChannel")
+                        }
+                        onClick={() => toggleProviderCollapsed(pIdx)}
                       >
-                        {probingIndex === pIdx
-                          ? t("settingsFetchingModels")
-                          : t("settingsFetchModels")}
+                        <span className="sp-chevron" aria-hidden="true">
+                          {isCollapsed ? "▸" : "▾"}
+                        </span>
+                        <span className="clip">
+                          {provider.name || provider.id || `#${pIdx + 1}`}
+                        </span>
+                        <span className="sp-card-meta">
+                          {provider.api} · {provider.models.length}
+                        </span>
                       </button>
-                      <button
-                        type="button"
-                        className="panel-btn sp-btn-danger"
-                        onClick={() => handleDeleteProvider(pIdx)}
-                      >
-                        {t("settingsDeleteProvider")}
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="sp-grid">
-                    <label className="sp-field">
-                      <span className="sp-label">{t("settingsProviderId")}</span>
-                      <input
-                        className="sp-input"
-                        type="text"
-                        value={provider.id}
-                        placeholder="e.g. codex-api"
-                        onChange={(e) =>
-                          updateProvider(pIdx, (prev) => ({ ...prev, id: e.target.value }))
-                        }
-                      />
-                    </label>
-                    <label className="sp-field">
-                      <span className="sp-label">{t("settingsProviderName")}</span>
-                      <input
-                        className="sp-input"
-                        type="text"
-                        value={provider.name}
-                        placeholder="e.g. Codex API"
-                        onChange={(e) =>
-                          updateProvider(pIdx, (prev) => ({ ...prev, name: e.target.value }))
-                        }
-                      />
-                    </label>
-                    <label className="sp-field">
-                      <span className="sp-label">{t("settingsProviderApi")}</span>
-                      <select
-                        className="sp-select"
-                        value={provider.api}
-                        onChange={(e) =>
-                          updateProvider(pIdx, (prev) => ({
-                            ...prev,
-                            api: e.target.value as PiProviderApi,
-                          }))
-                        }
-                      >
-                        {PI_PROVIDER_APIS.map((api) => (
-                          <option key={api} value={api}>
-                            {api}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                    <label className="sp-field">
-                      <span className="sp-label">{t("settingsProviderBaseUrl")}</span>
-                      <input
-                        className="sp-input"
-                        type="url"
-                        value={provider.baseUrl}
-                        placeholder="https://api.example.com/v1"
-                        onChange={(e) =>
-                          updateProvider(pIdx, (prev) => ({ ...prev, baseUrl: e.target.value }))
-                        }
-                      />
-                    </label>
-                    <label className="sp-field sp-field-full">
-                      <span className="sp-label">{t("settingsProviderApiKey")}</span>
-                      <input
-                        className="sp-input"
-                        type="password"
-                        value={provider.apiKey ?? ""}
-                        placeholder={
-                          provider.hasApiKey
-                            ? t("settingsProviderApiKeyKeep", { masked: provider.apiKeyMasked })
-                            : t("settingsProviderApiKeyEmpty")
-                        }
-                        onChange={(e) =>
-                          updateProvider(pIdx, (prev) => ({ ...prev, apiKey: e.target.value }))
-                        }
-                      />
-                    </label>
-                  </div>
-
-                  <label className="sp-checkbox-row">
-                    <input
-                      type="checkbox"
-                      checked={provider.authHeader}
-                      onChange={(e) =>
-                        updateProvider(pIdx, (prev) => ({
-                          ...prev,
-                          authHeader: e.target.checked,
-                        }))
-                      }
-                    />
-                    <span>{t("settingsProviderAuthHeader")}</span>
-                  </label>
-
-                  <div className="sp-models-box">
-                    <div className="sp-section-head">
-                      <span className="sp-label">
-                        {t("settingsModelsTitle", { count: provider.models.length })}
-                      </span>
-                      <button
-                        type="button"
-                        className="panel-btn"
-                        onClick={() => handleAddModel(pIdx)}
-                      >
-                        {t("settingsAddModel")}
-                      </button>
+                      <div className="sp-toolbar-actions">
+                        <button
+                          type="button"
+                          className="panel-btn"
+                          disabled={probingIndex === pIdx}
+                          onClick={() => void handleProbeModels(pIdx)}
+                        >
+                          {probingIndex === pIdx
+                            ? t("settingsFetchingModels")
+                            : t("settingsFetchModels")}
+                        </button>
+                        <button
+                          type="button"
+                          className="panel-btn sp-btn-danger"
+                          onClick={() => handleDeleteProvider(pIdx)}
+                        >
+                          {t("settingsDeleteProvider")}
+                        </button>
+                      </div>
                     </div>
 
-                    {provider.models.length === 0 ? (
-                      <div className="sp-empty">{t("settingsNoModels")}</div>
-                    ) : (
-                      <div className="sp-models-list">
-                        {provider.models.map((model, mIdx) => (
-                          <div key={mIdx} className="sp-model-row">
-                            <div className="sp-model-grid">
-                              <label className="sp-field">
-                                <span className="sp-label">{t("settingsModelId")}</span>
-                                <input
-                                  className="sp-input"
-                                  type="text"
-                                  value={model.id}
-                                  placeholder="gpt-5.4-mini"
-                                  onChange={(e) =>
-                                    handleUpdateModel(pIdx, mIdx, {
-                                      id: e.target.value,
-                                      ...(!model.name || model.name === model.id
-                                        ? { name: e.target.value }
-                                        : {}),
+                    {!isCollapsed && (
+                      <>
+                        <div className="sp-grid">
+                          <label className="sp-field">
+                            <span className="sp-label">{t("settingsProviderId")}</span>
+                            <input
+                              className="sp-input"
+                              type="text"
+                              value={provider.id}
+                              placeholder="e.g. codex-api"
+                              onChange={(e) =>
+                                updateProvider(pIdx, (prev) => ({ ...prev, id: e.target.value }))
+                              }
+                            />
+                          </label>
+                          <label className="sp-field">
+                            <span className="sp-label">{t("settingsProviderName")}</span>
+                            <input
+                              className="sp-input"
+                              type="text"
+                              value={provider.name}
+                              placeholder="e.g. Codex API"
+                              onChange={(e) =>
+                                updateProvider(pIdx, (prev) => ({ ...prev, name: e.target.value }))
+                              }
+                            />
+                          </label>
+                          <label className="sp-field">
+                            <span className="sp-label">{t("settingsProviderApi")}</span>
+                            <select
+                              className="sp-select"
+                              value={provider.api}
+                              onChange={(e) =>
+                                updateProvider(pIdx, (prev) => ({
+                                  ...prev,
+                                  api: e.target.value as PiProviderApi,
+                                }))
+                              }
+                            >
+                              {PI_PROVIDER_APIS.map((api) => (
+                                <option key={api} value={api}>
+                                  {api}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                          <label className="sp-field">
+                            <span className="sp-label">{t("settingsProviderBaseUrl")}</span>
+                            <input
+                              className="sp-input"
+                              type="url"
+                              value={provider.baseUrl}
+                              placeholder="https://api.example.com/v1"
+                              onChange={(e) =>
+                                updateProvider(pIdx, (prev) => ({
+                                  ...prev,
+                                  baseUrl: e.target.value,
+                                }))
+                              }
+                            />
+                          </label>
+                          <label className="sp-field sp-field-full">
+                            <span className="sp-label">{t("settingsProviderApiKey")}</span>
+                            <input
+                              className="sp-input"
+                              type="password"
+                              value={provider.apiKey ?? ""}
+                              placeholder={
+                                provider.hasApiKey
+                                  ? t("settingsProviderApiKeyKeep", {
+                                      masked: provider.apiKeyMasked,
                                     })
-                                  }
-                                />
-                              </label>
-                              <label className="sp-field">
-                                <span className="sp-label">{t("settingsModelName")}</span>
-                                <input
-                                  className="sp-input"
-                                  type="text"
-                                  value={model.name}
-                                  placeholder="Display name"
-                                  onChange={(e) =>
-                                    handleUpdateModel(pIdx, mIdx, { name: e.target.value })
-                                  }
-                                />
-                              </label>
-                              <label className="sp-field">
-                                <span className="sp-label">{t("settingsModelContext")}</span>
-                                <input
-                                  className="sp-input"
-                                  type="number"
-                                  min={1024}
-                                  step={1024}
-                                  value={model.contextWindow}
-                                  onChange={(e) =>
-                                    handleUpdateModel(pIdx, mIdx, {
-                                      contextWindow: Number(e.target.value) || 128000,
-                                    })
-                                  }
-                                />
-                              </label>
-                              <label className="sp-field">
-                                <span className="sp-label">{t("settingsModelMaxTokens")}</span>
-                                <input
-                                  className="sp-input"
-                                  type="number"
-                                  min={256}
-                                  step={256}
-                                  value={model.maxTokens}
-                                  onChange={(e) =>
-                                    handleUpdateModel(pIdx, mIdx, {
-                                      maxTokens: Number(e.target.value) || 16384,
-                                    })
-                                  }
-                                />
-                              </label>
+                                  : t("settingsProviderApiKeyEmpty")
+                              }
+                              onChange={(e) =>
+                                updateProvider(pIdx, (prev) => ({
+                                  ...prev,
+                                  apiKey: e.target.value,
+                                }))
+                              }
+                            />
+                          </label>
+                        </div>
+
+                        <label className="sp-checkbox-row">
+                          <input
+                            type="checkbox"
+                            checked={provider.authHeader}
+                            onChange={(e) =>
+                              updateProvider(pIdx, (prev) => ({
+                                ...prev,
+                                authHeader: e.target.checked,
+                              }))
+                            }
+                          />
+                          <span>{t("settingsProviderAuthHeader")}</span>
+                        </label>
+
+                        <div className="sp-models-box">
+                          <div className="sp-section-head">
+                            <span className="sp-label">
+                              {t("settingsModelsTitle", { count: provider.models.length })}
+                            </span>
+                            <div className="sp-toolbar-actions">
+                              {provider.models.length > 0 && (
+                                <button
+                                  type="button"
+                                  className="panel-btn sp-btn-danger"
+                                  onClick={() => handleClearModels(pIdx)}
+                                >
+                                  {t("settingsClearModels")}
+                                </button>
+                              )}
                               <button
                                 type="button"
-                                className="panel-btn sp-btn-danger"
-                                onClick={() => handleRemoveModel(pIdx, mIdx)}
+                                className="panel-btn"
+                                onClick={() => handleAddModel(pIdx)}
                               >
-                                {t("remove")}
+                                {t("settingsAddModel")}
                               </button>
                             </div>
-                            <div className="sp-model-toggles">
-                              <div className="sp-toolbar-actions">
-                                <label className="sp-checkbox-row">
-                                  <input
-                                    type="checkbox"
-                                    checked={model.reasoning}
-                                    onChange={(e) =>
-                                      handleUpdateModel(pIdx, mIdx, { reasoning: e.target.checked })
-                                    }
-                                  />
-                                  <span>{t("settingsModelReasoning")}</span>
-                                </label>
-                                <label className="sp-checkbox-row">
-                                  <input
-                                    type="checkbox"
-                                    checked={model.vision}
-                                    onChange={(e) =>
-                                      handleUpdateModel(pIdx, mIdx, { vision: e.target.checked })
-                                    }
-                                  />
-                                  <span>{t("settingsModelVision")}</span>
-                                </label>
-                              </div>
-                              {provider.id.trim() && model.id.trim() && (
-                                <code className="sp-hint">
-                                  {provider.id.trim()}/{model.id.trim()}
-                                </code>
-                              )}
-                            </div>
                           </div>
-                        ))}
-                      </div>
+
+                          {provider.models.length === 0 ? (
+                            <div className="sp-empty">{t("settingsNoModels")}</div>
+                          ) : (
+                            <div className="sp-models-list">
+                              {provider.models.map((model, mIdx) => (
+                                <div key={mIdx} className="sp-model-row">
+                                  <div className="sp-model-head">
+                                    <code className="sp-model-code">
+                                      {provider.id.trim() && model.id.trim()
+                                        ? `${provider.id.trim()}/${model.id.trim()}`
+                                        : `#${mIdx + 1}`}
+                                    </code>
+                                    <button
+                                      type="button"
+                                      className="panel-btn sp-btn-danger"
+                                      aria-label={t("settingsDeleteModel")}
+                                      onClick={() => handleRemoveModel(pIdx, mIdx)}
+                                    >
+                                      ✕ {t("settingsDeleteModel")}
+                                    </button>
+                                  </div>
+
+                                  <div className="sp-model-grid">
+                                    <label className="sp-field">
+                                      <span className="sp-label">{t("settingsModelId")}</span>
+                                      <input
+                                        className="sp-input"
+                                        type="text"
+                                        value={model.id}
+                                        placeholder="gpt-5.4-mini"
+                                        onChange={(e) =>
+                                          handleUpdateModel(pIdx, mIdx, {
+                                            id: e.target.value,
+                                            ...(!model.name || model.name === model.id
+                                              ? { name: e.target.value }
+                                              : {}),
+                                          })
+                                        }
+                                      />
+                                    </label>
+                                    <label className="sp-field">
+                                      <span className="sp-label">{t("settingsModelName")}</span>
+                                      <input
+                                        className="sp-input"
+                                        type="text"
+                                        value={model.name}
+                                        placeholder="Display name"
+                                        onChange={(e) =>
+                                          handleUpdateModel(pIdx, mIdx, { name: e.target.value })
+                                        }
+                                      />
+                                    </label>
+                                    <label className="sp-field">
+                                      <span className="sp-label">{t("settingsModelContext")}</span>
+                                      <input
+                                        className="sp-input"
+                                        type="number"
+                                        min={1024}
+                                        step={1024}
+                                        value={model.contextWindow}
+                                        onChange={(e) =>
+                                          handleUpdateModel(pIdx, mIdx, {
+                                            contextWindow: Number(e.target.value) || 128000,
+                                          })
+                                        }
+                                      />
+                                    </label>
+                                    <label className="sp-field">
+                                      <span className="sp-label">
+                                        {t("settingsModelMaxTokens")}
+                                      </span>
+                                      <input
+                                        className="sp-input"
+                                        type="number"
+                                        min={256}
+                                        step={256}
+                                        value={model.maxTokens}
+                                        onChange={(e) =>
+                                          handleUpdateModel(pIdx, mIdx, {
+                                            maxTokens: Number(e.target.value) || 16384,
+                                          })
+                                        }
+                                      />
+                                    </label>
+                                  </div>
+
+                                  <div className="sp-model-toggles">
+                                    <div className="sp-toolbar-actions">
+                                      <label className="sp-checkbox-row">
+                                        <input
+                                          type="checkbox"
+                                          checked={model.reasoning}
+                                          onChange={(e) =>
+                                            handleUpdateModel(pIdx, mIdx, {
+                                              reasoning: e.target.checked,
+                                            })
+                                          }
+                                        />
+                                        <span>{t("settingsModelReasoning")}</span>
+                                      </label>
+                                      <label className="sp-checkbox-row">
+                                        <input
+                                          type="checkbox"
+                                          checked={model.vision}
+                                          onChange={(e) =>
+                                            handleUpdateModel(pIdx, mIdx, {
+                                              vision: e.target.checked,
+                                            })
+                                          }
+                                        />
+                                        <span>{t("settingsModelVision")}</span>
+                                      </label>
+                                    </div>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      </>
                     )}
-                  </div>
-                </section>
-              ))
+                  </section>
+                );
+              })
             )}
           </>
         )}
