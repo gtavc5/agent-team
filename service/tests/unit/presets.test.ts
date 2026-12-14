@@ -48,14 +48,14 @@ describe("codex model presets", () => {
     const picker = [
       ["gpt-6.2-sol[1m]", "GPT-6.2-Sol (1M)"],
       ["gpt-6.3-astra[1m]", "GPT-6.3-Astra (1M)"],
-      ["gpt-6.2-astra[1m]", "GPT-6.2-Astra (1M)"],
-      ["gpt-6.1-terra[1m]", "GPT-6.1 Terra (1M)"],
       ["gpt-6-luna[1m]", "GPT-6-Luna (1M)"],
     ];
     expect(MODEL_OPTIONS.every((m) => m.backend === "codex")).toBe(true);
     expect(MODEL_OPTIONS.map(({ id, label }) => [id, label])).toEqual(
       isCodexCliAvailable() ? picker : [],
     );
+    expect(MODEL_OPTIONS.some((m) => m.id === "gpt-6.2-astra[1m]")).toBe(false);
+    expect(MODEL_OPTIONS.some((m) => m.id === "gpt-6.1-terra[1m]")).toBe(false);
   });
 
   it("keeps exact metadata and wire options for picker and saved session IDs", () => {

@@ -58,8 +58,6 @@ function codexPair(
 const PICKER_FAMILIES = [
   codexPair("gpt-6.2-sol", "GPT-6.2-Sol", "low", 500_000),
   codexPair("gpt-6.3-astra", "GPT-6.3-Astra", "low"),
-  codexPair("gpt-6.2-astra", "GPT-6.2-Astra", "low"),
-  codexPair("gpt-6.1-terra", "GPT-6.1 Terra", "low", 500_000),
   codexPair("gpt-6-luna", "GPT-6-Luna", "medium", CODEX_CONTEXT, CODEX_EFFORT_MAX),
 ];
 const CODEX_MODELS = PICKER_FAMILIES.map(([, longContext]) => longContext);
@@ -93,6 +91,8 @@ export function availableModelOptions(
 
 export const LEGACY_MODELS: ModelOption[] = [
   ...PICKER_FAMILIES.map(([base]) => base),
+  ...codexPair("gpt-6.2-astra", "GPT-6.2-Astra", "low"),
+  ...codexPair("gpt-6.1-terra", "GPT-6.1 Terra", "low", 500_000),
   ...codexPair("gpt-6.1-sol", "GPT-6.1-Sol", "low", 500_000),
   ...codexPair("gpt-6-astra", "GPT-6-Astra", "medium"),
   ...codexPair("gpt-6-sol", "GPT-6-Sol", "medium"),
