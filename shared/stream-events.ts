@@ -16,6 +16,8 @@ export interface ToolInput {
 // Schedule and wakeup are notifications; skill marks an expanded user command.
 export type NoticeLevel = "info" | "notice" | "warning" | "error" | "schedule" | "wakeup" | "skill";
 
+export type CompactPhase = "started" | "completed" | "failed";
+
 export interface ThinkingStats {
   tokens: number;
   durationMs: number;
@@ -43,9 +45,12 @@ export interface SubAgentInfo {
 export interface StreamEvent {
   kind: string;
   content: string;
+  phase?: CompactPhase;
   toolName?: string;
   level?: NoticeLevel;
   toolInput?: ToolInput;
+  // Summary pages omit the JSON arguments used to identify reply workflow calls.
+  replyWorkflow?: true;
   step?: number;
   contentOffset?: number;
   backgroundToolActivity?: boolean;
@@ -99,4 +104,13 @@ export function isBackgroundToolActivity(event: StreamEvent) {
     (event.backgroundToolActivity === true ||
       event.content?.trimStart().startsWith("[Antigravity tool:"))
   );
+}
+
+export function isCompletedCompactEvent(
+  event: Pick<StreamEvent, "kind" | "content" | "phase">,
+): boolean {
+  if (event.kind !== "compact") return false;
+  if (event.phase !== undefined) return event.phase === "completed";
+  // Disk-compat fallback for persisted transcripts written before `phase` existed.
+  return /^Context compacted\b/.test(event.content);
 }

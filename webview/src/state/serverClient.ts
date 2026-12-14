@@ -2,6 +2,7 @@ import type { DiscussionRounds } from "../../../shared/room-targets";
 import { transportText } from "../ui/i18n/transport";
 import type { TracePage, TraceTarget, TraceWindow } from "../../../shared/subagent-trace";
 import type { UiDialogAnswer } from "../../../shared/ui-dialog";
+import type { ClientWsMessage, ServerWsMessage } from "../../../shared/ws-protocol";
 import {
   AUTO_RELOAD,
   AUTO_RELOAD_TARGET,
@@ -67,6 +68,10 @@ export class ServerClient {
   private readonly htmlBuildId: string | null = readHtmlBuildId();
   private buildId: string | null = this.htmlBuildId;
   private sendReceipt = false;
+  // Initial (unpaged) history loads already sent and not yet answered:
+  // several owners (jump seek, opened aside card, workspace sync) can ask
+  // for the same first page in one commit, and it must go out once.
+  private readonly initialLoads = new Set<string>();
   private stopped = true;
 
   constructor(options: ServerClientOptions = {}) {
@@ -83,6 +88,7 @@ export class ServerClient {
         this.failInFlightRequests(UNKNOWN_STEER_ERROR);
       },
       onOpen: (epoch) => {
+        this.initialLoads.clear();
         this.store.setConnected(true, epoch);
         this.refreshQuota(false);
       },
@@ -135,11 +141,10 @@ export class ServerClient {
     this.asideTracker.failAll();
   }
 
-  private send = (data: { type: string; [key: string]: unknown }, userIntent = false): boolean =>
+  private send = (data: ClientWsMessage, userIntent = false): boolean =>
     this.transport.send(data, userIntent);
 
-  handleServerMessage = (msg: Record<string, unknown>): void => {
-    const workspaceId = msg.workspaceId as string;
+  handleServerMessage = (msg: ServerWsMessage): void => {
     switch (msg.type) {
       case "init": {
         this.sendReceipt = msg.sendReceipt === true;
@@ -174,8 +179,7 @@ export class ServerClient {
             } catch {}
           }
         }
-        const config = msg.config as { telemetryEnabled?: boolean };
-        configureTelemetry(config.telemetryEnabled === true);
+        configureTelemetry(msg.config?.telemetryEnabled === true);
         this.store.applyFrame(msg, this.transport.getEpoch());
         break;
       }
@@ -185,13 +189,24 @@ export class ServerClient {
         break;
 
       case "workspace_messages": {
+        const { workspaceId } = msg;
+        // Only a first-page reply retires an initial load; a paged (older)
+        // reply must not clear a still-pending first page.
+        if (!msg.before) this.initialLoads.delete(workspaceId);
+        if (Array.isArray(msg.asides)) {
+          for (const child of msg.asides) {
+            if (!child.before) {
+              this.initialLoads.delete(child.workspaceId);
+            }
+          }
+        }
         const downgraded = this.store.applyFrame(msg)?.downgradedMessageIds;
         if (downgraded?.length && this.transport.isOpen()) {
           const downgradedSet = new Set(downgraded);
           const affectedIds = new Set<string>([workspaceId]);
           if (Array.isArray(msg.asides)) {
-            for (const child of msg.asides as Array<{ workspaceId?: unknown }>) {
-              if (typeof child.workspaceId === "string") affectedIds.add(child.workspaceId);
+            for (const child of msg.asides) {
+              affectedIds.add(child.workspaceId);
             }
           }
           const state = this.store.getState();
@@ -211,41 +226,47 @@ export class ServerClient {
         break;
       }
 
+      case "workspace_deleted":
+        this.initialLoads.delete(msg.workspaceId);
+        this.store.applyFrame(msg);
+        break;
+
       case "aside_created":
         this.store.applyFrame(msg);
         break;
 
-      case "aside_result":
-        this.asideTracker.resolve(String(msg.requestId), {
+      case "aside_result": {
+        const result: AsideResult = {
           ok: msg.ok === true,
           ...(typeof msg.asideId === "string" && { asideId: msg.asideId }),
           ...(typeof msg.newAgentId === "string" && { newAgentId: msg.newAgentId }),
           ...(typeof msg.newAgentName === "string" && { newAgentName: msg.newAgentName }),
+          ...(Array.isArray(msg.failedAgentIds) && {
+            failedAgentIds: msg.failedAgentIds.filter((id): id is string => typeof id === "string"),
+          }),
           ...(typeof msg.error === "string" && { error: msg.error }),
-        });
+        };
+        this.asideTracker.resolve(String(msg.requestId), result);
         break;
+      }
 
       case "subagent_trace_page":
         this.traceTracker.deliver(msg);
         break;
 
       case "message_removed":
-        this.cancelTracker.noteMessageRemoved(workspaceId, msg.messageId as string);
+        this.cancelTracker.noteMessageRemoved(msg.workspaceId, msg.messageId);
         this.store.applyFrame(msg);
         break;
 
       case "cancel_queued_result":
-        this.cancelTracker.resolve(
-          String(msg.requestId),
-          msg.cancelled,
-          msg.message as Message | undefined,
-        );
+        this.cancelTracker.resolve(String(msg.requestId), msg.cancelled, msg.message);
         break;
 
       case "steer_queued_result":
         this.steerTracker.resolve(
-          workspaceId,
-          msg.messageId as string,
+          msg.workspaceId,
+          msg.messageId,
           msg.requestId,
           msg.expectedTurnId,
           msg.ok,
@@ -262,7 +283,7 @@ export class ServerClient {
         break;
 
       case "schedule_created":
-        this.scheduleTracker.resolveCreated(String(msg.requestId), msg.runAt as number);
+        this.scheduleTracker.resolveCreated(String(msg.requestId), msg.runAt);
         break;
 
       case "error":
@@ -272,6 +293,18 @@ export class ServerClient {
           this.cancelTracker.reject(msg.requestId);
           this.steerTracker.rejectByRequestId(msg.requestId);
           this.asideTracker.reject(msg.requestId, String(msg.message));
+        } else {
+          // An un-correlated error (e.g. unreadable history for a load) must
+          // not poison initial-load dedupe for the rest of this socket epoch.
+          // A failed root refresh also releases cached open asides waiting
+          // on that root's epoch so they can load themselves standalone.
+          if (typeof msg.workspaceId === "string" && msg.workspaceId) {
+            this.store.markRefreshAttempted([msg.workspaceId]);
+            this.initialLoads.delete(msg.workspaceId);
+          } else {
+            this.store.markRefreshAttempted(this.initialLoads);
+            this.initialLoads.clear();
+          }
         }
         console.error("[server]", msg.message);
         this.store.setLastError(String(msg.message));
@@ -348,6 +381,9 @@ export class ServerClient {
   setReporting = (workspaceId: string, reports: boolean): boolean =>
     this.send({ type: "set_reporting", workspaceId, reports });
 
+  setEffort = (workspaceId: string, agentId: string, effort: string): boolean =>
+    this.send({ type: "set_effort", workspaceId, agentId, effort }, true);
+
   cancelQueued = (workspaceId: string, messageId: string): Promise<CancelQueuedOutcome> => {
     const requestId = this.cancelTracker.nextId();
     return new Promise<CancelQueuedOutcome>((resolve) => {
@@ -405,7 +441,7 @@ export class ServerClient {
   abort = (workspaceId: string, agentId?: string): boolean =>
     this.send({ type: "abort", workspaceId, agentId }, true);
 
-  // A stop intent may fan out to several running turns; tasks and wake-ups go on.
+  // A stop intent may fan out to several running turns; background tasks go on.
   interrupt = (workspaceId: string, agentIds?: string[], dialog?: UiDialogRequest): void => {
     for (const [i, agentId] of (agentIds ?? [undefined]).entries()) {
       this.send(
@@ -434,9 +470,6 @@ export class ServerClient {
 
   removeAgent = (workspaceId: string, agentId: string): boolean =>
     this.send({ type: "remove_agent", workspaceId, agentId });
-
-  cancelWakeup = (workspaceId: string, agentId: string): boolean =>
-    this.send({ type: "cancel_wakeup", workspaceId, agentId }, true);
 
   clearContext = (workspaceId: string, agentId: string): boolean =>
     this.send({ type: "clear_context", workspaceId, agentId });
@@ -473,8 +506,14 @@ export class ServerClient {
     const limit =
       pageSize ??
       (before != null ? 50 : typeof window !== "undefined" && window.innerWidth < 768 ? 25 : 50);
+    if (before == null) {
+      if (this.initialLoads.has(wsId)) return true;
+      const sentInitial = this.send({ type: "load_messages", workspaceId: wsId, before, limit });
+      if (sentInitial) this.initialLoads.add(wsId);
+      return sentInitial;
+    }
     const requested = this.send({ type: "load_messages", workspaceId: wsId, before, limit });
-    if (requested && before != null) {
+    if (requested) {
       recordTelemetry("chat.history_page");
       this.store.markLoadingOlder(wsId, before);
     }
@@ -534,7 +573,7 @@ export class ServerClient {
     discussionRounds?: DiscussionRounds,
   ): Promise<SendOutcome> => {
     if (this.transport.isProbing()) await this.transport.waitForProbe();
-    const data = {
+    const data: Extract<ClientWsMessage, { type: "send_message" }> = {
       type: "send_message",
       workspaceId: wsId,
       content,
@@ -569,7 +608,10 @@ export class ServerClient {
   };
 
   private requestAside = (
-    payload: { type: string; [key: string]: unknown },
+    payload:
+      | Omit<Extract<ClientWsMessage, { type: "aside_send" }>, "requestId">
+      | Omit<Extract<ClientWsMessage, { type: "aside_invite" }>, "requestId">
+      | Omit<Extract<ClientWsMessage, { type: "aside_promote" }>, "requestId">,
     userIntent = true,
   ): Promise<AsideResult> => {
     const requestId = this.asideTracker.nextId();
@@ -587,6 +629,8 @@ export class ServerClient {
     content: string;
     advisors?: AsideAdvisorSpec[];
     targetAgentIds?: string[];
+    retryTargetsOnly?: boolean;
+    quote?: MessageQuote;
   }): Promise<AsideResult> => {
     if (this.transport.isProbing()) await this.transport.waitForProbe();
     return this.requestAside({
@@ -596,21 +640,13 @@ export class ServerClient {
       content: params.content,
       ...(params.advisors?.length ? { advisors: params.advisors } : {}),
       ...(params.targetAgentIds?.length ? { targetAgentIds: params.targetAgentIds } : {}),
+      ...(params.retryTargetsOnly ? { retryTargetsOnly: true } : {}),
+      ...(params.quote ? { quote: params.quote } : {}),
     });
   };
 
   inviteAsideAdvisor = (asideId: string, advisor: AsideAdvisorSpec): Promise<AsideResult> =>
     this.requestAside({ type: "aside_invite", asideId, advisor });
-
-  setAsideCollapsed = (asideId: string, collapsed: boolean): Promise<AsideResult> => {
-    if (!collapsed) {
-      const aside = this.store.getState().asides.find((a) => a.id === asideId);
-      if (!aside?.messagesLoaded) {
-        this.loadMessages(asideId);
-      }
-    }
-    return this.requestAside({ type: "aside_set_collapsed", asideId, collapsed });
-  };
 
   promoteAsideAdvisor = (asideId: string, agentId: string): Promise<AsideResult> =>
     this.requestAside({ type: "aside_promote", asideId, agentId });

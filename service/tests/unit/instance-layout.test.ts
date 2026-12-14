@@ -12,9 +12,9 @@ import { afterAll, beforeAll, expect, it } from "vitest";
 import WebSocket from "ws";
 import { waitForState } from "../e2e/pilot-assertions";
 import { lifecycleWriter } from "../../src/session/lifecycle";
-import { recordJourney } from "../../src/usage/ledger";
+import { recordUsage } from "../../src/usage/ledger";
 import { saveCachedCommands } from "../../src/workspace/state";
-import { inventory, migrateArgs, read, seedFile } from "./helpers/migrate-instance";
+import { inventory, read, seedFile } from "./helpers/fs-test";
 import { closeLoopback, listenOnLoopback } from "./helpers/http-test-scenarios";
 import { checkoutGitEnv } from "./helpers/checkout-git";
 import { rpc, runNode } from "./helpers/deploy-sandbox";
@@ -116,7 +116,7 @@ it.each(["foreground", "explicit"])(
     const upstreamPort = await listenOnLoopback(upstream);
     seedFile(
       at("config.toml"),
-      `[pi]\noffline = true\n[pi.acp.proxy]\nport = 0\nupstream_url = "http://127.0.0.1:${upstreamPort}"\n[telemetry]\nenabled = true\n`,
+      `[pi]\noffline = true\n[pi.acp.proxy]\nupstream_url = "http://127.0.0.1:${upstreamPort}"\n[telemetry]\nenabled = true\n`,
     );
     const child = spawn(process.execPath, serverArgs, { cwd: repo, env });
     const done = once(child, "close");
@@ -228,7 +228,6 @@ it.each(["foreground", "explicit"])(
         "state/pi-home/settings.json",
         "state/usage.sqlite",
         "state/lifecycle.sqlite",
-        `logs/workspaces/${workspaceId}/stream.jsonl`,
         "logs/ccpa-proxy-metrics.jsonl",
         `projects/${onlyEntry(at("projects"))}/project.json`,
       ];
@@ -237,19 +236,13 @@ it.each(["foreground", "explicit"])(
         () => expected.filter((file) => !fs.existsSync(at(file))),
         (missing) => missing.length === 0,
       );
+      expect(fs.existsSync(at("logs/workspaces"))).toBe(false);
       if (installed) {
         await waitForState("deploy socket", () => fs.existsSync(at("run/deploy.sock")), Boolean);
         const identity = { pid: child.pid, baseDir: base, releaseId: "legacy", sealed: false };
         expect(await rpc(base, { cmd: "status" })).toMatchObject(identity);
       }
       privateTree(base);
-      if (windows && mode === "foreground") {
-        const offline = fs.mkdtempSync(join(scratch, "offline-"));
-        const probe = runNode(migrateArgs(join(offline, "instance"), offline));
-        expect(probe.status, probe.stderr).toBe(1);
-        expect(probe.stderr).toContain(`YAAT process ${child.pid} may be using this layout`);
-        expect(fs.readdirSync(offline)).toEqual([]);
-      }
       successful = true;
     } catch (cause) {
       throw new Error(`YAAT ${mode}: ${String(cause)}\n${output}`, { cause });
@@ -273,19 +266,16 @@ it.each(["foreground", "explicit"])(
 
 it.each([
   ["foreground", "missing"],
-  ["foreground", "legacy"],
   ["explicit", "invalid"],
 ])("fails before %s writes for %s config", (mode, kind) => {
   const { home, repo, env } = sandbox(`${mode}-${kind}`);
   const base = instanceDir(mode, repo, env);
   if (kind === "invalid") seedFile(join(base, "config.toml"), "[broken\n");
-  if (kind === "legacy") seedFile(join(repo, "config.toml"), "[telemetry]\nenabled = true\n");
   const instance = () => (fs.existsSync(base) ? inventory(base) : null);
   const before = [inventory(repo), instance()];
   const result = runNode(serverArgs, { cwd: repo, env });
   expect(result.status, `${result.stdout}\n${result.stderr}`).not.toBe(0);
   expect(result.stderr).toContain("config.toml");
-  if (kind === "legacy") expect(result.stderr).toContain("migrate-layout --apply");
   expect(result.stdout).not.toContain("server listening");
   expect([inventory(repo), instance()]).toEqual(before);
   expect(fs.readdirSync(home)).toEqual([]);
@@ -300,15 +290,26 @@ it("keeps the command cache and both SQLite lock fallbacks in the instance", () 
   const identity = { workspaceId, sessionId: "session", source: "pi" } as const;
   const step = { turnId: "turn", stepId: "step", kind: "user" } as const;
   const writeLifecycle = lifecycleWriter({ dataDir: base, workspaceId }, "pi", () => "session")!;
-  const journey = { ...identity, id: "first", timestamp: 1, kind: "tool", name: "tool" } as const;
+  const fact = {
+    ...identity,
+    unit: "inference",
+    id: "first",
+    timestamp: 1,
+    model: null,
+    input: 10,
+    cacheRead: 0,
+    cacheWrite: 0,
+    output: 5,
+    price: { kind: "unpriced", usd: null },
+  } as const;
   writeLifecycle({ ...step, marker: "stepStart", at: 1 });
-  recordJourney(base, journey);
+  recordUsage(base, fact);
   const state = join(base, "state");
   using usage = new DatabaseSync(join(state, "usage.sqlite"));
   using lifecycle = new DatabaseSync(join(state, "lifecycle.sqlite"));
   usage.exec("BEGIN IMMEDIATE");
   lifecycle.exec("BEGIN IMMEDIATE");
-  recordJourney(base, { ...journey, id: "blocked" });
+  recordUsage(base, { ...fact, id: "blocked" });
   writeLifecycle({ ...step, marker: "stepEnd", at: 2 });
   for (const [pending, fact] of [
     ["usage-pending", { id: "blocked" }],

@@ -1,7 +1,7 @@
 import { expectNoContext } from "./helpers/workspace-test-frames";
 import { deferred } from "./helpers/async";
 import { describe, it, expect, vi } from "vitest";
-import { Workspace, WorkspaceCallbacks } from "../../src/workspace/workspace";
+import { Workspace } from "../../src/workspace/workspace";
 import { createWorkspace, workspaceRegistry } from "./helpers/workspace-fixture";
 import { StreamEvent } from "../../src/session/types";
 import { FakeHost } from "./fakes";
@@ -12,25 +12,16 @@ const restoreWorkspace = (state: ReturnType<Workspace["getState"]>, host?: FakeH
 
 function makeWorkspace(
   model = "gpt-5.6-terra",
-  extraCb: Partial<WorkspaceCallbacks> = {},
   agentOptions: Parameters<Workspace["addAgent"]>[4] = {
-    backend: model.startsWith("gpt-") ? "codex" : "claude",
+    backend: model.startsWith("gpt-") ? "codex" : "pi",
   },
 ) {
   const host = new FakeHost();
-  const log: string[] = [];
-  const cb: WorkspaceCallbacks = {
-    onNewMessage: (_wsId, msg) => log.push(`new ${msg.id} ${msg.status}`),
-    onStreamEvent: (_wsId, msg, event) => log.push(`event ${msg.id} ${event.kind}`),
-    onMessageDone: (_wsId, msgId, status) => log.push(`done ${msgId} ${status}`),
-    onAgentIdle: () => log.push("idle"),
-    ...extraCb,
-  };
-  const { ws, agent: agentInfo, emit } = createWorkspace(host, cb, model, agentOptions);
+  const { ws, agent: agentInfo, emit } = createWorkspace(host, {}, model, agentOptions);
   const session = host.lastSession!;
   const agentMsgs = () => ws.messages.filter((m) => m.kind === "agent");
   const finishTurn = () => endSessionTurn(session);
-  return { ws, emit, log, agentMsgs, agentInfo, session, host, finishTurn };
+  return { ws, emit, agentMsgs, agentInfo, session, host, finishTurn };
 }
 
 const subagentStart = (taskId: string): StreamEvent => ({
@@ -58,26 +49,24 @@ const subagentProgress = (taskId: string, innerEvent: StreamEvent): StreamEvent 
 
 describe("unread results", () => {
   it("counts only a conclusion or a failure, without counting output mid-turn or a tool-only result", () => {
-    const updates = vi.fn();
-    const { ws, emit, host } = makeWorkspace(undefined, { onAttention: updates });
+    const { ws, emit, host } = makeWorkspace();
     ws.postSystemMessage("note");
     emit({ kind: "text_delta", content: "I will read the file" });
     emit({ kind: "tool_use", content: "Read /a", toolUseId: "t1" });
     emit({ kind: "tool_result", content: "file output", toolUseId: "t1" });
     expect(ws.getInfo(false).unread).toBe(0);
     emit({ kind: "result", content: "" });
-    expect(updates).not.toHaveBeenCalled();
+    expect(ws.getInfo(false).unread).toBe(0);
 
     emit({ kind: "text_delta", content: "Interrupted partial answer" });
     emit({ kind: "result", content: "", interrupted: true });
-    expect(updates).not.toHaveBeenCalled();
+    expect(ws.getInfo(false).unread).toBe(0);
     emit({ kind: "text_delta", content: "Final answer" });
-    expect(updates).not.toHaveBeenCalled();
+    expect(ws.getInfo(false).unread).toBe(0);
     emit({ kind: "result", content: "" });
-    expect(updates).toHaveBeenLastCalledWith(ws.id, 1, "done");
+    expect(ws.getInfo(false)).toMatchObject({ unread: 1, lastResult: "done" });
     emit({ kind: "text_delta", content: "partial" });
     emit({ kind: "error", content: "failed" });
-    expect(updates).toHaveBeenLastCalledWith(ws.id, 2, "failed");
     expect(ws.messages.at(-1)).toMatchObject({
       status: "error",
       content: "partial",
@@ -90,35 +79,23 @@ describe("unread results", () => {
   });
 
   it("does not clear a failure on standalone Pi compaction", async () => {
-    const updates = vi.fn();
-    const { ws, emit, session } = makeWorkspace(
-      "provider/model",
-      { onAttention: updates },
-      { backend: "pi" },
-    );
+    const { ws, emit, session } = makeWorkspace("provider/model", { backend: "pi" });
     emit({ kind: "error", content: "failed" });
-    updates.mockClear();
     vi.spyOn(session, "send").mockResolvedValue();
     await ws.sendMessage("/compact");
-    expect(updates).not.toHaveBeenCalled();
     expect(ws.getState().attention).toMatchObject({ unread: 1, lastResult: "failed" });
   });
 
   it("clears a stale failure on dispatch before a fast Codex result arrives", async () => {
-    const updates = vi.fn();
-    const { ws, emit, session } = makeWorkspace(undefined, { onAttention: updates });
+    const { ws, emit, session } = makeWorkspace();
     emit({ kind: "error", content: "failed" });
-    updates.mockClear();
     vi.spyOn(session, "send").mockImplementation(() => {
       session.isRunning = true;
-      expect(updates).toHaveBeenCalledExactlyOnceWith(ws.id, 1, undefined);
       expect(ws.getInfo(false)).toMatchObject({ unread: 1, lastResult: undefined });
       emit({ kind: "result", content: "" });
       return Promise.resolve();
     });
     await ws.sendMessage("resume");
-
-    expect(updates).toHaveBeenCalledExactlyOnceWith(ws.id, 1, undefined);
   });
 });
 
@@ -245,20 +222,14 @@ it("restores archived activity from metadata or legacy history", () => {
 });
 
 it("applies /effort to the agent and stamps the following reply", async () => {
-  const onAgentUpdated = vi.fn();
-  const { ws, session, agentInfo, agentMsgs } = makeWorkspace(
-    "gpt-5.6-sol",
-    { onAgentUpdated },
-    { effort: "high" },
-  );
+  const { ws, session, agentInfo, agentMsgs } = makeWorkspace("gpt-5.6-sol", { effort: "high" });
   Object.assign(session, {
     setEffort: (effort: string) => {
       session.getState().config.effort = effort;
     },
   });
   await ws.sendMessage("/effort max");
-  expect(onAgentUpdated).toHaveBeenLastCalledWith(
-    ws.id,
+  expect(ws.getInfo(false).agents).toContainEqual(
     expect.objectContaining({ id: agentInfo.id, effort: "max" }),
   );
   await ws.sendMessage("next");
@@ -306,20 +277,14 @@ describe("events between turns and late results", () => {
   });
 
   it("gives a card that starts while nothing runs a finished reply its updates still reach", () => {
-    const { ws, emit, agentMsgs, session, log } = makeWorkspace();
+    const { ws, emit, agentMsgs, session } = makeWorkspace();
     ws.deliver("do it", { workspaceId: "ws-lead", name: "lead", role: "lead" }, "do it");
     emit({ kind: "text_delta", content: "ok" });
     emit({ kind: "result", content: "" });
     session.isRunning = false;
-    log.length = 0;
     emit(subagentStart("bg-1"));
     const reply = agentMsgs()[1];
     expect(reply.status).toBe("done");
-    expect(log).toEqual([
-      `new ${reply.id} streaming`,
-      `event ${reply.id} subagent_start`,
-      `done ${reply.id} done`,
-    ]);
     emit(subagentDone("bg-1", "completed", "ok"));
     expect(agentMsgs()).toHaveLength(2);
     expect(ws.lastDelivered()[0].replies.map((m) => m.content)).toEqual(["ok"]);
@@ -327,15 +292,13 @@ describe("events between turns and late results", () => {
   });
 
   it("the Stop button finishes a reply left streaming even with no turn to interrupt", async () => {
-    const { ws, emit, session, agentInfo, agentMsgs, log } = makeWorkspace();
+    const { ws, emit, session, agentInfo, agentMsgs } = makeWorkspace();
     const interrupt = vi.fn(() => Promise.resolve(true));
     Object.assign(session, { interrupt, interruptPending: false });
     emit({ kind: "tool_use", content: "Read", toolUseId: "stray-tool" });
     const [stray] = agentMsgs();
-    log.length = 0;
     await ws.interruptAgent(agentInfo.id);
     expect(interrupt).not.toHaveBeenCalled();
-    expect(log).toEqual([`done ${stray.id} done`, "idle"]);
     expect(stray.status).toBe("done");
     expect(ws.isIdle).toBe(true);
 
@@ -460,12 +423,95 @@ describe("/model", () => {
   );
 
   it("stays within its backend, and warns about a model the list does not know", async () => {
-    const { ws, agentInfo, agentMsgs } = makeWorkspace("gpt-6-astra");
+    const { ws, agentMsgs } = makeWorkspace("gpt-6-astra");
     await ws.sendMessage("/model provider/model");
     expect(agentMsgs().at(-1)?.content).toContain("continues only on a Codex model");
-    expect(ws.agents.get(agentInfo.id)!.info.model).toBe("gpt-6-astra");
+    expect(ws.getInfo(false).agents[0].model).toBe("gpt-6-astra");
     await ws.sendMessage("/model gpt-7-unknown");
-    expect(ws.agents.get(agentInfo.id)!.info.model).toBe("gpt-7-unknown");
+    expect(ws.getInfo(false).agents[0].model).toBe("gpt-7-unknown");
     expect(agentMsgs().at(-1)?.content).toContain("is not in the model list");
+  });
+
+  it("formats /usage, /context, and forwards /goal while saving only on mutating local commands", async () => {
+    const host = new FakeHost();
+    const onSaveNow = vi.fn();
+    const { ws, emit } = createWorkspace(host, { onSaveNow }, "gpt-6-astra[1m]", {
+      backend: "codex",
+      effort: "high",
+    });
+    const session = host.lastSession!;
+    Object.assign(session, {
+      setEffort: (effort: string) => {
+        session.getState().config.effort = effort;
+      },
+      setGoal: (goal: string | null) => {
+        session.getState().config.goal = goal ?? undefined;
+      },
+      getUsageInfo: vi.fn(() =>
+        Promise.resolve({
+          session: {
+            total_cost_usd: 1.25,
+            total_duration_ms: 42_400,
+            total_lines_added: 18,
+            total_lines_removed: 4,
+          },
+          subscription_type: "Pro",
+          rate_limits: {
+            five_hour: { utilization: 25 },
+            seven_day: { utilization: 50 },
+          },
+        }),
+      ),
+    });
+    const lastReply = () => ws.messages.filter((m) => m.kind === "agent").at(-1)!;
+
+    // Read-only local commands (/usage, /context, /model, /effort, /goal show) must not call onSaveNow.
+    await ws.sendMessage("/usage");
+    expect(lastReply().localCommand).toBe(true);
+    expect(lastReply().content).toContain("**Session cost:** $1.2500");
+    expect(lastReply().content).toContain("**5-hour:** █████░░░░░░░░░░░░░░░ 25.0%");
+    expect(onSaveNow).not.toHaveBeenCalled();
+
+    await ws.sendMessage("work");
+    emit({
+      kind: "result",
+      content: "",
+      context: { tokens: 50_000, window: 200_000, estimated: true },
+    });
+    session.isRunning = false;
+    onSaveNow.mockClear();
+
+    await ws.sendMessage("/context");
+    expect(lastReply().content).toContain(
+      "**Tokens (estimate):** 50.0k / 200.0k █████░░░░░░░░░░░░░░░ 25.0%",
+    );
+    await ws.sendMessage("/model");
+    await ws.sendMessage("/effort");
+    await ws.sendMessage("/goal");
+    expect(lastReply().content).toContain("has no active goal");
+    expect(onSaveNow).not.toHaveBeenCalled();
+
+    // Mutating local commands (/fast, /effort <level>, /model <id>) trigger onSaveNow.
+    await ws.sendMessage("/fast on");
+    expect(onSaveNow).toHaveBeenCalledTimes(1);
+    await ws.sendMessage("/effort xhigh");
+    expect(onSaveNow).toHaveBeenCalledTimes(2);
+    await ws.sendMessage("/model gpt-6.1-terra[1m]");
+    expect(onSaveNow).toHaveBeenCalledTimes(3);
+
+    // /goal <objective> and /goal clear persist and forward synthesized instructions to Codex.
+    const sentBeforeGoal = session.sent.length;
+    await ws.sendMessage("/goal ship slice 4");
+    expect(session.getState().config.goal).toBe("ship slice 4");
+    expect(session.sent.at(-1)).toContain("Objective:\nship slice 4");
+    expect(session.sent).toHaveLength(sentBeforeGoal + 1);
+    session.isRunning = false;
+
+    await ws.sendMessage("/goal show");
+    expect(lastReply().content).toContain("> ship slice 4");
+
+    await ws.sendMessage("/goal clear");
+    expect(session.getState().config.goal).toBeUndefined();
+    expect(session.sent.at(-1)).toContain("Mark it complete with the update_goal tool");
   });
 });

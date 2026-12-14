@@ -1,42 +1,39 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type ReactNode,
+} from "react";
 import { usePanelT } from "../ui/i18n/panels";
 import { Icon } from "../ui/Icon";
 
-export const PANEL_MIN_WIDTH = 300;
+const PANEL_MIN_WIDTH = 264;
 // The chat beside (or under) a panel keeps at least this much.
 const MIN_CHAT_WIDTH = 360;
-const RAIL_WIDTH = 44;
 // Less than this beside a pinned panel, and the composer's Send is covered.
 const MIN_DOCKED_CHAT = 280;
 
-function useViewportWidth(): number {
-  const [width, setWidth] = useState(window.innerWidth);
-  useEffect(() => {
-    const onResize = () => setWidth(window.innerWidth);
-    window.addEventListener("resize", onResize);
-    return () => window.removeEventListener("resize", onResize);
-  }, []);
-  return width;
+function availableWidth(panel: HTMLElement) {
+  const gap = parseFloat(getComputedStyle(panel).right) || 0;
+  return panel.parentElement!.clientWidth - 2 * gap;
 }
 
-// Width until the user drags one: lists (agents, tasks) and code grow with
-// the window, so a full-screen window gives them the room it has.
-export function autoPanelWidth(kind: "list" | "wide", viewport: number): number {
-  const [share, min, max] = kind === "wide" ? [0.42, 560, 1100] : [0.24, 380, 560];
-  return Math.round(Math.min(max, Math.max(min, viewport * share)));
+// Use the same proportional target for the panel and the chat's reservation.
+// Percentages resolve against the workspace below the header, excluding the rail.
+export function panelWidth(kind: "list" | "wide", width: number | null) {
+  const auto = kind === "wide" ? "clamp(460px, 43%, 1040px)" : "clamp(340px, 28%, 520px)";
+  const preferred = width === null ? auto : `${width}px`;
+  return `clamp(${PANEL_MIN_WIDTH}px, ${preferred}, 100% - ${MIN_CHAT_WIDTH}px - 2 * var(--float-inset))`;
 }
 
-// A panel beside the chat: floating over it, pinned so the chat makes room,
-// or maximised over the whole chat area (`inset` from the window's left
-// edge). The left edge drags to resize, a double-click there goes back to
-// the automatic width; on phones it is a full-screen sheet.
 export function SidePanel({
   title,
   subtitle,
   kind = "list",
   pinned = false,
   maximized,
-  inset,
   width,
   onPin,
   onMaximize,
@@ -48,12 +45,11 @@ export function SidePanel({
   children,
 }: {
   title: string;
-  // What it covers, under the title (the chat header has the same two rows).
+  // The current scope, shown below the title.
   subtitle?: string;
   kind?: "list" | "wide";
   pinned?: boolean;
   maximized: boolean;
-  inset: number;
   // Null: the automatic width.
   width: number | null;
   onPin?: () => void;
@@ -67,84 +63,99 @@ export function SidePanel({
   children: ReactNode;
 }) {
   const t = usePanelT();
-  const drag = useRef<{ x: number; w: number } | null>(null);
+  const drag = useRef<{ x: number; w: number; max: number } | null>(null);
   const self = useRef<HTMLElement>(null);
-  // A width saved on a wide screen must not bury the chat on a narrow one.
-  const viewport = useViewportWidth();
-  const maxWidth = Math.max(
-    PANEL_MIN_WIDTH,
-    Math.min(viewport * 0.7, viewport - inset - RAIL_WIDTH - MIN_CHAT_WIDTH),
-  );
-  const shown = Math.round(Math.min(width ?? autoPanelWidth(kind, viewport), maxWidth));
-  // Pinned beside a chat that would be left too narrow to use, it floats.
-  const canDock = viewport - inset - RAIL_WIDTH - PANEL_MIN_WIDTH >= MIN_DOCKED_CHAT;
+  const [canDock, setCanDock] = useState(true);
+  // The shell already accounts for the rail, sidebar and safe areas.
+  useLayoutEffect(() => {
+    if (!onPin || typeof ResizeObserver === "undefined") return;
+    const panel = self.current!;
+    const measure = () => setCanDock(availableWidth(panel) >= PANEL_MIN_WIDTH + MIN_DOCKED_CHAT);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(panel.parentElement!);
+    return () => observer.disconnect();
+  }, [onPin]);
   const docked = pinned && canDock;
   // Focus moves in, so Escape closes the panel just opened.
   useEffect(() => self.current?.focus({ preventScroll: true }), []);
   return (
-    <aside
-      ref={self}
-      tabIndex={-1}
-      className={`side-panel ${docked ? "docked" : "floating"}${maximized ? " maximized" : ""}`}
-      style={maximized ? { left: inset } : { width: shown }}
-      aria-label={title}
-      inert={inert || undefined}
-      onKeyDown={(e) => {
-        if (e.key === "Escape" && !e.defaultPrevented && !e.nativeEvent.isComposing) onClose();
-      }}
-    >
-      {!maximized && (
-        <div
-          className="side-panel-resize"
-          title={t("panelResizeTitle")}
-          onDoubleClick={() => onWidth(null)}
-          onPointerDown={(e) => {
-            e.currentTarget.setPointerCapture?.(e.pointerId);
-            drag.current = { x: e.clientX, w: shown };
-          }}
-          onPointerMove={(e) => {
-            if (!drag.current) return;
-            const next = drag.current.w + drag.current.x - e.clientX;
-            onWidth(Math.round(Math.min(maxWidth, Math.max(PANEL_MIN_WIDTH, next))));
-          }}
-          onPointerUp={() => (drag.current = null)}
-          onPointerCancel={() => (drag.current = null)}
-        />
-      )}
-      <header className="side-panel-head">
-        <div className="side-panel-titles">
-          <span className="side-panel-title">{title}</span>
-          {subtitle && <span className="side-panel-sub">{subtitle}</span>}
-        </div>
-        {actions}
-        <button
-          className="side-panel-btn side-panel-max"
-          aria-pressed={maximized}
-          title={maximized ? t("panelRestoreTitle") : t("panelMaximizeTitle")}
-          onClick={onMaximize}
-        >
-          <Icon name={maximized ? "restore" : "maximize"} />
-        </button>
-        {!maximized && onPin && (
-          <button
-            className="side-panel-btn side-panel-pin"
-            aria-pressed={docked}
-            disabled={!canDock}
-            title={canDock ? t("panelPinTitle") : t("panelPinTooNarrowTitle")}
-            onClick={onPin}
-          >
-            <Icon name="pin" />
-          </button>
+    <>
+      {!inert && <div className="sheet-scrim" aria-hidden="true" onClick={onClose} />}
+      <aside
+        ref={self}
+        tabIndex={-1}
+        className={`side-panel ${docked ? "docked" : "floating"}${maximized ? " maximized" : ""}`}
+        data-kind={kind}
+        data-constrained={onPin && !canDock ? true : undefined}
+        data-companion={onPin ? true : undefined}
+        style={{ "--own-width": panelWidth(kind, width) } as CSSProperties}
+        aria-label={title}
+        inert={inert || undefined}
+        onKeyDown={(e) => {
+          if (e.key === "Escape" && !e.defaultPrevented && !e.nativeEvent.isComposing) onClose();
+        }}
+      >
+        {!maximized && (
+          <div
+            className="side-panel-resize"
+            title={t("panelResizeTitle")}
+            onDoubleClick={() => onWidth(null)}
+            onPointerDown={(e) => {
+              if (e.button !== 0) return;
+              e.currentTarget.setPointerCapture?.(e.pointerId);
+              const panel = self.current!;
+              const rect = panel.getBoundingClientRect();
+              drag.current = {
+                x: e.clientX,
+                w: rect.width,
+                max: Math.max(PANEL_MIN_WIDTH, availableWidth(panel) - MIN_CHAT_WIDTH),
+              };
+            }}
+            onPointerMove={(e) => {
+              if (!drag.current || !(e.buttons & 1)) return;
+              const next = drag.current.w + drag.current.x - e.clientX;
+              onWidth(Math.round(Math.min(drag.current.max, Math.max(PANEL_MIN_WIDTH, next))));
+            }}
+            onPointerUp={() => (drag.current = null)}
+            onPointerCancel={() => (drag.current = null)}
+          />
         )}
-        <button
-          className="side-panel-btn side-panel-close"
-          aria-label={t("panelCloseLabel", { title })}
-          onClick={onClose}
-        >
-          <Icon name="close" />
-        </button>
-      </header>
-      <div className={`side-panel-body${flush ? " flush" : ""}`}>{children}</div>
-    </aside>
+        <header className="side-panel-head">
+          <div className="side-panel-titles">
+            <span className="side-panel-title">{title}</span>
+            {subtitle && <span className="side-panel-sub">{subtitle}</span>}
+          </div>
+          {actions}
+          <button
+            className="side-panel-btn side-panel-max"
+            aria-pressed={maximized}
+            title={maximized ? t("panelRestoreTitle") : t("panelMaximizeTitle")}
+            onClick={onMaximize}
+          >
+            <Icon name={maximized ? "restore" : "maximize"} />
+          </button>
+          {!maximized && onPin && (
+            <button
+              className="side-panel-btn side-panel-pin"
+              aria-pressed={docked}
+              disabled={!canDock}
+              title={canDock ? t("panelPinTitle") : t("panelPinTooNarrowTitle")}
+              onClick={onPin}
+            >
+              <Icon name="pin" />
+            </button>
+          )}
+          <button
+            className="side-panel-btn side-panel-close"
+            aria-label={t("panelCloseLabel", { title })}
+            onClick={onClose}
+          >
+            <Icon name="close" />
+          </button>
+        </header>
+        <div className={`side-panel-body${flush ? " flush" : ""}`}>{children}</div>
+      </aside>
+    </>
   );
 }

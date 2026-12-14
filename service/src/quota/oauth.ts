@@ -6,7 +6,7 @@ import type { QuotaSnapshot, QuotaWindow } from "./schema";
 
 export interface OAuthQuotaContext {
   hasOAuth(id: string): boolean;
-  token(id: string): Promise<string | undefined>;
+  token(id: string, signal?: AbortSignal): Promise<string | undefined>;
 }
 
 function oauthAdapter(
@@ -25,7 +25,7 @@ function oauthAdapter(
     isConfigured: (ctx) => ctx.hasOAuth(id),
     async fetchQuota(ctx, signal, options) {
       const observedAt = Date.now();
-      const token = await ctx.token(id);
+      const token = await ctx.token(id, signal);
       signal.throwIfAborted();
       // Key both cache validity and in-flight coalescing by a digest of the bearer token so
       // credential rotation invalidates stale samples without retaining raw secrets in memory keys.
@@ -164,17 +164,19 @@ function openaiWindows(raw: unknown): QuotaWindow[] {
     });
 }
 
+export function codexAccountId(token: string): string {
+  const payload = Buffer.from(token.split(".")[1], "base64url").toString("utf8");
+  const claims = z.object({ [authClaim]: account }).parse(JSON.parse(payload));
+  return claims[authClaim].chatgpt_account_id;
+}
+
 export const oauthAdapters = (): QuotaProviderAdapter<OAuthQuotaContext>[] => [
   oauthAdapter(
     "openai-codex",
     "https://chatgpt.com/backend-api/wham/usage",
     "Codex",
     openaiWindows,
-    (token) => {
-      const payload = Buffer.from(token.split(".")[1], "base64url").toString("utf8");
-      const claims = z.object({ [authClaim]: account }).parse(JSON.parse(payload));
-      return { "chatgpt-account-id": claims[authClaim].chatgpt_account_id };
-    },
+    (token) => ({ "chatgpt-account-id": codexAccountId(token) }),
   ),
   // Kimi CLI's /usage reads GET <coding base>/usages (ui/shell/usage.py).
   oauthAdapter("kimi-coding", "https://api.kimi.com/coding/v1/usages", "Kimi Code", kimiWindows),

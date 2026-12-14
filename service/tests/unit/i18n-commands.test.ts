@@ -107,13 +107,13 @@ describe("service i18n helpers and commands", () => {
   });
 
   it("returns exact English local commands by default and zh-CN when configured", () => {
-    const extra = [
-      { name: "goal", description: "ignored", argumentHint: "" },
-      { name: "custom", description: "Custom command", argumentHint: "" },
-    ];
+    const extra = [{ name: "custom", description: "Custom command", argumentHint: "" }];
     const en = mergeLocalCommands(extra);
-    expect(en.find((c) => c.name === "goal")).toBeUndefined();
-    expect(en.find((c) => c.name === "custom")).toEqual(extra[1]);
+    expect(en.find((c) => c.name === "goal")).toMatchObject({
+      description: "Set, show, or clear a Codex goal the agent keeps working toward",
+      source: "panel",
+    });
+    expect(en.find((c) => c.name === "custom")).toEqual(extra[0]);
     expect(en.find((c) => c.name === "effort")).toMatchObject({
       description: "Show or set the model reasoning effort level",
       source: "panel",
@@ -125,8 +125,11 @@ describe("service i18n helpers and commands", () => {
     });
 
     const zh = mergeLocalCommands(extra, "简体中文");
-    expect(zh.find((c) => c.name === "goal")).toBeUndefined();
-    expect(zh.find((c) => c.name === "custom")).toEqual(extra[1]);
+    expect(zh.find((c) => c.name === "goal")).toMatchObject({
+      description: "设置、查看或清除 Codex Agent 持续推进的目标",
+      source: "panel",
+    });
+    expect(zh.find((c) => c.name === "custom")).toEqual(extra[0]);
     expect(zh.find((c) => c.name === "effort")).toMatchObject({
       description: "查看或设置模型推理强度",
       source: "panel",
@@ -153,7 +156,9 @@ describe("service i18n helpers and commands", () => {
       "Effort for **Allen** set to **medium** (was high). Applies from the next message.",
     );
     await ws.sendMessage("/goal");
-    expect(lastReply(messages)).toBe("/goal is disabled.");
+    expect(lastReply(messages)).toBe(
+      "**Allen** has no active goal. Use `/goal <objective>` to set one.",
+    );
     await ws.sendMessage("/usage");
     expect(lastReply(messages)).toContain("## Session Usage");
     await ws.sendMessage("/context");
@@ -188,7 +193,9 @@ describe("service i18n helpers and commands", () => {
     await ws.sendMessage("/fast off");
     expect(lastReply(messages)).toBe("**Allen** 的快速模式已 **关闭**。从下一条消息开始生效。");
     await ws.sendMessage("/goal");
-    expect(lastReply(messages)).toBe("/goal 已停用。");
+    expect(lastReply(messages)).toBe(
+      "**Allen** 当前没有活跃目标。使用 `/goal <objective>` 设置一个目标。",
+    );
     await ws.sendMessage("/usage");
     expect(lastReply(messages)).toContain("## 会话用量");
     expect(lastReply(messages)).toContain("**会话费用：** $0.1234");
@@ -203,7 +210,7 @@ describe("service i18n helpers and commands", () => {
     expect(lastReply(messages)).toBe("当前没有活跃会话——请先发送一条消息以启动会话。");
   });
 
-  it("localizes the login page and bad-password message in English and Simplified Chinese", () => {
+  it("localizes the login page and bad-password message in English and Simplified Chinese", async () => {
     const state: { lang?: string } = {};
     const auth = new Auth(
       () => ({
@@ -215,28 +222,29 @@ describe("service i18n helpers and commands", () => {
       () => state.lang,
     );
 
-    const runLogin = (method: "GET" | "POST") => {
-      const request = Object.assign(new EventEmitter(), { method, headers: {} });
-      let body = "";
-      const res = {
-        setHeader: () => {},
-        end: (chunk?: string) => {
-          body += chunk ?? "";
-        },
-      } as unknown as http.ServerResponse;
-      auth.handleLogin(request as unknown as http.IncomingMessage, res);
-      if (method === "POST") {
-        request.emit("data", Buffer.from("username=agent&password=wrong"));
-        request.emit("end");
-      }
-      return body;
-    };
+    const runLogin = (method: "GET" | "POST") =>
+      new Promise<string>((resolve) => {
+        const request = Object.assign(new EventEmitter(), { method, headers: {} });
+        let body = "";
+        const res = {
+          setHeader: () => {},
+          end: (chunk?: string) => {
+            body += chunk ?? "";
+            resolve(body);
+          },
+        } as unknown as http.ServerResponse;
+        auth.handleLogin(request as unknown as http.IncomingMessage, res);
+        if (method === "POST") {
+          request.emit("data", Buffer.from("username=agent&password=wrong"));
+          request.emit("end");
+        }
+      });
 
-    expect(runLogin("GET")).toContain("<title>Login — Agent Team</title>");
-    expect(runLogin("POST")).toContain("Incorrect username or password");
+    expect(await runLogin("GET")).toContain("<title>Login — Agent Team</title>");
+    expect(await runLogin("POST")).toContain("Incorrect username or password");
     state.lang = "简体中文";
-    const zhHtml = runLogin("GET");
-    expect(runLogin("POST")).toContain("用户名或密码错误");
+    const zhHtml = await runLogin("GET");
+    expect(await runLogin("POST")).toContain("用户名或密码错误");
     expect(zhHtml).toContain('<html lang="zh-CN">');
     expect(zhHtml).toContain("<title>登录 — Agent Team</title>");
     expect(zhHtml).toContain("<label>用户名</label>");

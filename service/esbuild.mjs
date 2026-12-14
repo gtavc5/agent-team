@@ -11,11 +11,42 @@ const releaseMarker = (name) => ({
     build.onEnd(({ errors }) => {
       if (errors.length) built.delete(name);
       else built.add(name);
-      // The server and both standalone Pi extensions must be present.
-      if (built.size === 2) fs.writeFileSync(path.join(outdir, "instance-layout-v1"), "");
+      // Both the server and standalone ESM bundles must be present.
+      if (built.size === 3) fs.writeFileSync(path.join(outdir, "instance-layout-v1"), "");
     });
   },
 });
+
+const resolvePiSessionManager = () => {
+  let dir = import.meta.dirname;
+  while (true) {
+    const candidate = path.join(
+      dir,
+      "node_modules",
+      "@earendil-works",
+      "pi-coding-agent",
+      "dist",
+      "core",
+      "session-manager.js",
+    );
+    if (fs.existsSync(candidate)) return candidate;
+    const parent = path.dirname(dir);
+    if (parent === dir)
+      throw new Error("Unable to locate @earendil-works/pi-coding-agent session-manager.js");
+    dir = parent;
+  }
+};
+
+// Server and context-worker bundles only need session-manager projection helpers from
+// @earendil-works/pi-coding-agent; resolving the subpath keeps CJS bundles self-contained (~30 KB
+// instead of pulling the 9 MB CLI/TUI/provider barrel).
+const piSessionManagerOnly = {
+  name: "pi-session-manager-only",
+  setup(build) {
+    const target = resolvePiSessionManager();
+    build.onResolve({ filter: /^@earendil-works\/pi-coding-agent$/ }, () => ({ path: target }));
+  },
+};
 
 /** @type {import('esbuild').BuildOptions} */
 const common = {
@@ -32,21 +63,42 @@ const builds = [
     // The search index runs in a worker thread (history-service.ts).
     entryPoints: {
       server: "src/index.ts",
-      "ccpa-proxy": "src/acp-proxy/cli.ts",
       "usage-worker": "src/usage/worker.ts",
+      "context-worker": "src/usage/context-worker.ts",
       "history-worker": "src/workspace/history-worker.ts",
     },
-    plugins: [releaseMarker("server")],
+    banner: {
+      js: 'var __yaat_import_meta_url = require("node:url").pathToFileURL(__filename).href;',
+    },
+    define: { "import.meta.url": "__yaat_import_meta_url" },
+    plugins: [piSessionManagerOnly, releaseMarker("server")],
   },
   {
     ...common,
     entryPoints: {
       "pi-extension": "src/session/pi-extension.ts",
       "pi-bash-timeout": "src/session/pi-bash-timeout.ts",
+      "pi-compact-low": "src/session/pi-compact-low.ts",
+      "pi-transient-retry": "src/session/pi-transient-retry.ts",
+      "pi-antigravity-acp-sdk": "src/acp-provider/sdk.ts",
+      "agy-acp-supervisor": "src/acp-provider/acp/supervisor.mjs",
+      "agy-mcp-stdio": "src/acp-provider/mcp/stdio.ts",
+      "agy-hook": "src/acp-provider/acp/hook.ts",
     },
     format: "esm",
+    external: ["@earendil-works/pi-ai", "@earendil-works/pi-coding-agent"],
     outExtension: { ".js": ".mjs" },
     plugins: [releaseMarker("pi-extension")],
+  },
+  {
+    ...common,
+    entryPoints: { "pi-antigravity-acp": "src/acp-provider/extension.ts" },
+    format: "esm",
+    outExtension: { ".js": ".mjs" },
+    // Pi supplies TypeBox. Keep the source-only SDK fallback out of jiti's input.
+    external: ["@earendil-works/pi-ai", "@earendil-works/pi-coding-agent", "typebox", "./sdk"],
+    minifyWhitespace: true,
+    plugins: [releaseMarker("pi-antigravity-acp")],
   },
 ];
 

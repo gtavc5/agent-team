@@ -86,7 +86,7 @@ it("does not offer empty, stale, busy or archived questions", () => {
 });
 it("clears the prompt when the authoritative workspace update omits it", () => {
   const { sock, result } = mountServerHook(initFrame([waiting]));
-  const session = () => result.current.workspaces[0];
+  const session = () => result.current.getState().workspaces[0];
   expect(session().awaitsUserPrompt).toBe(prompt);
   receive(sock, { type: "workspace_updated", workspace: worker("w1", { awaitsUser: false }) });
   expect(session().awaitsUser).toBe(false);

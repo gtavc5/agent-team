@@ -1,3 +1,4 @@
+import { stubAgy } from "../agy-stub";
 import { appServerConnection } from "./app-server-connection";
 // Snap fixtures: scripted Codex and Pi tapes replayed
 // through the real session and workspace.
@@ -37,6 +38,7 @@ import {
   type PiCheckpoint,
   type Replay as BaseReplay,
   DEFAULT_MODEL,
+  PAIRED_RECORD_CWD,
   RECORD_CWD,
   panelTools,
 } from "./fixture.ts";
@@ -47,6 +49,10 @@ export const SNAP_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 export function recordingPath(backend: Backend, name: string): string {
   return path.join(SNAP_DIR, backend, `${name}.jsonl`);
+}
+
+export function rolloutPath(backend: Backend, name: string): string {
+  return path.join(SNAP_DIR, backend, `${name}.rollout.jsonl`);
 }
 
 export function readRecording(file: string): Recording {
@@ -87,12 +93,18 @@ async function flush(): Promise<void> {
 // session's next write; recorded responses are mapped to its request ids.
 export class AppServerPlayer {
   private conn?: ReturnType<typeof appServerConnection>;
+  private pendingReplacedCloses = 0;
   private written: RpcMessage[] = [];
   private ids = new Map<number | string, number | string>();
   private tags = new Map<unknown, unknown>();
   sent: RpcMessage[] = [];
 
   connect(): Transport {
+    if (this.conn) {
+      this.pendingReplacedCloses++;
+      this.conn.exit("the backend exited (replaced)");
+      this.conn = undefined;
+    }
     const conn = appServerConnection((m) => {
       if (this.conn !== conn) return;
       this.written.push(m);
@@ -103,17 +115,24 @@ export class AppServerPlayer {
   }
 
   async expect(rec: RpcMessage, where: string, ioTimeoutMs?: number): Promise<void> {
+    const matchIndex = () =>
+      rec.method
+        ? this.written.length > 0
+          ? 0
+          : -1
+        : this.written.findIndex((x) => !x.method && x.id === rec.id);
     if (ioTimeoutMs !== undefined) {
       await expect
-        .poll(() => this.written.length, { timeout: ioTimeoutMs, interval: 10, message: where })
-        .toBeGreaterThan(0);
+        .poll(() => matchIndex(), { timeout: ioTimeoutMs, interval: 10, message: where })
+        .toBeGreaterThanOrEqual(0);
     } else {
-      for (let i = 0; i < 40 && this.written.length === 0; i++) {
+      for (let i = 0; i < 40 && matchIndex() < 0; i++) {
         await flush();
         if (i >= 10) await new Promise((r) => setTimeout(r, 2));
       }
     }
-    const m = this.written.shift();
+    const idx = matchIndex();
+    const m = idx >= 0 ? this.written.splice(idx, 1)[0] : this.written.shift();
     const what = (x: RpcMessage | undefined) =>
       !x ? "nothing" : (x.method ?? `the answer to request ${String(x.id)}`);
     const same = m && (rec.method ? m.method === rec.method : !m.method && m.id === rec.id);
@@ -157,6 +176,10 @@ export class AppServerPlayer {
   }
 
   close(): void {
+    if (this.pendingReplacedCloses > 0) {
+      this.pendingReplacedCloses--;
+      return;
+    }
     const conn = this.conn;
     this.conn = undefined;
     conn?.exit("the backend exited (recording)");
@@ -206,7 +229,8 @@ export async function replay(
   const host = new SnapHost("local", "Local", undefined, usageRecorder);
   const registry = new HostRegistry();
   registry.register(host);
-  const ws = new Workspace("ws", "t", "p", "local", RECORD_CWD, registry, cb ?? noopCallbacks);
+  const cwd = fixture.pairedRollout ? PAIRED_RECORD_CWD : RECORD_CWD;
+  const ws = new Workspace("ws", "t", "p", "local", cwd, registry, cb ?? noopCallbacks);
   ws.addAgent("A", model, "🤖", "#888", {
     backend: "codex",
     effort: fixture.effort,
@@ -252,6 +276,16 @@ export async function replay(
         else if (op === "compact") running.push(ws.sendMessage("/compact"));
         else if (op === "interrupt" || op === "abort") running.push(ws.interruptAll());
         else if (op === "end") restart(ws, host, tools);
+        else if (op === "model") {
+          for (const entry of ws.agents.values()) {
+            entry.session.setModel?.(e.step.model, e.step.effort, false);
+            entry.info.model = e.step.model;
+          }
+        } else if (op === "effort") {
+          for (const entry of ws.agents.values()) {
+            entry.session.setEffort?.(e.step.level);
+          }
+        }
         await flush();
         attach();
       } else if ("sent" in e) {
@@ -329,6 +363,7 @@ async function replayPi(
     rec.header.model || DEFAULT_MODEL.pi,
     context?.contextWindow ?? 1000,
   );
+  const env = stubAgy(dir);
   const sessions: PiSession[] = [];
   const events: StreamEvent[] = [];
   const states: string[] = [];
@@ -351,8 +386,7 @@ async function replayPi(
             recordUsage: this.workspaceUsageRecorder(config.workspaceId)?.recordUsage,
             rpcFactory: player.connect,
             readyTimeoutMs: 1500,
-            // RPC is replayed; readiness needs an executable but never launches it.
-            env: { AGY_ACP_BIN: process.execPath },
+            env,
           },
         );
         sessions.push(session);

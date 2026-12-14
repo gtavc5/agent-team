@@ -1,3 +1,4 @@
+import { codexRolloutBinding } from "../storage/host-paths";
 import { z } from "zod";
 import { READ_ONLY_ADVISOR_INSTRUCTIONS } from "../../../shared/aside";
 import { estimatedContext } from "../../../shared/context-usage";
@@ -7,6 +8,12 @@ import {
   codexModelId,
   defaultEffortForModel,
 } from "../config/presets";
+import { DEFAULT_IDLE_RETIRE_SECONDS } from "../config/config";
+import type {
+  BackendRetireReason,
+  BackendSessionEvents,
+  ManagedBackend,
+} from "./backend-lifecycle";
 import { CodexObservation, type UsageThreadModel } from "./codex-observation";
 import {
   codexProcessEnv,
@@ -62,7 +69,7 @@ export { codexProcessEnv, type CodexAuthState, type CodexAuthStatus };
 
 // The panel's tools reach Codex as client-defined tools of this namespace,
 // declared when the thread starts (the thread keeps them across resumes;
-// snap fixture codex/resume) and answered here. A subagent's thread does not
+// snap fixture codex/session-lifecycle) and answered here. A subagent's thread does not
 // get them (codex/tools), so nothing needs refusing to subagents.
 const questionGuidance =
   "In YAAT, use panel.ask_questions when the next step needs a user decision or authorization. Do not use request_user_input_async: YAAT renders it as plain chat text which subsequent tool steps can bury. If functions.exec yields, wait on the same cell until the answer arrives. Do not repeat the question or take dependent actions without an answer. If the tool is unavailable, ask clearly in plain text and end the turn. Optional clarifications may stay in plain text.";
@@ -148,7 +155,7 @@ class CodexActiveTurn {
 // and Stop is turn/interrupt, which leaves the process up. Frame facts are
 // in the stream-debug skill; every case below has a recording in
 // tests/snap/codex.
-export class CodexSession extends HostSessionBase {
+export class CodexSession extends HostSessionBase implements ManagedBackend {
   readonly capabilities = CODEX_CAPABILITIES;
 
   // Replaced by the tests: the connection a session opens (a recording
@@ -165,10 +172,50 @@ export class CodexSession extends HostSessionBase {
   // restarting it (the thread resumes) before the next turn.
   private launched: string | null = null;
   private panelTools: PanelToolset | null = null;
+  private panelToolsDeclared = false;
 
   private turn: CodexActiveTurn | null = null;
   private idleTimer?: NodeJS.Timeout;
   private idleRetirement?: Promise<void>;
+
+  private idleRetireSeconds: number;
+  private idleSince: number | null = null;
+  private observer: BackendSessionEvents | null = null;
+
+  get backendLive(): boolean {
+    return Boolean(this.client && !this.client.closed) || Boolean(this.connecting);
+  }
+
+  get canAutoRetire(): boolean {
+    return Boolean(
+      this.client &&
+      !this.client.closed &&
+      !this.deployBusy &&
+      !this.pendingUiDialogs.length &&
+      !this.config.goal,
+    );
+  }
+
+  get idleSinceMs(): number | null {
+    return this.canAutoRetire ? this.idleSince : null;
+  }
+
+  setLifecycleObserver(observer: BackendSessionEvents | null): void {
+    this.observer = observer;
+  }
+
+  setIdleRetireSeconds(seconds: number): void {
+    this.idleRetireSeconds = seconds;
+    this.scheduleIdleRetirement();
+  }
+
+  private refreshIdleState(): void {
+    const previous = this.idleSince;
+    this.idleSince = this.canAutoRetire ? (previous ?? Date.now()) : null;
+    if (previous === this.idleSince) return;
+    this.scheduleIdleRetirement();
+    this.observer?.onStateChange();
+  }
 
   private clearIdleTimer(): void {
     clearTimeout(this.idleTimer);
@@ -177,28 +224,72 @@ export class CodexSession extends HostSessionBase {
 
   private scheduleIdleRetirement(): void {
     this.clearIdleTimer();
-    if (!this.client || this.turn || this.config.goal || this.idleRetirement) return;
+    const timeoutMs = CodexSession.hooks?.idleTimeoutMs ?? this.idleRetireSeconds * 1000;
+    const since = this.idleSinceMs;
+    if (timeoutMs <= 0 || since === null) return;
+    const remaining = Math.max(1, timeoutMs - (Date.now() - since));
     this.idleTimer = setTimeout(() => {
-      this.idleTimer = undefined;
-      if (this.deployBusy || this.pendingUiDialogs.length) {
-        this.scheduleIdleRetirement();
-        return;
-      }
-      const client = this.client;
-      if (!client) return;
-      this.idleRetirement = Promise.resolve()
-        .then(() => client.retireProcess())
-        .catch(() => {
-          if (client === this.client) {
-            if (this.turn) this.failTurn("Codex closed during idle retirement");
-            this.closeProcess();
-          }
-        })
-        .finally(() => {
-          this.idleRetirement = undefined;
-        });
-    }, CodexSession.hooks?.idleTimeoutMs ?? 600_000).unref();
+      void this.tryAutoRetire("idle_ttl").catch((error: unknown) => {
+        console.warn("[codex] automatic idle retirement failed:", error);
+      });
+    }, remaining).unref();
   }
+
+  async tryAutoRetire(reason: "idle_ttl" | "lru_cap"): Promise<boolean> {
+    if (!this.canAutoRetire || !this.client) {
+      this.scheduleIdleRetirement();
+      return false;
+    }
+    await this.retireClient(this.client, reason);
+    return true;
+  }
+
+  private hasActiveBackgroundWork(client: AppServerClient): boolean {
+    return Boolean(
+      client.hasPendingRequests || this.panelCalls || this.projector.hasActiveProcessActivity,
+    );
+  }
+
+  private hasActiveClientWork(client: AppServerClient): boolean {
+    return Boolean(this.turn || this.connecting || this.hasActiveBackgroundWork(client));
+  }
+
+  private retireClient(client: AppServerClient, reason: BackendRetireReason): Promise<void> {
+    const idleMs = Math.max(0, Date.now() - (this.idleSince ?? Date.now()));
+    this.clearIdleTimer();
+    let detached = false;
+    const task = Promise.resolve().then(async () => {
+      try {
+        await client.retireProcess();
+      } catch (error) {
+        if (reason === "deploy") {
+          // retireOnEof ends stdin before waiting; tear down an idle half-dead process
+          // so subsequent seal retries and user turns do not wedge, while keeping active
+          // unsolicited work intact and still failing this seal attempt closed.
+          if (client === this.client && !this.hasActiveClientWork(client)) {
+            this.closeProcess();
+            detached = true;
+          } else if (client !== this.client) {
+            detached = true;
+          }
+          throw error;
+        }
+        if (client === this.client) {
+          if (this.turn) this.failTurn("Codex closed during idle retirement");
+          this.closeProcess();
+        }
+      } finally {
+        this.idleRetirement = undefined;
+        this.refreshIdleState();
+        if (detached) this.observer?.onClose();
+      }
+      this.observer?.onRetire({ reason, idleMs });
+    });
+    this.idleRetirement = task.catch(() => undefined);
+    this.refreshIdleState();
+    return task;
+  }
+
   private panelCalls = 0;
   private readonly retiring = new Set<Promise<void>>();
   private questionInterrupt?: Promise<void>;
@@ -217,6 +308,7 @@ export class CodexSession extends HostSessionBase {
     string,
     { turnId: string; manual: boolean; resolve(taken: boolean): void }
   >();
+  private codexRollout?: string;
   private context: ContextUsage | null = null;
   private rateLimits: RateLimitSnapshot | null = null;
   // Codex repeats a warning on every turn (a model without metadata): each
@@ -230,6 +322,7 @@ export class CodexSession extends HostSessionBase {
     usageRecorder?: UsageRecorder,
   ) {
     super();
+    this.idleRetireSeconds = config.idleRetireSeconds ?? DEFAULT_IDLE_RETIRE_SECONDS;
     this.observation = new CodexObservation(config, usageRecorder, (turnId) =>
       this.matchesTurn(turnId),
     );
@@ -300,7 +393,7 @@ export class CodexSession extends HostSessionBase {
 
   setGoal(goal: string | null): void {
     this.config.goal = goal ?? undefined;
-    this.scheduleIdleRetirement();
+    this.refreshIdleState();
   }
 
   // Codex retains tool declarations in the thread. Refresh panel
@@ -318,7 +411,14 @@ export class CodexSession extends HostSessionBase {
   }
 
   private connect(requireExistingThread = false): Promise<AppServerClient> {
-    if (this.client && this.launched !== this.launchKey()) this.closeProcess();
+    if (this.client && (this.launched !== this.launchKey() || this.client.stdinEnded)) {
+      if (this.client.stdinEnded && this.hasActiveBackgroundWork(this.client)) {
+        return Promise.reject(
+          new Error("Codex is busy waiting for active background work to finish"),
+        );
+      }
+      this.closeProcess();
+    }
     if (this.client && !this.client.closed && !this.connecting) {
       return Promise.resolve(this.client);
     }
@@ -327,7 +427,10 @@ export class CodexSession extends HostSessionBase {
       this.connecting = opening;
       void opening
         .finally(() => {
-          if (this.connecting === opening) this.connecting = null;
+          if (this.connecting === opening) {
+            this.connecting = null;
+            this.refreshIdleState();
+          }
         })
         .catch(() => {});
     }
@@ -335,6 +438,7 @@ export class CodexSession extends HostSessionBase {
   }
 
   private async open(requireExistingThread: boolean): Promise<AppServerClient> {
+    const startedAt = performance.now();
     const key = this.launchKey();
     const env = this.env();
     const transport =
@@ -343,7 +447,7 @@ export class CodexSession extends HostSessionBase {
       notification: (method, params, emittedAtMs) => {
         if (client === this.client) {
           this.onNotification(method, params, emittedAtMs);
-          if (!this.turn) this.scheduleIdleRetirement();
+          if (!this.turn) this.refreshIdleState();
         }
       },
       // A process being shut down calls no panel tool any more.
@@ -361,22 +465,41 @@ export class CodexSession extends HostSessionBase {
       if (client !== this.client) throw new Error("The app-server was replaced while starting.");
       this.observation.openThread(opened, this.sessionId);
       this.sessionId = threadId;
+      this.codexRollout = codexRolloutBinding(threadId, opened.path);
+      this.launched = key;
+      this.observer?.onSpawn({
+        mode: opened.resumed ? "resume" : "cold",
+        startupMs: performance.now() - startedAt,
+      });
     } catch (e) {
       if (this.client === client) this.client = null;
       client.close();
       throw e;
     }
-    this.launched = key;
     return client;
   }
 
-  private threadParams(): Record<string, unknown> {
+  private allowedPanelTools() {
+    const tools = this.panelTools?.tools ?? [];
+    return this.config.readOnly
+      ? tools.filter((t) => t.access === "read" && t.name !== questionTool.name)
+      : tools;
+  }
+
+  private threadParams(resuming = false): Record<string, unknown> {
     const model = this.config.model;
     const window = model ? codexContextWindow(model) : null;
     const readOnly = !!this.config.readOnly;
+    // Codex retains tool declarations from thread/start; a pre-upgrade read-only
+    // thread resumed without panelToolsDeclared cannot call newly granted tools,
+    // so do not advertise them in developerInstructions.
+    const advertisePanel = !readOnly || !resuming || this.panelToolsDeclared;
+    const panelInstructions = advertisePanel ? this.panelTools?.instructions : undefined;
     const instructions = readOnly
-      ? [READ_ONLY_ADVISOR_INSTRUCTIONS, this.panelTools?.instructions].filter(Boolean).join("\n\n")
-      : this.panelTools?.instructions;
+      ? panelInstructions?.includes(READ_ONLY_ADVISOR_INSTRUCTIONS)
+        ? panelInstructions
+        : [READ_ONLY_ADVISOR_INSTRUCTIONS, panelInstructions].filter(Boolean).join("\n\n")
+      : panelInstructions;
     const hasQuestion =
       !readOnly && !!this.panelTools?.tools.some((t) => t.name === questionTool.name);
     return {
@@ -402,18 +525,24 @@ export class CodexSession extends HostSessionBase {
   private async openThread(
     client: AppServerClient,
     requireExistingThread: boolean,
-  ): Promise<UsageThreadModel & { threadId: string }> {
+  ): Promise<UsageThreadModel & { threadId: string; path?: string | null; resumed: boolean }> {
     const threadId = this.sessionId;
     if (threadId) {
       try {
         const res = await client.request<OpenThreadResponse>("thread/resume", {
           threadId,
-          ...this.threadParams(),
+          ...this.threadParams(true),
           excludeTurns: true,
         });
         if (requireExistingThread && res?.thread?.id !== threadId)
           throw new Error("Could not verify the resumed Codex thread for recovery");
-        return { threadId, model: res?.model, modelProvider: res?.modelProvider };
+        return {
+          resumed: true,
+          threadId: res?.thread?.id ?? threadId,
+          path: res?.thread?.path,
+          model: res?.model,
+          modelProvider: res?.modelProvider,
+        };
       } catch (e) {
         if (
           requireExistingThread ||
@@ -428,22 +557,29 @@ export class CodexSession extends HostSessionBase {
       }
     }
     if (requireExistingThread) throw new Error("Missing Codex thread for recovery");
+    const tools = this.allowedPanelTools();
     const res = await client.request<OpenThreadResponse>("thread/start", {
-      ...this.threadParams(),
-      ...(this.panelTools?.tools.length &&
-        !this.config.readOnly && {
-          dynamicTools: [this.panelNamespace(this.panelTools)],
-        }),
+      ...this.threadParams(false),
+      ...(tools.length && {
+        dynamicTools: [this.panelNamespace(tools)],
+      }),
     });
-    return { threadId: res.thread.id, model: res.model, modelProvider: res.modelProvider };
+    this.panelToolsDeclared = tools.length > 0;
+    return {
+      resumed: false,
+      threadId: res.thread.id,
+      path: res.thread.path,
+      model: res.model,
+      modelProvider: res.modelProvider,
+    };
   }
 
-  private panelNamespace(tools: PanelToolset): Record<string, unknown> {
+  private panelNamespace(tools: PanelToolset["tools"]): Record<string, unknown> {
     return {
       type: "namespace",
       name: PANEL_NAMESPACE,
       description: "The agent-team panel: its projects, sessions and board.",
-      tools: tools.tools.map((t) => {
+      tools: tools.map((t) => {
         const { $schema: _, ...schema } = z.toJSONSchema(z.object(t.shape));
         return {
           type: "function",
@@ -481,6 +617,11 @@ export class CodexSession extends HostSessionBase {
         return { disposition: "rejected", error: "Codex dispatch cancelled" };
     }
     if (this.turn) throw new Error("Session is busy");
+    if (this.client?.stdinEnded && this.hasActiveBackgroundWork(this.client)) {
+      const error = "Codex is busy waiting for active background work to finish";
+      if (hooks) return { disposition: "rejected", error, retryable: true };
+      throw new Error(error);
+    }
     const prompt: PromptEnvelope =
       typeof input === "string" ? { text: input, inputId: "codex" } : input;
     const { text, panelContext } = prompt;
@@ -548,6 +689,8 @@ export class CodexSession extends HostSessionBase {
           return { disposition: "rejected", error: e instanceof Error ? e.message : String(e) };
         throw e;
       }
+    } finally {
+      this.refreshIdleState();
     }
   }
 
@@ -622,6 +765,8 @@ export class CodexSession extends HostSessionBase {
       if (generation === this.generation && this.turn) {
         this.failTurn(e instanceof Error ? e.message : String(e));
       }
+    } finally {
+      this.refreshIdleState();
     }
   }
 
@@ -682,7 +827,8 @@ export class CodexSession extends HostSessionBase {
             else unknown();
           },
         )
-        .catch(unknown);
+        .catch(unknown)
+        .finally(() => this.refreshIdleState());
     });
   }
 
@@ -726,6 +872,7 @@ export class CodexSession extends HostSessionBase {
       await interrupt;
     } finally {
       if (this.questionInterrupt === interrupt) this.questionInterrupt = undefined;
+      this.refreshIdleState();
     }
   }
 
@@ -754,6 +901,15 @@ export class CodexSession extends HostSessionBase {
     if (this.turn) this.endTurn();
   }
 
+  resetContext(): void {
+    this.abort();
+    this.sessionId = null;
+    this.codexRollout = undefined;
+    this.context = null;
+    this.recovery.discardProof();
+    this.panelToolsDeclared = false;
+  }
+
   get deployBusy(): boolean {
     return Boolean(
       this.turn ||
@@ -768,13 +924,14 @@ export class CodexSession extends HostSessionBase {
 
   async retireIdleProcess(signal: AbortSignal): Promise<void> {
     signal.throwIfAborted();
-    if (this.deployBusy) throw new Error("Codex is busy");
-    this.clearIdleTimer();
-    try {
-      await this.client?.retireProcess();
-    } finally {
-      this.scheduleIdleRetirement();
+    if (this.idleRetirement) {
+      await this.idleRetirement;
+      signal.throwIfAborted();
     }
+    if (this.deployBusy) throw new Error("Codex is busy");
+    if (!this.client) return;
+    await this.retireClient(this.client, "deploy");
+    signal.throwIfAborted();
   }
 
   async dispose(): Promise<void> {
@@ -793,9 +950,14 @@ export class CodexSession extends HostSessionBase {
     if (client?.exited && !client.closed) {
       const exited = client.exited;
       this.retiring.add(exited);
-      void exited.then(() => this.retiring.delete(exited));
+      void exited.then(() => {
+        this.retiring.delete(exited);
+        this.refreshIdleState();
+      });
     }
     client?.close();
+    this.refreshIdleState();
+    if (client && !this.idleRetirement) this.observer?.onClose();
   }
 
   private onClose(client: AppServerClient, reason: string): void {
@@ -806,6 +968,8 @@ export class CodexSession extends HostSessionBase {
     this.syncSteerTurn();
     this.projector.clearProcessActivity();
     if (this.turn) this.failTurn(reason);
+    this.refreshIdleState();
+    if (!this.idleRetirement) this.observer?.onClose();
   }
 
   private resetTurnAttempt(turn: CodexActiveTurn): void {
@@ -819,6 +983,7 @@ export class CodexSession extends HostSessionBase {
     this.advanceGeneration();
     this.questionInterrupt = undefined;
     this.turn = new CodexActiveTurn(withPrompt, compacting, roomDiscussion);
+    this.refreshIdleState();
     this.observation.resetTurnAttempt();
     this.recovery.discardAttempt();
     this.projector.resetTurn();
@@ -842,12 +1007,12 @@ export class CodexSession extends HostSessionBase {
     if (completedTurnId !== undefined) this.finishPendingSteers(completedTurnId);
     this.finishPendingSteers();
     if (terminal) this.emitEvent(terminal);
-    this.scheduleIdleRetirement();
+    this.refreshIdleState();
     this.syncRunState();
   }
 
   private failTurn(message: string): void {
-    this.projector.closeOpenTools("(stopped)");
+    this.projector.closeOpenTools("(stopped)", { clearCommands: true });
     // Process/RPC failures do not establish what the remote model or its tools did.
     this.endTurn({ kind: "error", content: `[Codex error] ${message}` });
   }
@@ -865,7 +1030,7 @@ export class CodexSession extends HostSessionBase {
         this.client && this.sessionId,
         active.started && !active.interruptRequested,
       );
-      this.projector.closeOpenTools("(stopped)");
+      this.projector.closeOpenTools("(stopped)", { clearCommands: true });
       if (error?.codexErrorInfo === "usageLimitExceeded") {
         this.endTurn(this.refused(error), turnFrame.id);
         return;
@@ -879,7 +1044,9 @@ export class CodexSession extends HostSessionBase {
       return;
     }
     const interrupted = turnFrame.status === "interrupted";
-    this.projector.closeOpenTools(interrupted ? "(interrupted)" : "(no result)");
+    this.projector.closeOpenTools(interrupted ? "(interrupted)" : "(no result)", {
+      clearCommands: interrupted,
+    });
     this.endTurn(this.resultEvent(active, interrupted), turnFrame.id);
   }
 
@@ -919,10 +1086,12 @@ export class CodexSession extends HostSessionBase {
     if (method !== "item/tool/call")
       return Promise.reject(new Error(`agent-team does not answer ${method}`));
     this.panelCalls++;
+    this.refreshIdleState();
     this.emit("deploy_activity");
-    return this.callTool(params as unknown as DynamicToolCallParams).finally(
-      () => this.panelCalls--,
-    );
+    return this.callTool(params as unknown as DynamicToolCallParams).finally(() => {
+      this.panelCalls--;
+      this.refreshIdleState();
+    });
   }
 
   private async callTool(call: DynamicToolCallParams): Promise<DynamicToolCallResponse> {
@@ -932,7 +1101,7 @@ export class CodexSession extends HostSessionBase {
     });
     const tool =
       call.namespace === PANEL_NAMESPACE && call.threadId === this.sessionId
-        ? this.panelTools?.tools.find((t) => t.name === call.tool)
+        ? this.allowedPanelTools().find((t) => t.name === call.tool)
         : undefined;
     if (!tool) return reply(`${call.tool} is not available to this session.`, false);
     const args = parsePanelToolArgs(tool, call.arguments);
@@ -1095,10 +1264,11 @@ export class CodexSession extends HostSessionBase {
       }
       turn.compactionItems.delete(item.id);
       this.syncSteerTurn();
-      // The compacted-context update can arrive before item/completed (codex/resume).
+      // The compacted-context update can arrive before item/completed (codex/session-lifecycle).
       this.context = turn.context;
       this.emitEvent({
         kind: "compact",
+        phase: "completed",
         content: "Context compacted",
         context: this.context,
       });
@@ -1170,6 +1340,8 @@ export class CodexSession extends HostSessionBase {
       sessionId: this.sessionId,
       config: { ...this.config },
       usage: { ...this.usage },
+      ...(this.codexRollout && { codexRollout: this.codexRollout }),
+      ...(this.panelToolsDeclared && { panelToolsDeclared: true }),
       ...(proof && { codexRecoveryProof: proof }),
     };
   }
@@ -1177,6 +1349,8 @@ export class CodexSession extends HostSessionBase {
   static fromState(state: SessionState, usageRecorder?: UsageRecorder): CodexSession {
     const session = new CodexSession(state.config, usageRecorder);
     session.sessionId = state.sessionId;
+    session.codexRollout = state.codexRollout;
+    session.panelToolsDeclared = state.panelToolsDeclared === true;
     session.usage = { ...state.usage };
     session.recovery.restore(state.codexRecoveryProof, state.sessionId);
     return session;

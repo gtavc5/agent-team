@@ -3,7 +3,7 @@ import { brotliDecompressSync, gunzipSync, inflateSync } from "node:zlib";
 import { futureReset, headerReset, notRecoverable } from "../quota/reset";
 
 export type CcpaOperation =
-  "streamGenerateContent" | "fetchAvailableModels" | "retrieveUserQuotaSummary";
+  "streamGenerateContent" | "fetchAvailableModels" | "retrieveUserQuotaSummary" | "loadCodeAssist";
 export type ProxyFailure = {
   kind: "proxy_error";
   operation: CcpaOperation;
@@ -104,6 +104,7 @@ export function ccpaObservation(
   headers: IncomingHttpHeaders,
   bytes?: Buffer,
 ): CcpaObservation {
+  if (op === "loadCodeAssist") return { kind: "response", model, limited: false };
   const body = record(decode(bytes, headers["content-encoding"]));
   if (op !== "streamGenerateContent") {
     const exhausted = new Map<string, number>();

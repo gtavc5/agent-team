@@ -1,6 +1,7 @@
+import type { UiDialogIdentity } from "../../../shared/workspace-types";
 import type { UiDialogRequest } from "../domain/client";
 
-export function uiDialogKey(dialog: UiDialogRequest): string {
+export function uiDialogKey(dialog: UiDialogIdentity): string {
   return [dialog.workspaceId, dialog.agentId, dialog.processGeneration, dialog.requestId].join(":");
 }
 

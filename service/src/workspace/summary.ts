@@ -1,3 +1,4 @@
+import { isReplyWorkflowCall } from "../../../shared/reply-workflow";
 import { isBackgroundToolActivity } from "../../../shared/stream-events";
 import type { Message } from "./types";
 import { canPromoteQueued } from "./delivery-queue";
@@ -95,6 +96,7 @@ export function summarizeEvent(e: StreamEvent): StreamEvent {
   switch (e.kind) {
     case "tool_use": {
       const body = e.content ?? "";
+      if (isReplyWorkflowCall(e)) base.replyWorkflow = true;
       // The panel's calls show as lines of their own (a session started, a
       // message sent, a scheduled message created): what was sent and answered, like a banner's text.
       const panel = panelActionOf(e);
@@ -129,6 +131,7 @@ export function summarizeEvent(e: StreamEvent): StreamEvent {
     case "notice":
     case "retry":
     case "error": {
+      if (e.kind === "compact" && e.phase) base.phase = e.phase;
       const text = e.content ?? "";
       base.content = capped(text);
       if (text.length > BANNER_MAX) base.contentLength = text.length;
@@ -152,10 +155,13 @@ export type WireMessageOptions = { unreported?: boolean };
 /** Strip persistence-only dispatch fields before broadcasting a message over WS. */
 export function wireMessage(m: Message, opts?: WireMessageOptions): Message {
   const hasSubagent = m.events?.some((e) => e.subagent) ?? false;
+  const hasLegacyAnchor = "piForkAnchor" in m;
   if (
     !hasSubagent &&
+    !hasLegacyAnchor &&
     m.queuedEnvelope === undefined &&
     m.dispatchAttempt === undefined &&
+    m.asideQuote === undefined &&
     !m.roomInputs &&
     !m.roomRecipients &&
     !m.roomSequence
@@ -164,25 +170,27 @@ export function wireMessage(m: Message, opts?: WireMessageOptions): Message {
   return { ...wireFields(m, opts), ...(hasSubagent && { events: m.events?.map(toWireEvent) }) };
 }
 
-export function toWireMessage(m: Message): Message {
-  return wireMessage(m);
-}
-
 function wireFields(m: Message, opts?: WireMessageOptions): Message {
+  // Strip server-only fields (including legacy persisted piForkAnchor paths).
   const {
     queuedEnvelope: _queued,
     dispatchAttempt: _attempt,
+    asideQuote: _asideQuote,
+    piForkAnchor: _legacyAnchor,
     roomInputs: _inputs,
     roomSequence: _sequence,
     roomAuthor: _author,
     roomRecipients: _recipients,
     ...wire
-  } = m;
-  return canPromoteQueued(m, opts) ? { ...wire, canPromote: true } : wire;
+  } = m as Message & { piForkAnchor?: unknown };
+  return {
+    ...wire,
+    ...(canPromoteQueued(m, opts) && { canPromote: true }),
+  };
 }
 
-export function summarizeMessage(m: Message): Message {
-  return summarizeWireMessage(m);
+export function summarizeMessage(m: Message, opts?: WireMessageOptions): Message {
+  return summarizeWireMessage(m, opts);
 }
 
 function summarizeWireMessage(m: Message, opts?: WireMessageOptions): Message {

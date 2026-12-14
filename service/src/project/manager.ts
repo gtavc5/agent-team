@@ -18,6 +18,7 @@ import { scheduleMessageTool, type ScheduleAction, type ScheduleActionArgs } fro
 import { projectLead, projectMembers } from "./session-view";
 import { ProjectStore, type Project } from "./store";
 import {
+  asideToolset,
   leadToolset,
   standaloneToolset,
   withProjectLocalInstructions,
@@ -239,18 +240,80 @@ export class ProjectManager {
   setArchived(id: string, archived: boolean): void {
     const project = this.requireActive(id);
     const live = this.members(id).filter((w) => !w.isArchived);
-    const busy = live.filter((w) => !w.isIdle);
+    const busy = live.filter(
+      (w) => !(this.host.isFamilyIdle ? this.host.isFamilyIdle(w) : w.isIdle),
+    );
     if (archived && busy.length) {
       throw new Error(`Still busy: ${busy.map((w) => `"${w.name}"`).join(", ")}; stop them first`);
     }
-    project.archivedAt = archived ? Date.now() : null;
+    const now = Date.now();
+    project.archivedAt = archived ? now : null;
+    if (!archived) project.restoredAt = now;
     this.store.save(project);
     const lead = this.leadOf(id);
     if (archived && lead) this.recovery.stop(lead);
     if (archived) for (const w of live) this.host.archiveWorkspace(w);
-    else if (lead?.isArchived) this.host.restoreWorkspace(lead);
+    else if (lead) {
+      if (lead.isArchived) this.host.restoreWorkspace(lead);
+      if (!lead.isArchived && lead.lastActivityAt < now) {
+        lead.lastActivityAt = now;
+        this.host.saveWorkspaceNow(lead);
+      }
+    }
     this.changed(id);
     for (const w of this.members(id)) this.reporting.showAwaiting(w);
+  }
+
+  // Shelves active projects whose entire membership (lead, workers, and aside
+  // children) has been idle past `days`, without deleting any data.
+  sweepArchives(days: number): void {
+    if (days <= 0) return;
+    const cutoff = Date.now() - days * 86400_000;
+    for (const project of this.store.list()) {
+      if (project.status !== "active" || project.archivedAt) continue;
+      let latestActivity = Math.max(project.createdAt, project.restoredAt ?? 0);
+      if (latestActivity > cutoff) continue;
+      const members = this.members(project.id);
+      const lead = this.leadOf(project.id);
+      if (lead && !members.includes(lead)) members.push(lead);
+      let blocked = false;
+      for (const w of members) {
+        if (w.lastActivityAt > latestActivity) latestActivity = w.lastActivityAt;
+        if (this.host.asidesOf) {
+          for (const aside of this.host.asidesOf(w.id)) {
+            if (aside.lastActivityAt > latestActivity) latestActivity = aside.lastActivityAt;
+            if (!aside.isArchived && (!aside.isIdle || aside.hasPendingDialogs)) {
+              blocked = true;
+              break;
+            }
+          }
+        }
+        if (blocked || latestActivity > cutoff) {
+          blocked = true;
+          break;
+        }
+        if (w.isArchived) continue;
+        const familyIdle = this.host.isFamilyIdle ? this.host.isFamilyIdle(w) : w.isIdle;
+        if (!familyIdle) {
+          blocked = true;
+          break;
+        }
+        if (w.projectLink?.role === "lead" && w.leadOutage && w.leadOutage.phase !== "held") {
+          blocked = true;
+          break;
+        }
+        if (this.awaitsUser(w) || this.host.hasPendingSchedules?.(w)) {
+          blocked = true;
+          break;
+        }
+      }
+      if (blocked || latestActivity > cutoff) continue;
+      try {
+        this.setArchived(project.id, true);
+      } catch (error) {
+        console.error(`[projects] auto-archive ${project.id} failed`, error);
+      }
+    }
   }
 
   // At startup: an archived project keeps none of its idle sessions live.
@@ -354,6 +417,7 @@ export class ProjectManager {
       for (const w of members) {
         this.host.cancelWorkspaceTimers?.(w);
         this.host.loadWorkspace(w);
+        await this.host.sealWorkspaceChildren?.(w);
         if (w.projectLink?.role === "lead") this.recovery.stop(w);
       }
       await Promise.all(members.map((w) => w.seal()));
@@ -387,6 +451,36 @@ export class ProjectManager {
   }
 
   toolsFor(workspace: Workspace): PanelToolset {
+    if (workspace.aside) {
+      const language = this.host.userLanguage?.();
+      const parentId = workspace.aside.parentWorkspaceId;
+      const parent = this.host.workspace(parentId);
+      const link = parent?.projectLink;
+      if (link && !link.isolated) {
+        const project = this.store.get(link.projectId);
+        if (project?.status === "active") {
+          const checkAccess = () => {
+            const currentLink = this.host.workspace(parentId)?.projectLink;
+            if (
+              !currentLink ||
+              currentLink.isolated ||
+              currentLink.projectId !== project.id ||
+              this.store.get(project.id)?.status !== "active"
+            ) {
+              throw new Error("Project read access is no longer available for this aside");
+            }
+          };
+          return asideToolset(
+            this.api,
+            project,
+            this.store.notesDir(project.id),
+            language,
+            checkAccess,
+          );
+        }
+      }
+      return asideToolset(this.api, undefined, undefined, language);
+    }
     const set = this.roleToolset(workspace);
     if (this.host.scheduleAction && this.host.agentScheduleEnabled?.()) {
       set.tools.push(
@@ -443,6 +537,9 @@ export class ProjectManager {
   private refreshPanelTools(w: Workspace): void {
     const tools = this.toolsFor(w);
     for (const a of w.agents.values()) a.session.setPanelTools?.(tools);
+    if (!w.aside && this.host.asidesOf) {
+      for (const aside of this.host.asidesOf(w.id)) this.refreshPanelTools(aside);
+    }
   }
 
   workerIdle(w: Workspace): void {

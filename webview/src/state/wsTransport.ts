@@ -1,4 +1,9 @@
 import type { TelemetryAction } from "../../../shared/telemetry";
+import {
+  isServerWsMessage,
+  type ClientWsMessage,
+  type ServerWsMessage,
+} from "../../../shared/ws-protocol";
 import { configureTelemetry, recordTelemetry } from "../ui/telemetry";
 
 // A parked mobile page can lose its socket without a close event.
@@ -15,10 +20,7 @@ export function resolveWsUrl(): string {
   return `${proto}//${loc.host}${loc.pathname}`;
 }
 
-export function wsTelemetryAction(data: {
-  type: string;
-  force?: unknown;
-}): TelemetryAction | undefined {
+export function wsTelemetryAction(data: ClientWsMessage): TelemetryAction | undefined {
   switch (data.type) {
     case "interrupt":
     case "abort":
@@ -28,8 +30,6 @@ export function wsTelemetryAction(data: {
       return "chat.cancel_queued";
     case "steer_queued":
       return "chat.steer_queued";
-    case "cancel_wakeup":
-      return "chat.cancel_wakeup";
     case "load_message_details":
       return "trace.load_details";
     case "archive_workspace":
@@ -38,6 +38,8 @@ export function wsTelemetryAction(data: {
       return "workspace.restore";
     case "refresh_quota":
       return data.force === true ? "quota.refresh" : undefined;
+    default:
+      return undefined;
   }
 }
 
@@ -45,7 +47,7 @@ export interface WsTransportHandlers {
   onConnecting?: () => void;
   onOpen: (epoch: number) => void;
   onClose: () => void;
-  onFrame: (msg: Record<string, unknown>) => void;
+  onFrame: (msg: ServerWsMessage) => void;
   onVisible?: () => void;
 }
 
@@ -91,7 +93,7 @@ export class WsTransport {
     this.settleProbe();
   }
 
-  send(data: { type: string; [key: string]: unknown }, userIntent = false): boolean {
+  send(data: ClientWsMessage, userIntent = false): boolean {
     if (userIntent) {
       const action = wsTelemetryAction(data);
       if (action) recordTelemetry(action);
@@ -197,7 +199,14 @@ export class WsTransport {
     ws.onmessage = (e) => {
       if (this.ws !== ws) return;
       this.settleProbe();
-      this.handlers.onFrame(JSON.parse(e.data as string) as Record<string, unknown>);
+      if (typeof e.data !== "string") return;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(e.data);
+      } catch {
+        return;
+      }
+      if (isServerWsMessage(parsed)) this.handlers.onFrame(parsed);
     };
     return ws;
   }

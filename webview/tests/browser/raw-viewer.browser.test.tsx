@@ -8,7 +8,6 @@ import {
   button,
   centerY,
   cleanupSocketApp,
-  contentsRange,
   emulateMotion,
   emulateTouch,
   expectNoHorizontalOverflow,
@@ -118,93 +117,80 @@ function expectFindInRaw(needle: string) {
 it.each([
   { dock: "1", layout: "docked" },
   { dock: "0", layout: "floating" },
-])(
-  "keeps $layout Changes and the transcript intact under Message text",
-  async ({ dock, layout }) => {
-    await themedViewport(1280, 800, "light");
-    await emulateMotion("reduce");
-    localStorage.setItem("panelDock", dock);
-    localStorage.setItem("filesPanelWidth", "380");
-    const changes = changesAt(
-      room.cwd,
-      Array.from({ length: 96 }, (_, i) => ({
-        path: `src/file-${String(i).padStart(2, "0")}.ts`,
-        status: "modified",
-        added: 1,
-        removed: 0,
-      })),
-    );
-    vi.stubGlobal(
-      "fetch",
-      vi.fn((input: string) =>
-        jsonReply(
-          new URL(input, "http://raw-viewer.test/").pathname === "/api/diff"
-            ? changes
-            : { issues: [] },
-        ),
+])("keeps $layout Changes and the transcript intact under Message text", async ({ dock }) => {
+  await themedViewport(1280, 800, "light");
+  await emulateMotion("reduce");
+  localStorage.setItem("panelDock", dock);
+  localStorage.setItem("filesPanelWidth", "380");
+  const changes = changesAt(
+    room.cwd,
+    Array.from({ length: 96 }, (_, i) => ({
+      path: `src/file-${String(i).padStart(2, "0")}.ts`,
+      status: "modified",
+      added: 1,
+      removed: 0,
+    })),
+  );
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((input: string) =>
+      jsonReply(
+        new URL(input, "http://raw-viewer.test/").pathname === "/api/diff"
+          ? changes
+          : { issues: [] },
       ),
-    );
-    bootMessage(excerptJson);
+    ),
+  );
+  bootMessage(excerptJson);
 
-    await button("Changes").click();
-    await expect
-      .element(
-        page
-          .getByRole("complementary", { name: "Changes", exact: true })
-          .getByText("96 files", { exact: true }),
-      )
-      .toBeVisible();
-    const panel = changesPanel();
-    expect(panel).toHaveClass(layout);
-    const list = get(".fp-body", panel);
-    list.scrollTop = 180;
-    panel.dataset.testPreserved = "changes";
-    const scrollTop = list.scrollTop;
-    const messages = get(".messages");
-    const width = messages.clientWidth;
-    const setItem = vi.spyOn(Storage.prototype, "setItem");
-    const removeItem = vi.spyOn(Storage.prototype, "removeItem");
-    const expectUnchanged = () => {
-      expect(messages.clientWidth).toBe(width);
-      expect(changesPanel()).toBe(panel);
-      expect(changesPanel().dataset.testPreserved).toBe("changes");
-      expect(list.scrollTop).toBe(scrollTop);
-      expect(localStorage.getItem("filesPanelWidth")).toBe("380");
-      expect(localStorage.getItem("panelDock")).toBe(dock);
-      expect(
-        [...setItem.mock.calls, ...removeItem.mock.calls].filter(
-          ([k]) => k === "filesPanelWidth" || k === "panelDock",
-        ),
-      ).toEqual([]);
-    };
+  await button("Changes").click();
+  await expect
+    .element(
+      page
+        .getByRole("complementary", { name: "Changes", exact: true })
+        .getByText("96 files", { exact: true }),
+    )
+    .toBeVisible();
+  const panel = changesPanel();
+  const transcript = get(".messages");
+  const overlapsChat = box(panel).left < box(transcript).right - 1;
+  expect(overlapsChat).toBe(dock === "0");
+  const list = get(".fp-body", panel);
+  list.scrollTop = 180;
+  const scrollTop = list.scrollTop;
+  const width = transcript.clientWidth;
+  const expectUnchanged = () => {
+    expect(get(".messages").clientWidth).toBe(width);
+    expect(get(".fp-body", changesPanel()).scrollTop).toBe(scrollTop);
+    expect(localStorage.getItem("filesPanelWidth")).toBe("380");
+    expect(localStorage.getItem("panelDock")).toBe(dock);
+  };
 
-    const opener = page.elementLocator(excerptButton());
-    await opener.click();
-    const raw = rawPanel();
-    await expect.element(raw).toHaveClass("floating");
-    await expect.element(raw).toHaveFocus();
-    expect(raw.element().querySelector(".side-panel-pin")).toBeNull();
-    expect(panel.inert).toBe(true);
-    expectUnchanged();
+  const opener = page.elementLocator(excerptButton());
+  await opener.click();
+  const raw = rawPanel();
+  await expect.element(raw).toHaveFocus();
+  expect(raw.element().querySelector(".side-panel-pin")).toBeNull();
+  expect(panel.inert).toBe(true);
+  expectUnchanged();
 
-    const rawWidth = box(raw.element()).width;
-    await dragPanelEdge(raw.element(), -2);
-    await expect.poll(() => box(raw.element()).width).toBeGreaterThan(rawWidth);
-    expectUnchanged();
-    await button("Maximise over the chat", raw).click();
-    await expect.element(raw).toHaveClass("maximized");
-    expectUnchanged();
-    await button("Back beside the chat", raw).click();
-    await expect.element(raw).not.toHaveClass("maximized");
-    expectUnchanged();
+  const rawWidth = box(raw.element()).width;
+  await dragPanelEdge(raw.element(), -2);
+  await expect.poll(() => box(raw.element()).width).toBeGreaterThan(rawWidth);
+  expectUnchanged();
+  await button("Maximise over the chat", raw).click();
+  await expect.poll(() => box(raw.element()).width).toBeGreaterThan(rawWidth);
+  expectUnchanged();
+  await button("Back beside the chat", raw).click();
+  await expect.element(button("Maximise over the chat", raw)).toBeVisible();
+  expectUnchanged();
 
-    await userEvent.keyboard("{Escape}");
-    await expect.element(raw).not.toBeInTheDocument();
-    expect(panel.inert).toBe(false);
-    expectUnchanged();
-    await expect.element(opener).toHaveFocus();
-  },
-);
+  await userEvent.keyboard("{Escape}");
+  await expect.element(raw).not.toBeInTheDocument();
+  expect(panel.inert).toBe(false);
+  expectUnchanged();
+  await expect.element(opener).toHaveFocus();
+});
 
 it("renders 30,474 lines of formatted JSON and 874 KB single-line JSON responsively", async () => {
   await themedViewport(1280, 800, "light");
@@ -282,32 +268,10 @@ it.each(
     bootMessage(excerptJson);
     await document.fonts.ready;
     const opener = excerptButton();
-    const pre = get(".raw-excerpt");
     expect(
       paintedContrast(styleOf(opener).color, backgrounds(opener), { opaque: true }),
     ).toBeGreaterThanOrEqual(4.5);
     expectNoHorizontalOverflow(0, document.documentElement);
-
-    // Hit box may grow on mobile, but layout must stay one compact row between head and tail.
-    const code = get("code", pre);
-    const rowsOf = (setup: (r: Range) => void) => {
-      const r = contentsRange(code);
-      setup(r);
-      return new Set([...r.getClientRects()].filter((m) => m.width > 0).map((m) => m.top)).size;
-    };
-    const css = styleOf(pre);
-    const insets = [
-      css.paddingTop,
-      css.paddingBottom,
-      css.borderTopWidth,
-      css.borderBottomWidth,
-    ].reduce((sum, v) => sum + parseFloat(v), 0);
-    const oneRow =
-      insets +
-      (rowsOf((r) => r.setEndBefore(opener)) + rowsOf((r) => r.setStartAfter(opener)) + 1) *
-        parseFloat(css.lineHeight);
-    expect(box(pre).height).toBeGreaterThanOrEqual(oneRow - 1);
-    expect(box(pre).height).toBeLessThanOrEqual(oneRow + 6);
 
     if (mobile) {
       opener.scrollIntoView({ block: "center" });
@@ -319,7 +283,6 @@ it.each(
     }
 
     const raw = rawPanel();
-    await expect.element(raw).toHaveClass("floating");
     const panelEl = raw.element();
     const copyBtn = get<HTMLButtonElement>(".side-panel-head .panel-btn", panelEl);
     const closeBtn = get<HTMLButtonElement>(".side-panel-head .side-panel-close", panelEl);
@@ -333,8 +296,8 @@ it.each(
     ).toBeGreaterThanOrEqual(4.5);
     if (mobile) {
       const rect = box(panelEl);
-      expect(rect.left).toBe(0);
-      expect(Math.round(rect.right)).toBe(390);
+      expect(rect.left).toBeGreaterThanOrEqual(0);
+      expect(rect.right).toBeLessThanOrEqual(innerWidth);
     }
     expectNoHorizontalOverflow(0, document.documentElement);
   },

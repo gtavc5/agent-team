@@ -1,9 +1,8 @@
+import { geminiEffortLevels } from "../quota/gemini-pools";
 import { codexBinary } from "./codex-binary";
 
-export type Backend = "pi" | "codex";
-
-export type LegacyBackend = "claude" | "cursor" | "agy";
-export type AnyBackend = Backend | LegacyBackend;
+import type { AgentPreset, Backend, ModelOption } from "../../../shared/workspace-types";
+export type { AgentPreset, Backend, ModelOption };
 
 export interface PiAvailableModel {
   /** Exact CCPA server models advertised by the ACP thinking-level map. */
@@ -17,15 +16,6 @@ export interface PiAvailableModel {
   contextWindow?: number;
 }
 
-export interface AgentPreset {
-  name: string;
-  avatar: string;
-  color: string;
-  model?: string;
-  effort?: string;
-  when_to_use?: string;
-}
-
 export const AGENT_PRESETS: AgentPreset[] = [
   { name: "Laffey", avatar: "avatars/Laffey.jpg", color: "#D8A0D8" },
   { name: "Allen", avatar: "avatars/Allen.jpg", color: "#8AB4F8" },
@@ -34,17 +24,6 @@ export const AGENT_PRESETS: AgentPreset[] = [
   { name: "Ayanami", avatar: "avatars/Ayanami.jpg", color: "#A5B4FC" },
 ];
 
-export interface ModelOption {
-  id: string;
-  label: string;
-  backend: Backend;
-  effort?: string;
-  effortLevels?: string[];
-  contextWindow?: number;
-  fastTier?: string;
-  defaultEffort?: string;
-}
-
 const CODEX_EFFORT = ["low", "medium", "high", "xhigh"];
 const CODEX_EFFORT_MAX = [...CODEX_EFFORT, "max"];
 const CODEX_EFFORT_ULTRA = [...CODEX_EFFORT_MAX, "ultra"];
@@ -52,8 +31,8 @@ const CODEX_CONTEXT = 272_000;
 const CODEX_CONTEXT_1M = 872_000;
 const CODEX_FAST = "priority";
 
-// 0.172.0 model/list, with the default and maximum context windows from
-// its refreshed models_cache.json. [1m] is a YAAT override, not a wire slug.
+// Native catalog defaults and maximum context windows (including 0.177.3's
+// embedded GPT-6.3-Astra). [1m] is a YAAT override, not a wire slug.
 function codexPair(
   id: string,
   label: string,
@@ -78,6 +57,7 @@ function codexPair(
 
 const PICKER_FAMILIES = [
   codexPair("gpt-6.2-sol", "GPT-6.2-Sol", "low", 500_000),
+  codexPair("gpt-6.3-astra", "GPT-6.3-Astra", "low"),
   codexPair("gpt-6.2-astra", "GPT-6.2-Astra", "low"),
   codexPair("gpt-6.1-terra", "GPT-6.1 Terra", "low", 500_000),
   codexPair("gpt-6-luna", "GPT-6-Luna", "medium", CODEX_CONTEXT, CODEX_EFFORT_MAX),
@@ -175,6 +155,7 @@ export function effortLevelsForModel(
 ): string[] | undefined {
   return (
     catalog?.find((m) => m.id === modelId)?.effortLevels ??
+    geminiEffortLevels(modelId) ??
     findModelOption(modelId)?.effortLevels ??
     (backendForModel(modelId) === "pi" ? undefined : [])
   );

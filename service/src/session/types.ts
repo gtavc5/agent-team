@@ -1,4 +1,4 @@
-import type { LegacyBackend, AnyBackend, Backend } from "../config/presets";
+import type { Backend } from "../config/presets";
 import type {
   ScheduleToolAction,
   StreamEvent as SharedStreamEvent,
@@ -12,27 +12,20 @@ export type {
   ThinkingStats,
   ToolInput,
 } from "../../../shared/stream-events";
-import type { SubagentStatus } from "../../../shared/subagent-status";
 export type { ContextUsage } from "../../../shared/context-usage";
+export type {
+  BackgroundTask,
+  CommandInfo,
+  MessageStatus,
+  RunState,
+} from "../../../shared/workspace-types";
 
 /** Project optional fields without confusing omission with empty strings, false or null. */
 export function definedFields<T extends object>(fields: T): T {
   return Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined)) as T;
 }
-export function isLegacyBackend(b: string | undefined): b is LegacyBackend {
-  return b === "claude" || b === "cursor" || b === "agy";
-}
-
 export function isActiveBackend(b: string | undefined): b is Backend {
   return b === "pi" || b === "codex";
-}
-
-export interface CommandInfo {
-  name: string;
-  description: string;
-  argumentHint: string;
-  aliases?: string[];
-  source?: "panel" | "pi" | "extension" | "skill" | "prompt";
 }
 
 export type ToolSource = "panel" | "builtin" | "extension" | "mcp";
@@ -73,12 +66,6 @@ export interface StreamEvent extends SharedStreamEvent {
   subagent?: SubAgentInfo;
 }
 
-// What an agent is doing from the user's point of view. "waiting" = the
-// turn ended but background work (subagents, tasks) will re-invoke it;
-// "sleeping" = a scheduled wake-up is pending. Messages can be sent in every
-// state but "working" (where they queue).
-export type RunState = "idle" | "working" | "waiting" | "sleeping";
-
 export interface SubAgentInfo extends SharedSubAgentInfo {
   prompt?: string;
   events?: StreamEvent[];
@@ -103,19 +90,6 @@ export const emptyUsage = (): UsageStats => ({
   turns: 0,
   duration_ms: 0,
 });
-
-export interface BackgroundTask {
-  id: string;
-  type: string;
-  description: string;
-  // Epoch ms when the panel first saw it.
-  since: number;
-  status?: SubagentStatus;
-  cancellable?: boolean;
-}
-
-export type MessageStatus =
-  "done" | "streaming" | "error" | "queued" | "starting" | "dispatching" | "outcome_unknown";
 
 export type InputTrigger = "user" | "lead" | "worker" | "peer" | "system" | "auto" | "retry";
 
@@ -169,12 +143,12 @@ export interface DispatchedReportProbeResult {
 
 export interface SessionConfig {
   cwd: string;
-  backend?: AnyBackend;
+  backend?: Backend;
   model?: string;
   effort?: string;
   // Fast mode (codex: the model's fast service tier).
   fast?: boolean;
-  // Retained for backward-compatible state deserialization only; /goal is disabled.
+  // Codex goal objective in force, if set with /goal.
   goal?: string;
   permissionMode?: string;
   systemPrompt?: string;
@@ -183,24 +157,24 @@ export interface SessionConfig {
   dataDir?: string;
   uploadsDir?: string;
   normalizedCwd?: string;
-  // Caller-owned override; YAAT only manages profiles in homes it prepares itself.
+  // Caller-owned override of the managed Pi home.
   piAgentDir?: string;
   piSessionDir?: string;
   piBridgeExtensionPath?: string;
   piSubagentsRoot?: string;
   piAntigravityEntryPath?: string;
-  piAcp?: {
-    binding_idle_seconds?: number;
-    permissions?: "yolo" | "default" | "auto_edit";
-    runtime_updates?: "automatic" | "notify" | "manual";
-  };
   piPackages?: string[];
   piExcludePackages?: string[];
   piOffline?: boolean;
+  piAcpBindingIdleMs?: number;
+  idleRetireSeconds?: number;
   piBinary?: string;
   piArgs?: string[];
   workspaceId?: string;
   agentId?: string;
+  // A pre-materialized Pi session (an aside fork branch) to resume on first
+  // send instead of creating a fresh one. Ignored once state is restored.
+  initialSession?: { sessionId: string; sessionFile: string };
   readOnly?: boolean;
 }
 
@@ -216,7 +190,11 @@ export interface SessionState {
   sessionId: string | null;
   config: SessionConfig;
   usage: UsageStats;
+  codexRollout?: string;
   sessionFile?: string | null;
+  acpBound?: boolean;
+  // Codex dynamic panel tools are bound at thread/start and cannot be added on thread/resume.
+  panelToolsDeclared?: boolean;
   // Observed settled admission; Codex must independently confirm the latest failed turn.
   codexRecoveryProof?: CodexRecoveryProof;
   asyncTasks?: { runId: string; taskId: string; asyncDir: string }[];

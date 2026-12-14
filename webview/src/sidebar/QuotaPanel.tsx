@@ -7,6 +7,7 @@ import { SidebarDisclosure } from "./SidebarDisclosure";
 import {
   detailWindowLabel,
   formatShortDateTime,
+  GOOGLE_AI_ULTRA,
   isQuotaStale,
   quotaAvailabilityLabel,
   quotaReasonLabel,
@@ -55,7 +56,7 @@ export function QuotaPanel({
   };
 
   return (
-    <section className="quota-panel system-status-panel" aria-label={tr("quotaUsed")}>
+    <section className="quota-panel system-status-panel tnum" aria-label={tr("quotaUsed")}>
       <header className="quota-header">
         <span className="quota-heading">{tr("quotaUsed")}</span>
         {quota.rows.length === 0 && <span className="quota-detail-meta">{tr("noQuotaData")}</span>}
@@ -79,21 +80,26 @@ export function QuotaPanel({
             const open = expanded.has(key);
             const detailsId = `${panelId}-row-${index}`;
             const isUnavailable = row.availability !== "available";
-            const waitingHint = isUnavailable ? quotaWaitingHint(row) : undefined;
-            const isError = isUnavailable && !waitingHint;
+            const statusOnly = row.provider === GOOGLE_AI_ULTRA && row.windows.length === 0;
+            const waitingHint = isUnavailable && !statusOnly ? quotaWaitingHint(row) : undefined;
+            const isError = isUnavailable && !statusOnly && !waitingHint;
             const needsSetup = row.reason === "waiting for ACP setup";
             const isStale = isQuotaStale(row, displayTime);
             const summaryWindows = selectSummaryWindows(row.windows);
             const localizedReason = row.reason ? quotaReasonLabel(row.reason) : undefined;
             const [first, second] = summaryWindows;
             const highest = second && second.usedPct > first.usedPct ? second : first;
-            const statusText = needsSetup
-              ? tr("quotaWaitingExplicitAcpSetup")
-              : waitingHint
-                ? (localizedReason ?? waitingHint)
-                : [quotaAvailabilityLabel(row.availability), localizedReason]
-                    .filter(Boolean)
-                    .join(": ");
+            const statusText = statusOnly
+              ? isUnavailable
+                ? tr("quotaNotAvailable")
+                : tr("quotaReady")
+              : needsSetup
+                ? tr("quotaWaitingExplicitAcpSetup")
+                : waitingHint
+                  ? (localizedReason ?? waitingHint)
+                  : [quotaAvailabilityLabel(row.availability), localizedReason]
+                      .filter(Boolean)
+                      .join(": ");
             const rowLabel = labels[index];
 
             return (
@@ -104,16 +110,18 @@ export function QuotaPanel({
                 <button
                   type="button"
                   className="quota-row-toggle"
+                  aria-current={row.active || undefined}
                   aria-expanded={open}
                   aria-controls={detailsId}
                   onClick={() => toggleRow(key, row.provider)}
-                  title={isUnavailable ? `${rowLabel} — ${statusText}` : rowLabel}
+                  title={statusOnly || isUnavailable ? `${rowLabel} — ${statusText}` : rowLabel}
                 >
                   <span className="quota-caret" aria-hidden="true">
                     ▸
                   </span>{" "}
                   <span className="clip quota-name">{rowLabel}</span>{" "}
                   <span className="quota-summary">
+                    {statusOnly && <span className="quota-detail-meta">{statusText}</span>}
                     {waitingHint && <span className="quota-detail-meta">{waitingHint}</span>}
                     {isError && (
                       <span className="quota-status-error" title={statusText}>
@@ -148,7 +156,7 @@ export function QuotaPanel({
                 </button>
                 <SidebarDisclosure id={detailsId} className="quota-details" open={open}>
                   <div className="quota-details-content">
-                    {isUnavailable && (
+                    {isUnavailable && !statusOnly && (
                       <div className={isError ? "quota-detail-status" : "quota-detail-meta"}>
                         {statusText}
                         {needsSetup && quota.acpPrepareStep && (
@@ -185,11 +193,13 @@ export function QuotaPanel({
                       );
                     })}
                     <div className="quota-detail-meta">
-                      {row.windows.length > 0 && row.observedAt > 0
-                        ? tr(isStale ? "quotaStaleUpdatedAt" : "quotaUpdatedAt", {
-                            time: formatRelative(row.observedAt, displayTime),
-                          })
-                        : tr("quotaNotYetObserved")}
+                      {statusOnly
+                        ? tr("quotaNoUsagePct")
+                        : row.windows.length > 0 && row.observedAt > 0
+                          ? tr(isStale ? "quotaStaleUpdatedAt" : "quotaUpdatedAt", {
+                              time: formatRelative(row.observedAt, displayTime),
+                            })
+                          : tr("quotaNotYetObserved")}
                     </div>
                   </div>
                 </SidebarDisclosure>

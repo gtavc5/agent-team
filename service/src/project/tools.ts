@@ -1,4 +1,5 @@
 import type { PanelTool, PanelToolset } from "../session/panel-tools";
+import { READ_ONLY_ADVISOR_INSTRUCTIONS } from "../../../shared/aside";
 import { questionTool, workerQuestionTool } from "../session/questions";
 import { z } from "zod";
 import { definedFields as defined } from "../session/types";
@@ -75,6 +76,7 @@ export interface HistorySearch {
   depth?: "main" | "subagents";
   caseSensitive?: boolean;
   project?: string;
+  restrictToProject?: boolean;
   limit: number;
   offset: number;
   lines?: number;
@@ -95,6 +97,7 @@ export interface PanelApi {
     around?: string,
     tools?: boolean,
     start?: boolean,
+    restrictToProject?: boolean,
   ): Promise<string>;
   searchHistory(projectId: string, search: HistorySearch): Promise<string>;
   readEntry(
@@ -103,8 +106,14 @@ export interface PanelApi {
     from: number,
     count: number,
     fromChar: number,
+    restrictToProject?: boolean,
   ): Promise<string>;
-  queryHistory(projectId: string, query: string, project?: string): Promise<string>;
+  queryHistory(
+    projectId: string,
+    query: string,
+    project?: string,
+    restrictToProject?: boolean,
+  ): Promise<string>;
   messageSession(projectId: string, sessionId: string, text: string): string;
   stopSession(projectId: string, sessionId: string): string;
   archiveSession(projectId: string, sessionId: string): string;
@@ -251,6 +260,7 @@ const workerDeferred = new Set([
   "write_note",
 ]);
 const unreportedDeferred = new Set(historyDeferred);
+const asideDeferred = new Set(["read_session", ...historyDeferred]);
 
 function tierTools(tools: PanelTool[], deferred: ReadonlySet<string>): PanelTool[] {
   return tools.map((tool) => (deferred.has(tool.name) ? { ...tool, tier: "deferred" } : tool));
@@ -293,6 +303,44 @@ function panelInstructions(language?: string): string[] {
 
 export function standaloneToolset(language?: string): PanelToolset {
   return { instructions: panelInstructions(language).join("\n\n"), tools: [questionTool] };
+}
+
+export function asideToolset(
+  api: PanelApi,
+  project?: Project,
+  notesDir?: string,
+  language?: string,
+  checkAccess?: () => void,
+): PanelToolset {
+  if (!project || !notesDir) {
+    return {
+      instructions: [READ_ONLY_ADVISOR_INSTRUCTIONS, ...languageInstructions(language)].join(
+        "\n\n",
+      ),
+      tools: [],
+    };
+  }
+  const readTools = sharedProjectTools(api, project.id, true, undefined, true)
+    .filter((t) => t.access === "read")
+    .map((t) =>
+      checkAccess
+        ? {
+            ...t,
+            handler: (a: Record<string, unknown>, signal?: AbortSignal, callId?: string) => {
+              checkAccess();
+              return t.handler(a, signal, callId);
+            },
+          }
+        : t,
+    );
+  return {
+    instructions: [
+      READ_ONLY_ADVISOR_INSTRUCTIONS,
+      ...languageInstructions(language),
+      `You may read project "${project.name}" notes (read_note under ${notesDir}), issues (list_issues, read_issue), board (read_board), sessions (project_status, read_session), and history (search_history, read_entry, query_history). Never modify files, notes, issues, or the board.`,
+    ].join("\n\n"),
+    tools: tierTools(readTools, asideDeferred),
+  };
 }
 
 export function withProjectLocalInstructions(
@@ -368,7 +416,7 @@ export function leadToolset(
         'Discussion or answering design questions authorizes no work: act or dispatch only on explicit execution/rework requests, staying on the active problem without pitching other work or pressing for sign-off. "You" lets you pick who executes unless a session is named.',
         "Stay lightweight: answer facts settled by existing evidence, update board/notes, and make small, settled edits here without creating a worktree, objective, or worker.",
         "Delegate substantial work — investigations needing reproduction, capture, or multi-clue tracing, plus branch/PR work, multi-file changes, slow/full tests, visual checks, and non-trivial rework — using worktrees for code changes to keep main clean, unless asked to keep it here; hand off inline work if it grows.",
-        "Check project_status. Prefer manage_session (message) for a fitting idle reporting worker; else start_session with a self-contained task, naming the session. When retiring a mechanism, state kept external contracts and the retired mechanism (no LOC quotas).",
+        "Check project_status. Prefer manage_session (message) for a fitting idle reporting worker; else start_session with a self-contained task, naming the session (split multi-module work into disjoint slices). When retiring a mechanism, state kept external contracts and the retired mechanism (no LOC quotas).",
         "Message workers only for authorized work (including agreed acceptance criteria or rework), outside requests, or turn recovery below (queued runs after the current turn; steered enters it); never just to ask for a report.",
         [
           "Honor explicit user model or preset choices; otherwise pick a model capable of the task (reuse fitting presets or existing session context, and adjust effort as needed).",
@@ -384,10 +432,10 @@ export function leadToolset(
       ].join("\n"),
       [
         "[From session …]: Finished reports move tasks to review; mark done tasks done (dropped if called off), delete the objective once all work is done, and clear board traces of anything replaced. Save User corrections: only for cross-task decisions. Read read_session or diff only if unclear/risky. If agreed acceptance items are missing and the user has not stepped in, message that worker to finish them; bring trade-offs, broken premises, or stalled rework to the user. If the user's agreed plan has a next step that can proceed, run it before a brief summary; ask only about a decision that blocks it. Surface progress only if it changes the plan.",
-        "[From the panel, about session …]: Turn failed or ended without finish_task. Retry a failure once; if it fails again, tell the user. The panel resumes a restart-cut turn once; if cut again, tell the worker to continue.",
+        "[From the panel, about session …]: Turn failed or ended without finish_task. Retry once; if it fails again, tell the user. Panel resumes restart-cut turns once; if cut again, tell the worker to continue.",
       ].join("\n"),
-      "Keep finished idle sessions visible to inspect or continue; manage_session (archive) before reusing/removing a worktree or on request.",
-      "One objective per piece of work. Workers record plan changes and finish progress (read board/session). Record user decisions, even in passing; move tasks todo → doing → review → done, record outcomes, and remove obsolete items with write_item.",
+      "Keep finished idle workers visible while awaiting user review, merge/deploy observation, or likely follow-up/rework. Once a reporting worker's work has no remaining follow-up (settled, adopted/superseded one-off investigation, or cancelled), archive it via manage_session (archive) at wrap-up — and scan other idle reporting workers you own when wrapping up — as well as before reusing/removing its worktree or on request; never archive user-created or unreported sessions.",
+      "One objective per piece of work. Workers record plan/finish progress (read board/session). Record user decisions, even in passing; move tasks todo → doing → review → done, record outcomes, and remove obsolete items via write_item.",
       LIVE,
       ISSUES,
       `Use read_note and write_note for designs/plans under ${notesDir} outliving one task.`,
@@ -509,11 +557,13 @@ const HISTORY_DEPTHS = ["main", "subagents"] as const;
 
 // Reading the project's sessions and history, the lead's and its workers'
 // alike: nothing here acts on another session.
-function historyTools(api: PanelApi, id: string): ProjectTool[] {
+function historyTools(api: PanelApi, id: string, restrictToProject = false): ProjectTool[] {
   return [
     readTool(
       "read_session",
-      "A session's messages, any project's, live or archived: the last ones, the first (start) or those around a message id; with tools, their tool calls by entry.",
+      restrictToProject
+        ? "A session's messages in this project, live or archived: the last ones, the first (start) or those around a message id; with tools, their tool calls by entry."
+        : "A session's messages, any project's, live or archived: the last ones, the first (start) or those around a message id; with tools, their tool calls by entry.",
       {
         session_id: z.string(),
         limit: integer(1, 50, "How many (6)"),
@@ -524,13 +574,23 @@ function historyTools(api: PanelApi, id: string): ProjectTool[] {
         tools: boolField(),
       },
       ({ session_id, limit, around, tools, start }) =>
-        api.readSession(id, session_id, limit ?? 6, around, tools === true, start === true),
+        api.readSession(
+          id,
+          session_id,
+          limit ?? 6,
+          around,
+          tools === true,
+          start === true,
+          restrictToProject,
+        ),
     ),
     readTool(
       "search_history",
       "Grep the project's recorded sessions, newest first: a hit is an entry with its matching lines and the ids for read_entry and read_session. Without words or a pattern it lists entries.",
       {
-        query: textField('Words all in the entry, any case; "a phrase" keeps its spaces'),
+        query: textField(
+          'Words all in the entry, any case; "a phrase" keeps its spaces; uppercase OR joins alternatives',
+        ),
         regex: textField("JavaScript, any case unless case_sensitive; ^ and $ at lines"),
         in: optional(
           z.array(z.enum(ENTRY_KINDS)),
@@ -547,7 +607,7 @@ function historyTools(api: PanelApi, id: string): ProjectTool[] {
         lines: integer(1, 50, "Per hit (3)"),
         context: integer(0, 20, "Around each line (0)"),
         case_sensitive: boolField(),
-        project: PROJECT_SCOPE,
+        ...(restrictToProject ? {} : { project: PROJECT_SCOPE }),
         limit: integer(1, 100, "(20)"),
         offset: integer(0),
       },
@@ -559,6 +619,7 @@ function historyTools(api: PanelApi, id: string): ProjectTool[] {
         session_id: session,
         message_id: message,
         case_sensitive,
+        project,
         limit,
         offset,
         ...search
@@ -567,6 +628,7 @@ function historyTools(api: PanelApi, id: string): ProjectTool[] {
           id,
           defined({
             ...search,
+            project: typeof project === "string" ? project : undefined,
             in: kinds?.length ? kinds : undefined,
             since: time("since", since),
             until: time("until", until),
@@ -574,6 +636,7 @@ function historyTools(api: PanelApi, id: string): ProjectTool[] {
             session,
             message,
             caseSensitive: case_sensitive === true,
+            restrictToProject: restrictToProject || undefined,
             limit: limit ?? 20,
             offset: offset ?? 0,
           }),
@@ -589,7 +652,7 @@ function historyTools(api: PanelApi, id: string): ProjectTool[] {
         from_char: integer(0),
       },
       ({ entry, offset, limit, from_char }) =>
-        api.readEntry(id, entry, offset ?? 1, limit ?? 200, from_char ?? 0),
+        api.readEntry(id, entry, offset ?? 1, limit ?? 200, from_char ?? 0, restrictToProject),
     ),
     readTool(
       "query_history",
@@ -598,8 +661,14 @@ function historyTools(api: PanelApi, id: string): ProjectTool[] {
         "Tables: sessions(id, name, cwd, project, role, created_at, last_active, archived_at); entries(id, session, message, ts, kind, role, tool, depth, lines, call, duration_ms, text), call being a tool_output's tool_call id; messages(session, id, seq, ts, kind, status, hash, body JSON).",
         "entries_fts: trigram index of entries.text, rowid = entries.id, for words of 3+ characters (shorter: instr). regexp(pattern, text) and iregexp take JavaScript patterns. Times: ms since the epoch.",
       ].join(" "),
-      { sql: z.string(), project: PROJECT_SCOPE },
-      ({ sql, project }) => api.queryHistory(id, sql, project),
+      { sql: z.string(), ...(restrictToProject ? {} : { project: PROJECT_SCOPE }) },
+      ({ sql, project }) =>
+        api.queryHistory(
+          id,
+          sql,
+          typeof project === "string" ? project : undefined,
+          restrictToProject,
+        ),
     ),
   ];
 }
@@ -814,19 +883,20 @@ export function workerToolset(
     };
   return {
     instructions: [
-      `You are a session of project ${scope}. Its lead coordinates work and may assign tasks; the user may also talk to you directly.`,
+      `You are a session of project ${scope}. Its lead assigns tasks; the user may also message you directly.`,
       ...panelInstructions(language),
       "Own the scoped task: decide internal/authorized details yourself without sign-off, and never ship hacks or silently weaken active external contracts. When retiring a mechanism, execute Delete-First: delete paths, shims, and test assertions serving only it first (keeping active-contract coverage), keeping nothing as legacy—part of the task, not scope creep. On repeated check/test/build failures without a new hypothesis, stop blind retries and inspect root cause. Use report_progress only when the lead must act (broken premise, blocker, or ambiguity code/docs cannot settle), with evidence and the decision needed. For user choices (product, taste, unscoped authorization), ask the user—not the lead—here. Discussion tasks start work only when asked.",
-      "Do not send status updates or milestones to the lead. When done or called off, call finish_task once summarizing changes, location (branch, commits, PR), remainder, and replaced traces removed (plus User corrections: if redirected).",
+      "Pre-authorized for pi-subagents (subagent): split parallel writers by disjoint files or worktree: true.",
+      "Do not send status updates or milestones to the lead. When done or called off, call finish_task once with changes, location (branch/commits/PR), remainder, removed traces, and User corrections: if redirected.",
       "Prefixes: [From the project lead] (lead), [From the panel] (panel); others are the user's. Answer direct user questions first (checking needed facts) before resuming work; on a user redirect or [From the project lead] update, adjust course before continuing an old plan. Answer lead follow-ups directly (on stop, or report_progress while running); follow-up lead work ends with finish_task, later user work only if what you reported no longer holds.",
       ...(isolated
         ? [OWN_TASK]
         : [
-            "Assigned board tasks start as doing; set tasks you pick up to doing. finish_task writes progress and moves doing tasks to review; delete other obsolete items first. Otherwise write only for plan changes, user decisions, or cross-board findings.",
-            "Replacements finish only when old traces are gone from repo (code, tests, docs, guides, skills, scripts, comments) and board: search by name, keep what holds, and name obsolete objectives in finish_task.",
+            "Assigned tasks start doing; mark picked-up tasks doing. finish_task writes progress and moves doing tasks to review; delete obsolete items first. Else write only for plan changes, decisions, or cross-board findings.",
+            "Replacements finish only when old traces are gone from repo (code/tests/docs/skills/scripts/comments) and board: search by name, keep what holds, name obsolete objectives in finish_task.",
             LIVE,
             ISSUES,
-            `Use read_note and write_note for notes under ${notesDir}. Call current_task if task or decisions are unclear after compaction. Read other sessions (project_status, read_session) rather than asking the user.`,
+            `Use read_note/write_note under ${notesDir}. Call current_task if unclear after compaction. Read sessions (project_status, read_session) rather than asking the user.`,
             HISTORY,
           ]),
     ].join("\n\n"),
@@ -848,13 +918,14 @@ function sharedProjectTools(
   projectId: string,
   showNotes: boolean,
   sessionId?: string,
+  restrictHistoryToProject = false,
 ): ProjectTool[] {
   return [
     ...boardTools(api, projectId, sessionId),
     ...issueTools(api, projectId, sessionId),
     ...(showNotes ? notesTools(api, projectId) : []),
     projectStatusTool(api, projectId),
-    ...historyTools(api, projectId),
+    ...historyTools(api, projectId, restrictHistoryToProject),
   ];
 }
 

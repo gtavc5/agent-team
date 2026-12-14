@@ -3,21 +3,23 @@ import * as path from "path";
 import { QUOTA_STALE_AFTER, type QuotaState } from "../../../shared/quota";
 import { gitStatus, gitWorktrees } from "../repo/git";
 import { normalizeAcpNamedItems } from "../session/acp/adapter";
-import { ACP } from "../session/acp/auth";
-import type {
-  EntryInfo,
-  EntryKind,
-  EntryText,
-  SessionRow,
-  SqlValue,
+import { ACP } from "../acp-provider/constants";
+import {
+  parseQueryClauses,
+  type EntryInfo,
+  type EntryKind,
+  type EntryText,
+  type SessionRow,
+  type SqlValue,
 } from "../workspace/history-index";
 import type { HistoryService } from "../workspace/history-service";
+import { isInterruptedMessage } from "../workspace/types";
 import { originLabel, type Workspace } from "../workspace/workspace";
 import { issueSummary } from "./issue-board";
 import type { IssueStore } from "./issues";
 import type { ObjectiveStore } from "./objectives";
 import { canonicalPath, containsFolder, sameRoot } from "./paths";
-import { INTERRUPTED, oneLine, projectLead, projectMembers, sessionState } from "./session-view";
+import { oneLine, projectLead, projectMembers, sessionState } from "./session-view";
 import type { Project, ProjectStore } from "./store";
 import type { PanelApi } from "./tools";
 
@@ -107,6 +109,25 @@ export function projectQueries(deps: ProjectQueryDeps): QueryTools {
     );
   }
 
+  async function projectAllowedSession(projectId: string, sessionId: string): Promise<Workspace> {
+    const allowed = await scope(store.require(projectId));
+    const found = allowed.find((w) => w.id === sessionId);
+    if (!found) throw new Error(`Session ${sessionId} is outside project ${projectId}`);
+    return found;
+  }
+
+  function assertProjectScope(projectId: string, project?: string): Project {
+    const own = store.require(projectId);
+    if (
+      project !== undefined &&
+      project !== own.id &&
+      project.toLowerCase() !== own.name.toLowerCase()
+    ) {
+      throw new Error("Aside history tools are restricted to the current project");
+    }
+    return own;
+  }
+
   return {
     async projectStatus(projectId, dispatch) {
       const project = store.require(projectId);
@@ -157,7 +178,7 @@ export function projectQueries(deps: ProjectQueryDeps): QueryTools {
         const last = w.messagesLoaded
           ? [...w.getMessages()].reverse().find((m) => m.kind === "agent")
           : undefined;
-        const cut = last && (last.status === "error" || last.content.endsWith(INTERRUPTED));
+        const cut = last && (last.status === "error" || isInterruptedMessage(last));
         const state = `${sessionState(w)}${cut ? ", its last turn did not finish" : ""}`;
         const dialog = w.hasPendingDialogs ? "; pending dialog waiting for the user" : "";
         const tasks = workBySession.get(w.id);
@@ -181,26 +202,40 @@ export function projectQueries(deps: ProjectQueryDeps): QueryTools {
     },
 
     async searchHistory(projectId, args) {
-      const { project, session, folder, query, in: requestedKinds, ...search } = args;
-      const selected = target(projectId, project);
+      const {
+        project,
+        session,
+        folder,
+        query,
+        in: requestedKinds,
+        restrictToProject,
+        ...search
+      } = args;
+      const selected = restrictToProject
+        ? assertProjectScope(projectId, project)
+        : target(projectId, project);
       const base = selected ?? store.require(projectId);
       const within =
         folder && path.resolve(base.root ?? projectLead(host, base)?.cwd ?? baseDir, folder);
-      const sessions = (await scope(selected, session)).filter(
-        (w) => !within || containsFolder(within, w.cwd),
-      );
+      const rawSessions = restrictToProject
+        ? session
+          ? [await projectAllowedSession(projectId, session)]
+          : await scope(selected)
+        : await scope(selected, session);
+      const sessions = rawSessions.filter((w) => !within || containsFolder(within, w.cwd));
       const names = new Map(sessions.map((w) => [w.id, w.name]));
       const kinds: EntryKind[] =
         requestedKinds ??
         (search.call ? ["tool_output"] : search.tool ? ["tool_call", "tool_output"] : ["said"]);
-      const terms = queryTerms(query ?? "");
+      const clauses = parseQueryClauses(query ?? "");
       const result = await host.history.search({
         ...search,
-        terms,
+        terms: clauses.length === 1 ? clauses[0] : [],
+        ...(clauses.length > 1 && { clauses }),
         kinds,
         sessions: sessions.map((w) => w.id),
       });
-      const listed = terms.length === 0 && !search.regex;
+      const listed = clauses.length === 0 && !search.regex;
       const out = result.hits.map((h) => {
         const call = h.call ? ` · output of #${h.call.entry}: ${oneLine(h.call.head, 100)}` : "";
         const lines = [`- ${entryHeader(h, names.get(h.session))}${call}`];
@@ -222,6 +257,8 @@ export function projectQueries(deps: ProjectQueryDeps): QueryTools {
           out.push(
             `(it does in ${elsewhere.map(([k, n]) => `${n} ${k}`).join(", ")} entries: ask with in)`,
           );
+        } else if (result.elsewhereSkipped) {
+          out.push("(other kinds were not scanned without a 3+ char search term: retry with in)");
         }
         if (result.tools) out.push(`(the tools used there: ${result.tools.join(", ") || "none"})`);
       }
@@ -230,14 +267,19 @@ export function projectQueries(deps: ProjectQueryDeps): QueryTools {
       return out.join("\n");
     },
 
-    async readEntry(_projectId, entry, from, count, fromChar) {
+    async readEntry(projectId, entry, from, count, fromChar, restrictToProject) {
       const e = await host.history.read(entry, from, count, fromChar);
       if (!e) throw new Error(`No entry #${entry}`);
-      return formatEntryPage(e, readable(e.session).name, fromChar);
+      const w = restrictToProject
+        ? await projectAllowedSession(projectId, e.session)
+        : readable(e.session);
+      return formatEntryPage(e, w.name, fromChar);
     },
 
-    async readSession(_, sessionId, count, around, tools, start) {
-      const w = readable(sessionId);
+    async readSession(projectId, sessionId, count, around, tools, start, restrictToProject) {
+      const w = restrictToProject
+        ? await projectAllowedSession(projectId, sessionId)
+        : readable(sessionId);
       if (!host.loadWorkspace(w)) throw new Error(`"${w.name}" cannot be loaded`);
       const agents = new Map([...w.agents.values()].map((a) => [a.info.id, a.info.name]));
       const messages = w.getMessages().filter((x) => x.kind !== "system");
@@ -294,8 +336,11 @@ export function projectQueries(deps: ProjectQueryDeps): QueryTools {
     },
 
     // One read-only SQL statement over the histories search_history reaches.
-    async queryHistory(projectId, query, project) {
-      const sessions: SessionRow[] = (await scope(target(projectId, project))).map((w) => ({
+    async queryHistory(projectId, query, project, restrictToProject) {
+      const selected = restrictToProject
+        ? assertProjectScope(projectId, project)
+        : target(projectId, project);
+      const sessions: SessionRow[] = (await scope(selected)).map((w) => ({
         id: w.id,
         name: w.name,
         cwd: w.cwd,
@@ -347,7 +392,8 @@ function quotaSection(quota: QuotaState, now: number, detailed: boolean): string
   const lines = rows.map((row) => {
     const name = quotaRowName(row);
     const unavailable = `unavailable${row.reason ? ` (${row.reason})` : ""}`;
-    if (!row.windows.length) return `- ${name}: ${unavailable}`;
+    if (!row.windows.length)
+      return `- ${name}: ${row.availability === "available" ? "ready" : unavailable}`;
     const prefix = row.availability === "available" ? "" : `${unavailable}; last known `;
     const windows = sortQuotaWindows(row.windows).map(({ label, usedPct, resetsAt }) => {
       const remaining = Math.max(0, Math.min(100, 100 - usedPct));
@@ -488,9 +534,4 @@ async function folderSize(dir: string): Promise<{ files: number; bytes: number }
     }
   }
   return out;
-}
-
-// Words, and "quoted phrases" kept whole.
-function queryTerms(query: string): string[] {
-  return [...query.matchAll(/"([^"]+)"|(\S+)/g)].map((m) => m[1] ?? m[2]);
 }

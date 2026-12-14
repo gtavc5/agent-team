@@ -16,8 +16,8 @@
   font-size: var(--fs-text);
   overflow-wrap: anywhere;
   transition:
-    opacity var(--motion-quick) var(--ease-out),
-    scale var(--motion-quick) var(--ease-spring);
+    opacity var(--motion-fast) var(--ease-out),
+    scale var(--motion-fast) var(--ease-out);
   @starting-style {
     opacity: 0;
     scale: 0.985;
@@ -56,25 +56,6 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-.bp-views {
-  display: flex;
-  flex-shrink: 0;
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-sm);
-  overflow: hidden;
-  & button {
-    padding: 4px 10px;
-    font-size: var(--fs-meta);
-    color: var(--text-secondary);
-    &[aria-pressed="true"] {
-      color: var(--text-primary);
-      background: var(--bg-active);
-    }
-  }
-  & .bp-mode-secondary:not([aria-pressed="true"]):not(:hover, :focus-visible) {
-    color: var(--text-muted);
-  }
 }
 .bp-statuses,
 .bp-chips {
@@ -135,7 +116,7 @@
   width: 10px;
   text-align: center;
   color: var(--text-muted);
-  transition: transform var(--motion-quick) var(--ease-out);
+  transition: transform var(--motion-fast) var(--ease-out);
   &.open {
     transform: rotate(90deg);
   }
@@ -165,10 +146,7 @@
       height: 44px;
     }
   }
-  .bp-views button {
-    min-height: 40px;
-  }
-  .bp-views:not(.bp-modes) {
+  .bp-head > .segmented:not(.bp-modes) {
     order: 6;
   }
   .bp-chip {

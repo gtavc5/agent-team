@@ -62,14 +62,12 @@ describe("Rail and SidePanel localization", () => {
   });
 
   it("localizes SidePanel controls and tooltips in zh-CN and falls back to en", () => {
-    vi.stubGlobal("innerWidth", 1440);
     setLocaleOverride("zh-CN");
     const panel = (title: string, maximized = false) => (
       <SidePanel
         title={title}
         maximized={maximized}
         pinned={false}
-        inset={260}
         width={null}
         onPin={vi.fn()}
         onMaximize={vi.fn()}
@@ -79,7 +77,25 @@ describe("Rail and SidePanel localization", () => {
         <div>body</div>
       </SidePanel>
     );
-    const { container, rerender } = render(panel("文件"));
+    const { container, rerender } = render(<div style={{ width: 1000 }}>{panel("文件")}</div>);
+    const parent = container.firstElementChild as HTMLElement;
+    let clientWidth = 1000;
+    Object.defineProperty(parent, "clientWidth", {
+      get: () => clientWidth,
+      configurable: true,
+    });
+    let resizeCb: (() => void) | undefined;
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(cb: () => void) {
+          resizeCb = cb;
+        }
+        observe() {}
+        disconnect() {}
+      },
+    );
+    rerender(<div style={{ width: 1000 }}>{panel("文件")}</div>);
     expect(container.querySelector(".side-panel-resize")!.getAttribute("title")).toBe(
       "拖动调整宽度，双击恢复自动宽度",
     );
@@ -93,16 +109,16 @@ describe("Rail and SidePanel localization", () => {
       "关闭 文件",
     );
 
-    rerender(panel("文件", true));
+    rerender(<div style={{ width: 1000 }}>{panel("文件", true)}</div>);
     expect(container.querySelector(".side-panel-max")!.getAttribute("title")).toBe(
       "还原到聊天侧边",
     );
 
-    vi.stubGlobal("innerWidth", 500);
+    clientWidth = 400;
     act(() => {
-      window.dispatchEvent(new Event("resize"));
+      resizeCb?.();
     });
-    rerender(panel("Files"));
+    rerender(<div style={{ width: 400 }}>{panel("Files")}</div>);
     expect(container.querySelector(".side-panel-pin")!.getAttribute("title")).toBe(
       "窗口过窄，无法固定在聊天侧边",
     );
@@ -140,16 +156,14 @@ describe("scope localization", () => {
     });
     const archived = makeWorkspace("old", { archivedAt: NOW - 10 });
 
-    expect(stateSummary(["working", "waiting", "sleeping"])).toBe(
-      "1 working, 1 waiting, 1 sleeping",
-    );
+    expect(stateSummary(["working", "waiting"])).toBe("1 working, 1 waiting");
     expect(stateSummary(["idle"])).toBe("idle");
     expect(scopeSummary([lead, worker], project)).toBe("yaat — 2 sessions, 1 working, 1 waiting");
     expect(scopeSummary([solo], undefined)).toBe("solo — 1 agent, idle");
     expect(scopeSummary([archived], undefined)).toBe("old (archived)");
 
     setServerLanguage("zh-CN");
-    expect(stateSummary(["working", "waiting", "sleeping"])).toBe("1 工作中，1 等待中，1 休眠中");
+    expect(stateSummary(["working", "waiting"])).toBe("1 工作中，1 等待中");
     expect(stateSummary(["idle"])).toBe("空闲");
     expect(scopeSummary([lead, worker], project)).toBe("yaat：2 个会话，1 工作中，1 等待中");
     expect(scopeSummary([solo], undefined)).toBe("solo：1 个代理，空闲");
@@ -192,8 +206,7 @@ describe("AgentsPanel and SessionTasks localization", () => {
           ],
         }),
         makeAgent("isla", {
-          state: "sleeping",
-          wake: { at: NOW + 12 * 60_000, reason: "" },
+          state: "waiting",
         }),
         makeAgent("codex-bot", {
           state: "idle",
@@ -246,10 +259,6 @@ describe("AgentsPanel and SessionTasks localization", () => {
     expect(activeCard.getByText("终端")).toBeTruthy();
     expect(activeCard.getByText("监控")).toBeTruthy();
     expect(activeCard.getByLabelText("停止 npm test")).toBeTruthy();
-    expect(activeCard.getByText("唤醒")).toBeTruthy();
-    expect(activeCard.getByText("定时唤醒")).toBeTruthy();
-    expect(activeCard.getByText("取消")).toBeTruthy();
-    expect(container.querySelector(".tp-wake .tp-when")!.textContent).toContain("12分钟后");
 
     // Confirm dialog localization
     fireEvent.click(activeCard.getByLabelText("清空 kisara 的上下文"));
@@ -288,9 +297,7 @@ describe("AgentsPanel and SessionTasks localization", () => {
         overview
       />,
     );
-    expect(overview.container.querySelector(".ap-brief-tasks")!.textContent).toBe(
-      "2 个后台任务，12分钟后唤醒",
-    );
+    expect(overview.container.querySelector(".ap-brief-tasks")!.textContent).toBe("2 个后台任务");
     expect(soon(30_000)).toBe("30秒");
     expect(soon(75 * 60_000)).toBe("1小时15分钟");
 

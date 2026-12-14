@@ -60,9 +60,23 @@ export class PiRpcClient extends EventEmitter {
   private nextId = 0;
   private stderrTail = "";
 
-  retire() {
+  get hasPendingRequests(): boolean {
+    return this.pending.size > 0;
+  }
+
+  get stdinEnded(): boolean {
+    return this.transport.stdin.writableEnded;
+  }
+
+  async retire() {
+    await this.writes.catch(() => undefined);
     const { child, stdin } = this.transport;
-    return child ? retireOnEof(child, stdin) : this.shutdown();
+    if (child) {
+      if (this.closed.signal.aborted || stdin.writableEnded)
+        throw new Error("Pi retirement unavailable");
+      return retireOnEof(child, stdin);
+    }
+    return this.shutdown();
   }
 
   constructor(

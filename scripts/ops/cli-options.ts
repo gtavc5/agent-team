@@ -51,8 +51,13 @@ export function parseCli(repo: string, args: string[]) {
   const wait = values.wait ?? "",
     timeout = values.timeout ?? "",
     lines = values.n ?? "50";
-  if (flag("offline") && command !== "deploy") {
-    throw new Error("--offline is only supported with deploy");
+  if (
+    flag("offline") &&
+    !["deploy", "deploy-deferred", "install", "install-deps"].includes(command)
+  ) {
+    throw new Error(
+      "--offline is only supported with deploy, deploy-deferred, install or install-deps",
+    );
   }
   if (command === "deploy" && (flag("offline") || flag("force"))) {
     const modeFlag = flag("offline") ? "--offline" : "--force";

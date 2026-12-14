@@ -47,7 +47,6 @@ export const snapshotSchema = z
       .enum([
         "not configured",
         "waiting for ACP setup",
-        "waiting for Pi session",
         "checking usage",
         "usage unavailable",
         "no quota adapter",

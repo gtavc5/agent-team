@@ -17,7 +17,6 @@ import type {
   SessionState,
   UsageStats,
 } from "./types";
-import { isLegacyBackend } from "./types";
 import type { PiAvailableModel } from "../config/presets";
 import type { TurnLimit } from "../quota/reset";
 import type { PanelToolset } from "./panel-tools";
@@ -26,7 +25,6 @@ import { hasPersistedPiReport, validatePiAttachments } from "./pi-storage";
 // Explicit backend capability contract so Workspace / WorkspaceDispatcher never inspect
 // concrete backend names or import backend-specific storage modules.
 export interface SessionCapabilities {
-  readonly readOnly: boolean;
   readonly acceptsEnvelope: boolean;
   readonly nativeAttachments: boolean;
   readonly explicitSettlement: boolean;
@@ -37,7 +35,6 @@ export interface SessionCapabilities {
 }
 
 const DEFAULT_CAPABILITIES: SessionCapabilities = Object.freeze({
-  readOnly: false,
   acceptsEnvelope: false,
   nativeAttachments: false,
   explicitSettlement: false,
@@ -65,16 +62,12 @@ export const PI_CAPABILITIES = capabilities({
   subagentEventsAdvanceStreamClock: false,
 });
 
-export const LEGACY_CAPABILITIES = capabilities({
-  readOnly: true,
-});
-
 export function sessionCapabilities(session: HostSessionHandle): SessionCapabilities {
   if (session.capabilities) return session.capabilities;
   const backend = session.getState().config.backend;
   if (backend === "pi") return PI_CAPABILITIES;
   if (backend === "codex") return CODEX_CAPABILITIES;
-  return isLegacyBackend(backend) ? LEGACY_CAPABILITIES : DEFAULT_CAPABILITIES;
+  return DEFAULT_CAPABILITIES;
 }
 
 // Backend-initiated process isolation handoff: workspace holds the queue until `isolated`
@@ -89,7 +82,8 @@ export interface ProcessIsolation {
 // Structured sideband metadata emitted alongside a terminal StreamEvent.
 export interface SessionEventMeta {
   readonly contextPending?: Promise<ContextUsage | null>;
-  readonly limit?: TurnLimit;
+  readonly limit?: TurnLimit & { readonly rateLimitType?: "ultra_cooldown" };
+  readonly rateLimit?: { readonly rateLimitType: "ultra_unavailable"; readonly turnFinal: true };
   readonly isolation?: ProcessIsolation;
 }
 
@@ -169,19 +163,21 @@ export interface HostSessionHandle extends EventEmitter {
   setEffort?(level: string): void;
   setFastMode?(on: boolean): void;
   setModel?(model: string, effort: string | undefined, fast: boolean): void;
+  ensureStarted?(): Promise<void>;
+  readonly routedModel?: string;
+  setRoutedModel?(model: string, effort?: string): Promise<void>;
   setGoal?(goal: string | null): void;
   interrupt?(): Promise<boolean>;
   readonly interruptPending?: boolean;
-  cancelWake?(): string | null;
-  readonly wake?: { at: number; reason: string } | null;
-  readonly wakeDue?: boolean;
-  takeWake?(): { prompt: string; reason: string } | null;
   setPanelTools?(tools: PanelToolset | null): void;
+  setIdleRetireSeconds?(seconds: number): void;
   setPiConfig?(
-    config: Pick<SessionConfig, "piPackages" | "piExcludePackages" | "piOffline" | "piAcp">,
+    config: Pick<
+      SessionConfig,
+      "piPackages" | "piExcludePackages" | "piOffline" | "piAcpBindingIdleMs"
+    >,
   ): void;
   stopTask?(taskId: string): Promise<void>;
-  simulateRateLimit?(info: { rateLimitType?: string; resetsAt?: number }): void;
   getState(): SessionState;
   getContextUsage?(): Promise<Record<string, unknown> | null>;
   getUsageInfo?(): Promise<Record<string, unknown> | null>;

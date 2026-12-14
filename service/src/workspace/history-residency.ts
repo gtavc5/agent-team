@@ -12,32 +12,31 @@ import {
 } from "./state";
 import type { Workspace } from "./workspace";
 
+export interface WorkspaceLookup {
+  any(id: string): Workspace | undefined;
+  roots(): IterableIterator<Workspace>;
+  asides(): IterableIterator<Workspace>;
+  all(): Workspace[];
+  allIds(): string[];
+  familyIdle?(workspace: Workspace): boolean;
+}
+
 /** Owns the pending save and the save-before-drop boundary for resident histories. */
 export class HistoryResidency {
   private readonly timers = new Map<
     string,
     { handle: ReturnType<typeof setTimeout>; retry: boolean }
   >();
+  private readonly unavailableIds = new Set<string>();
 
   readonly searchIndex: HistoryService;
 
   constructor(
     private readonly baseDir: string,
-    private readonly workspaces: ReadonlyMap<string, Workspace>,
+    private readonly lookup: WorkspaceLookup,
     private readonly reportError: (message: string) => void,
-    private readonly asides?: ReadonlyMap<string, Workspace>,
   ) {
     this.searchIndex = new HistoryService(historyIndexFile(baseDir), historyFile(baseDir));
-  }
-
-  private get(id: string): Workspace | undefined {
-    return this.workspaces.get(id) ?? this.asides?.get(id);
-  }
-
-  private all(): Workspace[] {
-    return this.asides?.size
-      ? [...this.workspaces.values(), ...this.asides.values()]
-      : [...this.workspaces.values()];
   }
 
   readStates() {
@@ -45,7 +44,7 @@ export class HistoryResidency {
   }
 
   settleOnRestore(settle: (workspace: Workspace) => void): void {
-    for (const ws of this.all()) {
+    for (const ws of this.lookup.all()) {
       if (!ws.messagesLoaded && !historyOf(this.baseDir).hasUnfinishedDispatch(ws.id)) continue;
       if (this.load(ws)) settle(ws);
       if (ws.isArchived && ws.messagesLoaded) this.evictArchive(ws);
@@ -53,9 +52,15 @@ export class HistoryResidency {
   }
 
   remove(id: string): void {
-    deleteWorkspaceState(this.baseDir, id);
-    this.searchIndex.changed();
+    this.removeState(id);
     this.saveIndex();
+  }
+
+  /** Deletes disk state without rewriting the index; callers save it once. */
+  removeState(id: string): void {
+    this.unavailableIds.delete(id);
+    deleteWorkspaceState(this.baseDir, id);
+    this.searchIndex.changed(id);
   }
 
   async close(): Promise<void> {
@@ -106,12 +111,12 @@ export class HistoryResidency {
 
   flush(id: string, all = false): void {
     this.cancel(id);
-    const ws = this.get(id);
+    const ws = this.lookup.any(id);
     if (!ws) return;
     const changed = ws.takeChanged();
     try {
       if (saveWorkspace(this.baseDir, ws.getState(), all ? "all" : changed))
-        this.searchIndex.changed();
+        this.searchIndex.changed(id);
     } catch (error) {
       ws.touch(changed);
       throw error;
@@ -122,6 +127,7 @@ export class HistoryResidency {
     // Archive metadata still needs a save if the history is already unloaded.
     this.flush(ws.id, true);
     ws.unloadMessages();
+    historyOf(this.baseDir).forget(ws.id);
   }
 
   archive(ws: Workspace): number {
@@ -134,36 +140,47 @@ export class HistoryResidency {
 
   unarchive(ws: Workspace): void {
     ws.archivedAt = null;
+    // Refresh activity on explicit restore so the next hourly sweep does not
+    // immediately re-archive an old session before the user interacts with it.
+    ws.lastActivityAt = Math.max(ws.lastActivityAt, Date.now());
     this.flush(ws.id);
   }
 
-  sweepArchives(days: number, archive: (ws: Workspace) => void): void {
-    if (!days) return;
+  sweepArchives(
+    days: number,
+    archive: (ws: Workspace) => void,
+    canArchive?: (ws: Workspace) => boolean,
+  ): void {
+    if (days <= 0) return;
     const cutoff = Date.now() - days * 86400_000;
-    for (const ws of this.workspaces.values()) {
+    for (const ws of this.lookup.roots()) {
       if (ws.isArchived) {
         // Browsing an archive reloads it; let that history go again when idle.
         if (ws.messagesLoaded && ws.isIdle) this.evictArchive(ws);
         continue;
       }
       if (ws.lastActivityAt > cutoff || ws.projectLink?.role === "lead") continue;
-      if (ws.isIdle) archive(ws);
+      if (ws.hasPendingDialogs) continue;
+      if (canArchive && !canArchive(ws)) continue;
+      if (this.lookup.familyIdle ? this.lookup.familyIdle(ws) : ws.isIdle) archive(ws);
     }
-    for (const ws of this.asides?.values() ?? []) {
+    for (const ws of this.lookup.asides()) {
       if (ws.isArchived && ws.messagesLoaded && ws.isIdle) this.evictArchive(ws);
     }
   }
 
+  preserveUnavailable(id: string): void {
+    this.unavailableIds.add(id);
+  }
+
   saveIndex(): void {
-    saveIndex(this.baseDir, [
-      ...this.workspaces.keys(),
-      ...(this.asides ? this.asides.keys() : []),
-    ]);
+    // Rejected workspaces have no registry entry, but their on-disk state stays recoverable.
+    saveIndex(this.baseDir, [...new Set([...this.lookup.allIds(), ...this.unavailableIds])]);
   }
 
   flushAll(): void {
     for (const id of this.timers.keys()) this.cancel(id);
-    for (const ws of this.all()) {
+    for (const ws of this.lookup.all()) {
       if (!ws.messagesLoaded) continue;
       try {
         this.flush(ws.id, true);

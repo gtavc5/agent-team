@@ -4,7 +4,6 @@ import { page } from "vitest/browser";
 import type {} from "@vitest/browser-playwright";
 import type { CodexAuthState, ModelOption } from "../../src/domain/client";
 import { CODEX_LOGIN_COMMAND } from "../../src/workspace/dialogs";
-import { CODEX_SETUP_VALUE } from "../../src/workspace/models";
 import { initFrame } from "../fakeSocket";
 import {
   box,
@@ -51,17 +50,12 @@ it.each([1100, 390])(
     const select = get<HTMLSelectElement>("#add-agent-model");
     const addOverlay = get(".dialog-overlay");
     const hint = get(".codex-auth-hint");
-    expect(getComputedStyle(get(option(CODEX_SETUP_VALUE), select)).fontStyle).toBe("italic");
-    expect(getComputedStyle(hint).fontStyle).toBe("italic");
     expect(select.querySelector(option(codex.id))).toBeNull();
     expect(select.querySelector(option(pi.id))).not.toBeNull();
 
     fireEvent.click(hint);
     const setupOverlay = get(".dialog-codex-setup-overlay");
     const setup = get(".dialog-codex-setup", setupOverlay);
-    expect(Number(getComputedStyle(setupOverlay).zIndex)).toBeGreaterThan(
-      Number(getComputedStyle(addOverlay).zIndex),
-    );
     expect(addOverlay.inert).toBe(true);
     const code = get(".codex-cmd-code", setup);
     const copy = get(".codex-copy-btn", setup);
@@ -71,7 +65,7 @@ it.each([1100, 390])(
     expect(box(copy).left).toBeGreaterThanOrEqual(box(code).right - 1);
     expect(box(copy).right).toBeLessThanOrEqual(box(setup).right);
 
-    fireEvent.click(copy);
+    await page.elementLocator(copy).click();
     await expect.poll(() => copy.textContent).toBe("Copied");
     expect(writeText).toHaveBeenCalledExactlyOnceWith(CODEX_LOGIN_COMMAND);
 

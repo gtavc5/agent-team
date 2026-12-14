@@ -258,11 +258,8 @@ async function unloadLaunchd(
   return true;
 }
 
-export async function register(u: Unit, noStart: boolean, quiet = false): Promise<void> {
-  const isMac = u.os === "Darwin";
-  const dir = isMac ? u.plistDir : u.unitDir;
-  const file = isMac ? plistPath(u) : unitPath(u);
-  const content = isMac
+function renderRegistration(u: Unit): string {
+  return u.os === "Darwin"
     ? renderPlist(
         u.label,
         ["/bin/bash", join(u.repo, "scripts/start-server.sh")],
@@ -277,6 +274,31 @@ export async function register(u: Unit, noStart: boolean, quiet = false): Promis
 ${plistLogs(...(logs(u) as [string, string]))}`,
       )
     : renderLinuxUnit(u);
+}
+
+// Deploy refreshes the template, never the operator's installed network binding.
+export function driftedRegistration(u: Unit): Unit | undefined {
+  const file = u.os === "Darwin" ? plistPath(u) : unitPath(u);
+  const stat = pathEntry(file);
+  if (!stat) return;
+  if (!stat.isFile()) throw new Error(`Expected a regular service file at ${file}`);
+  assertRegisteredTarget(u);
+  const raw = readFileSync(file, "utf8");
+  const host =
+    u.os === "Darwin"
+      ? raw.match(/<key>AGENT_TEAM_HOST<\/key>\s*<string>([^<]*)<\/string>/)?.[1]
+      : raw.match(/^Environment="AGENT_TEAM_HOST=([^"]*)"$/m)?.[1]?.replaceAll("%%", "%");
+  if (!host || /[&"\\]/.test(host)) throw new Error(`Cannot preserve installed host in ${file}`);
+  const installed = { ...u, host };
+  return raw === renderRegistration(installed) ? undefined : installed;
+}
+
+export async function register(u: Unit, noStart: boolean | "reload", quiet = false): Promise<void> {
+  const isMac = u.os === "Darwin";
+  const dir = isMac ? u.plistDir : u.unitDir;
+  const file = isMac ? plistPath(u) : unitPath(u);
+  const content = renderRegistration(u);
+  const prior = noStart === "reload" ? readFileSync(file) : undefined;
   if (u.dryRun) {
     if (!quiet) console.log(`[dry-run] mkdir -p ${shellQuote(dir)} && write ${file}`);
   } else {
@@ -292,7 +314,7 @@ ${plistLogs(...(logs(u) as [string, string]))}`,
       });
     if (!quiet) console.log(`Wrote ${file}`);
   }
-  if (noStart) return;
+  if (noStart === true) return;
   const opts: SpawnSyncOptions = quiet ? { stdio: "ignore" } : {};
   if (isMac) {
     await unloadLaunchd(u, quiet);
@@ -300,7 +322,16 @@ ${plistLogs(...(logs(u) as [string, string]))}`,
     else await bootstrapLaunchd(u, file);
   } else {
     const defaultDir = absolutePath(join(homedir(), ".config/systemd/user"));
-    command(u.systemctl, ["--user", "daemon-reload"], u.dryRun, opts);
+    try {
+      command(u.systemctl, ["--user", "daemon-reload"], u.dryRun, {
+        ...opts,
+        timeout: managerTimeout(),
+      });
+    } catch (error) {
+      if (prior) writeFileSync(file, prior);
+      throw error;
+    }
+    if (prior) return;
     command(
       u.systemctl,
       ["--user", "enable", "--now", u.unitDir === defaultDir ? serviceName(u) : file],

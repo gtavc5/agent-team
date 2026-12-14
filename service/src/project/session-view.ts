@@ -2,9 +2,6 @@ import { holdDeadline, isRetryPending } from "../workspace/types";
 import type { Project } from "./store";
 import type { Workspace } from "../workspace/workspace";
 
-// How the workspace marks a turn cut off (a stop, a restart).
-export const INTERRUPTED = "*\\[interrupted\\]*";
-
 export function projectMembers(workspaces: Iterable<Workspace>, id: string): Workspace[] {
   return [...workspaces].filter((w) => w.projectLink?.projectId === id);
 }

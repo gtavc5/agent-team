@@ -4,7 +4,6 @@ import { EventEmitter, once } from "node:events";
 import { createServer, type AddressInfo, type Socket } from "node:net";
 import type { PanelToolset } from "./panel-tools";
 import { snapshotSchema } from "../quota/schema";
-import { quotaRoutes } from "../quota/monitor";
 import { dispatchPanelTool, panelToolset, readySchema } from "./panel-dispatch";
 import type { PanelEvent, PanelOp, PanelReadyReport, PanelRequest } from "./panel-dispatch";
 import { PanelSocket, type ToHost } from "./panel-socket";
@@ -38,8 +37,6 @@ export class PanelBridge {
   private server = createServer((socket) => this.accept(socket));
   private address?: Promise<{ port: number }>;
   private closed = false;
-
-  constructor(private readonly onQuotaReaderReady?: (providers: string[]) => void) {}
 
   listen() {
     if (this.closed) return Promise.reject(new Error("Panel bridge is closed"));
@@ -103,21 +100,6 @@ export class PanelBridge {
     return peer.request(control, AbortSignal.timeout(ms));
   }
 
-  quotaReader() {
-    const routes = [...this.routes.values()].reverse().filter((r) => r.peer && r.ready);
-    return quotaRoutes(
-      routes,
-      (r) => r.ready!.quotaProviders,
-      async (r, provider, options) => {
-        if (r.abort.signal.aborted) throw Error("Quota provider not configured");
-        const control = { kind: "quota" as const, provider, force: !!options?.force };
-        const sample = quota.parse(await this.request(r.sessionKey, control, 50_000));
-        if (sample.provider !== provider) throw Error("Unexpected quota provider");
-        return sample;
-      },
-    );
-  }
-
   private accept(socket: Socket) {
     const peer = new PanelSocket(socket);
     const calls = new Map<string, AbortController>();
@@ -154,10 +136,7 @@ export class PanelBridge {
           route.peer?.close();
           route.peer = peer;
           peer.send(panelToolset(route.version, route.getToolset()));
-          if (route.ready) {
-            this.onQuotaReaderReady?.(route.ready.quotaProviders);
-            void route.onReconnect?.().catch(() => undefined);
-          }
+          if (route.ready) void route.onReconnect?.().catch(() => undefined);
         } else if (op.kind === "cancel") calls.get(op.id)?.abort();
         else if (op.kind === "call" || op.kind === "steer") {
           if (typeof op.id !== "string" || !op.id || op.id.length > 128 || calls.has(op.id))
@@ -202,12 +181,9 @@ export class PanelBridge {
     op: Extract<PanelOp, { kind: "ready" | "quota" | "jobs_changed" }>,
   ) {
     if (op.kind === "ready") {
-      const previous = this.quotaReader()?.configured;
       const ready = (route.ready = readySchema.parse(op.report));
       route.onTools?.(ready.ownerToolNames);
       route.bus.emit("ready", ready);
-      const added = ready.quotaProviders.filter((id) => !previous?.includes(id));
-      if (!previous || added.length) this.onQuotaReaderReady?.(added);
     } else if (op.kind === "quota")
       await route.onOp?.({ ...op, snapshot: quota.parse(op.snapshot) });
     else if (op.kind === "jobs_changed") await route.onOp?.(op);

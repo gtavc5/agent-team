@@ -295,6 +295,10 @@ export const workspaceMessages = {
     en: "Open workspace menu: {attention}",
     "zh-CN": "打开工作区菜单：{attention}",
   },
+  closeWorkspaceMenu: {
+    en: "Close workspace menu: {attention}",
+    "zh-CN": "关闭工作区菜单：{attention}",
+  },
   serviceDiagnostics: {
     en: "Service diagnostics",
     "zh-CN": "服务诊断",
@@ -521,6 +525,51 @@ export const workspaceMessages = {
     en: "Not yet observed",
     "zh-CN": "尚未获取",
   },
+  quotaNotAvailable: {
+    en: "Not available",
+    "zh-CN": "不可用",
+  },
+  quotaReady: {
+    en: "Ready",
+    "zh-CN": "就绪",
+  },
+  quotaNoUsagePct: {
+    en: "No usage percentages reported.",
+    "zh-CN": "未报告用量百分比。",
+  },
+
+  // Appearance popover
+  appearance: { en: "Appearance", "zh-CN": "外观" },
+  savedInBrowser: { en: "Saved only in this browser", "zh-CN": "仅保存在当前浏览器" },
+  closeAppearance: { en: "Close appearance", "zh-CN": "关闭外观设置" },
+  themeLabel: { en: "Theme", "zh-CN": "主题" },
+  themeLight: { en: "Light", "zh-CN": "浅色" },
+  themeDark: { en: "Dark", "zh-CN": "深色" },
+  localWallpaper: { en: "Local wallpaper", "zh-CN": "本地壁纸" },
+  chooseOrDropImage: { en: "Choose or drop an image", "zh-CN": "选择或拖入图片" },
+  loadingWallpaper: { en: "Loading…", "zh-CN": "加载中…" },
+  noWallpaper: { en: "No wallpaper", "zh-CN": "无壁纸" },
+  clearWallpaper: { en: "Clear wallpaper", "zh-CN": "清除壁纸" },
+  wallpaperStorageUnavailable: {
+    en: "Wallpaper storage unavailable.",
+    "zh-CN": "壁纸存储不可用。",
+  },
+  wallpaperReadError: {
+    en: "Could not read image. Choose another file.",
+    "zh-CN": "无法读取图片，请选择其他文件。",
+  },
+  wallpaperSaveError: {
+    en: "Could not save wallpaper in this browser.",
+    "zh-CN": "无法在当前浏览器保存壁纸。",
+  },
+  wallpaperClearError: {
+    en: "Could not clear saved wallpaper.",
+    "zh-CN": "无法清除已保存的壁纸。",
+  },
+  glassTranslucency: { en: "Glass translucency", "zh-CN": "毛玻璃透明度" },
+  glassAiry: { en: "Airy", "zh-CN": "通透" },
+  glassStandard: { en: "Standard", "zh-CN": "标准" },
+  glassFocused: { en: "Focused", "zh-CN": "专注" },
 
   // Workspace dialogs
   addAgentTitle: {

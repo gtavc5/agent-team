@@ -1,4 +1,6 @@
 import type { DiscussionRounds } from "../../../shared/room-targets";
+import { sharedGeminiSlug } from "../../../shared/models";
+import { clampGeminiEffort, selectGeminiModelRoute } from "../quota/gemini-pools";
 import { RoomDiscussion, roomUpdates } from "./room-discussion";
 import { conclusionOf } from "./stream-projection";
 import {
@@ -31,15 +33,20 @@ import {
   isAgentHeld,
   isRetryPending,
   type AgentDispatchPhase,
+  type AgentDispatchState,
   type AgentEntry,
   type AgentRuntimeInfo,
+  type AgentState,
+  type AsideState,
   type DiscussionTurn,
   type DispatchCallbacks,
+  type GeminiRetry,
   type LeadOutage,
   type ManualInputAdmission,
   type Message,
   type MessageOrigin,
   type ProjectLink,
+  type WorkspaceRateLimit,
 } from "./types";
 
 export { canPromoteQueued, decideIsolationResume, isLeadInput };
@@ -58,6 +65,7 @@ interface DispatchWorkspace {
   messages: Message[];
   lastActivityAt: number;
   projectLink?: ProjectLink;
+  aside?: AsideState;
   leadOutage?: LeadOutage;
   resolveAgent(target?: string): AgentEntry | null;
   findMessage(id: string): Message | undefined;
@@ -109,6 +117,13 @@ export function genId(prefix: string): string {
 // Queue rows live directly on persisted Messages in transcript order, while DeliveryQueue
 // owns the single write path for delivery fields and runtime-only turn promotion bindings.
 export class WorkspaceDispatcher {
+  static initialState(): AgentDispatchState {
+    return {
+      phase: { kind: "idle" },
+      hold: { kind: "none" },
+    };
+  }
+
   private readonly queue = new DeliveryQueue(() => this.inputs());
   private readonly retiredReportAgents = new Map<string, Promise<void>>();
 
@@ -139,6 +154,22 @@ export class WorkspaceDispatcher {
     return entry.dispatch.phase.kind === "opening" ? entry.dispatch.phase : undefined;
   }
 
+  isOpening(entry: AgentEntry): boolean {
+    return entry.dispatch.phase.kind === "opening";
+  }
+
+  isBusyForFork(entry: AgentEntry): boolean {
+    return entry.dispatch.phase.kind !== "idle" || isRetryPending(entry.dispatch.hold);
+  }
+
+  geminiLogicalModel(entry: AgentEntry | undefined): string | undefined {
+    return entry?.dispatch.geminiTurn?.logicalModel;
+  }
+
+  hasGeminiTurn(entry: AgentEntry): boolean {
+    return entry.dispatch.geminiTurn !== undefined;
+  }
+
   private clearOpening(entry: AgentEntry): void {
     if (entry.dispatch.phase.kind !== "opening") return;
     clearTimeout(entry.dispatch.phase.deliveryTimer);
@@ -155,7 +186,11 @@ export class WorkspaceDispatcher {
   }
 
   scheduleDequeueLater(entry: AgentEntry): void {
-    this.scheduleDequeue(entry, 0, () => this.dequeueNext(entry.info.id));
+    this.scheduleDequeue(entry, 0, () =>
+      entry.dispatch.hold.kind === "rate_limit_retry" && entry.dispatch.hold.gemini
+        ? this.afterTurn(entry.info.id)
+        : this.dequeueNext(entry.info.id),
+    );
   }
 
   clearTimers(entry: AgentEntry): void {
@@ -167,13 +202,20 @@ export class WorkspaceDispatcher {
     }
   }
 
-  replyOpened(entry: AgentEntry): void {
+  replyOpened(
+    entry: AgentEntry,
+  ): Extract<AgentDispatchPhase, { readonly kind: "opening" }> | undefined {
     const opening = this.opening(entry);
     if (opening) {
       opening.replied = true;
       clearTimeout(opening.deliveryTimer);
       opening.deliveryTimer = undefined;
+    } else if (!isRetryPending(entry.dispatch.hold)) {
+      // A turn the CLI started itself: no prompt of ours to retry, unless
+      // one is still waiting for its retry.
+      entry.dispatch.lastEnvelope = undefined;
     }
+    return opening;
   }
 
   isHandlingReport(entry: AgentEntry, reportId: string): boolean {
@@ -208,6 +250,7 @@ export class WorkspaceDispatcher {
   }
 
   finishReply(entry: AgentEntry): void {
+    entry.dispatch.geminiTurn = undefined;
     observeScheduledTurn(this.cb?.schedules, this.workspace.id, entry, true);
     // A terminal event can arrive before send() has resolved. Leave the
     // input fenced until its receipt arrives, then notify idle after settlement.
@@ -267,10 +310,10 @@ export class WorkspaceDispatcher {
         this.requeueOrDropUnreported(stale);
       }
     });
-    session.on("wakeDue", () => this.dequeueNext(agentId));
   }
 
   removingAgent(entry: AgentEntry): void {
+    this.dropRetry(entry);
     this.clearTimers(entry);
     const opening = this.opening(entry);
     if (opening?.envelope.reportId && opening.input) {
@@ -330,20 +373,24 @@ export class WorkspaceDispatcher {
 
   // A busy agent queues manual input, behind a pending retry but ahead of an
   // automatic carry-on. A paired outage continuation has its own priority.
-  async admitManual(
+  startManual(
     agent: AgentEntry,
     content: string,
     prompt: string,
     { images, forwardRef, quote, aside, attachmentIds }: ManualInput,
     allowPair: boolean,
     onAccepted?: () => void,
-  ): Promise<void> {
+  ): Promise<void> | undefined {
     const { admission, busy } = this.manualAdmission(agent, allowPair);
     const msg = makeUserMessage(content, busy ? "queued" : "starting", {
       images,
       forwardRef,
       ...(aside && { aside }),
       ...(busy && { quote }),
+      ...(aside &&
+        quote && {
+          asideQuote: { fromAgent: forwardRef?.fromAgent ?? "message", content: quote.content },
+        }),
       queuedFor: agent.info.id,
     });
     if (allowPair && !admission?.panelContext && this.workspace.agents.size > 1)
@@ -363,6 +410,18 @@ export class WorkspaceDispatcher {
     this.beginRelay(msg, agent, prompt);
     const sending = busy ? undefined : this.dispatchPrompt(agent, msg.queuedEnvelope!, msg);
     onAccepted?.();
+    return sending;
+  }
+
+  async admitManual(
+    agent: AgentEntry,
+    content: string,
+    prompt: string,
+    input: ManualInput,
+    allowPair: boolean,
+    onAccepted?: () => void,
+  ): Promise<void> {
+    const sending = this.startManual(agent, content, prompt, input, allowPair, onAccepted);
     if (sending) await sending;
     else this.dequeueNext(agent.info.id);
   }
@@ -392,7 +451,11 @@ export class WorkspaceDispatcher {
     // Supersede waiting lead recovery without including private recovery context in peer prompts.
     const admission = this.port.prepareManualInput(deliveries[0].agent.info.id, false);
     for (const [i, { agent }] of deliveries.entries()) {
-      if (agent.dispatch.hold.kind === "rate_limit_retry" && !agent.dispatch.hold.envelope)
+      if (
+        agent.dispatch.hold.kind === "rate_limit_retry" &&
+        !agent.dispatch.hold.gemini &&
+        !agent.dispatch.hold.envelope
+      )
         this.dropRetry(agent);
       const retried =
         isRetryPending(agent.dispatch.hold) &&
@@ -593,13 +656,18 @@ export class WorkspaceDispatcher {
   }
 
   private manualAdmission(agent: AgentEntry, pair: boolean) {
-    if (agent.dispatch.hold.kind === "rate_limit_retry" && !agent.dispatch.hold.envelope) {
+    if (
+      agent.dispatch.hold.kind === "rate_limit_retry" &&
+      !agent.dispatch.hold.gemini &&
+      !agent.dispatch.hold.envelope
+    ) {
       this.dropRetry(agent);
     }
     const retried =
       isRetryPending(agent.dispatch.hold) &&
       !agent.session.isRunning &&
       this.retryLast(agent.info.id);
+    this.waitForFirstRoute(agent);
     const admission = this.port.prepareManualInput(agent.info.id, pair);
     const paired = admission?.panelContext;
     const busy =
@@ -786,6 +854,9 @@ export class WorkspaceDispatcher {
     if (!entry || !msg || !this.queue.canReceiveSteerRead(agentId, msg)) return;
     this.advanceRoomCursor(entry, this.steeringContext.get(entry)?.get(msg.id));
     this.completeDispatch(msg, "done");
+    // The model has seen every prompt so far: a usage limit from here on
+    // is retried by carrying on, not by sending one of them again.
+    if (!isRetryPending(entry.dispatch.hold)) entry.dispatch.lastEnvelope = undefined;
     this.port.replaceSteeredReply(entry, msg);
   }
 
@@ -810,6 +881,7 @@ export class WorkspaceDispatcher {
     this.assertWritable();
     const agent = this.workspace.resolveAgent();
     if (!agent) throw new Error(`"${this.workspace.name}" has no agent to take the message`);
+    this.waitForFirstRoute(agent);
     const paused = this.held(agent);
     const waiting = this.queue.hasQueued(agent.info.id, { includeSteered: false });
     const queued = !!this.workspace.leadOutage || this.dispatchHeld(agent) || paused || waiting;
@@ -844,6 +916,83 @@ export class WorkspaceDispatcher {
     }, 350);
   }
 
+  private route(entry: AgentEntry, preferredPhysical?: string) {
+    return selectGeminiModelRoute(this.cb?.geminiPools, entry.info.model, {
+      preferredPhysical: preferredPhysical ?? entry.session.routedModel,
+      readOnly: Boolean(this.workspace.aside || entry.session.getState().config.readOnly),
+    });
+  }
+
+  planTurnLimit(entry: AgentEntry, limit: WorkspaceRateLimit): WorkspaceRateLimit | undefined {
+    const now = Date.now();
+    const resetsAt = limit.resetsAt;
+    const future = resetsAt !== undefined && Number.isFinite(resetsAt) && resetsAt * 1000 > now;
+    const unavailable = limit.rateLimitType === "ultra_unavailable";
+    if (!future && !unavailable) return;
+    const pools = this.cb?.geminiPools;
+    if (pools) {
+      const config = entry.session.getState().config;
+      const physical = entry.dispatch.geminiTurn?.physicalModel ?? config.model;
+      const logical = entry.dispatch.geminiTurn?.logicalModel ?? entry.info.model;
+      if (physical) {
+        if (unavailable) pools.unavailable(physical);
+        else if (future)
+          pools.exhausted(physical, resetsAt * 1000, limit.rateLimitType === "ultra_cooldown");
+      }
+      if (sharedGeminiSlug(logical)) {
+        if (this.workspace.isArchived || this.workspace.leadOutage || entry.info.model !== logical)
+          return;
+        const route = selectGeminiModelRoute(pools, logical, {
+          preferredPhysical: physical,
+          readOnly: Boolean(this.workspace.aside || config.readOnly),
+        });
+        if (!route || (route.model === physical && route.retryAt === undefined)) return;
+        return { turnFinal: true, geminiRetry: { model: route.model, at: route.retryAt ?? now } };
+      }
+    }
+    if (future) return { resetsAt, turnFinal: true };
+  }
+
+  clearLastEnvelope(entry: AgentEntry): void {
+    entry.dispatch.lastEnvelope = undefined;
+  }
+
+  // A turn the model answered while a retry waits saw the cut prompt, so the
+  // pending retry carries on rather than re-sending it. A completed turn also
+  // ends any non-Gemini rate-limit wait immediately.
+  onTurnAnswered(entry: AgentEntry, limitEnded: boolean): void {
+    if (entry.dispatch.hold.kind !== "rate_limit_retry") return;
+    entry.dispatch.lastEnvelope = undefined;
+    entry.dispatch.hold = {
+      ...entry.dispatch.hold,
+      ...(limitEnded && !entry.dispatch.hold.gemini && { until: Date.now() }),
+      envelope: undefined,
+    };
+  }
+
+  onModelChanged(entry: AgentEntry): void {
+    if (entry.dispatch.hold.kind === "rate_limit_retry" && entry.dispatch.hold.gemini) {
+      this.dropRetry(entry);
+      this.scheduleDequeueLater(entry);
+    }
+  }
+
+  private waitForFirstRoute(entry: AgentEntry): void {
+    if (this.dispatchHeld(entry) || this.held(entry)) return;
+    const route = this.route(entry);
+    if (route?.retryAt !== undefined) this.holdRoutedDispatch(entry, route.retryAt, route.model);
+  }
+
+  private holdRoutedDispatch(entry: AgentEntry, until: number, physicalModel: string): void {
+    if (entry.dispatch.hold.kind !== "none") return;
+    this.pauseAgent(entry.info.id, until, true, { mode: "queue", physicalModel });
+    this.workspace.postSystemMessage(
+      `⏳ **${entry.info.name}** is waiting for Gemini quota until ${new Date(until).toLocaleTimeString()}.`,
+    );
+    this.cb?.onSaveNow?.();
+    this.cb?.onRouteWake?.(this.workspace.id, entry.info.id, until - Date.now());
+  }
+
   // `banner` opens the reply of a turn no message of the user's started.
   private async dispatchPrompt(
     agent: AgentEntry,
@@ -851,7 +1000,16 @@ export class WorkspaceDispatcher {
     input?: Message,
     banner?: StreamEvent,
     trigger: InputTrigger = inputTrigger(input),
+    preferredPhysical?: string,
   ): Promise<void> {
+    let route = this.route(agent, preferredPhysical);
+    if (route?.retryAt !== undefined && !input?.triggerId && !input?.queuedEnvelope?.recovery) {
+      if (input) this.requeueUnsent(input);
+      this.holdRoutedDispatch(agent, route.retryAt, route.model);
+      return;
+    }
+    const logicalModel = agent.info.model;
+    agent.dispatch.geminiTurn = undefined;
     const baseEnvelope =
       typeof prompt === "string" ? { inputId: genId("input"), text: prompt } : prompt;
     const handoff = input && !input.from && !input.triggerId ? agent.info.handoff : undefined;
@@ -912,6 +1070,50 @@ export class WorkspaceDispatcher {
       if (input?.status === "starting" && !input.roomAutomatic) {
         opening.deliveryTimer = this.revealPendingDelivery(input, isOpeningReply);
       }
+      const pooled = this.cb?.geminiPools && sharedGeminiSlug(logicalModel);
+      const session = agent.session;
+      if (pooled && !this.cb?.geminiPools?.catalogKnown && session.ensureStarted) {
+        await session.ensureStarted();
+        if (this.opening(agent) !== opening || agent.session !== session) return;
+        this.assertWritable();
+        if (agent.info.model !== logicalModel) {
+          this.clearOpening(agent);
+          this.settleIdleReply(agent);
+          await this.dispatchPrompt(agent, prompt, input, banner, trigger);
+          return;
+        }
+        route = this.route(agent, preferredPhysical);
+        if (route?.retryAt !== undefined && input && !input.triggerId && !envelope.recovery) {
+          this.clearOpening(agent);
+          this.settleIdleReply(agent);
+          this.requeueUnsent(input);
+          this.holdRoutedDispatch(agent, route.retryAt, route.model);
+          return;
+        }
+      }
+      if (route?.retryAt !== undefined) throw new Error("Gemini quota is not yet available");
+      if (pooled && !route && this.cb?.geminiPools?.catalogKnown) {
+        throw new Error("No eligible Gemini quota pool is available");
+      }
+      if (route) {
+        if (!session.setRoutedModel) throw new Error("Gemini model switching is unavailable");
+        const effort = clampGeminiEffort(
+          route.model,
+          session.getState().config.effort,
+          session.getAvailableThinkingLevels?.(route.model),
+        );
+        await session.setRoutedModel(route.model, effort);
+        if (this.opening(agent) !== opening || agent.session !== session) return;
+        this.assertWritable();
+        if (agent.info.model !== logicalModel) {
+          // /model changed while Pi was preparing this prompt. No write occurred.
+          this.clearOpening(agent);
+          this.settleIdleReply(agent);
+          await this.dispatchPrompt(agent, prompt, input, banner, trigger);
+          return;
+        }
+        agent.dispatch.geminiTurn = { logicalModel, physicalModel: route.model };
+      }
       if (banner) {
         this.port.openReply(agent);
         agent.handler(banner);
@@ -933,6 +1135,14 @@ export class WorkspaceDispatcher {
             }
             this.persistWriteClaim(input, attempt, agent.info.id, opening.envelope.consumesHandoff);
             opening.writeClaimed = true;
+            if (route) this.cb?.geminiPools?.activated(route.model);
+            else if (this.cb?.geminiPools) {
+              const configured = agent.session.getState().config.model;
+              if (configured?.startsWith("google-ai-ultra/")) {
+                agent.dispatch.geminiTurn = { logicalModel, physicalModel: configured };
+                this.cb.geminiPools.activated(configured);
+              }
+            }
             if (!input) return;
             if (envelope.reportId)
               this.cb?.onReportDeliveryState?.(envelope.reportId, "dispatching");
@@ -1263,7 +1473,12 @@ export class WorkspaceDispatcher {
   recoveryAvailability(agentId: string): "unavailable" | "blocked" | "ready" {
     const entry = this.workspace.agents.get(agentId);
     if (!entry || this.port.isDisposed()) return "unavailable";
-    return !this.isWritable() || this.dispatchHeld(entry) || this.held(entry) ? "blocked" : "ready";
+    return !this.isWritable() ||
+      this.dispatchHeld(entry) ||
+      this.held(entry) ||
+      this.route(entry)?.retryAt !== undefined
+      ? "blocked"
+      : "ready";
   }
 
   startRecovery(
@@ -1418,9 +1633,25 @@ export class WorkspaceDispatcher {
 
   // Runs whenever an agent becomes idle: promote the oldest queued message
   // for that agent and dispatch its stored prompt.
-  dequeueNext(agentId: string): void {
+  dequeueNext(agentId: string, preferredPhysical?: string): void {
     const entry = this.workspace.agents.get(agentId);
     if (!this.canDequeue() || !entry || this.dispatchHeld(entry) || this.held(entry)) return;
+    const route = this.route(entry, preferredPhysical);
+    if (
+      route?.retryAt !== undefined &&
+      (this.queue.hasQueued(agentId) ||
+        this.cb?.schedules
+          ?.list(this.workspace.id)
+          .some(
+            (item) =>
+              (item.status === "due_waiting" ||
+                (item.status === "scheduled" && item.trigger.runAt <= Date.now())) &&
+              (item.agentId ?? this.workspace.resolveAgent()?.info.id) === agentId,
+          ))
+    ) {
+      this.holdRoutedDispatch(entry, route.retryAt, route.model);
+      return;
+    }
     const outageBatchId = this.workspace.leadOutage
       ? (this.workspace.leadOutage.batch?.id ?? "")
       : undefined;
@@ -1431,39 +1662,49 @@ export class WorkspaceDispatcher {
         break;
       }
       if (!isLeadInput(msg.from) || !this.workspace.projectLink?.unreported) {
-        const envelope = msg.queuedEnvelope ?? { inputId: msg.id, text: msg.content };
-        void this.dispatchPrompt(entry, envelope, msg);
+        const queued = msg.queuedEnvelope ?? { inputId: msg.id, text: msg.content };
+        let envelope = queued;
+        if (msg.aside) {
+          try {
+            envelope = this.cb?.prepareAsideDispatch?.(this.workspace.id, msg, queued) ?? queued;
+          } catch (error) {
+            // A corrupt/missing anchor image must fail only this input, never
+            // escape the dequeue timer and take the service down. Settle it
+            // as error and keep dequeuing the next queued item.
+            console.error(
+              `[aside] Could not prepare queued dispatch ${msg.id} in ${this.workspace.id}`,
+              error,
+            );
+            this.workspace.touch([msg.id]);
+            const { quote } = this.queue.settle(msg, "error");
+            try {
+              this.cb?.onSaveNow?.();
+            } catch (saveError) {
+              console.error(
+                `[aside] Could not save failed dispatch ${msg.id} in ${this.workspace.id}`,
+                saveError,
+              );
+              this.cb?.onPersist?.();
+            }
+            this.port.updateInput(msg, "error", msg.content, msg.events, quote);
+            continue;
+          }
+        }
+        void this.dispatchPrompt(entry, envelope, msg, undefined, undefined, preferredPhysical);
         return;
       }
       if (!this.cancelQueued(msg.id)) break;
       this.cb?.onMessageRemoved?.(this.workspace.id, msg.id);
     }
-    // After the queue, as the CLI orders its own wake-ups.
-    const wake = entry.session.wakeDue ? entry.session.takeWake?.() : null;
-    if (wake) {
-      void this.dispatchPrompt(
-        entry,
-        wake.prompt,
-        undefined,
-        {
-          kind: "notice",
-          level: "wakeup",
-          content:
-            "Scheduled wake-up fired — sent by the panel: the CLI process that held it is gone.",
-        },
-        "auto",
-      );
-      return;
-    }
     try {
-      this.dispatchScheduled(entry);
+      this.dispatchScheduled(entry, preferredPhysical);
     } catch (error) {
       // A failed durable claim must not take down other workspaces or send the input.
       console.error(`[schedule] Could not hand off in ${this.workspace.id}`, error);
     }
   }
 
-  private dispatchScheduled(entry: AgentEntry): void {
+  private dispatchScheduled(entry: AgentEntry, preferredPhysical?: string): void {
     const agentId = entry.info.id;
     const store = this.cb?.schedules;
     const ws = this.workspace;
@@ -1478,10 +1719,6 @@ export class WorkspaceDispatcher {
       return;
     const due = store.claim(ws.id, agentId, ws.resolveAgent()?.info.id);
     if (!due) return;
-    if (sessionCapabilities(entry.session).readOnly) {
-      store.markCancelled(ws.id, due.triggerId);
-      return;
-    }
     const existing = ws.findMessage(due.triggerId);
     if (existing) {
       store.markOutcomeUnknown(ws.id, due.triggerId);
@@ -1500,19 +1737,20 @@ export class WorkspaceDispatcher {
       store.markCancelled(ws.id, due.triggerId);
       throw error;
     }
-    void this.dispatchPrompt(entry, envelope, row, undefined, "auto");
+    void this.dispatchPrompt(entry, envelope, row, undefined, "auto", preferredPhysical);
   }
 
   // Hold an agent's queue until `until`; with `retry`, a rate-limit backoff
   // that only retryLast ends.
-  pauseAgent(agentId: string, until: number, retry = false): void {
+  pauseAgent(agentId: string, until: number, retry = false, gemini?: GeminiRetry): void {
     const entry = this.workspace.agents.get(agentId);
     if (!entry) return;
     if (retry) {
       entry.dispatch.hold = {
         kind: "rate_limit_retry",
         until,
-        envelope: entry.dispatch.lastEnvelope,
+        envelope: gemini?.mode === "queue" ? undefined : entry.dispatch.lastEnvelope,
+        ...(gemini && { gemini }),
       };
       this.cb?.onAgentUpdated?.(this.workspace.id, this.workspace.agentInfo(entry), true);
     } else {
@@ -1529,8 +1767,88 @@ export class WorkspaceDispatcher {
     this.dequeueNext(agentId);
   }
 
-  held(entry: AgentEntry): boolean {
-    return isAgentHeld(entry.dispatch.hold);
+  held(entry: AgentEntry, now = Date.now()): boolean {
+    return isAgentHeld(entry.dispatch.hold, now);
+  }
+
+  hasPendingRetry(entry: AgentEntry): boolean {
+    return isRetryPending(entry.dispatch.hold);
+  }
+
+  isRetryPending(agentId: string): boolean {
+    const entry = this.workspace.agents.get(agentId);
+    return !!entry && isRetryPending(entry.dispatch.hold);
+  }
+
+  retryDeadline(agentId: string): number | undefined {
+    const entry = this.workspace.agents.get(agentId);
+    return entry && isRetryPending(entry.dispatch.hold)
+      ? holdDeadline(entry.dispatch.hold)
+      : undefined;
+  }
+
+  clearRetry(agentId: string): void {
+    const entry = this.workspace.agents.get(agentId);
+    if (entry) this.dropRetry(entry);
+  }
+
+  scheduleRateLimitPause(
+    agentId: string,
+    until: number,
+    now = Date.now(),
+    retryPhysical?: string,
+  ): { hasEnvelope: boolean } | null {
+    const entry = this.workspace.agents.get(agentId);
+    if (!entry) return null;
+    if (
+      !entry.live.currentMsg &&
+      entry.dispatch.phase.kind === "idle" &&
+      !isRetryPending(entry.dispatch.hold)
+    ) {
+      entry.dispatch.lastEnvelope = undefined;
+    }
+    if (
+      isRetryPending(entry.dispatch.hold) &&
+      (retryPhysical || (holdDeadline(entry.dispatch.hold) ?? 0) > now)
+    ) {
+      return null;
+    }
+    this.pauseAgent(
+      agentId,
+      until,
+      true,
+      retryPhysical ? { mode: "resume", physicalModel: retryPhysical } : undefined,
+    );
+    const hasEnvelope =
+      entry.dispatch.hold.kind === "rate_limit_retry" && !!entry.dispatch.hold.envelope;
+    return { hasEnvelope };
+  }
+
+  persistedHold(
+    entry: AgentEntry,
+  ): Pick<AgentState, "pausedUntil" | "lastEnvelope" | "geminiRetry"> {
+    if (entry.dispatch.hold.kind !== "rate_limit_retry") return {};
+    return {
+      pausedUntil: entry.dispatch.hold.until,
+      lastEnvelope: entry.dispatch.hold.envelope,
+      ...(entry.dispatch.hold.gemini && { geminiRetry: entry.dispatch.hold.gemini }),
+    };
+  }
+
+  restoreHold(
+    entry: AgentEntry,
+    state: Pick<AgentState, "pausedUntil" | "geminiRetry">,
+    restoredEnvelope?: PromptEnvelope,
+  ): void {
+    entry.dispatch.lastEnvelope = restoredEnvelope;
+    if (state.pausedUntil !== undefined) {
+      entry.dispatch.hold = {
+        kind: "rate_limit_retry",
+        until: state.pausedUntil,
+        envelope: restoredEnvelope,
+        ...(state.geminiRetry && { gemini: state.geminiRetry }),
+      };
+    }
   }
 
   handleProcessIsolation(entry: AgentEntry, isolation: ProcessIsolation, progress: boolean) {
@@ -1577,9 +1895,12 @@ export class WorkspaceDispatcher {
     return { retry: !!resume, repeated };
   }
 
-  dropRetry(entry: AgentEntry, resuming = false): void {
+  dropRetry(entry: AgentEntry, clearEnvelope = false, resuming = false): void {
+    if (clearEnvelope) entry.dispatch.lastEnvelope = undefined;
     if (!isRetryPending(entry.dispatch.hold)) return;
     if (!resuming) this.finishRoomTurn(entry);
+    if (entry.dispatch.hold.kind === "rate_limit_retry" && entry.dispatch.hold.gemini)
+      this.cb?.onRouteWake?.(this.workspace.id, entry.info.id);
     entry.dispatch.hold = { kind: "none" };
     this.cb?.onAgentUpdated?.(this.workspace.id, this.workspace.agentInfo(entry));
   }
@@ -1598,11 +1919,67 @@ export class WorkspaceDispatcher {
     )
       return false;
     const hold = entry.dispatch.hold;
+    let preferredPhysical: string | undefined;
+    if (hold.kind === "rate_limit_retry" && hold.gemini) {
+      if (Date.now() < hold.until) return false;
+      const pools = this.cb?.geminiPools;
+      const session = entry.session;
+      if (pools && !pools.catalogKnown && session.ensureStarted && !this.workspace.leadOutage) {
+        // Keep the durable envelope and a wake even if discovery fails. Stop, /model
+        // and a newer wake replace this hold and invalidate the pending callback.
+        const delay = 60_000;
+        const pending = { ...hold, until: Date.now() + delay };
+        entry.dispatch.hold = pending;
+        this.cb?.onRouteWake?.(this.workspace.id, agentId, delay);
+        void session.ensureStarted().then(
+          () => {
+            if (
+              !pools.catalogKnown ||
+              entry.dispatch.hold !== pending ||
+              entry.session !== session ||
+              this.workspace.agents.get(agentId) !== entry ||
+              !this.canDequeue()
+            )
+              return;
+            entry.dispatch.hold = hold;
+            this.retryLast(agentId);
+          },
+          () => {
+            /* The existing timer retries catalog discovery. */
+          },
+        );
+        return true;
+      }
+      const route = this.route(entry, hold.gemini.physicalModel);
+      if (route?.retryAt !== undefined) {
+        entry.dispatch.hold = {
+          ...hold,
+          until: route.retryAt,
+          gemini: { ...hold.gemini, physicalModel: route.model },
+        };
+        this.cb?.onRouteWake?.(this.workspace.id, agentId, route.retryAt - Date.now());
+        return false;
+      }
+      if (
+        !route ||
+        this.workspace.leadOutage ||
+        (hold.gemini.mode === "resume" && entry.turns.input?.stopped)
+      ) {
+        this.dropRetry(entry);
+        return false;
+      }
+      preferredPhysical = route.model;
+      if (hold.gemini.mode === "queue" || (!hold.envelope && this.queue.hasQueued(agentId))) {
+        this.dropRetry(entry);
+        this.dequeueNext(agentId, preferredPhysical);
+        return true;
+      }
+    }
     const resuming =
       hold.kind === "isolation_resume"
         ? !this.workspace.leadOutage && !entry.turns.input?.stopped
         : !!hold.envelope || !this.queue.hasQueued(agentId);
-    this.dropRetry(entry, resuming);
+    this.dropRetry(entry, false, resuming);
     if (hold.kind === "isolation_resume") {
       if (this.workspace.leadOutage || entry.turns.input?.stopped) return false;
       if (entry.turns.input) entry.turns.input.isolationResumed = true;
@@ -1621,7 +1998,14 @@ export class WorkspaceDispatcher {
       return true;
     }
     if (hold.envelope) {
-      void this.dispatchPrompt(entry, hold.envelope, undefined, undefined, "retry");
+      void this.dispatchPrompt(
+        entry,
+        hold.envelope,
+        undefined,
+        undefined,
+        "retry",
+        preferredPhysical,
+      );
       return true;
     }
     // A message waiting for the agent resumes it as well as a carry-on.
@@ -1635,6 +2019,7 @@ export class WorkspaceDispatcher {
       undefined,
       undefined,
       "retry",
+      preferredPhysical,
     );
     // Cut off again, it is told to carry on again, not as a prompt of ours.
     entry.dispatch.lastEnvelope = undefined;

@@ -1,16 +1,32 @@
 ---
 name: add-model
-description: Add, rename or retire a native Codex model, or diagnose a missing model in the Pi catalog. Read before editing service/src/config/presets.ts.
+description: Add, rename, or retire a native Codex model in service/src/config/presets.ts, or diagnose why a Pi or Antigravity ACP model is missing or rejected at runtime. Read before editing presets.ts, changing enabledModels, or bumping @openai/codex.
 ---
 
-# Add a model
+# Add or diagnose a model
 
-## Pi RPC
+`MODEL_OPTIONS` in `service/src/config/presets.ts` controls only the **native Codex** picker; Pi models come dynamically from Pi's catalog and are never hardcoded in `presets.ts`. Listing a Codex slug does not prove the pinned binary or account can run it, and a missing Pi model almost never needs a YAAT code change.
 
-Pi models come from the running model catalog, not `MODEL_OPTIONS`. Use the full `provider/model` ID in `[pi].default_model` or a preset. Configure custom providers in `~/.pi/agent/models.json`, or use a Pi package, as the service user. Check the running instance's model picker and **# → Service diagnostics**. `scripts/yaat-service.sh doctor --json` checks local startup inputs and leaves the live catalog unverified. A new Pi process is needed to reliably pick up catalog changes. For Antigravity ACP, prepare its runtime separately as described in the [deployment manual](../../../docs/DEPLOY.md#optional-antigravity-acp-runtime); a catalog entry does not prove the runtime is ready.
+## Pi RPC and Antigravity ACP
+
+Use full `provider/model` IDs in `[projects].model` or `[[agent_presets]]` `model` (`[pi].default_model` is retired and ignored).
+
+1. **Check `enabledModels` first (most common cause):** Models already built into Pi are hidden from the picker and rejected by `PiCatalog` when host `~/.pi/agent/settings.json` filters them out via `enabledModels` (synced into `<instance>/state/pi-home/settings.json` by `prepareControlledPiAgentHome()`). Note that `enabledModels` filters YAAT's picker and `PiCatalog`, whereas `pi-subagents` resolves explicit catalog models independently.
+2. **Live reload vs. restart:** `watchConfig()` polls `<instance>/config.toml`, not `~/.pi/agent/settings.json`.
+   - After editing `enabledModels`, `touch` your instance `config.toml` (e.g. `~/.yaat/config.toml`) to trigger `refreshPiCatalog()` and `PiCatalog.invalidateFilter()`. Both the UI picker and **existing live Pi sessions** adopt the new filter immediately; if `/model` reports pending settings, `SessionHandle.optionsPending` applies on the next turn.
+   - Custom providers/models in `~/.pi/agent/models.json`, Pi packages, `pi` upgrades, or `auth.json` changes refresh the picker on `config.toml` reload (and `pi-extension.ts` reloads `modelRegistry` on stat changes before turns), but `PiCatalog.available` on an existing `PiSession` is captured at startup — existing sessions need a new Pi process to switch into newly added models.
+   - Startup-pinned sections (`[pi.acp]`, `[runtime]`, `[server.proxy]`, `[hosts.*]`) require a service restart (deploy skill).
+3. **Antigravity ACP stale cache:** YAAT runs Pi with `PI_OFFLINE=1` by default and seeds `<instance>/state/pi-home/models-store.json` as an independent regular file only when absent (not a symlink). Refreshing the host `~/.pi/agent/models-store.json` alone will not update an existing managed copy — refresh or sync `<instance>/state/pi-home/models-store.json` with online discovery and verify the ACP runtime per the [deployment manual](../../../docs/DEPLOY.md#optional-antigravity-acp-runtime); a catalog entry alone does not prove runtime readiness.
+4. **Diagnostics:** Check the picker and **# → Service diagnostics** (`GET /api/diagnostics`, which surfaces `pi_models_filtered` when `enabledModels` excludes every discovered model). `./scripts/yaat-service.sh doctor --json` checks local startup inputs only and does not verify the live catalog.
 
 ## Native Codex
 
-The service resolves the executable in `service/src/config/codex-binary.ts`. Verify the **pinned** `@openai/codex` binary from `service/package.json`, not a `codex` on `PATH`. Presence in `MODEL_OPTIONS` does not prove the account can run a model. Check `~/.codex/models_cache.json` for visible slugs and supported reasoning levels. If a binary bump is needed, install the exact version into the service workspace, compare the generated experimental app-server types with `service/src/session/codex-rpc.ts`, and capture relevant protocol fixtures again (capture-sdk skill).
+`service/src/config/codex-binary.ts` resolves the platform binary from the **exact** `@openai/codex` pinned in `service/package.json` — never `codex` on `PATH`, because the experimental `app-server` protocol moves with the binary.
 
-One `npm run smoke:codex -- <slug> <effort>` exercises the actual binary through `CodexSession` and spends account quota. Do not loop or parallelize it. For a retired native ID, retain any option metadata needed to resume existing agents, but remove it from the picker. Cover routing/options edits in `service/tests/unit/presets.test.ts`. A live service restart is a separate permission (deploy skill).
+1. **Check account/CLI support:** Read `~/.codex/models_cache.json` (`slug`, `display_name`, `default_reasoning_level`, `supported_reasoning_levels`, `visibility`, `client_version`). Only `visibility: "list"` entries belong in the picker.
+2. **Bump `@openai/codex` if needed:** `npm install -w service --save-exact @openai/codex@<version>`, diff `codex app-server generate-ts --experimental --out <dir>` against `service/src/session/codex-rpc.ts`, and re-record affected Codex fixtures (capture-sdk skill).
+3. **Edit `service/src/config/presets.ts`:**
+   - `MODEL_OPTIONS` exposes only curated `[1m]` variants (empty without `codexBinary()`, hidden when unauthenticated).
+   - `codexModelId()` strips `[1m]`; `[1m]` entries set `contextWindow: 872_000` (`model_context_window`); `fastTier: "priority"` backs `/fast`.
+   - Keep non-`[1m]` base slugs and retired IDs in `LEGACY_MODELS` so existing agents retain resume, effort, and window metadata off the picker.
+4. **Verify:** Run one `npm run smoke:codex -- <slug> [effort]` (spends account quota — never loop or parallelize) and update `service/tests/unit/presets.test.ts`. A live restart requires separate permission (deploy skill).

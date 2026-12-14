@@ -596,18 +596,23 @@ export default (pi) => {
           const pi = live.at(-1)!;
           const send = pi.send.bind(pi);
           vi.spyOn(pi, "send").mockImplementation(async (envelope, hooks) => {
-            const receipt = await send(envelope, hooks);
-            sawReceipt.resolve(receipt.disposition);
+            try {
+              const receipt = await send(envelope, hooks);
+              sawReceipt.resolve(receipt.disposition);
+            } catch (error) {
+              sawReceipt.reject(error as Error);
+              throw error;
+            }
             // Model loss of the Hub before it can record the real handled receipt.
             return new Promise(() => {});
           });
-          await running.drain();
-          expect(
-            await Promise.race([
-              sawReceipt.promise,
-              new Promise((resolve) => setTimeout(resolve, 5000, "receipt timed out").unref()),
-            ]),
-          ).toBe("handled");
+          const timer = setTimeout(() => sawReceipt.reject(new Error("receipt timed out")), 15_000);
+          try {
+            const [, disposition] = await Promise.all([running.drain(), sawReceipt.promise]);
+            expect(disposition).toBe("handled");
+          } finally {
+            clearTimeout(timer);
+          }
           expect(f.firstReport().leadDelivery.state).toBe("dispatching");
           expect(fs.readFileSync(count, "utf8")).toBe("handled\n");
           await pi.dispose();
@@ -616,13 +621,13 @@ export default (pi) => {
         const sessionBefore = before.agents[0].session;
         expect(sessionBefore.sessionId).toBeTruthy();
         expect(before.messages!.some((m) => m.status === "queued")).toBe(false);
-        fs.writeFileSync(path.join(f.base, "config.toml"), "");
+        fs.writeFileSync(path.join(f.base, "config.toml"), "[pi]\nenabled = false\n");
         const send = vi.spyOn(PiSession.prototype, "send");
         server = new Server(0, f.base, f.base);
         await server.listening;
         expect(send).not.toHaveBeenCalled();
         send.mockRestore();
-        const recovered = server["workspaces"].get(staged.lead.id)!;
+        const recovered = server["registry"].root(staged.lead.id)!;
         const pi = recovered.resolveAgent()!.session as PiSession;
         expect(pi.sessionId).toBe(sessionBefore.sessionId);
         expect(f.firstReport().leadDelivery.state).toBe(

@@ -114,10 +114,29 @@ describe("Sidebar and groups localization", () => {
     expect(noPathGroup[0].key).toBe("(no path)");
     expect(noPathGroup[0].label).toBe("（无路径）");
 
-    const { container, rerender } = render(<Sidebar {...baseProps()} />);
+    const { container, rerender } = render(
+      <>
+        <MobileMenuButton
+          expanded={true}
+          onClick={vi.fn()}
+          connected={false}
+          attention={{ count: 0, failed: 0, yourTurn: 0, unread: 0, missed: 0 }}
+        />
+        <Sidebar {...baseProps()} />
+      </>,
+    );
 
-    expect(screen.getByText("工作区")).toBeTruthy();
     expect(screen.getByText("离线")).toBeTruthy();
+    expect(
+      render(
+        <MobileMenuButton
+          expanded={true}
+          onClick={vi.fn()}
+          connected={true}
+          attention={{ count: 0, failed: 0, yourTurn: 0, unread: 0, missed: 0 }}
+        />,
+      ).getByText("工作区"),
+    ).toBeTruthy();
     expect(screen.getByTitle("新建会话")).toBeTruthy();
     expect(screen.getByTitle("新建项目")).toBeTruthy();
     expect(screen.getByPlaceholderText("搜索消息…")).toBeTruthy();
@@ -158,12 +177,32 @@ describe("Sidebar and groups localization", () => {
     // Search states
     fireEvent.change(screen.getByPlaceholderText("搜索消息…"), { target: { value: "x" } });
     expect(screen.getByText("搜索中…")).toBeTruthy();
-    rerender(<Sidebar {...baseProps({ searchResults: { query: "x", hits: [] } })} />);
+    rerender(
+      <>
+        <MobileMenuButton
+          expanded={true}
+          onClick={vi.fn()}
+          connected={false}
+          attention={{ count: 0, failed: 0, yourTurn: 0, unread: 0, missed: 0 }}
+        />
+        <Sidebar {...baseProps({ searchResults: { query: "x", hits: [] } })} />
+      </>,
+    );
     expect(screen.getByText("无结果")).toBeTruthy();
 
     // Empty workspaces
     fireEvent.change(screen.getByPlaceholderText("搜索消息…"), { target: { value: "" } });
-    rerender(<Sidebar {...baseProps({ workspaces: [], projects: [] })} />);
+    rerender(
+      <>
+        <MobileMenuButton
+          expanded={true}
+          onClick={vi.fn()}
+          connected={false}
+          attention={{ count: 0, failed: 0, yourTurn: 0, unread: 0, missed: 0 }}
+        />
+        <Sidebar {...baseProps({ workspaces: [], projects: [] })} />
+      </>,
+    );
     expect(screen.getByText("暂无工作区")).toBeTruthy();
 
     // Switch reactively back to English
@@ -342,7 +381,7 @@ describe("Workspace dialogs localization", () => {
       <CreateWorkspaceDialog
         hosts={[
           { id: "local", label: "Local", type: "local", connected: true },
-          { id: "ssh", label: "Remote", type: "remote", connected: true },
+          { id: "local-2", label: "Local 2", type: "local", connected: true },
         ]}
         onClose={() => {}}
         onCreate={() => {}}

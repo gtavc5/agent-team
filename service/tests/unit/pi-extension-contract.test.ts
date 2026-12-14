@@ -1,6 +1,5 @@
-// @module-tag mixed-tier
 import { once } from "node:events";
-import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createServer, type AddressInfo } from "node:net";
 import { PanelSocket, type ToHost } from "../../src/session/panel-socket";
@@ -11,10 +10,18 @@ import {
   type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
 import { piFrames } from "../snap/pi-wire";
-import type { AssistantMessage, UserMessage } from "@earendil-works/pi-ai";
+import {
+  isRetryableAssistantError,
+  type AssistantMessage,
+  type UserMessage,
+} from "@earendil-works/pi-ai";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { z } from "zod";
 import piExtension from "../../src/session/pi-extension";
+import piTransientRetry, {
+  normalizeTransientBackendError,
+} from "../../src/session/pi-transient-retry";
+import { ACP } from "../../src/acp-provider/constants";
 import {
   encodePiPairedPrompt,
   PI_PANEL_CONTEXT_TYPE,
@@ -27,10 +34,12 @@ import {
 import { testDirectory } from "./helpers/temp-directory";
 import { acpProfileLayout, yaatLayout } from "../../src/storage/layout";
 import {
+  createPiBranchedSession,
   dispatchAttempt,
   hasPersistedPiReport,
   persistedInput,
 } from "../../src/session/pi-storage";
+import { verifiesPiSession } from "../../src/usage/workspace-bindings";
 import { panelToolset, dispatchPanelTool } from "../../src/session/panel-dispatch";
 import {
   leadToolset,
@@ -51,6 +60,8 @@ async function fixture(
   model?: object,
   restored: string[] = [],
   savedSession?: SessionManager,
+  bashPath?: string,
+  shellPath?: string,
 ) {
   const frames: ToHost[] = [];
   let peer!: PanelSocket;
@@ -69,12 +80,18 @@ async function fixture(
   }))
     vi.stubEnv(key, value);
   const hooks = new Map<string, (e: object, ctx: object) => unknown>();
-  const registered = new Map<string, { name: string; parameters: object }>();
+  const registered = new Map<
+    string,
+    { name: string; parameters: object; sourceInfo?: { path: string } }
+  >();
+  if (bashPath)
+    registered.set("bash", { name: "bash", parameters: {}, sourceInfo: { path: bashPath } });
   let active = ["read", ...restored];
   const pi = {
     registerCommand: () => {},
     events: { on: () => () => {} },
     on: (name: string, f: (e: object, ctx: object) => unknown) => hooks.set(name, f),
+    getSettings: () => ({ shellPath, shellCommandPrefix: "export YAAT_PREFIX=works" }),
     getAllTools: () => [...registered.values()],
     getActiveTools: () => active,
     setActiveTools: (names: string[]) => {
@@ -86,6 +103,7 @@ async function fixture(
   piExtension(pi);
   const sessionManager = {
     getSessionId: () => "session",
+    getSessionFile: () => undefined,
     getHeader: () => ({ parentSession: child === "header" ? "owner" : undefined }),
   };
   const refresh = vi.fn(async (_options: { allowNetwork: boolean }) => {});
@@ -94,7 +112,12 @@ async function fixture(
     getProviderAuthStatus: () => ({}),
     refresh,
   };
-  const ctx = { sessionManager: savedSession ?? sessionManager, modelRegistry, model };
+  const ctx = {
+    cwd: process.cwd(),
+    sessionManager: savedSession ?? sessionManager,
+    modelRegistry,
+    model,
+  };
   const run = (name: string, e = {}, context: object = ctx) => hooks.get(name)!(e, context);
   hooks.get("session_start")?.({}, ctx);
   onTestFinished(async () => {
@@ -108,6 +131,7 @@ async function fixture(
     );
   return {
     run,
+    hooks,
     pi,
     ctx,
     refresh,
@@ -138,6 +162,259 @@ it("adds the bash default and explains only its actual timeout status", async ()
   for (const end of ["Command exited with code 1", "Command aborted"])
     expect(result(`${status}\n\n${end}`)).toBeUndefined();
 });
+it("uses low for Pi summaries without taking over ACP or losing prior files", async () => {
+  const { run, ctx } = await fixture();
+  const signal = new AbortController().signal;
+  const notify = vi.fn();
+  const levels: (string | undefined)[] = [];
+  const modelRegistry = {
+    streamSimple(_model: unknown, _context: unknown, options: { reasoning?: string }) {
+      levels.push(options.reasoning);
+      return {
+        result: () => ({
+          stopReason: "stop",
+          content: [{ type: "text", text: "summary" }],
+          usage: { totalTokens: 17 },
+        }),
+      };
+    },
+  };
+  const summarize = (reason: string, model: object, previous?: { summary: string }) =>
+    run(
+      "session_before_compact",
+      {
+        reason,
+        signal,
+        branchEntries: previous ? [{ ...previous, type: "compaction", fromHook: true }] : [],
+        preparation: {
+          firstKeptEntryId: "tail",
+          tokensBefore: 4000,
+          messagesToSummarize: [{ role: "user", content: "Keep the decision", timestamp: 1 }],
+          previousSummary: previous?.summary,
+          fileOps: {
+            read: new Set(previous ? [] : ["README.md"]),
+            edited: new Set(),
+            written: new Set(),
+          },
+        },
+      },
+      { ...ctx, model, modelRegistry, ui: { notify } },
+    );
+  expect(await summarize("manual", { provider: ACP, reasoning: true })).toBeUndefined();
+  const first = (await summarize("manual", {
+    reasoning: true,
+    contextWindow: 131_072,
+    maxTokens: 131_072,
+  })) as {
+    compaction: { summary: string };
+  };
+  expect(first.compaction).toMatchObject({
+    firstKeptEntryId: "tail",
+    usage: { totalTokens: 17 },
+  });
+  const next = await summarize("threshold", { reasoning: true }, first.compaction);
+  expect(next).toMatchObject({ compaction: { details: { readFiles: ["README.md"] } } });
+  await summarize("overflow", {
+    reasoning: true,
+    thinkingLevelMap: { low: null, minimal: null },
+  });
+  await summarize("manual", { reasoning: false });
+  expect(levels).toEqual(["low", "low", "medium", undefined]);
+  expect(notify).not.toHaveBeenCalled();
+
+  modelRegistry.streamSimple = () => {
+    throw new Error("offline");
+  };
+  expect(await summarize("manual", { reasoning: true })).toEqual({ cancel: true });
+  expect(notify).toHaveBeenCalledWith(expect.stringContaining("offline"), "error");
+});
+
+it.each(["complete", "abort", "error"] as const)(
+  "handles oversized rolling Pi summaries through %s",
+  async (outcome) => {
+    const { run, ctx } = await fixture();
+    const controller = new AbortController();
+    const notify = vi.fn();
+    const calls: { payload: string; summary: string; tokens: number }[] = [];
+    const prefix = "Current turn prefix";
+    const history = ["<segment-a>", "<segment-b>", "<segment-c>"];
+    const usage = {
+      input: 11,
+      output: 2,
+      cacheRead: 3,
+      cacheWrite: 0,
+      totalTokens: 16,
+      reasoning: 1,
+      cost: { input: 1, output: 2, cacheRead: 3, cacheWrite: 0, total: 6 },
+    };
+    const model = { contextWindow: 7000, maxTokens: 1000, reasoning: true };
+    const modelRegistry = {
+      streamSimple(
+        _model: unknown,
+        context: { messages: UserMessage[] },
+        options: { reasoning?: string; maxTokens?: number },
+      ) {
+        expect(options.reasoning).toBe("low");
+        const message = context.messages.at(-1)!;
+        const payload =
+          typeof message.content === "string"
+            ? message.content
+            : message.content
+                .flatMap((block) => (block.type === "text" ? [block.text] : []))
+                .join("");
+        const summary = `[checkpoint-${calls.length + 1}]`;
+        // The fixture model counts one token per three UTF-8 bytes, including its system prompt.
+        const input = Math.ceil(Buffer.byteLength(JSON.stringify(context)) / 3);
+        calls.push({ payload, summary, tokens: input + (options.maxTokens ?? model.maxTokens) });
+        if (calls.length === 2 && outcome === "abort") controller.abort();
+        return {
+          result: () =>
+            calls.length === 2 && outcome === "error"
+              ? { stopReason: "error", errorMessage: "invalid request", content: [], usage }
+              : {
+                  stopReason: "stop",
+                  content: [{ type: "text", text: summary }],
+                  usage,
+                },
+        };
+      },
+    };
+    const checkpoint = "Earlier checkpoint";
+    const user = (content: string) => ({ role: "user", content, timestamp: 1 });
+    const result = await run(
+      "session_before_compact",
+      {
+        customInstructions: "Keep the decisions",
+        signal: controller.signal,
+        branchEntries: [
+          {
+            type: "compaction",
+            summary: checkpoint,
+            fromHook: true,
+            details: { readFiles: ["README.md"] },
+          },
+        ],
+        preparation: {
+          firstKeptEntryId: "tail",
+          tokensBefore: 8300,
+          messagesToSummarize: history.map((name) => user(name + "诊断".repeat(1700))),
+          previousSummary: checkpoint,
+          fileOps: { read: new Set(), edited: new Set(["file.ts"]), written: new Set() },
+          isSplitTurn: true,
+          turnPrefixMessages: [user(prefix)],
+        },
+      },
+      { ...ctx, model, modelRegistry, ui: { notify } },
+    );
+    const chunks = calls.filter(({ payload }) => history.some((id) => payload.includes(id)));
+    expect(chunks.length).toBeGreaterThan(1);
+    for (const [i, { payload }] of chunks.entries()) {
+      expect(payload).toContain(i === 0 ? checkpoint : chunks[i - 1].summary);
+    }
+    for (const call of calls) {
+      expect(call.tokens).toBeLessThanOrEqual(model.contextWindow);
+      expect(call.payload).toContain("Keep the decisions");
+    }
+    if (outcome !== "complete") {
+      expect(result).toEqual({ cancel: true });
+      expect(calls).toHaveLength(2);
+      if (outcome === "abort") expect(notify).not.toHaveBeenCalled();
+      else expect(notify).toHaveBeenCalledWith(expect.stringContaining("invalid request"), "error");
+      return;
+    }
+    expect(chunks.flatMap(({ payload }) => payload.match(/<segment-[abc]>/g) ?? [])).toEqual(
+      history,
+    );
+    const turnPrefix = calls.find(({ payload }) => payload.includes(prefix));
+    expect(turnPrefix).toBeDefined();
+    for (const { summary } of [chunks.at(-1)!, turnPrefix!]) {
+      expect(result).toMatchObject({
+        compaction: { summary: expect.stringContaining(summary) as unknown },
+      });
+    }
+    const n = calls.length;
+    expect(result).toMatchObject({
+      compaction: {
+        firstKeptEntryId: "tail",
+        tokensBefore: 8300,
+        details: { readFiles: ["README.md"], modifiedFiles: ["file.ts"] },
+        usage: {
+          input: usage.input * n,
+          output: usage.output * n,
+          cacheRead: usage.cacheRead * n,
+          cacheWrite: usage.cacheWrite * n,
+          totalTokens: usage.totalTokens * n,
+          reasoning: usage.reasoning * n,
+          cost: {
+            input: usage.cost.input * n,
+            output: usage.cost.output * n,
+            cacheRead: usage.cost.cacheRead * n,
+            cacheWrite: usage.cost.cacheWrite * n,
+            total: usage.cost.total * n,
+          },
+        },
+      },
+    });
+  },
+);
+
+it.skipIf(process.platform !== "linux").each(["~/bin/bash", "file:///bin/bash"])(
+  "uses the configured shell %s and the native agy deadline only for ACP at execution time",
+
+  async (shellPath) => {
+    vi.stubEnv("HOME", "/");
+    const h = await fixture(
+      undefined,
+      undefined,
+      { provider: "native" },
+      ["bash"],
+      undefined,
+      "builtin:bash",
+      shellPath,
+    );
+    // This is the provenance predicate used by the provider's 150-second clamp.
+    expect(
+      h.pi.getAllTools().some((t) => t.name === "bash" && t.sourceInfo?.path === "builtin:bash"),
+    ).toBe(false);
+    const bash = h.registered.get("bash") as unknown as Parameters<ExtensionAPI["registerTool"]>[0];
+    const timer = vi.spyOn(globalThis, "setTimeout");
+    try {
+      for (const [provider, timeout, expected] of [
+        [ACP, 240, 240],
+        [ACP, 2000, 1790],
+        ["native", 2000, 2000],
+        [ACP, undefined, 60],
+      ] as const) {
+        const args = { command: 'printf %s "$YAAT_PREFIX"', timeout };
+        h.run("tool_call", { toolName: "bash", input: args });
+        timer.mockClear();
+        const ctx = { ...h.ctx, model: { provider } } as unknown as Parameters<
+          typeof bash.execute
+        >[4];
+        const result = await bash.execute("id", args, undefined, undefined, ctx);
+        expect(result.content).toContainEqual({ type: "text", text: "works" });
+        expect(timer).toHaveBeenCalledWith(expect.any(Function), expected * 1000);
+      }
+    } finally {
+      timer.mockRestore();
+    }
+  },
+);
+
+it.each(["child env", "child header", "custom bash", "inactive bash", "read-only"] as const)(
+  "preserves bash provenance and activation for %s",
+
+  async (mode) => {
+    vi.stubEnv("YAAT_READ_ONLY", mode === "read-only" ? "1" : undefined);
+    const source = mode === "custom bash" ? "custom.ts" : "builtin:bash";
+    const active = mode === "inactive bash" || mode === "read-only" ? [] : ["bash"];
+    const child = mode === "child env" ? "env" : mode === "child header" ? "header" : undefined;
+    const h = await fixture(child, undefined, { provider: ACP }, active, undefined, source);
+    expect(h.pi.getAllTools().find((t) => t.name === "bash")?.sourceInfo?.path).toBe(source);
+    expect(h.active().includes("bash")).toBe(active.includes("bash"));
+  },
+);
+
 const tools = (label: string): PanelToolset => ({
   instructions: "panel",
   tools: [
@@ -176,57 +453,53 @@ const responses = {
   api: "openai-responses",
   compat: { supportsMidConvoSystemMessages: true, supportsAdditionalTools: true },
 };
-it(
-  "loads deferred tools through Pi search, retains them across turns and hides revoked grants",
-  { tags: ["fast"] },
-  async () => {
-    const h = await fixture(undefined, undefined, responses);
-    const set = workerToolset({} as PanelApi, "w", { id: "p", name: "P" } as Project, "/tmp/notes");
-    const frame = panelToolset(1, set);
-    expect(frame.tools.find((t) => t.name === "query_history")?.tier).toBe("deferred");
-    h.send(frame);
-    await vi.waitFor(() => expect(h.active()).toContain("tool_search"));
-    expect(h.active()).not.toContain("query_history");
-    expect(h.registered.get("query_history")).toMatchObject({
-      exposure: "deferred",
-      annotations: { readOnlyHint: true },
-    });
-    expect(h.registered.get("ask_questions")).toMatchObject({ exposure: "model-only" });
-    expect(h.registered.get("finish_task")).toMatchObject({ annotations: { readOnlyHint: false } });
-    const search = h.registered.get("tool_search") as unknown as {
-      execute(
-        id: string,
-        args: { query: string; limit: number },
-      ): Promise<{ details: { loaded: string[] } }>;
-    };
-    expect(
-      (await search.execute("s", { query: "query_history", limit: 1 })).details.loaded,
-    ).toEqual(["query_history"]);
-    const options = { selectedTools: h.active(), sections: {} };
-    await h.run("before_agent_start", { systemPromptOptions: options });
-    expect(options.selectedTools).toContain("query_history");
-    h.end();
-    await vi.waitFor(() => expect(h.frames.filter((f) => f.kind === "auth")).toHaveLength(2));
-    expect(h.registered.get("query_history")).toMatchObject({ exposure: "hidden" });
-    expect(h.active()).not.toContain("tool_search");
-    h.send(frame);
-    await vi.waitFor(() => expect(h.active()).toContain("query_history"));
-    h.send(panelToolset(2, standaloneToolset()));
-    await vi.waitFor(() =>
-      expect(h.registered.get("query_history")).toMatchObject({ exposure: "hidden" }),
-    );
-    expect(h.active()).not.toContain("query_history");
-    expect(h.active()).not.toContain("tool_search");
-    expect(
-      (await search.execute("s", { query: "query_history", limit: 1 })).details.loaded,
-    ).toEqual([]);
-    h.send({ ...frame, version: 3 });
-    await vi.waitFor(() =>
-      expect(h.registered.get("query_history")).toMatchObject({ exposure: "deferred" }),
-    );
-    expect(h.active()).not.toContain("query_history");
-  },
-);
+it("loads deferred tools through Pi search, retains them across turns and hides revoked grants", async () => {
+  const h = await fixture(undefined, undefined, responses);
+  const set = workerToolset({} as PanelApi, "w", { id: "p", name: "P" } as Project, "/tmp/notes");
+  const frame = panelToolset(1, set);
+  expect(frame.tools.find((t) => t.name === "query_history")?.tier).toBe("deferred");
+  h.send(frame);
+  await vi.waitFor(() => expect(h.active()).toContain("tool_search"));
+  expect(h.active()).not.toContain("query_history");
+  expect(h.registered.get("query_history")).toMatchObject({
+    exposure: "deferred",
+    annotations: { readOnlyHint: true },
+  });
+  expect(h.registered.get("ask_questions")).toMatchObject({ exposure: "model-only" });
+  expect(h.registered.get("finish_task")).toMatchObject({ annotations: { readOnlyHint: false } });
+  const search = h.registered.get("tool_search") as unknown as {
+    execute(
+      id: string,
+      args: { query: string; limit: number },
+    ): Promise<{ details: { loaded: string[] } }>;
+  };
+  expect((await search.execute("s", { query: "query_history", limit: 1 })).details.loaded).toEqual([
+    "query_history",
+  ]);
+  const options = { selectedTools: h.active(), sections: {} };
+  await h.run("before_agent_start", { systemPromptOptions: options });
+  expect(options.selectedTools).toContain("query_history");
+  h.end();
+  await vi.waitFor(() => expect(h.frames.filter((f) => f.kind === "auth")).toHaveLength(2));
+  expect(h.registered.get("query_history")).toMatchObject({ exposure: "hidden" });
+  expect(h.active()).not.toContain("tool_search");
+  h.send(frame);
+  await vi.waitFor(() => expect(h.active()).toContain("query_history"));
+  h.send(panelToolset(2, standaloneToolset()));
+  await vi.waitFor(() =>
+    expect(h.registered.get("query_history")).toMatchObject({ exposure: "hidden" }),
+  );
+  expect(h.active()).not.toContain("query_history");
+  expect(h.active()).not.toContain("tool_search");
+  expect((await search.execute("s", { query: "query_history", limit: 1 })).details.loaded).toEqual(
+    [],
+  );
+  h.send({ ...frame, version: 3 });
+  await vi.waitFor(() =>
+    expect(h.registered.get("query_history")).toMatchObject({ exposure: "deferred" }),
+  );
+  expect(h.active()).not.toContain("query_history");
+});
 it.each([
   ["anthropic-messages", "supportsMidConvoToolChanges", true, true],
   ["anthropic-messages", "supportsMidConvoToolAdditions", true, false],
@@ -239,7 +512,7 @@ it.each([
   ["unknown", "supportsToolSearch", true, false],
 ] as const)(
   "selects the correct exposure for %s with %s and mid-conversation system messages %s",
-  { tags: ["fast"] },
+
   async (api, flag, system, defer) => {
     const h = await fixture(undefined, undefined, {
       api,
@@ -255,69 +528,61 @@ it.each([
     expect(h.active().includes("query_history")).toBe(!defer);
   },
 );
-it(
-  "clears eager fallback from the base selection when switching models",
-  { tags: ["fast"] },
-  async () => {
-    const h = await fixture();
-    h.send(
-      panelToolset(
-        1,
-        workerToolset({} as PanelApi, "w", { id: "p", name: "P" } as Project, "/tmp/notes"),
+it("clears eager fallback from the base selection when switching models", async () => {
+  const h = await fixture();
+  h.send(
+    panelToolset(
+      1,
+      workerToolset({} as PanelApi, "w", { id: "p", name: "P" } as Project, "/tmp/notes"),
+    ),
+  );
+  await vi.waitFor(() => expect(h.active()).toContain("query_history"));
+  for (let i = 0; i < 2; i++) {
+    const options = { selectedTools: [...h.active()], sections: {} };
+    await h.run(
+      "before_agent_start",
+      { systemPromptOptions: options },
+      { ...h.ctx, model: responses },
+    );
+    expect(options.selectedTools).not.toContain("query_history");
+    expect(h.active()).not.toContain("query_history");
+  }
+});
+it("drops automatic core selections on role demotion and retains search activations", async () => {
+  const h = await fixture(undefined, undefined, responses);
+  const frame = (version: number, unreported: boolean) =>
+    panelToolset(
+      version,
+      workerToolset(
+        {} as PanelApi,
+        "w",
+        { id: "p", name: "P" } as Project,
+        "notes",
+        false,
+        unreported,
       ),
     );
-    await vi.waitFor(() => expect(h.active()).toContain("query_history"));
-    for (let i = 0; i < 2; i++) {
-      const options = { selectedTools: [...h.active()], sections: {} };
-      await h.run(
-        "before_agent_start",
-        { systemPromptOptions: options },
-        { ...h.ctx, model: responses },
-      );
-      expect(options.selectedTools).not.toContain("query_history");
-      expect(h.active()).not.toContain("query_history");
-    }
-  },
-);
-it(
-  "drops automatic core selections on role demotion and retains search activations",
-  { tags: ["fast"] },
-  async () => {
-    const h = await fixture(undefined, undefined, responses);
-    const frame = (version: number, unreported: boolean) =>
-      panelToolset(
-        version,
-        workerToolset(
-          {} as PanelApi,
-          "w",
-          { id: "p", name: "P" } as Project,
-          "notes",
-          false,
-          unreported,
-        ),
-      );
-    h.send(frame(1, true));
-    await vi.waitFor(() => expect(h.active()).toContain("read_board"));
-    h.send(frame(2, false));
-    await vi.waitFor(() => expect(h.active()).toContain("finish_task"));
-    for (const name of ["read_board", "read_session", "project_status"])
-      expect(h.active()).not.toContain(name);
-    const search = h.registered.get("tool_search") as unknown as {
-      execute(id: string, params: { query: string; limit: number }): Promise<unknown>;
-    };
-    await search.execute("s", { query: "read_board", limit: 1 });
-    expect(h.active()).toContain("read_board");
-    h.send(frame(3, true));
-    await vi.waitFor(() => expect(h.active()).not.toContain("finish_task"));
-    h.send(frame(4, false));
-    await vi.waitFor(() => expect(h.active()).toContain("finish_task"));
-    expect(h.active()).toContain("read_board");
-    expect(h.active()).not.toContain("read_session");
-  },
-);
+  h.send(frame(1, true));
+  await vi.waitFor(() => expect(h.active()).toContain("read_board"));
+  h.send(frame(2, false));
+  await vi.waitFor(() => expect(h.active()).toContain("finish_task"));
+  for (const name of ["read_board", "read_session", "project_status"])
+    expect(h.active()).not.toContain(name);
+  const search = h.registered.get("tool_search") as unknown as {
+    execute(id: string, params: { query: string; limit: number }): Promise<unknown>;
+  };
+  await search.execute("s", { query: "read_board", limit: 1 });
+  expect(h.active()).toContain("read_board");
+  h.send(frame(3, true));
+  await vi.waitFor(() => expect(h.active()).not.toContain("finish_task"));
+  h.send(frame(4, false));
+  await vi.waitFor(() => expect(h.active()).toContain("finish_task"));
+  expect(h.active()).toContain("read_board");
+  expect(h.active()).not.toContain("read_session");
+});
 it.each([false, true])(
   "restores the previous search selection (%s) on model fallback",
-  { tags: ["fast"] },
+
   async (initial) => {
     const h = await fixture(undefined, undefined, responses, initial ? ["tool_search"] : []);
     h.send(
@@ -339,7 +604,7 @@ it.each([false, true])(
     expect(options.selectedTools).toContain("query_history");
   },
 );
-it("preserves a restored Pi selection when the panel registers", { tags: ["fast"] }, async () => {
+it("preserves a restored Pi selection when the panel registers", async () => {
   const h = await fixture(undefined, undefined, responses, ["query_history"]);
   h.send(
     panelToolset(
@@ -358,6 +623,90 @@ it.each(["env", "header"] as const)("never connects from a child marked by %s", 
   } finally {
     connect.mockRestore();
   }
+});
+it("starts a real branched Pi session: header has no parentSession, verifies, auths and readies", async () => {
+  const dir = testDirectory("yaat-pi-branched-");
+  const sourceFile = join(dir, "source.jsonl");
+  const entry = (id: string, parentId: string | null, role: string, text: string) => ({
+    type: "message",
+    id,
+    parentId,
+    timestamp: "2026-01-01T00:00:00.000Z",
+    message: { role, content: [{ type: "text", text }] },
+  });
+  writeFileSync(
+    sourceFile,
+    [
+      {
+        type: "session",
+        version: 3,
+        id: "source-session",
+        timestamp: "2026-01-01T00:00:00.000Z",
+        cwd: dir,
+      },
+      entry("u1", null, "user", "question"),
+      entry("a1", "u1", "assistant", "answer"),
+    ]
+      .map((record) => JSON.stringify(record))
+      .join("\n") + "\n",
+  );
+  const branched = createPiBranchedSession({
+    source: { file: sourceFile, id: "source-session" },
+    cwd: dir,
+    leafId: "a1",
+    targetDir: join(dir, "branched"),
+  });
+  const header = JSON.parse(readFileSync(branched.file, "utf8").split("\n")[0]) as Record<
+    string,
+    unknown
+  >;
+  expect(header).toMatchObject({
+    type: "session",
+    version: 3,
+    id: branched.id,
+    cwd: dir,
+    yaatInheritedEndId: "a1",
+  });
+  expect(header).not.toHaveProperty("parentSession");
+  expect(verifiesPiSession(branched.file, branched.id)).toBe(true);
+  // Open the branched file through Pi's real SessionManager rather than a
+  // stub header: it must expose the inherited history, and its real
+  // getHeader() (no parentSession child marker) must let the extension
+  // connect/auth and complete ready on the toolset frame.
+  const session = SessionManager.open(branched.file);
+  expect(session.getSessionId()).toBe(branched.id);
+  expect(session.getHeader()).toMatchObject({
+    id: branched.id,
+    yaatInheritedEndId: "a1",
+  });
+  expect(session.getHeader()).not.toHaveProperty("parentSession");
+  const inherited = session.buildSessionContext().messages;
+  expect(inherited).toHaveLength(2);
+  expect(inherited[0]).toMatchObject({
+    role: "user",
+    content: [{ type: "text", text: "question" }],
+  });
+  expect(inherited[1]).toMatchObject({
+    role: "assistant",
+    content: [{ type: "text", text: "answer" }],
+  });
+  const h = await fixture(undefined, undefined, undefined, [], session);
+  expect(h.frames[0]).toEqual({ kind: "auth", key: "test", token: "offline" });
+  h.send(panelToolset(1, tools("branched")));
+  await vi.waitFor(() => expect(h.frames.some((frame) => frame.kind === "ready")).toBe(true));
+  // Round-trip through the real manager: appending a new message must
+  // preserve the fork header (including yaatInheritedEndId) on disk.
+  session.appendMessage({
+    role: "user",
+    content: [{ type: "text", text: "follow-up" }],
+    timestamp: 2,
+  });
+  const diskHeader = JSON.parse(readFileSync(branched.file, "utf8").split("\n")[0]) as Record<
+    string,
+    unknown
+  >;
+  expect(diskHeader).toMatchObject({ id: branched.id, yaatInheritedEndId: "a1" });
+  expect(diskHeader).not.toHaveProperty("parentSession");
 });
 it("sends cancel for a running Pi tool and rejects pending calls on disconnect", async () => {
   const h = await fixture();
@@ -400,8 +749,6 @@ it("applies standalone instructions to native Pi and ACP with the session questi
   await before("antigravity-acp");
   expect(options.selectedTools).toEqual(["read", "ask_questions"]);
   expect(options.sections.agent_team_panel).toBe(set.instructions);
-  expect(options.sections.provider_panel).toContain("MUST NOT call `ask_question`");
-  expect(options.sections.provider_panel).toContain("pi_ask_questions on the pi-bridge MCP server");
   expect(
     await dispatchPanelTool(
       set,
@@ -486,11 +833,18 @@ it("projects string content and strips only the private binding when a section i
   expect(custom.details).toEqual({ reportId: "report" });
 });
 
+function checkpointHome(prefix: string) {
+  const home = join(testDirectory(prefix), "pi-home");
+  mkdirSync(home);
+  return home;
+}
+
 function checkpointFiles(dir: string, session: SessionManager) {
   const { acpSessionRegistry, acpTranscriptFile } = acpProfileLayout(dir);
   const id = "12345678-abcd-1234-1234-123456789abc";
   const file = acpTranscriptFile(id);
   mkdirSync(dirname(file), { recursive: true });
+  mkdirSync(dirname(acpSessionRegistry), { recursive: true });
   const bind = (acpSessionId: string) =>
     writeFileSync(
       acpSessionRegistry,
@@ -516,7 +870,7 @@ it("applies private project instructions to native Pi and the resumed ACP checkp
     expect(nativeOptions.sections.agent_team_panel).toContain(directive);
   });
 
-  const home = testDirectory("yaat-acp-project-");
+  const home = checkpointHome("yaat-acp-project-");
   const initial = SessionManager.create(lead.cwd, home);
   const user = (text: string): UserMessage => ({
     role: "user",
@@ -560,7 +914,7 @@ it("applies private project instructions to native Pi and the resumed ACP checkp
 });
 
 it("counts only complete native checkpoint records across reads", () => {
-  const dir = testDirectory("acp-cursor-");
+  const dir = checkpointHome("acp-cursor-");
   const session = SessionManager.create(dir, dir);
   const { file } = checkpointFiles(dir, session);
   const detector = acpCheckpointDetector(dir);
@@ -575,7 +929,7 @@ it("counts only complete native checkpoint records across reads", () => {
 });
 
 it("restores the same checkpointed image request after reload and rebinds a superseded report", async () => {
-  const dir = testDirectory("yaat-acp-checkpoint-");
+  const dir = checkpointHome("yaat-acp-checkpoint-");
   let session = SessionManager.create(dir, dir),
     hooks = await fixture(undefined, dir);
   const { file, bind } = checkpointFiles(dir, session);
@@ -726,7 +1080,7 @@ it.each([
   ["antigravity-acp", "openai-codex", undefined, true],
 ] as const)(
   "gates boundary requests for %s routed to %s with ACP flag %s",
-  { tags: ["fast"] },
+
   async (selected, provider, flag, expected) => {
     vi.stubEnv("YAAT_PI_ACP_BOUNDARY_STEER", flag);
     const h = await fixture();
@@ -751,27 +1105,49 @@ it.each([
   },
 );
 
-it(
-  "ignores Pi rate-limit evidence for ACP even when ACP boundary steering is enabled",
-  { tags: ["fast"] },
-  async () => {
-    vi.stubEnv("YAAT_PI_ACP_BOUNDARY_STEER", "1");
-    const h = await fixture();
-    h.run("after_provider_response", { status: 429, headers: { "retry-after": "60" } });
-    expect(
-      h.run("message_end", {
-        message: {
-          role: "assistant",
-          provider: "antigravity-acp",
-          stopReason: "error",
-          errorMessage: "429 too many requests",
-        },
-      }),
-    ).toBeUndefined();
-  },
-);
+it("ignores Pi rate-limit evidence for ACP even when ACP boundary steering is enabled", async () => {
+  vi.stubEnv("YAAT_PI_ACP_BOUNDARY_STEER", "1");
+  const h = await fixture();
+  h.run("after_provider_response", { status: 429, headers: { "retry-after": "60" } });
+  expect(
+    h.run("message_end", {
+      message: {
+        role: "assistant",
+        provider: "antigravity-acp",
+        stopReason: "error",
+        errorMessage: "429 too many requests",
+      },
+    }),
+  ).toBeUndefined();
+});
 
-it("keeps native rate-limit evidence on its own failed response", { tags: ["fast"] }, async () => {
+it("carries an exact Ultra allowance reset, not a per-minute hint", async () => {
+  const h = await fixture();
+  const model = { provider: "google-ai-ultra", id: "gemini-4-neon", api: "google-interactions" };
+  const at = 1_800_000_000;
+  vi.spyOn(Date, "now").mockReturnValue(at * 1000);
+  const fail = (errorMessage: string, id = model.id) =>
+    h.run("message_end", {
+      message: { ...model, model: id, role: "assistant", stopReason: "error", errorMessage },
+    });
+  const http429 = (seconds: number) =>
+    h.run(
+      "after_provider_response",
+      { status: 429, headers: { "retry-after": String(seconds) } },
+      { model },
+    );
+  const allowance =
+    "429 You've reached your monthly Google AI Ultra allowance in third-party apps. Resets in 2h 2m. Learn more: https://ai.dev/connect";
+  http429(7301);
+  expect(fail(allowance)).toMatchObject({ message: { yaatLimitReset: at + 7301 } });
+  expect(fail(allowance)).toBeUndefined();
+  http429(7301);
+  expect(fail(allowance, "gemini-4-carbon")).toBeUndefined();
+  http429(30);
+  expect(fail("429 Rate limit exceeded (requests per minute)")).toBeUndefined();
+});
+
+it("keeps native rate-limit evidence on its own failed response", async () => {
   const h = await fixture();
   const at = Math.floor(Date.now() / 1000) + 300;
   const error = (errorMessage: string) =>
@@ -847,4 +1223,67 @@ it("rejects unknown fields in write_issues patches before applying any of them",
     isError: false,
   });
   expect(writeIssues).toHaveBeenCalledWith("p", [{ ...issue, group: "", evidence: "" }], undefined);
+});
+
+it("normalizes only missed transient backend-unavailable errors via a pure message_end hook", () => {
+  const mk = (errorMessage: string, stopReason = "error") =>
+    ({ role: "assistant", content: [], stopReason, errorMessage }) as unknown as AssistantMessage;
+  for (const text of [
+    "The backend is temporarily unavailable. Please retry.",
+    "Upstream error: The backend is temporarily unavailable.",
+    "backend_unavailable: try again shortly",
+    '{"code":"backend_unavailable","message":"try again shortly"}',
+    "JSON error injected into SSE stream",
+  ]) {
+    const msg = mk(text);
+    expect(isRetryableAssistantError(msg)).toBe(false);
+    const next = normalizeTransientBackendError(msg);
+    expect(next?.errorMessage).toBe(`${text} (service temporarily unavailable)`);
+    expect(isRetryableAssistantError(next!)).toBe(true);
+  }
+  for (const text of [
+    "",
+    "The service is temporarily unavailable. Please retry.",
+    "503 backend_unavailable",
+    "temporarily unavailable",
+    "account temporarily unavailable",
+    "model temporarily unavailable. Please retry.",
+    "Invalid request: backend_unavailable is not a valid model",
+    "backend_unavailable: out of budget",
+    "backend_unavailable: available balance is zero",
+    "401 Unauthorized: backend temporarily unavailable",
+    "404 backend_unavailable",
+    "insufficient_quota: backend_unavailable",
+    "input exceeds the context window: backend_unavailable",
+  ])
+    expect(normalizeTransientBackendError(mk(text))).toBeUndefined();
+  expect(
+    normalizeTransientBackendError(mk("The backend is temporarily unavailable.", "stop")),
+  ).toBeUndefined();
+  expect(
+    normalizeTransientBackendError({
+      role: "user",
+      errorMessage: "backend_unavailable: x",
+    }),
+  ).toBeUndefined();
+
+  const hooks: [string, (e: { message: AssistantMessage }) => unknown][] = [];
+  const registerTool = vi.fn();
+  const registerCommand = vi.fn();
+  piTransientRetry({
+    on: (name: string, fn: (e: { message: AssistantMessage }) => unknown) => hooks.push([name, fn]),
+    registerTool,
+    registerCommand,
+  } as unknown as ExtensionAPI);
+  expect(hooks.map(([n]) => n)).toEqual(["message_end"]);
+  expect(registerTool).not.toHaveBeenCalled();
+  expect(registerCommand).not.toHaveBeenCalled();
+  expect(
+    hooks[0][1]({ message: mk("The backend is temporarily unavailable. Please retry.") }),
+  ).toMatchObject({
+    message: {
+      errorMessage:
+        "The backend is temporarily unavailable. Please retry. (service temporarily unavailable)",
+    },
+  });
 });

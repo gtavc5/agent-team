@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import * as os from "os";
+import type { SystemStatus } from "../../../shared/workspace-types";
 
 const MEMORY_SAMPLE_TIMEOUT_MS = 500;
 
@@ -17,17 +18,7 @@ export class SystemMonitor {
   private memorySample: { memTotal: number; memUsed: number } | null = null;
   private samplingMemory: MemoryRead | null = null;
 
-  snapshot(): {
-    osName: string;
-    osArch: string;
-    cpuModel: string;
-    cpuCores: number;
-    cpuUsage: number;
-    memTotal: number;
-    memUsed: number;
-    uptime: number;
-    hostname: string;
-  } {
+  snapshot(): SystemStatus {
     const cpus = os.cpus();
     const times = cpuTimes();
     const [idle, total] = times;

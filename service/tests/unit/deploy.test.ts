@@ -14,7 +14,7 @@ import {
 import { deferred } from "./helpers/async";
 import { executable, shellQuote } from "./helpers/deploy-sandbox";
 import { closeLoopback, listenOnLoopback } from "./helpers/http-test-scenarios";
-import { read, seedFile as write } from "./helpers/migrate-instance";
+import { read, seedFile as write } from "./helpers/fs-test";
 import { testDirectory } from "./helpers/temp-directory";
 
 let dir: string;
@@ -26,7 +26,18 @@ const enoent = () => Promise.reject(Object.assign(new Error("ENOENT"), { code: "
 const noProcs = () => Promise.resolve("");
 
 function seedRelease(targetDir: string) {
-  for (const file of ["instance-layout-v1", "server.js", "history-worker.js", "webview/index.html"])
+  for (const file of [
+    "instance-layout-v1",
+    "server.js",
+    "history-worker.js",
+    "pi-extension.mjs",
+    "pi-antigravity-acp.mjs",
+    "pi-antigravity-acp-sdk.mjs",
+    "agy-acp-supervisor.mjs",
+    "agy-mcp-stdio.mjs",
+    "agy-hook.mjs",
+    "webview/index.html",
+  ])
     write(path.join(targetDir, file), "new");
   write(path.join(targetDir, "webview/manifest.webmanifest"), '{"v":"new"}');
   return Promise.resolve();
@@ -105,7 +116,6 @@ describe.skipIf(process.platform === "win32")("two-version deploy", () => {
       write(path.join(root, `gen-${id}/server.js`), id);
     fs.symlinkSync("gen-curr", path.join(root, "current"));
     fs.symlinkSync("gen-prev", path.join(root, "previous"));
-    fs.symlinkSync("gen-old1", path.join(root, "pre-layout-current"));
     writeJson("jobs/legacy/status.json", {});
     writeDeployState("x", "restarting", { mode: "force" });
     expect(await deploy.pruneReleases(root, noProcs)).toEqual([]);
@@ -124,7 +134,6 @@ describe.skipIf(process.platform === "win32")("two-version deploy", () => {
     ).toEqual(["gen-old1", "gen-old2"]);
     expect(fs.existsSync(liveDir)).toBe(true);
     expect(fs.existsSync(path.join(root, "jobs"))).toBe(false);
-    expect(fs.existsSync(path.join(root, "pre-layout-current"))).toBe(false);
   });
 
   it("handles deferred cancel, cutover commit, and ignores stale late workers", async () => {
@@ -179,8 +188,188 @@ describe.skipIf(process.platform === "win32")("two-version deploy", () => {
     expect(restart).toHaveBeenCalledTimes(1);
   });
 
+  it("logs deduplicated waiting blockers and seal retries to the deferred deploy log", async () => {
+    await seedAll("gen-old");
+    point("current", "gen-old");
+    writeDeployState("w-obs", "queued");
+
+    let fakeNow = Date.parse("2026-12-13T21:00:00.000Z");
+    const statusQueue = [
+      // Initial target identity probe
+      idleStatus(),
+      // Repeated identical waiting polls (should log once)
+      ident("gen-old", {
+        sealed: false,
+        blockers: { workspaces: 1, requests: 0 },
+        blockingWorkspaces: [{ id: "ws-1", title: "Deploy\nLead", reason: "active_turn" }],
+      }),
+      ident("gen-old", {
+        sealed: false,
+        blockers: { requests: 0, workspaces: 1 },
+        blockingWorkspaces: [{ id: "ws-1", title: "Deploy\nLead", reason: "active_turn" }],
+      }),
+      // Blocker state changes (should log new line)
+      ident("gen-old", {
+        sealed: false,
+        blockers: { workspaces: 1, requests: 2 },
+        blockingWorkspaces: [{ id: "ws-1", title: "Deploy Lead", reason: "session_busy" }],
+      }),
+      // Idle -> seal retries fail identically twice, then differently, then succeed
+      idleStatus(),
+      idleStatus(),
+      idleStatus(),
+      idleStatus(),
+    ];
+    const sealQueue = [
+      ident("gen-old", { sealed: false, commitReady: false, blockers: { workspaces: 0 } }),
+      ident("gen-old", { sealed: false, commitReady: false, blockers: { workspaces: 0 } }),
+      ident("gen-old", {
+        sealed: false,
+        commitReady: false,
+        blockers: { workspaces: 1 },
+        blockingWorkspaces: [{ id: "ws-2", title: "Worker", reason: "session_busy" }],
+      }),
+      ident("gen-old", { sealed: true, deployId: "w-obs", commitReady: true }),
+    ];
+
+    const state = await deferredRun("w-obs", {
+      now: () => fakeNow,
+      pause: () => {
+        fakeNow += 500;
+        return Promise.resolve();
+      },
+      request: (_base, msg) => {
+        const cmd = (msg as Record<string, unknown>).cmd;
+        if (cmd === "status") return Promise.resolve(statusQueue.shift() ?? idleStatus());
+        if (cmd === "seal") return Promise.resolve(sealQueue.shift()!);
+        return Promise.resolve(idleStatus());
+      },
+    });
+
+    expect(state).toMatchObject({
+      id: "w-obs",
+      phase: "succeeded",
+      mode: "deferred",
+      candidate: "gen-w-obs",
+      prior: "gen-old",
+      recoveryRequired: false,
+    });
+    expect(state.logFile).toBeTruthy();
+    const lines = read(state.logFile!).trim().split("\n");
+    expect(lines).toEqual([
+      '[2026-12-13T21:00:00.000Z] waiting: blockers=workspaces=1 workspaces=[ws-1 "Deploy Lead" (active_turn)]',
+      '[2026-12-13T21:00:01.000Z] waiting: blockers=requests=2, workspaces=1 workspaces=[ws-1 "Deploy Lead" (session_busy)]',
+      "[2026-12-13T21:00:01.500Z] waiting: cleared",
+      "[2026-12-13T21:00:01.500Z] seal retry: sealed=false commitReady=false",
+      '[2026-12-13T21:00:02.500Z] seal retry: sealed=false commitReady=false blockers=workspaces=1 workspaces=[ws-2 "Worker" (session_busy)]',
+      "[2026-12-13T21:00:03.000Z] seal: sealed",
+    ]);
+  });
+
+  it.each([true, false])(
+    "only runs npm ci under seal and unseals on failure (expired: %s)",
+    async (expired) => {
+      await seedAll("gen-old");
+      point("current", "gen-old");
+      write(path.join(dir, "package-lock.json"), '{"packages":{}}');
+      const trace = path.join(dir, "order");
+      const npm = executable(dir, "npm", `echo "$1" >> ${shellQuote(trace)}; exit 1`);
+      let sealed = false;
+      const result = deferredRun("sync", {
+        resolveBuildRuntime: () => {
+          if (expired) sealed = false;
+          return { node: process.execPath, npm, pi: "", env: process.env };
+        },
+        request: (_base, msg) => {
+          const { cmd } = msg as { cmd: string };
+          if (cmd !== "status") {
+            fs.appendFileSync(trace, cmd + "\n");
+            sealed = cmd === "seal";
+          }
+          return Promise.resolve({
+            ...idleStatus(),
+            sealed,
+            deployId: "sync",
+            commitReady: sealed,
+          });
+        },
+      });
+      await expect(result).rejects.toThrow(expired ? "seal lost" : "npm ci");
+      expect(read(trace)).toBe(expired ? "seal\nunseal\n" : "seal\nci\nunseal\n");
+      expect(pointers()).toEqual(["gen-old", null]);
+      expect(restart).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["Darwin", "Linux"] as const)(
+    "reconciles %s registration without changing the host",
+    async (os) => {
+      const trace = path.join(dir, "manager");
+      const ctl = executable(
+        dir,
+        "ctl",
+        `echo "$*" >> ${shellQuote(trace)}; if [[ $1 == print ]]; then exit 1; fi`,
+      );
+      unit = { ...unit, os, launchctl: ctl, systemctl: ctl };
+      await register(unit, true, true);
+      const file = path.join(dir, unit.label + (os === "Darwin" ? ".plist" : ".service"));
+      const original = read(file);
+      const stale = original
+        .replace("Interactive", "Background")
+        .replace("RestartSec=3", "RestartSec=5");
+      fs.writeFileSync(file, stale);
+      unit.host = "0.0.0.0";
+      await seedAll("gen-old");
+      point("current", "gen-old");
+      if (os === "Darwin") {
+        const state = await deferredRun("safe", {
+          request: () => Promise.resolve({ ...idleStatus(), deployId: "safe", commitReady: true }),
+        });
+        expect(state.unitDrift).toBe(true);
+        expect(state.hint).toContain("install --no-build");
+        expect(fs.existsSync(trace)).toBe(false);
+      } else {
+        unit.systemctl = executable(dir, "fail-reload", "exit 1");
+        await expect(forceRun("fail", { request: enoent })).rejects.toThrow("daemon-reload");
+        unit.systemctl = ctl;
+      }
+      expect(read(file)).toBe(stale);
+      await expectPhase(forceRun("refresh", { request: enoent }), "succeeded");
+      expect(read(file)).toBe(original);
+      expect(read(trace)).toContain(os === "Darwin" ? "bootstrap" : "daemon-reload");
+    },
+  );
+
+  it.each(["agy-mcp-stdio.mjs", "agy-hook.mjs"])(
+    "rejects a new release missing %s before cutover",
+    async (missing) => {
+      await seedAll("gen-old", "gen-staged-fixture");
+      point("current", "gen-old");
+      const fixture = path.join(root, "gen-staged-fixture");
+      fs.rmSync(path.join(fixture, missing));
+      const npm = executable(
+        dir,
+        "npm",
+        `if [[ "$3" == "-w" && "$4" == "service" ]]; then
+  cp -R ${shellQuote(fixture)}/. "$YAAT_BUILD_OUT_DIR"
+fi`,
+      );
+      await expect(
+        forceRun("incomplete", {
+          stage: undefined,
+          request: enoent,
+          resolveBuildRuntime: () => ({ node: process.execPath, npm, pi: "", env: process.env }),
+        }),
+      ).rejects.toThrow(`Missing release artifact: ${missing}`);
+      expect(pointers()).toEqual(["gen-old", null]);
+      expect(restart).not.toHaveBeenCalled();
+    },
+  );
+
   it("rescues interrupted cutover before building, handles double-interrupt, hung socket, timeout, and first-deploy rollback", async () => {
     await seedAll("gen-first-prior", "gen-crashed0");
+    for (const file of ["agy-mcp-stdio.mjs", "agy-hook.mjs"])
+      fs.rmSync(path.join(root, "gen-first-prior", file));
     point("current", "gen-crashed0");
     writeDeployState("c0", "restarting", {
       mode: "force",

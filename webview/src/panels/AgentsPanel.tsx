@@ -19,7 +19,6 @@ import {
   AgentTasks,
   hasWork,
   outstandingBackgroundTasks,
-  soon,
   workCount,
   type TaskActions,
 } from "./SessionTasks";
@@ -41,13 +40,9 @@ export interface AgentsPanelActions extends TaskActions {
   onSetEffort: (workspaceId: string, agentId: string, effort: string) => void;
 }
 
-const STATE_LABEL_KEY: Record<
-  "working" | "waiting" | "sleeping" | "idle" | "archived",
-  PanelMessageKey
-> = {
+const STATE_LABEL_KEY: Record<"working" | "waiting" | "idle" | "archived", PanelMessageKey> = {
   working: "stateWorking",
   waiting: "stateWaitingFull",
-  sleeping: "stateSleeping",
   idle: "stateIdle",
   archived: "stateArchived",
 };
@@ -143,8 +138,7 @@ function SessionCard({
   const state = sessionState(w);
   const readOnly = project?.status === "sealed";
   const work = project ? sessionWork(w.id, project.objectives) : [];
-  // Stop ends a running turn; background work has its own stops, and a
-  // sleeping session archives like an idle one.
+  // Stop ends a running turn; background work has its own stops.
   const busy = state === "working" || state === "waiting";
   const canStop =
     state === "working" ||
@@ -242,12 +236,12 @@ function SessionCard({
                 <div className="ap-where" title={w.cwd}>
                   {flat && <RoleTag link={w.projectLink} name={name} />}
                   {flat && awaits && (
-                    <span className="awaits-tag" title="Waiting for your reply">
-                      your turn
+                    <span className="awaits-tag" title={t("waitingForReplyTitle")}>
+                      {t("yourTurnTag")}
                     </span>
                   )}
                   {flat && state === "archived" && (
-                    <span className="sealed-badge sealed-badge-pill">Archived</span>
+                    <span className="sealed-badge sealed-badge-pill">{t("archivedBadge")}</span>
                   )}
                   {branch && <span className="ap-branch">{branch}</span>}
                   {w.git && w.git.dirty > 0 && (
@@ -348,14 +342,10 @@ function brief(a: AgentInfo, connected: boolean, t: ReturnType<typeof usePanelT>
   return a.context ? formatTokens(a.context.tokens) : a.context === null ? t("contextUnknown") : "";
 }
 
-// A folded card's background work: how much runs, and the next wake-up.
+// A folded card's background work: how much runs.
 function tasksTag(w: Workspace, t: ReturnType<typeof usePanelT>): string {
   const running = w.agents.reduce((n, a) => n + outstandingBackgroundTasks(a).length, 0);
-  const wakes = w.agents.flatMap((a) => (a.wake ? [a.wake.at] : []));
-  const parts: string[] = [];
-  if (running > 0) parts.push(t("inBackgroundCount", { count: running }));
-  if (wakes.length > 0) parts.push(t("wakeIn", { time: soon(Math.min(...wakes) - Date.now()) }));
-  return parts.join(t("listSeparator"));
+  return running > 0 ? t("inBackgroundCount", { count: running }) : "";
 }
 
 function AgentRow({
@@ -495,6 +485,11 @@ function AgentRow({
               {bg.length > 0 &&
                 state !== "waiting" &&
                 `${t("listSeparator")}${t("inBackgroundCount", { count: bg.length })}`}
+            </div>
+          )}
+          {a.goal && (
+            <div className="ap-goal" title={a.goal}>
+              🎯 {a.goal}
             </div>
           )}
           {a.handoff && (

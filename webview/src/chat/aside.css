@@ -31,17 +31,23 @@
   color: var(--text-primary);
 }
 
+.aside-collapsed-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
 .aside-expand-btn {
   flex-shrink: 0;
-  color: var(--accent-text);
-  font-weight: 500;
+  white-space: nowrap;
 }
 
 .aside-card {
   position: relative;
   border-radius: var(--radius-overlay);
   padding: 10px 13px;
-  transition: border-color var(--motion-quick) var(--ease-out);
+  transition: border-color var(--motion-fast) var(--ease-out);
   &.aside-card-scoped {
     border-color: color-mix(in srgb, var(--accent) 45%, var(--border-strong));
   }
@@ -244,6 +250,8 @@
 .aside-turn-header {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
+  row-gap: 2px;
   gap: 6px;
   margin-bottom: 2px;
   min-width: 0;
@@ -272,6 +280,8 @@
 }
 
 .aside-turn-model,
+.aside-turn-effort,
+.aside-turn-context,
 .aside-turn-time {
   font-size: var(--fs-tag);
   color: var(--text-muted);
@@ -295,7 +305,7 @@
   gap: 2px;
   flex-shrink: 0;
   opacity: 0;
-  transition: opacity var(--motion-fade) var(--ease-out);
+  transition: opacity var(--motion-std) var(--ease-out);
   &:focus-within {
     opacity: 1;
   }
@@ -380,9 +390,14 @@
   color: var(--text-body);
 }
 
-.aside-turn-queued {
+.aside-turn-status {
   font-size: var(--fs-tag);
   color: var(--warning);
+  white-space: nowrap;
+}
+
+.aside-turn-error {
+  color: var(--error);
 }
 
 /* Nested flatness (UI_ZEN): strip inner background tints inside aside cards. */

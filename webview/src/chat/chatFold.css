@@ -20,6 +20,6 @@
 
 @media (prefers-reduced-motion: no-preference) {
   .trace-header-toggle .trace-caret {
-    transition: transform 280ms var(--ease-out);
+    transition: transform var(--motion-std) var(--ease-out);
   }
 }

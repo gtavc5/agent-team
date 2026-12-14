@@ -30,12 +30,10 @@ function restoreRawFocus({ opener, messageId }: RawViewRequest) {
 
 export function RawTextPanel({
   view,
-  inset,
   initialWidth,
   onClose,
 }: {
   view: RawViewRequest;
-  inset: number;
   initialWidth: number | null;
   onClose: () => void;
 }) {
@@ -83,7 +81,6 @@ export function RawTextPanel({
       kind="wide"
       flush
       maximized={maximized}
-      inset={inset}
       width={width}
       onMaximize={() => setMaximized((v) => !v)}
       onClose={() => {

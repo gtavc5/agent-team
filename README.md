@@ -6,17 +6,15 @@ lead starts **workers** in the repository or a git worktree, and every one of
 them is a conversation you can open and join — from a browser, or from a phone
 where the panel installs as a home-screen app.
 
-The panel runs Pi (including optional Antigravity ACP through
-`pi-antigravity-acp-provider`) and Codex (through `codex app-server`). Sessions
-from older direct Claude, Cursor, and pre-Pi `agy` backends remain readable as
-history but cannot be sent new work. The panel provides the orchestration and
-UI, not a model of its own.
+The panel runs Pi (including optional Antigravity ACP through YAAT's bundled
+ACP provider extension) and Codex (through `codex app-server`). The panel
+provides the orchestration and UI, not a model of its own.
 
 ## Quick Deploy & Quick Update
 
-**Fresh install:** `git clone https://github.com/nzh10/agent-team.git`, enter `agent-team`, and follow the [three-command setup](docs/CHEATSHEET.md#quick-deploy-fresh-install). It builds the panel, creates a login and starts a macOS or Linux user service on port 9800.
+**Fresh install:** `git clone https://github.com/nzh10/agent-team.git`, enter `agent-team`, and follow the [setup guide](docs/CHEATSHEET.md#quick-deploy-fresh-install). It builds the panel, creates a login and starts a macOS or Linux user service on port 9800.
 
-**Update:** to upgrade an existing instance to the private `.yaat` layout, first follow the [offline migration procedure](docs/DEPLOY.md#migrate-an-existing-instance). For a subsequent code-only change, pull with `git pull --ff-only` in the installed checkout, then run `./scripts/yaat-service.sh deploy-deferred --when-idle --timeout 600`. Save the job ID; check its terminal status before treating the new release as live. For dependencies or an older install, use the [update decision table](docs/CHEATSHEET.md#quick-update-choose-the-path-before-building), not an in-place rebuild of a staged release.
+**Update:** run `git pull --ff-only` in the installed checkout, then `./scripts/yaat-service.sh deploy-deferred --when-idle --timeout 600`. Check `deploy-status` for the result. See the [update guide](docs/CHEATSHEET.md#quick-update) for external-shell deployment and rollback.
 
 Use TLS and keep authentication enabled when exposing the panel beyond localhost: agents have filesystem access as the service user.
 
@@ -99,19 +97,19 @@ Use TLS and keep authentication enabled when exposing the panel beyond localhost
   the composer, grouped by agent. They survive a browser refresh, not a Pi
   process restart. Omit `statusText` or `widgetLines` to clear its key.
   `setTitle` targets a terminal, and `set_editor_text` would overwrite a user's
-  local draft: the panel does neither. These and unknown methods are logged
-  as unhandled (method and request ID only), never answered as dialogs.
+  local draft: the panel does neither. These and unknown methods are ignored,
+  never answered as dialogs.
 - **Side panels**, floating or pinned beside the chat:
   - _Agents_ — from a lead, every session of the project in a two-line card
     to unfold; from any other session, that session alone: its agents'
-    models and context, background tasks and wake-ups, and the buttons to
-    stop them.
+    models, active Codex goal and context, background tasks, and the buttons
+    to stop them.
   - _Files_ — the workspace's tree and its uncommitted changes as diffs; a
     file a reply names opens here.
   - _Objectives_ — the project's board.
-- **Run state per agent** — idle, working, waiting on background work, or
-  sleeping until a scheduled wake-up. The context figure is the size of the
-  turn's last request against the model's window, not a running total.
+- **Run state per agent** — idle, working, or waiting on background work.
+  The context figure is the size of the turn's last request against the
+  model's window, not a running total.
 - **Messages sent while busy** wait in order for a later turn. Use ✕ on a
   queued message to withdraw it. When available, ↑ (**Send into current turn**)
   sends just that message into the active turn. A **steering** message can no longer
@@ -121,10 +119,10 @@ Use TLS and keep authentication enabled when exposing the panel beyond localhost
   outcome unknown** and never resends it automatically. Native Pi steers at
   a tool boundary; Antigravity ACP remains queue-only.
 - **Slash commands** handled by the panel itself: `/effort <level>`,
-  `/model <id>`, `/fast [on|off]` (Codex's priority tier), `/context` and
-  `/usage`. `/goal` is disabled.
-- **Scheduled wake-ups** — an agent can put itself to sleep and come back
-  later; the banner says what it is waiting for and when it returns.
+  `/model <id>`, `/fast [on|off]` (Codex's priority tier),
+  `/goal [objective|show|clear]` (native Codex goals), `/context`, `/usage`,
+  and `/schedule` (one-off timed follow-ups; see
+  [scheduled follow-ups](docs/ARCHITECTURE.md#one-off-scheduled-follow-ups)).
 - **Git awareness** — branch, dirty count and open PRs per folder.
 - **Search** across every workspace's messages from the sidebar.
 - **[Native notifications](docs/NOTIFICATIONS.md)** — opt in with the sidebar bell for background alerts on desktop, Android Chrome, and iOS Home-Screen apps.
@@ -133,21 +131,27 @@ Use TLS and keep authentication enabled when exposing the panel beyond localhost
   and replaces a socket the phone silently dropped, so a turn that finished
   while the screen was off shows as finished. One bundled font (Sarasa Mono
   SC) for Latin and Chinese, so both line up the same on every device.
-- **Housekeeping** — workspaces idle past `archive_after_days` are archived:
-  history leaves memory (still on disk) and idle CLI processes shut down.
-  Sending a message restores them.
+- **Housekeeping** — idle backend CLI processes retire automatically after
+  `idle_retire_seconds` (default 10 minutes), excess idle backends above
+  `max_live_backends` (default 4, after a 30-second idle hysteresis window)
+  evict in LRU order, and idle Antigravity ACP child bindings close after
+  `[pi.acp].binding_idle_seconds` (default 5 minutes) — all resuming
+  transparently on the next message without touching active turns, subagents,
+  dialogs, or goals. Workspaces and active projects idle past
+  `archive_after_days` are archived (never deleted): history leaves memory
+  (still on disk) and restoring or sending a message brings them back.
 
 ### Session attention
 
-The sidebar keeps session positions fixed as turns run. Background sessions show failures or missed schedules first, then requests for input, then a numeric unread badge. Only an answer, failure, or new request for the user's input adds unread attention. The project row summarizes its lead and workers even when folded. A silent active turn shows the time since its last stream event, not a guessed cause. Read, idle workers can be folded without moving sessions that need attention.
+The sidebar keeps session positions fixed as turns run. Background sessions show failures or missed schedules first, then requests for input, then a numeric unread badge. Only an answer, failure, or new request for the user's input adds unread attention. The project row summarizes its lead and workers even when folded. A silent active turn shows the time since its last stream event, not a guessed cause.
 
 Switching sessions keeps the reader at the same message, or follows the latest reply if they were already at the bottom. Jump to latest resumes following.
 
 ### Account quota
 
-The sidebar keeps the last-observed account limits visible in a compact summary. Open a quota row to see observation time and the manual Refresh button. CPU and memory are under Debug tools. Refresh reads native Codex limits and asks one connected Pi session for its registered providers. Antigravity ACP uses the provider’s `/usage` event; Pi OAuth logins for `openai-codex` and `kimi-coding` use their respective read-only account usage endpoints. None starts a model turn. An unconfigured backend is neutral, not a quota failure. While Pi or ACP is getting ready, the sidebar shows what it is waiting for. Installing the ACP runtime triggers a new read from a connected Pi session. A transient read failure retries that provider at most twice; last-known values retain their original observation time. Pi providers without a verified quota reader report unsupported.
+The sidebar keeps the last-observed account limits visible in a compact summary. Open a quota row to see observation time and the manual Refresh button. CPU and memory are under Debug tools. Refresh reads native Codex limits, queries Antigravity ACP usage directly via `agy usage --json`, and reads Pi OAuth logins (`openai-codex` and `kimi-coding`, refreshing expired tokens under Pi's credential file lock) without requiring a live Pi session. None starts a model turn. An unconfigured backend is neutral, not a quota failure. While ACP is getting ready, the sidebar shows what it is waiting for. A transient read failure retries that provider at most twice; last-known values retain their original observation time. Pi providers without a verified quota reader report unsupported.
 
-Pi sessions load `/quota` automatically. To use the same command in standalone Pi, run `pi -e /path/to/release/pi-extension.mjs` from an installed checkout. `/quota` checks all registered providers regardless of the current model. Enable `pi-antigravity-acp-provider` for ACP readings. OAuth quota comes from Pi’s credential resolver, not from the native Codex login. No account pooling or credential switching is performed.
+Pi sessions load `/quota` automatically. To use the same command in standalone Pi, run `pi -e /path/to/release/pi-extension.mjs` from an installed checkout. `/quota` checks registered Pi OAuth providers regardless of the current model. OAuth quota comes from Pi’s credential resolver, not from the native Codex login. No account pooling or credential switching is performed.
 
 ## Requirements
 
@@ -180,42 +184,7 @@ Use `pixi run dev-webview` for the Vite dev server, `npm test` for unit tests, `
 
 ## Configuration
 
-Use the instance's `config.toml` for all YAAT settings (`config.example.toml` is the template). Installation pins Node, npm and Pi in `[runtime]`. Edit `[[usage.pricing.schedules]]` and `[[usage.pricing.receipts]]` here for [usage estimates](service/src/usage/README.md).
-The port and auth cookie secret need a restart. Pi owns provider configuration.
-
-```toml
-[auth]                       # omit the section to disable auth entirely
-username = "agent"
-password = "..."             # compared in plain text; use a long random one
-session_secret = "..."       # openssl rand -hex 32
-max_age_days = 30
-
-[workspace]
-archive_after_days = 14      # 0 disables archiving
-
-[hosts.local]
-label = "Local"
-type = "local"
-
-[user]
-language = "简体中文"          # user-facing panel replies, questions and summaries only
-
-[projects]                   # what new leads (and workers started without a model) run on
-model = "gpt-6.2-astra[1m]"   # any model in the picker
-effort = "high"
-# Opt in to detailed quota snapshots in Lead project_status; false lists only confirmed exhaustion.
-quota_details_in_context = false
-
-[pi]                         # keeping [pi] present populates the Pi model picker at startup
-exclude_packages = []        # omit `packages` to use locally installed packages in ~/.pi/agent/settings.json
-default_model = "provider/model"
-default_effort = "medium"
-offline = true               # set false to allow Pi npm access on startup
-
-[server]
-# Enables self-restart on macOS (`yaat-service.sh init-config` fills this in automatically):
-# restart_command = ["launchctl", "kickstart", "-k", "gui/501/com.yaat.server"]
-```
+All YAAT settings live in the instance's `config.toml` (`~/.yaat/config.toml` in service mode, `.yaat/config.toml` when run directly). See **[config.example.toml](config.example.toml)** for the complete, commented reference of every supported section (`[runtime]`, `[server]`, `[auth]`, `[workspace]`, `[telemetry]`, `[hosts.*]`, `[pi]`, `[pi.acp]`, `[projects]`, `[user]`, `[[agent_presets]]`, `[[usage.pricing.schedules]]`, and `[[usage.pricing.receipts]]`), defaults, and restart requirements. Listening `--host` and `--port` live in the OS service unit; Pi owns provider definitions in `~/.pi/agent/models.json`.
 
 Set `[user].language` to `zh-CN` or `简体中文` for Simplified Chinese sign-in
 text, local slash-command descriptions, and local slash-command replies. These
@@ -232,23 +201,16 @@ If upgrading from a config with `[providers.*]`, migrate custom Pi providers to
 Pi home links `models.json`; start a new Pi process to pick up changes. Its
 `models-store.json` cache is separate and seeded from the user cache only once.
 YAAT owns its Pi `settings.json` and the ACP provider's `config.json` and
-`sessions.json`. New runtime Pi sessions share only the provider's explicit
-`antigravity-acp-provider/gemini` login directory with host Pi. After
-`/login antigravity-acp` in host Pi, start a new YAAT Pi session without
-redeploying. See [ACP login conflicts](docs/DEPLOY.md#optional-antigravity-acp-runtime)
-if both directories already contain local state.
+`sessions.json`. For optional Antigravity ACP, put `agy` 1.5.28 or later on the
+service's `PATH` and run `agy login` as the service user, or set `GEMINI_API_KEY`
+in the service environment. YAAT prepares its own private ACP home; no host Pi
+login or wrapper is needed. See [Antigravity ACP setup](docs/DEPLOY.md#optional-antigravity-acp-runtime).
 If a package is unsuitable for headless Pi on your machine, list it in
 `[pi].exclude_packages`.
 
 ### UI interaction telemetry (opt-in)
 
-```toml
-[telemetry]
-enabled = false
-retention_days = 30          # 1–365
-```
-
-Telemetry is off by default. When enabled, ordered UI interaction events from
+Telemetry (`[telemetry]` in [config.example.toml](config.example.toml)) is off by default. When enabled, ordered UI interaction events from
 browsers visiting your panel (including mobile browsers) are stored only on your
 self-hosted YAAT server, in `state/telemetry.db` under its instance directory. Nothing is sent
 to YAAT maintainers or third parties; v1 has no external upload or sharing feature.

@@ -1,3 +1,4 @@
+import type { ServerWsMessage } from "../../../shared/ws-protocol";
 import { spawn } from "child_process";
 import * as fs from "fs";
 import * as http from "http";
@@ -10,17 +11,19 @@ import { ProjectManager } from "../project/manager";
 import { PushCues } from "../push/cues";
 import { PushStore } from "../push/store";
 import type { QuotaMonitor } from "../quota/monitor";
+import type { OAuthQuotaContext } from "../quota/oauth";
 import { GitScanner } from "../repo/scanner";
+import { BackendLifecycleCoordinator } from "../session/backend-lifecycle";
 import { HostRegistry, LocalHost } from "../session/host";
+import { isActiveBackend } from "../session/types";
 import {
-  assertCurrentLayout,
   assertDeploySocketPath,
   ensurePrivateDir,
   initializePrivateStorage,
   yaatLayout,
 } from "../storage/layout";
 import { TelemetryStore } from "../storage/telemetry";
-import { recordJourney, recordUsage } from "../usage/ledger";
+import { recordUsage } from "../usage/ledger";
 import { HistoryResidency } from "../workspace/history-residency";
 import { mirrorScheduleRow } from "../workspace/schedule-handoff";
 import { ScheduleStore } from "../workspace/schedule-store";
@@ -31,11 +34,12 @@ import { DeployControl, type DeployTarget } from "./deploy-control";
 import { serviceReport } from "./diagnostics";
 import { HttpHandler } from "./http";
 import { ModelCatalog, type ModelDiscoverySnapshot } from "./model-discovery";
-import { ServerQuotaService, type QuotaReadContext } from "./quota-service";
+import { ServerQuotaService } from "./quota-service";
 import { RateLimitRetryScheduler } from "./retry-scheduler";
 import { SystemMonitor } from "./system";
 import { TranscriptWire } from "./transcript-wire";
 import { WorkspaceHub } from "./workspace-hub";
+import { WorkspaceRegistry } from "./workspace-registry";
 import { WsClientHub } from "./ws-hub";
 import { WsMessageRouter, fetchRemoteImages, type RemoteImage } from "./ws-router";
 
@@ -44,8 +48,7 @@ export class Server {
   // The port it listens on, once it does: the one the system chose for 0.
   readonly listening: Promise<number>;
   private wss: WebSocketServer;
-  private workspaces = new Map<string, Workspace>();
-  private asides = new Map<string, Workspace>();
+  private readonly registry = new WorkspaceRegistry();
   private config: AppConfig;
   private readonly telemetry: TelemetryStore;
   private baseDir: string;
@@ -71,7 +74,8 @@ export class Server {
   private cues: PushCues;
   private readonly wsHub = new WsClientHub();
   private readonly quotaService: ServerQuotaService;
-  private readonly quota: QuotaMonitor<QuotaReadContext>;
+  private readonly quota: QuotaMonitor<OAuthQuotaContext>;
+  private readonly backendLifecycle: BackendLifecycleCoordinator;
   private readonly retries: RateLimitRetryScheduler;
   private readonly workspaceHub: WorkspaceHub;
   private readonly asideHub: AsideHub;
@@ -82,20 +86,19 @@ export class Server {
   private readonly residency: HistoryResidency;
   private readonly transcript: TranscriptWire;
   private readonly schedules: ScheduleStore;
-  private readonly startupPiAcp: NonNullable<AppConfig["pi"]>["acp"];
 
   constructor(port: number, baseDir: string, webDir: string, deployTarget?: DeployTarget) {
     const layout = yaatLayout(baseDir);
-    assertCurrentLayout(baseDir, { installedRepoDir: deployTarget?.installedRepoDir });
     if (deployTarget) assertDeploySocketPath(yaatLayout(deployTarget.baseDir).deploySocketFile);
     this.config = loadConfig(baseDir);
     initializePrivateStorage(layout);
     this.baseDir = baseDir;
     this.uploadsDir = layout.uploadsDir;
     ensurePrivateDir(this.uploadsDir, layout.root);
-    this.startupPiAcp = this.config.pi?.acp ? { ...this.config.pi.acp } : undefined;
     this.telemetry = new TelemetryStore(baseDir, this.config.telemetry);
-    applyRuntimeEnvironment(this.config.server.proxy, this.config.pi?.acp?.binary);
+    applyRuntimeEnvironment(this.config.server.proxy);
+    process.env.YAAT_ACP_PERMISSIONS = this.config.pi.acp?.permissions ?? "yolo";
+    process.env.YAAT_ACP_RUNTIME_UPDATES = this.config.pi.acp?.runtime_updates ?? "manual";
 
     this.push = new PushStore(baseDir);
     this.cues = new PushCues(
@@ -112,7 +115,7 @@ export class Server {
     );
     this.schedules = new ScheduleStore(baseDir, {
       onWake: (id) => {
-        const workspace = this.workspaces.get(id);
+        const workspace = this.registry.root(id);
         if (!workspace || this.closing) return;
         this.wsHub.broadcastUI({
           type: "workspace_updated",
@@ -122,41 +125,51 @@ export class Server {
         if (this.restored) queueMicrotask(() => this.workspaceHub.wakeDueSchedules(workspace));
       },
     });
-    this.residency = new HistoryResidency(
-      baseDir,
-      this.workspaces,
-      (message) => this.wsHub.broadcastError(message),
-      this.asides,
+    this.residency = new HistoryResidency(baseDir, this.registry, (message) =>
+      this.wsHub.broadcastError(message),
     );
-    this.transcript = new TranscriptWire(baseDir, this.workspaces, this.residency, this.asides);
+    this.transcript = new TranscriptWire(this.registry, this.residency);
     this.catalog = new ModelCatalog({
       sessionModels: () =>
-        [...this.workspaces.values()].flatMap((w) =>
-          this.isProjectSealed(w)
-            ? []
-            : [...w.agents.values()].flatMap(({ session }) => session.getAvailableModels?.() ?? []),
-        ),
-      modelsChanged: (previous, current) => this.workspaceHub.modelsChanged(previous, current),
+        this.registry
+          .all()
+          .flatMap((w) =>
+            this.isProjectSealed(w)
+              ? []
+              : [...w.agents.values()].flatMap(
+                  ({ session }) => session.getAvailableModels?.() ?? [],
+                ),
+          ),
+      modelsChanged: (previous, current) => {
+        this.quotaService.onModelsChanged(previous, current);
+        this.workspaceHub.modelsChanged(previous, current);
+      },
       codexQuotaChanged: (wasConfigured, notify) =>
         this.quotaService.onCodexQuotaChanged(wasConfigured, notify),
       authChanged: (codexAuth) => this.wsHub.broadcastUI({ type: "codex_auth_update", codexAuth }),
     });
     this.quotaService = new ServerQuotaService({
+      geminiPriority: () => this.config.pi?.gemini_pool_priority,
       hasCodexQuota: () => this.catalog.hasCodexQuota,
+      hasAcpQuota: () => this.catalog.models.some((m) => m.id.startsWith("antigravity-acp/")),
       dispatchAllowed: () => this.dispatchAllowed,
       isClosing: () => this.closing,
       hasClients: () => this.wsHub.size > 0,
-      hostRegistry: () => this.hostRegistry,
+      piHomeDir: layout.piHomeDir,
       broadcastQuota: (quota) => this.wsHub.broadcastUI({ type: "quota_snapshot", quota }),
     });
     this.quota = this.quotaService.monitor;
+    this.backendLifecycle = new BackendLifecycleCoordinator({
+      idleRetireSeconds: this.config.workspace.idle_retire_seconds,
+      maxLiveBackends: this.config.workspace.max_live_backends,
+    });
     this.hostRegistry = this.initHosts();
     this.auth = new Auth(
       () => this.config.auth,
       () => this.config.user.language,
     );
     this.git = new GitScanner(
-      () => [...this.workspaces.values()].filter((w) => !w.isArchived),
+      () => [...this.registry.roots()].filter((w) => !w.isArchived),
       (w) =>
         this.wsHub.broadcastUI({
           type: "workspace_git_update",
@@ -166,7 +179,7 @@ export class Server {
         }),
     );
     this.retries = new RateLimitRetryScheduler({
-      workspace: (id) => this.workspaces.get(id) ?? this.asides.get(id),
+      workspace: (id) => this.registry.any(id),
       loadWorkspace: (w) => this.residency.load(w),
       schedulePersist: (wsId) => this.residency.schedule(wsId),
       takeStartSlot: (delay) => this.projects.takeStartSlot(delay),
@@ -177,11 +190,9 @@ export class Server {
     this.workspaceHub = new WorkspaceHub({
       baseDir,
       uploadsDir: this.uploadsDir,
-      workspaces: this.workspaces,
-      asides: this.asides,
+      registry: this.registry,
       asideHub: () => this.asideHub,
       config: () => this.config,
-      startupPiAcp: this.startupPiAcp,
       hostRegistry: this.hostRegistry,
       residency: this.residency,
       transcript: this.transcript,
@@ -203,11 +214,10 @@ export class Server {
     this.asideHub = new AsideHub({
       baseDir,
       uploadsDir: this.uploadsDir,
-      workspaces: this.workspaces,
-      asides: this.asides,
+      registry: this.registry,
       config: () => this.config,
       piConfig: () => this.workspaceHub.piConfig(),
-      modelIds: () => this.catalog.models.map((m) => m.id),
+      models: () => this.catalog.models,
       hostRegistry: this.hostRegistry,
       residency: this.residency,
       wsHub: this.wsHub,
@@ -217,11 +227,12 @@ export class Server {
       listInfo: (w) => this.workspaceHub.listInfo(w),
       unarchiveWorkspace: (w) => this.workspaceHub.unarchiveWorkspace(w),
       onPromotedAgentAdded: (parent, agent) => this.workspaceHub.finishAgentAdded(parent, agent),
+      cancelRetries: (w) => this.retries.cancelWorkspace(w),
+      clearRuntimeCaches: (w) => this.workspaceHub.clearRuntimeCaches(w),
     });
     this.wsRouter = new WsMessageRouter({
       uploadsDir: this.uploadsDir,
-      workspaces: this.workspaces,
-      asides: this.asides,
+      registry: this.registry,
       asideHub: this.asideHub,
       wsHub: this.wsHub,
       workspaceHub: this.workspaceHub,
@@ -236,14 +247,13 @@ export class Server {
       fetchRemoteImages: (images) => this.fetchRemoteImages(images),
       restartServer: () => this.restartServer(),
     });
-    const allWorkspaces = () => [...this.workspaces.values(), ...(this.asides?.values() ?? [])];
     if (deployTarget)
       this.deploy = new DeployControl(
         deployTarget,
         () => ({
           ...this.projects.deployBlockers(),
           bootstrap: this.restored ? 0 : 1,
-          workspaces: allWorkspaces().filter((w) => w.deployBusy).length,
+          workspaces: this.registry.all().filter((w) => w.deployBusy).length,
           requests: this.pendingWork + this.wsRouter.pendingSendCount,
           backendCleanup: this.hostRegistry
             .getAll()
@@ -254,7 +264,7 @@ export class Server {
         }),
         async (signal) => {
           const results = await Promise.allSettled(
-            allWorkspaces().map((w) => w.retireIdleProcesses(signal)),
+            this.registry.all().map((w) => w.retireIdleProcesses(signal)),
           );
           if (results.some((result) => result.status === "rejected"))
             throw new Error("Backend retirement failed");
@@ -262,12 +272,13 @@ export class Server {
         () => {
           if (!this.dispatchAllowed) return;
           this.projects.resumeDispatch();
-          for (const w of allWorkspaces())
+          for (const w of this.registry.all())
             if (!w.isArchived) for (const id of w.agents.keys()) w.dequeueNext(id);
         },
         undefined,
         () =>
-          allWorkspaces()
+          this.registry
+            .all()
             .flatMap((w) => {
               const reason = w.deployBusyReason;
               if (!reason) return [];
@@ -286,12 +297,12 @@ export class Server {
       webDir,
       this.uploadsDir,
       baseDir,
-      (id) => this.workspaces.get(id)?.cwd,
-      (id) => this.workspaces.get(id)?.pr?.base,
+      (id) => this.registry.root(id)?.cwd,
+      (id) => this.registry.root(id)?.pr?.base,
       (id) => this.projects.paths(id),
       undefined,
       (id) => {
-        const project = this.workspaces.get(id)?.projectLink?.projectId;
+        const project = this.registry.root(id)?.projectLink?.projectId;
         return project && this.projects.paths(project)?.notesDir;
       },
       () =>
@@ -304,6 +315,17 @@ export class Server {
         ),
       this.telemetry,
       this.push,
+      (id) => {
+        const info = this.registry.root(id)?.getInfo(false);
+        if (!info) return undefined;
+        const windows: Record<string, number> = {};
+        for (const agent of info.agents) {
+          if (agent.context?.window && agent.context.window > 0) {
+            windows[agent.id] = agent.context.window;
+          }
+        }
+        return windows;
+      },
     );
     this.httpServer = http.createServer((req, res) => this.http.handle(req, res));
     this.wss = new WebSocketServer({
@@ -315,21 +337,20 @@ export class Server {
     });
     this.wss.on("connection", (ws) => this.onConnect(ws));
     this.wsHub.startHeartbeat();
-    this.quotaService.checkAcpReadiness();
 
     this.restoring = this.startRuntime().finally(() => {
       this.restored = true;
     });
     void this.restoring.then(
       () => {
-        for (const w of this.workspaces.values()) this.workspaceHub.wakeDueSchedules(w);
+        for (const w of this.registry.roots()) this.workspaceHub.wakeDueSchedules(w);
       },
       () => {},
     );
     // The search index catches up with the history in the background.
     this.residency.searchIndex.changed();
     this.statusTimer = setInterval(() => {
-      this.quotaService.checkAcpReadiness();
+      this.quotaService.geminiPools.expire(Date.now());
       this.broadcastSystemStatus();
     }, 3000);
     this.branchTimer = setInterval(() => {
@@ -356,24 +377,20 @@ export class Server {
   }
 
   private async startRuntime(): Promise<void> {
-    const proxy = this.startupPiAcp?.proxy;
+    const proxy = this.config.pi.acp?.proxy;
     if (proxy?.enabled !== false) {
       this.ccpaProxy = await startCcpaProxy({
         baseDir: this.baseDir,
         upstreamUrl: proxy?.upstream_url,
-        port: proxy?.port,
-        pingIntervalMs: proxy?.ping_interval_ms,
-        pingTimeoutMs: proxy?.ping_timeout_ms,
-        maxRetries: proxy?.max_retries,
-        retryBudgetMs: proxy?.retry_budget_ms,
       });
     }
     if (this.closing) return;
     this.watchConfig();
     const restoring = this.restoreState();
     void this.git.scan();
-    this.sweepArchives();
     await restoring;
+    // Sweep only after restoreState() finishes adoptAll(), archiveShelved(), and recovery.restore().
+    if (!this.closing) this.sweepArchives();
   }
 
   private get dispatchAllowed(): boolean {
@@ -395,9 +412,9 @@ export class Server {
           this.quotaService.hostCallbacks(),
           {
             recordUsage: (observation) => recordUsage(this.baseDir, observation),
-            recordJourney: (event) => recordJourney(this.baseDir, event),
           },
           () => this.ccpaProxy,
+          this.backendLifecycle,
         ),
       );
     }
@@ -410,7 +427,7 @@ export class Server {
     return registry;
   }
 
-  private getSystemStatus(): Record<string, unknown> {
+  private getSystemStatus(): Extract<ServerWsMessage, { type: "system_status" }> {
     return { type: "system_status", ...this.system.snapshot() };
   }
 
@@ -421,6 +438,7 @@ export class Server {
 
   private onConnect(ws: WebSocket): void {
     this.wsHub.attach(ws, (client, msg) => this.wsRouter.handleMessage(client, msg));
+    ws.on("close", () => this.transcript.clearSearch(ws));
     this.projects.showAllAwaiting();
     this.wsHub.sendJson(
       ws,
@@ -450,8 +468,8 @@ export class Server {
     return this.catalog.refreshPi(this.config, this.baseDir, this.hostRegistry.getDefault());
   }
 
-  // Hot-reload user settings (the port and auth cookie secret need a
-  // restart). watchFile (polling) survives atomic rename-writes editors do.
+  // Hot-reload config.toml ([runtime], [server.proxy], [hosts.*], and [pi.acp]
+  // stay pinned to startup). watchFile (polling) survives atomic rename-writes editors do.
   private watchConfig(): void {
     const configPath = yaatLayout(this.baseDir).configFile;
     fs.watchFile(configPath, { interval: 2000 }, () => {
@@ -465,7 +483,7 @@ export class Server {
         const next = loadConfig(this.baseDir);
         // Service-level environment is fixed for the lifetime of this process.
         next.server.proxy = this.config.server.proxy;
-        if (next.pi) next.pi.acp = this.startupPiAcp ? { ...this.startupPiAcp } : undefined;
+        next.pi.acp = this.config.pi.acp;
         this.config = next;
       } catch (error) {
         return this.wsHub.broadcastError(
@@ -489,7 +507,7 @@ export class Server {
       const quotaDetailsChanged =
         this.config.projects.quota_details_in_context !== previousQuotaDetails;
       if (presetsChanged || languageChanged || scheduleAccessChanged || quotaDetailsChanged) {
-        for (const workspace of this.workspaces.values()) {
+        for (const workspace of this.registry.roots()) {
           if (workspace.projectLink?.role === "lead") this.workspaceHub.refreshLeadTools(workspace);
           else if (languageChanged || scheduleAccessChanged)
             this.workspaceHub.applyPanelTools(workspace);
@@ -508,8 +526,12 @@ export class Server {
           telemetryEnabled: this.telemetry.enabled,
         });
       }
+      this.backendLifecycle.configure({
+        idleRetireSeconds: this.config.workspace.idle_retire_seconds,
+        maxLiveBackends: this.config.workspace.max_live_backends,
+      });
       const piConfig = this.workspaceHub.piConfig();
-      for (const workspace of [...this.workspaces.values(), ...(this.asides?.values() ?? [])]) {
+      for (const workspace of this.registry.all()) {
         for (const agent of workspace.agents.values()) agent.session.setPiConfig?.(piConfig);
       }
       if (this.dispatchAllowed) void this.track(this.refreshPiCatalog());
@@ -544,7 +566,35 @@ export class Server {
 
   private async restoreState(): Promise<void> {
     const piConfig = this.workspaceHub.piConfig();
-    for (const wsState of this.residency.readStates()) {
+    const states = this.residency.readStates();
+    const isolatedRoots = new Set<string>();
+    for (const wsState of states) {
+      if (
+        !wsState.aside &&
+        wsState.agents.some((agent) => !isActiveBackend(agent.session.config.backend))
+      ) {
+        isolatedRoots.add(wsState.id);
+      }
+    }
+    for (const wsState of states) {
+      const unsupported = wsState.agents.find(
+        (agent) => !isActiveBackend(agent.session.config.backend),
+      );
+      if (unsupported) {
+        const backend = unsupported.session.config.backend ?? "unknown";
+        this.residency.preserveUnavailable(wsState.id);
+        console.error(
+          `[state] ${wsState.id}: backend "${backend}" is unsupported; workspace not restored`,
+        );
+        continue;
+      }
+      if (wsState.aside && isolatedRoots.has(wsState.aside.parentWorkspaceId)) {
+        this.residency.preserveUnavailable(wsState.id);
+        console.error(
+          `[state] ${wsState.id}: parent workspace "${wsState.aside.parentWorkspaceId}" is unsupported; aside not restored`,
+        );
+        continue;
+      }
       for (const agent of wsState.agents) {
         if (agent.session.config.backend === "pi") Object.assign(agent.session.config, piConfig);
       }
@@ -554,17 +604,26 @@ export class Server {
         this.workspaceHub.makeCallbacks(wsState.id),
         { dataDir: this.baseDir, uploadsDir: this.uploadsDir },
       );
-      if (workspace.aside) {
-        this.asides.set(workspace.id, workspace);
-      } else {
-        this.workspaces.set(workspace.id, workspace);
-      }
+      this.registry.add(workspace);
       // Turns the stop cut short are written (and searchable) right away.
       if (workspace.hasChanges()) this.residency.flush(workspace.id);
       if (!workspace.aside) this.workspaceHub.applyPanelTools(workspace);
     }
+    const orphans = [...this.registry.asides()].filter(
+      (w) => !this.registry.hasRoot(w.aside!.parentWorkspaceId),
+    );
+    for (const orphan of orphans) {
+      this.registry.delete(orphan.id);
+      this.residency.removeState(orphan.id);
+      void orphan.dispose();
+      console.log(
+        `[aside] removed orphan ${orphan.id} (missing parent ${orphan.aside!.parentWorkspaceId})`,
+      );
+    }
+    if (orphans.length) this.residency.saveIndex();
+    for (const aside of this.registry.asides()) this.workspaceHub.applyPanelTools(aside);
     this.workspaceStateLoaded = true;
-    for (const w of this.workspaces.values()) if (w.isArchived) this.schedules.invalidate(w.id);
+    for (const w of this.registry.roots()) if (w.isArchived) this.schedules.invalidate(w.id);
     this.residency.settleOnRestore((workspace) => {
       workspace.settleStartingOnRestore();
       workspace.settlePlainDispatchingOnRestore();
@@ -583,6 +642,7 @@ export class Server {
     } catch (e) {
       console.error("[projects] workspaces from before projects stay on their own", e);
     }
+    for (const aside of this.registry.asides()) this.workspaceHub.applyPanelTools(aside);
     for (const project of this.projects.list()) {
       await this.projects.drainInbox(project.id, false);
       if (project.status === "sealed") {
@@ -594,11 +654,8 @@ export class Server {
     // Messages still queued when the server went down, and retries of turns
     // a rate limit paused; spaced out so a restart does not start many CLI
     // sessions at once.
-    for (const workspace of [...this.workspaces.values(), ...(this.asides?.values() ?? [])]) {
-      const parent = workspace.aside
-        ? this.workspaces.get(workspace.aside.parentWorkspaceId)
-        : workspace;
-      if (workspace.isArchived || (parent && this.isProjectSealed(parent))) continue;
+    for (const workspace of this.registry.all()) {
+      if (workspace.isArchived || this.isProjectSealed(workspace)) continue;
       for (const [agentId] of workspace.agents) {
         if (workspace.isRetryPending(agentId)) {
           this.retries.scheduleRetry(
@@ -615,11 +672,11 @@ export class Server {
     this.projects.archiveShelved();
     this.projects.recheckWorkers();
     this.recoveryReady = true;
-    for (const w of this.workspaces.values()) {
+    for (const w of this.registry.roots()) {
       this.projects.recovery.restore(w);
     }
-    const archived = [...this.workspaces.values()].filter((w) => w.isArchived).length;
-    console.log(`Restored ${this.workspaces.size} workspace(s), ${archived} archived`);
+    const archived = [...this.registry.roots()].filter((w) => w.isArchived).length;
+    console.log(`Restored ${this.registry.rootCount} workspace(s), ${archived} archived`);
   }
 
   close(): Promise<void> {
@@ -628,6 +685,7 @@ export class Server {
 
   private async closeOnce(): Promise<void> {
     this.closing = true;
+    this.backendLifecycle.close();
     this.schedules.close();
     this.catalog.close();
     this.projects.recovery.close();
@@ -644,7 +702,7 @@ export class Server {
     if (this.branchTimer) clearInterval(this.branchTimer);
     await this.git.pending; // git retains its Windows cwd until the scan process exits.
     if (this.archiveTimer) clearInterval(this.archiveTimer);
-    const allWorkspaces = [...this.workspaces.values(), ...(this.asides?.values() ?? [])];
+    const allWorkspaces = this.registry.all();
     for (const ws of allWorkspaces) {
       try {
         ws.abortAll("restart");

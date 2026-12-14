@@ -6,7 +6,8 @@ import * as path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { BlockingWorkspace, DeployTarget } from "../../service/src/server/deploy-control.ts";
 import { ensurePrivateDir, yaatLayout } from "../../service/src/storage/layout.ts";
-import { checkoutLayout, requireMigrated } from "./paths.ts";
+import { dependencyPlan } from "./dependencies.ts";
+import { checkoutLayout } from "./paths.ts";
 import { runtime, type Runtime } from "./runtime.ts";
 import * as svc from "./unit.ts";
 import type { Unit } from "./unit.ts";
@@ -18,6 +19,15 @@ const ARTIFACTS =
   "instance-layout-v1 server.js history-worker.js webview/index.html webview/manifest.webmanifest".split(
     " ",
   );
+const RELEASE_ARTIFACTS = [
+  ...ARTIFACTS,
+  "pi-extension.mjs",
+  "pi-antigravity-acp.mjs",
+  "pi-antigravity-acp-sdk.mjs",
+  "agy-acp-supervisor.mjs",
+  "agy-mcp-stdio.mjs",
+  "agy-hook.mjs",
+];
 
 export type DeployPhase =
   | "queued"
@@ -40,6 +50,10 @@ export interface DeployState {
   blockers?: Record<string, number>;
   blockingWorkspaces?: BlockingWorkspace[];
   error?: string;
+  logFile?: string;
+  errorDetail?: string;
+  unitDrift?: boolean;
+  hint?: string;
   updatedAt: string;
 }
 
@@ -162,7 +176,9 @@ function checkInterrupted(
 }
 
 function assertArtifacts(dir: string, label: string): void {
-  const missing = ARTIFACTS.find((file) => !fs.existsSync(path.join(dir, file)));
+  // Rollback and recovery can select a generation built before the current artifact set.
+  const required = label === "release" ? RELEASE_ARTIFACTS : ARTIFACTS;
+  const missing = required.find((file) => !fs.existsSync(path.join(dir, file)));
   if (missing) throw new Error(`Missing ${label} artifact: ${missing}`);
 }
 
@@ -249,7 +265,7 @@ export async function pruneReleases(
   const removed: string[] = [];
   for (const item of fs.readdirSync(realRoot, { withFileTypes: true })) {
     const full = path.join(realRoot, item.name);
-    if (/^(?:jobs|cancel|pre-layout-|transaction)/.test(item.name)) {
+    if (/^(?:jobs|cancel|transaction)/.test(item.name)) {
       fs.rmSync(full, { recursive: true, force: true });
     } else if (
       item.isDirectory() &&
@@ -395,6 +411,69 @@ async function killProcessGroup(pid: number): Promise<void> {
   await waitDead(2000);
 }
 
+function prepareLog(unit: Unit, id: string, exclusive = true) {
+  const file = path.join(unit.instance.logsDir, "deploy", `${id}.log`);
+  ensurePrivateDir(path.dirname(file), unit.instance.root);
+  svc.ensureLog(file, unit.instance.root, exclusive);
+  return file;
+}
+
+function formatBlockerEntries(blockers: Record<string, number> | undefined): string {
+  return Object.entries(blockers ?? {})
+    .filter(([, n]) => typeof n === "number" && n > 0)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, n]) => `${k}=${String(n)}`)
+    .join(", ");
+}
+
+function formatBlockingWorkspaces(workspaces: BlockingWorkspace[] | undefined): string {
+  return (workspaces ?? [])
+    .map((w) => {
+      const title = w.title ? ` "${w.title.replace(/[\r\n]+/g, " ")}"` : "";
+      const reason = w.reason ? ` (${w.reason})` : "";
+      return `${w.id}${title}${reason}`;
+    })
+    .join("; ");
+}
+
+function formatWaitingSummary(
+  sealed: unknown,
+  blockers: Record<string, number>,
+  blockingWorkspaces: BlockingWorkspace[] | undefined,
+): string | null {
+  const parts: string[] = [];
+  if (sealed) parts.push("sealed=true");
+  const blockerText = formatBlockerEntries(blockers);
+  if (blockerText) parts.push(`blockers=${blockerText}`);
+  const wsText = formatBlockingWorkspaces(blockingWorkspaces);
+  if (wsText) parts.push(`workspaces=[${wsText}]`);
+  return parts.length ? `waiting: ${parts.join(" ")}` : null;
+}
+
+function formatSealRetrySummary(sealed: unknown, deployId: string): string {
+  if (!isRecord(sealed)) return `seal retry: invalid response (${typeof sealed})`;
+  const parts = [
+    `sealed=${String(Boolean(sealed.sealed))}`,
+    `commitReady=${String(Boolean(sealed.commitReady))}`,
+  ];
+  if (typeof sealed.deployId === "string" && sealed.deployId && sealed.deployId !== deployId)
+    parts.push(`deployId=${sealed.deployId}`);
+  const blockerText = isRecord(sealed.blockers)
+    ? formatBlockerEntries(sealed.blockers as Record<string, number>)
+    : "";
+  if (blockerText) parts.push(`blockers=${blockerText}`);
+  const wsText = Array.isArray(sealed.blockingWorkspaces)
+    ? formatBlockingWorkspaces(sealed.blockingWorkspaces as BlockingWorkspace[])
+    : "";
+  if (wsText) parts.push(`workspaces=[${wsText}]`);
+  if (typeof sealed.error === "string" && sealed.error)
+    parts.push(`error=${sealed.error.replace(/[\r\n]+/g, " ")}`);
+  return `seal retry: ${parts.join(" ")}`;
+}
+
+const buildRuntime = (unit: Unit) =>
+  runtime(unit.repo, unit.instance.root, { npm: true, optionalPi: true, repair: true });
+
 export async function runDeploy(
   unit: Unit,
   opts: {
@@ -404,6 +483,7 @@ export async function runDeploy(
     verify?: boolean;
     force?: boolean;
     quiet?: boolean;
+    offline?: boolean;
   },
   deps: RunDeployDeps = {},
 ): Promise<DeployState> {
@@ -411,6 +491,7 @@ export async function runDeploy(
   ensurePrivateDir(root, checkoutRoot);
   const { pause = sleep, now = Date.now, request = controlRequest } = deps;
   const id = opts.id || randomUUID().slice(0, 8);
+  if (!/^[a-zA-Z0-9-]{1,80}$/.test(id)) throw new Error("Invalid deploy ID");
   const force = opts.force ?? opts.mode === "force";
   // Defer npm resolution until after rescue so missing npm never blocks recovering a known-good release.
   const baseRuntime = deps.restart
@@ -435,7 +516,13 @@ export async function runDeploy(
     const prevState = readState(root, true);
     if (opts.mode === "deferred") {
       if (prevState && (prevState.id !== id || prevState.phase !== "queued")) return prevState;
-      if (stopReason()) return writeState(root, { id, phase: stopReason()!, mode: opts.mode });
+      if (stopReason())
+        return writeState(root, {
+          id,
+          phase: stopReason()!,
+          mode: opts.mode,
+          logFile: prevState?.logFile,
+        });
     }
 
     const legacyTx = readLegacyTransaction(root);
@@ -461,8 +548,24 @@ export async function runDeploy(
     let committed = false;
     let canPrune = false;
 
+    const logFile =
+      opts.mode === "rollback" ? undefined : prepareLog(unit, id, opts.mode !== "deferred");
+    let tail = "";
+    let registration: Unit | undefined;
     const setPhase = (phase: DeployPhase, extra: Partial<DeployState> = {}) =>
-      writeState(root, { id, mode: opts.mode, candidate, prior, phase, ...extra });
+      writeState(root, {
+        id,
+        mode: opts.mode,
+        candidate,
+        prior,
+        phase,
+        logFile,
+        unitDrift: registration && true,
+        hint:
+          registration &&
+          "Run ./scripts/yaat-service.sh install --no-build from an external shell to update service registration",
+        ...extra,
+      });
     const clearLegacyTx = () => {
       if (legacyTx) fs.rmSync(path.join(root, "transaction.json"), { force: true });
     };
@@ -478,10 +581,87 @@ export async function runDeploy(
     };
     const boot = async (release: string): Promise<ServerIdentity | undefined> => {
       setPointer(root, "current", release);
-      await doRestart();
+      if (registration && release === candidate && force) {
+        await svc.register(registration, false, opts.quiet);
+        registration = undefined;
+      } else await doRestart();
       return (await verify(release, priorBoot)) ?? undefined;
     };
 
+    const appendLog = (line: string) => {
+      if (!logFile) return;
+      try {
+        fs.appendFileSync(logFile, `[${new Date(now()).toISOString()}] ${line}\n`);
+      } catch {}
+    };
+
+    const seal = async () => {
+      let lastWaiting = "";
+      let lastSealRetry = "";
+      while (!stopReason()) {
+        const raw = await rpc({ cmd: "status" }, 1500);
+        if (!isRecord(raw) || !matchIdentity(raw, priorBoot!) || !isRecord(raw.blockers))
+          throw new Error("Running server identity changed while waiting");
+        const blockers = raw.blockers as Record<string, number>;
+        const blockingWorkspaces = Array.isArray(raw.blockingWorkspaces)
+          ? (raw.blockingWorkspaces as BlockingWorkspace[])
+          : undefined;
+        setPhase("waiting", { blockers, blockingWorkspaces });
+        const waitingLine = formatWaitingSummary(raw.sealed, blockers, blockingWorkspaces);
+        if (waitingLine) {
+          if (waitingLine !== lastWaiting) {
+            appendLog(waitingLine);
+            lastWaiting = waitingLine;
+            lastSealRetry = "";
+          }
+        } else if (lastWaiting) {
+          appendLog("waiting: cleared");
+          lastWaiting = "";
+          lastSealRetry = "";
+        }
+        if (!raw.sealed && !Object.values(blockers).some(Boolean)) {
+          let sealed: unknown;
+          try {
+            sealed = await rpc(
+              { cmd: "seal", ...priorBoot, deployId: id },
+              Math.max(1000, Math.min(10_000, deadline - now())),
+            );
+          } catch (err) {
+            appendLog(`seal error: ${errorMessage(err).replace(/[\r\n]+/g, " ")}`);
+            throw err;
+          }
+          if (isRecord(sealed) && sealed.deployId === id && sealed.commitReady && !stopReason()) {
+            sealedByUs = true;
+            appendLog("seal: sealed");
+            break;
+          }
+          if (!stopReason()) {
+            const retryLine = formatSealRetrySummary(sealed, id);
+            if (retryLine !== lastSealRetry) {
+              appendLog(retryLine);
+              lastSealRetry = retryLine;
+              lastWaiting = "";
+            }
+          }
+          await rpc({ cmd: "unseal", ...priorBoot, deployId: id }).catch(() => {});
+        }
+        if (!stopReason()) await pause(Math.min(500, Math.max(1, deadline - now())));
+      }
+    };
+
+    const renew = async () => {
+      const status = await rpc({ cmd: "status", renew: id, bootId: priorBoot!.bootId });
+      if (
+        !isRecord(status) ||
+        !matchIdentity(status, priorBoot!) ||
+        status.deployId !== id ||
+        !status.commitReady ||
+        (typeof status.leaseRemainingMs === "number" && status.leaseRemainingMs < 6000)
+      )
+        throw new Error(
+          "Deployment seal lost or expiring. Retry from an external shell with deploy --force.",
+        );
+    };
     try {
       const probe = await rpc({ cmd: "status" }, 1500).catch((err: unknown) => {
         if (err instanceof CliError) throw err;
@@ -535,29 +715,54 @@ export async function runDeploy(
 
         candidate = `gen-${id}`;
         prior = knownGood ?? `gen-${id}-prior`;
+        const plan = dependencyPlan(unit.repo, opts.offline);
+        if (opts.mode === "deferred" && plan.sync) await seal();
+        const reason = stopReason();
+        if (reason) return finishAborted(reason);
         if (!interrupted) setPhase("building", { recoveryRequired: false });
         const buildTools =
-          !deps.stage || opts.verify
-            ? (
-                deps.resolveBuildRuntime ??
-                (() => runtime(unit.repo, unit.instance.root, { npm: true, optionalPi: true }))
-              )()
-            : undefined;
+          deps.stage && !opts.verify && !plan.sync
+            ? undefined
+            : (deps.resolveBuildRuntime?.() ?? buildRuntime(unit));
         const buildDeadline =
           now() + (Number(process.env.YAAT_DEPLOY_BUILD_TIMEOUT_MS) || 15 * 60_000);
         const npm = async (args: string[], extraEnv?: NodeJS.ProcessEnv) => {
+          if (sealedByUs) await renew();
           const initial = stopReason();
           if (initial) throw new Error(`npm ${args.join(" ")} aborted (${initial})`);
+          tail = "";
+          let failure: Error | undefined;
           const child = spawn(buildTools!.npm, args, {
             cwd: unit.repo,
             env: { ...buildTools!.env, ...extraEnv },
             detached: process.platform !== "win32",
-            stdio: opts.quiet ? ["ignore", process.stderr, process.stderr] : "inherit",
+            stdio: ["ignore", "pipe", "pipe"],
           });
+          const capture = (stream: NodeJS.WriteStream) => (chunk: Buffer) => {
+            tail = (tail + chunk.toString()).slice(-2048);
+            try {
+              fs.appendFileSync(logFile!, chunk);
+              if (!opts.quiet && opts.mode !== "deferred") stream.write(chunk);
+            } catch (err) {
+              failure = new Error(errorMessage(err));
+            }
+          };
+          child.stdout.on("data", capture(process.stdout));
+          child.stderr.on("data", capture(process.stderr));
+          let nextRenewal = now() + 2000;
+          let renewing: Promise<void> | undefined;
           let aborted = "";
           let killDone: Promise<void> | undefined;
           const poll = setInterval(() => {
-            const reason = stopReason() ?? (now() >= buildDeadline ? "build_timed_out" : null);
+            if (sealedByUs && now() >= nextRenewal && !aborted) {
+              nextRenewal = now() + 2000;
+              renewing = renew().catch((err: unknown) => {
+                failure = new Error(errorMessage(err));
+              });
+            }
+            const reason = failure
+              ? "failed"
+              : (stopReason() ?? (now() >= buildDeadline ? "build_timed_out" : null));
             if (reason && !aborted) {
               aborted = reason;
               if (child.pid) killDone = killProcessGroup(child.pid);
@@ -568,14 +773,22 @@ export async function runDeploy(
               child.once("error", reject);
               child.once("close", (c, s) => resolve(s ?? c));
             });
+            clearInterval(poll);
+            await renewing;
+            if (failure) throw failure;
             if (aborted === "build_timed_out") throw new Error(`npm ${args.join(" ")} timed out`);
             if (aborted) throw new Error(`npm ${args.join(" ")} aborted (${aborted})`);
             if (code !== 0) throw new Error(`npm ${args.join(" ")} failed (${String(code)})`);
+            tail = "";
           } finally {
             clearInterval(poll);
             if (killDone) await killDone;
           }
         };
+        if (plan.sync) {
+          await npm(plan.args);
+          plan.record();
+        }
         if (opts.verify && buildTools) {
           await npm(["run", "check"]);
           await npm(["test"]);
@@ -600,33 +813,18 @@ export async function runDeploy(
         }
       }
 
-      if (opts.mode === "deferred") {
-        while (!stopReason()) {
-          const raw = await rpc({ cmd: "status" }, 1500);
-          if (!isRecord(raw) || !matchIdentity(raw, priorBoot!) || !isRecord(raw.blockers))
-            throw new Error("Running server identity changed while waiting");
-          const blockers = raw.blockers as Record<string, number>;
-          setPhase("waiting", {
-            blockers,
-            blockingWorkspaces: Array.isArray(raw.blockingWorkspaces)
-              ? (raw.blockingWorkspaces as BlockingWorkspace[])
-              : undefined,
-          });
-          if (!raw.sealed && !Object.values(blockers).some(Boolean)) {
-            const sealed = await rpc(
-              { cmd: "seal", ...priorBoot, deployId: id },
-              Math.max(1000, Math.min(10_000, deadline - now())),
-            );
-            if (isRecord(sealed) && sealed.deployId === id && sealed.commitReady && !stopReason()) {
-              sealedByUs = true;
-              break;
-            }
-            await rpc({ cmd: "unseal", ...priorBoot, deployId: id }).catch(() => {});
-          }
-          if (!stopReason()) await pause(Math.min(500, Math.max(1, deadline - now())));
-        }
+      const builtUnderSeal = sealedByUs;
+      if (opts.mode === "deferred" && !sealedByUs) await seal();
+      if (opts.mode !== "rollback" && (force || opts.mode === "deferred"))
+        registration = svc.driftedRegistration(unit);
+      // daemon-reload does not restart the service. Check ownership again after
+      // this potentially slow manager call, before committing the pointer swap.
+      const reloadLinux = registration?.os === "Linux";
+      if (registration && reloadLinux && !stopReason()) {
+        await svc.register(registration, "reload", opts.quiet);
+        registration = undefined;
       }
-
+      if (sealedByUs && (builtUnderSeal || reloadLinux) && !stopReason()) await renew();
       const abortReason = stopReason();
       if (abortReason) return finishAborted(abortReason);
 
@@ -663,7 +861,12 @@ export async function runDeploy(
         (!interrupted || committed) &&
         (candidate || (opts.mode === "deferred" && readState(root)?.id === id))
       ) {
-        setPhase("failed", { recoveryRequired: committed, error: errorMessage(error) });
+        const errorDetail = tail.trim().split(/\r?\n/).slice(-5).join(" ").slice(-600) || undefined;
+        setPhase("failed", {
+          recoveryRequired: committed,
+          error: errorMessage(error),
+          errorDetail,
+        });
       }
       throw error;
     } finally {
@@ -690,6 +893,9 @@ function formatState(state: DeployState | null, root: string): Array<string | fa
       ),
     ws.length > 5 && `    ... +${ws.length - 5} more workspaces`,
     Boolean(state.recoveryRequired) && "  Recovery: ./scripts/yaat-service.sh deploy --force",
+    Boolean(state.logFile) && `  Log: ${state.logFile}`,
+    Boolean(state.hint) && `  ${state.hint}`,
+    Boolean(state.errorDetail) && `  Detail: ${state.errorDetail}`,
     Boolean(state.error) && `  Error: ${state.error!.split("\n")[0]}`,
   ];
 }
@@ -733,20 +939,24 @@ export async function deployCommand(
       "Use deploy-deferred --when-idle --timeout <seconds> (panel safe default) or deploy --force (external shell)",
     );
   if (unit.dryRun) {
+    const plan = isRollback ? undefined : dependencyPlan(unit.repo, opts.offline);
+    const dependencySync = plan?.sync ?? false;
     return emit(
       opts.json,
-      { ok: true, command: action, mode, force: opts.force, dryRun: true },
+      { ok: true, command: action, mode, force: opts.force, dryRun: true, dependencySync },
       isRollback
         ? "[dry-run] swap current <-> previous, restart service, verify health, auto-prune"
-        : `${opts.verify ? "[dry-run] npm run check && npm test\n" : ""}[dry-run] build release, swap current/previous, restart, verify or roll back, auto-prune`,
+        : `${plan?.preview}\n${opts.verify ? "[dry-run] npm run check && npm test\n" : ""}[dry-run] build release, swap current/previous, restart, verify or roll back, auto-prune`,
     );
   }
-  const state = await runDeploy(unit, {
-    mode,
-    verify: opts.verify,
-    force: opts.force,
-    quiet: opts.json,
-  });
+  const id = randomUUID().slice(0, 8);
+  const state = await runDeploy(unit, { id, mode, ...opts, quiet: opts.json }).catch(
+    (err: unknown) => {
+      const failed = readState(checkoutLayout(unit.repo).releasesDir);
+      if (failed?.id === id && failed.phase === "failed") return failed;
+      throw err;
+    },
+  );
   emit(
     opts.json,
     { ok: state.phase === "succeeded", ...state },
@@ -758,10 +968,17 @@ export async function deployCommand(
 function markQueuedFailed(root: string, id: string, error: string): void {
   const state = readState(root);
   if (state?.id === id && state.phase === "queued")
-    writeState(root, { id, mode: "deferred", phase: "failed", error });
+    writeState(root, { ...state, phase: "failed", error });
 }
 
-function enqueueWorker(unit: Unit, selected: Runtime, id: string, timeout: string, quiet: boolean) {
+function enqueueWorker(
+  unit: Unit,
+  { tools: selected, logFile }: { tools: Runtime; logFile: string },
+  id: string,
+  timeout: string,
+  quiet: boolean,
+  offline = false,
+) {
   const extraEnv: Record<string, string> = {
     ...svc.serviceEnv(unit),
     YAAT_SYSTEMCTL_BIN: unit.systemctl,
@@ -778,6 +995,7 @@ function enqueueWorker(unit: Unit, selected: Runtime, id: string, timeout: strin
     "__worker",
     id,
     timeout,
+    ...(offline ? ["--offline"] : []),
   ];
   if (unit.os === "Linux") {
     const setenv = keys.filter((k) => env[k] !== undefined).map((k) => `--setenv=${k}`);
@@ -794,9 +1012,6 @@ function enqueueWorker(unit: Unit, selected: Runtime, id: string, timeout: strin
       svc.succeeds(unit.systemdRun, runArgs, { env })
     );
   }
-  const logFile = path.join(unit.instance.logsDir, "deploy", `${id}.log`);
-  ensurePrivateDir(path.dirname(logFile), unit.instance.root);
-  svc.ensureLog(logFile, unit.instance.root, true);
   const plist = path.join(checkoutLayout(unit.repo).releasesDir, "worker.plist");
   const label = `com.yaat.deploy.${id}`;
   const plistEnv = {
@@ -817,17 +1032,24 @@ function enqueueWorker(unit: Unit, selected: Runtime, id: string, timeout: strin
 export async function scheduleDeferred(
   unit: Unit,
   timeout: string,
-  opts: { whenIdle: boolean; invalidExtra?: boolean; json?: boolean },
+  opts: { offline?: boolean; whenIdle: boolean; invalidExtra?: boolean; json?: boolean },
 ): Promise<void> {
   const json = Boolean(opts.json);
   if (!opts.whenIdle || !/^[1-9][0-9]{0,4}$/.test(timeout) || Number(timeout) > 86400)
     throw new Error("Use deploy-deferred --when-idle --timeout <1-86400>");
   if (opts.invalidExtra) throw new Error("Safe deployment takes no delay, --verify, or --no-build");
   if (unit.dryRun) {
+    const plan = dependencyPlan(unit.repo, opts.offline);
     return emit(
       json,
-      { ok: true, command: "deploy-deferred", dryRun: true, timeoutSeconds: Number(timeout) },
-      `[dry-run] schedule safe deploy (${timeout}s timeout)`,
+      {
+        ok: true,
+        command: "deploy-deferred",
+        dryRun: true,
+        dependencySync: plan.sync,
+        timeoutSeconds: Number(timeout),
+      },
+      `[dry-run] schedule safe deploy (${timeout}s timeout)\n${plan.preview}${plan.sync ? " after seal" : ""}`,
     );
   }
 
@@ -841,12 +1063,13 @@ export async function scheduleDeferred(
     checkInterrupted(root, false, prev);
     if (prev?.phase === "queued" && readCancelId(root) !== prev.id)
       throw lockBusy(layout.deployLockFile, `job ${prev.id} (${prev.phase})`);
-    const tools = runtime(unit.repo, unit.instance.root, { npm: true, optionalPi: true });
-    writeState(root, { id, phase: "queued", mode: "deferred" });
-    return tools;
+    const tools = buildRuntime(unit);
+    const logFile = prepareLog(unit, id);
+    writeState(root, { id, phase: "queued", mode: "deferred", logFile });
+    return { tools, logFile };
   });
 
-  if (!enqueueWorker(unit, selected, id, timeout, json)) {
+  if (!enqueueWorker(unit, selected, id, timeout, json, opts.offline)) {
     markQueuedFailed(root, id, "Could not enqueue detached deploy worker");
     throw new Error(
       `Could not schedule safe deploy ${id} via ${unit.os === "Linux" ? "systemd-run" : "launchd"}`,
@@ -864,8 +1087,12 @@ export async function deployWorker(unit: Unit, args: string[]): Promise<void> {
   if (!id || !/^[1-9][0-9]*$/.test(timeout ?? ""))
     throw new Error("Invalid deploy worker arguments");
   try {
-    requireMigrated(unit.instance.root, unit.repo);
-    await runDeploy(unit, { id, mode: "deferred", timeoutSec: Number(timeout) });
+    await runDeploy(unit, {
+      id,
+      mode: "deferred",
+      offline: args.includes("--offline"),
+      timeoutSec: Number(timeout),
+    });
   } catch (error) {
     markQueuedFailed(checkoutLayout(unit.repo).releasesDir, id, errorMessage(error));
     throw error;

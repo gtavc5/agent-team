@@ -1,6 +1,10 @@
+import type { InitFrame, ServerWsMessage, WorkspaceMessagesFrame } from "../../shared/ws-protocol";
 import type { Message, Workspace } from "../src/domain/client";
 
-export const initFrame = (workspaces: Workspace[], fields: Record<string, unknown> = {}) => ({
+export const initFrame = (
+  workspaces: Workspace[],
+  fields: Partial<Omit<InitFrame, "type" | "workspaces">> = {},
+): InitFrame => ({
   type: "init",
   workspaces,
   config: { presets: [], models: [], commands: [], hosts: {} },
@@ -12,13 +16,13 @@ export const messagePage = (
   workspaceId: string,
   messages: Message[],
   paging: { before?: number | null; hasMore?: boolean } = {},
-) => ({ type: "workspace_messages", workspaceId, messages, ...paging });
+): WorkspaceMessagesFrame => ({ type: "workspace_messages", workspaceId, messages, ...paging });
 
 export const searchReply = (
   query: string,
   workspace: Pick<Workspace, "id" | "name">,
   ...messages: Pick<Message, "id" | "timestamp" | "content">[]
-) => ({
+): Extract<ServerWsMessage, { type: "search_results" }> => ({
   type: "search_results",
   query,
   hits: messages.map(({ id, timestamp, content }) => ({

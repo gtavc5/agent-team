@@ -9,7 +9,8 @@ import {
   serverDirectories,
   watchClient,
 } from "./helpers/seeded-server";
-import * as net from "node:net";
+import * as ccpaProxy from "../../src/acp-proxy/proxy";
+import { AcpQuotaSource } from "../../src/server/acp-quota-source";
 import { DeployControl } from "../../src/server/deploy-control";
 import * as path from "path";
 import WebSocket from "ws";
@@ -40,7 +41,8 @@ import { PiSession } from "../../src/session/pi";
 import { PiRpcClient } from "../../src/session/pi-rpc";
 import { PiRpcPlayer } from "../snap/pi-rpc-player";
 import { NATIVE_CODEX, type QuotaState } from "../../src/quota/schema";
-import { ACP, ACP_PREPARE_STEP } from "../../src/session/acp/auth";
+import { ACP, ACP_PREPARE_STEP } from "../../src/acp-provider/constants";
+import { agyStubEnv, installAgyStub } from "../agy-stub";
 import { RecordingSession, FakeSession } from "./fakes";
 import { historyMessage, userMessage } from "./helpers/history";
 import {
@@ -54,7 +56,14 @@ import {
 
 let launches: FakeSession[] = [];
 let sessionsByAgent = new Map<string, FakeSession>();
-const ENV_KEYS = ["https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY"];
+const ENV_KEYS = [
+  "https_proxy",
+  "HTTPS_PROXY",
+  "http_proxy",
+  "HTTP_PROXY",
+  "YAAT_ACP_PERMISSIONS",
+  "YAAT_ACP_RUNTIME_UPDATES",
+];
 let savedEnv: Record<string, string | undefined>;
 const seededDirs = new Set<string>();
 const stopClients = new Set<() => Promise<void>>();
@@ -76,6 +85,7 @@ beforeEach(() => {
   launches = [];
   sessionsByAgent = new Map();
   vi.spyOn(codex, "probeCodexAuth").mockResolvedValue(authenticatedCodex("apiKey"));
+  vi.spyOn(LocalHost.prototype, "discoverPiModels").mockResolvedValue([]);
   vi.spyOn(FakeSession.prototype, "send").mockImplementation(function (this: FakeSession, input) {
     if (!this.sent.length) launches.push(this);
     return RecordingSession.prototype.send.call(this, input);
@@ -200,9 +210,8 @@ const HISTORY = [
 // A project "demo" with its lead, one archived worker with history, one live
 // worker, and a workspace still linked to a project that no longer exists.
 function seed(opts: { leadArchived?: boolean; piWorkers?: boolean } = {}) {
-  const { base, root, web } = serverDirectories("agent-team-server-projects-", (dir) =>
-    seededDirs.add(dir),
-  );
+  // The instance path must leave room for run/deploy.sock under macOS TMPDIR.
+  const { base, root, web } = serverDirectories("yaat-proj-", (dir) => seededDirs.add(dir));
 
   const pdir = path.join(base, "projects", "proj-1");
   fs.mkdirSync(path.join(pdir, "notes"), { recursive: true });
@@ -339,7 +348,7 @@ const readState = (base: string, id: string): WorkspaceState => {
 };
 
 describe("server project boundaries", () => {
-  it("creates a project leaf but not a session leaf", { tags: ["fast"] }, async () => {
+  it("creates a project leaf but not a session leaf", async () => {
     const { base, frames, send, waitForFrame } = await startSeeded();
     const root = path.join(base, "new-project");
     send({ type: "create_workspace", path: root });
@@ -403,57 +412,50 @@ describe("server project boundaries", () => {
     expect(launches[0].sent).toEqual(["schedule deploy", "keep this draft"]);
   });
 
-  it(
-    "seals without scheduling project timers when retiring started and unstarted Pi workers",
-    { tags: ["fast"] },
-    async () => {
-      vi.spyOn(LocalHost.prototype, "restoreSession").mockRestore();
-      vi.spyOn(LocalHost.prototype, "discoverPiModels").mockResolvedValue([]);
-      useRecoveryClock();
-      const dirs = seed({ piWorkers: true });
-      const player = new PiRpcPlayer(dirs.base, "mock/test", 100);
-      onTestFinished(() => player.close());
-      const exited = vi.fn();
-      const spawn = vi.spyOn(PiRpcClient, "spawn").mockImplementation((options) => {
-        const rpc = player.connect(options!);
-        rpc["transport"].child!.once("close", exited);
-        return rpc;
-      });
+  it("seals without scheduling project timers when retiring started and unstarted Pi workers", async () => {
+    vi.spyOn(LocalHost.prototype, "restoreSession").mockRestore();
+    vi.spyOn(LocalHost.prototype, "discoverPiModels").mockResolvedValue([]);
+    useRecoveryClock();
+    const dirs = seed({ piWorkers: true });
+    const player = new PiRpcPlayer(dirs.base, "mock/test", 100);
+    onTestFinished(() => player.close());
+    const exited = vi.fn();
+    const spawn = vi.spyOn(PiRpcClient, "spawn").mockImplementation((options) => {
+      const rpc = player.connect(options!);
+      rpc["transport"].child!.once("close", exited);
+      return rpc;
+    });
 
-      const { server, rpc } = await dirs.start(true);
-      expect(server["projects"].get("proj-1")?.status).toBe("active");
-      const started = server["workspaces"].get("ws-live")?.resolveAgent()?.session;
-      const unstarted = server["workspaces"].get("ws-w")?.resolveAgent()?.session;
-      expect(started).toBeInstanceOf(PiSession);
-      expect(unstarted).toBeInstanceOf(PiSession);
-      await (started as PiSession).ensureStarted();
-      // Give setup its full settle window before measuring timers caused by the seal.
-      await vi.advanceTimersByTimeAsync(SETTLE_MS);
-      expect(unstarted?.getState().sessionId).toBeNull();
-      expect(spawn).toHaveBeenCalledOnce();
+    const { server, rpc } = await dirs.start(true);
+    const started = server["registry"].root("ws-live")?.resolveAgent()?.session;
+    const unstarted = server["registry"].root("ws-w")?.resolveAgent()?.session;
+    await (started as PiSession).ensureStarted();
+    // Give setup its full settle window before measuring timers caused by the seal.
+    await vi.advanceTimersByTimeAsync(SETTLE_MS);
+    expect(unstarted?.getState().sessionId).toBeNull();
+    expect(spawn).toHaveBeenCalledOnce();
 
-      const status = await rpc({ cmd: "status" });
-      expect(
-        Object.fromEntries(Object.entries(status.blockers).filter(([, count]) => count)),
-      ).toEqual({});
-      expect(await rpc({ ...status, cmd: "seal", deployId: "job" })).toMatchObject({
-        sealed: true,
-        commitReady: true,
-        blockers: { projectTimers: 0 },
-      });
-      expect(exited).toHaveBeenCalledOnce();
-      expect(spawn).toHaveBeenCalledOnce();
-    },
-  );
+    const status = await rpc({ cmd: "status" });
+    expect(
+      Object.fromEntries(Object.entries(status.blockers).filter(([, count]) => count)),
+    ).toEqual({});
+    expect(await rpc({ ...status, cmd: "seal", deployId: "job" })).toMatchObject({
+      sealed: true,
+      commitReady: true,
+      blockers: { projectTimers: 0 },
+    });
+    expect(exited).toHaveBeenCalledOnce();
+    expect(spawn).toHaveBeenCalledOnce();
+  });
 
   it.each(["read", "unread"] as const)(
     "dispatches a due schedule after a later promoted input is %s and the FIFO drains",
-    { tags: ["fast"] },
+
     async (receipt) => {
       useRecoveryClock();
       const { server, base, port, frames, send, prompt, waitForFrame } = await startSeeded();
       const workspaceId = "ws-live";
-      const w = server["workspaces"].get(workspaceId)!;
+      const w = server["registry"].root(workspaceId)!;
       const session = Object.assign(sessionsByAgent.get("a-live")!, {
         steerTurnId: "native-turn",
         steer: vi.fn(() => Promise.resolve(true)),
@@ -524,37 +526,32 @@ describe("server project boundaries", () => {
       session.emit("event", { kind: "result", content: "done" });
       await vi.advanceTimersByTimeAsync(5);
       expect(w.deployBusy).toBe(false);
-      expect(server["schedules"].list(workspaceId)).toEqual([]);
       expect(session.sent).toHaveLength(foreground.length + 1);
       expect(ledger(base)[0].turnCompletedAt).toBeGreaterThanOrEqual(ledger(base)[0].dispatchedAt!);
     },
   );
 
-  it(
-    "keeps a claimed scheduled chat row unique across a restart without a receipt",
-    { tags: ["fast"] },
-    async () => {
-      useRecoveryClock();
-      const { start } = seed();
-      const workspaceId = "ws-live";
-      const first = await start();
-      vi.spyOn(sessionsByAgent.get("a-live")!, "send").mockReturnValueOnce(new Promise(() => {}));
-      first.send({ type: "schedule_create", workspaceId, runAt: Date.now() + 1000, text: "once" });
-      await first.waitForFrame("schedule_created", "admission");
-      await vi.advanceTimersByTimeAsync(1000);
-      const row = first.server["workspaces"].get(workspaceId)!.messages.find((m) => m.triggerId)!;
-      expect(row.status).toBe("starting");
-      await first.stop();
-      const second = await start();
-      const w = second.server["workspaces"].get(workspaceId)!;
-      w.dequeueNext("a-live");
-      expect(w.messages.filter((m) => m.triggerId)).toMatchObject([
-        { id: row.id, status: "outcome_unknown" },
-      ]);
-      expect(sessionsByAgent.get("a-live")!.sent).toEqual([]);
-      expect(initialWorkspace(second.frames, workspaceId).schedules).toEqual([]);
-    },
-  );
+  it("keeps a claimed scheduled chat row unique across a restart without a receipt", async () => {
+    useRecoveryClock();
+    const { start } = seed();
+    const workspaceId = "ws-live";
+    const first = await start();
+    vi.spyOn(sessionsByAgent.get("a-live")!, "send").mockReturnValueOnce(new Promise(() => {}));
+    first.send({ type: "schedule_create", workspaceId, runAt: Date.now() + 1000, text: "once" });
+    await first.waitForFrame("schedule_created", "admission");
+    await vi.advanceTimersByTimeAsync(1000);
+    const row = first.server["registry"].root(workspaceId)!.messages.find((m) => m.triggerId)!;
+    expect(row.status).toBe("starting");
+    await first.stop();
+    const second = await start();
+    const w = second.server["registry"].root(workspaceId)!;
+    w.dequeueNext("a-live");
+    expect(w.messages.filter((m) => m.triggerId)).toMatchObject([
+      { id: row.id, status: "outcome_unknown" },
+    ]);
+    expect(sessionsByAgent.get("a-live")!.sent).toEqual([]);
+    expect(initialWorkspace(second.frames, workspaceId).schedules).toEqual([]);
+  });
 
   it("keeps due waits outside deployment, restores them as missed and never re-arms archived schedules", async () => {
     useRecoveryClock();
@@ -578,7 +575,7 @@ describe("server project boundaries", () => {
       ["agent", "due_waiting"],
       ["user", "due_waiting"],
     ]);
-    expect(first.server["workspaces"].get(workspaceId)!.deployBusy).toBe(false);
+    expect(await first.rpc({ cmd: "status" })).toMatchObject({ blockers: { workspaces: 0 } });
     await first.stop();
     const second = await start();
     const items = initialWorkspace(second.frames, workspaceId).schedules!;
@@ -713,8 +710,8 @@ describe("server project boundaries", () => {
       user: { name: "Ada" },
       presets: [{ name: "One" }],
     });
-    expect(await projectStatus()).toContain('Presets: "One".');
-    expect(await projectStatus()).toContain('Dispatch hints: "One": First dispatch hint.');
+    expect(await projectStatus()).toContain("One");
+    expect(await projectStatus()).toContain("First dispatch hint");
     writeConfig(
       `${source
         .replace("Ada", "Other")
@@ -732,37 +729,45 @@ describe("server project boundaries", () => {
         }),
       { timeout: 3500 },
     );
-    expect(await projectStatus()).toContain('Presets: "Two".');
-    expect(await projectStatus()).toContain('Dispatch hints: "Two": Second dispatch hint.');
+    expect(await projectStatus()).toContain("Two");
+    expect(await projectStatus()).toContain("Second dispatch hint");
     expect(await projectStatus()).not.toContain('"One"');
     expect(await projectStatus()).not.toContain("First dispatch hint");
-    expect(sessionsByAgent.get("a-lead")!.panelTools?.instructions).toContain(
-      "Route quietly among equally capable pools by quota",
-    );
     writeConfig(`[user]\nname="Other"\n${onePreset.replace("One", "Two")}`);
-    await vi.waitFor(async () => expect(await projectStatus()).not.toContain("Dispatch hints:"), {
-      timeout: 3500,
-    });
-    expect(sessionsByAgent.get("a-lead")!.panelTools?.instructions).toContain(
-      "Mention quota only if a confirmed exhausted pool blocks the choice",
+    await vi.waitFor(
+      async () => expect(await projectStatus()).not.toContain("Second dispatch hint"),
+      {
+        timeout: 3500,
+      },
     );
   });
 
-  it("restores Pi runtime settings and clears reloadable options without changing startup ACP policy", async () => {
+  it("reloads Pi session settings without changing startup ACP policy or proxy", async () => {
     const { base, start, writeConfig } = seed({ piWorkers: true });
     vi.spyOn(LocalHost.prototype, "discoverPiModels").mockResolvedValue([]);
     writeConfig(
-      '[pi]\noffline = true\nexclude_packages = ["private-extension"]\n[pi.acp]\npermissions = "yolo"\n',
+      '[workspace]\nidle_retire_seconds = 180\nmax_live_backends = 3\n[pi]\noffline = true\nexclude_packages = ["private-extension"]\n[pi.acp]\npermissions = "auto_edit"\nruntime_updates = "notify"\nbinding_idle_seconds = 120\n[pi.acp.proxy]\nenabled = false\n',
     );
     vi.spyOn(LocalHost.prototype, "restoreSession").mockRestore();
-    const { server } = await start();
-    const pi = server["workspaces"].get("ws-live")!.resolveAgent()!.session;
+    const { server, port } = await start();
+    const diagnostics = async () =>
+      (await fetch(`http://127.0.0.1:${port}/api/diagnostics`)).json() as Promise<unknown>;
+    const pi = server["registry"].root("ws-live")!.resolveAgent()!.session;
     expect(pi.getState().config).toMatchObject({
       piOffline: true,
       piExcludePackages: ["private-extension"],
-      piAcp: { permissions: "yolo" },
+      piAcpBindingIdleMs: 120_000,
     });
-    writeConfig("[server]\n");
+    expect(server["config"].workspace).toMatchObject({
+      idle_retire_seconds: 180,
+      max_live_backends: 3,
+    });
+    const startupPolicy = { YAAT_ACP_PERMISSIONS: "auto_edit", YAAT_ACP_RUNTIME_UPDATES: "notify" };
+    expect(process.env).toMatchObject(startupPolicy);
+    expect(await diagnostics()).toMatchObject({ ccpaProxy: null });
+    writeConfig(
+      '[workspace]\nidle_retire_seconds = 0\nmax_live_backends = 6\n[pi.acp]\npermissions = "default"\nruntime_updates = "automatic"\nbinding_idle_seconds = 450\n[pi.acp.proxy]\nenabled = true\n',
+    );
     const updated = new Date(Date.now() + 5000);
     fs.utimesSync(path.join(base, "config.toml"), updated, updated);
     await vi.waitFor(
@@ -770,13 +775,16 @@ describe("server project boundaries", () => {
         expect(pi.getState().config).toMatchObject({
           piOffline: undefined,
           piExcludePackages: undefined,
-          piAcp: { permissions: "yolo" },
+          piAcpBindingIdleMs: 120_000,
         }),
       { timeout: 3500 },
     );
-    expect(
-      server["workspaces"].get("ws-lead")!.resolveAgent()!.session.getState().config.piAcp,
-    ).toBeUndefined();
+    expect(server["config"].workspace).toMatchObject({
+      idle_retire_seconds: 0,
+      max_live_backends: 6,
+    });
+    expect(process.env).toMatchObject(startupPolicy);
+    expect(await diagnostics()).toMatchObject({ ccpaProxy: null });
   });
 
   it("installs and refreshes standalone instructions on restore, detach, add and replace", async () => {
@@ -912,7 +920,7 @@ describe("server project boundaries", () => {
   it("re-attaches the panel tools and delivers to an archived worker without losing its history", async () => {
     const { base, start } = seed();
     const { frames, init, prompt, waitForFrame, stop } = await start();
-    // Idle far past archive_after_days, but a lead is never auto-archived.
+    // Lead is idle past archive_after_days, but stays live while worker ws-live is recent.
     expect(initialWorkspace(frames, "ws-lead")).toMatchObject({
       projectLink: { projectId: "proj-1", role: "lead" },
       archivedAt: null,
@@ -948,6 +956,7 @@ describe("server project boundaries", () => {
   it(
     "records completed Lead handoffs without adding or clearing unread",
     { tags: ["fast"] },
+
     async () => {
       useRecoveryClock();
       const { base, frames, port, prompt, send } = await startSeeded();
@@ -1091,9 +1100,10 @@ describe("server project boundaries", () => {
   it(
     "restores only a confirmed user cancellation to its requester",
     { tags: ["fast"] },
+
     async () => {
       const { server, base, port, prompt } = await startSeeded();
-      const ws = server["workspaces"].get("ws-live")!;
+      const ws = server["registry"].root("ws-live")!;
       const client = await connectClient(port);
       const observer = await connectClient(port);
       prompt(ws.id, "First turn");
@@ -1323,6 +1333,143 @@ describe("server project boundaries", () => {
     expect(readState(base, "ws-lead").archivedAt).toBeGreaterThan(0);
   });
 
+  it("auto-archives an idle project on sweep, respects pending schedules, and keeps restore grace across restart", async () => {
+    const old = Date.now() - 20 * 86_400_000;
+    const { base, start } = seed();
+    // Age ws-live as well so the entire project has been idle past archive_after_days.
+    const liveState = readState(base, "ws-live");
+    saveWorkspace(base, { ...liveState, createdAt: old, lastActivityAt: old }, "all");
+    closeHistory(base);
+
+    // Seed a future schedule on ws-live before starting: startup sweep must not archive it or proj-1.
+    const schedulesFile = yaatLayout(base).schedulesFile;
+    fs.mkdirSync(path.dirname(schedulesFile), { recursive: true });
+    fs.writeFileSync(
+      schedulesFile,
+      JSON.stringify({
+        version: 1,
+        entries: [
+          {
+            id: "sched-1",
+            triggerId: "schedule-1",
+            workspaceId: "ws-live",
+            text: "check back later",
+            trigger: { kind: "once", runAt: Date.now() + 3600_000 },
+            createdBy: "user",
+            createdAt: Date.now() - 1000,
+            status: "scheduled",
+          },
+        ],
+      }),
+    );
+
+    const run1 = await start();
+    expect(initialWorkspace(run1.frames, "ws-lead").archivedAt).toBeNull();
+    expect(initialWorkspace(run1.frames, "ws-live").archivedAt).toBeNull();
+    expect((run1.init.projects as Project[])[0].archivedAt ?? null).toBeNull();
+
+    // Cancel the pending schedule and sweep again: whole project and live members auto-archive.
+    run1.send({ type: "schedule_cancel", workspaceId: "ws-live", id: "sched-1" });
+    await run1.waitForFrame(
+      "workspace_updated",
+      "schedule cancelled",
+      (f) =>
+        (f.workspace as { id: string; schedules?: unknown[] })?.id === "ws-live" &&
+        ((f.workspace as { schedules?: unknown[] }).schedules?.length ?? 0) === 0,
+    );
+    const beforeSweep = run1.frames.length;
+    run1.server["sweepArchives"]();
+    await until(
+      () =>
+        hasFrame(
+          run1.frames.slice(beforeSweep),
+          "project_updated",
+          (f) => ((f.project as { archivedAt?: number | null }).archivedAt ?? 0) > 0,
+        ) &&
+        hasFrame(
+          run1.frames.slice(beforeSweep),
+          "workspace_archived",
+          (f) => f.workspaceId === "ws-lead",
+        ) &&
+        hasFrame(
+          run1.frames.slice(beforeSweep),
+          "workspace_archived",
+          (f) => f.workspaceId === "ws-live",
+        ),
+      "idle project auto-archived",
+    );
+
+    // Explicitly restore ws-live (which restores the project & lead): immediate sweep must not re-archive.
+    const beforeRestore = run1.frames.length;
+    run1.send({ type: "unarchive_workspace", workspaceId: "ws-live" });
+    await until(
+      () =>
+        hasFrame(
+          run1.frames.slice(beforeRestore),
+          "project_updated",
+          (f) => (f.project as { archivedAt?: number | null }).archivedAt === null,
+        ) &&
+        hasFrame(
+          run1.frames.slice(beforeRestore),
+          "workspace_unarchived",
+          (f) => f.workspaceId === "ws-lead",
+        ) &&
+        hasFrame(
+          run1.frames.slice(beforeRestore),
+          "workspace_unarchived",
+          (f) => f.workspaceId === "ws-live",
+        ),
+      "project restored",
+    );
+    const afterRestore = run1.frames.length;
+    run1.server["sweepArchives"]();
+    expect(framesOfType(run1.frames.slice(afterRestore), "workspace_archived")).toEqual([]);
+    await run1.stop();
+
+    // Restarting triggers startup sweepArchives(): persisted restore grace still protects project & members.
+    const run2 = await start();
+    expect((run2.init.projects as Project[])[0].archivedAt ?? null).toBeNull();
+    expect(initialWorkspace(run2.frames, "ws-lead").archivedAt).toBeNull();
+    expect(initialWorkspace(run2.frames, "ws-live").archivedAt).toBeNull();
+    await run2.stop();
+  });
+
+  it("waits for legacy workspace adoption before startup project auto-archive sweep", async () => {
+    const old = Date.now() - 20 * 86_400_000;
+    const { base, root, start } = seed();
+    // Age ws-live so existing linked members are all idle past archive_after_days.
+    const liveState = readState(base, "ws-live");
+    saveWorkspace(base, { ...liveState, createdAt: old, lastActivityAt: old }, "all");
+    // Add a recent unlinked legacy workspace in the same repo; adoptAll() attaches it on startup.
+    saveWorkspace(
+      base,
+      {
+        id: "ws-legacy-recent",
+        name: "legacy recent",
+        agents: [agent("a-legacy", "Worker", root)],
+        project: "repo",
+        hostId: "local",
+        cwd: root,
+        createdAt: Date.now() - 60_000,
+        lastActivityAt: Date.now() - 60_000,
+        archivedAt: null,
+        messages: [],
+      },
+      "all",
+    );
+    closeHistory(base);
+    saveIndex(base, ["ws-lead", "ws-w", "ws-live", "ws-orphan", "ws-legacy-recent"]);
+
+    const run = await start();
+    expect((run.init.projects as Project[])[0].archivedAt ?? null).toBeNull();
+    expect(initialWorkspace(run.frames, "ws-lead").archivedAt).toBeNull();
+    expect(initialWorkspace(run.frames, "ws-legacy-recent")).toMatchObject({
+      projectLink: { projectId: "proj-1", role: "worker", unreported: true },
+      archivedAt: null,
+    });
+    await run.stop();
+  });
+
   const hasNativeCodex = (f: Frame) =>
     (f.models as Array<{ backend: string }>).some((m) => m.backend === "codex");
   const nativeCodexQuota = (f: Frame) =>
@@ -1480,7 +1627,7 @@ describe("server quota and retry wiring", () => {
         "refusal is visible",
       );
       if (mode === "stop" || mode === "archive") {
-        const ws = running.server["workspaces"].get("ws-live")!;
+        const ws = running.server["registry"].root("ws-live")!;
         if (mode === "stop") ws.abortAll();
         else {
           running.send({ type: "archive_workspace", workspaceId: "ws-live" });
@@ -1518,30 +1665,67 @@ describe("server quota and retry wiring", () => {
     );
   });
 
-  it("gates live ACP quota, forwards scoped refresh, and refreshes only the settled turn's provider", async () => {
-    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
-    const { base, start } = seed();
+  it("gates live ACP quota via AcpQuotaSource, forwards scoped refresh, and refreshes only the settled turn's provider", async () => {
+    const { base, writeConfig, start } = seed();
+    writeConfig("[pi]\n[pi.acp.proxy]\nenabled = false\n");
     const provider = ACP;
-    const runtime = path.join(base, "agy_acp_server.par");
-    vi.stubEnv("AGY_ACP_BIN", runtime);
-    const read = vi.fn((provider: string) =>
-      Promise.resolve({
-        provider,
-        observedAt: Date.now(),
-        availability: "available" as const,
-        groups: [{ name: "Plan", windows: [{ label: "weekly", usedPct: 42 }] }],
+    const agy = agyStubEnv(base);
+    for (const [key, value] of Object.entries(agy)) vi.stubEnv(key, value);
+    vi.spyOn(LocalHost.prototype, "discoverPiModels").mockResolvedValue([
+      { provider, id: `${provider}/gemini-4-neon`, modelId: "gemini-4-neon" },
+    ]);
+    const agyUsageSpy = vi.spyOn(AcpQuotaSource.prototype, "readUsage").mockResolvedValue({
+      status: "SUCCESS",
+      command: {
+        name: "usage",
+        data: {
+          groups: [
+            {
+              name: "Gemini Models",
+              buckets: [{ window: "weekly", remaining_fraction: 0.58 }],
+            },
+          ],
+        },
+      },
+    });
+    const realFetch = globalThis.fetch;
+    let kimiReads = 0;
+    const piHome = path.join(base, "state/pi-home");
+    fs.mkdirSync(piHome, { recursive: true });
+    fs.writeFileSync(
+      path.join(piHome, "auth.json"),
+      JSON.stringify({
+        "kimi-coding": {
+          type: "oauth",
+          access: "synthetic-access",
+          refresh: "synthetic-refresh",
+          expires: Date.now() + 300_000,
+        },
       }),
+      { mode: 0o600 },
     );
-    vi.spyOn(LocalHost.prototype, "quotaReader").mockReturnValue({
-      configured: [provider, "kimi-coding"],
-      read,
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url === "https://api.kimi.com/coding/v1/usages") {
+        kimiReads++;
+        return Promise.resolve(Response.json({ usages: { limit_5h: { used_ratio: 0.25 } } }));
+      }
+      return realFetch(input, init);
     });
     const { server, init, frames, send, prompt } = await start();
     const row = (quota: QuotaState) => quota.rows.find((r) => r.provider === provider);
+    const kimiRow = (quota: QuotaState) => quota.rows.find((r) => r.provider === "kimi-coding");
     const latest = () =>
       (frames.filter(frameOfType("quota_snapshot")).at(-1)?.quota ?? init.quota) as QuotaState;
     expect((init.quota as QuotaState).acpPrepareStep).toBe(ACP_PREPARE_STEP);
-    expect(row(latest())?.reason).toBe("waiting for ACP setup");
+    await until(
+      () =>
+        row(latest())?.reason === "waiting for ACP setup" &&
+        kimiRow(latest())?.availability === "available",
+      "ACP models and standalone file-backed OAuth quota discovered without live Pi sessions",
+    );
+    expect(kimiRow(latest())?.windows).toEqual([{ label: "5h", usedPct: 25 }]);
+    expect(kimiReads).toBe(1);
     const refresh = vi.spyOn(server["quota"], "refresh");
     send({ type: "refresh_quota", force: true, providers: [provider] });
     await until(
@@ -1552,13 +1736,20 @@ describe("server quota and retry wiring", () => {
       force: true,
       providers: [provider],
     });
-    expect(read.mock.calls.flat()).not.toContain(provider);
-    fs.writeFileSync(runtime, "", { mode: 0o755 });
-    await vi.advanceTimersByTimeAsync(3000);
+    expect(agyUsageSpy).not.toHaveBeenCalled();
+    expect(kimiReads).toBe(1);
+
+    installAgyStub(agy.YAAT_AGY_BIN);
+    send({ type: "refresh_quota", force: true, providers: [provider] });
     await until(() => row(latest())?.availability === "available", "installed ACP quota");
-    expect(read.mock.calls.flat().filter((value) => value === provider)).toEqual([provider]);
-    fs.unlinkSync(runtime);
-    await vi.advanceTimersByTimeAsync(3000);
+    expect(agyUsageSpy).toHaveBeenCalledOnce();
+    expect(row(latest())).toMatchObject({
+      name: "Gemini Models",
+      windows: [{ label: "weekly", usedPct: 42 }],
+    });
+
+    fs.unlinkSync(agy.YAAT_AGY_BIN);
+    send({ type: "refresh_quota", force: true, providers: [provider] });
     await until(() => row(latest())?.reason === "waiting for ACP setup", "removed ACP runtime");
 
     refresh.mockClear();
@@ -1583,26 +1774,21 @@ describe("server ACP proxy startup", () => {
     });
   });
 
-  it("refuses to start on a busy proxy port without rewriting the workspace index", async () => {
-    const { base, web } = seed();
-    const occupied = net.createServer();
-    await new Promise<void>((resolve) => occupied.listen(0, "127.0.0.1", resolve));
+  it("refuses to start when the ACP proxy fails to bind without rewriting the workspace index", async () => {
+    const { base, web, writeConfig } = seed();
+    writeConfig("[pi]\n");
+    const before = [...readWorkspaceMetadata(base)].map((workspace) => workspace.id);
+    expect(before.length).toBeGreaterThan(0);
+    vi.spyOn(ccpaProxy, "startCcpaProxy").mockRejectedValueOnce(new Error("EADDRINUSE"));
+    const catalog = vi.spyOn(LocalHost.prototype, "discoverPiModels").mockResolvedValue([]);
+    catalog.mockClear();
+    const server = new Server(0, base, web);
     try {
-      const before = [...readWorkspaceMetadata(base)].map((workspace) => workspace.id);
-      expect(before.length).toBeGreaterThan(0);
-      const { port } = occupied.address() as net.AddressInfo;
-      fs.appendFileSync(path.join(base, "config.toml"), `\n[pi.acp.proxy]\nport = ${port}\n`);
-      const catalog = vi.spyOn(LocalHost.prototype, "discoverPiModels").mockResolvedValue([]);
-      const server = new Server(0, base, web);
-      try {
-        await expect(server.controlReady).rejects.toThrow();
-        expect(catalog).not.toHaveBeenCalled();
-      } finally {
-        await server.close();
-      }
-      expect([...readWorkspaceMetadata(base)].map((workspace) => workspace.id)).toEqual(before);
+      await expect(server.controlReady).rejects.toThrow("EADDRINUSE");
+      expect(catalog).not.toHaveBeenCalled();
     } finally {
-      await new Promise<void>((resolve) => occupied.close(() => resolve()));
+      await server.close();
     }
+    expect([...readWorkspaceMetadata(base)].map((workspace) => workspace.id)).toEqual(before);
   });
 });

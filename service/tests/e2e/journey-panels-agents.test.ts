@@ -6,32 +6,31 @@ import { runDemoJourney } from "./demo-journey-harness";
 
 const options = { viewport: { width: 1280, height: 800 }, timeout: 8_000 };
 
-it("loads saved Usage records through the browser's session drilldown", async () => {
+it("loads saved Usage and opens the seeded workspace from Top sessions", async () => {
   await runDemoJourney(
     "yaat-usage-",
     options,
-    async (page, { origin, seed }) => {
+    async (page, { origin }) => {
       await page.goto(origin);
       for (const reload of [false, true]) {
         if (reload) await page.reload();
-        await page.getByRole("button", { name: "Usage", exact: true }).click();
-        const [response] = await Promise.all([
-          page.waitForResponse((res) => new URL(res.url()).pathname === "/api/usage/journey"),
-          page
-            .getByRole("list", { name: "Ranked session totals" })
-            .getByRole("button", { name: /166,698 tokens/ })
-            .click(),
+        const dialog = page.getByRole("dialog", { name: "Usage" });
+        await Promise.all([
+          page.waitForResponse(
+            (res) =>
+              new URL(res.url()).pathname === "/api/usage/overview" &&
+              new URL(res.url()).searchParams.get("range") === "30d",
+          ),
+          page.getByRole("button", { name: "Usage", exact: true }).click(),
         ]);
-        expect(new URL(response.url()).searchParams.get("workspaceId")).toBe(seed.workspaces.lead);
-        expect(await response.json()).toMatchObject({
-          total: 1,
-          rows: [{ id: "70", model: "offline-acceptance-model-high" }],
-        });
-        await page
-          .getByRole("dialog", { name: "Usage dashboard" })
-          .getByText("offline-acceptance-model-high", { exact: true })
-          .first()
-          .waitFor();
+        await dialog.getByText("Top sessions", { exact: true }).waitFor();
+        const leadRow = dialog.getByRole("button", { name: /agent-team/ });
+        await leadRow.waitFor();
+        await expect.poll(() => leadRow.textContent()).toContain("166.7K");
+        await leadRow.click();
+        await dialog.waitFor({ state: "detached" });
+        await page.locator(".ws-group-header.active", { hasText: "agent-team" }).waitFor();
+        await page.locator(".messages", { hasText: "面板在大屏上太小了" }).waitFor();
       }
     },
     (dir, seed) =>
@@ -146,7 +145,11 @@ it("sets both persisted themes before the app bundle and restores the workspace"
       const chat = page.locator(".messages", { hasText: "sheet 头部已经改好" });
       for (const choice of ["dark", "light"] as const) {
         await chat.waitFor();
-        await page.getByRole("button", { name: "Dark theme" }).click();
+        await page.getByRole("button", { name: "Appearance", exact: true }).click();
+        await page
+          .getByRole("group", { name: "Theme" })
+          .getByRole("button", { name: choice === "dark" ? "Dark" : "Light", exact: true })
+          .click();
         await page.emulateMedia({ colorScheme: choice === "dark" ? "light" : "dark" });
         await bootstrap(choice);
         await chat.waitFor();

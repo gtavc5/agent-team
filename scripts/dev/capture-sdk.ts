@@ -9,12 +9,17 @@
 // a pause between them. Never loop this.
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
-import { capturePi } from "./capture-pi.ts";
-import { writeJsonl } from "./capture-io.ts";
 import http from "node:http";
+import os from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { REPO_ROOT as ROOT } from "./script-paths.mjs";
+import { codexBinary } from "../../service/src/config/codex-binary.ts";
+import { codexContextWindow, codexModelId } from "../../service/src/config/presets.ts";
+import {
+  AppServerClient,
+  spawnAppServer,
+  type Transport,
+} from "../../service/src/session/codex-rpc.ts";
 import {
   type Entry,
   type Fixture,
@@ -22,14 +27,13 @@ import {
   type Step,
   DEFAULT_MODEL,
   RECORD_CWD,
+  resolveToolReply,
   tapeTrim,
 } from "../../service/tests/snap/fixture.ts";
-import {
-  AppServerClient,
-  spawnAppServer,
-  type Transport,
-} from "../../service/src/session/codex-rpc.ts";
-import { codexBinary } from "../../service/src/config/codex-binary.ts";
+import { parseJsonl, writeJsonl } from "./capture-io.ts";
+import { capturePi } from "./capture-pi.ts";
+import { sanitizePairedCodexCapture } from "./codex-paired-sanitize.ts";
+import { REPO_ROOT as ROOT } from "./script-paths.mjs";
 
 const SNAP = path.join(ROOT, "service", "tests", "snap");
 const PAUSE_MS = 30_000;
@@ -39,16 +43,20 @@ const STEP_DEADLINE_MS = 300_000;
 
 class Tape {
   entries: Entry[] = [];
-  private t0 = Date.now();
+  readonly startedAtMs = Date.now();
+  constructor(private readonly paired: boolean) {}
   add(e: Omit<Entry, "t">): void {
-    this.entries.push({ t: Date.now() - this.t0, ...e } as Entry);
+    this.entries.push({ t: Date.now() - this.startedAtMs, ...e } as Entry);
+  }
+  sent(m: unknown): void {
+    this.add({ sent: this.paired ? structuredClone(m) : tapeTrim(m) });
   }
   frame(f: unknown): void {
-    this.add({ frame: tapeTrim(f) });
+    this.add({ frame: this.paired ? structuredClone(f) : tapeTrim(redact(f)) });
   }
 }
 
-// What a recording must not carry: the account's identity and the machine's.
+// What a non-paired recording must not carry: the account's identity and the machine's.
 const REDACT = new Set(["email", "accountId", "installationId", "serverName"]);
 function redact(v: unknown): unknown {
   if (Array.isArray(v)) return v.map(redact);
@@ -62,16 +70,16 @@ function redact(v: unknown): unknown {
 
 // The session's own connection to `codex app-server`, every line both ways
 // on the tape.
-function tapedAppServer(tape: Tape, args: string[], ended: () => boolean): Transport {
-  const t = spawnAppServer({ cwd: RECORD_CWD, args });
+function tapedAppServer(tape: Tape, cwd: string, args: string[], ended: () => boolean): Transport {
+  const t = spawnAppServer({ cwd, args });
   return {
     write: (m) => {
-      tape.add({ sent: tapeTrim(m) });
+      tape.sent(m);
       t.write(m);
     },
     onMessage: (cb) =>
       t.onMessage((m) => {
-        tape.frame(redact(m));
+        tape.frame(m);
         cb(m);
       }),
     onClose: (cb) =>
@@ -84,7 +92,25 @@ function tapedAppServer(tape: Tape, args: string[], ended: () => boolean): Trans
   };
 }
 
-function codexDriver(tape: Tape, model: string, fixture: Fixture, api?: { url: string }) {
+function matchesArgs(args: Record<string, unknown>, pattern: Record<string, unknown>): boolean {
+  return Object.entries(pattern).every(([k, v]) => args[k] === v);
+}
+
+interface ThreadOpenMeta {
+  op: "start" | "resume";
+  threadId: string;
+  path: string | null;
+  model: string | null;
+  modelProvider: string | null;
+}
+
+function codexDriver(
+  tape: Tape,
+  initialModel: string,
+  fixture: Fixture,
+  cwd: string,
+  api?: { url: string },
+) {
   const version = execFileSync(codexBinary(), ["--version"], { encoding: "utf-8" }).trim();
   // The stand-in is a provider of its own, whatever the user's config.toml
   // picks; the ChatGPT login still signs its requests.
@@ -107,6 +133,7 @@ function codexDriver(tape: Tape, model: string, fixture: Fixture, api?: { url: s
     name: t.name,
     description: t.description,
     inputSchema: t.inputSchema,
+    ...(t.deferLoading && { deferLoading: true }),
   });
   const dynamicTools = [
     ...tools.filter((t) => !t.namespace).map(spec),
@@ -118,13 +145,46 @@ function codexDriver(tape: Tape, model: string, fixture: Fixture, api?: { url: s
     })),
   ];
 
+  let activeModel = initialModel;
+  let activeEffort: string | undefined = fixture.effort ?? "low";
+  let launchedKey: string | null = null;
   let server: { client: AppServerClient; closed: Promise<void>; ended: boolean } | null = null;
   let threadId: string | null = null;
+  let threadPath: string | null = null;
+  const threadOpens: ThreadOpenMeta[] = [];
   let turnId: string | null = null;
   let completed = 0;
   let steers = 0;
   let lastAt = Date.now();
   let seen: string[] = [];
+  const peerWaiters: Array<{
+    toolName: string;
+    namespace: string | null;
+    peerArgMatch: Record<string, unknown>;
+    resolve: () => void;
+  }> = [];
+
+  const launchKey = () => JSON.stringify(codexContextWindow(activeModel));
+
+  const threadParams = () => {
+    const window = codexContextWindow(activeModel);
+    return {
+      cwd,
+      model: codexModelId(activeModel),
+      sandbox: "danger-full-access",
+      approvalPolicy: "never",
+      serviceTier: "default",
+      config: {
+        ...(window && { model_context_window: window }),
+        "features.apps": false,
+        "features.sleep_tool": false,
+      },
+      ...(tools.length && {
+        developerInstructions: fixture.instructions ?? "Panel tools of a recorded fixture.",
+      }),
+      ...fixture.options,
+    };
+  };
 
   const onNotification = (method: string, p: Record<string, unknown>) => {
     lastAt = Date.now();
@@ -137,22 +197,80 @@ function codexDriver(tape: Tape, model: string, fixture: Fixture, api?: { url: s
       completed++;
     }
   };
-  const onRequest = (method: string, p: Record<string, unknown>): Promise<unknown> => {
+  const onRequest = async (method: string, p: Record<string, unknown>): Promise<unknown> => {
     lastAt = Date.now();
     seen.push(JSON.stringify({ method, params: p }));
     if (method !== "item/tool/call") {
-      return Promise.reject(new Error(`the recorder does not handle ${method}`));
+      throw new Error(`the recorder does not handle ${method}`);
     }
     const tool = tools.find(
       (t) => t.name === p.tool && (t.namespace ?? null) === (p.namespace ?? null),
     );
-    return Promise.resolve({
-      contentItems: [{ type: "inputText", text: tool?.reply ?? "unknown tool" }],
-      success: tool ? (tool.success ?? true) : false,
-    });
+    const toolArgs =
+      p.arguments && typeof p.arguments === "object" && !Array.isArray(p.arguments)
+        ? (p.arguments as Record<string, unknown>)
+        : {};
+
+    if (tool?.reversePair) {
+      const isPeer = matchesArgs(toolArgs, tool.reversePair.peerArgMatch);
+      const shouldWait =
+        !isPeer && (!tool.reversePair.argMatch || matchesArgs(toolArgs, tool.reversePair.argMatch));
+      if (shouldWait) {
+        const timeoutMs = tool.reversePair.timeoutMs ?? 250;
+        await new Promise<void>((resolve) => {
+          const waiter = {
+            toolName: tool.name,
+            namespace: tool.namespace ?? null,
+            peerArgMatch: tool.reversePair!.peerArgMatch,
+            resolve: () => {
+              clearTimeout(timer);
+              const idx = peerWaiters.indexOf(waiter);
+              if (idx >= 0) peerWaiters.splice(idx, 1);
+              resolve();
+            },
+          };
+          const timer = setTimeout(waiter.resolve, timeoutMs);
+          peerWaiters.push(waiter);
+        });
+      }
+    }
+    if (tool?.delayMs && tool.delayMs > 0) {
+      await sleep(tool.delayMs);
+    }
+
+    const reply = tool
+      ? resolveToolReply(tool, toolArgs)
+      : { text: "unknown tool", success: false };
+
+    if (tool) {
+      for (const waiter of [...peerWaiters]) {
+        if (
+          waiter.toolName === tool.name &&
+          waiter.namespace === (tool.namespace ?? null) &&
+          matchesArgs(toolArgs, waiter.peerArgMatch)
+        ) {
+          setTimeout(waiter.resolve, 5);
+        }
+      }
+    }
+
+    return {
+      contentItems: [{ type: "inputText", text: reply.text }],
+      success: reply.success,
+    };
+  };
+
+  const end = async () => {
+    const s = server;
+    if (!s) return;
+    s.ended = true;
+    s.client.close();
+    await s.closed;
   };
 
   const ensure = async (): Promise<AppServerClient> => {
+    const key = launchKey();
+    if (server && launchedKey !== key) await end();
     if (server) return server.client;
     let close!: () => void;
     const s = {
@@ -161,7 +279,7 @@ function codexDriver(tape: Tape, model: string, fixture: Fixture, api?: { url: s
       ended: false,
     };
     s.client = new AppServerClient(
-      tapedAppServer(tape, args, () => s.ended),
+      tapedAppServer(tape, cwd, args, () => s.ended),
       {
         notification: onNotification,
         request: onRequest,
@@ -174,29 +292,40 @@ function codexDriver(tape: Tape, model: string, fixture: Fixture, api?: { url: s
     );
     server = s;
     await s.client.initialize();
-    // What CodexSession sends, at the standard tier whatever config.toml says.
-    const thread = {
-      cwd: RECORD_CWD,
-      model,
-      sandbox: "danger-full-access",
-      approvalPolicy: "never",
-      serviceTier: "default",
-      ...fixture.options,
-    };
-    const res = threadId
-      ? await s.client.request<{ thread: { id: string } }>("thread/resume", {
+    const isResume = threadId !== null;
+    const res = isResume
+      ? await s.client.request<{
+          thread: { id: string; path?: string | null };
+          model?: string | null;
+          modelProvider?: string | null;
+        }>("thread/resume", {
           threadId,
-          ...thread,
+          ...threadParams(),
           excludeTurns: true,
         })
-      : await s.client.request<{ thread: { id: string } }>("thread/start", {
-          ...thread,
+      : await s.client.request<{
+          thread: { id: string; path?: string | null };
+          model?: string | null;
+          modelProvider?: string | null;
+        }>("thread/start", {
+          ...threadParams(),
           ...(tools.length && {
-            developerInstructions: "Panel tools of a recorded fixture.",
             dynamicTools,
           }),
         });
+    if (isResume && res.thread.id !== threadId) {
+      throw new Error(`thread/resume changed threadId (${threadId} -> ${res.thread.id})`);
+    }
     threadId = res.thread.id;
+    if (res.thread.path) threadPath = res.thread.path;
+    threadOpens.push({
+      op: isResume ? "resume" : "start",
+      threadId: res.thread.id,
+      path: res.thread.path ?? null,
+      model: res.model ?? null,
+      modelProvider: res.modelProvider ?? null,
+    });
+    launchedKey = key;
     return s.client;
   };
 
@@ -215,13 +344,12 @@ function codexDriver(tape: Tape, model: string, fixture: Fixture, api?: { url: s
         return;
       }
       completed = 0;
-      // Low effort at the standard tier, whatever config.toml says: a
-      // recording needs the frames, not the model's best.
       const res = await client.request<{ turn: { id: string } }>("turn/start", {
         threadId,
         input,
+        model: codexModelId(activeModel),
         summary: "detailed",
-        effort: "low",
+        ...(activeEffort && { effort: activeEffort }),
         serviceTier: "default",
       });
       if (completed === 0) turnId = res.turn.id;
@@ -239,13 +367,7 @@ function codexDriver(tape: Tape, model: string, fixture: Fixture, api?: { url: s
       }
       throw new Error(`wait(${JSON.stringify(until)}) timed out`);
     },
-    async end() {
-      const s = server;
-      if (!s) return;
-      s.ended = true;
-      s.client.close();
-      await s.closed;
-    },
+    end,
     async abort() {
       if (server && turnId) await server.client.request("turn/interrupt", { threadId, turnId });
     },
@@ -258,6 +380,14 @@ function codexDriver(tape: Tape, model: string, fixture: Fixture, api?: { url: s
       completed = 0;
       await client.request("thread/compact/start", { threadId });
     },
+    setModel(model: string, effort?: string) {
+      activeModel = model;
+      activeEffort = effort;
+    },
+    setEffort(level: string) {
+      activeEffort = level;
+    },
+    getThreadMeta: () => ({ threadId, threadPath, threadOpens }),
     cli: version,
   };
 }
@@ -301,14 +431,52 @@ async function codexUsageLimitApi(): Promise<{ url: string; close(): void }> {
 
 // --- run --------------------------------------------------------------------
 
-function materialize(files: Fixture["files"]): void {
-  fs.mkdirSync(RECORD_CWD, { recursive: true });
+function materialize(cwd: string, files: Fixture["files"]): void {
+  fs.mkdirSync(cwd, { recursive: true });
   for (const [rel, content] of Object.entries(files ?? {})) {
-    const file = path.join(RECORD_CWD, rel);
+    const file = path.join(cwd, rel);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     if (typeof content === "string") fs.writeFileSync(file, content);
     else fs.writeFileSync(file, Buffer.from(content.base64, "base64"));
   }
+}
+
+function makePrivateDir(prefix: string): string {
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+  fs.chmodSync(dir, 0o700);
+  if (dir === ROOT || dir.startsWith(ROOT + path.sep)) {
+    fs.rmSync(dir, { recursive: true, force: true });
+    throw new Error(`Refusing to create private capture dir inside repository: ${dir}`);
+  }
+  return dir;
+}
+
+async function readVerifiedRollout(threadId: string, threadPath: string): Promise<unknown[]> {
+  let prevSize = -1;
+  for (let i = 0; i < 10; i++) {
+    await sleep(150);
+    if (fs.existsSync(threadPath)) {
+      const size = fs.statSync(threadPath).size;
+      if (size > 0 && size === prevSize) break;
+      prevSize = size;
+    }
+  }
+  if (!fs.existsSync(threadPath)) {
+    throw new Error(`Paired rollout file not found at ${threadPath}`);
+  }
+  const base = path.basename(threadPath);
+  const match = /^rollout-(?:[\dT-]+-)?([0-9a-f-]{36})\.jsonl$/i.exec(base);
+  if (!match || match[1] !== threadId) {
+    throw new Error(`Rollout filename UUID mismatch: ${base} vs ${threadId}`);
+  }
+  const lines = parseJsonl<Record<string, unknown>>(fs.readFileSync(threadPath, "utf8"));
+  const first = lines[0];
+  const firstPayload =
+    first && typeof first.payload === "object" ? (first.payload as Record<string, unknown>) : null;
+  if (first?.type !== "session_meta" || firstPayload?.id !== threadId) {
+    throw new Error(`Rollout first line session_meta.payload.id mismatch (expected ${threadId})`);
+  }
+  return lines;
 }
 
 async function record(name: string): Promise<void> {
@@ -316,10 +484,13 @@ async function record(name: string): Promise<void> {
   const file = path.join(SNAP, backend, `${name}.ts`);
   const fixture = ((await import(file)) as { default: Fixture }).default;
   const model = fixture.model ?? DEFAULT_MODEL[backend];
-  materialize(fixture.files);
-  const tape = new Tape();
+  const paired = fixture.pairedRollout === true;
+  const cwd = paired ? makePrivateDir("yaat-codex-cwd-") : RECORD_CWD;
+  const rawDir = paired ? makePrivateDir("yaat-codex-raw-") : null;
+  materialize(cwd, fixture.files);
+  const tape = new Tape(paired);
   const api = fixture.api === "usage-limit" ? await codexUsageLimitApi() : undefined;
-  const driver = codexDriver(tape, model, fixture, api);
+  const driver = codexDriver(tape, model, fixture, cwd, api);
   const run = async (step: Step) => {
     switch (step.op) {
       case "send":
@@ -334,10 +505,12 @@ async function record(name: string): Promise<void> {
         return driver.interrupt();
       case "compact":
         return driver.compact();
+      case "model":
+        return driver.setModel(step.model, step.effort);
+      case "effort":
+        return driver.setEffort(step.level);
     }
   };
-  // A failed run still leaves its tape (as <name>.failed.jsonl), so the
-  // session it cost is not wasted.
   let failure: Error | undefined;
   try {
     for (const [i, step] of fixture.steps.entries()) {
@@ -363,6 +536,79 @@ async function record(name: string): Promise<void> {
     cli: driver.cli,
     recordedAt: new Date().toISOString(),
   };
+
+  if (paired) {
+    try {
+      const { threadId, threadPath, threadOpens } = driver.getThreadMeta();
+      if (failure) throw failure;
+      if (!threadId || !threadPath) {
+        throw new Error("Paired capture missing threadId or thread.path");
+      }
+      const rolloutLines = await readVerifiedRollout(threadId, threadPath);
+      const rawTypes = new Map<string, number>();
+      const compactionKeys: Array<{ type: string; keys: string[] }> = [];
+      for (const row of rolloutLines) {
+        if (!row || typeof row !== "object") continue;
+        const r = row as Record<string, unknown>;
+        const p =
+          r.payload && typeof r.payload === "object"
+            ? (r.payload as Record<string, unknown>)
+            : null;
+        const rowType = typeof r.type === "string" ? r.type : "?";
+        const payloadType = typeof p?.type === "string" ? p.type : "?";
+        const tag =
+          rowType === "event_msg" || rowType === "response_item"
+            ? `${rowType}.${payloadType}`
+            : rowType;
+        rawTypes.set(tag, (rawTypes.get(tag) ?? 0) + 1);
+        if (r.type === "compacted" || p?.type === "context_compacted") {
+          compactionKeys.push({ type: tag, keys: p ? Object.keys(p).sort() : [] });
+        }
+      }
+      console.log("raw rollout row types:", Object.fromEntries([...rawTypes].sort()));
+      if (compactionKeys.length) console.log("raw compaction rows:", compactionKeys);
+      const sanitized = sanitizePairedCodexCapture({
+        rpcEntries: tape.entries,
+        rolloutLines,
+        header,
+        anchorMs: tape.startedAtMs,
+        cwd,
+        hostHints: {
+          homedir: os.homedir(),
+          tmpdir: os.tmpdir(),
+          username: os.userInfo().username,
+        },
+      });
+      const rpcOut = path.join(SNAP, backend, `${name}.jsonl`);
+      const rolloutOut = path.join(SNAP, backend, `${name}.rollout.jsonl`);
+      writeJsonl(rpcOut, [{ header: sanitized.header }, ...sanitized.rpcEntries]);
+      writeJsonl(rolloutOut, sanitized.rolloutLines);
+      console.log(
+        `${backend}/${name}: ${sanitized.rpcEntries.length} rpc entries -> ${path.relative(ROOT, rpcOut)}, ${sanitized.rolloutLines.length} rollout rows -> ${path.relative(ROOT, rolloutOut)} (opens=${threadOpens.length})`,
+      );
+      fs.rmSync(rawDir!, { recursive: true, force: true });
+    } catch (e) {
+      const err = e instanceof Error ? e : new Error(JSON.stringify(e));
+      const dumpOut = path.join(rawDir!, `${name}.failed.rpc.jsonl`);
+      writeJsonl(dumpOut, [{ header, startedAtMs: tape.startedAtMs }, ...tape.entries], {
+        mode: 0o600,
+      });
+      const { threadPath } = driver.getThreadMeta();
+      if (threadPath && fs.existsSync(threadPath)) {
+        const rawRolloutOut = path.join(rawDir!, `${name}.failed.rollout.jsonl`);
+        fs.copyFileSync(threadPath, rawRolloutOut);
+        fs.chmodSync(rawRolloutOut, 0o600);
+      }
+      console.error(`Paired capture failed; raw private dump saved to ${dumpOut}`);
+      throw err;
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+    return;
+  }
+
+  // A non-paired failed run still leaves its tape (as <name>.failed.jsonl), so the
+  // session it cost is not wasted.
   const out = path.join(SNAP, backend, failure ? `${name}.failed.jsonl` : `${name}.jsonl`);
   writeJsonl(out, [{ header }, ...tape.entries]);
   console.log(`${backend}/${name}: ${tape.entries.length} entries -> ${path.relative(ROOT, out)}`);

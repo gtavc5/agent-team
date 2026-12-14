@@ -42,6 +42,7 @@ export interface Transport {
   onClose(cb: (reason: string) => void): void;
   close(): void;
   retireProcess?(): Promise<void>;
+  readonly stdinEnded?: boolean;
   readonly exited?: Promise<void>;
   // The process, where it is one (agy runs each command as a child of it).
   readonly pid?: number;
@@ -101,6 +102,9 @@ export function spawnAppServer(opts: {
     retireProcess: () => {
       if (closed || child.stdin.writableEnded) throw new Error("Codex retirement unavailable");
       return retireOnEof(child, child.stdin);
+    },
+    get stdinEnded() {
+      return child.stdin.writableEnded;
     },
     close: () => {
       if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
@@ -206,6 +210,10 @@ export class AppServerClient {
     return this.pending.size > 0;
   }
 
+  get stdinEnded(): boolean {
+    return this.transport.stdinEnded === true;
+  }
+
   retireProcess(): Promise<void> {
     if (!this.transport.retireProcess) throw new Error("Codex retirement unavailable");
     return this.transport.retireProcess();
@@ -225,6 +233,7 @@ export interface UserInput {
 }
 
 export interface CodexThread {
+  path?: string | null;
   id: string;
 }
 

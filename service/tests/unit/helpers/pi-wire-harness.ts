@@ -18,7 +18,6 @@ export function piPanelConnection({ env }: PiRpcSpawnOptions) {
 
 export function piReadyReport(sessionId: string): PanelReadyReport {
   return {
-    quotaProviders: [],
     ownerToolNames: ["write_note"],
     requiredExtensionsRegistered: true,
     subagentsSessionId: sessionId,

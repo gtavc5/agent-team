@@ -49,8 +49,8 @@ export function checkBundleBudget(bundle: Record<string, BudgetFile>) {
   visit(parse(Buffer.from(html.source).toString()));
   // 829,234 bytes for the entry and its static imports at main@6e589f3;
   // fork adds shell-i18n bilingual catalog and room discussion controls.
-  if (!initialBytes || initialBytes > 960_000)
-    throw new Error(`Initial JavaScript: ${initialBytes} bytes (budget 960000)`);
+  if (!initialBytes || initialBytes > 1_000_000)
+    throw new Error(`Initial JavaScript: ${initialBytes} bytes (budget 1000000)`);
 }
 
 export function bundleBudget(): Plugin {

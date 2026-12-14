@@ -50,13 +50,12 @@ setup_os=${YAAT_SETUP_OS:-$(uname -s)}
 setup_arch=${YAAT_SETUP_ARCH:-$(uname -m)}
 pi_agent_dir=${YAAT_PI_AGENT_DIR:-"$HOME/.pi/agent"}
 pi_cli_package=@earendil-works/pi-coding-agent
-pi_extensions=(pi-subagents pi-antigravity-acp-provider)
+pi_extensions=(pi-subagents)
 case "$setup_os" in
   Darwin|Linux) ;;
   *) printf '[action] Unsupported platform: %s/%s (expected macOS or Linux).\n' "$setup_os" "$setup_arch" >&2; exit 1 ;;
 esac
 
-runtime_require_migrated "${AGENT_TEAM_BASE_DIR:-$HOME/.yaat}" "$runtime_checkout_dir"
 runtime_load_pins "${AGENT_TEAM_BASE_DIR:-$HOME/.yaat}"
 
 has() { command -v "$1" >/dev/null 2>&1; }
@@ -114,12 +113,20 @@ check_optional_command() {
   fi
 }
 
+report_replacement() {
+  if [[ -n ${YAAT_RUNTIME_PINS:-} && $2 != "$3" ]]; then
+    printf '[stale-pin] %s: %s -> %s\n' "$1" "$2" "$3"
+  fi
+}
+
 check_prereqs() {
+  local runtime_repair_pi=1 old_node=${YAAT_NODE_BIN:-} old_npm=${YAAT_NPM_BIN:-} old_pi=${YAAT_PI_BIN:-}
   local required_missing=0 pi_missing=0 pkg YAAT_NODE_BIN=${YAAT_NODE_BIN:-}
   printf '%s\n' 'Core runtime (required)'
   check_required_command git
   check_required_command curl
   if runtime_select_node; then
+    report_replacement node "$old_node" "$YAAT_NODE_BIN"
     printf '[ok] node (>=26, node:sqlite): %s\n' "$YAAT_NODE_BIN"
   else
     printf '[missing] usable node (>=26 required for node:sqlite): %s\n' "${YAAT_NODE_BIN:-not found}"
@@ -127,6 +134,7 @@ check_prereqs() {
     required_missing=1
   fi
   if runtime_select_npm; then
+    report_replacement npm "$old_npm" "$YAAT_NPM_BIN"
     printf '[ok] npm: %s\n' "$YAAT_NPM_BIN"
   else
     printf '[missing] npm: %s\n' "${YAAT_NPM_BIN:-not found}"
@@ -134,6 +142,7 @@ check_prereqs() {
   fi
   # Even --version can modify a managed Pi install; inspect the launcher without running it.
   if runtime_select_pi; then
+    report_replacement pi "$old_pi" "$YAAT_PI_BIN"
     printf '[ok] pi (%s): %s\n' "$pi_cli_package" "$YAAT_PI_BIN"
   else
     printf '[missing] pi (%s): %s\n' "$pi_cli_package" "${YAAT_PI_BIN:-not found}"
@@ -172,9 +181,6 @@ check_prereqs() {
   fi
 
   if (( required_missing || (strict && pi_missing) )); then
-    if (( required_missing )) && [[ -n ${YAAT_RUNTIME_PINS:-} ]]; then
-      printf '[action] If a pinned executable moved, re-run scripts/yaat-service.sh install to re-pin %s.\n' "$YAAT_RUNTIME_PINS"
-    fi
     printf '\n%s\n' 'Next: run scripts/setup-prereqs.sh --install or resolve the actions above, then recheck.'
     return 1
   fi

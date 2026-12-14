@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import type { Message, MessageOrigin } from "../workspace/types";
+import { stripInterruptedReplyMarker } from "../../../shared/aside";
+import { isInterruptedMessage, type Message, type MessageOrigin } from "../workspace/types";
 import type { Workspace } from "../workspace/workspace";
 import type { ProjectBoard } from "./board";
 import type { ProjectCommitLock } from "./commit-lock";
@@ -13,7 +14,7 @@ import {
   type FrozenReportPlan,
   type ReportLeadDelivery,
 } from "./report-journal";
-import { INTERRUPTED, oneLine, projectLead, projectMembers } from "./session-view";
+import { oneLine, projectLead, projectMembers } from "./session-view";
 import type { Project, ProjectStore } from "./store";
 import type { FinishPatch } from "./tools";
 
@@ -643,7 +644,7 @@ function waitingReply(w: Workspace): Message | undefined {
       finished ||
       last?.status !== "done" ||
       last.discussion ||
-      last.content.endsWith(INTERRUPTED)
+      isInterruptedMessage(last)
     )
       continue;
     const idx = messages.indexOf(last);
@@ -747,8 +748,7 @@ function silentNoticeHeader(name: string, id: string): string {
 }
 
 function replyText(reply: Message): string {
-  const text = reply.content;
-  return (text.endsWith(INTERRUPTED) ? text.slice(0, -INTERRUPTED.length) : text).trim();
+  return stripInterruptedReplyMarker(reply.content);
 }
 
 function lastReplyContext(text?: string): string {
@@ -821,9 +821,7 @@ function extractQuestionSentence(line: string): string | undefined {
 }
 
 function extractWaitingPrompt(content: string): string | undefined {
-  const text = (
-    content.endsWith(INTERRUPTED) ? content.slice(0, -INTERRUPTED.length) : content
-  ).trim();
+  const text = stripInterruptedReplyMarker(content).trim();
   if (!text) return undefined;
   const meaningful: string[] = [];
   let inFence = false;

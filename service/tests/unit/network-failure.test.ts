@@ -35,6 +35,7 @@ describe("classifyNetworkFailure", () => {
     "upstream error: response stream disconnected before completion",
     'TypeError: fetch failed {"cause":{"code":"UND_ERR_SOCKET"}}',
     "[Codex error] failed to send /token (EAI_AGAIN)",
+    'Post "https://oauth2.googleapis.com/token": context deadline exceeded',
   ])("accepts explicit wrapped transport evidence: %s", (errorMessage) => {
     expect(isTransientTransportFailure(errorMessage)).toBe(true);
     expect(classifyNetworkFailure({ backend: "pi", errorMessage })).toBe("transient");

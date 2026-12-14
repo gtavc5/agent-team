@@ -1,66 +1,28 @@
 ---
 name: verify-ci
-description: Run pushless pre-merge Linux and Windows CI verification on a fixed candidate SHA via agent-box. Read before merging a candidate that touches CI, dependencies, test harnesses, processes, paths/locks, Git/worktrees, persistence, or cross-platform core behavior.
+description: Run pushless pre-merge Linux and Windows CI verification on a fixed linear candidate SHA via agent-box. Read before fast-forwarding main when a candidate meets the cross-platform CI gate in AGENTS.md — not for routine local edits or pure docs changes.
 ---
 
 # Verify CI via `agent-box`
 
-GitHub Actions ([ci.yml](../../../.github/workflows/ci.yml)) triggers only on pushes and pull requests to `main`; pushing a temporary branch does not run it. Use `agent-box` to verify the exact linear integration candidate SHA on both Linux and Windows before fast-forwarding `main`.
+GitHub Actions ([ci.yml](../../../.github/workflows/ci.yml)) triggers only on pushes and PRs to `main`, so temporary branches run no hosted CI. Pre-merge trigger criteria and linear-integration policy live in [AGENTS.md](../../../AGENTS.md); use this procedure to verify the exact candidate SHA on Linux and Windows without pushing unverified commits.
 
-## When to run
+## Core invariants
 
-Evaluate the **cumulative diff** of the linear integration candidate relative to `main`. Run dual-platform verification when that diff touches any of these contracts:
+- **Exact-SHA discipline:** Assemble the linear candidate first, resolve its full 40-char `TARGET_SHA`, and verify that exact commit on both platforms. Any later rebase, conflict resolution, or fix invalidates the prior green result.
+- **Serialized and read-only:** Run one verification session at a time so leases do not collide. Never edit code, tests, or workflows inside the verification session, and never re-run a failing step to chase flakiness — report the exact failure and log excerpts verbatim.
+- **Single source of truth:** Read `.github/workflows/ci.yml` **from the checked-out `$TARGET_SHA`** and execute every OS-applicable step, env var, and check in order. Never memorize Node, Pi, Playwright, or command lists from past runs (they drift across commits and OSes).
 
-- CI workflow (`.github/workflows/ci.yml`), dependency installation or lockfiles, or test runners/harnesses (`scripts/` edits are a check cue).
-- Process spawning, signals, or process trees; filesystem paths or file locks; Git/worktree handling; persistence, crash recovery, or offline migration.
-- Cross-platform core behavior: Stop/interrupt, disconnect/reconnect recovery, or wire protocol/event-flow changes.
+## Execution flow
 
-Do not trigger based on file count or branch count alone. A one-line Windows path change qualifies; pure docs or comment-only changes run only their applicable local checks in [AGENTS.md](../../../AGENTS.md).
-
-## Ownership and SHA discipline
-
-- Assemble the linear candidate first (single branch or batch), then verify that **exact SHA** once across Linux and Windows.
-- Any subsequent rebase, conflict resolution, or fix invalidates the prior green result — verify the new SHA before fast-forwarding `main`.
-- The lead is pre-authorized to run one serialized, independent **read-only** verification session when an authorized merge matches the trigger criteria. Do not pin verification to a single named worker, and do not run concurrent `agent-box` verification sessions that compete for leases or host proxy rules.
-- **Read-only boundary:** Never edit source code, tests, or workflow files inside the verification session to force green. Report exact failures and logs back to the lead/author.
-
-## `agent-box` workflow mechanics
-
-`.github/workflows/ci.yml` **at the target SHA** is the sole source of truth for versions, environment variables, and commands. Do not duplicate or hardcode Node, Pi, Playwright/Chromium versions, or test sequences from memory.
-
-1. **Pack the exact SHA locally (pushless):**
-   - Resolve `TARGET_SHA=$(git rev-parse <candidate>)`.
-   - Create an ephemeral work directory outside the repository (e.g. `mktemp -d`) containing:
-     - `git bundle create "$WORK/candidate.bundle" "$TARGET_SHA"`
-     - An ephemeral Ed25519 keypair: `ssh-keygen -q -t ed25519 -N '' -C '' -f "$WORK/id_ed25519"`
-     - Strip any key comment when passing `pubkey`: `PUBKEY=$(cut -d' ' -f1-2 "$WORK/id_ed25519.pub")`
-2. **Lease Linux and Windows runners (`agent-box.yml` on ref `agent-box`):**
-   - Dispatch bounded leases (e.g. `minutes=45` or `60`, not the 340-minute default):
-     ```bash
-     gh workflow run agent-box.yml --ref agent-box \
-       -f "lease=<unique-lease-id>" \
-       -f "pubkey=$PUBKEY" \
-       -f "minutes=60" \
-       -f "os=linux"   # or windows
-     ```
-   - Read the Actions run log (`gh run view <run-id> --log`) to obtain the SSH endpoint and record the actual runner OS/image and Node version.
-3. **Transfer and verify the exact SHA on each runner:**
-   - Stream `$WORK/candidate.bundle` over SSH (`cat "$WORK/candidate.bundle" | ssh ... 'cat > ~/yaat.bundle'`), clone/checkout `$TARGET_SHA` into a clean directory, and assert `git rev-parse HEAD == $TARGET_SHA` before running any step.
-4. **Align step-for-step with `.github/workflows/ci.yml` at `$TARGET_SHA`:**
-   - Read `.github/workflows/ci.yml` directly from the checked-out `$TARGET_SHA` and execute every OS-applicable step in order, including environment variables and setup outside `npm run test:ci` (such as Windows pre-checkout Git/temp settings if not already configured by the box, and Linux's Pi install, `npm run check`, Playwright install, and `Prove missing Pi fails closed`).
-   - **Windows shell fidelity:** On Windows, invoke `run:` commands through `pwsh` (matching GitHub Actions `windows-latest` default shell) so PowerShell/`npm.ps1` argument parsing matches hosted CI.
-   - Capture per-step exit codes and wall-clock durations (check against the 10-minute CI job budget, noting setup overhead).
-5. **Fetch logs and clean up unconditionally (`try/finally`):**
-   - Copy failing (or summary) logs back locally before releasing the runner.
-   - On each runner: remove uploaded bundles, scripts, and temporary scratch files, then trigger graceful lease stop with `touch ~/.box/stop` (or `gh run cancel <run-id>` if SSH is unreachable).
-   - Confirm every dispatched `agent-box` run reaches `completed`.
-   - Delete local ephemeral SSH keys, SSH configs, and bundles (`rm -rf "$WORK"`), and remove any temporary Surge/proxy rules if added.
+1. **Pack pushlessly (pass a ref, never a bare SHA):** `git bundle create` rejects a raw 40-char SHA (`Refusing to create empty bundle`). Pack a ref resolving to `$TARGET_SHA` (e.g. `HEAD`, the candidate branch, or a temporary ref) in an ephemeral temp directory outside the repo alongside an ephemeral Ed25519 keypair (strip key comments from `pubkey`).
+2. **Lease bounded runners (`agent-box.yml` on ref `agent-box`):** Dispatch bounded leases (e.g. `minutes=45` or `60`, never the 340-minute default) with `lease`, `pubkey`, `minutes`, and `os` (`linux` / `windows`). Prefer releasing one OS before starting the next when lease headroom is tight. If SSH setup fails (e.g. tunnel startup error) or the `agent-box` branch pins an outdated runner action, cancel the failed lease cleanly and report the blocker instead of looping.
+3. **Assert `HEAD` and run `ci.yml` faithfully:** Transfer the bundle into a clean checkout on the runner and assert `git rev-parse HEAD == $TARGET_SHA` first. On **Windows**, run `run:` steps via `pwsh` (matching hosted `windows-latest` quoting and `npm.ps1` semantics) and confirm `ci.yml`'s pre-checkout Git/temp settings (`core.autocrlf`, `TMP`/`TEMP`) are active. Record runner OS/image, Node version, per-step exit codes, and wall-clock durations against the 10-minute hosted CI budget (noting cold-cache setup overhead).
+4. **Unconditional cleanup (`try/finally`):** Fetch failing or summary logs before stopping each runner. Delete uploaded bundles, scratch checkouts, and temp scripts on the runner, trigger graceful lease stop (`touch ~/.box/stop`, or cancel the Actions run if SSH is unreachable), confirm every dispatched `agent-box` run reaches `completed`, and remove the local ephemeral work directory.
 
 ## Required report
 
-Return a concise report containing:
-
 - **Candidate SHA:** exact 40-char SHA verified on both runners.
-- **Linux result:** runner environment, confirmation of alignment with `ci.yml` at that SHA (including `missing-Pi` fail-closed), pass/fail per step, wall-clock duration, and log excerpts on failure.
-- **Windows result:** runner environment (`pwsh` shell), confirmation of alignment with `ci.yml` at that SHA, pass/fail per step, wall-clock duration vs. 10-minute budget, and log excerpts on failure.
-- **Cleanup confirmation:** all lease run IDs confirmed `completed`, runner temp artifacts removed, local ephemeral keys/bundles deleted, and proxy/Surge rules untouched or restored.
+- **Linux result:** runner OS/Node, step-for-step `ci.yml` alignment at `$TARGET_SHA`, per-step pass/fail and wall-clock durations, plus failure log excerpts.
+- **Windows result:** runner OS/Node/`pwsh`, `ci.yml` alignment at `$TARGET_SHA`, per-step pass/fail and duration vs. the 10-minute budget, plus failure log excerpts.
+- **Cleanup confirmation:** every lease run ID confirmed `completed`, runner scratch deleted, and local ephemeral keys/bundles removed.

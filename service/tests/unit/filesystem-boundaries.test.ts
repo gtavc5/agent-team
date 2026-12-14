@@ -3,10 +3,10 @@ import * as fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { expect, it, onTestFinished } from "vitest";
-import { resolveInstanceDir } from "../../src/storage/layout";
-import { hostPaths } from "../../src/storage/host-paths";
+import { acpProfileLayout, resolveInstanceDir, yaatLayout } from "../../src/storage/layout";
+import { hostAgyOauthTokenPath, hostPaths } from "../../src/storage/host-paths";
 import { checkoutGitEnv } from "./helpers/checkout-git";
-import { databases, legacyFiles, seedFile } from "./helpers/migrate-instance";
+import { seedFile } from "./helpers/fs-test";
 
 it("keeps instance path construction and host tool roots at the storage boundary", () => {
   const root = resolve(__dirname, "../../src");
@@ -43,6 +43,22 @@ it("locates host profiles independently of the instance and honors the Codex ove
   expect(hostPaths({ CODEX_HOME: "custom" }, home).codex).toBe("custom");
 });
 
+it("resolves the host agy token independently from the private ACP home and Pi registry", () => {
+  const home = resolve("host-home");
+  const env = { HOME: home, USERPROFILE: home, GEMINI_HOME: resolve("ignored-gemini-home") };
+  expect(hostAgyOauthTokenPath(env)).toBe(
+    join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
+  );
+  const instance = yaatLayout(resolve("instance"));
+  const profile = acpProfileLayout(instance.piHomeDir);
+  expect(instance.acpGeminiDir).toBe(join(instance.stateDir, "acp-home"));
+  expect(profile.acpGeminiDir).toBe(instance.acpGeminiDir);
+  expect(instance.acpSessionRegistry).toBe(
+    join(instance.piHomeDir, "antigravity-acp-provider", "sessions.json"),
+  );
+  expect(profile.acpSessionRegistry).toBe(instance.acpSessionRegistry);
+});
+
 it("only stages allowlisted source roots; ignores instance data and misplaced artifacts", () => {
   const repo = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "yaat-allowlist-")));
   onTestFinished(() => fs.rmSync(repo, { recursive: true, force: true, maxRetries: 5 }));
@@ -56,13 +72,37 @@ it("only stages allowlisted source roots; ignores instance data and misplaced ar
   expect(ignored.filter((file) => !deleted.has(file))).toEqual([]);
   git(["init", "--quiet", "--template="]);
   fs.cpSync(resolve(__dirname, "../../../.gitignore"), join(repo, ".gitignore"));
-  const routes = [...databases, ...legacyFiles];
+  const routes = [
+    [".agent-team/usage.sqlite", "state/usage.sqlite"],
+    [".agent-team/lifecycle.sqlite", "state/lifecycle.sqlite"],
+    ["telemetry.db", "state/telemetry.db"],
+    [".agent-team/cache/history.db", "cache/history.db"],
+    [".agent-team/cache/history-index.db", "cache/history-index.db"],
+    ["push-vapid.json", "state/push/vapid.json"],
+    ["push-subscriptions.json", "state/push/subscriptions.json"],
+    [".agent-team/projects/pr/notes/keep.md", "projects/pr/notes/keep.md"],
+    [".agent-team/cache/index.json", "cache/index.json"],
+    [".agent-team/cache/settings.json", "cache/commands.json"],
+    [".agent-team/usage-pending/fact.json", "state/usage-pending/fact.json"],
+    [
+      ".agent-team/lifecycle-overflow/workspace/fact.json",
+      "state/lifecycle-pending/workspace/fact.json",
+    ],
+    [".agent-team/debug/debug.json", "logs/debug/debug.json"],
+    [".agent-team/ccpa-proxy-metrics.jsonl", "logs/ccpa-proxy-metrics.jsonl"],
+    [".agent-team/ccpa-proxy-metrics.jsonl.1", "logs/ccpa-proxy-metrics.jsonl.1"],
+    ["uploads/image.png", "state/uploads/image.png"],
+    ["pi-agent-home/settings.json", "state/pi-home/settings.json"],
+    ["logs/server.err.log", "logs/server.err.log"],
+  ] as const;
   const current = `config.toml projects/project/project.json cache/workspaces/workspace.json
     state/telemetry.db-wal state/telemetry.db-shm logs/pi-sessions/ws/session.jsonl
     run/deploy.sock releases/current/server.js`.split(/\s+/);
   const stale = `.agent-team/releases/current/server.js .yaat-runtime-paths .cache/history.db
     .logs/stream.jsonl usage-pricing.json telemetry.db-wal telemetry.db-shm
-    pi-sessions/session.jsonl deploy-control/control.sock`.split(/\s+/);
+    pi-sessions/session.jsonl deploy-control/control.sock
+    .agent-team/logs/workspace/stream.jsonl logs/workspaces/workspace/stream.jsonl
+    .agent-team/logs/unknown.log logs/workspaces/unknown.log`.split(/\s+/);
   const allowed =
     `README.md .oxlintrc.json config.example.toml scripts/new-script.mjs service/src/new-source.ts
     webview/src/new-source.ts`.split(/\s+/);

@@ -121,6 +121,14 @@ export const chatCatalog = {
     en: "Archived {time}. Sending a message restores it.",
     "zh-CN": "已归档（{time}）。发送消息即可恢复。",
   },
+  archivedNoticeSealed: {
+    en: "Archived {time}.",
+    "zh-CN": "已归档（{time}）。",
+  },
+  projectArchivedNotice: {
+    en: "Project archived {time}. Restoring or sending a message restores the project.",
+    "zh-CN": "项目已归档（{time}）。恢复或发送消息即可恢复该项目。",
+  },
   archivedNoticeIdle: {
     en: "Archived {time}, idle for over {days} days. Sending a message restores it.",
     "zh-CN": "已于{time}归档，空闲已超过 {days} 天。发送消息即可恢复。",
@@ -130,6 +138,7 @@ export const chatCatalog = {
   sendMessageStart: { en: "Send a message to start working.", "zh-CN": "发送消息以开始工作。" },
   userFallback: { en: "User", "zh-CN": "用户" },
   jumpQuoted: { en: "Jump to quoted message", "zh-CN": "跳转到引用的消息" },
+  jumpQuotedAside: { en: "Jump to quoted aside reply", "zh-CN": "跳转到引用的旁路回复" },
   jumpQuotedFrom: {
     en: "Jump to quoted message from {author}: {preview}",
     "zh-CN": "跳转到来自 {author} 的引用消息：{preview}",
@@ -373,6 +382,25 @@ export const chatCatalog = {
   close: { en: "Close", "zh-CN": "关闭" },
   retry: { en: "Retry", "zh-CN": "重试" },
   sessionStats: { en: "Session stats", "zh-CN": "会话统计" },
+  sessionContext: { en: "Session context", "zh-CN": "会话上下文" },
+  loadingSessionContext: { en: "Loading session context…", "zh-CN": "正在加载会话上下文…" },
+  sessionContextLoadFailed: {
+    en: "Could not load session context.",
+    "zh-CN": "无法加载会话上下文。",
+  },
+  readyStatus: { en: "Ready", "zh-CN": "就绪" },
+  askAside: { en: "Ask aside", "zh-CN": "旁路提问" },
+  pickModelFirst: { en: "Pick a model first", "zh-CN": "请先选择模型" },
+  loadingChanges: { en: "Loading changes…", "zh-CN": "正在加载更改…" },
+  loadingFiles: { en: "Loading files…", "zh-CN": "正在加载文件…" },
+  changesLoadFailed: {
+    en: "Could not load changes. Check your connection and try again.",
+    "zh-CN": "无法加载更改。请检查连接后重试。",
+  },
+  filesLoadFailed: {
+    en: "Could not load files. Check your connection and try again.",
+    "zh-CN": "无法加载文件。请检查连接后重试。",
+  },
   loadingObjectives: { en: "Loading objectives…", "zh-CN": "正在加载目标…" },
   objectivesLoadFailed: {
     en: "Could not load objectives. Check your connection and try again.",

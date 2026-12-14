@@ -1,7 +1,8 @@
+import { clampGeminiEffort, selectGeminiModelRoute } from "../quota/gemini-pools";
+import { sharedGeminiSlug } from "../../../shared/models";
 import {
-  holdDeadline,
-  isAgentHeld,
-  isRetryPending,
+  isContextClearedMessage,
+  originLabel,
   type AgentHandoffSeed,
   type AsideDividerMeta,
   type AsideInfo,
@@ -12,10 +13,13 @@ import {
   type TurnInput,
   type ManualInputAdmission,
   type WorkspaceInfo,
+  type WorkspaceRateLimit,
   type WorkspaceState,
   type AgentInfo,
   type AgentRuntimeInfo,
   type AgentState,
+  type RetiredAgentSession,
+  MAX_RETIRED_SESSIONS,
   type ProjectLink,
   type MessageOrigin,
   type ForwardRef,
@@ -26,12 +30,14 @@ import {
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
+  INTERRUPTED_REPLY_MARKER,
   clipAsidePreview,
   computeAsideSummary,
-  formatBundleQuotePrompt,
+  formatAsideQuotePrompt,
   type AsideSummaryAgent,
 } from "../../../shared/aside";
 import { isOutstandingSubagentStatus } from "../../../shared/subagent-status";
+import { isCompletedCompactEvent } from "../../../shared/stream-events";
 import { toolCallFor } from "../../../shared/stream-projection";
 import { applyExtensionUi } from "../../../shared/extension-ui";
 import {
@@ -39,7 +45,6 @@ import {
   parseRoomTargets,
   type DiscussionRounds,
 } from "../../../shared/room-targets";
-import { isChineseLanguage } from "../config/i18n";
 import {
   SessionConfig,
   StreamEvent,
@@ -65,6 +70,16 @@ import {
   type SessionEventMeta,
 } from "../session/handle";
 import { HostRegistry } from "../session/host";
+import { inspectSessionFileEvidence } from "../session/session-evidence";
+import { prepareWorkspacePiFork, type PreparedPiFork } from "./aside-fork";
+import {
+  agentEffortLevels,
+  applyEffortChange,
+  isLegacyLocalCommandReply,
+  shouldPersistLocalCommand,
+  tryHandleCommand,
+  type WorkspaceCommandContext,
+} from "./commands";
 import {
   WorkspaceDispatcher,
   canPromoteQueued,
@@ -73,14 +88,7 @@ import {
   makeUserMessage,
 } from "./dispatcher";
 
-import {
-  MODEL_OPTIONS,
-  type ModelOption,
-  backendForModel,
-  defaultEffortForModel,
-  effortLevelsForModel,
-  supportsFastMode,
-} from "../config/presets";
+import { backendForModel, type Backend, type ModelOption } from "../config/presets";
 
 import {
   clearRetry,
@@ -119,14 +127,9 @@ function quoteProvenance(workspaceId: string, source?: QuoteSource): string {
   return `another session ${JSON.stringify(quoteLabel(source.sessionName))} (${project}cwd: ${quoteLabel(source.cwd)})`;
 }
 
-// How the panel names a message's sender (the client's label matches).
-export function originLabel(from: MessageOrigin): string {
-  if (from.role === "lead") return "Lead";
-  if (from.role === "panel") return `Panel · ${from.name}`;
-  return from.role === "peer" ? `${from.name} · lead` : from.name;
-}
-
-type CommandOutcome = string | null;
+// How the panel names a message's sender (canonical format shared with webview).
+export { originLabel };
+export type { PreparedPiFork, WorkspaceRateLimit };
 
 export interface WorkspaceCallbacks extends DispatchCallbacks {
   onStreamEvent: (
@@ -143,12 +146,15 @@ export interface WorkspaceCallbacks extends DispatchCallbacks {
     status: MessageStatus,
     content: string,
     events?: StreamEvent[],
-    patch?: Partial<Pick<Message, "context" | "effort" | "thinking" | "discussion">> & {
+    patch?: Partial<
+      Pick<Message, "context" | "effort" | "thinking" | "discussion" | "interrupted">
+    > & {
       queuedFor?: string | null;
       quote?: MessageQuote | null;
       steering?: boolean;
       canPromote?: boolean;
       pendingDelivery?: Message["pendingDelivery"];
+      aside?: Message["aside"];
     },
   ) => void;
   onLeadTerminal?: (
@@ -177,16 +183,9 @@ export interface WorkspaceCallbacks extends DispatchCallbacks {
   canDispatch?: (ws: Workspace) => boolean;
   onDeployActivity?: () => void;
   trackCleanup?: (work: Promise<void>) => Promise<void>;
-  onRateLimit?: (
-    wsId: string,
-    agentId: string,
-    info: { rateLimitType?: string; resetsAt?: number; turnFinal?: true },
-  ) => void;
+  onRateLimit?: (wsId: string, agentId: string, info: WorkspaceRateLimit) => void;
   onAgentActivity?: (wsId: string, agentId: string, activity: string | null) => void;
   onAgentState?: (wsId: string, agentId: string, state: RunState) => void;
-  // An SDK message the session did not know how to render; logged so a
-  // missing rendering is diagnosable instead of silent.
-  onUnhandled?: (wsId: string, agentId: string, msg: unknown) => void;
   modelOptions?(): ModelOption[];
   piConfig?: () => Partial<SessionConfig>;
   userLanguage?: () => string | undefined;
@@ -254,8 +253,16 @@ export class Workspace {
     this.normalizedCwd =
       normalizedCwd ?? (fs.existsSync(cwd) ? fs.realpathSync.native(cwd) : path.resolve(cwd));
     this.hostRegistry = hostRegistry;
+    // Pre-upgrade saved asides carried a server-side `collapsed` flag; collapse
+    // is client-local now, so strip the legacy key on restore.
     this.aside = aside;
-    this.cachedAsideSummary = aside?.summary;
+    if (this.aside && "collapsed" in this.aside) {
+      const { collapsed: _legacyCollapsed, ...rest } = this.aside as AsideState & {
+        collapsed?: unknown;
+      };
+      this.aside = rest;
+    }
+    this.cachedAsideSummary = this.aside?.summary;
     this.createdAt = Date.now();
     this.lastActivityAt = this.createdAt;
     this.cb = cb;
@@ -295,52 +302,44 @@ export class Workspace {
     return this.archivedAt !== null;
   }
 
+  // Workspace has no active or blocked dispatch, no agent waiting on background
+  // tasks, and no unsettled transcript inputs/replies (archive & idle boundary).
   get isIdle(): boolean {
     if (this.dispatcher.hasAutomaticInputs) return false;
     for (const a of this.agents.values()) {
       if (this.dispatcher.dispatchHeld(a)) return false;
       if (this.agentState(a) === "waiting") return false;
     }
-    return !this.messages.some(
-      (m) =>
-        m.status === "queued" ||
-        m.status === "streaming" ||
-        m.status === "starting" ||
-        m.status === "dispatching",
-    );
+    return !this.messages.some((m) => isUnsettledMessageStatus(m.status));
   }
 
   // Nothing will run here until a message arrives: no turn, queued message,
-  // background task, scheduled wake-up or rate-limit pause.
+  // background task, scheduled wake-up or rate-limit/spacing pause.
   get isQuiet(): boolean {
     if (!this.isIdle) return false;
     const now = Date.now();
     for (const a of this.agents.values()) {
       if (this.agentState(a) !== "idle") return false;
-      if (isAgentHeld(a.dispatch.hold, now)) return false;
+      if (this.dispatcher.held(a, now)) return false;
     }
     return true;
   }
 
+  // Classifies why a staged service cutover must wait on this workspace.
   get deployBusyReason(): string | undefined {
     if (this.disposed) return undefined;
     if (this.hasPendingDialogs) return "pending_dialog";
     if (!this.isIdle) {
-      if (
-        this.messages.some(
-          (m) => m.status === "streaming" || m.status === "starting" || m.status === "dispatching",
-        )
-      )
-        return "active_turn";
+      if (this.messages.some((m) => isInFlightMessageStatus(m.status))) return "active_turn";
       return this.messages.some((m) => m.status === "queued") ? "queued_messages" : "agent_busy";
     }
     if (!this.isQuiet) {
       const now = Date.now();
-      return [...this.agents.values()].some((a) => isAgentHeld(a.dispatch.hold, now))
+      return [...this.agents.values()].some((a) => this.dispatcher.held(a, now))
         ? "rate_limit_hold"
         : "background_task";
     }
-    return [...this.agents.values()].some((entry) => entry.session.deployBusy || entry.session.wake)
+    return [...this.agents.values()].some((entry) => entry.session.deployBusy)
       ? "session_busy"
       : undefined;
   }
@@ -463,8 +462,7 @@ export class Workspace {
     for (const a of this.agents.values()) {
       a.turns.pendingFailures = [];
       if (!isLeadInput(this.messages.find((m) => m.id === a.turns.input?.id)?.from)) continue;
-      this.dispatcher.dropRetry(a);
-      a.dispatch.lastEnvelope = undefined;
+      this.dispatcher.dropRetry(a, true);
     }
   }
 
@@ -494,20 +492,15 @@ export class Workspace {
   }
 
   isRetryPending(agentId: string): boolean {
-    const entry = this.agents.get(agentId);
-    return !!entry && isRetryPending(entry.dispatch.hold);
+    return this.dispatcher.isRetryPending(agentId);
   }
 
   retryDeadline(agentId: string): number | undefined {
-    const entry = this.agents.get(agentId);
-    return entry && isRetryPending(entry.dispatch.hold)
-      ? holdDeadline(entry.dispatch.hold)
-      : undefined;
+    return this.dispatcher.retryDeadline(agentId);
   }
 
   clearRetry(agentId: string): void {
-    const entry = this.agents.get(agentId);
-    if (entry) this.dispatcher.dropRetry(entry);
+    this.dispatcher.clearRetry(agentId);
   }
 
   // Encapsulates rate-limit pause admission so server/ never mutates AgentEntry internals.
@@ -515,33 +508,47 @@ export class Workspace {
     agentId: string,
     until: number,
     now = Date.now(),
+    retryPhysical?: string,
   ): { hasEnvelope: boolean } | null {
-    const entry = this.agents.get(agentId);
-    if (!entry) return null;
-    if (
-      !entry.live.currentMsg &&
-      entry.dispatch.phase.kind === "idle" &&
-      !isRetryPending(entry.dispatch.hold)
-    ) {
-      entry.dispatch.lastEnvelope = undefined;
-    }
-    if (isRetryPending(entry.dispatch.hold) && (holdDeadline(entry.dispatch.hold) ?? 0) > now) {
-      return null;
-    }
-    this.dispatcher.pauseAgent(agentId, until, true);
-    const hasEnvelope =
-      entry.dispatch.hold.kind === "rate_limit_retry" && !!entry.dispatch.hold.envelope;
-    return { hasEnvelope };
+    return this.dispatcher.scheduleRateLimitPause(agentId, until, now, retryPhysical);
   }
 
+  // Per-agent project dispatch occupancy: running turn, active hold/retry, or
+  // queued/active delivery owned by DeliveryQueue.
   isAgentOccupied(agentId: string, now = Date.now()): boolean {
     const entry = this.agents.get(agentId);
     if (!entry) return true;
     return (
       entry.session.isRunning ||
-      isAgentHeld(entry.dispatch.hold, now) ||
+      this.dispatcher.held(entry, now) ||
       this.dispatcher.hasActiveForAgent(agentId)
     );
+  }
+
+  // Strict warm-fork fence for Aside branching: any live turn, compaction,
+  // non-idle session/live runState, unsettled message, non-idle dispatch phase,
+  // pending retry, or stopped last input downgrades branching to cold disk-only.
+  isAgentBusyForFork(agentId: string): boolean {
+    const entry = this.agents.get(agentId);
+    if (!entry) return true;
+    return (
+      entry.session.isRunning ||
+      Boolean(entry.session.isCompacting) ||
+      (entry.live.runState !== undefined && entry.live.runState !== "idle") ||
+      (entry.session.runState !== undefined && entry.session.runState !== "idle") ||
+      Boolean(entry.live.currentMsg) ||
+      this.dispatcher.isBusyForFork(entry) ||
+      Boolean(entry.turns.input?.stopped) ||
+      this.messages.some(
+        (m) =>
+          (m.agentId === entry.info.id && m.status === "streaming") ||
+          (m.queuedFor === entry.info.id && isUnsettledMessageStatus(m.status)),
+      )
+    );
+  }
+
+  preparePiFork(anchorMsg: Message, requestedModel: string): PreparedPiFork {
+    return prepareWorkspacePiFork(this, anchorMsg, requestedModel);
   }
 
   agentInput(agentId: string): TurnInput | undefined {
@@ -608,6 +615,9 @@ export class Workspace {
         ? {
             queuedFor: msg.queuedFor ?? null,
             steering: msg.steering ?? false,
+            // Rebuilt aside metadata (included) rides every input update so
+            // a live client matches a fresh snapshot.
+            ...(msg.aside && { aside: msg.aside }),
             ...(canPromoteQueued(msg, { unreported: this.projectLink?.unreported }) && {
               canPromote: true,
             }),
@@ -620,7 +630,9 @@ export class Workspace {
   private finishMessage(
     msg: Message,
     status: MessageStatus,
-    patch?: Partial<Pick<Message, "context" | "effort" | "thinking" | "discussion">>,
+    patch?: Partial<
+      Pick<Message, "context" | "effort" | "thinking" | "discussion" | "interrupted">
+    >,
   ): void {
     this.finished(msg, status, msg.content, msg.events, patch);
   }
@@ -668,7 +680,7 @@ export class Workspace {
 
   private pushSystemMessage(
     content: string,
-    extra?: Pick<Message, "agentId" | "events" | "context">,
+    extra?: Pick<Message, "agentId" | "events" | "context" | "systemKind">,
   ): void {
     const msg: Message = definedFields({
       id: genId("msg"),
@@ -679,6 +691,7 @@ export class Workspace {
       status: "done",
       events: extra?.events ?? undefined,
       context: extra?.context,
+      systemKind: extra?.systemKind,
     });
     this.pushMessage(msg);
   }
@@ -687,7 +700,13 @@ export class Workspace {
     const session = this.agents.get(agentId)?.session;
     const config = session?.nextTurnOptions ?? session?.getState().config;
     const effort = config?.effort ?? session?.effectiveEffort ?? undefined;
-    const model = config?.model ?? this.agents.get(agentId)?.info.model;
+    const entry = this.agents.get(agentId);
+    const model =
+      this.dispatcher.geminiLogicalModel(entry) ??
+      (entry && this.cb?.geminiPools && sharedGeminiSlug(entry.info.model)
+        ? entry.info.model
+        : config?.model) ??
+      entry?.info.model;
     const timestamp = Date.now();
     return definedFields({
       id: genId("msg"),
@@ -705,18 +724,19 @@ export class Workspace {
     });
   }
 
-  // A reply no result will finish: done as it stands, and clients told.
-  private settle(msg: Message): void {
+  // A reply no result will finish: settled as it stands, and clients told.
+  private settle(msg: Message, status: MessageStatus = "done"): void {
     if (msg.status !== "streaming") return;
-    msg.status = "done";
+    msg.status = status;
     clearLiveTiming(msg);
-    this.finishMessage(msg, "done");
+    this.finishMessage(msg, status, msg.interrupted ? { interrupted: true } : undefined);
   }
 
   // Every reply of the agent left streaming that no running turn will finish.
-  private settleStale(entry: AgentEntry): void {
+  private settleStale(entry: AgentEntry, status: MessageStatus = "done"): void {
     const live = entry.session.isRunning ? entry.live.currentMsg : null;
-    for (const m of this.messages) if (m.agentId === entry.info.id && m !== live) this.settle(m);
+    for (const m of this.messages)
+      if (m.agentId === entry.info.id && m !== live) this.settle(m, status);
     if (entry.live.currentMsg && !live) {
       entry.live.currentMsg = null;
       this.endedTurn(entry);
@@ -725,13 +745,17 @@ export class Workspace {
 
   private ensureAgentMsg(entry: AgentEntry): Message {
     if (!entry.live.currentMsg) {
-      const opening = this.dispatcher.opening(entry);
-      // A turn the CLI started itself: no prompt of ours to retry, unless
-      // one is still waiting for its retry.
-      if (opening) this.dispatcher.replyOpened(entry);
-      else if (!isRetryPending(entry.dispatch.hold)) entry.dispatch.lastEnvelope = undefined;
+      const opening = this.dispatcher.replyOpened(entry);
       entry.live.currentMsg = this.makeAgentMsg(entry.info.id);
       if (opening?.replyTo) entry.live.currentMsg.replyTo = opening.replyTo;
+      else if (opening?.envelope.inputId) {
+        // Automatic replay re-sends the original envelope with no input row
+        // attached: link the reply to that original input (without
+        // re-admitting it) so its aside context counts as seen once this
+        // reply finishes done.
+        const originalId = opening.envelope.inputId;
+        if (this.findMessage(originalId)) entry.live.currentMsg.replyTo = originalId;
+      }
       if (entry.discussionTurn) entry.live.currentMsg.discussion = entry.discussionTurn.label;
       entry.turns.input?.replies.push(entry.live.currentMsg.id);
       this.pushMessage(entry.live.currentMsg);
@@ -784,6 +808,7 @@ export class Workspace {
       if (!entry) return;
       const contextPending = meta?.contextPending;
       const limit = meta?.limit;
+      const rateLimit = limit ?? meta?.rateLimit;
       const isolation = meta?.isolation;
       const caps = sessionCapabilities(entry.session);
       const opening = this.dispatcher.opening(entry);
@@ -823,12 +848,11 @@ export class Workspace {
               e.subagent?.taskId === taskId,
             agentId,
           )?.message;
-        if (owner && (owner !== entry.live.currentMsg || enrichment)) {
+        if (owner) {
           this.streamSubagent(owner, event);
           if (enrichment || event.kind === "subagent_done") this.cb?.onSaveNow?.();
-          return;
         }
-        if (enrichment) return;
+        return;
       }
 
       const batch = this.leadOutage?.agentId === agentId && this.leadOutage.batch;
@@ -887,8 +911,6 @@ export class Workspace {
           this.pushSystemMessage(event.content);
           return;
         }
-        // A card update whose card is in no loaded message (see above).
-        if (event.kind === "subagent_progress" || event.kind === "subagent_done") return;
         // A task no turn of ours started: its card gets a reply of its own,
         // finished at once; its updates find it like any finished card's.
         if (event.kind === "subagent_start") {
@@ -934,12 +956,18 @@ export class Workspace {
           // visible event is a failure (CLI crash, network drop, spawn
           // problem) — render a diagnostic instead of a silent empty bubble.
           if (event.interrupted) {
-            currentMsg.content = withInterrupted(currentMsg.content);
+            markInterrupted(currentMsg);
           } else if (!currentMsg.content.trim() && !(currentMsg.events ?? []).length) {
             currentMsg.content =
               "*(no output — the session ended without producing anything; check network/credentials or server logs)*";
           }
-          currentMsg.status = "done";
+          // Pi abort() emits this interrupted result synchronously, before
+          // finalizeAbort can settle a restart as outcome_unknown.
+          const terminalStatus: MessageStatus =
+            this.aside && event.interrupted && entry.live.abortingBy === "restart"
+              ? "outcome_unknown"
+              : "done";
+          currentMsg.status = terminalStatus;
           clearLiveTiming(currentMsg);
           // The retry succeeded; "API retry 2/10 in 5s" is no longer true.
           clearRetry(currentMsg, event);
@@ -949,27 +977,18 @@ export class Workspace {
           this.dispatcher.finishRoomTurn(entry, currentMsg, !!event.interrupted);
           this.finishMessage(
             currentMsg,
-            "done",
+            terminalStatus,
             definedFields({
               context: currentMsg.context,
               effort: event.effort || undefined,
               thinking: event.thinking || undefined,
               discussion: currentMsg.discussion,
+              interrupted: currentMsg.interrupted,
             }),
           );
           if (!currentMsg.discussion)
             this.cb?.onLeadTerminal?.(this, entry.info.id, currentMsg, !!event.interrupted, true);
-          // A turn the model answered while a retry waits (a wake-up, a
-          // task's report): the limit is over. That turn saw the cut prompt,
-          // so the retry carries on rather than sending it again, and now.
-          if (entry.dispatch.hold.kind === "rate_limit_retry" && answered(currentMsg)) {
-            entry.dispatch.lastEnvelope = undefined;
-            entry.dispatch.hold = {
-              kind: "rate_limit_retry",
-              until: Date.now(),
-              envelope: undefined,
-            };
-          }
+          if (answered(currentMsg)) this.dispatcher.onTurnAnswered(entry, true);
         } else {
           this.dispatcher.finishRoomTurn(entry);
         }
@@ -984,26 +1003,34 @@ export class Workspace {
         // another failed turn. A usage-limit error awaiting retry is not final.
         const activeTurn =
           entry.live.currentMsg || (opening ? !opening.replied : entry.live.lastStreamAt != null);
+        const rateLimitEligible = activeTurn || this.dispatcher.hasGeminiTurn(entry);
         const input = entry.turns.input;
         const msg = this.ensureAgentMsg(entry);
         const from = input && this.findMessage(input.id)?.from;
         // Classify before the server announces and persists the recovery mode.
         // The refusal remains in the transcript; only its exact final span is
         // omitted from the progress check. Tools/thinking and earlier text count.
-        const confirmed =
-          limit &&
-          limit.resetsAt * 1000 > Date.now() &&
+        const retry =
+          rateLimit &&
+          rateLimitEligible &&
           this.dispatcher.isWritable() &&
           !input?.stopped &&
-          !entry.discussionTurn;
-        const refusal = isolation?.refusalText ?? limit?.refusalText;
+          !entry.discussionTurn
+            ? this.dispatcher.planTurnLimit(entry, rateLimit)
+            : undefined;
+        const confirmed = !!retry;
+        const refusal =
+          isolation?.refusalText ??
+          (rateLimit && "refusalText" in rateLimit && typeof rateLimit.refusalText === "string"
+            ? rateLimit.refusalText
+            : undefined);
         const progress = answered(
           msg,
           refusal && msg.content.endsWith(refusal)
             ? msg.content.slice(0, -refusal.length)
             : msg.content,
         );
-        if (confirmed && progress) entry.dispatch.lastEnvelope = undefined;
+        if (confirmed && progress) this.dispatcher.clearLastEnvelope(entry);
         const recovery =
           isolation && this.dispatcher.handleProcessIsolation(entry, isolation, progress);
         if (recovery?.repeated)
@@ -1017,22 +1044,15 @@ export class Workspace {
           input &&
           !input.stopped &&
           !confirmed &&
-          !isRetryPending(entry.dispatch.hold) &&
+          !this.dispatcher.hasPendingRetry(entry) &&
           this.projectLink?.role === "worker" &&
           !this.projectLink.unreported &&
           isLeadInput(from);
         if (failedWorkerTurn) {
           entry.turns.pendingFailures.push({ inputId: input.id, replyId: msg.id });
         }
-        // The model saw the prompt a waiting retry would send: it carries on.
-        if (
-          !confirmed &&
-          !isolation &&
-          entry.dispatch.hold.kind === "rate_limit_retry" &&
-          answered(msg)
-        ) {
-          entry.dispatch.lastEnvelope = undefined;
-          entry.dispatch.hold = { ...entry.dispatch.hold, envelope: undefined };
+        if (!confirmed && !isolation && answered(msg)) {
+          this.dispatcher.onTurnAnswered(entry, false);
         }
         msg.status = "error";
         this.recordResult("failed");
@@ -1043,8 +1063,7 @@ export class Workspace {
           contentOffset: msg.content.length,
         });
         this.touch([msg.id]);
-        if (confirmed)
-          this.cb?.onRateLimit?.(this.id, agentId, { resetsAt: limit.resetsAt, turnFinal: true });
+        if (retry) this.cb?.onRateLimit?.(this.id, agentId, retry);
         this.streamed(msg, projected);
         this.finishMessage(msg, "error", definedFields({ context: msg.context }));
         if (!msg.discussion)
@@ -1063,10 +1082,6 @@ export class Workspace {
       }
 
       const msg = this.ensureAgentMsg(entry);
-      if (event.kind === "subagent_progress" || event.kind === "subagent_done") {
-        this.streamSubagent(msg, event);
-        return;
-      }
       const { owner, projected } = projectReplyEvent(this.messages, msg, event);
       if (owner === msg && event.kind === "compact" && event.context !== undefined) {
         this.updateLastContext(entry, event.context);
@@ -1085,10 +1100,17 @@ export class Workspace {
     info: AgentInfo,
     session: HostSessionHandle,
     handler: AgentEntry["handler"],
+    persisted?: Pick<AgentState, "clearCount" | "retiredSessions">,
   ): AgentEntry {
     return {
       info,
       session,
+      clearCount: persisted?.clearCount ?? 0,
+      retiredSessions:
+        persisted?.retiredSessions?.map((retired) => ({
+          ...retired,
+          ...(retired.acpSessionIds && { acpSessionIds: [...retired.acpSessionIds] }),
+        })) ?? [],
       handler,
       live: {
         currentMsg: null,
@@ -1096,10 +1118,7 @@ export class Workspace {
         networkWaiting: false,
         context: { resolved: false, revision: 0 },
       },
-      dispatch: {
-        phase: { kind: "idle" },
-        hold: { kind: "none" },
-      },
+      dispatch: WorkspaceDispatcher.initialState(),
       turns: {
         pendingFailures: [],
       },
@@ -1117,8 +1136,13 @@ export class Workspace {
     avatar: string,
     color: string,
     config: Partial<SessionConfig>,
-    account?: string,
-    options?: { announce?: boolean; announceText?: string; handoff?: AgentHandoffSeed },
+    options?: {
+      announce?: boolean;
+      announceText?: string;
+      handoff?: AgentHandoffSeed;
+      // Pre-materialized Pi session to resume on first send (aside fork).
+      initialSession?: { sessionId: string; sessionFile: string };
+    },
   ): AgentInfo {
     const host = this.hostRegistry.get(this.hostId);
     if (!host) throw new Error(`Host not found: ${this.hostId}`);
@@ -1134,13 +1158,22 @@ export class Workspace {
       avatar,
       color,
       isDefault,
-      account,
       ...(options?.handoff && { handoff: options.handoff }),
     };
+    const selected = this.selectGeminiModel(
+      model,
+      undefined,
+      Boolean(this.aside || config.readOnly),
+    );
     const session = host.createSession(id, {
       cwd: this.cwd,
       model,
       ...config,
+      ...(options?.initialSession ? { initialSession: options.initialSession } : undefined),
+      ...(selected && {
+        model: selected.model,
+        effort: clampGeminiEffort(selected.model, config.effort),
+      }),
       ...(this.aside ? { readOnly: true } : undefined),
       ...this.sessionStorage(),
     });
@@ -1191,6 +1224,7 @@ export class Workspace {
     });
     session.on("thinking_levels", () => updateAgent(true));
     session.on("effort_preset_cleared", () => updateAgent(false));
+    session.on("config_applied", () => updateAgent(false));
     this.dispatcher.attachSession(agentId, session);
     session.on("extension_ui", ({ processGeneration, change }: ExtensionUiEvent) => {
       const entry = this.agents.get(agentId);
@@ -1234,7 +1268,6 @@ export class Workspace {
       updateAgent(true);
     });
     session.on("compaction_changed", () => updateAgent(true));
-    session.on("wake", () => updateAgent(true));
     session.on("runState", (state: RunState) => {
       const entry = this.agents.get(agentId);
       if (entry) {
@@ -1247,12 +1280,11 @@ export class Workspace {
       }
       if (entry?.turns.input) {
         if (state === "working") delete entry.turns.input.stopped;
-        if (state === "waiting" || state === "sleeping") entry.turns.input.waiting = true;
+        if (state === "waiting") entry.turns.input.waiting = true;
         else delete entry.turns.input.waiting;
       }
       if (state !== "idle") this.cb?.onDeployActivity?.();
       this.cb?.onAgentState?.(this.id, agentId, state);
-      // The pending wake-up (and its time) comes and goes with the state.
       if (entry) this.cb?.onAgentUpdated?.(this.id, this.agentInfo(entry), true);
       // A turn a session's abort ended has no terminal event; this is the
       // one signal that the queue may move.
@@ -1262,9 +1294,6 @@ export class Workspace {
       const entry = this.agents.get(agentId);
       if (entry) entry.live.activity = activity;
       this.cb?.onAgentActivity?.(this.id, agentId, activity);
-    });
-    session.on("unhandled", (msg: unknown) => {
-      this.cb?.onUnhandled?.(this.id, agentId, msg);
     });
     return handler;
   }
@@ -1343,70 +1372,6 @@ export class Workspace {
     return first.done ? null : first.value;
   }
 
-  // A slash command handled here answers locally; other commands go to the backend.
-  private isZh(): boolean {
-    return isChineseLanguage(this.cb?.userLanguage?.());
-  }
-
-  private tryHandleCommand(text: string, agent: AgentEntry): CommandOutcome | Promise<string> {
-    const zh = this.isZh();
-    if (text === "/usage" || text === "/cost") {
-      return (
-        agent.session
-          .getUsageInfo?.()
-          .then((data) => (data ? formatUsageInfo(data, zh) : noActiveSession(zh))) ??
-        noActiveSession(zh)
-      );
-    }
-    if (text === "/context") {
-      return formatContextUsage(this.lastContext(agent), agent.info.model, zh);
-    }
-    if (text === "/effort" || text.startsWith("/effort ")) {
-      return this.handleEffortCommand(text.slice("/effort".length).trim(), agent);
-    }
-    if (text === "/model" || text.startsWith("/model ")) {
-      return this.handleModelCommand(text.slice("/model".length).trim(), agent);
-    }
-    if (text === "/fast" || text.startsWith("/fast ")) {
-      return this.handleFastCommand(text.slice("/fast".length).trim(), agent);
-    }
-    if (text === "/goal" || text.startsWith("/goal "))
-      return zh ? "/goal 已停用。" : "/goal is disabled.";
-    return null;
-  }
-
-  private handleFastCommand(arg: string, agent: AgentEntry): string {
-    const zh = this.isZh();
-    const model = agent.info.model;
-    const name = agent.info.name;
-    if (!supportsFastMode(model) || !agent.session.setFastMode) {
-      return zh
-        ? `**${name}**（${model}）不支持快速模式。`
-        : `**${name}** (${model}) does not support fast mode.`;
-    }
-    const current = Boolean(agent.session.getState().config.fast);
-    const want = arg === "" ? !current : arg.toLowerCase();
-    if (want !== true && want !== false && want !== "on" && want !== "off") {
-      return zh
-        ? `用法：\`/fast [on|off]\` —— **${name}** 当前的快速模式为 **${current ? "开启" : "关闭"}**。`
-        : `Usage: \`/fast [on|off]\` — fast mode in this session for **${name}** is currently **${current ? "on" : "off"}**.`;
-    }
-    const on = want === true || want === "on";
-    if (on === current) {
-      return zh
-        ? `**${name}** 的快速模式已是 **${on ? "开启" : "关闭"}** 状态。`
-        : `Fast mode in this session for **${name}** is already **${on ? "on" : "off"}**.`;
-    }
-    agent.session.setFastMode(on);
-    this.cb?.onAgentUpdated?.(this.id, this.agentInfo(agent));
-    if (zh) {
-      const cost = on ? "响应更快，消耗更高。" : "";
-      return `**${name}** 的快速模式已 **${on ? "开启" : "关闭"}**。${cost}${this.appliesWhen(agent)}`;
-    }
-    const cost = on ? " Faster responses at higher usage." : "";
-    return `Fast mode in this session for **${name}** turned **${on ? "on" : "off"}**.${cost} ${this.appliesWhen(agent)}`;
-  }
-
   private canSwitchBackend(agent: AgentEntry, state: SessionState): boolean {
     return (
       this.messagesLoaded &&
@@ -1434,215 +1399,68 @@ export class Workspace {
     );
   }
 
-  private handleModelCommand(arg: string, agent: AgentEntry): string {
-    const zh = this.isZh();
-    const { name, model: current } = agent.info;
-    const state = agent.session.getState();
-    const backend =
-      state.config.backend === "pi" || state.config.backend === "codex"
-        ? state.config.backend
-        : backendForModel(current);
-    const canSwitchBackend = this.canSwitchBackend(agent, state);
-    const catalog: ModelOption[] = this.cb?.modelOptions?.() ?? [
-      ...MODEL_OPTIONS,
-      ...(agent.session.getAvailableModels?.() ?? [])
-        .filter((m) => !MODEL_OPTIONS.some((preset) => preset.id === m.id))
-        .map((m) => ({ id: m.id, label: m.name ?? m.id, backend: "pi" as const })),
-    ];
-    const choices = canSwitchBackend ? catalog : catalog.filter((m) => m.backend === backend);
-    const label = (id: string) => choices.find((m) => m.id === id)?.label ?? id;
-    if (!arg) {
-      const choiceList = choices
-        .map((m) => (m.id === current ? `**${m.id}**` : `\`${m.id}\``))
-        .join(" · ");
-      if (zh) {
-        return [
-          `**${name}** 当前使用 **${label(current)}**（\`${current}\`）。`,
-          `可用模型：${choiceList}`,
-          "",
-          canSwitchBackend
-            ? "使用 `/model <id>` 切换模型（首轮对话前也支持跨后端切换）。"
-            : "使用 `/model <id>` 切换模型，对话上下文会保留。",
-        ].join("\n");
-      }
-      return [
-        `**${name}** runs on **${label(current)}** (\`${current}\`).`,
-        `Available: ${choiceList}`,
-        "",
-        canSwitchBackend
-          ? "Use `/model <id>` to switch, including to another backend before the first turn."
-          : "Use `/model <id>` to switch; the conversation carries over.",
-      ].join("\n");
-    }
-    const next = arg;
-    if (next === current) {
-      return zh
-        ? `**${name}** 当前已在使用 **${label(current)}**。`
-        : `**${name}** already runs on **${label(current)}**.`;
-    }
-    const target = catalog.find((m) => m.id === next);
-    const nextBackend = target?.backend ?? backendForModel(next);
-    const crossesBackend = backend !== nextBackend;
-    if (crossesBackend && !canSwitchBackend) {
-      if (zh) {
-        const [kind, of] = {
-          pi: ["Pi 会话", "Pi"],
-          codex: ["Codex 对话", "Codex"],
-        }[backend];
-        return `**${name}** 无法切换到 \`${next}\`：${kind}只能继续使用 ${of} 模型。`;
-      }
-      const [kind, of] = {
-        pi: ["Pi session", "Pi"],
-        codex: ["Codex thread", "Codex"],
-      }[backend];
-      return `**${name}** cannot move to \`${next}\`: a ${kind} continues only on a ${of} model.`;
-    }
-    if (crossesBackend && !target) {
-      return zh ? `\`${next}\` 不在模型列表中。` : `\`${next}\` is not in the model list.`;
-    }
-    if (!crossesBackend && !agent.session.setModel) {
-      return zh
-        ? `**${name}** 不支持切换模型；请改用添加使用 \`${next}\` 的新 Agent。`
-        : `**${name}** cannot switch models; add an agent on \`${next}\` instead.`;
-    }
-
-    const declared = crossesBackend
-      ? effortLevelsForModel(next, catalog)
-      : this.effortLevels(agent, next);
-    const effort = state.config.effort;
-    const fallback = target?.effort ?? target?.defaultEffort ?? defaultEffortForModel(next);
-    const keep =
-      effort && declared?.includes(effort)
-        ? effort
-        : fallback && declared?.includes(fallback) !== false
-          ? fallback
-          : undefined;
-    const fast = Boolean(state.config.fast) && supportsFastMode(next);
-    if (crossesBackend) {
-      const host = this.hostRegistry.get(this.hostId);
-      if (!host?.connected || !host.replaceSession) {
-        return zh ? `主机未连接：${this.hostId}` : `Host not connected: ${this.hostId}`;
-      }
-      const session = host.replaceSession(agent.info.id, {
-        ...state.config,
-        ...(nextBackend === "pi" && this.cb?.piConfig?.()),
-        backend: nextBackend,
-        model: next,
-        effort: keep,
-        fast,
-        ...this.sessionStorage(),
-      });
-      this.clearProgressTimer(agent);
-      this.dispatcher.clearTimers(agent);
-      agent.session = session;
-      agent.handler = this.attachSession(agent.info.id, session);
-      agent.live.runState = undefined;
-      agent.live.activity = null;
-      this.cb?.onSessionReplaced?.(this, session);
-      this.cb?.onCommandsUpdate?.(agent.info.id, session.getCommands?.() ?? []);
-    } else {
-      agent.session.setModel!(next, keep, fast);
-    }
-    agent.info.model = next;
-    this.cb?.onAgentUpdated?.(this.id, this.agentInfo(agent));
-    const known = choices.some((m) => m.id === next);
-    if (zh) {
-      return [
-        `**${name}** 已从 ${label(current)} 切换到 **${label(next)}**${crossesBackend ? "。" : "（对话上下文保留）。"}${this.appliesWhen(agent)}`,
-        ...(known
-          ? []
-          : ["", `\`${next}\` 不在模型列表中：若 CLI 无法识别该模型，下一轮对话将失败。`]),
-      ].join("\n");
-    }
-    return [
-      `**${name}** moves from ${label(current)} to **${label(next)}**${crossesBackend ? "." : "; the conversation carries over."} ${this.appliesWhen(agent)}`,
-      ...(known
-        ? []
-        : [
-            "",
-            `\`${next}\` is not in the model list: if the CLI does not know it, the next turn fails.`,
-          ]),
-    ].join("\n");
+  private selectGeminiModel(logicalModel: string, preferredPhysical?: string, readOnly?: boolean) {
+    return selectGeminiModelRoute(this.cb?.geminiPools, logicalModel, {
+      preferredPhysical,
+      readOnly: Boolean(this.aside || readOnly),
+    });
   }
 
-  private effortLevels(agent: AgentEntry, model: string) {
-    return (
-      agent.session.getAvailableThinkingLevels?.(model) ??
-      effortLevelsForModel(model, this.cb?.modelOptions?.())
-    );
+  private replaceBackendSession(
+    agent: AgentEntry,
+    params: {
+      stateConfig: SessionConfig;
+      nextBackend: Backend;
+      model: string;
+      effort: string | undefined;
+      fast: boolean;
+    },
+  ): string | undefined {
+    const host = this.hostRegistry.get(this.hostId);
+    if (!host?.connected || !host.replaceSession) return `Host not connected: ${this.hostId}`;
+    const session = host.replaceSession(agent.info.id, {
+      ...params.stateConfig,
+      ...(params.nextBackend === "pi" && this.cb?.piConfig?.()),
+      backend: params.nextBackend,
+      model: params.model,
+      effort: params.effort,
+      fast: params.fast,
+      ...this.sessionStorage(),
+    });
+    this.clearProgressTimer(agent);
+    this.dispatcher.clearTimers(agent);
+    agent.session = session;
+    agent.handler = this.attachSession(agent.info.id, session);
+    agent.live.runState = undefined;
+    agent.live.activity = null;
+    this.cb?.onSessionReplaced?.(this, session);
+    this.cb?.onCommandsUpdate?.(agent.info.id, session.getCommands?.() ?? []);
+    return undefined;
   }
 
-  private handleEffortCommand(arg: string, agent: AgentEntry): string {
-    const zh = this.isZh();
-    const model = agent.info.model;
-    const levels = this.effortLevels(agent, model);
-    if (!levels) {
-      return zh
-        ? `${model} 的推理强度档位尚未就绪。`
-        : `Effort levels for ${model} are not yet known.`;
-    }
-    if (levels.length === 0) {
-      return zh
-        ? `**${agent.info.name}**（${model}）不支持调节推理强度。`
-        : `**${agent.info.name}** (${model}) does not support effort levels.`;
-    }
-
-    const current = agent.session.getState().config.effort;
-    const levelList = levels.map((l) => (l === current ? `**${l}**` : `\`${l}\``)).join(" · ");
-
-    if (!arg) {
-      if (zh) {
-        return [
-          `**${agent.info.name}**（${model}）`,
-          `当前推理强度：${current ?? "*（默认）*"}`,
-          `可用档位：${levelList}`,
-          "",
-          "使用 `/effort <level>` 修改推理强度。",
-        ].join("\n");
-      }
-      return [
-        `**${agent.info.name}** (${model})`,
-        `Effort: ${current ?? "*(default)*"}`,
-        `Available: ${levelList}`,
-        "",
-        "Use `/effort <level>` to change it.",
-      ].join("\n");
-    }
-
-    const level = arg.toLowerCase();
-    if (!levels.includes(level)) {
-      return zh
-        ? `${model} 不支持推理强度 \`${arg}\`。可用档位：${levelList}`
-        : `Invalid effort level \`${arg}\` for ${model}. Available: ${levelList}`;
-    }
-    if (level === current) {
-      return zh
-        ? `**${agent.info.name}** 的推理强度已是 **${level}**。`
-        : `Effort for **${agent.info.name}** is already **${level}**.`;
-    }
-    if (!agent.session.setEffort) {
-      return zh
-        ? `**${agent.info.name}** 不支持修改推理强度。`
-        : `**${agent.info.name}** does not support changing the effort level.`;
-    }
-
-    agent.session.setEffort(level);
-    this.cb?.onAgentUpdated?.(this.id, this.agentInfo(agent));
-    if (zh) {
-      return `**${agent.info.name}** 的推理强度已设为 **${level}**${current ? `（原为 ${current}）` : ""}。${this.appliesWhen(agent)}`;
-    }
-    return `Effort for **${agent.info.name}** set to **${level}**${current ? ` (was ${current})` : ""}. ${this.appliesWhen(agent)}`;
+  private commandContext(): WorkspaceCommandContext {
+    return {
+      userLanguage: () => this.cb?.userLanguage?.(),
+      lastContext: (agent) => this.lastContext(agent),
+      agentState: (agent) => this.agentState(agent),
+      canSwitchBackend: (agent, state) => this.canSwitchBackend(agent, state),
+      modelOptions: () => this.cb?.modelOptions?.(),
+      selectGeminiModel: (logicalModel, readOnly) =>
+        this.selectGeminiModel(logicalModel, undefined, readOnly),
+      replaceBackendSession: (agent, params) => this.replaceBackendSession(agent, params),
+      onModelChanged: (agent) => this.dispatcher.onModelChanged(agent),
+      notifyAgentUpdated: (agent) => this.cb?.onAgentUpdated?.(this.id, this.agentInfo(agent)),
+    };
   }
 
-  private appliesWhen(agent: AgentEntry): string {
-    const zh = this.isZh();
-    const state = this.agentState(agent);
-    if (agent.session.optionsPending && (state === "waiting" || state === "sleeping")) {
-      return zh
-        ? `将在 **${agent.info.name}** 完成当前后台任务且无待处理唤醒后生效。`
-        : `Applies once **${agent.info.name}** has no background work or pending wake-up.`;
-    }
-    return zh ? "从下一条消息开始生效。" : "Applies from the next message.";
+  setAgentEffort(agentId: string, effort: string): void {
+    const agent = this.agents.get(agentId);
+    if (!agent) throw new Error("Agent not found");
+    const level = effort.trim().toLowerCase();
+    if (!level) throw new Error("Invalid effort level");
+    if (level === agent.session.getState().config.effort) return;
+    const problem = applyEffortChange(agent, level, this.commandContext());
+    if (problem) throw new Error(problem);
   }
 
   async sendMessage(
@@ -1662,10 +1480,20 @@ export class Workspace {
     const group = room.targets.length > 1;
     const msgImages = images?.length ? images.map(({ name, url }) => ({ name, url })) : undefined;
     if (group && !room.slash) {
-      const { prompt, forwardRef } = this.quotedPrompt(room.clean, quote, quoteSource);
+      const firstRecipient =
+        this.resolveAgent(room.firstExplicit?.id) ?? this.agents.get(room.targets[0].id)!;
+      const { prompt, forwardRef } = this.quotedPrompt(
+        room.clean,
+        firstRecipient,
+        quote,
+        quoteSource,
+      );
       const deliveries = room.targets.map(({ id }) => {
         const agent = this.agents.get(id)!;
-        return { agent, ...this.promptWithImages(agent, prompt, images) };
+        const agentPrompt = quote?.sources?.length
+          ? this.quotedPrompt(room.clean, agent, quote, quoteSource).prompt
+          : prompt;
+        return { agent, ...this.promptWithImages(agent, agentPrompt, images) };
       });
       await this.dispatcher.admitRoom(
         content,
@@ -1683,15 +1511,20 @@ export class Workspace {
       (group || (room.first && isAllMention(room.first))
         ? (room.firstExplicit?.id ?? this.resolveAgent()?.info.id)
         : room.first);
-    const cleanContent = group ? room.clean : room.singleClean;
+    let cleanContent = group ? room.clean : room.singleClean;
 
     const agent = this.resolveAgent(resolvedTarget);
     if (!agent)
       throw new Error(resolvedTarget ? `Agent not found: ${resolvedTarget}` : "No default agent");
 
     // A prompt must enter the queue before a later /model can test for an empty session.
-    const command = this.tryHandleCommand(cleanContent.trim(), agent);
-    const cmdResult = command instanceof Promise ? await command : command;
+    const command = tryHandleCommand(cleanContent.trim(), agent, this.commandContext());
+    let cmdResult = command instanceof Promise ? await command : command;
+    if (cmdResult !== null && typeof cmdResult !== "string") {
+      cleanContent = cmdResult.forward;
+      cmdResult = null;
+      this.cb?.onSaveNow?.();
+    }
     if (cmdResult !== null) {
       this.dispatcher.cancelDiscussion();
       const userMsg = makeUserMessage(content, "done");
@@ -1704,13 +1537,12 @@ export class Workspace {
       clearLiveTiming(agentMsg);
       this.pushMessage(agentMsg);
       this.finished(agentMsg, "done", cmdResult);
-      const text = cleanContent.trim();
-      if (/^\/fast(?: |$)|^\/(?:model|effort) +\S/.test(text)) this.cb?.onSaveNow?.();
+      if (shouldPersistLocalCommand(cleanContent.trim())) this.cb?.onSaveNow?.();
       onAccepted?.();
       return;
     }
 
-    const { prompt, forwardRef } = this.quotedPrompt(cleanContent, quote, quoteSource);
+    const { prompt, forwardRef } = this.quotedPrompt(cleanContent, agent, quote, quoteSource);
     const input = this.promptWithImages(agent, prompt, images);
     await this.dispatcher.admitManual(
       agent,
@@ -1722,11 +1554,23 @@ export class Workspace {
     );
   }
 
-  private quotedPrompt(content: string, quote?: MessageQuote, quoteSource?: QuoteSource) {
-    let prompt = content;
+  private quotedPrompt(
+    cleanContent: string,
+    agent: AgentEntry,
+    quote?: MessageQuote,
+    quoteSource?: QuoteSource,
+  ) {
+    let prompt = cleanContent;
     let forwardRef: ForwardRef | undefined;
     if (quote?.sources?.length) {
-      prompt = formatBundleQuotePrompt(quote.anchorPreview ?? "", quote.sources, content);
+      prompt = formatAsideQuotePrompt({
+        anchorPreview: quote.anchorPreview ?? "",
+        anchorAuthor: quote.anchorAuthor,
+        anchorStale: quote.anchorStale,
+        sources: quote.sources,
+        recipient: { id: agent.info.id, name: agent.info.name, model: agent.info.model },
+        userText: cleanContent,
+      });
       forwardRef = {
         messageId: quote.messageId || quote.sources[0].messageId,
         ...(quote.workspaceId && { workspaceId: quote.workspaceId }),
@@ -1736,12 +1580,16 @@ export class Workspace {
           agentName: s.agentName,
           ...(s.agentAvatar !== undefined && { agentAvatar: s.agentAvatar }),
           messageId: s.messageId,
+          ...(s.contextMode !== undefined && { contextMode: s.contextMode }),
         })),
         fromAgent: quote.sources.length === 1 ? quote.sources[0].agentName : "Aside",
         fromAvatar: quote.sources[0]?.agentAvatar ?? "",
-        preview: quote.sources
-          .map((s) => `${s.agentName}: ${clipAsidePreview(s.content, 60)}`)
-          .join(" · "),
+        preview:
+          quote.sources.length === 1
+            ? clipAsidePreview(quote.sources[0].content, 80)
+            : quote.sources
+                .map((s) => `${s.agentName}: ${clipAsidePreview(s.content, 60)}`)
+                .join(" | "),
       };
     } else if (quote) {
       const sourceId = quote.workspaceId;
@@ -1814,8 +1662,9 @@ export class Workspace {
       included: string[];
       attachmentIds?: string[];
     }>,
-    onAccepted?: () => void,
-  ): Promise<void> {
+    onAdmitted?: (failedTargets: Array<{ agentId: string; error: string }>) => void,
+    quoteMeta?: { forwardRef?: ForwardRef; quote?: MessageQuote },
+  ): Promise<{ failedTargets: Array<{ agentId: string; error: string }> }> {
     this.dispatcher.assertWritable();
     if (!targets.length) throw new Error("No target advisors specified");
     const resolved = targets.map((t) => {
@@ -1824,20 +1673,68 @@ export class Workspace {
       return { agent, ...t };
     });
     const fanout = genId("fanout");
-    const sends = resolved.map((t, index) =>
-      this.dispatcher.admitManual(
-        t.agent,
-        content,
-        t.prompt,
-        {
-          aside: { fanout, index, included: t.included },
-          ...(t.attachmentIds?.length ? { attachmentIds: t.attachmentIds } : undefined),
-        },
-        false,
-        index === 0 ? onAccepted : undefined,
-      ),
+    // Target 0 admits synchronously first: its admission failure throws. Later
+    // synchronous admission failures are collected in failedTargets, and
+    // onAdmitted fires immediately once every target is admitted (before cold
+    // backend startup/dispatch settles, matching normal chat send_receipt).
+    const sends: Promise<void>[] = [];
+    const sendAgentIds: string[] = [];
+    const failedTargets: Array<{ agentId: string; error: string }> = [];
+    const first = resolved[0];
+    const firstSending = this.dispatcher.startManual(
+      first.agent,
+      content,
+      first.prompt,
+      {
+        ...(quoteMeta?.forwardRef ? { forwardRef: quoteMeta.forwardRef } : undefined),
+        ...(quoteMeta?.quote ? { quote: quoteMeta.quote } : undefined),
+        aside: { fanout, index: 0, included: first.included },
+        ...(first.attachmentIds?.length ? { attachmentIds: first.attachmentIds } : undefined),
+      },
+      false,
     );
-    await Promise.all(sends);
+    if (firstSending) {
+      sends.push(firstSending);
+      sendAgentIds.push(first.agentId);
+    }
+    for (let index = 1; index < resolved.length; index++) {
+      const t = resolved[index];
+      try {
+        const sending = this.dispatcher.startManual(
+          t.agent,
+          content,
+          t.prompt,
+          {
+            ...(quoteMeta?.forwardRef ? { forwardRef: quoteMeta.forwardRef } : undefined),
+            ...(quoteMeta?.quote ? { quote: quoteMeta.quote } : undefined),
+            aside: { fanout, index, included: t.included },
+            ...(t.attachmentIds?.length ? { attachmentIds: t.attachmentIds } : undefined),
+          },
+          false,
+        );
+        if (sending) {
+          sends.push(sending);
+          sendAgentIds.push(t.agentId);
+        }
+      } catch (error) {
+        failedTargets.push({
+          agentId: t.agentId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    onAdmitted?.([...failedTargets]);
+    const settled = await Promise.allSettled(sends);
+    for (let index = 0; index < settled.length; index++) {
+      const outcome = settled[index];
+      if (outcome.status !== "rejected") continue;
+      if (sendAgentIds[index] === first.agentId) throw outcome.reason;
+      failedTargets.push({
+        agentId: sendAgentIds[index],
+        error: outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason),
+      });
+    }
+    return { failedTargets };
   }
 
   private replaceSteeredReply(entry: AgentEntry, msg: Message): void {
@@ -1852,9 +1749,6 @@ export class Workspace {
     } else if (current) {
       this.settle(current);
     }
-    // The model has seen every prompt so far: a usage limit from here on
-    // is retried by carrying on, not by sending one of them again.
-    if (!isRetryPending(entry.dispatch.hold)) entry.dispatch.lastEnvelope = undefined;
     if (!msg.from) entry.turns.pendingFailures = [];
     entry.turns.input = { id: msg.id, replies: [] };
     if (msg.from) entry.turns.delivered = entry.turns.input;
@@ -2089,14 +1983,20 @@ export class Workspace {
         by === "lead" ? "Cancelled by project lead" : "Cancelled by user",
       );
     if (busy && entry.turns.input) entry.turns.input.stopped = by;
-    entry.session.abort();
+    entry.live.abortingBy = by;
+    try {
+      entry.session.abort();
+    } finally {
+      entry.live.abortingBy = undefined;
+    }
     this.finalizeAbort(entry, busy, by);
   }
 
-  // A turn, background task or wake-up that a stop would cut short.
+  // Per-agent interruptible activity (opening dispatch, streaming reply, or
+  // non-idle runState) that Stop, abort, or clearContext records as stopped.
   private hasWork(entry: AgentEntry): boolean {
     return (
-      entry.dispatch.phase.kind === "opening" ||
+      this.dispatcher.isOpening(entry) ||
       entry.live.currentMsg?.status === "streaming" ||
       this.agentState(entry) !== "idle"
     );
@@ -2176,18 +2076,6 @@ export class Workspace {
     }
   }
 
-  // Drops an agent's pending wake-up; null once dropped, else why not.
-  cancelWake(agentId: string): string | null {
-    const entry = this.agents.get(agentId);
-    if (!entry?.session.cancelWake) return "No wake-up to cancel";
-    const refused = entry.session.cancelWake();
-    if (refused) return refused;
-    if (entry.turns.input) entry.turns.input.stopped = "user";
-    entry.turns.pendingFailures = [];
-    this.cb?.onAgentUpdated?.(this.id, this.agentInfo(entry), true);
-    return null;
-  }
-
   private finalizeAbort(
     entry: AgentEntry,
     busy: boolean,
@@ -2201,14 +2089,46 @@ export class Workspace {
       entry.turns.pendingFailures = [];
       this.dispatcher.dropRetry(entry);
     }
+    // A graceful restart settles an aside reply as outcome_unknown (never
+    // done) so a queued follow-up keeps anchor context, attachments, and
+    // carry-forward; root workspaces keep the done settlement untouched.
+    const staleStatus: MessageStatus = by === "restart" && this.aside ? "outcome_unknown" : "done";
     if (entry.live.currentMsg && entry.live.currentMsg.status === "streaming") {
-      entry.live.currentMsg.content = withInterrupted(entry.live.currentMsg.content);
-      this.settle(entry.live.currentMsg);
+      markInterrupted(entry.live.currentMsg);
+      this.settle(entry.live.currentMsg, staleStatus);
     }
     entry.live.currentMsg = null;
-    this.settleStale(entry);
+    this.settleStale(entry, staleStatus);
     this.endedTurn(entry);
     if (scheduleDequeue && !this.disposed) this.dispatcher.scheduleDequeueLater(entry);
+  }
+
+  private retireContext(entry: AgentEntry): void {
+    const state = entry.session.getState();
+    const backend = state.config.backend ?? backendForModel(entry.info.model);
+    const sessionId = state.sessionId || null;
+    const sessionFile = backend === "pi" ? state.sessionFile || null : null;
+    // Native Codex occupancy includes retained output, not just request input.
+    const lastPromptTokens = backend === "codex" ? null : (this.lastContext(entry)?.tokens ?? null);
+    const { materialized, acpSessionIds } = inspectSessionFileEvidence(
+      sessionFile,
+      backend === "pi" ? { sessionId, dataDir: this.storage?.dataDir } : undefined,
+    );
+    entry.clearCount++;
+    if (backend === "codex" ? !sessionId : !materialized && acpSessionIds.length === 0) return;
+    const retired: RetiredAgentSession = {
+      id: genId("epoch"),
+      backend,
+      model: entry.info.model || state.config.model || null,
+      physicalModel: state.config.model || null,
+      sessionId,
+      sessionFile,
+      ...(backend === "codex" && state.codexRollout && { codexRollout: state.codexRollout }),
+      ...(acpSessionIds.length > 0 && { acpSessionIds }),
+      clearedAt: Date.now(),
+      lastPromptTokens,
+    };
+    entry.retiredSessions = [retired, ...entry.retiredSessions].slice(0, MAX_RETIRED_SESSIONS);
   }
 
   clearContext(agentId: string): boolean {
@@ -2219,6 +2139,7 @@ export class Workspace {
     entry.turns.pendingFailures = [];
     entry.roomCursor = undefined;
     this.dispatcher.dropRetry(entry);
+    this.retireContext(entry);
     if (entry.session.resetContext) entry.session.resetContext();
     else {
       entry.session.abort();
@@ -2229,6 +2150,7 @@ export class Workspace {
     this.updateLastContext(entry, undefined);
     this.pushSystemMessage(`${entry.info.avatar} **${entry.info.name}** context cleared`, {
       agentId,
+      systemKind: "context_cleared",
     });
     return true;
   }
@@ -2246,9 +2168,9 @@ export class Workspace {
       steerTurnId: this.dispatcher.steerTurnId(a),
       ...definedFields({
         canSwitchBackend: this.canSwitchBackend(a, state),
-        busy: a.session.isRunning || a.dispatch.phase.kind === "opening",
+        busy: a.session.isRunning || this.dispatcher.isOpening(a),
         networkWaiting: a.live.networkWaiting,
-        retryPending: isRetryPending(a.dispatch.hold),
+        retryPending: this.dispatcher.hasPendingRetry(a),
         state: this.agentState(a),
         activity: a.live.activity,
         lastStreamAt: a.live.lastStreamAt ?? undefined,
@@ -2256,11 +2178,12 @@ export class Workspace {
         retryLabel: a.live.retryLabel || undefined,
         effort: state.config.effort ?? null,
         effectiveEffort: effectiveEffort || undefined,
-        effortLevels: this.effortLevels(a, a.info.model) ?? [],
+        effortLevels: agentEffortLevels(a, a.info.model, this.cb?.modelOptions?.()) ?? [],
         fast: Boolean(state.config.fast),
+        goal: state.config.goal ?? null,
         backgroundTasks: a.session.backgroundTaskList ?? [],
+        backend: state.config.backend,
         context,
-        wake: a.session.wake ?? null,
       }),
     };
   }
@@ -2364,12 +2287,11 @@ export class Workspace {
         return {
           ...a.info,
           session: a.session.getState(),
+          ...(a.clearCount > 0 && { clearCount: a.clearCount }),
+          ...(a.retiredSessions.length > 0 && { retiredSessions: a.retiredSessions }),
           ...(delivered && { delivered }),
           ...(a.turns.pendingFailures.length && { pendingTurnFailures: a.turns.pendingFailures }),
-          ...(a.dispatch.hold.kind === "rate_limit_retry" && {
-            pausedUntil: a.dispatch.hold.until,
-            lastEnvelope: a.dispatch.hold.envelope,
-          }),
+          ...this.dispatcher.persistedHold(a),
           ...(a.roomCursor && { roomCursor: a.roomCursor }),
         };
       }),
@@ -2440,7 +2362,13 @@ export class Workspace {
       const msg = {
         ...m,
         kind: m.kind ?? (m.agentId === null ? "user" : "agent"),
-        status: m.status === "streaming" ? ("done" as MessageStatus) : m.status,
+        // An aside's interrupted streaming reply is outcome_unknown, never
+        // done: no later turn may treat it as completed (anchor context,
+        // attachments, and carry-forward still apply to the next turn).
+        status:
+          m.status === "streaming"
+            ? ((state.aside ? "outcome_unknown" : "done") as MessageStatus)
+            : m.status,
       };
       // A Pi reservation before its boundary is safe to release. Once either
       // backend crossed the durable write fence, restore settles it as unknown.
@@ -2457,7 +2385,7 @@ export class Workspace {
       }
       // Cut off by a server restart or crash mid-turn.
       if (m.status === "streaming") {
-        msg.content = withInterrupted(m.content);
+        markInterrupted(msg);
         ws.changed.add(m.id);
         cut.add(m.id);
       }
@@ -2492,23 +2420,16 @@ export class Workspace {
           avatar: agentState.avatar,
           color: agentState.color,
           isDefault: agentState.isDefault,
-          account: agentState.account,
           ...(agentState.handoff && { handoff: agentState.handoff }),
         },
         session,
         handler,
+        agentState,
       );
       const restoredEnvelope =
         agentState.lastEnvelope ??
         (legacyPrompt != null ? { inputId: genId("input"), text: legacyPrompt } : undefined);
-      entry.dispatch.lastEnvelope = restoredEnvelope;
-      if (agentState.pausedUntil !== undefined) {
-        entry.dispatch.hold = {
-          kind: "rate_limit_retry",
-          until: agentState.pausedUntil,
-          envelope: restoredEnvelope,
-        };
-      }
+      ws.dispatcher.restoreHold(entry, agentState, restoredEnvelope);
       entry.turns.pendingFailures = agentState.pendingTurnFailures
         ? [...agentState.pendingTurnFailures]
         : [];
@@ -2526,6 +2447,14 @@ export class Workspace {
 
     return ws;
   }
+}
+
+function isInFlightMessageStatus(status: MessageStatus): boolean {
+  return status === "streaming" || status === "starting" || status === "dispatching";
+}
+
+function isUnsettledMessageStatus(status: MessageStatus): boolean {
+  return status === "queued" || isInFlightMessageStatus(status);
 }
 
 function dialogKey(agentId: string, generation: number, requestId: string): string {
@@ -2560,140 +2489,14 @@ function concludingText(msg: Message): boolean {
   return !!conclusionOf(msg);
 }
 
-const NO_ACTIVE_SESSION = "No active session — send a message first to start a session.";
-const NO_ACTIVE_SESSION_ZH = "当前没有活跃会话——请先发送一条消息以启动会话。";
-
-function noActiveSession(zh: boolean): string {
-  return zh ? NO_ACTIVE_SESSION_ZH : NO_ACTIVE_SESSION;
-}
-
-function isLegacyLocalCommandReply(input: Message | undefined, reply: Message): boolean {
-  if (
-    input?.kind !== "user" ||
-    input.from ||
-    input.status !== "done" ||
-    reply.status !== "done" ||
-    !reply.turnId ||
-    reply.events?.length !== 0
-  )
-    return false;
-  const prompt = input.content.replace(/(?:^|\s)@\S+\s*/, " ").trim();
-  const hasArgs = (name: string) => prompt === name || prompt.startsWith(`${name} `);
-  // Older local commands wrote adjacent user/reply pairs with no localCommand marker.
-  if (hasArgs("/model"))
-    return /^\*\*.*\*\* (?:runs on|already runs on|moves from|cannot move to|cannot switch models)\b/.test(
-      reply.content,
-    );
-  if (hasArgs("/effort"))
-    return /^(?:Effort (?:levels for|for)|Invalid effort level|\*\*[^\n]+(?:does not support|\nEffort:))/.test(
-      reply.content,
-    );
-  if (hasArgs("/fast"))
-    return /^(?:Fast mode (?:in this session )?for |Usage: `\/fast|\*\*.*\*\* .*does not support fast mode)/.test(
-      reply.content,
-    );
-  if (prompt === "/usage" || prompt === "/cost")
-    return reply.content.startsWith("## Session Usage") || reply.content === NO_ACTIVE_SESSION;
-  if (prompt === "/context")
-    return reply.content.startsWith("## Context Usage") || reply.content === NO_ACTIVE_SESSION;
-  return hasArgs("/goal") && reply.content === "/goal is disabled.";
-}
-
-function formatUsageInfo(data: Record<string, unknown>, zh = false): string {
-  const lines: string[] = [zh ? "## 会话用量" : "## Session Usage"];
-
-  const session = data.session as Record<string, unknown> | undefined;
-  if (session) {
-    const cost = session.total_cost_usd as number | undefined;
-    if (cost != null) {
-      lines.push(
-        zh ? `**会话费用：** $${cost.toFixed(4)}` : `**Session cost:** $${cost.toFixed(4)}`,
-      );
-    }
-    const dur = session.total_duration_ms as number | undefined;
-    if (dur != null) {
-      lines.push(
-        zh ? `**耗时：** ${Math.round(dur / 1000)} 秒` : `**Duration:** ${Math.round(dur / 1000)}s`,
-      );
-    }
-    const added = session.total_lines_added as number | undefined;
-    const removed = session.total_lines_removed as number | undefined;
-    if (added != null || removed != null) {
-      lines.push(
-        zh
-          ? `**代码行数：** +${added ?? 0} / -${removed ?? 0}`
-          : `**Lines:** +${added ?? 0} / -${removed ?? 0}`,
-      );
-    }
-  }
-
-  const sub = data.subscription_type as string | undefined;
-  if (sub) lines.push(zh ? `**订阅计划：** ${sub}` : `**Plan:** ${sub}`);
-
-  const rl = data.rate_limits as Record<string, unknown> | undefined;
-  if (rl) {
-    lines.push("", zh ? "### 速率限制" : "### Rate Limits");
-    for (const key of ["five_hour", "seven_day"] as const) {
-      const w = rl[key] as Record<string, unknown> | undefined;
-      if (!w) continue;
-      const util = w.utilization as number;
-      const resets = w.resets_at as string | undefined;
-      const label = key === "five_hour" ? (zh ? "5 小时" : "5-hour") : zh ? "7 天" : "7-day";
-      const bar = renderBar(util);
-      const resetStr = resets
-        ? zh
-          ? `（${new Date(resets).toLocaleTimeString()} 重置）`
-          : ` (resets ${new Date(resets).toLocaleTimeString()})`
-        : "";
-      lines.push(
-        zh
-          ? `**${label}：** ${bar} ${util.toFixed(1)}%${resetStr}`
-          : `**${label}:** ${bar} ${util.toFixed(1)}%${resetStr}`,
-      );
-    }
-  }
-
-  return lines.join("\n");
-}
-
-function formatContextUsage(
-  context: ContextUsage | null | undefined,
-  model: string,
-  zh: boolean,
-): string {
-  const lines = zh
-    ? ["## 上下文占用", `**模型：** ${model}`]
-    : ["## Context Usage", `**Model:** ${model}`];
-  if (context === undefined)
-    return [...lines, zh ? "**占用：** 空" : "**Occupancy:** Empty"].join("\n");
-  if (context === null)
-    return [...lines, zh ? "**占用：** 未知" : "**Occupancy:** Unknown"].join("\n");
-  const { tokens, window, estimated } = context;
-  const pct = (tokens / window) * 100;
-  lines.push(
-    `${zh ? `**Tokens${estimated ? "（估算）" : ""}：**` : `**Tokens${estimated ? " (estimate)" : ""}:**`} ${(tokens / 1000).toFixed(1)}k / ${(window / 1000).toFixed(1)}k ${renderBar(pct)} ${pct.toFixed(1)}%`,
-  );
-  return lines.join("\n");
-}
-
-function renderBar(pct: number): string {
-  const filled = Math.max(0, Math.min(20, Math.round(pct / 5)));
-  return "█".repeat(filled) + "░".repeat(20 - filled);
-}
-
-// A turn the user stopped keeps what it said, marked.
-function withInterrupted(content: string): string {
-  return content ? `${content}\n\n*\\[interrupted\\]*` : "*\\[interrupted\\]*";
-}
-
-function isContextClearedMessage(msg: Message): boolean {
-  return msg.kind === "system" && msg.content.endsWith(" context cleared");
-}
-
-function isCompactedEvent(event: StreamEvent): boolean {
-  return event.kind === "compact" && /^Context compacted\b/.test(event.content);
+// A turn the user stopped keeps what it said, marked both structurally and visibly.
+function markInterrupted(msg: Message): void {
+  msg.content = msg.content
+    ? `${msg.content}\n\n${INTERRUPTED_REPLY_MARKER}`
+    : INTERRUPTED_REPLY_MARKER;
+  msg.interrupted = true;
 }
 
 function isCompactedMessage(msg: Message): boolean {
-  return Boolean(msg.events?.some(isCompactedEvent));
+  return Boolean(msg.events?.some(isCompletedCompactEvent));
 }

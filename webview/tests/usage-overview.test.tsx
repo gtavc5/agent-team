@@ -1,137 +1,157 @@
 import { setLocaleOverride, resetLocaleForTests } from "../src/ui/i18n";
 import { fireEvent, render, screen, within } from "@testing-library/react";
-import { expect, it, vi } from "vitest";
+import { expect, it } from "vitest";
 import { UsageOverview } from "../src/usage/UsageOverview";
 import { overview } from "./usageFixtures";
 
-const props = {
+type Props = Parameters<typeof UsageOverview>[0];
+type TrendRow = (typeof overview)["trend"][number];
+type ModelPair = [string | null, number];
+const jun = (day: number) => Date.UTC(2026, 5, day);
+const DAY_CHART = "Token types by UTC day";
+const MODEL_CHART = "Top model families by UTC day";
+const mkProps = (overrides: Partial<Props> = {}): Props => ({
   data: overview,
   since: Date.parse("2026-06-01T12:00:00Z"),
   until: Date.parse("2026-06-04T00:00:00Z"),
   granularity: "day",
-  incompleteSources: 0,
-  unit: "inference",
-  model: "",
+  channelLabel: "",
   mode: "types",
   setMode: () => {},
-  onModelChange: () => {},
   onSessionSelect: () => {},
-} as const;
-
-it("plots UTC day buckets against the requested half-open window, including interior gaps", () => {
-  const [first, last] = overview.trend;
-  render(
-    <UsageOverview
-      {...props}
-      data={{ ...overview, trend: [first, last, { ...last, day: "2026-06-04" }] }}
-    />,
-  );
-  const chart = screen.getByRole("img", { name: "Token types by UTC day" });
-  expect(chart.querySelector("desc")?.textContent).toContain("3 UTC day buckets");
-  const titles = [...chart.querySelectorAll("title")].map((title) => title.textContent);
+  ...overrides,
+});
+const el = (props: Props) => <UsageOverview {...props} />;
+const mount = (overrides: Partial<Props> = {}) => {
+  const props = mkProps(overrides);
+  return { ...render(el(props)), props };
+};
+const chart = (name: string) => screen.getByRole("img", { name });
+const legend = () => within(screen.getByRole("list", { name: `${MODEL_CHART} legend` }));
+const mkData = (patch: Partial<typeof overview> = {}) => ({ ...overview, ...patch });
+const mods = (...list: ModelPair[]) => list.map(([model, tokens]) => ({ model, tokens }));
+const row = (day: string, patch: Partial<TrendRow> = {}, base = 0): TrendRow => ({
+  ...overview.trend[base],
+  day,
+  ...patch,
+});
+it("plots UTC day buckets against the half-open window, including interior and all-zero gaps", () => {
+  const first = row("2026-06-01");
+  const data = mkData({ trend: [first, row("2026-06-03", {}, 1), row("2026-06-04", {}, 1)] });
+  const { props, rerender } = mount({ data });
+  const day = chart(DAY_CHART);
+  expect(day.querySelector("desc")?.textContent).toContain("3 UTC day buckets");
+  const titles = [...day.querySelectorAll("title")].map((t) => t.textContent);
   expect(titles).toHaveLength(3);
   expect(titles[0]).toContain("Cache read share: 0%");
   expect(titles[1]).toContain("No tokens; Cache read share: Not available");
   expect(titles[2]).toContain("Cache read share: 96%");
-  const slots = [...chart.querySelectorAll("g")].flatMap((group) => {
-    const [hit, bar] = group.querySelectorAll("rect");
-    return bar ? [hit] : [];
-  });
-  expect(slots).toHaveLength(2);
-  expect(Number(slots[1].getAttribute("x"))).toBeCloseTo(60);
+  expect(screen.getByRole("heading", { name: "Token usage over time" })).toBeTruthy();
+  const firstHit = day.querySelectorAll(".usage-bucket-hit")[0];
+  fireEvent.mouseEnter(firstHit);
+  expect(document.querySelector(".usage-chart-tip")?.textContent).toContain("2026-06-01 (UTC)");
+  fireEvent.mouseLeave(firstHit);
+  expect(document.querySelector(".usage-chart-tip")).toBeNull();
+  const zero = { prompt: 0, cacheRead: 0, input: 0, cacheWrite: 0, output: 0 };
+  const zeroData = mkData({ trend: [row("2026-06-02", zero), row("2026-06-03", zero)] });
+  rerender(el(mkProps({ ...props, data: zeroData, since: jun(2), until: jun(4) })));
+  expect(screen.getByText("No dated tokens returned")).toBeTruthy();
 });
 
-it.each([
-  [80, 80, 90, 100],
-  [60, 60, 80, 100],
-  [50, 0, 50, 50],
-  [undefined, 80, 90, undefined],
-])("plots the cache share %s on the %s%% floor", (cacheRead, floor, middle, y) => {
-  const [row] = overview.trend;
+it("keeps only the top six model families selectable and folds the rest into Other", () => {
+  const models = Array.from({ length: 8 }, (_, i) => ({ model: `m${i + 1}`, tokens: 80 - i * 10 }));
+  const second = mods(["m1", 60], ["m2", 20]);
   const trend = [
-    { ...row, day: "2026-06-01", prompt: 100, cacheRead: 0 },
-    ...(cacheRead === undefined
-      ? []
-      : [
-          { ...row, day: "2026-06-02", prompt: 100, cacheRead },
-          { ...row, day: "2026-06-03", prompt: 100, cacheRead: 100 },
-        ]),
-    { ...row, day: "2026-06-04", prompt: 100, cacheRead: 0 },
+    row("2026-06-01", { models, other: 0 }),
+    row("2026-06-02", { models: second, other: 10 }),
   ];
-  const { container } = render(
-    <UsageOverview {...props} since={Date.UTC(2026, 5, 2)} data={{ ...overview, trend }} />,
-  );
-  const chart = screen.getByRole("img", { name: "Token types by UTC day" });
-  expect(chart.querySelector("desc")?.textContent).toContain(
-    `Cache read share uses the right axis, ${floor}% to 100%.`,
-  );
+  const data = mkData({ trend });
+  mount({ mode: "models", since: jun(1), until: jun(3), data });
   expect(
-    [...container.querySelectorAll(".usage-share-axis span")].map((tick) => tick.textContent),
-  ).toEqual(["100%", `${middle}%`, `${floor}%`]);
-  const path = chart.querySelector(".usage-share-foreground path");
-  if (y === undefined) {
-    expect(path).toBeNull();
-    expect(screen.getByText("No dated tokens returned")).toBeTruthy();
-  } else {
-    expect(path?.getAttribute("d")).toBe(`M 25 ${y} L 75 0`);
-  }
+    legend()
+      .getAllByRole("button")
+      .map((button) => button.textContent),
+  ).toEqual(["m1", "m2", "m3", "m4", "m5", "m6"]);
+  expect(legend().getByText("Other")).toBeTruthy();
 });
 
-it("uses server-supplied model families and never turns an unknown rank into a filter", () => {
-  const onModelChange = vi.fn();
-  const [unknown, known] = overview.trend;
-  const data = {
-    ...overview,
-    trend: [unknown, { ...known, models: [{ model: "family", tokens: 75 }], other: 29 }],
+it("distinguishes models named Other and __unknown__ from their rollups", () => {
+  const mountModels = (models: TrendRow["models"], other: number) => {
+    const data = mkData({ trend: [row("2026-06-01", { models, other })] });
+    return mount({ mode: "models", since: jun(1), until: jun(2), data });
   };
-  render(<UsageOverview {...props} data={data} mode="models" onModelChange={onModelChange} />);
-  const legend = within(screen.getByRole("list", { name: "Top model families by UTC day legend" }));
-  expect(legend.getAllByRole("listitem").map((item) => item.textContent)).toEqual([
-    "family",
-    "Unknown model",
-    "Other",
-    "Cache read share",
-  ]);
-  const ranking = within(screen.getByRole("list", { name: "Ranked model totals" }));
-  fireEvent.click(ranking.getByRole("button", { name: /^example-model/ }));
-  expect(onModelChange).toHaveBeenCalledExactlyOnceWith("example-model");
-  expect(ranking.queryByRole("button", { name: /unknown model/i })).toBeNull();
+  const otherModels = mods(["Other", 50], ["alpha", 40]);
+  const otherMount = mountModels(otherModels, 10);
+  expect(legend().getByRole("button", { name: "Other" })).toBeTruthy();
+  expect(legend().getAllByText("Other")).toHaveLength(2);
+  otherMount.unmount();
+
+  const unknownModels = mods(["__unknown__", 60], [null, 40]);
+  mountModels(unknownModels, 0);
+  expect(legend().getByRole("button", { name: "__unknown__" })).toBeTruthy();
+  expect(legend().getByText("Unknown model")).toBeTruthy();
+  fireEvent.click(legend().getByRole("button", { name: "__unknown__" }));
+  expect(legend().getByRole("button", { name: "__unknown__ ×" })).toBeTruthy();
+  expect(legend().getByText("Unknown model")).toBeTruthy();
 });
 
-it("shows reported zero separately from API-equivalent estimates and distinguishes absent prices", () => {
-  const data = { ...overview, costs: { ...overview.costs, reported: 0 } };
-  const { rerender } = render(<UsageOverview {...props} data={data} />);
-  expect(screen.getByText("Reported").nextElementSibling?.textContent).toBe("$0");
-  expect(screen.getByText("API-equivalent estimate").nextElementSibling?.textContent).toBe(
-    "$0.125",
+it("distinguishes unavailable usage, zero cost and multiple cost bases", () => {
+  const { props, rerender } = mount();
+  const show = (data: Props["data"]) => rerender(el({ ...props, data }));
+  show(mkData({ cacheWrite: 0, cacheRead: 0, promptBearing: 0, input: 0 }));
+  expect(screen.getByText("Not available")).toBeTruthy();
+
+  // Reported === 0 is omitted when another basis exists.
+  const zeroCost = mkData({ costs: { ...overview.costs, reported: 0 } });
+  show(zeroCost);
+  expect(screen.queryByText("Reported")).toBeNull();
+  expect(screen.getByText("API-equiv")).toBeTruthy();
+  expect(screen.getByText("$0.125")).toBeTruthy();
+  expect(screen.getByText("1 / 2 priced")).toBeTruthy();
+  expect(screen.queryByText("Channel")).toBeNull();
+
+  // Positive Reported receipt is displayed alongside other bases.
+  show(
+    mkData({ costs: { reported: 42.18, "channel-estimate": 979.72, "api-equivalent": 1313.78 } }),
   );
-  expect(screen.getByText("1 of 2 records priced")).toBeTruthy();
-  expect(screen.queryByText("Channel estimate")).toBeNull();
-  rerender(
-    <UsageOverview
-      {...props}
-      data={{
-        ...data,
-        costs: { reported: null, "api-equivalent": null, "channel-estimate": null },
-      }}
-    />,
-  );
+  expect(screen.getByText("Reported")).toBeTruthy();
+  expect(screen.getByText("$42.18")).toBeTruthy();
+  expect(screen.getByText("$979.72")).toBeTruthy();
+  expect(screen.getByText("$1,313.78")).toBeTruthy();
+
+  // Reported === 0 alone (others null) displays $0 gracefully without a Reported row.
+  show(mkData({ costs: { reported: 0, "api-equivalent": null, "channel-estimate": null } }));
+  expect(screen.queryByText("Reported")).toBeNull();
+  expect(screen.getByText("$0")).toBeTruthy();
+
+  const noCost = { reported: null, "api-equivalent": null, "channel-estimate": null };
+  show(mkData({ costs: noCost }));
   expect(screen.getByText("No priced records in this window")).toBeTruthy();
   expect(screen.queryByText("Reported")).toBeNull();
+});
+
+it("reports unattributed calls even with no session totals or tokens", () => {
+  mount({
+    data: mkData({
+      sessionRanking: [],
+      unattributed: { tokens: 0, calls: 1, sources: { acp: { calls: 1, tokens: 0 } } },
+    }),
+  });
+  expect(screen.getByText("No session totals returned")).toBeTruthy();
+  expect(screen.getByTitle("1 unattributed call · acp (1 call, 0)").textContent).toBe(
+    "0 unattributed",
+  );
 });
 
 it("charts the 169-hour boundary but rejects an oversized UTC window", () => {
   const since = Date.parse("2026-06-01T00:30:00Z");
   const until = since + 7 * 86_400_000;
-  const { rerender } = render(
-    <UsageOverview {...props} since={since} until={until} granularity="hour" />,
-  );
-  const chart = { name: "Token types by UTC hour" };
-  expect(screen.getByRole("img", chart).querySelector("desc")?.textContent).toContain(
+  const { props, rerender } = mount({ since, until, granularity: "hour" });
+  expect(chart("Token types by UTC hour").querySelector("desc")?.textContent).toContain(
     "169 UTC hour buckets",
   );
-  rerender(<UsageOverview {...props} since={since} until={until + 3_600_000} granularity="hour" />);
-  expect(screen.queryByRole("img", chart)).toBeNull();
+  rerender(el({ ...props, until: until + 3_600_000 }));
+  expect(screen.queryByRole("img", { name: "Token types by UTC hour" })).toBeNull();
   expect(
     screen.getByText("Cannot chart this UTC window at the selected granularity."),
   ).toBeTruthy();
@@ -142,7 +162,7 @@ it("uses localized ranking entities and UTC bucket sizes in the Chinese chart de
   try {
     const view = render(
       <UsageOverview
-        {...props}
+        {...mkProps()}
         granularity="hour"
         data={{ ...overview, ranking: [], sessionRanking: [] }}
       />,

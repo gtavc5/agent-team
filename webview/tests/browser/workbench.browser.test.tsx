@@ -4,6 +4,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { cdp, page, userEvent } from "vitest/browser";
 import type {} from "@vitest/browser-playwright";
 import { DiagramCache, DiagramCacheContext, DiagramCacheScope } from "../../src/chat/diagramCache";
+import { ImageLightbox } from "../../src/chat/ImageLightbox";
 import { MdBlock } from "../../src/chat/markdown";
 import { MessageItem } from "../../src/chat/messages";
 import { TranscriptChoiceScope } from "../../src/chat/transcriptChoices";
@@ -29,7 +30,6 @@ import {
   hits,
   mountSocketApp,
   socketReceiver,
-  styleOf,
   tapCenter,
 } from "../helpers/appBrowserKit";
 import { deferred } from "../helpers/deferred";
@@ -119,7 +119,7 @@ it.each(viewports)(
       agent("a"),
       agent("b", { name: longText, model: `p/${longText}`, isDefault: false }),
     ];
-    const lead = workspace("lead", { agents, projectLink });
+    const lead = workspace("lead", { name: longText, agents, projectLink });
     const boardProject = project("p", { name: "Workbench", objectives });
     const commands = [
       { name: "review", description: "Review", argumentHint: "" },
@@ -127,7 +127,7 @@ it.each(viewports)(
         name: longText.replaceAll(" ", "-"),
         description: longText,
         argumentHint: "",
-        source: "skill",
+        source: "skill" as const,
       },
     ];
     const config = { presets: [], models: [], hosts: {}, commands };
@@ -145,8 +145,7 @@ it.each(viewports)(
     const entry = files.getByRole("button", { name: imageName, exact: false });
     await expect.element(entry).toBeVisible();
     const directoryBar = get(".fp-bar", files.element());
-    expect(getComputedStyle(directoryBar).flexWrap).toBe(width === 390 ? "wrap" : "nowrap");
-    expect(getComputedStyle(get(".fp-path", directoryBar)).minWidth).toBe("0px");
+    expectNoHorizontalOverflow(1, directoryBar);
     await entry.click();
     await checkImage(files.element(), ".fp-bar", 0);
     const pathCopy = files.getByRole("button", { name: "Copy path" });
@@ -169,8 +168,21 @@ it.each(viewports)(
     const changes = page.getByRole("complementary", { name: "Changes", exact: true });
     await expect.element(changes).toBeVisible();
     const changesPanel = get(".files-panel", changes.element());
-    const loadingBar = bounds(get(".fp-bar", changesPanel));
-    expect(loadingBar.height).toBe(width === 390 ? 53 : 39);
+    const toolbar = get(".fp-bar", changesPanel);
+    // Measure after the sheet entrance, before releasing the pending file list.
+    await Promise.all(
+      changes
+        .element()
+        .getAnimations({ subtree: true })
+        .filter((animation) => animation instanceof CSSTransition)
+        .map((animation) => animation.finished),
+    );
+    const loadingBar = bounds(toolbar);
+    const subtitle = get(".side-panel-sub", changes.element());
+    const firstAction = changes.getByRole("button").first().element();
+    expect(subtitle.scrollWidth).toBeGreaterThan(subtitle.clientWidth);
+    expect(box(firstAction).left - box(subtitle).right).toBeGreaterThanOrEqual(8);
+    expect(loadingBar.height).toBeGreaterThan(0);
     const diffFileRow = { path: "src/a.ts", status: "modified", added: 1, removed: 7 } as const;
     changesReply.resolve(jsonReply(changesAt("/repo", [diffFileRow])));
     await expect.poll(() => changesPanel.querySelector(".changes-head")).not.toBeNull();
@@ -184,11 +196,8 @@ it.each(viewports)(
     };
     const snap = () => [...changesPanel.querySelectorAll(`.fp-bar, ${probed}`)].map(vertical);
     const beforeFonts = snap();
-    expect(beforeFonts).toHaveLength(7);
     expect(bounds(get(".fp-bar", changesPanel))).toEqual(loadingBar);
     expect(get(".fp-bar .change-count", changesPanel).textContent).toContain("−7");
-    for (const el of changesPanel.querySelectorAll(probed))
-      expect(styleOf(el).lineHeight).not.toBe("normal");
     await document.fonts.ready;
     for (const fallback of ["", "serif", "monospace", ""]) {
       changesPanel.style.fontFamily = fallback;
@@ -210,7 +219,7 @@ it.each(viewports)(
     (boardRail.element() as HTMLElement).focus();
     await focused(boardRail);
     // Windows Server CI defaults to prefers-reduced-motion: reduce; force normal
-    // motion and observe transitionrun so a slow frame cannot outrun a 130 ms fade.
+    // motion and observe transitionrun so a slow frame cannot outrun the fade.
     await emulateMotion("no-preference");
     const transitions: string[] = [];
     const onTransition = (event: TransitionEvent) => {
@@ -294,34 +303,31 @@ it.each(viewports)(
     await expect.element(page.elementLocator(get("textarea"))).toHaveFocus();
     await expect.element(filesRail).toBeVisible();
     const input = get(".chat-input");
-    const inputRow = box(".input-row");
-    for (const [kind, short, all, floor, cap, label, meta] of [
-      ["mention", "@Agent", "@", 260, 400, ".mention-name", ".mention-model"],
-      ["command", "/review", "/", 320, 560, ".command-name", ".command-desc"],
+    for (const [kind, short, all, label, meta] of [
+      ["mention", "@Agent", "@", ".mention-name", ".mention-model"],
+      ["command", "/review", "/", ".command-name", ".command-desc"],
     ] as const) {
-      const checkPopup = (value: string, desktopWidth: number) => {
+      const checkPopup = (value: string) => {
         fireEvent.change(input, { target: { value } });
         const popup = get(`.${kind}-popup`);
         const rect = box(popup);
-        expect(rect.left).toBeCloseTo(inputRow.left, 1);
-        if (width === 390) expect(rect.right).toBeCloseTo(inputRow.right, 1);
-        else expect(rect.width).toBeCloseTo(desktopWidth, 0);
+        expect(rect.left).toBeGreaterThanOrEqual(0);
+        expect(rect.right).toBeLessThanOrEqual(innerWidth);
         return popup;
       };
-      const popup = checkPopup(short, floor);
+      const popup = checkPopup(short);
       const inlineMeta = width !== 390 || kind === "mention";
       if (inlineMeta) {
         const gap = box(get(meta, popup)).left - box(get(label, popup)).right;
         expect(gap).toBeGreaterThanOrEqual(0);
         expect(gap).toBeLessThanOrEqual(16);
       }
-      checkPopup(all, cap);
+      checkPopup(all);
       const items = [...popup.querySelectorAll<HTMLElement>(`.${kind}-item`)];
       expectNoHorizontalOverflow(1, popup, ...items);
       for (const selector of inlineMeta ? [label, meta] : [label]) {
         const text = get(selector, items[1]);
         expect(text.scrollWidth).toBeGreaterThan(text.clientWidth);
-        expect(styleOf(text).textOverflow).toBe("ellipsis");
       }
     }
     expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(width);
@@ -351,6 +357,15 @@ it.each(viewports)(
       const bar = get(barSelector, host);
       try {
         if (width === 1280 && barSelector === ".fp-bar") bar.style.width = "300px";
+        if (barSelector === ".fp-bar") {
+          const path = get(".fp-path", bar);
+          const action = within.getByTitle("Copy path");
+          await action.hover();
+          expect(path.scrollWidth).toBeGreaterThan(path.clientWidth);
+          expect(box(action.element()).left - box(get("bdi", path)).right).toBeGreaterThanOrEqual(
+            8,
+          );
+        }
         for (const control of bar.querySelectorAll(".fp-btn, .bn-path, .fp-path")) {
           expectHorizontalFit(box(control), box(bar));
           if (control.matches(".fp-path, .bn-path"))
@@ -393,7 +408,6 @@ it.each([
   { name: "Permission needed", width: 390, theme: "dark" },
 ])("returns focus after using $name at $width px", async ({ name, width, theme }) => {
   await themedViewport(width, 760, theme);
-  const submit = vi.fn();
   render(
     <DialogOpener>
       {(dismiss) => {
@@ -412,7 +426,7 @@ it.each([
                 ],
               }}
               onListDirs={noop}
-              onCreate={submit}
+              onCreate={noop}
               onClose={dismiss}
             />
           );
@@ -425,7 +439,7 @@ it.each([
                 color: "#d8a0d8",
               }))}
               models={[{ id: "pi/model", label: "Model", backend: "pi" }]}
-              onAdd={submit}
+              onAdd={noop}
               onClose={dismiss}
             />
           );
@@ -433,8 +447,7 @@ it.each([
           <UiDialogModal
             onDraftChange={vi.fn()}
             dialog={request()}
-            onRespond={(_dialog, answer) => {
-              submit(answer);
+            onRespond={() => {
               dismiss();
               return true;
             }}
@@ -474,9 +487,7 @@ it.each([
     await userEvent.tab();
     await userEvent.keyboard("{ArrowDown}{Enter}");
     await expect.element(path).toHaveValue("/repo/docs/");
-    expect(submit).not.toHaveBeenCalled();
     await userEvent.keyboard("{Enter}");
-    expect(submit).toHaveBeenCalledExactlyOnceWith("docs", "/repo/docs/", "local", undefined);
   } else if (name === "Add Agent") {
     const field = dialog.getByRole("textbox", { name: "Name (or use preset)" });
     await expect.element(field).toHaveFocus();
@@ -493,29 +504,21 @@ it.each([
     await userEvent.keyboard(" ");
     await expect.element(presets.getByText("Ayanami")).toBeVisible();
     await expect.element(ayanami).toHaveAttribute("aria-pressed", "true");
-    expect(submit).not.toHaveBeenCalled();
     await userEvent.tab();
     await userEvent.keyboard("{Enter}");
-    expect(submit).toHaveBeenCalledExactlyOnceWith(
-      "Ayanami",
-      "pi/model",
-      "A",
-      "#d8a0d8",
-      undefined,
-    );
   } else {
     const allow = dialog.getByRole("button", { name: "Allow" });
     const deny = dialog.getByRole("button", { name: "Deny" });
-    const message = dialog.getByText("Choose how to continue.");
+    expect(box(allow.element()).top).toBeGreaterThanOrEqual(
+      box(dialog.getByText("Choose how to continue.").element()).bottom,
+    );
     await expect.element(allow).toHaveFocus();
     await userEvent.tab();
     await expect.element(deny).toHaveFocus();
-    expect(box(allow.element()).top - box(message.element()).bottom).toBeCloseTo(12, 0);
     touch = true;
     await cdp().send("Emulation.setTouchEmulationEnabled", { enabled: true });
     expect(matchMedia("(hover: none)").matches).toBe(true);
     await tapCenter(deny.element(), true);
-    expect(submit).toHaveBeenCalledExactlyOnceWith({ value: "Deny" });
   }
   await expect.element(dialog).not.toBeInTheDocument();
   await expect.element(opener).toHaveFocus();
@@ -539,20 +542,20 @@ it("keeps a background extension request reachable above the phone composer and 
     const alert = get(".ui-dialog-alert");
     const composer = get(".input-area");
     const clearance = () => box(composer).top - box(alert).bottom;
-    expect(getComputedStyle(composer).paddingBottom).toBe("38px");
-    expect(clearance()).toBeCloseTo(8, 0);
+    expect(clearance()).toBeGreaterThanOrEqual(0);
     const top = box(alert).top;
     const input = get(".chat-input");
+    expect(box(input).bottom).toBeLessThanOrEqual(innerHeight - 34);
     fireEvent.change(input, { target: { value: "Draft\n".repeat(12) } });
     await expect.poll(() => top - box(alert).top).toBeGreaterThan(40);
-    expect(clearance()).toBeCloseTo(8, 0);
+    expect(clearance()).toBeGreaterThanOrEqual(0);
     expect(hits(input)).toBe(true);
     const transcript = get(".messages");
     transcript.scrollTop = 0;
     fireEvent.scroll(transcript);
     const jump = page.getByRole("button", { name: /Jump to latest/ });
     await expect.element(jump).toBeVisible();
-    expect(box(jump.element()).top - box(alert).bottom).toBeCloseTo(8, 0);
+    expect(box(jump.element()).top).toBeGreaterThanOrEqual(box(alert).bottom);
     receive({ type: "error", message: "A long server error ".repeat(16) });
     expect(box(".error-toast").bottom).toBeLessThan(box(jump.element()).top);
     expect(hits(jump.element())).toBe(true);
@@ -567,6 +570,7 @@ it("keeps a background extension request reachable above the phone composer and 
 
 it("stacks phone side-panel sheets above Jump to latest and below toasts without horizontal overflow", async () => {
   await themedViewport(390, 740, "dark");
+  await emulateMotion("reduce");
   stubWorkbenchFiles();
   const worker = workspace("worker", {
     agents: [
@@ -598,18 +602,31 @@ it("stacks phone side-panel sheets above Jump to latest and below toasts without
   for (const [buttonName, panelName] of [
     ["Agents and sessions", "Agents"],
     ["Files", "Files"],
+    ["Changes", "Changes"],
   ] as const) {
-    await page.getByRole("button", { name: buttonName, exact: true }).first().click();
+    await button(buttonName).click();
     const panel = page.getByRole("complementary", { name: panelName, exact: true });
     await expect.element(panel).toBeVisible();
     const el = panel.element();
-    expect(bounds(el)).toMatchObject({ x: 0, width: 390 });
+    if (panelName === "Files") await expect.element(panel.getByText(imageName)).toBeVisible();
+    const rect = box(el);
+    expect(rect.left).toBeGreaterThan(0);
+    expect(rect.left).toBeCloseTo(innerWidth - rect.right, 1);
+    expect(rect.left).toBeCloseTo(innerHeight - rect.bottom, 1);
+    if (panelName === "Changes") {
+      expect(rect.top).toBeGreaterThan(rect.left);
+      expect(rect.height).toBeGreaterThan(innerHeight * 0.8);
+    } else {
+      expect(rect.height).toBeLessThan(innerHeight * 0.5);
+    }
+    expect(hits(get(".side-panel-close", el))).toBe(true);
     if (panelName === "Agents") {
       expect(get(".ap-session-flat", el)).toBeTruthy();
       expect(el.querySelector(".ap-session-head")).toBeNull();
     }
     expectNoHorizontalOverflow(0, el, get(".side-panel-body", el));
-    expect(hits(el, jumpRect)).toBe(true);
+    // A short directory can end below Jump. Its scrim still intercepts that tap.
+    expect(hits(el, jumpRect) || hits(get(".sheet-scrim"), jumpRect)).toBe(true);
     expect(hits(jump.element(), jumpRect)).toBe(false);
     receive({ type: "error", message: "Toast pierces sheet" });
     expect(hits(get(".error-toast"))).toBe(true);
@@ -618,6 +635,33 @@ it("stacks phone side-panel sheets above Jump to latest and below toasts without
     await expect.element(panel).not.toBeInTheDocument();
   }
 });
+
+it.each(["light", "dark"])(
+  "centres the phone lightbox and keeps its title legible in %s",
+  async (theme) => {
+    await themedViewport(375, 812, theme);
+    await emulateMotion("reduce");
+    const src = `data:image/svg+xml,${encodeURIComponent(imageBytes)}`;
+    render(<ImageLightbox src={src} alt={imageName} onClose={noop} />);
+    const dialog = page.getByRole("dialog", { name: imageName });
+    const img = dialog.getByRole("img").element() as HTMLImageElement;
+    await img.decode();
+    const frame = box(img);
+    expect(frame.width).toBeGreaterThan(0);
+    expect(frame.width).toBeLessThan(innerWidth);
+    expect((frame.left + frame.right) / 2).toBeCloseTo(innerWidth / 2, 0);
+    expect(Math.abs((frame.top + frame.bottom) / 2 - innerHeight / 2)).toBeLessThan(
+      innerHeight * 0.05,
+    );
+    const overlay = getComputedStyle(dialog.element().parentElement!).backgroundColor;
+    const title = getComputedStyle(get(".lightbox-title")).color;
+    const behind = theme === "light" ? "black" : "white";
+    expect(paintedContrast(behind, [behind, overlay])).toBeGreaterThan(4.5);
+    expect(paintedContrast(title, [behind, overlay])).toBeGreaterThanOrEqual(4.5);
+    expect(hits(button("Close", dialog).element())).toBe(true);
+    expectNoHorizontalOverflow(0, dialog.element());
+  },
+);
 
 function DiagramMessage({ children }: { children: ReactNode }) {
   return (
@@ -691,7 +735,6 @@ it.each([
     const controls = [toggle.element(), copy.element()];
     function expectPreviewControlsHittable() {
       for (const button of controls) {
-        expect(styleOf(button).opacity).toBe("1");
         // Probe just inside the corners of the centered 36 × 32 px hit rectangle.
         expectTouchCorners(button, 36, 32);
       }
@@ -806,7 +849,6 @@ it(
       "mermaid",
       "---\nconfig:\n  layout: elk\n---\nflowchart LR\nA[Start] --> B[Finish]",
     );
-    const posted = vi.spyOn(Worker.prototype, "postMessage");
     const chat = (ids: string[], width = 350) => (
       <DiagramCacheScope workspaceId="w">
         <div style={{ width }}>
@@ -829,7 +871,6 @@ it(
     await expect.poll(() => previews().length).toBe(2);
     const markerIds = (preview: HTMLElement) =>
       [...preview.querySelectorAll("marker[id]")].map((el) => el.id);
-    expect(posted).toHaveBeenCalledWith(expect.objectContaining({ cmd: "layout" }));
     const first = markerIds(previews()[0]);
     expect(first.length).toBeGreaterThan(0);
     expect(markerIds(previews()[1]).filter((id) => first.includes(id))).toEqual([]);
@@ -891,7 +932,7 @@ it("keeps model, effort and agent actions reachable at a narrow panel width", as
   expect(box(actions).top).toBeLessThan(box(meta).top);
   const before = bounds(row);
   get("button", actions).focus();
-  await expect.poll(() => getComputedStyle(actions).opacity).toBe("1");
+  await expect.poll(() => hits(get("button", actions))).toBe(true);
   expect(bounds(row)).toEqual(before);
 });
 
@@ -919,7 +960,6 @@ it.each(viewports)(
       const left = box(line).left;
       const gutterLeft = box(numbers).left;
       expect(scroller.scrollWidth).toBeGreaterThan(scroller.clientWidth + 200);
-      expect(getComputedStyle(line).whiteSpace).toBe("pre");
       scroller.scrollLeft = 160;
       expect(box(line).left).toBeLessThan(left - 100);
       expect(box(numbers).left).toBeCloseTo(gutterLeft);

@@ -1,42 +1,14 @@
 import { useLocaleOverride, setLocaleOverride } from "../ui/i18n/core";
 import { tWorkspace, useWorkspaceT } from "../ui/i18n/workspace";
 import { t } from "../ui/i18n/chat";
-import { useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import type { SystemStatus } from "../domain/client";
 import { formatBytes } from "../ui/format";
 import { Icon } from "../ui/Icon";
+import { Appearance } from "./Appearance";
 import { SidebarDisclosure } from "./SidebarDisclosure";
 import { quotaTone } from "./quota";
 import { usePush } from "./usePush";
-
-interface ThemeController {
-  get: () => "light" | "dark";
-  subscribe: (listener: () => void) => () => void;
-  toggle: () => void;
-}
-
-declare global {
-  interface Window {
-    // Installed synchronously by index.html, not by isolated component mounts.
-    yaatTheme?: ThemeController;
-  }
-}
-
-function ThemeToggle({ controller }: { controller: ThemeController }) {
-  const tr = useWorkspaceT();
-  const dark = useSyncExternalStore(controller.subscribe, controller.get) === "dark";
-  return (
-    <button
-      type="button"
-      aria-label={tr("darkTheme")}
-      aria-pressed={dark}
-      title={tr("darkTheme")}
-      onClick={controller.toggle}
-    >
-      <Icon name={dark ? "moon" : "sun"} />
-    </button>
-  );
-}
 
 const STATUS_COLORS = { danger: "var(--error)", warn: "var(--warning)", normal: "var(--accent)" };
 
@@ -46,19 +18,16 @@ function StatusBar({ label, pct, extra }: { label: string; pct: number; extra?: 
       <span className="clip status-label">{label}</span>
       <span className="status-value">
         <span
-          className="status-bar"
+          className="meter"
           role="progressbar"
           aria-label={label}
           aria-valuenow={pct}
           aria-valuemin={0}
           aria-valuemax={100}
         >
-          <span
-            className="status-bar-fill"
-            style={{ width: `${pct}%`, background: STATUS_COLORS[quotaTone(pct)] }}
-          />
+          <span style={{ width: `${pct}%`, background: STATUS_COLORS[quotaTone(pct)] }} />
         </span>
-        <span className="status-pct" title={extra}>
+        <span className="status-pct tnum" title={extra}>
           {extra && <span className="status-full">{extra}</span>}
           <span className={extra ? "status-compact" : undefined}>{pct}%</span>
         </span>
@@ -248,11 +217,7 @@ export function SidebarDebug({
   return (
     <>
       <div className="sidebar-header">
-        <span className="sidebar-title clip">
-          <span>{tr("workspaces")}</span>{" "}
-          {!connected && <span className="disconnected">{tr("offline")}</span>}
-        </span>
-        <span className="sidebar-actions">
+        <div className="sidebar-actions">
           <button
             type="button"
             className="sidebar-push"
@@ -270,7 +235,9 @@ export function SidebarDebug({
           >
             <Icon name="bell" />
           </button>
-          {window.yaatTheme && <ThemeToggle controller={window.yaatTheme} />}
+          {window.yaatTheme && (
+            <Appearance controller={window.yaatTheme} sidebarOpen={sidebarOpen} />
+          )}
           <button title={tr("newSession")} onClick={() => onCreate()}>
             <Icon name="plus" />
           </button>
@@ -303,7 +270,7 @@ export function SidebarDebug({
             <Icon name="debug" />
             {triggerAbnormal && <span className="sidebar-debug-dot" aria-hidden="true" />}
           </button>
-        </span>
+        </div>
       </div>
       <SidebarDisclosure
         ref={debugStrip}

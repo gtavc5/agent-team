@@ -2,7 +2,8 @@ import * as fs from "fs";
 import * as path from "path";
 import { writeAtomicText } from "../storage/atomic-write";
 import { ensurePrivateDir } from "../storage/layout";
-import TOML from "@iarna/toml";
+import { parse as parseToml } from "smol-toml";
+import { formatTomlReadError, isTomlTable } from "../config/toml";
 import { DirWatcher, filesSignature, filesSize, listCachedProjectFiles } from "./watch";
 
 // A project's objectives: one TOML file per objective under
@@ -14,65 +15,20 @@ import { DirWatcher, filesSignature, filesSize, listCachedProjectFiles } from ".
 // reason only, so it is not proposed again), priorities, and which
 // objectives need which first. A done objective is deleted.
 
-export const OBJECTIVE_STATUSES = ["active", "later", "done", "dropped"] as const;
-export const PRIORITIES = ["high", "normal", "low"] as const;
-export const TASK_STATES = ["todo", "doing", "review", "done", "dropped"] as const;
-
-export type ObjectiveStatus = (typeof OBJECTIVE_STATUSES)[number];
-export type Priority = (typeof PRIORITIES)[number];
-export type TaskState = (typeof TASK_STATES)[number];
-
-export interface Task {
-  id: string;
-  text: string;
-  state: TaskState;
-  // The worker session carrying it out.
-  session?: string;
-}
-
-// A question to settle; settled once it has an outcome.
-export interface Decision {
-  id: string;
-  question: string;
-  outcome?: string;
-}
-
-export interface Objective {
-  id: string;
-  area: string;
-  title: string;
-  // What it is for, in a sentence or two.
-  goal: string;
-  status: ObjectiveStatus;
-  priority: Priority;
-  // Why it is put off or dropped, or why the priority.
-  reason?: string;
-  // Where things stand now (markdown), and when and at which commit of the
-  // writer's folder it was written.
-  context?: string;
-  contextWritten?: number;
-  contextCommit?: string;
-  // Objectives that must come first.
-  dependsOn: string[];
-  tasks: Task[];
-  decisions: Decision[];
-  // Worker sessions that worked on it.
-  sessions: string[];
-  // Links to design docs (markdown).
-  notes?: string;
-  updatedAt: number;
-  // In the archive, out of the board's main view: read and deleted, never
-  // written. Where the file lives, not a field in it.
-  archived?: boolean;
-}
-
-// A file that could not be read stays visible (and is never written over)
-// until someone fixes it.
-export interface BrokenObjective {
-  id: string;
-  error: string;
-  archived?: boolean;
-}
+import {
+  OBJECTIVE_STATUSES,
+  PRIORITIES,
+  TASK_STATES,
+  type BrokenObjective,
+  type Objective,
+  type ObjectiveDecision as Decision,
+  type ObjectiveStatus,
+  type ObjectiveTask as Task,
+  type Priority,
+  type TaskState,
+} from "../../../shared/workspace-types";
+export { OBJECTIVE_STATUSES, PRIORITIES, TASK_STATES };
+export type { BrokenObjective, Decision, Objective, ObjectiveStatus, Priority, Task, TaskState };
 
 // What the tools accept, in characters: the board holds where things stand,
 // not how they got there. Text already longer still reads.
@@ -269,7 +225,7 @@ export class ObjectiveStore {
       const o = parse(id, fs.readFileSync(file, "utf-8"), fs.statSync(file).mtimeMs);
       return { ...o, ...(archived && { archived }) };
     } catch (e) {
-      const error = e instanceof Error ? e.message.split("\n")[0] : String(e);
+      const error = formatTomlReadError(e);
       return { id, error, ...(archived && { archived }) };
     }
   }
@@ -295,7 +251,7 @@ const TASK_KEYS = new Set(["id", "text", "state", "session"]);
 const DECISION_KEYS = new Set(["id", "question", "outcome"]);
 
 export function parse(id: string, text: string, mtimeMs = Date.now()): Objective {
-  const raw = TOML.parse(text.replace(/^\uFEFF/, "")) as Record<string, unknown>;
+  const raw = parseToml(text.replace(/^\uFEFF/, "")) as Record<string, unknown>;
   checkTomlKeys(raw, KEYS);
   const str = tomlText(raw);
   const list = (key: string): unknown[] => {
@@ -305,10 +261,9 @@ export function parse(id: string, text: string, mtimeMs = Date.now()): Objective
   };
   const tables = (key: string, allowed: Set<string>): Array<Record<string, unknown>> =>
     list(key).map((v, i) => {
-      if (typeof v !== "object" || v === null) throw new Error(`${key} entries must be tables`);
-      const row = v as Record<string, unknown>;
-      checkTomlKeys(row, allowed, `${key}[${i}].`);
-      return row;
+      if (!isTomlTable(v)) throw new Error(`${key} entries must be tables`);
+      checkTomlKeys(v, allowed, `${key}[${i}].`);
+      return v;
     });
   const updated = raw.updated;
   const written = raw.context_written;

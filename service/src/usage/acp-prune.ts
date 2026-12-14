@@ -1,9 +1,8 @@
-import { lstatSync, realpathSync, unlinkSync } from "node:fs";
+import { lstatSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
-import { hostPaths } from "../storage/host-paths";
-import { acpProfileLayout, yaatLayout } from "../storage/layout";
+import { yaatLayout } from "../storage/layout";
 import { readBounded } from "../storage/regular";
 import { readWorkspaceMetadata } from "../workspace/state";
 
@@ -44,37 +43,36 @@ export function pruneArchivedAcp(baseDir: string, ledger: DatabaseSync): void {
   }
   if (!archived.size) return;
   const dir = layout.acpConversationsDir;
-  const host = acpProfileLayout(hostPaths().piAgent);
-  const gemini = dirname(dirname(dir));
-  let hostRegistry: string | undefined;
   try {
     if (
       ![
+        layout.root,
         layout.stateDir,
         layout.piHomeDir,
-        dirname(layout.acpSessionRegistry),
+        layout.acpProfileDir,
+        layout.acpGeminiDir,
         dirname(dir),
         dir,
       ].every((p) => lstatSync(p).isDirectory())
     )
       return;
-    if (lstatSync(gemini).isSymbolicLink()) {
-      if (realpathSync(gemini) !== realpathSync(dirname(dirname(host.acpConversationsDir)))) return;
-      hostRegistry = host.acpSessionRegistry;
-    }
   } catch {
     return;
   }
   const bindings = registered(layout.acpSessionRegistry);
-  const hostBindings = hostRegistry ? registered(hostRegistry) : new Set<string>();
-  if (!bindings || !hostBindings) return;
+  if (!bindings) return;
   const candidates = ledger.prepare(`
     SELECT c.session, c.idx, min(w.workspace) AS owner FROM acp_cursor c
     JOIN usage_workspace w ON w.session=c.session COLLATE NOCASE AND w.source='acp'
     WHERE c.partial=0 GROUP BY c.session HAVING count(*)=1`);
+  const fork = ledger
+    .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='acp_fork'")
+    .get()
+    ? ledger.prepare("SELECT inherited_through FROM acp_fork WHERE session=?")
+    : undefined;
   const fact = ledger.prepare(
     `SELECT 1 FROM observations WHERE source='acp' AND session=? AND id=?
-      AND timestamp IS NOT NULL AND json_extract(fact,'$.model') IS NOT NULL`,
+      AND timestamp IS NOT NULL AND model IS NOT NULL`,
   );
   for (const { session, idx, owner } of candidates.all()) {
     if (
@@ -83,8 +81,7 @@ export function pruneArchivedAcp(baseDir: string, ledger: DatabaseSync): void {
       !uuid.test(session) ||
       typeof owner !== "string" ||
       !archived.has(owner) ||
-      bindings.has(session.toLowerCase()) ||
-      hostBindings.has(session.toLowerCase())
+      bindings.has(session.toLowerCase())
     )
       continue;
     try {
@@ -97,11 +94,23 @@ export function pruneArchivedAcp(baseDir: string, ledger: DatabaseSync): void {
         lstatSync(stem + ".db-journal", { throwIfNoEntry: false })
       )
         continue;
+      const inherited = fork?.get(session)?.inherited_through ?? -1;
+      if (
+        typeof idx !== "number" ||
+        typeof inherited !== "number" ||
+        !Number.isSafeInteger(inherited) ||
+        inherited < -1 ||
+        inherited > idx
+      )
+        continue;
       const complete = (db: DatabaseSync) => {
         if (db.prepare("SELECT max(idx) AS tail FROM gen_metadata").get()?.tail !== idx)
           return false;
-        for (const row of db.prepare("SELECT idx FROM gen_metadata").iterate())
-          if (!fact.get(session, String(row.idx))) return false;
+        for (const row of db.prepare("SELECT idx FROM gen_metadata").iterate()) {
+          if (typeof row.idx !== "number" || !Number.isSafeInteger(row.idx) || row.idx < 0)
+            return false;
+          if (row.idx > inherited && !fact.get(session, String(row.idx))) return false;
+        }
         return true;
       };
       {
@@ -117,7 +126,6 @@ export function pruneArchivedAcp(baseDir: string, ledger: DatabaseSync): void {
       // Recheck ownership after verification, which may scan many inference rows.
       if (
         registered(layout.acpSessionRegistry)?.has(session.toLowerCase()) !== false ||
-        (hostRegistry && registered(hostRegistry)?.has(session.toLowerCase()) !== false) ||
         !Array.from(readWorkspaceMetadata(baseDir)).some(
           (ws) =>
             ws.id === owner &&

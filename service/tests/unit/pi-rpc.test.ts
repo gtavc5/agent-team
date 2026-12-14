@@ -1,4 +1,3 @@
-import { inspectPiAcpProfile } from "../../src/session/acp/auth";
 import {
   prepareControlledPiAgentHome,
   type PrepareControlledPiAgentHomeOptions,
@@ -11,7 +10,13 @@ import * as fs from "node:fs";
 import { piFrame, piFrames } from "../snap/pi-wire";
 import * as path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { discoverLocalPiPackages, type PiPackageEntry } from "../../src/session/pi-agent-home";
+import {
+  DEFAULT_PI_SUBAGENTS_CONFIG,
+  DEFAULT_SUBAGENT_TOOL_DESCRIPTION,
+  discoverLocalPiPackages,
+  resolveBundledAcpEntry,
+  type PiPackageEntry,
+} from "../../src/session/pi-agent-home";
 import { LfJsonLineDecoder, MAX_FRAME_BYTES, PiRpcClient } from "../../src/session/pi-rpc";
 import { PiSession } from "../../src/session/pi";
 import {
@@ -254,17 +259,6 @@ afterEach(() => {
 });
 
 describe("Pi RPC process-tree shutdown", () => {
-  const createAcpHarnessLeaf = (cwd: string) => {
-    const leaf = path.join(
-      cwd,
-      "localharness_external" + (process.platform === "win32" ? ".exe" : ""),
-    );
-    // macOS ps reports the symlink name while dyld resolves Node’s original library paths.
-    if (process.platform === "darwin") fs.symlinkSync(process.execPath, leaf);
-    else fs.copyFileSync(process.execPath, leaf, fs.constants.COPYFILE_FICLONE);
-    return leaf;
-  };
-
   const expectExited = (pid: number) => {
     if (process.platform === "win32") {
       expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
@@ -278,73 +272,17 @@ describe("Pi RPC process-tree shutdown", () => {
   const readTreePids = (cwd: string) =>
     [0, 1, 2, 3].map((role) => Number(fs.readFileSync(path.join(cwd, `role-${role}.pid`), "utf8")));
 
-  it("waits for an ACP harness that outlives Pi and its detached supervisor", async () => {
-    const cwd = testDirectory("pi-acp-exit-"),
-      file = path.join(cwd, "tree.cjs");
-    const leaf = createAcpHarnessLeaf(cwd);
-    // Windows libuv kills non-detached children when their parent's job closes.
-    fs.writeFileSync(
-      file,
-      `const fs=require('node:fs'),child=require('node:child_process'),role=Number(process.argv[2]);
-      fs.writeFileSync('role-'+role+'.pid.tmp',String(process.pid));fs.renameSync('role-'+role+'.pid.tmp','role-'+role+'.pid');
-      if(role===3)process.title='localharness_external';
-      if(role<3){const next=child.spawn(role===2?${JSON.stringify(leaf)}:process.execPath,[__filename,String(role+1)],{detached:role<2||process.platform==='win32',stdio:'ignore'});
-        if(role<2)next.once('exit',code=>process.exit(code??1));next.unref();}
-      if(role===0)process.stdin.resume().once('end',()=>fs.writeFileSync('eof',''));
-      if(role>=2)setInterval(()=>{if(!fs.existsSync(__dirname))process.exit(1);if(!fs.existsSync(role===3?'release':'eof'))return;if(role===3)fs.writeFileSync('finished','');process.exit(0);},20);
-      setTimeout(()=>process.exit(1),20000);`,
-    );
-    const proc = spawn(process.execPath, [file, "0"], { cwd, detached: true, stdio: "pipe" });
-    const rpc = new PiRpcClient({ child: proc, stdin: proc.stdin, stdout: proc.stdout });
-    const release = path.join(cwd, "release"),
-      finished = path.join(cwd, "finished");
-    let pids: number[] = [];
-    let isolated: Promise<void> | undefined;
-    try {
-      pids = await vi.waitFor(() => readTreePids(cwd), { timeout: 5000 });
-      const harness = pids[3];
-      const polled = deferred();
-      const { setTimeout: realDelay } =
-        await vi.importActual<typeof import("node:timers/promises")>("node:timers/promises");
-      vi.mocked(processPollDelay).mockImplementationOnce((...args) => {
-        polled.resolve();
-        return realDelay(...args);
-      });
-      const exited = once(proc, "exit");
-      isolated = rpc.isolateAcp().then(() => expect(fs.existsSync(finished)).toBe(true));
-      void isolated.catch(() => {});
-      expect(await exited).toEqual([0, null]);
-      // The first poll delay after Pi's exit proves the remaining harness was observed.
-      // Surface an inventory failure directly instead of timing out on the spy.
-      await Promise.race([polled.promise, isolated]);
-      expect(process.kill(harness, 0)).toBe(true);
-      expect(await Promise.race([isolated, Promise.resolve("pending")])).toBe("pending");
-      expect(fs.existsSync(finished)).toBe(false);
-      fs.writeFileSync(release, "");
-      await isolated;
-      for (const pid of pids) expectExited(pid);
-    } finally {
-      vi.mocked(processPollDelay).mockReset();
-      fs.writeFileSync(release, "");
-      await isolated?.catch(() => {});
-      await rpc.shutdown();
-      for (const pid of pids) await vi.waitFor(() => expectExited(pid), { timeout: 3000 });
-    }
-  }, 20000);
-
   it("disposes PiSession with an attached ACP child tree and leaves zero residual PIDs", async () => {
     const cwd = testDirectory("pi-acp-dispose-"),
       file = path.join(cwd, "fake-pi-acp.cjs");
-    const leaf = createAcpHarnessLeaf(cwd);
-    // Role 0 answers Pi startup RPC while keeping a 3-level attached ACP subtree alive,
-    // ignoring stdin EOF and SIGTERM so PiSession.dispose() must reap the full tree.
+    // Role 0 answers Pi startup RPC while keeping three levels of attached descendants alive.
+    // Ignoring stdin EOF and SIGTERM makes dispose exercise tree shutdown, not ACP discovery.
     fs.writeFileSync(
       file,
       `const fs=require('node:fs'),child=require('node:child_process'),rl=require('node:readline'),role=Number(process.argv[2]);
       fs.writeFileSync('role-'+role+'.pid.tmp',String(process.pid));fs.renameSync('role-'+role+'.pid.tmp','role-'+role+'.pid');
-      if(role===3)process.title='localharness_external';
       process.on('SIGTERM',()=>{});
-      if(role<3){const next=child.spawn(role===2?${JSON.stringify(leaf)}:process.execPath,[__filename,String(role+1)],{stdio:'ignore'});next.unref();}
+      if(role<3){const next=child.spawn(process.execPath,[__filename,String(role+1)],{stdio:'ignore'});next.unref();}
       if(role===0){
         const replies=JSON.parse(fs.readFileSync('startup.json','utf8'));
         rl.createInterface({input:process.stdin}).on('line',line=>{
@@ -461,23 +399,25 @@ describe("Pi RPC process-tree shutdown", () => {
     const worker = path.join(cwd, "tree-role.cjs");
     fs.mkdirSync(path.dirname(sup), { recursive: true });
     fs.mkdirSync(path.dirname(wrapper), { recursive: true });
-    // One parameterized script drives Pi, supervisor descendants, and an unrelated detached runner.
+    // EOF lets the wrapper exit, then the supervisor and Pi. The leaf stays alive until released.
+    // On Windows, detach the leaf so it survives the wrapper's job closing.
     fs.writeFileSync(
       worker,
       `const fs=require('node:fs'),cp=require('node:child_process'),role=process.argv[2];
       const mark=(n)=>{fs.writeFileSync(n+'.pid.tmp',String(process.pid));fs.renameSync(n+'.pid.tmp',n+'.pid');};
       const wait=(f,done)=>{setInterval(()=>{if(!fs.existsSync(__dirname))process.exit(1);if(!fs.existsSync(f))return;if(done)fs.writeFileSync(done,'');process.exit(0);},20);setTimeout(()=>process.exit(1),20000);};
-      const go=(args,detached)=>cp.spawn(process.execPath,args,{cwd:__dirname,detached,stdio:'ignore'}).unref();
+      const go=(args,detached)=>cp.spawn(process.execPath,args,{cwd:__dirname,detached,stdio:'ignore'});
+      const exitWith=(child)=>child.once('exit',code=>process.exit(code??1));
       mark(role);
       if(role==='pi'){
-        go([${JSON.stringify(sup)},'--command',${JSON.stringify(wrapper)}],true);
-        if(${String(!!opts.withRunner)})go([__filename,'runner'],true);
-        process.stdin.resume().once('end',()=>{fs.writeFileSync('eof','');process.exit(0);});
+        exitWith(go([${JSON.stringify(sup)},'--command',${JSON.stringify(wrapper)}],true));
+        if(${String(!!opts.withRunner)})go([__filename,'runner'],true).unref();
+        process.stdin.resume().once('end',()=>fs.writeFileSync('eof',''));
         setTimeout(()=>process.exit(1),20000);
-      }else if(role==='sup'){go([${JSON.stringify(wrapper)}],true);wait('eof');}
-      else if(role==='wrapper'){go([__filename,'leaf'],${String(!!opts.detachLeaf)}||process.platform==='win32');wait('eof');}
+      }else if(role==='sup'){exitWith(go([${JSON.stringify(wrapper)}],true));}
+      else if(role==='wrapper'){go([__filename,'leaf'],${String(!!opts.detachLeaf)}||process.platform==='win32').unref();wait('eof');}
       else if(role==='leaf'){wait('release','finished');}
-      else if(role==='runner'){go([${JSON.stringify(sup)},'--command',${JSON.stringify(wrapper)},'--nested'],true);wait('release-runner');}
+      else if(role==='runner'){go([${JSON.stringify(sup)},'--command',${JSON.stringify(wrapper)},'--nested'],true).unref();wait('release-runner');}
       else if(role==='nested-sup'){wait('release-runner');}`,
     );
     fs.writeFileSync(
@@ -522,6 +462,7 @@ describe("Pi RPC process-tree shutdown", () => {
         .then(() => expect(fs.existsSync(path.join(cwd, "finished"))).toBe(true));
       void isolated.catch(() => {});
       expect(await exited).toEqual([0, null]);
+      // Once Pi exits, the supervisor and wrapper have exited too. The poll still sees the leaf.
       await Promise.race([polled.promise, isolated]);
       expect(process.kill(acpPids[3], 0)).toBe(true);
       expect(await Promise.race([isolated, Promise.resolve("pending")])).toBe("pending");
@@ -564,7 +505,6 @@ describe("prepareControlledPiAgentHome", () => {
   const providerSource = "npm:pi-antigravity-acp-provider";
   const subagentsSource = "npm:pi-subagents";
   const providerEntry = "extensions/index.ts";
-  const acpProfile = "antigravity-acp-provider/config.json";
 
   function writeExtension(root: string, relative: string): string {
     const file = path.join(root, relative);
@@ -581,15 +521,14 @@ describe("prepareControlledPiAgentHome", () => {
     const root = testDirectory("pi-agent-source-");
     const sourceAgentDir = path.join(root, "agent");
     const provider = path.join(sourceAgentDir, "npm/node_modules", providerSource.slice(4));
-    const entry = writeExtension(provider, providerEntry);
-    writeExtension(
-      path.join(sourceAgentDir, "npm/node_modules", subagentsSource.slice(4)),
-      "extensions/index.ts",
-    );
+    writeExtension(provider, providerEntry);
+    const subagents = path.join(sourceAgentDir, "npm/node_modules", subagentsSource.slice(4));
+    writeExtension(subagents, "extensions/index.ts");
     writePackages(sourceAgentDir, subagentsSource, providerSource);
+    const entry = resolveBundledAcpEntry()!;
     const runtime = (options?: Partial<PrepareControlledPiAgentHomeOptions>) =>
       prepareControlledPiAgentHome({ mode: "runtime", sourceAgentDir, dataDir: root, ...options });
-    return { root, sourceAgentDir, provider, entry, runtime };
+    return { root, sourceAgentDir, provider, subagents, entry, runtime };
   }
 
   it.runIf(process.platform === "win32")("copies Pi auth when file symlinks are denied", () => {
@@ -621,8 +560,18 @@ describe("prepareControlledPiAgentHome", () => {
     }
   });
 
-  it("resolves a renamed provider by manifest identity and honors package and entry exclusions", () => {
-    const { root, provider, sourceAgentDir, runtime } = source();
+  it("strips ambient and renamed host ACP providers, loads the bundled entry, and honors package and entry exclusions", () => {
+    const { root, provider, subagents, entry, sourceAgentDir, runtime } = source();
+    const hostSettingsBefore = fs.readFileSync(path.join(sourceAgentDir, "settings.json"), "utf8");
+    const first = runtime();
+    expect(first.resolvedPackages.piAntigravityEntryPath).toBe(entry);
+    expect(JSON.parse(fs.readFileSync(first.settingsPath, "utf8"))).toMatchObject({
+      packages: [fs.realpathSync.native(subagents)],
+    });
+    expect(fs.readFileSync(path.join(sourceAgentDir, "settings.json"), "utf8")).toBe(
+      hostSettingsBefore,
+    );
+
     const alias = path.join(root, "provider-alias");
     fs.renameSync(provider, alias);
     fs.writeFileSync(
@@ -632,33 +581,46 @@ describe("prepareControlledPiAgentHome", () => {
         pi: { extensions: ["extensions/*.ts"] },
       }),
     );
-    const entry = fs.realpathSync.native(path.join(alias, providerEntry));
-    writePackages(sourceAgentDir, alias);
-    expect(runtime().resolvedPackages.piAntigravityEntryPath).toBe(entry);
+    writePackages(sourceAgentDir, subagentsSource, alias, { source: alias });
+    const aliased = runtime();
+    expect(aliased.resolvedPackages.piAntigravityEntryPath).toBe(entry);
+    expect(JSON.parse(fs.readFileSync(aliased.settingsPath, "utf8"))).toMatchObject({
+      packages: [fs.realpathSync.native(subagents)],
+    });
     expect(
       runtime({ excludePackages: ["pi-antigravity-acp-provider"] }).resolvedPackages
         .piAntigravityEntryPath,
     ).toBeUndefined();
+    expect(
+      runtime({ excludePackages: ["npm:pi-antigravity-acp-provider"] }).resolvedPackages
+        .piAntigravityEntryPath,
+    ).toBeUndefined();
+
+    const subagentsReal = fs.realpathSync.native(subagents);
+    const subagentsEntry = fs.realpathSync.native(path.join(subagents, "extensions/index.ts"));
     for (const [extensions, accepted] of [
       [["extensions/*.ts"], true],
       [["extensions/*.ts", "!index.ts"], false],
       [["!index.ts", "+./extensions/index.ts"], true],
       [["extensions"], false],
       [["extensions/**"], true],
-      [["+./extensions/index.ts", `-${entry}`], false],
+      [["+./extensions/index.ts", `-${subagentsEntry}`], false],
       [[], false],
     ] as const) {
-      writePackages(sourceAgentDir, alias, { source: alias, extensions: [...extensions] });
-      expect(discoverLocalPiPackages(sourceAgentDir).piAntigravityEntryPath).toBe(
-        accepted ? entry : undefined,
+      writePackages(sourceAgentDir, subagentsReal, {
+        source: subagentsReal,
+        extensions: [...extensions],
+      });
+      expect(discoverLocalPiPackages(sourceAgentDir).piSubagentsRoot).toBe(
+        accepted ? subagentsReal : undefined,
       );
     }
     writePackages(sourceAgentDir, {
-      source: alias,
+      source: subagentsReal,
       autoload: false,
       extensions: ["+extensions/index.ts", "!index.ts"],
     });
-    expect(discoverLocalPiPackages(sourceAgentDir).piAntigravityEntryPath).toBeUndefined();
+    expect(discoverLocalPiPackages(sourceAgentDir).piSubagentsRoot).toBeUndefined();
     writePackages(sourceAgentDir, { source: subagentsSource, extensions: [] });
     expect(runtime().resolvedPackages.piSubagentsRoot).toBeUndefined();
   });
@@ -690,171 +652,45 @@ describe("prepareControlledPiAgentHome", () => {
     expect(discoverLocalPiPackages(sourceAgentDir).piSubagentsRoot).toBeUndefined();
   });
 
-  it("gates the managed native command policy on the selected provider manifest", () => {
-    const { provider, runtime } = source();
-    for (const [enabled, versions] of [
-      [
-        false,
-        [
-          undefined,
-          25,
-          "0.1",
-          "0.01.25",
-          "0.1.26-alpha.01",
-          "0.1.26+",
-          "0.0.99",
-          "0.1.23",
-          "0.1.24",
-          "0.1.25-alpha.1",
-        ],
-      ],
-      [
-        true,
-        ["0.1.25", "0.1.25+build.01", "0.1.26-alpha.1", "0.1.26", "0.1.100", "0.2.0", "1.0.0"],
-      ],
-    ] as const) {
-      for (const version of versions) {
-        fs.writeFileSync(path.join(provider, "package.json"), JSON.stringify({ version }));
-        const file = path.join(runtime().piAgentDir, acpProfile);
-        const value = JSON.parse(fs.readFileSync(file, "utf8")) as { disabledTools?: string[] };
-        expect(value.disabledTools, String(version)).toEqual(enabled ? ["run_command"] : undefined);
-        fs.unlinkSync(file);
-      }
+  it("seeds zero-config pi-subagents defaults, shallow-merges host overrides without mutating host symlinks, and seeds fallback tool descriptions", () => {
+    const { sourceAgentDir, runtime } = source();
+    const initial = runtime();
+    const managedSubagentCfg = path.join(initial.piAgentDir, "extensions/subagent/config.json");
+    const managedToolDesc = path.join(initial.piAgentDir, "subagent-tool-description.md");
+
+    expect(fs.lstatSync(managedSubagentCfg).isFile()).toBe(true);
+    expect(JSON.parse(fs.readFileSync(managedSubagentCfg, "utf8"))).toEqual(
+      DEFAULT_PI_SUBAGENTS_CONFIG,
+    );
+    expect(fs.lstatSync(managedToolDesc).isFile()).toBe(true);
+    expect(fs.readFileSync(managedToolDesc, "utf8")).toBe(DEFAULT_SUBAGENT_TOOL_DESCRIPTION);
+
+    const hostSubagentCfg = path.join(sourceAgentDir, "extensions/subagent/config.json");
+    fs.mkdirSync(path.dirname(hostSubagentCfg), { recursive: true });
+    const hostConfigText = JSON.stringify({ asyncByDefault: false, waitTool: true });
+    fs.writeFileSync(hostSubagentCfg, hostConfigText);
+    if (process.platform !== "win32") {
+      fs.unlinkSync(managedSubagentCfg);
+      fs.symlinkSync(hostSubagentCfg, managedSubagentCfg);
     }
-  });
 
-  it("merges valid native tool IDs once, repairs malformed lists, and leaves downgrades alone", () => {
-    const { provider, runtime } = source();
-    const manifest = path.join(provider, "package.json");
-    const { piAgentDir } = runtime();
-    const file = path.join(piAgentDir, acpProfile);
-    const profile = (disabledTools: unknown) => ({
-      permissions: "yolo",
-      runtimeUpdates: "manual",
-      disabledTools,
-      extra: 42,
+    const hostToolDesc = path.join(sourceAgentDir, "subagent-tool-description.md");
+    fs.writeFileSync(hostToolDesc, "Custom host subagent policy\n");
+
+    runtime();
+    expect(fs.lstatSync(managedSubagentCfg).isSymbolicLink()).toBe(false);
+    expect(fs.lstatSync(managedSubagentCfg).isFile()).toBe(true);
+    expect(JSON.parse(fs.readFileSync(managedSubagentCfg, "utf8"))).toEqual({
+      ...DEFAULT_PI_SUBAGENTS_CONFIG,
+      asyncByDefault: false,
+      waitTool: true,
     });
-    for (const [before, after] of [
-      [
-        ["other", "other"],
-        ["other", "run_command"],
-      ],
-      [
-        ["run_command", "other", "run_command"],
-        ["run_command", "other"],
-      ],
-      [["other", 42], ["run_command"]],
-      ["invalid", ["run_command"]],
-    ] as const) {
-      const old = JSON.stringify(profile(before));
-      fs.writeFileSync(file, old);
-      fs.writeFileSync(manifest, '{"version":"0.1.23"}');
-      runtime();
-      expect(fs.readFileSync(file, "utf8")).toBe(old);
-      fs.writeFileSync(manifest, '{"version":"0.1.25"}');
-      expect(inspectPiAcpProfile(piAgentDir, undefined, true).status).toBe("valid");
-      expect(fs.readFileSync(file, "utf8")).toBe(old);
-      runtime();
-      expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual(profile(after));
-      const unchanged = JSON.stringify(profile(after));
-      fs.writeFileSync(file, unchanged); // Detect even an equivalent atomic rewrite.
-      runtime();
-      expect(fs.readFileSync(file, "utf8")).toBe(unchanged);
+    expect(fs.readFileSync(hostSubagentCfg, "utf8")).toBe(hostConfigText);
+
+    if (process.platform !== "win32") {
+      expect(fs.lstatSync(managedToolDesc).isSymbolicLink()).toBe(true);
     }
-  });
-
-  it("quarantines invalid ACP configuration without mutating it or disabling pi-subagents", () => {
-    const { runtime, entry, sourceAgentDir } = source();
-    const standalone = path.join(sourceAgentDir, acpProfile);
-    fs.mkdirSync(path.dirname(standalone));
-    fs.writeFileSync(standalone, '{"runtimeUpdates":"automatic"}');
-    const initial = runtime({ piAcp: { permissions: "auto_edit", runtime_updates: "notify" } });
-    const profile = path.join(initial.piAgentDir, acpProfile);
-    expect(JSON.parse(fs.readFileSync(profile, "utf8"))).toMatchObject({
-      permissions: "auto_edit",
-      runtimeUpdates: "notify",
-    });
-    expect(fs.readFileSync(standalone, "utf8")).toBe('{"runtimeUpdates":"automatic"}');
-    for (const invalid of ["{", "[]", '{"permissions":"unexpected"}']) {
-      fs.writeFileSync(profile, invalid);
-      const broken = runtime();
-      expect(broken.providerError).toContain(profile);
-      expect(broken.resolvedPackages.piAntigravityEntryPath).toBeUndefined();
-      expect(broken.resolvedPackages.piSubagentsRoot).toBe(
-        initial.resolvedPackages.piSubagentsRoot,
-      );
-      expect(fs.readFileSync(profile, "utf8")).toBe(invalid);
-    }
-    fs.writeFileSync(profile, '{"permissions":"default"}');
-    expect(runtime().resolvedPackages.piAntigravityEntryPath).toBe(entry);
-  });
-
-  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
-    "inspects a read-only ACP profile without mutating it and hardens the runtime directory",
-    () => {
-      const { runtime } = source();
-      const { piAgentDir } = runtime();
-      const profile = inspectPiAcpProfile(piAgentDir);
-      const directory = path.dirname(profile.path);
-      fs.chmodSync(directory, 0o500);
-      try {
-        const policy = { permissions: "default" } as const;
-        expect(inspectPiAcpProfile(piAgentDir).status).toBe("valid");
-        expect(inspectPiAcpProfile(piAgentDir, policy).status).toBe("invalid");
-        expect(fs.statSync(directory).mode & 0o777).toBe(0o500);
-        expect(runtime({ piAcp: policy }).providerError).toBeUndefined();
-        expect(fs.statSync(directory).mode & 0o777).toBe(0o700);
-      } finally {
-        fs.chmodSync(directory, 0o700);
-      }
-    },
-  );
-
-  it.for([
-    { kind: "hard link", link: fs.linkSync },
-    { kind: "symlink", link: fs.symlinkSync },
-  ])("rejects a managed ACP profile $kind", ({ kind, link }, { skip }) => {
-    // Creating a file symlink on Windows requires a privilege unavailable on some hosts.
-    if (kind === "symlink" && process.platform === "win32") skip();
-    const { root, runtime } = source();
-    const { piAgentDir } = runtime();
-    const profile = path.join(piAgentDir, acpProfile);
-    const outside = path.join(root, "outside.json");
-    fs.writeFileSync(outside, "{}");
-    fs.unlinkSync(profile);
-    link(outside, profile);
-    expect(inspectPiAcpProfile(piAgentDir)).toMatchObject({
-      status: "invalid",
-      reason: "not a regular file",
-    });
-    if (kind === "hard link" && process.platform !== "win32")
-      expect(runtime).toThrow("hard-linked private entry");
-    else expect(runtime().resolvedPackages.piAntigravityEntryPath).toBeUndefined();
-    expect(fs.readFileSync(outside, "utf8")).toBe("{}");
-    const stat = fs.lstatSync(profile);
-    if (kind === "symlink") expect(stat.isSymbolicLink()).toBe(true);
-    else expect(stat.nlink).toBe(2);
-  });
-
-  it("maps first host login and refresh while refusing to replace a separate managed ACP store", () => {
-    const { runtime, sourceAgentDir } = source();
-    const relative = "antigravity-acp-provider/gemini/antigravity-acp/acp_token.json";
-    const host = path.join(sourceAgentDir, relative);
-    fs.mkdirSync(path.dirname(host), { recursive: true });
-    fs.writeFileSync(host, '{"refresh_token":"first"}');
-    const { piAgentDir } = runtime();
-    const managed = path.join(piAgentDir, relative);
-    expect(fs.realpathSync(managed)).toBe(fs.realpathSync(host));
-    fs.writeFileSync(host + ".new", '{"refresh_token":"next"}');
-    fs.renameSync(host + ".new", host);
-    expect(fs.readFileSync(managed, "utf8")).toBe('{"refresh_token":"next"}');
-    fs.unlinkSync(path.join(piAgentDir, "antigravity-acp-provider/gemini"));
-    fs.mkdirSync(path.dirname(managed), { recursive: true });
-    fs.copyFileSync(host, managed);
-    const conflict = runtime();
-    expect(conflict.providerError).toContain("move the managed gemini directory");
-    expect(conflict.resolvedPackages.piAntigravityEntryPath).toBeUndefined();
-    expect(fs.readFileSync(managed, "utf8")).toBe('{"refresh_token":"next"}');
+    expect(fs.readFileSync(managedToolDesc, "utf8")).toBe("Custom host subagent policy\n");
   });
 
   it.each(["test-synthetic", "test-copied-creds"] as const)(
@@ -863,8 +699,9 @@ describe("prepareControlledPiAgentHome", () => {
       const { root, sourceAgentDir } = source();
       const sourceGeminiDir = path.join(root, "gemini");
       fs.mkdirSync(sourceGeminiDir);
-      const acpStore = path.join(sourceAgentDir, "antigravity-acp-provider/gemini");
-      fs.mkdirSync(acpStore, { recursive: true });
+      const acpStore = path.join(sourceGeminiDir, "antigravity-cli");
+      fs.mkdirSync(acpStore);
+      fs.writeFileSync(path.join(acpStore, "antigravity-oauth-token"), "host-only");
       fs.writeFileSync(path.join(sourceAgentDir, "auth.json"), '{"token":"fake"}');
       fs.writeFileSync(path.join(sourceGeminiDir, "oauth_creds.json"), '{"access":"fake"}');
       fs.writeFileSync(
@@ -886,9 +723,7 @@ describe("prepareControlledPiAgentHome", () => {
       expect(JSON.parse(fs.readFileSync(home.settingsPath, "utf8"))).not.toHaveProperty(
         "httpProxy",
       );
-      expect(fs.existsSync(path.join(home.piAgentDir, "antigravity-acp-provider/gemini"))).toBe(
-        false,
-      );
+      expect(fs.existsSync(path.join(home.geminiHome!, "antigravity-cli"))).toBe(false);
       const auth = path.join(home.piAgentDir, "auth.json");
       expect(JSON.parse(fs.readFileSync(auth, "utf8"))).toEqual(
         mode === "test-synthetic" ? {} : { token: "fake" },

@@ -1,5 +1,5 @@
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
 
 export const expandHome = (value: string, home = homedir()) =>
   value.replace(/^~(?:[\\/](.*))?$/, (_, suffix: string | undefined) => join(home, suffix ?? ""));
@@ -17,4 +17,27 @@ export function hostPaths(
     codex: env.CODEX_HOME || join(home, ".codex"),
     vscodeServer: join(home, ".vscode-server"),
   };
+}
+
+export function hostAgyOauthTokenPath(env: NodeJS.ProcessEnv = process.env): string {
+  return join(hostPaths(env).gemini, "antigravity-cli", "antigravity-oauth-token");
+}
+
+export function isCodexThreadUuid(thread: unknown): thread is string {
+  return typeof thread === "string" && /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(thread);
+}
+
+// thread/start can precede file creation. Bind only the host-relative name here.
+// The context worker verifies file ownership and header on every read.
+export function codexRolloutBinding(thread: string, file: unknown): string | undefined {
+  if (
+    typeof file !== "string" ||
+    !isCodexThreadUuid(thread) ||
+    file.split(/[\\/]/).some((part) => part === ".." || part === ".")
+  )
+    return;
+  const rel = isAbsolute(file) ? relative(hostPaths().codex, file) : file;
+  const portable = rel.split(sep).join("/");
+  const match = /^sessions\/(?:\d+\/)*rollout-(?:[\dT-]+-)?([a-f\d-]{36})\.jsonl$/i.exec(portable);
+  return match?.[1] === thread ? portable : undefined;
 }

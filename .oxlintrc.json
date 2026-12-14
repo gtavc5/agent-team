@@ -76,7 +76,7 @@
     },
     {
       "files": ["webview/**/*.{ts,tsx}", "webview/public/sw.js"],
-      "excludeFiles": ["webview/*.{ts,tsx}", "webview/tests/import-dag.test.ts"],
+      "excludeFiles": ["webview/*.{ts,tsx}"],
       "env": { "browser": true, "node": false }
     },
     {

@@ -11,8 +11,9 @@ import {
   deployWorker,
   scheduleDeferred,
 } from "./deploy.ts";
+import { dependencyPlan } from "./dependencies.ts";
 import { health } from "./health.ts";
-import { pathEntry, requireMigrated } from "./paths.ts";
+import { pathEntry } from "./paths.ts";
 import { runtime, writePins } from "./runtime.ts";
 import { CommandExit, command, manage, register, showLogs, succeeds, uninstall } from "./unit.ts";
 import { usage } from "./usage.ts";
@@ -43,22 +44,26 @@ async function main(args: string[]) {
     : u.dryRun
       ? "ignore"
       : ["ignore", process.stderr, process.stderr];
-  if (action !== "stop" && action !== "status") requireMigrated(base, repo);
   switch (action) {
     case "init-config":
       return done(initConfig(u, config, json));
-    case "install-deps": {
-      const tools = runtime(repo, base, { npm: true });
-      command(
-        tools.npm,
-        ["install", "--global=false", "--location=project", "--prefix", repo],
-        u.dryRun,
-        { cwd: repo, env: tools.env, stdio },
-      );
-      return done();
-    }
+    case "install-deps":
     case "install": {
-      const tools = runtime(repo, base, { pins: false, npm: true, pi: true });
+      const depsOnly = action === "install-deps";
+      const tools = runtime(repo, base, {
+        pins: depsOnly,
+        npm: true,
+        pi: !depsOnly,
+        optionalPi: depsOnly,
+        repair: depsOnly && !u.dryRun,
+      });
+      const plan = dependencyPlan(repo, flag("offline"), depsOnly);
+      const dependencySync = (depsOnly || !flag("no-build")) && plan.sync;
+      if (dependencySync) {
+        command(tools.npm, plan.args, u.dryRun, { cwd: repo, env: tools.env, stdio });
+        if (!u.dryRun) plan.record();
+      } else if (u.dryRun && !json) console.log("[dry-run] skip dependency sync");
+      if (depsOnly) return done({ dependencySync });
       if (
         !u.dryRun &&
         !succeeds(tools.pi, ["--version"], { env: { ...tools.env, PI_OFFLINE: "1" } })
@@ -77,7 +82,7 @@ async function main(args: string[]) {
           );
       } else writePins(repo, base, tools, json);
       await register(u, flag("no-start"), json);
-      return done({ label: u.label });
+      return done({ label: u.label, dependencySync });
     }
     case "start":
     case "stop":
@@ -113,6 +118,7 @@ async function main(args: string[]) {
       });
     case "deploy-deferred":
       return scheduleDeferred(u, parsed.timeout, {
+        offline: flag("offline"),
         whenIdle: flag("when-idle"),
         invalidExtra: Boolean(extra || flag("no-build") || flag("verify")),
         json,

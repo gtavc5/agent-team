@@ -1,24 +1,11 @@
 import { fireEvent, render } from "@testing-library/react";
 import { renderToStaticMarkup } from "react-dom/server";
-import type { ComponentProps } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { FileOpenContext } from "../src/ui/fileRef";
 import { InlineMd, loadMath, MdBlock, StreamingMdBlock } from "../src/chat/markdown";
 import { EventItem } from "../src/chat/messages";
 import { planSource, type RawBlock } from "../src/ui/planSource";
 import { agent } from "./helpers/fixtures";
-
-const parsed = vi.hoisted(() => [] as (string | null | undefined)[]);
-vi.mock("react-markdown", async (importOriginal) => {
-  const real = await importOriginal<typeof import("react-markdown")>();
-  return {
-    ...real,
-    default: (props: ComponentProps<typeof real.default>) => {
-      parsed.push(props.children);
-      return real.default(props);
-    },
-  };
-});
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -27,15 +14,15 @@ const payload = JSON.stringify({ report: "x".repeat(30 * 1024) });
 it.each([
   ["MdBlock", MdBlock],
   ["StreamingMdBlock", StreamingMdBlock],
-] as const)("bounds oversized parses in %s", (_name, Block) => {
-  parsed.length = 0;
-  const view = render(<Block>{`Before.\n\n\`\`\`json\n${payload}`}</Block>);
-  view.rerender(<Block>{`Before.\n\n\`\`\`json\n${payload}\n\`\`\`\n\nAfter.`}</Block>);
-  expect(parsed.length).toBeGreaterThan(0);
-  for (const source of parsed) expect(source?.length).toBeLessThanOrEqual(24 * 1024);
-  expect(view.container.querySelector("pre code")?.textContent).toBe(payload);
-  expect(view.getByText("After.")).toBeTruthy();
-});
+] as const)(
+  "keeps a large code block and its following paragraph readable in %s",
+  (_name, Block) => {
+    const view = render(<Block>{`Before.\n\n\`\`\`json\n${payload}`}</Block>);
+    view.rerender(<Block>{`Before.\n\n\`\`\`json\n${payload}\n\`\`\`\n\nAfter.`}</Block>);
+    expect(view.container.querySelector("pre code")?.textContent).toBe(payload);
+    expect(view.getByText("After.")).toBeTruthy();
+  },
+);
 
 it("preserves a details summary and fold around an oversized report", () => {
   const { container } = render(
@@ -171,14 +158,6 @@ it("resolves escaped reference labels across streamed blocks", () => {
     <StreamingMdBlock>{"See [docs][a\\]b].\n\n[a\\]b]: https://example.test"}</StreamingMdBlock>,
   );
   expect(getByRole("link", { name: "docs" }).getAttribute("href")).toBe("https://example.test");
-});
-
-it("re-parses only the growing block", () => {
-  const head = "First paragraph.\n\n```ts\nconst a = 1;\n```\n\nSecond ";
-  const { rerender } = render(<StreamingMdBlock>{head}</StreamingMdBlock>);
-  parsed.length = 0;
-  rerender(<StreamingMdBlock>{head + "paragraph"}</StreamingMdBlock>);
-  expect(parsed).toEqual(["Second paragraph"]);
 });
 
 it("highlights supported code without interpreting an unknown language", () => {

@@ -1,19 +1,38 @@
 ---
 name: stream-debug
-description: Debug Pi and Codex event projection, transcript rendering, queue transitions and reconnect equivalence. Read before editing the session/workspace/client event path or investigating a rendering issue.
+description: Debug Pi and Codex event projection, transcript rendering, compaction, usage-limit recovery, queue transitions, and live-vs-reconnect equivalence. Read before editing service/src/session/{pi,codex}.ts, service/src/workspace/, shared/, or webview/src/{state,chat}/, or when investigating streaming or rendering bugs.
 ---
 
 # Stream debugging
 
-Find the matching fixture in `service/tests/snap/{pi,codex}` and read its `.snap.md` together with the recording (`npm run summarize -- <file.jsonl>`). If it is missing or ambiguous, follow the capture-sdk skill. Prefer an offline replay over a real account turn. Assert the visible symptom and verify both the snapshot and the live projection; see the [live and reconnect pipeline](../../../docs/ARCHITECTURE.md#a-turn-live-and-after-reconnect).
+Trace the full path end to end: `session -> workspace -> WebSocket -> client state -> renderer` ([live and reconnect pipeline](../../../docs/ARCHITECTURE.md#a-turn-live-and-after-reconnect)). A live connected browser and a fresh snapshot or reopen must render the same transcript, folds, and queue affordances. Fix server projection first, then align client aggregation (`webview/src/state/stream.ts`) — never fork the logic.
+
+Start from recorded fixtures in `service/tests/snap/{pi,codex}`: read `.snap.md` alongside `npm run summarize -- <file.jsonl>`. If no recording matches, capture or extract one via the capture-sdk skill rather than guessing.
 
 ## Evidence boundaries
 
-- **Codex:** A `turn/steer` response admits a steer, but only the later `userMessage` carrying its `clientId` proves it was read. An unread steer goes back into the queue after interruption. Late command completion can belong to the interrupted turn even after a new turn starts (`codex/steer-interrupt`). Do not reuse an old item as evidence for the new turn.
-- **Pi:** `prompt` acknowledgement, actual read, and `agent_settled` are different boundaries. A process may handle an input without a durable conversation entry, and Pi can initially buffer a user entry. Only positive session proof or explicit rejection distinguishes receipt from non-delivery after a questionable write; absence alone must not replay a report. For initial input and resume, see `pi/crash-and-restore` and [project recovery tests](../../../service/tests/unit/project-v2.test.ts).
-- **Pi usage limits:** Provider hooks vary by transport and version. A failed assistant message plus a future structured reset may authorize recovery only at `agent_settled`. ACP additionally requires a model-matched `streamGenerateContent` 429 admitted during that turn. Full models can have reset times; group-only summaries and agy refusals without a request do not establish exhaustion. Test without account traffic (`pi-extension-contract`, `ccpa-proxy`, `pi-session`, `server-projects`). A refusal remains visible: replay the original input only before substantive output; otherwise a queued input or one continuation resumes work after reset.
-- **Compaction:** Pi's `compact` RPC is not a prompt. `compaction_end` can occur outside a turn; its token estimates are not usage or delivery receipts. Pi appends a compaction record but does not rewrite the session. ACP usage changes do not prove Pi compaction and must not set its checkpoint (`pi/compaction-and-retry`).
-- **Subagents:** A foreground Pi tool and a detached run are different even when both emit progress; compare `pi/pi-subagents-foreground` and `pi/pi-subagents-async`. A card or banner is not in itself evidence that the main turn ended.
-- **Queue:** A `send_receipt` confirms Hub admission, not model receipt. Authoritative clears (e.g. `queuedFor: null`, `steering: false`) matter to a continuously connected browser; assert them against a fresh page. Do not infer a send outcome from a new WebSocket's request IDs.
+- **Codex turns, steers, and late output:** `turn/steer` admits a steer, but only the later `userMessage` carrying its `clientId` proves the model read it; unread steers return to the queue after interrupt or capacity failure. Interrupted commands keep running — late output and `item/completed` can arrive during a later turn under the old item ID (`codex/steer-interrupt`, `codex/steer-late-command`), so never attribute an old item to a new turn.
+- **Pi delivery fence and `outcome_unknown`:** `prompt` acknowledgement, actual read, and `agent_settled` are separate boundaries. Pi may handle input before a durable conversation entry exists, and user-message persistence alone does not prove provider delivery. After an uncertain write past the write fence, only positive session proof or explicit rejection settles delivery; absence alone persists `outcome_unknown` and never auto-replays across reconnect or restart (`pi/crash-and-restore`, [project-v2.test.ts](../../../service/tests/unit/project-v2.test.ts)).
+- **Pi usage limits, dual pools, and ACP isolation:**
+  - A failed assistant message plus a future structured reset authorizes recovery only at `agent_settled`.
+  - **ACP:** Requires a primary-model-matched `streamGenerateContent` HTTP 429 admitted during that turn (`service/src/acp-proxy/limit-evidence.ts`); group-only quota summaries (`fetchAvailableModels`, `retrieveUserQuotaSummary`) may steer pre-dispatch pool selection but never authorize replaying an active turn. On `stopReason === "stop"` without tool calls, `PiSession.settle()` awaits `provider.draining` so swallowed HTTP 200 rejections or interrupted streams trigger process isolation (replay allowed only before any tool call runs).
+  - **Google AI Ultra & Gemini pools:** `pi-ultra-limit.ts` separates `unavailable` from `allowance` (30m `ultra_cooldown` fallback when no reset is given); `planTurnLimit()` can fail over shared Gemini slugs except hard `readOnly` Ultra advisors.
+  - **Refusal replay rule:** Keep refusal text visible; replay the original input only before substantive output (stripping only the exact trailing refusal span when checking progress), otherwise let a queued input or one continuation resume after reset. Test offline via `pi-extension-contract`, `ccpa-proxy`, `pi-session`, `gemini-workspace-routing`, `gemini-pools`, and `server-projects`.
+- **Compaction and pre-dispatch replay guard:**
+  - Pi's `compact` RPC is not a prompt (`compaction_end` can happen outside a turn; its token estimates are not usage or delivery receipts; Pi appends a compaction entry without rewriting history). ACP compaction is provider-owned (`service/src/acp-provider/`); ACP usage shifts never prove Pi compaction (`pi/compaction-and-retry`).
+  - Non-ACP Pi compaction runs via `pi-compact-low.ts` at low reasoning effort, returns `{ cancel: true }` on failure (avoiding full-effort retry), and chunks oversized histories sequentially into one final native checkpoint.
+  - **Cross-provider / smaller-window guard (`phase: "precompacting"`):** `PiSession.precompactReplay()` estimates stateless Pi replay size before `onBeforeWrite`. While `precompacting`, turn frames are ignored and `interrupt()` stops the process cleanly without settling a turn — a failed, aborted, or still-over-budget pre-compact must **never** write or emit the pending prompt.
+- **Subagents and paired `js workflow` folding:**
+  - Foreground Pi tools and detached async runs differ even when both emit progress (`pi/pi-subagents-{foreground,async,busy}`); a card or banner never proves the main turn ended. Vanished async subagents reconcile on restart.
+  - Paired ` ```js workflow ` fences immediately before `subagent({ workflow: true })` (`shared/reply-workflow.ts`) fold into that tool step and strip from prose and Aside quotes. Streaming (hiding an unclosed trailing workflow fence as pending) and summary reload (`summary.ts` stamping `replyWorkflow: true` after stripping tool args) must fold identically (`webview/src/chat/messageSegments.ts`).
+- **Queue, Stop, and reconnect parity:** `send_receipt` confirms Hub admission, not model receipt. Manual Stop cancels only the active turn and preserves queued Lead messages. Authoritative clears (`queuedFor: null`, `steering: false`) and summary-reload hydration (`downgradedMessageIds`) must match a fresh page; never infer send outcomes from a new WebSocket's request IDs.
 
-Run the source fixture, `snap.test.ts` and `broadcast.test.ts` when changing projection. If the renderer is the issue, use a `webview/tests/` regression showing the same visible card, banner, queue action, or detail before and after reconnect. Do not paper over a diverging projection by regenerating its snapshot.
+## Verification
+
+Run the matching fixture and Fast snap suites when changing projection:
+
+```bash
+npm run test:fast -w service -- tests/snap/snap.test.ts tests/snap/broadcast.test.ts tests/snap/lifecycle.test.ts
+```
+
+When recordings or usage ownership change, also run `npm test -w service -- tests/snap/sentinel.test.ts tests/snap/usage-observation.test.ts` (Slow/unit tier). For rendering or reconnect issues, add a `webview/tests/` regression proving the same visible card, fold, banner, or queue action live and after reconnect. Never paper over a diverging projection by regenerating `.snap.md`.

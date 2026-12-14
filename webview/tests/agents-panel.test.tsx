@@ -113,10 +113,9 @@ describe("a session's actions by its state", () => {
     return names;
   };
 
-  it("stops only a running turn, and archives a sleeping session like an idle one", () => {
+  it("stops only a running turn and archives an idle session", () => {
     expect(buttons("working")).toEqual(["+ Agent", "Stop"]);
     expect(buttons("waiting")).toEqual(["+ Agent"]);
-    expect(buttons("sleeping")).toEqual(["+ Agent", "Archive"]);
     expect(buttons("idle")).toEqual(["+ Agent", "Archive"]);
   });
 });
@@ -189,6 +188,23 @@ describe("the agents panel in the app", () => {
     overviewLive.unmount();
     bootContextCard(updated, "lead");
     expect(card().querySelector(".ap-brief")!.textContent).toBe(brief);
+  });
+
+  it("shows a Codex goal live via agent_updated and matches a fresh snapshot", () => {
+    const initial = agent("codex", { model: "gpt-6-astra", goal: null });
+    const active = { ...initial, goal: "Ship Slice 1" };
+    const cleared = { ...initial, goal: null };
+    const live = bootContextCard(initial);
+    expect(within(card()).queryByText(/Ship Slice 1/)).toBeNull();
+    receive(live.sock, { type: "agent_updated", workspaceId: "w1", agent: active });
+    expect(within(card()).getByText(/Ship Slice 1/)).toBeTruthy();
+    receive(live.sock, { type: "agent_updated", workspaceId: "w1", agent: cleared });
+    expect(within(card()).queryByText(/Ship Slice 1/)).toBeNull();
+    live.unmount();
+
+    const fresh = bootContextCard(active);
+    expect(within(card()).getByText(/Ship Slice 1/)).toBeTruthy();
+    fresh.unmount();
   });
 
   it("hides unloaded context on archive and keeps a single archived session directly restorable", () => {

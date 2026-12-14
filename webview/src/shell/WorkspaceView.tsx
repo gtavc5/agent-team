@@ -37,11 +37,9 @@ import {
 import { AgentsPanel, type AgentsPanelActions } from "../panels/AgentsPanel";
 import type { CodeQuote, FilesPanel } from "../panels/FilesPanel";
 import * as filesPanelLoader from "../panels/loadFilesPanel";
-import { Rail, type RailItem } from "../panels/Rail";
+import * as sessionContextLoader from "../panels/loadSessionContext";
+import { Rail } from "../panels/Rail";
 import { RawTextPanel } from "../panels/RawTextPanel";
-import { workCount } from "../panels/SessionTasks";
-const loadSessionStats = () =>
-  import("../panels/SessionStats").then(({ SessionStats }) => ({ default: SessionStats }));
 import { SidePanel } from "../panels/SidePanel";
 import {
   fileRoots,
@@ -51,8 +49,6 @@ import {
   stateSummary,
 } from "../panels/scope";
 import { useWorkspacePanels } from "../panels/useWorkspacePanels";
-import { MobileMenuButton } from "../sidebar/MobileMenuButton";
-import { summarizeAttention } from "../sidebar/attention";
 import { steerKey } from "../state/serverClient";
 import {
   shallowEqual,
@@ -152,6 +148,7 @@ function sameAgentPanelMetadata(a: AgentInfo, b: AgentInfo): boolean {
       a.effort === b.effort &&
       a.effortLevels === b.effortLevels &&
       a.fast === b.fast &&
+      a.goal === b.goal &&
       a.busy === b.busy &&
       a.state === b.state &&
       a.activity === b.activity &&
@@ -160,7 +157,6 @@ function sameAgentPanelMetadata(a: AgentInfo, b: AgentInfo): boolean {
       a.retryPending === b.retryPending &&
       a.context === b.context &&
       a.backgroundTasks === b.backgroundTasks &&
-      a.wake === b.wake &&
       a.handoff === b.handoff)
   );
 }
@@ -201,43 +197,6 @@ function agentsPanelSessions(
   const overview = active?.projectLink?.role === "lead";
   return scopeSessions(active, workspaces, overview ? project : undefined);
 }
-
-function RailHost({
-  workspaceId,
-  project,
-  items,
-  className,
-}: {
-  workspaceId: string;
-  project: Project | undefined;
-  items: RailItem[];
-  className: string;
-}) {
-  const agentsBadge = useServerSelector((s) => {
-    const sessions = agentsPanelSessions(workspaceId, s.workspaces, project);
-    return sessions.filter((w) => sessionState(w) === "working").length + workCount(sessions);
-  });
-  return (
-    <Rail
-      className={className}
-      items={items.map((item) => (item.id === "agents" ? { ...item, badge: agentsBadge } : item))}
-    />
-  );
-}
-
-const MobileMenuButtonHost = memo(function MobileMenuButtonHost({
-  activeWsId,
-  onClick,
-}: {
-  activeWsId: string | null;
-  onClick: () => void;
-}) {
-  const attention = useServerSelector(
-    (s) => summarizeAttention(s.workspaces, activeWsId, s.projects),
-    shallowEqual,
-  );
-  return <MobileMenuButton attention={attention} onClick={onClick} />;
-});
 
 function AgentsPanelHost({
   project,
@@ -357,14 +316,13 @@ export interface WorkspaceViewProps {
   appRef: RefObject<HTMLDivElement | null>;
   activeWsId: string | null;
   selectedWsId: RefObject<string | null>;
-  sidebarWidth: number;
   boardProjectId: string | null;
   openBoard: (id: string) => void;
-  openWorkspaceMenu: () => void;
   openWorkspace: (id: string, action?: SwitchAction) => boolean;
   selectWorkspace: (id: string, action?: SwitchAction) => boolean;
   openAddAgent: (workspaceId: string) => void;
   openCodexSetup: () => void;
+  onCreateWorkspace?: () => void;
   setNotice: (notice: string | null) => void;
   toasts: ReactNode;
   shellActionsRef: RefObject<WorkspaceShellActions>;
@@ -374,14 +332,13 @@ export const WorkspaceView = memo(function WorkspaceView({
   appRef,
   activeWsId,
   selectedWsId,
-  sidebarWidth,
   boardProjectId,
   openBoard,
-  openWorkspaceMenu,
   openWorkspace,
   selectWorkspace,
   openAddAgent,
   openCodexSetup,
+  onCreateWorkspace,
   setNotice,
   toasts,
   shellActionsRef,
@@ -393,24 +350,10 @@ export const WorkspaceView = memo(function WorkspaceView({
   const { connected, snapshotReady, connectionEpoch } = useConnectionStatus();
   const workspaceIds = useWorkspaceIds();
   const user = useServerSelector((s) => s.user);
-  const archiveAfterDays = useServerSelector((s) => s.archiveAfterDays);
   const hasError = useServerSelector((s) => s.lastError !== null);
   const hasAnyWorkspaces = useServerSelector((s) => s.workspaces.length > 0);
   const pendingSteers = useServerSelector((s) => s.pendingSteers);
   const workerAgents = useWorkerAgents();
-
-  // The side panels' heads are as tall as the chat header (styles.css).
-  const headerRef = useCallback(
-    (el: HTMLDivElement | null) => {
-      if (!el || typeof ResizeObserver === "undefined") return;
-      const observer = new ResizeObserver(() =>
-        appRef.current?.style.setProperty("--chat-header-height", `${el.offsetHeight}px`),
-      );
-      observer.observe(el, { box: "border-box" });
-      return () => observer.disconnect();
-    },
-    [appRef],
-  );
 
   const [scheduleDialog, setScheduleDialog] = useState<{
     workspaceId: string;
@@ -442,6 +385,15 @@ export const WorkspaceView = memo(function WorkspaceView({
     sendAside: client.sendAside,
     getAsideAnchorMessageId: (asideId) =>
       client.getState().asides.find((a) => a.id === asideId)?.aside?.anchorMessageId,
+    findAsideIdByAnchor: (parentWorkspaceId, anchorMessageId) =>
+      client
+        .getState()
+        .asides.find(
+          (a) =>
+            a.aside?.parentWorkspaceId === parentWorkspaceId &&
+            a.aside?.anchorMessageId === anchorMessageId,
+        )?.id,
+    hasAside: (asideId) => client.getState().asides.some((a) => a.id === asideId),
     cancelQueued: client.cancelQueued,
     showError: client.showError,
     setNotice: showNotice,
@@ -453,6 +405,34 @@ export const WorkspaceView = memo(function WorkspaceView({
     [draftStore],
   );
 
+  const activeWsRef = useRef(activeWs);
+  activeWsRef.current = activeWs;
+
+  // A workspace switch used to remount and reset every fold.
+  // oxlint-disable-next-line react/exhaustive-deps
+  const transcriptChoices = useMemo((): TranscriptChoices => new Map(), [activeWs?.id]);
+  const [asideExpandSignal, setAsideExpandSignal] = useState<{
+    asideId: string;
+    rev: number;
+  } | null>(null);
+  // Synchronously force-expand and unfold an aside (local collapse state
+  // only): write its choice keys and bump the signal so the memoized card
+  // re-renders and adopts the map values. Loading an unloaded aside is owned
+  // by the pending jump / the opened card, so this never duplicates it.
+  const forceExpandAside = useCallback(
+    (asideId: string) => {
+      const aside = client.getState().asides.find((a) => a.id === asideId);
+      const anchorMessageId = aside?.aside?.anchorMessageId;
+      if (!anchorMessageId) return;
+      transcriptChoices.set(`${anchorMessageId}/aside:${asideId}/collapsed`, false);
+      transcriptChoices.set(`${anchorMessageId}/aside:${asideId}/foldOpen`, true);
+      setAsideExpandSignal((prev) => ({ asideId, rev: (prev?.rev ?? 0) + 1 }));
+    },
+    [client, transcriptChoices],
+  );
+
+  const workspaceAsides = useWorkspaceAsides(activeWsId);
+
   const {
     activeLoaded,
     coldPage,
@@ -463,9 +443,11 @@ export const WorkspaceView = memo(function WorkspaceView({
     isFollowingTail,
     latestVisible,
     highlightMsgId,
+    highlightAsideMsgId,
     onStartingRow,
     onMessagesScrollTrack,
     startJump,
+    startAsideJump,
     jumpToMessageInActiveWs,
     jumpToLatest,
     saveReadingPosition,
@@ -482,6 +464,9 @@ export const WorkspaceView = memo(function WorkspaceView({
     hasError,
     loadMessages: client.loadMessages,
     setNotice: showNotice,
+    getAside: (asideId: string) => client.getState().asides.find((a) => a.id === asideId),
+    expandAside: forceExpandAside,
+    asides: workspaceAsides,
   });
 
   // Keep data-inactive-transcript-bytes accurate without subscribing WorkspaceView
@@ -492,17 +477,16 @@ export const WorkspaceView = memo(function WorkspaceView({
       const el = transcript.content.current;
       if (!el) return;
       el.dataset.inactiveTranscriptBytes = String(
-        inactiveTranscriptBytes(client.getState().workspaces, activeWsId),
+        inactiveTranscriptBytes(
+          [...client.getState().workspaces, ...client.getState().asides],
+          activeWsId,
+        ),
       );
     };
     sync();
     return client.subscribe(sync);
   }, [client, activeWsId, hasActiveWs, transcript.content]);
 
-  const activeWsRef = useRef(activeWs);
-  activeWsRef.current = activeWs;
-
-  const workspaceAsides = useWorkspaceAsides(activeWsId);
   const workspaceAsidesRef = useRef(workspaceAsides);
   workspaceAsidesRef.current = workspaceAsides;
   const asideByAnchor = useMemo(() => {
@@ -523,15 +507,20 @@ export const WorkspaceView = memo(function WorkspaceView({
   const scopedAsideIdRef = useRef(scopedAsideId);
   scopedAsideIdRef.current = scopedAsideId;
 
+  // Reconcile the composer aside scope against every new snapshot of the
+  // parent's asides: exit when a live aside disappears, adopt a live aside
+  // when a draft anchor gains one.
+  useEffect(() => {
+    draftStore.reconcileAsideScope();
+  }, [draftStore, workspaceAsides]);
+
   const handleOpenAside = useCallback(
     (msg: Message) => {
       const ws = activeWsRef.current;
       if (!ws) return;
       const existing = workspaceAsidesRef.current.find((a) => a.aside?.anchorMessageId === msg.id);
       if (existing) {
-        if (existing.aside?.collapsed) {
-          void client.setAsideCollapsed(existing.id, false);
-        }
+        forceExpandAside(existing.id);
         if (!existing.aside?.promoted) {
           draftStore.enterAsideScope(ws.id, existing.id, null);
         }
@@ -539,7 +528,7 @@ export const WorkspaceView = memo(function WorkspaceView({
       }
       draftStore.enterDraftAsideScope(ws.id, msg.id);
     },
-    [client, draftStore],
+    [draftStore, forceExpandAside],
   );
 
   const handleEnterAsideScope = useCallback(
@@ -559,10 +548,17 @@ export const WorkspaceView = memo(function WorkspaceView({
     (aside: Workspace, msg: Message) => {
       const ws = activeWsRef.current;
       if (!ws || !aside.aside) return;
+      const advisor = msg.agentId ? aside.agents.find((a) => a.id === msg.agentId) : undefined;
+      const contextMode = msg.agentId ? aside.aside.advisors[msg.agentId]?.contextMode : undefined;
       draftStore.handleAsideSingleQuote({
         parentWorkspaceId: ws.id,
         asideId: aside.id,
         anchorMessageId: aside.aside.anchorMessageId,
+        anchorPreview: aside.aside.anchor.content,
+        agentName: advisor?.name ?? "Advisor",
+        agentAvatar: advisor?.avatar,
+        agentColor: advisor?.color,
+        contextMode,
         msg,
       });
     },
@@ -603,23 +599,27 @@ export const WorkspaceView = memo(function WorkspaceView({
   );
 
   const jumpToAside = useCallback(
-    ({ workspaceId: refWsId, messageId, asideId }: AsideJumpTarget) => {
-      const state = client.getState();
-      const aside = state.asides.find((a) => a.id === asideId);
-      const targetWsId =
-        aside?.aside?.parentWorkspaceId ??
-        (refWsId && workspaceIds.has(refWsId) ? refWsId : activeWsRef.current?.id);
-      if (targetWsId && targetWsId !== activeWsRef.current?.id && workspaceIds.has(targetWsId)) {
-        selectWorkspace(targetWsId, null);
+    ({ asideId, asideMessageId }: AsideJumpTarget) => {
+      const aside = asideId ? client.getState().asides.find((a) => a.id === asideId) : undefined;
+      const rootWorkspaceId = aside?.aside?.parentWorkspaceId;
+      const anchorMessageId = aside?.aside?.anchorMessageId;
+      // No active-workspace fallback: a missing aside (or a missing root
+      // session) fails visibly instead of landing in the wrong room.
+      if (!aside || !rootWorkspaceId || !anchorMessageId || !workspaceIds.has(rootWorkspaceId)) {
+        showNotice("That aside is no longer available.");
+        return;
       }
-      if (targetWsId) {
-        startJump(targetWsId, messageId, true);
-      } else {
-        jumpToMessageInActiveWs(messageId);
+      if (rootWorkspaceId !== activeWsRef.current?.id) {
+        selectWorkspace(rootWorkspaceId, null);
       }
-      void client.setAsideCollapsed(asideId, false);
+      startAsideJump({
+        rootWorkspaceId,
+        messageId: anchorMessageId,
+        asideId: aside.id,
+        ...(asideMessageId && { asideMessageId }),
+      });
     },
-    [client, workspaceIds, selectWorkspace, startJump, jumpToMessageInActiveWs],
+    [client, workspaceIds, selectWorkspace, startAsideJump, showNotice],
   );
 
   const traceWorkspaceId = activeWs ? (activeWsId ?? undefined) : undefined;
@@ -674,6 +674,7 @@ export const WorkspaceView = memo(function WorkspaceView({
     hidePanel,
     hidePanelOnPhone,
     revealComposer,
+    panelStyle,
     railItems,
     fileScope,
     files,
@@ -686,7 +687,6 @@ export const WorkspaceView = memo(function WorkspaceView({
     activeWsId,
     activeWs,
     activeProject,
-    sidebarWidth,
     boardProjectId,
     openBoard,
   });
@@ -716,10 +716,8 @@ export const WorkspaceView = memo(function WorkspaceView({
       onRemoveAgent: client.removeAgent,
       // Through the chat, so the switch shows where it happened.
       onSetModel: (id, agentId, model) => void client.sendMessage(id, `/model ${model}`, agentId),
-      onSetEffort: (id, agentId, effort) =>
-        void client.sendMessage(id, `/effort ${effort}`, agentId),
+      onSetEffort: client.setEffort,
       onStopTask: client.cancelSubagent,
-      onCancelWake: client.cancelWakeup,
       onStopAll: client.abort,
     }),
     [openWorkspace, hidePanelOnPhone, openAddAgent, client],
@@ -756,10 +754,6 @@ export const WorkspaceView = memo(function WorkspaceView({
     () => new Set(transcriptMessages.map((msg) => msg.replyTo)),
     [transcriptMessages],
   );
-  const choiceWorkspaceId = activeWs?.id;
-  // A workspace switch used to remount and reset every fold.
-  // oxlint-disable-next-line react/exhaustive-deps
-  const transcriptChoices = useMemo((): TranscriptChoices => new Map(), [choiceWorkspaceId]);
   const jumpToWorkspaceMessage = useCallback(
     (wsId: string, msgId: string) => {
       const changed = selectWorkspace(wsId, null);
@@ -825,9 +819,8 @@ export const WorkspaceView = memo(function WorkspaceView({
       <div className="main-panel">
         {activeWs ? (
           <>
-            <div className="panel-header" ref={headerRef}>
-              <div className="panel-header-top">
-                <MobileMenuButtonHost activeWsId={activeWsId} onClick={openWorkspaceMenu} />
+            <div className="chat-header">
+              <div className="chat-identity">
                 {(() => {
                   const isLead = activeWs.projectLink?.role === "lead" && !!activeProject;
                   const titleText = isLead ? activeProject.name : headerTitle(activeWs);
@@ -848,6 +841,8 @@ export const WorkspaceView = memo(function WorkspaceView({
                 })()}
                 <button
                   className="agents-chip"
+                  aria-label="Agents and sessions"
+                  aria-describedby="agent-status"
                   aria-pressed={agentsVisible}
                   title={tr("agentsAndSessions")}
                   {...telemetryTarget(agentsVisible ? "panel.close" : "panel.agents")}
@@ -859,9 +854,9 @@ export const WorkspaceView = memo(function WorkspaceView({
                     ))}
                   </span>
                   <span
-                    className={`agent-status-dot agent-status-${chipDot(activeWs, connected)}`}
+                    className={`agents-chip-dot agent-status-dot agent-status-${chipDot(activeWs, connected)}`}
                   />
-                  <span className="agents-chip-label">
+                  <span id="agent-status" className="agents-chip-label">
                     {activeWs.agents.length > 1 ? (
                       <>
                         <span className="clip agents-chip-count">
@@ -872,7 +867,7 @@ export const WorkspaceView = memo(function WorkspaceView({
                         </span>
                       </>
                     ) : (
-                      chipLabel(activeWs, connected)
+                      <span className="clip">{chipLabel(activeWs, connected)}</span>
                     )}
                   </span>
                 </button>
@@ -892,12 +887,7 @@ export const WorkspaceView = memo(function WorkspaceView({
                 )}
                 <span className="ws-info-spacer" />
                 {/* Phones: the panels' rail shares the branch's line. */}
-                <RailHost
-                  className="header-rail"
-                  workspaceId={activeWs.id}
-                  project={activeProject}
-                  items={railItems}
-                />
+                <Rail className="header-rail" items={railItems} />
                 {!projectSealed && (
                   <ReportSwitch
                     link={activeWs.projectLink}
@@ -929,12 +919,13 @@ export const WorkspaceView = memo(function WorkspaceView({
               {activeWs.archivedAt != null && (
                 <div className="archived-banner">
                   <span>
-                    {archiveAfterDays > 0
-                      ? tr("archivedNoticeIdle", {
-                          time: formatRelative(activeWs.archivedAt),
-                          days: archiveAfterDays,
-                        })
-                      : tr("archivedNotice", { time: formatRelative(activeWs.archivedAt) })}
+                    {projectSealed
+                      ? tr("archivedNoticeSealed", { time: formatRelative(activeWs.archivedAt) })
+                      : activeProject?.archivedAt != null
+                        ? tr("projectArchivedNotice", {
+                            time: formatRelative(activeProject.archivedAt),
+                          })
+                        : tr("archivedNotice", { time: formatRelative(activeWs.archivedAt) })}
                   </span>
                   {!projectSealed && (
                     <button
@@ -948,215 +939,335 @@ export const WorkspaceView = memo(function WorkspaceView({
               )}
             </div>
 
-            <div
-              className="messages"
-              ref={messagesContainerRef}
-              onScroll={onMessagesScrollTrack}
-              onKeyDown={transcript.tabAcrossWindow}
-            >
+            <div className="workspace-body" style={panelStyle}>
               <div
-                className="messages-content"
-                ref={transcript.content}
-                data-inactive-transcript-bytes={inactiveTranscriptBytes(
-                  client.getState().workspaces,
-                  activeWsId,
-                )}
-                data-loaded-messages={
-                  activeWs.messagesLoaded ? transcriptMessages.length : undefined
-                }
+                className="chat-column"
+                onFocusCapture={(event) => {
+                  if (event.target.matches(".chat-input")) hidePanelOnPhone();
+                }}
               >
-                <SubagentTraceContext.Provider value={traceConnection}>
-                  <FileOpenContext.Provider value={fileOpener(activeWs.id)}>
-                    <LocalDayProvider>
-                      {(() => {
-                        const msgs = activeWs.messages;
-                        const total = msgs.length;
-                        if (!activeWs.messagesLoaded) {
-                          if (total === 0 && connected && snapshotReady && !hasError) {
-                            // Do not mount an eager hint before the request's layout effect.
-                            if (coldPage?.id !== activeWs.id || coldPage.epoch !== connectionEpoch)
-                              return null;
-                            if (coldPage.pending)
-                              return <ColdHistoryHint key={`${activeWs.id}:${connectionEpoch}`} />;
-                          }
-                          return (
-                            <HistoryHint hasMore={false} loading={false} loaded={false} count={0} />
-                          );
-                        }
-                        if (total === 0) {
-                          return (
-                            <div className="empty-state">
-                              {activeWs.agents.length === 0
-                                ? tr("addAgentStart")
-                                : tr("sendMessageStart")}
-                            </div>
-                          );
-                        }
-                        let next = 0;
-                        const spacer = (before: number, after: number) =>
-                          before < after ? (
-                            <div
-                              key={`space-${before}`}
-                              aria-hidden="true"
-                              style={{
-                                height:
-                                  transcript.geometry.offsets[after] -
-                                  transcript.geometry.offsets[before],
-                                overflowAnchor: "none",
-                              }}
-                            />
-                          ) : null;
-                        return (
-                          <>
-                            <HistoryHint
-                              hasMore={!!activeWs.hasMore}
-                              loading={!!activeWs.loadingOlder}
-                              loaded
-                              count={total}
-                            />
-                            <DiagramCacheScope workspaceId={activeWs.id}>
-                              {transcript.indices.flatMap((i) => {
-                                const gap = spacer(next, i);
-                                next = i + 1;
-                                const msg = msgs[i];
-                                const prev = i > 0 ? msgs[i - 1] : null;
-                                const compact =
-                                  !!prev &&
-                                  msg.kind === "agent" &&
-                                  prev.kind === "agent" &&
-                                  !!msg.turnId &&
-                                  msg.turnId === prev.turnId;
-                                const nextMsg = msgs[i + 1];
-                                const isTurnTail = !(
-                                  nextMsg &&
-                                  msg.kind === "agent" &&
-                                  nextMsg.kind === "agent" &&
-                                  msg.turnId &&
-                                  nextMsg.turnId === msg.turnId
-                                );
-                                const item = (
-                                  <MessageItem
-                                    user={user}
-                                    msg={msg}
-                                    agents={
-                                      msg.status === "streaming" ||
-                                      msg.pendingDelivery === "starting" ||
-                                      (msg.status === "queued" && msg.canPromote === true)
-                                        ? activeWs.agents
-                                        : settledAgents
-                                    }
-                                    workerAgent={
-                                      msg.kind === "user" &&
-                                      msg.from?.role === "worker" &&
-                                      workerReportPrefix(msg.content)
-                                        ? workerAgents.get(msg.from.workspaceId)
-                                        : undefined
-                                    }
-                                    compact={compact}
-                                    highlight={msg.id === highlightMsgId}
-                                    asideAnchored={draftAnchorMessageId === msg.id}
-                                    hasReply={repliedInputIds.has(msg.id)}
-                                    onStartingRow={onStartingRow}
-                                    onQuote={draftStore.handleQuote}
-                                    onAside={!projectSealed ? handleOpenAside : undefined}
-                                    workspaceId={activeWs.id}
-                                    onJumpToMessage={jumpToMessageInActiveWs}
-                                    onJumpToWorkspaceMessage={
-                                      workspaceIds.has(msg.forwardRef?.workspaceId ?? "")
-                                        ? jumpToWorkspaceMessage
-                                        : undefined
-                                    }
-                                    onJumpToAside={jumpToAside}
-                                    onCancelSubagent={onCancelSubagent}
-                                    onCancelQueued={draftStore.onCancelQueued}
-                                    onSteerQueued={
-                                      msg.status === "queued" && connected && snapshotReady
-                                        ? client.steerQueued
-                                        : undefined
-                                    }
-                                    steerPending={
-                                      msg.status === "queued" &&
-                                      pendingSteers.has(steerKey(activeWs.id, msg.id))
-                                    }
-                                    composerHasDraft={draftStore.composerHasDraft}
-                                    onLoadDetails={onLoadDetails}
-                                    onOpenWorkspace={openWorkspace}
-                                    onMentionAgent={
-                                      projectSealed ? undefined : draftStore.handleMentionAgent
-                                    }
-                                    isTurnTail={isTurnTail}
-                                    onOpenRaw={openRawView}
-                                  />
-                                );
-                                const from = msg.from?.workspaceId;
-                                const anchoredAside = asideByAnchor.get(msg.id);
-                                return [
-                                  gap,
-                                  <div
-                                    key={`${activeWs.id}/${msg.id}`}
-                                    data-transcript-row={`msg-${msg.id}`}
-                                    data-window-first={i === transcript.range.start || undefined}
-                                    data-window-last={i === transcript.range.end - 1 || undefined}
-                                    style={{ display: "flow-root" }}
-                                  >
-                                    <TranscriptChoiceScope id={msg.id} choices={transcriptChoices}>
-                                      <MessageBoundary messageId={msg.id}>
-                                        {from && from !== activeWs.id && workspaceIds.has(from) ? (
-                                          <FileOpenContext.Provider value={fileOpener(from)}>
-                                            {item}
-                                          </FileOpenContext.Provider>
-                                        ) : (
-                                          item
-                                        )}
-                                      </MessageBoundary>
-                                      {anchoredAside && (
-                                        <AsideCard
-                                          aside={anchoredAside}
-                                          isScoped={scopedAsideId === anchoredAside.id}
-                                          onEnterScope={handleEnterAsideScope}
-                                          onExitScope={draftStore.exitAsideScope}
-                                          onQuoteSingle={handleQuoteAsideSingle}
-                                          onQuoteBundle={handleQuoteAsideBundle}
-                                          onPromoteRequest={handlePromoteRequest}
-                                          onOpenRaw={openRawView}
-                                          onLoadDetails={handleLoadAsideDetails}
-                                          onCancelSubagent={handleCancelAsideSubagent}
-                                        />
-                                      )}
-                                    </TranscriptChoiceScope>
-                                  </div>,
-                                ];
-                              })}
-                              {spacer(next, total)}
-                            </DiagramCacheScope>
-                          </>
-                        );
-                      })()}
-                    </LocalDayProvider>
-                  </FileOpenContext.Provider>
-                </SubagentTraceContext.Provider>
-                <div aria-hidden="true" style={{ overflowAnchor: "none" }} />
-              </div>
-            </div>
+                <div
+                  className="messages chat-lane"
+                  ref={messagesContainerRef}
+                  onScroll={onMessagesScrollTrack}
+                  onKeyDown={transcript.tabAcrossWindow}
+                >
+                  <div
+                    className="messages-content"
+                    ref={transcript.content}
+                    data-inactive-transcript-bytes={inactiveTranscriptBytes(
+                      [...client.getState().workspaces, ...client.getState().asides],
+                      activeWsId,
+                    )}
+                    data-loaded-messages={
+                      activeWs.messagesLoaded ? transcriptMessages.length : undefined
+                    }
+                  >
+                    <SubagentTraceContext.Provider value={traceConnection}>
+                      <FileOpenContext.Provider value={fileOpener(activeWs.id)}>
+                        <LocalDayProvider>
+                          {(() => {
+                            const msgs = activeWs.messages;
+                            const total = msgs.length;
+                            if (!activeWs.messagesLoaded) {
+                              if (total === 0 && connected && snapshotReady && !hasError) {
+                                // Do not mount an eager hint before the request's layout effect.
+                                if (
+                                  coldPage?.id !== activeWs.id ||
+                                  coldPage.epoch !== connectionEpoch
+                                )
+                                  return null;
+                                if (coldPage.pending)
+                                  return (
+                                    <ColdHistoryHint key={`${activeWs.id}:${connectionEpoch}`} />
+                                  );
+                              }
+                              return (
+                                <HistoryHint
+                                  hasMore={false}
+                                  loading={false}
+                                  loaded={false}
+                                  count={0}
+                                />
+                              );
+                            }
+                            if (total === 0) {
+                              return (
+                                <div className="empty-state">
+                                  {activeWs.agents.length === 0
+                                    ? tr("addAgentStart")
+                                    : tr("sendMessageStart")}
+                                </div>
+                              );
+                            }
+                            let next = 0;
+                            const spacer = (before: number, after: number) =>
+                              before < after ? (
+                                <div
+                                  key={`space-${before}`}
+                                  aria-hidden="true"
+                                  style={{
+                                    height:
+                                      transcript.geometry.offsets[after] -
+                                      transcript.geometry.offsets[before],
+                                    overflowAnchor: "none",
+                                  }}
+                                />
+                              ) : null;
+                            return (
+                              <>
+                                <HistoryHint
+                                  hasMore={!!activeWs.hasMore}
+                                  loading={!!activeWs.loadingOlder}
+                                  loaded
+                                  count={total}
+                                />
+                                <DiagramCacheScope workspaceId={activeWs.id}>
+                                  {transcript.indices.flatMap((i) => {
+                                    const gap = spacer(next, i);
+                                    next = i + 1;
+                                    const msg = msgs[i];
+                                    const prev = i > 0 ? msgs[i - 1] : null;
+                                    const compact =
+                                      !!prev &&
+                                      msg.kind === "agent" &&
+                                      prev.kind === "agent" &&
+                                      !!msg.turnId &&
+                                      msg.turnId === prev.turnId;
+                                    const nextMsg = msgs[i + 1];
+                                    const isTurnTail = !(
+                                      nextMsg &&
+                                      msg.kind === "agent" &&
+                                      nextMsg.kind === "agent" &&
+                                      msg.turnId &&
+                                      nextMsg.turnId === msg.turnId
+                                    );
+                                    const item = (
+                                      <MessageItem
+                                        user={user}
+                                        msg={msg}
+                                        agents={
+                                          msg.status === "streaming" ||
+                                          msg.pendingDelivery === "starting" ||
+                                          (msg.status === "queued" && msg.canPromote === true)
+                                            ? activeWs.agents
+                                            : settledAgents
+                                        }
+                                        workerAgent={
+                                          msg.kind === "user" &&
+                                          msg.from?.role === "worker" &&
+                                          workerReportPrefix(msg.content)
+                                            ? workerAgents.get(msg.from.workspaceId)
+                                            : undefined
+                                        }
+                                        compact={compact}
+                                        highlight={msg.id === highlightMsgId}
+                                        asideAnchored={draftAnchorMessageId === msg.id}
+                                        hasReply={repliedInputIds.has(msg.id)}
+                                        onStartingRow={onStartingRow}
+                                        onQuote={draftStore.handleQuote}
+                                        onAside={!projectSealed ? handleOpenAside : undefined}
+                                        workspaceId={activeWs.id}
+                                        onJumpToMessage={jumpToMessageInActiveWs}
+                                        onJumpToWorkspaceMessage={
+                                          workspaceIds.has(msg.forwardRef?.workspaceId ?? "")
+                                            ? jumpToWorkspaceMessage
+                                            : undefined
+                                        }
+                                        onJumpToAside={jumpToAside}
+                                        onCancelSubagent={onCancelSubagent}
+                                        onCancelQueued={draftStore.onCancelQueued}
+                                        onSteerQueued={
+                                          msg.status === "queued" && connected && snapshotReady
+                                            ? client.steerQueued
+                                            : undefined
+                                        }
+                                        steerPending={
+                                          msg.status === "queued" &&
+                                          pendingSteers.has(steerKey(activeWs.id, msg.id))
+                                        }
+                                        composerHasDraft={draftStore.composerHasDraft}
+                                        onLoadDetails={onLoadDetails}
+                                        onOpenWorkspace={openWorkspace}
+                                        onMentionAgent={
+                                          projectSealed ? undefined : draftStore.handleMentionAgent
+                                        }
+                                        isTurnTail={isTurnTail}
+                                        onOpenRaw={openRawView}
+                                      />
+                                    );
+                                    const from = msg.from?.workspaceId;
+                                    const anchoredAside = asideByAnchor.get(msg.id);
+                                    return [
+                                      gap,
+                                      <div
+                                        key={`${activeWs.id}/${msg.id}`}
+                                        data-transcript-row={`msg-${msg.id}`}
+                                        data-window-first={
+                                          i === transcript.range.start || undefined
+                                        }
+                                        data-window-last={
+                                          i === transcript.range.end - 1 || undefined
+                                        }
+                                        style={{ display: "flow-root" }}
+                                      >
+                                        <TranscriptChoiceScope
+                                          id={msg.id}
+                                          choices={transcriptChoices}
+                                        >
+                                          <MessageBoundary messageId={msg.id}>
+                                            {from &&
+                                            from !== activeWs.id &&
+                                            workspaceIds.has(from) ? (
+                                              <FileOpenContext.Provider value={fileOpener(from)}>
+                                                {item}
+                                              </FileOpenContext.Provider>
+                                            ) : (
+                                              item
+                                            )}
+                                          </MessageBoundary>
+                                          {anchoredAside && (
+                                            <AsideCard
+                                              aside={anchoredAside}
+                                              isScoped={scopedAsideId === anchoredAside.id}
+                                              projectSealed={projectSealed}
+                                              highlightAsideMessageId={highlightAsideMsgId}
+                                              expandSignalRev={
+                                                asideExpandSignal?.asideId === anchoredAside.id
+                                                  ? asideExpandSignal.rev
+                                                  : 0
+                                              }
+                                              onEnterScope={handleEnterAsideScope}
+                                              onExitScope={draftStore.exitAsideScope}
+                                              onQuoteSingle={handleQuoteAsideSingle}
+                                              onQuoteBundle={handleQuoteAsideBundle}
+                                              onPromoteRequest={handlePromoteRequest}
+                                              onJumpToMessage={jumpToMessageInActiveWs}
+                                              onJumpToAside={jumpToAside}
+                                              onJumpToWorkspaceMessage={jumpToWorkspaceMessage}
+                                              onOpenRaw={openRawView}
+                                              onLoadDetails={handleLoadAsideDetails}
+                                              onCancelSubagent={handleCancelAsideSubagent}
+                                            />
+                                          )}
+                                        </TranscriptChoiceScope>
+                                      </div>,
+                                    ];
+                                  })}
+                                  {spacer(next, total)}
+                                </DiagramCacheScope>
+                              </>
+                            );
+                          })()}
+                        </LocalDayProvider>
+                      </FileOpenContext.Provider>
+                    </SubagentTraceContext.Provider>
+                    <div aria-hidden="true" style={{ overflowAnchor: "none" }} />
+                  </div>
+                </div>
 
-            <ChatComposer
-              workspace={activeWs}
-              draftStore={draftStore}
-              projectSealed={projectSealed}
-              showJumpToLatest={showJumpToLatest}
-              onJumpToLatest={jumpToLatest}
-              onJumpToMessage={jumpToMessageInActiveWs}
-              onOpenSchedule={openScheduleDialog}
-              dismissSuggestionsRef={dismissSuggestionsRef}
-              toasts={toasts}
-            />
+                <ChatComposer
+                  workspace={activeWs}
+                  draftStore={draftStore}
+                  projectSealed={projectSealed}
+                  showJumpToLatest={showJumpToLatest}
+                  onJumpToLatest={jumpToLatest}
+                  onJumpToMessage={jumpToMessageInActiveWs}
+                  onJumpToAside={jumpToAside}
+                  onCreateWorkspace={onCreateWorkspace}
+                  onOpenSchedule={openScheduleDialog}
+                  dismissSuggestionsRef={dismissSuggestionsRef}
+                  toasts={toasts}
+                />
+              </div>
+              {openPanel === "agents" && (
+                <AgentsPanelHost
+                  project={activeProject}
+                  activeWsId={activeWs.id}
+                  connected={connected}
+                  onOpenCodexSetup={openCodexSetup}
+                  actions={agentActions}
+                  overview={activeWs.projectLink?.role === "lead"}
+                  chrome={listChrome}
+                />
+              )}
+              {files && openPanel === "files" && (
+                <SidePanel
+                  title={tr("files")}
+                  subtitle={activeProject?.name ?? activeWs?.name}
+                  {...filesChrome}
+                >
+                  <FilesPanelHost
+                    activeWsId={activeWsId}
+                    project={activeProject}
+                    contentKey={`${files.wsId}:${files.seq}`}
+                    wsId={files.wsId}
+                    target={files.ref}
+                    onAsk={askAbout}
+                    onOpen={keepFile}
+                  />
+                </SidePanel>
+              )}
+              {openPanel === "changes" && (
+                <SidePanel title={tr("changes")} subtitle={activeWs.name} {...filesChrome}>
+                  <FilesPanelHost
+                    activeWsId={activeWsId}
+                    project={activeProject}
+                    contentKey={activeWs.id}
+                    wsId={activeWs.id}
+                    target={{ path: activeWs.cwd }}
+                    onAsk={askAbout}
+                    changesOnly
+                    openFile={(path) => {
+                      recordTelemetry("panel.files");
+                      showFile(activeWs.id, { path }, fileScope);
+                    }}
+                  />
+                </SidePanel>
+              )}
+              {openPanel === "stats" && (
+                <SidePanel
+                  key={activeWs.id}
+                  title={tr("sessionContext")}
+                  subtitle={activeWs.name}
+                  {...filesChrome}
+                >
+                  <LazyOverlay
+                    loader={sessionContextLoader.loadSessionContext}
+                    contentKey={activeWs.id}
+                    properties={{
+                      workspaceId: activeWs.id,
+                      connected,
+                      agents: activeWs.agents,
+                      maximized: filesChrome.maximized,
+                    }}
+                    loading={
+                      <div className="bp-empty">
+                        <p role="status">{tr("loadingSessionContext")}</p>
+                      </div>
+                    }
+                    error={(retry) => (
+                      <div className="bp-empty">
+                        <p role="alert">{tr("sessionContextLoadFailed")}</p>
+                        <button type="button" className="panel-btn" onClick={retry}>
+                          {tr("retry")}
+                        </button>
+                      </div>
+                    )}
+                  />
+                </SidePanel>
+              )}
+              {activeRawView && (
+                <RawTextPanel
+                  view={activeRawView}
+                  initialWidth={filesChrome.width}
+                  onClose={closeRawView}
+                />
+              )}
+            </div>
           </>
         ) : (
           <>
-            <div className="empty-header">
-              <MobileMenuButtonHost activeWsId={activeWsId} onClick={openWorkspaceMenu} />
-              <span>Agent Team</span>
-            </div>
             <div className="empty-state">
               {!hasAnyWorkspaces ? tr("noWorkspaces") : tr("selectWorkspace")}
             </div>
@@ -1164,89 +1275,7 @@ export const WorkspaceView = memo(function WorkspaceView({
         )}
       </div>
 
-      {activeWs && openPanel === "agents" && (
-        <AgentsPanelHost
-          project={activeProject}
-          activeWsId={activeWs.id}
-          connected={connected}
-          onOpenCodexSetup={openCodexSetup}
-          actions={agentActions}
-          overview={activeWs.projectLink?.role === "lead"}
-          chrome={listChrome}
-        />
-      )}
-      {files && openPanel === "files" && (
-        <SidePanel
-          title={tr("files")}
-          subtitle={activeProject?.name ?? activeWs?.name}
-          {...filesChrome}
-        >
-          <FilesPanelHost
-            activeWsId={activeWsId}
-            project={activeProject}
-            contentKey={`${files.wsId}:${files.seq}`}
-            wsId={files.wsId}
-            target={files.ref}
-            onAsk={askAbout}
-            onOpen={keepFile}
-          />
-        </SidePanel>
-      )}
-      {activeWs && openPanel === "changes" && (
-        <SidePanel title={tr("changes")} subtitle={activeWs.name} {...filesChrome}>
-          <FilesPanelHost
-            activeWsId={activeWsId}
-            project={activeProject}
-            contentKey={activeWs.id}
-            wsId={activeWs.id}
-            target={{ path: activeWs.cwd }}
-            onAsk={askAbout}
-            changesOnly
-            openFile={(path) => {
-              recordTelemetry("panel.files");
-              showFile(activeWs.id, { path }, fileScope);
-            }}
-          />
-        </SidePanel>
-      )}
-      {activeWs && openPanel === "stats" && (
-        <SidePanel
-          key={activeWs.id}
-          title={tr("sessionStats")}
-          subtitle={activeWs.name}
-          {...listChrome}
-        >
-          <LazyOverlay
-            loader={loadSessionStats}
-            properties={{ workspaceId: activeWs.id, connected, agents: activeWs.agents }}
-            loading={<p role="status">{tPanel("statsLoading")}</p>}
-            error={(retry) => (
-              <p role="alert">
-                {tPanel("statsLoadFailed")}{" "}
-                <button className="btn-inline" onClick={retry}>
-                  {tr("retry")}
-                </button>
-              </p>
-            )}
-          />
-        </SidePanel>
-      )}
-      {activeRawView && (
-        <RawTextPanel
-          view={activeRawView}
-          inset={sidebarWidth}
-          initialWidth={filesChrome.width}
-          onClose={closeRawView}
-        />
-      )}
-      {activeWs && (
-        <RailHost
-          className="side-rail"
-          workspaceId={activeWs.id}
-          project={activeProject}
-          items={railItems}
-        />
-      )}
+      {activeWs && <Rail className="side-rail" items={railItems} />}
 
       {asidePromote &&
         activeWs &&
@@ -1359,17 +1388,18 @@ function chipLabel(ws: Workspace, connected: boolean): string {
 
 function chipStatus(ws: Workspace, connected: boolean): string {
   if (!connected) return t("offline");
-  return stateSummary(
+  const summary = stateSummary(
     ws.agents.map((a) => {
       const s = agentState(a);
-      return s === "working" || s === "waiting" || s === "sleeping" ? s : "idle";
+      return s === "working" || s === "waiting" ? s : "idle";
     }),
   );
+  return summary === tPanel("stateIdle") ? t("readyStatus") : summary;
 }
 
 function chipDot(ws: Workspace, connected: boolean): string {
   const s = sessionState(ws);
   if (s === "working") return "busy";
-  if (s === "waiting" || s === "sleeping") return s;
+  if (s === "waiting") return s;
   return connected ? "online" : "offline";
 }

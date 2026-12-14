@@ -19,17 +19,13 @@ import { formatRelative } from "../ui/format";
 import { RoleTag } from "../workspace/RoleTag";
 import { NameInput } from "../project/NameInput";
 import { ConfirmDialog } from "../workspace/dialogs";
-import { DialogFrame } from "../workspace/DialogFrame";
-import { LazyOverlay } from "../workspace/LazyOverlay";
+import { useDialogKeys } from "../workspace/DialogFrame";
+import { createPortal } from "react-dom";
 import { QuotaPanel } from "./QuotaPanel";
 import { formatShortDateTime } from "./quota";
 import { collapsedAttention, sessionAttention } from "./attention";
 import { StreamSilence } from "./StreamSilence";
 import { SidebarDebug } from "./SidebarDebug";
-import { useWorkerFolding, WorkerFoldRows } from "./WorkerFoldRows";
-
-const loadUsageDashboard = () =>
-  import("../usage/UsageDashboard").then((module) => ({ default: module.UsageDashboard }));
 
 export function UsageFallback({
   onClose,
@@ -41,24 +37,42 @@ export function UsageFallback({
   retry?: () => void;
 }) {
   const tr = useUsageT();
-  return (
-    <DialogFrame title={tr("dashboard")} className="usage-dialog" onClose={onClose}>
-      <div className="dialog-body usage-body" aria-busy={!failed}>
-        <p className="usage-notice" role={failed ? "alert" : "status"}>
-          {failed ? tr("usageLoadFailed") : tr("loading")}
-        </p>
-      </div>
-      <div className="dialog-actions usage-actions">
-        {failed && (
-          <button type="button" className="btn-secondary" onClick={retry}>
-            {tr("retry")}
+  const page = useRef<HTMLDivElement>(null);
+  useDialogKeys(page, { onEscape: onClose });
+  return createPortal(
+    <div className="board-overlay" onClick={onClose}>
+      <div
+        ref={page}
+        className="board-page usage-page"
+        role="dialog"
+        aria-modal="true"
+        aria-label={tr("usageTitle")}
+        tabIndex={-1}
+        onClick={(event) => event.stopPropagation()}
+      >
+        <header className="bp-head no-search">
+          <span className="bp-name">{tr("usageTitle")}</span>
+          <button
+            type="button"
+            className="side-panel-btn bp-close"
+            aria-label={tr("close")}
+            data-dialog-focus
+            onClick={onClose}
+          >
+            <Icon name="close" />
           </button>
-        )}
-        <button type="button" className="btn-secondary" onClick={onClose}>
-          {tr("close")}
-        </button>
+        </header>
+        <div className="bp-empty">
+          <p role={failed ? "alert" : "status"}>{failed ? tr("usageLoadFailed") : tr("loading")}</p>
+          {failed && (
+            <button type="button" className="btn-secondary" onClick={retry}>
+              {tr("retry")}
+            </button>
+          )}
+        </div>
       </div>
-    </DialogFrame>
+    </div>,
+    document.body,
   );
 }
 
@@ -79,7 +93,7 @@ function SessionWait({ workspace }: { workspace: Workspace }) {
   if (retry) {
     const attempt = retry.match(/\bRetrying (?:in \d+s )?\((\d+)\b/)?.[1];
     return (
-      <span className="session-silence" title={retry}>
+      <span className="session-silence tnum" title={retry}>
         <span className="clip">
           {attempt ? tr("retryingSessionAttempt", { attempt }) : tr("retryingSession")}
         </span>
@@ -140,7 +154,7 @@ function SessionCue({
 function statusDotClass(state: GroupStatus): string {
   if (state === "working") return "running";
   if (state === "waiting") return "waiting";
-  if (state === "sleeping") return "waiting sleeping";
+  if (state === "aside") return "aside";
   return "idle";
 }
 
@@ -180,10 +194,9 @@ function ArchiveHeader({
 export interface SidebarProps {
   workspaces: Workspace[];
   projects?: Project[];
+  asideBusyIds?: ReadonlySet<string>;
   activeWsId: string | null;
   connected: boolean;
-  // True after an authoritative init, including one with zero workspaces.
-  snapshotReady?: boolean;
   // Mobile keeps the drawer mounted while it is translated off screen.
   sidebarOpen?: boolean;
   connectionEpoch?: number;
@@ -213,14 +226,13 @@ export interface SidebarProps {
   onArchiveProject?: (projectId: string) => void;
   onRenameProject?: (projectId: string, name: string) => void;
   onRestoreProject?: (projectId: string) => void;
+  onOpenUsage?: () => void;
 }
 
 export const Sidebar = memo(function Sidebar(p: SidebarProps) {
   const tr = useWorkspaceT();
   const now = p.now ?? Date.now();
-  const snapshotReady = p.snapshotReady ?? p.workspaces.length > 0;
   const [deleteId, setDeleteId] = useState<string | null>(null);
-  const [showUsage, setShowUsage] = useState(false);
   // Keep search input state local so typing never re-renders the transcript in App.
   const [searchQuery, setSearchQuery] = useState("");
   const [searchComposing, setSearchComposing] = useState(false);
@@ -230,8 +242,12 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
   // Defer server search until IME composition settles so preedit letters do not stall the worker.
   useEffect(() => {
     if (searchComposing) return;
-    if (!trimmedSearch) searchStarted.current = false;
-    if (!trimmedSearch || !connected) return;
+    if (!trimmedSearch) {
+      if (searchStarted.current && connected) onSearch("");
+      searchStarted.current = false;
+      return;
+    }
+    if (!connected) return;
     const t = setTimeout(() => {
       if (onSearch(trimmedSearch) && !searchStarted.current) {
         searchStarted.current = true;
@@ -265,10 +281,9 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
     );
   };
   const groups = useMemo(
-    () => groupWorkspaces(p.workspaces, p.projects, tr("noPath")),
-    [p.workspaces, p.projects, tr],
+    () => groupWorkspaces(p.workspaces, p.projects, p.asideBusyIds, tr("noPath")),
+    [p.workspaces, p.projects, p.asideBusyIds, tr],
   );
-  const workerFolding = useWorkerFolding(groups, p.activeWsId, now, snapshotReady);
   const expandedDefaults = useRef(new Map<string, boolean>());
   useLayoutEffect(() => {
     for (const g of groups) {
@@ -284,7 +299,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
         );
       }
     }
-  }, [groups, p.workspaces, p.activeWsId, now, snapshotReady]);
+  }, [groups, p.activeWsId, now]);
   const archived = archivedWorkspaces(p.workspaces, p.projects);
   const [archivedOpen, setArchivedOpen] = useState(false);
   const activeIsArchived = archived.some((w) => w.id === p.activeWsId);
@@ -309,7 +324,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
 
   const sessionRow = (ws: Workspace, folder?: string | null) => {
     const archived = folder !== undefined;
-    const state = archived ? "idle" : workspaceStatus(ws);
+    const state = archived ? "idle" : workspaceStatus(ws, p.asideBusyIds);
     const busy = state === "working" || state === "waiting";
     const owner = p.projects?.find((project) => project.id === ws.projectLink?.projectId);
     const canArchive =
@@ -319,6 +334,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
       ws.projectLink?.role !== "lead" &&
       owner?.status !== "sealed" &&
       !busy &&
+      !p.asideBusyIds?.has(ws.id) &&
       !ws.queued;
     const active = ws.id === p.activeWsId ? "active" : "";
     const time = formatRelative(ws.lastMessageAt ?? ws.createdAt, now);
@@ -430,7 +446,11 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
     const attention =
       !expanded && !shelf ? collapsedAttention(g.workspaces, p.activeWsId) : undefined;
     const liveLead = !shelf && lead?.archivedAt == null ? lead : undefined;
-    const status = expanded ? (liveLead ? workspaceStatus(liveLead) : "idle") : g.status;
+    const status = expanded
+      ? liveLead
+        ? workspaceStatus(liveLead, p.asideBusyIds)
+        : "idle"
+      : g.status;
     const hasContent = items.length > 0 || past.length > 0;
     // A project of archived sessions only (its lead archived too) has no live one.
     const git = (g.workspaces[0] ?? g.archived[0])?.git;
@@ -601,12 +621,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
         </div>
         {expanded && hasContent && (
           <div className="ws-group-items">
-            <WorkerFoldRows
-              group={g}
-              items={items}
-              folding={workerFolding}
-              renderRow={sessionRow}
-            />
+            {items.map((ws) => sessionRow(ws))}
             {past.length > 0 && archiveList(g, past)}
           </div>
         )}
@@ -622,15 +637,12 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
         systemStatus={p.systemStatus}
         onCreate={p.onCreate}
         onCreateProject={p.onCreateProject}
-        onUsage={() => {
-          if (showUsage) return;
-          recordTelemetry("usage.open", "open");
-          setShowUsage(true);
-        }}
+        onUsage={() => p.onOpenUsage?.()}
         onReplayDemo={p.onReplayDemo}
         onDebugSnapshot={p.onDebugSnapshot}
       >
         <div className="search-bar">
+          <Icon name="search" />
           <input
             type="text"
             value={searchQuery}
@@ -691,7 +703,9 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
                   onToggle={() => setShelfOpen((v) => !v)}
                   title={tr("archivedProjectsTitle")}
                 />
-                {showShelf && shelved.map((g) => renderGroup(g, true))}
+                {showShelf && (
+                  <div className="ws-group-items">{shelved.map((g) => renderGroup(g, true))}</div>
+                )}
               </div>
             )}
             {archived.length > 0 && (
@@ -723,16 +737,6 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
           />
         )}
       </SidebarDebug>
-      {showUsage && (
-        <LazyOverlay
-          loader={loadUsageDashboard}
-          loading={<UsageFallback onClose={() => setShowUsage(false)} />}
-          error={(retry) => (
-            <UsageFallback onClose={() => setShowUsage(false)} failed retry={retry} />
-          )}
-          properties={{ workspaces: p.workspaces, onClose: () => setShowUsage(false) }}
-        />
-      )}
       {deleting && (
         <ConfirmDialog
           telemetryAction="confirm.delete_session"

@@ -4,7 +4,7 @@ import type { CcpaOperation } from "../../../src/acp-proxy/limit-evidence";
 import type { CcpaProxy } from "../../../src/acp-proxy/proxy";
 import { PiProviderAdapter } from "../../../src/session/acp/adapter";
 import { PanelBridge } from "../../../src/session/panel-bridge";
-import type { PanelToolsetFrame } from "../../../src/session/panel-dispatch";
+import type { PanelRequest, PanelToolsetFrame } from "../../../src/session/panel-dispatch";
 import { PiRpcClient, type PiRpcSpawnOptions } from "../../../src/session/pi-rpc";
 import { PiSession, type PiSessionOptions } from "../../../src/session/pi";
 import type { SessionConfig, SessionState, StreamEvent } from "../../../src/session/types";
@@ -29,12 +29,20 @@ export type PiHarnessOverrides = {
   disposition?: string;
   delayedQuota?: boolean;
   requiredExtensionsRegistered?: boolean;
-  retire?: { trailing?: object; code?: number };
+  retire?: { trailing?: object; code?: number; ignoreEof?: boolean };
   holdPromptReply?: boolean;
+  // Withhold the automatic response for this RPC command until the test
+  // releases it via clients[i].respond(frame) (startup race tests).
+  holdCommand?: string;
+  replayCheck?: (
+    request: Extract<PanelRequest, { kind: "replay_check" }>,
+    sessionFile: string,
+  ) => boolean;
   startupModel?: { provider: string; id: string };
   models?: Array<{
     provider: string;
     id: string;
+    api?: string;
     contextWindow?: number;
     reasoning?: boolean;
     thinkingLevelMap?: Partial<Record<string, string | null>>;
@@ -73,6 +81,7 @@ export function piHarness(
     event: (frame: object) => void;
     respond: (frame: Frame, data?: unknown, success?: boolean) => void;
     end: ReturnType<typeof vi.fn>;
+    exit?: (code?: number, trailing?: () => void) => void;
     sessionFile: string;
     disconnect: () => void;
   }[] = [];
@@ -80,7 +89,8 @@ export function piHarness(
   const factory = vi.fn((opts: PiRpcSpawnOptions) => {
     expect(register).toHaveBeenCalledTimes(clients.length + 1);
     expect(opts.env?.YAAT_PANEL_TOKEN).toMatch(/^[a-f\d]{64}$/);
-    const model = override.startupModel ?? { provider: "mock", id: "test" };
+    let model = override.startupModel ?? { provider: "mock", id: "test" };
+    let thinkingLevel = "low";
     const { sessionFile, sessionId, startup } = openPiSession(
       opts,
       dir,
@@ -97,6 +107,17 @@ export function piHarness(
         report.requiredExtensionsRegistered = override.requiredExtensionsRegistered ?? true;
         peer.send({ kind: "ready", report });
       } else if (frame.kind === "call_reply") peer.resolve(frame);
+      else if (frame.kind === "replay_check" && override.replayCheck) {
+        try {
+          peer.send({
+            kind: "reply",
+            id: frame.id,
+            result: override.replayCheck(frame, sessionFile),
+          });
+        } catch (error) {
+          peer.send({ kind: "reply", id: frame.id, error: String(error) });
+        }
+      }
     });
     cleanup.push(() => peer.close());
     const wire: Frame[] = [];
@@ -109,13 +130,29 @@ export function piHarness(
         const frame = JSON.parse(chunk.toString()) as Frame;
         wire.push(frame);
         const boot = startup.get(frame.type);
-        if (boot) event({ ...boot, id: frame.id });
-        else if (frame.type === "prompt") {
+        if (boot)
+          event({
+            ...boot,
+            id: frame.id,
+            ...(frame.type === "get_state" && { data: { ...boot.data, model, thinkingLevel } }),
+          });
+        else if (frame.type === "set_model") {
+          model = { provider: String(frame.provider), id: String(frame.modelId) };
+          thinkingLevel = "low";
+          if (frame.type !== override.holdCommand) respond(frame, model);
+        } else if (frame.type === "set_thinking_level") {
+          thinkingLevel = String(frame.level);
+          if (frame.type !== override.holdCommand) respond(frame);
+        } else if (frame.type === "prompt") {
           if (!override.holdPromptReply && override.delayedQuota && frame.message === "/quota")
             setTimeout(() => respond(frame, { disposition }), 31000);
           else if (!override.holdPromptReply)
             respond(frame, { disposition }, disposition !== "rejected");
-        } else if (frame.type !== "compact" && frame.type !== "steer")
+        } else if (
+          frame.type !== "compact" &&
+          frame.type !== "steer" &&
+          frame.type !== override.holdCommand
+        )
           respond(
             frame,
             frame.type === "get_session_stats"
@@ -136,6 +173,7 @@ export function piHarness(
     const end = vi.fn(() => {
       if (!retired) return void stdout.end();
       stdin.emit("close"); // Writable EOF can precede trailing stdout on OS pipes.
+      if (override.retire?.ignoreEof) return;
       retired.exit(override.retire?.code ?? 0, () => {
         if (override.retire?.trailing) event(override.retire.trailing);
       });
@@ -161,7 +199,17 @@ export function piHarness(
       event(f);
     };
     const disconnect = () => stdout.destroy(new Error("transport closed"));
-    clients.push({ rpc, peer, event: play, wire, respond, end, sessionFile, disconnect });
+    clients.push({
+      rpc,
+      peer,
+      event: play,
+      wire,
+      respond,
+      end,
+      exit: retired ? (code = 0, trailing) => retired.exit(code, trailing) : undefined,
+      sessionFile,
+      disconnect,
+    });
     return rpc;
   });
   const options = {

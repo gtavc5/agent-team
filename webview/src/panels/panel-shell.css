@@ -3,14 +3,15 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 2px;
+  gap: 3px;
   width: 44px;
   padding: calc(10px + env(safe-area-inset-top, 0px)) 0 10px;
-  background: var(--bg-secondary);
-  border-left: 1px solid var(--border);
+  background: var(--chrome-bg);
+  backdrop-filter: var(--glass-filter);
+  border-left: 1px solid var(--island-border);
   & .rail-page {
     margin-bottom: 9px;
-    &::after {
+    &::before {
       content: "";
       position: absolute;
       inset-inline: 6px;
@@ -30,85 +31,167 @@
   width: 32px;
   height: 32px;
   color: var(--text-muted);
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius);
+  transition:
+    color var(--motion-fast) var(--ease-out),
+    background-color var(--motion-fast) var(--ease-out),
+    scale var(--motion-fast) var(--ease-out);
+  &::after {
+    content: "";
+    position: absolute;
+    inset: 7px -5px 7px auto;
+    width: 2.5px;
+    border-radius: 99px;
+    background: var(--accent);
+    opacity: 0;
+    transform: scaleY(0);
+    transition:
+      transform var(--motion-fast) var(--ease-out),
+      opacity var(--motion-fast) var(--ease-out);
+  }
+  .header-rail &::after {
+    inset: auto 7px 0;
+    height: 2px;
+    width: auto;
+    transform: scaleX(0);
+  }
   &:hover {
     color: var(--text-primary);
     background: var(--bg-hover);
   }
   &[aria-pressed="true"] {
-    color: var(--text-primary);
-    background: var(--bg-active);
+    color: var(--accent-text);
+    background: var(--accent-soft);
+    &::after {
+      transform: none;
+      opacity: 1;
+    }
   }
 }
 .rail-btn-quiet:not(:hover, :focus-visible, [aria-pressed="true"]) .icon {
   opacity: 0.72;
 }
-.rail-badge {
-  position: absolute;
-  top: 1px;
-  right: 2px;
-  min-width: 13px;
-  padding: 0 3px;
-  font-size: 9px;
-  font-weight: 600;
-  line-height: 13px;
-  color: var(--accent-text);
-  background: color-mix(in srgb, var(--accent) 12%, var(--bg-secondary));
-  box-shadow: 0 0 0 2px var(--bg-secondary);
-  border-radius: var(--radius-sm);
+/* Keep the width animation on the persistent host when the panel view changes.
+   The chat eases once toward the same target, including when only Pin changes. */
+@property --panel-width {
+  syntax: "<length-percentage>";
+  inherits: true;
+  initial-value: 0px;
+}
+.workspace-body {
+  --panel-max-width: calc(100% - var(--float-inset));
+  --panel-width: var(--panel-target);
+  transition: --panel-width var(--motion-std) var(--ease-out);
+  & > .chat-column {
+    transition: padding-right var(--motion-std) var(--ease-out);
+  }
+  &:has(> .side-panel[data-companion].maximized) {
+    --panel-width: var(--panel-max-width);
+  }
+  &:has(.side-panel-resize:active),
+  &:has(.side-panel-resize:active) > .chat-column {
+    transition: none;
+  }
+}
+.sheet-scrim {
+  display: none;
 }
 .side-panel {
   display: flex;
   flex-direction: column;
+  position: absolute;
+  inset: var(--float-inset) var(--float-inset) var(--float-inset) auto;
+  z-index: var(--z-panel);
   min-width: 0;
-  background: var(--bg-secondary);
-  border-left: 1px solid var(--border);
+  overflow: hidden;
+  background: var(--island-bg);
+  backdrop-filter: var(--glass-filter);
+  border: 1px solid var(--island-border);
+  border-radius: var(--island-radius);
+  box-shadow: var(--island-shadow);
+  transition:
+    opacity var(--motion-std) var(--ease-out),
+    translate var(--motion-std) var(--ease-out),
+    background-color var(--motion-std) var(--ease-out),
+    width var(--motion-std) var(--ease-out);
+  @starting-style {
+    opacity: 0;
+    translate: var(--float-inset);
+  }
+  &.maximized {
+    background: var(--island-strong);
+  }
   &:focus {
     outline: none;
   }
-  &.docked {
-    position: relative;
-    flex-shrink: 0;
-  }
-  &:is(.floating, .maximized) {
-    position: absolute;
-    inset: 0 44px 0 auto;
-    z-index: var(--z-panel);
-    box-shadow: var(--shadow-elevated);
-    transform-origin: right center;
-    transition:
-      opacity var(--motion-quick) var(--ease-out),
-      scale var(--motion-quick) var(--ease-spring);
-    @starting-style {
-      opacity: 0;
-      scale: 0.985;
+}
+@media (width > 768px) and (height > 500px) {
+  /* In a split window a panel may have to float. Let the composer size
+     its own track so the panel never covers the current draft or Send. */
+  .workspace-body:has(> .side-panel[data-constrained]:not(.maximized)) {
+    display: grid;
+    grid-template: minmax(0, 1fr) auto / minmax(0, 1fr);
+    & > .chat-column {
+      grid-row: 1 / -1;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-rows: subgrid;
     }
+    & > .side-panel[data-constrained] {
+      grid-row: 1 / 2;
+    }
+  }
+  .workspace-body:has(> .side-panel.docked:not(.maximized)) > .chat-column {
+    padding-right: calc(var(--panel-target) + var(--float-inset));
+  }
+  .side-panel {
+    width: var(--own-width);
+    &.maximized {
+      width: var(--panel-max-width);
+    }
+    &:has(.side-panel-resize:active) {
+      transition: none;
+    }
+  }
+  .workspace-body > .side-panel[data-companion] {
+    width: var(--panel-width);
+    transition-property: opacity, translate, background-color;
   }
 }
 .side-panel-resize {
   position: absolute;
-  inset: 0 auto 0 -3px;
+  inset: 0 auto 0 0;
   width: 6px;
   cursor: col-resize;
   z-index: 1;
   touch-action: none;
-  transition: opacity var(--motion-quick) var(--ease-out);
-  &:hover {
+  &::before {
+    content: "";
+    position: absolute;
+    inset: 20% auto 20% 0;
+    width: 2px;
     background: var(--accent);
-    opacity: 0.5;
+    border-radius: 2px;
+    opacity: 0;
+    transition: opacity var(--motion-fast) var(--ease-out);
+  }
+  &:is(:hover, :active)::before {
+    opacity: 0.7;
   }
 }
 .side-panel-head {
   display: flex;
   align-items: center;
-  gap: 2px;
-  min-height: var(--chat-header-height, 0px);
-  padding: calc(10px + env(safe-area-inset-top, 0px)) 8px 8px 16px;
-  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+  gap: var(--space-1);
+  min-height: 50px;
+  padding: var(--space-2) 10px var(--space-2) 14px;
+  border-bottom: 1px solid var(--glass-divider);
 }
 .side-panel-titles {
   display: flex;
   flex-direction: column;
+  padding-inline-end: var(--space-1);
   gap: 4px;
   flex: 1;
   min-width: 0;
@@ -138,8 +221,18 @@
   color: var(--text-muted);
   border: 1px solid transparent;
   border-radius: var(--radius-sm);
+  & .icon {
+    transition: transform var(--motion-fast) var(--ease-out);
+  }
   &[aria-pressed="true"] {
-    color: var(--text-primary);
+    color: var(--accent-text);
+    background: var(--accent-soft);
+    &.side-panel-pin .icon {
+      transform: rotate(-35deg);
+    }
+    &.side-panel-max .icon {
+      transform: rotate(90deg) scale(0.92);
+    }
   }
 }
 .panel-btn {
@@ -156,6 +249,10 @@
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  transition: opacity var(--motion-std) var(--ease-out);
+  @starting-style {
+    opacity: 0;
+  }
   padding: 10px 12px calc(24px + env(safe-area-inset-bottom, 0px));
   &.flush {
     display: flex;
@@ -185,23 +282,59 @@
       height: 18px;
     }
   }
-  .side-panel:is(.docked, .floating, .maximized) {
+  .sheet-scrim {
+    display: block;
     position: fixed;
-    top: var(--app-offset, 0px);
-    right: 0;
+    inset: var(--app-offset, 0px) 0 auto;
     height: var(--app-height, 100%);
-    z-index: var(--z-sheet);
-    width: auto !important;
-    left: 0 !important;
-    border-left: 0;
+    background: var(--backdrop);
+    z-index: calc(var(--z-sheet) - 1);
+    transition: opacity var(--motion-std) var(--ease-out);
     @starting-style {
       opacity: 0;
-      scale: 1;
+    }
+  }
+  .side-panel {
+    --sheet-bottom: max(var(--float-inset), env(safe-area-inset-bottom, 0px));
+    position: fixed;
+    top: calc(var(--app-offset, 0px) + env(safe-area-inset-top, 0px) + clamp(32px, 5.5dvh, 46px));
+    inset-inline: var(--float-inset);
+    bottom: calc(100% - var(--app-height, 100%) - var(--app-offset, 0px) + var(--sheet-bottom));
+    z-index: var(--z-sheet);
+    background: var(--island-strong);
+    border-radius: 18px;
+    &[inert] {
+      z-index: var(--z-panel);
+    }
+    &::before {
+      content: "";
+      flex: none;
+      width: 34px;
+      height: 4px;
+      border-radius: 99px;
+      margin: var(--space-2) auto 2px;
+      background: color-mix(in srgb, var(--text-muted) 38%, transparent);
+    }
+    @starting-style {
+      translate: 0 var(--sheet-bottom);
+    }
+    & .side-panel-body {
+      padding-bottom: 14px;
+      &.flush {
+        padding-bottom: 0;
+      }
+    }
+    &:is([data-kind="list"], :has(.dir-view:not(.changes))) {
+      top: auto;
+      max-height: calc(var(--app-height, 100%) * 0.76);
+      & :is(.side-panel-body, .files-panel) {
+        flex: 0 1 auto;
+      }
     }
   }
   .side-panel-head {
-    min-height: 0;
-    padding: calc(6px + env(safe-area-inset-top, 0px)) 6px 6px 16px;
+    min-height: 44px;
+    padding: 0 8px 0 14px;
   }
   .side-panel-btn {
     width: 44px;
@@ -225,7 +358,7 @@
 }
 
 @media (hover: hover) {
-  .side-panel-btn:hover:not(:disabled) {
+  .side-panel-btn:hover:not(:disabled, [aria-pressed="true"]) {
     color: var(--text-primary);
     background: var(--bg-hover);
   }

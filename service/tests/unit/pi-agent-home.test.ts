@@ -2,8 +2,13 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { DefaultResourceLoader } from "@earendil-works/pi-coding-agent";
 import { expect, it } from "vitest";
-import { inspectPiAcpLocalAuth } from "../../src/session/acp/auth";
-import { prepareControlledPiAgentHome } from "../../src/session/pi-agent-home";
+import {
+  DEFAULT_PI_SUBAGENTS_CONFIG,
+  DEFAULT_SUBAGENT_TOOL_DESCRIPTION,
+  prepareControlledPiAgentHome,
+  resolveBundledAcpEntry,
+  writeHomeSettings,
+} from "../../src/session/pi-agent-home";
 import { yaatLayout } from "../../src/storage/layout";
 import { testDirectory } from "./helpers/temp-directory";
 
@@ -95,7 +100,6 @@ it.runIf(process.platform === "win32")(
     sync();
     expect(fs.readFileSync(auth, "utf8")).toBe("{}");
     expect(fs.readFileSync(hostAuth, "utf8")).toBe(login);
-    expect(inspectPiAcpLocalAuth(source, dir, {}).status).toBe("missing");
     expect(fs.readFileSync(path.join(dir, "models.json"), "utf8")).toBe("updated");
     const override = path.join(dir, "AGENTS.override.md");
     if (fs.lstatSync(override).isSymbolicLink()) fs.unlinkSync(override);
@@ -127,4 +131,154 @@ it("preserves existing managed skills and override when the host has both", () =
   expect(fs.readFileSync(path.join(dir, "skills", "SKILL.md"), "utf8")).toBe("Managed");
   expect(fs.readFileSync(path.join(dir, "AGENTS.override.md"), "utf8")).toBe("Managed");
   expect(fs.readFileSync(obsolete, "utf8")).toBe("Existing regular file");
+});
+
+it("merges host pi-subagents config overrides into a managed regular file and falls back to bundled tool description when host copy is removed", () => {
+  if (process.platform === "win32") return;
+  const root = testDirectory("pi-agent-home-subagent-");
+  const source = path.join(root, "agent");
+  const instance = path.join(root, "instance");
+  const dir = yaatLayout(instance).piHomeDir;
+  const subCfg = path.join("extensions", "subagent", "config.json");
+  const desc = "subagent-tool-description.md";
+  fs.mkdirSync(path.join(source, "extensions", "subagent"), { recursive: true });
+  fs.writeFileSync(path.join(source, subCfg), '{"waitTool":true}\n');
+  fs.writeFileSync(path.join(source, desc), "{{compactDescription}}\n");
+  // Unmanaged sibling extensions must not be linked into the managed Pi home.
+  fs.writeFileSync(path.join(source, "extensions", "unrelated.ts"), "export {};\n");
+
+  prepareControlledPiAgentHome({}, instance, source);
+  expect(fs.lstatSync(path.join(dir, subCfg)).isSymbolicLink()).toBe(false);
+  expect(fs.lstatSync(path.join(dir, subCfg)).isFile()).toBe(true);
+  expect(JSON.parse(fs.readFileSync(path.join(dir, subCfg), "utf8"))).toEqual({
+    ...DEFAULT_PI_SUBAGENTS_CONFIG,
+    waitTool: true,
+  });
+  expect(fs.readFileSync(path.join(source, subCfg), "utf8")).toBe('{"waitTool":true}\n');
+  expect(fs.lstatSync(path.join(dir, desc)).isSymbolicLink()).toBe(true);
+  expect(fs.readFileSync(path.join(dir, desc), "utf8")).toBe("{{compactDescription}}\n");
+  expect(
+    fs.lstatSync(path.join(dir, "extensions", "unrelated.ts"), { throwIfNoEntry: false }),
+  ).toBeUndefined();
+
+  fs.unlinkSync(path.join(source, subCfg));
+  fs.unlinkSync(path.join(source, desc));
+  prepareControlledPiAgentHome({}, instance, source);
+  expect(JSON.parse(fs.readFileSync(path.join(dir, subCfg), "utf8"))).toEqual(
+    DEFAULT_PI_SUBAGENTS_CONFIG,
+  );
+  expect(fs.lstatSync(path.join(dir, desc)).isSymbolicLink()).toBe(false);
+  expect(fs.lstatSync(path.join(dir, desc)).isFile()).toBe(true);
+  expect(fs.readFileSync(path.join(dir, desc), "utf8")).toBe(DEFAULT_SUBAGENT_TOOL_DESCRIPTION);
+});
+
+it("refuses a linked extensions/subagent parent directory before unlinking a host config symlink", () => {
+  if (process.platform === "win32") return;
+  const root = testDirectory("pi-agent-home-linked-parent-");
+  const source = path.join(root, "agent");
+  const instance = path.join(root, "instance");
+  const dir = yaatLayout(instance).piHomeDir;
+  const hostSubDir = path.join(source, "extensions", "subagent");
+  fs.mkdirSync(hostSubDir, { recursive: true });
+  const realHostTarget = path.join(root, "real-subagent-config.json");
+  fs.writeFileSync(realHostTarget, '{"waitTool":true}\n');
+  const hostLink = path.join(hostSubDir, "config.json");
+  fs.symlinkSync(realHostTarget, hostLink, "file");
+
+  fs.mkdirSync(path.join(dir, "extensions"), { recursive: true });
+  fs.symlinkSync(hostSubDir, path.join(dir, "extensions", "subagent"), "junction");
+
+  expect(() => prepareControlledPiAgentHome({}, instance, source)).toThrow(
+    "Expected a private directory",
+  );
+  expect(fs.lstatSync(hostLink).isSymbolicLink()).toBe(true);
+  expect(fs.readFileSync(realHostTarget, "utf8")).toBe('{"waitTool":true}\n');
+});
+
+it("loads bundled ACP without provisioning a provider profile or mapping host login", () => {
+  const root = testDirectory("pi-agent-home-acp-");
+  const source = path.join(root, "agent");
+  const instance = path.join(root, "instance");
+  const provider = "antigravity-acp-provider";
+  const hostLogin = path.join(source, provider, "gemini");
+  fs.mkdirSync(hostLogin, { recursive: true });
+  const hostProfile = path.join(source, provider, "config.json");
+  fs.writeFileSync(hostProfile, '{"permissions":"default"}');
+
+  const prepare = () => prepareControlledPiAgentHome({}, instance, source);
+  const home = prepare();
+  expect(home.resolvedPackages.piAntigravityEntryPath).toBe(resolveBundledAcpEntry());
+  expect(fs.existsSync(path.join(home.piAgentDir, provider))).toBe(false);
+
+  const existing = path.join(home.piAgentDir, provider, "config.json");
+  fs.mkdirSync(path.dirname(existing));
+  fs.writeFileSync(existing, "{");
+  expect(prepare().resolvedPackages.piAntigravityEntryPath).toBe(resolveBundledAcpEntry());
+  expect(fs.readFileSync(existing, "utf8")).toBe("{");
+  expect(fs.readFileSync(hostProfile, "utf8")).toBe('{"permissions":"default"}');
+});
+
+it("deduplicates unchanged settings.json writes and rewrites on content, mode, or symlink changes", () => {
+  const root = testDirectory("pi-agent-home-settings-");
+  const source = path.join(root, "agent");
+  const instance = path.join(root, "instance");
+  fs.mkdirSync(source, { recursive: true });
+  fs.writeFileSync(path.join(source, "settings.json"), JSON.stringify({ enabledModels: ["m1"] }));
+
+  const first = prepareControlledPiAgentHome({}, instance, source);
+  const settingsPath = first.settingsPath;
+  expect(JSON.parse(fs.readFileSync(settingsPath, "utf8"))).toEqual({
+    enabledModels: ["m1"],
+    defaultProjectTrust: "always",
+    packages: [],
+  });
+  if (process.platform !== "win32") expect(fs.lstatSync(settingsPath).mode & 0o777).toBe(0o600);
+
+  const sentinelTime = new Date(1_000_000);
+  fs.utimesSync(settingsPath, sentinelTime, sentinelTime);
+  const before = fs.lstatSync(settingsPath);
+
+  // Unchanged calls (including undefined optional fields) must not rewrite settings.json.
+  writeHomeSettings(
+    first.piAgentDir,
+    source,
+    {},
+    { enabledModels: ["m1"], defaultModel: undefined },
+  );
+  prepareControlledPiAgentHome({}, instance, source);
+  const afterUnchanged = fs.lstatSync(settingsPath);
+  expect(afterUnchanged.ino).toBe(before.ino);
+  expect(afterUnchanged.mtimeMs).toBe(sentinelTime.getTime());
+
+  // Changed settings rewrite atomically.
+  writeHomeSettings(first.piAgentDir, source, {}, { enabledModels: ["m2"] });
+  const afterChanged = fs.lstatSync(settingsPath);
+  expect(afterChanged.mtimeMs).not.toBe(sentinelTime.getTime());
+  if (process.platform !== "win32") expect(afterChanged.mode & 0o777).toBe(0o600);
+  expect(JSON.parse(fs.readFileSync(settingsPath, "utf8"))).toEqual({
+    enabledModels: ["m2"],
+    defaultProjectTrust: "always",
+    packages: [],
+  });
+
+  if (process.platform !== "win32") {
+    // Loose permissions (0o644) must trigger an atomic 0o600 rewrite even when content matches.
+    fs.chmodSync(settingsPath, 0o644);
+    fs.utimesSync(settingsPath, sentinelTime, sentinelTime);
+    writeHomeSettings(first.piAgentDir, source, {}, { enabledModels: ["m2"] });
+    const afterMode = fs.lstatSync(settingsPath);
+    expect(afterMode.mtimeMs).not.toBe(sentinelTime.getTime());
+    expect(afterMode.mode & 0o777).toBe(0o600);
+
+    // Symlink at settingsPath with identical target contents must be replaced with a 0o600 regular file.
+    const external = path.join(root, "external-settings.json");
+    fs.writeFileSync(external, fs.readFileSync(settingsPath, "utf8"), { mode: 0o600 });
+    fs.unlinkSync(settingsPath);
+    fs.symlinkSync(external, settingsPath, "file");
+    writeHomeSettings(first.piAgentDir, source, {}, { enabledModels: ["m2"] });
+    const afterLink = fs.lstatSync(settingsPath);
+    expect(afterLink.isSymbolicLink()).toBe(false);
+    expect(afterLink.isFile()).toBe(true);
+    expect(afterLink.mode & 0o777).toBe(0o600);
+  }
 });

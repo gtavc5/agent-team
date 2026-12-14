@@ -80,10 +80,11 @@ function syncCodexWorkspaceBindings(baseDir: string): void {
   const bindings = storedCodexWorkspaceBindings(baseDir);
   if (!bindings.size) return;
   withLedger(baseDir, (db) => {
-    const existing = db.prepare(`SELECT 1 FROM observations WHERE source='codex' AND session=?
-      UNION ALL SELECT 1 FROM journey WHERE source='codex' AND session=? LIMIT 1`);
+    const existing = db.prepare(
+      "SELECT 1 FROM observations WHERE source='codex' AND session=? LIMIT 1",
+    );
     for (const [sessionId, workspaceId] of bindings) {
-      if (workspaceId && existing.get(sessionId, sessionId))
+      if (workspaceId && existing.get(sessionId))
         recordWorkspaceBinding(db, "codex", sessionId, workspaceId);
     }
   });
@@ -181,7 +182,7 @@ function repairLateAcpSteps(
       .prepare(
         `SELECT 1 FROM observations
          WHERE source='acp' AND session=?
-           AND (timestamp IS NULL OR json_extract(fact,'$.model') IS NULL)
+           AND (timestamp IS NULL OR model IS NULL)
          LIMIT 1`,
       )
       .get(session);
@@ -195,7 +196,7 @@ function repairLateAcpSteps(
       !hasUnrecordedAcpMetadata(source, Number(current.idx), (idx) =>
         Boolean(hasObs.get(session, String(idx))),
       );
-    if (clear) writeCursor.run(session, Number(current.idx), 0);
+    if (clear) writeCursor.run(session, Number(current.idx), 0, ACP_PARSER_GENERATION);
     db.exec("COMMIT");
     return Boolean(current?.partial) && !clear;
   } catch (error) {
@@ -217,15 +218,12 @@ function syncManagedAcp(
   const sources = discovery.status === "ok" ? discovery.sources : [];
   return withLedger(baseDir, (db) => {
     let incomplete = 0;
-    // A legacy writer can advance the cursor after a release rollback. Its new idx
-    // no longer matches the decoder checkpoint, so the next upgrade replays it.
-    const readCursor = db.prepare(`
-      SELECT c.idx, c.partial, d.generation FROM acp_cursor c
-      LEFT JOIN acp_cursor_decoder d ON d.session=c.session AND d.idx=c.idx
-      WHERE c.session=?
-    `);
-    const writeCursor = db.prepare("INSERT OR REPLACE INTO acp_cursor VALUES (?,?,?)");
-    const writeDecoder = db.prepare("INSERT OR REPLACE INTO acp_cursor_decoder VALUES (?,?,?)");
+    const readCursor = db.prepare(
+      "SELECT idx, partial, generation FROM acp_cursor WHERE session=?",
+    );
+    const writeCursor = db.prepare(
+      "INSERT OR REPLACE INTO acp_cursor(session, idx, partial, generation) VALUES (?,?,?,?)",
+    );
     for (const source of sources) {
       const session = source.acpSessionId;
       const workspaceId = sessions.get(source.piSessionId)?.workspaceId;
@@ -256,8 +254,18 @@ function syncManagedAcp(
           const currentDecoder = current?.generation === ACP_PARSER_GENERATION;
           if (!currentDecoder || Number(current.idx) <= page.nextAfterIdx) {
             partial ||= currentDecoder && Boolean(current.partial);
-            writeCursor.run(session, page.nextAfterIdx, Number(partial));
-            writeDecoder.run(session, page.nextAfterIdx, ACP_PARSER_GENERATION);
+            // Keep the immutable copy boundary with the first cursor commit. Pruning
+            // runs after registry eviction, and v4 cursors are replaced on repair.
+            if (!current && source.inheritedThrough !== undefined) {
+              db.exec(
+                "CREATE TABLE IF NOT EXISTS acp_fork (session TEXT PRIMARY KEY, inherited_through INTEGER NOT NULL)",
+              );
+              db.prepare("INSERT INTO acp_fork VALUES (?, ?)").run(
+                session,
+                source.inheritedThrough,
+              );
+            }
+            writeCursor.run(session, page.nextAfterIdx, Number(partial), ACP_PARSER_GENERATION);
           }
           db.exec("COMMIT");
         } catch (error) {

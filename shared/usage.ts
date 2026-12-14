@@ -1,12 +1,36 @@
-export interface JourneyEvent {
-  id: string;
-  source: UsageObservation["source"];
-  sessionId: string;
-  turnId?: string;
-  timestamp: number | null;
-  workspaceId?: string;
-  kind: "tool" | "compaction";
-  name: string;
+export const CODEX_CLI_CHANNEL = "openai";
+
+export const USAGE_VENDORS = [
+  {
+    id: "antigravity-acp",
+    label: "Google",
+    channels: [
+      { id: "antigravity-acp", label: "Agy" },
+      { id: "google-ai-ultra", label: "Pi-Native" },
+    ],
+  },
+  {
+    id: CODEX_CLI_CHANNEL,
+    label: "OpenAI",
+    channels: [
+      { id: CODEX_CLI_CHANNEL, label: "Codex" },
+      { id: "openai-codex", label: "Pi-Native" },
+    ],
+  },
+  { id: "kimi-coding", label: "Kimi", channels: [{ id: "kimi-coding", label: "Kimi" }] },
+  { id: "xai", label: "xAI", channels: [{ id: "xai", label: "xAI" }] },
+] as const;
+
+export function usageVendors(availableChannels: readonly string[]) {
+  const available = new Set(availableChannels);
+  return USAGE_VENDORS.flatMap<{
+    id: string;
+    label: string;
+    channels: { id: string; label: string }[];
+  }>(({ id, label, channels }) => {
+    const present = channels.filter((channel) => available.delete(channel.id));
+    return present.length ? [{ id, label, channels: present }] : [];
+  }).concat([...available].map((id) => ({ id, label: id, channels: [{ id, label: id }] })));
 }
 
 export type UsagePrice = {
@@ -41,9 +65,9 @@ export interface UsageFilters {
   granularity?: UsageGranularity;
   since: number;
   until: number;
-  unit: UsageObservation["unit"];
   source?: UsageObservation["source"];
   channel?: string;
+  channels?: readonly string[];
   model?: string;
   workspace?: string;
   /** Exact panel session ID, independent of the workspace text filter. */
@@ -53,12 +77,6 @@ export interface UsageFilters {
 }
 
 type TokenCounts = Pick<UsageObservation, "input" | "cacheRead" | "cacheWrite" | "output">;
-export const usageUnits = ["inference", "turn", "session"] as const;
-
-interface UsageMetadata {
-  /** Units present in the ledger, independent of the selected window and filters. */
-  availableUnits: UsageObservation["unit"][];
-}
 
 interface UsageRankTotals {
   tokens: number;
@@ -67,13 +85,20 @@ interface UsageRankTotals {
   prompt: number;
 }
 
-export interface UsageOverview extends TokenCounts, UsageMetadata {
+export interface UsageSourceStatus {
+  since: number;
+  until: number;
+  incompleteSources: number;
+  sourcesPending: boolean;
+}
+
+export interface UsageOverview extends TokenCounts {
   count: number;
   promptBearing: number;
-  eligible: number;
-  at96: number;
   unpriced: number;
   costs: Record<Exclude<UsagePrice["kind"], "unpriced">, number | null>;
+  /** Distinct inference channels, including historical Codex CLI, independent of channel/window filters. */
+  availableChannels: string[];
   trend: ({
     day: string;
     prompt: number;
@@ -82,12 +107,12 @@ export interface UsageOverview extends TokenCounts, UsageMetadata {
   } & TokenCounts)[];
   ranking: (UsageRankTotals & { model: string | null })[];
   sessionRanking: (UsageRankTotals & { workspaceId: string; workspaceName?: string })[];
+  otherSessions: { count: number; tokens: number };
+  unattributed: {
+    tokens: number;
+    calls: number;
+    sources: Partial<Record<UsageObservation["source"], { calls: number; tokens: number }>>;
+  };
 }
 
-export interface UsageJourney extends UsageMetadata {
-  rows: ((UsageObservation | JourneyEvent) & { workspaceName?: string })[];
-  total: number;
-  page: number;
-  pageSize: number;
-  nextCursor: string | null;
-}
+export interface UsageOverviewResponse extends UsageOverview, UsageSourceStatus {}

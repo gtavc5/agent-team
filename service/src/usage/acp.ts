@@ -8,7 +8,12 @@ const MAX_METADATA_BYTES = 4 * 1024 * 1024;
 const MAX_PAGE_SIZE = 100;
 const MODEL_ID = /^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,127}$/;
 
-export type AcpUsageSource = Readonly<{ piSessionId: string; acpSessionId: string }>;
+export type AcpUsageSource = Readonly<{
+  piSessionId: string;
+  acpSessionId: string;
+  /** Copied parent inferences are not child observations, including during parser backfills. */
+  inheritedThrough?: number;
+}>;
 
 export type AcpUsageDiscovery =
   | { status: "ok"; sources: AcpUsageSource[] }
@@ -60,7 +65,12 @@ export function discoverAcpUsageSources(options: {
   for (const piSessionId of allowed) {
     const acpSessionId = registry.bindings.get(piSessionId);
     if (!acpSessionId) continue;
-    const source = Object.freeze({ piSessionId, acpSessionId });
+    const inheritedThrough = registry.inherited.get(acpSessionId);
+    const source = Object.freeze({
+      piSessionId,
+      acpSessionId,
+      ...(inheritedThrough !== undefined && { inheritedThrough }),
+    });
     sourcePaths.set(source, join(acpConversationsDir, `${acpSessionId}.db`));
     sources.push(source);
   }
@@ -158,6 +168,43 @@ function decodeTimestamp(field: Field | undefined): number | null {
   return stamp.has(1) && nanos < 1_000_000_000 && timestampMs <= 8.64e15 ? timestampMs : null;
 }
 
+/** CortexStepMetadata timestamp fields decoded from agy's embedded protobuf descriptor. */
+export interface AcpStepTiming {
+  /** field 1: created_at */
+  createdAt: number | null;
+  /** field 6: viewable_at (first visible token/thought on planner steps) */
+  viewableAt: number | null;
+  /** field 7: finished_generating_at (model generation end) */
+  finishedGeneratingAt: number | null;
+  /** field 8: completed_at (step execution end) */
+  completedAt: number | null;
+  /** field 32: started_at (tool execution start) */
+  startedAt: number | null;
+}
+
+export function decodeAcpStepTiming(metadata: Uint8Array): AcpStepTiming | null {
+  try {
+    const timing = fields(metadata, [1, 6, 7, 8, 32]);
+    const createdAt = decodeTimestamp(timing.get(1));
+    const viewableAt = decodeTimestamp(timing.get(6));
+    const finishedGeneratingAt = decodeTimestamp(timing.get(7));
+    const completedAt = decodeTimestamp(timing.get(8));
+    const startedAt = decodeTimestamp(timing.get(32));
+    if (
+      createdAt === null &&
+      viewableAt === null &&
+      finishedGeneratingAt === null &&
+      completedAt === null &&
+      startedAt === null
+    ) {
+      return null;
+    }
+    return { createdAt, viewableAt, finishedGeneratingAt, completedAt, startedAt };
+  } catch {
+    return null;
+  }
+}
+
 // Provenance: ws-1795577437371-4836k1 (#14555 embedded agy descriptor; #14561/#14772
 // storage and envelope paths). Neon gen_metadata samples 26e2c834:1 and be7d71fc:70
 // confirm the numeric projection. Usage fields 9/10 subdivide field 3, not extra tokens.
@@ -251,9 +298,9 @@ export function readAcpUsage(
     );
     const rows: AcpUsageRow[] = [];
     let skippedRows = 0;
-    let nextAfterIdx = afterIdx;
+    let nextAfterIdx = Math.max(afterIdx, source.inheritedThrough ?? -1);
     let hasMore = false;
-    for (const { idx, data } of query.iterate(MAX_METADATA_BYTES, afterIdx, limit + 1)) {
+    for (const { idx, data } of query.iterate(MAX_METADATA_BYTES, nextAfterIdx, limit + 1)) {
       if (rows.length + skippedRows === limit) {
         hasMore = true;
         break;
@@ -286,12 +333,14 @@ export function readAcpUsageRows(
     return { status: "invalid-query" };
   }
   return withAcpDatabase(source, (db, stepTimestamp) => {
-    const placeholders = unique.map(() => "?").join(",");
+    const owned = unique.filter((idx) => idx > (source.inheritedThrough ?? -1));
+    if (!owned.length) return { status: "ok", rows: [] };
+    const placeholders = owned.map(() => "?").join(",");
     const query = db.prepare(
       `SELECT idx, ${GEN_METADATA_DATA_SQL} FROM gen_metadata WHERE idx IN (${placeholders}) ORDER BY idx`,
     );
     const rows: AcpUsageRow[] = [];
-    for (const { idx, data } of query.iterate(MAX_METADATA_BYTES, ...unique)) {
+    for (const { idx, data } of query.iterate(MAX_METADATA_BYTES, ...owned)) {
       if (typeof idx !== "number" || !Number.isSafeInteger(idx)) return { status: "unavailable" };
       try {
         rows.push(
@@ -313,8 +362,8 @@ export function hasUnrecordedAcpMetadata(
 ): boolean {
   if (!Number.isSafeInteger(maxIdx) || maxIdx < 0) return true;
   const result = withAcpDatabase(source, (db) => {
-    const query = db.prepare("SELECT idx FROM gen_metadata WHERE idx <= ?");
-    for (const { idx } of query.iterate(maxIdx)) {
+    const query = db.prepare("SELECT idx FROM gen_metadata WHERE idx > ? AND idx <= ?");
+    for (const { idx } of query.iterate(source.inheritedThrough ?? -1, maxIdx)) {
       if (typeof idx !== "number" || !Number.isSafeInteger(idx) || !hasObservation(idx)) {
         return { status: "ok" as const, missing: true };
       }

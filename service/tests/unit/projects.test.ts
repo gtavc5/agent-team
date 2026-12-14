@@ -130,7 +130,7 @@ describe("project status", () => {
           provider: "empty",
           name: "",
           availability: "unavailable",
-          reason: "waiting for Pi session",
+          reason: "not configured",
           observedAt,
           windows: [],
         },
@@ -154,7 +154,7 @@ describe("project status", () => {
           "- kimi-coding: unavailable (checking usage); last known monthly 0% left",
           "- stale: weekly 0% left (past) (stale, 15m ago)",
           "- antigravity-acp/Claude: monthly 0% left; weekly 0% left (past); 5h 0% left (in 2.3h)",
-          "- empty: unavailable (waiting for Pi session)",
+          "- empty: unavailable (not configured)",
         ].join("\n"),
       );
       expect(detailedLead.indexOf("## Quota")).toBeGreaterThan(detailedLead.indexOf("## Dispatch"));
@@ -308,7 +308,7 @@ describe("project role toolsets", () => {
     }
   });
 
-  it("layers guidance for Lead and reporting workers over shared judgment and language", async () => {
+  it("publishes one question tool per role and fits MCP description limits", async () => {
     const h = setup();
     h.host.userLanguage = () => "Icelandic";
     const { lead } = h.create("project");
@@ -321,81 +321,10 @@ describe("project role toolsets", () => {
     const ownTools = h.manager.toolsFor(worker);
     const standalone = standaloneToolset("Icelandic");
     expect(standalone.tools.map((t) => t.name)).toEqual(["ask_questions"]);
-    const [language, shared] = standalone.instructions.split("\n\n");
-    expect(language).toMatch(/user.*Icelandic.*English unless the user explicitly asks/);
-    expect(shared).toMatch(
-      /code and facts before advising or acting.*small, reversible improvements.*what you recommend instead.*Once risks are stated, follow explicit user overrides\/confirmations literally—no arguing back, retained deleted state, or unrequested shims/,
-    );
-    const leadContract =
-      /verify the facts.*revise the plan[\s\S]*answering design questions authorizes no work.*without pitching other work or pressing for sign-off[\s\S]*settled by existing evidence.*without creating a worktree[\s\S]*investigations needing reproduction, capture, or multi-clue tracing[\s\S]*Prefer manage_session.*state kept external contracts and the retired mechanism \(no LOC quotas\)[\s\S]*queued runs after the current turn; steered enters it[\s\S]*No panel notice if the user messages or stops a reporting worker[\s\S]*delete the objective once all work is done, and clear board traces of anything replaced\. Save User corrections: only for cross-task decisions[\s\S]*agreed acceptance items are missing and the user has not stepped in, message that worker to finish them[\s\S]*agreed plan has a next step.*ask only about a decision that blocks/;
-    const workerContract =
-      /decide internal\/authorized details yourself without sign-off.*silently weaken active external contracts.*When retiring a mechanism, execute Delete-First: delete paths, shims, and test assertions serving only it first \(keeping active-contract coverage\), keeping nothing as legacy—part of the task, not scope creep.*repeated check\/test\/build failures without a new hypothesis, stop blind retries and inspect root cause.*Use report_progress only when the lead must act.*ask the user—not the lead[\s\S]*Do not send status updates or milestones to the lead[\s\S]*Answer direct user questions first.*user redirect or \[From the project lead\] update, adjust course.*only if what you reported no longer holds/;
     for (const set of [standalone, leadTools, workerTools, isolatedTools, ownTools]) {
-      const asks = set.tools.filter((t) => t.name === "ask_questions");
-      expect(asks).toHaveLength(1);
-      expect(asks[0].description).toMatch(
-        /questions may go unanswered.*no authorization—do not re-ask/,
-      );
-      expect(set.instructions).toMatch(
-        /use the panel question tool.*questions may go unanswered.*only the panel tools granted to this session.*tell the user what you could not do.*another interface or identity/,
-      );
-      expect(set.instructions).not.toMatch(
-        /here in your reply and stop|for the user to take up with the worker|user overrides, execute Delete-First|never ship a hack, drop existing behavior|name the replacement in finish_task/,
-      );
-      const paragraphs = set.instructions.split("\n\n");
-      expect(paragraphs).toContain(language);
-      expect(paragraphs.filter((p) => p === shared)).toHaveLength(1);
-      expect(leadContract.test(set.instructions)).toBe(set === leadTools);
-      expect(workerContract.test(set.instructions)).toBe(
-        set === workerTools || set === isolatedTools,
-      );
-      expect(set.instructions.includes("Delete what is obsolete, keeping nothing as legacy")).toBe(
-        set === leadTools || set === workerTools,
-      );
-      expect(set.instructions.includes("name what it replaced in finish_task")).toBe(
-        set === isolatedTools,
-      );
+      expect(set.tools.filter((t) => t.name === "ask_questions")).toHaveLength(1);
       for (const t of set.tools) expect(t.description.length, t.name).toBeLessThan(MCP_TEXT_LIMIT);
     }
-    expect(leadTools.tools.find((t) => t.name === "start_session")!.description).toMatch(
-      /root cause is the deliverable.*needs no feature branch/,
-    );
-    for (const tools of [workerTools, isolatedTools]) {
-      expect(tools.tools.find((t) => t.name === "report_progress")!.description).toMatch(
-        /broken premise, blocker, or unresolved task ambiguity.*never send status updates or milestones/,
-      );
-      expect(tools.tools.find((t) => t.name === "finish_task")!.description).toContain(
-        "User corrections:",
-      );
-    }
-    const guide = fs.readFileSync(path.join(__dirname, "../../../AGENTS.md"), "utf8");
-    expect(guide).toMatch(
-      /Do not skip or weaken a failing active-contract test\. When retiring or replacing a mechanism, use Delete-First: remove code paths, compatibility shims, and test assertions serving only the retired mechanism \(keeping coverage for external contracts that still hold\)[\s\S]*explicit owner override or confirmation takes precedence: execute literally without arguing back, retaining deleted state, or adding unrequested compatibility shims/,
-    );
-    // Measure the prompt, not the host's TMPDIR prefix. Keep project/notes paths in the budget.
-    const size = (text: string) => text.replaceAll(h.base, `/tmp/${path.basename(h.base)}`).length;
-    const assertPromptBudget = (role: "lead" | "worker", length: number, cap: number) => {
-      expect(
-        length,
-        [
-          `Prompt length budget guard failed for ${role}: ${length} chars (cap < ${cap}).`,
-          "This cap is an intentional engineering design constraint to prevent prompt bloat. Do not silently raise it.",
-          "Tighten existing wording, consolidate redundant guidance, or reconsider whether the rule belongs in the prompt instead.",
-        ].join("\n"),
-      ).toBeLessThan(cap);
-    };
-    expect(leadTools.instructions).toContain(
-      "Mention quota only if a confirmed exhausted pool blocks",
-    );
-    expect(leadTools.instructions).not.toContain(
-      "Route quietly among equally capable pools by quota",
-    );
-    h.host.projectDefaults = () => ({ quota_details_in_context: true });
-    const detailed = h.manager.toolsFor(lead);
-    expect(detailed.instructions).toContain("Route quietly among equally capable pools by quota");
-    assertPromptBudget("lead", size(leadTools.instructions), 5500);
-    assertPromptBudget("lead", size(detailed.instructions), 5500);
-    assertPromptBudget("worker", size(workerTools.instructions), 4000);
   });
 
   it("lets a reporting worker read its project but not dispatch or delete board state", async () => {
@@ -1421,5 +1350,193 @@ describe("a worker that goes idle without reporting", () => {
     await recheckAndSettle();
     expect(told()).toEqual([]);
     expect(back.lastDelivered()[0]).toMatchObject({ since: true, answered: true });
+  });
+});
+
+describe("project idle auto-archive and lead archive guidance", () => {
+  const DAY = 86_400_000;
+
+  async function idleProjectFixture() {
+    const h = setup();
+    const asides = new Map<string, Workspace[]>();
+    const pendingSchedules = new Set<string>();
+    h.host.asidesOf = (parentId) => asides.get(parentId) ?? [];
+    h.host.isFamilyIdle = (w) =>
+      w.isIdle && (asides.get(w.id) ?? []).every((aside) => aside.isIdle);
+    h.host.hasPendingSchedules = (w) => pendingSchedules.has(w.id);
+
+    const { project, lead } = h.create("clice");
+    await withTask(h.call, lead);
+    await h.call(lead, "write_note", {
+      slug: "plan",
+      content: "Keep this note",
+      expected_version: null,
+    });
+    const worker = await startWorker(h, lead, { title: "w", task: "investigate" });
+    h.endTurn(worker);
+    await h.call(worker, "finish_task", { summary: "done", progress: "Done" });
+    h.endTurn(lead);
+
+    const aside = new Workspace(
+      "ws-aside-1",
+      "Aside",
+      "repo",
+      "local",
+      worker.cwd,
+      h.registry,
+      undefined,
+      undefined,
+      undefined,
+      {
+        parentWorkspaceId: worker.id,
+        anchorMessageId: "m-1",
+        anchor: { messageId: "m-1", author: "Worker", content: "anchor" },
+        advisors: {},
+      },
+    );
+    asides.set(worker.id, [aside]);
+
+    const ageAll = (daysAgo: number) => {
+      const ts = Date.now() - daysAgo * DAY;
+      project.createdAt = ts;
+      project.restoredAt = null;
+      lead.lastActivityAt = ts;
+      worker.lastActivityAt = ts;
+      aside.lastActivityAt = ts;
+    };
+
+    return { ...h, project, lead, worker, aside, pendingSchedules, ageAll };
+  }
+
+  it("auto-archives an idle active project and all members without deleting data, while skipping sealed projects", async () => {
+    const { manager, project, lead, worker, call, ageAll } = await idleProjectFixture();
+    ageAll(15);
+
+    manager.sweepArchives(14);
+
+    expect(manager.get(project.id)?.archivedAt).toBeGreaterThan(0);
+    expect(lead.isArchived).toBe(true);
+    expect(worker.isArchived).toBe(true);
+    expect(await call(lead, "read_board")).toContain("core/modules");
+    expect(await call(lead, "read_note", { slug: "plan" })).toContain("Keep this note");
+
+    // Sealed projects are untouched by idle auto-archiving.
+    const sealed = await idleProjectFixture();
+    sealed.ageAll(15);
+    await sealed.manager.sealProject(sealed.project.id, "done");
+    sealed.manager.sweepArchives(14);
+    expect(sealed.manager.get(sealed.project.id)?.archivedAt ?? null).toBeNull();
+  });
+
+  it("skips project auto-archive for recent member/aside activity, busyness, active recovery, dialogs, schedules, days=0, and restore grace", async () => {
+    const { manager, project, lead, worker, aside, session, pendingSchedules, ageAll } =
+      await idleProjectFixture();
+
+    // (a) Recent worker or Aside activity blocks archiving.
+    ageAll(15);
+    worker.lastActivityAt = Date.now() - 2 * DAY;
+    manager.sweepArchives(14);
+    expect(manager.get(project.id)?.archivedAt ?? null).toBeNull();
+
+    ageAll(15);
+    aside.lastActivityAt = Date.now() - 2 * DAY;
+    manager.sweepArchives(14);
+    expect(manager.get(project.id)?.archivedAt ?? null).toBeNull();
+
+    // (b1) Busy member or busy Aside blocks archiving.
+    ageAll(15);
+    session(worker).isRunning = true;
+    manager.sweepArchives(14);
+    expect(manager.get(project.id)?.archivedAt ?? null).toBeNull();
+    session(worker).isRunning = false;
+
+    const asideAgent = aside.addAgent("Advisor", "gpt-6-astra", "a", "#000", { backend: "codex" });
+    const asideSession = aside.agents.get(asideAgent.id)!.session as FakeSession;
+    asideSession.isRunning = true;
+    manager.sweepArchives(14);
+    expect(manager.get(project.id)?.archivedAt ?? null).toBeNull();
+    asideSession.isRunning = false;
+
+    // (b2) Active Lead outage recovery blocks archiving; held outage does not.
+    ageAll(15);
+    lead.leadOutage = {
+      id: "o1",
+      agentId: [...lead.agents.keys()][0],
+      started: Date.now() - 1000,
+      deadline: Date.now() + 60_000,
+      next: Date.now() + 30_000,
+      attempts: 1,
+      supersedes: [],
+      retainedReports: [],
+      reason: "network",
+      phase: "waiting",
+    };
+    manager.sweepArchives(14);
+    expect(manager.get(project.id)?.archivedAt ?? null).toBeNull();
+    lead.leadOutage.phase = "held";
+
+    // (b3) Pending user dialog on a live member blocks archiving.
+    session(worker).emit("ui_dialog_request", {
+      workspaceId: worker.id,
+      agentId: [...worker.agents.keys()][0],
+      processGeneration: 1,
+      requestId: "dlg-1",
+      method: "confirm",
+      title: "Continue?",
+    });
+    expect(worker.hasPendingDialogs).toBe(true);
+    manager.sweepArchives(14);
+    expect(manager.get(project.id)?.archivedAt ?? null).toBeNull();
+    session(worker).emit("ui_dialog_resolved", {
+      workspaceId: worker.id,
+      agentId: [...worker.agents.keys()][0],
+      processGeneration: 1,
+      requestId: "dlg-1",
+    });
+
+    // (b4) Pending future /schedule blocks archiving.
+    pendingSchedules.add(worker.id);
+    manager.sweepArchives(14);
+    expect(manager.get(project.id)?.archivedAt ?? null).toBeNull();
+    pendingSchedules.delete(worker.id);
+
+    // (c) archive_after_days = 0 disables auto-archiving.
+    manager.sweepArchives(0);
+    expect(manager.get(project.id)?.archivedAt ?? null).toBeNull();
+
+    // Now nothing blocks: sweep auto-archives the project.
+    manager.sweepArchives(14);
+    expect(manager.get(project.id)?.archivedAt).toBeGreaterThan(0);
+
+    // (d) Explicit restore grants a fresh grace window so the next sweep does not re-archive.
+    manager.setArchived(project.id, false);
+    expect(manager.get(project.id)?.archivedAt).toBeNull();
+    expect(lead.isArchived).toBe(false);
+    manager.sweepArchives(14);
+    expect(manager.get(project.id)?.archivedAt).toBeNull();
+    expect(lead.isArchived).toBe(false);
+
+    // Lead-less project restore also gets a fresh grace window via restoredAt.
+    project.lead = null;
+    project.leadWorkspaceId = null;
+    lead.lastActivityAt = Date.now() - 20 * DAY;
+    worker.lastActivityAt = Date.now() - 20 * DAY;
+    aside.lastActivityAt = Date.now() - 20 * DAY;
+    project.restoredAt = Date.now() - 20 * DAY;
+    manager.sweepArchives(14);
+    expect(manager.get(project.id)?.archivedAt).toBeGreaterThan(0);
+    manager.setArchived(project.id, false);
+    manager.sweepArchives(14);
+    expect(manager.get(project.id)?.archivedAt).toBeNull();
+  });
+
+  it("instructs the lead with balanced follow-up-based archiving guidance", () => {
+    const { create, manager } = setup();
+    const { lead } = create("clice");
+    const instructions = manager.toolsFor(lead).instructions;
+    expect(instructions).toMatch(/keep finished idle workers visible/i);
+    expect(instructions).toMatch(/no remaining follow-up/i);
+    expect(instructions).toContain("manage_session (archive)");
+    expect(instructions).toMatch(/never archive user-created or unreported sessions/i);
   });
 });

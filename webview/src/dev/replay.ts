@@ -2,10 +2,9 @@
 // visually verifying rendering against recorded agent runs.
 //
 // Usage:
-//   1. Pick a run: server logs live in <yaat-dir>/logs/workspaces/<workspace-id>/stream.jsonl
-//      (every stream event is appended there automatically).
-//   2. Copy it to webview/public/replay.jsonl
-//   3. `npm run dev` in webview, open http://localhost:5173/?replay
+//   1. Place a `{ timestamp, messageId, event }` JSONL capture at
+//      webview/public/replay.jsonl
+//   2. `npm run dev` in webview, open http://localhost:5173/?replay
 //      and select the "Replay" workspace.
 //
 // Query params:
@@ -13,12 +12,14 @@
 //   speed=<n>      time compression factor (default 20x)
 //   maxdelay=<ms>  cap between consecutive events (default 400ms)
 
-// Logs also carry `{ timestamp, agentId, unhandled }` lines for SDK frames
-// the session could not map; those have no message to replay into.
+import type { StreamEvent } from "../../../shared/stream-events";
+import type { ServerWsMessage } from "../../../shared/ws-protocol";
+
+// Lines lacking both `messageId` and `event` have no message to replay into and are skipped.
 interface LogEntry {
   timestamp: number;
   messageId?: string;
-  event?: Record<string, unknown>;
+  event?: StreamEvent;
 }
 
 const WS_ID = "replay";
@@ -31,7 +32,7 @@ const AGENT = {
   isDefault: true,
 };
 
-export async function startReplay(dispatch: (msg: Record<string, unknown>) => void): Promise<void> {
+export async function startReplay(dispatch: (msg: ServerWsMessage) => void): Promise<void> {
   const params = new URLSearchParams(window.location.search);
   const url = params.get("replay") || "/replay.jsonl";
   const speed = Number(params.get("speed")) || 20;
@@ -40,7 +41,7 @@ export async function startReplay(dispatch: (msg: Record<string, unknown>) => vo
   const res = await fetch(url);
   if (!res.ok) {
     throw new Error(
-      `Failed to fetch ${url} (${res.status}). Copy <yaat-dir>/logs/workspaces/<ws>/stream.jsonl to webview/public/replay.jsonl`,
+      `Failed to fetch ${url} (${res.status}). Place a { timestamp, messageId, event } JSONL capture at webview/public/replay.jsonl`,
     );
   }
   const entries: Array<Required<LogEntry>> = [];
@@ -72,9 +73,8 @@ export async function startReplay(dispatch: (msg: Record<string, unknown>) => vo
         messagesLoaded: true,
       },
     ],
-    config: { projects: {}, presets: [], models: [], commands: [], hosts: {} },
+    config: { presets: [], models: [], commands: [], hosts: {} },
     hosts: [],
-    hostAvailable: false,
   });
 
   const seenMsgs = new Set<string>();
@@ -117,7 +117,7 @@ export async function startReplay(dispatch: (msg: Record<string, unknown>) => vo
       latest = entry.messageId;
     }
     if (entry.event.kind === "text_delta") {
-      const text = (entry.event.content as string | undefined) ?? "";
+      const text = entry.event.content ?? "";
       content.set(entry.messageId, (content.get(entry.messageId) ?? "") + text);
     }
     dispatch({

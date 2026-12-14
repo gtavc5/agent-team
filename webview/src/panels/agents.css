@@ -12,7 +12,7 @@
   background: var(--bg-primary);
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  transition: border-color var(--motion-quick) var(--ease-out);
+  transition: border-color var(--motion-fast) var(--ease-out);
   &.active {
     border-color: var(--accent-soft);
     box-shadow: inset 2px 0 0 var(--accent);
@@ -73,10 +73,8 @@
     animation: var(--motion-animation, pulse) 1.5s infinite;
   }
   &.ss-waiting {
-    animation: var(--motion-animation, pulse) 1.5s infinite;
-  }
-  &:is(.ss-waiting, .ss-sleeping) {
     background: var(--purple);
+    animation: var(--motion-animation, pulse) 1.5s infinite;
   }
 }
 .ap-session-name {
@@ -97,7 +95,7 @@
 }
 .ap-info,
 .ap-agents {
-  transition: opacity var(--motion-quick) var(--ease-out);
+  transition: opacity var(--motion-fast) var(--ease-out);
   @starting-style {
     opacity: 0;
   }
@@ -211,8 +209,8 @@
 .ap-agent.as-working .ap-agent-state {
   color: var(--accent-text);
 }
-.ap-brief-meta:is(.as-waiting, .as-sleeping),
-.ap-agent:is(.as-waiting, .as-sleeping) .ap-agent-state {
+.ap-brief-meta.as-waiting,
+.ap-agent.as-waiting .ap-agent-state {
   color: var(--purple);
 }
 .ap-brief-tasks {
@@ -292,7 +290,8 @@
   }
 }
 .ap-meta,
-.ap-agent-state {
+.ap-agent-state,
+.ap-goal {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -365,7 +364,7 @@
   gap: 2px;
   margin: -2px calc(-1 * min(5px, var(--ap-pad))) -2px auto;
   opacity: 0;
-  transition: opacity var(--motion-quick) var(--ease-out);
+  transition: opacity var(--motion-fast) var(--ease-out);
   & button {
     display: inline-flex;
     align-items: center;
@@ -432,10 +431,6 @@
     color: var(--success);
     background: var(--success-soft);
   }
-  &.t-wake {
-    color: var(--purple);
-    background: var(--purple-soft);
-  }
 }
 .tp-desc {
   grid-area: desc;
@@ -455,66 +450,6 @@
   flex-shrink: 0;
   font-size: var(--fs-meta);
   color: var(--text-muted);
-}
-
-/* Session stats inspector */
-.session-stats {
-  display: grid;
-  gap: 8px;
-  font-size: var(--fs-meta);
-  overflow-wrap: anywhere;
-  & p {
-    color: var(--text-muted);
-    &[role="alert"] {
-      color: var(--error);
-    }
-  }
-  & .panel-btn {
-    justify-self: start;
-  }
-}
-.session-stats-turn {
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  & > summary {
-    padding: 10px;
-    cursor: pointer;
-    font-size: var(--fs-name);
-  }
-  & > p {
-    padding: 0 10px 10px;
-  }
-}
-.session-stats-turn-id {
-  margin: 0 10px 8px;
-}
-.session-stats-steps {
-  list-style: none;
-  & > li {
-    border-top: 1px solid var(--border);
-    padding: 8px 10px;
-  }
-}
-.session-stats-step > summary {
-  padding-block: 4px;
-  cursor: pointer;
-  font-weight: 600;
-}
-.session-stats-fields {
-  display: grid;
-  gap: 4px;
-  margin-top: 4px;
-  & > div {
-    display: grid;
-    grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
-    gap: 8px;
-  }
-  & dt {
-    color: var(--text-muted);
-  }
-  & dd {
-    font-variant-numeric: tabular-nums;
-  }
 }
 
 @media (max-width: 768px), (max-height: 500px) {
@@ -592,17 +527,6 @@
   }
   .tp-stop {
     align-self: center;
-  }
-  .session-stats-steps > li {
-    padding-block: 0;
-  }
-  .session-stats-step > summary {
-    padding-block: 12px;
-    min-height: 44px;
-    align-content: center;
-  }
-  .session-stats-step[open] > dl {
-    margin-bottom: 8px;
   }
 }
 

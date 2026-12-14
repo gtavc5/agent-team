@@ -7,8 +7,6 @@ export interface RailItem {
   label: string;
   icon: IconName;
   active: boolean;
-  // A count worth noticing (sessions working, tasks running).
-  badge?: number;
   // Opens a page over everything rather than a panel beside the chat.
   page?: boolean;
   quiet?: boolean;
@@ -33,7 +31,6 @@ export function Rail({ items, className }: { items: RailItem[]; className: strin
           onClick={i.onClick}
         >
           <Icon name={i.icon} />
-          {!!i.badge && <span className="rail-badge">{i.badge}</span>}
         </button>
       ))}
     </nav>

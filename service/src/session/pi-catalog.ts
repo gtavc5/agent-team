@@ -1,4 +1,5 @@
-import { ACP } from "./acp/auth";
+import { statelessPiReplay } from "./pi-token-estimate";
+import { ACP } from "../acp-provider/constants";
 import * as path from "node:path";
 import { readJson } from "../storage/atomic-write";
 import type { PiRpcClient, Payload } from "./pi-rpc";
@@ -47,7 +48,10 @@ function metadata(model: Model): PiAvailableModel {
 }
 
 export class PiCatalog {
-  models: PiAvailableModel[] = [];
+  private agentDir?: string;
+  private available: PiAvailableModel[] = [];
+  private filtered?: PiAvailableModel[];
+  private replayModels = new Set<string>();
   applied?: string;
   effort?: string;
   levels?: string[];
@@ -60,19 +64,41 @@ export class PiCatalog {
     });
     this.commands = [compact, ...native];
 
+    this.agentDir = agentDir;
+    this.available = models.map(metadata);
+    this.replayModels = new Set(
+      models
+        .filter(({ provider, api }) => statelessPiReplay(provider, api))
+        .map(({ provider, id }) => `${provider}/${id}`),
+    );
+    this.invalidateFilter();
+    if (catalogOnly && models.length && !this.models.length)
+      throw new PiModelsFilteredError("No Pi models matched enabledModels");
+  }
+
+  // A config reload changes the allowlist without restarting the live Pi process.
+  invalidateFilter() {
+    this.filtered = undefined;
+  }
+
+  get models() {
+    if (this.filtered) return this.filtered;
+    if (!this.agentDir) return this.available;
     const { enabledModels: filters } =
-      readJson<{ enabledModels?: unknown }>(agentDir, "settings.json") ?? {};
-    this.models = models.map(metadata);
+      readJson<{ enabledModels?: unknown }>(this.agentDir, "settings.json") ?? {};
     if (Array.isArray(filters) && filters.length) {
       // path.matchesGlob treats '/' as a directory separator, so flatten provider/model
       // separators first so a single '*' wildcard can span across 'provider/model'.
       const flat = (id: string) => id.replaceAll("/", ":");
       const match = (id: string) =>
         filters.some((p) => typeof p === "string" && path.matchesGlob(flat(id), flat(p)));
-      this.models = this.models.filter((m) => match(m.id) || match(m.modelId));
-    }
-    if (catalogOnly && models.length && !this.models.length)
-      throw new PiModelsFilteredError("No Pi models matched enabledModels");
+      this.filtered = this.available.filter((m) => match(m.id) || match(m.modelId));
+    } else this.filtered = this.available;
+    return this.filtered;
+  }
+
+  replaysContext(id: string) {
+    return this.replayModels.has(id);
   }
 
   find(id = this.applied) {
@@ -93,19 +119,51 @@ export class PiCatalog {
     }
   }
 
-  async apply(rpc: PiRpcClient) {
-    const config = this.config;
-    if (config.model && config.model !== this.applied) {
-      const m = this.find(config.model);
-      if (!m) throw Error(`Pi model not available: ${config.model}`);
-      await rpc.call("set_model", { provider: m.provider, modelId: m.modelId });
-      this.applied = m.id;
+  async apply(
+    rpc: PiRpcClient,
+    route?: { model: string; effort?: string },
+    isCurrent?: () => boolean,
+  ) {
+    const guard = () => {
+      if (isCurrent && !isCurrent()) throw new Error("Pi startup identity mismatch");
+    };
+    const config = route ?? this.config;
+    const m = this.find(config.model);
+    if (config.model && !m && (route || config.model !== this.applied))
+      throw Error(`Pi model not available: ${config.model}`);
+    const changingModel = m && config.model && m.id !== this.applied;
+    if (changingModel) {
+      const selected = await rpc.call("set_model", { provider: m.provider, modelId: m.modelId });
+      guard();
+      // A native model change selects its own effective thinking level.
+      this.effort = this.levels = undefined;
+      this.applied = route ? selected && `${selected.provider}/${selected.id}` : m.id;
+      if (this.applied !== m.id) throw Error(`Pi did not select model ${m.id}`);
+    }
+    if (!this.levels && (route || changingModel)) {
       this.levels = (await rpc.call("get_available_thinking_levels"))?.levels;
+      guard();
     }
-    this.validate();
+    if (route?.effort && !this.levels?.includes(route.effort))
+      throw Error(`Pi model ${this.applied} has no effort ${route.effort}`);
+    if (!route) {
+      if (this.effort === undefined && config.effort && !this.levels?.includes(config.effort)) {
+        this.effort = (await rpc.call("get_state")).thinkingLevel;
+        guard();
+      }
+      this.validate();
+    }
     if (config.effort && config.effort !== this.effort) {
-      await rpc.call("set_thinking_level", { level: config.effort });
-      this.effort = config.effort;
+      const requested = config.effort;
+      await rpc.call("set_thinking_level", { level: requested });
+      guard();
+      this.effort = route ? undefined : requested;
     }
+    if (this.effort === undefined) {
+      this.effort = (await rpc.call("get_state")).thinkingLevel;
+      guard();
+    }
+    if (route?.effort && this.effort !== route.effort)
+      throw Error(`Pi did not select effort ${route.effort} for ${this.applied}`);
   }
 }

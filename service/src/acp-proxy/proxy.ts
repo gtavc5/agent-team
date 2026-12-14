@@ -49,6 +49,7 @@ type BudgetEntry = {
   attempts: number;
   wait: number;
   until: number;
+  generation: boolean;
   // Only generation requests retain an open breaker after the deadline.
   cooldown?: number;
   probing?: boolean;
@@ -98,7 +99,8 @@ class FailureBudget {
       return Math.max(0, Math.ceil(prior.until - performance.now()));
     // An attempt admitted inside the TTL can itself take longer than the TTL.
     const item: BudgetEntry =
-      probe ?? (prior && prior.until > started ? prior : { attempts: 0, wait: 0, until: 0 });
+      probe ??
+      (prior && prior.until > started ? prior : { attempts: 0, wait: 0, until: 0, generation });
     item.attempts++;
     item.wait += elapsed;
     const tripped = this.tripped(item);
@@ -123,9 +125,16 @@ class FailureBudget {
     return true;
   }
 
-  connected(key: string, probe?: BudgetEntry) {
+  connected(key: string | undefined, probe?: BudgetEntry, successful = false) {
     // A normal dial from before the outage cannot release someone else's lease.
-    if (probe || !this.entries.get(key)?.probing) this.entries.delete(key);
+    if (key && (probe || !this.entries.get(key)?.probing)) this.entries.delete(key);
+    if (successful) {
+      // Genuine upstream recovery clears pending/open non-generation bootstrap breakers.
+      for (const [entryKey, entry] of this.entries) {
+        if (!entry.generation && entry.cooldown === undefined && !entry.probing)
+          this.entries.delete(entryKey);
+      }
+    }
   }
 }
 
@@ -204,19 +213,19 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
     const observe =
       session &&
       method === "POST" &&
-      ["streamGenerateContent", "fetchAvailableModels", "retrieveUserQuotaSummary"].includes(
-        operation,
-      )
+      [
+        "streamGenerateContent",
+        "fetchAvailableModels",
+        "retrieveUserQuotaSummary",
+        "loadCodeAssist",
+      ].includes(operation)
         ? session.observe(operation)
         : undefined;
     const generation =
       method === "POST" &&
       (route === "/v1internal:streamGenerateContent" || route === "/v1internal:generateContent");
     const monitor = generation ? session?.monitor : undefined;
-    const ttl =
-      operation === "fetchAvailableModels" || operation === "retrieveUserQuotaSummary"
-        ? initialCooldown
-        : maxCooldown;
+    const ttl = generation ? maxCooldown : initialCooldown;
     const activeModel = monitor?.activeModel();
 
     const row: MetricRow = {
@@ -430,13 +439,16 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
         row.connReused = reply.connReused;
         row.tlsHandshakeMs = reply.tlsHandshakeMs;
         const successful = reply.status >= 200 && reply.status < 300;
-        if ((probe || successful) && key) budget.connected(key, probe);
+        if (probe || successful) budget.connected(key, probe, successful);
         if (probe) row.breaker = "probe_recovered";
         row.errorClass = null;
 
         // agy can act on an HTTP rejection before it consumes the body. Publish
         // status-only evidence before forwarding headers; never sample its text.
-        const observeBody = row.isStream ? reply.status === 429 : reply.status === 200;
+        const observeBody = row.isStream
+          ? reply.status === 429
+          : reply.status === 200 &&
+            (operation === "fetchAvailableModels" || operation === "retrieveUserQuotaSummary");
         const publish = (bytes?: Buffer) =>
           observe?.(ccpaObservation(operation, row.model, reply.status, reply.headers, bytes));
         const successStream = row.isStream && reply.status === 200;

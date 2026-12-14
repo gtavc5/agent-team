@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { expandHome, hostPaths } from "../storage/host-paths";
 import * as storage from "../storage/layout";
 import { readJson, writeAtomicJson, writeAtomicText } from "../storage/atomic-write";
-import { providerProfile } from "./acp/auth";
+import { PI_ACP_PACKAGE } from "../acp-provider/constants";
 import { packageEntry, manifest } from "./pi-package-entry";
 import type { SessionConfig } from "./types";
 import { optional } from "./pi-values";
@@ -12,7 +13,7 @@ import { optional } from "./pi-values";
 export type PiPackageEntry =
   string | ({ source: string; extensions?: unknown; autoload?: unknown } & Record<string, unknown>);
 
-export type HomeConfig = Pick<SessionConfig, "piExcludePackages" | "piOffline" | "piAcp"> & {
+export type HomeConfig = Pick<SessionConfig, "piExcludePackages" | "piOffline"> & {
   piPackages?: readonly PiPackageEntry[];
 };
 export const modelSettings = ["enabledModels", "defaultProvider", "defaultModel"];
@@ -28,6 +29,47 @@ const managedSettings = new Set([
   "websocketConnectTimeoutMs",
 ]);
 
+export const DEFAULT_PI_SUBAGENTS_CONFIG: Readonly<Record<string, unknown>> = {
+  toolActivation: "eager",
+  toolDescriptionMode: "custom",
+  pinToolDeclarations: false,
+  waitTool: false,
+  scheduledRuns: {
+    enabled: false,
+  },
+  disabledFeatures: [
+    "agent-management",
+    "watchdog",
+    "panes",
+    "missions",
+    "spawn-budget-grants",
+    "preflight",
+    "lane-metadata",
+    "extension-bindings",
+    "external-machines",
+    "session-sharing",
+    "control-overrides",
+  ],
+};
+
+export const DEFAULT_SUBAGENT_TOOL_DESCRIPTION = [
+  "{{compactDescription}}",
+  "",
+  "STANDING DELEGATION POLICY (user instructions):",
+  "- You are pre-authorized to invoke `subagent` (`scout`, `worker`, `reviewer`, `oracle`) without waiting for a per-turn delegation request.",
+  "- Keep tightly coupled edits with shared internal invariants direct in the current session.",
+  "- Delegate by default for: (1) wide read-only exploration or log and codebase audits (`scout`), (2) cleanly separable multi-module or frontend/backend slices (parallel `worker` with disjoint file ownership or `worktree: true`), and (3) independent post-edit review (`reviewer`) or non-blocking verification and benchmarks.",
+  '- Named workflow `args` (including `workflow: "parallel"`) are capped at 16 KiB. Do not place large specs in `args`. For multi-step pipelines (`scout` -> `worker` -> `reviewer`) or large parallel briefs, write one ` ```js workflow ` block in your reply and call `subagent({ workflow: true, async: true })`, or write long briefs to temporary files and pass only their paths:',
+  "  ```js workflow",
+  "  const [a, b] = await runs.all([",
+  '    { key: "slice-a", agent: "worker", task: "...", cwd },',
+  '    { key: "slice-b", agent: "worker", task: "...", cwd, worktree: true },',
+  "  ]);",
+  "  ```",
+  "- Pick fitting models and effort levels. Use `options.gate` when a deterministic post-edit check should guard a writer child.",
+  "",
+].join("\n");
+
 export const packageSource = (entry: PiPackageEntry) =>
   typeof entry === "string" ? entry : entry.source;
 
@@ -35,6 +77,15 @@ export function packageName(entry: PiPackageEntry): string {
   const source = packageSource(entry).replace(/^npm:|[\\/]$/g, "");
   const name = path.isAbsolute(source) && optional(() => manifest(source).name);
   return typeof name === "string" ? name : path.basename(source);
+}
+
+export function resolveBundledAcpEntry(): string | undefined {
+  const file = [
+    path.join(__dirname, "pi-antigravity-acp.mjs"),
+    path.resolve(__dirname, "../../../dist/pi-antigravity-acp.mjs"),
+    path.resolve(__dirname, "../acp-provider/extension.ts"),
+  ].find(fs.existsSync);
+  return file ? fs.realpathSync.native(file) : undefined;
 }
 
 // Only identify a concrete bootstrap. Pi itself loads the preserved settings.
@@ -54,7 +105,9 @@ export function discoverLocalPiPackages(
     if (typeof raw !== "string" && typeof (raw as { source?: unknown } | null)?.source !== "string")
       continue;
     const entry = raw as PiPackageEntry;
-    if (excluded.has(packageName(entry))) continue;
+    // Strip any ambient or configured host pi-antigravity-acp-provider package so YAAT loads only
+    // its bundled dist/pi-antigravity-acp.mjs without mutating the standalone host Pi home.
+    if (packageName(entry) === PI_ACP_PACKAGE || excluded.has(packageName(entry))) continue;
     const packagePath = expandHome(packageSource(entry));
     const file = packagePath.startsWith("npm:")
       ? path.join(dir, "npm", "node_modules", packagePath.slice(4))
@@ -62,45 +115,35 @@ export function discoverLocalPiPackages(
     if (!configured?.length && !fs.existsSync(file)) continue;
     const source = fs.realpathSync.native(file);
     const resolved = typeof entry === "string" ? source : { ...entry, source };
-    if (excluded.has(packageName(resolved))) continue;
+    if (packageName(resolved) === PI_ACP_PACKAGE || excluded.has(packageName(resolved))) continue;
     // Prefer an object entry with extension filters over a bare path string for the same package.
     if (unique.has(source) && typeof unique.get(source) !== "string") continue;
     unique.set(source, resolved);
   }
 
-  // Keep pi-subagents and the ACP provider last in a deterministic order so YAAT's host
-  // extension can coordinate child-extension registration with them.
-  const packages: PiPackageEntry[] = [],
-    bootstrap = new Map<string, PiPackageEntry>();
+  // Keep pi-subagents last in a deterministic order so YAAT's host extension can coordinate
+  // child-extension registration with it.
+  const packages: PiPackageEntry[] = [];
+  let subagents: PiPackageEntry | undefined;
   for (const entry of unique.values()) {
-    const name = packageName(entry);
-    if (name !== "pi-subagents" && name !== providerProfile.name) packages.push(entry);
-    else if (!bootstrap.has(name)) bootstrap.set(name, entry);
+    if (packageName(entry) !== "pi-subagents") packages.push(entry);
+    else subagents ??= entry;
   }
-  const subagents = bootstrap.get("pi-subagents"),
-    provider = bootstrap.get(providerProfile.name);
+  const acpExcluded = excluded.has(PI_ACP_PACKAGE);
   return {
-    packages: packages.concat(subagents ?? [], provider ?? []),
-    acpProfile: provider
-      ? {
-          entry: provider,
-          supportsPiToolBoundaries: providerProfile.supportsPiToolBoundaries(
-            optional(() => manifest(packageSource(provider)).version),
-          ),
-        }
-      : undefined,
+    packages: packages.concat(subagents ?? []),
     piSubagentsRoot: subagents && bootstrapEntry(subagents) ? packageSource(subagents) : undefined,
-    piAntigravityEntryPath: provider && bootstrapEntry(provider),
+    piAntigravityEntryPath: acpExcluded ? undefined : resolveBundledAcpEntry(),
   };
 }
 
-function syncLink(src: string, dir: string, name: string) {
+function syncLink(src: string, dir: string, name: string, root: string) {
   if (
     process.platform !== "win32" ||
     name !== "auth.json" ||
     !fs.lstatSync(path.join(dir, name), { throwIfNoEntry: false })?.isFile()
   )
-    return syncResource(src, dir, name);
+    return syncResource(src, dir, name, root);
   // Pi takes proper-lockfile's <auth.json>.lock directory while refreshing a regular
   // credential file. Never compare or replace a seed across a concurrent Pi refresh.
   const lock = path.join(dir, "auth.json.lock");
@@ -112,13 +155,13 @@ function syncLink(src: string, dir: string, name: string) {
     throw error;
   }
   try {
-    syncResource(src, dir, name);
+    syncResource(src, dir, name, root);
   } finally {
     fs.rmdirSync(lock);
   }
 }
 
-function syncResource(src: string, dir: string, name: string) {
+function syncResource(src: string, dir: string, name: string, root: string) {
   const source = path.resolve(src, name),
     destination = path.join(dir, name);
   const stat = fs.lstatSync(destination, { throwIfNoEntry: false });
@@ -174,7 +217,8 @@ function syncResource(src: string, dir: string, name: string) {
   if (stat && !stat.isSymbolicLink() && directory) {
     const backup = fs.mkdtempSync(path.join(dir, `${name}-backup-`));
     fs.renameSync(destination, path.join(backup, name));
-  } else if (stat) fs.rmSync(destination);
+  } else if (stat) fs.rmSync(destination, { force: true });
+  storage.ensurePrivateDir(path.dirname(destination), root);
   try {
     fs.symlinkSync(source, destination, directory ? "junction" : "file");
   } catch (error) {
@@ -188,49 +232,89 @@ function syncResource(src: string, dir: string, name: string) {
   }
 }
 
-// Both runtime and isolated fixtures write the same package selections and provider policy.
+function syncManagedSubagentConfig(source: string, dir: string, root: string) {
+  const destination = path.join(dir, "extensions", "subagent", "config.json");
+  storage.ensurePrivateDir(path.dirname(destination), root);
+  const hostRaw = optional(() =>
+    readJson<unknown>(path.join(source, "extensions", "subagent", "config.json")),
+  );
+  const hostOverrides =
+    hostRaw && typeof hostRaw === "object" && !Array.isArray(hostRaw)
+      ? (hostRaw as Record<string, unknown>)
+      : {};
+  const merged: Record<string, unknown> = {
+    ...DEFAULT_PI_SUBAGENTS_CONFIG,
+    ...hostOverrides,
+  };
+  const stat = fs.lstatSync(destination, { throwIfNoEntry: false });
+  if (stat && !stat.isFile()) {
+    fs.rmSync(destination, { recursive: true, force: true });
+  }
+  const current = stat?.isFile() ? optional(() => readJson<unknown>(destination)) : undefined;
+  if (!isDeepStrictEqual(current, merged)) {
+    writeAtomicJson(destination, merged);
+  }
+}
+
+function syncSubagentToolDescription(source: string, dir: string, root: string) {
+  const name = "subagent-tool-description.md";
+  const hostFile = path.resolve(source, name);
+  if (fs.statSync(hostFile, { throwIfNoEntry: false })?.isFile()) {
+    syncLink(source, dir, name, root);
+    return;
+  }
+  const destination = path.join(dir, name);
+  storage.ensurePrivateDir(path.dirname(destination), root);
+  const stat = fs.lstatSync(destination, { throwIfNoEntry: false });
+  if (stat && !stat.isFile()) {
+    fs.rmSync(destination, { recursive: true, force: true });
+  }
+  const current = stat?.isFile() ? optional(() => fs.readFileSync(destination, "utf8")) : undefined;
+  if (current !== DEFAULT_SUBAGENT_TOOL_DESCRIPTION) {
+    writeAtomicText(destination, DEFAULT_SUBAGENT_TOOL_DESCRIPTION);
+  }
+}
+
+// Both runtime and isolated fixtures write the same package selections.
 export function writeHomeSettings(
   piAgentDir: string,
   source: string,
   config: HomeConfig,
   settings: Record<string, unknown>,
-  loginSource = source,
 ) {
-  const discovered = discoverLocalPiPackages(
+  const { packages, ...resolvedPackages } = discoverLocalPiPackages(
     source,
     config.piPackages,
     config.piExcludePackages,
     settings,
   );
-  const { acpProfile, packages, ...resolvedPackages } = discovered;
-  const provider =
-    acpProfile &&
-    providerProfile.prepare(
-      piAgentDir,
-      config.piAcp,
-      acpProfile.supportsPiToolBoundaries,
-      loginSource,
-    );
-  let providerError: string | undefined;
-  if (provider?.status === "invalid") {
-    resolvedPackages.piAntigravityEntryPath = undefined;
-    providerError = `Repair the managed provider profile at ${provider.path}: ${provider.reason}`;
-  }
   const settingsPath = path.join(piAgentDir, "settings.json");
   const values = Object.entries(settings).filter(([key]) => managedSettings.has(key));
-  writeAtomicJson(settingsPath, {
+  const next = {
     ...Object.fromEntries(values),
     defaultProjectTrust: "always",
-    packages: providerError ? packages.filter((entry) => entry !== acpProfile?.entry) : packages,
-  });
+    packages,
+  };
+  const nextText = `${JSON.stringify(next, null, 2)}\n`;
+  const stat = fs.lstatSync(settingsPath, { throwIfNoEntry: false });
+  if (stat && !stat.isFile()) {
+    fs.rmSync(settingsPath, { recursive: true, force: true });
+  }
+  const unchanged =
+    stat?.isFile() &&
+    stat.nlink === 1 &&
+    (process.platform === "win32" || (stat.mode & 0o777) === storage.PRIVATE_FILE_MODE) &&
+    optional(() => fs.readFileSync(settingsPath, "utf8")) === nextText;
+  if (!unchanged) {
+    writeAtomicJson(settingsPath, next);
+  }
   const env: Record<string, string> = { PI_CODING_AGENT_DIR: piAgentDir };
   if (config.piOffline !== false) env.PI_OFFLINE = "1";
   return {
     piAgentDir,
     settingsPath,
     env,
-    resolvedPackages: { ...resolvedPackages, acpProfile: providerError ? undefined : acpProfile },
-    providerError,
+    resolvedPackages,
   };
 }
 
@@ -252,7 +336,9 @@ export function prepareControlledPiAgentHome(
     "models.json",
     "skills",
   ])
-    syncLink(source, dir, name);
+    syncLink(source, dir, name, layout.root);
+  syncSubagentToolDescription(source, dir, layout.root);
+  syncManagedSubagentConfig(source, dir, layout.root);
   const obsolete = path.join(dir, "AGENTS.local.md");
   if (fs.lstatSync(obsolete, { throwIfNoEntry: false })?.isSymbolicLink()) fs.unlinkSync(obsolete);
 

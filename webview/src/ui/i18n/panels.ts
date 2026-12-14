@@ -139,13 +139,14 @@ export const panelMessages = {
     "zh-CN": "暂无代理。",
   },
   sealedReadOnly: { en: "Sealed (read-only)", "zh-CN": "已封存（只读）" },
+  archivedBadge: { en: "Archived", "zh-CN": "已归档" },
   addAgent: {
     en: "+ Agent",
     "zh-CN": "+ 代理",
   },
   stopEverythingTitle: {
-    en: "Stop the turn, every background task and the wake-ups of this session",
-    "zh-CN": "停止当前轮次、所有后台任务及此会话的定时唤醒",
+    en: "Stop the turn and every background task of this session",
+    "zh-CN": "停止此会话的当前轮次和所有后台任务",
   },
   stopEverything: {
     en: "Stop everything",
@@ -464,47 +465,46 @@ export const panelMessages = {
     en: "open raw",
     "zh-CN": "查看原始文件",
   },
-
-  // Session stats inspector
-  statsStepModel: { en: "Model", "zh-CN": "模型" },
-  statsStepUser: { en: "User", "zh-CN": "用户" },
-  statsStepTool: { en: "Tool", "zh-CN": "工具" },
-  statsStepCompaction: { en: "Compaction", "zh-CN": "压缩" },
-  statsStepId: { en: "Step ID", "zh-CN": "步骤 ID" },
-  statsTrigger: { en: "Trigger", "zh-CN": "触发" },
-  statsInferenceId: { en: "Inference ID", "zh-CN": "推理 ID" },
-  statsPromptTokens: { en: "Prompt tokens", "zh-CN": "提示 tokens" },
-  statsPromptDelta: { en: "Prompt delta", "zh-CN": "提示增量" },
-  statsTimeToFirstDelta: { en: "Time to first delta", "zh-CN": "首个增量耗时" },
-  statsStepDuration: { en: "Step duration", "zh-CN": "步骤耗时" },
-  statsBoundary: { en: "Boundary", "zh-CN": "边界" },
-  statsToolCallId: { en: "Tool call ID", "zh-CN": "工具调用 ID" },
-  statsToolDuration: { en: "Tool duration", "zh-CN": "工具耗时" },
-  statsCompactedAt: {
-    en: "Compacted at (native or observed)",
-    "zh-CN": "压缩时间（原生或观测）",
-  },
-  statsTurnId: { en: "Turn ID", "zh-CN": "轮次 ID" },
-  statsSource: { en: "Source", "zh-CN": "来源" },
-  statsSessionId: { en: "Session ID", "zh-CN": "会话 ID" },
-  statsObservedTimingTitle: { en: "Observed timing:", "zh-CN": "观测到的耗时：" },
-  statsObservedTimingBody: {
-    en: "Durations are based on server-observed lifecycle events, not provider billing latency.",
-    "zh-CN": "耗时基于服务端观测到的生命周期事件，而非服务商计费延迟。",
-  },
-  statsTurnsOf: {
-    en: "{shown} of {total} turns (newest first)",
-    "zh-CN": "共 {total} 轮，已显示 {shown} 轮（最新在前）",
-  },
-  statsTurn: { en: "Turn {n}", "zh-CN": "第 {n} 轮" },
-  statsStep: { en: "step", "zh-CN": "步" },
-  statsSteps: { en: "steps", "zh-CN": "步" },
-  statsNoSteps: { en: "No steps recorded.", "zh-CN": "未记录任何步骤。" },
-  statsLoading: { en: "Loading session stats…", "zh-CN": "正在加载会话统计…" },
-  statsLoadFailed: { en: "Could not load session stats.", "zh-CN": "无法加载会话统计。" },
-  statsNoRecords: { en: "No session stats recorded.", "zh-CN": "未记录会话统计。" },
-  statsLoadOlder: { en: "Load older turns", "zh-CN": "加载更早的轮次" },
   retry: { en: "Retry", "zh-CN": "重试" },
+
+  // SessionContext panel
+  ctxWorkspaceAgent: { en: "Workspace agent", "zh-CN": "工作区代理" },
+  ctxEpochLabel: { en: "Context epoch", "zh-CN": "上下文纪元" },
+  ctxSelectEpochTitle: {
+    en: "Select current or retired context",
+    "zh-CN": "选择当前或历史上下文",
+  },
+  ctxClearsCappedTitle: {
+    en: "{clearCount} context clears; only the {limit} most recent retired epochs are retained.",
+    "zh-CN": "已清空上下文 {clearCount} 次；仅保留最近 {limit} 个历史纪元。",
+  },
+  ctxClearsUncappedTitle: {
+    en: "{clearCount} context clears; counts below belong only to the selected epoch.",
+    "zh-CN": "已清空上下文 {clearCount} 次；下方统计仅属于所选纪元。",
+  },
+  ctxClearedCount: { en: "Cleared {count}×", "zh-CN": "已清空 {count}×" },
+  ctxClearedRecent: { en: " · recent {limit}", "zh-CN": " · 最近 {limit} 个" },
+  ctxStatusPartial: { en: "Partial", "zh-CN": "部分数据" },
+  ctxStatusFallback: { en: "Fallback", "zh-CN": "回退" },
+  ctxLoadingStep: { en: "Loading step…", "zh-CN": "正在加载步骤…" },
+  ctxRefresh: { en: "Refresh", "zh-CN": "刷新" },
+  ctxLoadOlderError: {
+    en: "Could not load older steps: {error}",
+    "zh-CN": "无法加载更早的步骤：{error}",
+  },
+  ctxLoadSnapshotError: {
+    en: "Could not load session context: {error}",
+    "zh-CN": "无法加载会话上下文：{error}",
+  },
+  ctxUnavailableDefault: {
+    en: "Session context is unavailable for this agent.",
+    "zh-CN": "此代理暂不支持会话上下文。",
+  },
+  ctxFallbackDefault: {
+    en: "Ledger fallback: per-item transcript breakdown unavailable.",
+    "zh-CN": "台账回退：逐项对话明细不可用。",
+  },
+  ctxLoading: { en: "Loading session context…", "zh-CN": "正在加载会话上下文…" },
 } as const satisfies MessageCatalog;
 
 export type PanelMessageKey = keyof typeof panelMessages;

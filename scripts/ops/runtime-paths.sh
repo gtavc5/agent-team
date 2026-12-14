@@ -28,7 +28,14 @@ runtime_mise_shim() {
 }
 
 runtime_resolve_bin() {
-  local candidate=$1 name=${1##*/} dir link hops=0 shim_resolved=0
+  local candidate=$1 name=${1##*/} dir link hops=0 shim_resolved=0 prefix formula stable
+  if [[ $candidate = */Cellar/*/*/bin/* ]]; then
+    prefix=${candidate%%/Cellar/*}
+    formula=${candidate#*/Cellar/}
+    for stable in "$prefix/opt/${formula%%/*}/bin/$name" "$prefix/bin/$name"; do
+      if runtime_executable "$stable"; then printf '%s\n' "$stable"; return 0; fi
+    done
+  fi
   while runtime_executable "$candidate" && (( hops < 40 )); do
     if runtime_mise_shim "$candidate"; then
       # Resolve the shim in the checkout, not the caller's directory, without installing.
@@ -40,7 +47,16 @@ runtime_resolve_bin() {
       continue
     fi
 
+    # Preserve Homebrew's public entries before resolving either directory or file links.
     dir=$(CDPATH= cd -P -- "${candidate%/*}/" 2>/dev/null && pwd -P) || return 1
+    link=
+    if [[ -L $candidate ]]; then link=$(readlink "$candidate") || return 1; fi
+    if [[ $candidate != */fnm_multishells/* && $candidate != */Cellar/* ]] &&
+        [[ -z ${FNM_MULTISHELL_PATH:-} || $candidate != "${FNM_MULTISHELL_PATH%/}/"* ]] &&
+        [[ $dir = */Cellar/* || $link = */Cellar/* ]]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
     if [[ $candidate != "${dir%/}/$name" ]]; then
       candidate="${dir%/}/$name"
       hops=$((hops + 1))
@@ -49,13 +65,10 @@ runtime_resolve_bin() {
 
     # Follow same-name aliases out of fnm multishell bins (or into a mise shim).
     # Keep npm/Pi's actual bin entry when it links to a differently named package file.
-    if [[ -L $candidate ]]; then
-      link=$(readlink "$candidate") || return 1
-      if [[ ${link##*/} = "$name" ]]; then
-        case "$link" in /*) candidate=$link ;; *) candidate="${dir%/}/$link" ;; esac
-        hops=$((hops + 1))
-        continue
-      fi
+    if [[ ${link##*/} = "$name" ]]; then
+      case "$link" in /*) candidate=$link ;; *) candidate="${dir%/}/$link" ;; esac
+      hops=$((hops + 1))
+      continue
     fi
     case "$candidate" in */fnm_multishells/*) return 1 ;; esac
     if [[ -n ${FNM_MULTISHELL_PATH:-} && $candidate = "${FNM_MULTISHELL_PATH%/}/"* ]]; then
@@ -81,6 +94,7 @@ runtime_find() {
       "${MISE_DATA_DIR:-$data_home/mise}"/installs/npm-earendil-works-pi-coding-agent/*/bin; do
     [[ -n $dir ]] || continue
     [[ $dir = /* ]] || dir="$PWD/$dir"
+    [[ $dir != */node_modules/.bin ]] || continue
     candidate=$(runtime_resolve_bin "${dir%/}/$name") || continue
     if "$check" "$candidate"; then
       printf '%s\n' "$candidate"
@@ -91,13 +105,15 @@ runtime_find() {
 }
 
 runtime_select_bin() {
-  local name=$1 check=$2 candidate=$3
+  local name=$1 check=$2 candidate=$3 resolved
   if [[ -n $candidate ]]; then
-    if [[ -z ${YAAT_RUNTIME_PINS:-} || -n ${runtime_install_cwd:-} ]]; then
-      candidate=$(runtime_resolve_bin "$candidate") || return 1
+    if resolved=$(runtime_resolve_bin "$candidate") && "$check" "$resolved"; then
+      printf '%s\n' "$resolved"
+      return 0
     fi
-    "$check" "$candidate" && printf '%s\n' "$candidate"
-  elif [[ $name != node && -n ${YAAT_NODE_BIN:-} ]] &&
+    [[ -n ${YAAT_RUNTIME_PINS:-} && ( $name != pi || -n ${runtime_repair_pi:-} ) ]] || return 1
+  fi
+  if [[ $name != node && -n ${YAAT_NODE_BIN:-} ]] &&
       candidate=$(runtime_resolve_bin "${YAAT_NODE_BIN%/*}/$name") && "$check" "$candidate"; then
     printf '%s\n' "$candidate"
   else
@@ -169,7 +185,7 @@ runtime_load_pins() {
       return 0
     fi
   fi
-  printf 'error: invalid runtime pins in %s; use node, npm and pi absolute paths in [runtime], or re-run scripts/yaat-service.sh install to re-pin.\n' "$file" >&2
+  printf 'error: invalid runtime pins in %s; use node, npm and pi absolute paths in [runtime].\n' "$file" >&2
   return 1
 }
 
@@ -185,28 +201,6 @@ runtime_write_pins() (
   fi
   chmod 600 "$tmp" && mv -f -- "$tmp" "$file"
 )
-
-runtime_require_migrated() {
-  local base="${1%/}" repo="$2" root legacy
-  local roots=("$base") artifacts=(.agent-team .yaat-runtime-paths usage-pricing.json pi-agent-home pi-sessions
-    telemetry.db telemetry.db-wal telemetry.db-shm telemetry.db-journal
-    push-vapid.json push-subscriptions.json uploads deploy-control)
-  local checkout_legacy=("$repo/.agent-team/releases" "$repo/.agent-team/deploy.lock")
-  # Compare the existing parents by inode: the instance itself need not exist yet.
-  if [[ ${base##*/} = .yaat && $(dirname -- "$base") -ef $repo ]]; then
-    roots+=("$repo")
-    checkout_legacy+=("$repo/config.toml")
-  fi
-  for root in "${roots[@]}"; do
-    for legacy in "${artifacts[@]}"; do checkout_legacy+=("$root/$legacy"); done
-  done
-  for legacy in "${checkout_legacy[@]}"; do
-    if [[ -e $legacy || -L $legacy ]]; then
-      printf 'error: legacy YAAT data at %s; stop YAAT, inspect with migrate-layout --check, then run ./scripts/yaat-service.sh migrate-layout --apply --base-dir %q --repo-dir %q.\n' "$legacy" "$base" "$repo" >&2
-      return 1
-    fi
-  done
-}
 
 runtime_private_dir() (
   umask 077

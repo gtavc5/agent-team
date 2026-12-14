@@ -1,19 +1,13 @@
-import { inspectAcpRuntime } from "./acp/auth";
+import { catalogMatch } from "../../../shared/models";
+import { inspectAcpRuntime } from "../acp-provider/agy";
 
-export interface DiagnosticIssue {
-  severity?: "info" | "warning";
-  stage: string;
-  code: string;
-  value: string | null;
-  source: string;
-  impact: string;
-  nextStep: string;
-}
+import type { DiagnosticIssue } from "../../../shared/workspace-types";
+export type { DiagnosticIssue };
 
 export interface ModelDiscoveryIssue extends DiagnosticIssue {
   stage: "model-discovery" | "model-selection";
   code:
-    | "pi_not_configured"
+    | "pi_disabled"
     | "pi_cli_missing"
     | "pi_unauthenticated"
     | "pi_models_filtered"
@@ -33,8 +27,7 @@ export interface ModelDiscoveryIssue extends DiagnosticIssue {
     | "model-catalog"
     | "request.model"
     | "agent_presets.model"
-    | "projects.model"
-    | "pi.default_model";
+    | "projects.model";
 }
 
 export class ModelSelectionError extends Error {
@@ -73,7 +66,7 @@ export function selectDefaultModel(
   models: readonly string[],
   configured: string | undefined,
 ): string | undefined {
-  if (configured && models.includes(configured)) return configured;
+  if (configured && catalogMatch(models, configured)) return configured;
   const first = models[0];
   if (first?.startsWith("antigravity-acp/") && !inspectAcpRuntime().ready)
     return models.find((id) => !id.startsWith("antigravity-acp/")) ?? first;

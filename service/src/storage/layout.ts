@@ -3,16 +3,47 @@ import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { FileHandle } from "node:fs/promises";
 
-const acpProfileDir = (piAgentDir: string) => path.resolve(piAgentDir, "antigravity-acp-provider");
+export class InvalidRegularFile extends Error {}
+
+export function rejectRawDotSegments(rawPath: string): void {
+  const separator = process.platform === "win32" ? /[\\/]+/ : "/";
+  if (rawPath.split(separator).some((part) => part === "." || part === ".."))
+    throw new InvalidRegularFile(`Invalid path component in: ${rawPath}`);
+}
+
+export const ACP_PROFILE_DIR = "antigravity-acp-provider";
+
+/** Transcript path relative to the private ACP home (the pinned ACP root). */
+export function acpTranscriptRelativeParts(sessionId: string): readonly string[] {
+  return ["antigravity-acp", "brain", sessionId, ".system_generated", "logs", "transcript.jsonl"];
+}
+
+export function acpFullTranscriptRelativeParts(sessionId: string): readonly string[] {
+  return [
+    "antigravity-acp",
+    "brain",
+    sessionId,
+    ".system_generated",
+    "logs",
+    "transcript_full.jsonl",
+  ];
+}
 
 export function acpProfileLayout(piAgentDir: string) {
-  const profile = acpProfileDir(piAgentDir);
-  const runtime = path.join(profile, "gemini", "antigravity-acp");
+  rejectRawDotSegments(piAgentDir);
+  const piHome = path.resolve(piAgentDir);
+  const profile = path.join(piHome, ACP_PROFILE_DIR);
+  const gemini = path.join(path.dirname(piHome), "acp-home");
+  const runtime = path.join(gemini, "antigravity-acp");
   return {
+    acpProfileDir: profile,
+    acpGeminiDir: gemini,
     acpSessionRegistry: path.join(profile, "sessions.json"),
     acpConversationsDir: path.join(runtime, "conversations"),
     acpTranscriptFile: (sessionId: string) =>
-      path.join(runtime, "brain", sessionId, ".system_generated", "logs", "transcript.jsonl"),
+      path.join(gemini, ...acpTranscriptRelativeParts(sessionId)),
+    acpFullTranscriptFile: (sessionId: string) =>
+      path.join(gemini, ...acpFullTranscriptRelativeParts(sessionId)),
   };
 }
 
@@ -21,11 +52,14 @@ export const PRIVATE_DIR_MODE = 0o700;
 export const PROJECT_INSTRUCTIONS_FILE = "AGENTS.md";
 
 export function resolveInstanceDir(explicit?: string, cwd = process.cwd()): string {
+  if (explicit) rejectRawDotSegments(explicit);
+  rejectRawDotSegments(cwd);
   return path.resolve(cwd, explicit || ".yaat");
 }
 
 /** An explicit instance directory is already the root; never append another .yaat. */
 export function yaatLayout(instanceDir: string) {
+  rejectRawDotSegments(instanceDir);
   const root = path.resolve(instanceDir);
   const projectsDir = path.join(root, "projects");
   const stateDir = path.join(root, "state");
@@ -36,8 +70,14 @@ export function yaatLayout(instanceDir: string) {
   const logsDir = path.join(root, "logs");
   const piSessionsDir = path.join(logsDir, "pi-sessions");
   const piHomeDir = path.join(stateDir, "pi-home");
-  const { acpSessionRegistry, acpConversationsDir } = acpProfileLayout(piHomeDir);
-  const workspaceLogsDir = path.join(logsDir, "workspaces");
+  const {
+    acpProfileDir,
+    acpGeminiDir,
+    acpSessionRegistry,
+    acpConversationsDir,
+    acpTranscriptFile,
+    acpFullTranscriptFile,
+  } = acpProfileLayout(piHomeDir);
   const runDir = path.join(root, "run");
   const releasesDir = path.join(root, "releases");
   return {
@@ -59,8 +99,12 @@ export function yaatLayout(instanceDir: string) {
     subscriptionsFile: path.join(pushDir, "subscriptions.json"),
     uploadsDir: path.join(stateDir, "uploads"),
     piHomeDir,
+    acpProfileDir,
+    acpGeminiDir,
     acpSessionRegistry,
     acpConversationsDir,
+    acpTranscriptFile,
+    acpFullTranscriptFile,
     cacheDir,
     historyFile: path.join(cacheDir, "history.db"),
     historyIndexFile: path.join(cacheDir, "history-index.db"),
@@ -71,8 +115,6 @@ export function yaatLayout(instanceDir: string) {
     logsDir,
     piSessionsDir,
     piSessionDir: (id: string) => path.join(piSessionsDir, id),
-    workspaceLogsDir,
-    workspaceLogFile: (id: string) => path.join(workspaceLogsDir, id, "stream.jsonl"),
     proxyMetricsFile: path.join(logsDir, "ccpa-proxy-metrics.jsonl"),
     proxyMetricsRotatedFile: path.join(logsDir, "ccpa-proxy-metrics.jsonl.1"),
     debugDir: path.join(logsDir, "debug"),
@@ -86,57 +128,7 @@ export function yaatLayout(instanceDir: string) {
 
 export type YaatLayout = ReturnType<typeof yaatLayout>;
 
-export const MIGRATE_LAYOUT = "./scripts/yaat-service.sh migrate-layout --apply";
-
 const sqliteSuffixes = ["", "-wal", "-shm", "-journal"];
-const legacyArtifacts = [
-  ".agent-team",
-  ".yaat-runtime-paths",
-  "usage-pricing.json",
-  ...sqliteSuffixes.map((suffix) => `telemetry.db${suffix}`),
-  "push-vapid.json",
-  "push-subscriptions.json",
-  "uploads",
-  "pi-agent-home",
-  "pi-sessions",
-  "deploy-control",
-];
-
-export class LegacyLayoutError extends Error {
-  readonly artifact: string;
-  readonly command: string;
-  constructor(artifact: string, command: string) {
-    super(`Legacy YAAT layout at ${artifact}. Run ${command} before starting YAAT.`);
-    this.artifact = artifact;
-    this.command = command;
-  }
-}
-
-export function assertCurrentLayout(
-  instanceDir: string,
-  options: { cwd?: string; installedRepoDir?: string; foregroundDefault?: boolean } = {},
-): void {
-  const quote = (dir: string) => `'${path.resolve(dir).replaceAll("'", "'\\''")}'`;
-  const foreground = options.foregroundDefault ? options.cwd : undefined;
-  const repo = options.foregroundDefault ? options.cwd : options.installedRepoDir;
-  const command = `${MIGRATE_LAYOUT} --base-dir ${quote(instanceDir)}${repo ? ` --repo-dir ${quote(repo)}` : ""}`;
-  const check = (root: string, artifacts: readonly string[]) => {
-    for (const name of artifacts) {
-      const artifact = path.resolve(root, name);
-      // lstat also detects dangling links, including Windows junctions.
-      if (statOf(artifact)) throw new LegacyLayoutError(artifact, command);
-    }
-  };
-  check(instanceDir, legacyArtifacts);
-  if (foreground && path.resolve(foreground) !== path.resolve(instanceDir))
-    check(foreground, ["config.toml", ...legacyArtifacts]);
-  if (options.installedRepoDir) {
-    const oldControl = path.resolve(options.installedRepoDir, ".agent-team");
-    const stat = statOf(oldControl);
-    if (stat?.isSymbolicLink()) throw new LegacyLayoutError(oldControl, command);
-    if (stat?.isDirectory()) check(oldControl, ["releases", "deploy.lock"]);
-  }
-}
 
 export function assertDeploySocketPath(file: string): void {
   // sockaddr_un must also fit the trailing NUL; the limit is in encoded bytes.
@@ -222,8 +214,9 @@ function hardenTree(file: string, skip?: (file: string) => boolean): void {
 
 export function restrictPiHome(dir: string): void {
   for (const [parent, names] of [
-    [dir, ["auth.json", "settings.json", "models-store.json"]],
-    [acpProfileDir(dir), ["config.json", "sessions.json"]],
+    [dir, ["auth.json", "settings.json", "models-store.json", "subagent-tool-description.md"]],
+    [path.join(dir, "extensions", "subagent"), ["config.json"]],
+    [acpProfileLayout(dir).acpProfileDir, ["config.json", "sessions.json"]],
   ] as const) {
     if (!statOf(dir)?.isDirectory() || !statOf(parent)?.isDirectory()) continue;
     ensurePrivateDir(parent, dir);
@@ -273,7 +266,6 @@ export function initializePrivateStorage(layout: YaatLayout): void {
     layout.uploadsDir,
     layout.usagePendingDir,
     layout.lifecyclePendingDir,
-    layout.workspaceLogsDir,
     layout.piSessionsDir,
     layout.debugDir,
     path.join(logsDir, "deploy"),

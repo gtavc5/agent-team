@@ -105,19 +105,17 @@ export function isAgentActive(a: AgentInfo): boolean {
 }
 
 // Only a turn in progress makes the composer queue instead of send: waiting
-// and sleeping agents accept a new prompt immediately.
+// agents accept a new prompt immediately.
 export function agentQueues(a: AgentInfo): boolean {
   return agentState(a) === "working";
 }
 
 // Label for the header pill: one word per state. Working keeps its short
-// activity ("compacting context"); what a sleeping agent waits for is in
-// the transcript, not squeezed into the pill.
+// activity ("compacting context").
 export function pillLabel(a: AgentInfo, connected: boolean): string {
   const s = agentState(a);
   if (s === "working") return a.activity ?? tPanel("stateWorking");
   if (s === "waiting") return tPanel("stateWaiting");
-  if (s === "sleeping") return tPanel("stateSleeping");
   return tPanel(connected ? "stateOnline" : "stateOffline");
 }
 
@@ -126,6 +124,5 @@ export function stateLabel(a: AgentInfo, connected: boolean): string {
   const s = agentState(a);
   if (s === "working") return a.activity ?? tPanel("stateWorking");
   if (s === "waiting") return a.activity ?? tPanel("stateWaitingFull");
-  if (s === "sleeping") return a.activity ?? tPanel("stateSleeping");
   return tPanel(connected ? "stateOnline" : "stateOffline");
 }

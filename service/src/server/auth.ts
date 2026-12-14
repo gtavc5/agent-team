@@ -2,6 +2,7 @@ import * as crypto from "crypto";
 import type * as http from "http";
 import type { AuthConfig } from "../config/config";
 import { isChineseLanguage } from "../config/i18n";
+import { readBody } from "./response";
 
 // Cookie sessions for the one configured user. The config is read on every
 // call: config.toml hot-reloads.
@@ -31,51 +32,48 @@ export class Auth {
     }
 
     if (req.method === "POST") {
-      const chunks: Buffer[] = [];
-      let size = 0;
-      req.on("data", (c: Buffer) => {
-        size += c.length;
-        if (size > 8192) {
-          res.statusCode = 413;
-          res.end();
-          req.destroy();
-          return;
-        }
-        chunks.push(c);
-      });
-      req.on("end", () => {
-        const body = Buffer.concat(chunks).toString();
-        const params = new URLSearchParams(body);
-        const auth = this.config()!;
-        if (params.get("username") === auth.username && params.get("password") === auth.password) {
-          const cookie = this.makeSessionCookie();
-          const maxAge = auth.max_age_days * 86400;
-          res.setHeader(
-            "Set-Cookie",
-            `agent_team_session=${cookie}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}`,
-          );
-          res.statusCode = 302;
-          // Relative: the app may live under a reverse-proxy prefix, and a
-          // home-screen app that navigates outside its manifest scope gets
-          // Safari's toolbar back.
-          const ws = new URL(req.url ?? "/login", "http://localhost").searchParams.get("ws");
-          res.setHeader("Location", ws ? `./?ws=${encodeURIComponent(ws)}` : "./");
-          res.end();
-        } else {
-          res.setHeader("Content-Type", "text/html; charset=utf-8");
-          res.end(
-            page.replace(
-              "<!--ERROR-->",
-              `<p style="color:#ff6b6b;margin:0 0 16px">${zh ? "用户名或密码错误" : "Incorrect username or password"}</p>`,
-            ),
-          );
-        }
-      });
-      return;
+      return void this.handleLoginPost(req, res, page, zh);
     }
 
     res.statusCode = 405;
     res.end();
+  }
+
+  private async handleLoginPost(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    page: string,
+    zh: boolean,
+  ): Promise<void> {
+    const body = await readBody(req, res, 8192, "destroy");
+    if (body === undefined) return;
+    const params = new URLSearchParams(body.toString());
+    const auth = this.config()!;
+    const usernameMatches = credentialMatches(params.get("username"), auth.username);
+    const passwordMatches = credentialMatches(params.get("password"), auth.password);
+    if (usernameMatches && passwordMatches) {
+      const cookie = this.makeSessionCookie();
+      const maxAge = auth.max_age_days * 86400;
+      res.setHeader(
+        "Set-Cookie",
+        `agent_team_session=${cookie}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}`,
+      );
+      res.statusCode = 302;
+      // Relative: the app may live under a reverse-proxy prefix, and a
+      // home-screen app that navigates outside its manifest scope gets
+      // Safari's toolbar back.
+      const ws = new URL(req.url ?? "/login", "http://localhost").searchParams.get("ws");
+      res.setHeader("Location", ws ? `./?ws=${encodeURIComponent(ws)}` : "./");
+      res.end();
+    } else {
+      res.setHeader("Content-Type", "text/html; charset=utf-8");
+      res.end(
+        page.replace(
+          "<!--ERROR-->",
+          `<p style="color:#ff6b6b;margin:0 0 16px">${zh ? "用户名或密码错误" : "Incorrect username or password"}</p>`,
+        ),
+      );
+    }
   }
 
   private signToken(payload: string): string {
@@ -105,6 +103,13 @@ export class Auth {
     if (sigBuf.length !== expectedBuf.length) return false;
     return crypto.timingSafeEqual(sigBuf, expectedBuf);
   }
+}
+
+function credentialMatches(actual: string | null, expected: unknown): boolean {
+  if (actual === null || typeof expected !== "string") return false;
+  const actualDigest = crypto.createHash("sha256").update(actual, "utf8").digest();
+  const expectedDigest = crypto.createHash("sha256").update(expected, "utf8").digest();
+  return crypto.timingSafeEqual(actualDigest, expectedDigest);
 }
 
 function parseCookies(header: string | undefined): Record<string, string> {

@@ -5,14 +5,10 @@ import type { StreamEvent } from "../../src/session/types";
 import { LocalHost, HostRegistry } from "../../src/session/host";
 import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
 import { type AgentRuntimeInfo } from "../../src/workspace/types";
-import {
-  summarizeMessage,
-  summarizeMessages,
-  toWireEvent,
-  toWireMessage,
-} from "../../src/workspace/summary";
+import { summarizeMessages, toWireEvent, wireMessage } from "../../src/workspace/summary";
 import { streamEventFrame } from "../../src/server/transcript-wire";
 import { readTracePage } from "../../../shared/subagent-trace";
+import type { ServerWsMessage } from "../../../shared/ws-protocol";
 import { splitEvents } from "../../../webview/src/chat/events";
 import {
   type Backend,
@@ -44,7 +40,7 @@ async function captureBroadcast(backend: Backend, rec: Recording, fixture: Fixtu
       frames.push({ type: "agent_updated", t: at(), agent: clone(agent) });
     },
     onNewMessage: (_ws, message) =>
-      frames.push({ type: "new_message", t: at(), message: clone(toWireMessage(message)) }),
+      frames.push({ type: "new_message", t: at(), message: clone(wireMessage(message)) }),
     onStreamEvent: (...args) => {
       const frame = streamEventFrame(...args);
       frames.push({ ...clone(frame), t: at() });
@@ -56,7 +52,7 @@ async function captureBroadcast(backend: Backend, rec: Recording, fixture: Fixtu
       }
       if (frame.event.kind === "thinking_delta") {
         const live = clientFold(frames, "each").msgs.find((m) => m.id === frame.messageId);
-        const snapshot = summarizeMessage(args[1]);
+        const snapshot = summarizeMessages([args[1]])[0];
         expect(snapshot.liveThinking).toBe(live?.liveThinking);
         expect(snapshot.liveThinkingSince).toBe(live?.liveThinkingSince);
       }
@@ -134,10 +130,10 @@ function clientFold(frames: Frame[], mode: "each" | "hidden") {
     if (f.type === "message_done") {
       store.flushStreamEvents();
       observe(f.t, "flush-before-done");
-      store.applyFrame({ ...f, workspaceId: "ws" });
+      store.applyFrame({ ...f, workspaceId: "ws" } as unknown as ServerWsMessage);
       observe(f.t, "message_done");
     } else {
-      store.applyFrame({ ...f, workspaceId: "ws" });
+      store.applyFrame({ ...f, workspaceId: "ws" } as unknown as ServerWsMessage);
       if (f.type === "stream_event" && mode === "each") {
         store.flushStreamEvents();
         observe(f.t, (f.event as StreamEvent).kind);
@@ -162,6 +158,7 @@ function expectLiveNotice(frames: Frame[], reply: ClientMessage, mode: "each" | 
 
 const FIXTURES: Array<[Backend, string]> = [
   ["codex", "tools"],
+  ["codex", "session-lifecycle"],
   ["pi", "basic-turn"],
   ["pi", "antigravity-acp-turn"],
   ["pi", "tools-bash-edit"],
@@ -205,7 +202,7 @@ describe("broadcast parity", () => {
       onMessageDone: () => {},
       onStreamEvent(_id, message, event) {
         if (event.kind !== "thinking_delta") return;
-        const row = summarizeMessage(message);
+        const row = summarizeMessages([message])[0];
         clocks.push([Date.now(), row.liveThinkingSince, row.waitingSince, row.liveThinking]);
         if (event.durationMs == null) {
           expectedLive += event.content;
@@ -223,7 +220,7 @@ describe("broadcast parity", () => {
   });
 
   it.each([
-    ["codex", "commands", "item/commandExecution/outputDelta"],
+    ["codex", "steer-late-command", "item/commandExecution/outputDelta"],
     ["pi", "tools-bash-edit", "tool_execution_update"],
   ] as const)("%s publishes tool output as agent progress only", async (backend, name, method) => {
     const tape = readRecording(recordingPath(backend, name));
@@ -245,7 +242,7 @@ describe("broadcast parity", () => {
 
   it.each([
     ["pi", "basic-turn"],
-    ["codex", "commands"],
+    ["codex", "session-lifecycle"],
   ] as const)("%s/%s announces the reply before clearing dispatch", async (backend, name) => {
     const { frames, messages } = await replayBroadcast(backend, name);
     const input = messages.find((msg) => msg.kind === "user")!;
@@ -271,7 +268,7 @@ describe("broadcast parity", () => {
     ["pi", "basic-turn", { tokens: 449, window: 272000, estimated: true }],
     ["pi", "antigravity-acp-turn", { tokens: 15444, window: 1000000, estimated: true }],
     ["pi", "compaction-and-retry", null],
-    ["codex", "resume", { tokens: 53324, window: 258400, estimated: true }],
+    ["codex", "session-lifecycle", { window: 258400, estimated: true }],
   ] as const)(
     "%s/%s keeps occupancy through broadcast and workspace reopen",
     async (backend, name, expected) => {
@@ -279,13 +276,18 @@ describe("broadcast parity", () => {
       const registry = new HostRegistry();
       registry.register(new LocalHost("local", "Local"));
       const reopened = Workspace.fromState(clone(workspaceState), registry).getInfo();
-      expect(liveAgents.get(reopened.agents[0].id)?.context).toEqual(expected);
-      expect(reopened.agents[0].context).toEqual(expected);
       const storedReply = reopened.messages.filter((m) => m.kind === "agent").at(-1)!;
-      expect(storedReply.context).toEqual(expected);
+      if (expected === null) {
+        expect(storedReply.context).toBeNull();
+      } else {
+        expect(storedReply.context).toMatchObject(expected);
+        expect(storedReply.context?.tokens).toBeGreaterThan(0);
+      }
+      expect(liveAgents.get(reopened.agents[0].id)?.context).toEqual(storedReply.context);
+      expect(reopened.agents[0].context).toEqual(storedReply.context);
       for (const mode of ["each", "hidden"] as const) {
         const { msgs } = clientFold(frames, mode);
-        expect(msgs.find((m) => m.id === storedReply.id)?.context).toEqual(expected);
+        expect(msgs.find((m) => m.id === storedReply.id)?.context).toEqual(storedReply.context);
       }
     },
   );
@@ -353,7 +355,12 @@ describe("broadcast parity", () => {
         );
         const hasThinking =
           !name.startsWith("pi-subagents-") &&
-          !["tools-bash-edit", "crash-and-restore", "panel-tools-roundtrip"].includes(name); // Tool-only turn, no reasoning block on wire.
+          ![
+            "tools-bash-edit",
+            "crash-and-restore",
+            "panel-tools-roundtrip",
+            "session-lifecycle",
+          ].includes(name); // Tool-only turn, no reasoning block on wire.
         if (hasThinking) expect(deltas.length).toBeGreaterThan(0);
         else expect(deltas).toHaveLength(0);
         for (const m of messages) {

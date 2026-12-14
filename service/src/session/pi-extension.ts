@@ -1,9 +1,17 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+  createBashToolDefinition,
+  SettingsManager,
+  type ExtensionAPI,
+  type ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
 import { once } from "node:events";
 import { realpathSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { replayNeedsCompaction } from "./pi-replay-context";
+import piCompactLow from "./pi-compact-low";
 import piBashTimeout from "./pi-bash-timeout";
+import piTransientRetry from "./pi-transient-retry";
 import { PanelSocket, type ToPi } from "./panel-socket";
 import { setTimeout as delay } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
@@ -12,7 +20,7 @@ import { oauthAdapters, type OAuthQuotaContext } from "../quota/oauth";
 import { QuotaAdapterRegistry } from "../quota/registry";
 import type { QuotaWindow } from "../quota/schema";
 import * as provider from "./acp/adapter";
-import { ACP } from "./acp/auth";
+import { ACP, ACP_MCP_TIMEOUT_SECONDS } from "../acp-provider/constants";
 import {
   acpCheckpointDetector,
   projectAcpReminders,
@@ -24,9 +32,9 @@ import { row as object } from "./pi-values";
 import { childCompletion, childStarted } from "./panel-dispatch";
 import { futureReset, headerReset, notRecoverable } from "../quota/reset";
 import * as recovery from "./pi-recovery";
+import { GOOGLE_AI_ULTRA, piUltraLimit } from "./pi-ultra-limit";
 
-type QuotaContext = OAuthQuotaContext &
-  Parameters<typeof provider.antigravityAdapter.isConfigured>[0];
+type QuotaContext = OAuthQuotaContext;
 type Tool = Parameters<ExtensionAPI["registerTool"]>[0];
 const bus = "subagents:rpc:v1";
 const resetLabel = ({ resetsAt }: QuotaWindow) =>
@@ -66,8 +74,11 @@ function registryFingerprint(agentDir: string | undefined) {
 async function registerChildExtensions(root: string, sessionId: string, acpEntry?: string) {
   const module = pathToFileURL(join(root, "bundle/required-child-extensions.js"));
   // @ts-expect-error The service checks CommonJS types, but esbuild emits this entry as ESM.
-  const bashTimeout = new URL("./pi-bash-timeout.mjs", import.meta.url);
-  const extensions = [{ id: "yaat-bash-timeout", path: realpathSync(fileURLToPath(bashTimeout)) }];
+  const base = import.meta.url;
+  const extensions = ["bash-timeout", "transient-retry", "compact-low"].map((name) => ({
+    id: `yaat-${name}`,
+    path: realpathSync(fileURLToPath(new URL(`./pi-${name}.mjs`, base))),
+  }));
   if (acpEntry) extensions.push({ id: ACP, path: realpathSync(acpEntry) });
   const options = { sessionId, extensions };
   type Register = (opts: typeof options) => { dispose(): void };
@@ -76,14 +87,11 @@ async function registerChildExtensions(root: string, sessionId: string, acpEntry
 }
 
 export default function piExtension(pi: ExtensionAPI) {
+  piCompactLow(pi);
   piBashTimeout(pi);
-  const registry = new QuotaAdapterRegistry<QuotaContext>([
-    provider.antigravityAdapter,
-    ...oauthAdapters(),
-  ]);
+  piTransientRetry(pi);
+  const registry = new QuotaAdapterRegistry<QuotaContext>(oauthAdapters());
   const quota = ({ modelRegistry }: ExtensionContext): QuotaContext => ({
-    modelRegistry,
-    events: pi.events,
     hasOAuth: (id) =>
       modelRegistry.getProviderAuthStatus(id).source === "stored" &&
       modelRegistry.getAll().some((m) => m.provider === id && modelRegistry.isUsingOAuth(m)),
@@ -99,9 +107,15 @@ export default function piExtension(pi: ExtensionAPI) {
   const env = process.env;
   const readOnly = env.YAAT_READ_ONLY === "1";
   const readOnlyTools = new Set<string>(READ_ONLY_PI_TOOLS);
+  const readOnlyPanelTools = new Set<string>();
+  let searchEnabled = false;
   if (readOnly) {
     pi.on("tool_call", (event) => {
-      if (!readOnlyTools.has(event.toolName)) {
+      if (
+        !readOnlyTools.has(event.toolName) &&
+        !readOnlyPanelTools.has(event.toolName) &&
+        !(searchEnabled && event.toolName === "tool_search")
+      ) {
         return {
           block: true,
           reason: "Read-only aside session: only read, grep, find, ls tools are allowed.",
@@ -149,13 +163,12 @@ export default function piExtension(pi: ExtensionAPI) {
   // A role or model can select a tool eagerly. Only search activations survive a demotion.
   const eagerOnly = new Set<string>();
   const canSearch = (model: ExtensionContext["model"]) =>
-    !readOnly &&
     supportsToolActivation(model) &&
     pi.getAllTools().some((t) => t.name === "tool_search" && t.reachesTools);
-  let searchEnabled = false;
   function select(active: string[], search: boolean) {
-    if (readOnly) return [...new Set(active.filter((name) => readOnlyTools.has(name)))];
-    const selected = new Set(active.filter((name) => !owned.has(name)));
+    const selected = new Set(
+      active.filter((name) => (readOnly ? readOnlyTools.has(name) : !owned.has(name))),
+    );
     if (!connected) return [...selected];
     for (const tool of toolset?.tools ?? []) {
       if (!owned.has(tool.name)) continue;
@@ -192,8 +205,10 @@ export default function piExtension(pi: ExtensionAPI) {
 
   function apply(next: Wire.PanelToolsetFrame, restore: string[]) {
     if (readOnly) {
-      toolset = { ...next, tools: [] };
-      return;
+      next = {
+        ...next,
+        tools: next.tools.filter((tool) => tool.access === "read" && tool.name !== "ask_questions"),
+      };
     }
     if (signal.aborted || (toolset && next.version <= toolset.version && connected)) return;
     if (toolset && next.version <= toolset.version) next = toolset;
@@ -245,6 +260,12 @@ export default function piExtension(pi: ExtensionAPI) {
       owned.set(name, { signature, definition });
     }
     toolset = next;
+    if (readOnly) {
+      readOnlyPanelTools.clear();
+      for (const tool of next.tools) {
+        if (owned.has(tool.name)) readOnlyPanelTools.add(tool.name);
+      }
+    }
   }
 
   async function subagents<T = unknown>(method: string, params?: unknown, ms = 3000) {
@@ -272,8 +293,8 @@ export default function piExtension(pi: ExtensionAPI) {
     const reply = { kind: "reply" as const, id: f.id };
     try {
       const result =
-        f.kind === "quota"
-          ? await registry.read(f.provider, quota(ctx), socket.signal, f)
+        f.kind === "replay_check"
+          ? replayNeedsCompaction(ctx.model, ctx.sessionManager, ctx.modelRegistry, f.target)
           : await subagents(f.method, f.params);
       if (!socket.signal.aborted) socket.send({ ...reply, result });
     } catch (error) {
@@ -285,6 +306,44 @@ export default function piExtension(pi: ExtensionAPI) {
     const m = ctx.sessionManager;
     if (started || m.getHeader()?.parentSession) return;
     started = true;
+
+    const seconds = ACP_MCP_TIMEOUT_SECONDS;
+    if (
+      !readOnly &&
+      pi.getActiveTools().includes("bash") &&
+      pi
+        .getAllTools()
+        .some((tool) => tool.name === "bash" && tool.sourceInfo?.path === "builtin:bash")
+    ) {
+      // Keep Pi's implementation,
+      // including shell settings, and cap valid calls below the stdio deadline.
+      // Use Pi's effective settings accessors: getShellPath expands ~ and file URLs.
+      const settings = SettingsManager.inMemory(pi.getSettings?.());
+      const bash = createBashToolDefinition(ctx.cwd, {
+        shellPath: settings.getShellPath(),
+        commandPrefix: settings.getShellCommandPrefix(),
+      });
+      pi.registerTool({
+        ...bash,
+        execute(id, args, signal, update, current) {
+          const requested = args.timeout;
+          const cap = Math.max(1, seconds - 10);
+          // Leave invalid timeouts to Pi, including values beyond Node's timer range.
+          const capped =
+            current.model?.provider === ACP &&
+            requested !== undefined &&
+            requested > cap &&
+            requested <= 2_147_483_647 / 1000;
+          return bash.execute(
+            id,
+            capped ? { ...args, timeout: cap } : args,
+            signal,
+            update,
+            current,
+          );
+        },
+      });
+    }
 
     const root = env.YAAT_PI_SUBAGENTS_ROOT;
     const required = root
@@ -301,7 +360,6 @@ export default function piExtension(pi: ExtensionAPI) {
     }
 
     const report: Wire.PanelReadyReport = {
-      quotaProviders: registry.ids.filter((id) => registry.configured(id, quota(ctx))),
       subagentsSessionId,
       ownerToolNames: [],
       requiredExtensionsRegistered: !!required,
@@ -323,7 +381,7 @@ export default function piExtension(pi: ExtensionAPI) {
             report.ownerToolNames = names();
             socket.send({ kind: "ready", report });
           } else if (frame.kind === "call_reply") socket.resolve(frame);
-          else if (frame.kind === "quota" || frame.kind === "subagents")
+          else if (frame.kind === "subagents" || frame.kind === "replay_check")
             void answer(socket, frame, ctx);
         });
         await once(socket.socket, "close");
@@ -335,6 +393,7 @@ export default function piExtension(pi: ExtensionAPI) {
       if (connected)
         restore = pi.getActiveTools().filter((name) => owned.has(name) && !eagerOnly.has(name));
       connected = false;
+      if (readOnly) readOnlyPanelTools.clear();
       for (const name of owned.keys()) hide(name);
       syncSelection(pi.getActiveTools(), false);
       await delay(250, undefined, { signal }).catch(() => undefined);
@@ -446,13 +505,20 @@ export default function piExtension(pi: ExtensionAPI) {
 
   // Carry 429/SSE reset hints across transport hooks until `message_end` sees the assistant error.
   let reset: number | undefined, detail: string | undefined;
+  let ultraReset: { model: string; at: number } | undefined;
   pi.on("turn_start", () => {
-    reset = detail = undefined;
+    reset = detail = ultraReset = undefined;
   });
 
-  pi.on("after_provider_response", ({ status, headers }) => {
+  pi.on("after_provider_response", ({ status, headers }, ctx) => {
     detail = undefined;
     reset = status === 429 ? headerReset(headers) : undefined;
+    ultraReset = undefined;
+    if (status === 429 && ctx.model?.provider === GOOGLE_AI_ULTRA) {
+      const seconds = Number(headers["retry-after"]);
+      const at = seconds >= 300 ? futureReset(Date.now() / 1000 + seconds) : undefined;
+      if (at) ultraReset = { model: ctx.model.id, at };
+    }
   });
 
   pi.on("provider_stream_event", ({ data }) => {
@@ -473,8 +539,14 @@ export default function piExtension(pi: ExtensionAPI) {
       const limited =
         (detail && error.includes(detail)) ||
         /\b(?:429|rate[ _-]limit(?:ed|_exceeded)?|usage limit|too many requests)\b/i.test(error);
-      const retry = limited && !notRecoverable(error) && futureReset(reset);
-      reset = detail = undefined;
+      const retry =
+        message.provider === GOOGLE_AI_ULTRA
+          ? message.api === "google-interactions" &&
+            ultraReset?.model === message.model &&
+            piUltraLimit(error, message.model)?.kind === "allowance" &&
+            futureReset(ultraReset.at)
+          : limited && !notRecoverable(error) && futureReset(reset);
+      reset = detail = ultraReset = undefined;
       if (retry && message.stopReason === "error" && message.provider !== ACP)
         return { message: { ...message, yaatLimitReset: retry } };
     }

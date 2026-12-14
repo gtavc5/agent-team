@@ -1,4 +1,3 @@
-// @module-tag mixed-tier
 // A project's board reads and opens files of its notes and repository only:
 // the path rules, api/file with a project, api/open, and VS Code's CLI found
 // and pointed at a live window.
@@ -40,7 +39,7 @@ beforeAll(() => {
 
 afterAll(() => fs.rmSync(base, { recursive: true, force: true }));
 
-it("maps board paths and confines symlinks to the project", { tags: ["fast"] }, () => {
+it("maps board paths and confines symlinks to the project", () => {
   const link = path.join(base, "repo-link");
   fs.symlinkSync(root, link, dirLink);
   fs.symlinkSync(path.join(base, "nowhere"), path.join(root, "dangling"), dirLink);
@@ -109,7 +108,7 @@ it("finds exact path suffixes in Git and notes", async () => {
   }
 });
 
-describe("project files over HTTP", { tags: ["fast"] }, () => {
+describe("project files over HTTP", () => {
   let server: http.Server;
   let url: string;
   const openFile = vi.fn<(file: string, line: number | undefined) => Promise<void>>();
@@ -295,7 +294,7 @@ esac
     },
   );
 
-  it("is reported missing when no VS Code server is installed", { tags: ["fast"] }, async () => {
+  it("is reported missing when no VS Code server is installed", async () => {
     await expect(
       openInVSCode("/a", undefined, { serverDir: "/nonexistent", runtimeDirs: [] }),
     ).rejects.toThrow(/not installed/);

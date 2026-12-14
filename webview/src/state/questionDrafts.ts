@@ -1,9 +1,10 @@
 import type { QuestionAnswer } from "../../../shared/questions";
 import type { UiDialogRequest } from "../../../shared/ui-dialog";
+import type { UiDialogIdentity } from "../../../shared/workspace-types";
 import { uiDialogKey } from "./uiDialogs";
 
 const prefix = "yaat.question.";
-const key = (dialog: UiDialogRequest) => prefix + uiDialogKey(dialog);
+const key = (dialog: UiDialogIdentity) => prefix + uiDialogKey(dialog);
 
 export function loadQuestionDraft(dialog: UiDialogRequest): QuestionAnswer[] {
   let saved: unknown;
@@ -36,7 +37,7 @@ export function saveQuestionDraft(dialog: UiDialogRequest, answers: QuestionAnsw
     /* in-memory editing still works */
   }
 }
-export function clearQuestionDraft(dialog: UiDialogRequest) {
+export function clearQuestionDraft(dialog: UiDialogIdentity) {
   try {
     sessionStorage.removeItem(key(dialog));
   } catch {

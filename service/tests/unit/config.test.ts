@@ -44,6 +44,10 @@ describe("loadConfig", () => {
     expect(legacy.telemetry).toEqual(telemetryDefaults);
     expect(legacy.workspace.archive_after_days).toBe(14);
     expect(legacy.auth).toBeNull();
+    expect(legacy.pi).toEqual({
+      enabled: true,
+      gemini_pool_priority: ["antigravity-acp", "google-ai-ultra"],
+    });
     expect(legacy.projects).toEqual({ quota_details_in_context: false });
     expect(legacy.usage.pricing).toEqual({ schedules: [], receipts: [] });
   });
@@ -99,18 +103,103 @@ describe("loadConfig", () => {
     if (expected === undefined) expect(presets[0]).not.toHaveProperty("when_to_use");
   });
 
-  it("reads Pi and restart settings", () => {
+  it.each([
+    [undefined, ["antigravity-acp", "google-ai-ultra"]],
+    [
+      ["google-ai-ultra", "antigravity-acp"],
+      ["google-ai-ultra", "antigravity-acp"],
+    ],
+  ] as const)("reads Pi pool priority %j", (priority, expected) => {
+    const pi = priority ? { gemini_pool_priority: [...priority] } : {};
+    expect(config({ pi }).pi).toEqual({ enabled: true, gemini_pool_priority: expected });
+  });
+
+  it("reads restart settings and mutually exclusive Pi package lists", () => {
+    const defaults = config().pi;
+    expect(config({ pi: { enabled: false } }).pi).toEqual({ ...defaults, enabled: false });
     const restart_command = ["launchctl", "kickstart", "-k", "gui/501/test"];
-    const pi = {
-      packages: ["pkg:a", "pkg:b"],
-      exclude_packages: ["pkg:c"],
-      default_model: "provider/model",
-      default_effort: "high",
-      offline: true,
-    };
+    const pi = { packages: ["pkg:a", "pkg:b"], offline: true };
     const loaded = config({ pi, server: { restart_command } });
-    expect(loaded.pi).toEqual(pi);
+    expect(loaded.pi).toEqual({ ...defaults, ...pi });
     expect(loaded.server.restart_command).toEqual(restart_command);
+    const excluded = { exclude_packages: ["pkg:c"], offline: false };
+    expect(config({ pi: excluded }).pi).toEqual({ ...defaults, ...excluded });
+    expect(() => config({ pi: { ...pi, ...excluded } })).toThrow(
+      "Cannot set both pi.packages and pi.exclude_packages",
+    );
+    expect(() => config({ pi: { enabled: "false" } })).toThrow("pi.enabled");
+  });
+
+  it("leaves the ACP binding timeout unset unless configured", () => {
+    expect(config("[pi.acp]").pi.acp).not.toHaveProperty("binding_idle_seconds");
+    expect(config("[pi.acp]\nbinding_idle_seconds = 45").pi.acp?.binding_idle_seconds).toBe(45);
+  });
+
+  it.each([0, -1, 1.5, 2_147_484, "30"])(
+    "rejects ACP binding timeout %j",
+    (binding_idle_seconds) => {
+      expect(() => config({ pi: { acp: { binding_idle_seconds } } })).toThrow(
+        "pi.acp.binding_idle_seconds must be an integer from 1 to 2147483",
+      );
+    },
+  );
+
+  it.each(['"private-command"', "123"])("discards obsolete pi.acp.binary values (%s)", (value) => {
+    const { pi } = config(`[pi.acp]
+binary = ${value}
+permissions = "auto_edit"
+runtime_updates = "notify"`);
+    expect(pi.acp).toEqual({
+      ignoredBinary: true,
+      permissions: "auto_edit",
+      runtime_updates: "notify",
+    });
+  });
+
+  it("reports 1-based TOML syntax error lines without leaking source content", () => {
+    const broken = '[user]\nname = "Ada"\npassword = !supersecret\n';
+    expect(() => config(broken)).toThrow(/^Invalid config\.toml at line 3$/);
+    expect(() => config(broken)).not.toThrow(/supersecret/);
+  });
+
+  it("ignores unknown and retired keys in existing configs while preserving active settings", () => {
+    const legacyGenerated = [
+      "[projects]",
+      'model = "openai-codex/gpt-6.2-astra"',
+      'effort = "high"',
+      "",
+      "[pi]",
+      'default_model = "openai-codex/gpt-6.2-astra"',
+      'default_effort = "high"',
+      "unknown_option = true",
+      "offline = true",
+      "",
+      "[pi.acp.proxy]",
+      "port = 18080",
+      "max_retries = 1",
+    ].join("\n");
+    const loaded = config(legacyGenerated);
+    expect(loaded.projects).toMatchObject({
+      model: "openai-codex/gpt-6.2-astra",
+      effort: "high",
+    });
+    expect(loaded.pi).toMatchObject({ enabled: true, offline: true, acp: { proxy: {} } });
+  });
+});
+
+describe("Gemini pool priority", () => {
+  it.each([
+    '"antigravity-acp"',
+    "[]",
+    '["antigravity-acp"]',
+    '["antigravity-acp", "antigravity-acp"]',
+    '["google-ai-ultra", "google-ai-ultra"]',
+    '["antigravity-acp", "ultra"]',
+    '["antigravity-acp", "google-ai-ultra", "antigravity-acp"]',
+  ])("rejects %s", (value) => {
+    expect(() => config(`[pi]\ngemini_pool_priority = ${value}`)).toThrow(
+      "Invalid pi.gemini_pool_priority",
+    );
   });
 });
 
@@ -130,9 +219,12 @@ describe("executable pins", () => {
     [{ npm: 1 }, "runtime.npm"],
     [{ pi: path.resolve("path/to/\npi") }, "runtime.pi"],
     [{ node: path.resolve("node") }, "expected all three pins"],
-    [{ secret: "private value" }, "unsupported key"],
   ])("rejects malformed pins in %j", (runtime, error) => {
     expect(() => config({ runtime })).toThrow(error);
+  });
+
+  it("ignores unknown keys in [runtime]", () => {
+    expect(config({ runtime: { unknown_pin: "ignored" } }).runtime).toEqual({});
   });
 });
 
@@ -234,9 +326,31 @@ it("round-trips the slash-command cache", () => {
   expect(loadCachedCommands(d)).toEqual(commands);
 });
 
+const retirementDefaults = { idle_retire_seconds: 600, max_live_backends: 4 };
+
+it.each([
+  ["idle_retire_seconds", 2_147_483],
+  ["max_live_backends", 1024],
+] as const)("validates workspace.%s and supports disabling it independently", (key, max) => {
+  expect(config().workspace).toMatchObject(retirementDefaults);
+  for (const value of [0, max]) {
+    expect(config({ workspace: { [key]: value } }).workspace).toMatchObject({
+      ...retirementDefaults,
+      [key]: value,
+    });
+  }
+  for (const value of [-1, 0.5, "10", max + 1]) {
+    expect(() => config({ workspace: { [key]: value } })).toThrow(`Invalid workspace.${key}:`);
+  }
+});
+
 it.each([0, 30])("overrides archive_after_days with %d (0 disables)", (archive_after_days) => {
   const workspace = { archive_after_days };
-  expect(config({ workspace }).workspace).toEqual({ ...workspace, agent_schedule: false });
+  expect(config({ workspace }).workspace).toEqual({
+    ...workspace,
+    agent_schedule: false,
+    ...retirementDefaults,
+  });
 });
 
 it("exposes the agent schedule tool only on explicit boolean opt-in", () => {
@@ -270,5 +384,110 @@ describe("auth config", () => {
 
   it("a half-filled [auth] is an error, not a server without login", () => {
     expect(() => config({ auth })).toThrow(/session_secret/);
+  });
+
+  it("rejects non-string credentials or non-table [auth] instead of disabling login", () => {
+    expect(() => config({ auth: { username: 123, password: "p", session_secret: "s" } })).toThrow(
+      /auth\.username/,
+    );
+    expect(() => config({ auth: { username: "u", password: "", session_secret: "s" } })).toThrow(
+      /auth\.password/,
+    );
+    expect(() => config("auth = false\n")).toThrow(/Invalid auth: must be a table/);
+    expect(() => config("auth = 2026-01-01\n")).toThrow(/Invalid auth: must be a table/);
+  });
+
+  it.each(['"30"', "0", "-5", "inf", "nan"])(
+    "rejects invalid auth.max_age_days (%s) instead of silently issuing 30-day sessions",
+    (badMaxAge) => {
+      expect(() =>
+        config(
+          `[auth]\nusername = "u"\npassword = "p"\nsession_secret = "s"\nmax_age_days = ${badMaxAge}\n`,
+        ),
+      ).toThrow(/auth\.max_age_days/);
+    },
+  );
+
+  it("accepts explicit positive auth.max_age_days", () => {
+    expect(
+      config({ auth: { ...auth, session_secret: "s", max_age_days: 7 } }).auth?.max_age_days,
+    ).toBe(7);
+  });
+});
+
+describe("lenient non-ACP section fallbacks", () => {
+  it("falls back to undefined for malformed server fields while keeping valid ones and proxy errors", () => {
+    expect(
+      config({ server: { remote_uploads_url: 123, restart_command: ["ok", 1] } }).server,
+    ).toEqual({
+      remote_uploads_url: undefined,
+      restart_command: undefined,
+      proxy: undefined,
+    });
+    expect(config({ server: { remote_uploads_url: "", restart_command: "cmd" } }).server).toEqual({
+      remote_uploads_url: undefined,
+      restart_command: undefined,
+      proxy: undefined,
+    });
+    expect(config('server = "invalid"\n').server).toEqual({
+      remote_uploads_url: undefined,
+      restart_command: undefined,
+      proxy: undefined,
+    });
+    expect(config({ server: { remote_uploads_url: "https://cdn.example/u" } }).server).toEqual({
+      remote_uploads_url: "https://cdn.example/u",
+      restart_command: undefined,
+      proxy: undefined,
+    });
+    expect(() => config('[server]\nproxy = "bad"\n')).toThrow(/\[server\.proxy\]/);
+  });
+
+  it.each(["-1", '"14"', "inf", "nan"])(
+    "falls back to default archive_after_days for invalid value %s",
+    (badDays) => {
+      expect(config(`[workspace]\narchive_after_days = ${badDays}\n`).workspace).toEqual({
+        archive_after_days: 14,
+        agent_schedule: false,
+        ...retirementDefaults,
+      });
+    },
+  );
+
+  it("rejects non-table Date for [telemetry]", () => {
+    expect(() => config("telemetry = 2026-01-01\n")).toThrow(/must be a table/);
+  });
+
+  it("sanitizes malformed hosts entries and falls back to default Local host", () => {
+    expect(
+      config(
+        '[hosts.a]\nlabel = 123\n[hosts.b]\nlabel = ""\n[hosts.c]\nlabel = "Custom"\n[hosts]\nd = "not-a-table"\ne = 2026-01-01\n',
+      ).hosts,
+    ).toEqual({
+      a: { label: "a", type: "local" },
+      b: { label: "b", type: "local" },
+      c: { label: "Custom", type: "local" },
+    });
+    expect(config('hosts = "bad"\n').hosts).toEqual({ local: { label: "Local", type: "local" } });
+    expect(config('[hosts]\nonly = "bad"\n').hosts).toEqual({
+      local: { label: "Local", type: "local" },
+    });
+  });
+
+  it("falls back leniently on malformed projects and user fields", () => {
+    const loaded = config(
+      '[projects]\nlead_name = 42\nlead_avatar = "  "\nlead_color = true\nmodel = 99\neffort = ""\n[user]\nname = 123\navatar = "  "\nlanguage = 456\n',
+    );
+    expect(loaded.projects).toEqual({ quota_details_in_context: false });
+    expect(loaded.projects).not.toHaveProperty("model");
+    expect(loaded.projects).not.toHaveProperty("effort");
+    expect(loaded.user).toEqual({ name: "You", avatar: "avatars/header.jpg" });
+    expect(loaded.user).not.toHaveProperty("language");
+    expect(
+      config("user = 2026-01-01\nprojects = 2026-01-01\nworkspace = 2026-01-01\n"),
+    ).toMatchObject({
+      user: { name: "You", avatar: "avatars/header.jpg" },
+      projects: { quota_details_in_context: false },
+      workspace: { archive_after_days: 14, agent_schedule: false, ...retirementDefaults },
+    });
   });
 });

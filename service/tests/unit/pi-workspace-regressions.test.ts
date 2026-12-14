@@ -1,3 +1,4 @@
+import { stubAgy } from "../agy-stub";
 import { deferred } from "./helpers/async";
 import { proxyFixture, postOp, expectPaused } from "./helpers/ccpa-proxy";
 import { performance } from "node:perf_hooks";
@@ -28,7 +29,7 @@ import { connectClient, startSeededServer } from "./helpers/seeded-server";
 import { workspaceCallbacks } from "./helpers/workspace-fixture";
 import type { Message } from "../../src/workspace/types";
 import type { DispatchAttempt, PromptEnvelope, SendReceipt } from "../../src/session/types";
-import { summarizeEvent, summarizeMessage, toWireMessage } from "../../src/workspace/summary";
+import { summarizeEvent, summarizeMessages, wireMessage } from "../../src/workspace/summary";
 import { decideIsolationResume } from "../../src/workspace/dispatcher";
 import { ScheduleStore } from "../../src/workspace/schedule-store";
 import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
@@ -78,6 +79,17 @@ function makeWorkspace(
   const agentMsgs = () => ws.getMessages().filter((m) => m.kind === "agent");
   return { ws, session, agent, registry, agentMsgs };
 }
+
+it("drops recovery completions without a start card, even while a turn is opening", () => {
+  const { session, agentMsgs } = makeWorkspace();
+  session.isRunning = true;
+  session.emit("event", {
+    kind: "subagent_done",
+    content: "",
+    subagent: { taskId: "pi:lost/missing", description: "", status: "stopped" },
+  });
+  expect(agentMsgs()).toEqual([]);
+});
 
 it("refreshes the root clock when only foreground child activity time changes", async () => {
   const h = piHarness(files);
@@ -147,7 +159,7 @@ it("publishes one slow-start reply whether acceptance or output opens it", async
       write();
       expect(restore()).toBe("outcome_unknown");
       expect(agentMsgs()).toEqual([]);
-      const wire = toWireMessage(input);
+      const wire = wireMessage(input);
       expect(wire).not.toHaveProperty("dispatchAttempt");
       expect(wire).not.toHaveProperty("queuedEnvelope");
       expect(wire).toMatchObject({
@@ -338,7 +350,7 @@ function acpHarness(provider: PiProviderAdapter) {
   return piHarness(files, {
     startupModel,
     models: [startupModel],
-    options: { provider, env: { AGY_ACP_BIN: process.execPath, AGY_ACP_CCPA_BASE_URL: undefined } },
+    options: { provider, env: { ...stubAgy(files.tempDir()), AGY_ACP_CCPA_BASE_URL: undefined } },
   });
 }
 
@@ -502,7 +514,7 @@ it("shows transport retries through recovery without mistaking them for model pr
   const { ws } = makeWorkspace(
     {
       onNewMessage: (_, m) => {
-        if (m.kind === "agent") live = structuredClone(toWireMessage(m));
+        if (m.kind === "agent") live = structuredClone(wireMessage(m));
       },
       onStreamEvent: (...args) => {
         const { event, streamAt, retryLabel } = streamEventFrame(...args);
@@ -531,7 +543,7 @@ it("shows transport retries through recovery without mistaking them for model pr
     expect(live.events?.filter((e) => e.kind === "retry").map((e) => e.content)).toEqual(
       label ? [label] : [],
     );
-    expect(summarizeMessage(live as Message)).toEqual(
+    expect(summarizeMessages([live as Message])[0]).toEqual(
       workspaceMessagesFrame(ws, null, 1).messages.at(-1),
     );
     expect(clocks()).toEqual(initial);
@@ -855,7 +867,7 @@ it("publishes and persists an interrupted stream before continuing on a fresh pr
   saveIndex(base, [state.id]);
   closeHistory(base);
   await using live = await startSeededServer(base);
-  const ws = live.server["workspaces"].get(state.id)!;
+  const ws = live.server["registry"].root(state.id)!;
   live.send({ type: "open_workspace", workspaceId: ws.id });
   await live.next("workspace_messages");
   await ws.sendMessage("A");
@@ -968,7 +980,7 @@ it("classifies only the last primary response matching the recorded ACP reply", 
   const model = "gemini-4-neon",
     variant = model + "-high",
     sidecar = "gemini-2.5-flash-lite";
-  provider.bind({}, ".");
+  provider.bind({});
   const begin = () => provider.begin("antigravity-acp", model, [variant]);
   const status = (code: number, requestModel = variant) =>
     observe(stream)(ccpaObservation(stream, requestModel, code, {}));
@@ -1017,13 +1029,14 @@ it("forwards runtime-resolved ACP provider directory and binary path to isolateA
   fs.writeFileSync(entry, "export {};\n");
   const route = privateAcpRoute();
   const startupModel = { provider: "antigravity-acp", id: "gemini-4-neon" };
+  const env = stubAgy(files.tempDir());
   const h = piHarness(files, {
     startupModel,
     models: [startupModel],
     config: { piAntigravityEntryPath: entry },
     options: {
       provider: route.provider,
-      env: { AGY_ACP_BIN: process.execPath, AGY_ACP_CCPA_BASE_URL: undefined },
+      env: { ...env, AGY_ACP_CCPA_BASE_URL: undefined },
     },
   });
   await h.session.send("A");
@@ -1040,25 +1053,25 @@ it("forwards runtime-resolved ACP provider directory and binary path to isolateA
   });
   h.clients[0].event(piFrame("agent_settled"));
   await vi.waitFor(() => expect(isolate).toHaveBeenCalledOnce());
-  expect(isolate).toHaveBeenCalledWith({ providerDir: pkgRoot, binary: process.execPath });
+  expect(isolate).toHaveBeenCalledWith({ providerDir: pkgRoot, binary: env.YAAT_AGY_BIN });
 });
 
 it("parses POSIX/Windows process snapshots and identifies only direct ACP supervisor roots", () => {
   const posixDir = "/Users/Alice Smith/My Packages/acp-provider";
-  const posixBin = "/Users/Alice Smith/My Tools/custom acp launcher";
+  const posixBin = "/Users/Alice Smith/My Tools/agy";
   const posixRows = parsePosixSnapshot(
     [
       "  100     1   100 Ss   /Users/Alice Smith/bin/node /opt/pi/cli.js --mode rpc",
-      `  110   100   100 S    /bin/zsh -c rg ${posixDir}/src/acp/supervisor.mjs`,
+      `  110   100   100 S    /bin/zsh -c rg ${posixDir}/agy-acp-supervisor.mjs`,
       `  111   100   100 S    /bin/cat ${posixDir}/README.md`,
-      `  112   100   100 S    /usr/local/bin/node /tmp/ordinary-tool.mjs --command ${posixBin}`,
+      `  112   100   100 S    /usr/local/bin/node /tmp/ordinary-tool.mjs --command ${posixBin} acp`,
       `  113   100   100 S    ${posixBin} --help`,
       "  120   100   120 Ss   /usr/local/bin/node /opt/jobs/runner.mjs /tmp/job.json",
-      `  121   120   121 Ss   /usr/local/bin/node ${posixDir}/src/acp/supervisor.mjs --command ${posixBin}`,
+      `  121   120   121 Ss   /usr/local/bin/node ${posixDir}/agy-acp-supervisor.mjs --command ${posixBin} acp`,
       `  140   100   140 Z+   `,
-      `  200   100   200 Ss   /Users/Alice Smith/bin/node ${posixDir}/src/acp/supervisor.mjs --command ${posixBin}`,
-      `  201   100   201 Ss   /opt/node_modules/pi-antigravity-acp-provider/src/acp/supervisor.mjs`,
-      "  210   100   210 Ss   /usr/local/bin/node /opt/node_modules/pi-antigravity-acp-provider/src/acp/supervisor.mjs --command /opt/any/bin",
+      `  200   100   200 Ss   /Users/Alice Smith/bin/node ${posixDir}/agy-acp-supervisor.mjs --command ${posixBin} acp`,
+      `  201   100   201 Ss   /opt/yaat/dist/agy-acp-supervisor.mjs`,
+      "  210   100   210 Ss   /usr/local/bin/node /opt/yaat/dist/agy-acp-supervisor.mjs --command /opt/any/bin acp",
     ].join("\r\n"),
     100,
   );
@@ -1066,61 +1079,50 @@ it("parses POSIX/Windows process snapshots and identifies only direct ACP superv
   expect([
     ...identifyAcpRoots(posixRows, 100, { providerDir: posixDir, binary: posixBin }, false),
   ]).toEqual([200]);
-  expect([...identifyAcpRoots(posixRows, 100, {}, false)]).toEqual([210]);
+  expect([...identifyAcpRoots(posixRows, 100, {}, false)]).toEqual([200, 210]);
   expect(() => parsePosixSnapshot("bad line", 100)).toThrow("Could not read process inventory");
   expect(() => parsePosixSnapshot("  100 1 100 S node", 999)).toThrow(
     "Incomplete process inventory",
   );
 
   const winDir = "C:\\Users\\Alice Smith\\Packages\\acp-provider";
-  const winBin = "C:\\Program Files\\My ACP\\launcher.exe";
+  const winBin = "C:\\Program Files\\My ACP\\agy.exe";
   const winRows = parseWindowsSnapshot(
     "\uFEFF" +
       JSON.stringify([
-        { ProcessId: 0, ParentProcessId: 0, Name: "System Idle Process", CommandLine: null },
+        { ProcessId: 0, ParentProcessId: 0, CommandLine: null },
         {
           ProcessId: 10,
           ParentProcessId: 4,
-          Name: "node.exe",
           CommandLine: '"C:\\Program Files\\nodejs\\node.exe" cli.js',
         },
         {
           ProcessId: 20,
           ParentProcessId: 10,
-          Name: "node.exe",
-          CommandLine: `"C:\\Program Files\\nodejs\\node.exe" "${winDir}\\src\\acp\\supervisor.mjs" --command "c:\\program files\\my acp\\launcher" acp`,
+          CommandLine: `"C:\\Program Files\\nodejs\\node.exe" "${winDir}\\agy-acp-supervisor.mjs" --command "c:\\program files\\my acp\\agy" acp`,
         },
         {
           ProcessId: 21,
           ParentProcessId: 10,
-          Name: "launcher.exe",
           CommandLine: `"${winBin}" --help`,
-        },
-        { ProcessId: 30, ParentProcessId: 10, Name: "node.exe", CommandLine: "node sup.cjs" },
-        { ProcessId: 31, ParentProcessId: 30, Name: "node.exe", CommandLine: "node agy.cjs" },
-        {
-          ProcessId: 32,
-          ParentProcessId: 31,
-          Name: "localharness_external.exe",
-          CommandLine: null,
         },
       ]),
     10,
   );
   expect([...identifyAcpRoots(winRows, 10, { providerDir: winDir, binary: winBin }, true)]).toEqual(
-    [20, 30],
+    [20],
   );
   expect(
     parseWindowsSnapshot(
-      JSON.stringify({ ProcessId: 10, ParentProcessId: 4, Name: "node.exe", CommandLine: null }),
+      JSON.stringify({ ProcessId: 10, ParentProcessId: 4, CommandLine: null }),
       10,
     ),
   ).toHaveLength(1);
   expect(() =>
     parseWindowsSnapshot(
       JSON.stringify([
-        { ProcessId: 10, ParentProcessId: 4, Name: "node.exe", CommandLine: "node cli.js" },
-        { ProcessId: 20, ParentProcessId: 10, Name: "node.exe" },
+        { ProcessId: 10, ParentProcessId: 4, CommandLine: "node cli.js" },
+        { ProcessId: 20, ParentProcessId: 10 },
       ]),
       10,
     ),
@@ -1131,7 +1133,7 @@ it("parses POSIX/Windows process snapshots and identifies only direct ACP superv
 it("expands ACP trees across proven ACP groups while excluding shared, sibling-led, and unrelated processes", () => {
   const target = {
     providerDir: "/opt/node_modules/pi-antigravity-acp-provider",
-    binary: "/home/user/.local/bin/yaat-agy-acp",
+    binary: "/home/user/.local/bin/agy",
   };
   const run = (lines: string[], excluded: number, initialGroups: number[] = []) => {
     const rows = parsePosixSnapshot(lines.join("\n"), 100);
@@ -1142,23 +1144,22 @@ it("expands ACP trees across proven ACP groups while excluding shared, sibling-l
     return { owned, groups, acpGroups };
   };
 
-  // Tracks supervisor -> proxy -> unshare -> reparented agy + child MCP, plus a later reparented
-  // member in the proven ACP group (205), while ignoring Pi's foreground tool (110) and runner (120).
+  // Tracks native agy, its MCP child, and a later reparented member of the proven ACP group
+  // while ignoring Pi's foreground tool (110) and runner (120).
   const tree = run(
     [
       "100   1 100 Ss /usr/bin/node /opt/pi/cli.js --mode rpc",
       "110 100 100 S  unshare --user --map-root-user --mount sh -c sleep 10",
       "120 100 120 Ss /usr/bin/node /opt/jobs/runner.mjs",
-      `200 100 200 Ss /usr/bin/node ${target.providerDir}/src/acp/supervisor.mjs --command ${target.binary}`,
-      "201 200 201 Ss /usr/bin/node /home/user/.local/bin/yaat-agy-acp-proxy.mjs",
-      "202 201 201 S  unshare --user --map-root-user --mount --propagation private sh -c mount",
-      "203   1 201 S  /home/user/.local/bin/agy acp --gemini-dir /tmp/g",
+      `200 100 200 Ss /usr/bin/node ${target.providerDir}/agy-acp-supervisor.mjs --command ${target.binary} acp`,
+      "201 200 201 Ss /home/user/.local/bin/agy acp",
+      "203   1 201 S  /usr/bin/node /opt/external-mcp/worker.js",
       "204 203 204 S  /usr/bin/node /opt/external-mcp/server.js",
     ],
     100,
     [100],
   );
-  expect([...tree.owned].sort((a, b) => a - b)).toEqual([200, 201, 202, 203, 204]);
+  expect([...tree.owned].sort((a, b) => a - b)).toEqual([200, 201, 203, 204]);
   expect([...tree.acpGroups].sort((a, b) => a - b)).toEqual([200, 201, 204]);
   expandAcpTree(
     parsePosixSnapshot("100 1 100 Ss pi\n205 1 201 S /home/user/.local/bin/late-child", 100),
@@ -1174,8 +1175,8 @@ it("expands ACP trees across proven ACP groups while excluding shared, sibling-l
     [
       " 50   1  50 Ss /usr/bin/node /opt/yaat/server.cjs",
       "100  50  50 S  /usr/bin/node /opt/pi/cli.js --mode rpc",
-      `200 100  50 S  /usr/bin/node ${target.providerDir}/src/acp/supervisor.mjs --command ${target.binary}`,
-      "201 200 300 S  /usr/bin/node /home/user/.local/bin/yaat-agy-acp-proxy.mjs",
+      `200 100  50 S  /usr/bin/node ${target.providerDir}/agy-acp-supervisor.mjs --command ${target.binary} acp`,
+      "201 200 300 S  /home/user/.local/bin/agy acp",
       "300 100 300 Ss /usr/bin/node /opt/jobs/sibling.mjs",
       "301 300 301 Ss /usr/bin/node /opt/jobs/detached-runner.mjs",
     ],
@@ -1188,21 +1189,19 @@ it("expands ACP trees across proven ACP groups while excluding shared, sibling-l
   // Windows snapshots carry group=0 and expand strictly by parent PID.
   const winRows = parseWindowsSnapshot(
     JSON.stringify([
-      { ProcessId: 100, ParentProcessId: 4, Name: "node.exe", CommandLine: "node cli.js" },
+      { ProcessId: 100, ParentProcessId: 4, CommandLine: "node cli.js" },
       {
         ProcessId: 200,
         ParentProcessId: 100,
-        Name: "node.exe",
         CommandLine:
-          'node "C:\\pi\\pi-antigravity-acp-provider\\src\\acp\\supervisor.mjs" --command "C:\\bin\\agy.exe"',
+          'node "C:\\pi\\pi-antigravity-acp-provider\\agy-acp-supervisor.mjs" --command "C:\\bin\\agy.exe" acp',
       },
       {
         ProcessId: 201,
         ParentProcessId: 200,
-        Name: "agy.exe",
         CommandLine: '"C:\\bin\\agy.exe" acp',
       },
-      { ProcessId: 300, ParentProcessId: 100, Name: "node.exe", CommandLine: "node other.js" },
+      { ProcessId: 300, ParentProcessId: 100, CommandLine: "node other.js" },
     ]),
     100,
   );

@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { it, expect, vi } from "vitest";
+import type { ServerWsMessage } from "../../shared/ws-protocol";
 import { buildFrames, cancelDemoSubagent, DEMO_WS_ID } from "../src/dev/replayFixture";
 import { startReplay } from "../src/dev/replay";
 import type { StreamEvent } from "../src/domain/client";
@@ -56,7 +57,7 @@ it("keeps Demo stream events attached to announced messages and preceding tool o
 });
 
 it("cancels the chosen Demo task with a stopped stream event", () => {
-  const dispatch = vi.fn<(frame: Record<string, unknown>) => void>();
+  const dispatch = vi.fn<(frame: ServerWsMessage) => void>();
   cancelDemoSubagent(dispatch, "demo-sa-run");
   expect(dispatch).toHaveBeenCalledOnce();
   expect(dispatch.mock.calls[0][0]).toMatchObject({
@@ -77,11 +78,11 @@ it("replays server logs with skipped unhandled frames and completes every announ
     .join("\n");
   vi.stubGlobal("window", { location: { search: "" } });
   vi.stubGlobal("fetch", () => Promise.resolve(new Response(log)));
-  const frames: Record<string, unknown>[] = [];
+  const frames: ServerWsMessage[] = [];
   try {
     await startReplay((f) => frames.push(f));
     const announced = frames.filter((f) => f.type === "new_message");
-    expect(announced.map((f) => (f.message as { id: string }).id)).toEqual(["m1", "m2"]);
+    expect(announced.map((f) => f.message.id)).toEqual(["m1", "m2"]);
     expect(frames.filter((f) => f.type === "stream_event").map((f) => f.event)).toMatchObject([
       { content: "hi" },
       { content: " there" },

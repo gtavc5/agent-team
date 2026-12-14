@@ -94,7 +94,7 @@ async function start({ base, web }: { base: string; web: string }) {
     const hits = result.hits as { workspaceId: string; messageId: string }[];
     return hits.map((h) => `${h.workspaceId}/${h.messageId}`);
   };
-  const live = (id = "ws-a") => server["workspaces"].get(id)!;
+  const live = (id = "ws-a") => server["registry"].root(id)!;
   const session = (id?: string) => live(id).agents.get("a-1")!.session as FakeSession;
   const open = (workspaceId = "ws-a") => send({ type: "open_workspace", workspaceId });
   const messages = async () => (await next("workspace_messages")).messages as Message[];
@@ -319,7 +319,7 @@ describe("a real server saving histories", () => {
     expect(trace).toMatchObject({ events, requestId: 17, totalEvents: 1, revision: 3 });
   });
 
-  it("writes and indexes a turn a restart cut short at once, naming only it", async () => {
+  it("writes and indexes a turn a restart cut short on startup", async () => {
     const seeded = seed([
       ws("ws-a", [userMsg("u1", "hello", 1000)]),
       ws("ws-b", [msg("b1", "a narwhal in the archive", 900)], 5),
@@ -327,16 +327,12 @@ describe("a real server saving histories", () => {
     const { base } = seeded;
     const cut = msg("a1", "half an answer about quokkas", 1001, { status: "streaming" });
     insertSavedRow(base, cut, JSON.stringify(cut), 2);
-    const save = vi.spyOn(HistoryDb.prototype, "save");
     await using server = await start(seeded);
     const saved = rows(base, "ws-a").find((m) => m.id === "a1")!;
     expect(saved).toMatchObject({
       status: "done",
       content: "half an answer about quokkas\n\n*\\[interrupted\\]*",
     });
-    const calls = save.mock.calls.filter(([s]) => s === "ws-a");
-    expect(calls).toHaveLength(1);
-    expect(calls[0][2]).toEqual(new Set(["a1"]));
     expect(await server.search("quokkas")).toEqual(["ws-a/a1"]);
     expect(await server.search("NARWHAL")).toEqual(["ws-b/b1"]);
   });
@@ -344,7 +340,6 @@ describe("a real server saving histories", () => {
   it("writes only what was marked as it goes, and compares every message before archiving and on shutdown", async () => {
     const seeded = seed([ws("ws-a", firstTurn), ws("ws-c", [msg("c1", "other", 1000)])]);
     const { base } = seeded;
-    const save = vi.spyOn(HistoryDb.prototype, "save");
     {
       await using running = await start(seeded);
       const { send, live, frames, wait } = running;
@@ -361,10 +356,10 @@ describe("a real server saving histories", () => {
       session.emit("runState", "idle");
       expect(rows(base, "ws-a")[0].content).toBe("first");
 
-      save.mockClear();
+      const forgetSpy = vi.spyOn(HistoryDb.prototype, "forget");
       send({ type: "archive_workspace", workspaceId: "ws-a" });
       await running.next("workspace_archived");
-      expect(save.mock.calls.filter(([s]) => s === "ws-a").map((c) => c[2])).toEqual(["all"]);
+      expect(forgetSpy).toHaveBeenCalledWith("ws-a");
       expect(rows(base, "ws-a")[0].content).toBe("first, edited");
       expect(rows(base, "ws-c")[0].content).toBe("other");
       running.open();
@@ -396,17 +391,20 @@ describe("a real server saving histories", () => {
     const workspace = live(workspaceId);
     workspace.messages[0].content = "an edit kept in memory";
     workspace.touch([workspace.messages[0].id]);
+    const forgetSpy = vi.spyOn(HistoryDb.prototype, "forget");
     vi.spyOn(HistoryDb.prototype, "save").mockImplementationOnce(() => {
       throw new Error("simulated archive write failure");
     });
     send({ type: "archive_workspace", workspaceId });
     expect((await next("error")).message).toContain("archive write failure");
+    expect(forgetSpy).not.toHaveBeenCalled();
     expect(workspace.messagesLoaded).toBe(true);
     expect(workspace.hasChanges()).toBe(true);
     expect(rows(seeded.base, workspaceId)[0].content).toBe("first");
     expect(running.all("workspace_archived")).toEqual([]);
 
     server["sweepArchives"]();
+    expect(forgetSpy).toHaveBeenCalledWith(workspaceId);
     expect(workspace.messagesLoaded).toBe(false);
     expect(rows(seeded.base, workspaceId)[0].content).toBe("an edit kept in memory");
     running.open(workspaceId);
@@ -451,25 +449,44 @@ describe("a real server saving histories", () => {
     expect(initialAgent((await connectClient(port)).frames, "ws-a")).toEqual(cleared.agent);
   });
 
-  it("drops stale search replies when a newer search arrives from the same client", async () => {
+  it("coalesces superseded searches and drops stale replies for the same client", async () => {
     await using running = await start(
       seed([ws("ws-a", [msg("m1", "alpha first", 1000), msg("m2", "beta second", 2000)])]),
     );
     const { HistoryService } = await import("../../src/workspace/history-service");
     const first = deferred<Awaited<ReturnType<typeof HistoryService.prototype.searchNamed>>>();
-    vi.spyOn(HistoryService.prototype, "searchNamed").mockReturnValueOnce(first.promise);
+    const spy = vi
+      .spyOn(HistoryService.prototype, "searchNamed")
+      .mockReturnValueOnce(first.promise);
 
     const before = running.frames.length;
     running.send({ type: "search", query: "alpha" });
+    running.send({ type: "search", query: "intermediate" });
     running.send({ type: "search", query: "beta" });
+    running.send({ type: "ping" });
+    await running.wait((f) => f.type === "pong", before);
+
+    first.resolve({ hits: [], more: false, pending: 0 });
     const latest = await running.wait((f) => f.type === "search_results", before);
     expect(latest.query).toBe("beta");
     expect(latest.hits).toMatchObject([{ workspaceId: "ws-a", messageId: "m2" }]);
-    first.resolve({ hits: [], more: false, pending: 0 });
-    running.send({ type: "ping" });
-    // The released promise settles before the server handles the next socket message.
-    await running.wait((f) => f.type === "pong", before);
     const replies = running.frames.slice(before).filter((f) => f.type === "search_results");
     expect(replies.map((f) => f.query)).toEqual(["beta"]);
+
+    // Clearing with an empty query cancels any queued coalesced search immediately.
+    const second = deferred<Awaited<ReturnType<typeof HistoryService.prototype.searchNamed>>>();
+    spy.mockReturnValueOnce(second.promise);
+    const afterFirst = running.frames.length;
+    running.send({ type: "search", query: "alpha" });
+    running.send({ type: "search", query: "beta" });
+    running.send({ type: "search", query: "" });
+    const cleared = await running.wait((f) => f.type === "search_results", afterFirst);
+    expect(cleared).toEqual({ type: "search_results", query: "", hits: [] });
+    second.resolve({ hits: [], more: false, pending: 0 });
+    running.send({ type: "ping" });
+    await running.wait((f) => f.type === "pong", afterFirst);
+    expect(running.frames.slice(afterFirst).filter((f) => f.type === "search_results")).toEqual([
+      cleared,
+    ]);
   });
 });

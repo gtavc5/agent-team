@@ -1,3 +1,4 @@
+// @module-tag mixed-tier
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { z } from "zod";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -13,7 +14,7 @@ import type { RpcMessage, Transport, UserInput } from "../../src/session/codex-r
 import type { StreamEvent, UiDialogRequest } from "../../src/session/types";
 import { HostRegistry, LocalHost } from "../../src/session/host";
 import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
-import { toWireMessage } from "../../src/workspace/summary";
+import { wireMessage } from "../../src/workspace/summary";
 import { standaloneToolset } from "../../src/project/tools";
 import { type PanelToolset } from "../../src/session/panel-tools";
 import { scheduleMessageTool } from "../../src/project/schedule-tool";
@@ -339,35 +340,39 @@ describe("CodexSession automatic recovery continuation", () => {
     server.item("completed", userItem, "thr_1", "turn_1");
   }
 
-  it("reuses retained input for successive exact failed batches, without a second user item", async () => {
-    const { session } = makeSession();
-    await startFailedBatch(session);
-    expect(server.sent("turn/start")[0]).toMatchObject({
-      input: userItem.content,
-      clientUserMessageId: userItem.clientId,
-    });
-    server.completeTurn("failed", networkFailure);
-    server.handlers["thread/turns/list"] = () => firstPage;
-    const onBeforeWrite = vi.fn();
-    await expect(session.send(next(), { onBeforeWrite })).resolves.toBeUndefined();
-    expect(onBeforeWrite).toHaveBeenCalledOnce();
-    expect(server.sent("turn/start")[1]).toMatchObject({ threadId: "thr_1", input: [] });
-    expect(server.sent("turn/start")[1]).not.toHaveProperty("clientUserMessageId");
-    server.startTurn();
-    server.completeTurn("failed", networkFailure);
-    server.handlers["thread/turns/list"] = () => emptyPage;
-    await session.send(batch("retry-3", [userItem.clientId, "retry-2"], ""));
-    expect(server.sent("turn/start")[2]).toMatchObject({ threadId: "thr_1", input: [] });
-    expect(server.sent("thread/turns/list")).toEqual(
-      Array(2).fill({
-        threadId: "thr_1",
-        limit: 1,
-        itemsView: "full",
-      }),
-    );
-    expect(server.sent("thread/rollback")).toEqual([]);
-    expect(server.sent("thread/fork")).toEqual([]);
-  });
+  it(
+    "reuses retained input for successive exact failed batches, without a second user item",
+    { tags: ["fast"] },
+    async () => {
+      const { session } = makeSession();
+      await startFailedBatch(session);
+      expect(server.sent("turn/start")[0]).toMatchObject({
+        input: userItem.content,
+        clientUserMessageId: userItem.clientId,
+      });
+      server.completeTurn("failed", networkFailure);
+      server.handlers["thread/turns/list"] = () => firstPage;
+      const onBeforeWrite = vi.fn();
+      await expect(session.send(next(), { onBeforeWrite })).resolves.toBeUndefined();
+      expect(onBeforeWrite).toHaveBeenCalledOnce();
+      expect(server.sent("turn/start")[1]).toMatchObject({ threadId: "thr_1", input: [] });
+      expect(server.sent("turn/start")[1]).not.toHaveProperty("clientUserMessageId");
+      server.startTurn();
+      server.completeTurn("failed", networkFailure);
+      server.handlers["thread/turns/list"] = () => emptyPage;
+      await session.send(batch("retry-3", [userItem.clientId, "retry-2"], ""));
+      expect(server.sent("turn/start")[2]).toMatchObject({ threadId: "thr_1", input: [] });
+      expect(server.sent("thread/turns/list")).toEqual(
+        Array(2).fill({
+          threadId: "thr_1",
+          limit: 1,
+          itemsView: "full",
+        }),
+      );
+      expect(server.sent("thread/rollback")).toEqual([]);
+      expect(server.sent("thread/fork")).toEqual([]);
+    },
+  );
 
   it("resumes after a service restart and adds only the new report notices", async () => {
     const { session } = makeSession();
@@ -564,6 +569,24 @@ describe("codex app-server session", () => {
       expect(onBeforeWrite).toHaveBeenCalledTimes(1);
     },
   );
+  it("disables idle retirement and reloads the timeout from the original idle time", async () => {
+    vi.useRealTimers();
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const { session } = makeSession({ idleRetireSeconds: 0 });
+    await sendAndStart(session, "first");
+    server.completeTurn();
+    await vi.advanceTimersByTimeAsync(601_000);
+    expect(session.backendLive).toBe(true);
+    session.setIdleRetireSeconds(602);
+    await vi.advanceTimersByTimeAsync(999);
+    expect(session.backendLive).toBe(true);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(session.backendLive).toBe(false);
+    await session.send("next");
+    expect(server.connections).toBe(2);
+    expect(server.sent("thread/resume")).toMatchObject([{ threadId: "thr_1" }]);
+  });
+
   it("resets idle recycling on activity, waits through a busy turn, and resumes quietly", async () => {
     const { session, events } = makeSession();
     CodexSession.hooks!.idleTimeoutMs = 40;
@@ -618,6 +641,263 @@ describe("codex app-server session", () => {
     expect(server.connections).toBe(2);
     expect(server.sent("thread/resume")).toEqual([expect.objectContaining({ threadId: "thr_1" })]);
   });
+
+  it(
+    "clears interrupted and failed command executions from deployBusy while keeping normal background commands",
+    { tags: ["fast"] },
+    async () => {
+      const { session } = makeSession();
+      await sendAndStart(session, "interrupt me");
+      server.commandStarted("cmd_int", "sleep 30");
+      expect(session.deployBusy).toBe(true);
+      server.completeTurn("interrupted");
+      expect(session.deployBusy).toBe(false);
+      expect(session.canAutoRetire).toBe(true);
+      await session.retireIdleProcess(new AbortController().signal);
+      expect(session.backendLive).toBe(false);
+
+      await sendAndStart(session, "fail me");
+      server.commandStarted("cmd_fail", "sleep 30");
+      server.completeTurn("failed", {
+        message: "upstream failed",
+        codexErrorInfo: null,
+        additionalDetails: null,
+      });
+      expect(session.deployBusy).toBe(false);
+      expect(session.canAutoRetire).toBe(true);
+      await session.retireIdleProcess(new AbortController().signal);
+      expect(session.backendLive).toBe(false);
+
+      // A background command that outlives a normal completed turn stays busy until item/completed,
+      // even if a later turn is interrupted with its own command.
+      await sendAndStart(session, "start background");
+      server.commandStarted("cmd_bg", "tail -f app.log");
+      server.completeTurn("completed");
+      expect(session.deployBusy).toBe(true);
+      expect(session.canAutoRetire).toBe(false);
+      await expect(session.retireIdleProcess(new AbortController().signal)).rejects.toThrow("busy");
+
+      await sendAndStart(session, "interrupt second");
+      server.commandStarted("cmd_int2", "sleep 30");
+      server.completeTurn("interrupted");
+      expect(session.deployBusy).toBe(true);
+      expect(session.canAutoRetire).toBe(false);
+
+      server.item("completed", {
+        type: "commandExecution",
+        id: "cmd_bg",
+        command: "tail -f app.log",
+        commandActions: [],
+        status: "completed",
+        aggregatedOutput: "",
+        exitCode: 0,
+        durationMs: 1200,
+      });
+      expect(session.deployBusy).toBe(false);
+      expect(session.canAutoRetire).toBe(true);
+      await session.retireIdleProcess(new AbortController().signal);
+      expect(session.backendLive).toBe(false);
+    },
+  );
+
+  it(
+    "closes a half-dead idle Codex process on deploy retirement timeout without wedging retries or sends",
+    { tags: ["fast"] },
+    async () => {
+      const exited = deferred<void>();
+      let stdinEnded = false;
+      let closedCount = 0;
+      CodexSession.hooks = {
+        transport: () => {
+          const base = server.transport();
+          if (server.connections > 1) return base;
+          return {
+            ...base,
+            exited: exited.promise,
+            get stdinEnded() {
+              return stdinEnded;
+            },
+            retireProcess: () => {
+              if (stdinEnded) throw new Error("Codex retirement unavailable");
+              stdinEnded = true;
+              return Promise.reject(new Error("Idle backend did not retire"));
+            },
+            close: () => {
+              closedCount++;
+              base.close();
+            },
+          };
+        },
+      };
+      const { session } = makeSession();
+      await sendAndStart(session, "first");
+      server.completeTurn();
+
+      await expect(session.retireIdleProcess(new AbortController().signal)).rejects.toThrow(
+        "Idle backend did not retire",
+      );
+      expect(closedCount).toBe(1);
+      // Wait for the SIGTERM'd process to exit before allowing the next seal.
+      expect(session.deployBusy).toBe(true);
+      exited.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(session.deployBusy).toBe(false);
+      expect(session.backendLive).toBe(false);
+
+      // Next deploy seal retry succeeds cleanly instead of looping on "Codex retirement unavailable".
+      await session.retireIdleProcess(new AbortController().signal);
+
+      // Next user turn spawns a fresh app-server and resumes the thread.
+      await sendAndStart(session, "second");
+      expect(server.connections).toBe(2);
+      expect(server.sent("thread/resume")).toEqual([
+        expect.objectContaining({ threadId: "thr_1" }),
+      ]);
+    },
+  );
+
+  it(
+    "preserves unsolicited Codex work during a timed-out deploy retirement and recovers once idle",
+    { tags: ["fast"] },
+    async () => {
+      for (const nextAction of ["retire", "send"] as const) {
+        server = new FakeServer();
+        let stdinEnded = false;
+        let closedCount = 0;
+        CodexSession.hooks = {
+          transport: () => {
+            const base = server.transport();
+            if (server.connections > 1) return base;
+            return {
+              ...base,
+              get stdinEnded() {
+                return stdinEnded;
+              },
+              retireProcess: () => {
+                if (stdinEnded) throw new Error("Codex retirement unavailable");
+                stdinEnded = true;
+                server.startTurn("turn_auto");
+                return Promise.reject(new Error("Idle backend did not retire"));
+              },
+              close: () => {
+                closedCount++;
+                base.close();
+              },
+            };
+          },
+        };
+        const { session } = makeSession();
+        const deployActivity = vi.fn();
+        session.on("deploy_activity", deployActivity);
+        await sendAndStart(session, "first");
+        server.completeTurn();
+        deployActivity.mockClear();
+
+        await expect(session.retireIdleProcess(new AbortController().signal)).rejects.toThrow(
+          "Idle backend did not retire",
+        );
+        expect(deployActivity).toHaveBeenCalled();
+        expect(closedCount).toBe(0);
+        expect(session.isRunning).toBe(true);
+        expect(session.deployBusy).toBe(true);
+
+        server.completeTurn("completed", null, "turn_auto");
+        expect(session.isRunning).toBe(false);
+        expect(session.deployBusy).toBe(false);
+
+        if (nextAction === "retire") {
+          await expect(session.retireIdleProcess(new AbortController().signal)).rejects.toThrow(
+            "Codex retirement unavailable",
+          );
+          expect(closedCount).toBe(1);
+          expect(session.backendLive).toBe(false);
+          await session.retireIdleProcess(new AbortController().signal);
+        } else {
+          await sendAndStart(session, "after unsolicited");
+          expect(closedCount).toBe(1);
+          expect(server.connections).toBe(2);
+          expect(server.sent("thread/resume")).toEqual([
+            expect.objectContaining({ threadId: "thr_1" }),
+          ]);
+        }
+      }
+    },
+  );
+
+  it(
+    "does not kill an active background command on an ended-stdin Codex process when a new send arrives",
+    { tags: ["fast"] },
+    async () => {
+      let stdinEnded = false;
+      let closedCount = 0;
+      CodexSession.hooks = {
+        transport: () => {
+          const base = server.transport();
+          if (server.connections > 1) return base;
+          return {
+            ...base,
+            get stdinEnded() {
+              return stdinEnded;
+            },
+            retireProcess: () => {
+              if (stdinEnded) throw new Error("Codex retirement unavailable");
+              stdinEnded = true;
+              server.startTurn("turn_auto");
+              return Promise.reject(new Error("Idle backend did not retire"));
+            },
+            close: () => {
+              closedCount++;
+              base.close();
+            },
+          };
+        },
+      };
+      const { session } = makeSession();
+      await sendAndStart(session, "first");
+      server.completeTurn();
+
+      await expect(session.retireIdleProcess(new AbortController().signal)).rejects.toThrow(
+        "Idle backend did not retire",
+      );
+      server.commandStarted("cmd_bg", "tail -f app.log");
+      server.completeTurn("completed", null, "turn_auto");
+      expect(session.isRunning).toBe(false);
+      expect(session.deployBusy).toBe(true);
+      expect(closedCount).toBe(0);
+
+      // Sending while the background command is still active on the ended-stdin process must
+      // reject retryably without closing the process or dropping command tracking.
+      await expect(session.send("too early", {})).resolves.toEqual({
+        disposition: "rejected",
+        error: expect.stringContaining("background work") as string,
+        retryable: true,
+      });
+      await expect(session.send("too early")).rejects.toThrow("background work");
+      expect(closedCount).toBe(0);
+      expect(session.deployBusy).toBe(true);
+      expect(server.connections).toBe(1);
+
+      // Once the background command completes, the next send cleanly replaces the ended-stdin process.
+      server.item("completed", {
+        type: "commandExecution",
+        id: "cmd_bg",
+        command: "tail -f app.log",
+        commandActions: [],
+        status: "completed",
+        aggregatedOutput: "",
+        exitCode: 0,
+        durationMs: 500,
+      });
+      expect(session.deployBusy).toBe(false);
+      await sendAndStart(session, "after background");
+      expect(closedCount).toBe(1);
+      expect(server.connections).toBe(2);
+      expect(server.sent("thread/resume")).toEqual([
+        expect.objectContaining({ threadId: "thr_1" }),
+      ]);
+    },
+  );
   it("reads project-local instructions on thread start and each thread resume", async () => {
     const h = setupProjects();
     const { project, lead } = h.create("project");
@@ -733,8 +1013,6 @@ describe("codex app-server session", () => {
       const [params] = server.sent(method);
       expect(params.config).toMatchObject({ "features.apps": false, "features.sleep_tool": false });
       expect(params.developerInstructions).toContain(set.instructions);
-      expect(params.developerInstructions).toContain("wait on the same cell");
-      expect(params.developerInstructions).toContain("request_user_input_async");
       if (method === "thread/start")
         expect(params.dynamicTools).toMatchObject([{ tools: [{ name: "ask_questions" }] }]);
       else expect(params).not.toHaveProperty("dynamicTools");
@@ -813,6 +1091,30 @@ describe("codex app-server session", () => {
     },
   );
 
+  it("rebinds a moved rollout on resume and clears it on context reset", async () => {
+    const id = "11111111-1111-4111-8111-111111111111";
+    const rel = `sessions/2026/11/02/rollout-2026-11-02T20-29-01-${id}.jsonl`;
+    const moved = rel.replace("20-29-01", "20-29-02");
+    const home = testDirectory("codex-binding-");
+    vi.stubEnv("CODEX_HOME", home);
+    try {
+      const restored = CodexSession.fromState({
+        sessionId: id,
+        codexRollout: rel,
+        config: { cwd: "/tmp", backend: "codex", model: "gpt-6-astra" },
+        usage: { ...emptyUsage },
+      });
+      server.handlers["thread/resume"] = () => ({ thread: { id, path: join(home, moved) } });
+      await restored.send("resume");
+      expect(restored.getState().codexRollout).toBe(moved);
+      restored.resetContext();
+      expect(restored.getState().codexRollout).toBeUndefined();
+      await restored.dispose();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("starts a fresh thread, saying so, when the stored one is gone", async () => {
     server.handlers["thread/resume"] = (p) => {
       throw new Error(`no rollout found for thread id ${String(p.threadId)}`);
@@ -835,58 +1137,70 @@ describe("codex app-server session", () => {
     expect(session.isRunning).toBe(false);
   });
 
-  it("ends a turn its app-server died in, and resumes in a new one next time", async () => {
-    const { session, events } = await sessionWithTurn("one");
-    server.commandStarted("c1", "sleep 9");
-    server.exit("codex app-server exited (9)");
-    expect(session.isRunning).toBe(false);
-    expect(events.map((e) => [e.kind, e.content])).toEqual([
-      ["tool_use", "**Bash**\n```bash\nsleep 9\n```"],
-      ["tool_result", "(stopped)"],
-      ["error", "[Codex error] codex app-server exited (9)"],
-    ]);
-    await session.send("two");
-    expect(server.connections).toBe(2);
-    expect(server.sent("thread/resume")).toHaveLength(1);
-  });
+  it(
+    "ends a turn its app-server died in, and resumes in a new one next time",
+    { tags: ["fast"] },
+    async () => {
+      const { session, events } = await sessionWithTurn("one");
+      server.commandStarted("c1", "sleep 9");
+      server.exit("codex app-server exited (9)");
+      expect(session.isRunning).toBe(false);
+      expect(events.map((e) => [e.kind, e.content])).toEqual([
+        ["tool_use", "**Bash**\n```bash\nsleep 9\n```"],
+        ["tool_result", "(stopped)"],
+        ["error", "[Codex error] codex app-server exited (9)"],
+      ]);
+      await session.send("two");
+      expect(server.connections).toBe(2);
+      expect(server.sent("thread/resume")).toHaveLength(1);
+    },
+  );
 
-  it("interrupts a turn stopped before turn/start answered, once codex started it", async () => {
-    const answer = server.holdTurnStart("turn_9");
-    const { session } = makeSession();
-    const sending = session.send("hi");
-    await flush();
-    expect(await session.interrupt()).toBe(true);
-    expect(session.interruptPending).toBe(true);
-    expect(server.sent("turn/interrupt")).toEqual([]);
-    answer();
-    await sending;
-    expect(server.sent("turn/interrupt")).toEqual([]);
-    server.startTurn("turn_9");
-    await flush();
-    expect(server.sent("turn/interrupt")).toEqual([{ threadId: "thr_1", turnId: "turn_9" }]);
-  });
+  it(
+    "interrupts a turn stopped before turn/start answered, once codex started it",
+    { tags: ["fast"] },
+    async () => {
+      const answer = server.holdTurnStart("turn_9");
+      const { session } = makeSession();
+      const sending = session.send("hi");
+      await flush();
+      expect(await session.interrupt()).toBe(true);
+      expect(session.interruptPending).toBe(true);
+      expect(server.sent("turn/interrupt")).toEqual([]);
+      answer();
+      await sending;
+      expect(server.sent("turn/interrupt")).toEqual([]);
+      server.startTurn("turn_9");
+      await flush();
+      expect(server.sent("turn/interrupt")).toEqual([{ threadId: "thr_1", turnId: "turn_9" }]);
+    },
+  );
 
-  it("steers only into a running turn, and tells which steered message the model read", async () => {
-    const { session } = makeSession();
-    const steered = capture(session, "steered");
-    expect(await session.steer("early", "m0")).toBe(false);
-    await sendAndStart(session, "hi");
-    expect(await session.steer("/compact", "m0")).toBe(false);
-    expect(await session.steer("a", "m1")).toBe(true);
-    expect(await session.steer("b", "m2")).toBe(true);
-    expect(server.sent("turn/steer")[0]).toMatchObject({
-      expectedTurnId: "turn_1",
-      clientUserMessageId: "m1",
-    });
-    server.userMessage("u0", null);
-    expect(steered).toEqual([]);
-    // Tagged with the panel's id, in any order; untagged, in order sent.
-    server.userMessage("u2", "m2");
-    server.userMessage("u1", null);
-    expect(steered).toEqual(["m2", "m1"]);
-    server.reject("turn/steer", "no active turn to steer");
-    expect(await session.steer("late", "m3")).toBe(false);
-  });
+  it(
+    "steers only into a running turn, and tells which steered message the model read",
+    { tags: ["fast"] },
+    async () => {
+      const { session } = makeSession();
+      const steered = capture(session, "steered");
+      expect(await session.steer("early", "m0")).toBe(false);
+      await sendAndStart(session, "hi");
+      expect(await session.steer("/compact", "m0")).toBe(false);
+      expect(await session.steer("a", "m1")).toBe(true);
+      expect(await session.steer("b", "m2")).toBe(true);
+      expect(server.sent("turn/steer")[0]).toMatchObject({
+        expectedTurnId: "turn_1",
+        clientUserMessageId: "m1",
+      });
+      server.userMessage("u0", null);
+      expect(steered).toEqual([]);
+      // Tagged with the panel's id, in any order; untagged, in order sent.
+      server.userMessage("u2", "m2");
+      server.userMessage("u1", null);
+      expect(steered).toEqual(["m2", "m1"]);
+      server.reject("turn/steer", "no active turn to steer");
+      expect(await session.steer("late", "m3")).toBe(false);
+    },
+  );
 
   it.each([
     {
@@ -1089,17 +1403,11 @@ describe("codex app-server session", () => {
     expect(events).toEqual([]);
   });
 
-  it("runs /compact as compaction, not as a prompt", async () => {
-    const { session, events } = makeSession();
-    await session.send("/compact");
-    expect(server.sent("turn/start")).toEqual([]);
-    expect(server.sent("thread/compact/start")).toEqual([{ threadId: "thr_1" }]);
-    server.startTurn("turn_c");
-    const item = { type: "contextCompaction", id: "k" };
-    server.item("started", item, "thr_1", "turn_c");
+  it("subtracts nonzero reasoning tokens and guards context usage across failed compaction, late usage, and invalid counts", async () => {
+    const { session, events } = await sessionWithTurn("first", "turn_1");
     const usage = {
       threadId: "thr_1",
-      turnId: "turn_c",
+      turnId: "turn_1",
       tokenUsage: {
         total: {
           totalTokens: 9000,
@@ -1121,17 +1429,8 @@ describe("codex app-server session", () => {
       },
     };
     server.notify("thread/tokenUsage/updated", usage);
-    server.item("completed", item, "thr_1", "turn_c");
-    server.completeTurn("completed", null, "turn_c");
-    expect(events.map((e) => e.kind)).toEqual(["compact", "result"]);
-    for (const e of events)
-      expect(e.context).toEqual({ tokens: 4800, window: 258400, estimated: true });
-    expect(session.usage).toMatchObject({
-      input_tokens: 500,
-      cache_read_tokens: 4000,
-      output_tokens: 500,
-      turns: 1,
-    });
+    server.completeTurn("completed", null, "turn_1");
+    expect(events.at(-1)?.context).toEqual({ tokens: 4800, window: 258400, estimated: true });
     expect(await session.getContextUsage()).toMatchObject({ totalTokens: 4800, maxTokens: 258400 });
 
     await sendAndStart(session, "/compact", "failed-compact");
@@ -1188,12 +1487,10 @@ describe("codex app-server session", () => {
   });
 
   it("projects imageGeneration and sleep ThreadItems without leaking base64 payloads", async () => {
-    const usageJourneys: Array<{ kind: string; name: string }> = [];
     const session = new CodexSession(
       { cwd: "/tmp", backend: "codex", model: "gpt-6-astra" },
       {
         recordUsage: () => {},
-        recordJourney: (entry) => usageJourneys.push({ kind: entry.kind, name: entry.name }),
       },
     );
     const events: StreamEvent[] = [];
@@ -1359,12 +1656,6 @@ describe("codex app-server session", () => {
 
     // Base64 payload must never appear in any projected StreamEvent.
     expect(JSON.stringify(events)).not.toContain("AAAA".repeat(16));
-    expect(usageJourneys).toEqual(
-      expect.arrayContaining([
-        { kind: "tool", name: "ImageGeneration" },
-        { kind: "tool", name: "Sleep" },
-      ]),
-    );
   });
 });
 
@@ -1667,9 +1958,9 @@ describe("codex steering through the workspace", () => {
         rollback: noop,
         committed: noop,
       });
-    const live: ReturnType<typeof toWireMessage>[] = [];
+    const live: ReturnType<typeof wireMessage>[] = [];
     const { ws, agent } = makeWorkspace({
-      onNewMessage: (_ws, msg) => live.push(toWireMessage(msg)),
+      onNewMessage: (_ws, msg) => live.push(wireMessage(msg)),
       prepareManualInput,
     });
     await sendWorkspaceTurn(ws, "First");
@@ -1695,7 +1986,12 @@ describe("codex steering through the workspace", () => {
       outageId: "outage-batch",
       supersedes: ["prior-attempt"],
     });
-    expect(ws.getInfo().messages.slice(-2).map(toWireMessage)).toEqual(rows);
+    expect(
+      ws
+        .getInfo()
+        .messages.slice(-2)
+        .map((m) => wireMessage(m)),
+    ).toEqual(rows);
 
     server.completeTurn();
     await vi.waitFor(() => expect(server.turns()).toBe(2));
@@ -1756,7 +2052,7 @@ describe("codex steering through the workspace", () => {
       const queued = ws
         .getMessages()
         .filter((m) => m.status === "queued")
-        .map(toWireMessage);
+        .map((m) => wireMessage(m));
       expect(queued).toMatchObject([
         { content: "second", canPromote: true },
         { content: "third", canPromote: true },

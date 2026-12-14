@@ -8,7 +8,7 @@
   background: var(--bg-tertiary);
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  transition: opacity var(--motion-quick) var(--ease-out);
+  transition: opacity var(--motion-fast) var(--ease-out);
   @starting-style {
     opacity: 0;
   }
@@ -37,7 +37,7 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  transition: opacity var(--motion-quick) var(--ease-out);
+  transition: opacity var(--motion-fast) var(--ease-out);
   @starting-style {
     opacity: 0;
   }
@@ -59,8 +59,8 @@
   overflow-y: auto;
   box-shadow: var(--shadow-elevated);
   transition:
-    opacity var(--motion-quick) var(--ease-out),
-    scale var(--motion-quick) var(--ease-spring);
+    opacity var(--motion-fast) var(--ease-out),
+    scale var(--motion-fast) var(--ease-out);
   @starting-style {
     opacity: 0;
     scale: 0.98;
@@ -71,35 +71,6 @@
 }
 .dialog-codex-setup {
   max-width: min(440px, calc(100vw - 24px));
-}
-.usage-dialog {
-  position: relative;
-  width: 960px;
-  max-width: calc(100vw - 24px);
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-  --usage-input: var(--accent-hover);
-  --usage-cacheRead: var(--success);
-  --usage-cacheWrite: var(--purple);
-  --usage-output: var(--warning);
-}
-.usage-dialog .dialog-title {
-  font-size: var(--fs-name);
-  color: var(--text-strong);
-}
-.usage-dialog .usage-body {
-  overflow-y: auto;
-  min-height: 0;
-}
-.usage-notice {
-  margin: 8px 0;
-}
-.usage-dialog .usage-actions {
-  flex-shrink: 0;
-  flex-wrap: wrap;
-  align-items: center;
-  margin-top: 12px;
 }
 .dialog-title {
   font-size: 15px;
@@ -129,7 +100,7 @@
     padding: 7px 10px;
     font-size: 13px;
     outline: none;
-    transition: border-color var(--motion-quick) var(--ease-out);
+    transition: border-color var(--motion-fast) var(--ease-out);
     &:focus {
       border-color: var(--focus-ring);
     }
@@ -356,7 +327,7 @@
   color: var(--warning);
   box-shadow: var(--shadow-elevated);
   font-size: var(--fs-text);
-  transition: opacity var(--motion-quick) var(--ease-out);
+  transition: opacity var(--motion-fast) var(--ease-out);
   @starting-style {
     opacity: 0;
   }
@@ -392,8 +363,8 @@
   margin-right: auto;
 }
 .lightbox-overlay {
-  background: rgb(14 16 20 / 88%);
-  backdrop-filter: blur(8px);
+  background: light-dark(rgb(246 248 252 / 88%), rgb(12 14 19 / 86%));
+  backdrop-filter: blur(18px) saturate(165%);
 }
 .lightbox {
   display: flex;
@@ -408,12 +379,12 @@
   gap: 12px;
   flex-shrink: 0;
   padding: calc(10px + env(safe-area-inset-top, 0px)) 16px 8px 20px;
-  color: var(--on-photo);
+  color: var(--text-primary);
 }
 .lightbox-title {
   flex: 1;
   font-size: var(--fs-text);
-  color: rgb(255 255 255 / 84%);
+  color: var(--text-secondary);
 }
 .lightbox-actions {
   display: flex;
@@ -428,17 +399,14 @@
   min-height: 30px;
   padding: 0 12px;
   font-size: var(--fs-meta);
-  color: var(--on-photo);
+  color: var(--text-primary);
   text-decoration: none;
-  background: rgb(255 255 255 / 8%);
-  border: 1px solid rgb(255 255 255 / 20%);
+  background: var(--bg-hover);
+  border: 1px solid var(--island-border);
   border-radius: var(--radius-sm);
   &:hover:not(:disabled) {
-    background: rgb(255 255 255 / 16%);
-    border-color: rgb(255 255 255 / 34%);
-  }
-  &:focus-visible {
-    outline-color: var(--on-photo);
+    background: var(--bg-hover-strong);
+    border-color: var(--border-strong);
   }
 }
 .lightbox-close {
@@ -461,19 +429,13 @@
   height: auto;
   object-fit: contain;
   border-radius: var(--radius);
-  box-shadow: 0 16px 48px rgb(0 0 0 / 45%);
+  box-shadow: 0 18px 44px light-dark(rgb(15 23 42 / 18%), rgb(0 0 0 / 52%));
   transition:
-    opacity var(--motion-quick) var(--ease-out),
-    scale var(--motion-quick) var(--ease-spring);
+    opacity var(--motion-fast) var(--ease-out),
+    scale var(--motion-fast) var(--ease-out);
   @starting-style {
     opacity: 0;
     scale: 0.985;
-  }
-}
-
-@media (max-width: 680px) {
-  .usage-dialog {
-    padding: 14px;
   }
 }
 

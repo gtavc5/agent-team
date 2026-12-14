@@ -440,7 +440,6 @@ describe("App shell localization", () => {
         config: {
           ...initFrame([]).config,
           user: { name: "User", avatar: "👤", language: "简体中文" },
-          archiveAfterDays: 7,
         },
       },
     );
@@ -463,15 +462,13 @@ describe("App shell localization", () => {
       "还有 1 个会话等待你的回复",
     );
     expect(screen.getByRole("button", { name: "打开会话" })).toBeTruthy();
-    expect(container.querySelector(".panel-header .sealed-badge")!.textContent).toBe(
+    expect(container.querySelector(".chat-header .sealed-badge")!.textContent).toBe(
       "已封存（只读）",
     );
     expect(container.querySelector(".sealed-banner")!.textContent).toBe(
       "此项目已封存。历史记录、目标、问题和笔记均为只读。 原因：done",
     );
-    expect(container.querySelector(".archived-banner")!.textContent).toContain(
-      "已于3天前归档，空闲已超过 7 天。发送消息即可恢复。",
-    );
+    expect(container.querySelector(".archived-banner")!.textContent).toContain("已归档（3天前）。");
     expect(container.querySelector(".empty-state")!.textContent).toBe("发送消息以开始工作。");
     expect(container.querySelector("textarea")!.getAttribute("placeholder")).toBe(
       "项目已封存（只读）",
@@ -488,12 +485,10 @@ describe("App shell localization", () => {
       "1 other session waiting for your response",
     );
     expect(screen.getByRole("button", { name: "Open session" })).toBeTruthy();
-    expect(container.querySelector(".panel-header .sealed-badge")!.textContent).toBe(
+    expect(container.querySelector(".chat-header .sealed-badge")!.textContent).toBe(
       "Sealed (read-only)",
     );
-    expect(container.querySelector(".archived-banner")!.textContent).toContain(
-      "Archived 3d ago, idle for over 7 days. Sending a message restores it.",
-    );
+    expect(container.querySelector(".archived-banner")!.textContent).toContain("Archived 3d ago.");
     expect(container.querySelector(".empty-state")!.textContent).toBe(
       "Send a message to start working.",
     );

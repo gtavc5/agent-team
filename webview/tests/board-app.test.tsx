@@ -1,7 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { act, fireEvent, screen } from "@testing-library/react";
 import type { Project } from "../src/domain/client";
-import * as telemetry from "../src/ui/telemetry";
 import { issue, issueModule } from "./helpers/board";
 import { agent, message, newMessageFrame, objective } from "./helpers/fixtures";
 import {
@@ -38,7 +37,7 @@ const textarea = () => document.querySelector("textarea") as HTMLTextAreaElement
 const type = (text: string) => fireEvent.change(textarea(), { target: { value: text } });
 const boardOpener = () =>
   document.querySelector<HTMLButtonElement>('.side-rail [aria-label^="Objectives of"]')!;
-const boardOpened = ["panel.board", "open"];
+
 const openBoard = () =>
   act(async () => {
     fireEvent.click(boardOpener());
@@ -62,7 +61,7 @@ describe("Ask the lead", () => {
       frame();
       expect(textarea().value).toBe("");
     }
-    using record = vi.spyOn(telemetry, "recordTelemetry");
+
     boardOpener().focus();
     await openBoard();
     ask();
@@ -72,16 +71,13 @@ describe("Ask the lead", () => {
     expect(document.activeElement).toBe(textarea());
     expect(textarea().selectionStart).toBe(textarea().value.length);
     expect(sock.frames("send_message")).toEqual([]);
-    expect(record.mock.calls).toEqual([boardOpened, ["board.ask_lead", outcome]]);
   });
 
   it.each([null, "missing"])("skips unavailable leads (%s)", async (leadWorkspaceId) => {
-    using record = vi.spyOn(telemetry, "recordTelemetry");
     boot([worker], [project({ leadWorkspaceId })], "w1");
     await openBoard();
     fireEvent.click(document.querySelector(".bp-card")!);
     expect(document.querySelector(".bp-ask")).toBeNull();
-    expect(record.mock.calls).toEqual([["panel.board", "open"]]);
   });
 });
 
@@ -91,7 +87,6 @@ describe("Issues from the server", () => {
   const rows = () => [...document.querySelectorAll(".bi-row .bp-id")].map((e) => e.textContent);
 
   it("renders only the open project's issue frames and closes the board on deletion", async () => {
-    using record = vi.spyOn(telemetry, "recordTelemetry");
     const paths = module("paths", "10-07#1", "Bad path");
     const { recv } = boot([lead, worker], [project()], "lead", { issues: { p1: [paths] } });
     const pushIssues = (projectId: string, ...modules: (typeof paths)[]) =>
@@ -101,7 +96,7 @@ describe("Issues from the server", () => {
     const issuesTab = screen.getByRole("button", { name: /^Issues/ });
     fireEvent.click(issuesTab);
     fireEvent.click(issuesTab);
-    expect(record.mock.calls).toEqual([boardOpened, ["panel.issues", "activate"]]);
+
     expect(rows()).toEqual(["10-07#1"]);
 
     recv({ type: "project_updated", project: project({ name: "clice!" }) });
@@ -116,7 +111,6 @@ describe("Issues from the server", () => {
 });
 
 it("requires confirmation to seal a project and then hides its write actions", async () => {
-  using record = vi.spyOn(telemetry, "recordTelemetry");
   const { sock, recv } = boot([lead, worker], [project()], "w1");
   await openBoard();
   const seal = () => sock.frames("seal_project");
@@ -133,7 +127,6 @@ it("requires confirmation to seal a project and then hides its write actions", a
   fireEvent.click(page.querySelector(".bp-card")!);
   expect(page.querySelector(".bp-ask, .bp-archive, .bp-delete, [title=Rename]")).toBeNull();
   expect(screen.queryByRole("button", { name: "Reports to lead" })).toBeNull();
-  expect(record.mock.calls).toEqual([["panel.board", "open"]]);
 });
 
 describe("the board over a session", () => {

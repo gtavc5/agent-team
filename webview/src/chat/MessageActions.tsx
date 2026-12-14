@@ -1,5 +1,7 @@
 import { useT } from "../ui/i18n/chat";
-import { type AgentInfo, type Message } from "../domain/client";
+import { type AgentInfo, type AsideJumpTarget, type Message } from "../domain/client";
+
+export type { AsideJumpTarget } from "../domain/client";
 import { Icon } from "../ui/Icon";
 import { telemetryTarget } from "../ui/telemetryEvents";
 import { Avatar } from "../workspace/avatar";
@@ -33,7 +35,7 @@ export function MessageActions({
         {...telemetryTarget("chat.quote")}
         aria-label={tr("quoteMessage")}
         title={tr("quoteMessage")}
-        onClick={() => onQuote(msg)}
+        onClick={() => onQuote(body === msg.content ? msg : { ...msg, content: body })}
       >
         ↩
       </button>
@@ -66,12 +68,6 @@ export function MessageActions({
   ) : null;
 }
 
-export interface AsideJumpTarget {
-  workspaceId?: string;
-  messageId: string;
-  asideId: string;
-}
-
 export function ForwardReference({
   forward,
   workspaceId,
@@ -91,11 +87,21 @@ export function ForwardReference({
   const sourceId = forward?.workspaceId;
   const crossSession = Boolean(sourceId && sourceId !== workspaceId);
   const asideId = forward.asideId;
-  const targetMessageId = asideId
-    ? (forward.anchorMessageId ?? forward.messageId)
-    : forward.messageId;
+  const sources = forward.sources?.length ? forward.sources : null;
+  // The quoted reply keeps its own id: `forward.messageId` is the reply
+  // (or, on older frames, the anchor with the reply only in `sources[0]`).
+  // Never overwrite it with the anchor id; the anchor travels separately
+  // as the parent fallback landing row.
+  const asideMessageId = asideId
+    ? forward.messageId && forward.messageId !== forward.anchorMessageId
+      ? forward.messageId
+      : sources?.[0]?.messageId
+    : undefined;
+  const targetMessageId = forward.anchorMessageId ?? asideMessageId ?? forward.messageId;
   const canJumpAside = Boolean(
-    asideId && targetMessageId && (onJumpToAside || (!crossSession && onJumpToMessage)),
+    asideId &&
+    (asideMessageId || targetMessageId) &&
+    (onJumpToAside || (!crossSession && onJumpToMessage)),
   );
   const canJumpStandard = Boolean(
     !asideId && forward?.messageId && (crossSession ? onJumpToWorkspaceMessage : onJumpToMessage),
@@ -103,15 +109,30 @@ export function ForwardReference({
   const jump = canJumpAside || canJumpStandard;
   const ForwardRef = jump ? "button" : "div";
 
-  const sources = forward.sources?.length ? forward.sources : null;
-  const agentLabel = sources
-    ? `Aside · ${sources.map((s) => s.agentName).join(" · ")}`
-    : forward.fromAgent;
+  const sourcesLabel = sources
+    ? sources
+        .map((s) => (s.contextMode === "fork" ? `${s.agentName} (fork)` : s.agentName))
+        .join(", ")
+    : "";
+  const ariaAuthor = sources ? `Aside: ${sourcesLabel}` : forward.fromAgent;
+  const singleSourcePrefix =
+    sources?.length === 1 && sources[0].agentName ? `${sources[0].agentName}: ` : "";
+  const previewText =
+    singleSourcePrefix && forward.preview.startsWith(singleSourcePrefix)
+      ? forward.preview.slice(singleSourcePrefix.length)
+      : forward.preview;
 
   const handleClick = () => {
-    if (asideId && targetMessageId) {
+    if (asideId && (asideMessageId || targetMessageId)) {
       if (onJumpToAside) {
-        onJumpToAside({ workspaceId: sourceId, messageId: targetMessageId, asideId });
+        // The shell resolves the root session from the aside record;
+        // `sourceId` here is the aside workspace, never the root.
+        onJumpToAside({
+          rootWorkspaceId: "",
+          messageId: targetMessageId,
+          asideId,
+          ...(asideMessageId && { asideMessageId }),
+        });
       } else if (!crossSession) {
         onJumpToMessage?.(targetMessageId);
       }
@@ -127,44 +148,63 @@ export function ForwardReference({
       className="forward-ref"
       {...(jump && {
         type: "button" as const,
-        title: asideId ? "Jump to anchored message and expand aside" : tr("jumpQuoted"),
+        title: asideId ? tr("jumpQuotedAside") : tr("jumpQuoted"),
         ...telemetryTarget("chat.quote_jump"),
         "aria-label": tr("jumpQuotedFrom", {
-          author: agentLabel,
-          preview: forward.preview,
+          author: ariaAuthor,
+          preview: previewText,
         }),
         onClick: handleClick,
       })}
     >
       <span className="forward-ref-icon">↩</span>
+      {sources && <span className="forward-ref-kind">Aside</span>}
       <span className="forward-ref-agent">
         {sources ? (
-          <span className="forward-ref-avatars">
-            {sources.slice(0, 4).map((s) => (
-              <Avatar
-                key={s.messageId}
-                avatar={s.agentAvatar ?? s.agentName.slice(0, 1)}
-                color={agents.find((a) => a.name === s.agentName)?.color ?? "transparent"}
-                name={s.agentName}
-                size={16}
-                inline
-              />
-            ))}
-          </span>
+          <>
+            <span className="forward-ref-avatars">
+              {sources.slice(0, 4).map((s) => (
+                <Avatar
+                  key={s.messageId}
+                  avatar={s.agentAvatar ?? s.agentName.slice(0, 1)}
+                  color={agents.find((a) => a.name === s.agentName)?.color ?? "transparent"}
+                  name={s.agentName}
+                  size={16}
+                  inline
+                />
+              ))}
+            </span>
+            <span className="forward-ref-names">
+              {sources.map((s, i) => (
+                <span key={s.messageId} className="forward-ref-source">
+                  {i > 0 && ", "}
+                  {s.agentName}
+                  {s.contextMode === "fork" && (
+                    <>
+                      {" "}
+                      <span className="forward-ref-mod">(fork)</span>
+                    </>
+                  )}
+                </span>
+              ))}
+            </span>
+          </>
         ) : (
-          <Avatar
-            avatar={forward.fromAvatar}
-            color={
-              (!crossSession && agents.find((a) => a.name === forward.fromAgent)?.color) ||
-              "transparent"
-            }
-            name={forward.fromAgent}
-            size={16}
-          />
+          <>
+            <Avatar
+              avatar={forward.fromAvatar}
+              color={
+                (!crossSession && agents.find((a) => a.name === forward.fromAgent)?.color) ||
+                "transparent"
+              }
+              name={forward.fromAgent}
+              size={16}
+            />
+            {forward.fromAgent}
+          </>
         )}
-        {agentLabel}
       </span>
-      <span className="clip forward-ref-preview">{forward.preview}</span>
+      <span className="clip forward-ref-preview">{previewText}</span>
     </ForwardRef>
   );
 }

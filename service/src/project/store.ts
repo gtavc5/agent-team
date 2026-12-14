@@ -39,12 +39,13 @@ export interface Project {
   // Filed away with its sessions: the sidebar keeps it apart, the lead is
   // still there to ask.
   archivedAt?: number | null;
+  // Last explicit restore timestamp so a restored project gets a fresh
+  // archive_after_days grace window even without a lead or new messages.
+  restoredAt?: number | null;
 }
 
-export interface ProjectLead {
-  hostId: string;
-  workspaceId: string;
-}
+import type { ProjectLead } from "../../../shared/workspace-types";
+export type { ProjectLead };
 
 export class ProjectStore {
   private readonly layout: YaatLayout;

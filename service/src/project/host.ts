@@ -1,3 +1,4 @@
+import type { ServerWsMessage } from "../../../shared/ws-protocol";
 import type { QuotaState } from "../../../shared/quota";
 import type { ProjectsConfig } from "../config/config";
 import type { AgentPreset, ModelOption } from "../config/presets";
@@ -22,6 +23,7 @@ export interface ProjectHost {
   recoveryReady?(): boolean;
   workspaces(): Iterable<Workspace>;
   workspace(id: string): Workspace | undefined;
+  asidesOf?(parentWorkspaceId: string): Iterable<Workspace>;
   createWorkspace(name: string, cwd: string, link: ProjectLink): Workspace;
   addAgent(
     workspace: Workspace,
@@ -41,7 +43,10 @@ export interface ProjectHost {
   userLanguage?(): string | undefined;
   // Deletes a workspace without the project bookkeeping of a user delete.
   removeWorkspace(id: string): void;
-  // False when the workspace is still busy.
+  // False when the workspace (or any child aside) is still busy.
+  isFamilyIdle?(workspace: Workspace): boolean;
+  // True when the workspace has a pending future or due-waiting scheduled message.
+  hasPendingSchedules?(workspace: Workspace): boolean;
   archiveWorkspace(workspace: Workspace): boolean;
   // Unarchives and loads the history; false when it cannot be read.
   restoreWorkspace(workspace: Workspace): boolean;
@@ -52,6 +57,7 @@ export interface ProjectHost {
   // (archived) workspaces.
   saveWorkspaceNow(workspace: Workspace): void;
   cancelWorkspaceTimers?(workspace: Workspace): void;
+  sealWorkspaceChildren?(workspace: Workspace): Promise<void>;
   // Its name or project link changed.
   workspaceChanged(workspace: Workspace): void;
   onWorkerWaiting?(workspace: Workspace): void;
@@ -64,7 +70,7 @@ export interface ProjectHost {
     inputIds: string[],
   ): void;
   onWorkersSettling?(lead: Workspace): void;
-  broadcast(msg: unknown): void;
+  broadcast(msg: ServerWsMessage): void;
 }
 
 export type ProjectInfo = Project & { objectives: Array<Objective | BrokenObjective> };

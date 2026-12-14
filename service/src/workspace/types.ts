@@ -1,29 +1,50 @@
 import type { DiscussionLabel } from "../../../shared/room-targets";
+import type { Backend } from "../config/presets";
 import type {
   StreamEvent,
   SessionState,
   ContextUsage,
   RunState,
-  BackgroundTask,
-  ThinkingStats,
-  MessageStatus,
   PromptEnvelope,
   DispatchAttempt,
   ExtensionUiSnapshot,
 } from "../session/types";
-import type { ScheduledMessage } from "../../../shared/schedule";
+import type { GeminiPoolRouter } from "../quota/gemini-pools";
 import type { ScheduleStore } from "./schedule-store";
 import type { GitInfo, PrInfo } from "../repo/git";
 import type { HostSessionHandle, SessionEventMeta } from "../session/handle";
+import type { AsideState } from "../../../shared/aside";
 import type {
-  AgentHandoffSeed,
-  AsideDividerMeta,
-  AsideForwardRefSource,
-  AsideInfo,
-  AsideMessageMeta,
-  AsideQuoteSource,
-  AsideState,
-} from "../../../shared/aside";
+  AgentBaseInfo,
+  AgentRuntimeInfo,
+  ForwardRef,
+  MessageImage,
+  MessageKind,
+  MessageOrigin,
+  MessageQuote,
+  ProjectLink,
+  ProjectRole,
+  SystemMessageKind,
+  WireMessage,
+  WireWorkspaceInfo,
+} from "../../../shared/workspace-types";
+export {
+  isContextClearedMessage,
+  isInterruptedMessage,
+  originLabel,
+} from "../../../shared/workspace-types";
+export type {
+  AgentBaseInfo,
+  AgentRuntimeInfo,
+  ForwardRef,
+  MessageImage,
+  MessageKind,
+  MessageOrigin,
+  MessageQuote,
+  ProjectLink,
+  ProjectRole,
+  SystemMessageKind,
+};
 export type {
   AgentHandoffSeed,
   AsideAdvisorLastReply,
@@ -67,36 +88,6 @@ export interface LeadOutage {
   };
 }
 
-export type MessageKind = "user" | "agent" | "system";
-
-export interface MessageImage {
-  name: string;
-  url: string;
-}
-
-export interface ForwardRef {
-  messageId: string;
-  workspaceId?: string;
-  asideId?: string;
-  anchorMessageId?: string;
-  sources?: AsideForwardRefSource[];
-  fromAgent: string;
-  fromAvatar: string;
-  preview: string;
-}
-
-export interface MessageQuote {
-  messageId: string;
-  agentId: string | null;
-  content: string;
-  workspaceId?: string;
-  from?: MessageOrigin;
-  sources?: AsideQuoteSource[];
-  asideId?: string;
-  anchorMessageId?: string;
-  anchorPreview?: string;
-}
-
 export interface QuoteSource {
   sessionName: string;
   projectName?: string;
@@ -114,8 +105,7 @@ export interface DiscussionTurn {
   through: number;
 }
 
-export interface Message {
-  discussion?: DiscussionLabel;
+export interface Message extends Omit<WireMessage, "events" | "localCommand"> {
   // Durable group delivery slots, projected as one parent input on the wire.
   roomInputs?: Message[];
   roomParent?: string;
@@ -124,161 +114,64 @@ export interface Message {
   roomSequence?: number;
   roomRecipients?: string[];
   roomAuthor?: string;
-  id: string;
-  // Present only on the input materialized when a one-off schedule starts a turn.
-  triggerId?: string;
-  kind: MessageKind;
-  agentId: string | null;
-  content: string;
-  timestamp: number;
-  status: MessageStatus;
   events?: StreamEvent[];
-  turnId?: string;
   localCommand?: true;
-  images?: MessageImage[];
-  forwardRef?: ForwardRef;
-  // The complete composer quote, unlike the truncated display forwardRef.
-  // Kept so cancelling a queued input can restore the original draft.
-  quote?: MessageQuote;
-  // Sent by another session rather than typed by the user.
-  from?: MessageOrigin;
-  // Queued-message bookkeeping: which agent will run it and the fully built
-  // prompt to dispatch (kept on the message so queues survive restarts).
-  queuedFor?: string;
+  // Full quoted passage persisted for aside follow-up/handoff context (stripped on wire).
+  asideQuote?: { fromAgent: string; content: string };
+  // Queued-message bookkeeping: the fully built prompt to dispatch (kept on the message so queues survive restarts).
   queuedEnvelope?: PromptEnvelope;
   dispatchAttempt?: DispatchAttempt;
-  // The delayed status already shown to readers; keep it stable through the write.
-  pendingDelivery?: "starting" | "sending";
-  // First agent reply opened for a pending input, independent of delivery receipt.
-  replyTo?: string;
-  // Reserved for a running turn. Only explicit non-delivery makes it cancellable again.
-  steering?: boolean;
-  // Wire only: row eligibility, to be combined with the target agent's steerTurnId.
-  canPromote?: boolean;
-  // Agent replies: reasoning effort the turn ran with, whether it ran in
-  // fast mode, and the context occupancy reported when it finished.
-  effort?: string;
-  fast?: boolean;
-  // Agent replies: the model the turn ran on (an agent's model can change).
-  model?: string;
-  context?: ContextUsage | null;
-  // Thinking tokens and time of the turn, when the backend reports them.
-  thinking?: ThinkingStats;
-  // "summary" when the events carry only chips/counts (history pages); the
-  // full events arrive via load_message_details.
-  detail?: "summary";
-  // Transient live-streaming fields: included in streaming snapshots, never persisted.
-  liveThinking?: string;
-  liveThinkingSince?: number;
-  waitingSince?: number;
-  aside?: AsideMessageMeta;
-  asideDivider?: AsideDividerMeta;
 }
 
-export interface AgentInfo {
+export type AgentInfo = AgentBaseInfo;
+
+export const MAX_RETIRED_SESSIONS = 15;
+
+export interface RetiredAgentSession {
+  /** Stable opaque epoch identity; never a filesystem path. */
   id: string;
-  name: string;
-  model: string;
-  avatar: string;
-  color: string;
-  isDefault: boolean;
-  // Named account from config [accounts.*]; undefined = local login.
-  account?: string;
-  handoff?: AgentHandoffSeed;
-}
-
-// Wire form of an agent: info plus transient runtime state.
-export interface AgentRuntimeInfo extends AgentInfo {
-  // Both capability and identity: null unless this specific turn can accept manual steering.
-  steerTurnId: string | null;
-  canSwitchBackend: boolean;
-  busy: boolean;
-  networkWaiting: boolean;
-  retryPending: boolean;
-  state: RunState;
-  activity: string | null;
-  compacting?: boolean;
-  lastStreamAt?: number;
-  retryLabel?: string;
-  effort: string | null;
-  // Backend default when known; does not change the configured override above.
-  effectiveEffort?: string;
-  // The levels /effort takes for its model.
-  effortLevels: string[];
-  fast: boolean;
-  // Background work the agent is waiting on (see RunState "waiting").
-  backgroundTasks: BackgroundTask[];
-  // Context occupancy at its latest backend boundary. Undefined means there
-  // is no occupancy to show (fresh, cleared, or an archived/unloaded history).
-  context?: ContextUsage | null;
-  // A scheduled wake-up it is sleeping until.
-  wake: { at: number; reason: string } | null;
+  backend: Backend;
+  /** Logical display model; physicalModel preserves dual-pool routing for source classification. */
+  model: string | null;
+  physicalModel?: string | null;
+  sessionId: string | null;
+  codexRollout?: string;
+  sessionFile: string | null;
+  /** Newest binding first, frozen before ACP's registry can evict it. */
+  acpSessionIds?: string[];
+  clearedAt: number;
+  lastPromptTokens: number | null;
 }
 
 export interface AgentState extends AgentInfo {
   roomCursor?: number;
   session: SessionState;
+  /** Total successful clear operations, independent of the retired history cap. */
+  clearCount?: number;
+  /** Materialized retired sessions, newest first, capped at MAX_RETIRED_SESSIONS. */
+  retiredSessions?: RetiredAgentSession[];
   // AgentEntry.delivered, and whether the agent got another message since.
   delivered?: TurnInput & { since?: boolean };
   pendingTurnFailures?: PendingTurnFailure[];
   // A rate-limit pause still to be retried, with the prompt the retry sends.
   pausedUntil?: number;
   lastEnvelope?: PromptEnvelope;
+  geminiRetry?: GeminiRetry;
 }
 
-// A workspace in a project: its lead agent's, or a worker session the lead
-// started (see project/manager.ts).
-export type ProjectRole = "lead" | "worker";
-
-export interface ProjectLink {
-  projectId: string;
-  role: ProjectRole;
-  // A worker kept to its own task: its panel tools reach nothing else of
-  // the project.
-  isolated?: boolean;
-  // A worker that does not report to the lead (one the user made, or one
-  // the user switched off): it reads the project, the lead neither hears
-  // from it nor sends it work.
-  unreported?: boolean;
-}
-
-// Who sent a message the user did not type: the project's lead, one of its
-// worker sessions, another project's lead, or the panel about a worker (its
-// workspace and name).
-export interface MessageOrigin {
-  workspaceId: string;
-  name: string;
-  role: "lead" | "worker" | "peer" | "panel";
-  // The sender's project, for a peer.
-  projectId?: string;
-}
-
-export interface WorkspaceInfo {
-  id: string;
-  name: string;
-  project: string;
-  hostId: string;
-  cwd: string;
+export interface WorkspaceInfo extends Omit<
+  WireWorkspaceInfo,
+  "git" | "pr" | "agents" | "messages" | "archivedAt" | "unread"
+> {
   git: GitInfo | null;
   pr: PrInfo | null;
   agents: AgentRuntimeInfo[];
   messages: Message[];
-  createdAt: number;
-  lastMessageAt?: number;
   // Set while the workspace is archived (idle past the configured window or
   // archived by hand). Archived workspaces keep their history on disk only.
   archivedAt: number | null;
-  projectLink?: ProjectLink;
-  // A worker stopped on the user (project/manager.ts awaitsUser); the server
-  // adds it to the list it sends.
-  awaitsUser?: boolean;
-  awaitsUserPrompt?: string;
   // Actionable results since any client last read the session.
   unread: number;
-  lastResult?: "done" | "failed";
-  queued?: boolean;
-  schedules?: ScheduledMessage[];
-  aside?: AsideInfo;
 }
 
 export interface WorkspaceState {
@@ -303,6 +196,19 @@ export interface WorkspaceState {
 }
 
 // Mutually exclusive queue-hold / retry states for an agent.
+export interface GeminiRetry {
+  mode: "queue" | "resume";
+  physicalModel: string;
+}
+
+export interface WorkspaceRateLimit {
+  rateLimitType?: string;
+  resetsAt?: number;
+  turnFinal?: true;
+  // Absolute local wake time. An available alternate can be used immediately.
+  geminiRetry?: { model: string; at: number };
+}
+
 export type AgentHoldState =
   | { readonly kind: "none" }
   // Spaced start pause: lifts automatically when the timer expires; never persisted.
@@ -312,6 +218,7 @@ export type AgentHoldState =
       readonly kind: "rate_limit_retry";
       readonly until: number;
       readonly envelope?: PromptEnvelope;
+      readonly gemini?: GeminiRetry;
     }
   // Backend-initiated process isolation handoff: runs once after the isolated process exits.
   | {
@@ -362,6 +269,9 @@ export type ContextCache =
 
 export interface AgentLiveState {
   currentMsg: Message | null;
+  // Abort reason active while `session.abort()` runs: a backend may emit its
+  // interrupted result synchronously from abort(), before finalizeAbort.
+  abortingBy?: "user" | "restart" | "lead";
   runState?: RunState;
   activity: string | null;
   lastStreamAt?: number;
@@ -377,6 +287,8 @@ export interface AgentDispatchState {
   hold: AgentHoldState;
   // Last prompt dispatched to the session — the retry unit for rate limits.
   lastEnvelope?: PromptEnvelope;
+  // Actual route pinned for this turn, even if /model selects a different next turn.
+  geminiTurn?: { logicalModel: string; physicalModel: string };
   activeReportId?: string;
   scheduledTurn?: { row: Message; ended: boolean };
   dequeueTimer?: ReturnType<typeof setTimeout>;
@@ -395,6 +307,8 @@ export interface AgentEntry {
   discussionTurn?: DiscussionTurn;
   info: AgentInfo;
   session: HostSessionHandle;
+  clearCount: number;
+  retiredSessions: RetiredAgentSession[];
   handler: (event: StreamEvent, meta?: SessionEventMeta) => void;
   readonly live: AgentLiveState;
   readonly dispatch: AgentDispatchState;
@@ -435,9 +349,24 @@ export interface ManualInputAdmission {
 }
 
 export interface DispatchCallbacks {
+  geminiPools?: Pick<
+    GeminiPoolRouter,
+    "select" | "exhausted" | "unavailable" | "activated" | "catalogKnown"
+  >;
+  onRouteWake?: (wsId: string, agentId: string, delayMs?: number) => void;
   canDequeue?: () => boolean;
+  // Rebuilds a queued aside prompt at dispatch time so a failed prior turn
+  // does not strip anchor context, images, or carry-forward from the next.
+  prepareAsideDispatch?: (
+    workspaceId: string,
+    msg: Message,
+    envelope: PromptEnvelope,
+  ) => PromptEnvelope | void;
   schedules?: ScheduleStore;
   onSaveNow?: () => void;
+  // Deferred persistence retry when an immediate save fails, so disk and
+  // clients converge without another user action.
+  onPersist?: () => void;
   onReportDeliveryState?: (
     reportId: string,
     state: "enqueued" | "dispatching" | "sent_to_pi" | "outcome_unknown" | "error" | "settled",
