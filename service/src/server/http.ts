@@ -26,6 +26,7 @@ import { openInVSCode, VSCodeUnavailable } from "../repo/vscode";
 import { boardRef, findBySuffix, resolveProjectPath } from "../project/paths";
 import { telemetryBatchSchema, type TelemetryStore } from "../storage/telemetry";
 import type { ProviderProbeRequest, SettingsUpdatePayload } from "../../../shared/settings";
+import { handleMmspBridgeRequest } from "./mmsp-bridge";
 import {
   probeProviderModels,
   readSettingsSnapshot,
@@ -128,6 +129,18 @@ export class HttpHandler {
         throw e;
       }
       const { url, pathname, requestPath } = requestTarget;
+
+      const mmspRoute = /^\/api\/mmsp\/([^/]+)\/v1\/(models|chat\/completions)$/.exec(pathname);
+      if (mmspRoute) {
+        return void handleMmspBridgeRequest(
+          req,
+          res,
+          mmspRoute[1],
+          mmspRoute[2],
+          this.baseDir,
+          !this.auth.enabled || this.auth.isAuthenticated(req),
+        );
+      }
 
       if (this.auth.enabled) {
         if (pathname === "/login") return this.auth.handleLogin(req, res);

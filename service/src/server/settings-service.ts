@@ -33,12 +33,16 @@ interface RawPiModel extends Record<string, unknown> {
   compat?: unknown;
 }
 
+export const MMSP_BASE_URL_HEADER = "x-yaat-mmsp-base-url";
+
 interface RawPiProvider extends Record<string, unknown> {
   name?: unknown;
   baseUrl?: unknown;
   apiKey?: unknown;
   api?: unknown;
   authHeader?: unknown;
+  headers?: unknown;
+  mmspBaseUrl?: unknown;
   models?: unknown;
 }
 
@@ -56,6 +60,60 @@ const DEFAULT_THINKING_LEVEL_MAP = {
   xhigh: "xhigh",
   max: null,
 };
+
+const MMSP_THINKING_LEVEL_MAP = {
+  off: "none",
+  minimal: "low",
+  low: "low",
+  medium: "medium",
+  high: "high",
+  xhigh: "xhigh",
+  max: "max",
+};
+
+function extractMmspUpstreamUrl(rawProvider: RawPiProvider | undefined): string {
+  if (!rawProvider || typeof rawProvider !== "object") return "";
+  const headers =
+    rawProvider.headers &&
+    typeof rawProvider.headers === "object" &&
+    !Array.isArray(rawProvider.headers)
+      ? (rawProvider.headers as Record<string, unknown>)
+      : undefined;
+  const headerVal = headers?.[MMSP_BASE_URL_HEADER];
+  if (typeof headerVal === "string" && headerVal.trim()) {
+    return headerVal.trim();
+  }
+  if (typeof rawProvider.mmspBaseUrl === "string" && rawProvider.mmspBaseUrl.trim()) {
+    return rawProvider.mmspBaseUrl.trim();
+  }
+  return "";
+}
+
+function isLocalMmspBridgeUrl(url: string): boolean {
+  return /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/api\/mmsp\/[^/]+\/v1\/?$/i.test(
+    url.trim(),
+  );
+}
+
+export function resolveMmspProviderConfig(
+  providerId: string,
+  baseDir: string,
+  piAgentDir = hostPaths().piAgent,
+): { upstreamBaseUrl: string; apiKey: string } | undefined {
+  const rawModels = readRawModelsFile(baseDir, piAgentDir);
+  const rawProvider = rawModels.providers?.[providerId];
+  if (!rawProvider || typeof rawProvider !== "object" || Array.isArray(rawProvider)) {
+    return undefined;
+  }
+  const mmspUrl = extractMmspUpstreamUrl(rawProvider);
+  const rawBaseUrl = typeof rawProvider.baseUrl === "string" ? rawProvider.baseUrl.trim() : "";
+  const upstreamBaseUrl = (
+    mmspUrl || (!isLocalMmspBridgeUrl(rawBaseUrl) ? rawBaseUrl : "")
+  ).replace(/\/+$/, "");
+  if (!upstreamBaseUrl) return undefined;
+  const apiKey = typeof rawProvider.apiKey === "string" ? rawProvider.apiKey.trim() : "";
+  return { upstreamBaseUrl, apiKey };
+}
 
 function maskApiKey(apiKey: string): string {
   const trimmed = apiKey.trim();
@@ -96,9 +154,14 @@ function parseProviderEntries(rawFile: RawPiModelsFile): PiProviderConfigEntry[]
   const entries: PiProviderConfigEntry[] = [];
   for (const [id, rawProvider] of Object.entries(providersObj)) {
     if (!rawProvider || typeof rawProvider !== "object" || Array.isArray(rawProvider)) continue;
-    const api: PiProviderApi = isPiProviderApi(rawProvider.api)
-      ? rawProvider.api
-      : "openai-completions";
+    const mmspUpstreamUrl = extractMmspUpstreamUrl(rawProvider);
+    const rawBaseUrl = typeof rawProvider.baseUrl === "string" ? rawProvider.baseUrl.trim() : "";
+    const isMmsp = Boolean(mmspUpstreamUrl) || rawProvider.api === "mmsp";
+    const api: PiProviderApi = isMmsp
+      ? "mmsp"
+      : isPiProviderApi(rawProvider.api)
+        ? rawProvider.api
+        : "openai-completions";
     const apiKey = typeof rawProvider.apiKey === "string" ? rawProvider.apiKey.trim() : "";
     const rawModels = Array.isArray(rawProvider.models) ? (rawProvider.models as RawPiModel[]) : [];
     const models: PiModelConfigEntry[] = [];
@@ -135,7 +198,7 @@ function parseProviderEntries(rawFile: RawPiModelsFile): PiProviderConfigEntry[]
         typeof rawProvider.name === "string" && rawProvider.name.trim()
           ? rawProvider.name.trim()
           : id,
-      baseUrl: typeof rawProvider.baseUrl === "string" ? rawProvider.baseUrl.trim() : "",
+      baseUrl: isMmsp && mmspUpstreamUrl ? mmspUpstreamUrl : rawBaseUrl,
       api,
       authHeader: rawProvider.authHeader !== false,
       hasApiKey: apiKey.length > 0,
@@ -328,7 +391,9 @@ export function writeSettingsUpdate(
         maxTokens,
       };
       if (m.reasoning) {
-        if (!entry.thinkingLevelMap || typeof entry.thinkingLevelMap !== "object") {
+        if (provider.api === "mmsp") {
+          entry.thinkingLevelMap = { ...MMSP_THINKING_LEVEL_MAP };
+        } else if (!entry.thinkingLevelMap || typeof entry.thinkingLevelMap !== "object") {
           entry.thinkingLevelMap = { ...DEFAULT_THINKING_LEVEL_MAP };
         }
       } else {
@@ -340,17 +405,45 @@ export function writeSettingsUpdate(
       return entry;
     });
 
+    const prevHeaders =
+      prevProvider?.headers &&
+      typeof prevProvider.headers === "object" &&
+      !Array.isArray(prevProvider.headers)
+        ? { ...(prevProvider.headers as Record<string, string>) }
+        : {};
+    const port = Number.parseInt(process.env.AGENT_TEAM_PORT ?? "9800", 10) || 9800;
+    const isMmsp = provider.api === "mmsp";
+    const rawInputBaseUrl = provider.baseUrl.trim().replace(/\/+$/, "");
+    const mmspUpstreamUrl = isMmsp
+      ? isLocalMmspBridgeUrl(rawInputBaseUrl)
+        ? extractMmspUpstreamUrl(prevProvider) || rawInputBaseUrl
+        : rawInputBaseUrl
+      : "";
+    if (isMmsp) {
+      prevHeaders[MMSP_BASE_URL_HEADER] = mmspUpstreamUrl;
+    } else {
+      delete prevHeaders[MMSP_BASE_URL_HEADER];
+    }
+
     const nextProvider: RawPiProvider = {
       ...(prevProvider && typeof prevProvider === "object" ? prevProvider : {}),
       name: provider.name.trim() || id,
-      baseUrl: provider.baseUrl.trim(),
+      baseUrl: isMmsp
+        ? `http://127.0.0.1:${port}/api/mmsp/${encodeURIComponent(id)}/v1`
+        : provider.baseUrl.trim(),
       ...(finalKey ? { apiKey: finalKey } : {}),
-      api: provider.api,
+      api: isMmsp ? "openai-completions" : provider.api,
       ...(provider.authHeader || provider.api !== "google-generative-ai"
-        ? { authHeader: Boolean(provider.authHeader) }
+        ? { authHeader: isMmsp ? true : Boolean(provider.authHeader) }
         : {}),
       models: nextModels,
     };
+    delete nextProvider.mmspBaseUrl;
+    if (Object.keys(prevHeaders).length > 0) {
+      nextProvider.headers = prevHeaders;
+    } else {
+      delete nextProvider.headers;
+    }
     if (!finalKey) delete nextProvider.apiKey;
     nextProviders[id] = nextProvider;
   }

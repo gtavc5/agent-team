@@ -1,9 +1,14 @@
 import * as fs from "node:fs";
+import * as http from "node:http";
+import type { AddressInfo } from "node:net";
 import * as path from "node:path";
 import { describe, expect, it } from "vitest";
 import { loadConfig } from "../../src/config/config";
+import { convertOpenAiToMmspRequest, handleMmspBridgeRequest } from "../../src/server/mmsp-bridge";
 import {
+  MMSP_BASE_URL_HEADER,
   readSettingsSnapshot,
+  resolveMmspProviderConfig,
   SettingsValidationError,
   writeSettingsUpdate,
 } from "../../src/server/settings-service";
@@ -196,5 +201,255 @@ describe("settings-service", () => {
         piAgentDir,
       ),
     ).toThrow(SettingsValidationError);
+  });
+
+  it("persists mmsp providers as local openai-completions bridge URLs and restores mmsp in snapshot", () => {
+    const dir = testDirectory("settings-mmsp-");
+    const baseDir = path.join(dir, "instance");
+    const webDir = path.join(dir, "web");
+    const piAgentDir = path.join(dir, "pi-agent");
+    fs.mkdirSync(baseDir, { recursive: true });
+    fs.mkdirSync(webDir, { recursive: true });
+    fs.mkdirSync(piAgentDir, { recursive: true });
+    fs.writeFileSync(path.join(baseDir, "config.toml"), "");
+
+    writeSettingsUpdate(
+      baseDir,
+      {
+        providers: [
+          {
+            id: "penguin-go",
+            name: "Penguin Go",
+            baseUrl: "https://go.penguin.ooo/api/v1/",
+            api: "mmsp",
+            authHeader: true,
+            hasApiKey: false,
+            apiKeyMasked: "",
+            apiKey: "pg-secret-token-9999",
+            models: [
+              {
+                id: "claude-4.5-sonnet",
+                name: "Claude 4.5 Sonnet",
+                reasoning: true,
+                vision: true,
+                contextWindow: 200000,
+                maxTokens: 16384,
+              },
+            ],
+          },
+        ],
+        projects: { model: "penguin-go/claude-4.5-sonnet", effort: "high" },
+        pi: { offline: true },
+        proxy: { http_proxy: "", https_proxy: "", no_proxy: "" },
+        presets: [
+          {
+            name: "Penguin",
+            avatar: "avatars/claude.jpg",
+            color: "#6b9eff",
+            model: "penguin-go/claude-4.5-sonnet",
+            effort: "high",
+            when_to_use: "",
+          },
+        ],
+      },
+      piAgentDir,
+    );
+
+    const savedModels = JSON.parse(
+      fs.readFileSync(path.join(piAgentDir, "models.json"), "utf8"),
+    ) as {
+      providers: Record<
+        string,
+        {
+          api: string;
+          baseUrl: string;
+          apiKey: string;
+          headers?: Record<string, string>;
+          models: Array<Record<string, unknown>>;
+        }
+      >;
+    };
+
+    expect(savedModels.providers["penguin-go"].api).toBe("openai-completions");
+    expect(savedModels.providers["penguin-go"].baseUrl).toMatch(
+      /^http:\/\/127\.0\.0\.1:\d+\/api\/mmsp\/penguin-go\/v1$/,
+    );
+    expect(savedModels.providers["penguin-go"].headers?.[MMSP_BASE_URL_HEADER]).toBe(
+      "https://go.penguin.ooo/api/v1",
+    );
+
+    const resolved = resolveMmspProviderConfig("penguin-go", baseDir, piAgentDir);
+    expect(resolved).toEqual({
+      upstreamBaseUrl: "https://go.penguin.ooo/api/v1",
+      apiKey: "pg-secret-token-9999",
+    });
+
+    const snap = readSettingsSnapshot(baseDir, webDir, piAgentDir);
+    expect(snap.providers).toHaveLength(1);
+    expect(snap.providers[0].id).toBe("penguin-go");
+    expect(snap.providers[0].api).toBe("mmsp");
+    expect(snap.providers[0].baseUrl).toBe("https://go.penguin.ooo/api/v1");
+  });
+
+  it("converts OpenAI Chat Completions requests to MMSP and bridges MMSP SSE streams", async () => {
+    const mmspReq = convertOpenAiToMmspRequest({
+      model: "claude-4.5-sonnet",
+      reasoning_effort: "high",
+      max_completion_tokens: 8192,
+      messages: [
+        { role: "system", content: "You are helpful." },
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "Inspect this" },
+            { type: "image_url", image_url: { url: "data:image/png;base64,AAA" } },
+          ],
+        },
+        {
+          role: "assistant",
+          reasoning_content: "Let me run ls",
+          reasoning_opaque: JSON.stringify({ signature: "sig-1" }),
+          content: "Running tool",
+          tool_calls: [
+            {
+              id: "call_1",
+              type: "function",
+              function: { name: "bash", arguments: '{"cmd":"ls"}' },
+            },
+          ],
+        },
+        {
+          role: "tool",
+          tool_call_id: "call_1",
+          content: "README.md",
+        },
+      ],
+      tools: [
+        {
+          type: "function",
+          function: {
+            name: "bash",
+            description: "Run command",
+            parameters: { type: "object", properties: { cmd: { type: "string" } } },
+          },
+        },
+      ],
+    });
+
+    expect(mmspReq.model).toBe("claude-4.5-sonnet");
+    expect(mmspReq.config.system_prompt).toBe("You are helpful.");
+    expect(mmspReq.config.max_tokens).toBe(8192);
+    expect(mmspReq.config.thinking_level).toBe("high");
+    expect(mmspReq.config.tools).toEqual([
+      {
+        name: "bash",
+        description: "Run command",
+        parameters: { type: "object", properties: { cmd: { type: "string" } } },
+      },
+    ]);
+    expect(mmspReq.messages).toHaveLength(3);
+    expect(mmspReq.messages[0].role).toBe("user");
+    expect(mmspReq.messages[0].content_items).toEqual([
+      { type: "text.done", text: "Inspect this" },
+      { type: "image_url.done", image_url: "data:image/png;base64,AAA" },
+    ]);
+    expect(mmspReq.messages[1].role).toBe("assistant");
+    expect(mmspReq.messages[1].content_items).toEqual([
+      { type: "thinking.done", thinking: "Let me run ls", fidelity: { signature: "sig-1" } },
+      { type: "text.done", text: "Running tool" },
+      { type: "tool_call.done", tool_call_id: "call_1", name: "bash", arguments: { cmd: "ls" } },
+    ]);
+    expect(mmspReq.messages[2].role).toBe("user");
+    expect(mmspReq.messages[2].content_items).toEqual([
+      { type: "tool_result.done", tool_call_id: "call_1", text: "README.md" },
+    ]);
+
+    // Spin up a mock MMSP upstream server and bridge HTTP server
+    const upstreamServer = http.createServer((req, res) => {
+      if (req.url === "/api/v1/stream" && req.method === "POST") {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write(
+          `data: ${JSON.stringify({
+            event_type: "delta",
+            content_items: [{ type: "thinking.delta", thinking: "Thinking..." }],
+          })}\n\n`,
+        );
+        res.write(
+          `data: ${JSON.stringify({
+            event_type: "delta",
+            content_items: [{ type: "text.delta", text: "Hello from MMSP!" }],
+          })}\n\n`,
+        );
+        res.write(
+          `data: ${JSON.stringify({
+            event_type: "stop",
+            finish_reason: "stop",
+            content_items: [
+              {
+                type: "thinking.done",
+                thinking: "Thinking...",
+                fidelity: { signature: "sig-xyz" },
+              },
+              { type: "text.done", text: "Hello from MMSP!" },
+            ],
+            usage_metadata: {
+              prompt_tokens: 100,
+              cached_tokens: 20,
+              thoughts_tokens: 15,
+              response_tokens: 10,
+            },
+          })}\n\n`,
+        );
+        res.end();
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    await new Promise<void>((resolve) => upstreamServer.listen(0, "127.0.0.1", resolve));
+    const upstreamPort = (upstreamServer.address() as AddressInfo).port;
+
+    const bridgeServer = http.createServer((req, res) => {
+      void handleMmspBridgeRequest(
+        req,
+        res,
+        "penguin-go",
+        "chat/completions",
+        testDirectory("mmsp-empty-"),
+        true,
+      );
+    });
+    await new Promise<void>((resolve) => bridgeServer.listen(0, "127.0.0.1", resolve));
+    const bridgePort = (bridgeServer.address() as AddressInfo).port;
+
+    try {
+      const response = await fetch(
+        `http://127.0.0.1:${bridgePort}/api/mmsp/penguin-go/v1/chat/completions`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: "Bearer test-key",
+            [MMSP_BASE_URL_HEADER]: `http://127.0.0.1:${upstreamPort}/api/v1`,
+          },
+          body: JSON.stringify({
+            model: "claude-4.5-sonnet",
+            stream: true,
+            messages: [{ role: "user", content: "Hi" }],
+          }),
+        },
+      );
+      expect(response.status).toBe(200);
+      const sseText = await response.text();
+      expect(sseText).toContain('"reasoning_content":"Thinking..."');
+      expect(sseText).toContain('"content":"Hello from MMSP!"');
+      expect(sseText).toContain('"finish_reason":"stop"');
+      expect(sseText).toContain('"prompt_tokens":120');
+      expect(sseText).toContain('"completion_tokens":25');
+      expect(sseText).toContain("data: [DONE]");
+    } finally {
+      await new Promise<void>((resolve) => bridgeServer.close(() => resolve()));
+      await new Promise<void>((resolve) => upstreamServer.close(() => resolve()));
+    }
   });
 });

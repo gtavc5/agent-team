@@ -3,6 +3,7 @@ export const PI_PROVIDER_APIS = [
   "openai-responses",
   "anthropic-messages",
   "google-generative-ai",
+  "mmsp",
 ] as const;
 
 export type PiProviderApi = (typeof PI_PROVIDER_APIS)[number];
