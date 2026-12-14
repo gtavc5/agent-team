@@ -1,4 +1,6 @@
+import { renderHook } from "@testing-library/react";
 import { describe, it, expect, vi } from "vitest";
+import { useVisualViewport } from "../src/viewport/useVisualViewport";
 import { ViewportTracker, isTextInput, settleScroller } from "../src/viewport/viewportHeal";
 
 describe("ViewportTracker", () => {
@@ -21,6 +23,60 @@ describe("ViewportTracker", () => {
     const t = new ViewportTracker(Math.max(812, 874));
     expect(t.needsHeal(812, false)).toBe(true);
   });
+});
+
+it("heals a fullscreen standalone shortfall after blur, but not while focused or zoomed", () => {
+  vi.useFakeTimers();
+  const vv = Object.assign(new EventTarget(), { height: 812, offsetTop: 0, scale: 1 });
+  vi.stubGlobal("visualViewport", vv);
+  vi.stubGlobal("innerHeight", 812);
+  using _screenHeight = vi.spyOn(window.screen, "height", "get").mockReturnValue(874);
+  vi.stubGlobal("matchMedia", () => ({ matches: true }));
+  using _safeArea = vi
+    .spyOn(window, "getComputedStyle")
+    .mockImplementation(() => ({ paddingTop: "62px" }) as CSSStyleDeclaration);
+  const input = document.createElement("textarea");
+  document.body.append(input);
+  const beforeResize = vi.fn(() => vi.fn());
+  const onHeal = vi.fn();
+  const { unmount } = renderHook(() => useVisualViewport({ current: input }, beforeResize, onHeal));
+  const waitForHeal = () => vi.advanceTimersByTime(200);
+  try {
+    input.focus();
+    window.dispatchEvent(new Event("resize"));
+    waitForHeal();
+    expect(onHeal).not.toHaveBeenCalled();
+
+    Object.assign(vv, { height: 510, offsetTop: 12 });
+    vv.dispatchEvent(new Event("resize"));
+    const root = document.documentElement;
+    expect(root.hasAttribute("data-keyboard")).toBe(true);
+    expect(root.style.getPropertyValue("--app-height")).toBe("510px");
+    expect(root.style.getPropertyValue("--app-offset")).toBe("12px");
+    input.blur();
+    beforeResize.mockClear();
+    vv.scale = 1.5;
+    vv.dispatchEvent(new Event("resize"));
+    waitForHeal();
+    expect(onHeal).not.toHaveBeenCalled();
+    expect(beforeResize).not.toHaveBeenCalled();
+    expect(root.hasAttribute("data-keyboard")).toBe(false);
+    expect(root.style.getPropertyValue("--app-height")).toBe("874px");
+    expect(root.style.getPropertyValue("--app-offset")).toBe("");
+
+    Object.assign(vv, { height: 812, offsetTop: 0, scale: 1 });
+    vv.dispatchEvent(new Event("resize"));
+    input.focus();
+    input.blur();
+    waitForHeal();
+    expect(onHeal).toHaveBeenCalledOnce();
+  } finally {
+    unmount();
+    input.remove();
+    document.documentElement.style.removeProperty("--app-height");
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  }
 });
 
 describe("isTextInput", () => {

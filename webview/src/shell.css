@@ -6,6 +6,13 @@
   --sidebar-width: min(var(--sidebar-preferred), 48vw);
   --reserve: calc(var(--sidebar-width) + 2 * var(--float-inset) + env(safe-area-inset-left));
 }
+:is(.app[data-viewport-healing], .app[data-viewport-healing] *) {
+  &,
+  &::before,
+  &::after {
+    transition: none !important;
+  }
+}
 .report-switch {
   display: inline-flex;
   align-items: center;
@@ -369,6 +376,11 @@
   font-weight: 600;
   border-radius: 10px;
   border: 1px solid transparent;
+  &.compact {
+    padding-inline-end: 2px;
+    gap: 2px;
+    font-size: var(--fs-meta);
+  }
   & > .icon {
     width: 16px;
     height: 16px;

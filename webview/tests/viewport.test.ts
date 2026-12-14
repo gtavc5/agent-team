@@ -1,11 +1,18 @@
 import { expect, it, vi } from "vitest";
 import { readViewportFacts } from "../src/ui/viewportFacts";
 import { fitComposer } from "../src/viewport/fitComposer";
-import { fullHeight, keyboardOpen, readSafeTop, viewportVars } from "../src/viewport/viewport";
+import {
+  fullHeight,
+  isStandaloneIosViewport,
+  keyboardOpen,
+  readSafeTop,
+  viewportVars,
+} from "../src/viewport/viewport";
 
 const browser = {
   vvHeight: 844,
   vvOffsetTop: 0,
+  vvScale: 1,
   innerHeight: 844,
   screenHeight: 844,
   safeTop: 0,
@@ -27,6 +34,9 @@ it.each([
   ["browser", browser, null, null, null, false],
   ["toolbar", { ...browser, vvHeight: 810 }, null, null, null, false],
   ["keyboard", { ...browser, vvHeight: 500, vvOffsetTop: 20 }, null, "500px", "20px", true],
+  ["zoom", { ...browser, vvHeight: 500, vvOffsetTop: 20, vvScale: 1.02 }, null, null, null, false],
+  ["standalone zoom", { ...typing, vvScale: 1.02 }, 874, "874px", null, false],
+  ["scale tolerance", { ...typing, vvScale: 1.01 }, 874, "420px", "12px", true],
   ["short standalone", shrunk, 874, "874px", null, false],
   ["standalone keyboard", typing, 874, "420px", "12px", true],
   ["recovered", { ...shrunk, innerHeight: 874 }, null, null, null, false],
@@ -38,6 +48,19 @@ it.each([
   expect(keyboardOpen(metrics)).toBe(keyboard);
   expect(viewportVars(metrics)).toEqual({ height, offset });
 });
+
+it.each([
+  [browser, false],
+  [{ ...shrunk, standalone: false }, false],
+  [{ ...shrunk, safeTop: 0 }, false],
+  [shrunk, true],
+  [{ ...shrunk, innerHeight: shrunk.screenHeight }, true],
+] as const)(
+  "requires standalone display and a positive top inset for recovery (%j)",
+  (f, eligible) => {
+    expect(isStandaloneIosViewport(f)).toBe(eligible);
+  },
+);
 
 it.each([
   ["4097 characters", "x".repeat(4097), "short draft"],

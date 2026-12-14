@@ -21,7 +21,7 @@ export function MobileMenuButton({
   return (
     <button
       type="button"
-      className="mobile-menu-btn"
+      className={`mobile-menu-btn${compact ? " compact" : ""}`}
       aria-controls="workspace-sidebar"
       aria-expanded={expanded}
       aria-label={`${expanded ? "Close" : "Open"} workspace menu: ${describeAttention(attention, "background session")}`}

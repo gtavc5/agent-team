@@ -686,9 +686,9 @@ export class TranscriptReader {
     const atTail = this.state.following;
     // The new box can put the old tail out of view. Measure before updating CSS.
     const pin = atTail && (composerFocused || (!!el && el.clientHeight > 0 && isAtBottom(el)));
-    return (keyboardChanged: boolean) => {
+    return (settleKeyboard: boolean) => {
       if (atTail && composerFocused && el) el.scrollTop = el.scrollHeight;
-      if (keyboardChanged) requestAnimationFrame(() => settleScroller(el, pin));
+      if (settleKeyboard) requestAnimationFrame(() => settleScroller(el, pin));
     };
   };
 

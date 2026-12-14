@@ -78,9 +78,15 @@ export function healViewport(
   if (!shell) return;
   const top = scroller?.scrollTop ?? 0;
   const bottom = following && scroller != null && scroller.clientHeight > 0 && isAtBottom(scroller);
+  const display = shell.style.display;
+  shell.setAttribute("data-viewport-healing", "");
   shell.style.display = "none";
   void shell.offsetHeight;
-  shell.style.display = "";
+  shell.style.display = display;
+  // Commit the visible styles while transitions are still disabled, so the
+  // subtree's @starting-style rules can't replay on the display flip.
+  void shell.offsetHeight;
+  shell.removeAttribute("data-viewport-healing");
   if (scroller) {
     scroller.scrollTop = top;
     settleScroller(scroller, bottom);

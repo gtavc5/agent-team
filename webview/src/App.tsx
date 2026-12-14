@@ -39,7 +39,7 @@ import type { BaseModal } from "./workspace/useWorkspaceDialogs";
 export { BoardFallback };
 
 const SIDEBAR_DEFAULT = 256;
-const SIDEBAR_MIN = 220;
+const SIDEBAR_MIN = 200;
 const SIDEBAR_MAX = 500;
 const SIDEBAR_SNAP = 132;
 

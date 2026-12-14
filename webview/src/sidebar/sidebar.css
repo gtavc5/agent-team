@@ -498,7 +498,6 @@
 
 /* Workspace groups & rows */
 .ws-group {
-  container: workspace-group / inline-size;
   margin-bottom: 6px;
 }
 .ws-group-header,
@@ -567,7 +566,7 @@
   display: flex;
   align-items: baseline;
   gap: 6px;
-  flex: 0 1 auto;
+  flex: 1 1 0;
   min-width: 0;
 }
 .ws-group-label {
@@ -587,8 +586,8 @@
   font-family: var(--font-mono);
   font-size: var(--fs-tag);
   font-weight: 400;
-  flex: 0 4 auto;
-  max-width: 35cqi;
+  flex: none;
+  max-width: 30%;
 }
 .ws-group-status {
   margin-left: auto;
@@ -670,6 +669,9 @@
     }
   }
 }
+.ws-actions-toggle {
+  display: none;
+}
 .ws-group-header:hover .ws-group-actions {
   position: static;
   margin-left: auto;
@@ -688,31 +690,6 @@
   font-weight: 600;
 }
 
-@container workspace-group (max-width: 210px) {
-  .ws-group-header:not(.ws-archived-header) {
-    /* Only live groups need a stable cue line when selection clears attention. */
-    &:not(.ws-shelf *) {
-      height: 44px;
-      padding-bottom: 16px;
-    }
-    & .ws-group-title {
-      flex: 1 1 0;
-    }
-    & .ws-group-label {
-      flex: 3 1 0;
-    }
-    & .ws-group-branch {
-      flex: 1 1 0;
-    }
-  }
-  .ws-group-status:has(.ws-group-attention, .session-attention:not(.attention-badge)) {
-    position: absolute;
-    left: 27px;
-    bottom: 3px;
-    max-width: calc(100% - 32px);
-    justify-content: flex-start;
-  }
-}
 .ws-group-count {
   flex-shrink: 0;
   margin-left: auto;
@@ -725,8 +702,8 @@
   line-height: 15px;
 }
 .ws-group-items {
-  margin: 4px 0 6px 14px;
-  padding-left: 10px;
+  margin: 4px 0 6px 12px;
+  padding-left: 6px;
   border-left: 1px solid var(--glass-divider);
 }
 .ws-group-sealed {
@@ -1031,7 +1008,7 @@
     display: none;
   }
   .ws-group-header:not(.active) .task-delete {
-    visibility: hidden;
+    display: none;
   }
 }
 .task-role-tag {
@@ -1049,6 +1026,36 @@
 }
 
 @container sidebar (max-width: 228px) {
+  .ws-group-header,
+  .ws-group-title,
+  .ws-group-status {
+    gap: 3px;
+  }
+  @media (hover: hover) {
+    .ws-group-header:hover:has(.ws-group-actions) .ws-group-status,
+    .ws-group-header:has(.ws-group-actions:focus-within) .ws-group-status {
+      display: none;
+    }
+  }
+  @media (hover: none) {
+    /* There is no hover slot on touch: disclose actions in place of the cue. */
+    .ws-group-header.current:has(.ws-group-status:not(:empty)) {
+      & .ws-actions-toggle {
+        display: block;
+        order: 1;
+        min-width: 24px;
+        height: 24px;
+        color: var(--text-secondary);
+      }
+      &:has(.ws-actions-toggle[aria-expanded="false"]) .ws-group-actions > :not(.ws-actions-toggle),
+      &:has(.ws-actions-toggle[aria-expanded="true"]) :is(.ws-group-status, .ws-group-branch) {
+        display: none;
+      }
+    }
+  }
+  .sidebar-header {
+    padding-inline-end: 4px;
+  }
   .sidebar-actions {
     gap: 0;
     & button {
