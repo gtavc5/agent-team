@@ -117,8 +117,18 @@ export interface PanelApi {
   messageSession(projectId: string, sessionId: string, text: string): string;
   stopSession(projectId: string, sessionId: string): string;
   archiveSession(projectId: string, sessionId: string): string;
-  listObjectives(projectId: string, filter: ObjectiveFilter): string;
-  readObjective(projectId: string, id: string): Promise<string>;
+  listObjectives(
+    projectId: string,
+    filter: ObjectiveFilter,
+    project?: string,
+    restrictToProject?: boolean,
+  ): string;
+  readObjective(
+    projectId: string,
+    id: string,
+    project?: string,
+    restrictToProject?: boolean,
+  ): Promise<string>;
   // sessionId: the worker session that made the call, if one did.
   writeObjective(projectId: string, patch: ObjectivePatch, sessionId?: string): Promise<string>;
   addItems(
@@ -135,8 +145,18 @@ export interface PanelApi {
     sessionId?: string,
   ): ToolResult;
   deleteObjective(projectId: string, id: string): ToolResult;
-  listIssues(projectId: string, filter: IssueFilter): string;
-  readIssue(projectId: string, target: IssueTarget): Promise<string>;
+  listIssues(
+    projectId: string,
+    filter: IssueFilter,
+    project?: string,
+    restrictToProject?: boolean,
+  ): string;
+  readIssue(
+    projectId: string,
+    target: IssueTarget,
+    project?: string,
+    restrictToProject?: boolean,
+  ): Promise<string>;
   // sessionId: the worker session that made the call, if one did.
   writeIssues(projectId: string, patches: IssuePatch[], sessionId?: string): Promise<string>;
   writeIssueGroup(projectId: string, patch: GroupPatch): ToolResult;
@@ -550,6 +570,13 @@ function projectStatusTool(api: PanelApi, id: string, dispatch?: string): Projec
   );
 }
 
+const BOARD_PROJECT = textField("Another project by name or id");
+
+function boardProject(value: unknown): string | undefined {
+  if (value === undefined || typeof value === "string") return value;
+  throw new Error("project must be a name or id");
+}
+
 const PROJECT_SCOPE = textField(
   'Another project\'s sessions, by name or id; "*" every session there is',
 );
@@ -675,28 +702,39 @@ function historyTools(api: PanelApi, id: string, restrictToProject = false): Pro
 
 // The board's tools, the lead's and its workers' alike. A worker passes its
 // session: an objective it creates names it, a task it takes up is its.
-function boardTools(api: PanelApi, id: string, sessionId?: string): ProjectTool[] {
+function boardTools(
+  api: PanelApi,
+  id: string,
+  sessionId?: string,
+  restrictToProject = false,
+): ProjectTool[] {
   return [
     readTool(
       "read_board",
       sessionId === undefined
-        ? "List objectives, or pass objective_id alone for one in full. archived lists the read-only archive."
+        ? "List objectives, or pass objective_id without list filters for one in full. archived lists the read-only archive."
         : "List objectives by area or status; archived lists the read-only archive.",
       {
         ...(sessionId === undefined && { objective_id: textField() }),
         area: textField(),
         status: optional(z.enum(OBJECTIVE_STATUSES)),
         archived: boolField(),
+        ...(restrictToProject ? {} : { project: BOARD_PROJECT }),
       },
-      ({ objective_id, archived, ...filter }) => {
+      ({ objective_id, archived, project, ...filter }) => {
         if (objective_id !== undefined) {
           if (sessionId !== undefined || typeof objective_id !== "string")
             throw new Error("Full board reads require a permitted objective_id");
           if (archived !== undefined || filter.area !== undefined || filter.status !== undefined)
             throw new Error("objective_id cannot be combined with list filters");
-          return api.readObjective(id, objective_id);
+          return api.readObjective(id, objective_id, boardProject(project), restrictToProject);
         }
-        return api.listObjectives(id, defined({ ...filter, archived: archived || undefined }));
+        return api.listObjectives(
+          id,
+          defined({ ...filter, archived: archived || undefined }),
+          boardProject(project),
+          restrictToProject,
+        );
       },
     ),
     writeTool(
@@ -770,7 +808,12 @@ const issuePatch = z
 
 // The issues' tools, the lead's and its workers' alike; a worker passes its
 // session, whose folder's commit dates what it writes.
-function issueTools(api: PanelApi, id: string, sessionId?: string): ProjectTool[] {
+function issueTools(
+  api: PanelApi,
+  id: string,
+  sessionId?: string,
+  restrictToProject = false,
+): ProjectTool[] {
   return [
     readTool(
       "list_issues",
@@ -782,15 +825,27 @@ function issueTools(api: PanelApi, id: string, sessionId?: string): ProjectTool[
         tag: textField(),
         objective_id: textField(),
         query: textField("Words in the id or text"),
+        ...(restrictToProject ? {} : { project: BOARD_PROJECT }),
       },
-      ({ issue_states: states, objective_id: objective, ...filter }) =>
-        api.listIssues(id, defined({ ...filter, states, objective })),
+      ({ issue_states: states, objective_id: objective, project, ...filter }) =>
+        api.listIssues(
+          id,
+          defined({ ...filter, states, objective }),
+          boardProject(project),
+          restrictToProject,
+        ),
     ),
     readTool(
       "read_issue",
       "An issue in full, or a module or group with its issues.",
-      { id: textField(), module: textField(), group: textField() },
-      (target) => api.readIssue(id, defined(target)),
+      {
+        id: textField(),
+        module: textField(),
+        group: textField(),
+        ...(restrictToProject ? {} : { project: BOARD_PROJECT }),
+      },
+      ({ project, ...target }) =>
+        api.readIssue(id, defined(target), boardProject(project), restrictToProject),
     ),
     writeTool(
       "write_issues",
@@ -918,14 +973,14 @@ function sharedProjectTools(
   projectId: string,
   showNotes: boolean,
   sessionId?: string,
-  restrictHistoryToProject = false,
+  restrictToProject = false,
 ): ProjectTool[] {
   return [
-    ...boardTools(api, projectId, sessionId),
-    ...issueTools(api, projectId, sessionId),
+    ...boardTools(api, projectId, sessionId, restrictToProject),
+    ...issueTools(api, projectId, sessionId, restrictToProject),
     ...(showNotes ? notesTools(api, projectId) : []),
     projectStatusTool(api, projectId),
-    ...historyTools(api, projectId, restrictHistoryToProject),
+    ...historyTools(api, projectId, restrictToProject),
   ];
 }
 

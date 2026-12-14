@@ -68,6 +68,21 @@ it("publishes exactly the role-scoped eager and deferred catalogs", () => {
     history,
   );
   expect(worker(api, true, true).tools.some((t) => t.name === "read_note")).toBe(false);
+
+  for (const set of [
+    leadToolset(api, project, "notes", []),
+    worker(api),
+    worker(api, false, true),
+  ]) {
+    for (const tool of panelToolset(1, set).tools) {
+      if (["read_board", "list_issues", "read_issue"].includes(tool.name)) {
+        expect(tool.schema.properties?.project).toMatchObject({ type: "string" });
+        expect(tool.schema.required ?? []).not.toContain("project");
+      } else if (!["search_history", "query_history"].includes(tool.name)) {
+        expect(tool.schema.properties).not.toHaveProperty("project");
+      }
+    }
+  }
 });
 
 function call(set: PanelToolset, name: string, params: object) {

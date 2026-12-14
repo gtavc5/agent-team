@@ -644,6 +644,17 @@ export class ProjectManager {
     return this.store.notesDir(id);
   }
 
+  private boardReadProject(
+    projectId: string,
+    project?: string,
+    restrictToProject?: boolean,
+  ): string {
+    const target = this.store.resolveProject(projectId, project);
+    if (restrictToProject && target.id !== projectId)
+      throw new Error("Aside board and issue tools are restricted to the current project");
+    return target.id;
+  }
+
   private panelApi(): PanelApi {
     return {
       ...projectQueries({
@@ -663,14 +674,13 @@ export class ProjectManager {
       messageSession: (pid, sid, text) => this.dispatch.messageSession(pid, sid, text),
       stopSession: (pid, sid) => this.dispatch.stopSession(pid, sid),
       archiveSession: (pid, sid) => this.dispatch.archiveSession(pid, sid),
-      listObjectives: (id, filter) => {
-        this.store.require(id);
-        return this.board.listObjectives(id, filter);
-      },
-      readObjective: (id, objectiveId) => {
-        this.store.require(id);
-        return this.board.readObjective(id, objectiveId);
-      },
+      listObjectives: (id, filter, project, restrictToProject) =>
+        this.board.listObjectives(this.boardReadProject(id, project, restrictToProject), filter),
+      readObjective: (id, objectiveId, project, restrictToProject) =>
+        this.board.readObjective(
+          this.boardReadProject(id, project, restrictToProject),
+          objectiveId,
+        ),
       currentTask: (wsId, oid) => this.board.currentTask(wsId, oid),
       writeObjective: this.boardMutation((id, patch, sid) =>
         this.board.writeObjective(id, patch, sid),
@@ -682,8 +692,10 @@ export class ProjectManager {
         this.board.updateItem(id, oid, itemId, patch, sid),
       ),
       deleteObjective: this.boardMutation((id, oid) => this.board.deleteObjective(id, oid)),
-      listIssues: (pid, filter) => this.board.listIssues(pid, filter),
-      readIssue: (pid, target) => this.board.readIssue(pid, target),
+      listIssues: (id, filter, project, restrictToProject) =>
+        this.board.listIssues(this.boardReadProject(id, project, restrictToProject), filter),
+      readIssue: (id, target, project, restrictToProject) =>
+        this.board.readIssue(this.boardReadProject(id, project, restrictToProject), target),
       writeIssues: this.boardMutation((pid, patches, sid) =>
         this.board.writeIssues(pid, patches, sid),
       ),
