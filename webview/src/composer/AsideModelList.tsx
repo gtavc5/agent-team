@@ -21,6 +21,7 @@ import {
   useServerClient,
   useServerSelector,
 } from "../state/serverContext";
+import { exitPopup, useExitMotion } from "../ui/useExitMotion";
 import { Icon } from "../ui/Icon";
 import { formatMessageTime } from "../ui/format";
 import { Avatar } from "../workspace/avatar";
@@ -71,6 +72,7 @@ export function AsideModelList({
   const priorHintsByModel = usePriorAsideHints(parentWorkspace.id, excludeAsideId);
 
   const popupRef = useRef<HTMLDivElement>(null);
+  useExitMotion(popupRef, exitPopup);
   const scrollRef = useRef<HTMLDivElement>(null);
   const [showFade, setShowFade] = useState(false);
   // Live aside invites are staged locally and only sent from the confirm

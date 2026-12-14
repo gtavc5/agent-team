@@ -1,5 +1,6 @@
 import { useId, useRef } from "react";
 import { createPortal } from "react-dom";
+import { exitPanel } from "../ui/useExitMotion";
 import { Icon } from "../ui/Icon";
 import { imageDownloadLink } from "../ui/downloadUrl";
 import { useDialogKeys } from "../workspace/DialogFrame";
@@ -23,6 +24,7 @@ export function ImageLightbox({
 
   return createPortal(
     <div
+      ref={exitPanel}
       className="dialog-overlay lightbox-overlay"
       onClick={(e) => {
         e.stopPropagation();

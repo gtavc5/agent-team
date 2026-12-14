@@ -56,12 +56,15 @@ export function AgentHeading({
 // header. Thinking time and tokens show on the blocks in the steps.
 export function MessageStatus({
   msg: { effort, fast, context: ctx },
+  onOpenContext,
 }: {
+  onOpenContext?: () => void;
   msg: Pick<AgentInfo, "effort" | "fast" | "context">;
 }) {
   if (!effort && !fast && ctx === undefined) return null;
   const pct =
     ctx && ctx.window > 0 ? Math.min(100, Math.round((ctx.tokens / ctx.window) * 100)) : null;
+  const Chip = onOpenContext ? "button" : "span";
   const tone = pct == null ? "" : pct >= 90 ? " ctx-high" : pct >= 70 ? " ctx-warn" : "";
   return (
     <div className="message-status">
@@ -77,15 +80,30 @@ export function MessageStatus({
       )}
       {ctx === null && <span className="status-chip ctx-chip">ctx unknown</span>}
       {ctx && pct != null && (
-        <span
+        <Chip
           className={`status-chip ctx-chip${tone}`}
           title={`Context${ctx.estimated ? " estimate" : ""}: ${ctx.tokens.toLocaleString()} / ${ctx.window.toLocaleString()} tokens`}
+          {...(onOpenContext && {
+            type: "button" as const,
+            onClick: onOpenContext,
+            "aria-label": `Open session context, ${pct}% / ${formatTokens(ctx.window)}`,
+          })}
         >
-          <span className="ctx-bar">
-            <span className="ctx-bar-fill" style={{ width: `${pct}%` }} />
+          <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true">
+            <circle cx="7" cy="7" r="5" opacity="0.22" />
+            <circle
+              cx="7"
+              cy="7"
+              r="5"
+              pathLength="100"
+              strokeDasharray={`${pct} 100`}
+              transform="rotate(-90 7 7)"
+            />
+          </svg>
+          <span>
+            <strong>{pct}%</strong> / {formatTokens(ctx.window)}
           </span>
-          ctx {formatTokens(ctx.tokens)} / {formatTokens(ctx.window)} ({pct}%)
-        </span>
+        </Chip>
       )}
     </div>
   );

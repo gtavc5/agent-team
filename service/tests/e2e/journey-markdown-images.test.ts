@@ -3,9 +3,10 @@ import { join } from "node:path";
 import type { Locator } from "playwright";
 import { expect, it } from "vitest";
 import { ProjectStore } from "../../src/project/store";
+import { historyMessage, userMessage } from "../unit/helpers/history";
 import { pilotBrowser, sandboxAgent } from "./pilot-browser";
 
-it("loads sandboxed PNG and SVG images through Files and Notes Markdown previews", async () => {
+it("loads sandboxed PNG and SVG images in chat, Files and Notes", async () => {
   await pilotBrowser(
     (root) => {
       const cwd = join(root, "workspace");
@@ -41,21 +42,83 @@ it("loads sandboxed PNG and SVG images through Files and Notes Markdown previews
           '<svg xmlns="http://www.w3.org/2000/svg" width="2000" height="400"><rect width="2000" height="400" fill="teal"/></svg>',
         );
       }
+      const base = { hostId: "local", project: "Image project", createdAt: 1, cwd };
+      const lead = "image-pilot";
+      // Leave the repository URL uncached for the Files response checks below.
+      const wide = join(notes, "figures", "wide 图.svg").replaceAll("\\", "/");
       return [
         {
-          id: "image-pilot",
+          ...base,
+          id: lead,
           name: "Image pilot",
-          project: "Image project",
           projectLink: { projectId: "image-project", role: "lead" },
-          hostId: "local",
-          cwd,
           agents: [sandboxAgent(root, cwd)],
+          messages: [
+            historyMessage("chart", `![Chart](<${wide}>)`, 1, { agentId: "pilot-agent" }),
+            {
+              ...userMessage("report", "Finished:\n\n![Result](figures/pixel.png)", 2),
+              from: { role: "worker", workspaceId: "author", name: "Author" },
+            },
+          ],
+        },
+        {
+          ...base,
+          id: "author",
+          name: "Author",
+          cwd: docs,
+          projectLink: { projectId: "image-project", role: "worker" },
+          agents: [sandboxAgent(root, docs, "author-agent")],
           messages: [],
-          createdAt: 1,
+        },
+        {
+          ...base,
+          id: "discussion",
+          name: "Discussion",
+          agents: [sandboxAgent(root, cwd, "advisor")],
+          aside: {
+            parentWorkspaceId: lead,
+            anchorMessageId: "chart",
+            anchor: { messageId: "chart", author: "Pilot Agent", content: "Chart" },
+            advisors: {},
+          },
+          messages: [
+            historyMessage("detail", "![Detail](docs/figures/pixel.png)", 3, {
+              agentId: "advisor",
+            }),
+          ],
         },
       ];
     },
     async (page) => {
+      const chat = page.locator(".messages");
+      const loaded = async (name: string) => {
+        const img = chat.getByRole("img", { name, exact: true });
+        await img.evaluate((el: HTMLImageElement) => el.decode());
+        return img;
+      };
+      const chart = await loaded("Chart");
+      const button = chat.getByRole("button", { name: "Chart" });
+      expect((await button.boundingBox())!.width).toBeCloseTo(
+        (await chart.boundingBox())!.width,
+        0,
+      );
+      await chart.click();
+      const preview = page.getByRole("dialog", { name: "Chart" });
+      expect(await preview.getByRole("img").getAttribute("src")).toBe(
+        await chart.getAttribute("src"),
+      );
+      await preview.getByRole("button", { name: "Close" }).click();
+      await chat.getByRole("button", { name: "Expand", exact: true }).click();
+      await loaded("Detail");
+      const result = await loaded("Result");
+      const author = page.locator(".task-item", { hasText: "Author" });
+      await author.hover();
+      await author.getByTitle("Delete session", { exact: true }).click();
+      await page
+        .getByRole("dialog")
+        .getByRole("button", { name: "Delete session", exact: true })
+        .click();
+      await expect.poll(() => result.getAttribute("src")).toBeNull();
       await page
         .locator("nav.side-rail")
         .getByRole("button", { name: "Files", exact: true })

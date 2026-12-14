@@ -545,7 +545,7 @@ describe("Aside in the browser", () => {
       // First Escape closes upward model list; second Escape exits draft aside scope.
       await userEvent.keyboard("{Escape}");
       await nextPaint();
-      expect(document.querySelector(".aside-model-popup")).toBeNull();
+      expect(page.getByRole("region", { name: "Select aside models" }).query()).toBeNull();
       expect(document.querySelector(".aside-scope-strip")).not.toBeNull();
       await userEvent.keyboard("{Escape}");
       await nextPaint();
@@ -908,7 +908,7 @@ describe("Aside in the browser", () => {
       expect(nitrogenBtn.disabled).toBe(true);
       await userEvent.keyboard("{Escape}");
       await nextPaint();
-      expect(document.querySelector(".aside-model-popup")).toBeNull();
+      expect(page.getByRole("region", { name: "Select aside models" }).query()).toBeNull();
     },
   );
 
@@ -1321,7 +1321,7 @@ describe("Aside in the browser", () => {
       await pressEl(get(".quote-bar-content", mainQuoteBar), mobile);
       await expect.poll(() => get("#msg-m2").classList.contains("message-highlight")).toBe(true);
       await pressEl(mainRemove, mobile);
-      expect(document.querySelector(".quote-bar")).toBeNull();
+      expect(get(".input-area").querySelector(".quote-bar")).toBeNull();
 
       // Quote an aside reply while still scoped: stays in aside scope, shows .quote-bar, jumps to reply.
       await pressEl(get('[id="aside-msg:r1"] .btn-quote'), mobile);

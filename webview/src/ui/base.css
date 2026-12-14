@@ -51,7 +51,15 @@
   --radius-sm: 5px;
   --radius: 8px;
   --radius-overlay: 12px;
+  --popup-radius: 14px;
+  --popup-inset: 5px;
+  --popup-item-radius: calc(var(--popup-radius) - var(--popup-inset));
   --press-scale: 0.97;
+  --motion-popup: 160ms;
+  --motion-panel: 210ms;
+  --motion-dismiss: 135ms;
+  --motion-exit: 165ms;
+  --ease-exit: cubic-bezier(0.4, 0, 0.7, 1);
   --motion-fast: 120ms;
   --motion-std: 220ms;
   --motion-slow: 320ms;
@@ -59,7 +67,7 @@
   --space-2: 8px;
   --space-3: 12px;
   --space-4: 16px;
-  --float-inset: clamp(8px, 1.3vw, 10px);
+  --float-inset: 6px;
   --island-radius: 15px;
   --glass-filter: none;
   --glass-well: rgb(23 26 32 / 4.8%);
@@ -194,7 +202,18 @@
 }
 
 body[data-wallpaper] {
-  background-image: linear-gradient(var(--glass-veil), var(--glass-veil)), var(--wallpaper-image);
+  background-image: var(--wallpaper-image);
+  &::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background: var(--glass-veil);
+    transition: opacity var(--motion-panel) var(--ease-out);
+  }
+  &[data-peek]::before {
+    opacity: 0;
+  }
   background-size: cover;
   background-position: center;
   --glass-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
@@ -226,6 +245,10 @@ body[data-wallpaper] {
 @media (prefers-reduced-motion: reduce) {
   :root {
     --press-scale: 1;
+    --motion-popup: 0ms;
+    --motion-panel: 0ms;
+    --motion-dismiss: 0ms;
+    --motion-exit: 0ms;
     --motion-fast: 0ms;
     --motion-std: 0ms;
     --motion-slow: 0ms;

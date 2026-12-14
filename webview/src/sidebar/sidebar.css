@@ -275,8 +275,8 @@
   align-items: center;
   justify-content: flex-end;
   flex-shrink: 0;
-  height: 40px;
-  padding-inline-end: 10px;
+  height: 30px;
+  padding-inline-end: 6px;
   & button {
     display: inline-flex;
     align-items: center;
@@ -324,9 +324,11 @@
   flex-shrink: 0;
   opacity: 0;
   transition:
-    grid-template-rows var(--motion-std) var(--ease-out),
-    opacity var(--motion-fast) var(--ease-out);
+    grid-template-rows var(--motion-exit) var(--ease-exit),
+    opacity var(--motion-exit) var(--ease-exit);
   &.open {
+    transition-duration: var(--motion-panel);
+    transition-timing-function: var(--ease-out);
     grid-template-rows: 1fr;
     opacity: 1;
   }
@@ -347,8 +349,8 @@
     align-items: center;
     justify-content: flex-end;
     gap: 2px;
-    padding: 0 4px 4px 6px;
-    margin: 0 var(--space-2) 4px;
+    padding: 0 4px 2px 6px;
+    margin: 0 var(--space-2) 2px;
     border-bottom: 1px solid var(--glass-divider);
   }
 }
@@ -702,8 +704,8 @@
   line-height: 15px;
 }
 .ws-group-items {
-  margin: 4px 0 6px 12px;
-  padding-left: 6px;
+  margin: 3px 0 6px 12px;
+  padding-left: 3px;
   border-left: 1px solid var(--glass-divider);
 }
 .ws-group-sealed {
@@ -722,6 +724,9 @@
   }
 }
 .task-status {
+  .task-item & {
+    margin-inline: 3.5px;
+  }
   flex-shrink: 0;
   width: 7px;
   height: 7px;
@@ -935,6 +940,9 @@
   opacity: 1;
 }
 .ws-archive-toggle {
+  & > .events-toggle {
+    flex: 0 0 14px;
+  }
   min-height: 23px;
   display: flex;
   align-items: center;
@@ -1059,7 +1067,7 @@
   .sidebar-actions {
     gap: 0;
     & button {
-      width: 19px;
+      width: 18px;
     }
   }
   .task-name-text .task-role-isolated,
@@ -1148,6 +1156,7 @@
       opacity: 0;
     }
     &.closing {
+      transition: opacity var(--motion-exit) var(--ease-exit);
       z-index: calc(var(--z-drawer) + 1);
       opacity: 0;
     }

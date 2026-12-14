@@ -294,8 +294,10 @@ it.each(viewports)(
     await expect.element(seal).toHaveFocus();
     expect(sock.frames().some((frame) => frame.type === "seal_project")).toBe(false);
     await userEvent.keyboard("{Escape}");
+    // Reopening must work immediately, including while the board fades.
+    expect(document.activeElement).toBe(boardRail.element());
+    expect(hits(boardRail.element())).toBe(true);
     await expect.element(board).not.toBeInTheDocument();
-    await expect.element(boardRail).toHaveFocus();
     await boardRail.click();
     await board.getByRole("button", { name: /Priority clarity/ }).click();
     await button("Ask the lead", board).click();
@@ -628,8 +630,11 @@ it("stacks phone side-panel sheets above Jump to latest and below toasts without
     // A short directory can end below Jump. Its scrim still intercepts that tap.
     expect(hits(el, jumpRect) || hits(get(".sheet-scrim"), jumpRect)).toBe(true);
     expect(hits(jump.element(), jumpRect)).toBe(false);
+    document.body.dataset.wallpaper = "";
     receive({ type: "error", message: "Toast pierces sheet" });
-    expect(hits(get(".error-toast"))).toBe(true);
+    const reachable = hits(get(".error-toast"));
+    delete document.body.dataset.wallpaper;
+    expect(reachable).toBe(true);
     fireEvent.click(get(".error-toast"));
     await escape();
     await expect.element(panel).not.toBeInTheDocument();

@@ -1,3 +1,4 @@
+import { exitPanel } from "../ui/useExitMotion";
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { type UsageOverviewResponse, usageVendors } from "../../../shared/usage";
@@ -191,7 +192,11 @@ export function UsageDashboard({ onClose, onSelectWorkspace, workspaces }: Dashb
     </span>
   );
   return createPortal(
-    <div className="board-overlay" onClick={(e) => e.target === e.currentTarget && onClose()}>
+    <div
+      ref={exitPanel}
+      className="board-overlay"
+      onClick={(e) => e.target === e.currentTarget && onClose()}
+    >
       <div
         ref={page}
         className="board-page usage-page"

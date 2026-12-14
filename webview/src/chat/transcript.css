@@ -38,21 +38,35 @@
   color: var(--text-muted);
 }
 .chat-lane {
-  container: transcript / inline-size;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
   border-radius: var(--island-radius);
   border: 1px solid var(--island-border);
-  background: var(--island-bg);
+  position: relative;
   box-shadow: var(--island-shadow);
-  backdrop-filter: var(--glass-filter);
+  /* A filter on the lane would trap toast stacking below phone sheets. */
+  &::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: calc(var(--island-radius) - 1px);
+    background: var(--island-bg);
+    backdrop-filter: var(--glass-filter);
+    pointer-events: none;
+  }
 }
 .messages {
+  container: transcript / inline-size;
   min-height: 0;
   min-width: 0;
   flex: 1;
   overflow-y: auto;
   overflow-x: hidden;
   scrollbar-gutter: stable;
-  padding: 8px 0 12px;
+  padding: 4px 0 16px;
+  mask-image: linear-gradient(transparent, black 10px, black calc(100% - 20px), transparent);
   display: flex;
   flex-direction: column;
 }
@@ -249,30 +263,31 @@
   border: 1px solid var(--border);
   white-space: nowrap;
 }
-.ctx-bar {
-  width: 44px;
-  height: 4px;
-  border-radius: 2px;
-  background: var(--bg-elevated);
-  overflow: hidden;
-  flex-shrink: 0;
-}
-.ctx-bar-fill {
-  display: block;
-  height: 100%;
-  background: var(--accent);
-  border-radius: 2px;
-}
-.ctx-warn {
-  color: var(--warning);
-  & .ctx-bar-fill {
-    background: var(--warning);
+.ctx-chip {
+  --ring: var(--accent);
+  gap: 4px;
+  padding: 1px 7px 1px 5px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+  & svg {
+    flex: none;
+    fill: none;
+    stroke: var(--ring);
+    stroke-width: 2;
   }
-}
-.ctx-high {
-  color: var(--error);
-  & .ctx-bar-fill {
-    background: var(--error);
+  &:is(button):hover {
+    border-color: color-mix(in srgb, var(--ring) 48%, var(--border-strong));
+    background: color-mix(in srgb, var(--ring) 7%, var(--bg-tertiary));
+  }
+  &.ctx-warn {
+    color: var(--warning);
+    --ring: currentColor;
+  }
+  &.ctx-high {
+    color: var(--error);
+    --ring: currentColor;
   }
 }
 .turn-footer {
@@ -473,8 +488,10 @@
   gap: 8px;
   flex-wrap: wrap;
   margin-bottom: 6px;
+  --preview-width: 300px;
   & .msg-image-btn {
     display: block;
+    max-width: min(100%, var(--preview-width));
     border-radius: var(--radius);
     overflow: hidden;
     border: 1px solid var(--border);
@@ -484,7 +501,8 @@
     }
   }
   & img {
-    max-width: min(100%, 300px);
+    max-width: 100%;
+    height: auto;
     max-height: 200px;
     display: block;
     object-fit: contain;
@@ -712,11 +730,10 @@
       min-width: min(4ch, 100%);
     }
   }
-  .ctx-bar {
-    display: none;
+  .msg-images {
+    --preview-width: 200px;
   }
   .msg-images img {
-    max-width: min(100%, 200px);
     max-height: 150px;
   }
 }

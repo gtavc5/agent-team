@@ -149,6 +149,7 @@ export const MessageItem = memo(function MessageItem({
   onLoadDetails,
   onOpenWorkspace,
   onOpenRaw,
+  onOpenContext,
 }: {
   msg: Message;
   agents: AgentInfo[];
@@ -160,6 +161,7 @@ export const MessageItem = memo(function MessageItem({
   hasReply?: boolean;
   onStartingRow?: (row: HTMLDivElement | null) => void;
   onOpenWorkspace?: (workspaceId: string) => void;
+  onOpenContext?: () => void;
   onOpenRaw?: (request: RawViewRequest) => void;
   onQuote?: (msg: Message) => void;
   onAside?: (msg: Message, anchorRect?: DOMRect) => void;
@@ -389,7 +391,7 @@ export const MessageItem = memo(function MessageItem({
                 {actions}
               </div>
             )}
-            {!isUser && <MessageStatus msg={msg} />}
+            {!isUser && <MessageStatus msg={msg} onOpenContext={onOpenContext} />}
 
             {msg.status === "outcome_unknown" && (
               <div className="delivery-outcome-unknown" role="status">

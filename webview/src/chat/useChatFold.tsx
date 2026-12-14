@@ -4,7 +4,6 @@ import "./chatFold.css";
 
 type Edge = "top" | "bottom";
 const rect = (el: Element) => el.getBoundingClientRect();
-const timing = { duration: 280, easing: "ease", fill: "both" } as const;
 
 type Gesture = {
   edge: Edge;
@@ -63,7 +62,7 @@ export function useChatFold(open: boolean) {
     const animate =
       typeof head.animate === "function" &&
       (edge === "bottom" || visible) &&
-      !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      parseFloat(getComputedStyle(head).getPropertyValue("--motion-panel")) > 0;
     const clip = body.current;
     const content = inner.current;
     const height = clip ? rect(clip).height : 0;
@@ -120,6 +119,12 @@ export function useChatFold(open: boolean) {
     clip.style.setProperty("--fold-viewport", `${limit}px`);
     // Fractional tracks follow the intrinsic size if summary details arrive
     // during the reveal. At 1fr the visible viewport is already fully laid out.
+    const styles = getComputedStyle(head);
+    const timing = {
+      duration: parseFloat(styles.getPropertyValue(open ? "--motion-panel" : "--motion-exit")),
+      easing: styles.getPropertyValue(open ? "--ease-out" : "--ease-exit").trim(),
+      fill: "both",
+    } as const;
     const size = clip.animate(
       { gridTemplateRows: [`${cap ? start / cap : 0}fr`, open ? "1fr" : "0fr"] },
       timing,

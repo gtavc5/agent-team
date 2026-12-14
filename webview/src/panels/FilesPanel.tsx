@@ -12,7 +12,13 @@ import { Fragment, jsx, jsxs } from "react/jsx-runtime";
 import { highlightTree } from "../ui/highlight";
 import { copyText } from "../ui/clipboard";
 import { ImagePathContext, MdBlock } from "../chat/markdown";
-import { FileOpenContext, splitFileRef, WIN_DRIVE, type FileRef } from "../ui/fileRef";
+import {
+  FileOpenContext,
+  splitFileRef,
+  WIN_DRIVE,
+  workspaceRawUrl,
+  type FileRef,
+} from "../ui/fileRef";
 import { formatSize, utf8Length } from "../ui/format";
 import { FileIcon } from "./FileIcon";
 import { Icon } from "../ui/Icon";
@@ -362,8 +368,7 @@ export function FilesPanel({
 
   const view = "value" in load ? load.value : null;
   const path = view?.path ?? ("path" in load && load.path ? load.path : ref.path);
-  const rawUrl = (p: string) =>
-    `api/file/raw?ws=${encodeURIComponent(wsId)}&path=${encodeURIComponent(p)}${literal}`;
+  const rawUrl = (p: string) => workspaceRawUrl(wsId, p, ref.literalPath);
   const raw = rawUrl(path);
   const filename = path.split(/[\\/]/).pop() || path;
   const downloadHref = raw + "&download=1";

@@ -461,7 +461,7 @@ function InlineCode({ children, node: _node, ...rest }: ComponentProps<"code"> &
   return <code {...rest}>{children}</code>;
 }
 
-// File previews resolve image paths via their own scoped raw-file endpoints.
+// Transcripts and file previews resolve local images through their scoped raw-file endpoints.
 // Do it before react-markdown can discard file URLs and drive-letter paths.
 export const ImagePathContext = createContext<((path: string) => string) | null>(null);
 const IMAGE_URL = /^(?:https?:|data:|blob:|\/\/)/i;

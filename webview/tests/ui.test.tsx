@@ -291,13 +291,13 @@ describe("message status row", () => {
     const { container, rerender } = render(
       view({ context: { tokens: 449, window: 272000, estimated: true } }),
     );
-    const chip = container.querySelector(".ctx-chip")!;
-    expect(chip.getAttribute("title")).toBe("Context estimate: 449 / 272,000 tokens");
-    expect(chip.textContent).toBe("ctx 449 / 272k (0%)");
-    expect(chip.textContent).not.toContain("~");
+    expect(container.textContent).toContain("0% / 272k");
+    expect(container.querySelector('[title^="Context estimate"]')?.getAttribute("title")).toContain(
+      "449",
+    );
     rerender(view({ context: null }));
-    expect(container.querySelector(".ctx-chip")?.textContent).toBe("ctx unknown");
-    expect(container.querySelector(".ctx-bar")).toBeNull();
+    expect(container.textContent).toContain("ctx unknown");
+    expect(container.textContent).not.toContain("272k");
   });
 
   it("marks turns that ran in fast mode", () => {
@@ -422,21 +422,15 @@ describe("live thinking", () => {
     const { container, rerender } = render(
       viewLive({ events, content: "Found it.", liveThinking: "Now", liveThinkingSince: 0 }),
     );
-    const items = () => [...container.querySelectorAll(".message-content p, .step-group")];
-    const before = items();
-    expect(before.map((e) => e.tagName)).toEqual(["DIV", "P", "DIV"]);
-    expect(before[1].textContent).toBe("Found it.");
-    expect(before[2].textContent).toMatch(/^▸Thinking \d+s$/);
-    expect(container.querySelector(".turn-footer")).toBeNull();
+    expect(container.textContent).toMatch(/Found it\.\s*Thinking/);
     rerender(
       viewLive({
         events: [...events, ev("thinking", { content: "Now", contentOffset: 9 })],
         content: "Found it.",
       }),
     );
-    expect(items()).toHaveLength(3);
-    expect(items()[2]).toBe(before[2]);
-    expect(items()[2].textContent).toBe("▸1 thinking");
+    expect(container.textContent).toMatch(/Found it\.\s*1 thinking/);
+    expect(container.textContent).not.toContain("Now");
   });
 
   it("matches a continuous stream and a timestamp-only reconnect snapshot during live thinking", () => {

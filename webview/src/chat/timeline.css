@@ -35,10 +35,14 @@
   cursor: default;
   color: var(--text-muted);
 }
-.trace-caret {
+.trace-header-toggle .icon {
   display: block;
+  width: 11px;
+  height: 11px;
+  fill: currentColor;
+  stroke: none;
 }
-.trace-header-toggle[aria-expanded="true"] .trace-caret {
+.trace-header-toggle[aria-expanded="true"] .icon {
   transform: rotate(90deg);
 }
 .trace-collapse-footer {
@@ -81,7 +85,7 @@
 .events-toggle,
 .trace-header-placeholder {
   font-size: 10px;
-  width: 10px;
+  width: 11px;
   flex-shrink: 0;
 }
 .step-summary {
@@ -492,6 +496,8 @@
   }
 }
 .action-target {
+  display: inline-block;
+  vertical-align: bottom;
   flex-shrink: 0;
   max-width: 45%;
   margin-right: 8px;
@@ -505,14 +511,14 @@
     text-decoration: underline;
   }
 }
-.action-error {
-  flex: 1;
-  color: var(--error);
-}
 .action-result {
   margin-top: 4px;
   color: var(--text-muted);
   white-space: pre-wrap;
+}
+.action-error {
+  flex: 1;
+  color: var(--error);
 }
 .banner-first-line {
   overflow: hidden;
@@ -552,38 +558,43 @@
 
 /* Subagents */
 .subagent-item {
+  --status-accent: var(--purple);
   --summary-accent: var(--success);
+  position: relative;
+  overflow: hidden;
   margin: 6px 0;
   border: 1px solid var(--border);
-  border-left: 3px solid var(--purple);
-  background: color-mix(in srgb, var(--purple) 5%, transparent);
-  padding: 6px 10px;
+  border-left: 0;
+  background: color-mix(in srgb, var(--status-accent) 5%, transparent);
+  padding: 6px 10px 6px 13px;
   border-radius: var(--radius);
+  &::before {
+    content: "";
+    position: absolute;
+    inset: 0 auto 0 0;
+    width: 3px;
+    background: var(--status-accent);
+  }
   &.subagent-completed {
-    border-left-color: var(--success);
-    background: color-mix(in srgb, var(--success) 4%, transparent);
+    --status-accent: var(--success);
   }
   &:is(.subagent-failed, .subagent-rejected) {
+    --status-accent: var(--error);
     --summary-accent: var(--error);
-    border-left-color: var(--error);
-    background: color-mix(in srgb, var(--error) 4%, transparent);
   }
   &:is(.subagent-queued, .subagent-paused, .subagent-stopped) {
-    border-left-color: var(--text-muted);
+    --status-accent: var(--text-muted);
+    --summary-accent: var(--text-muted);
     background: transparent;
   }
-  &:is(.subagent-paused, .subagent-stopped) {
-    --summary-accent: var(--text-muted);
-  }
   &.subagent-partial {
+    --status-accent: var(--warning);
     --summary-accent: var(--warning);
-    border-left-color: var(--warning);
-    background: color-mix(in srgb, var(--warning) 4%, transparent);
   }
 }
 .subagent-item .subagent-item {
-  margin: 4px 0;
-  background: transparent;
+  margin: 0;
+  background: color-mix(in srgb, var(--bg-primary) 72%, transparent);
 }
 .subagent-header {
   display: flex;
@@ -591,40 +602,33 @@
   gap: 6px;
   cursor: pointer;
   font-size: 12px;
+  line-height: 18px;
+  min-height: 20px;
   user-select: none;
   min-width: 0;
   transition: opacity var(--motion-fast) var(--ease-out);
 }
 .subagent-status-icon {
-  font-size: 11px;
+  display: inline-flex;
+  color: var(--status-accent);
   flex-shrink: 0;
+  & .icon {
+    width: 14px;
+    height: 14px;
+    stroke-width: 1.8;
+  }
 }
-.subagent-icon-running {
-  color: var(--purple);
+.subagent-running > .subagent-header .subagent-status-icon {
   animation: var(--motion-animation, spin) 1.2s linear infinite;
 }
-.subagent-icon-completed {
-  color: var(--success);
+.subagent-stopped > .subagent-header .icon {
+  fill: currentColor;
 }
-.subagent-icon-failed,
-.subagent-icon-rejected {
-  color: var(--error);
-}
-.subagent-icon-queued,
-.subagent-icon-paused,
-.subagent-icon-stopped {
-  color: var(--text-muted);
-}
-.subagent-icon-partial {
-  color: var(--warning);
-}
-.subagent-desc,
-.subagent-model,
-.subagent-effort {
+.subagent-title {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 .subagent-desc {
   flex: 0 1 auto;
@@ -657,21 +661,26 @@
 .subagent-time ~ .btn-cancel-subagent {
   margin-left: 0;
 }
+.subagent-details,
+.subagent-trace-page,
+.subagent-events {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
 .subagent-details {
   padding-top: 6px;
   font-size: 12px;
   & > :not(.trace-collapse-footer) {
     padding-left: 18px;
   }
+  & > .trace-collapse-footer {
+    margin-top: 0;
+  }
 }
-.subagent-loading + .subagent-trace-page {
-  margin-top: 4px;
-}
-.subagent-trace-page > :last-child {
-  margin-bottom: 0;
-}
-.subagent-events {
-  margin-bottom: 6px;
+.subagent-events > .banner {
+  margin: 0;
+  background: transparent;
 }
 .subagent-loading {
   color: var(--text-muted);
@@ -685,25 +694,16 @@
   flex-wrap: wrap;
   align-items: baseline;
   gap: 2px 8px;
-  margin-bottom: 4px;
   color: var(--text-muted);
   font-size: var(--fs-meta);
 }
 .subagent-summary {
+  --callout-accent: var(--summary-accent);
   color: var(--text-secondary);
-  padding: 4px 8px;
-  border-left: 2px solid var(--summary-accent);
-  background: color-mix(in srgb, var(--success) 6%, transparent);
-  border-radius: 2px;
 }
 .subagent-prompt {
-  padding: 6px 8px;
-  margin-bottom: 8px;
-  border-left: 2px solid var(--purple);
-  background: color-mix(in srgb, var(--purple) 6%, transparent);
-  border-radius: 2px;
+  --callout-accent: var(--purple);
   color: var(--text-primary);
-  font-size: 12px;
   & code {
     font-size: var(--fs-meta);
     padding: 1px 4px;
@@ -717,6 +717,10 @@
   }
 }
 :is(.subagent-summary, .subagent-prompt) {
+  padding: 5px 8px;
+  border-left: 2px solid var(--callout-accent);
+  border-radius: 0 4px 4px 0;
+  background: color-mix(in srgb, var(--callout-accent) 6%, transparent);
   & p {
     margin: 2px 0;
   }
@@ -735,14 +739,6 @@
 .subagent-usage {
   color: var(--text-muted);
   font-size: var(--fs-meta);
-  margin-top: 4px;
-}
-.subagent-details .event,
-.subagent-details .subagent-prompt,
-.subagent-details .subagent-summary,
-.subagent-details .subagent-item,
-.subagent-details .banner {
-  background: transparent;
 }
 .event-placeholder {
   display: block;
@@ -794,7 +790,7 @@
     padding: 4px 8px;
   }
   .subagent-item {
-    padding: 5px 6px;
+    padding: 5px 6px 5px 9px;
   }
   .subagent-details > :not(.trace-collapse-footer) {
     padding-left: 8px;

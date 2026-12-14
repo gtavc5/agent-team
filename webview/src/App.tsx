@@ -1,3 +1,4 @@
+import { exitPopup } from "./ui/useExitMotion";
 import {
   memo,
   useCallback,
@@ -82,12 +83,18 @@ const ToastHost = memo(function ToastHost({
   return (
     <div className="toasts">
       {notice && (
-        <div className="info-toast" role="status" onClick={onClearNotice} title="Dismiss">
+        <div
+          ref={exitPopup}
+          className="info-toast"
+          role="status"
+          onClick={onClearNotice}
+          title="Dismiss"
+        >
           {notice}
         </div>
       )}
       {lastError && (
-        <div className="error-toast" onClick={client.clearError} title="Dismiss">
+        <div ref={exitPopup} className="error-toast" onClick={client.clearError} title="Dismiss">
           ⚠ {lastError}
         </div>
       )}
@@ -336,7 +343,7 @@ function AppShell() {
         event.shiftKey ||
         !(event.metaKey || event.ctrlKey) ||
         event.key.toLowerCase() !== "b" ||
-        document.querySelector('[aria-modal="true"]')
+        document.querySelector('[aria-modal="true"], dialog[open]')
       )
         return;
       event.preventDefault();
@@ -413,7 +420,7 @@ function AppShell() {
       <div
         className={desktopSidebar.collapsed ? "app sidebar-collapsed" : "app"}
         ref={appRef}
-        style={{ "--sidebar-preferred": sidebarWidth + "px" } as CSSProperties}
+        style={{ "--sidebar-preferred": desktopSidebar.width + "px" } as CSSProperties}
         onClickCapture={recordTelemetryEvent}
       >
         {!hasActiveWs && toasts}
@@ -421,7 +428,7 @@ function AppShell() {
         <MobileMenuButton
           activeWsId={activeWsId}
           expanded={phone ? sidebarOpen : !desktopSidebar.collapsed}
-          compact={!phone && sidebarWidth > 0 && sidebarWidth < SIDEBAR_DEFAULT}
+          compact={!phone && desktopSidebar.width < 252}
           onClick={toggleWorkspaceMenu}
         />
         {(sidebarOpen || sidebarShield) && (

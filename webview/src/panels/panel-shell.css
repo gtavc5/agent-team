@@ -1,10 +1,11 @@
 .side-rail {
-  flex-shrink: 0;
+  position: absolute;
+  inset: 0 0 0 auto;
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 3px;
-  width: 44px;
+  width: var(--rail-width);
   padding: calc(10px + env(safe-area-inset-top, 0px)) 0 10px;
   background: var(--chrome-bg);
   backdrop-filter: var(--glass-filter);
@@ -81,9 +82,11 @@
 .workspace-body {
   --panel-max-width: calc(100% - var(--float-inset));
   --panel-width: var(--panel-target);
-  transition: --panel-width var(--motion-std) var(--ease-out);
+  transition:
+    --panel-width var(--motion-panel) var(--ease-out),
+    opacity var(--motion-panel) var(--ease-out);
   & > .chat-column {
-    transition: padding-right var(--motion-std) var(--ease-out);
+    transition: padding-right var(--motion-panel) var(--ease-out);
   }
   &:has(> .side-panel[data-companion].maximized) {
     --panel-width: var(--panel-max-width);
@@ -110,10 +113,10 @@
   border-radius: var(--island-radius);
   box-shadow: var(--island-shadow);
   transition:
-    opacity var(--motion-std) var(--ease-out),
-    translate var(--motion-std) var(--ease-out),
-    background-color var(--motion-std) var(--ease-out),
-    width var(--motion-std) var(--ease-out);
+    opacity var(--motion-panel) var(--ease-out),
+    translate var(--motion-panel) var(--ease-out),
+    background-color var(--motion-panel) var(--ease-out),
+    width var(--motion-panel) var(--ease-out);
   @starting-style {
     opacity: 0;
     translate: var(--float-inset);
@@ -136,6 +139,12 @@
       display: grid;
       grid-template-columns: minmax(0, 1fr);
       grid-template-rows: subgrid;
+      & > .chat-lane {
+        display: grid;
+        grid-row: 1 / -1;
+        grid-template-rows: subgrid;
+        grid-template-columns: minmax(0, 1fr);
+      }
     }
     & > .side-panel[data-constrained] {
       grid-row: 1 / 2;
@@ -249,7 +258,7 @@
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  transition: opacity var(--motion-std) var(--ease-out);
+  transition: opacity var(--motion-panel) var(--ease-out);
   @starting-style {
     opacity: 0;
   }
@@ -275,7 +284,7 @@
     margin-left: auto;
     & .rail-btn {
       width: 36px;
-      height: 40px;
+      height: 34px;
     }
     & .icon {
       width: 18px;
@@ -289,7 +298,7 @@
     height: var(--app-height, 100%);
     background: var(--backdrop);
     z-index: calc(var(--z-sheet) - 1);
-    transition: opacity var(--motion-std) var(--ease-out);
+    transition: opacity var(--motion-panel) var(--ease-out);
     @starting-style {
       opacity: 0;
     }

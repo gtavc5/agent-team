@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { type StreamEvent } from "../domain/client";
 import { toolNameOf } from "../state/stream";
+import { Icon } from "../ui/Icon";
 import { telemetryTarget } from "../ui/telemetryEvents";
 import { timelineBlocks, type TimelineBlock, type TimelineEvent } from "./events";
 import {
@@ -149,9 +150,7 @@ function StepBox({
             {...telemetryTarget("trace.step_toggle")}
             aria-label={open ? "Collapse steps" : "Expand steps"}
           >
-            <span className="trace-caret" aria-hidden="true">
-              ▸
-            </span>
+            <Icon name="play" />
           </button>
         ) : (
           <span className="trace-header-placeholder" aria-hidden="true" />

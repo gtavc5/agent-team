@@ -180,16 +180,17 @@ export const PanelActionItem = memo(function PanelActionItem({
           ) : (
             <span className="action-target">{target}</span>
           ))}
-        {failed ? (
-          <span className="clip action-error">{bannerFirstLine(result)}</span>
-        ) : (
-          !open && preview && <span className="banner-first-line">{preview}</span>
-        )}
-        {open && (
+        {open ? (
           <>
             {quote && <MdBlock>{quote}</MdBlock>}
-            {result && <div className="action-result">{result}</div>}
+            {result && (
+              <div className={`action-result${failed ? " action-error" : ""}`}>{result}</div>
+            )}
           </>
+        ) : failed ? (
+          <span className="clip action-error">{bannerFirstLine(result)}</span>
+        ) : (
+          preview && <span className="banner-first-line">{preview}</span>
         )}
       </div>
       {(quote || result || partial) && (

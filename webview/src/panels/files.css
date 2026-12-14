@@ -203,16 +203,6 @@
     box-shadow: var(--shadow-elevated);
   }
 }
-.md-image-btn {
-  display: inline-block;
-  max-width: 100%;
-  line-height: 0;
-  border-radius: var(--radius);
-  cursor: zoom-in;
-  &:active:not(:disabled) {
-    scale: 0.99;
-  }
-}
 .dir-view {
   display: flex;
   flex-direction: column;

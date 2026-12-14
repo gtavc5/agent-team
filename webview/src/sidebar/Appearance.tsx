@@ -1,3 +1,4 @@
+import { WallpaperPeek } from "./WallpaperPeek";
 import { useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import { formatSize } from "../ui/format";
@@ -90,7 +91,7 @@ function LocalWallpaper() {
 
   return (
     <div className="appearance-group">
-      <span>Local wallpaper</span>
+      <span className="wallpaper-heading">Local wallpaper{wallpaper && <WallpaperPeek />}</span>
       <input
         ref={input}
         type="file"

@@ -37,7 +37,7 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  transition: opacity var(--motion-fast) var(--ease-out);
+  transition: opacity var(--motion-popup) var(--ease-out);
   @starting-style {
     opacity: 0;
   }
@@ -51,16 +51,20 @@
 .dialog {
   background: var(--bg-elevated);
   border: 1px solid var(--border-strong);
-  border-radius: var(--radius-overlay);
-  padding: 22px;
+  --dialog-inset: 12px;
+  border-radius: calc(var(--dialog-inset) + var(--radius));
+  padding: var(--dialog-inset);
+  & :is(.dialog-actions button, input, textarea, select, .ui-dialog-option) {
+    border-radius: var(--radius);
+  }
   min-width: min(360px, calc(100vw - 24px));
   max-width: min(520px, calc(100vw - 24px));
   max-height: calc(var(--app-height, 100dvh) - 24px);
   overflow-y: auto;
   box-shadow: var(--shadow-elevated);
   transition:
-    opacity var(--motion-fast) var(--ease-out),
-    scale var(--motion-fast) var(--ease-out);
+    opacity var(--motion-popup) var(--ease-out),
+    scale var(--motion-popup) var(--ease-out);
   @starting-style {
     opacity: 0;
     scale: 0.98;

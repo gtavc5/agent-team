@@ -51,10 +51,10 @@ it("keeps Agents stationary and the transcript above Send through sidebar, pin a
   await themedViewport(1470, 900, "light");
   const chip = openLead();
   const input = get(".chat-input");
-  const card = get(".messages");
+  const card = get(".chat-lane");
   const code = get("pre", card);
   expect(code.scrollWidth).toBeGreaterThan(code.clientWidth);
-  expect(code.clientHeight).toBeGreaterThan(card.clientHeight);
+  expect(code.clientHeight).toBeGreaterThan(box(".messages").height);
   for (const surface of [card, get(".sidebar"), get(".input-row")]) {
     expect(styleOf(surface).backdropFilter).toBe("none");
   }
@@ -68,13 +68,20 @@ it("keeps Agents stationary and the transcript above Send through sidebar, pin a
   ]) {
     await page.viewport(Math.round(width / zoom), Math.round(900 / zoom));
     await nextPaint();
-    const x = box(chip).x;
+    const header = () =>
+      [chip, get(".mobile-menu-btn .icon"), get(".chat-meta-zone")].map((el) => [
+        box(el).x,
+        box(el).y,
+      ]);
+    const initial = header();
     const stable = () => {
-      expect(box(chip).x).toBe(x);
+      expect(header()).toEqual(initial);
       expect(hits(chip)).toBe(true);
       expectNoHorizontalOverflow(0, document.documentElement, get(".app"), card, get(".input-row"));
-      expect(box(card).left).toBe(box(".input-row").left);
-      expect(box(card).right).toBe(box(".input-row").right);
+      const row = box(".input-row");
+      expect(row.left - box(card).left).toBe(box(card).right - row.right);
+      expect(row.left).toBeGreaterThan(box(card).left);
+      expect(box(card).bottom - row.bottom).toBe(row.left - box(card).left);
     };
     const left = box(card).left;
     for (const expanded of [false, true]) {
@@ -88,7 +95,7 @@ it("keeps Agents stationary and the transcript above Send through sidebar, pin a
     await nextPaint();
     stable();
     expect(box(card).right).toBeLessThan(box(".side-panel").left);
-    expect(box(".sidebar").bottom).toBe(box(".input-row").bottom);
+    expect(box(".sidebar").bottom).toBe(box(card).bottom);
     input.focus();
     expect(box(".sidebar").width).toBeGreaterThan(0);
     for (const control of [".side-panel-pin", ".side-panel-pin", ".side-panel-max"]) {

@@ -1,3 +1,4 @@
+import { exitPanel, useExitMotion } from "../ui/useExitMotion";
 import {
   useEffect,
   useLayoutEffect,
@@ -63,6 +64,7 @@ export function SidePanel({
 }) {
   const drag = useRef<{ x: number; w: number; max: number } | null>(null);
   const self = useRef<HTMLElement>(null);
+  useExitMotion(self, exitPanel);
   const [canDock, setCanDock] = useState(true);
   // The shell already accounts for the rail, sidebar and safe areas.
   useLayoutEffect(() => {
@@ -79,7 +81,9 @@ export function SidePanel({
   useEffect(() => self.current?.focus({ preventScroll: true }), []);
   return (
     <>
-      {!inert && <div className="sheet-scrim" aria-hidden="true" onClick={onClose} />}
+      {!inert && (
+        <div ref={exitPanel} className="sheet-scrim" aria-hidden="true" onClick={onClose} />
+      )}
       <aside
         ref={self}
         tabIndex={-1}

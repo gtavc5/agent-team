@@ -54,6 +54,7 @@
 }
 
 .aside-card-header {
+  line-height: 18px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -398,19 +399,7 @@
 }
 
 /* Nested flatness (UI_ZEN): strip inner background tints inside aside cards. */
-.aside-card
-  :is(
-    .step-group,
-    .events-list,
-    .step-group-body,
-    .event,
-    .event-detail,
-    .subagent-item,
-    .subagent-details,
-    .subagent-prompt,
-    .subagent-summary,
-    .banner
-  ) {
+.aside-card :is(.step-group, .events-list, .step-group-body, .event, .event-detail, .banner) {
   background: transparent;
 }
 

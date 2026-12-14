@@ -53,6 +53,7 @@ const quote = (index: number, messageId: string) =>
 const row = (id: string) => get(`#msg-${id}`);
 const history = (count: number, start = 0) =>
   Array.from({ length: count }, (_, i) => prompt(start + i));
+const jump = () => page.getByRole("button", { name: "Jump to latest" }).query();
 const enter = () => userEvent.keyboard("{Enter}");
 const click = (element: Element) => page.elementLocator(element).click();
 const bottom = (scroll: HTMLElement) => expect.poll(() => scrollGap(scroll)).toBeLessThanOrEqual(1);
@@ -238,7 +239,7 @@ it.each(readerViewports)(
     }
     for (let i = 0; i < 7; i++) await prepend(sock);
     const latest = async () => {
-      fireEvent.click(get(".jump-latest"));
+      fireEvent.click(jump()!);
       await bottom(scroll);
       expect(row("m364")).not.toBeNull();
     };
@@ -501,7 +502,7 @@ it("retries the cursor for a missing reader anchor after reconnect without follo
   await scrollAndPaint(scroll, 0);
   expect(requests(next)).toHaveLength(1);
   scrollTo(scroll, scroll.scrollHeight);
-  expect(get(".jump-latest")).toBeNull();
+  expect(jump()).toBeNull();
   socketReceiver(next).historyPage(chat.id, [...priorHistory, ...history(20, 30)], {
     before,
     hasMore: false,
@@ -509,7 +510,7 @@ it("retries the cursor for a missing reader anchor after reconnect without follo
   await nextPaint();
   expect(row("m10").textContent).toContain("Reply 10");
   expect(Math.abs(offset() - original)).toBeLessThanOrEqual(3);
-  expect(get(".jump-latest")).not.toBeNull();
+  expect(jump()).not.toBeNull();
 });
 
 it("JR: holds an intersecting tall reply on stream and recorded re-entry, but reveals a new tail", async () => {
@@ -521,7 +522,6 @@ it("JR: holds an intersecting tall reply on stream and recorded re-entry, but re
   rows.push(prompt(12, { status: "streaming", content: "Tall readable reply.\n\n".repeat(34) }));
   historyPage(chat.id, rows, { hasMore: false });
   await bottom(scroll);
-  const jump = () => get(".jump-latest");
   scrollTo(scroll, 0);
   expect(box(row("m12")).top).toBeGreaterThanOrEqual(box(scroll).bottom);
   await expect.poll(jump, { message: "JR01_OFFSCREEN" }).not.toBeNull();
@@ -789,14 +789,14 @@ const placeIn = (scroll: HTMLElement) => (el: HTMLElement, offset: number) =>
 const hold = (el: Element, before: number) =>
   expect(Math.abs(y(el) - before)).toBeLessThanOrEqual(1);
 // Seek real Chromium animations, independent of the runner's frame rate.
-async function seekFold(group: HTMLElement, ms: number, reduce = false) {
+async function seekFold(group: HTMLElement, progress: number, reduce = false) {
   const motion = group.getAnimations({ subtree: true });
   expect(motion.length === 0).toBe(reduce);
   for (const anim of motion) {
-    if (ms === 280) anim.finish();
+    if (progress === 1) anim.finish();
     else {
       anim.pause();
-      anim.currentTime = ms;
+      anim.currentTime = progress * Number(anim.effect!.getComputedTiming().endTime);
     }
   }
   await nextPaint();
@@ -823,8 +823,8 @@ it.each([
       toggle = get("button", head),
       prose = get("#msg-m12 .message-content > div > p");
     const body = () => get(".events-list", group);
-    async function sample(ms: number, target: Element, expected: number) {
-      await seekFold(group, ms, reduce);
+    async function sample(progress: number, target: Element, expected: number) {
+      await seekFold(group, progress, reduce);
       if (clamp && target === prose && !scroll.scrollTop)
         expect(y(prose)).toBeLessThanOrEqual(expected + 1);
       else hold(target, expected);
@@ -836,13 +836,13 @@ it.each([
     for (const edge of ["top", "bottom"]) {
       fireEvent.click(toggle);
       await sample(0, head, top);
-      await sample(110, head, top);
+      await sample(0.5, head, top);
       const middle = y(prose);
       if (!reduce) expect(middle - folded).toBeGreaterThan(1);
-      await sample(279, head, top);
+      await sample(0.995, head, top);
       const first = get(".event", group),
         almost = y(first);
-      await sample(280, head, top);
+      await sample(1, head, top);
       hold(first, almost);
       if (count === 80) expect(box(body()).height).toBeGreaterThan(3000);
       if (!reduce)
@@ -871,7 +871,7 @@ it.each([
         hold(tail, last);
         await expect.element(tail).toBeInViewport({ ratio: 0.99 });
       }
-      await sample(110, anchor, start);
+      await sample(0.5, anchor, start);
       if (!reduce && edge === "bottom") expect(y(tail)).toBeGreaterThan(last + 1);
       if (!reduce && edge === "top") {
         const closing = y(prose);
@@ -880,8 +880,8 @@ it.each([
         hold(prose, closing);
         fireEvent.click(toggle);
       }
-      await sample(220, anchor, start);
-      await sample(280, anchor, start);
+      await sample(0.85, anchor, start);
+      await sample(1, anchor, start);
       expect(body()).toBeNull();
       if (edge === "bottom") {
         expect(document.activeElement).toBe(toggle);
@@ -895,12 +895,12 @@ it.each([
     }
     if (width === 1280) {
       fireEvent.click(toggle);
-      await seekFold(group, 280);
+      await seekFold(group, 1);
       const footer = get(".trace-collapse", group);
       await place(footer, scroll.clientHeight / 2);
       fireEvent.click(footer);
-      await seekFold(group, 110);
-      fireEvent.click(get(".jump-latest"));
+      await seekFold(group, 0.5);
+      fireEvent.click(jump()!);
       await nextPaint();
       expect(scrollGap(scroll)).toBeLessThanOrEqual(1);
     }
@@ -924,13 +924,13 @@ it.each([false, true])(
       tail = row("m13");
     const natural = maxTop(scroll);
     fireEvent.click(toggle);
-    await seekFold(group, 280, reduce);
+    await seekFold(group, 1, reduce);
     const pinned = natural + 160;
     await scrollAndPaint(scroll, pinned);
     const top = y(head);
     expect(top).toBeGreaterThan(box(scroll).top);
     fireEvent.click(toggle);
-    for (const t of reduce ? [280] : [0, 110, 279, 280]) {
+    for (const t of reduce ? [1] : [0, 0.5, 0.995, 1]) {
       await seekFold(group, t, reduce);
       hold(head, top);
     }
@@ -955,12 +955,12 @@ it.each([false, true])(
       await scrollAndPaint(scroll, 0);
     } else {
       fireEvent.click(toggle);
-      await seekFold(group, 280);
+      await seekFold(group, 1);
       hold(head, top + 40);
       fireEvent.click(toggle);
       await seekFold(group, 0);
     }
-    fireEvent.click(get(".jump-latest"));
+    fireEvent.click(jump()!);
     await bottom(scroll);
     expect(box(tail).bottom).toBeLessThanOrEqual(box(scroll).bottom);
     expect(maxTop(scroll)).toBeCloseTo(natural + box(tail).height - tailHeight, 0);
@@ -981,8 +981,8 @@ it.each([false, true])(
     const toggle = get(".trace-header-toggle", group);
     const prose = get("#msg-m12 .message-content > div > p");
     const body = () => get(":scope > .chat-fold-body", group);
-    const seekPinned = async (ms: number, anchor: Element, top: number) => {
-      await seekFold(group, ms, reduce);
+    const seekPinned = async (progress: number, anchor: Element, top: number) => {
+      await seekFold(group, progress, reduce);
       hold(anchor, top);
     };
     const place = placeIn(scroll);
@@ -995,12 +995,12 @@ it.each([false, true])(
     const natural = maxTop(scroll);
     const top = y(toggle);
     fireEvent.click(toggle);
-    await seekFold(group, 110, reduce);
+    await seekFold(group, 0.5, reduce);
     expect(get(".subagent-loading", group).textContent).toContain("Loading trace");
     supply(1);
     expect(get(".subagent-loading", group)).toBeNull();
     hold(toggle, top);
-    await seekFold(group, 280, reduce);
+    await seekFold(group, 1, reduce);
     expect(box(get(".subagent-details", group)).height).toBeGreaterThan(scroll.clientHeight);
 
     await place(toggle, 70);
@@ -1014,9 +1014,9 @@ it.each([false, true])(
     const nested = get(".subagent-item", group);
     await place(nested, scroll.clientHeight / 2);
     fireEvent.click(get(".trace-header-toggle", nested));
-    await seekFold(nested, 110, reduce);
+    await seekFold(nested, 0.5, reduce);
     supply(3);
-    await seekFold(nested, 280, reduce);
+    await seekFold(nested, 1, reduce);
     expect(nested.textContent).toContain("Trace row 1.");
 
     const footer = get(":scope > .trace-collapse-footer button", get(".subagent-details", group));
@@ -1026,23 +1026,23 @@ it.each([false, true])(
     footer.focus({ preventScroll: true });
     fireEvent.click(footer);
     expect(document.activeElement).toBe(toggle);
-    await seekPinned(110, prose, anchor);
+    await seekPinned(0.5, prose, anchor);
     if (!reduce) {
       expect(box(body()).height).toBeGreaterThan(0);
       expect(box(body()).height).toBeLessThan(scroll.clientHeight);
     }
-    await seekPinned(280, prose, anchor);
+    await seekPinned(1, prose, anchor);
     expect(get(".subagent-details", group)).toBeNull();
     expect(maxTop(scroll)).toBeCloseTo(natural, 0);
     const header = y(toggle);
     fireEvent.click(toggle);
     supply(4);
-    await seekPinned(280, toggle, header);
+    await seekPinned(1, toggle, header);
     await scrollAndPaint(scroll, natural + 40);
     const pinned = y(toggle);
     fireEvent.click(toggle);
-    await seekPinned(110, toggle, pinned);
-    await seekPinned(280, toggle, pinned);
+    await seekPinned(0.5, toggle, pinned);
+    await seekPinned(1, toggle, pinned);
     expect(maxTop(scroll)).toBeCloseTo(natural + 40, 0);
   },
 );
@@ -1058,7 +1058,7 @@ it.each([false, true])(
     const group = get("#msg-m10 .subagent-item"),
       toggle = get(".trace-header-toggle", group);
     fireEvent.click(toggle);
-    await seekFold(group, takeover ? 110 : 280);
+    await seekFold(group, takeover ? 0.5 : 1);
     if (takeover) {
       fireEvent.wheel(scroll, { deltaY: -60 });
       await scrollAndPaint(scroll, scroll.scrollTop - 60);

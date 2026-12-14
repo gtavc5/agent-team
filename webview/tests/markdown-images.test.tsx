@@ -46,7 +46,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-it("leaves chat images intact without routing to the filesystem", () => {
+it("keeps unscoped Markdown independent of the filesystem", () => {
   const { container } = render(
     <MdBlock>{images([...passthrough, "figures/a.png", "file:///abs/a.png", ...blocked])}</MdBlock>,
   );

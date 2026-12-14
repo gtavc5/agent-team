@@ -155,6 +155,26 @@ it("sets both persisted themes before the app bundle and restores the workspace"
         await chat.waitFor();
         expect(await page.locator("html").getAttribute("data-theme")).toBe(choice);
       }
+      // The header must reach the right edge even when the rail fades away.
+      const appearance = page.getByRole("button", { name: "Appearance", exact: true });
+      await appearance.click();
+      await page
+        .locator(".appearance-popover input[type=file]")
+        .setInputFiles(join(__dirname, "../../../webview/public/icons/icon-192.png"));
+      const preview = page.getByRole("button", { name: "Hold to preview" });
+      await preview.hover();
+      const visible = () => chat.evaluate((el) => el.checkVisibility({ checkOpacity: true }));
+      await page.mouse.down();
+      await expect.poll(visible).toBe(false);
+      const header = (await page.locator(".chat-header").boundingBox())!;
+      expect(header.x + header.width).toBe(page.viewportSize()!.width);
+      await page.mouse.up();
+      await expect.poll(visible).toBe(true);
+      await page.keyboard.press("Escape");
+      await page.keyboard.press("Alt+p");
+      await page.getByRole("dialog", { name: "Wallpaper preview" }).waitFor();
+      await page.keyboard.press("Escape");
+      await expect.poll(visible).toBe(true);
     },
   );
 }, 45_000);

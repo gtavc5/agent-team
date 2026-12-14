@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
+import { exitPopup } from "../ui/useExitMotion";
 import { Icon } from "../ui/Icon";
 import type { AgentInfo } from "../domain/client";
 
@@ -22,9 +23,6 @@ export function StopControl({
         onClick={() => onStop([agent.id])}
       >
         <Icon name="stop" />
-        <span className="stop-label" aria-hidden="true">
-          Stop
-        </span>
       </button>
     );
   }
@@ -131,7 +129,7 @@ function StopPopover({
         </span>
       </button>
       {mode && (
-        <div className="stop-popover">
+        <div ref={exitPopup} className="stop-popover">
           <div
             ref={panel}
             id={id}

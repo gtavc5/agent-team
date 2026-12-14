@@ -11,6 +11,10 @@ export const FileOpenContext = createContext<
   ((ref: string, options?: FileOpenOptions) => void) | null
 >(null);
 
+export function workspaceRawUrl(wsId: string, path: string, literal = false) {
+  return `api/file/raw?ws=${encodeURIComponent(wsId)}&path=${encodeURIComponent(path)}${literal ? "&literal=1" : ""}`;
+}
+
 export interface FileRef {
   path: string;
   // Preserve the name byte-for-byte through preview and raw-file requests.

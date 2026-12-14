@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { type AnonCorpus } from "../../../scripts/dev/export-anon-corpus";
 import { TRACE_MAX_BYTES, TRACE_MAX_EVENTS } from "../../../shared/subagent-trace";
+import { setContextWorkerTestConfig } from "../../src/usage/context-service";
 import { ProjectStore } from "../../src/project/store";
 import { PiRpcClient } from "../../src/session/pi-rpc";
 import type { Message, WorkspaceState } from "../../src/workspace/types";
@@ -22,6 +23,13 @@ it("keeps the reading anchor, width and child transcript stable across toggles, 
   // that result through real persisted history and the production detail fetch.
   const reply = projected.messages.find((m) => m.events?.some((e) => e.kind === "subagent_start"))!;
   const child = reply.events!.find((e) => e.kind === "subagent_start")!.subagent!;
+  // The Codex recording includes a refused finish_task, followed by a separate child turn.
+  const tools = await replay(
+    "codex",
+    readRecording(recordingPath("codex", "tools")),
+    await loadFixture("codex", "tools"),
+  );
+  const refusal = tools.messages.find((m) => m.events?.some((e) => e.toolResultIsError))!;
   const cached = corpus.workspaces.at(-1)!.messages[0] as unknown as Message;
   const switches = corpus.telemetry.filter(({ action }) => action === "workspace.switch");
 
@@ -51,20 +59,7 @@ it("keeps the reading anchor, width and child transcript stable across toggles, 
         const cwd = directories.get(metadata.cwd)!;
         const agent = sandboxAgent(root, cwd, `pilot-agent-${i}`);
         const history =
-          i === 0
-            ? projected.messages
-            : i === 1
-              ? [
-                  {
-                    id: "switch-anchor",
-                    kind: "user",
-                    agentId: null,
-                    status: "done",
-                    timestamp: 2,
-                    content: "Other pilot session",
-                  } satisfies Message,
-                ]
-              : (messages as unknown as Message[]);
+          i === 0 ? projected.messages : i === 1 ? [refusal] : (messages as unknown as Message[]);
         return {
           ...(metadata as unknown as WorkspaceState),
           id: `pilot-${i}`,
@@ -128,6 +123,9 @@ it("keeps the reading anchor, width and child transcript stable across toggles, 
           .find((m) => m.id === reply.id)!.events;
       const stored = structuredClone(wasStored());
 
+      const headerPosition = () =>
+        page.locator(".chat-meta-zone").evaluate((el) => el.getBoundingClientRect().left);
+      const headerLeft = await headerPosition();
       const detailText = await showTrace();
       for (const _ of switches.slice(0, 2)) {
         await closeTrace.click();
@@ -135,7 +133,9 @@ it("keeps the reading anchor, width and child transcript stable across toggles, 
         expect(await geometry()).toEqual(baseline);
         expect(await nodes()).toBeLessThanOrEqual(collapsedCeiling);
         await selectSession(page, "Switch target");
-        await messages.getByText("Other pilot session", { exact: true }).waitFor();
+        const failed = messages.locator(".banner-failed");
+        await failed.waitFor();
+        expect(await headerPosition()).toBe(headerLeft);
         expect(await messages.locator(".subagent-item").count()).toBe(0);
         await page.locator(".ws-group-project").getByText("Trace pilot", { exact: true }).click();
         await expectEquivalent(page, collapsed);
@@ -201,6 +201,25 @@ it("keeps the reading anchor, width and child transcript stable across toggles, 
         expect(await widths()).toEqual(folded);
       }
 
+      await selectSession(page, "Switch target");
+      const banner = messages.locator(".banner-failed");
+      await banner.getByRole("button", { name: "more" }).click();
+      const error = refusal.events!.find((e) => e.toolResultIsError)!.toolResult!;
+      expect((await banner.innerText()).split(error)).toHaveLength(2);
+      expect(await banner.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+      // The pilot runs from source, without the bundled context worker.
+      setContextWorkerTestConfig({ allowInline: true });
+      try {
+        const response = page.waitForResponse(
+          (r) => new URL(r.url()).pathname === "/api/workspaces/pilot-1/context",
+        );
+        await messages.getByRole("button", { name: /Open session context/ }).click();
+        expect((await response).ok()).toBe(true);
+        await page.getByRole("button", { name: "Close Session context" }).click();
+      } finally {
+        setContextWorkerTestConfig(null);
+      }
+
       await page.locator(".ws-archive-toggle").click();
       const archives = page.locator(".task-item-archived");
       expect(await archives.count()).toBe(3);
@@ -211,6 +230,9 @@ it("keeps the reading anchor, width and child transcript stable across toggles, 
       await selectSession(page, "Archived 4");
       const archived = page.locator(".messages .message-agent");
       await archived.filter({ has: page.locator(".subagent-item") }).waitFor();
+      const notice = await page.locator(".archived-banner").boundingBox();
+      const sidebar = (await page.locator(".sidebar").boundingBox())!;
+      expect(notice!.x).toBeGreaterThan(sidebar.x + sidebar.width);
       const persisted = server["registry"].root("pilot-4")!.getMessages();
       expect(persisted).toHaveLength(1);
       expect(persisted[0].events?.map(({ kind }) => kind)).toEqual(

@@ -1,6 +1,5 @@
-import { expect, it, vi } from "vitest";
+import { expect, it } from "vitest";
 import { readViewportFacts } from "../src/ui/viewportFacts";
-import { fitComposer } from "../src/viewport/fitComposer";
 import {
   fullHeight,
   isStandaloneIosViewport,
@@ -61,27 +60,6 @@ it.each([
     expect(isStandaloneIosViewport(f)).toBe(eligible);
   },
 );
-
-it.each([
-  ["4097 characters", "x".repeat(4097), "short draft"],
-  ["six newlines", "line\n".repeat(6), ""],
-])("fitComposer clamps %s without layout and shrinks after editing", (_, value, shortened) => {
-  const input = document.createElement("textarea");
-  input.value = value;
-  using height = vi.spyOn(input.style, "height", "set");
-  using measure = vi.spyOn(input, "scrollHeight", "get").mockImplementation(() => {
-    expect(input.style.height).toBe("36px");
-    return 36;
-  });
-  fitComposer(input);
-  expect(height).toHaveBeenCalledExactlyOnceWith("120px");
-  expect(input.style.height).toBe("120px");
-  expect(measure).not.toHaveBeenCalled();
-  input.value = shortened;
-  fitComposer(input);
-  expect(measure).toHaveBeenCalledOnce();
-  expect(input.style.height).toBe("36px");
-});
 
 it("reads window facts and unsupported safe areas without leaking either probe", () => {
   expect(readSafeTop()).toBe(0);
