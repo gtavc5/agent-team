@@ -25,7 +25,7 @@ import { Icon } from "../ui/Icon";
 import { formatMessageTime } from "../ui/format";
 import { Avatar } from "../workspace/avatar";
 import { EffortSelect, selectableLevels } from "../workspace/EffortSelect";
-import { sharedGeminiSlug, shortModel, usableModels } from "../workspace/models";
+import { logicalModelKey, sameLogicalModel, shortModel, usableModels } from "../workspace/models";
 import type { AsideScope, DraftAsidePick } from "./draftStore";
 
 interface ModelRowEntry {
@@ -114,14 +114,10 @@ export function AsideModelList({
   // tab) is already live: drop it so it is not invited or counted twice.
   useEffect(() => {
     if (inviting) return;
-    const joinedModels = new Set(
-      (activeAside?.agents ?? [])
-        .map((a) => a.model)
-        .filter((model): model is string => Boolean(model)),
-    );
+    const joinedModels = new Set((activeAside?.agents ?? []).map((a) => logicalModelKey(a.model)));
     if (joinedModels.size === 0) return;
     setStagedLivePicks((prev) => {
-      const next = prev.filter((p) => !joinedModels.has(p.model));
+      const next = prev.filter((p) => !joinedModels.has(logicalModelKey(p.model)));
       return next.length === prev.length ? prev : next;
     });
   }, [activeAside?.agents, inviting]);
@@ -159,13 +155,14 @@ export function AsideModelList({
       if (!a.model) continue;
       // The anchored reply's author owns its model row when several parent
       // agents share that model, so their fork toggle attaches to the author.
-      if (!parentAgentByModel.has(a.model) || a.id === anchorAgentId) {
-        parentAgentByModel.set(a.model, a);
+      const modelKey = logicalModelKey(a.model);
+      if (!parentAgentByModel.has(modelKey) || a.id === anchorAgentId) {
+        parentAgentByModel.set(modelKey, a);
       }
       const key = a.name.trim().toLowerCase();
       if (key) {
         const set = parentNamesByModel.get(key) ?? new Set<string>();
-        set.add(a.model);
+        set.add(modelKey);
         parentNamesByModel.set(key, set);
       }
     }
@@ -182,34 +179,42 @@ export function AsideModelList({
             }));
 
     const modelById = new Map(catalog.map((m) => [m.id, m]));
+    // One row per logical model; retain a concrete catalog ID for the request.
+    const byKey = new Map<string, ModelOption>();
+    for (const opt of catalog) {
+      const key = logicalModelKey(opt.id);
+      if (!byKey.has(key) || priorHintsByModel[key]?.model === opt.id) byKey.set(key, opt);
+    }
     const seenModels = new Set<string>();
     const mapped: ModelRowEntry[] = [];
 
     for (const p of presets) {
-      if (!p.model || seenModels.has(p.model)) continue;
-      const opt = modelById.get(p.model);
+      if (!p.model) continue;
+      const key = logicalModelKey(p.model);
+      if (seenModels.has(key)) continue;
+      const parentAgent = parentAgentByModel.get(key);
+      const opt = modelById.get(parentAgent?.model ?? p.model) ?? byKey.get(key);
       if (!opt) continue;
-      const parentAgent = parentAgentByModel.get(opt.id);
       const nameKey = p.name.trim().toLowerCase();
       const nameClaimedElsewhere =
         !parentAgent &&
         !!nameKey &&
         (parentNamesByModel.get(nameKey)?.size ?? 0) > 0 &&
-        !parentNamesByModel.get(nameKey)?.has(opt.id);
+        !parentNamesByModel.get(nameKey)?.has(key);
       if (nameClaimedElsewhere) continue;
-      seenModels.add(p.model);
+      seenModels.add(key);
       mapped.push({
         model: opt,
         parentAgent,
         mappedPreset: p,
-        priorHint: priorHintsByModel[opt.id],
+        priorHint: priorHintsByModel[key],
         isParentModel: Boolean(parentAgent),
       });
     }
 
     for (const [modelId, parentAgent] of parentAgentByModel) {
       if (seenModels.has(modelId)) continue;
-      const opt = modelById.get(modelId);
+      const opt = modelById.get(parentAgent.model) ?? byKey.get(modelId);
       if (!opt) continue;
       seenModels.add(modelId);
       mapped.push({
@@ -223,9 +228,10 @@ export function AsideModelList({
     // Keep selected rows and their author identity when the model leaves the catalog.
     const activePicks = scope.kind === "draft" ? scope.picks : stagedLivePicks;
     for (const pick of activePicks) {
-      if (seenModels.has(pick.model) || modelById.has(pick.model)) continue;
-      seenModels.add(pick.model);
-      const parentAgent = parentAgentByModel.get(pick.model);
+      const key = logicalModelKey(pick.model);
+      if (seenModels.has(key) || byKey.has(key)) continue;
+      seenModels.add(key);
+      const parentAgent = parentAgentByModel.get(key);
       mapped.push({
         model: { id: pick.model, label: shortModel(pick.model), backend: "pi" as const },
         parentAgent,
@@ -234,21 +240,11 @@ export function AsideModelList({
       });
     }
 
-    const selectedModels = new Set([
-      ...activePicks.map((pick) => pick.model),
-      ...(activeAside?.agents ?? []).map((agent) => agent.model).filter((id) => modelById.has(id)),
-    ]);
-    // Named rows and current selections take precedence over bare pool siblings.
-    const listedGeminiSlugs = new Set([
-      ...mapped.map((row) => sharedGeminiSlug(row.model.id)),
-      ...Array.from(selectedModels, sharedGeminiSlug),
-    ]);
     const unmappedPrior: ModelRowEntry[] = [];
     const unmappedRest: ModelRowEntry[] = [];
-    for (const opt of catalog) {
-      if (seenModels.has(opt.id)) continue;
-      seenModels.add(opt.id);
-      const hint = priorHintsByModel[opt.id];
+    for (const [key, opt] of byKey) {
+      if (seenModels.has(key)) continue;
+      const hint = priorHintsByModel[key];
       const entry: ModelRowEntry = { model: opt, priorHint: hint, isParentModel: false };
       if (hint) unmappedPrior.push(entry);
       else unmappedRest.push(entry);
@@ -257,13 +253,7 @@ export function AsideModelList({
 
     return {
       presetRows: mapped,
-      otherRows: [...unmappedPrior, ...unmappedRest].filter(({ model }) => {
-        const slug = sharedGeminiSlug(model.id);
-        if (!slug || selectedModels.has(model.id)) return true;
-        if (listedGeminiSlugs.has(slug)) return false;
-        listedGeminiSlugs.add(slug);
-        return true;
-      }),
+      otherRows: [...unmappedPrior, ...unmappedRest],
     };
   }, [
     models,
@@ -274,7 +264,6 @@ export function AsideModelList({
     anchorAgentId,
     scope,
     stagedLivePicks,
-    activeAside?.agents,
   ]);
 
   const allRowsCount = presetRows.length + otherRows.length;
@@ -307,7 +296,7 @@ export function AsideModelList({
         modelsList.push(p.model);
       }
     } else if (activeAside) {
-      const joinedModels = new Set(activeAside.agents.map((a) => a.model));
+      const joinedModels = new Set(activeAside.agents.map((a) => logicalModelKey(a.model)));
       for (const a of activeAside.agents) {
         set.add(a.name.trim().toLowerCase());
         const presetName = activeAside.aside?.advisors[a.id]?.presetName;
@@ -317,7 +306,7 @@ export function AsideModelList({
       // Staged picks claim their advisor slot; models already joined
       // are counted via activeAside.agents, never twice.
       for (const p of stagedLivePicks) {
-        if (joinedModels.has(p.model)) continue;
+        if (joinedModels.has(logicalModelKey(p.model))) continue;
         set.add(p.name.trim().toLowerCase());
         modelsList.push(p.model);
       }
@@ -362,7 +351,9 @@ export function AsideModelList({
     if (scope.kind === "draft") {
       onUpdateDraftPick(model, patch);
     } else {
-      setStagedLivePicks((prev) => prev.map((p) => (p.model === model ? { ...p, ...patch } : p)));
+      setStagedLivePicks((prev) =>
+        prev.map((p) => (sameLogicalModel(p.model, model) ? { ...p, ...patch } : p)),
+      );
     }
   };
 
@@ -370,7 +361,7 @@ export function AsideModelList({
     const { model } = entry;
     if (inviting) return;
     if (scope.kind === "draft") {
-      const existing = scope.picks.find((p) => p.model === model.id);
+      const existing = scope.picks.find((p) => sameLogicalModel(p.model, model.id));
       if (existing) {
         onToggleDraftPick(existing);
         return;
@@ -381,13 +372,13 @@ export function AsideModelList({
     }
 
     if (!activeAside) return;
-    if (activeAside.agents.some((a) => a.model === model.id)) return;
+    if (activeAside.agents.some((a) => sameLogicalModel(a.model, model.id))) return;
 
     // Live rows only stage locally; nothing is invited until the confirm
     // footer is clicked (invited advisors cannot be removed from an aside).
-    const staged = stagedLivePicks.find((p) => p.model === model.id);
+    const staged = stagedLivePicks.find((p) => sameLogicalModel(p.model, model.id));
     if (staged) {
-      setStagedLivePicks((prev) => prev.filter((p) => p.model !== model.id));
+      setStagedLivePicks((prev) => prev.filter((p) => !sameLogicalModel(p.model, model.id)));
       return;
     }
     const pick = buildPick(entry);
@@ -419,7 +410,7 @@ export function AsideModelList({
           client.showError(res.error ?? "Failed to invite advisor.");
           continue;
         }
-        succeeded.add(pick.model);
+        succeeded.add(logicalModelKey(pick.model));
         if (res.newAgentId) lastNewAgentId = res.newAgentId;
       }
     } finally {
@@ -427,7 +418,7 @@ export function AsideModelList({
     }
     if (succeeded.size > 0) {
       if (mountedRef.current) {
-        setStagedLivePicks((prev) => prev.filter((p) => !succeeded.has(p.model)));
+        setStagedLivePicks((prev) => prev.filter((p) => !succeeded.has(logicalModelKey(p.model))));
       }
       if (mountedRef.current && activeAsideIdRef.current === targetAsideId && lastNewAgentId) {
         onSelectAsideAgent?.(lastNewAgentId);
@@ -443,12 +434,12 @@ export function AsideModelList({
   const renderRow = (entry: ModelRowEntry) => {
     const { model, parentAgent, mappedPreset, priorHint, isParentModel } = entry;
     const modelShort = shortModel(model.id);
-    const activePick = (scope.kind === "draft" ? scope.picks : stagedLivePicks).find(
-      (p) => p.model === model.id,
+    const activePick = (scope.kind === "draft" ? scope.picks : stagedLivePicks).find((p) =>
+      sameLogicalModel(p.model, model.id),
     );
     const joinedAgent =
       scope.kind === "live" && activeAside
-        ? activeAside.agents.find((a) => a.model === model.id)
+        ? activeAside.agents.find((a) => sameLogicalModel(a.model, model.id))
         : undefined;
     const isSelected = Boolean(activePick || joinedAgent);
     const isAdvisorCapped =
@@ -512,7 +503,7 @@ export function AsideModelList({
 
     return (
       <div
-        key={model.id}
+        key={logicalModelKey(model.id)}
         className={`aside-model-row${isSelected ? " selected" : ""}${joinedAgent ? " joined" : ""}${isAdvisorCapped ? " advisor-capped" : ""}`}
       >
         <div className="aside-model-row-top">

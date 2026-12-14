@@ -85,9 +85,6 @@
   white-space: nowrap;
   font-size: var(--fs-meta);
   color: var(--text-muted);
-  &.advisory {
-    color: var(--warning);
-  }
 }
 
 .aside-avatars {

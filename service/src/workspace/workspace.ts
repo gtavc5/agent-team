@@ -1,4 +1,4 @@
-import { clampGeminiEffort, selectGeminiModelRoute } from "../quota/gemini-pools";
+import { clampGeminiEffort } from "../quota/gemini-pools";
 import { sharedGeminiSlug } from "../../../shared/models";
 import {
   isContextClearedMessage,
@@ -247,11 +247,18 @@ export class Workspace {
     // Pre-upgrade saved asides carried a server-side `collapsed` flag; collapse
     // is client-local now, so strip the legacy key on restore.
     this.aside = aside;
-    if (this.aside && "collapsed" in this.aside) {
-      const { collapsed: _legacyCollapsed, ...rest } = this.aside as AsideState & {
-        collapsed?: unknown;
-      };
-      this.aside = rest;
+    if (this.aside) {
+      if ("collapsed" in this.aside) {
+        const { collapsed: _legacyCollapsed, ...rest } = this.aside;
+        this.aside = rest;
+      }
+      // Old advisor records carried display metadata, never session permissions.
+      for (const [id, advisor] of Object.entries(this.aside.advisors)) {
+        if ("readOnlyEnforcement" in advisor) {
+          const { readOnlyEnforcement: _legacyEnforcement, ...rest } = advisor;
+          this.aside = { ...this.aside, advisors: { ...this.aside.advisors, [id]: rest } };
+        }
+      }
     }
     this.cachedAsideSummary = this.aside?.summary;
     this.createdAt = Date.now();
@@ -1132,11 +1139,7 @@ export class Workspace {
       isDefault,
       ...(options?.handoff && { handoff: options.handoff }),
     };
-    const selected = this.selectGeminiModel(
-      model,
-      undefined,
-      Boolean(this.aside || config.readOnly),
-    );
+    const selected = this.cb?.geminiPools?.select(model);
     const session = host.createSession(id, {
       cwd: this.cwd,
       model,
@@ -1369,13 +1372,6 @@ export class Workspace {
     );
   }
 
-  private selectGeminiModel(logicalModel: string, preferredPhysical?: string, readOnly?: boolean) {
-    return selectGeminiModelRoute(this.cb?.geminiPools, logicalModel, {
-      preferredPhysical,
-      readOnly: Boolean(this.aside || readOnly),
-    });
-  }
-
   private replaceBackendSession(
     agent: AgentEntry,
     params: {
@@ -1414,8 +1410,7 @@ export class Workspace {
       agentState: (agent) => this.agentState(agent),
       canSwitchBackend: (agent, state) => this.canSwitchBackend(agent, state),
       modelOptions: () => this.cb?.modelOptions?.(),
-      selectGeminiModel: (logicalModel, readOnly) =>
-        this.selectGeminiModel(logicalModel, undefined, readOnly),
+      selectGeminiModel: (logicalModel) => this.cb?.geminiPools?.select(logicalModel),
       replaceBackendSession: (agent, params) => this.replaceBackendSession(agent, params),
       onModelChanged: (agent) => this.dispatcher.onModelChanged(agent),
       notifyAgentUpdated: (agent) => this.cb?.onAgentUpdated?.(this.id, this.agentInfo(agent)),
@@ -2099,14 +2094,10 @@ export class Workspace {
       lastReplyByAdvisor: rawSummary?.lastReplyByAdvisor ?? {},
       lastReplyByModel: rawSummary?.lastReplyByModel ?? {},
     };
-    const advisoryReadOnly = Object.values(this.aside.advisors).some(
-      (a) => a.readOnlyEnforcement === "advisory",
-    );
     const { summary: _persistedSummary, ...asideState } = this.aside;
     return {
       ...asideState,
       ...summary,
-      advisoryReadOnly,
     };
   }
 

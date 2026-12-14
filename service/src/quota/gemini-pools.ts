@@ -30,26 +30,6 @@ export function clampGeminiEffort(model: string, effort?: string, levels?: reado
 export const geminiAgyRow = (r: QuotaRow) =>
   r.provider === AGY && /^gemini(?: models)?$/i.test(r.name.trim());
 
-// A hard read-only Ultra advisor cannot fail over to advisory-only ACP.
-export function requiredGeminiPoolFor(
-  logicalModel: string,
-  readOnly?: boolean,
-): GeminiPool | undefined {
-  return readOnly && logicalModel.startsWith(`${ULTRA}/`) ? ULTRA : undefined;
-}
-
-export function selectGeminiModelRoute(
-  pools: Pick<GeminiPoolRouter, "select"> | undefined,
-  logicalModel: string,
-  options?: { preferredPhysical?: string; readOnly?: boolean },
-): { model: string; retryAt?: number } | undefined {
-  return pools?.select(
-    logicalModel,
-    options?.preferredPhysical,
-    requiredGeminiPoolFor(logicalModel, options?.readOnly),
-  );
-}
-
 // One service-wide view of the two physical budgets. Choosing is side-effect free:
 // workspace dispatch confirms a physical model before changing the sidebar indication.
 export class GeminiPoolRouter {
@@ -109,7 +89,6 @@ export class GeminiPoolRouter {
   select(
     logicalModel: string,
     preferredPhysical?: string,
-    allowedPool?: GeminiPool,
   ): { model: string; retryAt?: number } | undefined {
     const slug = sharedGeminiSlug(logicalModel);
     if (!slug) return;
@@ -122,11 +101,7 @@ export class GeminiPoolRouter {
       : priority;
     for (const pool of order) {
       const model = `${pool}/${slug}`;
-      if (
-        (allowedPool && pool !== allowedPool) ||
-        !this.ids.has(model) ||
-        (pool === AGY ? !this.source.acpReady() : this.ultraIneligible)
-      )
+      if (!this.ids.has(model) || (pool === AGY ? !this.source.acpReady() : this.ultraIneligible))
         continue;
       const retryAt = this.deadline(pool);
       if (retryAt <= now) return { model };

@@ -1,6 +1,6 @@
+import { logicalModelKey, sameLogicalModel } from "./models";
 import type { StreamEvent } from "./stream-events";
 import { messageProse } from "./reply-workflow";
-export type ReadOnlyEnforcement = "hard" | "advisory";
 
 export type AsideContextMode = "fresh" | "fork";
 
@@ -25,7 +25,6 @@ export interface AsideAnchorSnapshot {
 export interface AsideAdvisorMeta {
   agentId: string;
   presetName?: string;
-  readOnlyEnforcement: ReadOnlyEnforcement;
   contextMode?: AsideContextMode;
   forkedFrom?: AsideForkOrigin;
   carriedFromAsideId?: string;
@@ -67,7 +66,6 @@ export interface AsideState {
 export interface AsideInfo extends AsideState {
   turnCount: number;
   latestPreview: string;
-  advisoryReadOnly: boolean;
   lastReplyByAdvisor: Record<string, AsideAdvisorLastReply>;
   lastReplyByModel: Record<string, AsideAdvisorLastReply>;
 }
@@ -187,7 +185,7 @@ export function countAsideOtherAdvisors(
   for (const raw of models) {
     const model = raw.trim();
     if (!model) continue;
-    if (primaryModelId && !hasPrimary && model === primaryModelId) {
+    if (primaryModelId && !hasPrimary && sameLogicalModel(model, primaryModelId)) {
       hasPrimary = true;
     } else {
       otherCount += 1;
@@ -206,7 +204,7 @@ export function isAsideModelCapped(opts: {
     opts.currentModels,
     opts.primaryModelId,
   );
-  if (opts.primaryModelId && !hasPrimary && model === opts.primaryModelId) {
+  if (opts.primaryModelId && !hasPrimary && sameLogicalModel(model, opts.primaryModelId)) {
     return false;
   }
   return otherCount >= ASIDE_GUEST_LIMIT;
@@ -295,18 +293,22 @@ export function resolveAsidePersona(opts: {
     return { kind: "exhausted", limit: ASIDE_GUEST_LIMIT };
   }
   const taken = new Set([...usedNames].map((n) => n.trim().toLowerCase()).filter(Boolean));
-  const modelPresetEffort = presets.find((p) => p.model === modelId && p.effort)?.effort;
+  const modelPresetEffort = presets.find(
+    (p) => sameLogicalModel(p.model, modelId) && p.effort,
+  )?.effort;
 
   const parentMatch =
     (preferredParentAgentId
       ? parentAgents.find(
           (a) =>
             a.id === preferredParentAgentId &&
-            a.model === modelId &&
+            sameLogicalModel(a.model, modelId) &&
             !taken.has(a.name.trim().toLowerCase()),
         )
       : undefined) ??
-    parentAgents.find((a) => a.model === modelId && !taken.has(a.name.trim().toLowerCase()));
+    parentAgents.find(
+      (a) => sameLogicalModel(a.model, modelId) && !taken.has(a.name.trim().toLowerCase()),
+    );
   if (parentMatch) {
     return {
       kind: "resolved",
@@ -322,12 +324,12 @@ export function resolveAsidePersona(opts: {
 
   const parentNamesOnOtherModels = new Set(
     parentAgents
-      .filter((a) => a.model !== modelId)
+      .filter((a) => !sameLogicalModel(a.model, modelId))
       .map((a) => a.name.trim().toLowerCase())
       .filter(Boolean),
   );
   const boundPreset = presets.find((p) => {
-    if (p.model !== modelId) return false;
+    if (!sameLogicalModel(p.model, modelId)) return false;
     const key = p.name.trim().toLowerCase();
     return Boolean(key) && !taken.has(key) && !parentNamesOnOtherModels.has(key);
   });
@@ -367,7 +369,7 @@ export function resolveAsidePersona(opts: {
   }
 
   if (pool.length > 0) {
-    const start = stableHash(modelId) % pool.length;
+    const start = stableHash(logicalModelKey(modelId)) % pool.length;
     for (let offset = 0; offset < pool.length; offset++) {
       const candidate = pool[(start + offset) % pool.length];
       if (!taken.has(candidate.name.toLowerCase())) {
@@ -449,14 +451,6 @@ export const READ_ONLY_ADVISOR_INSTRUCTIONS = [
   "Inspect the repository read-only as needed and give concise, grounded feedback.",
 ].join(" ");
 
-export function isAdvisoryReadOnlyModel(model?: string): boolean {
-  return typeof model === "string" && model.startsWith("antigravity-acp/");
-}
-
-export function readOnlyEnforcementFor(model?: string): ReadOnlyEnforcement {
-  return isAdvisoryReadOnlyModel(model) ? "advisory" : "hard";
-}
-
 export function clipAsidePreview(text: string, max = 140): string {
   const flat = text.replace(/\s+/g, " ").trim();
   if (flat.length <= max) return flat;
@@ -502,7 +496,7 @@ export function formatAsideQuotePrompt(opts: FormatAsideQuoteOptions): string {
       }
     } else if (s.agentName === recipient.name) {
       const sameModel = Boolean(
-        s.agentModel && recipient.model && s.agentModel === recipient.model,
+        s.agentModel && recipient.model && sameLogicalModel(s.agentModel, recipient.model),
       );
       sourceHeader = `— ${s.agentName} (separate fresh read-only advisor using your ${sameModel ? "name/model" : "name"}; no memory of this thread):`;
     } else {

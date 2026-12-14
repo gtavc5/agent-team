@@ -875,7 +875,6 @@ it("keeps the aside status dot visually distinct from idle on both inactive and 
       advisors: {},
       turnCount: 1,
       latestPreview: "",
-      advisoryReadOnly: false,
       lastReplyByAdvisor: {},
       lastReplyByModel: {},
     },

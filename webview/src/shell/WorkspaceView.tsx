@@ -73,6 +73,8 @@ import { ReportSwitch } from "../workspace/ReportSwitch";
 import { agentState, isAgentActive, pillLabel } from "../workspace/agents";
 import { AgentAvatar } from "../workspace/avatar";
 
+const MAX_EXPANDED_ASIDES = 256;
+
 export type SwitchAction = "workspace.switch" | "workspace.sidebar_switch" | null;
 
 export interface WorkspaceShellActions {
@@ -405,24 +407,44 @@ export const WorkspaceView = memo(function WorkspaceView({
   // A workspace switch used to remount and reset every fold.
   // oxlint-disable-next-line react/exhaustive-deps
   const transcriptChoices = useMemo((): TranscriptChoices => new Map(), [activeWs?.id]);
+  // Remember only card expansion for this tab; tool and turn folds still
+  // belong to the current transcript, not to the tab-wide memory.
+  const [expandedAsideIds, setExpandedAsideIds] = useState(() => new Set<string>());
+  const setAsideExpanded = useCallback((asideId: string, expanded: boolean) => {
+    setExpandedAsideIds((prev) => {
+      if (prev.has(asideId) === expanded) return prev;
+      const next = new Set(prev);
+      if (expanded) {
+        next.add(asideId);
+        if (next.size > MAX_EXPANDED_ASIDES) {
+          for (const oldestId of next) {
+            next.delete(oldestId);
+            break;
+          }
+        }
+      } else {
+        next.delete(asideId);
+      }
+      return next;
+    });
+  }, []);
   const [asideExpandSignal, setAsideExpandSignal] = useState<{
     asideId: string;
     rev: number;
   } | null>(null);
-  // Synchronously force-expand and unfold an aside (local collapse state
-  // only): write its choice keys and bump the signal so the memoized card
-  // re-renders and adopts the map values. Loading an unloaded aside is owned
-  // by the pending jump / the opened card, so this never duplicates it.
+  // Opening an anchor or jumping also reveals earlier turns in this
+  // workspace. Bump the signal so the memoized card adopts the fold choice
+  // even when it was already expanded.
   const forceExpandAside = useCallback(
     (asideId: string) => {
       const aside = client.getState().asides.find((a) => a.id === asideId);
       const anchorMessageId = aside?.aside?.anchorMessageId;
       if (!anchorMessageId) return;
-      transcriptChoices.set(`${anchorMessageId}/aside:${asideId}/collapsed`, false);
+      setAsideExpanded(asideId, true);
       transcriptChoices.set(`${anchorMessageId}/aside:${asideId}/foldOpen`, true);
       setAsideExpandSignal((prev) => ({ asideId, rev: (prev?.rev ?? 0) + 1 }));
     },
-    [client, transcriptChoices],
+    [client, setAsideExpanded, transcriptChoices],
   );
 
   const workspaceAsides = useWorkspaceAsides(activeWsId);
@@ -500,6 +522,11 @@ export const WorkspaceView = memo(function WorkspaceView({
   const draftAnchorMessageId = asideScope?.kind === "draft" ? asideScope.anchorMessageId : null;
   const scopedAsideIdRef = useRef(scopedAsideId);
   scopedAsideIdRef.current = scopedAsideId;
+
+  // Covers explicit scope entry and a draft adopted by a newly created aside.
+  useLayoutEffect(() => {
+    if (scopedAsideId) setAsideExpanded(scopedAsideId, true);
+  }, [scopedAsideId, setAsideExpanded]);
 
   // Reconcile the composer aside scope against every new snapshot of the
   // parent's asides: exit when a live aside disappears, adopt a live aside
@@ -1108,6 +1135,11 @@ export const WorkspaceView = memo(function WorkspaceView({
                                             <AsideCard
                                               aside={anchoredAside}
                                               isScoped={scopedAsideId === anchoredAside.id}
+                                              expanded={
+                                                scopedAsideId === anchoredAside.id ||
+                                                expandedAsideIds.has(anchoredAside.id)
+                                              }
+                                              onExpandedChange={setAsideExpanded}
                                               projectSealed={projectSealed}
                                               highlightAsideMessageId={highlightAsideMsgId}
                                               expandSignalRev={

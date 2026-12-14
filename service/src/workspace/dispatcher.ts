@@ -1,5 +1,5 @@
 import { sharedGeminiSlug } from "../../../shared/models";
-import { clampGeminiEffort, selectGeminiModelRoute } from "../quota/gemini-pools";
+import { clampGeminiEffort } from "../quota/gemini-pools";
 import {
   probePersistedDispatch,
   sessionCapabilities,
@@ -635,10 +635,10 @@ export class WorkspaceDispatcher {
   }
 
   private route(entry: AgentEntry, preferredPhysical?: string) {
-    return selectGeminiModelRoute(this.cb?.geminiPools, entry.info.model, {
-      preferredPhysical: preferredPhysical ?? entry.session.routedModel,
-      readOnly: Boolean(this.workspace.aside || entry.session.getState().config.readOnly),
-    });
+    return this.cb?.geminiPools?.select(
+      entry.info.model,
+      preferredPhysical ?? entry.session.routedModel,
+    );
   }
 
   planTurnLimit(entry: AgentEntry, limit: WorkspaceRateLimit): WorkspaceRateLimit | undefined {
@@ -660,10 +660,7 @@ export class WorkspaceDispatcher {
       if (sharedGeminiSlug(logical)) {
         if (this.workspace.isArchived || this.workspace.leadOutage || entry.info.model !== logical)
           return;
-        const route = selectGeminiModelRoute(pools, logical, {
-          preferredPhysical: physical,
-          readOnly: Boolean(this.workspace.aside || config.readOnly),
-        });
+        const route = pools.select(logical, physical);
         if (!route || (route.model === physical && route.retryAt === undefined)) return;
         return { turnFinal: true, geminiRetry: { model: route.model, at: route.retryAt ?? now } };
       }

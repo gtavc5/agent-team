@@ -85,7 +85,7 @@ At an idle dispatch boundary, the dispatcher durably claims the stable `triggerI
 
 `service/src/quota/gemini-pools.ts` chooses a physical Pi model for the shared Gemini 4 Neon, Hydrogen and Carbon slugs. Both provider-qualified selections are valid; pool order and quota do not change the selected model in a workspace or preset. Only models in Pi's available catalog are candidates. An ACP Gemini-group usage window can exclude a pool before dispatch; it cannot authorize replay of an existing turn. A settled, accepted provider refusal can. The dispatcher preserves the original input only before substantive output, otherwise it uses the existing queue or continuation. When neither pool can run, the scheduler uses the earliest usable reset.
 
-The quota sidebar underlines the most recently used Gemini pool. Ultra reports eligibility and allowance exhaustion, not a balance. A missing reset uses a retry cooldown, not an invented reset time. A hard read-only Ultra advisor cannot switch to advisory-only ACP. YAAT workers use normal workspace routing. Pi subagents that inherit the parent model inherit its physical pool; explicit agent, workflow and remote machine overrides resolve inside `pi-subagents`, not in YAAT.
+The quota sidebar underlines the most recently used Gemini pool. Ultra reports eligibility and allowance exhaustion, not a balance. A missing reset uses a retry cooldown, not an invented reset time. Read-only advisors use the same pool routing and keep their tool restrictions when the physical pool changes. YAAT workers use normal workspace routing. Pi subagents that inherit the parent model inherit its physical pool; explicit agent, workflow and remote machine overrides resolve inside `pi-subagents`, not in YAAT.
 
 ## Project orchestration
 

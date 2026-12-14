@@ -1,4 +1,5 @@
 import type { RefObject } from "react";
+import { sameLogicalModel } from "../../../shared/models";
 import { canRestoreQueuedDraft } from "../../../shared/queued-draft";
 import {
   clipAsidePreview,
@@ -371,9 +372,9 @@ export class ComposerDraftStore {
 
   toggleDraftPick = (pick: DraftAsidePick): void => {
     if (this.asideScope?.kind !== "draft") return;
-    const exists = this.asideScope.picks.some((p) => p.model === pick.model);
+    const exists = this.asideScope.picks.some((p) => sameLogicalModel(p.model, pick.model));
     const picks = exists
-      ? this.asideScope.picks.filter((p) => p.model !== pick.model)
+      ? this.asideScope.picks.filter((p) => !sameLogicalModel(p.model, pick.model))
       : [...this.asideScope.picks, pick];
     this.asideScope = { ...this.asideScope, picks };
     this.draftPicksByAnchor.set(
@@ -387,7 +388,7 @@ export class ComposerDraftStore {
     if (this.asideScope?.kind !== "draft") return;
     let changed = false;
     const picks = this.asideScope.picks.map((p) => {
-      if (p.model !== model) return p;
+      if (!sameLogicalModel(p.model, model)) return p;
       changed = true;
       return { ...p, ...patch };
     });

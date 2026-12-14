@@ -92,7 +92,6 @@ it("hides Archive when a waiting parent has a busy aside or when a child aside i
       advisors: {},
       turnCount: 0,
       latestPreview: "",
-      advisoryReadOnly: false,
       lastReplyByAdvisor: {},
       lastReplyByModel: {},
     },

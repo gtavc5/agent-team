@@ -186,7 +186,6 @@ it("keeps pre-snapshot names, disables deleted last workspace after snapshot, an
       advisors: {},
       turnCount: 1,
       latestPreview: "reply",
-      advisoryReadOnly: true,
       lastReplyByAdvisor: {},
       lastReplyByModel: {},
     },

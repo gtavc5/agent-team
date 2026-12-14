@@ -30,9 +30,7 @@ type PendingJump = {
   asidePages: number;
   asideWaits: number;
   asideLoadEpoch?: number;
-  // Root workspace id the aside was last expanded for; a workspace switch
-  // discards the local fold choices, so expansion must repeat after it.
-  expandedFor?: string;
+  asideExpanded?: boolean;
   fromSearch: boolean;
 };
 type TailSlack = ReturnType<typeof attachTranscriptTailSlack>;
@@ -483,6 +481,12 @@ export class TranscriptReader {
     if (this.ctx.activeWsId !== jump.wsId) return this.setState({ pendingJump: null });
     const ws = this.ctx.activeWs;
     if (!ws?.messagesLoaded) return;
+    // Wait for the destination workspace before writing its earlier-turn fold.
+    if (jump.asideId && !jump.asideExpanded && this.asideById(jump.asideId)) {
+      this.ctx.expandAside?.(jump.asideId);
+      this.setState({ pendingJump: { ...jump, asideExpanded: true } });
+      return;
+    }
     // Aside landing first: only the mounted, expanded turn settles. A turn
     // that exists in loaded messages but is not mounted yet keeps waiting
     // (bounded) while the anchor row mounts; a turn absent from loaded
@@ -490,8 +494,7 @@ export class TranscriptReader {
     if (jump.asideId && jump.asideMessageId) {
       const scroller = this.messagesContainerRef.current;
       const el = document.getElementById(`aside-msg:${jump.asideMessageId}`);
-      const expandedForRoot = jump.expandedFor === jump.wsId;
-      if (el && scroller?.contains(el) && expandedForRoot) {
+      if (el && scroller?.contains(el) && jump.asideExpanded) {
         const anchorEl = document.getElementById(`msg-${jump.msgId}`) ?? undefined;
         return this.settleJump(el, {
           focus: true,
@@ -503,10 +506,6 @@ export class TranscriptReader {
       const aside = this.asideById(jump.asideId);
       if (!aside) {
         // Fall through to the anchor landing below.
-      } else if (!expandedForRoot) {
-        this.ctx.expandAside?.(jump.asideId);
-        this.setState({ pendingJump: { ...jump, expandedFor: jump.wsId } });
-        return;
       } else if (!aside.messagesLoaded) {
         if (!this.ctx.connected || !this.ctx.snapshotReady) return;
         if (jump.asideLoadEpoch !== this.ctx.connectionEpoch && this.ctx.loadMessages(aside.id)) {
@@ -629,12 +628,10 @@ export class TranscriptReader {
       this.tailSlack.clear();
       this.commitScroll(el, null, true);
     }
-    // Synchronously expand/unfold the target aside (and load it when
-    // unloaded) before the pending jump's first layout pass. When the
-    // root switch has not committed yet this writes the old workspace's
-    // choices; `expandedFor` records the workspace active at expansion,
-    // so a mismatch with the root makes the first pass there re-expand.
-    if (aside?.asideId) this.ctx.expandAside?.(aside.asideId);
+    // For same-workspace jumps, reveal the target before the first layout pass.
+    const asideId = aside?.asideId;
+    const asideExpanded = !!asideId && this.ctx.activeWsId === wsId;
+    if (asideExpanded) this.ctx.expandAside?.(asideId);
     clearTimeout(this.highlightTimer);
     this.setState({
       highlightMsgId: null,
@@ -642,12 +639,12 @@ export class TranscriptReader {
       pendingJump: {
         wsId,
         msgId,
-        asideId: aside?.asideId,
+        asideId,
         asideMessageId: aside?.asideMessageId,
         pages: 0,
         asidePages: 0,
         asideWaits: 0,
-        expandedFor: aside?.asideId ? (this.ctx.activeWsId ?? undefined) : undefined,
+        asideExpanded,
         fromSearch,
       },
     });

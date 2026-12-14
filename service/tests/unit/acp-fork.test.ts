@@ -24,7 +24,6 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, expect, it, vi } from "vitest";
 import type { SessionEntry, SessionHeader } from "@earendil-works/pi-coding-agent";
-import { readOnlyEnforcementFor } from "../../../shared/aside";
 import { AntigravityRuntime } from "../../src/acp-provider/runtime";
 import { AcpSessionStore } from "../../src/acp-provider/acp/session-store";
 import { forkOrigin } from "../../src/acp-provider/acp/fork";
@@ -297,7 +296,6 @@ it.each([
     expect(flags.slice(1)).toEqual(
       Array(flags.length - 1).fill(which === "writable" ? undefined : "1"),
     );
-    expect(readOnlyEnforcementFor(`antigravity-acp/${model.id}`)).toBe("advisory");
     expect(store.get(advisor)?.inheritedThrough).toBe(which === "warm" ? 0 : undefined);
   } finally {
     await runtime.close();

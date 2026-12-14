@@ -57,7 +57,7 @@ YAAT uses the official `agy acp` CLI through its bundled Pi provider. It does no
 
 YAAT owns `<yaat-dir>/state/acp-home/`. Under `config/` it generates `mcp_config.json` for the static `pi-bridge` stdio server and `hooks.json` for the `PreToolUse` guard. These use the active release's `agy-mcp-stdio.mjs` and `agy-hook.mjs`; no manual edits to host or repository configuration are needed. The static stdio bridge carries the Pi session's role-scoped tools with a 1,800-second MCP deadline instead of using `agy`'s dynamic HTTP MCP transport.
 
-The hook denies `run_command`, `ask_question`, `schedule`, `run_workflow`, and `swarm`. It blocks execution, not the tool declaration. Use Pi's Bash or panel question tool when the role offers it; the hook does not grant those tools to other roles.
+The hook denies `run_command`, `ask_question`, `schedule`, `run_workflow`, and `swarm`. It blocks execution, not the tool declaration. Use Pi's Bash or panel question tool when the role offers it; the hook does not grant those tools to other roles. In read-only sessions, the hook allows only read-only native tools and calls to the Pi bridge, whose own tool catalog is restricted to read-only tools.
 
 The ACP provider's `config.json` and `sessions.json` remain YAAT-managed in the private Pi profile. Catalog probes use Pi's offline mode. Unknown or retired config keys do not install or select a different runtime.
 

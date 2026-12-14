@@ -260,6 +260,24 @@ describe("Pi branched sessions for aside forks", () => {
   });
 });
 describe("aside fork creation (happy paths)", () => {
+  it("seats the anchored Gemini author once across pools, even with three guest seats taken", async () => {
+    const f = makeForkFamily();
+    const ultra = "google-ai-ultra/gemini-4-neon";
+    const acp = "antigravity-acp/gemini-4-neon";
+    f.parentAgent.model = ultra;
+    const fork = f.forkSpec({ model: acp });
+    await expect(
+      sendAside(f.hub, "duplicate", { advisors: [advisorSpec(ultra), fork] }),
+    ).rejects.toThrow(/already has/);
+    const { aside } = await sendAside(f.hub, "review", {
+      advisors: [advisorSpec("mock/a"), advisorSpec("mock/b"), advisorSpec("mock/c"), fork],
+    });
+    const { agent } = await f.hub.inviteAdvisor(aside.id, advisorSpec(ultra));
+    expect(agent).toMatchObject({ name: f.parentAgent.name, model: acp });
+    expect(aside.aside!.advisors[agent.id].forkedFrom?.agentId).toBe(f.parentAgent.id);
+    expect(aside.agents.size).toBe(4);
+  });
+
   it("fork materializes branched JSONL with independent effort, no anchor images", async () => {
     const uploads = tempDir("yaat-aside-fork-uploads-");
     fs.writeFileSync(path.join(uploads, "anchor.png"), "not-a-real-png");
