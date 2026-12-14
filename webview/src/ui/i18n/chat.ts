@@ -388,6 +388,13 @@ export const chatCatalog = {
     en: "Could not load session context.",
     "zh-CN": "无法加载会话上下文。",
   },
+  settingsTitle: { en: "Channels & Config", "zh-CN": "渠道与配置" },
+  settingsSubtitle: { en: "Providers, models & presets", "zh-CN": "模型渠道、预设与运行配置" },
+  loadingSettings: { en: "Loading settings…", "zh-CN": "正在加载配置…" },
+  settingsLoadFailed: {
+    en: "Could not load settings. Check your connection and try again.",
+    "zh-CN": "无法加载配置。请检查连接后重试。",
+  },
   readyStatus: { en: "Ready", "zh-CN": "就绪" },
   askAside: { en: "Ask aside", "zh-CN": "旁路提问" },
   pickModelFirst: { en: "Pick a model first", "zh-CN": "请先选择模型" },

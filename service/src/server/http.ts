@@ -25,6 +25,13 @@ import { changes, fileDiff, NotARepository } from "../repo/diff";
 import { openInVSCode, VSCodeUnavailable } from "../repo/vscode";
 import { boardRef, findBySuffix, resolveProjectPath } from "../project/paths";
 import { telemetryBatchSchema, type TelemetryStore } from "../storage/telemetry";
+import type { ProviderProbeRequest, SettingsUpdatePayload } from "../../../shared/settings";
+import {
+  probeProviderModels,
+  readSettingsSnapshot,
+  SettingsValidationError,
+  writeSettingsUpdate,
+} from "./settings-service";
 
 // Where a project's board paths lead: its repository and its notes.
 export interface ProjectPaths {
@@ -104,6 +111,7 @@ export class HttpHandler {
     private push = new PushStore(baseDir),
     private contextWindowsOf: (workspaceId: string) => Record<string, number> | undefined = () =>
       undefined,
+    private onSettingsUpdated?: () => Promise<void> | void,
   ) {}
 
   handle(req: http.IncomingMessage, res: http.ServerResponse): void {
@@ -148,6 +156,10 @@ export class HttpHandler {
           res.end();
           return;
         }
+      }
+
+      if (pathname === "/api/settings" || pathname === "/api/settings/providers/probe") {
+        return void this.handleSettings(req, res, pathname);
       }
 
       if (pathname.startsWith("/api/push/")) {
@@ -330,6 +342,60 @@ export class HttpHandler {
     } catch (e) {
       res.statusCode = 500;
       res.end(String(e));
+    }
+  }
+
+  private async handleSettings(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    pathname: string,
+  ): Promise<void> {
+    try {
+      if (pathname === "/api/settings" && req.method === "GET") {
+        const snapshot = readSettingsSnapshot(this.baseDir, this.webDir);
+        json(res, 200, snapshot);
+        return;
+      }
+      if (pathname === "/api/settings" && (req.method === "PUT" || req.method === "POST")) {
+        if (
+          req.headers["content-type"]?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json"
+        ) {
+          json(res, 415, { error: "Send JSON" });
+          return;
+        }
+        const payload = await readJson(req, res, 256 * 1024);
+        if (!payload) return;
+        writeSettingsUpdate(this.baseDir, payload.value as SettingsUpdatePayload);
+        await this.onSettingsUpdated?.();
+        const snapshot = readSettingsSnapshot(this.baseDir, this.webDir);
+        json(res, 200, snapshot);
+        return;
+      }
+      if (pathname === "/api/settings/providers/probe" && req.method === "POST") {
+        if (
+          req.headers["content-type"]?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json"
+        ) {
+          json(res, 415, { error: "Send JSON" });
+          return;
+        }
+        const payload = await readJson(req, res, 32 * 1024);
+        if (!payload) return;
+        const result = await probeProviderModels(
+          payload.value as ProviderProbeRequest,
+          this.baseDir,
+        );
+        json(res, 200, result);
+        return;
+      }
+      json(res, 405, { error: "Method not allowed" });
+    } catch (error) {
+      if (error instanceof SettingsValidationError) {
+        json(res, 400, { error: error.message });
+        return;
+      }
+      json(res, 500, {
+        error: error instanceof Error ? error.message : "Failed to process settings request",
+      });
     }
   }
 

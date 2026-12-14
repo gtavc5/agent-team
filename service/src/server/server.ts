@@ -326,6 +326,7 @@ export class Server {
         }
         return windows;
       },
+      () => this.applySettingsUpdate(),
     );
     this.httpServer = http.createServer((req, res) => this.http.handle(req, res));
     this.wss = new WebSocketServer({
@@ -473,70 +474,85 @@ export class Server {
   private watchConfig(): void {
     const configPath = yaatLayout(this.baseDir).configFile;
     fs.watchFile(configPath, { interval: 2000 }, () => {
-      const previousPresets = this.config.presets;
-      const previousLanguage = this.config.user.language;
-      const previousScheduleAccess = this.config.workspace.agent_schedule;
-      const previousQuotaDetails = this.config.projects.quota_details_in_context;
-      const previousTelemetry = this.config.telemetry;
-      if (this.closing) return;
-      try {
-        const next = loadConfig(this.baseDir);
-        // Service-level environment is fixed for the lifetime of this process.
-        next.server.proxy = this.config.server.proxy;
-        next.pi.acp = this.config.pi.acp;
-        this.config = next;
-      } catch (error) {
-        return this.wsHub.broadcastError(
-          error instanceof RuntimeConfigError
-            ? `config.toml reload failed; previous settings are still in use. ${error.message}`
-            : "config.toml reload failed; previous settings are still in use. Run --doctor to inspect the file.",
-        );
-      }
-      const presets = this.config.presets;
-      const languageChanged = this.config.user.language !== previousLanguage;
-      const presetsChanged =
-        presets.length !== previousPresets.length ||
-        presets.some(
-          (preset, i) =>
-            preset.name !== previousPresets[i].name ||
-            preset.model !== previousPresets[i].model ||
-            preset.effort !== previousPresets[i].effort ||
-            preset.when_to_use !== previousPresets[i].when_to_use,
-        );
-      const scheduleAccessChanged = this.config.workspace.agent_schedule !== previousScheduleAccess;
-      const quotaDetailsChanged =
-        this.config.projects.quota_details_in_context !== previousQuotaDetails;
-      if (presetsChanged || languageChanged || scheduleAccessChanged || quotaDetailsChanged) {
-        for (const workspace of this.registry.roots()) {
-          if (workspace.projectLink?.role === "lead") this.workspaceHub.refreshLeadTools(workspace);
-          else if (languageChanged || scheduleAccessChanged)
-            this.workspaceHub.applyPanelTools(workspace);
-        }
-      }
-      if (languageChanged) this.workspaceHub.refreshCommandLanguage();
-      this.wsHub.broadcastUI({ type: "identities_update", user: this.config.user, presets });
-      const telemetry = this.config.telemetry;
-      if (
-        telemetry.enabled !== previousTelemetry.enabled ||
-        telemetry.retention_days !== previousTelemetry.retention_days
-      ) {
-        this.telemetry.configure(telemetry);
-        this.wsHub.broadcastUI({
-          type: "telemetry_config",
-          telemetryEnabled: this.telemetry.enabled,
-        });
-      }
-      this.backendLifecycle.configure({
-        idleRetireSeconds: this.config.workspace.idle_retire_seconds,
-        maxLiveBackends: this.config.workspace.max_live_backends,
-      });
-      const piConfig = this.workspaceHub.piConfig();
-      for (const workspace of this.registry.all()) {
-        for (const agent of workspace.agents.values()) agent.session.setPiConfig?.(piConfig);
-      }
-      if (this.dispatchAllowed) void this.track(this.refreshPiCatalog());
-      console.log("[config] reloaded config.toml");
+      this.reloadConfigFromDisk(false);
     });
+  }
+
+  private async applySettingsUpdate(): Promise<void> {
+    this.reloadConfigFromDisk(true);
+    if (this.dispatchAllowed) {
+      await this.track(this.refreshPiCatalog());
+    }
+  }
+
+  private reloadConfigFromDisk(updateProxy: boolean): void {
+    const previousPresets = this.config.presets;
+    const previousLanguage = this.config.user.language;
+    const previousScheduleAccess = this.config.workspace.agent_schedule;
+    const previousQuotaDetails = this.config.projects.quota_details_in_context;
+    const previousTelemetry = this.config.telemetry;
+    if (this.closing) return;
+    try {
+      const next = loadConfig(this.baseDir);
+      if (updateProxy) {
+        applyRuntimeEnvironment(next.server.proxy);
+      } else {
+        // Service-level environment is fixed for file-watched reloads.
+        next.server.proxy = this.config.server.proxy;
+      }
+      next.pi.acp = this.config.pi.acp;
+      this.config = next;
+    } catch (error) {
+      return this.wsHub.broadcastError(
+        error instanceof RuntimeConfigError
+          ? `config.toml reload failed; previous settings are still in use. ${error.message}`
+          : "config.toml reload failed; previous settings are still in use. Run --doctor to inspect the file.",
+      );
+    }
+    const presets = this.config.presets;
+    const languageChanged = this.config.user.language !== previousLanguage;
+    const presetsChanged =
+      presets.length !== previousPresets.length ||
+      presets.some(
+        (preset, i) =>
+          preset.name !== previousPresets[i].name ||
+          preset.model !== previousPresets[i].model ||
+          preset.effort !== previousPresets[i].effort ||
+          preset.when_to_use !== previousPresets[i].when_to_use,
+      );
+    const scheduleAccessChanged = this.config.workspace.agent_schedule !== previousScheduleAccess;
+    const quotaDetailsChanged =
+      this.config.projects.quota_details_in_context !== previousQuotaDetails;
+    if (presetsChanged || languageChanged || scheduleAccessChanged || quotaDetailsChanged) {
+      for (const workspace of this.registry.roots()) {
+        if (workspace.projectLink?.role === "lead") this.workspaceHub.refreshLeadTools(workspace);
+        else if (languageChanged || scheduleAccessChanged)
+          this.workspaceHub.applyPanelTools(workspace);
+      }
+    }
+    if (languageChanged) this.workspaceHub.refreshCommandLanguage();
+    this.wsHub.broadcastUI({ type: "identities_update", user: this.config.user, presets });
+    const telemetry = this.config.telemetry;
+    if (
+      telemetry.enabled !== previousTelemetry.enabled ||
+      telemetry.retention_days !== previousTelemetry.retention_days
+    ) {
+      this.telemetry.configure(telemetry);
+      this.wsHub.broadcastUI({
+        type: "telemetry_config",
+        telemetryEnabled: this.telemetry.enabled,
+      });
+    }
+    this.backendLifecycle.configure({
+      idleRetireSeconds: this.config.workspace.idle_retire_seconds,
+      maxLiveBackends: this.config.workspace.max_live_backends,
+    });
+    const piConfig = this.workspaceHub.piConfig();
+    for (const workspace of this.registry.all()) {
+      for (const agent of workspace.agents.values()) agent.session.setPiConfig?.(piConfig);
+    }
+    if (!updateProxy && this.dispatchAllowed) void this.track(this.refreshPiCatalog());
+    console.log("[config] reloaded config.toml");
   }
 
   private async restartServer(): Promise<void> {

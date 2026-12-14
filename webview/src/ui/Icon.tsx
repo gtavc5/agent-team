@@ -46,6 +46,7 @@ export const ICONS = {
   archive: "M2 3.5h12v2.5H2zM3.2 6v6.5h9.6V6M6.5 8.5h3",
   aside: "M2.5 3.5h11v7.5H7l-3 2.5V11H2.5z",
   clock: "M13.5 8a5.5 5.5 0 1 1-11 0 5.5 5.5 0 0 1 11 0ZM8 5v3l2.2 1.4",
+  settings: "M2.5 4.5h11M2.5 8h11M2.5 11.5h11M5.5 3v3M10.5 6.5v3M6.5 10v3",
 } as const;
 
 export type IconName = keyof typeof ICONS;

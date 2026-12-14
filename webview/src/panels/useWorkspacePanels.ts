@@ -9,7 +9,7 @@ import { recordTelemetry } from "../ui/telemetry";
 import { PHONE } from "../ui/viewportFacts";
 import { readSetting, writeSetting } from "../workspace/viewSettings";
 
-type PanelId = "agents" | "files" | "changes" | "stats";
+type PanelId = "agents" | "files" | "changes" | "stats" | "settings";
 const WORKSPACE_ROOT: FileRef = { path: "." };
 
 function createFileOpeners(
@@ -146,7 +146,13 @@ export function useWorkspacePanels({
       label,
       icon: id,
       active: visible,
-      telemetry: visible ? "panel.close" : id === "changes" ? "panel.diff" : `panel.${id}`,
+      telemetry: visible
+        ? "panel.close"
+        : id === "changes"
+          ? "panel.diff"
+          : id === "settings"
+            ? undefined
+            : `panel.${id}`,
       onClick: () => togglePanel(id),
       ...extra,
     };
@@ -167,6 +173,7 @@ export function useWorkspacePanels({
     panelItem("files", tr("files")),
     panelItem("changes", tr("changes"), { quiet: true }),
     panelItem("stats", tr("sessionContext")),
+    panelItem("settings", tr("settingsTitle")),
   ];
   const fileScope = activeWsId ?? "";
   const files =

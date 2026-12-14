@@ -505,6 +505,101 @@ export const panelMessages = {
     "zh-CN": "台账回退：逐项对话明细不可用。",
   },
   ctxLoading: { en: "Loading session context…", "zh-CN": "正在加载会话上下文…" },
+
+  // SettingsPanel
+  settingsTabProviders: { en: "Channels", "zh-CN": "模型渠道" },
+  settingsTabPresets: { en: "Presets & Defaults", "zh-CN": "预设与默认" },
+  settingsTabRuntime: { en: "Network & Runtime", "zh-CN": "网络与运行" },
+  settingsSave: { en: "Save & Apply", "zh-CN": "保存并生效" },
+  settingsSaving: { en: "Saving…", "zh-CN": "保存中…" },
+  settingsSaved: {
+    en: "Configuration saved and applied.",
+    "zh-CN": "配置已保存并立即生效。",
+  },
+  settingsReload: { en: "Reload", "zh-CN": "重新加载" },
+  settingsUnsavedBadge: { en: "Unsaved changes", "zh-CN": "有未保存更改" },
+  settingsProvidersHint: {
+    en: "Manage custom model channels in ~/.pi/agent/models.json. Saved models become immediately selectable in YAAT.",
+    "zh-CN": "管理 ~/.pi/agent/models.json 中的模型渠道。保存后模型立即可在 YAAT 中选用。",
+  },
+  settingsAddProvider: { en: "+ Add Channel", "zh-CN": "+ 新增渠道" },
+  settingsDeleteProvider: { en: "Delete Channel", "zh-CN": "删除渠道" },
+  settingsProviderId: { en: "Channel ID", "zh-CN": "渠道标识 (ID)" },
+  settingsProviderName: { en: "Display Name", "zh-CN": "显示名称" },
+  settingsProviderApi: { en: "API Protocol", "zh-CN": "接口协议" },
+  settingsProviderBaseUrl: { en: "Base URL", "zh-CN": "接口地址 (Base URL)" },
+  settingsProviderApiKey: { en: "API Key", "zh-CN": "API 密钥 (API Key)" },
+  settingsProviderApiKeyKeep: {
+    en: "Configured ({masked}) — leave blank to keep",
+    "zh-CN": "已配置（{masked}）— 留空则保持不变",
+  },
+  settingsProviderApiKeyEmpty: {
+    en: "Enter API key",
+    "zh-CN": "输入 API Key",
+  },
+  settingsProviderAuthHeader: {
+    en: "Send Authorization Bearer header",
+    "zh-CN": "发送 Authorization Bearer 头",
+  },
+  settingsFetchModels: { en: "Fetch /models", "zh-CN": "自动拉取 /models" },
+  settingsFetchingModels: { en: "Fetching…", "zh-CN": "正在拉取…" },
+  settingsFetchSuccess: {
+    en: "Fetched {count} models ({added} new added).",
+    "zh-CN": "成功获取 {count} 个模型（新增 {added} 个）。",
+  },
+  settingsFetchEmpty: {
+    en: "Upstream /models returned 0 models. Add model IDs manually below.",
+    "zh-CN": "上游 /models 返回空列表，请在下方手动添加模型 ID。",
+  },
+  settingsModelsTitle: { en: "Models ({count})", "zh-CN": "模型列表（{count}）" },
+  settingsAddModel: { en: "+ Add Model", "zh-CN": "+ 添加模型" },
+  settingsModelId: { en: "Model ID", "zh-CN": "模型 ID" },
+  settingsModelName: { en: "Display Name", "zh-CN": "显示名称" },
+  settingsModelContext: { en: "Context Window", "zh-CN": "上下文窗口" },
+  settingsModelMaxTokens: { en: "Max Output", "zh-CN": "最大输出" },
+  settingsModelReasoning: { en: "Reasoning", "zh-CN": "思考/推理" },
+  settingsModelVision: { en: "Vision", "zh-CN": "视觉/图片" },
+  settingsNoProviders: {
+    en: "No model channels configured yet. Click “+ Add Channel” to add one.",
+    "zh-CN": "暂未配置模型渠道，点击“+ 新增渠道”添加。",
+  },
+  settingsNoModels: {
+    en: "No models in this channel. Click “Fetch /models” or “+ Add Model”.",
+    "zh-CN": "此渠道暂无模型，可点击“自动拉取 /models”或“+ 添加模型”。",
+  },
+  settingsDefaultsSection: {
+    en: "Project Lead & Worker Defaults ([projects])",
+    "zh-CN": "项目主控与子代理默认模型 ([projects])",
+  },
+  settingsDefaultModel: { en: "Default Model", "zh-CN": "默认模型" },
+  settingsDefaultEffort: { en: "Default Reasoning Effort", "zh-CN": "默认推理强度" },
+  settingsAutoSelect: { en: "Automatic", "zh-CN": "自动选择" },
+  settingsPresetsSection: {
+    en: "Agent Presets ([[agent_presets]])",
+    "zh-CN": "代理角色预设 ([[agent_presets]])",
+  },
+  settingsAddPreset: { en: "+ Add Preset", "zh-CN": "+ 新增预设" },
+  settingsPresetName: { en: "Name", "zh-CN": "名称" },
+  settingsPresetModel: { en: "Model", "zh-CN": "绑定模型" },
+  settingsPresetEffort: { en: "Effort", "zh-CN": "推理强度" },
+  settingsPresetColor: { en: "Accent Color", "zh-CN": "主题色" },
+  settingsPresetAvatar: { en: "Avatar", "zh-CN": "头像路径" },
+  settingsPresetWhenToUse: { en: "When to use / Description", "zh-CN": "适用场景说明" },
+  settingsProxySection: {
+    en: "Outbound Network Proxy ([server.proxy])",
+    "zh-CN": "出站网络代理 ([server.proxy])",
+  },
+  settingsHttpProxy: { en: "HTTP Proxy", "zh-CN": "HTTP 代理 (http_proxy)" },
+  settingsHttpsProxy: { en: "HTTPS Proxy", "zh-CN": "HTTPS 代理 (https_proxy)" },
+  settingsNoProxy: { en: "No Proxy Bypass", "zh-CN": "直连白名单 (no_proxy)" },
+  settingsRuntimeSection: {
+    en: "Pi Runtime ([pi])",
+    "zh-CN": "Pi 运行时选项 ([pi])",
+  },
+  settingsPiOffline: {
+    en: "Offline mode (skip startup npm/network checks)",
+    "zh-CN": "离线启动模式（跳过启动时联网检查，加速启动）",
+  },
 } as const satisfies MessageCatalog;
 
 export type PanelMessageKey = keyof typeof panelMessages;

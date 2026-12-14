@@ -38,6 +38,7 @@ import { AgentsPanel, type AgentsPanelActions } from "../panels/AgentsPanel";
 import type { CodeQuote, FilesPanel } from "../panels/FilesPanel";
 import * as filesPanelLoader from "../panels/loadFilesPanel";
 import * as sessionContextLoader from "../panels/loadSessionContext";
+import * as settingsPanelLoader from "../panels/loadSettingsPanel";
 import { Rail } from "../panels/Rail";
 import { RawTextPanel } from "../panels/RawTextPanel";
 import { SidePanel } from "../panels/SidePanel";
@@ -308,6 +309,31 @@ function FilesPanelHost({
       properties={{ ...props, roots }}
       loading={<FilesPanelFallback changesOnly={props.changesOnly} />}
       error={(retry) => <FilesPanelFallback changesOnly={props.changesOnly} failed retry={retry} />}
+    />
+  );
+}
+
+function SettingsPanelHost({ onSaved }: { onSaved: (message: string) => void }) {
+  const tr = useT();
+  const serverModels = useServerSelector((s) => s.models);
+  return (
+    <LazyOverlay
+      loader={settingsPanelLoader.loadSettingsPanel}
+      contentKey="settings"
+      properties={{ serverModels, onSaved }}
+      loading={
+        <div className="bp-empty">
+          <p role="status">{tr("loadingSettings")}</p>
+        </div>
+      }
+      error={(retry) => (
+        <div className="bp-empty">
+          <p role="alert">{tr("settingsLoadFailed")}</p>
+          <button type="button" className="panel-btn" onClick={retry}>
+            {tr("retry")}
+          </button>
+        </div>
+      )}
     />
   );
 }
@@ -1255,6 +1281,15 @@ export const WorkspaceView = memo(function WorkspaceView({
                       </div>
                     )}
                   />
+                </SidePanel>
+              )}
+              {openPanel === "settings" && (
+                <SidePanel
+                  title={tr("settingsTitle")}
+                  subtitle={tr("settingsSubtitle")}
+                  {...filesChrome}
+                >
+                  <SettingsPanelHost onSaved={showNotice} />
                 </SidePanel>
               )}
               {activeRawView && (
