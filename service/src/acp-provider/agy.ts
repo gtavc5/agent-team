@@ -39,7 +39,7 @@ function validVersion(file: string, env: NodeJS.ProcessEnv): boolean {
     const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(version);
     if (!match) return false;
     const [, major, minor, patch] = match.map(Number);
-    if (major < 1 || (major === 1 && (minor < 5 || (minor === 5 && patch < 28)))) return false;
+    if (major < 1 || (major === 1 && (minor < 5 || (minor === 5 && patch < 30)))) return false;
     verified = { file, mtime, ino };
     return true;
   } catch {

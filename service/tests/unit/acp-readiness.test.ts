@@ -42,15 +42,21 @@ function runtime(version: string) {
   return file;
 }
 it("requires an installed agy even for API keys", () => {
-  expect(inspectAcpRuntime({ ...env, GEMINI_API_KEY: "key" }).error).toContain("1.5.28");
+  expect(inspectAcpRuntime({ ...env, GEMINI_API_KEY: "key" }).error).toContain("1.5.30");
 });
-it.skipIf(process.platform === "win32").each(["1.5.27", "1.4.99", "1.5.28-beta", "unknown"])(
+it
+  .skipIf(process.platform === "win32")
+  .each(["1.5.27", "1.5.28", "1.5.29", "1.4.99", "1.5.30-beta", "unknown"])(
   "rejects agy %s",
   (version) => {
     runtime(version);
-    expect(inspectAcpRuntime(env).error).toContain("1.5.28");
+    expect(inspectAcpRuntime(env).error).toContain("1.5.30");
   },
 );
+it.skipIf(process.platform === "win32")("accepts the minimum agy release", () => {
+  runtime("1.5.30");
+  expect(inspectAcpRuntime({ ...env, GEMINI_API_KEY: "key" }).ready).toBe(true);
+});
 it("retains private refreshes, invalidates on email or refresh-token changes, and propagates logout", () => {
   login();
   const original = syncAgyLogin(home, env);

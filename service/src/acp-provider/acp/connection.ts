@@ -18,7 +18,7 @@ import { boundedNdjsonStream } from "./bounded-stream";
 import { abortError, AntigravityAcpError, AcpOperationTimeoutError, redact } from "./errors";
 import { AntigravityProcess, type AntigravityProcessOptions } from "./process";
 import { PromptWatchdog } from "./prompt-watchdog";
-import { AcpDiagnostics, type AcpOperation } from "./diagnostics";
+import { AcpDiagnostics, type AcpOperation, type BindingSetup } from "./diagnostics";
 import { ResourceExhaustionTracker } from "./quota";
 import {
   decodeSessionState,
@@ -36,6 +36,7 @@ export interface AntigravityConnectionHandlers {
 
 export interface AntigravityConnectionOptions extends AntigravityProcessOptions {
   handlers?: AntigravityConnectionHandlers;
+  bindingSetup?: BindingSetup;
   /** Fresh checkpoint sessions do not need native tools or a bridge. */
   checkpoint?: boolean;
 }
@@ -54,10 +55,10 @@ export class AntigravityAcpConnection {
   private readonly protocolFailure: Promise<never>;
   private readonly processFailure: Promise<never>;
   private readonly sessions = new Map<string, SessionState>();
-  private handlers: AntigravityConnectionHandlers;
+  private readonly handlers: AntigravityConnectionHandlers;
   private closePromise?: Promise<void>;
 
-  constructor(options: AntigravityConnectionOptions) {
+  constructor({ bindingSetup, ...options }: AntigravityConnectionOptions) {
     this.handlers = options.handlers ?? {};
     const { nativeWorkflows, enabledTools, disabledTools } = loadConfig();
     const disabled = new Set(disabledTools);
@@ -73,10 +74,11 @@ export class AntigravityAcpConnection {
         disabledTools: [...disabled],
       },
     };
-    this.diagnostics = new AcpDiagnostics();
+    this.diagnostics = new AcpDiagnostics(undefined, undefined, bindingSetup);
     try {
       this.process = new AntigravityProcess(options);
     } catch (error) {
+      this.diagnostics.finishBinding("error");
       this.diagnostics.close();
       throw error;
     }
@@ -176,10 +178,6 @@ export class AntigravityAcpConnection {
     });
     // Initialization can outlive a cancelled catalog refresh.
     void this.initialized.catch(() => undefined);
-  }
-
-  setHandlers(handlers: AntigravityConnectionHandlers): void {
-    this.handlers = handlers;
   }
 
   async initialize(signal?: AbortSignal): Promise<InitializeResponse> {
@@ -398,11 +396,16 @@ export class AntigravityAcpConnection {
     return this.closePromise !== undefined || this.connection.signal.aborted || !this.process.alive;
   }
 
+  bindingReady(): void {
+    this.diagnostics.finishBinding("ok");
+  }
+
   get diagnosticsPath(): string | undefined {
     return this.diagnostics.filePath;
   }
 
   async close(): Promise<void> {
+    this.diagnostics.finishBinding("error");
     (this.connection as ClientConnection | undefined)?.close();
     this.closePromise ??= this.process.close().finally(() => this.diagnostics.close());
     await this.closePromise;

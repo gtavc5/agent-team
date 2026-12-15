@@ -7,7 +7,7 @@ import { login } from "../src/acp-provider/constants";
 
 const inspectAcpRuntime = agy.inspectAcpRuntime;
 const stubPaths = new Set<string>();
-const stubVersion = "1.5.28";
+const stubVersion = "1.5.30";
 
 /** An offline fixture for agy's CLI version probe; it never launches a backend. */
 export function agyStubEnv(dir: string, mockVersion = process.platform === "win32") {

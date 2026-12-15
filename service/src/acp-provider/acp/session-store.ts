@@ -79,10 +79,6 @@ export class AcpSessionStore {
     );
   }
 
-  clear(): void {
-    withStoreLock(this.file, () => fs.rmSync(this.file, { force: true }));
-  }
-
   private read(): SavedSessionRecord[] {
     try {
       const parsed = readJson<unknown>(this.file);

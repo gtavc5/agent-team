@@ -45,8 +45,6 @@ export class AgyUnauthenticatedError extends Error {
   }
 }
 
-export { resolveAgyCliBinary };
-
 export async function readAgyUsage(
   env: NodeJS.ProcessEnv = process.env,
   signal?: AbortSignal,

@@ -20,9 +20,11 @@ import {
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
+import { performance } from "node:perf_hooks";
 import { compileFunction, constants } from "node:vm";
 
 import type { AntigravityAcpConnection, AntigravityConnectionOptions } from "./acp/connection";
+import type { BindingSetup } from "./acp/diagnostics";
 import { abortError, AntigravityAcpError, isAuthFailure } from "./acp/errors";
 import { nativeAgyPermissionPolicy } from "./acp/native-cli";
 import { contextOverflow, quotaExhaustion } from "./acp/quota";
@@ -224,6 +226,7 @@ export class AntigravityRuntime {
   private readonly sessionCwds = new Map<string, string>();
   private readonly forkOrigins = new Map<string, ForkOrigin>();
   private readonly sessionBuiltinTools = new Map<string, (name: string) => boolean>();
+  private readonly compactedKeys = new Set<string>();
   // Pi sessions whose saved record should have been removed but the store failed; never restore them.
   private readonly discardedSessions = new Set<string>();
   private modeChanges = Promise.resolve();
@@ -306,15 +309,18 @@ export class AntigravityRuntime {
     const epoch = this.bindingEpoch;
     if (signal?.aborted) throw abortError();
     this.assertEpoch(epoch);
+    const bindingSetup: BindingSetup = { startedAt: performance.now(), reason: "discovery" };
     const cwd = resolveUtilityCwd();
     const credential = prepareAgy(signal);
-    const connection = this.createConnection(await loadSdk(), { cwd }, credential);
+    const connection = this.createConnection(await loadSdk(), { cwd, bindingSetup }, credential);
     try {
       await connection.initialize(signal);
       this.assertEpoch(epoch);
       const session = await connection.newSession(cwd, signal);
       this.assertEpoch(epoch);
-      return sessionModels(session)?.availableModels ?? [];
+      const models = sessionModels(session)?.availableModels ?? [];
+      connection.bindingReady();
+      return models;
     } finally {
       await connection.close();
     }
@@ -470,6 +476,7 @@ export class AntigravityRuntime {
   async closeSession(piSessionId: string): Promise<void> {
     const key = `sid:${piSessionId}`;
     this.bumpSessionEpoch(key);
+    this.compactedKeys.delete(key);
     this.sessionCwds.delete(piSessionId);
     this.forkOrigins.delete(piSessionId);
     this.sessionBuiltinTools.delete(piSessionId);
@@ -510,10 +517,19 @@ export class AntigravityRuntime {
       return this.sessionStore?.getAcpSessionId(piSessionId);
   }
 
+  // Diagnostic only: a compacted session may never receive another turn.
+  private noteCompaction(key: string): void {
+    if (process.env.PI_ANTIGRAVITY_ACP_DEBUG !== "1") return;
+    this.compactedKeys.add(key);
+    if (this.compactedKeys.size > 256)
+      this.compactedKeys.delete(this.compactedKeys.values().next().value!);
+  }
+
   /** A Pi compaction is a new replay boundary even when another hook supplied it. */
   async invalidateSession(piSessionId: string): Promise<void> {
     const key = `sid:${piSessionId}`;
     this.bumpSessionEpoch(key);
+    this.noteCompaction(key);
     const pending = this.bindings.get(key);
     this.bindings.delete(key);
     try {
@@ -633,7 +649,9 @@ export class AntigravityRuntime {
         ) {
           return; // The retained model is from a different family and there is no low variant.
         }
-        return await this.runCheckpoint(binding, model, prompt, signal);
+        const result = await this.runCheckpoint(binding, model, prompt, signal);
+        this.noteCompaction(key);
+        return result;
       } finally {
         await this.dropBinding(key, binding, true);
       }
@@ -1240,6 +1258,7 @@ export class AntigravityRuntime {
         key,
         model,
         acpModelId,
+        performance.now(),
         prepareAgy(signal),
         writer,
         tools ?? [],
@@ -1260,6 +1279,7 @@ export class AntigravityRuntime {
     key: string,
     model: AntigravityModel,
     acpModelId: string,
+    startedAt: number,
     credential: AgySession,
     writer: PiEventWriter | undefined,
     tools: NonNullable<Context["tools"]>,
@@ -1280,6 +1300,12 @@ export class AntigravityRuntime {
     const { credentialId } = credential;
     const mode = this.permissionMode;
     let connection: AntigravityAcpConnection | undefined;
+    const freshReason = checkpoint
+      ? "checkpoint"
+      : this.compactedKeys.has(key)
+        ? "post-compaction"
+        : "new";
+    const bindingSetup: BindingSetup = { startedAt, reason: freshReason };
     let attemptingFork = false;
     try {
       const sdk = await loadSdk();
@@ -1299,6 +1325,7 @@ export class AntigravityRuntime {
         sdk,
         {
           cwd,
+          bindingSetup,
           ...(checkpoint && { checkpoint: true }),
           handlers: {
             onUpdate: (notification) => this.consumeUpdate(binding, notification),
@@ -1326,6 +1353,7 @@ export class AntigravityRuntime {
       ) {
         if (initialize.agentCapabilities?.sessionCapabilities?.resume) {
           try {
+            if (!checkpoint) bindingSetup.reason = "resume";
             const resumed = await connection.resumeSession(saved.acpSessionId, cwd, signal);
             session = { sessionId: saved.acpSessionId, ...resumed };
             restored = true;
@@ -1336,6 +1364,7 @@ export class AntigravityRuntime {
         }
         if (!session && initialize.agentCapabilities?.loadSession === true) {
           try {
+            if (!checkpoint) bindingSetup.reason = "load";
             const loaded = await connection.loadSession(saved.acpSessionId, cwd, signal);
             session = { sessionId: saved.acpSessionId, ...loaded };
             restored = true;
@@ -1370,6 +1399,7 @@ export class AntigravityRuntime {
             ? exactAnchor(parent, origin, context.messages, model.id)
             : undefined;
         if (parent && anchor) {
+          bindingSetup.reason = "fork";
           attemptingFork = true;
           session = await connection.forkSession(
             parent.acpSessionId,
@@ -1383,7 +1413,10 @@ export class AntigravityRuntime {
           forkPrefix = anchor.end;
         }
       }
-      session ??= await connection.newSession(cwd, signal);
+      if (!session) {
+        bindingSetup.reason = freshReason;
+        session = await connection.newSession(cwd, signal);
+      }
       this.assertSessionEpoch(key, epoch, sessionEpoch);
       const acpPolicy = this.acpPermissionPolicy(mode);
       const modeId = permissionModeId(session, acpPolicy);
@@ -1474,6 +1507,8 @@ export class AntigravityRuntime {
           if (this.bindings.get(key) === entryPromise) this.bindings.delete(key);
         })
         .catch(() => undefined);
+      this.compactedKeys.delete(key);
+      connection.bindingReady();
       return createdBinding;
     } catch (error) {
       await Promise.allSettled([connection?.close(), bridge?.close() ?? Promise.resolve()]);
@@ -1485,6 +1520,7 @@ export class AntigravityRuntime {
           key,
           model,
           acpModelId,
+          performance.now(),
           credential,
           writer,
           tools,
