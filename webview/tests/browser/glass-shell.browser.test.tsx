@@ -114,29 +114,27 @@ async function openSettledSurfaces() {
   const surfaces = [get(".sidebar"), get(".side-panel")];
   await nextPaint();
   await Promise.all(surfaces.flatMap((el) => el.getAnimations().map((motion) => motion.finished)));
-  return surfaces;
-}
-
-function expectSettledSurfaces(surfaces: HTMLElement[]) {
-  for (const el of surfaces) {
-    const { opacity, transform, translate } = styleOf(el);
-    expect(el).toBeVisible();
-    expect({ opacity, transform, translate }).toEqual({
-      opacity: "1",
-      transform: "none",
-      translate: "none",
+  const positions = () =>
+    surfaces.map((el) => {
+      expect(el).toBeVisible();
+      const { left, top, width } = box(el);
+      return [left, top, width, Number(styleOf(el).opacity)];
     });
-    expect(el.getAnimations()).toHaveLength(0);
-  }
+  const settled = positions();
+  return () => expect(positions()).toEqual(settled);
 }
 
 it("keeps the desktop sidebar and open panel settled after a shorter resize and composer blur", async () => {
-  const surfaces = await openSettledSurfaces();
+  const expectSettled = await openSettledSurfaces();
   const app = get(".app");
-  const displays: (string | null)[] = [];
+  const prior = document.createElement("div").style;
+  let hidden = false;
   const observer = new MutationObserver((records) => {
     // The delayed display flip can end before styles or animations are sampled.
-    displays.push(...records.map((record) => record.oldValue));
+    for (const record of records) {
+      prior.cssText = record.oldValue ?? "";
+      hidden ||= prior.display === "none";
+    }
   });
   observer.observe(app, { attributeFilter: ["style"], attributeOldValue: true });
   try {
@@ -149,20 +147,20 @@ it("keeps the desktop sidebar and open panel settled after a shorter resize and 
     expect(document.activeElement).not.toBe(input);
     await new Promise((resolve) => setTimeout(resolve, 420));
 
-    expectSettledSurfaces(surfaces);
-    expect(displays.some((style) => style?.includes("display: none"))).toBe(false);
+    expect(hidden).toBe(false);
+    expectSettled();
   } finally {
     observer.disconnect();
   }
 });
 
 it("does not replay open shell transitions during a viewport heal", async () => {
-  const surfaces = await openSettledSurfaces();
+  const expectSettled = await openSettledSurfaces();
   // Run the recovery flip directly; Chromium doesn't develop WebKit's shortfall.
   healViewport(get(".app"), get(".messages"));
-  expectSettledSurfaces(surfaces);
+  expectSettled();
   await nextPaint();
-  expectSettledSurfaces(surfaces);
+  expectSettled();
 });
 
 it.each([

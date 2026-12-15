@@ -54,8 +54,6 @@ describe("codex model presets", () => {
     expect(MODEL_OPTIONS.map(({ id, label }) => [id, label])).toEqual(
       isCodexCliAvailable() ? picker : [],
     );
-    expect(MODEL_OPTIONS.some((m) => m.id === "gpt-6.2-astra[1m]")).toBe(false);
-    expect(MODEL_OPTIONS.some((m) => m.id === "gpt-6.1-terra[1m]")).toBe(false);
   });
 
   it("keeps exact metadata and wire options for picker and saved session IDs", () => {

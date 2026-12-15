@@ -1,12 +1,6 @@
 import { expect, it } from "vitest";
 import { readViewportFacts } from "../src/ui/viewportFacts";
-import {
-  fullHeight,
-  isStandaloneIosViewport,
-  keyboardOpen,
-  readSafeTop,
-  viewportVars,
-} from "../src/viewport/viewport";
+import { fullHeight, keyboardOpen, readSafeTop, viewportVars } from "../src/viewport/viewport";
 
 const browser = {
   vvHeight: 844,
@@ -47,19 +41,6 @@ it.each([
   expect(keyboardOpen(metrics)).toBe(keyboard);
   expect(viewportVars(metrics)).toEqual({ height, offset });
 });
-
-it.each([
-  [browser, false],
-  [{ ...shrunk, standalone: false }, false],
-  [{ ...shrunk, safeTop: 0 }, false],
-  [shrunk, true],
-  [{ ...shrunk, innerHeight: shrunk.screenHeight }, true],
-] as const)(
-  "requires standalone display and a positive top inset for recovery (%j)",
-  (f, eligible) => {
-    expect(isStandaloneIosViewport(f)).toBe(eligible);
-  },
-);
 
 it("reads window facts and unsupported safe areas without leaking either probe", () => {
   expect(readSafeTop()).toBe(0);

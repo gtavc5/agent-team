@@ -145,6 +145,7 @@ export interface AsidePersonaPreset {
 
 export interface AsideParentAgent {
   id?: string;
+  effort?: string | null;
   name: string;
   model: string;
   avatar: string;
@@ -267,6 +268,7 @@ function guestPoolState(opts: {
  */
 export function resolveAsidePersona(opts: {
   modelId: string;
+  effortLevels?: readonly string[];
   parentAgents?: readonly AsideParentAgent[];
   // Fork creation only: the anchored reply's author wins over any other
   // parent agent running the same model.
@@ -310,13 +312,17 @@ export function resolveAsidePersona(opts: {
       (a) => sameLogicalModel(a.model, modelId) && !taken.has(a.name.trim().toLowerCase()),
     );
   if (parentMatch) {
+    // Physical pools for the same logical model can support different levels.
+    const effort = parentMatch.effort?.trim();
+    const inheritedEffort =
+      effort && opts.effortLevels?.includes(effort) !== false ? effort : modelPresetEffort;
     return {
       kind: "resolved",
       persona: {
         name: parentMatch.name,
         avatar: parentMatch.avatar,
         color: parentMatch.color,
-        ...(modelPresetEffort !== undefined ? { defaultEffort: modelPresetEffort } : {}),
+        ...(inheritedEffort ? { defaultEffort: inheritedEffort } : {}),
         source: "parent",
       },
     };

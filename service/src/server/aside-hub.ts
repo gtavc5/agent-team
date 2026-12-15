@@ -315,7 +315,11 @@ export class AsideHub {
     ];
     const resolution = resolveAsidePersona({
       modelId,
-      parentAgents: [...parent.agents.values()].map((e) => e.info),
+      effortLevels: effortLevelsForModel(modelId, this.deps.models()),
+      parentAgents: [...parent.agents.values()].map(({ info, session }) => ({
+        ...info,
+        effort: session.getState().config.effort,
+      })),
       ...(preferredParentAgentId !== undefined ? { preferredParentAgentId } : undefined),
       presets: deduped,
       usedNames,

@@ -1,4 +1,5 @@
 import { stubAgy } from "../agy-stub";
+import asideEffort from "../corpus/aside-effort.json";
 import { EventEmitter, once } from "node:events";
 import * as fs from "node:fs";
 import { createServer, type AddressInfo } from "node:net";
@@ -9,6 +10,7 @@ import {
   READ_ONLY_ADVISOR_INSTRUCTIONS,
   READ_ONLY_PI_TOOLS,
   isAsideGuestName,
+  resolveAsidePersona,
   type AsideInfo,
   type AsideState,
 } from "../../../shared/aside";
@@ -2650,9 +2652,53 @@ describe("Aside family lifecycle", () => {
   });
 });
 
+describe("Aside parent effort", () => {
+  it("uses the model preset only when the matching parent has no explicit level", () => {
+    const { parent, joined } = asideEffort.live;
+    const identity = { name: "Allen", avatar: "a", color: "#111" };
+    const resolve = (effort: string | null | undefined, preset?: string) =>
+      resolveAsidePersona({
+        modelId: joined.model,
+        parentAgents: [{ ...identity, model: parent.model, effort }],
+        presets: preset ? [{ ...identity, model: joined.model, effort: preset }] : [],
+        usedNames: new Set(),
+      });
+    expect(resolve(` ${parent.effort} `, "low")).toMatchObject({
+      persona: { defaultEffort: parent.effort },
+    });
+    expect(resolve(parent.effort)).toMatchObject({ persona: { defaultEffort: parent.effort } });
+    for (const unset of [null, undefined, "", "  "])
+      expect(resolve(unset, "low")).toMatchObject({ persona: { defaultEffort: "low" } });
+  });
+
+  it("falls back when the target Gemini pool cannot inherit the parent's effort", async () => {
+    const { hosts, registry, parent, parentAgent, sessions } = makeFamily({
+      ...family5Options,
+      model: "google-ai-ultra/gemini-4-neon",
+    });
+    sessions.get(parentAgent.id)!.setModel(parentAgent.model, "xhigh", false);
+    const model = "antigravity-acp/gemini-4-neon";
+    const { hub } = makeAsideHub(registry, hosts, {
+      models: () => [{ id: model, effortLevels: ["low", "medium", "high"] }],
+      config: () => ({ presets: [{ ...parentAgent, model, effort: "medium" }] }),
+    });
+    await sendAside(hub, "review", {
+      anchorMessageId: "m-anchor-2",
+      advisors: [{ ...parentAgent, model }],
+    });
+    const created = registry.findAsideByAnchor(parent.id, "m-anchor-2")!;
+    expect(created.resolveAgent()!.session.getState().config.effort).toBe("medium");
+  });
+});
+
 describe("Aside routing and delivery", () => {
-  it("rejects invalid spec.effort and ignores client-supplied identity", async () => {
+  it("validates effort, resolves identity and inherits only for advisors without an override", async () => {
     const { hosts, parent, registry } = makeFamily(family5Options);
+    const { parent: hydrogen, advisor } = asideEffort.draft;
+    parent.addAgent("Allen", hydrogen.model, "a", "#111", {
+      backend: "pi",
+      effort: hydrogen.effort,
+    });
     const { hub } = makeAsideHub(registry, hosts);
     await expect(
       sendAside(hub, "review please", {
@@ -2678,8 +2724,9 @@ describe("Aside routing and delivery", () => {
           model: "gpt-5.5",
           avatar: "s",
           color: "#888",
-          effort: "low",
+          effort: "high",
         },
+        advisorSpec(advisor.model),
       ],
     });
     const created = registry.findAsideByAnchor(parent.id, "m-anchor-2")!;
@@ -2687,6 +2734,9 @@ describe("Aside routing and delivery", () => {
     expect(stripMe).toBeDefined();
     // Identity is server-resolved (parent persona), never client-claimed.
     expect(stripMe.info.name).not.toBe("StripMe");
+    expect(stripMe.session.getState().config.effort).toBe("high");
+    const inherited = [...created.agents.values()].find((e) => e.info.model === advisor.model)!;
+    expect(inherited.session.getState().config.effort).toBe(hydrogen.effort);
   });
 
   it("rebuilds a queued aside turn at dispatch when the prior turn fails", async () => {

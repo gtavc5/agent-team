@@ -85,9 +85,6 @@
   transition:
     --panel-width var(--motion-panel) var(--ease-out),
     opacity var(--motion-panel) var(--ease-out);
-  & > .chat-column {
-    transition: padding-right var(--motion-panel) var(--ease-out);
-  }
   &:has(> .side-panel[data-companion].maximized) {
     --panel-width: var(--panel-max-width);
   }
@@ -149,6 +146,10 @@
     & > .side-panel[data-constrained] {
       grid-row: 1 / 2;
     }
+  }
+  /* Animate desktop docking, not the compact layout's safe-area inset. */
+  .workspace-body > .chat-column {
+    transition: padding-right var(--motion-panel) var(--ease-out);
   }
   .workspace-body:has(> .side-panel.docked:not(.maximized)) > .chat-column {
     padding-right: calc(var(--panel-target) + var(--float-inset));

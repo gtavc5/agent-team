@@ -1,5 +1,6 @@
 // @module-tag mixed-tier
 import { act, fireEvent, within } from "@testing-library/react";
+import asideEffort from "../../service/tests/corpus/aside-effort.json";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   type AgentInfo,
@@ -498,46 +499,40 @@ describe("Message-anchored Aside", () => {
     "joined picker rows edit effort via set_effort, invite selects the new chip, and turn headers show model effort",
     { tags: ["fast"] },
     async () => {
-      const denia = presetAgent("adv-c", "Denia", "google-ai-ultra/gemini-4-carbon", {
-        effort: "medium",
-      });
+      // Cache projections preserve model, effort and join order, not dropdown clicks.
+      const { parent, firstReply, joined, replyEffort } = asideEffort.live;
+      const first = presetAgent("adv", "Perseus", firstReply.model, firstReply);
       const catalog = models.map((m) =>
-        m.id === "gemini-4-carbon" ? { ...m, id: `antigravity-acp/${m.id}` } : m,
+        m.id === "gemini-4-carbon" ? { ...m, id: joined.model } : m,
       );
       const { app, aside } = bootAnchoredAside({
-        agents: [denia],
+        parentAgents: [presetAgent("a1", "Allen", parent.model, parent)],
+        agents: [first],
         messages: [
           uMsg("u1", "Review?", 100),
-          rMsg("r1", "adv-c", "Carbon take", 110, { replyTo: "u1" }),
+          rMsg("r1", first.id, "GPT take", 110, { replyTo: "u1" }),
         ],
-        asideOverrides: { turnCount: 2, latestPreview: "Carbon take" },
+        asideOverrides: { turnCount: 2, latestPreview: "GPT take" },
         bootFields: { config: asideTestConfig(catalog) },
       });
 
       clickButton(app, "Expand");
       // Subtle model · effort next to the advisor name in the turn header.
-      expect(app.container.querySelector(".aside-card")?.textContent).toContain("· medium");
+      expect(app.container.querySelector(".aside-card")?.textContent).toContain(
+        `· ${firstReply.effort}`,
+      );
 
       fireEvent.click(app.container.querySelector(".aside-card-body")!);
       clickButton(app, "Add or remove models");
       const popup = app.container.querySelector(".aside-model-popup")!;
       expect(popup).not.toBeNull();
 
-      // Joined row carries a real EffortSelect wired to set_effort on the aside.
-      const effortSelect = popup.querySelector<HTMLSelectElement>(
-        'select[aria-label="Reasoning effort for gemini 4 carbon"]',
-      )!;
-      expect(effortSelect).not.toBeNull();
-      fireEvent.change(effortSelect, { target: { value: "high" } });
-      expect(app.sock.frames("set_effort").at(-1)).toMatchObject({
-        workspaceId: "aside-1",
-        agentId: "adv-c",
-        effort: "high",
-      });
-
-      // Live rows stage locally first; the invite is sent only on Add, then
-      // the new advisor chip becomes selected.
-      clickButton(app, /gemini 4 hydrogen/i);
+      // Carbon originally replied at medium without an explicit level. Now
+      // it inherits high, but the user can still select medium before joining.
+      clickButton(app, /gemini 4 carbon/i);
+      const carbonEffort = () => app.getByLabelText("Reasoning effort for gemini 4 carbon");
+      expect(carbonEffort()).toHaveProperty("value", parent.effort);
+      fireEvent.change(carbonEffort(), { target: { value: replyEffort } });
       expect(app.sock.frames("aside_invite")).toEqual([]);
       const confirmAdd = popup.querySelector<HTMLButtonElement>(".aside-model-confirm-add")!;
       expect(confirmAdd.textContent).toMatch(/^Add \S+$/);
@@ -545,9 +540,10 @@ describe("Message-anchored Aside", () => {
       const inviteFrame = app.sock.frames("aside_invite").at(-1)!;
       expect(inviteFrame).toMatchObject({
         asideId: "aside-1",
-        advisor: { model: "gemini-4-hydrogen" },
+        advisor: { model: joined.model, effort: replyEffort },
       });
-      const invited = presetAgent("adv-new", "Indomitable", "gemini-4-hydrogen");
+      // After routing to the other pool, the same joined row stays editable.
+      const invited = presetAgent("adv-new", "Allen", parent.model, { effort: replyEffort });
       await act(async () => {
         receive(app.sock, {
           type: "aside_result",
@@ -555,16 +551,22 @@ describe("Message-anchored Aside", () => {
           ok: true,
           asideId: "aside-1",
           newAgentId: "adv-new",
-          newAgentName: "Indomitable",
+          newAgentName: invited.name,
         });
         app.recv({
           type: "workspace_updated",
-          workspace: { ...aside, agents: [denia, invited] },
+          workspace: { ...aside, agents: [first, invited] },
         });
         await Promise.resolve();
       });
       const pressed = app.container.querySelector('.aside-scope-chip[aria-pressed="true"]');
-      expect(pressed?.textContent).toContain("gemini 4 hydrogen");
+      expect(pressed?.textContent).toContain("gemini 4 carbon");
+      fireEvent.change(carbonEffort(), { target: { value: parent.effort } });
+      expect(app.sock.frames("set_effort").at(-1)).toMatchObject({
+        workspaceId: aside.id,
+        agentId: invited.id,
+        effort: parent.effort,
+      });
     },
   );
   type App = ReturnType<typeof bootProjectApp>;
@@ -586,6 +588,35 @@ describe("Message-anchored Aside", () => {
     fireEvent.click(app.container.querySelector<HTMLButtonElement>("#msg-m1 .btn-aside")!);
     return app;
   };
+
+  it("sends the displayed default when the available Gemini pool lacks the parent level", () => {
+    const model = "antigravity-acp/gemini-4-neon";
+    const app = bootDraftPicker({
+      parentAgents: [
+        presetAgent("a1", "Allen", "google-ai-ultra/gemini-4-neon", { effort: "xhigh" }),
+      ],
+      bootFields: {
+        config: asideTestConfig([
+          modelOpt(model, "gemini 4 neon", "pi", {
+            effortLevels: ["low", "medium", "high"],
+            defaultEffort: "medium",
+          }),
+        ]),
+      },
+    });
+    clickButton(app, /gemini 4 neon/i);
+    expect(app.getByLabelText("Reasoning effort for gemini 4 neon")).toHaveProperty(
+      "value",
+      "medium",
+    );
+    fireEvent.change(app.getByPlaceholderText("Ask aside about this message..."), {
+      target: { value: "Review" },
+    });
+    clickButton(app, "Send");
+    expect(app.sock.frames("aside_send").at(-1)).toMatchObject({
+      advisors: [{ model, effort: "medium" }],
+    });
+  });
 
   it("keeps one Lead row, selection and fork across a Gemini pool change despite a Laffey preset", () => {
     const presetModel = "antigravity-acp/gemini-4-neon";
@@ -627,12 +658,14 @@ describe("Message-anchored Aside", () => {
     ).toBeTruthy();
   });
 
-  it("sends a carried-forward Gemini reply using its original pool alias", () => {
+  it("keeps the prior alias and edits inherited effort", { tags: ["fast"] }, () => {
+    const { parent, advisor } = asideEffort.draft;
     const alias = "google-ai-ultra/gemini-4-carbon";
     const peer = "antigravity-acp/gemini-4-carbon";
     const app = bootDraftPicker({
       noAside: false,
       anchorId: "prior",
+      parentAgents: [presetAgent("a1", "Allen", parent.model, parent)],
       archivedAt: 123,
       agents: [presetAgent("adv", "Denia", alias)],
       asideOverrides: {
@@ -650,19 +683,26 @@ describe("Message-anchored Aside", () => {
         },
       },
       bootFields: {
-        config: asideTestConfig(
-          [peer, alias].map((id) =>
+        config: asideTestConfig([
+          ...[peer, alias].map((id) =>
             modelOpt(id, "gemini 4 carbon (" + id.split("/")[0] + ")", "pi", {
               effortLevels: ["low", "high"],
             }),
           ),
-        ),
+          modelOpt(advisor.model, "gemini 4 hydrogen", "pi", {
+            effortLevels: ["low", "medium", "high", "xhigh"],
+          }),
+        ]),
       },
     });
     clickButton(app, /gemini 4 carbon/i);
     fireEvent.change(app.getByLabelText("Reasoning effort for gemini 4 carbon"), {
       target: { value: "high" },
     });
+    clickButton(app, /gemini 4 hydrogen/i);
+    const effort = app.getByLabelText("Reasoning effort for gemini 4 hydrogen");
+    expect(effort).toHaveProperty("value", parent.effort);
+    fireEvent.change(effort, { target: { value: advisor.effort } });
     fireEvent.change(app.getByPlaceholderText("Ask aside about this message..."), {
       target: { value: "Continue review" },
     });
@@ -676,6 +716,7 @@ describe("Message-anchored Aside", () => {
           effort: "high",
           carryForward: true,
         },
+        advisor,
       ],
     });
   });

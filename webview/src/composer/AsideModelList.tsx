@@ -324,6 +324,7 @@ export function AsideModelList({
   const buildPick = (entry: ModelRowEntry): DraftAsidePick | undefined => {
     const resolution = resolveAsidePersona({
       modelId: entry.model.id,
+      effortLevels: entry.model.effortLevels,
       parentAgents: parentWorkspace.agents,
       preferredParentAgentId: anchorAgentId ?? undefined,
       presets,
