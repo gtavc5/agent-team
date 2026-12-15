@@ -7,6 +7,7 @@ import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { RpcExtensionUIRequest } from "@earendil-works/pi-coding-agent";
 import { READ_ONLY_ADVISOR_INSTRUCTIONS, READ_ONLY_PI_TOOLS } from "../../../shared/aside";
 import { estimatedContext, type ContextUsage } from "../../../shared/context-usage";
+import { TurnOutputSpeed } from "../../../shared/output-speed";
 import type { PanelToolset } from "./panel-tools";
 import { classifyNetworkFailure } from "./network-failure";
 import * as storage from "../storage/layout";
@@ -34,7 +35,7 @@ import { PiRpcClient, PiRpcResponseError, type PiRpcSpawnOptions, type Command }
 import { encodePrompt } from "./pi-recovery";
 import { PiSubagents } from "./pi-subagents";
 import { formatPiToolUse, extractPiToolResultText } from "./pi-tool-format";
-import { piAssistantUsage, type UsageRecorder } from "./usage-observation";
+import { isTokenCount, piAssistantUsage, type UsageRecorder } from "./usage-observation";
 import * as host from "./types";
 import { PiReply } from "./pi-stream";
 import { PiCatalog } from "./pi-catalog";
@@ -99,6 +100,7 @@ class Turn {
   readonly id = randomUUID();
   readonly startedAt = Date.now();
   readonly reply = new PiReply();
+  readonly speed = new TurnOutputSpeed();
   readonly tools = new Map<string, { name: string; start: number }>();
   accepted = false;
   failure?: PiFailure;
@@ -113,6 +115,8 @@ class Turn {
   nextTrigger = "";
   compactionFloor?: number;
   compactionStartedAt?: number;
+  stepStartedAt?: number;
+  firstDeltaAt?: number;
   firstDelta = false;
   // Pi exposes agent-loop boundaries, but no native turn ID in its RPC frames.
   steerCycleId?: string;
@@ -1127,6 +1131,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
     const pending = turn.steer;
     if (pending?.observed && !this.interruptPending) {
       turn.reply.split();
+      turn.speed.reset();
       this.finishSteer(turn, pending, "read");
     }
   }
@@ -1194,6 +1199,9 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
       if (!turn) this.set({ phase: "compacting", engine, turn: (turn = new Turn()) });
       turn.compactionStartedAt = startedAt;
       turn.compacting = true;
+      turn.stepStartedAt = undefined;
+      turn.firstDeltaAt = undefined;
+      turn.firstDelta = false;
       this.emit("compaction_changed");
       this.syncSteerTurn();
       if (this.log) turn.compactionFloor = history()?.length;
@@ -1249,6 +1257,8 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
       turn.reset = 0;
       turn.ultraLimit = undefined;
       turn.modelStep = randomUUID();
+      turn.stepStartedAt = Date.now();
+      turn.firstDeltaAt = undefined;
       turn.firstDelta = false;
       const trigger = turn.steer?.observed
         ? (turn.steer.input.envelope.trigger ?? "user")
@@ -1259,6 +1269,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
       const update = obj(f.assistantMessageEvent);
       if (!turn.firstDelta && update.delta && turn.modelStep) {
         turn.firstDelta = true;
+        turn.firstDeltaAt = Date.now();
         this.mark(turn, "model", "firstDelta", turn.modelStep);
       }
       const content = str(update.delta ?? update.content) ?? "";
@@ -1281,6 +1292,10 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
       turn.failure = undefined;
       turn.reset = 0;
       turn.ultraLimit = undefined;
+      turn.modelStep = "";
+      turn.stepStartedAt = undefined;
+      turn.firstDeltaAt = undefined;
+      turn.firstDelta = false;
       this.provider.retry();
       const delay = Math.round(Number(f.delayMs) / 1000);
       this.event({
@@ -1312,6 +1327,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
   }
 
   private assistant(turn: Turn, msg: Row) {
+    const stepEndAt = Date.now();
     if (["stop", "toolUse", "length"].includes(String(msg.stopReason))) this.confirmSteer(turn);
     rows(msg.content).forEach((b, i) => {
       if (b.type === "text" || b.type === "thinking")
@@ -1319,6 +1335,18 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
     });
     const message = msg as unknown as AssistantMessage;
     const { totalTokens, input, output, cacheRead, cacheWrite } = obj(message.usage);
+    const speed = isTokenCount(output)
+      ? turn.speed.recordStep({
+          outputTokens: output,
+          stepStartAt: turn.stepStartedAt,
+          firstDeltaAt: turn.firstDeltaAt,
+          stepEndAt,
+        })
+      : null;
+    turn.stepStartedAt = undefined;
+    turn.firstDeltaAt = undefined;
+    turn.firstDelta = false;
+    if (speed) this.event({ kind: "output_speed", content: "", outputSpeed: speed });
     this.engine!.replayModel =
       message.provider &&
       message.model &&
@@ -1465,11 +1493,13 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
       ultraLimit?.kind === "unavailable"
         ? { rateLimitType: "ultra_unavailable", turnFinal: true }
         : undefined;
+    const terminalSpeed = turn.speed.snapshot();
     const terminal: host.StreamEvent =
       failure && !interrupted
         ? {
             kind: "error",
             content: failure.content,
+            ...(terminalSpeed && { outputSpeed: terminalSpeed }),
             ...((!swallowed?.error || (localTransport && !verifyTools)) &&
               !this.stopping &&
               classifyNetworkFailure({
@@ -1479,7 +1509,13 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
                 diagnostics: failure.diagnostics,
               }) === "transient" && { networkFailure: true }),
           }
-        : { kind: "result", content: turn.reply.text, effort: this.catalog.effort, interrupted };
+        : {
+            kind: "result",
+            content: turn.reply.text,
+            effort: this.catalog.effort,
+            interrupted,
+            ...(terminalSpeed && { outputSpeed: terminalSpeed }),
+          };
 
     if (swallowed?.error) {
       // Fence the old engine before even a synchronous terminal listener can send again.
@@ -1663,7 +1699,12 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
           content: reason,
         });
       this.uncertain(turn, reason);
-      const terminal: host.StreamEvent = { kind: "error", content: reason };
+      const speed = turn.speed.snapshot();
+      const terminal: host.StreamEvent = {
+        kind: "error",
+        content: reason,
+        ...(speed && { outputSpeed: speed }),
+      };
       this.event(terminal);
       this.emit("done", terminal);
     }

@@ -51,6 +51,7 @@ import {
   SessionState,
   CommandInfo,
   ContextUsage,
+  OutputSpeed,
   RunState,
   MessageStatus,
   PromptEnvelope,
@@ -131,6 +132,10 @@ function quoteProvenance(workspaceId: string, source?: QuoteSource): string {
 export { originLabel };
 export type { PreparedPiFork, WorkspaceRateLimit };
 
+type MessageDonePatch = Partial<
+  Pick<Message, "context" | "outputSpeed" | "effort" | "thinking" | "discussion" | "interrupted">
+>;
+
 export interface WorkspaceCallbacks extends DispatchCallbacks {
   onStreamEvent: (
     wsId: string,
@@ -146,9 +151,7 @@ export interface WorkspaceCallbacks extends DispatchCallbacks {
     status: MessageStatus,
     content: string,
     events?: StreamEvent[],
-    patch?: Partial<
-      Pick<Message, "context" | "effort" | "thinking" | "discussion" | "interrupted">
-    > & {
+    patch?: MessageDonePatch & {
       queuedFor?: string | null;
       quote?: MessageQuote | null;
       steering?: boolean;
@@ -603,7 +606,7 @@ export class Workspace {
     status = message.status,
     content = message.content,
     events?: StreamEvent[],
-    patch?: Partial<Pick<Message, "context" | "effort" | "thinking" | "discussion">> & {
+    patch?: MessageDonePatch & {
       quote?: MessageQuote | null;
     },
   ): void {
@@ -627,13 +630,7 @@ export class Workspace {
     this.cb?.onMessageDone(this.id, id, status, content, events, { ...patch, ...queue });
   }
 
-  private finishMessage(
-    msg: Message,
-    status: MessageStatus,
-    patch?: Partial<
-      Pick<Message, "context" | "effort" | "thinking" | "discussion" | "interrupted">
-    >,
-  ): void {
+  private finishMessage(msg: Message, status: MessageStatus, patch?: MessageDonePatch): void {
     this.finished(msg, status, msg.content, msg.events, patch);
   }
 
@@ -729,7 +726,11 @@ export class Workspace {
     if (msg.status !== "streaming") return;
     msg.status = status;
     clearLiveTiming(msg);
-    this.finishMessage(msg, status, msg.interrupted ? { interrupted: true } : undefined);
+    this.finishMessage(
+      msg,
+      status,
+      definedFields({ interrupted: msg.interrupted, outputSpeed: msg.outputSpeed }),
+    );
   }
 
   // Every reply of the agent left streaming that no running turn will finish.
@@ -756,6 +757,10 @@ export class Workspace {
         const originalId = opening.envelope.inputId;
         if (this.findMessage(originalId)) entry.live.currentMsg.replyTo = originalId;
       }
+      if (entry.live.pendingTurnSpeed) {
+        entry.live.currentMsg.outputSpeed = entry.live.pendingTurnSpeed;
+        entry.live.pendingTurnSpeed = undefined;
+      }
       if (entry.discussionTurn) entry.live.currentMsg.discussion = entry.discussionTurn.label;
       entry.turns.input?.replies.push(entry.live.currentMsg.id);
       this.pushMessage(entry.live.currentMsg);
@@ -778,6 +783,21 @@ export class Workspace {
     entry.live.context = { resolved: true, value: context, revision };
     this.cb?.onAgentUpdated?.(this.id, this.agentInfo(entry), true);
     return revision;
+  }
+
+  private updateLastOutputSpeed(
+    entry: AgentEntry,
+    speed: OutputSpeed | undefined,
+    notify = true,
+  ): void {
+    const revision = entry.live.outputSpeed.revision + 1;
+    entry.live.outputSpeed = { resolved: true, value: speed, revision };
+    if (notify) this.cb?.onAgentUpdated?.(this.id, this.agentInfo(entry), true);
+  }
+
+  private reconcileLiveOutputSpeed(entry: AgentEntry): void {
+    entry.live.outputSpeed = { resolved: false, revision: entry.live.outputSpeed.revision + 1 };
+    this.cb?.onAgentUpdated?.(this.id, this.agentInfo(entry), true);
   }
 
   private recordTerminalContext(
@@ -870,6 +890,20 @@ export class Workspace {
       )
         batch.progress = true;
       if (event.kind === "thinking_tokens" && !entry.live.currentMsg) return;
+      if (event.kind === "output_speed") {
+        if (!event.outputSpeed) return;
+        if (!entry.live.currentMsg) {
+          if (!entry.session.isRunning) return;
+          entry.live.pendingTurnSpeed = event.outputSpeed;
+          this.updateLastOutputSpeed(entry, event.outputSpeed);
+          return;
+        }
+        entry.live.pendingTurnSpeed = undefined;
+        const { projected } = projectReplyEvent(this.messages, entry.live.currentMsg, event);
+        this.updateLastOutputSpeed(entry, event.outputSpeed);
+        this.streamed(entry.live.currentMsg, projected);
+        return;
+      }
       // Some backends (Pi) can report an option reset before writing the prompt.
       // It is not output from the turn, and the prompt may be handled without a turn.
       if (
@@ -971,6 +1005,11 @@ export class Workspace {
           clearLiveTiming(currentMsg);
           // The retry succeeded; "API retry 2/10 in 5s" is no longer true.
           clearRetry(currentMsg, event);
+          const terminalSpeed = event.outputSpeed ?? currentMsg.outputSpeed;
+          if (terminalSpeed) {
+            currentMsg.outputSpeed = terminalSpeed;
+            this.updateLastOutputSpeed(entry, terminalSpeed, event.context === undefined);
+          }
           this.recordTerminalContext(entry, currentMsg, event.context, contextPending);
           if (event.effort) currentMsg.effort = event.effort;
           if (event.thinking) currentMsg.thinking = event.thinking;
@@ -980,6 +1019,7 @@ export class Workspace {
             terminalStatus,
             definedFields({
               context: currentMsg.context,
+              outputSpeed: currentMsg.outputSpeed,
               effort: event.effort || undefined,
               thinking: event.thinking || undefined,
               discussion: currentMsg.discussion,
@@ -1057,6 +1097,11 @@ export class Workspace {
         msg.status = "error";
         this.recordResult("failed");
         clearLiveTiming(msg);
+        const terminalSpeed = event.outputSpeed ?? msg.outputSpeed;
+        if (terminalSpeed) {
+          msg.outputSpeed = terminalSpeed;
+          this.updateLastOutputSpeed(entry, terminalSpeed, event.context === undefined);
+        }
         this.recordTerminalContext(entry, msg, event.context, contextPending);
         const { projected } = projectReplyEvent(this.messages, msg, {
           ...event,
@@ -1065,7 +1110,11 @@ export class Workspace {
         this.touch([msg.id]);
         if (retry) this.cb?.onRateLimit?.(this.id, agentId, retry);
         this.streamed(msg, projected);
-        this.finishMessage(msg, "error", definedFields({ context: msg.context }));
+        this.finishMessage(
+          msg,
+          "error",
+          definedFields({ context: msg.context, outputSpeed: msg.outputSpeed }),
+        );
         if (!msg.discussion)
           this.cb?.onLeadTerminal?.(
             this,
@@ -1092,7 +1141,10 @@ export class Workspace {
   }
 
   private finishReply(entry: AgentEntry): void {
+    const droppedPending = entry.live.pendingTurnSpeed !== undefined;
     entry.live.currentMsg = null;
+    entry.live.pendingTurnSpeed = undefined;
+    if (droppedPending) this.reconcileLiveOutputSpeed(entry);
     this.dispatcher.finishReply(entry);
   }
 
@@ -1117,6 +1169,7 @@ export class Workspace {
         activity: null,
         networkWaiting: false,
         context: { resolved: false, revision: 0 },
+        outputSpeed: { resolved: false, revision: 0 },
       },
       dispatch: WorkspaceDispatcher.initialState(),
       turns: {
@@ -1740,6 +1793,13 @@ export class Workspace {
   private replaceSteeredReply(entry: AgentEntry, msg: Message): void {
     const agentId = entry.info.id;
     const current = entry.live.currentMsg;
+    const droppedUnpersisted =
+      entry.live.pendingTurnSpeed !== undefined ||
+      (current &&
+        !current.content.trim() &&
+        !current.events?.length &&
+        current.outputSpeed !== undefined);
+    entry.live.pendingTurnSpeed = undefined;
     if (current && !current.content.trim() && !current.events?.length) {
       // Read with the prompt, before any output: the empty reply goes.
       this.messages = this.messages.filter((m) => m !== current);
@@ -1749,6 +1809,7 @@ export class Workspace {
     } else if (current) {
       this.settle(current);
     }
+    if (droppedUnpersisted) this.reconcileLiveOutputSpeed(entry);
     if (!msg.from) entry.turns.pendingFailures = [];
     entry.turns.input = { id: msg.id, replies: [] };
     if (msg.from) entry.turns.delivered = entry.turns.input;
@@ -2147,6 +2208,8 @@ export class Workspace {
     }
     entry.session.usage = emptyUsage();
     this.settleStale(entry);
+    entry.live.pendingTurnSpeed = undefined;
+    this.updateLastOutputSpeed(entry, undefined, false);
     this.updateLastContext(entry, undefined);
     this.pushSystemMessage(`${entry.info.avatar} **${entry.info.name}** context cleared`, {
       agentId,
@@ -2162,6 +2225,7 @@ export class Workspace {
   agentInfo(a: AgentEntry): AgentRuntimeInfo {
     const state = a.session.getState();
     const context = this.lastContext(a);
+    const outputSpeed = this.lastOutputSpeed(a);
     const effectiveEffort = a.session.effectiveEffort;
     return {
       ...a.info,
@@ -2184,6 +2248,7 @@ export class Workspace {
         backgroundTasks: a.session.backgroundTaskList ?? [],
         backend: state.config.backend,
         context,
+        outputSpeed,
       }),
     };
   }
@@ -2211,6 +2276,23 @@ export class Workspace {
       }
     }
     a.live.context = { resolved: true, value: found, revision: a.live.context.revision };
+    return found;
+  }
+
+  private lastOutputSpeed(a: AgentEntry): OutputSpeed | undefined {
+    if (this.isArchived || !this.messagesLoaded) return undefined;
+    if (a.live.outputSpeed.resolved) return a.live.outputSpeed.value;
+    let found: OutputSpeed | undefined;
+    for (let i = this.messages.length - 1; i >= 0; i--) {
+      const m = this.messages[i];
+      if (m.agentId !== a.info.id) continue;
+      if (isContextClearedMessage(m)) break;
+      if (m.outputSpeed !== undefined) {
+        found = m.outputSpeed;
+        break;
+      }
+    }
+    a.live.outputSpeed = { resolved: true, value: found, revision: a.live.outputSpeed.revision };
     return found;
   }
 

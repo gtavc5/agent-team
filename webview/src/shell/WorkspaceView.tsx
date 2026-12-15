@@ -157,6 +157,7 @@ function sameAgentPanelMetadata(a: AgentInfo, b: AgentInfo): boolean {
       a.networkWaiting === b.networkWaiting &&
       a.retryPending === b.retryPending &&
       a.context === b.context &&
+      a.outputSpeed === b.outputSpeed &&
       a.backgroundTasks === b.backgroundTasks &&
       a.handoff === b.handoff)
   );

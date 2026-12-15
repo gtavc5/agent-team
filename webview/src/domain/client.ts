@@ -65,6 +65,7 @@ export type {
   ReadOnlyEnforcement,
   ResolvedAsidePersona,
 };
+export type { OutputSpeed, OutputSpeedBasis } from "../../../shared/output-speed";
 export type {
   CompactPhase,
   NoticeLevel,

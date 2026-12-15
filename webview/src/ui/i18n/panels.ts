@@ -209,6 +209,17 @@ export const panelMessages = {
     en: "{used} of {total} tokens",
     "zh-CN": "已使用 {used} / {total} tokens",
   },
+  outputSpeed: { en: "{tps} tok/s", "zh-CN": "{tps} tok/s" },
+  outputSpeedBasisDecode: { en: "output / decode", "zh-CN": "输出 / 解码耗时" },
+  outputSpeedBasisModel: { en: "output / model", "zh-CN": "输出 / 模型耗时" },
+  outputSpeedTitle: {
+    en: "Output speed: {tps} tok/s ({tokens} output tokens, {duration}, {basis})",
+    "zh-CN": "输出速度：{tps} tok/s（输出 {tokens} tokens，耗时 {duration}，{basis}）",
+  },
+  outputSpeedTitleWithTtft: {
+    en: "Output speed: {tps} tok/s ({tokens} output tokens, {duration}, TTFT {ttft}, {basis})",
+    "zh-CN": "输出速度：{tps} tok/s（输出 {tokens} tokens，耗时 {duration}，首字 {ttft}，{basis}）",
+  },
   clearAgentContextTitle: {
     en: "Clear {name}'s context?",
     "zh-CN": "清空 {name} 的上下文？",

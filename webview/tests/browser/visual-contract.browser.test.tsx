@@ -820,3 +820,65 @@ it.each([1280, 390])("keeps workflow source inside its disclosure at %i px", asy
   await expect.element(code).toBeVisible();
   expectInViewport(code.element());
 });
+
+it("keeps MessageStatus speed chip and narrow AgentsPanel context+speed row legible without overlap or overflow", async () => {
+  const speed = {
+    tps: 42.6,
+    outputTokens: 1200,
+    decodeMs: 28_169,
+    basis: "decode" as const,
+    ttftMs: 450,
+  };
+  const ctx = { tokens: 96_000, window: 1_000_000, estimated: true as const };
+  const row = message("speed-row", {
+    agentId: alpha.id,
+    content: "Throughput check.",
+    context: ctx,
+    outputSpeed: speed,
+  });
+  const a1 = agent("Alpha", { name: "Alpha", context: ctx, outputSpeed: speed });
+
+  for (const theme of themes) {
+    applyTheme(theme);
+    await page.viewport(390, 844);
+    const { container, unmount } = render(
+      <div style={{ width: 260 }}>
+        <MessageItem msg={row} agents={[a1]} />
+        <div className="side-panel" style={{ position: "static", width: 260 }}>
+          <div className="side-panel-body">
+            <AgentsPanel
+              sessions={[workspace("w-speed", { name: "Main", agents: [a1] })]}
+              project={undefined}
+              activeWsId="w-speed"
+              connected
+              models={[]}
+              actions={agentsActions()}
+            />
+          </div>
+        </div>
+      </div>,
+    );
+    try {
+      await nextPaint();
+      const statusRow = container.querySelector<HTMLElement>(".message-status")!;
+      const ctxChip = container.querySelector<HTMLElement>(".ctx-chip")!;
+      const speedChip = container.querySelector<HTMLElement>(".speed-chip")!;
+      const apUsage = container.querySelector<HTMLElement>(".ap-context-usage")!;
+      const apSpeed = container.querySelector<HTMLElement>(".ap-speed")!;
+      const apContext = container.querySelector<HTMLElement>(".ap-context")!;
+
+      expectNoHorizontalOverflow(0, statusRow, apContext);
+      const nonOverlapping = (a: DOMRect, b: DOMRect) =>
+        a.right <= b.left + 1 ||
+        b.right <= a.left + 1 ||
+        a.bottom <= b.top + 1 ||
+        b.bottom <= a.top + 1;
+      expect(nonOverlapping(box(ctxChip), box(speedChip))).toBe(true);
+      expect(nonOverlapping(box(apUsage), box(apSpeed))).toBe(true);
+      expectLegible(speedChip, 4.5);
+      expectLegible(apSpeed, 4.5);
+    } finally {
+      unmount();
+    }
+  }
+});

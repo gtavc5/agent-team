@@ -754,6 +754,7 @@ export class ClientStore {
           ...a,
           ...agent,
           context: agent.context,
+          outputSpeed: agent.outputSpeed,
           steerTurnId: agent.steerTurnId,
           lastStreamAt: agent.lastStreamAt,
           compacting: agent.compacting,
@@ -828,7 +829,9 @@ export class ClientStore {
           archivedAt: msg.archivedAt,
           agents: keepList(
             w.agents,
-            w.agents.map((a) => keepRecord(a, { ...a, context: undefined })),
+            w.agents.map((a) =>
+              keepRecord(a, { ...a, context: undefined, outputSpeed: undefined }),
+            ),
           ),
           messages: keepList(w.messages, []),
           messagesLoaded: false,
@@ -1124,7 +1127,17 @@ export class ClientStore {
   }
 
   private applyMessageDone(msg: MessageDoneFrame): void {
-    const { workspaceId, messageId, status, content, events, context, effort, thinking } = msg;
+    const {
+      workspaceId,
+      messageId,
+      status,
+      content,
+      events,
+      context,
+      outputSpeed,
+      effort,
+      thinking,
+    } = msg;
     const pendingDelivery =
       status === "starting" || status === "dispatching" ? msg.pendingDelivery : undefined;
     this.flushStreamEvents();
@@ -1151,6 +1164,7 @@ export class ClientStore {
                 ...(m.kind === "user" && { pendingDelivery }),
                 ...(events && { events }),
                 ...(context !== undefined && { context }),
+                ...(outputSpeed !== undefined && { outputSpeed }),
                 ...(effort && { effort }),
                 ...(thinking && { thinking }),
                 ...("discussion" in msg && msg.discussion

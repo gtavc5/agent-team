@@ -285,12 +285,33 @@ describe("broadcast parity", () => {
       }
       expect(liveAgents.get(reopened.agents[0].id)?.context).toEqual(storedReply.context);
       expect(reopened.agents[0].context).toEqual(storedReply.context);
+      expect(liveAgents.get(reopened.agents[0].id)?.outputSpeed).toEqual(storedReply.outputSpeed);
+      expect(reopened.agents[0].outputSpeed).toEqual(storedReply.outputSpeed);
+      if (expected !== null) {
+        expect(storedReply.outputSpeed?.tps).toBeGreaterThan(0);
+      }
       for (const mode of ["each", "hidden"] as const) {
         const { msgs } = clientFold(frames, mode);
         expect(msgs.find((m) => m.id === storedReply.id)?.context).toEqual(storedReply.context);
+        expect(msgs.find((m) => m.id === storedReply.id)?.outputSpeed).toEqual(
+          storedReply.outputSpeed,
+        );
       }
     },
   );
+
+  it("isolates pre-steer and post-steer reply outputSpeed on codex/steer", async () => {
+    const { frames, messages } = await replayBroadcast("codex", "steer");
+    const replies = messages.filter((m) => m.kind === "agent");
+    expect(replies).toHaveLength(2);
+    expect(replies[0].outputSpeed?.outputTokens).toBe(39);
+    expect(replies[0].outputSpeed?.basis).toBe("model");
+    expect(replies[1].outputSpeed?.outputTokens).toBe(7);
+    expect(replies[1].outputSpeed?.basis).toBe("decode");
+    const { msgs } = clientFold(frames, "each");
+    expect(msgs.find((m) => m.id === replies[0].id)?.outputSpeed).toEqual(replies[0].outputSpeed);
+    expect(msgs.find((m) => m.id === replies[1].id)?.outputSpeed).toEqual(replies[1].outputSpeed);
+  });
 
   it("keeps detached child status off the still-running launch turn's clock", async () => {
     const name = "pi-subagents-async";

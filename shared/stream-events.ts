@@ -1,4 +1,5 @@
 import type { ContextUsage } from "./context-usage";
+import type { OutputSpeed } from "./output-speed";
 import type { SubagentStatus } from "./subagent-status";
 import type { TraceUsage } from "./subagent-trace";
 
@@ -72,6 +73,7 @@ export interface StreamEvent {
   tokens?: number;
   // Null means unknown occupancy; omission leaves it unchanged.
   context?: ContextUsage | null;
+  outputSpeed?: OutputSpeed;
   subagent?: SubAgentInfo;
   // Present on summary pages instead of the bodies.
   contentLength?: number;

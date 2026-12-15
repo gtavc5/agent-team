@@ -2,7 +2,7 @@ import type { Message } from "../domain/client";
 import { MAX_PEER_RELAY_HOPS } from "../../../shared/room-targets";
 import { useT } from "../ui/i18n/chat";
 import type { AgentInfo } from "../domain/client";
-import { formatTokens } from "../ui/format";
+import { formatRunTime, formatTokens, formatTokensPerSecond } from "../ui/format";
 import { AgentAvatar } from "../workspace/avatar";
 import { shortModel } from "../workspace/models";
 import { agentNameColor } from "../workspace/agents";
@@ -56,18 +56,30 @@ export function AgentHeading({
   );
 }
 
-// Effort, fast mode and context occupancy line under an agent message
-// header. Thinking time and tokens show on the blocks in the steps.
+// Effort, fast mode, context occupancy, and output throughput line under an
+// agent message header. Thinking time and tokens show on the blocks in the steps.
 export function MessageStatus({
-  msg: { effort, fast, context: ctx, discussion },
+  msg: { effort, fast, context: ctx, outputSpeed, discussion },
 }: {
-  msg: Pick<Message, "effort" | "fast" | "context" | "discussion">;
+  msg: Pick<Message, "effort" | "fast" | "context" | "outputSpeed" | "discussion">;
 }) {
   const tr = useT();
-  if (!effort && !fast && ctx === undefined && !discussion) return null;
+  const speed = outputSpeed && outputSpeed.tps > 0 ? outputSpeed : null;
+  if (!effort && !fast && ctx === undefined && !speed && !discussion) return null;
   const pct =
     ctx && ctx.window > 0 ? Math.min(100, Math.round((ctx.tokens / ctx.window) * 100)) : null;
   const tone = pct == null ? "" : pct >= 90 ? " ctx-high" : pct >= 70 ? " ctx-warn" : "";
+  const speedTps = speed ? formatTokensPerSecond(speed.tps) : null;
+  const speedTitle =
+    speed && speedTps
+      ? tr(speed.ttftMs !== undefined ? "outputSpeedTitleWithTtft" : "outputSpeedTitle", {
+          tps: speedTps,
+          tokens: speed.outputTokens.toLocaleString(),
+          duration: formatRunTime(speed.decodeMs),
+          ...(speed.ttftMs !== undefined ? { ttft: formatRunTime(speed.ttftMs) } : {}),
+          basis: tr(speed.basis === "decode" ? "outputSpeedBasisDecode" : "outputSpeedBasisModel"),
+        })
+      : undefined;
   return (
     <div className="message-status">
       {discussion && (
@@ -113,6 +125,11 @@ export function MessageStatus({
             window: formatTokens(ctx.window),
             pct,
           })}
+        </span>
+      )}
+      {speed && speedTps && (
+        <span className="status-chip speed-chip" title={speedTitle}>
+          {tr("outputSpeedChip", { tps: speedTps })}
         </span>
       )}
     </div>

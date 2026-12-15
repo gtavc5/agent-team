@@ -45,7 +45,7 @@ function liveThinkingAfter(m: Message, evts: StreamEvent[]): LiveTiming {
     if (e.waitingSince !== undefined) waitingSince = e.waitingSince ?? undefined;
     // A background task reporting on this message is not the main loop
     // moving on.
-    if (isSubagentEvent(e)) continue;
+    if (isSubagentEvent(e) || e.kind === "output_speed") continue;
     if (e.kind === "thinking_delta" && e.durationMs != null && e.thinkingFollows) {
       closing = since != null ? (text ?? "") : closing;
     } else {

@@ -1,5 +1,6 @@
 import type { AsideAdvisorSpec } from "./aside";
 import type { ContextUsage } from "./context-usage";
+import { isOutputSpeed, type OutputSpeed } from "./output-speed";
 import type { ExtensionUiEvent, ExtensionUiSnapshot } from "./extension-ui";
 import type { QuestionAnswer } from "./questions";
 import type { QuotaState } from "./quota";
@@ -259,6 +260,7 @@ export interface MessageDoneFrame {
   pendingDelivery?: WireMessage["pendingDelivery"];
   aside?: WireMessage["aside"];
   context?: ContextUsage | null;
+  outputSpeed?: OutputSpeed;
   effort?: string;
   thinking?: ThinkingStats;
   interrupted?: boolean;
@@ -523,7 +525,8 @@ export function isServerWsMessage(value: unknown): value is ServerWsMessage {
       return (
         typeof value.workspaceId === "string" &&
         isRecord(value.agent) &&
-        typeof value.agent.id === "string"
+        typeof value.agent.id === "string" &&
+        (value.agent.outputSpeed === undefined || isOutputSpeed(value.agent.outputSpeed))
       );
     case "agent_removed":
     case "agent_busy":
@@ -546,14 +549,16 @@ export function isServerWsMessage(value: unknown): value is ServerWsMessage {
       return (
         typeof value.workspaceId === "string" &&
         typeof value.messageId === "string" &&
-        isRecord(value.event)
+        isRecord(value.event) &&
+        (value.event.outputSpeed === undefined || isOutputSpeed(value.event.outputSpeed))
       );
     case "message_done":
       return (
         typeof value.workspaceId === "string" &&
         typeof value.messageId === "string" &&
         typeof value.status === "string" &&
-        typeof value.content === "string"
+        typeof value.content === "string" &&
+        (value.outputSpeed === undefined || isOutputSpeed(value.outputSpeed))
       );
     case "message_details":
       return (

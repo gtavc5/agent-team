@@ -258,7 +258,8 @@ export function projectReplyEvent(messages: readonly Message[], msg: Message, ev
   if (
     event.kind !== "text_delta" &&
     event.kind !== "thinking_delta" &&
-    event.kind !== "thinking_tokens"
+    event.kind !== "thinking_tokens" &&
+    event.kind !== "output_speed"
   ) {
     const end = msg.content.length;
     const offset =
@@ -286,6 +287,7 @@ export function projectLiveProgress(msg: Message, event: StreamEvent, agent?: Ag
     msg.status === "streaming" &&
     event.kind !== "retry" &&
     event.kind !== "thinking_tokens" &&
+    event.kind !== "output_speed" &&
     event.kind !== "subagent_enrichment" &&
     // Backends with detached subagents (Pi) own their clock via root tool frames.
     !(event.subagent && !sessionCapabilities(agent.session).subagentEventsAdvanceStreamClock)
@@ -306,7 +308,12 @@ export function projectLiveProgress(msg: Message, event: StreamEvent, agent?: Ag
 }
 
 function updateLiveTiming(msg: Message, event: StreamEvent): StreamEvent {
-  if (msg.status !== "streaming" || event.kind === "subagent_enrichment") return event;
+  if (
+    msg.status !== "streaming" ||
+    event.kind === "subagent_enrichment" ||
+    event.kind === "output_speed"
+  )
+    return event;
   if (event.kind === "thinking_delta" && event.durationMs == null) {
     const startedAt = event.startedAt ?? msg.liveThinkingSince ?? Date.now();
     const prev = msg.liveThinkingSince === startedAt ? (msg.liveThinking ?? "") : "";

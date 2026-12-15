@@ -12,7 +12,7 @@ import {
 } from "../workspace/models";
 import { EffortSelect, effortOf, selectableLevels } from "../workspace/EffortSelect";
 import { agentNameColor, agentState, stateLabel } from "../workspace/agents";
-import { formatRelative, formatTokens } from "../ui/format";
+import { formatRelative, formatRunTime, formatTokens, formatTokensPerSecond } from "../ui/format";
 import { usePanelT, type PanelMessageKey } from "../ui/i18n/panels";
 import { DEFAULT_BRANCH, sessionName, sessionState, sessionWork } from "./scope";
 import {
@@ -377,6 +377,18 @@ function AgentRow({
   const state = agentState(a);
   const ctx = a.context;
   const pct = ctx && ctx.window ? Math.min(100, Math.round((ctx.tokens / ctx.window) * 100)) : null;
+  const speed = a.outputSpeed && a.outputSpeed.tps > 0 ? a.outputSpeed : null;
+  const speedTps = speed ? formatTokensPerSecond(speed.tps) : null;
+  const speedTitle =
+    speed && speedTps
+      ? t(speed.ttftMs !== undefined ? "outputSpeedTitleWithTtft" : "outputSpeedTitle", {
+          tps: speedTps,
+          tokens: speed.outputTokens.toLocaleString(),
+          duration: formatRunTime(speed.decodeMs),
+          ...(speed.ttftMs !== undefined ? { ttft: formatRunTime(speed.ttftMs) } : {}),
+          basis: t(speed.basis === "decode" ? "outputSpeedBasisDecode" : "outputSpeedBasisModel"),
+        })
+      : undefined;
   const bg = outstandingBackgroundTasks(a);
   const { backend, allowOtherBackend, ids } = switchable(a, models, codexAuth);
   const modelOptions = modelLabels(ids);
@@ -497,19 +509,28 @@ function AgentRow({
               Aside seed · {a.handoff.turnCount} {a.handoff.turnCount === 1 ? "turn" : "turns"}
             </div>
           )}
-          {ctx === null && <div className="ap-context">{t("contextUnknown")}</div>}
-          {ctx && pct !== null && (
-            <div
-              className="ap-context"
-              title={t(ctx.estimated ? "contextEstimateTitle" : "contextTokensTitle", {
-                used: ctx.tokens.toLocaleString(),
-                total: ctx.window.toLocaleString(),
-              })}
-            >
-              <span className="ap-context-bar">
-                <span style={{ width: `${pct}%` }} className={pct >= 80 ? "high" : ""} />
-              </span>
-              {formatTokens(ctx.tokens)} / {formatTokens(ctx.window)}
+          {(ctx === null || (ctx && pct !== null) || (speed && speedTps)) && (
+            <div className="ap-context">
+              {ctx === null && <span>{t("contextUnknown")}</span>}
+              {ctx && pct !== null && (
+                <span
+                  className="ap-context-usage"
+                  title={t(ctx.estimated ? "contextEstimateTitle" : "contextTokensTitle", {
+                    used: ctx.tokens.toLocaleString(),
+                    total: ctx.window.toLocaleString(),
+                  })}
+                >
+                  <span className="ap-context-bar">
+                    <span style={{ width: `${pct}%` }} className={pct >= 80 ? "high" : ""} />
+                  </span>
+                  {formatTokens(ctx.tokens)} / {formatTokens(ctx.window)}
+                </span>
+              )}
+              {speed && speedTps && (
+                <span className="ap-speed" title={speedTitle}>
+                  {t("outputSpeed", { tps: speedTps })}
+                </span>
+              )}
             </div>
           )}
         </div>

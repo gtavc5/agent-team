@@ -4,6 +4,7 @@ import type {
   StreamEvent,
   SessionState,
   ContextUsage,
+  OutputSpeed,
   RunState,
   PromptEnvelope,
   DispatchAttempt,
@@ -267,6 +268,14 @@ export type ContextCache =
       readonly revision: number;
     };
 
+export type OutputSpeedCache =
+  | { readonly resolved: false; readonly revision: number }
+  | {
+      readonly resolved: true;
+      readonly value: OutputSpeed | undefined;
+      readonly revision: number;
+    };
+
 export interface AgentLiveState {
   currentMsg: Message | null;
   // Abort reason active while `session.abort()` runs: a backend may emit its
@@ -279,6 +288,8 @@ export interface AgentLiveState {
   networkWaiting: boolean;
   extensionUi?: ExtensionUiSnapshot;
   context: ContextCache;
+  outputSpeed: OutputSpeedCache;
+  pendingTurnSpeed?: OutputSpeed;
   progressTimer?: ReturnType<typeof setTimeout>;
 }
 

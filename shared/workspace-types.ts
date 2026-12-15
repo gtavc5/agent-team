@@ -8,6 +8,7 @@ import {
   type AsideQuoteSource,
 } from "./aside";
 import type { ContextUsage } from "./context-usage";
+import type { OutputSpeed } from "./output-speed";
 import type { DiscussionLabel } from "./room-targets";
 import type { ScheduledMessage } from "./schedule";
 import type { StreamEvent, ThinkingStats } from "./stream-events";
@@ -138,6 +139,7 @@ export interface WireMessage {
   fast?: boolean;
   model?: string;
   context?: ContextUsage | null;
+  outputSpeed?: OutputSpeed;
   thinking?: ThinkingStats;
   detail?: "summary";
   liveThinking?: string;
@@ -200,6 +202,7 @@ export interface AgentRuntimeFields {
   backgroundTasks: BackgroundTask[];
   // Context occupancy at its latest backend boundary.
   context?: ContextUsage | null;
+  outputSpeed?: OutputSpeed;
 }
 
 export interface AgentRuntimeInfo extends AgentBaseInfo, AgentRuntimeFields {}

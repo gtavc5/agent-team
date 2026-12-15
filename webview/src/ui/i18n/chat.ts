@@ -276,6 +276,17 @@ export const chatCatalog = {
     en: "ctx {tokens} / {window} ({pct}%)",
     "zh-CN": "上下文 {tokens} / {window}（{pct}%）",
   },
+  outputSpeedChip: { en: "{tps} tok/s", "zh-CN": "{tps} tok/s" },
+  outputSpeedBasisDecode: { en: "output / decode", "zh-CN": "输出 / 解码耗时" },
+  outputSpeedBasisModel: { en: "output / model", "zh-CN": "输出 / 模型耗时" },
+  outputSpeedTitle: {
+    en: "Output speed: {tps} tok/s ({tokens} output tokens, {duration}, {basis})",
+    "zh-CN": "输出速度：{tps} tok/s（输出 {tokens} tokens，耗时 {duration}，{basis}）",
+  },
+  outputSpeedTitleWithTtft: {
+    en: "Output speed: {tps} tok/s ({tokens} output tokens, {duration}, TTFT {ttft}, {basis})",
+    "zh-CN": "输出速度：{tps} tok/s（输出 {tokens} tokens，耗时 {duration}，首字 {ttft}，{basis}）",
+  },
   thoughtFor: { en: "Thought for {duration}", "zh-CN": "思考了 {duration}" },
   thinkingTokens: { en: "{head} ({tokens} tokens)", "zh-CN": "{head}（{tokens} tokens）" },
   thinking: { en: "Thinking", "zh-CN": "思考" },

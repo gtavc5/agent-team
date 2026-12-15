@@ -132,6 +132,7 @@ interface StreamFields<E> {
   content: string;
   events?: E[];
   context?: StreamEvent["context"];
+  outputSpeed?: StreamEvent["outputSpeed"];
 }
 
 type SubagentFields<E extends StreamEvent> = Partial<NonNullable<E["subagent"]>>;
@@ -141,6 +142,7 @@ export class StreamProjection<E extends StreamEvent> {
   private draft?: E[];
   private content: string;
   private context: StreamEvent["context"];
+  private outputSpeed: StreamEvent["outputSpeed"];
   private noRetry = false;
 
   constructor(
@@ -148,6 +150,7 @@ export class StreamProjection<E extends StreamEvent> {
   ) {
     this.content = initial.content;
     this.context = initial.context;
+    this.outputSpeed = initial.outputSpeed;
   }
 
   get events(): readonly E[] {
@@ -157,15 +160,17 @@ export class StreamProjection<E extends StreamEvent> {
   changes(): Partial<StreamFields<E>> | undefined {
     const contentChanged = this.content !== this.initial.content;
     const contextChanged = this.context !== this.initial.context;
+    const outputSpeedChanged = this.outputSpeed !== this.initial.outputSpeed;
     const base = this.initial.events;
     const eventsChanged =
       this.draft &&
       (this.draft.length !== (base?.length ?? 0) || this.draft.some((e, i) => e !== base?.[i]));
-    if (!eventsChanged && !contentChanged && !contextChanged) return;
+    if (!eventsChanged && !contentChanged && !contextChanged && !outputSpeedChanged) return;
     return {
       ...(eventsChanged && { events: this.draft }),
       ...(contentChanged && { content: this.content }),
       ...(contextChanged && { context: this.context }),
+      ...(outputSpeedChanged && { outputSpeed: this.outputSpeed }),
     };
   }
 
@@ -350,6 +355,9 @@ export class StreamProjection<E extends StreamEvent> {
       case "compact":
         if (event.context !== undefined) this.context = event.context;
         break;
+      case "output_speed":
+        if (event.outputSpeed !== undefined) this.outputSpeed = event.outputSpeed;
+        return event;
     }
     this.append(event);
     return event;

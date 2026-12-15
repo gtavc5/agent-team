@@ -249,6 +249,9 @@
   border: 1px solid var(--border);
   white-space: nowrap;
 }
+.speed-chip {
+  font-variant-numeric: tabular-nums;
+}
 .ctx-bar {
   width: 44px;
   height: 4px;

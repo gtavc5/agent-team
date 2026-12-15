@@ -1,4 +1,5 @@
 import { isZh } from "./i18n";
+export { formatTokensPerSecond } from "../../../shared/output-speed";
 
 export function formatBytes(bytes: number): string {
   const gb = bytes / (1024 * 1024 * 1024);

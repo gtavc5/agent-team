@@ -13,6 +13,7 @@ export type {
   ToolInput,
 } from "../../../shared/stream-events";
 export type { ContextUsage } from "../../../shared/context-usage";
+export type { OutputSpeed, OutputSpeedBasis } from "../../../shared/output-speed";
 export type {
   BackgroundTask,
   CommandInfo,
@@ -36,6 +37,8 @@ export type StreamEventKind =
   // Thinking tokens of the API call whose thinking block was the last
   // "thinking" event; applied to that event, never listed itself.
   | "thinking_tokens"
+  // Live cumulative output throughput for the active turn; applied to message.outputSpeed, never listed itself.
+  | "output_speed"
   | "text"
   | "text_delta"
   | "tool_use"

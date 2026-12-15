@@ -2,6 +2,7 @@ import { codexRolloutBinding } from "../storage/host-paths";
 import { z } from "zod";
 import { READ_ONLY_ADVISOR_INSTRUCTIONS } from "../../../shared/aside";
 import { estimatedContext } from "../../../shared/context-usage";
+import { TurnOutputSpeed, type OutputSpeed } from "../../../shared/output-speed";
 import {
   codexContextWindow,
   codexFastTier,
@@ -91,12 +92,32 @@ const CAPACITY_CONTINUE = [
   "Inspect the current conversation and workspace state, preserve completed work, and do not repeat commands or edits that already succeeded.",
 ].join(" ");
 
+const CODEX_TOOL_ITEM_TYPES = new Set([
+  "commandExecution",
+  "fileChange",
+  "mcpToolCall",
+  "dynamicToolCall",
+  "webSearch",
+  "imageView",
+  "imageGeneration",
+  "sleep",
+  "collabAgentToolCall",
+]);
+
 // Cohesive turn-scoped state: created on beginTurn and discarded on endTurn so
 // no turnId, interrupt flag, timer, or waiter can leak across turns.
 class CodexActiveTurn {
   readonly startedAt = Date.now();
   readonly compactionItems = new Set<string>();
   readonly toolAbort = new AbortController();
+  readonly speed = new TurnOutputSpeed();
+  private stepStartAt?: number;
+  private firstDeltaAt?: number;
+  private readonly modelItemIds = new Set<string>();
+  private readonly activeStepTools = new Set<string>();
+  private pauseStartedAt?: number;
+  private pausedBeforeFirstDeltaMs = 0;
+  private pausedAfterFirstDeltaMs = 0;
   turnId: string | null = null;
   // Codex announced the turn (turn/started): it can be interrupted.
   started = false;
@@ -137,6 +158,110 @@ class CodexActiveTurn {
     this.started = false;
     this.interruptSent = false;
     this.error = null;
+    this.clearStep();
+  }
+
+  openStep(at: number): void {
+    this.stepStartAt = at;
+    this.firstDeltaAt = undefined;
+    this.modelItemIds.clear();
+    this.activeStepTools.clear();
+    this.pauseStartedAt = this.compactionItems.size > 0 ? at : undefined;
+    this.pausedBeforeFirstDeltaMs = 0;
+    this.pausedAfterFirstDeltaMs = 0;
+  }
+
+  advanceIdleStepStart(at: number): void {
+    if (this.modelItemIds.size === 0 && this.activeStepTools.size === 0) {
+      this.openStep(at);
+    }
+  }
+
+  clearStep(): void {
+    this.stepStartAt = undefined;
+    this.firstDeltaAt = undefined;
+    this.modelItemIds.clear();
+    this.activeStepTools.clear();
+    this.pauseStartedAt = undefined;
+    this.pausedBeforeFirstDeltaMs = 0;
+    this.pausedAfterFirstDeltaMs = 0;
+  }
+
+  noteModelItemStarted(itemId: string, at: number): void {
+    if (this.stepStartAt === undefined) this.openStep(at);
+    if (this.activeStepTools.size > 0) {
+      this.activeStepTools.clear();
+      this.maybeEndPause(at);
+    }
+    this.modelItemIds.add(itemId);
+  }
+
+  noteModelDelta(itemId: string, delta: unknown, at: number): void {
+    if (
+      this.firstDeltaAt !== undefined ||
+      typeof delta !== "string" ||
+      !delta ||
+      !this.modelItemIds.has(itemId)
+    )
+      return;
+    if (this.pauseStartedAt !== undefined) {
+      this.pausedBeforeFirstDeltaMs += Math.max(0, at - this.pauseStartedAt);
+      this.pauseStartedAt = at;
+    }
+    this.firstDeltaAt = at;
+  }
+
+  noteToolBoundary(itemId: string, started: boolean, at: number): void {
+    if (started) {
+      if (this.stepStartAt === undefined) return;
+      this.activeStepTools.add(itemId);
+      if (this.pauseStartedAt === undefined) this.pauseStartedAt = at;
+    } else if (this.activeStepTools.delete(itemId)) {
+      this.maybeEndPause(at);
+    }
+  }
+
+  noteCompactionBoundary(started: boolean, at: number): void {
+    if (started) {
+      if (this.stepStartAt !== undefined && this.pauseStartedAt === undefined) {
+        this.pauseStartedAt = at;
+      }
+    } else {
+      this.maybeEndPause(at);
+      this.openStep(at);
+    }
+  }
+
+  recordTokenStep(outputTokens: number, at: number): OutputSpeed | null {
+    let pausedBefore = this.pausedBeforeFirstDeltaMs;
+    let pausedAfter = this.pausedAfterFirstDeltaMs;
+    if (this.pauseStartedAt !== undefined) {
+      const openPause = Math.max(0, at - this.pauseStartedAt);
+      if (this.firstDeltaAt !== undefined) pausedAfter += openPause;
+      else pausedBefore += openPause;
+    }
+    const speed = this.speed.recordStep({
+      outputTokens,
+      stepStartAt: this.stepStartAt,
+      firstDeltaAt: this.firstDeltaAt,
+      stepEndAt: at,
+      pausedBeforeFirstDeltaMs: pausedBefore,
+      pausedAfterFirstDeltaMs: pausedAfter,
+    });
+    this.openStep(at);
+    return speed;
+  }
+
+  private maybeEndPause(at: number): void {
+    if (this.pauseStartedAt === undefined) return;
+    if (this.activeStepTools.size > 0 || this.compactionItems.size > 0) return;
+    const delta = Math.max(0, at - this.pauseStartedAt);
+    if (this.firstDeltaAt !== undefined) {
+      this.pausedAfterFirstDeltaMs += delta;
+    } else {
+      this.pausedBeforeFirstDeltaMs += delta;
+    }
+    this.pauseStartedAt = undefined;
   }
 
   cleanup(): void {
@@ -314,6 +439,7 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
   // Codex repeats a warning on every turn (a model without metadata): each
   // is shown once.
   private readonly warned = new Set<string>();
+  private readonly seenUsageCheckpoints = new Set<string>();
 
   private readonly observation: CodexObservation;
 
@@ -463,6 +589,7 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
       const opened = await this.openThread(client, requireExistingThread);
       const { threadId } = opened;
       if (client !== this.client) throw new Error("The app-server was replaced while starting.");
+      if (this.sessionId !== threadId) this.seenUsageCheckpoints.clear();
       this.observation.openThread(opened, this.sessionId);
       this.sessionId = threadId;
       this.codexRollout = codexRolloutBinding(threadId, opened.path);
@@ -906,6 +1033,7 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
     this.sessionId = null;
     this.codexRollout = undefined;
     this.context = null;
+    this.seenUsageCheckpoints.clear();
     this.recovery.discardProof();
     this.panelToolsDeclared = false;
   }
@@ -998,6 +1126,10 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
     if (!turn) return;
     if (terminal?.kind === "error" && turn.started && !turn.compacting)
       terminal.context = turn.context;
+    const terminalSpeed = turn.speed.snapshot();
+    if (terminal && terminalSpeed && terminal.outputSpeed === undefined) {
+      terminal.outputSpeed = terminalSpeed;
+    }
     if (terminal?.context !== undefined) this.context = terminal.context;
     this.turn = null;
     turn.cleanup();
@@ -1051,10 +1183,12 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
   }
 
   private resultEvent(turn: CodexActiveTurn, interrupted: boolean): StreamEvent {
+    const speed = turn.speed.snapshot();
     return {
       kind: "result",
       content: "",
       ...(!(interrupted && turn.compacting) && { context: turn.context }),
+      ...(speed && { outputSpeed: speed }),
       effort: this.effectiveEffort ?? undefined,
       ...(interrupted && { interrupted: true }),
     };
@@ -1176,6 +1310,7 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
         if (turn.turnId !== turnFrame.id) {
           turn.context = null;
           turn.compactionItems.clear();
+          turn.openStep(Date.now());
         }
         turn.turnId = turnFrame.id;
         turn.started = true;
@@ -1194,12 +1329,23 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
       case "item/fileChange/outputDelta":
       case "item/fileChange/patchUpdated":
       case "item/mcpToolCall/progress":
-      case "item/reasoning/textDelta":
         if (root && this.matchesTurn(params.turnId)) this.emit("stream_progress");
         return;
+      case "item/reasoning/textDelta":
+        if (root && this.matchesTurn(params.turnId)) {
+          this.turn?.noteModelDelta(params.itemId as string, params.delta, Date.now());
+          this.emit("stream_progress");
+        }
+        return;
       case "item/agentMessage/delta":
+        if (this.matchesTurn(params.turnId)) {
+          this.turn?.noteModelDelta(params.itemId as string, params.delta, Date.now());
+        }
         return this.projector.text(params.itemId as string, params.delta as string);
       case "item/reasoning/summaryTextDelta":
+        if (this.matchesTurn(params.turnId)) {
+          this.turn?.noteModelDelta(params.itemId as string, params.delta, Date.now());
+        }
         return this.projector.thinkingDelta(params.itemId as string, params.delta as string);
       case "thread/tokenUsage/updated":
         return this.noteTokens(params.tokenUsage as ThreadTokenUsage, params.turnId);
@@ -1207,8 +1353,10 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
         return this.noteRateLimits(params.rateLimits as RateLimitSnapshot);
       case "error": {
         const error = params.error as TurnError;
-        if (params.willRetry) this.emitEvent({ kind: "retry", content: error.message });
-        else if (this.turn) this.turn.error = error;
+        if (params.willRetry) {
+          this.turn?.clearStep();
+          this.emitEvent({ kind: "retry", content: error.message });
+        } else if (this.turn) this.turn.error = error;
         break;
       }
       case "turn/plan/updated": {
@@ -1234,7 +1382,11 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
 
   private projectItem(item: ThreadItem, started: boolean, turnId: unknown): void {
     if (item.type === "userMessage") {
-      if (!started) return;
+      if (!started) {
+        if (this.matchesTurn(turnId)) this.turn?.advanceIdleStepStart(Date.now());
+        return;
+      }
+      if (this.matchesTurn(turnId)) this.turn?.openStep(Date.now());
       const turn = this.turn;
       const direct = item.clientId && this.steers.get(item.clientId);
       const manualRead =
@@ -1249,6 +1401,7 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
       if (!inputId) return;
       this.removeSteer(inputId);
       // What follows answers the steered message: a reply of its own.
+      this.turn?.speed.reset();
       this.projector.resetParagraphs();
       this.emit("steered", inputId);
       return;
@@ -1258,11 +1411,13 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
       if (!turn || !this.matchesTurn(turnId)) return;
       if (started) {
         turn.compactionItems.add(item.id);
+        turn.noteCompactionBoundary(true, Date.now());
         this.syncSteerTurn();
         turn.context = null;
         return;
       }
       turn.compactionItems.delete(item.id);
+      turn.noteCompactionBoundary(false, Date.now());
       this.syncSteerTurn();
       // The compacted-context update can arrive before item/completed (codex/session-lifecycle).
       this.context = turn.context;
@@ -1273,6 +1428,13 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
         context: this.context,
       });
       return;
+    }
+    if (this.matchesTurn(turnId)) {
+      if (started && (item.type === "agentMessage" || item.type === "reasoning")) {
+        this.turn?.noteModelItemStarted(item.id, Date.now());
+      } else if (CODEX_TOOL_ITEM_TYPES.has(item.type)) {
+        this.turn?.noteToolBoundary(item.id, started, Date.now());
+      }
     }
     this.projector.projectRootItem(item, started);
   }
@@ -1302,6 +1464,18 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
             usage.modelContextWindow,
           )
         : null;
+    const checkpoint = usage.total?.totalTokens;
+    const checkpointKey =
+      isTokenCount(checkpoint) && checkpoint > 0 ? `${this.sessionId ?? ""}:${checkpoint}` : null;
+    if (
+      isTokenCount(outputTokens) &&
+      outputTokens > 0 &&
+      (!checkpointKey || !this.seenUsageCheckpoints.has(checkpointKey))
+    ) {
+      if (checkpointKey) this.seenUsageCheckpoints.add(checkpointKey);
+      const speed = this.turn.recordTokenStep(outputTokens, Date.now());
+      if (speed) this.emitEvent({ kind: "output_speed", content: "", outputSpeed: speed });
+    }
   }
 
   // Updates are sparse: a missing window keeps the one seen last.
