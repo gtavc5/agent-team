@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { globSync, readFileSync, statSync } from "node:fs";
-import { dirname, relative, resolve, sep } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import Markdown, { type ExtraProps } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { REPO_ROOT } from "./script-paths.mjs";
-import { importSpecifiers, resolveSource } from "./source-syntax.ts";
+import { importSpecifiers, parseSource, resolveSource } from "./source-syntax.ts";
 
 type Element = NonNullable<ExtraProps["node"]>;
 
@@ -152,6 +152,59 @@ function checkWebviewLayers() {
   );
 }
 
+function readExportedStringArrays(file: string, names: readonly string[]) {
+  const path = resolve(REPO_ROOT, file);
+  const lists = new Map<string, string[]>();
+  for (const node of parseSource(path, readFileSync(path, "utf8")).program.body) {
+    if (node.type !== "ExportNamedDeclaration" || node.declaration?.type !== "VariableDeclaration")
+      continue;
+    for (const decl of node.declaration.declarations) {
+      if (decl.id.type !== "Identifier" || !names.includes(decl.id.name) || !decl.init) continue;
+      const init = decl.init.type === "TSAsExpression" ? decl.init.expression : decl.init;
+      assert.equal(init.type, "ArrayExpression", `${file}: ${decl.id.name} must be an array`);
+      const items: string[] = [];
+      for (const el of init.elements) {
+        assert(el?.type === "Literal" && typeof el.value === "string", `${file}: ${decl.id.name}`);
+        items.push(el.value);
+      }
+      lists.set(decl.id.name, items);
+    }
+  }
+  return names.map((name) => {
+    const items = lists.get(name);
+    assert(items?.length, `${file}: missing exported ${name}`);
+    return items;
+  });
+}
+
+function checkTelemetryActions() {
+  const [active, legacy] = readExportedStringArrays("shared/telemetry.ts", [
+    "ACTIVE_TELEMETRY_ACTIONS",
+    "LEGACY_TELEMETRY_ACTIONS",
+  ]);
+  const all = [...active, ...legacy];
+  assert.equal(new Set(all).size, all.length, "Duplicate telemetry action");
+  const cwd = resolve(REPO_ROOT, "webview/src");
+  const references = new Set<string>();
+  for (const file of globSync("**/*.{ts,tsx}", { cwd })) {
+    // The delegated click allowlist is not itself a producer.
+    if (file === join("ui", "telemetryEvents.ts")) continue;
+    const source = readFileSync(resolve(cwd, file), "utf8");
+    for (const [, action] of source.matchAll(/["'`]([a-z_]+\.[a-z_]+)["'`]/g))
+      references.add(action);
+    if (source.includes("`panel.${id}`")) {
+      references.add("panel.files");
+      references.add("panel.stats");
+    }
+  }
+  for (const action of active) {
+    assert(
+      references.has(action),
+      `No webview producer for ${action}: remove it or move it to LEGACY_TELEMETRY_ACTIONS`,
+    );
+  }
+}
+
 function checkFontAssets() {
   for (const face of ["regular", "bold", "italic", "bold-italic"]) {
     const folder = resolve(REPO_ROOT, "webview/src/fonts/sarasa-mono-sc", face);
@@ -170,4 +223,5 @@ function checkFontAssets() {
 checkGuides();
 checkServiceLayers();
 checkWebviewLayers();
+checkTelemetryActions();
 checkFontAssets();

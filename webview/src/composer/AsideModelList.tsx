@@ -24,6 +24,7 @@ import {
 import { exitPopup, useExitMotion } from "../ui/useExitMotion";
 import { Icon } from "../ui/Icon";
 import { formatMessageTime } from "../ui/format";
+import { recordTelemetry } from "../ui/telemetry";
 import { Avatar } from "../workspace/avatar";
 import { EffortSelect, selectableLevels } from "../workspace/EffortSelect";
 import { logicalModelKey, sameLogicalModel, shortModel, usableModels } from "../workspace/models";
@@ -596,6 +597,7 @@ export function AsideModelList({
                     label={`Reasoning effort for ${modelShort}`}
                     onChange={(effort) => {
                       if (activePick) {
+                        recordTelemetry("aside.effort_override");
                         updateActivePick(model.id, { effort: effort || undefined });
                       } else if (effort) {
                         client.setEffort(activeAside!.id, joinedAgent!.id, effort);

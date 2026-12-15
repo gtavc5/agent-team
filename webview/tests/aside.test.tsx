@@ -1,7 +1,8 @@
 // @module-tag mixed-tier
 import { act, fireEvent, within } from "@testing-library/react";
 import asideEffort from "../../service/tests/corpus/aside-effort.json";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { TelemetryBatch } from "../../shared/telemetry";
 import {
   type AgentInfo,
   type AgentPreset,
@@ -500,6 +501,14 @@ describe("Message-anchored Aside", () => {
     { tags: ["fast"] },
     async () => {
       // Cache projections preserve model, effort and join order, not dropdown clicks.
+      const actions: string[] = [];
+      vi.spyOn(globalThis, "fetch").mockImplementation((url, init) => {
+        if (url === "api/telemetry") {
+          const batch = JSON.parse(init!.body as string) as TelemetryBatch;
+          actions.push(...batch.events.map(({ action }) => action));
+        }
+        return Promise.resolve(new Response(null, { status: 204 }));
+      });
       const { parent, firstReply, joined, replyEffort } = asideEffort.live;
       const first = presetAgent("adv", "Perseus", firstReply.model, firstReply);
       const catalog = models.map((m) =>
@@ -513,7 +522,7 @@ describe("Message-anchored Aside", () => {
           rMsg("r1", first.id, "GPT take", 110, { replyTo: "u1" }),
         ],
         asideOverrides: { turnCount: 2, latestPreview: "GPT take" },
-        bootFields: { config: asideTestConfig(catalog) },
+        bootFields: { config: { ...asideTestConfig(catalog), telemetryEnabled: true } },
       });
 
       clickButton(app, "Expand");
@@ -527,11 +536,14 @@ describe("Message-anchored Aside", () => {
       const popup = app.container.querySelector(".aside-model-popup")!;
       expect(popup).not.toBeNull();
 
+      vi.stubGlobal("matchMedia", () => ({ matches: false }));
       // Carbon originally replied at medium without an explicit level. Now
       // it inherits high, but the user can still select medium before joining.
       clickButton(app, /gemini 4 carbon/i);
       const carbonEffort = () => app.getByLabelText("Reasoning effort for gemini 4 carbon");
       expect(carbonEffort()).toHaveProperty("value", parent.effort);
+      advanceTime(5000);
+      expect(actions).not.toContain("aside.effort_override");
       fireEvent.change(carbonEffort(), { target: { value: replyEffort } });
       expect(app.sock.frames("aside_invite")).toEqual([]);
       const confirmAdd = popup.querySelector<HTMLButtonElement>(".aside-model-confirm-add")!;
@@ -567,6 +579,10 @@ describe("Message-anchored Aside", () => {
         agentId: invited.id,
         effort: parent.effort,
       });
+      advanceTime(5000);
+      expect(
+        actions.filter((action) => action.startsWith("aside.") || action === "agent.effort"),
+      ).toEqual(["aside.effort_override", "aside.invite", "agent.effort"]);
     },
   );
   type App = ReturnType<typeof bootProjectApp>;

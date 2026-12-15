@@ -139,7 +139,7 @@ export class ServerClient {
     this.asideTracker.failAll();
   }
 
-  private send = (data: ClientWsMessage, userIntent = false): boolean =>
+  private send = (data: ClientWsMessage, userIntent?: boolean): boolean =>
     this.transport.send(data, userIntent);
 
   handleServerMessage = (msg: ServerWsMessage): void => {
@@ -371,22 +371,22 @@ export class ServerClient {
   markSeen = (workspaceId: string): boolean => this.send({ type: "mark_seen", workspaceId });
 
   archiveWorkspace = (workspaceId: string): boolean =>
-    this.send({ type: "archive_workspace", workspaceId }, true);
+    this.send({ type: "archive_workspace", workspaceId });
 
   unarchiveWorkspace = (workspaceId: string): boolean =>
-    this.send({ type: "unarchive_workspace", workspaceId }, true);
+    this.send({ type: "unarchive_workspace", workspaceId });
 
   setReporting = (workspaceId: string, reports: boolean): boolean =>
     this.send({ type: "set_reporting", workspaceId, reports });
 
   setEffort = (workspaceId: string, agentId: string, effort: string): boolean =>
-    this.send({ type: "set_effort", workspaceId, agentId, effort }, true);
+    this.send({ type: "set_effort", workspaceId, agentId, effort });
 
   cancelQueued = (workspaceId: string, messageId: string): Promise<CancelQueuedOutcome> => {
     const requestId = this.cancelTracker.nextId();
     return new Promise<CancelQueuedOutcome>((resolve) => {
       this.cancelTracker.track(requestId, workspaceId, messageId, resolve);
-      if (!this.send({ type: "cancel_queued", workspaceId, messageId, requestId }, true)) {
+      if (!this.send({ type: "cancel_queued", workspaceId, messageId, requestId })) {
         this.cancelTracker.resolve(requestId, undefined);
       }
     });
@@ -398,9 +398,7 @@ export class ServerClient {
     this.steerTracker.track(workspaceId, messageId, expectedTurnId, requestId, (error) => {
       if (error) this.store.setLastError(error);
     });
-    if (
-      !this.send({ type: "steer_queued", workspaceId, messageId, expectedTurnId, requestId }, true)
-    ) {
+    if (!this.send({ type: "steer_queued", workspaceId, messageId, expectedTurnId, requestId })) {
       this.steerTracker.resolve(
         workspaceId,
         messageId,
@@ -437,7 +435,7 @@ export class ServerClient {
     this.send({ type: "load_message_details", workspaceId, messageId }, true);
 
   abort = (workspaceId: string, agentId?: string): boolean =>
-    this.send({ type: "abort", workspaceId, agentId }, true);
+    this.send({ type: "abort", workspaceId, agentId });
 
   // A stop intent may fan out to several running turns; background tasks go on.
   interrupt = (workspaceId: string, agentIds?: string[], dialog?: UiDialogRequest): void => {
@@ -546,7 +544,7 @@ export class ServerClient {
       );
       return;
     }
-    this.send({ type: "cancel_subagent", workspaceId: wsId, agentId, taskId }, true);
+    this.send({ type: "cancel_subagent", workspaceId: wsId, agentId, taskId });
   };
 
   // Plays the synthetic rendering-review fixture through the same dispatch
@@ -610,12 +608,11 @@ export class ServerClient {
       | Omit<Extract<ClientWsMessage, { type: "aside_send" }>, "requestId">
       | Omit<Extract<ClientWsMessage, { type: "aside_invite" }>, "requestId">
       | Omit<Extract<ClientWsMessage, { type: "aside_promote" }>, "requestId">,
-    userIntent = true,
   ): Promise<AsideResult> => {
     const requestId = this.asideTracker.nextId();
     return new Promise<AsideResult>((resolve) => {
       this.asideTracker.track(requestId, resolve);
-      if (!this.send({ ...payload, requestId }, userIntent)) {
+      if (!this.send({ ...payload, requestId })) {
         this.asideTracker.reject(requestId, "Not connected. Reconnect and try again.");
       }
     });

@@ -9,7 +9,7 @@ export const TELEMETRY_OUTCOMES = [
   "stayed",
   "switched",
 ] as const;
-export const TELEMETRY_ACTIONS = [
+export const ACTIVE_TELEMETRY_ACTIONS = [
   "confirm.clear_context",
   "confirm.remove_agent",
   "confirm.delete_session",
@@ -25,6 +25,21 @@ export const TELEMETRY_ACTIONS = [
   "workspace.sidebar_switch",
   "workspace.archive",
   "workspace.restore",
+  "workspace.purge_archived",
+  "project.rename",
+  "project.archive",
+  "project.seal",
+  "project.delete",
+  "agent.effort",
+  "agent.reporting",
+  "aside.send",
+  "aside.invite",
+  "aside.promote",
+  "aside.effort_override",
+  "schedule.create",
+  "schedule.cancel",
+  "schedule.send_now",
+  "schedule.dismiss",
   "chat.file_link",
   "chat.send",
   "chat.send_quote_same",
@@ -37,27 +52,35 @@ export const TELEMETRY_ACTIONS = [
   "chat.diagram_preview",
   "chat.cancel_queued",
   "chat.steer_queued",
-  "chat.cancel_wakeup", // Legacy event; current clients do not emit it.
   "trace.step_toggle",
   "trace.subagent_toggle",
   "trace.subagent_page",
   "trace.tool_toggle",
   "trace.load_details",
-  "stats.turn_toggle",
-  "stats.step_toggle",
-  "stats.load_more",
-  "sidebar.search", // Legacy focus event; current clients do not emit it.
   "search.start",
   "search.jump",
   "files.ask",
   "board.ask_lead",
   "usage.open",
-  "usage.records",
   "sidebar.archive_toggle",
   "quota.refresh",
   "dialog.add_agent",
   "dialog.add_project",
   "dialog.add_session",
+  "dialog.respond",
+] as const;
+// Older clients and stored history still use these names.
+export const LEGACY_TELEMETRY_ACTIONS = [
+  "chat.cancel_wakeup",
+  "sidebar.search",
+  "stats.turn_toggle",
+  "stats.step_toggle",
+  "stats.load_more",
+  "usage.records",
+] as const;
+export const TELEMETRY_ACTIONS = [
+  ...ACTIVE_TELEMETRY_ACTIONS,
+  ...LEGACY_TELEMETRY_ACTIONS,
 ] as const;
 export const TELEMETRY_BATCH_MAX = 50;
 export const TELEMETRY_MAX_ACTION_GAP = 60_000;
