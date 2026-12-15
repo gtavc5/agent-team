@@ -5,7 +5,7 @@ import { codexContextWindow, codexModelId } from "../config/presets";
 import type { SessionState } from "../session/types";
 import { isTokenCount } from "../session/usage-observation";
 import { codexRolloutBinding, hostPaths, isCodexThreadUuid } from "../storage/host-paths";
-import { withReadOnlySqliteUnderRoot } from "../storage/regular";
+import { lookupCodexRollout } from "./codex-native";
 import {
   CONTROL_CHAR,
   MAX_PARAM_LENGTH,
@@ -510,13 +510,6 @@ class Prompt {
   }
 }
 
-function lookupRollout(root: string, thread: string) {
-  return withReadOnlySqliteUnderRoot(root, join(root, "state_5.sqlite"), (db) => {
-    const rows = db.prepare("SELECT rollout_path FROM threads WHERE id = ? LIMIT 2").all(thread);
-    if (rows.length === 1) return codexRolloutBinding(thread, rows[0].rollout_path);
-  });
-}
-
 function readRollout(session: SessionState, budget: shared.ByteBudget, itemId?: string) {
   const { sessionId: thread, codexRollout } = session;
   if (!isCodexThreadUuid(thread)) return;
@@ -534,7 +527,7 @@ function readRollout(session: SessionState, budget: shared.ByteBudget, itemId?: 
     uncertain = false;
   let checkpoint: ReturnType<typeof usage>;
   try {
-    const file = codexRollout ?? lookupRollout(root, thread);
+    const file = codexRollout ?? lookupCodexRollout(root, thread);
     if (!file || codexRolloutBinding(thread, file) !== file) return;
     let turnContext: { turn: string; model: string } | null = null;
     const scan = shared.scanCompleteLines(

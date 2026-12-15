@@ -161,6 +161,8 @@ export default fixture({
 
     const card = first.events?.find((e) => e.kind === "subagent_start");
     expect(card?.subagent?.status).toBe("completed");
+    expect(card?.subagent?.model).toBe("gpt-6.3-astra");
+    expect(card?.subagent?.effort).toBe("low");
     expect(card?.subagent?.summary).toContain("SUBAGENT_OK");
 
     const firstTools = (first.events ?? []).filter((e) => e.kind === "tool_use");

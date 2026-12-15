@@ -1855,6 +1855,36 @@ describe("codex session races", () => {
       status: "stopped",
     });
   });
+
+  it("enriches a Codex subagent card with later model/effort without clobbering on null", async () => {
+    const { session, events } = makeSession();
+    await sendAndStart(session, "hi");
+    const sub = (kind: string, extra: Record<string, unknown> = {}) =>
+      server.item("started", {
+        type: "subAgentActivity",
+        id: `s-${kind}`,
+        kind,
+        agentThreadId: "thr_sub",
+        agentPath: "/root/helper",
+        ...extra,
+      });
+    sub("started", { model: null, reasoningEffort: null });
+    sub("interacted", { model: "gpt-6.3-astra", reasoningEffort: "high" });
+    sub("interacted", { model: null, reasoningEffort: null });
+    sub("interrupted", { model: null, reasoningEffort: null });
+    expect(events.map((e) => e.kind)).toEqual([
+      "subagent_start",
+      "subagent_enrichment",
+      "subagent_done",
+    ]);
+    expect(events[0].subagent?.model).toBeUndefined();
+    expect(events[1].subagent).toMatchObject({ model: "gpt-6.3-astra", effort: "high" });
+    expect(events[2].subagent).toMatchObject({
+      model: "gpt-6.3-astra",
+      effort: "high",
+      status: "stopped",
+    });
+  });
 });
 
 describe("codex steering through the workspace", () => {

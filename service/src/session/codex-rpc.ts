@@ -363,6 +363,8 @@ export type ThreadItem = { id: string } & (
       kind: "started" | "interacted" | "interrupted" | "completed";
       agentThreadId: string;
       agentPath: string;
+      model?: string | null;
+      reasoningEffort?: string | null;
     }
   | { type: "webSearch"; query: string }
   | { type: "imageView"; path: string }

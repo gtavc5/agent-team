@@ -2,7 +2,7 @@ import { testDirectory } from "./helpers/temp-directory";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { recordUsage, withLedger } from "../../src/usage/ledger";
 import { syncPi, syncSources } from "../../src/usage/sync";
 import { saveIndex } from "../../src/workspace/state";
@@ -10,6 +10,10 @@ import { saveIndex } from "../../src/workspace/state";
 let base: string;
 beforeEach(() => {
   base = testDirectory("yaat-usage-workspace-");
+  vi.stubEnv("CODEX_HOME", testDirectory("yaat-usage-codex-home-"));
+});
+afterEach(() => {
+  vi.unstubAllEnvs();
 });
 
 function bindings() {

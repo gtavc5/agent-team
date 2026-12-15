@@ -109,11 +109,11 @@ export class CodexObservation {
     if (!threadId || !this.usageThreads.has(threadId)) return;
     if (method === "thread/settings/updated") {
       const settings = params.threadSettings as UsageThreadModel | undefined;
-      if (settings) this.usageThreads.set(threadId, settings);
+      if (settings) this.mergeThread(threadId, settings);
     } else if (method === "thread/tokenUsage/updated") {
       this.recordTokenUsage(threadId, params, emittedAtMs, lifecycleSample);
     } else if (item) {
-      this.recordUsageItem(item);
+      this.recordUsageItem(threadId, item);
     }
   }
 
@@ -230,13 +230,28 @@ export class CodexObservation {
     );
   }
 
-  private recordUsageItem(item: ThreadItem): void {
-    if (item.type === "subAgentActivity") {
-      const childId = item.agentThreadId;
-      if (typeof childId === "string" && childId && !this.usageThreads.has(childId)) {
-        this.usageThreads.set(childId, {});
-        if (this.lifecycle) this.childLifecycles.set(childId, { trigger: "subagent" });
-      }
+  private mergeThread(threadId: string, next: UsageThreadModel): void {
+    const prev = this.usageThreads.get(threadId);
+    const model = trimmedNonEmpty(next.model) ?? trimmedNonEmpty(prev?.model);
+    const modelProvider =
+      trimmedNonEmpty(next.modelProvider) ?? trimmedNonEmpty(prev?.modelProvider);
+    this.usageThreads.set(threadId, {
+      ...(model && { model }),
+      ...(modelProvider && { modelProvider }),
+    });
+  }
+
+  private recordUsageItem(parentThreadId: string, item: ThreadItem): void {
+    if (item.type !== "subAgentActivity" || !item.agentThreadId) return;
+    const childId = item.agentThreadId;
+    this.mergeThread(childId, {
+      model: item.model ?? undefined,
+      modelProvider:
+        this.usageThreads.get(childId)?.modelProvider ??
+        this.usageThreads.get(parentThreadId)?.modelProvider,
+    });
+    if (this.lifecycle && !this.childLifecycles.has(childId)) {
+      this.childLifecycles.set(childId, { trigger: "subagent" });
     }
   }
 
@@ -266,7 +281,9 @@ export class CodexObservation {
     // sample. Use that checkpoint only as identity, not as additive usage.
     const id = JSON.stringify(["codex", threadId, turnId, checkpoint]);
     if (this.recordedUsageIds.has(id)) return;
-    const { model, modelProvider } = this.usageThreads.get(threadId) ?? {};
+    const thread = this.usageThreads.get(threadId);
+    const model = trimmedNonEmpty(thread?.model);
+    const channel = trimmedNonEmpty(thread?.modelProvider);
     this.usageRecorder?.recordUsage({
       id,
       source: "codex",
@@ -274,8 +291,8 @@ export class CodexObservation {
       turnId,
       unit: "inference",
       timestamp: nativeTimestamp(emittedAtMs),
-      model: typeof model === "string" ? model : null,
-      ...(typeof modelProvider === "string" && modelProvider && { channel: modelProvider }),
+      model: model ?? null,
+      ...(channel && { channel }),
       input: inputTokens - cachedInputTokens - cacheWriteInputTokens,
       cacheRead: cachedInputTokens,
       cacheWrite: cacheWriteInputTokens,
@@ -298,7 +315,7 @@ export class CodexObservation {
           inferenceId: id,
           ...(!step && { trigger: active ? lifecycle.trigger : child && "subagent" }),
           promptTokens: inputTokens,
-          ...(typeof model === "string" && { model }),
+          ...(model && { model }),
         },
         threadId,
       );
@@ -310,4 +327,8 @@ export class CodexObservation {
 
 function nativeTimestamp(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function trimmedNonEmpty(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }

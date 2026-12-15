@@ -98,6 +98,8 @@ export default fixture({
     // The subagent never had the panel tools; its work is a card.
     const card = spawned.events!.find((e) => e.kind === "subagent_start")!;
     expect(card.subagent).toMatchObject({ description: "lookup_beta", status: "completed" });
+    expect(card.subagent!.model).toBeUndefined();
+    expect(card.subagent!.effort).toBeUndefined();
     expect(card.subagent!.summary).toContain("tools.panel__lookup_code is not a function");
     expect(spawned.events!.some((e) => e.toolName?.startsWith("mcp__panel__"))).toBe(false);
   },
