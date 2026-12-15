@@ -3,16 +3,19 @@ import { useElapsed } from "./TurnStatus";
 import { createContext, memo, useCallback, useContext, useEffect, useRef } from "react";
 import { type StreamEvent } from "../domain/client";
 import { toolNameOf, toolSummary } from "../state/stream";
+import { CopyButton } from "../ui/CopyButton";
+import { Icon } from "../ui/Icon";
 import { FileOpenContext } from "../ui/fileRef";
 import { formatDuration, formatRunTime } from "../ui/format";
 import { PlainText } from "../ui/PlainText";
 import { telemetryTarget } from "../ui/telemetryEvents";
-import { CodeBlock, CopyButton, FileRefCode, MdBlock, StreamingMdBlock } from "./markdown";
+import { CodeBlock, FileRefCode, MdBlock, StreamingMdBlock } from "./markdown";
 import type { TimelineEvent } from "./events";
 import { BannerItem } from "./TimelineBanners";
 import { useTranscriptChoice } from "./transcriptChoices";
+import { BottomCollapse } from "./TraceCollapse";
+import { ChatFoldBody, useChatFold } from "./useChatFold";
 
-import { BottomCollapse, useBottomCollapse } from "./TraceCollapse";
 // The message's turn is still running: a call left without a result by a
 // stopped one (a restart) is not counted up for ever.
 export const TurnRunningContext = createContext(false);
@@ -37,8 +40,8 @@ function afterFirstLine(content: string, singleLine = content): string {
   return nl < 0 ? singleLine : content.slice(nl + 1);
 }
 
-function resultLabel(len: number): string {
-  return len > 1000 ? `${Math.round(len / 1000)}k chars` : `${len} chars`;
+function resultSize(len: number): string {
+  return len > 1000 ? `${Math.round(len / 1000)}k` : String(len);
 }
 
 function formatSize(len: number): string {
@@ -132,8 +135,13 @@ export const EventItem = memo(function EventItem({
 }) {
   const [resultOpen, setResultOpen] = useTranscriptChoice<boolean>("tool-result", false);
   const [bodyOpen, setBodyOpen] = useTranscriptChoice<boolean>("tool-body", false);
-  const resultFold = useBottomCollapse(resultOpen, () => setResultOpen(false));
-  const bodyFold = useBottomCollapse(bodyOpen, () => setBodyOpen(false));
+  const row = useRef<HTMLDivElement>(null);
+  const isResult = ev.kind === "tool_result";
+  const result = isResult ? ev.content || undefined : ev.toolResult;
+  const pending = resultOpen && result == null && !!onLoadDetails;
+  // Wait for the body before consuming the gesture that animates its reveal.
+  const resultFold = useChatFold(resultOpen && result != null, row);
+  const bodyFold = useChatFold(bodyOpen, row);
   const summarized = !!onLoadDetails;
   const running = useContext(TurnRunningContext) && isRunningTool(ev);
   const runningSecs = useElapsed(running ? ev.startedAt : undefined);
@@ -142,7 +150,6 @@ export const EventItem = memo(function EventItem({
     return <BannerItem ev={ev} onLoadDetails={onLoadDetails} />;
   }
 
-  const isResult = ev.kind === "tool_result";
   const isToolUse = ev.kind === "tool_use";
   const isThinking = ev.kind === "thinking";
   const toolName = isToolUse ? toolNameOf(ev) : null;
@@ -192,27 +199,36 @@ export const EventItem = memo(function EventItem({
   const hasResult =
     isToolUse && !placeholderResult && (ev.toolResult != null || ev.resultLength != null);
   // A summarised body renders as a placeholder until the details arrive.
-  const bodyMissing = summarized && !isToolUse && !ev.content && (ev.contentLength ?? 0) > 0;
+  const bodyMissing =
+    summarized && !isToolUse && !isResult && !ev.content && (ev.contentLength ?? 0) > 0;
   const toolBodyMissing =
     summarized && isToolUse && showBodyByDefault && bodyLen > ev.content.length;
   // A summary page cuts a long first line short: nothing whole to copy yet.
   const summaryCut = summarized && ev.content.endsWith("…");
-  const toggleResult = () => {
-    if (summarized) onLoadDetails?.();
+  const toggleResult = (edge: "top" | "bottom") => {
+    resultFold.prepare(edge);
+    if (!resultOpen) onLoadDetails?.();
     setResultOpen((v) => !v);
   };
-  const toggleBody = () => {
-    if (summarized) onLoadDetails?.();
+  const toggleBody = (edge: "top" | "bottom") => {
+    bodyFold.prepare(edge);
+    if (!bodyOpen) onLoadDetails?.();
     setBodyOpen((v) => !v);
   };
 
   const failed = ev.isError || ev.toolResultIsError;
+  const resultMarkdown = isResult ? ev.isMarkdown : ev.toolResultIsMarkdown;
+  const resultAction = pending ? "Loading result" : resultOpen ? "Hide result" : "Result";
+  const resultName =
+    isResult || hasResult
+      ? `${resultAction} (${resultLen.toLocaleString()} chars${failed ? ", failed" : ""})`
+      : undefined;
   return (
     <div
       className={`event event-${ev.kind}${failed ? " event-failed" : ""}${liveThinking ? " live-thinking" : ""}`}
     >
       {!liveThinking && (
-        <div className="event-row">
+        <div ref={row} className="event-row">
           <span className={`event-chip ${chipClass}`}>{label}</span>
           {isToolUse && ev.durationMs != null && (
             <span className="event-time" title="From the call to its result">
@@ -233,26 +249,36 @@ export const EventItem = memo(function EventItem({
           )}
           {hasHiddenBody && (
             <button
-              className="btn-inline"
+              className="btn-inline tool-toggle"
+              aria-label="Details"
+              title={bodyOpen ? "Hide details" : "Details"}
               {...telemetryTarget("trace.tool_toggle")}
               ref={bodyFold.toggle}
               aria-expanded={bodyOpen}
-              onClick={toggleBody}
+              onClick={() => toggleBody("top")}
             >
-              {bodyOpen ? "Hide" : "Details"}
+              <Icon name="input" />
+              <Icon name="chevron" />
             </button>
           )}
           {(isResult || hasResult) && (
             <button
-              className="btn-inline btn-diff"
+              className="btn-inline tool-toggle btn-diff"
+              aria-label={resultName}
+              title={resultName}
               ref={resultFold.toggle}
               aria-expanded={resultOpen}
+              aria-busy={pending || undefined}
               {...telemetryTarget("trace.tool_toggle")}
-              onClick={toggleResult}
+              onClick={() => toggleResult("top")}
             >
-              {isResult ? (resultOpen ? "Hide" : "Show") : resultOpen ? "Hide result" : "Result"} (
-              {resultLabel(resultLen)}
-              {failed ? ", failed" : ""})
+              {pending ? (
+                <span className="spinner" aria-hidden="true" />
+              ) : (
+                <Icon name={failed ? "alert" : "output"} />
+              )}
+              {resultSize(resultLen)}
+              <Icon name="chevron" />
             </button>
           )}
         </div>
@@ -267,71 +293,76 @@ export const EventItem = memo(function EventItem({
           )}
         </div>
       )}
-      {(bodyMissing || (toolBodyMissing && !bodyOpen)) && (
+      {(bodyMissing || toolBodyMissing) && (
         <button
           type="button"
           className="event-content event-placeholder"
           {...telemetryTarget("trace.tool_toggle")}
-          onClick={isResult ? toggleResult : toggleBody}
+          onClick={onLoadDetails}
         >
           Load details ({formatSize(bodyMissing ? (ev.contentLength ?? 0) : bodyLen)})
         </button>
       )}
-      {isResult ? (
-        resultOpen &&
-        ev.content && (
-          <div className="event-content event-result">
-            {ev.isMarkdown ? (
-              <MdBlock>{ev.content}</MdBlock>
+      {!isResult &&
+        !bodyMissing &&
+        !toolBodyMissing &&
+        (!isToolUse || showBodyByDefault) &&
+        (!duplicateHeading || body) &&
+        (!liveThinking || body) && (
+          <div className="event-content">
+            {isThinking ? (
+              <StreamingMdBlock thinking>{body}</StreamingMdBlock>
             ) : (
-              <PlainToolResult text={ev.content} />
+              <MdBlock>{body}</MdBlock>
             )}
           </div>
-        )
-      ) : (
-        <>
-          {!bodyMissing &&
-            !toolBodyMissing &&
-            (!isToolUse || showBodyByDefault || bodyOpen) &&
-            (!duplicateHeading || body) &&
-            (!liveThinking || body) && (
-              <div className="event-content">
-                {isThinking ? (
-                  <StreamingMdBlock thinking>{body}</StreamingMdBlock>
-                ) : (
-                  <MdBlock>{body}</MdBlock>
-                )}
-              </div>
+        )}
+      {hasHiddenBody && bodyFold.mounted && (
+        <ChatFoldBody
+          body={bodyFold.body}
+          inner={bodyFold.inner}
+          open={bodyOpen}
+          className="tool-fold"
+        >
+          <div className="event-content">
+            <MdBlock>{body}</MdBlock>
+          </div>
+          <BottomCollapse
+            onClick={() => toggleBody("bottom")}
+            label="Hide details"
+            tool="input"
+            action="trace.tool_toggle"
+          />
+        </ChatFoldBody>
+      )}
+      {!isResult && ev.workflowScript && (
+        <div className="event-content">
+          <MdBlock>{ev.workflowScript}</MdBlock>
+        </div>
+      )}
+      {(isResult || hasResult) && resultFold.mounted && result != null && (
+        <ChatFoldBody
+          body={resultFold.body}
+          inner={resultFold.inner}
+          open={resultOpen}
+          className="tool-fold"
+        >
+          <div className="event-content event-result">
+            {resultMarkdown ? (
+              <MdBlock diagramSlot={isResult ? undefined : "result"}>{result}</MdBlock>
+            ) : (
+              <PlainToolResult text={result} />
             )}
-          {hasHiddenBody && bodyOpen && (
+          </div>
+          {result && (
             <BottomCollapse
-              onClick={bodyFold.collapse}
-              label="Hide details"
+              onClick={() => toggleResult("bottom")}
+              label="Hide result"
+              tool="output"
               action="trace.tool_toggle"
             />
           )}
-          {ev.workflowScript && (
-            <div className="event-content">
-              <MdBlock>{ev.workflowScript}</MdBlock>
-            </div>
-          )}
-          {hasResult && resultOpen && ev.toolResult != null && (
-            <div className="event-content event-result">
-              {ev.toolResultIsMarkdown ? (
-                <MdBlock diagramSlot="result">{ev.toolResult}</MdBlock>
-              ) : (
-                <PlainToolResult text={ev.toolResult} />
-              )}
-            </div>
-          )}
-        </>
-      )}
-      {resultOpen && (isResult ? ev.content : ev.toolResult) && (
-        <BottomCollapse
-          onClick={resultFold.collapse}
-          label="Hide result"
-          action="trace.tool_toggle"
-        />
+        </ChatFoldBody>
       )}
     </div>
   );

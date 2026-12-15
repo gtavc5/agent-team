@@ -1,3 +1,4 @@
+import { Icon } from "../ui/Icon";
 import { messageProse } from "../../../shared/reply-workflow";
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import {
@@ -229,12 +230,12 @@ function AsideCardBody({
   const hasMore = Boolean(aside.hasMore);
   const loadingOlder = Boolean(aside.loadingOlder);
   const foldLabel = foldOpen
-    ? "▾ Hide earlier turns"
+    ? "Hide earlier turns"
     : hasMore
       ? turnCount > nonDividerIndices.length
-        ? `▸ ${Math.max(foldedTurnCount, Math.max(0, turnCount - visibleNonDividerCount))} earlier turns`
-        : `▸ ${foldedTurnCount}+ earlier turns`
-      : `▸ ${foldedTurnCount} earlier turns`;
+        ? `${Math.max(foldedTurnCount, Math.max(0, turnCount - visibleNonDividerCount))} earlier turns`
+        : `${foldedTurnCount}+ earlier turns`
+      : `${foldedTurnCount} earlier turns`;
 
   const loadOlderButton = hasMore ? (
     <button
@@ -376,12 +377,13 @@ function AsideCardBody({
               type="button"
               className="btn-inline aside-stop-btn"
               aria-label="Stop aside"
+              title="Stop aside"
               onClick={(e) => {
                 e.stopPropagation();
                 client.interrupt(aside.id);
               }}
             >
-              Stop
+              <Icon name="stop" />
             </button>
           )}
           <button
@@ -414,6 +416,7 @@ function AsideCardBody({
                   setFoldOpen((prev) => !prev);
                 }}
               >
+                <Icon name="chevron" />
                 <span>{foldLabel}</span>
               </button>
             </div>

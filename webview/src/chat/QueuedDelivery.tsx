@@ -111,7 +111,7 @@ export function QueuedBadge({
           disabled={steerPending}
           onClick={confirming ? abort : request}
         >
-          ✕
+          <Icon name="close" />
         </button>
       )}
     </span>

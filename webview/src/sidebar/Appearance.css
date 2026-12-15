@@ -50,7 +50,6 @@
     align-items: center;
     & h2 {
       font-size: var(--fs-name);
-      margin-bottom: 2px;
       color: var(--text-strong);
     }
     & button {
@@ -80,43 +79,58 @@
     }
   }
 }
-.wallpaper-drop,
-.wallpaper-info,
-.wallpaper-clear {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: var(--space-1);
-  background: var(--bg-hover);
-  color: var(--text-secondary);
-  border-radius: var(--popup-item-radius);
-  padding: 6px var(--space-2);
-}
 .wallpaper-drop {
-  padding: var(--space-3);
-  border: 1.5px dashed var(--border-strong);
-  &:hover,
+  display: flex;
+  gap: var(--space-1);
+  align-items: center;
+  border: 1px solid var(--island-border);
+  background: var(--glass-well);
+  padding: 3px;
+  border-radius: var(--popup-item-radius);
+  &:not(:has(.wallpaper-preview)) {
+    border-style: dashed;
+    border-color: var(--border-strong);
+  }
+  & button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--space-2);
+    border-radius: calc(var(--popup-item-radius) - 3px);
+    min-height: max(var(--hit-control), 36px);
+    min-width: max(var(--hit-control), 36px);
+    color: var(--text-secondary);
+    &:enabled:hover {
+      background: var(--bg-hover);
+      color: var(--text-primary);
+    }
+  }
   &.dragging {
     background: var(--accent-soft);
     border-color: var(--accent);
-    color: var(--text-strong);
   }
-  & > * {
+  &.dragging > * {
     pointer-events: none;
   }
-}
-.wallpaper-info {
-  align-items: start;
-  & strong {
-    color: var(--success);
-  }
-}
-.wallpaper-clear {
-  border: 1px solid var(--island-border);
-  &:enabled:hover {
+  & .wallpaper-clear:enabled:hover {
     color: var(--error);
     background: var(--error-soft);
   }
+}
+.wallpaper-choose {
+  flex: 1;
+}
+.wallpaper-preview {
+  padding: 0 8px 0 0;
+  touch-action: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+.wallpaper-thumb {
+  width: 52px;
+  align-self: stretch;
+  background: var(--wallpaper-image) center / cover;
+  border-radius: inherit;
 }
 @media (max-width: 768px), (max-height: 500px) {
   .appearance-popover {
@@ -126,21 +140,6 @@
       390px,
       calc(100% - 2 * var(--edge) - env(safe-area-inset-left) - env(safe-area-inset-right))
     );
-  }
-}
-.wallpaper-heading {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-.wallpaper-preview {
-  font-weight: 500;
-  padding: 5px;
-  color: var(--text-secondary);
-  touch-action: none;
-  user-select: none;
-  &:hover {
-    color: var(--accent-text);
   }
 }
 .wallpaper-curtain {
@@ -199,6 +198,7 @@ body[data-wallpaper] {
         .sidebar-overlay,
         .resize-handle,
         .appearance-popover,
+        .ap-action-list,
         .ui-dialog-alert
       ) {
       opacity: 0;

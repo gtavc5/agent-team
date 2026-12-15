@@ -1,10 +1,11 @@
+import { Icon } from "../ui/Icon";
 import { useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 
 // Mounted only while LocalWallpaper owns an image. A hold leaves the native
 // popover open. Hands-free viewing uses a modal hit surface so the click
 // that restores the workspace cannot also activate a control underneath.
-export function WallpaperPeek() {
+export function WallpaperPeek({ details }: { details: string }) {
   const preview = useRef<HTMLButtonElement>(null);
   const curtain = useRef<HTMLDialogElement>(null);
   useEffect(() => {
@@ -96,9 +97,12 @@ export function WallpaperPeek() {
         ref={preview}
         type="button"
         className="wallpaper-preview"
-        title="Hold to preview · Alt+P"
+        title={`Hold to preview · Alt+P\n${details}`}
+        aria-label="Hold to preview"
+        aria-description={details}
       >
-        Hold to preview
+        <span className="wallpaper-thumb" />
+        <Icon name="eye" />
       </button>
       {createPortal(
         <>

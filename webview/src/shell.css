@@ -69,12 +69,16 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
   margin: -4px 10px 10px;
 }
 .ws-archive-btn {
-  display: inline-flex;
-  gap: 4px;
-  align-items: center;
-  & .icon {
-    width: 14px;
-    height: 14px;
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: var(--hit-row);
+  height: var(--hit-row);
+  color: var(--text-secondary);
+  border-radius: var(--radius);
+  &:hover:enabled {
+    background: var(--bg-hover);
+    color: var(--text-primary);
   }
 }
 /* Consume the spare left margin before moving the reading edge. Pinning
@@ -403,9 +407,9 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
   position: absolute;
   z-index: calc(var(--z-drawer) + 1);
   top: calc(var(--float-inset) + 1px + env(safe-area-inset-top, 0px));
-  left: calc(var(--float-inset) + 6px + env(safe-area-inset-left, 0px));
+  left: calc(var(--float-inset) + 1px + var(--space-2) + env(safe-area-inset-left));
   height: 30px;
-  padding: 0 9px 0 8px;
+  padding: 0 9px 0 5px;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -435,8 +439,17 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
       background: var(--bg-elevated);
     }
   }
-  &:hover {
-    background: var(--bg-hover);
+  /* The click target spans the row. Only the hover surface is inset. */
+  &[aria-expanded="true"] {
+    padding-right: 5px;
+    &:hover::before {
+      content: "";
+      position: absolute;
+      inset: 2px -1px;
+      background: var(--bg-hover);
+      border-radius: 7px;
+      pointer-events: none;
+    }
   }
   &:active {
     scale: 1;
@@ -444,11 +457,7 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
 }
 @media (width > 768px) and (height > 500px) {
   .mobile-menu-btn:not(.compact) {
-    gap: 4px;
     font-size: 11.5px;
-    &[aria-expanded="true"] {
-      padding-right: 2px;
-    }
   }
   .sidebar-collapsed .resize-handle {
     left: calc(var(--float-inset) + env(safe-area-inset-left) - 2px);
@@ -560,6 +569,7 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
       text-overflow: ellipsis;
     }
     height: 34px;
+    min-width: 40px;
     top: calc(10px + env(safe-area-inset-top, 0px));
     &[aria-expanded="false"] .sidebar-title {
       display: none;

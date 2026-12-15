@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { RawViewRequest } from "../ui/planSource";
-import { copySelectionAsMarkdown, copyText } from "../ui/clipboard";
+import { CopyButton } from "../ui/CopyButton";
+import { copySelectionAsMarkdown } from "../ui/clipboard";
 import { formatSize } from "../ui/format";
 import { PlainText } from "../ui/PlainText";
 import { SidePanel } from "./SidePanel";
@@ -39,22 +40,18 @@ export function RawTextPanel({
 }) {
   const [width, setWidth] = useState<number | null>(initialWidth);
   const [maximized, setMaximized] = useState(false);
-  const [copied, setCopied] = useState(false);
-  const copyTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const scrollRef = useRef<HTMLDivElement>(null);
   const restoreOnUnmount = useRef(false);
   const viewRef = useRef(view);
 
   useEffect(() => {
     viewRef.current = view;
-    setCopied(false);
     const scroll = scrollRef.current;
     if (scroll) {
       scroll.scrollLeft = 0;
       scroll.scrollTop = 0;
       scroll.closest<HTMLElement>(".side-panel")?.focus({ preventScroll: true });
     }
-    return () => clearTimeout(copyTimer.current);
   }, [view]);
 
   useEffect(
@@ -88,22 +85,7 @@ export function RawTextPanel({
         onClose();
       }}
       onWidth={setWidth}
-      actions={
-        <button
-          type="button"
-          className="panel-btn"
-          onClick={() => {
-            void copyText(block.raw).then((ok) => {
-              if (!ok || !scrollRef.current || viewRef.current !== view) return;
-              setCopied(true);
-              clearTimeout(copyTimer.current);
-              copyTimer.current = setTimeout(() => setCopied(false), 1500);
-            });
-          }}
-        >
-          {copied ? "Copied" : "Copy"}
-        </button>
-      }
+      actions={<CopyButton className="side-panel-btn" source={view} text={() => block.raw} />}
     >
       <div className="code-view raw-text-view" ref={scrollRef}>
         <pre className="raw-text-pre" onCopy={copySelectionAsMarkdown}>

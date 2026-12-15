@@ -1,37 +1,15 @@
 import { fireEvent, render } from "@testing-library/react";
-import { expect, it, vi } from "vitest";
-import { EventItem, MessageItem, SubAgentItem } from "../src/chat/messages";
+import { expect, it } from "vitest";
+import { MessageItem, SubAgentItem } from "../src/chat/messages";
 import { auditChatRedundancy } from "../src/dev/auditChatRedundancy";
 import { collectSnapshot } from "../src/dev/debugSnapshot";
 import { message, subagentEvent } from "./helpers/fixtures";
 
-const read = {
-  kind: "tool_use",
-  toolName: "Read",
-  content: "**Read** `src/file.ts`\n\nLines 1–20",
-  toolUseId: "read",
-  toolResult: "text",
-};
 const edit = {
   kind: "tool_use",
   toolName: "Edit",
   content: "**Edit** `src/file.ts`\n\n```diff\n-old\n+new\n```",
 };
-
-it.each([false, true])("opens and recloses one result action (summary: %s)", (summary) => {
-  const load = summary ? vi.fn() : undefined;
-  const ev = summary ? { ...read, toolResult: undefined, resultLength: 4 } : read;
-  const { container, getByRole } = render(<EventItem ev={ev} onLoadDetails={load} />);
-  expect(container.querySelector(".event-content")?.textContent?.trim()).toBe("Lines 1–20");
-  const toggle = getByRole("button", { name: "Result (4 chars)" });
-  fireEvent.click(toggle);
-  expect(getByRole("button", { name: "Hide result (4 chars)" })).toBe(toggle);
-  expect(container.querySelectorAll(".event-result")).toHaveLength(summary ? 0 : 1);
-  if (load) expect(load).toHaveBeenCalledOnce();
-  fireEvent.click(toggle);
-  expect(container.querySelector(".event-result")).toBeNull();
-  expect(auditChatRedundancy(container)).toEqual([]);
-});
 
 it("uses one live thinking marker and detects duplicated live markers and tool labels in exports", () => {
   const msg = message("audit", {

@@ -4,7 +4,7 @@ export type { AsideJumpTarget } from "../domain/client";
 import { Icon } from "../ui/Icon";
 import { telemetryTarget } from "../ui/telemetryEvents";
 import { Avatar } from "../workspace/avatar";
-import { CopyButton } from "./markdown";
+import { CopyButton } from "../ui/CopyButton";
 
 export function MessageActions({
   msg,

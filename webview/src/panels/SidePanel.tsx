@@ -77,6 +77,7 @@ export function SidePanel({
     return () => observer.disconnect();
   }, [onPin]);
   const docked = pinned && canDock;
+  const pinLabel = canDock ? "Pin beside the chat" : "Too narrow to pin beside the chat";
   // Focus moves in, so Escape closes the panel just opened.
   useEffect(() => self.current?.focus({ preventScroll: true }), []);
   return (
@@ -126,7 +127,11 @@ export function SidePanel({
         <header className="side-panel-head">
           <div className="side-panel-titles">
             <span className="side-panel-title">{title}</span>
-            {subtitle && <span className="side-panel-sub">{subtitle}</span>}
+            {subtitle && (
+              <span className="side-panel-sub" title={subtitle}>
+                {subtitle}
+              </span>
+            )}
           </div>
           {actions}
           <button
@@ -142,7 +147,8 @@ export function SidePanel({
               className="side-panel-btn side-panel-pin"
               aria-pressed={docked}
               disabled={!canDock}
-              title={canDock ? "Pin beside the chat" : "Too narrow to pin beside the chat"}
+              aria-label={pinLabel}
+              title={docked ? "Unpin and float over the chat" : pinLabel}
               onClick={onPin}
             >
               <Icon name="pin" />

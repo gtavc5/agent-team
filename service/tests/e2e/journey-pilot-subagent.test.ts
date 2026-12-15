@@ -289,6 +289,12 @@ it("keeps the async child on the settled reply across cancellation, delayed trac
         expect(geometry[0]).toBeLessThanOrEqual(1);
         expect(geometry[1]).toBeLessThanOrEqual(10);
         expect(geometry[2]).toBeLessThanOrEqual(1);
+        // The turn has settled. Only background work can be stopped here.
+        await page.getByRole("button", { name: "Agents and sessions" }).click();
+        const agents = page.getByRole("complementary", { name: "Agents" });
+        await agents.getByRole("button", { name: "Stop everything" }).waitFor();
+        expect(await agents.getByRole("button", { name: /^(Stop|Archive)$/ }).count()).toBe(0);
+        await agents.getByRole("button", { name: "Close Agents" }).click();
         await cancel.click();
         await expect.poll(() => tape!.player.stops).toEqual([{ id: "run-1", childId: "task-1" }]);
         await tape!.finish(true);

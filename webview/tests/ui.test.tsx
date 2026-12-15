@@ -13,16 +13,13 @@ import { advanceTime, event as ev, messageView } from "./helpers/appTestKit";
 
 const agent = makeAgent("a1", { name: "Alice", model: "claude-fable-5-1", avatar: "🤖" });
 const viewMessage = messageView([agent]);
-const viewEvent = (event: StreamEvent, onLoadDetails?: () => void) => (
-  <EventItem ev={event} onLoadDetails={onLoadDetails} />
-);
+const viewEvent = (event: StreamEvent) => <EventItem ev={event} />;
 const viewBanner = (kind: string, content: string, level?: StreamEvent["level"]) => (
   <BannerItem ev={ev(kind, level === undefined ? { content } : { level, content })} />
 );
 const tool = (name: string, args: Parameters<typeof formatPiToolUse>[1]) =>
   ev("tool_use", formatPiToolUse(name, args));
-const viewTool = (fields: Partial<StreamEvent>, onLoadDetails?: () => void) =>
-  viewEvent(ev("tool_use", fields), onLoadDetails);
+const viewTool = (fields: Partial<StreamEvent>) => viewEvent(ev("tool_use", fields));
 const turn = (id: string, fields: Partial<Message> = {}) =>
   message(id, { agentId: "a1", timestamp: 0, ...fields });
 const streaming = (id: string, fields: Partial<Message> = {}) =>
@@ -30,18 +27,6 @@ const streaming = (id: string, fields: Partial<Message> = {}) =>
 const readAtStart = ev("tool_use", { toolName: "Read", content: "**Read** `a`", contentOffset: 0 });
 
 describe("EventItem", () => {
-  it("opens a summarized result, then displays the body without reloading full details", () => {
-    const load = vi.fn();
-    const call = { toolName: "Read", content: "**Read** `a.ts`" };
-    const view = render(viewTool({ ...call, resultLength: 12000 }, load));
-    fireEvent.click(view.getByText(/^Result \(12k chars\)/));
-    expect(load).toHaveBeenCalledOnce();
-    expect(view.container.querySelector(".event-result")).toBeNull();
-    view.rerender(viewTool({ ...call, toolResult: "file body" }, load));
-    expect(view.getByText("file body")).toBeTruthy();
-    expect(load).toHaveBeenCalledOnce();
-  });
-
   it.each([
     [tool("bash", { command: "npm test", timeout: 30 }), "npm test", "bash"],
     [tool("edit", { path: "a.ts", edits: [{ oldText: "old", newText: "new" }] }), "+ new", "diff"],
@@ -366,7 +351,7 @@ describe("live thinking", () => {
     expect(container.querySelector(".step-header")).toBe(header);
     const toggle = getByRole("button", { name: "Expand steps" });
     fireEvent.click(toggle);
-    expect(container.querySelector(".trace-collapse")?.textContent).toBe("▴ Collapse steps");
+    expect(container.querySelector(".trace-collapse")?.textContent).toBe("Collapse steps");
     expect(container.querySelector(".live-thinking")!.textContent).toContain(
       "Weighing the options.",
     );

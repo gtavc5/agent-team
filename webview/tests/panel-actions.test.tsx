@@ -210,7 +210,6 @@ describe("the panel's actions in a reply", () => {
     // Pending and failed states render cleanly.
     expect(banners[2].className).toContain("banner-pending");
     expect(banners[3].className).toContain("banner-failed");
-    expect(banners[3].querySelector(".banner-icon")?.textContent).toBe("!");
     expect(banners[3].querySelector(".action-error")?.textContent).toBe(
       "Schedule time must be in the future",
     );

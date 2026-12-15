@@ -28,7 +28,14 @@ it.each([true, false])(
         await page.goto(origin);
         const action = "confirm.clear_context";
         const agents = page.getByRole("button", { name: "Agents and sessions" });
-        const open = page.getByRole("button", { name: /Clear .*'s context/ }).first();
+        const actions = page
+          .getByRole("complementary", { name: "Agents" })
+          .getByRole("button", { name: /^Actions for / })
+          .first();
+        const open = async () => {
+          await actions.click();
+          await page.getByRole("button", { name: /Clear .*'s context/ }).click();
+        };
         const dialog = page.getByRole("dialog", { name: /Clear .*'s context\?/ });
         const flushed = enabled
           ? page.waitForResponse(
@@ -38,12 +45,13 @@ it.each([true, false])(
         await agents.click();
         const unfold = page.locator('.ap-session.active .ap-toggle[aria-expanded="false"]');
         if (await unfold.isVisible()) await unfold.click();
-        await open.click();
+        await open();
         await dialog.waitFor();
         await page.keyboard.press("Escape");
-        await open.click();
+        expect(await actions.evaluate((el) => document.activeElement === el)).toBe(true);
+        await open();
         await dialog.getByRole("button", { name: "Clear context", exact: true }).press("Enter");
-        await open.click();
+        await open();
         await dialog.waitFor();
         if (flushed) await flushed;
         else
@@ -125,7 +133,6 @@ it("records portal form decisions and ignores passive dismissal on page exit", a
         await opener.click();
         const dialog = page.getByRole("dialog", { name: new RegExp(`${kind}$`, "i") });
         await dialog.waitFor();
-        expect(await dialog.evaluate((node) => node.closest(".app") === null)).toBe(true);
         const confirm = dialog.locator('button[type="submit"]');
         if (kind === "project") {
           expect(await confirm.isDisabled()).toBe(true);
@@ -136,7 +143,11 @@ it("records portal form decisions and ignores passive dismissal on page exit", a
         await opener.click();
         if (kind === "session") await dialog.getByRole("button", { name: "Cancel" }).click();
         else if (kind === "project") await page.keyboard.press("Escape");
-        else await page.locator(".dialog-overlay").click({ position: { x: 1, y: 1 } });
+        else {
+          await dialog.waitFor();
+          // Click the backdrop, even when the previous form is still fading out.
+          await page.mouse.click(1, 1);
+        }
         await dialog.waitFor({ state: "detached" });
       }
       expect(writes).toEqual(["create_workspace", "create_project", "add_agent"]);

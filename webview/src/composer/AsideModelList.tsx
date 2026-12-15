@@ -565,7 +565,7 @@ export function AsideModelList({
               >
                 <span className="aside-model-ctx-label">{isFork ? "fork" : "fresh"}</span>
                 <span className="aside-model-ctx-caret" aria-hidden="true">
-                  ▾
+                  <Icon name="chevron" />
                 </span>
               </button>
             )}
@@ -602,7 +602,7 @@ export function AsideModelList({
                     }}
                   />
                   <span className="aside-model-effort-caret" aria-hidden="true">
-                    ▾
+                    <Icon name="chevron" />
                   </span>
                 </span>
               )}
@@ -629,7 +629,7 @@ export function AsideModelList({
                 updateActivePick(model.id, { carryForward: false });
               }}
             >
-              ×
+              <Icon name="close" />
             </button>
           </div>
         )}

@@ -70,7 +70,6 @@ it("overlays mounted Changes, copies just the chosen raw block and restores open
   expect(changes.hasAttribute("inert")).toBe(true);
 
   const copy = within(viewer).getByRole("button", { name: "Copy" });
-  expect(copy.classList.contains("panel-btn")).toBe(true);
   fireEvent.click(copy);
   await within(viewer).findByRole("button", { name: "Copied" });
   expect(writeText).toHaveBeenCalledExactlyOnceWith(raw);

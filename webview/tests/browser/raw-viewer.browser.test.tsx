@@ -284,7 +284,7 @@ it.each(
 
     const raw = rawPanel();
     const panelEl = raw.element();
-    const copyBtn = get<HTMLButtonElement>(".side-panel-head .panel-btn", panelEl);
+    const copyBtn = raw.getByRole("button", { name: "Copy", exact: true }).element();
     const closeBtn = get<HTMLButtonElement>(".side-panel-head .side-panel-close", panelEl);
     const bodyPre = get(".raw-text-pre", panelEl);
     expect(Math.abs(centerY(box(copyBtn)) - centerY(box(closeBtn)))).toBeLessThanOrEqual(2);

@@ -48,8 +48,18 @@ it("sends, cancels only the chosen queued turn, and receives the survivor across
         };
         const row = (text: string) => messages.locator(".message-user").filter({ hasText: text });
         const remove = (text: string) => row(text).getByTitle("Remove from queue", { exact: true });
+        const agents = page.getByRole("complementary", { name: "Agents" });
+        const sessionAction = (name: string) => agents.getByRole("button", { name, exact: true });
+        await page.getByRole("button", { name: "Agents and sessions" }).click();
+        await sessionAction("Archive").waitFor();
+        const name = agents.getByText("Pilot Agent", { exact: true });
+        const identity = await name.boundingBox();
         await send(prompt(0));
         await playPi(player!, first.slice(0, firstResponse));
+        await sessionAction("Stop").waitFor();
+        expect(await sessionAction("Archive").count()).toBe(0);
+        expect((await name.boundingBox())!.y).toBe(identity!.y);
+        await sessionAction("Close Agents").click();
         const survivor = prompt(1);
         await send(survivor);
         await send(cancelledText);

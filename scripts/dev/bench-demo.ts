@@ -121,8 +121,9 @@ export async function runDemoBrowserSuite(options: DemoSuiteOptions = {}) {
     const visible = (locator: Locator, timeout = 5_000) => locator.waitFor({ timeout });
     const hidden = (locator: Locator, timeout = 5_000) =>
       locator.waitFor({ state: "hidden", timeout });
-    const closeSidePanel = () =>
-      page.locator('aside.side-panel button[aria-label^="Close"]').click();
+    const panel = page.getByRole("complementary", { name: /^(Files|Changes|Agents)$/ });
+    const files = panel.locator(".files-panel");
+    const closeSidePanel = () => panel.getByRole("button", { name: /^Close / }).click();
     const lead = page.locator(".ws-group-project .ws-group-label", { hasText: "agent-team" });
     const worker = (name: string) => page.locator(".task-item", { hasText: name });
     const transcript = (marker: string) =>
@@ -170,21 +171,19 @@ export async function runDemoBrowserSuite(options: DemoSuiteOptions = {}) {
       ]);
       assert(response.ok(), `File preview returned ${response.status()} for ${label}`);
       const marker = fs.readFileSync(file, "utf8").split("\n")[line - 1];
-      const code = page.locator(".files-panel .code-text", { hasText: marker });
+      const code = files.locator(".code-text", { hasText: marker });
       await code.waitFor();
       assert(
         (await code.textContent())?.split("\n")[line - 1] === marker,
         `Missing ${label} target line`,
       );
-      const viewer = page.locator(".files-panel .code-view");
+      const viewer = files.locator(".code-view");
       const [view, mark, text] = await Promise.all([
         viewer.boundingBox(),
         viewer.locator(".code-mark").boundingBox(),
         code.boundingBox(),
       ]);
-      const lineHeight = await page.evaluate<number>(
-        'parseFloat(getComputedStyle(document.querySelector(".files-panel .code-text")).lineHeight)',
-      );
+      const lineHeight = await code.evaluate((el) => parseFloat(getComputedStyle(el).lineHeight));
       assert(
         view &&
           mark &&
@@ -305,8 +304,8 @@ export async function runDemoBrowserSuite(options: DemoSuiteOptions = {}) {
     await actions.getByRole("button", { name: "Copied", exact: true }).waitFor();
     assert(raw && (await clipboard()) === raw, "Message Copy should preserve raw markdown");
 
-    const copyFrom = async (host: Locator, expected: string) => {
-      await host.getByRole("button", { name: "Copy", exact: true }).click();
+    const copyFrom = async (host: Locator, expected: string, name = "Copy") => {
+      await host.getByRole("button", { name, exact: true }).click();
       await host.getByRole("button", { name: "Copied", exact: true }).waitFor();
       strictEqual(await clipboard(), expected);
     };
@@ -320,8 +319,25 @@ export async function runDemoBrowserSuite(options: DemoSuiteOptions = {}) {
     await bash.getByRole("button", { name: /^Result \(/ }).click();
     const output = bash.locator(".event-result", { hasText: "31 passed (31)" });
     await copyFrom(output, " Test Files  2 passed (2)\n      Tests  31 passed (31)");
-    await bash.getByRole("button", { name: /^Hide result \(/ }).click();
+    // A minified bundle once collapsed the whole result in less than a frame.
+    // Seek one frame instead of racing Chromium's clock on a busy host.
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    const hideResult = bash.getByRole("button", { name: /^Hide result \(/ });
+    await hideResult.scrollIntoViewIfNeeded();
+    const during = await hideResult.evaluate(async (button) => {
+      const row = button.closest(".event")!;
+      (button as HTMLElement).click();
+      await Promise.resolve();
+      for (const animation of row.getAnimations({ subtree: true }))
+        animation.currentTime = 1000 / 60;
+      return row.getBoundingClientRect().height;
+    });
     await bash.locator(".event-result").waitFor({ state: "hidden" });
+    assert(
+      during > (await bash.boundingBox())!.height,
+      "Closing output should take more than one frame",
+    );
+    await page.emulateMedia({ reducedMotion: null });
     await steps
       .locator(".trace-collapse-footer")
       .getByRole("button", { name: "Collapse steps" })
@@ -439,7 +455,6 @@ export async function runDemoBrowserSuite(options: DemoSuiteOptions = {}) {
 
     // Files browser + preview.
     await page.locator('nav.side-rail button[aria-label="Files"]').click();
-    const files = page.locator(".files-panel");
     const packageFile = files.locator(".dir-entry", { hasText: "package.json" });
     await packageFile.click({ timeout: 10_000 });
     await visible(files.locator("pre.code-text"), 10_000);
@@ -452,6 +467,8 @@ export async function runDemoBrowserSuite(options: DemoSuiteOptions = {}) {
       (await files.innerText()).includes("package.json"),
       "Expected the restored package.json preview",
     );
+
+    await copyFrom(files, path.join(seeded.worktrees.mobilePanels, "package.json"), "Copy path");
 
     // Ask Lines flow: select lines in pre.code-text, click Ask button, verify quote in composer.
     const selectedOk = await page.evaluate<boolean>(`(() => {
@@ -473,7 +490,7 @@ export async function runDemoBrowserSuite(options: DemoSuiteOptions = {}) {
       return true;
     })()`);
     assert(selectedOk, "Failed to select lines inside FilesPanel code view");
-    const askBtn = page.locator(".files-panel button.fp-ask");
+    const askBtn = files.locator("button.fp-ask");
     await visible(askBtn);
     await askBtn.click();
     const composerValue = await page.locator("textarea").first().inputValue();
@@ -502,7 +519,7 @@ export async function runDemoBrowserSuite(options: DemoSuiteOptions = {}) {
     const folder = files.getByTitle("docs", { exact: true });
     await folder.click();
     await files.getByTitle("docs/ARCHITECTURE.md").waitFor({ state: "detached" });
-    await page.locator(".files-panel .change-entry", { hasText: "styles.css" }).click();
+    await files.locator(".change-entry", { hasText: "styles.css" }).click();
     await visible(files.filter({ hasText: "sheet header: 44px touch targets" }), 10_000);
 
     await files.getByTitle("All changes").click();
@@ -548,7 +565,7 @@ export async function runDemoBrowserSuite(options: DemoSuiteOptions = {}) {
     await mobileCard.getByRole("button", { name: "Unfold mobile panels" }).click();
     await visible(mobileCard.locator('select[aria-label$="model"]'));
     await closeSidePanel();
-    await hidden(page.locator("aside.side-panel"));
+    await hidden(panel);
     journeysVerified.push("side-panels-files-diff-asklines-agents");
 
     // ---- Journey 4: Board view (Objectives graph, detail drawer, Issues, Notes) ----

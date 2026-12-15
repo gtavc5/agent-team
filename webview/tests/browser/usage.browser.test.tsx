@@ -533,7 +533,7 @@ it.each([...viewports, { ...viewports[1], theme: "light" }])(
     await expect.element(loadOlder).not.toBeInTheDocument();
 
     await panel.getByRole("button", { name: /webview\/vite\.budget\.ts/ }).click();
-    await panel.getByRole("button", { name: "Open raw viewer ↗" }).click();
+    await panel.getByRole("button", { name: "Open raw viewer" }).click();
     await expect.element(panel.getByText("export const OK = true;")).toBeVisible();
     await panel.getByRole("button", { name: "← Back to browser" }).click();
     await expect.element(panel.getByText("Context Browser", { exact: true })).toBeVisible();
@@ -548,7 +548,7 @@ it.each([...viewports, { ...viewports[1], theme: "light" }])(
     await expect.element(panel.getByText(/^● (OK|Error)$/)).not.toBeInTheDocument();
     await expect.element(panel.getByRole("img", { name: "Tool error" })).not.toBeInTheDocument();
     expectNoHorizontalOverflow(1, panel.element().querySelector(".side-panel-body")!);
-    await panel.getByRole("button", { name: "Open raw viewer ↗" }).click();
+    await panel.getByRole("button", { name: "Open raw viewer" }).click();
     await expect.element(panel.getByText("export const OK = true;")).toBeVisible();
   },
 );

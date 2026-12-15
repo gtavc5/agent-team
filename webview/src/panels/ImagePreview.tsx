@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { CopyButton } from "../ui/CopyButton";
 
 export const INLINE_IMAGE_LIMIT = 10 * 1024 * 1024;
 
@@ -93,59 +94,33 @@ async function toPng(blob: Blob): Promise<Blob> {
 }
 
 export function CopyImageButton({ raw, preview }: { raw: string; preview: Preview | null }) {
-  const [feedback, setFeedback] = useState("");
-  const copying = useRef<AbortController | null>(null);
-  const timeout = useRef<ReturnType<typeof setTimeout>>(undefined);
-  useEffect(
-    () => () => {
-      copying.current?.abort();
-      clearTimeout(timeout.current);
-    },
-    [],
-  );
   if (typeof ClipboardItem !== "function" || typeof navigator.clipboard?.write !== "function")
     return null;
 
-  async function copy(blob?: Blob) {
-    if (copying.current) return;
-    const controller = new AbortController();
-    copying.current = controller;
-    const { signal } = controller;
-    clearTimeout(timeout.current);
-    setFeedback("");
+  async function copy(signal: AbortSignal) {
     const png = (async () => {
-      const image = blob ?? (await fetchImage(raw, signal));
-      if (!image) throw new Error("No image bytes");
+      const blob =
+        (preview && "blob" in preview && preview.blob) || (await fetchImage(raw, signal));
+      if (!blob) throw new Error("No image bytes");
       signal.throwIfAborted();
-      const result = await toPng(image);
+      const result = await toPng(blob);
       signal.throwIfAborted();
       return result;
     })();
-    try {
-      // Call write during the click's activation, even if PNG conversion is asynchronous.
-      await Promise.all([
-        png,
-        (async () => navigator.clipboard.write([new ClipboardItem({ "image/png": png })]))(),
-      ]);
-      if (!signal.aborted) setFeedback("Copied");
-    } catch {
-      if (!signal.aborted) setFeedback("Copy failed");
-    } finally {
-      copying.current = null;
-      if (!signal.aborted) timeout.current = setTimeout(() => setFeedback(""), 1500);
-    }
+    // Start write during the click, even if PNG conversion is asynchronous.
+    await Promise.all([
+      png,
+      (async () => navigator.clipboard.write([new ClipboardItem({ "image/png": png })]))(),
+    ]);
   }
 
   return (
-    <button
+    <CopyButton
       className="fp-btn"
-      title="Copy image"
+      label="Copy image"
+      icon="copyImage"
       disabled={!preview || "error" in preview}
-      onClick={() => {
-        if (preview && "src" in preview) void copy(preview.blob);
-      }}
-    >
-      {feedback || "Copy image"}
-    </button>
+      copy={copy}
+    />
   );
 }

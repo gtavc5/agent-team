@@ -61,12 +61,31 @@
     padding: 0 6px;
   }
 }
-.fp-download-bar {
+/* Move the toolbar as a unit when the filename would become unreadable. */
+.fp-file-bar {
   flex-wrap: wrap;
-  & .fp-path {
-    flex-basis: 10ch;
-    min-width: 10ch;
+}
+.fp-location,
+.fp-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+.fp-location {
+  flex: 1 1 14ch;
+  min-width: 0;
+  font-size: var(--fs-text);
+  &:has(.fp-roots) {
+    flex-basis: 36ch;
   }
+  & .fp-path {
+    /* Preserve the filename even when the worktree label includes a long branch. */
+    min-width: min(12ch, 45%);
+  }
+}
+.fp-actions {
+  flex: none;
+  margin-left: auto;
 }
 .fp-path {
   flex: 1 1 auto;
@@ -95,9 +114,11 @@
     border-color: var(--border);
   }
 }
-.fp-up {
-  padding: 0 5px;
+.fp-btn:has(> .icon) {
+  width: 26px;
+  padding: 0;
 }
+
 .fp-toggle.on {
   color: var(--accent-text);
 }
@@ -413,11 +434,12 @@
 }
 @media (max-width: 768px), (max-height: 500px) {
   .fp-roots {
-    order: -1;
-    flex: 1 1 100%;
-    max-width: none;
     min-height: var(--hit-control);
   }
+  .fp-btn:has(> .icon) {
+    width: var(--hit-control);
+  }
+
   .fp-bar {
     flex-wrap: wrap;
     min-height: calc(var(--hit-control) + 13px);

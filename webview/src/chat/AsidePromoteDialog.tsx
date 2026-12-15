@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { AgentInfo, Workspace } from "../domain/client";
 import { useServerClient } from "../state/serverContext";
+import { ContextRing, contextPercent } from "../ui/ContextRing";
 import { formatTokens } from "../ui/format";
 import { DialogFrame } from "../workspace/DialogFrame";
 import { agentNameColor, isAgentActive } from "../workspace/agents";
@@ -26,8 +27,7 @@ export function AsidePromoteDialog({
 
   const turnCount = aside.aside?.turnCount ?? aside.messages.length;
   const ctx = advisor.context;
-  const pct =
-    ctx && ctx.window > 0 ? Math.min(100, Math.round((ctx.tokens / ctx.window) * 100)) : null;
+  const pct = contextPercent(ctx);
   const effort = advisor.effort ?? advisor.effectiveEffort;
   const busyAgents = parentWorkspace.agents.filter((a) => isAgentActive(a) || a.busy);
   const busyNames = busyAgents.map((a) => a.name).join(", ");
@@ -73,9 +73,7 @@ export function AsidePromoteDialog({
               className="ap-context"
               title={`${ctx.estimated ? "Estimate: " : ""}${ctx.tokens.toLocaleString()} of ${ctx.window.toLocaleString()} tokens`}
             >
-              <span className="ap-context-bar">
-                <span style={{ width: `${pct}%` }} className={pct >= 80 ? "high" : ""} />
-              </span>
+              <ContextRing percent={pct} />
               {formatTokens(ctx.tokens)} / {formatTokens(ctx.window)}
             </div>
           )}

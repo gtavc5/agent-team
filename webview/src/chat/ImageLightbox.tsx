@@ -49,16 +49,18 @@ export function ImageLightbox({
             {link && (
               <a
                 className="lightbox-btn"
+                aria-label="Download"
+                title="Download"
                 href={link.href}
                 download={link.download}
                 {...(link.external && { target: "_blank", rel: "noopener noreferrer" })}
               >
-                Download
+                <Icon name="download" />
               </a>
             )}
             <button
               type="button"
-              className="lightbox-btn lightbox-close"
+              className="lightbox-btn"
               data-dialog-focus
               aria-label="Close"
               title="Close"

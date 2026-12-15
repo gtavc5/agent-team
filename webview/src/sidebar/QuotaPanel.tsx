@@ -110,7 +110,7 @@ export function QuotaPanel({
                   title={statusOnly || isUnavailable ? `${rowLabel} — ${statusText}` : rowLabel}
                 >
                   <span className="quota-caret" aria-hidden="true">
-                    ▸
+                    <Icon name="chevron" />
                   </span>{" "}
                   <span className="clip quota-name">{rowLabel}</span>{" "}
                   <span className="quota-summary">

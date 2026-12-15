@@ -33,9 +33,21 @@ const translucencies = [
 const setting = "yaat-glass";
 
 function LocalWallpaper() {
+  const [glass, setGlass] = useState(() => {
+    const saved = readSetting(setting);
+    return translucencies.find(({ value }) => value === saved)?.value ?? "standard";
+  });
+  useEffect(() => {
+    document.body.dataset.glass = glass;
+    return () => {
+      delete document.body.dataset.glass;
+    };
+  }, [glass]);
+
   const input = useRef<HTMLInputElement>(null);
   const [dragging, setDragging] = useState(false);
-  const [wallpaper, setWallpaper] = useState<Wallpaper | null>(null);
+  // An unreadable record may still need to be cleared. Only null means empty.
+  const [wallpaper, setWallpaper] = useState<Wallpaper | null>();
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState("");
 
@@ -82,7 +94,6 @@ function LocalWallpaper() {
         : "Could not clear saved wallpaper.";
       setWallpaper(await storedWallpaper(next));
     } catch {
-      setWallpaper(null);
       setError(failure);
     } finally {
       setBusy(false);
@@ -90,64 +101,83 @@ function LocalWallpaper() {
   }
 
   return (
-    <div className="appearance-group">
-      <span className="wallpaper-heading">Local wallpaper{wallpaper && <WallpaperPeek />}</span>
-      <input
-        ref={input}
-        type="file"
-        hidden
-        accept="image/*"
-        onChange={(event) => {
-          const file = event.currentTarget.files?.[0];
-          event.currentTarget.value = "";
-          if (file) void change(file);
-        }}
-      />
-      <button
-        type="button"
-        className={dragging ? "wallpaper-drop dragging" : "wallpaper-drop"}
-        disabled={busy}
-        onClick={() => input.current?.click()}
-        onDragOver={(event) => {
-          event.preventDefault();
-          setDragging(true);
-        }}
-        onDragLeave={() => setDragging(false)}
-        onDrop={(event) => {
-          event.preventDefault();
-          setDragging(false);
-          const file = event.dataTransfer.files[0];
-          if (file) void change(file);
-        }}
-      >
-        <Icon name="image" />
-        Choose or drop an image
-      </button>
-      <span role="status" className="wallpaper-info tnum">
-        {busy
-          ? "Loading…"
-          : error ||
-            (wallpaper ? (
-              <>
-                <strong>
-                  {formatSize(wallpaper.originalSize)} → {formatSize(wallpaper.blob.size)}
-                </strong>
-                {wallpaper.width} × {wallpaper.height} ·{" "}
-                {wallpaper.blob.type.slice(6).toUpperCase()}
-              </>
+    <>
+      <div className="appearance-group">
+        <span>Wallpaper</span>
+        <input
+          ref={input}
+          type="file"
+          hidden
+          accept="image/*"
+          onChange={(event) => {
+            const file = event.currentTarget.files?.[0];
+            event.currentTarget.value = "";
+            if (file) void change(file);
+          }}
+        />
+        <div
+          className={dragging ? "wallpaper-drop dragging" : "wallpaper-drop"}
+          onDragOver={(event) => {
+            event.preventDefault();
+            setDragging(true);
+          }}
+          onDragLeave={() => setDragging(false)}
+          onDrop={(event) => {
+            event.preventDefault();
+            setDragging(false);
+            const file = event.dataTransfer.files[0];
+            if (file) void change(file);
+          }}
+        >
+          {wallpaper && (
+            <WallpaperPeek
+              details={`${wallpaper.width} × ${wallpaper.height} · ${wallpaper.blob.type.slice(6).toUpperCase()} · ${formatSize(wallpaper.originalSize)} → ${formatSize(wallpaper.blob.size)}`}
+            />
+          )}
+          <button
+            type="button"
+            className="wallpaper-choose"
+            disabled={busy}
+            onClick={() => input.current?.click()}
+          >
+            {wallpaper ? (
+              "Replace"
             ) : (
-              "No wallpaper"
-            ))}
-      </span>
-      <button
-        type="button"
-        className="wallpaper-clear"
-        disabled={busy || (!wallpaper && !error)}
-        onClick={() => void change(null)}
-      >
-        Clear wallpaper
-      </button>
-    </div>
+              <>
+                <Icon name="image" /> Choose or drop an image
+              </>
+            )}
+          </button>
+          {(wallpaper || (wallpaper === undefined && error)) && (
+            <button
+              type="button"
+              className="wallpaper-clear"
+              disabled={busy}
+              aria-label="Clear wallpaper"
+              title="Clear wallpaper"
+              onClick={() => void change(null)}
+            >
+              <Icon name="trash" />
+            </button>
+          )}
+        </div>
+        {(busy || error) && <span role="status">{busy ? "Loading…" : error}</span>}
+      </div>
+      {wallpaper && (
+        <div className="appearance-group">
+          <span>Glass</span>
+          <SegmentedControl
+            label="Glass translucency"
+            value={glass}
+            options={translucencies}
+            onChange={(next) => {
+              setGlass(next);
+              writeSetting(setting, next);
+            }}
+          />
+        </div>
+      )}
+    </>
   );
 }
 
@@ -159,21 +189,10 @@ export function Appearance({
   sidebarOpen: boolean;
 }) {
   const theme = useSyncExternalStore(controller.subscribe, controller.get);
-  const [glass, setGlass] = useState(() => {
-    const saved = readSetting(setting);
-    return translucencies.find(({ value }) => value === saved)?.value ?? "standard";
-  });
   const id = useId();
   const [open, setOpen] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLElement>(null);
-  useEffect(() => {
-    document.body.dataset.glass = glass;
-    return () => {
-      delete document.body.dataset.glass;
-    };
-  }, [glass]);
-
   // Keep the top-layer popover attached to its trigger through keyboard collapse and resize.
   useEffect(() => {
     if (!open || !trigger.current) return;
@@ -217,9 +236,7 @@ export function Appearance({
           onToggle={(event) => setOpen(event.newState === "open")}
         >
           <header>
-            <div>
-              <h2>Appearance</h2>Saved only in this browser
-            </div>
+            <h2 title="Saved only in this browser">Appearance</h2>
             <button
               type="button"
               aria-label="Close appearance"
@@ -241,18 +258,6 @@ export function Appearance({
             />
           </div>
           <LocalWallpaper />
-          <div className="appearance-group">
-            <span>Glass translucency</span>
-            <SegmentedControl
-              label="Glass translucency"
-              value={glass}
-              options={translucencies}
-              onChange={(next) => {
-                setGlass(next);
-                writeSetting(setting, next);
-              }}
-            />
-          </div>
         </section>,
         document.body,
       )}

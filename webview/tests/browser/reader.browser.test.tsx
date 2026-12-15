@@ -166,9 +166,12 @@ it("retains a short history reader when widening clamps scroll before ResizeObse
   expectVisibleRow(scroll, "m14");
   expect(box(row("m13")).bottom - box(scroll).top).toBeCloseTo(0, 0);
 });
-it.each(readerViewports)(
+it.each([
+  { width: 1280, theme: "light", closePending: false },
+  { width: 390, theme: "dark", closePending: true },
+])(
   "keeps the same reader through paging, detail, eviction and reconnect ($width)",
-  async ({ width, theme }) => {
+  async ({ width, theme, closePending }) => {
     const { scroll, sock, receive, historyPage } = await boot(width, theme, [chat, other]);
     // Exercise the application's anchor, not Chromium's native overflow correction.
     scroll.style.overflowAnchor = "none";
@@ -259,6 +262,11 @@ it.each(readerViewports)(
     expect(sock.frames("load_message_details")).toEqual([
       expect.objectContaining({ messageId: "m160", workspaceId: chat.id }),
     ]);
+    // While the large reply is still in flight, keep the reader's last choice.
+    const result = get("#msg-m160 .btn-diff");
+    fireEvent.click(result);
+    expect(result.getAttribute("aria-busy")).toBe("true");
+    if (closePending) fireEvent.click(result);
     const content = "**Bash**\n```bash\n" + "echo sample\n".repeat(50) + "```";
     receive({
       type: "message_details",
@@ -268,6 +276,9 @@ it.each(readerViewports)(
     await nextPaint();
     hold(anchor, anchored);
     expect(row("m160").textContent).toContain("echo sample");
+    expect(row("m160").querySelector(".event-result")?.textContent).toBe(
+      closePending ? undefined : "result",
+    );
 
     const paragraph = get("#msg-m160 .message-content p");
     get("textarea").focus();
@@ -1088,9 +1099,12 @@ it("keeps Result open when keyboard activation collapses Details", async () => {
   const close = getByRole("button", { name: "Hide details" });
   close.focus();
   await enter();
-  expect(close.isConnected).toBe(false);
   expect(document.activeElement).toBe(details);
   expect(result.getAttribute("aria-expanded")).toBe("true");
+  await expect.element(page.getByRole("button", { name: "Hide details" })).not.toBeInTheDocument();
+  await page.getByRole("button", { name: "Hide result", exact: true }).click();
+  expect(document.activeElement).toBe(result);
+  await expect.element(page.getByText("completed")).not.toBeInTheDocument();
 });
 
 it("scrolls highlighted code in one native container and keeps an exact keyboard copy reachable", async () => {

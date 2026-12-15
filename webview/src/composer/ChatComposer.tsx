@@ -518,9 +518,10 @@ export const ChatComposer = memo(function ChatComposer({
                 type="button"
                 className="quote-bar-close"
                 title="Remove quote"
+                aria-label="Remove quote"
                 onClick={removeQuote}
               >
-                ✕
+                <Icon name="close" />
               </button>
             </div>
           );
@@ -600,7 +601,7 @@ export const ChatComposer = memo(function ChatComposer({
                 title="Remove image"
                 onClick={() => removePendingImage(i)}
               >
-                &times;
+                <Icon name="close" />
               </button>
             </div>
           ))}
@@ -715,7 +716,7 @@ export const ChatComposer = memo(function ChatComposer({
                         title={`Remove ${source.agentName}`}
                         onClick={() => removeQuoteSource(source.messageId)}
                       >
-                        ×
+                        <Icon name="close" />
                       </button>
                     </span>
                   );
@@ -728,7 +729,7 @@ export const ChatComposer = memo(function ChatComposer({
                 aria-label="Remove quote"
                 onClick={removeQuote}
               >
-                ✕
+                <Icon name="close" />
               </button>
             </div>
             <div className="quote-bundle-previews">

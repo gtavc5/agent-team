@@ -29,8 +29,8 @@ import {
   parseFileRef,
   splitFileRef,
 } from "../ui/fileRef";
-import { codeText, copyText } from "../ui/clipboard";
-import { Icon } from "../ui/Icon";
+import { codeText } from "../ui/clipboard";
+import { CopyButton } from "../ui/CopyButton";
 import { AgentAvatar } from "../workspace/avatar";
 import { agentNameColor } from "../workspace/agents";
 import type { AgentInfo } from "../domain/client";
@@ -49,41 +49,6 @@ const RawBlocksContext = createContext<{
   excerpt: boolean;
   onOpenRaw?: (block: RawBlock, opener: HTMLElement) => void;
 } | null>(null);
-
-export function CopyButton({
-  text,
-  label = "Copy",
-  className,
-}: {
-  text: () => string;
-  label?: string;
-  className?: string;
-}) {
-  const [copied, setCopied] = useState(false);
-  const button = useRef<HTMLButtonElement>(null);
-  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  useEffect(() => () => clearTimeout(timer.current), []);
-  const name = copied ? "Copied" : label;
-  return (
-    <button
-      ref={button}
-      type="button"
-      className={className ? `copy-btn ${className}` : "copy-btn"}
-      aria-label={name}
-      title={name}
-      onClick={() => {
-        void copyText(text()).then((ok) => {
-          if (!ok || !button.current) return;
-          setCopied(true);
-          clearTimeout(timer.current);
-          timer.current = setTimeout(() => setCopied(false), 1500);
-        });
-      }}
-    >
-      <Icon name={copied ? "check" : "copy"} />
-    </button>
-  );
-}
 
 type PreProps = ComponentProps<"pre">;
 

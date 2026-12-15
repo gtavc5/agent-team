@@ -808,15 +808,19 @@
   display: flex;
   flex-direction: column;
 }
+.bn-back .icon {
+  transform: rotate(180deg);
+}
 .bn-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   padding: 6px 10px 6px 16px;
   border-bottom: 1px solid var(--border);
 }
 .bn-path {
-  flex: 1;
+  flex: 1 1 10ch;
   font-family: var(--font-mono);
   font-size: var(--fs-meta);
   color: var(--text-secondary);
@@ -976,16 +980,8 @@
   .bn-item {
     min-height: 36px;
   }
-  .bn-bar {
-    & .bn-close {
-      display: none;
-    }
-    &.bn-image-bar {
-      flex-wrap: wrap;
-      & .bn-path {
-        min-width: 10ch;
-      }
-    }
+  .bn-close {
+    display: none;
   }
   .file-markdown.bn-md {
     padding: 12px 16px 24px;

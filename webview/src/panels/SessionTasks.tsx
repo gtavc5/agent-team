@@ -1,6 +1,7 @@
 import { isOutstandingSubagentStatus } from "../../../shared/subagent-status";
 import { useEffect, useState } from "react";
 import type { AgentInfo, Workspace } from "../domain/client";
+import { Icon } from "../ui/Icon";
 import { formatDuration } from "../ui/format";
 
 export interface TaskActions {
@@ -41,11 +42,12 @@ export function AgentTasks({
           )}
           {t.cancellable !== false && (
             <button
-              className="panel-btn danger tp-stop"
+              className="panel-btn danger ap-icon-action tp-stop"
+              title={`Stop ${t.description || t.id}`}
               aria-label={`Stop ${t.description || t.id}`}
               onClick={() => actions.onStopTask(w.id, a.id, t.id)}
             >
-              Stop
+              <Icon name="stop" />
             </button>
           )}
         </div>

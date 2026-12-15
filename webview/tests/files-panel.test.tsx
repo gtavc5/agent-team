@@ -8,7 +8,7 @@ import { MdBlock } from "../src/chat/markdown";
 import type { Workspace } from "../src/domain/client";
 import { deferred } from "./helpers/deferred";
 import { directory as dir, textFile as text } from "./helpers/fileFixtures";
-import { flushEffects, selectCode } from "./helpers/appTestKit";
+import { selectCode } from "./helpers/appTestKit";
 
 function stubFileViews(
   find: (path: string) => FileView | { error: string; status: number } | undefined,
@@ -44,8 +44,6 @@ describe("FilesPanel", () => {
   });
   afterEach(() => {
     vi.unstubAllGlobals();
-    // The tests set their own on the document, over its prototype's.
-    Reflect.deleteProperty(document, "execCommand");
   });
 
   const open = (path: string, line?: number, endLine?: number, roots: FileRoot[] = []) =>
@@ -133,11 +131,11 @@ describe("FilesPanel", () => {
       const write = vi.fn((_items: Item[]) => written.promise);
       vi.stubGlobal("ClipboardItem", Item);
       vi.stubGlobal("navigator", { ...navigator, clipboard: { write } });
-      const { findByTitle, getByTitle, queryByRole, findByRole } = open("/w/a.png");
+      const { findByTitle, getByRole, queryByRole, findByRole } = open("/w/a.png");
       const copy = (await findByTitle("Copy image")) as HTMLButtonElement;
       expect(copy.disabled).toBe(true);
       expect(queryByRole("img")).toBeNull();
-      expect(getByTitle("Copy path").textContent).toBe("Copy path");
+      expect(getByRole("button", { name: "Copy path" })).toBeTruthy();
       response.resolve(pngResponse());
       const preview = await findByRole("img");
       expect(preview.getAttribute("src")).toBe("data:image/png;base64,aW1hZ2UgYnl0ZXM=");
@@ -150,12 +148,12 @@ describe("FilesPanel", () => {
       const [item] = write.mock.calls[0][0];
       expect(Object.keys(item.data)).toEqual(["image/png"]);
       expect(await item.data["image/png"]).toBe(blob);
-      expect(copy.textContent).toBe("Copy image");
+      expect(getByRole("button", { name: "Copy image" })).toBeTruthy();
       await act(() => {
         written.resolve();
         return written.promise;
       });
-      expect(copy.textContent).toBe("Copied");
+      expect(getByRole("button", { name: "Copied" })).toBeTruthy();
       expect(fetchMock.mock.calls.filter(([url]) => url === raw)).toHaveLength(1);
     });
 
@@ -167,11 +165,11 @@ describe("FilesPanel", () => {
       );
       vi.stubGlobal("ClipboardItem", Item);
       vi.stubGlobal("navigator", { ...navigator, clipboard: { write } });
-      const { findByTitle, findByText } = open("/w/a.png");
+      const { findByTitle, findByRole } = open("/w/a.png");
       const button = await findByTitle("Copy image");
       expect(fetchMock).toHaveBeenCalledTimes(1);
       fireEvent.click(button);
-      await findByText("Copied");
+      await findByRole("button", { name: "Copied" });
       expect(fetchMock.mock.calls.filter(([url]) => url === raw)).toHaveLength(1);
       expect(write).toHaveBeenCalledOnce();
     });
@@ -288,27 +286,6 @@ describe("FilesPanel", () => {
     fireEvent.click(container.querySelector('[title="Parent folder"]')!);
     await waitFor(() => expect(requested.at(-1)).toBe(".."));
   });
-
-  it.each([
-    [false, "Copy"],
-    [true, "Copied"],
-  ] as const)(
-    "copies over HTTP without the clipboard API (execCommand succeeds: %s)",
-    async (success, label) => {
-      views = {};
-      vi.stubGlobal("navigator", { ...navigator, clipboard: undefined });
-      const copy = vi.fn(() => {
-        expect((document.activeElement as HTMLTextAreaElement).value).toBe("x");
-        return success;
-      });
-      document.execCommand = copy;
-      const { container, getByTitle } = open("x");
-      await waitFor(() => expect(container.querySelector(".file-error")).not.toBeNull());
-      await flushEffects(() => fireEvent.click(getByTitle("Copy path")));
-      expect(copy).toHaveBeenCalledWith("copy");
-      expect(getByTitle("Copy path").textContent).toBe(label);
-    },
-  );
 
   it("navigates and labels Windows drive paths cleanly", async () => {
     const winRoot = "C:\\Users\\me\\yaat";

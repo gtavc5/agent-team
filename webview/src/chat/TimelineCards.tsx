@@ -93,7 +93,7 @@ export const SubAgentItem = memo(function SubAgentItem({
           {...telemetryTarget("trace.subagent_toggle")}
           aria-label={`${open ? "Collapse" : "Expand"} subagent: ${role}`}
         >
-          <Icon name="play" />
+          <Icon name="chevron" />
         </button>
         <span className="subagent-status-icon" role="img" aria-label={status} title={status}>
           <Icon name={SUBAGENT_STATUS_ICONS[status]} />

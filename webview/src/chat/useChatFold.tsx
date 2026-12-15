@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef, useState, type RefObject, type ReactNode } from "react";
+import { motionMs } from "../ui/useExitMotion";
 import { beginTopFold, trackFoldMotion } from "../viewport/transcriptTailSlack";
 import "./chatFold.css";
 
@@ -45,8 +46,9 @@ export function ChatFoldBody({
 
 // A gesture, not a change in intrinsic height, starts the motion. Restored
 // choices, trace pages and virtual window remounts use their settled layout.
-export function useChatFold(open: boolean) {
-  const header = useRef<HTMLDivElement>(null);
+export function useChatFold(open: boolean, toolRow?: BodyRef) {
+  const ownHeader = useRef<HTMLDivElement>(null);
+  const header = toolRow ?? ownHeader;
   const toggle = useRef<HTMLButtonElement>(null);
   const body = useRef<HTMLDivElement>(null);
   const inner = useRef<HTMLDivElement>(null);
@@ -59,10 +61,22 @@ export function useChatFold(open: boolean) {
     const bounds = rect(head);
     const viewport = host && rect(host);
     const visible = !viewport || (bounds.bottom > viewport.top && bounds.top < viewport.bottom);
+    // A sliver of the row can remain onscreen while its control is clipped.
+    // Hold the top only when the reader can still see the focused control.
+    if (
+      toolRow &&
+      edge === "bottom" &&
+      toggle.current &&
+      visible &&
+      (!host || rect(toggle.current).top >= rect(host).top + host.clientTop)
+    ) {
+      toggle.current.focus({ preventScroll: true });
+      edge = "top";
+    }
     const animate =
       typeof head.animate === "function" &&
       (edge === "bottom" || visible) &&
-      parseFloat(getComputedStyle(head).getPropertyValue("--motion-panel")) > 0;
+      motionMs(getComputedStyle(head), "--motion-panel") > 0;
     const clip = body.current;
     const content = inner.current;
     const height = clip ? rect(clip).height : 0;
@@ -78,7 +92,9 @@ export function useChatFold(open: boolean) {
         visible && host && edge === "top" ? beginTopFold(host, open ? height : 0) : undefined,
       offset: clip && content ? rect(content).top - rect(clip).top : 0,
     };
-    setExiting(open && animate);
+    // A length-only summary has nothing to animate yet. Closing it must
+    // not mount a late result under an already-collapsed toggle.
+    setExiting(open && animate && !!clip);
   }
 
   useLayoutEffect(() => {
@@ -89,10 +105,17 @@ export function useChatFold(open: boolean) {
     const { edge, host, anchor, animate, release } = action;
     const group = head.parentElement!;
     const bottom = edge === "bottom";
-    const pin = () => {
-      if (!host) return;
+    const pin = (settled = false) => {
+      // Tool content opens below its row. A delayed reply must never scroll
+      // back to the position where the reader requested it.
+      if (!host || (toolRow && open)) return;
       const delta = (bottom ? rect(group).bottom : rect(head).top) - anchor;
       if (Math.abs(delta) >= 0.5) host.scrollTop += delta;
+      // A tall input can still separate the output footer from its trigger.
+      if (settled && toolRow && bottom && toggle.current) {
+        const clipped = rect(toggle.current).top - rect(host).top - host.clientTop;
+        if (clipped < 0) host.scrollTop += clipped;
+      }
     };
     // Transfer keyboard ownership on activation, not after an asynchronous
     // finish that could steal it back from the composer or another control.
@@ -100,7 +123,7 @@ export function useChatFold(open: boolean) {
     const clip = body.current;
     const content = inner.current;
     if (!animate || !clip || !content) {
-      if (bottom || action.visible) pin();
+      if (bottom || action.visible) pin(true);
       release?.();
       return;
     }
@@ -115,13 +138,13 @@ export function useChatFold(open: boolean) {
     const offset = action.offset - gap;
     const from = bottom ? offset - (action.height - start) : action.height ? offset : -cap;
     const to = bottom ? from : open ? 0 : -start;
-    group.dataset.folding = "";
+    clip.dataset.folding = "";
     clip.style.setProperty("--fold-viewport", `${limit}px`);
     // Fractional tracks follow the intrinsic size if summary details arrive
     // during the reveal. At 1fr the visible viewport is already fully laid out.
     const styles = getComputedStyle(head);
     const timing = {
-      duration: parseFloat(styles.getPropertyValue(open ? "--motion-panel" : "--motion-exit")),
+      duration: motionMs(styles, open ? "--motion-panel" : "--motion-exit"),
       easing: styles.getPropertyValue(open ? "--ease-out" : "--ease-exit").trim(),
       fill: "both",
     } as const;
@@ -165,14 +188,14 @@ export function useChatFold(open: boolean) {
       size.cancel();
       slide.cancel();
       chips?.cancel();
-      delete group.dataset.folding;
+      delete clip!.dataset.folding;
       clip!.style.removeProperty("--fold-viewport");
     }
     function settle() {
       // Keep zero height until React removes the exiting subtree.
       if (!open) clip!.style.height = "0px";
       cancel();
-      pin();
+      pin(true);
       release?.();
       setExiting(false);
     }
@@ -185,7 +208,7 @@ export function useChatFold(open: boolean) {
       cancel();
       release?.();
     };
-  }, [open]);
+  }, [open, header, toolRow]);
 
   return { header, toggle, body, inner, mounted: open || exiting, prepare };
 }

@@ -120,9 +120,11 @@
 }
 
 .aside-stop-btn {
+  display: inline-grid;
+  place-items: center;
+  min-width: var(--hit-row);
+  min-height: var(--hit-row);
   color: var(--error);
-  font-weight: 500;
-  white-space: nowrap;
 }
 
 .aside-collapse-btn {
@@ -146,6 +148,12 @@
 }
 
 .aside-fold-toggle {
+  & .icon {
+    transition: transform var(--motion-fast) var(--ease-out);
+  }
+  &[aria-expanded="true"] .icon {
+    transform: rotate(90deg);
+  }
   display: inline-flex;
   align-items: center;
   gap: 4px;

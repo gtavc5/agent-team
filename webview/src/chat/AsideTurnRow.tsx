@@ -1,3 +1,4 @@
+import { Icon } from "../ui/Icon";
 import { useContext } from "react";
 import {
   DEFAULT_USER,
@@ -21,7 +22,8 @@ import { StepTimeline } from "./StepTimeline";
 import { TurnFooter } from "./TurnStatus";
 import { timelineBlocks } from "./events";
 import { LocalDayContext, parseLocalDayKey } from "./localDay";
-import { CopyButton, MdBlock, StreamingMdBlock } from "./markdown";
+import { CopyButton } from "../ui/CopyButton";
+import { MdBlock, StreamingMdBlock } from "./markdown";
 import { messageSegments } from "./messageSegments";
 import { renderMentionContent } from "./messages";
 import { TranscriptChoiceScope } from "./transcriptChoices";
@@ -307,12 +309,13 @@ export function AsideTurnRow({
                   type="button"
                   className="btn-inline aside-stop-btn"
                   aria-label={`Stop ${advisor.name}`}
+                  title={`Stop ${advisor.name}`}
                   onClick={(e) => {
                     e.stopPropagation();
                     client.interrupt(aside.id, [advisor.id]);
                   }}
                 >
-                  Stop
+                  <Icon name="stop" />
                 </button>
               )}
               {!streaming && (

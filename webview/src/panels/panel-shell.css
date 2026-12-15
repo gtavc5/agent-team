@@ -233,11 +233,14 @@
   & .icon {
     transition: transform var(--motion-fast) var(--ease-out);
   }
+  &.side-panel-pin[aria-pressed="false"] .icon {
+    transform: rotate(35deg);
+  }
   &[aria-pressed="true"] {
     color: var(--accent-text);
     background: var(--accent-soft);
     &.side-panel-pin .icon {
-      transform: rotate(-35deg);
+      fill: currentColor;
     }
     &.side-panel-max .icon {
       transform: rotate(90deg) scale(0.92);

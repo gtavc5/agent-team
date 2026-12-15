@@ -7,6 +7,8 @@ import type {
   SessionContextResponse,
   SessionContextStep,
 } from "../../../../shared/session-context";
+import { CopyButton } from "../../ui/CopyButton";
+import { Icon } from "../../ui/Icon";
 import { formatMessageTime, formatRunTime } from "../../ui/format";
 import {
   categoryColor,
@@ -33,7 +35,6 @@ export interface ContextBrowserPaneProps {
   toolSearchQuery: string;
   toolSortOrder: "size" | "time";
   rawItemView: RawItemViewState | null;
-  copiedRawItem: boolean;
   stepBrowserError: string | null;
   stepBrowserSourceChanged: boolean;
   onRetryStepBrowser: () => void;
@@ -44,7 +45,6 @@ export interface ContextBrowserPaneProps {
   onToggleToolSortOrder: () => void;
   onOpenRawViewer: (item: SessionContextBrowserItem) => void;
   onCloseRawViewer: () => void;
-  onCopyRawItem: () => void;
   onRetryRawItem: () => void;
 }
 
@@ -61,7 +61,6 @@ export function ContextBrowserPane({
   toolSearchQuery,
   toolSortOrder,
   rawItemView,
-  copiedRawItem,
   stepBrowserError,
   stepBrowserSourceChanged,
   onRetryStepBrowser,
@@ -72,7 +71,6 @@ export function ContextBrowserPane({
   onToggleToolSortOrder,
   onOpenRawViewer,
   onCloseRawViewer,
-  onCopyRawItem,
   onRetryRawItem,
 }: ContextBrowserPaneProps) {
   const scopeStep: SessionContextStep | null = activeBrowser
@@ -208,7 +206,7 @@ export function ContextBrowserPane({
               aria-expanded={isOpen}
               onClick={() => onToggleCategory(group)}
             >
-              <span className="ctx-acc-chev">▶</span>
+              <Icon name="chevron" />
               <span className="ctx-acc-dot" style={{ background: categoryColor(group.id) }} />
               <span className="ctx-acc-title">{group.name}</span>
               <span className="ctx-acc-count tnum">{group.items.length}</span>
@@ -257,7 +255,7 @@ export function ContextBrowserPane({
                               aria-expanded={isExpanded}
                               onClick={() => onToggleItem(item)}
                             >
-                              <span className="ctx-item-chev">{isExpanded ? "▼" : "▶"}</span>
+                              <Icon name="chevron" />
                               <span className="ctx-tool-pill">
                                 {item.ok === false && (
                                   <span
@@ -301,12 +299,15 @@ export function ContextBrowserPane({
                                         {`Inspect @ S${item.step}`}
                                       </PanelButton>
                                     )}
-                                    <PanelButton
-                                      className="ctx-prev-open"
+                                    <button
+                                      type="button"
+                                      className="side-panel-btn"
+                                      title="Open raw viewer"
+                                      aria-label="Open raw viewer"
                                       onClick={() => onOpenRawViewer(item)}
                                     >
-                                      Open raw viewer ↗
-                                    </PanelButton>
+                                      <Icon name="code" />
+                                    </button>
                                   </span>
                                 </div>
                                 <CodePreviewBox
@@ -366,9 +367,12 @@ export function ContextBrowserPane({
                 {rawItemView.body?.title ?? rawItemView.item.label}
               </span>
             </div>
-            <PanelButton onClick={onCopyRawItem} disabled={!rawItemView.body}>
-              {copiedRawItem ? "Copied" : "Copy"}
-            </PanelButton>
+            <CopyButton
+              className="side-panel-btn"
+              source={rawItemView.body}
+              disabled={!rawItemView.body}
+              text={() => rawItemView.body?.content ?? ""}
+            />
           </div>
           <div className="ctx-sec-sub tnum ctx-raw-meta">{rawItemMetadata}</div>
           {rawItemView.loading && <BrowserNote role="status">Loading raw item…</BrowserNote>}

@@ -220,7 +220,7 @@ function ArchiveHeader({
       title={title}
     >
       <span className="events-toggle" aria-hidden="true">
-        ▸
+        <Icon name="chevron" />
       </span>
       <span className="clip ws-group-label">{label}</span>
       {count !== undefined && <span className="ws-group-count">{count}</span>}
@@ -449,7 +449,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
           onClick={() => toggleArchive(g.key)}
         >
           <span className="events-toggle" aria-hidden="true">
-            ▸
+            <Icon name="chevron" />
           </span>
           <span>Archived</span>
           {open && <span className="ws-group-count">{list.length}</span>}
@@ -533,7 +533,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
               }}
             >
               <span className="events-toggle" aria-hidden="true">
-                ▸
+                <Icon name="chevron" />
               </span>
             </button>
           )}
@@ -696,7 +696,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
                 setSearchQuery("");
               }}
             >
-              ×
+              <Icon name="close" />
             </button>
           )}
         </div>

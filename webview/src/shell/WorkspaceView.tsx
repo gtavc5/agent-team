@@ -950,12 +950,13 @@ export const WorkspaceView = memo(function WorkspaceView({
                 activeWs.archivedAt == null &&
                 activeWs.projectLink?.role !== "lead" ? (
                   <button
-                    className="btn-ghost ws-archive-btn"
+                    className="ws-archive-btn"
+                    aria-label="Archive workspace"
                     title="Archive: unload history from memory and stop idle sessions"
                     disabled={isAnyRunning}
                     onClick={() => client.archiveWorkspace(activeWs.id)}
                   >
-                    <Icon name="archive" /> Archive
+                    <Icon name="archive" />
                   </button>
                 ) : null}
               </div>

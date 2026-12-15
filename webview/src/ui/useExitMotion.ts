@@ -1,5 +1,13 @@
 import { useLayoutEffect, type RefObject } from "react";
 
+// CSS minification may rewrite milliseconds as seconds. Web Animations
+// always interprets a numeric duration as milliseconds.
+export function motionMs(style: CSSStyleDeclaration, token: string) {
+  const time = style.getPropertyValue(token).trim();
+  const value = parseFloat(time) || 0;
+  return time.endsWith("ms") ? value : value * 1000;
+}
+
 export const exitPanel = exitRef("--motion-exit", { translate: "0 5px" });
 export const exitPopup = exitRef("--motion-dismiss", { scale: "0.97" });
 
@@ -16,7 +24,7 @@ function exitRef(token: string, end: Keyframe) {
     return () => {
       if (!node.animate || node.closest("[inert]") || !node.getClientRects().length) return;
       const style = getComputedStyle(node);
-      const duration = parseFloat(style.getPropertyValue(token));
+      const duration = motionMs(style, token);
       if (!duration) return;
       const root = document.getElementById("root") ?? document.body;
       const { x, y, width, height } = node.getBoundingClientRect();
