@@ -2,6 +2,8 @@ import type { CallToolRequest, CallToolResult, Tool } from "@modelcontextprotoco
 
 export const EAGER_TOOLS: string[] = [
   "pi_bash",
+  "pi_web_search",
+  "pi_fetch_content",
   "pi_grep",
   "pi_find",
   "pi_ls",

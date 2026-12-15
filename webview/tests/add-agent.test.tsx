@@ -9,7 +9,7 @@ import { useWorkspaceDialogs } from "../src/workspace/useWorkspaceDialogs";
 import { project, workspace } from "./helpers/fixtures";
 
 const opus = "anthropic/claude-opus-5-5";
-const gemini = "google/gemini-4-argon";
+const gemini = "google/gemini-4-carbon";
 const codex = "gpt-6-astra";
 const models: ModelOption[] = [
   { id: opus, label: "Opus", backend: "pi", effortLevels: ["low", "max"] },

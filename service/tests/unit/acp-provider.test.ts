@@ -14,7 +14,12 @@ import {
 import { decodeSessionState } from "../../src/acp-provider/acp/session-state";
 import { completeAntigravityArguments } from "../../src/acp-provider/command-completions";
 import antigravityAcpExtension from "../../src/acp-provider/extension";
-import { FALLBACK_MODELS, projectModels, PROVIDER_ID } from "../../src/acp-provider/models";
+import {
+  costRatesFor,
+  FALLBACK_MODELS,
+  projectModels,
+  PROVIDER_ID,
+} from "../../src/acp-provider/models";
 import { identifyAcpRoots } from "../../src/session/acp/process-exit";
 
 afterEach(() => {
@@ -136,6 +141,7 @@ describe("absorbed ACP provider", () => {
         availableModels: [
           { modelId: "gemini-4-carbon-low", name: "Gemini 4 Carbon (Low)" },
           { modelId: "gemini-4-carbon-high", name: "Gemini 4 Carbon (High)" },
+          { modelId: "gemini-4-neon-medium", name: "Gemini 4 Neon (Medium)" },
         ],
       },
     });
@@ -144,8 +150,24 @@ describe("absorbed ACP provider", () => {
       id: "gemini-4-carbon",
       provider: PROVIDER_ID,
       reasoning: true,
+      cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 0 },
     });
-    expect(FALLBACK_MODELS.length).toBeGreaterThan(0);
+    expect(projected[1]).toMatchObject({
+      id: "gemini-4-neon-medium",
+      reasoning: true,
+      cost: { input: 3, output: 15, cacheRead: 0.15, cacheWrite: 0 },
+      thinkingLevelMap: { low: null, medium: "gemini-4-neon-medium", high: null },
+    });
+    for (const [id, input, output, cacheRead, cacheWrite] of [
+      ["gemini-4-hydrogen-xhigh", 1.5, 7.5, 0.075, 0],
+      ["gemini-2.5-flash-lite", 0.1, 0.4, 0.01, 0],
+      ["claude-opus-5-5", 4, 20, 0.2, 5],
+      ["gemini-4-argon", 0, 0, 0, 0],
+    ] as const) {
+      expect(costRatesFor(id)).toEqual({ input, output, cacheRead, cacheWrite });
+    }
+    expect(FALLBACK_MODELS.map(({ id }) => id)).not.toContain("gemini-4-argon");
+    expect(FALLBACK_MODELS[0]?.id).toBe("gemini-3.8-flash");
 
     expect(
       quotaExhaustion(

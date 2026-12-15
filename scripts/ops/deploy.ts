@@ -22,6 +22,9 @@ const ARTIFACTS =
 const RELEASE_ARTIFACTS = [
   ...ARTIFACTS,
   "pi-extension.mjs",
+  "pi-deepseek-web.mjs",
+  "managed-agents/researcher.md",
+  "managed-agents/evidence-auditor.md",
   "pi-antigravity-acp.mjs",
   "pi-antigravity-acp-sdk.mjs",
   "agy-acp-supervisor.mjs",

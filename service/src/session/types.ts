@@ -164,6 +164,8 @@ export interface SessionConfig {
   piPackages?: string[];
   piExcludePackages?: string[];
   piOffline?: boolean;
+  piWebResearch?: boolean | "auto";
+  piPresetModels?: readonly string[];
   piAcpBindingIdleMs?: number;
   idleRetireSeconds?: number;
   piBinary?: string;

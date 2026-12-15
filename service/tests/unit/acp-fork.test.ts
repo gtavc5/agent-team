@@ -47,6 +47,8 @@ const author = "author";
 const advisor = "advisor";
 const user = { role: "user" as const, content: "author question", timestamp: 1 };
 const question = { role: "user" as const, content: "advisor question", timestamp: 2 };
+const piTool = (name: string) => ({ name, description: name, parameters: Type.Object({}) });
+
 interface Request {
   id: number;
   method: string;
@@ -251,6 +253,48 @@ it("records cold ACP setup once per process, including checkpoint replacements",
   }
 });
 
+it("launches ACP with a native read-only guard and rebuilds bindings when write/edit tools change", async () => {
+  scenario = "warm";
+  requests = [];
+  flags = [];
+  const root = testDirectory("agy-tool-catalog-");
+  const layout = yaatLayout(root);
+  const stub = stubAgy(root);
+  vi.stubEnv("PI_CODING_AGENT_DIR", layout.piHomeDir);
+  vi.stubEnv("YAAT_READ_ONLY", undefined);
+  vi.stubEnv("YAAT_AGY_BIN", stub.YAAT_AGY_BIN);
+  vi.stubEnv("GEMINI_API_KEY", stub.GEMINI_API_KEY);
+  const runtime = new AntigravityRuntime(undefined, "yolo", new AcpSessionStore());
+  const readTools = ["bash", "web_search", "fetch_content"];
+  const cases = [
+    { names: readTools, launches: 1, flag: "1" },
+    { names: readTools, launches: 1, flag: "1" },
+    { names: [...readTools, "write"], launches: 2, flag: undefined },
+    { names: [...readTools, "edit"], launches: 3, flag: undefined },
+    { names: [...readTools, "write", "edit"], launches: 4, flag: undefined },
+    { names: readTools, launches: 5, flag: "1" },
+    { names: [], launches: 6, flag: "1" },
+  ];
+  const messages: Message[] = [];
+  try {
+    runtime.setSessionCwd(author, cwd);
+    for (const { names, launches, flag } of cases) {
+      messages.push({ ...user, timestamp: messages.length });
+      const answer = await runtime
+        .stream(model, { messages, tools: names.map(piTool) }, { sessionId: author })
+        .stream.result();
+      expect(answer.stopReason, answer.errorMessage).toBe("stop");
+      messages.push(answer);
+      expect(flags).toHaveLength(launches);
+      expect(flags.at(-1)).toBe(flag);
+      expect(process.env.YAAT_READ_ONLY).toBeUndefined();
+      expect(requests.filter(({ method }) => method === "session/new")).toHaveLength(launches);
+    }
+  } finally {
+    await runtime.close();
+  }
+});
+
 it.each([
   "warm",
   "fork auth",
@@ -292,7 +336,7 @@ it.each([
   try {
     runtime.setSessionCwd(author, cwd);
     const answer = await runtime
-      .stream(model, { messages: [user] }, { sessionId: author })
+      .stream(model, { messages: [user], tools: [piTool("write")] }, { sessionId: author })
       .stream.result();
     expect(answer.stopReason, answer.errorMessage).toBe("stop");
     if (which === "restore auth") {
@@ -353,6 +397,7 @@ it.each([
           model,
           {
             systemPrompt: "advisor instructions",
+            tools: which === "writable" ? [piTool("edit")] : [],
             messages: [
               which === "edited" ? { ...user, content: "edited question" } : user,
               answer,

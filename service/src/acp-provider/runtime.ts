@@ -1321,6 +1321,8 @@ export class AntigravityRuntime {
       }
       const bridgeEnv = await bridge?.start();
       this.assertSessionEpoch(key, epoch, sessionEpoch);
+      // Judge native write access from Pi's catalog before stdio prunes write/edit.
+      const readOnly = !tools.some(({ name }) => name === "write" || name === "edit");
       connection = this.createConnection(
         sdk,
         {
@@ -1334,7 +1336,7 @@ export class AntigravityRuntime {
         },
         credential,
         mode,
-        bridgeEnv,
+        { ...bridgeEnv, ...(readOnly && { YAAT_READ_ONLY: "1" }) },
       );
       const initialize = await connection.initialize(signal);
       this.assertSessionEpoch(key, epoch, sessionEpoch);
@@ -1856,10 +1858,10 @@ export class AntigravityRuntime {
     options: Omit<AntigravityConnectionOptions, "nativeCli" | "env">,
     credential: AgySession,
     mode: PermissionMode = "default",
-    bridge?: NodeJS.ProcessEnv,
+    childEnv?: NodeJS.ProcessEnv,
   ): AntigravityAcpConnection {
     this.assertActive();
-    const config = { ...options, ...agyLaunch(credential, mode, bridge) };
+    const config = { ...options, ...agyLaunch(credential, mode, childEnv) };
     const connection = this.connectionFactory
       ? this.connectionFactory(config)
       : new sdk.AntigravityAcpConnection(config);

@@ -47,6 +47,7 @@ describe("loadConfig", () => {
     expect(legacy.pi).toEqual({
       enabled: true,
       gemini_pool_priority: ["antigravity-acp", "google-ai-ultra"],
+      web_research: { enabled: "auto" },
     });
     expect(legacy.projects).toEqual({ quota_details_in_context: false });
     expect(legacy.usage.pricing).toEqual({ schedules: [], receipts: [] });
@@ -111,7 +112,7 @@ describe("loadConfig", () => {
     ],
   ] as const)("reads Pi pool priority %j", (priority, expected) => {
     const pi = priority ? { gemini_pool_priority: [...priority] } : {};
-    expect(config({ pi }).pi).toEqual({ enabled: true, gemini_pool_priority: expected });
+    expect(config({ pi }).pi.gemini_pool_priority).toEqual(expected);
   });
 
   it("reads restart settings and mutually exclusive Pi package lists", () => {
@@ -128,6 +129,14 @@ describe("loadConfig", () => {
       "Cannot set both pi.packages and pi.exclude_packages",
     );
     expect(() => config({ pi: { enabled: "false" } })).toThrow("pi.enabled");
+  });
+
+  it.each(["auto", true, false])("reads web research mode %j", (enabled) => {
+    expect(config({ pi: { web_research: { enabled } } }).pi.web_research.enabled).toBe(enabled);
+  });
+
+  it.each(['"yes"', '"false"', "1"])("rejects web research mode %s", (value) => {
+    expect(() => config(`[pi.web_research]\nenabled = ${value}`)).toThrow("pi.web_research");
   });
 
   it("leaves the ACP binding timeout unset unless configured", () => {
@@ -285,36 +294,39 @@ describe("usage pricing config", () => {
     const example = fs.readFileSync(exampleFile, "utf8");
     const pricing = loadUsagePricing(configDir(example.slice(example.indexOf("[usage.pricing]"))));
     expect(config(example).usage.pricing.schedules).toEqual(pricing.schedules);
-    const rows = [
-      ["carbon", "2026-12-01", 4, 0.2, 0, 20],
-      ["argon", "2026-12-01", 4, 0.2, 0, 20],
-      ["neon", "2026-01-01", 3, 0.15, 0, 15],
-      ["carbon", "2026-01-01", 2, 0.1, 0, 10],
-      ["argon", "2026-01-01", 2, 0.1, 0, 10],
-      ["hydrogen", "2026-01-01", 1.5, 0.075, 0, 7.5],
+    const gemini4 = [
+      ["gemini-4-carbon", "2026-12-01", 4, 0.2, 0, 20],
+      ["gemini-4-neon", "2026-01-01", 3, 0.15, 0, 15],
+      ["gemini-4-carbon", "2026-01-01", 2, 0.1, 0, 10],
+      ["gemini-4-hydrogen", "2026-01-01", 1.5, 0.075, 0, 7.5],
     ] as const;
-    expect(pricing.schedules).toHaveLength(rows.length);
-    for (const [index, [name, asOf, ...rates]] of rows.entries()) {
-      const obs = {
-        ...usageObservation,
-        model: `gemini-4-${name}`,
-        timestamp: Date.parse(asOf),
-        channel: "antigravity-acp",
-        input: 0,
-        cacheRead: 0,
-        cacheWrite: 0,
-        output: 0,
-      };
-      expect(pricing.schedules[index]).toMatchObject({
-        channel: obs.channel,
-        model: obs.model,
-        effective: asOf,
-      });
-      expect(
-        ["input", "cacheRead", "cacheWrite", "output"].map((key) =>
-          channelEstimate({ ...obs, [key]: 1_000_000 }, pricing),
-        ),
-      ).toEqual(rates.map((usd) => ({ kind: "channel-estimate", usd, asOf })));
+    const channels = {
+      "antigravity-acp": [
+        ...gemini4,
+        ["gemini-2.5-flash-lite", "2026-01-01", 0.1, 0.01, 0, 0.4],
+        ["claude-opus-5-5", "2026-01-01", 4, 0.2, 5, 20],
+      ],
+      "google-ai-ultra": gemini4,
+    } as const;
+    expect(pricing.schedules).toHaveLength(Object.values(channels).flat().length);
+    for (const [channel, rows] of Object.entries(channels)) {
+      for (const [model, asOf, ...rates] of rows) {
+        const obs = {
+          ...usageObservation,
+          model,
+          timestamp: Date.parse(asOf),
+          channel,
+          input: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          output: 0,
+        };
+        expect(
+          ["input", "cacheRead", "cacheWrite", "output"].map((key) =>
+            channelEstimate({ ...obs, [key]: 1_000_000 }, pricing),
+          ),
+        ).toEqual(rates.map((usd) => ({ kind: "channel-estimate", usd, asOf })));
+      }
     }
   });
 });

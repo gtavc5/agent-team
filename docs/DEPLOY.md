@@ -45,6 +45,23 @@ After building, you can diagnose an instance even if the service did not start:
 
 `doctor` uses the instance's Node pin and the current release (or `dist/` before the first staged deployment). It reads configuration and local startup inputs and exits nonzero on a startup blocker. Optional ACP profile, runtime and local credential problems are reported separately and do not block panel startup. The offline check starts no backend or provider extension, makes no network or quota calls, and does not write to the instance or host profiles. Remote authorization and the live model catalog are unverified offline. Use the panel report to see the running instance's model discovery and to compare its `systemd --user` or `launchd` environment with the terminal's.
 
+### Optional Pi web research
+
+With `pi-subagents` installed, Pi sessions can delegate public research to `researcher` and citation checks to `evidence-auditor`. The bundled agents have only `read`, `web_search` and `fetch_content`. Web tools send queries and URLs to DeepSeek. [Standalone Search & Fetch](https://api-docs.deepseek.com/guides/search/) cost ¥5 per 1,000 successful non-empty requests, separate from model usage. Native Codex is unaffected.
+
+`[pi.web_research] enabled = "auto"` checks Pi's stored `deepseek` credential, then the provider key in `models.json`, then `DEEPSEEK_API_KEY` in the service environment, independently of `enabledModels`. A stored credential takes priority even if invalid. The check does not execute `!` commands; Pi resolves the key at runtime. Set `enabled = true` to advertise without a detected key or `false` to opt out. User and project agents take precedence and remain available when opted out. YAAT reloads the setting without a service restart and updates the managed home on the next Pi launch. Reopen existing Pi sessions to refresh discovery.
+
+YAAT sets the following Pi subagent defaults only when `[[agent_presets]]` includes the exact model ID:
+
+| Subagent                                   | Preset model ID                     | Default effort |
+| ------------------------------------------ | ----------------------------------- | -------------- |
+| `scout`                                    | `openai-codex/gpt-6.3-astra`        | `low`          |
+| `worker`                                   | `openai-codex/gpt-6.2-sol`          | `medium`       |
+| `reviewer`                                 | `deepseek/deepseek-flash`           | `high`         |
+| `researcher` (managed web research active) | `antigravity-acp/gemini-4-hydrogen` | `xhigh`        |
+
+Host Pi `subagents.agentOverrides` take precedence field by field. YAAT sets no override for `oracle` or `evidence-auditor`.
+
 ### Optional Antigravity ACP runtime
 
 YAAT uses the official `agy acp` CLI through its bundled Pi provider. It does not install or upgrade `agy`. If `agy` is missing or too old, other configured providers remain usable.
@@ -76,7 +93,7 @@ The stdio bridge exposes deferred panel tools through `pi_panel_tool` with `desc
 
 Keep `pi_subagent` eager for reporting workers, including isolated reporting workers, when offered. Fold it for other roles, including Lead. Fold `pi_bg_wait`, `pi_subagent_supervisor`, and optional `pi_schedule_message` across roles. Tool signatures retain array element types, for example `tasks?: string[]` in `write_item`. `write_item` remains deferred for reporting workers and eager for Lead.
 
-Prune `pi_read`, `pi_edit`, and `pi_write` on ACP, plus `pi_contact_supervisor` on non-subagent parents. Keep `pi_bash`, `pi_grep`, and core panel tools eager when the role offers them. Historical calls to retired actions remain expandable generic tool cards.
+Prune `pi_read`, `pi_edit`, and `pi_write` on ACP, plus `pi_contact_supervisor` on non-subagent parents. Keep `pi_bash`, `pi_grep`, `pi_web_search`, `pi_fetch_content` and core panel tools eager when the role offers them. If Pi grants neither `write` nor `edit`, the `agy` child runs with the native read-only guard. This also applies to agents allowed to use `pi_bash`; the guard does not sandbox Pi-granted tools. Historical calls to retired actions remain expandable generic tool cards.
 
 #### Built-in CCPA proxy
 

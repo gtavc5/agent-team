@@ -58,6 +58,7 @@ export interface PiConfig {
   packages?: string[];
   exclude_packages?: string[];
   offline?: boolean;
+  web_research: { enabled: boolean | "auto" };
 }
 
 // The model, and its effort, a new project's lead runs on, and the workers
@@ -216,9 +217,7 @@ export interface AppConfig {
   pi: PiConfig;
 }
 
-function readPi(value: unknown): PiConfig {
-  if (value === undefined)
-    return { enabled: true, gemini_pool_priority: [...DEFAULT_GEMINI_POOL_PRIORITY] };
+function readPi(value: unknown = {}): PiConfig {
   if (!value || typeof value !== "object" || Array.isArray(value))
     throw new RuntimeConfigError("[pi] must be a table");
   const raw = value as Record<string, unknown>;
@@ -239,8 +238,14 @@ function readPi(value: unknown): PiConfig {
   if (raw.offline !== undefined && typeof raw.offline !== "boolean")
     throw new RuntimeConfigError("pi.offline must be a boolean");
   const acp = readAcp(raw.acp);
+  const web_research = readSection(
+    z.object({ enabled: z.union([z.boolean(), z.literal("auto")]).default("auto") }),
+    raw.web_research ?? {},
+    "pi.web_research",
+  );
   return {
     enabled,
+    web_research,
     gemini_pool_priority,
     ...(acp !== undefined && { acp }),
     ...(packages !== undefined && { packages }),

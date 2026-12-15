@@ -130,6 +130,11 @@ it("uses static private configuration and passes binding credentials only to the
   expect(launch.env).toMatchObject({ ...bridge, GEMINI_HOME: home });
   expect(launch.nativeCli.args).toContain("--dangerously-skip-permissions");
   expect(agyLaunch(session, "default").env.YAAT_MCP_BRIDGE_TOKEN).toBeUndefined();
+  vi.stubEnv("YAAT_READ_ONLY", "1");
+  onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+  expect(agyLaunch(session, "default", bridge).env.YAAT_READ_ONLY).toBe("1");
   const config = path.join(home, "config");
   const mcp = fs.readFileSync(path.join(config, "mcp_config.json"), "utf8");
   const hooks = fs.readFileSync(path.join(config, "hooks.json"), "utf8");
@@ -139,7 +144,11 @@ it("uses static private configuration and passes binding credentials only to the
         command: process.execPath,
         args: [path.join(dist, "agy-mcp-stdio.mjs")],
         timeoutSeconds: 1800,
-        tools: { pi_panel_tool: { eager: true } },
+        tools: {
+          pi_panel_tool: { eager: true },
+          pi_web_search: { eager: true },
+          pi_fetch_content: { eager: true },
+        },
       },
     },
   });

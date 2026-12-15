@@ -77,6 +77,9 @@ const builds = [
     ...common,
     entryPoints: {
       "pi-extension": "src/session/pi-extension.ts",
+      "pi-deepseek-web": "src/session/pi-deepseek-web.ts",
+      "managed-agents/researcher": "src/session/managed-agents/researcher.md",
+      "managed-agents/evidence-auditor": "src/session/managed-agents/evidence-auditor.md",
       "pi-bash-timeout": "src/session/pi-bash-timeout.ts",
       "pi-compact-low": "src/session/pi-compact-low.ts",
       "pi-transient-retry": "src/session/pi-transient-retry.ts",
@@ -88,6 +91,7 @@ const builds = [
     format: "esm",
     external: ["@earendil-works/pi-ai", "@earendil-works/pi-coding-agent"],
     outExtension: { ".js": ".mjs" },
+    loader: { ".md": "copy" },
     plugins: [releaseMarker("pi-extension")],
   },
   {

@@ -25,7 +25,7 @@ function denialReason(): string | undefined {
     return "Invalid YAAT tool hook input.";
   }
   if (process.env.YAAT_READ_ONLY === "1") {
-    // The Pi bridge gets its own already-filtered read-only catalog from YAAT.
+    // The Pi bridge enforces its own active tool catalog; this guard restricts native tools.
     if (!readOnly.has(name) && !name.startsWith("mcp_pi-bridge_")) {
       return "Tool is unavailable in read-only YAAT sessions.";
     }

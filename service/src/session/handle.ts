@@ -174,7 +174,12 @@ export interface HostSessionHandle extends EventEmitter {
   setPiConfig?(
     config: Pick<
       SessionConfig,
-      "piPackages" | "piExcludePackages" | "piOffline" | "piAcpBindingIdleMs"
+      | "piPackages"
+      | "piExcludePackages"
+      | "piOffline"
+      | "piWebResearch"
+      | "piPresetModels"
+      | "piAcpBindingIdleMs"
     >,
   ): void;
   stopTask?(taskId: string): Promise<void>;
