@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import { availableParallelism, totalmem } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { fastFiles, mixedFiles, offlinePiJourneys } from "./test-tiers.mjs";
+import { fastFiles, offlinePiJourneys } from "./test-tiers.mjs";
 import { entryHint, isCI, rerunCommand, useNativeReporter } from "./test-reporter.mjs";
 import {
   browserWorkers,
@@ -154,19 +154,12 @@ async function runRoot() {
       if (args.length) throw new Error("Use npm run test:slow without filters.");
       const stabilityE2e = async () => (await buildWebview()) || localJourneys();
       const exclude = (globs) => globs.map((glob) => `--exclude=${glob}`);
-      const remainingUnits = async (workspace) => {
-        const whole = fastFiles[workspace];
-        const mixed = mixedFiles[workspace];
-        return (
-          (await workspaceRun(workspace, "unit", [workerFlag, ...exclude([...whole, ...mixed])])) ||
-          workspaceRun(workspace, "unit", [
-            workerFlag,
-            "--config=vitest.fast.config.mjs",
-            ...exclude(whole),
-            "--tagsFilter=mixed-tier and !fast",
-          ])
-        );
-      };
+      const remainingUnits = (workspace) =>
+        workspaceRun(workspace, "unit", [
+          workerFlag,
+          ...exclude(fastFiles[workspace]),
+          "--tagsFilter=!mixed-tier or !fast",
+        ]);
       const units = () =>
         pools(
           () => remainingUnits("service"),
@@ -225,8 +218,7 @@ async function runRoot() {
           {
             name: "service:unit",
             slots: workers,
-            run: () =>
-              workspaceRun("service", "unit", [workerFlag, "--tagsFilter=!shutdown-stress"]),
+            run: () => workspaceRun("service", "unit", [workerFlag]),
           },
           {
             name: "webview:unit",

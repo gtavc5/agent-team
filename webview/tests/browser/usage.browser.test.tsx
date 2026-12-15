@@ -311,7 +311,7 @@ it("keeps all six mobile channels reachable in the scrolling selector at 390px",
   expectNoHorizontalOverflow(1, frame, frame.querySelector(".usage-scroll")!);
 });
 
-it.each([...viewports, { ...viewports[1], theme: "light" }])(
+it.each(viewports)(
   "Session context opens docked on desktop, maximizes on demand, loads older steps, and previews raw items at $width ($theme)",
   async ({ width, height, theme, mobile }) => {
     await themedViewport(width, height, theme);

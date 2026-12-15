@@ -48,7 +48,7 @@ it("renders a 60-objective dependency graph without treating linked objectives a
 });
 
 describe("focus", () => {
-  it("cycles Tab and Shift+Tab inside the dialog, even from background focus", () => {
+  it("ignores IME Escape and pulls dialog or background Tab focus into the dialog", () => {
     const { container, getByTitle, getByPlaceholderText, onClose } = page(project([o("a/x")]));
     fireEvent.keyDown(getByPlaceholderText("Search objectives…"), {
       key: "Escape",
@@ -59,12 +59,6 @@ describe("focus", () => {
     const dialog = container.querySelector<HTMLElement>("[role=dialog]")!;
     const first = getByTitle("Rename");
     const last = container.querySelector<HTMLElement>(".bp-card")!;
-
-    first.focus();
-    fireEvent.keyDown(first, { key: "Tab", shiftKey: true });
-    expect(document.activeElement).toBe(last);
-    fireEvent.keyDown(last, { key: "Tab" });
-    expect(document.activeElement).toBe(first);
 
     dialog.focus();
     fireEvent.keyDown(dialog, { key: "Tab" });

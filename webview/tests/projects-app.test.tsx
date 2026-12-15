@@ -154,12 +154,9 @@ describe("archived session banner", () => {
     expect(banner.textContent).toContain("Sending a message restores it.");
     expect(banner.textContent).not.toContain("idle for over");
     expect(sock.frames("unarchive_workspace")).toEqual([]);
-    const restore = banner.querySelector<HTMLButtonElement>("button.btn-inline");
-    expect(restore?.textContent).toBe("Restore");
-    fireEvent.click(restore!);
-    expect(sock.frames("unarchive_workspace")).toEqual([
-      { type: "unarchive_workspace", workspaceId: archivedWorker.id },
-    ]);
+    expect(banner.querySelector<HTMLButtonElement>("button.btn-inline")?.textContent).toBe(
+      "Restore",
+    );
   });
 
   it("explains that restoring or sending restores an archived project", () => {

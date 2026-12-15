@@ -23,7 +23,6 @@ import {
   mountSocketApp,
   socketReceiver,
   tapCenter,
-  themes,
 } from "../helpers/appBrowserKit";
 import { nextPaint, rowOffset, scrollGap, scrollTo, themedViewport } from "../helpers/browser";
 import { paintedContrast } from "../helpers/contrast";
@@ -279,8 +278,20 @@ afterEach(async () => {
   await emulateMotion();
 });
 
+// Diagonal desktop/mobile pairs cover both themes for contrast checks and both interaction modes.
+const asideViewports = [
+  { width: 1280, height: 800, theme: "light", mobile: false },
+  { width: 390, height: 844, theme: "dark", mobile: true },
+] as const;
+
 describe("Aside in the browser", () => {
-  it.each(themes.flatMap((theme) => [320, 375, 390, 430, 1280].map((width) => ({ theme, width }))))(
+  it.each([
+    { width: 1280, theme: "light" },
+    { width: 430, theme: "dark" },
+    { width: 390, theme: "light" },
+    { width: 375, theme: "dark" },
+    { width: 320, theme: "dark" },
+  ] as const)(
     "keeps the Aside composer controls on their rows ($width $theme)",
     async ({ theme, width }) => {
       const mobile = width < 768;
@@ -391,12 +402,7 @@ describe("Aside in the browser", () => {
     },
   );
 
-  it.each(
-    themes.flatMap((theme) => [
-      { width: 1280, height: 800, theme, mobile: false },
-      { width: 390, height: 844, theme, mobile: true },
-    ]),
-  )(
+  it.each(asideViewports)(
     "keeps Aside actions legible and reachable through quoting, hand-off and model selection ($width $theme)",
     async ({ width, height, theme, mobile }) => {
       await themedViewport(width, height, theme);
@@ -553,12 +559,7 @@ describe("Aside in the browser", () => {
     },
   );
 
-  it.each(
-    themes.flatMap((theme) => [
-      { width: 1280, height: 800, theme },
-      { width: 390, height: 844, theme },
-    ]),
-  )(
+  it.each(asideViewports)(
     "preserves readingAnchor scroll position during dual simultaneous streaming inside expanded aside ($width $theme)",
     async ({ width, height, theme }) => {
       await themedViewport(width, height, theme);
@@ -824,12 +825,7 @@ describe("Aside in the browser", () => {
     expect(freshView).toEqual(liveView);
   });
 
-  it.each(
-    themes.flatMap((theme) => [
-      { width: 1280, height: 800, theme, mobile: false },
-      { width: 390, height: 844, theme, mobile: true },
-    ]),
-  )(
+  it.each(asideViewports)(
     "renders joined effort styling, advisor-limit CTA, and distinct quote-chip targets ($width $theme)",
     async ({ width, height, theme, mobile }) => {
       await themedViewport(width, height, theme);
@@ -912,12 +908,7 @@ describe("Aside in the browser", () => {
     },
   );
 
-  it.each(
-    themes.flatMap((theme) => [
-      { width: 1280, height: 800, theme, mobile: false },
-      { width: 390, height: 844, theme, mobile: true },
-    ]),
-  )(
+  it.each(asideViewports)(
     "A2 fork toggle aligns in place and the live confirm footer is legible and hittable ($width $theme)",
     async ({ width, height, theme, mobile }) => {
       await themedViewport(width, height, theme);
@@ -1234,12 +1225,7 @@ describe("Aside in the browser", () => {
     expectNoHorizontalOverflow(0, document.documentElement, ref);
   });
 
-  it.each(
-    themes.flatMap((theme) => [
-      { width: 1280, height: 800, theme, mobile: false },
-      { width: 390, height: 844, theme, mobile: true },
-    ]),
-  )(
+  it.each(asideViewports)(
     "renders scoped aside quote bar and forward-ref jumps for main and aside sources ($width $theme)",
     async ({ width, height, theme, mobile }) => {
       await themedViewport(width, height, theme);

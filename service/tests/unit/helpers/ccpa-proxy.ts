@@ -21,7 +21,12 @@ export async function proxyFixture(
   const port = await listenOnLoopback(origin);
   onTestFinished(() => closeLoopback(origin));
   const upstreamUrl = `${typeof handler === "function" ? "http" : "https"}://127.0.0.1:${port}`;
-  const proxy = await startCcpaProxy({ baseDir, upstreamUrl, ...opts });
+  const proxy = await startCcpaProxy({
+    baseDir,
+    upstreamUrl,
+    retryBackoffMs: [1, 5],
+    ...opts,
+  });
   let closing: Promise<void> | undefined;
   const close = () => (closing ??= proxy.close());
   onTestFinished(close);

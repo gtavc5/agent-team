@@ -5,7 +5,6 @@ import { join } from "node:path";
 import {
   chromium,
   type Browser,
-  type BrowserContext,
   type BrowserContextOptions,
   type ConsoleMessage,
   type Page,
@@ -40,54 +39,95 @@ afterAll(async () => {
   await browser?.close();
 });
 
+export interface DemoFixture {
+  dir: string;
+  seed: SeedDemoResult;
+  server: Server;
+  origin: string;
+  withPage(options: PageOptions, run: (page: Page) => Promise<void>): Promise<void>;
+  close(): Promise<void>;
+}
+
+export async function startDemoFixture(prefix: string, prepare?: Prepare): Promise<DemoFixture> {
+  ensureWebviewBuilt();
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+  const previousHost = process.env.AGENT_TEAM_HOST;
+  let server: Server | undefined;
+  let origin: string;
+  let seed: SeedDemoResult;
+  try {
+    seed = seedDemo(dir, { quiet: true, writeConfig: true, lightweightRepo: true });
+    prepare?.(dir, seed);
+    closeHistory(dir);
+    process.env.AGENT_TEAM_HOST = "127.0.0.1";
+    server = new Server(0, dir, join(__dirname, "../../../dist/webview"));
+    origin = `http://127.0.0.1:${await server.listening}`;
+  } catch (error) {
+    try {
+      await server?.close();
+    } finally {
+      closeHistory(dir);
+      await rm(dir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+    }
+    throw error;
+  } finally {
+    if (previousHost === undefined) delete process.env.AGENT_TEAM_HOST;
+    else process.env.AGENT_TEAM_HOST = previousHost;
+  }
+
+  let closed = false;
+  return {
+    dir,
+    seed,
+    server,
+    origin,
+    async withPage({ timeout, ignoreConsoleError, ...options }, run) {
+      const browser = await acquireBrowser();
+      const context = await browser.newContext(options);
+      try {
+        const errors: string[] = [];
+        context.on("page", (page) => {
+          page.on("console", (message) => {
+            if (message.type() === "error" && !ignoreConsoleError?.(message, origin))
+              errors.push(message.text());
+          });
+          page.on("pageerror", (error) => errors.push(error.message));
+        });
+        const page = await context.newPage();
+        page.setDefaultTimeout(timeout);
+        await run(page);
+        expect(errors, "Chromium errors").toEqual([]);
+      } finally {
+        await context.close();
+      }
+    },
+    async close() {
+      if (closed) return;
+      closed = true;
+      try {
+        await server.close();
+      } finally {
+        closeHistory(dir);
+        // A Git child can still hold its working directory after close() on Windows.
+        await rm(dir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+      }
+    },
+  };
+}
+
 export async function runDemoJourney(
   prefix: string,
-  { timeout, ignoreConsoleError, ...options }: PageOptions,
+  options: PageOptions,
   run: (
     page: Page,
     fixture: { dir: string; seed: SeedDemoResult; server: Server; origin: string },
   ) => Promise<void>,
   prepare?: Prepare,
 ) {
-  ensureWebviewBuilt();
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
-  const previousHost = process.env.AGENT_TEAM_HOST;
-  let server: Server | undefined;
-  let context: BrowserContext | undefined;
+  const fixture = await startDemoFixture(prefix, prepare);
   try {
-    const seed = seedDemo(dir, { quiet: true, writeConfig: true, lightweightRepo: true });
-    prepare?.(dir, seed);
-    closeHistory(dir);
-    process.env.AGENT_TEAM_HOST = "127.0.0.1";
-    server = new Server(0, dir, join(__dirname, "../../../dist/webview"));
-    const origin = `http://127.0.0.1:${await server.listening}`;
-    const browser = await acquireBrowser();
-    context = await browser.newContext(options);
-    const errors: string[] = [];
-    context.on("page", (page) => {
-      page.on("console", (message) => {
-        if (message.type() === "error" && !ignoreConsoleError?.(message, origin))
-          errors.push(message.text());
-      });
-      page.on("pageerror", (error) => errors.push(error.message));
-    });
-    const page = await context.newPage();
-    page.setDefaultTimeout(timeout);
-    await run(page, { dir, seed, server, origin });
-    expect(errors, "Chromium errors").toEqual([]);
+    await fixture.withPage(options, (page) => run(page, fixture));
   } finally {
-    try {
-      await context?.close();
-    } finally {
-      try {
-        await server?.close();
-      } finally {
-        if (previousHost === undefined) delete process.env.AGENT_TEAM_HOST;
-        else process.env.AGENT_TEAM_HOST = previousHost;
-        closeHistory(dir);
-        // A Git child can still hold its working directory after close() on Windows.
-        await rm(dir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
-      }
-    }
+    await fixture.close();
   }
 }

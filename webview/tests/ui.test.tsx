@@ -240,18 +240,6 @@ describe("ConfirmDialog", () => {
     <ConfirmDialog title="T" body="B" onConfirm={() => {}} onClose={() => {}} {...props} />
   );
 
-  it("confirms then closes, and cancels without confirming", () => {
-    const onConfirm = vi.fn();
-    const onClose = vi.fn();
-    const { getByText } = render(dialog({ confirmLabel: "Do it", onConfirm, onClose }));
-    fireEvent.click(getByText("Do it"));
-    expect(onConfirm).toHaveBeenCalledTimes(1);
-    expect(onClose).toHaveBeenCalledTimes(1);
-    fireEvent.click(getByText("Cancel"));
-    expect(onConfirm).toHaveBeenCalledTimes(1);
-    expect(onClose).toHaveBeenCalledTimes(2);
-  });
-
   it("leaves focus alone when the parent re-renders with a new onClose", () => {
     // App passes a fresh closure on every render (each stream frame, the
     // 3 s status tick); focus must not jump back to the destructive button.

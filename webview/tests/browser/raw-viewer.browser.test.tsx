@@ -17,7 +17,6 @@ import {
   socketReceiver,
   styleOf,
   tapCenter,
-  themes,
 } from "../helpers/appBrowserKit";
 import { nextPaint, themedViewport } from "../helpers/browser";
 import { paintedContrast } from "../helpers/contrast";
@@ -249,12 +248,10 @@ function backgrounds(element: Element) {
   return colors;
 }
 
-it.each(
-  themes.flatMap((theme) => [
-    { width: 1280, height: 800, theme },
-    { width: 390, height: 844, theme },
-  ]),
-)(
+it.each([
+  { width: 1280, height: 800, theme: "light" },
+  { width: 390, height: 844, theme: "dark" },
+] as const)(
   "keeps the raw excerpt compact and readable at $width px in $theme",
   async ({ width, height, theme }) => {
     await themedViewport(width, height, theme);

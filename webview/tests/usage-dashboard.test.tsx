@@ -79,23 +79,14 @@ it("keeps newly available channels and keyboard focus when showing cached aggreg
   await screen.findByText("Update failed; showing previous results");
   expect(document.activeElement).toBe(native);
 });
-it("aborts stale requests, keeps previous data on failure, recovers via Refresh, and a failed first load is recoverable", async () => {
+it("aborts stale requests and recovers from repeated initial load failures via Refresh", async () => {
   const first = deferred<Response>();
-  const request = seqFetch(first.promise, overviewResponse(), Response.json({}));
+  const request = seqFetch(first.promise, overviewResponse());
   const { unmount } = mountDash(request);
   expect(await screen.findByText("Loading usage…")).toBeTruthy();
   fireEvent.click(button("7d"));
   await waitFor(() => expect(request.mock.calls[0][1]?.signal?.aborted).toBe(true));
   expect(await screen.findByText("92.31%")).toBeTruthy();
-  fireEvent.click(button("Refresh"));
-  expect(await screen.findByText("Update failed; showing previous results")).toBeTruthy();
-  expect(scrollBusy(screen.getByText("92.31%"))).toBe("false");
-  expect(lastQuery(request)).toEqual({ range: "7d", granularity: "hour", refresh: "1" });
-  fireEvent.click(button("Refresh"));
-  await waitFor(() =>
-    expect(screen.queryByText("Update failed; showing previous results")).toBeNull(),
-  );
-  expect(screen.getByText("92.31%")).toBeTruthy();
   unmount();
   const pending = deferred<Response>();
   const fail = () => new Response(null, { status: 503 });

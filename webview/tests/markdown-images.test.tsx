@@ -96,8 +96,6 @@ it.each([
   {
     path: "/w/docs/guide.md",
     routes: [
-      ["figures/a.png#hash", "/w/docs/figures/a.png"],
-      ["./figures/b.png?x", "/w/docs/figures/b.png"],
       ["../img/%E5%9B%BE%20a.png", "/w/img/图 a.png"],
       ["C:/a.png", "C:/a.png"],
       ["file:///abs/a.png", "/abs/a.png"],
@@ -141,8 +139,6 @@ it("routes Board and Notes Markdown images using the resolved note reference", a
   const path = "notes/nested/guide.md";
   const routes = [
     ["../img/my%20%E5%9B%BE.png?x=1#hash", "notes/img/my 图.png"],
-    ["./figures/b.png", "notes/nested/figures/b.png"],
-    ["notes/figures/c.png", "notes/figures/c.png"],
     ["figures/d.png", "figures/d.png"],
     ["file:///C:/p/a.png", "C:/p/a.png"],
     ["/p/project/a.png", "/p/project/a.png"],

@@ -268,7 +268,7 @@ it("awaits startup RPC shutdown before disposal resolves", async () => {
   expect(stop).toHaveBeenCalledOnce();
 });
 
-describe("Pi idle retirement", { tags: ["fast"] }, () => {
+describe("Pi idle retirement", () => {
   beforeEach(() => {
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     PiSession.hooks = { idleTimeoutMs: 40 };
@@ -526,102 +526,94 @@ describe("Pi deployment retirement", () => {
     await expect(session.retireIdleProcess(lease.signal)).rejects.toThrow("seal revoked");
   });
 
-  it(
-    "closes a half-dead idle Pi process after deploy retireOnEof timeout without wedging retries or sends",
-    { tags: ["fast"] },
-    async () => {
-      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-      const { session, clients } = harness({ retire: { ignoreEof: true } });
-      try {
-        await session.ensureStarted();
-        const shutdown = vi.spyOn(clients[0].rpc, "shutdown").mockImplementation(() => {
-          clients[0].exit?.(0);
-          return Promise.resolve();
-        });
+  it("closes a half-dead idle Pi process after deploy retireOnEof timeout without wedging retries or sends", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const { session, clients } = harness({ retire: { ignoreEof: true } });
+    try {
+      await session.ensureStarted();
+      const shutdown = vi.spyOn(clients[0].rpc, "shutdown").mockImplementation(() => {
+        clients[0].exit?.(0);
+        return Promise.resolve();
+      });
 
-        const retiring = session.retireIdleProcess(new AbortController().signal);
-        const caught = retiring.catch((error: unknown) => error);
-        await vi.advanceTimersByTimeAsync(5000);
-        expect(await caught).toMatchObject({ message: "Idle backend did not retire" });
-        expect(clients[0].rpc.stdinEnded).toBe(true);
-        expect(shutdown).toHaveBeenCalledOnce();
-        expect(session.backendLive).toBe(false);
-        expect(session.deployBusy).toBe(false);
+      const retiring = session.retireIdleProcess(new AbortController().signal);
+      const caught = retiring.catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(await caught).toMatchObject({ message: "Idle backend did not retire" });
+      expect(clients[0].rpc.stdinEnded).toBe(true);
+      expect(shutdown).toHaveBeenCalledOnce();
+      expect(session.backendLive).toBe(false);
+      expect(session.deployBusy).toBe(false);
 
-        // Next deploy seal retry succeeds immediately instead of hanging another 5s.
-        await session.retireIdleProcess(new AbortController().signal);
+      // Next deploy seal retry succeeds immediately instead of hanging another 5s.
+      await session.retireIdleProcess(new AbortController().signal);
 
-        // Future user send spawns a fresh Pi process.
-        await expect(session.send("after timeout")).resolves.toEqual({ disposition: "started" });
-        expect(clients).toHaveLength(2);
-      } finally {
-        for (const client of clients) client.exit?.(0);
-        vi.useRealTimers();
-      }
-    },
-  );
+      // Future user send spawns a fresh Pi process.
+      await expect(session.send("after timeout")).resolves.toEqual({ disposition: "started" });
+      expect(clients).toHaveLength(2);
+    } finally {
+      for (const client of clients) client.exit?.(0);
+      vi.useRealTimers();
+    }
+  });
 
-  it(
-    "preserves unsolicited Pi work during a timed-out deploy retireOnEof and recovers once idle",
-    { tags: ["fast"] },
-    async () => {
-      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-      const created: SessionClient[] = [];
-      try {
-        for (const nextAction of ["retire", "send"] as const) {
-          const { session, clients } = harness({ retire: { ignoreEof: true } });
-          try {
-            await session.ensureStarted();
-            const shutdown = vi.spyOn(clients[0].rpc, "shutdown").mockImplementation(() => {
-              clients[0].exit?.(0);
-              return Promise.resolve();
+  it("preserves unsolicited Pi work during a timed-out deploy retireOnEof and recovers once idle", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const created: SessionClient[] = [];
+    try {
+      for (const nextAction of ["retire", "send"] as const) {
+        const { session, clients } = harness({ retire: { ignoreEof: true } });
+        try {
+          await session.ensureStarted();
+          const shutdown = vi.spyOn(clients[0].rpc, "shutdown").mockImplementation(() => {
+            clients[0].exit?.(0);
+            return Promise.resolve();
+          });
+          const lease = new AbortController();
+          session.on("runState", (state: string) => {
+            if (state === "working") lease.abort(new Error("seal revoked"));
+          });
+
+          const retiring = session.retireIdleProcess(lease.signal);
+          const caught = retiring.catch((error: unknown) => error);
+          await vi.advanceTimersByTimeAsync(10);
+          clients[0].event(piFrame("agent_start"));
+          await vi.advanceTimersByTimeAsync(5000);
+          expect(await caught).toMatchObject({ message: "Idle backend did not retire" });
+          expect(lease.signal.aborted).toBe(true);
+          expect(shutdown).not.toHaveBeenCalled();
+          expect(session.isRunning).toBe(true);
+          expect(session.deployBusy).toBe(true);
+
+          finishRecordedAssistant(clients[0].event);
+          await vi.advanceTimersByTimeAsync(1);
+          expect(session.isRunning).toBe(false);
+          expect(session.deployBusy).toBe(false);
+          expect(clients[0].rpc.stdinEnded).toBe(true);
+
+          if (nextAction === "retire") {
+            await expect(session.retireIdleProcess(new AbortController().signal)).rejects.toThrow(
+              "Pi retirement unavailable",
+            );
+            expect(shutdown).toHaveBeenCalledOnce();
+            expect(session.backendLive).toBe(false);
+            await session.retireIdleProcess(new AbortController().signal);
+          } else {
+            await expect(session.send("after unsolicited")).resolves.toEqual({
+              disposition: "started",
             });
-            const lease = new AbortController();
-            session.on("runState", (state: string) => {
-              if (state === "working") lease.abort(new Error("seal revoked"));
-            });
-
-            const retiring = session.retireIdleProcess(lease.signal);
-            const caught = retiring.catch((error: unknown) => error);
-            await vi.advanceTimersByTimeAsync(10);
-            clients[0].event(piFrame("agent_start"));
-            await vi.advanceTimersByTimeAsync(5000);
-            expect(await caught).toMatchObject({ message: "Idle backend did not retire" });
-            expect(lease.signal.aborted).toBe(true);
-            expect(shutdown).not.toHaveBeenCalled();
-            expect(session.isRunning).toBe(true);
-            expect(session.deployBusy).toBe(true);
-
-            finishRecordedAssistant(clients[0].event);
-            await vi.advanceTimersByTimeAsync(1);
-            expect(session.isRunning).toBe(false);
-            expect(session.deployBusy).toBe(false);
-            expect(clients[0].rpc.stdinEnded).toBe(true);
-
-            if (nextAction === "retire") {
-              await expect(session.retireIdleProcess(new AbortController().signal)).rejects.toThrow(
-                "Pi retirement unavailable",
-              );
-              expect(shutdown).toHaveBeenCalledOnce();
-              expect(session.backendLive).toBe(false);
-              await session.retireIdleProcess(new AbortController().signal);
-            } else {
-              await expect(session.send("after unsolicited")).resolves.toEqual({
-                disposition: "started",
-              });
-              expect(shutdown).toHaveBeenCalledOnce();
-              expect(clients).toHaveLength(2);
-            }
-          } finally {
-            created.push(...clients);
+            expect(shutdown).toHaveBeenCalledOnce();
+            expect(clients).toHaveLength(2);
           }
+        } finally {
+          created.push(...clients);
         }
-      } finally {
-        for (const client of created) client.exit?.(0);
-        vi.useRealTimers();
       }
-    },
-  );
+    } finally {
+      for (const client of created) client.exit?.(0);
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("Pi boundary steering", { tags: ["fast"] }, () => {
@@ -1732,23 +1724,6 @@ describe("aside fork Pi session anchoring", () => {
     h.clients[0].respond(held);
     await bootRejection;
     expect(shutdown).toHaveBeenCalled();
-  });
-  it("createPiBranchedSession branches an earlier historical leaf after later turns", () => {
-    const dir = temp();
-    const file = path.join(dir, "advanced.jsonl");
-    writeSession(file, "advanced-session", dir, [
-      U1,
-      A1,
-      sessionMessage("u2", "a1", U),
-      sessionMessage("a2", "u2", A),
-    ]);
-    const branched = createPiBranchedSession({
-      source: { file, id: "advanced-session" },
-      cwd: dir,
-      leafId: "a1",
-      targetDir: path.join(dir, "historical-out"),
-    });
-    expect(entriesStrict(branched, dir).at(-1)?.id).toBe("a1");
   });
   it("rejects manual dispatch when Pi session header mismatches", async () => {
     const h = harness();

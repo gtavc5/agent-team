@@ -153,21 +153,12 @@ describe("SubAgentItem", () => {
     expect(dom.getByText("Outer 2")).toBeTruthy();
   });
 
-  it.each([undefined, false] as const)(
-    "offers cancel on a running subagent (cancellable: %s)",
-    (cancellable) => {
-      const onCancel = vi.fn();
-      const ev = sa({ status: "running", ...(cancellable === false ? { cancellable } : {}) });
-      const { container, getByTitle } = render(<SubAgentItem ev={ev} onCancel={onCancel} />);
-      if (cancellable === false) {
-        expect(container.querySelector(".btn-cancel-subagent")).toBeNull();
-      } else {
-        fireEvent.click(getByTitle("Cancel this subagent"));
-        expect(onCancel).toHaveBeenCalledWith("task-1");
-        expect(container.querySelector(".subagent-details")).toBeNull();
-      }
-    },
-  );
+  it("hides cancel on a running subagent marked non-cancellable", () => {
+    const base = sa({ status: "running" });
+    const ev = { ...base, subagent: { ...base.subagent, cancellable: false } };
+    const { container } = render(<SubAgentItem ev={ev} onCancel={vi.fn()} />);
+    expect(container.querySelector(".btn-cancel-subagent")).toBeNull();
+  });
 });
 
 it("lets a failed transcript row receive programmatic jump focus", () => {

@@ -11,7 +11,6 @@ export default defineConfig({
         description: "Run only explicitly tagged tests from this file in Fast",
       },
       { name: "fast", description: "A Fast regression in a mixed-tier file" },
-      { name: "shutdown-stress", description: "Orphan and leak stress for local Slow runs" },
     ],
     exclude: [...configDefaults.exclude, "tests/e2e/**"],
     // Wake-up times render as local clock times in the snap transcripts.

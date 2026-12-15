@@ -20,8 +20,8 @@ export function workerSlots() {
 }
 
 // Each browser worker starts Chromium's renderer and utility processes in addition to Vitest.
-export function browserWorkers() {
-  return Math.max(1, Math.min(4, Math.floor(workerSlots() / 4)));
+export function browserWorkers(slots = workerSlots()) {
+  return Math.max(1, Math.min(4, Math.floor(slots / 3)));
 }
 
 export async function runBudgetedTasks(tasks, { budget = workerSlots(), reserved = null } = {}) {
