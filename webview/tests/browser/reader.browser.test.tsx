@@ -6,6 +6,7 @@ import journey from "../../../service/tests/corpus/anon-journey.jsonl?raw";
 import { readTracePage } from "../../../shared/subagent-trace";
 import { loadMath, MdBlock } from "../../src/chat/markdown";
 import { EventItem } from "../../src/chat/messages";
+import { TranscriptReader } from "../../src/viewport/transcriptReader";
 import { buildFrames, DEMO_WS_ID, frameDelay, LAYOUT_TURN_ID } from "../../src/dev/replayFixture";
 import type { Message, StreamEvent, Workspace } from "../../src/domain/client";
 import { FakeSocket, initFrame, searchReply } from "../fakeSocket";
@@ -166,6 +167,77 @@ it("retains a short history reader when widening clamps scroll before ResizeObse
   expectVisibleRow(scroll, "m14");
   expect(box(row("m13")).bottom - box(scroll).top).toBeCloseTo(0, 0);
 });
+
+it("holds a mounted reader through the width-observer transaction", async () => {
+  const messages = history(20);
+  messages[0] = prompt(0, { content: "Width-sensitive reader text ".repeat(5) });
+  const ws = workspace("resize-reader", { messages, messagesLoaded: true });
+  const host = document.createElement("div");
+  host.className = "messages";
+  host.style.cssText =
+    "position:fixed;inset:0 auto auto 0;width:800px;height:320px;overflow-anchor:none;z-index:10000";
+  const content = document.createElement("div");
+  content.className = "messages-content";
+  for (const msg of messages) {
+    const item = document.createElement("div");
+    item.className = "message";
+    item.id = `msg-${msg.id}`;
+    item.dataset.transcriptRow = item.id;
+    // Isolate the delta to m0's real two-line, 21px-per-line reflow.
+    if (msg.id !== "m0") {
+      item.style.height = "60px";
+      item.style.overflow = "hidden";
+    }
+    const body = document.createElement("div");
+    body.className = "message-body message-content";
+    body.textContent = msg.content;
+    item.append(body);
+    content.append(item);
+  }
+  host.append(content);
+  document.body.append(host);
+  const reader = new TranscriptReader({
+    appRef: { current: null },
+    activeWsId: ws.id,
+    activeWs: ws,
+    connected: true,
+    snapshotReady: true,
+    connectionEpoch: 0,
+    hasError: false,
+    loadMessages: () => false,
+    setNotice: () => {},
+  });
+  let detach = () => {};
+  try {
+    reader.messagesContainerRef.current = host;
+    reader.selectWindow().content.current = content;
+    detach = reader.attachHost();
+    reader.onLayoutCommit();
+    await nextPaint();
+    // Settle setup geometry; the test resize below remains deliberately uncommitted.
+    reader.selectWindow();
+    reader.onLayoutCommit();
+    await nextPaint();
+    const anchor = row("m10");
+    scrollTo(host, host.scrollTop + rowOffset(host, anchor) - 48);
+    reader.onMessagesScrollTrack();
+    await nextPaint();
+    const anchored = rowOffset(host, anchor);
+    expect(Math.abs(anchored - 48)).toBeLessThanOrEqual(3);
+    const beforeHeight = box(row("m0")).height;
+    const beforeWidth = content.clientWidth;
+    host.style.width = "320px";
+    await nextPaint();
+    expect(content.clientWidth).toBeLessThan(beforeWidth);
+    expect(box(row("m0")).height).toBeGreaterThan(beforeHeight + 3);
+    expect(Math.abs(rowOffset(host, anchor) - anchored)).toBeLessThanOrEqual(3);
+  } finally {
+    detach();
+    reader.dispose();
+    host.remove();
+  }
+});
+
 it.each([
   { width: 1280, theme: "light", closePending: false },
   { width: 390, theme: "dark", closePending: true },

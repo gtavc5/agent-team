@@ -281,7 +281,22 @@ export class TranscriptReader {
         const nextH = host.clientHeight;
         const nextRange = host.scrollHeight - nextH;
         let nextFollowing: boolean | undefined;
-        if (this.sessionId === this.ctx.activeWsId && !this.win.reflowing()) {
+        const reflowing = this.win.reflowing();
+        if (this.sessionId === this.ctx.activeWsId && reflowing) {
+          const saved = this.positions.get(this.sessionId ?? "");
+          // Width reflow moves mounted rows before the window's React commit.
+          // Restore the current DOM now, then repeat after new-width spacers commit.
+          if (
+            !this.state.following &&
+            !slack.pending &&
+            Math.abs(host.scrollTop - this.lastTop) < 1 &&
+            saved?.following === false &&
+            readingAnchorElement(host, saved.id)
+          ) {
+            restoreReadingPosition(host, saved);
+            this.echoTop = this.lastTop = host.scrollTop;
+          }
+        } else if (this.sessionId === this.ctx.activeWsId) {
           const action = classifyResizeAction(
             this.state.following,
             hadSlack,
