@@ -1,7 +1,8 @@
 import { codexBinary } from "../config/codex-binary";
-import { spawn } from "child_process";
+import { spawn, type ChildProcessWithoutNullStreams } from "child_process";
 import * as readline from "readline";
 import { retireOnEof } from "./retire";
+import { explainSpawnError } from "./spawn-error";
 
 // `codex app-server`: JSON-RPC 2.0 without the "jsonrpc" field, one message
 // per line over stdio. The protocol is experimental and moves with the
@@ -56,11 +57,16 @@ export function spawnAppServer(opts: {
   // A test that forgot its stand-in would start a session on the user's
   // account.
   if (process.env.VITEST) throw new Error("a test reached the real codex app-server");
-  const child = spawn(codexBinary(), ["app-server", ...(opts.args ?? [])], {
-    cwd: opts.cwd,
-    env: opts.env ?? process.env,
-    stdio: ["pipe", "pipe", "pipe"],
-  });
+  let child: ChildProcessWithoutNullStreams;
+  try {
+    child = spawn(codexBinary(), ["app-server", ...(opts.args ?? [])], {
+      cwd: opts.cwd,
+      env: opts.env ?? process.env,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+  } catch (error) {
+    throw explainSpawnError(error, opts.cwd);
+  }
   const listeners: Array<(m: RpcMessage) => void> = [];
   const closers: Array<(reason: string) => void> = [];
   let closed = false;
@@ -82,7 +88,7 @@ export function spawnAppServer(opts: {
     }
     for (const cb of listeners) cb(msg);
   });
-  child.on("error", (e) => close(e.message));
+  child.on("error", (e) => close(explainSpawnError(e, opts.cwd).message));
   // "close", not "exit": the lines still in the pipe (a turn/completed
   // written just before a crash) come first.
   child.on("close", (code, signal) => {
