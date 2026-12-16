@@ -45,7 +45,15 @@ const clear = () => button("Clear wallpaper");
 const image = () => getComputedStyle(document.body).getPropertyValue("--wallpaper-image");
 const blobUrl = () => /url\("(blob:[^"]+)"\)/.exec(image())?.[1];
 const expectRevoked = async (url: string) => {
-  await expect(fetch(url)).rejects.toThrow();
+  // React 19 flushes passive useEffect cleanups (URL.revokeObjectURL) after DOM commit.
+  await expect
+    .poll(() =>
+      fetch(url).then(
+        () => true,
+        () => false,
+      ),
+    )
+    .toBe(false);
 };
 
 it("persists a scaled wallpaper and glass preference, releases replaced and restored URLs, and clears to a pure surface", async () => {
