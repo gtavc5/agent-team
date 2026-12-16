@@ -51,6 +51,16 @@ export interface HostConfig {
   type: "local";
 }
 
+export type PiSubagentsDelegation = "proactive" | "manual";
+
+export interface PiSubagentsConfig {
+  delegation: PiSubagentsDelegation;
+  advertise: string[];
+}
+
+export const DEFAULT_PI_SUBAGENTS_DELEGATION: PiSubagentsDelegation = "proactive";
+export const DEFAULT_PI_SUBAGENTS_ADVERTISE = ["scout", "worker", "reviewer", "oracle"] as const;
+
 export interface PiConfig {
   enabled: boolean;
   gemini_pool_priority: readonly GeminiPool[];
@@ -59,6 +69,7 @@ export interface PiConfig {
   exclude_packages?: string[];
   offline?: boolean;
   web_research: { enabled: boolean | "auto" };
+  subagents: PiSubagentsConfig;
 }
 
 // The model, and its effort, a new project's lead runs on, and the workers
@@ -217,6 +228,18 @@ export interface AppConfig {
   pi: PiConfig;
 }
 
+const piSubagentRoleName = z
+  .string({ error: "must be a non-empty role name" })
+  .transform((value) => value.trim())
+  .pipe(z.string().min(1, { message: "must be a non-empty role name" }));
+
+const piSubagentsSchema = tomlTableSchema("must be a table").pipe(
+  z.object({
+    delegation: z.enum(["proactive", "manual"]).default(DEFAULT_PI_SUBAGENTS_DELEGATION),
+    advertise: z.array(piSubagentRoleName).default(() => [...DEFAULT_PI_SUBAGENTS_ADVERTISE]),
+  }),
+);
+
 function readPi(value: unknown = {}): PiConfig {
   if (!value || typeof value !== "object" || Array.isArray(value))
     throw new RuntimeConfigError("[pi] must be a table");
@@ -243,9 +266,11 @@ function readPi(value: unknown = {}): PiConfig {
     raw.web_research ?? {},
     "pi.web_research",
   );
+  const subagents = readSection(piSubagentsSchema, raw.subagents ?? {}, "pi.subagents");
   return {
     enabled,
     web_research,
+    subagents,
     gemini_pool_priority,
     ...(acp !== undefined && { acp }),
     ...(packages !== undefined && { packages }),

@@ -178,6 +178,7 @@ export interface HostSessionHandle extends EventEmitter {
       | "piExcludePackages"
       | "piOffline"
       | "piWebResearch"
+      | "piSubagents"
       | "piPresetModels"
       | "piAcpBindingIdleMs"
     >,

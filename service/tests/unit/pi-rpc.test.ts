@@ -13,6 +13,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_PI_SUBAGENTS_CONFIG,
   DEFAULT_SUBAGENT_TOOL_DESCRIPTION,
+  PI_SUBAGENTS_SKILL_EXCLUDE,
   discoverLocalPiPackages,
   resolveBundledAcpEntry,
   type PiPackageEntry,
@@ -579,7 +580,9 @@ describe("prepareControlledPiAgentHome", () => {
     const first = runtime();
     expect(first.resolvedPackages.piAntigravityEntryPath).toBe(entry);
     expect(JSON.parse(fs.readFileSync(first.settingsPath, "utf8"))).toMatchObject({
-      packages: [fs.realpathSync.native(subagents)],
+      packages: [
+        { source: fs.realpathSync.native(subagents), skills: [PI_SUBAGENTS_SKILL_EXCLUDE] },
+      ],
     });
     expect(fs.readFileSync(path.join(sourceAgentDir, "settings.json"), "utf8")).toBe(
       hostSettingsBefore,
@@ -598,7 +601,9 @@ describe("prepareControlledPiAgentHome", () => {
     const aliased = runtime();
     expect(aliased.resolvedPackages.piAntigravityEntryPath).toBe(entry);
     expect(JSON.parse(fs.readFileSync(aliased.settingsPath, "utf8"))).toMatchObject({
-      packages: [fs.realpathSync.native(subagents)],
+      packages: [
+        { source: fs.realpathSync.native(subagents), skills: [PI_SUBAGENTS_SKILL_EXCLUDE] },
+      ],
     });
     expect(
       runtime({ excludePackages: ["pi-antigravity-acp-provider"] }).resolvedPackages

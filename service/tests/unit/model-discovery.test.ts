@@ -123,7 +123,13 @@ describe("probeModelDiscovery", () => {
     );
     const result = await probeModelDiscovery(loadConfig(base), base);
     expect(discoverPiModels).toHaveBeenCalledWith(
-      expect.objectContaining({ piPresetModels: [model] }),
+      expect.objectContaining({
+        piPresetModels: [model],
+        piSubagents: {
+          delegation: "proactive",
+          advertise: ["scout", "worker", "reviewer", "oracle"],
+        },
+      }),
     );
     expect(result.issues).toContainEqual(
       expect.objectContaining({ code: "codex_unauthenticated", severity: "info" }),

@@ -47,7 +47,7 @@ it.each([
       "list_projects",
       "message_project",
     ],
-    eager: ["start_session", "write_item"],
+    eager: ["subagent", "start_session", "write_item"],
   },
   {
     role: "reporting worker",
@@ -74,12 +74,12 @@ it.each([
   {
     role: "unreported",
     names: ["project_status", "read_board", ...history],
-    eager: ["project_status", "read_board"],
+    eager: ["subagent", "project_status", "read_board"],
   },
   {
     role: "unknown",
     names: ["read_board", "write_item", ...history],
-    eager: ["read_board", "write_item", ...history],
+    eager: ["subagent", "read_board", "write_item", ...history],
   },
 ])("stdio gateway preserves the exact $role catalog policy", ({ names, eager }) => {
   const tools = [...common, ...names].map(tool);
@@ -254,6 +254,9 @@ describe("agy MCP stdio entrypoint", () => {
         mcp.callTool({ name: "pi_search_history", arguments: { query: "offline" } }),
       ).resolves.toEqual({
         content: [{ type: "text", text: '["search_history",{"query":"offline"}]' }],
+      });
+      await expect(mcp.callTool({ name: "pi_subagent", arguments: {} })).resolves.toMatchObject({
+        isError: true,
       });
     } finally {
       await bridge.close();

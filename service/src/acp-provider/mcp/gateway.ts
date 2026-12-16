@@ -261,9 +261,6 @@ export function transformToolsList(
 } {
   const role = detectRole(new Set(tools.map(({ name }) => name)));
   const foldedNames = new Set([...ROLE_PANEL_FOLDED_TOOLS[role], ...FOLDED_SUBAGENT_ALL_ROLES]);
-  if (role !== "reporting_worker" && role !== "isolated_reporting_worker") {
-    foldedNames.add("pi_subagent");
-  }
   const eager: Tool[] = [];
   const folded = new Map<string, Tool>();
   for (const tool of tools) {

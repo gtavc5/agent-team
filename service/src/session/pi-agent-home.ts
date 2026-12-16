@@ -6,16 +6,27 @@ import * as storage from "../storage/layout";
 import { readJson, writeAtomicJson, writeAtomicText } from "../storage/atomic-write";
 import { PI_ACP_PACKAGE } from "../acp-provider/constants";
 import { packageEntry, manifest } from "./pi-package-entry";
+import {
+  DEFAULT_PI_SUBAGENTS_ADVERTISE,
+  DEFAULT_PI_SUBAGENTS_DELEGATION,
+  type PiSubagentsDelegation,
+} from "../config/config";
 import type { SessionConfig } from "./types";
 import { optional, row } from "./pi-values";
 import { hasDeepSeekCredential } from "./pi-web-research";
 
 export type PiPackageEntry =
-  string | ({ source: string; extensions?: unknown; autoload?: unknown } & Record<string, unknown>);
+  | string
+  | ({
+      source: string;
+      extensions?: unknown;
+      skills?: unknown;
+      autoload?: unknown;
+    } & Record<string, unknown>);
 
 export type HomeConfig = Pick<
   SessionConfig,
-  "piExcludePackages" | "piOffline" | "piWebResearch" | "piPresetModels"
+  "piExcludePackages" | "piOffline" | "piWebResearch" | "piPresetModels" | "piSubagents"
 > & {
   piPackages?: readonly PiPackageEntry[];
 };
@@ -55,16 +66,35 @@ export const DEFAULT_PI_SUBAGENTS_CONFIG: Readonly<Record<string, unknown>> = {
   ],
 };
 
-export const DEFAULT_SUBAGENT_TOOL_DESCRIPTION = [
-  "{{compactDescription}}",
-  "",
-  "STANDING DELEGATION POLICY (user instructions):",
-  "- Any available or advertised `subagent` is pre-authorized without a per-turn request. Keep tightly coupled single-module edits direct. Delegate by default for broad read-only exploration and audits (`scout`), separable parallel slices (`worker`), independent post-edit review (`reviewer`), and other enabled specialties.",
-  "- Concurrent readers may share `cwd`. Isolate concurrent writers with top-level `worktree: true`; Git must have no uncommitted changes or untracked files.",
-  "- `workflow-scripts` is disabled here. Use top-level `tasks` or `chain`, never `workflow`, even if a built-in skill suggests it. Inputs are capped at 16 KiB; save large specs outside the repo (e.g. `~/src/scratch/`) and pass only the path in `task`.",
-  "- Pick fitting models and effort levels. Use `options.gate` when a deterministic post-edit check should guard a writer child.",
-  "",
-].join("\n");
+export const PI_SUBAGENTS_SKILL_EXCLUDE = "-skills/pi-subagents/SKILL.md";
+
+const WORKFLOW_DISABLED_NOTICE =
+  "`workflow-scripts` is disabled here. Use top-level `tasks` or `chain`, never `workflow`, even if a built-in skill suggests it.";
+const SPEC_CAP_TIP =
+  "Inputs are capped at 16 KiB; save large specs outside the repo and pass only the path in `task`.";
+
+export function buildDefaultSubagentToolDescription(
+  delegation: PiSubagentsDelegation = DEFAULT_PI_SUBAGENTS_DELEGATION,
+  workflowScriptsDisabled = true,
+): string {
+  if (delegation === "manual") {
+    return workflowScriptsDisabled
+      ? `{{compactDescription}}\n\n- ${WORKFLOW_DISABLED_NOTICE}\n`
+      : "{{compactDescription}}\n";
+  }
+  return [
+    "{{compactDescription}}",
+    "",
+    "STANDING DELEGATION POLICY (YAAT default):",
+    "- Any available or advertised `subagent` is pre-authorized without a per-turn request. Keep tightly coupled single-module edits direct. Delegate by default for broad read-only exploration and audits (`scout`), separable parallel slices (`worker`), high-risk second opinions (`oracle`), independent post-edit review (`reviewer`), and other enabled specialties.",
+    "- Concurrent readers may share `cwd`. Isolate concurrent writers with top-level `worktree: true`; Git must have no uncommitted changes or untracked files.",
+    `- ${workflowScriptsDisabled ? `${WORKFLOW_DISABLED_NOTICE} ${SPEC_CAP_TIP}` : SPEC_CAP_TIP}`,
+    "- Pick fitting models and effort levels. Use `options.gate` when a deterministic post-edit check should guard a writer child.",
+    "",
+  ].join("\n");
+}
+
+export const DEFAULT_SUBAGENT_TOOL_DESCRIPTION = buildDefaultSubagentToolDescription();
 
 export const packageSource = (entry: PiPackageEntry) =>
   typeof entry === "string" ? entry : entry.source;
@@ -167,20 +197,60 @@ function syncLink(src: string, dir: string, name: string, root: string) {
   fs.symlinkSync(source, destination, directory ? "junction" : "file");
 }
 
-function syncManagedSubagentConfig(source: string, dir: string, root: string) {
-  const destination = path.join(dir, "extensions", "subagent", "config.json");
-  storage.ensurePrivateDir(path.dirname(destination), root);
-  const hostRaw = optional(() =>
+function effectiveSubagentConfig(source: string): Record<string, unknown> {
+  const host = optional(() =>
     readJson<unknown>(path.join(source, "extensions", "subagent", "config.json")),
   );
-  const hostOverrides =
-    hostRaw && typeof hostRaw === "object" && !Array.isArray(hostRaw)
-      ? (hostRaw as Record<string, unknown>)
-      : {};
-  const merged: Record<string, unknown> = {
-    ...DEFAULT_PI_SUBAGENTS_CONFIG,
-    ...hostOverrides,
-  };
+  return { ...DEFAULT_PI_SUBAGENTS_CONFIG, ...row(host) };
+}
+
+const isWorkflowScriptsDisabled = (cfg: Record<string, unknown>) =>
+  Array.isArray(cfg.disabledFeatures) && cfg.disabledFeatures.includes("workflow-scripts");
+
+function applySubagentsSkillFilter(packages: readonly PiPackageEntry[], disableSkill: boolean) {
+  if (!disableSkill) return [...packages];
+  return packages.map((entry) => {
+    if (packageName(entry) !== "pi-subagents") return entry;
+    if (typeof entry === "string") return { source: entry, skills: [PI_SUBAGENTS_SKILL_EXCLUDE] };
+    return entry.skills !== undefined || entry.autoload === false
+      ? entry
+      : { ...entry, skills: [PI_SUBAGENTS_SKILL_EXCLUDE] };
+  });
+}
+
+function collectHostCustomAgentNames(source: string, scanDirs: unknown): Set<string> {
+  const names = new Set<string>();
+  const roots = [
+    path.resolve(source, "agents"),
+    ...(Array.isArray(scanDirs) ? scanDirs : [])
+      .filter((d): d is string => typeof d === "string" && !!d.trim())
+      .flatMap((d) => {
+        const p = expandHome(d.trim());
+        return /[*?]/.test(p) ? (optional(() => fs.globSync(p, { cwd: source })) ?? []) : [p];
+      })
+      .map((d) => path.resolve(source, d)),
+  ];
+  const exclude = ["**/node_modules/**", "**/sync-backups/**"];
+  for (const root of roots) {
+    for (const rel of optional(() => fs.globSync("**/*.md", { cwd: root, exclude })) ?? []) {
+      names.add(path.basename(rel, ".md"));
+      const head = optional(() =>
+        fs
+          .readFileSync(path.join(root, rel), "utf8")
+          .slice(0, 4096)
+          .replace(/^\uFEFF/, ""),
+      );
+      const fm = head?.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/)?.[1];
+      const name = fm?.match(/^\s*name\s*:\s*["']?([^"'\r\n]+?)["']?\s*$/m)?.[1]?.trim();
+      if (name) names.add(name);
+    }
+  }
+  return names;
+}
+
+function syncManagedSubagentConfig(dir: string, root: string, merged: Record<string, unknown>) {
+  const destination = path.join(dir, "extensions", "subagent", "config.json");
+  storage.ensurePrivateDir(path.dirname(destination), root);
   const stat = fs.lstatSync(destination, { throwIfNoEntry: false });
   if (stat && !stat.isFile()) {
     fs.rmSync(destination, { recursive: true, force: true });
@@ -191,7 +261,13 @@ function syncManagedSubagentConfig(source: string, dir: string, root: string) {
   }
 }
 
-function syncSubagentToolDescription(source: string, dir: string, root: string) {
+function syncSubagentToolDescription(
+  source: string,
+  dir: string,
+  root: string,
+  config: HomeConfig,
+  subagentConfig: Record<string, unknown>,
+) {
   const name = "subagent-tool-description.md";
   const hostFile = path.resolve(source, name);
   if (fs.statSync(hostFile, { throwIfNoEntry: false })?.isFile()) {
@@ -204,9 +280,13 @@ function syncSubagentToolDescription(source: string, dir: string, root: string) 
   if (stat && !stat.isFile()) {
     fs.rmSync(destination, { recursive: true, force: true });
   }
+  const expected = buildDefaultSubagentToolDescription(
+    config.piSubagents?.delegation ?? DEFAULT_PI_SUBAGENTS_DELEGATION,
+    isWorkflowScriptsDisabled(subagentConfig),
+  );
   const current = stat?.isFile() ? optional(() => fs.readFileSync(destination, "utf8")) : undefined;
-  if (current !== DEFAULT_SUBAGENT_TOOL_DESCRIPTION) {
-    writeAtomicText(destination, DEFAULT_SUBAGENT_TOOL_DESCRIPTION);
+  if (current !== expected) {
+    writeAtomicText(destination, expected);
   }
 }
 
@@ -232,17 +312,23 @@ export function writeHomeSettings(
   source: string,
   config: HomeConfig,
   settings: Record<string, unknown>,
+  subagentConfig = effectiveSubagentConfig(source),
 ) {
-  const { packages, ...resolvedPackages } = discoverLocalPiPackages(
+  const { packages: discoveredPackages, ...resolvedPackages } = discoverLocalPiPackages(
     source,
     config.piPackages,
     config.piExcludePackages,
     settings,
   );
+  const packages = applySubagentsSkillFilter(
+    discoveredPackages,
+    isWorkflowScriptsDisabled(subagentConfig),
+  );
   const settingsPath = path.join(piAgentDir, "settings.json");
   const values = Object.entries(settings).filter(([key]) => managedSettings.has(key));
   const subagents = { ...row(settings.subagents) };
-  const agentOverrides = { ...row(subagents.agentOverrides) };
+  const hostAgentOverrides = row(subagents.agentOverrides);
+  const agentOverrides = { ...hostAgentOverrides };
   const mode = config.piWebResearch ?? "auto";
   const webResearchDir =
     mode === true || (mode === "auto" && hasDeepSeekCredential(source))
@@ -253,6 +339,17 @@ export function writeHomeSettings(
     if (presetModels.has(defaults.model) && (name !== "researcher" || webResearchDir)) {
       agentOverrides[name] = { ...defaults, ...row(agentOverrides[name]) };
     }
+  }
+  const advertiseRoles = config.piSubagents?.advertise ?? DEFAULT_PI_SUBAGENTS_ADVERTISE;
+  const hostCustomAgents = advertiseRoles.length
+    ? collectHostCustomAgentNames(source, subagents.agentScanDirs)
+    : new Set<string>();
+  for (const rawRole of advertiseRoles) {
+    const role = rawRole.trim();
+    if (!role || hostCustomAgents.has(role)) continue;
+    const hostOverride = row(hostAgentOverrides[role]);
+    if (Object.hasOwn(hostOverride, "advertise") && hostOverride.advertise !== undefined) continue;
+    agentOverrides[role] = { advertise: true, ...row(agentOverrides[role]) };
   }
   for (const name of externalCliAgents) {
     agentOverrides[name] = { disabled: true, ...row(agentOverrides[name]) };
@@ -301,7 +398,8 @@ export function prepareControlledPiAgentHome(
     dir = layout.piHomeDir;
   storage.ensurePrivateDir(dir, layout.root);
   storage.restrictPiHome(dir);
-  const home = writeHomeSettings(dir, source, config, settingsFrom(source));
+  const subagentConfig = effectiveSubagentConfig(source);
+  const home = writeHomeSettings(dir, source, config, settingsFrom(source), subagentConfig);
   for (const name of [
     "auth.json",
     "AGENTS.md",
@@ -311,8 +409,8 @@ export function prepareControlledPiAgentHome(
     "skills",
   ])
     syncLink(source, dir, name, layout.root);
-  syncSubagentToolDescription(source, dir, layout.root);
-  syncManagedSubagentConfig(source, dir, layout.root);
+  syncManagedSubagentConfig(dir, layout.root, subagentConfig);
+  syncSubagentToolDescription(source, dir, layout.root, config, subagentConfig);
   const obsolete = path.join(dir, "AGENTS.local.md");
   if (fs.lstatSync(obsolete, { throwIfNoEntry: false })?.isSymbolicLink()) fs.unlinkSync(obsolete);
 

@@ -4,6 +4,7 @@ import { DefaultResourceLoader } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { hasDeepSeekCredential } from "../../src/session/pi-web-research";
 import {
+  buildDefaultSubagentToolDescription,
   DEFAULT_PI_SUBAGENTS_CONFIG,
   DEFAULT_SUBAGENT_TOOL_DESCRIPTION,
   prepareControlledPiAgentHome,
@@ -12,6 +13,13 @@ import {
 } from "../../src/session/pi-agent-home";
 import { yaatLayout } from "../../src/storage/layout";
 import { testDirectory } from "./helpers/temp-directory";
+
+const defaultAdvertisedAgents = {
+  scout: { advertise: true },
+  worker: { advertise: true },
+  reviewer: { advertise: true },
+  oracle: { advertise: true },
+};
 
 const disabledCliAgents = {
   "claude-code": { disabled: true },
@@ -104,8 +112,10 @@ it("advertises managed agents below user definitions, without changing host sett
     return JSON.parse(fs.readFileSync(home.settingsPath, "utf8")) as typeof host;
   };
   const baseOverrides = {
+    ...defaultAdvertisedAgents,
     ...disabledCliAgents,
     ...host.subagents.agentOverrides,
+    scout: { advertise: true, ...host.subagents.agentOverrides.scout },
     "cursor-agent": { disabled: true, model: "custom" },
   };
   const subagents = { ...host.subagents, agentOverrides: baseOverrides };
@@ -121,8 +131,9 @@ it("advertises managed agents below user definitions, without changing host sett
       agentScanDirs: [dir, "custom"],
       agentOverrides: {
         ...baseOverrides,
-        ...presetDefaults,
-        scout: { ...presetDefaults.scout, thinking: "high" },
+        scout: { advertise: true, ...presetDefaults.scout, thinking: "high" },
+        worker: { advertise: true, ...presetDefaults.worker },
+        reviewer: { advertise: true, ...presetDefaults.reviewer },
         researcher: { ...presetDefaults.researcher, description: "mine" },
       },
     },
@@ -136,12 +147,39 @@ it("advertises managed agents below user definitions, without changing host sett
     ...subagents,
     agentOverrides: {
       ...baseOverrides,
-      scout: { ...presetDefaults.scout, thinking: "high" },
-      worker: presetDefaults.worker,
-      reviewer: presetDefaults.reviewer,
+      scout: { advertise: true, ...presetDefaults.scout, thinking: "high" },
+      worker: { advertise: true, ...presetDefaults.worker },
+      reviewer: { advertise: true, ...presetDefaults.reviewer },
     },
   });
-  expect(JSON.parse(fs.readFileSync(settings, "utf8"))).toEqual(host);
+  // Respect advertise: [], explicit advertise: false, nested host agents, frontmatter names, and agentScanDirs.
+  fs.mkdirSync(path.join(source, "agents", "team"), { recursive: true });
+  fs.mkdirSync(path.join(source, "custom"), { recursive: true });
+  fs.writeFileSync(path.join(source, "agents", "team", "worker.md"), "---\nname: worker\n---\n");
+  fs.writeFileSync(path.join(source, "custom", "x.md"), '---\nname: "oracle"\n---\n');
+  const nextHost = {
+    ...host,
+    subagents: {
+      ...host.subagents,
+      agentOverrides: { ...host.subagents.agentOverrides, reviewer: { advertise: false } },
+    },
+  };
+  fs.writeFileSync(settings, JSON.stringify(nextHost));
+  const filtered = JSON.parse(
+    fs.readFileSync(prepareControlledPiAgentHome({}, root, source).settingsPath, "utf8"),
+  ) as { subagents: { agentOverrides: Record<string, Record<string, unknown>> } };
+  expect(filtered.subagents.agentOverrides).not.toHaveProperty("worker");
+  expect(filtered.subagents.agentOverrides).not.toHaveProperty("oracle");
+  expect(filtered.subagents.agentOverrides.reviewer).toEqual({ advertise: false });
+  expect(filtered.subagents.agentOverrides.scout).toEqual({ advertise: true, thinking: "high" });
+  const none = JSON.parse(
+    fs.readFileSync(
+      prepareControlledPiAgentHome({ piSubagents: { advertise: [] } }, root, source).settingsPath,
+      "utf8",
+    ),
+  ) as { subagents: { agentOverrides: Record<string, Record<string, unknown>> } };
+  expect(none.subagents.agentOverrides.scout).toEqual({ thinking: "high" });
+  expect(JSON.parse(fs.readFileSync(settings, "utf8"))).toEqual(nextHost);
 });
 
 it.each(["researcher", "evidence-auditor"])(
@@ -343,7 +381,7 @@ it("deduplicates unchanged settings.json writes and rewrites on content, mode, o
   const settingsPath = first.settingsPath;
   expect(JSON.parse(fs.readFileSync(settingsPath, "utf8"))).toEqual({
     enabledModels: ["m1"],
-    subagents: { agentOverrides: disabledCliAgents },
+    subagents: { agentOverrides: { ...defaultAdvertisedAgents, ...disabledCliAgents } },
     defaultProjectTrust: "always",
     packages: [],
   });
@@ -372,7 +410,7 @@ it("deduplicates unchanged settings.json writes and rewrites on content, mode, o
   if (process.platform !== "win32") expect(afterChanged.mode & 0o777).toBe(0o600);
   expect(JSON.parse(fs.readFileSync(settingsPath, "utf8"))).toEqual({
     enabledModels: ["m2"],
-    subagents: { agentOverrides: disabledCliAgents },
+    subagents: { agentOverrides: { ...defaultAdvertisedAgents, ...disabledCliAgents } },
     defaultProjectTrust: "always",
     packages: [],
   });
@@ -397,4 +435,78 @@ it("deduplicates unchanged settings.json writes and rewrites on content, mode, o
     expect(afterLink.isFile()).toBe(true);
     expect(afterLink.mode & 0o777).toBe(0o600);
   }
+});
+
+it("syncs dynamic subagent tool descriptions and pi-subagents skill filter with workflow-scripts state", async () => {
+  const root = testDirectory("pi-agent-home-subagents-");
+  const [emptyHome, source, instance, cwd] = ["home", "agent", "instance", "repo"].map((d) =>
+    path.join(root, d),
+  );
+  for (const d of [emptyHome, cwd]) fs.mkdirSync(d, { recursive: true });
+  vi.stubEnv("HOME", emptyHome);
+  vi.stubEnv("USERPROFILE", emptyHome);
+  const pkg = path.join(source, "npm", "node_modules", "pi-subagents");
+  const write = (file: string, content: string) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, content);
+  };
+  write(
+    path.join(pkg, "package.json"),
+    JSON.stringify({
+      name: "pi-subagents",
+      pi: { extensions: ["./bundle/index.js"], skills: ["./skills"] },
+    }),
+  );
+  write(path.join(pkg, "bundle", "index.js"), "export default function() {};\n");
+  write(
+    path.join(pkg, "skills", "pi-subagents", "SKILL.md"),
+    "---\nname: pi-subagents\ndescription: s\n---\n",
+  );
+  write(
+    path.join(pkg, "skills", "council-mode", "SKILL.md"),
+    "---\nname: council-mode\ndescription: c\n---\n",
+  );
+  const settingsFile = path.join(source, "settings.json");
+  const subCfg = path.join(source, "extensions", "subagent", "config.json");
+  const descFile = path.join(yaatLayout(instance).piHomeDir, "subagent-tool-description.md");
+  write(settingsFile, JSON.stringify({ packages: ["npm:pi-subagents"] }));
+  const skills = async (agentDir: string) => {
+    const loader = new DefaultResourceLoader({ cwd, agentDir });
+    await loader.reload();
+    return loader
+      .getSkills()
+      .skills.map((s) => s.name)
+      .sort();
+  };
+
+  expect(DEFAULT_SUBAGENT_TOOL_DESCRIPTION).toContain("STANDING DELEGATION POLICY (YAAT default):");
+  expect(DEFAULT_SUBAGENT_TOOL_DESCRIPTION).not.toMatch(/\(user instructions\)|~\/src\/scratch/);
+  const home = prepareControlledPiAgentHome({}, instance, source);
+  expect(fs.readFileSync(descFile, "utf8")).toBe(DEFAULT_SUBAGENT_TOOL_DESCRIPTION);
+  expect(await skills(home.piAgentDir)).toEqual(["council-mode"]);
+
+  prepareControlledPiAgentHome({ piSubagents: { delegation: "manual" } }, instance, source);
+  expect(fs.readFileSync(descFile, "utf8")).toBe(
+    buildDefaultSubagentToolDescription("manual", true),
+  );
+
+  write(
+    settingsFile,
+    JSON.stringify({
+      packages: [{ source: "npm:pi-subagents", skills: ["skills/pi-subagents/SKILL.md"] }],
+    }),
+  );
+  prepareControlledPiAgentHome({}, instance, source);
+  expect(await skills(home.piAgentDir)).toEqual(["pi-subagents"]);
+
+  write(settingsFile, JSON.stringify({ packages: ["npm:pi-subagents"] }));
+  write(subCfg, JSON.stringify({ disabledFeatures: [] }));
+  prepareControlledPiAgentHome({ piSubagents: { delegation: "proactive" } }, instance, source);
+  expect(fs.readFileSync(descFile, "utf8")).toBe(
+    buildDefaultSubagentToolDescription("proactive", false),
+  );
+  expect(await skills(home.piAgentDir)).toEqual(["council-mode", "pi-subagents"]);
+
+  prepareControlledPiAgentHome({ piSubagents: { delegation: "manual" } }, instance, source);
+  expect(fs.readFileSync(descFile, "utf8")).toBe("{{compactDescription}}\n");
 });

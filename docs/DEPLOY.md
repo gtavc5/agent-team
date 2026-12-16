@@ -60,7 +60,7 @@ YAAT sets the following Pi subagent defaults only when `[[agent_presets]]` inclu
 | `reviewer`                                 | `deepseek/deepseek-flash`           | `high`         |
 | `researcher` (managed web research active) | `antigravity-acp/gemini-4-hydrogen` | `xhigh`        |
 
-Host Pi `subagents.agentOverrides` take precedence field by field. YAAT sets no override for `oracle` or `evidence-auditor`.
+Host Pi `subagents.agentOverrides` take precedence field by field. YAAT sets no model or effort override for `oracle` or `evidence-auditor`. See `[pi.subagents]` in [config.example.toml](../config.example.toml) to adjust the default delegation policy or advertised roles.
 
 ### Optional Antigravity ACP runtime
 
@@ -91,7 +91,7 @@ The stdio bridge exposes deferred panel tools through `pi_panel_tool` with `desc
 | Isolated reporting worker | none                                                                                                                                                                        |
 | Unreported                | search_history, read_entry, query_history                                                                                                                                   |
 
-Keep `pi_subagent` eager for reporting workers, including isolated reporting workers, when offered. Fold it for other roles, including Lead. Fold `pi_bg_wait`, `pi_subagent_supervisor`, and optional `pi_schedule_message` across roles. Tool signatures retain array element types, for example `tasks?: string[]` in `write_item`. `write_item` remains deferred for reporting workers and eager for Lead.
+Keep `pi_subagent` eager across roles whenever offered by the session's Pi bridge (read-only sessions omit it). Fold `pi_bg_wait`, `pi_subagent_supervisor`, and optional `pi_schedule_message` across roles. Tool signatures retain array element types, for example `tasks?: string[]` in `write_item`. `write_item` remains deferred for reporting workers and eager for Lead.
 
 Prune `pi_read`, `pi_edit`, and `pi_write` on ACP, plus `pi_contact_supervisor` on non-subagent parents. Keep `pi_bash`, `pi_grep`, `pi_web_search`, `pi_fetch_content` and core panel tools eager when the role offers them. If Pi grants neither `write` nor `edit`, the `agy` child runs with the native read-only guard. This also applies to agents allowed to use `pi_bash`; the guard does not sandbox Pi-granted tools. Historical calls to retired actions remain expandable generic tool cards.
 

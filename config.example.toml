@@ -122,6 +122,18 @@ type = "local"
 # Set enabled = false to opt out even with a key. Reloads on the next Pi launch.
 enabled = "auto"
 
+[pi.subagents]
+# Delegation policy for pi-subagents: "proactive" (YAAT standing delegation policy)
+# or "manual" (delegate only when the operator asks). Reloads on the next Pi launch.
+delegation = "proactive"
+# Built-in roles advertised by default unless shadowed by `~/.pi/agent/agents/<name>.md`
+# or overridden in `~/.pi/agent/settings.json`. Set `advertise = []` to disable YAAT defaults.
+advertise = ["scout", "worker", "reviewer", "oracle"]
+# For deeper customization, edit host files under `~/.pi/agent/` (do not edit `~/.yaat/state/pi-home/`):
+#   - Role models, thinking levels, and custom descriptions: `~/.pi/agent/settings.json` (`subagents.agentOverrides`, user fields win)
+#   - Plugin feature flags (e.g., re-enabling `workflow-scripts`): `~/.pi/agent/extensions/subagent/config.json` (host `disabledFeatures` replaces YAAT's default list; keep `session-sharing` and `external-machines` disabled unless intended)
+#   - Full custom `subagent` tool description: `~/.pi/agent/subagent-tool-description.md`
+
 # Antigravity ACP uses agy 1.5.30+ on the service PATH. Run `agy login` as the service
 # user or set GEMINI_API_KEY in the service environment. YAAT prepares the private
 # ACP home, stdio bridge, and hook. A stale [pi.acp].binary is ignored and warned about.

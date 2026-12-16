@@ -1208,7 +1208,7 @@ describe("read-only session enforcement", () => {
     }
 
     const hooks = new Map<string, Array<(e: unknown, ctx: unknown) => unknown>>();
-    let active = ["read", "bash", "edit", "write", "grep"];
+    let active = ["read", "bash", "edit", "write", "grep", "subagent"];
     const registered = new Map<string, { name: string }>();
     const pi = {
       registerCommand: () => {},
@@ -1283,7 +1283,7 @@ describe("read-only session enforcement", () => {
     expect(registered.has("ask_questions")).toBe(false);
 
     const options = {
-      selectedTools: ["read", "bash", "edit", "grep", "write_note", "ask_questions"],
+      selectedTools: ["read", "bash", "edit", "grep", "subagent", "write_note", "ask_questions"],
       sections: {} as Record<string, string>,
     };
     for (const fn of hooks.get("before_agent_start") ?? []) {
@@ -1314,6 +1314,7 @@ describe("read-only session enforcement", () => {
     expect(isBlocked("read_session")).toBe(false);
     expect(isBlocked("tool_search")).toBe(false);
     expect(isBlocked("bash")).toBe(true);
+    expect(isBlocked("subagent")).toBe(true);
     expect(isBlocked("write_note")).toBe(true);
     expect(isBlocked("ask_questions")).toBe(true);
     expect(isBlocked("finish_task")).toBe(true);

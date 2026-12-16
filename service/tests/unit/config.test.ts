@@ -48,6 +48,10 @@ describe("loadConfig", () => {
       enabled: true,
       gemini_pool_priority: ["antigravity-acp", "google-ai-ultra"],
       web_research: { enabled: "auto" },
+      subagents: {
+        delegation: "proactive",
+        advertise: ["scout", "worker", "reviewer", "oracle"],
+      },
     });
     expect(legacy.projects).toEqual({ quota_details_in_context: false });
     expect(legacy.usage.pricing).toEqual({ schedules: [], receipts: [] });
@@ -137,6 +141,24 @@ describe("loadConfig", () => {
 
   it.each(['"yes"', '"false"', "1"])("rejects web research mode %s", (value) => {
     expect(() => config(`[pi.web_research]\nenabled = ${value}`)).toThrow("pi.web_research");
+  });
+
+  it("reads and validates [pi.subagents]", () => {
+    expect(
+      config({ pi: { subagents: { delegation: "manual", advertise: [" scout "] } } }).pi.subagents,
+    ).toEqual({
+      delegation: "manual",
+      advertise: ["scout"],
+    });
+    expect(config({ pi: { subagents: { advertise: [] } } }).pi.subagents.advertise).toEqual([]);
+    for (const [toml, err] of [
+      ['[pi]\nsubagents = "bad"\n', "pi.subagents"],
+      ['[pi.subagents]\ndelegation = "auto"\n', "pi.subagents.delegation"],
+      ["[pi.subagents]\nadvertise = [123]\n", "pi.subagents.advertise.0"],
+      ['[pi.subagents]\nadvertise = [" "]\n', "pi.subagents.advertise.0"],
+    ]) {
+      expect(() => config(toml)).toThrow(err);
+    }
   });
 
   it("leaves the ACP binding timeout unset unless configured", () => {

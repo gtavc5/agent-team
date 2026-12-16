@@ -28,6 +28,7 @@ export type PiRuntimeSessionConfig = Pick<
   | "piExcludePackages"
   | "piOffline"
   | "piWebResearch"
+  | "piSubagents"
   | "piPresetModels"
   | "piAcpBindingIdleMs"
 >;
@@ -38,6 +39,10 @@ export function piSessionConfig(config: AppConfig): PiRuntimeSessionConfig {
     piExcludePackages: config.pi.exclude_packages ? [...config.pi.exclude_packages] : undefined,
     piOffline: config.pi.offline,
     piWebResearch: config.pi.web_research.enabled,
+    piSubagents: {
+      delegation: config.pi.subagents.delegation,
+      advertise: [...config.pi.subagents.advertise],
+    },
     piPresetModels: [
       ...new Set(
         config.presets.map((preset) => preset.model).filter((model) => model !== undefined),
