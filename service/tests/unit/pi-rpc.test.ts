@@ -13,11 +13,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_PI_SUBAGENTS_CONFIG,
   DEFAULT_SUBAGENT_TOOL_DESCRIPTION,
+  PI_SUBAGENTS_SKILL_EXCLUDE,
   discoverLocalPiPackages,
   resolveBundledAcpEntry,
   type PiPackageEntry,
 } from "../../src/session/pi-agent-home";
 import { LfJsonLineDecoder, MAX_FRAME_BYTES, PiRpcClient } from "../../src/session/pi-rpc";
+import { explainSpawnError } from "../../src/session/spawn-error";
 import { PiSession } from "../../src/session/pi";
 import {
   createPiWireTransport,
@@ -250,6 +252,59 @@ describe("PiRpcClient", () => {
       stdout.end();
     },
   );
+
+  it("explains missing or non-directory cwd instead of blaming the executable on spawn ENOENT", async () => {
+    const root = fs.mkdtempSync(path.join(testDirectory("yaat-spawn-cwd-"), "case-"));
+    const missingDir = path.join(root, "deleted-worktree");
+    const regularFile = path.join(root, "not-a-dir");
+    fs.writeFileSync(regularFile, "file");
+
+    const spawnFailure = async (options: Parameters<typeof PiRpcClient.spawn>[0]) => {
+      try {
+        const client = PiRpcClient.spawn(options);
+        const [reason] = (await once(client, "closed")) as [Error];
+        return reason;
+      } catch (error) {
+        return error as Error;
+      }
+    };
+
+    const missingReason = await spawnFailure({
+      binary: process.execPath,
+      args: ["-e", ""],
+      cwd: missingDir,
+      detached: false,
+    });
+    expect(missingReason.message).toBe(`Working directory does not exist: ${missingDir}`);
+
+    const fileReason = await spawnFailure({
+      binary: process.execPath,
+      args: ["-e", ""],
+      cwd: regularFile,
+      detached: false,
+    });
+    expect(fileReason.message).toBe(`Working directory is not a directory: ${regularFile}`);
+
+    const missingBin = path.join(root, "no-such-binary-yaat");
+    const binReason = await spawnFailure({
+      binary: missingBin,
+      args: [],
+      cwd: root,
+      detached: false,
+    });
+    expect(binReason.message).toContain("ENOENT");
+    expect(binReason.message).not.toContain("Working directory");
+
+    const codexEnoent = Object.assign(new Error("spawn /fake/bin/codex ENOENT"), {
+      code: "ENOENT",
+    });
+    expect(explainSpawnError(codexEnoent, missingDir).message).toBe(
+      `Working directory does not exist: ${missingDir}`,
+    );
+    expect(explainSpawnError(codexEnoent, root)).toBe(codexEnoent);
+    const eacces = Object.assign(new Error("spawn /fake/bin/codex EACCES"), { code: "EACCES" });
+    expect(explainSpawnError(eacces, missingDir)).toBe(eacces);
+  });
 });
 
 const temporaryDirectories: string[] = [];
@@ -566,7 +621,9 @@ describe("prepareControlledPiAgentHome", () => {
     const first = runtime();
     expect(first.resolvedPackages.piAntigravityEntryPath).toBe(entry);
     expect(JSON.parse(fs.readFileSync(first.settingsPath, "utf8"))).toMatchObject({
-      packages: [fs.realpathSync.native(subagents)],
+      packages: [
+        { source: fs.realpathSync.native(subagents), skills: [PI_SUBAGENTS_SKILL_EXCLUDE] },
+      ],
     });
     expect(fs.readFileSync(path.join(sourceAgentDir, "settings.json"), "utf8")).toBe(
       hostSettingsBefore,
@@ -585,7 +642,9 @@ describe("prepareControlledPiAgentHome", () => {
     const aliased = runtime();
     expect(aliased.resolvedPackages.piAntigravityEntryPath).toBe(entry);
     expect(JSON.parse(fs.readFileSync(aliased.settingsPath, "utf8"))).toMatchObject({
-      packages: [fs.realpathSync.native(subagents)],
+      packages: [
+        { source: fs.realpathSync.native(subagents), skills: [PI_SUBAGENTS_SKILL_EXCLUDE] },
+      ],
     });
     expect(
       runtime({ excludePackages: ["pi-antigravity-acp-provider"] }).resolvedPackages

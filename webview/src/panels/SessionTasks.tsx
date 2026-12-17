@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { isZh } from "../ui/i18n";
 import { tPanel, usePanelT, type PanelMessageKey } from "../ui/i18n/panels";
 import type { AgentInfo, Workspace } from "../domain/client";
+import { Icon } from "../ui/Icon";
 import { formatDuration } from "../ui/format";
 
 export interface TaskActions {
@@ -46,11 +47,12 @@ export function AgentTasks({
             )}
             {task.cancellable !== false && (
               <button
-                className="panel-btn danger tp-stop"
+                className="panel-btn danger ap-icon-action tp-stop"
+                title={t("taskStopLabel", { target: task.description || task.id })}
                 aria-label={t("taskStopLabel", { target: task.description || task.id })}
                 onClick={() => actions.onStopTask(w.id, a.id, task.id)}
               >
-                {t("stop")}
+                <Icon name="stop" />
               </button>
             )}
           </div>

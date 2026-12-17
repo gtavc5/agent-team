@@ -76,6 +76,11 @@ it("records Codex usage and lifecycle compaction/tool markers by source, thread,
   );
   expect(projectedItems.some(({ marker }) => marker === "toolStart")).toBe(true);
   expect(projectedItems.some(({ marker }) => marker === "compaction")).toBe(true);
+  const childStepEnd = rows.find(
+    ({ sessionId, marker, inferenceId }) =>
+      sessionId === "00000000-0000-4000-8000-000000000004" && marker === "stepEnd" && inferenceId,
+  );
+  expect(childStepEnd).toMatchObject({ model: "gpt-6.3-astra" });
 });
 
 it("does not record a read on steer acknowledgement; late Codex results keep their original turn", async () => {

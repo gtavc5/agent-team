@@ -28,10 +28,7 @@ export interface WorkspaceCommandContext {
   agentState(agent: AgentEntry): RunState;
   canSwitchBackend(agent: AgentEntry, state: SessionState): boolean;
   modelOptions(): ModelOption[] | undefined;
-  selectGeminiModel(
-    logicalModel: string,
-    readOnly?: boolean,
-  ): { model: string; retryAt?: number } | undefined;
+  selectGeminiModel(logicalModel: string): { model: string; retryAt?: number } | undefined;
   replaceBackendSession(
     agent: AgentEntry,
     params: {
@@ -262,7 +259,7 @@ export function handleModelCommand(
         ? fallback
         : undefined;
   const fast = Boolean(state.config.fast) && supportsFastMode(next);
-  const selected = ctx.selectGeminiModel(next, state.config.readOnly);
+  const selected = ctx.selectGeminiModel(next);
   const physical = selected?.model ?? next;
   const physicalEffort = selected
     ? clampGeminiEffort(physical, keep, agent.session.getAvailableThinkingLevels?.(physical))

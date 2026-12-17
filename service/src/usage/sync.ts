@@ -10,6 +10,7 @@ import {
   type AcpUsageRow,
   type AcpUsageSource,
 } from "./acp";
+import { reconcileCodexUsage } from "./codex-native";
 import { insertObservation, maintainUsageLedger, withLedger } from "./ledger";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { pruneArchivedAcp } from "./acp-prune";
@@ -92,7 +93,7 @@ function syncCodexWorkspaceBindings(baseDir: string): void {
 
 export function syncSources(baseDir: string): number {
   const prices = loadUsagePricing(baseDir);
-  maintainUsageLedger(baseDir, prices);
+  maintainUsageLedger(baseDir, prices, reconcileCodexUsage);
   syncCodexWorkspaceBindings(baseDir);
   const sessions = managedSessions(baseDir);
   return syncManagedPi(baseDir, sessions, prices) + syncManagedAcp(baseDir, sessions, prices);

@@ -223,7 +223,7 @@ it("reads every history window, preserves the reconnect anchor and restores evic
         .getByRole("button", { name: "Collapse steps" })
         .click();
       // The closing motion pins the clicked edge until the fold body unmounts.
-      await pressure.locator(".chat-fold-body").waitFor({ state: "detached" });
+      await output.waitFor({ state: "detached" });
       await clipAnchor(pressure);
       await settle();
       const anchor = (await visible())[0];
@@ -251,6 +251,15 @@ it("reads every history window, preserves the reconnect anchor and restores evic
       returning = false;
       await openPressure();
       expect(detailRequests).toBe(2);
+      await clipAnchor(pressure.getByRole("button", { name: /^Hide result \(/ }));
+      await settle();
+      await pressure.getByRole("button", { name: "Hide result", exact: true }).click();
+      await output.waitFor({ state: "detached" });
+      const trigger = pressure.getByRole("button", { name: /^Result \(/ });
+      expect(await trigger.evaluate((el) => el === document.activeElement)).toBe(true);
+      expect((await trigger.boundingBox())!.y).toBeGreaterThanOrEqual(
+        (await messages.boundingBox())!.y,
+      );
 
       await page.reload();
       expectSameView(await newestVisible(), newest);

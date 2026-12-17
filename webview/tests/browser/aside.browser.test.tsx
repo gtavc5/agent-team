@@ -23,7 +23,6 @@ import {
   mountSocketApp,
   socketReceiver,
   tapCenter,
-  themes,
 } from "../helpers/appBrowserKit";
 import { nextPaint, rowOffset, scrollGap, scrollTo, themedViewport } from "../helpers/browser";
 import { paintedContrast } from "../helpers/contrast";
@@ -129,7 +128,6 @@ function asideInfo(
     advisors: {},
     turnCount: 2,
     latestPreview: "Perseus reply",
-    advisoryReadOnly: false,
     lastReplyByAdvisor: {},
     lastReplyByModel: {},
     ...overrides,
@@ -146,7 +144,7 @@ function presetAgent(
   return adv(id, name, { avatar: `avatars/${name}.jpg`, color, model, ...extra });
 }
 
-function buildScenario(opts: { advisoryReadOnly?: boolean } = {}) {
+function buildScenario() {
   const allen = presetAgent("a1", "Allen", "openai-codex/gpt-5.4", "#8AB4F8");
   const perseus = presetAgent("adv1", "Perseus", "claude-opus-5-5", "#C0C0C0", {
     context: { tokens: 42_000, window: 1_000_000 },
@@ -172,7 +170,6 @@ function buildScenario(opts: { advisoryReadOnly?: boolean } = {}) {
       }),
     ],
     aside: asideInfo("w1", "m1", {
-      advisoryReadOnly: Boolean(opts.advisoryReadOnly),
       turnCount: 2,
       latestPreview: "Lock ordering looks sound; avoid holding across await.",
       lastReplyByModel: {
@@ -246,15 +243,25 @@ async function pressEl(element: Element, mobile: boolean): Promise<void> {
   await nextPaint();
 }
 
+async function expandAside(mobile: boolean, id = "aside-1"): Promise<void> {
+  const button = get(`[data-aside-id="${id}"] .aside-expand-btn`);
+  if (mobile) {
+    button.scrollIntoView({ block: "nearest" });
+    await nextPaint();
+  }
+  await pressEl(button, mobile);
+}
+
 async function bootBrowserAside(opts: {
   parent: Workspace;
+  extraWorkspaces?: Workspace[];
   asides?: Workspace[];
   config?: ReturnType<typeof browserAsideConfig>;
   history: Message[];
 }) {
   const { sock } = mountSocketApp(
     opts.parent.id,
-    initFrame([opts.parent], {
+    initFrame([opts.parent, ...(opts.extraWorkspaces ?? [])], {
       ...(opts.asides ? { asides: opts.asides } : {}),
       ...(opts.config ? { config: opts.config } : {}),
     }),
@@ -271,8 +278,20 @@ afterEach(async () => {
   await emulateMotion();
 });
 
+// Diagonal desktop/mobile pairs cover both themes for contrast checks and both interaction modes.
+const asideViewports = [
+  { width: 1280, height: 800, theme: "light", mobile: false },
+  { width: 390, height: 844, theme: "dark", mobile: true },
+] as const;
+
 describe("Aside in the browser", () => {
-  it.each(themes.flatMap((theme) => [320, 375, 390, 430, 1280].map((width) => ({ theme, width }))))(
+  it.each([
+    { width: 1280, theme: "light" },
+    { width: 430, theme: "dark" },
+    { width: 390, theme: "light" },
+    { width: 375, theme: "dark" },
+    { width: 320, theme: "dark" },
+  ] as const)(
     "keeps the Aside composer controls on their rows ($width $theme)",
     async ({ theme, width }) => {
       const mobile = width < 768;
@@ -289,6 +308,7 @@ describe("Aside in the browser", () => {
       const short = ["claude-opus-5-5", "claude-sonnet-5-5", "gpt-5.4"];
       parent.agents[0].model = long[1];
       const sock = await bootBrowserAside({ parent, asides: [aside], history: [anchor] });
+      await expandAside(mobile);
       await pressEl(get(".aside-card-body"), mobile);
       const strip = get(".aside-scope-strip");
       const recv = socketReceiver(sock, aside.id);
@@ -306,9 +326,7 @@ describe("Aside in the browser", () => {
             ...aside,
             agents,
             aside: asideInfo(parent.id, anchor.id, {
-              advisors: !fork
-                ? {}
-                : { adv2: { agentId: "adv2", contextMode: "fork", readOnlyEnforcement: "hard" } },
+              advisors: !fork ? {} : { adv2: { agentId: "adv2", contextMode: "fork" } },
             }),
           },
         });
@@ -384,20 +402,13 @@ describe("Aside in the browser", () => {
     },
   );
 
-  it.each(
-    themes.flatMap((theme) => [
-      { width: 1280, height: 800, theme, mobile: false },
-      { width: 390, height: 844, theme, mobile: true },
-    ]),
-  )(
+  it.each(asideViewports)(
     "keeps Aside actions legible and reachable through quoting, hand-off and model selection ($width $theme)",
     async ({ width, height, theme, mobile }) => {
       await themedViewport(width, height, theme);
       if (mobile) await emulateTouch(true);
 
-      const { parent, aside, anchor } = buildScenario({ advisoryReadOnly: false });
-      // Archived by the local default rule: starts collapsed without any
-      // server-persisted collapse state.
+      const { parent, aside, anchor } = buildScenario();
       const collapsedAside: Workspace = {
         ...aside,
         id: "aside-collapsed",
@@ -407,7 +418,6 @@ describe("Aside in the browser", () => {
           rMsg("r2", "adv2", "Also verify reconnect backoff.", 130, { replyTo: "u1" }),
         ],
         aside: asideInfo("w1", "m2", {
-          advisoryReadOnly: true,
           turnCount: 4,
           latestPreview: "Collapsed summary line",
         }),
@@ -422,6 +432,7 @@ describe("Aside in the browser", () => {
         history: [anchor, m2, m3],
       });
 
+      await expandAside(mobile, aside.id);
       const card = get(`.aside-card[data-aside-id="${aside.id}"]`);
       const collapsed = get(`.aside-collapsed[data-aside-id="${collapsedAside.id}"]`);
       // 2. WCAG >= 4.5 contrast across header, capability note, buttons, body, and collapsed row.
@@ -460,12 +471,9 @@ describe("Aside in the browser", () => {
       expect(document.querySelectorAll(".quote-bundle-chip").length).toBe(2);
       await pressEl(get(".quote-bar-close"), mobile);
 
-      // Verify advisory amber capability text contrast too (by expanding collapsedAside -> advisoryReadOnly).
-      await pressEl(get(".aside-expand-btn", collapsed), mobile);
+      await pressEl(collapsedExpandBtn, mobile);
       // Expand is local: no workspace_updated round-trip is needed.
-      const advisoryCard = get(`.aside-card[data-aside-id="${collapsedAside.id}"]`);
-      const advisoryCap = get(".aside-capability.advisory", advisoryCard);
-      expectLegible(advisoryCap);
+      const expandedCard = get(`.aside-card[data-aside-id="${collapsedAside.id}"]`);
 
       const advisorTrigger = get(".aside-advisor-trigger", card);
       await pressEl(advisorTrigger, mobile);
@@ -487,7 +495,7 @@ describe("Aside in the browser", () => {
       await nextPaint();
 
       // 5. Zero horizontal overflow & single-composer upward model list + touch keyboard hygiene.
-      expectNoHorizontalOverflow(0, document.documentElement, get(".messages"), card, advisoryCard);
+      expectNoHorizontalOverflow(0, document.documentElement, get(".messages"), card, expandedCard);
       expectHittable(get(".aside-quote-bundle-btn", card));
       expectHittable(get(".aside-collapse-btn", card));
 
@@ -543,7 +551,7 @@ describe("Aside in the browser", () => {
       // First Escape closes upward model list; second Escape exits draft aside scope.
       await userEvent.keyboard("{Escape}");
       await nextPaint();
-      expect(document.querySelector(".aside-model-popup")).toBeNull();
+      expect(page.getByRole("region", { name: "Select aside models" }).query()).toBeNull();
       expect(document.querySelector(".aside-scope-strip")).not.toBeNull();
       await userEvent.keyboard("{Escape}");
       await nextPaint();
@@ -551,12 +559,7 @@ describe("Aside in the browser", () => {
     },
   );
 
-  it.each(
-    themes.flatMap((theme) => [
-      { width: 1280, height: 800, theme },
-      { width: 390, height: 844, theme },
-    ]),
-  )(
+  it.each(asideViewports)(
     "preserves readingAnchor scroll position during dual simultaneous streaming inside expanded aside ($width $theme)",
     async ({ width, height, theme }) => {
       await themedViewport(width, height, theme);
@@ -605,8 +608,10 @@ describe("Aside in the browser", () => {
       });
 
       const sock = await bootBrowserAside({ parent, asides: [aside], history });
+      await expandAside(width < 768);
       const recv = socketReceiver(sock, aside.id);
       const scroll = get(".messages");
+      scrollTo(scroll, scroll.scrollHeight);
       await expect.poll(() => scrollGap(scroll)).toBeLessThanOrEqual(1);
 
       // Scroll up to read an earlier message (#msg-m5) while the aside below streams.
@@ -654,6 +659,53 @@ describe("Aside in the browser", () => {
     },
   );
 
+  it("remembers an expanded Aside through virtualization and workspace switches without keeping tool folds", async () => {
+    await themedViewport(1280, 640, "light");
+    const { parent, aside, anchor } = buildScenario();
+    const away = workspace("away", { name: "Away room", agents: parent.agents });
+    const sock = await bootBrowserAside({
+      parent,
+      extraWorkspaces: [away],
+      asides: [aside],
+      history: [
+        anchor,
+        ...Array.from({ length: 120 }, (_, i) =>
+          uMsg(
+            `later-${i}`,
+            `Follow-up ${i}\n\nMore transcript content.`,
+            anchor.timestamp + i + 1,
+          ),
+        ),
+      ],
+    });
+    const scroller = get(".messages");
+    const asideRow = () => document.querySelector(`[data-aside-id="${aside.id}"]`);
+    const toolFold = () => get<HTMLButtonElement>(".step-header button", asideRow()!);
+    scrollTo(scroller, 0);
+    await expect.poll(asideRow).not.toBeNull();
+    await expandAside(false, aside.id);
+    await pressEl(toolFold(), false);
+    expect(toolFold().getAttribute("aria-expanded")).toBe("true");
+
+    get("textarea.chat-input").focus(); // Focused transcript rows are pinned.
+    scrollTo(scroller, scroller.scrollHeight);
+    await expect.poll(asideRow).toBeNull();
+    scrollTo(scroller, 0);
+    await expect.poll(() => asideRow()?.textContent).toContain("Lock ordering looks sound");
+    expect(toolFold().getAttribute("aria-expanded")).toBe("true");
+
+    await page.getByText(away.name, { exact: true }).click();
+    socketReceiver(sock).historyPage(away.id, [uMsg("away-prompt", "In the away room", 50)]);
+    await expect.element(page.getByText("In the away room")).toBeVisible();
+    await page.getByText(parent.name, { exact: true }).click();
+    await expect.poll(() => asideRow()?.textContent).toContain("Lock ordering looks sound");
+    expect(toolFold().getAttribute("aria-expanded")).toBe("false");
+    await page.getByRole("button", { name: "Collapse", exact: true }).click();
+    await page.getByText(away.name, { exact: true }).click();
+    await page.getByText(parent.name, { exact: true }).click();
+    await expect.element(page.getByRole("button", { name: "Expand", exact: true })).toBeVisible();
+  });
+
   it("quote jump lands the aside reply in the viewport past a long anchor message", async () => {
     await themedViewport(1280, 800, "light");
     const allen = adv("a1", "Allen", { model: "openai-codex/gpt-5.4" });
@@ -665,8 +717,9 @@ describe("Aside in the browser", () => {
       messages: [
         uMsg("u1", "Review?", 110),
         rMsg("r1", "adv1", "Short quoted take.", 120, { replyTo: "u1" }),
+        ...Array.from({ length: 4 }, (_, i) => uMsg(`follow-${i}`, `Follow-up ${i}`, 130 + i)),
       ],
-      aside: asideInfo("w1", "m1", { turnCount: 2, latestPreview: "Short quoted take." }),
+      aside: asideInfo("w1", "m1", { turnCount: 6, latestPreview: "Short quoted take." }),
     });
     const longAnchor = rMsg(
       "m1",
@@ -723,6 +776,8 @@ describe("Aside in the browser", () => {
     ];
     const summary = asideInfo("w1", "m1", { turnCount: 3, latestPreview: "Perseus take" });
     const capture = async () => {
+      const collapsedSummary = get(".aside-collapsed-summary").textContent;
+      await expandAside(false);
       const card = () => get('.aside-card[data-aside-id="aside-1"]');
       await expect
         .poll(() =>
@@ -732,11 +787,6 @@ describe("Aside in the browser", () => {
       const personas = [...card().querySelectorAll(".aside-advisor-trigger")].map(
         (el) => el.textContent,
       );
-      await page.elementLocator(get(".aside-collapse-btn", card())).click();
-      await nextPaint();
-      const collapsedSummary = get(".aside-collapsed-summary").textContent;
-      await page.elementLocator(get(".aside-expand-btn")).click();
-      await nextPaint();
       return { personas, collapsedSummary };
     };
 
@@ -775,12 +825,7 @@ describe("Aside in the browser", () => {
     expect(freshView).toEqual(liveView);
   });
 
-  it.each(
-    themes.flatMap((theme) => [
-      { width: 1280, height: 800, theme, mobile: false },
-      { width: 390, height: 844, theme, mobile: true },
-    ]),
-  )(
+  it.each(asideViewports)(
     "renders joined effort styling, advisor-limit CTA, and distinct quote-chip targets ($width $theme)",
     async ({ width, height, theme, mobile }) => {
       await themedViewport(width, height, theme);
@@ -817,6 +862,7 @@ describe("Aside in the browser", () => {
         config: browserAsideConfig(true),
         history: [rMsg("m1", "a1", "Anchor", 50)],
       });
+      await expandAside(mobile);
       const card = get('.aside-card[data-aside-id="aside-1"]');
 
       // Bundle quote chips: jump and remove are separate, hittable,
@@ -858,16 +904,11 @@ describe("Aside in the browser", () => {
       expect(nitrogenBtn.disabled).toBe(true);
       await userEvent.keyboard("{Escape}");
       await nextPaint();
-      expect(document.querySelector(".aside-model-popup")).toBeNull();
+      expect(page.getByRole("region", { name: "Select aside models" }).query()).toBeNull();
     },
   );
 
-  it.each(
-    themes.flatMap((theme) => [
-      { width: 1280, height: 800, theme, mobile: false },
-      { width: 390, height: 844, theme, mobile: true },
-    ]),
-  )(
+  it.each(asideViewports)(
     "A2 fork toggle aligns in place and the live confirm footer is legible and hittable ($width $theme)",
     async ({ width, height, theme, mobile }) => {
       await themedViewport(width, height, theme);
@@ -996,6 +1037,7 @@ describe("Aside in the browser", () => {
       });
 
       // Live phase: a row click stages silently; only Add sends the invite.
+      await expandAside(mobile);
       const card = get('.aside-card[data-aside-id="aside-1"]');
       card.scrollIntoView({ block: "center" });
       await nextPaint();
@@ -1073,7 +1115,7 @@ describe("Aside in the browser", () => {
       messages: [uMsg("u1", "Check?", 100), rMsg("r1", "adv-sig", "Take", 110, { replyTo: "u1" })],
       aside: asideInfo("w1", "m1", {
         anchor: { messageId: "m1", agentId: "a1", author: "Ayanami", content: "Anchor" },
-        advisors: { "adv-sig": { agentId: "adv-sig", readOnlyEnforcement: "hard" } },
+        advisors: { "adv-sig": { agentId: "adv-sig" } },
       }),
     });
     const config = {
@@ -1113,6 +1155,7 @@ describe("Aside in the browser", () => {
       history: [rMsg("m1", "a1", "Anchor", 50)],
     });
 
+    await expandAside(false, aside.id);
     const card = get('.aside-card[data-aside-id="aside-cap"]');
     await pressEl(get(".aside-card-body", card), false);
     await pressEl(get(".aside-scope-add"), false);
@@ -1182,12 +1225,7 @@ describe("Aside in the browser", () => {
     expectNoHorizontalOverflow(0, document.documentElement, ref);
   });
 
-  it.each(
-    themes.flatMap((theme) => [
-      { width: 1280, height: 800, theme, mobile: false },
-      { width: 390, height: 844, theme, mobile: true },
-    ]),
-  )(
+  it.each(asideViewports)(
     "renders scoped aside quote bar and forward-ref jumps for main and aside sources ($width $theme)",
     async ({ width, height, theme, mobile }) => {
       await themedViewport(width, height, theme);
@@ -1236,6 +1274,7 @@ describe("Aside in the browser", () => {
         ],
       });
 
+      await expandAside(mobile, aside.id);
       // Rendered ForwardReference rows inside AsideTurnRow jump to main and aside sources cleanly.
       const mainRef = get('[id="aside-msg:u1"] .forward-ref');
       const asideRef = get('[id="aside-msg:u2"] .forward-ref');
@@ -1268,7 +1307,7 @@ describe("Aside in the browser", () => {
       await pressEl(get(".quote-bar-content", mainQuoteBar), mobile);
       await expect.poll(() => get("#msg-m2").classList.contains("message-highlight")).toBe(true);
       await pressEl(mainRemove, mobile);
-      expect(document.querySelector(".quote-bar")).toBeNull();
+      expect(get(".input-area").querySelector(".quote-bar")).toBeNull();
 
       // Quote an aside reply while still scoped: stays in aside scope, shows .quote-bar, jumps to reply.
       await pressEl(get('[id="aside-msg:r1"] .btn-quote'), mobile);

@@ -567,6 +567,8 @@ export const workspaceMessages = {
     "zh-CN": "无法清除已保存的壁纸。",
   },
   glassTranslucency: { en: "Glass translucency", "zh-CN": "毛玻璃透明度" },
+  glassLabel: { en: "Glass", "zh-CN": "毛玻璃" },
+  replaceWallpaper: { en: "Replace", "zh-CN": "更换" },
   glassAiry: { en: "Airy", "zh-CN": "通透" },
   glassStandard: { en: "Standard", "zh-CN": "标准" },
   glassFocused: { en: "Focused", "zh-CN": "专注" },

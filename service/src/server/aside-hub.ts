@@ -7,13 +7,17 @@ import {
   extractAsideMentions,
   isAcceptedAsideReply,
   isAsideGuestName,
-  readOnlyEnforcementFor,
   resolveAsidePersona,
   type AsideAdvisorSpec,
   type AsideAnchorSnapshot,
   type AsideForkOrigin,
 } from "../../../shared/aside";
-import { catalogMatch, sharedGeminiSlug, shortModel } from "../../../shared/models";
+import {
+  catalogMatch,
+  logicalModelKey,
+  sameLogicalModel,
+  shortModel,
+} from "../../../shared/models";
 import type { AppConfig } from "../config/config";
 import {
   AGENT_PRESETS,
@@ -125,7 +129,7 @@ function findAdvisorByModel(aside: Workspace, modelId: string): AgentEntry | und
   const needle = modelId.trim();
   if (!needle) return undefined;
   for (const entry of aside.agents.values()) {
-    if (entry.info.model.trim() === needle) return entry;
+    if (sameLogicalModel(entry.info.model.trim(), needle)) return entry;
   }
   return undefined;
 }
@@ -152,13 +156,11 @@ export function matchParticipantModelMention(
   const exact = participantModels.find((id) => id.toLowerCase() === needle);
   if (exact) return exact;
 
-  if (sharedGeminiSlug(needle)) {
-    const matched = catalogMatch(participantModels, needle);
-    if (matched) return matched;
-  }
+  const matched = catalogMatch(participantModels, needle);
+  if (matched) return matched;
   // A short @mention still identifies one model when Pi advertises both pool aliases.
   const unique = (matches: string[]) =>
-    new Set(matches.map((id) => sharedGeminiSlug(id) ?? id)).size === 1 ? matches[0] : undefined;
+    new Set(matches.map(logicalModelKey)).size === 1 ? matches[0] : undefined;
   const shortMatches = participantModels.filter((id) => shortModel(id).toLowerCase() === needle);
   const short = unique(shortMatches);
   if (short) return short;
@@ -244,10 +246,8 @@ export class AsideHub {
   ): PriorAdvisorReply | undefined {
     const needle = modelId.trim();
     if (!needle) return undefined;
-    return this.findLatestPriorReply(
-      parentWorkspaceId,
-      excludeAsideId,
-      (entry) => entry.info.model.trim() === needle,
+    return this.findLatestPriorReply(parentWorkspaceId, excludeAsideId, (entry) =>
+      sameLogicalModel(entry.info.model.trim(), needle),
     );
   }
 
@@ -260,9 +260,9 @@ export class AsideHub {
     for (const child of this.childrenOf(parentWorkspaceId)) {
       if (child.id === excludeAsideId) continue;
       for (const entry of child.agents.values()) {
-        if (entry.info.model !== modelId) continue;
+        if (!sameLogicalModel(entry.info.model, modelId)) continue;
         const ts =
-          child.aside?.summary?.lastReplyByModel?.[modelId]?.timestamp ??
+          child.aside?.summary?.lastReplyByModel?.[entry.info.model]?.timestamp ??
           child.lastActivityAt ??
           child.createdAt;
         if (!best || ts >= best.timestamp) {
@@ -315,7 +315,11 @@ export class AsideHub {
     ];
     const resolution = resolveAsidePersona({
       modelId,
-      parentAgents: [...parent.agents.values()].map((e) => e.info),
+      effortLevels: effortLevelsForModel(modelId, this.deps.models()),
+      parentAgents: [...parent.agents.values()].map(({ info, session }) => ({
+        ...info,
+        effort: session.getState().config.effort,
+      })),
       ...(preferredParentAgentId !== undefined ? { preferredParentAgentId } : undefined),
       presets: deduped,
       usedNames,
@@ -440,7 +444,6 @@ export class AsideHub {
     aside.aside!.advisors[info.id] = {
       agentId: info.id,
       presetName: spec.name,
-      readOnlyEnforcement: readOnlyEnforcementFor(spec.model),
       ...(forked ? { contextMode: "fork" as const, forkedFrom: forkOrigin } : undefined),
       ...(prior && {
         carriedFromAsideId: prior.asideId,
@@ -760,21 +763,22 @@ export class AsideHub {
     // Preflight every fork before mutation; duplicate seat if any spec for that model forks (either order).
     const specs = params.advisors ?? [];
     const forkModels = new Set(
-      specs.filter((s) => s.contextMode === "fork").map((s) => s.model.trim()),
+      specs.filter((s) => s.contextMode === "fork").map((s) => logicalModelKey(s.model.trim())),
     );
     const requestedModels = new Set<string>();
     for (const rawSpec of specs) {
-      const modelKey = rawSpec.model.trim();
-      if (modelKey && requestedModels.has(modelKey) && forkModels.has(modelKey))
+      const model = rawSpec.model.trim();
+      const modelKey = logicalModelKey(model);
+      if (model && requestedModels.has(modelKey) && forkModels.has(modelKey))
         throw new Error(
-          `Aside already has a ${modelKey} advisor in this request; fork into a new aside instead`,
+          `Aside already has a ${model} advisor in this request; fork into a new aside instead`,
         );
       if (rawSpec.contextMode === "fork") {
-        parent.preparePiFork(anchorMsg, modelKey);
-        const seated = aside && findAdvisorByModel(aside, modelKey);
+        parent.preparePiFork(anchorMsg, model);
+        const seated = aside && findAdvisorByModel(aside, model);
         if (seated)
           throw new Error(
-            `Aside already has a ${modelKey} advisor (${seated.info.name}); fork into a new aside instead`,
+            `Aside already has a ${model} advisor (${seated.info.name}); fork into a new aside instead`,
           );
       }
       if (modelKey) requestedModels.add(modelKey);
@@ -786,17 +790,18 @@ export class AsideHub {
     const guestReservations = this.priorGuestReservations(
       parent,
       aside,
-      (params.advisors ?? []).map((s) => s.model.trim()),
+      specs.map((s) => logicalModelKey(s.model.trim())),
     );
 
-    for (const rawSpec of params.advisors ?? []) {
-      const modelKey = rawSpec.model.trim();
-      if (!modelKey || seenNewModels.has(modelKey)) continue;
-      this.assertValidSpecEffort({ ...rawSpec, model: modelKey });
-      if (aside && findAdvisorByModel(aside, modelKey)) continue;
+    for (const rawSpec of specs) {
+      const model = rawSpec.model.trim();
+      const modelKey = logicalModelKey(model);
+      if (!model || seenNewModels.has(modelKey)) continue;
+      this.assertValidSpecEffort({ ...rawSpec, model });
+      if (aside && findAdvisorByModel(aside, model)) continue;
       const resolved = this.specForModel(
         parent,
-        modelKey,
+        model,
         presets,
         aside,
         new Set([...seenNewNames, ...this.reservedGuestNames(guestReservations, modelKey)]),
@@ -889,7 +894,7 @@ export class AsideHub {
           }
           break;
         }
-        const idx = newSpecs.findIndex((s) => s.model.trim() === modelId);
+        const idx = newSpecs.findIndex((s) => sameLogicalModel(s.model.trim(), modelId));
         if (idx >= 0) {
           mentionedNewSpecIndices.add(idx);
           break;

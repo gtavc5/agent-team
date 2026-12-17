@@ -1,4 +1,5 @@
 import { useProjectT } from "../ui/i18n/project";
+import { exitPanel } from "../ui/useExitMotion";
 import type { ReactNode } from "react";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { IssueRefContext, ProsePathContext } from "../chat/markdown";
@@ -188,7 +189,7 @@ export const BoardPage = memo(function BoardPage({
   }, [mode, view, filter.archive]);
 
   return (
-    <div className="board-overlay" onClick={onClose}>
+    <div ref={exitPanel} className="board-overlay" onClick={onClose}>
       <div
         ref={pageRef}
         className={`board-page${detail ? " has-detail" : ""}`}

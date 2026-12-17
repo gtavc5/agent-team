@@ -5,6 +5,7 @@ import { traceBytes, type TraceRow, type TraceWindow } from "../../../shared/sub
 import { type StreamEvent } from "../domain/client";
 import { SUBAGENT_KINDS } from "../domain/streamEvents";
 import { formatRunTime, formatTokens } from "../ui/format";
+import { Icon, type IconName } from "../ui/Icon";
 import { telemetryTarget } from "../ui/telemetryEvents";
 import { shortModel } from "../workspace/models";
 import { timelineBlocks, type TimelineBlock } from "./events";
@@ -20,15 +21,15 @@ import { ChatFoldBody, useChatFold } from "./useChatFold";
 
 import { EventItem } from "./EventItem";
 import { BottomCollapse } from "./TraceCollapse";
-const SUBAGENT_STATUS_ICONS: Record<SubagentStatus, string> = {
-  queued: "◷",
-  running: "↻",
-  completed: "✓",
-  failed: "✗",
-  partial: "◐",
-  paused: "Ⅱ",
-  stopped: "◼",
-  rejected: "⊘",
+const SUBAGENT_STATUS_ICONS: Record<SubagentStatus, IconName> = {
+  queued: "clock",
+  running: "refresh",
+  completed: "check",
+  failed: "close",
+  partial: "partial",
+  paused: "pause",
+  stopped: "stop",
+  rejected: "rejected",
 };
 
 export type TraceScope = {
@@ -108,26 +109,31 @@ export const SubAgentItem = memo(function SubAgentItem({
           {...telemetryTarget("trace.subagent_toggle")}
           aria-label={open ? tr("collapseSubagent", { role }) : tr("expandSubagent", { role })}
         >
-          <span className="trace-caret" aria-hidden="true">
-            ▸
-          </span>
+          <Icon name="chevron" />
         </button>
-        <span className={`subagent-status-icon subagent-icon-${status}`} title={statusTitle}>
-          {SUBAGENT_STATUS_ICONS[status]}
+        <span
+          className={`subagent-status-icon subagent-icon-${status}`}
+          role="img"
+          aria-label={statusTitle}
+          title={statusTitle}
+        >
+          <Icon name={SUBAGENT_STATUS_ICONS[status]} />
         </span>
-        <span className="subagent-desc clip" title={role}>
-          {role}
+        <span className="subagent-title">
+          <span className="subagent-desc clip" title={role}>
+            {role}
+          </span>
+          {sa.model && (
+            <span className="subagent-model clip" title={sa.model}>
+              {shortModel(sa.model)}
+            </span>
+          )}
+          {sa.effort && (
+            <span className="subagent-effort clip" title={tr("effortTitle", { effort: sa.effort })}>
+              {sa.effort}
+            </span>
+          )}
         </span>
-        {sa.model && (
-          <span className="subagent-model clip" title={sa.model}>
-            {shortModel(sa.model)}
-          </span>
-        )}
-        {sa.effort && (
-          <span className="subagent-effort clip" title={tr("effortTitle", { effort: sa.effort })}>
-            {sa.effort}
-          </span>
-        )}
         {ran != null && (
           <span className="subagent-time" title={tr("howLongRan")}>
             {formatRunTime(ran)}

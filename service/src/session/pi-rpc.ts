@@ -1,11 +1,17 @@
 import type { RpcExtensionUIResponse, RpcResponse } from "@earendil-works/pi-coding-agent";
-import { execFile, spawn, type ChildProcess } from "node:child_process";
+import {
+  execFile,
+  spawn,
+  type ChildProcess,
+  type ChildProcessWithoutNullStreams,
+} from "node:child_process";
 import { EventEmitter, once } from "node:events";
 import type { Readable, Writable } from "node:stream";
 import { LfJsonLineDecoder } from "./lf-json";
 import { promisify } from "node:util";
 import { captureAcpExit, type AcpProcessTarget } from "./acp/process-exit";
 import { retireOnEof } from "./retire";
+import { explainSpawnError } from "./spawn-error";
 import { windowsPiEntry } from "./pi-package-entry";
 import { optional } from "./pi-values";
 export { LfJsonLineDecoder, MAX_FRAME_BYTES, PiRpcFrameError } from "./lf-json";
@@ -27,7 +33,7 @@ export type PiTransport = {
   child?: ChildProcess;
 };
 
-type ClientOptions = { requestTimeoutMs?: number; maxFrameBytes?: number };
+type ClientOptions = { requestTimeoutMs?: number; maxFrameBytes?: number; cwd?: string };
 
 export type PiRpcSpawnOptions = ClientOptions & {
   binary?: string;
@@ -116,7 +122,7 @@ export class PiRpcClient extends EventEmitter {
       this.emit("stderr", chunk.toString());
     });
     stderr?.on("error", (error) => this.emit("stderr", error.message));
-    child?.on("error", (error) => this.fail(error));
+    child?.on("error", (error) => this.fail(explainSpawnError(error, this.options.cwd)));
     // Child exit can precede buffered stdout; close cannot.
     child?.once("close", (code, signal) =>
       this.fail(new Error(`Pi process exited (${code ?? signal ?? "unknown"})`)),
@@ -136,9 +142,14 @@ export class PiRpcClient extends EventEmitter {
       windowsHide: true,
       stdio: "pipe" as const,
     };
-    const child = entry
-      ? spawn(process.execPath, [entry, ...args], config)
-      : spawn(binary, args, config);
+    let child: ChildProcessWithoutNullStreams;
+    try {
+      child = entry
+        ? spawn(process.execPath, [entry, ...args], config)
+        : spawn(binary, args, config);
+    } catch (error) {
+      throw explainSpawnError(error, cwd);
+    }
     const { stdin, stdout, stderr } = child;
     return new PiRpcClient({ stdin, stdout, stderr, child }, options);
   }

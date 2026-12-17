@@ -15,6 +15,7 @@ import type { PiMcpBridgeOptions } from "../../src/acp-provider/mcp/bridge";
 import {
   mkdirSync,
   readFileSync,
+  readdirSync,
   writeFileSync,
   unlinkSync,
   statSync,
@@ -24,8 +25,9 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, expect, it, vi } from "vitest";
 import type { SessionEntry, SessionHeader } from "@earendil-works/pi-coding-agent";
-import { readOnlyEnforcementFor } from "../../../shared/aside";
 import { AntigravityRuntime } from "../../src/acp-provider/runtime";
+import { AntigravityAcpConnection } from "../../src/acp-provider/acp/connection";
+import { decodeSessionState } from "../../src/acp-provider/acp/session-state";
 import { AcpSessionStore } from "../../src/acp-provider/acp/session-store";
 import { forkOrigin } from "../../src/acp-provider/acp/fork";
 import { FALLBACK_MODELS } from "../../src/acp-provider/models";
@@ -45,6 +47,8 @@ const author = "author";
 const advisor = "advisor";
 const user = { role: "user" as const, content: "author question", timestamp: 1 };
 const question = { role: "user" as const, content: "advisor question", timestamp: 2 };
+const piTool = (name: string) => ({ name, description: name, parameters: Type.Object({}) });
+
 interface Request {
   id: number;
   method: string;
@@ -82,7 +86,10 @@ vi.mock("../../src/acp-provider/acp/process", async (original) => ({
   ...(await original<typeof import("../../src/acp-provider/acp/process")>()),
   AntigravityProcess: class {
     alive = true;
-    exited = new Promise(() => {});
+    exited =
+      scenario === "early exit"
+        ? Promise.resolve({ code: 1, signal: null, stderrTail: "" })
+        : new Promise(() => {});
     stderrTail = "";
     onStderrLine() {}
     input: ReadableStream<Uint8Array>;
@@ -158,6 +165,136 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
+function bindingReasons(profile: string) {
+  const dir = join(profile, "debug");
+  return readdirSync(dir)
+    .map((file) => {
+      const log = readFileSync(join(dir, file), "utf8");
+      expect(log).not.toContain(user.content);
+      expect(log).not.toContain(parent);
+      const bindings = log
+        .trim()
+        .split("\n")
+        .map(
+          (line) =>
+            JSON.parse(line) as {
+              event: string;
+              reason: string;
+              outcome: string;
+              durationMs: number;
+            },
+        )
+        .filter(({ event }) => event === "binding");
+      expect(bindings).toHaveLength(1);
+      const [record] = bindings;
+      expect(record.durationMs).toBeGreaterThanOrEqual(0);
+      return `${record.reason}:${record.outcome}`;
+    })
+    .sort();
+}
+
+it("records cold ACP setup once per process, including checkpoint replacements", async () => {
+  scenario = "warm";
+  requests = [];
+  flags = [];
+  const root = testDirectory("agy-diagnostics-");
+  const layout = yaatLayout(root);
+  const stub = stubAgy(root);
+  vi.stubEnv("PI_CODING_AGENT_DIR", layout.piHomeDir);
+  vi.stubEnv("PI_ANTIGRAVITY_ACP_DEBUG", "1");
+  vi.stubEnv("YAAT_AGY_BIN", stub.YAAT_AGY_BIN);
+  vi.stubEnv("GEMINI_API_KEY", stub.GEMINI_API_KEY);
+  const runtime = new AntigravityRuntime(undefined, "yolo", new AcpSessionStore());
+  const send = (messages: Message[]) =>
+    runtime.stream(model, { messages }, { sessionId: author }).stream.result();
+  try {
+    runtime.setSessionCwd(author, cwd);
+    const answer = await send([user]);
+    expect(await compact(runtime, [user, answer])).toMatchObject({
+      compaction: { details: { mode: "warm" } },
+    });
+    await runtime.discoverModels();
+    await runtime.summarizeFreshSession(model, cwd, "checkpoint", new AbortController().signal);
+    const next = await send([user]);
+    expect(next.stopReason, next.errorMessage).toBe("stop");
+    await runtime.invalidateSession(author);
+    const replacement = await send([user]);
+    const messages: Message[] = [user, replacement];
+    // Exercise runtime restore selection with the recorded session state, not synthetic RPC frames.
+    const proto = AntigravityAcpConnection.prototype;
+    const state = decodeSessionState(snap.fork.result);
+    vi.spyOn(proto, "getSessionState").mockReturnValue(state);
+    vi.spyOn(proto, "resumeSession")
+      .mockResolvedValueOnce(state)
+      .mockRejectedValueOnce(Error("unsupported"));
+    vi.spyOn(proto, "loadSession").mockResolvedValueOnce(state);
+    for (let i = 0; i < 2; i++) {
+      await runtime.closeSession(author);
+      runtime.setSessionCwd(author, cwd);
+      messages.push(question);
+      const reply = await send(messages);
+      expect(reply.stopReason, reply.errorMessage).toBe("stop");
+      messages.push(reply);
+    }
+    scenario = "early exit";
+    await expect(runtime.discoverModels()).rejects.toThrow();
+    expect(bindingReasons(layout.acpProfileDir)).toEqual([
+      "checkpoint:ok",
+      "discovery:error",
+      "discovery:ok",
+      "load:ok",
+      "new:ok",
+      "post-compaction:ok",
+      "post-compaction:ok",
+      "resume:ok",
+    ]);
+  } finally {
+    await runtime.close();
+  }
+});
+
+it("launches ACP with a native read-only guard and rebuilds bindings when write/edit tools change", async () => {
+  scenario = "warm";
+  requests = [];
+  flags = [];
+  const root = testDirectory("agy-tool-catalog-");
+  const layout = yaatLayout(root);
+  const stub = stubAgy(root);
+  vi.stubEnv("PI_CODING_AGENT_DIR", layout.piHomeDir);
+  vi.stubEnv("YAAT_READ_ONLY", undefined);
+  vi.stubEnv("YAAT_AGY_BIN", stub.YAAT_AGY_BIN);
+  vi.stubEnv("GEMINI_API_KEY", stub.GEMINI_API_KEY);
+  const runtime = new AntigravityRuntime(undefined, "yolo", new AcpSessionStore());
+  const readTools = ["bash", "web_search", "fetch_content"];
+  const cases = [
+    { names: readTools, launches: 1, flag: "1" },
+    { names: readTools, launches: 1, flag: "1" },
+    { names: [...readTools, "write"], launches: 2, flag: undefined },
+    { names: [...readTools, "edit"], launches: 3, flag: undefined },
+    { names: [...readTools, "write", "edit"], launches: 4, flag: undefined },
+    { names: readTools, launches: 5, flag: "1" },
+    { names: [], launches: 6, flag: "1" },
+  ];
+  const messages: Message[] = [];
+  try {
+    runtime.setSessionCwd(author, cwd);
+    for (const { names, launches, flag } of cases) {
+      messages.push({ ...user, timestamp: messages.length });
+      const answer = await runtime
+        .stream(model, { messages, tools: names.map(piTool) }, { sessionId: author })
+        .stream.result();
+      expect(answer.stopReason, answer.errorMessage).toBe("stop");
+      messages.push(answer);
+      expect(flags).toHaveLength(launches);
+      expect(flags.at(-1)).toBe(flag);
+      expect(process.env.YAAT_READ_ONLY).toBeUndefined();
+      expect(requests.filter(({ method }) => method === "session/new")).toHaveLength(launches);
+    }
+  } finally {
+    await runtime.close();
+  }
+});
+
 it.each([
   "warm",
   "fork auth",
@@ -180,6 +317,7 @@ it.each([
   requests = [];
   flags = [];
   const layout = yaatLayout(testDirectory("agy-fork-"));
+  if (which === "warm" || which === "rejected") vi.stubEnv("PI_ANTIGRAVITY_ACP_DEBUG", "1");
   vi.stubEnv("PI_CODING_AGENT_DIR", layout.piHomeDir);
   vi.stubEnv("YAAT_READ_ONLY", undefined);
   mkdirSync(layout.acpConversationsDir, { recursive: true });
@@ -198,7 +336,7 @@ it.each([
   try {
     runtime.setSessionCwd(author, cwd);
     const answer = await runtime
-      .stream(model, { messages: [user] }, { sessionId: author })
+      .stream(model, { messages: [user], tools: [piTool("write")] }, { sessionId: author })
       .stream.result();
     expect(answer.stopReason, answer.errorMessage).toBe("stop");
     if (which === "restore auth") {
@@ -259,6 +397,7 @@ it.each([
           model,
           {
             systemPrompt: "advisor instructions",
+            tools: which === "writable" ? [piTool("edit")] : [],
             messages: [
               which === "edited" ? { ...user, content: "edited question" } : user,
               answer,
@@ -297,7 +436,10 @@ it.each([
     expect(flags.slice(1)).toEqual(
       Array(flags.length - 1).fill(which === "writable" ? undefined : "1"),
     );
-    expect(readOnlyEnforcementFor(`antigravity-acp/${model.id}`)).toBe("advisory");
+    if (which === "warm")
+      expect(bindingReasons(layout.acpProfileDir)).toEqual(["fork:ok", "new:ok"]);
+    if (which === "rejected")
+      expect(bindingReasons(layout.acpProfileDir)).toEqual(["fork:error", "new:ok", "new:ok"]);
     expect(store.get(advisor)?.inheritedThrough).toBe(which === "warm" ? 0 : undefined);
   } finally {
     await runtime.close();

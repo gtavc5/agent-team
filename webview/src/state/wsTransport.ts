@@ -2,6 +2,7 @@ import type { TelemetryAction } from "../../../shared/telemetry";
 import {
   isServerWsMessage,
   type ClientWsMessage,
+  type ClientWsType,
   type ServerWsMessage,
 } from "../../../shared/ws-protocol";
 import { configureTelemetry, recordTelemetry } from "../ui/telemetry";
@@ -20,27 +21,64 @@ export function resolveWsUrl(): string {
   return `${proto}//${loc.host}${loc.pathname}`;
 }
 
-export function wsTelemetryAction(data: ClientWsMessage): TelemetryAction | undefined {
-  switch (data.type) {
-    case "interrupt":
-    case "abort":
-    case "cancel_subagent":
-      return "chat.stop";
-    case "cancel_queued":
-      return "chat.cancel_queued";
-    case "steer_queued":
-      return "chat.steer_queued";
-    case "load_message_details":
-      return "trace.load_details";
-    case "archive_workspace":
-      return "workspace.archive";
-    case "unarchive_workspace":
-      return "workspace.restore";
-    case "refresh_quota":
-      return data.force === true ? "quota.refresh" : undefined;
-    default:
-      return undefined;
-  }
+type WsTelemetry = { kind: "direct" | "mixed"; action: TelemetryAction } | "caller" | "excluded";
+
+const wsTelemetry: Record<ClientWsType, WsTelemetry> = {
+  set_effort: { kind: "direct", action: "agent.effort" },
+  set_reporting: { kind: "direct", action: "agent.reporting" },
+  aside_send: { kind: "direct", action: "aside.send" },
+  aside_invite: { kind: "direct", action: "aside.invite" },
+  aside_promote: { kind: "direct", action: "aside.promote" },
+  schedule_create: { kind: "direct", action: "schedule.create" },
+  schedule_cancel: { kind: "direct", action: "schedule.cancel" },
+  schedule_send_now: { kind: "direct", action: "schedule.send_now" },
+  schedule_dismiss: { kind: "direct", action: "schedule.dismiss" },
+  ui_dialog_response: { kind: "direct", action: "dialog.respond" },
+  rename_project: { kind: "direct", action: "project.rename" },
+  archive_project: { kind: "direct", action: "project.archive" },
+  seal_project: { kind: "direct", action: "project.seal" },
+  delete_project: { kind: "direct", action: "project.delete" },
+  purge_archived: { kind: "direct", action: "workspace.purge_archived" },
+  archive_workspace: { kind: "direct", action: "workspace.archive" },
+  unarchive_workspace: { kind: "direct", action: "workspace.restore" },
+  cancel_queued: { kind: "direct", action: "chat.cancel_queued" },
+  steer_queued: { kind: "direct", action: "chat.steer_queued" },
+  abort: { kind: "direct", action: "chat.stop" },
+  cancel_subagent: { kind: "direct", action: "chat.stop" },
+
+  interrupt: { kind: "mixed", action: "chat.stop" },
+  load_message_details: { kind: "mixed", action: "trace.load_details" },
+  refresh_quota: { kind: "mixed", action: "quota.refresh" },
+
+  send_message: "caller",
+  load_messages: "caller",
+  create_workspace: "caller",
+  create_project: "caller",
+  add_agent: "caller",
+  delete_workspace: "caller",
+  remove_agent: "caller",
+  clear_context: "caller",
+  search: "caller",
+
+  ping: "excluded",
+  open_workspace: "excluded",
+  mark_seen: "excluded",
+  list_dirs: "excluded",
+  load_subagent_trace: "excluded",
+  recheck_codex_auth: "excluded",
+  restart_server: "excluded",
+};
+
+function wsTelemetryAction(
+  data: ClientWsMessage,
+  userIntent?: boolean,
+): TelemetryAction | undefined {
+  const rule = wsTelemetry[data.type];
+  if (rule === "caller" || rule === "excluded" || userIntent === false) return;
+  // Only the caller knows which fan-out frame or hydration request represents a gesture.
+  if (rule.kind === "mixed" && userIntent !== true) return;
+  if (data.type === "refresh_quota" && data.force !== true) return;
+  return rule.action;
 }
 
 export interface WsTransportHandlers {
@@ -93,11 +131,9 @@ export class WsTransport {
     this.settleProbe();
   }
 
-  send(data: ClientWsMessage, userIntent = false): boolean {
-    if (userIntent) {
-      const action = wsTelemetryAction(data);
-      if (action) recordTelemetry(action);
-    }
+  send(data: ClientWsMessage, userIntent?: boolean): boolean {
+    const action = wsTelemetryAction(data, userIntent);
+    if (action) recordTelemetry(action);
     if (this.ws?.readyState !== WebSocket.OPEN) return false;
     this.ws.send(JSON.stringify(data));
     return true;

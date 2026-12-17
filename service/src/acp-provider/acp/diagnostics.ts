@@ -23,7 +23,14 @@ export type AcpOperation =
   | "session/set_mode"
   | "session/set_config_option"
   | "session/prompt";
+export interface BindingSetup {
+  startedAt: number;
+  reason: BindingReason;
+}
+type BindingReason =
+  "new" | "resume" | "load" | "fork" | "checkpoint" | "discovery" | "post-compaction";
 type RecordData =
+  | { event: "binding"; reason: BindingReason; durationMs: number; outcome: "ok" | "error" }
   | { event: "spawn"; platform: string; arch: string }
   | { event: "identity"; name: string; version: string }
   | { event: "operation_start"; operation: AcpOperation; id: number }
@@ -52,6 +59,7 @@ export class AcpDiagnostics {
   constructor(
     enabled = process.env.PI_ANTIGRAVITY_ACP_DEBUG === "1",
     directory = path.join(resolveConfigRoot(), "debug"),
+    private pendingBinding?: BindingSetup,
   ) {
     if (!enabled) return;
     try {
@@ -64,6 +72,19 @@ export class AcpDiagnostics {
     } catch {
       // Diagnostics must never prevent an ACP request or process from running.
     }
+  }
+
+  // Abort or process exit can close the log before the setup await rejects.
+  finishBinding(outcome: "ok" | "error"): void {
+    if (!this.pendingBinding) return;
+    const { reason, startedAt } = this.pendingBinding;
+    this.pendingBinding = undefined;
+    this.write({
+      event: "binding",
+      reason,
+      durationMs: Math.round(performance.now() - startedAt),
+      outcome,
+    });
   }
 
   spawn(): void {
@@ -134,6 +155,7 @@ export class AcpDiagnostics {
   }
 
   exit(code: number | null, signal: NodeJS.Signals | null): void {
+    this.finishBinding("error");
     this.write({ event: "exit", code, signal });
     this.close();
   }
@@ -151,18 +173,18 @@ export class AcpDiagnostics {
 
   private write(data: RecordData): void {
     if (this.state.kind !== "open") return;
-    const record =
-      JSON.stringify({
-        timestamp: new Date().toISOString(),
-        elapsedMs: Math.round(performance.now() - this.startedAt),
-        ...data,
-      }) + "\n";
-    const bytes = Buffer.byteLength(record);
-    if (this.state.bytes + bytes > DIAGNOSTIC_FILE_BYTES) {
-      this.close();
-      return;
-    }
     try {
+      const record =
+        JSON.stringify({
+          timestamp: new Date().toISOString(),
+          elapsedMs: Math.round(performance.now() - this.startedAt),
+          ...data,
+        }) + "\n";
+      const bytes = Buffer.byteLength(record);
+      if (this.state.bytes + bytes > DIAGNOSTIC_FILE_BYTES) {
+        this.close();
+        return;
+      }
       fs.writeSync(this.state.fd, record);
       this.state.bytes += bytes;
     } catch {

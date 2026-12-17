@@ -64,21 +64,23 @@ describe("AgentsPanel", () => {
       "running tests",
       "opus 5.5 [1m]",
       "high",
-      "850k / 1M",
+      "85% / 1M",
     ]) {
       expect(within(modules).getByText(text)).toBeTruthy();
     }
     expect(modules.querySelector(".ap-work .ap-work-title")!.textContent).toBe("C++20 modules");
     expect(modules.querySelector(".ap-work .ap-task")!.textContent).toBe("scan imports");
-    expect(modules.querySelector(".ap-context-bar span")!.className).toBe("high");
+    expect(within(modules).getByRole("meter", { name: "kisara's context" }).title).toContain(
+      (850000).toLocaleString(),
+    );
     expect(modules.className).toContain("active");
   });
 
   it("does not offer Stop or Archive on the idle lead card", () => {
     const { leadCard } = panel();
-    expect(within(leadCard).queryByText("Stop")).toBeNull();
+    expect(within(leadCard).queryByRole("button", { name: "Stop" })).toBeNull();
     // A lead goes with its project.
-    expect(within(leadCard).queryByText("Archive")).toBeNull();
+    expect(within(leadCard).queryByRole("button", { name: "Archive" })).toBeNull();
   });
 
   it("switches whether a session reports to the lead, the lead having no switch", () => {
@@ -98,25 +100,6 @@ describe("AgentsPanel", () => {
     expect(archived.open).toBe(true);
     fireEvent.click(within(archived).getByText("Restore"));
     expect(a.onRestore).toHaveBeenCalledWith("w2");
-  });
-});
-
-describe("a session's actions by its state", () => {
-  const buttons = (state: AgentInfo["state"]) => {
-    const { container, unmount } = renderAgents([ws("s", { agents: [agent("a", { state })] })]);
-    // Under the agents: adding one first, the session's own action at the edge.
-    expect(container.querySelector(".ap-session-head .panel-btn")).toBeNull();
-    const names = [...container.querySelectorAll(".ap-session-foot .panel-btn")].map(
-      (b) => b.textContent,
-    );
-    unmount();
-    return names;
-  };
-
-  it("stops only a running turn and archives an idle session", () => {
-    expect(buttons("working")).toEqual(["+ Agent", "Stop"]);
-    expect(buttons("waiting")).toEqual(["+ Agent"]);
-    expect(buttons("idle")).toEqual(["+ Agent", "Archive"]);
   });
 });
 
@@ -160,7 +143,7 @@ describe("the agents panel in the app", () => {
     expect(sessionCard("clice · lead")).toBeNull();
     expect(card().classList.contains("ap-session-flat")).toBe(true);
     expect(card().querySelector(".ap-session-head")).toBeNull();
-    expect(card().querySelector(".ap-context")?.textContent).toBe("96k / 1M");
+    expect(card().querySelector(".ap-context")?.textContent).toBe("10% / 1M");
     receive(live.sock, { type: "agent_updated", workspaceId: "w1", agent: updated });
     if (context === undefined) {
       receive(
@@ -226,7 +209,7 @@ describe("the agents panel in the app", () => {
         agent: { ...baseAgent, context: usedContext },
       });
     });
-    expect(card().querySelector(".ap-context")!.textContent).toBe("96k / 1M");
+    expect(card().querySelector(".ap-context")!.textContent).toBe("10% / 1M");
   });
 });
 

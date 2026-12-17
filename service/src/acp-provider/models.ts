@@ -18,29 +18,27 @@ const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } as const;
 type Effort = "low" | "medium" | "high" | "xhigh";
 type Variants = Partial<Record<Effort, string>>;
 
-/** Catalog rates in USD per million tokens. Flash / Argon / Carbon / Pro entries
- * match models.dev's Google / Vertex entries (retrieved 2026-11-11); Hydrogen
- * matches Google's published paid-tier pricing from its 2026-11-12 launch (not
- * yet in models.dev). Antigravity bills through a subscription, so these produce
- * a reference estimate rather than a billed amount — the same estimate OpenCode
- * shows for the same models. Unknown model families keep zero rates instead of
- * guessing. */
+/** Reference estimates in USD per million tokens, not Antigravity subscription charges.
+ * Gemini 4 and 2.5 Flash-Lite: standard paid tier, https://aistudio.google.com/docs/pricing.
+ * Opus 5.5: https://platform.claude.com/docs/en/models/opus-5-5/overview.md (5m cache writes).
+ * The above rates were audited on 2026-12-15. The older Gemini 3 Flash and Pro
+ * rates are from models.dev's Google / Vertex entries, retrieved 2026-11-11. */
 const FLASH_RATES: Model<typeof API_ID>["cost"] = {
   input: 0.75,
   output: 3.75,
   cacheRead: 0.075,
   cacheWrite: 0,
 };
-const ARGON_RATES: Model<typeof API_ID>["cost"] = {
-  input: 2,
-  output: 10,
-  cacheRead: 0.1,
+const NEON_RATES: Model<typeof API_ID>["cost"] = {
+  input: 3,
+  output: 15,
+  cacheRead: 0.15,
   cacheWrite: 0,
 };
 const CARBON_RATES: Model<typeof API_ID>["cost"] = {
-  input: 2,
-  output: 10,
-  cacheRead: 0.1,
+  input: 4,
+  output: 20,
+  cacheRead: 0.2,
   cacheWrite: 0,
 };
 const HYDROGEN_RATES: Model<typeof API_ID>["cost"] = {
@@ -48,6 +46,18 @@ const HYDROGEN_RATES: Model<typeof API_ID>["cost"] = {
   output: 7.5,
   cacheRead: 0.075,
   cacheWrite: 0,
+};
+const FLASH_LITE_RATES: Model<typeof API_ID>["cost"] = {
+  input: 0.1,
+  output: 0.4,
+  cacheRead: 0.01,
+  cacheWrite: 0,
+};
+const OPUS_55_RATES: Model<typeof API_ID>["cost"] = {
+  input: 4,
+  output: 20,
+  cacheRead: 0.2,
+  cacheWrite: 5,
 };
 const PRO_RATES = {
   input: 2,
@@ -62,9 +72,11 @@ const PRO_RATES = {
 export function costRatesFor(modelId: string): Model<typeof API_ID>["cost"] {
   const base = splitEffortSuffix(modelId)?.base ?? modelId;
   if (/^gemini-3\.[678]-flash$/u.test(base)) return FLASH_RATES;
-  if (/^gemini-4-hydrogen$/u.test(base)) return HYDROGEN_RATES;
-  if (/^gemini-4-argon$/u.test(base)) return ARGON_RATES;
-  if (/^gemini-4-carbon$/u.test(base)) return CARBON_RATES;
+  if (base === "gemini-4-hydrogen") return HYDROGEN_RATES;
+  if (base === "gemini-4-neon") return NEON_RATES;
+  if (base === "gemini-4-carbon") return CARBON_RATES;
+  if (base === "gemini-2.5-flash-lite") return FLASH_LITE_RATES;
+  if (base === "claude-opus-5-5") return OPUS_55_RATES;
   if (/^(gemini-3\.1-pro|gemini-pro-agent)$/u.test(base)) return PRO_RATES;
   return ZERO_COST;
 }
@@ -81,11 +93,6 @@ export const FALLBACK_MODELS: readonly Model<typeof API_ID>[] = [
     medium: "gemini-4-hydrogen-medium",
     high: "gemini-4-hydrogen-high",
     xhigh: "gemini-4-hydrogen-xhigh",
-  }),
-  reasoningModel("gemini-4-argon", "Gemini 4 Argon", {
-    low: "gemini-4-argon-low",
-    medium: "gemini-4-argon-medium",
-    high: "gemini-4-argon-high",
   }),
   reasoningModel("gemini-4-neon", "Gemini 4 Neon", {
     low: "gemini-4-neon-low",
@@ -150,10 +157,9 @@ export function projectModels(models: readonly AcpModelInfo[]): Model<typeof API
       continue;
     }
     emittedIds.add(id);
-    // A single advertised effort is still a reasoning model (for example
-    // Argon Medium during a rollout). Preserve its exact public/ACP ID and
-    // expose only that tier, rather than claiming thinking is unsupported or
-    // guessing additional variants which may not exist for this account.
+    // A single advertised effort is still a reasoning model. Preserve its exact
+    // public/ACP ID and expose only that tier rather than guessing at the
+    // variants available to this account.
     projected.push(
       id.startsWith("gemini-") && parsed
         ? reasoningModel(id, candidate.name.trim() || id, { [parsed.effort]: id })

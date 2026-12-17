@@ -365,9 +365,14 @@ function priceUnpriced(db: DatabaseSync, prices: UsagePricingConfig): void {
     throw error;
   }
 }
-export function maintainUsageLedger(baseDir: string, prices = loadUsagePricing(baseDir)): void {
+export function maintainUsageLedger(
+  baseDir: string,
+  prices = loadUsagePricing(baseDir),
+  beforePrice?: (db: DatabaseSync) => void,
+): void {
   withLedger(baseDir, (db) => {
     recover(baseDir, db);
+    beforePrice?.(db);
     priceUnpriced(db, prices);
     if (!prices.receipts.length) return;
     const reconcile = db.prepare(`INSERT INTO receipts VALUES(?,?,?,?,?)

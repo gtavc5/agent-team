@@ -241,7 +241,8 @@ async function snapshot(): Promise<ProcessRow[]> {
       ] as const)
     : (["ps", ["-ww", "-axo", "pid=,ppid=,pgid=,stat=,command="]] as const);
   const { stdout } = await promisify(execFile)(command, args, {
-    timeout: 5000,
+    // Windows PowerShell + CIM startup can exceed 5s under loaded CI runners.
+    timeout: windows ? 15_000 : 5000,
     maxBuffer: 8 << 20,
     windowsHide: true,
   });

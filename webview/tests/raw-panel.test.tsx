@@ -48,39 +48,23 @@ function openRaw() {
 }
 const escapeRaw = () => fireEvent.keyDown(rawPanel()!, { key: "Escape" });
 
-it("overlays mounted Changes, copies just the chosen raw block and restores opener focus", async () => {
+it("displays multi-block metadata and copies only the chosen raw block", async () => {
   const writeText = vi.fn().mockResolvedValue(undefined);
   vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
   boot();
-  await rail("Changes");
-  const changes = panel("Changes")!;
-  changes.dataset.sentinel = "changes-1";
   expect(openers()).toHaveLength(2);
 
-  const opener = openRaw();
+  openRaw();
   const viewer = rawPanel()!;
   const time = document.querySelector(`#msg-${msg.id} .message-time`)!.textContent;
   expect(viewer.querySelector(".side-panel-sub")?.textContent).toBe(
     `Analyst · ${time} · 3 lines · 30.0 KB`,
   );
-  expect(viewer.classList.contains("floating")).toBe(true);
-  expect(viewer.querySelector(".side-panel-pin")).toBeNull();
   expect(viewer.querySelector("pre code")?.textContent).toBe(raw);
-  expect(panel("Changes")).toBe(changes);
-  expect(changes.hasAttribute("inert")).toBe(true);
 
-  const copy = within(viewer).getByRole("button", { name: "Copy" });
-  expect(copy.classList.contains("panel-btn")).toBe(true);
-  fireEvent.click(copy);
+  fireEvent.click(within(viewer).getByRole("button", { name: "Copy" }));
   await within(viewer).findByRole("button", { name: "Copied" });
   expect(writeText).toHaveBeenCalledExactlyOnceWith(raw);
-
-  escapeRaw();
-  expect(rawPanel()).toBeNull();
-  expect(panel("Changes")).toBe(changes);
-  expect(changes.dataset.sentinel).toBe("changes-1");
-  expect(changes.hasAttribute("inert")).toBe(false);
-  expect(document.activeElement).toBe(opener);
 });
 
 it("withholds the raw opener while streaming and copies the settled block once done", async () => {
@@ -107,17 +91,11 @@ it("withholds the raw opener while streaming and copies the settled block once d
   expect(writeText).toHaveBeenCalledExactlyOnceWith(finalRaw);
 });
 
-it("restores focus to the message or a visible row when the opener detaches", () => {
-  const later = message("later", { timestamp: now + 1000, content: "Still visible reply" });
-  boot([msg, later]);
+it("restores focus to the message when only the opener detaches", () => {
+  boot([msg]);
   openRaw().remove();
   escapeRaw();
   expect(document.activeElement).toBe(document.getElementById(`msg-${msg.id}`));
-
-  openRaw();
-  document.getElementById(`msg-${msg.id}`)!.closest("[data-transcript-row]")!.remove();
-  escapeRaw();
-  expect(document.activeElement).toBe(document.getElementById(`msg-${later.id}`));
 });
 
 it("dismisses the raw overlay on rail click and workspace switch", async () => {

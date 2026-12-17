@@ -4,6 +4,7 @@ import {
   isInterruptedMessage,
   type AsideForkOrigin,
 } from "../../../shared/aside";
+import { sameLogicalModel } from "../../../shared/models";
 import { createPiBranchedSession, entriesStrict, resolvePiForkLeaf } from "../session/pi-storage";
 import { resolveInstanceDir, yaatLayout } from "../storage/layout";
 import { isContextClearedMessage, type AgentEntry, type AgentInfo, type Message } from "./types";
@@ -49,7 +50,7 @@ export function prepareWorkspacePiFork(
   if (state.config.backend !== "pi")
     fail("Fork aside requires the anchored reply's author to be a Pi agent");
   const trimmedModel = requestedModel.trim();
-  if (trimmedModel !== entry.info.model)
+  if (!sameLogicalModel(trimmedModel, entry.info.model))
     fail(
       `Fork aside model ${trimmedModel} does not match the anchored reply author's model ${entry.info.model}`,
     );

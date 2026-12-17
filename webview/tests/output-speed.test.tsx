@@ -102,7 +102,7 @@ describe("AgentsPanel output speed", () => {
     );
 
     const rows = [...container.querySelectorAll(".ap-agent")];
-    expect(rows[0].querySelector(".ap-context-usage")?.textContent).toBe("96k / 1M");
+    expect(rows[0].querySelector(".ap-context")?.textContent).toBe("10% / 1M");
     expect(rows[0].querySelector(".ap-speed")?.textContent).toBe("43 tok/s");
     expect(rows[0].querySelector(".ap-speed")?.getAttribute("title")).toBe(
       "Output speed: 43 tok/s (1,200 output tokens, 28.2s, TTFT 450ms, output / decode)",

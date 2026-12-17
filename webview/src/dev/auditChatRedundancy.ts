@@ -39,17 +39,12 @@ export function auditChatRedundancy(input: ParentNode | string): ChatRedundancyF
   audit("result-label", ".event-tool_result", (row) => {
     const chips = row.querySelectorAll(":scope > .event-row > .event-chip");
     const toggles = row.querySelectorAll(":scope > .event-row > .btn-diff");
-    const action =
-      row.querySelector(":scope > .event-result") ||
-      toggles[0]?.getAttribute("aria-expanded") === "true"
-        ? "Hide"
-        : "Show";
-    const failureSuffix = row.classList.contains("event-failed") ? ", failed" : "";
     return (
       chips.length !== 1 ||
       text(chips[0]) !== "Result" ||
       toggles.length !== 1 ||
-      !new RegExp(`^${action} \\(\\d+k? chars${failureSuffix}\\)$`).test(text(toggles[0]))
+      !/\d/.test(text(toggles[0])) ||
+      /\bresult\b/i.test(text(toggles[0]))
     );
   });
 
@@ -80,7 +75,7 @@ function hasDuplicateToolSummary(row: Element): boolean {
   const summary = text(row.querySelector(":scope > .event-summary-line > code"));
   const label = text(row.querySelector(":scope > .event-row > .event-chip"));
   const first = row.querySelector(
-    ":scope > .event-content:not(.event-result):not(.event-placeholder)",
+    ":scope > .event-content:not(.event-placeholder), .tool-fold > .event-content:not(.event-result)",
   )?.firstElementChild;
   if (first?.tagName !== "P") return false;
   const firstLine = text(first).split("\n", 1)[0];

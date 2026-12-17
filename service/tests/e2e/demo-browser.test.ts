@@ -57,18 +57,20 @@ function checkBuildBoundaries() {
 // HostRegistry/LocalHost, real built dist/webview bundle, real headless
 // Playwright Chromium, and the live Workspace 🎬 Replay Demo fixture.
 //
-// Ceilings below are deliberately generous (3x-5x above typical local runs) so
-// they catch catastrophic latency regressions or unbounded DOM/heap leaks
-// without flaking under laptop/CI CPU variance.
+// Calibrated against real Windows Server CI baselines (hydration 719ms,
+// switchP95 142ms, boardOpen 151ms, replayP95Commit 29.5ms, heapAfter 13.1MB,
+// heapDelta +0.9MB, domNodes 1550, serverRss 183MB): ~4x-5x latency headroom
+// plus practical memory/DOM bounds so regressions are caught without flaking
+// under laptop/CI CPU variance.
 const CEILINGS = {
-  hydrationMs: 10_000,
-  workspaceSwitchP95Ms: 2_000,
-  boardOpenMs: 2_000,
-  replayP95CommitMs: 500,
-  clientHeapAfterMb: 256,
-  clientHeapDeltaMb: 96,
-  clientDomNodesAfter: 15_000,
-  serverRssMb: 512,
+  hydrationMs: 3_500,
+  workspaceSwitchP95Ms: 600,
+  boardOpenMs: 750,
+  replayP95CommitMs: 120,
+  clientHeapAfterMb: 128,
+  clientHeapDeltaMb: 32,
+  clientDomNodesAfter: 4_500,
+  serverRssMb: 400,
 };
 
 describe("full-stack Demo Browser E2E + Performance Benchmark", () => {

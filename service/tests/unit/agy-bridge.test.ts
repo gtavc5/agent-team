@@ -47,7 +47,7 @@ it.each([
       "list_projects",
       "message_project",
     ],
-    eager: ["start_session", "write_item"],
+    eager: ["subagent", "start_session", "write_item"],
   },
   {
     role: "reporting worker",
@@ -74,12 +74,12 @@ it.each([
   {
     role: "unreported",
     names: ["project_status", "read_board", ...history],
-    eager: ["project_status", "read_board"],
+    eager: ["subagent", "project_status", "read_board"],
   },
   {
     role: "unknown",
     names: ["read_board", "write_item", ...history],
-    eager: ["read_board", "write_item", ...history],
+    eager: ["subagent", "read_board", "write_item", ...history],
   },
 ])("stdio gateway preserves the exact $role catalog policy", ({ names, eager }) => {
   const tools = [...common, ...names].map(tool);
@@ -177,10 +177,20 @@ it("hook enforces normal denies, a strict read-only allowlist, and fails closed 
     "list_resources",
     "read_resource",
     "mcp_pi-bridge_pi_read_note",
+    "mcp_pi-bridge_pi_bash",
+    "mcp_pi-bridge_pi_web_search",
+    "mcp_pi-bridge_pi_fetch_content",
   ]) {
     expect(hookDecision(name, true)).toEqual({ decision: "allow" });
   }
-  for (const name of ["mcp_other_read_file", "write_file", "read_file_extra"]) {
+  for (const name of [
+    "mcp_other_read_file",
+    "write_file",
+    "edit_file",
+    "invoke_subagent",
+    "replace_file_content",
+    "read_file_extra",
+  ]) {
     expect(hookDecision(name)).toEqual({ decision: "allow" });
     deny(hookDecision(name, true));
   }
@@ -244,6 +254,9 @@ describe("agy MCP stdio entrypoint", () => {
         mcp.callTool({ name: "pi_search_history", arguments: { query: "offline" } }),
       ).resolves.toEqual({
         content: [{ type: "text", text: '["search_history",{"query":"offline"}]' }],
+      });
+      await expect(mcp.callTool({ name: "pi_subagent", arguments: {} })).resolves.toMatchObject({
+        isError: true,
       });
     } finally {
       await bridge.close();

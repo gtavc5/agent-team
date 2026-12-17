@@ -171,7 +171,7 @@ export function AsideComposerBar({
           disabled={inviting}
           onClick={onExitAsideScope}
         >
-          ✕
+          <Icon name="close" />
         </button>
       </div>
     </div>

@@ -1,3 +1,19 @@
+.md-image-btn {
+  display: inline-block;
+  max-width: 100%;
+  line-height: 0;
+  vertical-align: middle;
+  & > img {
+    display: block;
+    max-width: 100%;
+    height: auto;
+  }
+  border-radius: var(--radius);
+  cursor: zoom-in;
+  &:active:not(:disabled) {
+    scale: 0.99;
+  }
+}
 .message-content {
   position: relative;
   color: var(--text-body);

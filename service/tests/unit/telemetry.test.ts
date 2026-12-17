@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import WebSocket from "ws";
-import type { TelemetryEvent } from "../../../shared/telemetry";
+import { LEGACY_TELEMETRY_ACTIONS, type TelemetryEvent } from "../../../shared/telemetry";
 import { Server } from "../../src/server/server";
 import { TelemetryStore } from "../../src/storage/telemetry";
 
@@ -130,6 +130,11 @@ describe("server telemetry", () => {
       "chat.cancel_queued",
       "chat.steer_queued",
       "chat.cancel_wakeup",
+      "sidebar.search",
+      "stats.turn_toggle",
+      "stats.step_toggle",
+      "stats.load_more",
+      "usage.records",
       "trace.step_toggle",
       "trace.subagent_toggle",
       "trace.subagent_page",
@@ -137,14 +142,15 @@ describe("server telemetry", () => {
       "trace.load_details",
       "workspace.archive",
       "workspace.restore",
-      "sidebar.search",
+      "aside.effort_override",
       "workspace.sidebar_switch",
       "chat.send_quote_same",
       "chat.send_quote_cross",
       "search.start",
       "files.ask",
-      "usage.records",
+      "dialog.respond",
     ] as const satisfies readonly TelemetryEvent["action"][];
+    expect(actions).toEqual(expect.arrayContaining([...LEGACY_TELEMETRY_ACTIONS]));
     const events: TelemetryEvent[] = actions.map((action) => ({
       ...event(Date.now(), "trigger"),
       action,

@@ -125,7 +125,7 @@ describe("StopControl localization", () => {
     const onStop = vi.fn();
     const { rerender } = render(<StopControl busyAgents={[ALICE]} onStop={onStop} />);
     const single = screen.getByRole("button", { name: "停止 Alice" });
-    expect(single.textContent).toContain("停止");
+    expect(single.querySelector("svg")).toBeTruthy();
     expect(single.getAttribute("title")).toBe("停止 Alice 的当前轮次");
     expect(single.getAttribute("aria-description")).toBe(
       "中断当前轮次。如果无法中断，代理进程可能会停止。",
@@ -388,7 +388,10 @@ describe("messages.tsx localization", () => {
     expect(msgBox.querySelector(".message-scheduled")?.textContent).toContain("已计划");
     expect(msgBox.textContent).toContain("推理 high");
     expect(msgBox.textContent).toContain("⚡ 快速");
-    expect(msgBox.textContent).toContain("上下文 84k / 200k（42%）");
+    expect(msgBox.querySelector(".ctx-chip")!.textContent).toBe("42% / 200k");
+    expect(msgBox.querySelector(".ctx-chip")!.getAttribute("title")).toBe(
+      "上下文：84,000 / 200,000 tokens",
+    );
     expect(msgBox.querySelector(".btn-quote")!.getAttribute("title")).toBe("引用此消息");
     expect(msgBox.querySelector(".queued-badge")!.textContent).toContain("排队中");
     expect([...msgBox.querySelectorAll(".queued-cancel")].at(-1)!.getAttribute("title")).toBe(

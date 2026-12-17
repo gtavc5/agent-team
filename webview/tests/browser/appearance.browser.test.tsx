@@ -45,7 +45,15 @@ const clear = () => button("Clear wallpaper");
 const image = () => getComputedStyle(document.body).getPropertyValue("--wallpaper-image");
 const blobUrl = () => /url\("(blob:[^"]+)"\)/.exec(image())?.[1];
 const expectRevoked = async (url: string) => {
-  await expect(fetch(url)).rejects.toThrow();
+  // React 19 flushes passive useEffect cleanups (URL.revokeObjectURL) after DOM commit.
+  await expect
+    .poll(() =>
+      fetch(url).then(
+        () => true,
+        () => false,
+      ),
+    )
+    .toBe(false);
 };
 
 it("persists a scaled wallpaper and glass preference, releases replaced and restored URLs, and clears to a pure surface", async () => {
@@ -53,15 +61,18 @@ it("persists a scaled wallpaper and glass preference, releases replaced and rest
   const first = mountAppearance();
   const panel = await open();
   expectInViewport(panel);
+  await expect.element(button("Airy")).not.toBeInTheDocument();
+  await expect.element(choose()).toBeEnabled();
+  const file = await makeImage();
+  fireEvent.change(get('input[type="file"]', panel), { target: { files: [file] } });
+  const preview = button("Hold to preview");
+  await expect.element(preview).toHaveAccessibleDescription(/2048 × 1024 · WEBP/);
   await button("Airy").click();
   const glass = page.getByRole("group", { name: "Glass translucency" });
   await expectSegmentHighlight(glass.element());
   await page.viewport(390, 800);
   await expectSegmentHighlight(glass.element());
-  await expect.element(choose()).toBeEnabled();
-  const file = await makeImage();
-  fireEvent.change(get('input[type="file"]', panel), { target: { files: [file] } });
-  await expect.element(page.getByText(/2048 × 1024 · WEBP/)).toBeVisible();
+
   await expect.poll(blobUrl).toBeTruthy();
   const original = blobUrl()!;
   const bitmap = await createImageBitmap(await (await fetch(original)).blob());
@@ -71,8 +82,8 @@ it("persists a scaled wallpaper and glass preference, releases replaced and rest
   dataTransfer.items.add(file);
   // Emulate an encoder without WebP support on replacement.
   vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementationOnce((done) => done(null));
-  fireEvent(choose().element(), new DragEvent("drop", { dataTransfer, bubbles: true }));
-  await expect.element(page.getByText(/2048 × 1024 · JPEG/)).toBeVisible();
+  fireEvent(button("Replace").element(), new DragEvent("drop", { dataTransfer, bubbles: true }));
+  await expect.element(preview).toHaveAccessibleDescription(/2048 × 1024 · JPEG/);
   await expect.poll(blobUrl).not.toBe(original);
   const replaced = blobUrl()!;
   await expectRevoked(original);
@@ -84,12 +95,12 @@ it("persists a scaled wallpaper and glass preference, releases replaced and rest
   await expect.poll(blobUrl).toBeTruthy();
   const restored = blobUrl()!;
   await clear().click();
-  await expect.element(page.getByText("No wallpaper")).toBeVisible();
+  await expect.element(choose()).toBeEnabled();
   await expectRevoked(restored);
   second.unmount();
   mountAppearance();
   await open();
-  await expect.element(page.getByText("No wallpaper")).toBeVisible();
+  await expect.element(choose()).toBeEnabled();
   expect(image()).toBe("");
 });
 

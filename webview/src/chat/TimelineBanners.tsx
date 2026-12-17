@@ -1,5 +1,6 @@
 import { createContext, memo, useContext } from "react";
 import { useT, type ChatKey } from "../ui/i18n/chat";
+import { Icon, type IconName } from "../ui/Icon";
 import { formatScheduleTime } from "../ui/format";
 import type { StreamEvent } from "../domain/client";
 import { MdBlock } from "./markdown";
@@ -49,18 +50,18 @@ export const BannerItem = memo(function BannerItem({
           ? "error"
           : (ev.level ?? "notice");
   const truncated = (ev.contentLength ?? 0) > (ev.content ?? "").length;
-  const icon =
+  const icon: IconName =
     ev.kind === "compact"
-      ? "⇢"
+      ? "compact"
       : ev.kind === "retry"
-        ? "↻"
+        ? "refresh"
         : level === "wakeup" || level === "schedule"
-          ? "⏰"
+          ? "clock"
           : level === "skill"
-            ? "✦"
+            ? "sparkles"
             : level === "warning" || level === "error"
-              ? "!"
-              : "i";
+              ? "alert"
+              : "info";
   const folds = bannerFolds(level, ev.content);
   const labelKey = BANNER_LABEL_KEY[level];
   const label = labelKey ? tr(labelKey) : undefined;
@@ -69,7 +70,9 @@ export const BannerItem = memo(function BannerItem({
       className={`banner banner-${level}${folds && !open ? " banner-folded" : ""}`}
       data-kind={ev.kind}
     >
-      <span className="banner-icon">{icon}</span>
+      <span className="banner-icon">
+        <Icon name={icon} />
+      </span>
       <div className="banner-text">
         {label && <span className="banner-label">{label}</span>}
         {folds && !open ? (
@@ -165,7 +168,9 @@ export const PanelActionItem = memo(function PanelActionItem({
       className={`banner banner-action${open ? "" : " banner-folded"}${failed ? " banner-failed" : ""}${pending ? " banner-pending" : ""}`}
       data-action={action}
     >
-      <span className="banner-icon">{failed ? "!" : "◆"}</span>
+      <span className="banner-icon">
+        <Icon name={failed ? "alert" : "diamond"} />
+      </span>
       <div className="banner-text">
         <span className="banner-label">
           {action === "manage_session" && head.startsWith("archive ")
@@ -186,16 +191,17 @@ export const PanelActionItem = memo(function PanelActionItem({
           ) : (
             <span className="action-target">{target}</span>
           ))}
-        {failed ? (
-          <span className="clip action-error">{bannerFirstLine(result)}</span>
-        ) : (
-          !open && preview && <span className="banner-first-line">{preview}</span>
-        )}
-        {open && (
+        {open ? (
           <>
             {quote && <MdBlock>{quote}</MdBlock>}
-            {result && <div className="action-result">{result}</div>}
+            {result && (
+              <div className={`action-result${failed ? " action-error" : ""}`}>{result}</div>
+            )}
           </>
+        ) : failed ? (
+          <span className="clip action-error">{bannerFirstLine(result)}</span>
+        ) : (
+          preview && <span className="banner-first-line">{preview}</span>
         )}
       </div>
       {(quote || result || partial) && (
@@ -244,7 +250,9 @@ export const ScheduleBannerItem = memo(function ScheduleBannerItem({
       data-kind="tool_use"
       data-action="schedule_message"
     >
-      <span className="banner-icon">{failed ? "!" : "⏰"}</span>
+      <span className="banner-icon">
+        <Icon name={failed ? "alert" : "clock"} />
+      </span>
       <div className="banner-text">
         <span className="banner-label">{tr("scheduled")}</span>
         {validDate && (

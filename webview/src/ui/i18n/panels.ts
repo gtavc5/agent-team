@@ -32,6 +32,10 @@ export const panelMessages = {
     en: "Too narrow to pin beside the chat",
     "zh-CN": "窗口过窄，无法固定在聊天侧边",
   },
+  panelUnpinTitle: {
+    en: "Unpin and float over the chat",
+    "zh-CN": "取消固定，浮于聊天之上",
+  },
   panelCloseLabel: {
     en: "Close {title}",
     "zh-CN": "关闭 {title}",
@@ -239,6 +243,34 @@ export const panelMessages = {
   removeAgent: {
     en: "Remove agent",
     "zh-CN": "移除代理",
+  },
+  agentContextLabel: {
+    en: "{name}'s context",
+    "zh-CN": "{name} 的上下文",
+  },
+  agentActionsLabel: {
+    en: "Actions for {name}",
+    "zh-CN": "{name} 的操作",
+  },
+  stopSessionTitle: {
+    en: "Stop the current turn in {name}",
+    "zh-CN": "停止 {name} 的当前轮次",
+  },
+  archiveSessionTitle: {
+    en: "Archive {name}",
+    "zh-CN": "归档 {name}",
+  },
+  handoffSeedTitle: {
+    en: "Seeded from aside hand-off",
+    "zh-CN": "来自侧栏交接的种子会话",
+  },
+  handoffSeed: {
+    en: "Aside seed · {count} turn",
+    "zh-CN": "侧栏种子 · {count} 轮",
+  },
+  handoffSeedMany: {
+    en: "Aside seed · {count} turns",
+    "zh-CN": "侧栏种子 · {count} 轮",
   },
 
   // SessionTasks
@@ -462,6 +494,10 @@ export const panelMessages = {
   rawFile: {
     en: "Raw",
     "zh-CN": "原始文件",
+  },
+  rawFileTitle: {
+    en: "Open raw file in a new tab",
+    "zh-CN": "在新标签页打开原始文件",
   },
   changesAgainstBaseTitle: {
     en: "Changes against the base branch",

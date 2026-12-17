@@ -1,5 +1,5 @@
 import { useT } from "../ui/i18n/chat";
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import type { RawViewRequest } from "../ui/planSource";
 import { splitFileRef, type FileOpenOptions, type FileRef } from "../ui/fileRef";
 import type { RailItem } from "./Rail";
@@ -11,28 +11,6 @@ import { readSetting, writeSetting } from "../workspace/viewSettings";
 
 type PanelId = "agents" | "files" | "changes" | "stats" | "settings";
 const WORKSPACE_ROOT: FileRef = { path: "." };
-
-function createFileOpeners(
-  show: (workspace: string, ref: FileRef, scope: string) => void,
-  active: { current: string | null },
-) {
-  const openers = new Map<string, (ref: string, options?: FileOpenOptions) => void>();
-  return (workspace: string) => {
-    let open = openers.get(workspace);
-    if (!open) {
-      open = (ref, options) => {
-        recordTelemetry("chat.file_link");
-        show(
-          workspace,
-          options?.literalPath ? { path: ref, literalPath: true } : splitFileRef(ref),
-          active.current ?? workspace,
-        );
-      };
-      openers.set(workspace, open);
-    }
-    return open;
-  };
-}
 
 // A panel width the user dragged to, saved; null for the automatic one.
 function useSavedWidth(key: string): [number | null, (width: number | null) => void] {
@@ -85,6 +63,12 @@ export function useWorkspacePanels({
     if (wsId) setRawView({ wsId, request });
   }, []);
   const closeRawView = useCallback(() => setRawView(null), []);
+  const openContext = useCallback(() => {
+    recordTelemetry("panel.stats");
+    setRawView(null);
+    setOpenPanel("stats");
+    setMaxFor(null);
+  }, []);
   const togglePanel = useCallback(
     (id: PanelId) => {
       if (activeRawView) {
@@ -184,7 +168,17 @@ export function useWorkspacePanels({
     files && setFileTargets((t) => ({ ...t, [fileScope]: { ...files, ref } }));
   // Opens a file named in the chat, relative to a workspace's folder: a
   // message delivered from another session names paths in that session's.
-  const fileOpener = useMemo(() => createFileOpeners(showFile, activeWsIdRef), [showFile]);
+  const fileOpener = useCallback(
+    (workspace: string) => (ref: string, options?: FileOpenOptions) => {
+      recordTelemetry("chat.file_link");
+      showFile(
+        workspace,
+        options?.literalPath ? { path: ref, literalPath: true } : splitFileRef(ref),
+        activeWsIdRef.current ?? workspace,
+      );
+    },
+    [showFile],
+  );
   const panelChrome = {
     pinned: panelPinned,
     maximized: panelMax,
@@ -213,6 +207,7 @@ export function useWorkspacePanels({
     openRawView,
     closeRawView,
     togglePanel,
+    openContext,
     hidePanel,
     hidePanelOnPhone,
     revealComposer,

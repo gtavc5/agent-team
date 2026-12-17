@@ -115,7 +115,26 @@ type = "local"
 # Set false to allow Pi npm network access on startup (default: true).
 # offline = false
 
-# Antigravity ACP uses agy 1.5.28+ on the service PATH. Run `agy login` as the service
+[pi.web_research]
+# With pi-subagents, advertise researcher and evidence-auditor when Pi has a
+# DeepSeek key ("auto"), always (true), or never (false). Independent of enabledModels.
+# Standalone DeepSeek Search & Fetch cost ¥5 per 1,000 successful non-empty requests.
+# Set enabled = false to opt out even with a key. Reloads on the next Pi launch.
+enabled = "auto"
+
+[pi.subagents]
+# Delegation policy for pi-subagents: "proactive" (YAAT standing delegation policy)
+# or "manual" (delegate only when the operator asks). Reloads on the next Pi launch.
+delegation = "proactive"
+# Built-in roles advertised by default unless shadowed by `~/.pi/agent/agents/<name>.md`
+# or overridden in `~/.pi/agent/settings.json`. Set `advertise = []` to disable YAAT defaults.
+advertise = ["scout", "worker", "reviewer", "oracle"]
+# For deeper customization, edit host files under `~/.pi/agent/` (do not edit `~/.yaat/state/pi-home/`):
+#   - Role models, thinking levels, and custom descriptions: `~/.pi/agent/settings.json` (`subagents.agentOverrides`, user fields win)
+#   - Plugin feature flags (e.g., re-enabling `workflow-scripts`): `~/.pi/agent/extensions/subagent/config.json` (host `disabledFeatures` replaces YAAT's default list; keep `session-sharing` and `external-machines` disabled unless intended)
+#   - Full custom `subagent` tool description: `~/.pi/agent/subagent-tool-description.md`
+
+# Antigravity ACP uses agy 1.5.30+ on the service PATH. Run `agy login` as the service
 # user or set GEMINI_API_KEY in the service environment. YAAT prepares the private
 # ACP home, stdio bridge, and hook. A stale [pi.acp].binary is ignored and warned about.
 # See docs/DEPLOY.md#optional-antigravity-acp-runtime (policy changes require a restart).
@@ -164,6 +183,8 @@ language = "简体中文"
 # [[agent_presets]] — Custom agent identities (optional; omitted or empty uses built-ins)
 # `name`, `avatar`, and `color` are required per entry; `model`, `effort`, and
 # `when_to_use` are optional. `when_to_use` is shown only to project leads in `project_status`.
+# YAAT applies Pi subagent defaults only when a preset names the exact provider/model ID.
+# See docs/DEPLOY.md#optional-pi-web-research for the IDs and host override rules.
 # ---------------------------------------------------------------------------
 # [[agent_presets]]
 # name = "Scout"
@@ -179,8 +200,9 @@ language = "简体中文"
 # Rates are USD per million tokens; see service/src/usage/README.md for matching rules.
 # ---------------------------------------------------------------------------
 [usage.pricing]
-# Standard Paid-Tier USD per million tokens, from the supplied Gemini API price list:
-# https://ai.google.dev/gemini-api/docs/pricing
+# Standard paid-tier rates audited on 2026-12-15:
+# Gemini API: https://aistudio.google.com/docs/pricing
+# Claude API: https://platform.claude.com/docs/en/models/opus-5-5/overview.md (5m cache writes)
 # 2026-01-01 is YAAT's backfill effective date, not a market launch date.
 # These rates produce channel estimates, not subscription charges.
 [[usage.pricing.schedules]]
@@ -195,15 +217,6 @@ output = 15
 [[usage.pricing.schedules]]
 channel = "antigravity-acp"
 model = "gemini-4-carbon"
-effective = "2026-01-01"
-input = 2
-cacheRead = 0.1
-cacheWrite = 0
-output = 10
-
-[[usage.pricing.schedules]]
-channel = "antigravity-acp"
-model = "gemini-4-argon"
 effective = "2026-01-01"
 input = 2
 cacheRead = 0.1
@@ -230,7 +243,52 @@ output = 20
 
 [[usage.pricing.schedules]]
 channel = "antigravity-acp"
-model = "gemini-4-argon"
+model = "gemini-2.5-flash-lite"
+effective = "2026-01-01"
+input = 0.1
+cacheRead = 0.01
+cacheWrite = 0
+output = 0.4
+
+[[usage.pricing.schedules]]
+channel = "antigravity-acp"
+model = "claude-opus-5-5"
+effective = "2026-01-01"
+input = 4
+cacheRead = 0.2
+cacheWrite = 5
+output = 20
+
+[[usage.pricing.schedules]]
+channel = "google-ai-ultra"
+model = "gemini-4-neon"
+effective = "2026-01-01"
+input = 3
+cacheRead = 0.15
+cacheWrite = 0
+output = 15
+
+[[usage.pricing.schedules]]
+channel = "google-ai-ultra"
+model = "gemini-4-carbon"
+effective = "2026-01-01"
+input = 2
+cacheRead = 0.1
+cacheWrite = 0
+output = 10
+
+[[usage.pricing.schedules]]
+channel = "google-ai-ultra"
+model = "gemini-4-hydrogen"
+effective = "2026-01-01"
+input = 1.5
+cacheRead = 0.075
+cacheWrite = 0
+output = 7.5
+
+[[usage.pricing.schedules]]
+channel = "google-ai-ultra"
+model = "gemini-4-carbon"
 effective = "2026-12-01"
 input = 4
 cacheRead = 0.2

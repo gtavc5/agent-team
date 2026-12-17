@@ -12,10 +12,28 @@ export const ICONS = {
   files: "M4 2.5h5l3 3v8H4zM9 2.5v3h3",
   maximize: "M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10",
   restore: "M6 2.5V6H2.5M10 2.5V6h3.5M10 13.5V10h3.5M6 13.5V10H2.5",
-  pin: "M2.5 3.5h11v9h-11zM10 3.5v9",
+  pin: "M4.5 2h7L11 3.5h-.5V7L13 9v1H3V9l2.5-2V3.5H5zM8 10v4.5",
+  parent: "M5 2.5v7a3 3 0 0 0 3 3h5.5M1.75 5.75 5 2.5l3.25 3.25",
+  chevron: "M6 4l4 4-4 4",
+  output: "M2 8h8m-3-3 3 3-3 3M9 2.5h4.5v11H9",
+  input: "M2 3h12v10H2zM5 6l2 2-2 2m4 0h2",
+  diamond: "M8 4l4 4-4 4-4-4z",
+  info: "M13.5 8a5.5 5.5 0 1 1-11 0 5.5 5.5 0 0 1 11 0ZM8 7v4M8 5h.01",
+  sparkles: "M6.5 3Q7.5 8 12 8.5Q7.5 9 6.5 14Q5.5 9 1 8.5Q5.5 8 6.5 3ZM12 1.5v4m-2-2h4",
+  compact: "M3 2l5 4 5-4M3 14l5-4 5 4",
+  alert: "M13.5 8a5.5 5.5 0 1 1-11 0 5.5 5.5 0 0 1 11 0ZM8 5v3.5m0 2.5h.01",
+  copyPath: "M2 10V2.5h4L7.5 4h4M5 13.5V6h3l1.5 1.5H14v6z",
+  copyImage: "M5 5h9v8.5H5zM2 10V2h9M5 12l3.5-3.5 2.5 2.5 1.5-1.5L14 11M11.5 7h.01",
+  download: "M8 2v8M4.5 6.5 8 10l3.5-3.5M2.5 10v3.5h11V10",
+  external: "M9 2.5h4.5V7M13 3 7 9M6 3.5H2.5v10h10V10",
+  eye: "M1.5 8s2.5-4.5 6.5-4.5S14.5 8 14.5 8s-2.5 4.5-6.5 4.5S1.5 8 1.5 8ZM10 8a2 2 0 1 1-4 0 2 2 0 0 1 4 0Z",
+  trash: "M2.5 4h11M6 4V2h4v2m-6 0 .7 10h6.6L12 4M6.5 7v4m3-4v4",
   close: "M4 4l8 8M12 4l-8 8",
   clear: "M13 8a5 5 0 1 1-1.6-3.7M13 2.8v2.7h-2.7",
   up: "M8 13V3M4 7l4-4 4 4",
+  pause: "M5.5 3.5v9M10.5 3.5v9",
+  partial: "M8 2.5a5.5 5.5 0 1 0 0 11z",
+  rejected: "M13.5 8a5.5 5.5 0 1 1-11 0 5.5 5.5 0 0 1 11 0ZM4 4l8 8",
   stop: "M4 4h8v8H4z",
   queue: "M2.5 8H11M7 4l4 4-4 4M13.5 4v8",
   first: "M2.5 3.5v9M13 3.5 6 8l7 4.5z",
@@ -54,7 +72,10 @@ export type IconName = keyof typeof ICONS;
 export function Icon({ name }: { name: IconName }) {
   return (
     <svg className="icon" viewBox="0 0 16 16" aria-hidden="true">
-      <path d={ICONS[name]} />
+      <path
+        d={ICONS[name]}
+        fill={name === "stop" || name === "diamond" ? "currentColor" : undefined}
+      />
     </svg>
   );
 }

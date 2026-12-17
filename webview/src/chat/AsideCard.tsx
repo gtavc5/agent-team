@@ -1,3 +1,4 @@
+import { Icon } from "../ui/Icon";
 import { messageProse } from "../../../shared/reply-workflow";
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import {
@@ -94,6 +95,8 @@ function AsideAvatars({ agents }: { agents: readonly AgentInfo[] }) {
 export interface AsideCardProps {
   aside: Workspace;
   isScoped: boolean;
+  expanded: boolean;
+  onExpandedChange: (asideId: string, expanded: boolean) => void;
   onEnterScope: (asideId: string, targetAgentId?: string | null) => void;
   onExitScope: () => boolean | void;
   onQuoteSingle: (aside: Workspace, msg: Message) => void;
@@ -121,6 +124,8 @@ export const AsideCard = memo(function AsideCard(props: AsideCardProps) {
 function AsideCardBody({
   aside,
   isScoped,
+  expanded,
+  onExpandedChange,
   onEnterScope,
   onExitScope,
   onQuoteSingle,
@@ -145,10 +150,6 @@ function AsideCardBody({
     (s) => s.workspaces.find((w) => w.id === aside.aside?.parentWorkspaceId)?.agents,
   );
   const [foldOpen, setFoldOpen] = useTranscriptChoice<boolean>("foldOpen", false);
-  const [collapsed, setCollapsed] = useTranscriptChoice<boolean>(
-    "collapsed",
-    Boolean(aside.aside?.promoted) || aside.archivedAt != null,
-  );
   const [openMenuKey, setOpenMenuKey] = useState<{ id: string; align: "left" | "right" } | null>(
     null,
   );
@@ -167,7 +168,7 @@ function AsideCardBody({
   // bundles newest-page asides, so firing sooner would duplicate it. An
   // unloaded card loads immediately, without waiting for the parent.
   useEffect(() => {
-    if (!connected || !snapshotReady || collapsed || aside.loadingOlder) return;
+    if (!connected || !snapshotReady || !expanded || aside.loadingOlder) return;
     if (!aside.messagesLoaded) {
       client.loadMessages(aside.id);
     } else if (aside.messagesEpoch !== connectionEpoch && parentMessagesEpoch === connectionEpoch) {
@@ -179,19 +180,15 @@ function AsideCardBody({
     aside.messagesLoaded,
     aside.messagesEpoch,
     client,
-    collapsed,
     connected,
     connectionEpoch,
+    expanded,
     parentMessagesEpoch,
     snapshotReady,
   ]);
 
   const info = aside.aside;
   const promoted = info?.promoted;
-  const expandAside = useCallback(() => {
-    setCollapsed(false);
-  }, [setCollapsed]);
-  const advisoryReadOnly = Boolean(info?.advisoryReadOnly);
   const turnCount = info?.turnCount ?? 0;
   const latestPreview = info?.latestPreview ?? "";
 
@@ -233,12 +230,12 @@ function AsideCardBody({
   const hasMore = Boolean(aside.hasMore);
   const loadingOlder = Boolean(aside.loadingOlder);
   const foldLabel = foldOpen
-    ? "▾ Hide earlier turns"
+    ? "Hide earlier turns"
     : hasMore
       ? turnCount > nonDividerIndices.length
-        ? `▸ ${Math.max(foldedTurnCount, Math.max(0, turnCount - visibleNonDividerCount))} earlier turns`
-        : `▸ ${foldedTurnCount}+ earlier turns`
-      : `▸ ${foldedTurnCount} earlier turns`;
+        ? `${Math.max(foldedTurnCount, Math.max(0, turnCount - visibleNonDividerCount))} earlier turns`
+        : `${foldedTurnCount}+ earlier turns`
+      : `${foldedTurnCount} earlier turns`;
 
   const loadOlderButton = hasMore ? (
     <button
@@ -262,7 +259,7 @@ function AsideCardBody({
   }, []);
   const handleCloseMenu = useCallback(() => setOpenMenuKey(null), []);
 
-  if (collapsed) {
+  if (!expanded) {
     return (
       <div className="aside-collapsed" data-aside-id={aside.id}>
         <AsideAvatars agents={aside.agents} />
@@ -289,17 +286,17 @@ function AsideCardBody({
               {bundleSources.length >= 2 ? "Quote all" : "Quote"}
             </button>
           )}
-          <button type="button" className="btn-inline aside-expand-btn" onClick={expandAside}>
+          <button
+            type="button"
+            className="btn-inline aside-expand-btn"
+            onClick={() => onExpandedChange(aside.id, true)}
+          >
             Expand
           </button>
         </div>
       </div>
     );
   }
-
-  const roTooltip = advisoryReadOnly
-    ? "Advisory read-only: selected model lacks hard tool allowlist; instructed not to modify files or run mutating commands."
-    : "Read-only: restricted to read, grep, find, and ls tools.";
 
   const renderItem = (item: AsideDisplayItem<Message>) => (
     <AsideTurnRow
@@ -355,8 +352,8 @@ function AsideCardBody({
             <span className="aside-capability">· Handed off to {promoted.agentName}</span>
           ) : (
             <span
-              className={`aside-capability${advisoryReadOnly ? " advisory" : ""}`}
-              title={roTooltip}
+              className="aside-capability"
+              title="Read-only: advisors can inspect files but cannot edit them."
             >
               · no file edits
             </span>
@@ -380,12 +377,13 @@ function AsideCardBody({
               type="button"
               className="btn-inline aside-stop-btn"
               aria-label="Stop aside"
+              title="Stop aside"
               onClick={(e) => {
                 e.stopPropagation();
                 client.interrupt(aside.id);
               }}
             >
-              Stop
+              <Icon name="stop" />
             </button>
           )}
           <button
@@ -394,7 +392,7 @@ function AsideCardBody({
             onClick={(e) => {
               e.stopPropagation();
               if (isScoped && onExitScope() === false) return;
-              setCollapsed(true);
+              onExpandedChange(aside.id, false);
             }}
           >
             Collapse
@@ -418,6 +416,7 @@ function AsideCardBody({
                   setFoldOpen((prev) => !prev);
                 }}
               >
+                <Icon name="chevron" />
                 <span>{foldLabel}</span>
               </button>
             </div>

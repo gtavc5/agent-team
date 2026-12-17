@@ -17,6 +17,7 @@ import {
 import { nextPaint, themedViewport } from "../helpers/browser";
 import { paintedContrast } from "../helpers/contrast";
 import { agent, message, project, workspace } from "../helpers/fixtures";
+import { healViewport } from "../../src/viewport/viewportHeal";
 import "../../src/styles.css";
 
 afterEach(async () => {
@@ -50,10 +51,10 @@ it("keeps Agents stationary and the transcript above Send through sidebar, pin a
   await themedViewport(1470, 900, "light");
   const chip = openLead();
   const input = get(".chat-input");
-  const card = get(".messages");
+  const card = get(".chat-lane");
   const code = get("pre", card);
   expect(code.scrollWidth).toBeGreaterThan(code.clientWidth);
-  expect(code.clientHeight).toBeGreaterThan(card.clientHeight);
+  expect(code.clientHeight).toBeGreaterThan(box(".messages").height);
   for (const surface of [card, get(".sidebar"), get(".input-row")]) {
     expect(styleOf(surface).backdropFilter).toBe("none");
   }
@@ -67,13 +68,20 @@ it("keeps Agents stationary and the transcript above Send through sidebar, pin a
   ]) {
     await page.viewport(Math.round(width / zoom), Math.round(900 / zoom));
     await nextPaint();
-    const x = box(chip).x;
+    const header = () =>
+      [chip, get(".mobile-menu-btn .icon"), get(".chat-meta-zone")].map((el) => [
+        box(el).x,
+        box(el).y,
+      ]);
+    const initial = header();
     const stable = () => {
-      expect(box(chip).x).toBe(x);
+      expect(header()).toEqual(initial);
       expect(hits(chip)).toBe(true);
       expectNoHorizontalOverflow(0, document.documentElement, get(".app"), card, get(".input-row"));
-      expect(box(card).left).toBe(box(".input-row").left);
-      expect(box(card).right).toBe(box(".input-row").right);
+      const row = box(".input-row");
+      expect(row.left - box(card).left).toBe(box(card).right - row.right);
+      expect(row.left).toBeGreaterThan(box(card).left);
+      expect(box(card).bottom - row.bottom).toBe(row.left - box(card).left);
     };
     const left = box(card).left;
     for (const expanded of [false, true]) {
@@ -87,7 +95,7 @@ it("keeps Agents stationary and the transcript above Send through sidebar, pin a
     await nextPaint();
     stable();
     expect(box(card).right).toBeLessThan(box(".side-panel").left);
-    expect(box(".sidebar").bottom).toBe(box(".input-row").bottom);
+    expect(box(".sidebar").bottom).toBe(box(card).bottom);
     input.focus();
     expect(box(".sidebar").width).toBeGreaterThan(0);
     for (const control of [".side-panel-pin", ".side-panel-pin", ".side-panel-max"]) {
@@ -98,6 +106,61 @@ it("keeps Agents stationary and the transcript above Send through sidebar, pin a
     expect(box(".side-panel").left).toBeGreaterThan(box(".sidebar").right);
     fireEvent.click(chip);
   }
+});
+
+async function openSettledSurfaces() {
+  await themedViewport(1470, 900, "light");
+  fireEvent.click(openLead());
+  const surfaces = [get(".sidebar"), get(".side-panel")];
+  await nextPaint();
+  await Promise.all(surfaces.flatMap((el) => el.getAnimations().map((motion) => motion.finished)));
+  const positions = () =>
+    surfaces.map((el) => {
+      expect(el).toBeVisible();
+      const { left, top, width } = box(el);
+      return [left, top, width, Number(styleOf(el).opacity)];
+    });
+  const settled = positions();
+  return () => expect(positions()).toEqual(settled);
+}
+
+it("keeps the desktop sidebar and open panel settled after a shorter resize and composer blur", async () => {
+  const expectSettled = await openSettledSurfaces();
+  const app = get(".app");
+  const prior = document.createElement("div").style;
+  let hidden = false;
+  const observer = new MutationObserver((records) => {
+    // The delayed display flip can end before styles or animations are sampled.
+    for (const record of records) {
+      prior.cssText = record.oldValue ?? "";
+      hidden ||= prior.display === "none";
+    }
+  });
+  observer.observe(app, { attributeFilter: ["style"], attributeOldValue: true });
+  try {
+    await page.viewport(1470, 700);
+    await nextPaint();
+    const input = get("textarea.chat-input");
+    input.focus();
+    expect(document.activeElement).toBe(input);
+    await page.elementLocator(get(".messages")).click();
+    expect(document.activeElement).not.toBe(input);
+    await new Promise((resolve) => setTimeout(resolve, 420));
+
+    expect(hidden).toBe(false);
+    expectSettled();
+  } finally {
+    observer.disconnect();
+  }
+});
+
+it("does not replay open shell transitions during a viewport heal", async () => {
+  const expectSettled = await openSettledSurfaces();
+  // Run the recovery flip directly; Chromium doesn't develop WebKit's shortfall.
+  healViewport(get(".app"), get(".messages"));
+  expectSettled();
+  await nextPaint();
+  expectSettled();
 });
 
 it.each([

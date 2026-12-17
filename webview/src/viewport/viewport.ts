@@ -23,6 +23,7 @@ export const MAX_SHORTFALL = 120;
 export interface ViewportMetrics {
   vvHeight: number;
   vvOffsetTop: number;
+  vvScale: number;
   innerHeight: number;
   // window.screen.height — unaffected by the layout-viewport bug.
   screenHeight: number;
@@ -45,17 +46,25 @@ export function readSafeTop(): number {
   return top;
 }
 
+export function isStandaloneIosViewport(f: ViewportMetrics): boolean {
+  return f.standalone && f.safeTop > 0;
+}
+
 // The height the app should occupy when no keyboard is up, or null to leave
 // the CSS default (top/bottom pinning) in charge.
 export function fullHeight(f: ViewportMetrics): number | null {
-  if (!f.standalone || f.safeTop <= 0) return null;
+  if (!isStandaloneIosViewport(f)) return null;
   const shortfall = f.screenHeight - f.innerHeight;
   if (shortfall <= 0 || shortfall > MAX_SHORTFALL) return null;
   return f.screenHeight;
 }
 
+export function isViewportZoomed(f: ViewportMetrics): boolean {
+  return f.vvScale > 1.01;
+}
+
 export function keyboardOpen(f: ViewportMetrics): boolean {
-  return f.innerHeight - f.vvHeight > KEYBOARD_THRESHOLD;
+  return !isViewportZoomed(f) && f.innerHeight - f.vvHeight > KEYBOARD_THRESHOLD;
 }
 
 export function viewportVars(f: ViewportMetrics): ViewportVars {

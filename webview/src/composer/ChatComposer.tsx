@@ -25,6 +25,7 @@ import {
   useServerClient,
   useServerSelector,
 } from "../state/serverContext";
+import { exitPopup } from "../ui/useExitMotion";
 import { Icon } from "../ui/Icon";
 import { extractImageFiles } from "../ui/clipboard";
 import { isImeKeyEvent } from "../ui/ime";
@@ -468,11 +469,17 @@ export const ChatComposer = memo(function ChatComposer({
         {showJumpToLatest && (
           <button
             type="button"
+            ref={exitPopup}
             className="jump-latest"
+            aria-label={tr("jumpToLatest")}
+            title={tr("jumpToLatest")}
             {...telemetryTarget("chat.jump_latest")}
             onClick={onJumpToLatest}
           >
-            {tr("jumpToLatest")}
+            <svg className="icon" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M3.5 3.5 8 7.5l4.5-4" opacity=".48" />
+              <path d="M3.5 8.5 8 12.5l4.5-4" />
+            </svg>
           </button>
         )}
       </div>
@@ -509,7 +516,7 @@ export const ChatComposer = memo(function ChatComposer({
           const preview =
             quotedMsg.content.slice(0, 100) + (quotedMsg.content.length > 100 ? "..." : "");
           return (
-            <div className="quote-bar">
+            <div ref={exitPopup} className="quote-bar">
               <QuotePreview
                 className="quote-bar-content"
                 {...(canJump && {
@@ -536,15 +543,16 @@ export const ChatComposer = memo(function ChatComposer({
                 type="button"
                 className="quote-bar-close"
                 title={tr("removeQuote")}
+                aria-label={tr("removeQuote")}
                 onClick={removeQuote}
               >
-                ✕
+                <Icon name="close" />
               </button>
             </div>
           );
         })()}
       {cmdQuery !== null && filteredCmds.length > 0 && (
-        <div className="command-popup" role="listbox" aria-label="Commands">
+        <div ref={exitPopup} className="command-popup" role="listbox" aria-label="Commands">
           {filteredCmds.map((cmd, i) => (
             <div
               key={`${cmd.source ?? "unknown"}:${cmd.name}:${i}`}
@@ -584,7 +592,7 @@ export const ChatComposer = memo(function ChatComposer({
         />
       )}
       {mentionQuery !== null && mentionAgents.length > 0 && (
-        <div className="mention-popup" role="listbox" aria-label="Mention agent">
+        <div ref={exitPopup} className="mention-popup" role="listbox" aria-label="Mention agent">
           {mentionAgents.map((a, i) => (
             <div
               key={a.key}
@@ -618,7 +626,7 @@ export const ChatComposer = memo(function ChatComposer({
                 title="Remove image"
                 onClick={() => removePendingImage(i)}
               >
-                &times;
+                <Icon name="close" />
               </button>
             </div>
           ))}
@@ -754,7 +762,7 @@ export const ChatComposer = memo(function ChatComposer({
                         title={`Remove ${source.agentName}`}
                         onClick={() => removeQuoteSource(source.messageId)}
                       >
-                        ×
+                        <Icon name="close" />
                       </button>
                     </span>
                   );
@@ -767,7 +775,7 @@ export const ChatComposer = memo(function ChatComposer({
                 aria-label={tr("removeQuote")}
                 onClick={removeQuote}
               >
-                ✕
+                <Icon name="close" />
               </button>
             </div>
             <div className="quote-bundle-previews">
@@ -920,10 +928,7 @@ export const ChatComposer = memo(function ChatComposer({
                           : tr("send")))
               }
             >
-              <span className="btn-text">{primaryLabel}</span>
-              <span className="btn-icon" aria-hidden="true">
-                <Icon name={uploading ? "pending" : targetBusy ? "queue" : "up"} />
-              </span>
+              <Icon name={uploading ? "pending" : targetBusy ? "queue" : "up"} />
             </button>
           )}
         </div>

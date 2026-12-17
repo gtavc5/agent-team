@@ -109,9 +109,7 @@ it("routes held and refreshed Pi traces to their owner across a reconnect", asyn
         for (const name of ["Alpha", "Beta"]) {
           const item = toggle(name).closest<HTMLElement>(".subagent-item")!;
           expect(item.closest<HTMLElement>(".message")).toBe(launchMsg);
-          expect(item.matches(".subagent-running")).toBe(true);
-          expect(item.matches(".subagent-failed")).toBe(false);
-          expect(item.textContent).not.toContain("✗");
+          expect(within(item).getByRole("img", { name: "running" })).toBeTruthy();
           expect(within(item).getByTitle("Cancel this subagent")).toBeTruthy();
         }
         const held = holdHubReply(socket, (f) => f.type === "subagent_trace_page");

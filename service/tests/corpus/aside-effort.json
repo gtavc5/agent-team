@@ -1,0 +1,12 @@
+{
+  "draft": {
+    "parent": { "model": "google-ai-ultra/gemini-4-hydrogen", "effort": "xhigh" },
+    "advisor": { "model": "antigravity-acp/gemini-4-hydrogen", "effort": "high" }
+  },
+  "live": {
+    "parent": { "model": "google-ai-ultra/gemini-4-carbon", "effort": "high" },
+    "firstReply": { "model": "openai-codex/gpt-6.2-astra", "effort": "high" },
+    "joined": { "model": "antigravity-acp/gemini-4-carbon", "effort": null },
+    "replyEffort": "medium"
+  }
+}

@@ -4,7 +4,14 @@ import { fenced, formatToolUse, panelToolInput, type StreamEvent, type ToolInput
 
 export const PANEL_NAMESPACE = "panel";
 
-type SubagentCard = { description: string; startedAt: number; lastText: string; done: boolean };
+type SubagentCard = {
+  description: string;
+  startedAt: number;
+  lastText: string;
+  done: boolean;
+  model?: string;
+  effort?: string;
+};
 
 // Owns Codex item/delta/subagent frame-to-StreamEvent projection and in-flight tool/card
 // bookkeeping, separated from CodexSession's subprocess, RPC, steering, and recovery lifecycle.
@@ -165,7 +172,7 @@ export class CodexStreamProjector {
           );
         return this.toolResult(item, "done");
       case "subAgentActivity":
-        if (started) this.subagentActivity(item);
+        this.subagentActivity(item, started);
         return;
     }
   }
@@ -227,28 +234,60 @@ export class CodexStreamProjector {
   // A subagent's card: its spawn starts it, its end ends it, and its
   // thread's items are the card's events. A subagent sent more work is the
   // same card going on.
-  private subagentActivity(item: Extract<ThreadItem, { type: "subAgentActivity" }>): void {
+  private subagentActivity(
+    item: Extract<ThreadItem, { type: "subAgentActivity" }>,
+    started: boolean,
+  ): void {
     const taskId = item.agentThreadId;
     const description = item.agentPath.split("/").filter(Boolean).at(-1) ?? item.agentPath;
+    const model = trimmedNonEmpty(item.model);
+    const effort = trimmedNonEmpty(item.reasoningEffort);
     const known = this.subagents.get(taskId);
-    if (item.kind === "started" && !known) {
-      this.subagents.set(taskId, { description, startedAt: Date.now(), lastText: "", done: false });
-      this.emit({
+    if (started && item.kind === "started" && !known) {
+      this.subagents.set(taskId, {
+        description,
+        startedAt: Date.now(),
+        lastText: "",
+        done: false,
+        model,
+        effort,
+      });
+      return this.emit({
         kind: "subagent_start",
         content: description,
         subagent: {
           taskId,
           description,
+          ...(model && { model }),
+          ...(effort && { effort }),
           agentType: "subagent",
           taskType: "local_agent",
           status: "running",
           events: [],
         },
       });
-    } else if ((item.kind === "completed" || item.kind === "interrupted") && known) {
+    }
+    if (!known) return;
+    const nextModel = model ?? known.model;
+    const nextEffort = effort ?? known.effort;
+    const changed = nextModel !== known.model || nextEffort !== known.effort;
+    known.model = nextModel;
+    known.effort = nextEffort;
+    if (started && (item.kind === "completed" || item.kind === "interrupted")) {
       this.finishSubagent(taskId, known, {
         description,
         status: item.kind === "completed" ? "completed" : "stopped",
+      });
+    } else if (changed) {
+      this.emit({
+        kind: "subagent_enrichment",
+        content: "",
+        subagent: {
+          taskId,
+          description: "",
+          ...(known.model && { model: known.model }),
+          ...(known.effort && { effort: known.effort }),
+        },
       });
     }
   }
@@ -265,6 +304,8 @@ export class CodexStreamProjector {
       subagent: {
         taskId,
         description: completion?.description ?? card.description,
+        ...(card.model && { model: card.model }),
+        ...(card.effort && { effort: card.effort }),
         status: completion?.status ?? "stopped",
         durationMs: Date.now() - card.startedAt,
         ...(completion && card.lastText && { summary: card.lastText }),
@@ -389,6 +430,10 @@ function formatByteSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function trimmedNonEmpty(value: string | null | undefined): string | undefined {
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }
 
 function formatSleepDuration(durationMs: number): string {

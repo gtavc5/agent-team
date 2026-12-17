@@ -1,3 +1,4 @@
+import { exitPanel, useExitMotion } from "../ui/useExitMotion";
 import {
   useEffect,
   useLayoutEffect,
@@ -65,6 +66,7 @@ export function SidePanel({
   const t = usePanelT();
   const drag = useRef<{ x: number; w: number; max: number } | null>(null);
   const self = useRef<HTMLElement>(null);
+  useExitMotion(self, exitPanel);
   const [canDock, setCanDock] = useState(true);
   // The shell already accounts for the rail, sidebar and safe areas.
   useLayoutEffect(() => {
@@ -77,11 +79,14 @@ export function SidePanel({
     return () => observer.disconnect();
   }, [onPin]);
   const docked = pinned && canDock;
+  const pinLabel = canDock ? t("panelPinTitle") : t("panelPinTooNarrowTitle");
   // Focus moves in, so Escape closes the panel just opened.
   useEffect(() => self.current?.focus({ preventScroll: true }), []);
   return (
     <>
-      {!inert && <div className="sheet-scrim" aria-hidden="true" onClick={onClose} />}
+      {!inert && (
+        <div ref={exitPanel} className="sheet-scrim" aria-hidden="true" onClick={onClose} />
+      )}
       <aside
         ref={self}
         tabIndex={-1}
@@ -124,7 +129,11 @@ export function SidePanel({
         <header className="side-panel-head">
           <div className="side-panel-titles">
             <span className="side-panel-title">{title}</span>
-            {subtitle && <span className="side-panel-sub">{subtitle}</span>}
+            {subtitle && (
+              <span className="side-panel-sub" title={subtitle}>
+                {subtitle}
+              </span>
+            )}
           </div>
           {actions}
           <button
@@ -140,7 +149,8 @@ export function SidePanel({
               className="side-panel-btn side-panel-pin"
               aria-pressed={docked}
               disabled={!canDock}
-              title={canDock ? t("panelPinTitle") : t("panelPinTooNarrowTitle")}
+              aria-label={pinLabel}
+              title={docked ? t("panelUnpinTitle") : pinLabel}
               onClick={onPin}
             >
               <Icon name="pin" />

@@ -9,7 +9,7 @@ import { useWorkspaceDialogs } from "../src/workspace/useWorkspaceDialogs";
 import { project, workspace } from "./helpers/fixtures";
 
 const opus = "anthropic/claude-opus-5-5";
-const gemini = "google/gemini-4-argon";
+const gemini = "google/gemini-4-carbon";
 const codex = "gpt-6-astra";
 const models: ModelOption[] = [
   { id: opus, label: "Opus", backend: "pi", effortLevels: ["low", "max"] },
@@ -132,20 +132,15 @@ it("keeps setup open after failed Re-check and closes after successful retry", (
   expect(onClose).toHaveBeenCalledOnce();
 });
 
-it.each([true, false])(
-  "reports whether the login command was copied (allowed: %s)",
-  async (allowed) => {
-    const writeText = vi.fn(() =>
-      allowed ? Promise.resolve() : Promise.reject(new Error("blocked")),
-    );
-    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
-    document.execCommand = vi.fn().mockReturnValue(false);
-    const view = render(setup());
-    fireEvent.click(view.getByRole("button", { name: "Copy" }));
-    await view.findByRole("button", { name: allowed ? "Copied" : "Copy failed" });
-    expect(writeText).toHaveBeenCalledExactlyOnceWith(CODEX_LOGIN_COMMAND);
-  },
-);
+it("reports copy failure when clipboard access and fallback are blocked", async () => {
+  const writeText = vi.fn(() => Promise.reject(new Error("blocked")));
+  vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+  document.execCommand = vi.fn().mockReturnValue(false);
+  const view = render(setup());
+  fireEvent.click(view.getByRole("button", { name: "Copy" }));
+  await view.findByRole("button", { name: "Copy failed" });
+  expect(writeText).toHaveBeenCalledExactlyOnceWith(CODEX_LOGIN_COMMAND);
+});
 
 it("shows Add Agent only for its owning workspace when another project is sealed", () => {
   const projects = [

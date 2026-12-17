@@ -1,22 +1,36 @@
 .input-area {
+  --composer-radius: 15px;
+  --composer-inset: 5px;
+  --composer-control: 36px;
   position: relative;
   flex-shrink: 0;
 }
 .jump-latest {
-  position: absolute;
-  z-index: 1;
-  inset-block-end: calc(100% + 8px);
-  inset-inline-end: 16px;
-  min-height: 34px;
-  padding: 0 12px;
-  border: 1px solid var(--border-strong);
-  border-radius: 20px;
+  z-index: var(--z-float);
+  justify-self: end;
+  pointer-events: auto;
+  display: grid;
+  place-items: center;
+  width: 46px;
+  height: 28px;
+  border: 1px solid var(--island-border);
+  border-radius: 999px;
   background: var(--bg-elevated);
   color: var(--text-primary);
-  font-size: 12px;
-  font-weight: 500;
+  & .icon {
+    stroke-width: 1.8;
+    transition: translate var(--motion-popup) var(--ease-out);
+  }
+  &:hover .icon {
+    translate: 0 1px;
+  }
   box-shadow: var(--shadow-small);
   transform-origin: bottom right;
+  transition:
+    opacity var(--motion-popup) var(--ease-out),
+    scale var(--motion-popup) var(--ease-out),
+    background-color var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out);
   @starting-style {
     opacity: 0;
     scale: 0.95;
@@ -36,17 +50,14 @@
 }
 .input-row {
   display: flex;
-  gap: 8px;
+  gap: 6px;
   align-items: flex-end;
-  padding: 5px 6px 5px 8px;
+  padding: var(--composer-inset);
   &:has(.composer-schedule) {
     position: relative;
   }
   & button:disabled {
     opacity: 0.4;
-  }
-  & .btn-primary-slot .btn-icon {
-    display: none;
   }
 }
 .input-row .chat-input {
@@ -54,10 +65,10 @@
   min-width: 5ch;
   background: transparent;
   border: 0;
-  padding: 8px 6px;
+  padding: calc((var(--composer-control) - 1lh) / 2) 6px;
   font-size: 13px;
   outline: none;
-  min-height: 36px;
+  min-height: var(--composer-control);
   max-height: 120px;
   overflow-y: auto;
   white-space: pre-wrap;
@@ -75,16 +86,19 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  align-self: flex-end;
-  height: 36px;
+  height: var(--composer-control);
   font-size: 13px;
   font-weight: 500;
   white-space: nowrap;
-  border-radius: var(--radius-sm);
+  border-radius: calc(var(--composer-radius) - var(--composer-inset));
+}
+.input-row :is(.btn-primary-slot, .btn-attach, .btn-schedule, .btn-abort) {
+  min-width: var(--composer-control);
+  & .icon {
+    stroke-width: 1.7;
+  }
 }
 .btn-primary-slot {
-  min-width: 78px;
-  padding: 0 16px;
   background: var(--accent-solid);
   color: var(--on-solid);
   &:hover:not(:disabled) {
@@ -98,21 +112,14 @@
   background: var(--error);
   color: var(--on-error);
   gap: 4px;
-  min-width: 40px;
-  padding: 0 8px;
   &:hover:not(:disabled) {
     filter: brightness(1.1);
   }
   &:focus-visible {
     outline-color: currentColor;
   }
-  & .icon {
-    fill: currentColor;
-  }
 }
 .input-row :is(.btn-attach, .btn-schedule) {
-  width: 36px;
-  min-width: 36px;
   color: var(--text-secondary);
   line-height: 1;
   &:hover:not(:disabled) {
@@ -120,6 +127,7 @@
     color: var(--text-primary);
   }
 }
+/* Anchor the menu above the entire multiline editor. */
 .composer-stop {
   /* Anchor the menu above the full draft, not over its tappable middle. */
   align-self: stretch;
@@ -127,6 +135,12 @@
   align-items: flex-end;
   position: relative;
   flex: none;
+  align-self: stretch;
+  display: flex;
+  align-items: flex-end;
+  & .btn-abort {
+    padding: 0 6px;
+  }
 }
 .stop-count {
   border-radius: var(--radius-sm);
@@ -149,11 +163,12 @@
 :is(.stop-actions, .schedule-popover, .command-popup, .mention-popup) {
   background: var(--bg-elevated);
   border: 1px solid var(--border-strong);
-  border-radius: var(--radius-overlay);
+  border-radius: var(--popup-radius);
+  padding: var(--popup-inset);
   box-shadow: var(--shadow-elevated);
   transition:
-    opacity var(--motion-fast) var(--ease-out),
-    translate var(--motion-fast) var(--ease-out);
+    opacity var(--motion-popup) var(--ease-out),
+    translate var(--motion-popup) var(--ease-out);
   @starting-style {
     opacity: 0;
   }
@@ -167,7 +182,6 @@
   max-height: min(240px, 40dvh);
   overflow: auto;
   overscroll-behavior: contain;
-  padding: 4px;
   & button {
     display: block;
     width: 100%;
@@ -175,7 +189,7 @@
     padding: 8px 10px;
     text-align: left;
     overflow-wrap: anywhere;
-    border-radius: var(--radius-sm);
+    border-radius: var(--popup-item-radius);
     font-size: 13px;
     font-weight: 500;
     color: var(--text-primary);
@@ -226,11 +240,6 @@
   min-width: 0;
   flex-shrink: 1;
 }
-.composer-schedule-icon {
-  flex-shrink: 0;
-  font-size: 11px;
-  line-height: 1;
-}
 .composer-schedule-time {
   min-width: 0;
   overflow: hidden;
@@ -250,12 +259,11 @@
   max-height: min(300px, 40dvh);
   overflow: auto;
   overscroll-behavior: contain;
-  padding: 0 10px;
 }
 .schedule-list {
   list-style: none;
   & li {
-    padding: 8px 0;
+    padding: 5px;
     & + li {
       border-top: 1px solid var(--border);
     }
@@ -285,6 +293,7 @@
     align-items: center;
     justify-content: center;
     height: 32px;
+    border-radius: var(--popup-item-radius);
     padding: 0 8px;
     font-weight: 500;
     white-space: nowrap;
@@ -296,26 +305,40 @@
   }
 }
 .composer-overlays,
+.app > .toasts {
+  position: absolute;
+  inset-inline: 16px;
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+  pointer-events: none;
+}
+.app > .toasts {
+  z-index: var(--z-toast);
+  bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+}
+.composer-overlays {
+  bottom: calc(100% + 8px);
+}
 .toasts {
   display: contents;
 }
 .info-toast,
 .error-toast {
-  position: fixed;
-  bottom: 16px;
-  right: 16px;
   z-index: var(--z-toast);
-  max-width: 420px;
+  max-width: min(100%, 420px);
+  overflow-wrap: anywhere;
+  pointer-events: auto;
   padding: 10px 14px;
   border-radius: var(--radius-overlay);
   background: var(--bg-secondary);
   font-size: var(--fs-text);
   cursor: pointer;
   box-shadow: var(--shadow-elevated);
-  transform-origin: bottom right;
+  transform-origin: bottom center;
   transition:
-    opacity var(--motion-fast) var(--ease-out),
-    scale var(--motion-fast) var(--ease-out);
+    opacity var(--motion-popup) var(--ease-out),
+    scale var(--motion-popup) var(--ease-out);
   @starting-style {
     opacity: 0;
     scale: 0.97;
@@ -395,7 +418,8 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 7px 12px;
+  padding: 7px 9px;
+  border-radius: var(--popup-item-radius);
   cursor: pointer;
   transition: background-color var(--motion-fast) var(--ease-out);
   &:is(:hover, .active) {
@@ -464,7 +488,7 @@
   border-left: 3px solid var(--accent);
   line-height: 16px;
   transition:
-    opacity var(--motion-fast) var(--ease-out),
+    opacity var(--motion-popup) var(--ease-out),
     background-color var(--motion-fast) var(--ease-out),
     border-color var(--motion-fast) var(--ease-out);
   @starting-style {
@@ -563,67 +587,30 @@
 }
 
 @media (max-width: 768px), (max-height: 500px) {
-  .stop-label {
-    display: none;
+  .input-area {
+    --composer-radius: 13px;
+    --composer-inset: 4px;
+    --composer-control: 32px;
   }
-  .input-row :is(.btn-primary-slot, .btn-attach, .btn-schedule, .btn-abort) {
-    width: 40px;
-    min-width: 40px;
-    height: 40px;
-    padding: 0;
-    border-radius: 50%;
-    font-size: 16px;
-    line-height: 1;
-  }
-  .input-row :is(.btn-attach, .btn-schedule) {
-    border-radius: var(--radius-sm);
-  }
-  .input-row .composer-stop .btn-abort {
-    width: auto;
-    padding: 0 6px;
-    border-radius: 20px;
-  }
-  .composer-overlays,
-  .app > .toasts {
-    position: absolute;
-    inset-inline: 16px;
-    display: grid;
-    justify-items: center;
-    gap: 8px;
-    pointer-events: none;
-  }
-  .app > .toasts {
-    z-index: var(--z-toast);
-    bottom: calc(16px + env(safe-area-inset-bottom, 0px));
-  }
-  .composer-overlays {
-    bottom: calc(100% + 8px);
-    & > .jump-latest {
-      position: static;
-      z-index: var(--z-float);
-      justify-self: end;
-      pointer-events: auto;
+  /* Fill the gaps around the slim marks with non-overlapping 40px touch targets. */
+  .input-row {
+    gap: 9px;
+    & :is(.btn-primary-slot, .btn-attach, .btn-schedule, .btn-abort, .composer-schedule-trigger) {
+      position: relative;
+      &::after {
+        content: "";
+        position: absolute;
+        inset: -4px;
+      }
     }
-  }
-  .toasts > :is(.info-toast, .error-toast) {
-    position: static;
-    z-index: var(--z-toast);
-    max-width: min(100%, 420px);
-    overflow-wrap: anywhere;
-    pointer-events: auto;
-    transform-origin: bottom center;
   }
   .jump-latest {
-    min-height: 40px;
-  }
-  .input-row {
-    padding: 4px;
-    gap: 4px;
-    & .btn-text {
-      display: none;
-    }
-    & .btn-primary-slot .btn-icon {
-      display: flex;
+    position: relative;
+    height: 32px;
+    &::after {
+      content: "";
+      position: absolute;
+      inset: -4px 0;
     }
   }
   .mention-popup.aside-model-popup {
@@ -651,17 +638,18 @@
   }
   .input-row .chat-input {
     font-size: 16px;
-    padding: 10px 6px;
-    min-height: 40px;
     &::placeholder {
       font-size: 14px;
     }
   }
+  .input-row .composer-schedule-trigger {
+    overflow: visible;
+    &::after {
+      inset: -5px;
+    }
+  }
   .composer-schedule {
     max-width: min(120px, 34%);
-  }
-  .input-row .composer-schedule-trigger {
-    min-height: 40px;
   }
   .schedule-actions .btn-inline {
     min-height: 40px;
@@ -926,9 +914,9 @@
   .input-row .target-select-btn {
     max-width: clamp(40px, calc(100vw - 300px), 112px);
   }
-  /* Keep the draft and its delivery controls together when pending schedules
-     add a second time control. The first row follows DOM and focus order. */
-  .input-row:has(.target-select):has(.composer-schedule):has(.composer-stop) {
+  /* Keep the draft and its delivery controls together when the target picker
+     joins the row. The first row follows DOM and focus order. */
+  .input-row:has(.target-select):has(.composer-stop) {
     display: grid;
     grid-template-columns: auto auto minmax(0, 1fr) auto auto auto;
     .target-select {
@@ -967,9 +955,9 @@
 .composer-dock.fused,
 .composer-dock:not(.fused) .input-row {
   border: 1px solid var(--island-border);
-  border-radius: var(--island-radius);
+  border-radius: var(--composer-radius);
   box-shadow: var(--island-shadow);
-  background: var(--island-bg);
+  background: var(--island-strong);
   backdrop-filter: var(--glass-filter);
   transition:
     border-color var(--motion-fast) var(--ease-out),
@@ -1125,7 +1113,6 @@
 .mention-popup.aside-model-popup {
   max-height: none;
   overflow: hidden;
-  padding: 4px 0;
   min-width: min(320px, calc(100% - 40px));
   max-width: min(440px, calc(100% - 40px));
 }
@@ -1162,7 +1149,6 @@
 .aside-model-row {
   display: flex;
   flex-direction: column;
-  padding: 0 6px;
   &.joined {
     opacity: 0.72;
   }
@@ -1176,7 +1162,7 @@
   gap: 6px;
   min-height: 36px;
   padding: 0 6px;
-  border-radius: var(--radius-sm);
+  border-radius: var(--popup-item-radius);
   transition: background-color var(--motion-fast) var(--ease-out);
   &:hover:not(:has(.aside-model-btn:disabled)) {
     background: var(--bg-hover);
@@ -1264,9 +1250,16 @@
 .aside-model-ctx-toggle.is-fork-stale .aside-model-ctx-label {
   text-decoration-color: var(--warning);
 }
+.aside-model-ctx-caret,
+.aside-model-effort-caret {
+  display: inline-flex;
+  & .icon {
+    width: 12px;
+    height: 12px;
+    transform: rotate(90deg);
+  }
+}
 .aside-model-ctx-caret {
-  font-size: var(--fs-tag);
-  line-height: 1.4;
   color: var(--text-muted);
 }
 .aside-model-ctx-toggle.is-fork .aside-model-ctx-caret {
@@ -1305,9 +1298,8 @@
 }
 .aside-model-effort-caret {
   position: absolute;
-  right: 3px;
+  right: 1px;
   pointer-events: none;
-  font-size: 10px;
   color: var(--text-muted);
 }
 .aside-model-check {
@@ -1431,6 +1423,7 @@
 }
 @media (max-width: 768px), (max-height: 500px), (hover: none), (pointer: coarse) {
   .aside-scope-strip {
+    padding-inline: 4px;
     gap: 4px;
   }
   .aside-scope-esc {
@@ -1466,7 +1459,7 @@
     }
   }
   .aside-scope-close::after {
-    inset: -4px -8px -4px 0;
+    inset: -4px;
   }
 }
 .quote-bar-bundle {

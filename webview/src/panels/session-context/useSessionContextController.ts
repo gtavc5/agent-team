@@ -8,7 +8,6 @@ import type {
   SessionContextStep,
 } from "../../../../shared/session-context";
 import type { AgentInfo } from "../../domain/client";
-import { copyText } from "../../ui/clipboard";
 import { useMedia } from "../../ui/useMedia";
 import { PHONE } from "../../ui/viewportFacts";
 import {
@@ -107,7 +106,6 @@ export function useSessionContextController({
   const [toolSearchQuery, setToolSearchQuery] = useState("");
   const [toolSortOrder, setToolSortOrder] = useState<"size" | "time">("size");
   const [rawItemView, setRawItemView] = useState<RawItemViewState | null>(null);
-  const [copiedRawItem, setCopiedRawItem] = useState(false);
   const [tooltip, setTooltip] = useState<TimelineTooltipState | null>(null);
 
   const failedOlderTargetRef = useRef<number | null>(null);
@@ -138,7 +136,6 @@ export function useSessionContextController({
   const olderRequestSeqRef = useRef(0);
   const revealOwnerRef = useRef<RevealOwner | null>(null);
   const rawItemAbortRef = useRef<AbortController | null>(null);
-  const copyFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const pendingOlderScrollRef = useRef<{ left: number; width: number } | null>(null);
   const pendingRevealStepRef = useRef<number | null>(null);
   const latestStepsRef = useRef<readonly SessionContextStep[]>([]);
@@ -384,7 +381,6 @@ export function useSessionContextController({
 
   useEffect(
     () => () => {
-      clearTimeout(copyFeedbackTimerRef.current);
       abortSecondaryRequests();
     },
     [],
@@ -732,7 +728,6 @@ export function useSessionContextController({
     const generation = snapshotGenerationRef.current;
     const expectedSessionKey = snapshot?.sessionKey;
     const targetStep = stepOverride ?? browserSnapshot?.step ?? selectedStepNumber ?? item.step;
-    setCopiedRawItem(false);
     setRawItemView({
       item,
       step: targetStep,
@@ -778,16 +773,6 @@ export function useSessionContextController({
         }
       }
     })();
-  }
-
-  function copyRawItem() {
-    if (!rawItemView?.body) return;
-    void copyText(rawItemView.body.content).then((copied) => {
-      if (!copied) return;
-      setCopiedRawItem(true);
-      clearTimeout(copyFeedbackTimerRef.current);
-      copyFeedbackTimerRef.current = setTimeout(() => setCopiedRawItem(false), 1200);
-    });
   }
 
   function closeRawViewer() {
@@ -892,7 +877,6 @@ export function useSessionContextController({
     toolSearchQuery,
     toolSortOrder,
     rawItemView,
-    copiedRawItem,
     tooltip,
     timelineScrollRef,
     timelineWrapperRef,
@@ -913,7 +897,6 @@ export function useSessionContextController({
     toggleToolSortOrder,
     openRawViewer,
     closeRawViewer,
-    copyRawItem,
     retryRawItem,
   };
 }

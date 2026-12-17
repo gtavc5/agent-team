@@ -205,7 +205,6 @@ export function SessionContext({ workspaceId, connected, agents, maximized }: Se
               toolSearchQuery={controller.toolSearchQuery}
               toolSortOrder={controller.toolSortOrder}
               rawItemView={controller.rawItemView}
-              copiedRawItem={controller.copiedRawItem}
               stepBrowserError={requestState.stepBrowserError}
               stepBrowserSourceChanged={requestState.stepBrowserSourceChanged}
               onRetryStepBrowser={controller.retryStepBrowser}
@@ -216,7 +215,6 @@ export function SessionContext({ workspaceId, connected, agents, maximized }: Se
               onToggleToolSortOrder={controller.toggleToolSortOrder}
               onOpenRawViewer={controller.openRawViewer}
               onCloseRawViewer={controller.closeRawViewer}
-              onCopyRawItem={controller.copyRawItem}
               onRetryRawItem={controller.retryRawItem}
             />
           </div>

@@ -294,8 +294,10 @@ it.each(viewports)(
     await expect.element(seal).toHaveFocus();
     expect(sock.frames().some((frame) => frame.type === "seal_project")).toBe(false);
     await userEvent.keyboard("{Escape}");
+    // Reopening must work immediately, including while the board fades.
+    expect(document.activeElement).toBe(boardRail.element());
+    expect(hits(boardRail.element())).toBe(true);
     await expect.element(board).not.toBeInTheDocument();
-    await expect.element(boardRail).toHaveFocus();
     await boardRail.click();
     await board.getByRole("button", { name: /Priority clarity/ }).click();
     await button("Ask the lead", board).click();
@@ -628,8 +630,11 @@ it("stacks phone side-panel sheets above Jump to latest and below toasts without
     // A short directory can end below Jump. Its scrim still intercepts that tap.
     expect(hits(el, jumpRect) || hits(get(".sheet-scrim"), jumpRect)).toBe(true);
     expect(hits(jump.element(), jumpRect)).toBe(false);
+    document.body.dataset.wallpaper = "";
     receive({ type: "error", message: "Toast pierces sheet" });
-    expect(hits(get(".error-toast"))).toBe(true);
+    const reachable = hits(get(".error-toast"));
+    delete document.body.dataset.wallpaper;
+    expect(reachable).toBe(true);
     fireEvent.click(get(".error-toast"));
     await escape();
     await expect.element(panel).not.toBeInTheDocument();
@@ -917,23 +922,24 @@ it("keeps model, effort and agent actions reachable at a narrow panel width", as
   const row = get(".ap-agent-top", container);
   const name = get(".ap-agent-name", row);
   const meta = get(".ap-meta", row);
-  expect(box(meta).top).toBeLessThan(box(name).bottom);
-  rerender(view(336));
-  expect(box(meta).top).toBeGreaterThanOrEqual(box(name).bottom);
-  expect(name.scrollWidth).toBeGreaterThan(name.clientWidth);
-  expect(meta.scrollWidth).toBeLessThanOrEqual(meta.clientWidth);
   const effort = get(".ap-effort", meta);
-  const modelBox = box(get(".ap-model:not(.ap-effort)", meta));
-  expectHorizontalFit(modelBox, box(row));
-  expectHorizontalFit(box(effort), box(row));
-  expect(box(effort).left).toBeGreaterThanOrEqual(modelBox.right);
-  const actions = get(".ap-agent-actions", row);
-  expectHorizontalFit(box(actions), box(container.firstElementChild!));
-  expect(box(actions).top).toBeLessThan(box(meta).top);
+  const modelField = get(".ap-model:not(.ap-effort)", meta);
+  const actions = page.getByRole("button", { name: /^Actions for / });
   const before = bounds(row);
-  get("button", actions).focus();
-  await expect.poll(() => hits(get("button", actions))).toBe(true);
-  expect(bounds(row)).toEqual(before);
+  rerender(view(238));
+  expect(box(row).height).toBe(before.height);
+  expect(name.scrollWidth).toBeGreaterThan(name.clientWidth);
+  expectNoHorizontalOverflow(0, row, meta);
+  expectHorizontalFit(box(modelField), box(row));
+  expectHorizontalFit(box(effort), box(row));
+  expect(box(effort).left).toBeGreaterThanOrEqual(box(modelField).right);
+  expectHorizontalFit(box(actions.element()), box(container.firstElementChild!));
+  await actions.click();
+  const clear = page.getByRole("button", { name: /^Clear .*'s context/ });
+  await expect.element(clear).toHaveFocus();
+  expect(hits(clear.element())).toBe(true);
+  await userEvent.keyboard("{Escape}");
+  await expect.element(actions).toHaveFocus();
 });
 
 it.each(viewports)(

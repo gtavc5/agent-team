@@ -108,8 +108,10 @@ function composerGeometry() {
 function expectComposerActionsFit() {
   expectNoHorizontalOverflow(0, document.documentElement, get(".input-row"));
   expectHittable(get(".target-select-btn"), 40);
-  expectHittable(trigger().element(), 40);
-  expectHittable(page.getByRole("button", { name: "Queue", exact: true }).element(), 40);
+  for (const action of [trigger(), page.getByRole("button", { name: "Queue", exact: true })]) {
+    expectHittable(action.element());
+    expectTouchCorners(action.element(), 40, 40);
+  }
 }
 
 async function expectMenuReachable() {
@@ -148,6 +150,10 @@ async function narrowStop() {
     .element(page.getByRole("listbox", { name: "Send messages to" }))
     .not.toBeInTheDocument();
   const singleLine = composerGeometry();
+  await input.fill("Long draft\n".repeat(100));
+  expect(box(input.element()).height).toBeGreaterThan(singleLine.input.height);
+  await input.fill("One line");
+  expect(composerGeometry()).toEqual(singleLine);
   await input.fill("First line\nSecond line\nThird line");
   const before = composerGeometry();
   expect(before.input.height).toBeGreaterThan(singleLine.input.height);
@@ -541,8 +547,10 @@ async function scheduleGeometry() {
 
   // Composer clock entry and purple next-time trigger fit without overflow.
   const clockBtn = page.getByRole("button", { name: "Schedule a message" }).element();
-  expectHittable(clockBtn, innerWidth <= 768 ? 40 : 36);
+  expectHittable(clockBtn);
+  expectTouchCorners(clockBtn, 40, 40);
   const pendingTrigger = get(".composer-schedule-trigger");
+  expectTouchCorners(pendingTrigger, 40, 40);
   expectLegible(get(".composer-schedule-time", pendingTrigger));
   expectLegible(get(".composer-schedule-count", pendingTrigger));
   expectNoHorizontalOverflow(0, document.documentElement, get(".input-row"));
@@ -785,6 +793,9 @@ it("keeps transcript attachment bounds on desktop and compact viewports", async 
     for (const image of attachments) {
       const rect = box(image);
       expectInViewport(image);
+      const preview = image.closest("button")!;
+      expect(preview.clientWidth).toBeCloseTo(rect.width, 0);
+      expectInViewport(preview);
       expect(rect.width / rect.height).toBeCloseTo(image.naturalWidth / image.naturalHeight, 1);
     }
   }
@@ -863,9 +874,9 @@ it("keeps MessageStatus speed chip and narrow AgentsPanel context+speed row legi
       const statusRow = container.querySelector<HTMLElement>(".message-status")!;
       const ctxChip = container.querySelector<HTMLElement>(".ctx-chip")!;
       const speedChip = container.querySelector<HTMLElement>(".speed-chip")!;
-      const apUsage = container.querySelector<HTMLElement>(".ap-context-usage")!;
+      const apUsage = container.querySelector<HTMLElement>(".ap-context")!;
       const apSpeed = container.querySelector<HTMLElement>(".ap-speed")!;
-      const apContext = container.querySelector<HTMLElement>(".ap-context")!;
+      const apContext = container.querySelector<HTMLElement>(".ap-identity")!;
 
       expectNoHorizontalOverflow(0, statusRow, apContext);
       const nonOverlapping = (a: DOMRect, b: DOMRect) =>

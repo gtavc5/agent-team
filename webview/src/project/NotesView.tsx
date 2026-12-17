@@ -234,7 +234,6 @@ export function FilePreview({
   const result = useFileJson(fileUrl(project, file.path));
   const view = result && "value" in result ? result.value : null;
   const raw = fileUrl(project, file.path, true);
-  const downloadHref = raw + "&download=1";
   const image = useImagePreview(raw, view?.kind === "image" ? view.size : null);
   const found = view?.ref;
   const resolveImage = (ref: string) =>
@@ -263,41 +262,49 @@ export function FilePreview({
   const notice = failed ?? file.notice;
   return (
     <section className="bn-preview" aria-label={name}>
-      <div className={view?.kind === "image" ? "bn-bar bn-image-bar" : "bn-bar"}>
+      <div className="bn-bar">
         <button className="bp-back bn-back" aria-label={tr("backLabel")} onClick={onClose}>
-          ‹
+          <Icon name="chevron" />
         </button>
         <span className="clip bn-path" title={view?.path ?? file.path}>
           <bdi>{file.path}</bdi>
         </span>
-        {editor && view && view.kind !== "dir" && (
+        <div className="fp-actions">
+          {editor && view && view.kind !== "dir" && (
+            <button
+              className="fp-btn"
+              onClick={() =>
+                void openInEditor(project, file).then((why) =>
+                  setFailed(
+                    why === null ? null : tr("vscodeOpenFailed", { why: why || tr("notAFile") }),
+                  ),
+                )
+              }
+              title={tr("openInVscodeTitle")}
+            >
+              VS Code
+            </button>
+          )}
+          {view?.kind === "image" && <CopyImageButton key={raw} raw={raw} preview={image} />}
+          {view && view.kind !== "dir" && (
+            <a
+              className="fp-btn"
+              href={raw + "&download=1"}
+              download={name}
+              title={tr("downloadFile")}
+              aria-label={tr("downloadFile")}
+            >
+              <Icon name="download" />
+            </a>
+          )}
           <button
-            className="fp-btn"
-            onClick={() =>
-              void openInEditor(project, file).then((why) =>
-                setFailed(
-                  why === null ? null : tr("vscodeOpenFailed", { why: why || tr("notAFile") }),
-                ),
-              )
-            }
-            title={tr("openInVscodeTitle")}
+            className="side-panel-btn bn-close"
+            aria-label={tr("closeFileLabel")}
+            onClick={onClose}
           >
-            VS Code
+            <Icon name="close" />
           </button>
-        )}
-        {view?.kind === "image" && <CopyImageButton key={raw} raw={raw} preview={image} />}
-        {view && view.kind !== "dir" && (
-          <a className="fp-btn" href={downloadHref} download={name}>
-            Download
-          </a>
-        )}
-        <button
-          className="side-panel-btn bn-close"
-          aria-label={tr("closeFileLabel")}
-          onClick={onClose}
-        >
-          <Icon name="close" />
-        </button>
+        </div>
       </div>
       {notice && <div className="bn-notice">{notice}</div>}
       <div className="bn-body">

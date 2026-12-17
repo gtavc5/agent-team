@@ -158,6 +158,58 @@ function statusDotClass(state: GroupStatus): string {
   return "idle";
 }
 
+function GroupActions({ label, children }: { label?: string; children: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  const root = useRef<HTMLSpanElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const outside = (e: PointerEvent) => {
+      if (!root.current?.contains(e.target as Node)) setOpen(false);
+    };
+    document.addEventListener("pointerdown", outside);
+    return () => document.removeEventListener("pointerdown", outside);
+  }, [open]);
+  return (
+    <span
+      className="ws-group-actions"
+      ref={root}
+      onBlur={(e) => {
+        // WebKit can blur the trigger without focusing the tapped action.
+        if (e.relatedTarget && !e.currentTarget.contains(e.relatedTarget)) setOpen(false);
+      }}
+      onClickCapture={(e) => {
+        if (open && e.target !== trigger.current) setOpen(false);
+      }}
+      onKeyDown={(e) => {
+        if (open && e.key === "Escape") {
+          e.preventDefault();
+          trigger.current?.focus();
+          setOpen(false);
+        }
+      }}
+    >
+      {label && (
+        <button
+          ref={trigger}
+          type="button"
+          className="ws-actions-toggle"
+          aria-label={`Actions for ${label}`}
+          aria-expanded={open}
+          onClick={(e) => {
+            e.stopPropagation();
+            e.currentTarget.focus();
+            setOpen(!open);
+          }}
+        >
+          ⋯
+        </button>
+      )}
+      {children}
+    </span>
+  );
+}
+
 function ArchiveHeader({
   label,
   title,
@@ -182,7 +234,7 @@ function ArchiveHeader({
       title={title}
     >
       <span className="events-toggle" aria-hidden="true">
-        ▸
+        <Icon name="chevron" />
       </span>
       <span className="clip ws-group-label">{label}</span>
       {count !== undefined && <span className="ws-group-count">{count}</span>}
@@ -412,7 +464,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
           onClick={() => toggleArchive(g.key)}
         >
           <span className="events-toggle" aria-hidden="true">
-            ▸
+            <Icon name="chevron" />
           </span>
           <span>{tr("archived")}</span>
           {open && <span className="ws-group-count">{list.length}</span>}
@@ -455,7 +507,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
     // A project of archived sessions only (its lead archived too) has no live one.
     const git = (g.workspaces[0] ?? g.archived[0])?.git;
     const branch = git?.branch && !DEFAULT_BRANCH.test(git.branch) && (
-      <span className="clip ws-group-branch" title={gitTitle(git)}>
+      <span className="clip ws-group-branch" title={`${git.branch}: ${gitTitle(git)}`}>
         {git.branch}
       </span>
     );
@@ -499,7 +551,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
               }}
             >
               <span className="events-toggle" aria-hidden="true">
-                ▸
+                <Icon name="chevron" />
               </span>
             </button>
           )}
@@ -570,7 +622,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
             </span>
           )}
           {hasActions && (
-            <span className="ws-group-actions">
+            <GroupActions label={current ? g.label : undefined}>
               {canAdd && (
                 <button
                   type="button"
@@ -616,7 +668,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
                 </button>
               )}
               {leadDelete}
-            </span>
+            </GroupActions>
           )}
         </div>
         {expanded && hasContent && (
@@ -664,7 +716,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
                 setSearchQuery("");
               }}
             >
-              ×
+              <Icon name="close" />
             </button>
           )}
         </div>

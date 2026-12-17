@@ -1,3 +1,4 @@
+import { WallpaperPeek } from "./WallpaperPeek";
 import { useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import { formatSize } from "../ui/format";
@@ -26,9 +27,27 @@ const setting = "yaat-glass";
 
 function LocalWallpaper() {
   const tr = useWorkspaceT();
+  const [glass, setGlass] = useState(() => {
+    const saved = readSetting(setting);
+    return translucencyValues.find((value) => value === saved) ?? "standard";
+  });
+  useEffect(() => {
+    document.body.dataset.glass = glass;
+    return () => {
+      delete document.body.dataset.glass;
+    };
+  }, [glass]);
+
+  const translucencies = [
+    { value: "airy", label: tr("glassAiry") },
+    { value: "standard", label: tr("glassStandard") },
+    { value: "focused", label: tr("glassFocused") },
+  ] as const;
+
   const input = useRef<HTMLInputElement>(null);
   const [dragging, setDragging] = useState(false);
-  const [wallpaper, setWallpaper] = useState<Wallpaper | null>(null);
+  // An unreadable record may still need to be cleared. Only null means empty.
+  const [wallpaper, setWallpaper] = useState<Wallpaper | null>();
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState<
     | ""
@@ -80,7 +99,6 @@ function LocalWallpaper() {
       failure = file ? "wallpaperSaveError" : "wallpaperClearError";
       setWallpaper(await storedWallpaper(next));
     } catch {
-      setWallpaper(null);
       setError(failure);
     } finally {
       setBusy(false);
@@ -88,64 +106,85 @@ function LocalWallpaper() {
   }
 
   return (
-    <div className="appearance-group">
-      <span>{tr("localWallpaper")}</span>
-      <input
-        ref={input}
-        type="file"
-        hidden
-        accept="image/*"
-        onChange={(event) => {
-          const file = event.currentTarget.files?.[0];
-          event.currentTarget.value = "";
-          if (file) void change(file);
-        }}
-      />
-      <button
-        type="button"
-        className={dragging ? "wallpaper-drop dragging" : "wallpaper-drop"}
-        disabled={busy}
-        onClick={() => input.current?.click()}
-        onDragOver={(event) => {
-          event.preventDefault();
-          setDragging(true);
-        }}
-        onDragLeave={() => setDragging(false)}
-        onDrop={(event) => {
-          event.preventDefault();
-          setDragging(false);
-          const file = event.dataTransfer.files[0];
-          if (file) void change(file);
-        }}
-      >
-        <Icon name="image" />
-        {tr("chooseOrDropImage")}
-      </button>
-      <span role="status" className="wallpaper-info tnum">
-        {busy ? (
-          tr("loadingWallpaper")
-        ) : error ? (
-          tr(error)
-        ) : wallpaper ? (
-          <>
-            <strong>
-              {formatSize(wallpaper.originalSize)} → {formatSize(wallpaper.blob.size)}
-            </strong>
-            {wallpaper.width} × {wallpaper.height} · {wallpaper.blob.type.slice(6).toUpperCase()}
-          </>
-        ) : (
-          tr("noWallpaper")
+    <>
+      <div className="appearance-group">
+        <span>{tr("localWallpaper")}</span>
+        <input
+          ref={input}
+          type="file"
+          hidden
+          accept="image/*"
+          onChange={(event) => {
+            const file = event.currentTarget.files?.[0];
+            event.currentTarget.value = "";
+            if (file) void change(file);
+          }}
+        />
+        <div
+          className={dragging ? "wallpaper-drop dragging" : "wallpaper-drop"}
+          onDragOver={(event) => {
+            event.preventDefault();
+            setDragging(true);
+          }}
+          onDragLeave={() => setDragging(false)}
+          onDrop={(event) => {
+            event.preventDefault();
+            setDragging(false);
+            const file = event.dataTransfer.files[0];
+            if (file) void change(file);
+          }}
+        >
+          {wallpaper && (
+            <WallpaperPeek
+              details={`${wallpaper.width} × ${wallpaper.height} · ${wallpaper.blob.type.slice(6).toUpperCase()} · ${formatSize(wallpaper.originalSize)} → ${formatSize(wallpaper.blob.size)}`}
+            />
+          )}
+          <button
+            type="button"
+            className="wallpaper-choose"
+            disabled={busy}
+            onClick={() => input.current?.click()}
+          >
+            {wallpaper ? (
+              tr("replaceWallpaper")
+            ) : (
+              <>
+                <Icon name="image" /> {tr("chooseOrDropImage")}
+              </>
+            )}
+          </button>
+          {(wallpaper || (wallpaper === undefined && error)) && (
+            <button
+              type="button"
+              className="wallpaper-clear"
+              disabled={busy}
+              aria-label={tr("clearWallpaper")}
+              title={tr("clearWallpaper")}
+              onClick={() => void change(null)}
+            >
+              <Icon name="trash" />
+            </button>
+          )}
+        </div>
+        {(busy || error) && (
+          <span role="status">{busy ? tr("loadingWallpaper") : error ? tr(error) : null}</span>
         )}
-      </span>
-      <button
-        type="button"
-        className="wallpaper-clear"
-        disabled={busy || (!wallpaper && !error)}
-        onClick={() => void change(null)}
-      >
-        {tr("clearWallpaper")}
-      </button>
-    </div>
+      </div>
+      {wallpaper && (
+        <div className="appearance-group">
+          <span>{tr("glassLabel")}</span>
+          <SegmentedControl
+            label={tr("glassTranslucency")}
+            value={glass}
+            options={translucencies}
+            onChange={(next) => {
+              setGlass(next);
+              writeSetting(setting, next);
+            }}
+          />
+        </div>
+      )}
+    </>
   );
 }
 
@@ -158,30 +197,14 @@ export function Appearance({
 }) {
   const tr = useWorkspaceT();
   const theme = useSyncExternalStore(controller.subscribe, controller.get);
-  const [glass, setGlass] = useState(() => {
-    const saved = readSetting(setting);
-    return translucencyValues.find((value) => value === saved) ?? "standard";
-  });
   const themes = [
     { value: "light", label: tr("themeLight") },
     { value: "dark", label: tr("themeDark") },
-  ] as const;
-  const translucencies = [
-    { value: "airy", label: tr("glassAiry") },
-    { value: "standard", label: tr("glassStandard") },
-    { value: "focused", label: tr("glassFocused") },
   ] as const;
   const id = useId();
   const [open, setOpen] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLElement>(null);
-  useEffect(() => {
-    document.body.dataset.glass = glass;
-    return () => {
-      delete document.body.dataset.glass;
-    };
-  }, [glass]);
-
   // Keep the top-layer popover attached to its trigger through keyboard collapse and resize.
   useEffect(() => {
     if (!open || !trigger.current) return;
@@ -225,10 +248,7 @@ export function Appearance({
           onToggle={(event) => setOpen(event.newState === "open")}
         >
           <header>
-            <div>
-              <h2>{tr("appearance")}</h2>
-              {tr("savedInBrowser")}
-            </div>
+            <h2 title={tr("savedInBrowser")}>{tr("appearance")}</h2>
             <button
               type="button"
               aria-label={tr("closeAppearance")}
@@ -250,18 +270,6 @@ export function Appearance({
             />
           </div>
           <LocalWallpaper />
-          <div className="appearance-group">
-            <span>{tr("glassTranslucency")}</span>
-            <SegmentedControl
-              label={tr("glassTranslucency")}
-              value={glass}
-              options={translucencies}
-              onChange={(next) => {
-                setGlass(next);
-                writeSetting(setting, next);
-              }}
-            />
-          </div>
         </section>,
         document.body,
       )}

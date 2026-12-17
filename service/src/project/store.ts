@@ -100,6 +100,29 @@ export class ProjectStore {
     return project;
   }
 
+  resolveProject(projectId: string, project?: string): Project {
+    if (project === undefined) return this.require(projectId);
+    const all = this.list();
+    if (project !== "*") {
+      const byId = all.find((p) => p.id === project);
+      if (byId) return byId;
+      const name = project.toLowerCase();
+      const named = all.filter((p) => p.name.toLowerCase() === name);
+      if (named.length === 1) return named[0];
+      if (named.length > 1)
+        throw new Error(`"${project}" names ${named.length} projects; give the id: ${choices()}`);
+    }
+    throw new Error(
+      project === "*"
+        ? `"*" is not supported here; give a project name or id: ${choices()}`
+        : `No project "${project}": ${choices()}`,
+    );
+
+    function choices(): string {
+      return all.map((p) => `${p.id} "${p.name}"`).join(", ");
+    }
+  }
+
   notesDir(id: string): string {
     return path.join(this.projectDir(id), "notes");
   }

@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { chromium, type Browser, type Page } from "playwright";
+import { chromium, type Browser, type BrowserContextOptions, type Page } from "playwright";
 import { afterAll } from "vitest";
 import { ensureWebviewBuilt } from "../../../scripts/dev/browser-harness";
 import type { Server } from "../../src/server/server";
@@ -30,6 +30,7 @@ afterAll(async () => {
 export async function pilotBrowser(
   setup: (root: string) => WorkspaceState[],
   exercise: (page: Page, server: Server) => Promise<void>,
+  contextOptions?: BrowserContextOptions,
 ) {
   ensureWebviewBuilt(false, true);
   await pilotServer(
@@ -39,6 +40,7 @@ export async function pilotBrowser(
       const context = await browser.newContext({
         viewport: { width: 1280, height: 800 },
         reducedMotion: "reduce",
+        ...contextOptions,
       });
       try {
         const page = await context.newPage();

@@ -1,4 +1,5 @@
 import { stubAgy } from "../agy-stub";
+import asideEffort from "../corpus/aside-effort.json";
 import { EventEmitter, once } from "node:events";
 import * as fs from "node:fs";
 import { createServer, type AddressInfo } from "node:net";
@@ -9,6 +10,7 @@ import {
   READ_ONLY_ADVISOR_INSTRUCTIONS,
   READ_ONLY_PI_TOOLS,
   isAsideGuestName,
+  resolveAsidePersona,
   type AsideInfo,
   type AsideState,
 } from "../../../shared/aside";
@@ -649,7 +651,6 @@ function carryFromPrior(aside: Workspace, advisorId: string, priorAsideId: strin
   aside.aside!.advisors[advisorId] = {
     agentId: advisorId,
     presetName: "Perseus",
-    readOnlyEnforcement: "hard",
     carriedFromAsideId: priorAsideId,
     carriedFromMessageId: "prior-r",
     carriedTimestamp: 2,
@@ -1207,7 +1208,7 @@ describe("read-only session enforcement", () => {
     }
 
     const hooks = new Map<string, Array<(e: unknown, ctx: unknown) => unknown>>();
-    let active = ["read", "bash", "edit", "write", "grep"];
+    let active = ["read", "bash", "edit", "write", "grep", "subagent"];
     const registered = new Map<string, { name: string }>();
     const pi = {
       registerCommand: () => {},
@@ -1282,7 +1283,7 @@ describe("read-only session enforcement", () => {
     expect(registered.has("ask_questions")).toBe(false);
 
     const options = {
-      selectedTools: ["read", "bash", "edit", "grep", "write_note", "ask_questions"],
+      selectedTools: ["read", "bash", "edit", "grep", "subagent", "write_note", "ask_questions"],
       sections: {} as Record<string, string>,
     };
     for (const fn of hooks.get("before_agent_start") ?? []) {
@@ -1313,6 +1314,7 @@ describe("read-only session enforcement", () => {
     expect(isBlocked("read_session")).toBe(false);
     expect(isBlocked("tool_search")).toBe(false);
     expect(isBlocked("bash")).toBe(true);
+    expect(isBlocked("subagent")).toBe(true);
     expect(isBlocked("write_note")).toBe(true);
     expect(isBlocked("ask_questions")).toBe(true);
     expect(isBlocked("finish_task")).toBe(true);
@@ -1536,7 +1538,6 @@ describe("Server aside lifecycle & protocol isolation", () => {
     return (await client.next("aside_created")) as {
       aside: {
         id: string;
-        aside?: { advisoryReadOnly?: boolean };
         agents: Array<{
           id: string;
           name: string;
@@ -1561,7 +1562,6 @@ describe("Server aside lifecycle & protocol isolation", () => {
     agentId: string;
     text: string;
     config: SessionConfig;
-    model: string;
     attachmentIds?: string[];
   }
 
@@ -1613,8 +1613,7 @@ describe("Server aside lifecycle & protocol isolation", () => {
         sent.push({
           agentId: id,
           text: envelope.text,
-          config: session.getState().config,
-          model: config.model ?? "",
+          config: { ...session.getState().config },
           attachmentIds: typeof input === "string" ? undefined : input.attachmentIds,
         });
         session.sent.push(envelope.text);
@@ -1672,6 +1671,53 @@ describe("Server aside lifecycle & protocol isolation", () => {
     ]);
   });
 
+  it("dispatches an Ultra Aside on ACP by default and keeps it read-only on failover to Ultra", async () => {
+    const { base, root, web } = bootServerDirs("yaat-aside-gemini-");
+    const parent = "ws-main";
+    const anchor = "first-reply";
+    const modelId = "gemini-4-neon";
+    const ultra = `google-ai-ultra/${modelId}`;
+    const acp = `antigravity-acp/${modelId}`;
+    fs.writeFileSync(path.join(base, "config.toml"), "[pi]\n[pi.acp.proxy]\nenabled = false\n");
+    for (const [key, value] of Object.entries(stubAgy(base))) vi.stubEnv(key, value);
+    vi.spyOn(LocalHost.prototype, "discoverPiModels").mockResolvedValue([
+      { id: ultra, provider: "google-ai-ultra", modelId },
+      { id: acp, provider: "antigravity-acp", modelId },
+    ]);
+    seedWorkspace(base, root, parent, [seedMsg(anchor, "Anchor reply", 1001)]);
+    saveIndex(base, [parent]);
+    const sent: SentRecord[] = [];
+    const sessions = installFakeSessions(sent);
+    const { client, port } = await startServer(base, web);
+
+    const result = await rpcAside(client, parent, anchor, "Review this", {
+      advisors: [advisorSpec(ultra), advisorSpec(acp)],
+    });
+    expect(result.ok).toBe(true);
+    const { agents } = (await nextCreatedAside(client)).aside;
+    expect(agents).toHaveLength(1);
+    const { id, model } = agents[0];
+    expect(model).toBe(ultra);
+    expect(sent).toHaveLength(1);
+    expect(sent[0].config).toMatchObject({ model: acp, readOnly: true });
+
+    const session = sessions.get(id)!;
+    session.isRunning = false;
+    session.emit(
+      "event",
+      { kind: "error", content: "quota refused" },
+      { limit: { resetsAt: Date.now() / 1000 + 60 } },
+    );
+    await vi.waitFor(() => expect(sent).toHaveLength(2));
+    expect(sent[1].config).toMatchObject({ model: ultra, readOnly: true });
+    expect(sent[1].text).toContain("Review this");
+
+    const reconnect = await connect(port);
+    reconnect.send({ type: "load_messages", workspaceId: result.asideId });
+    const page = await nextMessagesPage(reconnect);
+    expect(page.messages.filter((m) => m.kind === "user")).toHaveLength(1);
+  });
+
   it("supports parallel fanout, mid-aside invite, carry-forward, atomic open_workspace, ws-router guards, promote, and cascade archive/delete", async () => {
     const { base, root, web } = bootServerDirs("yaat-aside-srv-");
     const wsId = "ws-main";
@@ -1709,7 +1755,6 @@ describe("Server aside lifecycle & protocol isolation", () => {
 
     const createdAside = (await nextCreatedAside(client)).aside;
     expect(createdAside.id).toBe(asideId);
-    expect(createdAside.aside?.advisoryReadOnly).toBe(true);
     expect(createdAside.agents).toHaveLength(2);
     // Identity is server-resolved: claimed preset names are not honored for unbound models.
     expect(createdAside.agents.every((a) => isAsideGuestName(a.name))).toBe(true);
@@ -1938,8 +1983,8 @@ describe("Server aside lifecycle & protocol isolation", () => {
           content: "Store tokens in localStorage",
         },
         advisors: {
-          "adv-a": { agentId: "adv-a", presetName: "Perseus", readOnlyEnforcement: "hard" },
-          "adv-b": { agentId: "adv-b", presetName: "Laffey", readOnlyEnforcement: "hard" },
+          "adv-a": { agentId: "adv-a", presetName: "Perseus" },
+          "adv-b": { agentId: "adv-b", presetName: "Laffey" },
         },
       },
     });
@@ -2216,11 +2261,11 @@ describe("Server aside lifecycle & protocol isolation", () => {
 
     await waitDone(client, created1.aside.id, 4);
 
-    // Aside 2: Shorekeeper runs antigravity-acp/gemini-4-carbon (different persona name!),
+    // Aside 2: Shorekeeper uses the other Carbon pool (different persona name!),
     // while Perseus runs gpt-6-astra (same persona name as Aside 1's Perseus, different model!).
     const res2 = await rpcAside(client, wsId, "m-2", "Follow up on anchor 2", {
       advisors: [
-        advisorSpec("antigravity-acp/gemini-4-carbon", {
+        advisorSpec("google-ai-ultra/gemini-4-carbon", {
           name: "Shorekeeper",
           avatar: "avatars/Shorekeeper.jpg",
           color: "#7DD3FC",
@@ -2234,7 +2279,7 @@ describe("Server aside lifecycle & protocol isolation", () => {
     });
     expect(res2.ok).toBe(true);
     const created2 = await nextCreatedAside(client);
-    const shorekeeper2 = agentByModel(created2.aside.agents, "antigravity-acp/gemini-4-carbon");
+    const shorekeeper2 = agentByModel(created2.aside.agents, "google-ai-ultra/gemini-4-carbon");
     const perseus2 = created2.aside.agents.find((a) => a.model === "gpt-6-astra")!;
 
     const shorekeeperPrompt = sent.find((s) => s.agentId === shorekeeper2.id)!.text;
@@ -2342,7 +2387,7 @@ describe("Server aside lifecycle & protocol isolation", () => {
     expect(prompt2).toContain("Still just me.");
   });
 
-  it("re-applies read-only project tools to restored project asides on server startup", async () => {
+  it("restores project asides with legacy advisor metadata using read-only tools", async () => {
     const { base, root, web } = bootServerDirs("yaat-aside-restore-tools-");
     const sessionsByAgentId = installFakeSessions();
     const projectId = "proj-restore-aside";
@@ -2369,15 +2414,29 @@ describe("Server aside lifecycle & protocol isolation", () => {
       messages: [seedMsg("m-anchor", "Anchor reply", 1002)],
       projectLink: { projectId, role: "worker" },
     });
+    const legacyAdvisor = {
+      agentId: "adv-restored",
+      presetName: "Sigrika",
+      readOnlyEnforcement: "advisory",
+    };
+    const model = "antigravity-acp/gemini-4-neon";
+    const agent = savedAgent("adv-restored", "Sigrika", root);
+    agent.model = model;
+    agent.session.config = { cwd: root, backend: "pi", model };
     seedWorkspace(base, root, "ws-aside-restored", [], {
-      agents: [savedAgent("adv-restored", "Sigrika", root)],
-      aside: asideState("ws-parent"),
+      agents: [agent],
+      aside: { ...asideState("ws-parent"), advisors: { "adv-restored": legacyAdvisor } },
     });
     saveIndex(base, ["ws-parent", "ws-aside-restored"]);
 
-    await startServer(base, web);
+    const { client } = await startServer(base, web);
+    const { asides } = client.init as { asides: Array<{ id: string; aside: AsideInfo }> };
+    expect(asides.find((ws) => ws.id === "ws-aside-restored")?.aside.advisors).toEqual({
+      "adv-restored": { agentId: "adv-restored", presetName: "Sigrika" },
+    });
     await vi.waitFor(() => {
       const asideSession = sessionsByAgentId.get("adv-restored");
+      expect(asideSession?.getState().config.readOnly).toBe(true);
       const tools = asideSession?.panelTools?.tools.map((t) => t.name) ?? [];
       expect(tools).toContain("read_note");
       expect(tools).toContain("list_issues");
@@ -2594,9 +2653,53 @@ describe("Aside family lifecycle", () => {
   });
 });
 
+describe("Aside parent effort", () => {
+  it("uses the model preset only when the matching parent has no explicit level", () => {
+    const { parent, joined } = asideEffort.live;
+    const identity = { name: "Allen", avatar: "a", color: "#111" };
+    const resolve = (effort: string | null | undefined, preset?: string) =>
+      resolveAsidePersona({
+        modelId: joined.model,
+        parentAgents: [{ ...identity, model: parent.model, effort }],
+        presets: preset ? [{ ...identity, model: joined.model, effort: preset }] : [],
+        usedNames: new Set(),
+      });
+    expect(resolve(` ${parent.effort} `, "low")).toMatchObject({
+      persona: { defaultEffort: parent.effort },
+    });
+    expect(resolve(parent.effort)).toMatchObject({ persona: { defaultEffort: parent.effort } });
+    for (const unset of [null, undefined, "", "  "])
+      expect(resolve(unset, "low")).toMatchObject({ persona: { defaultEffort: "low" } });
+  });
+
+  it("falls back when the target Gemini pool cannot inherit the parent's effort", async () => {
+    const { hosts, registry, parent, parentAgent, sessions } = makeFamily({
+      ...family5Options,
+      model: "google-ai-ultra/gemini-4-neon",
+    });
+    sessions.get(parentAgent.id)!.setModel(parentAgent.model, "xhigh", false);
+    const model = "antigravity-acp/gemini-4-neon";
+    const { hub } = makeAsideHub(registry, hosts, {
+      models: () => [{ id: model, effortLevels: ["low", "medium", "high"] }],
+      config: () => ({ presets: [{ ...parentAgent, model, effort: "medium" }] }),
+    });
+    await sendAside(hub, "review", {
+      anchorMessageId: "m-anchor-2",
+      advisors: [{ ...parentAgent, model }],
+    });
+    const created = registry.findAsideByAnchor(parent.id, "m-anchor-2")!;
+    expect(created.resolveAgent()!.session.getState().config.effort).toBe("medium");
+  });
+});
+
 describe("Aside routing and delivery", () => {
-  it("rejects invalid spec.effort and ignores client-supplied identity", async () => {
+  it("validates effort, resolves identity and inherits only for advisors without an override", async () => {
     const { hosts, parent, registry } = makeFamily(family5Options);
+    const { parent: hydrogen, advisor } = asideEffort.draft;
+    parent.addAgent("Allen", hydrogen.model, "a", "#111", {
+      backend: "pi",
+      effort: hydrogen.effort,
+    });
     const { hub } = makeAsideHub(registry, hosts);
     await expect(
       sendAside(hub, "review please", {
@@ -2622,8 +2725,9 @@ describe("Aside routing and delivery", () => {
           model: "gpt-5.5",
           avatar: "s",
           color: "#888",
-          effort: "low",
+          effort: "high",
         },
+        advisorSpec(advisor.model),
       ],
     });
     const created = registry.findAsideByAnchor(parent.id, "m-anchor-2")!;
@@ -2631,6 +2735,9 @@ describe("Aside routing and delivery", () => {
     expect(stripMe).toBeDefined();
     // Identity is server-resolved (parent persona), never client-claimed.
     expect(stripMe.info.name).not.toBe("StripMe");
+    expect(stripMe.session.getState().config.effort).toBe("high");
+    const inherited = [...created.agents.values()].find((e) => e.info.model === advisor.model)!;
+    expect(inherited.session.getState().config.effort).toBe(hydrogen.effort);
   });
 
   it("rebuilds a queued aside turn at dispatch when the prior turn fails", async () => {

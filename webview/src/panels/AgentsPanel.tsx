@@ -1,4 +1,4 @@
-import { Fragment, memo, useState } from "react";
+import { Fragment, memo, useId, useRef, useState } from "react";
 import type { AgentInfo, CodexAuthState, ModelOption, Project, Workspace } from "../domain/client";
 import { AgentAvatar } from "../workspace/avatar";
 import { ConfirmDialog } from "../workspace/dialogs";
@@ -23,6 +23,7 @@ import {
   type TaskActions,
 } from "./SessionTasks";
 import { Icon } from "../ui/Icon";
+import { ContextRing, contextPercent } from "../ui/ContextRing";
 import { InlineMd } from "../chat/markdown";
 import { RoleTag } from "../workspace/RoleTag";
 import { ReportSwitch } from "../workspace/ReportSwitch";
@@ -137,7 +138,13 @@ function SessionCard({
   const shownOpen = flat || open;
   const state = sessionState(w);
   const readOnly = project?.status === "sealed";
-  const work = project ? sessionWork(w.id, project.objectives) : [];
+  // The flat panel already names the session in its subtitle.
+  const repeated = (text: string) => flat && (w.name === text || w.name.endsWith(` · ${text}`));
+  const work = project
+    ? sessionWork(w.id, project.objectives).filter(
+        ({ objective, task }) => !repeated(objective.title) || (task && !repeated(task.text)),
+      )
+    : [];
   // Stop ends a running turn; background work has its own stops.
   const busy = state === "working" || state === "waiting";
   const canStop =
@@ -158,8 +165,13 @@ function SessionCard({
     ? Boolean(branch || w.cwd || hasRoleTag || awaits || state === "archived")
     : elsewhere;
   const stop = readOnly ? null : (
-    <button className="panel-btn danger" onClick={() => actions.onStop(w.id)}>
-      {t("stop")}
+    <button
+      className="panel-btn danger ap-icon-action"
+      aria-label={t("stop")}
+      title={t("stopSessionTitle", { name })}
+      onClick={() => actions.onStop(w.id)}
+    >
+      <Icon name="stop" />
     </button>
   );
   return (
@@ -175,7 +187,7 @@ function SessionCard({
             aria-label={open ? t("foldSessionLabel", { name }) : t("unfoldSessionLabel", { name })}
             onClick={() => setOpen(!open)}
           >
-            {open ? "▾" : "▸"}
+            <Icon name="chevron" />
           </button>
           <span className={`ap-dot ss-${state}`} title={t(STATE_LABEL_KEY[state])} />
           <button
@@ -252,10 +264,12 @@ function SessionCard({
               )}
               {work.map(({ objective, task }) => (
                 <div key={objective.id} className="ap-work" title={objective.goal}>
-                  <span className="ap-work-title">
-                    <InlineMd>{objective.title}</InlineMd>
-                  </span>
-                  {task && (
+                  {!repeated(objective.title) && (
+                    <span className="ap-work-title">
+                      <InlineMd>{objective.title}</InlineMd>
+                    </span>
+                  )}
+                  {task && !repeated(task.text) && (
                     <span className="ap-task">
                       <InlineMd>{task.text}</InlineMd>
                     </span>
@@ -321,8 +335,13 @@ function SessionCard({
                   ) : (
                     !busy &&
                     w.projectLink?.role !== "lead" && (
-                      <button className="panel-btn" onClick={() => actions.onArchive(w.id)}>
-                        {t("archive")}
+                      <button
+                        className="panel-btn ap-icon-action"
+                        title={t("archiveSessionTitle", { name })}
+                        aria-label={t("archive")}
+                        onClick={() => actions.onArchive(w.id)}
+                      >
+                        <Icon name="archive" />
                       </button>
                     )
                   )}
@@ -346,6 +365,77 @@ function brief(a: AgentInfo, connected: boolean, t: ReturnType<typeof usePanelT>
 function tasksTag(w: Workspace, t: ReturnType<typeof usePanelT>): string {
   const running = w.agents.reduce((n, a) => n + outstandingBackgroundTasks(a).length, 0);
   return running > 0 ? t("inBackgroundCount", { count: running }) : "";
+}
+
+function AgentActions({
+  name,
+  choose,
+}: {
+  name: string;
+  choose: (action: "clear" | "remove") => void;
+}) {
+  const t = usePanelT();
+  const id = useId();
+  const trigger = useRef<HTMLButtonElement>(null);
+  const list = useRef<HTMLDivElement>(null);
+  function confirm(action: "clear" | "remove") {
+    list.current?.hidePopover();
+    // The trigger stays visible throughout confirmation and receives focus on dismissal.
+    trigger.current?.focus({ preventScroll: true });
+    choose(action);
+  }
+  return (
+    <div
+      className="ap-agent-actions"
+      onKeyDown={(event) => {
+        // Let native Escape dismiss the popover without also closing the panel.
+        if (event.key === "Escape" && list.current?.matches(":popover-open"))
+          event.stopPropagation();
+      }}
+      onBlur={(event) => {
+        if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget))
+          list.current?.hidePopover();
+      }}
+    >
+      <button
+        ref={trigger}
+        type="button"
+        className="ap-more"
+        popoverTarget={id}
+        aria-label={t("agentActionsLabel", { name })}
+        title={t("agentActionsLabel", { name })}
+      >
+        <Icon name="pending" />
+      </button>
+      <div
+        id={id}
+        ref={list}
+        popover="auto"
+        className="ap-action-list"
+        role="group"
+        aria-label={t("agentActionsLabel", { name })}
+        onToggle={(event) => {
+          if (event.newState === "open")
+            list.current?.querySelector("button")?.focus({ preventScroll: true });
+        }}
+      >
+        <button
+          type="button"
+          aria-label={t("clearAgentContextLabel", { name })}
+          onClick={() => confirm("clear")}
+        >
+          <Icon name="clear" /> {t("clearContext")}
+        </button>
+        <button
+          type="button"
+          aria-label={t("removeAgentLabel", { name })}
+          onClick={() => confirm("remove")}
+        >
+          <Icon name="close" /> {t("removeAgent")}
+        </button>
+      </div>
+    </div>
+  );
 }
 
 function AgentRow({
@@ -376,7 +466,13 @@ function AgentRow({
   const t = usePanelT();
   const state = agentState(a);
   const ctx = a.context;
-  const pct = ctx && ctx.window ? Math.min(100, Math.round((ctx.tokens / ctx.window) * 100)) : null;
+  const pct = contextPercent(ctx);
+  const usage = ctx
+    ? t(ctx.estimated ? "contextEstimateTitle" : "contextTokensTitle", {
+        used: ctx.tokens.toLocaleString(),
+        total: ctx.window.toLocaleString(),
+      })
+    : undefined;
   const speed = a.outputSpeed && a.outputSpeed.tps > 0 ? a.outputSpeed : null;
   const speedTps = speed ? formatTokensPerSecond(speed.tps) : null;
   const speedTitle =
@@ -405,7 +501,12 @@ function AgentRow({
     (modelOptions.length >= 2 || (showCodexSetup && modelOptions.length >= 1));
   const effortLevels =
     !archived && !readOnly && connected && selectableLevels(a.effortLevels) ? a.effortLevels : null;
-  const hasControls = hasModelSelect || !!effortLevels;
+  const working = !archived && state === "working" && (!a.activity || a.activity === "working");
+  const detail = archived
+    ? t("stateArchived")
+    : working || (state === "idle" && connected)
+      ? null
+      : stateLabel(a, connected);
   const [confirmation, setConfirmation] = useState<"clear" | "remove" | null>(null);
 
   return (
@@ -414,89 +515,106 @@ function AgentRow({
         <AgentAvatar agent={a} size={22} />
         <div className="ap-agent-main">
           <div className="ap-agent-top">
-            <span className="clip ap-agent-name" style={{ color: agentNameColor(a.color) }}>
-              {a.name}
-            </span>
-            <span className={`ap-meta${hasControls ? " has-controls" : ""}`}>
-              {hasModelSelect ? (
-                <select
-                  className="ap-model"
-                  aria-label={t("agentModelLabel", { name: a.name })}
-                  title={t("switchModelTitle")}
-                  value={a.model}
-                  onChange={(e) => {
-                    if (isCodexSetup(e.target.value)) {
-                      onOpenCodexSetup?.();
-                      return;
-                    }
-                    onModel(e.target.value);
-                  }}
+            <div className="ap-identity">
+              <span
+                className="clip ap-agent-name"
+                title={a.name}
+                style={{ color: agentNameColor(a.color) }}
+              >
+                {a.name}
+              </span>
+              {working && (
+                <span className="ap-working" title={t("stateWorking")}>
+                  {t("stateWorking")}
+                </span>
+              )}
+              {ctx === null && <span className="ap-context">{t("contextUnknown")}</span>}
+              {usage && ctx && pct !== null && (
+                <span
+                  className="ap-context tnum"
+                  role="meter"
+                  aria-label={t("agentContextLabel", { name: a.name })}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={pct}
+                  aria-valuetext={usage}
+                  title={usage}
                 >
-                  {modelOptions.map(({ id, label }) => (
-                    <option key={id} value={id}>
-                      {label}
-                    </option>
-                  ))}
-                  {showCodexSetup && (
-                    <option value={CODEX_SETUP_VALUE} className="codex-unauth-option">
-                      {t("codexNotSignedIn")}
-                    </option>
-                  )}
-                </select>
+                  <ContextRing percent={pct} />
+                  {pct}% / {formatTokens(ctx.window)}
+                </span>
+              )}
+              {speed && speedTps && (
+                <span className="ap-speed" title={speedTitle}>
+                  {t("outputSpeed", { tps: speedTps })}
+                </span>
+              )}
+              {!archived && !readOnly && <AgentActions name={a.name} choose={setConfirmation} />}
+            </div>
+            <span className="ap-meta">
+              {hasModelSelect ? (
+                <span className="ap-choice">
+                  <select
+                    className="ap-model"
+                    aria-label={t("agentModelLabel", { name: a.name })}
+                    title={`${a.model} · ${t("switchModelTitle")}`}
+                    value={a.model}
+                    onChange={(e) => {
+                      if (isCodexSetup(e.target.value)) {
+                        onOpenCodexSetup?.();
+                        return;
+                      }
+                      onModel(e.target.value);
+                    }}
+                  >
+                    {modelOptions.map(({ id, label }) => (
+                      <option key={id} value={id}>
+                        {label}
+                      </option>
+                    ))}
+                    {showCodexSetup && (
+                      <option value={CODEX_SETUP_VALUE} className="codex-unauth-option">
+                        {t("codexNotSignedIn")}
+                      </option>
+                    )}
+                  </select>
+                  <Icon name="chevron" />
+                </span>
               ) : (
-                <span className="clip ap-meta-model">{shortModel(a.model)}</span>
+                <span className="clip ap-meta-model" title={a.model}>
+                  {shortModel(a.model)}
+                </span>
               )}
               {effortLevels ? (
-                <EffortSelect
-                  className="ap-model ap-effort"
-                  levels={effortLevels}
-                  fallback={effortOf(models, a.model).fallback}
-                  value={a.effort ?? ""}
-                  onChange={(level) => level && onEffort(level)}
-                  label={t("agentReasoningEffortLabel", { name: a.name })}
-                />
+                <span className="ap-choice">
+                  <EffortSelect
+                    className="ap-model ap-effort"
+                    levels={effortLevels}
+                    fallback={effortOf(models, a.model).fallback}
+                    value={a.effort ?? ""}
+                    onChange={(level) => level && onEffort(level)}
+                    label={t("agentReasoningEffortLabel", { name: a.name })}
+                  />
+                  <Icon name="chevron" />
+                </span>
               ) : (
-                a.effort && (
-                  <>
-                    {" "}
-                    <span className="ap-meta-effort">{a.effort}</span>
-                  </>
-                )
+                a.effort && <span className="ap-meta-effort">{a.effort}</span>
               )}
               {a.fast && (
-                <>
-                  {" "}
-                  <span className="ap-meta-fast" title={t("fastModeTitle")}>
-                    ⚡
-                  </span>
-                </>
+                <span className="ap-meta-fast" title={t("fastModeTitle")}>
+                  ⚡
+                </span>
               )}
             </span>
-            {!archived && !readOnly && (
-              <div className="ap-agent-actions">
-                <button
-                  title={t("clearContext")}
-                  aria-label={t("clearAgentContextLabel", { name: a.name })}
-                  onClick={() => setConfirmation("clear")}
-                >
-                  <Icon name="clear" />
-                </button>
-                <button
-                  title={t("remove")}
-                  aria-label={t("removeAgentLabel", { name: a.name })}
-                  onClick={() => setConfirmation("remove")}
-                >
-                  <Icon name="close" />
-                </button>
-              </div>
-            )}
           </div>
-          {(archived || state !== "idle" || !connected || bg.length > 0) && (
+          {(detail || bg.length > 0) && (
             <div className="ap-agent-state">
-              {archived ? t("stateArchived") : stateLabel(a, connected)}
-              {bg.length > 0 &&
-                state !== "waiting" &&
-                `${t("listSeparator")}${t("inBackgroundCount", { count: bg.length })}`}
+              <div className="ap-agent-state">
+                {detail}
+                {bg.length > 0 &&
+                  state !== "waiting" &&
+                  `${detail ? t("listSeparator") : ""}${t("inBackgroundCount", { count: bg.length })}`}
+              </div>
             </div>
           )}
           {a.goal && (
@@ -505,32 +623,10 @@ function AgentRow({
             </div>
           )}
           {a.handoff && (
-            <div className="ap-handoff-chip" title="Seeded from aside hand-off">
-              Aside seed · {a.handoff.turnCount} {a.handoff.turnCount === 1 ? "turn" : "turns"}
-            </div>
-          )}
-          {(ctx === null || (ctx && pct !== null) || (speed && speedTps)) && (
-            <div className="ap-context">
-              {ctx === null && <span>{t("contextUnknown")}</span>}
-              {ctx && pct !== null && (
-                <span
-                  className="ap-context-usage"
-                  title={t(ctx.estimated ? "contextEstimateTitle" : "contextTokensTitle", {
-                    used: ctx.tokens.toLocaleString(),
-                    total: ctx.window.toLocaleString(),
-                  })}
-                >
-                  <span className="ap-context-bar">
-                    <span style={{ width: `${pct}%` }} className={pct >= 80 ? "high" : ""} />
-                  </span>
-                  {formatTokens(ctx.tokens)} / {formatTokens(ctx.window)}
-                </span>
-              )}
-              {speed && speedTps && (
-                <span className="ap-speed" title={speedTitle}>
-                  {t("outputSpeed", { tps: speedTps })}
-                </span>
-              )}
+            <div className="ap-handoff-chip" title={t("handoffSeedTitle")}>
+              {t(a.handoff.turnCount === 1 ? "handoffSeed" : "handoffSeedMany", {
+                count: a.handoff.turnCount,
+              })}
             </div>
           )}
         </div>

@@ -10,9 +10,15 @@ import {
 import { toJsxRuntime } from "hast-util-to-jsx-runtime";
 import { Fragment, jsx, jsxs } from "react/jsx-runtime";
 import { highlightTree } from "../ui/highlight";
-import { copyText } from "../ui/clipboard";
+import { CopyButton } from "../ui/CopyButton";
 import { ImagePathContext, MdBlock } from "../chat/markdown";
-import { FileOpenContext, splitFileRef, WIN_DRIVE, type FileRef } from "../ui/fileRef";
+import {
+  FileOpenContext,
+  splitFileRef,
+  WIN_DRIVE,
+  workspaceRawUrl,
+  type FileRef,
+} from "../ui/fileRef";
 import { formatSize, utf8Length } from "../ui/format";
 import { FileIcon } from "./FileIcon";
 import { tPanel, usePanelT } from "../ui/i18n/panels";
@@ -322,7 +328,6 @@ export function FilesPanel({
   const [load, setLoad] = useState<Fetched<FileView>>({ loading: true });
   // A line to show is a line of the source, not of the rendered page.
   const [source, setSource] = useState(!!target.line);
-  const [copied, setCopied] = useState(false);
   // The branch's changes, and the one whose diff is shown.
   const [changesOn, setChangesOn] = useState(!!changesOnly);
   const [changes, setChanges] = useState<Fetched<Changes>>({ loading: true });
@@ -366,11 +371,9 @@ export function FilesPanel({
 
   const view = "value" in load ? load.value : null;
   const path = view?.path ?? ("path" in load && load.path ? load.path : ref.path);
-  const rawUrl = (p: string) =>
-    `api/file/raw?ws=${encodeURIComponent(wsId)}&path=${encodeURIComponent(p)}${literal}`;
+  const rawUrl = (p: string) => workspaceRawUrl(wsId, p, ref.literalPath);
   const raw = rawUrl(path);
   const filename = path.split(/[\\/]/).pop() || path;
-  const downloadHref = raw + "&download=1";
   const image = useImagePreview(raw, !changesOn && view?.kind === "image" ? view.size : null);
   const isMarkdown = view?.kind === "text" && languageFor(path) === "markdown";
   const go = (next: FileRef) => {
@@ -500,69 +503,80 @@ export function FilesPanel({
   const canDownload = view != null && view.kind !== "dir";
   return (
     <div className="files-panel">
-      <div className={canDownload ? "fp-bar fp-download-bar" : "fp-bar"}>
-        <button
-          className="fp-btn fp-up"
-          title={t("parentFolderTitle")}
-          onClick={() => open(parentOf(path))}
-        >
-          <Icon name="up" />
-        </button>
-        {roots.length > 1 && (
-          <select
-            className="fp-roots"
-            aria-label={t("folderSelectLabel")}
-            value={root?.path ?? ""}
-            onChange={(e) => open(e.target.value)}
+      <div className="fp-bar fp-file-bar">
+        <div className="fp-location">
+          <button
+            className="fp-btn fp-up"
+            title={t("parentFolderTitle")}
+            onClick={() => open(parentOf(path))}
           >
-            {!root && <option value="">{t("folderElsewhere")}</option>}
-            {roots.map((r) => (
-              <option key={r.path} value={r.path}>
-                {r.label}
-              </option>
-            ))}
-          </select>
-        )}
-        <span className="clip fp-path" title={path}>
-          <bdi>{shownPath(path, root, roots.length > 1)}</bdi>
-        </span>
-        {isMarkdown && (
-          <button className="fp-btn" onClick={() => setSource((v) => !v)}>
-            {source ? t("markdownPreview") : t("markdownSource")}
+            <Icon name="parent" />
           </button>
-        )}
-        <button
-          className="fp-btn"
-          title={t("copyPathTitle")}
-          onClick={() => {
-            void copyText(path).then((ok) => {
-              if (!ok) return;
-              setCopied(true);
-              setTimeout(() => setCopied(false), 1500);
-            });
-          }}
-        >
-          {copied ? t("copied") : view?.kind === "image" ? t("copyPathTitle") : t("copy")}
-        </button>
-        {view?.kind === "image" && <CopyImageButton key={raw} raw={raw} preview={image} />}
-        {canDownload && (
-          <>
-            <a className="fp-btn" href={downloadHref} download={filename}>
-              {t("downloadFile")}{" "}
-            </a>
-            <a className="fp-btn" href={raw} target="_blank" rel="noopener noreferrer">
-              {t("rawFile")}
-            </a>
-          </>
-        )}
-        <button
-          className="fp-btn fp-toggle"
-          title={t("changesAgainstBaseTitle")}
-          aria-pressed="false"
-          onClick={() => setChangesOn(true)}
-        >
-          <Icon name="changes" />
-        </button>
+          {roots.length > 1 && (
+            <select
+              className="fp-roots"
+              aria-label={t("folderSelectLabel")}
+              value={root?.path ?? ""}
+              onChange={(e) => open(e.target.value)}
+            >
+              {!root && <option value="">{t("folderElsewhere")}</option>}
+              {roots.map((r) => (
+                <option key={r.path} value={r.path}>
+                  {r.label}
+                </option>
+              ))}
+            </select>
+          )}
+          <span className="clip fp-path" title={path}>
+            <bdi>{shownPath(path, root, roots.length > 1)}</bdi>
+          </span>
+        </div>
+        <div className="fp-actions">
+          {isMarkdown && (
+            <button className="fp-btn" onClick={() => setSource((v) => !v)}>
+              {source ? t("markdownPreview") : t("markdownSource")}
+            </button>
+          )}
+          <CopyButton
+            className="fp-btn"
+            source={path}
+            label={t("copyPathTitle")}
+            icon="copyPath"
+            text={() => path}
+          />
+          {view?.kind === "image" && <CopyImageButton key={raw} raw={raw} preview={image} />}
+          {canDownload && (
+            <>
+              <a
+                className="fp-btn"
+                href={raw + "&download=1"}
+                download={filename}
+                title={t("downloadFile")}
+                aria-label={t("downloadFile")}
+              >
+                <Icon name="download" />
+              </a>
+              <a
+                className="fp-btn"
+                href={raw}
+                target="_blank"
+                rel="noopener noreferrer"
+                title={t("rawFileTitle")}
+                aria-label={t("rawFile")}
+              >
+                <Icon name="external" />
+              </a>
+            </>
+          )}
+          <button
+            className="fp-btn fp-toggle"
+            title={t("changesAgainstBaseTitle")}
+            aria-pressed="false"
+            onClick={() => setChangesOn(true)}
+          >
+            <Icon name="changes" />
+          </button>
+        </div>
       </div>
       <div className="fp-body">
         {"loading" in load && <div className="file-note">{t("loading")}</div>}

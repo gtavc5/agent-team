@@ -28,6 +28,7 @@ export interface CcpaProxyOptions {
   pingTimeoutMs?: number;
   maxRetries?: number;
   retryBudgetMs?: number;
+  retryBackoffMs?: readonly [number, number];
   /** Optional private CA for a configured upstream. */
   ca?: string | Buffer;
 }
@@ -177,6 +178,7 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
     pingTimeoutMs: opts.pingTimeoutMs ?? 10_000,
     ca: opts.ca,
   });
+  const [retryBackoffMin, retryBackoffMax] = opts.retryBackoffMs ?? [1500, 3001];
   const metrics = new ProxyMetrics(opts.baseDir);
   const health = () => metrics.health(pool.activeH2Sessions, pool.lastPingRttMs);
   const budget = new FailureBudget();
@@ -415,7 +417,10 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
               probe,
             );
             if (probe) row.breaker = "probe_failed";
-            const backoff = randomInt(1500, 3001);
+            const backoff =
+              retryBackoffMax > retryBackoffMin
+                ? randomInt(retryBackoffMin, retryBackoffMax)
+                : Math.max(0, retryBackoffMin);
             if (
               row.attempts === 1 &&
               (opts.maxRetries ?? 1) > 0 &&

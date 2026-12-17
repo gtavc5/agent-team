@@ -444,6 +444,10 @@ export const projectMessages = {
     en: "Close the file",
     "zh-CN": "关闭文件",
   },
+  downloadFile: {
+    en: "Download",
+    "zh-CN": "下载",
+  },
   didYouMean: {
     en: "Did you mean",
     "zh-CN": "你是不是要找",

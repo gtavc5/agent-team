@@ -112,6 +112,7 @@ export const chatCatalog = {
     "zh-CN": "归档：从内存卸载历史记录并停止空闲会话",
   },
   archive: { en: "Archive", "zh-CN": "归档" },
+  archiveWorkspaceLabel: { en: "Archive workspace", "zh-CN": "归档工作区" },
   sealedBanner: {
     en: "This project is sealed. History, objectives, issues and notes are read-only.",
     "zh-CN": "此项目已封存。历史记录、目标、问题和笔记均为只读。",
@@ -210,6 +211,7 @@ export const chatCatalog = {
   // Markdown controls
   copy: { en: "Copy", "zh-CN": "复制" },
   copied: { en: "Copied", "zh-CN": "已复制" },
+  copyFailed: { en: "Copy failed", "zh-CN": "复制失败" },
   issue: { en: "Issue {id}", "zh-CN": "问题 {id}" },
 
   // Stop control
@@ -276,6 +278,10 @@ export const chatCatalog = {
     en: "ctx {tokens} / {window} ({pct}%)",
     "zh-CN": "上下文 {tokens} / {window}（{pct}%）",
   },
+  openContext: {
+    en: "Open session context, {pct}% / {window}",
+    "zh-CN": "打开会话上下文，{pct}% / {window}",
+  },
   outputSpeedChip: { en: "{tps} tok/s", "zh-CN": "{tps} tok/s" },
   outputSpeedBasisDecode: { en: "output / decode", "zh-CN": "输出 / 解码耗时" },
   outputSpeedBasisModel: { en: "output / model", "zh-CN": "输出 / 模型耗时" },
@@ -320,6 +326,7 @@ export const chatCatalog = {
   cancelSubagent: { en: "Cancel this subagent", "zh-CN": "取消此子代理" },
   cancel: { en: "Cancel", "zh-CN": "取消" },
   loading: { en: "Loading…", "zh-CN": "加载中…" },
+  loadingResult: { en: "Loading result", "zh-CN": "正在加载结果" },
   collapseTrace: { en: "Collapse subagent trace", "zh-CN": "收起子代理轨迹" },
   collapseStepTrace: { en: "Collapse step trace", "zh-CN": "收起步骤轨迹" },
   thinkingCount: { en: "{count} thinking", "zh-CN": "{count} 次思考" },
@@ -433,7 +440,7 @@ export const chatCatalog = {
     en: "Newer draft kept; the cancelled draft will return after this draft is sent.",
     "zh-CN": "保留了较新的草稿；本条草稿发送后，被取消的草稿会恢复。",
   },
-  jumpToLatest: { en: "Jump to latest ↓", "zh-CN": "跳到最新 ↓" },
+  jumpToLatest: { en: "Jump to latest", "zh-CN": "跳到最新" },
   showCode: { en: "Show code", "zh-CN": "显示代码" },
   previewDiagram: { en: "Preview diagram", "zh-CN": "预览图表" },
   renderingDiagram: { en: "Rendering diagram…", "zh-CN": "正在渲染图表…" },

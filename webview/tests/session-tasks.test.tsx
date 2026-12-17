@@ -169,7 +169,7 @@ describe("Stop in the app", () => {
     expect(document.querySelector(".btn-abort")).toBeNull();
     const agents = document.querySelector(".agents-chip")!;
     fireEvent.click(agents);
-    fireEvent.click(within(document.querySelector(".tp-tasks") as HTMLElement).getByText("Stop"));
+    fireEvent.click(within(document.body).getByRole("button", { name: "Stop sleep" }));
     expect(sock.frames().at(-1)).toEqual({
       type: "cancel_subagent",
       workspaceId: "w",

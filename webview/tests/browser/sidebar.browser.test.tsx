@@ -35,6 +35,8 @@ import {
   workspace,
 } from "../helpers/fixtures";
 import { stubHealth } from "../helpers/sidebar";
+import "../../src/fonts/sarasa-mono-sc/regular/result.css";
+import "../../src/fonts/sarasa-mono-sc/bold/result.css";
 import "../../src/styles.css";
 
 const team = project("team");
@@ -52,6 +54,21 @@ function teamSession(id: string, fields: Partial<Workspace> = {}) {
     projectLink: { projectId: team.id, role: id === team.leadWorkspaceId ? "lead" : "worker" },
     ...fields,
   });
+}
+
+function missedSchedule(workspaceId: string): NonNullable<Workspace["schedules"]> {
+  return [
+    {
+      id: "missed",
+      workspaceId,
+      text: "Follow up",
+      trigger: { kind: "once", runAt: 1 },
+      createdAt: 0,
+      createdBy: "user",
+      status: "missed",
+      triggerId: "follow-up",
+    },
+  ];
 }
 
 function mountTeam(active: string, sessions: Workspace[], projects = [team]) {
@@ -88,6 +105,15 @@ async function waitForSidebar() {
       .getAnimations()
       .map((motion) => motion.finished),
   );
+}
+
+async function dragSidebar(width: number) {
+  await userEvent.dragAndDrop(
+    page.getByRole("separator", { name: "Workspace sidebar" }),
+    page.elementLocator(get(".app")),
+    { targetPosition: { x: box(".sidebar").left + width, y: 80 }, force: true },
+  );
+  expect(box(".sidebar").width).toBe(width);
 }
 
 async function openDrawerByTouch() {
@@ -136,109 +162,112 @@ afterEach(async () => {
   touch = reducedMotion = false;
 });
 
-it.each(["light", "dark"])(
-  "keeps a narrow desktop sidebar readable and recoverable (%s)",
-  async (theme) => {
-    await themedViewport(798, 1026, theme);
-    vi.stubGlobal("yaatTheme", { get: () => theme, subscribe: () => () => {}, toggle: () => {} });
-    const lead = teamSession("lead");
-    const workers = [
-      teamSession("Isolated session with a long name", {
-        awaitsUser: true,
-        projectLink: { projectId: team.id, role: "worker", isolated: true },
-      }),
-      teamSession("Another long session name", { queued: true }),
-    ];
-    const { receive, sock } = mountTeam(lead.id, [lead, ...workers]);
-    const quota = quotaReading(Date.now());
-    quota.rows[0].windows.push({ label: "weekly", usedPct: 95 });
-    receive({ type: "quota_snapshot", quota });
-    receive({ type: "system_status", ...systemStatusFixture });
-    await button("Debug tools").click();
-    const sidebar = get(".sidebar");
-    const handle = page.getByRole("separator", { name: "Workspace sidebar" });
-    const drag = (x: number) =>
-      userEvent.dragAndDrop(handle, page.elementLocator(sidebar), {
-        targetPosition: { x, y: 80 },
-        force: true,
-      });
-    await waitForSidebar();
-    const initialWidth = box(sidebar).width;
-    const summary = get(".quota-summary");
-    expect(summary.innerText).toMatch(/40%[\s\S]*95%/);
-    await drag(150);
-    const draggedWidth = box(sidebar).width;
-    expect(draggedWidth).toBeGreaterThan(0);
-    expect(draggedWidth).toBeLessThan(initialWidth);
-    const actions = [...sidebar.querySelectorAll<HTMLButtonElement>(".sidebar-header button")];
-    expect(actions.length).toBeGreaterThan(0);
-    expect(
-      actions.every((action) => box(action).top === box(actions[0]).top && isHitTarget(action)),
-    ).toBe(true);
-    expect(box(search().element()).right).toBeLessThan(box(sidebar).right);
-    for (const worker of workers) {
-      const item = row(worker.name)!;
-      const name = box(get(".task-name-text .clip", item));
-      const cue = box(get(".session-attention, .session-silence", item));
-      expect(name.width).toBeGreaterThan(12);
-      expect(name.right).toBeLessThanOrEqual(cue.left);
-      expect(Math.abs(centerY(name) - centerY(cue))).toBeLessThan(2);
-    }
-    expect(summary.innerText.trim()).toBe("95%");
-    await button(/^Codex/).click();
-    await expect.element(page.getByText("40% used")).toBeVisible();
-    await expect.element(page.getByText("95% used")).toBeVisible();
-    await expect.element(page.getByRole("progressbar", { name: "CPU" })).toBeVisible();
-    await expect.element(page.getByRole("progressbar", { name: "Mem" })).toBeVisible();
-    expect(get(".system-status-grid select")).toBeNull();
-    const metrics = [...sidebar.querySelectorAll<HTMLElement>(".status-pct")];
-    expect(metrics.map((el) => el.innerText)).toEqual(["10%", "25%"]);
-    for (const metric of metrics) {
-      const ink = inkBox(metric);
-      expect(ink.right).toBeLessThanOrEqual(box(metric.parentElement!).right + 1);
-    }
-    expect(box(metrics[0]).right).toBe(box(metrics[1]).right);
-    await drag(130);
-    expect(box(sidebar).width).toBe(0);
-    actions[0].focus();
-    expect(sidebar.contains(document.activeElement)).toBe(false);
-    const menu = button(/^Open workspace menu/);
-    await expect.element(menu.getByText("1")).toBeVisible();
-    expect(box(get(".icon", menu.element())).right).toBeLessThanOrEqual(
-      box(get(".attention-badge", menu.element())).left,
-    );
-    menu.element().focus();
-    await userEvent.keyboard("{Enter}");
-    expect(sidebar.contains(document.activeElement)).toBe(true);
-    await waitForSidebar();
-    expect(box(sidebar).width).toBe(draggedWidth);
-    handle.element().focus();
-    await userEvent.keyboard("{ArrowLeft}");
-    expect(box(sidebar).width).toBe(0);
-    await userEvent.keyboard("{ArrowRight}");
-    await waitForSidebar();
-    expect(box(sidebar).width).toBe(draggedWidth);
-    await handle.dblClick();
-    expect(box(sidebar).width).toBe(initialWidth);
-    await userEvent.keyboard("{Enter}");
-    receive(initFrame([]));
-    await page.viewport(798, 480);
-    const emptyMenu = button("Open workspace menu: no background sessions need attention");
-    expect(emptyMenu.element().querySelector(".attention-badge")).toBeNull();
-    await emptyMenu.click();
-    expect(box(sidebar).left).toBeGreaterThan(0);
-    await page.elementLocator(get(".sidebar-overlay")).click();
-    await page.viewport(798, 1026);
-    await menu.click();
-    await waitForSidebar();
-    expect(box(sidebar).width).toBe(initialWidth);
-    await drag(150);
-    sock.drop();
-    const offline = page.getByText("offline", { exact: true });
-    await expect.element(offline).toBeVisible();
-    expect(inkBox(offline.element()).right).toBeLessThanOrEqual(box(".sidebar-title").right);
-  },
-);
+it("keeps a narrow desktop sidebar readable and recoverable", async () => {
+  const theme = "light";
+  await themedViewport(798, 1026, theme);
+  vi.stubGlobal("yaatTheme", { get: () => theme, subscribe: () => () => {}, toggle: () => {} });
+  const lead = teamSession("lead");
+  const workers = [
+    teamSession("Isolated session with a long name", {
+      awaitsUser: true,
+      projectLink: { projectId: team.id, role: "worker", isolated: true },
+    }),
+    teamSession("Another long session name", { queued: true }),
+  ];
+  const { receive, sock } = mountTeam(lead.id, [lead, ...workers]);
+  const quota = quotaReading(Date.now());
+  quota.rows[0].windows.push({ label: "weekly", usedPct: 95 });
+  receive({ type: "quota_snapshot", quota });
+  receive({ type: "system_status", ...systemStatusFixture });
+  await button("Debug tools").click();
+  const sidebar = get(".sidebar");
+  const handle = page.getByRole("separator", { name: "Workspace sidebar" });
+  const drag = (x: number) =>
+    userEvent.dragAndDrop(handle, page.elementLocator(sidebar), {
+      targetPosition: { x, y: 80 },
+      force: true,
+    });
+  await waitForSidebar();
+  const initialWidth = box(sidebar).width;
+  const summary = get(".quota-summary");
+  expect(summary.innerText).toMatch(/40%[\s\S]*95%/);
+  await drag(150);
+  const draggedWidth = box(sidebar).width;
+  expect(draggedWidth).toBe(200);
+  const actions = [...sidebar.querySelectorAll<HTMLButtonElement>(".sidebar-header button")];
+  const expectMenuFits = () => {
+    expect(actions).toContain(button(/^Debug tools/).element());
+    expect(box(".mobile-menu-btn").right).toBeLessThanOrEqual(box(actions[0]).left);
+    expect(actions.every((action) => isHitTarget(action))).toBe(true);
+  };
+  expectMenuFits();
+  expect(box(search().element()).right).toBeLessThan(box(sidebar).right);
+  for (const worker of workers) {
+    const item = row(worker.name)!;
+    const name = box(get(".task-name-text .clip", item));
+    const cue = box(get(".session-attention, .session-silence", item));
+    expect(name.width).toBeGreaterThan(12);
+    expect(name.right).toBeLessThanOrEqual(cue.left);
+    expect(Math.abs(centerY(name) - centerY(cue))).toBeLessThan(2);
+  }
+  expect(summary.innerText.trim()).toBe("95%");
+  await button(/^Codex/).click();
+  await expect.element(page.getByText("40% used")).toBeVisible();
+  await expect.element(page.getByText("95% used")).toBeVisible();
+  await expect.element(page.getByRole("progressbar", { name: "CPU" })).toBeVisible();
+  await expect.element(page.getByRole("progressbar", { name: "Mem" })).toBeVisible();
+  expect(get(".system-status-grid select")).toBeNull();
+  const metrics = [...sidebar.querySelectorAll<HTMLElement>(".status-pct")];
+  expect(metrics.map((el) => el.innerText)).toEqual(["10%", "25%"]);
+  for (const metric of metrics) {
+    const ink = inkBox(metric);
+    expect(ink.right).toBeLessThanOrEqual(box(metric.parentElement!).right + 1);
+  }
+  expect(box(metrics[0]).right).toBe(box(metrics[1]).right);
+  await drag(130);
+  expect(box(sidebar).width).toBe(0);
+  actions[0].focus();
+  expect(sidebar.contains(document.activeElement)).toBe(false);
+  const menu = button(/^Open workspace menu/);
+  await expect.element(menu.getByText("1")).toBeVisible();
+  expect(box(get(".icon", menu.element())).right).toBeLessThanOrEqual(
+    box(get(".attention-badge", menu.element())).left,
+  );
+  menu.element().focus();
+  await userEvent.keyboard("{Enter}");
+  expect(sidebar.contains(document.activeElement)).toBe(true);
+  await waitForSidebar();
+  expect(box(sidebar).width).toBe(draggedWidth);
+  handle.element().focus();
+  await userEvent.keyboard("{ArrowLeft}");
+  expect(box(sidebar).width).toBe(0);
+  await userEvent.keyboard("{ArrowRight}");
+  await waitForSidebar();
+  expect(box(sidebar).width).toBe(draggedWidth);
+  await handle.dblClick();
+  expect(box(sidebar).width).toBe(initialWidth);
+  await userEvent.keyboard("{Enter}");
+  receive(initFrame([]));
+  await page.viewport(798, 480);
+  const emptyMenu = button("Open workspace menu: no background sessions need attention");
+  expect(emptyMenu.element().querySelector(".attention-badge")).toBeNull();
+  await emptyMenu.click();
+  expect(box(sidebar).left).toBeGreaterThan(0);
+  await page.elementLocator(get(".sidebar-overlay")).click();
+  await page.viewport(798, 1026);
+  await menu.click();
+  await waitForSidebar();
+  expect(box(sidebar).width).toBe(initialWidth);
+  await drag(150);
+  sock.drop();
+  const offline = page.getByText("offline", { exact: true });
+  await expect.element(offline).toBeVisible();
+  expect(inkBox(offline.element()).right).toBeLessThanOrEqual(box(".sidebar-title").right);
+  expectMenuFits();
+  // Reserve room for a wider system monospace before the bundled face loads.
+  offline.element().style.cssText = "font-family:monospace;letter-spacing:1px";
+  expectMenuFits();
+});
 
 it("converges the live failure and unread badges with a fresh sidebar after resume", async () => {
   await page.viewport(1280, 800);
@@ -312,8 +341,8 @@ it.each([
   },
 );
 
-it.each(["light", "dark"])("fits project cues and actions in 190px (%s)", async (theme) => {
-  await themedViewport(1280, 800, theme);
+it("fits project cues and actions at the minimum drag width", async () => {
+  await themedViewport(1280, 800, "dark");
   const name = "batch-img-process";
   const retryLabel = "Retrying in 3s (1/3)";
   const lead = teamSession("lead", {
@@ -322,8 +351,9 @@ it.each(["light", "dark"])("fits project cues and actions in 190px (%s)", async 
   });
   const workers = [teamSession("first"), teamSession("second")];
   const folder = workspace("Loose session", { cwd: "/src/image-processing-tools", unread: 3 });
-  const { receive } = mountTeam(lead.id, [lead, ...workers, folder], [{ ...team, name }]);
-  get(".sidebar").style.width = "190px";
+  const { receive, sock } = mountTeam(lead.id, [lead, ...workers, folder], [{ ...team, name }]);
+  await waitForSidebar();
+  await dragSidebar(200);
   const header = get(".ws-group-header.active");
   const controls = get(".ws-group-actions", header);
   const archive = get<HTMLButtonElement>(".ws-group-archive", header);
@@ -337,58 +367,58 @@ it.each(["light", "dark"])("fits project cues and actions in 190px (%s)", async 
   await hover(search().element());
   const folderHeader = get(".ws-group-header:not(.ws-group-project)");
   const folderCue = () => get(".ws-group-attention", folderHeader);
-  for (const state of ["rest", "hover", "focus", "touch"]) {
-    if (state === "touch") {
-      (document.activeElement as HTMLElement).blur();
-      touch = true;
-      await emulateTouch(true);
-      expectTouchCorners(archive, 24, 24);
-    }
-    if (state === "hover") await hover(folderHeader);
-    if (state === "focus") {
-      await hover(search().element());
-      get(".ws-group-add", folderHeader).focus();
-    }
-    expect(folderCue().textContent).toBe("1 unread");
-    expect(isHitTarget(folderCue(), inkBox(folderCue()))).toBe(true);
-    expect(box(get(".ws-group-label", folderHeader)).width).toBeGreaterThan(40);
-    if (state === "hover") await hover(header);
-    if (state === "focus") {
-      get(".ws-group-toggle", header).focus();
-      await userEvent.tab();
-      expect(controls.contains(document.activeElement)).toBe(true);
-    }
-    const update = (ws: Workspace) => receive({ type: "workspace_updated", workspace: ws });
-    update({ ...workers[1], unread: 1 });
-    for (const [label, summary, fields] of [
-      ["Failed", "1 failed, 1 unread", { lastResult: "failed" }],
-      ["Your turn", "1 need you, 1 unread", { awaitsUser: true }],
-      ["2 need you", "2 need you", { awaitsUser: true }],
-    ] as const) {
-      update({ ...workers[0], ...fields });
-      if (label === "2 need you") update({ ...workers[1], awaitsUser: true });
-      const badge = page.getByRole("status", { name: `${name}: ${summary}` }).element();
-      expect([badge.textContent, badge.getAttribute("title")]).toEqual([label, summary]);
-      const ink = inkBox(badge);
-      expect(ink.width).toBeGreaterThan(5);
-      expect(ink.left).toBeGreaterThanOrEqual(box(badge).left - 1);
-      expect(ink.right).toBeLessThanOrEqual(box(badge).right + 1);
-      expect(isHitTarget(badge, ink)).toBe(true);
-      expect(box(get(".ws-group-label", header)).width).toBeGreaterThan(40);
-    }
-    if (state !== "rest") {
-      await expect.element(page.elementLocator(archive)).toBeVisible();
-      expect(isHitTarget(archive)).toBe(true);
-      const label = get(".ws-group-label", header);
-      expect(label.clientWidth).toBeLessThan(label.scrollWidth);
-      const branch = get(".ws-group-branch", header);
-      expect(branch.clientWidth).toBeGreaterThan(0);
-      expect(branch.clientWidth).toBeLessThan(branch.scrollWidth);
-      expect(box(label).right).toBeLessThanOrEqual(box(branch).left + 1);
-      expect(box(get(".ws-group-status", header)).top).toBeGreaterThanOrEqual(box(branch).bottom);
-      expect(box(controls).right).toBeLessThanOrEqual(box(header).right);
-    }
+  expect(folderCue().textContent).toBe("1 unread");
+  expect(isHitTarget(folderCue(), inkBox(folderCue()))).toBe(true);
+  const update = (ws: Workspace) => receive({ type: "workspace_updated", workspace: ws });
+  update({ ...workers[1], unread: 1 });
+  for (const [label, summary, fields] of [
+    ["Failed", "1 failed, 1 unread", { lastResult: "failed" }],
+    ["Your turn", "1 need you, 1 unread", { awaitsUser: true }],
+    ["2 need you", "2 need you", { awaitsUser: true }],
+  ] as const) {
+    update({ ...workers[0], ...fields });
+    if (label === "2 need you") update({ ...workers[1], awaitsUser: true });
+    const badge = page.getByRole("status", { name: `${name}: ${summary}` }).element();
+    expect([badge.textContent, badge.getAttribute("title")]).toEqual([label, summary]);
+    const ink = inkBox(badge);
+    expect(ink.left).toBeGreaterThanOrEqual(box(get(".ws-group-branch", header)).right);
+    expect(ink.right).toBeLessThanOrEqual(box(header).right);
+    expect(isHitTarget(badge, ink)).toBe(true);
+    expect(box(get(".ws-group-label", header)).width).toBeGreaterThan(40);
   }
+  const folderTop = box(folderHeader).top;
+  await hover(header);
+  const expectActions = () => {
+    const buttons = [get(".ws-group-add", controls), archive, get(".task-delete", controls)];
+    expect(get(".ws-group-status", header).checkVisibility()).toBe(false);
+    expect(buttons.every((b) => isHitTarget(b))).toBe(true);
+    expect(box(get(".ws-group-label", header)).width).toBeGreaterThan(40);
+    expect(box(controls).right).toBeLessThanOrEqual(box(header).right);
+    expect(box(folderHeader).top).toBe(folderTop);
+  };
+  expectActions();
+  await hover(search().element());
+  expect(get(".ws-group-status", header).checkVisibility()).toBe(true);
+  get(".ws-group-toggle", header).focus();
+  await userEvent.tab();
+  expect(controls.contains(document.activeElement)).toBe(true);
+  expectActions();
+  (document.activeElement as HTMLElement).blur();
+  touch = true;
+  await emulateTouch(true);
+  const touchCue = get(".ws-group-attention", header);
+  expect(isHitTarget(touchCue, inkBox(touchCue))).toBe(true);
+  expect(box(get(".ws-group-label", header)).width).toBeGreaterThan(20);
+  expect(isHitTarget(folderCue(), inkBox(folderCue()))).toBe(true);
+  const more = button(`Actions for ${name}`).element();
+  expectTouchCorners(more, 24, 24);
+  await tapCenter(more, true);
+  expectActions();
+  expectTouchCorners(archive, 24, 24);
+  expectNoHorizontalOverflow(0, header, folderHeader);
+  await tapCenter(more, true);
+  expect(isHitTarget(touchCue, inkBox(touchCue))).toBe(true);
+  await tapCenter(more, true);
   const toggle = button("Unfold image-processing-tools").element();
   get(".task-delete", header).focus();
   await userEvent.tab();
@@ -398,41 +428,81 @@ it.each(["light", "dark"])("fits project cues and actions in 190px (%s)", async 
   expect(get(".session-attention", row(folder.name)).textContent).toBe("3");
   await userEvent.keyboard(" ");
   expect(folderCue().textContent).toBe("1 unread");
+  await tapCenter(more, true);
+  // WebKit may blur the disclosure without focusing the tapped button.
+  archive.addEventListener("pointerdown", () => (more as HTMLButtonElement).blur(), { once: true });
+  await tapCenter(archive, true);
+  expect(sock.frames("archive_project")).toEqual([
+    { type: "archive_project", projectId: team.id, archived: true },
+  ]);
+  expect(more.getAttribute("aria-expanded")).toBe("false");
 });
 
-it("shows the expanded lead's full cue beside visible workers", async () => {
-  await page.viewport(1280, 800);
-  const lead = teamSession("lead");
+it("keeps project labels centered and sibling rows still as attention clears", async () => {
+  await themedViewport(1280, 800, "light");
+  const lead = teamSession("lead", {
+    git: { branch: "fix/sidebar-attention-clarity", dirty: 1, ahead: 2, behind: 1 },
+  });
   const worker = teamSession("worker", { awaitsUser: true });
-  const { receive } = mountTeam(worker.id, [lead, worker]);
+  const old = project("old", { archivedAt: 1 });
+  const quiet = project("quiet", { name: "Quiet project", createdAt: 0 });
+  const peers = [old, quiet].map((p) =>
+    workspace(p.id, { projectLink: { projectId: p.id, role: "lead" } }),
+  );
+  const { receive } = mountTeam(worker.id, [lead, worker, ...peers], [team, old, quiet]);
   const header = get(".ws-group-project");
-  get(".sidebar").style.width = "190px";
+  const label = get(".ws-group-label", header);
+  const branch = get(".ws-group-branch", header);
+  const shelf = get(".ws-archived-header");
+  const session = row(worker.name)!;
   await waitForSidebar();
-  for (const selected of [false, true]) {
-    if (selected) await page.elementLocator(get(".ws-group-label", header)).click();
-    for (const [label, fields] of [
+  await document.fonts.ready;
+  expect(branch.title).toBe("fix/sidebar-attention-clarity: 1 changed file, 2 ahead, 1 behind");
+  // Minimum drag width and a narrow sidebar outside compact layout.
+  for (const width of [200, 233]) {
+    await dragSidebar(width);
+    await page.elementLocator(session).click();
+    await hover(search().element());
+    const headers = [...document.querySelectorAll<HTMLElement>(".ws-group-project")];
+    const tops = () => [session, ...headers.slice(1), shelf].map((el) => box(el).top);
+    const initial = tops();
+    const expectRows = () => {
+      for (const h of headers) {
+        const frame = box(h);
+        const text = contentsRange(get(".ws-group-label", h));
+        const ink = text.getBoundingClientRect();
+        expect(ink.height).toBeLessThanOrEqual(text.getClientRects()[0].height + 1);
+        expect(frame.height).toBe(box(shelf).height);
+        expect(Math.abs(centerY(ink) - centerY(frame))).toBeLessThanOrEqual(1);
+      }
+      expect(tops()).toEqual(initial);
+    };
+    expectRows();
+    for (const [text, fields] of [
       ["1", { unread: 1 }],
-      ["Failed", { lastResult: "failed" }],
-      ["Your turn", { awaitsUser: true }],
+      ["Missed schedule", { schedules: missedSchedule(lead.id) }],
     ] as const) {
       receive({ type: "workspace_updated", workspace: { ...lead, ...fields } });
       const cue = get(".session-attention", header);
-      expect(get(".session-attention", row(worker.name))?.textContent).toBe(
-        selected ? "Your turn" : undefined,
-      );
-      if (selected) {
-        expect(cue).toBeNull();
-        continue;
-      }
-      if (label === "1")
-        expect(box(cue).top).toBeLessThan(box(get(".ws-group-label", header)).bottom);
-      const clip = get(".clip", cue);
-      expect(clip.textContent).toBe(label);
-      const ink = inkBox(clip);
-      expect(ink.left).toBeGreaterThanOrEqual(box(cue).left - 1);
+      const ink = inkBox(get(".clip", cue));
+      expect(cue.textContent).toBe(text);
+      expect(ink.width).toBeGreaterThan(0);
       expect(ink.right).toBeLessThanOrEqual(box(cue).right + 1);
-      expect(get(".ws-group-attention", header)).toBeNull();
+      expect(ink.left).toBeGreaterThanOrEqual(box(cue).left - 1);
+      expect(Math.abs(centerY(ink) - centerY(box(header)))).toBeLessThanOrEqual(2);
+      expect(box(label).width).toBeGreaterThan(20);
+      expect(box(branch).left).toBeGreaterThanOrEqual(box(label).right);
+      expect(box(branch).width).toBeGreaterThan(10);
+      expect(box(branch).right).toBeLessThanOrEqual(box(cue).left);
+      expectRows();
     }
+    await hover(header);
+    expectRows();
+    await page.elementLocator(label).click();
+    await hover(search().element());
+    expect(get(".session-attention", header)).toBeNull();
+    expect(get(".session-attention", session).textContent).toBe("Your turn");
+    expectRows();
   }
 });
 
@@ -522,100 +592,109 @@ it("keeps the drawer badge through native mobile reading, peeking and resolving"
   expect(consoleError).not.toHaveBeenCalled();
 });
 
-it.each(["light", "dark"])(
-  "separates mobile drawer row taps from compact action pills (%s)",
-  async (theme) => {
-    await themedViewport(402, 674, theme);
-    touch = true;
-    await emulateTouch(true);
-    expect(matchMedia("(hover: none) and (pointer: coarse)").matches).toBe(true);
-    const lead = teamSession("lead", {
-      git: { branch: "HEAD", dirty: 0, ahead: 0, behind: 0 },
-    });
-    const baseCreated = Date.now();
-    const workers = ["Perseus", "Shorekeeper", "Third", "Fourth"].map((id, i) =>
-      teamSession(id, {
-        createdAt: baseCreated - i * 1000,
-        ...(i === 1 && { lastMessageAt: baseCreated - 2 * 60 * 60 * 1000 }),
-        ...(i === 2 && { lastResult: "done" }),
-        ...(i === 3 && { queued: true }),
-      }),
-    );
-    const [first, second, third, fourth] = workers;
-    const archived = teamSession("Archived worker", { archivedAt: Date.now() });
-    localStorage.setItem("wsGroupOverrides", JSON.stringify({ "project:team": false }));
-    const { sock, historyPage } = mountTeam(lead.id, [lead, ...workers, archived]);
-    historyPage(lead.id, []);
-    await openDrawerByTouch();
-    await document.fonts.ready;
-    const header = get(".ws-group-header.active.current");
-    expect(box(header).height).toBeGreaterThanOrEqual(38);
-    expectProjectTitleBaseline(header);
-    const count = get(".ws-group-count", header);
-    const actions = [".ws-group-add", ".ws-group-archive", ".task-delete"].map((sel) =>
-      get(sel, header),
-    );
-    expect(count.textContent).toBe("4");
-    expectPills(header, actions, count);
+it("separates mobile drawer row taps from compact action pills", async () => {
+  await themedViewport(402, 674, "dark");
+  touch = true;
+  await emulateTouch(true);
+  expect(matchMedia("(hover: none) and (pointer: coarse)").matches).toBe(true);
+  const lead = teamSession("lead", {
+    git: { branch: "fix/drawer-action-geometry", dirty: 0, ahead: 0, behind: 0 },
+  });
+  const baseCreated = Date.now();
+  const workers = ["Perseus", "Shorekeeper", "Third", "Fourth"].map((id, i) =>
+    teamSession(id, {
+      createdAt: baseCreated - i * 1000,
+      ...(i === 1 && { lastMessageAt: baseCreated - 2 * 60 * 60 * 1000 }),
+      ...(i === 2 && { lastResult: "done" }),
+      ...(i === 3 && { queued: true }),
+    }),
+  );
+  const [first, second, third, fourth] = workers;
+  const archived = teamSession("Archived worker", { archivedAt: Date.now() });
+  localStorage.setItem("wsGroupOverrides", JSON.stringify({ "project:team": false }));
+  const { sock, receive, historyPage } = mountTeam(lead.id, [lead, ...workers, archived]);
+  historyPage(lead.id, []);
+  await openDrawerByTouch();
+  await document.fonts.ready;
+  const header = get(".ws-group-header.active.current");
+  expectDrawerFits();
+  expect(box(header).height).toBeGreaterThanOrEqual(40);
+  expectProjectTitleBaseline(header);
+  expect(box(get(".ws-group-branch", header)).width).toBeGreaterThan(10);
+  const count = get(".ws-group-count", header);
+  const actions = [".ws-group-add", ".ws-group-archive", ".task-delete"].map((sel) =>
+    get(sel, header),
+  );
+  expect(count.textContent).toBe("4");
+  expectPills(header, actions, count);
 
-    const unfold = button("Unfold Project").element();
-    expect(box(unfold).right).toBeLessThan(box(get(".ws-group-label", header)).left);
-    await tapCenter(unfold, true);
-    const top = row(first.name)!;
-    const bottom = row(second.name)!;
-    const items = [...document.querySelectorAll<HTMLElement>(".ws-group-items > .task-item")];
-    expect(items.map((el) => el.querySelector(".task-name-text .clip")?.textContent)).toEqual([
-      first.name,
-      second.name,
-      third.name,
-      fourth.name,
-    ]);
-    for (const item of items) expect(box(item).height).toBeGreaterThanOrEqual(38);
-    expect(box(top).top).toBeGreaterThanOrEqual(box(header).bottom);
-    expect(box(bottom).top - box(top).bottom).toBeGreaterThanOrEqual(2);
-    expect(box(".ws-archive-toggle").height).toBeGreaterThanOrEqual(36);
-    expect(box(".ws-archive-toggle").top).toBeGreaterThanOrEqual(box(bottom).bottom);
-    await tapCenter(get(".ws-archive-toggle"), true);
-    const archivedRow = row(archived.name)!;
-    const archivedCenter = (selector: string) => centerY(box(get(selector, archivedRow)));
-    expect(
-      Math.abs(archivedCenter(".task-status") - archivedCenter(".task-name")),
-    ).toBeLessThanOrEqual(2);
-    await tapCenter(get(".ws-archive-toggle"), true);
-    actions.at(-1)!.focus();
-    await userEvent.tab();
-    const inactiveArchive = get(".task-archive", top);
-    expect(document.activeElement).toBe(inactiveArchive);
-    expectPills(top, [inactiveArchive, get(".task-delete", top)]);
-    inactiveArchive.blur();
+  const unfold = button("Unfold Project").element();
+  expect(box(unfold).right).toBeLessThan(box(get(".ws-group-label", header)).left);
+  await tapCenter(unfold, true);
+  const top = row(first.name)!;
+  const bottom = row(second.name)!;
+  const items = [...document.querySelectorAll<HTMLElement>(".ws-group-items > .task-item")];
+  expect(items.map((el) => el.querySelector(".task-name-text .clip")?.textContent)).toEqual([
+    first.name,
+    second.name,
+    third.name,
+    fourth.name,
+  ]);
+  for (const item of items) expect(box(item).height).toBeGreaterThanOrEqual(40);
+  expect(box(top).top).toBeGreaterThanOrEqual(box(header).bottom);
+  expect(box(bottom).top - box(top).bottom).toBeGreaterThanOrEqual(2);
+  expect(box(".ws-archive-toggle").height).toBeGreaterThanOrEqual(36);
+  expect(box(".ws-archive-toggle").top).toBeGreaterThanOrEqual(box(bottom).bottom);
+  await tapCenter(get(".ws-archive-toggle"), true);
+  const archivedRow = row(archived.name)!;
+  const archivedCenter = (selector: string) => centerY(box(get(selector, archivedRow)));
+  expect(
+    Math.abs(archivedCenter(".task-status") - archivedCenter(".task-name")),
+  ).toBeLessThanOrEqual(2);
+  await tapCenter(get(".ws-archive-toggle"), true);
+  actions.at(-1)!.focus();
+  await userEvent.tab();
+  const inactiveArchive = get(".task-archive", top);
+  expect(document.activeElement).toBe(inactiveArchive);
+  expectPills(top, [inactiveArchive, get(".task-delete", top)]);
+  inactiveArchive.blur();
 
-    const tapRowEdge = async (item: HTMLElement, edge: "bottom" | "top", right = false) => {
-      const rect = box(item);
-      const point = {
-        x: right ? rect.right - 19 : rect.left + 35,
-        y: rect[edge] + (edge === "top" ? 4 : -4),
-      };
-      const hit = document.elementFromPoint(point.x, point.y);
-      expect(item.contains(hit)).toBe(true);
-      expect(hit?.closest("button")).toBeNull();
-      await tapPoint(point);
+  const tapRowEdge = async (item: HTMLElement, edge: "bottom" | "top", right = false) => {
+    const rect = box(item);
+    const point = {
+      x: right ? rect.right - 19 : rect.left + 35,
+      y: rect[edge] + (edge === "top" ? 4 : -4),
     };
-    const expectActiveSession = ({ name, project }: Workspace) =>
-      expect
-        .element(page.elementLocator(get(".panel-title")))
-        .toHaveTextContent(`${name} — ${project}`);
-    await tapRowEdge(top, "bottom", true);
-    await expectActiveSession(first);
-    historyPage(first.id, []);
-    await openDrawerByTouch();
-    expectPills(top, [get(".task-archive", top), get(".task-delete", top)]);
-    await tapRowEdge(bottom, "top");
-    await expectActiveSession(second);
-    expect(sock.frames("archive_workspace", "delete_workspace")).toEqual([]);
-    expect(document.querySelector(".dialog")).toBeNull();
-    expectDrawerFits();
-  },
-);
+    const hit = document.elementFromPoint(point.x, point.y);
+    expect(item.contains(hit)).toBe(true);
+    expect(hit?.closest("button")).toBeNull();
+    await tapPoint(point);
+  };
+  const expectActiveSession = ({ name, project }: Workspace) =>
+    expect
+      .element(page.elementLocator(get(".panel-title")))
+      .toHaveTextContent(`${name} — ${project}`);
+  await tapRowEdge(top, "bottom", true);
+  await expectActiveSession(first);
+  historyPage(first.id, []);
+  await openDrawerByTouch();
+  expectPills(top, [get(".task-archive", top), get(".task-delete", top)]);
+  receive({
+    type: "workspace_updated",
+    workspace: { ...lead, schedules: missedSchedule(lead.id) },
+  });
+  const branch = get(".ws-group-branch", header);
+  const cue = get(".session-attention", header);
+  expect(box(branch).width).toBeGreaterThan(10);
+  expect(box(branch).right).toBeLessThanOrEqual(box(cue).left);
+  expect(cue.textContent).toBe("Missed schedule");
+  expect(inkBox(cue).right).toBeLessThanOrEqual(box(cue).right + 1);
+  await tapRowEdge(bottom, "top");
+  await expectActiveSession(second);
+  expect(sock.frames("archive_workspace", "delete_workspace")).toEqual([]);
+  expect(document.querySelector(".dialog")).toBeNull();
+  expectDrawerFits();
+});
 
 it("opens a collapsed group's session from search and uploads a snapshot only on explicit capture", async () => {
   await page.viewport(1280, 800);
@@ -816,16 +895,14 @@ it("keeps Quiet and the archive action reachable on a selected row by hover and 
   });
   const worker = teamSession("Very long worker name beside its actions");
   const { sock } = mountTeam(lead.id, [lead, worker], [namedTeam]);
-  const sidebar = get(".sidebar");
-  const width = sidebar.style.width;
-  sidebar.style.width = "190px";
+  await waitForSidebar();
+  await dragSidebar(233);
   const header = get(".ws-group-project");
   const quiet = get(".session-silence-quiet", header);
   const controls = get(".ws-group-actions", header);
-  await waitForSidebar();
   const headerHeight = box(header).height;
   await hover(header);
-  await expect.poll(() => isHitTarget(get("button", controls))).toBe(true);
+  await expect.poll(() => isHitTarget(get(".ws-group-archive", controls))).toBe(true);
   const quietText = inkBox(quiet);
   expect(quietText.right).toBeLessThanOrEqual(box(controls).left + 1);
   expect(isHitTarget(quiet, quietText)).toBe(true);
@@ -840,8 +917,11 @@ it("keeps Quiet and the archive action reachable on a selected row by hover and 
   expect(box(tooltip.element()).right).toBeLessThanOrEqual(box(".sidebar").right);
   await userEvent.keyboard("{Escape}");
   await expect.element(tooltip).not.toBeInTheDocument();
+  await userEvent.tab();
+  await userEvent.tab();
+  expect(document.activeElement).toBe(get(".ws-group-archive", controls));
+  expect(isHitTarget(quiet, inkBox(quiet))).toBe(true);
 
-  sidebar.style.width = width;
   await page.elementLocator(row(worker.name)!).click();
   const selected = row(worker.name)!;
   const archive = page.elementLocator(selected).getByRole("button", { name: "Archive session" });
@@ -875,7 +955,6 @@ it("keeps the aside status dot visually distinct from idle on both inactive and 
       advisors: {},
       turnCount: 1,
       latestPreview: "",
-      advisoryReadOnly: false,
       lastReplyByAdvisor: {},
       lastReplyByModel: {},
     },

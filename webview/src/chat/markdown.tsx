@@ -29,10 +29,10 @@ import {
   parseFileRef,
   splitFileRef,
 } from "../ui/fileRef";
-import { codeText, copyText } from "../ui/clipboard";
+import { codeText } from "../ui/clipboard";
 import { useLocale } from "../ui/i18n";
 import { t, useT } from "../ui/i18n/chat";
-import { Icon } from "../ui/Icon";
+import { CopyButton } from "../ui/CopyButton";
 import { AgentAvatar } from "../workspace/avatar";
 import { agentNameColor } from "../workspace/agents";
 import type { AgentInfo } from "../domain/client";
@@ -51,42 +51,6 @@ const RawBlocksContext = createContext<{
   excerpt: boolean;
   onOpenRaw?: (block: RawBlock, opener: HTMLElement) => void;
 } | null>(null);
-
-export function CopyButton({
-  text,
-  label,
-  className,
-}: {
-  text: () => string;
-  label?: string;
-  className?: string;
-}) {
-  const tr = useT();
-  const [copied, setCopied] = useState(false);
-  const button = useRef<HTMLButtonElement>(null);
-  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  useEffect(() => () => clearTimeout(timer.current), []);
-  const name = copied ? tr("copied") : (label ?? tr("copy"));
-  return (
-    <button
-      ref={button}
-      type="button"
-      className={className ? `copy-btn ${className}` : "copy-btn"}
-      aria-label={name}
-      title={name}
-      onClick={() => {
-        void copyText(text()).then((ok) => {
-          if (!ok || !button.current) return;
-          setCopied(true);
-          clearTimeout(timer.current);
-          timer.current = setTimeout(() => setCopied(false), 1500);
-        });
-      }}
-    >
-      <Icon name={copied ? "check" : "copy"} />
-    </button>
-  );
-}
 
 type PreProps = ComponentProps<"pre">;
 
@@ -465,7 +429,7 @@ function InlineCode({ children, node: _node, ...rest }: ComponentProps<"code"> &
   return <code {...rest}>{children}</code>;
 }
 
-// File previews resolve image paths via their own scoped raw-file endpoints.
+// Transcripts and file previews resolve local images through their scoped raw-file endpoints.
 // Do it before react-markdown can discard file URLs and drive-letter paths.
 export const ImagePathContext = createContext<((path: string) => string) | null>(null);
 const IMAGE_URL = /^(?:https?:|data:|blob:|\/\/)/i;

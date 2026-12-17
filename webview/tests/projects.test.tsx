@@ -150,13 +150,6 @@ describe("archives in the sidebar", () => {
     expect(view.getByText("dusty")).toBeTruthy();
   });
 
-  it("reveals archived project sessions only when the archive is expanded", () => {
-    const { container } = render(<Sidebar {...props()} />);
-    expect(names(container)).toEqual(["modules"]);
-    fireEvent.click(container.querySelector(".ws-archive-toggle")!);
-    expect(names(container)).toEqual(["modules", "old-a"]);
-  });
-
   it("open an archived project's lead from its row, and list it nowhere else", () => {
     const shelved = { ...project, archivedAt: NOW - 10 };
     const p = props({

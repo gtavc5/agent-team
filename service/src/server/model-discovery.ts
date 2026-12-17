@@ -24,7 +24,13 @@ export interface ModelDiscoverySnapshot {
 
 export type PiRuntimeSessionConfig = Pick<
   SessionConfig,
-  "piPackages" | "piExcludePackages" | "piOffline" | "piAcpBindingIdleMs"
+  | "piPackages"
+  | "piExcludePackages"
+  | "piOffline"
+  | "piWebResearch"
+  | "piSubagents"
+  | "piPresetModels"
+  | "piAcpBindingIdleMs"
 >;
 
 export function piSessionConfig(config: AppConfig): PiRuntimeSessionConfig {
@@ -32,6 +38,16 @@ export function piSessionConfig(config: AppConfig): PiRuntimeSessionConfig {
     piPackages: config.pi.packages ? [...config.pi.packages] : undefined,
     piExcludePackages: config.pi.exclude_packages ? [...config.pi.exclude_packages] : undefined,
     piOffline: config.pi.offline,
+    piWebResearch: config.pi.web_research.enabled,
+    piSubagents: {
+      delegation: config.pi.subagents.delegation,
+      advertise: [...config.pi.subagents.advertise],
+    },
+    piPresetModels: [
+      ...new Set(
+        config.presets.map((preset) => preset.model).filter((model) => model !== undefined),
+      ),
+    ],
     piAcpBindingIdleMs:
       config.pi.acp?.binding_idle_seconds !== undefined
         ? config.pi.acp.binding_idle_seconds * 1000

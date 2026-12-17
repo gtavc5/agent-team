@@ -1,5 +1,8 @@
+import fs, { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { testDirectory } from "./helpers/temp-directory";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { piUsage } from "../../src/session/usage-observation";
 import {
   queryUsage,
@@ -143,5 +146,180 @@ describe("durable usage", () => {
     expect(queryUsage(dir)).toEqual([reported]);
     writePricing(dir, {});
     expect(queryUsage(dir)).toEqual([reported]);
+  });
+});
+
+describe("Codex native usage reconciliation", () => {
+  const tid = (n: string) => `01a20000-0000-7000-8000-0000000000${n}`;
+  const [T1, T2, T3, T4, T5, PARENT] = ["01", "02", "03", "04", "05", "ff"].map(tid);
+  const rel = (id: string) => `sessions/2026/12/15/rollout-2026-12-15T00-00-00-${id}.jsonl`;
+  const meta = (id: string) => ({
+    type: "session_meta",
+    payload: { id, model_provider: "openai" },
+  });
+  const tc = (model: string, turn_id?: string) => ({
+    type: "turn_context",
+    payload: turn_id ? { turn_id, model } : { model },
+  });
+  let codexHome: string;
+
+  beforeEach(() => {
+    codexHome = testDirectory("yaat-codex-home-");
+    vi.stubEnv("CODEX_HOME", codexHome);
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  const writeRollout = (root: string, id: string, rows: unknown[], trail = "\n") => {
+    const file = join(root, rel(id));
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, rows.map((r) => JSON.stringify(r)).join("\n") + trail);
+  };
+  const writeStateDb = (
+    root: string,
+    rows: Array<Record<string, string | null | undefined>>,
+    schema = "CREATE TABLE threads(id TEXT, rollout_path TEXT, model TEXT, model_provider TEXT)",
+  ) => {
+    const db = new DatabaseSync(join(root, "state_5.sqlite"));
+    try {
+      db.exec(schema);
+      const cols = db
+        .prepare("PRAGMA table_info(threads)")
+        .all()
+        .map((c) => String(c.name));
+      const stmt = db.prepare(
+        `INSERT INTO threads(${cols.join(",")}) VALUES (${cols.map(() => "?").join(",")})`,
+      );
+      for (const row of rows) stmt.run(...cols.map((c) => row[c] ?? null));
+    } finally {
+      db.close();
+    }
+  };
+  const dbRow = (id: string, model: string, rollout_path = join(codexHome, rel(id))) => ({
+    id,
+    rollout_path,
+    model,
+    model_provider: "openai",
+  });
+  const seed = (
+    id: string,
+    sessionId: string,
+    turnId: string,
+    model: string | null,
+    channel?: string,
+  ) =>
+    recordUsage(dir, {
+      ...obs,
+      source: "codex",
+      id,
+      sessionId,
+      turnId,
+      model,
+      channel,
+      timestamp: Date.parse("2026-06-01T00:00:00Z"),
+      input: 1_000_000,
+      cacheRead: 0,
+      cacheWrite: 0,
+      output: 500_000,
+    });
+
+  it("reconciles per-turn, forked, single-model, and deleted-rollout rows before pricing", () => {
+    writeRollout(codexHome, T1, [
+      meta(T1),
+      tc("gpt-6.3-astra", "turn-a"),
+      tc("gpt-6-luna", "turn-b"),
+    ]);
+    writeRollout(codexHome, T2, [
+      meta(T2),
+      meta(PARENT),
+      tc("gpt-6.3-astra", "parent-turn"),
+      tc("gpt-6-luna", "child-turn"),
+    ]);
+    writeRollout(codexHome, T3, [meta(T3), tc("gpt-6.2-astra")]);
+    writeStateDb(codexHome, [
+      dbRow(T1, "gpt-6-luna"),
+      dbRow(T2, "gpt-6-luna"),
+      dbRow(T3, "gpt-6.2-astra"),
+      dbRow(T4, "gpt-6.2-sol"),
+    ]);
+    // Seed before pricing so every row starts unpriced and proves repair runs before priceUnpriced.
+    seed("t1-a", T1, "turn-a", null);
+    seed("t1-b", T1, "turn-b", null, "openai");
+    seed("t1-x", T1, "turn-unknown", null);
+    seed("t1-keep", T1, "turn-b", "custom-model");
+    seed("t2-child", T2, "child-turn", null);
+    seed("t2-other", T2, "other-turn", null);
+    seed("t3-single", T3, "turn-any", null);
+    seed("t4-db", T4, "turn-gone", null);
+    seed("t5-none", T5, "turn-none", null);
+
+    const base = { channel: "openai", effective: "2026-01-01", cacheRead: 0, cacheWrite: 0 };
+    writePricing(dir, {
+      schedules: [
+        { ...base, input: 1, output: 1 },
+        { ...base, model: "gpt-6-luna", input: 10, output: 20 },
+      ],
+    });
+    expect(syncSources(dir)).toBe(0);
+    const byId = new Map(readUsage(dir).map((r) => [r.id, r]));
+    const row = (id: string) => {
+      const r = byId.get(id)!;
+      return [r.model, r.channel ?? null, r.price.usd];
+    };
+    expect(row("t1-a")).toEqual(["gpt-6.3-astra", "openai", 1.5]);
+    expect(row("t1-b")).toEqual(["gpt-6-luna", "openai", 20]);
+    expect(row("t1-x")).toEqual([null, "openai", 1.5]);
+    expect(row("t1-keep")).toEqual(["custom-model", "openai", 1.5]);
+    expect(row("t2-child")).toEqual(["gpt-6-luna", "openai", 20]);
+    expect(row("t2-other")).toEqual([null, "openai", 1.5]);
+    expect(row("t3-single")).toEqual(["gpt-6.2-astra", "openai", 1.5]);
+    expect(row("t4-db")).toEqual(["gpt-6.2-sol", "openai", 1.5]);
+    expect(row("t5-none")).toEqual([null, null, null]);
+  });
+
+  it("fails closed on foreign meta, bad paths, duplicate rows, minimal schema, and partial tails", () => {
+    writeRollout(codexHome, T1, [meta(PARENT), tc("gpt-6.3-astra", "t1")]);
+    writeRollout(codexHome, T5, [meta(T5), tc("gpt-6.2-astra"), tc("gpt-6-luna")], "");
+    writeStateDb(codexHome, [
+      dbRow(T1, "gpt-6.3-astra"),
+      dbRow(T2, "gpt-6.3-astra", `${codexHome}/sessions/../${rel(T2)}`),
+      dbRow(T3, "gpt-6.3-astra"),
+      dbRow(T3, "gpt-6-luna"),
+      dbRow(T5, "gpt-6.2-astra"),
+    ]);
+    for (const id of [T1, T2, T3]) seed(`obs-${id}`, id, "t1", null);
+    seed("obs-partial", T5, "turn-unmatched", null);
+    expect(syncSources(dir)).toBe(0);
+    for (const row of readUsage(dir)) expect(row.model).toBeNull();
+    expect(readUsage(dir).find((r) => r.id === "obs-partial")?.channel).toBe("openai");
+
+    const minimalHome = testDirectory("yaat-codex-min-");
+    vi.stubEnv("CODEX_HOME", minimalHome);
+    writeStateDb(minimalHome, [{ id: T4 }], "CREATE TABLE threads(id TEXT)");
+    seed("obs-min", T4, "t1", null);
+    expect(syncSources(dir)).toBe(0);
+    expect(readUsage(dir).find((r) => r.id === "obs-min")?.model).toBeNull();
+  });
+
+  it("performs zero Codex host I/O when no incomplete Codex rows exist", () => {
+    writeStateDb(codexHome, [dbRow(T1, "gpt-6.3-astra")]);
+    seed("complete", T1, "t1", "gpt-6.3-astra", "openai");
+    const spies = [
+      vi.spyOn(fs, "openSync"),
+      vi.spyOn(fs, "lstatSync"),
+      vi.spyOn(fs, "statSync"),
+      vi.spyOn(fs, "existsSync"),
+      vi.spyOn(fs, "readdirSync"),
+      vi.spyOn(fs, "realpathSync"),
+      vi.spyOn(fs.realpathSync, "native"),
+    ];
+    expect(syncSources(dir)).toBe(0);
+    expect(
+      spies
+        .flatMap((s) => s.mock.calls.map(([p]) => String(p)))
+        .filter((p) => p.startsWith(codexHome)),
+    ).toEqual([]);
   });
 });

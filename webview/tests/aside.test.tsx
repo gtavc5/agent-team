@@ -1,6 +1,8 @@
 // @module-tag mixed-tier
 import { act, fireEvent, within } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import asideEffort from "../../service/tests/corpus/aside-effort.json";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { TelemetryBatch } from "../../shared/telemetry";
 import {
   type AgentInfo,
   type AgentPreset,
@@ -65,7 +67,6 @@ function makeAsideInfo(
     advisors: {},
     turnCount: 0,
     latestPreview: "",
-    advisoryReadOnly: false,
     lastReplyByAdvisor: {},
     lastReplyByModel: {},
     ...overrides,
@@ -310,6 +311,7 @@ describe("Message-anchored Aside", () => {
       asideOverrides: { turnCount: 1, latestPreview: "Partial..." },
     });
 
+    clickButton(app, "Expand");
     // While Perseus is streaming, advisor menu disables "Hand off to Perseus…".
     clickButton(app, "Perseus");
     const promoteDisabled = app.getByRole("menuitem", {
@@ -407,9 +409,8 @@ describe("Message-anchored Aside", () => {
       await Promise.resolve();
     });
 
-    expect(app.container.querySelector(".aside-collapsed")?.textContent).toContain(
-      "Handed off to Perseus",
-    );
+    expect(app.getByRole("button", { name: "Collapse" })).not.toBeNull();
+    expect(app.getByText("· Handed off to Perseus")).not.toBeNull();
   });
   it("renders identical aside card and dividers across live frames vs fresh init + workspace_messages snapshot", () => {
     const allen = adv("a1", "Allen");
@@ -460,6 +461,7 @@ describe("Message-anchored Aside", () => {
     doneTurn("r1b", "Laffey answer");
     doneTurn("r1a", "Perseus answer");
 
+    clickButton(liveApp, "Expand");
     const liveCardText = liveApp.container.querySelector(".aside-card")?.textContent;
     const liveAuthors = cardAuthors(liveApp.container);
 
@@ -484,6 +486,8 @@ describe("Message-anchored Aside", () => {
       ],
     });
 
+    expect(asideReplyEl(snapApp, "r1a")).toBeNull();
+    clickButton(snapApp, "Expand");
     const snapCardText = snapApp.container.querySelector(".aside-card")?.textContent;
     const snapAuthors = cardAuthors(snapApp.container);
 
@@ -496,40 +500,51 @@ describe("Message-anchored Aside", () => {
     "joined picker rows edit effort via set_effort, invite selects the new chip, and turn headers show model effort",
     { tags: ["fast"] },
     async () => {
-      const denia = presetAgent("adv-c", "Denia", "gemini-4-carbon", { effort: "medium" });
+      // Cache projections preserve model, effort and join order, not dropdown clicks.
+      const actions: string[] = [];
+      vi.spyOn(globalThis, "fetch").mockImplementation((url, init) => {
+        if (url === "api/telemetry") {
+          const batch = JSON.parse(init!.body as string) as TelemetryBatch;
+          actions.push(...batch.events.map(({ action }) => action));
+        }
+        return Promise.resolve(new Response(null, { status: 204 }));
+      });
+      const { parent, firstReply, joined, replyEffort } = asideEffort.live;
+      const first = presetAgent("adv", "Perseus", firstReply.model, firstReply);
+      const catalog = models.map((m) =>
+        m.id === "gemini-4-carbon" ? { ...m, id: joined.model } : m,
+      );
       const { app, aside } = bootAnchoredAside({
-        agents: [denia],
+        parentAgents: [presetAgent("a1", "Allen", parent.model, parent)],
+        agents: [first],
         messages: [
           uMsg("u1", "Review?", 100),
-          rMsg("r1", "adv-c", "Carbon take", 110, { replyTo: "u1" }),
+          rMsg("r1", first.id, "GPT take", 110, { replyTo: "u1" }),
         ],
-        asideOverrides: { turnCount: 2, latestPreview: "Carbon take" },
-        bootFields: { config: asideTestConfig() },
+        asideOverrides: { turnCount: 2, latestPreview: "GPT take" },
+        bootFields: { config: { ...asideTestConfig(catalog), telemetryEnabled: true } },
       });
 
+      clickButton(app, "Expand");
       // Subtle model · effort next to the advisor name in the turn header.
-      expect(app.container.querySelector(".aside-card")?.textContent).toContain("· medium");
+      expect(app.container.querySelector(".aside-card")?.textContent).toContain(
+        `· ${firstReply.effort}`,
+      );
 
       fireEvent.click(app.container.querySelector(".aside-card-body")!);
       clickButton(app, "Add or remove models");
       const popup = app.container.querySelector(".aside-model-popup")!;
       expect(popup).not.toBeNull();
 
-      // Joined row carries a real EffortSelect wired to set_effort on the aside.
-      const effortSelect = popup.querySelector<HTMLSelectElement>(
-        'select[aria-label="Reasoning effort for gemini 4 carbon"]',
-      )!;
-      expect(effortSelect).not.toBeNull();
-      fireEvent.change(effortSelect, { target: { value: "high" } });
-      expect(app.sock.frames("set_effort").at(-1)).toMatchObject({
-        workspaceId: "aside-1",
-        agentId: "adv-c",
-        effort: "high",
-      });
-
-      // Live rows stage locally first; the invite is sent only on Add, then
-      // the new advisor chip becomes selected.
-      clickButton(app, /gemini 4 hydrogen/i);
+      vi.stubGlobal("matchMedia", () => ({ matches: false }));
+      // Carbon originally replied at medium without an explicit level. Now
+      // it inherits high, but the user can still select medium before joining.
+      clickButton(app, /gemini 4 carbon/i);
+      const carbonEffort = () => app.getByLabelText("Reasoning effort for gemini 4 carbon");
+      expect(carbonEffort()).toHaveProperty("value", parent.effort);
+      advanceTime(5000);
+      expect(actions).not.toContain("aside.effort_override");
+      fireEvent.change(carbonEffort(), { target: { value: replyEffort } });
       expect(app.sock.frames("aside_invite")).toEqual([]);
       const confirmAdd = popup.querySelector<HTMLButtonElement>(".aside-model-confirm-add")!;
       expect(confirmAdd.textContent).toMatch(/^Add \S+$/);
@@ -537,9 +552,10 @@ describe("Message-anchored Aside", () => {
       const inviteFrame = app.sock.frames("aside_invite").at(-1)!;
       expect(inviteFrame).toMatchObject({
         asideId: "aside-1",
-        advisor: { model: "gemini-4-hydrogen" },
+        advisor: { model: joined.model, effort: replyEffort },
       });
-      const invited = presetAgent("adv-new", "Indomitable", "gemini-4-hydrogen");
+      // After routing to the other pool, the same joined row stays editable.
+      const invited = presetAgent("adv-new", "Allen", parent.model, { effort: replyEffort });
       await act(async () => {
         receive(app.sock, {
           type: "aside_result",
@@ -547,16 +563,26 @@ describe("Message-anchored Aside", () => {
           ok: true,
           asideId: "aside-1",
           newAgentId: "adv-new",
-          newAgentName: "Indomitable",
+          newAgentName: invited.name,
         });
         app.recv({
           type: "workspace_updated",
-          workspace: { ...aside, agents: [denia, invited] },
+          workspace: { ...aside, agents: [first, invited] },
         });
         await Promise.resolve();
       });
       const pressed = app.container.querySelector('.aside-scope-chip[aria-pressed="true"]');
-      expect(pressed?.textContent).toContain("gemini 4 hydrogen");
+      expect(pressed?.textContent).toContain("gemini 4 carbon");
+      fireEvent.change(carbonEffort(), { target: { value: parent.effort } });
+      expect(app.sock.frames("set_effort").at(-1)).toMatchObject({
+        workspaceId: aside.id,
+        agentId: invited.id,
+        effort: parent.effort,
+      });
+      advanceTime(5000);
+      expect(
+        actions.filter((action) => action.startsWith("aside.") || action === "agent.effort"),
+      ).toEqual(["aside.effort_override", "aside.invite", "agent.effort"]);
     },
   );
   type App = ReturnType<typeof bootProjectApp>;
@@ -579,12 +605,44 @@ describe("Message-anchored Aside", () => {
     return app;
   };
 
-  it("keeps a picked Gemini pool alias until deselected and offers forks on the parent model", () => {
+  it("sends the displayed default when the available Gemini pool lacks the parent level", () => {
+    const model = "antigravity-acp/gemini-4-neon";
+    const app = bootDraftPicker({
+      parentAgents: [
+        presetAgent("a1", "Allen", "google-ai-ultra/gemini-4-neon", { effort: "xhigh" }),
+      ],
+      bootFields: {
+        config: asideTestConfig([
+          modelOpt(model, "gemini 4 neon", "pi", {
+            effortLevels: ["low", "medium", "high"],
+            defaultEffort: "medium",
+          }),
+        ]),
+      },
+    });
+    clickButton(app, /gemini 4 neon/i);
+    expect(app.getByLabelText("Reasoning effort for gemini 4 neon")).toHaveProperty(
+      "value",
+      "medium",
+    );
+    fireEvent.change(app.getByPlaceholderText("Ask aside about this message..."), {
+      target: { value: "Review" },
+    });
+    clickButton(app, "Send");
+    expect(app.sock.frames("aside_send").at(-1)).toMatchObject({
+      advisors: [{ model, effort: "medium" }],
+    });
+  });
+
+  it("keeps one Lead row, selection and fork across a Gemini pool change despite a Laffey preset", () => {
     const presetModel = "antigravity-acp/gemini-4-neon";
     const parentModel = "google-ai-ultra/gemini-4-neon";
-    const allen = presetAgent("a1", "Allen", presetModel, { backend: "pi" });
+    const lead = presetAgent("a1", "Lead", presetModel, {
+      backend: "pi",
+      avatar: "avatars/Laffey.jpg",
+    });
     const { app } = bootAnchoredAside({
-      parentAgents: [allen],
+      parentAgents: [lead],
       history: [rMsg("m1", "a1", "Anchor", 100)],
       noAside: true,
       bootFields: {
@@ -593,20 +651,22 @@ describe("Message-anchored Aside", () => {
             modelOpt(presetModel, "gemini 4 neon (antigravity-acp)"),
             modelOpt(parentModel, "gemini 4 neon (google-ai-ultra)"),
           ]),
-          presets: [preset(allen.name, allen.color, presetModel)],
+          presets: [preset("Laffey", lead.color, presetModel)],
         },
       },
     });
 
     clickButton(app, "Ask aside");
-    clickButton(app, /gemini 4 neon.*Allen/);
-    app.recv({ type: "agent_updated", workspaceId: "w1", agent: { ...allen, model: parentModel } });
+    clickButton(app, /gemini 4 neon.*Lead/);
+    app.recv({ type: "agent_updated", workspaceId: "w1", agent: { ...lead, model: parentModel } });
     const picker = within(app.getByRole("region", { name: "Select aside models" }));
-    expect(picker.getAllByRole("button", { name: /gemini 4 neon/ })).toHaveLength(2);
+    expect(picker.getAllByRole("button", { name: /gemini 4 neon/ })).toHaveLength(1);
+    clickButton(app, "Fresh context. Switch to fork context");
+    expect(ctxLabel(app, "Lead")).toBe("fork");
     fireEvent.click(picker.getByRole("button", { name: /gemini 4 neon/, pressed: true }));
 
     const parentRow = picker.getByRole("button", { name: /gemini 4 neon/ });
-    expect(parentRow.textContent).toContain("Allen");
+    expect(parentRow.textContent).toContain("Lead");
     fireEvent.click(parentRow);
     clickButton(app, "Fresh context. Switch to fork context");
     expect(
@@ -614,12 +674,14 @@ describe("Message-anchored Aside", () => {
     ).toBeTruthy();
   });
 
-  it("sends a carried-forward Gemini reply using its original pool alias", () => {
+  it("keeps the prior alias and edits inherited effort", { tags: ["fast"] }, () => {
+    const { parent, advisor } = asideEffort.draft;
     const alias = "google-ai-ultra/gemini-4-carbon";
     const peer = "antigravity-acp/gemini-4-carbon";
     const app = bootDraftPicker({
       noAside: false,
       anchorId: "prior",
+      parentAgents: [presetAgent("a1", "Allen", parent.model, parent)],
       archivedAt: 123,
       agents: [presetAgent("adv", "Denia", alias)],
       asideOverrides: {
@@ -637,19 +699,26 @@ describe("Message-anchored Aside", () => {
         },
       },
       bootFields: {
-        config: asideTestConfig(
-          [peer, alias].map((id) =>
+        config: asideTestConfig([
+          ...[peer, alias].map((id) =>
             modelOpt(id, "gemini 4 carbon (" + id.split("/")[0] + ")", "pi", {
               effortLevels: ["low", "high"],
             }),
           ),
-        ),
+          modelOpt(advisor.model, "gemini 4 hydrogen", "pi", {
+            effortLevels: ["low", "medium", "high", "xhigh"],
+          }),
+        ]),
       },
     });
     clickButton(app, /gemini 4 carbon/i);
     fireEvent.change(app.getByLabelText("Reasoning effort for gemini 4 carbon"), {
       target: { value: "high" },
     });
+    clickButton(app, /gemini 4 hydrogen/i);
+    const effort = app.getByLabelText("Reasoning effort for gemini 4 hydrogen");
+    expect(effort).toHaveProperty("value", parent.effort);
+    fireEvent.change(effort, { target: { value: advisor.effort } });
     fireEvent.change(app.getByPlaceholderText("Ask aside about this message..."), {
       target: { value: "Continue review" },
     });
@@ -663,6 +732,7 @@ describe("Message-anchored Aside", () => {
           effort: "high",
           carryForward: true,
         },
+        advisor,
       ],
     });
   });
@@ -729,14 +799,13 @@ describe("Message-anchored Aside", () => {
       history: [rMsg("m1", "a1", "Anchor", 50), rMsg("m2", "a1", "Second anchor", 60)],
     });
 
-    // Archived aside starts collapsed by the local default rule; expanding
-    // it in a sealed project is local-only and sends no frame.
-    const collapsed = app.container.querySelector('.aside-collapsed[data-aside-id="aside-2"]')!;
-    expect(collapsed).not.toBeNull();
-    clickButton(app, "Expand");
+    // Both asides start collapsed; open the archived aside by its own control.
+    const collapsed = within(app.container.querySelector<HTMLElement>("#msg-m2")!.parentElement!);
+    fireEvent.click(collapsed.getByRole("button", { name: "Expand" }));
     expect(app.container.querySelector('.aside-card[data-aside-id="aside-2"]')).not.toBeNull();
 
     // Entering the live scope shows no + invite button while sealed.
+    clickButton(app, "Expand");
     fireEvent.click(
       app.container.querySelector('.aside-card[data-aside-id="aside-1"] .aside-card-body')!,
     );
@@ -769,11 +838,13 @@ describe("Message-anchored Aside", () => {
     });
     app.history("w2", [rMsg("mw2", "a1", "Away message", 60)]);
 
+    clickButton(app, "Expand");
     fireEvent.click(
       app.container.querySelector<HTMLButtonElement>('[id="aside-msg:r1"] .btn-quote')!,
     );
     expect(app.container.querySelector(".quote-bar-bundle")).not.toBeNull();
     expect(app.container.querySelector(".quote-bundle-chip-jump")?.tagName).toBe("BUTTON");
+    clickButton(app, "Collapse");
 
     const awayRow = [...app.container.querySelectorAll(".task-item")].find(
       (el) => el.querySelector(".task-name-text")?.firstChild?.textContent === "away-room",
@@ -855,6 +926,7 @@ describe("Message-anchored Aside", () => {
       asideOverrides: { turnCount: 3, latestPreview: "Perseus take" },
     });
 
+    clickButton(app, "Expand");
     const rows = [...app.container.querySelectorAll<HTMLElement>(".aside-turn-user")];
     expect(rows).toHaveLength(3);
     // Primary (u1a) is done, yet the queued sibling surfaces with a cancel.
@@ -874,6 +946,31 @@ describe("Message-anchored Aside", () => {
     // The aside cancel never touches the parent composer draft.
     expect(textarea.value).toBe("Parent draft");
   });
+  it(
+    "opens a collapsed anchor in live scope and keeps that expansion on reconnect",
+    { tags: ["fast"] },
+    () => {
+      const { app, parent, aside } = bootReconnectAside({ messagesLoaded: false });
+      expect(asideLoads(app.sock)).toHaveLength(0);
+      clickButton(app, "Expand");
+      expect(asideLoads(app.sock)).toHaveLength(1);
+      clickButton(app, "Collapse");
+      fireEvent.click(app.container.querySelector("#msg-m1 .btn-aside")!);
+      expect(app.container.querySelector(".aside-scope-strip")).not.toBeNull();
+      expect(app.getByRole("button", { name: "Collapse" })).not.toBeNull();
+
+      const next = reconnectSocket(app, parent, aside);
+      const reply = rMsg("reconnected", "adv1", "Reconnected reply", 110);
+      deliverRootPage((frame) => receive(next, frame), [rMsg("m1", "a1", "Anchor", 50)], {
+        asides: [asidePageFrame([reply])],
+      });
+      expect(app.getByText("Reconnected reply")).not.toBeNull();
+      clickButton(app, "Collapse");
+      expect(app.container.querySelector(".aside-scope-strip")).toBeNull();
+      expect(asideReplyEl(app, reply.id)).toBeNull();
+    },
+  );
+
   it("quote jump reissues its aside load after a socket drop mid-request and lands on reconnect", () => {
     // The anchor m1 is outside the loaded root page: no AsideCard is mounted
     // to fetch the aside, so only the pending jump can re-request it.
@@ -955,7 +1052,7 @@ describe("Message-anchored Aside", () => {
     const sentReq = app.sock.frames("aside_send").at(-1)!;
     const createdAside = workspace("aside-1", {
       agents: [adv("adv1", "Perseus", { avatar: "avatars/Perseus.jpg", model: "claude-opus-5-5" })],
-      aside: makeAsideInfo("w1", "m1", { advisoryReadOnly: true }),
+      aside: makeAsideInfo("w1", "m1"),
     });
 
     act(() => {
@@ -971,8 +1068,9 @@ describe("Message-anchored Aside", () => {
       await Promise.resolve();
     });
 
-    // Transitions to the live aside and retains the unconfirmed draft.
+    // Transitions to the expanded live aside and retains the unconfirmed draft.
     expect(app.container.querySelector(".aside-scope-strip")).not.toBeNull();
+    expect(app.getByRole("button", { name: "Collapse" })).not.toBeNull();
     expect(app.container.querySelector(".aside-model-popup")).toBeNull();
     expect(textarea.value).toBe("Unsent draft");
   });

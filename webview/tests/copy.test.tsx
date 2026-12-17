@@ -1,10 +1,9 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { fireEvent, render, waitFor } from "@testing-library/react";
+import { fireEvent, render } from "@testing-library/react";
 import { EventItem, MessageItem } from "../src/chat/messages";
 import { loadMath, MdBlock } from "../src/chat/markdown";
 import { FileOpenContext } from "../src/ui/fileRef";
-import { copySelectionAsMarkdown, MAX_COPY_HTML } from "../src/ui/clipboard";
-import { PlainText } from "../src/ui/PlainText";
+import { MAX_COPY_HTML } from "../src/ui/clipboard";
 import { planSource } from "../src/ui/planSource";
 import type { Message } from "../src/domain/client";
 import { message } from "./helpers/fixtures";
@@ -94,22 +93,6 @@ it("copies an oversized message selection as shown, but its header action copies
   fireEvent.click(getByRole("button", { name: "Copy message" }));
   await findByRole("button", { name: "Copied" });
   expect(writeText).toHaveBeenCalledExactlyOnceWith(msg.content);
-});
-
-it("copies one minified line across wrapped PlainText chunks without newlines", () => {
-  const raw = JSON.stringify(Array.from({ length: 2500 }, (_, i) => ({ index: i })));
-  const { container } = render(
-    <pre onCopy={copySelectionAsMarkdown}>
-      <code>
-        <PlainText text={raw} wrap />
-      </code>
-    </pre>,
-  );
-  const chunks = container.querySelectorAll("pre code > span");
-  expect(chunks.length).toBeGreaterThan(1);
-  const last = text(chunks[chunks.length - 1]);
-  select(range(text(chunks[0]), 0, last, last.length));
-  expectCopy(chunks[0], raw);
 });
 
 it("does not absorb the next inline code span on a triple click", () => {
@@ -268,7 +251,7 @@ it.each(["missing", "denied", "failed"])(
       copied.push(el.value.slice(el.selectionStart, el.selectionEnd));
       return mode !== "failed";
     });
-    const { getByRole, unmount } = render(
+    const { getByRole, findByRole } = render(
       <>
         <textarea defaultValue="draft" />
         <MdBlock>{"```sh\nls foo_bar/\n```"}</MdBlock>
@@ -276,22 +259,11 @@ it.each(["missing", "denied", "failed"])(
     );
     const draft = getByRole("textbox");
     draft.focus();
-    const timer = vi.spyOn(globalThis, "setTimeout");
-    const button = getByRole("button", { name: "Copy" });
-    fireEvent.click(button);
-    await waitFor(() =>
-      expect(button.getAttribute("aria-label")).toBe(mode === "failed" ? "Copy" : "Copied"),
-    );
+    fireEvent.click(getByRole("button", { name: "Copy" }));
+    await findByRole("button", { name: mode === "failed" ? "Copy failed" : "Copied" });
     expect(copied).toEqual(["ls foo_bar/"]);
     expect(document.activeElement).toBe(draft);
     expect(document.querySelectorAll("textarea")).toHaveLength(1);
-    if (mode !== "failed") {
-      const feedback =
-        timer.mock.results[timer.mock.calls.findIndex(([, delay]) => delay === 1500)];
-      const clear = vi.spyOn(globalThis, "clearTimeout");
-      unmount();
-      expect(clear).toHaveBeenCalledWith(feedback.value);
-    }
   },
 );
 

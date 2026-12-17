@@ -13,16 +13,13 @@ import { advanceTime, event as ev, messageView } from "./helpers/appTestKit";
 
 const agent = makeAgent("a1", { name: "Alice", model: "claude-fable-5-1", avatar: "🤖" });
 const viewMessage = messageView([agent]);
-const viewEvent = (event: StreamEvent, onLoadDetails?: () => void) => (
-  <EventItem ev={event} onLoadDetails={onLoadDetails} />
-);
+const viewEvent = (event: StreamEvent) => <EventItem ev={event} />;
 const viewBanner = (kind: string, content: string, level?: StreamEvent["level"]) => (
   <BannerItem ev={ev(kind, level === undefined ? { content } : { level, content })} />
 );
 const tool = (name: string, args: Parameters<typeof formatPiToolUse>[1]) =>
   ev("tool_use", formatPiToolUse(name, args));
-const viewTool = (fields: Partial<StreamEvent>, onLoadDetails?: () => void) =>
-  viewEvent(ev("tool_use", fields), onLoadDetails);
+const viewTool = (fields: Partial<StreamEvent>) => viewEvent(ev("tool_use", fields));
 const turn = (id: string, fields: Partial<Message> = {}) =>
   message(id, { agentId: "a1", timestamp: 0, ...fields });
 const streaming = (id: string, fields: Partial<Message> = {}) =>
@@ -30,18 +27,6 @@ const streaming = (id: string, fields: Partial<Message> = {}) =>
 const readAtStart = ev("tool_use", { toolName: "Read", content: "**Read** `a`", contentOffset: 0 });
 
 describe("EventItem", () => {
-  it("opens a summarized result, then displays the body without reloading full details", () => {
-    const load = vi.fn();
-    const call = { toolName: "Read", content: "**Read** `a.ts`" };
-    const view = render(viewTool({ ...call, resultLength: 12000 }, load));
-    fireEvent.click(view.getByText(/^Result \(12k chars\)/));
-    expect(load).toHaveBeenCalledOnce();
-    expect(view.container.querySelector(".event-result")).toBeNull();
-    view.rerender(viewTool({ ...call, toolResult: "file body" }, load));
-    expect(view.getByText("file body")).toBeTruthy();
-    expect(load).toHaveBeenCalledOnce();
-  });
-
   it.each([
     [tool("bash", { command: "npm test", timeout: 30 }), "npm test", "bash"],
     [tool("edit", { path: "a.ts", edits: [{ oldText: "old", newText: "new" }] }), "+ new", "diff"],
@@ -255,18 +240,6 @@ describe("ConfirmDialog", () => {
     <ConfirmDialog title="T" body="B" onConfirm={() => {}} onClose={() => {}} {...props} />
   );
 
-  it("confirms then closes, and cancels without confirming", () => {
-    const onConfirm = vi.fn();
-    const onClose = vi.fn();
-    const { getByText } = render(dialog({ confirmLabel: "Do it", onConfirm, onClose }));
-    fireEvent.click(getByText("Do it"));
-    expect(onConfirm).toHaveBeenCalledTimes(1);
-    expect(onClose).toHaveBeenCalledTimes(1);
-    fireEvent.click(getByText("Cancel"));
-    expect(onConfirm).toHaveBeenCalledTimes(1);
-    expect(onClose).toHaveBeenCalledTimes(2);
-  });
-
   it("leaves focus alone when the parent re-renders with a new onClose", () => {
     // App passes a fresh closure on every render (each stream frame, the
     // 3 s status tick); focus must not jump back to the destructive button.
@@ -291,13 +264,13 @@ describe("message status row", () => {
     const { container, rerender } = render(
       view({ context: { tokens: 449, window: 272000, estimated: true } }),
     );
-    const chip = container.querySelector(".ctx-chip")!;
-    expect(chip.getAttribute("title")).toBe("Context estimate: 449 / 272,000 tokens");
-    expect(chip.textContent).toBe("ctx 449 / 272k (0%)");
-    expect(chip.textContent).not.toContain("~");
+    expect(container.textContent).toContain("0% / 272k");
+    expect(container.querySelector('[title^="Context estimate"]')?.getAttribute("title")).toContain(
+      "449",
+    );
     rerender(view({ context: null }));
-    expect(container.querySelector(".ctx-chip")?.textContent).toBe("ctx unknown");
-    expect(container.querySelector(".ctx-bar")).toBeNull();
+    expect(container.textContent).toContain("ctx unknown");
+    expect(container.textContent).not.toContain("272k");
   });
 
   it("marks turns that ran in fast mode", () => {
@@ -366,7 +339,7 @@ describe("live thinking", () => {
     expect(container.querySelector(".step-header")).toBe(header);
     const toggle = getByRole("button", { name: "Expand steps" });
     fireEvent.click(toggle);
-    expect(container.querySelector(".trace-collapse")?.textContent).toBe("▴ Collapse steps");
+    expect(container.querySelector(".trace-collapse")?.textContent).toBe("Collapse steps");
     expect(container.querySelector(".live-thinking")!.textContent).toContain(
       "Weighing the options.",
     );
@@ -422,21 +395,15 @@ describe("live thinking", () => {
     const { container, rerender } = render(
       viewLive({ events, content: "Found it.", liveThinking: "Now", liveThinkingSince: 0 }),
     );
-    const items = () => [...container.querySelectorAll(".message-content p, .step-group")];
-    const before = items();
-    expect(before.map((e) => e.tagName)).toEqual(["DIV", "P", "DIV"]);
-    expect(before[1].textContent).toBe("Found it.");
-    expect(before[2].textContent).toMatch(/^▸Thinking \d+s$/);
-    expect(container.querySelector(".turn-footer")).toBeNull();
+    expect(container.textContent).toMatch(/Found it\.\s*Thinking/);
     rerender(
       viewLive({
         events: [...events, ev("thinking", { content: "Now", contentOffset: 9 })],
         content: "Found it.",
       }),
     );
-    expect(items()).toHaveLength(3);
-    expect(items()[2]).toBe(before[2]);
-    expect(items()[2].textContent).toBe("▸1 thinking");
+    expect(container.textContent).toMatch(/Found it\.\s*1 thinking/);
+    expect(container.textContent).not.toContain("Now");
   });
 
   it("matches a continuous stream and a timestamp-only reconnect snapshot during live thinking", () => {

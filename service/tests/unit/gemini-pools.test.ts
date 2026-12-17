@@ -52,8 +52,16 @@ it("selects only catalogued shared models by priority, readiness and the Gemini 
     changed: () => {},
   });
   expect(router.catalogKnown).toBe(false);
+  for (const id of ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"]) {
+    const acpModel = `${agy}/${id}`;
+    const ultraModel = `${ultra}/${id}`;
+    router.setModels([{ id: acpModel }, { id: ultraModel }]);
+    expect(router.select(ultraModel)).toEqual({ model: acpModel });
+    ready = false;
+    expect(router.select(ultraModel)).toEqual({ model: ultraModel });
+    ready = true;
+  }
   router.setModels(models);
-  expect(router.select(u)).toEqual({ model: a });
   priority = [ultra, agy];
   expect(router.select(a)).toEqual({ model: u });
   ready = false;

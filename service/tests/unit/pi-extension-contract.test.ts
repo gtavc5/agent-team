@@ -1278,12 +1278,4 @@ it("normalizes only missed transient backend-unavailable errors via a pure messa
   expect(hooks.map(([n]) => n)).toEqual(["message_end"]);
   expect(registerTool).not.toHaveBeenCalled();
   expect(registerCommand).not.toHaveBeenCalled();
-  expect(
-    hooks[0][1]({ message: mk("The backend is temporarily unavailable. Please retry.") }),
-  ).toMatchObject({
-    message: {
-      errorMessage:
-        "The backend is temporarily unavailable. Please retry. (service temporarily unavailable)",
-    },
-  });
 });

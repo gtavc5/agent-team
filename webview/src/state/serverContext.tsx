@@ -1,4 +1,5 @@
 import { setServerLanguage } from "../ui/i18n";
+import { logicalModelKey } from "../../../shared/models";
 import {
   createContext,
   useCallback,
@@ -192,7 +193,7 @@ export function usePriorAsideHints(
     for (const a of s.asides) {
       if (a.aside?.parentWorkspaceId !== parentWorkspaceId || a.id === excludeAsideId) continue;
       for (const [modelId, reply] of Object.entries(a.aside.lastReplyByModel ?? {})) {
-        const key = (reply.model || modelId).trim();
+        const key = logicalModelKey((reply.model || modelId).trim());
         if (!key) continue;
         const prev = hints[key];
         if (!prev || reply.timestamp >= prev.timestamp) {

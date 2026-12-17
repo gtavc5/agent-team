@@ -145,7 +145,7 @@ describe("Sidebar and groups localization", () => {
     expect(screen.getByTitle("在 clice 中新建会话")).toBeTruthy();
     expect(screen.getByTitle("归档 clice 及其会话")).toBeTruthy();
     expect(screen.getByRole("button", { name: "归档 clice 及其会话" })).toBeTruthy();
-    expect(screen.getByTitle("2 个已更改文件，领先 1 个提交")).toBeTruthy();
+    expect(screen.getByTitle("feat/i18n: 2 个已更改文件，领先 1 个提交")).toBeTruthy();
     expect(screen.getByText("隔离")).toBeTruthy();
     expect(screen.getByText("轮到你")).toBeTruthy();
     expect(screen.queryByTitle("1 个等待你回复")).toBeNull();

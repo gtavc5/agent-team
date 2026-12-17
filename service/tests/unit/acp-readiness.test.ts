@@ -42,15 +42,21 @@ function runtime(version: string) {
   return file;
 }
 it("requires an installed agy even for API keys", () => {
-  expect(inspectAcpRuntime({ ...env, GEMINI_API_KEY: "key" }).error).toContain("1.5.28");
+  expect(inspectAcpRuntime({ ...env, GEMINI_API_KEY: "key" }).error).toContain("1.5.30");
 });
-it.skipIf(process.platform === "win32").each(["1.5.27", "1.4.99", "1.5.28-beta", "unknown"])(
+it
+  .skipIf(process.platform === "win32")
+  .each(["1.5.27", "1.5.28", "1.5.29", "1.4.99", "1.5.30-beta", "unknown"])(
   "rejects agy %s",
   (version) => {
     runtime(version);
-    expect(inspectAcpRuntime(env).error).toContain("1.5.28");
+    expect(inspectAcpRuntime(env).error).toContain("1.5.30");
   },
 );
+it.skipIf(process.platform === "win32")("accepts the minimum agy release", () => {
+  runtime("1.5.30");
+  expect(inspectAcpRuntime({ ...env, GEMINI_API_KEY: "key" }).ready).toBe(true);
+});
 it("retains private refreshes, invalidates on email or refresh-token changes, and propagates logout", () => {
   login();
   const original = syncAgyLogin(home, env);
@@ -124,6 +130,11 @@ it("uses static private configuration and passes binding credentials only to the
   expect(launch.env).toMatchObject({ ...bridge, GEMINI_HOME: home });
   expect(launch.nativeCli.args).toContain("--dangerously-skip-permissions");
   expect(agyLaunch(session, "default").env.YAAT_MCP_BRIDGE_TOKEN).toBeUndefined();
+  vi.stubEnv("YAAT_READ_ONLY", "1");
+  onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+  expect(agyLaunch(session, "default", bridge).env.YAAT_READ_ONLY).toBe("1");
   const config = path.join(home, "config");
   const mcp = fs.readFileSync(path.join(config, "mcp_config.json"), "utf8");
   const hooks = fs.readFileSync(path.join(config, "hooks.json"), "utf8");
@@ -133,7 +144,11 @@ it("uses static private configuration and passes binding credentials only to the
         command: process.execPath,
         args: [path.join(dist, "agy-mcp-stdio.mjs")],
         timeoutSeconds: 1800,
-        tools: { pi_panel_tool: { eager: true } },
+        tools: {
+          pi_panel_tool: { eager: true },
+          pi_web_search: { eager: true },
+          pi_fetch_content: { eager: true },
+        },
       },
     },
   });

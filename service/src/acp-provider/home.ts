@@ -54,7 +54,7 @@ export function prepareAgy(signal?: AbortSignal) {
 }
 export type AgySession = ReturnType<typeof prepareAgy>;
 
-export function agyLaunch(session: AgySession, mode: PermissionMode, bridge?: NodeJS.ProcessEnv) {
+export function agyLaunch(session: AgySession, mode: PermissionMode, childEnv?: NodeJS.ProcessEnv) {
   const { command, home } = session;
   const args = ["acp", "--app-data-dir", ACP, "--gemini-dir", home];
   if (nativeAgyPermissionPolicy(mode).skipPermissions) args.push("--dangerously-skip-permissions");
@@ -62,5 +62,5 @@ export function agyLaunch(session: AgySession, mode: PermissionMode, bridge?: No
   delete env.YAAT_MCP_BRIDGE_URL;
   delete env.YAAT_MCP_BRIDGE_TOKEN;
   if (env.AGY_ACP_CCPA_BASE_URL) args.push("--cloud_code_endpoint", env.AGY_ACP_CCPA_BASE_URL);
-  return { nativeCli: { command, args }, env: { ...env, ...bridge } };
+  return { nativeCli: { command, args }, env: { ...env, ...childEnv } };
 }

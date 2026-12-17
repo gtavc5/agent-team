@@ -15,7 +15,6 @@ import type {
   AsidePersonaResolution,
   AsideQuoteSource,
   AsideState,
-  ReadOnlyEnforcement,
   ResolvedAsidePersona,
 } from "../../../shared/aside";
 import type { UiDialogRequest as WireDialog } from "../../../shared/ui-dialog";
@@ -62,7 +61,6 @@ export type {
   AsidePersonaResolution,
   AsideQuoteSource,
   AsideState,
-  ReadOnlyEnforcement,
   ResolvedAsidePersona,
 };
 export type { OutputSpeed, OutputSpeedBasis } from "../../../shared/output-speed";

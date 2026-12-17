@@ -1,5 +1,7 @@
 import { useT } from "../ui/i18n/chat";
 import { useEffect, useId, useRef, useState } from "react";
+import { exitPopup } from "../ui/useExitMotion";
+import { Icon } from "../ui/Icon";
 import type { ScheduledMessage } from "../../../shared/schedule";
 import { formatNextScheduleTime, formatScheduleTime } from "./scheduleTime";
 import type { AgentInfo, ScheduleAction } from "../domain/client";
@@ -76,9 +78,7 @@ export function SchedulePopover({
           tr("scheduleUnsent", { count: schedules.length })
         ) : (
           <>
-            <span className="composer-schedule-icon" aria-hidden="true">
-              ⏰
-            </span>
+            <Icon name="clock" />
             <span className="composer-schedule-time">
               {hasNext ? formatNextScheduleTime(nextRunAt) : schedules.length}
             </span>
@@ -89,7 +89,13 @@ export function SchedulePopover({
         )}
       </button>
       {open && (
-        <div id={id} className="schedule-popover" role="group" aria-label={tr("scheduleList")}>
+        <div
+          ref={exitPopup}
+          id={id}
+          className="schedule-popover"
+          role="group"
+          aria-label={tr("scheduleList")}
+        >
           <ul className="schedule-list">
             {schedules.map((schedule) => {
               const { id, status, trigger, text, agentId } = schedule;

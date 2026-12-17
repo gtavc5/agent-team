@@ -1,4 +1,5 @@
 import type { Backend } from "../config/presets";
+import type { PiSubagentsDelegation } from "../config/config";
 import type {
   ScheduleToolAction,
   StreamEvent as SharedStreamEvent,
@@ -169,6 +170,12 @@ export interface SessionConfig {
   piPackages?: string[];
   piExcludePackages?: string[];
   piOffline?: boolean;
+  piWebResearch?: boolean | "auto";
+  piSubagents?: {
+    delegation?: PiSubagentsDelegation;
+    advertise?: readonly string[];
+  };
+  piPresetModels?: readonly string[];
   piAcpBindingIdleMs?: number;
   idleRetireSeconds?: number;
   piBinary?: string;

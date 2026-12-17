@@ -3,6 +3,7 @@ import { MAX_PEER_RELAY_HOPS } from "../../../shared/room-targets";
 import { useT } from "../ui/i18n/chat";
 import type { AgentInfo } from "../domain/client";
 import { formatRunTime, formatTokens, formatTokensPerSecond } from "../ui/format";
+import { ContextRing, contextPercent } from "../ui/ContextRing";
 import { AgentAvatar } from "../workspace/avatar";
 import { shortModel } from "../workspace/models";
 import { agentNameColor } from "../workspace/agents";
@@ -60,15 +61,17 @@ export function AgentHeading({
 // agent message header. Thinking time and tokens show on the blocks in the steps.
 export function MessageStatus({
   msg: { effort, fast, context: ctx, outputSpeed, discussion },
+  onOpenContext,
 }: {
+  onOpenContext?: () => void;
   msg: Pick<Message, "effort" | "fast" | "context" | "outputSpeed" | "discussion">;
 }) {
   const tr = useT();
   const speed = outputSpeed && outputSpeed.tps > 0 ? outputSpeed : null;
   if (!effort && !fast && ctx === undefined && !speed && !discussion) return null;
-  const pct =
-    ctx && ctx.window > 0 ? Math.min(100, Math.round((ctx.tokens / ctx.window) * 100)) : null;
+  const pct = contextPercent(ctx);
   const tone = pct == null ? "" : pct >= 90 ? " ctx-high" : pct >= 70 ? " ctx-warn" : "";
+  const Chip = onOpenContext ? "button" : "span";
   const speedTps = speed ? formatTokensPerSecond(speed.tps) : null;
   const speedTitle =
     speed && speedTps
@@ -110,22 +113,26 @@ export function MessageStatus({
       )}
       {ctx === null && <span className="status-chip ctx-chip">{tr("contextUnknown")}</span>}
       {ctx && pct != null && (
-        <span
+        <Chip
           className={`status-chip ctx-chip${tone}`}
           title={tr(ctx.estimated ? "contextEstimate" : "context", {
             tokens: ctx.tokens.toLocaleString(),
             window: ctx.window.toLocaleString(),
           })}
-        >
-          <span className="ctx-bar">
-            <span className="ctx-bar-fill" style={{ width: `${pct}%` }} />
-          </span>
-          {tr("contextChip", {
-            tokens: `${formatTokens(ctx.tokens)}`,
-            window: formatTokens(ctx.window),
-            pct,
+          {...(onOpenContext && {
+            type: "button" as const,
+            onClick: onOpenContext,
+            "aria-label": tr("openContext", {
+              pct,
+              window: formatTokens(ctx.window),
+            }),
           })}
-        </span>
+        >
+          <ContextRing percent={pct} />
+          <span>
+            <strong>{pct}%</strong> / {formatTokens(ctx.window)}
+          </span>
+        </Chip>
       )}
       {speed && speedTps && (
         <span className="status-chip speed-chip" title={speedTitle}>

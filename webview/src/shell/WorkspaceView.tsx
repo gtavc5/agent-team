@@ -19,6 +19,7 @@ import { ColdHistoryHint, HistoryHint } from "../chat/HistoryHint";
 import type { AsideJumpTarget } from "../chat/MessageActions";
 import { DiagramCacheScope } from "../chat/diagramCache";
 import { LocalDayProvider } from "../chat/localDay";
+import { ImagePathContext } from "../chat/markdown";
 import { MessageBoundary, MessageItem, workerReportPrefix } from "../chat/messages";
 import { SubagentTraceContext } from "../chat/subagentTrace";
 import { TranscriptChoiceScope, type TranscriptChoices } from "../chat/transcriptChoices";
@@ -64,7 +65,7 @@ import {
 import { inactiveTranscriptBytes } from "../state/transcriptRetention";
 import { Icon } from "../ui/Icon";
 import { installMacCtrlClipboard } from "../ui/clipboard";
-import { FileOpenContext } from "../ui/fileRef";
+import { FileOpenContext, workspaceRawUrl } from "../ui/fileRef";
 import { formatRelative } from "../ui/format";
 import { recordTelemetry } from "../ui/telemetry";
 import { telemetryTarget } from "../ui/telemetryEvents";
@@ -75,6 +76,36 @@ import { LazyOverlay } from "../workspace/LazyOverlay";
 import { ReportSwitch } from "../workspace/ReportSwitch";
 import { agentState, isAgentActive, pillLabel } from "../workspace/agents";
 import { AgentAvatar } from "../workspace/avatar";
+
+// File links and images share the source workspace of a forwarded report.
+// Asides inherit the parent scope: the file API looks up root workspaces.
+function TranscriptFiles({
+  wsId,
+  open,
+  children,
+}: {
+  wsId: string | null;
+  open: ReturnType<typeof useWorkspacePanels>["fileOpener"];
+  children: ReactNode;
+}) {
+  // A deleted sender has no local base. Never load a same-named file from
+  // the recipient or let an unknown workspace fall back to the host home.
+  const openFile = useMemo(() => wsId && open(wsId), [open, wsId]);
+  const resolveImage = useCallback(
+    (path: string) => (wsId ? workspaceRawUrl(wsId, path) : ""),
+    [wsId],
+  );
+  const scoped = (
+    <ImagePathContext.Provider value={resolveImage}>{children}</ImagePathContext.Provider>
+  );
+  return openFile ? (
+    <FileOpenContext.Provider value={openFile}>{scoped}</FileOpenContext.Provider>
+  ) : (
+    scoped
+  );
+}
+
+const MAX_EXPANDED_ASIDES = 256;
 
 export type SwitchAction = "workspace.switch" | "workspace.sidebar_switch" | null;
 
@@ -438,24 +469,44 @@ export const WorkspaceView = memo(function WorkspaceView({
   // A workspace switch used to remount and reset every fold.
   // oxlint-disable-next-line react/exhaustive-deps
   const transcriptChoices = useMemo((): TranscriptChoices => new Map(), [activeWs?.id]);
+  // Remember only card expansion for this tab; tool and turn folds still
+  // belong to the current transcript, not to the tab-wide memory.
+  const [expandedAsideIds, setExpandedAsideIds] = useState(() => new Set<string>());
+  const setAsideExpanded = useCallback((asideId: string, expanded: boolean) => {
+    setExpandedAsideIds((prev) => {
+      if (prev.has(asideId) === expanded) return prev;
+      const next = new Set(prev);
+      if (expanded) {
+        next.add(asideId);
+        if (next.size > MAX_EXPANDED_ASIDES) {
+          for (const oldestId of next) {
+            next.delete(oldestId);
+            break;
+          }
+        }
+      } else {
+        next.delete(asideId);
+      }
+      return next;
+    });
+  }, []);
   const [asideExpandSignal, setAsideExpandSignal] = useState<{
     asideId: string;
     rev: number;
   } | null>(null);
-  // Synchronously force-expand and unfold an aside (local collapse state
-  // only): write its choice keys and bump the signal so the memoized card
-  // re-renders and adopts the map values. Loading an unloaded aside is owned
-  // by the pending jump / the opened card, so this never duplicates it.
+  // Opening an anchor or jumping also reveals earlier turns in this
+  // workspace. Bump the signal so the memoized card adopts the fold choice
+  // even when it was already expanded.
   const forceExpandAside = useCallback(
     (asideId: string) => {
       const aside = client.getState().asides.find((a) => a.id === asideId);
       const anchorMessageId = aside?.aside?.anchorMessageId;
       if (!anchorMessageId) return;
-      transcriptChoices.set(`${anchorMessageId}/aside:${asideId}/collapsed`, false);
+      setAsideExpanded(asideId, true);
       transcriptChoices.set(`${anchorMessageId}/aside:${asideId}/foldOpen`, true);
       setAsideExpandSignal((prev) => ({ asideId, rev: (prev?.rev ?? 0) + 1 }));
     },
-    [client, transcriptChoices],
+    [client, setAsideExpanded, transcriptChoices],
   );
 
   const workspaceAsides = useWorkspaceAsides(activeWsId);
@@ -533,6 +584,11 @@ export const WorkspaceView = memo(function WorkspaceView({
   const draftAnchorMessageId = asideScope?.kind === "draft" ? asideScope.anchorMessageId : null;
   const scopedAsideIdRef = useRef(scopedAsideId);
   scopedAsideIdRef.current = scopedAsideId;
+
+  // Covers explicit scope entry and a draft adopted by a newly created aside.
+  useLayoutEffect(() => {
+    if (scopedAsideId) setAsideExpanded(scopedAsideId, true);
+  }, [scopedAsideId, setAsideExpanded]);
 
   // Reconcile the composer aside scope against every new snapshot of the
   // parent's asides: exit when a live aside disappears, adopt a live aside
@@ -698,6 +754,7 @@ export const WorkspaceView = memo(function WorkspaceView({
     openRawView,
     closeRawView,
     togglePanel,
+    openContext,
     hidePanel,
     hidePanelOnPhone,
     revealComposer,
@@ -899,7 +956,7 @@ export const WorkspaceView = memo(function WorkspaceView({
                   </span>
                 </button>
               </div>
-              <div className="workspace-info-bar">
+              <div className="chat-meta-zone">
                 <span className="ws-info-item ws-info-cwd" title={activeWs.cwd}>
                   <Icon name="folder" />
                   <span className="ws-info-path">
@@ -926,12 +983,13 @@ export const WorkspaceView = memo(function WorkspaceView({
                 activeWs.archivedAt == null &&
                 activeWs.projectLink?.role !== "lead" ? (
                   <button
-                    className="btn-ghost ws-archive-btn"
+                    className="ws-archive-btn"
+                    aria-label={tr("archiveWorkspaceLabel")}
                     title={tr("archiveTitle")}
                     disabled={isAnyRunning}
                     onClick={() => client.archiveWorkspace(activeWs.id)}
                   >
-                    {tr("archive")}
+                    <Icon name="archive" />
                   </button>
                 ) : null}
               </div>
@@ -973,239 +1031,250 @@ export const WorkspaceView = memo(function WorkspaceView({
                   if (event.target.matches(".chat-input")) hidePanelOnPhone();
                 }}
               >
-                <div
-                  className="messages chat-lane"
-                  ref={messagesContainerRef}
-                  onScroll={onMessagesScrollTrack}
-                  onKeyDown={transcript.tabAcrossWindow}
-                >
+                <div className="chat-lane">
                   <div
-                    className="messages-content"
-                    ref={transcript.content}
-                    data-inactive-transcript-bytes={inactiveTranscriptBytes(
-                      [...client.getState().workspaces, ...client.getState().asides],
-                      activeWsId,
-                    )}
-                    data-loaded-messages={
-                      activeWs.messagesLoaded ? transcriptMessages.length : undefined
-                    }
+                    className="messages"
+                    ref={messagesContainerRef}
+                    onScroll={onMessagesScrollTrack}
+                    onKeyDown={transcript.tabAcrossWindow}
                   >
-                    <SubagentTraceContext.Provider value={traceConnection}>
-                      <FileOpenContext.Provider value={fileOpener(activeWs.id)}>
-                        <LocalDayProvider>
-                          {(() => {
-                            const msgs = activeWs.messages;
-                            const total = msgs.length;
-                            if (!activeWs.messagesLoaded) {
-                              if (total === 0 && connected && snapshotReady && !hasError) {
-                                // Do not mount an eager hint before the request's layout effect.
-                                if (
-                                  coldPage?.id !== activeWs.id ||
-                                  coldPage.epoch !== connectionEpoch
-                                )
-                                  return null;
-                                if (coldPage.pending)
-                                  return (
-                                    <ColdHistoryHint key={`${activeWs.id}:${connectionEpoch}`} />
-                                  );
+                    <div
+                      className="messages-content"
+                      ref={transcript.content}
+                      data-inactive-transcript-bytes={inactiveTranscriptBytes(
+                        [...client.getState().workspaces, ...client.getState().asides],
+                        activeWsId,
+                      )}
+                      data-loaded-messages={
+                        activeWs.messagesLoaded ? transcriptMessages.length : undefined
+                      }
+                    >
+                      <SubagentTraceContext.Provider value={traceConnection}>
+                        <TranscriptFiles wsId={activeWs.id} open={fileOpener}>
+                          <LocalDayProvider>
+                            {(() => {
+                              const msgs = activeWs.messages;
+                              const total = msgs.length;
+                              if (!activeWs.messagesLoaded) {
+                                if (total === 0 && connected && snapshotReady && !hasError) {
+                                  // Do not mount an eager hint before the request's layout effect.
+                                  if (
+                                    coldPage?.id !== activeWs.id ||
+                                    coldPage.epoch !== connectionEpoch
+                                  )
+                                    return null;
+                                  if (coldPage.pending)
+                                    return (
+                                      <ColdHistoryHint key={`${activeWs.id}:${connectionEpoch}`} />
+                                    );
+                                }
+                                return (
+                                  <HistoryHint
+                                    hasMore={false}
+                                    loading={false}
+                                    loaded={false}
+                                    count={0}
+                                  />
+                                );
                               }
+                              if (total === 0) {
+                                return (
+                                  <div className="empty-state">
+                                    {activeWs.agents.length === 0
+                                      ? tr("addAgentStart")
+                                      : tr("sendMessageStart")}
+                                  </div>
+                                );
+                              }
+                              let next = 0;
+                              const spacer = (before: number, after: number) =>
+                                before < after ? (
+                                  <div
+                                    key={`space-${before}`}
+                                    aria-hidden="true"
+                                    style={{
+                                      height:
+                                        transcript.geometry.offsets[after] -
+                                        transcript.geometry.offsets[before],
+                                      overflowAnchor: "none",
+                                    }}
+                                  />
+                                ) : null;
                               return (
-                                <HistoryHint
-                                  hasMore={false}
-                                  loading={false}
-                                  loaded={false}
-                                  count={0}
-                                />
-                              );
-                            }
-                            if (total === 0) {
-                              return (
-                                <div className="empty-state">
-                                  {activeWs.agents.length === 0
-                                    ? tr("addAgentStart")
-                                    : tr("sendMessageStart")}
-                                </div>
-                              );
-                            }
-                            let next = 0;
-                            const spacer = (before: number, after: number) =>
-                              before < after ? (
-                                <div
-                                  key={`space-${before}`}
-                                  aria-hidden="true"
-                                  style={{
-                                    height:
-                                      transcript.geometry.offsets[after] -
-                                      transcript.geometry.offsets[before],
-                                    overflowAnchor: "none",
-                                  }}
-                                />
-                              ) : null;
-                            return (
-                              <>
-                                <HistoryHint
-                                  hasMore={!!activeWs.hasMore}
-                                  loading={!!activeWs.loadingOlder}
-                                  loaded
-                                  count={total}
-                                />
-                                <DiagramCacheScope workspaceId={activeWs.id}>
-                                  {transcript.indices.flatMap((i) => {
-                                    const gap = spacer(next, i);
-                                    next = i + 1;
-                                    const msg = msgs[i];
-                                    const prev = i > 0 ? msgs[i - 1] : null;
-                                    const compact =
-                                      !!prev &&
-                                      msg.kind === "agent" &&
-                                      prev.kind === "agent" &&
-                                      !!msg.turnId &&
-                                      msg.turnId === prev.turnId;
-                                    const nextMsg = msgs[i + 1];
-                                    const isTurnTail = !(
-                                      nextMsg &&
-                                      msg.kind === "agent" &&
-                                      nextMsg.kind === "agent" &&
-                                      msg.turnId &&
-                                      nextMsg.turnId === msg.turnId
-                                    );
-                                    const item = (
-                                      <MessageItem
-                                        user={user}
-                                        msg={msg}
-                                        agents={
-                                          msg.status === "streaming" ||
-                                          msg.pendingDelivery === "starting" ||
-                                          (msg.status === "queued" && msg.canPromote === true)
-                                            ? activeWs.agents
-                                            : settledAgents
-                                        }
-                                        workerAgent={
-                                          msg.kind === "user" &&
-                                          msg.from?.role === "worker" &&
-                                          workerReportPrefix(msg.content)
-                                            ? workerAgents.get(msg.from.workspaceId)
-                                            : undefined
-                                        }
-                                        compact={compact}
-                                        highlight={msg.id === highlightMsgId}
-                                        asideAnchored={draftAnchorMessageId === msg.id}
-                                        hasReply={repliedInputIds.has(msg.id)}
-                                        onStartingRow={onStartingRow}
-                                        onQuote={draftStore.handleQuote}
-                                        onAside={!projectSealed ? handleOpenAside : undefined}
-                                        workspaceId={activeWs.id}
-                                        onJumpToMessage={jumpToMessageInActiveWs}
-                                        onJumpToWorkspaceMessage={
-                                          workspaceIds.has(msg.forwardRef?.workspaceId ?? "")
-                                            ? jumpToWorkspaceMessage
-                                            : undefined
-                                        }
-                                        onJumpToAside={jumpToAside}
-                                        onCancelSubagent={onCancelSubagent}
-                                        onCancelQueued={draftStore.onCancelQueued}
-                                        onSteerQueued={
-                                          msg.status === "queued" && connected && snapshotReady
-                                            ? client.steerQueued
-                                            : undefined
-                                        }
-                                        steerPending={
-                                          msg.status === "queued" &&
-                                          pendingSteers.has(steerKey(activeWs.id, msg.id))
-                                        }
-                                        composerHasDraft={draftStore.composerHasDraft}
-                                        onLoadDetails={onLoadDetails}
-                                        onOpenWorkspace={openWorkspace}
-                                        onMentionAgent={
-                                          projectSealed ? undefined : draftStore.handleMentionAgent
-                                        }
-                                        isTurnTail={isTurnTail}
-                                        onOpenRaw={openRawView}
-                                      />
-                                    );
-                                    const from = msg.from?.workspaceId;
-                                    const anchoredAside = asideByAnchor.get(msg.id);
-                                    return [
-                                      gap,
-                                      <div
-                                        key={`${activeWs.id}/${msg.id}`}
-                                        data-transcript-row={`msg-${msg.id}`}
-                                        data-window-first={
-                                          i === transcript.range.start || undefined
-                                        }
-                                        data-window-last={
-                                          i === transcript.range.end - 1 || undefined
-                                        }
-                                        style={{ display: "flow-root" }}
-                                      >
-                                        <TranscriptChoiceScope
-                                          id={msg.id}
-                                          choices={transcriptChoices}
+                                <>
+                                  <HistoryHint
+                                    hasMore={!!activeWs.hasMore}
+                                    loading={!!activeWs.loadingOlder}
+                                    loaded
+                                    count={total}
+                                  />
+                                  <DiagramCacheScope workspaceId={activeWs.id}>
+                                    {transcript.indices.flatMap((i) => {
+                                      const gap = spacer(next, i);
+                                      next = i + 1;
+                                      const msg = msgs[i];
+                                      const prev = i > 0 ? msgs[i - 1] : null;
+                                      const compact =
+                                        !!prev &&
+                                        msg.kind === "agent" &&
+                                        prev.kind === "agent" &&
+                                        !!msg.turnId &&
+                                        msg.turnId === prev.turnId;
+                                      const nextMsg = msgs[i + 1];
+                                      const isTurnTail = !(
+                                        nextMsg &&
+                                        msg.kind === "agent" &&
+                                        nextMsg.kind === "agent" &&
+                                        msg.turnId &&
+                                        nextMsg.turnId === msg.turnId
+                                      );
+                                      const item = (
+                                        <MessageItem
+                                          onOpenContext={openContext}
+                                          user={user}
+                                          msg={msg}
+                                          agents={
+                                            msg.status === "streaming" ||
+                                            msg.pendingDelivery === "starting" ||
+                                            (msg.status === "queued" && msg.canPromote === true)
+                                              ? activeWs.agents
+                                              : settledAgents
+                                          }
+                                          workerAgent={
+                                            msg.kind === "user" &&
+                                            msg.from?.role === "worker" &&
+                                            workerReportPrefix(msg.content)
+                                              ? workerAgents.get(msg.from.workspaceId)
+                                              : undefined
+                                          }
+                                          compact={compact}
+                                          highlight={msg.id === highlightMsgId}
+                                          asideAnchored={draftAnchorMessageId === msg.id}
+                                          hasReply={repliedInputIds.has(msg.id)}
+                                          onStartingRow={onStartingRow}
+                                          onQuote={draftStore.handleQuote}
+                                          onAside={!projectSealed ? handleOpenAside : undefined}
+                                          workspaceId={activeWs.id}
+                                          onJumpToMessage={jumpToMessageInActiveWs}
+                                          onJumpToWorkspaceMessage={
+                                            workspaceIds.has(msg.forwardRef?.workspaceId ?? "")
+                                              ? jumpToWorkspaceMessage
+                                              : undefined
+                                          }
+                                          onJumpToAside={jumpToAside}
+                                          onCancelSubagent={onCancelSubagent}
+                                          onCancelQueued={draftStore.onCancelQueued}
+                                          onSteerQueued={
+                                            msg.status === "queued" && connected && snapshotReady
+                                              ? client.steerQueued
+                                              : undefined
+                                          }
+                                          steerPending={
+                                            msg.status === "queued" &&
+                                            pendingSteers.has(steerKey(activeWs.id, msg.id))
+                                          }
+                                          composerHasDraft={draftStore.composerHasDraft}
+                                          onLoadDetails={onLoadDetails}
+                                          onOpenWorkspace={openWorkspace}
+                                          onMentionAgent={
+                                            projectSealed
+                                              ? undefined
+                                              : draftStore.handleMentionAgent
+                                          }
+                                          isTurnTail={isTurnTail}
+                                          onOpenRaw={openRawView}
+                                        />
+                                      );
+                                      const from = msg.from?.workspaceId;
+                                      const anchoredAside = asideByAnchor.get(msg.id);
+                                      return [
+                                        gap,
+                                        <div
+                                          key={`${activeWs.id}/${msg.id}`}
+                                          data-transcript-row={`msg-${msg.id}`}
+                                          data-window-first={
+                                            i === transcript.range.start || undefined
+                                          }
+                                          data-window-last={
+                                            i === transcript.range.end - 1 || undefined
+                                          }
+                                          style={{ display: "flow-root" }}
                                         >
-                                          <MessageBoundary messageId={msg.id}>
-                                            {from &&
-                                            from !== activeWs.id &&
-                                            workspaceIds.has(from) ? (
-                                              <FileOpenContext.Provider value={fileOpener(from)}>
-                                                {item}
-                                              </FileOpenContext.Provider>
-                                            ) : (
-                                              item
+                                          <TranscriptChoiceScope
+                                            id={msg.id}
+                                            choices={transcriptChoices}
+                                          >
+                                            <MessageBoundary messageId={msg.id}>
+                                              {from && from !== activeWs.id ? (
+                                                <TranscriptFiles
+                                                  wsId={workspaceIds.has(from) ? from : null}
+                                                  open={fileOpener}
+                                                >
+                                                  {item}
+                                                </TranscriptFiles>
+                                              ) : (
+                                                item
+                                              )}
+                                            </MessageBoundary>
+                                            {anchoredAside && (
+                                              <AsideCard
+                                                aside={anchoredAside}
+                                                isScoped={scopedAsideId === anchoredAside.id}
+                                                expanded={
+                                                  scopedAsideId === anchoredAside.id ||
+                                                  expandedAsideIds.has(anchoredAside.id)
+                                                }
+                                                onExpandedChange={setAsideExpanded}
+                                                projectSealed={projectSealed}
+                                                highlightAsideMessageId={highlightAsideMsgId}
+                                                expandSignalRev={
+                                                  asideExpandSignal?.asideId === anchoredAside.id
+                                                    ? asideExpandSignal.rev
+                                                    : 0
+                                                }
+                                                onEnterScope={handleEnterAsideScope}
+                                                onExitScope={draftStore.exitAsideScope}
+                                                onQuoteSingle={handleQuoteAsideSingle}
+                                                onQuoteBundle={handleQuoteAsideBundle}
+                                                onPromoteRequest={handlePromoteRequest}
+                                                onJumpToMessage={jumpToMessageInActiveWs}
+                                                onJumpToAside={jumpToAside}
+                                                onJumpToWorkspaceMessage={jumpToWorkspaceMessage}
+                                                onOpenRaw={openRawView}
+                                                onLoadDetails={handleLoadAsideDetails}
+                                                onCancelSubagent={handleCancelAsideSubagent}
+                                              />
                                             )}
-                                          </MessageBoundary>
-                                          {anchoredAside && (
-                                            <AsideCard
-                                              aside={anchoredAside}
-                                              isScoped={scopedAsideId === anchoredAside.id}
-                                              projectSealed={projectSealed}
-                                              highlightAsideMessageId={highlightAsideMsgId}
-                                              expandSignalRev={
-                                                asideExpandSignal?.asideId === anchoredAside.id
-                                                  ? asideExpandSignal.rev
-                                                  : 0
-                                              }
-                                              onEnterScope={handleEnterAsideScope}
-                                              onExitScope={draftStore.exitAsideScope}
-                                              onQuoteSingle={handleQuoteAsideSingle}
-                                              onQuoteBundle={handleQuoteAsideBundle}
-                                              onPromoteRequest={handlePromoteRequest}
-                                              onJumpToMessage={jumpToMessageInActiveWs}
-                                              onJumpToAside={jumpToAside}
-                                              onJumpToWorkspaceMessage={jumpToWorkspaceMessage}
-                                              onOpenRaw={openRawView}
-                                              onLoadDetails={handleLoadAsideDetails}
-                                              onCancelSubagent={handleCancelAsideSubagent}
-                                            />
-                                          )}
-                                        </TranscriptChoiceScope>
-                                      </div>,
-                                    ];
-                                  })}
-                                  {spacer(next, total)}
-                                </DiagramCacheScope>
-                              </>
-                            );
-                          })()}
-                        </LocalDayProvider>
-                      </FileOpenContext.Provider>
-                    </SubagentTraceContext.Provider>
-                    <div aria-hidden="true" style={{ overflowAnchor: "none" }} />
+                                          </TranscriptChoiceScope>
+                                        </div>,
+                                      ];
+                                    })}
+                                    {spacer(next, total)}
+                                  </DiagramCacheScope>
+                                </>
+                              );
+                            })()}
+                          </LocalDayProvider>
+                        </TranscriptFiles>
+                      </SubagentTraceContext.Provider>
+                      <div aria-hidden="true" style={{ overflowAnchor: "none" }} />
+                    </div>
                   </div>
-                </div>
 
-                <ChatComposer
-                  workspace={activeWs}
-                  draftStore={draftStore}
-                  projectSealed={projectSealed}
-                  showJumpToLatest={showJumpToLatest}
-                  onJumpToLatest={jumpToLatest}
-                  onJumpToMessage={jumpToMessageInActiveWs}
-                  onJumpToAside={jumpToAside}
-                  onCreateWorkspace={onCreateWorkspace}
-                  onOpenSchedule={openScheduleDialog}
-                  dismissSuggestionsRef={dismissSuggestionsRef}
-                  toasts={toasts}
-                />
+                  <ChatComposer
+                    workspace={activeWs}
+                    draftStore={draftStore}
+                    projectSealed={projectSealed}
+                    showJumpToLatest={showJumpToLatest}
+                    onJumpToLatest={jumpToLatest}
+                    onJumpToMessage={jumpToMessageInActiveWs}
+                    onJumpToAside={jumpToAside}
+                    onCreateWorkspace={onCreateWorkspace}
+                    onOpenSchedule={openScheduleDialog}
+                    dismissSuggestionsRef={dismissSuggestionsRef}
+                    toasts={toasts}
+                  />
+                </div>
               </div>
               {openPanel === "agents" && (
                 <AgentsPanelHost

@@ -74,19 +74,7 @@ export function projectQueries(deps: ProjectQueryDeps): QueryTools {
   // The project a history tool reads: its own, another by name or id, or
   // none for every session ("*").
   function target(projectId: string, project?: string): Project | null {
-    if (project === undefined) return store.require(projectId);
-    if (project === "*") return null;
-    const all = store.list();
-    const byId = all.find((p) => p.id === project);
-    if (byId) return byId;
-    const named = all.filter((p) => p.name.toLowerCase() === project.toLowerCase());
-    if (named.length === 1) return named[0];
-    const list = all.map((p) => `${p.id} "${p.name}"`).join(", ");
-    throw new Error(
-      named.length
-        ? `"${project}" names ${named.length} projects; give the id: ${list}`
-        : `No project "${project}": ${list}`,
-    );
+    return project === "*" ? null : store.resolveProject(projectId, project);
   }
 
   // What the history tools reach: a project's sessions, its lead's included,

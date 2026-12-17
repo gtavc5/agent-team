@@ -13,6 +13,9 @@ import { SidePanel } from "../src/panels/SidePanel";
 import { scopeSummary, stateSummary } from "../src/panels/scope";
 import type { AgentInfo, ModelOption, Project, Workspace } from "../src/domain/client";
 
+// jsdom lacks the popover API used by the agent action menu.
+if (!HTMLElement.prototype.hidePopover) HTMLElement.prototype.hidePopover = () => {};
+
 const NOW = 1_800_000_000_000;
 
 const makeAgent = (id: string, over: Partial<AgentInfo> = {}) => agent(id, { name: id, ...over });
@@ -226,7 +229,7 @@ describe("AgentsPanel and SessionTasks localization", () => {
       projectLink: { projectId: "p1", role: "worker" },
     });
 
-    const { container, getByText } = render(
+    const { container } = render(
       <AgentsPanel
         sessions={[active, awaiting, archived]}
         project={project}
@@ -255,22 +258,28 @@ describe("AgentsPanel and SessionTasks localization", () => {
     expect(activeCard.getByText("Codex（未登录）")).toBeTruthy();
     expect(activeCard.getByLabelText("清空 kisara 的上下文")).toBeTruthy();
     expect(activeCard.getByLabelText("移除 kisara")).toBeTruthy();
-    expect(activeCard.getByText("工作中，2 个后台任务")).toBeTruthy();
+    expect(container.querySelector('[aria-label="modules"] .ap-working')!.textContent).toBe(
+      "工作中",
+    );
+    expect(container.querySelector('[aria-label="modules"] .ap-agent-state')!.textContent).toBe(
+      "2 个后台任务",
+    );
     expect(activeCard.getByText("终端")).toBeTruthy();
     expect(activeCard.getByText("监控")).toBeTruthy();
     expect(activeCard.getByLabelText("停止 npm test")).toBeTruthy();
 
     // Confirm dialog localization
     fireEvent.click(activeCard.getByLabelText("清空 kisara 的上下文"));
-    expect(getByText("清空 kisara 的上下文？")).toBeTruthy();
-    expect(getByText("该代理将使用全新的上下文继续对话。")).toBeTruthy();
-    expect(getByText("清空上下文")).toBeTruthy();
+    const dialog = within(document.querySelector(".dialog-confirm") as HTMLElement);
+    expect(dialog.getByText("清空 kisara 的上下文？")).toBeTruthy();
+    expect(dialog.getByText("该代理将使用全新的上下文继续对话。")).toBeTruthy();
+    expect(dialog.getByRole("button", { name: "清空上下文" })).toBeTruthy();
 
     const awaitingCard = within(container.querySelector('[aria-label="review"]') as HTMLElement);
     expect(awaitingCard.getByText("待回复")).toBeTruthy();
     expect(awaitingCard.getByTitle("等待你的回复")).toBeTruthy();
     expect(awaitingCard.getByText("暂无代理。")).toBeTruthy();
-    expect(awaitingCard.getByText("归档")).toBeTruthy();
+    expect(awaitingCard.getByLabelText("归档")).toBeTruthy();
 
     // Sealed project footer
     const sealed = render(
@@ -397,13 +406,13 @@ describe("ChangesView and FilesPanel localization", () => {
     expect((dir.getByLabelText("文件夹") as HTMLSelectElement).selectedOptions[0].textContent).toBe(
       "其他位置",
     );
-    expect(dir.getByTitle("复制路径").textContent).toBe("复制");
+    expect(dir.getByTitle("复制路径").getAttribute("aria-label")).toBe("复制路径");
     expect(dir.getByTitle("查看相对基准分支的更改")).toBeTruthy();
     dir.unmount();
 
     const md = render(<FilesPanel wsId="w1" target={{ path: "/w/README.md" }} roots={roots} />);
     await waitFor(() => expect(md.getByText("源码")).toBeTruthy());
-    expect(md.getByText("原始文件")).toBeTruthy();
+    expect(md.getByLabelText("原始文件")).toBeTruthy();
     expect(md.getByText("仅显示前 5 B（共 100 B）。")).toBeTruthy();
     fireEvent.click(md.getByText("源码"));
     expect(md.getByText("预览")).toBeTruthy();

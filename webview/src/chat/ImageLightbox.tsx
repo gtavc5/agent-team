@@ -1,5 +1,6 @@
 import { useId, useRef } from "react";
 import { createPortal } from "react-dom";
+import { exitPanel } from "../ui/useExitMotion";
 import { Icon } from "../ui/Icon";
 import { imageDownloadLink } from "../ui/downloadUrl";
 import { useDialogKeys } from "../workspace/DialogFrame";
@@ -23,6 +24,7 @@ export function ImageLightbox({
 
   return createPortal(
     <div
+      ref={exitPanel}
       className="dialog-overlay lightbox-overlay"
       onClick={(e) => {
         e.stopPropagation();
@@ -47,16 +49,18 @@ export function ImageLightbox({
             {link && (
               <a
                 className="lightbox-btn"
+                aria-label="Download"
+                title="Download"
                 href={link.href}
                 download={link.download}
                 {...(link.external && { target: "_blank", rel: "noopener noreferrer" })}
               >
-                Download
+                <Icon name="download" />
               </a>
             )}
             <button
               type="button"
-              className="lightbox-btn lightbox-close"
+              className="lightbox-btn"
               data-dialog-focus
               aria-label="Close"
               title="Close"

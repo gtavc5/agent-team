@@ -2,10 +2,19 @@
 export const sharedGeminiSlug = (id: string) =>
   /^(?:antigravity-acp|google-ai-ultra)\/(gemini-4-(?:neon|hydrogen|carbon))$/.exec(id)?.[1];
 
+// Comparison only: keep the selected provider-qualified ID for storage and dispatch.
+export function logicalModelKey(id: string): string {
+  const slug = sharedGeminiSlug(id);
+  return slug ? `antigravity-acp/${slug}` : id;
+}
+
+export function sameLogicalModel(a: string | undefined, b: string): boolean {
+  return a !== undefined && logicalModelKey(a) === logicalModelKey(b);
+}
+
 export function catalogMatch(ids: readonly string[], selected: string): string | undefined {
   if (ids.includes(selected)) return selected;
-  const slug = sharedGeminiSlug(selected);
-  return slug && ids.find((id) => sharedGeminiSlug(id) === slug);
+  return ids.find((id) => sameLogicalModel(id, selected));
 }
 
 /** Parses a model ID into provider, snapshot date, and short display label. */

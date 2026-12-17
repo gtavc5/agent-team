@@ -42,7 +42,7 @@ afterEach(() => {
 const piModel = { id: "demo/model", provider: "demo", modelId: "model" };
 
 function mockPiModels() {
-  vi.spyOn(LocalHost.prototype, "discoverPiModels").mockResolvedValue([piModel]);
+  return vi.spyOn(LocalHost.prototype, "discoverPiModels").mockResolvedValue([piModel]);
 }
 
 describe("probeModelDiscovery", () => {
@@ -107,13 +107,30 @@ describe("probeModelDiscovery", () => {
     ]);
   });
 
-  it("does not treat a Pi openai-codex model as a native Codex reference", async () => {
-    mockPiModels();
+  it("forwards distinct preset models to Pi discovery without treating Pi Codex as native Codex", async () => {
+    const discoverPiModels = mockPiModels();
+    const model = "openai-codex/gpt-6.3-astra";
+    const preset = (name: string, id?: string) =>
+      `[[agent_presets]]\nname = "${name}"\navatar = "A"\ncolor = "blue"\n${id ? `model = "${id}"\n` : ""}`;
     fs.writeFileSync(
       path.join(base, "config.toml"),
-      '[projects]\nmodel = "openai-codex/gpt-6-astra"',
+      [
+        '[projects]\nmodel = "openai-codex/gpt-6-astra"',
+        preset("A", model),
+        preset("B"),
+        preset("C", model),
+      ].join("\n"),
     );
     const result = await probeModelDiscovery(loadConfig(base), base);
+    expect(discoverPiModels).toHaveBeenCalledWith(
+      expect.objectContaining({
+        piPresetModels: [model],
+        piSubagents: {
+          delegation: "proactive",
+          advertise: ["scout", "worker", "reviewer", "oracle"],
+        },
+      }),
+    );
     expect(result.issues).toContainEqual(
       expect.objectContaining({ code: "codex_unauthenticated", severity: "info" }),
     );

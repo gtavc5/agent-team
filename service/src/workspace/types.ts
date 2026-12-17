@@ -59,7 +59,6 @@ export type {
   AsidePromotion,
   AsideQuoteSource,
   AsideState,
-  ReadOnlyEnforcement,
 } from "../../../shared/aside";
 
 // The hold survives cutoff and restart: draining the saved inbox must not wake a
