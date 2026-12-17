@@ -5,6 +5,7 @@ import {
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { once } from "node:events";
+import { Errors } from "typebox/value";
 import { realpathSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -251,6 +252,13 @@ export default function piExtension(pi: ExtensionAPI) {
         label: name,
         description,
         parameters,
+        // Pi coercion can turn "", false or 0 into a null placeholder before
+        // dispatch. Check the original call against the same schema as ACP.
+        prepareArguments(args) {
+          const [error] = Errors(parameters, args);
+          if (error) throw new Error(`${name}${error.instancePath} ${error.message}`);
+          return args;
+        },
         execute,
         annotations: { readOnlyHint: access === "read" },
         exposure:

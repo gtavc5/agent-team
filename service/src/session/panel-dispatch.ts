@@ -3,20 +3,7 @@ import { z } from "zod";
 import { row, string, childKey } from "./pi-values";
 import type { PanelTool, PanelToolset } from "./panel-tools";
 import type { QuotaSnapshot } from "../quota/schema";
-// Gemini rejects empty-string enum values. Preserve the guidance on the wire;
-// execution below still validates against the original Zod enum.
-function parameters(shape: z.ZodRawShape) {
-  return z.toJSONSchema(z.object(shape).strict(), {
-    io: "input",
-    override: ({ jsonSchema: s }) => {
-      if (!Array.isArray(s.enum) || !s.enum.includes("")) return;
-      s.description = [s.description, `One of ${s.enum.map((v) => JSON.stringify(v)).join(", ")}`]
-        .filter(Boolean)
-        .join(". ");
-      delete s.enum;
-    },
-  });
-}
+import { normalizePanelToolArgs, panelToolJsonSchema } from "./panel-schema";
 
 const names = z.array(z.string().min(1).max(256)).max(2048);
 export const readySchema = z.object({
@@ -95,12 +82,12 @@ export function panelToolset(version: number, tools: PanelToolset | null) {
     kind: "toolset" as const,
     version,
     instructions: tools?.instructions ?? "",
-    tools: (tools?.tools ?? []).map(({ name, description, shape, tier, access }) => ({
-      tier,
-      access,
-      name,
-      description,
-      schema: parameters(shape),
+    tools: (tools?.tools ?? []).map((tool) => ({
+      tier: tool.tier,
+      access: tool.access,
+      name: tool.name,
+      description: tool.description,
+      schema: panelToolJsonSchema(tool, { omitEmptyStringEnums: true }),
     })),
   };
 }
@@ -108,7 +95,10 @@ export type PanelToolsetFrame = ReturnType<typeof panelToolset>;
 
 export function parsePanelToolArgs(tool: PanelTool, args: unknown) {
   const schema = z.object(tool.shape);
-  return (tool.strictArgs ? schema.strict() : schema).safeParse(args ?? {});
+  const normalized = z.util.isObject(args)
+    ? normalizePanelToolArgs(tool.shape, args)
+    : (args ?? {});
+  return (tool.strictArgs ? schema.strict() : schema).safeParse(normalized);
 }
 
 export async function dispatchPanelTool(

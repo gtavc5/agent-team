@@ -47,6 +47,7 @@ import {
 import { applyNonInteractiveGitEnv } from "./git-env";
 import { CODEX_CAPABILITIES } from "./handle";
 import { parsePanelToolArgs } from "./panel-dispatch";
+import { panelToolJsonSchema } from "./panel-schema";
 import type { PanelToolset } from "./panel-tools";
 import { QuestionDialogs, questionTool } from "./questions";
 import { HostSessionBase } from "./session-base";
@@ -302,7 +303,10 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
   );
 
   private readonly recovery = new CodexRecovery();
-  private readonly projector = new CodexStreamProjector((event) => this.emitEvent(event));
+  private readonly projector = new CodexStreamProjector(
+    (event) => this.emitEvent(event),
+    (name) => this.allowedPanelTools().find((t) => t.name === name),
+  );
   private readonly steers = new Map<
     string,
     { turnId: string; manual: boolean; resolve(taken: boolean): void }
@@ -578,16 +582,13 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
       type: "namespace",
       name: PANEL_NAMESPACE,
       description: "The agent-team panel: its projects, sessions and board.",
-      tools: tools.map((t) => {
-        const { $schema: _, ...schema } = z.toJSONSchema(z.object(t.shape));
-        return {
-          type: "function",
-          name: t.name,
-          description: t.description,
-          inputSchema: schema,
-          ...(t.tier === "deferred" && { deferLoading: true }),
-        };
-      }),
+      tools: tools.map((t) => ({
+        type: "function",
+        name: t.name,
+        description: t.description,
+        inputSchema: panelToolJsonSchema(t),
+        ...(t.tier === "deferred" && { deferLoading: true }),
+      })),
     };
   }
 

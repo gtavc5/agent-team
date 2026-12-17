@@ -364,8 +364,10 @@ export function formatPanelTool(
       return `${head}${quote(input.text)}`;
     case "finish_task":
       return `${head}${quote(input.summary)}`;
-    case "read_note":
-      return input.slug === undefined ? head : `${head} \`${str(field("slug"))}\``;
+    case "read_note": {
+      const slug = field("slug");
+      return slug == null ? head : `${head} \`${str(slug)}\``;
+    }
     case "write_note": {
       const version = field("expected_version");
       return `${head} \`${str(field("slug"))}\`${version ? ` (v:${str(version)})` : ""}`;

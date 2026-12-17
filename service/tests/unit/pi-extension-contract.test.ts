@@ -1167,6 +1167,28 @@ it("keeps native rate-limit evidence on its own failed response", async () => {
   expect(error("spent")).toBe(at);
   expect(error("spent")).toBeUndefined();
 });
+it("rejects invalid raw panel values before Pi can coerce them to null", async () => {
+  const h = await fixture();
+  const set = leadToolset({} as PanelApi, { id: "p", name: "P" } as Project, "notes", []);
+  h.send(panelToolset(1, set));
+  await vi.waitFor(() => expect(h.registered.has("write_item")).toBe(true));
+  const prepare = (name: string, args: object) => {
+    const tool = h.registered.get(name) as Parameters<ExtensionAPI["registerTool"]>[0];
+    return tool.prepareArguments?.(args);
+  };
+  const add = { action: "add", objective_id: "a/b", tasks: ["t"] };
+  const note = { slug: "design", content: "v1" };
+  for (const value of ["", false, 0]) {
+    expect(() => prepare("write_item", { ...add, task_state: value })).toThrow(/task_state/);
+    expect(() => prepare("write_item", { ...add, decisions: value })).toThrow(/decisions/);
+    expect(() => prepare("write_note", { ...note, expected_version: value })).toThrow(
+      /expected_version/,
+    );
+  }
+  const padded = { ...add, task_state: null, remove: false, text: "", decisions: [] };
+  expect(prepare("write_item", padded)).toEqual(padded);
+});
+
 it("advertises strict Gemini-compatible schemas for each role but validates the original enum at execution", async () => {
   const api = {} as PanelApi;
   const project = { id: "p", name: "Project", root: "/tmp" } as Project;

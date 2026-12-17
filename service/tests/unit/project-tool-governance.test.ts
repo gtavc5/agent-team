@@ -1,8 +1,24 @@
+import { validateToolArguments, type JsonObject, type JsonValue } from "@earendil-works/pi-ai";
+import { z } from "zod";
+import { Value } from "typebox/value";
 import { expect, it, vi } from "vitest";
-import { leadToolset, workerToolset, type PanelApi } from "../../src/project/tools";
+import { projectToolSchema } from "../../src/acp-provider/mcp/schema";
+import {
+  asideToolset,
+  leadToolset,
+  standaloneToolset,
+  workerToolset,
+  type PanelApi,
+} from "../../src/project/tools";
+import { scheduleMessageTool } from "../../src/project/schedule-tool";
 import type { Project } from "../../src/project/store";
 import { validateNoteSlug } from "../../src/project/notes";
-import { dispatchPanelTool, panelToolset } from "../../src/session/panel-dispatch";
+import {
+  dispatchPanelTool,
+  panelToolset,
+  parsePanelToolArgs,
+} from "../../src/session/panel-dispatch";
+import { panelToolJsonSchema } from "../../src/session/panel-schema";
 import type { PanelToolset } from "../../src/session/panel-tools";
 
 const project = { id: "p", name: "Project", root: "/repo" } as Project;
@@ -76,7 +92,7 @@ it("publishes exactly the role-scoped eager and deferred catalogs", () => {
   ]) {
     for (const tool of panelToolset(1, set).tools) {
       if (["read_board", "list_issues", "read_issue"].includes(tool.name)) {
-        expect(tool.schema.properties?.project).toMatchObject({ type: "string" });
+        expect(tool.schema.properties?.project).toMatchObject({ type: ["string", "null"] });
         expect(tool.schema.required ?? []).not.toContain("project");
       } else if (!["search_history", "query_history"].includes(tool.name)) {
         expect(tool.schema.properties).not.toHaveProperty("project");
@@ -107,7 +123,14 @@ it("enforces board scope at declaration, dispatch and handler boundaries", async
         isError: true,
       });
     }
-    expect(await call(broad, "read_board", { objective_id: "a/b" })).toMatchObject({
+    expect(
+      await call(broad, "read_board", {
+        objective_id: "a/b",
+        archived: null,
+        area: null,
+        status: null,
+      }),
+    ).toMatchObject({
       text: "full",
     });
   }
@@ -156,7 +179,8 @@ it("lists or reads notes with a portable schema and enforces full slug validatio
       properties: { slug: { pattern: "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$" } },
     });
   }
-  expect(await call(set, "read_note", {})).toMatchObject({ text: "[]" });
+  for (const args of [{}, { slug: null }])
+    expect(await call(set, "read_note", args)).toMatchObject({ text: "[]" });
   expect(await call(set, "read_note", { slug: "design" })).toMatchObject({
     text: '{"slug":"design"}',
   });
@@ -184,4 +208,91 @@ it("keeps dispatch declarations static while publishing model, preset and dispat
   const status = await call(second, "project_status", {});
   for (const detail of ["Board", "two", "Scout", "Research"])
     expect(status?.text).toContain(detail);
+});
+
+// Derive required inputs independently of the wire schema under test.
+function padded(field: z.core.$ZodType): JsonValue {
+  if (z.safeParse(field, undefined).success) return null;
+  if (field instanceof z.ZodObject)
+    return Object.fromEntries(
+      Object.entries<z.core.$ZodType>(field.shape).map(([k, v]) => [k, padded(v)]),
+    );
+  if (field instanceof z.ZodArray) return [padded(field.element)];
+  if (field instanceof z.ZodEnum) return field.options[0];
+  if (field instanceof z.ZodNumber) return 1;
+  return "sample";
+}
+
+function piArgs(name: string, parameters: z.core.JSONSchema.JSONSchema, args: JsonObject) {
+  return validateToolArguments(
+    { name, description: name, parameters },
+    { type: "toolCall", id: "call", name, arguments: args },
+  ) as JsonObject;
+}
+
+it("accepts null-padded calls across roles without relaxing required or unknown keys", () => {
+  const api = {} as PanelApi;
+  const lead = leadToolset(api, project, "notes", []);
+  lead.tools.push(scheduleMessageTool(() => "ok"));
+  for (const set of [lead, worker(api), standaloneToolset(), asideToolset(api, project, "notes")]) {
+    for (const tool of set.tools) {
+      const { name, shape } = tool;
+      const args = padded(z.object(shape)) as JsonObject;
+      const pi = panelToolJsonSchema(tool, { omitEmptyStringEnums: true });
+      expect(projectToolSchema(pi), name).not.toHaveProperty("reason");
+      expect(piArgs(name, pi, args), name).toEqual(args);
+      expect(parsePanelToolArgs(tool, args).success, name).toBe(true);
+      if (tool.strictArgs)
+        expect(parsePanelToolArgs(tool, { ...args, extra: null }).success, name).toBe(false);
+      for (const schema of [pi, panelToolJsonSchema(tool)]) {
+        expect(Value.Check(schema, args), name).toBe(true);
+        expect(Value.Check(schema, { ...args, extra: null }), name).toBe(false);
+        for (const key of schema.required ?? []) {
+          const invalid = { ...args, [key]: null };
+          expect(Value.Check(schema, invalid), name).toBe(false);
+          expect(parsePanelToolArgs(tool, invalid).success, name).toBe(false);
+        }
+      }
+    }
+  }
+});
+
+it("keeps explicit values distinct from omitted arguments through Pi validation and dispatch", async () => {
+  const operation = vi.fn(() => "ok");
+  const api = {
+    archiveSession: operation,
+    addItems: operation,
+    writeNote: operation,
+    writeIssues: operation,
+  } as unknown as PanelApi;
+  const set = leadToolset(api, project, "notes", []);
+  const wire = panelToolset(1, set);
+  const validate = (name: string, args: JsonObject) =>
+    piArgs(name, wire.tools.find((t) => t.name === name)!.schema, args);
+  const invoke = (name: string, args: JsonObject) => call(set, name, validate(name, args));
+  expect(validate("search_history", { context: 0 })).toEqual({ context: 0 });
+  const add = { action: "add", objective_id: "a/b", tasks: ["t"] };
+  const note = { slug: "design", content: "v1" };
+  const archive = { action: "archive", session_id: "w" };
+  expect(() => validate("manage_session", { ...archive, extra: null })).toThrow();
+  expect(await invoke("manage_session", { ...archive, message: "" })).toMatchObject({
+    isError: true,
+  });
+  const conflicts: JsonObject[] = [{ remove: false }, { text: "" }, { task_state: "todo" }];
+  for (const field of conflicts)
+    expect(await invoke("write_item", { ...add, ...field })).toMatchObject({ isError: true });
+  expect(operation).not.toHaveBeenCalled();
+
+  await invoke("manage_session", { ...archive, message: null });
+  await invoke("write_item", { ...add, task_state: null, remove: null });
+  await invoke("write_note", { ...note, expected_version: null });
+  await invoke("write_issues", {
+    issues: [{ id: "01-01#1", group: "", evidence: "", tags: [], issue_state: null }],
+  });
+  expect(operation.mock.calls).toEqual([
+    ["p", "w"],
+    ["p", "a/b", ["t"], []],
+    ["p", "design", "v1", null],
+    ["p", [{ id: "01-01#1", group: "", evidence: "", tags: [] }], undefined],
+  ]);
 });

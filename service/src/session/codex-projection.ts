@@ -1,5 +1,7 @@
 import { classifyNetworkFailure } from "./network-failure";
 import type { RateLimitWindow, ThreadItem, TurnError } from "./codex-rpc";
+import { normalizePanelToolArgs } from "./panel-schema";
+import type { PanelTool } from "./panel-tools";
 import { fenced, formatToolUse, panelToolInput, type StreamEvent, type ToolInput } from "./types";
 
 export const PANEL_NAMESPACE = "panel";
@@ -23,7 +25,10 @@ export class CodexStreamProjector {
   private readonly commandsInFlight = new Set<string>();
   private readonly subagents = new Map<string, SubagentCard>();
 
-  constructor(private readonly emit: (event: StreamEvent) => void) {}
+  constructor(
+    private readonly emit: (event: StreamEvent) => void,
+    private readonly findPanelTool?: (name: string) => Pick<PanelTool, "shape"> | undefined,
+  ) {}
 
   resetTurn(): void {
     this.textEmitted = false;
@@ -137,10 +142,12 @@ export class CodexStreamProjector {
         );
       case "dynamicToolCall": {
         if (started) {
-          const name = item.namespace === PANEL_NAMESPACE ? `mcp__panel__${item.tool}` : item.tool;
-          const input = (item.arguments ?? {}) as Record<string, unknown>;
-          const toolInput =
-            item.namespace === PANEL_NAMESPACE ? panelToolInput(item.tool, input) : undefined;
+          const isPanel = item.namespace === PANEL_NAMESPACE;
+          const name = isPanel ? `mcp__panel__${item.tool}` : item.tool;
+          const raw = (item.arguments ?? {}) as Record<string, unknown>;
+          const tool = isPanel ? this.findPanelTool?.(item.tool) : undefined;
+          const input = tool ? normalizePanelToolArgs(tool.shape, raw) : raw;
+          const toolInput = isPanel ? panelToolInput(item.tool, input) : undefined;
           return this.toolUse(item, name, formatToolUse({ name, input }), toolInput);
         }
         const text = (item.contentItems ?? []).map((c) => c.text ?? "").join("\n");

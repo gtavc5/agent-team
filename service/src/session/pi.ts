@@ -1376,7 +1376,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
       const startedAt = Date.now();
       const args = obj(f.args);
       if (name === "subagent") this.children.start(id, args);
-      const use = formatPiToolUse(name, args, this.ownerTools);
+      const use = formatPiToolUse(name, args, this.ownerTools, this.tools?.tools);
       turn.tools.set(id, { name: use.toolName, start: startedAt });
       this.mark(turn, "tool", "toolStart", id, { toolCallId: id });
       this.event({ kind: "tool_use", ...use, toolUseId: id, startedAt });
