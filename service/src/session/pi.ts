@@ -312,6 +312,12 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
     );
   }
 
+  // Live model confirmation only; effort-only drift is reported via optionsPending.
+  get modelConfirmed(): boolean {
+    const { model } = this.config;
+    return !!this.engine && !!this.catalog.applied && (!model || model === this.catalog.applied);
+  }
+
   get interruptPending() {
     return !!this.stopping;
   }

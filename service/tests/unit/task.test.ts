@@ -424,6 +424,8 @@ describe("/model", () => {
 
   it("stays within its backend, and warns about a model the list does not know", async () => {
     const { ws, agentMsgs } = makeWorkspace("gpt-6-astra");
+    await ws.sendMessage("/model gpt-6-astra");
+    expect(agentMsgs().at(-1)?.content).toBe("**A** already runs on **gpt-6-astra**.");
     await ws.sendMessage("/model provider/model");
     expect(agentMsgs().at(-1)?.content).toContain("continues only on a Codex model");
     expect(ws.getInfo(false).agents[0].model).toBe("gpt-6-astra");
@@ -486,6 +488,7 @@ describe("/model", () => {
       "**Tokens (estimate):** 50.0k / 200.0k █████░░░░░░░░░░░░░░░ 25.0%",
     );
     await ws.sendMessage("/model");
+    expect(lastReply().content).toContain("runs on");
     await ws.sendMessage("/effort");
     await ws.sendMessage("/goal");
     expect(lastReply().content).toContain("has no active goal");

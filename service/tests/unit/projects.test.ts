@@ -258,14 +258,22 @@ describe("project role toolsets", () => {
         fs.writeFileSync(file, text);
         expect(set.instructions).toBe(baseline);
       }
-      const exact = "规".repeat(1365) + "\n";
-      expect(Buffer.byteLength(exact)).toBe(4096);
+      const multilingual = "规".repeat(1700) + "\n";
+      expect(Buffer.byteLength(multilingual)).toBeGreaterThan(4096);
+      fs.writeFileSync(file, multilingual);
+      expect(set.instructions).toContain(multilingual);
+      expect(warning).not.toHaveBeenCalled();
+
+      const exact = "规".repeat(10922) + "\n\n";
+      expect(Buffer.byteLength(exact)).toBe(32768);
       fs.writeFileSync(file, exact);
       expect(set.instructions).toContain(exact);
       expect(warning).not.toHaveBeenCalled();
       fs.writeFileSync(file, exact + "x");
       const oversized = set.instructions;
-      expect(oversized).toContain(`Skipped ${file}: it exceeds the 4096-byte limit`);
+      expect(oversized).toContain(
+        `Skipped ${file}: it exceeds the 32768-byte limit. Shorten the file and reopen the session.`,
+      );
       expect(oversized).not.toContain("规");
       expect(warning).toHaveBeenCalledOnce();
 

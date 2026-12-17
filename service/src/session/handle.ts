@@ -141,6 +141,7 @@ export interface HostSessionHandle extends EventEmitter {
   readonly backgroundTaskList?: BackgroundTask[];
   readonly nextTurnOptions?: { model?: string; effort?: string; fast?: boolean };
   readonly optionsPending?: boolean;
+  readonly modelConfirmed?: boolean;
   send(input: string | PromptEnvelope, hooks?: SendHooks): Promise<SendReceipt | void>;
   prepareAttachments?(
     images: ReadonlyArray<AttachedImage>,

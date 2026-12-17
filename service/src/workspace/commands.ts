@@ -158,11 +158,16 @@ export function handleModelCommand(
   ];
   const choices = canSwitchBackend ? catalog : catalog.filter((m) => m.backend === backend);
   const label = (id: string) => choices.find((m) => m.id === id)?.label ?? id;
-  const pending = backend === "pi" && agent.session.optionsPending;
-  const selection = `**${label(current)}** (\`${current}\`) is selected for **${name}**. Pi settings are pending.`;
+  const pending = backend === "pi" && Boolean(agent.session.optionsPending);
+  const unconfirmed = backend === "pi" && agent.session.modelConfirmed === false;
+  const selection = pending
+    ? `**${label(current)}** (\`${current}\`) is selected for **${name}**. Pi settings are pending.`
+    : `**${label(current)}** (\`${current}\`) is selected for **${name}**. Applies from the next message.`;
   if (!arg) {
     return [
-      pending ? selection : `**${name}** runs on **${label(current)}** (\`${current}\`).`,
+      pending || unconfirmed
+        ? selection
+        : `**${name}** runs on **${label(current)}** (\`${current}\`).`,
       `Available: ${choices.map((m) => (m.id === current ? `**${m.id}**` : `\`${m.id}\``)).join(" · ")}`,
       "",
       canSwitchBackend
@@ -171,7 +176,7 @@ export function handleModelCommand(
     ].join("\n");
   }
   const next = arg;
-  if (next === current && pending) return selection;
+  if (next === current && (pending || unconfirmed)) return selection;
   if (next === current) return `**${name}** already runs on **${label(current)}**.`;
   const target = catalog.find((m) => m.id === next);
   const nextBackend = target?.backend ?? backendForModel(next);
