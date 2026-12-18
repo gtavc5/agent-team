@@ -187,17 +187,20 @@ export function handleModelCommand(
   ];
   const choices = canSwitchBackend ? catalog : catalog.filter((m) => m.backend === backend);
   const label = (id: string) => choices.find((m) => m.id === id)?.label ?? id;
-  const pending = backend === "pi" && agent.session.optionsPending;
+  const pending = backend === "pi" && Boolean(agent.session.optionsPending);
+  const unconfirmed = backend === "pi" && agent.session.modelConfirmed === false;
   const selection = zh
-    ? `已为 **${name}** 选择 **${label(current)}**（\`${current}\`）。Pi 设置待生效。`
-    : `**${label(current)}** (\`${current}\`) is selected for **${name}**. Pi settings are pending.`;
+    ? `已为 **${name}** 选择 **${label(current)}**（\`${current}\`）。${pending ? "Pi 设置待生效。" : "从下一条消息开始生效。"}`
+    : `**${label(current)}** (\`${current}\`) is selected for **${name}**. ${pending ? "Pi settings are pending." : "Applies from the next message."}`;
   if (!arg) {
     const choiceList = choices
       .map((m) => (m.id === current ? `**${m.id}**` : `\`${m.id}\``))
       .join(" · ");
     if (zh) {
       return [
-        pending ? selection : `**${name}** 当前使用 **${label(current)}**（\`${current}\`）。`,
+        pending || unconfirmed
+          ? selection
+          : `**${name}** 当前使用 **${label(current)}**（\`${current}\`）。`,
         `可用模型：${choiceList}`,
         "",
         canSwitchBackend
@@ -206,7 +209,9 @@ export function handleModelCommand(
       ].join("\n");
     }
     return [
-      pending ? selection : `**${name}** runs on **${label(current)}** (\`${current}\`).`,
+      pending || unconfirmed
+        ? selection
+        : `**${name}** runs on **${label(current)}** (\`${current}\`).`,
       `Available: ${choiceList}`,
       "",
       canSwitchBackend
@@ -215,7 +220,7 @@ export function handleModelCommand(
     ].join("\n");
   }
   const next = arg;
-  if (next === current && pending) return selection;
+  if (next === current && (pending || unconfirmed)) return selection;
   if (next === current) {
     return zh
       ? `**${name}** 当前已在使用 **${label(current)}**。`

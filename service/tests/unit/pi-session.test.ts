@@ -1120,23 +1120,73 @@ describe("PiSession dispatch and stream state", () => {
     expect(ws.getMessages().at(-1)?.content).toContain("Pi model not available");
   });
 
-  it("reports a rejected Pi model change before another prompt is sent", async () => {
-    const h = harness({
-      models: [
-        { provider: "mock", id: "test" },
-        { provider: "mock", id: "other" },
-      ],
-      holdCommand: "set_model",
-    });
-    const { ws, agent } = workspaceWithPi(h);
-    await h.session.ensureStarted();
-    await ws.sendMessage("/model mock/other", agent.id);
-    const request = await waitForWrite(h, "set_model");
-    h.clients[0].respond(request, undefined, false);
-    await vi.waitFor(() => expect(ws.getMessages().at(-1)?.content).toContain("preflight denied"));
-    await ws.sendMessage("/model", agent.id);
-    expect(ws.getMessages().at(-1)?.content).toContain("pending");
-  });
+  it(
+    "reports a rejected Pi model change as selected until a live engine confirms it",
+    { tags: ["fast"] },
+    async () => {
+      const h = harness({
+        models: [
+          { provider: "mock", id: "test" },
+          { provider: "mock", id: "other" },
+        ],
+        holdCommand: "set_model",
+        retire: {},
+      });
+      const { ws, registry, agent } = workspaceWithPi(h);
+      await h.session.ensureStarted();
+
+      await ws.sendMessage("/model mock/other", agent.id);
+      const request = await waitForWrite(h, "set_model");
+      h.clients[0].respond(request, undefined, false);
+      await vi.waitFor(() =>
+        expect(ws.getMessages().at(-1)?.content).toContain("preflight denied"),
+      );
+
+      for (const cmd of ["/model", "/model mock/other"]) {
+        await ws.sendMessage(cmd, agent.id);
+        const reply = ws.getMessages().at(-1)!.content;
+        expect(reply).toContain(
+          "**mock/other** (`mock/other`) is selected for **Pi**. Pi settings are pending.",
+        );
+        expect(reply).not.toContain("runs on");
+      }
+
+      // After process retirement and on a cold restore, the persisted selection is still unconfirmed.
+      await h.session.retireIdleProcess(new AbortController().signal);
+      const restored = Workspace.fromState(ws.getState(), registry);
+      try {
+        for (const target of [ws, restored]) {
+          for (const cmd of ["/model", "/model mock/other"]) {
+            await target.sendMessage(cmd, agent.id);
+            const reply = target.getMessages().at(-1)!.content;
+            expect(reply).toContain(
+              "**mock/other** (`mock/other`) is selected for **Pi**. Applies from the next message.",
+            );
+            expect(reply).not.toContain("runs on");
+          }
+        }
+      } finally {
+        await restored.dispose();
+      }
+
+      // Once a live Pi engine starts and confirms the selection, /model reports it as running.
+      const restarting = h.session.ensureStarted();
+      const confirmedRequest = await vi.waitFor(() => {
+        const frame = h.clients[1]?.wire.find((item) => item.type === "set_model");
+        expect(frame).toBeDefined();
+        return frame!;
+      });
+      h.clients[1].respond(confirmedRequest, { provider: "mock", id: "other" });
+      await restarting;
+
+      await ws.sendMessage("/model", agent.id);
+      expect(ws.getMessages().at(-1)?.content).toContain(
+        "**Pi** runs on **mock/other** (`mock/other`).",
+      );
+      await ws.sendMessage("/model mock/other", agent.id);
+      expect(ws.getMessages().at(-1)?.content).toBe("**Pi** already runs on **mock/other**.");
+    },
+  );
 
   it("discovers levels from each model's metadata, not the catalog session level list", async () => {
     const thinkingLevelMap = { off: null, xhigh: "extra", max: "max" };

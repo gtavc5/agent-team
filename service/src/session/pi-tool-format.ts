@@ -7,6 +7,8 @@ import {
   type ToolSource,
 } from "./types";
 
+import { normalizePanelToolArgs } from "./panel-schema";
+import type { PanelTool } from "./panel-tools";
 import { contentText, parseJson, row, type Row as Args } from "./pi-values";
 
 type Edit = { oldText: string; newText: string };
@@ -54,10 +56,17 @@ function editsOf(args: Args) {
   return { valid, invalid };
 }
 
-export function formatPiToolUse(toolName: string, input?: Args, owned?: ReadonlySet<string>): Use {
-  const args = input ?? {};
-  const rest = definedFields({ ...args });
-  if (owned?.has(toolName)) {
+export function formatPiToolUse(
+  toolName: string,
+  input?: Args,
+  owned?: ReadonlySet<string>,
+  panelTools?: readonly Pick<PanelTool, "name" | "shape">[],
+): Use {
+  const panel = owned?.has(toolName);
+  const shape = panel && panelTools?.find((t) => t.name === toolName)?.shape;
+  const args = shape && input ? normalizePanelToolArgs(shape, input) : (input ?? {});
+  const rest = definedFields(args);
+  if (panel) {
     const content = formatPanelTool(toolName, args, rest) + json(rest);
     const toolInput = panelToolInput(toolName, args);
     return {

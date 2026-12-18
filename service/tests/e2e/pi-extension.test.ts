@@ -54,13 +54,13 @@ it(
         const map = JSON.parse(fs.readFileSync(`${output}.map`, "utf8")) as { sources: string[] };
         expect(map.sources.join("\n")).not.toMatch(/\/pi-(?:ai|coding-agent)\//);
         const code = fs.readFileSync(output, "utf8");
-        const importsPi = /(?:require\(|import\(|from\s+)["']@earendil-works\/pi-coding-agent/.test(
+        const importsPi = /(?:require\(|import\(|from\s*)["']@earendil-works\/pi-coding-agent/.test(
           code,
         );
         expect(importsPi).toBe(file === "pi-extension.mjs" || file === "pi-compact-low.mjs");
         if (file === "server.js") {
           expect(code).not.toMatch(
-            /(?:require\(|import\(|from\s+)["']@earendil-works\/pi-(?:ai|coding-agent)/,
+            /(?:require\(|import\(|from\s*)["']@earendil-works\/pi-(?:ai|coding-agent)/,
           );
         }
         if (file.endsWith(".mjs")) fs.renameSync(output, path.join(dir, file));

@@ -9,6 +9,9 @@ import { Type } from "typebox";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { PiMcpBridge } from "../../src/acp-provider/mcp/bridge";
 import { transformToolsList } from "../../src/acp-provider/mcp/gateway";
+import type { Project } from "../../src/project/store";
+import { leadToolset, type PanelApi } from "../../src/project/tools";
+import { panelToolset } from "../../src/session/panel-dispatch";
 import { deferred } from "./helpers/async";
 
 const tool = (name: string): Tool => ({
@@ -258,6 +261,60 @@ describe("agy MCP stdio entrypoint", () => {
       await expect(mcp.callTool({ name: "pi_subagent", arguments: {} })).resolves.toMatchObject({
         isError: true,
       });
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  it("projects all panel tool schemas without omissions and accepts null-padded optional calls", async () => {
+    const set = leadToolset(
+      {} as PanelApi,
+      { id: "p", name: "P", root: "/repo" } as Project,
+      "n",
+      [],
+    );
+    const wire = panelToolset(1, set);
+    const forwarded: string[] = [];
+    const ok = { content: [{ type: "text" as const, text: "ok" }] };
+    const bridge = new PiMcpBridge({
+      tools: wire.tools.map(({ name, description, schema }) => ({
+        name,
+        description,
+        parameters: schema,
+      })),
+      onCall: ({ name }) => {
+        forwarded.push(name);
+        return Promise.resolve(ok);
+      },
+    });
+    try {
+      const env = await bridge.start();
+      if (!env) throw new Error("missing Pi MCP bridge descriptor");
+      expect(bridge.omissions).toEqual([]);
+      const mcp = await connect(env.YAAT_MCP_BRIDGE_URL, env.YAAT_MCP_BRIDGE_TOKEN);
+      const listed = (await mcp.listTools()).tools;
+      expect(listed.find((t) => t.name === gateway)?.description).toContain(
+        "pi_write_issues(issues: object[])",
+      );
+      const invoke = (name: string, args: Record<string, unknown>) =>
+        mcp.callTool({ name, arguments: args });
+      const archive = { action: "archive", session_id: "w", message: null };
+      await expect(invoke("pi_manage_session", archive)).resolves.toEqual(ok);
+      await expect(invoke("pi_read_note", { slug: null })).resolves.toEqual(ok);
+      await expect(
+        invoke(gateway, {
+          action: "call",
+          tool: "write_issues",
+          arguments: { issues: [{ module: "m", text: "bug", issue_state: null, tags: null }] },
+        }),
+      ).resolves.toEqual(ok);
+      await expect(
+        invoke("pi_manage_session", { ...archive, session_id: null }),
+      ).resolves.toMatchObject({ isError: true });
+      await expect(invoke("pi_read_note", { slug: null, extra: null })).resolves.toMatchObject({
+        isError: true,
+      });
+      expect(forwarded).toEqual(["manage_session", "read_note", "write_issues"]);
     } finally {
       await bridge.close();
     }

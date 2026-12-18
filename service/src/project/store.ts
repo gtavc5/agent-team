@@ -21,7 +21,7 @@ import { readBounded } from "../storage/regular";
 //   projects/<id>/issues/<module>.toml
 //   projects/<id>/notes/*.md
 
-const instructionByteLimit = 4096;
+const instructionByteLimit = 32 * 1024;
 
 export interface Project {
   schemaVersion: 2;

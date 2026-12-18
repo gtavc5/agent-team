@@ -1,6 +1,7 @@
 // @module-tag mixed-tier
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { z } from "zod";
+import { Value } from "typebox/value";
 import { readFileSync, writeFileSync } from "node:fs";
 import { deferred } from "./helpers/async";
 import { testDirectory } from "./helpers/temp-directory";
@@ -15,7 +16,8 @@ import type { StreamEvent, UiDialogRequest } from "../../src/session/types";
 import { HostRegistry, LocalHost } from "../../src/session/host";
 import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
 import { wireMessage } from "../../src/workspace/summary";
-import { standaloneToolset } from "../../src/project/tools";
+import { leadToolset, standaloneToolset, type PanelApi } from "../../src/project/tools";
+import type { Project } from "../../src/project/store";
 import { type PanelToolset } from "../../src/session/panel-tools";
 import { scheduleMessageTool } from "../../src/project/schedule-tool";
 import { yaatLayout } from "../../src/storage/layout";
@@ -971,7 +973,7 @@ describe("codex app-server session", () => {
       success: false,
     });
     expect(invoke).not.toHaveBeenCalled();
-    expect(await call({ action: "list" })).toEqual({
+    expect(await call({ action: "list", text: null, runAt: null, id: null })).toEqual({
       contentItems: [{ type: "inputText", text: "No scheduled messages." }],
       success: true,
     });
@@ -1000,6 +1002,62 @@ describe("codex app-server session", () => {
         toolInput: { tool: "schedule_message", scheduleAction: "create", runAt: future },
       }),
     );
+  });
+
+  it("declares, dispatches and displays nested nullable panel fields on Codex", async () => {
+    const { session } = makeSession();
+    const writeIssues = vi.fn(() => Promise.resolve("saved"));
+    const api = { writeIssues } as unknown as PanelApi;
+    session.setPanelTools(
+      leadToolset(api, { id: "p", name: "P", root: "/repo" } as Project, "n", []),
+    );
+    await sendAndStart(session, "manage issues");
+    const [namespace] = server.sent("thread/start")[0].dynamicTools as {
+      tools: { name: string; inputSchema: Record<string, unknown> }[];
+    }[];
+    const schema = (name: string) => namespace.tools.find((t) => t.name === name)!.inputSchema;
+    const question = {
+      id: "q",
+      question: "Continue?",
+      options: [{ label: "Yes", description: null }],
+    };
+    const accepts = (q: object) => Value.Check(schema("ask_questions"), { questions: [q] });
+    expect(accepts(question)).toBe(true);
+    expect(accepts({ ...question, extra: null })).toBe(false);
+    expect(accepts({ ...question, options: [{ label: "Yes", extra: null }] })).toBe(false);
+
+    const issue = { module: "m", text: "bug" };
+    const args = { issues: [{ ...issue, group: null, issue_state: null }] };
+    expect(Value.Check(schema("write_issues"), args)).toBe(true);
+    expect(await toolCall("write_issues", args)).toMatchObject({ success: true });
+    expect(writeIssues).toHaveBeenCalledWith("p", [issue], undefined);
+    expect(await toolCall("write_issues", { ...args, extra: null })).toMatchObject({
+      success: false,
+    });
+
+    const events: StreamEvent[] = [];
+    session.on("event", (ev: StreamEvent) => events.push(ev));
+    for (const [id, input] of [
+      ["padded", args],
+      ["sparse", { issues: [issue] }],
+    ]) {
+      server.notify("item/started", {
+        threadId: "thr_1",
+        turnId: "turn_1",
+        item: {
+          id,
+          type: "dynamicToolCall",
+          namespace: "panel",
+          tool: "write_issues",
+          arguments: input,
+        },
+      });
+    }
+    await flush();
+    const uses = events.filter((e) => e.kind === "tool_use");
+    expect(uses).toHaveLength(2);
+    expect(uses[0].content).toBe(uses[1].content);
+    expect(uses[0].content).toContain("bug");
   });
 
   it.each(["thread/start", "thread/resume"])(

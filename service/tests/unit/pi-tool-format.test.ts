@@ -1,7 +1,10 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { it, expect } from "vitest";
+import { leadToolset, type PanelApi } from "../../src/project/tools";
+import type { Project } from "../../src/project/store";
 import { extractPiToolResultText, formatPiToolUse } from "../../src/session/pi-tool-format";
+import { formatPanelTool } from "../../src/session/types";
 function restoredMessage(name: string) {
   const file = path.join(__dirname, "../snap/pi/messages", `${name}.jsonl`);
   const [, response] = fs.readFileSync(file, "utf8").trim().split("\n");
@@ -119,6 +122,24 @@ it("formats schedule_message calls cleanly with structured toolInput and no raw 
     expect(out.content).not.toContain("550e8400");
     expect(out.content).not.toContain("```json");
   }
+});
+
+it("omits only panel null placeholders from the displayed arguments", () => {
+  const { tools } = leadToolset(
+    {} as PanelApi,
+    { id: "p", name: "P", root: "/r" } as Project,
+    "n",
+    [],
+  );
+  const owned = new Set(tools.map((t) => t.name));
+  const show = (name: string, args: Record<string, unknown>) =>
+    formatPiToolUse(name, args, owned, tools);
+  const issue = { group: "", tags: [] };
+  expect(show("write_issues", { issues: [{ ...issue, module: null }] })).toEqual(
+    show("write_issues", { issues: [issue] }),
+  );
+  expect(formatPanelTool("read_note", { slug: null })).toBe("**read_note**");
+  expect(show("read_note", { slug: null, extra: null }).content).toContain('"extra": null');
 });
 
 it("extracts text and image placeholders from tool results", () => {

@@ -76,7 +76,6 @@ const builds = [
   {
     ...common,
     entryPoints: {
-      "pi-extension": "src/session/pi-extension.ts",
       "pi-deepseek-web": "src/session/pi-deepseek-web.ts",
       "managed-agents/researcher": "src/session/managed-agents/researcher.md",
       "managed-agents/evidence-auditor": "src/session/managed-agents/evidence-auditor.md",
@@ -92,17 +91,20 @@ const builds = [
     external: ["@earendil-works/pi-ai", "@earendil-works/pi-coding-agent"],
     outExtension: { ".js": ".mjs" },
     loader: { ".md": "copy" },
-    plugins: [releaseMarker("pi-extension")],
+    plugins: [releaseMarker("helpers")],
   },
   {
     ...common,
-    entryPoints: { "pi-antigravity-acp": "src/acp-provider/extension.ts" },
+    entryPoints: {
+      "pi-extension": "src/session/pi-extension.ts",
+      "pi-antigravity-acp": "src/acp-provider/extension.ts",
+    },
     format: "esm",
     outExtension: { ".js": ".mjs" },
     // Pi supplies TypeBox. Keep the source-only SDK fallback out of jiti's input.
     external: ["@earendil-works/pi-ai", "@earendil-works/pi-coding-agent", "typebox", "./sdk"],
     minifyWhitespace: true,
-    plugins: [releaseMarker("pi-antigravity-acp")],
+    plugins: [releaseMarker("pi-extensions")],
   },
 ];
 

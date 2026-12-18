@@ -316,6 +316,12 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
     );
   }
 
+  // Live model confirmation only; effort-only drift is reported via optionsPending.
+  get modelConfirmed(): boolean {
+    const { model } = this.config;
+    return !!this.engine && !!this.catalog.applied && (!model || model === this.catalog.applied);
+  }
+
   get interruptPending() {
     return !!this.stopping;
   }
@@ -1407,7 +1413,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
       const startedAt = Date.now();
       const args = obj(f.args);
       if (name === "subagent") this.children.start(id, args);
-      const use = formatPiToolUse(name, args, this.ownerTools);
+      const use = formatPiToolUse(name, args, this.ownerTools, this.tools?.tools);
       turn.tools.set(id, { name: use.toolName, start: startedAt });
       this.mark(turn, "tool", "toolStart", id, { toolCallId: id });
       this.event({ kind: "tool_use", ...use, toolUseId: id, startedAt });
