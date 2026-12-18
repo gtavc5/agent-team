@@ -1,8 +1,10 @@
+import { createHash } from "node:crypto";
+import { zstdDecompressSync } from "node:zlib";
 import { describe, it, expect, vi } from "vitest";
 import * as fs from "fs";
 import { DatabaseSync } from "node:sqlite";
 import { childTrace, historyMessage as msg, setupHistory as setup } from "./helpers/history";
-import { entriesOf } from "../../src/workspace/history-index";
+import { entriesOf, type SearchQuery } from "../../src/workspace/history-index";
 import { HistoryService, sidebarHits } from "../../src/workspace/history-service";
 import { historyIndexFile, historyOf } from "../../src/workspace/state";
 import type { StreamEvent } from "../../src/session/types";
@@ -77,17 +79,22 @@ it("indexes legacy tool inputs and strips terminal formatting from correlated ou
   expect(entries[entries[3].call!].tool).toBe("Read");
 });
 
+const sqlSession = {
+  id: "w1",
+  name: "one",
+  cwd: "/tmp",
+  project: null,
+  role: null,
+  created_at: 1,
+  last_active: 3,
+  archived_at: null,
+};
+function historySql(history: HistoryService, ...ids: string[]) {
+  const sessions = ids.map((id) => ({ ...sqlSession, id }));
+  return async (query: string) => (await history.sql(query, sessions, 20)).rows;
+}
+
 describe("the search index", () => {
-  const sqlSession = {
-    id: "w1",
-    name: "one",
-    cwd: "/tmp",
-    project: null,
-    role: null,
-    created_at: 1,
-    last_active: 3,
-    archived_at: null,
-  };
   const find = (history: HistoryService, word: string) =>
     history
       .search({ terms: [word], limit: 10 })
@@ -183,4 +190,134 @@ describe("the search index", () => {
       { kind: "tool_call", tool: "Read", n: 1, ms: null },
     ]);
   });
+});
+
+it("keeps unchanged legacy JSON and hashes stable alongside compressed saves", async () => {
+  const { base, history, save } = setup();
+  const store = historyOf(base);
+  const legacy = msg("legacy", "old 日本語");
+  const other = msg("other", "new 日本語", Date.now());
+  using db = new DatabaseSync(store.file);
+  const json = JSON.stringify(legacy);
+  const hash = (body: string) => createHash("sha1").update(body).digest("base64");
+  db.prepare("insert into messages values ('s','legacy',0,1,'agent','done',?,?)").run(
+    hash(json),
+    json,
+  );
+  save("s", [legacy, other]);
+  const rows = () => db.prepare("select body, hash from messages order by seq").all();
+  expect(rows()[0]).toEqual({ body: json, hash: hash(json) });
+  expect(zstdDecompressSync(rows()[1].body as Uint8Array).toString()).toBe(JSON.stringify(other));
+  store.forget("s");
+  expect(store.load("s")).toEqual([legacy, other]);
+  expect(store.save("s", [legacy, other], "all")).toBe(false);
+  expect(
+    (await history.search({ terms: ["日本語"], limit: 5 })).hits.map((h) => h.message),
+  ).toEqual(["other", "legacy"]);
+  const edited = { ...legacy, content: "edited" };
+  save("s", [edited, other]);
+  expect(rows()[0].hash).toBe(hash(JSON.stringify(edited)));
+  expect(zstdDecompressSync(rows()[0].body as Uint8Array).toString()).toBe(JSON.stringify(edited));
+  expect(store.load("s")).toEqual([edited, other]);
+});
+
+it("moves an entire session between tiers without changing entry ids, calls or paging", async () => {
+  const { base, save, history } = setup();
+  const now = Date.now();
+  const old = now - 8 * 86400_000;
+  const output = (id: string, ts: number, marker = "Zebra") =>
+    msg(id, "sidebar prose", ts, {
+      events: [
+        {
+          kind: "tool_use",
+          toolName: "mcp__Run",
+          content: "**Run** cat Über",
+          toolResult: `before\n${marker} ςςς\nafter`,
+        },
+      ],
+    });
+  const inactive = [output("cold", old), output("older", old - 1, "zebra")];
+  const recent = msg("recent", "recent", now);
+  save("a", [...inactive, recent]);
+  save("b", [output("warm", now), output("interleaved", old - 1)]);
+  const q = { terms: ["zebra"], kinds: ["tool_output"], limit: 20 } satisfies SearchQuery;
+  const initial = await history.search(q);
+  const ids = initial.hits.map((h) => h.entry);
+  expect(initial.hits.map((h) => h.message)).toEqual(["warm", "cold", "interleaved", "older"]);
+  using db = new DatabaseSync(historyIndexFile(base), { readOnly: true });
+  const count = (source: string) => db.prepare(`select count(*) n from ${source}`).get()?.n;
+  const fts = "entries_fts('zebra')";
+  expect(count(fts)).toBe(4);
+  const warm = db.prepare("select body from entry_bodies where id = ?").get(ids[0])!;
+  expect(zstdDecompressSync(warm.body as Uint8Array).toString()).toBe("before\nZebra ςςς\nafter");
+  save("a", inactive);
+  expect(await history.search(q)).toEqual(initial);
+  expect(count(fts)).toBe(2);
+  expect(count("entry_bodies join entries using(id) where session='a'")).toBe(0);
+  expect(count("cold_chunks")).toBe(1);
+  expect(count("said_fts('sidebar')")).toBe(4);
+  for (const [offset, entry] of ids.entries()) {
+    const page = await history.search({ ...q, limit: 1, offset });
+    expect(page.hits.map((h) => h.entry)).toEqual([entry]);
+    expect(page.more).toBe(offset + 1 < ids.length);
+    expect((await history.read(entry, 2, 2, 6))?.lines).toEqual(["ςςς", "after"]);
+  }
+  const find = async (over: Partial<SearchQuery>) =>
+    (await history.search({ ...q, ...over })).hits.map((h) => h.message);
+  expect(await find({ since: old + 1 })).toEqual(["warm"]);
+  const scoped = { until: old + 1, sessions: ["a"], call: "über", tool: "run" };
+  expect(await find({ ...scoped, terms: ["σσσ", "zebra"], depth: "main" })).toEqual([
+    "cold",
+    "older",
+  ]);
+  const exact = { caseSensitive: true };
+  const regex = await find({ ...exact, terms: [], regex: "^Zebra" });
+  expect(regex).toEqual(["warm", "cold", "interleaved"]);
+  expect(await find(exact)).toEqual(["older"]);
+  const or = { terms: [], clauses: [["σσσ", "Z"], ["nope"]], regex: "^zebra" };
+  expect(await find({ ...or, limit: 2, offset: 1 })).toEqual(["cold", "interleaved"]);
+  const context = await history.search({ ...q, sessions: ["a"], context: 1 });
+  expect(context.hits[0].lines.map((l) => l.match)).toEqual([false, true, false]);
+  expect(context.hits[0].call?.head).toBe("cat Über");
+  expect(await sidebarHits(history, "sidebar", [{ id: "a", name: "a" }], 5)).toHaveLength(2);
+  const sql = historySql(history, "a", "b");
+  const grouped = "select kind,count(*) n,sum(lines) l from entries group by kind order by kind";
+  expect(await sql(grouped)).toEqual([
+    { kind: "said", n: 4, l: 4 },
+    { kind: "tool_call", n: 4, l: 4 },
+    { kind: "tool_output", n: 4, l: 12 },
+  ]);
+  const tools = "select tool,max(ts) t from entries where tool is not null group by tool";
+  expect(await sql(tools)).toEqual([{ tool: "mcp__Run", t: now }]);
+  const matches = "select rowid from entries_fts where entries_fts match 'zebra'";
+  const texts = await sql(
+    `select text from entries where id in (${matches}) order by ts desc,id desc`,
+  );
+  expect(texts.map((row) => row.text)).toEqual(
+    initial.hits.map((h) => `before\n${h.lines[0].text}\nafter`),
+  );
+  const json = "select json_extract(body,'$.content') c from messages where id='cold'";
+  expect(await sql(json)).toEqual([{ c: "sidebar prose" }]);
+  save("a", [...inactive, recent]);
+  expect(await history.search(q)).toEqual(initial);
+  expect(count(fts)).toBe(4);
+  expect(count("cold_chunks")).toBe(0);
+});
+
+it("preserves SQLite text comparison and UTF-8 boundaries in both tiers", async () => {
+  const { save, history } = setup();
+  for (const [id, ts] of [
+    ["warm", Date.now()],
+    ["cold", 1],
+  ] as const)
+    save(id, [msg("number", "123", ts), msg("cut", "\ud83dabc", ts)]);
+  const result = await history.search({ terms: ["�abc"], limit: 10 });
+  expect(result.hits.map((hit) => hit.session)).toEqual(["warm", "cold"]);
+  const sql = historySql(history, "warm", "cold");
+  const matches = "select count(*) n from entries_fts where entries_fts match";
+  expect(await sql("select count(*) n from entries where text=123")).toEqual([{ n: 2 }]);
+  expect(await sql(`${matches} '"�abc"'`)).toEqual([{ n: 2 }]);
+  expect(await sql(`${matches} 'abc OR 123'`)).toEqual([{ n: 4 }]);
+  const cold = historySql(history, "cold");
+  expect(await cold(`${matches} 'abc'`)).toEqual([{ n: 1 }]);
 });

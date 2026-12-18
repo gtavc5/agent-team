@@ -1,3 +1,4 @@
+import { decodeMessageBody } from "../../service/src/workspace/history-db.ts";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -395,8 +396,9 @@ export function extractAnonymizedWorkspace(
       .prepare("SELECT body FROM messages WHERE session = ? ORDER BY seq ASC")
       .all(workspaceId);
     for (const row of rows) {
-      if (typeof row?.body !== "string") continue;
-      const parsed: unknown = JSON.parse(row.body);
+      if (typeof row.body !== "string" && !(row.body instanceof Uint8Array))
+        throw new Error("Invalid message body");
+      const parsed: unknown = JSON.parse(decodeMessageBody(row.body));
       if (isPlainObject(parsed))
         messages.push(parsed as AnonCorpus["workspaces"][number]["messages"][number]);
     }

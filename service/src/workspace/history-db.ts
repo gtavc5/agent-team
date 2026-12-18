@@ -1,7 +1,20 @@
+import { constants, zstdCompressSync, zstdDecompressSync } from "node:zlib";
 import { createHash } from "crypto";
 import type { DatabaseSync } from "node:sqlite";
-import { openPrivateDatabase } from "../storage/layout";
+import { openPrivateDatabase } from "../storage/layout.ts";
 import type { Message } from "./types";
+
+export function compressText(text: string, level: 3 | 19): Buffer {
+  return zstdCompressSync(Buffer.from(text), {
+    params: { [constants.ZSTD_c_compressionLevel]: level },
+  });
+}
+
+export function decodeMessageBody(body: string | Uint8Array, maxOutputLength?: number): string {
+  return typeof body === "string"
+    ? body
+    : zstdDecompressSync(body, { maxOutputLength }).toString("utf8");
+}
 
 // Every workspace's messages, one row each, the Message as JSON. A save
 // writes only the messages that changed: a long history is tens of
@@ -15,7 +28,10 @@ export class HistoryDb {
   private written = new Map<string, Map<string, string>>();
   private nextSeq = new Map<string, number>();
 
-  constructor(readonly file: string) {
+  readonly file: string;
+
+  constructor(file: string) {
+    this.file = file;
     this.db = openPrivateDatabase(file);
     this.db.exec(`
       pragma journal_mode = wal;
@@ -29,7 +45,7 @@ export class HistoryDb {
         kind text not null,
         status text not null,
         hash text not null,
-        body text not null,
+        body blob not null,
         primary key (session, id)
       );
       create index if not exists messages_order on messages (session, seq);
@@ -50,8 +66,8 @@ export class HistoryDb {
   load(session: string): Message[] {
     const rows = this.db
       .prepare("select body, hash, seq from messages where session = ? order by seq")
-      .all(session) as Array<{ body: string; hash: string; seq: number }>;
-    const messages = rows.map((r) => JSON.parse(r.body) as Message);
+      .all(session) as Array<{ body: string | Uint8Array; hash: string; seq: number }>;
+    const messages = rows.map((r) => JSON.parse(decodeMessageBody(r.body)) as Message);
     this.written.set(session, new Map(messages.map((m, i) => [m.id, rows[i].hash])));
     this.nextSeq.set(session, rows.length ? rows[rows.length - 1].seq + 1 : 0);
     return messages;
@@ -79,10 +95,11 @@ export class HistoryDb {
         const body = JSON.stringify(m);
         const hash = createHash("sha1").update(body).digest("base64");
         if (had === hash) continue;
+        const compressed = compressText(body, 3);
         if (had === undefined) {
-          insert.run(session, m.id, seq++, m.timestamp, m.kind, m.status, hash, body);
+          insert.run(session, m.id, seq++, m.timestamp, m.kind, m.status, hash, compressed);
         } else {
-          update.run(m.timestamp, m.kind, m.status, hash, body, session, m.id);
+          update.run(m.timestamp, m.kind, m.status, hash, compressed, session, m.id);
         }
         written.set(m.id, hash);
         wrote = true;

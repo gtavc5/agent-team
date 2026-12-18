@@ -1,3 +1,4 @@
+import { zstdCompressSync } from "node:zlib";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -151,8 +152,15 @@ it("reads cache and SQLite rows without rewriting them and validates the committ
     const cli = fileURLToPath(
       new URL("../../../scripts/dev/export-anon-corpus.ts", import.meta.url),
     );
+    const compressed = history.prepare("insert into messages values ('ws-secret', ?, ?)");
+    compressed.run(
+      1,
+      zstdCompressSync(JSON.stringify({ kind: "agent", content: "字".repeat(90_000) })),
+    );
+    compressed.run(2, zstdCompressSync('{"content":"private prompt","kind":"agent"}'));
+    expect(() => exportCorpus(base, [0], [[0, 1]])).toThrow(/larger than|buffer/i);
     const outputFile = join(base, "journey.jsonl");
-    execFileSync(process.execPath, [cli, "--journey", base, outputFile, "0", "0:0"], {
+    execFileSync(process.execPath, [cli, "--journey", base, outputFile, "0", "0:2"], {
       stdio: "pipe",
     });
     expect(readFileSync(outputFile, "utf8")).toBe(`${JSON.stringify(journey)}\n`);
@@ -240,6 +248,7 @@ it("extracts full workspace history read-only through the allowlist sanitizer an
       using history = new DatabaseSync(join(cache, "history.db"));
       history.exec("CREATE TABLE messages (session, seq, body)");
       const insert = history.prepare("INSERT INTO messages VALUES (?, ?, ?)");
+      history.function("compress_body", (body) => zstdCompressSync(String(body)));
       for (let seq = 0; seq < 65; seq++) {
         const isUser = seq % 2 === 0;
         insert.run(
@@ -278,6 +287,7 @@ it("extracts full workspace history read-only through the allowlist sanitizer an
           }),
         );
       }
+      history.exec("update messages set body = compress_body(body) where seq % 2 = 1");
     }
 
     const anonFile = join(root, "anonymized.jsonl");

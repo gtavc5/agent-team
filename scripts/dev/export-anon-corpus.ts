@@ -1,3 +1,4 @@
+import { decodeMessageBody } from "../../service/src/workspace/history-db.ts";
 import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -257,7 +258,7 @@ export function exportCorpus(
   if (messages.length) {
     using db = new DatabaseSync(layout.historyFile, { readOnly: true });
     const select = db.prepare(
-      "SELECT body FROM messages WHERE session = ? AND seq = ? AND length(body) <= 262144",
+      "SELECT body FROM messages WHERE session = ? AND seq = ? AND (typeof(body) = 'blob' OR length(cast(body as blob)) <= 262144)",
     );
     const sorted = [...messages].sort(([x, a], [y, b]) => x - y || a - b);
     for (const [index, seq] of sorted) {
@@ -265,9 +266,11 @@ export function exportCorpus(
       if (!id || !Number.isSafeInteger(seq) || seq < 0)
         throw new Error("Invalid message selection");
       const row = select.get(id, seq);
-      if (typeof row?.body !== "string")
-        throw new Error("Selected message missing or larger than 256 Ki characters");
-      workspaces[indices.indexOf(index)].messages.push(object(JSON.parse(row.body)));
+      if (typeof row?.body !== "string" && !(row?.body instanceof Uint8Array))
+        throw new Error("Selected message missing or larger than 256 KiB");
+      workspaces[indices.indexOf(index)].messages.push(
+        object(JSON.parse(decodeMessageBody(row.body, 262144))),
+      );
     }
   }
   const telemetry = ((): Row[] => {
