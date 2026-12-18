@@ -12,7 +12,7 @@ git clone https://github.com/nzh10/agent-team.git && cd agent-team
 ./scripts/yaat-service.sh doctor --json
 ```
 
-1. `setup-prereqs.sh` checks Git, curl, Node.js 26+, npm, and Pi. On Linux, run any system install command it prints, then rerun it. Log in to Pi providers interactively.
+1. `setup-prereqs.sh` checks Git, curl, Node.js 26+, npm, and Pi (plus `afsctool` on macOS for APFS transparent compression). On Linux, run any system install command it prints, then rerun it. Log in to Pi providers interactively.
 2. `install` builds YAAT, creates `~/.yaat/config.toml` if missing, prints the first-run login password (save it), and starts the service on `http://127.0.0.1:9800`.
 3. **Linux:** run `loginctl enable-linger "$USER"` if the user unit must stay up after logout. **macOS:** `launchd` runs in your logged-in Aqua GUI session.
 

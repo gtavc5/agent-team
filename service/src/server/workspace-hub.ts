@@ -64,6 +64,8 @@ export interface WorkspaceHubDeps {
   isRecoveryReady: () => boolean;
   observeDeployActivity: () => void;
   track: <T>(work: Promise<T>) => Promise<T>;
+  onWorkspaceArchived?: (workspaceId: string) => void;
+  cancelPiCompression?: (workspaceId: string) => void;
 }
 
 export class WorkspaceHub {
@@ -219,6 +221,7 @@ export class WorkspaceHub {
     this.deps.schedules.invalidate(workspaceId);
     this.deps.projects().recovery.cancel(ws);
     this.deps.retries.cancelWorkspace(ws);
+    this.deps.cancelPiCompression?.(workspaceId);
     void ws.dispose();
     this.deps.residency.cancel(workspaceId);
     this.deps.registry.delete(workspaceId);
@@ -504,11 +507,13 @@ export class WorkspaceHub {
     this.deps.schedules.invalidate(ws.id);
     const archivedAt = this.deps.residency.archive(ws);
     this.deps.wsHub.broadcastUI({ type: "workspace_archived", workspaceId: ws.id, archivedAt });
+    this.deps.onWorkspaceArchived?.(ws.id);
   }
 
   unarchiveWorkspace(ws: Workspace): boolean {
     if (!this.deps.residency.load(ws)) return false;
     if (!ws.isArchived) return true;
+    this.deps.cancelPiCompression?.(ws.id);
     this.deps.residency.unarchive(ws);
     this.deps.wsHub.broadcastUI({ type: "workspace_unarchived", workspaceId: ws.id });
     // Loading history can change both backend switching and occupancy.

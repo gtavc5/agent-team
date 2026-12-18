@@ -16,6 +16,7 @@ import { GitScanner } from "../repo/scanner";
 import { BackendLifecycleCoordinator } from "../session/backend-lifecycle";
 import { HostRegistry, LocalHost } from "../session/host";
 import { isActiveBackend } from "../session/types";
+import { ApfsPiSessionCompressor } from "../storage/apfs-compress";
 import {
   assertDeploySocketPath,
   ensurePrivateDir,
@@ -75,6 +76,7 @@ export class Server {
   private readonly wsHub = new WsClientHub();
   private readonly quotaService: ServerQuotaService;
   private readonly quota: QuotaMonitor<OAuthQuotaContext>;
+  private readonly apfsCompressor: ApfsPiSessionCompressor;
   private readonly backendLifecycle: BackendLifecycleCoordinator;
   private readonly retries: RateLimitRetryScheduler;
   private readonly workspaceHub: WorkspaceHub;
@@ -159,6 +161,7 @@ export class Server {
       broadcastQuota: (quota) => this.wsHub.broadcastUI({ type: "quota_snapshot", quota }),
     });
     this.quota = this.quotaService.monitor;
+    this.apfsCompressor = new ApfsPiSessionCompressor(baseDir);
     this.backendLifecycle = new BackendLifecycleCoordinator({
       idleRetireSeconds: this.config.workspace.idle_retire_seconds,
       maxLiveBackends: this.config.workspace.max_live_backends,
@@ -206,6 +209,10 @@ export class Server {
       isRecoveryReady: () => this.recoveryReady,
       observeDeployActivity: () => this.deploy?.observe(true),
       track: (work) => this.track(work),
+      onWorkspaceArchived: (id) => {
+        if (!this.closing && !this.deploy?.sealed) this.apfsCompressor.compress(id);
+      },
+      cancelPiCompression: (id) => void this.apfsCompressor.cancel(id),
     });
     this.projects = new ProjectManager(baseDir, this.workspaceHub.projectHost());
     this.asideHub = new AsideHub({
@@ -680,6 +687,7 @@ export class Server {
   private async closeOnce(): Promise<void> {
     this.closing = true;
     this.backendLifecycle.close();
+    await this.apfsCompressor.close();
     this.schedules.close();
     this.catalog.close();
     this.projects.recovery.close();
