@@ -3,7 +3,12 @@ import * as fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { expect, it, onTestFinished } from "vitest";
-import { acpProfileLayout, resolveInstanceDir, yaatLayout } from "../../src/storage/layout";
+import {
+  acpProfileLayout,
+  removePrivateDirectory,
+  resolveInstanceDir,
+  yaatLayout,
+} from "../../src/storage/layout";
 import { hostAgyOauthTokenPath, hostPaths } from "../../src/storage/host-paths";
 import { checkoutGitEnv } from "./helpers/checkout-git";
 import { seedFile } from "./helpers/fs-test";
@@ -57,6 +62,11 @@ it("resolves the host agy token independently from the private ACP home and Pi r
     join(instance.piHomeDir, "antigravity-acp-provider", "sessions.json"),
   );
   expect(profile.acpSessionRegistry).toBe(instance.acpSessionRegistry);
+  expect(instance.acpBrainDir).toBe(join(instance.acpGeminiDir, "antigravity-acp", "brain"));
+  expect(profile.acpBrainDir).toBe(instance.acpBrainDir);
+  const root = resolve("instance");
+  expect(() => removePrivateDirectory(root, root)).toThrow(/outside/);
+  expect(() => removePrivateDirectory(`${root}/../other`, root)).toThrow(/Invalid path/);
 });
 
 it("only stages allowlisted source roots; ignores instance data and misplaced artifacts", () => {

@@ -40,6 +40,7 @@ export function acpProfileLayout(piAgentDir: string) {
     acpGeminiDir: gemini,
     acpSessionRegistry: path.join(profile, "sessions.json"),
     acpConversationsDir: path.join(runtime, "conversations"),
+    acpBrainDir: path.join(runtime, "brain"),
     acpTranscriptFile: (sessionId: string) =>
       path.join(gemini, ...acpTranscriptRelativeParts(sessionId)),
     acpFullTranscriptFile: (sessionId: string) =>
@@ -75,6 +76,7 @@ export function yaatLayout(instanceDir: string) {
     acpGeminiDir,
     acpSessionRegistry,
     acpConversationsDir,
+    acpBrainDir,
     acpTranscriptFile,
     acpFullTranscriptFile,
   } = acpProfileLayout(piHomeDir);
@@ -103,6 +105,7 @@ export function yaatLayout(instanceDir: string) {
     acpGeminiDir,
     acpSessionRegistry,
     acpConversationsDir,
+    acpBrainDir,
     acpTranscriptFile,
     acpFullTranscriptFile,
     cacheDir,
@@ -188,6 +191,34 @@ export function ensurePrivateDir(dir: string, root = dir): void {
 
 export function privateDirectoryExists(dir: string, root: string): boolean {
   return privateParents(dir, root);
+}
+
+/** Remove a real directory strictly under `root` without following symlinks. */
+export function removePrivateDirectory(dir: string, root: string): boolean {
+  rejectRawDotSegments(dir);
+  rejectRawDotSegments(root);
+  const resolvedRoot = path.resolve(root);
+  const resolvedDir = path.resolve(dir);
+  const rel = path.relative(resolvedRoot, resolvedDir);
+  if (!rel || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel))
+    throw new Error(`Directory ${dir} is outside ${root}`);
+  if (!privateDirectoryExists(path.dirname(resolvedDir), resolvedRoot)) return false;
+  const stat = statOf(resolvedDir);
+  if (!stat) return false;
+  if (!stat.isDirectory()) throw new InvalidRegularFile(`Expected a private directory: ${dir}`);
+  try {
+    fs.rmSync(resolvedDir, { recursive: true, force: true });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (
+      process.platform === "win32" ||
+      (code !== "EACCES" && code !== "EPERM" && code !== "ENOTEMPTY")
+    )
+      throw error;
+    hardenTree(resolvedDir);
+    fs.rmSync(resolvedDir, { recursive: true, force: true });
+  }
+  return true;
 }
 
 export function restrictPrivateFile(file: string, root = path.dirname(file)): void {
