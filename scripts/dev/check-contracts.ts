@@ -49,12 +49,15 @@ const skills = globSync(".agents/skills/*/SKILL.md", { cwd: REPO_ROOT }).map((p)
 const guides = [
   "README.md",
   "AGENTS.md",
+  "docs/AGENT_SCHEDULE.md",
   "docs/ARCHITECTURE.md",
   "docs/UI_ZEN.md",
   "docs/CHEATSHEET.md",
   "docs/DEPLOY.md",
   "docs/NOTIFICATIONS.md",
+  "docs/SUBAGENT_TRACE.md",
   "service/src/usage/README.md",
+  "service/tests/corpus/README.md",
   ...skills,
 ];
 const read = (file: string) => readFileSync(resolve(REPO_ROOT, file), "utf8");
@@ -68,7 +71,11 @@ function doc(file: string) {
 function checkGuides() {
   const manifest = JSON.parse(read("package.json")) as { scripts: Record<string, string> };
   const dispatch = read("scripts/ops/yaat-service.ts");
-  const commands = new Set([...dispatch.matchAll(/^\s*case "([\w-]+)":/gm)].map((m) => m[1]));
+  const commands = new Set([
+    ...[...dispatch.matchAll(/^\s*case "([\w-]+)":/gm)].map((m) => m[1]),
+    "-h",
+    "--help",
+  ]);
   for (const file of guides) {
     const from = resolve(REPO_ROOT, file);
     for (const url of doc(file).links) {

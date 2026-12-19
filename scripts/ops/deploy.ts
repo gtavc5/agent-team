@@ -974,6 +974,8 @@ function emitWithWarnings(
   emit(json, warnings.length ? { ...payload, warnings } : payload, lines);
 }
 
+// Human terminal status must stay plain-language (zero internal camelCase/snake_case keys)
+// and <= 20 lines including footer/warnings; machine callers use --json.
 function formatState(state: DeployState | null, root: string, warningCount = 0): string[] {
   const releases = `  Releases: current=${readPointer(root, "current") ?? "legacy"}  previous=${readPointer(root, "previous") ?? "none"}`;
   if (!state) return ["Deploy status: idle", releases];
