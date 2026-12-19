@@ -10,6 +10,7 @@ import { isContextOverflow, type AssistantMessage } from "@earendil-works/pi-ai"
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
+import { MAX_COLD_CHUNKS } from "../../src/acp-provider/compaction";
 import { registerAntigravityAcp } from "../../src/acp-provider/extension";
 import { buildPromptParts, MAX_PROMPT_BYTES } from "../../src/acp-provider/stream/context";
 import { piFrames } from "../snap/pi-wire";
@@ -270,4 +271,64 @@ it.each(["manual", "wake"])("replays a completed tool turn for %s", async (which
   expect(run.messages().at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
   expect(run.tape.prompts.at(-1)).toContain(checkpoint);
   expect(run.tape.prompts.at(-1)).not.toContain("[truncated]");
+});
+
+it("bounds a tool-heavy cold rebuild without losing prose or file history", async () => {
+  const history: Input[] = [];
+  const facts = ["early=blue", "middle=green", "late=orange"];
+  const recordedTurn = recorded("tools-bash-edit");
+  for (let i = 0; i < 100; i++) {
+    const fact = i === 0 ? facts[0] : i === 50 ? facts[1] : i === 95 ? facts[2] : "";
+    for (const message of recordedTurn) {
+      if (message.role === "user") history.push({ ...message, content: fact + "u".repeat(3500) });
+      else if (message.role === "toolResult")
+        history.push({ ...message, content: [{ type: "text", text: "r".repeat(5000) }] });
+      else if (message.role === "assistant")
+        history.push({
+          ...message,
+          content: message.content.map((block) => {
+            if (block.type !== "toolCall") return block;
+            if (block.name === "read")
+              return { ...block, arguments: { ...block.arguments, path: "source.ts" } };
+            if (block.name === "edit")
+              return { ...block, arguments: { ...block.arguments, newText: "a".repeat(4000) } };
+            return block;
+          }),
+        });
+    }
+  }
+  const run = await openSession(history);
+  await run.session.prompt("continue now");
+  const chunks = run.tape.prompts.slice(0, -1);
+  expect(chunks.length).toBeGreaterThan(0);
+  expect(chunks.length).toBeLessThanOrEqual(MAX_COLD_CHUNKS);
+  for (const chunk of chunks)
+    expect(Buffer.byteLength(chunk)).toBeLessThanOrEqual(MAX_PROMPT_BYTES);
+  const transcript = chunks.join("");
+  expect(transcript.match(/(?:early=blue|middle=green|late=orange)/g)).toEqual(facts);
+  expect(transcript).not.toContain("a".repeat(3000));
+  expect(transcript).not.toContain("r".repeat(2001));
+  expect(run.checkpoints()[0].summary).toContain("<read-files>\nsource.ts\n</read-files>");
+  expect(run.checkpoints()[0].summary).toContain("<modified-files>\nfixture.ts\n</modified-files>");
+  expect(run.messages().at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+});
+
+it("rejects unfit prose before issuing any cold requests or moving the warm cursor", async () => {
+  const run = await openSession();
+  const { session, tape } = run;
+  for (let i = 0; i < 10; i++) await session.prompt(i + "界".repeat(36_000));
+  run.update();
+  await session.prompt("continue now");
+  expect(run.notices).toEqual([
+    expect.stringMatching(new RegExp(`^error .*${MAX_COLD_CHUNKS}-request`)),
+  ]);
+  expect(tape.prompts).toHaveLength(10);
+  expect(tape.connections).toHaveLength(1);
+  expect(run.checkpoints()).toEqual([]);
+  expect(run.messages().filter((m) => m.role === "user")).toHaveLength(11);
+  writeFileSync(join(tape.root, "AGENTS.md"), "initial instructions");
+  await session.prompt("retry");
+  expect(tape.prompts.at(-1)).toContain("continue now");
+  expect(tape.prompts.at(-1)).toContain("retry");
+  expect(tape.connections).toHaveLength(1);
 });

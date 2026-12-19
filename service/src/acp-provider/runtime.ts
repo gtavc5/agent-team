@@ -126,8 +126,9 @@ interface PendingPiTool {
 interface Binding {
   key: string;
   anchors: ForkAnchor[];
+  forkDiverged: boolean;
   messageId?: string | null;
-  pendingAnchor?: { messageId: string; timestamp: number };
+  pendingAnchor?: { messageId: string; timestamp: number; prefix: string };
   inheritedThrough?: number;
   forkPrefix?: number;
   home: string;
@@ -476,7 +477,7 @@ export class AntigravityRuntime {
       return;
     const pending = binding.pendingAnchor;
     delete binding.pendingAnchor;
-    const prefix = binding.checkpointFingerprint;
+    const { prefix, messageId } = pending;
     const assistant = messageFingerprint(message);
     if (
       !prefix ||
@@ -484,11 +485,11 @@ export class AntigravityRuntime {
       assistant !== binding.expectedAssistantFingerprint
     )
       return;
+    // A new cut must advance the ACP step, even as old entries age out.
+    const last = binding.anchors.at(-1);
+    if (last && Number(messageId.slice(5)) <= Number(last.messageId.slice(5))) return;
     // Bound the shared registry (256 records, 2 MiB reader budget).
-    binding.anchors = [
-      ...binding.anchors.slice(-15),
-      { entryId, messageId: pending.messageId, prefix, assistant },
-    ];
+    binding.anchors = [...binding.anchors.slice(-15), { entryId, messageId, prefix, assistant }];
     this.persistBinding(binding);
   }
 
@@ -981,23 +982,6 @@ export class AntigravityRuntime {
           binding = await acquire();
         }
         binding.writer = writer;
-        if (binding.modelId !== acpModelId) {
-          try {
-            await binding.connection.setModel(
-              binding.session.sessionId,
-              acpModelId,
-              options.signal,
-            );
-            binding.modelId = acpModelId;
-            binding.anchors = [];
-          } catch (error) {
-            // A split selection can change the base before effort fails. Neither
-            // the warm cache nor its saved session is trustworthy after failure.
-            await this.invalidateBinding(binding);
-            throw error;
-          }
-        }
-
         const fresh = binding.messageCount === 0;
         let unseenStart = binding.messageCount;
         const expected = context.messages[unseenStart];
@@ -1007,17 +991,33 @@ export class AntigravityRuntime {
           binding.expectedAssistantFingerprint === messageFingerprint(expected)
         ) {
           unseenStart += 1;
-        } else if (binding.expectedAssistantFingerprint) {
-          // Normal turns can replay edited assistant output. The old reply is
-          // still present in ACP, so don't summarize that divergent history.
-          binding.checkpointEligible = false;
         }
+        const rewritten =
+          binding.expectedAssistantFingerprint && unseenStart === binding.messageCount;
         const parts = adaptPromptToCapabilities(
           fresh && binding.forkPrefix === undefined
             ? replay.fresh()
             : buildPromptParts(context, fresh, unseenStart, replayFrom, binding.forkPrefix),
           binding.initialize,
         );
+        if (binding.modelId !== acpModelId) {
+          try {
+            await binding.connection.setModel(
+              binding.session.sessionId,
+              acpModelId,
+              options.signal,
+            );
+            binding.modelId = acpModelId;
+            binding.anchors = [];
+            delete binding.pendingAnchor;
+            this.persistBinding(binding);
+          } catch (error) {
+            // A split selection can change the base before effort fails. Neither
+            // the warm cache nor its saved session is trustworthy after failure.
+            await this.invalidateBinding(binding);
+            throw error;
+          }
+        }
         await this.modeChanges;
         this.assertSessionEpoch(key, epoch, sessionEpoch);
         if (
@@ -1044,8 +1044,13 @@ export class AntigravityRuntime {
         const promptHistory = nonSystemMessages(context.messages);
         binding.pendingHistoryCount = promptHistory.length;
         binding.pendingHistoryFingerprint = messagesFingerprint(promptHistory);
-        if (parts.truncatedToolResults) {
+        // Edited replies and shortened results make the Pi prefix inaccurate
+        // for every later step of this ACP session, including after resume.
+        if (rewritten || parts.truncatedToolResults) {
+          binding.forkDiverged = true;
           binding.checkpointEligible = false;
+        }
+        if (parts.truncatedToolResults) {
           this.notify(
             options.sessionId,
             `Antigravity shortened oversized tool output to fit ${MAX_PROMPT_BYTES} bytes. Pi retains the full result.`,
@@ -1108,9 +1113,19 @@ export class AntigravityRuntime {
           binding.checkpointEligible && response.stopReason === "end_turn"
             ? binding.pendingHistoryFingerprint
             : undefined;
-        binding.expectedAssistantFingerprint = messageFingerprint(activeWriter.message);
-        if (binding.checkpointFingerprint && binding.messageId)
+        binding.expectedAssistantFingerprint =
+          response.stopReason === "cancelled"
+            ? undefined
+            : messageFingerprint(activeWriter.message);
+        // A fork names this completed step, even when a previous cancellation
+        // makes the session unsuitable for summarizing the entire history.
+        const anchorPrefix =
+          response.stopReason === "end_turn" && !binding.forkDiverged
+            ? binding.pendingHistoryFingerprint
+            : undefined;
+        if (anchorPrefix && binding.messageId)
           binding.pendingAnchor = {
+            prefix: anchorPrefix,
             messageId: binding.messageId,
             timestamp: activeWriter.message.timestamp,
           };
@@ -1136,8 +1151,9 @@ export class AntigravityRuntime {
         )
           throw error;
         if (binding.steering) return; // The steering caller owns cancellation and recovery.
+        delete binding.pendingAnchor;
         binding.checkpointEligible = false;
-        if (binding.checkpointFingerprint) {
+        if (binding.checkpointFingerprint || binding.forkDiverged) {
           binding.checkpointFingerprint = undefined;
           try {
             this.persistBinding(binding);
@@ -1455,6 +1471,7 @@ export class AntigravityRuntime {
         );
       let inheritedThrough = restored ? saved?.inheritedThrough : undefined;
       let forkPrefix: number | undefined;
+      let checkpointEligible = !restored || saved?.checkpointFingerprint !== undefined;
       if (piSessionId && context) this.forkOrigins.delete(piSessionId);
       if (
         origin &&
@@ -1484,6 +1501,8 @@ export class AntigravityRuntime {
             throw Error("Incompatible ACP fork model");
           inheritedThrough = forkUsageBoundary(session.sessionId, anchor.messageId);
           forkPrefix = anchor.end;
+          // A fork also inherits any cancelled prompts absent from Pi.
+          checkpointEligible = parent.checkpointFingerprint !== undefined;
         }
       }
       if (!session) {
@@ -1541,7 +1560,8 @@ export class AntigravityRuntime {
         messageCount: restored && saved ? saved.messageCount : 0,
         historyFingerprint: restored && saved ? saved.historyFingerprint : messagesFingerprint([]),
         checkpointFingerprint: restored ? saved?.checkpointFingerprint : undefined,
-        checkpointEligible: !restored || saved?.checkpointFingerprint !== undefined,
+        checkpointEligible,
+        forkDiverged: restored && saved?.forkDiverged === true,
         expectedAssistantFingerprint: restored ? saved?.expectedAssistantFingerprint : undefined,
         pendingContextCount: 0,
         pendingContextFingerprint: messagesFingerprint([]),
@@ -1633,6 +1653,7 @@ export class AntigravityRuntime {
       piSessionId: binding.piSessionId,
       acpSessionId: binding.session.sessionId,
       ...(binding.anchors.length && { anchors: binding.anchors }),
+      ...(binding.forkDiverged && { forkDiverged: true }),
       ...(binding.inheritedThrough !== undefined && { inheritedThrough: binding.inheritedThrough }),
       acpModelId: binding.modelId,
       credentialId: binding.credentialId,

@@ -17,6 +17,7 @@ export interface SavedSessionRecord {
   checkpointFingerprint?: string;
   expectedAssistantFingerprint?: string;
   anchors?: ForkAnchor[];
+  forkDiverged?: true;
   inheritedThrough?: number;
   lastActive: number;
 }
@@ -116,6 +117,7 @@ function validRecord(value: unknown): value is SavedSessionRecord {
       typeof record.expectedAssistantFingerprint === "string") &&
     (record.inheritedThrough === undefined ||
       (Number.isSafeInteger(record.inheritedThrough) && record.inheritedThrough >= 0)) &&
+    (record.forkDiverged === undefined || record.forkDiverged === true) &&
     (record.anchors === undefined ||
       (Array.isArray(record.anchors) &&
         record.anchors.every(

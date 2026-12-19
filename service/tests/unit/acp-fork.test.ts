@@ -160,6 +160,127 @@ it("launches ACP with a native read-only guard and rebuilds bindings when write/
   }
 });
 
+function forkDatabase(layout: AgyReplay["layout"]) {
+  mkdirSync(layout.acpConversationsDir, { recursive: true });
+  mkdirSync(layout.acpProfileDir, { recursive: true });
+  const db = new DatabaseSync(join(layout.acpConversationsDir, `${child}.db`));
+  db.exec("CREATE TABLE steps(idx INTEGER); CREATE TABLE gen_metadata(idx INTEGER)");
+  for (const step of snap.storage.steps) db.prepare("INSERT INTO steps VALUES (?)").run(step);
+  for (const idx of snap.storage.gen_metadata)
+    db.prepare("INSERT INTO gen_metadata VALUES (?)").run(idx);
+  return db;
+}
+
+it("keeps edited history out of forks across later turns and restore", async () => {
+  const tape = new AgyReplay();
+  const store = new AcpSessionStore();
+  const runtime = new AntigravityRuntime(tape.connect, "yolo", store);
+  const messages: Message[] = [user];
+  const send = () => runtime.stream(model, { messages }, { sessionId: author }).stream.result();
+  try {
+    runtime.setSessionCwd(author, cwd);
+    const first = await send();
+    messages.push({ ...first, content: [{ type: "text", text: "edited" }] }, question);
+    const answer = await send();
+    expect(answer.stopReason).toBe("stop");
+    messages.push(answer, user);
+    await runtime.closeSession(author);
+    runtime.setSessionCwd(author, cwd);
+    const next = await send();
+    expect(next.stopReason).toBe("stop");
+    runtime.settleForkAnchor(author, "leaf", next);
+    expect(tape.sessions).toHaveLength(1);
+    expect(store.get(author)?.anchors).toBeUndefined();
+  } finally {
+    await runtime.close();
+  }
+});
+
+it.each(["error", "stop"])(
+  "forks three Asides from the first clean turn after %s",
+  async (reason) => {
+    const tape = new AgyReplay();
+    using _db = forkDatabase(tape.layout);
+    const store = new AcpSessionStore();
+    const runtime = new AntigravityRuntime(tape.connect, "yolo", store);
+    const messages: Message[] = [user];
+    const send = (signal?: AbortSignal) =>
+      runtime
+        .stream(
+          model,
+          { messages, tools: [createReadTool(tape.root)] },
+          { sessionId: author, signal },
+        )
+        .stream.result();
+    try {
+      runtime.setSessionCwd(author, cwd);
+      if (reason === "error") tape.replies = { "session/prompt": ["turn", "error"] };
+      const first = await send();
+      expect(first.stopReason).toBe("stop");
+      messages.push(first, question);
+      if (reason === "stop") tape.readFiles(["fact.txt"]);
+      const controller = new AbortController();
+      const interrupted = await send(controller.signal);
+      expect(interrupted.stopReason).toBe(reason === "error" ? "error" : "toolUse");
+      if (reason === "stop") controller.abort();
+      messages.push(interrupted, { ...user, content: "resume" });
+      const answer = await send();
+      expect(answer.stopReason, answer.errorMessage).toBe("stop");
+      runtime.settleForkAnchor(author, "leaf", answer);
+      expect(store.get(author)?.anchors).toMatchObject([{ entryId: "leaf", messageId: "step-1" }]);
+      messages.push(answer);
+      expect(
+        await runtime.summarizeWarmSession(
+          model,
+          author,
+          messages,
+          1,
+          "checkpoint",
+          AbortSignal.timeout(5000),
+        ),
+      ).toBeUndefined();
+      vi.stubEnv("YAAT_READ_ONLY", "1");
+      for (let i = 0; i < 3; i++) {
+        const sessionId = advisor + i;
+        runtime.setSessionCwd(sessionId, cwd, {
+          sourceId: author,
+          entryId: "leaf",
+          timestamp: answer.timestamp,
+        });
+        const reply = await runtime
+          .stream(model, { messages: [...messages, question] }, { sessionId })
+          .stream.result();
+        expect(reply.stopReason, reply.errorMessage).toBe("stop");
+        expect(store.get(sessionId)?.inheritedThrough).toBe(0);
+        expect(tape.prompts.at(-1)).not.toContain("resume");
+        if (i === 0)
+          expect(
+            await runtime.summarizeWarmSession(
+              model,
+              sessionId,
+              [...messages, question, reply],
+              1,
+              "checkpoint",
+              AbortSignal.timeout(5000),
+            ),
+          ).toBeUndefined();
+        await runtime.closeSession(sessionId);
+      }
+      expect(tape.sessions).toHaveLength(1);
+      expect(tape.requests.filter((r) => r.method === "session/fork")).toHaveLength(3);
+      // The recording repeats step-1. It cannot identify a later Pi entry.
+      vi.stubEnv("YAAT_READ_ONLY", undefined);
+      messages.push(question);
+      const stale = await send();
+      expect(stale.stopReason).toBe("stop");
+      runtime.settleForkAnchor(author, "later", stale);
+      expect(store.get(author)?.anchors).toMatchObject([{ entryId: "leaf", messageId: "step-1" }]);
+    } finally {
+      await runtime.close();
+    }
+  },
+);
+
 it.each([
   "warm",
   "fork auth",
@@ -172,6 +293,7 @@ it.each([
   "cwd",
   "missing",
   "ambiguous",
+  "duplicate step",
   "edited",
   "unsettled",
   "writable",
@@ -181,13 +303,7 @@ it.each([
   const tape = new AgyReplay();
   const { layout } = tape;
   if (which === "warm" || which === "rejected") vi.stubEnv("PI_ANTIGRAVITY_ACP_DEBUG", "1");
-  mkdirSync(layout.acpConversationsDir, { recursive: true });
-  mkdirSync(layout.acpProfileDir, { recursive: true });
-  using db = new DatabaseSync(join(layout.acpConversationsDir, `${child}.db`));
-  db.exec("CREATE TABLE steps(idx INTEGER); CREATE TABLE gen_metadata(idx INTEGER)");
-  for (const step of snap.storage.steps) db.prepare("INSERT INTO steps VALUES (?)").run(step);
-  for (const idx of snap.storage.gen_metadata)
-    db.prepare("INSERT INTO gen_metadata VALUES (?)").run(idx);
+  using db = forkDatabase(layout);
   if (which === "wrong cut") db.exec("INSERT INTO steps VALUES (2)");
   const store = new AcpSessionStore();
   if (which === "checkpoint auth") tape.replies = { "session/prompt": ["turn", "auth"] };
@@ -240,6 +356,7 @@ it.each([
     if (which === "cwd") saved.cwd = "/elsewhere";
     if (which === "missing") delete saved.anchors;
     if (which === "ambiguous") saved.anchors!.push(saved.anchors![0]);
+    if (which === "duplicate step") saved.anchors!.push({ ...saved.anchors![0], entryId: "other" });
     store.save(saved);
     if (which !== "writable") vi.stubEnv("YAAT_READ_ONLY", "1");
     const header = {
