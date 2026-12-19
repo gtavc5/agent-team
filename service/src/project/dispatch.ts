@@ -18,7 +18,7 @@ import type { MessageOrigin } from "../workspace/types";
 import type { Workspace } from "../workspace/workspace";
 import type { ProjectBoard } from "./board";
 import type { ProjectHost } from "./host";
-import { projectLead, projectMembers } from "./session-view";
+import { oneLine, projectLead, projectMembers } from "./session-view";
 import type { Project, ProjectStore } from "./store";
 import { selectablePresetNames, type StartSessionArgs } from "./tools";
 
@@ -42,17 +42,35 @@ export interface ProjectDispatchDeps {
   onStopWorker(w: Workspace): void;
 }
 
+interface ScheduledTimer {
+  projectId: string;
+  label?: string;
+  dueAt: number;
+}
+
 export class ProjectDispatch {
   // Times handed out by takeStartSlot that are not long past.
   private slots: number[] = [];
   private readonly peerLog = new Map<string, number[]>();
-  private readonly timers = new Map<ReturnType<typeof setTimeout>, string>();
+  private readonly timers = new Map<ReturnType<typeof setTimeout>, ScheduledTimer>();
   private closed = false;
 
   constructor(private readonly deps: ProjectDispatchDeps) {}
 
   get timerCount(): number {
     return this.timers.size;
+  }
+
+  timerDetails(limit = 10): string[] {
+    const now = Date.now();
+    return [...this.timers.values()]
+      .sort((a, b) => a.dueAt - b.dueAt)
+      .slice(0, limit)
+      .map((meta) => {
+        const remainingSec = Math.max(0, Math.ceil((meta.dueAt - now) / 1000));
+        const desc = meta.label ?? `Scheduled project timer (${meta.projectId})`;
+        return `${desc} (~${remainingSec}s left)`;
+      });
   }
 
   close(): void {
@@ -67,16 +85,22 @@ export class ProjectDispatch {
   }
 
   cancelProjectTimers(projectId: string): void {
-    for (const [timer, owner] of this.timers) {
-      if (owner !== projectId) continue;
+    for (const [timer, meta] of this.timers) {
+      if (meta.projectId !== projectId) continue;
       clearTimeout(timer);
       this.timers.delete(timer);
     }
   }
 
   // A throw in a timer would take the server down.
-  later(projectId: string, ms: number, fn: () => void): ReturnType<typeof setTimeout> | undefined {
+  later(
+    projectId: string,
+    ms: number,
+    fn: () => void,
+    label?: string,
+  ): ReturnType<typeof setTimeout> | undefined {
     if (this.closed || this.deps.store.get(projectId)?.status !== "active") return undefined;
+    const dueAt = Date.now() + Math.max(0, ms);
     const t = setTimeout(() => {
       this.timers.delete(t);
       try {
@@ -85,7 +109,7 @@ export class ProjectDispatch {
         console.error("[projects]", e);
       }
     }, ms);
-    this.timers.set(t, projectId);
+    this.timers.set(t, { projectId, label, dueAt });
     return t;
   }
 
@@ -189,9 +213,14 @@ export class ProjectDispatch {
     if (delay > 0) {
       const agentId = agent.info.id;
       w.pauseAgent(agentId, now + delay);
-      this.later(w.projectLink!.projectId, delay, () => {
-        if (this.deps.host.workspace(w.id) === w) w.endPause(agentId);
-      });
+      this.later(
+        w.projectLink!.projectId,
+        delay,
+        () => {
+          if (this.deps.host.workspace(w.id) === w) w.endPause(agentId);
+        },
+        `Worker start stagger pause: "${oneLine(w.name, 80) || w.id}"`,
+      );
     }
     return delay;
   }

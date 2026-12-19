@@ -34,7 +34,12 @@ export interface ProjectReportingDeps {
   leadOnline(project: Project): boolean;
   stamp(projectId: string, sessionId?: string): Promise<Stamp>;
   takeStartSlot(earliest?: number): number;
-  later(projectId: string, ms: number, fn: () => void): ReturnType<typeof setTimeout> | undefined;
+  later(
+    projectId: string,
+    ms: number,
+    fn: () => void,
+    label?: string,
+  ): ReturnType<typeof setTimeout> | undefined;
   cancelTimer(timer: ReturnType<typeof setTimeout>): void;
   assertDispatchAllowed(): void;
   deliver(
@@ -173,11 +178,18 @@ export class ProjectReporting {
   private settleAfter(w: Workspace, ms: number): void {
     const pending = this.settling.get(w.id);
     if (pending) this.deps.cancelTimer(pending);
-    const t = this.deps.later(w.projectLink!.projectId, ms, () => {
-      this.settling.delete(w.id);
-      void this.tellIfSilent(w.id).catch((error) => console.error("[projects]", error));
-      this.showAwaiting(w);
-    });
+    const secs = Math.round(ms / 1000);
+    const label = `${secs}s worker settle check (waiting to confirm worker report): "${oneLine(w.name, 80) || w.id}"`;
+    const t = this.deps.later(
+      w.projectLink!.projectId,
+      ms,
+      () => {
+        this.settling.delete(w.id);
+        void this.tellIfSilent(w.id).catch((error) => console.error("[projects]", error));
+        this.showAwaiting(w);
+      },
+      label,
+    );
     if (t) this.settling.set(w.id, t);
   }
 
@@ -301,10 +313,15 @@ export class ProjectReporting {
     const delay = this.deps.takeStartSlot();
     if (delay === 0) return this.carryOnNow(w, cut);
     this.carrying.add(w.id);
-    const t = this.deps.later(w.projectLink!.projectId, delay, () => {
-      this.carrying.delete(w.id);
-      this.carryOnNow(w, cut);
-    });
+    const t = this.deps.later(
+      w.projectLink!.projectId,
+      delay,
+      () => {
+        this.carrying.delete(w.id);
+        this.carryOnNow(w, cut);
+      },
+      `Post-restart resume delay: "${oneLine(w.name, 80) || w.id}"`,
+    );
     if (!t) this.carrying.delete(w.id);
   }
 

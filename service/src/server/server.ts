@@ -294,6 +294,15 @@ export class Server {
               return [{ id: w.id, ...(title ? { title } : {}), reason }];
             })
             .slice(0, 20),
+        () => {
+          const details: Record<string, string[]> = { ...this.projects.deployBlockerDetails() };
+          const probes = [
+            ...(this.catalog.checkingAuth ? ["Auth check in progress"] : []),
+            ...(this.quotaService.inFlight ? ["Quota refresh in progress"] : []),
+          ];
+          if (probes.length) details.probes = probes;
+          return details;
+        },
       );
 
     this.http = new HttpHandler(

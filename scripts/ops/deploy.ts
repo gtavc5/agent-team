@@ -53,6 +53,7 @@ export interface DeployState {
   recoveryRequired?: boolean;
   blockers?: Record<string, number>;
   blockingWorkspaces?: BlockingWorkspace[];
+  blockerDetails?: Record<string, string[]>;
   error?: string;
   logFile?: string;
   errorDetail?: string;
@@ -440,10 +441,40 @@ function formatBlockingWorkspaces(workspaces: BlockingWorkspace[] | undefined): 
     .join("; ");
 }
 
+const stripLineBreaks = (s: string) => s.replace(/[\r\n]+/g, " ").trim();
+// Ignore ticking countdowns so waiting polls do not log once per second.
+const stripCountdown = (s: string) => s.replace(/ \(~\d+s left\)/g, "");
+
+function readBlockerDetails(raw: unknown): Record<string, string[]> | undefined {
+  if (!isRecord(raw)) return undefined;
+  const out: Record<string, string[]> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (!Array.isArray(v)) continue;
+    const list = v
+      .filter((x): x is string => typeof x === "string")
+      .map(stripLineBreaks)
+      .filter(Boolean);
+    if (list.length) out[k] = list;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+function formatBlockerDetailsLog(details: Record<string, string[]> | undefined): string {
+  return Object.entries(details ?? {})
+    .filter(([, list]) => list.length > 0)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(
+      ([k, list]) =>
+        `${k}: ${list.slice(0, 5).map(stripLineBreaks).join("; ")}${list.length > 5 ? `; +${list.length - 5} more` : ""}`,
+    )
+    .join(" | ");
+}
+
 function formatWaitingSummary(
   sealed: unknown,
   blockers: Record<string, number>,
   blockingWorkspaces: BlockingWorkspace[] | undefined,
+  blockerDetails?: Record<string, string[]>,
 ): string | null {
   const parts: string[] = [];
   if (sealed) parts.push("sealed=true");
@@ -451,6 +482,8 @@ function formatWaitingSummary(
   if (blockerText) parts.push(`blockers=${blockerText}`);
   const wsText = formatBlockingWorkspaces(blockingWorkspaces);
   if (wsText) parts.push(`workspaces=[${wsText}]`);
+  const detailText = formatBlockerDetailsLog(blockerDetails);
+  if (detailText) parts.push(`details=[${detailText}]`);
   return parts.length ? `waiting: ${parts.join(" ")}` : null;
 }
 
@@ -470,8 +503,10 @@ function formatSealRetrySummary(sealed: unknown, deployId: string): string {
     ? formatBlockingWorkspaces(sealed.blockingWorkspaces as BlockingWorkspace[])
     : "";
   if (wsText) parts.push(`workspaces=[${wsText}]`);
+  const detailText = formatBlockerDetailsLog(readBlockerDetails(sealed.blockerDetails));
+  if (detailText) parts.push(`details=[${detailText}]`);
   if (typeof sealed.error === "string" && sealed.error)
-    parts.push(`error=${sealed.error.replace(/[\r\n]+/g, " ")}`);
+    parts.push(`error=${stripLineBreaks(sealed.error)}`);
   return `seal retry: ${parts.join(" ")}`;
 }
 
@@ -610,12 +645,19 @@ export async function runDeploy(
         const blockingWorkspaces = Array.isArray(raw.blockingWorkspaces)
           ? (raw.blockingWorkspaces as BlockingWorkspace[])
           : undefined;
-        setPhase("waiting", { blockers, blockingWorkspaces });
-        const waitingLine = formatWaitingSummary(raw.sealed, blockers, blockingWorkspaces);
+        const blockerDetails = readBlockerDetails(raw.blockerDetails);
+        setPhase("waiting", { blockers, blockingWorkspaces, blockerDetails });
+        const waitingLine = formatWaitingSummary(
+          raw.sealed,
+          blockers,
+          blockingWorkspaces,
+          blockerDetails,
+        );
         if (waitingLine) {
-          if (waitingLine !== lastWaiting) {
+          const waitingKey = stripCountdown(waitingLine);
+          if (waitingKey !== lastWaiting) {
             appendLog(waitingLine);
-            lastWaiting = waitingLine;
+            lastWaiting = waitingKey;
             lastSealRetry = "";
           }
         } else if (lastWaiting) {
@@ -641,9 +683,10 @@ export async function runDeploy(
           }
           if (!stopReason()) {
             const retryLine = formatSealRetrySummary(sealed, id);
-            if (retryLine !== lastSealRetry) {
+            const retryKey = stripCountdown(retryLine);
+            if (retryKey !== lastSealRetry) {
               appendLog(retryLine);
-              lastSealRetry = retryLine;
+              lastSealRetry = retryKey;
               lastWaiting = "";
             }
           }
@@ -879,11 +922,38 @@ export async function runDeploy(
   });
 }
 
+const WORKSPACE_REASONS: Record<string, string> = {
+  pending_dialog: "waiting on a user dialog",
+  active_turn: "running a turn",
+  queued_messages: "has queued messages",
+  agent_busy: "agent is busy",
+  rate_limit_hold: "paused for rate limit",
+  background_task: "running a background task",
+  session_busy: "backend session is busy",
+};
+
+const BLOCKER_LABELS: Record<string, (n: number) => string> = {
+  workspaces: (n) => `Active ${n === 1 ? "session" : "sessions"} (${n})`,
+  projectTimers: (n) => `Scheduled project ${n === 1 ? "timer" : "timers"} (${n} pending)`,
+  probes: (n) => `Auth or quota check in progress (${n})`,
+  retries: (n) => `Pending turn ${n === 1 ? "retry" : "retries"} (${n})`,
+  projectCommits: (n) => `Saving project state (${n} pending)`,
+  inboxRecovery: (n) => `Delivering worker reports (${n} pending)`,
+  backendCleanup: (n) => `Stopping idle backend processes (${n})`,
+  requests: (n) => `In-flight HTTP/WS ${n === 1 ? "request" : "requests"} (${n})`,
+  bootstrap: () => "Restoring workspaces on startup",
+  retirement: () => "Retiring idle backends for cutover",
+  shutdown: () => "Server shutting down",
+};
+
 function emitWithWarnings(
   json: boolean,
   unit: Pick<Unit, "os">,
   payload: Record<string, unknown>,
-  human: string | Array<string | false | null | undefined>,
+  human:
+    | string
+    | Array<string | false | null | undefined>
+    | ((warningCount: number) => Array<string | false | null | undefined>),
   indent = "",
 ): void {
   const warnings =
@@ -896,36 +966,79 @@ function emitWithWarnings(
           },
         ]
       : [];
+  const body = typeof human === "function" ? human(warnings.length) : human;
   const lines = [
-    ...(Array.isArray(human) ? human : [human]),
+    ...(Array.isArray(body) ? body : [body]),
     ...warnings.map((w) => `${indent}Warning [${w.code}]: ${w.message} ${w.nextStep}`),
   ];
   emit(json, warnings.length ? { ...payload, warnings } : payload, lines);
 }
 
-function formatState(state: DeployState | null, root: string): Array<string | false> {
+function formatState(state: DeployState | null, root: string, warningCount = 0): string[] {
   const releases = `  Releases: current=${readPointer(root, "current") ?? "legacy"}  previous=${readPointer(root, "previous") ?? "none"}`;
   if (!state) return ["Deploy status: idle", releases];
-  const blockers = Object.entries(state.blockers ?? {})
-    .filter(([, n]) => n > 0)
-    .map(([k, n]) => `${k}=${String(n)}`);
+  const header = [`Deploy ${state.id}: ${state.phase} (${state.mode})`, releases];
+  const footer = [
+    state.recoveryRequired && "  Recovery: ./scripts/yaat-service.sh deploy --force",
+    state.logFile && `  Log: ${stripLineBreaks(state.logFile)}`,
+    state.hint && `  ${stripLineBreaks(state.hint)}`,
+    state.errorDetail && `  Detail: ${stripLineBreaks(state.errorDetail)}`,
+    state.error && `  Error: ${stripLineBreaks(state.error.split("\n")[0])}`,
+  ].filter((x): x is string => Boolean(x));
+
+  const blockers = state.blockers ?? {};
+  const details = state.blockerDetails ?? {};
   const ws = state.blockingWorkspaces ?? [];
-  return [
-    `Deploy ${state.id}: ${state.phase} (${state.mode})`,
-    releases,
-    Boolean(blockers.length) && `  Blockers: ${blockers.join(", ")}`,
-    ...ws
-      .slice(0, 5)
-      .map(
-        (w) => `    - ${w.id}${w.title ? ` "${w.title}"` : ""}${w.reason ? ` (${w.reason})` : ""}`,
-      ),
-    ws.length > 5 && `    ... +${ws.length - 5} more workspaces`,
-    Boolean(state.recoveryRequired) && "  Recovery: ./scripts/yaat-service.sh deploy --force",
-    Boolean(state.logFile) && `  Log: ${state.logFile}`,
-    Boolean(state.hint) && `  ${state.hint}`,
-    Boolean(state.errorDetail) && `  Detail: ${state.errorDetail}`,
-    Boolean(state.error) && `  Error: ${state.error!.split("\n")[0]}`,
+  const items: string[] = [];
+  let overflow = 0;
+  const keys = [
+    ...Object.keys(BLOCKER_LABELS),
+    ...[...new Set([...Object.keys(blockers), ...Object.keys(details)])]
+      .filter((k) => !(k in BLOCKER_LABELS))
+      .sort(),
   ];
+  for (const k of keys) {
+    const n = typeof blockers[k] === "number" && blockers[k] > 0 ? blockers[k] : 0;
+    if (k === "workspaces" && ws.length) {
+      for (const w of ws.slice(0, 5)) {
+        const owner = w.title ? `"${stripLineBreaks(w.title)}" (${w.id})` : w.id;
+        const why = w.reason
+          ? (WORKSPACE_REASONS[w.reason] ?? w.reason.replace(/[_-]+/g, " "))
+          : "busy";
+        items.push(`Active session ${owner} — ${why}`);
+      }
+      overflow += Math.max(0, Math.max(ws.length, n) - Math.min(ws.length, 5));
+    } else if (details[k]?.length) {
+      for (const d of details[k].slice(0, 5)) items.push(stripLineBreaks(d));
+      overflow += Math.max(0, Math.max(details[k].length, n) - Math.min(details[k].length, 5));
+    } else if (n > 0) {
+      const words = k
+        .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+        .replace(/[_-]+/g, " ")
+        .trim()
+        .toLowerCase();
+      items.push(
+        BLOCKER_LABELS[k]?.(n) ??
+          `${words ? `${words[0].toUpperCase()}${words.slice(1)}` : "Pending work"} (${n} pending)`,
+      );
+    }
+  }
+
+  const waiting: string[] = [];
+  if (items.length || overflow) {
+    const budget = 20 - header.length - footer.length - warningCount;
+    if (budget >= 2) {
+      waiting.push("  Waiting on:");
+      const slots = budget - 1;
+      const needMore = overflow > 0 || items.length > slots;
+      const shown = needMore ? Math.min(items.length, Math.max(0, slots - 1)) : items.length;
+      for (const item of items.slice(0, shown)) waiting.push(`    - ${item}`);
+      if (needMore) waiting.push(`    ... +${overflow + items.length - shown} more`);
+    } else if (budget === 1) {
+      waiting.push(`  Waiting on: ${items.length + overflow} items`);
+    }
+  }
+  return [...header, ...waiting, ...footer];
 }
 
 export function deployStatus(unit: Unit, json: boolean): void {
@@ -934,7 +1047,7 @@ export function deployStatus(unit: Unit, json: boolean): void {
   const current = readPointer(root, "current");
   const previous = readPointer(root, "previous");
   const payload = { ok: true, ...(state ?? { id: null, phase: "idle" }), current, previous };
-  emitWithWarnings(json, unit, payload, formatState(state, root), "  ");
+  emitWithWarnings(json, unit, payload, (w) => formatState(state, root, w), "  ");
 }
 
 export function deployCancel(unit: Unit, requestedId: string, json: boolean): void {

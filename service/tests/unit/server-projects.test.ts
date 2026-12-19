@@ -440,6 +440,49 @@ describe("server project boundaries", () => {
     expect(spawn).toHaveBeenCalledOnce();
   });
 
+  it("reports live project timer blockerDetails with workspace label and remaining seconds, then clears on fire and cancel", async () => {
+    useRecoveryClock();
+    const { server, prompt, rpc, waitForFrame } = await startSeeded(undefined, true);
+    // Run a worker turn to completion so ProjectReporting arms the real SETTLE_MS timer.
+    prompt("ws-live", "worker task", { requestId: "w-1" });
+    await waitForFrame("send_receipt", "worker prompt admitted", matchesRequest("w-1"));
+    const workerSession = sessionsByAgent.get("a-live")!;
+    workerSession.emit("event", { kind: "result", content: "done" });
+
+    const initial = await rpc({ cmd: "status" });
+    expect(initial.blockers).toMatchObject({ projectTimers: 1 });
+    expect(initial.blockerDetails?.projectTimers).toEqual([
+      `15s worker settle check (waiting to confirm worker report): "live" (~${Math.round(SETTLE_MS / 1000)}s left)`,
+    ]);
+
+    // Remaining seconds tick down as time advances.
+    await vi.advanceTimersByTimeAsync(3_000);
+    const mid = await rpc({ cmd: "status" });
+    expect(mid.blockerDetails?.projectTimers).toEqual([
+      '15s worker settle check (waiting to confirm worker report): "live" (~12s left)',
+    ]);
+
+    // Once the settle timer fires, projectTimers clears completely.
+    await vi.advanceTimersByTimeAsync(SETTLE_MS);
+    const cleared = await rpc({ cmd: "status" });
+    expect(cleared.blockers).toMatchObject({ projectTimers: 0 });
+    expect(cleared.blockerDetails?.projectTimers).toBeUndefined();
+
+    // Direct ProjectDispatch.later timers also populate blockerDetails and clear on cancel.
+    const dispatch = server["projects"]["dispatch"];
+    const timer = dispatch.later("proj-1", 10_000, () => {}, 'Worker start stagger pause: "live"');
+    expect(timer).toBeDefined();
+    const staggered = await rpc({ cmd: "status" });
+    expect(staggered.blockers).toMatchObject({ projectTimers: 1 });
+    expect(staggered.blockerDetails?.projectTimers).toEqual([
+      'Worker start stagger pause: "live" (~10s left)',
+    ]);
+    dispatch.cancelTimer(timer!);
+    const afterCancel = await rpc({ cmd: "status" });
+    expect(afterCancel.blockers).toMatchObject({ projectTimers: 0 });
+    expect(afterCancel.blockerDetails?.projectTimers).toBeUndefined();
+  });
+
   it.each(["read", "unread"] as const)(
     "dispatches a due schedule after a later promoted input is %s and the FIFO drains",
 

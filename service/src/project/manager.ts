@@ -79,7 +79,7 @@ export class ProjectManager {
       leadOnline: (project) => this.leadOnline(project),
       stamp: (pid, sid) => this.stamp(pid, sid),
       takeStartSlot: (earliest) => this.dispatch.takeStartSlot(earliest),
-      later: (id, ms, fn) => this.dispatch.later(id, ms, fn),
+      later: (id, ms, fn, label) => this.dispatch.later(id, ms, fn, label),
       cancelTimer: (t) => this.dispatch.cancelTimer(t),
       assertDispatchAllowed: () => this.dispatch.assertDispatchAllowed(),
       deliver: (target, text, from, prompt) => this.dispatch.deliver(target, text, from, prompt),
@@ -117,6 +117,13 @@ export class ProjectManager {
       projectCommits: this.commitLock.pending,
       inboxRecovery: this.reporting.drainingCount,
       projectTimers: this.dispatch.timerCount,
+    };
+  }
+
+  deployBlockerDetails(): Record<string, string[]> {
+    const projectTimers = this.dispatch.timerDetails();
+    return {
+      ...(projectTimers.length ? { projectTimers } : {}),
     };
   }
 

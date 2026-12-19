@@ -269,6 +269,97 @@ describe.skipIf(process.platform === "win32")("two-version deploy", () => {
     ]);
   });
 
+  it("deduplicates ticking timer countdowns in logs and renders <= 20-line plain-language deploy-status", async () => {
+    await seedAll("gen-old");
+    point("current", "gen-old");
+    writeDeployState("w-timer", "queued");
+    let fakeNow = Date.parse("2026-12-13T21:05:00.000Z");
+    const timer = (s: number) =>
+      `15s worker settle check (waiting to confirm worker report): "Worker A" (~${s}s left)`;
+    const statusQueue = [
+      idleStatus(),
+      ident("gen-old", {
+        sealed: false,
+        blockers: { projectTimers: 1 },
+        blockerDetails: { projectTimers: [timer(15)] },
+      }),
+      ident("gen-old", {
+        sealed: false,
+        blockers: { projectTimers: 1 },
+        blockerDetails: { projectTimers: [timer(14)] },
+      }),
+      idleStatus(),
+    ];
+    const seen: string[] = [];
+    await expectPhase(
+      deferredRun("w-timer", {
+        now: () => fakeNow,
+        pause: () => {
+          seen.push(deploy.readState(root)?.blockerDetails?.projectTimers?.[0] ?? "");
+          fakeNow += 1000;
+          return Promise.resolve();
+        },
+        request: (_base, msg) =>
+          Promise.resolve(
+            (msg as Record<string, unknown>).cmd === "seal"
+              ? ident("gen-old", { sealed: true, deployId: "w-timer", commitReady: true })
+              : (statusQueue.shift() ?? idleStatus()),
+          ),
+      }),
+      "succeeded",
+    );
+    expect(seen.slice(0, 2)).toEqual([timer(15), timer(14)]);
+    expect(read(deploy.readState(root)!.logFile!).trim().split("\n")).toEqual([
+      `[2026-12-13T21:05:00.000Z] waiting: blockers=projectTimers=1 details=[projectTimers: ${timer(15)}]`,
+      "[2026-12-13T21:05:02.000Z] waiting: cleared",
+      "[2026-12-13T21:05:02.000Z] seal: sealed",
+    ]);
+
+    const capture = (json: boolean, u = unit) => {
+      const out: string[] = [];
+      const spy = vi.spyOn(console, "log").mockImplementation((x?: unknown) => {
+        out.push(typeof x === "string" ? x : JSON.stringify(x));
+      });
+      try {
+        deploy.deployStatus(u, json);
+      } finally {
+        spy.mockRestore();
+      }
+      return out.join("\n");
+    };
+    const waitingState = {
+      blockers: { workspaces: 12, projectTimers: 6, probes: 1, projectCommits: 1, requests: 2 },
+      blockingWorkspaces: Array.from({ length: 12 }, (_, i) => ({
+        id: `ws-${i + 1}`,
+        title: `Session ${i + 1}`,
+        reason: i === 0 ? "active_turn" : "session_busy",
+      })),
+      blockerDetails: {
+        projectTimers: Array.from({ length: 6 }, (_, i) => timer(12 - i)),
+        probes: ["Auth check in progress"],
+      },
+      recoveryRequired: true,
+      logFile: "/tmp/d6a3a4d7.log",
+      error: "Delayed",
+    };
+    writeDeployState("d6a3a4d7", "waiting", waitingState);
+
+    const human = capture(false, { ...unit, os: "Darwin" });
+    expect(human.split("\n").length).toBeLessThanOrEqual(20);
+    expect(human).toContain("  Waiting on:");
+    expect(human).toContain('Active session "Session 1" (ws-1) — running a turn');
+    expect(human).toContain(timer(12));
+    expect(human).toMatch(/\.\.\. \+\d+ more/);
+    expect(human).not.toMatch(/Blockers:|projectTimers|projectCommits|active_turn|session_busy/);
+    expect(JSON.parse(capture(true, { ...unit, os: "Linux" }))).toMatchObject({
+      ok: true,
+      id: "d6a3a4d7",
+      blockers: waitingState.blockers,
+      blockingWorkspaces: waitingState.blockingWorkspaces,
+      blockerDetails: waitingState.blockerDetails,
+    });
+  });
+
   it.each([true, false])(
     "only runs npm ci under seal and unseals on failure (expired: %s)",
     async (expired) => {
