@@ -1,33 +1,94 @@
 import { lstatSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { DatabaseSync } from "node:sqlite";
-import { yaatLayout } from "../storage/layout";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
+import { withStoreLock } from "../acp-provider/acp/store-lock";
+import { writeAtomicJson } from "../storage/atomic-write";
+import { privateDirectoryExists, removePrivateDirectory, yaatLayout } from "../storage/layout";
 import { readBounded } from "../storage/regular";
 import { readWorkspaceMetadata } from "../workspace/state";
 
 const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
-const retentionMs = 30 * 86400_000;
+const retentionMs = 7 * 86400_000;
+type RegistryRow = Record<string, unknown> & { acpSessionId: string };
 
-// Discovery filters conflicting bindings; for deletion every reference is a veto.
-function registered(file: string): Set<string> | undefined {
+const isUuid = (v: unknown): v is string =>
+  typeof v === "string" && v.length === 36 && uuid.test(v);
+
+// Fail closed on corrupt, symlinked, hard-linked, or unrecognized registry files.
+function readRegistry(file: string, root: string): RegistryRow[] | undefined {
   try {
-    const rows: unknown = JSON.parse(
-      readBounded(file, 2 * 1024 * 1024, "Oversized registry").bytes.toString(),
+    const parsed: unknown = JSON.parse(
+      readBounded(file, 2 * 1024 * 1024, "Oversized registry", root).bytes.toString(),
     );
-    if (!Array.isArray(rows)) return;
-    const result = new Set<string>();
-    for (const row of rows as unknown[]) {
-      if (!row || typeof row !== "object" || !("acpSessionId" in row)) return;
-      const id = row.acpSessionId;
-      if (typeof id !== "string" || !uuid.test(id) || id.length !== 36) return;
-      result.add(id.toLowerCase());
-    }
-    return result;
+    if (!Array.isArray(parsed)) return;
+    if (
+      (parsed as unknown[]).some(
+        (r) =>
+          !r ||
+          typeof r !== "object" ||
+          Array.isArray(r) ||
+          !isUuid((r as Record<string, unknown>).acpSessionId),
+      )
+    )
+      return;
+    return parsed as RegistryRow[];
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return new Set<string>();
-    return;
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? [] : undefined;
   }
+}
+
+function scanWorkspaces(baseDir: string, cutoff: number) {
+  const archived = new Set<string>();
+  const protectedAcp = new Set<string>();
+  const protectedPi = new Set<string>();
+  for (const ws of readWorkspaceMetadata(baseDir)) {
+    if (typeof ws.archivedAt === "number" && ws.archivedAt > 0 && ws.archivedAt < cutoff) {
+      archived.add(ws.id);
+      continue;
+    }
+    for (const agent of ws.agents) {
+      if (isUuid(agent?.session?.sessionId)) protectedPi.add(agent.session.sessionId.toLowerCase());
+      for (const retired of agent?.retiredSessions ?? []) {
+        if (isUuid(retired?.sessionId)) protectedPi.add(retired.sessionId.toLowerCase());
+        for (const id of retired?.acpSessionIds ?? []) {
+          if (isUuid(id)) protectedAcp.add(id.toLowerCase());
+        }
+      }
+    }
+  }
+  return { archived, protectedAcp, protectedPi };
+}
+
+function unbindDecision(
+  rows: readonly RegistryRow[],
+  sessionLower: string,
+  owner: string,
+  cutoff: number,
+  protectedPi: ReadonlySet<string>,
+  otherPiWorkspace: StatementSync,
+): "none" | "unbind" | "veto" {
+  const matching = rows.filter((r) => r.acpSessionId.toLowerCase() === sessionLower);
+  if (!matching.length) return "none";
+  let boundPi: string | undefined;
+  for (const row of matching) {
+    if (
+      typeof row.lastActive !== "number" ||
+      !Number.isFinite(row.lastActive) ||
+      row.lastActive >= cutoff
+    )
+      return "veto";
+    if (!isUuid(row.piSessionId)) return "veto";
+    const piLower = row.piSessionId.toLowerCase();
+    if (
+      (boundPi && boundPi !== piLower) ||
+      protectedPi.has(piLower) ||
+      otherPiWorkspace.get(row.piSessionId, owner)
+    )
+      return "veto";
+    boundPi = piLower;
+  }
+  return "unbind";
 }
 
 export function pruneArchivedAcp(baseDir: string, ledger: DatabaseSync): void {
@@ -36,35 +97,34 @@ export function pruneArchivedAcp(baseDir: string, ledger: DatabaseSync): void {
   if (process.platform === "win32") return;
   const layout = yaatLayout(baseDir);
   const cutoff = Date.now() - retentionMs;
-  const archived = new Set<string>();
-  for (const ws of readWorkspaceMetadata(baseDir)) {
-    if (typeof ws.archivedAt === "number" && ws.archivedAt > 0 && ws.archivedAt < cutoff)
-      archived.add(ws.id);
-  }
+  const { archived, protectedAcp, protectedPi } = scanWorkspaces(baseDir, cutoff);
   if (!archived.size) return;
   const dir = layout.acpConversationsDir;
   try {
     if (
-      ![
-        layout.root,
-        layout.stateDir,
-        layout.piHomeDir,
-        layout.acpProfileDir,
-        layout.acpGeminiDir,
-        dirname(dir),
-        dir,
-      ].every((p) => lstatSync(p).isDirectory())
+      !privateDirectoryExists(layout.acpProfileDir, layout.root) ||
+      !privateDirectoryExists(dir, layout.root)
     )
       return;
   } catch {
     return;
   }
-  const bindings = registered(layout.acpSessionRegistry);
-  if (!bindings) return;
+  const initialRegistry = readRegistry(layout.acpSessionRegistry, layout.root);
+  if (!initialRegistry) return;
+  // Prune only sessions with a complete cursor and one verified owning workspace;
+  // unlinked/orphaned DBs and brain dirs cannot prove usage completeness online.
   const candidates = ledger.prepare(`
     SELECT c.session, c.idx, min(w.workspace) AS owner FROM acp_cursor c
     JOIN usage_workspace w ON w.session=c.session COLLATE NOCASE AND w.source='acp'
     WHERE c.partial=0 GROUP BY c.session HAVING count(*)=1`);
+  const acpOwner = ledger.prepare(
+    `SELECT count(*) AS n, min(workspace) AS owner FROM usage_workspace
+      WHERE source='acp' AND session=? COLLATE NOCASE`,
+  );
+  const otherPiWorkspace = ledger.prepare(
+    `SELECT 1 FROM usage_workspace
+      WHERE source='pi' AND session=? COLLATE NOCASE AND workspace<>? LIMIT 1`,
+  );
   const fork = ledger
     .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='acp_fork'")
     .get()
@@ -75,16 +135,21 @@ export function pruneArchivedAcp(baseDir: string, ledger: DatabaseSync): void {
       AND timestamp IS NOT NULL AND model IS NOT NULL`,
   );
   for (const { session, idx, owner } of candidates.all()) {
-    if (
-      typeof session !== "string" ||
-      session.length !== 36 ||
-      !uuid.test(session) ||
-      typeof owner !== "string" ||
-      !archived.has(owner) ||
-      bindings.has(session.toLowerCase())
-    )
-      continue;
+    if (!isUuid(session) || typeof owner !== "string" || !archived.has(owner)) continue;
+    const sessionLower = session.toLowerCase();
+    if (protectedAcp.has(sessionLower)) continue;
     try {
+      if (
+        unbindDecision(
+          initialRegistry,
+          sessionLower,
+          owner,
+          cutoff,
+          protectedPi,
+          otherPiWorkspace,
+        ) === "veto"
+      )
+        continue;
       const stem = join(dir, session);
       const files = [".db", ".db-wal", ".db-shm", ".meta"].map((s) => stem + s);
       const stats = files.map((f) => lstatSync(f, { throwIfNoEntry: false }));
@@ -123,20 +188,46 @@ export function pruneArchivedAcp(baseDir: string, ledger: DatabaseSync): void {
       using db = new DatabaseSync(pathToFileURL(files[0]).href + "?mode=rw");
       db.exec("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE");
       if (!complete(db)) continue;
-      // Recheck ownership after verification, which may scan many inference rows.
-      if (
-        registered(layout.acpSessionRegistry)?.has(session.toLowerCase()) !== false ||
-        !Array.from(readWorkspaceMetadata(baseDir)).some(
-          (ws) =>
-            ws.id === owner &&
-            typeof ws.archivedAt === "number" &&
-            ws.archivedAt > 0 &&
-            ws.archivedAt < cutoff,
-        )
-      )
-        continue;
       const current = lstatSync(files[0]);
-      if (current.ino !== stats[0].ino || current.dev !== stats[0].dev) continue;
+      if (current.ino !== stats[0].ino || current.dev !== stats[0].dev || current.mtimeMs >= cutoff)
+        continue;
+      // Re-verify ownership and atomically unbind expired entries before mutating WAL or unlinking.
+      if (!privateDirectoryExists(layout.acpProfileDir, layout.root)) continue;
+      const cleared = withStoreLock(layout.acpSessionRegistry, () => {
+        if (!privateDirectoryExists(layout.acpProfileDir, layout.root)) return false;
+        const fresh = readRegistry(layout.acpSessionRegistry, layout.root);
+        if (!fresh) return false;
+        const own = scanWorkspaces(baseDir, cutoff);
+        const row = acpOwner.get(session);
+        if (
+          !own.archived.has(owner) ||
+          own.protectedAcp.has(sessionLower) ||
+          row?.n !== 1 ||
+          row.owner !== owner
+        )
+          return false;
+        const decision = unbindDecision(
+          fresh,
+          sessionLower,
+          owner,
+          cutoff,
+          own.protectedPi,
+          otherPiWorkspace,
+        );
+        if (decision === "veto") return false;
+        if (decision === "unbind") {
+          writeAtomicJson(
+            layout.acpSessionRegistry,
+            fresh.filter((r) => r.acpSessionId.toLowerCase() !== sessionLower),
+            () => {
+              if (!privateDirectoryExists(layout.acpProfileDir, layout.root))
+                throw Error("ACP profile directory changed");
+            },
+          );
+        }
+        return true;
+      });
+      if (!cleared) continue;
       // Switch a verified WAL to rollback mode under exclusive locking. SQLite
       // retires its own WAL/SHM and leaves a complete DB if any later removal fails.
       db.exec("COMMIT");
@@ -146,11 +237,25 @@ export function pruneArchivedAcp(baseDir: string, ledger: DatabaseSync): void {
         const now = lstatSync(file, { throwIfNoEntry: false });
         if (!now) continue;
         const prior = stats[i];
-        if (!prior || !now.isFile() || now.dev !== prior.dev || now.ino !== prior.ino)
+        if (
+          !prior ||
+          !now.isFile() ||
+          now.nlink !== 1 ||
+          now.dev !== prior.dev ||
+          now.ino !== prior.ino
+        )
           throw Error("Conversation sidecar changed");
         unlinkSync(file);
       }
       unlinkSync(files[0]);
+      const brainDir = join(layout.acpBrainDir, session);
+      if (dirname(brainDir) === layout.acpBrainDir) {
+        try {
+          removePrivateDirectory(brainDir, layout.root);
+        } catch {
+          // Symlinked or inaccessible brain directories defer without affecting other sessions.
+        }
+      }
     } catch {
       // Missing files, SQLite locks and Windows sharing violations defer maintenance.
     }

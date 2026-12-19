@@ -8,7 +8,11 @@ import { RuntimeConfigError } from "../config/runtime";
 // offline Pi extension or Codex process can write to the real user's home.
 export function doctor(
   baseDir: string,
-  layoutContext: { installedRepoDir?: string } = {},
+  layoutContext: {
+    installedRepoDir?: string;
+    env?: NodeJS.ProcessEnv;
+    platform?: NodeJS.Platform;
+  } = {},
 ): { report: RuntimeReport; ok: boolean } {
   const layout = yaatLayout(baseDir);
   try {
@@ -54,7 +58,14 @@ export function doctor(
     return { report, ok: false };
   }
 
-  const report = serviceReport(baseDir, config, undefined);
+  const report = serviceReport(
+    baseDir,
+    config,
+    undefined,
+    layoutContext.env ?? process.env,
+    null,
+    layoutContext.platform ?? process.platform,
+  );
   const blocker = (code: string, source: string, value: string, nextStep: string) => {
     report.issues.push({
       stage: "startup",

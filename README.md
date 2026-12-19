@@ -139,7 +139,10 @@ Use TLS and keep authentication enabled when exposing the panel beyond localhost
   transparently on the next message without touching active turns, subagents,
   dialogs, or goals. Workspaces and active projects idle past
   `archive_after_days` are archived (never deleted): history leaves memory
-  (still on disk) and restoring or sending a message brings them back.
+  (still on disk) and restoring or sending a message brings them back. On macOS
+  with `afsctool` installed, archived Pi session logs and subagent artifacts
+  under `logs/pi-sessions/` are transparently APFS-compressed in place without
+  changing file format or resume semantics.
 
 ### Session attention
 
@@ -156,6 +159,10 @@ Pi sessions load `/quota` automatically. To use the same command in standalone P
 ## Requirements
 
 - Node.js 26+ (the history is stored with `node:sqlite`)
+- On macOS, `afsctool` (installed by `scripts/setup-prereqs.sh --install` or
+  `brew install afsctool`) for transparent APFS compression of archived Pi
+  session logs; missing `afsctool` is non-blocking and reported as a warning by
+  `doctor --json` and `deploy --json`
 - A [Codex](https://developers.openai.com/codex/cli) login, if you use Codex
   (`npx codex login` in the repository runs the bundled CLI)
 

@@ -1,6 +1,8 @@
 import {
+  chmodSync,
   copyFileSync,
   existsSync,
+  lstatSync,
   utimesSync,
   mkdirSync,
   readFileSync,
@@ -16,6 +18,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readAcpSessionId } from "../../src/session/acp/checkpoint-reminder";
 import { yaatLayout } from "../../src/storage/layout";
 import { recordUsage, withLedger } from "../../src/usage/ledger";
+import { pruneArchivedAcp } from "../../src/usage/acp-prune";
 import { syncAcp, syncSources } from "../../src/usage/sync";
 import { queryUsage, usageObservation } from "../usage-fixtures";
 import { overview } from "../../src/usage/queries";
@@ -303,7 +306,7 @@ describe("readAcpUsage", () => {
     expect(syncAcp(base)).toBe(0);
     expect(syncAcp(base)).toBe(0);
     expect(queryUsage(base)).toHaveLength(2);
-    // The registry binding expires before an archive becomes eligible for pruning.
+    // Archived forks remain prunable even after registry eviction.
     writeRegistry([]);
     const old = new Date(Date.now() - 40 * 86400_000);
     const cache = join(base, "cache");
@@ -524,7 +527,168 @@ describe("ACP parser generation replay", () => {
 });
 
 describe("archived ACP pruning after ingestion", () => {
-  it("requires an old archive, complete cursor, unlocked DB and released registry binding", () => {
+  type SeedOpts = {
+    ws?: string;
+    pi?: string;
+    acp?: string;
+    ageDays?: number;
+    archivedAt?: number | null;
+    lastActive?: number;
+    extraReg?: Record<string, unknown>[];
+    extraWs?: Record<string, unknown>[];
+  };
+  function seedPrune(o: SeedOpts = {}) {
+    const base = join(home, ".yaat"),
+      layout = yaatLayout(base),
+      ws = o.ws ?? "ws-sample",
+      pi = o.pi ?? piId,
+      acp = o.acp ?? acpId,
+      old = new Date(Date.now() - (o.ageDays ?? 8) * 86400_000),
+      archivedAt = "archivedAt" in o ? o.archivedAt : +old,
+      wsDir = join(base, "cache/workspaces");
+    mkdirSync(join(base, "logs/pi-sessions", ws), { recursive: true });
+    writeFileSync(
+      join(base, "logs/pi-sessions", ws, `sample_${pi}.jsonl`),
+      JSON.stringify({ type: "session", version: 3, id: pi }) + "\n",
+    );
+    rmSync(join(conversations, `${acp}.db`), { force: true });
+    const file = createDb(acp, [
+      [0, metadata(41, 0, scalar(2, 4))],
+      [1, metadata(42, 0, scalar(2, 5))],
+    ]);
+    const meta = file.slice(0, -3) + ".meta";
+    writeFileSync(meta, "");
+    for (const f of [file, meta]) utimesSync(f, old, old);
+    writeRegistry([
+      { piSessionId: pi, acpSessionId: acp, acpModelId: model, lastActive: o.lastActive ?? +old },
+      ...(o.extraReg ?? []),
+    ]);
+    const extraWs = o.extraWs ?? [];
+    mkdirSync(wsDir, { recursive: true });
+    writeFileSync(
+      join(base, "cache/index.json"),
+      JSON.stringify({ workspaceIds: [ws, ...extraWs.map((w) => String(w.id))] }),
+    );
+    writeFileSync(join(wsDir, `${ws}.json`), JSON.stringify({ id: ws, archivedAt, agents: [] }));
+    for (const w of extraWs) writeFileSync(join(wsDir, `${String(w.id)}.json`), JSON.stringify(w));
+    return { base, layout, file, meta, old, brainDir: join(layout.acpBrainDir, acp) };
+  }
+
+  it("unbinds >7d archived sessions, deletes DB and brain dir, and preserves active/orphan data", () => {
+    const active = { piSessionId: otherPi, acpSessionId: otherAcp, lastActive: Date.now() };
+    const { base, layout, file, meta, brainDir } = seedPrune({ ageDays: 8, extraReg: [active] });
+    const otherDb = createDb(otherAcp, [[0, metadata(50, 0, scalar(2, 9))]]);
+    const otherBrain = join(layout.acpBrainDir, otherAcp);
+    const orphanId = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    const orphanDb = createDb(orphanId, [[0, metadata(10, 0, scalar(2, 1))]]);
+    const orphanBrain = join(layout.acpBrainDir, orphanId);
+    const outside = join(home, "outside-target");
+    for (const d of [otherBrain, orphanBrain, outside, join(brainDir, "ro-sub")])
+      mkdirSync(d, { recursive: true });
+    writeFileSync(join(outside, "keep.txt"), "safe");
+    writeFileSync(join(brainDir, "ro-sub/f.md"), "ro");
+    const ancient = new Date(Date.now() - 40 * 86400_000);
+    utimesSync(orphanDb, ancient, ancient);
+    if (process.platform !== "win32") {
+      symlinkSync(outside, join(brainDir, "escape"));
+      chmodSync(join(brainDir, "ro-sub/f.md"), 0o444);
+      chmodSync(join(brainDir, "ro-sub"), 0o555);
+    }
+    expect(syncAcp(base)).toBe(0);
+    const pruned = process.platform !== "win32";
+    for (const p of [file, meta, brainDir]) expect(existsSync(p)).toBe(!pruned);
+    expect(readFileSync(join(outside, "keep.txt"), "utf8")).toBe("safe");
+    for (const p of [otherDb, otherBrain, orphanDb, orphanBrain]) expect(existsSync(p)).toBe(true);
+    expect(queryUsage(base)).toHaveLength(2);
+    expect(JSON.parse(readFileSync(registry, "utf8"))).toEqual(
+      pruned ? [active] : expect.any(Array),
+    );
+  });
+
+  it("preserves <7d archives, active workspaces, recent/missing lastActive, cross-workspace refs, and missing usage", () => {
+    const keep = (s: ReturnType<typeof seedPrune>) => {
+      expect(syncAcp(s.base)).toBe(0);
+      expect(existsSync(s.file) && existsSync(s.brainDir)).toBe(true);
+      expect(JSON.parse(readFileSync(registry, "utf8"))).toHaveLength(1);
+    };
+    const young = seedPrune({ ageDays: 5 });
+    mkdirSync(young.brainDir, { recursive: true });
+    keep(young);
+    keep(seedPrune({ archivedAt: null, ageDays: 10 }));
+    const recent = seedPrune({ ageDays: 10, lastActive: Date.now() - 2 * 86400_000 });
+    keep(recent);
+    writeRegistry([{ piSessionId: piId, acpSessionId: acpId }]);
+    keep(recent);
+    const ref = seedPrune({
+      ageDays: 10,
+      extraWs: [
+        {
+          id: "ws-active",
+          archivedAt: null,
+          agents: [
+            { session: { sessionId: otherPi }, retiredSessions: [{ acpSessionIds: [acpId] }] },
+          ],
+        },
+      ],
+    });
+    keep(ref);
+    writeFileSync(
+      join(ref.base, "cache/workspaces/ws-active.json"),
+      JSON.stringify({ id: "ws-active", archivedAt: null, agents: [] }),
+    );
+    withLedger(ref.base, (db) =>
+      db.prepare("INSERT OR IGNORE INTO usage_workspace VALUES('pi',?,'ws-active')").run(piId),
+    );
+    keep(ref);
+    withLedger(ref.base, (db) => {
+      db.prepare("DELETE FROM usage_workspace WHERE source='pi' AND workspace='ws-active'").run();
+      db.prepare("DELETE FROM observations WHERE source='acp' AND session=? AND id='0'").run(acpId);
+    });
+    keep(ref);
+  });
+
+  it("fails closed on corrupt/symlinked sessions.json, rejects symlinked brain dirs, and tolerates missing brain dir", () => {
+    const { base, layout, file, brainDir, old } = seedPrune({
+      ageDays: 10,
+      lastActive: Date.now(),
+    });
+    mkdirSync(brainDir, { recursive: true });
+    expect(syncAcp(base)).toBe(0);
+    writeFileSync(registry, "{bad-json");
+    withLedger(base, (db) => pruneArchivedAcp(base, db));
+    expect(existsSync(file) && existsSync(brainDir)).toBe(true);
+    expect(readFileSync(registry, "utf8")).toBe("{bad-json");
+
+    if (process.platform !== "win32") {
+      const body = JSON.stringify([{ piSessionId: piId, acpSessionId: acpId, lastActive: +old }]);
+      const extReg = join(home, "ext-sessions.json");
+      writeFileSync(extReg, body);
+      rmSync(registry);
+      symlinkSync(extReg, registry);
+      withLedger(base, (db) => pruneArchivedAcp(base, db));
+      expect(existsSync(file)).toBe(true);
+      expect(readFileSync(extReg, "utf8")).toBe(body);
+
+      const extBrain = join(home, "ext-brain");
+      mkdirSync(extBrain, { recursive: true });
+      writeFileSync(join(extBrain, "secret.txt"), "keep");
+      rmSync(brainDir, { recursive: true, force: true });
+      symlinkSync(extBrain, brainDir);
+      rmSync(registry);
+      writeFileSync(registry, body);
+      expect(syncAcp(base)).toBe(0);
+      expect(existsSync(file)).toBe(false);
+      expect(lstatSync(brainDir).isSymbolicLink()).toBe(true);
+      expect(readFileSync(join(extBrain, "secret.txt"), "utf8")).toBe("keep");
+    }
+
+    rmSync(layout.acpBrainDir, { recursive: true, force: true });
+    const noBrain = seedPrune({ ws: "ws-second", pi: otherPi, acp: otherAcp, ageDays: 10 });
+    expect(syncAcp(noBrain.base)).toBe(0);
+    expect(existsSync(noBrain.file)).toBe(process.platform === "win32");
+  });
+
+  it("requires an old archive, complete cursor, unlocked DB and stale or absent registry binding", () => {
     const base = join(home, ".yaat"),
       ws = "ws-sample";
     const sessions = join(base, "logs/pi-sessions", ws);

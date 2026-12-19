@@ -1,5 +1,6 @@
 import type { DiagnosticIssue } from "../session/model-selection";
 import { yaatLayout } from "../storage/layout";
+import { MISSING_AFSCTOOL, resolveAfsctool } from "../storage/apfs-compress";
 import { findExecutable } from "../config/runtime";
 import { hostPaths } from "../storage/host-paths";
 
@@ -59,6 +60,7 @@ export function serviceReport(
   discovery: ModelDiscoverySnapshot | undefined,
   env = process.env,
   ccpaProxy: ProxyHealth | null = null,
+  platform: NodeJS.Platform = process.platform,
 ): RuntimeReport {
   const report = runtimeReport(baseDir, env);
   report.ccpaProxy = ccpaProxy;
@@ -145,6 +147,22 @@ export function serviceReport(
       value: value ? "set (redacted)" : "unset",
       source: `config.toml: server.proxy.${key}`,
     };
+  if (platform === "darwin") {
+    const afsctool = resolveAfsctool({ platform, env });
+    report.facts.apfsCompression = fact(
+      afsctool ?? "not found",
+      afsctool ? "afsctool" : "PATH / Homebrew",
+    );
+    if (!afsctool) {
+      report.issues.push({
+        severity: "warning",
+        stage: "storage",
+        value: "not found",
+        source: "PATH / Homebrew",
+        ...MISSING_AFSCTOOL,
+      });
+    }
+  }
   report.issues.push(...(discovery?.issues ?? []));
 
   return report;

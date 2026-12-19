@@ -13,15 +13,15 @@ import { childTrace, historyMessage as msg, setupHistory } from "./helpers/histo
 import { setupProjects } from "./projectHarness";
 import { testDirectory } from "./helpers/temp-directory";
 
-describe("Search Index v6", () => {
-  it("rebuilds v5 to v6 with dedicated said/said_fts parity and intact entries/entries_fts", () => {
+describe("Search Index", () => {
+  it("rebuilds v5 with dedicated said/said_fts parity and intact entries/entries_fts", () => {
     const base = testDirectory("agent-team-history-v6-");
     const source = new HistoryDb(path.join(base, "history.db"));
     onTestFinished(() => source.close());
     source.save(
       "s1",
       [
-        msg("m1", "MIT公理设计方案", 100, {
+        msg("m1", "MIT公理设计方案", Date.now(), {
           events: [
             {
               kind: "tool_use",
@@ -61,15 +61,15 @@ describe("Search Index v6", () => {
     expect(index.sync(2000)).toBe(true);
 
     using db = new DatabaseSync(indexFile, { readOnly: true });
-    expect(db.prepare("pragma user_version").get()).toEqual({ user_version: 6 });
+    expect(db.prepare("pragma user_version").get()).toEqual({ user_version: 7 });
     const entrySaid = db
       .prepare(
-        "select id, session, message, ts, role, depth, subagent_task_id, lines, text from entries where kind = 'said' order by id",
+        "select id, session, message, ts, role, depth, subagent_task_id, lines from entries where kind = 'said' order by id",
       )
       .all();
     const saidRows = db
       .prepare(
-        "select id, session, message, ts, role, depth, subagent_task_id, lines, text from said order by id",
+        "select id, session, message, ts, role, depth, subagent_task_id, lines from said order by id",
       )
       .all();
     expect(saidRows).toEqual(entrySaid);

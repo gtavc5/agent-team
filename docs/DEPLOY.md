@@ -23,7 +23,7 @@ Verify the server is serving on `http://127.0.0.1:9800`:
 
 ## How Deployment Is Split
 
-- **Layer 1 — [`scripts/setup-prereqs.sh`](../scripts/setup-prereqs.sh):** one-time machine prerequisites (Node.js 26+, Pi runtime and packages).
+- **Layer 1 — [`scripts/setup-prereqs.sh`](../scripts/setup-prereqs.sh):** one-time machine prerequisites (Node.js 26+, Pi runtime and packages, plus `afsctool` on macOS for APFS transparent compression).
 - **Layer 2 — [`scripts/yaat-service.sh`](../scripts/yaat-service.sh) + [`scripts/start-server.sh`](../scripts/start-server.sh):** config generation, build, OS service registration, health check, and safe deferred self-redeploy.
 
 The shell entry point locates Node.js 26+ and hands off to the typed operator CLI. `install-deps` and `init-config` work before checkout dependencies are installed. If no compatible Node can be found, `stop` and `status` still work for emergency recovery: pass the installed `--label` (default labels still apply). The fallback accepts target selectors (`--base-dir`, `--port`, `--host`, `--label`, `--plist-dir`, `--unit-dir`) and `--dry-run`, and only calls the registered OS manager. It never loads a new registration or deploys.
@@ -43,7 +43,7 @@ After building, you can diagnose an instance even if the service did not start:
 ./scripts/yaat-service.sh doctor --base-dir "$HOME/.yaat" --json
 ```
 
-`doctor` uses the instance's Node pin and the current release (or `dist/` before the first staged deployment). It reads configuration and local startup inputs and exits nonzero on a startup blocker. Optional ACP profile, runtime and local credential problems are reported separately and do not block panel startup. The offline check starts no backend or provider extension, makes no network or quota calls, and does not write to the instance or host profiles. Remote authorization and the live model catalog are unverified offline. Use the panel report to see the running instance's model discovery and to compare its `systemd --user` or `launchd` environment with the terminal's.
+`doctor` uses the instance's Node pin and the current release (or `dist/` before the first staged deployment). It reads configuration and local startup inputs and exits nonzero on a startup blocker. Optional ACP profile, runtime and local credential problems—and on macOS a missing `afsctool` (`MISSING_AFSCTOOL`)—are reported separately and do not block panel startup. The offline check starts no backend or provider extension, makes no network or quota calls, and does not write to the instance or host profiles. Remote authorization and the live model catalog are unverified offline. Use the panel report to see the running instance's model discovery and to compare its `systemd --user` or `launchd` environment with the terminal's.
 
 ### Optional Pi web research
 
@@ -78,7 +78,7 @@ The hook denies `run_command`, `ask_question`, `schedule`, `run_workflow`, and `
 
 The ACP provider's `config.json` and `sessions.json` remain YAAT-managed in the private Pi profile. Catalog probes use Pi's offline mode. Unknown or retired config keys do not install or select a different runtime.
 
-After usage sync, YAAT removes a private ACP conversation DB and its WAL, SHM and metadata files only when the ledger identifies one owning workspace, its archive and files are older than 30 days, the UUID is absent from the managed registry, and SQLite grants exclusive access with every usage row present in the ledger. Windows retains the entire file set for offline maintenance because SQLite denies deletion while holding the verification lock. Unowned DBs also require offline maintenance. YAAT preserves every registry entry and Pi JSONL history; on unarchive the provider can start a new ACP session from Pi history when it has no saved binding.
+After usage sync, YAAT removes a private ACP conversation DB (its WAL, SHM and metadata files) and the matching `state/acp-home/antigravity-acp/brain/<uuid>` directory only when the ledger identifies one owning workspace, its archive and conversation files are older than 7 days, no active or non-expired workspace references the session, any managed `sessions.json` binding for that UUID is stale (`lastActive` older than 7 days) and atomically unbound under the registry lock before deletion, and SQLite grants exclusive access with every usage row present in the ledger. Windows retains the entire file set for offline maintenance because SQLite denies deletion while holding the verification lock. Unowned or unlinked DBs and brain directories also require offline maintenance because complete usage accounting cannot be proven safely online. Active/other `sessions.json` entries and Pi JSONL history are preserved; on unarchive the provider can start a new ACP session from Pi history when it has no saved binding.
 
 #### Panel tool folding
 
@@ -129,6 +129,7 @@ Note that `--port` and `--host` are saved in the OS service file written by `ins
 - **CPU & I/O scheduling (`ProcessType = Interactive`):** both `com.yaat.server.plist` and transient deploy worker plists set `ProcessType = Interactive`. Without it, `launchd` treats the LaunchAgent as `Standard` (`daemon`) and applies a process-tree QoS clamp (`QOS_CLASS_UTILITY`, `PRI = 20T`) plus I/O throttling that child processes (`pi`, `codex`, builds, tests, Chromium) inherit and **cannot** lift with `taskpolicy` or `pthread_set_qos_class_self_np`. On Apple Silicon Macs, that traps the entire server and all worker workloads on Efficiency cores while Performance cores sit idle.
 - **In-app restart (`restart_command`):** `init-config` sets `restart_command = ["launchctl", "kickstart", "-k", "gui/<uid>/com.yaat.server"]` under `[server]` in `config.toml`. Without it, UI-triggered server restarts are disabled on macOS.
 - **Logs:** written to `~/.yaat/logs/server.out.log` and `~/.yaat/logs/server.err.log` (or view with `./scripts/yaat-service.sh logs`).
+- **APFS transparent compression (`afsctool`):** `./scripts/setup-prereqs.sh --install` (or `brew install afsctool`) installs `afsctool` so YAAT can transparently compress archived Pi session logs under `logs/pi-sessions/` without altering Pi's file format or resume semantics. Missing `afsctool` never blocks startup, deploys, or rollbacks; `./scripts/yaat-service.sh doctor --json`, `deploy --json`, and `deploy-deferred --json` surface a non-blocking `MISSING_AFSCTOOL` warning with the install command.
 
 ### Troubleshooting macOS: Apple Silicon E-core throttling / stale plist
 

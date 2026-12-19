@@ -1,3 +1,4 @@
+import { decodeMessageBody } from "../../src/workspace/history-db";
 // Real Server and history.db, with offline sessions.
 import { describe, it, expect, beforeEach, afterEach, onTestFinished, vi } from "vitest";
 import * as fs from "fs";
@@ -118,7 +119,7 @@ function rows(base: string, session: string): Message[] {
   return db
     .prepare("select body from messages where session = ? order by seq")
     .all(session)
-    .map(({ body }) => JSON.parse(body as string) as Message);
+    .map(({ body }) => JSON.parse(decodeMessageBody(body as string | Uint8Array)) as Message);
 }
 
 // Bypass save() to reproduce a streaming or torn row left on disk.

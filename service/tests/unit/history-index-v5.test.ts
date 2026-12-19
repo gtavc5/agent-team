@@ -45,7 +45,7 @@ describe("history index version 5", () => {
     expect(hits("stale-v4-only-marker")).toEqual([]);
 
     using check = new DatabaseSync(indexFile, { readOnly: true });
-    expect(check.prepare("pragma user_version").get()).toEqual({ user_version: 6 });
+    expect(check.prepare("pragma user_version").get()).toEqual({ user_version: 7 });
     expect(
       (check.prepare("pragma table_info(entries)").all() as Array<{ name: string }>).map(
         (column) => column.name,

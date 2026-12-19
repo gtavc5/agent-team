@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -158,7 +159,7 @@ it("rolls back disk-full history writes and retries them on the next save", () =
   const { page_count } = db.prepare("pragma page_count").get() as { page_count: number };
   db.exec(`pragma max_page_count = ${page_count}`);
   messages[0] = { ...messages[0], content: "one, edited" };
-  messages.push(userMessage("c", "x".repeat(200_000)));
+  messages.push(userMessage("c", randomBytes(16_384).toString("base64")));
   expect(() => saveWorkspace(base, state, new Set(["a"]))).toThrow(/full/);
   expect(loadWorkspaceMessages(base, id).map((m) => m.content)).toEqual(["one", "two"]);
   db.exec("pragma max_page_count = 1073741823");

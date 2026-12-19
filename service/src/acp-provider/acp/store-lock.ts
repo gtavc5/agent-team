@@ -3,7 +3,7 @@ import { lockSync } from "proper-lockfile";
 import { ensurePrivateDir } from "../../storage/layout";
 
 /** Serialize the entire read/modify/rename transaction across Pi processes. */
-export function withStoreLock(file: string, update: () => void): void {
+export function withStoreLock<T>(file: string, update: () => T): T {
   ensurePrivateDir(path.dirname(file));
   const deadline = Date.now() + 5_000;
   const sleeper = new Int32Array(new SharedArrayBuffer(4));
@@ -22,7 +22,7 @@ export function withStoreLock(file: string, update: () => void): void {
     }
   }
   try {
-    update();
+    return update();
   } finally {
     release();
   }

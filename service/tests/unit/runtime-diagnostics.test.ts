@@ -7,6 +7,8 @@ import { loadConfig } from "../../src/config/config";
 import { doctor } from "../../src/server/doctor";
 import { formatReport, serviceReport } from "../../src/server/diagnostics";
 import { applyRuntimeEnvironment, findExecutable } from "../../src/config/runtime";
+import { MISSING_AFSCTOOL } from "../../src/storage/apfs-compress";
+import { executable } from "./helpers/deploy-sandbox";
 import { read, seedFile } from "./helpers/fs-test";
 import { testDirectory } from "./helpers/temp-directory";
 import { agyStubEnv, installAgyStub, stubAgy } from "../agy-stub";
@@ -199,4 +201,33 @@ it("routes explicit proxy settings while leaving inherited mode and loopback alo
   } finally {
     restore();
   }
+});
+
+it("emits a non-blocking MISSING_AFSCTOOL warning only on darwin when afsctool is absent", () => {
+  const dir = base("[pi]\n");
+  const missingEnv = { HOME: dir, USERPROFILE: dir, PATH: "", YAAT_NO_DEFAULT_PATH: "1" };
+  const missing = doctor(dir, { env: missingEnv, platform: "darwin" });
+  expect(missing.ok).toBe(true);
+  expect(missing.report.issues).toContainEqual(
+    expect.objectContaining({
+      severity: "warning",
+      stage: "storage",
+      code: MISSING_AFSCTOOL.code,
+      nextStep: MISSING_AFSCTOOL.nextStep,
+    }),
+  );
+  if (process.platform !== "win32") {
+    const binDir = join(dir, "bin");
+    const bin = executable(binDir, "afsctool", "exit 0");
+    const present = doctor(dir, { env: { ...missingEnv, PATH: binDir }, platform: "darwin" });
+    expect(present.report.facts.apfsCompression).toEqual({ value: bin, source: "afsctool" });
+    expect(present.report.issues).not.toContainEqual(
+      expect.objectContaining({ code: MISSING_AFSCTOOL.code }),
+    );
+  }
+  const linux = doctor(dir, { env: missingEnv, platform: "linux" });
+  expect(linux.report.facts.apfsCompression).toBeUndefined();
+  expect(linux.report.issues).not.toContainEqual(
+    expect.objectContaining({ code: MISSING_AFSCTOOL.code }),
+  );
 });

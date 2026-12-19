@@ -148,6 +148,14 @@ check_prereqs() {
     printf '[missing] pi (%s): %s\n' "$pi_cli_package" "${YAAT_PI_BIN:-not found}"
     required_missing=1
   fi
+  if [[ "$setup_os" == Darwin ]]; then
+    if has afsctool; then
+      printf '[ok] afsctool (macOS APFS compression)\n'
+    else
+      printf '[action] afsctool not found (macOS APFS compression); run: brew install afsctool\n'
+      required_missing=1
+    fi
+  fi
 
   printf '\n%s\n' 'Optional tooling'
   if [[ "$setup_os" == Darwin ]]; then check_optional_command brew; fi
@@ -209,7 +217,7 @@ install_macos_deps() {
   if ! has curl; then
     printf '%s\n' '[action] Restore macOS curl (install Command Line Tools with xcode-select --install if missing).'
   fi
-  if ! (( need_node )) && has git; then return 0; fi
+  if ! (( need_node )) && has git && has afsctool; then return 0; fi
   if ! has brew; then
     if ! has curl; then
       printf '%s\n' '[action] Homebrew installation requires curl; restore curl before installing Homebrew.'
@@ -242,6 +250,7 @@ install_macos_deps() {
     fi
   fi
   if ! has git; then run brew install git; fi
+  if ! has afsctool; then run brew install afsctool; fi
 }
 
 linux_system_hints() {

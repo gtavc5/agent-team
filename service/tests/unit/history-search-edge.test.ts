@@ -121,7 +121,7 @@ describe("what a word or a pattern matches", () => {
     expect(await find(history, { terms: ["partial"], regex: "Lexer\\.Other$" })).toEqual(["multi"]);
   });
 
-  it("matches short sidebar terms with Unicode folding and uses the v6 said index", async () => {
+  it("matches short sidebar terms with Unicode folding and uses the said index", async () => {
     const { history, save, base } = setup();
     save("w", [
       msg("m1", "搜索速度有点卡", 1, {
@@ -164,7 +164,7 @@ describe("what a word or a pattern matches", () => {
     await history.close();
     const idxFile = historyIndexFile(base);
     using check = new DatabaseSync(idxFile, { readOnly: true });
-    expect(check.prepare("pragma user_version").get()?.user_version).toBe(6);
+    expect(check.prepare("pragma user_version").get()?.user_version).toBe(7);
     expect(
       check.prepare("select name from sqlite_schema where name = ?").get("said_main_ts"),
     ).toEqual({ name: "said_main_ts" });

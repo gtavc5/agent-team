@@ -1,17 +1,92 @@
+import { zstdDecompressSync } from "node:zlib";
+import { compressText, decodeMessageBody } from "./history-db";
 import { openPrivateDatabase } from "../storage/layout";
 import * as fs from "fs";
-import type { DatabaseSync, SQLInputValue, SQLOutputValue, StatementSync } from "node:sqlite";
+import {
+  DatabaseSync,
+  constants,
+  type SQLInputValue,
+  type SQLOutputValue,
+  type StatementSync,
+} from "node:sqlite";
 import { isOutstandingSubagentStatus } from "../../../shared/subagent-status";
 import type { StreamEvent } from "../session/types";
 import type { Message } from "./types";
 
 // The search index over the history (history-db.ts): every message cut into
 // entries — what was said, thinking, each tool call, each tool's output,
-// errors, subagents and their work — with a trigram index over their text,
+// errors, subagents and their work — with trigrams for recent work and all prose,
 // so any substring (a path, an identifier, Chinese) is found. Built in a
 // worker thread (history-worker.ts); derived, so a new INDEX_VERSION or a
 // deleted or damaged file just rebuilds it.
-const INDEX_VERSION = 6;
+const INDEX_VERSION = 7;
+const COLD_AGE_MS = 7 * 86400_000;
+// Level 19 runs synchronously in the index worker. Yield between small
+// chunks, keeping an individual entry intact even when larger.
+const CHUNK_BYTES = 128 * 1024;
+
+// The trigram tokenizer folds with SQLite's Unicode tables. V8's /iu
+// agrees for ASCII but also folds newer scripts (e.g. Georgian Mtavruli).
+// Learn the equivalence classes once from the tokenizer itself, without
+// indexing any history text. Each trigram starts at its reported offset.
+let trigramClasses: Map<string, string> | undefined;
+function trigramPattern(term: string): RegExp {
+  const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  if (!/[^\x00-\x7f]/.test(term)) return new RegExp(escape(term), "iu");
+  if (!trigramClasses) {
+    using probe = new DatabaseSync(":memory:");
+    probe.exec(`create virtual table f using fts5(text,tokenize='trigram');
+      create virtual table vocab using fts5vocab(f,instance)`);
+    const chars: string[] = [];
+    for (let cp = 0; cp <= 0x10ffff; cp++) {
+      const c = String.fromCodePoint(cp);
+      if (/\p{Cased}/u.test(c)) chars.push(c);
+    }
+    probe.prepare("insert into f values (?)").run(chars.join("") + "  ");
+    const groups = new Map<number, string>();
+    for (const row of probe.prepare("select term,offset from vocab").iterate()) {
+      const key = String(row.term).codePointAt(0)!;
+      groups.set(key, (groups.get(key) ?? "") + chars[Number(row.offset)]);
+    }
+    trigramClasses = new Map();
+    for (const group of groups.values()) {
+      for (const c of group) trigramClasses.set(c, `[${group}]`);
+    }
+  }
+  return new RegExp([...term].map((c) => trigramClasses!.get(c) ?? escape(c)).join(""), "u");
+}
+
+function memoize<K, V>(limit: number, load: (key: K) => V) {
+  const cache = new Map<K, V>();
+  return (key: K) => {
+    const hit = cache.get(key);
+    if (hit !== undefined) return hit;
+    const value = load(key);
+    if (cache.size >= limit) cache.delete(cache.keys().next().value!);
+    cache.set(key, value);
+    return value;
+  };
+}
+
+function installEntryReader(db: DatabaseSync) {
+  const warm = db.prepare("select body from entry_bodies where id = ?");
+  const cold = db.prepare("select body from cold_chunks where id = ?");
+  // Concurrent sessions interleave in timestamp order. Keep a few
+  // immutable chunks to avoid decoding them again on each switch.
+  const chunkTexts = memoize(8, (chunk: number) => {
+    const body = cold.get(chunk)!.body as Uint8Array;
+    return JSON.parse(zstdDecompressSync(body).toString()) as string[];
+  });
+  const textOf = (chunk: number, slot: number) => chunkTexts(chunk)[slot];
+  db.function("entry_text", (id, chunk, slot) =>
+    chunk === null
+      ? zstdDecompressSync(warm.get(id)!.body as Uint8Array).toString()
+      : textOf(Number(chunk), Number(slot)),
+  );
+  db.exec(`create temp view readable as
+    select *, cast(entry_text(id, chunk_id, slot) as text) as text from main.entries`);
+  return textOf;
+}
 
 export type EntryKind = "said" | "thinking" | "tool_call" | "tool_output" | "error" | "subagent";
 export const ENTRY_KINDS: readonly EntryKind[] = [
@@ -684,18 +759,16 @@ function containsExpr(
   return { sql: `instr(fold(${column}), ?) > 0`, params: [term.toLowerCase()] };
 }
 
+const hasTrigrams = (t: string) => [...t].length >= 3;
 function hasFtsPrefilter(clauses: string[][]): boolean {
-  return clauses.length > 0 && clauses.every((clause) => clause.some((t) => [...t].length >= 3));
+  return clauses.length > 0 && clauses.every((c) => c.some(hasTrigrams));
 }
 
 // The conditions of a query on `entries e` or `said e`, all but the kinds when asked.
 // Put indexed/scalar predicates before text-scanning predicates so SQLite
 // rejects non-matching rows before decoding text or calling JS UDFs.
-function conditions(
-  q: SearchQuery,
-  opts: { withKinds?: boolean; table?: "entries" | "said" } = {},
-) {
-  const { withKinds = true, table = "entries" } = opts;
+function conditions(q: SearchQuery, opts: { table?: "entries" | "said"; cold?: boolean } = {}) {
+  const { table = "entries" } = opts;
   const ftsTable = table === "said" ? "said_fts" : "entries_fts";
   const where: string[] = [];
   const params: SQLInputValue[] = [];
@@ -703,7 +776,7 @@ function conditions(
     where.push(sql);
     params.push(...values);
   };
-  if (table === "entries" && withKinds && q.kinds?.length) {
+  if (table === "entries" && q.kinds?.length) {
     if (q.kinds.length === 1) add("e.kind = ?", q.kinds[0]);
     else add("e.kind in (select value from json_each(?))", JSON.stringify(q.kinds));
   }
@@ -733,69 +806,58 @@ function conditions(
       `%\\_\\_${escapeLike(q.tool.toLowerCase())}`,
     );
   const clauses = queryClauses(q);
-  const quote = (t: string) => `"${t.replace(/"/g, '""')}"`;
-  // Trigrams: a word of fewer than three characters has none to look up.
-  // Push FTS5 OR prefilter only when EVERY clause has at least one 3+ char term;
-  // otherwise evaluate the full DNF predicate in SQL so short-only clauses are never dropped.
-  const useFts = hasFtsPrefilter(clauses);
+  const phrase = (terms: string[]) => terms.map((t) => `"${t.replaceAll('"', '""')}"`).join(" ");
+  const match = `e.id in (select rowid from ${ftsTable} where ${ftsTable} match ?)`;
+  // A short-only OR branch must not be excluded by a trigram prefilter.
+  if (opts.cold) add("e.chunk_id is not null");
+  const useFts = !opts.cold && hasFtsPrefilter(clauses);
+  let from = table === "said" ? "said e" : "readable e";
   if (useFts) {
-    const ftsQuery =
-      clauses.length === 1
-        ? clauses[0]
-            .filter((t) => [...t].length >= 3)
-            .map(quote)
-            .join(" ")
-        : clauses
-            .map(
-              (clause) =>
-                `(${clause
-                  .filter((t) => [...t].length >= 3)
-                  .map(quote)
-                  .join(" ")})`,
-            )
-            .join(" OR ");
-    add(`e.id in (select rowid from ${ftsTable} where ${ftsTable} match ?)`, ftsQuery);
+    const query = clauses.map((c) => `(${phrase(c.filter(hasTrigrams))})`).join(" OR ");
+    if (table === "entries") {
+      from = "entries_fts(?) f cross join readable e on e.id = f.rowid";
+      params.unshift(query);
+    } else add(match, query);
   }
-  if (clauses.length === 1) {
-    for (const t of clauses[0]) {
-      if (q.caseSensitive || [...t].length < 3) {
-        const expr = containsExpr("e.text", t, q.caseSensitive);
-        add(expr.sql, ...expr.params);
+  // A mixed OR needs every branch verified independently. Preserve FTS
+  // Unicode folding for long terms even when a short term needs instr().
+  const verified = useFts && !q.caseSensitive && clauses.every((c) => c.every(hasTrigrams));
+  if (clauses.length && !verified) {
+    const branches = clauses.map((clause) => {
+      const tests: string[] = [];
+      const indexed = !opts.cold && !q.caseSensitive ? clause.filter(hasTrigrams) : [];
+      if (indexed.length && clauses.length > 1) {
+        tests.push(match);
+        params.push(phrase(indexed));
       }
-    }
-  } else if (clauses.length > 1) {
-    const allVerifiedByFts =
-      useFts && !q.caseSensitive && clauses.every((c) => c.every((t) => [...t].length >= 3));
-    if (!allVerifiedByFts) {
-      // Match each branch using the exact same FTS (3+ char ci) + containsExpr (<3 char or cs)
-      // predicates as standalone single-clause search so adding an OR branch never drops Unicode hits.
-      const clauseSqls: string[] = [];
-      const clauseParams: SQLInputValue[] = [];
-      for (const clause of clauses) {
-        const termSqls: string[] = [];
-        const longTerms = q.caseSensitive ? [] : clause.filter((t) => [...t].length >= 3);
-        if (longTerms.length) {
-          termSqls.push(`e.id in (select rowid from ${ftsTable} where ${ftsTable} match ?)`);
-          clauseParams.push(longTerms.map(quote).join(" "));
-        }
-        for (const t of clause) {
-          if (q.caseSensitive || [...t].length < 3) {
-            const expr = containsExpr("e.text", t, q.caseSensitive);
-            termSqls.push(expr.sql);
-            clauseParams.push(...expr.params);
+      for (const term of clause) {
+        if (!q.caseSensitive && hasTrigrams(term)) {
+          if (opts.cold) {
+            tests.push("trigram_contains(?, e.chunk_id, e.slot)");
+            params.push(term);
           }
+        } else {
+          const expr = containsExpr("e.text", term, q.caseSensitive);
+          tests.push(expr.sql);
+          params.push(...expr.params);
         }
-        clauseSqls.push(`(${termSqls.join(" and ")})`);
       }
-      add(`(${clauseSqls.join(" or ")})`, ...clauseParams);
-    }
+      return tests.join(" and ");
+    });
+    where.push(`(${branches.join(" or ")})`);
   }
   if (q.regex) add(q.caseSensitive ? "regexp(?, e.text)" : "iregexp(?, e.text)", q.regex);
   if (table === "entries" && q.call) {
     const expr = containsExpr("c.text", q.call);
-    add(`exists (select 1 from entries c where c.id = e.call and ${expr.sql})`, ...expr.params);
+    add(`exists (select 1 from readable c where c.id = e.call and ${expr.sql})`, ...expr.params);
   }
-  return { where: where.length ? `where ${where.join(" and ")}` : "", params };
+  return {
+    from,
+    useFts,
+    split: clauses.some((c) => c.some(hasTrigrams)),
+    where: where.length ? `where ${where.join(" and ")}` : "",
+    params,
+  };
 }
 
 export class HistoryIndex {
@@ -803,6 +865,9 @@ export class HistoryIndex {
   private source: DatabaseSync | null = null;
   // Dirty sessions awaiting diff against history.db; "all" on cold open.
   private dirtySessions: Set<string> | "all" = "all";
+  private latest = new Map<string, number>();
+  private tierChecks = new Set<string>();
+  private nextExpiry = Infinity;
   private todo: Array<{ session: string; message: string }> = [];
 
   constructor(
@@ -838,6 +903,7 @@ export class HistoryIndex {
         this.remove();
         db = openPrivateDatabase(this.file);
         db.exec(`
+          pragma auto_vacuum = incremental;
           pragma journal_mode = wal;
           pragma synchronous = normal;
           create table docs (
@@ -859,8 +925,25 @@ export class HistoryIndex {
             lines integer not null,
             call integer,
             duration_ms integer,
-            text text not null
+            chunk_id integer,
+            slot integer
           );
+          create table entry_bodies (id integer primary key, body blob not null);
+          create table cold_chunks (
+            id integer primary key autoincrement, body blob not null
+          );
+          create index entries_chunk on entries(chunk_id) where chunk_id is not null;
+          create index entries_cold_ts on entries(ts) where chunk_id is not null;
+          create index entries_session_ts on entries(session, ts);
+          create index entries_kind_ts on entries(kind, ts, id, lines);
+          create index entries_tool_ts on entries(tool, ts) where tool is not null;
+          create trigger remove_entry after delete on entries begin
+            delete from entry_bodies where id = old.id;
+            delete from cold_chunks where id = old.chunk_id
+              and not exists (select 1 from entries where chunk_id = old.chunk_id);
+          end;
+          create index warm_session on entries(session, ts) where chunk_id is null;
+          create index cold_session on entries(session, chunk_id) where chunk_id is not null;
           create index entries_message on entries (session, message);
           create index entries_ts on entries (ts);
           create index entries_subagent_task_id on entries (subagent_task_id);
@@ -887,8 +970,15 @@ export class HistoryIndex {
           pragma user_version = ${INDEX_VERSION};
         `);
       }
-      db.exec("pragma synchronous = normal; pragma busy_timeout = 5000");
+      db.exec(
+        "pragma synchronous = normal; pragma busy_timeout = 5000; pragma cache_size = -32768",
+      );
       regexpFunctions(db);
+      const textOf = installEntryReader(db);
+      const pattern = memoize(128, trigramPattern);
+      db.function("trigram_contains", (term, chunk, slot) =>
+        Number(pattern(String(term)).test(textOf(Number(chunk), Number(slot)))),
+      );
       return db;
     } catch (e) {
       if (db.isOpen) db.close();
@@ -931,7 +1021,9 @@ export class HistoryIndex {
         throw e;
       }
     }
-    if (this.todo.length === 0 || budgetMs <= 0) return this.todo.length === 0;
+    if (budgetMs <= 0) return this.todo.length === 0;
+    const deadline = start + budgetMs;
+    if (!this.todo.length) return this.balance(deadline);
     const source = this.openSource();
     const readRow = source?.prepare(
       "select body, hash, ts from messages where session = ? and id = ?",
@@ -951,27 +1043,38 @@ export class HistoryIndex {
     );
     const deleteSaid = this.write("delete from said where session = ? and message = ?");
     const insertEntry = this.write(
-      "insert into entries (session, message, ts, kind, role, tool, depth, subagent_task_id, lines, call, duration_ms, text) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "insert into entries (session, message, ts, kind, role, tool, depth, subagent_task_id, lines, call, duration_ms) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     );
-    const insertEntryFts = this.write("insert into entries_fts (rowid, text) values (?, ?)");
+    const writeWarm = this.warmWriter();
     const insertSaid = this.write(
       "insert into said (id, session, message, ts, role, depth, subagent_task_id, lines, text) values (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     );
     const insertSaidFts = this.write("insert into said_fts (rowid, text) values (?, ?)");
 
+    // On rebuild, never build a trigram index just to discard it. Group
+    // adjacent old messages until the session changes or the slice ends.
+    let batch: Array<{ id: number | bigint; text: string }> = [];
+    let bytes = 0;
+    let batchSession: string | undefined;
+    const flush = () => {
+      if (!batch.length) return;
+      this.pack(batch);
+      batch = [];
+      bytes = 0;
+    };
     let processed = 0;
     this.db.exec("begin immediate");
     try {
       while (processed < this.todo.length && (processed === 0 || Date.now() - start < budgetMs)) {
         const { session, message } = this.todo[processed++];
-        let row: { body: string; hash: string; ts: number } | undefined;
+        let row: { body: string | Uint8Array; hash: string; ts: number } | undefined;
         let parsed: Message | null = null;
         let entries: Entry[] = [];
         try {
           row = readRow?.get(session, message) as
-            { body: string; hash: string; ts: number } | undefined;
+            { body: string | Uint8Array; hash: string; ts: number } | undefined;
           if (row) {
-            parsed = JSON.parse(row.body) as Message;
+            parsed = JSON.parse(decodeMessageBody(row.body)) as Message;
             // Avoid 45x delete+reinsert churn while async subagents inside an already-indexed
             // done message are still running; advance docs.hash until they settle.
             if (hasRunningSubagent(parsed.events) && hasDoc.get(session, message) !== undefined) {
@@ -989,6 +1092,9 @@ export class HistoryIndex {
         deleteSaidFts.run(session, message);
         deleteSaid.run(session, message);
         if (row) {
+          const cold = (this.latest.get(session) ?? row.ts) < start - COLD_AGE_MS;
+          if (batchSession !== session) flush();
+          batchSession = session;
           const ids: Array<number | bigint> = [];
           for (const e of entries) {
             const lines = e.text.split("\n").length;
@@ -1004,10 +1110,15 @@ export class HistoryIndex {
               lines,
               e.call !== undefined ? ids[e.call] : null,
               e.durationMs ?? null,
-              e.text,
             );
             ids.push(lastInsertRowid);
-            insertEntryFts.run(lastInsertRowid, e.text);
+            if (cold) {
+              batch.push({ id: lastInsertRowid, text: e.text });
+              bytes += Buffer.byteLength(e.text);
+              if (bytes >= CHUNK_BYTES) flush();
+            } else {
+              writeWarm(lastInsertRowid, e.text);
+            }
             if (e.kind === "said") {
               insertSaid.run(
                 lastInsertRowid,
@@ -1028,6 +1139,7 @@ export class HistoryIndex {
           deleteDoc.run(session, message);
         }
       }
+      flush();
       this.db.exec("commit");
       if (processed > 0) this.todo.splice(0, processed);
     } catch (e) {
@@ -1035,7 +1147,93 @@ export class HistoryIndex {
       this.markDirty();
       throw e;
     }
-    return this.todo.length === 0;
+    return !this.todo.length && this.balance(deadline);
+  }
+
+  private warmWriter() {
+    const body = this.write("insert into entry_bodies values (?, ?)");
+    const fts = this.write("insert into entries_fts(rowid,text) values (?, ?)");
+    return (id: number | bigint, text: string) => {
+      body.run(id, compressText(text, 3));
+      fts.run(id, text);
+    };
+  }
+
+  private pack(rows: Array<{ id: number | bigint; text: string }>): void {
+    // SQLite's UTF-8 binding replaces unpaired UTF-16 surrogates. JSON
+    // otherwise preserves them and a cold scan would see different text.
+    const body = compressText(
+      JSON.stringify(rows.map((r) => r.text.replace(/[\uD800-\uDFFF]/gu, "�"))),
+      19,
+    );
+    const chunk = this.write("insert into cold_chunks(body) values (?)").run(body).lastInsertRowid;
+    const move = this.write("update entries set chunk_id = ?, slot = ? where id = ?");
+    rows.forEach((r, i) => move.run(chunk, i, r.id));
+  }
+
+  // A session may be partly moved when the worker yields or restarts.
+  // Each transaction replaces one chunk without renumbering any entries.
+  private balance(deadline: number): boolean {
+    const now = Date.now();
+    if (now > this.nextExpiry) {
+      this.nextExpiry = Infinity;
+      for (const [session, ts] of this.latest) {
+        if (ts + COLD_AGE_MS < now) this.tierChecks.add(session);
+        else this.nextExpiry = Math.min(this.nextExpiry, ts + COLD_AGE_MS);
+      }
+    }
+    if (!this.tierChecks.size) return true;
+    const warm = this.db.prepare(
+      "select id, text from readable where session = ? and chunk_id is null order by ts desc, id desc",
+    );
+    const cold = this.db.prepare(
+      "select chunk_id from entries where session = ? and chunk_id is not null limit 1",
+    );
+    const unpack = this.db.prepare("select id,text from readable where chunk_id = ?");
+    const clear = this.write("update entries set chunk_id = null, slot = null where chunk_id = ?");
+    const drop = this.write("delete from cold_chunks where id = ?");
+    const removeFts = this.write("delete from entries_fts where rowid = ?");
+    const removeBody = this.write("delete from entry_bodies where id = ?");
+    const writeWarm = this.warmWriter();
+    for (const session of this.tierChecks) {
+      const latest = this.latest.get(session);
+      while (latest !== undefined) {
+        if (Date.now() >= deadline) return false;
+        const rows: Array<{ id: number; text: string }> = [];
+        const demote = latest < now - COLD_AGE_MS;
+        const chunk = demote ? null : cold.get(session)?.chunk_id;
+        if (demote) {
+          let size = 0;
+          for (const { id, text } of warm.iterate(session)) {
+            rows.push({ id: Number(id), text: String(text) });
+            size += Buffer.byteLength(String(text));
+            if (size >= CHUNK_BYTES) break;
+          }
+          if (!rows.length) break;
+        } else if (chunk == null) break;
+        this.db.exec("begin immediate");
+        try {
+          if (chunk != null) {
+            for (const { id, text } of unpack.iterate(chunk)) writeWarm(Number(id), String(text));
+            clear.run(chunk);
+            drop.run(chunk);
+          } else {
+            this.pack(rows);
+            for (const { id } of rows) {
+              removeFts.run(id);
+              removeBody.run(id);
+            }
+          }
+          this.db.exec("commit");
+        } catch (error) {
+          if (this.db.isTransaction) this.db.exec("rollback");
+          throw error;
+        }
+        this.db.exec("pragma incremental_vacuum(64)");
+      }
+      this.tierChecks.delete(session);
+    }
+    return true;
   }
 
   get pending(): number {
@@ -1074,7 +1272,15 @@ export class HistoryIndex {
             )
             .all(JSON.stringify(scope))
     ) as Array<{ session: string; id: string; hash: string; status: string; ts: number }>;
+    if (scope === "all") this.latest.clear();
+    else for (const session of scope) this.latest.delete(session);
     for (const r of msgRows) {
+      if (!this.latest.has(r.session)) {
+        this.latest.set(r.session, r.ts);
+        this.tierChecks.add(r.session);
+        if (r.ts + COLD_AGE_MS >= Date.now())
+          this.nextExpiry = Math.min(this.nextExpiry, r.ts + COLD_AGE_MS);
+      }
       const k = key(r.session, r.id);
       present.add(k);
       if (["streaming", "queued", "starting", "dispatching"].includes(r.status)) continue;
@@ -1104,89 +1310,134 @@ export class HistoryIndex {
     return s;
   }
 
+  private *searchRows(q: SearchQuery, said: boolean, ranked: boolean): Generator<Row> {
+    const table = said ? "said" : "entries";
+    const plan = conditions(q, { table });
+    const { where, params, split, useFts } = plan;
+    const order = "order by e.ts desc, e.id desc";
+    const offset = q.offset ?? 0;
+    const need = offset + q.limit + 1;
+    if (said) {
+      const statement = this.db.prepare(`select e.id, e.session, e.message, e.ts, 'said' as kind,
+        e.role, null as tool, e.depth, e.subagent_task_id, e.lines, null as call, e.text
+        from said e ${where} ${order} ${ranked ? "" : "limit ? offset ?"}`);
+      if (!ranked) params.push(q.limit + 1, offset);
+      for (const row of statement.iterate(...params)) yield row as unknown as Row;
+      return;
+    }
+
+    // A regex or short term alone has no FTS prefilter. Walk all metadata
+    // in time order and stop at the page boundary. For trigram queries,
+    // sort only matching ids, never the payloads.
+    type Candidate = Pick<Row, "id" | "ts">;
+    const newest = (a: Candidate, b: Candidate) => b.ts - a.ts || b.id - a.id;
+    const limit = ranked ? -1 : need;
+    const select = (
+      { from, where, params }: typeof plan,
+      extra = "",
+      ...bounds: SQLInputValue[]
+    ) => {
+      const filter = extra ? `${where ? "and" : "where"} ${extra}` : "";
+      return this.db
+        .prepare(`select e.id, e.ts from ${from} ${where} ${filter} ${order} limit ?`)
+        .all(...params, ...bounds, limit) as Candidate[];
+    };
+    // A rebuild assigns ids newest first, later writes append. Probe the
+    // id range covering the latest entries before reading huge posting
+    // lists. Only a full page strictly newer than the boundary proves
+    // completeness, even with equal timestamps and non-monotonic ids.
+    let candidates;
+    if (useFts && !ranked && need <= 256) {
+      // Bind integer (not REAL) bounds so FTS5 actually seeks by rowid.
+      const ranges = this.db
+        .prepare(
+          `select min(id) lo, max(id) hi, min(ts) oldest
+           from (select id,ts from entries order by ts desc,id desc limit 4096)
+           group by id / 8192`,
+        )
+        .all() as Array<{ lo: number; hi: number; oldest: number }>;
+      if (ranges.length && ranges.length <= 4) {
+        const oldest = Math.min(...ranges.map((r) => r.oldest));
+        const recent = ranges
+          .flatMap(({ lo, hi }) => select(plan, "f.rowid between ? and ?", BigInt(lo), BigInt(hi)))
+          .sort(newest);
+        if (recent.length >= need && recent[need - 1].ts > oldest)
+          candidates = recent.slice(0, need);
+      }
+    }
+    candidates ??= select(plan, split && !useFts ? "e.chunk_id is null" : "");
+    if (split) {
+      const cold = conditions(q, { cold: true });
+      // Old messages in a recently active session may interleave with
+      // cold hits. The extra candidate determines 'more', including ties.
+      const last = candidates.length === limit ? candidates.at(-1) : undefined;
+      const older = last ? select(cold, "(e.ts,e.id) > (?,?)", last.ts, last.id) : select(cold);
+      if (older.length) candidates = candidates.concat(older).sort(newest);
+    }
+    const read = this.db.prepare("select * from readable where id = ?");
+    for (const { id } of ranked ? candidates : candidates.slice(offset, need))
+      yield read.get(id) as unknown as Row;
+  }
+
   search(q: SearchQuery): SearchResult {
     const re = q.regex ? new RegExp(q.regex, q.caseSensitive ? "" : "i") : null;
     const clauses = queryClauses(q);
     const useSaid = q.kinds?.length === 1 && q.kinds[0] === "said" && !q.tool && !q.call;
-    const table = useSaid ? "said" : "entries";
-    const selectCols = useSaid
-      ? "e.id, e.session, e.message, e.ts, 'said' as kind, e.role, null as tool, e.depth, e.subagent_task_id, e.lines, null as call, e.text"
-      : "e.*";
-    const { where, params } = conditions(q, { withKinds: !useSaid, table });
     const offset = q.offset ?? 0;
     const isRanked = q.rank === "relevance" && clauses.length > 0;
     // Terms with no [A-Za-z0-9] edge (e.g. pure CJK) always score Tier 0, so SQL LIMIT suffices.
     const hasRankableTerm =
       isRanked && clauses.some((clause) => clause.some((term) => hasAsciiEdge(term)));
-    let hits: Hit[];
-    let more: boolean;
+    const rows = this.searchRows(q, useSaid, hasRankableTerm);
+    type Scored = { row: Row; tier?: number; bestTerms?: string[] };
+    let page: Scored[];
     if (hasRankableTerm) {
       const need = offset + q.limit + 1;
-      type Scored = { row: Row; tier: number; bestTerms: string[] };
-      const buckets: [Scored[], Scored[], Scored[]] = [[], [], []];
-      let overflow = false;
-      const stmt = this.db.prepare(
-        `select ${selectCols} from ${table} e ${where} order by e.ts desc, e.id desc`,
-      );
-      for (const raw of stmt.iterate(...params)) {
-        const row = raw as unknown as Row;
-        const { tier, bestTerms } = rankEntry(row.text!, clauses, q.caseSensitive);
-        const bucket = buckets[tier] ?? buckets[2];
-        if (bucket.length < need) {
-          bucket.push({ row, tier, bestTerms });
-          // Rows arrive in ts DESC, id DESC order: once Tier 0 is full, no later row can rank higher.
-          if (tier === 0 && bucket.length === need) break;
-        } else {
-          overflow = true;
-        }
+      const buckets: Scored[][] = [[], [], []];
+      for (const row of rows) {
+        const score = rankEntry(row.text!, clauses, q.caseSensitive);
+        const bucket = buckets[score.tier];
+        if (bucket.length < need) bucket.push({ row, ...score });
+        // Rows arrive newest first. No later row can outrank a full tier 0.
+        if (buckets[0].length === need) break;
       }
-      const combined = [...buckets[0], ...buckets[1], ...buckets[2]];
-      more = overflow || combined.length > offset + q.limit;
-      const callOf = useSaid ? null : this.db.prepare("select id, text from entries where id = ?");
-      hits = combined.slice(offset, offset + q.limit).map(({ row: r, tier, bestTerms }): Hit => {
-        const hit: Hit = {
-          ...info(r),
-          ...matchingLines(r.text!, q, re, bestTerms),
-          tier,
-        };
-        if (callOf && r.call != null) {
-          const call = callOf.get(r.call) as { id: number; text: string } | undefined;
-          if (call) hit.call = { entry: call.id, head: call.text.split("\n")[0].slice(0, 160) };
-        }
-        return hit;
-      });
+      page = buckets.flat().slice(offset);
     } else {
-      const rows = this.db
-        .prepare(
-          `select ${selectCols} from ${table} e ${where} order by e.ts desc, e.id desc limit ? offset ?`,
-        )
-        .all(...params, q.limit + 1, offset) as unknown as Row[];
-      const callOf = useSaid ? null : this.db.prepare("select id, text from entries where id = ?");
-      hits = rows.slice(0, q.limit).map((r): Hit => {
-        const hit: Hit = {
-          ...info(r),
-          ...matchingLines(r.text!, q, re),
-          ...(isRanked && { tier: 0 }),
-        };
-        if (callOf && r.call != null) {
-          const call = callOf.get(r.call) as { id: number; text: string } | undefined;
-          if (call) hit.call = { entry: call.id, head: call.text.split("\n")[0].slice(0, 160) };
-        }
-        return hit;
-      });
-      more = rows.length > q.limit;
+      page = [...rows].map((row) => ({ row, ...(isRanked && { tier: 0 }) }));
     }
+    const more = page.length > q.limit;
+    const callOf = useSaid ? null : this.db.prepare("select text from readable where id = ?");
+    const hits = page.slice(0, q.limit).map(({ row, tier, bestTerms }): Hit => {
+      const hit: Hit = {
+        ...info(row),
+        ...matchingLines(row.text!, q, re, bestTerms),
+        ...(tier != null && { tier }),
+      };
+      if (callOf && row.call != null) {
+        const head = callOf.get(row.call)?.text;
+        if (typeof head === "string")
+          hit.call = { entry: row.call, head: head.split("\n", 1)[0].slice(0, 160) };
+      }
+      return hit;
+    });
     const result: SearchResult = { hits, more, pending: this.pending };
     if (hits.length === 0 && !offset && q.hints !== false) {
       if (q.kinds?.length && q.kinds.length < ENTRY_KINDS.length && q.sessions?.length !== 0) {
         if (hasFtsPrefilter(clauses)) {
-          const all = conditions(q, { withKinds: false, table: "entries" });
-          const counts = this.db
-            .prepare(`select e.kind, count(*) as n from entries e ${all.where} group by e.kind`)
-            .all(...all.params) as Array<{ kind: EntryKind; n: number }>;
-          const elsewhere = counts.filter((c) => !q.kinds!.includes(c.kind));
-          if (elsewhere.length)
-            result.elsewhere = Object.fromEntries(elsewhere.map((c) => [c.kind, c.n]));
+          const counts: Partial<Record<EntryKind, number>> = {};
+          for (const cold of [false, true]) {
+            const { from, where, params } = conditions({ ...q, kinds: undefined }, { cold });
+            const stmt = this.db.prepare(
+              `select e.kind,count(*) n from ${from} ${where} group by e.kind`,
+            );
+            for (const { kind, n } of stmt.all(...params) as Array<{
+              kind: EntryKind;
+              n: number;
+            }>) {
+              if (!q.kinds.includes(kind)) counts[kind] = (counts[kind] ?? 0) + n;
+            }
+          }
+          if (Object.keys(counts).length) result.elsewhere = counts;
         } else {
           result.elsewhereSkipped = true;
         }
@@ -1210,7 +1461,7 @@ export class HistoryIndex {
   // Lines `from` (1-based) on of an entry, at most `count`; the first of
   // them from its character `fromChar` on.
   read(entry: number, from: number, count: number, fromChar = 0): EntryText | null {
-    const r = this.db.prepare("select * from entries where id = ?").get(entry) as unknown as
+    const r = this.db.prepare("select * from readable where id = ?").get(entry) as unknown as
       Row | undefined;
     if (!r) return null;
     const start = Math.max(1, from);
@@ -1225,7 +1476,7 @@ export class HistoryIndex {
       .prepare(
         `select id, session, message, ts, kind, role, tool, depth, subagent_task_id, lines,
            substr(text, 1, 200) as head
-         from entries where session = ? and message in (select value from json_each(?))
+         from readable where session = ? and message in (select value from json_each(?))
          order by id`,
       )
       .all(session, JSON.stringify(messages)) as unknown as Array<Row & { head: string }>;
@@ -1236,6 +1487,46 @@ export class HistoryIndex {
     this.source?.close();
     this.db.close();
   }
+}
+
+// SQL also documents "entries_fts MATCH ...". For the ordinary rowid
+// lookup, let SQLite parse the SQL and supply the actual MATCH operand.
+// Building a complete temporary trigram index for one word would exceed
+// the SQL timeout on a large archive.
+function installSqlMatch(db: DatabaseSync, textOf: (chunk: number, slot: number) => string): void {
+  db.exec(`create temp view entries_fts as
+    select id as rowid, id as entries_fts from temp.entries`);
+  const warm = db.prepare("select rowid from main.entries_fts(?)");
+  const cold = db.prepare(`select id, chunk_id, slot from main.entries
+    where chunk_id is not null and session in (select id from temp.sessions)
+    order by chunk_id`);
+  let complex: StatementSync | undefined;
+  const matches = memoize(8, (pattern: string) => {
+    const ids = new Set<number>();
+    for (const row of warm.iterate(pattern)) ids.add(Number(row.rowid));
+    const literal = /^"(?:[^"]|"")*"$/u.test(pattern)
+      ? pattern.slice(1, -1).replaceAll('""', '"')
+      : /^[a-zA-Z0-9_\u0080-\u{10ffff}]+$/u.test(pattern)
+        ? pattern
+        : undefined;
+    if (literal === undefined) {
+      // Keep SQLite's full phrase, prefix, column and boolean grammar.
+      if (!complex) {
+        db.exec(`create virtual table temp.cold_fts using fts5(text,content='',tokenize='trigram');
+          insert into temp.cold_fts(rowid,text) select id,text from temp.entries
+          where id in (select id from main.entries where chunk_id is not null)`);
+        complex = db.prepare("select rowid from temp.cold_fts(?)");
+      }
+      for (const row of complex.iterate(pattern)) ids.add(Number(row.rowid));
+    } else if (hasTrigrams(literal)) {
+      const re = trigramPattern(literal);
+      for (const row of cold.iterate()) {
+        if (re.test(textOf(Number(row.chunk_id), Number(row.slot)))) ids.add(Number(row.id));
+      }
+    }
+    return ids;
+  });
+  db.function("match", (operand, id) => Number(matches(String(operand)).has(Number(id))));
 }
 
 // One read-only statement over the index and the history, as far as the
@@ -1253,6 +1544,8 @@ export function querySql(
   using db = openPrivateDatabase(file, { readOnly: true });
   db.exec(`attach database '${historyFile.replace(/'/g, "''")}' as history`);
   regexpFunctions(db);
+  const textOf = installEntryReader(db);
+  db.function("message_json", (body) => decodeMessageBody(body as string | Uint8Array));
   db.exec(`create temp table sessions (
       id text primary key, name text, cwd text, project text, role text,
       created_at integer, last_active integer, archived_at integer)`);
@@ -1260,15 +1553,49 @@ export function querySql(
   for (const s of sessions) {
     insert.run(s.id, s.name, s.cwd, s.project, s.role, s.created_at, s.last_active, s.archived_at);
   }
+  // Pin the snapshot while deciding if every indexed session is visible.
+  // In that case grouping can walk just the covering kind index.
+  db.exec("pragma mmap_size = 33554432; begin");
+  const scoped = db
+    .prepare("select 1 from docs where session not in (select id from temp.sessions) limit 1")
+    .get();
   db.exec(`
       create temp view entries as
-        select * from main.entries where session in (select id from temp.sessions);
+        select id, session, message, ts, kind, role, tool, depth, subagent_task_id, lines,
+          call, duration_ms, text from readable
+          ${scoped ? "where session in (select id from temp.sessions)" : ""};
       create temp view said as
         select * from main.said where session in (select id from temp.sessions);
       create temp view messages as
-        select * from history.messages where session in (select id from temp.sessions);
+        select session,id,seq,ts,kind,status,hash,cast(message_json(body) as text) as body from history.messages where session in (select id from temp.sessions);
     `);
-  const statement = db.prepare(query);
+  // Explicit FTS SQL can use the full MATCH grammar. Build a scoped
+  // temporary index only for that statement, never for ordinary queries.
+  const columns = new Set<string>();
+  let match = false;
+  db.setAuthorizer((action, name, column, _database, view) => {
+    if (action === constants.SQLITE_READ && name === "entries_fts") columns.add(column ?? "");
+    if (action === constants.SQLITE_FUNCTION && column === "match") match = true;
+    if (action === constants.SQLITE_READ && name === "readable" && view !== "entries")
+      return constants.SQLITE_DENY;
+    if (action === constants.SQLITE_FUNCTION && column === "entry_text" && view !== "readable")
+      return constants.SQLITE_DENY;
+    return constants.SQLITE_OK;
+  });
+  let statement = db.prepare(query);
+  if (columns.size) {
+    if (
+      match &&
+      columns.has("entries_fts") &&
+      [...columns].every((c) => c === "ROWID" || c === "entries_fts")
+    ) {
+      installSqlMatch(db, textOf);
+    } else {
+      db.exec(`create virtual table temp.entries_fts using fts5(text,content='',tokenize='trigram');
+        insert into temp.entries_fts(rowid,text) select id,text from temp.entries order by id`);
+    }
+    statement = db.prepare(query);
+  }
   const plain = (v: SQLOutputValue): SqlValue =>
     v instanceof Uint8Array ? `<${v.length} bytes>` : typeof v === "bigint" ? Number(v) : v;
   const rows: Array<Record<string, SqlValue>> = [];

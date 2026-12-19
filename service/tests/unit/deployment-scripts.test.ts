@@ -90,7 +90,7 @@ beforeEach(() => {
   mkdirSync(join(root, "scripts"), { recursive: true });
   for (const name of scriptNames) cpSync(join(scripts, name), join(root, "scripts", name));
   cpSync(join(scripts, "ops"), join(root, "scripts/ops"), { recursive: true });
-  for (const name of ["layout.ts", "host-paths.ts"])
+  for (const name of ["layout.ts", "host-paths.ts", "apfs-compress.ts"])
     seedFile(
       join(root, "service/src/storage", name),
       read(join(scripts, "../service/src/storage", name)),
@@ -108,6 +108,7 @@ beforeEach(() => {
   }
   executable(bin, "git", "exit 0");
   executable(bin, "curl", 'echo 200; printf "%s\\n" curl >> "$TRACE"');
+  executable(bin, "afsctool", "exit 0");
   nvm = runtime(join(home, ".nvm", "versions", "node", "v26.13.1", "bin"), "v26.13.1", "nvm");
   env = {
     PATH: bin,
@@ -260,6 +261,63 @@ unixSuite("deployment scripts", shellTest, () => {
     expect(missing.status).toBe(1);
     expect(missing.stdout).toContain("[missing] npm");
     expectAbsent(trace, base);
+  });
+
+  it("requires afsctool on macOS setup-prereqs and surfaces non-blocking deploy warnings on macOS only", () => {
+    rmSync(join(bin, "afsctool"));
+    executable(bin, "launchctl", traceArgs);
+
+    const darwinCheck = run("setup-prereqs", ["--check"], { YAAT_SETUP_OS: "Darwin" });
+    expect(darwinCheck.status).toBe(1);
+    expectContains(darwinCheck.stdout, "[action]", "afsctool", "brew install afsctool");
+    expect(ok("setup-prereqs", ["--check"], { YAAT_SETUP_OS: "Linux" })).not.toContain("afsctool");
+
+    const warn = [expect.objectContaining({ code: "MISSING_AFSCTOOL" })];
+    for (const args of [
+      ["deploy", "--force", "--dry-run", "--json"],
+      [...deployArgs("60"), "--json"],
+      ["deploy-status", "--json"],
+    ]) {
+      expect(JSON.parse(ok("yaat-service", args, darwin))).toMatchObject({
+        ok: true,
+        warnings: warn,
+      });
+    }
+    expectContains(
+      ok("yaat-service", ["deploy", "--force", "--dry-run"], darwin),
+      "Warning [MISSING_AFSCTOOL]",
+    );
+    expect(
+      (
+        JSON.parse(ok("yaat-service", ["rollback", "--dry-run", "--json"], darwin)) as {
+          warnings?: unknown;
+        }
+      ).warnings,
+    ).toBeUndefined();
+    expect(
+      (
+        JSON.parse(ok("yaat-service", ["deploy", "--force", "--dry-run", "--json"])) as {
+          warnings?: unknown;
+        }
+      ).warnings,
+    ).toBeUndefined();
+
+    executable(
+      bin,
+      "brew",
+      `printf 'brew %s\\n' "$*" >> "$TRACE"
+[[ "$*" == "install afsctool" ]] && printf '#!/bin/sh\\nexit 0\\n' > ${shellQuote(join(bin, "afsctool"))} && chmod +x ${shellQuote(join(bin, "afsctool"))}`,
+    );
+    expectContains(
+      ok("setup-prereqs", ["--install", "--dry-run"], { YAAT_SETUP_OS: "Darwin" }),
+      "[dry-run] brew install afsctool",
+    );
+    expectAbsent(join(bin, "afsctool"));
+    expectContains(
+      ok("setup-prereqs", ["--install", "--yes"], { YAAT_SETUP_OS: "Darwin" }),
+      "[ok] afsctool",
+    );
+    expect(traces()).toContain("brew install afsctool");
   });
 
   it.each(["Linux", "Darwin"])("registers and launches the %s service with private paths", (os) => {

@@ -5,6 +5,7 @@ import * as net from "node:net";
 import * as path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { BlockingWorkspace, DeployTarget } from "../../service/src/server/deploy-control.ts";
+import { MISSING_AFSCTOOL, resolveAfsctool } from "../../service/src/storage/apfs-compress.ts";
 import { ensurePrivateDir, yaatLayout } from "../../service/src/storage/layout.ts";
 import { dependencyPlan } from "./dependencies.ts";
 import { checkoutLayout } from "./paths.ts";
@@ -878,6 +879,30 @@ export async function runDeploy(
   });
 }
 
+function emitWithWarnings(
+  json: boolean,
+  unit: Pick<Unit, "os">,
+  payload: Record<string, unknown>,
+  human: string | Array<string | false | null | undefined>,
+  indent = "",
+): void {
+  const warnings =
+    unit.os === "Darwin" && !resolveAfsctool({ platform: "darwin" })
+      ? [
+          {
+            code: MISSING_AFSCTOOL.code,
+            message: MISSING_AFSCTOOL.impact,
+            nextStep: MISSING_AFSCTOOL.nextStep,
+          },
+        ]
+      : [];
+  const lines = [
+    ...(Array.isArray(human) ? human : [human]),
+    ...warnings.map((w) => `${indent}Warning [${w.code}]: ${w.message} ${w.nextStep}`),
+  ];
+  emit(json, warnings.length ? { ...payload, warnings } : payload, lines);
+}
+
 function formatState(state: DeployState | null, root: string): Array<string | false> {
   const releases = `  Releases: current=${readPointer(root, "current") ?? "legacy"}  previous=${readPointer(root, "previous") ?? "none"}`;
   if (!state) return ["Deploy status: idle", releases];
@@ -909,7 +934,7 @@ export function deployStatus(unit: Unit, json: boolean): void {
   const current = readPointer(root, "current");
   const previous = readPointer(root, "previous");
   const payload = { ok: true, ...(state ?? { id: null, phase: "idle" }), current, previous };
-  emit(json, payload, formatState(state, root));
+  emitWithWarnings(json, unit, payload, formatState(state, root), "  ");
 }
 
 export function deployCancel(unit: Unit, requestedId: string, json: boolean): void {
@@ -941,10 +966,17 @@ export async function deployCommand(
     throw new Error(
       "Use deploy-deferred --when-idle --timeout <seconds> (panel safe default) or deploy --force (external shell)",
     );
+  const out = isRollback
+    ? emit
+    : (
+        j: boolean,
+        p: Record<string, unknown>,
+        h: string | Array<string | false | null | undefined>,
+      ) => emitWithWarnings(j, unit, p, h);
   if (unit.dryRun) {
     const plan = isRollback ? undefined : dependencyPlan(unit.repo, opts.offline);
     const dependencySync = plan?.sync ?? false;
-    return emit(
+    return out(
       opts.json,
       { ok: true, command: action, mode, force: opts.force, dryRun: true, dependencySync },
       isRollback
@@ -960,7 +992,7 @@ export async function deployCommand(
       throw err;
     },
   );
-  emit(
+  out(
     opts.json,
     { ok: state.phase === "succeeded", ...state },
     formatState(state, checkoutLayout(unit.repo).releasesDir),
@@ -1043,8 +1075,9 @@ export async function scheduleDeferred(
   if (opts.invalidExtra) throw new Error("Safe deployment takes no delay, --verify, or --no-build");
   if (unit.dryRun) {
     const plan = dependencyPlan(unit.repo, opts.offline);
-    return emit(
+    return emitWithWarnings(
       json,
+      unit,
       {
         ok: true,
         command: "deploy-deferred",
@@ -1078,8 +1111,9 @@ export async function scheduleDeferred(
       `Could not schedule safe deploy ${id} via ${unit.os === "Linux" ? "systemd-run" : "launchd"}`,
     );
   }
-  emit(
+  emitWithWarnings(
     json,
+    unit,
     { ok: true, command: "deploy-deferred", id, phase: "queued", timeoutSeconds: Number(timeout) },
     `Scheduled safe deploy ${id}. Check with: ./scripts/yaat-service.sh deploy-status`,
   );
