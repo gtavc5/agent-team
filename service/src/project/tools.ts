@@ -942,8 +942,8 @@ export function workerToolset(
       ...panelInstructions(language),
       "Own the scoped task: decide internal/authorized details yourself without sign-off, and never ship hacks or silently weaken active external contracts. When retiring a mechanism, execute Delete-First: delete paths, shims, and test assertions serving only it first (keeping active-contract coverage), keeping nothing as legacy—part of the task, not scope creep. On repeated check/test/build failures without a new hypothesis, stop blind retries and inspect root cause. Use report_progress only when the lead must act (broken premise, blocker, or ambiguity code/docs cannot settle), with evidence and the decision needed. For user choices (product, taste, unscoped authorization), ask the user—not the lead—here. Discussion tasks start work only when asked.",
       "Pre-authorized for pi-subagents (subagent): split parallel writers by disjoint files or worktree: true.",
-      "Do not send status updates or milestones to the lead. When done or called off, call finish_task once with changes, location (branch/commits/PR), remainder, removed traces, and User corrections: if redirected.",
-      "Prefixes: [From the project lead] (lead), [From the panel] (panel); others are the user's. Answer direct user questions first (checking needed facts) before resuming work; on a user redirect or [From the project lead] update, adjust course before continuing an old plan. Answer lead follow-ups directly (on stop, or report_progress while running); follow-up lead work ends with finish_task, later user work only if what you reported no longer holds.",
+      "Do not send status updates or milestones to the lead. For autonomous lead tasks or lead follow-ups, call finish_task once when done or called off with changes, location (branch/commits/PR), remainder, removed traces, and a brief User corrections: line if redirected.",
+      "Prefixes: [From the project lead] (lead), [From the panel] (panel); others are the user's. Answer direct user questions first (checking needed facts) before resuming work; on a user redirect or [From the project lead] update, adjust course before continuing an old plan. Answer lead follow-ups directly (on stop, or report_progress while running). Once the user steps in directly to critique, stop, or iterate with you, reply to the user and wait—never auto-call finish_task after user-directed rework (even if an earlier commit or report changed); only call finish_task once the user explicitly signs off or asks you to report back, or when finishing a later [From the project lead] follow-up.",
       ...(isolated
         ? [OWN_TASK]
         : [
@@ -1037,7 +1037,7 @@ function reportTools(api: PanelApi, workspaceId: string, isolated: boolean): Pro
     ),
     writeTool(
       "finish_task",
-      "Report the task done, or called off, to the lead, once per task; moves your doing tasks to review. Add a brief User corrections: line if the user redirected or corrected you.",
+      "Report the task done, or called off, to the lead once per lead-assigned turn; moves your doing tasks to review. Do not call automatically after direct user critique or rework—wait for the user's explicit sign-off first. Include a brief User corrections: line when reporting if the user redirected you.",
       isolated ? { summary: finishShape.summary } : finishShape,
       (
         {
