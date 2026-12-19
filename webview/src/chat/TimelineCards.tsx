@@ -139,7 +139,12 @@ export const SubAgentItem = memo(function SubAgentItem({
           open={open}
           className="subagent-details subagent-body"
         >
-          <SubagentDetails scope={scope} active={open} onCollapse={() => activate("bottom")} />
+          <SubagentDetails
+            status={status}
+            scope={scope}
+            active={open}
+            onCollapse={() => activate("bottom")}
+          />
         </ChatFoldBody>
       )}
     </div>
@@ -164,10 +169,12 @@ function eventFromTraceRow(row: TraceRow): StreamEvent {
 }
 
 function SubagentDetails({
+  status,
   scope,
   active,
   onCollapse,
 }: {
+  status: SubagentStatus;
   scope: TraceScope;
   active: boolean;
   onCollapse: () => void;
@@ -195,17 +202,17 @@ function SubagentDetails({
     return { blocks: timelineBlocks(events), indexes: new Map(events.map((ev, i) => [ev, i])) };
   }, [page]);
   const loading = !target
-    ? "Trace is unavailable."
+    ? "Details unavailable."
     : connection?.epoch == null
       ? "Offline. Waiting to reconnect…"
       : timedOut
-        ? "Trace request timed out."
+        ? "Request timed out."
         : !page || (isNavigating && page.unavailable)
-          ? "Loading trace…"
+          ? "Loading…"
           : isNavigating
             ? "Loading page…"
             : page.unavailable
-              ? "Trace is unavailable."
+              ? "Details unavailable."
               : null;
   const usage = page?.usage;
   const reset = () => setCursor(LATEST_TRACE_PAGE);
@@ -238,7 +245,7 @@ function SubagentDetails({
             </div>
           )}
           {page.totalEvents > page.events.length && (
-            <nav className="subagent-pagination" aria-label="Trace pages">
+            <nav className="subagent-pagination" aria-label="Subagent steps">
               <span>
                 {page.events.length ? `${page.start + 1}–${page.end} of ` : ""}
                 {page.totalEvents} steps
@@ -276,7 +283,13 @@ function SubagentDetails({
             <div className="subagent-loading">Some detail was shortened to fit this page.</div>
           )}
           {!page.totalEvents && !page.prompt && !page.result && (
-            <div className="subagent-loading">No trace steps recorded.</div>
+            <div className="subagent-loading">
+              {status === "queued"
+                ? "Starting…"
+                : status === "running"
+                  ? "Working…"
+                  : "No steps recorded."}
+            </div>
           )}
           {projection.blocks.length > 0 && (
             <div className="subagent-events">

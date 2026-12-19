@@ -304,7 +304,13 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
 
   private readonly recovery = new CodexRecovery();
   private readonly projector = new CodexStreamProjector(
-    (event) => this.emitEvent(event),
+    (event) => {
+      this.emitEvent(event);
+      if (event.kind === "subagent_start" || event.kind === "subagent_done") {
+        this.syncRunState();
+        this.emit("backgroundTasks");
+      }
+    },
     (name) => this.allowedPanelTools().find((t) => t.name === name),
   );
   private readonly steers = new Map<
@@ -348,7 +354,11 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
   }
 
   get runState(): RunState {
-    return this.turn !== null ? "working" : "idle";
+    return this.turn !== null ? "working" : this.projector.hasActiveSubagents ? "waiting" : "idle";
+  }
+
+  get backgroundTaskList() {
+    return this.projector.backgroundTaskList;
   }
 
   get effectiveEffort(): string | null {
@@ -945,7 +955,6 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
     this.client = null;
     this.syncSteerTurn();
     this.connecting = null;
-    this.projector.clearProcessActivity();
     if (client?.exited && !client.closed) {
       const exited = client.exited;
       this.retiring.add(exited);
@@ -954,6 +963,7 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
         this.refreshIdleState();
       });
     }
+    this.projector.clearProcessActivity();
     client?.close();
     this.refreshIdleState();
     if (client && !this.idleRetirement) this.observer?.onClose();
@@ -1147,7 +1157,6 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
       !!active?.awaitingPrompt,
       !!active?.compacting,
     );
-    this.projector.trackCommand(item, started);
     if (method === "turn/started" || started) this.emit("deploy_activity");
     this.observation.observeUsage(
       method,

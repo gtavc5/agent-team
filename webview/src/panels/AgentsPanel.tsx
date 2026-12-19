@@ -214,7 +214,7 @@ function SessionCard({
               <span className={`ap-brief-meta as-${agentState(a)}`}>{brief(a, connected)}</span>
             </span>
           ))}
-          {tasks > 0 && <span className="ap-brief-tasks">{tasksTag(w)}</span>}
+          {tasks > 0 && <span className="ap-brief-tasks">{tasks} in background</span>}
           {canStop && <span className="ap-actions">{stop}</span>}
         </div>
       )}
@@ -339,12 +339,6 @@ function brief(a: AgentInfo, connected: boolean): string {
   return a.context ? formatTokens(a.context.tokens) : a.context === null ? "ctx unknown" : "";
 }
 
-// A folded card's background work: how much runs.
-function tasksTag(w: Workspace): string {
-  const running = w.agents.reduce((n, a) => n + outstandingBackgroundTasks(a).length, 0);
-  return running > 0 ? `${running} in background` : "";
-}
-
 function AgentActions({
   name,
   choose,
@@ -442,7 +436,7 @@ function AgentRow({
   const usage =
     ctx &&
     `${ctx.estimated ? "Estimate: " : ""}${ctx.tokens.toLocaleString()} of ${ctx.window.toLocaleString()} tokens`;
-  const bg = outstandingBackgroundTasks(a);
+  const hiddenTasks = archived || readOnly ? outstandingBackgroundTasks(a).length : 0;
   const { backend, allowOtherBackend, ids } = switchable(a, models, codexAuth);
   const modelOptions = modelLabels(ids);
   const showCodexSetup =
@@ -559,12 +553,12 @@ function AgentRow({
               )}
             </span>
           </div>
-          {(detail || bg.length > 0) && (
+          {(detail || hiddenTasks > 0) && (
             <div className="ap-agent-state">
               {detail}
-              {bg.length > 0 &&
+              {hiddenTasks > 0 &&
                 state !== "waiting" &&
-                `${detail ? ", " : ""}${bg.length} in background`}
+                `${detail ? ", " : ""}${hiddenTasks} in background`}
             </div>
           )}
           {a.goal && (

@@ -96,11 +96,22 @@ export default fixture({
       },
     ]);
     // The subagent never had the panel tools; its work is a card.
-    const card = spawned.events!.find((e) => e.kind === "subagent_start")!;
-    expect(card.subagent).toMatchObject({ description: "lookup_beta", status: "completed" });
-    expect(card.subagent!.model).toBeUndefined();
-    expect(card.subagent!.effort).toBeUndefined();
-    expect(card.subagent!.summary).toContain("tools.panel__lookup_code is not a function");
+    const cards = spawned
+      .events!.filter((e) => e.kind === "subagent_start")
+      .map((e) => e.subagent!);
+    expect(cards).toHaveLength(2);
+    for (const card of cards) {
+      expect(card).toMatchObject({
+        description: "lookup_beta",
+        status: "completed",
+        cancellable: false,
+      });
+      expect(card.model).toBeUndefined();
+      expect(card.effort).toBeUndefined();
+    }
+    expect(cards[1].taskId).toBe(`${cards[0].taskId}#2`);
+    expect(cards[0].summary).toContain("no matching tool is available");
+    expect(cards[1].summary).toContain("tools.panel__lookup_code is not a function");
     expect(spawned.events!.some((e) => e.toolName?.startsWith("mcp__panel__"))).toBe(false);
   },
 });

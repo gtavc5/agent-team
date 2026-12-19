@@ -327,7 +327,10 @@ export class Workspace {
     if (this.hasPendingDialogs) return "pending_dialog";
     if (!this.isIdle) {
       if (this.messages.some((m) => isInFlightMessageStatus(m.status))) return "active_turn";
-      return this.messages.some((m) => m.status === "queued") ? "queued_messages" : "agent_busy";
+      if (this.messages.some((m) => m.status === "queued")) return "queued_messages";
+      return [...this.agents.values()].some((a) => this.agentState(a) === "waiting")
+        ? "background_task"
+        : "agent_busy";
     }
     if (!this.isQuiet) {
       const now = Date.now();

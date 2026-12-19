@@ -11,7 +11,8 @@ import { emptyUsage } from "./fakes";
 import { appServerConnection } from "../snap/app-server-connection";
 import { codexFields, withId } from "./fixtures/codex-wire";
 import { CodexSession } from "../../src/session/codex";
-import type { RpcMessage, Transport, UserInput } from "../../src/session/codex-rpc";
+import { CodexStreamProjector } from "../../src/session/codex-projection";
+import type { ThreadItem, RpcMessage, Transport, UserInput } from "../../src/session/codex-rpc";
 import type { StreamEvent, UiDialogRequest } from "../../src/session/types";
 import { HostRegistry, LocalHost } from "../../src/session/host";
 import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
@@ -2269,6 +2270,121 @@ describe("codex steering through the workspace", () => {
       session.emit("ui_dialog_request", { ...dialog, workspaceId: "", agentId: "" });
       expect(requested.at(-1)).toEqual(dialog);
       expect(ws.getPendingDialogs()).toEqual([dialog]);
+    },
+  );
+});
+
+describe("native Codex child runs", () => {
+  it(
+    "lists one run until completion and routes new work to its own card",
+    { tags: ["fast"] },
+    () => {
+      const session = new CodexSession({ cwd: process.cwd() });
+      const tasks: string[][] = [];
+      const events: StreamEvent[] = [];
+      session.on("backgroundTasks", () => tasks.push(session.backgroundTaskList.map((t) => t.id)));
+      session.on("event", (event: StreamEvent) => events.push(event));
+      const { item } = codexFields("item/started:subAgentActivity");
+      const start = item as Extract<ThreadItem, { type: "subAgentActivity" }>;
+      const id = start.agentThreadId;
+      const projector = session["projector"];
+      const activity = (kind: typeof start.kind) =>
+        projector.projectRootItem(
+          {
+            ...start,
+            kind,
+            model: null,
+            reasoningEffort: null,
+          },
+          true,
+        );
+      projector.projectRootItem(start, true);
+      activity("interacted");
+      projector.projectSubagentItem(
+        id,
+        codexFields("item/started:commandExecution").item as ThreadItem,
+        true,
+      );
+      activity("completed");
+      activity("interacted");
+      projector.projectSubagentItem(
+        id,
+        codexFields("item/completed:commandExecution").item as ThreadItem,
+        false,
+      );
+      projector.projectSubagentItem(
+        id,
+        codexFields("item/started:imageView").item as ThreadItem,
+        true,
+      );
+      activity("interrupted");
+      activity("started");
+      expect(tasks).toEqual([[id], [], [`${id}#2`], [], [`${id}#3`]]);
+      expect(
+        events.filter((e) => e.kind === "subagent_start").map((e) => e.subagent),
+      ).toMatchObject(
+        [id, `${id}#2`, `${id}#3`].map((taskId) => ({
+          taskId,
+          model: start.model,
+          effort: start.reasoningEffort,
+          cancellable: false,
+        })),
+      );
+      expect(
+        events.filter((e) => e.kind === "subagent_progress").map((e) => e.subagent?.taskId),
+      ).toEqual([id, `${id}#2`]);
+      session.abort();
+    },
+  );
+
+  it(
+    "formats non-shell tools inside the child without opening root tools",
+    { tags: ["fast"] },
+    () => {
+      const events: StreamEvent[] = [];
+      const projector = new CodexStreamProjector((e) => events.push(e));
+      const start = codexFields("item/started:subAgentActivity").item as Extract<
+        ThreadItem,
+        { type: "subAgentActivity" }
+      >;
+      projector.projectRootItem(start, true);
+      const project = (item: ThreadItem, started: boolean) =>
+        projector.projectSubagentItem(start.agentThreadId, item, started);
+      for (const type of ["fileChange", "dynamicToolCall", "imageView"]) {
+        project(codexFields(`item/started:${type}`).item as ThreadItem, true);
+        project(codexFields(`item/completed:${type}`).item as ThreadItem, false);
+      }
+      // Pure formatter inputs for variants outside the recorded RPC tapes.
+      const items: ThreadItem[] = [
+        { type: "webSearch", id: "search", query: "release notes" },
+        {
+          type: "mcpToolCall",
+          id: "docs",
+          server: "docs",
+          tool: "read",
+          arguments: {},
+          result: null,
+          error: { message: "denied" },
+          durationMs: 1,
+        },
+      ];
+      for (const item of items) {
+        project(item, true);
+        project(item, false);
+      }
+      projector.closeOpenTools("(stopped)");
+      expect(events.slice(1).map((e) => e.subagent?._innerEvent)).toMatchObject([
+        { toolName: "Edit" },
+        { kind: "tool_result", content: "applied" },
+        { toolName: "mcp__panel__read_issue" },
+        { kind: "tool_result" },
+        { toolName: "ViewImage" },
+        { kind: "tool_result", content: "" },
+        { toolName: "WebSearch", content: "**WebSearch** release notes" },
+        { kind: "tool_result", content: "done" },
+        { toolName: "MCP", content: "**MCP** `docs.read`" },
+        { kind: "tool_result", content: "Error: denied", isError: true },
+      ]);
     },
   );
 });

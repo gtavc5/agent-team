@@ -1079,7 +1079,7 @@ it.each([false, true])(
     const top = y(toggle);
     fireEvent.click(toggle);
     await seekFold(group, 0.5, reduce);
-    expect(get(".subagent-loading", group).textContent).toContain("Loading trace");
+    expect(get(".subagent-loading", group).textContent).toContain("Loading…");
     supply(1);
     expect(get(".subagent-loading", group)).toBeNull();
     hold(toggle, top);

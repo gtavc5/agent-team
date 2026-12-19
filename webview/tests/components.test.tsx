@@ -84,14 +84,14 @@ describe("SubAgentItem", () => {
     click(/Expand subagent/);
     const retired = request();
     advanceTime(5000);
-    expect(view.getByText("Trace request timed out.")).toBeTruthy();
+    expect(view.getByText("Request timed out.")).toBeTruthy();
     click("Retry");
-    expect(view.getByText("Loading trace…")).toBeTruthy();
+    expect(view.getByText("Loading…")).toBeTruthy();
     expect(request()).not.toBe(retired);
     result(retired, "Late trace");
     expect(view.queryByText("Late trace")).toBeNull();
     reply(request());
-    expect(view.getByText("Trace is unavailable.")).toBeTruthy();
+    expect(view.getByText("Details unavailable.")).toBeTruthy();
     click("Retry");
     result(request(), "Recovered trace");
     expect(view.getByText("Recovered trace")).toBeTruthy();
@@ -153,11 +153,37 @@ describe("SubAgentItem", () => {
     expect(dom.getByText("Outer 2")).toBeTruthy();
   });
 
-  it("hides cancel on a running subagent marked non-cancellable", () => {
-    const base = sa({ status: "running" });
+  it.each([
+    ["queued", "Starting…"],
+    ["running", "Working…"],
+    ["completed", "No steps recorded."],
+  ] as const)("shows empty %s details without offering an unsupported cancel", (status, copy) => {
+    const base = sa({ status, events: [] });
     const ev = { ...base, subagent: { ...base.subagent, cancellable: false } };
-    const { container } = render(<SubAgentItem ev={ev} onCancel={vi.fn()} />);
-    expect(container.querySelector(".btn-cancel-subagent")).toBeNull();
+    const view = render(
+      <SubagentTraceContext
+        value={{
+          workspaceId: "ws",
+          epoch: 1,
+          requestPage: ({ taskId }, window, receive) => {
+            receive(readTracePage(1, [ev], taskId, window));
+            return () => {};
+          },
+        }}
+      >
+        <SubAgentItem
+          ev={ev}
+          messageId="reply"
+          onCancel={() => {
+            throw new Error("Unsupported");
+          }}
+        />
+      </SubagentTraceContext>,
+    );
+    fireEvent.click(view.getByRole("button", { name: /Expand subagent/ }));
+    expect(view.queryByRole("button", { name: /Cancel/ })).toBeNull();
+    expect(view.getByText(copy)).toBeTruthy();
+    expect(view.container.textContent).not.toMatch(/trace/i);
   });
 });
 
