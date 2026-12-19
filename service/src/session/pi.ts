@@ -1209,6 +1209,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
     }
 
     if (f.type === "compaction_end") {
+      if (f.willRetry) this.provider.retry();
       const at = Date.now();
       const window = this.catalog.find()?.contextWindow;
       const { event, marker } = completedCompaction(f, window, history, turn?.compactionFloor);

@@ -1,6 +1,10 @@
 // Absorbed from pi-antigravity-acp-provider (f31079b).
 // Copyright (c) 2026 pi-gemini-acp-provider contributors. Licensed under the MIT License (see ./LICENSE).
-import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import type {
+  ExtensionAPI,
+  ExtensionCommandContext,
+  ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
 import { inspectAcpRuntime } from "./agy";
@@ -195,8 +199,15 @@ export function registerAntigravityAcp(
     description: "Deprecated alias for /antigravity-acp",
   });
 
-  pi.on("session_start", (_event, ctx) => {
+  function bindSession(ctx: ExtensionContext) {
+    runtime.setSessionNotifier(ctx.sessionManager.getSessionId(), (message, level) =>
+      ctx.ui.notify(message, level),
+    );
     syncHelperTools(ctx.model?.provider);
+  }
+
+  pi.on("session_start", (_event, ctx) => {
+    bindSession(ctx);
     runtime.setSessionCwd(
       ctx.sessionManager.getSessionId(),
       ctx.cwd,
@@ -225,7 +236,7 @@ export function registerAntigravityAcp(
 
   pi.on("model_select", (event) => syncHelperTools(event.model.provider));
   pi.on("before_agent_start", (event, ctx) => {
-    syncHelperTools(ctx.model?.provider);
+    bindSession(ctx);
     const options = event.systemPromptOptions;
     if (options?.selectedTools) {
       options.selectedTools = helperLoadout(options.selectedTools, ctx.model?.provider);

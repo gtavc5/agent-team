@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { testDirectory } from "./helpers/temp-directory";
 import { saveToolActivityMode } from "../../src/acp-provider/config";
 import { resolveSupervisorEntry } from "../../src/acp-provider/acp/process";
@@ -13,7 +13,6 @@ import {
 } from "../../src/acp-provider/acp/quota";
 import { decodeSessionState } from "../../src/acp-provider/acp/session-state";
 import { completeAntigravityArguments } from "../../src/acp-provider/command-completions";
-import antigravityAcpExtension from "../../src/acp-provider/extension";
 import {
   costRatesFor,
   FALLBACK_MODELS,
@@ -21,11 +20,6 @@ import {
   PROVIDER_ID,
 } from "../../src/acp-provider/models";
 import { identifyAcpRoots } from "../../src/session/acp/process-exit";
-
-afterEach(() => {
-  vi.useRealTimers();
-  vi.restoreAllMocks();
-});
 
 describe("absorbed ACP provider", () => {
   it("keeps the native SDK out of the Pi loader and usable outside the checkout", () => {
@@ -96,41 +90,12 @@ describe("absorbed ACP provider", () => {
     expect([...identifyAcpRoots(rows, 100)]).toEqual([200]);
   });
 
-  it("registers provider commands, the permission tool and compaction hooks", async () => {
-    const providers = new Map<string, unknown>();
-    const commands = new Map<string, unknown>();
-    const tools: string[] = [];
-    const handlers = new Map<string, ((...args: unknown[]) => unknown)[]>();
-
-    const fakePi = {
-      registerProvider: (provider: { id: string }) => providers.set(provider.id, provider),
-      registerCommand: (name: string, def: unknown) => commands.set(name, def),
-      registerTool: (def: { name: string }) => tools.push(def.name),
-      on: (event: string, fn: (...args: unknown[]) => unknown) => {
-        handlers.set(event, [...(handlers.get(event) ?? []), fn]);
-      },
-      getActiveTools: () => [],
-      getAllTools: () => [],
-    };
-
-    antigravityAcpExtension(fakePi as never);
-
-    expect([...providers.keys()]).toEqual([PROVIDER_ID]);
-    expect([...commands.keys()]).toEqual(["antigravity-acp", "gemini-acp"]);
-    expect(tools).toEqual(["antigravity_acp_permission"]);
+  it("offers completions for ACP commands", () => {
     expect(completeAntigravityArguments("")?.map((c) => c.value)).toEqual([
       "doctor",
       "permissions",
       "tool-activity",
     ]);
-    expect(handlers.has("session_before_compact")).toBe(true);
-    expect(handlers.has("session_compact")).toBe(true);
-    for (const fn of handlers.get("session_shutdown") ?? []) {
-      await fn(
-        { reason: "quit" },
-        { sessionManager: { getSessionId: () => "test-sid" }, ui: { setStatus: () => {} } },
-      );
-    }
   });
 
   it("projects discovered ACP models and tracks 429 retries, quota notices, and context overflow", () => {

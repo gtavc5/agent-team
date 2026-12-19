@@ -93,6 +93,13 @@ type AntigravityModel = Model<"antigravity-acp">;
 const CHECKPOINT_TOOLS_DISABLED =
   "Tools are disabled during checkpointing. Output the Markdown summary directly.";
 
+interface Replay {
+  context: Context;
+  fresh(): PromptParts;
+}
+
+type SessionNotifier = (message: string, level: "warning" | "error") => void;
+
 interface CheckpointBindingOptions {
   cwd?: string;
   restoreOnly?: SavedSessionRecord;
@@ -223,9 +230,11 @@ export class AntigravityRuntime {
   private readonly busyKeys = new Map<string, number>();
   private readonly activeConnections = new Set<AntigravityAcpConnection>();
   private readonly queues = new Map<string, Promise<void>>();
+  private readonly notifiers = new Map<string, SessionNotifier>();
   private readonly sessionCwds = new Map<string, string>();
   private readonly forkOrigins = new Map<string, ForkOrigin>();
   private readonly sessionBuiltinTools = new Map<string, (name: string) => boolean>();
+  private readonly compactedToolAccounts = new Map<string, string>();
   private readonly compactedKeys = new Set<string>();
   // Pi sessions whose saved record should have been removed but the store failed; never restore them.
   private readonly discardedSessions = new Set<string>();
@@ -271,6 +280,11 @@ export class AntigravityRuntime {
     options: SimpleStreamOptions = {},
   ): PiEventWriter {
     const writer = new PiEventWriter(model);
+    const fail = (error: unknown) => {
+      if (error instanceof AntigravityAcpError && error.code === "invalid_input")
+        this.notify(options.sessionId, error.message, "error");
+      writer.fail(error, options.signal?.aborted === true || isAbort(error));
+    };
     // ACP has no mid-conversation system-message API. Replay Pi's prompt/tool
     // deltas into a checkpoint; its fingerprint invalidates stale warm sessions.
     try {
@@ -295,11 +309,9 @@ export class AntigravityRuntime {
             );
           }
         })
-        .catch((error: unknown) => {
-          writer.fail(error, options.signal?.aborted === true || isAbort(error));
-        });
+        .catch(fail);
     } catch (error) {
-      writer.fail(error, options.signal?.aborted === true || isAbort(error));
+      fail(error);
     }
     return writer;
   }
@@ -437,6 +449,19 @@ export class AntigravityRuntime {
     return (this.closePromise ??= this.closeBindings());
   }
 
+  setSessionNotifier(id: string, notify: SessionNotifier): void {
+    this.notifiers.set(id, notify);
+  }
+
+  notify(id: string | undefined, message: string, level: "warning" | "error"): void {
+    console.warn(`[antigravity-acp] ${message}`);
+    try {
+      if (id) this.notifiers.get(id)?.(message, level);
+    } catch {
+      // A detached UI must not prevent a terminal stream error or cancel.
+    }
+  }
+
   /** Sets the working directory for a Pi session's future ACP session; unset sessions use process.cwd(). */
   setSessionCwd(piSessionId: string, cwd: string, origin?: ForkOrigin): void {
     this.sessionCwds.set(piSessionId, cwd);
@@ -477,6 +502,8 @@ export class AntigravityRuntime {
     const key = `sid:${piSessionId}`;
     this.bumpSessionEpoch(key);
     this.compactedKeys.delete(key);
+    this.compactedToolAccounts.delete(piSessionId);
+    this.notifiers.delete(piSessionId);
     this.sessionCwds.delete(piSessionId);
     this.forkOrigins.delete(piSessionId);
     this.sessionBuiltinTools.delete(piSessionId);
@@ -553,11 +580,21 @@ export class AntigravityRuntime {
     }
     // A dead process can leave the registry as the only witness to the
     // account that issued a tool call. Never rebuild that step as another user.
-    if (messages.at(-1)?.role === "toolResult" && !this.discardedSessions.has(piSessionId)) {
+    if (messages.at(-1)?.role === "toolResult") {
+      const expected = this.compactedToolAccounts.get(piSessionId);
+      if (expected && expected !== id) throw accountChanged();
+      if (this.discardedSessions.has(piSessionId)) return id;
       const saved = this.sessionStore?.get(piSessionId);
       if (saved && saved.credentialId !== id) throw accountChanged();
     }
     return id;
+  }
+
+  confirmCheckpoint(id: string, branch: Message[], credentialId: string): void {
+    if (this.continuationIdentity(id, branch) !== credentialId) throw accountChanged();
+    // session_compact discards the saved ACP binding. Keep the account
+    // witness until Pi has delivered the outstanding tool continuation.
+    if (branch.at(-1)?.role === "toolResult") this.compactedToolAccounts.set(id, credentialId);
   }
 
   async summarizeWarmSession(
@@ -666,10 +703,12 @@ export class AntigravityRuntime {
     cwd: string,
     prompt: string,
     signal: AbortSignal,
+    credentialId: string,
   ): Promise<SummaryResult> {
     signal.throwIfAborted();
     await this.modeChanges;
     signal.throwIfAborted();
+    if (localCredentialId(process.env) !== credentialId) throw accountChanged();
     const key = `ephemeral:${crypto.randomUUID()}`;
     this.retainBusyKey(key);
     try {
@@ -684,6 +723,11 @@ export class AntigravityRuntime {
       );
       binding.checkpoint = {};
       try {
+        if (
+          binding.credentialId !== credentialId ||
+          localCredentialId(process.env) !== credentialId
+        )
+          throw accountChanged();
         return await this.runCheckpoint(binding, model, prompt, signal);
       } finally {
         await this.dropBinding(key, binding);
@@ -764,22 +808,23 @@ export class AntigravityRuntime {
       ? `sid:${options.sessionId}`
       : (this.findContinuationKey(context) ?? `ephemeral:${crypto.randomUUID()}`);
     const sessionEpoch = this.sessionEpoch(key);
+    if (options.sessionId && context.messages.at(-1)?.role === "user")
+      this.compactedToolAccounts.delete(options.sessionId);
     this.retainBusyKey(key);
     try {
       await this.modeChanges;
       this.assertSessionEpoch(key, epoch, sessionEpoch);
       const tools = context.tools ?? [];
       const acpModelId = resolveAcpModelId(model, options.reasoning);
-      let binding = await this.getBinding(
-        key,
-        model,
-        acpModelId,
-        writer,
-        tools,
-        options.signal,
-        undefined,
+      let replayFrom: number | undefined;
+      let freshParts: PromptParts | undefined;
+      const replay = {
         context,
-      );
+        fresh: () => (freshParts ??= buildPromptParts(context, true, undefined, replayFrom)),
+      };
+      const acquire = () =>
+        this.getBinding(key, model, acpModelId, writer, tools, options.signal, undefined, replay);
+      let binding = await acquire();
       const { piToolFingerprint } = await loadSdk();
       await this.modeChanges;
       this.assertSessionEpoch(key, epoch, sessionEpoch);
@@ -789,13 +834,14 @@ export class AntigravityRuntime {
         this.confirmedMode(binding) !== this.permissionMode ||
         binding.toolFingerprint !== piToolFingerprint(tools)
       ) {
+        replay.fresh();
         await this.invalidateBinding(binding);
         this.assertSessionEpoch(key, epoch, sessionEpoch);
-        binding = await this.getBinding(key, model, acpModelId, writer, tools, options.signal);
+        binding = await acquire();
       } else if (isConnectionDead(binding.connection)) {
         await this.dropBinding(key, binding, false);
         this.assertSessionEpoch(key, epoch, sessionEpoch);
-        binding = await this.getBinding(key, model, acpModelId, writer, tools, options.signal);
+        binding = await acquire();
       }
 
       // Permission and Pi tool results resume the still-running ACP prompt rather than
@@ -808,7 +854,6 @@ export class AntigravityRuntime {
         if (binding.pendingTools.size > 0)
           cancelPiTools(binding, "Antigravity turn ended before Pi returned the tool result");
       }
-      let replayFrom: number | undefined;
       const completion = binding.turnCompletion;
       const parked = completion !== undefined && isParked(binding);
       const parkedStart = parked ? parkedContextStart(binding, context.messages) : undefined;
@@ -853,7 +898,7 @@ export class AntigravityRuntime {
           cancelPiTools(binding, "Pi continued without returning every requested tool result");
           await this.dropBinding(key, binding);
           this.assertSessionEpoch(key, epoch, sessionEpoch);
-          binding = await this.getBinding(key, model, acpModelId, writer, tools, options.signal);
+          binding = await acquire();
         } else {
           binding.writer = writer;
           // A tool-use slice is a different Pi entry, never the final anchor.
@@ -918,7 +963,7 @@ export class AntigravityRuntime {
         await this.modeChanges;
         this.assertSessionEpoch(key, epoch, sessionEpoch);
         // A queued caller may hold an obsolete binding after shutdown/mode changes.
-        binding = await this.getBinding(key, model, acpModelId, writer, tools, options.signal);
+        binding = await acquire();
         if (binding.checkpoint)
           throw new AntigravityAcpError("protocol", "Antigravity is checkpointing this session");
         if (
@@ -930,9 +975,10 @@ export class AntigravityRuntime {
           messagesFingerprint(context.messages.slice(0, binding.messageCount)) !==
             binding.historyFingerprint
         ) {
+          replay.fresh();
           await this.dropBinding(key, binding, true);
           this.assertSessionEpoch(key, epoch, sessionEpoch);
-          binding = await this.getBinding(key, model, acpModelId, writer, tools, options.signal);
+          binding = await acquire();
         }
         binding.writer = writer;
         if (binding.modelId !== acpModelId) {
@@ -967,7 +1013,9 @@ export class AntigravityRuntime {
           binding.checkpointEligible = false;
         }
         const parts = adaptPromptToCapabilities(
-          buildPromptParts(context, fresh, unseenStart, replayFrom, binding.forkPrefix),
+          fresh && binding.forkPrefix === undefined
+            ? replay.fresh()
+            : buildPromptParts(context, fresh, unseenStart, replayFrom, binding.forkPrefix),
           binding.initialize,
         );
         await this.modeChanges;
@@ -996,7 +1044,14 @@ export class AntigravityRuntime {
         const promptHistory = nonSystemMessages(context.messages);
         binding.pendingHistoryCount = promptHistory.length;
         binding.pendingHistoryFingerprint = messagesFingerprint(promptHistory);
-        binding.checkpointEligible &&= !parts.historyTruncated;
+        if (parts.truncatedToolResults) {
+          binding.checkpointEligible = false;
+          this.notify(
+            options.sessionId,
+            `Antigravity shortened oversized tool output to fit ${MAX_PROMPT_BYTES} bytes. Pi retains the full result.`,
+            "warning",
+          );
+        }
         delete binding.messageId;
         delete binding.pendingAnchor;
         binding.slices = new SliceUsage(binding.home, binding.session.sessionId, model);
@@ -1072,6 +1127,14 @@ export class AntigravityRuntime {
             activeWriter.done("stop");
         }
       } catch (error) {
+        // A rejected preflight hasn't touched ACP or its saved cursor.
+        if (
+          !binding.turnCompletion &&
+          error instanceof AntigravityAcpError &&
+          (error.code === "overflow" || error.code === "invalid_input") &&
+          binding.forkPrefix === undefined
+        )
+          throw error;
         if (binding.steering) return; // The steering caller owns cancellation and recovery.
         binding.checkpointEligible = false;
         if (binding.checkpointFingerprint) {
@@ -1226,7 +1289,7 @@ export class AntigravityRuntime {
     tools: Context["tools"],
     signal?: AbortSignal,
     checkpoint?: CheckpointBindingOptions,
-    context?: Context,
+    replay?: Replay,
   ): Promise<Binding> {
     for (;;) {
       this.assertActive();
@@ -1252,6 +1315,7 @@ export class AntigravityRuntime {
     const created: Promise<Binding> = (async () => {
       await this.evictForCapacity();
       this.assertSessionEpoch(key, epoch, sessionEpoch);
+      const context = replay?.context;
       if (context?.messages.at(-1)?.role === "toolResult" && key.startsWith("sid:"))
         this.continuationIdentity(key.slice(4), context.messages);
       return this.createBinding(
@@ -1265,7 +1329,7 @@ export class AntigravityRuntime {
         () => created,
         signal,
         checkpoint,
-        context,
+        replay,
       );
     })().catch((error) => {
       if (this.bindings.get(key) === created) this.bindings.delete(key);
@@ -1286,7 +1350,7 @@ export class AntigravityRuntime {
     getEntryPromise: () => Promise<Binding>,
     signal?: AbortSignal,
     checkpoint?: CheckpointBindingOptions,
-    context?: Context,
+    replay?: Replay,
   ): Promise<Binding> {
     const piSessionId = key.startsWith("sid:") ? key.slice(4) : undefined;
     const cwd =
@@ -1308,6 +1372,24 @@ export class AntigravityRuntime {
     const bindingSetup: BindingSetup = { startedAt, reason: freshReason };
     let attemptingFork = false;
     try {
+      const context = replay?.context;
+      const saved =
+        piSessionId && !this.discardedSessions.has(piSessionId)
+          ? this.sessionStore?.get(piSessionId)
+          : undefined;
+      const canRestore =
+        saved?.cwd === cwd &&
+        saved.credentialId === credentialId &&
+        !(saved.inheritedThrough !== undefined && saved.messageCount === 0) &&
+        (!checkpoint?.restoreOnly || saved.acpSessionId === checkpoint.restoreOnly.acpSessionId) &&
+        (!context ||
+          (saved.messageCount > 0 &&
+            saved.messageCount <= context.messages.length &&
+            messagesFingerprint(context.messages.slice(0, saved.messageCount)) ===
+              saved.historyFingerprint));
+      const origin = piSessionId && context && this.forkOrigins.get(piSessionId);
+      // Only an exact restore or fork can avoid replaying the whole prefix.
+      if (!canRestore && !origin) replay?.fresh();
       const sdk = await loadSdk();
       const { PiMcpBridge, planToolProjection, piToolFingerprint } = sdk;
       const omittedTools = planToolProjection(tools);
@@ -1340,19 +1422,9 @@ export class AntigravityRuntime {
       );
       const initialize = await connection.initialize(signal);
       this.assertSessionEpoch(key, epoch, sessionEpoch);
-      const saved =
-        piSessionId && !this.discardedSessions.has(piSessionId)
-          ? this.sessionStore?.get(piSessionId)
-          : undefined;
       let session: AcpNewSessionResponse | undefined;
       let restored = false;
-      if (
-        saved?.cwd === cwd &&
-        saved.credentialId === credentialId &&
-        // A crash before the first child prompt leaves no advisor instructions in ACP.
-        !(saved.inheritedThrough !== undefined && saved.messageCount === 0) &&
-        (!checkpoint?.restoreOnly || saved.acpSessionId === checkpoint.restoreOnly.acpSessionId)
-      ) {
+      if (canRestore && saved) {
         if (initialize.agentCapabilities?.sessionCapabilities?.resume) {
           try {
             if (!checkpoint) bindingSetup.reason = "resume";
@@ -1383,7 +1455,6 @@ export class AntigravityRuntime {
         );
       let inheritedThrough = restored ? saved?.inheritedThrough : undefined;
       let forkPrefix: number | undefined;
-      const origin = piSessionId && context && this.forkOrigins.get(piSessionId);
       if (piSessionId && context) this.forkOrigins.delete(piSessionId);
       if (
         origin &&
@@ -1416,6 +1487,7 @@ export class AntigravityRuntime {
         }
       }
       if (!session) {
+        replay?.fresh();
         bindingSetup.reason = freshReason;
         session = await connection.newSession(cwd, signal);
       }
@@ -1528,6 +1600,8 @@ export class AntigravityRuntime {
           tools,
           getEntryPromise,
           signal,
+          checkpoint,
+          replay,
         );
       }
       throw error;
@@ -2143,7 +2217,7 @@ function instructionFingerprint(context: Context): string {
 function accountChanged() {
   return new AntigravityAcpError(
     "auth",
-    "Antigravity account changed while waiting for a tool or permission. Start a new turn.",
+    "Antigravity account changed during a pending operation. Start a new turn.",
   );
 }
 

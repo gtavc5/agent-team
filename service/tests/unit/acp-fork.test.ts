@@ -5,13 +5,12 @@ import {
   type Message,
 } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
-import { registerCompaction } from "../../src/acp-provider/compaction";
+import { AgyReplay, model, REPLAY_TIMEOUT_MS } from "./helpers/agy-replay";
 import { createAntigravityProvider } from "../../src/acp-provider/provider";
 import { hostAgyOauthTokenPath } from "../../src/storage/host-paths";
 import { classifyNetworkFailure } from "../../src/session/network-failure";
 import { PiProviderAdapter } from "../../src/session/acp/adapter";
-import { stubAgy } from "../agy-stub";
-import type { PiMcpBridgeOptions } from "../../src/acp-provider/mcp/bridge";
+import { createReadTool } from "@earendil-works/pi-coding-agent";
 import {
   mkdirSync,
   readFileSync,
@@ -23,147 +22,23 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, expect, it, vi } from "vitest";
+import { expect, it, vi } from "vitest";
 import type { SessionEntry, SessionHeader } from "@earendil-works/pi-coding-agent";
 import { AntigravityRuntime } from "../../src/acp-provider/runtime";
-import { AntigravityAcpConnection } from "../../src/acp-provider/acp/connection";
-import { decodeSessionState } from "../../src/acp-provider/acp/session-state";
 import { AcpSessionStore } from "../../src/acp-provider/acp/session-store";
 import { forkOrigin } from "../../src/acp-provider/acp/fork";
-import { FALLBACK_MODELS } from "../../src/acp-provider/models";
-import { yaatLayout } from "../../src/storage/layout";
 import snap from "../snap/agy-fork.json";
-import { testDirectory } from "./helpers/temp-directory";
+
+vi.setConfig({ testTimeout: REPLAY_TIMEOUT_MS });
 
 const parent = snap.chunk.params.sessionId;
 const child = snap.fork.result.sessionId;
 const cwd = snap.request.params.cwd;
-const model = {
-  ...FALLBACK_MODELS[0],
-  id: snap.fork.result.models.currentModelId,
-  reasoning: false,
-};
 const author = "author";
 const advisor = "advisor";
 const user = { role: "user" as const, content: "author question", timestamp: 1 };
 const question = { role: "user" as const, content: "advisor question", timestamp: 2 };
 const piTool = (name: string) => ({ name, description: name, parameters: Type.Object({}) });
-
-interface Request {
-  id: number;
-  method: string;
-  params: { sessionId: string; prompt?: unknown };
-}
-let requests: Request[];
-let flags: (string | undefined)[];
-let scenario: string;
-
-// agy acp 1.5.30 session/new, isolated expired consumer credentials.
-// Both invalid_grant and refused HTTPS_PROXY returned this exact frame (no data).
-const authFailure = {
-  jsonrpc: "2.0",
-  error: { code: -32000, message: "Authentication required" },
-  id: 2,
-};
-let call: PiMcpBridgeOptions["onCall"];
-let results: unknown[];
-vi.mock("../../src/acp-provider/mcp/bridge", async (original) => {
-  const bridge = await original<typeof import("../../src/acp-provider/mcp/bridge")>();
-  return {
-    ...bridge,
-    PiMcpBridge: class extends bridge.PiMcpBridge {
-      constructor(options: PiMcpBridgeOptions) {
-        super(options);
-        call = options.onCall;
-      }
-    },
-  };
-});
-
-// Replay through the real SDK, connection, runtime and registry. Only the native
-// process is substituted; response ids and session ids follow the live calls.
-vi.mock("../../src/acp-provider/acp/process", async (original) => ({
-  ...(await original<typeof import("../../src/acp-provider/acp/process")>()),
-  AntigravityProcess: class {
-    alive = true;
-    exited =
-      scenario === "early exit"
-        ? Promise.resolve({ code: 1, signal: null, stderrTail: "" })
-        : new Promise(() => {});
-    stderrTail = "";
-    onStderrLine() {}
-    input: ReadableStream<Uint8Array>;
-    output: WritableStream<Uint8Array>;
-    constructor({ env }: { env: NodeJS.ProcessEnv }) {
-      flags.push(env.YAAT_READ_ONLY);
-      const pipe = new TransformStream<Uint8Array, Uint8Array>();
-      this.input = pipe.readable;
-      const writer = pipe.writable.getWriter();
-      const send = (frame: unknown) => writer.write(Buffer.from(JSON.stringify(frame) + "\n"));
-      this.output = new WritableStream({
-        write: async (bytes) => {
-          const request = JSON.parse(Buffer.from(bytes).toString()) as Request;
-          requests.push(request);
-          const { id, method, params } = request;
-          switch (method) {
-            case "initialize": {
-              const result = structuredClone(snap.init.result);
-              if (scenario === "unsupported")
-                Reflect.deleteProperty(result.agentCapabilities.sessionCapabilities, "fork");
-              return send({ ...snap.init, result, id });
-            }
-            case "session/new":
-              if (scenario === "authentication") return send({ ...authFailure, id });
-              return send({
-                ...snap.fork,
-                id,
-                result: { ...snap.fork.result, sessionId: flags.length === 1 ? parent : child },
-              });
-            case "session/cancel":
-              return;
-            case "session/resume":
-            case "session/load":
-              return send({ ...authFailure, id });
-            case "session/fork":
-              if (scenario === "fork auth") return send({ ...authFailure, id });
-              return send({ ...(scenario === "rejected" ? snap.error : snap.fork), id });
-            case "session/prompt":
-              if (
-                scenario === "checkpoint auth" &&
-                requests.filter((r) => r.method === method).length > 1
-              )
-                return send({ ...authFailure, id });
-              if (scenario === "tools" && results.length === 0) {
-                for (const toolId of ["first", "second"]) {
-                  const result = await call({ id: toolId, name: "sample", arguments: {} });
-                  results.push(result);
-                  if (result.isError) break;
-                }
-              }
-              if (scenario === "prompt error" && flags.length === 2)
-                return send({ ...snap.error, id });
-              await send({
-                ...snap.chunk,
-                params: { ...snap.chunk.params, sessionId: params.sessionId },
-              });
-              return send({ ...snap.end, id });
-            default:
-              throw Error(`Unexpected method ${method}`);
-          }
-        },
-      });
-    }
-    close() {
-      this.alive = false;
-      return Promise.resolve();
-    }
-  },
-}));
-
-afterEach(() => {
-  vi.restoreAllMocks();
-  vi.unstubAllEnvs();
-});
 
 function bindingReasons(profile: string) {
   const dir = join(profile, "debug");
@@ -194,41 +69,40 @@ function bindingReasons(profile: string) {
 }
 
 it("records cold ACP setup once per process, including checkpoint replacements", async () => {
-  scenario = "warm";
-  requests = [];
-  flags = [];
-  const root = testDirectory("agy-diagnostics-");
-  const layout = yaatLayout(root);
-  const stub = stubAgy(root);
-  vi.stubEnv("PI_CODING_AGENT_DIR", layout.piHomeDir);
+  const tape = new AgyReplay();
+  const { layout } = tape;
   vi.stubEnv("PI_ANTIGRAVITY_ACP_DEBUG", "1");
-  vi.stubEnv("YAAT_AGY_BIN", stub.YAAT_AGY_BIN);
-  vi.stubEnv("GEMINI_API_KEY", stub.GEMINI_API_KEY);
-  const runtime = new AntigravityRuntime(undefined, "yolo", new AcpSessionStore());
+  const runtime = new AntigravityRuntime(tape.connect, "yolo", new AcpSessionStore());
   const send = (messages: Message[]) =>
     runtime.stream(model, { messages }, { sessionId: author }).stream.result();
   try {
     runtime.setSessionCwd(author, cwd);
     const answer = await send([user]);
-    expect(await compact(runtime, [user, answer])).toMatchObject({
-      compaction: { details: { mode: "warm" } },
-    });
+    expect(
+      await runtime.summarizeWarmSession(
+        model,
+        author,
+        [user, answer],
+        1,
+        "checkpoint",
+        AbortSignal.timeout(5000),
+      ),
+    ).toMatchObject({ summary: "59" });
     await runtime.discoverModels();
-    await runtime.summarizeFreshSession(model, cwd, "checkpoint", new AbortController().signal);
+    await runtime.summarizeFreshSession(
+      model,
+      cwd,
+      "checkpoint",
+      new AbortController().signal,
+      runtime.continuationIdentity(author, [user, answer]),
+    );
     const next = await send([user]);
     expect(next.stopReason, next.errorMessage).toBe("stop");
     await runtime.invalidateSession(author);
     const replacement = await send([user]);
     const messages: Message[] = [user, replacement];
-    // Exercise runtime restore selection with the recorded session state, not synthetic RPC frames.
-    const proto = AntigravityAcpConnection.prototype;
-    const state = decodeSessionState(snap.fork.result);
-    vi.spyOn(proto, "getSessionState").mockReturnValue(state);
-    vi.spyOn(proto, "resumeSession")
-      .mockResolvedValueOnce(state)
-      .mockRejectedValueOnce(Error("unsupported"));
-    vi.spyOn(proto, "loadSession").mockResolvedValueOnce(state);
     for (let i = 0; i < 2; i++) {
+      tape.replies = i ? { "session/resume": ["error"] } : {};
       await runtime.closeSession(author);
       runtime.setSessionCwd(author, cwd);
       messages.push(question);
@@ -236,7 +110,7 @@ it("records cold ACP setup once per process, including checkpoint replacements",
       expect(reply.stopReason, reply.errorMessage).toBe("stop");
       messages.push(reply);
     }
-    scenario = "early exit";
+    tape.replies = { initialize: ["exit"] };
     await expect(runtime.discoverModels()).rejects.toThrow();
     expect(bindingReasons(layout.acpProfileDir)).toEqual([
       "checkpoint:ok",
@@ -254,17 +128,8 @@ it("records cold ACP setup once per process, including checkpoint replacements",
 });
 
 it("launches ACP with a native read-only guard and rebuilds bindings when write/edit tools change", async () => {
-  scenario = "warm";
-  requests = [];
-  flags = [];
-  const root = testDirectory("agy-tool-catalog-");
-  const layout = yaatLayout(root);
-  const stub = stubAgy(root);
-  vi.stubEnv("PI_CODING_AGENT_DIR", layout.piHomeDir);
-  vi.stubEnv("YAAT_READ_ONLY", undefined);
-  vi.stubEnv("YAAT_AGY_BIN", stub.YAAT_AGY_BIN);
-  vi.stubEnv("GEMINI_API_KEY", stub.GEMINI_API_KEY);
-  const runtime = new AntigravityRuntime(undefined, "yolo", new AcpSessionStore());
+  const tape = new AgyReplay();
+  const runtime = new AntigravityRuntime(tape.connect, "yolo", new AcpSessionStore());
   const readTools = ["bash", "web_search", "fetch_content"];
   const cases = [
     { names: readTools, launches: 1, flag: "1" },
@@ -285,10 +150,10 @@ it("launches ACP with a native read-only guard and rebuilds bindings when write/
         .stream.result();
       expect(answer.stopReason, answer.errorMessage).toBe("stop");
       messages.push(answer);
-      expect(flags).toHaveLength(launches);
-      expect(flags.at(-1)).toBe(flag);
+      expect(tape.flags).toHaveLength(launches);
+      expect(tape.flags.at(-1)).toBe(flag);
       expect(process.env.YAAT_READ_ONLY).toBeUndefined();
-      expect(requests.filter(({ method }) => method === "session/new")).toHaveLength(launches);
+      expect(tape.sessions).toHaveLength(launches);
     }
   } finally {
     await runtime.close();
@@ -313,13 +178,9 @@ it.each([
   "wrong cut",
   "prompt error",
 ])("Aside fork: %s", async (which) => {
-  scenario = which;
-  requests = [];
-  flags = [];
-  const layout = yaatLayout(testDirectory("agy-fork-"));
+  const tape = new AgyReplay();
+  const { layout } = tape;
   if (which === "warm" || which === "rejected") vi.stubEnv("PI_ANTIGRAVITY_ACP_DEBUG", "1");
-  vi.stubEnv("PI_CODING_AGENT_DIR", layout.piHomeDir);
-  vi.stubEnv("YAAT_READ_ONLY", undefined);
   mkdirSync(layout.acpConversationsDir, { recursive: true });
   mkdirSync(layout.acpProfileDir, { recursive: true });
   using db = new DatabaseSync(join(layout.acpConversationsDir, `${child}.db`));
@@ -328,31 +189,46 @@ it.each([
   for (const idx of snap.storage.gen_metadata)
     db.prepare("INSERT INTO gen_metadata VALUES (?)").run(idx);
   if (which === "wrong cut") db.exec("INSERT INTO steps VALUES (2)");
-  const stub = stubAgy(layout.acpProfileDir);
-  vi.stubEnv("YAAT_AGY_BIN", stub.YAAT_AGY_BIN);
-  vi.stubEnv("GEMINI_API_KEY", stub.GEMINI_API_KEY);
   const store = new AcpSessionStore();
-  const runtime = new AntigravityRuntime(undefined, "yolo", store);
+  if (which === "checkpoint auth") tape.replies = { "session/prompt": ["turn", "auth"] };
+  const runtime = new AntigravityRuntime(tape.connect, "yolo", store);
   try {
     runtime.setSessionCwd(author, cwd);
     const answer = await runtime
       .stream(model, { messages: [user], tools: [piTool("write")] }, { sessionId: author })
       .stream.result();
     expect(answer.stopReason, answer.errorMessage).toBe("stop");
+    if (which === "restore auth") tape.replies = { "session/resume": ["auth"] };
+    if (which === "fork auth") tape.replies = { "session/fork": ["auth"] };
+    if (which === "rejected") tape.replies = { "session/fork": ["error"] };
+    if (which === "unsupported") tape.replies = { initialize: ["withoutFork"] };
     if (which === "restore auth") {
       await runtime.closeSession(author);
       runtime.setSessionCwd(author, cwd);
       const next = await runtime
-        .stream(model, { messages: [user, answer, question] }, { sessionId: author })
+        .stream(
+          model,
+          { messages: [user, answer, question], tools: [piTool("write")] },
+          { sessionId: author },
+        )
         .stream.result();
       expect(next.diagnostics?.[0].error?.code).toBe("auth");
-      expect(requests.at(-1)?.method).toBe("session/resume");
+      expect(tape.requests.at(-1)?.method).toBe("session/resume");
       return;
     }
     if (which === "checkpoint auth") {
-      expect(await compact(runtime, [user, answer])).toEqual({ cancel: true });
-      expect(requests.filter((r) => r.method === "session/prompt")).toHaveLength(2);
-      expect(flags).toHaveLength(1);
+      await expect(
+        runtime.summarizeWarmSession(
+          model,
+          author,
+          [user, answer],
+          1,
+          "checkpoint",
+          AbortSignal.timeout(5000),
+        ),
+      ).rejects.toMatchObject({ code: "auth" });
+      expect(tape.requests.filter((r) => r.method === "session/prompt")).toHaveLength(2);
+      expect(tape.flags).toHaveLength(1);
       return;
     }
     if (which !== "unsettled") runtime.settleForkAnchor(author, "leaf", answer);
@@ -408,33 +284,32 @@ it.each([
         )
         .stream.result();
     if (which === "prompt error") {
+      tape.replies = { "session/prompt": ["error"] };
       expect((await send()).stopReason).toBe("error");
-      expect(JSON.stringify(requests.at(-1)?.params.prompt)).not.toContain("author question");
+      expect(JSON.stringify(tape.requests.at(-1)?.params.prompt)).not.toContain("author question");
     }
     const result = await send();
     if (which === "fork auth") {
       expect(result.diagnostics?.[0].error?.code).toBe("auth");
-      expect(requests.at(-1)?.method).toBe("session/fork");
+      expect(tape.requests.at(-1)?.method).toBe("session/fork");
       return;
     }
     expect(result.stopReason, result.errorMessage).toBe("stop");
-    const forks = requests.filter((r) => r.method === "session/fork");
+    const forks = tape.requests.filter((r) => r.method === "session/fork");
     expect(forks).toHaveLength(
       ["warm", "rejected", "wrong cut", "prompt error"].includes(which) ? 1 : 0,
     );
     if (forks.length) expect(forks[0].params).toMatchObject(snap.request.params);
-    expect(requests.filter((r) => r.method === "session/new")).toHaveLength(
-      which === "warm" ? 1 : 2,
-    );
-    const prompt = JSON.stringify(requests.at(-1)?.params.prompt);
+    expect(tape.sessions).toHaveLength(which === "warm" ? 1 : 2);
+    const prompt = JSON.stringify(tape.requests.at(-1)?.params.prompt);
     expect(prompt).toContain("advisor instructions");
     expect(prompt).toContain("advisor question");
     expect(prompt.includes(which === "edited" ? "edited question" : "author question")).toBe(
       which !== "warm",
     );
-    expect(flags[0]).toBeUndefined();
-    expect(flags.slice(1)).toEqual(
-      Array(flags.length - 1).fill(which === "writable" ? undefined : "1"),
+    expect(tape.flags[0]).toBeUndefined();
+    expect(tape.flags.slice(1)).toEqual(
+      Array(tape.flags.length - 1).fill(which === "writable" ? undefined : "1"),
     );
     if (which === "warm")
       expect(bindingReasons(layout.acpProfileDir)).toEqual(["fork:ok", "new:ok"]);
@@ -455,19 +330,11 @@ it.each([
   "authentication",
   "missing CLI",
 ])("ACP credential boundary: %s", async (which) => {
-  scenario = which === "authentication" ? which : "tools";
-  requests = [];
-  flags = [];
-  results = [];
-  const root = testDirectory("acp-account-");
-  const layout = yaatLayout(root);
-  const { YAAT_AGY_BIN } = stubAgy(root);
-  const launches = join(root, "launches");
-  if (process.platform !== "win32")
-    writeFileSync(YAAT_AGY_BIN, `#!/bin/sh\necho "$*" >> "${launches}"\necho 1.5.30\n`);
+  const tape = new AgyReplay();
+  const { root, layout, binary: YAAT_AGY_BIN } = tape;
+  const launches = YAAT_AGY_BIN + ".log";
   vi.stubEnv("HOME", root);
   vi.stubEnv("USERPROFILE", root);
-  vi.stubEnv("PI_CODING_AGENT_DIR", layout.piHomeDir);
   vi.stubEnv("YAAT_AGY_BIN", which === "missing CLI" ? join(root, "missing") : YAAT_AGY_BIN);
   vi.stubEnv("GEMINI_API_KEY", undefined);
   const host = hostAgyOauthTokenPath();
@@ -478,7 +345,13 @@ it.each([
       token: { refresh_token: "fixture", access_token: access },
     });
   writeFileSync(host, token("a@example.test", "old"));
-  const { runtime, provider } = createAntigravityProvider();
+  if (which === "authentication") tape.replies = { "session/new": ["auth"] };
+  const read = createReadTool(root);
+  for (const name of ["first", "second"]) writeFileSync(join(root, name), name);
+  tape.readFiles(["first", "second"]);
+  const { runtime, provider } = createAntigravityProvider(
+    new AntigravityRuntime(tape.connect, "yolo", new AcpSessionStore()),
+  );
   const models = createModels({ credentials: new InMemoryCredentialStore() });
   models.setProvider(provider);
   const messages: Message[] = [user];
@@ -487,7 +360,7 @@ it.each([
       model,
       {
         messages,
-        tools: [{ name: "sample", description: "Sample", parameters: Type.Object({}) }],
+        tools: [read],
       },
       { sessionId: author },
     );
@@ -511,7 +384,7 @@ it.each([
       failure(first, which === "authentication" ? "auth" : "spawn");
       if (which === "authentication") {
         const diagnosis = new PiProviderAdapter().diagnose(first.errorMessage!, first.diagnostics);
-        expect(diagnosis.content).toContain(authFailure.error.message);
+        expect(diagnosis.content).toContain("Authentication required");
         expect(diagnosis.content).toContain("network");
       }
       return;
@@ -526,18 +399,30 @@ it.each([
     if (which === "logout") unlinkSync(host);
     if (which === "malformed") writeFileSync(host, "{");
     if (process.platform !== "win32") appendFileSync(YAAT_AGY_BIN, "# changed\n");
-    const resume = async (slice: typeof first, id: string) => {
+    const resume = async (slice: typeof first, file: string) => {
+      const call = slice.content.find((block) => block.type === "toolCall")!;
+      expect(call.arguments).toEqual({ path: file });
+      const output = await read.execute(call.id, { path: file });
       messages.push(slice, {
         role: "toolResult",
-        toolCallId: id,
-        toolName: "sample",
-        content: [{ type: "text", text: id }],
+        toolCallId: call.id,
+        toolName: read.name,
+        content: output.content,
         isError: false,
         timestamp: 2,
       });
       if (which.endsWith("switch")) {
-        expect(await compact(runtime, messages)).toEqual({ cancel: true });
-        expect(await compact(runtime, messages, "overflow")).toEqual({ cancel: true });
+        expect(() => runtime.continuationIdentity(author, messages)).toThrow("account changed");
+        await expect(
+          runtime.summarizeWarmSession(
+            model,
+            author,
+            messages,
+            1,
+            "checkpoint",
+            AbortSignal.timeout(5000),
+          ),
+        ).rejects.toThrow("account changed");
       }
       return send();
     };
@@ -548,17 +433,22 @@ it.each([
       expect(last.stopReason, last.errorMessage).toBe("stop");
       messages.push(last, question);
       expect((await send()).stopReason).toBe("stop");
-      expect(results).toMatchObject(["first", "second"].map((text) => ({ content: [{ text }] })));
+      expect(tape.results).toMatchObject(
+        ["first", "second"].map((text) => ({ content: [{ text }] })),
+      );
     } else {
       failure(second, "auth");
       expect(second.errorMessage).toContain(
         which.endsWith("switch") ? "account changed" : "Run agy login",
       );
-      expect(results).toMatchObject([{ isError: true }]);
+      // The supervisor can terminate before the HTTP error reaches the
+      // caller. No successful result may cross the credential boundary.
+      expect(tape.connections[0].process.alive).toBe(false);
+      for (const result of tape.results) expect(result).toMatchObject({ isError: true });
       if (which !== "closed switch") expect(runtime.getActiveAcpSessionId(author)).toBeUndefined();
-      expect(requests.filter((r) => r.method === "session/prompt")).toHaveLength(1);
+      expect(tape.requests.filter((r) => r.method === "session/prompt")).toHaveLength(1);
     }
-    expect(flags).toHaveLength(1);
+    expect(tape.flags).toHaveLength(1);
     expect(readFileSync(copy, "utf8")).toBe(refreshed);
     expect(statSync(copy)).toMatchObject({ ino: before.ino, mtimeMs: before.mtimeMs });
     if (process.platform !== "win32") expect(readFileSync(launches, "utf8")).toBe("--version\n");
@@ -567,33 +457,28 @@ it.each([
   }
 });
 
-function compact(runtime: AntigravityRuntime, messages: Message[], reason = "threshold") {
-  let hook!: (event: unknown, ctx: unknown) => Promise<unknown>;
-  registerCompaction(
-    {
-      on(name: string, handler: typeof hook) {
-        if (name === "session_before_compact") hook = handler;
-      },
-    } as never,
-    runtime,
-  );
-  const branchEntries = messages.map((message, index) => ({
-    type: "message",
-    id: String(index),
-    parentId: index ? String(index - 1) : null,
-    message,
-  }));
-  return hook(
-    {
-      reason,
-      signal: new AbortController().signal,
-      branchEntries,
-      preparation: {
-        firstKeptEntryId: "1",
-        tokensBefore: 100,
-        fileOps: { read: [], written: [], edited: [] },
-      },
-    },
-    { model, cwd, sessionManager: { getSessionId: () => author }, ui: { notify: vi.fn() } },
-  );
-}
+it("preserves the saved cursor on overflow and can still send a warm delta", async () => {
+  const tape = new AgyReplay();
+  const store = new AcpSessionStore();
+  const runtime = new AntigravityRuntime(tape.connect, "yolo", store);
+  const messages: Message[] = [];
+  const send = (systemPrompt = "original") =>
+    runtime.stream(model, { systemPrompt, messages }, { sessionId: author }).stream.result();
+  try {
+    for (const prefix of ["first", "second"]) {
+      messages.push({ ...user, content: prefix + "a".repeat(100_000) });
+      messages.push(await send());
+    }
+    const cursor = store.get(author)!;
+    expect(cursor.messageCount).toBeGreaterThan(0);
+    messages.push(question);
+    expect((await send("changed")).diagnostics?.[0].error?.code).toBe("overflow");
+    expect(store.get(author)).toEqual(cursor);
+    expect(tape.connections).toHaveLength(1);
+    const result = await send();
+    expect(result.stopReason).toBe("stop");
+    expect(tape.prompts.at(-1)).toBe(question.content);
+  } finally {
+    await runtime.close();
+  }
+});
