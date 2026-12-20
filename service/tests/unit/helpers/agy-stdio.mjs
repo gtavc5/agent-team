@@ -65,5 +65,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   if (key === "withoutFork") delete frame.result.agentCapabilities.sessionCapabilities.fork;
   if (key === "fork" && method === "session/new" && launch === "1")
     frame.result.sessionId = snap.chunk.params.sessionId;
+  if (key === "fork" && (method === "session/resume" || method === "session/load"))
+    frame.result.sessionId = params.sessionId;
   send({ ...frame, id });
 }

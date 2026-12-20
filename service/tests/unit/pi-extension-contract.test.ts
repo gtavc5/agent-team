@@ -1,6 +1,6 @@
 import { once } from "node:events";
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { createServer, type AddressInfo } from "node:net";
 import { PanelSocket, type ToHost } from "../../src/session/panel-socket";
 import {
@@ -27,12 +27,8 @@ import {
   PI_PANEL_CONTEXT_TYPE,
   signPiRecoveryPrompt,
 } from "../../src/session/pi-recovery";
-import {
-  acpCheckpointDetector,
-  projectAcpReminders,
-} from "../../src/session/acp/checkpoint-reminder";
 import { testDirectory } from "./helpers/temp-directory";
-import { acpProfileLayout, yaatLayout } from "../../src/storage/layout";
+import { yaatLayout } from "../../src/storage/layout";
 import {
   createPiBranchedSession,
   dispatchAttempt,
@@ -803,58 +799,13 @@ it("refreshes the registry offline on file changes and preserves paired context 
   await before("user", "user");
   expect(h.refresh.mock.calls).toEqual(Array.from({ length: 3 }, () => [{ allowNetwork: false }]));
 });
-it("projects string content and strips only the private binding when a section is removed", () => {
-  const text = "# YAAT session instructions (reminder)\n\nrole\n\n---\n\n";
-  const marker = { acpSessionId: "old", checkpoints: 1, text };
-  const section = "<agent_team_panel>\nrole\n</agent_team_panel>";
-  const system = {
-    role: "system" as const,
-    content: "",
-    timestamp: 0,
-    sections: { agent_team_panel: section },
-  };
-  const user = { role: "user" as const, content: "request", timestamp: 0, yaatAcpReminder: marker };
-  projectAcpReminders([system, user], () => "old");
-  expect(user.content).toBe(text + "request");
-  expect(user).not.toHaveProperty("yaatAcpReminder");
-  const custom = {
-    role: "custom" as const,
-    customType: PI_PANEL_CONTEXT_TYPE,
-    display: true,
-    content: "report",
-    timestamp: 0,
-    details: { reportId: "report", yaatAcpReminder: marker },
-  };
-  projectAcpReminders(
-    [system, { ...system, sections: { agent_team_panel: null } }, custom],
-    () => "old",
-  );
-  expect(custom.content).toBe("report");
-  expect(custom.details).toEqual({ reportId: "report" });
-});
-
-function checkpointHome(prefix: string) {
+function sessionHome(prefix: string) {
   const home = join(testDirectory(prefix), "pi-home");
   mkdirSync(home);
   return home;
 }
 
-function checkpointFiles(dir: string, session: SessionManager) {
-  const { acpSessionRegistry, acpTranscriptFile } = acpProfileLayout(dir);
-  const id = "12345678-abcd-1234-1234-123456789abc";
-  const file = acpTranscriptFile(id);
-  mkdirSync(dirname(file), { recursive: true });
-  mkdirSync(dirname(acpSessionRegistry), { recursive: true });
-  const bind = (acpSessionId: string) =>
-    writeFileSync(
-      acpSessionRegistry,
-      JSON.stringify([{ piSessionId: session.getSessionId(), acpSessionId }]),
-    );
-  bind(id);
-  return { file, bind };
-}
-
-it("applies private project instructions to native Pi and the resumed ACP checkpoint request", async () => {
+it("applies private project instructions to native Pi and resumed ACP system sections", async () => {
   const { base, manager, create } = setupProjects();
   const { project, lead } = create("project");
   const file = join(yaatLayout(base).projectDir(project.id), "AGENTS.md");
@@ -870,7 +821,7 @@ it("applies private project instructions to native Pi and the resumed ACP checkp
     expect(nativeOptions.sections.agent_team_panel).toContain(directive);
   });
 
-  const home = checkpointHome("yaat-acp-project-");
+  const home = sessionHome("yaat-acp-project-");
   const initial = SessionManager.create(lead.cwd, home);
   const user = (text: string): UserMessage => ({
     role: "user",
@@ -878,8 +829,6 @@ it("applies private project instructions to native Pi and the resumed ACP checkp
     timestamp: 1,
   });
   initial.appendMessage(user("previous request"));
-  const { file: checkpoint } = checkpointFiles(home, initial);
-  writeFileSync(checkpoint, '{"type":"CHECKPOINT"}\n');
   const session = SessionManager.open(initial.getSessionFile()!);
   const h = await fixture(undefined, home, { provider: "antigravity-acp" }, [], session);
   h.send(panelToolset(1, set));
@@ -895,46 +844,13 @@ it("applies private project instructions to native Pi and the resumed ACP checkp
     await before(prompt);
     expect(options.sections.agent_team_panel).toContain(directive);
   });
-  const { message } = h.run("message_end", { message: user(prompt) }) as { message: UserMessage };
-  session.appendMessage(message);
-  const sections = Object.fromEntries(
-    Object.entries(options.sections).map(([k, v]) => [k, `<${k}>\n${v}\n</${k}>`]),
-  );
-  const context = [
-    { role: "system" as const, timestamp: 0, content: "", sections },
-    ...structuredClone(session.buildSessionContext().messages),
-  ];
-  h.run("context_with_system", { messages: context });
-  expect(convertToLlm(context).at(-1)?.content).toMatchObject([
-    { type: "text", text: expect.stringContaining(directive) as unknown },
-    { type: "text", text: prompt },
-  ]);
-  await before("later request");
-  expect(h.run("message_end", { message: user("later request") })).toBeUndefined();
+  expect(h.run("message_end", { message: user(prompt) })).toBeUndefined();
 });
 
-it("counts only complete native checkpoint records across reads", () => {
-  const dir = checkpointHome("acp-cursor-");
-  const session = SessionManager.create(dir, dir);
-  const { file } = checkpointFiles(dir, session);
-  const detector = acpCheckpointDetector(dir);
-  const count = () => detector(session, { agent_team_panel: "role" })?.checkpoints;
-  expect(count()).toBeUndefined();
-  writeFileSync(file, '{"type":"message","text":"CHECKPOINT"}\n{"type":"CHECKPOINT"\n');
-  appendFileSync(file, `{"padding":"${"é".repeat(34000)}","type":"CHECKPOINT"}`);
-  expect(count()).toBeUndefined();
-  appendFileSync(file, "\n");
-  expect(count()).toBe(1);
-  expect(count()).toBe(1);
-});
-
-it("restores the same checkpointed image request after reload and rebinds a superseded report", async () => {
-  const dir = checkpointHome("yaat-acp-checkpoint-");
+it("keeps images and paired report content stable through recovery and reload", async () => {
+  const dir = sessionHome("yaat-paired-");
   let session = SessionManager.create(dir, dir),
     hooks = await fixture(undefined, dir);
-  const { file, bind } = checkpointFiles(dir, session);
-  const checkpoint = '{"type":"CHECKPOINT"}\n';
-  writeFileSync(file, checkpoint);
   const text = "identical request",
     provider = "antigravity-acp";
   const image = { type: "image", mimeType: "image/png", data: "AA==" } as const;
@@ -953,18 +869,11 @@ it("restores the same checkpointed image request after reload and rebinds a supe
     );
   const end = (message: UserMessage) =>
     (hooks.run("message_end", { message }) as { message: UserMessage } | undefined)?.message;
-  const project = (model = provider) => {
+  const project = () => {
     const messages = structuredClone(session.buildSessionContext().messages);
     const result = hooks.run("context", { messages }, ctx()) as
       { messages: typeof messages } | undefined;
-    const sections = Object.fromEntries(
-      Object.entries(options.sections).map(([k, v]) => [k, `<${k}>\n${v}\n</${k}>`]),
-    );
-    const copy = [
-      { role: "system" as const, timestamp: 0, content: "", sections },
-      ...(result?.messages ?? messages),
-    ];
-    hooks.run("context_with_system", { messages: copy }, { ...ctx(), model: { provider: model } });
+    const copy = result?.messages ?? messages;
     return convertToLlm(copy).flatMap((m) => (m.role === "user" ? [m.content] : []));
   };
   const native = { id: session.getSessionId(), file: session.getSessionFile()! };
@@ -972,27 +881,15 @@ it("restores the same checkpointed image request after reload and rebinds a supe
   await before(text, "openai-codex");
   expect(end(user(text))).toBeUndefined();
   await before();
-  hooks.run("agent_settled", { aborted: true });
   expect(end(user(text))).toBeUndefined();
   await before();
-  const ordinary = end(user(text))!;
-  expect(ordinary).toMatchObject({
-    content: user(text).content,
-    yaatAcpReminder: { checkpoints: 1 },
-  });
-  session.appendMessage(ordinary);
+  session.appendMessage(user(text));
   expect(persistedInput(receipt, dir, text)).toBe(true);
   await before();
   expect(end(user(text))).toBeUndefined();
   session.appendMessage(user(text));
   const baseline = project();
-  expect(baseline).toEqual([
-    [
-      { type: "text", text: expect.stringContaining("MUST NOT call `ask_question`") as unknown },
-      ...user(text).content,
-    ],
-    user(text).content,
-  ]);
+  expect(baseline).toEqual([user(text).content, user(text).content]);
   session = SessionManager.open(native.file);
   hooks = await fixture(undefined, dir);
   await before();
@@ -1006,7 +903,7 @@ it("restores the same checkpointed image request after reload and rebinds a supe
   });
   const staleHistory = [user(text).content, user(text).content];
   expect(project()).toEqual(staleHistory);
-  appendFileSync(file, checkpoint);
+
   const signed = (id: string, supersedes: string[]) =>
     signPiRecoveryPrompt(
       {
@@ -1019,7 +916,7 @@ it("restores the same checkpointed image request after reload and rebinds a supe
   const failed = signed("failed", []);
   await before(failed);
   const failedInput = end(user(failed))!;
-  expect(failedInput).toMatchObject({ yaatAcpReminder: { checkpoints: 2 } });
+
   session.appendMessage(failedInput);
   const failure = piFrames("messages/retry-failed").find(
     (f) => f.type === "message_end" && f.message?.stopReason === "error",
@@ -1034,7 +931,7 @@ it("restores the same checkpointed image request after reload and rebinds a supe
   };
   expect(message).toMatchObject({
     customType: PI_PANEL_CONTEXT_TYPE,
-    details: { yaatAcpReminder: { checkpoints: 2 } },
+    details: { reportId: pair.reportId },
   });
   const report = dispatchAttempt(
     { inputId: "report", text: "recovered", reportId: pair.reportId },
@@ -1043,7 +940,7 @@ it("restores the same checkpointed image request after reload and rebinds a supe
     dir,
   );
   const recovered = end(user(retry))!;
-  expect(recovered).not.toHaveProperty("yaatAcpReminder");
+
   session.appendMessage(recovered);
   session.appendCustomMessageEntry(
     message.customType,
@@ -1054,23 +951,9 @@ it("restores the same checkpointed image request after reload and rebinds a supe
   expect(hasPersistedPiReport(report, dir)).toBe(true);
   const projected = project();
   expect(projected.slice(0, -1)).toEqual([...staleHistory, user("recovered").content]);
-  expect(projected.at(-1)).toEqual([
-    {
-      type: "text",
-      text: expect.stringMatching(/replacement role[\s\S]*worker reports$/) as unknown,
-    },
-  ]);
+  expect(projected.at(-1)).toEqual([{ type: "text", text: pair.panelContext }]);
   session = SessionManager.open(native.file);
-  expect(acpCheckpointDetector(dir)(session, options.sections)).toBeUndefined();
   expect(project()).toEqual(projected);
-  const bare = [
-    ...staleHistory,
-    user("recovered").content,
-    [{ type: "text", text: pair.panelContext }],
-  ];
-  expect(project("openai-codex")).toEqual(bare);
-  bind("abcdef00-abcd-1234-1234-123456789abc");
-  expect(project()).toEqual(bare);
 });
 it.each([
   ["antigravity-acp", "antigravity-acp", "1", true],

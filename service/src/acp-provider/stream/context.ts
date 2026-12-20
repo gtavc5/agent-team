@@ -65,7 +65,6 @@ export function currentSystemInstructions(context: Context): string {
 
 export interface PromptParts {
   prompt: ContentBlock[];
-  messageCount: number;
   truncatedToolResults: number;
 }
 
@@ -83,6 +82,7 @@ export function buildPromptParts(
   unseenStart?: number,
   replayFrom?: number,
   inheritedPrefix = 0,
+  update = "",
 ): PromptParts {
   const checkpointIndex = context.messages.findIndex((message) => message.role !== "system");
   const checkpoint = context.messages[checkpointIndex];
@@ -217,8 +217,10 @@ export function buildPromptParts(
     return blocks;
   };
 
-  const instructions = fresh ? currentSystemInstructions(context) : "";
-  const instructionSection = instructions ? INSTRUCTION_PREFIX + instructions : "";
+  const instructions = fresh ? currentSystemInstructions(context) : update;
+  const instructionSection = instructions
+    ? (fresh ? INSTRUCTION_PREFIX : "") + neutralizeSlashCommands(instructions)
+    : "";
   const tailBytes = (blocks: ContentBlock[]) =>
     blocks.reduce((bytes, block) => bytes + (block.type === "text" ? utf8Bytes(block.text) : 0), 0);
   const instructionBytes = utf8Bytes(instructionSection);
@@ -243,10 +245,12 @@ export function buildPromptParts(
   const contextText = [instructionSection, history].filter(Boolean).join(REQUEST_BOUNDARY);
   const prompt = history ? withHistory : withoutHistory;
   if (contextText)
-    prompt.unshift(contextResource(fresh ? "context" : "external-delta", contextText));
+    prompt.unshift(
+      contextResource(fresh ? "context" : update ? "instructions" : "external-delta", contextText),
+    );
   if (prompt.length === 0)
     throw new AntigravityAcpError("invalid_input", "User message has no supported content");
-  return { prompt, messageCount: context.messages.length, truncatedToolResults };
+  return { prompt, truncatedToolResults };
 }
 
 function userRequestParts(content: UserMessage["content"]): ContentBlock[] {

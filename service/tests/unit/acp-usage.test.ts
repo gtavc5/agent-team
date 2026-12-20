@@ -15,7 +15,6 @@ import { testDirectory } from "./helpers/temp-directory";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { readAcpSessionId } from "../../src/session/acp/checkpoint-reminder";
 import { yaatLayout } from "../../src/storage/layout";
 import { recordUsage, withLedger } from "../../src/usage/ledger";
 import { pruneArchivedAcp } from "../../src/usage/acp-prune";
@@ -146,7 +145,7 @@ describe("discoverAcpUsageSources", () => {
     expect(readAcpUsage({ ...source() })).toEqual({ status: "invalid-source" });
   });
 
-  it("rejects invalid and conflicting bindings for both consumers", () => {
+  it("rejects invalid and conflicting usage bindings", () => {
     const binding = (piSessionId: string, acpSessionId: string) => ({ piSessionId, acpSessionId });
     const own = binding(piId, acpId);
     for (const entries of [
@@ -158,8 +157,6 @@ describe("discoverAcpUsageSources", () => {
       writeRegistry(entries);
       const ids = entries.map((row) => row.piSessionId);
       expect(discoverAcpUsageSources({ piSessionIds: ids })).toEqual({ status: "ok", sources: [] });
-      for (const pi of ids)
-        expect(readAcpSessionId(dirname(dirname(registry)), pi)).toBeUndefined();
     }
   });
 

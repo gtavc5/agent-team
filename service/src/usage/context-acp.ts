@@ -870,11 +870,22 @@ function projectTranscriptChain(chain: Chain): ProjectedAcpTranscript {
     let itemDurationMs: number | null = null;
 
     if (SIMPLE_ROLES[row.type]) {
-      const cleaned = content
+      let cleaned = content
         .replace(/<\/?USER_REQUEST>/gi, "")
         .replace(/Content of urn:\S+/gi, "")
         .trim();
       if (row.type === "USER_INPUT") {
+        // agy flattens instruction resources into USER_INPUT. Keep the request
+        // as the preview while accounting for every byte of the original row.
+        if (
+          /^\s*(?:<USER_REQUEST>\s*)?Content of urn:pi:antigravity-acp:instructions\//u.test(
+            content,
+          )
+        ) {
+          const heading = "\n\n---\n\n# Current Pi user request";
+          const boundary = cleaned.indexOf(heading);
+          if (boundary >= 0) cleaned = cleaned.slice(boundary + heading.length).trimStart();
+        }
         if (hasPlannerInTurn) turn++;
         hasPlannerInTurn = false;
         currentUserSummary = shared.summarizeOneLine(cleaned);

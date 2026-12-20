@@ -7,8 +7,8 @@ import {
   type AgentSessionEvent,
 } from "@earendil-works/pi-coding-agent";
 import { isContextOverflow, type AssistantMessage } from "@earendil-works/pi-ai";
-import { readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { MAX_COLD_CHUNKS } from "../../src/acp-provider/compaction";
 import { registerAntigravityAcp } from "../../src/acp-provider/extension";
@@ -34,6 +34,7 @@ async function openSession(history: Input[] = [], contextWindow = model.contextW
   const instructions = join(cwd, "AGENTS.md");
   const file = join(cwd, "fact.txt");
   writeFileSync(instructions, "initial instructions");
+  let sections: Record<string, string> | undefined;
   const settingsManager = SettingsManager.inMemory({ compaction: { reserveTokens: 1024 } });
   const options = { cwd, agentDir: tape.layout.piHomeDir, settingsManager };
   const resourceLoader = new DefaultResourceLoader({
@@ -46,7 +47,8 @@ async function openSession(history: Input[] = [], contextWindow = model.contextW
       (pi) => {
         registerAntigravityAcp(pi, tape.connect);
         pi.on("before_agent_start", (event) => {
-          event.systemPromptOptions.forceSystemPrompt = readFileSync(instructions, "utf8");
+          if (sections) Object.assign(event.systemPromptOptions.sections, sections);
+          else event.systemPromptOptions.forceSystemPrompt = readFileSync(instructions, "utf8");
         });
         pi.on("tool_result", async () => {
           await tape.connections.at(-1)!.close();
@@ -106,11 +108,95 @@ async function openSession(history: Input[] = [], contextWindow = model.contextW
     messages,
     checkpoints,
     seed,
+    setSections: (value?: Record<string, string>) => {
+      sections = value;
+    },
     update,
     file,
     reads: () => reads,
   };
 }
+
+it("keeps a long Pi branch warm across section changes, native checkpoints and removals", async () => {
+  const run = await openSession();
+  const { session, tape, setSections } = run;
+  const initial = {
+    project_context: "project blue",
+    skills: "skill alpha",
+    agent_team_panel: "panel violet",
+    provider_panel: "provider green",
+  };
+  setSections(initial);
+  await run.seed();
+  const file = tape.layout.acpTranscriptFile(snap.chunk.params.sessionId);
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, '{"type":"message","text":"CHECKPOINT"}\n{"type":"CHECKPOINT"\n');
+  appendFileSync(file, '{"padding":"' + "é".repeat(34000) + '","type":"CHECKPOINT"}');
+  await session.prompt("partial");
+  expect(tape.prompts.at(-1)).toBe("partial");
+  appendFileSync(file, "\n");
+  await session.prompt("first reminder");
+  const reminder = tape.prompts.at(-1)!;
+  expect(reminder).toContain("panel violet");
+  expect(reminder).toContain("provider green");
+  expect(reminder).not.toContain("project blue");
+  await session.prompt("already delivered");
+  expect(tape.prompts.at(-1)).toBe("already delivered");
+  setSections({ ...initial, skills: "skill beta" });
+  await session.prompt("skills only");
+  expect(tape.prompts.at(-1)).toContain("skill beta");
+  expect(tape.prompts.at(-1)).not.toContain("panel violet");
+  setSections({ ...initial, skills: "skill beta", project_context: "project gold" });
+  await session.prompt("project only");
+  expect(tape.prompts.at(-1)).toContain("project gold");
+  expect(tape.prompts.at(-1)).not.toContain("skill beta");
+  setSections({
+    project_context: "project amber",
+    skills: "skill gamma",
+    agent_team_panel: "panel red",
+  });
+  await session.prompt("many");
+  const changed = tape.prompts.at(-1)!;
+  for (const text of [
+    "project amber",
+    "skill gamma",
+    "panel red",
+    'Removed system prompt section "provider_panel".',
+  ])
+    expect(changed).toContain(text);
+  expect(changed).not.toContain("provider green");
+  setSections(initial);
+  await session.prompt("revert");
+  expect(tape.prompts.at(-1)).toContain("project blue");
+  renameSync(file, file + ".old");
+  writeFileSync(file, '{"type":"CHECKPOINT"}\n');
+  await session.prompt("rotated");
+  expect(tape.prompts.at(-1)).toContain("panel violet");
+  expect(tape.sessions).toHaveLength(1);
+  expect(run.compactions).toHaveLength(0);
+  expect(run.attempts.every((a) => a.stopReason === "stop")).toBe(true);
+  expect(
+    run
+      .messages()
+      .filter((m) => m.role === "user")
+      .some((m) => JSON.stringify(m.content).includes("panel violet")),
+  ).toBe(false);
+});
+
+it("rebuilds only on forced head changes and transitions", async () => {
+  const run = await openSession();
+  for (const prompt of ["first", "second"]) await run.session.prompt(prompt);
+  expect(run.tape.sessions).toHaveLength(1);
+  run.update();
+  await run.session.prompt("changed");
+  expect(run.tape.prompts.at(-1)).toContain("updated instructions");
+  run.setSections({ agent_team_panel: "structured" });
+  await run.session.prompt("structured turn");
+  run.setSections();
+  await run.session.prompt("forced again");
+  expect(run.tape.sessions).toHaveLength(4);
+  expect(run.attempts.every((a) => a.stopReason === "stop")).toBe(true);
+});
 
 it("sends deltas at 38% until manual warm compaction", async () => {
   const { session, tape, notices, seed, compactions, checkpoints } = await openSession([], 24_700);
@@ -130,12 +216,12 @@ it("sends deltas at 38% until manual warm compaction", async () => {
   expect(notices).toEqual([]);
 });
 
-it.each(["instructions", "lost", "model"])("recovers %s via Pi overflow", async (reason) => {
+it.each(["forced head", "lost", "model"])("recovers %s via Pi overflow", async (reason) => {
   const run = await openSession();
   const { session, tape, attempts } = run;
   await run.seed();
   await session.prompt("late=orange " + "界".repeat(57_000));
-  if (reason === "instructions") run.update();
+  if (reason === "forced head") run.update();
   if (reason === "lost") await tape.connections[0].close();
   if (reason === "model") {
     await session.setModel(session.modelRuntime.getModels("google")[0]);
@@ -163,7 +249,7 @@ it.each(["instructions", "lost", "model"])("recovers %s via Pi overflow", async 
   const retry = tape.prompts.at(-1)!;
   expect(retry).toContain("continue now");
   expect(retry).toContain(checkpoint);
-  if (reason === "instructions") expect(retry).toContain("updated instructions");
+  if (reason === "forced head") expect(retry).toContain("updated instructions");
   expect(run.notices).toEqual([]);
 });
 

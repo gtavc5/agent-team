@@ -1093,6 +1093,21 @@ describe("Pi lifecycle timing & TPS", () => {
   });
 });
 describe("ACP native transcript, full-body & ledger fallback", () => {
+  it("shows the user's request after a flattened ACP instruction update", () => {
+    const a = acpSession([
+      acpRow(0, "USER_INPUT", 0, {
+        content:
+          '<USER_REQUEST>\nContent of urn:pi:antigravity-acp:instructions/1:\n# Updated Pi session instructions\n\nUpdated system prompt section "skills":\n\nnew rules\n\n---\n\n# Current Pi user requestcontinue the review\n</USER_REQUEST>',
+      }),
+      planner(1, 1000, 800, 200, 100, "First answer"),
+    ]);
+    seedWs(a.base, "ws-update", sess(PI_SID, null));
+    const result = ctx(a.base, "ws-update");
+    expect(result.timeline.steps[0]).toMatchObject({
+      userSummary: "continue the review",
+      promptTokens: 1000,
+    });
+  });
   it("keeps the first child transcript row even when the database has a copied inference prefix", () => {
     const a = acpSession(acpRows().slice(0, 2), [
       { piSessionId: PI_SID, acpSessionId: ACP_SID, inheritedThrough: 0 },

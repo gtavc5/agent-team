@@ -6,9 +6,6 @@ import type {
   SessionNotification,
 } from "@agentclientprotocol/sdk/unstable";
 import {
-  collapseSystemMessages,
-  getCurrentSystemPrompt,
-  getCurrentTools,
   normalizeContext,
   type Context,
   type Message,
@@ -33,7 +30,14 @@ import {
   permissionModeId,
   unsupportedPermissionMode,
 } from "./acp/permission-policy";
-import { AcpSessionStore, type SavedSessionRecord } from "./acp/session-store";
+import { CheckpointReader, instructionsFor, type DeliveredSystem } from "./stream/instructions";
+import {
+  AcpSessionStore,
+  hasCursor,
+  type ConversationCursor,
+  type Trust,
+  type SavedSessionRecord,
+} from "./acp/session-store";
 import { forkUsageBoundary, stepKey, type ForkOrigin, type ForkAnchor } from "./acp/fork";
 import {
   sessionModels,
@@ -55,13 +59,7 @@ import { prepareAgy, agyLaunch, type AgySession } from "./home";
 import type { PiMcpBridge, ToolOmission, PiToolInvocation } from "./mcp/bridge";
 import { resolveUtilityCwd, type PermissionMode, type ToolActivityMode } from "./config";
 import { resolveAcpModelId } from "./models";
-import {
-  type PromptParts,
-  buildPromptParts,
-  currentSystemInstructions,
-  MAX_PROMPT_BYTES,
-  utf8Bytes,
-} from "./stream/context";
+import { type PromptParts, buildPromptParts, MAX_PROMPT_BYTES, utf8Bytes } from "./stream/context";
 import { canonicalJson } from "./stream/json";
 import { PiEventWriter } from "./stream/pi-events";
 import { usageFromPrompt } from "./stream/usage";
@@ -94,6 +92,7 @@ const CHECKPOINT_TOOLS_DISABLED =
   "Tools are disabled during checkpointing. Output the Markdown summary directly.";
 
 interface Replay {
+  base: string;
   context: Context;
   fresh(): PromptParts;
 }
@@ -126,7 +125,7 @@ interface PendingPiTool {
 interface Binding {
   key: string;
   anchors: ForkAnchor[];
-  forkDiverged: boolean;
+  trust: Trust;
   messageId?: string | null;
   pendingAnchor?: { messageId: string; timestamp: number; prefix: string };
   inheritedThrough?: number;
@@ -140,19 +139,15 @@ interface Binding {
   mode: PermissionMode;
   modeId: string;
   pendingMode?: { mode: PermissionMode; modeId: string } | undefined;
-  instructionsFingerprint: string | undefined;
-  needsReconstruction: boolean;
+  delivered: DeliveredSystem | undefined;
+  checkpoints: CheckpointReader;
   modelId: string;
-  messageCount: number;
-  historyFingerprint: string;
-  checkpointFingerprint: string | undefined;
-  checkpointEligible: boolean;
+  cursor: ConversationCursor;
+  pending: ConversationCursor;
+  readOnly: boolean;
+  toolsFenced: boolean;
   checkpoint?: { text?: string } | undefined;
-  expectedAssistantFingerprint: string | undefined;
-  pendingContextCount: number;
-  pendingContextFingerprint: string;
-  pendingHistoryCount: number;
-  pendingHistoryFingerprint: string;
+  expectedAssistant: string | undefined;
   writer: PiEventWriter | undefined;
   permission: PendingPermission | undefined;
   pendingTools: Map<string, PendingPiTool>;
@@ -286,19 +281,17 @@ export class AntigravityRuntime {
         this.notify(options.sessionId, error.message, "error");
       writer.fail(error, options.signal?.aborted === true || isAbort(error));
     };
-    // ACP has no mid-conversation system-message API. Replay Pi's prompt/tool
-    // deltas into a checkpoint; its fingerprint invalidates stale warm sessions.
     try {
-      const transcript = collapseSystemMessages(normalizeContext(context));
+      const { messages } = normalizeContext(context);
+      const instructions = instructionsFor(messages);
       const resolvedContext: Context = {
-        messages: transcript.messages,
-        systemPrompt: getCurrentSystemPrompt(transcript.messages),
-        tools: getCurrentTools(transcript.messages),
+        messages: nonSystemMessages(messages),
+        systemPrompt: instructions.prompt,
+        tools: instructions.tools,
       };
-      currentSystemInstructions(resolvedContext);
       if (options.signal?.aborted) throw abortError();
       writer.start();
-      void this.runQueued(model, resolvedContext, options, writer)
+      void this.runQueued(model, resolvedContext, instructions, options, writer)
         .then(() => {
           if (!writer.finished) {
             writer.fail(
@@ -482,7 +475,7 @@ export class AntigravityRuntime {
     if (
       !prefix ||
       message.timestamp !== pending.timestamp ||
-      assistant !== binding.expectedAssistantFingerprint
+      assistant !== binding.expectedAssistant
     )
       return;
     // A new cut must advance the ACP step, even as old entries age out.
@@ -624,6 +617,8 @@ export class AntigravityRuntime {
           : undefined;
         if (
           !saved ||
+          !hasCursor(saved) ||
+          saved.trust !== "exact" ||
           saved.credentialId !== credentialId ||
           !matchesCompletedHistory(saved, history)
         )
@@ -637,8 +632,8 @@ export class AntigravityRuntime {
         this.bindings.get(key) !== this.bindingPromises.get(binding) ||
         binding.checkpoint ||
         binding.credentialId !== credentialId ||
-        binding.needsReconstruction ||
-        !binding.checkpointEligible ||
+        binding.trust !== "exact" ||
+        binding.cwd !== (this.sessionCwds.get(piSessionId) ?? process.cwd()) ||
         binding.mode !== this.permissionMode ||
         this.confirmedMode(binding) !== this.permissionMode
       )
@@ -647,7 +642,7 @@ export class AntigravityRuntime {
       if (completion) {
         // Pi may have appended results that the parked ACP prompt hasn't received.
         // Only reuse it when the entire discarded span precedes that assistant slice.
-        const count = binding.pendingHistoryCount;
+        const count = binding.pending.count;
         const assistant = history[count];
         if (
           binding.steering ||
@@ -656,7 +651,7 @@ export class AntigravityRuntime {
           discardedCount > count ||
           assistant?.role !== "assistant" ||
           messageFingerprint(assistant) !== messageFingerprint(binding.writer.message) ||
-          messagesFingerprint(history.slice(0, count)) !== binding.pendingHistoryFingerprint
+          messagesFingerprint(history.slice(0, count)) !== binding.pending.digest
         )
           return;
         const calls = new Set(
@@ -798,6 +793,7 @@ export class AntigravityRuntime {
   private async runQueued(
     model: AntigravityModel,
     context: Context,
+    instructions: ReturnType<typeof instructionsFor>,
     options: SimpleStreamOptions,
     writer: PiEventWriter,
   ): Promise<void> {
@@ -820,6 +816,7 @@ export class AntigravityRuntime {
       let replayFrom: number | undefined;
       let freshParts: PromptParts | undefined;
       const replay = {
+        base: instructions.base,
         context,
         fresh: () => (freshParts ??= buildPromptParts(context, true, undefined, replayFrom)),
       };
@@ -829,20 +826,19 @@ export class AntigravityRuntime {
       const { piToolFingerprint } = await loadSdk();
       await this.modeChanges;
       this.assertSessionEpoch(key, epoch, sessionEpoch);
-      // Check before continuation early returns as well as before fresh prompts.
+      const fingerprint = piToolFingerprint(tools);
+      const readOnly = readOnlyLaunch(tools);
       if (
-        binding.mode !== this.permissionMode ||
-        this.confirmedMode(binding) !== this.permissionMode ||
-        binding.toolFingerprint !== piToolFingerprint(tools)
+        binding.turnCompletion &&
+        (binding.readOnly !== readOnly ||
+          binding.mode !== this.permissionMode ||
+          this.confirmedMode(binding) !== this.permissionMode)
       ) {
-        replay.fresh();
         await this.invalidateBinding(binding);
-        this.assertSessionEpoch(key, epoch, sessionEpoch);
-        binding = await acquire();
-      } else if (isConnectionDead(binding.connection)) {
-        await this.dropBinding(key, binding, false);
-        this.assertSessionEpoch(key, epoch, sessionEpoch);
-        binding = await acquire();
+        throw new AntigravityAcpError(
+          "protocol",
+          "Permission policy changed during a pending operation",
+        );
       }
 
       // Permission and Pi tool results resume the still-running ACP prompt rather than
@@ -857,23 +853,17 @@ export class AntigravityRuntime {
       }
       const completion = binding.turnCompletion;
       const parked = completion !== undefined && isParked(binding);
+      if (parked && binding.toolFingerprint !== fingerprint) binding.toolsFenced = true;
       const parkedStart = parked ? parkedContextStart(binding, context.messages) : undefined;
       const hasUserAfterParked =
         parkedStart !== undefined &&
         context.messages.slice(parkedStart.index).some((message) => message.role === "user");
-      if (
-        parked &&
-        (binding.steering ||
-          !parkedStart ||
-          parkedStart.conversationRewritten ||
-          hasUserAfterParked)
-      ) {
+      if (parked && (binding.steering || !parkedStart || hasUserAfterParked)) {
         replayFrom = hasUserAfterParked ? parkedStart.index : undefined;
         const compatible =
-          parkedStart?.matchesPrefix === true &&
-          !binding.needsReconstruction &&
-          binding.instructionsFingerprint === instructionFingerprint(context);
-        binding.checkpointEligible = false; // The cancelled prompt may contain a reply not present in Pi.
+          parkedStart !== undefined &&
+          (!binding.delivered || binding.delivered.base === instructions.base);
+        interrupt(binding);
         const outcome = await this.cancelForSteering(binding, completion, compatible);
         this.assertSessionEpoch(key, epoch, sessionEpoch);
         if (options.signal?.aborted) throw abortError();
@@ -905,12 +895,7 @@ export class AntigravityRuntime {
           // A tool-use slice is a different Pi entry, never the final anchor.
           delete binding.messageId;
           this.touchBinding(binding);
-          this.noteContinuationInstructions(binding, context);
-          binding.pendingContextCount = context.messages.length;
-          binding.pendingContextFingerprint = messagesFingerprint(context.messages);
-          const continuationHistory = nonSystemMessages(context.messages);
-          binding.pendingHistoryCount = continuationHistory.length;
-          binding.pendingHistoryFingerprint = messagesFingerprint(continuationHistory);
+          binding.pending = cursorFor(context.messages);
           this.commitProgress(binding);
           for (const { pending, message } of results) {
             binding.pendingTools.delete(pending.invocation.id);
@@ -968,36 +953,49 @@ export class AntigravityRuntime {
         if (binding.checkpoint)
           throw new AntigravityAcpError("protocol", "Antigravity is checkpointing this session");
         if (
-          binding.needsReconstruction ||
           binding.mode !== this.permissionMode ||
           this.confirmedMode(binding) !== this.permissionMode ||
-          binding.toolFingerprint !== piToolFingerprint(tools) ||
-          context.messages.length < binding.messageCount ||
-          messagesFingerprint(context.messages.slice(0, binding.messageCount)) !==
-            binding.historyFingerprint
+          binding.readOnly !== readOnly ||
+          (binding.cursor.count > 0 && binding.delivered?.base !== instructions.base) ||
+          !matchesPrefix(binding.cursor, context.messages)
         ) {
           replay.fresh();
           await this.dropBinding(key, binding, true);
           this.assertSessionEpoch(key, epoch, sessionEpoch);
           binding = await acquire();
+        } else if (binding.toolsFenced || binding.toolFingerprint !== fingerprint) {
+          // A stdio bridge owns an immutable catalog. Rebind only after parked calls settle.
+          await this.dropBinding(key, binding);
+          this.assertSessionEpoch(key, epoch, sessionEpoch);
+          binding = await acquire();
         }
         binding.writer = writer;
-        const fresh = binding.messageCount === 0;
-        let unseenStart = binding.messageCount;
+        const fresh = binding.cursor.count === 0;
+        let unseenStart = binding.cursor.count;
         const expected = context.messages[unseenStart];
         if (
           !fresh &&
           expected?.role === "assistant" &&
-          binding.expectedAssistantFingerprint === messageFingerprint(expected)
+          binding.expectedAssistant === messageFingerprint(expected)
         ) {
           unseenStart += 1;
         }
-        const rewritten =
-          binding.expectedAssistantFingerprint && unseenStart === binding.messageCount;
+        const rewritten = binding.expectedAssistant && unseenStart === binding.cursor.count;
+        const delivery = instructions.prepare(
+          fresh ? undefined : binding.delivered,
+          fresh ? "" : binding.checkpoints.read(binding.home, binding.session.sessionId),
+        );
         const parts = adaptPromptToCapabilities(
           fresh && binding.forkPrefix === undefined
             ? replay.fresh()
-            : buildPromptParts(context, fresh, unseenStart, replayFrom, binding.forkPrefix),
+            : buildPromptParts(
+                context,
+                fresh,
+                unseenStart,
+                replayFrom,
+                binding.forkPrefix,
+                delivery.text,
+              ),
           binding.initialize,
         );
         if (binding.modelId !== acpModelId) {
@@ -1037,18 +1035,11 @@ export class AntigravityRuntime {
             "Antigravity ACP connection closed before prompting",
           );
         }
-        binding.instructionsFingerprint = instructionFingerprint(context);
-        binding.needsReconstruction = false;
-        binding.pendingContextCount = context.messages.length;
-        binding.pendingContextFingerprint = messagesFingerprint(context.messages);
-        const promptHistory = nonSystemMessages(context.messages);
-        binding.pendingHistoryCount = promptHistory.length;
-        binding.pendingHistoryFingerprint = messagesFingerprint(promptHistory);
+        binding.pending = cursorFor(context.messages);
         // Edited replies and shortened results make the Pi prefix inaccurate
         // for every later step of this ACP session, including after resume.
         if (rewritten || parts.truncatedToolResults) {
-          binding.forkDiverged = true;
-          binding.checkpointEligible = false;
+          binding.trust = "divergent";
         }
         if (parts.truncatedToolResults) {
           this.notify(
@@ -1071,6 +1062,10 @@ export class AntigravityRuntime {
           };
           options.signal.addEventListener("abort", onTurnAbort, { once: true });
           if (options.signal.aborted) onTurnAbort();
+        }
+        if (binding.delivered !== delivery.unconfirmed) {
+          binding.delivered = delivery.unconfirmed;
+          if (!fresh) this.persistBinding(binding, true);
         }
         const response = await binding.connection.prompt(
           { sessionId: binding.session.sessionId, prompt: parts.prompt },
@@ -1107,21 +1102,19 @@ export class AntigravityRuntime {
         if (overflow) throw new AntigravityAcpError("overflow", overflow);
         activeWriter.message.usage = binding.slices.terminal(usage);
         activeWriter.message.rawStopReason = response.stopReason;
-        binding.messageCount = binding.pendingContextCount || parts.messageCount;
-        binding.historyFingerprint = binding.pendingContextFingerprint;
-        binding.checkpointFingerprint =
-          binding.checkpointEligible && response.stopReason === "end_turn"
-            ? binding.pendingHistoryFingerprint
-            : undefined;
-        binding.expectedAssistantFingerprint =
+        binding.cursor = binding.pending;
+        if (response.stopReason !== "cancelled" && response.stopReason !== "refusal")
+          binding.delivered = delivery.delivered;
+        if (response.stopReason !== "end_turn") interrupt(binding);
+        binding.expectedAssistant =
           response.stopReason === "cancelled"
             ? undefined
             : messageFingerprint(activeWriter.message);
         // A fork names this completed step, even when a previous cancellation
         // makes the session unsuitable for summarizing the entire history.
         const anchorPrefix =
-          response.stopReason === "end_turn" && !binding.forkDiverged
-            ? binding.pendingHistoryFingerprint
+          response.stopReason === "end_turn" && binding.trust !== "divergent"
+            ? binding.pending.digest
             : undefined;
         if (anchorPrefix && binding.messageId)
           binding.pendingAnchor = {
@@ -1152,14 +1145,11 @@ export class AntigravityRuntime {
           throw error;
         if (binding.steering) return; // The steering caller owns cancellation and recovery.
         delete binding.pendingAnchor;
-        binding.checkpointEligible = false;
-        if (binding.checkpointFingerprint || binding.forkDiverged) {
-          binding.checkpointFingerprint = undefined;
-          try {
-            this.persistBinding(binding);
-          } catch {
-            /* preserve the original turn error */
-          }
+        interrupt(binding);
+        try {
+          this.persistBinding(binding);
+        } catch {
+          /* preserve the original turn error */
         }
         if (
           (binding.permission || binding.pendingTools.size > 0) &&
@@ -1320,6 +1310,19 @@ export class AntigravityRuntime {
         if (parked) throw accountChanged();
         continue;
       }
+      if (
+        resolved.piSessionId &&
+        resolved.cwd !== (this.sessionCwds.get(resolved.piSessionId) ?? process.cwd())
+      ) {
+        const parked = isParked(resolved);
+        await this.invalidateBinding(resolved);
+        if (parked)
+          throw new AntigravityAcpError(
+            "protocol",
+            "Working directory changed during a pending operation",
+          );
+        continue;
+      }
       if (!isConnectionDead(resolved.connection)) {
         this.touchBinding(resolved);
         return resolved;
@@ -1395,20 +1398,16 @@ export class AntigravityRuntime {
           : undefined;
       const canRestore =
         saved?.cwd === cwd &&
+        hasCursor(saved) &&
         saved.credentialId === credentialId &&
-        !(saved.inheritedThrough !== undefined && saved.messageCount === 0) &&
         (!checkpoint?.restoreOnly || saved.acpSessionId === checkpoint.restoreOnly.acpSessionId) &&
         (!context ||
-          (saved.messageCount > 0 &&
-            saved.messageCount <= context.messages.length &&
-            messagesFingerprint(context.messages.slice(0, saved.messageCount)) ===
-              saved.historyFingerprint));
+          (saved.delivered.base === replay?.base && matchesPrefix(saved.cursor, context.messages)));
       const origin = piSessionId && context && this.forkOrigins.get(piSessionId);
       // Only an exact restore or fork can avoid replaying the whole prefix.
       if (!canRestore && !origin) replay?.fresh();
       const sdk = await loadSdk();
-      const { PiMcpBridge, planToolProjection, piToolFingerprint } = sdk;
-      const omittedTools = planToolProjection(tools);
+      const { PiMcpBridge, piToolFingerprint } = sdk;
       if (tools.length > 0) {
         bridge = new PiMcpBridge({
           tools,
@@ -1420,7 +1419,7 @@ export class AntigravityRuntime {
       const bridgeEnv = await bridge?.start();
       this.assertSessionEpoch(key, epoch, sessionEpoch);
       // Judge native write access from Pi's catalog before stdio prunes write/edit.
-      const readOnly = !tools.some(({ name }) => name === "write" || name === "edit");
+      const readOnly = readOnlyLaunch(tools);
       connection = this.createConnection(
         sdk,
         {
@@ -1448,8 +1447,15 @@ export class AntigravityRuntime {
             session = { sessionId: saved.acpSessionId, ...resumed };
             restored = true;
           } catch (error) {
-            if (isAuthFailure(error)) throw error;
-            // Some Antigravity builds advertise the draft method before implementing it.
+            // Draft resume may be advertised before implementation. Never turn
+            // a dead transport or authentication failure into a history replay.
+            if (!restoreRpcError(error) || isConnectionDead(connection) || signal?.aborted)
+              throw error;
+            if (
+              !initialize.agentCapabilities?.loadSession &&
+              !missingSession(error, saved.acpSessionId)
+            )
+              throw error;
           }
         }
         if (!session && initialize.agentCapabilities?.loadSession === true) {
@@ -1459,8 +1465,8 @@ export class AntigravityRuntime {
             session = { sessionId: saved.acpSessionId, ...loaded };
             restored = true;
           } catch (error) {
-            if (isAuthFailure(error)) throw error;
-            this.sessionStore?.remove(saved.piSessionId);
+            if (!missingSession(error, saved.acpSessionId)) throw error;
+            this.sessionStore?.remove(saved.piSessionId, saved.acpSessionId);
           }
         }
       }
@@ -1471,7 +1477,8 @@ export class AntigravityRuntime {
         );
       let inheritedThrough = restored ? saved?.inheritedThrough : undefined;
       let forkPrefix: number | undefined;
-      let checkpointEligible = !restored || saved?.checkpointFingerprint !== undefined;
+      const prior = restored && canRestore ? saved : undefined;
+      let trust: Trust = prior?.trust ?? "exact";
       if (piSessionId && context) this.forkOrigins.delete(piSessionId);
       if (
         origin &&
@@ -1502,7 +1509,7 @@ export class AntigravityRuntime {
           inheritedThrough = forkUsageBoundary(session.sessionId, anchor.messageId);
           forkPrefix = anchor.end;
           // A fork also inherits any cancelled prompts absent from Pi.
-          checkpointEligible = parent.checkpointFingerprint !== undefined;
+          trust = parent.trust;
         }
       }
       if (!session) {
@@ -1514,7 +1521,7 @@ export class AntigravityRuntime {
       const acpPolicy = this.acpPermissionPolicy(mode);
       const modeId = permissionModeId(session, acpPolicy);
       if (modeId === undefined) {
-        if (piSessionId) this.sessionStore?.remove(piSessionId);
+        if (piSessionId) this.sessionStore?.remove(piSessionId, session.sessionId);
         const applying = mode === acpPolicy ? "" : ` while applying '${mode}'`;
         throw new AntigravityAcpError(
           "protocol",
@@ -1531,10 +1538,22 @@ export class AntigravityRuntime {
           "Antigravity did not confirm the requested permission mode",
         );
       }
-      const currentModel = sessionModels(session)?.currentModelId;
+      const currentModel = sessionModels(
+        connection.getSessionState(session.sessionId),
+      )?.currentModelId;
       if (currentModel !== acpModelId)
         await connection.setModel(session.sessionId, acpModelId, signal);
       this.assertSessionEpoch(key, epoch, sessionEpoch);
+      const finalState = connection.getSessionState(session.sessionId);
+      if (
+        restored &&
+        (sessionModels(finalState)?.currentModelId !== acpModelId ||
+          !confirmsPermissionMode(finalState, acpPolicy, modeId))
+      )
+        throw new AntigravityAcpError(
+          "protocol",
+          "Restored Antigravity session did not confirm model, effort and mode",
+        );
       if (mode !== this.permissionMode)
         throw new AntigravityAcpError(
           "protocol",
@@ -1554,27 +1573,23 @@ export class AntigravityRuntime {
         session,
         mode,
         modeId,
-        instructionsFingerprint: undefined,
-        needsReconstruction: false,
+        delivered: prior?.delivered,
+        checkpoints: new CheckpointReader(),
+        readOnly,
+        toolsFenced: false,
         modelId: acpModelId,
-        messageCount: restored && saved ? saved.messageCount : 0,
-        historyFingerprint: restored && saved ? saved.historyFingerprint : messagesFingerprint([]),
-        checkpointFingerprint: restored ? saved?.checkpointFingerprint : undefined,
-        checkpointEligible,
-        forkDiverged: restored && saved?.forkDiverged === true,
-        expectedAssistantFingerprint: restored ? saved?.expectedAssistantFingerprint : undefined,
-        pendingContextCount: 0,
-        pendingContextFingerprint: messagesFingerprint([]),
-        pendingHistoryCount: 0,
-        pendingHistoryFingerprint: messagesFingerprint([]),
+        cursor: prior?.cursor ?? cursorFor([]),
+        pending: cursorFor([]),
+        trust,
+        expectedAssistant: prior?.expectedAssistant,
         writer,
         permission: undefined,
         pendingTools: new Map(),
         toolBatchTimer: undefined,
         bridge,
         mcpHttp: !!bridgeEnv,
-        toolFingerprint: piToolFingerprint(tools),
-        omittedTools,
+        toolFingerprint: bridge?.fingerprint ?? piToolFingerprint(tools),
+        omittedTools: bridge?.omissions ?? [],
         turnCompletion: undefined,
         abortRequested: false,
         piSessionId,
@@ -1629,43 +1644,38 @@ export class AntigravityRuntime {
   }
 
   private commitProgress(binding: Binding, assistantMessage?: Context["messages"][number]): void {
-    if (binding.pendingContextCount <= 0) return;
-    binding.messageCount = binding.pendingContextCount;
-    binding.historyFingerprint = binding.pendingContextFingerprint;
-    binding.checkpointFingerprint = undefined;
-    binding.expectedAssistantFingerprint = assistantMessage
-      ? messageFingerprint(assistantMessage)
-      : undefined;
-    this.persistBinding(binding);
+    if (!binding.pending.count) return;
+    binding.cursor = binding.pending;
+    binding.expectedAssistant = assistantMessage ? messageFingerprint(assistantMessage) : undefined;
+    this.persistBinding(binding, true);
   }
 
-  private persistBinding(binding: Binding): void {
+  private persistBinding(binding: Binding, unfinished = false): void {
     if (
       !binding.piSessionId ||
       this.bindings.get(binding.key) !== this.bindingPromises.get(binding)
     )
       return;
-    if (binding.needsReconstruction) {
-      this.sessionStore?.remove(binding.piSessionId);
-      return;
-    }
     this.sessionStore?.save({
       piSessionId: binding.piSessionId,
       acpSessionId: binding.session.sessionId,
       ...(binding.anchors.length && { anchors: binding.anchors }),
-      ...(binding.forkDiverged && { forkDiverged: true }),
       ...(binding.inheritedThrough !== undefined && { inheritedThrough: binding.inheritedThrough }),
       acpModelId: binding.modelId,
       credentialId: binding.credentialId,
       cwd: binding.cwd,
-      messageCount: binding.messageCount,
-      historyFingerprint: binding.historyFingerprint,
-      ...(binding.checkpointFingerprint && {
-        checkpointFingerprint: binding.checkpointFingerprint,
+      ...(binding.delivered && {
+        cursorVersion: 2 as const,
+        cursor: binding.cursor,
+        // A crash can leave the tool result as the last durable boundary.
+        // Only the same live turn can certify its terminal response.
+        trust:
+          unfinished && binding.trust === "exact"
+            ? ("interrupted-anchorable" as const)
+            : binding.trust,
+        delivered: binding.delivered,
       }),
-      ...(binding.expectedAssistantFingerprint
-        ? { expectedAssistantFingerprint: binding.expectedAssistantFingerprint }
-        : {}),
+      ...(binding.expectedAssistant ? { expectedAssistant: binding.expectedAssistant } : {}),
       lastActive: Date.now(),
     });
     // The save replaced any record the store failed to remove.
@@ -1684,6 +1694,7 @@ export class AntigravityRuntime {
     const batchWriter = binding?.writer;
     if (
       !binding ||
+      binding.toolsFenced ||
       !batchWriter ||
       batchWriter.finished ||
       binding.permission ||
@@ -1737,6 +1748,7 @@ export class AntigravityRuntime {
     if (
       !binding?.writer ||
       binding.checkpoint ||
+      binding.toolsFenced ||
       binding.mode === "yolo" ||
       binding.writer.finished ||
       binding.permission ||
@@ -1797,7 +1809,8 @@ export class AntigravityRuntime {
       }
       return;
     }
-    if (!binding.writer) return;
+    // load replays history before the first live prompt on the new process.
+    if (!binding.turnCompletion || !binding.writer) return;
     const update = notification.update;
     if (update.sessionUpdate === "agent_message_chunk") {
       const id = update.messageId;
@@ -1932,15 +1945,6 @@ export class AntigravityRuntime {
     )
       ? expected.mode
       : undefined;
-  }
-
-  private noteContinuationInstructions(binding: Binding, context: Context): void {
-    if (binding.instructionsFingerprint !== instructionFingerprint(context)) {
-      // ACP has no system-update RPC. Finish this immutable prompt, then rebuild;
-      // do not persist a fingerprint claiming the new instructions reached ACP.
-      binding.needsReconstruction = true;
-      if (binding.piSessionId) this.sessionStore?.remove(binding.piSessionId);
-    }
   }
 
   private async invalidateBinding(binding: Binding): Promise<void> {
@@ -2109,54 +2113,77 @@ function exactAnchor(
     last.timestamp !== origin.timestamp ||
     !messages.slice(end).some((m) => m.role === "user") ||
     !matchesCompletedHistory(
-      { checkpointFingerprint: anchor.prefix, expectedAssistantFingerprint: anchor.assistant },
-      nonSystemMessages(messages.slice(0, end)),
+      { cursor: { count: end - 1, digest: anchor.prefix }, expectedAssistant: anchor.assistant },
+      messages.slice(0, end),
     )
   )
     return;
   return { messageId: anchor.messageId, end };
 }
 
-function matchesCompletedHistory(
-  binding: {
-    checkpointFingerprint?: string | undefined;
-    expectedAssistantFingerprint?: string | undefined;
-  },
-  messages: Message[],
-): boolean {
-  const last = messages.at(-1);
-  return Boolean(
-    binding.checkpointFingerprint &&
-    last?.role === "assistant" &&
-    messageFingerprint(last) === binding.expectedAssistantFingerprint &&
-    messagesFingerprint(messages.slice(0, -1)) === binding.checkpointFingerprint,
+function cursorFor(messages: Message[]): ConversationCursor {
+  return { count: messages.length, digest: messagesFingerprint(messages) };
+}
+
+function matchesPrefix(cursor: ConversationCursor, messages: Message[]) {
+  return (
+    messages.length >= cursor.count &&
+    messagesFingerprint(messages.slice(0, cursor.count)) === cursor.digest
   );
 }
 
-function parkedContextStart(
-  binding: Binding,
-  messages: Context["messages"],
-): { index: number; matchesPrefix: boolean; conversationRewritten: boolean } | undefined {
-  const start = binding.pendingContextCount;
-  if (messagesFingerprint(messages.slice(0, start)) === binding.pendingContextFingerprint) {
-    return { index: start, matchesPrefix: true, conversationRewritten: false };
-  }
-  // A system checkpoint or compaction can change the prefix without removing
-  // the assistant message that exposed the parked tool or permission.
-  if (!binding.writer) return undefined;
-  const expected = messageFingerprint(binding.writer.message);
-  for (let index = messages.length - 1; index >= 0; index--) {
-    const message = messages[index];
-    if (message?.role === "assistant" && messageFingerprint(message) === expected) {
-      const priorHistory = nonSystemMessages(messages.slice(0, index));
-      const conversationRewritten =
-        priorHistory.length < binding.pendingHistoryCount ||
-        messagesFingerprint(priorHistory.slice(0, binding.pendingHistoryCount)) !==
-          binding.pendingHistoryFingerprint;
-      return { index, matchesPrefix: false, conversationRewritten };
-    }
-  }
-  return undefined;
+function matchesCompletedHistory(
+  binding: { cursor: ConversationCursor; expectedAssistant?: string | undefined },
+  messages: Message[],
+): boolean {
+  const last = messages.at(-1);
+  return (
+    messages.length === binding.cursor.count + 1 &&
+    last?.role === "assistant" &&
+    messageFingerprint(last) === binding.expectedAssistant &&
+    matchesPrefix(binding.cursor, messages)
+  );
+}
+
+function parkedContextStart(binding: Binding, messages: Message[]) {
+  if (!matchesPrefix(binding.pending, messages)) return;
+  const index = binding.pending.count;
+  const assistant = messages[index];
+  if (
+    !binding.writer ||
+    assistant?.role !== "assistant" ||
+    messageFingerprint(assistant) !== messageFingerprint(binding.writer.message)
+  )
+    return;
+  return { index };
+}
+
+function restoreRpcError(error: unknown) {
+  return error instanceof AntigravityAcpError &&
+    error.code === "protocol" &&
+    error.cause &&
+    typeof error.cause === "object" &&
+    "code" in error.cause
+    ? error.cause
+    : undefined;
+}
+
+function missingSession(error: unknown, id: string) {
+  const rpc = restoreRpcError(error);
+  if (rpc?.code !== -32002 || !("data" in rpc)) return false;
+  const data = rpc.data;
+  return !!data && typeof data === "object" && "sessionId" in data && data.sessionId === id;
+}
+
+function interrupt(binding: Binding) {
+  if (binding.trust === "exact") binding.trust = "interrupted-anchorable";
+}
+
+function readOnlyLaunch(tools: NonNullable<Context["tools"]>) {
+  return (
+    process.env.YAAT_READ_ONLY === "1" ||
+    !tools.some(({ name }) => name === "write" || name === "edit")
+  );
 }
 
 function messagesFingerprint(messages: Context["messages"]): string {
@@ -2176,13 +2203,7 @@ function messageFingerprint(message: Context["messages"][number]): string {
       content: message.content,
     };
   } else if (message.role === "system") {
-    value = {
-      role: message.role,
-      content: message.content,
-      sections: message.sections,
-      toolsAdded: message.toolsAdded,
-      toolsRemoved: message.toolsRemoved,
-    };
+    throw new Error("Unexpected system message in ACP conversation");
   } else {
     value = {
       role: message.role,
@@ -2229,10 +2250,6 @@ function cancelPermission(binding: Binding): void {
   clearTimeout(binding.permission.timer);
   binding.permission.resolve({ outcome: { outcome: "cancelled" } });
   binding.permission = undefined;
-}
-
-function instructionFingerprint(context: Context): string {
-  return createHash("sha256").update(currentSystemInstructions(context)).digest("hex");
 }
 
 function accountChanged() {

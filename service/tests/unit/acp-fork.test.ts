@@ -20,7 +20,7 @@ import {
   statSync,
   appendFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, it, vi } from "vitest";
 import type { SessionEntry, SessionHeader } from "@earendil-works/pi-coding-agent";
@@ -127,7 +127,7 @@ it("records cold ACP setup once per process, including checkpoint replacements",
   }
 });
 
-it("launches ACP with a native read-only guard and rebuilds bindings when write/edit tools change", async () => {
+it("recycles the bridge on tool drift and rebuilds when native write authority changes", async () => {
   const tape = new AgyReplay();
   const runtime = new AntigravityRuntime(tape.connect, "yolo", new AcpSessionStore());
   const readTools = ["bash", "web_search", "fetch_content"];
@@ -153,8 +153,9 @@ it("launches ACP with a native read-only guard and rebuilds bindings when write/
       expect(tape.flags).toHaveLength(launches);
       expect(tape.flags.at(-1)).toBe(flag);
       expect(process.env.YAAT_READ_ONLY).toBeUndefined();
-      expect(tape.sessions).toHaveLength(launches);
     }
+    expect(tape.sessions).toHaveLength(3);
+    expect(tape.requests.filter((r) => r.method === "session/resume")).toHaveLength(3);
   } finally {
     await runtime.close();
   }
@@ -587,7 +588,7 @@ it("preserves the saved cursor on overflow and can still send a warm delta", asy
       messages.push(await send());
     }
     const cursor = store.get(author)!;
-    expect(cursor.messageCount).toBeGreaterThan(0);
+    expect(cursor.cursor?.count).toBeGreaterThan(0);
     messages.push(question);
     expect((await send("changed")).diagnostics?.[0].error?.code).toBe("overflow");
     expect(store.get(author)).toEqual(cursor);
@@ -599,3 +600,217 @@ it("preserves the saved cursor on overflow and can still send a warm delta", asy
     await runtime.close();
   }
 });
+
+it("resumes a changed bridge on the same ID and preserves the cursor on transport failure", async () => {
+  const tape = new AgyReplay();
+  const store = new AcpSessionStore();
+  const runtime = new AntigravityRuntime(tape.connect, "yolo", store);
+  const messages: Message[] = [user];
+  const send = (description: string) =>
+    runtime
+      .stream(
+        model,
+        { messages, tools: [{ ...piTool("read"), description }] },
+        { sessionId: author },
+      )
+      .stream.result();
+  try {
+    messages.push(await send("original"), question);
+    const before = store.get(author);
+    tape.replies = { "session/resume": ["exit"] };
+    expect((await send("edited")).stopReason).toBe("error");
+    expect(store.get(author)).toEqual(before);
+    messages.push(await send("edited"), user);
+    tape.replies = { "session/resume": ["error"] };
+    expect((await send("changed again")).stopReason).toBe("stop");
+    expect(tape.sessions).toHaveLength(1);
+    expect(
+      tape.requests.filter((r) => r.method === "session/resume").map((r) => r.params.sessionId),
+    ).toEqual([parent, parent, parent]);
+    expect(tape.requests.find((r) => r.method === "session/load")?.params.sessionId).toBe(parent);
+    expect(tape.prompts).toEqual([user.content, question.content, user.content]);
+    expect(
+      tape.connections
+        .at(-1)
+        ?.getSessionState(parent)
+        .configOptions?.map((o) => [o.id, o.currentValue]),
+    ).toEqual(snap.fork.result.configOptions.map((o) => [o.id, o.currentValue]));
+  } finally {
+    await runtime.close();
+  }
+});
+
+it("retains ownership without trusting an unversioned cursor", async () => {
+  const tape = new AgyReplay(),
+    store = new AcpSessionStore();
+  const runtime = new AntigravityRuntime(tape.connect, "yolo", store);
+  const send = (messages: Message[]) =>
+    runtime.stream(model, { messages }, { sessionId: author }).stream.result();
+  try {
+    const answer = await send([user]);
+    runtime.settleForkAnchor(author, "leaf", answer);
+    await runtime.closeSession(author);
+    const legacy = store.get(author)!;
+    delete legacy.cursorVersion;
+    legacy.inheritedThrough = 7;
+    store.save(legacy);
+    store.save({ ...legacy, piSessionId: advisor, acpSessionId: child, cursorVersion: 2 });
+    store.remove(advisor, child);
+    expect(store.get(author)).toEqual(legacy);
+    expect(store.forkParent(author)).toBeUndefined();
+    expect(
+      await runtime.summarizeWarmSession(
+        model,
+        author,
+        [user, answer],
+        1,
+        "checkpoint",
+        AbortSignal.timeout(5000),
+      ),
+    ).toBeUndefined();
+    expect((await send([user, answer, question])).stopReason).toBe("stop");
+    expect(tape.sessions).toHaveLength(2);
+    expect(store.get(author)?.cursorVersion).toBe(2);
+  } finally {
+    await runtime.close();
+  }
+});
+
+it("defers section changes through a parked call and acknowledges the checkpoint only after dispatch", async () => {
+  const tape = new AgyReplay(),
+    store = new AcpSessionStore();
+  const runtime = new AntigravityRuntime(tape.connect, "yolo", store);
+  const messages: Message[] = [
+    { role: "system", timestamp: 0, content: "", sections: { agent_team_panel: "panel amber" } },
+    user,
+  ];
+  const read = createReadTool(tape.root);
+  const send = () =>
+    runtime.stream(model, { messages, tools: [read] }, { sessionId: author }).stream.result();
+  try {
+    writeFileSync(join(tape.root, "fact.txt"), "violet");
+    tape.readFiles(["fact.txt"]);
+    const pending = await send();
+    const call = pending.content.find((c) => c.type === "toolCall")!;
+    const result = await read.execute(call.id, { path: "fact.txt" });
+    messages.push(
+      pending,
+      { role: "system", timestamp: 1, content: "", sections: { skills: "one" } },
+      {
+        role: "toolResult",
+        toolCallId: call.id,
+        toolName: call.name,
+        content: result.content,
+        isError: false,
+        timestamp: 2,
+      },
+    );
+    read.description += " (updated)";
+    const answer = await send();
+    expect(answer.stopReason, answer.errorMessage).toBe("stop");
+    expect(tape.prompts).toHaveLength(1);
+    const file = tape.layout.acpTranscriptFile(parent);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, '{"type":"CHECKPOINT"}\n');
+    messages.push(
+      answer,
+      { role: "system", timestamp: 3, content: "", sections: { project_context: "two" } },
+      { ...question, content: "界".repeat(60000) },
+    );
+    expect((await send()).diagnostics?.[0].error?.code).toBe("invalid_input");
+    messages.pop();
+    messages.push(question);
+    const reply = await send();
+    expect(reply.stopReason, reply.errorMessage).toBe("stop");
+    const prompt = tape.prompts.at(-1)!;
+    for (const text of ["panel amber", "one", "two", question.content])
+      expect(prompt).toContain(text);
+    expect(readFileSync(tape.layout.acpSessionRegistry, "utf8")).not.toContain("panel amber");
+    expect(tape.results).toHaveLength(1);
+    expect(tape.sessions).toHaveLength(1);
+    expect(tape.requests.filter((r) => r.method === "session/resume")).toHaveLength(1);
+    await runtime.closeSession(author);
+    messages.push(reply, user);
+    expect((await send()).stopReason).toBe("stop");
+    expect(tape.prompts.at(-1)).toBe(user.content);
+  } finally {
+    await runtime.close();
+  }
+});
+
+it("reasserts reverted sections after an interrupted instruction update", async () => {
+  const tape = new AgyReplay();
+  const runtime = new AntigravityRuntime(tape.connect, "yolo", new AcpSessionStore());
+  const section = (value: string): Message => ({
+    role: "system",
+    timestamp: 0,
+    content: "",
+    sections: { skills: value },
+  });
+  const messages: Message[] = [section("original"), user];
+  const send = () => runtime.stream(model, { messages }, { sessionId: author }).stream.result();
+  try {
+    tape.replies = { "session/prompt": ["turn", "error", "turn"] };
+    messages.push(await send(), section("changed"), question);
+    const failed = await send();
+    expect(failed.stopReason).toBe("error");
+    messages.push(failed, section("original"), user);
+    expect((await send()).stopReason).toBe("stop");
+    expect(tape.prompts.at(-1)).toContain("original");
+    expect(tape.sessions).toHaveLength(1);
+  } finally {
+    await runtime.close();
+  }
+});
+
+it.each([true, false])(
+  "restores a parked prefix without certifying an unfinished turn (first=%s)",
+  async (first) => {
+    const tape = new AgyReplay(),
+      store = new AcpSessionStore();
+    const runtime = new AntigravityRuntime(tape.connect, "yolo", store);
+    const read = createReadTool(tape.root);
+    const messages: Message[] = [user];
+    const send = () =>
+      runtime.stream(model, { messages, tools: [read] }, { sessionId: author }).stream.result();
+    try {
+      if (!first) messages.push(await send(), question);
+      writeFileSync(join(tape.root, "fact.txt"), "violet");
+      tape.readFiles(["fact.txt", "fact.txt"]);
+      const pending = await send();
+      const call = pending.content.find((c) => c.type === "toolCall")!;
+      const result = await read.execute(call.id, { path: "fact.txt" });
+      messages.push(pending, {
+        role: "toolResult",
+        toolCallId: call.id,
+        toolName: call.name,
+        content: result.content,
+        isError: false,
+        timestamp: 2,
+      });
+      const next = await send();
+      expect(next.stopReason).toBe("toolUse");
+      const interrupted = store.get(author)!;
+      await runtime.closeSession(author);
+      // Recover the file as it stood while the second native call was parked.
+      store.save(interrupted);
+      messages.push(next, { ...question, content: "resume after interruption" });
+      const answer = await send();
+      expect(answer.stopReason, answer.errorMessage).toBe("stop");
+      expect(tape.sessions).toHaveLength(1);
+      expect(tape.prompts.at(-1)).not.toContain(user.content);
+      expect(
+        await runtime.summarizeWarmSession(
+          model,
+          author,
+          [...messages, answer],
+          1,
+          "checkpoint",
+          AbortSignal.timeout(5000),
+        ),
+      ).toBeUndefined();
+    } finally {
+      await runtime.close();
+    }
+  },
+);

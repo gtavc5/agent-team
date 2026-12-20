@@ -22,12 +22,7 @@ import { QuotaAdapterRegistry } from "../quota/registry";
 import type { QuotaWindow } from "../quota/schema";
 import * as provider from "./acp/adapter";
 import { ACP, ACP_MCP_TIMEOUT_SECONDS } from "../acp-provider/constants";
-import {
-  acpCheckpointDetector,
-  projectAcpReminders,
-  readAcpSessionId,
-  type AcpReminder,
-} from "./acp/checkpoint-reminder";
+
 import type * as Wire from "./panel-dispatch";
 import { row as object } from "./pi-values";
 import { childCompletion, childStarted } from "./panel-dispatch";
@@ -434,12 +429,6 @@ export default function piExtension(pi: ExtensionAPI) {
 
   pi.on("session_shutdown", () => life.abort());
 
-  const checkpointReminder = acpCheckpointDetector(env.PI_CODING_AGENT_DIR);
-  let pendingReminder: AcpReminder | undefined;
-  pi.on("agent_settled", () => {
-    pendingReminder = undefined;
-  });
-
   let paired: ReturnType<typeof recovery.decodePiPairedPrompt>;
   pi.on("input", ({ source, text }) => {
     paired = started && source === "rpc" ? recovery.decodePiPairedPrompt(text, token) : undefined;
@@ -447,7 +436,6 @@ export default function piExtension(pi: ExtensionAPI) {
   });
 
   pi.on("before_agent_start", async (event, ctx) => {
-    pendingReminder = undefined;
     if (!started) return;
     // Claim the pair before yielding; queued input can arrive during the refresh.
     const pair =
@@ -491,23 +479,11 @@ export default function piExtension(pi: ExtensionAPI) {
     if (instructions) options.sections.provider_panel = instructions;
     else delete options.sections.provider_panel;
 
-    let reminder: AcpReminder | undefined;
-    if (event.messageType === "user" && ctx.model?.provider === ACP) {
-      const next = recovery.authenticatePiRecoveryMessage(
-        { role: "user", content: [{ type: "text", text: event.prompt }] },
-        token,
-      );
-      reminder = checkpointReminder(ctx.sessionManager, options.sections, next);
-    }
-
-    if (!pair) {
-      pendingReminder = reminder;
-      return;
-    }
+    if (!pair) return;
     const { panelContext: content, reportId } = pair;
     const customType = recovery.PI_PANEL_CONTEXT_TYPE;
     // Pi appends this after the original user message; ACP sees it as the current request.
-    const details = { reportId, ...(reminder && { yaatAcpReminder: reminder }) };
+    const details = { reportId };
     return { message: { customType, content, display: true, details } };
   });
 
@@ -559,27 +535,12 @@ export default function piExtension(pi: ExtensionAPI) {
         return { message: { ...message, yaatLimitReset: retry } };
     }
     const authenticated = recovery.authenticatePiRecoveryMessage(message, token);
-    if (message.role === "user" && pendingReminder) {
-      const yaatAcpReminder = pendingReminder;
-      pendingReminder = undefined;
-      return { message: { ...((authenticated ?? message) as typeof message), yaatAcpReminder } };
-    }
     if (authenticated) return { message: authenticated as typeof message };
   });
 
   pi.on("context", ({ messages }) => {
-    pendingReminder = undefined;
     const projected = recovery.projectPiRecoveryContext(messages) as typeof messages | undefined;
     return projected && { messages: projected };
-  });
-
-  pi.on("context_with_system", ({ messages }, ctx) => {
-    projectAcpReminders(
-      messages,
-      ctx.model?.provider === ACP
-        ? () => readAcpSessionId(env.PI_CODING_AGENT_DIR, ctx.sessionManager.getSessionId())
-        : undefined,
-    );
   });
 
   pi.on("turn_end", async (event, ctx) => {

@@ -257,6 +257,8 @@ export class AntigravityAcpConnection {
       ),
       signal,
     );
+    if (response && "sessionId" in response && response.sessionId !== sessionId)
+      throw new AntigravityAcpError("protocol", "Antigravity restored a different session");
     return this.updateSessionState(sessionId, response);
   }
 
@@ -275,6 +277,8 @@ export class AntigravityAcpConnection {
       ),
       signal,
     );
+    if (response && "sessionId" in response && response.sessionId !== sessionId)
+      throw new AntigravityAcpError("protocol", "Antigravity restored a different session");
     return this.updateSessionState(sessionId, response);
   }
 

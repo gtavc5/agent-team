@@ -267,3 +267,54 @@ function jsonScalar(value: unknown): value is null | string | number | boolean {
   if (typeof value === "number") return Number.isFinite(value);
   return value === null || typeof value === "string" || typeof value === "boolean";
 }
+
+// The bridge compares the original JSON declaration as well as the advertised
+// constraints. Snapshot only bounded plain data. Annotations can contain cycles,
+// accessors or proxies even when the projected schema is valid.
+export function schemaIdentity(value: unknown): unknown {
+  const budget: ProjectionBudget = {
+    work: MAX_SCHEMA_WORK,
+    chars: SCHEMA_LIMIT,
+    ancestors: new WeakSet(),
+  };
+  function visit(node: unknown, depth: number): unknown {
+    if (jsonScalar(node)) {
+      spend(budget, 1, scalarChars(node));
+      return node;
+    }
+    if (
+      depth > MAX_SCHEMA_DEPTH ||
+      !node ||
+      typeof node !== "object" ||
+      types.isProxy(node) ||
+      budget.ancestors.has(node)
+    )
+      throw new SchemaBudgetExceeded();
+    budget.ancestors.add(node);
+    try {
+      if (Array.isArray(node)) {
+        const values = snapshotArray(node, budget);
+        if (typeof values === "string") throw new SchemaBudgetExceeded();
+        return values.map((item) => visit(item, depth + 1));
+      }
+      const entries = plainEntries(node, budget);
+      if (!entries) throw new SchemaBudgetExceeded();
+      return Object.fromEntries(
+        entries
+          .filter(([, v]) => v !== undefined)
+          .map(([key, v]) => {
+            spend(budget, 1, key.length);
+            return [key, visit(v, depth + 1)];
+          }),
+      );
+    } finally {
+      budget.ancestors.delete(node);
+    }
+  }
+  try {
+    return visit(value, 0);
+  } catch (error) {
+    if (error instanceof SchemaBudgetExceeded) return null;
+    throw error;
+  }
+}
