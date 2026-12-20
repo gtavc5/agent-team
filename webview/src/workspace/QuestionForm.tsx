@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from "react";
 import {
+  allowsOtherOption,
   validQuestionAnswers,
   type QuestionAnswer,
   type QuestionItem,
@@ -17,6 +18,7 @@ function QuestionField({
   change: (a: QuestionAnswer) => void;
 }) {
   const choice = q.multiSelect ? "checkbox" : "radio";
+  const allowOther = allowsOtherOption(q);
   return (
     <fieldset className="question-field">
       <legend>{q.question}</legend>
@@ -43,7 +45,7 @@ function QuestionField({
           </span>
         </label>
       ))}
-      {q.isOther && q.options.length > 0 && (
+      {q.options.length > 0 && allowOther && (
         <label className="dialog-checkbox">
           <input
             type={choice}
@@ -60,7 +62,7 @@ function QuestionField({
           Other
         </label>
       )}
-      {(!q.options.length || answer.other !== undefined) && (
+      {(!q.options.length || (allowOther && answer.other !== undefined)) && (
         <label className="dialog-field">
           <span>{q.options.length ? "Other response" : "Response"}</span>
           <input

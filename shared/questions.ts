@@ -18,6 +18,10 @@ export interface QuestionAnswer {
   other?: string;
 }
 
+export function allowsOtherOption(q: Pick<QuestionItem, "options" | "isOther">): boolean {
+  return !q.options.length || q.isOther !== false;
+}
+
 export function validQuestionAnswers(
   questions: QuestionItem[],
   answers: QuestionAnswer[],
@@ -28,7 +32,7 @@ export function validQuestionAnswers(
     if (!a || a.id !== q.id || !Array.isArray(a.selected)) return false;
     if (
       a.other !== undefined &&
-      (!(q.isOther || !q.options.length) ||
+      (!allowsOtherOption(q) ||
         typeof a.other !== "string" ||
         !a.other.trim() ||
         a.other.length > 4096)

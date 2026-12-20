@@ -1,4 +1,5 @@
 import { QUOTA_STALE_AFTER, type QuotaState } from "../../../shared/quota";
+import { allowsOtherOption, validQuestionAnswers } from "../../../shared/questions";
 import { deferred } from "./helpers/async";
 import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 import * as fs from "fs";
@@ -378,6 +379,33 @@ describe("project role toolsets", () => {
       expect(set.tools.filter((t) => t.name === "ask_questions")).toHaveLength(1);
       for (const t of set.tools) expect(t.description.length, t.name).toBeLessThan(MCP_TEXT_LIMIT);
     }
+  });
+
+  it("allows Other answers by default and rejects them only when isOther is false on optioned questions", () => {
+    const options = [{ label: "Alpha" }, { label: "Beta" }];
+    const defaultQ = { id: "def", question: "Pick one", options };
+    const explicitTrueQ = { id: "yes", question: "Pick one", options, isOther: true };
+    const explicitFalseQ = { id: "no", question: "Pick one", options, isOther: false };
+    const freeTextFalseQ = { id: "free", question: "Explain", options: [], isOther: false };
+
+    expect(allowsOtherOption(defaultQ)).toBe(true);
+    expect(allowsOtherOption(explicitTrueQ)).toBe(true);
+    expect(allowsOtherOption(explicitFalseQ)).toBe(false);
+    expect(allowsOtherOption(freeTextFalseQ)).toBe(true);
+
+    expect(validQuestionAnswers([defaultQ], [{ id: "def", selected: [], other: "Custom" }])).toBe(
+      true,
+    );
+    expect(
+      validQuestionAnswers([explicitTrueQ], [{ id: "yes", selected: [], other: "Custom" }]),
+    ).toBe(true);
+    expect(
+      validQuestionAnswers([explicitFalseQ], [{ id: "no", selected: [], other: "Custom" }]),
+    ).toBe(false);
+    expect(validQuestionAnswers([explicitFalseQ], [{ id: "no", selected: ["Alpha"] }])).toBe(true);
+    expect(
+      validQuestionAnswers([freeTextFalseQ], [{ id: "free", selected: [], other: "Typed" }]),
+    ).toBe(true);
   });
 
   it("lets a reporting worker read its project but not dispatch or delete board state", async () => {
