@@ -386,11 +386,25 @@ export class ProjectReporting {
     const w = this.deps.host.workspace(workspaceId);
     const id = w?.projectLink?.role === "worker" ? w.projectLink.projectId : undefined;
     if (!w || !id) throw new Error("This session has no project lead");
+    const link = w.projectLink;
+    const lead = this.leadOf(id);
+    const owner = this.deps.requireActive(id).lead;
     const receivedAt = Date.now();
     const stamp = final && finish.context ? await this.deps.stamp(id, w.id) : undefined;
     const { ack, online } = await this.deps.commitLock.run(id, () => {
       const project = this.deps.requireActive(id);
       this.checkReporting(w);
+      if (
+        this.deps.host.workspace(workspaceId) !== w ||
+        w.projectLink !== link ||
+        link?.role !== "worker" ||
+        link.projectId !== id ||
+        !owner ||
+        project.lead?.workspaceId !== owner.workspaceId ||
+        project.lead.hostId !== owner.hostId ||
+        this.leadOf(id) !== lead
+      )
+        throw new Error("This session no longer reports to this project");
       const journal = this.journal(id);
       const online = this.deps.leadOnline(project);
       const waiting = online && !this.leadOf(id)?.resolveAgent();

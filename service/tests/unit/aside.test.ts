@@ -28,6 +28,7 @@ import { PanelSocket, type ToHost } from "../../src/session/panel-socket";
 import { PiSession } from "../../src/session/pi";
 import piExtension from "../../src/session/pi-extension";
 import { PiRpcClient } from "../../src/session/pi-rpc";
+import { readJson } from "../../src/storage/atomic-write";
 import { yaatLayout } from "../../src/storage/layout";
 import type {
   PromptEnvelope,
@@ -40,13 +41,19 @@ import {
   historyFile,
   historyIndexFile,
   loadAll,
+  loadWorkspaceMessages,
   saveIndex,
   saveWorkspace,
 } from "../../src/workspace/state";
 import type { Message } from "../../src/workspace/types";
 import { Workspace } from "../../src/workspace/workspace";
 import { FakeHost, FakeSession } from "./fakes";
-import { connectClient, savedAgent, serverDirectories } from "./helpers/seeded-server";
+import {
+  connectClient,
+  savedAgent,
+  serverDirectories,
+  startSeededServer,
+} from "./helpers/seeded-server";
 import { testDirectory } from "./helpers/temp-directory";
 import { workspaceCallbacks, workspaceRegistry } from "./helpers/workspace-fixture";
 
@@ -1611,35 +1618,52 @@ describe("Server aside lifecycle & protocol isolation", () => {
       false,
     );
   });
-  it("removes an orphaned Aside on startup without dispatching its queued input", async () => {
-    const { base, root, web } = bootServerDirs("yaat-aside-orphan-");
-    const id = "ws-aside-orphan";
-    seedWorkspace(
-      base,
-      root,
-      id,
-      [
-        seedMsg("queued", "before restart", 1001, {
-          kind: "user",
-          agentId: null,
-          status: "queued",
-          queuedFor: "advisor",
-        }),
-      ],
-      {
-        agents: [savedAgent("advisor", "Perseus", root)],
-        aside: asideState("missing-parent"),
-      },
-    );
-    saveIndex(base, [id]);
-    const sent: SentRecord[] = [];
-    installFakeSessions(sent);
-    const { client } = await startServer(base, web);
-    expect(client.init.asides ?? []).toEqual([]);
-    expect(loadAll(base).map((w) => w.id)).not.toContain(id);
-    expect(sent).toEqual([]);
-  });
 });
+
+it.each([false, true])(
+  "hides an Aside and preserves its queued input when the parent is unavailable (indexed: %s)",
+  async (indexed) => {
+    const { base, root, web } = serverDirectories("yaat-aside-orphan-", (dir) => {
+      onTestFinished(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
+    });
+    const id = "ws-aside-orphan";
+    const parent = "ws-missing-parent";
+    const active = "ws-active";
+    const pending = seedMsg("queued", "before restart", 1001, {
+      kind: "user",
+      agentId: null,
+      status: "queued",
+      queuedFor: "advisor",
+    });
+    seedWorkspace(base, root, id, [pending], {
+      agents: [savedAgent("advisor", "Perseus", root)],
+      aside: asideState(parent),
+    });
+    seedWorkspace(base, root, active, [], { createdAt: Date.now() });
+    const layout = yaatLayout(base);
+    const metadataFile = layout.workspaceMetadataFile(id);
+    const metadata = fs.readFileSync(metadataFile, "utf8");
+    if (indexed) fs.writeFileSync(layout.workspaceMetadataFile(parent), "{");
+    const unavailable = indexed ? [id, parent] : [id];
+    saveIndex(base, [...unavailable, active]);
+    closeHistory(base);
+
+    {
+      await using running = await startSeededServer(base, web);
+      expect(running.init.asides ?? []).toEqual([]);
+      running.send({ type: "delete_workspace", workspaceId: active });
+      expect((await running.next("workspace_deleted")).workspaceId).toBe(active);
+    }
+    const index = readJson<{ workspaceIds: string[] }>(layout.workspaceIndexFile);
+    expect(index?.workspaceIds.sort()).toEqual(unavailable.sort());
+    expect(fs.readFileSync(metadataFile, "utf8")).toBe(metadata);
+    try {
+      expect(loadWorkspaceMessages(base, id)).toEqual([pending]);
+    } finally {
+      closeHistory(base);
+    }
+  },
+);
 
 describe("Aside parent effort", () => {
   it("uses the model preset only when the matching parent has no explicit level", () => {

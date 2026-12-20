@@ -128,7 +128,7 @@ export type ClientWsMessage =
   | { type: "mark_seen"; workspaceId: string }
   | { type: "archive_workspace"; workspaceId: string }
   | { type: "unarchive_workspace"; workspaceId: string }
-  | { type: "purge_archived"; projectId?: string | null }
+  | { type: "purge_archived"; projectId: string | null }
   | { type: "archive_project"; projectId: string; archived?: boolean }
   | { type: "set_reporting"; workspaceId: string; reports: boolean }
   | {
@@ -1012,19 +1012,11 @@ export function parseClientWsMessage(raw: Record<string, unknown>): ParseClientW
     }
 
     case "purge_archived": {
-      const projectId =
-        raw.projectId === null
-          ? null
-          : typeof raw.projectId === "string"
-            ? raw.projectId
-            : undefined;
-      return {
-        ok: true,
-        message: {
-          type,
-          ...(projectId !== undefined ? { projectId } : {}),
-        },
-      };
+      const projectId = raw.projectId;
+      if (projectId !== null && (typeof projectId !== "string" || !projectId.trim())) {
+        return { ok: false, error: "Invalid purge_archived scope" };
+      }
+      return { ok: true, message: { type, projectId } };
     }
 
     case "archive_project": {

@@ -12,6 +12,7 @@ import {
   historyOf,
   loadAll,
   loadWorkspaceMessages,
+  readIndexedStates,
   saveIndex,
   saveWorkspace,
 } from "../../src/workspace/state";
@@ -19,6 +20,7 @@ import { type Message, type WorkspaceState } from "../../src/workspace/types";
 import { Workspace } from "../../src/workspace/workspace";
 import { emptyUsage } from "./fakes";
 import { historyMessage, userMessage } from "./helpers/history";
+import { startSeededServer } from "./helpers/seeded-server";
 import { testDirectory } from "./helpers/temp-directory";
 
 const id = "ws-1";
@@ -58,13 +60,9 @@ function stored() {
 }
 
 const malformedBody = '{"id":"m1","cont';
-function corruptHistory() {
+function corruptHistory(body = malformedBody) {
   using db = new DatabaseSync(historyFile(base));
-  db.prepare("update messages set body = ? where session = ? and id = ?").run(
-    malformedBody,
-    id,
-    "m1",
-  );
+  db.prepare("update messages set body = ? where session = ? and id = ?").run(body, id, "m1");
 }
 
 it("refuses unmigrated inline history without rewriting the file", () => {
@@ -72,6 +70,27 @@ it("refuses unmigrated inline history without rewriting the file", () => {
   const file = writeLegacyMetadata(legacy);
   expect(() => loadAll(base)).toThrow("still holds its messages, from before history.db");
   expect(fs.readFileSync(file, "utf8")).toBe(JSON.stringify(legacy));
+});
+
+it.each(["{", "null", '{"workspaceIds":["../outside"]}', '{"workspaceIds":["ws-1","ws-1"]}'])(
+  "refuses a corrupt index without rewriting it (%s)",
+  (content) => {
+    saveIndex(base, [id]);
+    const file = yaatLayout(base).workspaceIndexFile;
+    fs.writeFileSync(file, content);
+    expect(() => [...readIndexedStates(base)]).toThrow();
+    expect(() => loadAll(base)).toThrow();
+    expect(fs.readFileSync(file, "utf8")).toBe(content);
+  },
+);
+
+it("requires every indexed workspace for operations using strict metadata", () => {
+  saveWorkspace(base, workspace());
+  saveIndex(base, [id, "missing"]);
+  expect(() => [...readIndexedStates(base)]).toThrow("Missing indexed workspace metadata");
+  const reported: string[] = [];
+  expect(loadAll(base, (id) => reported.push(id)).map((state) => state.id)).toEqual([id]);
+  expect(reported).toEqual(["missing"]);
 });
 
 it.each(["explicit", "anchor-only", "invalid anchor"] as const)(
@@ -207,6 +226,26 @@ it.each([false, true])(
   },
 );
 
+it("leaves malformed archived history unloaded across reopen and shutdown", async () => {
+  fs.writeFileSync(path.join(base, "config.toml"), "[pi]\nenabled = false\n");
+  fs.writeFileSync(path.join(base, "index.html"), "<html></html>");
+  saveWorkspace(base, { ...workspace(), archivedAt: 42 });
+  saveIndex(base, [id]);
+  const malformed = JSON.stringify({ ...workspace().messages![0], content: 123 });
+  corruptHistory(malformed);
+  closeHistory(base);
+  {
+    await using running = await startSeededServer(base);
+    running.send({ type: "open_workspace", workspaceId: id });
+    expect((await running.next("error")).message).toContain(
+      'History of "Session" could not be read',
+    );
+    expect(running.all("workspace_messages")).toEqual([]);
+  }
+  using db = new DatabaseSync(historyFile(base), { readOnly: true });
+  expect(db.prepare("select body from messages").get()).toEqual({ body: malformed });
+});
+
 it("checkpoints closed history, then deletes both durable rows and workspace metadata", () => {
   const layout = yaatLayout(base);
   const state = workspace();
@@ -248,21 +287,13 @@ it.skipIf(process.platform === "win32")("never chmods an outside hard link on st
   expect(fs.statSync(external).mode).toBe(mode);
 });
 
-it("scrubs provider credentials persisted by older builds and tightens file permissions", () => {
-  const session = {
-    sessionId: null,
-    config: { cwd: base, providerEnv: { ANTHROPIC_AUTH_TOKEN: "sk-old" } },
-    usage: emptyUsage,
-  };
-  const file = writeLegacyMetadata({
-    ...workspace(),
-    agents: [{ ...agent, session }],
-    messages: undefined,
-  });
+it.skipIf(process.platform === "win32")("tightens indexed file permissions on restore", () => {
+  saveWorkspace(base, workspace());
+  saveIndex(base, [id]);
+  const file = yaatLayout(base).workspaceMetadataFile(id);
   fs.chmodSync(file, 0o664);
-  expect(loadAll(base)[0].agents[0].session.config).not.toHaveProperty("providerEnv");
-  expect(fs.readFileSync(file, "utf8")).not.toContain("sk-old");
-  if (process.platform !== "win32") expect(fs.statSync(file).mode & 0o077).toBe(0);
+  expect(loadAll(base)[0].id).toBe(id);
+  expect(fs.statSync(file).mode & 0o777).toBe(0o600);
 });
 
 it("forgets in-memory history maps while preserving seq ordering and incremental saves", () => {
@@ -301,3 +332,15 @@ it("forgets in-memory history maps while preserving seq ordering and incremental
   expect(saveWorkspace(base, workspace([loaded[1], dEdited, e]), new Set(["d"]))).toBe(true);
   expect(stored()).toEqual([cEdited, dEdited, e]);
 });
+it.each(["workspaceIndexFile", "historyFile"] as const)(
+  "refuses to initialize over a missing %s in an existing instance",
+  (key) => {
+    saveWorkspace(base, workspace());
+    saveIndex(base, [id]);
+    closeHistory(base);
+    const file = yaatLayout(base)[key];
+    fs.renameSync(file, file + ".moved");
+    expect(() => loadAll(base)).toThrow();
+    expect(fs.existsSync(file)).toBe(false);
+  },
+);

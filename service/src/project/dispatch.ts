@@ -332,20 +332,20 @@ export class ProjectDispatch {
     });
     try {
       this.deps.host.addAgent(w, preset.name, model, preset.avatar, preset.color, effort);
+      if (objective) {
+        this.deps.board.saveObjective(projectId, {
+          ...objective,
+          sessions: [...objective.sessions, w.id],
+          tasks: objective.tasks.map((t) =>
+            t.id === a.taskId
+              ? { ...t, session: w.id, state: t.state === "todo" ? ("doing" as const) : t.state }
+              : t,
+          ),
+        });
+      }
     } catch (e) {
       this.deps.host.removeWorkspace(w.id);
       throw e;
-    }
-    if (objective) {
-      this.deps.board.saveObjective(projectId, {
-        ...objective,
-        sessions: [...objective.sessions, w.id],
-        tasks: objective.tasks.map((t) =>
-          t.id === a.taskId
-            ? { ...t, session: w.id, state: t.state === "todo" ? ("doing" as const) : t.state }
-            : t,
-        ),
-      });
     }
     const { delay } = this.deliverFromLead(projectId, w, a.task);
     const started = `Started session ${w.id} ("${a.title}") in ${cwd} on ${model}.`;

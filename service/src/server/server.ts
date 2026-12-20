@@ -1,3 +1,4 @@
+import { writeDailyWorkspaceBackup } from "../storage/workspace-backup";
 import type { ServerWsMessage } from "../../../shared/ws-protocol";
 import { spawn } from "child_process";
 import * as fs from "fs";
@@ -126,8 +127,15 @@ export class Server {
         if (this.restored) queueMicrotask(() => this.workspaceHub.wakeDueSchedules(workspace));
       },
     });
-    this.residency = new HistoryResidency(baseDir, this.registry, (message) =>
-      this.wsHub.broadcastError(message),
+    this.residency = new HistoryResidency(
+      baseDir,
+      this.registry,
+      (message) => this.wsHub.broadcastError(message),
+      (w) => {
+        if (!this.workspaceStateLoaded || this.isProjectSealed(w)) return;
+        this.projects.reconcileHistory(w);
+        if (this.recoveryReady) this.retries.resumeQueue(w);
+      },
     );
     this.transcript = new TranscriptWire(this.registry, this.residency);
     this.catalog = new ModelCatalog({
@@ -178,7 +186,10 @@ export class Server {
         }),
     );
     this.retries = new RateLimitRetryScheduler({
-      workspace: (id) => this.registry.any(id),
+      workspace: (id) => {
+        const w = this.registry.any(id);
+        return w && !this.isProjectSealed(w) ? w : undefined;
+      },
       loadWorkspace: (w) => this.residency.load(w),
       schedulePersist: (wsId) => this.residency.schedule(wsId),
       takeStartSlot: (delay) => this.projects.takeStartSlot(delay),
@@ -367,7 +378,11 @@ export class Server {
     this.branchTimer = setInterval(() => {
       void this.git.scan();
     }, 3000);
-    this.archiveTimer = setInterval(() => this.sweepArchives(), 3600_000);
+    this.archiveTimer = setInterval(() => {
+      if (!this.recoveryReady || this.closing) return;
+      this.backup();
+      this.sweepArchives();
+    }, 3600_000);
 
     const host = process.env.AGENT_TEAM_HOST || "0.0.0.0";
     this.listening = this.restoring.then(
@@ -400,7 +415,7 @@ export class Server {
     const restoring = this.restoreState();
     void this.git.scan();
     await restoring;
-    // Sweep only after restoreState() finishes adoptAll(), archiveShelved(), and recovery.restore().
+
     if (!this.closing) this.sweepArchives();
   }
 
@@ -570,16 +585,25 @@ export class Server {
     setTimeout(() => process.exit(0), 500);
   }
 
+  private backup(): void {
+    try {
+      writeDailyWorkspaceBackup(yaatLayout(this.baseDir));
+    } catch (error) {
+      console.error("[state] daily snapshot failed", error);
+    }
+  }
+
   private async restoreState(): Promise<void> {
     const piConfig = this.workspaceHub.piConfig();
     const states = this.residency.readStates();
-    const isolatedRoots = new Set<string>();
+    this.backup();
+    const availableRoots = new Set<string>();
     for (const wsState of states) {
       if (
         !wsState.aside &&
-        wsState.agents.some((agent) => !isActiveBackend(agent.session.config.backend))
+        wsState.agents.every((agent) => isActiveBackend(agent.session.config.backend))
       ) {
-        isolatedRoots.add(wsState.id);
+        availableRoots.add(wsState.id);
       }
     }
     for (const wsState of states) {
@@ -594,10 +618,10 @@ export class Server {
         );
         continue;
       }
-      if (wsState.aside && isolatedRoots.has(wsState.aside.parentWorkspaceId)) {
+      if (wsState.aside && !availableRoots.has(wsState.aside.parentWorkspaceId)) {
         this.residency.preserveUnavailable(wsState.id);
         console.error(
-          `[state] ${wsState.id}: parent workspace "${wsState.aside.parentWorkspaceId}" is unsupported; aside not restored`,
+          `[state] ${wsState.id}: parent workspace "${wsState.aside.parentWorkspaceId}" is unavailable; Aside not restored`,
         );
         continue;
       }
@@ -615,24 +639,13 @@ export class Server {
       if (workspace.hasChanges()) this.residency.flush(workspace.id);
       if (!workspace.aside) this.workspaceHub.applyPanelTools(workspace);
     }
-    const orphans = [...this.registry.asides()].filter(
-      (w) => !this.registry.hasRoot(w.aside!.parentWorkspaceId),
-    );
-    for (const orphan of orphans) {
-      this.registry.delete(orphan.id);
-      this.residency.removeState(orphan.id);
-      void orphan.dispose();
-      console.log(
-        `[aside] removed orphan ${orphan.id} (missing parent ${orphan.aside!.parentWorkspaceId})`,
-      );
-    }
-    if (orphans.length) this.residency.saveIndex();
     for (const aside of this.registry.asides()) this.workspaceHub.applyPanelTools(aside);
     this.workspaceStateLoaded = true;
     for (const w of this.registry.roots()) if (w.isArchived) this.schedules.invalidate(w.id);
     this.residency.settleOnRestore((workspace) => {
       workspace.settleStartingOnRestore();
       workspace.settlePlainDispatchingOnRestore();
+      this.projects.reconcileHistory(workspace);
       for (const row of workspace.messages) {
         if (row.triggerId) mirrorScheduleRow(this.schedules, workspace.id, row);
       }
@@ -643,12 +656,6 @@ export class Server {
 
   private async resumeRestoredWork(): Promise<void> {
     if (this.closing) return;
-    try {
-      this.projects.adoptAll();
-    } catch (e) {
-      console.error("[projects] workspaces from before projects stay on their own", e);
-    }
-    for (const aside of this.registry.asides()) this.workspaceHub.applyPanelTools(aside);
     for (const project of this.projects.list()) {
       await this.projects.drainInbox(project.id, false);
       if (project.status === "sealed") {
@@ -669,12 +676,9 @@ export class Server {
             agentId,
             (workspace.retryDeadline(agentId) ?? 0) - Date.now(),
           );
-        } else if (
-          workspace.messages.some((m) => m.status === "queued" && m.queuedFor === agentId)
-        ) {
-          setTimeout(() => workspace.dequeueNext(agentId), this.projects.takeStartSlot(1000));
         }
       }
+      this.retries.resumeQueue(workspace);
     }
 
     this.projects.archiveShelved();

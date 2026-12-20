@@ -48,6 +48,7 @@ export class RateLimitRetryScheduler {
             this.scheduleRetry(wsId, agentId, 60_000);
             return;
           }
+          if (!w.isRetryPending(agentId)) return;
           if (!w.retryLast(agentId)) w.dequeueNext(agentId);
           this.deps.schedulePersist(wsId);
           this.deps.onWorkerIdle(w);
@@ -55,6 +56,28 @@ export class RateLimitRetryScheduler {
         Math.min(this.deps.takeStartSlot(Math.max(delay, 1000)), 2_147_483_647),
       ),
     );
+  }
+
+  resumeQueue(w: Workspace): void {
+    if (w.isArchived) return;
+    for (const agentId of w.agents.keys()) {
+      if (
+        w.isRetryPending(agentId) ||
+        !w.messages.some((m) => m.status === "queued" && m.queuedFor === agentId)
+      )
+        continue;
+      const key = w.id + ":" + agentId;
+      this.cancelRetry(w.id, agentId);
+
+      this.retryTimers.set(
+        key,
+        setTimeout(() => {
+          this.retryTimers.delete(key);
+          if (this.deps.workspace(w.id) === w && !w.isArchived && !w.isRetryPending(agentId))
+            w.dequeueNext(agentId);
+        }, this.deps.takeStartSlot(1000)),
+      );
+    }
   }
 
   handleRateLimit(wsId: string, agentId: string, info: WorkspaceRateLimit): void {

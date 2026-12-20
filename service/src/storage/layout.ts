@@ -112,9 +112,9 @@ export function yaatLayout(instanceDir: string) {
     historyFile: path.join(cacheDir, "history.db"),
     historyIndexFile: path.join(cacheDir, "history-index.db"),
     workspaceIndexFile: path.join(cacheDir, "index.json"),
-    commandsFile: path.join(cacheDir, "commands.json"),
     workspaceCacheDir,
     workspaceMetadataFile: (id: string) => path.join(workspaceCacheDir, `${id}.json`),
+    backupsDir: path.join(root, "backups"),
     logsDir,
     piSessionsDir,
     piSessionDir: (id: string) => path.join(piSessionsDir, id),
@@ -262,7 +262,7 @@ export function initializePrivateStorage(layout: YaatLayout): void {
   const { root, projectsDir, stateDir, cacheDir, logsDir, runDir } = layout;
   ensurePrivateDir(root);
   restrictPrivateFile(layout.configFile);
-  for (const directory of [projectsDir, stateDir, cacheDir, logsDir, runDir]) {
+  for (const directory of [projectsDir, stateDir, cacheDir, layout.backupsDir, logsDir, runDir]) {
     if (statOf(directory)) ensurePrivateDir(directory, root);
   }
   for (const file of [
@@ -275,7 +275,6 @@ export function initializePrivateStorage(layout: YaatLayout): void {
     restrictDatabaseFiles(file, root);
   for (const file of [
     layout.workspaceIndexFile,
-    layout.commandsFile,
     layout.schedulesFile,
     layout.proxyMetricsFile,
     layout.proxyMetricsRotatedFile,

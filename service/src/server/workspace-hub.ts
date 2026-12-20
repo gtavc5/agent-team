@@ -1,3 +1,4 @@
+import { readIndexedStates } from "../workspace/state";
 import { messageProse } from "../../../shared/reply-workflow";
 import * as path from "path";
 import {
@@ -229,7 +230,11 @@ export class WorkspaceHub {
     this.commandsByAgent.delete(workspaceId);
     this.deps.catalog.refresh();
     this.deps.residency.remove(workspaceId);
-    this.deps.wsHub.broadcastUI({ type: "workspace_deleted", workspaceId });
+    try {
+      this.deps.wsHub.broadcastUI({ type: "workspace_deleted", workspaceId });
+    } catch (error) {
+      console.error("[workspace] delete notification", error);
+    }
   }
 
   finishAgentAdded(workspace: Workspace, agent: AgentInfo): void {
@@ -661,11 +666,12 @@ export class WorkspaceHub {
         JSON.stringify(this.manageSchedule(w, action, args, "agent")),
       recoveryReady: () => this.deps.isRecoveryReady(),
       quotaState: () => this.deps.quotaService.state(),
+      indexedWorkspaces: () => readIndexedStates(this.deps.baseDir),
       workspaces: () => this.deps.registry.roots(),
       workspace: (id) => this.deps.registry.root(id),
       asidesOf: (id) =>
         [...this.deps.registry.asides()].filter((w) => w.aside?.parentWorkspaceId === id),
-      createWorkspace: (name, cwd, link) => this.makeWorkspace(name, cwd, undefined, link),
+      createWorkspace: (name, cwd, link, hostId) => this.makeWorkspace(name, cwd, hostId, link),
       addAgent: (w, name, model, avatar, color, effort) =>
         this.addAgentTo(w, name, model, avatar, color, undefined, effort),
       agentPresets: () => this.deps.config().presets,

@@ -3,11 +3,27 @@ import * as http from "node:http";
 import * as net from "node:net";
 import * as path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { parseClientWsMessage } from "../../../shared/ws-protocol";
 import { fetchRemoteImages, type RemoteImage } from "../../src/server/ws-router";
 import { closeLoopback, listenOnLoopback } from "./helpers/http-test-scenarios";
 import { testDirectory } from "./helpers/temp-directory";
 
 const LIMIT = 50 * 1024 * 1024;
+
+it("requires an explicit archive purge scope", () => {
+  const type = "purge_archived";
+  for (const raw of [{}, { projectId: "" }, { projectId: " " }, { projectId: 1 }]) {
+    expect(parseClientWsMessage({ type, ...raw })).toEqual({
+      ok: false,
+      error: "Invalid purge_archived scope",
+    });
+  }
+  for (const projectId of [null, "project-1"]) {
+    const message = { type, projectId };
+    expect(parseClientWsMessage(message)).toEqual({ ok: true, message });
+  }
+});
+
 const image = (dir: string, name: string): RemoteImage => ({
   name,
   url: `/uploads/${name}`,

@@ -1125,7 +1125,7 @@ describe("server project boundaries", () => {
 
   it("purges archived workers but never an archived lead, and the board forgets them", async () => {
     const { base, frames, send, stop, waitForFrame } = await startSeeded({ leadArchived: true });
-    send({ type: "purge_archived" });
+    send({ type: "purge_archived", projectId: "proj-1" });
     await waitForFrame("workspace_deleted", "worker purge", (f) => f.workspaceId === "ws-w");
     await waitForFrame("project_updated", "board update");
     expect(framesOfType(frames, "workspace_deleted")).toEqual([
@@ -1239,42 +1239,6 @@ describe("server project boundaries", () => {
     expect(initialWorkspace(run2.frames, "ws-lead").archivedAt).toBeNull();
     expect(initialWorkspace(run2.frames, "ws-live").archivedAt).toBeNull();
     await run2.stop();
-  });
-
-  it("waits for legacy workspace adoption before startup project auto-archive sweep", async () => {
-    const old = Date.now() - 20 * 86_400_000;
-    const { base, root, start } = seed();
-    // Age ws-live so existing linked members are all idle past archive_after_days.
-    const liveState = readState(base, "ws-live");
-    saveWorkspace(base, { ...liveState, createdAt: old, lastActivityAt: old }, "all");
-    // Add a recent unlinked legacy workspace in the same repo; adoptAll() attaches it on startup.
-    saveWorkspace(
-      base,
-      {
-        id: "ws-legacy-recent",
-        name: "legacy recent",
-        agents: [agent("a-legacy", "Worker", root)],
-        project: "repo",
-        hostId: "local",
-        cwd: root,
-        createdAt: Date.now() - 60_000,
-        lastActivityAt: Date.now() - 60_000,
-        archivedAt: null,
-        messages: [],
-      },
-      "all",
-    );
-    closeHistory(base);
-    saveIndex(base, ["ws-lead", "ws-w", "ws-live", "ws-orphan", "ws-legacy-recent"]);
-
-    const run = await start();
-    expect((run.init.projects as Project[])[0].archivedAt ?? null).toBeNull();
-    expect(initialWorkspace(run.frames, "ws-lead").archivedAt).toBeNull();
-    expect(initialWorkspace(run.frames, "ws-legacy-recent")).toMatchObject({
-      projectLink: { projectId: "proj-1", role: "worker", unreported: true },
-      archivedAt: null,
-    });
-    await run.stop();
   });
 
   const hasNativeCodex = (f: Frame) =>

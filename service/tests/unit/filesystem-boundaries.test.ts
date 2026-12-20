@@ -92,7 +92,6 @@ it("only stages allowlisted source roots; ignores instance data and misplaced ar
     ["push-subscriptions.json", "state/push/subscriptions.json"],
     [".agent-team/projects/pr/notes/keep.md", "projects/pr/notes/keep.md"],
     [".agent-team/cache/index.json", "cache/index.json"],
-    [".agent-team/cache/settings.json", "cache/commands.json"],
     [".agent-team/usage-pending/fact.json", "state/usage-pending/fact.json"],
     [
       ".agent-team/lifecycle-overflow/workspace/fact.json",

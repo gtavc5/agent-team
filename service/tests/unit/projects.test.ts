@@ -99,8 +99,7 @@ describe("project role toolsets", () => {
     fs.writeFileSync(file, "Private project instructions");
     const workerLink = { projectId: project.id, role: "worker" as const };
     const worker = h.host.createWorkspace("worker", worktree, workerLink);
-    const own = new Workspace("own", "own", "repo", "local", worktree, h.registry);
-    h.manager.restored(own);
+    const own = h.manager.createSession("own", worktree);
     expect(own.projectLink).toEqual({ ...workerLink, unreported: true });
     const contract = h.manager
       .toolsFor(lead)

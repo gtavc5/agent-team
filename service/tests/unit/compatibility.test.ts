@@ -167,7 +167,7 @@ describe("server and command compatibility", () => {
         '[state] ws-retired: backend "claude" is unsupported; workspace not restored',
       );
       expect(errors).toHaveBeenCalledWith(
-        '[state] ws-retired-aside: parent workspace "ws-retired" is unsupported; aside not restored',
+        '[state] ws-retired-aside: parent workspace "ws-retired" is unavailable; Aside not restored',
       );
       await server.close();
       expect(fs.readFileSync(metadataFile, "utf8")).toBe(metadata);

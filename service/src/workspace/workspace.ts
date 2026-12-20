@@ -2206,10 +2206,10 @@ export class Workspace {
     ws.projectedAwaitsUser = state.attention?.awaitsUser ?? false;
     // No messages: the history could not be read, and a save must not
     // write an empty one over it.
-    ws.messagesLoaded = state.messages !== undefined;
+    ws.messagesLoaded = Array.isArray(state.messages);
     const cut = new Set<string>();
     const activeTasks = new Map(state.agents.map((a) => [a.id, activeSubagentTaskIds(a.session)]));
-    ws.messages = (state.messages ?? []).map((m) => {
+    ws.messages = (Array.isArray(state.messages) ? state.messages : []).map((m) => {
       const msg = {
         ...m,
         kind: m.kind ?? (m.agentId === null ? "user" : "agent"),

@@ -338,12 +338,7 @@ export class WsMessageRouter {
         // A workspace is a session of its folder's project (made, with its lead,
         // if the folder has none yet).
         return this.projectAction(ws, () => {
-          const project = projects.ensureFor(cwd, msg.projectName);
-          workspaceHub.makeWorkspace(msg.name ?? "", cwd, msg.hostId, {
-            projectId: project.id,
-            role: "worker",
-            unreported: true,
-          });
+          projects.createSession(msg.name ?? "", cwd, msg.hostId, msg.projectName);
         });
       }
 
@@ -565,15 +560,12 @@ export class WsMessageRouter {
       }
 
       case "purge_archived": {
-        // One project's archived sessions, those in no project (null), or
-        // every one (no projectId). A project goes with its lead: only an
-        // explicit delete does that.
+        // A project goes with its lead; only an explicit delete does that.
         const scope = msg.projectId;
         for (const w of [...registry.roots()]) {
           if (!w.isArchived) continue;
-          const link = w.projectLink && projects.get(w.projectLink.projectId) && w.projectLink;
-          if (scope === null && link) continue;
-          if (scope && link?.projectId !== scope) continue;
+          const link = w.projectLink;
+          if ((link?.projectId ?? null) !== scope) continue;
           if (link?.role === "lead") continue;
           workspaceHub.deleteWorkspace(w.id);
         }

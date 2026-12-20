@@ -37,5 +37,12 @@ export function projectLead(
   host: { workspace(id: string): Workspace | undefined },
   project?: Project,
 ): Workspace | undefined {
-  return project?.leadWorkspaceId ? host.workspace(project.leadWorkspaceId) : undefined;
+  const lead = project?.lead;
+  if (!lead) return;
+  const w = host.workspace(lead.workspaceId);
+  return w?.hostId === lead.hostId &&
+    w.projectLink?.role === "lead" &&
+    w.projectLink.projectId === project.id
+    ? w
+    : undefined;
 }

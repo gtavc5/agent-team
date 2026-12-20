@@ -1,48 +1,18 @@
 import * as fs from "fs";
 import * as path from "path";
+import { isRecord } from "../../../shared/ws-protocol";
+import { readJson, writeAtomicJson } from "../storage/atomic-write";
 import {
-  yaatLayout,
   ensurePrivateDir,
+  privateDirectoryExists,
   restrictPrivateFile,
-  PRIVATE_FILE_MODE,
+  yaatLayout,
 } from "../storage/layout";
 import { readBounded } from "../storage/regular";
 import { HistoryDb } from "./history-db";
-import { readJson as readStoredJson } from "../storage/atomic-write";
-import { Message, WorkspaceState } from "./types";
-import type { CommandInfo } from "../session/types";
+import type { Message, WorkspaceState } from "./types";
 
-interface StateIndex {
-  workspaceIds: string[];
-}
-
-function indexPath(baseDir: string): string {
-  return yaatLayout(baseDir).workspaceIndexFile;
-}
-
-let tmpCounter = 0;
-
-function writeJson(file: string, data: unknown, root: string): void {
-  const dir = path.dirname(file);
-  ensurePrivateDir(dir, root);
-  const tmp = `${file}.${process.pid}-${++tmpCounter}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(data), { mode: PRIVATE_FILE_MODE, flag: "wx" });
-  fs.renameSync(tmp, file);
-}
-
-function readJson<T>(file: string): T | null {
-  try {
-    return readStoredJson<T>(file) ?? null;
-  } catch {
-    return null;
-  }
-}
-
-// A workspace is <id>.json, what it is (name, folder, agents), and its
-// messages in history.db (history-db.ts), which every workspace shares.
-function metaPath(baseDir: string, id: string): string {
-  return yaatLayout(baseDir).workspaceMetadataFile(id);
-}
+const workspaceIdPattern = /^[a-zA-Z0-9_-]+$/;
 
 export function historyFile(baseDir: string): string {
   return yaatLayout(baseDir).historyFile;
@@ -78,7 +48,9 @@ export function saveWorkspace(
 ): boolean {
   const { messages, ...meta } = ws;
   // The first dispatch boundary must not become durable before its allocated session ID.
-  writeJson(metaPath(baseDir, ws.id), meta, baseDir);
+  const layout = yaatLayout(baseDir);
+  ensurePrivateDir(layout.workspaceCacheDir, layout.root);
+  writeAtomicJson(layout.workspaceMetadataFile(ws.id), meta);
   return messages ? historyOf(baseDir).save(ws.id, messages, changed) : false;
 }
 
@@ -92,89 +64,169 @@ export function loadWorkspaceMessages(baseDir: string, workspaceId: string): Mes
 // not rows nothing lists.
 export function deleteWorkspaceState(baseDir: string, workspaceId: string): void {
   historyOf(baseDir).delete(workspaceId);
-  fs.rmSync(metaPath(baseDir, workspaceId), { force: true });
+  fs.rmSync(yaatLayout(baseDir).workspaceMetadataFile(workspaceId), { force: true });
 }
 
 export function saveIndex(baseDir: string, workspaceIds: string[]): void {
-  writeJson(indexPath(baseDir), { workspaceIds }, baseDir);
+  const layout = yaatLayout(baseDir);
+  ensurePrivateDir(layout.cacheDir, layout.root);
+  writeAtomicJson(layout.workspaceIndexFile, { workspaceIds });
 }
 
-/** Read indexed metadata without opening histories or migrating workspace files. */
+function indexIds(value: unknown): string[] {
+  if (value === undefined) return [];
+  if (!isRecord(value) || !Array.isArray(value.workspaceIds))
+    throw new Error("Invalid workspace index");
+  const ids = new Set<string>();
+  for (const id of value.workspaceIds) {
+    if (typeof id !== "string" || !workspaceIdPattern.test(id) || ids.has(id))
+      throw new Error("Invalid workspace ID in index");
+    ids.add(id);
+  }
+  return [...ids];
+}
+
+function indexedState(value: unknown, id: string, file: string): WorkspaceState {
+  if (value === undefined) throw new Error(`Missing indexed workspace metadata: ${file}`);
+  if (isRecord(value) && "messages" in value) {
+    throw new Error(`${file} still holds its messages, from before history.db`);
+  }
+  if (
+    !isRecord(value) ||
+    value.id !== id ||
+    typeof value.name !== "string" ||
+    typeof value.project !== "string" ||
+    (value.hostId !== undefined && typeof value.hostId !== "string") ||
+    typeof value.cwd !== "string" ||
+    !Number.isFinite(value.createdAt) ||
+    (value.lastActivityAt !== undefined && !Number.isFinite(value.lastActivityAt)) ||
+    (value.archivedAt != null && !Number.isFinite(value.archivedAt)) ||
+    !Array.isArray(value.agents) ||
+    !value.agents.every(validIndexedAgent) ||
+    new Set(value.agents.map((agent: { id: string }) => agent.id)).size !== value.agents.length ||
+    (value.projectLink !== undefined && !validProjectLink(value.projectLink)) ||
+    (value.aside !== undefined && !validAside(value.aside))
+  )
+    throw new Error(`Invalid workspace metadata: ${file}`);
+  return value as unknown as WorkspaceState;
+}
+
+function validIndexedAgent(agent: unknown): agent is { id: string } {
+  return (
+    isRecord(agent) &&
+    typeof agent.id === "string" &&
+    agent.id.length > 0 &&
+    typeof agent.name === "string" &&
+    isRecord(agent.session) &&
+    isRecord(agent.session.config) &&
+    typeof agent.session.config.cwd === "string" &&
+    (agent.session.asyncTasks === undefined ||
+      (Array.isArray(agent.session.asyncTasks) &&
+        agent.session.asyncTasks.every(
+          (task) => isRecord(task) && typeof task.taskId === "string",
+        ))) &&
+    (agent.pendingTurnFailures === undefined || Array.isArray(agent.pendingTurnFailures)) &&
+    (agent.delivered === undefined ||
+      (isRecord(agent.delivered) && Array.isArray(agent.delivered.replies)))
+  );
+}
+
+function validProjectLink(link: unknown): boolean {
+  return (
+    isRecord(link) &&
+    typeof link.projectId === "string" &&
+    link.projectId.length > 0 &&
+    (link.role === "lead" || link.role === "worker")
+  );
+}
+
+function validAside(aside: unknown): boolean {
+  return (
+    isRecord(aside) &&
+    typeof aside.parentWorkspaceId === "string" &&
+    workspaceIdPattern.test(aside.parentWorkspaceId) &&
+    typeof aside.anchorMessageId === "string" &&
+    isRecord(aside.anchor) &&
+    isRecord(aside.advisors)
+  );
+}
+
+type Unavailable = (id: string, error: unknown) => void;
+
+function* indexedStates(
+  baseDir: string,
+  onUnavailable?: Unavailable,
+  workspaceId?: string,
+): Iterable<WorkspaceState> {
+  const layout = yaatLayout(baseDir);
+  const read = (file: string): unknown => {
+    if (workspaceId === undefined) return readJson(file, undefined, layout.root);
+    // Inspector requests are bounded and do not traverse unrelated metadata.
+    const { bytes } = readBounded(file, 2 * 1024 * 1024, "Oversized context metadata", layout.root);
+    return JSON.parse(bytes.toString().replace(/^\uFEFF/, ""));
+  };
+  const index = read(layout.workspaceIndexFile);
+  if (
+    index === undefined &&
+    privateDirectoryExists(layout.workspaceCacheDir, layout.root) &&
+    fs.readdirSync(layout.workspaceCacheDir).some((file) => file.endsWith(".json"))
+  )
+    throw new Error("Workspace index missing from existing cache");
+  for (const id of indexIds(index)) {
+    if (workspaceId !== undefined && id !== workspaceId) continue;
+    const file = layout.workspaceMetadataFile(id);
+    let state: WorkspaceState;
+    try {
+      state = indexedState(read(file), id, file);
+    } catch (error) {
+      if (!onUnavailable) throw error;
+      onUnavailable(id, error);
+      continue;
+    }
+    yield state;
+  }
+}
+
+/** Read indexed metadata for operations that require complete workspace membership. */
+export function readIndexedStates(baseDir: string): Iterable<WorkspaceState> {
+  return indexedStates(baseDir);
+}
+
+/** Inspect readable indexed metadata without opening histories or migrating workspace files. */
 export function* readWorkspaceMetadata(
   baseDir: string,
   workspaceId?: string,
 ): Iterable<WorkspaceState> {
-  // Inspector requests must not traverse unrelated files or follow links outside the instance.
-  const read = <T>(file: string): T | null => {
-    if (workspaceId === undefined) return readJson<T>(file);
-    try {
-      const { bytes } = readBounded(
-        file,
-        2 * 1024 * 1024,
-        "Oversized context metadata",
-        yaatLayout(baseDir).root,
-      );
-      return JSON.parse(bytes.toString()) as T;
-    } catch {
-      return null;
-    }
-  };
-  const index = read<StateIndex>(indexPath(baseDir));
-  if (!Array.isArray(index?.workspaceIds)) return;
-  for (const id of index.workspaceIds) {
-    if (typeof id !== "string" || !/^[a-zA-Z0-9_-]+$/.test(id)) continue;
-    if (workspaceId !== undefined && id !== workspaceId) continue;
-    const state = read<WorkspaceState>(metaPath(baseDir, id));
-    if (state?.id === id && Array.isArray(state.agents)) yield state;
+  try {
+    yield* indexedStates(baseDir, () => {}, workspaceId);
+  } catch {
+    // A missing or unreadable index has no safe entries to inspect.
   }
 }
 
-export function loadAll(baseDir: string): WorkspaceState[] {
-  const index = readJson<StateIndex>(indexPath(baseDir));
-  if (!index) return [];
-
+export function loadAll(baseDir: string, onUnavailable?: Unavailable): WorkspaceState[] {
   const results: WorkspaceState[] = [];
-  for (const id of index.workspaceIds) {
-    const file = metaPath(baseDir, id);
-    const ws = readJson<WorkspaceState>(file);
-    if (!ws) continue;
-    // Saved before history.db: loaded as it is, the first save would drop
-    // the history.
-    if (ws.messages) {
-      throw new Error(`${file} still holds its messages, from before history.db`);
+  const layout = yaatLayout(baseDir);
+  for (const ws of indexedStates(baseDir, onUnavailable)) {
+    try {
+      restrictPrivateFile(layout.workspaceMetadataFile(ws.id), layout.root);
+    } catch (error) {
+      if (!onUnavailable) throw error;
+      onUnavailable(ws.id, error);
+      continue;
     }
-    if (stripProviderEnv(ws)) writeJson(file, ws, baseDir);
-    else restrictPrivateFile(file, baseDir);
+    if (!results.length && !fs.statSync(layout.historyFile, { throwIfNoEntry: false })?.size)
+      throw new Error("Missing workspace history database");
     // Archived histories stay on disk until opened.
     if (ws.archivedAt == null) {
       try {
-        ws.messages = loadWorkspaceMessages(baseDir, id);
-      } catch (e) {
+        ws.messages = loadWorkspaceMessages(baseDir, ws.id);
+      } catch (error) {
         // Left unloaded, so nothing saves an empty history over it.
-        console.error(`[state] ${id}: history unreadable`, e);
+        console.error(`[state] ${ws.id}: history unreadable`, error);
       }
     }
     results.push(ws);
   }
   return results;
-}
-
-// Older builds persisted account tokens and provider keys with the agents.
-function stripProviderEnv(ws: WorkspaceState): number {
-  let removed = 0;
-  for (const a of ws.agents ?? []) {
-    if (a.session?.config && "providerEnv" in a.session.config) {
-      delete a.session.config.providerEnv;
-      removed++;
-    }
-  }
-  return removed;
-}
-
-export function loadCachedCommands(baseDir: string): CommandInfo[] {
-  return readJson<{ commands: CommandInfo[] }>(yaatLayout(baseDir).commandsFile)?.commands ?? [];
-}
-
-export function saveCachedCommands(baseDir: string, commands: CommandInfo[]): void {
-  writeJson(yaatLayout(baseDir).commandsFile, { commands }, baseDir);
 }

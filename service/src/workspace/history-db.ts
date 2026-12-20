@@ -1,6 +1,7 @@
 import { constants, zstdCompressSync, zstdDecompressSync } from "node:zlib";
 import { createHash } from "crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { isRecord } from "../../../shared/ws-protocol";
 import { openPrivateDatabase } from "../storage/layout.ts";
 import type { Message } from "./types";
 
@@ -18,16 +19,35 @@ export function decodeMessageBody(body: string | Uint8Array, maxOutputLength?: n
 
 // Earlier histories stored only the text of background notifications.
 function restoreActivity(events: Message["events"]) {
-  for (const event of events ?? []) {
+  if (events == null) return;
+  if (!Array.isArray(events)) throw new Error("Invalid history events");
+  for (const event of events) {
+    if (!isRecord(event) || typeof event.kind !== "string")
+      throw new Error("Invalid history event");
     if (
       event.kind === "thinking" &&
       event.backgroundToolActivity === undefined &&
-      event.content?.trimStart().startsWith("[Antigravity tool:")
+      typeof event.content === "string" &&
+      event.content.trimStart().startsWith("[Antigravity tool:")
     )
       event.backgroundToolActivity = true;
-    if (event.subagent) restoreActivity(event.subagent.events);
+    if (event.subagent != null) {
+      if (!isRecord(event.subagent)) throw new Error("Invalid history subagent event");
+      restoreActivity(event.subagent.events);
+    }
   }
 }
+
+const messageKinds = new Set(["user", "agent", "system"]);
+const messageStatuses = new Set([
+  "done",
+  "streaming",
+  "error",
+  "queued",
+  "starting",
+  "dispatching",
+  "outcome_unknown",
+]);
 
 // Every workspace's messages, one row each, the Message as JSON. A save
 // writes only the messages that changed: a long history is tens of
@@ -78,12 +98,26 @@ export class HistoryDb {
   // Throws when a row cannot be parsed: an empty list would be saved over it.
   load(session: string): Message[] {
     const rows = this.db
-      .prepare("select body, hash, seq from messages where session = ? order by seq")
-      .all(session) as Array<{ body: string | Uint8Array; hash: string; seq: number }>;
+      .prepare("select id, body, hash, seq from messages where session = ? order by seq")
+      .all(session) as Array<{ id: string; body: string | Uint8Array; hash: string; seq: number }>;
     const messages = rows.map((r) => {
-      const message = JSON.parse(decodeMessageBody(r.body)) as Message;
-      restoreActivity(message.events);
-      return message;
+      const message: unknown = JSON.parse(decodeMessageBody(r.body));
+      if (
+        !isRecord(message) ||
+        message.id !== r.id ||
+        (message.agentId !== null && typeof message.agentId !== "string") ||
+        typeof message.content !== "string" ||
+        !Number.isFinite(message.timestamp) ||
+        typeof message.status !== "string" ||
+        !messageStatuses.has(message.status) ||
+        (message.kind != null &&
+          (typeof message.kind !== "string" || !messageKinds.has(message.kind)))
+      ) {
+        throw new Error(`Invalid history message: ${r.id}`);
+      }
+      const row = message as unknown as Message;
+      restoreActivity(row.events);
+      return row;
     });
     this.written.set(session, new Map(messages.map((m, i) => [m.id, rows[i].hash])));
     this.nextSeq.set(session, rows.length ? rows[rows.length - 1].seq + 1 : 0);

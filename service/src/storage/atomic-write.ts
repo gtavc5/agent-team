@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { ensurePrivateDir, PRIVATE_FILE_MODE } from "./layout";
+import { readRegularUnderRoot } from "./regular";
 
 export function writeAtomicText(file: string, text: string, beforeRename?: () => void): void {
   const tmp = `${file}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
@@ -21,11 +22,13 @@ export function writeAtomicText(file: string, text: string, beforeRename?: () =>
 }
 
 /** Read optional JSON written by YAAT or host tools; malformed and inaccessible files are errors. */
-export function readJson<T>(file: string, name?: string): T | undefined {
+export function readJson<T>(file: string, name?: string, root?: string): T | undefined {
   try {
-    return JSON.parse(
-      fs.readFileSync(name ? path.join(file, name) : file, "utf8").replace(/^\uFEFF/, ""),
-    ) as T;
+    const target = name ? path.join(file, name) : file;
+    const text = root
+      ? readRegularUnderRoot(root, target, (fd) => fs.readFileSync(fd, "utf8"))
+      : fs.readFileSync(target, "utf8");
+    return JSON.parse(text.replace(/^\uFEFF/, "")) as T;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }

@@ -12,6 +12,7 @@ import type { Project } from "./store";
 
 // What the manager needs from the server that owns the workspaces.
 export interface ProjectHost {
+  indexedWorkspaces?(): Iterable<import("../workspace/types").WorkspaceState>;
   dispatchAllowed?(): boolean;
   agentScheduleEnabled?(): boolean;
   // The host owns schedule storage, current write admission and agent provenance.
@@ -24,7 +25,7 @@ export interface ProjectHost {
   workspaces(): Iterable<Workspace>;
   workspace(id: string): Workspace | undefined;
   asidesOf?(parentWorkspaceId: string): Iterable<Workspace>;
-  createWorkspace(name: string, cwd: string, link: ProjectLink): Workspace;
+  createWorkspace(name: string, cwd: string, link: ProjectLink, hostId?: string): Workspace;
   addAgent(
     workspace: Workspace,
     name: string,

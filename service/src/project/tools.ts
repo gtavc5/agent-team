@@ -289,7 +289,7 @@ export function leadToolset(
         "[From the panel, about session …]: Turn failed or ended without finish_task. Retry once; if it fails again, tell the user. Panel resumes restart-cut turns once; if cut again, tell the worker to continue.",
       ].join("\n"),
       "Keep finished idle workers visible while awaiting user review, merge/deploy observation, or likely follow-up/rework. Once a reporting worker's work has no remaining follow-up (settled, adopted/superseded one-off investigation, or cancelled), archive it via manage_session (archive) at wrap-up — and scan other idle reporting workers you own when wrapping up — as well as before reusing/removing its worktree or on request; never archive user-created or unreported sessions.",
-      "One objective per piece of work. Workers record plan/finish progress (read board/session). Record user decisions, even in passing; move tasks todo → doing → review → done, record outcomes, and remove obsolete items via write_item.",
+      "One objective per piece of work. Workers record plan/finish progress (read board/session). Record user decisions, even in passing; add, move (todo → doing → review → done), record outcomes, and remove items via write_item.",
       LIVE,
       ISSUES,
       `Use read_note and write_note for designs/plans under ${notesDir} outliving one task.`,
@@ -330,7 +330,9 @@ export function leadToolset(
             model: textField("Model override"),
             effort: textField("Reasoning effort override, one the model supports"),
             objective_id: textField(),
-            task_id: textField("Requires objective_id; a todo task moves to doing"),
+            task_id: textField(
+              "Requires objective_id and an existing task (add via write_item first, or omit task_id); moves a todo task to doing",
+            ),
             isolated: boolField(
               "For one self-contained task: the worker gets only ask_questions, report_progress, finish_task and current_task, sees its own tasks and nothing else of the project, and leaves objective progress to you",
             ),

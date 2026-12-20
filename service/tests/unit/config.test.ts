@@ -6,7 +6,6 @@ import { AGENT_PRESETS } from "../../src/config/presets";
 import { loadConfig, loadUsagePricing } from "../../src/config/config";
 import { channelEstimate } from "../../src/usage/pricing";
 import { type TomlTable, usageObservation, writeConfig, writePricing } from "../usage-fixtures";
-import { loadCachedCommands, saveCachedCommands } from "../../src/workspace/state";
 
 const baseDir = () => testDirectory("config-test-");
 const configDir = (input: TomlTable | string = "") => writeConfig(baseDir(), input);
@@ -349,13 +348,6 @@ describe("usage pricing config", () => {
       }
     }
   });
-});
-
-it("round-trips the slash-command cache", () => {
-  const d = baseDir();
-  const commands = [{ name: "context", description: "Context", argumentHint: "" }];
-  saveCachedCommands(d, commands);
-  expect(loadCachedCommands(d)).toEqual(commands);
 });
 
 const retirementDefaults = { idle_retire_seconds: 600, max_live_backends: 4 };
