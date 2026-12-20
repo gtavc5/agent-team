@@ -9,6 +9,7 @@ import {
   type ModelOption,
 } from "../config/presets";
 import { clampGeminiEffort } from "../quota/gemini-pools";
+import { CODEX_COMPACT_ARGS_ERROR, hasCompactArguments } from "../session/handle";
 import type { ContextUsage, RunState, SessionConfig, SessionState } from "../session/types";
 import type { AgentEntry, Message } from "./types";
 
@@ -46,6 +47,11 @@ export function tryHandleCommand(
   agent: AgentEntry,
   ctx: WorkspaceCommandContext,
 ): CommandOutcome | Promise<string> {
+  if (hasCompactArguments(text)) {
+    const state = agent.session.getState();
+    const backend = state.config.backend ?? backendForModel(agent.info.model);
+    if (backend === "codex") throw new Error(CODEX_COMPACT_ARGS_ERROR);
+  }
   if (text === "/usage" || text === "/cost") {
     return (
       agent.session

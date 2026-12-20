@@ -22,6 +22,7 @@
 ## 4 user done
   text "/compact"
 ## 5 agent done
+  compact "Compacting context"
   compact "Context compacted"
 ## 6 user done
   text "Recall the marker, both note codes and the subagent result from before compaction without rereading the file or the original notes. Call read_note with slug \"gamma\" and search_history with query \"quar…"

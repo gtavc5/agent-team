@@ -56,6 +56,17 @@ async function captureBroadcast(backend: Backend, rec: Recording, fixture: Fixtu
         expect(snapshot.liveThinking).toBe(live?.liveThinking);
         expect(snapshot.liveThinkingSince).toBe(live?.liveThinkingSince);
       }
+      if (frame.event.kind === "compact" && frame.event.phase === "started") {
+        const live = clientFold(frames, "each").msgs.find((m) => m.id === frame.messageId);
+        const snapshot = summarizeMessages([args[1]])[0];
+        expect(liveAgents.get(args[1].agentId!)?.compacting).toBe(true);
+        expect(live?.status).toBe("streaming");
+        expect(snapshot.status).toBe("streaming");
+        expect(live?.waitingSince).toBe(snapshot.waitingSince);
+        expect(live?.events?.filter((e) => e.kind === "compact")).toMatchObject(
+          (snapshot.events ?? []).filter((e) => e.kind === "compact"),
+        );
+      }
     },
     onMessageDone: (_ws, messageId, status, content, events, patch) =>
       frames.push({
@@ -348,7 +359,11 @@ describe("broadcast parity", () => {
   for (const [backend, name] of FIXTURES) {
     for (const mode of ["each", "hidden"] as const) {
       it(`${backend}/${name} (${mode} flush): client converges on the whole message, live view closed`, async () => {
-        const { frames, messages, workspaceState } = await replayBroadcast(backend, name);
+        const { frames, messages, workspaceState, liveAgents } = await replayBroadcast(
+          backend,
+          name,
+        );
+        for (const agent of liveAgents.values()) expect(agent.compacting).toBeUndefined();
         // Thinking deltas are relayed, never persisted.
         const deltas = frames.filter(
           (f) => f.type === "stream_event" && (f.event as StreamEvent).kind === "thinking_delta",

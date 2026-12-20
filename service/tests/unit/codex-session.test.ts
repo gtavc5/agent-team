@@ -10,6 +10,7 @@ import { readLifecycle } from "../../src/session/lifecycle";
 import { emptyUsage } from "./fakes";
 import { appServerConnection } from "../snap/app-server-connection";
 import { codexFields, withId } from "./fixtures/codex-wire";
+import { CODEX_COMPACT_ARGS_ERROR } from "../../src/session/handle";
 import { CodexSession } from "../../src/session/codex";
 import { CodexStreamProjector } from "../../src/session/codex-projection";
 import type { ThreadItem, RpcMessage, Transport, UserInput } from "../../src/session/codex-rpc";
@@ -1244,6 +1245,7 @@ describe("codex app-server session", () => {
       expect(await session.steer("early", "m0")).toBe(false);
       await sendAndStart(session, "hi");
       expect(await session.steer("/compact", "m0")).toBe(false);
+      expect(await session.steer("/compact keep", "m0")).toBe(false);
       expect(await session.steer("a", "m1")).toBe(true);
       expect(await session.steer("b", "m2")).toBe(true);
       expect(server.sent("turn/steer")[0]).toMatchObject({
@@ -1768,6 +1770,8 @@ describe("codex session races", () => {
   it("publishes only the active native steer turn and never retargets a manual steer", async () => {
     const { session } = makeSession();
     const changes = capture(session, "steer_turn_changed");
+    const compactChanges: boolean[] = [];
+    session.on("compaction_changed", () => compactChanges.push(session.isCompacting));
     const answer = server.holdTurnStart("turn_1");
     const sending = session.send("first");
     await flush();
@@ -1782,6 +1786,7 @@ describe("codex session races", () => {
     expect(await session.steer("during compaction", "m2", "user", "turn_1")).toBe(false);
     server.item("completed", { type: "contextCompaction", id: "compact" }, "thr_1", "turn_1");
     expect(session.steerTurnId).toBe("turn_1");
+    expect(compactChanges).toEqual([true, false]);
     await session.interrupt();
     expect(session.steerTurnId).toBeNull();
     server.completeTurn("interrupted");
@@ -2385,6 +2390,35 @@ describe("native Codex child runs", () => {
         { toolName: "MCP", content: "**MCP** `docs.read`" },
         { kind: "tool_result", content: "Error: denied", isError: true },
       ]);
+    },
+  );
+
+  it(
+    "clears compaction on interrupt and rejects /compact with arguments in CodexSession.send",
+    { tags: ["fast"] },
+    async () => {
+      const { session, events } = makeSession();
+      const compactChanges: boolean[] = [];
+      session.on("compaction_changed", () => compactChanges.push(session.isCompacting));
+
+      await expect(session.send("/compact keep")).rejects.toThrow(CODEX_COMPACT_ARGS_ERROR);
+      const beforeWrite = vi.fn();
+      await expect(
+        session.send({ text: "/compact keep", inputId: "m1" }, { onBeforeWrite: beforeWrite }),
+      ).resolves.toEqual({ disposition: "rejected", error: CODEX_COMPACT_ARGS_ERROR });
+      expect(beforeWrite).not.toHaveBeenCalled();
+      expect(server.written).toEqual([]);
+
+      await sendAndStart(session, "/compact   ", "turn_c");
+      server.item("started", { type: "contextCompaction", id: "c1" }, "thr_1", "turn_c");
+      await session.interrupt();
+      server.completeTurn("interrupted", null, "turn_c");
+      expect(compactChanges).toEqual([true, false]);
+      expect(events.filter((e) => e.kind === "compact")).toEqual([
+        { kind: "compact", phase: "started", content: "Compacting context" },
+      ]);
+      expect(events.at(-1)).toMatchObject({ kind: "result", interrupted: true });
+      expect(events.at(-1)).not.toHaveProperty("context");
     },
   );
 });
