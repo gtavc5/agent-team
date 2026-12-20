@@ -26,7 +26,7 @@ import type { ScheduledMessage } from "../../../shared/schedule";
 import { PushStore } from "../../src/push/store";
 import { Server } from "../../src/server/server";
 import { SETTLE_MS, START_SPACING_MS } from "../../src/project/manager";
-import { standaloneToolset } from "../../src/project/tools";
+import { standaloneToolset, withCollaborationContract } from "../../src/project/tools";
 import {
   closeHistory,
   historyOf,
@@ -830,14 +830,15 @@ describe("server project boundaries", () => {
     const source = '[user]\nlanguage="Icelandic"\n[pi]\n';
     writeConfig(source);
     const { frames, send, waitForFrame } = await start();
+    const standalone = withCollaborationContract(standaloneToolset("Icelandic"));
     const restored = sessionsByAgent.get("a-o")!;
-    expect(restored.panelTools).toEqual(standaloneToolset("Icelandic"));
+    expect(restored.panelTools).toEqual(standalone);
 
     const original = sessionsByAgent.get("a-live")!;
     expect(original.panelTools?.tools.map((t) => t.name)).toContain("finish_task");
     send({ type: "delete_project", projectId: "proj-1" });
     await waitForFrame("project_deleted", "project deletion");
-    expect(original.panelTools).toEqual(standaloneToolset("Icelandic"));
+    expect(original.panelTools).toEqual(standalone);
 
     send({
       type: "add_agent",
@@ -850,7 +851,7 @@ describe("server project boundaries", () => {
     await waitForFrame("agent_added", "standalone agent", (f) => f.workspaceId === "ws-live");
     const addedId = (frames.find(frameOfType("agent_added"))!.agent as AgentState).id;
     const added = sessionsByAgent.get(addedId)!;
-    expect(added.panelTools).toEqual(standaloneToolset("Icelandic"));
+    expect(added.panelTools).toEqual(standalone);
 
     send({
       type: "send_message",
@@ -865,7 +866,7 @@ describe("server project boundaries", () => {
     );
     const replaced = sessionsByAgent.get("a-live")!;
     expect(replaced).not.toBe(original);
-    expect(replaced.panelTools).toEqual(standaloneToolset("Icelandic"));
+    expect(replaced.panelTools).toEqual(standalone);
 
     writeConfig(source.replace("Icelandic", "简体中文"));
     await waitForFrame(
@@ -874,7 +875,7 @@ describe("server project boundaries", () => {
       (f) => (f.user as { language?: string }).language === "简体中文",
     );
     for (const session of [restored, added, replaced]) {
-      expect(session.panelTools).toEqual(standaloneToolset("简体中文"));
+      expect(session.panelTools).toEqual(withCollaborationContract(standaloneToolset("简体中文")));
     }
   });
 

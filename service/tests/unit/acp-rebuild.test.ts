@@ -209,6 +209,7 @@ it("sends deltas at 38% until manual warm compaction", async () => {
   expect(tape.prompts.at(-1)).toBe("late fact");
   expect(compactions).toEqual([]);
   expect((await session.compact()).details).toMatchObject({ mode: "warm" });
+  expect(tape.prompts.at(-1)).toMatch(/disproven hypotheses.*uncertainties/);
   expect(tape.connections).toHaveLength(1);
   await session.prompt("next");
   expect(tape.prompts.at(-1)).toContain(checkpoint);

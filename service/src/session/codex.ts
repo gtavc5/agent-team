@@ -506,7 +506,8 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
     // Codex retains tool declarations from thread/start; a pre-upgrade read-only
     // thread resumed without panelToolsDeclared cannot call newly granted tools,
     // so do not advertise them in developerInstructions.
-    const advertisePanel = !readOnly || !resuming || this.panelToolsDeclared;
+    const advertisePanel =
+      !readOnly || !resuming || this.panelToolsDeclared || this.panelTools?.tools.length === 0;
     const panelInstructions = advertisePanel ? this.panelTools?.instructions : undefined;
     const instructions = readOnly
       ? panelInstructions?.includes(READ_ONLY_ADVISOR_INSTRUCTIONS)

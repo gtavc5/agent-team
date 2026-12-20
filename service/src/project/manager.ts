@@ -21,6 +21,7 @@ import {
   asideToolset,
   leadToolset,
   standaloneToolset,
+  withCollaborationContract,
   withProjectLocalInstructions,
   workerToolset,
   type PanelApi,
@@ -458,6 +459,10 @@ export class ProjectManager {
   }
 
   toolsFor(workspace: Workspace): PanelToolset {
+    return withCollaborationContract(this.workspaceToolset(workspace));
+  }
+
+  private workspaceToolset(workspace: Workspace): PanelToolset {
     if (workspace.aside) {
       const language = this.host.userLanguage?.();
       const parentId = workspace.aside.parentWorkspaceId;

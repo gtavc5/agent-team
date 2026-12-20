@@ -4,9 +4,10 @@ import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 import * as fs from "fs";
 import * as path from "path";
 import { execFileSync } from "node:child_process";
-import { standaloneToolset } from "../../src/project/tools";
+import { READ_ONLY_ADVISOR_INSTRUCTIONS } from "../../../shared/aside";
 import { initializePrivateStorage, yaatLayout } from "../../src/storage/layout";
 import { SETTLE_MS, START_SPACING_MS, awaitsUser } from "../../src/project/manager";
+import { CodexSession } from "../../src/session/codex";
 import { MCP_TEXT_LIMIT } from "../../src/session/types";
 import type { BoundarySteer } from "../../src/session/handle";
 import { Workspace } from "../../src/workspace/workspace";
@@ -193,6 +194,17 @@ describe("project status", () => {
 });
 
 describe("project role toolsets", () => {
+  function createAside(h: ReturnType<typeof setup>, parentWorkspaceId: string) {
+    const aside = new Workspace("aside", "Aside", "repo", "local", h.root, h.registry);
+    aside.aside = {
+      parentWorkspaceId,
+      anchorMessageId: "m",
+      anchor: { messageId: "m", author: "You", content: "Question" },
+      advisors: {},
+    };
+    return aside;
+  }
+
   it("shares private instructions across a project checkout and linked worktree by role", () => {
     const h = setup();
     const git = (...args: string[]) =>
@@ -213,13 +225,20 @@ describe("project role toolsets", () => {
     const own = new Workspace("own", "own", "repo", "local", worktree, h.registry);
     h.manager.restored(own);
     expect(own.projectLink).toEqual({ ...workerLink, unreported: true });
+    const contract = h.manager
+      .toolsFor(lead)
+      .instructions.split("</project_local_instructions>")[1];
+    expect(contract).toContain("Evidence before certainty");
     for (const workspace of [lead, worker, own]) {
-      expect(h.manager.toolsFor(workspace).instructions).toContain(
+      const { instructions } = h.manager.toolsFor(workspace);
+      expect(instructions).toContain(
         `<project_local_instructions>\nProject-local instructions from ${file}`,
       );
-      expect(h.manager.toolsFor(workspace).instructions).toContain(
-        "Private project instructions\n</project_local_instructions>",
-      );
+      expect(
+        instructions.endsWith(
+          `Private project instructions\n</project_local_instructions>${contract}`,
+        ),
+      ).toBe(true);
     }
     const isolated = h.host.createWorkspace("isolated", worktree, {
       ...workerLink,
@@ -238,12 +257,36 @@ describe("project role toolsets", () => {
       h.root,
       h.registry,
     );
-    for (const workspace of [other, isolated, isolatedOwn, standalone])
-      expect(h.manager.toolsFor(workspace).instructions).not.toContain(
-        "<project_local_instructions>",
-      );
+    for (const workspace of [other, isolated, isolatedOwn, standalone]) {
+      const { instructions } = h.manager.toolsFor(workspace);
+      expect(instructions).not.toContain("<project_local_instructions>");
+      expect(instructions.endsWith(contract)).toBe(true);
+    }
+    for (const parent of [lead, isolated]) {
+      const aside = createAside(h, parent.id);
+      const { instructions, tools } = h.manager.toolsFor(aside);
+      expect(instructions.split(READ_ONLY_ADVISOR_INSTRUCTIONS)).toHaveLength(2);
+      expect(instructions).not.toContain("<project_local_instructions>");
+      expect(instructions.endsWith(contract)).toBe(true);
+      expect(tools.length > 0).toBe(parent === lead);
+      for (const tool of tools) {
+        expect(tool.access).toBe("read");
+        expect(tool.description.length, tool.name).toBeLessThan(MCP_TEXT_LIMIT);
+      }
+    }
     for (const checkout of [h.root, worktree])
       expect(fs.readFileSync(path.join(checkout, "AGENTS.md"), "utf8")).toBe(repoInstructions);
+  });
+
+  it("keeps tool-free Aside instructions on Codex thread resume", () => {
+    const h = setup();
+    h.host.userLanguage = () => "Icelandic";
+    const aside = createAside(h, "standalone");
+    const set = h.manager.toolsFor(aside);
+    const session = new CodexSession({ backend: "codex", cwd: h.root, readOnly: true });
+    session.setPanelTools(set);
+    expect(set.tools).toHaveLength(0);
+    expect(session["threadParams"](true).developerInstructions).toBe(set.instructions);
   });
 
   it("enforces the raw UTF-8 byte limit and reports unreadable instructions safely", () => {
@@ -327,7 +370,9 @@ describe("project role toolsets", () => {
     const isolatedTools = h.manager.toolsFor(isolated);
     h.manager.setReporting(worker.id, false);
     const ownTools = h.manager.toolsFor(worker);
-    const standalone = standaloneToolset("Icelandic");
+    const standalone = h.manager.toolsFor(
+      new Workspace("solo", "Solo", "repo", "local", h.root, h.registry),
+    );
     expect(standalone.tools.map((t) => t.name)).toEqual(["ask_questions"]);
     for (const set of [standalone, leadTools, workerTools, isolatedTools, ownTools]) {
       expect(set.tools.filter((t) => t.name === "ask_questions")).toHaveLength(1);
