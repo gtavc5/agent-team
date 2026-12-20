@@ -129,10 +129,13 @@ it("advertises commands per Pi agent across startup, removal and reconnect", asy
     expect(update).toMatchObject({ workspaceId: "w2", agentId: "w2-a" });
     expect(
       (update.commands as CommandInfo[]).map((command) => command.source + ":" + command.name),
-    ).toEqual(expect.arrayContaining(["panel:model", "skill:model", "skill:w2-a"]));
+    ).toEqual(expect.arrayContaining(["skill:model", "skill:w2-a"]));
     const { init } = await connectClient(port);
     const first = commandsFor(init.commandsByAgent, "w2-a");
-    expect(first).toContain("panel:goal");
+    expect(first).not.toContain("panel:goal");
+    expect(init.globalCommands).toContainEqual(
+      expect.objectContaining({ name: "goal", source: "panel" }),
+    );
     expect(first).toContain("skill:w2-a");
     expect(first).toContain("extension:goal");
     expect(first).not.toContain("skill:w2-b");
@@ -202,7 +205,7 @@ it(
           );
         };
         if (choice === "Allow") expectSnapshot((await connectClient(await server.listening)).init);
-        observer.send({ type: "open_workspace", workspaceId: owner.workspaceId });
+        observer.send({ type: "load_messages", workspaceId: owner.workspaceId });
         expectSnapshot(await observer.next("workspace_messages"));
         const invalid = holdHubReply(socket, (f) => f.type === "ui_dialog_rejected");
         socket.send(

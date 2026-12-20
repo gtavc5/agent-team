@@ -1,8 +1,5 @@
-import { randomUUID } from "node:crypto";
 import * as fs from "fs";
 import * as path from "path";
-import { Readable, Transform } from "node:stream";
-import { pipeline } from "node:stream/promises";
 import type { WebSocket } from "ws";
 import { canRestoreQueuedDraft } from "../../../shared/queued-draft";
 import type { AsideResult } from "../../../shared/workspace-types";
@@ -18,7 +15,7 @@ import type { ProjectManager } from "../project/manager";
 import { providerId } from "../quota/schema";
 import { completeDirs, ensureProjectDir, resolveWorkspacePath } from "../repo/dirs";
 import { ModelSelectionError } from "../session/model-selection";
-import { PRIVATE_FILE_MODE } from "../storage/layout";
+import { writeAtomicStream } from "../storage/atomic-write";
 import type { HistoryResidency } from "../workspace/history-residency";
 import type { ScheduleStore } from "../workspace/schedule-store";
 import { wireMessage } from "../workspace/summary";
@@ -33,7 +30,6 @@ import type { WorkspaceRegistry } from "./workspace-registry";
 import type { WsClientHub } from "./ws-hub";
 
 const READ_ONLY_WS_TYPES: ReadonlySet<ClientWsType> = new Set([
-  "open_workspace",
   "load_messages",
   "load_message_details",
   "load_subagent_trace",
@@ -90,13 +86,13 @@ export async function fetchRemoteImages(
   await Promise.all(
     images.map(async (img) => {
       const filename = path.basename(img.url);
-      if (!/^[\w.-]+$/.test(filename)) return;
+      if (filename.startsWith(".") || !/^[\w.-]+$/.test(filename)) return;
       const url = `${remoteBase}/${filename}`;
-      const temporary = `${img.path}.${randomUUID()}.tmp`;
+      const signal = AbortSignal.timeout(30_000);
       try {
         // fetch honors [server.proxy] through applyRuntimeEnvironment/setGlobalProxyFromEnv;
         // curl instead read ambient https_proxy regardless of YAAT's configuration.
-        const response = await fetch(url, { signal: AbortSignal.timeout(30_000) });
+        const response = await fetch(url, { signal });
         if (!response.ok) {
           await response.body?.cancel();
           throw new Error(`HTTP ${response.status}`);
@@ -106,32 +102,21 @@ export async function fetchRemoteImages(
           await response.body?.cancel();
           throw new Error("Remote image exceeds 50 MiB");
         }
-        let size = 0;
-        const limiter = new Transform({
-          transform(chunk: Buffer, _encoding, callback) {
-            size += chunk.length;
-            if (size > REMOTE_IMAGE_LIMIT) {
-              callback(new Error("Remote image exceeds 50 MiB"));
-              return;
-            }
-            callback(null, chunk);
-          },
-        });
-        const output = fs.createWriteStream(temporary, {
-          flags: "wx",
-          mode: PRIVATE_FILE_MODE,
-        });
-        await pipeline(response.body ?? Readable.from([]), limiter, output);
-        fs.renameSync(temporary, img.path);
+        try {
+          await writeAtomicStream(
+            path.dirname(img.path),
+            response.body ?? [],
+            REMOTE_IMAGE_LIMIT,
+            path.basename(img.path),
+            { signal },
+          );
+        } finally {
+          // An output open failure can happen before the fetch body is consumed.
+          if (response.body && !response.body.locked) await response.body.cancel().catch(() => {});
+        }
         console.log(`[fetchRemoteImages] ${url} → ${img.path}`);
       } catch (e) {
         console.error(`[fetchRemoteImages] failed to download ${url}:`, e);
-      } finally {
-        try {
-          fs.rmSync(temporary, { force: true });
-        } catch {
-          // Download failures remain non-fatal even if temporary cleanup fails.
-        }
       }
     }),
   );
@@ -229,31 +214,14 @@ export class WsMessageRouter {
       const id = dialogIdentity();
       if (id) wsHub.sendJson(ws, { type: "ui_dialog_rejected", ...id, reason });
     };
-    const effortFail = (message: string) => {
-      if (typeof raw.requestId === "string") {
-        wsHub.sendJson(ws, {
-          type: "set_effort_result",
-          workspaceId: rawWorkspaceId,
-          agentId: typeof raw.agentId === "string" ? raw.agentId : undefined,
-          effort: typeof raw.effort === "string" ? raw.effort : undefined,
-          requestId: raw.requestId,
-          ok: false,
-          error: message,
-        });
-      } else {
-        wsHub.sendError(ws, message);
-      }
-    };
     const reject = (message: string, retryable = false) =>
       rawType === "steer_queued"
         ? steerResult(message)
         : rawType === "ui_dialog_response"
           ? rejectDialog(message)
-          : rawType === "set_effort"
-            ? effortFail(message)
-            : rawType.startsWith("aside_")
-              ? asideResult({ ok: false, error: message })
-              : wsHub.sendError(ws, message, { retryable, requestId: raw.requestId });
+          : rawType.startsWith("aside_")
+            ? asideResult({ ok: false, error: message })
+            : wsHub.sendError(ws, message, { retryable, requestId: raw.requestId });
 
     if (!isClientWsType(rawType)) {
       if (!this.deps.dispatchAllowed()) return reject(DEPLOY_RETRY, true);
@@ -296,10 +264,6 @@ export class WsMessageRouter {
       }
       case "recheck_codex_auth":
         return void catalog.recheckAuth(true);
-      case "open_workspace": {
-        const reply = transcript.reply(msg, workspace);
-        return reply ? wsHub.sendJson(ws, reply) : undefined;
-      }
       case "load_messages":
       case "load_message_details":
       case "load_subagent_trace": {
@@ -343,7 +307,7 @@ export class WsMessageRouter {
       }
 
       case "create_project": {
-        const pathInput = msg.root === undefined ? msg.path : msg.root;
+        const pathInput = msg.root;
         const cwd = msg.cwd === undefined ? undefined : resolveWorkspacePath(msg.cwd);
         if (msg.cwd !== undefined && !cwd)
           return wsHub.sendError(ws, `Not a directory: ${msg.cwd}`);
@@ -456,31 +420,21 @@ export class WsMessageRouter {
 
       case "set_effort": {
         const { agentId, effort } = msg;
-        if (!anyWorkspace) return effortFail("Workspace not found");
+        if (!anyWorkspace) return reject("Workspace not found");
         if (sealedSubject && workspaceHub.isProjectSealed(sealedSubject)) {
-          return effortFail("Project is sealed");
+          return reject("Project is sealed");
         }
-        if (anyWorkspace.isArchived) return effortFail("Workspace is archived");
+        if (anyWorkspace.isArchived) return reject("Workspace is archived");
         try {
           anyWorkspace.setAgentEffort(agentId, effort);
         } catch (e) {
-          return effortFail(errorMessage(e));
+          return reject(errorMessage(e));
         }
         residency.flush(anyWorkspace.id);
         wsHub.broadcastUI({
           type: "workspace_updated",
           workspace: workspaceHub.listInfo(anyWorkspace),
         });
-        if (msg.requestId !== undefined) {
-          wsHub.sendJson(ws, {
-            type: "set_effort_result",
-            workspaceId: anyWorkspace.id,
-            agentId,
-            effort: anyWorkspace.agents.get(agentId)?.session.getState().config.effort ?? effort,
-            requestId: msg.requestId,
-            ok: true,
-          });
-        }
         return;
       }
 
@@ -733,7 +687,7 @@ export class WsMessageRouter {
       case "aside_invite": {
         const hub = this.deps.asideHub;
         if (!hub) return asideResult({ ok: false, error: "Aside hub unavailable" });
-        const targetAsideId = msg.asideId ?? msg.workspaceId ?? "";
+        const targetAsideId = msg.asideId;
         return void this.deps.track(
           hub
             .inviteAdvisor(targetAsideId, msg.advisor)
@@ -797,6 +751,12 @@ export class WsMessageRouter {
           images,
           msg.quote,
           sendReceipt,
+          msg.files?.map(({ name, url }) => {
+            const file = path.join(this.deps.uploadsDir, path.basename(url));
+            if (!fs.lstatSync(file, { throwIfNoEntry: false })?.isFile())
+              throw new Error("Uploaded file is unavailable");
+            return { name, url, path: file };
+          }),
         );
         sendReceipt();
       } catch (error) {

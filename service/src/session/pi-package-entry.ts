@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { optional } from "./pi-values";
+import { optional } from "../storage/regular";
 import { findExecutable } from "../config/runtime";
 import { readJson } from "../storage/atomic-write";
 

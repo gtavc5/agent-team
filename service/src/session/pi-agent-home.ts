@@ -12,7 +12,8 @@ import {
   type PiSubagentsDelegation,
 } from "../config/config";
 import type { SessionConfig } from "./types";
-import { optional, row } from "./pi-values";
+import { optional } from "../storage/regular";
+import { row } from "./lf-json";
 import { hasDeepSeekCredential } from "./pi-web-research";
 
 export type PiPackageEntry =

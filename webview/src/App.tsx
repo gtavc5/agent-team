@@ -27,12 +27,12 @@ import type { ServerClient } from "./state/serverClient";
 import {
   ServerProvider,
   useLastError,
+  useProject,
   useServerClient,
   useServerSelector,
 } from "./state/serverContext";
 import { recordTelemetry } from "./ui/telemetry";
 import { recordTelemetryEvent } from "./ui/telemetryEvents";
-import { installMacTextKeys } from "./ui/textKeys";
 import { useMedia } from "./ui/useMedia";
 import { PHONE } from "./ui/viewportFacts";
 import type { BaseModal } from "./workspace/useWorkspaceDialogs";
@@ -169,8 +169,6 @@ function AppShell() {
     return () => document.removeEventListener("keydown", shortcut);
   }, [takeSnapshot]);
 
-  useEffect(() => installMacTextKeys(), []);
-
   const appRef = useRef<HTMLDivElement>(null);
   const dragOrigin = useRef(0);
   const sidebarRef = useRef<HTMLDivElement>(null);
@@ -247,7 +245,13 @@ function AppShell() {
     setBaseModal({ kind: "addAgent", workspaceId });
   }, []);
 
-  const [boardProjectId, setBoardProjectId] = useState<string | null>(null);
+  const [requestedBoardId, setBoardProjectId] = useState<string | null>(null);
+  const boardProjectId = useProject(requestedBoardId ?? undefined)?.id ?? null;
+  useEffect(() => {
+    if (requestedBoardId && !boardProjectId) {
+      setBoardProjectId((current) => (current === requestedBoardId ? null : current));
+    }
+  }, [requestedBoardId, boardProjectId]);
   const openBoard = useCallback((id: string) => {
     setSidebarOpen(false);
     shellActionsRef.current.hidePanelOnPhone?.();

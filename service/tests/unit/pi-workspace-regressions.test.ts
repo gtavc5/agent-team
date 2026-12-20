@@ -564,7 +564,7 @@ it("publishes and persists an interrupted stream before continuing on a fresh pr
   closeHistory(base);
   await using live = await startSeededServer(base);
   const ws = live.server["registry"].root(state.id)!;
-  live.send({ type: "open_workspace", workspaceId: ws.id });
+  live.send({ type: "load_messages", workspaceId: ws.id });
   await live.next("workspace_messages");
   await ws.sendMessage("A");
   const first = h.clients[0];
@@ -580,7 +580,7 @@ it("publishes and persists an interrupted stream before continuing on a fresh pr
   expect((await postOp(url, stream, { model: "gemini-4-neon" })).status).toBe(410);
   const fresh = await connectClient(live.port);
   const snapshot = async () => {
-    fresh.send({ type: "open_workspace", workspaceId: ws.id });
+    fresh.send({ type: "load_messages", workspaceId: ws.id });
     return (await fresh.next("workspace_messages")).messages as Message[];
   };
   const rows = await snapshot();

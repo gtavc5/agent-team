@@ -322,7 +322,6 @@ export class Server {
       (id) => this.registry.root(id)?.cwd,
       (id) => this.registry.root(id)?.pr?.base,
       (id) => this.projects.paths(id),
-      undefined,
       (id) => {
         const project = this.registry.root(id)?.projectLink?.projectId;
         return project && this.projects.paths(project)?.notesDir;

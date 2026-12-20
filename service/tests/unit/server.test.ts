@@ -277,7 +277,7 @@ describe("server websocket", () => {
       ],
       [
         { type: "set_effort", workspaceId, agentId: "a-1", effort: "   ", requestId: "effort" },
-        { type: "set_effort_result", workspaceId, ok: false, error: "Invalid set_effort payload" },
+        { type: "error", message: "Invalid set_effort payload" },
       ],
       [
         { type: "steer_queued", workspaceId, messageId: "m-1", requestId: "steer" },

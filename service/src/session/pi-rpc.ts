@@ -13,7 +13,6 @@ import { captureAcpExit, type AcpProcessTarget } from "./acp/process-exit";
 import { retireOnEof } from "./retire";
 import { explainSpawnError } from "./spawn-error";
 import { windowsPiEntry } from "./pi-package-entry";
-import { optional } from "./pi-values";
 export { LfJsonLineDecoder, MAX_FRAME_BYTES, PiRpcFrameError } from "./lf-json";
 
 export type PiRpcImage = { type: "image"; data: string; mimeType: string };
@@ -286,11 +285,13 @@ export class PiRpcClient extends EventEmitter {
         if (alive()) throw error;
       }
     } else {
-      const signal = (name: NodeJS.Signals) =>
-        optional(
-          () => process.kill(-pid, name),
-          () => alive() && child.kill(name),
-        );
+      const signal = (name: NodeJS.Signals) => {
+        try {
+          process.kill(-pid, name);
+        } catch {
+          if (alive()) child.kill(name);
+        }
+      };
       signal("SIGTERM");
       await wait(Math.min(1500, remaining() / 2));
       if (alive()) signal("SIGKILL");

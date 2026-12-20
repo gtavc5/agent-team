@@ -40,19 +40,19 @@ const session = (id: string, fields: Partial<Workspace> = {}) =>
 type SocketOptions = {
   agents?: AgentInfo[];
   others?: string[];
-  sendReceipt?: boolean;
+
   projectLink?: Workspace["projectLink"];
 };
 
 function snapshot({
   agents = [AGENT],
   others = [],
-  sendReceipt = false,
+
   projectLink,
 }: SocketOptions = {}) {
   return initFrame(
     ["w1", ...others].map((id) => session(id, { agents, projectLink })),
-    { sendReceipt },
+    {},
   );
 }
 
@@ -212,7 +212,6 @@ describe("composer", { tags: ["fast"] }, () => {
 
   it("keeps newer input through a late send receipt and dispatches each command once", async () => {
     const sock = boot([], {
-      sendReceipt: true,
       agents: [{ ...AGENT, effortLevels: ["low", "high"] }],
     });
     typeDraft("   ");
@@ -248,7 +247,7 @@ describe("composer", { tags: ["fast"] }, () => {
   });
 
   it("keeps a draft on a retryable seal response and clears it only after a receipt", async () => {
-    const sock = boot([], { sendReceipt: true });
+    const sock = boot([], {});
     const sendBtn = () => document.querySelector<HTMLButtonElement>(".btn-primary-slot")!;
     const expectPending = () => {
       expect(sendBtn().disabled).toBe(true);
@@ -287,6 +286,7 @@ describe("composer", { tags: ["fast"] }, () => {
       receive(sock, { type: "pong" });
       await flushEffects();
       expect(sock.frames("send_message")).toMatchObject([{ workspaceId: "w1", content: "hello" }]);
+      await acknowledge(sock);
       expect(composer().value).toBe("next draft");
       if (name === "w2") {
         selectWorkspace("w");
@@ -308,7 +308,7 @@ describe("composer", { tags: ["fast"] }, () => {
     expect(sends()).toEqual([]);
     advanceTime(100);
     fireEvent.keyDown(input, { key: "Enter" });
-    await flushEffects();
+    await acknowledge(sock);
     expect(input.value).toBe("");
     expect(sends()).toMatchObject([{ content: "继续" }]);
   });

@@ -151,10 +151,10 @@ it.each(viewports)(
         source: "skill" as const,
       },
     ];
-    const config = { presets: [], models: [], hosts: {}, commands };
+
     const { sock } = mountSocketApp(
       lead.id,
-      initFrame([lead], { projects: [boardProject], config }),
+      initFrame([lead], { projects: [boardProject], globalCommands: commands }),
     );
     socketReceiver(sock).historyPage(lead.id, [], { hasMore: false });
 

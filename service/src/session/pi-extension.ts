@@ -23,7 +23,7 @@ import type { QuotaWindow } from "../quota/schema";
 import { providerCapabilities, allowsBoundarySteer, bundledProvider } from "./acp/capabilities";
 
 import type * as Wire from "./panel-dispatch";
-import { row as object } from "./pi-values";
+import { row as object } from "./lf-json";
 import { childCompletion, childStarted } from "./panel-dispatch";
 import { futureReset, headerReset, notRecoverable } from "../quota/reset";
 import * as recovery from "./pi-recovery";

@@ -51,7 +51,7 @@ export interface PrInfo {
   base?: string | null;
 }
 
-export interface MessageImage {
+export interface MessageAttachment {
   name: string;
   url: string;
 }
@@ -122,7 +122,8 @@ export interface WireMessage {
   localCommand?: boolean;
   systemKind?: SystemMessageKind;
   interrupted?: boolean;
-  images?: MessageImage[];
+  images?: MessageAttachment[];
+  files?: MessageAttachment[];
   forwardRef?: ForwardRef;
   quote?: MessageQuote;
   from?: MessageOrigin;

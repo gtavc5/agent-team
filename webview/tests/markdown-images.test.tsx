@@ -144,7 +144,6 @@ it("routes Board and Notes Markdown images using the resolved note reference", a
     <FilePreview
       project="p 1"
       file={{ path: "guide.md" }}
-      editor={false}
       onRef={vi.fn()}
       onResolve={vi.fn()}
       onClose={vi.fn()}

@@ -69,7 +69,6 @@ import { prepareWorkspacePiFork, type PreparedPiFork } from "./aside-fork";
 import {
   agentEffortLevels,
   applyEffortChange,
-  isLegacyLocalCommandReply,
   shouldPersistLocalCommand,
   tryHandleCommand,
   type WorkspaceCommandContext,
@@ -654,7 +653,9 @@ export class Workspace {
     const activeTasks = new Map(
       [...this.agents].map(([id, entry]) => [id, activeSubagentTaskIds(entry.session.getState())]),
     );
-    for (const m of messages) restoreMessage(m, activeTasks.get(m.agentId ?? ""));
+    for (const m of messages) {
+      if (restoreMessage(m, activeTasks.get(m.agentId ?? ""))) this.touch([m.id]);
+    }
     this.messages = messages;
     this.messagesLoaded = true;
     this.cachedAsideSummary = undefined;
@@ -1351,12 +1352,9 @@ export class Workspace {
       !state.usage.turns &&
       !this.dispatcher.hasActiveForAgent(agent.info.id) &&
       !this.messages.some(
-        (m, index) =>
+        (m) =>
           m.queuedFor === agent.info.id ||
-          (m.kind === "agent" &&
-            m.agentId === agent.info.id &&
-            !m.localCommand &&
-            !isLegacyLocalCommandReply(this.messages[index - 1], m)),
+          (m.kind === "agent" && m.agentId === agent.info.id && !m.localCommand),
       )
     );
   }
@@ -1423,6 +1421,7 @@ export class Workspace {
     quote?: MessageQuote,
     onAccepted?: () => void,
     quoteSource?: QuoteSource,
+    files?: Array<{ name: string; url: string; path: string }>,
   ): Promise<void> {
     this.dispatcher.assertWritable();
     let resolvedTarget = target;
@@ -1438,7 +1437,9 @@ export class Workspace {
       throw new Error(resolvedTarget ? `Agent not found: ${resolvedTarget}` : "No default agent");
 
     // A prompt must enter the queue before a later /model can test for an empty session.
-    const command = tryHandleCommand(cleanContent.trim(), agent, this.commandContext());
+    const command = files?.length
+      ? null
+      : tryHandleCommand(cleanContent.trim(), agent, this.commandContext());
     let cmdResult = command instanceof Promise ? await command : command;
     if (cmdResult !== null && typeof cmdResult !== "string") {
       cleanContent = cmdResult.forward;
@@ -1519,6 +1520,10 @@ export class Workspace {
       }
       prompt = `[Quoted from ${provenance}]:\n${quote.content}\n\n${prompt}`;
     }
+    if (files?.length) {
+      const paths = files.map(({ name, path }) => JSON.stringify({ name, path })).join("\n");
+      prompt = `[Attached files]\n${paths}\n\n${prompt}`;
+    }
     const preparedAttachments = images?.length
       ? prepareSessionAttachments(agent.session, images, this.storage?.uploadsDir)
       : undefined;
@@ -1533,6 +1538,7 @@ export class Workspace {
       prompt,
       {
         images: msgImages?.length ? msgImages : undefined,
+        files: files?.map(({ name, url }) => ({ name, url })),
         forwardRef,
         quote,
         attachmentIds,
@@ -2320,7 +2326,9 @@ function restoreMessage(
 ): boolean {
   clearLiveTiming(msg);
   if (msg.events) normalizeEvents(msg.events, activeTasks);
-  if (msg.queuedPrompt === undefined) return false;
+  const steering = msg.steering !== undefined;
+  delete msg.steering;
+  if (msg.queuedPrompt === undefined) return steering;
   msg.queuedEnvelope ??= { inputId: msg.id, text: msg.queuedPrompt };
   delete msg.queuedPrompt;
   return true;

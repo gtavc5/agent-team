@@ -9,7 +9,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { providerCapabilities } from "./acp/capabilities";
 import { replayTextTokens } from "./pi-token-estimate";
-import { row } from "./pi-values";
+import { row } from "./lf-json";
 
 export default function piCompactLow(pi: ExtensionAPI) {
   pi.on("session_before_compact", async (event, ctx) => {

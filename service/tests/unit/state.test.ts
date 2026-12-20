@@ -236,7 +236,7 @@ it("leaves malformed archived history unloaded across reopen and shutdown", asyn
   closeHistory(base);
   {
     await using running = await startSeededServer(base);
-    running.send({ type: "open_workspace", workspaceId: id });
+    running.send({ type: "load_messages", workspaceId: id });
     expect((await running.next("error")).message).toContain(
       'History of "Session" could not be read',
     );

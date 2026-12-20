@@ -144,16 +144,6 @@ export function mergeLatestPage(existing: Message[], incoming: Message[]): Messa
   return [...retained, ...page];
 }
 
-// Messages whose bodies the client had (streamed live or expanded) but that
-// came back from the resync as summaries. Their full events must be
-// re-fetched, or what the user was reading turns back into a placeholder.
-export function downgradedMessageIds(existing: Message[], merged: Message[]): string[] {
-  const hadBodies = new Set(
-    existing.filter((m) => m.detail !== "summary" && m.events?.length).map((m) => m.id),
-  );
-  return merged.filter((m) => m.detail === "summary" && hadBodies.has(m.id)).map((m) => m.id);
-}
-
 const SETTLED = new Set<Message["status"]>(["done", "error", "outcome_unknown"]);
 
 // The server sends summaries; keep the client's full bodies only when the

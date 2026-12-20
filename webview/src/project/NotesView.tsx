@@ -1,4 +1,4 @@
-import { useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useContext, useEffect, useState, type ReactNode } from "react";
 import { ImagePathContext, MdBlock, ProsePathContext } from "../chat/markdown";
 import { FileOpenContext, splitFileRef, WIN_DRIVE, type FileRef } from "../ui/fileRef";
 import { CodeView, languageFor } from "../panels/CodeView";
@@ -7,37 +7,11 @@ import { FileIcon } from "../panels/FileIcon";
 import { Icon } from "../ui/Icon";
 import { CopyImageButton, ImagePreview, useImagePreview } from "../panels/ImagePreview";
 import { formatSize, utf8Length } from "../ui/format";
-import { inVSCode } from "../ui/vscode";
 
 // The project's notes on the board page: their folders as a tree on the
 // left, a file in full on the right. Paths are as the board writes them:
 // notes/... in the project's notes, other relative ones in its repository,
 // absolute ones as they are; the server reads nothing outside those two.
-
-// A file the board shows, with a line to bring into view, and why it is
-// shown here rather than in VS Code.
-export interface BoardFile extends FileRef {
-  notice?: string;
-}
-
-// Opens a file of the project in the user's VS Code. When it could not, why,
-// unless the file itself is the reason (a folder, missing, outside the
-// project): the board's view of it says that.
-export async function openInEditor(project: string, file: FileRef): Promise<string | null> {
-  try {
-    const res = await fetch("api/open", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ project, path: file.path, line: file.line }),
-    });
-    if (res.ok) return null;
-    if (res.status < 500) return "";
-    const body = (await res.json().catch(() => ({}))) as { error?: string };
-    return body.error || res.statusText || `HTTP ${res.status}`;
-  } catch (e) {
-    return e instanceof Error ? e.message : String(e);
-  }
-}
 
 function fileUrl(project: string, path: string, raw = false): string {
   return `api/file${raw ? "/raw" : ""}?project=${encodeURIComponent(project)}&path=${encodeURIComponent(path)}`;
@@ -210,18 +184,15 @@ export function FilePreview({
   onRef,
   onResolve,
   onClose,
-  editor,
 }: {
   project: string;
-  file: BoardFile;
+  file: FileRef;
   // The path as the board writes it, when the server found the file under
   // another (a shorthand for a path in src/, a note).
   onResolve: (path: string) => void;
   // A reference in it, resolved against it.
   onRef: (ref: string) => void;
   onClose: () => void;
-  // Offered inside VS Code: the file in the editor.
-  editor: boolean;
 }) {
   const result = useFileJson(fileUrl(project, file.path));
   const view = result && "value" in result ? result.value : null;
@@ -244,14 +215,12 @@ export function FilePreview({
     },
     [file.path, onRef],
   );
-  const [failed, setFailed] = useState<string | null>(null);
   const accept = useContext(ProsePathContext);
   const acceptHere = useCallback(
     (ref: string) => accept?.(refFrom(file.path, ref)) ?? true,
     [accept, file.path],
   );
   const name = file.path.split(/[\\/]/).filter(Boolean).pop() ?? file.path;
-  const notice = failed ?? file.notice;
   return (
     <section className="bn-preview" aria-label={name}>
       <div className="bn-bar">
@@ -262,21 +231,6 @@ export function FilePreview({
           <bdi>{file.path}</bdi>
         </span>
         <div className="fp-actions">
-          {editor && view && view.kind !== "dir" && (
-            <button
-              className="fp-btn"
-              onClick={() =>
-                void openInEditor(project, file).then((why) =>
-                  setFailed(
-                    why === null ? null : `VS Code could not open it: ${why || "not a file"}.`,
-                  ),
-                )
-              }
-              title="Open it in VS Code"
-            >
-              VS Code
-            </button>
-          )}
           {view?.kind === "image" && <CopyImageButton key={raw} raw={raw} preview={image} />}
           {view && view.kind !== "dir" && (
             <a
@@ -294,7 +248,6 @@ export function FilePreview({
           </button>
         </div>
       </div>
-      {notice && <div className="bn-notice">{notice}</div>}
       <div className="bn-body">
         {!result ? (
           <div className="file-note">Loading…</div>
@@ -367,13 +320,12 @@ export function NotesView({
   onClose,
 }: {
   project: string;
-  file: BoardFile | null;
+  file: FileRef | null;
   onOpen: (path: string) => void;
   onRef: (ref: string) => void;
   onResolve: (path: string) => void;
   onClose: () => void;
 }) {
-  const editor = useMemo(() => inVSCode(), []);
   return (
     <div className={`bp-body bn-page${file ? " has-file" : ""}`}>
       <nav className="bp-nav bn-nav" aria-label="Notes">
@@ -388,7 +340,6 @@ export function NotesView({
             onRef={onRef}
             onResolve={onResolve}
             onClose={onClose}
-            editor={editor}
           />
         ) : (
           <div className="bp-empty">

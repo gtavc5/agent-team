@@ -91,12 +91,14 @@ function StepBox({
   live,
   liveSince,
   onLoadDetails,
+  onExpand,
   defaultOpen = false,
 }: {
   events: TimelineEvent[];
   live?: string;
   liveSince?: number;
   onLoadDetails?: () => void;
+  onExpand?: () => void;
   defaultOpen?: boolean;
 }) {
   const [toggled, setToggled] = useTranscriptChoice<boolean | null>("steps", null);
@@ -113,7 +115,7 @@ function StepBox({
     fold.prepare("top");
     if (open) close();
     else {
-      onLoadDetails?.();
+      (onExpand ?? onLoadDetails)?.();
       setToggled(true);
     }
   };
@@ -184,6 +186,7 @@ type StepTimelineProps = {
   traceParent?: TraceScope;
   onCancelSubagent?: (taskId: string) => void;
   onLoadDetails?: () => void;
+  onExpand?: () => void;
   defaultOpen?: boolean;
   // A thinking block streaming in or between its closing delta and final event.
   live?: string;
@@ -202,6 +205,7 @@ export function StepTimeline({
   messageId,
   onCancelSubagent,
   onLoadDetails,
+  onExpand,
   defaultOpen = false,
   live,
   liveSince,
@@ -220,6 +224,7 @@ export function StepTimeline({
                 live={i === blocks.length - 1 ? live : undefined}
                 liveSince={i === blocks.length - 1 ? liveSince : undefined}
                 onLoadDetails={onLoadDetails}
+                onExpand={onExpand}
                 defaultOpen={defaultOpen}
               />
             </TranscriptChoiceScope>
@@ -231,7 +236,7 @@ export function StepTimeline({
               block={block}
               messageId={messageId}
               onCancelSubagent={onCancelSubagent}
-              onLoadDetails={onLoadDetails}
+              onLoadDetails={onExpand ?? onLoadDetails}
             />
           </TranscriptChoiceScope>
         );

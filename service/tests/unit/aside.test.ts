@@ -1161,7 +1161,7 @@ describe("Server aside lifecycle & protocol isolation", () => {
       }
     }
 
-    client.send({ type: "open_workspace", workspaceId: wsId });
+    client.send({ type: "load_messages", workspaceId: wsId });
     const wsMsgs = await client.next("workspace_messages");
     const openFrame = wsMsgs as {
       workspaceId: string;

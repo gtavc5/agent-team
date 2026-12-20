@@ -90,7 +90,7 @@ export type {
   IssueModule,
   IssueModules,
   IssueState,
-  MessageImage,
+  MessageAttachment,
   MessageKind,
   MessageOrigin,
   MessageQuote,

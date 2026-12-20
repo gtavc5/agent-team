@@ -98,7 +98,10 @@ interface Replay {
   fresh(): PromptParts;
 }
 
-type SessionNotifier = (message: string, level: "warning" | "error") => void;
+interface SessionUi {
+  notify(message: string, level: "warning" | "error"): void;
+  setRetryStatus(status: string | undefined): void;
+}
 
 interface CheckpointBindingOptions {
   cwd?: string;
@@ -226,7 +229,7 @@ export class AntigravityRuntime {
   private readonly busyKeys = new Map<string, number>();
   private readonly activeConnections = new Set<AntigravityAcpConnection>();
   private readonly queues = new Map<string, Promise<void>>();
-  private readonly notifiers = new Map<string, SessionNotifier>();
+  private readonly sessionUis = new Map<string, SessionUi>();
   private readonly sessionCwds = new Map<string, string>();
   private readonly forkOrigins = new Map<string, ForkOrigin>();
   private readonly sessionBuiltinTools = new Map<string, (name: string) => boolean>();
@@ -385,14 +388,14 @@ export class AntigravityRuntime {
     return (this.closePromise ??= this.closeBindings());
   }
 
-  setSessionNotifier(id: string, notify: SessionNotifier): void {
-    this.notifiers.set(id, notify);
+  setSessionUi(id: string, ui: SessionUi): void {
+    this.sessionUis.set(id, ui);
   }
 
   notify(id: string | undefined, message: string, level: "warning" | "error"): void {
     console.warn(`[antigravity-acp] ${message}`);
     try {
-      if (id) this.notifiers.get(id)?.(message, level);
+      if (id) this.sessionUis.get(id)?.notify(message, level);
     } catch {
       // A detached UI must not prevent a terminal stream error or cancel.
     }
@@ -439,7 +442,7 @@ export class AntigravityRuntime {
     this.bumpSessionEpoch(key);
     this.compactedKeys.delete(key);
     this.compactedToolAccounts.delete(piSessionId);
-    this.notifiers.delete(piSessionId);
+    this.sessionUis.delete(piSessionId);
     this.sessionCwds.delete(piSessionId);
     this.forkOrigins.delete(piSessionId);
     this.sessionBuiltinTools.delete(piSessionId);
@@ -1003,9 +1006,19 @@ export class AntigravityRuntime {
           binding.delivered = delivery.unconfirmed;
           if (!fresh) this.persistBinding(binding, true);
         }
+        const ui =
+          persistent && options.sessionId ? this.sessionUis.get(options.sessionId) : undefined;
         const response = await binding.connection.prompt(
           { sessionId: binding.session.sessionId, prompt: parts.prompt },
           options.signal,
+          ui &&
+            ((status) => {
+              try {
+                ui.setRetryStatus(status);
+              } catch {
+                // A detached UI must not interrupt the owning prompt.
+              }
+            }),
         );
         promptReturned = true;
         if (binding.steering) return;

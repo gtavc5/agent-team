@@ -1,18 +1,17 @@
 import { exitPanel } from "../ui/useExitMotion";
 import type { ReactNode } from "react";
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { IssueRefContext, ProsePathContext } from "../chat/markdown";
 import type { IssueModules, Project } from "../domain/client";
-import { FileOpenContext, splitFileRef } from "../ui/fileRef";
+import { FileOpenContext, splitFileRef, type FileRef } from "../ui/fileRef";
 import { Icon } from "../ui/Icon";
 import { SegmentedControl } from "../ui/SegmentedControl";
 import { recordTelemetry } from "../ui/telemetry";
-import { inVSCode } from "../ui/vscode";
 import type { SessionInfo } from "./board";
 import "./BoardPage.css";
 import { IssueBoard, useIssueBoard } from "./IssuesView";
 import { NameInput } from "./NameInput";
-import { NotesView, openInEditor, reachable, type BoardFile } from "./NotesView";
+import { NotesView, reachable } from "./NotesView";
 import { ObjectiveBoard, useObjectiveBoard } from "./ObjectiveBoard";
 import { useBoardKeyboard } from "./useBoardKeyboard";
 export type { SessionInfo } from "./board";
@@ -46,7 +45,7 @@ export const BoardPage = memo(function BoardPage({
   onDelete: () => void;
 }) {
   const [mode, setMode] = useState<"objectives" | "issues" | "notes">("objectives");
-  const [noteFile, setNoteFile] = useState<BoardFile | null>(null);
+  const [noteFile, setNoteFile] = useState<FileRef | null>(null);
   // Where the open file was opened from: closing it goes back there.
   const [fileFrom, setFileFrom] = useState<"objectives" | "issues" | null>(null);
   const modeRef = useRef(mode);
@@ -59,9 +58,6 @@ export const BoardPage = memo(function BoardPage({
     );
     setMode(next);
   }, []);
-  // Bumped by every file opened and every step elsewhere: an answer from
-  // VS Code that comes after the user moved on is dropped.
-  const opening = useRef(0);
   // The details' scroll when a file was opened from them, to come back to.
   const returnScroll = useRef<number | null>(null);
   const objectiveBoard = useObjectiveBoard(project, () => activate("objectives"));
@@ -90,40 +86,23 @@ export const BoardPage = memo(function BoardPage({
     openIssues,
     issueRefs,
   } = issueBoard;
-  useEffect(() => {
-    opening.current++;
-  }, [mode, selected, selectedIssue, noteFile]);
   const pageRef = useRef<HTMLDivElement>(null);
   const mainRef = useRef<HTMLElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
 
   const detail = mode === "objectives" ? current : mode === "issues" ? currentIssue : null;
 
-  // A file the board names: in VS Code when the panel is open in VS Code's
-  // own browser, else (or when VS Code is not there) in the notes view.
-  const editor = useMemo(() => inVSCode(), []);
-  const showFile = useCallback(
-    (ref: string, notice?: string) => {
+  const openRef = useCallback(
+    (ref: string) => {
       const from = modeRef.current;
       if (from !== "notes") {
         setFileFrom(from);
         returnScroll.current = pageRef.current?.querySelector(".bp-detail")?.scrollTop ?? null;
       }
       activate("notes");
-      setNoteFile({ ...splitFileRef(ref), ...(notice && { notice }) });
+      setNoteFile(splitFileRef(ref));
     },
     [activate],
-  );
-  const openRef = useCallback(
-    (ref: string) => {
-      const n = ++opening.current;
-      if (!editor) return showFile(ref);
-      void openInEditor(project.id, splitFileRef(ref)).then((why) => {
-        if (why === null || !pageRef.current || n !== opening.current) return;
-        showFile(ref, why && `${why}: the file is shown here instead.`);
-      });
-    },
-    [editor, project.id, showFile],
   );
   const closeFile = () => {
     setNoteFile(null);

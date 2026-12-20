@@ -84,7 +84,7 @@ export const BannerItem = memo(function BannerItem({
         <button
           className="btn-inline banner-toggle"
           onClick={() => {
-            if (truncated) onLoadDetails?.();
+            if (!open) onLoadDetails?.();
             setOpen((v) => !v);
           }}
         >
@@ -202,7 +202,7 @@ export const PanelActionItem = memo(function PanelActionItem({
         <button
           className="btn-inline banner-toggle"
           onClick={() => {
-            if (partial) onLoadDetails?.();
+            if (!open) onLoadDetails?.();
             setOpen((v) => !v);
           }}
         >
@@ -283,7 +283,7 @@ export const ScheduleBannerItem = memo(function ScheduleBannerItem({
           type="button"
           className="btn-inline banner-toggle"
           onClick={() => {
-            if (truncated) onLoadDetails?.();
+            if (!open) onLoadDetails?.();
             setOpen((v) => !v);
           }}
         >

@@ -1,7 +1,9 @@
 import * as crypto from "crypto";
 import { detectImageExt } from "../storage/image";
 import { json, readBody, readJson } from "./response";
-import { yaatLayout, ensurePrivateDir, PRIVATE_FILE_MODE } from "../storage/layout";
+import { yaatLayout, ensurePrivateDir } from "../storage/layout";
+import { StreamSizeLimit, writeAtomicStream } from "../storage/atomic-write";
+import { promisify } from "node:util";
 import * as fs from "fs";
 import * as os from "os";
 import type * as http from "http";
@@ -22,7 +24,6 @@ import type { Auth } from "./auth";
 import { formatReport, type RuntimeReport } from "./diagnostics";
 import { NotRegularFile, readFileView, resolveFilePath } from "../repo/files";
 import { changes, fileDiff, NotARepository } from "../repo/diff";
-import { openInVSCode, VSCodeUnavailable } from "../repo/vscode";
 import { boardRef, findBySuffix, resolveProjectPath } from "../project/paths";
 import { telemetryBatchSchema, type TelemetryStore } from "../storage/telemetry";
 
@@ -76,14 +77,18 @@ function contentDisposition(disposition: Disposition, filename: string): string 
   return `${disposition}; filename="${fallback}"; filename*=UTF-8''${encoded}`;
 }
 
+const gzip = promisify(zlib.gzip);
+const UPLOAD_LIMIT = 50 * 1024 * 1024;
+const SNAPSHOT_LIMIT = 8 * 1024 * 1024;
+const FILE_UPLOAD_PREFIX = "file-";
+
 const GZIP_EXTS = new Set([".js", ".css", ".html", ".json", ".svg", ".webmanifest", ".wasm"]);
 
 // Everything that is not the WebSocket: login, the app bundle, uploads,
 // file previews and layout debug snapshots.
 export class HttpHandler {
-  // Pre-compressed static assets (the JS bundle is ~600 KB raw; gzip is
-  // roughly a quarter of that). Cached by path + mtime.
-  private gzipCache = new Map<string, { mtimeMs: number; data: Buffer; buildId?: string }>();
+  // Keep the in-flight promise so concurrent requests compress each asset version once.
+  private gzipCache = new Map<string, { mtimeMs: number; data: Promise<Buffer> }>();
   private cachedBuildId: { mtimeMs: number; id: string } | null = null;
 
   constructor(
@@ -96,7 +101,6 @@ export class HttpHandler {
     // The base branch of the workspace's pull request, if it has one.
     private prBaseOf: (workspaceId: string) => string | null | undefined = () => undefined,
     private projectOf: (projectId: string) => ProjectPaths | undefined = () => undefined,
-    private openFile: (file: string, line: number | undefined) => Promise<void> = openInVSCode,
     // The notes of the project a workspace belongs to.
     private notesOf: (workspaceId: string) => string | undefined = () => undefined,
     private diagnostics?: () => RuntimeReport,
@@ -248,12 +252,18 @@ export class HttpHandler {
       if (req.method === "GET" && (pathname === "/api/file" || pathname === "/api/file/raw"))
         return this.handleFile(url, pathname === "/api/file/raw", res);
 
-      if (req.method === "POST" && pathname === "/api/open") return void this.handleOpen(req, res);
-
       if (req.method === "GET" && (pathname === "/api/diff" || pathname === "/api/diff/file"))
         return this.handleDiff(url, pathname === "/api/diff/file", res);
 
       if (req.method === "POST" && pathname === "/upload") return void this.handleUpload(req, res);
+      if (req.method === "POST" && pathname === "/api/upload") {
+        const filename = url.searchParams.get("filename");
+        if (!filename || !sanitizeFilename(filename)) {
+          req.resume();
+          return json(res, 400, { error: "Give the upload filename" });
+        }
+        return void this.handleUpload(req, res, filename);
+      }
 
       if (requestPath.startsWith("/avatars/") || pathname.startsWith("/avatars/")) {
         const name = requestPath.slice("/avatars/".length);
@@ -269,6 +279,7 @@ export class HttpHandler {
       }
 
       const upload = pathname.startsWith("/uploads/");
+      if (upload && !/^\/uploads\/[\w-][\w.-]*$/.test(requestPath)) return notFound(res);
       const root = upload ? this.uploadsDir : this.webDir;
       const filePath = upload
         ? pathname.slice("/uploads/".length)
@@ -281,25 +292,30 @@ export class HttpHandler {
         res.end("Forbidden");
         return;
       }
-      if (!fs.existsSync(target) || !fs.statSync(target).isFile()) return notFound(res);
+      const stat = upload
+        ? fs.lstatSync(target, { throwIfNoEntry: false })
+        : fs.statSync(target, { throwIfNoEntry: false });
+      if (!stat?.isFile()) return notFound(res);
       const extension = path.extname(target);
       const ext = upload ? extension.toLowerCase() : extension;
-      res.setHeader("Content-Type", MIME[ext] ?? "application/octet-stream");
+      const attachment =
+        upload &&
+        (path.basename(target).startsWith(FILE_UPLOAD_PREFIX) || !ALLOWED_UPLOAD_EXTS.has(ext));
+      res.setHeader(
+        "Content-Type",
+        attachment ? "application/octet-stream" : (MIME[ext] ?? "application/octet-stream"),
+      );
       const isIndexHtml = !upload && (pathname === "/" || pathname === "/index.html");
       if (upload) {
-        if (url.searchParams.get("download") === "1") {
-          const name = path.win32
-            .basename(url.searchParams.get("name") ?? "")
-            .replace(/[\p{Cc}\p{Bidi_Control}]/gu, "")
-            .trimEnd()
-            .replace(/^[.\s]+/, "");
+        if (attachment || url.searchParams.get("download") === "1") {
+          const name = sanitizeFilename(url.searchParams.get("name") ?? "");
           res.setHeader(
             "Content-Disposition",
             contentDisposition("attachment", name || path.basename(target)),
           );
           res.setHeader("Cache-Control", "no-store");
         } else res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
-        // Uploaded .html/.svg would otherwise run script on the app's origin.
+        // Uploads are user-controlled even when their ext is a raster image.
         res.setHeader("Content-Security-Policy", "sandbox");
         res.setHeader("X-Content-Type-Options", "nosniff");
       } else if (pathname === "/sw.js") {
@@ -315,16 +331,25 @@ export class HttpHandler {
         // app a re-download on every cold start.
         res.setHeader("Cache-Control", "public, max-age=86400");
       }
-      if (isIndexHtml) {
-        this.serveIndexHtml(target, req.headers["accept-encoding"], res);
-        return;
-      }
-      const gz = !upload && this.gzipped(target, ext, req.headers["accept-encoding"]);
-      if (gz) {
-        res.setHeader("Content-Encoding", "gzip");
+      if (!upload && GZIP_EXTS.has(ext)) {
         res.setHeader("Vary", "Accept-Encoding");
-        res.end(gz);
-        return;
+        const encoding = negotiateEncoding(req.headers["accept-encoding"]);
+        if (!encoding) {
+          res.setHeader("Cache-Control", "no-store");
+          res.statusCode = 406;
+          res.end();
+          return;
+        }
+        if (encoding === "gzip" || isIndexHtml) {
+          return void this.serveNegotiated(target, stat.mtimeMs, isIndexHtml, encoding, res).catch(
+            (error: unknown) => {
+              if (res.destroyed) return;
+              if ((error as NodeJS.ErrnoException).code === "ENOENT") return notFound(res);
+              res.statusCode = 500;
+              res.end("Could not read asset");
+            },
+          );
+        }
       }
       pipeline(fs.createReadStream(target), res, () => {});
     } catch (e) {
@@ -421,7 +446,7 @@ export class HttpHandler {
         return this.cachedBuildId.id;
       }
       const html = fs.readFileSync(indexPath, "utf-8");
-      const id = crypto.createHash("sha1").update(html).digest("hex").slice(0, 12);
+      const id = htmlBuildId(html);
       this.cachedBuildId = { mtimeMs, id };
       return id;
     } catch {
@@ -541,47 +566,6 @@ export class HttpHandler {
     };
   }
 
-  // A file of a project's board opened in the user's VS Code. JSON only, so
-  // another site's form cannot post it.
-  private async handleOpen(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-    if (!/^application\/json\b/.test(req.headers["content-type"] ?? "")) {
-      return json(res, 415, { error: "Send JSON" });
-    }
-    const collected = await readBody(req, res, 64 * 1024, "drain");
-    if (collected === undefined) return;
-    let body: unknown;
-    try {
-      body = JSON.parse(collected.toString());
-    } catch {
-      return json(res, 400, { error: "Not JSON" });
-    }
-    const { project, path: input, line } = (body ?? {}) as Record<string, unknown>;
-    if (typeof project !== "string" || typeof input !== "string") {
-      return json(res, 400, { error: "Give the project and the path" });
-    }
-    this.open(project, input, typeof line === "number" && line > 0 ? line : undefined).then(
-      ([status, reply]) => json(res, status, reply),
-      (e: unknown) => json(res, 500, { error: errorMessage(e) }),
-    );
-  }
-
-  // Only an existing file: VS Code opens a folder as a new window, and a
-  // missing file as an empty editor that saving would create.
-  private async open(project: string, input: string, line: number | undefined) {
-    const found = await this.projectPath(project, input);
-    if ("status" in found) return [found.status, { error: found.error }] as const;
-    const stat = await fs.promises.stat(found.abs).catch(() => null);
-    if (!stat) return [404, { error: "No such file or directory" }] as const;
-    if (!stat.isFile()) return [400, { error: "Not a file" }] as const;
-    try {
-      await this.openFile(found.abs, line);
-      return [200, { opened: found.abs }] as const;
-    } catch (e) {
-      const error = errorMessage(e);
-      return [e instanceof VSCodeUnavailable ? 503 : 500, { error }] as const;
-    }
-  }
-
   // The changes of the repository holding `dir` (the workspace's folder by
   // default) against its base branch, or one file's diff.
   private handleDiff(url: URL, one: boolean, res: http.ServerResponse): void {
@@ -637,94 +621,147 @@ export class HttpHandler {
     }, fail);
   }
 
-  private async handleUpload(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-    const buffer = await readBody(req, res, 50 * 1024 * 1024, "destroy");
-    if (buffer === undefined) return;
-    const rawName = decodeUploadFilename(req.headers["x-filename"]);
+  private async handleUpload(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    filename?: string,
+  ): Promise<void> {
+    const id = `${Date.now()}-${crypto.randomBytes(16).toString("hex")}`;
+    const imageName = decodeUploadFilename(req.headers["x-filename"]);
     const contentType = (req.headers["content-type"] ?? "").split(";", 1)[0].trim().toLowerCase();
-    // Browser compression re-encodes PNG/WebP to JPEG while keeping the original filename
-    // in X-Filename; Pi validates attachment magic bytes against the stored file extension.
-    const rawExt = path.extname(rawName).toLowerCase();
-    const ext =
-      detectImageExt(buffer) ??
-      UPLOAD_MIME_EXT.get(contentType) ??
-      (ALLOWED_UPLOAD_EXTS.has(rawExt) ? rawExt : ".jpg");
-    const filename = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}${ext}`;
-    const filePath = path.join(this.uploadsDir, filename);
-    try {
-      fs.writeFileSync(filePath, buffer, { flag: "wx", mode: PRIVATE_FILE_MODE });
-    } catch (err) {
-      console.error(`[upload] failed to save ${filename}:`, err);
-      res.statusCode = 500;
-      return uploadJson(res, { error: "Failed to save upload" });
-    }
-    console.log(`[upload] saved ${rawName} → ${filename} (${buffer.length} bytes)`);
-    uploadJson(res, { url: `uploads/${filename}`, name: rawName });
+    const imageExt = path.extname(imageName).toLowerCase();
+    const name = filename
+      ? FILE_UPLOAD_PREFIX + id + uploadExtension(filename)
+      : (header: Buffer) =>
+          id +
+          // Browser compression can change the format without changing X-Filename.
+          (detectImageExt(header) ??
+            UPLOAD_MIME_EXT.get(contentType) ??
+            (ALLOWED_UPLOAD_EXTS.has(imageExt) ? imageExt : ".jpg"));
+    const saved = await storeRequestBody(
+      req,
+      res,
+      this.uploadsDir,
+      this.baseDir,
+      UPLOAD_LIMIT,
+      name,
+      filename ? 0 : 12,
+    );
+    if (!saved) return;
+    const url = `uploads/${path.basename(saved.file)}`;
+    console.log(`[upload] saved ${url} (${saved.size} bytes)`);
+    if (filename) return json(res, 200, { url });
+    uploadJson(res, { url, name: imageName });
   }
 
   // Layout debug snapshots from the webview (see debugSnapshot.ts) land in
   // logs/debug/ so they can be inspected with the repo tools.
   private async handleSnapshot(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-    const body = await readBody(req, res, 8 * 1024 * 1024, "destroy");
-    if (body === undefined) return;
     const { debugDir: dir, root } = yaatLayout(this.baseDir);
-    ensurePrivateDir(dir, root);
     const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-    const file = path.join(dir, `snapshot-${stamp}.json`);
-    fs.writeFileSync(file, body, { flag: "wx", mode: PRIVATE_FILE_MODE });
-    const rel = path.relative(this.baseDir, file);
-    console.log(`[debug] snapshot saved ${rel} (${body.length} bytes)`);
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ path: rel }));
+    const name = `snapshot-${stamp}-${crypto.randomUUID()}.json`;
+    const saved = await storeRequestBody(req, res, dir, root, SNAPSHOT_LIMIT, name);
+    if (!saved) return;
+    const rel = path.relative(root, saved.file);
+    console.log(`[debug] snapshot saved ${rel} (${saved.size} bytes)`);
+    json(res, 200, { path: rel });
   }
 
-  private serveIndexHtml(
+  private async serveNegotiated(
     target: string,
-    acceptEncoding: string | string[] | undefined,
+    mtimeMs: number,
+    isIndexHtml: boolean,
+    encoding: "identity" | "gzip",
     res: http.ServerResponse,
-  ): void {
-    const buildId = this.buildId();
-    res.setHeader("Vary", "Accept-Encoding");
-    if (acceptsGzip(acceptEncoding)) {
-      const mtimeMs = fs.statSync(target).mtimeMs;
-      const cached = this.gzipCache.get(target);
-      if (cached && cached.mtimeMs === mtimeMs && cached.buildId === buildId) {
-        res.setHeader("Content-Encoding", "gzip");
-        res.setHeader("Content-Length", cached.data.length);
-        res.end(cached.data);
-        return;
-      }
-      const body = Buffer.from(injectBuildId(fs.readFileSync(target, "utf-8"), buildId), "utf-8");
-      const gz = zlib.gzipSync(body, { level: 6 });
-      this.gzipCache.set(target, { mtimeMs, data: gz, buildId });
-      res.setHeader("Content-Encoding", "gzip");
-      res.setHeader("Content-Length", gz.length);
-      res.end(gz);
-      return;
-    }
-    const body = Buffer.from(injectBuildId(fs.readFileSync(target, "utf-8"), buildId), "utf-8");
+  ): Promise<void> {
+    const read = async () => {
+      const bytes = await fs.promises.readFile(target);
+      if (!isIndexHtml) return bytes;
+      const html = bytes.toString("utf-8");
+      return Buffer.from(injectBuildId(html, htmlBuildId(html)), "utf-8");
+    };
+    const body = encoding === "gzip" ? await this.gzipped(target, mtimeMs, read) : await read();
+    if (res.destroyed) return;
+    if (encoding === "gzip") res.setHeader("Content-Encoding", "gzip");
     res.setHeader("Content-Length", body.length);
     res.end(body);
   }
 
-  private gzipped(
-    file: string,
-    ext: string,
-    acceptEncoding: string | string[] | undefined,
-  ): Buffer | null {
-    if (!GZIP_EXTS.has(ext) || !acceptsGzip(acceptEncoding)) return null;
-    const mtimeMs = fs.statSync(file).mtimeMs;
-    const cached = this.gzipCache.get(file);
-    if (cached && cached.mtimeMs === mtimeMs) return cached.data;
-    const data = zlib.gzipSync(fs.readFileSync(file), { level: 6 });
+  private gzipped(file: string, mtimeMs: number, read: () => Promise<Buffer>): Promise<Buffer> {
+    const hit = this.gzipCache.get(file);
+    if (hit && hit.mtimeMs === mtimeMs) return hit.data;
+    const data = read()
+      .then((body) => gzip(body, { level: 6 }))
+      .catch((error: unknown) => {
+        if (this.gzipCache.get(file)?.data === data) this.gzipCache.delete(file);
+        throw error;
+      });
     this.gzipCache.set(file, { mtimeMs, data });
     return data;
   }
 }
 
-function acceptsGzip(acceptEncoding: string | string[] | undefined): boolean {
-  const accept = Array.isArray(acceptEncoding) ? acceptEncoding.join(",") : (acceptEncoding ?? "");
-  return /\bgzip\b/.test(accept);
+function negotiateEncoding(header: string | string[] | undefined): "identity" | "gzip" | null {
+  const accept = Array.isArray(header) ? header.join(",") : (header ?? "");
+  const qualities = new Map<string, number>();
+  for (const value of accept.split(",")) {
+    const [coding, weight, extra] = value.trim().toLowerCase().split(";");
+    if (extra !== undefined) continue;
+    const parsed = weight?.trim().match(/^q\s*=\s*(0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/);
+    if (weight === undefined || parsed) {
+      const key = coding.trim();
+      const quality = parsed ? Number(parsed[1]) : 1;
+      qualities.set(key, Math.max(qualities.get(key) ?? 0, quality));
+    }
+  }
+  const wildcard = qualities.get("*");
+  const compressed = qualities.get("gzip") ?? wildcard ?? 0;
+  const identity = qualities.get("identity");
+  if (compressed > 0 && compressed >= (identity ?? 0)) return "gzip";
+  return identity === 0 || (identity === undefined && wildcard === 0) ? null : "identity";
+}
+
+async function storeRequestBody(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  dir: string,
+  root: string,
+  limit: number,
+  name: string | ((header: Buffer) => string),
+  headerBytes = 0,
+) {
+  const tooLarge = () => {
+    // Send the 413 before the connection closes, including for a chunked body.
+    res.setHeader("Connection", "close");
+    req.resume();
+    json(res, 413, { error: "Too large" });
+  };
+  if (Number(req.headers["content-length"]) > limit) {
+    tooLarge();
+    return;
+  }
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  res.once("close", abort);
+  try {
+    ensurePrivateDir(dir, root);
+    return await writeAtomicStream(dir, req.iterator({ destroyOnReturn: false }), limit, name, {
+      headerBytes,
+      signal: controller.signal,
+    });
+  } catch (error) {
+    if (res.destroyed || controller.signal.aborted || (req.destroyed && !req.complete)) return;
+    if (error instanceof StreamSizeLimit) return tooLarge();
+    req.resume();
+    console.error("[upload] failed to save streamed file:", error);
+    json(res, 500, { error: "Failed to save upload" });
+  } finally {
+    res.off("close", abort);
+  }
+}
+
+function htmlBuildId(html: string): string {
+  return crypto.createHash("sha1").update(html).digest("hex").slice(0, 12);
 }
 
 function injectBuildId(html: string, buildId: string): string {
@@ -840,6 +877,20 @@ const UPLOAD_MIME_EXT = new Map([
 ]);
 
 const ALLOWED_UPLOAD_EXTS = new Set([".jpg", ".jpeg", ".png", ".gif", ".webp"]);
+
+function sanitizeFilename(name: string): string {
+  return path.win32
+    .basename(name)
+    .replace(/[\p{Cc}\p{Bidi_Control}]/gu, "")
+    .trimEnd()
+    .trimStart()
+    .replace(/^(?:\.{2,}|[.\s]+$)[.\s]*/, "");
+}
+
+function uploadExtension(name: string): string {
+  const ext = path.extname(sanitizeFilename(name)).toLowerCase();
+  return /^\.[a-z0-9]{1,16}$/.test(ext) ? ext : "";
+}
 
 function decodeUploadFilename(header: string | string[] | undefined): string {
   const raw = Array.isArray(header) ? header[0] : header;

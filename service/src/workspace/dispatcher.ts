@@ -47,7 +47,7 @@ import {
 
 export { canPromoteQueued, decideIsolationResume, isLeadInput };
 
-type ManualInput = Pick<Message, "images" | "forwardRef" | "quote" | "aside"> & {
+type ManualInput = Pick<Message, "images" | "files" | "forwardRef" | "quote" | "aside"> & {
   attachmentIds?: string[];
 };
 
@@ -345,13 +345,14 @@ export class WorkspaceDispatcher {
     agent: AgentEntry,
     content: string,
     prompt: string,
-    { images, forwardRef, quote, aside, attachmentIds }: ManualInput,
+    { images, files, forwardRef, quote, aside, attachmentIds }: ManualInput,
     allowPair: boolean,
     onAccepted?: () => void,
   ): Promise<void> | undefined {
     const { admission, busy } = this.manualAdmission(agent, allowPair);
     const msg = makeUserMessage(content, busy ? "queued" : "starting", {
       images,
+      files,
       forwardRef,
       ...(aside && { aside }),
       ...(busy && { quote }),

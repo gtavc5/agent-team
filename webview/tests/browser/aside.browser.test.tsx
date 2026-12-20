@@ -222,8 +222,6 @@ function browserAsideConfig(withCodexAuth = false) {
   return {
     presets,
     models,
-    commands: [],
-    hosts: {},
     ...(withCodexAuth
       ? {
           codexAuth: {
@@ -263,7 +261,13 @@ async function bootBrowserAside(opts: {
     opts.parent.id,
     initFrame([opts.parent, ...(opts.extraWorkspaces ?? [])], {
       ...(opts.asides ? { asides: opts.asides } : {}),
-      ...(opts.config ? { config: opts.config } : {}),
+      ...(opts.config
+        ? {
+            config: { presets: opts.config.presets },
+            models: opts.config.models,
+            codexAuth: opts.config.codexAuth,
+          }
+        : {}),
     }),
   );
   socketReceiver(sock).historyPage(opts.parent.id, opts.history);

@@ -15,7 +15,6 @@ export function hostPaths(
     piAgent: join(home, ".pi", "agent"),
     gemini,
     codex: env.CODEX_HOME || join(home, ".codex"),
-    vscodeServer: join(home, ".vscode-server"),
   };
 }
 

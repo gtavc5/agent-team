@@ -1,19 +1,21 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { readChildSession } from "./pi-storage";
-import { extractPiToolResultText, formatPiToolUse } from "./pi-tool-format";
-import {
-  childTokens,
-  contentText,
-  optional,
-  parseJson,
-  row,
-  rows,
-  string,
-  type Row,
-} from "./pi-values";
+import { contentText, extractPiToolResultText, formatPiToolUse } from "./pi-tool-format";
+import { optional } from "../storage/regular";
+import { parseJson, row, rows, string, type Row } from "./lf-json";
 import { mergeToolResult } from "../../../shared/stream-projection";
 import type { StreamEvent } from "./types";
+
+export const count = (v: unknown) =>
+  typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : undefined;
+
+// pi-subagents progress.tokens accumulates input + output, excluding cache traffic.
+export function childTokens(usage: Row) {
+  const input = count(usage.input),
+    output = count(usage.output);
+  return input == null || output == null ? undefined : count(input + output);
+}
 
 const MAX_BYTES = 2 * 1024 * 1024;
 const MAX_LINE = 256 * 1024;

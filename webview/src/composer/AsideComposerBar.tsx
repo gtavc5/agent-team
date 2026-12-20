@@ -19,7 +19,7 @@ export function useAsideScope(args: {
   onFocusMainComposer?: () => void;
 }) {
   const { draftStore, workspace } = args;
-  const { asideScope } = useComposerDraftState(draftStore);
+  const { asideScope, target } = useComposerDraftState(draftStore);
   const storeAside = useAside(asideScope?.kind === "live" ? asideScope.asideId : null);
   const resolvedAside = args.activeAsideProp ?? storeAside;
   const isDraftAside =
@@ -45,10 +45,13 @@ export function useAsideScope(args: {
       : undefined;
   const handleExitAsideScope = useCallback(() => {
     if (args.onExitAsideScope) args.onExitAsideScope();
-    else draftStore.exitAsideScope();
+    else if (target) draftStore.exitAsideScope(target);
     args.onFocusMainComposer?.();
-  }, [args, draftStore]);
-  const selectAsideAgent = args.onSelectAsideAgent ?? draftStore.setAsideTargetAgent;
+  }, [args, draftStore, target]);
+  const selectAsideAgent = (agentId: string | null) => {
+    if (args.onSelectAsideAgent) args.onSelectAsideAgent(agentId);
+    else if (target) draftStore.setAsideTargetAgent(target, agentId);
+  };
   return {
     asideScope,
     resolvedAside,

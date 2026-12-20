@@ -19,7 +19,7 @@ import {
   stateLabel,
 } from "../workspace/agents";
 import { formatRelative, formatTokens } from "../ui/format";
-import { sessionName, sessionWork } from "./scope";
+import { sessionName, sessionWork } from "../workspace/agents";
 import {
   AgentTasks,
   hasWork,

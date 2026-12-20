@@ -84,7 +84,6 @@ beforeAll(async () => {
     undefined,
     undefined,
     undefined,
-    undefined,
     () => ({
       facts: { pi: { value: "/test/pi", source: "instance pin" } },
       issues: [],
@@ -178,6 +177,7 @@ it.each([
   ["GET", "/api"],
   ["GET", "/api/file/raw?ws=w1&path=preview.png"],
   ["POST", "/upload"],
+  ["POST", "/api/upload?filename=document.md"],
   ["POST", "/debug/snapshot"],
   ["GET", "/api/usage/overview"],
 ])("returns JSON rather than a login redirect for unauthenticated %s %s", async (method, route) => {
@@ -215,21 +215,6 @@ it("returns a clean 400 for malformed percent-encoding", async () => {
     expect(text(res)).toBe("Bad Request");
     expect(text(res)).not.toContain("URIError");
     expect(text(res)).not.toContain("decodeURIComponent");
-  }
-});
-
-it("preserves /api/open invalid JSON and drain-overflow responses", async () => {
-  for (const [body, status, error] of [
-    ["{", 400, "Not JSON"],
-    [`{"project":"p","path":"${"x".repeat(64 * 1024)}"}`, 413, "Too large"],
-  ] as const) {
-    const res = await authenticated("/api/open", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body,
-    });
-    expect(res.status).toBe(status);
-    expect(json(res)).toEqual({ error });
   }
 });
 
@@ -588,7 +573,11 @@ describe("static files", () => {
     const js = "/assets/app.js";
     const file = path.join(web, js);
     const gzip = { headers: { "Accept-Encoding": "br, gzip" } };
-    const packed = await authenticated(js, gzip);
+    const [packed, concurrent] = await Promise.all([
+      authenticated(js, gzip),
+      authenticated(js, gzip),
+    ]);
+    expect(concurrent.body).toEqual(packed.body);
     expect(packed.headers).toMatchObject({
       "content-encoding": "gzip",
       vary: "Accept-Encoding",
@@ -597,6 +586,7 @@ describe("static files", () => {
     expect(zlib.gunzipSync(packed.body).toString()).toBe(read(file));
     const plain = await authenticated(js);
     expect(plain.headers["content-encoding"]).toBeUndefined();
+    expect(plain.headers.vary).toBe("Accept-Encoding");
     expect(text(plain)).toBe(read(file));
     expect((await authenticated("/logo.png", gzip)).headers["content-encoding"]).toBeUndefined();
     const rebuilt = "console.log('rebuilt');";
@@ -604,6 +594,23 @@ describe("static files", () => {
     const later = new Date(Date.now() + 5000);
     fs.utimesSync(file, later, later);
     expect(zlib.gunzipSync((await authenticated(js, gzip)).body).toString()).toBe(rebuilt);
+  });
+
+  it.each([
+    ["GZip;q=0", 200, undefined],
+    ["gzip;q=0, *;q=1", 200, undefined],
+    ["br, *;q=0.5", 200, "gzip"],
+    ["gzip;q=0.2, identity;q=0.7", 200, undefined],
+    ["GZip; q=0.8, identity;q=0.2", 200, "gzip"],
+    ["gzip;q=0, identity;q=0", 406, undefined],
+    ["*;q=0, identity;q=1", 200, undefined],
+  ] as const)("honors Accept-Encoding weights for %s", async (accept, status, encoding) => {
+    for (const route of ["/", "/assets/app.js"]) {
+      const res = await authenticated(route, { headers: { "Accept-Encoding": accept } });
+      expect(res.status).toBe(status);
+      expect(res.headers.vary).toBe("Accept-Encoding");
+      expect(res.headers["content-encoding"]).toBe(encoding);
+    }
   });
 
   it("serves content-hashed WASM with gzip and immutable caching", async () => {
@@ -695,6 +702,7 @@ describe("uploads", () => {
       ["../...", path.basename(url), path.basename(url)],
       [".. .", path.basename(url), path.basename(url)],
       ["p\u202eng.png", "png.png", "png.png"],
+      [".gitignore", ".gitignore", ".gitignore"],
     ]) {
       const res = await authenticated(`/${url}?download=1&name=${encodeURIComponent(name)}`);
       expect(res.body).toEqual(inline.body);
@@ -750,6 +758,100 @@ describe("uploads", () => {
       expect(() => validatePiAttachments(uploads, [path.basename(image.url)])).not.toThrow();
       expect((await authenticated(`/${image.url}`)).headers["content-type"]).toBe(mime);
     }
+  });
+});
+
+describe("streamed attachments and debug snapshots", () => {
+  const generalUpload = (name: string) => `/api/upload?filename=${encodeURIComponent(name)}`;
+  const debugDir = () => path.join(base, "logs", "debug");
+
+  it.each([
+    ["../outside.HTML", ".html"],
+    ["drawing.svg", ".svg"],
+    ["movie.mp4", ".mp4"],
+    ["other-route.png", ".png"],
+    ["no-extension", ""],
+    ["invalid.g%z", ""],
+  ])("saves %s privately and only serves it as an attachment", async (name, ext) => {
+    const bytes = Buffer.from("<html><script>ignored</script></html>");
+    const uploaded = await authenticated(generalUpload(name), { method: "POST", body: bytes });
+    expect(uploaded.status).toBe(200);
+    const { url } = json<{ url: string }>(uploaded);
+    const saved = path.join(uploads, path.basename(url));
+    expect(path.isAbsolute(saved)).toBe(true);
+    expect(path.dirname(saved)).toBe(uploads);
+    expect(path.extname(saved)).toBe(ext);
+    expect(url).toBe(`uploads/${path.basename(saved)}`);
+    expect(fs.readFileSync(saved)).toEqual(bytes);
+    if (process.platform !== "win32") expect(fs.statSync(saved).mode & 0o777).toBe(0o600);
+    const download = await authenticated(`/${url}`);
+    expect(download.headers).toMatchObject({
+      "content-type": "application/octet-stream",
+      "content-security-policy": "sandbox",
+      "x-content-type-options": "nosniff",
+      "cache-control": "no-store",
+    });
+    expect(download.headers["content-disposition"]).toMatch(/^attachment;/);
+    expect(download.body).toEqual(bytes);
+    expect((await request(`/${url}`)).status).toBe(302);
+  });
+
+  it("stores simultaneous debug snapshots under distinct private paths", async () => {
+    const bodies = ["one", "two", "three", "four"].map((label) => JSON.stringify({ label }));
+    const snapshots = await Promise.all(
+      bodies.map((body) => authenticated("/debug/snapshot", { method: "POST", body })),
+    );
+    const files = snapshots.map((res) => {
+      expect(res.status).toBe(200);
+      return path.join(base, json<{ path: string }>(res).path);
+    });
+    expect(new Set(files).size).toBe(bodies.length);
+    for (const [i, file] of files.entries()) {
+      expect(path.dirname(file)).toBe(debugDir());
+      expect(read(file)).toBe(bodies[i]);
+      if (process.platform !== "win32") expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+    }
+  });
+
+  it("returns 413 for declared and streamed overflow and leaves the directories intact", async () => {
+    fs.mkdirSync(debugDir(), { recursive: true });
+    const logs = fs.readdirSync(debugDir()).sort();
+    const files = fs.readdirSync(uploads).sort();
+    const declared = await authenticated(generalUpload("too-big.zip"), {
+      method: "POST",
+      headers: { "Content-Length": String(50 * 1024 * 1024 + 1) },
+    });
+    expect(declared.status).toBe(413);
+    const streamed = await authenticated("/debug/snapshot", {
+      method: "POST",
+      headers: { "Transfer-Encoding": "chunked" },
+      body: Buffer.alloc(8 * 1024 * 1024 + 1),
+    });
+    expect(streamed.status).toBe(413);
+    expect(fs.readdirSync(debugDir()).sort()).toEqual(logs);
+    expect(fs.readdirSync(uploads).sort()).toEqual(files);
+  });
+
+  it("keeps an unfinished upload private and cleans it up on disconnect", async () => {
+    const files = fs.readdirSync(uploads).sort();
+    const request = http.request({
+      host: "127.0.0.1",
+      port,
+      path: generalUpload("interrupted.zip"),
+      method: "POST",
+      headers: { Cookie: sharedCookie, "Content-Length": "1048576" },
+      agent: false,
+    });
+    request.on("error", () => {});
+    request.write(Buffer.alloc(1024));
+    const stagingFiles = () => fs.readdirSync(uploads).filter((file) => !files.includes(file));
+    try {
+      await expect.poll(stagingFiles).toHaveLength(1);
+      expect((await authenticated(`/uploads/${stagingFiles()[0]}`)).status).toBe(404);
+    } finally {
+      request.destroy();
+    }
+    await expect.poll(() => fs.readdirSync(uploads).sort()).toEqual(files);
   });
 });
 

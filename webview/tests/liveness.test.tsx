@@ -58,7 +58,7 @@ describe("sending", () => {
       const { result, ws } = connected();
       let sent!: ReturnType<typeof result.current.sendMessage>;
       await act(async () => {
-        ws.receive({ ...init, sendReceipt: true });
+        ws.receive(init);
         sent = result.current.sendMessage("w", "send once");
         if (event === "disconnect") ws.drop();
         else {
@@ -84,12 +84,15 @@ describe("sending", () => {
       act(() => void (sent = result.current.sendMessage("w", "hi")));
       expect(sentMessages()).toEqual([]);
       await act(async () => {
-        if (outcome === "pong") ws.receive(pong);
-        else vi.advanceTimersByTime(PROBE_TIMEOUT_MS);
+        if (outcome === "pong") {
+          ws.receive(pong);
+          await Promise.resolve();
+          ws.receive({ type: "send_receipt", requestId: sentMessages()[0].requestId });
+        } else vi.advanceTimersByTime(PROBE_TIMEOUT_MS);
         await sent;
       });
       if (outcome === "pong") {
-        expect(await sent).toBe("unknown"); // This server does not advertise receipts.
+        expect(await sent).toBe("accepted");
         expect(sentMessages()).toMatchObject([{ content: "hi" }]);
       } else {
         expect(await sent).toBe("not_sent");

@@ -3,11 +3,12 @@ import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import { detectImageExt } from "../storage/image";
 import type { SessionHeader, SessionEntry } from "@earendil-works/pi-coding-agent";
-import { optional, parseJson, row, contentText } from "./pi-values";
+import { parseJson, row } from "./lf-json";
+import { contentText } from "./pi-tool-format";
 import { PI_PANEL_CONTEXT_TYPE } from "./pi-recovery";
 import { formatReportMarker, type DispatchAttempt, type PromptEnvelope } from "./types";
 
-import { readRegular, readBounded } from "../storage/regular";
+import { optional, readRegular, readBounded } from "../storage/regular";
 import { ensurePrivateDir, PRIVATE_FILE_MODE } from "../storage/layout";
 
 export function attachments(dir: string | undefined, ids: string[] = [], encode = true) {

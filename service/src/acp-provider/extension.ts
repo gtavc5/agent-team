@@ -143,9 +143,10 @@ export function registerAntigravityAcp(
   });
 
   function bindSession(ctx: ExtensionContext) {
-    runtime.setSessionNotifier(ctx.sessionManager.getSessionId(), (message, level) =>
-      ctx.ui.notify(message, level),
-    );
+    runtime.setSessionUi(ctx.sessionManager.getSessionId(), {
+      notify: (message, level) => ctx.ui.notify(message, level),
+      setRetryStatus: (status) => ctx.ui.setStatus("antigravity-acp-retry", status),
+    });
     syncHelperTools(ctx.model?.provider);
   }
 

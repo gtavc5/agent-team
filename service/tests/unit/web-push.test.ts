@@ -85,7 +85,6 @@ it("authenticates push, reloads persisted store and prunes only gone endpoints",
       undefined,
       undefined,
       undefined,
-      undefined,
       store,
     );
   const server = createServer((req, res) => handler().handle(req, res));

@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import { testDirectory } from "./helpers/temp-directory";
 import { resolveSupervisorEntry } from "../../src/acp-provider/acp/process";
 import {
+  acpRetryStatus,
   contextOverflow,
   parseAcpRetry,
   quotaExhaustion,
@@ -18,6 +19,39 @@ import {
   PROVIDER_ID,
 } from "../../src/acp-provider/primitives/models";
 import { identifyAcpRoots } from "../../src/session/acp/process-exit";
+
+it("projects sanitized native retry status until progress or prompt disposal", () => {
+  const statuses: Array<string | undefined> = [];
+  const exhausted: string[] = [];
+  const retry =
+    "I1210 14:03:41.126281 112132 machine_generate.go:597] Run: attempt 1 failed (request failed: stream idle timeout (5m0s): context deadline exceeded), retrying in 4s";
+  const eof =
+    'I1210 14:22:15.786070 114224 machine_generate.go:597] Run: attempt 2 failed (request failed: Post "https://example.invalid/private?value=sensitive": EOF), retrying in 5.236609016s';
+  const tracker = new ResourceExhaustionTracker(
+    (error) => exhausted.push(error),
+    (status) => statuses.push(status),
+  );
+  expect(
+    acpRetryStatus("I1210 14:21:30.403 http_helpers.go:818] URL: https://example.invalid"),
+  ).toBeUndefined();
+  expect(
+    acpRetryStatus("Run: attempt 1 failed (429 RESOURCE_EXHAUSTED), retrying in 4s"),
+  ).toBeUndefined();
+  tracker.noteStderrLine(retry);
+  tracker.noteStderrLine(retry);
+  tracker.noteProgress();
+  tracker.noteStderrLine(eof);
+  tracker.dispose();
+  tracker.noteStderrLine(retry);
+  expect(statuses).toEqual([
+    "Antigravity retry #1 in 4s · stream idle timeout",
+    undefined,
+    "Antigravity retry #2 in 5s · connection closed",
+    undefined,
+  ]);
+  expect(exhausted).toEqual([]);
+  expect(tracker.retryCount).toBe(0);
+});
 
 describe("absorbed ACP provider", () => {
   it("keeps the native SDK out of the Pi loader and usable outside the checkout", () => {

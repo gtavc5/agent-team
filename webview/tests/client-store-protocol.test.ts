@@ -134,3 +134,22 @@ describe("typed WS protocol and structured state live-vs-reconnect parity", () =
     }
   });
 });
+
+it("keeps the cached root history epoch until the replacement page arrives", () => {
+  const store = new ClientStore({ retainInactive: false });
+  const root = workspace("root");
+  store.setConnected(true, 1);
+  store.applyFrame(initFrame([root]), 1);
+  store.applyFrame(messagePage(root.id, [message("cached")]));
+  store.setConnected(true, 2);
+  store.applyFrame(initFrame([root]), 2);
+  expect(store.getState().workspaces[0]).toMatchObject({
+    messagesEpoch: 1,
+    messages: [{ id: "cached" }],
+  });
+  store.applyFrame(messagePage(root.id, [message("fresh")]));
+  expect(store.getState().workspaces[0]).toMatchObject({
+    messagesEpoch: 2,
+    messages: [{ id: "fresh" }],
+  });
+});

@@ -189,7 +189,7 @@ it.each(["foreground", "explicit"])(
       });
       const { agent } = await frame("agent_added", (f) => f.workspaceId === workspaceId);
       const content = "offline layout turn";
-      send({ type: "open_workspace", workspaceId });
+      send({ type: "load_messages", workspaceId });
       send({ type: "send_message", workspaceId, target: (agent as { id: string }).id, content });
       await frame("message_done", (f) => f.workspaceId === workspaceId && f.content === "xxxxx");
       await frame("agent_idle", (f) => f.workspaceId === workspaceId);

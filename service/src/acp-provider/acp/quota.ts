@@ -71,12 +71,38 @@ const DURATION_MS: Record<string, number> = {
 export function parseAcpRetry(line: string): { delayMs: number | undefined } | undefined {
   const retry = RETRY.exec(line);
   if (!retry) return undefined;
-  if (!retry[1]) return { delayMs: undefined };
+  return { delayMs: retry[1] === undefined ? undefined : durationMs(retry[1]) };
+}
+
+function durationMs(duration: string): number | undefined {
   let delayMs = 0;
-  for (const [, count, unit] of retry[1].matchAll(/(\d+(?:\.\d+)?)(h|ms|m|s|us|µs|ns)/gu)) {
+  for (const [, count, unit] of duration.matchAll(/(\d+(?:\.\d+)?)(h|ms|m|s|us|µs|ns)/gu)) {
     delayMs += Number(count) * DURATION_MS[unit];
   }
-  return { delayMs: Number.isFinite(delayMs) ? delayMs : undefined };
+  return Number.isFinite(delayMs) ? delayMs : undefined;
+}
+
+const RUN_RETRY =
+  /(?:^|\] )Run: attempt (\d+) failed \((.+)\), retrying in ((?:\d+(?:\.\d+)?(?:h|ms|m|s|us|µs|ns))+)\s*$/u;
+
+export function acpRetryStatus(line: string): string | undefined {
+  const match = RUN_RETRY.exec(line);
+  if (!match) return;
+  const [, attemptText, detail, duration] = match;
+  const attempt = Number(attemptText);
+  const delay = durationMs(duration);
+  if (!Number.isSafeInteger(attempt) || attempt < 1 || delay === undefined) return;
+  if (/\b(?:429|RESOURCE_EXHAUSTED)\b/u.test(detail)) return;
+  // Native errors may include request URLs, paths, or account details.
+  const reason = /\bstream idle timeout\b/iu.test(detail)
+    ? "stream idle timeout"
+    : /\bEOF\b/u.test(detail)
+      ? "connection closed"
+      : /\b(?:timeout|timed out|deadline exceeded)\b/iu.test(detail)
+        ? "request timed out"
+        : "temporary request failure";
+  const wait = delay < 1000 ? `${Math.round(delay)}ms` : `${Math.round(delay / 1000)}s`;
+  return `Antigravity retry #${attempt} in ${wait} · ${reason}`;
 }
 
 /** Counts 429 RESOURCE_EXHAUSTED retries from agy's stderr; only a retry that follows the
@@ -89,7 +115,12 @@ export class ResourceExhaustionTracker {
   private timer: ReturnType<typeof setTimeout> | undefined;
   private done = false;
 
-  constructor(private readonly onExhausted: (message: string) => void) {}
+  private retryStatus?: string;
+
+  constructor(
+    private readonly onExhausted: (message: string) => void,
+    private readonly onRetryStatus?: (status: string | undefined) => void,
+  ) {}
 
   get retryCount(): number {
     return this.retries;
@@ -102,6 +133,10 @@ export class ResourceExhaustionTracker {
 
   noteStderrLine(line: string): void {
     if (this.done) return;
+    if (this.onRetryStatus) {
+      const status = acpRetryStatus(line);
+      if (status) this.setRetryStatus(status);
+    }
     // Each retry follows its own error line; another API error supersedes a 429.
     if (API_ERROR.test(line)) this.exhausted = EXHAUSTED.test(line);
     const retry = parseAcpRetry(line);
@@ -129,11 +164,13 @@ export class ResourceExhaustionTracker {
     this.exhausted = false;
     this.retries = 0;
     this.waitedMs = 0;
+    this.setRetryStatus(undefined);
     this.clearTimer();
   }
 
   dispose(): void {
     this.done = true;
+    this.setRetryStatus(undefined);
     this.clearTimer();
   }
 
@@ -150,6 +187,12 @@ export class ResourceExhaustionTracker {
         `agy retried ${this.retries} ${times}, ${next}, without a reply. ` +
         "Retry later or switch to another provider.",
     );
+  }
+
+  private setRetryStatus(status: string | undefined): void {
+    if (status === this.retryStatus) return;
+    this.retryStatus = status;
+    this.onRetryStatus?.(status);
   }
 
   private clearTimer(): void {

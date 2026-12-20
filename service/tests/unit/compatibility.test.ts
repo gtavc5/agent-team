@@ -6,7 +6,7 @@ import { LocalHost } from "../../src/session/host";
 import { PiSession } from "../../src/session/pi";
 import { completedCompaction } from "../../src/session/pi-compaction";
 import type { SessionConfig, SessionState } from "../../src/session/types";
-import { mergeLocalCommands } from "../../src/server/commands";
+import { globalCommands } from "../../src/workspace/commands";
 import { Server } from "../../src/server/server";
 import { emptyUsage, FakeHost } from "./fakes";
 import { createWorkspace } from "./helpers/workspace-fixture";
@@ -201,7 +201,7 @@ describe("server and command compatibility", () => {
   });
 
   it("supports /goal set, show, and clear on Codex and rejects non-Codex models", async () => {
-    expect(mergeLocalCommands([])).toEqual(
+    expect(globalCommands).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
           name: "goal",
@@ -210,17 +210,6 @@ describe("server and command compatibility", () => {
         }),
       ]),
     );
-    expect(
-      mergeLocalCommands([
-        { name: "goal", description: "ext", argumentHint: "", source: "extension" },
-      ]),
-    ).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ name: "goal", source: "panel" }),
-        expect.objectContaining({ name: "goal", source: "extension" }),
-      ]),
-    );
-
     const host = new FakeHost();
     const updated: Array<string | null> = [];
     const { ws } = createWorkspace(

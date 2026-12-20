@@ -114,10 +114,8 @@ function asideTestConfig(modelList: ModelOption[] = models, withCodexAuth = fals
     checkedAt: 1,
   };
   return {
-    presets,
+    config: { presets },
     models: modelList,
-    commands: [],
-    hosts: {},
     ...(withCodexAuth ? { codexAuth } : {}),
   };
 }
@@ -325,7 +323,7 @@ describe("Message-anchored Aside", () => {
           rMsg("r1", first.id, "GPT take", 110, { replyTo: "u1" }),
         ],
         asideOverrides: { turnCount: 2, latestPreview: "GPT take" },
-        bootFields: { config: { ...asideTestConfig(catalog), telemetryEnabled: true } },
+        bootFields: { ...asideTestConfig(catalog), config: { presets, telemetryEnabled: true } },
       });
 
       clickButton(app, "Expand");
@@ -400,7 +398,7 @@ describe("Message-anchored Aside", () => {
   const bootDraftPicker = (opts: AsideBootOpts = {}) => {
     const { app } = bootAnchoredAside({
       history: [rMsg("m1", "a1", "Anchor", 100)],
-      bootFields: { config: asideTestConfig(models, true) },
+      bootFields: { ...asideTestConfig(models, true) },
       ...opts,
       noAside: opts.noAside ?? (opts.asideId === undefined && !opts.extraAsides),
     });
@@ -415,7 +413,7 @@ describe("Message-anchored Aside", () => {
         presetAgent("a1", "Allen", "google-ai-ultra/gemini-4-neon", { effort: "xhigh" }),
       ],
       bootFields: {
-        config: asideTestConfig([
+        ...asideTestConfig([
           modelOpt(model, "gemini 4 neon", "pi", {
             effortLevels: ["low", "medium", "high"],
             defaultEffort: "medium",
@@ -449,13 +447,11 @@ describe("Message-anchored Aside", () => {
       history: [rMsg("m1", "a1", "Anchor", 100)],
       noAside: true,
       bootFields: {
-        config: {
-          ...asideTestConfig([
-            modelOpt(presetModel, "gemini 4 neon (antigravity-acp)"),
-            modelOpt(parentModel, "gemini 4 neon (google-ai-ultra)"),
-          ]),
-          presets: [preset("Laffey", lead.color, presetModel)],
-        },
+        ...asideTestConfig([
+          modelOpt(presetModel, "gemini 4 neon (antigravity-acp)"),
+          modelOpt(parentModel, "gemini 4 neon (google-ai-ultra)"),
+        ]),
+        config: { presets: [preset("Laffey", lead.color, presetModel)] },
       },
     });
 
@@ -502,7 +498,7 @@ describe("Message-anchored Aside", () => {
         },
       },
       bootFields: {
-        config: asideTestConfig([
+        ...asideTestConfig([
           ...[peer, alias].map((id) =>
             modelOpt(id, "gemini 4 carbon (" + id.split("/")[0] + ")", "pi", {
               effortLevels: ["low", "high"],
@@ -829,7 +825,7 @@ describe("Message-anchored Aside", () => {
     const laffey = presetAgent("a1", "Laffey", "openai-codex/gpt-5.4");
     const parent = workspace("w1", { name: "aside-race", agents: [laffey] });
     const app = bootProjectApp([parent], [], "w1", {
-      config: asideTestConfig(models, true),
+      ...asideTestConfig(models, true),
     });
     app.history("w1", [rMsg("m1", "a1", "Anchor reply", 100)]);
 
@@ -901,7 +897,7 @@ describe("Message-anchored Aside", () => {
       ...bootOpts,
       parentAgents,
       noAside: true,
-      bootFields: bootOpts.bootFields ?? { config: asideTestConfig(models, true) },
+      bootFields: bootOpts.bootFields ?? { ...asideTestConfig(models, true) },
       history: bootOpts.history ?? [rMsg("m1", parentAgents[0]?.id ?? "a1", "Anchor", 50)],
     });
     fireEvent.click(app.container.querySelector<HTMLButtonElement>("#msg-m1 .btn-aside")!);

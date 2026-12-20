@@ -199,9 +199,9 @@ describe("telemetry enabled", () => {
           else server.send(raw);
         });
         server.onMessage((raw) => {
-          const msg = JSON.parse(String(raw)) as { type: string; config: { models: unknown } };
+          const msg = JSON.parse(String(raw)) as { type: string; models: unknown };
           if (msg.type === "init")
-            msg.config.models = [{ id: "test/model", label: "Test", backend: "pi" }];
+            msg.models = [{ id: "test/model", label: "Test", backend: "pi" }];
           socket.send(msg.type === "init" ? JSON.stringify(msg) : raw);
         });
       });

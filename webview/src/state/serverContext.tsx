@@ -153,7 +153,10 @@ export function useAgentCommands(
   workspaceId: string | null | undefined,
   agentId: string | null | undefined,
 ): CommandInfo[] {
-  return useServerSelector((s) => selectAgentCommands(s, workspaceId, agentId));
+  return useServerSelector(
+    (s) => selectAgentCommands(s, workspaceId, agentId),
+    (a, b) => a.length === b.length && a.every((v, i) => v === b[i]),
+  );
 }
 
 export function useWorkspaceAsides(parentWorkspaceId: string | null): Workspace[] {

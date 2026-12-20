@@ -25,7 +25,7 @@ import {
 } from "../state/serverContext";
 import { exitPopup } from "../ui/useExitMotion";
 import { Icon } from "../ui/Icon";
-import { extractImageFiles } from "../ui/clipboard";
+import { AttachmentChip } from "../ui/AttachmentChip";
 import { isImeKeyEvent } from "../ui/ime";
 import { telemetryTarget } from "../ui/telemetryEvents";
 import { PHONE } from "../ui/viewportFacts";
@@ -38,7 +38,7 @@ import { AsideComposerBar, useAsideScope } from "./AsideComposerBar";
 import { AsideModelList } from "./AsideModelList";
 import { SchedulePopover } from "./SchedulePopover";
 import { StopControl } from "./StopControl";
-import type { ComposerDraftStore } from "./draftStore";
+import type { ComposerDraftStore, ComposerDraftTarget } from "./draftStore";
 import { useComposerDraftState } from "./useComposerDraft";
 
 const SCHEDULE_COMMAND: CommandInfo = {
@@ -123,7 +123,8 @@ export const ChatComposer = memo(function ChatComposer({
   const extensionUi = useServerSelector((s) => s.extensionUi);
   const {
     quotedMsg,
-    pendingImages,
+    target: draftTarget,
+    attachments,
     targetOverride,
     mentionTarget,
     hasInput,
@@ -156,8 +157,8 @@ export const ChatComposer = memo(function ChatComposer({
     replaceComposerText,
     removeQuote,
     removeQuoteSource,
-    appendImages,
-    removePendingImage,
+    appendFiles,
+    removeAttachment,
     handleSend,
   } = draftStore;
 
@@ -167,6 +168,7 @@ export const ChatComposer = memo(function ChatComposer({
   const [cmdQuery, setCmdQuery] = useState<string | null>(null);
   const [cmdIdx, setCmdIdx] = useState(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const filePickerTarget = useRef<ComposerDraftTarget | null>(null);
   const composingRef = useRef(false);
   const compositionEndTsRef = useRef(0);
 
@@ -178,12 +180,14 @@ export const ChatComposer = memo(function ChatComposer({
     dismissSuggestionsRef.current = dismissSuggestions;
   }, [dismissSuggestions, dismissSuggestionsRef]);
   useEffect(() => {
-    draftStore.setAsideInviting(asideInviting);
-    return () => draftStore.setAsideInviting(false);
-  }, [draftStore, asideInviting]);
+    if (!draftTarget) return;
+    draftStore.setAsideInviting(draftTarget, asideInviting);
+    return () => draftStore.setAsideInviting(draftTarget, false);
+  }, [draftStore, draftTarget, asideInviting]);
 
-  const quoteWsId = quotedMsg ? (quotedMsg.wsId ?? workspace.id) : null;
-  const quoteAgentId = quotedMsg?.agentId ?? null;
+  const primaryQuote = quotedMsg?.sources[0];
+  const quoteWsId = primaryQuote?.workspaceId || workspace.id;
+  const quoteAgentId = primaryQuote?.agentId;
   const quoteAgent = useServerSelector((s) =>
     quoteWsId && quoteAgentId
       ? ([...s.workspaces, ...s.asides]
@@ -306,12 +310,12 @@ export const ChatComposer = memo(function ChatComposer({
   });
 
   const openSchedule = (source: "command" | "button") => {
-    if (!scheduleAvailable || !targetAgent) return false;
+    if (!draftTarget || !scheduleAvailable || !targetAgent) return false;
     const raw = textareaRef.current?.value ?? "";
     const trimmed = raw.trim();
     if (source === "command") {
       // Clear only the /schedule command text when triggered as a slash command.
-      replaceComposerText("");
+      replaceComposerText(draftTarget, "");
       dismissSuggestions();
       onOpenSchedule(workspace.id, targetAgent.id);
       return true;
@@ -327,7 +331,7 @@ export const ChatComposer = memo(function ChatComposer({
 
   const applyCommand = (cmdName: string) => {
     if (cmdName === SCHEDULE_COMMAND.name && openSchedule("command")) return;
-    replaceComposerText(`/${cmdName} `);
+    if (draftTarget) replaceComposerText(draftTarget, `/${cmdName} `);
   };
 
   const sendFromComposer = () => {
@@ -336,7 +340,7 @@ export const ChatComposer = memo(function ChatComposer({
       openSchedule("command")
     )
       return;
-    void handleSend();
+    if (draftTarget) void handleSend(draftTarget);
   };
 
   const applyMention = useCallback(
@@ -344,23 +348,25 @@ export const ChatComposer = memo(function ChatComposer({
       const token = candidate.insertText ?? candidate.name;
       const val = textareaRef.current?.value ?? "";
       const atIdx = val.lastIndexOf("@");
-      if (atIdx !== -1) {
-        replaceComposerText(val.slice(0, atIdx) + `@${token} `);
+      if (draftTarget && atIdx !== -1) {
+        replaceComposerText(draftTarget, val.slice(0, atIdx) + `@${token} `);
       }
       setMentionQuery(null);
-      textareaRef.current?.focus();
+      if (draftTarget) draftStore.focusDraft(draftTarget);
     },
-    [replaceComposerText, textareaRef],
+    [draftStore, draftTarget, replaceComposerText, textareaRef],
   );
 
   const handleFileSelect = (e: ChangeEvent<HTMLInputElement>) => {
-    appendImages(Array.from(e.target.files ?? []).filter((f) => f.type.startsWith("image/")));
+    const target = filePickerTarget.current;
+    filePickerTarget.current = null;
+    if (target) appendFiles(target, Array.from(e.target.files ?? []));
     e.target.value = "";
   };
 
   const hasDraftPicks =
     !isDraftAside || (asideScope?.kind === "draft" && asideScope.picks.length > 0);
-  const canSend = (hasInput || (!inAsideScope && pendingImages.length > 0)) && hasDraftPicks;
+  const canSend = (hasInput || (!inAsideScope && attachments.length > 0)) && hasDraftPicks;
   const showPrimary = !targetBusy || canSend || sending || uploading;
   const primaryLabel = uploading ? "Uploading..." : targetBusy ? "Queue" : "Send";
 
@@ -389,7 +395,7 @@ export const ChatComposer = memo(function ChatComposer({
       // survives until the invite settles.
       if (asideInviting) return;
       if (asideScope?.pickerOpen) {
-        draftStore.setAsidePickerOpen(false);
+        if (draftTarget) draftStore.setAsidePickerOpen(draftTarget, false);
       } else {
         handleExitAsideScope();
       }
@@ -404,7 +410,7 @@ export const ChatComposer = memo(function ChatComposer({
   const handleTextareaChange = (e: ChangeEvent<HTMLTextAreaElement>) => {
     const el = e.target;
     const val = el.value;
-    recordTextEdit(val);
+    if (draftTarget) recordTextEdit(draftTarget, val);
 
     fitComposer(el);
 
@@ -417,7 +423,7 @@ export const ChatComposer = memo(function ChatComposer({
         setMentionQuery(null);
       } else {
         if (inAsideScope && asideScope?.pickerOpen) {
-          draftStore.setAsidePickerOpen(false);
+          if (draftTarget) draftStore.setAsidePickerOpen(draftTarget, false);
         }
         setMentionQuery(atMatch[1]);
         setMentionIdx(0);
@@ -435,11 +441,22 @@ export const ChatComposer = memo(function ChatComposer({
     }
   };
 
-  const isBundledQuote = !inAsideScope && !!quotedMsg?.sources?.length;
+  const isBundledQuote = !inAsideScope && !!quotedMsg?.aside;
   const isFusedDock = inAsideScope || isBundledQuote;
 
   return (
-    <div className="input-area">
+    <div
+      className="input-area"
+      onDragOver={(event) => {
+        if (!inAsideScope && event.dataTransfer.types.includes("Files")) event.preventDefault();
+      }}
+      onDrop={(event) => {
+        if (!event.dataTransfer.files.length) return;
+        event.preventDefault();
+        if (draftTarget && !inAsideScope && !projectSealed && hasAgents)
+          appendFiles(draftTarget, Array.from(event.dataTransfer.files));
+      }}
+    >
       <div className="composer-overlays">
         {toasts}
         {showJumpToLatest && (
@@ -459,25 +476,28 @@ export const ChatComposer = memo(function ChatComposer({
           </button>
         )}
       </div>
-      {quotedMsg &&
+      {draftTarget &&
+        quotedMsg &&
+        primaryQuote &&
         !isBundledQuote &&
         (() => {
           // An aside quote jumps via its aside target (its parent root), never the
           // active workspace; without a handler it jumps locally only when home here.
           const asideHome =
-            quotedMsg.parentWorkspaceId && quotedMsg.parentWorkspaceId === workspace.id;
-          const canJump = quotedMsg.asideId
-            ? Boolean(onJumpToAside) || Boolean(asideHome || !quotedMsg.parentWorkspaceId)
-            : (quotedMsg.wsId ?? workspace.id) === workspace.id;
-          const jumpTargetId = quotedMsg.anchorMessageId ?? quotedMsg.id;
+            quotedMsg.aside?.parentWorkspaceId &&
+            quotedMsg.aside?.parentWorkspaceId === workspace.id;
+          const canJump = quotedMsg.aside?.id
+            ? Boolean(onJumpToAside) || Boolean(asideHome || !quotedMsg.aside?.parentWorkspaceId)
+            : quoteWsId === workspace.id;
+          const jumpTargetId = quotedMsg.aside?.anchorMessageId ?? primaryQuote.messageId;
           const jumpAside = () => {
-            if (!quotedMsg.asideId) return;
+            if (!quotedMsg.aside?.id) return;
             if (onJumpToAside) {
               onJumpToAside({
-                rootWorkspaceId: quotedMsg.parentWorkspaceId ?? "",
+                rootWorkspaceId: quotedMsg.aside?.parentWorkspaceId ?? "",
                 messageId: jumpTargetId,
-                asideId: quotedMsg.asideId,
-                asideMessageId: quotedMsg.id,
+                asideId: quotedMsg.aside?.id,
+                asideMessageId: primaryQuote.messageId,
               });
             } else {
               onJumpToMessage(jumpTargetId);
@@ -486,9 +506,11 @@ export const ChatComposer = memo(function ChatComposer({
           const QuotePreview = canJump ? "button" : "div";
           const author =
             quoteAgent?.name ??
-            (quotedMsg.from ? originLabel(quotedMsg.from) : (quotedMsg.authorName ?? "User"));
+            (primaryQuote.from
+              ? originLabel(primaryQuote.from)
+              : (primaryQuote.agentName ?? "User"));
           const preview =
-            quotedMsg.content.slice(0, 100) + (quotedMsg.content.length > 100 ? "..." : "");
+            primaryQuote.content.slice(0, 100) + (primaryQuote.content.length > 100 ? "..." : "");
           return (
             <div ref={exitPopup} className="quote-bar">
               <QuotePreview
@@ -498,13 +520,14 @@ export const ChatComposer = memo(function ChatComposer({
                   title: "Jump to quoted message",
                   ...telemetryTarget("chat.quote_jump"),
                   "aria-label": `Jump to quoted message from ${author}: ${preview}`,
-                  onClick: () => (quotedMsg.asideId ? jumpAside() : onJumpToMessage(jumpTargetId)),
+                  onClick: () =>
+                    quotedMsg.aside?.id ? jumpAside() : onJumpToMessage(jumpTargetId),
                 })}
               >
                 <span className="quote-bar-agent">
                   {quoteAgent ? (
                     <AgentAvatar agent={quoteAgent} size={16} />
-                  ) : quotedMsg.from ? (
+                  ) : primaryQuote.from ? (
                     "◆"
                   ) : (
                     <Icon name="agents" />
@@ -518,7 +541,7 @@ export const ChatComposer = memo(function ChatComposer({
                 className="quote-bar-close"
                 title="Remove quote"
                 aria-label="Remove quote"
-                onClick={removeQuote}
+                onClick={() => removeQuote(draftTarget, quotedMsg)}
               >
                 <Icon name="close" />
               </button>
@@ -552,16 +575,18 @@ export const ChatComposer = memo(function ChatComposer({
           anchorMessage={
             anchorMessageId ? workspace.messages.find((m) => m.id === anchorMessageId) : undefined
           }
-          onToggleDraftPick={draftStore.toggleDraftPick}
-          onUpdateDraftPick={draftStore.updateDraftPick}
+          onToggleDraftPick={(pick) => draftTarget && draftStore.toggleDraftPick(draftTarget, pick)}
+          onUpdateDraftPick={(model, patch) =>
+            draftTarget && draftStore.updateDraftPick(draftTarget, model, patch)
+          }
           onSelectAsideAgent={selectAsideAgent}
           onCreateSession={onCreateWorkspace}
           onInvitingChange={setAsideInviting}
           projectSealed={projectSealed}
           onClose={(reason) => {
             if (asideInviting) return;
-            draftStore.setAsidePickerOpen(false);
-            if (reason === "escape") textareaRef.current?.focus();
+            if (draftTarget) draftStore.setAsidePickerOpen(draftTarget, false);
+            if (draftTarget && reason === "escape") draftStore.focusDraft(draftTarget);
           }}
         />
       )}
@@ -588,22 +613,31 @@ export const ChatComposer = memo(function ChatComposer({
           ))}
         </div>
       )}
-      {!inAsideScope && pendingImages.length > 0 && (
+      {draftTarget && !inAsideScope && attachments.length > 0 && (
         <div className="image-preview-strip">
-          {pendingImages.map((img, i) => (
-            <div key={i} className="image-preview-item">
-              <img src={img.preview} alt={img.uploaded?.name ?? img.file?.name ?? ""} />
-              <button
-                type="button"
-                className="image-preview-remove"
-                aria-label="Remove image"
-                title="Remove image"
-                onClick={() => removePendingImage(i)}
-              >
-                <Icon name="close" />
-              </button>
-            </div>
-          ))}
+          {attachments.map((attachment, index) => {
+            const name = attachment.uploaded?.name ?? attachment.file?.name ?? "";
+            return attachment.kind === "image" ? (
+              <div key={attachment.preview} className="image-preview-item">
+                <img src={attachment.preview} alt={name} />
+                <button
+                  type="button"
+                  className="image-preview-remove"
+                  aria-label="Remove image"
+                  title="Remove image"
+                  onClick={() => removeAttachment(draftTarget, attachment)}
+                >
+                  <Icon name="close" />
+                </button>
+              </div>
+            ) : (
+              <AttachmentChip
+                key={index}
+                name={name}
+                onRemove={() => removeAttachment(draftTarget, attachment)}
+              />
+            );
+          })}
         </div>
       )}
       <ExtensionUi
@@ -639,7 +673,7 @@ export const ChatComposer = memo(function ChatComposer({
             onTogglePicker={(open) => {
               if (asideInviting) return;
               if (open) dismissSuggestions();
-              draftStore.setAsidePickerOpen(open);
+              if (draftTarget) draftStore.setAsidePickerOpen(draftTarget, open);
             }}
             onExitAsideScope={() => {
               if (asideInviting) return;
@@ -647,26 +681,27 @@ export const ChatComposer = memo(function ChatComposer({
             }}
           />
         )}
-        {isBundledQuote && quotedMsg?.sources && (
+        {isBundledQuote && draftTarget && quotedMsg && (
           <div className="quote-bar-bundle" role="region" aria-label="Quoted aside conclusions">
             <div className="quote-bundle-head">
               <span className="quote-bundle-label">↩ Quoted from aside</span>
               <div className="quote-bundle-chips">
                 {quotedMsg.sources.map((source) => {
+                  const author = source.agentName ?? "Advisor";
                   const canJumpSource =
                     Boolean(onJumpToAside) ||
-                    !quotedMsg.parentWorkspaceId ||
-                    quotedMsg.parentWorkspaceId === workspace.id;
+                    !quotedMsg.aside?.parentWorkspaceId ||
+                    quotedMsg.aside?.parentWorkspaceId === workspace.id;
                   const jumpSource = () => {
-                    if (onJumpToAside && quotedMsg.asideId) {
+                    if (onJumpToAside && quotedMsg.aside?.id) {
                       onJumpToAside({
-                        rootWorkspaceId: quotedMsg.parentWorkspaceId ?? "",
-                        messageId: quotedMsg.anchorMessageId ?? source.messageId,
-                        asideId: quotedMsg.asideId,
+                        rootWorkspaceId: quotedMsg.aside?.parentWorkspaceId ?? "",
+                        messageId: quotedMsg.aside?.anchorMessageId ?? source.messageId,
+                        asideId: quotedMsg.aside?.id,
                         asideMessageId: source.messageId,
                       });
                     } else {
-                      onJumpToMessage(quotedMsg.anchorMessageId ?? source.messageId);
+                      onJumpToMessage(quotedMsg.aside?.anchorMessageId ?? source.messageId);
                     }
                   };
                   return (
@@ -676,18 +711,18 @@ export const ChatComposer = memo(function ChatComposer({
                           type="button"
                           className="quote-bundle-chip-jump"
                           title="Jump to quoted reply"
-                          aria-label={`Jump to ${source.agentName} reply in aside`}
+                          aria-label={`Jump to ${author} reply in aside`}
                           {...telemetryTarget("chat.quote_jump")}
                           onClick={jumpSource}
                         >
                           <Avatar
-                            avatar={source.agentAvatar ?? source.agentName.slice(0, 1)}
+                            avatar={source.agentAvatar ?? author.slice(0, 1)}
                             color={source.agentColor ?? "var(--accent)"}
-                            name={source.agentName}
+                            name={author}
                             size={16}
                             inline
                           />
-                          <span className="quote-bundle-chip-name">{source.agentName}</span>
+                          <span className="quote-bundle-chip-name">{author}</span>
                           {source.contextMode === "fork" && (
                             <span className="quote-bundle-chip-context">(fork)</span>
                           )}
@@ -695,13 +730,13 @@ export const ChatComposer = memo(function ChatComposer({
                       ) : (
                         <>
                           <Avatar
-                            avatar={source.agentAvatar ?? source.agentName.slice(0, 1)}
+                            avatar={source.agentAvatar ?? author.slice(0, 1)}
                             color={source.agentColor ?? "var(--accent)"}
-                            name={source.agentName}
+                            name={author}
                             size={16}
                             inline
                           />
-                          <span className="quote-bundle-chip-name">{source.agentName}</span>
+                          <span className="quote-bundle-chip-name">{author}</span>
                           {source.contextMode === "fork" && (
                             <span className="quote-bundle-chip-context">(fork)</span>
                           )}
@@ -710,9 +745,9 @@ export const ChatComposer = memo(function ChatComposer({
                       <button
                         type="button"
                         className="quote-bundle-chip-remove"
-                        aria-label={`Remove ${source.agentName} from quote`}
-                        title={`Remove ${source.agentName}`}
-                        onClick={() => removeQuoteSource(source.messageId)}
+                        aria-label={`Remove ${author} from quote`}
+                        title={`Remove ${author}`}
+                        onClick={() => removeQuoteSource(draftTarget, quotedMsg, source.messageId)}
                       >
                         <Icon name="close" />
                       </button>
@@ -725,7 +760,7 @@ export const ChatComposer = memo(function ChatComposer({
                 className="quote-bar-close"
                 title="Remove quote"
                 aria-label="Remove quote"
-                onClick={removeQuote}
+                onClick={() => removeQuote(draftTarget, quotedMsg)}
               >
                 <Icon name="close" />
               </button>
@@ -745,20 +780,16 @@ export const ChatComposer = memo(function ChatComposer({
         <div className="input-row">
           {!inAsideScope && (
             <>
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept="image/*"
-                multiple
-                hidden
-                onChange={handleFileSelect}
-              />
+              <input ref={fileInputRef} type="file" multiple hidden onChange={handleFileSelect} />
               <button
                 className="btn-attach"
-                onClick={() => fileInputRef.current?.click()}
+                onClick={() => {
+                  filePickerTarget.current = draftTarget;
+                  fileInputRef.current?.click();
+                }}
                 disabled={!hasAgents || projectSealed}
-                title="Attach image"
-                aria-label="Attach image"
+                title="Attach files"
+                aria-label="Attach files"
               >
                 <Icon name="attach" />
               </button>
@@ -793,11 +824,11 @@ export const ChatComposer = memo(function ChatComposer({
               compositionEndTsRef.current = e.timeStamp;
             }}
             onPaste={(e) => {
-              if (inAsideScope) return;
-              const imgs = extractImageFiles(e.clipboardData);
-              if (imgs.length === 0) return;
+              if (!draftTarget || inAsideScope || projectSealed || !hasAgents) return;
+              const files = Array.from(e.clipboardData.files);
+              if (!files.length) return;
               e.preventDefault();
-              appendImages(imgs);
+              appendFiles(draftTarget, files);
             }}
             disabled={!hasAgents || projectSealed}
             placeholder={

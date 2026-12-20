@@ -1,4 +1,11 @@
-import type { AgentInfo, RunState, Workspace } from "../domain/client";
+import type {
+  AgentInfo,
+  Objective,
+  ObjectiveTask,
+  Project,
+  RunState,
+  Workspace,
+} from "../domain/client";
 
 type Rgb = readonly [number, number, number];
 
@@ -138,3 +145,73 @@ export function stateLabel(a: AgentInfo, connected: boolean): string {
 
 // The branch a project usually sits on: not worth a word on every row.
 export const DEFAULT_BRANCH = /^(main|master)$/;
+
+// What the side panels cover: every session of the active workspace's
+// project (lead first, then the most recently active), or the workspace on
+// its own.
+export function scopeSessions(
+  active: Workspace | undefined,
+  workspaces: Workspace[],
+  project: Project | undefined,
+): Workspace[] {
+  if (!active) return [];
+  if (!project) return [active];
+  const last = (w: Workspace) => w.lastMessageAt ?? w.createdAt;
+  return workspaces
+    .filter((w) => w.projectLink?.projectId === project.id)
+    .sort(
+      (a, b) =>
+        Number(b.projectLink?.role === "lead") - Number(a.projectLink?.role === "lead") ||
+        last(b) - last(a),
+    );
+}
+
+// What a session is doing on the board: the objectives it is linked to, and
+// the task it carries out in each, if any.
+export function sessionWork(
+  sessionId: string,
+  objectives: Array<Objective | { id: string; error: string }>,
+): Array<{ objective: Objective; task?: ObjectiveTask }> {
+  const out: Array<{ objective: Objective; task?: ObjectiveTask }> = [];
+  for (const o of objectives) {
+    if ("error" in o || o.archived) continue;
+    const task = o.tasks.find((t) => t.session === sessionId && t.state !== "done");
+    if (task || o.sessions.includes(sessionId)) out.push({ objective: o, ...(task && { task }) });
+  }
+  return out;
+}
+
+// "2 working, 1 waiting", or "idle": the counts of sessions (or agents, for
+// a single workspace) by state, busiest first.
+export function stateSummary(states: SessionState[]): string {
+  const order: SessionState[] = ["working", "waiting"];
+  const parts = order
+    .map((s) => [s, states.filter((x) => x === s).length] as const)
+    .filter(([, n]) => n > 0)
+    .map(([s, n]) => `${n} ${s}`);
+  return parts.length ? parts.join(", ") : "idle";
+}
+
+// Under a panel's title: whose sessions, how many, and what they do; for a
+// workspace on its own, what its agents do.
+export function scopeSummary(sessions: Workspace[], project: Project | undefined): string {
+  if (!project) {
+    const w = sessions[0];
+    if (!w) return "";
+    if (w.archivedAt != null) return `${w.name} (archived)`;
+    const n = w.agents.length;
+    return `${w.name} — ${n} agent${n === 1 ? "" : "s"}, ${stateSummary(w.agents.map(agentState))}`;
+  }
+  const live = sessions.filter((w) => w.archivedAt == null);
+  const count = `${live.length} session${live.length === 1 ? "" : "s"}`;
+  return `${project.name} — ${count}, ${stateSummary(live.map(sessionState))}`;
+}
+
+// Within its project a session goes by what follows the project's name
+// ("clice · lead" is the lead).
+export function sessionName(w: Workspace, project: Project | undefined): string {
+  const prefix = project ? `${project.name} · ` : null;
+  return prefix && w.name.startsWith(prefix) && w.name.length > prefix.length
+    ? w.name.slice(prefix.length)
+    : w.name;
+}

@@ -94,7 +94,7 @@ async function start({ base, web }: { base: string; web: string }) {
   };
   const live = (id = "ws-a") => server["registry"].root(id)!;
   const session = (id?: string) => live(id).agents.get("a-1")!.session as FakeSession;
-  const open = (workspaceId = "ws-a") => send({ type: "open_workspace", workspaceId });
+  const open = (workspaceId = "ws-a") => send({ type: "load_messages", workspaceId });
   const messages = async () => (await next("workspace_messages")).messages as Message[];
   const wait = (matches: (frame: Frame) => boolean, after = 0) =>
     vi.waitFor(

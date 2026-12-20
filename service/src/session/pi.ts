@@ -33,13 +33,17 @@ import { PiExtensionUi } from "./pi-extension-ui";
 import { PiRpcClient, PiRpcResponseError, type PiRpcSpawnOptions, type Command } from "./pi-rpc";
 import { encodePrompt } from "./pi-recovery";
 import { PiSubagents } from "./pi-subagents";
-import { formatPiToolUse, extractPiToolResultText } from "./pi-tool-format";
+import {
+  contentText as userText,
+  formatPiToolUse,
+  extractPiToolResultText,
+} from "./pi-tool-format";
 import { piAssistantUsage, type UsageRecorder } from "./usage-observation";
 import * as host from "./types";
 import { PiReply } from "./pi-stream";
 import { PiCatalog } from "./pi-catalog";
 import { GOOGLE_AI_ULTRA, piUltraLimit } from "./pi-ultra-limit";
-import { contentText as userText, row as obj, rows, string as str, type Row } from "./pi-values";
+import { row as obj, rows, string as str, type Row } from "./lf-json";
 
 export interface PiSessionOptions extends Pick<host.SessionConfig, "piBinary" | "piArgs"> {
   panel?: PanelBridge;

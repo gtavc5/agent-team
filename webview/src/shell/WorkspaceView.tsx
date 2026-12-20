@@ -1,3 +1,4 @@
+import { fileRoots } from "../panels/FilesPanel";
 import {
   memo,
   useCallback,
@@ -23,6 +24,7 @@ import { TranscriptChoiceScope, type TranscriptChoices } from "../chat/transcrip
 import { ChatComposer } from "../composer/ChatComposer";
 import { ScheduleDialog } from "../composer/ScheduleDialog";
 import { formatScheduleTime } from "../composer/scheduleTime";
+import { mainDraftTarget, type QuotedComposerMessage } from "../composer/draftStore";
 import { useComposerDraftController } from "../composer/useComposerDraft";
 import {
   AUTO_RELOAD,
@@ -39,7 +41,7 @@ import * as sessionContextLoader from "../panels/loadSessionContext";
 import { Rail } from "../panels/Rail";
 import { RawTextPanel } from "../panels/RawTextPanel";
 import { SidePanel } from "../panels/SidePanel";
-import { fileRoots, scopeSessions, scopeSummary, stateSummary } from "../panels/scope";
+import { scopeSessions, scopeSummary, stateSummary } from "../workspace/agents";
 import { useWorkspacePanels } from "../panels/useWorkspacePanels";
 import { steerKey } from "../state/serverClient";
 import {
@@ -54,7 +56,6 @@ import {
 } from "../state/serverContext";
 import { inactiveTranscriptBytes } from "../state/transcriptRetention";
 import { Icon } from "../ui/Icon";
-import { installMacCtrlClipboard } from "../ui/clipboard";
 import { FileOpenContext, workspaceRawUrl } from "../ui/fileRef";
 import { formatRelative } from "../ui/format";
 import { recordTelemetry } from "../ui/telemetry";
@@ -388,7 +389,7 @@ export const WorkspaceView = memo(function WorkspaceView({
   const showNotice = useCallback((text: string) => setNotice(text), [setNotice]);
 
   const draftStore = useComposerDraftController({
-    workspaceId: activeWsId,
+    workspaceId: activeWs?.id ?? null,
     selectedWsId,
     hasComposer: !!activeWs,
     sealed: projectSealed,
@@ -410,11 +411,6 @@ export const WorkspaceView = memo(function WorkspaceView({
     setNotice: showNotice,
     dismissSuggestions,
   });
-
-  useEffect(
-    () => installMacCtrlClipboard(() => draftStore.textareaRef.current, draftStore.appendImages),
-    [draftStore],
-  );
 
   const activeWsRef = useRef(activeWs);
   activeWsRef.current = activeWs;
@@ -494,6 +490,7 @@ export const WorkspaceView = memo(function WorkspaceView({
     setActiveTranscript: client.setActiveTranscript,
     hasError,
     loadMessages: client.loadMessages,
+    refreshPending: client.refreshPending,
     setNotice: showNotice,
     getAside: (asideId: string) => client.getState().asides.find((a) => a.id === asideId),
     expandAside: forceExpandAside,
@@ -570,7 +567,8 @@ export const WorkspaceView = memo(function WorkspaceView({
       const ws = activeWsRef.current;
       if (!ws) return;
       if (scopedAsideIdRef.current === asideId && targetAgentId === undefined) {
-        draftStore.textareaRef.current?.focus();
+        const target = draftStore.getSnapshot().target;
+        if (target) draftStore.focusDraft(target);
         return;
       }
       draftStore.enterAsideScope(ws.id, asideId, targetAgentId ?? null);
@@ -578,38 +576,102 @@ export const WorkspaceView = memo(function WorkspaceView({
     [draftStore],
   );
 
+  const handleQuote = useCallback(
+    (msg: Message) => {
+      const target = draftStore.getSnapshot().target;
+      if (!target || selectedWsId.current !== target.workspaceId) return;
+      draftStore.setQuote(target, {
+        sources: [
+          {
+            workspaceId: target.workspaceId,
+            messageId: msg.id,
+            agentId: msg.agentId,
+            content: msg.content,
+            from: msg.from,
+          },
+        ],
+      });
+      if (target.key !== target.workspaceId) draftStore.focusDraft(target);
+    },
+    [draftStore, selectedWsId],
+  );
+
+  const quoteAside = useCallback(
+    (aside: Workspace, sources: QuotedComposerMessage["sources"], toMain: boolean) => {
+      const target = draftStore.getSnapshot().target;
+      if (
+        !target ||
+        !aside.aside ||
+        aside.aside.parentWorkspaceId !== target.workspaceId ||
+        selectedWsId.current !== target.workspaceId ||
+        draftStore.isAsideInviting
+      )
+        return;
+      const destination = toMain ? mainDraftTarget(target.workspaceId) : target;
+      if (toMain && target.key !== target.workspaceId) draftStore.exitAsideScope(target);
+      draftStore.setQuote(destination, {
+        sources,
+        aside: {
+          id: aside.id,
+          parentWorkspaceId: aside.aside.parentWorkspaceId,
+          anchorMessageId: aside.aside.anchorMessageId,
+          anchorPreview: aside.aside.anchor.content,
+        },
+      });
+      draftStore.focusDraft(destination);
+    },
+    [draftStore, selectedWsId],
+  );
+
   const handleQuoteAsideSingle = useCallback(
     (aside: Workspace, msg: Message) => {
-      const ws = activeWsRef.current;
-      if (!ws || !aside.aside) return;
       const advisor = msg.agentId ? aside.agents.find((a) => a.id === msg.agentId) : undefined;
-      const contextMode = msg.agentId ? aside.aside.advisors[msg.agentId]?.contextMode : undefined;
-      draftStore.handleAsideSingleQuote({
-        parentWorkspaceId: ws.id,
-        asideId: aside.id,
-        anchorMessageId: aside.aside.anchorMessageId,
-        anchorPreview: aside.aside.anchor.content,
-        agentName: advisor?.name ?? "Advisor",
-        agentAvatar: advisor?.avatar,
-        agentColor: advisor?.color,
-        contextMode,
-        msg,
-      });
+      const contextMode = msg.agentId ? aside.aside?.advisors[msg.agentId]?.contextMode : undefined;
+      quoteAside(
+        aside,
+        [
+          {
+            workspaceId: aside.id,
+            messageId: msg.id,
+            agentId: msg.agentId,
+            agentName: advisor?.name ?? "Advisor",
+            agentAvatar: advisor?.avatar,
+            agentColor: advisor?.color,
+            contextMode,
+            content: msg.content,
+          },
+        ],
+        false,
+      );
     },
-    [draftStore],
+    [quoteAside],
   );
 
   const handleQuoteAsideBundle = useCallback(
-    (aside: Workspace, sources: AsideQuoteSource[]) => {
-      const ws = activeWsRef.current;
-      if (!ws || !aside.aside) return;
-      draftStore.handleAsideBundleQuote({
-        parentWorkspaceId: ws.id,
-        asideId: aside.id,
-        anchorMessageId: aside.aside.anchorMessageId,
-        anchorPreview: aside.aside.anchor.content,
-        sources,
-      });
+    (aside: Workspace, [first, ...rest]: AsideQuoteSource[]) => {
+      if (first) quoteAside(aside, [first, ...rest], true);
+    },
+    [quoteAside],
+  );
+
+  const handleCancelQueued = useCallback(
+    (msg: Message) => {
+      const workspaceId = activeWsRef.current?.id;
+      if (workspaceId && selectedWsId.current === workspaceId)
+        draftStore.onCancelQueued(workspaceId, msg);
+    },
+    [draftStore, selectedWsId],
+  );
+
+  const composerHasDraft = useCallback(() => {
+    const target = draftStore.getSnapshot().target;
+    return target !== null && draftStore.composerHasDraft(target);
+  }, [draftStore]);
+
+  const handleExitAsideScope = useCallback(
+    (asideId: string) => {
+      const target = draftStore.getSnapshot().target;
+      if (target && scopedAsideIdRef.current === asideId) return draftStore.exitAsideScope(target);
     },
     [draftStore],
   );
@@ -755,9 +817,11 @@ export const WorkspaceView = memo(function WorkspaceView({
   // Merely having the session open does not read a result below the reader.
   const attended = usePageAttended();
   const activeUnread = activeWs?.unread ?? 0;
+  const resolvedWorkspaceId = activeWs?.id;
   useEffect(() => {
     if (
-      activeWsId &&
+      resolvedWorkspaceId &&
+      selectedWsId.current === resolvedWorkspaceId &&
       activeLoaded &&
       activeUnread > 0 &&
       attended &&
@@ -765,10 +829,11 @@ export const WorkspaceView = memo(function WorkspaceView({
       !boardProjectId &&
       isFollowingTail()
     ) {
-      client.markSeen(activeWsId);
+      client.markSeen(resolvedWorkspaceId);
     }
   }, [
-    activeWsId,
+    resolvedWorkspaceId,
+    selectedWsId,
     activeLoaded,
     activeUnread,
     attended,
@@ -1064,7 +1129,7 @@ export const WorkspaceView = memo(function WorkspaceView({
                                           asideAnchored={draftAnchorMessageId === msg.id}
                                           hasReply={repliedInputIds.has(msg.id)}
                                           onStartingRow={onStartingRow}
-                                          onQuote={draftStore.handleQuote}
+                                          onQuote={handleQuote}
                                           onAside={!projectSealed ? handleOpenAside : undefined}
                                           workspaceId={activeWs.id}
                                           onJumpToMessage={jumpToMessageInActiveWs}
@@ -1075,7 +1140,7 @@ export const WorkspaceView = memo(function WorkspaceView({
                                           }
                                           onJumpToAside={jumpToAside}
                                           onCancelSubagent={onCancelSubagent}
-                                          onCancelQueued={draftStore.onCancelQueued}
+                                          onCancelQueued={handleCancelQueued}
                                           onSteerQueued={
                                             msg.status === "queued" && connected && snapshotReady
                                               ? client.steerQueued
@@ -1085,7 +1150,7 @@ export const WorkspaceView = memo(function WorkspaceView({
                                             msg.status === "queued" &&
                                             pendingSteers.has(steerKey(activeWs.id, msg.id))
                                           }
-                                          composerHasDraft={draftStore.composerHasDraft}
+                                          composerHasDraft={composerHasDraft}
                                           onLoadDetails={onLoadDetails}
                                           onOpenWorkspace={openWorkspace}
                                           onOpenRaw={openRawView}
@@ -1138,7 +1203,9 @@ export const WorkspaceView = memo(function WorkspaceView({
                                                     : 0
                                                 }
                                                 onEnterScope={handleEnterAsideScope}
-                                                onExitScope={draftStore.exitAsideScope}
+                                                onExitScope={() =>
+                                                  handleExitAsideScope(anchoredAside.id)
+                                                }
                                                 onQuoteSingle={handleQuoteAsideSingle}
                                                 onQuoteBundle={handleQuoteAsideBundle}
                                                 onJumpToMessage={jumpToMessageInActiveWs}

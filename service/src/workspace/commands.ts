@@ -10,8 +10,14 @@ import {
 } from "../config/presets";
 import { clampGeminiEffort } from "../quota/gemini-pools";
 import { CODEX_COMPACT_ARGS_ERROR, hasCompactArguments } from "../session/handle";
-import type { ContextUsage, RunState, SessionConfig, SessionState } from "../session/types";
-import type { AgentEntry, Message } from "./types";
+import type {
+  CommandInfo,
+  ContextUsage,
+  RunState,
+  SessionConfig,
+  SessionState,
+} from "../session/types";
+import type { AgentEntry } from "./types";
 
 export const NO_ACTIVE_SESSION = "No active session — send a message first to start a session.";
 
@@ -53,11 +59,15 @@ export function tryHandleCommand(
     if (backend === "codex") throw new Error(CODEX_COMPACT_ARGS_ERROR);
   }
   if (text === "/usage" || text === "/cost") {
-    return (
-      agent.session
-        .getUsageInfo?.()
-        .then((data) => (data ? formatUsageInfo(data) : NO_ACTIVE_SESSION)) ?? NO_ACTIVE_SESSION
-    );
+    const u = agent.session.usage;
+    if (!u.turns && !u.input_tokens && !u.output_tokens) return NO_ACTIVE_SESSION;
+    return [
+      "## Session Usage",
+      `**Input:** ${u.input_tokens} tokens`,
+      `**Output:** ${u.output_tokens} tokens`,
+      `**Cache read:** ${u.cache_read_tokens} tokens`,
+      ...(u.cost_usd == null ? [] : [`**Cost:** $${u.cost_usd.toFixed(4)}`]),
+    ].join("\n");
   }
   if (text === "/context") {
     return formatContextUsage(ctx.lastContext(agent), agent.info.model);
@@ -339,79 +349,6 @@ export function appliesWhen(agent: AgentEntry, state: RunState): string {
     : "Applies from the next message.";
 }
 
-export function isLegacyLocalCommandReply(input: Message | undefined, reply: Message): boolean {
-  if (
-    input?.kind !== "user" ||
-    input.from ||
-    input.status !== "done" ||
-    reply.status !== "done" ||
-    !reply.turnId ||
-    reply.events?.length !== 0
-  )
-    return false;
-  const prompt = input.content.replace(/(?:^|\s)@\S+\s*/, " ").trim();
-  const hasArgs = (name: string) => prompt === name || prompt.startsWith(`${name} `);
-  // Older local commands wrote adjacent user/reply pairs with no localCommand marker.
-  if (hasArgs("/model"))
-    return /^\*\*.*\*\* (?:runs on|already runs on|moves from|cannot move to|cannot switch models)\b/.test(
-      reply.content,
-    );
-  if (hasArgs("/effort"))
-    return /^(?:Effort (?:levels for|for)|Invalid effort level|\*\*[^\n]+(?:does not support|\nEffort:))/.test(
-      reply.content,
-    );
-  if (hasArgs("/fast"))
-    return /^(?:Fast mode (?:in this session )?for |Usage: `\/fast|\*\*.*\*\* .*does not support fast mode)/.test(
-      reply.content,
-    );
-  if (prompt === "/usage" || prompt === "/cost")
-    return reply.content.startsWith("## Session Usage") || reply.content === NO_ACTIVE_SESSION;
-  if (prompt === "/context")
-    return reply.content.startsWith("## Context Usage") || reply.content === NO_ACTIVE_SESSION;
-  return (
-    hasArgs("/goal") &&
-    /^(?:\/goal is disabled\.|\*\*.*\*\* (?:is pursuing the goal:|has no active goal\.|.*does not support goals))/.test(
-      reply.content,
-    )
-  );
-}
-
-export function formatUsageInfo(data: Record<string, unknown>): string {
-  const lines: string[] = ["## Session Usage"];
-
-  const session = data.session as Record<string, unknown> | undefined;
-  if (session) {
-    const cost = session.total_cost_usd as number | undefined;
-    if (cost != null) lines.push(`**Session cost:** $${cost.toFixed(4)}`);
-    const dur = session.total_duration_ms as number | undefined;
-    if (dur != null) lines.push(`**Duration:** ${Math.round(dur / 1000)}s`);
-    const added = session.total_lines_added as number | undefined;
-    const removed = session.total_lines_removed as number | undefined;
-    if (added != null || removed != null)
-      lines.push(`**Lines:** +${added ?? 0} / -${removed ?? 0}`);
-  }
-
-  const sub = data.subscription_type as string | undefined;
-  if (sub) lines.push(`**Plan:** ${sub}`);
-
-  const rl = data.rate_limits as Record<string, unknown> | undefined;
-  if (rl) {
-    lines.push("", "### Rate Limits");
-    for (const key of ["five_hour", "seven_day"] as const) {
-      const w = rl[key] as Record<string, unknown> | undefined;
-      if (!w) continue;
-      const util = w.utilization as number;
-      const resets = w.resets_at as string | undefined;
-      const label = key === "five_hour" ? "5-hour" : "7-day";
-      const bar = renderBar(util);
-      const resetStr = resets ? ` (resets ${new Date(resets).toLocaleTimeString()})` : "";
-      lines.push(`**${label}:** ${bar} ${util.toFixed(1)}%${resetStr}`);
-    }
-  }
-
-  return lines.join("\n");
-}
-
 export function formatContextUsage(
   context: ContextUsage | null | undefined,
   model: string,
@@ -431,3 +368,28 @@ function renderBar(pct: number): string {
   const filled = Math.max(0, Math.min(20, Math.round(pct / 5)));
   return "█".repeat(filled) + "░".repeat(20 - filled);
 }
+
+export const globalCommands: CommandInfo[] = [
+  {
+    name: "effort",
+    description: "Show or set the model reasoning effort level",
+    argumentHint: "[low|medium|high|xhigh|max|ultra]",
+  },
+  {
+    name: "model",
+    description: "Show or switch the agent's model; the conversation carries over",
+    argumentHint: "[model id]",
+  },
+  {
+    name: "fast",
+    description: "Toggle fast mode (quicker responses, higher usage)",
+    argumentHint: "[on|off]",
+  },
+  {
+    name: "goal",
+    description: "Set, show, or clear a Codex goal the agent keeps working toward",
+    argumentHint: "[objective|show|clear]",
+  },
+  { name: "context", description: "Show context window usage", argumentHint: "" },
+  { name: "usage", description: "Show session token usage and cost", argumentHint: "" },
+].map((command): CommandInfo => ({ ...command, source: "panel" }));

@@ -657,7 +657,7 @@ async function runDeterministicPiScenario() {
       );
     const open = (workspaceId: string) => {
       const since = frames.length;
-      wire({ type: "open_workspace", workspaceId });
+      wire({ type: "load_messages", workspaceId });
       return seen("workspace_messages", (f) => f.workspaceId === workspaceId, since);
     };
     const freshPage = async (id: string) => {

@@ -60,7 +60,6 @@ const wsTelemetry: Record<ClientWsType, WsTelemetry> = {
   search: "caller",
 
   ping: "excluded",
-  open_workspace: "excluded",
   mark_seen: "excluded",
   list_dirs: "excluded",
   load_subagent_trace: "excluded",

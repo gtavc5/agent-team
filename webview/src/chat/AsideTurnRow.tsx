@@ -353,6 +353,9 @@ export function AsideTurnRow({
                               ? (taskId) => onCancelSubagent(aside.id, advisor.id, taskId)
                               : undefined
                           }
+                          onExpand={
+                            onLoadDetails ? () => onLoadDetails(aside.id, msg.id) : undefined
+                          }
                           onLoadDetails={
                             msg.detail === "summary" && onLoadDetails
                               ? () => onLoadDetails(aside.id, msg.id)

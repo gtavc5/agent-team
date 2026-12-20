@@ -43,6 +43,7 @@ export interface TranscriptReadingContext {
   snapshotReady: boolean;
   connectionEpoch: number;
   hasError: boolean;
+  refreshPending?: (wsId: string) => boolean;
   loadMessages: (wsId: string, before?: number, pageSize?: number) => boolean;
   setNotice: (notice: string) => void;
   // Aside targets live outside the root transcript: the shell owns their
@@ -575,7 +576,7 @@ export class TranscriptReader {
       this.rememberPrepend(ws.id, oldest.id);
       this.ctx.loadMessages(ws.id, oldest.timestamp, JUMP_PAGE);
       this.setState({ pendingJump: { ...jump, pages: jump.pages + 1 } });
-    } else {
+    } else if (!this.ctx.refreshPending?.(ws.id)) {
       this.setState({ pendingJump: null });
       if (jump.fromSearch) this.ctx.setNotice("That message is no longer in the history.");
     }

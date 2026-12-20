@@ -85,11 +85,11 @@ const dispatchQueued = (sock: FakeSocket) => receive(sock, queuedUpdate({ status
 
 function boot(
   messages: Message[] = [original, queued],
-  options: { workspaces?: Workspace[]; sendReceipt?: boolean } = {},
+  options: { workspaces?: Workspace[] } = {},
 ) {
   localStorage.setItem("activeWsId", session.id);
-  const { workspaces = [session], sendReceipt = false } = options;
-  const { sock } = mountStateApp(initFrame(workspaces, { sendReceipt }));
+  const { workspaces = [session] } = options;
+  const { sock } = mountStateApp(initFrame(workspaces, {}));
   receive(sock, messagePage(session.id, messages));
   advanceTime(20);
   return { sock };
@@ -118,7 +118,7 @@ function settleSend(sock: FakeSocket, message?: string) {
     : { type: "send_receipt", requestId };
   return flushEffects(() => sock.receive(frame));
 }
-const across = { workspaces: [session, other], sendReceipt: true };
+const across = { workspaces: [session, other] };
 const waitForCancelTimeout = () => flushEffects(() => vi.advanceTimersByTime(10_000));
 
 beforeEach(setupProjectApp);
@@ -209,6 +209,7 @@ describe("picked quote", () => {
 
       vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:source-draft");
       typeDraft("Source draft");
+      fireEvent.click(document.querySelector(".btn-attach")!);
       fireEvent.change(document.querySelector('input[type="file"]')!, {
         target: { files: [new File(["image"], "source.png", { type: "image/png" })] },
       });
@@ -372,7 +373,7 @@ describe("queued message draft restore", () => {
   it.each([false, true])(
     "keeps an edit in the same batch as a cancellation receipt (quote: %s)",
     async (pick) => {
-      const { sock } = boot([original, alternate, queued], { sendReceipt: true });
+      const { sock } = boot([original, alternate, queued], {});
       remove();
       await flushEffects(() => {
         if (pick) pickQuote(alternate);
@@ -394,7 +395,7 @@ describe("queued message draft restore", () => {
   );
 
   it("confirms replacement of a draft and protects it from an older send receipt", async () => {
-    const { sock } = boot([original, queued], { sendReceipt: true });
+    const { sock } = boot([original, queued], {});
     typeDraft();
     await pressEnter();
     remove();

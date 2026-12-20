@@ -354,9 +354,13 @@ export class AntigravityAcpConnection {
     return this.watchdogs.get(sessionId)?.hold() ?? (() => undefined);
   }
 
-  async prompt(request: PromptRequest, signal?: AbortSignal): Promise<PromptResponse> {
+  async prompt(
+    request: PromptRequest,
+    signal?: AbortSignal,
+    onRetryStatus?: (status: string | undefined) => void,
+  ): Promise<PromptResponse> {
     if (signal?.aborted) throw abortError();
-    const pending = this.withProgressWatchdog(request);
+    const pending = this.withProgressWatchdog(request, onRetryStatus);
     if (!signal) return pending;
 
     return new Promise<PromptResponse>((resolve, reject) => {
@@ -490,7 +494,10 @@ export class AntigravityAcpConnection {
     });
   }
 
-  private async withProgressWatchdog(request: PromptRequest): Promise<PromptResponse> {
+  private async withProgressWatchdog(
+    request: PromptRequest,
+    onRetryStatus?: (status: string | undefined) => void,
+  ): Promise<PromptResponse> {
     if (this.watchdogs.has(request.sessionId)) {
       throw new AntigravityAcpError(
         "invalid_input",
@@ -524,7 +531,7 @@ export class AntigravityAcpConnection {
         }),
       );
       void this.close().catch(() => undefined);
-    });
+    }, onRetryStatus);
     this.watchdogs.set(request.sessionId, watchdog);
     this.exhaustion.set(request.sessionId, exhaustion);
     watchdog.arm();

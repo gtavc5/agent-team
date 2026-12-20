@@ -16,7 +16,7 @@ import type {
   GitInfo,
   HostInfo,
   IssueModules,
-  MessageImage,
+  MessageAttachment,
   MessageQuote,
   MessageStatus,
   ModelOption,
@@ -40,7 +40,6 @@ export type ClientWsMessage =
   | { type: "ping" }
   | { type: "refresh_quota"; force?: boolean; providers?: string[] }
   | { type: "recheck_codex_auth" }
-  | { type: "open_workspace"; workspaceId: string; before?: number | null; limit?: number }
   | { type: "load_messages"; workspaceId: string; before?: number | null; limit?: number }
   | { type: "load_message_details"; workspaceId: string; messageId: string }
   | ({ type: "load_subagent_trace"; requestId: number } & TraceTarget & TraceWindow)
@@ -69,7 +68,6 @@ export type ClientWsMessage =
       type: "create_project";
       name?: string;
       root?: string | null;
-      path?: string | null;
       model?: string;
       cwd?: string;
     }
@@ -105,7 +103,6 @@ export type ClientWsMessage =
       workspaceId: string;
       agentId: string;
       effort: string;
-      requestId?: string;
     }
   | { type: "remove_agent"; workspaceId: string; agentId: string }
   | {
@@ -113,7 +110,8 @@ export type ClientWsMessage =
       workspaceId: string;
       content: string;
       target?: string;
-      images?: MessageImage[];
+      images?: MessageAttachment[];
+      files?: MessageAttachment[];
       quote?: MessageQuote;
       requestId?: string;
     }
@@ -154,8 +152,7 @@ export type ClientWsMessage =
     }
   | {
       type: "aside_invite";
-      asideId?: string;
-      workspaceId?: string;
+      asideId: string;
       advisor: AsideAdvisorSpec;
       requestId?: string;
     }
@@ -167,7 +164,6 @@ const CLIENT_WS_TYPE_LIST: readonly ClientWsType[] = [
   "ping",
   "refresh_quota",
   "recheck_codex_auth",
-  "open_workspace",
   "load_messages",
   "load_message_details",
   "load_subagent_trace",
@@ -216,10 +212,6 @@ export function isClientWsType(value: unknown): value is ClientWsType {
 export interface InitConfigPayload {
   presets?: AgentPreset[];
   user?: UserProfile;
-  models: ModelOption[];
-  codexAuth?: CodexAuthState | null;
-  commands?: CommandInfo[];
-  hosts?: Record<string, { label: string; type: "local" }>;
   telemetryEnabled?: boolean;
 }
 
@@ -256,14 +248,13 @@ export interface MessageDoneFrame {
 
 export interface InitFrame {
   type: "init";
-  sendReceipt?: boolean;
   quota?: QuotaState;
   buildId?: string;
   workspaces?: WireWorkspaceInfo[];
   asides?: WireWorkspaceInfo[];
-  models?: ModelOption[];
+  models: ModelOption[];
   codexAuth?: CodexAuthState | null;
-  commands?: CommandInfo[];
+  globalCommands?: CommandInfo[];
   commandsByAgent?: CommandsByAgent;
   extensionUi?: ExtensionUiSnapshot[];
   pendingDialogs?: UiDialogRequest[];
@@ -295,8 +286,6 @@ export type ServerWsMessage =
   | { type: "project_deleted"; projectId: string }
   | { type: "project_issues"; projectId: string; modules: IssueModules }
   | { type: "project_updated"; project: WireProjectInfo }
-  | { type: "hosts_update"; hosts: HostInfo[] }
-  | { type: "commands_update"; commands: CommandInfo[] }
   | {
       type: "agent_commands_update";
       workspaceId: string;
@@ -355,15 +344,6 @@ export type ServerWsMessage =
       id: string;
       runAt: number;
     }
-  | {
-      type: "set_effort_result";
-      workspaceId: string;
-      agentId?: string;
-      effort?: string;
-      requestId: string;
-      ok: boolean;
-      error?: string;
-    }
   | TracePage
   | { type: "search_results"; query: string; hits: SearchHit[] }
   | { type: "dirs"; prefix: string; dirs: string[] }
@@ -398,8 +378,6 @@ const SERVER_WS_TYPE_LIST: readonly ServerWsType[] = [
   "project_deleted",
   "project_issues",
   "project_updated",
-  "hosts_update",
-  "commands_update",
   "agent_commands_update",
   "identities_update",
   "models_update",
@@ -424,7 +402,6 @@ const SERVER_WS_TYPE_LIST: readonly ServerWsType[] = [
   "steer_queued_result",
   "send_receipt",
   "schedule_created",
-  "set_effort_result",
   "subagent_trace_page",
   "search_results",
   "dirs",
@@ -446,7 +423,7 @@ export function isServerWsMessage(value: unknown): value is ServerWsMessage {
   const type = value.type as ServerWsType;
   switch (type) {
     case "init":
-      return isRecord(value.config) && Array.isArray(value.config.models);
+      return isRecord(value.config) && Array.isArray(value.models);
     case "telemetry_config":
       return typeof value.telemetryEnabled === "boolean";
     case "workspace_updated":
@@ -473,10 +450,6 @@ export function isServerWsMessage(value: unknown): value is ServerWsMessage {
       return typeof value.projectId === "string" && Array.isArray(value.modules);
     case "project_updated":
       return isRecord(value.project) && typeof value.project.id === "string";
-    case "hosts_update":
-      return Array.isArray(value.hosts);
-    case "commands_update":
-      return Array.isArray(value.commands);
     case "agent_commands_update":
       return (
         typeof value.workspaceId === "string" &&
@@ -565,12 +538,6 @@ export function isServerWsMessage(value: unknown): value is ServerWsMessage {
       return value.requestId !== undefined;
     case "schedule_created":
       return typeof value.runAt === "number";
-    case "set_effort_result":
-      return (
-        typeof value.workspaceId === "string" &&
-        typeof value.requestId === "string" &&
-        typeof value.ok === "boolean"
-      );
     case "subagent_trace_page":
       return typeof value.requestId === "number" && Array.isArray(value.events);
     case "search_results":
@@ -614,10 +581,10 @@ function parseMessageQuote(raw: unknown): MessageQuote | null {
   };
 }
 
-function parseImages(raw: unknown): MessageImage[] | undefined | null {
+function parseAttachments(raw: unknown): MessageAttachment[] | undefined | null {
   if (raw === undefined) return undefined;
   if (!Array.isArray(raw)) return null;
-  const images: MessageImage[] = [];
+  const images: MessageAttachment[] = [];
   for (const item of raw) {
     if (!isRecord(item) || typeof item.name !== "string" || typeof item.url !== "string") {
       return null;
@@ -672,7 +639,6 @@ export function parseClientWsMessage(raw: Record<string, unknown>): ParseClientW
       };
     }
 
-    case "open_workspace":
     case "load_messages": {
       if (typeof raw.workspaceId !== "string") {
         return { ok: false, error: `Invalid ${type} payload` };
@@ -795,7 +761,7 @@ export function parseClientWsMessage(raw: Record<string, unknown>): ParseClientW
       if (raw.cwd !== undefined && typeof raw.cwd !== "string") {
         return { ok: false, error: "Invalid cwd: expected a directory path" };
       }
-      const pathInput = raw.root === undefined ? raw.path : raw.root;
+      const pathInput = raw.root;
       if (pathInput !== null && typeof pathInput !== "string") {
         return { ok: false, error: "Invalid project root: expected a directory path" };
       }
@@ -805,7 +771,6 @@ export function parseClientWsMessage(raw: Record<string, unknown>): ParseClientW
           type,
           ...(optString(raw.name) !== undefined ? { name: optString(raw.name) } : {}),
           ...(raw.root !== undefined ? { root: raw.root as string | null } : {}),
-          ...(raw.path !== undefined ? { path: raw.path as string | null } : {}),
           ...(optString(raw.model) !== undefined ? { model: optString(raw.model) } : {}),
           ...(raw.cwd !== undefined ? { cwd: raw.cwd } : {}),
         },
@@ -932,9 +897,6 @@ export function parseClientWsMessage(raw: Record<string, unknown>): ParseClientW
           workspaceId: raw.workspaceId,
           agentId: raw.agentId,
           effort: raw.effort,
-          ...(optString(raw.requestId) !== undefined
-            ? { requestId: optString(raw.requestId) }
-            : {}),
         },
       };
     }
@@ -951,7 +913,16 @@ export function parseClientWsMessage(raw: Record<string, unknown>): ParseClientW
       if (typeof raw.workspaceId !== "string" || typeof raw.content !== "string") {
         return { ok: false, error: "Invalid send_message payload" };
       }
-      const images = parseImages(raw.images);
+      const files = parseAttachments(raw.files);
+      if (
+        files === null ||
+        files?.some(
+          (f) =>
+            !f.name.trim() || !/^uploads\/file-\d+-[a-f0-9]{32}(?:\.[a-z0-9]{1,16})?$/.test(f.url),
+        )
+      )
+        return { ok: false, error: "Invalid file attachment" };
+      const images = parseAttachments(raw.images);
       if (images === null) {
         return { ok: false, error: "Invalid images" };
       }
@@ -969,6 +940,7 @@ export function parseClientWsMessage(raw: Record<string, unknown>): ParseClientW
           content: raw.content,
           ...(optString(raw.target) !== undefined ? { target: optString(raw.target) } : {}),
           ...(images !== undefined ? { images } : {}),
+          ...(files?.length ? { files } : {}),
           ...(quote ? { quote } : {}),
           ...(optString(raw.requestId) !== undefined
             ? { requestId: optString(raw.requestId) }
@@ -1158,12 +1130,7 @@ export function parseClientWsMessage(raw: Record<string, unknown>): ParseClientW
     }
 
     case "aside_invite": {
-      const targetAsideId =
-        typeof raw.asideId === "string"
-          ? raw.asideId
-          : typeof raw.workspaceId === "string"
-            ? raw.workspaceId
-            : "";
+      const targetAsideId = optString(raw.asideId);
       const advisor = parseAsideAdvisorSpec(raw.advisor);
       if (!targetAsideId || !advisor) {
         return { ok: false, error: "Invalid aside_invite payload" };

@@ -813,15 +813,6 @@
   font-size: var(--fs-meta);
   color: var(--text-secondary);
 }
-.bn-notice {
-  margin: 10px 16px 0;
-  padding: 6px 10px;
-  font-size: var(--fs-meta);
-  color: var(--warning);
-  border: 1px solid color-mix(in srgb, var(--warning) 35%, transparent);
-  border-radius: var(--radius);
-  background: var(--warning-soft);
-}
 .bn-body {
   flex: 1;
   min-height: 0;

@@ -73,7 +73,8 @@ export async function startReplay(dispatch: (msg: ServerWsMessage) => void): Pro
         messagesLoaded: true,
       },
     ],
-    config: { presets: [], models: [], commands: [], hosts: {} },
+    config: { presets: [] },
+    models: [],
     hosts: [],
   });
 

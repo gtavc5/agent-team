@@ -10,17 +10,19 @@ interface IconTable {
   folders: Record<string, number>;
 }
 const TABLE = table as IconTable;
+const lookup = (items: Record<string, number>, key: string) =>
+  Object.hasOwn(items, key) ? items[key] : undefined;
 
 // The icon vscode-icons gives a file or folder in VS Code: a file by its
 // name, its longest extension, its language (folded into both by
 // scripts/dev/vscode-icons.ts), else the default one; a folder by its name.
 export function fileIconName(name: string, dir = false): string {
   const base = (name.replace(/\/+$/, "").split("/").pop() ?? name).toLowerCase();
-  if (dir) return TABLE.icons[TABLE.folders[base] ?? TABLE.folder];
-  let i: number | undefined = TABLE.names[base];
+  if (dir) return TABLE.icons[lookup(TABLE.folders, base) ?? TABLE.folder];
+  let i: number | undefined = lookup(TABLE.names, base);
   const parts = base.split(".");
   for (let k = 1; i === undefined && k < parts.length; k++)
-    i = TABLE.exts[parts.slice(k).join(".")];
+    i = lookup(TABLE.exts, parts.slice(k).join("."));
   return TABLE.icons[i ?? TABLE.file];
 }
 

@@ -58,7 +58,7 @@ export function languageFor(path: string): string | null {
   const name = path.split(/[\\/]/).pop() ?? "";
   if (/^(GNU)?makefile$/i.test(name)) return "makefile";
   const ext = name.includes(".") ? name.split(".").pop()!.toLowerCase() : "";
-  return LANG_BY_EXT[ext] ?? null;
+  return Object.hasOwn(LANG_BY_EXT, ext) ? LANG_BY_EXT[ext] : null;
 }
 
 export function CodeView({

@@ -1,8 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, fireEvent, waitFor, act } from "@testing-library/react";
-import { FilesPanel, type FileRoot } from "../src/panels/FilesPanel";
+import { FilesPanel, fileRoots, type FileRoot } from "../src/panels/FilesPanel";
 import type { FileView } from "../src/panels/fileJson";
-import { fileRoots } from "../src/panels/scope";
+import { fileIconName } from "../src/panels/FileIcon";
+import { languageFor } from "../src/panels/CodeView";
 import { FileOpenContext, linkFileRef, parseFileRef } from "../src/ui/fileRef";
 import { MdBlock } from "../src/chat/markdown";
 import type { Workspace } from "../src/domain/client";
@@ -269,4 +270,11 @@ describe("file references in replies", () => {
     const { container } = md("Fixed in `service/src/index.ts:1182`.");
     expect(container.querySelector(".file-ref")).toBeNull();
   });
+});
+
+it("uses plain file and folder fallbacks for prototype names", () => {
+  expect(fileIconName("constructor")).toBe(fileIconName("unknown-file"));
+  expect(fileIconName("a.constructor")).toBe(fileIconName("unknown-file"));
+  expect(fileIconName("constructor", true)).toBe(fileIconName("unknown-folder", true));
+  expect(languageFor("a.constructor")).toBeNull();
 });
