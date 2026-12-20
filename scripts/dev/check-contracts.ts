@@ -4,6 +4,7 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 import Markdown, { type ExtraProps } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { REPO_ROOT } from "./script-paths.mjs";
+import { ImportBoundaries } from "./import-boundaries.ts";
 import { importSpecifiers, parseSource, resolveSource } from "./source-syntax.ts";
 
 type Element = NonNullable<ExtraProps["node"]>;
@@ -99,7 +100,7 @@ function checkImportLayers(
   layers: readonly (readonly string[])[],
   rootOwner: string,
 ) {
-  const sources = globSync("**/*.{ts,tsx,mts,cts,js,mjs,cjs}", { cwd: root });
+  const sources = globSync("**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}", { cwd: root });
   const files = new Set(sources.map((file) => resolve(root, file)));
   const done = new Set<string>();
   const active = new Set<string>();
@@ -115,7 +116,9 @@ function checkImportLayers(
     if (rank < 0) throw Error("Unknown subsystem: " + file);
     for (const specifier of importSpecifiers(file, readFileSync(file, "utf8"))) {
       const dep = resolveSource(file, specifier);
-      if (!dep || !files.has(dep)) continue;
+      if (!dep) continue;
+      boundaries.add(file, dep);
+      if (!files.has(dep)) continue;
       if (owner(file) !== owner(dep) && level(dep) >= rank) throw Error(file + " imports " + dep);
       visit(dep);
     }
@@ -227,8 +230,11 @@ function checkFontAssets() {
   }
 }
 
+const boundaries = new ImportBoundaries(REPO_ROOT);
 checkGuides();
+checkImportLayers(resolve(REPO_ROOT, "shared"), [["shared"]], "shared");
 checkServiceLayers();
 checkWebviewLayers();
+boundaries.check();
 checkTelemetryActions();
 checkFontAssets();

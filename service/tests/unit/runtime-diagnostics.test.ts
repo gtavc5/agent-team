@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { setGlobalProxyFromEnv } from "node:http";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import { login } from "../../src/acp-provider/constants";
+import { login } from "../../src/acp-provider/primitives/constants";
 import { loadConfig } from "../../src/config/config";
 import { doctor } from "../../src/server/doctor";
 import { formatReport, serviceReport } from "../../src/server/diagnostics";
@@ -90,7 +90,7 @@ it("diagnoses blocked uploads without replacing the file", () => {
 
 it("warns about stale ACP binary config without exposing it or overriding agy", () => {
   const dir = base(
-    '[server.proxy]\nhttps_proxy="http://user:supersecret@proxy"\n[pi.acp]\nbinary="private-supersecret-command"\npermissions="auto_edit"\nruntime_updates="notify"',
+    '[server.proxy]\nhttps_proxy="http://user:supersecret@proxy"\n[pi.acp]\nbinary="private-supersecret-command"\npermissions="auto_edit"',
   );
   const agy = stubAgy(dir);
   for (const [key, value] of Object.entries({ ...agy, HOME: dir, USERPROFILE: dir }))
@@ -106,7 +106,6 @@ it("warns about stale ACP binary config without exposing it or overriding agy", 
   );
   expect(report.facts).toMatchObject({
     acpPermissions: { value: "auto_edit" },
-    acpRuntimeUpdates: { value: "notify" },
     HTTPS_PROXY: { source: "config.toml: server.proxy.https_proxy" },
     acpRuntime: { value: agy.YAAT_AGY_BIN },
     acpReadiness: { value: "ready" },

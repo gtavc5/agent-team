@@ -9,10 +9,7 @@ import type { HostSessionHandle } from "../../src/session/handle";
 import { createPiBranchedSession, resolvePiForkLeaf } from "../../src/session/pi-storage";
 import type { PromptEnvelope as PE } from "../../src/session/types";
 import { yaatLayout } from "../../src/storage/layout";
-import {
-  buildAsidePrompt,
-  formatAsideTranscriptForHandoff,
-} from "../../src/workspace/aside-context";
+import { buildAsidePrompt } from "../../src/workspace/aside-context";
 import { wireMessage } from "../../src/workspace/summary";
 import type { AgentInfo, Message } from "../../src/workspace/types";
 import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
@@ -71,7 +68,6 @@ function sendAside(hub: AsideHub, content: string, opts: SendAsideOpts = {}) {
 type ForkFakeSession = FakeSession & { envelopes: PE[] };
 type SpecExtra = Partial<AdvisorSpec>;
 const MODELS = ["mock/test", "mock/other"].map((id) => ({ id, label: id, backend: "pi" as const }));
-const PI_CFG = { backend: "pi" } as never;
 const QUIET = { announce: false };
 /** Parent whose lead Pi agent is parked at a real JSONL leaf (its anchor reply). */
 function makeForkFamily(opts: { uploadsDir?: string } = {}) {
@@ -526,76 +522,6 @@ describe("aside fork creation (happy paths)", () => {
     const [ok1Adv] = [...ok1Aside.agents.values()];
     expect(readPiFile(ok1Adv.session.getState().sessionFile!)[0].yaatInheritedEndId).toBe("a-ok-1");
   });
-  it("counts a name-claimed preset model toward the guest pool in AsideHub", async () => {
-    const f = makeForkFamily();
-    f.parentAgent.name = "Perseus";
-    const models = [
-      "mock/test",
-      "mock/preset-claimed",
-      "mock/guest-2",
-      "mock/guest-3",
-      "mock/guest-4",
-    ].map((id) => ({ id, label: id, backend: "pi" as const }));
-    const hub = new AsideHub({
-      baseDir: f.instance,
-      uploadsDir: "/tmp",
-      registry: f.registry,
-      config: () => ({
-        presets: [{ name: "Perseus", avatar: "p", color: "#222", model: "mock/preset-claimed" }],
-      }),
-      piConfig: () => ({}),
-      models: () => models,
-      hostRegistry: f.hosts,
-      residency: {
-        load: () => true,
-        schedule: vi.fn(),
-        flush: vi.fn(),
-        saveIndex: vi.fn(),
-      } as never,
-      wsHub: { broadcastUI: vi.fn() } as never,
-      isProjectSealed: () => false,
-      makeCallbacks: () => ({ ...workspaceCallbacks }),
-      listInfo: (w: Workspace) => w.getInfo(false),
-      unarchiveWorkspace: () => true,
-    } as never);
-    const { aside } = await sendAside(hub, "first", {
-      advisors: [advisorSpec("mock/preset-claimed", { carryForward: false })],
-    });
-    const [claimed] = [...aside.agents.values()];
-    expect(claimed.info.name).not.toBe("Perseus");
-    await hub.inviteAdvisor(aside.id, advisorSpec("mock/guest-2", { carryForward: false }));
-    await hub.inviteAdvisor(aside.id, advisorSpec("mock/guest-3", { carryForward: false }));
-    await expect(
-      hub.inviteAdvisor(aside.id, advisorSpec("mock/guest-4", { carryForward: false })),
-    ).rejects.toThrow(/Aside guest limit \(3\) reached/);
-    // Primary/lead model still fits in its dedicated 0/1 seat alongside 3 guests (total 4).
-    await hub.inviteAdvisor(aside.id, advisorSpec("mock/test", { carryForward: false }));
-    expect(aside.agents.size).toBe(4);
-  });
-  it("resolves persona to anchored author for fork, fresh send, and invites", async () => {
-    const setup = () => {
-      const f = makeForkFamily();
-      f.parentAgent.name = "Laffey";
-      const al = f.parent.addAgent("Allen", "mock/test", "a.jpg", "#ccc", PI_CFG, QUIET);
-      Object.assign(f.sessions.get(al.id)!, { sessionId: f.sessionId, sessionFile: f.sessionFile });
-      f.anchorMsg.agentId = al.id;
-      return { f, al };
-    };
-    const first = (ws: Workspace) => [...ws.agents.values()][0].info;
-    const s1 = setup();
-    const { aside: a1 } = await sendAside(s1.f.hub, "fork allen", { advisors: [s1.f.forkSpec()] });
-    expect(a1.aside!.advisors[first(a1).id].forkedFrom?.agentId).toBe(s1.al.id);
-    const s2 = setup();
-    const { aside: a2 } = await sendAside(s2.f.hub, "fresh", {
-      advisors: [advisorSpec("mock/test")],
-    });
-    expect(first(a2).name).toBe("Allen");
-    const s4 = setup();
-    const { aside: a4 } = await sendAside(s4.f.hub, "seed", { advisors: [freshOther()] });
-    const { agent: i2 } = await s4.f.hub.inviteAdvisor(a4.id, s4.f.forkSpec());
-    expect(a4.aside!.advisors[i2.id].forkedFrom?.agentId).toBe(s4.al.id);
-    expect(i2.name).toBe("Allen");
-  });
 });
 type Setup = (f: Fam) => unknown;
 type Advisors = (f: Fam) => AdvisorSpec[];
@@ -1022,44 +948,13 @@ describe("resolvePiForkLeaf", () => {
       preview: f.anchorMsg.content,
     });
 
-    // Seed an advisor reply, then quote that reply back inside the same aside.
-    advSession.isRunning = false;
     const replyMsg = testMsg("r-adv-1", "Advisor detailed finding", 500, {
       agentId: advId,
       replyTo: firstUserMsg.id,
     });
     aside.messages.push(replyMsg);
-    frame(router, {
-      type: "aside_send",
-      content: "Double-check that part",
-      targetAgentIds: [advId],
-      quote: {
-        messageId: replyMsg.id,
-        workspaceId: aside.id,
-        asideId: aside.id,
-        anchorMessageId: f.anchorMsg.id,
-        agentId: advId,
-        content: "stale preview",
-      },
-      requestId: "q-aside",
-    });
-    expect(await resultOf(sendJson, "q-aside")).toMatchObject({ ok: true, asideId: aside.id });
-    expect(advSession.envelopes[1].text).toContain(
-      `[Quoted from ${f.parentAgent.name}]:\nAdvisor detailed finding`,
-    );
-    const secondUserMsg = aside.messages.find(
-      (m) => m.kind === "user" && m.content === "Double-check that part",
-    )!;
-    expect(secondUserMsg.forwardRef).toMatchObject({
-      messageId: replyMsg.id,
-      workspaceId: aside.id,
-      asideId: aside.id,
-      anchorMessageId: f.anchorMsg.id,
-      fromAgent: f.parentAgent.name,
-      preview: "Advisor detailed finding",
-    });
 
-    // Queued aside turn keeps `quote` so prepareAsideDispatch rebuilds the full quote block.
+    // Rebuild the queued prompt from the authoritative reply, not the client preview.
     advSession.isRunning = true;
     frame(router, {
       type: "aside_send",
@@ -1091,48 +986,10 @@ describe("resolvePiForkLeaf", () => {
     expect(rebuilt.text).toContain("Queued follow-up");
     advSession.isRunning = false;
 
-    // Review P1 #1: Full quoted passage (>120 chars) survives immediate & queued settle,
-    // is stripped on wire, and reaches later advisors + handoff transcripts intact after reload.
+    // Preserve the full private quote after settlement clears the dispatch fields.
     const longQuote = `${"A".repeat(140)} SENTINEL_BEYOND_120`;
     const longMainMsg = testMsg("m-long", longQuote, 600, { agentId: f.parentAgent.id });
     f.parent.messages.push(longMainMsg);
-    frame(router, {
-      type: "aside_send",
-      content: "Review long quote",
-      targetAgentIds: [advId],
-      quote: {
-        messageId: longMainMsg.id,
-        workspaceId: WS_PARENT,
-        agentId: f.parentAgent.id,
-        content: "short",
-      },
-      requestId: "q-long-imm",
-    });
-    expect(await resultOf(sendJson, "q-long-imm")).toMatchObject({ ok: true, asideId: aside.id });
-    const longImmMsg = aside.messages.find(
-      (m) => m.kind === "user" && m.content === "Review long quote",
-    )!;
-    expect(longImmMsg.asideQuote?.content).toContain("SENTINEL_BEYOND_120");
-    expect("asideQuote" in wireMessage(longImmMsg)).toBe(false);
-    // Settle the immediate turn as accepted, simulate persisted reload via JSON round-trip, and invite advisor B.
-    longImmMsg.status = "done";
-    const reloadedMessages = JSON.parse(JSON.stringify(aside.messages)) as Message[];
-    const { agent: advB } = await f.hub.inviteAdvisor(aside.id, advisorSpec("mock/peer-a"));
-    const agentMap = new Map<string, AgentInfo>(
-      [...aside.agents.entries()].map(([id, entry]) => [id, entry.info]),
-    );
-    const laterPrompt = buildAsidePrompt({
-      aside: aside.aside!,
-      messages: reloadedMessages,
-      agents: agentMap,
-      targetAgentId: advB.id,
-      userText: "Your take?",
-    });
-    expect(laterPrompt.prompt).toContain("SENTINEL_BEYOND_120");
-    const handoff = formatAsideTranscriptForHandoff(aside.aside!, reloadedMessages, agentMap);
-    expect(handoff).toContain("SENTINEL_BEYOND_120");
-
-    // Queued long quote keeps asideQuote even after settling clears msg.quote.
     advSession.isRunning = true;
     frame(router, {
       type: "aside_send",
@@ -1151,11 +1008,16 @@ describe("resolvePiForkLeaf", () => {
       (m) => m.kind === "user" && m.content === "Queued long quote",
     )!;
     expect(longQueuedMsg.status).toBe("queued");
-    expect(longQueuedMsg.asideQuote?.content).toContain("SENTINEL_BEYOND_120");
+    expect(longQueuedMsg.asideQuote?.content).toBe(longQuote);
+    expect("asideQuote" in wireMessage(longQueuedMsg)).toBe(false);
     advSession.isRunning = false;
     delete longQueuedMsg.quote;
     longQueuedMsg.status = "done";
     const postSettleReloaded = JSON.parse(JSON.stringify(aside.messages)) as Message[];
+    const { agent: advB } = await f.hub.inviteAdvisor(aside.id, advisorSpec("mock/peer-a"));
+    const agentMap = new Map<string, AgentInfo>(
+      [...aside.agents.entries()].map(([id, entry]) => [id, entry.info]),
+    );
     const postSettlePrompt = buildAsidePrompt({
       aside: aside.aside!,
       messages: postSettleReloaded,

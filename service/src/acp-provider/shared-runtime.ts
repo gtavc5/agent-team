@@ -1,7 +1,7 @@
 import type { Provider } from "@earendil-works/pi-ai";
 
-import { loadConfig } from "./config";
-import { PACKAGE_VERSION } from "./constants";
+import { loadConfig } from "./primitives/config";
+import { PACKAGE_VERSION } from "./primitives/constants";
 import { createAntigravityProvider } from "./provider";
 import { AntigravityRuntime, type AntigravityConnectionFactory } from "./runtime";
 

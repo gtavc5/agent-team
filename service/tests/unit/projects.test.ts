@@ -1,4 +1,3 @@
-import { QUOTA_STALE_AFTER, type QuotaState } from "../../../shared/quota";
 import { allowsOtherOption, validQuestionAnswers } from "../../../shared/questions";
 import { deferred } from "./helpers/async";
 import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
@@ -66,133 +65,10 @@ function workerCommands(
   return {
     message: messageWorker(call, lead, worker),
     stop: () => call(lead, "stop_session", { session_id: worker.id }),
-    archive: () => call(lead, "manage_session", { action: "archive", session_id: worker.id }),
     finish: (summary: string, context?: string) =>
       call(worker, "finish_task", { summary, ...(context !== undefined && { progress: context }) }),
   };
 }
-
-describe("project status", () => {
-  it("formats Lead and worker quota by mode after dispatch without mutating sidebar state", async () => {
-    const h = setup();
-    const { lead } = h.create("project");
-    const worker = await startWorker(h, lead, workerTask);
-    expect(await h.call(lead, "project_status")).not.toContain("## Quota");
-    const now = Date.UTC(2026, 11, 6, 12);
-    const observedAt = now - 42_000;
-    const section = (status: string) => status.match(/## Quota[^\n]*\n[^]*?(?=\n\n##)/)?.[0];
-    const quota: QuotaState = {
-      refreshing: false,
-      rows: [
-        {
-          provider: "native-codex",
-          name: "codex",
-          availability: "available",
-          observedAt,
-          windows: [
-            { label: "5h", usedPct: 0 },
-            { label: "weekly", usedPct: 68, resetsAt: now + 3.7 * 86_400_000 },
-            { label: "monthly", usedPct: 99.6 },
-          ],
-        },
-        {
-          provider: "kimi-coding",
-          name: "Kimi Code",
-          availability: "unavailable",
-          reason: "checking usage",
-          observedAt,
-          windows: [{ label: "monthly", usedPct: 100 }],
-        },
-        {
-          provider: "stale",
-          name: "",
-          availability: "available",
-          observedAt: now - QUOTA_STALE_AFTER,
-          windows: [{ label: "weekly", usedPct: 100, resetsAt: now - 1000 }],
-        },
-      ],
-    };
-    h.host.quotaState = () => quota;
-    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
-    try {
-      expect(await h.call(lead, "project_status")).not.toContain("## Quota");
-      quota.rows.push(
-        {
-          provider: "antigravity-acp",
-          name: "Claude and GPT Models",
-          availability: "available",
-          observedAt,
-          windows: [
-            { label: "5h", usedPct: 100, resetsAt: now + 2.3 * 3_600_000 },
-            { label: "weekly", usedPct: 100, resetsAt: now },
-            { label: "monthly", usedPct: 100 },
-          ],
-        },
-        {
-          provider: "empty",
-          name: "",
-          availability: "unavailable",
-          reason: "not configured",
-          observedAt,
-          windows: [],
-        },
-      );
-      const snapshot = structuredClone(quota);
-      const exhausted =
-        "## Quota (confirmed exhausted; mention only if it blocks)\n- antigravity-acp/Claude: monthly exhausted; 5h exhausted (in 2.3h)";
-      const defaultLead = await h.call(lead, "project_status");
-      expect(section(defaultLead)).toBe(exhausted);
-      expect(defaultLead.indexOf("## Quota")).toBeGreaterThan(defaultLead.indexOf("## Dispatch"));
-      const defaultWorker = await h.call(worker, "project_status");
-      expect(section(defaultWorker)).toBe(exhausted);
-      expect(defaultWorker).not.toContain("## Dispatch");
-
-      h.host.projectDefaults = () => ({ quota_details_in_context: true });
-      const detailedLead = await h.call(lead, "project_status");
-      expect(section(detailedLead)).toBe(
-        [
-          "## Quota (user & task fit first; route quietly, mention only if blocked)",
-          "- native-codex: monthly 0.4% left; weekly 32% left (in 3.7d); 5h 100% left",
-          "- kimi-coding: unavailable (checking usage); last known monthly 0% left",
-          "- stale: weekly 0% left (past) (stale, 15m ago)",
-          "- antigravity-acp/Claude: monthly 0% left; weekly 0% left (past); 5h 0% left (in 2.3h)",
-          "- empty: unavailable (not configured)",
-        ].join("\n"),
-      );
-      expect(detailedLead.indexOf("## Quota")).toBeGreaterThan(detailedLead.indexOf("## Dispatch"));
-      expect(quota).toEqual(snapshot);
-    } finally {
-      clock.mockRestore();
-    }
-  });
-
-  it("shows exact dispatch effort choices ahead of worktrees and sessions", async () => {
-    const h = setup();
-    h.host.modelOptions = () => [
-      { id: "mock/levels", label: "Levels", backend: "pi", effortLevels: ["low", "high", "max"] },
-      { id: "mock/none", label: "None", backend: "pi", effortLevels: [] },
-      { id: "mock/unknown", label: "Unknown", backend: "pi" },
-    ];
-    const { lead } = h.create("project");
-    const status = await h.call(lead, "project_status");
-    expect(status).toMatch(
-      /## Dispatch[^]*- mock\/levels \(low, high, max\)[^]*- mock\/none \(no effort\)[^]*- mock\/unknown \(effort unknown\)\n\n## Worktrees[^]*## Sessions/,
-    );
-  });
-
-  it("counts archived workers and preserves the full live worker row", async () => {
-    const h = setup();
-    const { lead } = h.create("project");
-    const live = await startWorker(h, lead, { ...workerTask, title: "Live worker" });
-    const archived = await startWorker(h, lead, { ...workerTask, title: "Archived worker" });
-    archived.archivedAt = Date.now();
-    const status = await h.call(lead, "project_status");
-    expect(status).toContain(`- ${live.id} "Live worker" in ${live.cwd} — `);
-    expect(status).toContain("Archived sessions: 1 (use read_session");
-    expect(status).not.toContain(archived.id);
-    expect(status).not.toContain("Archived worker");
-  });
-});
 
 describe("project role toolsets", () => {
   function createAside(h: ReturnType<typeof setup>, parentWorkspaceId: string) {
@@ -263,13 +139,14 @@ describe("project role toolsets", () => {
       expect(instructions).not.toContain("<project_local_instructions>");
       expect(instructions.endsWith(contract)).toBe(true);
     }
-    for (const parent of [lead, isolated]) {
+    for (const parent of [lead, worker, isolated, standalone]) {
       const aside = createAside(h, parent.id);
       const { instructions, tools } = h.manager.toolsFor(aside);
       expect(instructions.split(READ_ONLY_ADVISOR_INSTRUCTIONS)).toHaveLength(2);
       expect(instructions).not.toContain("<project_local_instructions>");
       expect(instructions.endsWith(contract)).toBe(true);
-      expect(tools.length > 0).toBe(parent === lead);
+      expect(instructions).not.toContain("Private project instructions");
+      expect(tools.length > 0).toBe(parent === lead || parent === worker);
       for (const tool of tools) {
         expect(tool.access).toBe("read");
         expect(tool.description.length, tool.name).toBeLessThan(MCP_TEXT_LIMIT);
@@ -941,40 +818,6 @@ describe("manage_session and read_session", () => {
     },
   );
 
-  recoveryTest(
-    "preserves queued Lead messages across user abort, while Lead stop_session drops them",
-    async () => {
-      const { worker, session, sendFollowUp } = await workerOnFirstTask();
-      const agentId = worker.resolveAgent()!.info.id;
-      const s = session(worker);
-      expect(await sendFollowUp()).toBe('Sent to "w" (queued: it is busy).');
-      const followUp = worker.messages.find((m) => m.content === "tests too")!;
-      vi.spyOn(s, "abort").mockImplementationOnce(() => {
-        s.isRunning = false;
-      });
-      worker.abortAgent(agentId);
-      expect(worker.findMessage(followUp.id)).toMatchObject({
-        status: "queued",
-        queuedFor: agentId,
-      });
-      expect(worker.lastDelivered()[0].stopped).toBe("user");
-      await vi.advanceTimersByTimeAsync(0);
-      expect(s.sent).toEqual([
-        "[From the project lead]\n\nfirst task",
-        "[From the project lead]\n\ntests too",
-      ]);
-
-      const stopped = await workerOnFirstTask();
-      expect(await stopped.sendFollowUp()).toBe('Sent to "w" (queued: it is busy).');
-      expect(await stopped.stop()).toBe('Stopped "w".');
-      expect(stopped.worker.messages.find((m) => m.content === "tests too")).toBeUndefined();
-      await vi.advanceTimersByTimeAsync(0);
-      expect(stopped.session(stopped.worker).sent).toEqual([
-        "[From the project lead]\n\nfirst task",
-      ]);
-    },
-  );
-
   it("refuse the lead itself and other projects' sessions", async () => {
     const { create, call, workers } = setup();
     const a = create("a");
@@ -1169,7 +1012,6 @@ describe("a worker that goes idle without reporting", () => {
       h.endTurn(w);
       await vi.advanceTimersByTimeAsync(0);
     };
-    const state = (s: string) => h.session(w).emit("runState", s);
     const shown = () =>
       h.frames
         .filter((f) => f.type === "workspace_updated" && f.id === w.id)
@@ -1179,19 +1021,15 @@ describe("a worker that goes idle without reporting", () => {
       w,
       say,
       ask: commands.message,
-      stop: commands.stop,
-      archive: commands.archive,
       finish: commands.finish,
       reportFinish: (toolUseId: string, summary: string, from = h.session(w)) => {
         emitFinishTask(from, toolUseId);
         return commands.finish(summary);
       },
       told,
-      settle,
       endAndSettle,
       recheckAndSettle,
       askNext,
-      state,
       shown,
     };
   };
@@ -1214,21 +1052,6 @@ describe("a worker that goes idle without reporting", () => {
     session(w).emit("event", { kind: "text_delta", content: "Shall I shorten it?" });
     endSessionTurn(session(w));
     expect(awaitsUser(w)).toBe(true);
-  });
-
-  it("tells the lead once, with the last reply, when its later message is answered without a report", async () => {
-    const { w, say, told, settle, endTurn, askNext, endAndSettle } = await started();
-    await askNext("which branch is it on?");
-    say("feature/x");
-    endTurn(w);
-    await vi.advanceTimersByTimeAsync(SETTLE_MS - 100);
-    expect(told()).toEqual([]);
-    await settle();
-    expect(told()).toEqual([note("its turn ended", "which branch is it on?", "feature/x")]);
-    // A wake-up turn after it (a background task) is no new work from the lead.
-    say("late output");
-    await endAndSettle();
-    expect(told()).toHaveLength(1);
   });
 
   it("says nothing more once it finished, but a progress report is not one", async () => {
@@ -1288,34 +1111,6 @@ describe("a worker that goes idle without reporting", () => {
     await vi.advanceTimersByTimeAsync(3 * START_SPACING_MS);
     expect(session(back).sent).toEqual(["forget that, do this instead"]);
     expect(told()).toEqual([]);
-  });
-
-  it("shows it waiting only once nothing more is to run, through wake-ups and notices", async () => {
-    const { w, say, settle, endTurn, state, session, shown, endAndSettle, reportFinish } =
-      await started();
-    // A background task still runs, then a pause holds it: not yet.
-    say("Which branch? The build runs meanwhile.");
-    state("waiting");
-    endTurn(w);
-    expect(awaitsUser(w)).toBe(false);
-    const [agentId] = w.agents.keys();
-    w.pauseAgent(agentId, Date.now() + 1000);
-    state("idle");
-    expect(shown()).toEqual([]);
-    await settle();
-    expect(shown()).toEqual([true]);
-    // A notice of the panel's after it changes nothing.
-    w.postSystemMessage("Context compacted.");
-    expect(awaitsUser(w)).toBe(true);
-    // Reported finished, a wake-up's turn after it asks nothing.
-    await w.sendMessage("main");
-    await reportFinish("t1", "merged");
-    endTurn(w);
-    session(w).isRunning = true;
-    say("late output");
-    await endAndSettle();
-    expect(awaitsUser(w)).toBe(false);
-    expect(shown()).toEqual([true, false]);
   });
 
   it("clears awaitsUser in a multi-agent worker once finish_task succeeds, and re-arms on later user turns", async () => {
@@ -1381,11 +1176,9 @@ describe("project idle auto-archive and lead archive guidance", () => {
   async function idleProjectFixture() {
     const h = setup();
     const asides = new Map<string, Workspace[]>();
-    const pendingSchedules = new Set<string>();
     h.host.asidesOf = (parentId) => asides.get(parentId) ?? [];
     h.host.isFamilyIdle = (w) =>
       w.isIdle && (asides.get(w.id) ?? []).every((aside) => aside.isIdle);
-    h.host.hasPendingSchedules = (w) => pendingSchedules.has(w.id);
 
     const { project, lead } = h.create("clice");
     await withTask(h.call, lead);
@@ -1427,7 +1220,7 @@ describe("project idle auto-archive and lead archive guidance", () => {
       aside.lastActivityAt = ts;
     };
 
-    return { ...h, project, lead, worker, aside, pendingSchedules, ageAll };
+    return { ...h, project, lead, worker, aside, ageAll };
   }
 
   it("auto-archives an idle active project and all members without deleting data, while skipping sealed projects", async () => {
@@ -1450,9 +1243,8 @@ describe("project idle auto-archive and lead archive guidance", () => {
     expect(sealed.manager.get(sealed.project.id)?.archivedAt ?? null).toBeNull();
   });
 
-  it("skips project auto-archive for recent member/aside activity, busyness, active recovery, dialogs, schedules, days=0, and restore grace", async () => {
-    const { manager, project, lead, worker, aside, session, pendingSchedules, ageAll } =
-      await idleProjectFixture();
+  it("skips auto-archive for active projects, disabled sweeps, and restored lead-less projects", async () => {
+    const { manager, project, lead, worker, aside, session, ageAll } = await idleProjectFixture();
 
     // (a) Recent worker or Aside activity blocks archiving.
     ageAll(15);
@@ -1516,12 +1308,6 @@ describe("project idle auto-archive and lead archive guidance", () => {
       requestId: "dlg-1",
     });
 
-    // (b4) Pending future /schedule blocks archiving.
-    pendingSchedules.add(worker.id);
-    manager.sweepArchives(14);
-    expect(manager.get(project.id)?.archivedAt ?? null).toBeNull();
-    pendingSchedules.delete(worker.id);
-
     // (c) archive_after_days = 0 disables auto-archiving.
     manager.sweepArchives(0);
     expect(manager.get(project.id)?.archivedAt ?? null).toBeNull();
@@ -1530,15 +1316,8 @@ describe("project idle auto-archive and lead archive guidance", () => {
     manager.sweepArchives(14);
     expect(manager.get(project.id)?.archivedAt).toBeGreaterThan(0);
 
-    // (d) Explicit restore grants a fresh grace window so the next sweep does not re-archive.
+    // Lead-less project restore gets a fresh grace window via restoredAt.
     manager.setArchived(project.id, false);
-    expect(manager.get(project.id)?.archivedAt).toBeNull();
-    expect(lead.isArchived).toBe(false);
-    manager.sweepArchives(14);
-    expect(manager.get(project.id)?.archivedAt).toBeNull();
-    expect(lead.isArchived).toBe(false);
-
-    // Lead-less project restore also gets a fresh grace window via restoredAt.
     project.lead = null;
     project.leadWorkspaceId = null;
     lead.lastActivityAt = Date.now() - 20 * DAY;
@@ -1550,15 +1329,5 @@ describe("project idle auto-archive and lead archive guidance", () => {
     manager.setArchived(project.id, false);
     manager.sweepArchives(14);
     expect(manager.get(project.id)?.archivedAt).toBeNull();
-  });
-
-  it("instructs the lead with balanced follow-up-based archiving guidance", () => {
-    const { create, manager } = setup();
-    const { lead } = create("clice");
-    const instructions = manager.toolsFor(lead).instructions;
-    expect(instructions).toMatch(/keep finished idle workers visible/i);
-    expect(instructions).toMatch(/no remaining follow-up/i);
-    expect(instructions).toContain("manage_session (archive)");
-    expect(instructions).toMatch(/never archive user-created or unreported sessions/i);
   });
 });

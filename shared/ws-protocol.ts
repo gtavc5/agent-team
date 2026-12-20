@@ -159,13 +159,6 @@ export type ClientWsMessage =
       advisor: AsideAdvisorSpec;
       requestId?: string;
     }
-  | {
-      type: "aside_promote";
-      asideId?: string;
-      workspaceId?: string;
-      agentId: string;
-      requestId?: string;
-    }
   | { type: "restart_server" };
 
 export type ClientWsType = ClientWsMessage["type"];
@@ -209,7 +202,6 @@ const CLIENT_WS_TYPE_LIST: readonly ClientWsType[] = [
   "clear_context",
   "aside_send",
   "aside_invite",
-  "aside_promote",
   "restart_server",
 ];
 
@@ -1190,30 +1182,6 @@ export function parseClientWsMessage(raw: Record<string, unknown>): ParseClientW
           type,
           asideId: targetAsideId,
           advisor,
-          ...(optString(raw.requestId) !== undefined
-            ? { requestId: optString(raw.requestId) }
-            : {}),
-        },
-      };
-    }
-
-    case "aside_promote": {
-      const targetAsideId =
-        typeof raw.asideId === "string"
-          ? raw.asideId
-          : typeof raw.workspaceId === "string"
-            ? raw.workspaceId
-            : "";
-      const agentId = typeof raw.agentId === "string" ? raw.agentId : "";
-      if (!targetAsideId || !agentId) {
-        return { ok: false, error: "Invalid aside_promote payload" };
-      }
-      return {
-        ok: true,
-        message: {
-          type,
-          asideId: targetAsideId,
-          agentId,
           ...(optString(raw.requestId) !== undefined
             ? { requestId: optString(raw.requestId) }
             : {}),

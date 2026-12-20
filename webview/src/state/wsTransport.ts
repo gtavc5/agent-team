@@ -28,7 +28,6 @@ const wsTelemetry: Record<ClientWsType, WsTelemetry> = {
   set_reporting: { kind: "direct", action: "agent.reporting" },
   aside_send: { kind: "direct", action: "aside.send" },
   aside_invite: { kind: "direct", action: "aside.invite" },
-  aside_promote: { kind: "direct", action: "aside.promote" },
   schedule_create: { kind: "direct", action: "schedule.create" },
   schedule_cancel: { kind: "direct", action: "schedule.cancel" },
   schedule_send_now: { kind: "direct", action: "schedule.send_now" },

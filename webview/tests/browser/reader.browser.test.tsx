@@ -6,6 +6,7 @@ import journey from "../../../service/tests/corpus/anon-journey.jsonl?raw";
 import { readTracePage } from "../../../shared/subagent-trace";
 import { loadMath, MdBlock } from "../../src/chat/markdown";
 import { EventItem } from "../../src/chat/messages";
+import { collectSnapshot } from "../../src/dev/debugSnapshot";
 import { TranscriptReader } from "../../src/viewport/transcriptReader";
 import { buildFrames, DEMO_WS_ID, frameDelay, LAYOUT_TURN_ID } from "../../src/dev/replayFixture";
 import type { Message, StreamEvent, Workspace } from "../../src/domain/client";
@@ -161,6 +162,22 @@ it("retains a short history reader when widening clamps scroll before ResizeObse
   const offset = () => rowOffset(scroll, row("m14"));
   await scrollAndPaint(scroll, scroll.scrollTop + offset() - 50);
   expect(offset()).toBeCloseTo(50, 0);
+  const snapshot = collectSnapshot();
+  const visibleRows = [...scroll.querySelectorAll<HTMLElement>("[data-transcript-row] > [id]")];
+  const clone = new DOMParser().parseFromString(snapshot.html, "text/html");
+  expect(clone.getElementById("msg-m14")).toBeTruthy();
+  expect(clone.querySelector("[data-transcript-row]:empty")).toBeNull();
+  expect(clone.getElementById(visibleRows[0].id)).toBeNull();
+  for (const [edge, item] of [
+    ["first", visibleRows[0]],
+    ["last", visibleRows.at(-1)!],
+  ] as const) {
+    const saved = snapshot.elements.find(
+      (e) => e.selector === `.messages :${edge}-transcript-item`,
+    )!.rect;
+    expect(saved.top).toBe(Math.round(box(item).top * 10) / 10);
+    expect(saved.height).toBe(Math.round(box(item).height * 10) / 10);
+  }
   window.addEventListener("resize", () => fireEvent.scroll(scroll), { once: true });
   await page.viewport(1280, 844);
   await nextPaint();
@@ -718,6 +735,9 @@ it("lets the reader cancel a pending quote seek and focus the actual search resu
   await emulateMotion("reduce");
   const { scroll, sock, receive, historyPage } = await boot(390, "dark");
   const rows = history(18);
+  rows[3] = prompt(3, {
+    content: "Report\n\n```json\n" + JSON.stringify({ body: "x".repeat(30000) }) + "\n```",
+  });
   historyPage(chat.id, [...rows, quote(18, "m-2")], { hasMore: true });
   await bottom(scroll);
   await page.elementLocator(get("#msg-m18 .forward-ref")).click();
@@ -733,12 +753,21 @@ it("lets the reader cancel a pending quote seek and focus the actual search resu
   expect(document.activeElement).not.toBe(row("m-2"));
   expect(Math.abs(rowOffset(scroll, row("m3")) - prior)).toBeLessThanOrEqual(3);
 
-  await click(get(".mobile-menu-btn"));
+  // Open both panes while docked, then narrow the window. The sheet hides the menu button.
+  await page.viewport(1280, 844);
+  await page.getByRole("button", { name: "Changes", exact: true }).click();
+  await page.elementLocator(get("#msg-m3 .raw-excerpt-btn")).click();
+  await page.viewport(390, 844);
+  await expect.element(page.getByRole("complementary", { name: "Message text" })).toBeVisible();
+  await userEvent.keyboard("{Control>}b{/Control}");
   const search = page.getByPlaceholder("Search messages…");
   await search.fill("needle");
   await expect.poll(() => sock.frames("search")).toEqual([{ type: "search", query: "needle" }]);
   receive(searchReply("needle", chat, { ...rows[7], content: "needle" }));
   await click(get(".search-result-item"));
+  await expect
+    .element(page.getByRole("complementary", { name: /^(Changes|Message text)$/ }))
+    .not.toBeInTheDocument();
   expect([...document.querySelectorAll(".message-highlight")]).toEqual([row("m7")]);
   expect(document.activeElement).not.toBe(row("m7"));
   expectVisibleRow(scroll, "m7");

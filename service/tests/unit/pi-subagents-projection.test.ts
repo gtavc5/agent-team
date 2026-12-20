@@ -3,11 +3,6 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { expect, it, vi } from "vitest";
 import { Server } from "../../src/server/server";
-import { LocalHost } from "../../src/session/host";
-import type { PiSession } from "../../src/session/pi";
-import type { ServerWsMessage } from "../../../shared/ws-protocol";
-import { ClientStore } from "../../../webview/src/state/clientStore";
-import { connectClient, startSeededServer } from "./helpers/seeded-server";
 import {
   closeHistory,
   historyFile,
@@ -139,41 +134,5 @@ it("reconciles missing and completed children in unopened archives and indexes r
     }
   } finally {
     index.close();
-  }
-});
-
-it("keeps the connected browser and a fresh page in sync when async status disappears", async () => {
-  const base = testDirectory("yaat-live-async-recovery-");
-  seedWorkspace(base, ["gone"]);
-  const statusFile = path.join(base, "status.json");
-  fs.writeFileSync(statusFile, '{"runId":');
-  vi.spyOn(LocalHost.prototype, "discoverPiModels").mockResolvedValue([]);
-  await using client = await startSeededServer(base);
-  const open = (connection: Awaited<ReturnType<typeof connectClient>>) => {
-    connection.send({ type: "open_workspace", workspaceId });
-    return connection.next("workspace_messages");
-  };
-  expect((await open(client)).messages).toMatchObject([
-    { events: [{ kind: "subagent_start", subagent: { status: "running" } }] },
-  ]);
-  const ws = client.server["registry"].root(workspaceId)!;
-  const session = ws.agents.get(agentId)!.session as PiSession;
-  fs.unlinkSync(statusFile);
-  await session["children"].recover(sessionId);
-  expect(await client.next("agent_state")).toMatchObject({ agentId, state: "idle" });
-
-  const fresh = await open(await connectClient(client.port));
-  const store = new ClientStore({ retainInactive: false });
-  try {
-    for (const frame of client.frames) store.applyFrame(frame as unknown as ServerWsMessage);
-    store.flushStreamEvents();
-    const projected = store.getState().workspaces[0];
-    expect(projected.messages).toEqual(fresh.messages);
-    expect(projected.agents[0]).toMatchObject({ state: "idle", backgroundTasks: [] });
-    expect(client.all("stream_event").map((frame) => frame.event)).toMatchObject([
-      { kind: "subagent_done", subagent: { status: "stopped" } },
-    ]);
-  } finally {
-    store.dispose();
   }
 });

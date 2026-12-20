@@ -101,14 +101,12 @@ export interface AsideCardProps {
   onExitScope: () => boolean | void;
   onQuoteSingle: (aside: Workspace, msg: Message) => void;
   onQuoteBundle: (aside: Workspace, sources: AsideQuoteSource[]) => void;
-  onPromoteRequest: (aside: Workspace, advisor: AgentInfo) => void;
   onJumpToMessage?: (messageId: string) => void;
   onJumpToAside?: (target: AsideJumpTarget) => void;
   onJumpToWorkspaceMessage?: (workspaceId: string, messageId: string) => void;
   onOpenRaw?: (request: RawViewRequest) => void;
   onLoadDetails?: (asideId: string, messageId: string) => void;
   onCancelSubagent?: (asideId: string, agentId: string, taskId: string) => void;
-  projectSealed?: boolean;
   expandSignalRev?: number;
   highlightAsideMessageId?: string | null;
 }
@@ -130,14 +128,12 @@ function AsideCardBody({
   onExitScope,
   onQuoteSingle,
   onQuoteBundle,
-  onPromoteRequest,
   onJumpToMessage,
   onJumpToAside,
   onJumpToWorkspaceMessage,
   onOpenRaw,
   onLoadDetails,
   onCancelSubagent,
-  projectSealed = false,
   highlightAsideMessageId = null,
 }: AsideCardProps) {
   const client = useServerClient();
@@ -188,7 +184,6 @@ function AsideCardBody({
   ]);
 
   const info = aside.aside;
-  const promoted = info?.promoted;
   const turnCount = info?.turnCount ?? 0;
   const latestPreview = info?.latestPreview ?? "";
 
@@ -266,11 +261,7 @@ function AsideCardBody({
         <span className="clip aside-collapsed-summary">
           <span className="aside-collapsed-title">Aside</span> · {turnCount}{" "}
           {turnCount === 1 ? "turn" : "turns"}
-          {promoted
-            ? ` · Handed off to ${promoted.agentName}`
-            : latestPreview
-              ? ` · ${latestPreview}`
-              : ""}
+          {latestPreview && ` · ${latestPreview}`}
         </span>
         <div className="aside-collapsed-actions">
           {bundleSources.length > 0 && (
@@ -309,14 +300,12 @@ function AsideCardBody({
       onToggleMenu={handleToggleMenu}
       onCloseMenu={handleCloseMenu}
       onQuoteSingle={onQuoteSingle}
-      onPromoteRequest={onPromoteRequest}
       onJumpToMessage={onJumpToMessage}
       onJumpToAside={onJumpToAside}
       onJumpToWorkspaceMessage={onJumpToWorkspaceMessage}
       onOpenRaw={onOpenRaw}
       onLoadDetails={onLoadDetails}
       onCancelSubagent={onCancelSubagent}
-      projectSealed={projectSealed}
       highlighted={
         highlightAsideMessageId != null &&
         ((item.kind === "agent" && item.message.id === highlightAsideMessageId) ||
@@ -331,7 +320,6 @@ function AsideCardBody({
       className={`aside-card${isScoped ? " aside-card-scoped" : ""}`}
       data-aside-id={aside.id}
       onClick={(e) => {
-        if (promoted) return;
         if (window.getSelection()?.toString()) return;
         const target = e.target as Element | null;
         if (
@@ -348,16 +336,12 @@ function AsideCardBody({
         <div className="aside-card-title">
           <AsideAvatars agents={aside.agents} />
           <span className="aside-card-label">Aside</span>
-          {promoted ? (
-            <span className="aside-capability">· Handed off to {promoted.agentName}</span>
-          ) : (
-            <span
-              className="aside-capability"
-              title="Read-only: advisors can inspect files but cannot edit them."
-            >
-              · no file edits
-            </span>
-          )}
+          <span
+            className="aside-capability"
+            title="Read-only: advisors can inspect files but cannot edit them."
+          >
+            · no file edits
+          </span>
         </div>
         <div className="aside-card-actions">
           <button

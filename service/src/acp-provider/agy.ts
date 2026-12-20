@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { hostPaths } from "../storage/host-paths";
 import { localCredentialId } from "./auth";
-import { ACP_PREPARE_STEP, login } from "./constants";
+import { ACP_PREPARE_STEP, login } from "./primitives/constants";
 
 function executable(file: string) {
   if (!path.isAbsolute(file)) return false;

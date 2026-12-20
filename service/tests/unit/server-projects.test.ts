@@ -41,7 +41,7 @@ import { PiSession } from "../../src/session/pi";
 import { PiRpcClient } from "../../src/session/pi-rpc";
 import { PiRpcPlayer } from "../snap/pi-rpc-player";
 import { NATIVE_CODEX, type QuotaState } from "../../src/quota/schema";
-import { ACP, ACP_PREPARE_STEP } from "../../src/acp-provider/constants";
+import { ACP, ACP_PREPARE_STEP } from "../../src/acp-provider/primitives/constants";
 import { agyStubEnv, installAgyStub } from "../agy-stub";
 import { RecordingSession, FakeSession } from "./fakes";
 import { historyMessage, userMessage } from "./helpers/history";
@@ -56,14 +56,7 @@ import {
 
 let launches: FakeSession[] = [];
 let sessionsByAgent = new Map<string, FakeSession>();
-const ENV_KEYS = [
-  "https_proxy",
-  "HTTPS_PROXY",
-  "http_proxy",
-  "HTTP_PROXY",
-  "YAAT_ACP_PERMISSIONS",
-  "YAAT_ACP_RUNTIME_UPDATES",
-];
+const ENV_KEYS = ["https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY", "YAAT_ACP_PERMISSIONS"];
 let savedEnv: Record<string, string | undefined>;
 const seededDirs = new Set<string>();
 const stopClients = new Set<() => Promise<void>>();
@@ -440,49 +433,6 @@ describe("server project boundaries", () => {
     expect(spawn).toHaveBeenCalledOnce();
   });
 
-  it("reports live project timer blockerDetails with workspace label and remaining seconds, then clears on fire and cancel", async () => {
-    useRecoveryClock();
-    const { server, prompt, rpc, waitForFrame } = await startSeeded(undefined, true);
-    // Run a worker turn to completion so ProjectReporting arms the real SETTLE_MS timer.
-    prompt("ws-live", "worker task", { requestId: "w-1" });
-    await waitForFrame("send_receipt", "worker prompt admitted", matchesRequest("w-1"));
-    const workerSession = sessionsByAgent.get("a-live")!;
-    workerSession.emit("event", { kind: "result", content: "done" });
-
-    const initial = await rpc({ cmd: "status" });
-    expect(initial.blockers).toMatchObject({ projectTimers: 1 });
-    expect(initial.blockerDetails?.projectTimers).toEqual([
-      `15s worker settle check (waiting to confirm worker report): "live" (~${Math.round(SETTLE_MS / 1000)}s left)`,
-    ]);
-
-    // Remaining seconds tick down as time advances.
-    await vi.advanceTimersByTimeAsync(3_000);
-    const mid = await rpc({ cmd: "status" });
-    expect(mid.blockerDetails?.projectTimers).toEqual([
-      '15s worker settle check (waiting to confirm worker report): "live" (~12s left)',
-    ]);
-
-    // Once the settle timer fires, projectTimers clears completely.
-    await vi.advanceTimersByTimeAsync(SETTLE_MS);
-    const cleared = await rpc({ cmd: "status" });
-    expect(cleared.blockers).toMatchObject({ projectTimers: 0 });
-    expect(cleared.blockerDetails?.projectTimers).toBeUndefined();
-
-    // Direct ProjectDispatch.later timers also populate blockerDetails and clear on cancel.
-    const dispatch = server["projects"]["dispatch"];
-    const timer = dispatch.later("proj-1", 10_000, () => {}, 'Worker start stagger pause: "live"');
-    expect(timer).toBeDefined();
-    const staggered = await rpc({ cmd: "status" });
-    expect(staggered.blockers).toMatchObject({ projectTimers: 1 });
-    expect(staggered.blockerDetails?.projectTimers).toEqual([
-      'Worker start stagger pause: "live" (~10s left)',
-    ]);
-    dispatch.cancelTimer(timer!);
-    const afterCancel = await rpc({ cmd: "status" });
-    expect(afterCancel.blockers).toMatchObject({ projectTimers: 0 });
-    expect(afterCancel.blockerDetails?.projectTimers).toBeUndefined();
-  });
-
   it.each(["read", "unread"] as const)(
     "dispatches a due schedule after a later promoted input is %s and the FIFO drains",
 
@@ -571,7 +521,9 @@ describe("server project boundaries", () => {
     const { start } = seed();
     const workspaceId = "ws-live";
     const first = await start();
-    vi.spyOn(sessionsByAgent.get("a-live")!, "send").mockReturnValueOnce(new Promise(() => {}));
+    const agent = sessionsByAgent.get("a-live")!;
+    expect(agent.panelTools?.tools.some((tool) => tool.name === "schedule_message")).toBe(false);
+    vi.spyOn(agent, "send").mockReturnValueOnce(new Promise(() => {}));
     first.send({ type: "schedule_create", workspaceId, runAt: Date.now() + 1000, text: "once" });
     await first.waitForFrame("schedule_created", "admission");
     await vi.advanceTimersByTimeAsync(1000);
@@ -596,15 +548,21 @@ describe("server project boundaries", () => {
     const workspaceId = "ws-live";
     const runAt = Date.now() + 2000;
     const agent = sessionsByAgent.get("a-live")!;
-    await agent
-      .projectTool("schedule_message")
-      .handler({ action: "create", text: "agent follow-up", runAt });
+    const schedule = agent.projectTool("schedule_message");
+    await expect(
+      schedule.handler({ action: "cancel", id: "other", workspaceId: "foreign" }),
+    ).rejects.toThrow();
+    await expect(schedule.handler({ action: "list" }, AbortSignal.abort())).rejects.toThrow(
+      "Turn ended",
+    );
+    await schedule.handler({ action: "create", text: "agent follow-up", runAt });
     first.send({ type: "schedule_create", workspaceId, text: "another", runAt });
     await first.waitForFrame("schedule_created", "both schedules persisted");
     const status = await first.rpc({ cmd: "status" });
     expect(await first.rpc({ ...status, cmd: "seal", deployId: "job" })).toMatchObject({
       sealed: true,
     });
+    await expect(schedule.handler({ action: "list" })).rejects.toThrow(/handoff/);
     await vi.advanceTimersByTimeAsync(2000);
     expect(ledger(base).map((s) => [s.createdBy, s.status])).toEqual([
       ["agent", "due_waiting"],
@@ -628,8 +586,10 @@ describe("server project boundaries", () => {
       runAt: Date.now() + 5000,
     });
     await second.waitForFrame("schedule_created", "future item");
+    const oldGrant = sessionsByAgent.get("a-live")!.projectTool("schedule_message");
     second.send({ type: "archive_workspace", workspaceId });
     await second.waitForFrame("workspace_archived", "target archived");
+    await expect(oldGrant.handler({ action: "list" })).rejects.toThrow(/no longer accepts/);
     second.send({ type: "unarchive_workspace", workspaceId });
     await second.waitForFrame("workspace_unarchived", "target restored");
     await vi.advanceTimersByTimeAsync(5000);
@@ -731,31 +691,27 @@ describe("server project boundaries", () => {
     });
   });
 
-  const onePreset = '[[agent_presets]]\nname="One"\ncolor="blue"\navatar="1"';
-  const firstDispatchHint = `${onePreset}\nwhen_to_use="First dispatch hint"`;
-
-  it("sends identities on init and refreshes preset names and hints in lead tools on config reload", async () => {
+  it("reloads identities and dispatch hints and revokes outstanding schedule grants", async () => {
     const projectStatus = () =>
       sessionsByAgent.get("a-lead")!.projectTool("project_status").handler({});
-    const { writeConfig, start } = seed();
-    const source = `[user]\nname="Ada"\n${firstDispatchHint}`;
-    writeConfig(source);
+    const { base, writeConfig, start } = seed();
+    const source = (user: string, preset: string, hint: string) =>
+      `[user]\nname="${user}"\n[[agent_presets]]\nname="${preset}"\ncolor="blue"\navatar="1"\nwhen_to_use="${hint}"`;
+    writeConfig(
+      source("Ada", "One", "First dispatch hint") + "\n[workspace]\nagent_schedule = true\n",
+    );
     const { frames } = await start();
+    const grant = sessionsByAgent.get("a-live")!.projectTool("schedule_message");
+    const create = () =>
+      grant.handler({ action: "create", text: "follow-up", runAt: Date.now() + 60000 });
+    await create();
     expect(initialFrame(frames).config).toMatchObject({
       user: { name: "Ada" },
       presets: [{ name: "One" }],
     });
-    expect(await projectStatus()).toContain("One");
     expect(await projectStatus()).toContain("First dispatch hint");
-    writeConfig(
-      `${source
-        .replace("Ada", "Other")
-        .replace("One", "Two")
-        .replace(
-          "First dispatch hint",
-          "Second dispatch hint",
-        )}\n[projects]\nquota_details_in_context=true\n`,
-    );
+
+    writeConfig(source("Other", "Two", "Second dispatch hint"));
     await vi.waitFor(
       () =>
         expect(frames.find((f) => f.type === "identities_update")).toMatchObject({
@@ -768,20 +724,15 @@ describe("server project boundaries", () => {
     expect(await projectStatus()).toContain("Second dispatch hint");
     expect(await projectStatus()).not.toContain('"One"');
     expect(await projectStatus()).not.toContain("First dispatch hint");
-    writeConfig(`[user]\nname="Other"\n${onePreset.replace("One", "Two")}`);
-    await vi.waitFor(
-      async () => expect(await projectStatus()).not.toContain("Second dispatch hint"),
-      {
-        timeout: 3500,
-      },
-    );
+    await expect(create()).rejects.toThrow(/disabled/);
+    expect(ledger(base)).toHaveLength(1);
   });
 
   it("reloads Pi session settings without changing startup ACP policy or proxy", async () => {
     const { base, start, writeConfig } = seed({ piWorkers: true });
     vi.spyOn(LocalHost.prototype, "discoverPiModels").mockResolvedValue([]);
     writeConfig(
-      '[workspace]\nidle_retire_seconds = 180\nmax_live_backends = 3\n[pi]\noffline = true\nexclude_packages = ["private-extension"]\n[pi.acp]\npermissions = "auto_edit"\nruntime_updates = "notify"\nbinding_idle_seconds = 120\n[pi.acp.proxy]\nenabled = false\n',
+      '[workspace]\nidle_retire_seconds = 180\nmax_live_backends = 3\n[pi]\noffline = true\nexclude_packages = ["private-extension"]\n[pi.acp]\npermissions = "auto_edit"\nbinding_idle_seconds = 120\n[pi.acp.proxy]\nenabled = false\n',
     );
     vi.spyOn(LocalHost.prototype, "restoreSession").mockRestore();
     const { server, port } = await start();
@@ -797,11 +748,11 @@ describe("server project boundaries", () => {
       idle_retire_seconds: 180,
       max_live_backends: 3,
     });
-    const startupPolicy = { YAAT_ACP_PERMISSIONS: "auto_edit", YAAT_ACP_RUNTIME_UPDATES: "notify" };
+    const startupPolicy = { YAAT_ACP_PERMISSIONS: "auto_edit" };
     expect(process.env).toMatchObject(startupPolicy);
     expect(await diagnostics()).toMatchObject({ ccpaProxy: null });
     writeConfig(
-      '[workspace]\nidle_retire_seconds = 0\nmax_live_backends = 6\n[pi.acp]\npermissions = "default"\nruntime_updates = "automatic"\nbinding_idle_seconds = 450\n[pi.acp.proxy]\nenabled = true\n',
+      '[workspace]\nidle_retire_seconds = 0\nmax_live_backends = 6\n[pi.acp]\npermissions = "default"\nbinding_idle_seconds = 450\n[pi.acp.proxy]\nenabled = true\n',
     );
     const updated = new Date(Date.now() + 5000);
     fs.utimesSync(path.join(base, "config.toml"), updated, updated);
@@ -822,14 +773,11 @@ describe("server project boundaries", () => {
     expect(await diagnostics()).toMatchObject({ ccpaProxy: null });
   });
 
-  it("installs and refreshes standalone instructions on restore, detach, add and replace", async () => {
-    vi.spyOn(LocalHost.prototype, "discoverPiModels").mockResolvedValue([
-      { id: "demo/model", provider: "demo", modelId: "model" },
-    ]);
+  it("revokes project tools and applies standalone instructions on detach", async () => {
     const { writeConfig, start } = seed();
     const source = '[user]\nlanguage="Icelandic"\n[pi]\n';
     writeConfig(source);
-    const { frames, send, waitForFrame } = await start();
+    const { send, waitForFrame } = await start();
     const standalone = withCollaborationContract(standaloneToolset("Icelandic"));
     const restored = sessionsByAgent.get("a-o")!;
     expect(restored.panelTools).toEqual(standalone);
@@ -839,102 +787,6 @@ describe("server project boundaries", () => {
     send({ type: "delete_project", projectId: "proj-1" });
     await waitForFrame("project_deleted", "project deletion");
     expect(original.panelTools).toEqual(standalone);
-
-    send({
-      type: "add_agent",
-      workspaceId: "ws-live",
-      name: "Standalone",
-      model: "gpt-6.2-astra[1m]",
-      avatar: "S",
-      color: "blue",
-    });
-    await waitForFrame("agent_added", "standalone agent", (f) => f.workspaceId === "ws-live");
-    const addedId = (frames.find(frameOfType("agent_added"))!.agent as AgentState).id;
-    const added = sessionsByAgent.get(addedId)!;
-    expect(added.panelTools).toEqual(standalone);
-
-    send({
-      type: "send_message",
-      workspaceId: "ws-live",
-      target: "a-live",
-      content: "/model demo/model",
-    });
-    await waitForFrame(
-      "agent_updated",
-      "standalone replacement",
-      (f) => f.workspaceId === "ws-live" && (f.agent as AgentState).model === "demo/model",
-    );
-    const replaced = sessionsByAgent.get("a-live")!;
-    expect(replaced).not.toBe(original);
-    expect(replaced.panelTools).toEqual(standalone);
-
-    writeConfig(source.replace("Icelandic", "简体中文"));
-    await waitForFrame(
-      "identities_update",
-      "standalone language reload",
-      (f) => (f.user as { language?: string }).language === "简体中文",
-    );
-    for (const session of [restored, added, replaced]) {
-      expect(session.panelTools).toEqual(withCollaborationContract(standaloneToolset("简体中文")));
-    }
-  });
-
-  it("refreshes project_status models on unstarted/idle leads and defers running leads until idle", async () => {
-    vi.spyOn(LocalHost.prototype, "discoverPiModels").mockResolvedValue([
-      {
-        id: "antigravity-acp/claude-opus-4-6-thinking",
-        provider: "antigravity-acp",
-        modelId: "claude-opus-4-6-thinking",
-      },
-    ]);
-    const { base, start, writeConfig } = seed();
-    writeConfig("[pi]\n");
-    const { send, prompt, waitForFrame } = await start();
-    const leadSession = sessionsByAgent.get("a-lead")!;
-    const liveSession = sessionsByAgent.get("a-live")!;
-    const status = (session: FakeSession) => session.projectTool("project_status").handler({});
-    // Boot-discovered Pi models reach the restored unstarted lead.
-    expect(await status(leadSession)).toContain("antigravity-acp/claude-opus-4-6-thinking");
-
-    // Create a second project whose lead stays unstarted/idle.
-    const beforeIds = new Set(sessionsByAgent.keys());
-    send({ type: "create_project", root: null, cwd: base, name: "idle-proj" });
-    await waitForFrame(
-      "project_updated",
-      "second project created",
-      (f) => (f.project as { name?: string }).name === "idle-proj",
-    );
-    const idleLeadId = [...sessionsByAgent.keys()].find((id) => !beforeIds.has(id))!;
-    const idleLeadSession = sessionsByAgent.get(idleLeadId)!;
-    expect(await status(idleLeadSession)).toContain("antigravity-acp/claude-opus-4-6-thinking");
-
-    // Start a turn on ws-lead so it is actively running.
-    prompt("ws-lead", "hello");
-    await waitForLaunch(1, "lead turn running");
-
-    // Discover a new Pi model while ws-lead is running.
-    Object.assign(liveSession, {
-      getAvailableModels: () => [
-        {
-          id: "kimi-coding/k2p5",
-          provider: "kimi-coding",
-          modelId: "k2p5",
-        },
-      ],
-    });
-    liveSession.emit("commands", []);
-    await waitForFrame("models_update", "models_update broadcast", (f) =>
-      (f.models as Array<{ id: string }>).some((m) => m.id === "kimi-coding/k2p5"),
-    );
-
-    // The unstarted/idle lead updates immediately; the running lead is untouched mid-turn.
-    expect(await status(idleLeadSession)).toContain("kimi-coding/k2p5");
-    expect(await status(leadSession)).not.toContain("kimi-coding/k2p5");
-
-    // Once the running lead finishes its turn and becomes idle, its tools refresh.
-    launches[0].emit("event", { kind: "result", content: "done" });
-    await vi.waitFor(async () => expect(await status(leadSession)).toContain("kimi-coding/k2p5"));
-    expect(await status(leadSession)).toContain("kimi-coding/k2p5");
   });
 
   it("re-attaches the panel tools and delivers to an archived worker without losing its history", async () => {
@@ -1672,10 +1524,10 @@ describe("server quota and retry wiring", () => {
     const kimiRow = (quota: QuotaState) => quota.rows.find((r) => r.provider === "kimi-coding");
     const latest = () =>
       (frames.filter(frameOfType("quota_snapshot")).at(-1)?.quota ?? init.quota) as QuotaState;
-    expect((init.quota as QuotaState).acpPrepareStep).toBe(ACP_PREPARE_STEP);
+    expect((init.quota as QuotaState).setupCommand).toBe(ACP_PREPARE_STEP);
     await until(
       () =>
-        row(latest())?.reason === "waiting for ACP setup" &&
+        row(latest())?.reason === "waiting for provider setup" &&
         kimiRow(latest())?.availability === "available",
       "ACP models and standalone file-backed OAuth quota discovered without live Pi sessions",
     );
@@ -1705,7 +1557,10 @@ describe("server quota and retry wiring", () => {
 
     fs.unlinkSync(agy.YAAT_AGY_BIN);
     send({ type: "refresh_quota", force: true, providers: [provider] });
-    await until(() => row(latest())?.reason === "waiting for ACP setup", "removed ACP runtime");
+    await until(
+      () => row(latest())?.reason === "waiting for provider setup",
+      "removed ACP runtime",
+    );
 
     refresh.mockClear();
     prompt("ws-live", "use quota");

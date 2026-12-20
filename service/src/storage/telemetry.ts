@@ -23,14 +23,15 @@ const MAX_CLOCK_SKEW = 5 * 60_000;
 function validOutcome({ action, outcome }: TelemetryBatch["events"][number]): boolean {
   switch (action) {
     case "search.jump":
-    case "board.ask_lead":
       return outcome === "stayed" || outcome === "switched";
     case "usage.open":
       return outcome === "open";
+    case "context.step_select":
+    case "context.raw_view":
+    case "context.load_older":
     case "chat.send_quote_same":
     case "chat.send_quote_cross":
     case "search.start":
-    case "files.ask":
     case "usage.records":
     case "workspace.sidebar_switch":
       return outcome === "trigger";

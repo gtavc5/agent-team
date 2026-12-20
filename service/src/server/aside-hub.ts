@@ -31,11 +31,7 @@ import { prepareSessionAttachments, type AttachedImage } from "../session/handle
 import type { HostRegistry } from "../session/host";
 import type { PromptEnvelope } from "../session/types";
 import type { SessionConfig } from "../session/types";
-import {
-  buildAsidePrompt,
-  formatAsideTranscriptForHandoff,
-  hasAcceptedAsideTurn,
-} from "../workspace/aside-context";
+import { buildAsidePrompt, hasAcceptedAsideTurn } from "../workspace/aside-context";
 import { genId } from "../workspace/dispatcher";
 import type { HistoryResidency } from "../workspace/history-residency";
 import type {
@@ -67,7 +63,6 @@ export interface AsideHubDeps {
   makeCallbacks: (id: string) => WorkspaceCallbacks;
   listInfo: (w: Workspace) => WorkspaceInfo;
   unarchiveWorkspace: (w: Workspace) => boolean;
-  onPromotedAgentAdded: (parent: Workspace, agent: AgentInfo) => void;
   cancelRetries: (w: Workspace) => void;
   clearRuntimeCaches: (w: Workspace) => void;
 }
@@ -744,7 +739,6 @@ export class AsideHub {
     let aside = this.findByAnchor(parentWorkspaceId, anchorMessageId);
     const created = !aside;
     if (aside) {
-      if (aside.aside?.promoted) throw new Error("Aside is frozen after handoff promotion");
       if (!this.deps.residency.load(aside)) throw new Error("Aside could not be loaded");
     }
 
@@ -1064,7 +1058,6 @@ export class AsideHub {
   ): Promise<{ aside: Workspace; agent: AgentInfo }> {
     const aside = this.deps.registry.aside(asideId);
     if (!aside?.aside) throw new Error("Aside not found");
-    if (aside.aside.promoted) throw new Error("Aside is frozen after handoff promotion");
     const parent = this.deps.registry.parentOf(aside);
     if (!parent) throw new Error("Parent workspace not found");
     if (this.deps.isProjectSealed(parent)) throw new Error("Project is sealed");
@@ -1131,93 +1124,6 @@ export class AsideHub {
       workspace: this.deps.listInfo(aside),
     });
     return Promise.resolve({ aside, agent: info });
-  }
-
-  promoteAdvisor(
-    asideId: string,
-    agentId: string,
-  ): Promise<{ aside: Workspace; parent: Workspace; newAgent: AgentInfo }> {
-    const aside = this.deps.registry.aside(asideId);
-    if (!aside?.aside) return Promise.reject(new Error("Aside not found"));
-    if (aside.aside.promoted) return Promise.reject(new Error("Aside is already promoted"));
-    const entry = aside.agents.get(agentId);
-    if (!entry) return Promise.reject(new Error(`Advisor not found: ${agentId}`));
-    if (
-      entry.session.isRunning ||
-      aside.messages.some((m) => m.agentId === agentId && m.status === "streaming")
-    ) {
-      return Promise.reject(new Error("Cannot promote advisor while streaming"));
-    }
-    const parent = this.deps.registry.parentOf(aside);
-    if (!parent) return Promise.reject(new Error("Parent workspace not found"));
-    if (this.deps.isProjectSealed(parent)) return Promise.reject(new Error("Project is sealed"));
-    if (!this.deps.residency.load(aside)) {
-      return Promise.reject(new Error("Aside could not be loaded"));
-    }
-    if (!this.deps.unarchiveWorkspace(parent)) {
-      return Promise.reject(new Error("Parent workspace could not be loaded"));
-    }
-
-    const agentMap = new Map<string, AgentInfo>(
-      [...aside.agents.entries()].map(([id, a]) => [id, a.info]),
-    );
-    const seedText = formatAsideTranscriptForHandoff(aside.aside, aside.messages, agentMap);
-    const turnCount = countAsideTurns(aside.messages);
-
-    const existingNames = new Set(
-      [...parent.agents.values()].map((a) => a.info.name.toLowerCase()),
-    );
-    let uniqueName = entry.info.name;
-    if (existingNames.has(uniqueName.toLowerCase())) {
-      let n = 2;
-      while (existingNames.has(`${entry.info.name} ${n}`.toLowerCase())) n++;
-      uniqueName = `${entry.info.name} ${n}`;
-    }
-
-    const backend = backendForModel(entry.info.model);
-    const newAgent = parent.addAgent(
-      uniqueName,
-      entry.info.model,
-      entry.info.avatar,
-      entry.info.color,
-      {
-        backend,
-        effort: entry.session.getState().config.effort,
-        ...(backend === "pi" && this.deps.piConfig()),
-      },
-      {
-        announceText: `${entry.info.avatar} **${uniqueName}** joined the team · from aside`,
-        handoff: {
-          asideId: aside.id,
-          text: seedText,
-          turnCount,
-        },
-      },
-    );
-
-    const newEntry = parent.agents.get(newAgent.id);
-    newEntry?.session.setPanelTools?.(this.deps.toolsFor(parent));
-    this.deps.onPromotedAgentAdded(parent, newAgent);
-
-    aside.aside.promoted = {
-      agentId: newAgent.id,
-      agentName: newAgent.name,
-      agentAvatar: newAgent.avatar,
-      agentColor: newAgent.color,
-      promotedAt: Date.now(),
-    };
-
-    this.deps.residency.flush(parent.id);
-    this.deps.residency.flush(aside.id);
-    this.deps.wsHub.broadcastUI({
-      type: "workspace_updated",
-      workspace: this.deps.listInfo(parent),
-    });
-    this.deps.wsHub.broadcastUI({
-      type: "workspace_updated",
-      workspace: this.deps.listInfo(aside),
-    });
-    return Promise.resolve({ aside, parent, newAgent });
   }
 
   archiveChildrenOf(parentWorkspaceId: string): void {

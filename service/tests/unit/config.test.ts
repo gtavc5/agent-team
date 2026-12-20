@@ -178,12 +178,10 @@ describe("loadConfig", () => {
   it.each(['"private-command"', "123"])("discards obsolete pi.acp.binary values (%s)", (value) => {
     const { pi } = config(`[pi.acp]
 binary = ${value}
-permissions = "auto_edit"
-runtime_updates = "notify"`);
+permissions = "auto_edit"`);
     expect(pi.acp).toEqual({
       ignoredBinary: true,
       permissions: "auto_edit",
-      runtime_updates: "notify",
     });
   });
 

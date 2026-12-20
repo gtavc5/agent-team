@@ -20,8 +20,7 @@ import { READ_ONLY_PI_TOOLS } from "../../../shared/aside";
 import { oauthAdapters, type OAuthQuotaContext } from "../quota/oauth";
 import { QuotaAdapterRegistry } from "../quota/registry";
 import type { QuotaWindow } from "../quota/schema";
-import * as provider from "./acp/adapter";
-import { ACP, ACP_MCP_TIMEOUT_SECONDS } from "../acp-provider/constants";
+import { providerCapabilities, allowsBoundarySteer, bundledProvider } from "./acp/capabilities";
 
 import type * as Wire from "./panel-dispatch";
 import { row as object } from "./pi-values";
@@ -75,7 +74,7 @@ async function registerChildExtensions(root: string, sessionId: string, acpEntry
     id: `yaat-${name}`,
     path: realpathSync(fileURLToPath(new URL(`./pi-${name}.mjs`, base))),
   }));
-  if (acpEntry) extensions.push({ id: ACP, path: realpathSync(acpEntry) });
+  if (acpEntry) extensions.push({ id: bundledProvider.id, path: realpathSync(acpEntry) });
   const options = { sessionId, extensions };
   type Register = (opts: typeof options) => { dispose(): void };
   const api = (await import(module.href)) as { registerRequiredChildExtensions: Register };
@@ -310,7 +309,6 @@ export default function piExtension(pi: ExtensionAPI) {
     if (started || m.getHeader()?.parentSession) return;
     started = true;
 
-    const seconds = ACP_MCP_TIMEOUT_SECONDS;
     if (
       !readOnly &&
       pi.getActiveTools().includes("bash") &&
@@ -330,10 +328,10 @@ export default function piExtension(pi: ExtensionAPI) {
         ...bash,
         execute(id, args, signal, update, current) {
           const requested = args.timeout;
-          const cap = Math.max(1, seconds - 10);
+          const cap = providerCapabilities(current.model?.provider).toolTimeoutSeconds;
           // Leave invalid timeouts to Pi, including values beyond Node's timer range.
           const capped =
-            current.model?.provider === ACP &&
+            cap !== undefined &&
             requested !== undefined &&
             requested > cap &&
             requested <= 2_147_483_647 / 1000;
@@ -475,7 +473,7 @@ export default function piExtension(pi: ExtensionAPI) {
     }
     options.selectedTools = select(options.selectedTools, search);
     options.sections.agent_team_panel = connected ? (toolset?.instructions ?? "") : "";
-    const instructions = provider.providerInstructions(ctx.model?.provider);
+    const instructions = providerCapabilities(ctx.model?.provider).instructions;
     if (instructions) options.sections.provider_panel = instructions;
     else delete options.sections.provider_panel;
 
@@ -531,7 +529,11 @@ export default function piExtension(pi: ExtensionAPI) {
             futureReset(ultraReset.at)
           : limited && !notRecoverable(error) && futureReset(reset);
       reset = detail = ultraReset = undefined;
-      if (retry && message.stopReason === "error" && message.provider !== ACP)
+      if (
+        retry &&
+        message.stopReason === "error" &&
+        providerCapabilities(message.provider).nativeLimitReset
+      )
         return { message: { ...message, yaatLimitReset: retry } };
     }
     const authenticated = recovery.authenticatePiRecoveryMessage(message, token);
@@ -548,7 +550,7 @@ export default function piExtension(pi: ExtensionAPI) {
     const id = event.message.role === "assistant" ? event.message.provider : ctx.model.provider;
     if (
       event.context.pendingMessages.length ||
-      !provider.allowsBoundarySteer(id, env.YAAT_PI_ACP_BOUNDARY_STEER === "1")
+      !allowsBoundarySteer(id, env.YAAT_PI_ACP_BOUNDARY_STEER === "1")
     )
       return;
     // Pi must stay at the turn boundary until the host finishes claiming the input.

@@ -1,15 +1,4 @@
-import {
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ReactNode,
-} from "react";
-import { toJsxRuntime } from "hast-util-to-jsx-runtime";
-import { Fragment, jsx, jsxs } from "react/jsx-runtime";
-import { highlightTree } from "../ui/highlight";
+import { useEffect, useState, type ReactNode } from "react";
 import { CopyButton } from "../ui/CopyButton";
 import { ImagePathContext, MdBlock } from "../chat/markdown";
 import {
@@ -20,7 +9,9 @@ import {
   type FileRef,
 } from "../ui/fileRef";
 import { formatSize, utf8Length } from "../ui/format";
+import { CodeView, languageFor } from "./CodeView";
 import { FileIcon } from "./FileIcon";
+import { readFileJson, type FileResponse, type FileView } from "./fileJson";
 import { Icon } from "../ui/Icon";
 import { CopyImageButton, ImagePreview, useImagePreview } from "./ImagePreview";
 import {
@@ -32,50 +23,8 @@ import {
   type Changes,
   type FileDiff,
 } from "./ChangesView";
-import { pickLines, textOffset, useSelectedLines, type PickedLines } from "./selection";
 
-// Lines picked out of a file or a diff, to ask about in the chat.
-export interface CodeQuote extends PickedLines {
-  path: string;
-  lang: string | null;
-}
-
-interface DirEntry {
-  name: string;
-  dir: boolean;
-  size: number;
-}
-
-// `ref`: a note's notes/... path, its notes/... links being the project's.
-export type FileView = (
-  | { kind: "dir"; path: string; entries: DirEntry[]; truncated: boolean }
-  | { kind: "text"; path: string; size: number; content: string; truncated: boolean }
-  | { kind: "image" | "binary"; path: string; size: number }
-) & { ref?: string };
-
-type Failure = { error: string; path?: string; candidates?: string[] };
-export type FileResponse<T> = { value: T } | Failure;
 type Fetched<T> = FileResponse<T> | { loading: true };
-
-export function readFileJson<T>(url: string, done: (r: FileResponse<T>) => void): () => void {
-  let cancelled = false;
-  fetch(url)
-    .then(async (res) => {
-      const body = (await res.json()) as T & Partial<Failure>;
-      if (!cancelled)
-        done(
-          res.ok
-            ? { value: body }
-            : { error: body.error ?? res.statusText, path: body.path, candidates: body.candidates },
-        );
-    })
-    .catch((e: unknown) => {
-      if (!cancelled) done({ error: e instanceof Error ? e.message : String(e) });
-    });
-  return () => {
-    cancelled = true;
-  };
-}
 
 function fetchJson<T>(url: string, done: (r: Fetched<T>) => void) {
   done({ loading: true });
@@ -88,66 +37,9 @@ function renderFetched<T>(state: Fetched<T>, render: (value: T) => ReactNode) {
   return render(state.value);
 }
 
-// Fixed so the line gutter, the code and the target-line band stay aligned.
-const LINE_HEIGHT = 18;
-// Highlighting a huge file blocks the main thread; beyond this it is plain.
-const HIGHLIGHT_LIMIT = 300_000;
-
-const LANG_BY_EXT: Record<string, string> = {
-  ts: "typescript",
-  tsx: "typescript",
-  mts: "typescript",
-  cts: "typescript",
-  js: "javascript",
-  jsx: "javascript",
-  mjs: "javascript",
-  cjs: "javascript",
-  json: "json",
-  jsonl: "json",
-  md: "markdown",
-  c: "c",
-  h: "cpp",
-  hh: "cpp",
-  hpp: "cpp",
-  hxx: "cpp",
-  cc: "cpp",
-  cpp: "cpp",
-  cxx: "cpp",
-  cs: "csharp",
-  py: "python",
-  rs: "rust",
-  go: "go",
-  java: "java",
-  lua: "lua",
-  sh: "bash",
-  bash: "bash",
-  zsh: "bash",
-  toml: "ini",
-  ini: "ini",
-  cfg: "ini",
-  conf: "ini",
-  yaml: "yaml",
-  yml: "yaml",
-  css: "css",
-  html: "xml",
-  htm: "xml",
-  xml: "xml",
-  svg: "xml",
-  sql: "sql",
-  diff: "diff",
-  patch: "diff",
-};
-
 function normPath(p: string): string {
   const s = p.replace(/\\/g, "/");
   return WIN_DRIVE.test(s) ? s.toLowerCase() : s;
-}
-
-export function languageFor(path: string): string | null {
-  const name = path.split(/[\\/]/).pop() ?? "";
-  if (/^(GNU)?makefile$/i.test(name)) return "makefile";
-  const ext = name.includes(".") ? name.split(".").pop()!.toLowerCase() : "";
-  return LANG_BY_EXT[ext] ?? null;
 }
 
 function parentOf(path: string): string {
@@ -196,68 +88,6 @@ function resolveFrom(dir: string, ref: string): string {
   return parts.join(sep) || "/";
 }
 
-export function CodeView({
-  content,
-  lang,
-  target,
-  onPick,
-}: {
-  content: string;
-  lang: string | null;
-  target: FileRef;
-  onPick?: (lines: PickedLines | null) => void;
-}) {
-  const lines = useMemo(() => {
-    const n = content.split("\n").length;
-    return content.endsWith("\n") ? n - 1 : n;
-  }, [content]);
-  const body = useMemo((): ReactNode => {
-    if (!lang || content.length > HIGHLIGHT_LIMIT) return content;
-    const tree = highlightTree(lang, content);
-    // Its typings name the global JSX namespace React 19 no longer has.
-    return tree ? (toJsxRuntime(tree, { Fragment, jsx, jsxs }) as ReactNode) : content;
-  }, [content, lang]);
-  const scroller = useRef<HTMLDivElement>(null);
-  useLayoutEffect(() => {
-    if (target.line && scroller.current) {
-      scroller.current.scrollTop = Math.max(0, (target.line - 4) * LINE_HEIGHT);
-    }
-  }, [target.line, content]);
-  const gutter = useMemo(() => Array.from({ length: lines }, (_, i) => i + 1).join("\n"), [lines]);
-  const text = useRef<HTMLPreElement>(null);
-  const read = useCallback(
-    (range: Range) => {
-      const pre = text.current;
-      return (
-        pre && pickLines(content, textOffset(pre, range, "start"), textOffset(pre, range, "end"))
-      );
-    },
-    [content],
-  );
-  useSelectedLines(text, read, onPick);
-  return (
-    <div className="code-view" ref={scroller}>
-      <div className="code-view-inner">
-        {target.line && (
-          <div
-            className="code-mark"
-            style={{
-              top: (target.line - 1) * LINE_HEIGHT,
-              height: ((target.endLine ?? target.line) - target.line + 1) * LINE_HEIGHT,
-            }}
-          />
-        )}
-        <div className="code-gutter" aria-hidden="true">
-          {gutter}
-        </div>
-        <pre className="code-text hljs" ref={text}>
-          <code>{body}</code>
-        </pre>
-      </div>
-    </div>
-  );
-}
-
 function DirView({
   view,
   open,
@@ -299,14 +129,13 @@ export interface FileRoot {
 // Read-only preview of a file or folder, in the Files panel: code with line
 // numbers (jumping to the referenced line), rendered markdown, images,
 // folder listings; and the branch's changes against its base, file by
-// file. Lines selected in a file or a diff can be asked about in the chat.
+// file.
 // Relative paths resolve against `wsId`'s folder; the parent remounts it
 // (a new key) for each file opened from the chat.
 export function FilesPanel({
   wsId,
   target,
   roots,
-  onAsk,
   onOpen,
   changesOnly,
   openFile,
@@ -314,7 +143,6 @@ export function FilesPanel({
   wsId: string;
   target: FileRef;
   roots: FileRoot[];
-  onAsk?: (quote: CodeQuote) => void;
   // Each path the reader opens within the panel.
   onOpen?: (ref: FileRef) => void;
   // Only the changes of `target`'s folder, a changed file opened elsewhere.
@@ -337,27 +165,6 @@ export function FilesPanel({
       if (!next.delete(folder)) next.add(folder);
       return next;
     });
-  const [picked, setPicked] = useState<PickedLines | null>(null);
-  const pick = onAsk && setPicked;
-  const askButton = (path: string, lang: string | null) =>
-    onAsk &&
-    picked && (
-      <button
-        className="fp-btn fp-ask"
-        title="Ask about these lines in the chat"
-        // Keeps the selection: the click reads it.
-        onPointerDown={(e) => e.preventDefault()}
-        onMouseDown={(e) => e.preventDefault()}
-        onClick={() => {
-          onAsk({ ...picked, path, lang });
-          document.getSelection()?.removeAllRanges();
-        }}
-      >
-        Ask about L{picked.from}
-        {picked.to > picked.from && `–${picked.to}`}
-      </button>
-    );
-
   const literal = ref.literalPath ? "&literal=1" : "";
   useEffect(() => {
     if (changesOnly) return;
@@ -431,7 +238,7 @@ export function FilesPanel({
   const top = "value" in changes ? changes.value.top : dir;
 
   if (changesOn) {
-    const shown = changed ? `${top}/${changed.path}` : top;
+    const shown = changed ? `${top.replace(/\/$/, "")}/${changed.path}` : top;
     return (
       <div className="files-panel">
         <div className="fp-bar">
@@ -447,6 +254,15 @@ export function FilesPanel({
           <span className="clip fp-path" title={shown}>
             <bdi>{changed ? changed.path : changesOnly ? (root?.label ?? top) : "Changes"}</bdi>
           </span>
+          {changed && (
+            <CopyButton
+              className="fp-btn"
+              source={shown}
+              label="Copy path"
+              icon="copyPath"
+              text={() => shown}
+            />
+          )}
           {changed ? (
             <ChangeCount added={changed.added} removed={changed.removed} />
           ) : (
@@ -483,13 +299,12 @@ export function FilesPanel({
         <div className="fp-body">
           {changed
             ? renderFetched(diff, (value) => (
-                <DiffView diff={value} lang={languageFor(changed.path)} onPick={pick} />
+                <DiffView diff={value} lang={languageFor(changed.path)} />
               ))
             : renderFetched(changes, (value) => (
                 <ChangesList changes={value} open={setChanged} closed={folded} toggle={fold} />
               ))}
         </div>
-        {changed && askButton(shown, "diff")}
       </div>
     );
   }
@@ -586,7 +401,7 @@ export function FilesPanel({
               </FileOpenContext.Provider>
             </div>
           ) : (
-            <CodeView content={view.content} lang={languageFor(path)} target={ref} onPick={pick} />
+            <CodeView content={view.content} lang={languageFor(path)} target={ref} />
           ))}
         {view?.kind === "text" && view.truncated && (
           <div className="file-note">
@@ -603,7 +418,6 @@ export function FilesPanel({
           </div>
         )}
       </div>
-      {view?.kind === "text" && askButton(path, languageFor(path))}
     </div>
   );
 }

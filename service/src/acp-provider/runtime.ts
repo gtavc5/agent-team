@@ -22,7 +22,7 @@ import { compileFunction, constants } from "node:vm";
 
 import type { AntigravityAcpConnection, AntigravityConnectionOptions } from "./acp/connection";
 import type { BindingSetup } from "./acp/diagnostics";
-import { abortError, AntigravityAcpError, isAuthFailure } from "./acp/errors";
+import { abortError, AntigravityAcpError, isAuthFailure } from "./primitives/errors";
 import { nativeAgyPermissionPolicy } from "./acp/native-cli";
 import { contextOverflow, quotaExhaustion } from "./acp/quota";
 import {
@@ -30,7 +30,8 @@ import {
   permissionModeId,
   unsupportedPermissionMode,
 } from "./acp/permission-policy";
-import { CheckpointReader, instructionsFor, type DeliveredSystem } from "./stream/instructions";
+import type { DeliveredSystem } from "./primitives/delivery";
+import { CheckpointReader, instructionsFor } from "./stream/instructions";
 import {
   AcpSessionStore,
   hasCursor,
@@ -51,16 +52,16 @@ import {
   DEFAULT_MAX_BINDINGS,
   PERMISSION_RESULT_KIND,
   PERMISSION_TOOL_NAME,
-} from "./constants";
-export { PERMISSION_RESULT_KIND, PERMISSION_TOOL_NAME } from "./constants";
+} from "./primitives/constants";
+export { PERMISSION_RESULT_KIND, PERMISSION_TOOL_NAME } from "./primitives/constants";
 import { mapSessionUpdate } from "./acp/events";
 import { localCredentialId } from "./auth";
 import { prepareAgy, agyLaunch, type AgySession } from "./home";
 import type { PiMcpBridge, ToolOmission, PiToolInvocation } from "./mcp/bridge";
-import { resolveUtilityCwd, type PermissionMode, type ToolActivityMode } from "./config";
-import { resolveAcpModelId } from "./models";
+import { resolveUtilityCwd, type PermissionMode, type ToolActivityMode } from "./primitives/config";
+import { resolveAcpModelId } from "./primitives/models";
 import { type PromptParts, buildPromptParts, MAX_PROMPT_BYTES, utf8Bytes } from "./stream/context";
-import { canonicalJson } from "./stream/json";
+import { canonicalJson } from "./primitives/json";
 import { PiEventWriter } from "./stream/pi-events";
 import { usageFromPrompt } from "./stream/usage";
 import { SliceUsage } from "./stream/slice-usage";
@@ -138,7 +139,6 @@ interface Binding {
   session: AcpNewSessionResponse;
   mode: PermissionMode;
   modeId: string;
-  pendingMode?: { mode: PermissionMode; modeId: string } | undefined;
   delivered: DeliveredSystem | undefined;
   checkpoints: CheckpointReader;
   modelId: string;
@@ -234,7 +234,6 @@ export class AntigravityRuntime {
   private readonly compactedKeys = new Set<string>();
   // Pi sessions whose saved record should have been removed but the store failed; never restore them.
   private readonly discardedSessions = new Set<string>();
-  private modeChanges = Promise.resolve();
   private evictionQueue: Promise<void> = Promise.resolve();
   private idleCleanupTimer: ReturnType<typeof setInterval> | undefined;
   private usageSeq = 0;
@@ -244,8 +243,8 @@ export class AntigravityRuntime {
   private readonly maxBindings: number;
   private readonly idleMs: number;
   private readonly metrics = new RuntimeMetrics();
-  private permissionMode: PermissionMode;
-  private toolActivityMode: ToolActivityMode;
+  private readonly permissionMode: PermissionMode;
+  private readonly toolActivityMode: ToolActivityMode;
 
   constructor(
     connectionFactory?: AntigravityConnectionFactory,
@@ -334,63 +333,6 @@ export class AntigravityRuntime {
 
   getPermissionMode(): PermissionMode {
     return this.permissionMode;
-  }
-
-  setPermissionMode(mode: PermissionMode): Promise<void> {
-    const change = this.modeChanges.then(async () => {
-      this.assertActive();
-      this.permissionMode = mode;
-      const acpPolicy = this.acpPermissionPolicy(mode);
-      await Promise.all(
-        [...this.resolvedBindings].map(async (binding) => {
-          if (binding.mode === mode && this.confirmedMode(binding) === mode) return;
-          // Native yolo is process-wide; an ACP mode update cannot add or remove its launch flag.
-          if (
-            nativeAgyPermissionPolicy(binding.mode).skipPermissions !==
-            nativeAgyPermissionPolicy(mode).skipPermissions
-          ) {
-            await this.invalidateBinding(binding);
-            return;
-          }
-          // Never change policy under an executing turn or leave an unsupported session alive.
-          const modeId = permissionModeId(
-            binding.connection.getSessionState(binding.session.sessionId),
-            acpPolicy,
-          );
-          if (!binding.turnCompletion && !binding.checkpoint && modeId !== undefined) {
-            binding.pendingMode = { mode, modeId };
-            try {
-              await binding.connection.setMode(binding.session.sessionId, modeId);
-              if (
-                this.resolvedBindings.has(binding) &&
-                confirmsPermissionMode(
-                  binding.connection.getSessionState(binding.session.sessionId),
-                  acpPolicy,
-                  modeId,
-                )
-              ) {
-                binding.mode = mode;
-                binding.modeId = modeId;
-                return;
-              }
-            } catch {
-              /* Close below; the next turn must negotiate again. */
-            } finally {
-              if (binding.pendingMode?.mode === mode && binding.pendingMode.modeId === modeId) {
-                binding.pendingMode = undefined;
-              }
-            }
-          }
-          await this.invalidateBinding(binding);
-        }),
-      );
-    });
-    this.modeChanges = change.catch(() => undefined);
-    return change;
-  }
-
-  setToolActivityMode(mode: ToolActivityMode): void {
-    this.toolActivityMode = mode;
   }
 
   getPermission(requestId: string): PermissionView | undefined {
@@ -607,7 +549,6 @@ export class AntigravityRuntime {
     const existing = this.bindings.get(key);
     this.retainBusyKey(key);
     try {
-      await this.modeChanges;
       signal.throwIfAborted();
       this.assertSessionEpoch(key, epoch, sessionEpoch);
       let binding = await existing?.catch(() => undefined);
@@ -702,7 +643,6 @@ export class AntigravityRuntime {
     credentialId: string,
   ): Promise<SummaryResult> {
     signal.throwIfAborted();
-    await this.modeChanges;
     signal.throwIfAborted();
     if (localCredentialId(process.env) !== credentialId) throw accountChanged();
     const key = `ephemeral:${crypto.randomUUID()}`;
@@ -809,7 +749,6 @@ export class AntigravityRuntime {
       this.compactedToolAccounts.delete(options.sessionId);
     this.retainBusyKey(key);
     try {
-      await this.modeChanges;
       this.assertSessionEpoch(key, epoch, sessionEpoch);
       const tools = context.tools ?? [];
       const acpModelId = resolveAcpModelId(model, options.reasoning);
@@ -824,7 +763,6 @@ export class AntigravityRuntime {
         this.getBinding(key, model, acpModelId, writer, tools, options.signal, undefined, replay);
       let binding = await acquire();
       const { piToolFingerprint } = await loadSdk();
-      await this.modeChanges;
       this.assertSessionEpoch(key, epoch, sessionEpoch);
       const fingerprint = piToolFingerprint(tools);
       const readOnly = readOnlyLaunch(tools);
@@ -946,7 +884,6 @@ export class AntigravityRuntime {
       let promptReturned = false;
       let onTurnAbort: (() => void) | undefined;
       try {
-        await this.modeChanges;
         this.assertSessionEpoch(key, epoch, sessionEpoch);
         // A queued caller may hold an obsolete binding after shutdown/mode changes.
         binding = await acquire();
@@ -1016,7 +953,6 @@ export class AntigravityRuntime {
             throw error;
           }
         }
-        await this.modeChanges;
         this.assertSessionEpoch(key, epoch, sessionEpoch);
         if (
           binding.mode !== this.permissionMode ||
@@ -1554,11 +1490,6 @@ export class AntigravityRuntime {
           "protocol",
           "Restored Antigravity session did not confirm model, effort and mode",
         );
-      if (mode !== this.permissionMode)
-        throw new AntigravityAcpError(
-          "protocol",
-          "Permission mode changed during session setup; retry the turn",
-        );
       attemptingFork = false;
       const createdBinding: Binding = {
         key,
@@ -1783,11 +1714,10 @@ export class AntigravityRuntime {
 
   private consumeUpdate(binding: Binding | undefined, notification: SessionNotification): void {
     if (!binding || notification.sessionId !== binding.session.sessionId) return;
-    const expected = binding.pendingMode ?? { mode: binding.mode, modeId: binding.modeId };
     if (
       (notification.update.sessionUpdate === "config_option_update" ||
         notification.update.sessionUpdate === "current_mode_update") &&
-      this.confirmedMode(binding, expected) !== this.permissionMode
+      this.confirmedMode(binding) !== this.permissionMode
     ) {
       binding.writer?.fail(
         new AntigravityAcpError(
@@ -1822,12 +1752,12 @@ export class AntigravityRuntime {
     for (const activity of mapSessionUpdate(notification)) {
       if (activity.type === "text") binding.writer.text(activity.delta);
       else if (activity.type === "thought") binding.writer.thinking(activity.delta);
-      else if (activity.type === "plan") binding.writer.thinking(activity.text);
+      else if (activity.type === "plan") binding.writer.thinking(activity.text, true);
       else if (activity.type === "tool") {
         if (this.toolActivityMode === "full") {
-          binding.writer.thinking(activity.text);
+          binding.writer.thinking(activity.text, true);
         } else if (this.toolActivityMode === "compact" && !activity.isUpdate) {
-          binding.writer.thinking(activity.compactText);
+          binding.writer.thinking(activity.compactText, true);
         }
       } else if (activity.type === "usage") {
         binding.slices?.observe(activity.used);
@@ -1934,16 +1864,13 @@ export class AntigravityRuntime {
     return nativeAgyPermissionPolicy(mode).acpPolicy;
   }
 
-  private confirmedMode(
-    binding: Binding,
-    expected = { mode: binding.mode, modeId: binding.modeId },
-  ): PermissionMode | undefined {
+  private confirmedMode(binding: Binding): PermissionMode | undefined {
     return confirmsPermissionMode(
       binding.connection.getSessionState(binding.session.sessionId),
-      this.acpPermissionPolicy(expected.mode),
-      expected.modeId,
+      this.acpPermissionPolicy(binding.mode),
+      binding.modeId,
     )
-      ? expected.mode
+      ? binding.mode
       : undefined;
   }
 

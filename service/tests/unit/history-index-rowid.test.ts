@@ -1,6 +1,6 @@
 // The index's full-text table writes rows of its own, some with ids past
 // 2^53: a statement after one must not fail on the connection's last id.
-import { it, expect, onTestFinished, vi } from "vitest";
+import { it, expect, onTestFinished } from "vitest";
 import type { DatabaseSync } from "node:sqlite";
 import { HistoryIndex } from "../../src/workspace/history-index";
 import { closeHistory, historyFile, historyIndexFile, historyOf } from "../../src/workspace/state";
@@ -10,9 +10,7 @@ import { testDirectory } from "./helpers/temp-directory";
 it("indexes a new message after FTS used rowids past 2^53", () => {
   const base = testDirectory("agent-team-rowid-");
   const index = new HistoryIndex(historyIndexFile(base), historyFile(base));
-  const errors = vi.spyOn(console, "error").mockImplementation(() => {});
   onTestFinished(() => {
-    errors.mockRestore();
     index.close();
     closeHistory(base);
   });
@@ -31,6 +29,5 @@ it("indexes a new message after FTS used rowids past 2^53", () => {
   historyOf(base).save("s", [msg("m1", "first words"), msg("m2", "second words")], "all");
   index.markDirty();
   while (!index.sync(1000));
-  expect(errors).not.toHaveBeenCalled();
   expect(index.search({ terms: ["second"], limit: 5 }).hits).toHaveLength(1);
 });

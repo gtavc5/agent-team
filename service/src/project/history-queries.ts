@@ -2,8 +2,6 @@ import * as fs from "fs";
 import * as path from "path";
 import { QUOTA_STALE_AFTER, type QuotaState } from "../../../shared/quota";
 import { gitStatus, gitWorktrees } from "../repo/git";
-import { normalizeAcpNamedItems } from "../session/acp/adapter";
-import { ACP } from "../acp-provider/constants";
 import {
   parseQueryClauses,
   type EntryInfo,
@@ -21,7 +19,7 @@ import type { ObjectiveStore } from "./objectives";
 import { canonicalPath, containsFolder, sameRoot } from "./paths";
 import { oneLine, projectLead, projectMembers, sessionState } from "./session-view";
 import type { Project, ProjectStore } from "./store";
-import type { PanelApi } from "./tools";
+import type { PanelApi } from "./domain";
 
 type QueryTools = Pick<
   PanelApi,
@@ -355,8 +353,7 @@ export function projectQueries(deps: ProjectQueryDeps): QueryTools {
   };
 }
 
-function quotaSection(quota: QuotaState, now: number, detailed: boolean): string[] {
-  const rows = normalizeAcpQuotaRows(quota.rows);
+function quotaSection({ rows }: QuotaState, now: number, detailed: boolean): string[] {
   if (!detailed) {
     const lines = rows.flatMap((row) => {
       if (row.availability !== "available" || now - row.observedAt >= QUOTA_STALE_AFTER) return [];
@@ -395,23 +392,16 @@ function quotaSection(quota: QuotaState, now: number, detailed: boolean): string
   return ["## Quota (user & task fit first; route quietly, mention only if blocked)", ...lines];
 }
 
-function normalizeAcpQuotaRows(rows: QuotaState["rows"]): QuotaState["rows"] {
-  const acpRows = normalizeAcpNamedItems(rows.filter((row) => row.provider === ACP));
-  let acpIndex = 0;
-  return rows.map((row) =>
-    row.provider === ACP ? { ...row, name: acpRows[acpIndex++].name } : row,
-  );
-}
-
 function quotaRowName(row: QuotaState["rows"][number]): string {
-  const group = (row.provider === ACP ? row.name.replace(/\s+Models$/i, "") : row.name).trim();
+  const isAntigravity = row.provider === "antigravity-acp";
+  const group = (isAntigravity ? row.name.replace(/\s+Models$/i, "") : row.name).trim();
   const redundant =
     !group ||
     group.toLowerCase().replace(/[^a-z0-9]/g, "") ===
       row.provider.toLowerCase().replace(/[^a-z0-9]/g, "") ||
     (/codex/i.test(row.provider) && /^codex$/i.test(group)) ||
     (row.provider === "kimi-coding" && /^kimi(?:\s+(?:code|coding))?$/i.test(group)) ||
-    (row.provider === ACP && /^antigravity(?:\s+acp)?$/i.test(group));
+    (isAntigravity && /^antigravity(?:\s+acp)?$/i.test(group));
   return redundant ? row.provider : `${row.provider}/${group}`;
 }
 

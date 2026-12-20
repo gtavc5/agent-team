@@ -1,25 +1,16 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { bypassLoopbackProxy } from "../../config/runtime";
 import { performance } from "node:perf_hooks";
-import { ACP, ACP_PREPARE_STEP } from "../../acp-provider/constants";
+import { ACP, ACP_PREPARE_STEP } from "../../acp-provider/primitives/constants";
 import { inspectAcpRuntime } from "../../acp-provider/agy";
 import { propagateAgyLogout } from "../../acp-provider/auth";
 import type { CcpaObservation, CcpaOperation, ProxyFailure } from "../../acp-proxy/limit-evidence";
 import type { CcpaProxy } from "../../acp-proxy/proxy";
 import { futureReset, notRecoverable } from "../../quota/reset";
-import { acpDiagnostic, blocksTransportRetry, hasAuthOrQuotaFailure } from "../network-failure";
-import type { UsageRecorder } from "../usage-observation";
-
-const instructions = [
-  "When pi_panel_tool is available on pi-bridge, use its describe and call actions to access the panel tools listed there.",
-  "For Pi delegation, use `subagent` as `pi_subagent` on pi-bridge (`mcp_pi-bridge_pi_subagent`) instead of native `invoke_subagent`.",
-  "You MUST NOT call `ask_question`. The panel cannot answer ACP elicitation requests, so calling it can stall or drop the interaction. Use pi_ask_questions on the pi-bridge MCP server for blocking decisions and authorization. If unavailable, ask clearly in plain text and end your turn. Wait for an explicit answer before dependent actions.",
-  "You MUST NOT use `schedule` (one-shot timers or `IsDaemon=false` cron polling), or wait or poll in the background to keep the current ACP turn open for external results such as CI, builds, deployments, or long commands. While an ACP turn stays open, the panel locks the session's message queue, blocking user follow-ups and worker reports, and does not surface native timer state. Report the current status and end your turn to return control. If you are the project lead and ongoing waiting or follow-up is authorized, hand it off to a worker via `start_session` or `manage_session` with action message and end your turn; the panel delivers the worker's result asynchronously.",
-].join("\n\n");
-
-export const providerInstructions = (id?: string) => (id === ACP ? instructions : undefined);
-export const allowsBoundarySteer = (id: string, acpBoundarySteer: boolean) =>
-  id !== ACP || acpBoundarySteer;
+import { acpDiagnostic, blocksTransportRetry, hasAuthOrQuotaFailure } from "./failure";
+import type { UsageObservation } from "../../../../shared/usage";
+import { providerCapabilities } from "./capabilities";
+export type ProviderProxy = Pick<CcpaProxy, "url" | "registerSession">;
 
 function atReceipt(failure: ProxyFailure) {
   return failure.status === 503
@@ -37,6 +28,14 @@ export type PiFailure = {
 };
 
 export class PiProviderAdapter {
+  static readonly capabilities = providerCapabilities;
+  static preferredModel(models: readonly string[]) {
+    const first = models[0];
+    const prefix = ACP + "/";
+    return first?.startsWith(prefix) && !inspectAcpRuntime().ready
+      ? (models.find((id) => !id.startsWith(prefix)) ?? first)
+      : first;
+  }
   private route?: ReturnType<CcpaProxy["registerSession"]>;
   private turn?: {
     model: string;
@@ -140,13 +139,17 @@ export class PiProviderAdapter {
     );
   }
 
-  constructor(private readonly proxy?: Pick<CcpaProxy, "url" | "registerSession">) {}
+  constructor(private readonly proxy?: ProviderProxy) {}
 
   bind(
     env: NodeJS.ProcessEnv,
     entry?: string,
     catalogOnly = false,
-    usage?: { piSessionId: string; workspaceId?: string; record: UsageRecorder["recordUsage"] },
+    usage?: {
+      piSessionId: string;
+      workspaceId?: string;
+      record: (observation: UsageObservation) => void;
+    },
   ) {
     this.dispose();
     this.readinessError = () => {
@@ -278,7 +281,7 @@ export class PiProviderAdapter {
     if ([`/${ACP}`, "/gemini-acp"].includes(command)) {
       if (["setup", "qualify", "update", "update-runtime"].includes(arg)) return ACP_PREPARE_STEP;
       if (["permissions", "tool-activity"].includes(arg) || (arg === "updates" && value))
-        return "Antigravity ACP permissions and runtime update policy are managed by YAAT. Configure [pi.acp] and restart YAAT.";
+        return "These settings cannot be changed during a panel session. Startup permissions are managed by YAAT in [pi.acp].";
       return arg === "quota" ? this.readinessError() : undefined;
     }
     if (command !== "/quota" && model?.startsWith(`${ACP}/`)) return this.readinessError();
@@ -330,19 +333,4 @@ export class PiProviderAdapter {
     this.route?.dispose();
     this.route = undefined;
   }
-}
-
-const CLAUDE_AND_GPT_MODELS = /^claude\s+and\s+gpt(?:\s+models)?$/i;
-
-export const normalizeAcpGroupName = (name: string): string =>
-  CLAUDE_AND_GPT_MODELS.test(name.trim()) ? "Claude" : name;
-
-export function normalizeAcpNamedItems<T extends { name: string }>(items: readonly T[]): T[] {
-  const seen = new Set(items.map((item) => item.name));
-  return items.map((item) => {
-    const name = normalizeAcpGroupName(item.name);
-    if (name === item.name || seen.has(name)) return item;
-    seen.add(name);
-    return { ...item, name };
-  });
 }

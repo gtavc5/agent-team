@@ -9,14 +9,8 @@ import { Type } from "typebox";
 
 import { inspectAcpRuntime } from "./agy";
 import { forkOrigin } from "./acp/fork";
-import {
-  isPermissionMode,
-  isToolActivityMode,
-  permissionModeLabel,
-  saveToolActivityMode,
-  type PermissionMode,
-} from "./config";
-import { ACP_PROTOCOL_VERSION, ACP_SDK_VERSION, PACKAGE_VERSION } from "./constants";
+import { permissionModeLabel } from "./primitives/config";
+import { ACP_PROTOCOL_VERSION, ACP_SDK_VERSION, PACKAGE_VERSION } from "./primitives/constants";
 import {
   PERMISSION_RESULT_KIND,
   PERMISSION_TOOL_NAME,
@@ -111,60 +105,9 @@ export function registerAntigravityAcp(
     getArgumentCompletions: completeAntigravityArguments,
     handler: async (args: string, ctx: ExtensionCommandContext) => {
       const command = args.trim() || "doctor";
-      if (command === "permissions" || command.startsWith("permissions ")) {
-        let requested = command.slice("permissions".length).trim().replaceAll("-", "_");
-        if (!requested) {
-          const choices = [
-            "yolo — allow commands and edits automatically (default)",
-            "auto-edit — allow edits automatically; commands may ask",
-            "default — ask before sensitive operations",
-          ];
-          const selected = await ctx.ui.select("Antigravity permission mode", choices);
-          if (!selected) return;
-          requested = selected.split(" ", 1)[0].replaceAll("-", "_");
-        }
-        if (!isPermissionMode(requested)) {
-          ctx.ui.notify("Usage: /antigravity-acp permissions [default|auto-edit|yolo]", "warning");
-          return;
-        }
-        const mode: PermissionMode = requested;
-        await runtime.setPermissionMode(mode);
-        syncHelperTools(ctx.model?.provider);
-        ctx.ui.notify(
-          mode === "yolo"
-            ? "Antigravity permission mode: yolo. Commands and edits may run without confirmation."
-            : `Antigravity permission mode: ${permissionModeLabel(mode)}.`,
-          mode === "yolo" ? "warning" : "info",
-        );
-        return;
-      }
-      if (command === "tool-activity" || command.startsWith("tool-activity ")) {
-        let requested = command.slice("tool-activity".length).trim().toLowerCase();
-        if (!requested) {
-          const choices = [
-            "compact — show one line when an Antigravity tool starts (default)",
-            "off — hide Antigravity tool activity in thinking blocks",
-            "full — show all Antigravity tool calls, updates, and output details",
-          ];
-          const selected = await ctx.ui.select("Antigravity tool activity", choices);
-          if (!selected) return;
-          requested = selected.split(" ", 1)[0]!;
-        }
-        if (!isToolActivityMode(requested)) {
-          ctx.ui.notify("Usage: /antigravity-acp tool-activity [off|compact|full]", "warning");
-          return;
-        }
-        runtime.setToolActivityMode(requested);
-        saveToolActivityMode(requested);
-        ctx.ui.notify(`Antigravity tool activity: ${requested}`, "info");
-        return;
-      }
       const verbose = command === "doctor --verbose";
       if (command !== "doctor" && command !== "status" && !verbose) {
-        ctx.ui.notify(
-          "Usage: /antigravity-acp [doctor|status|permissions|tool-activity]",
-          "warning",
-        );
+        ctx.ui.notify("Usage: /antigravity-acp [doctor|status]", "warning");
         return;
       }
       const acp = inspectAcpRuntime();

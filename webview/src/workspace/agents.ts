@@ -1,4 +1,4 @@
-import type { AgentInfo, RunState } from "../domain/client";
+import type { AgentInfo, RunState, Workspace } from "../domain/client";
 
 type Rgb = readonly [number, number, number];
 
@@ -96,6 +96,16 @@ export function agentState(a: AgentInfo): RunState {
   return a.busy ? "working" : "idle";
 }
 
+export type SessionState = "working" | "waiting" | "idle" | "archived";
+
+// The busiest state among a session's agents.
+export function sessionState(w: Workspace): SessionState {
+  if (w.archivedAt != null) return "archived";
+  const states = w.agents.map(agentState);
+  for (const s of ["working", "waiting"] as const) if (states.includes(s)) return s;
+  return "idle";
+}
+
 // "Something is going on": the agent is in a turn, or background work will
 // re-invoke it. Drives the sidebar pulse and the archive guard.
 export function isAgentActive(a: AgentInfo): boolean {
@@ -125,3 +135,6 @@ export function stateLabel(a: AgentInfo, connected: boolean): string {
   if (s === "waiting") return a.activity ?? "waiting on background work";
   return connected ? "online" : "offline";
 }
+
+// The branch a project usually sits on: not worth a word on every row.
+export const DEFAULT_BRANCH = /^(main|master)$/;

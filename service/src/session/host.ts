@@ -1,7 +1,7 @@
 import type { HostSessionHandle } from "./handle";
-import type { CcpaProxy } from "../acp-proxy/proxy";
+
 import type { QuotaSnapshot } from "../quota/schema";
-import { PiProviderAdapter } from "./acp/adapter";
+import { PiProviderAdapter, type ProviderProxy } from "./acp/adapter";
 import type { BackendObserver } from "./backend-lifecycle";
 import type { RateLimitSnapshot } from "./codex-rpc";
 
@@ -53,7 +53,7 @@ export class LocalHost implements Host {
       codex: (limits: RateLimitSnapshot) => void;
     },
     private readonly usageRecorder?: UsageRecorder,
-    private readonly ccpaProxy?: () => CcpaProxy | undefined,
+    private readonly ccpaProxy?: () => ProviderProxy | undefined,
     private readonly backendObserver?: BackendObserver,
   ) {
     this.id = id;

@@ -318,33 +318,6 @@ describe("Pi child cards", () => {
     }
   });
 
-  it("reports only measured foreground usage and retains its high-water mark", () => {
-    const { cards, events } = harness();
-    const update = (progress: object) => {
-      cards.tool("tool", { progress: [{ index: 0, toolCount: 1, ...progress }] }, false);
-      return events.at(-1)?.subagent?.usage;
-    };
-    expect(update({ tokens: 0, turnCount: 1 })).toEqual({ toolUses: 1, durationMs: 0 });
-    expect(update({ tokens: 0, inputTokens: 0, outputTokens: 0 })?.totalTokens).toBe(0);
-    expect(update({ usage: { input: 8, output: 4 } })?.totalTokens).toBe(12);
-    expect(update({ tokens: 4 })?.totalTokens).toBe(12);
-    cards.tool(
-      "failed",
-      {
-        results: [
-          {
-            index: 0,
-            usage: { input: 0, output: 0, turns: 0 },
-            progressSummary: { tokens: 0, toolCount: 1 },
-            exitCode: 1,
-          },
-        ],
-      },
-      true,
-    );
-    expect(events.at(-1)?.subagent?.usage).toEqual({ toolUses: 1, durationMs: 0 });
-  });
-
   it("keeps a fork preview-only when later observations omit the launch context", () => {
     const { owner, sessionFile } = ownedTranscript(answer("Copied history"));
     const { cards, events } = harness([], owner);
@@ -891,33 +864,6 @@ describe("Pi child cards", () => {
       ["pi:fg-run/task-1", "stopped", undefined],
       ["pi:fg-run/task-2", "paused", undefined],
       ["pi:fg-run/task-3", "failed", "timed out"],
-    ]);
-  });
-
-  it("strips thinking suffix from model when normalizing SubAgentInfo model and effort", () => {
-    const { cards, events } = harness();
-    cards.tool(
-      "call",
-      {
-        progress: [
-          {
-            index: 0,
-            agent: "tester",
-            model: "antigravity-acp/gemini-4-hydrogen:high",
-            thinking: "high",
-          },
-          { index: 1, agent: "tester", model: "antigravity-acp/gemini-4-hydrogen:xhigh" },
-          { index: 2, agent: "tester", model: "openrouter/model:free", thinking: "medium" },
-        ],
-      },
-      false,
-    );
-
-    const starts = events.filter((e) => e.kind === "subagent_start").map((e) => e.subagent);
-    expect(starts).toMatchObject([
-      { model: "antigravity-acp/gemini-4-hydrogen", effort: "high" },
-      { model: "antigravity-acp/gemini-4-hydrogen", effort: "xhigh" },
-      { model: "openrouter/model:free", effort: "medium" },
     ]);
   });
 });

@@ -1,10 +1,23 @@
-import { existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  readFileSync,
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import WebSocket from "ws";
-import { LEGACY_TELEMETRY_ACTIONS, type TelemetryEvent } from "../../../shared/telemetry";
+import {
+  ACTIVE_TELEMETRY_ACTIONS,
+  TELEMETRY_BATCH_MAX,
+  LEGACY_TELEMETRY_ACTIONS,
+  type TelemetryEvent,
+} from "../../../shared/telemetry";
 import { Server } from "../../src/server/server";
 import { TelemetryStore } from "../../src/storage/telemetry";
 
@@ -115,59 +128,45 @@ describe("server telemetry", () => {
     expect(files()).toEqual([]);
   });
 
-  it("accepts enumerated chat, trace, and workspace actions without changing older names", async () => {
+  it("round-trips each story action once and still reads earlier client actions", async () => {
     const api = await start(true);
-    const actions = [
-      "chat.file_link",
-      "chat.quote",
-      "workspace.switch",
-      "chat.send",
-      "chat.stop",
-      "chat.jump_latest",
-      "chat.quote_jump",
-      "chat.history_page",
-      "chat.diagram_preview",
-      "chat.cancel_queued",
-      "chat.steer_queued",
-      "chat.cancel_wakeup",
+    const corpus = readFileSync(join(__dirname, "../corpus/README.md"), "utf8");
+    const actions = corpus
+      .split("\n")
+      .filter((line) => line.startsWith("|"))
+      .flatMap((row) =>
+        Array.from(
+          (row.split("|").at(-2) ?? "").matchAll(/`([a-z_]+\.[a-z_]+)`/g),
+          (match) => match[1],
+        ),
+      );
+    expect([...actions].sort()).toEqual([...ACTIVE_TELEMETRY_ACTIONS].sort());
+    const legacy = [
       "sidebar.search",
       "stats.turn_toggle",
       "stats.step_toggle",
-      "stats.load_more",
       "usage.records",
-      "trace.step_toggle",
-      "trace.subagent_toggle",
-      "trace.subagent_page",
-      "trace.tool_toggle",
-      "trace.load_details",
-      "workspace.archive",
-      "workspace.restore",
-      "aside.effort_override",
-      "workspace.sidebar_switch",
-      "chat.send_quote_same",
-      "chat.send_quote_cross",
-      "search.start",
-      "files.ask",
-      "dialog.respond",
-    ] as const satisfies readonly TelemetryEvent["action"][];
-    expect(actions).toEqual(expect.arrayContaining([...LEGACY_TELEMETRY_ACTIONS]));
-    const events: TelemetryEvent[] = actions.map((action) => ({
-      ...event(Date.now(), "trigger"),
+    ] as const;
+    expect(LEGACY_TELEMETRY_ACTIONS).toEqual(legacy);
+    const outcomes: Partial<Record<TelemetryEvent["action"], TelemetryEvent["outcome"]>> = {
+      "search.jump": "stayed",
+      "panel.issues": "activate",
+      "panel.board": "open",
+      "usage.open": "open",
+      "dialog.add_agent": "confirm",
+      "dialog.add_session": "cancel",
+    };
+    const now = Date.now();
+    const events = [...(actions as TelemetryEvent["action"][]), ...legacy].map((action, i) => ({
+      ...event(now + i, outcomes[action] ?? "trigger"),
       action,
     }));
-    for (const [action, outcome] of [
-      ["search.jump", "stayed"],
-      ["board.ask_lead", "switched"],
-      ["panel.issues", "activate"],
-      ["panel.board", "open"],
-      ["usage.open", "open"],
-      ["dialog.add_agent", "confirm"],
-      ["dialog.add_session", "cancel"],
-    ] as const)
-      events.push({ ...event(Date.now(), outcome), action });
-    expect((await api.post({ tab_run_id: run, events })).status).toBe(204);
-    const invalid = { ...events[0], action: "chat.unknown" };
-    expect((await api.post({ tab_run_id: run, events: [invalid] })).status).toBe(400);
+    for (let i = 0; i < events.length; i += TELEMETRY_BATCH_MAX) {
+      expect(
+        (await api.post({ tab_run_id: run, events: events.slice(i, i + TELEMETRY_BATCH_MAX) }))
+          .status,
+      ).toBe(204);
+    }
     expect(await (await api.summary()).json()).toMatchObject({ recentChains: [events] });
   });
 

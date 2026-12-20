@@ -96,14 +96,9 @@ export function appendLiveThinking(current: string, delta: string): string {
   return LIVE_THINKING_TRUNCATED_PREFIX + body;
 }
 
-// Some ACP providers interleave background tool notifications with a single text block.
-// Summaries omit thinking bodies, so retain their placement independently of the text.
+// Summaries omit thinking bodies. Placement must survive without inspecting their text.
 export function isBackgroundToolActivity(event: StreamEvent) {
-  return (
-    event.kind === "thinking" &&
-    (event.backgroundToolActivity === true ||
-      event.content?.trimStart().startsWith("[Antigravity tool:"))
-  );
+  return event.kind === "thinking" && event.backgroundToolActivity === true;
 }
 
 export function isCompletedCompactEvent(

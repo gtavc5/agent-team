@@ -449,7 +449,7 @@ export async function runDemoBrowserSuite(options: DemoSuiteOptions = {}) {
     await visible(page.locator(".ws-info-branch .git-ahead"), 10_000);
     journeysVerified.push("workspace-switch-history-git-indicators");
 
-    // ---- Journey 3: Side panels (Files, Preview, Ask Lines, Git Changes Diff, Agents/Tasks) ----
+    // ---- Journey 3: Side panels (Files, Preview, Git Changes Diff, Agents/Tasks) ----
     await worker("mobile panels").click();
     await visible(workerReply, 10_000);
 
@@ -470,34 +470,6 @@ export async function runDemoBrowserSuite(options: DemoSuiteOptions = {}) {
 
     await copyFrom(files, path.join(seeded.worktrees.mobilePanels, "package.json"), "Copy path");
 
-    // Ask Lines flow: select lines in pre.code-text, click Ask button, verify quote in composer.
-    const selectedOk = await page.evaluate<boolean>(`(() => {
-      const pre = document.querySelector(".files-panel pre.code-text");
-      if (!pre) return false;
-      const walk = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT);
-      const nodes = [];
-      for (let n; (n = walk.nextNode()); ) if (n.textContent) nodes.push(n);
-      if (nodes.length < 3) return false;
-      const range = document.createRange();
-      const end = nodes[Math.min(nodes.length - 1, 6)];
-      range.setStart(nodes[1], 0);
-      range.setEnd(end, end.textContent.length);
-      const sel = window.getSelection();
-      if (!sel) return false;
-      sel.removeAllRanges();
-      sel.addRange(range);
-      document.dispatchEvent(new Event("selectionchange"));
-      return true;
-    })()`);
-    assert(selectedOk, "Failed to select lines inside FilesPanel code view");
-    const askBtn = files.locator("button.fp-ask");
-    await visible(askBtn);
-    await askBtn.click();
-    const composerValue = await page.locator("textarea").first().inputValue();
-    assert(
-      composerValue.includes("package.json:") && composerValue.includes("```json"),
-      `Expected composer to contain Ask Lines quote, got: ${composerValue.slice(0, 120)}`,
-    );
     // The Files panel remembers its last path across rail switches.
     await files.getByTitle("Parent folder").click();
 
@@ -537,6 +509,11 @@ export async function runDemoBrowserSuite(options: DemoSuiteOptions = {}) {
     await page.getByRole("button", { name: "Changes", exact: true }).click();
     await files.getByTitle("fresh.txt", { exact: true }).click();
     await files.locator(".diff-add", { hasText: fresh }).waitFor();
+    await copyFrom(
+      files,
+      path.join(seeded.worktrees.mobilePanels, "fresh.txt").split(path.sep).join("/"),
+      "Copy path",
+    );
 
     await files.getByTitle("Open the file").click();
     await visible(
@@ -566,7 +543,7 @@ export async function runDemoBrowserSuite(options: DemoSuiteOptions = {}) {
     await visible(mobileCard.locator('select[aria-label$="model"]'));
     await closeSidePanel();
     await hidden(panel);
-    journeysVerified.push("side-panels-files-diff-asklines-agents");
+    journeysVerified.push("side-panels-files-diff-agents");
 
     // ---- Journey 4: Board view (Objectives graph, detail drawer, Issues, Notes) ----
     const tBoard = performance.now();

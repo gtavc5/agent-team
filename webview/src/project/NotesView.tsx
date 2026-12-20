@@ -1,13 +1,8 @@
 import { useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { ImagePathContext, MdBlock, ProsePathContext } from "../chat/markdown";
 import { FileOpenContext, splitFileRef, WIN_DRIVE, type FileRef } from "../ui/fileRef";
-import {
-  CodeView,
-  languageFor,
-  readFileJson,
-  type FileResponse,
-  type FileView,
-} from "../panels/FilesPanel";
+import { CodeView, languageFor } from "../panels/CodeView";
+import { readFileJson, type FileResponse, type FileView } from "../panels/fileJson";
 import { FileIcon } from "../panels/FileIcon";
 import { Icon } from "../ui/Icon";
 import { CopyImageButton, ImagePreview, useImagePreview } from "../panels/ImagePreview";

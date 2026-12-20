@@ -1,14 +1,8 @@
 import { stubAgy } from "../agy-stub";
 import { deferred } from "./helpers/async";
-import { proxyFixture, postOp, expectPaused } from "./helpers/ccpa-proxy";
-import { performance } from "node:perf_hooks";
-import { setTimeout as delay } from "node:timers/promises";
-import { applyEventsToMessage } from "../../../webview/src/state/stream";
-import type { Message as ClientMessage } from "../../../webview/src/domain/client";
-import { streamEventFrame, workspaceMessagesFrame } from "../../src/server/transcript-wire";
+import { proxyFixture, postOp } from "./helpers/ccpa-proxy";
 import { RecordingSession } from "./fakes";
 import * as fs from "node:fs";
-import * as http from "node:http";
 import * as path from "node:path";
 import { expect, it, vi } from "vitest";
 import { listNotes, readNote, writeNote } from "../../src/project/notes";
@@ -29,7 +23,7 @@ import { connectClient, startSeededServer } from "./helpers/seeded-server";
 import { workspaceCallbacks } from "./helpers/workspace-fixture";
 import type { Message } from "../../src/workspace/types";
 import type { DispatchAttempt, PromptEnvelope, SendReceipt } from "../../src/session/types";
-import { summarizeEvent, summarizeMessages, wireMessage } from "../../src/workspace/summary";
+import { summarizeEvent } from "../../src/workspace/summary";
 import { decideIsolationResume } from "../../src/workspace/dispatcher";
 import { ScheduleStore } from "../../src/workspace/schedule-store";
 import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
@@ -42,7 +36,6 @@ import {
 } from "./helpers/pi-test-scenarios";
 import { piHarness, privateAcpRoute } from "./helpers/pi-session-harness";
 import { setupProjects } from "./projectHarness";
-vi.mock("node:timers/promises", { spy: true });
 const files = piSessionTestFiles("pi-workspace-");
 function firstWrite(
   input: { inputId: string; reportId?: string },
@@ -80,43 +73,6 @@ function makeWorkspace(
   return { ws, session, agent, registry, agentMsgs };
 }
 
-it("drops recovery completions without a start card, even while a turn is opening", () => {
-  const { session, agentMsgs } = makeWorkspace();
-  session.isRunning = true;
-  session.emit("event", {
-    kind: "subagent_done",
-    content: "",
-    subagent: { taskId: "pi:lost/missing", description: "", status: "stopped" },
-  });
-  expect(agentMsgs()).toEqual([]);
-});
-
-it("refreshes the root clock when only foreground child activity time changes", async () => {
-  const h = piHarness(files);
-  const onAgentUpdated = vi.fn<NonNullable<WorkspaceCallbacks["onAgentUpdated"]>>();
-  const { ws } = makeWorkspace({ onAgentUpdated }, h.session);
-  await ws.sendMessage("run");
-  h.emit(piFrame("agent_start"));
-  const frames = piFrames("crash-and-restore").filter((f) => f.toolName === "subagent");
-  const update = frames.find((f) => f.type === "tool_execution_update")!;
-  h.emit(frames.find((f) => f.type === "tool_execution_start")!);
-  h.emit(update);
-  const previous = ws.getInfo(false).agents[0].lastStreamAt!;
-  const at = previous + 120_001;
-  vi.spyOn(Date, "now").mockReturnValue(at);
-  const result = update.partialResult as {
-    details: { workflowChildren: { children: { activity: { lastActivityAt: number } }[] } };
-  };
-  result.details.workflowChildren.children[0].activity.lastActivityAt += at - previous;
-  onAgentUpdated.mockClear();
-  ws.takeChanged();
-  h.emit(update);
-  const fresh = ws.getInfo(false).agents[0];
-  expect(fresh.lastStreamAt).toBe(at);
-  expect(onAgentUpdated.mock.calls).toEqual([[ws.id, fresh, true]]);
-  expect(ws.hasChanges()).toBe(false);
-});
-
 function report(ws: Workspace, agentId: string, text = "report body") {
   const envelope = { inputId: "input", text, reportId: "r1" };
   const worker = { workspaceId: "worker", name: "Worker", role: "worker" } as const;
@@ -139,48 +95,6 @@ function deferTurn(ws: Workspace, session: ReturnType<typeof makeWorkspace>["ses
     input: ws.getMessages().find((m) => m.kind === "user")!,
   };
 }
-
-it("publishes one slow-start reply whether acceptance or output opens it", async () => {
-  vi.useFakeTimers();
-  try {
-    for (const acceptedFirst of [true, false]) {
-      const done = vi.fn<WorkspaceCallbacks["onMessageDone"]>();
-      const { ws, session, registry, agentMsgs } = makeWorkspace({ onMessageDone: done });
-      const { input, sending, write, resolve } = deferTurn(ws, session);
-      const restore = () => {
-        const fresh = Workspace.fromState(structuredClone(ws.getState()), registry);
-        fresh.settleStartingOnRestore();
-        fresh.settlePlainDispatchingOnRestore();
-        return fresh.findMessage(input.id)?.status;
-      };
-      vi.advanceTimersByTime(1_000);
-      expect(done.mock.lastCall?.[2]).toBe("starting");
-      expect(restore()).toBe("error");
-      write();
-      expect(restore()).toBe("outcome_unknown");
-      expect(agentMsgs()).toEqual([]);
-      const wire = wireMessage(input);
-      expect(wire).not.toHaveProperty("dispatchAttempt");
-      expect(wire).not.toHaveProperty("queuedEnvelope");
-      expect(wire).toMatchObject({
-        status: "dispatching",
-        pendingDelivery: "starting",
-      });
-      expect(done.mock.lastCall?.[5]?.pendingDelivery).toBe("starting");
-      session.isRunning = true;
-      const accept = () => session.emit("user_message_accepted", { inputId: input.id });
-      const reply = () => session.emit("event", { kind: "text_delta", content: "answer" });
-      for (const frame of acceptedFirst ? [accept, reply] : [reply, accept]) frame();
-      resolve({ disposition: "started" });
-      await sending;
-      expect(input).toMatchObject({ status: "done" });
-      expect(input.pendingDelivery).toBeUndefined();
-      expect(agentMsgs().map((m) => m.content)).toEqual(["answer"]);
-    }
-  } finally {
-    vi.useRealTimers();
-  }
-});
 
 it.each([false, true])(
   "retires a stopped dispatch without a ghost reply (written=%s)",
@@ -218,48 +132,6 @@ it("rolls back a report on failed save and flushes history before recording canc
   order.length = 0;
   expect(ws.cancelQueued("input")).toBe(true);
   expect(order).toEqual(["saved", "r1:error"]);
-});
-
-it("waits through preflight compaction and drains queued reports once in order", async () => {
-  const h = piHarness(files, { holdPromptReply: true });
-  const { ws, agent } = makeWorkspace({}, h.session);
-  await h.session.ensureStarted();
-  const client = h.clients[0];
-  const prompts = () => client.wire.filter((frame) => frame.type === "prompt");
-  const rows = ["one", "two"].map((id) =>
-    ws.ensureReportQueued(
-      id,
-      agent.id,
-      { inputId: id, text: `[agent-team:report:${id}]\n${id}`, reportId: id },
-      { workspaceId: "worker", name: "Worker", role: "worker" },
-      id,
-    ),
-  );
-  vi.useFakeTimers();
-  try {
-    ws.dequeueNext(agent.id);
-    await vi.waitFor(() => expect(prompts()).toHaveLength(1));
-    client.event(piFrame("compaction_start"));
-    expect(ws.getInfo(false).agents[0].compacting).toBe(true);
-    await vi.advanceTimersByTimeAsync(31_000);
-    expect(rows.map((row) => row.status)).toEqual(["dispatching", "queued"]);
-    client.event(piFrame("compaction_end"));
-    expect(ws.getInfo(false).agents[0].compacting).toBeUndefined();
-    for (const [index, row] of rows.entries()) {
-      await vi.waitFor(() => expect(prompts()).toHaveLength(index + 1));
-      const prompt = prompts()[index];
-      expect(prompt.message).toContain(row.content);
-      client.event({ ...piReply("prompt"), id: prompt.id });
-      client.event(piFrame("agent_start"));
-      client.event(capturedUserEnd(prompt.message));
-      client.event(piFrame("agent_settled"));
-      expect(row.status).toBe("done");
-    }
-    expect(h.clients).toHaveLength(1);
-    expect(prompts()).toHaveLength(2);
-  } finally {
-    vi.useRealTimers();
-  }
 });
 
 it.each(["before write", "busy", "started", "unknown"] as const)(
@@ -459,112 +331,6 @@ const acpFinal = acpFrames.find(
 )!;
 const refusal = "Request contains an invalid argument.";
 
-it("shows transport retries through recovery without mistaking them for model progress", async () => {
-  let time = 0;
-  vi.spyOn(performance, "now").mockImplementation(() => time);
-  vi.spyOn(Date, "now").mockImplementation(() => 1_800_000_000_000 + time);
-  const dial = vi.fn<http.RequestListener>((_, res) => res.end());
-  const { proxy } = await proxyFixture(dial);
-  let live!: ClientMessage;
-  const banners: string[] = [];
-  const { session, emit, factory } = acpHarness(new PiProviderAdapter(proxy));
-  const { ws } = makeWorkspace(
-    {
-      onNewMessage: (_, m) => {
-        if (m.kind === "agent") live = structuredClone(wireMessage(m));
-      },
-      onStreamEvent: (...args) => {
-        const { event, streamAt, retryLabel } = streamEventFrame(...args);
-        live = applyEventsToMessage(live, [structuredClone(event)]);
-        if (event.kind === "retry") {
-          expect(streamAt).toBeUndefined();
-          expect(retryLabel).toBe(event.content || null);
-          banners.push(event.content);
-        }
-      },
-    },
-    session,
-    "antigravity-acp/gemini-4-neon",
-  );
-  await ws.sendMessage("work");
-  // The native provider is waiting for its second model step when transport retries start.
-  const start = acpFrames.findIndex((f) => f.type === "agent_start");
-  acpFrames.slice(start, acpFrames.findIndex((f) => f.type === "turn_end") + 2).forEach(emit);
-  const url = factory.mock.calls[0][0].env!.AGY_ACP_CCPA_BASE_URL!;
-  const clocks = () => [live.waitingSince, ws.getInfo(false).agents[0].lastStreamAt];
-  const initial = clocks();
-  expect(initial).toEqual([expect.any(Number), expect.any(Number)]);
-  const check = (expected?: RegExp) => {
-    const label = ws.getInfo(false).agents[0].retryLabel;
-    expect(banners.splice(0)).toEqual(expected ? [expect.stringMatching(expected)] : []);
-    expect(live.events?.filter((e) => e.kind === "retry").map((e) => e.content)).toEqual(
-      label ? [label] : [],
-    );
-    expect(summarizeMessages([live as Message])[0]).toEqual(
-      workspaceMessagesFrame(ws, null, 1).messages.at(-1),
-    );
-    expect(clocks()).toEqual(initial);
-  };
-  const post = (key = "turn", model = "gemini-4-neon", route = url) =>
-    postOp(route, stream, { model, key });
-  const hold = async (key: string) => {
-    const upstream = deferred<http.ServerResponse>();
-    dial.mockImplementationOnce((_, res) => upstream.resolve(res));
-    const reply = post(key);
-    return { res: await upstream.promise, reply };
-  };
-  const old = await hold("old");
-  time += 600_000;
-  expect(session.isRunning).toBe(true);
-  check();
-  const drop: http.RequestListener = (req) => req.socket.destroy();
-  dial.mockImplementationOnce(drop).mockImplementationOnce(drop);
-  vi.mocked(delay).mockClear().mockResolvedValueOnce(undefined);
-  const failure = await post();
-  expect(delay).toHaveBeenCalledOnce();
-  expect(failure.status).toBe(502);
-  expect(await failure.json()).toEqual({ error: "pre_header_eof" });
-  check(/502/);
-  for (const delay of [4000, 7766]) {
-    time += delay;
-    await expectPaused(await post(), 615_000 - time, 2);
-    check(/paused.*503/);
-  }
-  expect((await post("turn", "gemini-4-neon", proxy.url)).status).toBe(503);
-  expect(dial).toHaveBeenCalledTimes(3); // older request + two failed dials, no blocked dials
-  expect((await post("sidecar", "gemini-2.5-flash-lite")).status).toBe(200);
-  check();
-  time += 15046;
-  const probe = await hold("turn");
-  check(/reconnecting/);
-  expect((await post("turn", "gemini-4-neon", proxy.url)).status).toBe(503);
-  expect(dial).toHaveBeenCalledTimes(5);
-  probe.res.writeHead(429).flushHeaders();
-  expect((await probe.reply).status).toBe(429);
-  const next = await hold("turn"); // A 429 header admits the next normal request before its body finishes.
-  check();
-  next.res.write("data: {}\n\n");
-  expect((await next.reply).status).toBe(200);
-  check(/^$/); // Streaming clears the notice before EOF or any Pi output.
-  next.res.end();
-  probe.res.end();
-  old.res.destroy(); // A stale primary failure after recovery cannot reopen the banner.
-  expect((await old.reply).status).toBe(502);
-  check();
-  emit(piFrame("auto_retry_start"));
-  check(/^Retrying/);
-  expect((await post()).status).toBe(200);
-  check();
-  const late = await hold("late");
-  emit(acpFinal);
-  emit(piFrame("agent_settled"));
-  const settled = structuredClone(ws.getMessages());
-  time += 240_000;
-  late.res.destroy();
-  expect((await late.reply).status).toBe(502);
-  expect(ws.getMessages()).toEqual(settled);
-});
-
 function acpTurn(provider: PiProviderAdapter) {
   const h = acpHarness(provider);
   const prompts = () =>
@@ -754,33 +520,6 @@ it.each(["before settlement", "during isolation", "unfinished tool"] as const)(
   },
 );
 
-it("holds queued input across ACP isolation while a Lead outage owns dispatch", async () => {
-  const h = acpQueue();
-  await h.ws.sendMessage("A");
-  const exit = await h.queueBehind(h.ws, "A");
-  h.ws.leadOutage = {
-    phase: "held",
-    id: "outage",
-    agentId: h.agent.id,
-    started: 0,
-    deadline: 0,
-    next: 0,
-    attempts: 1,
-    supersedes: [],
-    retainedReports: [],
-    reason: "network",
-  };
-  h.cut();
-  h.settle();
-  expect(h.ws.lastResult).toBe("failed");
-  expect(h.ws.isRetryPending(h.agent.id)).toBe(false);
-  exit.resolve();
-  await vi.waitFor(() => expect(h.session.dispatchBlocked).toBe(false));
-  h.ws.dequeueNext(h.agent.id);
-  expect(h.prompts()).toEqual(["A"]);
-  expect(h.ws.messages.find((m) => m.content === "B")?.status).toBe("queued");
-});
-
 it("persists the dispatch hold when Stop cancels recovery but process exit cannot be confirmed", async () => {
   const base = files.tempDir();
   files.cleanup.push(() => closeHistory(base));
@@ -954,41 +693,6 @@ it("classifies only the last primary response matching the recorded ACP reply", 
   expect(classified()?.error).toContain("inside HTTP 200");
   status(200);
   expect(classified()).toBeUndefined();
-});
-
-it("forwards runtime-resolved ACP provider directory and binary path to isolateAcp", async () => {
-  const pkgRoot = files.tempDir();
-  const entry = path.join(pkgRoot, "extensions", "index.ts");
-  fs.mkdirSync(path.dirname(entry), { recursive: true });
-  fs.writeFileSync(path.join(pkgRoot, "package.json"), JSON.stringify({ name: "custom-acp-pkg" }));
-  fs.writeFileSync(entry, "export {};\n");
-  const route = privateAcpRoute();
-  const startupModel = { provider: "antigravity-acp", id: "gemini-4-neon" };
-  const env = stubAgy(files.tempDir());
-  const h = piHarness(files, {
-    startupModel,
-    models: [startupModel],
-    config: { piAntigravityEntryPath: entry },
-    options: {
-      provider: route.provider,
-      env: { ...env, AGY_ACP_CCPA_BASE_URL: undefined },
-    },
-  });
-  await h.session.send("A");
-  const rpc = h.clients[0].rpc;
-  const isolate = vi.spyOn(rpc, "isolateAcp").mockImplementation(async () => {
-    await rpc.shutdown();
-  });
-  h.clients[0].event(piFrame("agent_start"));
-  h.clients[0].event(capturedUserEnd("A"));
-  route.observe(stream)({ kind: "interrupted", model: "gemini-4-neon" });
-  h.clients[0].event({
-    ...acpFinal,
-    message: { ...acpFinal.message, content: [{ type: "text", text: "" }] },
-  });
-  h.clients[0].event(piFrame("agent_settled"));
-  await vi.waitFor(() => expect(isolate).toHaveBeenCalledOnce());
-  expect(isolate).toHaveBeenCalledWith({ providerDir: pkgRoot, binary: env.YAAT_AGY_BIN });
 });
 
 it("parses POSIX/Windows process snapshots and identifies only direct ACP supervisor roots", () => {

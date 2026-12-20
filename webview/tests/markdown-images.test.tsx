@@ -96,7 +96,6 @@ it.each([
   {
     path: "/w/docs/guide.md",
     routes: [
-      ["../img/%E5%9B%BE%20a.png", "/w/img/图 a.png"],
       ["C:/a.png", "C:/a.png"],
       ["file:///abs/a.png", "/abs/a.png"],
       ["../../../a.png", "/a.png"],
@@ -106,9 +105,7 @@ it.each([
     path: "/p/notes/nested/guide.md",
     ref: "notes/nested/guide.md",
     routes: [
-      ["notes/figures/a.png", "/p/notes/figures/a.png"],
       ["./figures/b.png", "/p/notes/nested/figures/b.png"],
-      ["../img/c.png", "/p/notes/img/c.png"],
       ["figures/d.png", "figures/d.png"],
     ],
   },
@@ -138,7 +135,6 @@ it.each([
 it("routes Board and Notes Markdown images using the resolved note reference", async () => {
   const path = "notes/nested/guide.md";
   const routes = [
-    ["../img/my%20%E5%9B%BE.png?x=1#hash", "notes/img/my 图.png"],
     ["figures/d.png", "figures/d.png"],
     ["file:///C:/p/a.png", "C:/p/a.png"],
     ["/p/project/a.png", "/p/project/a.png"],

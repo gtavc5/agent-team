@@ -1,5 +1,6 @@
+import { TranscriptReader } from "./transcript";
+import type { DeliveredSystem } from "../primitives/delivery";
 import { createHash } from "node:crypto";
-import { fstatSync, readSync } from "node:fs";
 import {
   contentText,
   getCurrentSystemMessage,
@@ -7,20 +8,9 @@ import {
   renderSystemMessageUpdate,
   type Message,
 } from "@earendil-works/pi-ai";
-import { acpTranscriptRelativeParts } from "../../storage/layout";
-import { readRegularFromPinnedDir, withPinnedDirUnderRoot } from "../../storage/regular";
-
-const lineLimit = 8 * 1024 * 1024;
-type Cursor = { identity: string; offset: number; watermark: string };
 
 function hash(text: string) {
   return createHash("sha256").update(text).digest("base64url");
-}
-
-export interface DeliveredSystem {
-  base: string;
-  sections: Record<string, string>;
-  watermark: string;
 }
 
 export function instructionsFor(messages: Message[]) {
@@ -94,61 +84,30 @@ export function instructionsFor(messages: Message[]) {
 // A scan is speculative. Only the delivery cursor persisted by the completed prompt
 // acknowledges a native checkpoint, even when the same file is read after a restart.
 export class CheckpointReader {
-  private cursor?: Cursor;
+  private readonly reader = new TranscriptReader(8 * 1024 * 1024);
+  private watermark = "";
   read(home: string, id: string) {
     try {
-      this.cursor = withPinnedDirUnderRoot(home, home, (root) =>
-        readRegularFromPinnedDir(root, acpTranscriptRelativeParts(id), (fd, size) =>
-          scan(fd, size, this.cursor),
-        ),
+      this.reader.read(
+        home,
+        id,
+        (line, identity, end) => {
+          if (!line.includes("CHECKPOINT")) return;
+          try {
+            const row: unknown = JSON.parse(line.toString());
+            if (row && typeof row === "object" && "type" in row && row.type === "CHECKPOINT")
+              this.watermark = hash(identity + ":" + end + ":" + line.toString());
+          } catch {
+            /* Ignore malformed native records. */
+          }
+        },
+        () => {
+          this.watermark = "";
+        },
       );
-      return this.cursor.watermark;
+      return this.watermark;
     } catch {
       return "";
     }
   }
-}
-
-function scan(fd: number, size: number, cursor: Cursor | undefined): Cursor {
-  const { dev, ino } = fstatSync(fd, { bigint: true });
-  const identity = `${dev}:${ino}`;
-  let { offset, watermark } =
-    cursor?.identity === identity && cursor.offset <= size ? cursor : { offset: 0, watermark: "" };
-  let complete = offset,
-    length = 0;
-  let chunks: Buffer[] = [];
-  const buffer = Buffer.allocUnsafe(Math.min(65536, size - offset));
-  while (offset < size) {
-    const n = readSync(fd, buffer, 0, Math.min(buffer.length, size - offset), offset);
-    if (!n) break;
-    const bytes = buffer.subarray(0, n);
-    for (let pos = 0; pos < n;) {
-      const lf = bytes.indexOf(10, pos);
-      const part = bytes.subarray(pos, lf < 0 ? n : lf);
-      length += part.length;
-      if (lf < 0) {
-        if (length <= lineLimit) chunks.push(Buffer.from(part));
-        break;
-      }
-      if (length <= lineLimit) {
-        const line = chunks.length ? Buffer.concat([...chunks, part], length) : part;
-        if (line.includes("CHECKPOINT")) {
-          try {
-            const row: unknown = JSON.parse(line.toString());
-            if (row && typeof row === "object" && "type" in row && row.type === "CHECKPOINT")
-              watermark = hash(identity + ":" + (offset + lf) + ":" + line.toString());
-          } catch {
-            /* Ignore malformed native records. */
-          }
-        }
-      }
-      complete = offset + lf + 1;
-      length = 0;
-      chunks = [];
-      pos = lf + 1;
-    }
-    offset += n;
-  }
-  // A writer can be between writes. Re-read any incomplete final line next turn.
-  return { identity, offset: complete, watermark };
 }

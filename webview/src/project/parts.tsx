@@ -80,22 +80,13 @@ export function DetailSection({
   );
 }
 
-export function DetailHead({
-  id,
-  close,
-  children,
-}: {
-  id: string;
-  close: () => void;
-  children?: ReactNode;
-}) {
+export function DetailHead({ id, close }: { id: string; close: () => void }) {
   return (
     <div className="bp-detail-head">
       <button className="bp-back" aria-label="Back" onClick={close}>
         ‹
       </button>
       <span className="clip bp-id">{id}</span>
-      {children}
       <button
         className="side-panel-btn bp-close bp-detail-close"
         aria-label="Close details"

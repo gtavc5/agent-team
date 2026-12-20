@@ -1,5 +1,4 @@
 import type {
-  AgentHandoffSeed,
   AsideAdvisorLastReply,
   AsideAdvisorSpec,
   AsideContextMode,
@@ -44,7 +43,6 @@ export {
   resolveAsidePersona,
 } from "../../../shared/aside";
 export type {
-  AgentHandoffSeed,
   AsideAdvisorLastReply,
   AsideAdvisorSpec,
   AsideContextMode,

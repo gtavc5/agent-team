@@ -19,7 +19,7 @@ export interface QuotaSnapshot {
   availability: "available" | "unavailable" | "unsupported";
   reason?:
     | "not configured"
-    | "waiting for ACP setup"
+    | "waiting for provider setup"
     | "checking usage"
     | "usage unavailable"
     | "no quota adapter";
@@ -37,7 +37,7 @@ export interface QuotaRow {
 }
 
 export interface QuotaState {
-  acpPrepareStep?: string;
+  setupCommand?: string;
   refreshing: boolean;
   rows: QuotaRow[];
 }

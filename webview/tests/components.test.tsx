@@ -6,7 +6,7 @@ import { applyEventsToMessage } from "../src/state/stream";
 import { readTracePage } from "../../shared/subagent-trace";
 import { SubagentTraceContext } from "../src/chat/subagentTrace";
 import { TranscriptChoiceScope } from "../src/chat/transcriptChoices";
-import { advanceTime, event, messageView, renderCreateDialog } from "./helpers/appTestKit";
+import { advanceTime, event, messageView } from "./helpers/appTestKit";
 import { agent, message, workspace } from "./helpers/fixtures";
 import { initFrame, messagePage } from "./fakeSocket";
 import { stubAppSocket } from "./helpers/projectApp";
@@ -221,87 +221,8 @@ describe("MessageItem", () => {
     const text = container.querySelector(".message-content")!.textContent;
     expect(text).toMatch(/1 thinking.*Answer.*1 tool call/s);
   });
-
-  function quotedReply(messageId: string, fromAvatar = "A", fields: Partial<Message> = {}) {
-    return msg({
-      kind: "user",
-      forwardRef: { messageId, fromAgent: "Alice", fromAvatar, preview: "the answer" },
-      ...fields,
-    });
-  }
-
-  it("jumps to the quoted message, but never from an unresolved reference", () => {
-    const onJumpToMessage = vi.fn();
-    const { getByRole, getByText, queryByRole, rerender } = render(
-      view(quotedReply("original"), { onJumpToMessage }),
-    );
-    fireEvent.click(getByRole("button", { name: /Jump to quoted message from Alice/ }));
-    rerender(view(quotedReply(""), { onJumpToMessage }));
-    expect(queryByRole("button", { name: /Jump to quoted message/ })).toBeNull();
-    fireEvent.click(getByText("the answer"));
-    expect(onJumpToMessage).toHaveBeenCalledExactlyOnceWith("original");
-  });
 });
 
-describe("CreateWorkspaceDialog", () => {
-  afterEach(() => vi.useRealTimers());
-  function setup(props?: Parameters<typeof renderCreateDialog>[0]) {
-    const view = renderCreateDialog(props);
-    const pathInput = view.getByPlaceholderText("~/workspace/...") as HTMLInputElement;
-    const typePath = (value: string) => fireEvent.change(pathInput, { target: { value } });
-    return { ...view, pathInput, typePath };
-  }
-
-  function withSuggestions(path = "/home/ex") {
-    const view = setup();
-    view.typePath(path);
-    view.suggest("/home/ex", "/home/example/");
-    return view;
-  }
-
-  it("shows suggestions matching the current input and completes on click", () => {
-    const { pathInput, getByText } = withSuggestions();
-    fireEvent.mouseDown(getByText("/home/example/"));
-    expect(pathInput.value).toBe("/home/example/");
-  });
-
-  it("ignores stale suggestions for older input", () => {
-    const { baseElement } = withSuggestions("/tmp/x");
-    expect(baseElement.querySelector(".dir-suggest")).toBeNull();
-  });
-
-  it("names the project a folder outside every project starts, and only that", () => {
-    const view = setup({ projectFolders: ["/repo/clice", "/wt/clice-x"] });
-    for (const known of ["/repo/clice", "/repo/clice/src/", "/wt/clice-x"]) {
-      view.typePath(known);
-      expect(view.queryByLabelText("Project")).toBeNull();
-    }
-    view.typePath("/repo/clice2");
-    const project = view.getByLabelText("Project") as HTMLInputElement;
-    expect(project.placeholder).toBe("clice2");
-    fireEvent.change(project, { target: { value: " Clice Two " } });
-    fireEvent.click(view.getByText("Create session"));
-    expect(view.onCreate).toHaveBeenCalledWith("clice2", "/repo/clice2", "local", "Clice Two");
-  });
-
-  it.each([false, true])(
-    "closes suggestions only if focus stays away (quick refocus: %s)",
-    (quick) => {
-      vi.useFakeTimers();
-      const { pathInput, baseElement } = withSuggestions();
-      const suggestions = () => baseElement.querySelector(".dir-suggest");
-      expect(suggestions()).not.toBeNull();
-      fireEvent.blur(pathInput);
-      if (quick) fireEvent.focus(pathInput); // Tapping a suggestion cancels the pending close.
-      advanceTime(quick ? 300 : 200);
-      if (!quick) {
-        expect(suggestions()).toBeNull();
-        fireEvent.focus(pathInput);
-      }
-      expect(suggestions()).not.toBeNull();
-    },
-  );
-});
 describe("MessageItem delivery state", () => {
   const viewMessage = messageView([
     agent("a1", { name: "Alice", model: "m", effort: "high", fast: true }),

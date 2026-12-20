@@ -2,6 +2,10 @@ import { describe, expect, it, onTestFinished, vi } from "vitest";
 import type { BoundarySteer, HostSessionHandle } from "../../src/session/handle";
 import { makeUserMessage } from "../../src/workspace/dispatcher";
 import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
+import { mkdirSync, renameSync, rmdirSync } from "node:fs";
+import { testDirectory } from "./helpers/temp-directory";
+import { yaatLayout } from "../../src/storage/layout";
+import { saveWorkspace, saveIndex, loadAll, closeHistory } from "../../src/workspace/state";
 import type { WorkspaceState } from "../../src/workspace/types";
 import { summarizeMessages, wireMessage } from "../../src/workspace/summary";
 import { FakeHost, FakeSession } from "./fakes";
@@ -19,11 +23,17 @@ async function boundaryQueue(explicitOnly = false, projectFirst = false) {
       })),
   );
   const saved: WorkspaceState[] = [];
-  const onSaveNow = vi.fn(() => saved.push(structuredClone(ws.getState())));
+  const dir = testDirectory("boundary-steer-");
+  onTestFinished(() => closeHistory(dir));
+  const onSaveNow = () => {
+    saveWorkspace(dir, ws.getState());
+    saved.push(loadAll(dir)[0]);
+  };
   const onMessageDone = vi.fn<WorkspaceCallbacks["onMessageDone"]>();
   const { ws, agent, registry } = createWorkspace(host, { onSaveNow, onMessageDone }, "mock/test", {
     backend: "pi",
   });
+  saveIndex(dir, [ws.id]);
   onTestFinished(() => ws.dispose());
   const session = Object.assign(host.lastSession!, {
     steerTurnId: "turn-1",
@@ -58,7 +68,7 @@ async function boundaryQueue(explicitOnly = false, projectFirst = false) {
     expect(steer?.envelope).toMatchObject({ inputId: row.id, text: row.content, trigger: "user" });
     return steer!;
   };
-  return { ws, agent, registry, session, host, promote, first, row, saved, onMessageDone };
+  return { ws, agent, registry, session, host, promote, first, row, saved, onMessageDone, dir };
 }
 
 function endBoundaryTurn(ws: Workspace, agentId: string, session: FakeSession) {
@@ -352,14 +362,15 @@ describe("Queue durability", () => {
     expect(ws2.cancelQueued(directRow.id)).toBe(true);
 
     // 3. boundary steer claim()
-    const { ws: ws3, row: boundaryRow, promote, saved } = await boundaryQueue();
+    const { ws: ws3, row: boundaryRow, promote, dir } = await boundaryQueue();
     const steer = promote();
-    // Inject throwing onSaveNow through the workspace dispatcher's callback via spy on saved array push
-    const pushSpy = vi.spyOn(saved, "push").mockImplementationOnce(() => {
-      throw new Error("disk full");
-    });
-    expect(() => steer.claim()).toThrow("disk full");
-    pushSpy.mockRestore();
+    const metadata = yaatLayout(dir).workspaceMetadataFile(ws3.id);
+    renameSync(metadata, metadata + ".saved");
+    mkdirSync(metadata);
+    expect(() => steer.claim()).toThrow();
+    rmdirSync(metadata);
+    renameSync(metadata + ".saved", metadata);
+    expect(loadAll(dir)[0].messages?.find((m) => m.id === boundaryRow.id)?.status).toBe("queued");
     expect(boundaryRow).toMatchObject({ status: "queued", steering: true });
     expect(boundaryRow).not.toHaveProperty("dispatchAttempt");
     expect(ws3.cancelQueued(boundaryRow.id)).toBe(false);

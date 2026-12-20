@@ -20,7 +20,7 @@ import type { ProjectBoard } from "./board";
 import type { ProjectHost } from "./host";
 import { oneLine, projectLead, projectMembers } from "./session-view";
 import type { Project, ProjectStore } from "./store";
-import { selectablePresetNames, type StartSessionArgs } from "./tools";
+import { selectablePresetNames, type StartSessionArgs } from "./domain";
 
 // A lead asked to start everything at once must not spawn a burst of CLI
 // sessions on the user's account: worker tasks go out this far apart.

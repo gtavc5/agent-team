@@ -1,5 +1,5 @@
 import { catalogMatch } from "../../../shared/models";
-import { inspectAcpRuntime } from "../acp-provider/agy";
+import { PiProviderAdapter } from "./acp/adapter";
 
 import type { DiagnosticIssue } from "../../../shared/workspace-types";
 export type { DiagnosticIssue };
@@ -67,8 +67,5 @@ export function selectDefaultModel(
   configured: string | undefined,
 ): string | undefined {
   if (configured && catalogMatch(models, configured)) return configured;
-  const first = models[0];
-  if (first?.startsWith("antigravity-acp/") && !inspectAcpRuntime().ready)
-    return models.find((id) => !id.startsWith("antigravity-acp/")) ?? first;
-  return first;
+  return PiProviderAdapter.preferredModel(models);
 }

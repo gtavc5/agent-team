@@ -59,7 +59,6 @@ const SEALED_BLOCKED_WS_TYPES: ReadonlySet<ClientWsType> = new Set([
   "interrupt",
   "aside_send",
   "aside_invite",
-  "aside_promote",
 ]);
 
 export const ASIDE_BLOCKED_WS_TYPES: ReadonlySet<ClientWsType> = new Set([
@@ -467,9 +466,6 @@ export class WsMessageRouter {
           return effortFail("Project is sealed");
         }
         if (anyWorkspace.isArchived) return effortFail("Workspace is archived");
-        if (anyWorkspace.aside?.promoted) {
-          return effortFail("Aside is frozen after handoff promotion");
-        }
         try {
           anyWorkspace.setAgentEffort(agentId, effort);
         } catch (e) {
@@ -500,15 +496,6 @@ export class WsMessageRouter {
           schedules.invalidate(workspaceId, workspace.agents.size === 1 ? undefined : agentId);
         const dropped = workspace.removeAgent(agentId);
         if (!dropped) return;
-        for (const child of registry.childrenOf(workspace.id)) {
-          if (child.aside?.promoted?.agentId !== agentId) continue;
-          child.aside.promoted = undefined;
-          residency.flush(child.id);
-          wsHub.broadcastUI({
-            type: "workspace_updated",
-            workspace: workspaceHub.listInfo(child),
-          });
-        }
         residency.flush(workspaceId);
         for (const messageId of dropped)
           wsHub.broadcastMessageRemoved(workspaceId, messageId, workspace.hasQueuedInput);
@@ -764,25 +751,6 @@ export class WsMessageRouter {
                 asideId: targetAside.id,
                 newAgentId: agent.id,
                 newAgentName: agent.name,
-              }),
-            )
-            .catch((e: unknown) => asideResult({ ok: false, error: errorMessage(e) })),
-        );
-      }
-
-      case "aside_promote": {
-        const hub = this.deps.asideHub;
-        if (!hub) return asideResult({ ok: false, error: "Aside hub unavailable" });
-        const targetAsideId = msg.asideId ?? msg.workspaceId ?? "";
-        return void this.deps.track(
-          hub
-            .promoteAdvisor(targetAsideId, msg.agentId)
-            .then(({ aside: targetAside, newAgent }) =>
-              asideResult({
-                ok: true,
-                asideId: targetAside.id,
-                newAgentId: newAgent.id,
-                newAgentName: newAgent.name,
               }),
             )
             .catch((e: unknown) => asideResult({ ok: false, error: errorMessage(e) })),

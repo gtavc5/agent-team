@@ -6,6 +6,7 @@ import {
   restrictPrivateFile,
   PRIVATE_FILE_MODE,
 } from "../storage/layout";
+import { readBounded } from "../storage/regular";
 import { HistoryDb } from "./history-db";
 import { readJson as readStoredJson } from "../storage/atomic-write";
 import { Message, WorkspaceState } from "./types";
@@ -99,12 +100,31 @@ export function saveIndex(baseDir: string, workspaceIds: string[]): void {
 }
 
 /** Read indexed metadata without opening histories or migrating workspace files. */
-export function* readWorkspaceMetadata(baseDir: string): Iterable<WorkspaceState> {
-  const index = readJson<StateIndex>(indexPath(baseDir));
+export function* readWorkspaceMetadata(
+  baseDir: string,
+  workspaceId?: string,
+): Iterable<WorkspaceState> {
+  // Inspector requests must not traverse unrelated files or follow links outside the instance.
+  const read = <T>(file: string): T | null => {
+    if (workspaceId === undefined) return readJson<T>(file);
+    try {
+      const { bytes } = readBounded(
+        file,
+        2 * 1024 * 1024,
+        "Oversized context metadata",
+        yaatLayout(baseDir).root,
+      );
+      return JSON.parse(bytes.toString()) as T;
+    } catch {
+      return null;
+    }
+  };
+  const index = read<StateIndex>(indexPath(baseDir));
   if (!Array.isArray(index?.workspaceIds)) return;
   for (const id of index.workspaceIds) {
     if (typeof id !== "string" || !/^[a-zA-Z0-9_-]+$/.test(id)) continue;
-    const state = readJson<WorkspaceState>(metaPath(baseDir, id));
+    if (workspaceId !== undefined && id !== workspaceId) continue;
+    const state = read<WorkspaceState>(metaPath(baseDir, id));
     if (state?.id === id && Array.isArray(state.agents)) yield state;
   }
 }

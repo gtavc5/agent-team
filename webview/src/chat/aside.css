@@ -367,12 +367,6 @@
   }
 }
 
-.aside-advisor-menu-sep {
-  height: 1px;
-  margin: 3px 6px;
-  background: var(--border);
-}
-
 .aside-advisor-menu-item {
   display: flex;
   align-items: center;
@@ -384,10 +378,6 @@
   color: var(--text-primary);
   &:hover:not(:disabled) {
     background: var(--bg-hover);
-  }
-  &.promote {
-    color: var(--accent-text);
-    font-weight: 500;
   }
 }
 
@@ -409,35 +399,6 @@
 /* Nested flatness (UI_ZEN): strip inner background tints inside aside cards. */
 .aside-card :is(.step-group, .events-list, .step-group-body, .event, .event-detail, .banner) {
   background: transparent;
-}
-
-/* Hand-off dialog */
-.ap-agent.aside-promote-agent {
-  align-items: center;
-  gap: 10px;
-  margin-bottom: 12px;
-  & .ap-agent-name {
-    font-size: var(--fs-name);
-  }
-}
-
-.aside-promote-cost {
-  font-size: var(--fs-text);
-  color: var(--text-secondary);
-  line-height: 1.5;
-}
-
-.aside-promote-warning {
-  margin-top: 8px;
-  color: var(--warning);
-  font-size: var(--fs-meta);
-  line-height: 1.45;
-}
-
-.aside-promote-error {
-  margin-top: 8px;
-  font-size: var(--fs-meta);
-  color: var(--error);
 }
 
 @media (hover: none) {

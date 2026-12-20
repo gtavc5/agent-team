@@ -554,13 +554,13 @@ it.each(viewports)(
 );
 
 it.each(viewports)(
-  "Quota exposes window details and the ACP setup boundary inline at $width",
+  "Quota exposes window details and the provider setup command inline at $width",
   async ({ width, height, theme, mobile }) => {
     await themedViewport(width, height, theme);
     const now = Date.now();
     const quota: QuotaState = {
       refreshing: false,
-      acpPrepareStep: "yaat-service prepare-acp",
+      setupCommand: "yaat-service prepare-acp",
       rows: [
         {
           provider: "openai-codex",
@@ -573,7 +573,7 @@ it.each(viewports)(
           provider: "antigravity-acp",
           name: "",
           availability: "unavailable",
-          reason: "waiting for ACP setup",
+          reason: "waiting for provider setup",
           observedAt: 0,
           windows: [],
         },
@@ -603,9 +603,9 @@ it.each(viewports)(
     await tabTo(acp.element() as HTMLElement);
     await userEvent.keyboard("{Enter}");
     await expect.element(acp).toHaveAttribute("aria-expanded", "true");
-    const setup = panel.getByText(quota.acpPrepareStep!, { exact: true });
+    const setup = panel.getByText(quota.setupCommand!, { exact: true });
     await expect.element(setup).toBeVisible();
-    await expect.element(panel.getByText(/Waiting for explicit ACP setup/)).toBeVisible();
+    await expect.element(panel.getByText(/Waiting for provider setup/)).toBeVisible();
     await expect.element(acp).toHaveFocus();
     const sidebar = app.querySelector<HTMLElement>(".sidebar")!;
     const box = setup.element().getBoundingClientRect();

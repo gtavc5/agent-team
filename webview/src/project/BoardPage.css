@@ -476,18 +476,6 @@
     flex: 1;
   }
 }
-.bp-ask {
-  flex-shrink: 0;
-  padding: 3px 10px;
-  font-size: var(--fs-meta);
-  color: var(--purple);
-  background: var(--purple-soft);
-  border: 1px solid color-mix(in srgb, var(--purple) 35%, transparent);
-  border-radius: var(--radius-sm);
-  &:hover {
-    background: color-mix(in srgb, var(--purple) 18%, transparent);
-  }
-}
 .bp-detail-title {
   margin: 12px 0 10px;
   font-size: 16px;
@@ -971,7 +959,6 @@
       translate: 0 0;
     }
   }
-  .bp-ask,
   .bp-ref,
   .bp-session,
   .bi-ref {

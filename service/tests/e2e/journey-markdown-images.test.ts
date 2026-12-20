@@ -1,10 +1,32 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { crc32 } from "node:zlib";
 import type { Locator } from "playwright";
 import { expect, it } from "vitest";
 import { ProjectStore } from "../../src/project/store";
 import { historyMessage, userMessage } from "../unit/helpers/history";
 import { pilotBrowser, sandboxAgent } from "./pilot-browser";
+
+const pixel = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=",
+  "base64",
+);
+
+function oversizedPng() {
+  const text = Buffer.alloc(10 * 1024 * 1024, 0x61);
+  text.write("Comment\0");
+  const chunk = Buffer.alloc(12);
+  chunk.writeUInt32BE(text.length);
+  chunk.write("tEXt", 4);
+  chunk.writeUInt32BE(crc32(text, crc32(chunk.subarray(4, 8))), 8);
+  return Buffer.concat([
+    pixel.subarray(0, -12),
+    chunk.subarray(0, 8),
+    text,
+    chunk.subarray(8),
+    pixel.subarray(-12),
+  ]);
+}
 
 it("loads sandboxed PNG and SVG images in chat, Files and Notes", async () => {
   await pilotBrowser(
@@ -23,29 +45,27 @@ it("loads sandboxed PNG and SVG images in chat, Files and Notes", async () => {
       });
       const docs = join(cwd, "docs");
       const notes = store.notesDir("image-project");
+      const wideSvg =
+        '<svg xmlns="http://www.w3.org/2000/svg" width="2000" height="400"><rect width="2000" height="400" fill="teal"/></svg>';
       for (const dir of [docs, notes]) {
+        const nested = join(dir, "nested");
         const figures = join(dir, "figures");
         mkdirSync(figures, { recursive: true });
+        mkdirSync(nested);
         writeFileSync(
-          join(dir, "guide.md"),
-          `![Small chart](${dir === notes ? "notes/" : ""}figures/pixel.png?revision=1)\n\n![Wide chart](./figures/wide%20%E5%9B%BE.svg#chart)\n`,
+          join(nested, dir === notes ? "note-guide.md" : "guide.md"),
+          `![Small chart](${dir === notes ? "notes/figures" : "../figures"}/pixel.png?revision=1)\n\n![Wide chart](../figures/wide%20%E5%9B%BE.svg#chart)\n`,
         );
-        writeFileSync(
-          join(figures, "pixel.png"),
-          Buffer.from(
-            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a9z8AAAAASUVORK5CYII=",
-            "base64",
-          ),
-        );
-        writeFileSync(
-          join(figures, "wide 图.svg"),
-          '<svg xmlns="http://www.w3.org/2000/svg" width="2000" height="400"><rect width="2000" height="400" fill="teal"/></svg>',
-        );
+        writeFileSync(join(figures, "pixel.png"), pixel);
+        writeFileSync(join(figures, "wide 图.svg"), wideSvg);
       }
+      writeFileSync(join(notes, "links.md"), "Open [the nested note](note-guide.md).\n");
+      writeFileSync(join(notes, "figures", "standalone.svg"), wideSvg);
+      writeFileSync(join(docs, "figures", "large.png"), oversizedPng());
       const base = { hostId: "local", project: "Image project", createdAt: 1, cwd };
       const lead = "image-pilot";
       // Leave the repository URL uncached for the Files response checks below.
-      const wide = join(notes, "figures", "wide 图.svg").replaceAll("\\", "/");
+      const wide = join(notes, "figures", "standalone.svg").replaceAll("\\", "/");
       return [
         {
           ...base,
@@ -54,7 +74,14 @@ it("loads sandboxed PNG and SVG images in chat, Files and Notes", async () => {
           projectLink: { projectId: "image-project", role: "lead" },
           agents: [sandboxAgent(root, cwd)],
           messages: [
-            historyMessage("chart", `![Chart](<${wide}>)`, 1, { agentId: "pilot-agent" }),
+            historyMessage(
+              "chart",
+              `![Chart](<${wide}>)\n\nSee \`notes/nested/note-guide.md\`.`,
+              1,
+              {
+                agentId: "pilot-agent",
+              },
+            ),
             {
               ...userMessage("report", "Finished:\n\n![Result](figures/pixel.png)", 2),
               from: { role: "worker", workspaceId: "author", name: "Author" },
@@ -125,10 +152,16 @@ it("loads sandboxed PNG and SVG images in chat, Files and Notes", async () => {
         .click();
       const panel = page.locator(".files-panel");
       await panel.getByRole("button", { name: /^docs\// }).click();
-      const checkPreview = async (entry: Locator, preview: Locator, project: boolean) => {
-        const scope = project
-          ? ["project", "image-project", "notes/"]
-          : ["ws", "image-pilot", "/docs/"];
+      await panel.getByRole("button", { name: /^nested\// }).click();
+      const checkPreview = async (
+        entry: Locator,
+        preview: Locator,
+        location: "board" | "repository" | "workspace-note",
+      ) => {
+        const scope =
+          location === "board"
+            ? ["project", "image-project", "notes/"]
+            : ["ws", "image-pilot", location === "repository" ? "/docs/" : "/notes/"];
         const [key, id, prefix] = scope;
         const assets = [
           ["pixel.png", "image/png", "Small chart", 1],
@@ -164,15 +197,67 @@ it("loads sandboxed PNG and SVG images in chat, Files and Notes", async () => {
       await checkPreview(
         panel.locator(".dir-entry-name").getByText("guide.md", { exact: true }),
         panel.locator(".file-markdown"),
-        false,
+        "repository",
+      );
+      await panel.getByTitle("Parent folder").click();
+      await panel.getByTitle("Parent folder").click();
+      await panel.getByRole("button", { name: /^figures\// }).click();
+
+      const reads: string[] = [];
+      page.on("request", (request) => {
+        const url = new URL(request.url());
+        if (
+          url.pathname === "/api/file/raw" &&
+          url.searchParams.get("path")?.match(/\.(?:png|svg)$/)
+        ) {
+          reads.push(request.resourceType());
+        }
+      });
+      async function checkCopy(name: string, resourceTypes: string[], dimensions = [1, 1]) {
+        reads.length = 0;
+        await panel.locator(".dir-entry-name").getByText(name, { exact: true }).click();
+        const image = panel.getByRole("img");
+        await image.evaluate((el: HTMLImageElement) => el.decode());
+        expect(reads).toEqual(resourceTypes);
+        const copy = panel.getByRole("button", { name: "Copy image" });
+        await copy.press("Enter");
+        await panel.getByRole("button", { name: "Copied" }).waitFor();
+        const actual = await page.evaluate(async () => {
+          const [item] = await navigator.clipboard.read();
+          const bitmap = await createImageBitmap(await item.getType("image/png"));
+          const dimensions = [bitmap.width, bitmap.height];
+          bitmap.close();
+          return { types: item.types, dimensions };
+        });
+        expect(actual).toEqual({ types: ["image/png"], dimensions });
+        return panel.getByRole("link", { name: "Download", exact: true });
+      }
+      await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+      const downloadLink = await checkCopy("pixel.png", ["fetch"]);
+      expect(reads).toEqual(["fetch"]);
+      expect(await panel.getByRole("img").evaluate((el) => el.closest("a") === null)).toBe(true);
+      const [download] = await Promise.all([page.waitForEvent("download"), downloadLink.click()]);
+      expect(download.suggestedFilename()).toBe("pixel.png");
+      await panel.getByTitle("Parent folder").click();
+      await checkCopy("wide 图.svg", ["fetch"], [2000, 400]);
+      await panel.getByTitle("Parent folder").click();
+      await checkCopy("large.png", ["image"]);
+      expect(reads).toEqual(["image", "fetch"]);
+
+      await checkPreview(
+        chat.getByText("notes/nested/note-guide.md", { exact: true }),
+        panel.locator(".file-markdown"),
+        "workspace-note",
       );
       await page.getByRole("button", { name: "Objectives of Image project" }).click();
       await page.getByRole("button", { name: "Notes", exact: true }).click();
+      await page.getByRole("treeitem", { name: "links.md", exact: true }).click();
       await checkPreview(
-        page.getByRole("treeitem", { name: "guide.md", exact: true }),
+        page.getByText("the nested note", { exact: true }),
         page.locator(".file-markdown.bn-md"),
-        true,
+        "board",
       );
     },
+    { acceptDownloads: true },
   );
 }, 30_000);

@@ -5,7 +5,7 @@ import {
   type AssistantMessage,
 } from "@earendil-works/pi-ai";
 import { notRecoverable } from "../quota/reset";
-import { hasAuthOrQuotaFailure } from "./network-failure";
+import { hasAuthOrQuotaFailure } from "./acp/failure";
 
 // Pi 1.8.0 misses gateway "backend ... temporarily unavailable" wording after HTTP 200 SSE drops.
 // At `message_end` only formatted `errorMessage` is visible (dropped SSE codes are out of scope);

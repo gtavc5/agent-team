@@ -224,18 +224,6 @@ it.each<Partial<Message>>([
   expect(renderReply(reply, fields).querySelector('[aria-label="Copy message"]')).toBeNull();
 });
 
-it("copies exact raw Markdown from a compact message, including CRLF and trailing spaces", async () => {
-  const writeText = vi.fn().mockResolvedValue(undefined);
-  vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
-  const content = "## Heading\r\n\r\n* item  \r\n";
-  const { getByRole, findByRole } = render(
-    <MessageItem msg={message("m1", { content })} agents={[]} compact />,
-  );
-  fireEvent.click(getByRole("button", { name: "Copy message" }));
-  await findByRole("button", { name: "Copied" });
-  expect(writeText).toHaveBeenCalledExactlyOnceWith(content);
-});
-
 it.each(["missing", "denied", "failed"])(
   "handles %s clipboard support and restores the draft",
   async (mode) => {

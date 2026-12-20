@@ -249,7 +249,7 @@ export class QuotaMonitor<C> {
         )
       )
         return;
-      if (rows.some((r) => r.reason === "waiting for ACP setup")) {
+      if (rows.some((r) => r.reason === "waiting for provider setup")) {
         this.accept({ ...unavailable(id, now), reason: "checking usage" });
       }
       if (!this.refreshing) {

@@ -7,7 +7,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { AntigravityAcpConnection } from "../../../src/acp-provider/acp/connection";
 import type { AntigravityConnectionFactory } from "../../../src/acp-provider/runtime";
-import { FALLBACK_MODELS } from "../../../src/acp-provider/models";
+import { FALLBACK_MODELS } from "../../../src/acp-provider/primitives/models";
 import snap from "../../snap/agy-fork.json";
 
 // One replay may launch several real supervisor + CLI pairs in sequence.

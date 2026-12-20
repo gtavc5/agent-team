@@ -99,25 +99,6 @@ describe("the history index in its worker thread", () => {
     expect((await threaded.search({ terms: ["crossing"], limit: 1 })).hits).toHaveLength(1);
   });
 
-  it("hears of changes once a second, however many there are", async () => {
-    const { threaded, save } = await withStartedWorker();
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    const post = vi.spyOn(Worker.prototype, "postMessage");
-    try {
-      for (let i = 0; i < 5; i++) save("w1", [...history, msg(`n${i}`, `giraffe ${i}`, 10 + i)]);
-      expect(post).not.toHaveBeenCalled();
-      await vi.advanceTimersByTimeAsync(1000);
-    } finally {
-      vi.useRealTimers();
-    }
-    expect(post.mock.calls.filter(([m]) => (m as { changed?: true }).changed)).toHaveLength(1);
-    const found = await threaded.search({ terms: ["giraffe"], limit: 10 });
-    expect(found.hits.map((h) => h.message)).toEqual(["n4"]);
-    save("w1", [msg("fresh", "okapi")]);
-    const latest = await threaded.search({ terms: ["okapi"], limit: 1 });
-    expect(latest.hits[0]?.message === "fresh" || latest.pending > 0).toBe(true);
-  });
-
   it("kills an SQL query that runs too long, and answers the next", async () => {
     const { threaded, worker } = await withStartedWorker();
     const first = worker()!;

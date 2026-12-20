@@ -34,7 +34,6 @@ export const ACTIVE_TELEMETRY_ACTIONS = [
   "agent.reporting",
   "aside.send",
   "aside.invite",
-  "aside.promote",
   "aside.effort_override",
   "schedule.create",
   "schedule.cancel",
@@ -42,6 +41,9 @@ export const ACTIVE_TELEMETRY_ACTIONS = [
   "schedule.dismiss",
   "chat.file_link",
   "chat.send",
+  "context.step_select",
+  "context.raw_view",
+  "context.load_older",
   "chat.send_quote_same",
   "chat.send_quote_cross",
   "chat.stop",
@@ -59,8 +61,6 @@ export const ACTIVE_TELEMETRY_ACTIONS = [
   "trace.load_details",
   "search.start",
   "search.jump",
-  "files.ask",
-  "board.ask_lead",
   "usage.open",
   "sidebar.archive_toggle",
   "quota.refresh",
@@ -71,11 +71,9 @@ export const ACTIVE_TELEMETRY_ACTIONS = [
 ] as const;
 // Older clients and stored history still use these names.
 export const LEGACY_TELEMETRY_ACTIONS = [
-  "chat.cancel_wakeup",
   "sidebar.search",
   "stats.turn_toggle",
   "stats.step_toggle",
-  "stats.load_more",
   "usage.records",
 ] as const;
 export const TELEMETRY_ACTIONS = [

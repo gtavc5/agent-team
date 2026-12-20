@@ -5,6 +5,7 @@ import type { Workspace } from "../workspace/workspace";
 import { ProjectBoard } from "./board";
 import { ProjectCommitLock } from "./commit-lock";
 import { ProjectDispatch, START_SPACING_MS } from "./dispatch";
+import type { PanelApi } from "./domain";
 import { projectQueries } from "./history-queries";
 import type { ProjectHost, ProjectInfo } from "./host";
 import type { ModuleEntry } from "./issues";
@@ -24,7 +25,6 @@ import {
   withCollaborationContract,
   withProjectLocalInstructions,
   workerToolset,
-  type PanelApi,
 } from "./tools";
 
 export { START_SPACING_MS, SETTLE_MS, awaitsUser };

@@ -233,7 +233,7 @@ describe("file preview", () => {
 });
 
 describe("server websocket", () => {
-  it("survives a malformed frame from an authenticated client", async () => {
+  it("rejects malformed input and stays responsive to authenticated clients", async () => {
     await new Promise<void>((resolve, reject) => {
       const s = net.connect(port, "127.0.0.1", () => {
         s.write(
@@ -249,6 +249,66 @@ describe("server websocket", () => {
         s.on("close", () => resolve());
       });
     });
+    const { socket, send, all, next } = await connect();
+    for (const invalid of ["undefined", "null", "42", '"ping"', "[]", "{}", '{"type":123}']) {
+      socket.send(invalid);
+      expect((await next("error")).message).toMatch(/^Invalid message:/);
+    }
+    send({ type: "not_a_real_frame" });
+    expect(await next("error")).toMatchObject({
+      message: "Unknown message type: not_a_real_frame",
+    });
+
+    const workspaceId = "ws-h";
+    for (const [request, expected] of [
+      [
+        { type: "send_message", workspaceId, requestId: "missing" },
+        { type: "error", message: "Invalid send_message payload" },
+      ],
+      [
+        {
+          type: "send_message",
+          workspaceId,
+          content: "hi",
+          images: [{ name: "bad" }],
+          requestId: "image",
+        },
+        { type: "error", message: "Invalid images" },
+      ],
+      [
+        { type: "set_effort", workspaceId, agentId: "a-1", effort: "   ", requestId: "effort" },
+        { type: "set_effort_result", workspaceId, ok: false, error: "Invalid set_effort payload" },
+      ],
+      [
+        { type: "steer_queued", workspaceId, messageId: "m-1", requestId: "steer" },
+        { type: "steer_queued_result", workspaceId, messageId: "m-1", ok: false },
+      ],
+      [
+        {
+          type: "aside_send",
+          parentWorkspaceId: workspaceId,
+          anchorMessageId: "m-1",
+          content: "check",
+          advisors: [null],
+          requestId: "aside",
+        },
+        { type: "aside_result", ok: false, error: "Invalid aside_send payload" },
+      ],
+    ] as const) {
+      send(request);
+      expect(await next(expected.type)).toMatchObject({
+        ...expected,
+        requestId: request.requestId,
+      });
+    }
+    const errors = all("error").length;
+    send({ type: "ui_dialog_response", workspaceId });
+    send({ type: "load_subagent_trace", requestId: "not-a-number" });
+    send({ type: "ping" });
+    expect(await next("pong")).toEqual({ type: "pong" });
+    expect(all("error")).toHaveLength(errors);
+    expect(all("ui_dialog_rejected")).toEqual([]);
+    expect(all("subagent_trace_page")).toEqual([]);
     expect((await authenticatedRequest("/")).status).toBe(200);
     expect(child.exitCode).toBeNull();
   });

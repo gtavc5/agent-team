@@ -1,18 +1,11 @@
-import { fstatSync, readSync } from "node:fs";
+import { TranscriptReader } from "./transcript";
+import { isWarmPrompt } from "../primitives/prompt";
 import { calculateCost, type Model, type Usage } from "@earendil-works/pi-ai";
-import { acpTranscriptRelativeParts } from "../../storage/layout";
-import { readRegularFromPinnedDir, withPinnedDirUnderRoot } from "../../storage/regular";
 import { emptyUsage, token } from "./usage";
-
-interface Cursor {
-  dev: bigint;
-  ino: bigint;
-  offset: number;
-}
 
 /** One ACP prompt spans multiple Pi writers. Start at EOF even on a resumed binding. */
 export class SliceUsage {
-  private cursor?: Cursor;
+  private readonly reader = new TranscriptReader();
   private checkpoint = false;
   private readonly emitted = emptyUsage();
   private updates = 0;
@@ -84,11 +77,7 @@ export class SliceUsage {
         return;
       }
       if (row?.type === "USER_INPUT") {
-        this.checkpoint =
-          typeof row.content === "string" &&
-          /^\s*(?:<USER_REQUEST>\s*)?Write only a concise Markdown conversation checkpoint \(at most 2,000 words\)\./.test(
-            row.content,
-          );
+        this.checkpoint = typeof row.content === "string" && isWarmPrompt(row.content);
       }
       if (this.checkpoint || row?.type !== "PLANNER_RESPONSE") return;
       const input = token(row.input_tokens);
@@ -109,36 +98,13 @@ export class SliceUsage {
 
   private read(consume?: (line: string) => void) {
     try {
-      withPinnedDirUnderRoot(this.home, this.home, (root) =>
-        readRegularFromPinnedDir(root, acpTranscriptRelativeParts(this.sessionId), (fd, size) => {
-          const { dev, ino } = fstatSync(fd, { bigint: true });
-          if (!consume) {
-            this.cursor = { dev, ino, offset: size };
-            return;
-          }
-          const prev = this.cursor;
-          const offset =
-            prev && prev.dev === dev && prev.ino === ino && prev.offset <= size ? prev.offset : 0;
-          if (offset === 0) this.checkpoint = false;
-          const cursor = { dev, ino, offset };
-          this.cursor = cursor;
-          // Keep the cursor on a byte boundary after LF. A partial JSON/UTF-8 suffix is retried.
-          const buffer = Buffer.allocUnsafe(Math.min(65536, size - offset));
-          let tail = Buffer.alloc(0);
-          for (let pos = offset; pos < size;) {
-            const n = readSync(fd, buffer, 0, Math.min(buffer.length, size - pos), pos);
-            if (!n) break;
-            const bytes = Buffer.concat([tail, buffer.subarray(0, n)]);
-            pos += n;
-            let start = 0;
-            for (let end = bytes.indexOf(10); end !== -1; end = bytes.indexOf(10, start)) {
-              consume(bytes.toString("utf8", start, end));
-              start = end + 1;
-            }
-            tail = bytes.subarray(start);
-            cursor.offset = pos - tail.length;
-          }
-        }),
+      this.reader.read(
+        this.home,
+        this.sessionId,
+        consume && ((line) => consume(line.toString())),
+        () => {
+          this.checkpoint = false;
+        },
       );
     } catch {
       // Transcript telemetry is optional; a failed probe must not break a tool call.

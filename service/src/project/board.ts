@@ -28,7 +28,7 @@ import {
 import type { FrozenReportPlan } from "./report-journal";
 import { sessionState } from "./session-view";
 import type { ProjectStore } from "./store";
-import type { ItemPatch, ObjectiveFilter, ObjectivePatch } from "./tools";
+import type { ItemPatch, ObjectiveFilter, ObjectivePatch } from "./domain";
 
 // Commits whose distance from HEAD one read counts; past them a text shows
 // its commit only.

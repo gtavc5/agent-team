@@ -1,6 +1,5 @@
 import {
   isInterruptedMessage,
-  type AgentHandoffSeed,
   type AsideDividerMeta,
   type AsideForwardRefSource,
   type AsideInfo,
@@ -170,7 +169,6 @@ export interface AgentBaseInfo {
   avatar: string;
   color: string;
   isDefault: boolean;
-  handoff?: AgentHandoffSeed;
   backend?: Backend;
 }
 

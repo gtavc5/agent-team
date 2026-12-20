@@ -1,10 +1,11 @@
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join, normalize, sep } from "node:path";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { readNote, writeNote } from "../../src/project/notes";
 import { ProjectStore } from "../../src/project/store";
 import { recordUsage } from "../../src/usage/ledger";
 import { loadAll } from "../../src/workspace/state";
+import { deferred } from "../unit/helpers/async";
 import { runDemoJourney, startDemoFixture, type DemoFixture } from "./demo-journey-harness";
 
 const options = { viewport: { width: 1280, height: 800 }, timeout: 10_000 };
@@ -29,8 +30,13 @@ beforeAll(async () => {
     });
     const filesDir = join(seed.worktrees.mobilePanels, "journey files");
     mkdirSync(filesDir);
-    writeFileSync(join(filesDir, "broken.md"), "Open [missing.ts:2](missing.ts#L2).\n");
+    writeFileSync(
+      join(filesDir, "broken.md"),
+      "Open [missing.ts:2](missing.ts#L2), [a marked line](source.md#L3) or [a binary file](data.bin).\n",
+    );
     writeFileSync(join(filesDir, "sample.ts"), "const recovered = true;\n");
+    writeFileSync(join(filesDir, "source.md"), "# Source root\n\nRead this line.\n");
+    writeFileSync(join(filesDir, "data.bin"), Buffer.alloc(3072));
   });
 }, 45_000);
 
@@ -105,8 +111,113 @@ it("recovers from a real missing file linked by the workspace preview", async ()
       await expect
         .poll(() => panel.locator(".code-text").textContent())
         .toBe("const recovered = true;\n");
+      await panel.getByTitle("Parent folder").click();
+      await entry("broken.md").click();
+      await panel.getByText("a marked line", { exact: true }).click();
+      await panel.locator(".code-mark").waitFor();
+      expect(
+        await panel
+          .locator(".code-mark")
+          .evaluate((element) => element.getBoundingClientRect().height),
+      ).toBe(18);
+      await panel.getByRole("button", { name: "Preview", exact: true }).click();
+      await panel.getByRole("heading", { name: "Source root" }).waitFor();
+
+      await panel.getByTitle("Parent folder").click();
+      await entry("data.bin").click();
+      await panel.locator(".file-note", { hasText: /^Binary file \(3\.0 KB\)/ }).waitFor();
+      expect(await panel.locator(".code-view, .file-image").count()).toBe(0);
+      const raw = panel.getByRole("link", { name: "Raw", exact: true });
+      const rawResponse = await page.request.get(
+        new URL((await raw.getAttribute("href"))!, origin).href,
+      );
+      expect((await rawResponse.body()).equals(Buffer.alloc(3072))).toBe(true);
     },
   );
+}, 45_000);
+
+it("retains the companion panel pin across reload and closes on deliberate Escape", async () => {
+  await fixture.withPage(options, async (page) => {
+    await page.goto(fixture.origin);
+    const agents = page.getByRole("complementary", { name: "Agents", exact: true });
+    const openAgents = () => page.getByRole("button", { name: "Agents and sessions" }).click();
+    const pin = agents.getByRole("button", { name: "Pin beside the chat" });
+    await openAgents();
+    await expect.poll(() => pin.getAttribute("aria-pressed")).toBe("true");
+    await pin.click();
+    await expect.poll(() => pin.getAttribute("aria-pressed")).toBe("false");
+    await page.reload();
+    await openAgents();
+    await expect.poll(() => pin.getAttribute("aria-pressed")).toBe("false");
+
+    await agents.getByRole("button", { name: "Maximise over the chat" }).click();
+    expect(await agents.locator(".side-panel-resize").count()).toBe(0);
+    await page.locator("nav.side-rail").getByRole("button", { name: "Files", exact: true }).click();
+    const files = page.getByRole("complementary", { name: "Files", exact: true });
+    await expect
+      .poll(() =>
+        files.getByRole("button", { name: "Maximise over the chat" }).getAttribute("aria-pressed"),
+      )
+      .toBe("false");
+    await files.evaluate((element) =>
+      element.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", isComposing: true, bubbles: true }),
+      ),
+    );
+    expect(await files.isVisible()).toBe(true);
+    await page.keyboard.press("Escape");
+    await files.waitFor({ state: "detached" });
+  });
+}, 45_000);
+
+it("keeps a repeated file link on the newer preview when the prior read arrives late", async () => {
+  await fixture.withPage(options, async (page) => {
+    const { origin, seed } = fixture;
+    const { file, label } = seed.fileLinks[0];
+    const original = readFileSync(file, "utf8");
+    const selectedWorkspace = seed.workspaces.past;
+    const matchesFile = (url: URL) =>
+      url.pathname === "/api/file" &&
+      url.searchParams.get("ws") === selectedWorkspace &&
+      normalize(url.searchParams.get("path") ?? "") === file;
+    const captured = deferred<string>();
+    const release = deferred();
+    let reads = 0;
+    await page.route(matchesFile, async (route) => {
+      if (++reads !== 1) return route.continue();
+      const response = await route.fetch();
+      const body = (await response.json()) as { content: string };
+      captured.resolve(body.content);
+      await release.promise;
+      await route.fulfill({ response });
+    });
+    try {
+      writeFileSync(file, original + "\nOld preview body.\n");
+      await page.goto(origin);
+      await page.locator(".ws-archive-toggle").click();
+      await page.locator(".task-item-archived", { hasText: "parser crash" }).click();
+      const link = page.locator(".messages .file-ref", { hasText: label });
+      await link.click();
+      expect(await captured.promise).toContain("Old preview body.");
+      writeFileSync(file, original + "\nNew preview body.\n");
+      await link.click();
+      const preview = page.locator(".files-panel .code-text");
+      await expect.poll(() => preview.textContent()).toContain("New preview body.");
+      expect(reads).toBe(2);
+      const late = page.waitForResponse((res) => matchesFile(new URL(res.url())));
+      release.resolve();
+      await (await late).finished();
+      await page.evaluate(
+        () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+      );
+      expect(await preview.textContent()).toContain("New preview body.");
+      expect(await preview.textContent()).not.toContain("Old preview body.");
+    } finally {
+      release.resolve();
+      await page.unroute(matchesFile);
+      writeFileSync(file, original);
+    }
+  });
 }, 45_000);
 
 it("sets both persisted themes before the app bundle and restores the workspace", async () => {
@@ -204,7 +315,9 @@ it("reopens a note edited on disk without losing the conversation", async () => 
       original.version,
     );
     try {
-      await board.getByRole("button", { name: "Close the file" }).click();
+      await page.keyboard.press("Escape");
+      await board.getByRole("region", { name: "mobile-spec.md" }).waitFor({ state: "detached" });
+      await note.and(page.locator(":focus")).waitFor();
       await note.click();
       await board.getByText(marker, { exact: true }).waitFor();
       await board.getByRole("button", { name: "Close", exact: true }).click();
@@ -216,14 +329,99 @@ it("reopens a note edited on disk without losing the conversation", async () => 
   });
 }, 45_000);
 
+it("renames, archives, restores, and seals a project from its board", async () => {
+  await runDemoJourney("yaat-board-state-", options, async (page, { origin, dir, seed }) => {
+    const stored = () => new ProjectStore(dir).require(seed.projectId);
+    await page.goto(origin);
+    await page.locator(".task-item", { hasText: "mobile panels" }).click();
+    const report = page.getByRole("button", { name: "Reports to lead", exact: true });
+    await report.waitFor();
+    await page.getByRole("button", { name: "Objectives of agent-team" }).click();
+    const board = page.getByRole("dialog", { name: / objectives$/ });
+    const rename = board.getByTitle("Rename");
+    const input = board.getByRole("textbox", { name: "Project name" });
+    await rename.click();
+    await input.fill("Abandoned name");
+    await input.press("Escape");
+    await rename.waitFor();
+    expect(stored().name).toBe("agent-team");
+
+    await rename.click();
+    await input.fill("新名字");
+    await input.evaluate((element) =>
+      element.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Enter", isComposing: true, bubbles: true }),
+      ),
+    );
+    await input.and(page.locator(":focus")).waitFor();
+    expect(stored().name).toBe("agent-team");
+    await input.fill("  Saved Board  ");
+    await input.press("Enter");
+    await page.getByRole("dialog", { name: "Saved Board objectives" }).waitFor();
+    expect(stored().name).toBe("Saved Board");
+
+    await board.getByRole("button", { name: "Archive project" }).click();
+    await expect.poll(() => stored().archivedAt).toBeTypeOf("number");
+    await board.getByRole("button", { name: "Restore project" }).click();
+    await expect.poll(() => stored().archivedAt ?? null).toBeNull();
+
+    const seal = board.getByRole("button", { name: "Seal project", exact: true });
+    const confirm = page.getByRole("dialog", { name: "Seal project" });
+    await seal.click();
+    await confirm.getByRole("button", { name: "Cancel" }).click();
+    await confirm.waitFor({ state: "detached" });
+    expect(stored().status).toBe("active");
+    await seal.click();
+    await confirm.getByRole("button", { name: "Seal project", exact: true }).click();
+    await board.getByText("Sealed (read-only)", { exact: true }).waitFor();
+    expect(stored().status).toBe("sealed");
+    for (const name of ["Archive project", "Delete project", "Seal project"]) {
+      expect(await board.getByRole("button", { name, exact: true }).count()).toBe(0);
+    }
+    expect(await rename.count()).toBe(0);
+    await board.getByRole("button", { name: "Close", exact: true }).click();
+    await board.waitFor({ state: "detached" });
+    expect(await report.count()).toBe(0);
+  });
+}, 45_000);
+
 // Uses an isolated server fixture because restoring and deleting mutates workspace state on disk.
 it("restores an archived session and requires confirmation to delete it", async () => {
   await runDemoJourney("yaat-archive-", options, async (page, { origin, dir, seed }) => {
     await page.goto(origin);
     const group = page.locator(".ws-group:has(> .ws-group-project)", { hasText: "agent-team" });
-    await group.locator(".ws-archive-toggle").click();
-    await group.locator(".task-item-archived", { hasText: "file routes" }).click();
-    await page.getByRole("button", { name: "Restore", exact: true }).click();
+    await page.getByRole("button", { name: "Agents and sessions" }).click();
+    const agents = page.getByRole("complementary", { name: "Agents" });
+    const lead = agents.locator(".ap-session.active");
+    await lead.waitFor();
+    const unfold = lead.locator('.ap-toggle[aria-expanded="false"]');
+    if (await unfold.isVisible()) await unfold.click();
+    await lead.getByRole("button", { name: /^Actions for / }).waitFor();
+    expect(
+      await lead.locator(".report-switch,[aria-label=Archive],[aria-label=Stop]").count(),
+    ).toBe(0);
+    const past = agents.locator(".ap-archived");
+    expect(await past.evaluate((el: HTMLDetailsElement) => el.open)).toBe(false);
+    await past.locator("summary").click();
+    const card = agents.getByRole("region", { name: "file routes", exact: true });
+    const expand = card.locator('.ap-toggle[aria-expanded="false"]');
+    if (await expand.isVisible()) await expand.click();
+    await card.getByRole("button", { name: "Restore", exact: true }).click();
+    await past.getByText("file routes", { exact: true }).waitFor({ state: "detached" });
+    const reporting = card.getByRole("button", { name: "Reports to lead", exact: true });
+    if (await expand.isVisible()) await expand.click();
+    await reporting.click();
+    await card.getByRole("button", { name: "Not reporting", exact: true }).waitFor();
+    const saved = () => loadAll(dir).find((w) => w.id === seed.workspaces.routes);
+    await expect.poll(() => saved()?.projectLink?.unreported).toBe(true);
+    await card.getByRole("button", { name: /^Actions for / }).click();
+    await page.getByRole("button", { name: "Remove Shorekeeper", exact: true }).click();
+    await page
+      .getByRole("dialog", { name: "Remove Shorekeeper?" })
+      .getByRole("button", { name: "Remove agent" })
+      .click();
+    await expect.poll(() => saved()?.agents.length).toBe(0);
+    await agents.getByRole("button", { name: "Close Agents" }).click();
     const routes = group.locator(".task-item", { hasText: "file routes" });
     const remove = async () => {
       await routes.hover();
@@ -241,3 +439,98 @@ it("restores an archived session and requires confirmation to delete it", async 
       .toBe(false);
   });
 }, 45_000);
+
+it("completes a real directory and sends a project name only outside existing roots", async () => {
+  await runDemoJourney(
+    "yaat-session-folder-",
+    {
+      ...options,
+      ignoreConsoleError: (m) =>
+        m.text().startsWith("[server] Startup Pi model discovery is disabled."),
+    },
+    async (page, { origin, seed, dir }) => {
+      const outside = seed.repo + "-extra";
+      mkdirSync(outside);
+      const stale = outside.slice(0, -2);
+      const held = deferred<() => void>();
+      const creates: Record<string, unknown>[] = [];
+      await page.routeWebSocket(`ws://${new URL(origin).host}/`, (client) => {
+        const upstream = client.connectToServer();
+        client.onMessage((raw) => {
+          const frame = JSON.parse(String(raw)) as Record<string, unknown>;
+          if (frame.type === "create_workspace") creates.push(frame);
+          upstream.send(raw);
+        });
+        upstream.onMessage((raw) => {
+          const frame = JSON.parse(String(raw)) as Record<string, unknown>;
+          if (frame.type === "dirs" && frame.prefix === stale) held.resolve(() => client.send(raw));
+          else client.send(raw);
+        });
+      });
+      await page.goto(origin);
+      const create = async () => {
+        const i = creates.length;
+        await dialog.getByRole("button", { name: "Create session", exact: true }).click();
+        await expect.poll(() => creates.length).toBe(i + 1);
+        return creates[i];
+      };
+      const group = page.getByTitle("Open the lead of agent-team", { exact: true });
+      await group.hover();
+      const open = page.getByTitle("New session in agent-team", { exact: true });
+      await open.click();
+      const dialog = page.getByRole("dialog", { name: "New Session" });
+      const field = dialog.getByRole("combobox", { name: "Directory path" });
+      const project = dialog.getByRole("textbox", { name: "Project", exact: true });
+      expect(await field.inputValue()).toBe(seed.repo);
+      expect(await dialog.getByRole("checkbox").count()).toBe(0);
+      for (const known of [seed.repo, seed.repo + "/src", seed.worktrees.mobilePanels]) {
+        await field.fill(known);
+        expect(await project.count()).toBe(0);
+      }
+      const option = dialog.getByRole("option", { name: outside + sep, exact: true });
+      await field.fill(stale);
+      const release = await held.promise;
+      await field.fill(outside + "-missing");
+      release();
+      await page.evaluate(
+        () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+      );
+      expect(await option.count()).toBe(0);
+      await field.fill(outside.slice(0, -1));
+      await option.waitFor();
+      await field.evaluate((el: HTMLInputElement) => {
+        el.blur();
+        el.focus();
+      });
+      await expect.poll(() => option.count()).toBe(1);
+      await field.press("Escape");
+      await option.waitFor({ state: "hidden" });
+      await field.press("Escape");
+      await dialog.waitFor({ state: "hidden" });
+      await group.hover();
+      await open.click();
+      await field.fill(outside.slice(0, -1));
+      await option.click();
+      expect(await field.inputValue()).toBe(outside + sep);
+      await project.fill("  Second project  ");
+      expect(await create()).toMatchObject({
+        hostId: "local",
+        path: outside + sep,
+        projectName: "Second project",
+      });
+      // The demo disables Pi discovery. Creating a Lead requires a model, adding a session to an existing project does not.
+      await group.hover();
+      await open.click();
+      await dialog.getByRole("textbox", { name: "Name", exact: true }).fill("New worker");
+      expect(await create()).toEqual({
+        type: "create_workspace",
+        name: "New worker",
+        hostId: "local",
+        path: seed.repo,
+      });
+      await expect
+        .poll(() => loadAll(dir).find((ws) => ws.name === "New worker")?.projectLink)
+        .toMatchObject({ projectId: seed.projectId, role: "worker" });
+    },
+  );
+}, 45000);

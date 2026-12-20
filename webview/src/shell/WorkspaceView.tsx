@@ -12,7 +12,6 @@ import {
   type RefObject,
 } from "react";
 import { AsideCard } from "../chat/AsideCard";
-import { AsidePromoteDialog } from "../chat/AsidePromoteDialog";
 import { ColdHistoryHint, HistoryHint } from "../chat/HistoryHint";
 import type { AsideJumpTarget } from "../chat/MessageActions";
 import { DiagramCacheScope } from "../chat/diagramCache";
@@ -34,19 +33,13 @@ import {
   type Workspace,
 } from "../domain/client";
 import { AgentsPanel, type AgentsPanelActions } from "../panels/AgentsPanel";
-import type { CodeQuote, FilesPanel } from "../panels/FilesPanel";
+import type { FilesPanel } from "../panels/FilesPanel";
 import * as filesPanelLoader from "../panels/loadFilesPanel";
 import * as sessionContextLoader from "../panels/loadSessionContext";
 import { Rail } from "../panels/Rail";
 import { RawTextPanel } from "../panels/RawTextPanel";
 import { SidePanel } from "../panels/SidePanel";
-import {
-  fileRoots,
-  scopeSessions,
-  scopeSummary,
-  sessionState,
-  stateSummary,
-} from "../panels/scope";
+import { fileRoots, scopeSessions, scopeSummary, stateSummary } from "../panels/scope";
 import { useWorkspacePanels } from "../panels/useWorkspacePanels";
 import { steerKey } from "../state/serverClient";
 import {
@@ -71,7 +64,7 @@ import { useTranscriptReading } from "../viewport/useTranscriptReading";
 import { GitBar } from "../workspace/GitBar";
 import { LazyOverlay } from "../workspace/LazyOverlay";
 import { ReportSwitch } from "../workspace/ReportSwitch";
-import { agentState, isAgentActive, pillLabel } from "../workspace/agents";
+import { agentState, isAgentActive, pillLabel, sessionState } from "../workspace/agents";
 import { AgentAvatar } from "../workspace/avatar";
 
 // File links and images share the source workspace of a forwarded report.
@@ -107,7 +100,6 @@ const MAX_EXPANDED_ASIDES = 256;
 export type SwitchAction = "workspace.switch" | "workspace.sidebar_switch" | null;
 
 export interface WorkspaceShellActions {
-  appendTextForWorkspace: (wsId: string, append: (text: string) => string) => void;
   saveReadingPosition: () => void;
   forgetReadingPosition: (id: string) => void;
   startJump: (wsId: string, msgId: string, fromSearch: boolean) => void;
@@ -185,8 +177,7 @@ function sameAgentPanelMetadata(a: AgentInfo, b: AgentInfo): boolean {
       a.networkWaiting === b.networkWaiting &&
       a.retryPending === b.retryPending &&
       a.context === b.context &&
-      a.backgroundTasks === b.backgroundTasks &&
-      a.handoff === b.handoff)
+      a.backgroundTasks === b.backgroundTasks)
   );
 }
 
@@ -387,13 +378,8 @@ export const WorkspaceView = memo(function WorkspaceView({
     initialText?: string;
     sourceDraft?: string;
   } | null>(null);
-  const [asidePromote, setAsidePromote] = useState<{
-    asideId: string;
-    advisorId: string;
-  } | null>(null);
   useEffect(() => {
     setScheduleDialog(null);
-    setAsidePromote(null);
   }, [activeWsId]);
 
   const projectSealed = activeProject?.status === "sealed";
@@ -571,9 +557,7 @@ export const WorkspaceView = memo(function WorkspaceView({
       const existing = workspaceAsidesRef.current.find((a) => a.aside?.anchorMessageId === msg.id);
       if (existing) {
         forceExpandAside(existing.id);
-        if (!existing.aside?.promoted) {
-          draftStore.enterAsideScope(ws.id, existing.id, null);
-        }
+        draftStore.enterAsideScope(ws.id, existing.id, null);
         return;
       }
       draftStore.enterDraftAsideScope(ws.id, msg.id);
@@ -629,10 +613,6 @@ export const WorkspaceView = memo(function WorkspaceView({
     },
     [draftStore],
   );
-
-  const handlePromoteRequest = useCallback((aside: Workspace, advisor: AgentInfo) => {
-    setAsidePromote({ asideId: aside.id, advisorId: advisor.id });
-  }, []);
 
   const handleLoadAsideDetails = useCallback(
     (asideId: string, messageId: string) => {
@@ -724,7 +704,6 @@ export const WorkspaceView = memo(function WorkspaceView({
     openContext,
     hidePanel,
     hidePanelOnPhone,
-    revealComposer,
     panelStyle,
     railItems,
     fileScope,
@@ -743,7 +722,6 @@ export const WorkspaceView = memo(function WorkspaceView({
   });
 
   shellActionsRef.current = {
-    appendTextForWorkspace: draftStore.appendTextForWorkspace,
     saveReadingPosition,
     forgetReadingPosition,
     startJump,
@@ -813,27 +791,6 @@ export const WorkspaceView = memo(function WorkspaceView({
       return changed;
     },
     [selectWorkspace, startJump],
-  );
-
-  // Lines picked in the Files panel, quoted into the composer under their
-  // path (relative to the session's folder when inside it; in backticks, so
-  // an absolute one does not open the message as a slash command), ready for
-  // the question. A panel covering the composer (a phone's, a maximised
-  // one) steps aside.
-  const askAbout = useCallback(
-    (q: CodeQuote) => {
-      const cwd = activeWsRef.current?.cwd;
-      const path = cwd && q.path.startsWith(`${cwd}/`) ? q.path.slice(cwd.length + 1) : q.path;
-      const where = `\`${path}:${q.to > q.from ? `${q.from}-${q.to}` : q.from}\``;
-      const longest = Math.max(0, ...(q.text.match(/`{3,}/g) ?? []).map((m) => m.length));
-      const fence = "`".repeat(Math.max(3, longest + 1));
-      const quote = `${where}\n${fence}${q.lang ?? ""}\n${q.text}\n${fence}\n`;
-      const draft = draftStore.textareaRef.current?.value ?? "";
-      draftStore.replaceComposerText(draft.trim() ? `${draft.trimEnd()}\n\n${quote}` : quote);
-      recordTelemetry("files.ask");
-      revealComposer();
-    },
-    [draftStore, revealComposer],
   );
 
   const openScheduleDialog = useCallback(
@@ -1174,7 +1131,6 @@ export const WorkspaceView = memo(function WorkspaceView({
                                                   expandedAsideIds.has(anchoredAside.id)
                                                 }
                                                 onExpandedChange={setAsideExpanded}
-                                                projectSealed={projectSealed}
                                                 highlightAsideMessageId={highlightAsideMsgId}
                                                 expandSignalRev={
                                                   asideExpandSignal?.asideId === anchoredAside.id
@@ -1185,7 +1141,6 @@ export const WorkspaceView = memo(function WorkspaceView({
                                                 onExitScope={draftStore.exitAsideScope}
                                                 onQuoteSingle={handleQuoteAsideSingle}
                                                 onQuoteBundle={handleQuoteAsideBundle}
-                                                onPromoteRequest={handlePromoteRequest}
                                                 onJumpToMessage={jumpToMessageInActiveWs}
                                                 onJumpToAside={jumpToAside}
                                                 onJumpToWorkspaceMessage={jumpToWorkspaceMessage}
@@ -1248,7 +1203,6 @@ export const WorkspaceView = memo(function WorkspaceView({
                     contentKey={`${files.wsId}:${files.seq}`}
                     wsId={files.wsId}
                     target={files.ref}
-                    onAsk={askAbout}
                     onOpen={keepFile}
                   />
                 </SidePanel>
@@ -1261,7 +1215,6 @@ export const WorkspaceView = memo(function WorkspaceView({
                     contentKey={activeWs.id}
                     wsId={activeWs.id}
                     target={{ path: activeWs.cwd }}
-                    onAsk={askAbout}
                     changesOnly
                     openFile={(path) => {
                       recordTelemetry("panel.files");
@@ -1323,23 +1276,6 @@ export const WorkspaceView = memo(function WorkspaceView({
       </div>
 
       {activeWs && <Rail className="side-rail" items={railItems} />}
-
-      {asidePromote &&
-        activeWs &&
-        (() => {
-          const targetAside = workspaceAsides.find((a) => a.id === asidePromote.asideId);
-          const targetAdvisor = targetAside?.agents.find((a) => a.id === asidePromote.advisorId);
-          if (!targetAside || !targetAdvisor) return null;
-          return (
-            <AsidePromoteDialog
-              aside={targetAside}
-              advisor={targetAdvisor}
-              parentWorkspace={activeWs}
-              onClose={() => setAsidePromote(null)}
-              onPromoted={() => draftStore.exitAsideScope()}
-            />
-          );
-        })()}
 
       {scheduleDialog && activeWs?.id === scheduleDialog.workspaceId && scheduleAvailable && (
         <ScheduleDialog

@@ -3,7 +3,6 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { describe, expect, it } from "vitest";
 import { testDirectory } from "./helpers/temp-directory";
-import { saveToolActivityMode } from "../../src/acp-provider/config";
 import { resolveSupervisorEntry } from "../../src/acp-provider/acp/process";
 import {
   contextOverflow,
@@ -12,13 +11,12 @@ import {
   ResourceExhaustionTracker,
 } from "../../src/acp-provider/acp/quota";
 import { decodeSessionState } from "../../src/acp-provider/acp/session-state";
-import { completeAntigravityArguments } from "../../src/acp-provider/command-completions";
 import {
   costRatesFor,
   FALLBACK_MODELS,
   projectModels,
   PROVIDER_ID,
-} from "../../src/acp-provider/models";
+} from "../../src/acp-provider/primitives/models";
 import { identifyAcpRoots } from "../../src/session/acp/process-exit";
 
 describe("absorbed ACP provider", () => {
@@ -52,16 +50,6 @@ describe("absorbed ACP provider", () => {
     expect(result.status).toBe(64);
   });
 
-  it("saves tool activity without copying service permissions into the profile", () => {
-    const file = path.join(testDirectory("acp-profile-"), "config.json");
-    fs.writeFileSync(file, JSON.stringify({ nativeWorkflows: true }));
-    saveToolActivityMode("full", file);
-    expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual({
-      nativeWorkflows: true,
-      toolActivity: "full",
-    });
-  });
-
   it("resolves the bundled agy-acp-supervisor.mjs artifact and matches ACP process-tree isolation", () => {
     const supervisor = resolveSupervisorEntry();
     expect(path.basename(supervisor)).toBe("agy-acp-supervisor.mjs");
@@ -88,14 +76,6 @@ describe("absorbed ACP provider", () => {
       200,
     ]);
     expect([...identifyAcpRoots(rows, 100)]).toEqual([200]);
-  });
-
-  it("offers completions for ACP commands", () => {
-    expect(completeAntigravityArguments("")?.map((c) => c.value)).toEqual([
-      "doctor",
-      "permissions",
-      "tool-activity",
-    ]);
   });
 
   it("projects discovered ACP models and tracks 429 retries, quota notices, and context overflow", () => {

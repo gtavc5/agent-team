@@ -103,7 +103,6 @@ const ToastHost = memo(function ToastHost({
 });
 
 const NOOP_SHELL_ACTIONS: WorkspaceShellActions = {
-  appendTextForWorkspace: () => {},
   saveReadingPosition: () => {},
   forgetReadingPosition: () => {},
   startJump: () => {},
@@ -318,10 +317,6 @@ function AppShell() {
     [selectWorkspace],
   );
 
-  const appendTextForWorkspace = useCallback((wsId: string, append: (text: string) => string) => {
-    shellActionsRef.current.appendTextForWorkspace(wsId, append);
-  }, []);
-
   const phone = useMedia(PHONE);
   const toggleWorkspaceMenu = useCallback(() => {
     if (phone) setSidebarOpen((open) => !open);
@@ -528,7 +523,6 @@ function AppShell() {
           boardProjectId={boardProjectId}
           leaveBoard={leaveBoard}
           openWorkspace={openWorkspace}
-          appendTextForWorkspace={appendTextForWorkspace}
           askDeleteProject={askDeleteProject}
           askSealProject={askSealProject}
         />

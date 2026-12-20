@@ -46,7 +46,7 @@ export const snapshotSchema = z
     reason: z
       .enum([
         "not configured",
-        "waiting for ACP setup",
+        "waiting for provider setup",
         "checking usage",
         "usage unavailable",
         "no quota adapter",

@@ -12,10 +12,15 @@ import {
   type SessionNotification,
 } from "@agentclientprotocol/sdk/unstable";
 
-import { PACKAGE_VERSION } from "../constants";
-import { loadConfig } from "../config";
+import { PACKAGE_VERSION } from "../primitives/constants";
+import { loadConfig } from "../primitives/config";
 import { boundedNdjsonStream } from "./bounded-stream";
-import { abortError, AntigravityAcpError, AcpOperationTimeoutError, redact } from "./errors";
+import {
+  abortError,
+  AntigravityAcpError,
+  AcpOperationTimeoutError,
+  redact,
+} from "../primitives/errors";
 import { AntigravityProcess, type AntigravityProcessOptions } from "./process";
 import { PromptWatchdog } from "./prompt-watchdog";
 import { AcpDiagnostics, type AcpOperation, type BindingSetup } from "./diagnostics";

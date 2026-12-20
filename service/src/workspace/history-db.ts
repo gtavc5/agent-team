@@ -16,6 +16,19 @@ export function decodeMessageBody(body: string | Uint8Array, maxOutputLength?: n
     : zstdDecompressSync(body, { maxOutputLength }).toString("utf8");
 }
 
+// Earlier histories stored only the text of background notifications.
+function restoreActivity(events: Message["events"]) {
+  for (const event of events ?? []) {
+    if (
+      event.kind === "thinking" &&
+      event.backgroundToolActivity === undefined &&
+      event.content?.trimStart().startsWith("[Antigravity tool:")
+    )
+      event.backgroundToolActivity = true;
+    if (event.subagent) restoreActivity(event.subagent.events);
+  }
+}
+
 // Every workspace's messages, one row each, the Message as JSON. A save
 // writes only the messages that changed: a long history is tens of
 // megabytes. The search index (history-index.ts) is built from this file in
@@ -67,7 +80,11 @@ export class HistoryDb {
     const rows = this.db
       .prepare("select body, hash, seq from messages where session = ? order by seq")
       .all(session) as Array<{ body: string | Uint8Array; hash: string; seq: number }>;
-    const messages = rows.map((r) => JSON.parse(decodeMessageBody(r.body)) as Message);
+    const messages = rows.map((r) => {
+      const message = JSON.parse(decodeMessageBody(r.body)) as Message;
+      restoreActivity(message.events);
+      return message;
+    });
     this.written.set(session, new Map(messages.map((m, i) => [m.id, rows[i].hash])));
     this.nextSeq.set(session, rows.length ? rows[rows.length - 1].seq + 1 : 0);
     return messages;

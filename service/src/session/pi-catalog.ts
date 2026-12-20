@@ -1,5 +1,5 @@
 import { statelessPiReplay } from "./pi-token-estimate";
-import { ACP } from "../acp-provider/constants";
+import { providerCapabilities } from "./acp/capabilities";
 import * as path from "node:path";
 import { readJson } from "../storage/atomic-write";
 import type { PiRpcClient, Payload } from "./pi-rpc";
@@ -32,7 +32,7 @@ function metadata(model: Model): PiAvailableModel {
       )
     : ["off"];
   const variants =
-    provider === ACP && map
+    providerCapabilities(provider).variantEfforts && map
       ? Object.values(map).filter((v): v is string => typeof v === "string" && v.length > 0)
       : [];
   return {

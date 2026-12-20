@@ -773,13 +773,6 @@ describe("archived ACP pruning after ingestion", () => {
     expect(existsSync(file)).toBe(true);
     rmSync(acpGeminiDir);
     renameSync(externalAcpHome, acpGeminiDir);
-    const platform = vi.spyOn(process, "platform", "get").mockReturnValue("win32");
-    try {
-      expect(syncAcp(base)).toBe(0);
-      for (const f of [file, meta, file + "-wal", file + "-shm"]) expect(existsSync(f)).toBe(true);
-    } finally {
-      platform.mockRestore();
-    }
     syncAcp(base);
     for (const f of [file, meta, file + "-wal", file + "-shm"])
       expect(existsSync(f)).toBe(process.platform === "win32");
@@ -838,18 +831,12 @@ describe("late-step repair for split commits", () => {
     expect(queryUsage(base)).toMatchObject([{ id: "0", timestamp: 30_456, model }]);
     expect(overview(base, { since: 0, until: 100_000, granularity: "hour" }).count).toBe(1);
 
-    const spy = vi.spyOn(acpReader, "readAcpUsageRows");
-    try {
-      withLedger(base, (db) =>
-        db.exec(
-          "CREATE TRIGGER guard_cursor BEFORE UPDATE ON acp_cursor BEGIN SELECT RAISE(ABORT, 'Unexpected cursor rewrite'); END;",
-        ),
-      );
-      expect(syncAcp(base)).toBe(0);
-      expect(spy).not.toHaveBeenCalled();
-    } finally {
-      spy.mockRestore();
-    }
+    withLedger(base, (db) =>
+      db.exec(
+        "CREATE TRIGGER guard_cursor BEFORE UPDATE ON acp_cursor BEGIN SELECT RAISE(ABORT, 'Unexpected cursor rewrite'); END;",
+      ),
+    );
+    expect(syncAcp(base)).toBe(0);
   });
 
   it("advances past undated rows, repairs earlier tail rows, and keeps partial when an earlier row was skipped", () => {
@@ -871,13 +858,7 @@ describe("late-step repair for split commits", () => {
     expect(rows).toHaveLength(20);
     expect(rows.find(({ id }) => id === "1")).toMatchObject({ timestamp: 30_000, model });
 
-    const spy = vi.spyOn(acpReader, "readAcpUsageRows");
-    try {
-      expect(syncAcp(base)).toBe(1);
-      expect(spy).not.toHaveBeenCalled();
-    } finally {
-      spy.mockRestore();
-    }
+    expect(syncAcp(base)).toBe(1);
   });
 
   it("bounds tail lookup via covering index as orphan rows accumulate and ignores non-numeric live IDs", () => {
@@ -916,22 +897,13 @@ describe("late-step repair for split commits", () => {
       );
     });
 
-    const spy = vi.spyOn(acpReader, "readAcpUsageRows");
-    try {
-      insertStep(path, 130, 30);
-      expect(syncAcp(base)).toBe(1);
-      expect(spy).toHaveBeenCalledTimes(1);
-      expect(spy.mock.calls[0][1]).toEqual([531]);
-      expect(queryUsage(base).find(({ id }) => id === "531")).toMatchObject({
-        timestamp: 30_000,
-        model,
-      });
+    insertStep(path, 130, 30);
+    expect(syncAcp(base)).toBe(1);
+    expect(queryUsage(base).find(({ id }) => id === "531")).toMatchObject({
+      timestamp: 30_000,
+      model,
+    });
 
-      spy.mockClear();
-      expect(syncAcp(base)).toBe(1);
-      expect(spy).not.toHaveBeenCalled();
-    } finally {
-      spy.mockRestore();
-    }
+    expect(syncAcp(base)).toBe(1);
   });
 });

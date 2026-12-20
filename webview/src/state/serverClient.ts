@@ -606,8 +606,7 @@ export class ServerClient {
   private requestAside = (
     payload:
       | Omit<Extract<ClientWsMessage, { type: "aside_send" }>, "requestId">
-      | Omit<Extract<ClientWsMessage, { type: "aside_invite" }>, "requestId">
-      | Omit<Extract<ClientWsMessage, { type: "aside_promote" }>, "requestId">,
+      | Omit<Extract<ClientWsMessage, { type: "aside_invite" }>, "requestId">,
   ): Promise<AsideResult> => {
     const requestId = this.asideTracker.nextId();
     return new Promise<AsideResult>((resolve) => {
@@ -642,7 +641,4 @@ export class ServerClient {
 
   inviteAsideAdvisor = (asideId: string, advisor: AsideAdvisorSpec): Promise<AsideResult> =>
     this.requestAside({ type: "aside_invite", asideId, advisor });
-
-  promoteAsideAdvisor = (asideId: string, agentId: string): Promise<AsideResult> =>
-    this.requestAside({ type: "aside_promote", asideId, agentId });
 }

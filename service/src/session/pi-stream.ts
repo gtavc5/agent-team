@@ -18,7 +18,13 @@ export class PiReply {
     this.text = "";
   }
 
-  update(index: number, type: string, content: string, emit: (event: StreamEvent) => void) {
+  update(
+    index: number,
+    type: string,
+    content: string,
+    emit: (event: StreamEvent) => void,
+    backgroundToolActivity = false,
+  ) {
     if (!Number.isInteger(index)) return;
     const now = Date.now();
     const block: Block = this.blocks.get(index) ?? {
@@ -50,7 +56,7 @@ export class PiReply {
         let contentOffset = this.base;
         for (const [i, b] of this.blocks) if (i < index && b.text) contentOffset += b.sent.length;
         emit({ kind: "thinking_delta", content: "", durationMs, thinkingFollows: true });
-        emit({ kind: "thinking", content, durationMs, contentOffset });
+        emit({ kind: "thinking", content, durationMs, contentOffset, backgroundToolActivity });
       }
     }
   }

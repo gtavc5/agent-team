@@ -3,7 +3,6 @@ import { sharedGeminiSlug } from "../../../shared/models";
 import {
   isContextClearedMessage,
   originLabel,
-  type AgentHandoffSeed,
   type AsideDividerMeta,
   type AsideInfo,
   type AsideState,
@@ -244,14 +243,9 @@ export class Workspace {
     this.normalizedCwd =
       normalizedCwd ?? (fs.existsSync(cwd) ? fs.realpathSync.native(cwd) : path.resolve(cwd));
     this.hostRegistry = hostRegistry;
-    // Pre-upgrade saved asides carried a server-side `collapsed` flag; collapse
-    // is client-local now, so strip the legacy key on restore.
-    this.aside = aside;
-    if (this.aside) {
-      if ("collapsed" in this.aside) {
-        const { collapsed: _legacyCollapsed, ...rest } = this.aside;
-        this.aside = rest;
-      }
+    if (aside) {
+      const { parentWorkspaceId, anchorMessageId, anchor, advisors, summary } = aside;
+      this.aside = { parentWorkspaceId, anchorMessageId, anchor, advisors, summary };
       // Old advisor records carried display metadata, never session permissions.
       for (const [id, advisor] of Object.entries(this.aside.advisors)) {
         if ("readOnlyEnforcement" in advisor) {
@@ -284,12 +278,6 @@ export class Workspace {
           this.endedTurn(entry);
         },
         replaceSteeredReply: (entry, msg) => this.replaceSteeredReply(entry, msg),
-        onHandoffConsumed: (agentId) => {
-          const entry = this.agents.get(agentId);
-          if (!entry) return;
-          entry.info.handoff = undefined;
-          this.cb?.onAgentUpdated?.(this.id, this.agentInfo(entry));
-        },
       },
       cb,
     );
@@ -1121,7 +1109,6 @@ export class Workspace {
     options?: {
       announce?: boolean;
       announceText?: string;
-      handoff?: AgentHandoffSeed;
       // Pre-materialized Pi session to resume on first send (aside fork).
       initialSession?: { sessionId: string; sessionFile: string };
     },
@@ -1140,7 +1127,6 @@ export class Workspace {
       avatar,
       color,
       isDefault,
-      ...(options?.handoff && { handoff: options.handoff }),
     };
     const selected = this.cb?.geminiPools?.select(model);
     const session = host.createSession(id, {
@@ -2285,7 +2271,6 @@ export class Workspace {
           avatar: agentState.avatar,
           color: agentState.color,
           isDefault: agentState.isDefault,
-          ...(agentState.handoff && { handoff: agentState.handoff }),
         },
         session,
         handler,

@@ -3,7 +3,7 @@ import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { acpProfileLayout } from "../../storage/layout";
-import { resolvePiAgentDir } from "../config";
+import { resolvePiAgentDir } from "../primitives/config";
 
 export interface ForkOrigin {
   sourceId: string;

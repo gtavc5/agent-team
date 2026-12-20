@@ -1,5 +1,5 @@
 import type { Objective, ObjectiveTask, Project, Workspace } from "../domain/client";
-import { agentState } from "../workspace/agents";
+import { agentState, sessionState, type SessionState } from "../workspace/agents";
 import type { FileRoot } from "./FilesPanel";
 
 // What the side panels cover: every session of the active workspace's
@@ -20,16 +20,6 @@ export function scopeSessions(
         Number(b.projectLink?.role === "lead") - Number(a.projectLink?.role === "lead") ||
         last(b) - last(a),
     );
-}
-
-export type SessionState = "working" | "waiting" | "idle" | "archived";
-
-// The busiest state among a session's agents.
-export function sessionState(w: Workspace): SessionState {
-  if (w.archivedAt != null) return "archived";
-  const states = w.agents.map(agentState);
-  for (const s of ["working", "waiting"] as const) if (states.includes(s)) return s;
-  return "idle";
 }
 
 // What a session is doing on the board: the objectives it is linked to, and
@@ -72,9 +62,6 @@ export function scopeSummary(sessions: Workspace[], project: Project | undefined
   const count = `${live.length} session${live.length === 1 ? "" : "s"}`;
   return `${project.name} — ${count}, ${stateSummary(live.map(sessionState))}`;
 }
-
-// The branch a project usually sits on: not worth a word on every row.
-export const DEFAULT_BRANCH = /^(main|master)$/;
 
 // Within its project a session goes by what follows the project's name
 // ("clice · lead" is the lead).

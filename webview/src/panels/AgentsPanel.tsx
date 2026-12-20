@@ -11,9 +11,15 @@ import {
   usableModels,
 } from "../workspace/models";
 import { EffortSelect, effortOf, selectableLevels } from "../workspace/EffortSelect";
-import { agentNameColor, agentState, stateLabel } from "../workspace/agents";
+import {
+  agentNameColor,
+  agentState,
+  DEFAULT_BRANCH,
+  sessionState,
+  stateLabel,
+} from "../workspace/agents";
 import { formatRelative, formatTokens } from "../ui/format";
-import { DEFAULT_BRANCH, sessionName, sessionState, sessionWork } from "./scope";
+import { sessionName, sessionWork } from "./scope";
 import {
   AgentTasks,
   hasWork,
@@ -564,11 +570,6 @@ function AgentRow({
           {a.goal && (
             <div className="ap-goal" title={a.goal}>
               🎯 {a.goal}
-            </div>
-          )}
-          {a.handoff && (
-            <div className="ap-handoff-chip" title="Seeded from aside hand-off">
-              Aside seed · {a.handoff.turnCount} {a.handoff.turnCount === 1 ? "turn" : "turns"}
             </div>
           )}
         </div>

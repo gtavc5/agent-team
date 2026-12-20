@@ -1,10 +1,8 @@
-import * as fs from "node:fs";
-import { readJson, writeAtomicText } from "../../storage/atomic-write";
 import { acpProfileLayout } from "../../storage/layout";
-import { resolvePiAgentDir } from "../config";
-import { withStoreLock } from "./store-lock";
+import { resolvePiAgentDir } from "../primitives/config";
+import { acpRecords, updateAcpRecords } from "../../storage/acp-registry";
 import { stepKey, type ForkAnchor } from "./fork";
-import type { DeliveredSystem } from "../stream/instructions";
+import type { DeliveredSystem } from "../primitives/delivery";
 
 export type Trust = "exact" | "interrupted-anchorable" | "divergent";
 export interface ConversationCursor {
@@ -64,44 +62,41 @@ export class AcpSessionStore {
   }
 
   save(record: SavedSessionRecord): void {
-    withStoreLock(this.file, () => {
-      const records = this.read().filter(
-        (candidate) => candidate.piSessionId !== record.piSessionId,
-      );
+    updateAcpRecords(this.file, (rows) => {
+      const records = rows
+        .filter(validRecord)
+        .filter((candidate) => candidate.piSessionId !== record.piSessionId);
       records.push(record);
       records.sort((left, right) => right.lastActive - left.lastActive);
-      this.write(records.slice(0, MAX_RECORDS));
+      return this.serialize(records.slice(0, MAX_RECORDS));
     });
   }
 
   /** Removes the Pi session's record; with `acpSessionId`, only when the record still points at that ACP session. */
   remove(piSessionId: string, acpSessionId?: string): void {
-    withStoreLock(this.file, () =>
-      this.write(
-        this.read().filter(
-          (record) =>
-            record.piSessionId !== piSessionId ||
-            (acpSessionId !== undefined && record.acpSessionId !== acpSessionId),
-        ),
+    updateAcpRecords(this.file, (rows) =>
+      this.serialize(
+        rows
+          .filter(validRecord)
+          .filter(
+            (record) =>
+              record.piSessionId !== piSessionId ||
+              (acpSessionId !== undefined && record.acpSessionId !== acpSessionId),
+          ),
       ),
     );
   }
 
   private read(): SavedSessionRecord[] {
     try {
-      const parsed = readJson<unknown>(this.file);
-      if (!Array.isArray(parsed)) return [];
-      return parsed.filter(validRecord);
+      return acpRecords(this.file).filter(validRecord);
     } catch {
       return [];
     }
   }
 
-  private write(records: SavedSessionRecord[]): void {
-    if (records.length === 0) {
-      fs.rmSync(this.file, { force: true });
-      return;
-    }
+  private serialize(records: SavedSessionRecord[]) {
+    if (!records.length) return;
     // Usage discovery and pruning refuse a registry above 2 MiB. Shed old
     // fork hints before sacrificing ownership or committing an unreadable file.
     const limit = 2 * 1024 * 1024;
@@ -115,7 +110,7 @@ export class AcpSessionStore {
       rows[i] = shorter;
     }
     if (bytes > limit) throw new Error("ACP session registry exceeds the 2 MiB reader limit");
-    writeAtomicText(this.file, `[${rows.join(",")}]\n`);
+    return `[${rows.join(",")}]\n`;
   }
 }
 

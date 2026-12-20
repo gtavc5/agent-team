@@ -9,13 +9,34 @@ import {
   unavailable,
   type QuotaSnapshot,
 } from "../quota/schema";
-import { normalizeAcpNamedItems } from "../session/acp/adapter";
-import { ACP } from "../acp-provider/constants";
+import { ACP } from "../acp-provider/primitives/constants";
 import { inspectAcpRuntime, resolveAgyCliBinary } from "../acp-provider/agy";
 
 const execFileAsync = promisify(execFile);
 const AGY_USAGE_TIMEOUT_MS = 15_000;
 const AGY_USAGE_MAX_BYTES = 1024 * 1024;
+
+const CLAUDE_AND_GPT_MODELS = /^claude\s+and\s+gpt(?:\s+models)?$/i;
+
+const normalizeAcpGroupName = (name: string): string =>
+  CLAUDE_AND_GPT_MODELS.test(name.trim()) ? "Claude" : name;
+
+function normalizeAcpNamedItems<T extends { name: string }>(items: readonly T[]): T[] {
+  // Group names are monitor keys. Keep separate balances when the short name is taken.
+  const seen = new Set(items.map((item) => item.name));
+  return items.map((item) => {
+    const name = normalizeAcpGroupName(item.name);
+    if (name === item.name || seen.has(name)) return item;
+    seen.add(name);
+    return { ...item, name };
+  });
+}
+
+export function normalizeAcpSnapshot(snapshot: QuotaSnapshot): QuotaSnapshot {
+  return snapshot.provider === ACP && snapshot.groups.length
+    ? { ...snapshot, groups: normalizeAcpNamedItems(snapshot.groups) }
+    : snapshot;
+}
 
 const agyUsageBucketSchema = z.object({
   window: label,
@@ -132,7 +153,9 @@ export class AcpQuotaSource implements QuotaProviderAdapter<unknown> {
   }
 
   unconfiguredReason(): QuotaSnapshot["reason"] {
-    return this.configured() && !this.runtimeReady() ? "waiting for ACP setup" : "not configured";
+    return this.configured() && !this.runtimeReady()
+      ? "waiting for provider setup"
+      : "not configured";
   }
 
   readUsage(env: NodeJS.ProcessEnv = process.env, signal?: AbortSignal): Promise<unknown> {

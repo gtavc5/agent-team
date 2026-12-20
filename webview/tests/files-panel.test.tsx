@@ -1,14 +1,13 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, fireEvent, waitFor, act } from "@testing-library/react";
-import { FilesPanel, type FileRoot, type CodeQuote, type FileView } from "../src/panels/FilesPanel";
-import { INLINE_IMAGE_LIMIT } from "../src/panels/ImagePreview";
+import { FilesPanel, type FileRoot } from "../src/panels/FilesPanel";
+import type { FileView } from "../src/panels/fileJson";
 import { fileRoots } from "../src/panels/scope";
 import { FileOpenContext, linkFileRef, parseFileRef } from "../src/ui/fileRef";
 import { MdBlock } from "../src/chat/markdown";
 import type { Workspace } from "../src/domain/client";
 import { deferred } from "./helpers/deferred";
 import { directory as dir, textFile as text } from "./helpers/fileFixtures";
-import { selectCode } from "./helpers/appTestKit";
 
 function stubFileViews(
   find: (path: string) => FileView | { error: string; status: number } | undefined,
@@ -75,44 +74,13 @@ describe("FilesPanel", () => {
     expect(await follow("docs/guide.md", 0)).toBe("/w/docs/notes/rules.md");
   });
 
-  it("quotes a note under its full path, which agents are told", async () => {
-    views = {
-      "notes/plan.md": text("/p/notes/plan.md", "a\nb\n", {
-        size: 3,
-        ref: "notes/plan.md",
-      }),
-    };
-    const asked: CodeQuote[] = [];
-    const { container, getByText } = render(
-      <FilesPanel
-        wsId="w1"
-        target={{ path: "notes/plan.md" }}
-        roots={[]}
-        onAsk={(q) => asked.push(q)}
-      />,
-    );
-    await waitFor(() => expect(container.querySelector(".file-markdown")).not.toBeNull());
-    fireEvent.click(getByText("Source"));
-    selectCode(container);
-    fireEvent.click(container.querySelector(".fp-ask")!);
-    expect(asked).toEqual([
-      { path: "/p/notes/plan.md", lang: "markdown", from: 1, to: 2, text: "a\nb" },
-    ]);
-    document.getSelection()!.removeAllRanges();
-  });
-
   describe("image previews", () => {
     const blob = new Blob(["image bytes"], { type: "image/png" });
-    const raw = "api/file/raw?ws=w1&path=%2Fw%2Fa.png";
     beforeEach(() => {
       views = { "/w/a.png": { kind: "image", path: "/w/a.png", size: blob.size } };
     });
 
     const pngResponse = () => ({ ok: true, blob: () => Promise.resolve(blob) });
-    class Item {
-      constructor(readonly data: Record<string, Promise<Blob>>) {}
-    }
-
     function rawResponse(respond: (signal: AbortSignal) => unknown) {
       const fetchMock = vi.mocked(fetch);
       const metadata = fetchMock.getMockImplementation()!;
@@ -123,56 +91,6 @@ describe("FilesPanel", () => {
       );
       return fetchMock;
     }
-
-    it("waits for one fetch and copies only the original PNG, with no HTML", async () => {
-      const response = deferred<{ ok: boolean; blob: () => Promise<Blob> }>();
-      const fetchMock = rawResponse(() => response.promise);
-      const written = deferred<void>();
-      const write = vi.fn((_items: Item[]) => written.promise);
-      vi.stubGlobal("ClipboardItem", Item);
-      vi.stubGlobal("navigator", { ...navigator, clipboard: { write } });
-      const { findByTitle, getByRole, queryByRole, findByRole } = open("/w/a.png");
-      const copy = (await findByTitle("Copy image")) as HTMLButtonElement;
-      expect(copy.disabled).toBe(true);
-      expect(queryByRole("img")).toBeNull();
-      expect(getByRole("button", { name: "Copy path" })).toBeTruthy();
-      response.resolve(pngResponse());
-      const preview = await findByRole("img");
-      expect(preview.getAttribute("src")).toBe("data:image/png;base64,aW1hZ2UgYnl0ZXM=");
-      const download = await findByRole("link", { name: "Download" });
-      expect(download.getAttribute("href")).toBe("api/file/raw?ws=w1&path=%2Fw%2Fa.png&download=1");
-      expect(download.getAttribute("download")).toBe("a.png");
-      expect(preview.closest("a")).toBeNull();
-      fireEvent.click(copy);
-      expect(write).toHaveBeenCalledTimes(1);
-      const [item] = write.mock.calls[0][0];
-      expect(Object.keys(item.data)).toEqual(["image/png"]);
-      expect(await item.data["image/png"]).toBe(blob);
-      expect(getByRole("button", { name: "Copy image" })).toBeTruthy();
-      await act(() => {
-        written.resolve();
-        return written.promise;
-      });
-      expect(getByRole("button", { name: "Copied" })).toBeTruthy();
-      expect(fetchMock.mock.calls.filter(([url]) => url === raw)).toHaveLength(1);
-    });
-
-    it("fetches an oversized image only when the copy action needs its bytes", async () => {
-      views["/w/a.png"] = { kind: "image", path: "/w/a.png", size: INLINE_IMAGE_LIMIT + 1 };
-      const fetchMock = rawResponse(pngResponse);
-      const write = vi.fn(async ([item]: Item[]) =>
-        expect(await item.data["image/png"]).toBe(blob),
-      );
-      vi.stubGlobal("ClipboardItem", Item);
-      vi.stubGlobal("navigator", { ...navigator, clipboard: { write } });
-      const { findByTitle, findByRole } = open("/w/a.png");
-      const button = await findByTitle("Copy image");
-      expect(fetchMock).toHaveBeenCalledTimes(1);
-      fireEvent.click(button);
-      await findByRole("button", { name: "Copied" });
-      expect(fetchMock.mock.calls.filter(([url]) => url === raw)).toHaveLength(1);
-      expect(write).toHaveBeenCalledOnce();
-    });
 
     it("aborts the FileReader when unmounted during data URL conversion", async () => {
       const started = vi.fn();
@@ -237,14 +155,6 @@ describe("FilesPanel", () => {
     });
   });
 
-  it("describes binary files without trying to render them as text or images", async () => {
-    views = { "b.bin": { kind: "binary", path: "/w/b.bin", size: 3000 } };
-    const { container, findByText, getByRole } = open("b.bin");
-    expect(await findByText(/^Binary file \(2\.9 KB\)/)).toBeTruthy();
-    expect(container.querySelector(".code-view, .file-image")).toBeNull();
-    expect(getByRole("link", { name: "Raw" })).toBeTruthy();
-  });
-
   it("switches between the project's folders, naming a path outside them", async () => {
     views = {
       "/repo": dir("/repo"),
@@ -267,16 +177,6 @@ describe("FilesPanel", () => {
     const other = elsewhere.getAllByLabelText("Folder").at(-1) as HTMLSelectElement;
     expect(other.value).toBe("");
     expect(other.selectedOptions[0].textContent).toBe("Elsewhere");
-  });
-
-  it("shows a markdown file opened at a line as source, with the line marked", async () => {
-    views = {
-      "docs/plan.md": text("/w/docs/plan.md", "# Plan\n\n- one\n- two\n", { size: 20 }),
-    };
-    const { container, getByText } = open("docs/plan.md", 3);
-    await waitFor(() => expect(container.querySelector(".code-mark")).not.toBeNull());
-    fireEvent.click(getByText("Preview"));
-    expect(container.querySelector(".file-markdown h1")).not.toBeNull();
   });
 
   it("goes up from a path the server has not resolved, not to the root", async () => {

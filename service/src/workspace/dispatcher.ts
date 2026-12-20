@@ -87,7 +87,6 @@ interface DispatchPort {
   openReply(entry: AgentEntry): void;
   endTurn(entry: AgentEntry, settleReply?: boolean): void;
   replaceSteeredReply(entry: AgentEntry, msg: Message): void;
-  onHandoffConsumed?(agentId: string): void;
 }
 
 export function makeUserMessage(
@@ -489,15 +488,7 @@ export class WorkspaceDispatcher {
       Boolean(this.workspace.projectLink?.unreported),
     );
     if (!msg) return;
-    const baseEnvelope = msg.queuedEnvelope ?? { inputId: msg.id, text: msg.content };
-    const handoff = !msg.from && !msg.triggerId ? entry?.info.handoff : undefined;
-    const envelope: PromptEnvelope = handoff
-      ? {
-          ...baseEnvelope,
-          text: `[Handoff from Aside (${handoff.turnCount} turns)]:\n${handoff.text}\n\n${baseEnvelope.text}`,
-          consumesHandoff: true,
-        }
-      : baseEnvelope;
+    const envelope: PromptEnvelope = msg.queuedEnvelope ?? { inputId: msg.id, text: msg.content };
     const promotedForTurn = () => !!turnId && this.queue.isPromotedForTurn(msg, turnId);
     const wasPromoted = promotedForTurn();
     let claimed = false;
@@ -517,19 +508,15 @@ export class WorkspaceDispatcher {
           return false;
         const wasSteered = !!msg.steering;
         const rollback = this.queue.claimWrite(msg);
-        const consumedHandoff = entry && envelope.consumesHandoff ? entry.info.handoff : undefined;
-        if (consumedHandoff && entry) entry.info.handoff = undefined;
         try {
           claimed = true;
           this.workspace.touch([msg.id]);
           this.cb?.onSaveNow?.();
         } catch (error) {
           claimed = false;
-          if (consumedHandoff && entry) entry.info.handoff = consumedHandoff;
           rollback();
           throw error;
         }
-        if (consumedHandoff) this.port.onHandoffConsumed?.(agentId);
         this.port.updateInput(msg);
         if (!wasSteered) deliveryTimer = this.revealPendingDelivery(msg, available);
         return true;
@@ -725,16 +712,8 @@ export class WorkspaceDispatcher {
     }
     const logicalModel = agent.info.model;
     agent.dispatch.geminiTurn = undefined;
-    const baseEnvelope =
+    const envelope: PromptEnvelope =
       typeof prompt === "string" ? { inputId: genId("input"), text: prompt } : prompt;
-    const handoff = input && !input.from && !input.triggerId ? agent.info.handoff : undefined;
-    const envelope: PromptEnvelope = handoff
-      ? {
-          ...baseEnvelope,
-          text: `[Handoff from Aside (${handoff.turnCount} turns)]:\n${handoff.text}\n\n${baseEnvelope.text}`,
-          consumesHandoff: true,
-        }
-      : baseEnvelope;
     const outage = envelope.recovery ? this.workspace.leadOutage : undefined;
     const opening: Extract<AgentDispatchPhase, { readonly kind: "opening" }> = {
       kind: "opening",
@@ -830,7 +809,7 @@ export class WorkspaceDispatcher {
             ) {
               throw new Error("Outage recovery cancelled before sending");
             }
-            this.persistWriteClaim(input, attempt, agent.info.id, opening.envelope.consumesHandoff);
+            this.persistWriteClaim(input, attempt);
             opening.writeClaimed = true;
             if (route) this.cb?.geminiPools?.activated(route.model);
             else if (this.cb?.geminiPools) {
@@ -901,27 +880,14 @@ export class WorkspaceDispatcher {
 
   // Restart recovery treats a durable claim as non-replayable without contrary
   // evidence. Only idle sends supply native attempt evidence for a report probe.
-  private persistWriteClaim(
-    input?: Message,
-    attempt?: DispatchAttempt,
-    agentId?: string,
-    consumesHandoff?: boolean,
-  ): void {
+  private persistWriteClaim(input?: Message, attempt?: DispatchAttempt): void {
     const rollback = input ? this.queue.claimWrite(input, attempt) : undefined;
     if (input) this.workspace.touch([input.id]);
-    const entry = agentId ? this.workspace.agents.get(agentId) : undefined;
-    const consumedHandoff =
-      consumesHandoff || input?.queuedEnvelope?.consumesHandoff ? entry?.info.handoff : undefined;
-    if (consumedHandoff && entry) entry.info.handoff = undefined;
     try {
       this.cb?.onSaveNow?.();
     } catch (error) {
-      if (consumedHandoff && entry) entry.info.handoff = consumedHandoff;
       rollback?.();
       throw error;
-    }
-    if (consumedHandoff && agentId) {
-      this.port.onHandoffConsumed?.(agentId);
     }
   }
 

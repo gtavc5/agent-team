@@ -45,7 +45,6 @@ export type {
   SystemMessageKind,
 };
 export type {
-  AgentHandoffSeed,
   AsideAdvisorLastReply,
   AsideAdvisorMeta,
   AsideAdvisorSpec,
@@ -54,7 +53,6 @@ export type {
   AsideForwardRefSource,
   AsideInfo,
   AsideMessageMeta,
-  AsidePromotion,
   AsideQuoteSource,
   AsideState,
 } from "../../../shared/aside";
@@ -96,7 +94,7 @@ export interface QuoteSource {
 export interface Message extends Omit<WireMessage, "events" | "localCommand"> {
   events?: StreamEvent[];
   localCommand?: true;
-  // Full quoted passage persisted for aside follow-up/handoff context (stripped on wire).
+  // Full quoted passage persisted for aside follow-up context (stripped on wire).
   asideQuote?: { fromAgent: string; content: string };
   // Queued-message bookkeeping: the fully built prompt to dispatch (kept on the message so queues survive restarts).
   queuedEnvelope?: PromptEnvelope;
@@ -117,7 +115,7 @@ export interface RetiredAgentSession {
   sessionId: string | null;
   codexRollout?: string;
   sessionFile: string | null;
-  /** Newest binding first, frozen before ACP's registry can evict it. */
+  /** Oldest segment first, current binding last, frozen before ACP's registry can evict it. */
   acpSessionIds?: string[];
   clearedAt: number;
   lastPromptTokens: number | null;

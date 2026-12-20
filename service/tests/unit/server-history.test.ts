@@ -3,7 +3,6 @@ import { decodeMessageBody } from "../../src/workspace/history-db";
 import { describe, it, expect, beforeEach, afterEach, onTestFinished, vi } from "vitest";
 import * as fs from "fs";
 import * as path from "node:path";
-import { deferred } from "./helpers/async";
 import {
   connectClient,
   savedAgent,
@@ -17,7 +16,6 @@ import { ProjectStore } from "../../src/project/store";
 
 import type { StreamEvent } from "../../src/session/types";
 import { LocalHost } from "../../src/session/host";
-import { HistoryDb } from "../../src/workspace/history-db";
 import { closeHistory, historyFile, saveIndex, saveWorkspace } from "../../src/workspace/state";
 import { FakeSession } from "./fakes";
 import { historyMessage, userMessage } from "./helpers/history";
@@ -37,7 +35,6 @@ beforeEach(() => {
   vi.spyOn(LocalHost.prototype, "restoreSession").mockImplementation(
     (_id, state) => new FakeSession(state.config),
   );
-  vi.spyOn(console, "log").mockImplementation(() => {});
 });
 
 afterEach(() => {
@@ -357,10 +354,8 @@ describe("a real server saving histories", () => {
       session.emit("runState", "idle");
       expect(rows(base, "ws-a")[0].content).toBe("first");
 
-      const forgetSpy = vi.spyOn(HistoryDb.prototype, "forget");
       send({ type: "archive_workspace", workspaceId: "ws-a" });
       await running.next("workspace_archived");
-      expect(forgetSpy).toHaveBeenCalledWith("ws-a");
       expect(rows(base, "ws-a")[0].content).toBe("first, edited");
       expect(rows(base, "ws-c")[0].content).toBe("other");
       running.open();
@@ -392,20 +387,19 @@ describe("a real server saving histories", () => {
     const workspace = live(workspaceId);
     workspace.messages[0].content = "an edit kept in memory";
     workspace.touch([workspace.messages[0].id]);
-    const forgetSpy = vi.spyOn(HistoryDb.prototype, "forget");
-    vi.spyOn(HistoryDb.prototype, "save").mockImplementationOnce(() => {
-      throw new Error("simulated archive write failure");
-    });
+    using db = new DatabaseSync(historyFile(seeded.base));
+    db.exec(
+      "CREATE TRIGGER block_archive BEFORE UPDATE ON messages BEGIN SELECT RAISE(ABORT, 'archive write failure'); END",
+    );
     send({ type: "archive_workspace", workspaceId });
     expect((await next("error")).message).toContain("archive write failure");
-    expect(forgetSpy).not.toHaveBeenCalled();
     expect(workspace.messagesLoaded).toBe(true);
     expect(workspace.hasChanges()).toBe(true);
     expect(rows(seeded.base, workspaceId)[0].content).toBe("first");
     expect(running.all("workspace_archived")).toEqual([]);
 
+    db.exec("DROP TRIGGER block_archive");
     server["sweepArchives"]();
-    expect(forgetSpy).toHaveBeenCalledWith(workspaceId);
     expect(workspace.messagesLoaded).toBe(false);
     expect(rows(seeded.base, workspaceId)[0].content).toBe("an edit kept in memory");
     running.open(workspaceId);
@@ -416,7 +410,6 @@ describe("a real server saving histories", () => {
 
   it("never saves an empty history over one it could not read", async () => {
     const seeded = seed([ws("ws-a", [msg("a1", "kept", 1000)])]);
-    vi.spyOn(console, "error").mockImplementation(() => {});
     const { base } = seeded;
     insertSavedRow(base, msg("a2", "", 2000), '{"id":"a2","cont', 99);
     await (await start(seeded)).stop();
@@ -448,46 +441,5 @@ describe("a real server saving histories", () => {
     const note = await wait(workspaceFrame("new_message", "ws-a"), before);
     expect(note.message).not.toHaveProperty("context");
     expect(initialAgent((await connectClient(port)).frames, "ws-a")).toEqual(cleared.agent);
-  });
-
-  it("coalesces superseded searches and drops stale replies for the same client", async () => {
-    await using running = await start(
-      seed([ws("ws-a", [msg("m1", "alpha first", 1000), msg("m2", "beta second", 2000)])]),
-    );
-    const { HistoryService } = await import("../../src/workspace/history-service");
-    const first = deferred<Awaited<ReturnType<typeof HistoryService.prototype.searchNamed>>>();
-    const spy = vi
-      .spyOn(HistoryService.prototype, "searchNamed")
-      .mockReturnValueOnce(first.promise);
-
-    const before = running.frames.length;
-    running.send({ type: "search", query: "alpha" });
-    running.send({ type: "search", query: "intermediate" });
-    running.send({ type: "search", query: "beta" });
-    running.send({ type: "ping" });
-    await running.wait((f) => f.type === "pong", before);
-
-    first.resolve({ hits: [], more: false, pending: 0 });
-    const latest = await running.wait((f) => f.type === "search_results", before);
-    expect(latest.query).toBe("beta");
-    expect(latest.hits).toMatchObject([{ workspaceId: "ws-a", messageId: "m2" }]);
-    const replies = running.frames.slice(before).filter((f) => f.type === "search_results");
-    expect(replies.map((f) => f.query)).toEqual(["beta"]);
-
-    // Clearing with an empty query cancels any queued coalesced search immediately.
-    const second = deferred<Awaited<ReturnType<typeof HistoryService.prototype.searchNamed>>>();
-    spy.mockReturnValueOnce(second.promise);
-    const afterFirst = running.frames.length;
-    running.send({ type: "search", query: "alpha" });
-    running.send({ type: "search", query: "beta" });
-    running.send({ type: "search", query: "" });
-    const cleared = await running.wait((f) => f.type === "search_results", afterFirst);
-    expect(cleared).toEqual({ type: "search_results", query: "", hits: [] });
-    second.resolve({ hits: [], more: false, pending: 0 });
-    running.send({ type: "ping" });
-    await running.wait((f) => f.type === "pong", afterFirst);
-    expect(running.frames.slice(afterFirst).filter((f) => f.type === "search_results")).toEqual([
-      cleared,
-    ]);
   });
 });

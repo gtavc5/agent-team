@@ -1,4 +1,4 @@
-import type { PermissionMode } from "../config";
+import type { PermissionMode } from "../primitives/config";
 
 export function nativeAgyPermissionPolicy(mode: PermissionMode): {
   acpPolicy: PermissionMode;

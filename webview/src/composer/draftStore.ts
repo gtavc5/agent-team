@@ -562,16 +562,6 @@ export class ComposerDraftStore {
     return true;
   };
 
-  appendTextForWorkspace = (wsId: string, append: (text: string) => string): void => {
-    const draft = this.captureDraft(wsId);
-    const text = append(draft.text);
-    if (wsId === this.activeDraftKey()) this.replaceComposerText(text);
-    else {
-      this.storeDraft(wsId, { ...draft, text });
-      this.focusOnOpen = wsId;
-    }
-  };
-
   handleQuote = (msg: Message): void => {
     const wsId = this.context.workspaceId;
     if (!wsId) return;

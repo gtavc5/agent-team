@@ -46,14 +46,12 @@ export function AsideTurnRow({
   onToggleMenu,
   onCloseMenu,
   onQuoteSingle,
-  onPromoteRequest,
   onJumpToMessage,
   onJumpToAside,
   onJumpToWorkspaceMessage,
   onOpenRaw,
   onLoadDetails,
   onCancelSubagent,
-  projectSealed = false,
   highlighted = false,
 }: {
   item: AsideDisplayItem<Message>;
@@ -64,14 +62,12 @@ export function AsideTurnRow({
   onToggleMenu: (id: string, align: "left" | "right") => void;
   onCloseMenu: () => void;
   onQuoteSingle: (aside: Workspace, msg: Message) => void;
-  onPromoteRequest: (aside: Workspace, advisor: AgentInfo) => void;
   onJumpToMessage?: (messageId: string) => void;
   onJumpToAside?: (target: AsideJumpTarget) => void;
   onJumpToWorkspaceMessage?: (workspaceId: string, messageId: string) => void;
   onOpenRaw?: (request: RawViewRequest) => void;
   onLoadDetails?: (asideId: string, messageId: string) => void;
   onCancelSubagent?: (asideId: string, agentId: string, taskId: string) => void;
-  projectSealed?: boolean;
   highlighted?: boolean;
 }) {
   const client = useServerClient();
@@ -173,7 +169,6 @@ export function AsideTurnRow({
   const msg = item.message;
   const advisor = aside.agents.find((a) => a.id === msg.agentId);
   const streaming = msg.status === "streaming";
-  const advisorBusy = advisor ? isAdvisorStreaming(advisor, aside.messages) : streaming;
   const body = msg.content ?? "";
   const time = formatMessageTime(msg.timestamp, now);
   const timeTitle = formatFullDateTime(msg.timestamp);
@@ -188,7 +183,6 @@ export function AsideTurnRow({
   const tailBlocks = tailAt >= 0 ? timelineBlocks(segments[tailAt].events) : [];
   const modelLabel = advisor && shortModel(msg.model ?? advisor.model);
   const menuOpen = openMenuKey?.id === msg.id ? openMenuKey.align : null;
-  const promoted = Boolean(aside.aside?.promoted);
 
   const openMessageRaw = onOpenRaw
     ? (block: RawBlock, opener: HTMLElement) =>
@@ -231,24 +225,6 @@ export function AsideTurnRow({
       >
         Copy
       </button>
-      {!promoted && !projectSealed && advisor && (
-        <>
-          <div className="aside-advisor-menu-sep" role="separator" />
-          <button
-            type="button"
-            role="menuitem"
-            className="aside-advisor-menu-item promote"
-            disabled={advisorBusy}
-            title={advisorBusy ? "Wait until this advisor finishes replying" : undefined}
-            onClick={() => {
-              onCloseMenu();
-              onPromoteRequest(aside, advisor);
-            }}
-          >
-            Hand off to {advisor.name}…
-          </button>
-        </>
-      )}
     </div>
   );
 

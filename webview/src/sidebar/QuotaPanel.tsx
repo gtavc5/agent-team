@@ -79,7 +79,7 @@ export function QuotaPanel({
             const statusOnly = row.provider === GOOGLE_AI_ULTRA && row.windows.length === 0;
             const waitingHint = isUnavailable && !statusOnly ? quotaWaitingHint(row) : undefined;
             const isError = isUnavailable && !statusOnly && !waitingHint;
-            const needsSetup = row.reason === "waiting for ACP setup";
+            const needsSetup = row.reason === "waiting for provider setup";
             const isStale = isQuotaStale(row, displayTime);
             const summaryWindows = selectSummaryWindows(row.windows);
             const [first, second] = summaryWindows;
@@ -89,7 +89,7 @@ export function QuotaPanel({
                 ? "Not available"
                 : "Ready"
               : needsSetup
-                ? "Waiting for explicit ACP setup"
+                ? "Waiting for provider setup"
                 : waitingHint
                   ? (row.reason ?? waitingHint)
                   : [row.availability, row.reason].filter(Boolean).join(": ");
@@ -151,10 +151,10 @@ export function QuotaPanel({
                     {isUnavailable && !statusOnly && (
                       <div className={isError ? "quota-detail-status" : "quota-detail-meta"}>
                         {statusText}
-                        {needsSetup && quota.acpPrepareStep && (
+                        {needsSetup && quota.setupCommand && (
                           <>
                             {": "}
-                            <code>{quota.acpPrepareStep}</code>
+                            <code>{quota.setupCommand}</code>
                           </>
                         )}
                       </div>

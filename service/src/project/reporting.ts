@@ -16,7 +16,7 @@ import {
 } from "./report-journal";
 import { oneLine, projectLead, projectMembers } from "./session-view";
 import type { Project, ProjectStore } from "./store";
-import type { FinishPatch } from "./tools";
+import type { FinishPatch } from "./domain";
 
 // A worker has had nothing to run for this long before the lead is told it
 // went idle without reporting: a finished background task starts the turn

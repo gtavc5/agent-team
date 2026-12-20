@@ -280,30 +280,7 @@ describe("server and command compatibility", () => {
     );
     await piWs.dispose();
   });
-
-  it("disables macOS restart without restart_command and closes asynchronously", async () => {
-    const { base, web } = serverDirs();
-    const server = new Server(0, base, web);
-    await server.listening;
-    const close = vi.spyOn(server, "close");
-    const platform = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
-    try {
-      await (server as unknown as { restartServer(): Promise<void> }).restartServer();
-    } finally {
-      platform.mockRestore();
-    }
-    expect(close).not.toHaveBeenCalled();
-    const { httpServer } = server as unknown as { httpServer: { listening: boolean } };
-    expect(httpServer.listening).toBe(true);
-
-    const closing = server.close();
-    expect(closing).toBeInstanceOf(Promise);
-    await closing;
-    expect(close).toHaveBeenCalledTimes(1);
-    expect(httpServer.listening).toBe(false);
-  });
 });
-
 describe("structured state fields, legacy disk compatibility, and unified originLabel", () => {
   it("handles both structured and legacy context-cleared messages identically", async () => {
     expect(

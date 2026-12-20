@@ -1,4 +1,4 @@
-import { ACP } from "../acp-provider/constants";
+import { providerCapabilities } from "./acp/capabilities";
 
 // These native Pi transports send the conversation locally on each request.
 // Extension-defined APIs must establish their own replay semantics.
@@ -17,7 +17,9 @@ const statelessApis = new Set<string>([
 ]);
 
 export function statelessPiReplay(provider: string, api: unknown) {
-  return provider !== ACP && typeof api === "string" && statelessApis.has(api);
+  return (
+    !providerCapabilities(provider).stateful && typeof api === "string" && statelessApis.has(api)
+  );
 }
 
 // Dense logs and structured payloads tokenize more heavily than English prose.

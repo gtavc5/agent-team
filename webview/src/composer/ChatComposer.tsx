@@ -137,7 +137,6 @@ export const ChatComposer = memo(function ChatComposer({
     isDraftAside,
     isLiveAside,
     inAsideScope,
-    asideFrozen,
     anchorMessageId,
     selectedAsideAgent,
     predictedAsideAgentId,
@@ -545,7 +544,7 @@ export const ChatComposer = memo(function ChatComposer({
           ))}
         </div>
       )}
-      {inAsideScope && asideScope && asideScope.pickerOpen && !asideFrozen && !projectSealed && (
+      {inAsideScope && asideScope && asideScope.pickerOpen && !projectSealed && (
         <AsideModelList
           scope={asideScope}
           parentWorkspace={workspace}
@@ -632,7 +631,6 @@ export const ChatComposer = memo(function ChatComposer({
           <AsideComposerBar
             asideScope={asideScope}
             resolvedAside={resolvedAside}
-            asideFrozen={asideFrozen}
             projectSealed={projectSealed}
             anchorMessageId={anchorMessageId}
             inviting={asideInviting}
@@ -801,27 +799,25 @@ export const ChatComposer = memo(function ChatComposer({
               e.preventDefault();
               appendImages(imgs);
             }}
-            disabled={!hasAgents || projectSealed || asideFrozen}
+            disabled={!hasAgents || projectSealed}
             placeholder={
               projectSealed
                 ? "Project sealed (read-only)"
-                : asideFrozen
-                  ? "Aside is handed off (read-only)"
-                  : isDraftAside
-                    ? asideScope?.kind === "draft" && asideScope.picks.length === 0
-                      ? "Pick a model, then ask..."
-                      : "Ask aside about this message..."
-                    : isLiveAside
-                      ? selectedAsideAgent
-                        ? `Reply to ${selectedAsideAgent.name}...`
-                        : "Ask aside, or @mention an advisor..."
-                      : window.matchMedia?.(PHONE).matches
-                        ? agents.length > 1
-                          ? "Message, or @ an agent"
-                          : "Message, or / for commands"
-                        : agents.length > 1
-                          ? "Type / for commands, @ to mention an agent..."
-                          : "Type / for commands, or send a message..."
+                : isDraftAside
+                  ? asideScope?.kind === "draft" && asideScope.picks.length === 0
+                    ? "Pick a model, then ask..."
+                    : "Ask aside about this message..."
+                  : isLiveAside
+                    ? selectedAsideAgent
+                      ? `Reply to ${selectedAsideAgent.name}...`
+                      : "Ask aside, or @mention an advisor..."
+                    : window.matchMedia?.(PHONE).matches
+                      ? agents.length > 1
+                        ? "Message, or @ an agent"
+                        : "Message, or / for commands"
+                      : agents.length > 1
+                        ? "Type / for commands, @ to mention an agent..."
+                        : "Type / for commands, or send a message..."
             }
             rows={1}
           />
@@ -849,9 +845,7 @@ export const ChatComposer = memo(function ChatComposer({
             <button
               className="btn-primary-slot"
               onClick={sendFromComposer}
-              disabled={
-                !canSend || !hasAgents || sending || uploading || projectSealed || asideFrozen
-              }
+              disabled={!canSend || !hasAgents || sending || uploading || projectSealed}
               aria-busy={sending || uploading || undefined}
               aria-label={primaryLabel}
               title={

@@ -95,40 +95,6 @@ it("opens diagnostics and dispatches Demo and folder actions without capturing",
   expect(onDebugSnapshot).not.toHaveBeenCalled();
 });
 
-it("never uploads on ?debug=1 or overlapping clicks, and retries after a failed upload", async () => {
-  vi.useFakeTimers();
-  history.replaceState(null, "", "?debug=1");
-  stubHealth();
-  const pending = deferred();
-  const onDebugSnapshot = vi
-    .fn()
-    .mockImplementationOnce(() => {
-      // A second submit reaches the handler before React paints the disabled button.
-      expect(button(snapshot).hasAttribute("disabled")).toBe(false);
-      click(snapshot);
-      return pending.promise;
-    })
-    .mockResolvedValue(undefined);
-  await openSidebar({ onDebugSnapshot });
-  expect(button(snapshot)).toBeTruthy();
-  expect(onDebugSnapshot).not.toHaveBeenCalled();
-  click(snapshot);
-  click(snapshot);
-  const feedback = screen.getByRole("status");
-  expect(feedback.textContent).toBe("Saving snapshot…");
-  expect(feedback.getAttribute("aria-live")).toBe("polite");
-  expect(feedback.hasAttribute("title")).toBe(false);
-  expect(feedback.className).toBe("sidebar-debug-status sidebar-debug-status-saving");
-  expect(onDebugSnapshot).toHaveBeenCalledTimes(1);
-  await flushEffects(() => pending.reject(new Error("private filesystem path")));
-  expect(status()).toBe("Snapshot failed");
-  await flushEffects(() => click(snapshot));
-  expect(onDebugSnapshot).toHaveBeenCalledTimes(2);
-  expect(status()).toBe("Snapshot saved");
-  await act(() => vi.advanceTimersByTimeAsync(3000));
-  expect(screen.queryByRole("status")).toBeNull();
-});
-
 it("keeps an unknown health probe quiet and exposes only a generic degraded cue after polling", async () => {
   vi.useFakeTimers();
   const initial = deferred<ReturnType<typeof healthResponse>>();

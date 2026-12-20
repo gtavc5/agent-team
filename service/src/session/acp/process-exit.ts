@@ -1,9 +1,10 @@
+import { resolveAgyCliBinary } from "../../acp-provider/agy";
 import { execFile } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
-import { PI_ACP_PACKAGE } from "../../acp-provider/constants";
+import { PI_ACP_PACKAGE } from "../../acp-provider/primitives/constants";
 
 export type ProcessRow = {
   pid: number;
@@ -22,6 +23,33 @@ export type AcpProcessTarget = {
   timeoutMs?: number;
 };
 
+function resolvePackageRoot(entryPath: string): string {
+  let dir = path.dirname(path.resolve(entryPath));
+  for (let i = 0; i < 4; i++) {
+    if (fs.existsSync(path.join(dir, "package.json"))) return dir;
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return path.dirname(path.resolve(entryPath));
+}
+
+export function providerProcessTarget(
+  env: NodeJS.ProcessEnv,
+  providerEntry?: string,
+  bundledEntry?: string,
+): AcpProcessTarget | undefined {
+  const acpProviderDir =
+    providerEntry === bundledEntry
+      ? providerEntry && path.dirname(providerEntry)
+      : providerEntry
+        ? resolvePackageRoot(providerEntry)
+        : undefined;
+  const acpBinary = resolveAgyCliBinary(env);
+  return acpProviderDir || acpBinary
+    ? { providerDir: acpProviderDir, binary: acpBinary }
+    : undefined;
+}
 const WINDOWS_SNAPSHOT_COMMAND =
   "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); " +
   "ConvertTo-Json -Compress -InputObject @(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,CommandLine)";

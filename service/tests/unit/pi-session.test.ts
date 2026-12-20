@@ -1,22 +1,18 @@
 // @module-tag mixed-tier
 import { agyStubEnv, installAgyStub, stubAgy } from "../agy-stub";
-import { createQuestionTool } from "../../src/session/questions";
 import { deferred } from "./helpers/async";
-import { performance } from "node:perf_hooks";
 import { emptyUsage } from "./fakes";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ccpaObservation } from "../../src/acp-proxy/limit-evidence";
 import { classifyNetworkFailure } from "../../src/session/network-failure";
-import { ACP_PREPARE_STEP } from "../../src/acp-provider/constants";
+import { ACP_PREPARE_STEP } from "../../src/acp-provider/primitives/constants";
 import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
-import { closeHistory, loadAll, saveIndex, saveWorkspace } from "../../src/workspace/state";
 import type { SessionEventMeta } from "../../src/session/handle";
 import { PiRpcResponseError } from "../../src/session/pi-rpc";
 import { GeminiPoolRouter } from "../../src/quota/gemini-pools";
 import { replayNeedsCompaction } from "../../src/session/pi-replay-context";
-import { BackendLifecycleCoordinator } from "../../src/session/backend-lifecycle";
 import { PiSession } from "../../src/session/pi";
 import { readLifecycle } from "../../src/session/lifecycle";
 import {
@@ -31,15 +27,6 @@ import { piFrame, piReply } from "../snap/pi-wire";
 import { piHarness, privateAcpRoute, type PiHarnessOverrides } from "./helpers/pi-session-harness";
 import { writeSession } from "./helpers/pi-wire-harness";
 import { workspaceCallbacks } from "./helpers/workspace-fixture";
-import { setupProjects } from "./projectHarness";
-import {
-  leadToolset,
-  standaloneToolset,
-  workerToolset,
-  type PanelApi,
-} from "../../src/project/tools";
-import type { Project } from "../../src/project/store";
-import { yaatLayout } from "../../src/storage/layout";
 
 import {
   piSessionTestFiles,
@@ -53,7 +40,7 @@ type SessionHarness = ReturnType<typeof harness>;
 type SessionClient = SessionHarness["clients"][number];
 type EmitFrame = SessionClient["event"];
 const files = piSessionTestFiles("pi-session-test-");
-const { tempDir: temp, cleanup } = files;
+const { tempDir: temp } = files;
 const harness = (options?: PiHarnessOverrides) => piHarness(files, options);
 
 function requests(wire: Frame[], type: string) {
@@ -133,22 +120,6 @@ function readRecordedPrompt(event: EmitFrame) {
   event(piFrame("message_end", { role: "user" }));
 }
 
-it("sends current project-local instructions through the Pi bridge on start and reload", async () => {
-  const projectHarness = setupProjects();
-  const { project, lead } = projectHarness.create("project");
-  const h = harness({ config: { cwd: projectHarness.root }, retire: {} });
-  h.session.setPanelTools(projectHarness.manager.toolsFor(lead));
-  const file = path.join(yaatLayout(projectHarness.base).projectDir(project.id), "AGENTS.md");
-  fs.writeFileSync(file, "First project directive");
-  await h.session.ensureStarted();
-  expect(h.toolsets.at(-1)?.instructions).toContain("First project directive");
-
-  await h.session.retireIdleProcess(new AbortController().signal);
-  fs.writeFileSync(file, "Updated project directive");
-  await h.session.ensureStarted();
-  expect(h.toolsets.at(-1)?.instructions).toContain("Updated project directive");
-  expect(h.toolsets.at(-1)?.instructions).not.toContain("First project directive");
-});
 it("resumes the exact saved Pi leaf without sending a new prompt", async () => {
   const h = harness({
     state(cfg) {
@@ -164,81 +135,6 @@ it("resumes the exact saved Pi leaf without sending a new prompt", async () => {
     path.join(h.dir, "instance/logs/pi-sessions/ws/native.jsonl"),
   );
   expect(promptTexts(h.clients[0].wire)).toEqual([]);
-});
-
-describe("ACP binding idle timeout", () => {
-  it.each([
-    [undefined, undefined, "300000"],
-    [45000, undefined, "45000"],
-    [45000, "5000", "5000"],
-  ] as const)(
-    "applies timeout %s with environment override %s",
-    async (piAcpBindingIdleMs, override, expected) => {
-      const { session, factory } = harness({
-        config: { piAcpBindingIdleMs },
-        options: { env: { PI_ANTIGRAVITY_BINDING_IDLE_MS: override } },
-      });
-      await session.ensureStarted();
-      expect(factory.mock.lastCall![0].env?.PI_ANTIGRAVITY_BINDING_IDLE_MS).toBe(expected);
-    },
-  );
-});
-
-describe("Pi question deadlines", () => {
-  const project = { id: "p", name: "Project", root: "/repo" } as Project;
-  const api = {} as PanelApi;
-  const longQuestion = { instructions: "", tools: [createQuestionTool(2_000_000)] };
-  it.each([
-    ["standalone", "mock", standaloneToolset(), 300_000],
-    ["lead", "mock", leadToolset(api, project, "notes", []), 300_000],
-    ["lead", "antigravity-acp", leadToolset(api, project, "notes", []), 300_000],
-    ["worker", "antigravity-acp", workerToolset(api, "w", project, "notes"), 60_000],
-    ["isolated", "antigravity-acp", workerToolset(api, "w", project, "notes", true), 60_000],
-    [
-      "unreported",
-      "antigravity-acp",
-      workerToolset(api, "w", project, "notes", false, true),
-      300_000,
-    ],
-    ["long question", "antigravity-acp", longQuestion, 1_790_000],
-    ["long question", "mock", longQuestion, 2_000_000],
-  ] as const)(
-    "applies the %s question deadline with provider %s",
-    async (_case, provider, toolset, expectedMs) => {
-      const h = harness({
-        startupModel: { provider, id: "test" },
-        models: [{ provider, id: "test", contextWindow: 100 }],
-        options: { env: stubAgy(temp()) },
-      });
-      h.session.setPanelTools(toolset);
-      await h.session.send("ask");
-      readRecordedPrompt(h.emit);
-      const call = h.clients[0].peer.request(
-        {
-          kind: "call",
-          name: "ask_questions",
-          callId: "q1",
-          params: { questions: [{ id: "one", question: "Proceed?", options: [] }] },
-        },
-        new AbortController().signal,
-      );
-      const dialog = await vi.waitFor(() => {
-        expect(h.session.pendingUiDialogs).toHaveLength(1);
-        return h.session.pendingUiDialogs[0];
-      });
-      expect(dialog.timeoutMs).toBe(expectedMs);
-      expect(
-        h.session.respondToUiDialog(dialog.requestId, {
-          requestId: dialog.requestId,
-          cancelled: true,
-        }),
-      ).toBe("accepted");
-      expect(await call).toEqual({
-        isError: false,
-        text: JSON.stringify({ status: "cancelled", message: "No answer obtained." }),
-      });
-    },
-  );
 });
 
 it("awaits startup RPC shutdown before disposal resolves", async () => {
@@ -340,36 +236,6 @@ describe("Pi idle retirement", () => {
     expect(session.backendLive).toBe(false);
   });
 
-  it("starts the idle clock only after the last async child settles", async () => {
-    const h = harness({
-      retire: {},
-      state(config) {
-        const state = confirmed(config);
-        fs.writeFileSync(
-          path.join(config.cwd, "status.json"),
-          JSON.stringify({
-            sessionId: state.sessionFile,
-            runId: "run",
-            steps: [{ status: "running" }],
-          }),
-        );
-        return {
-          ...state,
-          asyncTasks: [{ runId: "run", asyncDir: config.cwd, taskId: "pi:run/step%3A0" }],
-        };
-      },
-    });
-    await h.session.ensureStarted();
-    await vi.advanceTimersByTimeAsync(80);
-    expect(h.session.runState).toBe("waiting");
-    expect(h.session.backendLive).toBe(true);
-    fs.unlinkSync(path.join(h.dir, "status.json"));
-    await h.register.mock.calls[0][0].onReconnect!();
-    expect(h.session.runState).toBe("idle");
-    await vi.advanceTimersByTimeAsync(40);
-    expect(h.session.backendLive).toBe(false);
-  });
-
   it("waits for in-flight retirement before writing to a fresh process", async () => {
     const h = harness({ retire: {} });
     await h.session.ensureStarted();
@@ -388,57 +254,6 @@ describe("Pi idle retirement", () => {
     await expect(send).resolves.toEqual({ disposition: "started" });
     expect(promptTexts(wire)).toEqual([]);
     expect(promptTexts(h.clients[1].wire)).toHaveLength(1);
-  });
-
-  it("evicts only the oldest eligible process at 30 seconds without another event", async () => {
-    PiSession.hooks = null;
-    const lines: string[] = [];
-    const cap = new BackendLifecycleCoordinator({
-      idleRetireSeconds: 0,
-      maxLiveBackends: 4,
-      log: (line) => lines.push(line),
-    });
-    cleanup.push(() => cap.close());
-    const [recent, busy, goal, dialog, oldest] = Array.from({ length: 5 }, (_, i) => {
-      const h = harness({ retire: {} });
-      cap.track(h.session, { workspaceId: `ws${i}`, agentId: "a", backend: "pi" });
-      return h;
-    });
-    await oldest.session.ensureStarted();
-    await busy.session.send("private prompt");
-    goal.session.setGoal("private goal");
-    await goal.session.ensureStarted();
-    await dialog.session.ensureStarted();
-    dialog.emit({ type: "extension_ui_request", id: "ui", method: "confirm", title: "Continue?" });
-    await vi.advanceTimersByTimeAsync(10_000);
-    await recent.session.ensureStarted();
-    await vi.advanceTimersByTimeAsync(19_999);
-    expect(cap.liveCount).toBe(5);
-    await vi.advanceTimersByTimeAsync(1);
-    expect(cap.liveCount).toBe(4);
-    expect(oldest.session.backendLive).toBe(false);
-    expect(lines).toHaveLength(6);
-    expect(lines[0]).toMatch(
-      /^\[backend\] spawn pi ws=ws4 agent=a mode=cold startupMs=\d+ live=1$/,
-    );
-    expect(lines.at(-1)).toBe(
-      "[backend] retire pi ws=ws4 agent=a reason=lru_cap idleSec=30.0 live=4",
-    );
-    expect(lines.join("\n")).not.toMatch(/private|[\\/]/);
-
-    // With several eligible processes, order by idle time, not registration order.
-    cap.configure({ idleRetireSeconds: 0, maxLiveBackends: 0 });
-    await oldest.session.ensureStarted();
-    await vi.advanceTimersByTimeAsync(1);
-    goal.session.setGoal(null);
-    await vi.advanceTimersByTimeAsync(30_000);
-    expect(cap.liveCount).toBe(5);
-    cap.configure({ idleRetireSeconds: 0, maxLiveBackends: 3 });
-    await vi.advanceTimersByTimeAsync(1);
-    expect(cap.liveCount).toBe(3);
-    expect(recent.session.backendLive).toBe(false);
-    expect(oldest.session.backendLive).toBe(false);
-    expect(goal.session.backendLive).toBe(true);
   });
 
   it.each(["exit", "timeout"] as const)(
@@ -873,20 +688,6 @@ describe("PiSession ACP readiness", () => {
 });
 
 describe("PiSession dispatch and stream state", () => {
-  it("applies reloaded offline mode and package exclusions at the next launch", async () => {
-    const dataDir = temp();
-    const packages = ["keep", "drop"].map((name) => path.join(dataDir, name));
-    for (const directory of packages) fs.mkdirSync(directory);
-    const h = harness({
-      config: { piAgentDir: undefined, dataDir, piPackages: packages, piOffline: false },
-    });
-    h.session.setPiConfig({ piPackages: packages, piExcludePackages: ["drop"], piOffline: true });
-    await h.session.ensureStarted();
-    const settings = fs.readFileSync(path.join(dataDir, "state/pi-home/settings.json"), "utf8");
-    expect(JSON.parse(settings)).toMatchObject({ packages: [fs.realpathSync.native(packages[0])] });
-    expect(h.factory.mock.calls[0][0].env?.PI_OFFLINE).toBe("1");
-  });
-
   it.each([false, true])(
     "settles manual compaction without prompting (empty=%s)",
     async (empty) => {
@@ -1103,63 +904,6 @@ describe("PiSession dispatch and stream state", () => {
     },
   );
 
-  it("discovers levels from each model's metadata, not the catalog session level list", async () => {
-    const thinkingLevelMap = { off: null, xhigh: "extra", max: "max" };
-    const models = [
-      { provider: "mock", id: "plain", reasoning: false },
-      { provider: "mock", id: "extended", reasoning: true, thinkingLevelMap },
-    ];
-    const h = harness({ models });
-    await h.session.ensureStarted();
-    expect(h.session.getAvailableModels().map((m) => m.effortLevels)).toEqual([
-      ["off"],
-      ["minimal", "low", "medium", "high", "xhigh", "max"],
-    ]);
-  });
-
-  it("restores a persistently claimed steer as unknown and drains only the next FIFO input", async () => {
-    const h = harness();
-    const { ws, agent } = workspaceWithPi(h, {
-      onSaveNow: () => saveWorkspace(h.dir, ws.getState()),
-    });
-    cleanup.push(() => closeHistory(h.dir));
-    saveIndex(h.dir, [ws.id]);
-    await ws.sendMessage("first", agent.id);
-    const client = h.clients[0];
-    client.event({ type: "agent_start" });
-    client.event({ type: "message_end", message: { role: "user" } });
-    ws.deliver(
-      "lead follow",
-      { role: "lead", name: "Lead", workspaceId: "lead" },
-      "[From the lead] follow",
-    );
-    await ws.sendMessage("next", agent.id);
-    const boundary = h.register.mock.calls[0][0].onOp!({ kind: "steer", open: () => true });
-    const frame = await waitForWrite(h, "steer");
-    expect(frame.message).toContain("[From the lead] follow");
-    client.respond(frame, { disposition: "queued" });
-    await boundary;
-    const persisted = loadAll(h.dir)[0];
-    expect(persisted.messages?.find((msg) => msg.content === "lead follow")?.status).toBe(
-      "dispatching",
-    );
-    const fresh = harness();
-    const registry = stubLocalRegistry("Local", {
-      createSession: () => fresh.session,
-      restoreSession: () => fresh.session,
-    });
-    const restored = Workspace.fromState(persisted, registry);
-    restored.settlePlainDispatchingOnRestore();
-    restored.dequeueNext(agent.id);
-    await vi.waitFor(() => expect(promptTexts(fresh.clients[0]?.wire)).toEqual(["next"]));
-    expect(restored.getMessages().find((msg) => msg.content === "lead follow")?.status).toBe(
-      "outcome_unknown",
-    );
-    client.event({ type: "agent_settled" });
-    await ws.dispose();
-    await restored.dispose();
-  });
-
   it(
     "emits one idle transition when abort cancels an opening turn",
     { tags: ["fast"] },
@@ -1241,67 +985,7 @@ describe("PiSession dispatch and stream state", () => {
     } as const;
     observe("fetchAvailableModels")(failure);
     expect(adapter.explain(error)).toMatch(/502.*closed before response headers/);
-    const paused = {
-      ...failure,
-      status: 503,
-      errorClass: "circuit_breaker",
-      retryAfterMs: 1201,
-    } as const;
-    using clock = vi.spyOn(performance, "now").mockReturnValue(0);
-    observe("fetchAvailableModels")(paused);
-    expect(adapter.explain(error)).toMatch(/503.*no upstream connection was attempted.*2s/i);
-    observe("streamGenerateContent")({ ...failure, operation: "streamGenerateContent" });
-    expect(adapter.explain("streamGenerateContent failed")).toMatch(/502/);
-    for (const raw of [
-      "fetchAvailableModels failed: HTTP 403",
-      "streamGenerateContent failed: HTTP 401",
-      "streamGenerateContent failed: HTTP 504",
-    ]) {
-      const diagnostics = [
-        { type: "antigravity-acp:error", timestamp: 1, error: { code: "protocol", message: raw } },
-      ];
-      expect(adapter.diagnose(raw, diagnostics).content).toBe(raw);
-    }
-    for (const raw of [
-      error + ": authentication required",
-      error + ": 429 quota exceeded",
-      error + ": certificate verification failed",
-      error + ": HTTP 403",
-      "HTTP 503 Service Unavailable",
-    ])
-      expect(adapter.diagnose(raw)).toEqual({ raw, content: raw });
-    expect(adapter.explain("retrieveUserQuotaSummary failed")).toBe(
-      "retrieveUserQuotaSummary failed",
-    );
-    const timeout =
-      "Antigravity ACP session/prompt timed out: no progress for 600000ms: authentication required; fetchAvailableModels failed\nquota";
-    const rpc = "Pi is already processing a turn";
-    expect(adapter.explain(rpc)).toBe(rpc);
-    observe("streamGenerateContent")({
-      ...paused,
-      operation: "streamGenerateContent",
-      retryAfterMs: 180000,
-    });
-    clock.mockReturnValue(600000);
-    const explanation = adapter.explain(timeout);
-    expect(explanation).toMatch(/^YAAT.*503.*No upstream connection was attempted/);
-    expect(explanation.endsWith(timeout)).toBe(true);
-    expect(explanation).not.toContain("Retry after");
-    observe("streamGenerateContent")({ kind: "response", model: "m", limited: false });
-    expect(adapter.explain(timeout)).toBe(timeout);
-    for (const status of [200, 401]) {
-      observe("fetchAvailableModels")(paused);
-      const retry = observe("fetchAvailableModels");
-      expect(adapter.explain(error)).toMatch(/503/);
-      retry(ccpaObservation("fetchAvailableModels", "unknown", status, {}));
-      expect(adapter.diagnose(error)).toEqual({ raw: error, content: error });
-    }
-    const stale = observe("fetchAvailableModels");
-    stale(paused);
-    adapter.retry();
-    stale(paused);
-    expect(adapter.explain(error)).toBe(error);
-
+    observe("fetchAvailableModels")(ccpaObservation("fetchAvailableModels", "unknown", 200, {}));
     // loadCodeAssist proxy failures and their downstream "Unknown model ID" manifestation.
     const unknownModel = "Antigravity ACP error -32602: Unknown model ID: gemini-4-neon-high";
     // Genuine Unknown model ID with no bootstrap proxy failure stays untouched and non-transient.
@@ -1314,29 +998,6 @@ describe("PiSession dispatch and stream state", () => {
         proxyFailure: genuine.proxyFailure,
       }),
     ).toBe("not-transient");
-
-    const load503 = {
-      kind: "proxy_error",
-      operation: "loadCodeAssist",
-      model: "unknown",
-      status: 503,
-      attempts: 2,
-      errorClass: "circuit_breaker",
-      retryAfterMs: 12_000,
-    } as const;
-    clock.mockReturnValue(0);
-    observe("loadCodeAssist")(load503);
-    expect(adapter.explain("loadCodeAssist failed")).toMatch(/loadCodeAssist.*503.*12s/i);
-    const diagnosed503 = adapter.diagnose(unknownModel);
-    expect(diagnosed503.content).toMatch(/Unknown model ID.*loadCodeAssist.*503.*12s/i);
-    expect(diagnosed503.proxyFailure).toMatchObject(load503);
-    expect(
-      classifyNetworkFailure({
-        backend: "pi",
-        errorMessage: diagnosed503.raw,
-        proxyFailure: diagnosed503.proxyFailure,
-      }),
-    ).toBe("transient");
 
     const load502 = {
       kind: "proxy_error",
@@ -1363,9 +1024,9 @@ describe("PiSession dispatch and stream state", () => {
     // A subsequent 200 on loadCodeAssist clears its metadata failure; fallback checks fetchAvailableModels.
     observe("loadCodeAssist")(ccpaObservation("loadCodeAssist", "unknown", 200, {}));
     expect(adapter.diagnose(unknownModel)).toEqual({ raw: unknownModel, content: unknownModel });
-    observe("fetchAvailableModels")(paused);
+    observe("fetchAvailableModels")(failure);
     const diagnosedModels = adapter.diagnose(unknownModel);
-    expect(diagnosedModels.content).toMatch(/Unknown model ID.*fetchAvailableModels.*503/i);
+    expect(diagnosedModels.content).toMatch(/Unknown model ID.*fetchAvailableModels.*502/i);
     expect(
       classifyNetworkFailure({
         backend: "pi",

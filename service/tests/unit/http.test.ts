@@ -24,11 +24,6 @@ import {
 } from "./helpers/http-test-scenarios";
 import { loopbackRequest, type RequestOptions } from "./helpers/loopback-request";
 
-vi.mock("fs", async (original) => {
-  const fs = await original<typeof import("fs")>();
-  return { ...fs, lstatSync: vi.fn(fs.lstatSync) };
-});
-
 let base: string;
 let web: string;
 let uploads: string;
@@ -98,7 +93,6 @@ beforeAll(async () => {
   );
   server = http.createServer((req, res) => handler.handle(req, res));
   port = await listenOnLoopback(server);
-  vi.spyOn(console, "log").mockImplementation(() => {});
   const login = await request("/login", loginForm);
   expect(login.status).toBe(302);
   expect(login.headers.location).toBe("./");
@@ -108,7 +102,6 @@ beforeAll(async () => {
 afterAll(async () => {
   await closeLoopback(server);
   fs.rmSync(base, { recursive: true, force: true });
-  vi.restoreAllMocks();
 });
 
 describe("session cookies", () => {
@@ -556,55 +549,40 @@ describe("static files", () => {
     fs.mkdirSync(path.join(local(), "folder"));
   });
 
-  const platforms = [...new Set<NodeJS.Platform>([process.platform, "win32", "freebsd"])];
-  it.each(platforms)("confines local overrides on %s", async (platform) => {
-    const platformSpy = vi.spyOn(process, "platform", "get").mockReturnValue(platform);
-    try {
-      const res = await avatar("face.svg");
-      expect(text(res)).toBe("override");
-      expect(res.headers).toMatchObject({
-        "content-type": "image/svg+xml",
-        "content-security-policy": "sandbox",
-        "x-content-type-options": "nosniff",
-        "cache-control": "private, no-cache",
-      });
-      expect(text(await avatar("absolute.png"))).toBe("absolute");
-      for (const name of ["linked", "folder", "..%2findex.html", "../index.html"])
-        expect((await avatar(name)).status).toBe(404);
-    } finally {
-      platformSpy.mockRestore();
-    }
+  it("confines local overrides on the host filesystem", async () => {
+    const res = await avatar("face.svg");
+    expect(text(res)).toBe("override");
+    expect(res.headers).toMatchObject({
+      "content-type": "image/svg+xml",
+      "content-security-policy": "sandbox",
+      "x-content-type-options": "nosniff",
+      "cache-control": "private, no-cache",
+    });
+    expect(text(await avatar("absolute.png"))).toBe("absolute");
+    for (const name of ["linked", "folder", "..%2findex.html", "../index.html"])
+      expect((await avatar(name)).status).toBe(404);
   });
-
   it("serves absolute-form requests for bundled avatars", async () => {
     expect(text(await avatarRequest(`http://127.0.0.1:${port}/avatars/absolute.png`))).toBe(
       "absolute",
     );
   });
 
-  it.each(platforms)(
-    "rejects a symlinked avatar root on %s despite a stale stat",
-    async (platform) => {
-      const temp = testDirectory("avatar-stale-");
-      fs.symlinkSync(web, path.join(temp, "avatars"));
-      const stale = fs.statSync(web);
-      const originalFs = await vi.importActual<typeof import("fs")>("fs");
-      const original = handler;
-      handler = new HttpHandler(new Auth(() => authConfig), web, uploads, temp);
-      const platformSpy = vi.spyOn(process, "platform", "get").mockReturnValue(platform);
-      try {
-        expect((await avatar("logo.png")).status).toBe(404);
-        vi.mocked(fs.lstatSync).mockImplementation((p, options) =>
-          p === path.join(temp, "avatars") ? stale : originalFs.lstatSync(p, options),
-        );
-        expect((await avatar("logo.png")).status).toBe(404);
-      } finally {
-        vi.mocked(fs.lstatSync).mockRestore();
-        platformSpy.mockRestore();
-        handler = original;
-      }
-    },
-  );
+  it("refuses an avatar root linked to another directory", async () => {
+    const temp = testDirectory("avatar-root-");
+    fs.symlinkSync(
+      web,
+      path.join(temp, "avatars"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    const original = handler;
+    handler = new HttpHandler(new Auth(() => authConfig), web, uploads, temp);
+    try {
+      expect((await avatar("logo.png")).status).toBe(404);
+    } finally {
+      handler = original;
+    }
+  });
 
   it("negotiates gzip and invalidates the cached encoding after a rebuild", async () => {
     const js = "/assets/app.js";

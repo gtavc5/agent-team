@@ -30,7 +30,6 @@ export function useAsideScope(args: {
     !!resolvedAside &&
     asideScope.parentWorkspaceId === workspace.id;
   const inAsideScope = isDraftAside || isLiveAside;
-  const asideFrozen = isLiveAside && !!resolvedAside?.aside?.promoted;
   const anchorMessageId = isDraftAside
     ? asideScope.anchorMessageId
     : isLiveAside
@@ -56,7 +55,6 @@ export function useAsideScope(args: {
     isDraftAside,
     isLiveAside,
     inAsideScope,
-    asideFrozen,
     anchorMessageId,
     selectedAsideAgent,
     predictedAsideAgentId,
@@ -68,7 +66,6 @@ export function useAsideScope(args: {
 export function AsideComposerBar({
   asideScope,
   resolvedAside,
-  asideFrozen,
   projectSealed,
   anchorMessageId,
   onJumpToMessage,
@@ -79,7 +76,6 @@ export function AsideComposerBar({
 }: {
   asideScope: AsideScope;
   resolvedAside?: Workspace;
-  asideFrozen: boolean;
   projectSealed: boolean;
   anchorMessageId?: string;
   inviting?: boolean;
@@ -144,7 +140,7 @@ export function AsideComposerBar({
         {chips.slice(0, -1)}
         <div className="aside-scope-tail">
           {chips.at(-1)}
-          {!asideFrozen && !projectSealed && (
+          {!projectSealed && (
             <button
               type="button"
               className={`aside-scope-add${asideScope.pickerOpen ? " active" : ""}`}

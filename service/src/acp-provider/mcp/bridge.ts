@@ -10,9 +10,13 @@ import { timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { Value } from "typebox/value";
 
-import { AntigravityAcpError } from "../acp/errors";
-import { ACP_MCP_TIMEOUT_SECONDS, PACKAGE_VERSION, PERMISSION_TOOL_NAME } from "../constants";
-import { canonicalJson } from "../stream/json";
+import { AntigravityAcpError } from "../primitives/errors";
+import {
+  ACP_MCP_TIMEOUT_SECONDS,
+  PACKAGE_VERSION,
+  PERMISSION_TOOL_NAME,
+} from "../primitives/constants";
+import { canonicalJson } from "../primitives/json";
 import { projectToolSchema, schemaIdentity } from "./schema";
 
 const BODY_LIMIT = 1024 * 1024;

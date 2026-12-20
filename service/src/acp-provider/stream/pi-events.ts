@@ -8,9 +8,9 @@ import {
   type ToolCall,
 } from "@earendil-works/pi-ai";
 
-import { AntigravityAcpError, errorMessage } from "../acp/errors";
-import { ERROR_DIAGNOSTIC_TYPE } from "../constants";
-import { isJsonObject } from "./json";
+import { AntigravityAcpError, errorMessage } from "../primitives/errors";
+import { ERROR_DIAGNOSTIC_TYPE } from "../primitives/constants";
+import { isJsonObject } from "../primitives/json";
 import { emptyUsage } from "./usage";
 
 export class PiEventWriter {
@@ -47,11 +47,14 @@ export class PiEventWriter {
     this.stream.push({ type: "text_delta", contentIndex: index, delta, partial: this.message });
   }
 
-  thinking(delta: string): void {
+  thinking(delta: string, backgroundToolActivity = false): void {
     if (!delta || this.terminal) return;
     const index = this.ensureOpen("thinking");
     const block = this.message.content[index];
     if (!block || block.type !== "thinking") throw new Error("Pi thinking block invariant failed");
+    // Consecutive deltas share one thinking block. Its first content determines placement.
+    if (backgroundToolActivity && !block.thinking.trim())
+      Object.assign(block, { backgroundToolActivity: true });
     block.thinking += delta;
     this.stream.push({ type: "thinking_delta", contentIndex: index, delta, partial: this.message });
   }
@@ -152,6 +155,8 @@ export class PiEventWriter {
         type: "thinking_end",
         contentIndex: index,
         content: block.thinking,
+        ...("backgroundToolActivity" in block &&
+          block.backgroundToolActivity === true && { backgroundToolActivity: true }),
         partial: this.message,
       });
     }

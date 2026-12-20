@@ -486,11 +486,12 @@ enabled = false
 npx vitest run tests/agents-panel.test.tsx tests/files-panel.test.tsx
 \`\`\`
 
-手机上从文件列表进入预览，再用 **Ask Lines** 把选中的行带回聊天：
+手机上打开文件预览或变更对比，都可以用 **Copy path** 复制文件路径。
 
 \`\`\`mermaid
 flowchart TD
-  Files --> Preview --> Chat
+  Files --> Preview --> Clipboard
+  Changes --> Diff --> Clipboard
 \`\`\`
 
 两个面板共用同一套 sheet 外壳：

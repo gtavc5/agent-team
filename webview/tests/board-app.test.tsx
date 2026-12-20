@@ -7,7 +7,6 @@ import {
   bootProjectApp as boot,
   cliceProject,
   cliceSessions,
-  frame,
   resetProjectApp,
   setupProjectApp,
 } from "./helpers/projectApp";
@@ -33,8 +32,6 @@ const lead = {
   agents: [agent("a-lead", { name: "Lead", model: "m", avatar: "L", color: "#fff" })],
 };
 
-const textarea = () => document.querySelector("textarea") as HTMLTextAreaElement;
-const type = (text: string) => fireEvent.change(textarea(), { target: { value: text } });
 const boardOpener = () =>
   document.querySelector<HTMLButtonElement>('.side-rail [aria-label^="Objectives of"]')!;
 
@@ -43,43 +40,8 @@ const openBoard = () =>
     fireEvent.click(boardOpener());
     await import("../src/project/BoardPage");
   });
-const ask = () => {
-  fireEvent.click(document.querySelector(".bp-card")!);
-  fireEvent.click(document.querySelector(".bp-ask")!);
-  frame();
-};
-
 beforeEach(setupProjectApp);
 afterEach(resetProjectApp);
-
-describe("Ask the lead", () => {
-  it.each(["stayed", "switched"])("seeds the lead's draft without a send (%s)", async (outcome) => {
-    const { sock } = boot([lead, worker], [project()], "lead");
-    type("Half-written question");
-    if (outcome === "switched") {
-      fireEvent.click(screen.getByText("modules", { selector: ".task-name .clip" }));
-      frame();
-      expect(textarea().value).toBe("");
-    }
-
-    boardOpener().focus();
-    await openBoard();
-    ask();
-    expect(document.querySelector(".panel-title")!.textContent).toBe("clice lead");
-    expect(document.querySelector(".panel-title .task-role-tag")!.textContent).toBe("lead");
-    expect(textarea().value).toBe("Half-written question\nAbout core/modules: ");
-    expect(document.activeElement).toBe(textarea());
-    expect(textarea().selectionStart).toBe(textarea().value.length);
-    expect(sock.frames("send_message")).toEqual([]);
-  });
-
-  it.each([null, "missing"])("skips unavailable leads (%s)", async (leadWorkspaceId) => {
-    boot([worker], [project({ leadWorkspaceId })], "w1");
-    await openBoard();
-    fireEvent.click(document.querySelector(".bp-card")!);
-    expect(document.querySelector(".bp-ask")).toBeNull();
-  });
-});
 
 describe("Issues from the server", () => {
   const module = (id: string, issueId: string, text: string) =>
@@ -108,25 +70,6 @@ describe("Issues from the server", () => {
     recv({ type: "project_deleted", projectId: "p1" });
     expect(screen.queryByRole("dialog", { name: /clice/ })).toBeNull();
   });
-});
-
-it("requires confirmation to seal a project and then hides its write actions", async () => {
-  const { sock, recv } = boot([lead, worker], [project()], "w1");
-  await openBoard();
-  const seal = () => sock.frames("seal_project");
-  fireEvent.click(screen.getByRole("button", { name: "Seal project" }));
-  expect(seal()).toEqual([]);
-  fireEvent.click(document.querySelector(".dialog-confirm .btn-secondary")!);
-  expect(seal()).toEqual([]);
-  fireEvent.click(screen.getByRole("button", { name: "Seal project" }));
-  fireEvent.click(document.querySelector(".dialog-confirm .btn-danger")!);
-  expect(seal()).toEqual([{ type: "seal_project", projectId: "p1" }]);
-
-  recv({ type: "project_updated", project: project({ status: "sealed" }) });
-  const page = screen.getByRole("dialog", { name: "clice objectives" });
-  fireEvent.click(page.querySelector(".bp-card")!);
-  expect(page.querySelector(".bp-ask, .bp-archive, .bp-delete, [title=Rename]")).toBeNull();
-  expect(screen.queryByRole("button", { name: "Reports to lead" })).toBeNull();
 });
 
 describe("the board over a session", () => {

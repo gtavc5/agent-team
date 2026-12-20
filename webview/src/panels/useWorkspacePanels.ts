@@ -87,10 +87,6 @@ export function useWorkspacePanels({
   const hidePanelOnPhone = useCallback(() => {
     if (window.matchMedia?.(PHONE).matches) hidePanel();
   }, [hidePanel]);
-  const revealComposer = useCallback(() => {
-    hidePanelOnPhone();
-    setMaxFor(null);
-  }, [hidePanelOnPhone]);
   const closePanel = useCallback(() => {
     recordTelemetry("panel.close");
     hidePanel();
@@ -201,7 +197,6 @@ export function useWorkspacePanels({
     openContext,
     hidePanel,
     hidePanelOnPhone,
-    revealComposer,
     railItems,
     fileScope,
     files,

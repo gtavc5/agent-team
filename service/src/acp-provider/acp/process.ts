@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 
-import { redact } from "./errors";
+import { redact } from "../primitives/errors";
 import { applyAcpProxyEnvironment } from "./proxy";
 
 const STDERR_LIMIT = 16 * 1024;

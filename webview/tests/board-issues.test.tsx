@@ -1,6 +1,6 @@
 // The board page's issues: the view by module and group, its filters, and
 // the links between issues and objectives both ways.
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect } from "vitest";
 import { render, fireEvent, within, screen } from "@testing-library/react";
 import { MdBlock } from "../src/chat/markdown";
 import issueFixture from "./fixtures/board-issues.json";
@@ -40,10 +40,6 @@ const issuePage = (p = project, modules = issues) => {
   toIssues();
   return view;
 };
-
-beforeEach(() => {
-  Element.prototype.scrollIntoView = vi.fn();
-});
 
 describe("the issues view", () => {
   it("lists readable issues alongside a broken issue file warning", () => {

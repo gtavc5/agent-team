@@ -1,42 +1,16 @@
 import { lstatSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { DatabaseSync, type StatementSync } from "node:sqlite";
-import { withStoreLock } from "../acp-provider/acp/store-lock";
-import { writeAtomicJson } from "../storage/atomic-write";
+import { DatabaseSync } from "node:sqlite";
+import { pruningSnapshot, unbindDecision, unbindIfStale } from "../storage/acp-registry";
 import { privateDirectoryExists, removePrivateDirectory, yaatLayout } from "../storage/layout";
-import { readBounded } from "../storage/regular";
 import { readWorkspaceMetadata } from "../workspace/state";
 
 const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 const retentionMs = 7 * 86400_000;
-type RegistryRow = Record<string, unknown> & { acpSessionId: string };
 
 const isUuid = (v: unknown): v is string =>
   typeof v === "string" && v.length === 36 && uuid.test(v);
-
-// Fail closed on corrupt, symlinked, hard-linked, or unrecognized registry files.
-function readRegistry(file: string, root: string): RegistryRow[] | undefined {
-  try {
-    const parsed: unknown = JSON.parse(
-      readBounded(file, 2 * 1024 * 1024, "Oversized registry", root).bytes.toString(),
-    );
-    if (!Array.isArray(parsed)) return;
-    if (
-      (parsed as unknown[]).some(
-        (r) =>
-          !r ||
-          typeof r !== "object" ||
-          Array.isArray(r) ||
-          !isUuid((r as Record<string, unknown>).acpSessionId),
-      )
-    )
-      return;
-    return parsed as RegistryRow[];
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ENOENT" ? [] : undefined;
-  }
-}
 
 function scanWorkspaces(baseDir: string, cutoff: number) {
   const archived = new Set<string>();
@@ -60,37 +34,6 @@ function scanWorkspaces(baseDir: string, cutoff: number) {
   return { archived, protectedAcp, protectedPi };
 }
 
-function unbindDecision(
-  rows: readonly RegistryRow[],
-  sessionLower: string,
-  owner: string,
-  cutoff: number,
-  protectedPi: ReadonlySet<string>,
-  otherPiWorkspace: StatementSync,
-): "none" | "unbind" | "veto" {
-  const matching = rows.filter((r) => r.acpSessionId.toLowerCase() === sessionLower);
-  if (!matching.length) return "none";
-  let boundPi: string | undefined;
-  for (const row of matching) {
-    if (
-      typeof row.lastActive !== "number" ||
-      !Number.isFinite(row.lastActive) ||
-      row.lastActive >= cutoff
-    )
-      return "veto";
-    if (!isUuid(row.piSessionId)) return "veto";
-    const piLower = row.piSessionId.toLowerCase();
-    if (
-      (boundPi && boundPi !== piLower) ||
-      protectedPi.has(piLower) ||
-      otherPiWorkspace.get(row.piSessionId, owner)
-    )
-      return "veto";
-    boundPi = piLower;
-  }
-  return "unbind";
-}
-
 export function pruneArchivedAcp(baseDir: string, ledger: DatabaseSync): void {
   // SQLite's Windows VFS opens DB handles without FILE_SHARE_DELETE. Releasing
   // the verification lock to delete would allow new usage to be written.
@@ -109,7 +52,7 @@ export function pruneArchivedAcp(baseDir: string, ledger: DatabaseSync): void {
   } catch {
     return;
   }
-  const initialRegistry = readRegistry(layout.acpSessionRegistry, layout.root);
+  const initialRegistry = pruningSnapshot(layout);
   if (!initialRegistry) return;
   // Prune only sessions with a complete cursor and one verified owning workspace;
   // unlinked/orphaned DBs and brain dirs cannot prove usage completeness online.
@@ -143,10 +86,8 @@ export function pruneArchivedAcp(baseDir: string, ledger: DatabaseSync): void {
         unbindDecision(
           initialRegistry,
           sessionLower,
-          owner,
           cutoff,
-          protectedPi,
-          otherPiWorkspace,
+          (id) => protectedPi.has(id.toLowerCase()) || !!otherPiWorkspace.get(id, owner),
         ) === "veto"
       )
         continue;
@@ -193,10 +134,7 @@ export function pruneArchivedAcp(baseDir: string, ledger: DatabaseSync): void {
         continue;
       // Re-verify ownership and atomically unbind expired entries before mutating WAL or unlinking.
       if (!privateDirectoryExists(layout.acpProfileDir, layout.root)) continue;
-      const cleared = withStoreLock(layout.acpSessionRegistry, () => {
-        if (!privateDirectoryExists(layout.acpProfileDir, layout.root)) return false;
-        const fresh = readRegistry(layout.acpSessionRegistry, layout.root);
-        if (!fresh) return false;
+      const cleared = unbindIfStale(layout, sessionLower, cutoff, () => {
         const own = scanWorkspaces(baseDir, cutoff);
         const row = acpOwner.get(session);
         if (
@@ -205,27 +143,8 @@ export function pruneArchivedAcp(baseDir: string, ledger: DatabaseSync): void {
           row?.n !== 1 ||
           row.owner !== owner
         )
-          return false;
-        const decision = unbindDecision(
-          fresh,
-          sessionLower,
-          owner,
-          cutoff,
-          own.protectedPi,
-          otherPiWorkspace,
-        );
-        if (decision === "veto") return false;
-        if (decision === "unbind") {
-          writeAtomicJson(
-            layout.acpSessionRegistry,
-            fresh.filter((r) => r.acpSessionId.toLowerCase() !== sessionLower),
-            () => {
-              if (!privateDirectoryExists(layout.acpProfileDir, layout.root))
-                throw Error("ACP profile directory changed");
-            },
-          );
-        }
-        return true;
+          return;
+        return (id) => own.protectedPi.has(id.toLowerCase()) || !!otherPiWorkspace.get(id, owner);
       });
       if (!cleared) continue;
       // Switch a verified WAL to rollback mode under exclusive locking. SQLite

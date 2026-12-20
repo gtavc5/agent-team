@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { zstdDecompressSync } from "node:zlib";
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect } from "vitest";
 import * as fs from "fs";
 import { DatabaseSync } from "node:sqlite";
 import { childTrace, historyMessage as msg, setupHistory as setup } from "./helpers/history";
@@ -8,6 +8,21 @@ import { entriesOf, type SearchQuery } from "../../src/workspace/history-index";
 import { HistoryService, sidebarHits } from "../../src/workspace/history-service";
 import { historyIndexFile, historyOf } from "../../src/workspace/state";
 import type { StreamEvent } from "../../src/session/types";
+
+it("restores background placement for older thinking rows before summarizing history", () => {
+  const { base, save } = setup();
+  // Anonymized projection excerpt, Dec 5, stream rows 5838–5843.
+  const activity: StreamEvent = {
+    kind: "thinking",
+    content: "\n[Antigravity tool: Running view_file — in_progress]\n",
+    durationMs: 65,
+    contentOffset: 7,
+  };
+  save("w1", [msg("m1", "当前测试/生产比为 `1:1`。", 1, { events: [activity] })]);
+  expect(historyOf(base).load("w1")[0].events).toEqual([
+    { ...activity, backgroundToolActivity: true },
+  ]);
+});
 
 describe("the sidebar's search", () => {
   const sessions = [
@@ -141,9 +156,7 @@ describe("the search index", () => {
       using db = new DatabaseSync(file);
       db.exec("pragma user_version = 0");
     }
-    const log = vi.spyOn(console, "error").mockImplementation(() => {});
     expect(await find(history, "zebra")).toEqual(["w1/m1"]);
-    log.mockRestore();
   });
 
   it("answers SQL read-only, a fresh connection each time, up to a number of rows", async () => {

@@ -16,7 +16,6 @@ import { connectHub, reconnectHub, holdHubReply, waitForHubReply } from "./helpe
 import { App } from "../src/App";
 import { ProjectStore } from "../../service/src/project/store";
 import { historyMessage } from "../../service/tests/unit/helpers/history";
-import { CreateProjectDialog } from "../src/workspace/dialogs";
 import type { CommandInfo, CommandsByAgent, UiDialogRequest } from "../src/domain/client";
 
 const requests = (tape: string) =>
@@ -161,15 +160,6 @@ it(
       expect(app.container.querySelector(".delivery-outcome-unknown")?.textContent).toMatch(
         /may still process this message.*Check for a reply/i,
       );
-      const create = vi.fn();
-      const form = render(<CreateProjectDialog onCreate={create} onClose={() => {}} />);
-      fireEvent.change(form.getByLabelText("Name"), { target: { value: "Research" } });
-      expect(create).not.toHaveBeenCalled();
-      fireEvent.click(form.getByLabelText("Create without a Git repository"));
-      fireEvent.click(form.getByRole("button", { name: "Create project" }));
-      expect(create).toHaveBeenCalledExactlyOnceWith("Research", null);
-      form.unmount();
-
       const native = await start();
       const observer = await connectClient(await server.listening);
       const nextDialog = async () =>

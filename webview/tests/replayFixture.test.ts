@@ -1,7 +1,6 @@
-// @vitest-environment node
-import { it, expect, vi } from "vitest";
+import { it, expect } from "vitest";
 import type { ServerWsMessage } from "../../shared/ws-protocol";
-import { buildFrames, cancelDemoSubagent, DEMO_WS_ID } from "../src/dev/replayFixture";
+import { buildFrames, DEMO_WS_ID } from "../src/dev/replayFixture";
 import { startReplay } from "../src/dev/replay";
 import type { StreamEvent } from "../src/domain/client";
 
@@ -56,17 +55,6 @@ it("keeps Demo stream events attached to announced messages and preceding tool o
   expect(nestedStarts).toBeGreaterThan(0);
 });
 
-it("cancels the chosen Demo task with a stopped stream event", () => {
-  const dispatch = vi.fn<(frame: ServerWsMessage) => void>();
-  cancelDemoSubagent(dispatch, "demo-sa-run");
-  expect(dispatch).toHaveBeenCalledOnce();
-  expect(dispatch.mock.calls[0][0]).toMatchObject({
-    type: "stream_event",
-    workspaceId: DEMO_WS_ID,
-    event: { kind: "subagent_done", subagent: { taskId: "demo-sa-run", status: "stopped" } },
-  });
-});
-
 it("replays server logs with skipped unhandled frames and completes every announced message", async () => {
   const log = [
     { timestamp: 1, messageId: "m1", event: { kind: "text_delta", content: "hi" } },
@@ -76,8 +64,15 @@ it("replays server logs with skipped unhandled frames and completes every announ
   ]
     .map((line) => JSON.stringify(line))
     .join("\n");
-  vi.stubGlobal("window", { location: { search: "" } });
-  vi.stubGlobal("fetch", () => Promise.resolve(new Response(log)));
+  const previous = location.href;
+  history.replaceState(
+    null,
+    "",
+    "?" +
+      new URLSearchParams({
+        replay: "data:application/x-ndjson," + encodeURIComponent(log),
+      }).toString(),
+  );
   const frames: ServerWsMessage[] = [];
   try {
     await startReplay((f) => frames.push(f));
@@ -95,6 +90,6 @@ it("replays server logs with skipped unhandled frames and completes every announ
       ["m2", "next"],
     ]);
   } finally {
-    vi.unstubAllGlobals();
+    history.replaceState(null, "", previous);
   }
 });

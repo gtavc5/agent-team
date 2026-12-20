@@ -100,7 +100,6 @@ export class Server {
     this.telemetry = new TelemetryStore(baseDir, this.config.telemetry);
     applyRuntimeEnvironment(this.config.server.proxy);
     process.env.YAAT_ACP_PERMISSIONS = this.config.pi.acp?.permissions ?? "yolo";
-    process.env.YAAT_ACP_RUNTIME_UPDATES = this.config.pi.acp?.runtime_updates ?? "manual";
 
     this.push = new PushStore(baseDir);
     this.cues = new PushCues(
@@ -230,7 +229,6 @@ export class Server {
       makeCallbacks: (id) => this.workspaceHub.makeCallbacks(id),
       listInfo: (w) => this.workspaceHub.listInfo(w),
       unarchiveWorkspace: (w) => this.workspaceHub.unarchiveWorkspace(w),
-      onPromotedAgentAdded: (parent, agent) => this.workspaceHub.finishAgentAdded(parent, agent),
       cancelRetries: (w) => this.retries.cancelWorkspace(w),
       clearRuntimeCaches: (w) => this.workspaceHub.clearRuntimeCaches(w),
     });

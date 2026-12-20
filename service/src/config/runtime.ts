@@ -37,7 +37,6 @@ export interface AcpConfig {
   ignoredBinary?: true;
   binding_idle_seconds?: number;
   permissions?: "default" | "auto_edit" | "yolo";
-  runtime_updates?: "automatic" | "notify" | "manual";
   proxy?: AcpProxyConfig;
 }
 
@@ -100,11 +99,6 @@ export function readAcp(input: unknown): AcpConfig | undefined {
     ["default", "auto_edit", "yolo"],
     "pi.acp.permissions must be default, auto_edit, or yolo",
   );
-  const runtime_updates = choice(
-    raw.runtime_updates,
-    ["manual", "notify", "automatic"],
-    "pi.acp.runtime_updates must be manual, notify, or automatic",
-  );
   const { binding_idle_seconds } = raw;
   if (
     binding_idle_seconds !== undefined &&
@@ -120,7 +114,6 @@ export function readAcp(input: unknown): AcpConfig | undefined {
   return {
     ...(Object.hasOwn(raw, "binary") && { ignoredBinary: true }),
     permissions,
-    runtime_updates,
     ...(binding_idle_seconds !== undefined && { binding_idle_seconds }),
     ...(proxy && { proxy }),
   };

@@ -22,15 +22,13 @@ const NO_MODULES: IssueModules = [];
 // The project's objectives on a page of their own: areas on the left, the
 // objectives as cards or as a dependency graph in the middle, the selected
 // one in full on the right, and the archive of finished ones; its issues
-// the same way, a switch away. Read-only: the lead keeps the board, the
-// user talks to it ("Ask the lead").
+// the same way, a switch away. The lead keeps the board up to date.
 export const BoardPage = memo(function BoardPage({
   project,
   issues = NO_MODULES,
   sessions,
   onClose,
   onOpenSession,
-  onAskLead,
   onRename,
   onArchive,
   onSeal,
@@ -41,7 +39,6 @@ export const BoardPage = memo(function BoardPage({
   sessions: Map<string, SessionInfo>;
   onClose: () => void;
   onOpenSession: (workspaceId: string) => void;
-  onAskLead: ((objectiveId: string) => void) | null;
   onRename: (name: string) => void;
   // File the project away (true) or bring it back (false).
   onArchive?: (archived: boolean) => void;
@@ -294,7 +291,6 @@ export const BoardPage = memo(function BoardPage({
             links={links}
             onOpenSession={onOpenSession}
             onOpenIssue={(id) => issueRefs?.open(id)}
-            onAskLead={onAskLead}
             onArchive={onArchive}
             onSeal={onSeal}
             onDelete={onDelete}

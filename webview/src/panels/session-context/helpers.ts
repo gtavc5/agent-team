@@ -6,17 +6,6 @@ import type {
   SessionContextItemBody,
 } from "../../../../shared/session-context";
 
-export const CATEGORY_ORDER: readonly ContextCategoryId[] = [
-  "system",
-  "schema",
-  "user",
-  "assistant",
-  "tool",
-];
-
-export const CATEGORY_ID_SET = new Set<string>(CATEGORY_ORDER);
-export const STEP_EVENT_SET = new Set<string>(["compact", "edit", "model"]);
-
 export const categoryColor = (categoryId: ContextCategoryId): string => `var(--cat-${categoryId})`;
 
 export interface EventBadgeStyle {
