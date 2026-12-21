@@ -1,4 +1,5 @@
 import type { DiscussionRounds } from "../../../shared/room-targets";
+import { readIndexedStates } from "../workspace/state";
 import { messageProse } from "../../../shared/reply-workflow";
 import * as path from "path";
 import {
@@ -33,12 +34,12 @@ import type {
 } from "../workspace/types";
 import { originLabel, Workspace, type WorkspaceCallbacks } from "../workspace/workspace";
 import { matchParticipantModelMention, type AsideHub } from "./aside-hub";
-import { mergeLocalCommands } from "./commands";
+import { commandsForLanguage } from "../workspace/commands";
 import { DEPLOY_RETRY } from "./deploy-control";
 import { piSessionConfig, type ModelCatalog, type ModelDiscoverySnapshot } from "./model-discovery";
 import type { ServerQuotaService } from "./quota-service";
 import type { RateLimitRetryScheduler } from "./retry-scheduler";
-import { scheduleAction } from "./schedule-actions";
+import { scheduleAction } from "../workspace/schedule-store";
 import type { TranscriptWire } from "./transcript-wire";
 import type { WorkspaceRegistry } from "./workspace-registry";
 import type { WsClientHub } from "./ws-hub";
@@ -97,45 +98,23 @@ export class WorkspaceHub {
   }
 
   refreshCommandLanguage(): void {
-    const userLanguage = this.deps.config().user.language;
     this.deps.wsHub.broadcastUI({
       type: "commands_update",
-      commands: mergeLocalCommands([], userLanguage),
+      commands: commandsForLanguage(this.deps.config().user.language),
     });
-    for (const w of this.deps.registry.roots()) {
-      if (this.isProjectSealed(w)) continue;
-      const byAgent = this.commandsByAgent.get(w.id);
-      for (const agentId of w.agents.keys()) {
-        const existing = byAgent?.get(agentId);
-        const commands = mergeLocalCommands(
-          existing?.filter((c) => c.source !== "panel") ?? [],
-          userLanguage,
-        );
-        if (existing) byAgent?.set(agentId, commands);
-        this.deps.wsHub.broadcastAgentCommands(w.id, agentId, commands);
-      }
-    }
   }
 
   initPayload(buildId: string, telemetryEnabled: boolean): InitFrame {
     const config = this.deps.config();
     const { registry } = this.deps;
     const commandsByAgent = Object.fromEntries(
-      [...registry.roots()].map((w) => [
-        w.id,
-        Object.fromEntries(
-          (this.isProjectSealed(w) ? [] : [...w.agents.keys()]).map((id) => [
-            id,
-            this.commandsByAgent.get(w.id)?.get(id) ?? mergeLocalCommands([], config.user.language),
-          ]),
-        ),
-      ]),
+      [...registry.roots()]
+        .filter((w) => !this.isProjectSealed(w))
+        .map((w) => [w.id, Object.fromEntries(this.commandsByAgent.get(w.id) ?? [])]),
     );
-    const commands = mergeLocalCommands([], config.user.language);
     const allWorkspaces = registry.all();
     return {
       type: "init",
-      sendReceipt: true,
       quota: this.deps.quotaService.state(),
       // Identifies the served bundle; a client that reconnects and sees a
       // different id reloads itself (home-screen apps never reload on their own).
@@ -144,17 +123,13 @@ export class WorkspaceHub {
       asides: [...registry.asides()].map((w) => this.listInfo(w)),
       models: this.deps.catalog.models,
       codexAuth: this.deps.catalog.auth,
-      commands,
+      globalCommands: commandsForLanguage(config.user.language),
       commandsByAgent,
       extensionUi: allWorkspaces.flatMap((w) => w.getExtensionUi()),
       pendingDialogs: allWorkspaces.flatMap((w) => w.getPendingDialogs()),
       config: {
         presets: config.presets,
         user: config.user,
-        models: this.deps.catalog.models,
-        codexAuth: this.deps.catalog.auth,
-        commands,
-        hosts: config.hosts,
         telemetryEnabled,
       },
       hosts: this.deps.hostRegistry.getAllInfo(),
@@ -256,7 +231,11 @@ export class WorkspaceHub {
     this.commandsByAgent.delete(workspaceId);
     this.deps.catalog.refresh();
     this.deps.residency.remove(workspaceId);
-    this.deps.wsHub.broadcastUI({ type: "workspace_deleted", workspaceId });
+    try {
+      this.deps.wsHub.broadcastUI({ type: "workspace_deleted", workspaceId });
+    } catch (error) {
+      console.error("[workspace] delete notification", error);
+    }
   }
 
   finishAgentAdded(workspace: Workspace, agent: AgentInfo): void {
@@ -301,6 +280,7 @@ export class WorkspaceHub {
     quote?: MessageQuote,
     onAccepted?: () => void,
     rounds?: DiscussionRounds,
+    files?: Array<{ name: string; url: string; path: string }>,
   ): Promise<void> {
     const workspace = this.deps.registry.root(workspaceId);
     if (!workspace) throw new Error("Workspace not found");
@@ -320,6 +300,7 @@ export class WorkspaceHub {
       onAccepted,
       quoteSource,
       rounds,
+      files,
     );
     this.deps.residency.schedule(workspaceId);
   }
@@ -684,9 +665,9 @@ export class WorkspaceHub {
       return;
     }
     if (!workspace) this.commandsByAgent.set(wsId, (workspace = new Map<string, CommandInfo[]>()));
-    const commands = mergeLocalCommands(list, this.deps.config().user.language);
-    workspace.set(agentId, commands);
-    this.deps.wsHub.broadcastAgentCommands(wsId, agentId, commands);
+    if (list.length) workspace.set(agentId, list);
+    else workspace.delete(agentId);
+    this.deps.wsHub.broadcastAgentCommands(wsId, agentId, list);
   }
 
   projectHost(): ProjectHost {
@@ -697,11 +678,12 @@ export class WorkspaceHub {
         JSON.stringify(this.manageSchedule(w, action, args, "agent")),
       recoveryReady: () => this.deps.isRecoveryReady(),
       quotaState: () => this.deps.quotaService.state(),
+      indexedWorkspaces: () => readIndexedStates(this.deps.baseDir),
       workspaces: () => this.deps.registry.roots(),
       workspace: (id) => this.deps.registry.root(id),
       asidesOf: (id) =>
         [...this.deps.registry.asides()].filter((w) => w.aside?.parentWorkspaceId === id),
-      createWorkspace: (name, cwd, link) => this.makeWorkspace(name, cwd, undefined, link),
+      createWorkspace: (name, cwd, link, hostId) => this.makeWorkspace(name, cwd, hostId, link),
       addAgent: (w, name, model, avatar, color, effort) =>
         this.addAgentTo(w, name, model, avatar, color, undefined, effort),
       agentPresets: () => this.deps.config().presets,

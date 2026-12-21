@@ -6,11 +6,12 @@ import { resetLocaleForTests, setLocaleOverride, setServerLanguage } from "../sr
 import { panelMessages, tPanel } from "../src/ui/i18n/panels";
 import { AgentsPanel } from "../src/panels/AgentsPanel";
 import { ChangeCount, ChangesList, DiffView, type Changes } from "../src/panels/ChangesView";
-import { FilesPanel, type FileView } from "../src/panels/FilesPanel";
+import { FilesPanel } from "../src/panels/FilesPanel";
+import type { FileView } from "../src/panels/fileJson";
 import { Rail } from "../src/panels/Rail";
 import { soon } from "../src/panels/SessionTasks";
 import { SidePanel } from "../src/panels/SidePanel";
-import { scopeSummary, stateSummary } from "../src/panels/scope";
+import { scopeSummary, stateSummary } from "../src/workspace/agents";
 import type { AgentInfo, ModelOption, Project, Workspace } from "../src/domain/client";
 
 // jsdom lacks the popover API used by the agent action menu.
@@ -261,9 +262,7 @@ describe("AgentsPanel and SessionTasks localization", () => {
     expect(container.querySelector('[aria-label="modules"] .ap-working')!.textContent).toBe(
       "工作中",
     );
-    expect(container.querySelector('[aria-label="modules"] .ap-agent-state')!.textContent).toBe(
-      "2 个后台任务",
-    );
+    expect(activeCard.getByText("等待后台任务")).toBeTruthy();
     expect(activeCard.getByText("终端")).toBeTruthy();
     expect(activeCard.getByText("监控")).toBeTruthy();
     expect(activeCard.getByLabelText("停止 npm test")).toBeTruthy();

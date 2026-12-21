@@ -22,6 +22,13 @@ import type { TurnLimit } from "../quota/reset";
 import type { PanelToolset } from "./panel-tools";
 import { hasPersistedPiReport, validatePiAttachments } from "./pi-storage";
 
+export const CODEX_COMPACT_ARGS_ERROR =
+  "Codex /compact does not support custom instructions. Send /compact with no arguments.";
+
+export function hasCompactArguments(text: string): boolean {
+  return /^\/compact\s+\S/.test(text.trim());
+}
+
 // Explicit backend capability contract so Workspace / WorkspaceDispatcher never inspect
 // concrete backend names or import backend-specific storage modules.
 export interface SessionCapabilities {

@@ -28,7 +28,7 @@ import {
 import type { FrozenReportPlan } from "./report-journal";
 import { sessionState } from "./session-view";
 import type { ProjectStore } from "./store";
-import type { ItemPatch, ObjectiveFilter, ObjectivePatch } from "./tools";
+import type { ItemPatch, ObjectiveFilter, ObjectivePatch } from "./domain";
 
 // Commits whose distance from HEAD one read counts; past them a text shows
 // its commit only.
@@ -40,6 +40,7 @@ export interface ProjectBoardDeps {
   store: ProjectStore;
   host: ProjectHost;
   stamp(projectId: string, sessionId?: string): Promise<Stamp>;
+  captureWriter(id: string, sid?: string): () => void;
   onObjectivesChanged(projectId: string): void;
 }
 
@@ -276,8 +277,10 @@ export class ProjectBoard {
     if (patch.notes !== before?.notes) {
       checkLength("notes", patch.notes, LIMITS.notes, "links to design docs, not their content");
     }
+    const check = this.deps.captureWriter(projectId, sessionId);
     const stamp =
       patch.context && changedContext ? await this.deps.stamp(projectId, sessionId) : undefined;
+    check();
     const current = this.board(projectId).get(patch.id);
     if (current?.archived) throw new Error(`${patch.id} is in the archive: read-only`);
     if (!current && (!patch.title || (!patch.goal && patch.status !== "dropped"))) {
@@ -322,7 +325,8 @@ export class ProjectBoard {
         : ` Depends on: ${next.dependsOn.join(", ") || "nothing"}.`;
     const warn = missing.length ? ` Not objectives (yet): ${missing.join(", ")}.` : "";
     const kept = next.status === "dropped" ? " Kept as its title and the reason." : "";
-    return `${current ? "Updated" : "Created"} ${next.id} [${next.status}, ${next.priority}].${kept}${deps}${warn}`;
+    const noTasks = current ? "" : " No tasks yet; add via write_item before passing task_id.";
+    return `${current ? "Updated" : "Created"} ${next.id} [${next.status}, ${next.priority}].${noTasks}${kept}${deps}${warn}`;
   }
 
   // A worker that takes up a task nobody carries out is its session.
@@ -651,7 +655,9 @@ export class ProjectBoard {
   }
 
   async writeIssues(projectId: string, patches: IssuePatch[], sessionId?: string): Promise<string> {
+    const check = this.deps.captureWriter(projectId, sessionId);
     const stamp = await this.deps.stamp(projectId, sessionId);
+    check();
     return this.changingIssues(projectId, (b) => b.write(patches, stamp));
   }
 

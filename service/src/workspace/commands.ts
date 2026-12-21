@@ -10,7 +10,14 @@ import {
   type ModelOption,
 } from "../config/presets";
 import { clampGeminiEffort } from "../quota/gemini-pools";
-import type { ContextUsage, RunState, SessionConfig, SessionState } from "../session/types";
+import { CODEX_COMPACT_ARGS_ERROR, hasCompactArguments } from "../session/handle";
+import type {
+  CommandInfo,
+  ContextUsage,
+  RunState,
+  SessionConfig,
+  SessionState,
+} from "../session/types";
 import type { AgentEntry, Message } from "./types";
 
 export const NO_ACTIVE_SESSION = "No active session — send a message first to start a session.";
@@ -54,12 +61,28 @@ export function tryHandleCommand(
   ctx: WorkspaceCommandContext,
 ): CommandOutcome | Promise<string> {
   const zh = isChineseLanguage(ctx.userLanguage?.());
+  if (hasCompactArguments(text)) {
+    const state = agent.session.getState();
+    const backend = state.config.backend ?? backendForModel(agent.info.model);
+    if (backend === "codex") throw new Error(CODEX_COMPACT_ARGS_ERROR);
+  }
   if (text === "/usage" || text === "/cost") {
+    const u = agent.session.usage;
+    const summary =
+      !u.turns && !u.input_tokens && !u.output_tokens
+        ? noActiveSession(zh)
+        : [
+            zh ? "## 会话用量" : "## Session Usage",
+            `${zh ? "**输入：**" : "**Input:**"} ${u.input_tokens} tokens`,
+            `${zh ? "**输出：**" : "**Output:**"} ${u.output_tokens} tokens`,
+            `${zh ? "**缓存读取：**" : "**Cache read:**"} ${u.cache_read_tokens} tokens`,
+            ...(u.cost_usd == null
+              ? []
+              : [`${zh ? "**费用：**" : "**Cost:**"} $${u.cost_usd.toFixed(4)}`]),
+          ].join("\n");
     return (
-      agent.session
-        .getUsageInfo?.()
-        .then((data) => (data ? formatUsageInfo(data, zh) : noActiveSession(zh))) ??
-      noActiveSession(zh)
+      agent.session.getUsageInfo?.().then((data) => (data ? formatUsageInfo(data, zh) : summary)) ??
+      summary
     );
   }
   if (text === "/context") {
@@ -565,4 +588,52 @@ export function formatContextUsage(
 function renderBar(pct: number): string {
   const filled = Math.max(0, Math.min(20, Math.round(pct / 5)));
   return "█".repeat(filled) + "░".repeat(20 - filled);
+}
+
+export const globalCommands: CommandInfo[] = [
+  {
+    name: "effort",
+    description: "Show or set the model reasoning effort level",
+    argumentHint: "[low|medium|high|xhigh|max|ultra]",
+  },
+  {
+    name: "model",
+    description: "Show or switch the agent's model; the conversation carries over",
+    argumentHint: "[model id]",
+  },
+  {
+    name: "fast",
+    description: "Toggle fast mode (quicker responses, higher usage)",
+    argumentHint: "[on|off]",
+  },
+  {
+    name: "goal",
+    description: "Set, show, or clear a Codex goal the agent keeps working toward",
+    argumentHint: "[objective|show|clear]",
+  },
+  { name: "context", description: "Show context window usage", argumentHint: "" },
+  { name: "usage", description: "Show session token usage and cost", argumentHint: "" },
+].map((command): CommandInfo => ({ ...command, source: "panel" }));
+
+const chineseGlobalCommands: Record<string, [description: string, argumentHint?: string]> = {
+  effort: ["查看或设置模型推理强度"],
+  model: ["查看或切换当前 Agent 的模型（保留对话上下文）", "[模型 ID]"],
+  fast: ["切换快速模式（响应更快，消耗更高）"],
+  goal: ["设置、查看或清除 Codex Agent 持续推进的目标"],
+  context: ["查看上下文窗口占用情况"],
+  usage: ["查看当前会话的 Token 用量与费用"],
+};
+
+export function commandsForLanguage(language?: string): CommandInfo[] {
+  if (!isChineseLanguage(language)) return globalCommands;
+  return globalCommands.map((command) => {
+    const localized = chineseGlobalCommands[command.name];
+    return localized
+      ? {
+          ...command,
+          description: localized[0],
+          argumentHint: localized[1] ?? command.argumentHint,
+        }
+      : command;
+  });
 }

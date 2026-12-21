@@ -31,7 +31,7 @@ export function createQuestionTool(timeoutMs = DIRECT_QUESTION_TIMEOUT_MS): Pane
     access: "write",
     name: "ask_questions",
     description:
-      "Ask the user for decisions or authorization and wait for answers (questions may go unanswered; cancel or timeout gives no authorization—do not re-ask in a loop). Use unique question IDs and option labels; empty options allow a typed answer.",
+      'Ask the user for decisions or authorization and wait for answers (questions may go unanswered; cancel or timeout gives no authorization—do not re-ask in a loop). Use unique question IDs and option labels; empty options allow a typed answer. Optioned questions automatically include an "Other" free-text choice unless isOther is false, so do not add a manual "Other" option.',
     shape,
     subagentRefusal: "Only the owning session may ask the user.",
     handler: (args, signal, _callId, dialogs) => {

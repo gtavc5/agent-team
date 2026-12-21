@@ -1,6 +1,6 @@
 import { once } from "node:events";
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { createServer, type AddressInfo } from "node:net";
 import { PanelSocket, type ToHost } from "../../src/session/panel-socket";
 import {
@@ -18,21 +18,15 @@ import {
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { z } from "zod";
 import piExtension from "../../src/session/pi-extension";
-import piTransientRetry, {
-  normalizeTransientBackendError,
-} from "../../src/session/pi-transient-retry";
-import { ACP } from "../../src/acp-provider/constants";
+import { normalizeTransientBackendError } from "../../src/session/pi-transient-retry";
+import { ACP } from "../../src/acp-provider/primitives/constants";
 import {
   encodePiPairedPrompt,
   PI_PANEL_CONTEXT_TYPE,
   signPiRecoveryPrompt,
 } from "../../src/session/pi-recovery";
-import {
-  acpCheckpointDetector,
-  projectAcpReminders,
-} from "../../src/session/acp/checkpoint-reminder";
 import { testDirectory } from "./helpers/temp-directory";
-import { acpProfileLayout, yaatLayout } from "../../src/storage/layout";
+import { yaatLayout } from "../../src/storage/layout";
 import {
   createPiBranchedSession,
   dispatchAttempt,
@@ -40,7 +34,7 @@ import {
   persistedInput,
 } from "../../src/session/pi-storage";
 import { verifiesPiSession } from "../../src/usage/workspace-bindings";
-import { panelToolset, dispatchPanelTool } from "../../src/session/panel-dispatch";
+import { panelToolset } from "../../src/session/panel-dispatch";
 import {
   leadToolset,
   standaloneToolset,
@@ -134,7 +128,6 @@ async function fixture(
     hooks,
     pi,
     ctx,
-    refresh,
     registered,
     frames,
     active: () => active,
@@ -142,26 +135,6 @@ async function fixture(
     end: () => peer.close(),
   };
 }
-it("adds the bash default and explains only its actual timeout status", async () => {
-  const { run } = await fixture();
-  const status = "Command timed out after 60 seconds";
-  const background = `${status}. The shell exited with code 7 after 0.2 seconds, but background processes it started kept writing output until the timeout.`;
-  const note =
-    "YAAT applied its 60s default because no timeout was specified. For longer work, pass timeout explicitly.";
-  const result = (text: string, timeout?: number, isError = true) => {
-    const input = { command: "fixture", ...(timeout !== undefined && { timeout }) };
-    const call = { toolName: "bash", input };
-    run("tool_call", call);
-    expect(input).toHaveProperty("timeout", timeout ?? 60);
-    return run("tool_result", { ...call, isError, content: [{ type: "text", text }] });
-  };
-  for (const text of [status, `stdout\nstderr\n\n${background}`])
-    expect(result(text)).toEqual({ content: [{ type: "text", text: `${text}\n\n${note}` }] });
-  for (const timeout of [60, 0, -1]) expect(result(status, timeout)).toBeUndefined();
-  expect(result(status, undefined, false)).toBeUndefined();
-  for (const end of ["Command exited with code 1", "Command aborted"])
-    expect(result(`${status}\n\n${end}`)).toBeUndefined();
-});
 it("uses low for Pi summaries without taking over ACP or losing prior files", async () => {
   const { run, ctx } = await fixture();
   const signal = new AbortController().signal;
@@ -401,20 +374,6 @@ it.skipIf(process.platform !== "linux").each(["~/bin/bash", "file:///bin/bash"])
   },
 );
 
-it.each(["child env", "child header", "custom bash", "inactive bash", "read-only"] as const)(
-  "preserves bash provenance and activation for %s",
-
-  async (mode) => {
-    vi.stubEnv("YAAT_READ_ONLY", mode === "read-only" ? "1" : undefined);
-    const source = mode === "custom bash" ? "custom.ts" : "builtin:bash";
-    const active = mode === "inactive bash" || mode === "read-only" ? [] : ["bash"];
-    const child = mode === "child env" ? "env" : mode === "child header" ? "header" : undefined;
-    const h = await fixture(child, undefined, { provider: ACP }, active, undefined, source);
-    expect(h.pi.getAllTools().find((t) => t.name === "bash")?.sourceInfo?.path).toBe(source);
-    expect(h.active().includes("bash")).toBe(active.includes("bash"));
-  },
-);
-
 const tools = (label: string): PanelToolset => ({
   instructions: "panel",
   tools: [
@@ -427,27 +386,6 @@ const tools = (label: string): PanelToolset => ({
       handler: () => Promise.resolve("done"),
     },
   ],
-});
-it("updates same-name schemas, ignores older versions, and reactivates current tools only on reconnect", async () => {
-  const h = await fixture();
-  h.send(panelToolset(1, tools("old")));
-  await vi.waitFor(() => expect(h.active()).toContain("finish_task"));
-  h.send(panelToolset(3, tools("new")));
-  h.send(panelToolset(2, null));
-  await vi.waitFor(() =>
-    expect(JSON.stringify(h.registered.get("finish_task")?.parameters)).toContain('"new"'),
-  );
-  const attempts = () => h.frames.filter((f) => f.kind === "auth").length;
-  expect(attempts()).toBe(1);
-  h.end();
-  await vi.waitFor(() => expect(h.active()).toEqual(["read"]));
-  await vi.waitFor(() => expect(attempts()).toBe(2));
-  h.send(panelToolset(3, tools("new")));
-  await vi.waitFor(() => expect(h.active()).toContain("finish_task"));
-  h.send({ kind: "auth_error", code: "unauthorized" });
-  await vi.waitFor(() => expect(h.active()).toEqual(["read"]));
-  await new Promise((done) => setTimeout(done, 350));
-  expect(attempts()).toBe(2);
 });
 const responses = {
   api: "openai-responses",
@@ -499,121 +437,6 @@ it("loads deferred tools through Pi search, retains them across turns and hides 
     expect(h.registered.get("query_history")).toMatchObject({ exposure: "deferred" }),
   );
   expect(h.active()).not.toContain("query_history");
-});
-it.each([
-  ["anthropic-messages", "supportsMidConvoToolChanges", true, true],
-  ["anthropic-messages", "supportsMidConvoToolAdditions", true, false],
-  ["openai-completions", "supportsMidConvoToolAdditions", true, true],
-  ["openai-completions", "supportsAdditionalTools", true, false],
-  ["openai-responses", "supportsToolSearch", true, true],
-  ["azure-openai-responses", "supportsAdditionalTools", true, true],
-  ["openai-codex-responses", "supportsToolSearch", true, true],
-  ["openai-responses", "supportsAdditionalTools", false, false],
-  ["unknown", "supportsToolSearch", true, false],
-] as const)(
-  "selects the correct exposure for %s with %s and mid-conversation system messages %s",
-
-  async (api, flag, system, defer) => {
-    const h = await fixture(undefined, undefined, {
-      api,
-      compat: { [flag]: true, supportsMidConvoSystemMessages: system },
-    });
-    h.send(
-      panelToolset(
-        1,
-        workerToolset({} as PanelApi, "w", { id: "p", name: "P" } as Project, "/tmp/notes"),
-      ),
-    );
-    await vi.waitFor(() => expect(h.active()).toContain("finish_task"));
-    expect(h.active().includes("query_history")).toBe(!defer);
-  },
-);
-it("clears eager fallback from the base selection when switching models", async () => {
-  const h = await fixture();
-  h.send(
-    panelToolset(
-      1,
-      workerToolset({} as PanelApi, "w", { id: "p", name: "P" } as Project, "/tmp/notes"),
-    ),
-  );
-  await vi.waitFor(() => expect(h.active()).toContain("query_history"));
-  for (let i = 0; i < 2; i++) {
-    const options = { selectedTools: [...h.active()], sections: {} };
-    await h.run(
-      "before_agent_start",
-      { systemPromptOptions: options },
-      { ...h.ctx, model: responses },
-    );
-    expect(options.selectedTools).not.toContain("query_history");
-    expect(h.active()).not.toContain("query_history");
-  }
-});
-it("drops automatic core selections on role demotion and retains search activations", async () => {
-  const h = await fixture(undefined, undefined, responses);
-  const frame = (version: number, unreported: boolean) =>
-    panelToolset(
-      version,
-      workerToolset(
-        {} as PanelApi,
-        "w",
-        { id: "p", name: "P" } as Project,
-        "notes",
-        false,
-        unreported,
-      ),
-    );
-  h.send(frame(1, true));
-  await vi.waitFor(() => expect(h.active()).toContain("read_board"));
-  h.send(frame(2, false));
-  await vi.waitFor(() => expect(h.active()).toContain("finish_task"));
-  for (const name of ["read_board", "read_session", "project_status"])
-    expect(h.active()).not.toContain(name);
-  const search = h.registered.get("tool_search") as unknown as {
-    execute(id: string, params: { query: string; limit: number }): Promise<unknown>;
-  };
-  await search.execute("s", { query: "read_board", limit: 1 });
-  expect(h.active()).toContain("read_board");
-  h.send(frame(3, true));
-  await vi.waitFor(() => expect(h.active()).not.toContain("finish_task"));
-  h.send(frame(4, false));
-  await vi.waitFor(() => expect(h.active()).toContain("finish_task"));
-  expect(h.active()).toContain("read_board");
-  expect(h.active()).not.toContain("read_session");
-});
-it.each([false, true])(
-  "restores the previous search selection (%s) on model fallback",
-
-  async (initial) => {
-    const h = await fixture(undefined, undefined, responses, initial ? ["tool_search"] : []);
-    h.send(
-      panelToolset(
-        1,
-        workerToolset({} as PanelApi, "w", { id: "p", name: "P" } as Project, "notes"),
-      ),
-    );
-    await vi.waitFor(() => expect(h.active()).toContain("finish_task"));
-    expect(h.active()).toContain("tool_search");
-    const options = { selectedTools: [...h.active()], sections: {} };
-    await h.run(
-      "before_agent_start",
-      { systemPromptOptions: options },
-      { ...h.ctx, model: undefined },
-    );
-    expect(h.active().includes("tool_search")).toBe(initial);
-    expect(options.selectedTools.includes("tool_search")).toBe(initial);
-    expect(options.selectedTools).toContain("query_history");
-  },
-);
-it("preserves a restored Pi selection when the panel registers", async () => {
-  const h = await fixture(undefined, undefined, responses, ["query_history"]);
-  h.send(
-    panelToolset(
-      1,
-      workerToolset({} as PanelApi, "w", { id: "p", name: "P" } as Project, "/tmp/notes"),
-    ),
-  );
-  await vi.waitFor(() => expect(h.active()).toContain("finish_task"));
-  expect(h.active()).toContain("query_history");
 });
 it.each(["env", "header"] as const)("never connects from a child marked by %s", async (child) => {
   const connect = vi.spyOn(PanelSocket, "connect");
@@ -728,133 +551,13 @@ it("sends cancel for a running Pi tool and rejects pending calls on disconnect",
   h.end();
   await lost;
 });
-it("applies standalone instructions to native Pi and ACP with the session question tool", async () => {
-  const h = await fixture();
-  const set = standaloneToolset("Icelandic");
-  h.send(panelToolset(1, set));
-  const options = { selectedTools: ["read"], sections: {} as Record<string, string> };
-  const before = (provider: string) =>
-    h.run("before_agent_start", { systemPromptOptions: options }, { model: { provider } });
-  await vi.waitFor(async () => {
-    await before("native");
-    expect(options.sections.agent_team_panel).toBe(set.instructions);
-  });
-  expect(h.registered.has("ask_questions")).toBe(true);
-  expect(h.active()).toEqual(["read", "ask_questions"]);
-
-  h.send(panelToolset(2, tools("worker")));
-  await vi.waitFor(() => expect(h.active()).toEqual(["read", "finish_task"]));
-  h.send(panelToolset(3, set));
-  await vi.waitFor(() => expect(h.active()).toEqual(["read", "ask_questions"]));
-  await before("antigravity-acp");
-  expect(options.selectedTools).toEqual(["read", "ask_questions"]);
-  expect(options.sections.agent_team_panel).toBe(set.instructions);
-  expect(
-    await dispatchPanelTool(
-      set,
-      { kind: "call", name: "finish_task", params: { summary: "done" }, callId: "one" },
-      new AbortController().signal,
-    ),
-  ).toBeUndefined();
-});
-it("refreshes the registry offline on file changes and preserves paired context across a custom wake", async () => {
-  const dir = testDirectory("yaat-pi-fingerprint-");
-  const auth = join(dir, "auth.json");
-  writeFileSync(auth, "{}");
-  const h = await fixture(undefined, dir);
-  const text = encodePiPairedPrompt(
-    { userText: "user", panelContext: "context", reportId: "r" },
-    "offline",
-  );
-  h.run("input", { source: "rpc", text });
-  const before = (messageType: string, prompt: string) =>
-    h.run("before_agent_start", {
-      messageType,
-      prompt,
-      systemPromptOptions: { selectedTools: [], sections: {} },
-    });
-  expect(await before("custom", "wake")).toBeUndefined();
-  expect(h.refresh).not.toHaveBeenCalled();
-
-  writeFileSync(auth, '{"fixture":true}');
-  let release!: () => void;
-  h.refresh.mockReturnValueOnce(new Promise<void>((resolve) => (release = resolve)));
-  const result = before("user", "user") as Promise<unknown>;
-  const finished = vi.fn();
-  void result.then(finished);
-  await Promise.resolve();
-  expect(h.refresh).toHaveBeenCalledExactlyOnceWith({ allowNetwork: false });
-  expect(finished).not.toHaveBeenCalled();
-  h.run("input", { source: "rpc", text: "queued input during refresh" });
-  release();
-  expect(await result).toMatchObject({
-    message: { content: "context", details: { reportId: "r" } },
-  });
-  expect(await before("user", "user")).toBeUndefined();
-  expect(h.refresh).toHaveBeenCalledTimes(1);
-
-  const models = join(dir, "models.json");
-  h.refresh.mockRejectedValueOnce(new Error("transient"));
-  writeFileSync(models, "{");
-  await before("user", "user");
-  await before("user", "user");
-  expect(h.refresh).toHaveBeenCalledTimes(2);
-  writeFileSync(models, '{"providers":{}}');
-  await before("user", "user");
-  expect(h.refresh.mock.calls).toEqual(Array.from({ length: 3 }, () => [{ allowNetwork: false }]));
-});
-it("projects string content and strips only the private binding when a section is removed", () => {
-  const text = "# YAAT session instructions (reminder)\n\nrole\n\n---\n\n";
-  const marker = { acpSessionId: "old", checkpoints: 1, text };
-  const section = "<agent_team_panel>\nrole\n</agent_team_panel>";
-  const system = {
-    role: "system" as const,
-    content: "",
-    timestamp: 0,
-    sections: { agent_team_panel: section },
-  };
-  const user = { role: "user" as const, content: "request", timestamp: 0, yaatAcpReminder: marker };
-  projectAcpReminders([system, user], () => "old");
-  expect(user.content).toBe(text + "request");
-  expect(user).not.toHaveProperty("yaatAcpReminder");
-  const custom = {
-    role: "custom" as const,
-    customType: PI_PANEL_CONTEXT_TYPE,
-    display: true,
-    content: "report",
-    timestamp: 0,
-    details: { reportId: "report", yaatAcpReminder: marker },
-  };
-  projectAcpReminders(
-    [system, { ...system, sections: { agent_team_panel: null } }, custom],
-    () => "old",
-  );
-  expect(custom.content).toBe("report");
-  expect(custom.details).toEqual({ reportId: "report" });
-});
-
-function checkpointHome(prefix: string) {
+function sessionHome(prefix: string) {
   const home = join(testDirectory(prefix), "pi-home");
   mkdirSync(home);
   return home;
 }
 
-function checkpointFiles(dir: string, session: SessionManager) {
-  const { acpSessionRegistry, acpTranscriptFile } = acpProfileLayout(dir);
-  const id = "12345678-abcd-1234-1234-123456789abc";
-  const file = acpTranscriptFile(id);
-  mkdirSync(dirname(file), { recursive: true });
-  mkdirSync(dirname(acpSessionRegistry), { recursive: true });
-  const bind = (acpSessionId: string) =>
-    writeFileSync(
-      acpSessionRegistry,
-      JSON.stringify([{ piSessionId: session.getSessionId(), acpSessionId }]),
-    );
-  bind(id);
-  return { file, bind };
-}
-
-it("applies private project instructions to native Pi and the resumed ACP checkpoint request", async () => {
+it("applies private project instructions to native Pi and resumed ACP system sections", async () => {
   const { base, manager, create } = setupProjects();
   const { project, lead } = create("project");
   const file = join(yaatLayout(base).projectDir(project.id), "AGENTS.md");
@@ -870,7 +573,7 @@ it("applies private project instructions to native Pi and the resumed ACP checkp
     expect(nativeOptions.sections.agent_team_panel).toContain(directive);
   });
 
-  const home = checkpointHome("yaat-acp-project-");
+  const home = sessionHome("yaat-acp-project-");
   const initial = SessionManager.create(lead.cwd, home);
   const user = (text: string): UserMessage => ({
     role: "user",
@@ -878,8 +581,6 @@ it("applies private project instructions to native Pi and the resumed ACP checkp
     timestamp: 1,
   });
   initial.appendMessage(user("previous request"));
-  const { file: checkpoint } = checkpointFiles(home, initial);
-  writeFileSync(checkpoint, '{"type":"CHECKPOINT"}\n');
   const session = SessionManager.open(initial.getSessionFile()!);
   const h = await fixture(undefined, home, { provider: "antigravity-acp" }, [], session);
   h.send(panelToolset(1, set));
@@ -895,46 +596,13 @@ it("applies private project instructions to native Pi and the resumed ACP checkp
     await before(prompt);
     expect(options.sections.agent_team_panel).toContain(directive);
   });
-  const { message } = h.run("message_end", { message: user(prompt) }) as { message: UserMessage };
-  session.appendMessage(message);
-  const sections = Object.fromEntries(
-    Object.entries(options.sections).map(([k, v]) => [k, `<${k}>\n${v}\n</${k}>`]),
-  );
-  const context = [
-    { role: "system" as const, timestamp: 0, content: "", sections },
-    ...structuredClone(session.buildSessionContext().messages),
-  ];
-  h.run("context_with_system", { messages: context });
-  expect(convertToLlm(context).at(-1)?.content).toMatchObject([
-    { type: "text", text: expect.stringContaining(directive) as unknown },
-    { type: "text", text: prompt },
-  ]);
-  await before("later request");
-  expect(h.run("message_end", { message: user("later request") })).toBeUndefined();
+  expect(h.run("message_end", { message: user(prompt) })).toBeUndefined();
 });
 
-it("counts only complete native checkpoint records across reads", () => {
-  const dir = checkpointHome("acp-cursor-");
-  const session = SessionManager.create(dir, dir);
-  const { file } = checkpointFiles(dir, session);
-  const detector = acpCheckpointDetector(dir);
-  const count = () => detector(session, { agent_team_panel: "role" })?.checkpoints;
-  expect(count()).toBeUndefined();
-  writeFileSync(file, '{"type":"message","text":"CHECKPOINT"}\n{"type":"CHECKPOINT"\n');
-  appendFileSync(file, `{"padding":"${"é".repeat(34000)}","type":"CHECKPOINT"}`);
-  expect(count()).toBeUndefined();
-  appendFileSync(file, "\n");
-  expect(count()).toBe(1);
-  expect(count()).toBe(1);
-});
-
-it("restores the same checkpointed image request after reload and rebinds a superseded report", async () => {
-  const dir = checkpointHome("yaat-acp-checkpoint-");
+it("keeps images and paired report content stable through recovery and reload", async () => {
+  const dir = sessionHome("yaat-paired-");
   let session = SessionManager.create(dir, dir),
     hooks = await fixture(undefined, dir);
-  const { file, bind } = checkpointFiles(dir, session);
-  const checkpoint = '{"type":"CHECKPOINT"}\n';
-  writeFileSync(file, checkpoint);
   const text = "identical request",
     provider = "antigravity-acp";
   const image = { type: "image", mimeType: "image/png", data: "AA==" } as const;
@@ -953,18 +621,11 @@ it("restores the same checkpointed image request after reload and rebinds a supe
     );
   const end = (message: UserMessage) =>
     (hooks.run("message_end", { message }) as { message: UserMessage } | undefined)?.message;
-  const project = (model = provider) => {
+  const project = () => {
     const messages = structuredClone(session.buildSessionContext().messages);
     const result = hooks.run("context", { messages }, ctx()) as
       { messages: typeof messages } | undefined;
-    const sections = Object.fromEntries(
-      Object.entries(options.sections).map(([k, v]) => [k, `<${k}>\n${v}\n</${k}>`]),
-    );
-    const copy = [
-      { role: "system" as const, timestamp: 0, content: "", sections },
-      ...(result?.messages ?? messages),
-    ];
-    hooks.run("context_with_system", { messages: copy }, { ...ctx(), model: { provider: model } });
+    const copy = result?.messages ?? messages;
     return convertToLlm(copy).flatMap((m) => (m.role === "user" ? [m.content] : []));
   };
   const native = { id: session.getSessionId(), file: session.getSessionFile()! };
@@ -972,27 +633,15 @@ it("restores the same checkpointed image request after reload and rebinds a supe
   await before(text, "openai-codex");
   expect(end(user(text))).toBeUndefined();
   await before();
-  hooks.run("agent_settled", { aborted: true });
   expect(end(user(text))).toBeUndefined();
   await before();
-  const ordinary = end(user(text))!;
-  expect(ordinary).toMatchObject({
-    content: user(text).content,
-    yaatAcpReminder: { checkpoints: 1 },
-  });
-  session.appendMessage(ordinary);
+  session.appendMessage(user(text));
   expect(persistedInput(receipt, dir, text)).toBe(true);
   await before();
   expect(end(user(text))).toBeUndefined();
   session.appendMessage(user(text));
   const baseline = project();
-  expect(baseline).toEqual([
-    [
-      { type: "text", text: expect.stringContaining("MUST NOT call `ask_question`") as unknown },
-      ...user(text).content,
-    ],
-    user(text).content,
-  ]);
+  expect(baseline).toEqual([user(text).content, user(text).content]);
   session = SessionManager.open(native.file);
   hooks = await fixture(undefined, dir);
   await before();
@@ -1006,7 +655,7 @@ it("restores the same checkpointed image request after reload and rebinds a supe
   });
   const staleHistory = [user(text).content, user(text).content];
   expect(project()).toEqual(staleHistory);
-  appendFileSync(file, checkpoint);
+
   const signed = (id: string, supersedes: string[]) =>
     signPiRecoveryPrompt(
       {
@@ -1019,7 +668,7 @@ it("restores the same checkpointed image request after reload and rebinds a supe
   const failed = signed("failed", []);
   await before(failed);
   const failedInput = end(user(failed))!;
-  expect(failedInput).toMatchObject({ yaatAcpReminder: { checkpoints: 2 } });
+
   session.appendMessage(failedInput);
   const failure = piFrames("messages/retry-failed").find(
     (f) => f.type === "message_end" && f.message?.stopReason === "error",
@@ -1034,7 +683,7 @@ it("restores the same checkpointed image request after reload and rebinds a supe
   };
   expect(message).toMatchObject({
     customType: PI_PANEL_CONTEXT_TYPE,
-    details: { yaatAcpReminder: { checkpoints: 2 } },
+    details: { reportId: pair.reportId },
   });
   const report = dispatchAttempt(
     { inputId: "report", text: "recovered", reportId: pair.reportId },
@@ -1043,7 +692,7 @@ it("restores the same checkpointed image request after reload and rebinds a supe
     dir,
   );
   const recovered = end(user(retry))!;
-  expect(recovered).not.toHaveProperty("yaatAcpReminder");
+
   session.appendMessage(recovered);
   session.appendCustomMessageEntry(
     message.customType,
@@ -1054,57 +703,10 @@ it("restores the same checkpointed image request after reload and rebinds a supe
   expect(hasPersistedPiReport(report, dir)).toBe(true);
   const projected = project();
   expect(projected.slice(0, -1)).toEqual([...staleHistory, user("recovered").content]);
-  expect(projected.at(-1)).toEqual([
-    {
-      type: "text",
-      text: expect.stringMatching(/replacement role[\s\S]*worker reports$/) as unknown,
-    },
-  ]);
+  expect(projected.at(-1)).toEqual([{ type: "text", text: pair.panelContext }]);
   session = SessionManager.open(native.file);
-  expect(acpCheckpointDetector(dir)(session, options.sections)).toBeUndefined();
   expect(project()).toEqual(projected);
-  const bare = [
-    ...staleHistory,
-    user("recovered").content,
-    [{ type: "text", text: pair.panelContext }],
-  ];
-  expect(project("openai-codex")).toEqual(bare);
-  bind("abcdef00-abcd-1234-1234-123456789abc");
-  expect(project()).toEqual(bare);
 });
-it.each([
-  ["antigravity-acp", "antigravity-acp", "1", true],
-  ["antigravity-acp", "antigravity-acp", undefined, false],
-  ["openai-codex", "openai-codex", undefined, true],
-  ["virtual", "antigravity-acp", undefined, false],
-  ["antigravity-acp", "openai-codex", undefined, true],
-] as const)(
-  "gates boundary requests for %s routed to %s with ACP flag %s",
-
-  async (selected, provider, flag, expected) => {
-    vi.stubEnv("YAAT_PI_ACP_BOUNDARY_STEER", flag);
-    const h = await fixture();
-    h.send(panelToolset(1, tools("steer")));
-    await vi.waitFor(() => expect(h.frames.some((frame) => frame.kind === "ready")).toBe(true));
-    const steer = h.run(
-      "turn_end",
-      {
-        outcome: "completed",
-        context: { pendingMessages: [] },
-        message: { role: "assistant", provider },
-      },
-      { model: { provider: selected } },
-    );
-    if (expected) {
-      await vi.waitFor(() => expect(h.frames.find((f) => f.kind === "steer")).toBeDefined());
-      const request = h.frames.find((f) => f.kind === "steer")!;
-      h.send({ kind: "call_reply", id: request.id });
-    }
-    await steer;
-    expect(h.frames.filter((f) => f.kind === "steer")).toHaveLength(expected ? 1 : 0);
-  },
-);
-
 it("ignores Pi rate-limit evidence for ACP even when ACP boundary steering is enabled", async () => {
   vi.stubEnv("YAAT_PI_ACP_BOUNDARY_STEER", "1");
   const h = await fixture();
@@ -1189,64 +791,6 @@ it("rejects invalid raw panel values before Pi can coerce them to null", async (
   expect(prepare("write_item", padded)).toEqual(padded);
 });
 
-it("advertises strict Gemini-compatible schemas for each role but validates the original enum at execution", async () => {
-  const api = {} as PanelApi;
-  const project = { id: "p", name: "Project", root: "/tmp" } as Project;
-  const sets = [
-    leadToolset(api, project, "/tmp/notes", []),
-    workerToolset(api, "w", project, "/tmp/notes", false, false),
-    workerToolset(api, "w", project, "/tmp/notes", true, true),
-  ];
-  for (const set of sets) {
-    const wire = panelToolset(1, set);
-    expect(wire.tools.map((t) => t.name)).toEqual(set.tools.map((t) => t.name));
-    for (const { schema } of wire.tools) {
-      expect(schema.additionalProperties).toBe(false);
-      expect(JSON.stringify(schema)).not.toMatch(/"enum":\[[^\]]*""/);
-    }
-  }
-  const handler = vi.fn(() => Promise.resolve("ok"));
-  const tool = {
-    tier: "core" as const,
-    access: "write" as const,
-    name: "limited",
-    description: "limited",
-    shape: { evidence: z.enum(["R", ""]).optional() },
-    handler,
-  };
-  const set = { instructions: "", tools: [tool] };
-  const call = {
-    kind: "call" as const,
-    callId: "one",
-    name: "limited",
-    params: { evidence: "no" },
-  };
-  expect(await dispatchPanelTool(set, call, new AbortController().signal)).toMatchObject({
-    isError: true,
-  });
-  expect(handler).not.toHaveBeenCalled();
-});
-
-it("rejects unknown fields in write_issues patches before applying any of them", async () => {
-  const writeIssues = vi.fn(() => Promise.resolve("ok"));
-  const project = { id: "p", name: "Project" } as Project;
-  const tools = leadToolset({ writeIssues } as unknown as PanelApi, project, "/tmp/notes", []);
-  const issue = { module: "host", text: "Missing status" };
-  const call = (issues: object[]) =>
-    dispatchPanelTool(
-      tools,
-      { kind: "call", callId: "one", name: "write_issues", params: { issues } },
-      new AbortController().signal,
-    );
-  expect(await call([issue, { ...issue, unknown: true }])).toMatchObject({ isError: true });
-  expect(writeIssues).not.toHaveBeenCalled();
-  expect(await call([{ ...issue, id: "", group: "", evidence: "" }])).toEqual({
-    text: "ok",
-    isError: false,
-  });
-  expect(writeIssues).toHaveBeenCalledWith("p", [{ ...issue, group: "", evidence: "" }], undefined);
-});
-
 it("normalizes only missed transient backend-unavailable errors via a pure message_end hook", () => {
   const mk = (errorMessage: string, stopReason = "error") =>
     ({ role: "assistant", content: [], stopReason, errorMessage }) as unknown as AssistantMessage;
@@ -1288,16 +832,4 @@ it("normalizes only missed transient backend-unavailable errors via a pure messa
       errorMessage: "backend_unavailable: x",
     }),
   ).toBeUndefined();
-
-  const hooks: [string, (e: { message: AssistantMessage }) => unknown][] = [];
-  const registerTool = vi.fn();
-  const registerCommand = vi.fn();
-  piTransientRetry({
-    on: (name: string, fn: (e: { message: AssistantMessage }) => unknown) => hooks.push([name, fn]),
-    registerTool,
-    registerCommand,
-  } as unknown as ExtensionAPI);
-  expect(hooks.map(([n]) => n)).toEqual(["message_end"]);
-  expect(registerTool).not.toHaveBeenCalled();
-  expect(registerCommand).not.toHaveBeenCalled();
 });

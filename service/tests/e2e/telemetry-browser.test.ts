@@ -1,9 +1,16 @@
-import { appendFileSync, readdirSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { appendFileSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import type { Page } from "playwright";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { TelemetryBatch } from "../../../shared/telemetry";
+import { yaatLayout } from "../../src/storage/layout";
 import type { TelemetryStore } from "../../src/storage/telemetry";
+import { setContextWorkerTestConfig } from "../../src/usage/context-service";
+import { saveWorkspace } from "../../src/workspace/state";
+import type { WorkspaceState } from "../../src/workspace/types";
+import { piFrames } from "../snap/pi-wire";
 import { runDemoJourney, startDemoFixture, type DemoFixture } from "./demo-journey-harness";
 
 const options = { viewport: { width: 1280, height: 800 }, timeout: 10_000 };
@@ -13,6 +20,29 @@ const summary = async (origin: string) =>
   (await (await fetch(`${origin}/api/telemetry/summary`)).json()) as ReturnType<
     TelemetryStore["summary"]
   >;
+
+function seedContextHistory(dir: string, workspaceId: string) {
+  const layout = yaatLayout(dir);
+  const workspace = JSON.parse(
+    readFileSync(layout.workspaceMetadataFile(workspaceId), "utf8"),
+  ) as WorkspaceState;
+  const agent = workspace.agents[0];
+  const session = SessionManager.create(workspace.cwd, layout.piSessionDir(agent.id));
+  const messages = piFrames("tools-bash-edit")
+    .filter((frame) => frame.type === "message_end" && frame.message)
+    .map((frame) => frame.message as Parameters<SessionManager["appendMessage"]>[0]);
+  const assistant = messages.find((message) => message.role === "assistant");
+  if (!assistant) throw new Error("Pi recording has no assistant message");
+  // Thirteen recorded five-step turns cross the default sixty-step page boundary.
+  for (let turn = 0; turn < 13; turn++) {
+    for (const message of messages) session.appendMessage(message);
+  }
+  agent.model = `${assistant.provider}/${assistant.model}`;
+  agent.session.config = { ...agent.session.config, backend: "pi", model: agent.model };
+  agent.session.sessionId = session.getSessionId();
+  agent.session.sessionFile = session.getSessionFile()!;
+  saveWorkspace(dir, workspace);
+}
 
 async function runClearContextFlow(page: Page, origin: string) {
   await page.goto(origin);
@@ -41,13 +71,16 @@ async function runClearContextFlow(page: Page, origin: string) {
   await page.goto("about:blank");
 }
 
-// The three enabled=true tests share one seeded server with isolated BrowserContexts
-// and disjoint telemetry action sets; the clear_context test runs last because it mutates lead context.
+// The enabled tests share one seeded server with isolated BrowserContexts.
+// The clear_context test runs last because it mutates lead context.
 describe("telemetry enabled", () => {
   let fixture: DemoFixture;
 
   beforeAll(async () => {
-    fixture = await startDemoFixture("yaat-telemetry-", configure(true));
+    fixture = await startDemoFixture("yaat-telemetry-", (dir, seed) => {
+      configure(true)(dir);
+      seedContextHistory(dir, seed.workspaces.past);
+    });
   }, 60_000);
 
   afterAll(async () => {
@@ -57,11 +90,6 @@ describe("telemetry enabled", () => {
   it("posts semantic file-link and workspace actions without sending destinations", async () => {
     await fixture.withPage(options, async (page) => {
       const { origin, seed } = fixture;
-      // Force the real keepalive fetch fallback on pagehide so Chromium exposes the exact POST body
-      // (Playwright's CDP bridge omits postData for Blob-backed sendBeacon payloads).
-      await page.addInitScript(() => {
-        navigator.sendBeacon = () => false;
-      });
       const batches: TelemetryBatch[] = [];
       page.on("request", (request) => {
         if (request.url() === `${origin}/api/telemetry` && request.method() === "POST")
@@ -74,12 +102,11 @@ describe("telemetry enabled", () => {
       await page.locator(".messages .file-ref", { hasText: seed.fileLinks[0].label }).click();
       await page.locator(".files-panel .code-view").waitFor();
       await page.getByRole("button", { name: "Close Files", exact: true }).click();
-      await Promise.all([
-        page.waitForResponse(
-          (response) => response.url() === `${origin}/api/telemetry` && response.status() === 204,
-        ),
-        page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide"))),
-      ]);
+      await expect
+        .poll(() => batches.flatMap((b) => b.events).some((e) => e.action === "panel.close"), {
+          timeout: 10000,
+        })
+        .toBe(true);
       await page.goto("about:blank");
 
       const actions = [
@@ -108,6 +135,52 @@ describe("telemetry enabled", () => {
     });
   }, 60_000);
 
+  it("persists timeline, pagination, and raw viewer actions from recorded Pi history", async () => {
+    // The journey runs the server from source, with its real context reader inline.
+    setContextWorkerTestConfig({ allowInline: true });
+    try {
+      await fixture.withPage(options, async (page) => {
+        const { origin } = fixture;
+        await page.goto(origin);
+        await page.locator(".ws-archive-toggle").click();
+        await page.locator(".task-item-archived", { hasText: "parser crash" }).click();
+        await page.getByRole("button", { name: "Session context", exact: true }).click();
+        const panel = page.getByRole("complementary", { name: "Session context" });
+        const loadOlder = panel.getByRole("button", { name: "← Load older (5)" });
+        await loadOlder.click();
+        await panel.getByRole("button", { name: /Load older|Loading…/ }).waitFor({
+          state: "detached",
+        });
+
+        await panel
+          .getByRole("region", { name: "Context timeline" })
+          .and(panel.locator('[tabindex="0"]'))
+          .press("ArrowLeft");
+        await panel.locator(".ctx-sd-title", { hasText: /Step 64$/ }).waitFor();
+        await panel.getByRole("button", { name: /^User & Injected/ }).click();
+        await panel
+          .locator(".ctx-acc-group", { hasText: "User & Injected" })
+          .locator(".ctx-item-btn")
+          .first()
+          .click();
+        await panel.getByRole("button", { name: "Open raw viewer" }).click();
+        await panel.locator(".ctx-raw-view .ctx-code-box").waitFor();
+        await page.goto("about:blank");
+
+        const actions = ["context.load_older", "context.step_select", "context.raw_view"];
+        await expect
+          .poll(async () =>
+            (await summary(origin)).recentChains[0]?.flatMap(({ action, outcome }) =>
+              actions.includes(String(action)) ? [[action, outcome]] : [],
+            ),
+          )
+          .toEqual(actions.map((action) => [action, "trigger"]));
+      });
+    } finally {
+      setContextWorkerTestConfig(null);
+    }
+  }, 60_000);
+
   it("records portal form decisions and ignores passive dismissal on page exit", async () => {
     await fixture.withPage(options, async (page) => {
       const { origin } = fixture;
@@ -115,14 +188,20 @@ describe("telemetry enabled", () => {
       await page.routeWebSocket(`ws://${new URL(origin).host}/`, (socket) => {
         const server = socket.connectToServer();
         socket.onMessage((raw) => {
-          const { type } = JSON.parse(String(raw)) as { type: string };
+          const { type, root, name } = JSON.parse(String(raw)) as {
+            type: string;
+            root?: string | null;
+            name?: string;
+          };
+          if (type === "create_project")
+            expect({ name, root }).toEqual({ name: "private", root: null });
           if (["create_workspace", "create_project", "add_agent"].includes(type)) writes.push(type);
           else server.send(raw);
         });
         server.onMessage((raw) => {
-          const msg = JSON.parse(String(raw)) as { type: string; config: { models: unknown } };
+          const msg = JSON.parse(String(raw)) as { type: string; models: unknown };
           if (msg.type === "init")
-            msg.config.models = [{ id: "test/model", label: "Test", backend: "pi" }];
+            msg.models = [{ id: "test/model", label: "Test", backend: "pi" }];
           socket.send(msg.type === "init" ? JSON.stringify(msg) : raw);
         });
       });
@@ -239,3 +318,113 @@ it("reports only explicit confirmation outcomes (enabled=false)", async () => {
     configure(false),
   );
 }, 60_000);
+
+it("keeps drafts after login expires and saves debug snapshots only on explicit request", async () => {
+  const password = randomUUID();
+  await runDemoJourney(
+    "yaat-expired-login-",
+    {
+      ...options,
+      reducedMotion: "reduce",
+      ignoreConsoleError: (message, origin) =>
+        ([origin + "/upload", origin + "/debug/snapshot"].includes(message.location().url) &&
+          message
+            .text()
+            .startsWith("Failed to load resource: the server responded with a status of 401")) ||
+        message.text().startsWith("Image upload failed: Error: Upload failed: 401"),
+    },
+    async (page, { origin, dir }) => {
+      const auth = async () => {
+        const response = await page.request.post(origin + "/login", {
+          form: { username: "reader", password },
+          maxRedirects: 0,
+        });
+        expect(response.status()).toBe(302);
+      };
+      await auth();
+      const url = origin + "/debug/snapshot";
+      const posts: string[] = [];
+      const sent: string[] = [];
+      page.on("request", (req) => {
+        if (req.url() === url) posts.push(req.postData()!);
+      });
+      page.on("websocket", (ws) =>
+        ws.on("framesent", ({ payload }) => {
+          const { type } = JSON.parse(String(payload)) as { type: string };
+          if (type === "send_message") sent.push(type);
+        }),
+      );
+      await page.goto(origin);
+      const input = page.locator("textarea.chat-input");
+      await input.fill("unsent text");
+      const strip = page.getByRole("group", { name: "Debug tools" });
+      const shortcut = "Alt+Shift+KeyS";
+      await input.press("Control+" + shortcut);
+      expect(posts).toHaveLength(0);
+      await input.press(shortcut);
+      await page.getByText(/^Snapshot saved: /).waitFor();
+      expect(await strip.count()).toBe(0);
+      expect(await input.evaluate((el) => el === document.activeElement)).toBe(true);
+      const files = () =>
+        readdirSync(yaatLayout(dir).debugDir).filter((file) => file.startsWith("snapshot-"));
+      expect(files()).toHaveLength(1);
+      const saved = readFileSync(join(yaatLayout(dir).debugDir, files()[0]), "utf8");
+      expect(posts).toEqual([saved]);
+      const snap = JSON.parse(saved) as {
+        window: { innerWidth: number };
+        elements: { selector: string; rect: { width: number } }[];
+      };
+      expect(snap.window.innerWidth).toBe(options.viewport.width);
+      expect(snap.elements.find((e) => e.selector === ".sidebar")?.rect.width).toBe(
+        Math.round((await page.locator(".sidebar").boundingBox())!.width * 10) / 10,
+      );
+      await page.getByRole("button", { name: "Debug tools" }).click();
+      const capture = strip.getByRole("button", { name: "Capture debug snapshot" });
+      await capture.waitFor();
+      await page.context().clearCookies();
+      // A shortcut and two clicks in one task share the same in-flight request.
+      await capture.evaluate((el: HTMLElement) => {
+        document.dispatchEvent(
+          new KeyboardEvent("keydown", { altKey: true, shiftKey: true, code: "KeyS" }),
+        );
+        el.click();
+        el.click();
+      });
+      await strip.getByText("Snapshot failed", { exact: true }).waitFor();
+      await page
+        .getByText("Snapshot failed: snapshot upload failed: 401", { exact: true })
+        .waitFor();
+      expect(posts).toHaveLength(2);
+      expect(files()).toHaveLength(1);
+
+      const bytes = Buffer.from("incomplete image");
+      await page
+        .locator(".input-row input[type=file]")
+        .setInputFiles({ name: "截图.webp", mimeType: "image/webp", buffer: bytes });
+      const upload = page.waitForResponse(origin + "/upload");
+      await input.press("Enter");
+      const rejected = await upload;
+      expect(rejected.status()).toBe(401);
+      const headers = await rejected.request().allHeaders();
+      expect(headers["content-type"]).toBe("image/webp");
+      expect(headers["content-length"]).toBe(String(bytes.length));
+      expect(headers["x-filename"]).toBe(encodeURIComponent("截图.webp"));
+      await page
+        .locator(".error-toast", { hasText: "Image upload failed: Upload failed: 401" })
+        .waitFor();
+      expect(await input.inputValue()).toBe("unsent text");
+      expect(await page.locator(".image-preview-item").count()).toBe(1);
+      expect(sent).toEqual([]);
+      await auth();
+      await capture.click();
+      await strip.getByText("Snapshot saved", { exact: true }).waitFor();
+      expect(files()).toHaveLength(2);
+      expect(posts).toHaveLength(3);
+    },
+    (dir) =>
+      appendFileSync(
+        join(dir, "config.toml"),
+        `\n[auth]\nusername="reader"\npassword="${password}"\nsession_secret="${randomUUID()}"\n`,
+      ),
+  );
+}, 45000);

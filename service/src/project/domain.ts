@@ -1,0 +1,178 @@
+import type { EntryKind } from "../workspace/history-index";
+import type { GroupPatch, IssueFilter, IssuePatch } from "./issue-board";
+import type { Note, NoteSummary } from "./notes";
+import type { ObjectiveStatus, Priority, TaskState } from "./objectives";
+
+export interface StartSessionArgs {
+  title: string;
+  cwd: string;
+  task: string;
+  preset?: string;
+  model?: string;
+  effort?: string;
+  objectiveId?: string;
+  taskId?: string;
+  isolated?: boolean;
+}
+
+// Fields to set on an objective; given lists replace the old ones.
+export interface ObjectivePatch {
+  id: string;
+  title?: string;
+  goal?: string;
+  status?: ObjectiveStatus;
+  priority?: Priority;
+  reason?: string;
+  context?: string;
+  dependsOn?: string[];
+  notes?: string;
+}
+
+// A task's text and state, or a decision's question and outcome ("" reopens);
+// remove deletes the item.
+export interface ItemPatch {
+  text?: string;
+  state?: TaskState;
+  outcome?: string;
+  remove?: boolean;
+}
+
+// What a worker's finish_task also writes: its objective's new context.
+export interface FinishPatch {
+  context?: string;
+  objectiveId?: string;
+}
+
+export interface HistorySearch {
+  query?: string;
+  regex?: string;
+  in?: EntryKind[];
+  tool?: string;
+  call?: string;
+  folder?: string;
+  session?: string;
+  message?: string;
+  since?: number;
+  until?: number;
+  depth?: "main" | "subagents";
+  caseSensitive?: boolean;
+  project?: string;
+  restrictToProject?: boolean;
+  limit: number;
+  offset: number;
+  lines?: number;
+  context?: number;
+}
+
+export type ObjectiveFilter = { area?: string; status?: string; archived?: boolean };
+type IssueTarget = Pick<IssuePatch, "id" | "module" | "group">;
+export type ToolResult = string | Promise<string>;
+
+export interface PanelApi {
+  projectStatus(projectId: string, dispatch?: string): Promise<string>;
+  startSession(projectId: string, args: StartSessionArgs): ToolResult;
+  readSession(
+    projectId: string,
+    sessionId: string,
+    count: number,
+    around?: string,
+    tools?: boolean,
+    start?: boolean,
+    restrictToProject?: boolean,
+  ): Promise<string>;
+  searchHistory(projectId: string, search: HistorySearch): Promise<string>;
+  readEntry(
+    projectId: string,
+    entry: number,
+    from: number,
+    count: number,
+    fromChar: number,
+    restrictToProject?: boolean,
+  ): Promise<string>;
+  queryHistory(
+    projectId: string,
+    query: string,
+    project?: string,
+    restrictToProject?: boolean,
+  ): Promise<string>;
+  messageSession(projectId: string, sessionId: string, text: string): string;
+  stopSession(projectId: string, sessionId: string): string;
+  archiveSession(projectId: string, sessionId: string): string;
+  listObjectives(
+    projectId: string,
+    filter: ObjectiveFilter,
+    project?: string,
+    restrictToProject?: boolean,
+  ): string;
+  readObjective(
+    projectId: string,
+    id: string,
+    project?: string,
+    restrictToProject?: boolean,
+  ): Promise<string>;
+  // sessionId: the worker session that made the call, if one did.
+  writeObjective(projectId: string, patch: ObjectivePatch, sessionId?: string): Promise<string>;
+  addItems(
+    projectId: string,
+    objectiveId: string,
+    tasks: string[],
+    decisions: string[],
+  ): ToolResult;
+  updateItem(
+    projectId: string,
+    objectiveId: string,
+    itemId: string,
+    patch: ItemPatch,
+    sessionId?: string,
+  ): ToolResult;
+  deleteObjective(projectId: string, id: string): ToolResult;
+  listIssues(
+    projectId: string,
+    filter: IssueFilter,
+    project?: string,
+    restrictToProject?: boolean,
+  ): string;
+  readIssue(
+    projectId: string,
+    target: IssueTarget,
+    project?: string,
+    restrictToProject?: boolean,
+  ): Promise<string>;
+  // sessionId: the worker session that made the call, if one did.
+  writeIssues(projectId: string, patches: IssuePatch[], sessionId?: string): Promise<string>;
+  writeIssueGroup(projectId: string, patch: GroupPatch): ToolResult;
+  closeIssues(projectId: string, ids: string[], fixedBy: string): ToolResult;
+  listProjects(projectId: string): string;
+  messageProject(projectId: string, targetId: string, text: string): string;
+  listNotes(projectId: string): NoteSummary[];
+  readNote(projectId: string, slug: string): Note;
+  writeNote(
+    projectId: string,
+    slug: string,
+    content: string,
+    expectedVersion?: string | null,
+  ): Promise<NoteSummary>;
+  workerReport(
+    workspaceId: string,
+    text: string,
+    final: boolean,
+    finish?: FinishPatch,
+    callId?: string,
+  ): Promise<string>;
+  currentTask(workspaceId: string, objectiveId?: string): Promise<string>;
+  // Throws when the session no longer reports to the lead: its write tools
+  // may outlive the switch in a running turn.
+  checkReporting(workspaceId: string): void;
+}
+
+export function uniquePresetNames(names: string[]): string[] {
+  const counts = new Map<string, number>();
+  for (const name of names) counts.set(name, (counts.get(name) ?? 0) + 1);
+  return [...counts].filter(([, count]) => count === 1).map(([name]) => name);
+}
+
+export function selectablePresetNames(names: string[]): string {
+  return uniquePresetNames(names)
+    .map((name) => JSON.stringify(name))
+    .join(", ");
+}

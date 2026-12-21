@@ -1,9 +1,14 @@
-import * as fs from "node:fs";
-import { readJson, writeAtomicJson } from "../../storage/atomic-write";
 import { acpProfileLayout } from "../../storage/layout";
-import { resolvePiAgentDir } from "../config";
-import { withStoreLock } from "./store-lock";
+import { resolvePiAgentDir } from "../primitives/config";
+import { acpRecords, updateAcpRecords } from "../../storage/acp-registry";
 import { stepKey, type ForkAnchor } from "./fork";
+import type { DeliveredSystem } from "../primitives/delivery";
+
+export type Trust = "exact" | "interrupted-anchorable" | "divergent";
+export interface ConversationCursor {
+  count: number;
+  digest: string;
+}
 
 export interface SavedSessionRecord {
   piSessionId: string;
@@ -11,11 +16,11 @@ export interface SavedSessionRecord {
   acpModelId: string;
   credentialId: string;
   cwd: string;
-  messageCount: number;
-  historyFingerprint: string;
-  /** Exact model-visible conversation prefix, excluding volatile system/tool declarations. */
-  checkpointFingerprint?: string;
-  expectedAssistantFingerprint?: string;
+  cursorVersion?: 2;
+  cursor?: ConversationCursor;
+  delivered?: DeliveredSystem;
+  trust?: Trust;
+  expectedAssistant?: string;
   anchors?: ForkAnchor[];
   inheritedThrough?: number;
   lastActive: number;
@@ -37,13 +42,14 @@ export class AcpSessionStore {
       .find((record) => record.piSessionId === piSessionId);
   }
 
-  forkParent(piSessionId: string): SavedSessionRecord | undefined {
+  forkParent(piSessionId: string) {
     const records = this.read();
     const matches = records.filter((r) => r.piSessionId === piSessionId);
     const parent = matches[0];
     if (
       matches.length !== 1 ||
       !parent ||
+      !hasCursor(parent) ||
       Date.now() - parent.lastActive > MAX_AGE_MS ||
       records.some((r) => r !== parent && r.acpSessionId === parent.acpSessionId)
     )
@@ -56,45 +62,55 @@ export class AcpSessionStore {
   }
 
   save(record: SavedSessionRecord): void {
-    withStoreLock(this.file, () => {
-      const records = this.read().filter(
-        (candidate) => candidate.piSessionId !== record.piSessionId,
-      );
+    updateAcpRecords(this.file, (rows) => {
+      const records = rows
+        .filter(validRecord)
+        .filter((candidate) => candidate.piSessionId !== record.piSessionId);
       records.push(record);
       records.sort((left, right) => right.lastActive - left.lastActive);
-      this.write(records.slice(0, MAX_RECORDS));
+      return this.serialize(records.slice(0, MAX_RECORDS));
     });
   }
 
   /** Removes the Pi session's record; with `acpSessionId`, only when the record still points at that ACP session. */
   remove(piSessionId: string, acpSessionId?: string): void {
-    withStoreLock(this.file, () =>
-      this.write(
-        this.read().filter(
-          (record) =>
-            record.piSessionId !== piSessionId ||
-            (acpSessionId !== undefined && record.acpSessionId !== acpSessionId),
-        ),
+    updateAcpRecords(this.file, (rows) =>
+      this.serialize(
+        rows
+          .filter(validRecord)
+          .filter(
+            (record) =>
+              record.piSessionId !== piSessionId ||
+              (acpSessionId !== undefined && record.acpSessionId !== acpSessionId),
+          ),
       ),
     );
   }
 
   private read(): SavedSessionRecord[] {
     try {
-      const parsed = readJson<unknown>(this.file);
-      if (!Array.isArray(parsed)) return [];
-      return parsed.filter(validRecord);
+      return acpRecords(this.file).filter(validRecord);
     } catch {
       return [];
     }
   }
 
-  private write(records: SavedSessionRecord[]): void {
-    if (records.length === 0) {
-      fs.rmSync(this.file, { force: true });
-      return;
+  private serialize(records: SavedSessionRecord[]) {
+    if (!records.length) return;
+    // Usage discovery and pruning refuse a registry above 2 MiB. Shed old
+    // fork hints before sacrificing ownership or committing an unreadable file.
+    const limit = 2 * 1024 * 1024;
+    const rows = records.map((record) => JSON.stringify(record));
+    let bytes = rows.reduce((total, row) => total + Buffer.byteLength(row) + 1, 2);
+    for (let i = rows.length - 1; bytes > limit && i >= 0; i--) {
+      const record = records[i];
+      if (!hasCursor(record) || !record.anchors) continue;
+      const shorter = JSON.stringify({ ...record, anchors: undefined });
+      bytes -= Buffer.byteLength(rows[i]) - Buffer.byteLength(shorter);
+      rows[i] = shorter;
     }
-    writeAtomicJson(this.file, records);
+    if (bytes > limit) throw new Error("ACP session registry exceeds the 2 MiB reader limit");
+    return `[${rows.join(",")}]\n`;
   }
 }
 
@@ -107,15 +123,36 @@ function validRecord(value: unknown): value is SavedSessionRecord {
     typeof record.acpModelId === "string" &&
     typeof record.credentialId === "string" &&
     typeof record.cwd === "string" &&
-    Number.isSafeInteger(record.messageCount) &&
-    (record.messageCount ?? -1) >= 0 &&
-    typeof record.historyFingerprint === "string" &&
-    (record.checkpointFingerprint === undefined ||
-      typeof record.checkpointFingerprint === "string") &&
-    (record.expectedAssistantFingerprint === undefined ||
-      typeof record.expectedAssistantFingerprint === "string") &&
     (record.inheritedThrough === undefined ||
       (Number.isSafeInteger(record.inheritedThrough) && record.inheritedThrough >= 0)) &&
+    typeof record.lastActive === "number" &&
+    Number.isFinite(record.lastActive)
+  );
+}
+
+// Usage attribution and the account witness outlive a disposable replay cursor.
+export function hasCursor(record: SavedSessionRecord): record is SavedSessionRecord & {
+  cursor: ConversationCursor;
+  trust: Trust;
+  delivered: DeliveredSystem;
+} {
+  return (
+    record.cursorVersion === 2 &&
+    !!record.cursor &&
+    Number.isSafeInteger(record.cursor.count) &&
+    record.cursor.count > 0 &&
+    typeof record.cursor.digest === "string" &&
+    (record.trust === "exact" ||
+      record.trust === "interrupted-anchorable" ||
+      record.trust === "divergent") &&
+    (record.expectedAssistant === undefined || typeof record.expectedAssistant === "string") &&
+    !!record.delivered &&
+    typeof record.delivered.base === "string" &&
+    typeof record.delivered.watermark === "string" &&
+    !!record.delivered.sections &&
+    typeof record.delivered.sections === "object" &&
+    !Array.isArray(record.delivered.sections) &&
+    Object.values(record.delivered.sections).every((v) => typeof v === "string") &&
     (record.anchors === undefined ||
       (Array.isArray(record.anchors) &&
         record.anchors.every(
@@ -126,8 +163,6 @@ function validRecord(value: unknown): value is SavedSessionRecord {
             stepKey.test(a.messageId) &&
             typeof a.prefix === "string" &&
             typeof a.assistant === "string",
-        ))) &&
-    typeof record.lastActive === "number" &&
-    Number.isFinite(record.lastActive)
+        )))
   );
 }

@@ -1,10 +1,12 @@
 import * as path from "path";
 import { gitHead, repositoryRoot } from "../repo/git";
 import type { PanelToolset } from "../session/panel-tools";
+import { isLeadInput } from "../workspace/delivery-queue";
 import type { Workspace } from "../workspace/workspace";
 import { ProjectBoard } from "./board";
 import { ProjectCommitLock } from "./commit-lock";
 import { ProjectDispatch, START_SPACING_MS } from "./dispatch";
+import type { PanelApi } from "./domain";
 import { projectQueries } from "./history-queries";
 import type { ProjectHost, ProjectInfo } from "./host";
 import type { ModuleEntry } from "./issues";
@@ -21,9 +23,9 @@ import {
   asideToolset,
   leadToolset,
   standaloneToolset,
+  withCollaborationContract,
   withProjectLocalInstructions,
   workerToolset,
-  type PanelApi,
 } from "./tools";
 
 export { START_SPACING_MS, SETTLE_MS, awaitsUser };
@@ -54,6 +56,7 @@ export class ProjectManager {
       store: this.store,
       host: this.host,
       stamp: (pid, sid) => this.stamp(pid, sid),
+      captureWriter: (id, sid) => this.captureWriter(id, sid),
       onObjectivesChanged: (id) => this.changed(id),
     });
     this.dispatch = new ProjectDispatch({
@@ -79,7 +82,7 @@ export class ProjectManager {
       leadOnline: (project) => this.leadOnline(project),
       stamp: (pid, sid) => this.stamp(pid, sid),
       takeStartSlot: (earliest) => this.dispatch.takeStartSlot(earliest),
-      later: (id, ms, fn) => this.dispatch.later(id, ms, fn),
+      later: (id, ms, fn, label) => this.dispatch.later(id, ms, fn, label),
       cancelTimer: (t) => this.dispatch.cancelTimer(t),
       assertDispatchAllowed: () => this.dispatch.assertDispatchAllowed(),
       deliver: (...args) => this.dispatch.deliver(...args),
@@ -120,6 +123,13 @@ export class ProjectManager {
     };
   }
 
+  deployBlockerDetails(): Record<string, string[]> {
+    const projectTimers = this.dispatch.timerDetails();
+    return {
+      ...(projectTimers.length ? { projectTimers } : {}),
+    };
+  }
+
   resumeDispatch(): void {
     this.reporting.resumeDispatch();
   }
@@ -155,6 +165,7 @@ export class ProjectManager {
     if (taken) throw new Error(`${root} is already the project "${taken.name}"`);
     const project = this.store.create(name, root);
     let lead: Workspace | undefined;
+    let info: ProjectInfo;
     try {
       lead = this.host.createWorkspace(`${name} · lead`, root ?? cwd ?? this.baseDir, {
         projectId: project.id,
@@ -173,13 +184,31 @@ export class ProjectManager {
         identity?.lead_color ?? preset.color,
         defaultEffort,
       );
+      info = this.projectInfo(project);
     } catch (e) {
-      if (lead) this.host.removeWorkspace(lead.id);
-      this.removeProject(project.id);
+      try {
+        if (lead) this.host.removeWorkspace(lead.id);
+      } finally {
+        this.removeProject(project.id);
+      }
       throw e;
     }
-    this.changed(project.id);
+    try {
+      this.host.broadcast({ type: "project_updated", project: info });
+    } catch (error) {
+      console.error("[projects] create notification", error);
+    }
     return project;
+  }
+
+  createSession(name: string, cwd: string, hostId?: string, projectName?: string): Workspace {
+    const project = this.ensureFor(cwd, projectName);
+    return this.host.createWorkspace(
+      name,
+      cwd,
+      { projectId: project.id, role: "worker", unreported: true },
+      hostId,
+    );
   }
 
   private findByRoot(root: string): Project | undefined {
@@ -198,41 +227,6 @@ export class ProjectManager {
     // Work there again brings an archived project back.
     if (project.archivedAt && project.status === "active") this.setArchived(project.id, false);
     return project;
-  }
-
-  // Every workspace is a session of its folder's project: those from before
-  // projects join theirs (made for them if need be) as archived or live
-  // sessions, as they are. A project made only for archived ones starts
-  // archived itself.
-  adoptAll(): void {
-    for (const project of this.store.list()) {
-      const lead = this.leadOf(project.id);
-      if (lead && project.lead?.hostId !== lead.hostId) {
-        // v1 named a workspace but did not record its host.
-        this.store.save({ ...project, lead: { hostId: lead.hostId, workspaceId: lead.id } });
-      }
-    }
-    const byRoot = new Map<string, Workspace[]>();
-    const roots = new Map<string, string>();
-    for (const w of this.host.workspaces()) {
-      if (w.projectLink) continue;
-      let root = roots.get(w.cwd);
-      if (root === undefined) roots.set(w.cwd, (root = repositoryRoot(w.cwd)));
-      const list = byRoot.get(root) ?? [];
-      list.push(w);
-      byRoot.set(root, list);
-    }
-    for (const [root, list] of byRoot) {
-      const existing = this.findByRoot(root);
-      if (existing?.status === "sealed") continue;
-      let project = existing;
-      if (!project) {
-        project = this.create(path.basename(root) || root, root);
-        if (list.every((w) => w.isArchived)) this.setArchived(project.id, true);
-      }
-      for (const w of list) this.adoptWorker(w, project.id);
-      this.changed(project.id);
-    }
   }
 
   // A project is archived with its sessions, none of which may be busy, and
@@ -326,23 +320,9 @@ export class ProjectManager {
     }
   }
 
-  // An unarchived session: one of an archived project brings the project
-  // back; a workspace from before projects joins its folder's.
   restored(w: Workspace): void {
-    if (w.projectLink) {
-      const id = w.projectLink.projectId;
-      const project = this.store.get(id);
-      if (project?.status === "active" && project.archivedAt) this.setArchived(id, false);
-      return;
-    }
-    this.adoptWorker(w, this.ensureFor(w.cwd).id);
-    this.host.workspaceChanged(w);
-  }
-
-  private adoptWorker(w: Workspace, projectId: string): void {
-    w.projectLink = { projectId, role: "worker", unreported: true };
-    this.refreshPanelTools(w);
-    this.host.saveWorkspaceNow(w);
+    const project = w.projectLink && this.store.get(w.projectLink.projectId);
+    if (project?.status === "active" && project.archivedAt) this.setArchived(project.id, false);
   }
 
   rename(id: string, name: string): void {
@@ -362,29 +342,114 @@ export class ProjectManager {
     this.changed(id);
   }
 
-  // Deletes the project with its lead and its memory (objectives, notes).
-  // Its worker sessions stay, as plain workspaces.
-  delete(id: string): void {
+  private checkedMembers(id: string) {
     this.requireActive(id);
-    for (const w of this.members(id)) {
-      if (w.projectLink?.role === "lead") {
-        this.recovery.cancel(w);
-        this.host.removeWorkspace(w.id);
-        continue;
+    const members = this.members(id);
+    const lead = this.leadOf(id);
+    if (
+      !lead ||
+      members.filter((w) => w.projectLink?.role === "lead").length !== 1 ||
+      !members.includes(lead)
+    )
+      throw new Error("Cannot determine the project lead");
+    if (this.host.indexedWorkspaces) {
+      const remaining = new Set(members);
+      for (const saved of this.host.indexedWorkspaces()) {
+        const live = this.host.workspace(saved.id);
+        const link = saved.projectLink;
+        if (link?.projectId !== id && live?.projectLink?.projectId !== id) continue;
+        if (
+          !live ||
+          !remaining.delete(live) ||
+          saved.hostId !== live.hostId ||
+          link?.projectId !== id ||
+          link.role !== live.projectLink?.role ||
+          !!link.unreported !== !!live.projectLink.unreported ||
+          !!link.isolated !== !!live.projectLink.isolated
+        )
+          throw new Error("Project membership differs from disk");
       }
-      w.projectLink = undefined;
+      if (remaining.size) throw new Error("Project member missing from index");
+    }
+    return { lead, workers: members.filter((w) => w !== lead) };
+  }
+
+  private requireHistory(w: Workspace): void {
+    if (!w.messagesLoaded && !this.host.loadWorkspace(w))
+      throw new Error(`Cannot load history of "${w.name}"`);
+  }
+
+  private changeLinks(workers: Workspace[], reports?: boolean): void {
+    for (const w of workers) this.requireHistory(w);
+    const previous = new Map<Workspace, NonNullable<Workspace["projectLink"]>>();
+    try {
+      for (const w of workers) {
+        const link = w.projectLink!;
+        previous.set(w, link);
+        const { unreported: _, ...rest } = link;
+        w.projectLink =
+          reports === undefined ? undefined : reports ? rest : { ...rest, unreported: true };
+        this.host.saveWorkspaceNow(w);
+      }
+    } catch (error) {
+      const failures = [error];
+      for (const [w, link] of previous) {
+        w.projectLink = link;
+        try {
+          this.host.saveWorkspaceNow(w);
+        } catch (rollback) {
+          failures.push(rollback);
+          this.host.persistWorkspace(w);
+        }
+      }
+      if (failures.length > 1)
+        throw new AggregateError(failures, "Project membership rollback incomplete");
+      throw error;
+    }
+    // No cancellation or externally visible tool change until every link is durable.
+    for (const w of workers) {
+      if (!reports) this.clearLeadWork(w, reports === undefined);
       this.refreshPanelTools(w);
-      this.reporting.dropQueuedFromLead(w);
-      this.host.saveWorkspaceNow(w);
       this.host.workspaceChanged(w);
     }
-    this.removeProject(id);
+  }
+
+  private clearLeadWork(w: Workspace, evenSteered: boolean): void {
+    if (!w.pendingTurnFailures().length && !w.messages.some((m) => isLeadInput(m.from))) return;
+    this.reporting.dropQueuedFromLead(w, evenSteered);
+    w.dropLeadRetries();
+    this.reporting.markAnswered(w);
+  }
+
+  reconcileHistory(w: Workspace): void {
+    if (w.aside || !w.messagesLoaded) return;
+    const link = w.projectLink;
+    if (link && (link.role !== "worker" || this.store.get(link.projectId)?.status === "sealed"))
+      return;
+    if (!link || link.unreported || this.store.isDeleted(link.projectId))
+      this.clearLeadWork(w, true);
+  }
+
+  delete(id: string): void {
+    const { lead, workers } = this.checkedMembers(id);
+    this.changeLinks(workers);
+    this.recovery.cancel(lead);
+    this.host.removeWorkspace(lead.id);
+    try {
+      this.dispatch.cancelProjectTimers(id);
+      this.reporting.clearProjectMembers([...workers, lead]);
+    } finally {
+      this.removeProject(id);
+    }
     this.host.broadcast({ type: "project_deleted", projectId: id });
   }
 
   private removeProject(id: string): void {
-    this.board.removeProject(id);
-    this.store.remove(id);
+    try {
+      this.board.removeProject(id);
+    } finally {
+      this.store.remove(id);
+    }
   }
 
   // A worker session is being deleted: the objectives stop pointing at it,
@@ -404,6 +469,11 @@ export class ProjectManager {
   async sealProject(id: string, reason?: string): Promise<void> {
     await this.commitLock.run(id, async () => {
       const project = this.store.require(id);
+      const members = this.members(id);
+      for (const w of members) {
+        if (project.status === "active") this.requireHistory(w);
+        else this.host.loadWorkspace(w);
+      }
       if (project.status === "active")
         this.store.save({
           ...project,
@@ -412,11 +482,9 @@ export class ProjectManager {
           sealedReason: reason ?? null,
         });
       this.dispatch.cancelProjectTimers(id);
-      const members = this.members(id);
       this.reporting.clearProjectMembers(members);
       for (const w of members) {
         this.host.cancelWorkspaceTimers?.(w);
-        this.host.loadWorkspace(w);
         await this.host.sealWorkspaceChildren?.(w);
         if (w.projectLink?.role === "lead") this.recovery.stop(w);
       }
@@ -432,25 +500,19 @@ export class ProjectManager {
     const link = w?.projectLink;
     if (!w || link?.role !== "worker")
       throw new Error("Only a project's sessions report to its lead");
-    this.requireActive(link.projectId);
+    const { workers } = this.checkedMembers(link.projectId);
+    if (!workers.includes(w)) throw new Error("Session no longer belongs to this project");
     if (!reports === (link.unreported === true)) return;
-    const { unreported: _, ...rest } = link;
-    w.projectLink = reports ? rest : { ...rest, unreported: true };
-    // What a running turn already took stays: the switch stops nothing.
-    // The board no longer says it works on the lead's tasks.
-    if (!reports) {
-      this.reporting.dropQueuedFromLead(w, false);
-      w.dropLeadRetries();
-      this.reporting.markAnswered(w);
-      void this.forget(w);
-    }
-    this.refreshPanelTools(w);
-    this.host.saveWorkspaceNow(w);
-    this.host.workspaceChanged(w);
+    this.changeLinks([w], reports);
+    if (!reports) void this.forget(w);
     this.changed(link.projectId);
   }
 
   toolsFor(workspace: Workspace): PanelToolset {
+    return withCollaborationContract(this.workspaceToolset(workspace));
+  }
+
+  private workspaceToolset(workspace: Workspace): PanelToolset {
     if (workspace.aside) {
       const language = this.host.userLanguage?.();
       const parentId = workspace.aside.parentWorkspaceId;
@@ -508,7 +570,7 @@ export class ProjectManager {
     const notes = this.store.notesDir(project.id);
     if (link.role !== "lead") {
       return workerToolset(
-        this.api,
+        this.panelApi(workspace),
         workspace.id,
         project,
         notes,
@@ -600,6 +662,28 @@ export class ProjectManager {
     return { at: Date.now(), ...(commit && { commit }) };
   }
 
+  private captureWriter(id: string, sid?: string) {
+    const worker = sid === undefined ? undefined : this.host.workspace(sid);
+    const link = worker?.projectLink;
+    const lead = this.leadOf(id);
+    return () => {
+      const project = this.requireActive(id);
+      if (!lead || lead !== this.leadOf(id) || !this.leadOnline(project))
+        throw new Error("Project lead is offline; its board and notes are read-only");
+      if (
+        sid !== undefined &&
+        (!worker ||
+          worker !== this.host.workspace(sid) ||
+          !link ||
+          worker.projectLink !== link ||
+          link.role !== "worker" ||
+          link.projectId !== id ||
+          link.unreported)
+      )
+        throw new Error("This session no longer reports to this project");
+    };
+  }
+
   private changed(id: string): void {
     const project = this.store.get(id);
     if (!project) return;
@@ -621,18 +705,6 @@ export class ProjectManager {
 
   private leadOnline(project: Project): boolean {
     return !!projectLead(this.host, project) && this.host.isLeadOnline?.(project) !== false;
-  }
-
-  private boardMutation<A extends unknown[], T>(
-    mutate: (id: string, ...args: A) => T | Promise<T>,
-  ) {
-    return (id: string, ...args: A): Promise<T> =>
-      this.commitLock.run(id, async () => {
-        const project = this.requireActive(id);
-        if (!this.leadOnline(project))
-          throw new Error("Project lead is offline; its board and notes are read-only");
-        return await mutate(id, ...args);
-      });
   }
 
   private members(id: string): Workspace[] {
@@ -659,7 +731,18 @@ export class ProjectManager {
     return target.id;
   }
 
-  private panelApi(): PanelApi {
+  private panelApi(worker?: Workspace): PanelApi {
+    const boardMutation =
+      <A extends unknown[], T>(mutate: (id: string, ...args: A) => T | Promise<T>) =>
+      (id: string, ...args: A): Promise<T> => {
+        const check = this.captureWriter(id, worker?.id);
+        return this.commitLock.run(id, () => {
+          if (worker && worker !== this.host.workspace(worker.id))
+            throw new Error("This session no longer reports to this project");
+          check();
+          return mutate(id, ...args);
+        });
+      };
     return {
       ...projectQueries({
         baseDir: this.baseDir,
@@ -674,7 +757,7 @@ export class ProjectManager {
         },
         issuesFor: (id) => this.board.issues(id),
       }),
-      startSession: this.boardMutation((id, args) => this.dispatch.startSession(id, args)),
+      startSession: boardMutation((id, args) => this.dispatch.startSession(id, args)),
       messageSession: (pid, sid, text) => this.dispatch.messageSession(pid, sid, text),
       stopSession: (pid, sid) => this.dispatch.stopSession(pid, sid),
       archiveSession: (pid, sid) => this.dispatch.archiveSession(pid, sid),
@@ -686,31 +769,25 @@ export class ProjectManager {
           objectiveId,
         ),
       currentTask: (wsId, oid) => this.board.currentTask(wsId, oid),
-      writeObjective: this.boardMutation((id, patch, sid) =>
-        this.board.writeObjective(id, patch, sid),
-      ),
-      addItems: this.boardMutation((id, oid, tasks, decisions) =>
+      writeObjective: boardMutation((id, patch, sid) => this.board.writeObjective(id, patch, sid)),
+      addItems: boardMutation((id, oid, tasks, decisions) =>
         this.board.addItems(id, oid, tasks, decisions),
       ),
-      updateItem: this.boardMutation((id, oid, itemId, patch, sid) =>
+      updateItem: boardMutation((id, oid, itemId, patch, sid) =>
         this.board.updateItem(id, oid, itemId, patch, sid),
       ),
-      deleteObjective: this.boardMutation((id, oid) => this.board.deleteObjective(id, oid)),
+      deleteObjective: boardMutation((id, oid) => this.board.deleteObjective(id, oid)),
       listIssues: (id, filter, project, restrictToProject) =>
         this.board.listIssues(this.boardReadProject(id, project, restrictToProject), filter),
       readIssue: (id, target, project, restrictToProject) =>
         this.board.readIssue(this.boardReadProject(id, project, restrictToProject), target),
-      writeIssues: this.boardMutation((pid, patches, sid) =>
-        this.board.writeIssues(pid, patches, sid),
-      ),
-      writeIssueGroup: this.boardMutation((id, patch) => this.board.writeIssueGroup(id, patch)),
-      closeIssues: this.boardMutation((id, ids, fixedBy) =>
-        this.board.closeIssues(id, ids, fixedBy),
-      ),
+      writeIssues: boardMutation((pid, patches, sid) => this.board.writeIssues(pid, patches, sid)),
+      writeIssueGroup: boardMutation((id, patch) => this.board.writeIssueGroup(id, patch)),
+      closeIssues: boardMutation((id, ids, fixedBy) => this.board.closeIssues(id, ids, fixedBy)),
       messageProject: (pid, tid, text) => this.dispatch.messageProject(pid, tid, text),
       listNotes: (id) => listNotes(this.notesDir(id)),
       readNote: (id, slug) => readNote(this.notesDir(id), slug),
-      writeNote: this.boardMutation((id, slug, content, expected) =>
+      writeNote: boardMutation((id, slug, content, expected) =>
         writeNote(this.notesDir(id), slug, content, expected),
       ),
       workerReport: (wsId, text, final, finish, callId) =>

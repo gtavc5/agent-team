@@ -1,10 +1,9 @@
-import { useCallback, useMemo, useRef, type CSSProperties, type ReactNode } from "react";
+import { useMemo, type CSSProperties, type ReactNode } from "react";
 import { toJsxRuntime } from "hast-util-to-jsx-runtime";
 import { Fragment, jsx, jsxs } from "react/jsx-runtime";
 import { highlightTree } from "../ui/highlight";
 import { usePanelT, type PanelMessageKey } from "../ui/i18n/panels";
 import { FileIcon } from "./FileIcon";
-import { textOffset, useSelectedLines, type PickedLines } from "./selection";
 
 export type ChangeStatus = "added" | "modified" | "deleted" | "renamed" | "untracked";
 
@@ -231,27 +230,6 @@ export function ChangesList({
   );
 }
 
-// Rows of a diff picked out to ask about: as a diff, numbered by the new
-// side (the old one when they only remove).
-export function pickRows(rows: DiffRow[]): PickedLines | null {
-  const lines = rows.filter((r) => r.kind !== "note");
-  const side = lines.some((r) => r.new !== undefined) ? "new" : "old";
-  const numbers = lines.flatMap((r) => r[side] ?? []);
-  if (numbers.length === 0) return null;
-  const sign: Record<DiffRow["kind"], string> = {
-    add: "+",
-    del: "-",
-    context: " ",
-    hunk: "",
-    note: "",
-  };
-  return {
-    from: numbers[0],
-    to: numbers.at(-1)!,
-    text: lines.map((r) => `${sign[r.kind]}${r.text}`).join("\n"),
-  };
-}
-
 function highlighted(lang: string, text: string): ReactNode {
   const tree = highlightTree(lang, text);
   // Its typings name the global JSX namespace React 19 no longer has.
@@ -260,42 +238,9 @@ function highlighted(lang: string, text: string): ReactNode {
 
 // A file's diff, line by line with both line numbers, never wrapped: a line
 // wider than the panel scrolls sideways, the numbers stay in view.
-export function DiffView({
-  diff,
-  lang,
-  onPick,
-}: {
-  diff: FileDiff;
-  lang: string | null;
-  onPick?: (lines: PickedLines | null) => void;
-}) {
+export function DiffView({ diff, lang }: { diff: FileDiff; lang: string | null }) {
   const t = usePanelT();
   const rows = useMemo(() => parseDiff(diff.diff), [diff.diff]);
-  const inner = useRef<HTMLDivElement>(null);
-  const read = useCallback(
-    (range: Range) => {
-      const el = inner.current;
-      if (!el) return null;
-      const rowAt = (end: "start" | "end") => {
-        const node = end === "start" ? range.startContainer : range.endContainer;
-        const row = (node instanceof Element ? node : node.parentElement)?.closest(".diff-row");
-        if (row && el.contains(row)) return Number((row as HTMLElement).dataset.row);
-        return textOffset(el, range, end) === 0 ? 0 : rows.length - 1;
-      };
-      let first = rowAt("start");
-      let last = rowAt("end");
-      // Starting at the very end of a row's code, or ending at the very start
-      // of it (the gutter's numbers are not part of the selection), leaves
-      // that row out.
-      const code = (i: number) => el.children[i].querySelector(".diff-code") ?? el.children[i];
-      const width = code(first).textContent?.length ?? 0;
-      if (last > first && width > 0 && textOffset(code(first), range, "start") === width) first++;
-      if (last > first && textOffset(code(last), range, "end") === 0) last--;
-      return pickRows(rows.slice(first, last + 1));
-    },
-    [rows],
-  );
-  useSelectedLines(inner, read, onPick);
   const light = lang && rows.length <= HIGHLIGHT_ROWS ? lang : null;
   const code = useMemo(
     () => rows.map((r) => (light && r.kind !== "hunk" ? highlighted(light, r.text) : r.text)),
@@ -307,19 +252,15 @@ export function DiffView({
   if (rows.length === 0) return <div className="file-note">{t("noTextChanges")}</div>;
   return (
     <div className="diff-view">
-      <div
-        className="diff-inner hljs"
-        ref={inner}
-        style={{ "--diff-digits": `${digits}ch` } as CSSProperties}
-      >
+      <div className="diff-inner hljs" style={{ "--diff-digits": `${digits}ch` } as CSSProperties}>
         {rows.map((r, i) =>
           r.kind === "hunk" || r.kind === "note" ? (
-            <div key={i} className={`diff-row diff-${r.kind}`} data-row={i}>
+            <div key={i} className={`diff-row diff-${r.kind}`}>
               <span className="diff-gutter" />
               <span className="diff-code">{r.text}</span>
             </div>
           ) : (
-            <div key={i} className={`diff-row diff-${r.kind}`} data-row={i}>
+            <div key={i} className={`diff-row diff-${r.kind}`}>
               <span className="diff-gutter">
                 <span className="diff-num">{r.old ?? ""}</span>
                 <span className="diff-num">{r.new ?? ""}</span>

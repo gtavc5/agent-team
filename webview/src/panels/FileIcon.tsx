@@ -26,13 +26,14 @@ function subscribe(listener: () => void) {
     listeners.delete(listener);
   };
 }
+const lookup = (items: Record<string, number>, key: string) =>
+  Object.hasOwn(items, key) ? items[key] : undefined;
 
 // The icon vscode-icons gives a file or folder in VS Code: a file by its
 // name, its longest extension, its language (folded into both by
 // scripts/dev/vscode-icons.ts), else the default one; a folder by its name.
 function iconName(table: IconTable, name: string, dir: boolean): string {
   const base = (name.replace(/\/+$/, "").split("/").pop() ?? name).toLowerCase();
-  const lookup = (map: Record<string, number>, key: string): number | undefined => map[key];
   if (dir) return table.icons[lookup(table.folders, base) ?? table.folder];
   let index = lookup(table.names, base);
   const parts = base.split(".");

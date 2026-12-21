@@ -1,12 +1,24 @@
 import { act, fireEvent, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { QuotaRow } from "../../shared/quota";
+import { quotaRowLabels } from "../src/sidebar/quota";
 import { initFrame } from "./fakeSocket";
 import { geminiPoolQuota } from "./helpers/fixtures";
 import { stubAppSocket } from "./helpers/projectApp";
 import { latestSocket, mountStateApp, openSocket, receive } from "./helpers/stateTestKit";
 
 afterEach(() => vi.unstubAllGlobals());
+
+it("keeps distinct Claude quota groups readable in the sidebar", () => {
+  const rows: QuotaRow[] = ["Claude and GPT models", "Claude"].map((name) => ({
+    provider: "antigravity-acp",
+    name,
+    availability: "available",
+    observedAt: Date.now(),
+    windows: [{ label: "5h", usedPct: 40 }],
+  }));
+  expect(quotaRowLabels(rows)).toEqual(["Agy: Claude and GPT models", "Agy: Claude"]);
+});
 
 it("refreshes quota independently by provider and replaces the snapshot after reconnect", () => {
   stubAppSocket();

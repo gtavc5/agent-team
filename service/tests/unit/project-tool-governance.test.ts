@@ -190,26 +190,6 @@ it("lists or reads notes with a portable schema and enforces full slug validatio
     expect(result?.text).toContain("Bad note slug");
   }
 });
-it("keeps dispatch declarations static while publishing model, preset and dispatch choices in status", async () => {
-  const api = {
-    projectStatus: (_id: string, dispatch?: string) => Promise.resolve(`${dispatch}\nBoard`),
-  } as unknown as PanelApi;
-  const first = leadToolset(api, project, "notes", ["one"]);
-  const second = leadToolset(
-    api,
-    { ...project, root: null },
-    "notes",
-    ["two"],
-    [{ name: "Scout", model: "two", when_to_use: "Research" }],
-  );
-  const start = (set: PanelToolset) =>
-    panelToolset(1, set).tools.find((t) => t.name === "start_session");
-  expect(start(first)).toEqual(start(second));
-  const status = await call(second, "project_status", {});
-  for (const detail of ["Board", "two", "Scout", "Research"])
-    expect(status?.text).toContain(detail);
-});
-
 // Derive required inputs independently of the wire schema under test.
 function padded(field: z.core.$ZodType): JsonValue {
   if (z.safeParse(field, undefined).success) return null;
@@ -234,11 +214,18 @@ it("accepts null-padded calls across roles without relaxing required or unknown 
   const api = {} as PanelApi;
   const lead = leadToolset(api, project, "notes", []);
   lead.tools.push(scheduleMessageTool(() => "ok"));
-  for (const set of [lead, worker(api), standaloneToolset(), asideToolset(api, project, "notes")]) {
+  for (const set of [
+    lead,
+    worker(api),
+    worker(api, true, true),
+    standaloneToolset(),
+    asideToolset(api, project, "notes"),
+  ]) {
     for (const tool of set.tools) {
       const { name, shape } = tool;
       const args = padded(z.object(shape)) as JsonObject;
       const pi = panelToolJsonSchema(tool, { omitEmptyStringEnums: true });
+      expect(JSON.stringify(pi), name).not.toMatch(/"enum":\[[^\]]*""/);
       expect(projectToolSchema(pi), name).not.toHaveProperty("reason");
       expect(piArgs(name, pi, args), name).toEqual(args);
       expect(parsePanelToolArgs(tool, args).success, name).toBe(true);

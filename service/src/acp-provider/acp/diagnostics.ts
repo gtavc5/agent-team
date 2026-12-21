@@ -3,8 +3,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { performance } from "node:perf_hooks";
 import { ensurePrivateDir, PRIVATE_FILE_MODE } from "../../storage/layout";
-import { resolveConfigRoot } from "../config";
-import { AntigravityAcpError } from "./errors";
+import { resolveConfigRoot } from "../primitives/config";
+import { AntigravityAcpError } from "../primitives/errors";
 import { parseAcpRetry } from "./quota";
 
 export const DIAGNOSTIC_FILE_BYTES = 256 * 1024;

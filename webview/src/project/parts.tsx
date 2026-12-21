@@ -81,15 +81,7 @@ export function DetailSection({
   );
 }
 
-export function DetailHead({
-  id,
-  close,
-  children,
-}: {
-  id: string;
-  close: () => void;
-  children?: ReactNode;
-}) {
+export function DetailHead({ id, close }: { id: string; close: () => void }) {
   const tr = useProjectT();
   return (
     <div className="bp-detail-head">
@@ -97,7 +89,6 @@ export function DetailHead({
         ‹
       </button>
       <span className="clip bp-id">{id}</span>
-      {children}
       <button
         className="side-panel-btn bp-close bp-detail-close"
         aria-label={tr("closeDetailsLabel")}

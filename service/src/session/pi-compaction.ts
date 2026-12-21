@@ -1,7 +1,8 @@
 import { estimatedContext } from "../../../shared/context-usage";
 import type { StreamEvent } from "./types";
 import { entries, type NativeSession } from "./pi-storage";
-import { optional, row, string, type Row } from "./pi-values";
+import { optional } from "../storage/regular";
+import { row, string, type Row } from "./lf-json";
 // Unreadable history cannot prove a lifecycle marker.
 export const compactionEntries = (session: NativeSession | undefined, cwd: string) =>
   session && optional(() => entries(session, cwd, "append"));

@@ -36,7 +36,6 @@ it("counts direct commands and one stop for a multi-agent interrupt without payl
   client.setReporting("w", true);
   void client.sendAside({ parentWorkspaceId: "w", anchorMessageId: "m", content: "private" });
   void client.inviteAsideAdvisor("w", { model: "model", name: "name", avatar: "", color: "" });
-  void client.promoteAsideAdvisor("w", "a");
   void client.createSchedule("w", "private", Date.now());
   client.actOnSchedule("schedule_cancel", "w", "s");
   client.actOnSchedule("schedule_send_now", "w", "s");
@@ -66,7 +65,6 @@ it("counts direct commands and one stop for a multi-agent interrupt without payl
       "agent.reporting",
       "aside.send",
       "aside.invite",
-      "aside.promote",
       "schedule.create",
       "schedule.cancel",
       "schedule.send_now",

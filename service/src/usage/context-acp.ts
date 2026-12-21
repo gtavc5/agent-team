@@ -1,18 +1,14 @@
+import { isWarmPrompt, transcriptPreview } from "../acp-provider/primitives/prompt";
 import { join } from "node:path";
 import type * as SC from "../../../shared/session-context";
-import type { UsageObservation } from "../../../shared/usage";
+
 import { readLifecycle } from "../session/lifecycle";
-import { readAcpBindings } from "../storage/acp-registry";
+import { acpSegmentChain, readAcpBindings } from "../storage/acp-registry";
 import * as layout from "../storage/layout";
 import * as regular from "../storage/regular";
-import { decodeAcpStepTiming, type AcpStepTiming } from "./acp";
+import { fields, decodeTimestamp } from "./acp-metadata";
 import * as shared from "./context-shared";
-import {
-  OBSERVATION_SELECT,
-  observationFromRow,
-  readOnlyUsageSnapshot,
-  type ObservationRow,
-} from "./ledger";
+import { readAcpInferences } from "./context-ledger";
 import { piSessionHeaderId } from "./workspace-bindings";
 
 export interface AcpContextReadOptions {
@@ -77,8 +73,6 @@ const MAX_ACP_DB_TIMING_ROWS = 100_000;
 const MAX_ACP_DB_STEP_DURATION_MS = 3_600_000;
 
 const NO_RECORDS_REASON = "No ACP transcript or usage records found for this session.";
-const HOST_PREVIEW =
-  "Anchored host overhead from the Step 1 measured prompt minus the recorded pre-step user estimate. The provider host prompt and tool schemas are not recorded as individual transcript rows.";
 const HOST_TITLE = "Provider host prompt & tool schemas";
 const ACP_SESSION_UUID = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
 const SIMPLE_ROLES: Record<string, "user" | "checkpoint" | "system"> = {
@@ -139,6 +133,43 @@ function toolTimingFromTranscript(
   return durationMs >= 0 && durationMs <= 1_800_000
     ? { durationMs, interval: [created, completed] }
     : null;
+}
+
+/** CortexStepMetadata timestamp fields decoded from agy's embedded protobuf descriptor. */
+interface AcpStepTiming {
+  /** field 1: created_at */
+  createdAt: number | null;
+  /** field 6: viewable_at (first visible token/thought on planner steps) */
+  viewableAt: number | null;
+  /** field 7: finished_generating_at (model generation end) */
+  finishedGeneratingAt: number | null;
+  /** field 8: completed_at (step execution end) */
+  completedAt: number | null;
+  /** field 32: started_at (tool execution start) */
+  startedAt: number | null;
+}
+
+function decodeAcpStepTiming(metadata: Uint8Array): AcpStepTiming | null {
+  try {
+    const timing = fields(metadata, [1, 6, 7, 8, 32]);
+    const createdAt = decodeTimestamp(timing.get(1));
+    const viewableAt = decodeTimestamp(timing.get(6));
+    const finishedGeneratingAt = decodeTimestamp(timing.get(7));
+    const completedAt = decodeTimestamp(timing.get(8));
+    const startedAt = decodeTimestamp(timing.get(32));
+    if (
+      createdAt === null &&
+      viewableAt === null &&
+      finishedGeneratingAt === null &&
+      completedAt === null &&
+      startedAt === null
+    ) {
+      return null;
+    }
+    return { createdAt, viewableAt, finishedGeneratingAt, completedAt, startedAt };
+  } catch {
+    return null;
+  }
 }
 
 function readSegmentStepTimings(
@@ -432,9 +463,6 @@ function readPiEvents(
   return result;
 }
 
-const WARM_PROMPT_START =
-  "Write only a concise Markdown conversation checkpoint (at most 2,000 words).";
-
 function withoutCheckpointTail(
   rows: TranscriptRow[],
   compactions: readonly PiCompaction[],
@@ -442,10 +470,8 @@ function withoutCheckpointTail(
   const planner = rows.at(-1)?.type === "PLANNER_RESPONSE";
   const input = rows.at(planner ? -2 : -1);
   if (input?.type !== "USER_INPUT") return rows;
-  const content = textOf(input.content)
-    .replace(/^\s*<USER_REQUEST>\s*/i, "")
-    .trimStart();
-  if (!content.startsWith(WARM_PROMPT_START)) return rows;
+  const content = textOf(input.content);
+  if (!isWarmPrompt(content)) return rows;
   const at = tsOf(input.created_at);
   // Cold fallback can follow a failed warm request that already wrote native rows.
   const match = compactions.some(
@@ -470,26 +496,7 @@ function resolveChain(opts: ChainOptions, piSessionId: string, budget: shared.By
     boundaries.push(compaction);
     retired.set(compaction.previousAcpSessionId, boundaries);
   }
-  // Align the frozen list at shared IDs so an older unlinked segment does not
-  // move past a known Pi boundary. The live registry binding is the final anchor.
-  const anchors = new Set(retired.keys());
-  if (active) anchors.add(active);
-  const before = new Map<string, string[]>();
-  let pending: string[] = [];
-  for (const id of new Set(opts.acpSessionIds)) {
-    if (!ACP_SESSION_UUID.test(id)) continue;
-    if (anchors.has(id)) {
-      before.set(id, pending);
-      pending = [];
-    } else {
-      pending.push(id);
-    }
-  }
-  if (active && !retired.has(active) && pending.length) {
-    before.set(active, [...(before.get(active) ?? []), ...pending]);
-    pending = [];
-  }
-  const ids = [...[...anchors].flatMap((id) => [...(before.get(id) ?? []), id]), ...pending];
+  const ids = acpSegmentChain(retired.keys(), active, opts.acpSessionIds);
   return {
     ids,
     retired,
@@ -590,80 +597,18 @@ function blankStep(): SC.SessionContextStep {
   };
 }
 
-function summarizeSteps(
-  steps: SC.SessionContextStep[],
-  counts: { compactionCount: number; modelSwitchCount: number; contextEditCount?: number },
-): SC.SessionContextSummary {
-  let cumulativeInput = 0;
-  let cumulativeCacheRead = 0;
-  let cumulativeCacheWrite = 0;
-  let cumulativeOutput = 0;
-  let peakPromptTokens: number | null = null;
-  let totalTurns = 0;
-  for (const step of steps) {
-    cumulativeInput += step.inputTokens ?? 0;
-    cumulativeCacheRead += step.cacheReadTokens ?? 0;
-    cumulativeCacheWrite += step.cacheWriteTokens ?? 0;
-    if (step.outputTokens !== null) cumulativeOutput += step.outputTokens;
-    peakPromptTokens = Math.max(peakPromptTokens ?? 0, step.promptTokens ?? 0);
-    totalTurns = Math.max(totalTurns, step.turn ?? 0);
-  }
-  const promptTotal = cumulativeInput + cumulativeCacheRead + cumulativeCacheWrite;
-  return {
-    ...shared.emptySummary(),
-    totalSteps: steps.length,
-    totalTurns,
-    cumulativeInput,
-    cumulativeCacheRead,
-    cumulativeCacheWrite,
-    cumulativeOutput,
-    cumulativeTotal: promptTotal + cumulativeOutput,
-    cacheHitRate: promptTotal > 0 ? cumulativeCacheRead / promptTotal : null,
-    livePromptTokens: steps[steps.length - 1]?.promptTokens ?? null,
-    peakPromptTokens,
-    compactionCount: counts.compactionCount,
-    contextEditCount: counts.contextEditCount ?? 0,
-    modelSwitchCount: counts.modelSwitchCount,
-  };
-}
-
 function fallbackResult(
   opts: AcpContextReadOptions,
   acpSessionId: string | null,
   piSessionId: string,
   partial: boolean,
 ): AcpContextResult {
-  const snapshot = readOnlyUsageSnapshot(opts.baseDir, (db) => {
-    const qBySession = `SELECT ${OBSERVATION_SELECT} FROM observations WHERE source = 'acp' AND session = ? AND unit = 'inference' ORDER BY timestamp, rowid`;
-    const qImporter = `SELECT ${OBSERVATION_SELECT} FROM observations WHERE source = 'acp' AND unit = 'inference' AND pi_session_id = ? AND session != ? ORDER BY timestamp, rowid`;
-    return [
-      ...(acpSessionId ? [db.prepare(qBySession).all(acpSessionId) as ObservationRow[]] : []),
-      db.prepare(qImporter).all(piSessionId, piSessionId) as ObservationRow[],
-      db.prepare(qBySession).all(piSessionId) as ObservationRow[],
-    ];
-  });
+  const snapshot = readAcpInferences(opts.baseDir, acpSessionId, piSessionId);
   if (snapshot.status === "missing") return unavailableResult(opts, NO_RECORDS_REASON, partial);
   if (snapshot.status === "failed") return unavailableResult(opts, NO_RECORDS_REASON, true);
 
-  let observations: UsageObservation[] = [];
-  for (const rows of snapshot.value) {
-    observations = [];
-    for (const row of rows) {
-      let obs: UsageObservation;
-      try {
-        obs = observationFromRow(row);
-      } catch {
-        partial = true;
-        continue;
-      }
-      if ([obs.input, obs.cacheRead, obs.cacheWrite, obs.output].every(isSafeNonNegativeInt)) {
-        observations.push(obs);
-      } else {
-        partial = true;
-      }
-    }
-    if (observations.length > 0) break;
-  }
+  const { observations } = snapshot.value;
+  partial ||= snapshot.value.partial;
   if (observations.length === 0) return unavailableResult(opts, NO_RECORDS_REASON, partial);
   if (
     opts.step !== undefined &&
@@ -701,7 +646,7 @@ function fallbackResult(
     statusReason: "Native ACP transcript unavailable; showing measured usage ledger totals only.",
     sourceKind: "acp-usage-fallback",
     ...resultBase(opts, opts.model ?? lastModel, lastChannel ?? "antigravity-acp", partial),
-    summary: summarizeSteps(steps, { compactionCount: 0, modelSwitchCount: 0 }),
+    summary: shared.summarizeTokens(steps, { compactionCount: 0, modelSwitchCount: 0 }),
     timing: shared.emptyTiming(),
     timeline: shared.sliceTimelineSteps(steps, opts.beforeStep, opts.limit),
     browser: null,
@@ -712,7 +657,7 @@ interface ProjectedAcpTranscript {
   steps: SC.SessionContextStep[];
   items: SC.SessionContextBrowserItem[];
   contextStarts: number[];
-  plannerIndices: number[];
+  plannerEnds: number[];
   hostItems: { step: number; tokens: number }[];
   compactionCount: number;
   modelSwitchCount: number;
@@ -720,68 +665,7 @@ interface ProjectedAcpTranscript {
   timing: SC.SessionContextTiming;
 }
 
-function summarizeAcpTiming(totals: {
-  hasThreePart: boolean;
-  ttftMsSum: number;
-  ttftCalls: number;
-  decodeMsSum: number;
-  decodeCalls: number;
-  fallbackModelMsSum: number;
-  fallbackModelCalls: number;
-  toolIntervals: readonly shared.TimeInterval[];
-  timingToolRuns: number;
-  tps3Output: number;
-  tps3DecodeMs: number;
-  tps2Output: number;
-  tps2ModelMs: number;
-}): SC.SessionContextTiming {
-  const {
-    hasThreePart,
-    ttftMsSum,
-    ttftCalls,
-    decodeMsSum,
-    decodeCalls,
-    fallbackModelMsSum,
-    fallbackModelCalls,
-    toolIntervals,
-    timingToolRuns,
-    tps3Output,
-    tps3DecodeMs,
-    tps2Output,
-    tps2ModelMs,
-  } = totals;
-  if (!hasThreePart && fallbackModelCalls <= 0 && timingToolRuns <= 0) return shared.emptyTiming();
-  const toolMs = shared.unionIntervalMs(toolIntervals);
-  const hasModelTiming = hasThreePart || fallbackModelCalls > 0;
-  const tpsTokens = hasThreePart ? tps3Output : tps2Output;
-  const tpsDurMs = hasThreePart ? tps3DecodeMs : tps2ModelMs;
-  const tps = tpsDurMs > 0 ? tpsTokens / (tpsDurMs / 1000) : null;
-  return {
-    ...shared.emptyTiming(),
-    available: true,
-    mode: hasThreePart ? "3-part" : "2-part",
-    basis: hasModelTiming ? "active" : "partial",
-    totalActiveMs: hasThreePart
-      ? ttftMsSum + decodeMsSum + fallbackModelMsSum + toolMs
-      : fallbackModelMsSum + toolMs,
-    ttftMs: hasThreePart && ttftCalls > 0 ? ttftMsSum : null,
-    ttftCalls: hasThreePart ? ttftCalls : 0,
-    decodeMs: hasThreePart
-      ? decodeCalls > 0
-        ? decodeMsSum
-        : null
-      : fallbackModelCalls > 0
-        ? fallbackModelMsSum
-        : null,
-    decodeCalls: hasThreePart ? decodeCalls : fallbackModelCalls,
-    toolMs,
-    toolRuns: timingToolRuns,
-    tps,
-    tpsBasis: tps === null ? null : hasThreePart ? "output / decode" : "output / model",
-  };
-}
-
-function projectTranscriptChain(chain: Chain): ProjectedAcpTranscript {
+function projectTranscriptChain(chain: Chain, requestedId?: string): ProjectedAcpTranscript {
   const steps: SC.SessionContextStep[] = [];
   const items: SC.SessionContextBrowserItem[] = [];
   let turn = 1;
@@ -803,24 +687,12 @@ function projectTranscriptChain(chain: Chain): ProjectedAcpTranscript {
   let plannerHasDbTiming = false;
   let stepToolIntervals: shared.TimeInterval[] = [];
   let pendingTools: ToolBit[] = [];
-  const allToolIntervals: shared.TimeInterval[] = [];
-  let timingToolRuns = 0;
-  let hasThreePart = false;
-  let ttftMsSum = 0;
-  let ttftCalls = 0;
-  let decodeMsSum = 0;
-  let decodeCalls = 0;
-  let fallbackModelMsSum = 0;
-  let fallbackModelCalls = 0;
-  let tps3Output = 0;
-  let tps3DecodeMs = 0;
-  let tps2Output = 0;
-  let tps2ModelMs = 0;
+  const totals = new shared.ContextTiming();
   let plannerItem: SC.SessionContextBrowserItem | null = null;
   let plannerLabelPending = false;
 
   const contextStarts: number[] = [];
-  const plannerIndices: number[] = [];
+  const plannerEnds: number[] = [];
   const hostItems: { step: number; tokens: number }[] = [];
   let contextStart = 0;
   let segmentHasPlanner = false;
@@ -870,10 +742,7 @@ function projectTranscriptChain(chain: Chain): ProjectedAcpTranscript {
     let itemDurationMs: number | null = null;
 
     if (SIMPLE_ROLES[row.type]) {
-      const cleaned = content
-        .replace(/<\/?USER_REQUEST>/gi, "")
-        .replace(/Content of urn:\S+/gi, "")
-        .trim();
+      const cleaned = transcriptPreview(content, row.type === "USER_INPUT");
       if (row.type === "USER_INPUT") {
         if (hasPlannerInTurn) turn++;
         hasPlannerInTurn = false;
@@ -927,7 +796,8 @@ function projectTranscriptChain(chain: Chain): ProjectedAcpTranscript {
         segmentHasPlanner = true;
       }
       contextStarts.push(contextStart);
-      plannerIndices.push(items.length);
+      // The exclusive end counts only retained rows during a single-item lookup.
+      plannerEnds.push(items.length + (requestedId && requestedId !== itemId ? 0 : 1));
       hostItems.push(segmentHost);
       const capped = shared.capCategoriesToPrompt(
         [
@@ -964,23 +834,10 @@ function projectTranscriptChain(chain: Chain): ProjectedAcpTranscript {
           ) {
             stepTtftMs = dbTiming.viewableAt - dbTiming.createdAt;
             stepDecodeMs = dbTiming.finishedGeneratingAt - dbTiming.viewableAt;
-            hasThreePart = true;
-            ttftMsSum += stepTtftMs;
-            ttftCalls++;
-            decodeMsSum += stepDecodeMs;
-            decodeCalls++;
-            if (outputTokens !== null && stepDecodeMs > 0) {
-              tps3Output += outputTokens;
-              tps3DecodeMs += stepDecodeMs;
-            }
+            totals.addModel(outputTokens, stepDecodeMs, stepTtftMs);
           } else {
             stepFallbackModelMs = modelTotalMs;
-            fallbackModelMsSum += modelTotalMs;
-            fallbackModelCalls++;
-            if (outputTokens !== null && modelTotalMs > 0) {
-              tps2Output += outputTokens;
-              tps2ModelMs += modelTotalMs;
-            }
+            totals.addModel(outputTokens, modelTotalMs);
           }
           plannerHasDbTiming = true;
           itemDurationMs = modelTotalMs;
@@ -1074,8 +931,7 @@ function projectTranscriptChain(chain: Chain): ProjectedAcpTranscript {
       const call = acceptingTools ? currentCalls[postPlannerToolCount] : undefined;
       const info = toolInfo(call, row, content);
       if (toolInterval !== null && durationMs !== null) {
-        allToolIntervals.push(toolInterval);
-        timingToolRuns++;
+        totals.addTool(toolInterval, durationMs);
       }
       if (acceptingTools) {
         const stepObj = steps[steps.length - 1];
@@ -1087,12 +943,7 @@ function projectTranscriptChain(chain: Chain): ProjectedAcpTranscript {
                 : null;
             if (modelDur !== null && modelDur >= 0 && modelDur <= 900_000) {
               stepObj.decodeMs = modelDur;
-              fallbackModelMsSum += modelDur;
-              fallbackModelCalls++;
-              if (stepObj.outputTokens !== null && modelDur > 0) {
-                tps2Output += stepObj.outputTokens;
-                tps2ModelMs += modelDur;
-              }
+              totals.addModel(stepObj.outputTokens, modelDur);
               if (plannerItem !== null) plannerItem.durationMs = modelDur;
             }
           }
@@ -1137,6 +988,7 @@ function projectTranscriptChain(chain: Chain): ProjectedAcpTranscript {
       itemDurationMs = durationMs;
     }
 
+    if (requestedId && requestedId !== itemId) continue;
     const estimatedTokens =
       category === "assistant" ? estimateAssistantRowTokens(row) : estimateTextTokens(content);
     const preview = shared.buildPreview(previewText);
@@ -1165,27 +1017,29 @@ function projectTranscriptChain(chain: Chain): ProjectedAcpTranscript {
     steps,
     items,
     contextStarts,
-    plannerIndices,
+    plannerEnds,
     hostItems,
     compactionCount,
     modelSwitchCount,
     previousModel,
-    timing: summarizeAcpTiming({
-      hasThreePart,
-      ttftMsSum,
-      ttftCalls,
-      decodeMsSum,
-      decodeCalls,
-      fallbackModelMsSum,
-      fallbackModelCalls,
-      toolIntervals: allToolIntervals,
-      timingToolRuns,
-      tps3Output,
-      tps3DecodeMs,
-      tps2Output,
-      tps2ModelMs,
-    }),
+    timing: totals.summary(),
   };
+}
+
+function visibleAcpItems(projected: ProjectedAcpTranscript, step?: number) {
+  const { steps, items, plannerEnds, contextStarts, hostItems } = projected;
+  const targetStep = step ?? steps.length;
+  if (targetStep < 1 || targetStep > steps.length) throw new RangeError("Step out of range");
+
+  const end = plannerEnds[targetStep - 1];
+  const startIndex = contextStarts[targetStep - 1];
+  const included = items.slice(startIndex, end);
+  for (let i = end; i < items.length && items[i].step <= targetStep; i++) {
+    if (items[i].category === "tool" && items[i].step === targetStep) included.push(items[i]);
+  }
+
+  const host = hostItems[targetStep - 1];
+  return { included, host, targetStep };
 }
 
 function buildAcpBrowserSnapshot(
@@ -1193,21 +1047,12 @@ function buildAcpBrowserSnapshot(
   projected: ProjectedAcpTranscript,
 ): SC.SessionContextBrowser | null {
   if (opts.beforeStep !== undefined && opts.step === undefined && !opts.browserOnly) return null;
-  const { steps, items, plannerIndices, contextStarts, hostItems } = projected;
-  const targetStep = opts.step ?? steps.length;
-  if (targetStep < 1 || targetStep > steps.length) throw new RangeError("Step out of range");
-
+  const { included, host, targetStep } = visibleAcpItems(projected, opts.step);
+  const { steps } = projected;
   const target = steps[targetStep - 1];
-  const plannerIndex = plannerIndices[targetStep - 1];
-  const startIndex = contextStarts[targetStep - 1];
-  const included = items.slice(startIndex, plannerIndex + 1);
-  for (let i = plannerIndex + 1; i < items.length && items[i].step <= targetStep; i++) {
-    if (items[i].category === "tool" && items[i].step === targetStep) included.push(items[i]);
-  }
-
-  const host = hostItems[targetStep - 1];
-  const hostKind = shared.detectPreviewKind(HOST_PREVIEW);
-  const hostPreview = shared.buildPreview(HOST_PREVIEW);
+  const hostText = `Anchored host overhead from the Step ${host.step} measured prompt minus the recorded pre-step user estimate. The provider host prompt and tool schemas are not recorded as individual transcript rows.`;
+  const hostKind = shared.detectPreviewKind(hostText);
+  const hostPreview = shared.buildPreview(hostText);
   const hostItem: SC.SessionContextBrowserItem = {
     id: "acp:host",
     category: "system",
@@ -1218,7 +1063,7 @@ function buildAcpBrowserSnapshot(
     estimatedTokens: host.tokens,
     ok: true,
     durationMs: null,
-    lineCount: shared.countLines(HOST_PREVIEW),
+    lineCount: shared.countLines(hostText),
     preview: hostPreview.preview,
     previewKind: hostKind.previewKind,
     ...(hostKind.language ? { language: hostKind.language } : {}),
@@ -1253,7 +1098,7 @@ function buildTranscriptResult(opts: AcpContextReadOptions, chain: Chain): AcpCo
     sourceKind: "acp-transcript",
     ...resultBase(opts, opts.model ?? projected.previousModel, "antigravity-acp", chain.partial),
     sessionKey: chain.sessionKey,
-    summary: summarizeSteps(projected.steps, {
+    summary: shared.summarizeTokens(projected.steps, {
       compactionCount: projected.compactionCount,
       modelSwitchCount: projected.modelSwitchCount,
       contextEditCount: chain.pi.contextEditCount,
@@ -1340,46 +1185,26 @@ export function readAcpContextItem(
       const chain = scanChain(pinned, resolved, budget);
       if (!hasPlanner(chain)) return null;
       const lookupId = isHost ? opts.itemId : `acp:${segmentId}:${targetStepIndex}`;
-      const matched = buildTranscriptResult(
-        { ...opts, workspaceId: "", model: null, contextWindow: null, limit: 1, browserOnly: true },
-        chain,
-      )
-        .browser?.categories.flatMap((category) => category.items)
-        .find((item) => item.id === lookupId);
-      if (!matched) return null;
+      const projected = projectTranscriptChain(chain, lookupId);
+      const { host, included } = visibleAcpItems(projected, opts.step);
       if (isHost) {
-        let plannerCount = 0;
-        let firstPlanner: TranscriptRow | undefined;
-        for (const { row } of segmentRows(chain.segments)) {
-          if (row.type === "PLANNER_RESPONSE" && ++plannerCount === matched.step) {
-            firstPlanner = row;
-            break;
-          }
-        }
-        const firstPromptTokens = firstPlanner
-          ? (firstPlanner.input_tokens as number) +
-            (isSafeNonNegativeInt(firstPlanner.cache_read_tokens)
-              ? firstPlanner.cache_read_tokens
-              : 0)
-          : null;
-        const bodyText = `Provider host prompt and tool schemas are not recorded as individual ACP transcript rows.\nEstimated host overhead: ${matched.estimatedTokens} tokens. Anchored from the Step 1 measured prompt${firstPromptTokens !== null ? ` (${firstPromptTokens} tokens)` : ""} minus the recorded pre-step user estimate.`;
-        const capped = shared.capRawBody(bodyText);
-        const kind = shared.detectPreviewKind(bodyText);
-        return {
-          itemId: opts.itemId,
-          title: HOST_TITLE,
-          step: matched.step,
-          category: "system",
-          estimatedTokens: matched.estimatedTokens,
-          lineCount: shared.countLines(capped.content),
-          truncated: capped.truncated,
-          source: "acp-transcript",
-          sessionKey: chain.sessionKey,
-          previewKind: kind.previewKind,
-          ...(kind.language ? { language: kind.language } : {}),
-          content: capped.content,
-        };
+        const firstPromptTokens = projected.steps[host.step - 1]?.promptTokens ?? null;
+        const bodyText = `Provider host prompt and tool schemas are not recorded as individual ACP transcript rows.\nEstimated host overhead: ${host.tokens} tokens. Anchored from the Step ${host.step} measured prompt${firstPromptTokens !== null ? ` (${firstPromptTokens} tokens)` : ""} minus the recorded pre-step user estimate.`;
+        return shared.projectItemBody(
+          {
+            itemId: opts.itemId,
+            title: HOST_TITLE,
+            step: host.step,
+            category: "system",
+            estimatedTokens: host.tokens,
+            source: "acp-transcript",
+            sessionKey: chain.sessionKey,
+          },
+          bodyText,
+        );
       }
+      const matched = included[0];
+      if (!matched) return null;
       const segment = chain.segments.find((candidate) => candidate.id === segmentId);
       if (!segment) return null;
       const compactRow = segment.rows.find((row) => row.step_index === targetStepIndex) ?? null;
@@ -1394,28 +1219,22 @@ export function readAcpContextItem(
       const row = useFull ? fullRow : compactRow;
       if (!row) return null;
       const formattedBody = formatRowBody(row);
-      const capped = shared.capRawBody(formattedBody);
-      const kind = shared.detectPreviewKind(formattedBody);
-      return {
-        itemId: opts.itemId,
-        title: ROW_TITLES[row.type] ?? row.type,
-        step: matched.step,
-        category:
-          row.type === "PLANNER_RESPONSE" ? "assistant" : SIMPLE_ROLES[row.type] ? "user" : "tool",
-        estimatedTokens:
-          row.type === "PLANNER_RESPONSE"
-            ? estimateAssistantRowTokens(row)
-            : estimateFieldTokens(row.content),
-        lineCount: shared.countLines(capped.content),
-        truncated:
-          capped.truncated ||
-          (Array.isArray(row.truncated_fields) && row.truncated_fields.length > 0),
-        source: useFull ? "acp-transcript-full" : "acp-transcript",
-        sessionKey: chain.sessionKey,
-        previewKind: kind.previewKind,
-        ...(kind.language ? { language: kind.language } : {}),
-        content: capped.content,
-      };
+      return shared.projectItemBody(
+        {
+          itemId: opts.itemId,
+          title: ROW_TITLES[row.type] ?? row.type,
+          step: matched.step,
+          category: matched.category,
+          estimatedTokens:
+            row.type === "PLANNER_RESPONSE"
+              ? estimateAssistantRowTokens(row)
+              : estimateFieldTokens(row.content),
+          source: useFull ? "acp-transcript-full" : "acp-transcript",
+          sessionKey: chain.sessionKey,
+        },
+        formattedBody,
+        Array.isArray(row.truncated_fields) && row.truncated_fields.length > 0,
+      );
     });
   } catch (error) {
     if (error instanceof RangeError && error.message === "Step out of range") throw error;

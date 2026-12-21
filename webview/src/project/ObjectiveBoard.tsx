@@ -102,7 +102,6 @@ export function ObjectiveBoard({
   links,
   onOpenSession,
   onOpenIssue,
-  onAskLead,
   onArchive,
   onSeal,
   onDelete,
@@ -115,7 +114,6 @@ export function ObjectiveBoard({
   links: (children: ReactNode) => ReactNode;
   onOpenSession: (workspaceId: string) => void;
   onOpenIssue: (id: string) => void;
-  onAskLead: ((objectiveId: string) => void) | null;
   onArchive?: (archived: boolean) => void;
   onSeal?: () => void;
   onDelete: () => void;
@@ -255,7 +253,6 @@ export function ObjectiveBoard({
             onClose={() => setSelected(null)}
             onOpenSession={onOpenSession}
             onOpenIssue={onOpenIssue}
-            onAskLead={sealed ? null : onAskLead}
           />,
         )}
     </div>

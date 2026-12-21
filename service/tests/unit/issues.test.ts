@@ -8,6 +8,7 @@ import {
   type IssueModule,
 } from "../../src/project/issues";
 import type { IssuePatch } from "../../src/project/issue-board";
+import { dispatchPanelTool } from "../../src/session/panel-dispatch";
 import { tmpDir } from "./projectHarness";
 import { setupLeadProject, withProjectWatchClock } from "./helpers/project-scenarios";
 
@@ -151,7 +152,7 @@ describe("issue tools", () => {
   });
 
   it("change an issue where it is, move it to another module, and refuse a bad batch whole", async () => {
-    const { writeIssues, leadTool, file: moduleFile } = await withModule();
+    const { lead, manager, writeIssues, leadTool, file: moduleFile } = await withModule();
     await writeIssues(
       { id: "a#1", module: "hosting", group: "chain", text: "first" },
       { id: "a#2", module: "hosting", group: "chain", text: "second" },
@@ -175,6 +176,27 @@ describe("issue tools", () => {
       "over the 1000 the board takes",
     );
     expect(fs.readFileSync(file, "utf-8")).toBe(before);
+    const tools = manager.toolsFor(lead);
+    for (const invalid of [{ unknown: true }, { evidence: "no" }]) {
+      expect(
+        await dispatchPanelTool(
+          tools,
+          {
+            kind: "call",
+            callId: "issue-batch",
+            name: "write_issues",
+            params: {
+              issues: [
+                { id: "a#1", text: "changed" },
+                { id: "a#2", ...invalid },
+              ],
+            },
+          },
+          new AbortController().signal,
+        ),
+      ).toMatchObject({ isError: true });
+      expect(fs.readFileSync(file, "utf-8")).toBe(before);
+    }
   });
 
   it("close fixed issues by deleting them, their text in the result", async () => {

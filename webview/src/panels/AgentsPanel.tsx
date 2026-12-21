@@ -11,10 +11,17 @@ import {
   usableModels,
 } from "../workspace/models";
 import { EffortSelect, effortOf, selectableLevels } from "../workspace/EffortSelect";
-import { agentNameColor, agentState, stateLabel } from "../workspace/agents";
+import {
+  agentNameColor,
+  agentState,
+  DEFAULT_BRANCH,
+  sessionName,
+  sessionState,
+  sessionWork,
+  stateLabel,
+} from "../workspace/agents";
 import { formatRelative, formatRunTime, formatTokens, formatTokensPerSecond } from "../ui/format";
 import { usePanelT, type PanelMessageKey } from "../ui/i18n/panels";
-import { DEFAULT_BRANCH, sessionName, sessionState, sessionWork } from "./scope";
 import {
   AgentTasks,
   hasWork,
@@ -226,8 +233,10 @@ function SessionCard({
               <span className={`ap-brief-meta as-${agentState(a)}`}>{brief(a, connected, t)}</span>
             </span>
           ))}
-          {tasks > 0 && <span className="ap-brief-tasks">{tasksTag(w, t)}</span>}
-          {canStop && <span className="ap-actions">{canStop && stop}</span>}
+          {tasks > 0 && (
+            <span className="ap-brief-tasks">{t("inBackgroundCount", { count: tasks })}</span>
+          )}
+          {canStop && <span className="ap-actions">{stop}</span>}
         </div>
       )}
       {awaitsPrompt && (
@@ -361,12 +370,6 @@ function brief(a: AgentInfo, connected: boolean, t: ReturnType<typeof usePanelT>
   return a.context ? formatTokens(a.context.tokens) : a.context === null ? t("contextUnknown") : "";
 }
 
-// A folded card's background work: how much runs.
-function tasksTag(w: Workspace, t: ReturnType<typeof usePanelT>): string {
-  const running = w.agents.reduce((n, a) => n + outstandingBackgroundTasks(a).length, 0);
-  return running > 0 ? t("inBackgroundCount", { count: running }) : "";
-}
-
 function AgentActions({
   name,
   choose,
@@ -485,7 +488,7 @@ function AgentRow({
           basis: t(speed.basis === "decode" ? "outputSpeedBasisDecode" : "outputSpeedBasisModel"),
         })
       : undefined;
-  const bg = outstandingBackgroundTasks(a);
+  const hiddenTasks = archived || readOnly ? outstandingBackgroundTasks(a).length : 0;
   const { backend, allowOtherBackend, ids } = switchable(a, models, codexAuth);
   const modelOptions = modelLabels(ids);
   const showCodexSetup =
@@ -607,26 +610,19 @@ function AgentRow({
               )}
             </span>
           </div>
-          {(detail || bg.length > 0) && (
+          {(detail || hiddenTasks > 0) && (
             <div className="ap-agent-state">
               <div className="ap-agent-state">
                 {detail}
-                {bg.length > 0 &&
+                {hiddenTasks > 0 &&
                   state !== "waiting" &&
-                  `${detail ? t("listSeparator") : ""}${t("inBackgroundCount", { count: bg.length })}`}
+                  `${detail ? t("listSeparator") : ""}${t("inBackgroundCount", { count: hiddenTasks })}`}
               </div>
             </div>
           )}
           {a.goal && (
             <div className="ap-goal" title={a.goal}>
               🎯 {a.goal}
-            </div>
-          )}
-          {a.handoff && (
-            <div className="ap-handoff-chip" title={t("handoffSeedTitle")}>
-              {t(a.handoff.turnCount === 1 ? "handoffSeed" : "handoffSeedMany", {
-                count: a.handoff.turnCount,
-              })}
             </div>
           )}
         </div>

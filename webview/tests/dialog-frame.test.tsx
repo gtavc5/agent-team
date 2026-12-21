@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { DialogFrame } from "../src/workspace/DialogFrame";
 import { UiDialogModal } from "../src/workspace/UiDialogModal";
@@ -98,10 +98,11 @@ it("restores a multi-question draft on remount, submits structured answers and d
   );
   const first = render(modal);
   fireEvent.click(screen.getByLabelText("Beta"));
-  fireEvent.click(screen.getByLabelText("Gamma"));
-  fireEvent.click(screen.getByLabelText("Delta"));
-  fireEvent.click(screen.getByLabelText("Other"));
-  fireEvent.change(screen.getByLabelText("Other response"), { target: { value: "Another" } });
+  const twoGroup = within(screen.getByRole("group", { name: "Choose several" }));
+  fireEvent.click(twoGroup.getByLabelText("Gamma"));
+  fireEvent.click(twoGroup.getByLabelText("Delta"));
+  fireEvent.click(twoGroup.getByLabelText("Other"));
+  fireEvent.change(twoGroup.getByLabelText("Other response"), { target: { value: "Another" } });
   first.unmount();
   render(modal);
   fireEvent.click(screen.getByText("Stop turn"));
@@ -114,6 +115,46 @@ it("restores a multi-question draft on remount, submits structured answers and d
     answers: [
       { id: "one", selected: ["Beta"] },
       { id: "two", selected: ["Gamma", "Delta"], other: "Another" },
+    ],
+  });
+});
+
+it("renders Other by default on optioned questions, submits it, and hides Other when isOther is false", () => {
+  const dialog: UiDialogRequest = {
+    ...makeDialog("default-other"),
+    method: "questions",
+    questions: [
+      { id: "default", question: "Default other", options: [{ label: "Yes" }, { label: "No" }] },
+      {
+        id: "locked",
+        question: "Closed choice",
+        isOther: false,
+        options: [{ label: "Proceed" }, { label: "Abort" }],
+      },
+    ],
+  };
+  const respond = vi.fn(() => true);
+  render(
+    <UiDialogModal onDraftChange={vi.fn()} dialog={dialog} onRespond={respond} onStop={vi.fn()} />,
+  );
+
+  const defaultGroup = within(screen.getByRole("group", { name: "Default other" }));
+  const lockedGroup = within(screen.getByRole("group", { name: "Closed choice" }));
+
+  expect(defaultGroup.getByLabelText("Other")).toBeTruthy();
+  expect(lockedGroup.queryByLabelText("Other")).toBeNull();
+
+  fireEvent.click(defaultGroup.getByLabelText("Other"));
+  fireEvent.change(defaultGroup.getByLabelText("Other response"), {
+    target: { value: "Custom choice" },
+  });
+  fireEvent.click(lockedGroup.getByLabelText("Proceed"));
+  fireEvent.click(screen.getByText("Submit"));
+
+  expect(respond).toHaveBeenCalledExactlyOnceWith(dialog, {
+    answers: [
+      { id: "default", selected: [], other: "Custom choice" },
+      { id: "locked", selected: ["Proceed"] },
     ],
   });
 });

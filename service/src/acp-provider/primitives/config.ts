@@ -1,7 +1,7 @@
 import * as path from "node:path";
-import { readJson, writeAtomicJson } from "../storage/atomic-write";
-import { expandHome, hostPaths } from "../storage/host-paths";
-import { acpProfileLayout, ensurePrivateDir } from "../storage/layout";
+import { readJson } from "../../storage/atomic-write";
+import { expandHome, hostPaths } from "../../storage/host-paths";
+import { acpProfileLayout, ensurePrivateDir } from "../../storage/layout";
 import { MAX_CONTEXT_WINDOW, MAX_OUTPUT_TOKENS } from "./models";
 
 export type PermissionMode = "default" | "auto_edit" | "yolo";
@@ -90,15 +90,11 @@ function parseToolNames(value: unknown): string[] {
   ];
 }
 
-export function saveToolActivityMode(mode: ToolActivityMode, file = resolveConfigPath()): void {
-  writeAtomicJson(file, { ...readConfig(file), toolActivity: mode });
-}
-
-export function isPermissionMode(value: unknown): value is PermissionMode {
+function isPermissionMode(value: unknown): value is PermissionMode {
   return value === "default" || value === "auto_edit" || value === "yolo";
 }
 
-export function isToolActivityMode(value: unknown): value is ToolActivityMode {
+function isToolActivityMode(value: unknown): value is ToolActivityMode {
   return value === "off" || value === "compact" || value === "full";
 }
 

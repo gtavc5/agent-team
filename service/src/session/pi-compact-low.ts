@@ -7,14 +7,14 @@ import {
   SettingsManager,
   type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
-import { ACP } from "../acp-provider/constants";
+import { providerCapabilities } from "./acp/capabilities";
 import { replayTextTokens } from "./pi-token-estimate";
-import { row } from "./pi-values";
+import { row } from "./lf-json";
 
 export default function piCompactLow(pi: ExtensionAPI) {
   pi.on("session_before_compact", async (event, ctx) => {
     const { model, modelRegistry } = ctx;
-    if (!model || model.provider === ACP) return;
+    if (!model || providerCapabilities(model.provider).ownsCompaction) return;
     const { preparation, branchEntries, customInstructions, signal } = event;
     try {
       // Pi skips file details from hook-generated summaries on the next compaction.

@@ -6,6 +6,18 @@ import { pathToFileURL } from "node:url";
 import { InvalidRegularFile, rejectRawDotSegments } from "./layout";
 import { PRIVATE_DIR_MODE, PRIVATE_FILE_MODE } from "./layout";
 export { InvalidRegularFile, rejectRawDotSegments };
+// Optional inputs and best-effort evidence have no value when decoding fails.
+export function optional<T, R = undefined>(
+  read: () => T,
+  onError?: (error: NodeJS.ErrnoException) => R,
+) {
+  try {
+    return read();
+  } catch (error) {
+    return onError?.(error as NodeJS.ErrnoException);
+  }
+}
+
 export class IncompleteRegularReadError extends Error {
   name = "IncompleteRegularReadError";
 }

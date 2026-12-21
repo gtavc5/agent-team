@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { fireEvent, within, act } from "@testing-library/react";
-import { scopeSessions, scopeSummary } from "../src/panels/scope";
+import { scopeSessions, scopeSummary } from "../src/workspace/agents";
 import type { AgentInfo, ModelOption, Objective, Project, Workspace } from "../src/domain/client";
 import { renderAgents } from "./helpers/agentsPanel";
 import { agent as makeAgent, message, newMessageFrame } from "./helpers/fixtures";
@@ -48,15 +48,9 @@ describe("panel scope", () => {
 });
 
 describe("AgentsPanel", () => {
-  const panel = () => {
-    const view = renderAgents([lead, w1, w2], { project, activeWsId: "w1" });
-    const card = (name: string) =>
-      view.container.querySelector<HTMLElement>(`[aria-label="${name}"]`)!;
-    return { ...view, leadCard: card("clice · lead"), modules: card("modules") };
-  };
-
-  it("shows each session with where it works, what it works on and its agents", () => {
-    const { modules } = panel();
+  it("shows the active worker's checkout, task and context", () => {
+    const { container } = renderAgents([lead, w1, w2], { project, activeWsId: w1.id });
+    const modules = container.querySelector<HTMLElement>('[aria-label="modules"]')!;
     expect(scopeSummary([lead, w1, w2], project)).toBe("clice — 2 sessions, 1 working");
     for (const text of [
       "feat/modules",
@@ -75,34 +69,7 @@ describe("AgentsPanel", () => {
     );
     expect(modules.className).toContain("active");
   });
-
-  it("does not offer Stop or Archive on the idle lead card", () => {
-    const { leadCard } = panel();
-    expect(within(leadCard).queryByRole("button", { name: "Stop" })).toBeNull();
-    // A lead goes with its project.
-    expect(within(leadCard).queryByRole("button", { name: "Archive" })).toBeNull();
-  });
-
-  it("switches whether a session reports to the lead, the lead having no switch", () => {
-    const { leadCard, modules, actions: a } = panel();
-    expect(leadCard.querySelector(".report-switch")).toBeNull();
-    const own = modules.querySelector(".ap-session-foot .report-switch")!;
-    expect(own.textContent).toBe("Reports to lead");
-    fireEvent.click(own);
-    expect(a.onSetReporting).toHaveBeenCalledWith("w1", false);
-  });
-
-  it("keeps archived sessions folded away, restorable", () => {
-    const { container, actions: a } = panel();
-    const archived = container.querySelector<HTMLDetailsElement>(".ap-archived")!;
-    expect(archived.open).toBe(false);
-    fireEvent.click(within(archived).getByText("Archived (1)"));
-    expect(archived.open).toBe(true);
-    fireEvent.click(within(archived).getByText("Restore"));
-    expect(a.onRestore).toHaveBeenCalledWith("w2");
-  });
 });
-
 describe("the agents panel in the app", () => {
   beforeEach(stubAppSocket);
   afterEach(() => vi.unstubAllGlobals());

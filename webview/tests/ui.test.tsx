@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, fireEvent } from "@testing-library/react";
-import { EventItem, BannerItem } from "../src/chat/messages";
+import { imageDownloadLink } from "../src/ui/downloadUrl";
+import { MessageItem, EventItem, BannerItem } from "../src/chat/messages";
 import { StreamSilence } from "../src/sidebar/StreamSilence";
 import { subagentEvent, workspace } from "./helpers/fixtures";
 import { ConfirmDialog } from "../src/workspace/dialogs";
@@ -140,6 +141,7 @@ it("keeps ACP background tool notifications out of streamed and restored prose",
   const after = "比为 `1:1`。";
   const activity = ev("thinking", {
     content: "\n[Antigravity tool: Running view_file — in_progress]\n",
+    backgroundToolActivity: true,
     durationMs: 65,
     contentOffset: before.length,
   });
@@ -167,6 +169,7 @@ it("keeps background activity after its prose when a child finishes on an earlie
     ev("tool_use", { toolName: "Read", content: "Read", contentOffset: 2 }),
     ev("thinking", {
       content: "[Antigravity tool: Running view_file — in_progress]",
+      backgroundToolActivity: true,
       contentOffset: 3,
     }),
     { ...subagentEvent("subagent_done", "child", { status: "completed" }), contentOffset: 4 },
@@ -182,6 +185,31 @@ describe("streaming turn footer", () => {
   const msg = (over?: Partial<Message>) => streaming("m1", over);
   const view = (fields: Partial<Message>) => viewMessage(msg(fields));
   const footer = (c: HTMLElement) => c.querySelector(".turn-footer");
+  it("keeps tool time in sync until the call or its turn ends", () => {
+    const call = {
+      kind: "tool_use",
+      toolName: "Cursor",
+      content: "**Cursor** waiting",
+      startedAt: Date.now() - 37_000,
+    };
+    const msg = turn("m", { status: "streaming", events: [call] });
+    const { container, rerender } = render(viewMessage(msg));
+    const elapsed = () =>
+      [".turn-footer", ".event-time"].map((s) => container.querySelector(s)?.textContent);
+    expect(elapsed()).toEqual(["Cursor 37s", undefined]);
+    fireEvent.click(container.querySelector(".step-header")!);
+    expect(elapsed()).toEqual(["Cursor 37s", "37s"]);
+    advanceTime(25_000);
+    expect(elapsed()).toEqual(["Cursor 1m 2s", "1m 2s"]);
+    rerender(<MessageItem msg={msg} agents={[{ ...agent, activity: "Bash 40s" }]} />);
+    expect(elapsed()).toEqual(["Bash 40s", "1m 2s"]);
+    const ended = { ...call, toolResult: "done", durationMs: 63_000 };
+    rerender(viewMessage({ ...msg, events: [ended] }));
+    expect(elapsed()).toEqual([undefined, "1m 3s"]);
+    rerender(viewMessage({ ...msg, status: "done" }));
+    expect(container.querySelector(".event-row")).not.toBeNull();
+    expect(elapsed()).toEqual([undefined, undefined]);
+  });
   it("keeps the older qualifying parallel call visible until the new one qualifies", () => {
     const first = { ...readAtStart, toolUseId: "read", startedAt: Date.now() - 4000 };
     const second = ev("tool_use", { toolName: "Bash", toolUseId: "bash", startedAt: Date.now() });
@@ -566,4 +594,18 @@ describe("reply workflow scripts", () => {
     view.rerender(viewMessage({ ...live, status: "done" }));
     expect(view.getByText(/documented example/)).toBeTruthy();
   });
+});
+
+it.each([
+  ["shot.png", "Screenshot", "Screenshot.png"],
+  ["shot.png", ".capture", ".capture.png"],
+  ["shot.png?name=", "Screenshot", "Screenshot.png"],
+  ["shot.png", "night.jpg", "night.jpg"],
+  ["shot.png?name=original.png", "Screenshot", "original.png"],
+])("keeps the download name for %s and %s", (file, suggestion, name) => {
+  const link = imageDownloadLink("/uploads/" + file, suggestion)!;
+  expect(link.download).toBe(name);
+  const url = new URL(link.href, document.baseURI);
+  expect(url.pathname).toBe("/uploads/shot.png");
+  expect(Object.fromEntries(url.searchParams)).toEqual({ name, download: "1" });
 });

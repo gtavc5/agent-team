@@ -12,10 +12,15 @@ import {
   type SessionNotification,
 } from "@agentclientprotocol/sdk/unstable";
 
-import { PACKAGE_VERSION } from "../constants";
-import { loadConfig } from "../config";
+import { PACKAGE_VERSION } from "../primitives/constants";
+import { loadConfig } from "../primitives/config";
 import { boundedNdjsonStream } from "./bounded-stream";
-import { abortError, AntigravityAcpError, AcpOperationTimeoutError, redact } from "./errors";
+import {
+  abortError,
+  AntigravityAcpError,
+  AcpOperationTimeoutError,
+  redact,
+} from "../primitives/errors";
 import { AntigravityProcess, type AntigravityProcessOptions } from "./process";
 import { PromptWatchdog } from "./prompt-watchdog";
 import { AcpDiagnostics, type AcpOperation, type BindingSetup } from "./diagnostics";
@@ -257,6 +262,8 @@ export class AntigravityAcpConnection {
       ),
       signal,
     );
+    if (response && "sessionId" in response && response.sessionId !== sessionId)
+      throw new AntigravityAcpError("protocol", "Antigravity restored a different session");
     return this.updateSessionState(sessionId, response);
   }
 
@@ -275,6 +282,8 @@ export class AntigravityAcpConnection {
       ),
       signal,
     );
+    if (response && "sessionId" in response && response.sessionId !== sessionId)
+      throw new AntigravityAcpError("protocol", "Antigravity restored a different session");
     return this.updateSessionState(sessionId, response);
   }
 
@@ -345,9 +354,13 @@ export class AntigravityAcpConnection {
     return this.watchdogs.get(sessionId)?.hold() ?? (() => undefined);
   }
 
-  async prompt(request: PromptRequest, signal?: AbortSignal): Promise<PromptResponse> {
+  async prompt(
+    request: PromptRequest,
+    signal?: AbortSignal,
+    onRetryStatus?: (status: string | undefined) => void,
+  ): Promise<PromptResponse> {
     if (signal?.aborted) throw abortError();
-    const pending = this.withProgressWatchdog(request);
+    const pending = this.withProgressWatchdog(request, onRetryStatus);
     if (!signal) return pending;
 
     return new Promise<PromptResponse>((resolve, reject) => {
@@ -481,7 +494,10 @@ export class AntigravityAcpConnection {
     });
   }
 
-  private async withProgressWatchdog(request: PromptRequest): Promise<PromptResponse> {
+  private async withProgressWatchdog(
+    request: PromptRequest,
+    onRetryStatus?: (status: string | undefined) => void,
+  ): Promise<PromptResponse> {
     if (this.watchdogs.has(request.sessionId)) {
       throw new AntigravityAcpError(
         "invalid_input",
@@ -515,7 +531,7 @@ export class AntigravityAcpConnection {
         }),
       );
       void this.close().catch(() => undefined);
-    });
+    }, onRetryStatus);
     this.watchdogs.set(request.sessionId, watchdog);
     this.exhaustion.set(request.sessionId, exhaustion);
     watchdog.arm();

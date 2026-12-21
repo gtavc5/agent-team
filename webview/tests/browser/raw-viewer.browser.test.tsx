@@ -1,7 +1,9 @@
-import { fireEvent } from "@testing-library/react";
-import { afterEach, expect, it, vi } from "vitest";
+import { fireEvent, render } from "@testing-library/react";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { cdp, page, userEvent } from "vitest/browser";
 import type {} from "@vitest/browser-playwright";
+import { MdBlock } from "../../src/chat/markdown";
+import { MessageItem } from "../../src/chat/messages";
 import { initFrame } from "../fakeSocket";
 import {
   box,
@@ -50,7 +52,7 @@ afterEach(async () => {
 });
 
 function bootMessage(json: string, extra: ReturnType<typeof message>[] = []) {
-  const { sock } = mountSocketApp(room.id, initFrame([room]));
+  const { sock } = mountSocketApp(room.id, initFrame([room, workspace("Other room")]));
   socketReceiver(sock).historyPage(
     room.id,
     [
@@ -189,6 +191,20 @@ it.each([
   expect(panel.inert).toBe(false);
   expectUnchanged();
   await expect.element(opener).toHaveFocus();
+  if (dock === "0") return;
+  await opener.click();
+  await button("Changes").click();
+  await expect.element(raw).not.toBeInTheDocument();
+  expectUnchanged();
+  await opener.click();
+  await button("Files").click();
+  await expect.element(raw).not.toBeInTheDocument();
+  await expect.element(page.getByRole("complementary", { name: "Files" })).toBeVisible();
+  await opener.click();
+  await page.getByText("Other room", { exact: true }).click();
+  await expect.element(raw).not.toBeInTheDocument();
+  await page.getByText(room.name, { exact: true }).click();
+  await expect.element(raw).not.toBeInTheDocument();
 });
 
 it("renders 30,474 lines of formatted JSON and 874 KB single-line JSON responsively", async () => {
@@ -238,6 +254,83 @@ it("renders 30,474 lines of formatted JSON and 874 KB single-line JSON responsiv
   pre.dispatchEvent(copy);
   expect(copy.defaultPrevented).toBe(true);
   expect(clipboardData.getData("text/plain")).toBe(minified.slice(boundary - 21, boundary + 37));
+});
+
+it("copies the selected raw block and the standalone text fallback through Chromium", async () => {
+  await themedViewport(1280, 800, "light");
+  const browser = cdp();
+  const { targetInfo } = await browser.send("Target.getTargetInfo");
+  const clipboardPermission = (
+    name: "clipboard-read" | "clipboard-write",
+    setting: "granted" | "prompt",
+  ) =>
+    browser.send("Browser.setPermission", {
+      permission: { name },
+      setting,
+      origin: window.location.origin,
+      browserContextId: targetInfo.browserContextId,
+    });
+  onTestFinished(async () => {
+    await clipboardPermission("clipboard-read", "prompt");
+    await clipboardPermission("clipboard-write", "prompt");
+  });
+  await clipboardPermission("clipboard-read", "granted");
+  await clipboardPermission("clipboard-write", "granted");
+
+  const raw = `{\n"result": "${"x".repeat(30 * 1024)}"\n}`;
+  const other = "a long plain-text line\n".repeat(1600) + "end  ";
+  const { sock } = mountSocketApp(room.id, initFrame([room]));
+  const recv = socketReceiver(sock);
+  const report = message("report", {
+    agentId: "a",
+    status: "streaming",
+    content: `Report.\n\n\`\`\`json\n${raw}`,
+  });
+  recv.historyPage(room.id, [report], { hasMore: false });
+  const row = page.elementLocator(get("#msg-report"));
+  await expect.element(row.getByText(/streaming/i)).toBeVisible();
+  expect(row.element().querySelector("button.raw-excerpt-btn")).toBeNull();
+  recv.receive({
+    type: "message_done",
+    workspaceId: room.id,
+    messageId: report.id,
+    status: "done",
+    content: `${report.content}\n\`\`\`\n\n\`\`\`text\n${other}\n\`\`\``,
+  });
+
+  const openers = row.element().querySelectorAll("button.raw-excerpt-btn");
+  expect(openers).toHaveLength(2);
+  await page.elementLocator(openers[0]).click();
+  const viewer = rawPanel();
+  const time = get(".message-time", row.element()).textContent;
+  const author = room.agents[0].name;
+  expect(get(".side-panel-sub", viewer.element()).textContent).toBe(
+    `${author} · ${time} · 3 lines · 30.0 KB`,
+  );
+  await button("Copy", viewer).click();
+  await expect.element(button("Copied", viewer)).toBeVisible();
+  expect(await navigator.clipboard.readText()).toBe(raw);
+
+  cleanupSocketApp();
+  const { container, unmount } = render(<MdBlock>{`\`\`\`text\n${other}\n\`\`\``}</MdBlock>);
+  expect(container.querySelector(".raw-excerpt-btn")).toBeNull();
+  const block = page.elementLocator(container);
+  await button("Copy", block).click();
+  await expect.element(button("Copied", block)).toBeVisible();
+  expect(await navigator.clipboard.readText()).toBe(other);
+  unmount();
+
+  const compact = "## Heading\r\n\r\n* item  \r\n";
+  const reply = render(
+    <MessageItem msg={message("compact", { content: compact })} agents={[]} compact />,
+  );
+  const compactRow = page.elementLocator(reply.container);
+  await button("Copy message", compactRow).click();
+  await expect.element(button("Copied", compactRow)).toBeVisible();
+  // The platform clipboard may normalize line endings.
+  expect((await navigator.clipboard.readText()).replace(/\r\n/g, "\n")).toBe(
+    compact.replace(/\r\n/g, "\n"),
+  );
 });
 
 function backgrounds(element: Element) {
@@ -297,6 +390,11 @@ it.each([
       expect(rect.right).toBeLessThanOrEqual(innerWidth);
     }
     expectNoHorizontalOverflow(0, document.documentElement);
+    if (!mobile) {
+      opener.remove();
+      await userEvent.keyboard("{Escape}");
+      await expect.element(page.elementLocator(get("#msg-incident"))).toHaveFocus();
+    }
   },
 );
 

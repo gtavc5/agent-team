@@ -6,10 +6,10 @@ import type {
 } from "@agentclientprotocol/sdk/unstable";
 import { z } from "zod";
 
-import { splitEffortSuffix, type AcpModelInfo } from "../models";
-import { AntigravityAcpError } from "./errors";
+import { splitEffortSuffix, type AcpModelInfo } from "../primitives/models";
+import { AntigravityAcpError } from "../primitives/errors";
 
-export type { AcpModelInfo } from "../models";
+export type { AcpModelInfo } from "../primitives/models";
 
 export interface SessionState {
   modes?: SessionModeState | null;

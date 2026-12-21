@@ -1,9 +1,17 @@
-import type {
-  SessionContextItemBody,
-  SessionContextResponse,
-  SessionContextStep,
+import {
+  CONTEXT_CATEGORY_IDS,
+  CONTEXT_EPOCH_BACKENDS,
+  CONTEXT_ITEM_SOURCES,
+  CONTEXT_PREVIEW_KINDS,
+  CONTEXT_SOURCE_KINDS,
+  CONTEXT_STATUSES,
+  CONTEXT_STEP_EVENTS,
+  CONTEXT_TIMING_BASES,
+  CONTEXT_TIMING_MODES,
+  type SessionContextItemBody,
+  type SessionContextResponse,
+  type SessionContextStep,
 } from "../../../../shared/session-context";
-import { CATEGORY_ID_SET, STEP_EVENT_SET } from "./helpers";
 
 export type AbortControllerRef = { current: AbortController | null };
 
@@ -40,22 +48,15 @@ const hasValidFields = (
   predicate: (value: unknown) => boolean,
 ): boolean => keys.every((key) => predicate(record[key]));
 
-const VALID_STATUSES = new Set(["ok", "fallback", "unavailable"]);
-const VALID_SOURCES = new Set([
-  "pi",
-  "acp-transcript",
-  "acp-usage-fallback",
-  "codex",
-  "codex-usage-fallback",
-  "none",
-]);
-const VALID_PREVIEW_KINDS = new Set(["text", "diff", "code"]);
-const VALID_ITEM_SOURCES = new Set([
-  "pi-session",
-  "codex-rollout",
-  "acp-transcript-full",
-  "acp-transcript",
-]);
+const VALID_STATUSES = new Set<unknown>(CONTEXT_STATUSES);
+const VALID_SOURCES = new Set<unknown>(CONTEXT_SOURCE_KINDS);
+const VALID_PREVIEW_KINDS = new Set<unknown>(CONTEXT_PREVIEW_KINDS);
+const VALID_ITEM_SOURCES = new Set<unknown>(CONTEXT_ITEM_SOURCES);
+const VALID_EPOCH_BACKENDS = new Set<unknown>(CONTEXT_EPOCH_BACKENDS);
+const VALID_STEP_EVENTS = new Set<unknown>(CONTEXT_STEP_EVENTS);
+const VALID_CATEGORY_IDS = new Set<unknown>(CONTEXT_CATEGORY_IDS);
+const VALID_TIMING_MODES = new Set<unknown>(CONTEXT_TIMING_MODES);
+const VALID_TIMING_BASES = new Set<unknown>(CONTEXT_TIMING_BASES);
 const STEP_NULLABLE_NUMBER_KEYS = ["timestamp", "promptTokens", "deltaTokens", "durationMs"];
 const STEP_STRING_KEYS = ["userSummary", "toolSummary", "replySummary"];
 
@@ -74,7 +75,7 @@ export function isValidSessionContextResponse(body: unknown): body is SessionCon
   const { timeline, summary, timing, browser } = body;
   if (!isRecord(timeline) || !isRecord(summary) || !isRecord(timing)) return false;
   if (!Array.isArray(body.agents) || !Array.isArray(timeline.steps)) return false;
-  if (!VALID_STATUSES.has(body.status as string) || !VALID_SOURCES.has(body.sourceKind as string)) {
+  if (!VALID_STATUSES.has(body.status) || !VALID_SOURCES.has(body.sourceKind)) {
     return false;
   }
   if (
@@ -98,7 +99,7 @@ export function isValidSessionContextResponse(body: unknown): body is SessionCon
         isString(epoch.id) &&
         epoch.id.length > 0 &&
         isBoolean(epoch.current) &&
-        (epoch.backend === "pi" || epoch.backend === "codex") &&
+        VALID_EPOCH_BACKENDS.has(epoch.backend) &&
         isStringOrNull(epoch.model) &&
         isNumberOrNull(epoch.clearedAt) &&
         isNumberOrNull(epoch.lastPromptTokens),
@@ -126,7 +127,7 @@ export function isValidSessionContextResponse(body: unknown): body is SessionCon
       return false;
     }
     if (!isStringOrNull(step.toolName) || !isFiniteNumber(step.unestimatedTokens)) return false;
-    if (!(step.event === null || STEP_EVENT_SET.has(step.event as string))) return false;
+    if (!(step.event === null || VALID_STEP_EVENTS.has(step.event))) return false;
     if (!Array.isArray(step.categories)) return false;
     if (
       !step.categories.every((category) => isRecord(category) && isFiniteNumber(category.tokens))
@@ -136,9 +137,8 @@ export function isValidSessionContextResponse(body: unknown): body is SessionCon
   }
   if (
     !isBoolean(timing.available) ||
-    !["3-part", "2-part", "none"].includes(timing.mode as string) ||
-    (timing.basis !== undefined &&
-      !["active", "elapsed", "partial"].includes(timing.basis as string))
+    !VALID_TIMING_MODES.has(timing.mode) ||
+    (timing.basis !== undefined && !VALID_TIMING_BASES.has(timing.basis))
   ) {
     return false;
   }
@@ -167,7 +167,7 @@ export function isValidSessionContextResponse(body: unknown): body is SessionCon
     browser.categories.every(
       (category) =>
         isRecord(category) &&
-        CATEGORY_ID_SET.has(category.id as string) &&
+        VALID_CATEGORY_IDS.has(category.id) &&
         isString(category.name) &&
         isFiniteNumber(category.estimatedTokens) &&
         isBoolean(category.recorded) &&
@@ -191,7 +191,7 @@ export function isValidSessionContextResponse(body: unknown): body is SessionCon
 export function isValidSessionContextItemBody(body: unknown): body is SessionContextItemBody {
   if (!isRecord(body) || !isString(body.itemId) || !body.itemId.length) return false;
   if (!isString(body.title) || !isString(body.content) || !isFiniteNumber(body.step)) return false;
-  if (!CATEGORY_ID_SET.has(body.category as string)) return false;
+  if (!VALID_CATEGORY_IDS.has(body.category)) return false;
   if (
     !hasValidFields(body, ["estimatedTokens", "lineCount"], isFiniteNumber) ||
     !isBoolean(body.truncated)
@@ -199,8 +199,8 @@ export function isValidSessionContextItemBody(body: unknown): body is SessionCon
     return false;
   }
   return (
-    VALID_ITEM_SOURCES.has(body.source as string) &&
-    VALID_PREVIEW_KINDS.has(body.previewKind as string) &&
+    VALID_ITEM_SOURCES.has(body.source) &&
+    VALID_PREVIEW_KINDS.has(body.previewKind) &&
     (body.language === undefined || isString(body.language)) &&
     isOptionalStringOrNull(body.sessionKey)
   );

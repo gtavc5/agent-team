@@ -4,10 +4,8 @@ import * as path from "path";
 import { Worker } from "worker_threads";
 import {
   answer,
-  bestLineTermMatch,
   HistoryIndex,
   matchesNameToken,
-  parseQueryClauses,
   queryClauses,
   querySql,
   type EntryInfo,
@@ -263,47 +261,4 @@ export class HistoryService {
     }
     this.waiting.clear();
   }
-}
-
-import type { SearchHit } from "../../../shared/workspace-types";
-export type { SearchHit };
-
-const SNIPPET_BEFORE = 24;
-const SNIPPET_AFTER = 56;
-
-export async function sidebarHits(
-  history: HistoryService,
-  query: string,
-  sessions: NamedSession[],
-  limit: number,
-): Promise<SearchHit[]> {
-  const clauses = parseQueryClauses(query);
-  if (clauses.length === 0) return [];
-  const allTerms = clauses.flat();
-  const names = new Map(sessions.map((s) => [s.id, s.name]));
-  const { hits } = await history.searchNamed(
-    {
-      terms: clauses.length === 1 ? clauses[0] : [],
-      ...(clauses.length > 1 && { clauses }),
-      kinds: ["said"],
-      depth: "main",
-      limit,
-      lines: 1,
-      rank: "relevance",
-    },
-    sessions,
-  );
-  return hits.map((h) => {
-    const line = h.lines[0]?.text ?? "";
-    const at = h.snippetAt ?? bestLineTermMatch(line, allTerms)?.at ?? line.length;
-    const start = Math.max(0, at - SNIPPET_BEFORE);
-    const end = Math.min(line.length, at + SNIPPET_AFTER);
-    return {
-      workspaceId: h.session,
-      workspaceName: names.get(h.session) ?? h.session,
-      messageId: h.message,
-      timestamp: h.ts,
-      snippet: `${start > 0 ? "..." : ""}${line.slice(start, end)}${end < line.length ? "..." : ""}`,
-    };
-  });
 }

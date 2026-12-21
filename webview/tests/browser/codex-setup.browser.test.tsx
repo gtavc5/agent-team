@@ -37,8 +37,8 @@ it.each([1100, 390])(
       "ws",
       initFrame([workspace("ws")], {
         codexAuth: signedOut,
+        models: [pi],
         config: {
-          models: [pi],
           presets: [{ name: "Coder", avatar: "C", color: "#528bff", model: codex.id }],
         },
       }),

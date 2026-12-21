@@ -3,7 +3,7 @@ import type * as http from "node:http";
 import { describe, expect, it } from "vitest";
 import { isChineseLanguage, pickText } from "../../src/config/i18n";
 import { Auth } from "../../src/server/auth";
-import { mergeLocalCommands } from "../../src/server/commands";
+import { commandsForLanguage } from "../../src/workspace/commands";
 import { HostRegistry } from "../../src/session/host";
 import type { SessionConfig } from "../../src/session/types";
 import type { Message } from "../../src/workspace/types";
@@ -107,13 +107,11 @@ describe("service i18n helpers and commands", () => {
   });
 
   it("returns exact English local commands by default and zh-CN when configured", () => {
-    const extra = [{ name: "custom", description: "Custom command", argumentHint: "" }];
-    const en = mergeLocalCommands(extra);
+    const en = commandsForLanguage();
     expect(en.find((c) => c.name === "goal")).toMatchObject({
       description: "Set, show, or clear a Codex goal the agent keeps working toward",
       source: "panel",
     });
-    expect(en.find((c) => c.name === "custom")).toEqual(extra[0]);
     expect(en.find((c) => c.name === "effort")).toMatchObject({
       description: "Show or set the model reasoning effort level",
       source: "panel",
@@ -124,12 +122,11 @@ describe("service i18n helpers and commands", () => {
       source: "panel",
     });
 
-    const zh = mergeLocalCommands(extra, "简体中文");
+    const zh = commandsForLanguage("简体中文");
     expect(zh.find((c) => c.name === "goal")).toMatchObject({
       description: "设置、查看或清除 Codex Agent 持续推进的目标",
       source: "panel",
     });
-    expect(zh.find((c) => c.name === "custom")).toEqual(extra[0]);
     expect(zh.find((c) => c.name === "effort")).toMatchObject({
       description: "查看或设置模型推理强度",
       source: "panel",

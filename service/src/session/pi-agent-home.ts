@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 import { expandHome, hostPaths } from "../storage/host-paths";
 import * as storage from "../storage/layout";
 import { readJson, writeAtomicJson, writeAtomicText } from "../storage/atomic-write";
-import { PI_ACP_PACKAGE } from "../acp-provider/constants";
+import { bundledProvider } from "./acp/capabilities";
 import { packageEntry, manifest } from "./pi-package-entry";
 import {
   DEFAULT_PI_SUBAGENTS_ADVERTISE,
@@ -13,7 +13,8 @@ import {
   type PiSubagentsDelegation,
 } from "../config/config";
 import type { SessionConfig } from "./types";
-import { optional, row } from "./pi-values";
+import { optional } from "../storage/regular";
+import { row } from "./lf-json";
 import { hasDeepSeekCredential } from "./pi-web-research";
 
 export type PiPackageEntry =
@@ -145,7 +146,8 @@ export function discoverLocalPiPackages(
     const entry = raw as PiPackageEntry;
     // Strip any ambient or configured host pi-antigravity-acp-provider package so YAAT loads only
     // its bundled dist/pi-antigravity-acp.mjs without mutating the standalone host Pi home.
-    if (packageName(entry) === PI_ACP_PACKAGE || excluded.has(packageName(entry))) continue;
+    if (packageName(entry) === bundledProvider.packageName || excluded.has(packageName(entry)))
+      continue;
     const packagePath = expandHome(packageSource(entry));
     const file = packagePath.startsWith("npm:")
       ? path.join(dir, "npm", "node_modules", packagePath.slice(4))
@@ -153,7 +155,11 @@ export function discoverLocalPiPackages(
     if (!configured?.length && !fs.existsSync(file)) continue;
     const source = fs.realpathSync.native(file);
     const resolved = typeof entry === "string" ? source : { ...entry, source };
-    if (packageName(resolved) === PI_ACP_PACKAGE || excluded.has(packageName(resolved))) continue;
+    if (
+      packageName(resolved) === bundledProvider.packageName ||
+      excluded.has(packageName(resolved))
+    )
+      continue;
     // Prefer an object entry with extension filters over a bare path string for the same package.
     if (unique.has(source) && typeof unique.get(source) !== "string") continue;
     unique.set(source, resolved);
@@ -167,7 +173,7 @@ export function discoverLocalPiPackages(
     if (packageName(entry) !== "pi-subagents") packages.push(entry);
     else subagents ??= entry;
   }
-  const acpExcluded = excluded.has(PI_ACP_PACKAGE);
+  const acpExcluded = excluded.has(bundledProvider.packageName);
   return {
     packages: packages.concat(subagents ?? []),
     piSubagentsRoot: subagents && bootstrapEntry(subagents) ? packageSource(subagents) : undefined,

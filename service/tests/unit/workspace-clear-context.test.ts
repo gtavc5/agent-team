@@ -319,19 +319,17 @@ describe("Workspace clear context epochs", () => {
     expect(new Set(state.retiredSessions!.map((retired) => retired.id)).size).toBe(15);
   });
 
-  it("extracts bounded tail compaction ACP bindings newest-first without workspace JSONL coupling", () => {
+  it("freezes the bounded ACP segment chain oldest first through the current binding", () => {
     const base = testDirectory("workspace-clear-tail-evidence-");
     const olderAcp = "44444444-4444-4444-8444-444444444444";
     expect(inspectSessionFileEvidence(null)).toEqual({
       materialized: false,
-      previousAcpSessionIds: [],
       acpSessionIds: [],
     });
     const emptyFile = join(base, "empty.jsonl");
     writeFileSync(emptyFile, "");
     expect(inspectSessionFileEvidence(emptyFile)).toEqual({
       materialized: false,
-      previousAcpSessionIds: [],
       acpSessionIds: [],
     });
 
@@ -381,7 +379,7 @@ describe("Workspace clear context epochs", () => {
       {
         sessionId: PI_SID,
         sessionFile: largeFile,
-        acpSessionIds: [PREVIOUS_ACP_SID, olderAcp, ACP_SID],
+        acpSessionIds: [olderAcp, PREVIOUS_ACP_SID, ACP_SID],
       },
     ]);
   });

@@ -18,7 +18,6 @@ export function boardProps(
     sessions: new Map(),
     onClose: action(),
     onOpenSession: action(),
-    onAskLead: action(),
     onRename: action(),
     onDelete: action(),
     ...fields,

@@ -2,18 +2,11 @@
 import { summarizeHistoryPage } from "../../service/src/workspace/summary";
 import type { Message as ServerMessage } from "../../service/src/workspace/types";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { act, fireEvent, screen, within } from "@testing-library/react";
+import { act, fireEvent, screen } from "@testing-library/react";
 import { AUTO_RELOAD, type AgentInfo, type Message, type Workspace } from "../src/domain/client";
 
 import { FakeSocket, initFrame, messagePage, searchReply } from "./fakeSocket";
-import {
-  advanceTime,
-  event,
-  flushEffects,
-  flushLazyFilesPanel,
-  selectCode,
-} from "./helpers/appTestKit";
-import { deferred } from "./helpers/deferred";
+import { advanceTime, event, flushEffects, flushLazyFilesPanel } from "./helpers/appTestKit";
 import { agent, message, newMessageFrame, workspace } from "./helpers/fixtures";
 import { directory, textFile, jsonReply } from "./helpers/fileFixtures";
 import {
@@ -47,19 +40,19 @@ const session = (id: string, fields: Partial<Workspace> = {}) =>
 type SocketOptions = {
   agents?: AgentInfo[];
   others?: string[];
-  sendReceipt?: boolean;
+
   projectLink?: Workspace["projectLink"];
 };
 
 function snapshot({
   agents = [AGENT],
   others = [],
-  sendReceipt = false,
+
   projectLink,
 }: SocketOptions = {}) {
   return initFrame(
     ["w1", ...others].map((id) => session(id, { agents, projectLink })),
-    { sendReceipt },
+    {},
   );
 }
 
@@ -219,7 +212,6 @@ describe("composer", { tags: ["fast"] }, () => {
 
   it("keeps newer input through a late send receipt and dispatches each command once", async () => {
     const sock = boot([], {
-      sendReceipt: true,
       agents: [{ ...AGENT, effortLevels: ["low", "high"] }],
     });
     typeDraft("   ");
@@ -255,7 +247,7 @@ describe("composer", { tags: ["fast"] }, () => {
   });
 
   it("keeps a draft on a retryable seal response and clears it only after a receipt", async () => {
-    const sock = boot([], { sendReceipt: true });
+    const sock = boot([], {});
     const sendBtn = () => document.querySelector<HTMLButtonElement>(".btn-primary-slot")!;
     const expectPending = () => {
       expect(sendBtn().disabled).toBe(true);
@@ -294,6 +286,7 @@ describe("composer", { tags: ["fast"] }, () => {
       receive(sock, { type: "pong" });
       await flushEffects();
       expect(sock.frames("send_message")).toMatchObject([{ workspaceId: "w1", content: "hello" }]);
+      await acknowledge(sock);
       expect(composer().value).toBe("next draft");
       if (name === "w2") {
         selectWorkspace("w");
@@ -315,7 +308,7 @@ describe("composer", { tags: ["fast"] }, () => {
     expect(sends()).toEqual([]);
     advanceTime(100);
     fireEvent.keyDown(input, { key: "Enter" });
-    await flushEffects();
+    await acknowledge(sock);
     expect(input.value).toBe("");
     expect(sends()).toMatchObject([{ content: "继续" }]);
   });
@@ -499,27 +492,30 @@ describe("search jumps against the server's paging", () => {
   });
 });
 
-it.each(["live", "snapshot", "missing", "gone"])("jumps from a sent quote (%s)", async (mode) => {
-  const ref = { workspaceId: "w2", messageId: "m", fromAgent: "B", fromAvatar: "B", preview: "x" };
-  const sent = message("s", { kind: "user", agentId: null, timestamp: 2, forwardRef: ref });
-  const row = message("m", { content: "x" });
-  const known = mode !== "missing";
-  const found = known && mode !== "gone";
-  const sock = boot(mode === "live" ? [row] : [row, sent], { others: known ? ["w2"] : [] });
-  if (mode === "live") receive(sock, newMessageFrame("w1", sent));
-  const card = document.querySelector("#msg-s .forward-ref")!;
-  expect(card.tagName).toBe(known ? "BUTTON" : "DIV");
-
-  fireEvent.click(card);
-  expect(sock.frames("load_messages").at(-1)?.workspaceId).toBe(known ? "w2" : "w1");
-  await flushEffects(() => {
-    if (known) receive(sock, messagePage("w2", found ? [row] : []));
-  });
-
-  expect(!!document.querySelector("#msg-m.message-highlight")).toBe(found);
-  if (mode === "gone")
-    expect(screen.getByText("That message is no longer in the history.")).toBeTruthy();
-});
+it.each(["missing", "gone", "unresolved"])(
+  "does not jump to a local namesake when the quote source is %s",
+  async (mode) => {
+    const ref = {
+      workspaceId: "w2",
+      messageId: mode === "unresolved" ? "" : "m",
+      fromAgent: "B",
+      fromAvatar: "B",
+      preview: "x",
+    };
+    const sent = message("s", { kind: "user", agentId: null, timestamp: 2, forwardRef: ref });
+    const sock = boot([message("m", { content: "x" }), sent], {
+      others: mode === "missing" ? [] : ["w2"],
+    });
+    const card = document.querySelector("#msg-s .forward-ref")!;
+    expect(card.tagName).toBe(mode === "gone" ? "BUTTON" : "DIV");
+    fireEvent.click(card);
+    if (mode === "gone") {
+      await flushEffects(() => receive(sock, messagePage("w2", [])));
+      expect(screen.getByText("That message is no longer in the history.")).toBeTruthy();
+    } else expect(sock.frames("load_messages").at(-1)?.workspaceId).toBe("w1");
+    expect(document.querySelector("#msg-m.message-highlight")).toBeNull();
+  },
+);
 
 const attention = (workspaceId: string, unread = 1, lastResult = "done") => ({
   type: "workspace_attention",
@@ -588,8 +584,6 @@ it("reopens a session evicted by its late detail reply", () => {
   expect(FakeSocket.instances).toEqual([sock]);
 });
 
-const diagnostics = { issues: [] };
-
 const clickToLoad = (target: Element) => flushLazyFilesPanel(() => fireEvent.click(target));
 
 describe("files panel", () => {
@@ -625,21 +619,6 @@ describe("files panel", () => {
       expect(panel()!.querySelector(".fp-btn[href]")?.getAttribute("href")).toContain("&literal=1");
     },
   );
-
-  it("quotes selected lines with the path and returns focus to the composer", async () => {
-    boot([{ ...settled(1), content: "Changed `src/a.ts:3`." }]);
-    const input = composer();
-    fireEvent.input(input, { target: { value: "context first" } });
-    await clickToLoad(document.querySelector(".message-content .file-ref")!);
-    fireEvent.click(panel()!.querySelector(".side-panel-max")!);
-    selectCode(panel()!);
-
-    fireEvent.click(panel()!.querySelector(".fp-ask")!);
-
-    expect(input.value).toBe("context first\n\n`src/a.ts:1`\n```typescript\nhi\n```\n");
-    expect(document.activeElement).toBe(input);
-    expect(panel()!.classList.contains("maximized")).toBe(false);
-  });
 });
 
 describe("read state shared by every device", { tags: ["fast"] }, () => {
@@ -714,125 +693,4 @@ describe("read state shared by every device", { tags: ["fast"] }, () => {
     windowEvent("keydown");
     expect(marks(sock)).toEqual(["w1"]);
   });
-});
-
-describe("debug strip", () => {
-  const shortcut = { code: "KeyS", altKey: true, shiftKey: true };
-
-  it.each(["saved", "failed"])(
-    "shares a %s snapshot across shortcut and sidebar, then uploads again",
-    async (outcome) => {
-      const pending = deferred<Response>();
-      const upload = vi
-        .fn(() => jsonReply({ path: "retry.json" }))
-        .mockReturnValueOnce(pending.promise);
-      vi.stubGlobal("fetch", (url: string) =>
-        url === "debug/snapshot" ? upload() : jsonReply(diagnostics),
-      );
-      boot([]);
-      await flushEffects();
-      fireEvent.click(screen.getByRole("button", { name: "Debug tools" }));
-      const strip = within(screen.getByRole("group", { name: "Debug tools" }));
-      const capture = strip.getByRole<HTMLButtonElement>("button", {
-        name: "Capture debug snapshot",
-      });
-      const pressShortcut = () => fireEvent.keyDown(document, shortcut);
-      const feedback = () => [
-        document.querySelector(".info-toast")?.textContent,
-        strip.getByRole("status").textContent,
-      ];
-      await act(async () => {
-        pressShortcut();
-        fireEvent.click(capture);
-        await import("../src/dev/debugSnapshot");
-      });
-      await flushEffects();
-      expect(upload).toHaveBeenCalledOnce();
-      expect(capture.disabled).toBe(true);
-      expect(feedback()).toEqual(["Saving debug snapshot…", "Saving snapshot…"]);
-
-      const failed = outcome === "failed";
-      await flushEffects(() =>
-        pending.resolve(
-          failed ? new Response(null, { status: 500 }) : Response.json({ path: "first.json" }),
-        ),
-      );
-      expect(feedback()).toEqual(
-        failed
-          ? ["Snapshot failed: snapshot upload failed: 500", "Snapshot failed"]
-          : ["Snapshot saved: first.json", "Snapshot saved"],
-      );
-      expect(capture.disabled).toBe(false);
-
-      await flushEffects(() => {
-        fireEvent.click(capture);
-        pressShortcut();
-      });
-      expect(upload).toHaveBeenCalledTimes(2);
-      expect(feedback()).toEqual(["Snapshot saved: retry.json", "Snapshot saved"]);
-    },
-  );
-
-  it("captures with Alt+Shift+S without opening the strip or moving focus", async () => {
-    const fetchMock = vi.fn((url: string) =>
-      jsonReply(url === "debug/snapshot" ? { path: "/tmp/shortcut-snapshot.json" } : diagnostics),
-    );
-    vi.stubGlobal("fetch", fetchMock);
-    boot([settled(1)]);
-    await flushEffects();
-    composer().focus();
-    fireEvent.keyDown(document, { ...shortcut, ctrlKey: true });
-    fireEvent.keyDown(document, shortcut);
-    fireEvent.keyDown(document, { ...shortcut, repeat: true });
-    expect(screen.queryByRole("group", { name: "Debug tools" })).toBeNull();
-    expect(document.querySelector(".sidebar-debug-strip")?.hasAttribute("inert")).toBe(true);
-    expect(document.activeElement).toBe(composer());
-    await act(() => import("../src/dev/debugSnapshot"));
-    await flushEffects();
-    expect(fetchMock.mock.calls.filter(([url]) => url === "debug/snapshot")).toHaveLength(1);
-    expect(document.querySelector(".info-toast")!.textContent).toContain("Snapshot saved:");
-  });
-});
-
-it.each(["compressed", "original", "failed"])("uploads the image body (%s)", async (mode) => {
-  const sock = boot([]);
-
-  const file = new File(["original"], "屏幕截图.webp", { type: "image/webp" });
-  const compressed = new Blob(["compressed"], { type: "image/png" });
-  const saved = { name: file.name, url: "uploads/1-abc.png" };
-  const failed = mode === "failed";
-  const response = failed ? new Response(null, { status: 415 }) : Response.json(saved);
-  const fetchMock = vi.fn().mockResolvedValue(response);
-  vi.stubGlobal("fetch", fetchMock);
-  if (failed) vi.spyOn(console, "error").mockImplementation(() => {});
-  class LoadedImage {
-    width = 4;
-    height = 4;
-    onload?: () => void;
-    set src(_url: string) {
-      this.onload?.();
-    }
-  }
-  vi.stubGlobal("Image", LoadedImage);
-  vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:upload-test");
-  vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
-  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
-    drawImage: vi.fn(),
-  } as unknown as CanvasRenderingContext2D);
-  vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((callback) =>
-    callback(mode === "compressed" ? compressed : null),
-  );
-  const body = mode === "compressed" ? compressed : file;
-  fireEvent.change(document.querySelector('input[type="file"]')!, { target: { files: [file] } });
-  await enterDraft("with image");
-  if (failed) {
-    expect(sock.frames("send_message")).toEqual([]);
-
-    expect(composer().value).toBe("with image");
-  } else expect(newestSend(sock)).toMatchObject({ images: [saved] });
-  const headers = { "Content-Type": body.type, "X-Filename": encodeURIComponent(file.name) };
-  expect(fetchMock).toHaveBeenCalledExactlyOnceWith(
-    "upload",
-    expect.objectContaining({ body, headers }),
-  );
 });

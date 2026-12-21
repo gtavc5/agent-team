@@ -1,4 +1,4 @@
-import { t, useT } from "../ui/i18n/chat";
+import { useT } from "../ui/i18n/chat";
 import { memo, useMemo, useRef } from "react";
 import type { IssueModules } from "../domain/client";
 import type { SessionInfo } from "../project/BoardPage";
@@ -8,7 +8,6 @@ import {
   useProjects,
   useServerClient,
   useServerSelector,
-  useWorkspaceIds,
   useWorkspaces,
 } from "../state/serverContext";
 import { selectUiDialogs } from "../state/uiDialogs";
@@ -105,7 +104,6 @@ export interface WorkspaceModalsHostProps {
     id: string,
     action?: "workspace.switch" | "workspace.sidebar_switch" | null,
   ) => boolean;
-  appendTextForWorkspace: (wsId: string, append: (text: string) => string) => void;
   askDeleteProject: (projectId: string) => void;
   askSealProject: (projectId: string) => void;
 }
@@ -119,7 +117,6 @@ function WorkspaceModalsOpen({
   boardProjectId,
   leaveBoard,
   openWorkspace,
-  appendTextForWorkspace,
   askDeleteProject,
   askSealProject,
   requests,
@@ -127,7 +124,6 @@ function WorkspaceModalsOpen({
   const client = useServerClient();
   const projects = useProjects();
   const workspaces = useWorkspaces();
-  const workspaceIds = useWorkspaceIds();
   const issues = useServerSelector((s) => s.issues);
   const catalog = useServerSelector(
     (s) => ({
@@ -164,24 +160,10 @@ function WorkspaceModalsOpen({
   );
 
   const boardProject = projects.find((project) => project.id === boardProjectId);
-  const leadId = boardProject?.leadWorkspaceId ?? boardProject?.lead?.workspaceId;
   const closeBoard = () => {
     recordTelemetry("panel.close");
     leaveBoard();
   };
-  const askLead = (objectiveId: string) => {
-    if (!leadId) return;
-    // Add the objective to the lead's draft without replacing it.
-    leaveBoard();
-    appendTextForWorkspace(
-      leadId,
-      (draft) =>
-        `${draft.trim() ? `${draft.trimEnd()}\n` : ""}${t("aboutObjective", { id: objectiveId })}`,
-    );
-    const changed = openWorkspace(leadId, null);
-    recordTelemetry("board.ask_lead", changed ? "switched" : "stayed");
-  };
-
   const connection = useMemo(
     () => ({
       ...catalog,
@@ -240,10 +222,6 @@ function WorkspaceModalsOpen({
                 leaveBoard();
                 openWorkspace(id);
               },
-              onAskLead:
-                boardProject.status !== "sealed" && leadId && workspaceIds.has(leadId)
-                  ? askLead
-                  : null,
               onRename: (name) => client.renameProject(boardProject.id, name),
               onArchive:
                 boardProject.status === "sealed"

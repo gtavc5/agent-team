@@ -1,3 +1,5 @@
+import type { MessageAttachment } from "../domain/client";
+
 function compressToBlob(file: File, maxDim = 1600, quality = 0.85): Promise<Blob> {
   return new Promise((resolve, reject) => {
     const img = new Image();
@@ -61,4 +63,17 @@ export async function uploadImage(file: File): Promise<{ name: string; url: stri
   });
   if (!res.ok) throw new Error(`Upload failed: ${res.status}`);
   return res.json() as Promise<{ name: string; url: string }>;
+}
+
+export async function uploadFile(file: File): Promise<MessageAttachment> {
+  const res = await fetch(`api/upload?filename=${encodeURIComponent(file.name)}`, {
+    method: "POST",
+    credentials: "include",
+    body: file,
+  });
+  if (!res.ok) throw new Error(`Upload failed: ${res.status}`);
+  const { url } = (await res.json()) as { url?: unknown };
+  if (typeof url !== "string" || !url.startsWith("uploads/file-"))
+    throw new Error("Invalid file upload response");
+  return { name: file.name, url };
 }

@@ -10,9 +10,14 @@ import { timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { Value } from "typebox/value";
 
-import { AntigravityAcpError } from "../acp/errors";
-import { ACP_MCP_TIMEOUT_SECONDS, PACKAGE_VERSION, PERMISSION_TOOL_NAME } from "../constants";
-import { projectToolSchema } from "./schema";
+import { AntigravityAcpError } from "../primitives/errors";
+import {
+  ACP_MCP_TIMEOUT_SECONDS,
+  PACKAGE_VERSION,
+  PERMISSION_TOOL_NAME,
+} from "../primitives/constants";
+import { canonicalJson } from "../primitives/json";
+import { projectToolSchema, schemaIdentity } from "./schema";
 
 const BODY_LIMIT = 1024 * 1024;
 const DEFAULT_PROGRESS_KEEPALIVE_MS = 15_000;
@@ -51,12 +56,27 @@ export interface ToolOmission {
 export function piToolFingerprint(tools: readonly Tool[]): string {
   const omissions: ToolOmission[] = [];
   const projected = projectTools(tools, omissions);
-  return projectionFingerprint(projected, omissions);
+  return projectionFingerprint(projected, omissions, tools);
 }
 
-function projectionFingerprint(tools: BridgeTool[], omissions: ToolOmission[]): string {
-  return JSON.stringify([
-    tools.map((tool) => [tool.mcpName, tool.description, tool.inputSchema]),
+function projectionFingerprint(
+  tools: BridgeTool[],
+  omissions: ToolOmission[],
+  declarations: readonly Tool[],
+): string {
+  return canonicalJson([
+    declarations.map(({ name, description, constrainedSampling }) => [
+      name,
+      description,
+      constrainedSampling,
+    ]),
+    // Do not walk schemas that the bounded projection rejected, including cyclic objects.
+    tools.map((tool) => [
+      tool.piName,
+      tool.mcpName,
+      schemaIdentity(tool.originalSchema),
+      tool.inputSchema,
+    ]),
     omissions,
   ]);
 }
@@ -77,7 +97,7 @@ export class PiMcpBridge {
 
   constructor(private readonly options: PiMcpBridgeOptions) {
     this.tools = projectTools(options.tools, this.omissions);
-    this.fingerprint = projectionFingerprint(this.tools, this.omissions);
+    this.fingerprint = projectionFingerprint(this.tools, this.omissions, options.tools);
   }
 
   get empty(): boolean {

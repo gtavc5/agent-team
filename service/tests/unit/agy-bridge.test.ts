@@ -7,7 +7,7 @@ import { createServer, type RequestListener } from "node:http";
 import { Script } from "node:vm";
 import { Type } from "typebox";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
-import { PiMcpBridge } from "../../src/acp-provider/mcp/bridge";
+import { PiMcpBridge, piToolFingerprint } from "../../src/acp-provider/mcp/bridge";
 import { transformToolsList } from "../../src/acp-provider/mcp/gateway";
 import type { Project } from "../../src/project/store";
 import { leadToolset, type PanelApi } from "../../src/project/tools";
@@ -424,4 +424,18 @@ describe("agy MCP stdio entrypoint", () => {
     ]);
     expect(authorization).toEqual(Array(5).fill("Bearer test-token"));
   });
+});
+
+it("compares original schema annotations without following cycles", () => {
+  const metadata: Record<string, unknown> = {};
+  metadata.self = metadata;
+  const declaration = {
+    name: "read",
+    description: "Read",
+    parameters: Type.Object({}, { default: metadata }),
+  };
+  expect(() => piToolFingerprint([declaration])).not.toThrow();
+  const catalog = (example: string) =>
+    piToolFingerprint([{ ...declaration, parameters: Type.Object({}, { examples: [example] }) }]);
+  expect(catalog("first")).not.toBe(catalog("second"));
 });

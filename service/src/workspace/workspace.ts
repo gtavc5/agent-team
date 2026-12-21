@@ -3,7 +3,6 @@ import { sharedGeminiSlug } from "../../../shared/models";
 import {
   isContextClearedMessage,
   originLabel,
-  type AgentHandoffSeed,
   type AsideDividerMeta,
   type AsideInfo,
   type AsideState,
@@ -76,8 +75,8 @@ import { prepareWorkspacePiFork, type PreparedPiFork } from "./aside-fork";
 import {
   agentEffortLevels,
   applyEffortChange,
-  isLegacyLocalCommandReply,
   shouldPersistLocalCommand,
+  isLegacyLocalCommandReply,
   tryHandleCommand,
   type WorkspaceCommandContext,
 } from "./commands";
@@ -256,14 +255,9 @@ export class Workspace {
     this.normalizedCwd =
       normalizedCwd ?? (fs.existsSync(cwd) ? fs.realpathSync.native(cwd) : path.resolve(cwd));
     this.hostRegistry = hostRegistry;
-    // Pre-upgrade saved asides carried a server-side `collapsed` flag; collapse
-    // is client-local now, so strip the legacy key on restore.
-    this.aside = aside;
-    if (this.aside) {
-      if ("collapsed" in this.aside) {
-        const { collapsed: _legacyCollapsed, ...rest } = this.aside;
-        this.aside = rest;
-      }
+    if (aside) {
+      const { parentWorkspaceId, anchorMessageId, anchor, advisors, summary } = aside;
+      this.aside = { parentWorkspaceId, anchorMessageId, anchor, advisors, summary };
       // Old advisor records carried display metadata, never session permissions.
       for (const [id, advisor] of Object.entries(this.aside.advisors)) {
         if ("readOnlyEnforcement" in advisor) {
@@ -297,12 +291,6 @@ export class Workspace {
         },
         replaceSteeredReply: (entry, msg) => this.replaceSteeredReply(entry, msg),
         stopRoomTurn: (entry) => this.stopRoomTurn(entry),
-        onHandoffConsumed: (agentId) => {
-          const entry = this.agents.get(agentId);
-          if (!entry) return;
-          entry.info.handoff = undefined;
-          this.cb?.onAgentUpdated?.(this.id, this.agentInfo(entry));
-        },
       },
       cb,
     );
@@ -341,7 +329,10 @@ export class Workspace {
     if (this.hasPendingDialogs) return "pending_dialog";
     if (!this.isIdle) {
       if (this.messages.some((m) => isInFlightMessageStatus(m.status))) return "active_turn";
-      return this.messages.some((m) => m.status === "queued") ? "queued_messages" : "agent_busy";
+      if (this.messages.some((m) => m.status === "queued")) return "queued_messages";
+      return [...this.agents.values()].some((a) => this.agentState(a) === "waiting")
+        ? "background_task"
+        : "agent_busy";
     }
     if (!this.isQuiet) {
       const now = Date.now();
@@ -673,7 +664,9 @@ export class Workspace {
     const activeTasks = new Map(
       [...this.agents].map(([id, entry]) => [id, activeSubagentTaskIds(entry.session.getState())]),
     );
-    for (const m of messages) restoreMessage(m, activeTasks.get(m.agentId ?? ""));
+    for (const m of messages) {
+      if (restoreMessage(m, activeTasks.get(m.agentId ?? ""))) this.touch([m.id]);
+    }
     this.messages = messages;
     this.dispatcher.restoreQueue(new Set(this.agents.keys()));
     this.messagesLoaded = true;
@@ -1199,7 +1192,6 @@ export class Workspace {
     options?: {
       announce?: boolean;
       announceText?: string;
-      handoff?: AgentHandoffSeed;
       // Pre-materialized Pi session to resume on first send (aside fork).
       initialSession?: { sessionId: string; sessionFile: string };
     },
@@ -1218,7 +1210,6 @@ export class Workspace {
       avatar,
       color,
       isDefault,
-      ...(options?.handoff && { handoff: options.handoff }),
     };
     const selected = this.cb?.geminiPools?.select(model);
     const session = host.createSession(id, {
@@ -1519,6 +1510,7 @@ export class Workspace {
     onAccepted?: () => void,
     quoteSource?: QuoteSource,
     rounds: DiscussionRounds = 0,
+    files?: Array<{ name: string; url: string; path: string }>,
   ): Promise<void> {
     this.dispatcher.assertWritable();
     const room = parseRoomTargets(
@@ -1527,6 +1519,7 @@ export class Workspace {
     );
     const group = room.targets.length > 1;
     const msgImages = images?.length ? images.map(({ name, url }) => ({ name, url })) : undefined;
+    const msgFiles = files?.length ? files.map(({ name, url }) => ({ name, url })) : undefined;
     if (group && !room.slash) {
       const firstRecipient =
         this.resolveAgent(room.firstExplicit?.id) ?? this.agents.get(room.targets[0].id)!;
@@ -1541,11 +1534,11 @@ export class Workspace {
         const agentPrompt = quote?.sources?.length
           ? this.quotedPrompt(room.clean, agent, quote, quoteSource).prompt
           : prompt;
-        return { agent, ...this.promptWithImages(agent, agentPrompt, images) };
+        return { agent, ...this.promptWithAttachments(agent, agentPrompt, images, files) };
       });
       await this.dispatcher.admitRoom(
         content,
-        { images: msgImages, forwardRef, quote },
+        { images: msgImages, files: msgFiles, forwardRef, quote },
         deliveries,
         rounds,
         room.clean,
@@ -1566,7 +1559,10 @@ export class Workspace {
       throw new Error(resolvedTarget ? `Agent not found: ${resolvedTarget}` : "No default agent");
 
     // A prompt must enter the queue before a later /model can test for an empty session.
-    const command = tryHandleCommand(cleanContent.trim(), agent, this.commandContext());
+    const command =
+      files?.length || images?.length
+        ? null
+        : tryHandleCommand(cleanContent.trim(), agent, this.commandContext());
     let cmdResult = command instanceof Promise ? await command : command;
     if (cmdResult !== null && typeof cmdResult !== "string") {
       cleanContent = cmdResult.forward;
@@ -1591,12 +1587,12 @@ export class Workspace {
     }
 
     const { prompt, forwardRef } = this.quotedPrompt(cleanContent, agent, quote, quoteSource);
-    const input = this.promptWithImages(agent, prompt, images);
+    const input = this.promptWithAttachments(agent, prompt, images, files);
     await this.dispatcher.admitManual(
       agent,
       content,
       input.text,
-      { images: msgImages, forwardRef, quote, attachmentIds: input.attachmentIds },
+      { images: msgImages, files: msgFiles, forwardRef, quote, attachmentIds: input.attachmentIds },
       !cleanContent.trimStart().startsWith("/"),
       onAccepted,
     );
@@ -1667,11 +1663,16 @@ export class Workspace {
     return { prompt, forwardRef };
   }
 
-  private promptWithImages(
+  private promptWithAttachments(
     agent: AgentEntry,
     text: string,
     images?: Array<{ name: string; url: string; path: string }>,
+    files?: Array<{ name: string; url: string; path: string }>,
   ): Pick<PromptEnvelope, "text" | "attachmentIds"> {
+    if (files?.length) {
+      const paths = files.map(({ name, path }) => JSON.stringify({ name, path })).join("\n");
+      text = `[Attached files]\n${paths}\n\n${text}`;
+    }
     const preparedAttachments = images?.length
       ? prepareSessionAttachments(agent.session, images, this.storage?.uploadsDir)
       : undefined;
@@ -2428,10 +2429,10 @@ export class Workspace {
     ws.projectedAwaitsUser = state.attention?.awaitsUser ?? false;
     // No messages: the history could not be read, and a save must not
     // write an empty one over it.
-    ws.messagesLoaded = state.messages !== undefined;
+    ws.messagesLoaded = Array.isArray(state.messages);
     const cut = new Set<string>();
     const activeTasks = new Map(state.agents.map((a) => [a.id, activeSubagentTaskIds(a.session)]));
-    ws.messages = (state.messages ?? []).map((m) => {
+    ws.messages = (Array.isArray(state.messages) ? state.messages : []).map((m) => {
       const msg = {
         ...m,
         kind: m.kind ?? (m.agentId === null ? "user" : "agent"),
@@ -2493,7 +2494,6 @@ export class Workspace {
           avatar: agentState.avatar,
           color: agentState.color,
           isDefault: agentState.isDefault,
-          ...(agentState.handoff && { handoff: agentState.handoff }),
         },
         session,
         handler,
@@ -2544,7 +2544,9 @@ function restoreMessage(
 ): boolean {
   clearLiveTiming(msg);
   if (msg.events) normalizeEvents(msg.events, activeTasks);
-  if (msg.queuedPrompt === undefined) return false;
+  const steering = msg.steering !== undefined;
+  delete msg.steering;
+  if (msg.queuedPrompt === undefined) return steering;
   msg.queuedEnvelope ??= { inputId: msg.id, text: msg.queuedPrompt };
   delete msg.queuedPrompt;
   return true;

@@ -11,6 +11,7 @@ import { performance } from "node:perf_hooks";
 
 export const DEPLOY_RETRY = "Deployment is sealing this server. Retry shortly.";
 export type Blockers = Record<string, number>;
+export type BlockerDetails = Record<string, string[]>;
 export interface BlockingWorkspace {
   id: string;
   title?: string;
@@ -49,6 +50,7 @@ export class DeployControl {
     private readonly resumed: () => void,
     private readonly leaseMs = 20_000,
     private readonly blockingWorkspaces?: () => BlockingWorkspace[],
+    private readonly blockerDetails?: () => BlockerDetails,
   ) {}
 
   get sealed(): boolean {
@@ -73,6 +75,14 @@ export class DeployControl {
     if (this.lease && performance.now() >= this.lease.expires) this.release();
     if (!this.retiring) this.observe();
     const blockingWorkspaces = this.blockingWorkspaces?.();
+    const rawDetails = this.blockerDetails?.();
+    const blockerDetails = rawDetails
+      ? Object.fromEntries(
+          Object.entries(rawDetails).filter(
+            ([, items]) => Array.isArray(items) && items.length > 0,
+          ),
+        )
+      : undefined;
     return {
       ...this.target,
       pid: process.pid,
@@ -83,6 +93,7 @@ export class DeployControl {
       leaseRemainingMs: this.lease ? Math.floor(this.lease.expires - performance.now()) : 0,
       blockers: { ...this.blockers(), ...(this.retiring ? { retirement: 1 } : {}) },
       ...(blockingWorkspaces?.length ? { blockingWorkspaces } : {}),
+      ...(blockerDetails && Object.keys(blockerDetails).length ? { blockerDetails } : {}),
     };
   }
 

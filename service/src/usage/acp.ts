@@ -1,3 +1,11 @@
+import {
+  type Field,
+  protobufReader,
+  fields,
+  bytes,
+  counter,
+  decodeTimestamp,
+} from "./acp-metadata";
 import { resolveInstanceDir, yaatLayout } from "../storage/layout";
 import { lstatSync } from "node:fs";
 import { readAcpBindings } from "../storage/acp-registry";
@@ -77,69 +85,6 @@ export function discoverAcpUsageSources(options: {
   return { status: "ok", sources };
 }
 
-type Field = bigint | Uint8Array;
-
-function protobufReader(bytes: Uint8Array) {
-  return {
-    offset: 0,
-    varint(): bigint {
-      let value = 0n;
-      for (let shift = 0n; shift <= 63n; shift += 7n) {
-        const byte = bytes[this.offset++];
-        if (byte === undefined || (shift === 63n && byte > 1)) break;
-        value |= BigInt(byte & 0x7f) << shift;
-        if ((byte & 0x80) === 0) return value;
-      }
-      throw new Error("Invalid protobuf varint");
-    },
-  };
-}
-
-function fields(bytes: Uint8Array, wanted: readonly number[]): Map<number, Field> {
-  const result = new Map<number, Field>();
-  const reader = protobufReader(bytes);
-  while (reader.offset < bytes.length) {
-    const tag = reader.varint();
-    if (tag < 8n || tag > 0xffff_ffffn) throw new Error("Invalid protobuf tag");
-    const field = Number(tag >> 3n);
-    const wire = Number(tag & 7n);
-    const selected = wanted.includes(field);
-    let value: Field | undefined;
-    if (wire === 0) {
-      value = reader.varint();
-    } else if (wire === 2) {
-      const length = reader.varint();
-      if (length > BigInt(bytes.length - reader.offset)) throw new Error("Invalid protobuf length");
-      const end = reader.offset + Number(length);
-      if (selected) value = bytes.subarray(reader.offset, end);
-      reader.offset = end;
-    } else if (wire === 1 || wire === 5) {
-      reader.offset += wire === 1 ? 8 : 4;
-      if (reader.offset > bytes.length) throw new Error("Truncated protobuf field");
-    } else {
-      throw new Error("Unsupported protobuf wire type");
-    }
-    if (selected) {
-      if (value === undefined || result.has(field)) throw new Error("Invalid selected field");
-      result.set(field, value);
-    }
-  }
-  return result;
-}
-
-function bytes(field: Field | undefined): Uint8Array {
-  if (!(field instanceof Uint8Array)) throw new Error("Expected protobuf bytes");
-  return field;
-}
-
-function counter(field: Field | undefined): number {
-  if (field === undefined) return 0; // Protobuf omits zero-valued scalars.
-  if (typeof field !== "bigint" || field > BigInt(Number.MAX_SAFE_INTEGER)) {
-    throw new Error("Invalid protobuf counter");
-  }
-  return Number(field);
-}
-
 function modelText(field: Field | undefined): string {
   return field instanceof Uint8Array && field.length <= 128
     ? Buffer.from(field).toString("utf8")
@@ -157,52 +102,6 @@ function decodeModel(chat: Map<number, Field>): string | null {
     if (MODEL_ID.test(slug)) return slug;
   }
   return base;
-}
-
-function decodeTimestamp(field: Field | undefined): number | null {
-  if (field === undefined) return null;
-  const stamp = fields(bytes(field), [1, 2]);
-  const seconds = counter(stamp.get(1));
-  const nanos = counter(stamp.get(2));
-  const timestampMs = seconds * 1000 + Math.floor(nanos / 1_000_000);
-  return stamp.has(1) && nanos < 1_000_000_000 && timestampMs <= 8.64e15 ? timestampMs : null;
-}
-
-/** CortexStepMetadata timestamp fields decoded from agy's embedded protobuf descriptor. */
-export interface AcpStepTiming {
-  /** field 1: created_at */
-  createdAt: number | null;
-  /** field 6: viewable_at (first visible token/thought on planner steps) */
-  viewableAt: number | null;
-  /** field 7: finished_generating_at (model generation end) */
-  finishedGeneratingAt: number | null;
-  /** field 8: completed_at (step execution end) */
-  completedAt: number | null;
-  /** field 32: started_at (tool execution start) */
-  startedAt: number | null;
-}
-
-export function decodeAcpStepTiming(metadata: Uint8Array): AcpStepTiming | null {
-  try {
-    const timing = fields(metadata, [1, 6, 7, 8, 32]);
-    const createdAt = decodeTimestamp(timing.get(1));
-    const viewableAt = decodeTimestamp(timing.get(6));
-    const finishedGeneratingAt = decodeTimestamp(timing.get(7));
-    const completedAt = decodeTimestamp(timing.get(8));
-    const startedAt = decodeTimestamp(timing.get(32));
-    if (
-      createdAt === null &&
-      viewableAt === null &&
-      finishedGeneratingAt === null &&
-      completedAt === null &&
-      startedAt === null
-    ) {
-      return null;
-    }
-    return { createdAt, viewableAt, finishedGeneratingAt, completedAt, startedAt };
-  } catch {
-    return null;
-  }
 }
 
 // Provenance: ws-1795577437371-4836k1 (#14555 embedded agy descriptor; #14561/#14772

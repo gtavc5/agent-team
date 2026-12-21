@@ -1,30 +1,56 @@
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { testDirectory } from "./helpers/temp-directory";
-import { saveToolActivityMode } from "../../src/acp-provider/config";
 import { resolveSupervisorEntry } from "../../src/acp-provider/acp/process";
 import {
+  acpRetryStatus,
   contextOverflow,
   parseAcpRetry,
   quotaExhaustion,
   ResourceExhaustionTracker,
 } from "../../src/acp-provider/acp/quota";
 import { decodeSessionState } from "../../src/acp-provider/acp/session-state";
-import { completeAntigravityArguments } from "../../src/acp-provider/command-completions";
-import antigravityAcpExtension from "../../src/acp-provider/extension";
 import {
   costRatesFor,
   FALLBACK_MODELS,
   projectModels,
   PROVIDER_ID,
-} from "../../src/acp-provider/models";
+} from "../../src/acp-provider/primitives/models";
 import { identifyAcpRoots } from "../../src/session/acp/process-exit";
 
-afterEach(() => {
-  vi.useRealTimers();
-  vi.restoreAllMocks();
+it("projects sanitized native retry status until progress or prompt disposal", () => {
+  const statuses: Array<string | undefined> = [];
+  const exhausted: string[] = [];
+  const retry =
+    "I1210 14:03:41.126281 112132 machine_generate.go:597] Run: attempt 1 failed (request failed: stream idle timeout (5m0s): context deadline exceeded), retrying in 4s";
+  const eof =
+    'I1210 14:22:15.786070 114224 machine_generate.go:597] Run: attempt 2 failed (request failed: Post "https://example.invalid/private?value=sensitive": EOF), retrying in 5.236609016s';
+  const tracker = new ResourceExhaustionTracker(
+    (error) => exhausted.push(error),
+    (status) => statuses.push(status),
+  );
+  expect(
+    acpRetryStatus("I1210 14:21:30.403 http_helpers.go:818] URL: https://example.invalid"),
+  ).toBeUndefined();
+  expect(
+    acpRetryStatus("Run: attempt 1 failed (429 RESOURCE_EXHAUSTED), retrying in 4s"),
+  ).toBeUndefined();
+  tracker.noteStderrLine(retry);
+  tracker.noteStderrLine(retry);
+  tracker.noteProgress();
+  tracker.noteStderrLine(eof);
+  tracker.dispose();
+  tracker.noteStderrLine(retry);
+  expect(statuses).toEqual([
+    "Antigravity retry #1 in 4s · stream idle timeout",
+    undefined,
+    "Antigravity retry #2 in 5s · connection closed",
+    undefined,
+  ]);
+  expect(exhausted).toEqual([]);
+  expect(tracker.retryCount).toBe(0);
 });
 
 describe("absorbed ACP provider", () => {
@@ -58,16 +84,6 @@ describe("absorbed ACP provider", () => {
     expect(result.status).toBe(64);
   });
 
-  it("saves tool activity without copying service permissions into the profile", () => {
-    const file = path.join(testDirectory("acp-profile-"), "config.json");
-    fs.writeFileSync(file, JSON.stringify({ nativeWorkflows: true }));
-    saveToolActivityMode("full", file);
-    expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual({
-      nativeWorkflows: true,
-      toolActivity: "full",
-    });
-  });
-
   it("resolves the bundled agy-acp-supervisor.mjs artifact and matches ACP process-tree isolation", () => {
     const supervisor = resolveSupervisorEntry();
     expect(path.basename(supervisor)).toBe("agy-acp-supervisor.mjs");
@@ -94,43 +110,6 @@ describe("absorbed ACP provider", () => {
       200,
     ]);
     expect([...identifyAcpRoots(rows, 100)]).toEqual([200]);
-  });
-
-  it("registers provider commands, the permission tool and compaction hooks", async () => {
-    const providers = new Map<string, unknown>();
-    const commands = new Map<string, unknown>();
-    const tools: string[] = [];
-    const handlers = new Map<string, ((...args: unknown[]) => unknown)[]>();
-
-    const fakePi = {
-      registerProvider: (provider: { id: string }) => providers.set(provider.id, provider),
-      registerCommand: (name: string, def: unknown) => commands.set(name, def),
-      registerTool: (def: { name: string }) => tools.push(def.name),
-      on: (event: string, fn: (...args: unknown[]) => unknown) => {
-        handlers.set(event, [...(handlers.get(event) ?? []), fn]);
-      },
-      getActiveTools: () => [],
-      getAllTools: () => [],
-    };
-
-    antigravityAcpExtension(fakePi as never);
-
-    expect([...providers.keys()]).toEqual([PROVIDER_ID]);
-    expect([...commands.keys()]).toEqual(["antigravity-acp", "gemini-acp"]);
-    expect(tools).toEqual(["antigravity_acp_permission"]);
-    expect(completeAntigravityArguments("")?.map((c) => c.value)).toEqual([
-      "doctor",
-      "permissions",
-      "tool-activity",
-    ]);
-    expect(handlers.has("session_before_compact")).toBe(true);
-    expect(handlers.has("session_compact")).toBe(true);
-    for (const fn of handlers.get("session_shutdown") ?? []) {
-      await fn(
-        { reason: "quit" },
-        { sessionManager: { getSessionId: () => "test-sid" }, ui: { setStatus: () => {} } },
-      );
-    }
   });
 
   it("projects discovered ACP models and tracks 429 retries, quota notices, and context overflow", () => {

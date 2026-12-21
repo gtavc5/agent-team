@@ -1,17 +1,19 @@
 export const usage = `Usage: ./scripts/yaat-service.sh <command> [options]
 
-Deploy & recovery:
-  deploy-deferred --when-idle --timeout <s>  Safe idle cutover (panel default)
-  deploy --force [--verify]                  Immediate cutover (cancels waiting / recovers)
-  rollback [--force]                         Swap current <-> previous release
-  deploy-status [id] / deploy-cancel [id]    Inspect latest/active job or cancel waiting
+Install & manage:
+  install [--no-build] [--no-start] [--no-auth]  Build, configure, register, start
+  install-deps | init-config | uninstall         Sync deps / write config / remove unit
+  start | stop | restart | status                Control or inspect the OS service
+  health [--wait <s>] | doctor | logs [-n N]     Verify HTTP / offline check / tail logs
 
-Service lifecycle:
-  install | install-deps | init-config | uninstall
-  start | stop | restart | status | health [--wait <s>] | doctor | logs [-n N]
+Update & recover:
+  deploy-deferred --when-idle --timeout <s>      Safe idle cutover (panel default)
+  deploy --force [--verify] [--offline]          Immediate cutover or interrupted recovery
+  rollback [--force]                             Swap current <-> previous release
+  deploy-status | deploy-cancel [id]             Inspect waiting/result or cancel queued
 
-Options (all operator commands accept --json for machine output):
-  --base-dir <dir>   --port <port>   --host <host>   --label <name>
-  --dry-run   --verify   --force   --offline   --no-build   --no-start   --no-auth
-  --wait <s>   --timeout <s>   -n <lines>   --no-follow   --json   -h|--help
+Common variations (pass --json on any command except logs for machine output):
+  Multi-instance: --base-dir <dir> --port <port> --host <host> --label <name>
+  Safety & logs:  --dry-run   --offline   --no-follow   -n <lines>   -h|--help
+  Linux/macOS:    --unit-dir <dir>   --plist-dir <dir>
 `;

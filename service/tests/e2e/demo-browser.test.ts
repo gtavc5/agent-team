@@ -83,7 +83,7 @@ describe("full-stack Demo Browser E2E + Performance Benchmark", () => {
       "archived-reply-file-links",
       "hydration-sidebar-archive-search",
       "workspace-switch-history-git-indicators",
-      "side-panels-files-diff-asklines-agents",
+      "side-panels-files-diff-agents",
       "board-objectives-graph-issues-notes",
       "replay-demo-cancel-desktop-and-mobile",
     ]);

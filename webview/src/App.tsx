@@ -28,12 +28,12 @@ import type { ServerClient } from "./state/serverClient";
 import {
   ServerProvider,
   useLastError,
+  useProject,
   useServerClient,
   useServerSelector,
 } from "./state/serverContext";
 import { recordTelemetry } from "./ui/telemetry";
 import { recordTelemetryEvent } from "./ui/telemetryEvents";
-import { installMacTextKeys } from "./ui/textKeys";
 import { useMedia } from "./ui/useMedia";
 import { PHONE } from "./ui/viewportFacts";
 import type { BaseModal } from "./workspace/useWorkspaceDialogs";
@@ -110,7 +110,6 @@ const ToastHost = memo(function ToastHost({
 });
 
 const NOOP_SHELL_ACTIONS: WorkspaceShellActions = {
-  appendTextForWorkspace: () => {},
   saveReadingPosition: () => {},
   forgetReadingPosition: () => {},
   startJump: () => {},
@@ -177,8 +176,6 @@ function AppShell() {
     document.addEventListener("keydown", shortcut);
     return () => document.removeEventListener("keydown", shortcut);
   }, [takeSnapshot]);
-
-  useEffect(() => installMacTextKeys(), []);
 
   const appRef = useRef<HTMLDivElement>(null);
   const dragOrigin = useRef(0);
@@ -256,7 +253,13 @@ function AppShell() {
     setBaseModal({ kind: "addAgent", workspaceId });
   }, []);
 
-  const [boardProjectId, setBoardProjectId] = useState<string | null>(null);
+  const [requestedBoardId, setBoardProjectId] = useState<string | null>(null);
+  const boardProjectId = useProject(requestedBoardId ?? undefined)?.id ?? null;
+  useEffect(() => {
+    if (requestedBoardId && !boardProjectId) {
+      setBoardProjectId((current) => (current === requestedBoardId ? null : current));
+    }
+  }, [requestedBoardId, boardProjectId]);
   const openBoard = useCallback((id: string) => {
     setSidebarOpen(false);
     shellActionsRef.current.hidePanelOnPhone?.();
@@ -325,10 +328,6 @@ function AppShell() {
     },
     [selectWorkspace],
   );
-
-  const appendTextForWorkspace = useCallback((wsId: string, append: (text: string) => string) => {
-    shellActionsRef.current.appendTextForWorkspace(wsId, append);
-  }, []);
 
   const phone = useMedia(PHONE);
   const toggleWorkspaceMenu = useCallback(() => {
@@ -540,7 +539,6 @@ function AppShell() {
           boardProjectId={boardProjectId}
           leaveBoard={leaveBoard}
           openWorkspace={openWorkspace}
-          appendTextForWorkspace={appendTextForWorkspace}
           askDeleteProject={askDeleteProject}
           askSealProject={askSealProject}
         />

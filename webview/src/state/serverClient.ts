@@ -67,7 +67,7 @@ export class ServerClient {
   private readonly traceTracker = new TraceTracker();
   private readonly htmlBuildId: string | null = readHtmlBuildId();
   private buildId: string | null = this.htmlBuildId;
-  private sendReceipt = false;
+  private readonly wantedDetails = new Map<string, Set<string>>();
   // Initial (unpaged) history loads already sent and not yet answered:
   // several owners (jump seek, opened aside card, workspace sync) can ask
   // for the same first page in one commit, and it must go out once.
@@ -147,7 +147,6 @@ export class ServerClient {
   handleServerMessage = (msg: ServerWsMessage): void => {
     switch (msg.type) {
       case "init": {
-        this.sendReceipt = msg.sendReceipt === true;
         const buildId = typeof msg.buildId === "string" && msg.buildId ? msg.buildId : undefined;
         if (buildId && this.buildId && this.buildId !== buildId && this.htmlBuildId !== buildId) {
           let lastReloadTarget: string | null = null;
@@ -181,6 +180,9 @@ export class ServerClient {
         }
         configureTelemetry(msg.config?.telemetryEnabled === true);
         this.store.applyFrame(msg, this.transport.getEpoch());
+        const { workspaces, asides } = this.store.getState();
+        const ids = new Set([...workspaces, ...asides].map((w) => w.id));
+        for (const id of this.wantedDetails.keys()) if (!ids.has(id)) this.wantedDetails.delete(id);
         break;
       }
 
@@ -200,33 +202,28 @@ export class ServerClient {
             }
           }
         }
-        const downgraded = this.store.applyFrame(msg)?.downgradedMessageIds;
-        if (downgraded?.length && this.transport.isOpen()) {
-          const downgradedSet = new Set(downgraded);
-          const affectedIds = new Set<string>([workspaceId]);
-          if (Array.isArray(msg.asides)) {
-            for (const child of msg.asides) {
-              affectedIds.add(child.workspaceId);
-            }
-          }
-          const state = this.store.getState();
-          for (const target of [...state.workspaces, ...state.asides]) {
-            if (!affectedIds.has(target.id)) continue;
-            for (const m of target.messages) {
-              if (downgradedSet.has(m.id) && m.detail === "summary") {
-                this.send({
-                  type: "load_message_details",
-                  workspaceId: target.id,
-                  messageId: m.id,
-                });
-              }
-            }
+        this.store.applyFrame(msg);
+        const { workspaces, asides } = this.store.getState();
+        for (const page of [msg, ...(msg.asides ?? [])]) {
+          const wanted = this.wantedDetails.get(page.workspaceId);
+          if (!wanted?.size) continue;
+          const target =
+            workspaces.find((w) => w.id === page.workspaceId) ??
+            asides.find((w) => w.id === page.workspaceId);
+          for (const m of target?.messages ?? []) {
+            if (m.detail === "summary" && wanted.has(m.id))
+              this.send({
+                type: "load_message_details",
+                workspaceId: page.workspaceId,
+                messageId: m.id,
+              });
           }
         }
         break;
       }
 
       case "workspace_deleted":
+        this.wantedDetails.delete(msg.workspaceId);
         this.initialLoads.delete(msg.workspaceId);
         this.store.applyFrame(msg);
         break;
@@ -316,6 +313,8 @@ export class ServerClient {
   };
 
   setActiveTranscript = (workspaceId: string | null): void => {
+    // Transcript choices reset when the reader switches rooms.
+    this.wantedDetails.clear();
     this.store.setActiveTranscript(workspaceId);
   };
 
@@ -433,8 +432,17 @@ export class ServerClient {
   actOnSchedule = (type: ScheduleAction, workspaceId: string, id: string): boolean =>
     this.send({ type, workspaceId, id });
 
-  loadMessageDetails = (workspaceId: string, messageId: string): boolean =>
-    this.send({ type: "load_message_details", workspaceId, messageId }, true);
+  loadMessageDetails = (workspaceId: string, messageId: string): boolean => {
+    let wanted = this.wantedDetails.get(workspaceId);
+    if (!wanted) this.wantedDetails.set(workspaceId, (wanted = new Set()));
+    wanted.add(messageId);
+    const { workspaces, asides } = this.store.getState();
+    const target =
+      workspaces.find((w) => w.id === workspaceId) ?? asides.find((w) => w.id === workspaceId);
+    if (target?.messages.find((m) => m.id === messageId)?.detail !== "summary") return true;
+    return this.send({ type: "load_message_details", workspaceId, messageId }, true);
+  };
+  refreshPending = (id: string) => this.initialLoads.has(id);
 
   abort = (workspaceId: string, agentId?: string): boolean =>
     this.send({ type: "abort", workspaceId, agentId });
@@ -569,6 +577,7 @@ export class ServerClient {
     quote?: MessageQuote,
     source?: "composer",
     discussionRounds?: DiscussionRounds,
+    files?: Message["files"],
   ): Promise<SendOutcome> => {
     if (this.transport.isProbing()) await this.transport.waitForProbe();
     const data: Extract<ClientWsMessage, { type: "send_message" }> = {
@@ -577,6 +586,7 @@ export class ServerClient {
       content,
       target,
       images,
+      files,
       quote,
       discussionRounds,
     };
@@ -586,17 +596,13 @@ export class ServerClient {
         !origin ? "chat.send" : origin === wsId ? "chat.send_quote_same" : "chat.send_quote_cross",
       );
     }
-    const outcome = !this.sendReceipt
-      ? this.send(data)
-        ? "unknown"
-        : "not_sent"
-      : await new Promise<SendOutcome>((resolve) => {
-          const requestId = this.sendTracker.nextId();
-          this.sendTracker.track(requestId, resolve);
-          if (!this.send({ ...data, requestId })) {
-            this.sendTracker.notSent(requestId);
-          }
-        });
+    const outcome = await new Promise<SendOutcome>((resolve) => {
+      const requestId = this.sendTracker.nextId();
+      this.sendTracker.track(requestId, resolve);
+      if (!this.send({ ...data, requestId })) {
+        this.sendTracker.notSent(requestId);
+      }
+    });
     if (outcome === "unknown") {
       this.store.setLastError(transportText("deliveryUnconfirmed"));
     } else if (outcome === "not_sent") {
@@ -608,8 +614,7 @@ export class ServerClient {
   private requestAside = (
     payload:
       | Omit<Extract<ClientWsMessage, { type: "aside_send" }>, "requestId">
-      | Omit<Extract<ClientWsMessage, { type: "aside_invite" }>, "requestId">
-      | Omit<Extract<ClientWsMessage, { type: "aside_promote" }>, "requestId">,
+      | Omit<Extract<ClientWsMessage, { type: "aside_invite" }>, "requestId">,
   ): Promise<AsideResult> => {
     const requestId = this.asideTracker.nextId();
     return new Promise<AsideResult>((resolve) => {
@@ -644,7 +649,4 @@ export class ServerClient {
 
   inviteAsideAdvisor = (asideId: string, advisor: AsideAdvisorSpec): Promise<AsideResult> =>
     this.requestAside({ type: "aside_invite", asideId, advisor });
-
-  promoteAsideAdvisor = (asideId: string, agentId: string): Promise<AsideResult> =>
-    this.requestAside({ type: "aside_promote", asideId, agentId });
 }

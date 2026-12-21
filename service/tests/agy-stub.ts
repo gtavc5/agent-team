@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { onTestFinished, vi } from "vitest";
 import * as agy from "../src/acp-provider/agy";
 import { localCredentialId } from "../src/acp-provider/auth";
-import { login } from "../src/acp-provider/constants";
+import { login } from "../src/acp-provider/primitives/constants";
 
 const inspectAcpRuntime = agy.inspectAcpRuntime;
 const stubPaths = new Set<string>();

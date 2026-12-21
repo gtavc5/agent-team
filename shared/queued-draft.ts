@@ -6,10 +6,11 @@ export function canRestoreQueuedDraft(message: {
   forwardRef?: object;
   quote?: object;
   images?: readonly unknown[];
+  files?: readonly unknown[];
 }): boolean {
   return (
     !message.from &&
     (!message.forwardRef || !!message.quote) &&
-    !!(message.content.trim() || message.images?.length)
+    !!(message.content.trim() || message.images?.length || message.files?.length)
   );
 }

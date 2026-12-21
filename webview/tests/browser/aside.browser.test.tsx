@@ -222,8 +222,6 @@ function browserAsideConfig(withCodexAuth = false) {
   return {
     presets,
     models,
-    commands: [],
-    hosts: {},
     ...(withCodexAuth
       ? {
           codexAuth: {
@@ -263,7 +261,13 @@ async function bootBrowserAside(opts: {
     opts.parent.id,
     initFrame([opts.parent, ...(opts.extraWorkspaces ?? [])], {
       ...(opts.asides ? { asides: opts.asides } : {}),
-      ...(opts.config ? { config: opts.config } : {}),
+      ...(opts.config
+        ? {
+            config: { presets: opts.config.presets },
+            models: opts.config.models,
+            codexAuth: opts.config.codexAuth,
+          }
+        : {}),
     }),
   );
   socketReceiver(sock).historyPage(opts.parent.id, opts.history);
@@ -403,7 +407,7 @@ describe("Aside in the browser", () => {
   );
 
   it.each(asideViewports)(
-    "keeps Aside actions legible and reachable through quoting, hand-off and model selection ($width $theme)",
+    "keeps Aside actions legible and reachable through quoting and model selection ($width $theme)",
     async ({ width, height, theme, mobile }) => {
       await themedViewport(width, height, theme);
       if (mobile) await emulateTouch(true);
@@ -479,20 +483,11 @@ describe("Aside in the browser", () => {
       await pressEl(advisorTrigger, mobile);
       const menu = get(".aside-advisor-menu", card);
       const menuItems = [...menu.querySelectorAll(".aside-advisor-menu-item")];
-      expect(menuItems.length).toBe(3);
+      expect(menuItems.map((item) => item.textContent)).toEqual(["Quote this reply", "Copy"]);
       for (const item of menuItems) {
         expect(Math.abs(box(item).left - box(menuItems[0]).left)).toBeLessThanOrEqual(1);
       }
       for (const item of menuItems) expectLegible(item);
-
-      const handoffItem = menuItems[2];
-      await pressEl(handoffItem, mobile);
-      const dialog = get(".aside-promote-dialog");
-      expectInViewport(dialog);
-      expectNoHorizontalOverflow(0, document.documentElement, dialog);
-      expectLegible(get(".aside-promote-cost", dialog));
-      await userEvent.keyboard("{Escape}");
-      await nextPaint();
 
       // 5. Zero horizontal overflow & single-composer upward model list + touch keyboard hygiene.
       expectNoHorizontalOverflow(0, document.documentElement, get(".messages"), card, expandedCard);
@@ -769,6 +764,11 @@ describe("Aside in the browser", () => {
     const parent = workspace("w1", { name: "Snapshot equivalence", agents: [allen] });
     const anchor = rMsg("m1", "a1", "Anchor", 50);
     const asideMessages: Message[] = [
+      dMsg("d1", 100, {
+        kind: "parallel",
+        advisorNames: ["Perseus", "Laffey"],
+        advisorIds: ["adv1", "adv2"],
+      }),
       uMsg("u1a", "Review?", 110, { aside: { fanout: "f1", index: 0, included: [] } }),
       uMsg("u1b", "Review?", 111, { aside: { fanout: "f1", index: 1, included: [] } }),
       rMsg("r1b", "adv2", "Laffey take", 120, { replyTo: "u1b" }),
@@ -787,7 +787,9 @@ describe("Aside in the browser", () => {
       const personas = [...card().querySelectorAll(".aside-advisor-trigger")].map(
         (el) => el.textContent,
       );
-      return { personas, collapsedSummary };
+      const transcript = card().textContent;
+      expect(transcript).toMatch(/Review\?[\s\S]*Perseus take[\s\S]*Laffey take/);
+      return { personas, collapsedSummary, transcript };
     };
 
     const snapWorkspace = () =>

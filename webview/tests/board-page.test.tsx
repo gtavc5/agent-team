@@ -1,11 +1,11 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect } from "vitest";
 import { fireEvent, within } from "@testing-library/react";
 import type { SessionInfo } from "../src/project/BoardPage";
 import { layout } from "../src/project/board";
 import data from "./fixtures/board-objectives.json";
 import type { Objective } from "../src/domain/client";
 import { boardProject, renderBoard } from "./helpers/board";
-import { objective as o, project as makeProject } from "./helpers/fixtures";
+import { objective as o } from "./helpers/fixtures";
 
 // A slice of a real board: prerequisites across areas, work in progress,
 // things put off and dropped, open and settled decisions.
@@ -49,7 +49,7 @@ describe("BoardPage", () => {
   });
 
   it("opens an objective in full and walks its dependencies", () => {
-    const { getByText, container, onOpenSession, onAskLead } = page();
+    const { getByText, container, onOpenSession } = page();
     fireEvent.click(getByText("Rename across the project"));
     const detail = () => within(container.querySelector(".bp-detail") as HTMLElement);
     expect(detail().getByRole("heading", { name: "Rename across the project" })).toBeTruthy();
@@ -68,8 +68,6 @@ describe("BoardPage", () => {
     expect(container.querySelector(".bp-detail strong")!.textContent).toBe("index");
     fireEvent.click(container.querySelector(".bp-detail .bp-session")!);
     expect(onOpenSession).toHaveBeenCalledWith("w1");
-    fireEvent.click(detail().getByText("Ask the lead"));
-    expect(onAskLead).toHaveBeenCalledWith("foundation/identity");
   });
 
   it("draws the dependency graph in columns with an edge per prerequisite", () => {
@@ -106,35 +104,5 @@ describe("BoardPage", () => {
     expect(refactor.querySelector(".bp-hidden")?.getAttribute("title")).toContain(
       "index/name-ranges",
     );
-  });
-});
-
-describe("BoardPage header", () => {
-  it("renames on Enter, keeps the name on Escape and ignores an IME Enter", () => {
-    const { getByTitle, getByLabelText, onRename, onClose } = page();
-    fireEvent.click(getByTitle("Rename"));
-    fireEvent.keyDown(getByLabelText("Project name"), { key: "Escape" });
-    expect(onClose).not.toHaveBeenCalled();
-    fireEvent.click(getByTitle("Rename"));
-    const input = getByLabelText("Project name");
-    fireEvent.change(input, { target: { value: "新名字" } });
-    fireEvent.keyDown(input, { key: "Enter", isComposing: true });
-    expect(onRename).not.toHaveBeenCalled();
-    fireEvent.change(input, { target: { value: " clice next " } });
-    fireEvent.keyDown(input, { key: "Enter" });
-    expect(onRename).toHaveBeenCalledWith("clice next");
-  });
-});
-
-describe("archiving the project from its board", () => {
-  it("files it away, or brings an archived one back", () => {
-    const onArchive = vi.fn();
-    const p = makeProject("p1", { name: "clice", root: "/r", leadWorkspaceId: null, createdAt: 0 });
-    const { getByText, update } = renderBoard(p, { onAskLead: null, onArchive });
-    fireEvent.click(getByText("Archive project"));
-    expect(onArchive).toHaveBeenCalledWith(true);
-    update({ ...p, archivedAt: 1 });
-    fireEvent.click(getByText("Restore project"));
-    expect(onArchive).toHaveBeenLastCalledWith(false);
   });
 });

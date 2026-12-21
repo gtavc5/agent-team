@@ -46,7 +46,7 @@ import {
   type TurnError,
 } from "./codex-rpc";
 import { applyNonInteractiveGitEnv } from "./git-env";
-import { CODEX_CAPABILITIES } from "./handle";
+import { CODEX_CAPABILITIES, CODEX_COMPACT_ARGS_ERROR, hasCompactArguments } from "./handle";
 import { parsePanelToolArgs } from "./panel-dispatch";
 import { panelToolJsonSchema } from "./panel-schema";
 import type { PanelToolset } from "./panel-tools";
@@ -301,6 +301,7 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
   private panelToolsDeclared = false;
 
   private turn: CodexActiveTurn | null = null;
+  private lastCompacting = false;
   private idleTimer?: NodeJS.Timeout;
   private idleRetirement?: Promise<void>;
 
@@ -430,7 +431,13 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
 
   private readonly recovery = new CodexRecovery();
   private readonly projector = new CodexStreamProjector(
-    (event) => this.emitEvent(event),
+    (event) => {
+      this.emitEvent(event);
+      if (event.kind === "subagent_start" || event.kind === "subagent_done") {
+        this.syncRunState();
+        this.emit("backgroundTasks");
+      }
+    },
     (name) => this.allowedPanelTools().find((t) => t.name === name),
   );
   private readonly steers = new Map<
@@ -474,8 +481,23 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
     return this.turn !== null;
   }
 
+  get isCompacting(): boolean {
+    return Boolean(this.turn && (this.turn.compacting || this.turn.compactionItems.size > 0));
+  }
+
+  private syncCompacting(): void {
+    const compacting = this.isCompacting;
+    if (compacting === this.lastCompacting) return;
+    this.lastCompacting = compacting;
+    this.emit("compaction_changed");
+  }
+
   get runState(): RunState {
-    return this.turn !== null ? "working" : "idle";
+    return this.turn !== null ? "working" : this.projector.hasActiveSubagents ? "waiting" : "idle";
+  }
+
+  get backgroundTaskList() {
+    return this.projector.backgroundTaskList;
   }
 
   get effectiveEffort(): string | null {
@@ -624,7 +646,8 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
     // Codex retains tool declarations from thread/start; a pre-upgrade read-only
     // thread resumed without panelToolsDeclared cannot call newly granted tools,
     // so do not advertise them in developerInstructions.
-    const advertisePanel = !readOnly || !resuming || this.panelToolsDeclared;
+    const advertisePanel =
+      !readOnly || !resuming || this.panelToolsDeclared || this.panelTools?.tools.length === 0;
     const panelInstructions = advertisePanel ? this.panelTools?.instructions : undefined;
     const instructions = readOnly
       ? panelInstructions?.includes(READ_ONLY_ADVISOR_INSTRUCTIONS)
@@ -738,6 +761,14 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
   }
 
   async send(input: string | PromptEnvelope, hooks?: SendHooks): Promise<SendReceipt | void> {
+    const prompt: PromptEnvelope =
+      typeof input === "string" ? { text: input, inputId: "codex" } : input;
+    const { text, panelContext } = prompt;
+    const trimmed = text.trim();
+    if (panelContext === undefined && hasCompactArguments(trimmed)) {
+      if (hooks) return { disposition: "rejected", error: CODEX_COMPACT_ARGS_ERROR };
+      throw new Error(CODEX_COMPACT_ARGS_ERROR);
+    }
     if (this.idleRetirement) {
       const generation = this.generation;
       await this.idleRetirement;
@@ -750,10 +781,7 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
       if (hooks) return { disposition: "rejected", error, retryable: true };
       throw new Error(error);
     }
-    const prompt: PromptEnvelope =
-      typeof input === "string" ? { text: input, inputId: "codex" } : input;
-    const { text, panelContext } = prompt;
-    const compact = panelContext === undefined && text.trim() === "/compact";
+    const compact = panelContext === undefined && trimmed === "/compact";
     const prepared = this.recovery.prepare(prompt, compact, this.sessionId);
     if (!prepared) return RECOVERY_REJECTED;
     const { recovery, previous, texts } = prepared;
@@ -907,7 +935,12 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
     expectedTurnId?: string,
   ): Promise<boolean> {
     const turn = this.turn;
-    if (!turn || turn.interruptRequested || turn.capacityRetry || message.trim() === "/compact")
+    if (
+      !turn ||
+      turn.interruptRequested ||
+      turn.capacityRetry ||
+      /^\/compact(?:\s|$)/.test(message.trim())
+    )
       return false;
     const manual = expectedTurnId !== undefined;
     if (manual && this.steerTurnId !== expectedTurnId) return false;
@@ -1075,7 +1108,6 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
     this.client = null;
     this.syncSteerTurn();
     this.connecting = null;
-    this.projector.clearProcessActivity();
     if (client?.exited && !client.closed) {
       const exited = client.exited;
       this.retiring.add(exited);
@@ -1084,6 +1116,7 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
         this.refreshIdleState();
       });
     }
+    this.projector.clearProcessActivity();
     client?.close();
     this.refreshIdleState();
     if (client && !this.idleRetirement) this.observer?.onClose();
@@ -1104,6 +1137,7 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
   private resetTurnAttempt(turn: CodexActiveTurn): void {
     turn.resetAttempt();
     this.syncSteerTurn();
+    this.syncCompacting();
     this.observation.resetTurnAttempt();
   }
 
@@ -1117,6 +1151,7 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
     this.recovery.discardAttempt();
     this.projector.resetTurn();
     this.syncSteerTurn();
+    this.syncCompacting();
     this.syncRunState();
   }
 
@@ -1136,6 +1171,7 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
     turn.cleanup();
     this.recovery.discardAttempt();
     this.syncSteerTurn();
+    this.syncCompacting();
     this.recordTurnUsage(turn.startedAt);
     if (completedTurnId !== undefined) this.finishPendingSteers(completedTurnId);
     this.finishPendingSteers();
@@ -1283,7 +1319,6 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
       !!active?.awaitingPrompt,
       !!active?.compacting,
     );
-    this.projector.trackCommand(item, started);
     if (method === "turn/started" || started) this.emit("deploy_activity");
     this.observation.observeUsage(
       method,
@@ -1312,6 +1347,7 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
           turn.context = null;
           turn.compactionItems.clear();
           turn.openStep(Date.now());
+          this.syncCompacting();
         }
         turn.turnId = turnFrame.id;
         turn.started = true;
@@ -1411,15 +1447,23 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
       const turn = this.turn;
       if (!turn || !this.matchesTurn(turnId)) return;
       if (started) {
+        if (turn.compactionItems.has(item.id)) return;
         turn.compactionItems.add(item.id);
         turn.noteCompactionBoundary(true, Date.now());
         this.syncSteerTurn();
+        this.syncCompacting();
         turn.context = null;
+        this.emitEvent({
+          kind: "compact",
+          phase: "started",
+          content: "Compacting context",
+        });
         return;
       }
       turn.compactionItems.delete(item.id);
       turn.noteCompactionBoundary(false, Date.now());
       this.syncSteerTurn();
+      this.syncCompacting();
       // The compacted-context update can arrive before item/completed (codex/session-lifecycle).
       this.context = turn.context;
       this.emitEvent({

@@ -1,4 +1,4 @@
-import type { QuestionAnswer } from "../../../shared/questions";
+import { allowsOtherOption, type QuestionAnswer } from "../../../shared/questions";
 import type { UiDialogRequest } from "../../../shared/ui-dialog";
 import type { UiDialogIdentity } from "../../../shared/workspace-types";
 import { uiDialogKey } from "./uiDialogs";
@@ -23,7 +23,7 @@ export function loadQuestionDraft(dialog: UiDialogRequest): QuestionAnswer[] {
       "selected" in a &&
       Array.isArray(a.selected) &&
       a.selected.every((s: unknown) => q.options.some((o) => o.label === s)) &&
-      (!("other" in a) || typeof a.other === "string")
+      (!("other" in a) || (allowsOtherOption(q) && typeof a.other === "string"))
     )
       return a as QuestionAnswer;
     return { id: q.id, selected: [] };

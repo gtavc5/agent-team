@@ -25,7 +25,6 @@ export function ObjectiveDetail({
   onClose,
   onOpenSession,
   onOpenIssue,
-  onAskLead,
 }: {
   objective: Objective;
   all: Objective[];
@@ -37,7 +36,6 @@ export function ObjectiveDetail({
   onClose: () => void;
   onOpenSession: (workspaceId: string) => void;
   onOpenIssue: (id: string) => void;
-  onAskLead: ((objectiveId: string) => void) | null;
 }) {
   const tr = useProjectT();
   const byId = new Map(all.map((x) => [x.id, x]));
@@ -78,13 +76,7 @@ export function ObjectiveDetail({
 
   return (
     <DetailPane id="bp-objective-detail" label={o.title}>
-      <DetailHead id={o.id} close={onClose}>
-        {onAskLead && (
-          <button className="bp-ask" onClick={() => onAskLead(o.id)}>
-            {tr("askLead")}
-          </button>
-        )}
-      </DetailHead>
+      <DetailHead id={o.id} close={onClose} />
       <h2 className="bp-detail-title">
         <InlineMd>{o.title}</InlineMd>
       </h2>

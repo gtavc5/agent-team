@@ -1,4 +1,4 @@
-import type { StartSessionArgs } from "../../../src/project/tools";
+import type { StartSessionArgs } from "../../../src/project/domain";
 import type { Workspace } from "../../../src/workspace/workspace";
 import { setupProjects, withTask } from "../projectHarness";
 

@@ -1,6 +1,7 @@
 import { useWorkspaceT } from "../ui/i18n/workspace";
 import { useState, type ReactNode } from "react";
 import {
+  allowsOtherOption,
   validQuestionAnswers,
   type QuestionAnswer,
   type QuestionItem,
@@ -19,6 +20,7 @@ function QuestionField({
 }) {
   const tr = useWorkspaceT();
   const choice = q.multiSelect ? "checkbox" : "radio";
+  const allowOther = allowsOtherOption(q);
   return (
     <fieldset className="question-field">
       <legend>{q.question}</legend>
@@ -45,7 +47,7 @@ function QuestionField({
           </span>
         </label>
       ))}
-      {q.isOther && q.options.length > 0 && (
+      {q.options.length > 0 && allowOther && (
         <label className="dialog-checkbox">
           <input
             type={choice}
@@ -62,7 +64,7 @@ function QuestionField({
           {tr("otherChoice")}
         </label>
       )}
-      {(!q.options.length || answer.other !== undefined) && (
+      {(!q.options.length || (allowOther && answer.other !== undefined)) && (
         <label className="dialog-field">
           <span>{tr(q.options.length ? "otherResponse" : "responseLabel")}</span>
           <input

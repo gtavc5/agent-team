@@ -1,13 +1,33 @@
-export type ContextCategoryId = "system" | "schema" | "user" | "assistant" | "tool";
+export const CONTEXT_CATEGORY_IDS = ["system", "schema", "user", "assistant", "tool"] as const;
+export type ContextCategoryId = (typeof CONTEXT_CATEGORY_IDS)[number];
 
-export type ContextSourceKind =
-  "pi" | "acp-transcript" | "acp-usage-fallback" | "codex" | "codex-usage-fallback" | "none";
+export const CONTEXT_SOURCE_KINDS = [
+  "pi",
+  "acp-transcript",
+  "acp-usage-fallback",
+  "codex",
+  "codex-usage-fallback",
+  "none",
+] as const;
+export type ContextSourceKind = (typeof CONTEXT_SOURCE_KINDS)[number];
 
-export type ContextStatus = "ok" | "fallback" | "unavailable";
+export const CONTEXT_STATUSES = ["ok", "fallback", "unavailable"] as const;
+export type ContextStatus = (typeof CONTEXT_STATUSES)[number];
 
-export type ContextStepEvent = "compact" | "edit" | "model";
+export const CONTEXT_STEP_EVENTS = ["compact", "edit", "model"] as const;
+export type ContextStepEvent = (typeof CONTEXT_STEP_EVENTS)[number];
 
-export type ContextPreviewKind = "text" | "diff" | "code";
+export const CONTEXT_PREVIEW_KINDS = ["text", "diff", "code"] as const;
+export type ContextPreviewKind = (typeof CONTEXT_PREVIEW_KINDS)[number];
+
+export const CONTEXT_ITEM_SOURCES = [
+  "pi-session",
+  "acp-transcript-full",
+  "acp-transcript",
+  "codex-rollout",
+] as const;
+
+export const CONTEXT_EPOCH_BACKENDS = ["codex", "pi"] as const;
 
 export interface SessionContextAgent {
   id: string;
@@ -36,11 +56,13 @@ export interface SessionContextSummary {
   hasRecordedSystem: boolean;
 }
 
-export type TimingBasis = "active" | "elapsed" | "partial";
+export const CONTEXT_TIMING_BASES = ["active", "elapsed", "partial"] as const;
+export type TimingBasis = (typeof CONTEXT_TIMING_BASES)[number];
+export const CONTEXT_TIMING_MODES = ["3-part", "2-part", "none"] as const;
 
 export interface SessionContextTiming {
   available: boolean;
-  mode: "3-part" | "2-part" | "none";
+  mode: (typeof CONTEXT_TIMING_MODES)[number];
   /** Denominator basis: "active" (Pi/ACP), "elapsed" (Codex turn wall-clock), or "partial" (observed subset without model/turn denominator). */
   basis?: TimingBasis;
   totalActiveMs: number;
@@ -134,7 +156,7 @@ export interface SessionContextBrowser {
 export interface SessionContextEpoch {
   id: string;
   current: boolean;
-  backend: "codex" | "pi";
+  backend: (typeof CONTEXT_EPOCH_BACKENDS)[number];
   model: string | null;
   clearedAt: number | null;
   lastPromptTokens: number | null;
@@ -175,7 +197,7 @@ export interface SessionContextItemBody {
   estimatedTokens: number;
   lineCount: number;
   truncated: boolean;
-  source: "pi-session" | "acp-transcript-full" | "acp-transcript" | "codex-rollout";
+  source: (typeof CONTEXT_ITEM_SOURCES)[number];
   /** Opaque session identity matching the parent snapshot's sessionKey. */
   sessionKey?: string | null;
   previewKind: ContextPreviewKind;

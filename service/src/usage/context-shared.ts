@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import type * as SC from "../../../shared/session-context";
-import { ACP } from "../acp-provider/constants";
+import { bundledProvider } from "../session/acp/capabilities";
 import { MODEL_OPTIONS } from "../config/presets";
 import type { LifecycleRecord } from "../session/lifecycle";
 import {
@@ -74,8 +74,8 @@ export function isAbsentOrRejectedPathError(error: unknown): boolean {
 export function isAcpAssistantMessage(msg: JsonRecord): boolean {
   return (
     msg.role === "assistant" &&
-    ([msg.provider, msg.api].includes(ACP) ||
-      (typeof msg.model === "string" && msg.model.startsWith(`${ACP}/`)))
+    ([msg.provider, msg.api].includes(bundledProvider.id) ||
+      (typeof msg.model === "string" && msg.model.startsWith(`${bundledProvider.id}/`)))
   );
 }
 
@@ -461,3 +461,97 @@ export const ACP_CATEGORY_NAMES: Record<SC.ContextCategoryId, string> = {
   user: "User & Checkpoints",
   assistant: "Assistant & Thinking",
 };
+
+export function summarizeTokens(
+  steps: readonly SC.SessionContextStep[],
+  counts: Pick<SC.SessionContextSummary, "compactionCount" | "modelSwitchCount"> &
+    Partial<Pick<SC.SessionContextSummary, "contextEditCount" | "hasRecordedSystem">>,
+) {
+  const summary = { ...emptySummary(), ...counts, totalSteps: steps.length };
+  for (const step of steps) {
+    summary.totalTurns = Math.max(summary.totalTurns, step.turn ?? 0);
+    summary.cumulativeInput += step.inputTokens ?? 0;
+    summary.cumulativeCacheRead += step.cacheReadTokens ?? 0;
+    summary.cumulativeCacheWrite += step.cacheWriteTokens ?? 0;
+    summary.cumulativeOutput += step.outputTokens ?? 0;
+    if (step.promptTokens !== null) {
+      summary.livePromptTokens = step.promptTokens;
+      summary.peakPromptTokens = Math.max(summary.peakPromptTokens ?? 0, step.promptTokens);
+    }
+  }
+  const prompt =
+    summary.cumulativeInput + summary.cumulativeCacheRead + summary.cumulativeCacheWrite;
+  summary.cumulativeTotal = prompt + summary.cumulativeOutput;
+  summary.cacheHitRate = prompt > 0 ? summary.cumulativeCacheRead / prompt : null;
+  return summary;
+}
+
+// Prefer measured decode times for TPS. Whole-model durations still contribute
+// to active time on mixed transcripts, but never dilute the decode denominator.
+export class ContextTiming {
+  private readonly intervals: TimeInterval[] = [];
+  private toolRuns = 0;
+  private extraToolMs = 0;
+  private ttftMs = 0;
+  private readonly decode = { calls: 0, ms: 0, tokens: 0, measuredMs: 0 };
+  private readonly model = { calls: 0, ms: 0, tokens: 0, measuredMs: 0 };
+
+  addModel(output: number | null, duration: number | null, ttft: number | null = null) {
+    if (duration === null) return;
+    const sample = ttft === null ? this.model : this.decode;
+    this.ttftMs += ttft ?? 0;
+    sample.calls++;
+    sample.ms += duration;
+    if (output !== null && output >= 0 && duration > 0) {
+      sample.tokens += output;
+      sample.measuredMs += duration;
+    }
+  }
+  addTool(interval: TimeInterval | null | undefined, duration: number) {
+    this.toolRuns++;
+    if (interval) this.intervals.push(interval);
+    else this.extraToolMs += duration;
+  }
+  summary(): SC.SessionContextTiming {
+    const three = this.decode.calls > 0;
+    const sample = three ? this.decode : this.model;
+    if (!sample.calls && !this.toolRuns) return emptyTiming();
+    const toolMs = unionIntervalMs(this.intervals) + this.extraToolMs;
+    const tps = sample.measuredMs > 0 ? sample.tokens / (sample.measuredMs / 1000) : null;
+    return {
+      ...emptyTiming(),
+      available: true,
+      mode: three ? "3-part" : "2-part",
+      basis: sample.calls ? "active" : "partial",
+      totalActiveMs: this.ttftMs + this.decode.ms + this.model.ms + toolMs,
+      ttftMs: three ? this.ttftMs : null,
+      ttftCalls: this.decode.calls,
+      decodeMs: sample.calls ? sample.ms : null,
+      decodeCalls: sample.calls,
+      toolMs,
+      toolRuns: this.toolRuns,
+      tps,
+      tpsBasis: tps === null ? null : three ? "output / decode" : "output / model",
+    };
+  }
+}
+
+export function projectItemBody(
+  item: Pick<
+    SC.SessionContextItemBody,
+    "itemId" | "title" | "step" | "category" | "estimatedTokens" | "sessionKey" | "source"
+  >,
+  body: string,
+  truncated = false,
+  kind = detectPreviewKind(body),
+): SC.SessionContextItemBody {
+  const capped = capRawBody(body);
+  return {
+    ...item,
+    content: capped.content,
+    truncated: truncated || capped.truncated,
+    lineCount: countLines(capped.content),
+    previewKind: kind.previewKind,
+    ...(kind.language ? { language: kind.language } : {}),
+  };
+}

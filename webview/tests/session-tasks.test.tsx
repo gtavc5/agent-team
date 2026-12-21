@@ -79,10 +79,10 @@ describe("a session's background work, in its card", () => {
     expect(within(container).getByRole("button", { name: "Stop Queued child" })).toBeTruthy();
   });
 
-  it("hides the stop button for a task that cannot be cancelled", () => {
+  it("summarizes background work only when folded and keeps Stop everything available", () => {
     const card = ws("readonly", [
       agent("a", {
-        state: "waiting",
+        state: "working",
         backgroundTasks: [
           {
             id: "foreground",
@@ -94,7 +94,14 @@ describe("a session's background work, in its card", () => {
         ],
       }),
     ]);
-    expect(panel([card]).querySelector(".tp-stop")).toBeNull();
+    const container = panel([card, quiet], actions(), true);
+    const row = within(container.querySelector<HTMLElement>('[aria-label="readonly"]')!);
+    expect(row.getByText("1 in background")).toBeTruthy();
+    fireEvent.click(row.getByRole("button", { name: /Unfold/ }));
+    expect(row.getByText("foreground child")).toBeTruthy();
+    expect(row.queryByText(/1 in background/)).toBeNull();
+    expect(row.queryByRole("button", { name: "Stop foreground child" })).toBeNull();
+    expect(row.getByRole("button", { name: "Stop everything" })).toBeTruthy();
   });
 
   it("stops one task or stops everything of the session", () => {

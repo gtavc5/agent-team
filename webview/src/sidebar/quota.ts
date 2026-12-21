@@ -28,8 +28,7 @@ function baseQuotaRowName(row: Pick<QuotaRow, "provider" | "name">): string {
   const shortProvider = PROVIDER_SHORT_LABEL[provider] ?? provider;
   if (!name || provider === GOOGLE_AI_ULTRA) return shortProvider;
   if (provider === "antigravity-acp") {
-    const clean = name.replace(/^antigravity(?:[\s·:/-]+)?/i, "").trim();
-    const label = /^claude\s+and\s+gpt(?:\s+models)?$/i.test(clean) ? "Claude" : clean;
+    const label = name.replace(/^antigravity(?:[\s·:/-]+)?/i, "").trim();
     return label ? `Agy: ${label}` : "Agy";
   }
   if (provider === "openai-codex" || provider === "native-codex") {
@@ -133,7 +132,7 @@ export function quotaReasonLabel(
   switch (reason) {
     case "not configured":
       return tWorkspace("quotaNotConfigured");
-    case "waiting for ACP setup":
+    case "waiting for provider setup":
       return tWorkspace("quotaReasonWaitingAcpSetup");
     case "waiting for Pi session":
       return tWorkspace("quotaReasonWaitingPiSession");
@@ -150,7 +149,7 @@ export function quotaWaitingHint(row: QuotaRow): string | undefined {
   switch (row.reason) {
     case "not configured":
       return tWorkspace("quotaNotConfigured");
-    case "waiting for ACP setup":
+    case "waiting for provider setup":
       return tWorkspace("quotaWaitingSetup");
     case "checking usage":
       return tWorkspace("quotaWarmingUp");

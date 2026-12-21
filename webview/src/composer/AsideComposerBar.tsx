@@ -19,7 +19,7 @@ export function useAsideScope(args: {
   onFocusMainComposer?: () => void;
 }) {
   const { draftStore, workspace } = args;
-  const { asideScope } = useComposerDraftState(draftStore);
+  const { asideScope, target } = useComposerDraftState(draftStore);
   const storeAside = useAside(asideScope?.kind === "live" ? asideScope.asideId : null);
   const resolvedAside = args.activeAsideProp ?? storeAside;
   const isDraftAside =
@@ -30,7 +30,6 @@ export function useAsideScope(args: {
     !!resolvedAside &&
     asideScope.parentWorkspaceId === workspace.id;
   const inAsideScope = isDraftAside || isLiveAside;
-  const asideFrozen = isLiveAside && !!resolvedAside?.aside?.promoted;
   const anchorMessageId = isDraftAside
     ? asideScope.anchorMessageId
     : isLiveAside
@@ -46,17 +45,19 @@ export function useAsideScope(args: {
       : undefined;
   const handleExitAsideScope = useCallback(() => {
     if (args.onExitAsideScope) args.onExitAsideScope();
-    else draftStore.exitAsideScope();
+    else if (target) draftStore.exitAsideScope(target);
     args.onFocusMainComposer?.();
-  }, [args, draftStore]);
-  const selectAsideAgent = args.onSelectAsideAgent ?? draftStore.setAsideTargetAgent;
+  }, [args, draftStore, target]);
+  const selectAsideAgent = (agentId: string | null) => {
+    if (args.onSelectAsideAgent) args.onSelectAsideAgent(agentId);
+    else if (target) draftStore.setAsideTargetAgent(target, agentId);
+  };
   return {
     asideScope,
     resolvedAside,
     isDraftAside,
     isLiveAside,
     inAsideScope,
-    asideFrozen,
     anchorMessageId,
     selectedAsideAgent,
     predictedAsideAgentId,
@@ -68,7 +69,6 @@ export function useAsideScope(args: {
 export function AsideComposerBar({
   asideScope,
   resolvedAside,
-  asideFrozen,
   projectSealed,
   anchorMessageId,
   onJumpToMessage,
@@ -79,7 +79,6 @@ export function AsideComposerBar({
 }: {
   asideScope: AsideScope;
   resolvedAside?: Workspace;
-  asideFrozen: boolean;
   projectSealed: boolean;
   anchorMessageId?: string;
   inviting?: boolean;
@@ -144,7 +143,7 @@ export function AsideComposerBar({
         {chips.slice(0, -1)}
         <div className="aside-scope-tail">
           {chips.at(-1)}
-          {!asideFrozen && !projectSealed && (
+          {!projectSealed && (
             <button
               type="button"
               className={`aside-scope-add${asideScope.pickerOpen ? " active" : ""}`}

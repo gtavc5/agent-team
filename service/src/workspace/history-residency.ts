@@ -35,12 +35,16 @@ export class HistoryResidency {
     private readonly baseDir: string,
     private readonly lookup: WorkspaceLookup,
     private readonly reportError: (message: string) => void,
+    private readonly onLoaded?: (workspace: Workspace) => void,
   ) {
     this.searchIndex = new HistoryService(historyIndexFile(baseDir), historyFile(baseDir));
   }
 
   readStates() {
-    return loadAll(this.baseDir);
+    return loadAll(this.baseDir, (id, error) => {
+      this.preserveUnavailable(id);
+      console.error(`[state] ${id}: workspace metadata unreadable`, error);
+    });
   }
 
   settleOnRestore(settle: (workspace: Workspace) => void): void {
@@ -58,8 +62,13 @@ export class HistoryResidency {
 
   /** Deletes disk state without rewriting the index; callers save it once. */
   removeState(id: string): void {
+    try {
+      deleteWorkspaceState(this.baseDir, id);
+    } catch (error) {
+      this.preserveUnavailable(id);
+      throw error;
+    }
     this.unavailableIds.delete(id);
-    deleteWorkspaceState(this.baseDir, id);
     this.searchIndex.changed(id);
   }
 
@@ -72,7 +81,6 @@ export class HistoryResidency {
     if (ws.messagesLoaded) return true;
     try {
       ws.setMessages(loadWorkspaceMessages(this.baseDir, ws.id));
-      return true;
     } catch (error) {
       // Leave it unloaded; saving an empty array would destroy the unreadable history.
       console.error(`[state] ${ws.id}: history unreadable`, error);
@@ -80,6 +88,8 @@ export class HistoryResidency {
       this.reportError(`History of "${ws.name}" could not be read: ${reason}`);
       return false;
     }
+    this.onLoaded?.(ws);
+    return true;
   }
 
   schedule(id: string): void {

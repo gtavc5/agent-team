@@ -7,7 +7,7 @@ import {
   parseQueryClauses,
   type SearchQuery,
 } from "../../src/workspace/history-index";
-import { sidebarHits } from "../../src/workspace/history-service";
+import { sidebarHits } from "../../src/server/transcript-wire";
 import { historyIndexFile, historyOf } from "../../src/workspace/state";
 import { childTrace, historyMessage as msg, setupHistory } from "./helpers/history";
 import { setupProjects } from "./projectHarness";

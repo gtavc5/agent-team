@@ -7,10 +7,13 @@ import { yaatLayout } from "../storage/layout";
 import { CONTROL_CHAR, MAX_PARAM_LENGTH } from "./context-request";
 import {
   addCompactionTiming,
+  ContextTiming,
+  summarizeTokens,
   asRecord,
   buildPreview,
   capCategoriesToPrompt,
   capRawBody,
+  projectItemBody,
   countLines,
   createByteBudget,
   detectPreviewKind,
@@ -560,7 +563,12 @@ function walkActivePath(activePath: SessionEntry[]) {
   let currentModel: string | null = null;
   let currentProvider: string | null = null;
   let lastProvider: string | null = null;
-  const summary = emptySummary();
+  const summary = {
+    compactionCount: 0,
+    contextEditCount: 0,
+    modelSwitchCount: 0,
+    hasRecordedSystem: false,
+  };
   const toolCallSlots = new Map<string, { indices: number[]; head: number }>();
 
   for (let index = 0; index < activePath.length; index++) {
@@ -708,14 +716,6 @@ function walkActivePath(activePath: SessionEntry[]) {
           })).indices.push(callSlotIndex);
         });
 
-        summary.cumulativeInput += inputTokens ?? 0;
-        summary.cumulativeCacheRead += cacheReadTokens ?? 0;
-        summary.cumulativeCacheWrite += cacheWriteTokens ?? 0;
-        summary.cumulativeOutput += outputTokens ?? 0;
-        if (promptTokens !== null) {
-          summary.livePromptTokens = promptTokens;
-          summary.peakPromptTokens = Math.max(summary.peakPromptTokens ?? 0, promptTokens);
-        }
         recordCategoryEntry(entry.id, "assistant", message, index);
         pendingCompactionTokensBefore = undefined;
         contextEditPending = false;
@@ -781,13 +781,6 @@ function walkActivePath(activePath: SessionEntry[]) {
     }
   }
 
-  summary.totalSteps = steps.length;
-  summary.totalTurns = steps.at(-1)?.turn ?? 0;
-  const cumulativePromptTokens =
-    summary.cumulativeInput + summary.cumulativeCacheRead + summary.cumulativeCacheWrite;
-  summary.cumulativeTotal = cumulativePromptTokens + summary.cumulativeOutput;
-  summary.cacheHitRate =
-    cumulativePromptTokens > 0 ? summary.cumulativeCacheRead / cumulativePromptTokens : null;
   summary.hasRecordedSystem = system.recorded;
 
   return {
@@ -795,7 +788,7 @@ function walkActivePath(activePath: SessionEntry[]) {
     matchedToolResultStep,
     steps,
     stepAux,
-    summary,
+    summary: summarizeTokens(steps, summary),
     lastProvider,
   };
 }
@@ -984,21 +977,7 @@ function applyLifecycleTiming(
   const resolveToolDuration: ToolDurationResolver = (stepIndex, toolCallId, fallbackDurationMs) =>
     resolveToolTiming(stepIndex, toolCallId, fallbackDurationMs)?.durationMs ?? null;
 
-  let ttftTotalMs = 0;
-  let ttftCallCount = 0;
-  let decodeTotalMs = 0;
-  let decodeCallCount = 0;
-  let fallbackModelTotalMs = 0;
-  let fallbackModelCallCount = 0;
-  const allToolIntervals: TimeInterval[] = [];
-  let fallbackToolTotalMs = 0;
-  let toolRunCount = 0;
-  let hasThreePartTiming = false;
-  let outputTokensWithDecode = 0;
-  let decodeMsWithOutput = 0;
-  let outputTokensWithFallbackModel = 0;
-  let fallbackModelMsWithOutput = 0;
-
+  const totals = new ContextTiming();
   stepAux.forEach((aux, stepIndex) => {
     const step = steps[stepIndex];
     const markers = stepGroups[stepIndex]?.markers;
@@ -1031,12 +1010,11 @@ function applyLifecycleTiming(
       const resolved = resolveToolTiming(stepIndex, call.toolCallId, call.durationMs);
       if (!resolved) continue;
       measuredToolRuns++;
+      totals.addTool(resolved.interval, resolved.durationMs);
       if (resolved.interval) {
         stepToolIntervals.push(resolved.interval);
-        allToolIntervals.push(resolved.interval);
       } else {
         stepFallbackToolMs += resolved.durationMs;
-        fallbackToolTotalMs += resolved.durationMs;
       }
     }
     const stepToolMs =
@@ -1051,28 +1029,7 @@ function applyLifecycleTiming(
         ? null
         : (modelDurationMs ?? 0) + (stepToolMs ?? 0);
 
-    if (threePart) {
-      hasThreePartTiming = true;
-      ttftTotalMs += threePart.ttftMs;
-      ttftCallCount += 1;
-      decodeTotalMs += threePart.decodeMs;
-      decodeCallCount += 1;
-    }
-    const validOutputTokens =
-      step.outputTokens !== null && step.outputTokens >= 0 ? step.outputTokens : null;
-    if (threePart && validOutputTokens !== null && threePart.decodeMs > 0) {
-      outputTokensWithDecode += validOutputTokens;
-      decodeMsWithOutput += threePart.decodeMs;
-    }
-    fallbackModelTotalMs += fallbackModelMs ?? 0;
-    if (fallbackModelMs !== null) {
-      fallbackModelCallCount += 1;
-      if (validOutputTokens !== null && fallbackModelMs > 0) {
-        outputTokensWithFallbackModel += validOutputTokens;
-        fallbackModelMsWithOutput += fallbackModelMs;
-      }
-    }
-    toolRunCount += measuredToolRuns;
+    totals.addModel(step.outputTokens, threePart?.decodeMs ?? fallbackModelMs, threePart?.ttftMs);
   });
 
   const withCompactions = (timing: SC.SessionContextTiming) =>
@@ -1083,39 +1040,7 @@ function applyLifecycleTiming(
       sessionIdFilter,
     );
 
-  if (!hasThreePartTiming && fallbackModelCallCount === 0 && toolRunCount === 0) {
-    return { timing: withCompactions(emptyTiming()), resolveToolDuration };
-  }
-
-  const toolTotalMs = unionIntervalMs(allToolIntervals) + fallbackToolTotalMs;
-  const hasModelTiming = hasThreePartTiming || fallbackModelCallCount > 0;
-  const tpsTokens = hasThreePartTiming ? outputTokensWithDecode : outputTokensWithFallbackModel;
-  const tpsDurationMs = hasThreePartTiming ? decodeMsWithOutput : fallbackModelMsWithOutput;
-  const tps = tpsDurationMs > 0 ? tpsTokens / (tpsDurationMs / 1000) : null;
-  const timing: SC.SessionContextTiming = {
-    ...emptyTiming(),
-    available: true,
-    mode: hasThreePartTiming ? "3-part" : "2-part",
-    basis: hasModelTiming ? "active" : "partial",
-    totalActiveMs: hasThreePartTiming
-      ? ttftTotalMs + decodeTotalMs + fallbackModelTotalMs + toolTotalMs
-      : fallbackModelTotalMs + toolTotalMs,
-    ttftMs: hasThreePartTiming && ttftCallCount > 0 ? ttftTotalMs : null,
-    ttftCalls: hasThreePartTiming ? ttftCallCount : 0,
-    decodeMs: hasThreePartTiming
-      ? decodeCallCount > 0
-        ? decodeTotalMs
-        : null
-      : fallbackModelCallCount > 0
-        ? fallbackModelTotalMs
-        : null,
-    decodeCalls: hasThreePartTiming ? decodeCallCount : fallbackModelCallCount,
-    toolMs: toolTotalMs,
-    toolRuns: toolRunCount,
-    tps,
-    tpsBasis: tps === null ? null : hasThreePartTiming ? "output / decode" : "output / model",
-  };
-  return { timing: withCompactions(timing), resolveToolDuration };
+  return { timing: withCompactions(totals.summary()), resolveToolDuration };
 }
 
 function boundedItemId(prefix: "sys:section:" | "schema:" | "entry:", rawKey: string): string {
@@ -1149,6 +1074,7 @@ function buildContextItems(
   },
   targetStep: number,
   resolveToolDuration?: ToolDurationResolver,
+  requestedId?: string,
 ): { items: BuiltContextItem[]; hasSystemMessage: boolean } | null {
   const { path, pathById } = active;
   const { stepByEntryId, matchedToolResultStep, steps } = walk;
@@ -1170,6 +1096,7 @@ function buildContextItems(
 
   const items: BuiltContextItem[] = [];
   const pushItem = (draft: ContextItemDraft) => {
+    if (requestedId && draft.id !== requestedId) return;
     const { body, previewSource, language, ...rest } = draft;
     const cappedBody = capRawBody(body);
     const preview = buildPreview(previewSource);
@@ -1184,7 +1111,7 @@ function buildContextItems(
     });
   };
 
-  if (systemMessage) {
+  if (systemMessage && !requestedId?.startsWith("entry:")) {
     const systemState = replaySystemState(
       path,
       stepByEntryId,
@@ -1243,6 +1170,7 @@ function buildContextItems(
 
     for (const [sectionName, sectionText] of Object.entries(systemMessage.sections ?? {})) {
       if (typeof sectionText !== "string") continue;
+      if (requestedId && requestedId !== boundedItemId("sys:section:", sectionName)) continue;
       const detected = detectPreviewKind(sectionText);
       pushSystemDraft(
         boundedItemId("sys:section:", sectionName),
@@ -1261,6 +1189,7 @@ function buildContextItems(
     for (const tool of systemMessage.toolsAdded ?? []) {
       const toolName = nonEmptyString(asRecord(tool).name);
       if (!toolName) continue;
+      if (requestedId && requestedId !== boundedItemId("schema:", toolName)) continue;
       const prettyBody = safeJsonStringify(tool, 2);
       const trackedOrigin = systemState.tools.get(toolName);
       pushSystemDraft(
@@ -1279,6 +1208,8 @@ function buildContextItems(
   }
 
   for (const projectedEntry of projection.entries) {
+    const id = boundedItemId("entry:", projectedEntry.sourceEntry.id);
+    if (requestedId && id !== requestedId) continue;
     const visibleMessages = projectedEntry.messages
       .map(asRecord)
       .filter((message) => !(message.role === "bashExecution" && message.excludeFromContext));
@@ -1377,7 +1308,7 @@ function buildContextItems(
       : previewText;
     const detected = detectPreviewKind(bodyText);
     pushItem({
-      id: boundedItemId("entry:", projectedEntry.sourceEntry.id),
+      id,
       category,
       step,
       tag,
@@ -1847,22 +1778,20 @@ export function readPiContextItem(options: {
   const targetStep = options.step ?? totalSteps;
   if (!Number.isInteger(targetStep) || targetStep < 1 || targetStep > totalSteps) return null;
 
-  const matchedItem = buildContextItems(active, walk, targetStep)?.items.find(
-    (item) => item.id === options.itemId,
+  const matched = buildContextItems(active, walk, targetStep, undefined, options.itemId)?.items[0];
+  if (!matched) return null;
+  return projectItemBody(
+    {
+      itemId: matched.id,
+      title: matched.label,
+      step: matched.step,
+      category: matched.category,
+      estimatedTokens: matched.estimatedTokens,
+      source: "pi-session",
+      sessionKey: options.sessionId ?? loaded.headerId,
+    },
+    matched.content,
+    matched.truncated,
+    matched,
   );
-  if (!matchedItem) return null;
-  return {
-    itemId: matchedItem.id,
-    title: matchedItem.label,
-    step: matchedItem.step,
-    category: matchedItem.category,
-    estimatedTokens: matchedItem.estimatedTokens,
-    lineCount: matchedItem.lineCount,
-    truncated: matchedItem.truncated,
-    source: "pi-session",
-    sessionKey: options.sessionId ?? loaded.headerId,
-    previewKind: matchedItem.previewKind,
-    ...(matchedItem.language ? { language: matchedItem.language } : {}),
-    content: matchedItem.content,
-  };
 }

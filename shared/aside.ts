@@ -32,14 +32,6 @@ export interface AsideAdvisorMeta {
   carriedTimestamp?: number;
 }
 
-export interface AsidePromotion {
-  agentId: string;
-  agentName: string;
-  agentAvatar: string;
-  agentColor?: string;
-  promotedAt: number;
-}
-
 export interface AsideAdvisorLastReply {
   messageId: string;
   agentId: string;
@@ -56,7 +48,6 @@ export interface AsideState {
   anchorMessageId: string;
   anchor: AsideAnchorSnapshot;
   advisors: Record<string, AsideAdvisorMeta>;
-  promoted?: AsidePromotion;
   summary?: Pick<
     AsideInfo,
     "turnCount" | "latestPreview" | "lastReplyByAdvisor" | "lastReplyByModel"
@@ -103,12 +94,6 @@ export interface AsideForwardRefSource {
   agentAvatar?: string;
   messageId: string;
   contextMode?: AsideContextMode;
-}
-
-export interface AgentHandoffSeed {
-  asideId: string;
-  text: string;
-  turnCount: number;
 }
 
 export interface AsideAdvisorSpec {
@@ -546,7 +531,7 @@ export interface AsideSummaryAgent {
   isDefault?: boolean;
 }
 
-/** Single truth for an aside advisor reply eligible for hints, carry-forward, quotes, peer context, and handoff. */
+/** Single truth for an aside advisor reply eligible for hints, carry-forward, quotes, and peer context. */
 export function isAcceptedAsideReply(
   m: Pick<AsideSummaryMessage, "kind" | "status" | "content">,
 ): boolean {
@@ -583,7 +568,7 @@ export function isAcceptedAsideInput(
   return doneReplyInputIds.has(m.id) || (m.status === "done" && !failedReplyInputIds.has(m.id));
 }
 
-/** Single visible turn counter shared by collapsed summary, joined divider priorCount, and handoff turnCount. */
+/** Single visible turn counter shared by collapsed summary and joined divider priorCount. */
 export function countAsideTurns(messages: readonly AsideSummaryMessage[]): number {
   const { doneReplyInputIds, failedReplyInputIds } = collectAsideReplyInputMaps(messages);
   let count = 0;

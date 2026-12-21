@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { UsageObservation } from "../../../shared/usage";
 
-import { ACP } from "../acp-provider/constants";
+import { providerCapabilities } from "./acp/capabilities";
 
 const obj = (v: unknown): Record<string, unknown> =>
   v && typeof v === "object" ? (v as Record<string, unknown>) : {};
@@ -56,7 +56,7 @@ export function piAssistantUsage(
 ): (Omit<UsageObservation, "id"> & { id?: string }) | null {
   const response = text(msg.responseId);
   const channel = text(msg.provider);
-  if (msg.role !== "assistant" || msg.api === ACP || channel === ACP) return null;
+  if (msg.role !== "assistant" || providerCapabilities(channel, msg.api).ownsUsage) return null;
   const totals = piUsageTotals(msg.usage);
   if (!totals) return null;
   const { input, output, cacheRead, cacheWrite } = totals;

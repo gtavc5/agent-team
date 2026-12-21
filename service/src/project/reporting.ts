@@ -16,7 +16,7 @@ import {
 } from "./report-journal";
 import { oneLine, projectLead, projectMembers } from "./session-view";
 import type { Project, ProjectStore } from "./store";
-import type { FinishPatch } from "./tools";
+import type { FinishPatch } from "./domain";
 
 // A worker has had nothing to run for this long before the lead is told it
 // went idle without reporting: a finished background task starts the turn
@@ -34,7 +34,12 @@ export interface ProjectReportingDeps {
   leadOnline(project: Project): boolean;
   stamp(projectId: string, sessionId?: string): Promise<Stamp>;
   takeStartSlot(earliest?: number): number;
-  later(projectId: string, ms: number, fn: () => void): ReturnType<typeof setTimeout> | undefined;
+  later(
+    projectId: string,
+    ms: number,
+    fn: () => void,
+    label?: string,
+  ): ReturnType<typeof setTimeout> | undefined;
   cancelTimer(timer: ReturnType<typeof setTimeout>): void;
   assertDispatchAllowed(): void;
   deliver(
@@ -205,11 +210,18 @@ export class ProjectReporting {
   private settleAfter(w: Workspace, ms: number): void {
     const pending = this.settling.get(w.id);
     if (pending) this.deps.cancelTimer(pending);
-    const t = this.deps.later(w.projectLink!.projectId, ms, () => {
-      this.settling.delete(w.id);
-      void this.tellIfSilent(w.id).catch((error) => console.error("[projects]", error));
-      this.showAwaiting(w);
-    });
+    const secs = Math.round(ms / 1000);
+    const label = `${secs}s worker settle check (waiting to confirm worker report): "${oneLine(w.name, 80) || w.id}"`;
+    const t = this.deps.later(
+      w.projectLink!.projectId,
+      ms,
+      () => {
+        this.settling.delete(w.id);
+        void this.tellIfSilent(w.id).catch((error) => console.error("[projects]", error));
+        this.showAwaiting(w);
+      },
+      label,
+    );
     if (t) this.settling.set(w.id, t);
   }
 
@@ -343,10 +355,15 @@ export class ProjectReporting {
     const delay = this.deps.takeStartSlot();
     if (delay === 0) return this.carryOnNow(w, cut);
     this.carrying.add(w.id);
-    const t = this.deps.later(w.projectLink!.projectId, delay, () => {
-      this.carrying.delete(w.id);
-      this.carryOnNow(w, cut);
-    });
+    const t = this.deps.later(
+      w.projectLink!.projectId,
+      delay,
+      () => {
+        this.carrying.delete(w.id);
+        this.carryOnNow(w, cut);
+      },
+      `Post-restart resume delay: "${oneLine(w.name, 80) || w.id}"`,
+    );
     if (!t) this.carrying.delete(w.id);
   }
 
@@ -411,11 +428,25 @@ export class ProjectReporting {
     const w = this.deps.host.workspace(workspaceId);
     const id = w?.projectLink?.role === "worker" ? w.projectLink.projectId : undefined;
     if (!w || !id) throw new Error("This session has no project lead");
+    const link = w.projectLink;
+    const lead = this.leadOf(id);
+    const owner = this.deps.requireActive(id).lead;
     const receivedAt = Date.now();
     const stamp = final && finish.context ? await this.deps.stamp(id, w.id) : undefined;
     const { ack, online } = await this.deps.commitLock.run(id, () => {
       const project = this.deps.requireActive(id);
       this.checkReporting(w);
+      if (
+        this.deps.host.workspace(workspaceId) !== w ||
+        w.projectLink !== link ||
+        link?.role !== "worker" ||
+        link.projectId !== id ||
+        !owner ||
+        project.lead?.workspaceId !== owner.workspaceId ||
+        project.lead.hostId !== owner.hostId ||
+        this.leadOf(id) !== lead
+      )
+        throw new Error("This session no longer reports to this project");
       const journal = this.journal(id);
       const online = this.deps.leadOnline(project);
       const waiting = online && !this.leadOf(id)?.resolveAgent();

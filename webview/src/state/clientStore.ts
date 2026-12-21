@@ -27,13 +27,7 @@ import type {
   WorkspaceMessagesFrame,
 } from "../../../shared/ws-protocol";
 import { emptyUi, receiveUi, withoutOwner, type LiveNotice, type LiveUi } from "./extensionUi";
-import {
-  applyStreamBatch,
-  downgradedMessageIds,
-  mergeLatestPage,
-  withoutLiveTiming,
-  type PendingEvent,
-} from "./stream";
+import { applyStreamBatch, mergeLatestPage, withoutLiveTiming, type PendingEvent } from "./stream";
 import { retainInactiveTranscripts } from "./transcriptRetention";
 
 // Hidden tabs get no animation frames; stream events still need applying.
@@ -73,9 +67,8 @@ export function selectAgentCommands(
   workspaceId: string | null | undefined,
   agentId: string | null | undefined,
 ): CommandInfo[] {
-  return workspaceId && agentId
-    ? (state.commandsByAgent[workspaceId]?.[agentId] ?? state.globalCommands)
-    : state.globalCommands;
+  const backend = workspaceId && agentId && state.commandsByAgent[workspaceId]?.[agentId];
+  return backend && backend.length ? [...state.globalCommands, ...backend] : state.globalCommands;
 }
 
 export interface FlushScheduler {
@@ -177,7 +170,6 @@ function keepUi(previous: LiveUi, next: LiveUi): LiveUi {
 function applyMessagesPageToWorkspace(
   w: Workspace,
   frame: WorkspaceMessagesFrame,
-  downgraded: string[],
   epoch: number,
 ): Workspace {
   const incoming = frame.messages;
@@ -201,7 +193,6 @@ function applyMessagesPageToWorkspace(
   // A complete snapshot can prove an older cached row was removed.
   const messages =
     !hasMore && merged.length > incoming.length ? merged.slice(-incoming.length) : merged;
-  for (const id of downgradedMessageIds(w.messages, messages)) downgraded.push(id);
   return {
     ...w,
     messages: keepList(w.messages, messages),
@@ -528,7 +519,7 @@ export class ClientStore {
     this.noticeTimer = { expiresAt, cancel };
   }
 
-  applyFrame(msg: ServerWsMessage, epoch?: number): { downgradedMessageIds: string[] } | void {
+  applyFrame(msg: ServerWsMessage, epoch?: number): void {
     switch (msg.type) {
       case "init":
         this.applyInit(msg, epoch);
@@ -621,12 +612,7 @@ export class ClientStore {
         break;
       }
 
-      case "hosts_update":
-        this.commit({ hosts: keepList(this.state.hosts, msg.hosts) });
-        break;
-
       case "commands_update":
-        // Older servers have one global command list.
         this.commit({ globalCommands: keepList(this.state.globalCommands, msg.commands) });
         break;
 
@@ -695,7 +681,7 @@ export class ClientStore {
       }
 
       case "workspace_messages":
-        return { downgradedMessageIds: this.applyWorkspaceMessages(msg) };
+        return this.applyWorkspaceMessages(msg);
 
       case "workspace_created": {
         const ws = msg.workspace;
@@ -935,42 +921,25 @@ export class ClientStore {
     const { workspaces: previous, asides: previousAsides, pendingDialogs, hosts } = this.state;
     const incoming: Workspace[] = (msg.workspaces ?? []).filter((w) => !w.aside);
     const incomingAsides: Workspace[] = (msg.asides ?? []).filter((w) => !!w.aside);
-    const prevMap = new Map(previous.map((w) => [w.id, w]));
-    const workspaces =
-      previous.length === 0
-        ? incoming
-        : incoming.map((w) => {
-            const existing = prevMap.get(w.id);
-            return existing?.messagesLoaded
-              ? keepRecord(existing, {
-                  ...w,
-                  messages: existing.messages,
-                  messagesLoaded: true,
-                  hasMore: existing.hasMore,
-                })
-              : w;
-          });
-    const prevAsideMap = new Map(previousAsides.map((a) => [a.id, a]));
     const freshEpoch = epoch ?? this.state.connectionEpoch;
-    const asides =
-      previousAsides.length === 0
-        ? incomingAsides.map((a) =>
-            // A first snapshot already carrying history is fresh as of this
-            // epoch; cached history kept across reconnect keeps its older stamp.
-            a.messagesLoaded ? { ...a, messagesEpoch: freshEpoch } : a,
-          )
-        : incomingAsides.map((a) => {
-            const existing = prevAsideMap.get(a.id);
-            return existing?.messagesLoaded
-              ? keepRecord(existing, {
-                  ...a,
-                  messages: existing.messages,
-                  messagesLoaded: true,
-                  messagesEpoch: existing.messagesEpoch,
-                  hasMore: existing.hasMore,
-                })
-              : a;
-          });
+    const merge = (next: Workspace[], prior: Workspace[]) => {
+      const cached = new Map(prior.map((w) => [w.id, w]));
+      return next.map((w) => {
+        const old = cached.get(w.id);
+        if (w.messagesLoaded) return { ...w, messagesEpoch: freshEpoch };
+        return old?.messagesLoaded
+          ? keepRecord(old, {
+              ...w,
+              messages: old.messages,
+              messagesLoaded: true,
+              messagesEpoch: old.messagesEpoch,
+              hasMore: old.hasMore,
+            })
+          : w;
+      });
+    };
+    const workspaces = merge(incoming, previous);
+    const asides = merge(incomingAsides, previousAsides);
     const { config } = msg;
     const dialogs = msg.pendingDialogs ?? [];
     this.options.onReconcileQuestionDrafts?.(dialogs);
@@ -982,10 +951,10 @@ export class ClientStore {
       ),
       user: config.user ?? DEFAULT_USER,
       presets: config.presets ?? [],
-      models: config.models,
-      codexAuth: msg.codexAuth ?? config.codexAuth ?? null,
+      models: msg.models,
+      codexAuth: msg.codexAuth ?? null,
       recheckingCodexAuth: false,
-      globalCommands: msg.commands ?? config.commands ?? [],
+      globalCommands: msg.globalCommands ?? [],
       commandsByAgent: msg.commandsByAgent ?? {},
       extensionUi: {
         agents: msg.extensionUi ?? [],
@@ -1034,7 +1003,7 @@ export class ClientStore {
     });
   }
 
-  private applyWorkspaceMessages(msg: WorkspaceMessagesFrame): string[] {
+  private applyWorkspaceMessages(msg: WorkspaceMessagesFrame): void {
     this.flushStreamEvents();
     const bundledAsides = Array.isArray(msg.asides) ? msg.asides : [];
     const allFrames: WorkspaceMessagesFrame[] = [msg, ...bundledAsides];
@@ -1071,7 +1040,6 @@ export class ClientStore {
       frameById.set(frame.workspaceId, frame);
     }
 
-    const downgraded: string[] = [];
     const { workspaces, asides } = this.state;
     const epoch = this.state.connectionEpoch;
     const nextWorkspaces = keepList(
@@ -1079,7 +1047,7 @@ export class ClientStore {
       workspaces.map((w) => {
         const frame = frameById.get(w.id);
         if (!frame) return w;
-        return keepRecord(w, applyMessagesPageToWorkspace(w, frame, downgraded, epoch));
+        return keepRecord(w, applyMessagesPageToWorkspace(w, frame, epoch));
       }),
     );
     const nextAsides = keepList(
@@ -1087,7 +1055,7 @@ export class ClientStore {
       asides.map((a) => {
         const frame = frameById.get(a.id);
         if (!frame) return a;
-        return keepRecord(a, applyMessagesPageToWorkspace(a, frame, downgraded, epoch));
+        return keepRecord(a, applyMessagesPageToWorkspace(a, frame, epoch));
       }),
     );
 
@@ -1095,7 +1063,6 @@ export class ClientStore {
     if (retainedBoth.workspaces !== workspaces) patch.workspaces = retainedBoth.workspaces;
     if (retainedBoth.asides !== asides) patch.asides = retainedBoth.asides;
     this.commit(patch);
-    return downgraded;
   }
 
   private applyAgentRemoved(workspaceId: string, agentId: string): void {

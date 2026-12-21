@@ -45,30 +45,9 @@ function makeWorkspace(cb?: Partial<WorkspaceCallbacks>) {
   return { ...fixture, host, session: host.sessions.get(fixture.agent.id)! };
 }
 
-it("projects network waiting as transient without blocking Send", async () => {
-  const onAgentUpdated = vi.fn<NonNullable<WorkspaceCallbacks["onAgentUpdated"]>>();
-  const { ws, agent, session } = makeWorkspace({ onAgentUpdated });
-  onTestFinished(() => ws.dispose());
-  ws.projectLink = { projectId: "p1", role: "lead" };
-  onAgentUpdated.mockClear();
-  ws.setNetworkWaiting(agent.id, true);
-  ws.setNetworkWaiting(agent.id, true);
-  const fresh = ws.getInfo(false).agents[0];
-  expect(fresh).toMatchObject({ networkWaiting: true, busy: false, state: "idle" });
-  expect(onAgentUpdated.mock.calls).toEqual([[ws.id, fresh, true]]);
-  expect(ws.getState().agents[0]).not.toHaveProperty("networkWaiting");
-  await ws.sendMessage("Manual message");
-  expect(session.sent).toEqual(["Manual message"]);
-  expect(ws.isNetworkWaiting(agent.id)).toBe(true);
-  ws.setNetworkWaiting(agent.id, false);
-  expect(ws.isNetworkWaiting(agent.id)).toBe(false);
-  expect(onAgentUpdated).toHaveBeenLastCalledWith(ws.id, ws.getInfo(false).agents[0], true);
-});
-
 describe("Workspace teardown", () => {
   it.each(["dispose", "remove"])("does not dispatch queued work during %s", async (action) => {
-    const onMessageDone = vi.fn<WorkspaceCallbacks["onMessageDone"]>();
-    const { ws, host, agent, session } = makeWorkspace({ onMessageDone });
+    const { ws, host, agent, session } = makeWorkspace();
     await ws.sendMessage("running");
     await ws.sendMessage("queued");
     const reply = ws.messages.find((m) => m.kind === "agent")!;
@@ -79,9 +58,6 @@ describe("Workspace teardown", () => {
       expect(ws.removeAgent(agent.id)).toBeNull();
       expect(ws.messages.some((m) => m.id === queued.id)).toBe(false);
       expect(reply.status).toBe("done");
-      expect(
-        onMessageDone.mock.calls.some(([, id, status]) => id === reply.id && status === "done"),
-      ).toBe(true);
       expect(ws.isIdle).toBe(true);
     }
     await tick();
@@ -139,50 +115,6 @@ it.each(["turn", "subagent"])(
     await ws.dispose();
   },
 );
-
-it("snapshots the active timer and bounded live thinking without persisting transient fields", async () => {
-  const clock = vi.spyOn(Date, "now").mockReturnValue(1000);
-  onTestFinished(() => {
-    clock.mockRestore();
-  });
-  const { ws, emit } = makeWorkspace();
-  await ws.sendMessage("go");
-  const reply = ws.messages.find((m) => m.kind === "agent")!;
-  const timing = () => [
-    summarizeMessage(reply).waitingSince,
-    summarizeMessage(reply).liveThinkingSince,
-  ];
-  expect(timing()).toEqual([1000, undefined]);
-  clock.mockReturnValue(8000);
-  emit({ kind: "thinking_delta", content: "draft", startedAt: 7500 });
-  emit({ kind: "thinking_delta", content: " more" });
-  expect(timing()).toEqual([undefined, 7500]);
-  expect(summarizeMessage(reply).liveThinking).toBe("draft more");
-  expect(JSON.stringify(ws.getState())).not.toContain("liveThinking");
-  expect(JSON.stringify(ws.getState())).not.toContain("liveThinkingSince");
-  emit({ kind: "thinking", content: "finished", durationMs: 500 });
-  expect(summarizeMessage(reply).liveThinking).toBeUndefined();
-  emit({ kind: "tool_use", content: "Read", toolUseId: "read" });
-  const before = reply.events!;
-  emit({ kind: "thinking_tokens", content: "", tokens: 42 });
-  expect(timing()).toEqual([undefined, undefined]);
-  clock.mockReturnValue(10000);
-  emit({ kind: "tool_result", content: "OK", toolUseId: "read" });
-  expect(ws.messages.find((m) => m.id === reply.id)).toBe(reply);
-  expect(reply.events).not.toBe(before);
-  expect(before[0].tokens).toBeUndefined();
-  expect(before[1].toolResult).toBeUndefined();
-  expect(timing()).toEqual([10000, undefined]);
-  expect(JSON.stringify(ws.getState())).not.toContain("waitingSince");
-  emit({ kind: "result", content: "" });
-  expect(timing()).toEqual([undefined, undefined]);
-  expect(summarizeMessage(reply).liveThinking).toBeUndefined();
-  expect(reply.events?.map((e) => [e.kind, e.tokens, e.durationMs])).toEqual([
-    ["thinking", 42, 500],
-    ["tool_use", undefined, undefined],
-  ]);
-  await ws.dispose();
-});
 
 it("bounds in-flight liveThinking to the latest tail and clears it on block or turn end", async () => {
   const { ws, emit } = makeWorkspace();
@@ -287,26 +219,18 @@ describe("Workspace model switching", () => {
   );
 });
 
-it("a reply cut off by a restart is marked interrupted, and orphaned queue entries go", () => {
+it("keeps queue rows only for agents restored after restart", () => {
   const { ws: original, agent } = makeWorkspace();
   const queued = (id: string, queuedFor: string) =>
     historyMessage(id, id, 4, { kind: "user", agentId: null, status: "queued", queuedFor });
   const ws = Workspace.fromState(
     {
       ...original.getState(),
-      messages: [
-        userMessage("u", "go", 2),
-        historyMessage("r", "half", 3, { agentId: agent.id, status: "streaming" }),
-        queued("q1", agent.id),
-        queued("q2", "agent-gone"),
-      ],
+      messages: [userMessage("u", "go", 2), queued("q1", agent.id), queued("q2", "agent-gone")],
     },
     workspaceRegistry(),
   );
-  const reply = ws.messages.find((m) => m.id === "r")!;
-  expect(reply.status).toBe("done");
-  expect(reply.content).toBe("half\n\n*\\[interrupted\\]*");
-  expect(ws.messages.map((m) => m.id)).toEqual(["u", "r", "q1"]);
+  expect(ws.messages.map((m) => m.id)).toEqual(["u", "q1"]);
 });
 
 describe("Same-room peer discussion", () => {

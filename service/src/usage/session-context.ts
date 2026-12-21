@@ -1,13 +1,12 @@
 import type * as SC from "../../../shared/session-context";
-import { ACP } from "../acp-provider/constants";
+import { bundledProvider } from "../session/acp/capabilities";
 import { readAcpBindings } from "../storage/acp-registry";
 import { rejectRawDotSegments, yaatLayout } from "../storage/layout";
-import { readBounded } from "../storage/regular";
+import { readWorkspaceMetadata } from "../workspace/state";
 import {
   MAX_RETIRED_SESSIONS,
   type AgentState,
   type RetiredAgentSession,
-  type WorkspaceState,
 } from "../workspace/types";
 import { readAcpContext, readAcpContextItem, type AcpContextResult } from "./context-acp";
 import { readCodexContext, readCodexContextItem } from "./context-codex";
@@ -20,41 +19,16 @@ import {
 } from "./context-pi";
 import { ContextNotFoundError, type ContextItemQuery, type ContextQuery } from "./context-request";
 import * as shared from "./context-shared";
-import { readOnlyUsageSnapshot } from "./ledger";
+import { findAcpSession } from "./context-ledger";
 import { piSessionHeaderId } from "./workspace-bindings";
 
 export { ContextNotFoundError };
 
-const MAX_META_BYTES = 2 * 1024 * 1024;
-const LEDGER_SESSION_SQL =
-  "SELECT 1 FROM observations WHERE session = ? AND (source = 'acp' OR channel = ?) LIMIT 1";
-const LEDGER_PI_SESSION_SQL =
-  "SELECT 1 FROM observations WHERE pi_session_id = ? AND source = 'acp' LIMIT 1";
 const EPOCH_ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/;
 
-function readJsonRegular<T>(file: string, rootDir: string): T | null {
-  try {
-    const { bytes } = readBounded(file, MAX_META_BYTES, "Oversized context metadata", rootDir);
-    return JSON.parse(bytes.toString("utf8")) as T;
-  } catch {
-    return null;
-  }
-}
-
 function loadWorkspace(baseDir: string, workspaceId: string, agentId?: string) {
-  if (!/^[a-zA-Z0-9_-]+$/.test(workspaceId)) throw new ContextNotFoundError("No such workspace");
-  const layout = yaatLayout(baseDir);
-  const index = readJsonRegular<{ workspaceIds?: unknown }>(layout.workspaceIndexFile, layout.root);
-  if (!Array.isArray(index?.workspaceIds) || !index.workspaceIds.includes(workspaceId)) {
-    throw new ContextNotFoundError("No such workspace");
-  }
-  const workspace = readJsonRegular<WorkspaceState>(
-    layout.workspaceMetadataFile(workspaceId),
-    layout.root,
-  );
-  if (workspace?.id !== workspaceId || !Array.isArray(workspace.agents)) {
-    throw new ContextNotFoundError("No such workspace");
-  }
+  const [workspace] = readWorkspaceMetadata(baseDir, workspaceId);
+  if (!workspace) throw new ContextNotFoundError("No such workspace");
   const agents: SC.SessionContextAgent[] = workspace.agents.map((agent) => {
     const backend = agent.session?.config?.backend;
     return {
@@ -230,7 +204,7 @@ function resolvePiBackendSource(
   const routeModel = physicalModel ?? agent.model;
   const knownAcp =
     agent.session?.acpBound === true ||
-    (typeof routeModel === "string" && routeModel.startsWith(`${ACP}/`));
+    (typeof routeModel === "string" && routeModel.startsWith(`${bundledProvider.id}/`));
 
   if (knownAcp) {
     if (persistedSessionId !== null || sessionFile === null) {
@@ -255,12 +229,7 @@ function resolvePiBackendSource(
   let ledgerFailed = false;
   const isAcpInLedger = (sessionId: string | null): boolean => {
     if (!sessionId) return false;
-    const snapshot = readOnlyUsageSnapshot(
-      baseDir,
-      (db) =>
-        Boolean(db.prepare(LEDGER_SESSION_SQL).get(sessionId, ACP)) ||
-        Boolean(db.prepare(LEDGER_PI_SESSION_SQL).get(sessionId)),
-    );
+    const snapshot = findAcpSession(baseDir, sessionId);
     if (snapshot.status === "failed") {
       ledgerFailed = true;
       return false;

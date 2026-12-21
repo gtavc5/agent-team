@@ -5,7 +5,7 @@ import * as path from "path";
 import { ObjectiveStore, parse, serialize, type Objective } from "../../src/project/objectives";
 import { setupProjects as setup, tmpDir as tmp } from "./projectHarness";
 
-import type { ItemPatch, ObjectivePatch } from "../../src/project/tools";
+import type { ItemPatch, ObjectivePatch } from "../../src/project/domain";
 import { setupLeadProject, withProjectWatchClock } from "./helpers/project-scenarios";
 
 const objective = (id: string, over: Partial<Objective> = {}): Objective => ({

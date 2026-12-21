@@ -19,28 +19,32 @@ import { applyNonInteractiveGitEnv } from "./git-env";
 import { PI_CAPABILITIES, type BoundarySteer, type SessionEventMeta } from "./handle";
 import { HostSessionBase } from "./session-base";
 import { PanelBridge } from "./panel-bridge";
-import { allowsBoundarySteer, PiProviderAdapter, type PiFailure } from "./acp/adapter";
+import { PiProviderAdapter, type PiFailure } from "./acp/adapter";
 import { DEFAULT_IDLE_RETIRE_SECONDS } from "../config/config";
 import type {
   BackendRetireReason,
   BackendSessionEvents,
   ManagedBackend,
 } from "./backend-lifecycle";
-import { ACP, ACP_MCP_TIMEOUT_SECONDS, DEFAULT_BINDING_IDLE_MS } from "../acp-provider/constants";
-import { resolveAgyCliBinary } from "../acp-provider/agy";
-import type { AcpProcessTarget } from "./acp/process-exit";
+import { allowsBoundarySteer, bundledProvider } from "./acp/capabilities";
+
+import { providerProcessTarget, type AcpProcessTarget } from "./acp/process-exit";
 import { discoverLocalPiPackages, prepareControlledPiAgentHome } from "./pi-agent-home";
 import { PiExtensionUi } from "./pi-extension-ui";
 import { PiRpcClient, PiRpcResponseError, type PiRpcSpawnOptions, type Command } from "./pi-rpc";
 import { encodePrompt } from "./pi-recovery";
 import { PiSubagents } from "./pi-subagents";
-import { formatPiToolUse, extractPiToolResultText } from "./pi-tool-format";
+import {
+  contentText as userText,
+  formatPiToolUse,
+  extractPiToolResultText,
+} from "./pi-tool-format";
 import { isTokenCount, piAssistantUsage, type UsageRecorder } from "./usage-observation";
 import * as host from "./types";
 import { PiReply } from "./pi-stream";
 import { PiCatalog } from "./pi-catalog";
 import { GOOGLE_AI_ULTRA, piUltraLimit } from "./pi-ultra-limit";
-import { contentText as userText, row as obj, rows, string as str, type Row } from "./pi-values";
+import { row as obj, rows, string as str, type Row } from "./lf-json";
 
 export interface PiSessionOptions extends Pick<host.SessionConfig, "piBinary" | "piArgs"> {
   panel?: PanelBridge;
@@ -65,17 +69,6 @@ type Engine = {
   applying?: Promise<void>;
   replayModel?: string;
 };
-
-function resolvePackageRoot(entryPath: string): string {
-  let dir = path.dirname(path.resolve(entryPath));
-  for (let i = 0; i < 4; i++) {
-    if (fs.existsSync(path.join(dir, "package.json"))) return dir;
-    const parent = path.dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
-  }
-  return path.dirname(path.resolve(entryPath));
-}
 
 type PendingSteer = {
   wire: string;
@@ -173,14 +166,16 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
   private context: ContextUsage | null = null;
   private stats?: Row;
   private boundary?: (explicitOnly: boolean) => BoundarySteer | undefined;
-  private acpQuestionCapMs?: number;
+
   private readonly questions = new QuestionDialogs(
     () => (this.turn && !this.stopping ? this.identity() : undefined),
     (e, r) => this.emit(e, r),
-    () =>
-      (this.turn?.provider ?? this.catalog.applied?.split("/", 1)[0]) === ACP
-        ? this.acpQuestionCapMs
-        : undefined,
+    () => {
+      const seconds = PiProviderAdapter.capabilities(
+        this.turn?.provider ?? this.catalog.applied?.split("/", 1)[0],
+      ).toolTimeoutSeconds;
+      return seconds === undefined ? undefined : seconds * 1000;
+    },
   );
   private readonly extUi: PiExtensionUi;
   private log: ReturnType<typeof lifecycleWriter>;
@@ -736,10 +731,8 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
       if (c.piOffline !== false || options.catalogOnly) env.PI_OFFLINE = "1";
       else delete env.PI_OFFLINE;
 
-      env.PI_ANTIGRAVITY_BINDING_IDLE_MS ??= String(
-        c.piAcpBindingIdleMs ?? DEFAULT_BINDING_IDLE_MS,
-      );
-      this.acpQuestionCapMs = (ACP_MCP_TIMEOUT_SECONDS - 10) * 1000;
+      env.PI_ANTIGRAVITY_BINDING_IDLE_MS ??= String(c.piAcpBindingIdleMs ?? bundledProvider.idleMs);
+
       const extraArgs = options.piArgs ?? c.piArgs ?? [];
       const extensionsDisabled = extraArgs.some(
         (arg) => arg === "--no-extensions" || arg === "-ne",
@@ -768,18 +761,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
         ].find(fs.existsSync);
       if (!extension) throw new Error("Standalone Pi extension not found");
 
-      const acpProviderDir =
-        providerEntry === packages.piAntigravityEntryPath
-          ? providerEntry && path.dirname(providerEntry)
-          : providerEntry
-            ? resolvePackageRoot(providerEntry)
-            : undefined;
-      const acpBinary = resolveAgyCliBinary(env);
-      const acpTarget: AcpProcessTarget | undefined =
-        acpProviderDir || acpBinary
-          ? { providerDir: acpProviderDir, binary: acpBinary }
-          : undefined;
-
+      const acpTarget = providerProcessTarget(env, providerEntry, packages.piAntigravityEntryPath);
       const binary = options.piBinary ?? c.piBinary ?? env.YAAT_PI_BIN;
       args.unshift("--mode", "rpc");
       const effectiveExtraArgs: string[] = [];
@@ -1091,7 +1073,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
     const turnId = this.steerTurnId;
     const valid = () => this.turn === turn && this.steerTurnId === turnId && open();
     if (!engine || !turn || !turnId || turn.steer || !valid()) return;
-    const input = this.boundary?.(turn.provider === ACP);
+    const input = this.boundary?.(PiProviderAdapter.capabilities(turn.provider).explicitSteer);
     if (!input) return;
     const wire = `[Panel input ${input.envelope.inputId}]\n${input.envelope.text}`;
     const pending: PendingSteer = { input, wire, writing: false, observed: false };
@@ -1181,7 +1163,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
     if (f.type === "agent_start" && turn && this.life.phase === "running") {
       turn.steerCycleId = randomUUID();
       turn.provider = this.catalog.applied?.split("/", 1)[0];
-      if (turn.provider === ACP) this.acpBound = true;
+      if (PiProviderAdapter.capabilities(turn.provider).stateful) this.acpBound = true;
       this.syncSteerTurn();
     } else if (f.type === "agent_end" && turn) {
       turn.steerCycleId = undefined;
@@ -1220,6 +1202,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
     }
 
     if (f.type === "compaction_end") {
+      if (f.willRetry) this.provider.retry();
       const at = Date.now();
       const window = this.catalog.find()?.contextWindow;
       const { event, marker } = completedCompaction(f, window, history, turn?.compactionFloor);
@@ -1251,7 +1234,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
 
     if (f.type === "message_start" && msg.role === "assistant") {
       const provider = str(msg.provider);
-      if (provider === ACP || str(msg.api) === ACP) this.acpBound = true;
+      if (PiProviderAdapter.capabilities(provider, msg.api).stateful) this.acpBound = true;
       if (provider) {
         turn.provider = provider;
         this.syncSteerTurn();
@@ -1280,7 +1263,13 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
       }
       const content = str(update.delta ?? update.content) ?? "";
       if (content || update.type === "toolcall_start") this.confirmSteer(turn);
-      turn.reply.update(Number(update.contentIndex), String(update.type), content, this.event);
+      turn.reply.update(
+        Number(update.contentIndex),
+        String(update.type),
+        content,
+        this.event,
+        update.backgroundToolActivity === true,
+      );
     } else if (f.type === "message_end") {
       if (msg.role === "user") {
         const input = userText(msg.content);
@@ -1337,7 +1326,13 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
     if (["stop", "toolUse", "length"].includes(String(msg.stopReason))) this.confirmSteer(turn);
     rows(msg.content).forEach((b, i) => {
       if (b.type === "text" || b.type === "thinking")
-        turn.reply.update(i, `${b.type}_end`, str(b[b.type]) ?? "", this.event);
+        turn.reply.update(
+          i,
+          `${b.type}_end`,
+          str(b[b.type]) ?? "",
+          this.event,
+          b.backgroundToolActivity === true,
+        );
     });
     const message = msg as unknown as AssistantMessage;
     const { totalTokens, input, output, cacheRead, cacheWrite } = obj(message.usage);
@@ -1362,7 +1357,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
         Number(input) + Number(output) + Number(cacheRead) + Number(cacheWrite)) > 0
         ? `${message.provider}/${message.model}`
         : undefined;
-    if (message.provider === ACP || str(msg.api) === ACP) this.acpBound = true;
+    if (PiProviderAdapter.capabilities(message.provider, msg.api).stateful) this.acpBound = true;
     turn.stoppedMessage = message.stopReason === "stop" ? message : undefined;
     const classified = message.stopReason === "error" ? this.provider.classify(message) : undefined;
     turn.failure =
@@ -1382,7 +1377,8 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
         ? piUltraLimit(turn.failure.raw, message.model)
         : undefined;
     const nativeReset =
-      message.provider !== ACP && (!ultra || turn.ultraLimit?.kind === "allowance")
+      PiProviderAdapter.capabilities(message.provider).nativeLimitReset &&
+      (!ultra || turn.ultraLimit?.kind === "allowance")
         ? futureReset(msg.yaatLimitReset)
         : undefined;
     turn.reset = classified?.resetsAt ?? nativeReset ?? 0;

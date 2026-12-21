@@ -4,7 +4,6 @@ import { afterEach, expect, it, vi } from "vitest";
 import { FileOpenContext } from "../src/ui/fileRef";
 import { InlineMd, loadMath, MdBlock, StreamingMdBlock } from "../src/chat/markdown";
 import { EventItem } from "../src/chat/messages";
-import { planSource, type RawBlock } from "../src/ui/planSource";
 import { agent } from "./helpers/fixtures";
 
 afterEach(() => vi.unstubAllGlobals());
@@ -45,20 +44,6 @@ it("keeps an oversized worker report's Finished prefix before its placeholder", 
   expect(block.querySelector("code")?.textContent).toBe(payload);
 });
 
-it("copies the full PlainText fallback when no raw opener is provided", async () => {
-  const raw = "a long plain-text line\r\n".repeat(1600) + "end  ";
-  const writeText = vi.fn().mockResolvedValue(undefined);
-  vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
-  const view = render(<MdBlock>{`\`\`\`text\n${raw}\n\`\`\``}</MdBlock>);
-  const code = view.container.querySelector(".code-block pre code")!;
-  expect(code.querySelectorAll(":scope > span").length).toBeGreaterThan(1);
-  expect(code.textContent).toBe(raw);
-  expect(view.container.querySelector(".raw-excerpt-btn")).toBeNull();
-  fireEvent.click(view.getByRole("button", { name: "Copy" }));
-  await view.findByRole("button", { name: "Copied" });
-  expect(writeText).toHaveBeenCalledExactlyOnceWith(raw);
-});
-
 it("keeps existing DOM mounted when a streaming block crosses 24 KB", () => {
   const view = render(
     <StreamingMdBlock
@@ -75,19 +60,6 @@ it("keeps existing DOM mounted when a streaming block crosses 24 KB", () => {
   expect(details.open).toBe(true);
   expect(view.container.querySelector("button.raw-excerpt-btn")).toBeNull();
   expect(view.container.querySelector("span.raw-excerpt-btn")?.textContent).toContain("streaming");
-});
-
-it("opens a chat excerpt with its RawBlock and opener instead of a code copy action", () => {
-  const source = `\`\`\`json\n${payload}\n\`\`\``;
-  const [block] = planSource(source).raws;
-  const open = vi.fn<(raw: RawBlock, opener: HTMLElement) => void>();
-  const { container, getByRole } = render(<MdBlock onOpenRaw={open}>{source}</MdBlock>);
-  const opener = getByRole("button", { name: block.elisionLabel });
-  expect(opener.title).toBe(block.openLabel);
-  expect(container.querySelector(".raw-excerpt .raw-excerpt-btn")).toBe(opener);
-  expect(container.querySelector(".code-block, .copy-btn")).toBeNull();
-  fireEvent.click(opener);
-  expect(open).toHaveBeenCalledExactlyOnceWith(block, opener);
 });
 
 it("isolates external navigation and only opens a file reference through the workspace", () => {

@@ -6,7 +6,6 @@ import { AGENT_PRESETS } from "../../src/config/presets";
 import { loadConfig, loadUsagePricing } from "../../src/config/config";
 import { channelEstimate } from "../../src/usage/pricing";
 import { type TomlTable, usageObservation, writeConfig, writePricing } from "../usage-fixtures";
-import { loadCachedCommands, saveCachedCommands } from "../../src/workspace/state";
 
 const baseDir = () => testDirectory("config-test-");
 const configDir = (input: TomlTable | string = "") => writeConfig(baseDir(), input);
@@ -178,12 +177,10 @@ describe("loadConfig", () => {
   it.each(['"private-command"', "123"])("discards obsolete pi.acp.binary values (%s)", (value) => {
     const { pi } = config(`[pi.acp]
 binary = ${value}
-permissions = "auto_edit"
-runtime_updates = "notify"`);
+permissions = "auto_edit"`);
     expect(pi.acp).toEqual({
       ignoredBinary: true,
       permissions: "auto_edit",
-      runtime_updates: "notify",
     });
   });
 
@@ -351,13 +348,6 @@ describe("usage pricing config", () => {
       }
     }
   });
-});
-
-it("round-trips the slash-command cache", () => {
-  const d = baseDir();
-  const commands = [{ name: "context", description: "Context", argumentHint: "" }];
-  saveCachedCommands(d, commands);
-  expect(loadCachedCommands(d)).toEqual(commands);
 });
 
 const retirementDefaults = { idle_retire_seconds: 600, max_live_backends: 4 };

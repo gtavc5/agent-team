@@ -4,16 +4,6 @@ const SUBCOMMANDS = [
     description: "Inspect runtime, authentication, and sessions",
     options: ["--verbose"],
   },
-  {
-    name: "permissions",
-    description: "Configure permission mode",
-    options: ["default", "auto-edit", "yolo"],
-  },
-  {
-    name: "tool-activity",
-    description: "Configure tool progress display",
-    options: ["off", "compact", "full"],
-  },
 ] as const;
 
 export function completeAntigravityArguments(prefix: string) {

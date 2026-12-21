@@ -1,5 +1,5 @@
 import type { Workspace } from "../domain/client";
-import { sessionState } from "../panels/scope";
+import { sessionState } from "../workspace/agents";
 
 export type GroupStatus = "working" | "waiting" | "aside" | "idle";
 

@@ -32,6 +32,7 @@ A blocking P0/P1 finding needs a reachable scenario and a material consequence c
 - **Storage.** Check instance and checkout paths against `service/src/storage/layout.ts`, host tools against `host-paths.ts`, and repository paths against `repo/` and `project/paths.ts`. Check file modes, migration safety and writes outside those boundaries.
 - **UI.** Require rendered evidence of perceived geometry, focus and visible states on the affected surface. Use [UI_ZEN.md](../../../docs/UI_ZEN.md).
 - **Tests and Delete-First.** Flag assertions that freeze private CSS classes, DOM identity, CSS or animation literals, spy choreography or prompt phrasing. Question redundant viewport/theme combinations and Fast cases outside daily usability. Ask which failure a regression test reproduces. Look for shims and tombstone assertions left by retired mechanisms.
+- **Docs and comments.** Flag obvious code-narration comments or edit-diary comments, missing intent comments on non-obvious invariants or external quirks, and internal wire/storage/state-machine plumbing leaked into human docs (`README.md`, `docs/CHEATSHEET.md`, `docs/DEPLOY.md`).
 
 ## Handoff
 

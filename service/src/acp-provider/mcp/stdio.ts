@@ -17,7 +17,7 @@ import { randomUUID } from "node:crypto";
 import { request as httpRequest, type IncomingMessage } from "node:http";
 import { createInterface } from "node:readline";
 import { json } from "node:stream/consumers";
-import { PACKAGE_VERSION } from "../constants";
+import { PACKAGE_VERSION } from "../primitives/constants";
 import { resolveGatewayCall, transformToolsList } from "./gateway";
 
 function bridgeTarget() {

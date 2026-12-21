@@ -70,7 +70,7 @@ export function useTranscriptChoice<T extends Choice>(name: string, initial: T) 
     setValue(stored);
   } else if (scope && key && stored === undefined && !Object.is(value, initial)) {
     // No explicit override stored: follow the dynamic default (e.g. an
-    // aside archived or promoted after mount) instead of the mount-time one.
+    // aside archived after mount) instead of the mount-time one.
     latest.current = initial;
     setValue(initial);
   }

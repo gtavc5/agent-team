@@ -23,7 +23,6 @@ function boot(
     projects,
     rooms[0].id,
     {
-      sendReceipt: false,
       config: { ...initFrame([]).config, user: { name: "User", avatar: "U", language } },
     },
   );
@@ -39,13 +38,17 @@ const sendFrames = (sock: FakeSocket) => sock.frames("send_message");
 const selectWorkspace = (name: string) => fireEvent.click(screen.getByTitle(name));
 const typeDraft = (text: string) =>
   fireEvent.change(composer(), { target: { value: text, selectionStart: text.length } });
-const pressEnter = () =>
-  flushEffects(() => {
-    fireEvent.keyDown(composer(), { key: "Enter" });
-  });
-async function sendText(text: string) {
+async function pressEnter(sock: FakeSocket) {
+  const count = sendFrames(sock).length;
+  await flushEffects(() => fireEvent.keyDown(composer(), { key: "Enter" }));
+  const sent = sendFrames(sock)[count];
+  if (sent) {
+    await flushEffects(() => sock.receive({ type: "send_receipt", requestId: sent.requestId }));
+  }
+}
+async function sendText(sock: FakeSocket, text: string) {
   typeDraft(text);
-  await pressEnter();
+  await pressEnter(sock);
 }
 beforeEach(setupProjectApp);
 afterEach(() => {
@@ -68,7 +71,7 @@ describe("Same-room peer discussion controls", () => {
   });
 
   it("shows discussion controls only for a multi-target draft and sends the selected round count", async () => {
-    const socket = boot([room()]);
+    const sock = boot([room()]);
     expect(screen.queryByText(/No cross-review|不互评/)).toBeNull();
     const text = "@all proposal";
     typeDraft(text);
@@ -77,15 +80,15 @@ describe("Same-room peer discussion controls", () => {
     fireEvent.click(toggle);
     fireEvent.click(screen.getByRole("button", { name: /1 round|互评 1 轮/ }));
     expect(screen.getByRole("button", { name: /2 rounds|互评 2 轮/ })).toBeTruthy();
-    await pressEnter();
-    expect(sendFrames(socket).at(-1)).toMatchObject({ content: text, discussionRounds: 2 });
+    await pressEnter(sock);
+    expect(sendFrames(sock).at(-1)).toMatchObject({ content: text, discussionRounds: 2 });
     expect(screen.queryByText(/2 rounds|互评 2 轮/)).toBeNull();
     typeDraft(text);
     expect(screen.getByRole("button", { name: /No cross-review|不互评/ })).toBeTruthy();
   });
 
   it("restores review rounds with an unsent room draft", async () => {
-    const socket = boot([
+    const sock = boot([
       { id: "w1", name: "First", agents: [ALICE, BOB] },
       { id: "w2", name: "Second", agents: [BOB] },
     ]);
@@ -94,8 +97,8 @@ describe("Same-room peer discussion controls", () => {
     selectWorkspace("Second");
     selectWorkspace("First");
     expect(composer().value).toBe("@all proposal");
-    await pressEnter();
-    expect(sendFrames(socket).at(-1)).toMatchObject({
+    await pressEnter(sock);
+    expect(sendFrames(sock).at(-1)).toMatchObject({
       content: "@all proposal",
       discussionRounds: 1,
     });
@@ -103,13 +106,13 @@ describe("Same-room peer discussion controls", () => {
   it.each(["@all proposal", "@Alice @a1 proposal"])(
     "clears conflicting recipients on explicit pick: %s",
     async (text) => {
-      const socket = boot([room()]);
+      const sock = boot([room()]);
       typeDraft(text);
       fireEvent.click(targetBtn()!);
       fireEvent.click(screen.getByText("Bob", { exact: true }));
       expect(composer().value).toBe("proposal");
-      await pressEnter();
-      expect(sendFrames(socket).at(-1)).toMatchObject({ content: "proposal", target: BOB.id });
+      await pressEnter(sock);
+      expect(sendFrames(sock).at(-1)).toMatchObject({ content: "proposal", target: BOB.id });
     },
   );
 
@@ -135,7 +138,7 @@ describe("Same-room peer discussion controls", () => {
   ])(
     "renders the %s composer and reply labels, including the live relay limit",
     (language, hint, toggle, review, synthesis, relay, limit) => {
-      const socket = boot(
+      const sock = boot(
         [
           room({
             messages: [
@@ -157,7 +160,7 @@ describe("Same-room peer discussion controls", () => {
       expect(screen.getByText(review)).toBeTruthy();
       expect(screen.getByText(synthesis)).toBeTruthy();
       expect(screen.getByText(relay)).toBeTruthy();
-      receive(socket, {
+      receive(sock, {
         type: "message_done",
         workspaceId: "w1",
         messageId: "relay",
@@ -212,8 +215,8 @@ describe("App target agent routing and quick @ mention", () => {
     expect(targetName()).toBe("Bob");
     expect(targetBtn()!.className).toContain("is-locked");
 
-    await sendText("first question");
-    await sendText("follow-up question");
+    await sendText(sock, "first question");
+    await sendText(sock, "follow-up question");
 
     const sends = sendFrames(sock);
     expect(sends).toHaveLength(2);
@@ -244,7 +247,7 @@ describe("App target agent routing and quick @ mention", () => {
     expect(targetBtn()!.className).toContain("is-override");
     expect(targetBtn()!.className).not.toContain("is-locked");
 
-    await pressEnter();
+    await pressEnter(sock);
 
     // mentionTarget resets cleanly after send, restoring locked Bob indicator
     expect(input.value).toBe("");
@@ -252,7 +255,7 @@ describe("App target agent routing and quick @ mention", () => {
     expect(targetBtn()!.className).toContain("is-locked");
     expect(targetBtn()!.className).not.toContain("is-override");
 
-    await sendText("back to bob");
+    await sendText(sock, "back to bob");
 
     const sends = sendFrames(sock);
     expect(sends).toHaveLength(2);
@@ -289,7 +292,7 @@ describe("App target agent routing and quick @ mention", () => {
     expect(targetName()).toBe("Alice");
     expect(targetBtn()!.className).not.toContain("is-locked");
 
-    await pressEnter();
+    await pressEnter(sock);
     expect(sendFrames(sock)[0].target).toBeUndefined();
     expect(sendFrames(sock)[0].content).toBe("hi");
 
@@ -306,7 +309,7 @@ describe("App target agent routing and quick @ mention", () => {
     expect(composer().value).toBe("check this");
     expect(targetBtn()!.className).not.toContain("is-locked");
 
-    await pressEnter();
+    await pressEnter(sock);
     expect(sendFrames(sock)[1].content).toBe("check this");
     expect(sendFrames(sock)[1].target).toBeUndefined();
   });
@@ -335,13 +338,13 @@ describe("App target agent routing and quick @ mention", () => {
     selectWorkspace("ws2");
     expect(targetName()).toBe("Alice");
     expect(targetBtn()!.className).not.toContain("is-locked");
-    await sendText("msg in ws2");
+    await sendText(sock, "msg in ws2");
 
     // Switch back to ws1: still locked to Bob
     selectWorkspace("ws1");
     expect(targetName()).toBe("Bob");
     expect(targetBtn()!.className).toContain("is-locked");
-    await sendText("msg in ws1");
+    await sendText(sock, "msg in ws1");
 
     const sends = sendFrames(sock);
     expect(sends).toHaveLength(2);
@@ -363,7 +366,7 @@ describe("App target agent routing and quick @ mention", () => {
     expect(targetBtn()).toBeNull();
     expect(mentionButtons()).toHaveLength(0);
 
-    await sendText("solo message");
+    await sendText(sock, "solo message");
     const sends = sendFrames(sock);
     expect(sends).toHaveLength(1);
     expect(sends[0].content).toBe("solo message");

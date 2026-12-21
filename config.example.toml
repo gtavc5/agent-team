@@ -16,7 +16,7 @@
 #
 # Reload behavior:
 #   - Changes to `[runtime]`, `[server.proxy]`, `[hosts.*]`, and `[pi.acp]`
-#     (including `permissions`, `runtime_updates`, and `[pi.acp.proxy]`)
+#     (including `permissions` and `[pi.acp.proxy]`)
 #     require a service restart.
 #   - Other settings (including `[server].remote_uploads_url`, `[server].restart_command`,
 #     and `[auth]`) hot-reload automatically; changing `[auth].session_secret` invalidates
@@ -143,7 +143,6 @@ advertise = ["scout", "worker", "reviewer", "oracle"]
 # PI_ANTIGRAVITY_BINDING_IDLE_MS wins. Changes to [pi.acp] require a restart.
 # binding_idle_seconds = 300
 # permissions = "auto_edit"  # default | auto_edit | yolo
-# runtime_updates = "manual" # manual | notify | automatic
 
 # Built-in loopback CCPA proxy for Antigravity ACP traffic (restart required).
 # An existing AGY_ACP_CCPA_BASE_URL environment variable takes precedence.

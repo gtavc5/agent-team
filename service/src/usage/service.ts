@@ -6,6 +6,7 @@ import { hasLegacyUsageSchema, withLedger } from "./ledger";
 import { syncSources } from "./sync";
 import { overview } from "./queries";
 import type { UsageRequest } from "./request";
+import { UsageReadQueue } from "./read-queue";
 
 const bundle = join(__dirname, "usage-worker.js");
 type Data = UsageOverview;
@@ -101,24 +102,16 @@ export function refreshUsage(baseDir: string): Promise<number> {
 }
 
 // Bound queued work; simultaneous explicit refreshes share the collector scan.
-let tail = Promise.resolve();
-let outstanding = 0;
-async function queuedRead(job: UsageJob) {
-  if (outstanding >= 8) throw new Error("Usage reader busy");
-  outstanding++;
-  const scan = job.request?.refresh ? refreshUsage(job.baseDir) : undefined;
-  const read = Promise.all([tail, scan]).then(() => run(job));
-  tail = read.then(
-    () => undefined,
-    () => undefined,
+const reads = new UsageReadQueue("Usage reader busy");
+function queuedRead(job: UsageJob) {
+  return reads.read(
+    async () => {
+      const data = await run(job);
+      if (typeof data === "number") throw new Error("Invalid usage response");
+      return data;
+    },
+    () => (job.request?.refresh ? refreshUsage(job.baseDir) : undefined),
   );
-  try {
-    const data = await read;
-    if (typeof data === "number") throw new Error("Invalid usage response");
-    return data;
-  } finally {
-    outstanding--;
-  }
 }
 
 export async function usageView(

@@ -108,7 +108,6 @@ export interface PromptEnvelope {
   roomDiscussion?: true;
   // For later native Codex attempts, delta is only new panel context (empty if unchanged).
   recovery?: { outageId: string; supersedes: string[]; delta?: string };
-  consumesHandoff?: boolean;
 }
 
 export interface DispatchAttempt {

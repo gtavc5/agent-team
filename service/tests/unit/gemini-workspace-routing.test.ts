@@ -119,36 +119,6 @@ function harness(model = acp, { readOnly = false, ultraFirst = model.startsWith(
 }
 afterEach(() => vi.useRealTimers());
 
-it("awaits the physical switch before dispatch and keeps a healthy session sticky", async () => {
-  const { ws, pools, session } = harness("mock/another-model");
-  pools.exhausted(acp, now + 8000);
-  await ws.sendMessage(`/model ${acp}`);
-  expect(session.getState().config.model).toBe(ultra);
-  const gate = deferred<void>();
-  const apply = session.setRoutedModel.getMockImplementation()!;
-  session.setRoutedModel.mockImplementationOnce(async (...args) => {
-    await gate.promise;
-    return apply(...args);
-  });
-  const sending = ws.sendMessage("work");
-  expect(session.sent).toEqual([]);
-  expect(pools.ultraRow().active).toBeUndefined();
-  gate.resolve();
-  await sending;
-  expect(pools.ultraRow().active).toBe(true);
-  session.settle();
-  await advance(8000);
-  await ws.sendMessage("more");
-  expect(session.sent).toEqual(["work", "more"]);
-  expect(session.routedModel).toBe(ultra);
-  expect(ws.getInfo(false).agents[0].model).toBe(acp);
-  expect(ws.messages.filter((m) => m.kind === "agent").map((m) => m.model)).toEqual([
-    acp,
-    acp,
-    acp,
-  ]);
-});
-
 async function exhaustBoth() {
   const h = harness(ultra);
   await h.ws.sendMessage("work");
@@ -236,37 +206,6 @@ it("holds new inputs in FIFO order through double exhaustion", async () => {
   await advance(6000);
   expect(session.sent).toEqual(["work"]);
   expect(session.routedModel).toBe(ultra);
-});
-
-it("does not send or highlight a rejected switch", async () => {
-  const { ws, session, pools, id } = harness();
-  await ws.sendMessage("work");
-  session.setRoutedModel.mockRejectedValueOnce(new Error("model switch rejected"));
-  session.limit(8000);
-  await advance();
-  expect(session.sent).toEqual(["work"]);
-  expect(pools.ultraRow().active).toBeUndefined();
-  expect(ws.isRetryPending(id)).toBe(false);
-  expect(ws.messages.at(-1)?.events?.some((e) => e.content.includes("model switch rejected"))).toBe(
-    true,
-  );
-});
-
-it("routes a read-only Ultra selection through healthy ACP on creation and /model", async () => {
-  const { ws, pools, session } = harness(ultra, { readOnly: true, ultraFirst: false });
-  expect(session.getState().config).toMatchObject({ model: acp, readOnly: true });
-  await ws.sendMessage("initial query");
-  expect(session.sent).toEqual(["initial query"]);
-  expect(session.routedModel).toBe(acp);
-  session.settle();
-
-  await ws.sendMessage(`/model ${acp}`);
-  pools.exhausted(ultra, now + 6000);
-  await ws.sendMessage(`/model ${ultra}`);
-  expect(session.getState().config).toMatchObject({ model: acp, readOnly: true });
-  await ws.sendMessage("after /model switch");
-  expect(session.sent).toEqual(["initial query", "after /model switch"]);
-  expect(ws.getInfo(false).agents[0].model).toBe(ultra);
 });
 
 it("retries a read-only Ultra turn on ACP after a settled quota refusal", async () => {

@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { Locator, Page } from "playwright";
@@ -234,11 +234,11 @@ function basicTurnTape() {
   const prompt = recordedPrompt(ops[promptIdx]);
   return {
     prompt,
-    playQuoted: async (player: PiRpcPlayer, quotedText: string) => {
+    playQuoted: async (player: PiRpcPlayer, quotedText: string, source = "Pilot Agent") => {
       await playPi(player, ops.slice(0, promptIdx));
       await player.expect({
         type: "prompt",
-        message: `[Quoted from Pilot Agent]:\n${quotedText}\n\n${prompt}`,
+        message: `[Quoted from ${source}]:\n${quotedText}\n\n${prompt}`,
       });
       await playPi(player, ops.slice(promptIdx + 1));
       player.finish();
@@ -321,12 +321,14 @@ it("desktop queue cancel, fire-and-switch burst, 60-step trace, quote send, and 
   const heavyOutputBody = `DIAG_START\n${"metric-line-0123456789abcdef\n".repeat(720)}DIAG_END`;
   expect(Buffer.byteLength(heavyOutputBody, "utf8")).toBeGreaterThan(20_000);
 
+  let repoDir: string;
   let livePlayer: PiRpcPlayer | undefined;
   let quotePlayer: PiRpcPlayer | undefined;
   try {
     await pilotBrowser(
       (root) => {
-        const repoDir = join(root, "repo");
+        appendFileSync(join(root, "config.toml"), "\n[telemetry]\nenabled = true\n");
+        repoDir = join(root, "repo");
         initLightweightRepo(repoDir);
         const liveDir = join(root, "live-dir");
         const quoteDir = join(root, "quote-dir");
@@ -472,7 +474,31 @@ it("desktop queue cancel, fire-and-switch burst, 60-step trace, quote send, and 
         // Queue two follow-ups, cancel the second, and verify pending reload parity.
         const survivor = tape.prompt(1);
         await send(survivor);
+        const imageName = "屏幕截图.png";
+        const png = await page.screenshot();
+        await page
+          .locator(".input-row input[type=file]")
+          .setInputFiles({ name: imageName, mimeType: "image/png", buffer: png });
+        const upload = page.waitForResponse((res) => new URL(res.url()).pathname === "/upload");
         await send(cancelledText);
+        const response = await upload;
+        const image = (await response.json()) as { name: string; url: string };
+        expect(image.name).toBe(imageName);
+        expect(image.url).toMatch(/\.jpg$/);
+        const stored = await page.request.get(new URL(image.url, page.url()).href);
+        expect(stored.ok()).toBe(true);
+        expect((await stored.body()).subarray(0, 3)).toEqual(Buffer.from([255, 216, 255]));
+        await row(cancelledText).getByRole("button", { name: imageName }).click();
+        const preview = page.getByRole("dialog", { name: imageName });
+        const [download] = await Promise.all([
+          page.waitForEvent("download"),
+          preview.getByRole("link", { name: "Download" }).click(),
+        ]);
+        expect(download.suggestedFilename()).toBe(imageName);
+        expect(readFileSync(await download.path())).toEqual(await stored.body());
+        await page.keyboard.press("Escape");
+        await preview.waitFor({ state: "detached" });
+        expect(await page.getByRole("complementary", { name: "Files" }).count()).toBe(0);
         await remove(survivor).waitFor();
         await remove(cancelledText).waitFor();
         expect(await row(cancelledText).locator(".queued-badge").innerText()).toMatch(/^queued\b/);
@@ -480,6 +506,8 @@ it("desktop queue cancel, fire-and-switch burst, 60-step trace, quote send, and 
         await remove(cancelledText).click();
         await row(cancelledText).waitFor({ state: "detached" });
         expect(livePlayer!.sent.filter(({ type }) => type === "prompt")).toHaveLength(1);
+        await expect.poll(() => composer.inputValue()).toBe(cancelledText);
+        expect(await page.locator(".image-preview-item img").getAttribute("src")).toBe(image.url);
         const pending = await transcriptState(page);
         expect(pending.rows.filter(({ canRemove }) => canRemove)).toHaveLength(1);
         await refreshSession(page, () => remove(survivor).waitFor());
@@ -513,6 +541,10 @@ it("desktop queue cancel, fire-and-switch burst, 60-step trace, quote send, and 
         expect(await messages.innerText()).not.toContain(firstPrompt);
         expect(await messages.innerText()).not.toContain("Heavy diagnostic complete");
 
+        const source = messages.locator("#msg-alpha-msg");
+        await source.hover();
+        await source.getByRole("button", { name: "Quote this message" }).click();
+        await page.locator(".quote-bar").waitFor();
         // Switch 3 -> Archived Sibling.
         await page.locator(".ws-archive-toggle").click();
         await page.locator(".task-item-archived", { hasText: "Archived Sibling" }).click();
@@ -520,18 +552,25 @@ it("desktop queue cancel, fire-and-switch burst, 60-step trace, quote send, and 
         await page.locator(".archived-banner").waitFor();
         expect(await messages.innerText()).not.toContain(firstPrompt);
 
-        // Switch 4 -> Heavy Trace: quote a message and send a quoted follow-up.
+        // Carry the Lead quote into a worker. Check both live and reloaded jump targets.
         await selectSession(page, "Heavy Trace");
-        const quoteRow = messages.locator("#msg-hist-quote-target");
-        await quoteRow.waitFor();
-        await quoteRow.hover();
-        await quoteRow.getByRole("button", { name: "Quote this message" }).click();
-        await page.locator(".quote-bar").waitFor();
-        await composer.fill(basic.prompt);
-        await composer.press("Enter");
-        await messages.locator(".message-user .forward-ref").waitFor();
-        await basic.playQuoted(quotePlayer!, QUOTE_TARGET_TEXT);
+        await page.locator(".quote-bar", { hasText: "Alpha isolated marker" }).waitFor();
+        await send(basic.prompt);
+        await basic.playQuoted(
+          quotePlayer!,
+          "Alpha isolated marker",
+          `another session "Peer Alpha" (project: Realistic Desktop, cwd: ${repoDir})`,
+        );
         await expectMountedRowsBounded(page, "desktop heavy after quote send");
+        const reference = messages.getByRole("button", { name: /Jump to quoted message from/ });
+        for (const reload of [false, true]) {
+          if (reload) {
+            await selectSession(page, "Heavy Trace");
+            await refreshSession(page, () => reference.waitFor());
+          }
+          await reference.click();
+          await messages.locator("#msg-alpha-msg.message-highlight").waitFor();
+        }
 
         // Switch 5 -> Peer Beta.
         await selectSession(page, "Peer Beta");
@@ -546,6 +585,25 @@ it("desktop queue cancel, fire-and-switch burst, 60-step trace, quote send, and 
         expect(await messages.innerText()).not.toContain("Beta isolated marker");
         expect(await messages.innerText()).not.toContain("Heavy diagnostic complete");
 
+        const endpoint = new URL("/api/telemetry/summary", page.url()).href;
+        // Disconnect discards unsent telemetry. Read the persisted visit before exercising it.
+        await expect
+          .poll(
+            async () => {
+              const report = (await (await page.request.get(endpoint)).json()) as {
+                recentChains: { action: string }[][];
+              };
+              return report.recentChains
+                .reverse()
+                .flat()
+                .map((e) => e.action)
+                .filter((a) =>
+                  ["chat.quote", "chat.send_quote_cross", "chat.quote_jump"].includes(a),
+                );
+            },
+            { timeout: 10000 },
+          )
+          .toEqual(["chat.quote", "chat.send_quote_cross", "chat.quote_jump", "chat.quote_jump"]);
         // Drop all server WebSocket connections mid-stream and verify reconnect parity.
         await reconnectWorkspace(page, server, "ws-live", "Mid-stream reconnect");
         await expectEquivalent(page, pending);

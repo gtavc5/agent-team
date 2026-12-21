@@ -114,22 +114,10 @@ function asideTestConfig(modelList: ModelOption[] = models, withCodexAuth = fals
     checkedAt: 1,
   };
   return {
-    presets,
+    config: { presets },
     models: modelList,
-    commands: [],
-    hosts: {},
     ...(withCodexAuth ? { codexAuth } : {}),
   };
-}
-
-function dMsg(id: string, timestamp: number, asideDivider: NonNullable<Message["asideDivider"]>) {
-  return message(id, { kind: "system", agentId: null, timestamp, asideDivider });
-}
-
-function cardAuthors(root: ParentNode) {
-  return [
-    ...root.querySelectorAll(".aside-card .aside-turn-author, .aside-card .aside-advisor-trigger"),
-  ].map((el) => el.textContent);
 }
 
 function asideReplyEl(app: ReturnType<typeof bootProjectApp>, id: string) {
@@ -293,207 +281,20 @@ describe("Message-anchored Aside", () => {
   beforeEach(() => setupProjectApp());
   afterEach(() => resetProjectApp());
 
-  it("allows handoff after the advisor settles and warns about a second writer", async () => {
-    const allen = adv("a1", "Allen", { state: "working", busy: true });
-    const perseus = adv("adv1", "Perseus", {
-      model: "claude-opus-5-5",
-      color: "#C0C0C0",
-      context: { tokens: 42_000, window: 1_000_000 },
-    });
-    const { app, aside: asideStreaming } = bootAnchoredAside({
-      parentAgents: [allen],
-      parentFields: { name: "fix/ws-reconnect-lock" },
-      agents: [{ ...perseus, busy: true, state: "working", lastStreamAt: 200 }],
+  it("stops an advisor in the Aside without stopping the parent", () => {
+    const { app } = bootAnchoredAside({
+      agents: [adv("adv1", "Perseus", { busy: true, state: "working", lastStreamAt: 200 })],
       messages: [
         uMsg("u1", "Inspect lock", 100),
         rMsg("r1", "adv1", "Partial...", 110, { replyTo: "u1", status: "streaming" }),
       ],
-      asideOverrides: { turnCount: 1, latestPreview: "Partial..." },
     });
 
     clickButton(app, "Expand");
-    // While Perseus is streaming, advisor menu disables "Hand off to Perseus…".
-    clickButton(app, "Perseus");
-    const promoteDisabled = app.getByRole("menuitem", {
-      name: "Hand off to Perseus…",
-    }) as HTMLButtonElement;
-    expect(promoteDisabled.disabled).toBe(true);
-    fireEvent.keyDown(document, { key: "Escape" });
-
     clickButton(app, "Stop Perseus");
     expect(app.sock.frames("interrupt")).toMatchObject([
       { workspaceId: "aside-1", agentId: "adv1" },
     ]);
-
-    app.recv({
-      type: "message_done",
-      workspaceId: "aside-1",
-      messageId: "r1",
-      status: "done",
-      content: "Final recommendation",
-    });
-    app.recv({ type: "agent_idle", workspaceId: "aside-1", agentId: "adv1" });
-    app.recv({ type: "agent_state", workspaceId: "aside-1", agentId: "adv1", state: "idle" });
-    const finalAside = (agents: typeof asideStreaming.agents, aside: AsideInfo) => ({
-      ...asideStreaming,
-      agents,
-      messages: [
-        asideStreaming.messages[0],
-        rMsg("r1", "adv1", "Final recommendation", 110, { replyTo: "u1" }),
-      ],
-      aside,
-    });
-    // The server broadcasts the authoritative summary on aside idle.
-    app.recv({
-      type: "workspace_updated",
-      workspace: finalAside(
-        asideStreaming.agents.map((a) => ({
-          ...a,
-          busy: false,
-          state: "idle" as const,
-          lastStreamAt: undefined,
-        })),
-        makeAsideInfo("w1", "m1", { turnCount: 2, latestPreview: "Final recommendation" }),
-      ),
-    });
-
-    clickButton(app, "More actions for Perseus");
-    const promoteEnabled = app.getByRole("menuitem", {
-      name: "Hand off to Perseus…",
-    }) as HTMLButtonElement;
-    expect(promoteEnabled.disabled).toBe(false);
-    fireEvent.click(promoteEnabled);
-
-    const dialog = app.getByRole("dialog");
-    expect(dialog.textContent).toContain("Hand off to Perseus");
-    expect(dialog.textContent).toContain(
-      "Joins fix/ws-reconnect-lock with write access in the same worktree, carrying this aside's 2 turns. The aside stays read-only.",
-    );
-    expect(dialog.textContent).toContain("Allen is editing — this adds a second writer.");
-
-    clickButton(app, "Hand off");
-    const promoteReq = app.sock.frames("aside_promote").at(-1)!;
-    expect(promoteReq).toEqual({
-      type: "aside_promote",
-      asideId: "aside-1",
-      agentId: "adv1",
-      requestId: promoteReq.requestId,
-    });
-
-    await act(async () => {
-      receive(app.sock, {
-        type: "aside_result",
-        requestId: promoteReq.requestId,
-        ok: true,
-        asideId: "aside-1",
-        newAgentId: "a2",
-        newAgentName: "Perseus",
-      });
-      receive(app.sock, {
-        type: "workspace_updated",
-        workspace: finalAside(
-          [perseus],
-          makeAsideInfo("w1", "m1", {
-            turnCount: 2,
-            latestPreview: "Final recommendation",
-            promoted: {
-              agentId: "a2",
-              agentName: "Perseus",
-              agentAvatar: "avatars/Perseus.jpg",
-              agentColor: "#C0C0C0",
-              promotedAt: 300,
-            },
-          }),
-        ),
-      });
-      await Promise.resolve();
-    });
-
-    expect(app.getByRole("button", { name: "Collapse" })).not.toBeNull();
-    expect(app.getByText("· Handed off to Perseus")).not.toBeNull();
-  });
-  it("renders identical aside card and dividers across live frames vs fresh init + workspace_messages snapshot", () => {
-    const allen = adv("a1", "Allen");
-    const perseus = adv("adv1", "Perseus");
-    const laffey = adv("adv2", "Laffey");
-    const parent = workspace("w1", { name: "fix-lock", agents: [allen] });
-    const anchor = rMsg("m1", "a1", "Anchor", 50);
-
-    // Live session A
-    const liveApp = bootProjectApp([parent], [], "w1");
-    liveApp.history("w1", [anchor]);
-    const initialAside = workspace("aside-1", {
-      agents: [perseus, laffey],
-      aside: makeAsideInfo("w1", "m1"),
-    });
-    const dividerMsg = dMsg("d1", 100, {
-      kind: "parallel",
-      advisorNames: ["Perseus", "Laffey"],
-      advisorIds: ["adv1", "adv2"],
-    });
-    const u1a = uMsg("u1a", "Review", 110, { aside: { fanout: "f1", index: 0, included: [] } });
-    const u1b = uMsg("u1b", "Review", 111, { aside: { fanout: "f1", index: 1, included: [] } });
-    const r1a = rMsg("r1a", "adv1", "", 120, { replyTo: "u1a", status: "streaming" });
-    const r1b = rMsg("r1b", "adv2", "", 121, { replyTo: "u1b", status: "streaming" });
-    liveApp.recv({ type: "aside_created", aside: initialAside });
-    liveApp.recv({ type: "new_message", workspaceId: "aside-1", message: dividerMsg });
-    liveApp.recv({ type: "new_message", workspaceId: "aside-1", message: u1a });
-    liveApp.recv({ type: "new_message", workspaceId: "aside-1", message: u1b });
-    liveApp.recv({ type: "new_message", workspaceId: "aside-1", message: r1b });
-    liveApp.recv({ type: "new_message", workspaceId: "aside-1", message: r1a });
-    const streamTurn = (messageId: string, content: string) =>
-      liveApp.recv({
-        type: "stream_event",
-        workspaceId: "aside-1",
-        messageId,
-        event: { kind: "text_delta", content },
-      });
-    const doneTurn = (messageId: string, content: string) =>
-      liveApp.recv({
-        type: "message_done",
-        workspaceId: "aside-1",
-        messageId,
-        status: "done",
-        content,
-      });
-    streamTurn("r1a", "Perseus answer");
-    streamTurn("r1b", "Laffey answer");
-    doneTurn("r1b", "Laffey answer");
-    doneTurn("r1a", "Perseus answer");
-
-    clickButton(liveApp, "Expand");
-    const liveCardText = liveApp.container.querySelector(".aside-card")?.textContent;
-    const liveAuthors = cardAuthors(liveApp.container);
-
-    resetProjectApp();
-    setupProjectApp();
-
-    // Fresh reconnect session B via init + workspace_messages.asides
-    const snapshotAside = {
-      ...initialAside,
-      aside: makeAsideInfo("w1", "m1", { turnCount: 3, latestPreview: "Perseus answer" }),
-    };
-    const snapApp = bootProjectApp([parent], [], "w1", { asides: [snapshotAside] });
-    deliverRootPage(snapApp.recv, [anchor], {
-      asides: [
-        asidePageFrame([
-          dividerMsg,
-          u1a,
-          u1b,
-          { ...r1b, status: "done", content: "Laffey answer" },
-          { ...r1a, status: "done", content: "Perseus answer" },
-        ]),
-      ],
-    });
-
-    expect(asideReplyEl(snapApp, "r1a")).toBeNull();
-    clickButton(snapApp, "Expand");
-    const snapCardText = snapApp.container.querySelector(".aside-card")?.textContent;
-    const snapAuthors = cardAuthors(snapApp.container);
-
-    expect(snapAuthors).toEqual(["You", "Perseus", "Laffey"]);
-    expect(snapAuthors).toEqual(liveAuthors);
-    expect(snapCardText).toBe(liveCardText);
   });
 
   it(
@@ -522,7 +323,7 @@ describe("Message-anchored Aside", () => {
           rMsg("r1", first.id, "GPT take", 110, { replyTo: "u1" }),
         ],
         asideOverrides: { turnCount: 2, latestPreview: "GPT take" },
-        bootFields: { config: { ...asideTestConfig(catalog), telemetryEnabled: true } },
+        bootFields: { ...asideTestConfig(catalog), config: { presets, telemetryEnabled: true } },
       });
 
       clickButton(app, "Expand");
@@ -597,7 +398,7 @@ describe("Message-anchored Aside", () => {
   const bootDraftPicker = (opts: AsideBootOpts = {}) => {
     const { app } = bootAnchoredAside({
       history: [rMsg("m1", "a1", "Anchor", 100)],
-      bootFields: { config: asideTestConfig(models, true) },
+      bootFields: { ...asideTestConfig(models, true) },
       ...opts,
       noAside: opts.noAside ?? (opts.asideId === undefined && !opts.extraAsides),
     });
@@ -612,7 +413,7 @@ describe("Message-anchored Aside", () => {
         presetAgent("a1", "Allen", "google-ai-ultra/gemini-4-neon", { effort: "xhigh" }),
       ],
       bootFields: {
-        config: asideTestConfig([
+        ...asideTestConfig([
           modelOpt(model, "gemini 4 neon", "pi", {
             effortLevels: ["low", "medium", "high"],
             defaultEffort: "medium",
@@ -646,13 +447,11 @@ describe("Message-anchored Aside", () => {
       history: [rMsg("m1", "a1", "Anchor", 100)],
       noAside: true,
       bootFields: {
-        config: {
-          ...asideTestConfig([
-            modelOpt(presetModel, "gemini 4 neon (antigravity-acp)"),
-            modelOpt(parentModel, "gemini 4 neon (google-ai-ultra)"),
-          ]),
-          presets: [preset("Laffey", lead.color, presetModel)],
-        },
+        ...asideTestConfig([
+          modelOpt(presetModel, "gemini 4 neon (antigravity-acp)"),
+          modelOpt(parentModel, "gemini 4 neon (google-ai-ultra)"),
+        ]),
+        config: { presets: [preset("Laffey", lead.color, presetModel)] },
       },
     });
 
@@ -699,7 +498,7 @@ describe("Message-anchored Aside", () => {
         },
       },
       bootFields: {
-        config: asideTestConfig([
+        ...asideTestConfig([
           ...[peer, alias].map((id) =>
             modelOpt(id, "gemini 4 carbon (" + id.split("/")[0] + ")", "pi", {
               effortLevels: ["low", "high"],
@@ -774,7 +573,7 @@ describe("Message-anchored Aside", () => {
     expect(toggle.getAttribute("aria-label")).toBe(reason);
   });
 
-  it("sealed projects still expand asides locally but hide invite and Hand off", () => {
+  it("sealed projects still expand asides locally but hide invitations", () => {
     const perseus = adv("adv1", "Perseus", { model: "claude-opus-5-5" });
     const archivedAside = workspace("aside-2", {
       archivedAt: 123,
@@ -812,15 +611,6 @@ describe("Message-anchored Aside", () => {
     expect(app.container.querySelector(".aside-scope-strip")).not.toBeNull();
     expect(app.queryByRole("button", { name: "Add or remove models" })).toBeNull();
     fireEvent.keyDown(document.querySelector("textarea.chat-input")!, { key: "Escape" });
-
-    // Hand off is absent from the advisor menu while sealed.
-    fireEvent.click(
-      app.container.querySelector('.aside-card[data-aside-id="aside-1"] .aside-advisor-trigger')!,
-    );
-    const items = [...app.container.querySelectorAll(".aside-advisor-menu-item")].map(
-      (el) => el.textContent,
-    );
-    expect(items).not.toContain("Hand off to Perseus…");
   });
 
   it("a carried aside quote jumps home to its parent workspace, never the active one", async () => {
@@ -1035,7 +825,7 @@ describe("Message-anchored Aside", () => {
     const laffey = presetAgent("a1", "Laffey", "openai-codex/gpt-5.4");
     const parent = workspace("w1", { name: "aside-race", agents: [laffey] });
     const app = bootProjectApp([parent], [], "w1", {
-      config: asideTestConfig(models, true),
+      ...asideTestConfig(models, true),
     });
     app.history("w1", [rMsg("m1", "a1", "Anchor reply", 100)]);
 
@@ -1107,7 +897,7 @@ describe("Message-anchored Aside", () => {
       ...bootOpts,
       parentAgents,
       noAside: true,
-      bootFields: bootOpts.bootFields ?? { config: asideTestConfig(models, true) },
+      bootFields: bootOpts.bootFields ?? { ...asideTestConfig(models, true) },
       history: bootOpts.history ?? [rMsg("m1", parentAgents[0]?.id ?? "a1", "Anchor", 50)],
     });
     fireEvent.click(app.container.querySelector<HTMLButtonElement>("#msg-m1 .btn-aside")!);

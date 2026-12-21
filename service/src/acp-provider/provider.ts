@@ -9,16 +9,16 @@ import type {
 } from "@earendil-works/pi-ai";
 
 import { inspectAcpRuntime } from "./agy";
-import { AntigravityAcpError } from "./acp/errors";
-import { login } from "./constants";
-import { loadConfig, type AntigravityAcpConfig } from "./config";
+import { AntigravityAcpError } from "./primitives/errors";
+import { login } from "./primitives/constants";
+import { loadConfig, type AntigravityAcpConfig } from "./primitives/config";
 import {
   FALLBACK_MODELS,
   modelForAcpStream,
   projectModels,
   PROVIDER_ID,
   restoreModels,
-} from "./models";
+} from "./primitives/models";
 import { AntigravityRuntime } from "./runtime";
 
 export interface AntigravityProviderBundle {

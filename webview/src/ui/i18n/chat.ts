@@ -145,6 +145,11 @@ export const chatCatalog = {
     "zh-CN": "跳转到来自 {author} 的引用消息：{preview}",
   },
   removeQuote: { en: "Remove quote", "zh-CN": "移除引用" },
+  attachFiles: { en: "Attach files", "zh-CN": "附加文件" },
+  attachmentUploadFailed: {
+    en: "Attachment upload failed: {error}",
+    "zh-CN": "附件上传失败：{error}",
+  },
   attachImage: { en: "Attach image", "zh-CN": "附加图片" },
   projectSealed: { en: "Project sealed (read-only)", "zh-CN": "项目已封存（只读）" },
   messageOrMention: { en: "Message, or @ an agent", "zh-CN": "发送消息，或 @ 某个代理" },
@@ -473,6 +478,8 @@ export const chatCatalog = {
     en: "Some detail was shortened to fit this page.",
     "zh-CN": "部分细节已缩短以适应当前页面。",
   },
+  traceStarting: { en: "Starting…", "zh-CN": "正在启动…" },
+  traceWorking: { en: "Working…", "zh-CN": "正在运行…" },
   traceNoSteps: { en: "No trace steps recorded.", "zh-CN": "未记录任何轨迹步骤。" },
   traceStepShortened: {
     en: "Step shortened to fit this page.",

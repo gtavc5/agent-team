@@ -1,5 +1,16 @@
 import { StringDecoder } from "node:string_decoder";
-import { parseJson } from "./pi-values";
+
+export function parseJson<T = unknown>(text: string): T | undefined {
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    return undefined;
+  }
+}
+export type Row = Record<string, unknown>;
+export const row = (v: unknown): Row => (v && typeof v === "object" ? (v as Row) : {});
+export const rows = (v: unknown): Row[] => (Array.isArray(v) ? v.map(row) : []);
+export const string = (v: unknown) => (typeof v === "string" ? v : undefined);
 
 export const MAX_FRAME_BYTES = 32 * 1024 * 1024;
 type FrameErrorCode = "frame_too_large" | "invalid_json" | "incomplete_tail_frame";

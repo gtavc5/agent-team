@@ -9,7 +9,17 @@ import {
 
 import { normalizePanelToolArgs } from "./panel-schema";
 import type { PanelTool } from "./panel-tools";
-import { contentText, parseJson, row, type Row as Args } from "./pi-values";
+import { parseJson, row, rows, string, type Row } from "./lf-json";
+
+// User evidence contains only text; tool results retain a visible placeholder for other blocks.
+export function contentText(content: unknown, tool = false): string {
+  if (typeof content === "string") return content;
+  const block = ({ type, text }: Row) =>
+    type === "text" ? string(text) : tool ? `[${string(type) || "content"}]` : "";
+  return rows(content)
+    .map(block)
+    .join(tool ? "\n" : "");
+}
 
 type Edit = { oldText: string; newText: string };
 type Use = {
@@ -26,7 +36,7 @@ const EDIT_KEYS = ["edits", ...LEGACY_EDIT];
 const builtinTitles = new Set(["Read", "Write", "Edit", "Bash", "Grep", "Find", "Ls"]);
 
 const block = (text: string, lang?: string) => `\n${fenced(text, lang)}`;
-const json = (args: Args) =>
+const json = (args: Row) =>
   Object.keys(args).length ? block(JSON.stringify(args, null, 2), "json") : "";
 const inline = (value: unknown) =>
   isString(value) && value && value === value.trim() && !/[`\r\n]/.test(value)
@@ -39,7 +49,7 @@ const replacement = (value: unknown): value is Edit => {
   return isString(oldText) && isString(newText);
 };
 
-function editsOf(args: Args) {
+function editsOf(args: Row) {
   let { edits } = args;
   // Models occasionally serialize `edits` as a JSON string instead of an array.
   if (isString(edits)) edits = parseJson(edits) ?? null;
@@ -58,7 +68,7 @@ function editsOf(args: Args) {
 
 export function formatPiToolUse(
   toolName: string,
-  input?: Args,
+  input?: Row,
   owned?: ReadonlySet<string>,
   panelTools?: readonly Pick<PanelTool, "name" | "shape">[],
 ): Use {

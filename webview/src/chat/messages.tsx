@@ -2,6 +2,7 @@ import { originLabel } from "../workspace/originLabel";
 import { useT } from "../ui/i18n/chat";
 import { memo, useContext, useMemo, useState } from "react";
 import { DEFAULT_USER, type AgentInfo, type Message, type MessageOrigin } from "../domain/client";
+import { AttachmentChip } from "../ui/AttachmentChip";
 import { copySelectionAsMarkdown } from "../ui/clipboard";
 import { ImageLightbox } from "./ImageLightbox";
 import { formatFullDateTime, formatMessageTime } from "../ui/format";
@@ -415,11 +416,19 @@ export const MessageItem = memo(function MessageItem({
 
             {msg.images && msg.images.length > 0 && <MessageImages images={msg.images} />}
 
+            {isUser && !!msg.files?.length && (
+              <div className="attachment-chips">
+                {msg.files.map((file) => (
+                  <AttachmentChip key={file.url} name={file.name} url={file.url} />
+                ))}
+              </div>
+            )}
+
             {isUser
-              ? msg.content && (
+              ? body && (
                   <div className="message-content" onCopy={copySelectionAsMarkdown}>
                     {renderMentionContent(
-                      msg.content,
+                      body,
                       agents,
                       from?.role === "worker" ? workerAgent : undefined,
                       openMessageRaw,
@@ -442,6 +451,7 @@ export const MessageItem = memo(function MessageItem({
                               blocks={si === tailAt ? tailBlocks : timelineBlocks(seg.events)}
                               messageId={msg.id}
                               onCancelSubagent={handleCancelSubagent}
+                              onExpand={onLoadDetails ? () => onLoadDetails(msg.id) : undefined}
                               onLoadDetails={handleLoadDetails}
                               live={si === tailAt ? liveBlock : undefined}
                               liveSince={si === tailAt ? headerLiveSince : undefined}

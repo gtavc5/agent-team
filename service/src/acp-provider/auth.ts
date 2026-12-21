@@ -9,8 +9,8 @@ import {
   privateDirectoryExists,
   restrictPrivateFile,
 } from "../storage/layout";
-import { AntigravityAcpError } from "./acp/errors";
-import { ACP, login } from "./constants";
+import { AntigravityAcpError } from "./primitives/errors";
+import { ACP, login } from "./primitives/constants";
 
 function fingerprint(value: unknown): string | undefined {
   const record = value as { id_token_email?: unknown; token?: { refresh_token?: unknown } } | null;

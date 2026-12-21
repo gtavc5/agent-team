@@ -14,7 +14,7 @@ import {
 } from "./groups";
 import { workspaceStatus, type GroupStatus } from "./workspaceStatus";
 import { Icon } from "../ui/Icon";
-import { DEFAULT_BRANCH } from "../panels/scope";
+import { DEFAULT_BRANCH } from "../workspace/agents";
 import { formatRelative } from "../ui/format";
 import { RoleTag } from "../workspace/RoleTag";
 import { NameInput } from "../project/NameInput";

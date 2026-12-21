@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { isContextOverflow } from "@earendil-works/pi-ai";
 import { describe, expect, it } from "vitest";
-import { FALLBACK_MODELS } from "../../src/acp-provider/models";
+import { FALLBACK_MODELS } from "../../src/acp-provider/primitives/models";
 import { PiEventWriter } from "../../src/acp-provider/stream/pi-events";
 import { SliceUsage } from "../../src/acp-provider/stream/slice-usage";
 import { emptyUsage } from "../../src/acp-provider/stream/usage";
@@ -29,6 +29,19 @@ function setup(history: object[] = []) {
 }
 
 describe("agy prompt across Pi message boundaries", () => {
+  it("preserves background placement when a tool follows whitespace in a thinking block", async () => {
+    const writer = new PiEventWriter(model);
+    writer.thinking(" \n");
+    writer.thinking("\n[Antigravity tool: Running view_file — in_progress]\n", true);
+    writer.done("stop");
+    const events = [];
+    for await (const event of writer.stream) events.push(event);
+    expect(events.find((e) => e.type === "thinking_end")).toMatchObject({
+      backgroundToolActivity: true,
+    });
+    expect(writer.message.content[0]).toMatchObject({ backgroundToolActivity: true });
+  });
+
   it("replays only newly completed inferences; occupancy is not uncached input", () => {
     const { file, slices } = setup(turn);
     for (const [i, message] of assistant.entries()) {

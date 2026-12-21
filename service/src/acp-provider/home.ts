@@ -4,12 +4,12 @@ import { writeAtomicText } from "../storage/atomic-write";
 import { acpProfileLayout, ensurePrivateDir, restrictPrivateFile } from "../storage/layout";
 import { inspectAcpRuntime } from "./agy";
 import { syncAgyLogin } from "./auth";
-import { AntigravityAcpError } from "./acp/errors";
-import { resolvePiAgentDir } from "./config";
-import { ACP, ACP_MCP_TIMEOUT_SECONDS, ACP_PREPARE_STEP } from "./constants";
+import { AntigravityAcpError } from "./primitives/errors";
+import { resolvePiAgentDir } from "./primitives/config";
+import { ACP, ACP_MCP_TIMEOUT_SECONDS, ACP_PREPARE_STEP } from "./primitives/constants";
 import { resolveNodeBinary, resolveSupervisorEntry } from "./acp/process";
 import { nativeAgyPermissionPolicy } from "./acp/native-cli";
-import type { PermissionMode } from "./config";
+import type { PermissionMode } from "./primitives/config";
 import { EAGER_TOOLS } from "./mcp/gateway";
 
 function shellArg(value: string) {

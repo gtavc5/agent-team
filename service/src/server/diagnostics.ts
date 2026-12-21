@@ -9,7 +9,7 @@ import type { ProxyHealth } from "../acp-proxy/metrics";
 import { discoverLocalPiPackages, packageName } from "../session/pi-agent-home";
 import type { ModelDiscoverySnapshot } from "./model-discovery";
 import { inspectAcpRuntime } from "../acp-provider/agy";
-import { ACP_PREPARE_STEP, PI_ACP_PACKAGE } from "../acp-provider/constants";
+import { ACP_PREPARE_STEP, PI_ACP_PACKAGE } from "../acp-provider/primitives/constants";
 
 export interface RuntimeReport {
   facts: Record<string, { value: string; source: string }>;
@@ -78,10 +78,6 @@ export function serviceReport(
   report.facts.acpPermissions = {
     value: settings?.permissions ?? "yolo",
     source: settings?.permissions ? "config.toml: pi.acp.permissions" : "YAAT default",
-  };
-  report.facts.acpRuntimeUpdates = {
-    value: settings?.runtime_updates ?? "manual",
-    source: settings?.runtime_updates ? "config.toml: pi.acp.runtime_updates" : "YAAT default",
   };
   if (discovery)
     report.facts.defaultModel = {

@@ -1,6 +1,6 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import type { PromptEnvelope } from "./types";
-import { parseJson } from "./pi-values";
+import { parseJson } from "./lf-json";
 
 export const PI_PANEL_CONTEXT_TYPE = "yaat-panel-context";
 const pairedMarker = "[yaat-paired-prompt]";

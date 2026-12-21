@@ -5,12 +5,13 @@ import * as states from "../../../shared/subagent-status";
 const isLive = states.isOutstandingSubagentStatus;
 type Status = states.SubagentStatus;
 import type { SessionState, StreamEvent, SubAgentInfo } from "./types";
-import { readBounded } from "../storage/regular";
-import { childContext, PiChildTrace } from "./pi-subagent-trace";
+import { optional, readBounded } from "../storage/regular";
+import { childContext, childTokens, count, PiChildTrace } from "./pi-subagent-trace";
 
 type Target = NonNullable<SessionState["asyncTasks"]>[number];
 type Request = (method: string, params?: object) => Promise<unknown>;
-import { childKey, childTokens, count, optional, row, rows, string, type Row } from "./pi-values";
+import { childKey } from "./panel-dispatch";
+import { row, rows, string, type Row } from "./lf-json";
 const text = (v: unknown) => string(v) || undefined;
 
 const human = (v: unknown) => {

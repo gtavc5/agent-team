@@ -1,55 +1,56 @@
 # YAAT Operator Cheatsheet
 
-Run service commands as the service user from the **installed checkout**. Add `--base-dir`, `--label`, and `--port` for non-default instances. Agents must pass `--json` to `./scripts/yaat-service.sh`. Full details: [DEPLOY.md](DEPLOY.md) · [ARCHITECTURE.md](ARCHITECTURE.md).
+Run all service commands as the service user from the **installed checkout**. Need a non-default instance or another flag? Pass `--base-dir`, `--port`, `--label`, or run **`./scripts/yaat-service.sh --help`**. Deeper platform setup & recovery: [DEPLOY.md](DEPLOY.md).
 
-## Quick deploy: fresh install
+## Install (line by line)
 
 ```sh
 git clone https://github.com/nzh10/agent-team.git && cd agent-team
 ./scripts/setup-prereqs.sh --install
 ./scripts/yaat-service.sh install
 ./scripts/yaat-service.sh health --wait 15
-./scripts/yaat-service.sh doctor --json
+./scripts/yaat-service.sh doctor
 ```
 
-1. `setup-prereqs.sh` checks Git, curl, Node.js 26+, npm, and Pi (plus `afsctool` on macOS for APFS transparent compression). On Linux, run any system install command it prints, then rerun it. Log in to Pi providers interactively.
-2. `install` builds YAAT, creates `~/.yaat/config.toml` if missing, prints the first-run login password (save it), and starts the service on `http://127.0.0.1:9800`.
-3. **Linux:** run `loginctl enable-linger "$USER"` if the user unit must stay up after logout. **macOS:** `launchd` runs in your logged-in Aqua GUI session.
+1. **Missing tools?** `setup-prereqs.sh --install` checks and installs Git, curl, Node.js 26+, npm, Pi (and `afsctool` on macOS). On Linux, run any system install command it prints, then rerun it.
+2. **Provider login:** log in interactively in `pi`, run `npx codex login` for Codex, or `agy login` for optional Antigravity ACP ([ACP setup](DEPLOY.md#optional-antigravity-acp-runtime)).
+3. **First login password:** `install` prints it once and creates `~/.yaat/config.toml` — save it.
+4. **Stay alive after SSH logout (Linux):** run `loginctl enable-linger "$USER"`. On macOS, `launchd` runs in your logged-in desktop session.
 
-## Quick update
+## Everyday commands & variations
 
-Deploy checks dependencies and repairs stale runtime paths automatically. On failure, see `deploy-status` for the command output and private log. If macOS reports `unitDrift`, run `./scripts/yaat-service.sh install --no-build` from an external shell when idle, preserving any custom flags.
+Run `./scripts/yaat-service.sh --help` for the full option list.
 
-**Safe deferred deploy (panel default):**
+| Need                                       | Command                                                                                     | Common variations                                                                         |
+| ------------------------------------------ | ------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| Safe update (waits until sessions idle)    | `git pull --ff-only && ./scripts/yaat-service.sh deploy-deferred --when-idle --timeout 600` | Add `--offline` (cached npm) or `--dry-run` (preview)                                     |
+| Check deploy progress / why it is waiting  | `./scripts/yaat-service.sh deploy-status`                                                   | Add `--json` for raw machine details (`blockers`, `blockingWorkspaces`, `blockerDetails`) |
+| Cancel a waiting deploy                    | `./scripts/yaat-service.sh deploy-cancel`                                                   | Pass `[id]` to target a specific job                                                      |
+| Force update now (external terminal only)  | `git pull --ff-only && ./scripts/yaat-service.sh deploy --force`                            | Add `--verify` (run tests first) or `--offline`                                           |
+| Roll back to previous working release      | `./scripts/yaat-service.sh rollback`                                                        | Add `--force` to recover an interrupted cutover                                           |
+| Check status / HTTP health / offline check | `./scripts/yaat-service.sh status` · `health` · `doctor`                                    | `health --wait 15`; add `--base-dir` / `--port` / `--label` for another instance          |
+| Read server logs                           | `./scripts/yaat-service.sh logs -n 80 --no-follow`                                          | Omit `--no-follow` to stream live                                                         |
+| Fast restart (no build, interrupts turns)  | `./scripts/yaat-service.sh restart`                                                         | `start` / `stop`                                                                          |
+| Remove OS service (keeps `~/.yaat` data)   | `./scripts/yaat-service.sh uninstall`                                                       | Pass `--label` if custom                                                                  |
 
-```sh
-git pull --ff-only && ./scripts/yaat-service.sh deploy-deferred --when-idle --timeout 600
-./scripts/yaat-service.sh deploy-status
-./scripts/yaat-service.sh health
-```
+## Something broke? Fix by symptom
 
-End your turn after scheduling so cutover can run. `deploy-status` lists `blockingWorkspaces` if waiting.
+| Symptom                                                                 | Fix now                                                                                                                                                                                                                                                                      |
+| ----------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Service will not start or health fails                                  | Run `./scripts/yaat-service.sh doctor` and `./scripts/yaat-service.sh logs -n 80 --no-follow`. Fix any reported config/runtime blocker, then `restart`.                                                                                                                      |
+| `deploy-deferred` stays waiting                                         | Run `./scripts/yaat-service.sh deploy-status` to see `Waiting on:` in plain language. Wait for the listed session/timer, stop it, or run `deploy-cancel`. Force only from an external shell (`deploy --force`).                                                              |
+| Update broke the running service or left an interrupted cutover         | From an external terminal: `./scripts/yaat-service.sh rollback --force` (or `deploy --force` to recover and re-deploy). Never use `pkill -f`.                                                                                                                                |
+| `deploy-status` reports `unitDrift`, or macOS feels sluggish on E-cores | From an external terminal when idle: `./scripts/yaat-service.sh install --no-build` (preserves `~/.yaat/config.toml`; pass custom `--port`/`--host`/`--base-dir`/`--label` if used). [Details](DEPLOY.md#troubleshooting-macos-apple-silicon-e-core-throttling--stale-plist) |
+| Expected Pi models missing (or unwanted models showing)                 | Edit `enabledModels` in `~/.pi/agent/settings.json`, then `touch ~/.yaat/config.toml` (or restart) and check **# → Service diagnostics** or `doctor`.                                                                                                                        |
+| Stale Pi model list, `Unknown model ID`, or `503 circuit_breaker`       | Refresh once in online standalone `pi` and copy `~/.pi/agent/models-store.json` to `~/.yaat/state/pi-home/models-store.json`. On `503 circuit_breaker`, wait briefly and retry.                                                                                              |
+| Antigravity ACP missing or auth failed                                  | Put `agy` 1.5.30+ on the service `PATH`, remove stale `[pi.acp].binary` from `config.toml`, run `agy login` (or set `GEMINI_API_KEY`), check `doctor`, and start a fresh ACP session.                                                                                        |
+| Want to prefer Google AI Ultra over Antigravity ACP (or vice versa)     | Set `[pi].gemini_pool_priority = ["google-ai-ultra", "antigravity-acp"]` in `~/.yaat/config.toml` (both IDs once). Active pool is underlined under **Quota used**.                                                                                                           |
+| OpenRouter `:free` SSE mid-stream drops                                 | Update to latest YAAT and keep parallel `:free` subagents to 3–4 to avoid 429 bursts.                                                                                                                                                                                        |
+| Node binary missing or moved after upgrade                              | Run `./scripts/setup-prereqs.sh --check` to spot `[stale-pin]`, then `./scripts/yaat-service.sh install --no-build` (or `stop`/`status` for emergency recovery without Node).                                                                                                |
 
-**Force deploy, cancel, and rollback (external shell only):**
+## Isolated local demo (port 9801)
 
-```sh
-git pull --ff-only && ./scripts/yaat-service.sh deploy --force --verify
-./scripts/yaat-service.sh deploy-cancel
-./scripts/yaat-service.sh rollback        # or: rollback --force
-```
-
-## Day-2 operations
-
-| Task                                      | Command                                                                                                                               |
-| ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| Service status & recent logs              | `./scripts/yaat-service.sh status` · `./scripts/yaat-service.sh logs -n 80 --no-follow`                                               |
-| HTTP check & offline diagnostics          | `./scripts/yaat-service.sh health` · `./scripts/yaat-service.sh doctor --json`                                                        |
-| Fast restart (no build, interrupts turns) | `./scripts/yaat-service.sh restart`                                                                                                   |
-| Remove OS service (keeps `~/.yaat` data)  | `./scripts/yaat-service.sh uninstall`                                                                                                 |
-| Log in to pinned Codex CLI                | `npx codex login` (in the installed checkout)                                                                                         |
-| Optional Antigravity ACP setup            | Put `agy` 1.5.30+ on the service `PATH`; run `agy login` or set `GEMINI_API_KEY`. [Guide](DEPLOY.md#optional-antigravity-acp-runtime) |
-
-**Isolated demo (dev checkout, port 9801):**
+Run from a separate development checkout — never overwrites your production `~/.yaat`:
 
 ```sh
 demo_dir="$(mktemp -d)"
@@ -57,47 +58,3 @@ npm run build && npm run demo -- "$demo_dir"
 ./scripts/yaat-service.sh init-config --base-dir "$demo_dir" --no-auth
 AGENT_TEAM_HOST=127.0.0.1 AGENT_TEAM_PORT=9801 AGENT_TEAM_BASE_DIR="$demo_dir" node dist/server.js
 ```
-
-## Compatibility & quick fixes
-
-### Gemini pools
-
-`[pi]` defaults to `gemini_pool_priority = ["antigravity-acp", "google-ai-ultra"]`.
-Reverse the order to prefer Ultra. The list must include both IDs exactly once.
-In the sidebar's **Quota used** section, the selected Gemini pool's name is underlined.
-When there are no usage windows, **Ultra** shows **Ready** or **Not available**.
-
-### Antigravity ACP (`agy acp` + bundled ACP provider)
-
-| Symptom / compatibility trap                                                      | Why (short)                                                                                                                                                         | How to fix                                                                                                                                                          |
-| --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Runtime missing or too old                                                        | YAAT resolves the native CLI from its service environment.                                                                                                          | Make `agy` 1.5.30+ available on the service `PATH`; check `./scripts/yaat-service.sh doctor --json`. Remove stale `[pi.acp].binary`.                                |
-| ACP login is missing or has changed                                               | YAAT uses native `agy` credentials, not a host Pi login.                                                                                                            | Run `agy login` as the service user (or set `GEMINI_API_KEY` in the service environment), then start a fresh ACP session.                                           |
-| ACP panel tools or their guard are missing                                        | They rely on the static stdio bridge and `PreToolUse` hook in the private ACP home.                                                                                 | Check diagnostics and the active release. YAAT generates `state/acp-home/config/`; do not add a host MCP server or hook for the panel.                              |
-| Stale models / bogus `xhigh` (e.g. `gemini-4-carbon-xhigh`) or `Unknown model ID` | YAAT runs Pi offline (`PI_OFFLINE=1`), so cached `models-store.json` can go stale; a transient `503 circuit_breaker` on `loadCodeAssist` also hides models briefly. | Refresh the catalog once in online standalone `pi` and sync `~/.yaat/state/pi-home/models-store.json`. If logs show `503 circuit_breaker`, wait a moment and retry. |
-
-### Pi, OpenRouter & deploy/test gotchas
-
-| Symptom / compatibility trap                                                                                                          | Why (short)                                                                                         | How to fix                                                                                                                                                                                                      |
-| ------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Expected Pi models missing (or unwanted models listed)                                                                                | YAAT mirrors host `~/.pi/agent/settings.json` `enabledModels` into managed `pi-home/settings.json`. | Update `enabledModels`, reload/restart YAAT, and check `./scripts/yaat-service.sh doctor --json` for `pi_models_filtered`.                                                                                      |
-| OpenRouter `:free` / gateway SSE mid-stream drops (`The backend is temporarily unavailable` or `JSON error injected into SSE stream`) | OpenAI SDK drops HTTP status on in-stream SSE errors, so Pi 1.8.0 does 0 retries.                   | Deploy latest YAAT (`pi-transient-retry.mjs` normalizes these for root + child sessions). Keep parallel `:free` subagents to 3–4 to avoid 429 bursts.                                                           |
-| `deploy-deferred` stays waiting                                                                                                       | An active turn blocks cutover (and force-deploying from inside the panel kills your own turn).      | Run `./scripts/yaat-service.sh deploy-status --json` to inspect `blockingWorkspaces`, finish/stop them, or cancel with `deploy-cancel`. Only run `deploy --force` from an external shell; never use `pkill -f`. |
-| `npm run test:slow` or E2E hangs on Git commit / GPG pinentry                                                                         | Host `commit.gpgsign=true` prompts inside temporary test repositories.                              | Prefix the run with `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=false npm run test:slow`.                                                                                            |
-| Slow/CI test waits on a lock or hits memory pressure (<= 24 GiB)                                                                      | Slow/Browser/E2E/CI share one per-user lock; parallel workers can spike RAM.                        | Wait for the printed holder PID (or pass `YAAT_TEST_LOCK=0` if intentional), and cap workers with `YAAT_TEST_MAX_WORKERS=2`.                                                                                    |
-| Browser tests fail: Chromium executable missing                                                                                       | Playwright browser binaries are not installed by `npm ci`.                                          | Run `npx playwright install chromium` once (add `--with-deps` on Linux if system libraries are missing).                                                                                                        |
-
-## Development and tests
-
-Run from the repository root in a development checkout (not the live installed checkout).
-
-| Task                                                      | Command                                              |
-| --------------------------------------------------------- | ---------------------------------------------------- |
-| Format, lint, types, docs, service layers and font assets | `npm run check`                                      |
-| Fast usability suite (no Chromium)                        | `npm run test:fast`                                  |
-| One Fast file (workspace-relative)                        | `npm run test:fast -w webview -- tests/app.test.tsx` |
-| Slow stability, browser geometry, and E2E journeys        | `npm run test:slow`                                  |
-| Full cross-platform CI suite                              | `npm run test:ci`                                    |
-| Build webview then service bundles                        | `npm run build`                                      |
-
-Useful flags: `VERBOSE=1` (detailed Vitest output), `YAAT_TEST_LOCK=0` (bypass local Slow/CI lock), `YAAT_TEST_MAX_WORKERS=2` (reduce parallelism). See [DEPLOY.md](DEPLOY.md#macos-launchd) for macOS service troubleshooting and [DEPLOY.md](DEPLOY.md#immediate-force-deployment--rollback) for recovery details.

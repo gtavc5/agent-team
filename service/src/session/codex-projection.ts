@@ -2,14 +2,24 @@ import { classifyNetworkFailure } from "./network-failure";
 import type { RateLimitWindow, ThreadItem, TurnError } from "./codex-rpc";
 import { normalizePanelToolArgs } from "./panel-schema";
 import type { PanelTool } from "./panel-tools";
-import { fenced, formatToolUse, panelToolInput, type StreamEvent, type ToolInput } from "./types";
+import {
+  fenced,
+  formatToolUse,
+  panelToolInput,
+  type BackgroundTask,
+  type StreamEvent,
+  type ToolInput,
+} from "./types";
 
 export const PANEL_NAMESPACE = "panel";
 
-type SubagentCard = {
+type SubagentRun = {
+  taskId: string;
+  runSeq: number;
   description: string;
   startedAt: number;
   lastText: string;
+  openTools: Set<string>;
   done: boolean;
   model?: string;
   effort?: string;
@@ -23,7 +33,7 @@ export class CodexStreamProjector {
   private readonly itemStartedAt = new Map<string, number>();
   private readonly openTools = new Set<string>();
   private readonly commandsInFlight = new Set<string>();
-  private readonly subagents = new Map<string, SubagentCard>();
+  private readonly subagents = new Map<string, SubagentRun>();
 
   constructor(
     private readonly emit: (event: StreamEvent) => void,
@@ -41,21 +51,32 @@ export class CodexStreamProjector {
     this.textEmitted = false;
   }
 
-  trackCommand(item: ThreadItem | undefined, started: boolean): void {
-    if (item?.type !== "commandExecution") return;
-    if (started) this.commandsInFlight.add(item.id);
-    else this.commandsInFlight.delete(item.id);
+  get hasActiveSubagents(): boolean {
+    for (const run of this.subagents.values()) if (!run.done) return true;
+    return false;
+  }
+
+  get backgroundTaskList(): BackgroundTask[] {
+    const tasks: BackgroundTask[] = [];
+    for (const run of this.subagents.values()) {
+      if (!run.done)
+        tasks.push({
+          id: run.taskId,
+          type: "local_agent",
+          description: run.description,
+          since: run.startedAt,
+          cancellable: false,
+        });
+    }
+    return tasks;
   }
 
   get hasActiveProcessActivity(): boolean {
-    return (
-      this.commandsInFlight.size > 0 || [...this.subagents.values()].some((card) => !card.done)
-    );
+    return this.commandsInFlight.size > 0 || this.hasActiveSubagents;
   }
 
-  // Calls the turn left without a completion: an interrupted or failed turn
-  // gets no item/completed for its open commands (codex/interrupt), whereas a
-  // normal completed turn may leave a background command running.
+  // Interrupted/failed turns may never get a completion. A normal completed
+  // turn may leave a background command running until its late completion.
   closeOpenTools(content: string, { clearCommands = false } = {}): void {
     for (const id of this.openTools) {
       if (clearCommands) this.commandsInFlight.delete(id);
@@ -66,10 +87,10 @@ export class CodexStreamProjector {
 
   // The process is gone, and the commands and subagents it ran with it.
   clearProcessActivity(): void {
-    for (const [taskId, card] of this.subagents) {
-      if (!card.done) this.finishSubagent(taskId, card);
-    }
     this.commandsInFlight.clear();
+    for (const card of this.subagents.values()) {
+      if (!card.done) this.finishSubagent(card);
+    }
   }
 
   // Several agent messages in a turn are paragraphs of one reply.
@@ -110,30 +131,60 @@ export class CodexStreamProjector {
         else if (durationMs != null) this.emit({ kind: "thinking_delta", content: "", durationMs });
         return;
       }
+      case "subAgentActivity":
+        this.subagentActivity(item, started);
+        return;
+    }
+    // Only root commands can outlive their owning turn independently.
+    if (item.type === "commandExecution") {
+      if (started) this.commandsInFlight.add(item.id);
+      else this.commandsInFlight.delete(item.id);
+    }
+    const event = this.toolEvent(item, started);
+    if (!event) return;
+    if (event.kind === "tool_use") {
+      this.openTools.add(item.id);
+      this.itemStartedAt.set(item.id, event.startedAt);
+    } else {
+      if (!this.openTools.delete(item.id)) return;
+      const start = this.itemStartedAt.get(item.id);
+      if (start !== undefined) event.durationMs ??= Date.now() - start;
+      this.itemStartedAt.delete(item.id);
+    }
+    this.emit(event);
+  }
+
+  private toolEvent(item: ThreadItem, started: boolean) {
+    const use = (name: string, content: string, input?: ToolInput) =>
+      toolUseEvent(item.id, name, content, Date.now(), input);
+    const result = (content: string, isError = false, durationMs?: number | null) => ({
+      kind: "tool_result" as const,
+      content,
+      toolUseId: item.id,
+      ...(isError && { isError: true }),
+      durationMs: durationMs ?? undefined,
+    });
+    switch (item.type) {
       case "commandExecution": {
-        if (started) return this.toolUse(item, "Bash", commandUseContent(item));
+        if (started) return use("Bash", commandUseContent(item));
         const exit = item.exitCode ?? 0;
         const status = exit === 0 ? "" : ` (exit code ${exit})`;
         const output = item.aggregatedOutput ?? "";
-        return this.toolResult(
-          item,
+        return result(
           `${output || (status ? "" : "(no output)")}${status}`,
           false,
           item.durationMs,
         );
       }
       case "fileChange":
-        if (started)
-          return this.toolUse(item, "Edit", `**Edit**\n${fenced(changeList(item.changes))}`);
-        return this.toolResult(
-          item,
+        if (started) return use("Edit", `**Edit**\n${fenced(changeList(item.changes))}`);
+        return result(
           item.status === "completed" ? "applied" : item.status,
           item.status !== "completed",
         );
       case "mcpToolCall":
-        if (started) return this.toolUse(item, "MCP", `**MCP** \`${item.server}.${item.tool}\``);
-        return this.toolResult(
-          item,
+        if (started) return use("MCP", `**MCP** \`${item.server}.${item.tool}\``);
+        return result(
           item.error
             ? `Error: ${item.error.message}`
             : JSON.stringify(item.result?.structuredContent ?? item.result?.content ?? "done"),
@@ -148,113 +199,82 @@ export class CodexStreamProjector {
           const tool = isPanel ? this.findPanelTool?.(item.tool) : undefined;
           const input = tool ? normalizePanelToolArgs(tool.shape, raw) : raw;
           const toolInput = isPanel ? panelToolInput(item.tool, input) : undefined;
-          return this.toolUse(item, name, formatToolUse({ name, input }), toolInput);
+          return use(name, formatToolUse({ name, input }), toolInput);
         }
         const text = (item.contentItems ?? []).map((c) => c.text ?? "").join("\n");
-        return this.toolResult(item, text, item.success === false, item.durationMs);
+        return result(text, item.success === false, item.durationMs);
       }
       case "webSearch":
-        if (started) return this.toolUse(item, "WebSearch", `**WebSearch** ${item.query}`);
-        return this.toolResult(item, "done");
+        if (started) return use("WebSearch", `**WebSearch** ${item.query}`);
+        return result("done");
       case "imageView":
-        if (started) return this.toolUse(item, "ViewImage", `**ViewImage** \`${item.path}\``);
+        if (started) return use("ViewImage", `**ViewImage** \`${item.path}\``);
         // The path on the call is the useful payload; the empty result still
         // settles its timer and pairs with the tool_use in every projection.
-        return this.toolResult(item, "");
+        return result("");
       case "imageGeneration": {
-        if (started) return this.toolUse(item, "ImageGeneration", imageGenerationUseContent(item));
+        if (started) return use("ImageGeneration", imageGenerationUseContent(item));
         const { content, isError } = imageGenerationResult(item);
-        return this.toolResult(item, content, isError);
+        return result(content, isError);
       }
       case "sleep":
-        if (started)
-          return this.toolUse(item, "Sleep", `**Sleep** ${formatSleepDuration(item.durationMs)}`);
-        return this.toolResult(item, "done");
+        if (started) return use("Sleep", `**Sleep** ${formatSleepDuration(item.durationMs)}`);
+        return result("done");
       case "collabAgentToolCall":
         if (started)
-          return this.toolUse(
-            item,
-            "Agent",
-            `**Agent** ${item.tool}${item.prompt ? `\n\n> ${item.prompt}` : ""}`,
-          );
-        return this.toolResult(item, "done");
-      case "subAgentActivity":
-        this.subagentActivity(item, started);
-        return;
+          return use("Agent", `**Agent** ${item.tool}${item.prompt ? `\n\n> ${item.prompt}` : ""}`);
+        return result("done");
     }
   }
 
   projectSubagentItem(threadId: string, item: ThreadItem, started: boolean): void {
     const card = this.subagents.get(threadId);
-    if (!card) return;
-    let event: StreamEvent;
-    if (item.type === "commandExecution") {
-      event = started
-        ? toolUseEvent(item.id, "Bash", commandUseContent(item), Date.now())
-        : {
-            kind: "tool_result",
-            content: item.aggregatedOutput || "(no output)",
-            toolUseId: item.id,
-          };
-    } else if (!started && item.type === "agentMessage") {
+    if (!card || card.done) return;
+    let event: StreamEvent | undefined;
+    if (!started && item.type === "agentMessage") {
       const text = item.text.trim();
       if (!text) return;
       card.lastText = text;
       event = { kind: "text", content: text };
-    } else return;
+    } else {
+      event = this.toolEvent(item, started);
+      if (!event) return;
+      // A late completion from a previous run must not enter the new trace.
+      if (started) card.openTools.add(item.id);
+      else if (!card.openTools.delete(item.id)) return;
+    }
     this.emit({
       kind: "subagent_progress",
       content: "",
-      subagent: { taskId: threadId, description: "", _innerEvent: event },
+      subagent: { taskId: card.taskId, description: "", _innerEvent: event },
     });
   }
 
-  private toolUse(
-    item: ThreadItem,
-    toolName: string,
-    content: string,
-    toolInput?: ToolInput,
-  ): void {
-    this.openTools.add(item.id);
-    const startedAt = Date.now();
-    this.itemStartedAt.set(item.id, startedAt);
-    this.emit(toolUseEvent(item.id, toolName, content, startedAt, toolInput));
-  }
-
-  private toolResult(
-    item: ThreadItem,
-    content: string,
-    isError = false,
-    durationMs?: number | null,
-  ): void {
-    if (!this.openTools.delete(item.id)) return;
-    const started = this.itemStartedAt.get(item.id);
-    this.emit({
-      kind: "tool_result",
-      content,
-      toolUseId: item.id,
-      ...(isError && { isError: true }),
-      durationMs: durationMs ?? (started !== undefined ? Date.now() - started : undefined),
-    });
-  }
-
-  // A subagent's card: its spawn starts it, its end ends it, and its
-  // thread's items are the card's events. A subagent sent more work is the
-  // same card going on.
+  // A native thread can take more work. A terminal transcript card cannot.
   private subagentActivity(
     item: Extract<ThreadItem, { type: "subAgentActivity" }>,
     started: boolean,
   ): void {
-    const taskId = item.agentThreadId;
-    const description = item.agentPath.split("/").filter(Boolean).at(-1) ?? item.agentPath;
-    const model = trimmedNonEmpty(item.model);
-    const effort = trimmedNonEmpty(item.reasoningEffort);
-    const known = this.subagents.get(taskId);
-    if (started && item.kind === "started" && !known) {
-      this.subagents.set(taskId, {
+    const threadId = item.agentThreadId;
+    const known = this.subagents.get(threadId);
+    const description =
+      known?.description ?? item.agentPath.split("/").filter(Boolean).at(-1) ?? item.agentPath;
+    const model = trimmedNonEmpty(item.model) ?? known?.model;
+    const effort = trimmedNonEmpty(item.reasoningEffort) ?? known?.effort;
+    if (
+      started &&
+      (item.kind === "started" || item.kind === "interacted") &&
+      (!known || known.done)
+    ) {
+      const runSeq = (known?.runSeq ?? 0) + 1;
+      const taskId = runSeq === 1 ? threadId : `${threadId}#${runSeq}`;
+      this.subagents.set(threadId, {
+        taskId,
+        runSeq,
         description,
         startedAt: Date.now(),
         lastText: "",
+        openTools: new Set(),
         done: false,
         model,
         effort,
@@ -270,27 +290,23 @@ export class CodexStreamProjector {
           agentType: "subagent",
           taskType: "local_agent",
           status: "running",
+          cancellable: false,
           events: [],
         },
       });
     }
     if (!known) return;
-    const nextModel = model ?? known.model;
-    const nextEffort = effort ?? known.effort;
-    const changed = nextModel !== known.model || nextEffort !== known.effort;
-    known.model = nextModel;
-    known.effort = nextEffort;
-    if (started && (item.kind === "completed" || item.kind === "interrupted")) {
-      this.finishSubagent(taskId, known, {
-        description,
-        status: item.kind === "completed" ? "completed" : "stopped",
-      });
+    const changed = model !== known.model || effort !== known.effort;
+    known.model = model;
+    known.effort = effort;
+    if (started && !known.done && (item.kind === "completed" || item.kind === "interrupted")) {
+      this.finishSubagent(known, item.kind === "completed" ? "completed" : "stopped");
     } else if (changed) {
       this.emit({
         kind: "subagent_enrichment",
         content: "",
         subagent: {
-          taskId,
+          taskId: known.taskId,
           description: "",
           ...(known.model && { model: known.model }),
           ...(known.effort && { effort: known.effort }),
@@ -299,23 +315,20 @@ export class CodexStreamProjector {
     }
   }
 
-  private finishSubagent(
-    taskId: string,
-    card: SubagentCard,
-    completion?: { description: string; status: "completed" | "stopped" },
-  ): void {
+  private finishSubagent(card: SubagentRun, status?: "completed" | "stopped"): void {
     card.done = true;
+    card.openTools.clear();
     this.emit({
       kind: "subagent_done",
       content: "",
       subagent: {
-        taskId,
-        description: completion?.description ?? card.description,
+        taskId: card.taskId,
+        description: card.description,
         ...(card.model && { model: card.model }),
         ...(card.effort && { effort: card.effort }),
-        status: completion?.status ?? "stopped",
+        status: status ?? "stopped",
         durationMs: Date.now() - card.startedAt,
-        ...(completion && card.lastText && { summary: card.lastText }),
+        ...(status && card.lastText && { summary: card.lastText }),
       },
     });
   }

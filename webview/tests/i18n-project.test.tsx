@@ -1,5 +1,5 @@
 import { objective as makeObjective } from "./helpers/fixtures";
-import { cleanup, act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resetLocaleForTests, setLocaleOverride, setServerLanguage } from "../src/ui/i18n";
 import { projectMessages, tProject } from "../src/ui/i18n/project";
@@ -106,7 +106,6 @@ function renderBoard(p: Project = sampleProject, issues: IssueModules = sampleIs
   const props = {
     onClose: vi.fn(),
     onOpenSession: vi.fn(),
-    onAskLead: vi.fn(),
     onRename: vi.fn(),
     onArchive: vi.fn(),
     onSeal: vi.fn(),
@@ -187,7 +186,6 @@ describe("BoardPage localization", () => {
     fireEvent.click(screen.getByRole("button", { name: "列表" }));
     fireEvent.click(container.querySelector('[data-objective="foundation/identity"]')!);
     const detail = within(screen.getByRole("complementary", { name: "Declaration identity" }));
-    expect(detail.getByRole("button", { name: "询问 Lead" })).toBeTruthy();
     expect(detail.getByText("高优先级")).toBeTruthy();
     expect(detail.getByText("目标")).toBeTruthy();
     expect(detail.getByText("前置依赖")).toBeTruthy();
@@ -221,7 +219,6 @@ describe("BoardPage localization", () => {
         sessions={sessions}
         onClose={vi.fn()}
         onOpenSession={vi.fn()}
-        onAskLead={vi.fn()}
         onRename={vi.fn()}
         onArchive={vi.fn()}
         onDelete={vi.fn()}
@@ -298,21 +295,11 @@ describe("IssuesView localization", () => {
 });
 
 describe("NotesView localization", () => {
-  it("renders Simplified Chinese tree, empty state, file preview, and VS Code fallback notice", async () => {
+  it("renders Simplified Chinese tree, empty state, file preview, and linked-file suggestions", async () => {
     setServerLanguage("zh-CN");
-    vi.stubGlobal("navigator", {
-      ...navigator,
-      userAgent:
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Code/1.140.0 Chrome/138.0.7204.251 Electron/37.6.0 Safari/537.36",
-    });
     vi.stubGlobal(
       "fetch",
       vi.fn((url: string) => {
-        if (url === "api/open") {
-          return Promise.resolve(
-            new Response(JSON.stringify({ error: "No VS Code window" }), { status: 503 }),
-          );
-        }
         const q = new URL(url, "http://x").searchParams;
         const path = q.get("path");
         if (path === "notes") {
@@ -357,18 +344,13 @@ describe("NotesView localization", () => {
     await within(preview).findByText("二进制文件，无法预览。");
     expect(within(preview).getByLabelText("返回")).toBeTruthy();
     expect(within(preview).getByRole("button", { name: "关闭文件" })).toBeTruthy();
-    expect(within(preview).getByTitle("在 VS Code 中打开")).toBeTruthy();
+    expect(within(preview).queryByTitle("在 VS Code 中打开")).toBeNull();
 
-    // Test VS Code fallback notice when opening a file link from an objective
+    // Objective links use the in-panel preview even when the target is missing.
     fireEvent.click(screen.getByRole("button", { name: "目标" }));
     fireEvent.click(screen.getByText("Declaration identity"));
     fireEvent.click(screen.getByText("src/a.cpp:10"));
     const fallbackPreview = await screen.findByRole("region", { name: "a.cpp" });
-    await waitFor(() =>
-      expect(
-        within(fallbackPreview).getByText("No VS Code window：已改为在此处显示该文件。"),
-      ).toBeTruthy(),
-    );
     await within(fallbackPreview).findByText("你是不是要找");
   });
 });

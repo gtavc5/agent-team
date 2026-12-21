@@ -6,7 +6,7 @@ import { LocalHost } from "../../src/session/host";
 import { PiSession } from "../../src/session/pi";
 import { completedCompaction } from "../../src/session/pi-compaction";
 import type { SessionConfig, SessionState } from "../../src/session/types";
-import { mergeLocalCommands } from "../../src/server/commands";
+import { globalCommands } from "../../src/workspace/commands";
 import { Server } from "../../src/server/server";
 import { emptyUsage, FakeHost } from "./fakes";
 import { createWorkspace } from "./helpers/workspace-fixture";
@@ -167,7 +167,7 @@ describe("server and command compatibility", () => {
         '[state] ws-retired: backend "claude" is unsupported; workspace not restored',
       );
       expect(errors).toHaveBeenCalledWith(
-        '[state] ws-retired-aside: parent workspace "ws-retired" is unsupported; aside not restored',
+        '[state] ws-retired-aside: parent workspace "ws-retired" is unavailable; Aside not restored',
       );
       await server.close();
       expect(fs.readFileSync(metadataFile, "utf8")).toBe(metadata);
@@ -201,7 +201,7 @@ describe("server and command compatibility", () => {
   });
 
   it("supports /goal set, show, and clear on Codex and rejects non-Codex models", async () => {
-    expect(mergeLocalCommands([])).toEqual(
+    expect(globalCommands).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
           name: "goal",
@@ -210,17 +210,6 @@ describe("server and command compatibility", () => {
         }),
       ]),
     );
-    expect(
-      mergeLocalCommands([
-        { name: "goal", description: "ext", argumentHint: "", source: "extension" },
-      ]),
-    ).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ name: "goal", source: "panel" }),
-        expect.objectContaining({ name: "goal", source: "extension" }),
-      ]),
-    );
-
     const host = new FakeHost();
     const updated: Array<string | null> = [];
     const { ws } = createWorkspace(
@@ -280,30 +269,7 @@ describe("server and command compatibility", () => {
     );
     await piWs.dispose();
   });
-
-  it("disables macOS restart without restart_command and closes asynchronously", async () => {
-    const { base, web } = serverDirs();
-    const server = new Server(0, base, web);
-    await server.listening;
-    const close = vi.spyOn(server, "close");
-    const platform = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
-    try {
-      await (server as unknown as { restartServer(): Promise<void> }).restartServer();
-    } finally {
-      platform.mockRestore();
-    }
-    expect(close).not.toHaveBeenCalled();
-    const { httpServer } = server as unknown as { httpServer: { listening: boolean } };
-    expect(httpServer.listening).toBe(true);
-
-    const closing = server.close();
-    expect(closing).toBeInstanceOf(Promise);
-    await closing;
-    expect(close).toHaveBeenCalledTimes(1);
-    expect(httpServer.listening).toBe(false);
-  });
 });
-
 describe("structured state fields, legacy disk compatibility, and unified originLabel", () => {
   it("handles both structured and legacy context-cleared messages identically", async () => {
     expect(

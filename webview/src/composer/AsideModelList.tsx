@@ -84,7 +84,6 @@ export function AsideModelList({
   const activeAsideIdRef = useRef<string | undefined>(undefined);
   activeAsideIdRef.current = activeAside?.id;
 
-  const asideFrozen = Boolean(activeAside?.aside?.promoted);
   const anchorMessageId =
     scope.kind === "draft" ? scope.anchorMessageId : activeAside?.aside?.anchorMessageId;
   const resolvedAnchorMessage =
@@ -589,10 +588,7 @@ export function AsideModelList({
                       inviting ||
                       (activePick
                         ? undefined
-                        : asideFrozen ||
-                          projectSealed ||
-                          activeAside?.archivedAt != null ||
-                          !connected)
+                        : projectSealed || activeAside?.archivedAt != null || !connected)
                     }
                     label={`Reasoning effort for ${modelShort}`}
                     onChange={(effort) => {
@@ -705,7 +701,7 @@ export function AsideModelList({
             <button
               type="button"
               className="btn-inline aside-model-confirm-add"
-              disabled={inviting || !connected || asideFrozen || projectSealed}
+              disabled={inviting || !connected || projectSealed}
               onClick={() => void handleConfirmStaged()}
             >
               {stagedLivePicks.length >= 2

@@ -160,7 +160,12 @@ export const SubAgentItem = memo(function SubAgentItem({
           open={open}
           className="subagent-details subagent-body"
         >
-          <SubagentDetails scope={scope} active={open} onCollapse={() => activate("bottom")} />
+          <SubagentDetails
+            status={status}
+            scope={scope}
+            active={open}
+            onCollapse={() => activate("bottom")}
+          />
         </ChatFoldBody>
       )}
     </div>
@@ -185,10 +190,12 @@ function eventFromTraceRow(row: TraceRow, tr: ReturnType<typeof useT>): StreamEv
 }
 
 function SubagentDetails({
+  status,
   scope,
   active,
   onCollapse,
 }: {
+  status: SubagentStatus;
   scope: TraceScope;
   active: boolean;
   onCollapse: () => void;
@@ -301,7 +308,15 @@ function SubagentDetails({
           )}
           {page.truncated && <div className="subagent-loading">{tr("traceShortened")}</div>}
           {!page.totalEvents && !page.prompt && !page.result && (
-            <div className="subagent-loading">{tr("traceNoSteps")}</div>
+            <div className="subagent-loading">
+              {tr(
+                status === "queued"
+                  ? "traceStarting"
+                  : status === "running"
+                    ? "traceWorking"
+                    : "traceNoSteps",
+              )}
+            </div>
           )}
           {projection.blocks.length > 0 && (
             <div className="subagent-events">

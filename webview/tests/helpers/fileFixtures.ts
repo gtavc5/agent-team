@@ -1,5 +1,5 @@
 import type { Changes } from "../../src/panels/ChangesView";
-import type { FileView } from "../../src/panels/FilesPanel";
+import type { FileView } from "../../src/panels/fileJson";
 
 export const jsonReply = (body: unknown) => Promise.resolve(Response.json(body));
 
@@ -37,14 +37,3 @@ export const diffFile = (path: string, diff: string) => ({
   binary: false,
   truncated: false,
 });
-
-export function filesAndChanges(
-  url: string,
-  file: FileView,
-  changes: Changes,
-  diff: ReturnType<typeof diffFile>,
-) {
-  if (url.startsWith("api/diff/file")) return diff;
-  if (url.startsWith("api/diff")) return changes;
-  return file;
-}

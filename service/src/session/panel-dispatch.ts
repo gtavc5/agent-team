@@ -1,9 +1,12 @@
 import type { QuestionDialogs } from "./questions";
 import { z } from "zod";
-import { row, string, childKey } from "./pi-values";
+import { row, string, type Row } from "./lf-json";
 import type { PanelTool, PanelToolset } from "./panel-tools";
 import type { QuotaSnapshot } from "../quota/schema";
 import { normalizePanelToolArgs, panelToolJsonSchema } from "./panel-schema";
+
+export const childKey = ({ childId, workflowKey, runId }: Row, index: number) =>
+  string(childId) || string(workflowKey) || string(runId) || `step:${index}`;
 
 const names = z.array(z.string().min(1).max(256)).max(2048);
 export const readySchema = z.object({

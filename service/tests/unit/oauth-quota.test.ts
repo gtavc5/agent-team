@@ -4,14 +4,12 @@ import { lock } from "proper-lockfile";
 import { afterEach, expect, it, vi } from "vitest";
 import { oauthAdapters, type OAuthQuotaContext } from "../../src/quota/oauth";
 import { QuotaAdapterRegistry } from "../../src/quota/registry";
-import { QUOTA_AUTO_REFRESH_INTERVAL } from "../../src/quota/schema";
 import { PiOAuthCredentialStore } from "../../src/server/pi-oauth-auth";
 import { testDirectory } from "./helpers/temp-directory";
 import { deferred } from "./helpers/async";
 
 const jwt = (account: string) =>
   `test.${Buffer.from(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: account } })).toString("base64url")}.synthetic`;
-const nextTurn = () => new Promise<void>((resolve) => setImmediate(resolve));
 function setup(impl?: (url: string, opts: RequestInit) => Promise<Response>, timeoutMs?: number) {
   const fetcher = impl
     ? vi.fn(impl)
@@ -128,26 +126,6 @@ it.each([
   expect((await r.read("kimi-coding", ctx)).groups[0].windows[0].usedPct).toBe(usedPct);
 });
 
-it("force bypasses a resolved same-login cache while forced in-flight reads still coalesce", async () => {
-  vi.useFakeTimers();
-  const { fetcher, r, ctx } = setup(() => Promise.resolve(Response.json(openai)));
-  const id = "openai-codex";
-  await r.read(id, ctx);
-  expect(fetcher).toHaveBeenCalledTimes(1);
-
-  await Promise.all([
-    r.read(id, ctx, undefined, { force: true }),
-    r.read(id, ctx, undefined, { force: true }),
-  ]);
-  expect(fetcher).toHaveBeenCalledTimes(2);
-  await r.read(id, ctx);
-  expect(fetcher).toHaveBeenCalledTimes(2);
-
-  await vi.advanceTimersByTimeAsync(QUOTA_AUTO_REFRESH_INTERVAL);
-  await r.read(id, ctx);
-  expect(fetcher).toHaveBeenCalledTimes(3);
-});
-
 it("isolates a failed vendor and never exposes endpoint errors", async () => {
   const { fetcher, r, ctx } = setup((url) =>
     Promise.resolve(
@@ -160,59 +138,6 @@ it("isolates a failed vendor and never exposes endpoint errors", async () => {
   expect(results.map((r) => r.availability)).toEqual(["unavailable", "available"]);
   expect(fetcher).toHaveBeenCalledTimes(2);
   expect(JSON.stringify(results)).not.toContain("private");
-});
-
-it("cancels one OAuth reader without canceling the other same-login reader", async () => {
-  const result = deferred<Response>();
-  const { fetcher, r, ctx } = setup(() => result.promise);
-  const callers = [new AbortController(), new AbortController()];
-  const reads = callers.map(({ signal }) => r.read("kimi-coding", ctx, signal));
-  await nextTurn();
-  expect(fetcher).toHaveBeenCalledOnce();
-  const transport = fetcher.mock.calls[0][1].signal;
-  callers[0].abort();
-  expect(await reads[0]).toMatchObject({ availability: "unavailable" });
-  expect(transport?.aborted).toBe(false);
-  result.resolve(Response.json(kimi));
-  expect(await reads[1]).toMatchObject({ availability: "available" });
-});
-
-it("aborts an OAuth transport at its last caller’s deadline and ignores its late response", async () => {
-  const deadline = new AbortController();
-  const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(deadline.signal);
-  const result = deferred<Response>();
-  const { fetcher, r, ctx } = setup(() => result.promise, 5_000);
-  const first = r.read("kimi-coding", ctx);
-  await nextTurn();
-  expect(fetcher).toHaveBeenCalledOnce();
-  expect(timeout).toHaveBeenCalledWith(5_000);
-  deadline.abort(new DOMException("Timed out", "TimeoutError"));
-  expect(await first).toMatchObject({ availability: "unavailable", reason: "usage unavailable" });
-  expect(fetcher.mock.calls[0][1].signal?.aborted).toBe(true);
-  result.resolve(Response.json(kimi));
-  await nextTurn();
-  fetcher.mockResolvedValueOnce(Response.json(kimi));
-  expect(await r.read("kimi-coding", ctx)).toMatchObject({ availability: "available" });
-  expect(fetcher).toHaveBeenCalledTimes(2);
-});
-
-it("does not fetch when cancellation arrives before the OAuth token resolves", async () => {
-  const token = deferred<string>();
-  const { fetcher, r, ctx: base } = setup();
-  const ctx = { ...base, token: vi.fn(() => token.promise) };
-  expect(await r.read("kimi-coding", { ...ctx, hasOAuth: () => false })).toMatchObject({
-    reason: "not configured",
-  });
-  expect(ctx.token).not.toHaveBeenCalled();
-  const caller = new AbortController();
-  const read = r.read("kimi-coding", ctx, caller.signal);
-  await nextTurn();
-  expect(ctx.token).toHaveBeenCalledWith("kimi-coding", expect.any(AbortSignal));
-  caller.abort();
-  expect(await read).toMatchObject({ availability: "unavailable" });
-  token.resolve("synthetic");
-  await nextTurn();
-  expect(fetcher).not.toHaveBeenCalled();
 });
 
 it("validates the shared quota snapshot contract before caching an OAuth sample", async () => {

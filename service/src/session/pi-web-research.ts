@@ -2,7 +2,8 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { readJson } from "../storage/atomic-write";
-import { optional, row } from "./pi-values";
+import { optional } from "../storage/regular";
+import { row } from "./lf-json";
 
 const authSchema = z
   .object({

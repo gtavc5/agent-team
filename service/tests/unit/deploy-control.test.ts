@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import {
   DeployControl,
+  type BlockerDetails,
   type Blockers,
   type BlockingWorkspace,
 } from "../../src/server/deploy-control";
@@ -24,6 +25,7 @@ function setup(
   retire = (_signal: AbortSignal) => Promise.resolve(),
   leaseMs = 20_000,
   blockingWorkspaces: BlockingWorkspace[] = [],
+  blockerDetails: BlockerDetails = {},
 ) {
   const blockers: Blockers = { workspaces: 0 };
   const resumed = vi.fn();
@@ -34,10 +36,11 @@ function setup(
     resumed,
     leaseMs,
     () => blockingWorkspaces,
+    () => blockerDetails,
   );
   onTestFinished(() => control.close());
   const seal = { ...control.status(), cmd: "seal", deployId: "job" };
-  return { blockers, blockingWorkspaces, resumed, control, seal };
+  return { blockers, blockingWorkspaces, blockerDetails, resumed, control, seal };
 }
 
 it.skipIf(process.platform === "win32")(
@@ -109,11 +112,22 @@ it("retires without signalling a child, and drains its final frames before retur
   expect(frames.trim()).toBe("settled");
 });
 
-it("includes blockingWorkspaces in status only when non-empty", () => {
-  const { control, blockingWorkspaces } = setup();
+it("includes blockingWorkspaces and blockerDetails in status only when non-empty", () => {
+  const { control, blockingWorkspaces, blockerDetails } = setup();
   expect(control.status().blockingWorkspaces).toBeUndefined();
+  expect(control.status().blockerDetails).toBeUndefined();
+  blockerDetails.projectTimers = [];
+  expect(control.status().blockerDetails).toBeUndefined();
   blockingWorkspaces.push({ id: "ws-1", title: "Deploy Lead", reason: "active_turn" });
+  blockerDetails.projectTimers = [
+    '15s worker settle check (waiting to confirm worker report): "Worker A" (~12s left)',
+  ];
   expect(control.status().blockingWorkspaces).toEqual([
     { id: "ws-1", title: "Deploy Lead", reason: "active_turn" },
   ]);
+  expect(control.status().blockerDetails).toEqual({
+    projectTimers: [
+      '15s worker settle check (waiting to confirm worker report): "Worker A" (~12s left)',
+    ],
+  });
 });

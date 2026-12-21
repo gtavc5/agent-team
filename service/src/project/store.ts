@@ -94,6 +94,11 @@ export class ProjectStore {
     return this.projects.get(id);
   }
 
+  isDeleted(id: string): boolean {
+    // Unreadable project records cannot authorize discarding queued work.
+    return !this.projects.has(id) && !privateDirectoryExists(this.projectDir(id), this.layout.root);
+  }
+
   require(id: string): Project {
     const project = this.get(id);
     if (!project) throw new Error(`No project ${id}`);

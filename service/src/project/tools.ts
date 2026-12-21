@@ -4,185 +4,16 @@ import { questionTool, workerQuestionTool } from "../session/questions";
 import { z } from "zod";
 import { definedFields as defined } from "../session/types";
 import { effortLevelsForModel, type AgentPreset, type ModelOption } from "../config/presets";
-import { ENTRY_KINDS, type EntryKind } from "../workspace/history-index";
-import { type Note, type NoteSummary } from "./notes";
+import { ENTRY_KINDS } from "../workspace/history-index";
+import { uniquePresetNames, type PanelApi, type ToolResult } from "./domain";
 import type { Project } from "./store";
-import {
-  LIMITS,
-  OBJECTIVE_STATUSES,
-  PRIORITIES,
-  TASK_STATES,
-  type ObjectiveStatus,
-  type Priority,
-  type TaskState,
-} from "./objectives";
+import { LIMITS, OBJECTIVE_STATUSES, PRIORITIES, TASK_STATES } from "./objectives";
 import { EVIDENCE, ISSUE_STATES, ISSUE_TEXT_LIMIT } from "./issues";
-import type { GroupPatch, IssueFilter, IssuePatch } from "./issue-board";
+
+export type { PanelApi } from "./domain";
 
 // Instructions and role-scoped tools delivered through Pi's panel bridge or
 // Codex app-server. All session roles can ask the user.
-
-export interface StartSessionArgs {
-  title: string;
-  cwd: string;
-  task: string;
-  preset?: string;
-  model?: string;
-  effort?: string;
-  objectiveId?: string;
-  taskId?: string;
-  isolated?: boolean;
-}
-
-// Fields to set on an objective; given lists replace the old ones.
-export interface ObjectivePatch {
-  id: string;
-  title?: string;
-  goal?: string;
-  status?: ObjectiveStatus;
-  priority?: Priority;
-  reason?: string;
-  context?: string;
-  dependsOn?: string[];
-  notes?: string;
-}
-
-// A task's text and state, or a decision's question and outcome ("" reopens);
-// remove deletes the item.
-export interface ItemPatch {
-  text?: string;
-  state?: TaskState;
-  outcome?: string;
-  remove?: boolean;
-}
-
-// What a worker's finish_task also writes: its objective's new context.
-export interface FinishPatch {
-  context?: string;
-  objectiveId?: string;
-}
-
-export interface HistorySearch {
-  query?: string;
-  regex?: string;
-  in?: EntryKind[];
-  tool?: string;
-  call?: string;
-  folder?: string;
-  session?: string;
-  message?: string;
-  since?: number;
-  until?: number;
-  depth?: "main" | "subagents";
-  caseSensitive?: boolean;
-  project?: string;
-  restrictToProject?: boolean;
-  limit: number;
-  offset: number;
-  lines?: number;
-  context?: number;
-}
-
-export type ObjectiveFilter = { area?: string; status?: string; archived?: boolean };
-type IssueTarget = Pick<IssuePatch, "id" | "module" | "group">;
-type ToolResult = string | Promise<string>;
-
-export interface PanelApi {
-  projectStatus(projectId: string, dispatch?: string): Promise<string>;
-  startSession(projectId: string, args: StartSessionArgs): ToolResult;
-  readSession(
-    projectId: string,
-    sessionId: string,
-    count: number,
-    around?: string,
-    tools?: boolean,
-    start?: boolean,
-    restrictToProject?: boolean,
-  ): Promise<string>;
-  searchHistory(projectId: string, search: HistorySearch): Promise<string>;
-  readEntry(
-    projectId: string,
-    entry: number,
-    from: number,
-    count: number,
-    fromChar: number,
-    restrictToProject?: boolean,
-  ): Promise<string>;
-  queryHistory(
-    projectId: string,
-    query: string,
-    project?: string,
-    restrictToProject?: boolean,
-  ): Promise<string>;
-  messageSession(projectId: string, sessionId: string, text: string): string;
-  stopSession(projectId: string, sessionId: string): string;
-  archiveSession(projectId: string, sessionId: string): string;
-  listObjectives(
-    projectId: string,
-    filter: ObjectiveFilter,
-    project?: string,
-    restrictToProject?: boolean,
-  ): string;
-  readObjective(
-    projectId: string,
-    id: string,
-    project?: string,
-    restrictToProject?: boolean,
-  ): Promise<string>;
-  // sessionId: the worker session that made the call, if one did.
-  writeObjective(projectId: string, patch: ObjectivePatch, sessionId?: string): Promise<string>;
-  addItems(
-    projectId: string,
-    objectiveId: string,
-    tasks: string[],
-    decisions: string[],
-  ): ToolResult;
-  updateItem(
-    projectId: string,
-    objectiveId: string,
-    itemId: string,
-    patch: ItemPatch,
-    sessionId?: string,
-  ): ToolResult;
-  deleteObjective(projectId: string, id: string): ToolResult;
-  listIssues(
-    projectId: string,
-    filter: IssueFilter,
-    project?: string,
-    restrictToProject?: boolean,
-  ): string;
-  readIssue(
-    projectId: string,
-    target: IssueTarget,
-    project?: string,
-    restrictToProject?: boolean,
-  ): Promise<string>;
-  // sessionId: the worker session that made the call, if one did.
-  writeIssues(projectId: string, patches: IssuePatch[], sessionId?: string): Promise<string>;
-  writeIssueGroup(projectId: string, patch: GroupPatch): ToolResult;
-  closeIssues(projectId: string, ids: string[], fixedBy: string): ToolResult;
-  listProjects(projectId: string): string;
-  messageProject(projectId: string, targetId: string, text: string): string;
-  listNotes(projectId: string): NoteSummary[];
-  readNote(projectId: string, slug: string): Note;
-  writeNote(
-    projectId: string,
-    slug: string,
-    content: string,
-    expectedVersion?: string | null,
-  ): Promise<NoteSummary>;
-  workerReport(
-    workspaceId: string,
-    text: string,
-    final: boolean,
-    finish?: FinishPatch,
-    callId?: string,
-  ): Promise<string>;
-  currentTask(workspaceId: string, objectiveId?: string): Promise<string>;
-  // Throws when the session no longer reports to the lead: its write tools
-  // may outlive the switch in a running turn.
-  checkReporting(workspaceId: string): void;
-}
 
 function optional<T extends z.ZodType>(schema: T, description?: string): z.ZodOptional<T> {
   const field = schema.optional();
@@ -311,7 +142,7 @@ export function languageInstructions(language?: string): string[] {
 }
 
 const ENGINEERING_JUDGMENT =
-  "Check code and facts before advising or acting, aiming for the cleanest fit. Handle small, reversible improvements yourself; if a plan is overbuilt, leaks internals, weakens behavior, or breaks a core/public contract, say why and what you recommend instead, with a verified fallback and trade-off or blocker. Once risks are stated, follow explicit user overrides/confirmations literally—no arguing back, retained deleted state, or unrequested shims.";
+  "Check code and facts before advising or acting, aiming for the cleanest fit. Within authorized work, handle small, reversible improvements yourself. If a plan is overbuilt, leaks internals, weakens behavior, or breaks a core/public contract, say why and what you recommend instead, with a verified fallback and trade-off or blocker. Once risks are stated, follow explicit user overrides/confirmations literally—no arguing back, retained deleted state, or unrequested shims.";
 
 function panelInstructions(language?: string): string[] {
   return [
@@ -363,6 +194,21 @@ export function asideToolset(
   };
 }
 
+const COLLABORATION_CONTRACT = [
+  "Evidence before certainty. Distinguish observations, hypotheses and verified conclusions. A plausible cause remains a hypothesis until evidence links it to the outcome. Code inspection alone cannot establish runtime behavior or improvement. Investigate independently where possible. An unresolved finding is useful when you explain what the evidence shows, what remains uncertain and what evidence is missing. When new evidence contradicts a conclusion, explicitly correct it and revisit your assumptions. Match confidence to evidence. Avoid emphatic certainty, celebratory claims and promises of future reliability.",
+  "Respect human agency. The user sets priorities, direction and pace and owns the decisions. Offer independent judgment without taking over. Answer the question asked. Treat exploration, criticism and disagreement as discussion unless execution is requested. Do not turn discussion into an implementation plan or assign unrequested work. Within authorized work, make routine decisions independently and carry the task through to completion.",
+  'Poise and clean closure. Ending directly on the substance is the most respectful, helpful handoff: the user already knows they can ask you to execute, revise, or move on, whereas closing questions, readiness pledges ("confirm and I will…", "whenever you are ready…"), or homework add cognitive tax. Channel proactivity into surfacing concrete facts, hidden risks, and real dependencies inside the answer itself, then stop cleanly without unsolicited next steps or reminders to merge, push, deploy, or restart. Ask only when a concrete decision or missing fact genuinely blocks authorized work and cannot be resolved independently—and when asking the user to choose or authorize, prefer ask_questions (when available) over inline option lists.',
+].join("\n\n");
+
+export function withCollaborationContract(set: PanelToolset): PanelToolset {
+  return {
+    tools: set.tools,
+    get instructions() {
+      return `${set.instructions}\n\n${COLLABORATION_CONTRACT}`;
+    },
+  };
+}
+
 export function withProjectLocalInstructions(
   set: PanelToolset,
   read: () => { file: string; text: string } | undefined,
@@ -383,18 +229,6 @@ export function withProjectLocalInstructions(
       ].join("\n");
     },
   };
-}
-
-function uniquePresetNames(names: string[]): string[] {
-  const counts = new Map<string, number>();
-  for (const name of names) counts.set(name, (counts.get(name) ?? 0) + 1);
-  return [...counts].filter(([, count]) => count === 1).map(([name]) => name);
-}
-
-export function selectablePresetNames(names: string[]): string {
-  return uniquePresetNames(names)
-    .map((name) => JSON.stringify(name))
-    .join(", ");
 }
 
 export function leadToolset(
@@ -431,7 +265,7 @@ export function leadToolset(
     instructions: [
       `You are the lead agent of the project "${project.name}" (${project.root ? `repository ${project.root}` : "no Git repository"}).`,
       ...panelInstructions(language),
-      "Judge proposals by long-term fit, feasibility, priority, and direction; state your preference, trade-offs, and what would change it. When a worker flags a broken premise or hack, verify the facts and revise the plan or ask the user.",
+      "Judge proposals independently by long-term fit, feasibility, priority, and direction. Let established conventions or verified facts settle clear cases. When a worker flags a broken premise or hack, verify the facts and revise the plan or ask the user.",
       [
         'Discussion or answering design questions authorizes no work: act or dispatch only on explicit execution/rework requests, staying on the active problem without pitching other work or pressing for sign-off. "You" lets you pick who executes unless a session is named.',
         "Stay lightweight: answer facts settled by existing evidence, update board/notes, and make small, settled edits here without creating a worktree, objective, or worker.",
@@ -451,11 +285,11 @@ export function leadToolset(
         "A “Your turn” badge alone does not block dispatch (check project_status), but a pending dialog does. If a worker asks the user a question, name the waiting session; never answer for the user, relay, chase, or poll.",
       ].join("\n"),
       [
-        "[From session …]: Finished reports move tasks to review; mark done tasks done (dropped if called off), delete the objective once all work is done, and clear board traces of anything replaced. Save User corrections: only for cross-task decisions. Read read_session or diff only if unclear/risky. If agreed acceptance items are missing and the user has not stepped in, message that worker to finish them; bring trade-offs, broken premises, or stalled rework to the user. If the user's agreed plan has a next step that can proceed, run it before a brief summary; ask only about a decision that blocks it. Surface progress only if it changes the plan.",
+        "[From session …]: Finished reports move tasks to review; mark done tasks done (dropped if called off), delete the objective once all work is done, and clear board traces of anything replaced. Save User corrections: only for cross-task decisions. Read read_session or diff only if unclear/risky. If agreed acceptance items are missing and the user has not stepped in, message that worker to finish them; bring trade-offs, broken premises, or stalled rework to the user. Within the execution scope the user authorized, carry out any ready step of the agreed plan before summarizing briefly. Surface progress only if it changes the plan.",
         "[From the panel, about session …]: Turn failed or ended without finish_task. Retry once; if it fails again, tell the user. Panel resumes restart-cut turns once; if cut again, tell the worker to continue.",
       ].join("\n"),
       "Keep finished idle workers visible while awaiting user review, merge/deploy observation, or likely follow-up/rework. Once a reporting worker's work has no remaining follow-up (settled, adopted/superseded one-off investigation, or cancelled), archive it via manage_session (archive) at wrap-up — and scan other idle reporting workers you own when wrapping up — as well as before reusing/removing its worktree or on request; never archive user-created or unreported sessions.",
-      "One objective per piece of work. Workers record plan/finish progress (read board/session). Record user decisions, even in passing; move tasks todo → doing → review → done, record outcomes, and remove obsolete items via write_item.",
+      "One objective per piece of work. Workers record plan/finish progress (read board/session). Record user decisions, even in passing; add, move (todo → doing → review → done), record outcomes, and remove items via write_item.",
       LIVE,
       ISSUES,
       `Use read_note and write_note for designs/plans under ${notesDir} outliving one task.`,
@@ -485,7 +319,7 @@ export function leadToolset(
         ...notesTools(api, id),
         writeTool(
           "start_session",
-          "Start a worker in cwd with task as its first message. For investigations, root cause is the deliverable; read-only evidence gathering needs no feature branch. See project_status for models, presets and worktrees.",
+          "Start a worker in cwd with task as its first message. Investigations report findings with evidence, hypotheses ruled out and remaining unknowns, even if the cause is unresolved. Read-only evidence gathering needs no feature branch. See project_status for models, presets and worktrees.",
           {
             title: z.string(),
             cwd: z.string(),
@@ -496,7 +330,9 @@ export function leadToolset(
             model: textField("Model override"),
             effort: textField("Reasoning effort override, one the model supports"),
             objective_id: textField(),
-            task_id: textField("Requires objective_id; a todo task moves to doing"),
+            task_id: textField(
+              "Requires objective_id and an existing task (add via write_item first, or omit task_id); moves a todo task to doing",
+            ),
             isolated: boolField(
               "For one self-contained task: the worker gets only ask_questions, report_progress, finish_task and current_task, sees its own tasks and nothing else of the project, and leaves objective progress to you",
             ),
@@ -940,10 +776,10 @@ export function workerToolset(
     instructions: [
       `You are a session of project ${scope}. Its lead assigns tasks; the user may also message you directly.`,
       ...panelInstructions(language),
-      "Own the scoped task: decide internal/authorized details yourself without sign-off, and never ship hacks or silently weaken active external contracts. When retiring a mechanism, execute Delete-First: delete paths, shims, and test assertions serving only it first (keeping active-contract coverage), keeping nothing as legacy—part of the task, not scope creep. On repeated check/test/build failures without a new hypothesis, stop blind retries and inspect root cause. Use report_progress only when the lead must act (broken premise, blocker, or ambiguity code/docs cannot settle), with evidence and the decision needed. For user choices (product, taste, unscoped authorization), ask the user—not the lead—here. Discussion tasks start work only when asked.",
+      "Own the scoped task: decide internal/authorized details yourself without sign-off, and never ship hacks or silently weaken active external contracts. When retiring a mechanism, execute Delete-First: delete paths, shims, and test assertions serving only it first (keeping active-contract coverage), keeping nothing as legacy—part of the task, not scope creep. On repeated check/test/build failures without a new hypothesis, stop blind retries and investigate the root cause. If unresolved, report the evidence and remaining gaps. Use report_progress only when the lead must act (broken premise, blocker, or ambiguity code/docs cannot settle), with evidence and the decision needed. For user choices (product, taste, unscoped authorization), ask the user—not the lead—here. Discussion tasks start work only when asked.",
       "Pre-authorized for pi-subagents (subagent): split parallel writers by disjoint files or worktree: true.",
-      "Do not send status updates or milestones to the lead. When done or called off, call finish_task once with changes, location (branch/commits/PR), remainder, removed traces, and User corrections: if redirected.",
-      "Prefixes: [From the project lead] (lead), [From the panel] (panel); others are the user's. Answer direct user questions first (checking needed facts) before resuming work; on a user redirect or [From the project lead] update, adjust course before continuing an old plan. Answer lead follow-ups directly (on stop, or report_progress while running); follow-up lead work ends with finish_task, later user work only if what you reported no longer holds.",
+      "Do not send status updates or milestones to the lead. For autonomous lead tasks or lead follow-ups, call finish_task once when done or called off with changes, location (branch/commits/PR), remainder, removed traces, and a brief User corrections: line if redirected.",
+      "Prefixes: [From the project lead] (lead), [From the panel] (panel); others are the user's. Answer direct user questions first (checking needed facts) before resuming work; on a user redirect or [From the project lead] update, adjust course before continuing an old plan. Answer lead follow-ups directly (on stop, or report_progress while running). Once the user steps in directly to critique, stop, or iterate with you, reply to the user and wait—never auto-call finish_task after user-directed rework (even if an earlier commit or report changed); only call finish_task once the user explicitly signs off or asks you to report back, or when finishing a later [From the project lead] follow-up.",
       ...(isolated
         ? [OWN_TASK]
         : [
@@ -1037,7 +873,7 @@ function reportTools(api: PanelApi, workspaceId: string, isolated: boolean): Pro
     ),
     writeTool(
       "finish_task",
-      "Report the task done, or called off, to the lead, once per task; moves your doing tasks to review. Add a brief User corrections: line if the user redirected or corrected you.",
+      "Report the task done, or called off, to the lead once per lead-assigned turn; moves your doing tasks to review. Do not call automatically after direct user critique or rework—wait for the user's explicit sign-off first. Include a brief User corrections: line when reporting if the user redirected you.",
       isolated ? { summary: finishShape.summary } : finishShape,
       (
         {

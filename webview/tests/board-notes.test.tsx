@@ -1,7 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { fireEvent, screen, within, waitFor } from "@testing-library/react";
 import type { IssueModules } from "../src/domain/client";
-import { flushEffects } from "./helpers/appTestKit";
 import { boardProject, issue, issueModule, renderBoard } from "./helpers/board";
 import { objective as o } from "./helpers/fixtures";
 import { directory, textFile } from "./helpers/fileFixtures";
@@ -39,44 +38,20 @@ const FILES = {
 let files: Record<string, { kind: string }>;
 
 let requests: string[];
-let opens: Array<Record<string, unknown>>;
-let editorAvailable: boolean;
 let notesDenied: boolean;
 
 const reply = (status: number, body: unknown) =>
   Promise.resolve(new Response(JSON.stringify(body), { status }));
 
-function delayEditorOpen() {
-  const gates: Array<() => void> = [];
-  const real = fetch;
-  vi.stubGlobal("fetch", (url: string, init?: RequestInit) =>
-    url === "api/open"
-      ? new Promise<Response>((resolve) =>
-          gates.push(() => resolve(reply(503, { error: "VS Code did not answer" }))),
-        )
-      : real(url, init),
-  );
-  return gates;
-}
-
 beforeEach(() => {
   requests = [];
-  opens = [];
-  editorAvailable = true;
   notesDenied = false;
   files = { ...FILES };
   Element.prototype.scrollIntoView = vi.fn();
   vi.stubGlobal(
     "fetch",
-    vi.fn((url: string, init?: RequestInit) => {
+    vi.fn((url: string) => {
       requests.push(url);
-      if (url === "api/open") {
-        const body = JSON.parse(init?.body as string) as { path: string };
-        opens.push(body);
-        return editorAvailable
-          ? reply(200, { opened: body.path })
-          : reply(503, { error: "No VS Code window is connected" });
-      }
       const q = new URL(url, "http://x").searchParams;
       const path = (q.get("path") ?? "").replace(/\/$/, "");
       if (path === "notes" && notesDenied) return reply(403, { error: "Permission denied" });
@@ -93,8 +68,7 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllGlobals());
 
-function board(ua?: string, issues?: IssueModules) {
-  if (ua) vi.stubGlobal("navigator", { ...navigator, userAgent: ua });
+function board(issues?: IssueModules) {
   return renderBoard(project, { issues });
 }
 const objective = (container: HTMLElement) => {
@@ -114,9 +88,6 @@ const setIdeas = (line: string) =>
   Object.assign(files, {
     "notes/ideas.md": { ...ideas, content: `${ideas.content}\n${line}\n` },
   });
-const VSCODE_UA =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Code/1.140.0 Chrome/138.0.7204.251 Electron/37.6.0 Safari/537.36";
-
 const featureIssues = (text: string) => [
   issueModule("features", { title: "Features", issues: [issue("10-01#1", { text })] }),
 ];
@@ -135,25 +106,6 @@ describe("the notes view", () => {
     await waitFor(() => expect(shown.textContent).toContain("int b;"));
     expect(pressed("Notes")).toBe("true");
     expect(container.querySelector(".code-mark")).not.toBeNull();
-    expect(opens).toEqual([]);
-  });
-
-  it("opens it in VS Code from VS Code's browser, and on the board when VS Code is not there", async () => {
-    const { container } = board(VSCODE_UA);
-    const detail = objective(container);
-    fireEvent.click(within(detail).getByText("src/server/a.cpp:12"));
-    await waitFor(() =>
-      expect(opens).toEqual([{ project: "p1", path: "src/server/a.cpp", line: 12 }]),
-    );
-    expect(pressed("Objectives")).toBe("true");
-
-    editorAvailable = false;
-    fireEvent.click(within(detail).getByText("notes/release/docs-truth.md"));
-    const shown = await preview();
-    expect(
-      within(shown).getByText("No VS Code window is connected: the file is shown here instead."),
-    ).toBeTruthy();
-    escape();
   });
 
   it("offers what a path not there may have meant", async () => {
@@ -190,20 +142,6 @@ describe("the notes view", () => {
     expect(container.querySelector(".board-page")).not.toBeNull();
   });
 
-  it("shows the file clicked last when VS Code answers out of order", async () => {
-    const gates = delayEditorOpen();
-    const { container } = board(VSCODE_UA);
-    const detail = objective(container);
-    fireEvent.click(within(detail).getByText("notes/release/docs-truth.md"));
-    fireEvent.click(within(detail).getByText("src/server/a.cpp:12"));
-    await waitFor(() => expect(gates).toHaveLength(2));
-    gates[1]();
-    const shown = await preview();
-    expect(shown.getAttribute("aria-label")).toBe("a.cpp");
-    await flushEffects(gates[0]);
-    expect((await preview()).getAttribute("aria-label")).toBe("a.cpp");
-  });
-
   it("takes a file found under another path for that path, in the tree and its links", async () => {
     setIdeas("See rules/cli.md.");
     board();
@@ -224,20 +162,9 @@ describe("the notes view", () => {
     );
   });
 
-  it("drops VS Code's late answer once the user went on", async () => {
-    const gates = delayEditorOpen();
-    const { container } = board(VSCODE_UA);
-    fireEvent.click(within(objective(container)).getByText("src/server/a.cpp:12"));
-    await waitFor(() => expect(gates).toHaveLength(1));
-    escape();
-    await flushEffects(gates[0]);
-    expect(container.querySelector(".bn-preview")).toBeNull();
-    expect(pressed("Objectives")).toBe("true");
-  });
-
   it("links the issues a note names", async () => {
     setIdeas("See 10-01#1.");
-    board(undefined, featureIssues("Hover breaks"));
+    board(featureIssues("Hover breaks"));
     fireEvent.click(await within(await openIdeas()).findByText("10-01#1"));
     expect(pressed(/^Issues/)).toBe("true");
   });

@@ -45,6 +45,13 @@ describe("opening a project session from a link", () => {
     frame();
     expect(title()).toMatch(/^modules/);
     expect(document.querySelector(".task-item.active")).not.toBeNull();
+    history(worker.id, [fromMsg({ workspaceId: lead.id, name: "lead", role: "lead" })]);
+    frame();
+    const author = document.querySelector(".from-author")!;
+    expect(author.textContent).toBe("Lead");
+    fireEvent.click(author);
+    frame();
+    expect(document.querySelector(".ws-group-project.active")).not.toBeNull();
     expect(JSON.parse(localStorage.getItem("wsGroupOverrides")!)).toEqual({ "project:p1": true });
   });
 });

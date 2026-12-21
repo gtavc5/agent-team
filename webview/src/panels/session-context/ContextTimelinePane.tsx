@@ -1,15 +1,15 @@
 import { Fragment } from "react";
 import type { KeyboardEvent, MouseEvent, RefObject } from "react";
-import type {
-  SessionContextStep,
-  SessionContextTimeline,
-  SessionContextTiming,
+import {
+  CONTEXT_CATEGORY_IDS,
+  type SessionContextStep,
+  type SessionContextTimeline,
+  type SessionContextTiming,
 } from "../../../../shared/session-context";
 import { formatMessageTime, formatRunTime } from "../../ui/format";
 import {
   ACCENT_TEXT_COLOR,
   AXIS_LABEL_STYLE,
-  CATEGORY_ORDER,
   categoryColor,
   EVENT_BADGE_STYLES,
   formatTokenCount,
@@ -216,13 +216,12 @@ export function ContextTimelinePane({
     );
     const unestimatedColor =
       step.categories.length === 0 && promptTokens > 0 ? "var(--usage-input)" : "var(--cat-unest)";
-    const stackedSegments: { id: string; tokens: number; fill: string }[] = CATEGORY_ORDER.map(
-      (id) => ({
+    const stackedSegments: { id: string; tokens: number; fill: string }[] =
+      CONTEXT_CATEGORY_IDS.map((id) => ({
         id,
         tokens: tokensByCategory.get(id) ?? 0,
         fill: categoryColor(id),
-      }),
-    ).filter((segment) => segment.tokens > 0);
+      })).filter((segment) => segment.tokens > 0);
     if (step.unestimatedTokens > 0) {
       stackedSegments.push({
         id: "unest",

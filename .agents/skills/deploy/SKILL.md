@@ -29,7 +29,7 @@ This starts a detached worker (`systemd` on Linux, one-shot `launchd` agent on m
 ./scripts/yaat-service.sh status --json
 ```
 
-`succeeded` proves candidate process and asset verification; `rolled_back` proves the prior generation recovered, not the update; `timed_out` means the deferred `--timeout` deadline expired before cutover (during build/sync or idle wait) while the prior generation keeps serving — inspect `blockingWorkspaces` and `logFile` before rescheduling.
+`succeeded` proves candidate process and asset verification; `rolled_back` proves the prior generation recovered, not the update; `timed_out` means the deferred `--timeout` deadline expired before cutover (during build/sync or idle wait) while the prior generation keeps serving — inspect `blockers`, `blockingWorkspaces`, `blockerDetails`, and `logFile` via `deploy-status --json` before rescheduling (human `deploy-status` without `--json` renders plain-language `Waiting on:` lines capped at 20 lines).
 
 If the owner explicitly demands an immediate forced redeploy while sessions are busy or stuck, state in one line that restarting from inside the panel kills your own turn mid-flight and hand off `./scripts/yaat-service.sh deploy --force` (or `rollback --force`) without lecturing or refusing. From an external shell, run directly (`deploy --force --json`, `rollback --json`, optional `--verify` / `--dry-run` / `--offline`).
 

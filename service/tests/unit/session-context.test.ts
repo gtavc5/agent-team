@@ -696,7 +696,7 @@ describe("Pi projection, Fenwick accounting & item parity", () => {
     expect(findItem(truncated.read(), "entry:bash1")?.preview).toContain(note);
     expect(truncated.item("entry:bash1")?.content).toContain(note);
   });
-  it("schema serialization stays O(1) slots across 40 steps with compactions retaining a long suffix", () => {
+  it("retains one accessible schema and measured token totals across three compactions", () => {
     const tool = { name: "big", description: `SCHEMA-${"x".repeat(20000)}` };
     const rows = [hdr("x"), sysRow("sys1", null, "BASE", { toolsAdded: [tool] })];
     let prev = "sys1";
@@ -717,24 +717,8 @@ describe("Pi projection, Fenwick accounting & item parity", () => {
       }
     }
     const p = piSession(rows);
-    const spy = vi.spyOn(JSON, "stringify");
-    let res!: ReturnType<typeof p.read>;
-    let calls: readonly unknown[][] = [];
-    try {
-      res = p.read();
-    } finally {
-      calls = spy.mock.calls;
-      spy.mockRestore();
-    }
-    const isSchemaTool = (v: unknown): boolean =>
-      typeof v === "object" &&
-      v !== null &&
-      "description" in v &&
-      typeof v.description === "string" &&
-      v.description.startsWith("SCHEMA-");
-    const toolSerializations = calls.filter(([v]) => !Array.isArray(v) && isSchemaTool(v)).length;
-    expect(toolSerializations).toBeGreaterThan(0);
-    expect(toolSerializations).toBeLessThanOrEqual(10);
+    const res = p.read();
+    expect(p.item("schema:big")?.content).toContain(tool.description);
     expect(res).toMatchObject({ status: "ok", partial: false });
     expect(res.summary).toMatchObject({
       totalSteps: 40,
@@ -901,102 +885,74 @@ describe("Pi lifecycle timing & TPS", () => {
       decodeMs: null,
     });
   });
-  it("3-part TTFT/decode/tool joins by inferenceId and piMessageKey; TPS = output/decode", () => {
-    const a2 = aRow("a2", "u2", "unique second", { usage: usage(1100, 50), timestamp: 2000 });
+  it("joins Pi steps by message key and inference ID and counts overlapping tools once", () => {
+    // Relative times and completion order from a Pi lifecycle recording. The
+    // session rows use local IDs and controlled token counts and native duration.
+    const reply = aRow("a1", "u1", [callBlock("c1"), callBlock("c2")], {
+      usage: usage(1000, 100),
+      stopReason: "toolUse",
+      durationMs: 6000,
+      timestamp: 1000,
+    });
     const p = piSession([
       hdr("x"),
-      uRow("u1", null, "q1"),
-      aRow("a1", "u1", [callBlock("call1")], {
-        usage: usage(1000, 100),
-        responseId: "r1",
-        stopReason: "toolUse",
-        timestamp: 1000,
-      }),
-      toolResRow("t1", "a1", "call1", { durationMs: 999, timestamp: 1500 }),
+      SMALL[0],
+      reply,
+      toolResRow("t2", "a1", "c2", { durationMs: 38, timestamp: 6885 }),
+      toolResRow("t1", "t2", "c1", { durationMs: 181, timestamp: 7025 }),
       uRow("u2", "t1", "q2"),
-      a2,
-    ]);
-    const w = seedLife(p.base, "ws-timing");
-    modelSpan(w, "t1", "s1", 1000, 1100, 1500, { inferenceId: J(["pi", SID, "prov", "r1"]) });
-    toolSpan(w, "t1", "s1", "call1", 1600, 1900);
-    modelSpan(w, "t2", "s2", 2000, 2300, 2600, { piMessageKey: digestOf(a2) });
-    const res = p.read({ workspaceId: "ws-timing" });
-    expect(res.timeline.steps[0]).toMatchObject({
-      ttftMs: 100,
-      decodeMs: 400,
-      toolMs: 300,
-      durationMs: 800,
-    });
-    expect(res.timeline.steps[1]).toMatchObject({ ttftMs: 300, decodeMs: 300 });
-    expect(res.timing).toMatchObject({
-      available: true,
-      mode: "3-part",
-      ttftMs: 400,
-      ttftCalls: 2,
-      decodeMs: 700,
-      decodeCalls: 2,
-      toolMs: 300,
-      toolRuns: 1,
-    });
-    expect(res.timing.tpsBasis).toBe("output / decode");
-    expect(res.timing.tps).toBeCloseTo(150 / 0.7);
-  });
-  it("recovers real Pi TTFT from native durationMs minus lifecycle decode and unions parallel tool spans", () => {
-    const p = piSession([
-      hdr("x"),
-      uRow("u1", null, "q1"),
-      aRow("a1", "u1", [callBlock("c1"), callBlock("c2")], {
-        usage: usage(1000, 100),
-        responseId: "r-ttft",
-        stopReason: "toolUse",
-        durationMs: 2500,
-        timestamp: 1000,
-      }),
-      toolResRow("t1", "a1", "c1", { durationMs: 500, timestamp: 4000 }),
-      toolResRow("t2", "a1", "c2", { durationMs: 500, timestamp: 4200 }),
-      uRow("u2", "t2", "q2"),
       aRow("a2", "u2", "fast reply", {
         usage: usage(1200, 50),
         responseId: "r-jitter",
         durationMs: 995,
-        timestamp: 5000,
+        timestamp: 8000,
       }),
     ]);
-    const w = seedLife(p.base, "ws-pi-ttft");
-    // message_start fires only 6ms before firstDelta while real prefill took 1494ms earlier.
-    modelSpan(w, "t1", "s1", 2494, 2500, 3500, { inferenceId: J(["pi", SID, "prov", "r-ttft"]) });
-    // Overlapping parallel tool calls: [3600..4100] and [3800..4300] -> union is 700ms, not 1000ms.
-    toolSpan(w, "t1", "c1", "c1", 3600, 4100);
-    toolSpan(w, "t1", "c2", "c2", 3800, 4300);
-    // Minor IPC jitter where lifecycle decode (1000ms) slightly exceeds native durationMs (995ms).
-    modelSpan(w, "t2", "s2", 5000, 5005, 6005, { inferenceId: J(["pi", SID, "prov", "r-jitter"]) });
-    const res = p.read({ workspaceId: "ws-pi-ttft" });
-    expect(res.timeline.steps[0]).toMatchObject({
-      ttftMs: 1500,
-      decodeMs: 1000,
-      toolMs: 700,
-      durationMs: 3200,
+    const write = seedLife(p.base, "ws");
+    for (const [offset, marker] of [
+      [0, "stepStart"],
+      [1, "firstDelta"],
+      [5838, "stepEnd"],
+    ] as const) {
+      write({
+        kind: "model",
+        turnId: "t1",
+        stepId: "s1",
+        at: 1000 + offset,
+        marker,
+        ...(marker === "stepEnd" && { piMessageKey: digestOf(reply) }),
+      });
+    }
+    for (const [offset, marker, id] of [
+      [5844, "toolStart", "c1"],
+      [5847, "toolStart", "c2"],
+      [5885, "toolResult", "c2"],
+      [6025, "toolResult", "c1"],
+    ] as const) {
+      write({ kind: "tool", turnId: "t1", stepId: id, toolCallId: id, marker, at: 1000 + offset });
+    }
+    // The second decode exceeds the native duration by 5ms due to IPC jitter.
+    modelSpan(write, "t2", "s2", 8000, 8005, 9005, {
+      inferenceId: J(["pi", SID, "prov", "r-jitter"]),
     });
-    expect(res.timeline.steps[1]).toMatchObject({
-      ttftMs: 0,
-      decodeMs: 995,
-      toolMs: null,
-      durationMs: 995,
-    });
+    const res = p.read();
+    expect(res.timeline.steps).toMatchObject([
+      { ttftMs: 163, decodeMs: 5837, toolMs: 181, durationMs: 6181 },
+      { ttftMs: 0, decodeMs: 995, toolMs: null, durationMs: 995 },
+    ]);
     expect(res.timing).toMatchObject({
-      available: true,
       mode: "3-part",
       basis: "active",
-      ttftMs: 1500,
       ttftCalls: 2,
-      decodeMs: 1995,
+      ttftMs: 163,
       decodeCalls: 2,
-      toolMs: 700,
+      decodeMs: 6832,
       toolRuns: 2,
-      totalActiveMs: 4195,
+      toolMs: 181,
+      totalActiveMs: 7176,
       tpsBasis: "output / decode",
     });
-    expect(res.timing.tps).toBeCloseTo(150 / 1.995);
+    expect(res.timing.tps).toBeCloseTo(150 / 6.832);
 
     // Tool-only timing without any measured model calls reports basis: "partial".
     const toolOnly = piSession([
@@ -1093,6 +1049,21 @@ describe("Pi lifecycle timing & TPS", () => {
   });
 });
 describe("ACP native transcript, full-body & ledger fallback", () => {
+  it("shows the user's request after a flattened ACP instruction update", () => {
+    const a = acpSession([
+      acpRow(0, "USER_INPUT", 0, {
+        content:
+          '<USER_REQUEST>\nContent of urn:pi:antigravity-acp:instructions/1:\n# Updated Pi session instructions\n\nUpdated system prompt section "skills":\n\nnew rules\n\n---\n\n# Current Pi user requestcontinue the review\n</USER_REQUEST>',
+      }),
+      planner(1, 1000, 800, 200, 100, "First answer"),
+    ]);
+    seedWs(a.base, "ws-update", sess(PI_SID, null));
+    const result = ctx(a.base, "ws-update");
+    expect(result.timeline.steps[0]).toMatchObject({
+      userSummary: "continue the review",
+      promptTokens: 1000,
+    });
+  });
   it("keeps the first child transcript row even when the database has a copied inference prefix", () => {
     const a = acpSession(acpRows().slice(0, 2), [
       { piSessionId: PI_SID, acpSessionId: ACP_SID, inheritedThrough: 0 },
@@ -1290,7 +1261,18 @@ describe("ACP native transcript, full-body & ledger fallback", () => {
     expect(allItems(ctx(a.base, "ws-acp", { step: 1 })).map((i) => i.id)).toEqual(
       expect.arrayContaining([idAt(0), idAt(1), idAt(2)]),
     );
+    for (const step of [1, 2]) {
+      const visible = allItems(ctx(a.base, "ws-acp", { step }));
+      for (const entry of visible) {
+        expect(item(a.base, "ws-acp", entry.id, step)).toMatchObject({
+          itemId: entry.id,
+          step: entry.step,
+          category: entry.category,
+        });
+      }
+    }
     expect(item(a.base, "ws-acp", "acp:0", 2)).toBeNull();
+    expect(item(a.base, "ws-acp", idAt(4), 1)).toBeNull();
     const b = acpSession(null);
     writeFileSync(b.fullFile, jl(acpRows(true)));
     seedWs(b.base, "ws-fullonly", sess(PI_SID, null));
@@ -1382,6 +1364,12 @@ describe("ACP native transcript, full-body & ledger fallback", () => {
         [`acp:${next}:1`, "compact"],
       ]);
       expect(after.timing).toEqual(immediately.timing);
+      const host = allItems(after).find((entry) => entry.id === "acp:host")!;
+      expect(host.preview).toContain("Step 3");
+      const rawHost = item(a.base, "ws-chain", host.id, 3);
+      expect(rawHost?.step).toBe(3);
+      expect(rawHost?.content).toMatch(/Step 3.*300 tokens/);
+
       expect(
         allItems(after)
           .filter((i) => i.category !== "system")

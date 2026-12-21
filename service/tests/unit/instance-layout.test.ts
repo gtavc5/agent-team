@@ -13,7 +13,6 @@ import WebSocket from "ws";
 import { waitForState } from "../e2e/pilot-assertions";
 import { lifecycleWriter } from "../../src/session/lifecycle";
 import { recordUsage } from "../../src/usage/ledger";
-import { saveCachedCommands } from "../../src/workspace/state";
 import { inventory, read, seedFile } from "./helpers/fs-test";
 import { closeLoopback, listenOnLoopback } from "./helpers/http-test-scenarios";
 import { checkoutGitEnv } from "./helpers/checkout-git";
@@ -190,7 +189,7 @@ it.each(["foreground", "explicit"])(
       });
       const { agent } = await frame("agent_added", (f) => f.workspaceId === workspaceId);
       const content = "offline layout turn";
-      send({ type: "open_workspace", workspaceId });
+      send({ type: "load_messages", workspaceId });
       send({ type: "send_message", workspaceId, target: (agent as { id: string }).id, content });
       await frame("message_done", (f) => f.workspaceId === workspaceId && f.content === "xxxxx");
       await frame("agent_idle", (f) => f.workspaceId === workspaceId);
@@ -281,11 +280,10 @@ it.each([
   expect(fs.readdirSync(home)).toEqual([]);
 });
 
-it("keeps the command cache and both SQLite lock fallbacks in the instance", () => {
+it("keeps both SQLite lock fallbacks in the instance", () => {
   const { repo } = sandbox("fallback");
   const before = inventory(repo);
   const base = join(repo, ".yaat");
-  saveCachedCommands(base, [{ name: "fixture", description: "offline command", argumentHint: "" }]);
   const workspaceId = "fixture";
   const identity = { workspaceId, sessionId: "session", source: "pi" } as const;
   const step = { turnId: "turn", stepId: "step", kind: "user" } as const;
@@ -318,9 +316,6 @@ it("keeps the command cache and both SQLite lock fallbacks in the instance", () 
     const dir = join(state, pending);
     expect(jsonFile(join(dir, onlyEntry(dir)))).toMatchObject(fact);
   }
-  expect(jsonFile(join(base, "cache/commands.json"))).toMatchObject({
-    commands: [{ name: "fixture" }],
-  });
   for (const file of ["usage.sqlite", "lifecycle.sqlite"].flatMap(sidecars))
     expect(fs.lstatSync(join(state, file)).isFile()).toBe(true);
   privateTree(base);

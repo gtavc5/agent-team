@@ -8,12 +8,11 @@ import { backendForModel } from "../config/presets";
 import { QuotaMonitor, type QuotaRefreshOptions } from "../quota/monitor";
 import { oauthAdapters, type OAuthQuotaContext } from "../quota/oauth";
 import { QuotaAdapterRegistry } from "../quota/registry";
-import { NATIVE_CODEX, providerId, unavailable, type QuotaSnapshot } from "../quota/schema";
-import { normalizeAcpGroupName, normalizeAcpNamedItems } from "../session/acp/adapter";
-import { ACP, ACP_PREPARE_STEP } from "../acp-provider/constants";
+import { NATIVE_CODEX, providerId, unavailable } from "../quota/schema";
+import { ACP, ACP_PREPARE_STEP } from "../acp-provider/primitives/constants";
 import { inspectAcpRuntime } from "../acp-provider/agy";
 import type { LocalHost } from "../session/host";
-import { AcpQuotaSource } from "./acp-quota-source";
+import { AcpQuotaSource, normalizeAcpSnapshot } from "./acp-quota-source";
 import { CodexQuotaSource } from "./native-codex-quota";
 import { PiOAuthCredentialStore } from "./pi-oauth-auth";
 
@@ -93,21 +92,16 @@ export class ServerQuotaService {
     const filtered = dropCodex
       ? quota.rows.filter((row) => row.provider !== dropCodex)
       : quota.rows;
-    const seenAcp = new Set(filtered.filter((row) => row.provider === ACP).map((row) => row.name));
     // Ultra has no balance endpoint: project catalog availability and settled provider evidence only.
     const rows = filtered
       .filter((row) => row.provider !== "google-ai-ultra")
-      .map((row) => {
-        if (row.provider !== ACP) return row;
-        const name = normalizeAcpGroupName(row.name);
-        const normalized =
-          name !== row.name && !seenAcp.has(name) ? (seenAcp.add(name), { ...row, name }) : row;
-        return (geminiAgyRow(normalized) || !normalized.name) && this.geminiPools.acpActive
-          ? { ...normalized, active: true }
-          : normalized;
-      });
+      .map((row) =>
+        row.provider === ACP && (geminiAgyRow(row) || !row.name) && this.geminiPools.acpActive
+          ? { ...row, active: true }
+          : row,
+      );
     rows.push(this.geminiPools.ultraRow());
-    return { ...quota, rows, acpPrepareStep: ACP_PREPARE_STEP };
+    return { ...quota, rows, setupCommand: ACP_PREPARE_STEP };
   }
 
   onModelsChanged(
@@ -161,10 +155,4 @@ export class ServerQuotaService {
       },
     };
   }
-}
-
-function normalizeAcpSnapshot(snapshot: QuotaSnapshot): QuotaSnapshot {
-  return snapshot.provider === ACP && snapshot.groups.length
-    ? { ...snapshot, groups: normalizeAcpNamedItems(snapshot.groups) }
-    : snapshot;
 }

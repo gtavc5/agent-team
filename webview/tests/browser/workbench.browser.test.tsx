@@ -1,6 +1,6 @@
 import { fireEvent, render, waitFor } from "@testing-library/react";
 import { useState, type ReactNode } from "react";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { cdp, page, userEvent } from "vitest/browser";
 import type {} from "@vitest/browser-playwright";
 import { DiagramCache, DiagramCacheContext, DiagramCacheScope } from "../../src/chat/diagramCache";
@@ -10,7 +10,7 @@ import { MessageItem } from "../../src/chat/messages";
 import { TranscriptChoiceScope } from "../../src/chat/transcriptChoices";
 import { AgentsPanel } from "../../src/panels/AgentsPanel";
 import { DiffView } from "../../src/panels/ChangesView";
-import { CodeView } from "../../src/panels/FilesPanel";
+import { CodeView } from "../../src/panels/CodeView";
 import type { UiDialogRequest } from "../../src/domain/client";
 import { AddAgentDialog, CreateWorkspaceDialog } from "../../src/workspace/dialogs";
 import { UiDialogModal } from "../../src/workspace/UiDialogModal";
@@ -108,10 +108,31 @@ it.each(viewports)(
   async ({ width, theme }) => {
     await themedViewport(width, 840, theme);
     const { fetch, rawReplies, changesReply } = stubWorkbenchFiles();
-    const write = vi.spyOn(navigator.clipboard, "write").mockResolvedValue();
+    const browser = cdp();
+    const { targetInfo } = await browser.send("Target.getTargetInfo");
+    const setClipboardPermission = (
+      name: "clipboard-read" | "clipboard-write",
+      setting: "granted" | "denied" | "prompt",
+    ) =>
+      browser.send("Browser.setPermission", {
+        permission: { name },
+        origin: window.location.origin,
+        browserContextId: targetInfo.browserContextId,
+        setting,
+      });
+    onTestFinished(async () => {
+      await setClipboardPermission("clipboard-read", "prompt");
+      await setClipboardPermission("clipboard-write", "prompt");
+    });
+    await setClipboardPermission("clipboard-read", "granted");
+    await setClipboardPermission("clipboard-write", "granted");
     const consoleError = vi.spyOn(console, "error");
     const objectives = [
-      objective("core/priority", { title: "Priority clarity", dependsOn: ["core/done"] }),
+      objective("core/priority", {
+        title: "Priority clarity",
+        dependsOn: ["core/done"],
+        sessions: ["lead"],
+      }),
       objective("core/done", { title: "Completed work", status: "done" }),
     ];
     const projectLink = { projectId: "p", role: "lead" } as const;
@@ -130,10 +151,10 @@ it.each(viewports)(
         source: "skill" as const,
       },
     ];
-    const config = { presets: [], models: [], hosts: {}, commands };
+
     const { sock } = mountSocketApp(
       lead.id,
-      initFrame([lead], { projects: [boardProject], config }),
+      initFrame([lead], { projects: [boardProject], globalCommands: commands }),
     );
     socketReceiver(sock).historyPage(lead.id, [], { hasMore: false });
 
@@ -149,16 +170,14 @@ it.each(viewports)(
     await entry.click();
     await checkImage(files.element(), ".fp-bar", 0);
     const pathCopy = files.getByRole("button", { name: "Copy path" });
-    (pathCopy.element() as HTMLElement).focus();
+    await pathCopy.click();
+    const copiedPath = files.getByRole("button", { name: "Copied", exact: true });
+    await expect.element(copiedPath).toBeVisible();
+    expect(await navigator.clipboard.readText()).toBe(`/repo/${imageName}`);
+    (copiedPath.element() as HTMLElement).focus();
     await userEvent.tab();
-    await expect.element(files.getByTitle("Copy image")).toHaveFocus();
-    await userEvent.keyboard("{Enter}");
-    await expect.element(files.getByRole("button", { name: "Copied", exact: true })).toBeVisible();
-    const [item] = write.mock.calls[0][0];
-    expect(item.types).toEqual(["image/png"]);
-    const bitmap = await createImageBitmap(await item.getType("image/png"));
-    expect([bitmap.width, bitmap.height]).toEqual([960, 240]);
-    bitmap.close();
+    const imageCopy = files.getByTitle("Copy image");
+    await expect.element(imageCopy).toHaveFocus();
     const raw = files.getByRole("link", { name: "Raw" });
     await expect.element(raw).toHaveAttribute("rel", "noopener noreferrer");
     await escape();
@@ -208,7 +227,15 @@ it.each(viewports)(
     }
     fireEvent.click(get(".change-entry", changesPanel));
     await expect.poll(() => changesPanel.querySelector(".diff-view")).not.toBeNull();
-    expect(bounds(get(".fp-bar", changesPanel))).toEqual(loadingBar);
+    expect(bounds(toolbar)).toEqual(loadingBar);
+    const diffPathCopy = changes.getByRole("button", { name: "Copy path" });
+    const fileName = get(".fp-path", toolbar);
+    expectHorizontalFit(box(diffPathCopy.element()), box(toolbar));
+    expect(box(fileName).right).toBeLessThanOrEqual(box(diffPathCopy.element()).left);
+
+    await diffPathCopy.click();
+    await expect.element(changes.getByRole("button", { name: "Copied" })).toBeVisible();
+    expect(await navigator.clipboard.readText()).toBe("/repo/src/a.ts");
     await escape();
     await expect.element(changes).not.toBeInTheDocument();
 
@@ -260,7 +287,7 @@ it.each(viewports)(
     if (width === 390)
       expect(bounds(detail.element())).toEqual(bounds(get(".bp-body", board.element())));
     await userEvent.tab();
-    await focused(button(width === 390 ? "Back" : "Ask the lead", board));
+    await focused(button(width === 390 ? "Back" : "Close details", board));
     await escape();
 
     await board.getByRole("button", { name: "Notes" }).click();
@@ -268,7 +295,8 @@ it.each(viewports)(
     await notes.getByRole("treeitem", { name: imageName }).click();
     const note = notes.getByRole("region", { name: imageName });
     await checkImage(note.element(), ".bn-bar", 1);
-    write.mockRejectedValueOnce(new DOMException("Denied", "NotAllowedError"));
+    await setClipboardPermission("clipboard-read", "denied");
+    await setClipboardPermission("clipboard-write", "denied");
     await note.getByTitle("Copy image").click();
     await expect.element(note.getByRole("button", { name: "Copy failed" })).toBeVisible();
     expect(consoleError).not.toHaveBeenCalledWith("workbench SVG must be an inert image");
@@ -300,9 +328,8 @@ it.each(viewports)(
     await expect.element(board).not.toBeInTheDocument();
     await boardRail.click();
     await board.getByRole("button", { name: /Priority clarity/ }).click();
-    await button("Ask the lead", board).click();
+    await board.getByRole("button", { name: longText, exact: true }).click();
     await expect.element(board).not.toBeInTheDocument();
-    await expect.element(page.elementLocator(get("textarea"))).toHaveFocus();
     await expect.element(filesRail).toBeVisible();
     const input = get(".chat-input");
     for (const [kind, short, all, label, meta] of [

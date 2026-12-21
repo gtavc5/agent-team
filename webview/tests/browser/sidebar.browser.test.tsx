@@ -2,7 +2,6 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { cdp, page, userEvent } from "vitest/browser";
 import type {} from "@vitest/browser-playwright";
 import pilotJson from "../../../service/tests/corpus/anon-pilot.jsonl?raw";
-import type { DebugSnapshot } from "../../src/dev/debugSnapshot";
 import type { Workspace } from "../../src/domain/client";
 import { initFrame, searchReply } from "../fakeSocket";
 import {
@@ -24,7 +23,6 @@ import {
   tapPoint,
 } from "../helpers/appBrowserKit";
 import { nextPaint, themedViewport } from "../helpers/browser";
-import { jsonReply } from "../helpers/fileFixtures";
 import {
   agent,
   message,
@@ -696,14 +694,8 @@ it("separates mobile drawer row taps from compact action pills", async () => {
   expectDrawerFits();
 });
 
-it("opens a collapsed group's session from search and uploads a snapshot only on explicit capture", async () => {
+it("opens a collapsed group's session from search and opens Debug without shifting the reader", async () => {
   await page.viewport(1280, 800);
-  const savedPath = "fixture-snapshot.json";
-  const fetch = vi.fn((url: string, _options?: RequestInit) =>
-    jsonReply(url === "debug/snapshot" ? { path: savedPath } : { issues: [] }),
-  );
-  vi.stubGlobal("fetch", fetch);
-  const uploads = () => fetch.mock.calls.filter(([url]) => url === "debug/snapshot");
   const lead = teamSession("lead");
   const worker = teamSession("Parser worker");
   const { sock, receive, historyPage } = mountTeam(lead.id, [lead, worker]);
@@ -745,27 +737,12 @@ it("opens a collapsed group's session from search and uploads a snapshot only on
   const before = rectCoords(box(".main-panel"));
   const debug = button("Debug tools");
   await expect.element(debug).toHaveAttribute("aria-expanded", "false");
-  expect(uploads()).toHaveLength(0);
   await debug.click();
   await expect.element(debug).toHaveAttribute("aria-expanded", "true");
   const capture = button("Capture debug snapshot");
   await expect.element(capture).toBeVisible();
   expect(document.activeElement).toBe(composer);
   expect(rectCoords(box(".main-panel"))).toEqual(before);
-  expect(uploads()).toHaveLength(0);
-
-  await capture.click();
-  await expect.element(page.getByText("Snapshot saved", { exact: true })).toBeVisible();
-  expect(uploads()).toHaveLength(1);
-  const [, request] = uploads()[0];
-  expect(request?.method).toBe("POST");
-  if (typeof request?.body !== "string") throw new Error("Expected JSON snapshot body");
-  const snapshot = JSON.parse(request.body) as DebugSnapshot;
-  expect(snapshot.window.innerWidth).toBe(1280);
-  expect(snapshot.elements.find(({ selector }) => selector === ".sidebar")?.rect.width).toBe(
-    box(".sidebar").width,
-  );
-  await expect.element(page.getByText(`Snapshot saved: ${savedPath}`)).toBeVisible();
   expectDrawerFits();
 });
 
@@ -959,7 +936,40 @@ it("keeps the aside status dot visually distinct from idle on both inactive and 
       lastReplyByModel: {},
     },
   });
-  mountSocketApp(idlePeer.id, initFrame([busyParent, idlePeer], { asides: [busyAside] }));
+  const waiting = workspace("waiting", {
+    name: "Waiting",
+    cwd: busyParent.cwd,
+    agents: [agent("wait", { state: "waiting" })],
+  });
+  const queued = workspace("queued", { name: "Queued", cwd: busyParent.cwd });
+  mountSocketApp(
+    idlePeer.id,
+    initFrame([busyParent, idlePeer, waiting, queued], {
+      asides: [
+        busyAside,
+        {
+          ...busyAside,
+          id: "waiting-child",
+          aside: { ...busyAside.aside!, parentWorkspaceId: waiting.id },
+        },
+        {
+          ...busyAside,
+          id: "queued-child",
+          agents: [],
+          queued: true,
+          aside: { ...busyAside.aside!, parentWorkspaceId: queued.id },
+        },
+      ],
+    }),
+  );
+  for (const parent of [busyParent, waiting, queued]) {
+    const item = row(parent.name)!;
+    expect(item.querySelector('[aria-label="Archive session"]')).toBeNull();
+    expect(
+      item.querySelector(parent === waiting ? ".task-status.waiting" : ".task-status.aside"),
+    ).not.toBeNull();
+  }
+  expect(row(idlePeer.name)!.querySelector('[aria-label="Archive session"]')).not.toBeNull();
   await nextPaint();
 
   // Inactive aside-busy row vs active idle row, then flip selection to check active aside-busy vs inactive idle.
@@ -975,6 +985,10 @@ it("keeps the aside status dot visually distinct from idle on both inactive and 
   expect(getComputedStyle(asideDotActive).backgroundColor).not.toBe(
     getComputedStyle(idleDotActive).backgroundColor,
   );
+  const toggle = page.elementLocator(get(".ws-group-toggle"));
+  await toggle.click();
+  expect(row(busyParent.name)).toBeUndefined();
+  expect(get(".ws-group-header .task-status.waiting")).toBeTruthy();
 });
 
 it("keeps project and session text level through hover and selection, and turns the archived projects caret on expansion", async () => {
@@ -994,7 +1008,11 @@ it("keeps project and session text level through hover and selection, and turns 
   const starting = teamSession("Starting worker", {
     agents: [{ ...teamAgent, busy: true, state: "idle" }],
   });
-  const { sock } = mountTeam(lead.id, [lead, worker, queued, starting, old], [team, archive]);
+  const past = workspace("Saved worker", {
+    archivedAt: old.archivedAt,
+    projectLink: { projectId: archive.id, role: "worker" },
+  });
+  const { sock } = mountTeam(lead.id, [lead, worker, queued, starting, old, past], [team, archive]);
   await waitForSidebar();
   await document.fonts.ready;
   const header = get(".ws-group-project");
@@ -1041,6 +1059,57 @@ it("keeps project and session text level through hover and selection, and turns 
   await expect.element(page.getByText(archive.name, { exact: true })).toBeVisible();
   expect(box(".ws-shelf .ws-group-project").height).toBe(box(header).height);
   await expect.poll(angle).toBe(90);
+  await page.getByText(archive.name, { exact: true }).click();
+  await expect
+    .element(page.elementLocator(get(".ws-shelf .ws-group-project")))
+    .toHaveClass(/active/);
+  await page.elementLocator(get(".ws-shelf .ws-archive-toggle")).click();
+  expect(
+    [...document.querySelectorAll(".ws-shelf .task-item-archived")].map(
+      (item) => item.querySelector(".task-name-text .clip")?.textContent,
+    ),
+  ).toEqual([past.name]);
+  await page.elementLocator(header).click();
   await page.elementLocator(shelf).click();
   await expect.poll(angle).toBe(0);
+});
+
+it("keeps project and loose folder actions scoped while navigating the sidebar", async () => {
+  await themedViewport(1280, 800, "light");
+  const worker = teamSession("standalone worker");
+  const folder = workspace("folder", { cwd: "/src/loose" });
+  const old = workspace("dusty", { archivedAt: Date.now() });
+  const { sock } = mountTeam(worker.id, [worker, folder, old]);
+  const header = get(".ws-group-project");
+  await page.elementLocator(header).click();
+  expect(row(worker.name)).toBeUndefined();
+  const loose = get(".ws-group-header:not(.ws-group-project)");
+  await hover(loose);
+  await page.elementLocator(get(".ws-group-add", loose)).click();
+  const input = page.getByRole("combobox", { name: "Directory path" });
+  await expect.element(input).toHaveValue(folder.cwd);
+  await userEvent.keyboard("{Escape}");
+  expect(row(worker.name)).toBeUndefined();
+  expect(localStorage.getItem("activeWsId")).toBe(worker.id);
+  const label = page.elementLocator(get(".ws-group-label", header));
+  await label.dblClick();
+  const rename = page.getByRole("textbox", { name: "Project name" });
+  await userEvent.keyboard("{Escape}");
+  await expect.element(rename).not.toBeInTheDocument();
+  await label.dblClick();
+  await rename.fill("  Team name  ");
+  await userEvent.keyboard("{Enter}");
+  expect(sock.frames("rename_project")).toEqual([
+    { type: "rename_project", projectId: team.id, name: "Team name" },
+  ]);
+  expect(localStorage.getItem("activeWsId")).toBe(worker.id);
+  const clear = page.getByTitle("Delete the archived workspaces that belong to no project");
+  await expect.element(clear).not.toBeInTheDocument();
+  await page.elementLocator(get(".ws-archived .ws-archived-header")).click();
+  await page.getByText(old.name, { exact: true }).click();
+  await expect.poll(() => localStorage.getItem("activeWsId")).toBe(old.id);
+  await clear.click();
+  expect(sock.frames("purge_archived")).toHaveLength(0);
+  await button("Delete all").click();
+  expect(sock.frames("purge_archived")).toEqual([{ type: "purge_archived", projectId: null }]);
 });

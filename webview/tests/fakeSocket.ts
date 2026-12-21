@@ -7,7 +7,9 @@ export const initFrame = (
 ): InitFrame => ({
   type: "init",
   workspaces,
-  config: { presets: [], models: [], commands: [], hosts: {} },
+  config: { presets: [] },
+  models: [],
+  globalCommands: [],
   hosts: [],
   ...fields,
 });

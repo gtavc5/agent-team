@@ -1,6 +1,5 @@
 import { stubAgy } from "../agy-stub";
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { findPackageJSON } from "node:module";
 import * as path from "node:path";
@@ -12,7 +11,6 @@ import { PanelBridge } from "../../src/session/panel-bridge";
 import { manifest } from "../../src/session/pi-package-entry";
 import { encodePiPairedPrompt } from "../../src/session/pi-recovery";
 import { PiRpcClient } from "../../src/session/pi-rpc";
-import { acpProfileLayout } from "../../src/storage/layout";
 import { testDirectory } from "../unit/helpers/temp-directory";
 
 const run = promisify(execFile);
@@ -240,14 +238,6 @@ it(
         expect((await rpc.call("get_commands")).commands.map(({ name }) => name)).toContain(
           "quota",
         );
-        const { sessionId: piSessionId } = await rpc.call("get_state");
-        const { acpSessionRegistry, acpTranscriptFile } = acpProfileLayout(dir);
-        const acpSessionId = randomUUID();
-        const tape = acpTranscriptFile(acpSessionId);
-        fs.mkdirSync(path.dirname(tape), { recursive: true });
-        fs.mkdirSync(path.dirname(acpSessionRegistry), { recursive: true });
-        fs.writeFileSync(acpSessionRegistry, JSON.stringify([{ piSessionId, acpSessionId }]));
-        fs.writeFileSync(tape, '{"type":"CHECKPOINT"}\n');
         const prompt = encodePiPairedPrompt(
           { userText: "human request", panelContext: "worker context", reportId: "report-1" },
           token,
@@ -272,10 +262,8 @@ it(
             );
         const [first, toolContinuation] = projected();
         expect(first.bashSource).toBe(bundle);
-        expect(first.users).toEqual([
-          "human request",
-          expect.stringMatching(/Offline panel tools[\s\S]*worker context$/),
-        ]);
+        expect(first.systemPrompt).toContain("Offline panel tools");
+        expect(first.users).toEqual(["human request", "worker context"]);
         expect(toolContinuation.users).toEqual(first.users);
         const { messages } = await rpc.call("get_messages");
         expect(messages.find((m) => m.role === "user")).toMatchObject({
@@ -283,7 +271,7 @@ it(
         });
         expect(messages.find((m) => m.role === "custom")).toMatchObject({
           content: "worker context",
-          details: { reportId: "report-1", yaatAcpReminder: { checkpoints: 1 } },
+          details: { reportId: "report-1" },
         });
         expect(handler).toHaveBeenCalledWith(
           { text: "offline called" },
@@ -308,7 +296,6 @@ it(
         await vi.waitFor(() => expect(toolsetReady).toHaveBeenCalledTimes(2));
         await rpc.input("prompt", "new request");
         await vi.waitFor(() => expect(settled).toHaveBeenCalledTimes(2));
-        // ACP would only update the registry after seeing this request.
         const rebuilt = projected().at(-1)!;
         expect(rebuilt.systemPrompt).toContain(
           "<agent_team_panel>\nUpdated panel tools\n</agent_team_panel>",

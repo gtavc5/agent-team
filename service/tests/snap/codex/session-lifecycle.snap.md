@@ -5,7 +5,7 @@
 ## 3 agent done ctx 13564/828400
   text "I’ll check the available tools, run the independent checks in parallel, and verify the edit and image. I’ll leave both expected failures unretried. `update_plan` is unavailable, so I’ll track three st…"
   card subagent/local_agent completed 8651ms "check"
-    tool Bash "**Bash** ```bash echo SUBAGENT_OK ```" → "SUBAGENT_OK"
+    tool Bash "**Bash** ```bash echo SUBAGENT_OK ```" → "SUBAGENT_OK" 0ms
     summary "`SUBAGENT_OK` (exit code 0)"
   tool mcp__panel__read_issue "**read_issue** ```json { \"id\": \"denied-probe\" } ```" → error "Policy denied reading issue denied-probe." 2ms
   tool mcp__panel__read_note "**read_note** `alpha`" → "NOTE-ALPHA-101" 6ms
@@ -22,6 +22,7 @@
 ## 4 user done
   text "/compact"
 ## 5 agent done
+  compact "Compacting context"
   compact "Context compacted"
 ## 6 user done
   text "Recall the marker, both note codes and the subagent result from before compaction without rereading the file or the original notes. Call read_note with slug \"gamma\" and search_history with query \"quar…"

@@ -22,7 +22,7 @@ it("keeps instance path construction and host tool roots at the storage boundary
     const code = fs.readFileSync(join(root, file), "utf8");
     const rules = [
       /\b(?:join|resolve)\(\s*(?:(?:this|options|target|this\.target)\.)?(?:baseDir|dataDir|yaatDir)!?\s*,/g,
-      /["'`](?:\.yaat|\.agent-team|\.vscode-server|\.pi|\.codex|\.gemini)(?:["'`]|\/)/g,
+      /["'`](?:\.yaat|\.agent-team|\.pi|\.codex|\.gemini)(?:["'`]|\/)/g,
       /\b(?:chmodSync|chmod)\(|\b0o(?:600|700)\b/g,
     ];
     for (const rule of rules)
@@ -43,7 +43,6 @@ it("locates host profiles independently of the instance and honors the Codex ove
     piAgent: join(home, ".pi", "agent"),
     gemini: join(home, ".gemini"),
     codex: join(home, ".codex"),
-    vscodeServer: join(home, ".vscode-server"),
   });
   expect(hostPaths({ CODEX_HOME: "custom" }, home).codex).toBe("custom");
 });
@@ -92,7 +91,6 @@ it("only stages allowlisted source roots; ignores instance data and misplaced ar
     ["push-subscriptions.json", "state/push/subscriptions.json"],
     [".agent-team/projects/pr/notes/keep.md", "projects/pr/notes/keep.md"],
     [".agent-team/cache/index.json", "cache/index.json"],
-    [".agent-team/cache/settings.json", "cache/commands.json"],
     [".agent-team/usage-pending/fact.json", "state/usage-pending/fact.json"],
     [
       ".agent-team/lifecycle-overflow/workspace/fact.json",

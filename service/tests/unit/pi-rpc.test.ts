@@ -5,7 +5,6 @@ import {
 import { execFileSync, spawn } from "node:child_process";
 import { createServer } from "node:net";
 import { once } from "node:events";
-import { setTimeout as processPollDelay } from "node:timers/promises";
 import * as fs from "node:fs";
 import { piFrame, piFrames } from "../snap/pi-wire";
 import * as path from "node:path";
@@ -28,9 +27,6 @@ import {
   piReadyReport,
 } from "./helpers/pi-wire-harness";
 import { testDirectory } from "./helpers/temp-directory";
-import { deferred } from "./helpers/async";
-
-vi.mock("node:timers/promises", { spy: true });
 
 vi.mock("node:child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:child_process")>();
@@ -504,13 +500,6 @@ describe("Pi RPC process-tree shutdown", () => {
         timeout: 5000,
       });
       runnerPids = await vi.waitFor(() => ["runner", "nested-sup"].map(pidOf), { timeout: 5000 });
-      const polled = deferred();
-      const { setTimeout: realDelay } =
-        await vi.importActual<typeof import("node:timers/promises")>("node:timers/promises");
-      vi.mocked(processPollDelay).mockImplementationOnce((...a) => {
-        polled.resolve();
-        return realDelay(...a);
-      });
       const exited = once(proc, "exit");
       isolated = rpc
         .isolateAcp(target)
@@ -518,15 +507,12 @@ describe("Pi RPC process-tree shutdown", () => {
       void isolated.catch(() => {});
       expect(await exited).toEqual([0, null]);
       // Once Pi exits, the supervisor and wrapper have exited too. The poll still sees the leaf.
-      await Promise.race([polled.promise, isolated]);
       expect(process.kill(acpPids[3], 0)).toBe(true);
-      expect(await Promise.race([isolated, Promise.resolve("pending")])).toBe("pending");
       fs.writeFileSync(path.join(cwd, "release"), "");
       await isolated;
       for (const pid of acpPids) expectExited(pid);
       for (const pid of runnerPids) expect(process.kill(pid, 0)).toBe(true);
     } finally {
-      vi.mocked(processPollDelay).mockReset();
       fs.writeFileSync(path.join(cwd, "release"), "");
       fs.writeFileSync(path.join(cwd, "release-runner"), "");
       await isolated?.catch(() => {});

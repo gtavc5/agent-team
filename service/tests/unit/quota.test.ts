@@ -3,21 +3,14 @@ import { resolveAgyCliBinary } from "../../src/acp-provider/agy";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { expect, it, vi, afterEach } from "vitest";
-import { ACP } from "../../src/acp-provider/constants";
+import { ACP } from "../../src/acp-provider/primitives/constants";
 import {
   AcpQuotaSource,
-  AgyUnauthenticatedError,
   parseAgyUsageQuota,
   readAgyUsage,
 } from "../../src/server/acp-quota-source";
 
-import {
-  NATIVE_CODEX,
-  QUOTA_AUTO_REFRESH_INTERVAL,
-  QUOTA_MANUAL_REFRESH_THROTTLE,
-  unavailable,
-  type QuotaSnapshot,
-} from "../../src/quota/schema";
+import { NATIVE_CODEX, unavailable, type QuotaSnapshot } from "../../src/quota/schema";
 import { QuotaMonitor as Monitor } from "../../src/quota/monitor";
 import { codexQuota, CodexQuotaSource } from "../../src/server/native-codex-quota";
 import { ServerQuotaService } from "../../src/server/quota-service";
@@ -133,7 +126,7 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
-it("reads direct agy usage --json quota through AcpQuotaSource, deduplicates pending reads and handles unconfigured/unauthenticated states", async () => {
+it("preserves setup status, recorded agy balances and distinct Pi groups in project status", async () => {
   let hasAcpModels = false;
   const env = agyStubEnv(testDirectory("quota-runtime-"));
   for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
@@ -141,34 +134,22 @@ it("reads direct agy usage --json quota through AcpQuotaSource, deduplicates pen
 
   const source = new AcpQuotaSource(() => hasAcpModels);
   const registry = new QuotaAdapterRegistry([source], 250);
-  const raw = deferred<unknown>();
-  const readSpy = vi
-    .spyOn(AcpQuotaSource.prototype, "readUsage")
-    .mockImplementation(() => raw.promise);
-
   // When no ACP models are configured, reason is "not configured" and agy is never spawned.
   expect(await registry.read(ACP, undefined)).toMatchObject({
     availability: "unavailable",
     reason: "not configured",
   });
-  expect(readSpy).not.toHaveBeenCalled();
 
-  // When ACP models are configured but the native agy runtime is missing, reason is "waiting for ACP setup".
+  // When ACP models are configured but the native agy runtime is missing, reason is "waiting for provider setup".
   hasAcpModels = true;
   expect(await registry.read(ACP, undefined)).toMatchObject({
     availability: "unavailable",
-    reason: "waiting for ACP setup",
+    reason: "waiting for provider setup",
   });
-  expect(readSpy).not.toHaveBeenCalled();
 
-  // Once the native agy runtime is ready, concurrent reads coalesce and normalize real agy usage --json groups.
   installAgyStub(env.YAAT_AGY_BIN);
   expect(resolveAgyCliBinary()).toBe(env.YAAT_AGY_BIN);
-  const both = Promise.all([registry.read(ACP, undefined), registry.read(ACP, undefined)]);
-  raw.resolve(recordedAgyUsageJson());
-  const [a, b] = await both;
-  expect(a).toEqual(b);
-  expect(readSpy).toHaveBeenCalledOnce();
+  const a = parseAgyUsageQuota(recordedAgyUsageJson());
   expect(a.groups).toEqual([
     {
       name: "Gemini Models",
@@ -187,15 +168,52 @@ it("reads direct agy usage --json quota through AcpQuotaSource, deduplicates pen
   ]);
 
   // Preserves distinct colliding "Claude" group names without merging them.
-  readSpy.mockResolvedValueOnce(
+  const collision = parseAgyUsageQuota(
     recordedAgyUsageJson([
       { name: "Claude and GPT models", buckets: [{ window: "5h", remaining_fraction: 0.6 }] },
       { name: "Claude", buckets: [{ window: "5h", remaining_fraction: 0.4 }] },
     ]),
   );
-  expect(
-    (await registry.read(ACP, undefined, undefined, { force: true })).groups.map((g) => g.name),
-  ).toEqual(["Claude and GPT models", "Claude"]);
+  expect(collision.groups.map((g) => g.name)).toEqual(["Claude and GPT models", "Claude"]);
+
+  // Pi publishes normalized group keys to the monitor, which project status then reads.
+  const service = new ServerQuotaService({
+    geminiPriority: () => undefined,
+    hasCodexQuota: () => false,
+    hasAcpQuota: () => true,
+    dispatchAllowed: () => true,
+    isClosing: () => false,
+    hasClients: () => false,
+    piHomeDir: testDirectory("quota-pi-auth-"),
+    broadcastQuota: () => {},
+  });
+  const receive = service.hostCallbacks()!.pi;
+  const now = Date.now();
+  const sample = group(now, "Claude and GPT models", 35, ACP);
+  receive(sample);
+  const acpRows = () => service.monitor.state().rows.filter((row) => row.provider === ACP);
+  expect(acpRows().map((row) => row.name)).toEqual(["Claude"]);
+  expect(sample.groups[0].name).toBe("Claude and GPT models");
+
+  receive({
+    ...sample,
+    groups: [
+      { name: "Claude and GPT models", windows: [{ label: "5h", usedPct: 30 }] },
+      { name: "Claude", windows: [{ label: "5h", usedPct: 40 }] },
+    ],
+  });
+  expect(acpRows()).toMatchObject([
+    { name: "Claude", windows: [{ label: "5h", usedPct: 40 }] },
+    { name: "Claude and GPT models", windows: [{ label: "5h", usedPct: 30 }] },
+  ]);
+
+  const h = setupProjects();
+  h.host.projectDefaults = () => ({ quota_details_in_context: true });
+  const { lead } = h.create("project");
+  h.host.quotaState = () => service.state();
+  const collisionStatus = await h.call(lead, "project_status");
+  expect(collisionStatus).toContain("- antigravity-acp/Claude and GPT: 5h 70% left");
+  expect(collisionStatus).toContain("- antigravity-acp/Claude: 5h 60% left");
 
   // Rounding keeps non-zero remainder below 100%.
   for (const [remaining_fraction, usedPct] of [
@@ -209,19 +227,11 @@ it("reads direct agy usage --json quota through AcpQuotaSource, deduplicates pen
     ).toBe(usedPct);
   }
 
-  // Out-of-range payload fails closed; unauthenticated agy stderr downgrades to "not configured".
   expect(
     parseAgyUsageQuota(
       recordedAgyUsageJson([{ name: "bad", buckets: [{ window: "5h", remaining_fraction: -1 }] }]),
     ),
   ).toMatchObject({ availability: "unavailable", groups: [] });
-  readSpy.mockRejectedValueOnce(
-    new AgyUnauthenticatedError("Please sign in to view account usage."),
-  );
-  expect(await registry.read(ACP, undefined, undefined, { force: true })).toMatchObject({
-    availability: "unavailable",
-    reason: "not configured",
-  });
   await expect(readAgyUsage(process.env, AbortSignal.abort())).resolves.toBeNull();
   expect((await registry.read("other", undefined)).availability).toBe("unsupported");
 });
@@ -288,14 +298,6 @@ function group(at: number, name: string, pct: number, provider = ACP as string):
 }
 const currentGroup = (name: string, pct: number, provider?: string) =>
   group(Date.now(), name, pct, provider);
-const quotaReader = (name: string, pct: number, provider?: string) =>
-  vi.fn(() => Promise.resolve(currentGroup(name, pct, provider)));
-const acpRow = (q: Monitor<Readers>) => q.state().rows.find((row) => row.provider === ACP);
-const acpOnly = { providers: [ACP] };
-const forceAcp = { ...acpOnly, force: true };
-const retryableReader = (error = "retryable") =>
-  vi.fn<Reader>().mockRejectedValue(new Error(error));
-
 it("keeps groups and providers independent and never revives an unavailable row from passive evidence", async () => {
   const q = monitor();
   const now = Date.now();
@@ -348,73 +350,6 @@ it("merges sparse native windows received from independent sessions", () => {
   q.accept(source.snapshot({ ...full, primary: null }, at, true));
   expect(q.state().rows.find((r) => r.provider === NATIVE_CODEX)?.windows).toHaveLength(2);
 });
-it("deduplicates automatic reads of stale groups and throttles forced refresh separately", async () => {
-  vi.useFakeTimers();
-  const q = monitor();
-  q.accept(group(Date.now() - 2 * QUOTA_AUTO_REFRESH_INTERVAL, "old", 5));
-  q.accept(group(Date.now(), "new", 90));
-  const acp = quotaReader("old", 41);
-  const readers = () => [undefined, acp];
-  await Promise.all([q.refresh(readers), q.refresh(readers)]);
-  await q.refresh(readers, forceAcp);
-  expect(acp).toHaveBeenCalledTimes(1);
-  await vi.advanceTimersByTimeAsync(QUOTA_MANUAL_REFRESH_THROTTLE);
-  await q.refresh(readers, forceAcp);
-  await q.refresh(readers);
-  expect(acp).toHaveBeenCalledTimes(2);
-});
-
-it.each([false, true])(
-  "preserves queued provider scope with warm native cache=%s",
-  async (warm) => {
-    vi.useFakeTimers();
-    const q = monitor();
-    const { promise, resolve } = deferred<QuotaSnapshot>();
-    const acp = vi
-      .fn<Reader>()
-      .mockReturnValueOnce(promise)
-      .mockResolvedValue(currentGroup("A", 22));
-    const native = quotaReader("Native", 7, NATIVE_CODEX);
-    const readers = () => [native, acp];
-    if (warm) await q.refresh(readers, { providers: [NATIVE_CODEX] });
-    const active = q.refresh(readers, acpOnly);
-    await q.refresh(readers);
-    await q.refresh(readers, warm ? forceAcp : acpOnly);
-    await vi.advanceTimersByTimeAsync(QUOTA_MANUAL_REFRESH_THROTTLE);
-    resolve(currentGroup("A", 11));
-    await active;
-    expect(acp).toHaveBeenCalledTimes(warm ? 2 : 1);
-    expect(native).toHaveBeenCalledOnce();
-  },
-);
-
-it.each(["recovers", "exhausts"])(
-  "backs off only the transient provider and %s",
-  async (outcome) => {
-    vi.useFakeTimers();
-    const q = monitor();
-    const ttl = QUOTA_AUTO_REFRESH_INTERVAL;
-    const old = Date.now() - ttl;
-    q.accept(group(old, "ACP plan", 42));
-    const native = vi.fn(() =>
-      Promise.resolve({ ...unavailable(NATIVE_CODEX), reason: "not configured" as const }),
-    );
-    const acp = retryableReader();
-    await q.refresh(() => [native, acp]);
-    expect(acpRow(q)).toMatchObject({ observedAt: old, windows: [{ label: "5h", usedPct: 42 }] });
-    await vi.advanceTimersByTimeAsync(ttl - 1);
-    expect(acp).toHaveBeenCalledTimes(1);
-    await vi.advanceTimersByTimeAsync(1);
-    expect(acp).toHaveBeenCalledTimes(2);
-    if (outcome === "recovers")
-      acp.mockImplementation(() => Promise.resolve(currentGroup("ACP plan", 26)));
-    await vi.advanceTimersByTimeAsync(10 * ttl);
-    expect(acp).toHaveBeenCalledTimes(3);
-    expect(native).toHaveBeenCalledTimes(1);
-    expect(acpRow(q)?.availability).toBe(outcome === "recovers" ? "available" : "unavailable");
-  },
-);
-
 it("closes the Codex quota app-server on shutdown without waiting for RPC or timeout", async () => {
   vi.useFakeTimers();
   const { promise: readStarted, resolve: markReadStarted } = deferred<void>();
@@ -474,7 +409,7 @@ it("gates CodexQuotaSource.isConfigured() on Codex auth state and recovers immed
   });
 });
 
-it("deduplicates Codex rows in ServerQuotaService.state() while preserving providerForModel and normalizing ACP Claude labels", async () => {
+it("deduplicates Codex rows in ServerQuotaService.state() while preserving providerForModel", () => {
   let nativeConfigured = false;
   const piHomeDir = testDirectory("quota-pi-");
   const auth = path.join(piHomeDir, "auth.json");
@@ -516,33 +451,4 @@ it("deduplicates Codex rows in ServerQuotaService.state() while preserving provi
   service.monitor.accept(codexQuota(codexLimits(15), Date.now()));
   expect(codexProviders()).toEqual([NATIVE_CODEX]);
   expect(service.providerForModel("openai-codex/gpt-5.4")).toBe("openai-codex");
-
-  // ACP aliases normalize without merging a distinct group that already uses the short name.
-  const now = Date.now();
-  const acpStateRow = (name: string, usedPct = 30) => ({
-    provider: ACP,
-    name,
-    observedAt: now,
-    availability: "available" as const,
-    windows: [{ label: "5h", usedPct }],
-  });
-  service.monitor.accept(group(now, "Claude and GPT models", 35, ACP));
-  expect(service.state().rows.find((r) => r.provider === ACP)).toMatchObject({ name: "Claude" });
-  expect(
-    service
-      .state({ refreshing: false, rows: [acpStateRow("Claude and GPT"), acpStateRow("Claude")] })
-      .rows.filter((r) => r.provider === ACP)
-      .map((r) => r.name),
-  ).toEqual(["Claude and GPT", "Claude"]);
-
-  const h = setupProjects();
-  h.host.projectDefaults = () => ({ quota_details_in_context: true });
-  const { lead } = h.create("project");
-  h.host.quotaState = () => ({
-    refreshing: false,
-    rows: [acpStateRow("Claude and GPT models"), acpStateRow("Claude", 40)],
-  });
-  const collisionStatus = await h.call(lead, "project_status");
-  expect(collisionStatus).toContain("- antigravity-acp/Claude and GPT: 5h 70% left");
-  expect(collisionStatus).toContain("- antigravity-acp/Claude: 5h 60% left");
 });

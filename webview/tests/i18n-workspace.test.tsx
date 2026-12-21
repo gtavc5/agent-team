@@ -250,7 +250,6 @@ describe("QuotaPanel and quota helper localization", () => {
         refresh={vi.fn()}
         quota={{
           refreshing: false,
-          acpPrepareStep: "yaat acp prepare",
           rows: [
             {
               provider: "antigravity-acp",
@@ -260,7 +259,7 @@ describe("QuotaPanel and quota helper localization", () => {
               windows: [{ label: "weekly", usedPct: 34, resetsAt: NOW + 3_600_000 }],
             },
             unavailable("native-codex", "Codex", "usage unavailable"),
-            unavailable("acp-2", "Setup", "waiting for ACP setup"),
+            unavailable("acp-2", "Setup", "waiting for provider setup"),
           ],
         }}
       />,
