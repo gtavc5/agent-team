@@ -12,7 +12,7 @@ import {
   lifecycleWriter,
   type LifecycleRecord,
 } from "../../src/session/lifecycle";
-import { yaatLayout } from "../../src/storage/layout";
+import { openPrivateDatabase, yaatLayout } from "../../src/storage/layout";
 
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
 const MARKERS: LifecycleRecord["marker"][] = ["stepStart", "firstDelta", "stepEnd"];
@@ -33,8 +33,14 @@ const streamingTimeout = 30_000;
 
 const writeAll = (dir: string, rows: LifecycleRecord[]) => {
   const write = lifecycleWriter({ dataDir: dir, workspaceId: "ws" }, "pi", () => "s1")!;
-  for (const { source: _s, sessionId: _sid, ...mark } of rows) write(mark);
-  return write;
+  // Keep a reader attached across the burst so SQLite doesn't tear down and recreate
+  // the WAL on each write. Close it before measuring the checkpointed database.
+  const { lifecycleFile, root } = yaatLayout(dir);
+  using reader = openPrivateDatabase(lifecycleFile, undefined, root);
+  for (const [index, { source: _s, sessionId: _sid, ...mark }] of rows.entries()) {
+    write(mark);
+    if (index === 0) reader.exec("SELECT 1 FROM lifecycle");
+  }
 };
 
 function seedLegacyDb(dir: string, records: LifecycleRecord[]): string {
