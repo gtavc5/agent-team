@@ -58,6 +58,7 @@
   }
 }
 .messages {
+  position: relative;
   container: transcript / inline-size;
   min-height: 0;
   min-width: 0;
@@ -744,5 +745,55 @@
 @media (pointer: coarse) {
   .queued-badge-steerable {
     --queued-action-width: 24px;
+  }
+}
+
+::highlight(search-hits) {
+  background-color: #ffe18b;
+  color: #382500;
+}
+::highlight(search-current) {
+  background-color: #ffad42;
+  color: #201000;
+}
+.search-marks {
+  position: absolute;
+  pointer-events: none;
+  & span {
+    position: absolute;
+    background: #ffcb4266;
+  }
+  & .current {
+    outline: 2px solid #ffad42;
+  }
+}
+.search-stepper {
+  position: absolute;
+  top: var(--space-2);
+  right: var(--space-4);
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 4px 2px 10px;
+  color: var(--text-primary);
+  background: var(--island-strong);
+  backdrop-filter: var(--glass-filter);
+  border: 1px solid var(--island-border);
+  box-shadow: var(--island-shadow);
+  border-radius: var(--popup-radius);
+  font-size: var(--fs-meta);
+  & button {
+    width: var(--hit-row);
+    height: var(--hit-row);
+    display: grid;
+    place-items: center;
+    border-radius: 8px;
+    &:hover {
+      background: var(--bg-hover);
+    }
+    &:nth-of-type(2) .icon {
+      transform: rotate(180deg);
+    }
   }
 }

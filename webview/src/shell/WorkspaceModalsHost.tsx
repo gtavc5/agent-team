@@ -109,6 +109,7 @@ export interface WorkspaceModalsHostProps {
 }
 
 function WorkspaceModalsOpen({
+  activeWsId,
   base,
   closeBase,
   codexSetupOpen,
@@ -215,6 +216,7 @@ function WorkspaceModalsOpen({
             )}
             properties={{
               project: boardProject,
+              sessionId: activeWsId,
               issues: issues[boardProject.id] ?? NO_ISSUES,
               sessions: boardSessions,
               onClose: closeBoard,

@@ -6,6 +6,9 @@ import "./SidebarPopover.css";
 export function SidebarPopover({
   label,
   icon,
+  triggerContent,
+  onOpenChange,
+  headerAction,
   sidebarOpen,
   triggerClass,
   className,
@@ -13,7 +16,10 @@ export function SidebarPopover({
   children,
 }: {
   label: string;
-  icon: IconName;
+  icon?: IconName;
+  triggerContent?: ReactNode;
+  headerAction?: ReactNode;
+  onOpenChange?: (open: boolean) => void;
   sidebarOpen: boolean;
   triggerClass?: string;
   className: string;
@@ -56,7 +62,7 @@ export function SidebarPopover({
         aria-expanded={open}
         popoverTarget={id}
       >
-        <Icon name={icon} />
+        {icon ? <Icon name={icon} /> : triggerContent}
       </button>
       {createPortal(
         <section
@@ -65,10 +71,15 @@ export function SidebarPopover({
           ref={panel}
           popover="auto"
           aria-label={label}
-          onToggle={(event) => setOpen(event.newState === "open")}
+          onToggle={(event) => {
+            const visible = event.newState === "open";
+            setOpen(visible);
+            onOpenChange?.(visible);
+          }}
         >
           <header>
             <h2 title={hint}>{label}</h2>
+            {headerAction}
             <button
               type="button"
               aria-label={`Close ${label.toLowerCase()}`}

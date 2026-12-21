@@ -1,4 +1,4 @@
-import { QUOTA_STALE_AFTER, type QuotaRow, type QuotaWindow } from "../../../shared/quota";
+import { QUOTA_STALE_AFTER, type QuotaRow } from "../../../shared/quota";
 
 export function quotaTone(pct: number): "danger" | "warn" | "normal" {
   if (pct >= 80) return "danger";
@@ -6,14 +6,30 @@ export function quotaTone(pct: number): "danger" | "warn" | "normal" {
   return "normal";
 }
 
-export function quotaConstraintTone(pct: number, available: boolean): ReturnType<typeof quotaTone> {
-  return !available || pct < 80 ? "normal" : pct >= 100 ? "danger" : "warn";
+export function remaining(used: number) {
+  const pct = Math.max(0, Math.min(100, 100 - used));
+  return {
+    pct,
+    text: pct > 0 && pct < 1 ? "<1" : String(Math.round(pct)),
+    tone: pct <= 10 ? "critical" : pct <= 25 ? "warning" : "healthy",
+  };
 }
-
+export function resetCountdown(at: number, now: number) {
+  const minutes = Math.ceil((at - now) / 60000);
+  if (minutes <= 0) return "Awaiting refresh";
+  const hours = Math.floor(minutes / 60);
+  return hours >= 24
+    ? `${Math.floor(hours / 24)}d ${hours % 24}h`
+    : hours
+      ? minutes % 60
+        ? `${hours}h ${minutes % 60}m`
+        : `${hours}h`
+      : `${minutes}m`;
+}
 export const GOOGLE_AI_ULTRA = "google-ai-ultra";
 
 const PROVIDER_SHORT_LABEL: Record<string, string> = {
-  [GOOGLE_AI_ULTRA]: "Ultra",
+  [GOOGLE_AI_ULTRA]: "Google AI Ultra",
   "antigravity-acp": "Agy",
   "openai-codex": "Codex",
   "native-codex": "Codex",
@@ -66,47 +82,21 @@ export function quotaRowLabels(rows: QuotaRow[]): string[] {
   });
 }
 
-export function shortWindowLabel(label: string): string {
+export function windowLabel(label: string) {
   const trimmed = label.trim();
-  const lower = trimmed.toLowerCase();
-  if (lower === "weekly" || lower === "week" || lower === "7d") return "wk";
-  if (lower === "daily" || lower === "day" || lower === "1d") return "1d";
-  if (lower === "monthly" || lower === "month" || lower === "30d") return "mo";
-  if (lower === "primary") return "1st";
-  if (lower === "secondary") return "2nd";
-  return trimmed;
+  if (/^5h$/i.test(trimmed)) return "5H";
+  if (/^(7d|weekly|168h)$/i.test(trimmed)) return "7D";
+  return trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
 }
 
-export function detailWindowLabel(label: string): string {
-  const trimmed = label.trim();
-  if (/^[a-z]/.test(trimmed)) return trimmed[0].toUpperCase() + trimmed.slice(1);
-  return trimmed;
-}
-
-export function selectSummaryWindows(windows: QuotaWindow[]): QuotaWindow[] {
-  if (windows.length <= 2) return windows;
-  return windows
-    .map((w, i) => ({ w, i }))
-    .sort((a, b) => b.w.usedPct - a.w.usedPct || a.i - b.i)
-    .slice(0, 2)
-    .map((entry) => entry.w);
+export function resetLabel(label: string, at: number, now: number) {
+  if (at <= now || label === "5H") return resetCountdown(at, now);
+  const date = new Date(at);
+  const pad = (part: number) => String(part).padStart(2, "0");
+  return `${pad(date.getMonth() + 1)}/${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
 export { formatShortDateTime } from "../ui/format";
-
-// Map expected cold-start / unconfigured reasons to non-alarm hints so they don't look like fetch errors.
-export function quotaWaitingHint(row: QuotaRow): string | undefined {
-  switch (row.reason) {
-    case "not configured":
-      return "not configured";
-    case "waiting for provider setup":
-      return "waiting for setup";
-    case "checking usage":
-      return "warming up";
-    default:
-      return row.observedAt === 0 && !row.reason ? "warming up" : undefined;
-  }
-}
 
 export function isQuotaStale(row: QuotaRow, now: number): boolean {
   return (

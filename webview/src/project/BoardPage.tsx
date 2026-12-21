@@ -25,6 +25,7 @@ const NO_MODULES: IssueModules = [];
 // the same way, a switch away. The lead keeps the board up to date.
 export const BoardPage = memo(function BoardPage({
   project,
+  sessionId,
   issues = NO_MODULES,
   sessions,
   onClose,
@@ -35,6 +36,7 @@ export const BoardPage = memo(function BoardPage({
   onDelete,
 }: {
   project: Project;
+  sessionId?: string | null;
   issues?: IssueModules;
   sessions: Map<string, SessionInfo>;
   onClose: () => void;
@@ -62,7 +64,7 @@ export const BoardPage = memo(function BoardPage({
   }, []);
   // The details' scroll when a file was opened from them, to come back to.
   const returnScroll = useRef<number | null>(null);
-  const objectiveBoard = useObjectiveBoard(project, () => activate("objectives"));
+  const objectiveBoard = useObjectiveBoard(project, () => activate("objectives"), sessionId);
   const issueBoard = useIssueBoard(issues, activate);
   const {
     objectives,

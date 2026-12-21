@@ -1,9 +1,9 @@
+import { parseQueryClauses } from "../../../shared/search-query";
 import * as fs from "fs";
 import * as path from "path";
 import { QUOTA_STALE_AFTER, type QuotaState } from "../../../shared/quota";
 import { gitStatus, gitWorktrees } from "../repo/git";
 import {
-  parseQueryClauses,
   type EntryInfo,
   type EntryKind,
   type EntryText,

@@ -187,8 +187,8 @@ it("keeps a narrow desktop sidebar readable and recoverable", async () => {
     });
   await waitForSidebar();
   const initialWidth = box(sidebar).width;
-  const summary = get(".quota-summary");
-  expect(summary.innerText).toMatch(/40%[\s\S]*95%/);
+  const summary = button("Quota").element() as HTMLElement;
+  expect(summary.innerText.trim()).toBe("5");
   await drag(150);
   const draggedWidth = box(sidebar).width;
   expect(draggedWidth).toBe(200);
@@ -208,10 +208,15 @@ it("keeps a narrow desktop sidebar readable and recoverable", async () => {
     expect(name.right).toBeLessThanOrEqual(cue.left);
     expect(Math.abs(centerY(name) - centerY(cue))).toBeLessThan(2);
   }
-  expect(summary.innerText.trim()).toBe("95%");
-  await button(/^Codex/).click();
-  await expect.element(page.getByText("40% used")).toBeVisible();
-  await expect.element(page.getByText("95% used")).toBeVisible();
+  expect(summary.innerText.trim()).toBe("5");
+  await button("Quota").click();
+  await expect.element(page.getByText("60%", { exact: true })).toBeVisible();
+  await expect.element(page.getByText("5%", { exact: true })).toBeVisible();
+  await button("Refresh quota").click();
+  expect(sock.frames("refresh_quota")).toContainEqual({ type: "refresh_quota", force: true });
+  receive({ type: "quota_snapshot", quota: { ...quota, refreshing: true } });
+  await expect.element(button("Refreshing…")).toBeDisabled();
+  await button("Close quota").click();
   await expect.element(page.getByRole("progressbar", { name: "CPU" })).toBeVisible();
   await expect.element(page.getByRole("progressbar", { name: "Mem" })).toBeVisible();
   expect(get(".system-status-grid select")).toBeNull();
@@ -551,7 +556,7 @@ it("keeps the drawer badge through native mobile reading, peeking and resolving"
     .element(page.elementLocator(menu))
     .toHaveAccessibleName(/^Close workspace menu: 2 background sessions/);
   receive({ type: "quota_snapshot", quota: quotaReading(Date.now()) });
-  const dock = page.getByRole("region", { name: "Quota used" });
+  const dock = button("Quota");
   await expect.element(dock).toBeVisible();
   const quotaPanel = dock.element();
   await search().click();

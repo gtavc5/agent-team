@@ -22,6 +22,14 @@ export interface Changes {
   truncated: boolean;
 }
 
+export const scopes = ["staged", "unstaged", "untracked"] as const;
+export type LocalScope = (typeof scopes)[number];
+export type LocalChanges = Record<LocalScope, ChangedFile[]> & {
+  mode: "local";
+  top: string;
+  truncated: boolean;
+};
+
 export interface FileDiff {
   path: string;
   diff: string;
@@ -139,22 +147,27 @@ export function ChangeCount({ added, removed }: { added: number | null; removed:
 
 // `closed`: the folders folded, kept by the panel while a diff is open.
 export function ChangesList({
-  changes,
+  files,
+  title,
+  scope = "branch",
   open,
   closed,
   toggle,
 }: {
-  changes: Changes;
+  files: ChangedFile[];
+  title: ReactNode;
+  scope?: LocalScope | "branch";
   open: (f: ChangedFile) => void;
   closed: ReadonlySet<string>;
   toggle: (folder: string) => void;
 }) {
-  const n = changes.files.length;
-  const tree = useMemo(() => changeTree(changes.files), [changes.files]);
+  const n = files.length;
+  const tree = useMemo(() => changeTree(files), [files]);
   const rows: ReactNode[] = [];
   const walk = (dir: ChangeDir, depth: number) => {
     for (const d of dir.dirs) {
-      const shut = closed.has(d.path);
+      const key = scope + ":" + d.path;
+      const shut = closed.has(key);
       rows.push(
         <button
           key={`d:${d.path}`}
@@ -162,7 +175,7 @@ export function ChangesList({
           style={{ "--depth": depth } as CSSProperties}
           title={d.path}
           aria-expanded={!shut}
-          onClick={() => toggle(d.path)}
+          onClick={() => toggle(key)}
         >
           <span className={`bn-caret${shut ? "" : " open"}`} aria-hidden="true">
             ›
@@ -196,22 +209,13 @@ export function ChangesList({
   return (
     <div className="dir-view changes">
       <div className="changes-head">
-        <span>
-          {changes.base ? (
-            <>
-              against <span className="changes-base">{changes.base}</span>
-            </>
-          ) : (
-            "not committed"
-          )}
-        </span>{" "}
+        <span>{title}</span>{" "}
         <span className="changes-count">
           {n} {n === 1 ? "file" : "files"}
         </span>
       </div>
       {rows}
       {n === 0 && <div className="file-note">No changes</div>}
-      {changes.truncated && <div className="file-note">Only the first files are listed.</div>}
     </div>
   );
 }
@@ -227,6 +231,7 @@ export function DiffView({ diff, lang }: { diff: FileDiff; lang: string | null }
   );
   // The number columns as wide as the largest number.
   const digits = String(rows.reduce((m, r) => Math.max(m, r.old ?? 0, r.new ?? 0), 0)).length;
+  if (diff.diff.startsWith("@@@")) return <pre className="diff-view">{diff.diff}</pre>;
   if (diff.binary) return <div className="file-note">Binary file changed</div>;
   if (rows.length === 0) return <div className="file-note">No changes in its text</div>;
   return (

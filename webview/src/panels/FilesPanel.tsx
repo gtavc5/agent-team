@@ -1,3 +1,4 @@
+import { SegmentedControl } from "../ui/SegmentedControl";
 import type { FileRoot } from "./fileRoots";
 import { useEffect, useState, useRef, type ReactNode } from "react";
 import { CopyButton } from "../ui/CopyButton";
@@ -9,7 +10,8 @@ import { WIN_DRIVE, workspaceRawUrl, type FileRef } from "../ui/fileRef";
 import { formatSize, utf8Length } from "../ui/format";
 import { languageFor } from "../documents/CodeView";
 import { FileIcon } from "./FileIcon";
-import { readFileJson, useFileJson, type FileResponse, type FileView } from "./fileJson";
+import { PanelSpinner } from "./SidePanel";
+import { useFileJson, type FileResponse, type FileView } from "./fileJson";
 import { Icon } from "../ui/Icon";
 import { CopyImageButton, ImagePreview, useImagePreview } from "./ImagePreview";
 import {
@@ -19,18 +21,16 @@ import {
   DiffView,
   type ChangedFile,
   type Changes,
+  type LocalChanges,
+  type LocalScope,
+  scopes,
   type FileDiff,
 } from "./ChangesView";
 
 type Fetched<T> = FileResponse<T> | { loading: true };
 
-function fetchJson<T>(url: string, done: (r: Fetched<T>) => void) {
-  done({ loading: true });
-  return readFileJson(url, done);
-}
-
 function renderFetched<T>(state: Fetched<T>, render: (value: T) => ReactNode) {
-  if ("loading" in state) return <div className="file-note">Loading…</div>;
+  if ("loading" in state) return <PanelSpinner label="Loading changes" />;
   if ("error" in state) return <div className="file-note file-error">{state.error}</div>;
   return render(state.value);
 }
@@ -129,6 +129,8 @@ export function FilesPanel({
   roots,
   onOpen,
   changesOnly,
+  initialMode,
+  onModeChange,
   openFile,
 }: {
   wsId: string;
@@ -138,6 +140,8 @@ export function FilesPanel({
   onOpen?: (ref: FileRef) => void;
   // Only the changes of `target`'s folder, a changed file opened elsewhere.
   changesOnly?: boolean;
+  initialMode?: "branch" | "local";
+  onModeChange?: (mode: undefined | "branch" | "local") => void;
   openFile?: (path: string) => void;
 }) {
   const nav = useDocumentNavigation(target);
@@ -149,11 +153,14 @@ export function FilesPanel({
       onOpen?.(ref);
     }
   }, [ref, onOpen]);
-  // The branch's changes, and the one whose diff is shown.
-  const [changesOn, setChangesOn] = useState(!!changesOnly);
-  const [changes, setChanges] = useState<Fetched<Changes>>({ loading: true });
-  const [changed, setChanged] = useState<ChangedFile | null>(null);
-  const [diff, setDiff] = useState<Fetched<FileDiff>>({ loading: true });
+  const [mode, setMode] = useState(initialMode ?? (changesOnly ? "branch" : undefined));
+  const changesOn = !!mode;
+  const [changed, setChanged] = useState<(ChangedFile & { scope?: LocalScope }) | null>(null);
+  const switchMode = (next: typeof mode) => {
+    setMode(next);
+    onModeChange?.(next);
+    setChanged(null);
+  };
   const [folded, setFolded] = useState<ReadonlySet<string>>(new Set());
   const fold = (folder: string) =>
     setFolded((c) => {
@@ -205,20 +212,29 @@ export function FilesPanel({
       undefined,
     );
 
-  const dir = root?.path ?? ".";
+  const dir = changesOnly ? target.path : (root?.path ?? ".");
   const repo = `ws=${encodeURIComponent(wsId)}&dir=${encodeURIComponent(dir)}`;
-  useEffect(
-    () => (changesOn ? fetchJson<Changes>(`api/diff?${repo}`, setChanges) : undefined),
-    [changesOn, repo],
-  );
-  const against = "value" in changes ? changes.value.against : null;
-  useEffect(() => {
-    if (!changed || !against) return;
-    const q = new URLSearchParams({ path: changed.path, against });
+  const changes: Fetched<Changes | LocalChanges> = useFileJson<Changes | LocalChanges>(
+    changesOn ? `api/diff?${repo}${mode === "local" ? "&mode=local" : ""}` : null,
+    0,
+  ) ?? { loading: true };
+  const list = "value" in changes ? changes.value : null;
+  const q = new URLSearchParams();
+  if (changed) {
+    q.set("path", changed.path);
     if (changed.oldPath) q.set("old", changed.oldPath);
-    if (changed.status === "untracked") q.set("untracked", "1");
-    return fetchJson<FileDiff>(`api/diff/file?${repo}&${q}`, setDiff);
-  }, [changed, against, repo]);
+    if (changed.scope) q.set("scope", changed.scope);
+    else if (list && "against" in list) {
+      q.set("against", list.against);
+      if (changed.status === "untracked") q.set("untracked", "1");
+    }
+  }
+  const diff: Fetched<FileDiff> = useFileJson<FileDiff>(
+    changed && list ? `api/diff/file?${repo}&${q}` : null,
+    0,
+  ) ?? {
+    loading: true,
+  };
   const top = "value" in changes ? changes.value.top : dir;
 
   if (changesOn) {
@@ -230,7 +246,7 @@ export function FilesPanel({
             <button
               className="fp-btn fp-up"
               title={changed ? "All changes" : "Files"}
-              onClick={() => (changed ? setChanged(null) : setChangesOn(false))}
+              onClick={() => (changed ? setChanged(null) : switchMode(undefined))}
             >
               <Icon name="up" />
             </button>
@@ -250,7 +266,20 @@ export function FilesPanel({
           {changed ? (
             <ChangeCount added={changed.added} removed={changed.removed} />
           ) : (
-            "value" in changes && <ChangeCount {...changeTotals(changes.value.files)} />
+            <>
+              {mode === "branch" && list && "files" in list && (
+                <ChangeCount {...changeTotals(list.files)} />
+              )}
+              <SegmentedControl
+                label="Compare changes"
+                value={mode}
+                options={[
+                  { value: "branch", label: "Branch" },
+                  { value: "local", label: "Local" },
+                ]}
+                onChange={switchMode}
+              />
+            </>
           )}
           {changed && changed.status !== "deleted" && (
             <button
@@ -258,8 +287,7 @@ export function FilesPanel({
               title="Open the file"
               onClick={() => {
                 if (changesOnly) return openFile?.(shown);
-                setChangesOn(false);
-                setChanged(null);
+                switchMode(undefined);
                 open(shown);
               }}
             >
@@ -271,23 +299,62 @@ export function FilesPanel({
               className="fp-btn fp-toggle on"
               title="Back to the files"
               aria-pressed="true"
-              onClick={() => {
-                setChangesOn(false);
-                setChanged(null);
-              }}
+              onClick={() => switchMode(undefined)}
             >
               <Icon name="changes" />
             </button>
           )}
         </div>
-        <div className="fp-body">
-          {changed
-            ? renderFetched(diff, (value) => (
-                <DiffView diff={value} lang={languageFor(changed.path)} />
-              ))
-            : renderFetched(changes, (value) => (
-                <ChangesList changes={value} open={setChanged} closed={folded} toggle={fold} />
-              ))}
+        <div className="fp-body" aria-busy={"loading" in (changed ? diff : changes)}>
+          {changed ? (
+            renderFetched(diff, (value) => (
+              <DiffView diff={value} lang={languageFor(changed.path)} />
+            ))
+          ) : mode === "local" && list && !("mode" in list) ? (
+            <div className="file-note">Local changes require an updated server.</div>
+          ) : (
+            renderFetched(changes, (value) => (
+              <>
+                {"files" in value ? (
+                  <ChangesList
+                    files={value.files}
+                    title={
+                      value.base ? (
+                        <>
+                          against <span className="changes-base">{value.base}</span>
+                        </>
+                      ) : (
+                        "not committed"
+                      )
+                    }
+                    open={setChanged}
+                    closed={folded}
+                    toggle={fold}
+                  />
+                ) : scopes.some((scope) => value[scope].length) ? (
+                  scopes.map(
+                    (scope) =>
+                      value[scope].length > 0 && (
+                        <ChangesList
+                          key={scope}
+                          scope={scope}
+                          files={value[scope]}
+                          title={scope[0].toUpperCase() + scope.slice(1)}
+                          open={(file) => setChanged({ ...file, scope })}
+                          closed={folded}
+                          toggle={fold}
+                        />
+                      ),
+                  )
+                ) : (
+                  <div className="file-note">No local changes</div>
+                )}
+                {value.truncated && (
+                  <div className="file-note">Only the first files are listed.</div>
+                )}
+              </>
+            ))
+          )}
         </div>
       </div>
     );
@@ -363,14 +430,14 @@ export function FilesPanel({
             className="fp-btn fp-toggle"
             title="Changes against the base branch"
             aria-pressed="false"
-            onClick={() => setChangesOn(true)}
+            onClick={() => switchMode("branch")}
           >
             <Icon name="changes" />
           </button>
         </div>
       </div>
       <div className="fp-body">
-        {"loading" in load && <div className="file-note">Loading…</div>}
+        {"loading" in load && <PanelSpinner label="Loading file" />}
         {"error" in load && <div className="file-note file-error">{load.error}</div>}
         {view?.kind === "dir" && <DirView view={view} open={open} />}
         {view?.kind === "text" && (

@@ -31,7 +31,7 @@ import { InvalidSubscription } from "../push/transport";
 import type { Auth } from "./auth";
 import { formatReport, type RuntimeReport } from "./diagnostics";
 import { NotRegularFile, readFileView, resolveFilePath } from "../repo/files";
-import { changes, fileDiff, NotARepository } from "../repo/diff";
+import { changes, localChanges, fileDiff, NotARepository } from "../repo/diff";
 import { boardRef, findBySuffix, resolveProjectPath, type ProjectPaths } from "../project/paths";
 import { telemetryBatchSchema, type TelemetryStore } from "../storage/telemetry";
 
@@ -597,8 +597,11 @@ export class HttpHandler {
             untracked: q("untracked") === "1",
           },
           q("against"),
+          url.searchParams.get("scope") ?? undefined,
         )
-      : changes(dir, dir === cwd ? this.prBaseOf(ws) : null);
+      : q("mode") === "local"
+        ? localChanges(dir)
+        : changes(dir, dir === cwd ? this.prBaseOf(ws) : null);
     work.then(
       (body) => json(res, 200, body),
       (e: unknown) =>

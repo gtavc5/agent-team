@@ -5,6 +5,7 @@ import type { Objective, ObjectiveStatus, Project } from "../domain/client";
 import { formatRelative } from "../ui/format";
 import type { SessionInfo } from "./board";
 import {
+  primaryObjectiveId,
   areaCounts,
   compareObjectives,
   isBroken,
@@ -24,15 +25,28 @@ import { brokenFile, FilterChip } from "./parts";
 const STATUSES: ObjectiveStatus[] = ["active", "later", "done", "dropped"];
 const NO_ISSUES: IssueEntry[] = [];
 
-export function useObjectiveBoard(project: Project, activate: () => void) {
+export function useObjectiveBoard(
+  project: Project,
+  activate: () => void,
+  sessionId?: string | null,
+) {
   const [view, setView] = useState<"list" | "graph">("list");
-  const [filter, setFilter] = useState<BoardFilter>({
-    area: null,
-    statuses: ["active", "later"],
-    search: "",
-    archive: false,
+  const [selected, setSelected] = useState(() =>
+    sessionId ? primaryObjectiveId(sessionId, project.objectives) : null,
+  );
+  const [filter, setFilter] = useState<BoardFilter>(() => {
+    const target = project.objectives.find((o) => o.id === selected);
+    const status = target && !isBroken(target) ? target.status : null;
+    return {
+      area: null,
+      statuses:
+        status === "done" || status === "dropped"
+          ? ["active", "later", status]
+          : ["active", "later"],
+      search: "",
+      archive: !!target && !isBroken(target) && !!target.archived,
+    };
   });
-  const [selected, setSelected] = useState<string | null>(null);
   const objectives = useMemo(
     () => project.objectives.filter((o): o is Objective => !isBroken(o)),
     [project.objectives],

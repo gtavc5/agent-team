@@ -1,12 +1,9 @@
+import { parseQueryClauses } from "../../../shared/search-query";
 import { describe, expect, it, onTestFinished } from "vitest";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { HistoryDb } from "../../src/workspace/history-db";
-import {
-  HistoryIndex,
-  parseQueryClauses,
-  type SearchQuery,
-} from "../../src/workspace/history-index";
+import { HistoryIndex, type SearchQuery } from "../../src/workspace/history-index";
 import { sidebarHits } from "../../src/server/transcript-wire";
 import { historyIndexFile, historyOf } from "../../src/workspace/state";
 import { childTrace, historyMessage as msg, setupHistory } from "./helpers/history";

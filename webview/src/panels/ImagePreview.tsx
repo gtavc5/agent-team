@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { CopyButton } from "../ui/CopyButton";
+import { PanelSpinner } from "./SidePanel";
 
 export const INLINE_IMAGE_LIMIT = 10 * 1024 * 1024;
 
@@ -59,7 +60,7 @@ export function useImagePreview(raw: string, size: number | null): Preview | nul
 }
 
 export function ImagePreview({ preview, alt }: { preview: Preview | null; alt: string }) {
-  if (!preview) return <div className="file-note">Loading…</div>;
+  if (!preview) return <PanelSpinner label="Loading image" />;
   if ("error" in preview) return <div className="file-note file-error">{preview.error}</div>;
   return (
     <div className="file-image">

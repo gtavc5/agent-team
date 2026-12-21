@@ -84,6 +84,20 @@ export function useTranscriptReading(
     };
   }, [reader, snapshot.pendingJump]);
 
+  useEffect(() => {
+    if (!snapshot.search) return;
+    const dismiss = (event: KeyboardEvent) => {
+      if (
+        event.key === "Escape" &&
+        !event.isComposing &&
+        !event.defaultPrevented &&
+        !document.querySelector('[aria-modal="true"],dialog[open]')
+      )
+        reader.dismissSearch();
+    };
+    window.addEventListener("keydown", dismiss);
+    return () => window.removeEventListener("keydown", dismiss);
+  }, [reader, snapshot.search]);
   useEffect(() => () => reader.dispose(), [reader]);
 
   return {
@@ -100,6 +114,10 @@ export function useTranscriptReading(
     highlightAsideMsgId: snapshot.highlightAsideMsgId,
     onStartingRow: reader.onStartingRow,
     onMessagesScrollTrack: reader.onMessagesScrollTrack,
+    searchTarget: snapshot.pendingJump ?? snapshot.search?.target,
+    search: snapshot.search,
+    stepSearch: reader.stepSearch,
+    dismissSearch: reader.dismissSearch,
     startJump: reader.startJump,
     startAsideJump: reader.startAsideJump,
     jumpToMessageInActiveWs: reader.jumpToMessageInActiveWs,

@@ -19,7 +19,7 @@ import { ColdHistoryHint, HistoryHint } from "../chat/HistoryHint";
 import type { AsideJumpTarget } from "../chat/MessageActions";
 import { DiagramCacheScope } from "../chat/diagramCache";
 import { LocalDayProvider } from "../chat/localDay";
-import { ImagePathContext } from "../chat/markdown";
+import { ImagePathContext, ExcerptSearch } from "../chat/markdown";
 import { MessageBoundary, MessageItem, workerReportPrefix } from "../chat/messages";
 import { SubagentTraceContext } from "../chat/subagentTrace";
 import { TranscriptChoiceScope, type TranscriptChoices } from "../chat/transcriptChoices";
@@ -43,7 +43,7 @@ import * as filesPanelLoader from "../panels/loadFilesPanel";
 import * as sessionContextLoader from "../panels/loadSessionContext";
 import { Rail } from "../panels/Rail";
 import { RawTextPanel } from "../panels/RawTextPanel";
-import { SidePanel } from "../panels/SidePanel";
+import { PanelSpinner, SidePanel } from "../panels/SidePanel";
 import { scopeSessions, scopeSummary, stateSummary } from "../workspace/agents";
 import { useWorkspacePanels } from "../panels/useWorkspacePanels";
 import { steerKey } from "../state/serverClient";
@@ -106,7 +106,8 @@ export type SwitchAction = "workspace.switch" | "workspace.sidebar_switch" | nul
 export interface WorkspaceShellActions extends UiWork {
   saveReadingPosition: () => void;
   forgetReadingPosition: (id: string) => void;
-  startJump: (wsId: string, msgId: string, fromSearch: boolean) => void;
+  searchJump: (wsId: string, msgId: string, query: string) => boolean | void;
+  dismissSearch: () => void;
   hidePanel: () => void;
   hidePanelOnPhone?: () => void;
 }
@@ -303,6 +304,7 @@ export function PanelFallback({
   retry?: () => void;
 }) {
   if (!failed) {
+    if (subject !== "agents") return <PanelSpinner label={`Loading ${subject}`} />;
     return (
       <div className="file-note" role="status">
         Loading {subject}…
@@ -347,12 +349,13 @@ function FilesPanelHost({
       a.length === b.length &&
       a.every((root, i) => root.path === b[i].path && root.label === b[i].label),
   );
+  const [mode, setMode] = useState<"branch" | "local">();
   const subject = props.changesOnly ? "changes" : "files";
   return (
     <LazyOverlay
       loader={filesPanelLoader.loadFilesPanel}
       contentKey={contentKey}
-      properties={{ ...props, roots }}
+      properties={{ ...props, roots, initialMode: mode, onModeChange: setMode }}
       loading={<PanelFallback subject={subject} />}
       error={(retry) => <PanelFallback subject={subject} failed retry={retry} />}
     />
@@ -503,6 +506,10 @@ export const WorkspaceView = memo(function WorkspaceView({
     onStartingRow,
     onMessagesScrollTrack,
     startJump,
+    search,
+    searchTarget,
+    stepSearch,
+    dismissSearch,
     startAsideJump,
     jumpToMessageInActiveWs,
     jumpToLatest,
@@ -720,7 +727,10 @@ export const WorkspaceView = memo(function WorkspaceView({
   );
 
   const jumpToAside = useCallback(
-    ({ asideId, asideMessageId }: AsideJumpTarget) => {
+    (
+      { asideId, asideMessageId }: Pick<AsideJumpTarget, "asideId" | "asideMessageId">,
+      query?: string,
+    ) => {
       const aside = asideId ? client.getState().asides.find((a) => a.id === asideId) : undefined;
       const rootWorkspaceId = aside?.aside?.parentWorkspaceId;
       const anchorMessageId = aside?.aside?.anchorMessageId;
@@ -730,15 +740,17 @@ export const WorkspaceView = memo(function WorkspaceView({
         showNotice("That aside is no longer available.");
         return;
       }
-      if (rootWorkspaceId !== activeWsRef.current?.id) {
-        selectWorkspace(rootWorkspaceId, null);
-      }
-      startAsideJump({
-        rootWorkspaceId,
-        messageId: anchorMessageId,
-        asideId: aside.id,
-        ...(asideMessageId && { asideMessageId }),
-      });
+      const changed = selectWorkspace(rootWorkspaceId, null);
+      startAsideJump(
+        {
+          rootWorkspaceId,
+          messageId: anchorMessageId,
+          asideId: aside.id,
+          ...(asideMessageId && { asideMessageId }),
+        },
+        query,
+      );
+      return changed;
     },
     [client, workspaceIds, selectWorkspace, startAsideJump, showNotice],
   );
@@ -798,6 +810,7 @@ export const WorkspaceView = memo(function WorkspaceView({
     panelStyle,
     railItems,
     fileScope,
+    explicitOpen,
     files,
     showFile,
     keepFile,
@@ -829,7 +842,14 @@ export const WorkspaceView = memo(function WorkspaceView({
     },
     saveReadingPosition,
     forgetReadingPosition,
-    startJump,
+    dismissSearch,
+    searchJump(wsId, msgId, query) {
+      if (!workspaceIds.has(wsId))
+        return jumpToAside({ asideId: wsId, asideMessageId: msgId }, query);
+      const changed = selectWorkspace(wsId, null);
+      startJump(wsId, msgId, true, { query });
+      return changed;
+    },
     hidePanel,
     hidePanelOnPhone,
   };
@@ -1219,21 +1239,35 @@ export const WorkspaceView = memo(function WorkspaceView({
                                             id={msg.id}
                                             choices={transcriptChoices}
                                           >
-                                            <MessageBoundary messageId={msg.id}>
-                                              {from && from !== activeWs.id ? (
-                                                <TranscriptFiles
-                                                  wsId={workspaceIds.has(from) ? from : null}
-                                                  open={fileOpener}
-                                                >
-                                                  {item}
-                                                </TranscriptFiles>
-                                              ) : (
-                                                item
-                                              )}
-                                            </MessageBoundary>
+                                            <ExcerptSearch
+                                              value={
+                                                searchTarget?.msgId === msg.id &&
+                                                !searchTarget.asideId
+                                                  ? searchTarget.query
+                                                  : undefined
+                                              }
+                                            >
+                                              <MessageBoundary messageId={msg.id}>
+                                                {from && from !== activeWs.id ? (
+                                                  <TranscriptFiles
+                                                    wsId={workspaceIds.has(from) ? from : null}
+                                                    open={fileOpener}
+                                                  >
+                                                    {item}
+                                                  </TranscriptFiles>
+                                                ) : (
+                                                  item
+                                                )}
+                                              </MessageBoundary>
+                                            </ExcerptSearch>
                                             {anchoredAside && (
                                               <AsideCard
                                                 aside={anchoredAside}
+                                                searchTarget={
+                                                  searchTarget?.asideId === anchoredAside.id
+                                                    ? searchTarget
+                                                    : undefined
+                                                }
                                                 isScoped={scopedAsideId === anchoredAside.id}
                                                 expanded={
                                                   scopedAsideId === anchoredAside.id ||
@@ -1276,6 +1310,34 @@ export const WorkspaceView = memo(function WorkspaceView({
                     </div>
                   </div>
 
+                  {search && search.count > 1 && (
+                    <div className="search-stepper tnum" role="group" aria-label="Message matches">
+                      <span aria-live="polite">
+                        {search.index + 1}/{search.count}
+                      </span>
+                      <button
+                        aria-label="Previous match"
+                        title="Previous match"
+                        onClick={() => stepSearch(-1)}
+                      >
+                        <Icon name="up" />
+                      </button>
+                      <button
+                        aria-label="Next match"
+                        title="Next match"
+                        onClick={() => stepSearch(1)}
+                      >
+                        <Icon name="up" />
+                      </button>
+                      <button
+                        aria-label="Dismiss matches"
+                        title="Dismiss matches"
+                        onClick={dismissSearch}
+                      >
+                        <Icon name="close" />
+                      </button>
+                    </div>
+                  )}
                   <ChatComposer
                     messagesContainerRef={messagesContainerRef}
                     onNotice={showNotice}
@@ -1313,7 +1375,8 @@ export const WorkspaceView = memo(function WorkspaceView({
                   <FilesPanelHost
                     activeWsId={activeWsId}
                     project={activeProject}
-                    contentKey={`${files.wsId}:${files.seq}`}
+                    key={explicitOpen}
+                    contentKey={`${fileScope}:${files.wsId}:${files.seq}`}
                     wsId={files.wsId}
                     target={files.ref}
                     onOpen={keepFile}
@@ -1325,7 +1388,7 @@ export const WorkspaceView = memo(function WorkspaceView({
                   <FilesPanelHost
                     activeWsId={activeWsId}
                     project={activeProject}
-                    contentKey={activeWs.id}
+                    contentKey={JSON.stringify([activeWs.id, activeWs.cwd])}
                     wsId={activeWs.id}
                     target={{ path: activeWs.cwd }}
                     changesOnly

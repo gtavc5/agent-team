@@ -4,7 +4,7 @@ import { afterAll, beforeAll, expect, it } from "vitest";
 import { readNote, writeNote } from "../../src/project/notes";
 import { ProjectStore } from "../../src/project/store";
 import { recordUsage } from "../../src/usage/ledger";
-import { loadAll } from "../../src/workspace/state";
+import { loadAll, saveIndex, saveWorkspace } from "../../src/workspace/state";
 import { deferred } from "../unit/helpers/async";
 import { runDemoJourney, startDemoFixture, type DemoFixture } from "./demo-journey-harness";
 
@@ -28,6 +28,7 @@ beforeAll(async () => {
       output: 207,
       price: { kind: "unpriced", usd: null },
     });
+    writeFileSync(join(seed.worktrees.wakeTime, "wake-only.txt"), "Wake only\n");
     const filesDir = join(seed.worktrees.mobilePanels, "journey files");
     mkdirSync(filesDir);
     writeFileSync(
@@ -688,6 +689,145 @@ it("completes a real directory and sends a project name only outside existing ro
       await expect
         .poll(() => loadAll(dir).find((ws) => ws.name === "New worker")?.projectLink)
         .toMatchObject({ projectId: seed.projectId, role: "worker" });
+    },
+  );
+}, 45000);
+
+it("refreshes the open local diff when switching worktrees and selects the worker's doing objective", async () => {
+  await fixture.withPage({ ...options, reducedMotion: "no-preference" }, async (page) => {
+    await page.goto(fixture.origin);
+    const mobile = page.locator(".task-item", { hasText: "mobile panels" });
+    await mobile.click();
+    await page.getByRole("button", { name: "Objectives of agent-team" }).click();
+    await page.getByRole("heading", { name: "Panels on phones" }).waitFor();
+    await page.getByRole("button", { name: "Close", exact: true }).click();
+    await page.getByRole("button", { name: "Changes", exact: true }).click();
+    const drawer = page.getByRole("complementary", { name: "Changes" });
+    await drawer.getByRole("button", { name: "Local", exact: true }).click();
+    await drawer.getByText("Untracked", { exact: true }).waitFor();
+    await drawer.getByText("sample.ts", { exact: true }).click();
+    await drawer
+      .getByText(/recovered/)
+      .first()
+      .waitFor();
+    const arrivals = await drawer.evaluateHandle((panel) => {
+      const contents: string[] = [];
+      panel.addEventListener("animationstart", (event) => {
+        if (event.target instanceof HTMLElement) contents.push(event.target.innerText);
+      });
+      return contents;
+    });
+    await page.locator(".task-item", { hasText: "wake-up time" }).click();
+    await drawer.getByText("wake-only.txt", { exact: true }).waitFor();
+    await expect.poll(() => arrivals.evaluate((rows) => rows.join(""))).toContain("wake-only.txt");
+    expect(await drawer.getByRole("button", { name: "Local" }).getAttribute("aria-pressed")).toBe(
+      "true",
+    );
+    expect(await drawer.getByText(/recovered/).count()).toBe(0);
+  });
+}, 45000);
+
+it("centers hits inside a long message, steps through matches and finds a separate Aside turn", async () => {
+  await runDemoJourney(
+    "yaat-search-hits-",
+    options,
+    async (page, { origin }) => {
+      await page.goto(origin);
+      const input = page.getByPlaceholder("Search messages…");
+      const find = async (query: string) => {
+        await input.fill(query);
+        await page
+          .locator(".search-result-item", { hasText: new RegExp(query, "i") })
+          .first()
+          .click();
+      };
+      const current = () =>
+        page.evaluate(() => {
+          const hit = CSS.highlights.get("search-current")?.values().next().value;
+          if (!(hit instanceof Range)) return null;
+          const host = document.querySelector(".messages")!.getBoundingClientRect();
+          const mark = hit.getBoundingClientRect();
+          return {
+            text: hit.toString(),
+            centered:
+              Math.abs(mark.top + mark.height / 2 - host.top - host.height / 2) < host.height / 8,
+          };
+        });
+      await input.fill("UnpairedPin MissingPin OR orchidpin");
+      await page
+        .locator(".search-result-item", { hasText: /orchidpin/i })
+        .first()
+        .click();
+      await expect.poll(current).toEqual({ text: "OrchidPin", centered: true });
+      await page.getByRole("button", { name: "Next match" }).click();
+      await expect.poll(current).toEqual({ text: "orchidpin", centered: true });
+      await page.getByRole("button", { name: "Previous match" }).click();
+      await expect.poll(current).toEqual({ text: "OrchidPin", centered: true });
+      await page.keyboard.press("Escape");
+      await expect.poll(current).toBeNull();
+      await find("foldedpin");
+      await page.locator("details[open]", { hasText: "FoldedPin" }).waitFor();
+      await find("buriedpin");
+      await expect.poll(async () => (await current())?.text).toBe("BuriedPin");
+      await find("thistlepin");
+      await expect.poll(async () => (await current())?.text).toBe("ThistlePin");
+      await page.getByRole("button", { name: "Collapse", exact: true }).click();
+      await expect.poll(current).toBeNull();
+      await find("orchidpin");
+      await expect.poll(async () => (await current())?.text).toBe("OrchidPin");
+      await input.fill("");
+      await expect.poll(current).toBeNull();
+      await page.getByRole("button", { name: "Files", exact: true }).click();
+      await page.getByTitle("Changes against the base branch").click();
+      await page.locator("#msg-review-lines .file-ref").click();
+      await page
+        .getByRole("complementary", { name: "Files" })
+        .getByText("webview/src/styles.css", { exact: true })
+        .waitFor();
+    },
+    (dir, seed) => {
+      const workspaces = loadAll(dir);
+      const mobile = workspaces.find((ws) => ws.id === seed.workspaces.mobile)!;
+      const anchor = mobile.messages!.find((m) => m.kind === "agent")!;
+      const padding = "An ordinary line of the review.\n\n".repeat(35);
+      const message = {
+        id: "review-lines",
+        kind: "user" as const,
+        agentId: null,
+        status: "done" as const,
+        timestamp: Date.now(),
+        content:
+          "UnpairedPin\n\n" +
+          padding +
+          "OrchidPin\n\n" +
+          padding +
+          "orchidpin\n\n" +
+          padding +
+          "<details><summary>Review</summary>\n\nFoldedPin\n\n</details>\n\n" +
+          "```txt\n" +
+          "ab\n".repeat(5000) +
+          "BuriedPin\n" +
+          "ab\n".repeat(5000) +
+          "```\n\n`webview/src/styles.css`",
+      };
+      mobile.messages!.push(message);
+      saveWorkspace(dir, mobile);
+      const aside = {
+        ...mobile,
+        id: "ws-review-aside",
+        name: "Review",
+        projectLink: undefined,
+        agents: [],
+        aside: {
+          parentWorkspaceId: mobile.id,
+          anchorMessageId: anchor.id,
+          anchor: { messageId: anchor.id, content: anchor.content, author: "Reviewer" },
+          advisors: {},
+        },
+        messages: [{ ...message, id: "review-aside", content: "Separate ThistlePin ThistlePin" }],
+      };
+      saveWorkspace(dir, aside);
+      saveIndex(dir, [...workspaces.map((w) => w.id), aside.id]);
     },
   );
 }, 45000);

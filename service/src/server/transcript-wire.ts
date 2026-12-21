@@ -1,3 +1,4 @@
+import { parseQueryClauses } from "../../../shared/search-query";
 import {
   summarizeHistoryPage,
   toWireEvent,
@@ -14,7 +15,7 @@ import type {
 } from "../../../shared/ws-protocol";
 import type { HistoryResidency } from "../workspace/history-residency";
 import type { HistoryService, NamedSession } from "../workspace/history-service";
-import { bestLineTermMatch, parseQueryClauses } from "../workspace/history-index";
+import { bestLineTermMatch } from "../workspace/history-index";
 import type { Message } from "../workspace/types";
 import type { Workspace, WorkspaceCallbacks } from "../workspace/workspace";
 import type { WorkspaceRegistry } from "./workspace-registry";
@@ -225,7 +226,10 @@ export class TranscriptWire {
     reply: (frame: ServerWsMessage) => void,
   ): void {
     state.inFlight = true;
-    const sessions = [...this.registry.roots()].map(({ id, name }) => ({ id, name }));
+    const sessions = this.registry.all().map(({ id, name, aside }) => ({
+      id,
+      name: aside ? `${this.registry.root(aside.parentWorkspaceId)?.name ?? name} · Aside` : name,
+    }));
     void sidebarHits(this.residency.searchIndex, query, sessions, 50)
       .catch((error: unknown) => {
         console.error("[search]", error);

@@ -1,4 +1,6 @@
-import { afterEach, expect, it, vi } from "vitest";
+import { render } from "@testing-library/react";
+import { QuotaPanel } from "../../src/sidebar/QuotaPanel";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { page, userEvent } from "vitest/browser";
 import type {} from "@vitest/browser-playwright";
 import type { QuotaState } from "../../../shared/quota";
@@ -8,6 +10,7 @@ import type {
 } from "../../../shared/session-context";
 import { initFrame } from "../fakeSocket";
 import {
+  emulateMotion,
   cleanupSocketApp,
   expectInViewport,
   expectNoHorizontalOverflow,
@@ -39,14 +42,6 @@ function boot(request: typeof fetch = () => Promise.resolve(notFound()), quota?:
 
 async function openMobileSidebar(mobile: boolean) {
   if (mobile) await page.getByRole("button", { name: /^Open workspace menu/ }).click();
-}
-
-async function tabTo(element: HTMLElement) {
-  for (let count = 0; count < 20 && document.activeElement !== element; count++) {
-    await userEvent.keyboard("{Tab}");
-  }
-  expect(document.activeElement).toBe(element);
-  expect(element.matches(":focus-visible")).toBe(true);
 }
 
 afterEach(() => {
@@ -554,67 +549,106 @@ it.each(viewports)(
 );
 
 it.each(viewports)(
-  "Quota exposes window details and the provider setup command inline at $width",
-  async ({ width, height, theme, mobile }) => {
+  "shows remaining capacity and all reset windows in one Quota popover at $width",
+  async ({ width, height, theme }) => {
     await themedViewport(width, height, theme);
     const now = Date.now();
+    await emulateMotion("no-preference");
+    onTestFinished(async () => {
+      await emulateMotion();
+    });
+    const reset = new Date(new Date(now).getFullYear() + 1, 11, 27, 23, 45);
+    const row = {
+      availability: "available" as const,
+      observedAt: now,
+      windows: [{ label: "5h", usedPct: 40 }],
+    };
     const quota: QuotaState = {
       refreshing: false,
       setupCommand: "yaat-service prepare-acp",
       rows: [
         {
+          ...row,
           provider: "openai-codex",
           name: "Codex",
-          availability: "available",
-          observedAt: now - 15_000,
-          windows: [{ label: "5h", usedPct: 40, resetsAt: now + 2 * 3_600_000 }],
+          observedAt: now - 3600000,
+          windows: [
+            { label: "5h", usedPct: 40, resetsAt: now + 7200000 },
+            { label: "weekly", usedPct: 95, resetsAt: reset.getTime() },
+          ],
         },
+        { ...row, provider: "antigravity-acp", name: "Gemini", active: true },
         {
+          ...row,
           provider: "antigravity-acp",
-          name: "",
+          name: "Claude",
           availability: "unavailable",
           reason: "waiting for provider setup",
-          observedAt: 0,
           windows: [],
         },
+        {
+          ...row,
+          provider: "kimi-coding",
+          name: "Kimi",
+          windows: [
+            ...row.windows,
+            { label: "monthly", usedPct: 20, resetsAt: reset.getTime() + 60000 },
+          ],
+        },
+        { ...row, provider: "google-ai-ultra", name: "Ultra", windows: [] },
       ],
     };
-    const app = boot(undefined, quota);
-    await openMobileSidebar(mobile);
-    const panel = page.getByRole("region", { name: "Quota used" });
-    const codex = panel.getByRole("button", { name: /^Codex/ });
-    await expect.element(codex).toHaveAttribute("aria-expanded", "false");
-    await codex.click();
-    await expect.element(codex).toHaveAttribute("aria-expanded", "true");
-    const windowDetail = panel.getByText("40% used", { exact: true });
-    await expect.element(windowDetail).toBeVisible();
-    await expect.element(panel.getByText(/Resets /)).toBeVisible();
-    await expect.element(codex).toHaveFocus();
-    await userEvent.keyboard(" ");
-    await expect.element(codex).toHaveAttribute("aria-expanded", "false");
-    // The grid track stays mounted to animate closed; inert and clipping make
-    // its details inaccessible and invisible immediately.
-    const closedDetails = document.getElementById(codex.element().getAttribute("aria-controls")!)!;
-    await expect.poll(() => closedDetails.getBoundingClientRect().height).toBe(0);
-    expect(closedDetails.getAttribute("aria-hidden")).toBe("true");
-    expect(closedDetails.hasAttribute("inert")).toBe(true);
-
-    const acp = panel.getByRole("button", { name: /waiting for setup/ });
-    await tabTo(acp.element() as HTMLElement);
+    render(
+      <div style={{ width: 260, display: "grid" }}>
+        <QuotaPanel quota={quota} sidebarOpen connected now={now} />
+      </div>,
+    );
+    const bar = page.getByRole("button", { name: "Quota" });
+    const logos = ["Codex", "Agy: Gemini", "Agy: Claude", "Kimi", "Google AI Ultra"].map(
+      (name) => bar.getByAltText(name).element() as HTMLImageElement,
+    );
+    await Promise.all(logos.map((logo) => logo.decode()));
+    const labels = logos.map((logo) => logo.getBoundingClientRect());
+    expect(labels.every((rect) => rect.width > 0 && rect.height > 0)).toBe(true);
+    expect(
+      labels.every(
+        (rect, i) => rect.top === labels[0].top && (!i || rect.left >= labels[i - 1].right),
+      ),
+    ).toBe(true);
+    await expect.element(bar.getByText("5", { exact: true })).toBeVisible();
+    bar.element().focus();
     await userEvent.keyboard("{Enter}");
-    await expect.element(acp).toHaveAttribute("aria-expanded", "true");
-    const setup = panel.getByText(quota.setupCommand!, { exact: true });
-    await expect.element(setup).toBeVisible();
-    await expect.element(panel.getByText(/Waiting for provider setup/)).toBeVisible();
-    await expect.element(acp).toHaveFocus();
-    const sidebar = app.querySelector<HTMLElement>(".sidebar")!;
-    const box = setup.element().getBoundingClientRect();
-    expect(box.left).toBeGreaterThanOrEqual(sidebar.getBoundingClientRect().left);
-    expect(box.right).toBeLessThanOrEqual(sidebar.getBoundingClientRect().right + 1);
-    expect(box.top).toBeGreaterThanOrEqual(acp.element().getBoundingClientRect().bottom);
+    const panel = page.getByRole("region", { name: "Quota" });
+    await expect.element(panel.getByRole("columnheader", { name: "5H" })).toBeVisible();
+    await expect.element(panel.getByRole("columnheader", { name: "7D" })).toBeVisible();
+    const columnWidth = (name: string) =>
+      panel.getByRole("columnheader", { name }).element().getBoundingClientRect().width;
+    expect(columnWidth("5H") / columnWidth("7D")).toBeCloseTo(1, 1);
+    await expect.element(panel.getByAltText("Codex")).toBeVisible();
+    await expect.element(panel.getByText("5%", { exact: true })).toBeVisible();
+    await expect.element(panel.getByText("2h", { exact: true })).toBeVisible();
+    await expect.element(panel.getByText("12/27 23:45")).toBeVisible();
+    await expect.element(panel.getByText("Stale")).toBeVisible();
+    await expect.element(panel.getByText("1M", { exact: true })).toBeVisible();
+    await expect.element(panel.getByText("12/27 23:46")).toBeVisible();
+    const providerHeight = (name: string) =>
+      panel.getByAltText(name).element().closest("tbody")!.getBoundingClientRect().height;
+    expect(providerHeight("Kimi") / providerHeight("Agy: Gemini")).toBeCloseTo(1, 1);
+    await expect.element(panel.getByText(quota.setupCommand!)).toBeVisible();
     expectInViewport(panel.element(), 1);
-    expectNoHorizontalOverflow(1, sidebar, panel.element());
-    if (mobile) expect(acp.element().getBoundingClientRect().height).toBeGreaterThanOrEqual(32);
+    expectNoHorizontalOverflow(1, bar.element(), panel.element());
+    await userEvent.keyboard("{Escape}");
+    await expect.element(bar).toHaveAttribute("aria-expanded", "false");
+    // Capture dismissal synchronously, before the top layer is removed.
+    await bar.click();
+    await expect.element(bar).toHaveAttribute("aria-expanded", "true");
+    const surface = panel.element() as HTMLElement;
+    await Promise.all(surface.getAnimations().map((animation) => animation.finished));
+    const open = surface.getBoundingClientRect();
+    surface.hidePopover();
+    const closing = surface.getBoundingClientRect();
+    expect(closing.bottom).toBeGreaterThan(open.bottom - open.height / 4);
+    expect(closing.width).toBeGreaterThan(open.width * 0.9);
   },
 );
 

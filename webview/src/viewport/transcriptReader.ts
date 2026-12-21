@@ -1,4 +1,6 @@
+import { SearchHits } from "./searchHits";
 import type { KeyboardEvent, RefObject } from "react";
+import { projectAsideDisplayItems } from "../domain/client";
 import type { AsideJumpTarget, Message, Workspace } from "../domain/client";
 import { isLatestMessageVisible } from "./jumpLatest";
 import {
@@ -32,6 +34,7 @@ type PendingJump = {
   asideLoadEpoch?: number;
   asideExpanded?: boolean;
   fromSearch: boolean;
+  query?: string;
 };
 type TailSlack = ReturnType<typeof attachTranscriptTailSlack>;
 
@@ -67,6 +70,7 @@ export class TranscriptReader {
     highlightAsideMsgId: null as string | null,
     coldPage: null as ColdPage | null,
     pendingJump: null as PendingJump | null,
+    search: null as { index: number; count: number; target: PendingJump } | null,
     windowRev: 0,
   };
   private sessionId: string | null = null;
@@ -79,6 +83,7 @@ export class TranscriptReader {
   private layoutKey: readonly unknown[] = [];
   private tailSlack: TailSlack | null = null;
   private observer: ResizeObserver | undefined;
+  private hits?: SearchHits;
   private highlightTimer: ReturnType<typeof setTimeout> | undefined;
   private loadSync = { id: null as string | null, epoch: -1, ready: false, loaded: true };
 
@@ -97,7 +102,20 @@ export class TranscriptReader {
     this.positions.delete(id);
   };
   cancelPendingJump = () => this.setState({ pendingJump: null });
+  dismissSearch = () => {
+    this.hits?.dispose();
+    this.hits = undefined;
+    if (this.state.pendingJump?.query) this.cancelPendingJump();
+    if (this.state.search)
+      this.setState({ search: null, highlightMsgId: null, highlightAsideMsgId: null });
+  };
+  stepSearch = (delta: number) => {
+    const host = this.messagesContainerRef.current;
+    if (!host || !this.hits?.target.isConnected) return;
+    if (this.hits.center(host, delta)) this.commitScroll(host, null, true, { following: false });
+  };
   dispose() {
+    this.hits?.dispose();
     clearTimeout(this.highlightTimer);
   }
 
@@ -221,6 +239,9 @@ export class TranscriptReader {
     this.loadSync = { id: activeWsId, epoch: connectionEpoch, ready, loaded };
     const patch: Partial<typeof this.state> = {};
     if (prev.id !== activeWsId) {
+      this.hits?.dispose();
+      this.hits = undefined;
+      patch.search = null;
       clearTimeout(this.highlightTimer);
       patch.highlightMsgId = null;
       patch.highlightAsideMsgId = null;
@@ -353,6 +374,7 @@ export class TranscriptReader {
       this.layoutKey = lKey;
       this.reconcileLayout();
     }
+    if (this.hits && !this.hits.target.isConnected) this.dismissSearch();
     this.resolvePendingJump();
     const el = this.messagesContainerRef.current;
     if (
@@ -465,7 +487,16 @@ export class TranscriptReader {
     this.tailSlack?.clear();
     const before = scroller.scrollTop;
     if (opts.focus) el.focus({ preventScroll: true });
-    el.scrollIntoView({ behavior: "instant", block: "center" });
+    const jump = this.state.pendingJump;
+    if (jump?.query && (!jump.asideId || opts.highlightAsideMsgId)) {
+      this.hits = new SearchHits(
+        el,
+        jump.query,
+        (index, count) => this.setState({ search: { index, count, target: jump } }),
+        this.dismissSearch,
+      );
+    }
+    if (!this.hits?.center(scroller)) el.scrollIntoView({ behavior: "instant", block: "center" });
     const after = scroller.scrollTop;
     this.lastTop = after;
     const anchorEl = opts.anchorEl ?? el;
@@ -485,10 +516,11 @@ export class TranscriptReader {
       following: false,
       latestVisible: this.latestVisibleNow(),
     });
-    this.highlightTimer = setTimeout(
-      () => this.setState({ highlightMsgId: null, highlightAsideMsgId: null }),
-      2000,
-    );
+    if (!this.hits)
+      this.highlightTimer = setTimeout(
+        () => this.setState({ highlightMsgId: null, highlightAsideMsgId: null }),
+        2000,
+      );
   }
 
   private resolvePendingJump() {
@@ -509,17 +541,24 @@ export class TranscriptReader {
     // messages pages the aside's own history before any anchor fallback.
     if (jump.asideId && jump.asideMessageId) {
       const scroller = this.messagesContainerRef.current;
-      const el = document.getElementById(`aside-msg:${jump.asideMessageId}`);
+      const aside = this.asideById(jump.asideId);
+      let turnId = jump.asideMessageId;
+      if (aside?.messages.some((m) => m.id === turnId && m.kind === "user" && m.aside?.fanout)) {
+        const group = projectAsideDisplayItems(aside.messages).find(
+          (item) => item.kind === "user" && item.inputs.some((m) => m.id === turnId),
+        );
+        if (group?.kind === "user") turnId = group.primary.id;
+      }
+      const el = document.getElementById(`aside-msg:${turnId}`);
       if (el && scroller?.contains(el) && jump.asideExpanded) {
         const anchorEl = document.getElementById(`msg-${jump.msgId}`) ?? undefined;
         return this.settleJump(el, {
           focus: true,
           anchorEl,
           highlightMsgId: null,
-          highlightAsideMsgId: jump.asideMessageId,
+          highlightAsideMsgId: turnId,
         });
       }
-      const aside = this.asideById(jump.asideId);
       if (!aside) {
         // Fall through to the anchor landing below.
       } else if (!aside.messagesLoaded) {
@@ -636,7 +675,7 @@ export class TranscriptReader {
     wsId: string,
     msgId: string,
     fromSearch: boolean,
-    aside?: { asideId?: string; asideMessageId?: string },
+    aside?: { asideId?: string; asideMessageId?: string; query?: string },
   ) => {
     const el = this.messagesContainerRef.current;
     this.tailSlack?.finishMotions();
@@ -644,6 +683,7 @@ export class TranscriptReader {
       this.tailSlack.clear();
       this.commitScroll(el, null, true);
     }
+    this.dismissSearch();
     // For same-workspace jumps, reveal the target before the first layout pass.
     const asideId = aside?.asideId;
     const asideExpanded = !!asideId && this.ctx.activeWsId === wsId;
@@ -657,6 +697,7 @@ export class TranscriptReader {
         msgId,
         asideId,
         asideMessageId: aside?.asideMessageId,
+        query: aside?.query,
         pages: 0,
         asidePages: 0,
         asideWaits: 0,
@@ -666,9 +707,10 @@ export class TranscriptReader {
     });
   };
 
-  startAsideJump = (target: AsideJumpTarget) => {
+  startAsideJump = (target: AsideJumpTarget, query?: string) => {
     this.startJump(target.rootWorkspaceId, target.messageId, true, {
       asideId: target.asideId,
+      query,
       asideMessageId: target.asideMessageId,
     });
   };
@@ -678,6 +720,7 @@ export class TranscriptReader {
   };
 
   jumpToLatest = () => {
+    this.dismissSearch();
     const el = this.messagesContainerRef.current;
     if (!el) return;
     this.tailSlack?.finishMotions();

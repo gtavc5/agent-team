@@ -1,3 +1,4 @@
+import { ExcerptSearch } from "./markdown";
 import { Icon } from "../ui/Icon";
 import { messageProse } from "../../../shared/reply-workflow";
 import { memo, useCallback, useEffect, useRef, useState } from "react";
@@ -109,6 +110,7 @@ export interface AsideCardProps {
   onCancelSubagent?: (asideId: string, agentId: string, taskId: string) => void;
   expandSignalRev?: number;
   highlightAsideMessageId?: string | null;
+  searchTarget?: { asideMessageId?: string; query?: string };
 }
 
 export const AsideCard = memo(function AsideCard(props: AsideCardProps) {
@@ -135,6 +137,7 @@ function AsideCardBody({
   onLoadDetails,
   onCancelSubagent,
   highlightAsideMessageId = null,
+  searchTarget,
 }: AsideCardProps) {
   const client = useServerClient();
   const { connected, snapshotReady, connectionEpoch } = useConnectionStatus();
@@ -290,28 +293,32 @@ function AsideCardBody({
   }
 
   const renderItem = (item: AsideDisplayItem<Message>) => (
-    <AsideTurnRow
+    <ExcerptSearch
       key={item.id}
-      item={item}
-      aside={aside}
-      parentAgents={parentAgents}
-      user={user}
-      openMenuKey={openMenuKey}
-      onToggleMenu={handleToggleMenu}
-      onCloseMenu={handleCloseMenu}
-      onQuoteSingle={onQuoteSingle}
-      onJumpToMessage={onJumpToMessage}
-      onJumpToAside={onJumpToAside}
-      onJumpToWorkspaceMessage={onJumpToWorkspaceMessage}
-      onOpenRaw={onOpenRaw}
-      onLoadDetails={onLoadDetails}
-      onCancelSubagent={onCancelSubagent}
-      highlighted={
-        highlightAsideMessageId != null &&
-        ((item.kind === "agent" && item.message.id === highlightAsideMessageId) ||
-          (item.kind === "user" && item.primary.id === highlightAsideMessageId))
-      }
-    />
+      value={searchTarget?.asideMessageId === item.id ? searchTarget.query : undefined}
+    >
+      <AsideTurnRow
+        item={item}
+        aside={aside}
+        parentAgents={parentAgents}
+        user={user}
+        openMenuKey={openMenuKey}
+        onToggleMenu={handleToggleMenu}
+        onCloseMenu={handleCloseMenu}
+        onQuoteSingle={onQuoteSingle}
+        onJumpToMessage={onJumpToMessage}
+        onJumpToAside={onJumpToAside}
+        onJumpToWorkspaceMessage={onJumpToWorkspaceMessage}
+        onOpenRaw={onOpenRaw}
+        onLoadDetails={onLoadDetails}
+        onCancelSubagent={onCancelSubagent}
+        highlighted={
+          highlightAsideMessageId != null &&
+          ((item.kind === "agent" && item.message.id === highlightAsideMessageId) ||
+            (item.kind === "user" && item.primary.id === highlightAsideMessageId))
+        }
+      />
+    </ExcerptSearch>
   );
 
   return (

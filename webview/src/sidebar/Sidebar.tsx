@@ -250,7 +250,8 @@ export interface SidebarProps {
   onDeleteProject?: (projectId: string) => void;
   onToggleGroup: (key: string, expanded: boolean) => void;
   onSearch: (q: string) => boolean;
-  onJump: (wsId: string, msgId: string) => void;
+  onJump: (wsId: string, msgId: string, query: string) => void;
+  onSearchClear?: () => void;
   onCreate: () => void;
   onCreateProject?: () => void;
   // Create a workspace in a group's folder (the "+" on the group header).
@@ -275,11 +276,12 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
   const [searchComposing, setSearchComposing] = useState(false);
   const trimmedSearch = searchQuery.trim();
   const searchStarted = useRef(false);
-  const { connected, connectionEpoch, onSearch } = p;
+  const { connected, connectionEpoch, onSearch, onSearchClear } = p;
   // Defer server search until IME composition settles so preedit letters do not stall the worker.
   useEffect(() => {
     if (searchComposing) return;
     if (!trimmedSearch) {
+      if (searchStarted.current) onSearchClear?.();
       if (searchStarted.current && connected) onSearch("");
       searchStarted.current = false;
       return;
@@ -292,7 +294,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
       }
     }, 80);
     return () => clearTimeout(t);
-  }, [trimmedSearch, searchComposing, connected, connectionEpoch, onSearch]);
+  }, [trimmedSearch, searchComposing, connected, connectionEpoch, onSearch, onSearchClear]);
   const searchHits = p.searchResults.query === trimmedSearch ? p.searchResults.hits : null;
   const deleting = p.workspaces.find((ws) => ws.id === deleteId);
   // A lead takes its project with it; one whose project is unknown (its
@@ -711,7 +713,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
                 <div
                   key={`${r.workspaceId}:${r.messageId}:${i}`}
                   className="search-result-item"
-                  onClick={() => p.onJump(r.workspaceId, r.messageId)}
+                  onClick={() => p.onJump(r.workspaceId, r.messageId, trimmedSearch)}
                 >
                   <div className="search-result-ws">{r.workspaceName}</div>
                   <div className="search-result-snippet">{r.snippet}</div>
@@ -763,6 +765,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
         )}
         {p.quota && (
           <QuotaPanel
+            sidebarOpen={p.sidebarOpen ?? true}
             quota={p.quota}
             refresh={p.onRefreshQuota}
             now={now}

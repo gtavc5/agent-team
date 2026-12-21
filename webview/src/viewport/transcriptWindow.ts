@@ -134,6 +134,7 @@ function heldRows(el: HTMLElement): string[] {
   const sel = window.getSelection();
   const nodes = [
     document.activeElement,
+    el.querySelector("[data-search-target]"),
     ...(!sel?.isCollapsed ? [sel?.anchorNode, sel?.focusNode] : []),
   ];
   return [...new Set(nodes.map(row).filter((id): id is string => !!id))];

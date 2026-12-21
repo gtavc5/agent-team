@@ -1,7 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { fireEvent, within } from "@testing-library/react";
 import type { SessionInfo } from "../src/project/BoardPage";
-import { layout } from "../src/project/board";
+import { layout, primaryObjectiveId } from "../src/project/board";
 import data from "./fixtures/board-objectives.json";
 import type { Objective } from "../src/domain/client";
 import { boardProject, renderBoard } from "./helpers/board";
@@ -20,6 +20,22 @@ const sessions = new Map<string, SessionInfo>([["w1", { name: "identity", state:
 const page = (p = project) => renderBoard(p, { sessions });
 
 describe("board relations", () => {
+  it("opens the linked doing task ahead of session links, with archived tasks as fallback", () => {
+    const doing = objectives.find((x) =>
+      x.tasks.some((t) => t.session === "w1" && t.state === "doing"),
+    )!;
+    const archive = { ...doing, id: "old", archived: true, sessions: [] };
+    const dropped = {
+      ...doing,
+      id: "other",
+      sessions: [],
+      tasks: doing.tasks.map((t) => ({ ...t, state: "dropped" as const })),
+    };
+    expect(primaryObjectiveId("w1", [dropped, archive])).toBe("old");
+    expect(primaryObjectiveId("w1", [dropped])).toBeNull();
+    const linked = o("linked", { sessions: ["w1"] });
+    expect(primaryObjectiveId("w1", [archive, linked, doing])).toBe(doing.id);
+  });
   it("lay out a hand-made cycle without hanging", () => {
     const loop = [o("a/x", { dependsOn: ["a/y"] }), o("a/y", { dependsOn: ["a/x"] })];
     expect(layout(loop).columns.flat()).toHaveLength(2);

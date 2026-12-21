@@ -40,6 +40,25 @@ import { HtmlCodeBlock } from "./HtmlCodeBlock";
 import { MarkdownCodeBlock } from "./MarkdownCodeBlock";
 import { isMarkdownLanguage, repairMarkdownFences } from "./markdownFences";
 import { remarkAlerts, type MdNode } from "./markdownExtensions";
+import { parseQueryClauses } from "../../../shared/search-query";
+export const ExcerptSearch = createContext<string | undefined>(undefined);
+
+// Keep the large-block cap and full-text action. Reveal context omitted between the excerpts.
+function hiddenMatch(raw: RawBlock, query?: string) {
+  if (!query) return "";
+  const shown = (raw.head + "\n" + raw.tail).toLowerCase();
+  const source = raw.raw.toLowerCase();
+  let first = Infinity;
+  for (const term of parseQueryClauses(query).flat()) {
+    const lower = term.toLowerCase();
+    if (shown.includes(lower)) continue;
+    const at = source.indexOf(lower);
+    if (at >= 0) first = Math.min(first, at);
+  }
+  return Number.isFinite(first)
+    ? "…" + raw.raw.slice(Math.max(0, first - 120), first + 280) + "…\n"
+    : "";
+}
 const MarkdownSource = createContext("");
 const DiagramSlot = createContext("");
 const RawBlocksContext = createContext<{
@@ -107,6 +126,7 @@ const fenceLanguage = (classes?: string) => /(?:^|\s)language-(\S+)/.exec(classe
 export function CodeBlock({ children, node, ...rest }: PreProps & ExtraProps) {
   const pre = useRef<HTMLPreElement>(null);
   const rawCtx = useContext(RawBlocksContext);
+  const query = useContext(ExcerptSearch);
   const text = useContext(MarkdownSource);
   const lang = isValidElement<{ className?: string }>(children)
     ? fenceLanguage(children.props.className)
@@ -124,6 +144,7 @@ export function CodeBlock({ children, node, ...rest }: PreProps & ExtraProps) {
               <code className={className}>
                 {raw.head}
                 {"\n"}
+                {hiddenMatch(raw, query)}
                 {openRaw ? (
                   <button
                     type="button"

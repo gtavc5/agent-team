@@ -198,6 +198,13 @@ it.each(viewports)(
         .map((animation) => animation.finished),
     );
     const loadingBar = bounds(toolbar);
+    const indicator = changes.getByRole("status", { name: "Loading changes" }).element();
+    const preview = indicator.parentElement!;
+    const frame = box(preview);
+    const mark = box(indicator);
+    expect(Math.abs(mark.left + mark.width / 2 - frame.left - frame.width / 2)).toBeLessThan(1);
+    expect(Math.abs(mark.top + mark.height / 2 - frame.top - frame.height / 2)).toBeLessThan(1);
+    expect(indicator.textContent).toBe("");
     const subtitle = get(".side-panel-sub", changes.element());
     const firstAction = changes.getByRole("button").first().element();
     expect(subtitle.scrollWidth).toBeGreaterThan(subtitle.clientWidth);
@@ -206,6 +213,7 @@ it.each(viewports)(
     const diffFileRow = { path: "src/a.ts", status: "modified", added: 1, removed: 7 } as const;
     changesReply.resolve(jsonReply(changesAt("/repo", [diffFileRow])));
     await expect.poll(() => changesPanel.querySelector(".changes-head")).not.toBeNull();
+    await Promise.all(preview.getAnimations().map((animation) => animation.finished));
     const probed =
       ".fp-path, .fp-bar .change-count, .changes-head, .change-folder, .change-entry, .change-folder .bn-caret";
     // Font swaps naturally change inline glyph widths (e.g. .change-count vs .fp-path);
@@ -264,6 +272,10 @@ it.each(viewports)(
     } finally {
       document.removeEventListener("transitionrun", onTransition);
     }
+    const linked = board.getByRole("complementary", { name: "Priority clarity" });
+    await expect.element(linked).toBeVisible();
+    await escape();
+    await expect.element(linked).not.toBeInTheDocument();
     await expect.element(board.getByPlaceholder("Search objectives…")).toBeVisible();
     const search = box(board.getByPlaceholder("Search objectives…").element());
     const views = box(board.getByRole("group", { name: "View" }).element());
@@ -328,7 +340,7 @@ it.each(viewports)(
     expect(hits(boardRail.element())).toBe(true);
     await expect.element(board).not.toBeInTheDocument();
     await boardRail.click();
-    await board.getByRole("button", { name: /Priority clarity/ }).click();
+    await expect.element(linked).toBeVisible();
     await board.getByRole("button", { name: longText, exact: true }).click();
     await expect.element(board).not.toBeInTheDocument();
     await expect.element(filesRail).toBeVisible();

@@ -5,7 +5,7 @@ import { execFileSync } from "child_process";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { changes, fileDiff, NotARepository } from "../../src/repo/diff";
+import { changes, localChanges, fileDiff, NotARepository } from "../../src/repo/diff";
 
 const dirs: string[] = [];
 let shared: ReturnType<typeof repo>;
@@ -121,4 +121,24 @@ describe("a branch's changes", () => {
     dirs.push(outside);
     await expect(changes(outside)).rejects.toBeInstanceOf(NotARepository);
   });
+});
+
+it("separates index and working tree versions of the same file, renames and new files", async () => {
+  const { work, git } = repo();
+  git(work, "add", "a.txt");
+  git(work, "mv", "b.txt", "new name.txt");
+  fs.appendFileSync(path.join(work, "a.txt"), "unstaged\n");
+  const local = await localChanges(work);
+  expect(local.staged).toEqual([
+    { path: "a.txt", status: "modified", added: 1, removed: 1 },
+    { path: "new name.txt", oldPath: "b.txt", status: "renamed", added: 0, removed: 0 },
+  ]);
+  expect(local.unstaged).toEqual([{ path: "a.txt", status: "modified", added: 1, removed: 0 }]);
+  expect(local.untracked).toEqual([{ path: "f.txt", status: "untracked", added: 3, removed: 0 }]);
+  const read = async (scope: "staged" | "unstaged" | "untracked") =>
+    (await fileDiff(work, local[scope][0], "", scope)).diff;
+  expect(await read("staged")).toContain("+line four");
+  expect(await read("staged")).not.toContain("+unstaged");
+  expect(await read("unstaged")).toContain("+unstaged");
+  expect(await read("untracked")).toContain("+one");
 });

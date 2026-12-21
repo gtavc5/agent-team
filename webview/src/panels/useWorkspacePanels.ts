@@ -199,6 +199,7 @@ export function useWorkspacePanels({
     hidePanelOnPhone,
     railItems,
     fileScope,
+    explicitOpen: fileSeq.current,
     files,
     showFile,
     keepFile,

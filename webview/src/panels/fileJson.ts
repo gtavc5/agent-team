@@ -36,18 +36,18 @@ export function readFileJson<T>(url: string, done: (r: FileResponse<T>) => void)
   };
 }
 
-export function useFileJson(url: string | null, revision: number) {
+export function useFileJson<T = FileView>(url: string | null, revision: number) {
   const [state, setState] = useState<{
     url: string;
     revision: number;
-    result: FileResponse<FileView>;
+    result: FileResponse<T>;
   }>();
-  useEffect(
-    () =>
-      url
-        ? readFileJson<FileView>(url, (result) => setState({ url, revision, result }))
-        : undefined,
-    [url, revision],
-  );
+  useEffect(() => {
+    if (!url) {
+      setState(undefined);
+      return;
+    }
+    return readFileJson<T>(url, (result) => setState({ url, revision, result }));
+  }, [url, revision]);
   return state?.url === url && state.revision === revision ? state.result : null;
 }

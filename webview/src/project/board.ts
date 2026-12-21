@@ -8,6 +8,36 @@ export function isBroken(o: Objective | BrokenObjective): o is BrokenObjective {
   return "error" in o;
 }
 
+export function primaryObjectiveId(
+  sessionId: string,
+  objectives: Array<Objective | { id: string; error: string }>,
+): string | null {
+  let best: { id: string; rank: number } | null = null;
+  for (const o of objectives) {
+    if ("error" in o) continue;
+    const states = o.tasks.filter((t) => t.session === sessionId).map((t) => t.state);
+    const hasLiveTask = states.some((s) => s !== "done" && s !== "dropped");
+    const linked = o.archived
+      ? o.sessions.includes(sessionId) || states.length > 0
+      : o.sessions.includes(sessionId) || hasLiveTask;
+    if (!linked) continue;
+    let rank: number;
+    if (o.archived) {
+      rank = 6;
+    } else if (states.includes("doing")) {
+      rank = o.status === "active" ? 0 : 1;
+    } else if (states.includes("review") || states.includes("todo")) {
+      rank = o.status === "active" ? 2 : 3;
+    } else if (o.sessions.includes(sessionId) && (o.status === "active" || o.status === "later")) {
+      rank = 4;
+    } else {
+      rank = 5;
+    }
+    if (!best || rank < best.rank) best = { id: o.id, rank };
+  }
+  return best?.id ?? null;
+}
+
 export interface Relations {
   // Prerequisites not done yet.
   blockedBy: string[];

@@ -28,6 +28,10 @@ export function panelWidth(kind: "list" | "wide", width: number | null) {
   return `clamp(${PANEL_MIN_WIDTH}px, ${preferred}, 100% - ${MIN_CHAT_WIDTH}px - 2 * var(--float-inset))`;
 }
 
+export function PanelSpinner({ label }: { label: string }) {
+  return <span className="spinner panel-spinner" role="status" aria-label={label} />;
+}
+
 export function SidePanel({
   title,
   subtitle,
