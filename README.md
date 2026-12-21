@@ -16,6 +16,7 @@ git clone https://github.com/nzh10/agent-team.git && cd agent-team
 - **Missing a prerequisite?** Run `./scripts/setup-prereqs.sh --install` again after running any OS package command it prints, then log in to your model provider (`pi` or `npx codex login`).
 - **Linux headless/SSH:** run `loginctl enable-linger "$USER"` so the service stays up after logout.
 - **Exposing beyond localhost:** keep authentication enabled and put YAAT behind TLS—agents have filesystem access as the service user.
+- **Voice input** requires HTTPS unless you open YAAT on the same device using `http://localhost:9800` or `http://127.0.0.1:9800`.
 
 ## Everyday commands
 

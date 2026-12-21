@@ -40,6 +40,7 @@ it("switches the active session into a live preview and waits for drafts before 
     await input.fill("");
     await input.blur();
     const picker = page.waitForEvent("filechooser");
+    await page.getByRole("button", { name: "Selection mode" }).click({ button: "right" });
     await page.getByRole("button", { name: "Attach files" }).click();
     const chooser = await picker;
     const latest = build(3);

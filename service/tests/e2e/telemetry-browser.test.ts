@@ -401,6 +401,7 @@ it("keeps drafts after login expires and saves debug snapshots only on explicit 
 
       const bytes = Buffer.from("incomplete image");
       const chooser = page.waitForEvent("filechooser");
+      await page.getByRole("button", { name: "Selection mode" }).click({ button: "right" });
       await page.getByRole("button", { name: "Attach files", exact: true }).click();
       await (await chooser).setFiles({ name: "截图.webp", mimeType: "image/webp", buffer: bytes });
       const upload = page.waitForResponse(origin + "/upload");

@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="30" height="30" viewBox="0 0 64 64" role="img" aria-label="Revise" color="#e06c75" fill="currentColor">
+  <path opacity=".74" d="M15 60 Q22 52 16 48 Q10 44 11.5 36 Q9 46 2 46 C6 41 1 27 14 30 Q18 25 23 24 Q24 18 29 18 Q32 18 34 22 Q28 19 27 24 Q38 25 39 35 L36 34 Q36.5 37 39.5 40 Q40.6 41 38 42 Q39 43.6 37.4 44 C34.5 44.4 35 47 37.8 46.8 Q37.5 51.5 31 50 L31 60 Z"/>
+  <g transform="rotate(9 53 21)">
+    <path d="M49 7.4a5 5 0 0 1 10 0l-1.85 19.4a3.17 3.17 0 0 1-6.3 0Z"/>
+    <circle cx="54" cy="37.5" r="4.1"/>
+  </g>
+</svg>

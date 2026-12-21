@@ -1,0 +1,76 @@
+.btn-pick-toggle {
+  position: relative;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+.btn-pick-toggle::before {
+  content: "";
+  position: absolute;
+  left: 4px;
+  top: 4px;
+  border: 2.5px solid transparent;
+  border-top-color: currentColor;
+  border-left-color: currentColor;
+  opacity: 0.74;
+}
+.input-row .btn-pick-toggle:is([aria-expanded="true"], [aria-pressed="true"]) {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+}
+.pick-toggle-badge {
+  position: absolute;
+  top: 0;
+  right: 0;
+  min-width: 15px;
+  padding-inline: 3px;
+  border-radius: 999px;
+  background: var(--accent-text);
+  color: var(--bg-primary);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 15px;
+  pointer-events: none;
+}
+.pen-tools-popup {
+  position: fixed;
+  z-index: calc(var(--z-modal) - 1);
+  transform-origin: bottom left;
+  min-width: 184px;
+  max-width: calc(100vw - 16px);
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  & button {
+    display: flex;
+    align-items: center;
+    min-height: 44px;
+    width: 100%;
+    gap: 10px;
+    padding: 0 12px;
+    border-radius: var(--popup-item-radius);
+    color: var(--text-primary);
+    font-size: var(--fs-name);
+    & .icon {
+      color: var(--text-secondary);
+    }
+    &:is(:focus-visible, [data-armed]) {
+      color: var(--accent-text);
+      background: var(--accent-soft);
+      & .icon {
+        color: inherit;
+      }
+    }
+    @media (hover: hover) {
+      &:hover:not(:disabled) {
+        background: var(--bg-hover);
+      }
+    }
+  }
+}
+
+/* A dismissed tool menu should leave the slash command draft intact. */
+.input-area:has(.btn-pick-toggle[aria-expanded="true"]) :is(.command-popup, .mention-popup) {
+  display: none;
+}

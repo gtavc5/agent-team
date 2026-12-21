@@ -3,7 +3,7 @@ import TurndownService from "turndown";
 const turndown = new TurndownService({ headingStyle: "atx", codeBlockStyle: "fenced" });
 // Text copies as it reads: a path keeps its underscores and backslashes.
 turndown.escape = (text) => text;
-function fencedCode(text: string, lang = "") {
+export function fencedCode(text: string, lang = "") {
   const longest = (text.match(/`+/g) ?? []).reduce((n, run) => Math.max(n, run.length), 0);
   const fence = "`".repeat(Math.max(3, longest + 1));
   return `${fence}${lang}\n${text}\n${fence}`;
@@ -81,11 +81,32 @@ export function codeText(code: Element): string {
 }
 
 // Drawn with user-select: none; Chrome still puts them in a selection's range.
-const UNSELECTABLE =
-  ".copy-btn, .md-heading-anchor, .code-card-bar, .message-actions, .step-header, .subagent-header";
+export const MARKDOWN_CHROME = ".copy-btn, .md-heading-anchor, .code-card-bar, .message-actions";
+const UNSELECTABLE = MARKDOWN_CHROME + ", .step-header, .subagent-header";
 
 function codeAround(node: Node): Element | null {
   return (node instanceof Element ? node : node.parentElement)?.closest("pre, code") ?? null;
+}
+
+export function cloneSelection(range: Range) {
+  const fragment = range.cloneContents();
+  // cloneContents copies attributes even on partially selected ancestors.
+  // Only complete cards may substitute their original source for visible text.
+  for (const [boundary, edge] of [
+    [range.startContainer, "firstChild"],
+    [range.endContainer, "lastChild"],
+  ] as const) {
+    let clone: Node | null = fragment;
+    for (
+      let node = boundary;
+      node !== range.commonAncestorContainer && clone;
+      node = node.parentNode!
+    ) {
+      clone = clone[edge];
+      if (clone instanceof Element) clone.removeAttribute("data-code-source");
+    }
+  }
+  return fragment;
 }
 
 // The selection as markdown, or as plain text when it is all one piece of
@@ -101,24 +122,7 @@ function selectionText(): string | null {
   }
   const div = document.createElement("div");
   for (const range of ranges) {
-    const fragment = range.cloneContents();
-    // cloneContents copies attributes even on partially selected ancestors.
-    // Only complete cards may substitute their original source for visible text.
-    for (const [boundary, edge] of [
-      [range.startContainer, "firstChild"],
-      [range.endContainer, "lastChild"],
-    ] as const) {
-      let clone: Node | null = fragment;
-      for (
-        let node = boundary;
-        node !== range.commonAncestorContainer && clone;
-        node = node.parentNode!
-      ) {
-        clone = clone[edge];
-        if (clone instanceof Element) clone.removeAttribute("data-code-source");
-      }
-    }
-    div.appendChild(fragment);
+    div.appendChild(cloneSelection(range));
   }
   for (const el of div.querySelectorAll(UNSELECTABLE)) el.remove();
   const around = ranges.map((range) => codeAround(range.commonAncestorContainer));

@@ -18,7 +18,7 @@ export function SidebarPopover({
   triggerClass?: string;
   className: string;
   hint?: string;
-  children: ReactNode;
+  children: ReactNode | ((open: boolean) => ReactNode);
 }) {
   const id = useId();
   const [open, setOpen] = useState(false);
@@ -78,7 +78,7 @@ export function SidebarPopover({
               <Icon name="close" />
             </button>
           </header>
-          {children}
+          {typeof children === "function" ? children(open) : children}
         </section>,
         document.body,
       )}

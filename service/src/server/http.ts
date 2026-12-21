@@ -2,6 +2,7 @@ import * as crypto from "crypto";
 import { detectImageExt } from "../storage/image";
 import { json, readBody, readJson } from "./http/response";
 import { HtmlPreviews } from "./http/html-previews";
+import { VoiceRoutes } from "./http/voice";
 import { yaatLayout, ensurePrivateDir } from "../storage/layout";
 import { StreamSizeLimit, writeAtomicStream } from "../storage/atomic-write";
 import * as fs from "fs";
@@ -84,6 +85,7 @@ export class HttpHandler {
       undefined,
     private previews = new Previews(),
     private workspacesOf: () => WorkspaceMatchInfo[] = () => [],
+    private voice = new VoiceRoutes(baseDir),
   ) {
     this.assets = new Assets(webDir);
     this.htmlPreviews = new HtmlPreviews(
@@ -217,6 +219,9 @@ export class HttpHandler {
           previews,
         });
       }
+      if (pathname === "/api/voice/status" || pathname === "/api/transcribe")
+        return await this.voice.handle(req, res, pathname, url.searchParams);
+
       if (pathname === "/api/html-previews" || pathname.startsWith("/api/html-previews/"))
         return this.htmlPreviews.handle(req, res, pathname);
 

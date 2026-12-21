@@ -39,6 +39,7 @@ import { DeployControl, type DeployTarget } from "./deploy-control";
 import { serviceReport } from "./diagnostics";
 import { HttpHandler } from "./http";
 import { Previews } from "./http/previews";
+import { VoiceRoutes } from "./http/voice";
 import { ModelCatalog, type ModelDiscoverySnapshot } from "./model-discovery";
 import { ServerQuotaService } from "./quota-service";
 import { RateLimitRetryScheduler } from "./retry-scheduler";
@@ -365,6 +366,7 @@ export class Server {
           hostId: w.hostId,
           archived: w.isArchived,
         })),
+      new VoiceRoutes(baseDir, (id) => this.registry.any(id)),
     );
     this.httpServer = http.createServer((req, res) => this.http.handle(req, res));
     this.wss = new WebSocketServer({

@@ -1,4 +1,6 @@
 import {
+  lazy,
+  Suspense,
   memo,
   useCallback,
   useEffect,
@@ -36,10 +38,13 @@ import { AgentAvatar, Avatar } from "../workspace/avatar";
 import { shortModel } from "../workspace/models";
 import { AsideComposerBar, useAsideScope } from "./AsideComposerBar";
 import { AsideModelList } from "./AsideModelList";
+import { PenTools } from "./PenTools";
 import { SchedulePopover } from "./SchedulePopover";
 import { StopControl } from "./StopControl";
 import type { ComposerDraftStore, ComposerDraftTarget } from "./draftStore";
 import { useComposerDraftState } from "./useComposerDraft";
+
+const CaptureTools = lazy(() => import("./CaptureTools"));
 
 const SCHEDULE_COMMAND: CommandInfo = {
   name: "schedule",
@@ -70,6 +75,8 @@ function chooseSuggestion<T extends { name: string }>(
 }
 
 export interface ChatComposerProps {
+  messagesContainerRef: RefObject<HTMLDivElement | null>;
+  onNotice: (text: string) => void;
   workspace: Workspace;
   draftStore: ComposerDraftStore;
   projectSealed: boolean;
@@ -103,6 +110,8 @@ type MentionCandidate = {
 
 export const ChatComposer = memo(function ChatComposer({
   workspace,
+  messagesContainerRef,
+  onNotice,
   draftStore,
   projectSealed,
   showJumpToLatest,
@@ -125,6 +134,7 @@ export const ChatComposer = memo(function ChatComposer({
     quotedMsg,
     target: draftTarget,
     attachments,
+    annotations,
     targetOverride,
     mentionTarget,
     hasInput,
@@ -162,6 +172,9 @@ export const ChatComposer = memo(function ChatComposer({
     handleSend,
   } = draftStore;
 
+  const [activation, setActivation] = useState<{ kind: "pen" | "mic"; ws: string } | null>(null);
+  const [capturing, setCapturing] = useState(false);
+  const [picking, setPicking] = useState(false);
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const [mentionIdx, setMentionIdx] = useState(0);
   const [asideInviting, setAsideInviting] = useState(false);
@@ -340,7 +353,7 @@ export const ChatComposer = memo(function ChatComposer({
       openSchedule("command")
     )
       return;
-    if (draftTarget) void handleSend(draftTarget);
+    if (draftTarget) void handleSend(draftTarget, targetAgent?.id);
   };
 
   const applyMention = useCallback(
@@ -366,7 +379,9 @@ export const ChatComposer = memo(function ChatComposer({
 
   const hasDraftPicks =
     !isDraftAside || (asideScope?.kind === "draft" && asideScope.picks.length > 0);
-  const canSend = (hasInput || (!inAsideScope && attachments.length > 0)) && hasDraftPicks;
+  const canSend =
+    (hasInput || (!inAsideScope && (annotations.length > 0 || attachments.length > 0))) &&
+    hasDraftPicks;
   const showPrimary = !targetBusy || canSend || sending || uploading;
   const primaryLabel = uploading ? "Uploading..." : targetBusy ? "Queue" : "Send";
 
@@ -640,6 +655,25 @@ export const ChatComposer = memo(function ChatComposer({
           })}
         </div>
       )}
+      {(activation || annotations.length > 0) && (
+        <Suspense fallback={<span data-ui-busy="" />}>
+          <CaptureTools
+            {...{
+              workspace,
+              draftStore,
+              messagesContainerRef,
+              activation,
+              onNotice,
+              setCapturing,
+              setPicking,
+              annotations,
+              targetBusy,
+            }}
+            disabled={!hasAgents || projectSealed || uploading || sending}
+            inAside={inAsideScope}
+          />
+        </Suspense>
+      )}
       <ExtensionUi
         workspace={stopTargetWs}
         ui={extensionUi}
@@ -777,34 +811,30 @@ export const ChatComposer = memo(function ChatComposer({
             </div>
           </div>
         )}
-        <div className="input-row">
+        <div className={capturing ? "input-row voice-hidden" : "input-row"}>
           {!inAsideScope && (
             <>
               <input ref={fileInputRef} type="file" multiple hidden onChange={handleFileSelect} />
-              <button
-                className="btn-attach"
-                onClick={() => {
-                  filePickerTarget.current = draftTarget;
-                  fileInputRef.current?.click();
-                }}
-                disabled={!hasAgents || projectSealed}
-                title="Attach files"
-                aria-label="Attach files"
-              >
-                <Icon name="attach" />
-              </button>
+              <PenTools
+                key={workspace.id}
+                active={picking}
+                count={annotations.length}
+                disabled={projectSealed || capturing}
+                onPick={() => setActivation({ kind: "pen", ws: workspace.id })}
+                onAttach={
+                  hasAgents
+                    ? () => {
+                        const input = fileInputRef.current;
+                        filePickerTarget.current = draftTarget;
+                        input?.click();
+                        dismissSuggestions();
+                        return input;
+                      }
+                    : undefined
+                }
+                onSchedule={scheduleAvailable ? () => openSchedule("button") : undefined}
+              />
             </>
-          )}
-          {scheduleAvailable && (
-            <button
-              type="button"
-              className="btn-schedule"
-              onClick={() => openSchedule("button")}
-              title="Schedule a message (/schedule)"
-              aria-label="Schedule a message"
-            >
-              <Icon name="clock" />
-            </button>
           )}
           <textarea
             ref={textareaRef}
@@ -852,6 +882,18 @@ export const ChatComposer = memo(function ChatComposer({
             }
             rows={1}
           />
+          {!inAsideScope && (
+            <button
+              type="button"
+              className="composer-tool btn-voice"
+              disabled={!hasAgents || projectSealed || sending || uploading}
+              title="Voice input"
+              aria-label="Voice input"
+              onClick={() => setActivation({ kind: "mic", ws: workspace.id })}
+            >
+              <Icon name="mic" />
+            </button>
+          )}
           {!!visibleSchedules?.length && (
             <SchedulePopover
               key={`schedules:${workspace.id}`}

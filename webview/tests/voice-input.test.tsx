@@ -1,0 +1,111 @@
+import { act, renderHook } from "@testing-library/react";
+import { afterEach, expect, it } from "vitest";
+import {
+  appendTranscriptToDraft,
+  useVoiceRecorder,
+  voiceRequest,
+  voiceDestination,
+} from "../src/composer/useVoiceRecorder";
+import { formatElapsed } from "../src/composer/VoiceRecorder";
+import { saveVoiceKey, selectVoiceVendor, voiceVendor } from "../src/ui/voice";
+
+afterEach(() => localStorage.clear());
+
+it("keeps spoken punctuation and existing line breaks when appending to a draft", () => {
+  expect(appendTranscriptToDraft("看一下", " Mermaid 图 ")).toBe("看一下 Mermaid 图");
+  expect(appendTranscriptToDraft("先修这个。", "然后跑测试")).toBe("先修这个。然后跑测试");
+  expect(appendTranscriptToDraft("first\n", "second")).toBe("first\nsecond");
+  expect(formatElapsed(65)).toBe("1:05");
+});
+
+it.each(["qwen", "gemini"] as const)(
+  "points to Voice settings before requesting the microphone for %s without a key",
+  (vendor) => {
+    selectVoiceVendor(vendor);
+    const { result } = renderHook(() =>
+      useVoiceRecorder({
+        workspaceId: "a",
+        workspaces: [{ id: "a" }],
+        onTranscript: () => {
+          throw new Error("Unexpected transcription");
+        },
+      }),
+    );
+    act(() => result.current.start());
+    expect(result.current.error).toMatch(/#.*Voice/);
+    expect(result.current.isBusy()).toBe(false);
+    expect(result.current.canRetry).toBe(false);
+    act(() => result.current.dismissError());
+    expect(result.current.error).toBeNull();
+  },
+);
+
+it("binds each clip to its original provider through cancellation and key rotation", () => {
+  const url = "https://example.test/preview/abc12345/?ws=other";
+  const clip = {
+    workspaceId: "a&b",
+    blob: new Blob([], { type: "audio/mp4" }),
+    durationMs: 1234,
+    mode: "draft" as const,
+    vendor: voiceVendor(),
+  };
+  const control = new AbortController();
+  const serverKey = voiceRequest(clip, control.signal, url);
+  expect(new URL(serverKey.url).searchParams.get("vendor")).toBe("deepseek");
+  expect(serverKey.headers.has("X-Voice-Api-Key")).toBe(false);
+
+  selectVoiceVendor("gemini");
+  const clientClip = { ...clip, vendor: voiceVendor() };
+  const first = crypto.randomUUID();
+  saveVoiceKey("gemini", first);
+  const request = voiceRequest(clientClip, control.signal, url);
+  expect(request.url).toBe(
+    "https://example.test/preview/abc12345/api/transcribe?ws=a%26b&vendor=gemini",
+  );
+  expect(request.headers.get("X-Voice-Api-Key")).toBe(first);
+  expect(request.headers.get("X-Voice-Duration-Ms")).toBe("1234");
+  expect(request.headers.get("Content-Type")).toBe("audio/mp4");
+  expect(request.redirect).toBe("error");
+  expect(request.mode).toBe("same-origin");
+  control.abort();
+  expect(request.signal.aborted).toBe(true);
+
+  selectVoiceVendor("qwen");
+  saveVoiceKey("qwen", crypto.randomUUID());
+  const rotated = crypto.randomUUID();
+  saveVoiceKey("gemini", rotated);
+  const retry = voiceRequest(clientClip, new AbortController().signal, url);
+  expect(retry.url).toBe(request.url);
+  expect(retry.headers.get("X-Voice-Api-Key")).toBe(rotated);
+  expect(retry.signal.aborted).toBe(false);
+  saveVoiceKey("gemini", "");
+  expect(() => voiceRequest(clientClip, new AbortController().signal, url)).toThrow(/Voice/);
+});
+
+it("routes a late result only to its original workspace and never sends when the target is no longer active", () => {
+  const request = new AbortController();
+  const clip = { workspaceId: "a", mode: "send" as const };
+  const target = { workspaceId: "a", workspaces: [{ id: "a" }, { id: "b" }] };
+  const deliver = () => voiceDestination(clip, request.signal, target);
+  expect(deliver()).toEqual(clip);
+  target.workspaceId = "b";
+  expect(deliver()).toEqual({ workspaceId: "a", mode: "draft" });
+  target.workspaces.shift();
+  expect(deliver()).toBeNull();
+  target.workspaces.push({ id: "a" });
+  target.workspaceId = "a";
+  request.abort();
+  expect(deliver()).toBeNull();
+});
+
+it("keeps late dock sends and retries out of unrelated editor drafts", () => {
+  const selection = Symbol();
+  const clip = { workspaceId: "a", mode: "send" as const, sendRevision: selection };
+  const target = { workspaceId: "a", workspaces: [{ id: "a" }] };
+  const signal = new AbortController().signal;
+  const resolve = (revision: number | symbol) =>
+    voiceDestination(clip, signal, { ...target, sendRevision: () => revision })?.mode;
+  expect(resolve(selection)).toBe("send");
+  expect(resolve(1)).toBe("draft");
+  expect(resolve(Symbol())).toBe("draft");
+});

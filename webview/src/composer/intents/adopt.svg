@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="30" height="30" viewBox="0 0 64 64" role="img" aria-label="Adopt" color="#98c379" fill="currentColor">
+  <path opacity=".74" d="M15 60 Q20 52 15.5 48 Q10 44 11.5 36 Q10 46 2 47 C6 41 2 26 14.5 29.5 Q17 26 21 25 Q20 18 25 18 Q28 18 30 21 Q24 19 25 24 Q37 25 39 38 L36 37 Q36 40 39 43 Q41 45 37.5 45 C36 51 34 52 29 51 L31 60 Z"/>
+  <path d="M35.5 16 L45.5 28.3 L59 5.6" stroke="currentColor" stroke-width="8.1" stroke-linejoin="round" stroke-linecap="round" fill="none"/>
+</svg>

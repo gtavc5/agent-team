@@ -3,9 +3,11 @@
 export const fastFiles = {
   service: [
     "tests/snap/{snap,broadcast,lifecycle}.test.ts",
-    "tests/unit/{browser-startup,queue-cancel-restore,deterministic-process-exit,project-dispatch}.test.ts",
+    "tests/unit/{browser-startup,queue-cancel-restore,deterministic-process-exit,project-dispatch,voice}.test.ts",
   ],
-  webview: ["tests/{queue-cancel-restore,queue-journey,liveness,transcript-recording}.test.tsx"],
+  webview: [
+    "tests/{queue-cancel-restore,queue-journey,multi-select,voice-input,liveness,transcript-recording}.test.tsx",
+  ],
 };
 
 export const mixedFiles = {

@@ -355,6 +355,8 @@ const TOOL_PAYLOAD_SELECTOR = [
 // system items follow it.
 export function trimmedHtml(maxMessages = 3): string {
   const clone = document.documentElement.cloneNode(true) as HTMLElement;
+  for (const field of clone.querySelectorAll('input[type="password"], input[type="hidden"]'))
+    field.remove();
   for (const block of clone.querySelectorAll("[data-code-source]"))
     block.removeAttribute("data-code-source");
   for (const frame of clone.querySelectorAll("iframe")) {

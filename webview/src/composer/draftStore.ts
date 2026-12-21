@@ -1,3 +1,4 @@
+import type { PickItem } from "./multiSelect";
 import type { RefObject } from "react";
 import { sameLogicalModel } from "../../../shared/models";
 import { canRestoreQueuedDraft } from "../../../shared/queued-draft";
@@ -72,6 +73,7 @@ export type AsideScope =
 export type ComposerDraftSnapshot = {
   quotedMsg: QuotedComposerMessage | null;
   target: ComposerDraftTarget | null;
+  annotations: PickItem[];
   attachments: PendingAttachment[];
   targetOverride: string | null;
   mentionTarget: string | null;
@@ -117,11 +119,18 @@ export type ComposerDraftContext = {
 type ComposerDraft = {
   text: string;
   quote: QuotedComposerMessage | null;
+  annotations: PickItem[];
   attachments: PendingAttachment[];
   target: string | null;
 };
 type VersionedDraft = ComposerDraft & { revision: number };
-const EMPTY_DRAFT: ComposerDraft = { text: "", quote: null, attachments: [], target: null };
+const EMPTY_DRAFT: ComposerDraft = {
+  text: "",
+  quote: null,
+  annotations: [],
+  attachments: [],
+  target: null,
+};
 
 function asideDraftKey(asideId: string): string {
   return `aside:${asideId}`;
@@ -207,6 +216,7 @@ function sameDraft(a: ComposerDraft, b: ComposerDraft): boolean {
     a.text === b.text &&
     a.target === b.target &&
     a.quote === b.quote &&
+    a.annotations === b.annotations &&
     a.attachments.length === b.attachments.length &&
     a.attachments.every((attachment, index) => attachment === b.attachments[index])
   );
@@ -296,6 +306,7 @@ export class ComposerDraftStore {
     return {
       target: this.snapshotTarget,
       quotedMsg: inAside ? this.visibleDraft.quote : (this.activeQuote ?? this.visibleDraft.quote),
+      annotations: this.visibleDraft.annotations,
       attachments: this.visibleDraft.attachments,
       targetOverride: this.visibleDraft.target,
       mentionTarget: this.visibleDraft.text.match(/(?:^|\s)@(\S+)/)?.[1] ?? null,
@@ -316,6 +327,7 @@ export class ComposerDraftStore {
     if (
       next.target === previous.target &&
       next.quotedMsg === previous.quotedMsg &&
+      next.annotations === previous.annotations &&
       next.attachments === previous.attachments &&
       next.targetOverride === previous.targetOverride &&
       next.mentionTarget === previous.mentionTarget &&
@@ -702,7 +714,8 @@ export class ComposerDraftStore {
     if (this.activeQuote || this.recoveredDrafts.size || this.textareaRef.current?.value)
       return "draft";
     for (const draft of this.drafts.values()) {
-      if (draft.text || draft.quote || draft.attachments.length) return "draft";
+      if (draft.text || draft.quote || draft.annotations.length || draft.attachments.length)
+        return "draft";
     }
     for (const picks of this.draftPicksByAnchor.values()) if (picks.length) return "draft";
     return null;
@@ -715,6 +728,7 @@ export class ComposerDraftStore {
       this.activeQuote ||
       draft?.text.trim() ||
       draft?.quote ||
+      draft?.annotations.length ||
       draft?.attachments.length ||
       scopedDraft?.text.trim() ||
       scopedDraft?.quote
@@ -745,6 +759,7 @@ export class ComposerDraftStore {
       const recovered: ComposerDraft = {
         text,
         quote: cancelled.quote ? fromWireQuote(cancelled.quote) : null,
+        annotations: [],
         attachments: [
           ...(cancelled.images ?? []).map((uploaded): PendingAttachment => ({
             kind: "image",
@@ -775,10 +790,73 @@ export class ComposerDraftStore {
     });
   };
 
-  handleSend = async ({
-    workspaceId: wsId,
-    key: targetKey,
-  }: ComposerDraftTarget): Promise<void> => {
+  revisionFor = (key: string) => this.drafts.get(key)?.revision ?? 0;
+
+  textFor = (key: string) => this.captureDraft(key).text;
+
+  appendTranscript = (wsId: string, text: string) => {
+    this.applyDraft(wsId, { ...this.captureDraft(wsId), text });
+    this.publishSnapshot();
+  };
+
+  attachAnnotations = (wsId: string, annotations: PickItem[], text = this.textFor(wsId)) => {
+    this.applyDraft(wsId, { ...this.captureDraft(wsId), annotations, text });
+    this.publishSnapshot();
+  };
+
+  // Dock sends are independent of the editor's text, quote and attachments.
+  sendAnnotations = async (
+    wsId: string,
+    {
+      picks,
+      note,
+      recipientToken,
+      replacedPicks,
+    }: {
+      picks: PickItem[];
+      note: string;
+      recipientToken?: string;
+      replacedPicks: PickItem[];
+    },
+  ) => {
+    const { sealed, selectedWsId, sendMessage, showError } = this.context;
+    if (sealed || this.sending || this.activeDraftKey() !== wsId || selectedWsId.current !== wsId)
+      return false;
+    this.sending = true;
+    this.publishSnapshot();
+    try {
+      const { prepareAnnotations } = await import("./annotationSend");
+      const { text, images } = await prepareAnnotations(picks, note, recipientToken);
+      const result = await sendMessage(
+        wsId,
+        text,
+        undefined,
+        images.length ? images : undefined,
+        undefined,
+        "composer",
+      );
+      if (result === "rejected" || result === "not_sent") return false;
+      const current = this.drafts.get(wsId);
+      if (current?.annotations.some((p) => replacedPicks.includes(p))) {
+        this.storeDraft(wsId, {
+          ...current,
+          annotations: current.annotations.filter((p) => !replacedPicks.includes(p)),
+        });
+      }
+      return true;
+    } catch (error) {
+      showError(error instanceof Error ? error.message : "Selection send failed.");
+      return false;
+    } finally {
+      this.sending = false;
+      this.publishSnapshot();
+    }
+  };
+
+  handleSend = async (
+    { workspaceId: wsId, key: targetKey }: ComposerDraftTarget,
+    recipient?: string,
+  ): Promise<void> => {
     const { sealed, sendMessage, showError, selectedWsId } = this.context;
     if (
       this.activeDraftKey() !== targetKey ||
@@ -980,8 +1058,8 @@ export class ComposerDraftStore {
       return;
     }
     const submitted = this.captureDraft(wsId);
-    const text = submitted.text.trim();
-    if (!text && !submitted.attachments.length) return;
+    let text = submitted.text.trim();
+    if (!text && !submitted.attachments.length && !submitted.annotations.length) return;
     const pickedQuote = this.activeQuote;
     const quote = pickedQuote ?? submitted.quote;
     this.sending = true;
@@ -989,7 +1067,7 @@ export class ComposerDraftStore {
     try {
       const images: MessageAttachment[] = [];
       const files: MessageAttachment[] = [];
-      if (submitted.attachments.length) {
+      if (submitted.attachments.length || submitted.annotations.length) {
         this.uploading = true;
         this.publishSnapshot();
         try {
@@ -1008,6 +1086,12 @@ export class ComposerDraftStore {
             if (entry.status === "rejected") throw entry.reason;
             if (entry.value.kind === "image") images.push(entry.value.value);
             else files.push(entry.value.value);
+          }
+          if (submitted.annotations.length) {
+            const { prepareAnnotations } = await import("./annotationSend");
+            const prepared = await prepareAnnotations(submitted.annotations, text, recipient);
+            images.push(...prepared.images);
+            text = prepared.text;
           }
         } catch (e) {
           showError(`Attachment upload failed: ${e instanceof Error ? e.message : String(e)}`);

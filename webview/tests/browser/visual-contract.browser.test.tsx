@@ -170,6 +170,8 @@ async function narrowStop() {
 
   await expect.element(input).toHaveFocus();
   await userEvent.tab();
+  await expect.element(page.getByRole("button", { name: "Voice input" })).toHaveFocus();
+  await userEvent.tab();
   await expect.element(trigger()).toHaveFocus();
   await userEvent.keyboard("{Enter}{ArrowDown}");
   await expect.element(stopMenu().getByRole("button", { name: "Stop Alpha" })).toHaveFocus();
@@ -761,10 +763,25 @@ async function scheduleGeometry() {
   expectLegible(get(".banner-label", banner));
   expectLegible(get(".schedule-banner-time", banner));
 
-  // Composer clock entry and next-time trigger fit without overflow.
+  // Composer pen menu clock entry and next-time trigger fit without overflow.
+  const input = get<HTMLTextAreaElement>(".chat-input");
+  const left = box(input).left;
+  await page.elementLocator(input).fill("Follow up");
+  expectComposerActionsFit();
+  const time = get(".composer-schedule-time");
+  expect(time.clientWidth).toBeGreaterThanOrEqual(time.scrollWidth);
+  expect(box(input).left).toBe(left);
+  expect(box(input).width).toBeGreaterThan(100);
+  await page.elementLocator(input).fill("");
+  const pen = page.getByRole("button", { name: "Selection mode" }).element() as HTMLButtonElement;
+  expectTouchCorners(pen, 40, 40);
+  pen.focus();
+  await userEvent.keyboard("{ArrowUp}");
   const clockBtn = page.getByRole("button", { name: "Schedule a message" }).element();
   expectHittable(clockBtn);
   expectTouchCorners(clockBtn, 40, 40);
+  await userEvent.keyboard("{Escape}");
+  expect(document.activeElement).toBe(pen);
   const pendingTrigger = get(".composer-schedule-trigger");
   expectTouchCorners(pendingTrigger, 40, 40);
   expectLegible(get(".composer-schedule-time", pendingTrigger));
@@ -974,6 +991,10 @@ const specimens = [
       theme === "light" ? desktop : phone,
     ),
   ]),
+  specimen("scheduled messages with Stop and Queue", scheduleGeometry, "light", {
+    ...phone,
+    width: 320,
+  }),
   specimen("pin availability and keyboard access", disabledPin, "light", { width: 1000 }),
   specimen("Files panel loading and error recovery", filesFallbackGeometry, "dark", phone),
   specimen("single-line touch copy", touchCopy, "light", copyPhone),

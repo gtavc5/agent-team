@@ -209,7 +209,8 @@ describe("picked quote", () => {
 
       vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:source-draft");
       typeDraft("Source draft");
-      fireEvent.click(document.querySelector(".btn-attach")!);
+      fireEvent.keyDown(screen.getByRole("button", { name: "Selection mode" }), { key: "ArrowUp" });
+      fireEvent.click(screen.getByRole("button", { name: "Attach files" }));
       fireEvent.change(document.querySelector('input[type="file"]')!, {
         target: { files: [new File(["image"], "source.png", { type: "image/png" })] },
       });

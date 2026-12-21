@@ -1277,6 +1277,8 @@ export const WorkspaceView = memo(function WorkspaceView({
                   </div>
 
                   <ChatComposer
+                    messagesContainerRef={messagesContainerRef}
+                    onNotice={showNotice}
                     workspace={activeWs}
                     draftStore={draftStore}
                     projectSealed={projectSealed}

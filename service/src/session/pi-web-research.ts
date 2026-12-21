@@ -17,12 +17,34 @@ const authSchema = z
   })
   .default({});
 
+const references = /\$(?:[$!]|\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g;
+
+// Voice can use a stored API key or its env references. It must never execute
+// credential commands, negotiate OAuth, or read a different provider's token.
+export function deepSeekVoiceKey(source: string, env: NodeJS.ProcessEnv): string | undefined {
+  return optional(() => {
+    const { deepseek } = authSchema.parse(readJson(source, "auth.json"));
+    if (!deepseek) return env.DEEPSEEK_API_KEY?.trim();
+    if (deepseek.key.trimStart().startsWith("!")) return;
+    const key = deepseek.key.replace(
+      references,
+      (token: string, braced?: string, bare?: string) => {
+        const name = braced ?? bare;
+        if (!name) return token.slice(1);
+        const value = deepseek.env?.[name] || env[name];
+        if (!value?.trim()) throw new Error("Missing DeepSeek key reference");
+        return value;
+      },
+    );
+    return key.trim();
+  });
+}
+
 // Pi 1.10 config values interpolate $NAME and ${NAME}; $$ and $! escape literals.
 // Only Pi may execute a credential command, and only its runtime decides validity.
 function potentialKey(key: unknown, env?: Record<string, string>): boolean {
   if (typeof key !== "string" || !key.trim()) return false;
   if (key.startsWith("!")) return Boolean(key.slice(1).trim());
-  const references = /\$(?:[$!]|\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g;
   for (const [, braced, bare] of key.matchAll(references)) {
     const name = braced ?? bare;
     if (name && !(env?.[name] || process.env[name])?.trim()) return false;

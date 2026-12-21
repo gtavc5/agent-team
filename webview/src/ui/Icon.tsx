@@ -1,6 +1,14 @@
 // The panels' icons: 16px line drawings in one stroke, so the rail, the
 // panel headers and the row actions read as one family.
 export const ICONS = {
+  undo: "M6 2.5 2.5 6 6 9.5M3 6h6.5a4 4 0 0 1 0 8H7",
+  pen: "M3 13.5h10M10.5 2.5l3 3-6.5 6.5H4v-3z",
+  box: "M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4",
+  chevronDown: "M4 6l4 4 4-4",
+  chevronUp: "M4 10l4-4 4 4",
+  chevronLeft: "M10 4L6 8l4 4",
+  mic: "M8 2a2 2 0 0 1 2 2v4a2 2 0 0 1-4 0V4a2 2 0 0 1 2-2zM4.5 7.5a3.5 3.5 0 0 0 7 0M8 11v3M6 14h4",
+
   board: "M2.5 3.5h11v9h-11zM6.2 3.5v9M9.8 3.5v9",
   sidebar:
     "M4.5 2.5h7a2.5 2.5 0 0 1 2.5 2.5v6a2.5 2.5 0 0 1-2.5 2.5h-7A2.5 2.5 0 0 1 2 11V5a2.5 2.5 0 0 1 2.5-2.5ZM6 2.5v11",
@@ -69,9 +77,13 @@ export const ICONS = {
 
 export type IconName = keyof typeof ICONS;
 
-export function Icon({ name }: { name: IconName }) {
+export function Icon({ name, className }: { name: IconName; className?: string }) {
   return (
-    <svg className="icon" viewBox="0 0 16 16" aria-hidden="true">
+    <svg
+      className={className ? `icon ${className}` : "icon"}
+      viewBox="0 0 16 16"
+      aria-hidden="true"
+    >
       <path
         d={ICONS[name]}
         fill={name === "stop" || name === "diamond" ? "currentColor" : undefined}
