@@ -304,7 +304,7 @@ enabled = false
       name: string,
       cwd: string,
       a: AgentState,
-      role: "lead" | "worker" | null,
+      role: "lead" | "worker",
       created: number,
     ): WorkspaceState => ({
       id: id("ws"),
@@ -317,7 +317,7 @@ enabled = false
       createdAt: ago(created),
       lastActivityAt: ago(created),
       archivedAt: null,
-      ...(role && { projectLink: { projectId: project.id, role } }),
+      projectLink: { projectId: project.id, role },
     });
 
     const worker = (
@@ -604,9 +604,8 @@ digraph panels {
       ),
     ];
 
-    // A workspace from before projects, archived: the lead's history.
     const pastAgent = agent("Ayanami", "avatars/Ayanami.jpg", "#A5B4FC", repo);
-    const past = session("parser crash", repo, pastAgent, null, 60 * 24 * 9);
+    const past = session("parser crash", repo, pastAgent, "worker", 60 * 24 * 9);
     past.archivedAt = ago(60 * 24 * 7);
     const { markdown, links } = seedFileLinks(demo);
     past.messages = [

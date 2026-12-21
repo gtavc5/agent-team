@@ -476,9 +476,9 @@ it("desktop queue cancel, fire-and-switch burst, 60-step trace, quote send, and 
         await send(survivor);
         const imageName = "屏幕截图.png";
         const png = await page.screenshot();
-        await page
-          .locator(".input-row input[type=file]")
-          .setInputFiles({ name: imageName, mimeType: "image/png", buffer: png });
+        const chooser = page.waitForEvent("filechooser");
+        await page.getByRole("button", { name: "Attach files", exact: true }).click();
+        await (await chooser).setFiles({ name: imageName, mimeType: "image/png", buffer: png });
         const upload = page.waitForResponse((res) => new URL(res.url()).pathname === "/upload");
         await send(cancelledText);
         const response = await upload;

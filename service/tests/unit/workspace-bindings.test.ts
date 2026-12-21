@@ -5,7 +5,8 @@ import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { recordUsage, withLedger } from "../../src/usage/ledger";
 import { syncPi, syncSources } from "../../src/usage/sync";
-import { saveIndex } from "../../src/workspace/state";
+import { usageAgent, usageWorkspace } from "../usage-fixtures";
+import { saveIndex, saveWorkspace } from "../../src/workspace/state";
 
 let base: string;
 beforeEach(() => {
@@ -48,8 +49,6 @@ it("backfills only exact Codex session IDs from indexed YAAT workspace metadata"
   const unrelated = randomUUID();
   const ambiguous = randomUUID();
   const wrongBackend = randomUUID();
-  const folder = join(base, "cache", "workspaces");
-  mkdirSync(folder, { recursive: true });
   saveIndex(base, ["ws-owner", "ws-other", "ws-missing"]);
   for (const [id, bindings] of [
     [
@@ -68,10 +67,8 @@ it("backfills only exact Codex session IDs from indexed YAAT workspace metadata"
     ],
     ["ws-not-indexed", [[unrelated, "codex"]]],
   ] as const) {
-    const agents = bindings.map(([sessionId, backend]) => ({
-      session: { sessionId, config: { backend } },
-    }));
-    writeFileSync(join(folder, `${id}.json`), JSON.stringify({ id, cwd: "/same-cwd", agents }));
+    const agents = bindings.map(([sessionId, backend]) => usageAgent(sessionId, backend));
+    saveWorkspace(base, usageWorkspace(id, null, agents));
   }
   for (const sessionId of [thread, unrelated, ambiguous, wrongBackend]) {
     recordUsage(base, {

@@ -327,11 +327,10 @@ it("keeps drafts after login expires and saves debug snapshots only on explicit 
       ...options,
       reducedMotion: "reduce",
       ignoreConsoleError: (message, origin) =>
-        ([origin + "/upload", origin + "/debug/snapshot"].includes(message.location().url) &&
-          message
-            .text()
-            .startsWith("Failed to load resource: the server responded with a status of 401")) ||
-        message.text().startsWith("Image upload failed: Error: Upload failed: 401"),
+        [origin + "/upload", origin + "/debug/snapshot"].includes(message.location().url) &&
+        message
+          .text()
+          .startsWith("Failed to load resource: the server responded with a status of 401"),
     },
     async (page, { origin, dir }) => {
       const auth = async () => {
@@ -398,9 +397,9 @@ it("keeps drafts after login expires and saves debug snapshots only on explicit 
       expect(files()).toHaveLength(1);
 
       const bytes = Buffer.from("incomplete image");
-      await page
-        .locator(".input-row input[type=file]")
-        .setInputFiles({ name: "截图.webp", mimeType: "image/webp", buffer: bytes });
+      const chooser = page.waitForEvent("filechooser");
+      await page.getByRole("button", { name: "Attach files", exact: true }).click();
+      await (await chooser).setFiles({ name: "截图.webp", mimeType: "image/webp", buffer: bytes });
       const upload = page.waitForResponse(origin + "/upload");
       await input.press("Enter");
       const rejected = await upload;
@@ -410,7 +409,7 @@ it("keeps drafts after login expires and saves debug snapshots only on explicit 
       expect(headers["content-length"]).toBe(String(bytes.length));
       expect(headers["x-filename"]).toBe(encodeURIComponent("截图.webp"));
       await page
-        .locator(".error-toast", { hasText: "Image upload failed: Upload failed: 401" })
+        .locator(".error-toast", { hasText: "Attachment upload failed: Upload failed: 401" })
         .waitFor();
       expect(await input.inputValue()).toBe("unsent text");
       expect(await page.locator(".image-preview-item").count()).toBe(1);

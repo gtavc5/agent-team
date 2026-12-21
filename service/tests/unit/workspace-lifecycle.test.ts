@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { LIVE_THINKING_MAX_CHARS } from "../../../shared/stream-events";
 import { summarizeMessages } from "../../src/workspace/summary";
+import { LocalHost } from "../../src/session/host";
 import { FakeHost, FakeSession } from "./fakes";
 import {
   createWorkspace,
@@ -165,37 +166,39 @@ describe("Workspace model switching", () => {
     expect(ws.messages.find((msg) => msg.localCommand)?.content).toContain("cannot move");
   });
 
-  it.each([
-    {
-      prompt: "/model",
-      reply: "**A** runs on **Terra** (`gpt-5.6-terra`).\nAvailable: **gpt-5.6-terra**",
-      empty: true,
+  it.each(["/model", "/fast on"])(
+    "keeps backend switching available after restoring %s",
+    async (prompt) => {
+      const host = new LocalHost("local", "Local");
+      const options = { ...workspaceCallbacks, modelOptions: () => models };
+      try {
+        const { ws } = createWorkspace(host, options);
+        await ws.sendMessage(prompt);
+        const state = ws.getState();
+        await ws.dispose();
+        const restored = Workspace.fromState(state, workspaceRegistry(host), options);
+        expect(restored.getInfo().agents[0].canSwitchBackend).toBe(true);
+        await restored.sendMessage("/model demo/model");
+        expect(restored.getState().agents[0].session.config.backend).toBe("pi");
+      } finally {
+        await host.close();
+      }
     },
-    {
-      prompt: "/fast on",
-      reply: "Fast mode in this session for **A** turned **on**.",
-      empty: true,
-    },
-    { prompt: "/fast on", reply: "Fast mode for **A** turned **on**.", empty: true },
-    { prompt: "hello", reply: "Hi there.", empty: false },
-  ])("recognizes pre-upgrade history after '$prompt'", async ({ prompt, reply, empty }) => {
+  );
+
+  it("does not infer local commands from unmarked historical reply text", () => {
     const { ws, host, agent } = makeWorkspace();
     const state = ws.getState();
     state.messages!.push(
-      userMessage("user", prompt),
-      historyMessage("reply", reply, 2, {
+      userMessage("user", "/fast on"),
+      historyMessage("reply", "Fast mode for **A** turned **on**.", 2, {
         agentId: agent.id,
-        turnId: "turn-legacy",
+        turnId: "turn",
         events: [],
       }),
     );
-    const restored = Workspace.fromState(state, workspaceRegistry(host), {
-      ...workspaceCallbacks,
-      modelOptions: () => models,
-    });
-    expect(restored.getInfo().agents[0].canSwitchBackend).toBe(empty);
-    await restored.sendMessage("/model demo/model");
-    expect(host.sessions.get(agent.id)?.getState().config.backend).toBe(empty ? "pi" : "codex");
+    const restored = Workspace.fromState(state, workspaceRegistry(host), workspaceCallbacks);
+    expect(restored.getInfo().agents[0].canSwitchBackend).toBe(false);
   });
 
   it.each(["busy", "native ID", "finished turn"])(

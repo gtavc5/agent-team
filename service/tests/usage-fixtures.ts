@@ -3,6 +3,8 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { stringify as stringifyToml } from "smol-toml";
 import type { UsageObservation } from "../../shared/usage";
+import { emptyUsage } from "../src/session/types";
+import type { AgentState, WorkspaceState } from "../src/workspace/types";
 import { yaatLayout } from "../src/storage/layout";
 import {
   OBSERVATION_SELECT,
@@ -11,6 +13,35 @@ import {
   withUsageSnapshot,
   type ObservationRow,
 } from "../src/usage/ledger";
+
+export function usageWorkspace(
+  id: string,
+  archivedAt: number | null,
+  agents: AgentState[] = [],
+): WorkspaceState {
+  return {
+    id,
+    name: id,
+    project: "usage",
+    hostId: "local",
+    cwd: "/same-cwd",
+    createdAt: 1,
+    archivedAt,
+    agents,
+  };
+}
+
+export function usageAgent(sessionId: string, backend: "pi" | "codex"): AgentState {
+  return {
+    id: sessionId,
+    name: "Agent",
+    avatar: "",
+    color: "",
+    isDefault: false,
+    model: "",
+    session: { sessionId, config: { cwd: "/same-cwd", backend }, usage: emptyUsage() },
+  };
+}
 
 export const usageObservation: UsageObservation = {
   source: "pi",
