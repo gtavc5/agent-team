@@ -1,3 +1,4 @@
+import { join } from "node:path";
 import { it, expect } from "vitest";
 import { HostRegistry, LocalHost } from "../../src/session/host";
 import { Workspace } from "../../src/workspace/workspace";
@@ -15,7 +16,7 @@ it("keeps an attachment name out of mention routing and local commands", async (
     const file = {
       name: "notes @Unknown draft.txt",
       url: "uploads/file-123.txt",
-      path: base + "/uploads/file-123.txt",
+      path: join(base, "uploads", "file-123.txt"),
     };
     for (const content of ["Read this", "/model", ""]) {
       await room.sendMessage(content, undefined, undefined, undefined, undefined, undefined, [
@@ -28,7 +29,9 @@ it("keeps an attachment name out of mention routing and local commands", async (
         status: "queued",
         queuedFor: agent.id,
       });
-      expect(row.queuedEnvelope?.text).toContain(file.path);
+      const [heading, attachment] = row.queuedEnvelope!.text.split("\n");
+      expect(heading).toBe("[Attached files]");
+      expect(JSON.parse(attachment)).toEqual({ name: file.name, path: file.path });
     }
   } finally {
     await room.dispose();
