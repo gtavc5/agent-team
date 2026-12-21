@@ -309,7 +309,9 @@ it("copies the selected raw block and the standalone text fallback through Chrom
   );
   await button("Copy", viewer).click();
   await expect.element(button("Copied", viewer)).toBeVisible();
-  expect(await navigator.clipboard.readText()).toBe(raw);
+  // Windows may translate LF to CRLF on the platform clipboard.
+  const clipboardText = async () => (await navigator.clipboard.readText()).replaceAll("\r\n", "\n");
+  expect(await clipboardText()).toBe(raw);
 
   cleanupSocketApp();
   const { container, unmount } = render(<MdBlock>{`\`\`\`text\n${other}\n\`\`\``}</MdBlock>);
@@ -317,7 +319,7 @@ it("copies the selected raw block and the standalone text fallback through Chrom
   const block = page.elementLocator(container);
   await button("Copy", block).click();
   await expect.element(button("Copied", block)).toBeVisible();
-  expect(await navigator.clipboard.readText()).toBe(other);
+  expect(await clipboardText()).toBe(other);
   unmount();
 
   const compact = "## Heading\r\n\r\n* item  \r\n";
@@ -327,10 +329,7 @@ it("copies the selected raw block and the standalone text fallback through Chrom
   const compactRow = page.elementLocator(reply.container);
   await button("Copy message", compactRow).click();
   await expect.element(button("Copied", compactRow)).toBeVisible();
-  // The platform clipboard may normalize line endings.
-  expect((await navigator.clipboard.readText()).replace(/\r\n/g, "\n")).toBe(
-    compact.replace(/\r\n/g, "\n"),
-  );
+  expect(await clipboardText()).toBe(compact.replaceAll("\r\n", "\n"));
 });
 
 function backgrounds(element: Element) {
