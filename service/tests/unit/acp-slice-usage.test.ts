@@ -3,6 +3,11 @@ import * as path from "node:path";
 import { isContextOverflow } from "@earendil-works/pi-ai";
 import { describe, expect, it } from "vitest";
 import { FALLBACK_MODELS } from "../../src/acp-provider/primitives/models";
+import { NativeTools } from "../../src/acp-provider/stream/native-tools";
+import { webSearchSummary } from "../../src/acp-provider/stream/transcript";
+import { collectNativeFiles, type ToolUpdate } from "../../src/acp-provider/acp/events";
+import { updates } from "../snap/agy-tools.json";
+import { searchLog, summary } from "../snap/agy-search";
 import { PiEventWriter } from "../../src/acp-provider/stream/pi-events";
 import { SliceUsage } from "../../src/acp-provider/stream/slice-usage";
 import { emptyUsage } from "../../src/acp-provider/stream/usage";
@@ -29,10 +34,57 @@ function setup(history: object[] = []) {
 }
 
 describe("agy prompt across Pi message boundaries", () => {
-  it("preserves background placement when a tool follows whitespace in a thinking block", async () => {
+  it("recovers the latest matching Markdown and sources across chunks and rejects stale rows", () => {
+    const layout = acpProfileLayout(path.join(testDirectory("acp-search-"), "pi-home"));
+    const file = layout.acpTranscriptFile("session");
+    const full = layout.acpFullTranscriptFile("session");
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    const query = 'RFC 9110 "418"';
+    const now = Date.now();
+    const read = () => webSearchSummary(layout.acpGeminiDir, "session", query, now);
+    fs.writeFileSync(file, searchLog(query, "old", now - 60000));
+    expect(read()).toBeUndefined();
+    fs.appendFileSync(file, searchLog(query));
+    expect(read()).toBe(summary);
+    const body = "文".repeat(50000) + summary;
+    fs.writeFileSync(
+      full,
+      searchLog(query, "previous") + searchLog(query, body) + searchLog("another query") + "{",
+    );
+    expect(read()).toBe(body);
+  });
+
+  it("carries a read completed between Pi slices exactly once into the next file inventory", async () => {
+    const dir = testDirectory("native-slice-");
+    const native = new NativeTools(dir, "session", dir, "compact");
+    const [start, end] = updates.filter((u) => u.name === "read_file") as ToolUpdate[];
+    const first = new PiEventWriter(model);
+    native.accept(start, first);
+    first.done("toolUse");
+    native.accept(end, first);
+    const next = new PiEventWriter(model);
+    native.flush(next);
+    native.accept(end, next);
+    next.done("stop");
+    const read = new Set<string>(),
+      modified = new Set<string>();
+    collectNativeFiles(next.message, read, modified);
+    expect([...read]).toEqual([path.join(dir, "notes.txt")]);
+    const edits = new PiEventWriter(model);
+    for (const update of updates.filter((u) => u.name === "edit_file"))
+      native.accept(update as ToolUpdate, edits);
+    edits.done("stop");
+    collectNativeFiles(edits.message, read, modified);
+    expect([...modified]).toEqual([...read]);
+    for await (const event of next.stream)
+      if (event.type === "thinking_end")
+        expect(event).toMatchObject({ nativeTool: { id: start.toolCallId, status: "completed" } });
+  });
+
+  it("preserves background placement when a plan follows whitespace in a thinking block", async () => {
     const writer = new PiEventWriter(model);
     writer.thinking(" \n");
-    writer.thinking("\n[Antigravity tool: Running view_file — in_progress]\n", true);
+    writer.thinking("\n[Antigravity plan]\n", true);
     writer.done("stop");
     const events = [];
     for await (const event of writer.stream) events.push(event);

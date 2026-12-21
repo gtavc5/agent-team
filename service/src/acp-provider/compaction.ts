@@ -1,3 +1,4 @@
+import { collectNativeFiles } from "./acp/events";
 import { WARM_PROMPT_START } from "./primitives/prompt";
 import {
   buildSessionProjection,
@@ -258,6 +259,7 @@ function prepareSpan(
   }
   for (const { messages } of compacted)
     for (const message of messages) {
+      if (message.role === "assistant") collectNativeFiles(message, read, modified);
       const calls =
         message.role === "assistant"
           ? message.content.filter((block) => block.type === "toolCall")

@@ -10,6 +10,7 @@ import { futureReset, notRecoverable } from "../../quota/reset";
 import { acpDiagnostic, blocksTransportRetry, hasAuthOrQuotaFailure } from "./failure";
 import type { UsageObservation } from "../../../../shared/usage";
 import { providerCapabilities } from "./capabilities";
+export type { NativeTool } from "../../acp-provider/acp/events";
 export type ProviderProxy = Pick<CcpaProxy, "url" | "registerSession">;
 
 function atReceipt(failure: ProxyFailure) {

@@ -28,6 +28,37 @@ const streaming = (id: string, fields: Partial<Message> = {}) =>
 const readAtStart = ev("tool_use", { toolName: "Read", content: "**Read** `a`", contentOffset: 0 });
 
 describe("EventItem", () => {
+  it("opens Markdown sources on live and reloaded WebSearch cards", () => {
+    const call = ev("tool_use", {
+      toolName: "WebSearch",
+      toolUseId: "search",
+      content: "**WebSearch** `RFC 9110`",
+    });
+    const result = ev("tool_result", {
+      toolUseId: "search",
+      isMarkdown: true,
+      content: "Status **418** is reserved.\n\nSources:\n[1] [httpwg.org](https://httpwg.org)",
+    });
+    const [card] = applyEventsToMessage(streaming("search"), [call, result]).events!;
+    for (const reload of [false, true]) {
+      const view = render(
+        reload ? (
+          <EventItem
+            ev={summarizeEvent({ ...card, kind: "tool_use" })}
+            onLoadDetails={() => view.rerender(viewEvent(card))}
+          />
+        ) : (
+          viewEvent(card)
+        ),
+      );
+      fireEvent.click(view.getByRole("button", { name: /^Result / }));
+      expect(view.getByRole("link", { name: "httpwg.org" }).getAttribute("href")).toBe(
+        "https://httpwg.org",
+      );
+      view.unmount();
+    }
+  });
+
   it.each([
     [tool("bash", { command: "npm test", timeout: 30 }), "npm test", "bash"],
     [tool("edit", { path: "a.ts", edits: [{ oldText: "old", newText: "new" }] }), "+ new", "diff"],
