@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, fireEvent, waitFor, act } from "@testing-library/react";
-import { FilesPanel, fileRoots, type FileRoot } from "../src/panels/FilesPanel";
+import { fileRoots, type FileRoot } from "../src/panels/fileRoots";
+import { FilesPanel } from "../src/panels/FilesPanel";
 import type { FileView } from "../src/panels/fileJson";
 import { fileIconName } from "../src/panels/FileIcon";
 import { languageFor } from "../src/panels/CodeView";

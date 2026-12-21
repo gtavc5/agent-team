@@ -1,4 +1,4 @@
-import type { Workspace } from "../domain/client";
+import type { FileRoot } from "./fileRoots";
 import { useEffect, useState, type ReactNode } from "react";
 import { CopyButton } from "../ui/CopyButton";
 import { ImagePathContext, MdBlock } from "../chat/markdown";
@@ -118,13 +118,6 @@ function DirView({
       {view.truncated && <div className="file-note">Only the first entries are listed.</div>}
     </div>
   );
-}
-
-// A folder to start browsing from: the workspace's, or for a project each
-// session's (the repository and its worktrees).
-export interface FileRoot {
-  label: string;
-  path: string;
 }
 
 // Read-only preview of a file or folder, in the Files panel: code with line
@@ -421,18 +414,4 @@ export function FilesPanel({
       </div>
     </div>
   );
-}
-
-// The folders the Files panel offers: each live session's working directory
-// (a project's repository and its worktrees), once each.
-export function fileRoots(sessions: Workspace[]): FileRoot[] {
-  const seen = new Set<string>();
-  const out: FileRoot[] = [];
-  for (const w of sessions) {
-    if (w.archivedAt != null || seen.has(w.cwd)) continue;
-    seen.add(w.cwd);
-    const name = w.cwd.split(/[\\/]/).filter(Boolean).pop() ?? w.cwd;
-    out.push({ label: w.git?.branch ? `${name} (${w.git.branch})` : name, path: w.cwd });
-  }
-  return out;
 }

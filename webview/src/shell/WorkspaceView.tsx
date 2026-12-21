@@ -1,4 +1,3 @@
-import { fileRoots } from "../panels/FilesPanel";
 import {
   memo,
   useCallback,
@@ -35,6 +34,7 @@ import {
   type Workspace,
 } from "../domain/client";
 import { AgentsPanel, type AgentsPanelActions } from "../panels/AgentsPanel";
+import { fileRoots } from "../panels/fileRoots";
 import type { FilesPanel } from "../panels/FilesPanel";
 import * as filesPanelLoader from "../panels/loadFilesPanel";
 import * as sessionContextLoader from "../panels/loadSessionContext";
