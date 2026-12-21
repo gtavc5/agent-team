@@ -3,7 +3,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { hostPaths } from "../storage/host-paths";
 import type { AppConfig } from "../config/config";
-import { selectDefaultModel, type ModelDiscoveryIssue } from "../session/model-selection";
+import { projectModelCatalog } from "../project/dispatch";
+import type { ModelDiscoveryIssue } from "../session/model-selection";
 import {
   availableModelOptions,
   backendForModel,
@@ -197,9 +198,9 @@ export function describeModelDiscovery(
   } = {},
 ): ModelDiscoverySnapshot {
   const configured = config.projects.model;
-  const defaultModel = selectDefaultModel(
+  const { defaultModel, allExcluded } = projectModelCatalog(
     models.map((model) => model.id),
-    configured,
+    config.projects,
   );
   const referenced = new Set(context.liveBackends);
   for (const id of [config.projects.model, ...config.presets.map((p) => p.model)]) {
@@ -223,17 +224,21 @@ export function describeModelDiscovery(
       !hasCodexCredentials(context.codexEnv ?? codexProcessEnv());
     issues.push({ ...codexIssue, severity: optional ? "info" : "warning" });
   }
-  if (configured && configured !== defaultModel) {
+  if (allExcluded || (configured && configured !== defaultModel)) {
     issues.push({
       severity: "warning",
       stage: "model-selection",
       code: "configured_model_unavailable",
       value: null,
-      source: "projects.model",
-      impact: defaultModel
-        ? "The configured default is unavailable; the first available model will be used."
-        : "The configured default is unavailable and there is no model to fall back to.",
-      nextStep: "Select an available default model in config.toml or check the provider setup.",
+      source: allExcluded ? "projects.disabled_models" : "projects.model",
+      impact: allExcluded
+        ? "No models are enabled for project dispatch."
+        : defaultModel
+          ? "The configured default is unavailable; the first available model will be used."
+          : "The configured default is unavailable and there is no model to fall back to.",
+      nextStep: allExcluded
+        ? "Check projects.disabled_models in config.toml."
+        : "Select an available project default in config.toml or check the provider setup.",
     });
   }
   return { models: models.slice(), defaultModel: defaultModel ?? null, issues };

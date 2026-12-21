@@ -1,4 +1,6 @@
 import type { TelemetryConfig } from "../storage/telemetry";
+import { isAbsolute } from "node:path";
+import { expandHome } from "../storage/host-paths";
 import * as fs from "fs";
 import { parse as parseToml } from "smol-toml";
 import { yaatLayout } from "../storage/layout";
@@ -75,6 +77,8 @@ export interface PiConfig {
 // The model, and its effort, a new project's lead runs on, and the workers
 // it starts without naming one.
 export interface ProjectsConfig {
+  disabled_models?: string[];
+  disabled_presets?: string[];
   lead_name?: string;
   lead_avatar?: string;
   lead_color?: string;
@@ -146,6 +150,8 @@ const authSchema = tomlTableSchema("must be a table").pipe(
 
 const projectsSchema = z
   .object({
+    disabled_models: z.array(nonBlankString).optional(),
+    disabled_presets: z.array(nonBlankString).optional(),
     lead_name: lenientOptionalText,
     lead_avatar: lenientOptionalText,
     lead_color: lenientOptionalText,
@@ -214,7 +220,49 @@ function readUsage(value: unknown) {
   return usage;
 }
 
+const browserSchema = z
+  .strictObject({
+    port: z.int().min(1).max(65535).default(9222),
+    socket: nonBlankString
+      .transform((s) => expandHome(s))
+      .refine(isAbsolute, "expected an absolute socket path")
+      .optional(),
+    ws_endpoint: z
+      .string()
+      .refine((value) => {
+        if (!URL.canParse(value)) return false;
+        const url = new URL(value);
+        return (
+          !url.username &&
+          !url.password &&
+          !url.search &&
+          !url.hash &&
+          url.pathname === "/cdp" &&
+          (url.protocol === "wss:" ||
+            (url.protocol === "ws:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)))
+        );
+      }, "expected a loopback ws:// or secure wss:// endpoint ending in /cdp")
+      .optional(),
+    token: z
+      .string()
+      .regex(/^[!-~]+$/, "expected a nonempty bearer token")
+      .optional(),
+  })
+  .refine(
+    ({ socket, ws_endpoint, token }) =>
+      socket ? !ws_endpoint && !token : !!ws_endpoint && !!token,
+    "set either socket or both ws_endpoint and token",
+  )
+  .refine(({ port, ws_endpoint }) => {
+    if (!ws_endpoint || !URL.canParse(ws_endpoint)) return true;
+    const url = new URL(ws_endpoint);
+    return url.protocol !== "ws:" || url.hostname === "[::1]" || Number(url.port || 80) !== port;
+  }, "use a different forwarding port");
+
+export type BrowserConfig = z.infer<typeof browserSchema>;
+
 export interface AppConfig {
+  browser?: BrowserConfig;
   user: { name: string; avatar: string; language?: string };
   presets: AgentPreset[];
   server: ServerConfig;
@@ -378,6 +426,7 @@ export function loadConfig(baseDir: string): AppConfig {
 
   const user = userSchema.parse(parsed.user);
   return {
+    browser: readSection(browserSchema.optional(), parsed.browser, "browser"),
     server,
     workspace,
     telemetry,

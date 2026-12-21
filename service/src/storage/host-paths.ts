@@ -13,6 +13,7 @@ export function hostPaths(
   const gemini = join(home, ".gemini");
   return {
     piAgent: join(home, ".pi", "agent"),
+    userSkills: join(env.HOME || home, ".agents", "skills"),
     gemini,
     codex: env.CODEX_HOME || join(home, ".codex"),
   };

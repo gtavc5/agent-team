@@ -73,6 +73,7 @@ describe("codex model presets", () => {
     for (const [id, window, defaultEffort] of catalog) {
       const effortLevels = ["low", "medium", "high", "xhigh", "max"];
       if (!id.endsWith("-luna")) effortLevels.push("ultra");
+      if (id === "gpt-6.3-astra") effortLevels.push("persistent");
       for (const suffix of ["", "[1m]"]) {
         const option = id + suffix;
         expect(findModelOption(option)).toMatchObject({

@@ -34,6 +34,26 @@ it.each([
 );
 
 describe("loadConfig", () => {
+  it("validates the optional browser transport and project exclusions", () => {
+    expect(config().browser).toBeUndefined();
+    expect(config({ browser: { socket: "~/cdp.sock" } }).browser?.port).toBe(9222);
+    const ws_endpoint = "ws://127.0.0.1:19222/cdp";
+    for (const browser of [
+      {},
+      { socket: "relative" },
+      { ws_endpoint },
+      { ws_endpoint, token: "x", socket: "~/cdp.sock" },
+      { ws_endpoint, token: "x", port: 19222 },
+      { ws_endpoint: "ws://example.org/cdp", token: "x" },
+      { socket: "~/cdp.sock", port: 0 },
+    ]) {
+      expect(() => config({ browser })).toThrow("Invalid browser");
+    }
+    for (const key of ["disabled_models", "disabled_presets"]) {
+      expect(() => config({ projects: { [key]: [" "] } })).toThrow("Invalid projects");
+    }
+  });
+
   it("ignores legacy account and cursor sections and keeps defaults", () => {
     const legacy = config({
       accounts: { work: { oauth_token: "legacy-token" } },

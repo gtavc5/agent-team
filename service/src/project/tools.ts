@@ -318,9 +318,10 @@ export function leadToolset(
               : "Use an existing directory; this project has no Git worktrees.",
             presets && `Presets: ${presets}.`,
             dispatchHints && `Dispatch hints: ${dispatchHints}.`,
-            "Models: The first model is the default unless a preset supplies one.",
+            modelChoices.length
+              ? "Models: The first model is the default unless a preset supplies one."
+              : "Models: (none available)",
             ...modelChoices,
-            !modelChoices.length && "(none available)",
           ]
             .filter(Boolean)
             .join("\n"),

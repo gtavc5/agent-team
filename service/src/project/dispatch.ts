@@ -1,3 +1,4 @@
+import type { ProjectsConfig } from "../config/config";
 import { catalogMatch } from "../../../shared/models";
 import * as os from "os";
 import * as path from "path";
@@ -46,6 +47,24 @@ interface ScheduledTimer {
   projectId: string;
   label?: string;
   dueAt: number;
+}
+
+// Model IDs aren't paths. Wildcards span providers and [1m] is literal.
+function disabled(model: string | undefined, config?: ProjectsConfig) {
+  return (
+    model !== undefined &&
+    config?.disabled_models?.some((pattern) => {
+      const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+      return new RegExp("^" + escaped.replaceAll("*", ".*").replaceAll("?", ".") + "$").test(model);
+    })
+  );
+}
+
+export function projectModelCatalog(ids: string[], config?: ProjectsConfig) {
+  const models = ids.filter((id) => !disabled(id, config));
+  const configured = disabled(config?.model, config) ? undefined : config?.model;
+  const defaultModel = selectDefaultModel(models, configured);
+  return { models, defaultModel, allExcluded: ids.length > 0 && !models.length };
 }
 
 export class ProjectDispatch {
@@ -120,16 +139,17 @@ export class ProjectDispatch {
 
   modelCatalog() {
     const options = this.deps.host.modelOptions?.();
-    const models = (options ?? MODEL_OPTIONS).map((model) => model.id);
     const config = this.deps.host.projectDefaults?.();
-    return { options, models, config, defaultModel: selectDefaultModel(models, config?.model) };
+    const ids = (options ?? MODEL_OPTIONS).map((model) => model.id);
+    return { options, config, ...projectModelCatalog(ids, config) };
   }
 
   // Lead and worker launch share catalog validation, but a worker can take
   // its explicit model from a named preset (and gets that error source).
   resolveModel(requestModel?: string, presetModel?: string) {
-    const { options, models, config, defaultModel } = this.modelCatalog();
+    const { options, models, config, defaultModel, allExcluded } = this.modelCatalog();
     const explicit = requestModel ?? presetModel;
+    if (disabled(explicit, config)) throw new Error("Model disabled for project dispatch");
     if (explicit !== undefined && !catalogMatch(models, explicit)) {
       throw invalidExplicitModel(
         requestModel !== undefined ? "request.model" : "agent_presets.model",
@@ -137,6 +157,7 @@ export class ProjectDispatch {
     }
     const model = explicit ?? defaultModel;
     if (model === undefined) {
+      if (allExcluded) throw new Error("All models disabled for project dispatch");
       const issue = this.deps.host.modelDiscoveryIssue?.();
       throw issue ? new ModelSelectionError(issue) : noModelsAvailable();
     }
@@ -152,8 +173,14 @@ export class ProjectDispatch {
     return { model, levels, defaultEffort };
   }
 
-  agentPresets(): AgentPreset[] {
-    return this.deps.host.agentPresets?.() ?? AGENT_PRESETS;
+  agentPresets(builtIn = false): AgentPreset[] {
+    const config = this.deps.host.projectDefaults?.();
+    const configured = this.deps.host.agentPresets?.() ?? AGENT_PRESETS;
+    const excluded = new Set(config?.disabled_presets);
+    for (const preset of configured) {
+      if (disabled(preset.model, config)) excluded.add(preset.name);
+    }
+    return (builtIn ? AGENT_PRESETS : configured).filter((p) => !excluded.has(p.name));
   }
 
   // The first time `earliest` ms from now or later that is START_SPACING_MS
@@ -235,7 +262,8 @@ export class ProjectDispatch {
     let candidates = effort === undefined ? [] : modelMatches.filter((p) => p.effort === effort);
     if (!candidates.length) candidates = modelMatches;
     if (!candidates.length) candidates = presets.filter((p) => !p.model);
-    if (!candidates.length) candidates = AGENT_PRESETS;
+    if (!candidates.length) candidates = this.agentPresets(true);
+    if (!candidates.length) return { name: "Worker", avatar: "W", color: "#8AB4F8" };
     if (candidates.length === 1) return candidates[0];
 
     const workers = projectMembers(this.deps.host.workspaces(), projectId).filter(

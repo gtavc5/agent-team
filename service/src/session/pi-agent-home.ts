@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import { expandHome, hostPaths } from "../storage/host-paths";
 import * as storage from "../storage/layout";
 import { readJson, writeAtomicJson, writeAtomicText } from "../storage/atomic-write";
+import { browserSkill } from "./browser-skill";
 import { bundledProvider } from "./acp/capabilities";
 import { packageEntry, manifest } from "./pi-package-entry";
 import {
@@ -370,6 +371,7 @@ export function writeHomeSettings(
   const next: Record<string, unknown> = {
     ...Object.fromEntries(values),
     subagents,
+    skills: [browserSkill(piAgentDir, source)],
     defaultProjectTrust: "always",
     packages,
   };

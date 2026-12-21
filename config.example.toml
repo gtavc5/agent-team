@@ -15,7 +15,7 @@
 #     (`[providers.*]` in config.toml is retired and rejected at startup).
 #
 # Reload behavior:
-#   - Changes to `[runtime]`, `[server.proxy]`, `[hosts.*]`, and `[pi.acp]`
+#   - Changes to `[browser]`, `[runtime]`, `[server.proxy]`, `[hosts.*]`, and `[pi.acp]`
 #     (including `permissions` and `[pi.acp.proxy]`)
 #     require a service restart.
 #   - Other settings (including `[server].remote_uploads_url`, `[server].restart_command`,
@@ -151,6 +151,24 @@ advertise = ["scout", "worker", "reviewer", "oracle"]
 # upstream_url = "https://daily-cloudcode-pa.googleapis.com" # HTTP(S) origin only
 
 # ---------------------------------------------------------------------------
+# [browser] — Optional remote Chrome (restart required)
+# Only enable on trusted single-user machines. Local processes can control
+# the attached profile via the unauthenticated loopback port.
+# On the Chrome machine, enable chrome://inspect/#remote-debugging and run
+# node scripts/browser-bridge.mjs --ssh devbox --remote-socket '~/.cache/yaat/cdp.sock'
+# Socket recovery requires node on the remote SSH PATH.
+# On the YAAT machine, use agent-browser --session check --cdp 9222 tab.
+# ---------------------------------------------------------------------------
+# [browser]
+# port = 9222
+# socket = "~/.cache/yaat/cdp.sock"
+# For TCP, replace socket with BOTH settings below. Start the script with
+# --remote-port 19222 instead of --remote-socket and set YAAT_BROWSER_TOKEN
+# privately on the Chrome machine. Non-loopback endpoints require wss://.
+# ws_endpoint = "ws://127.0.0.1:19222/cdp"
+# token = "<same secret as YAAT_BROWSER_TOKEN>"
+
+# ---------------------------------------------------------------------------
 # [projects] — Default model, effort, and lead identity
 # Used as the sole default model/effort for new leads, workers without an explicit model,
 # aside fallbacks, and model-catalog default selection.
@@ -158,6 +176,11 @@ advertise = ["scout", "worker", "reviewer", "oracle"]
 # [projects]
 # model = "provider/model"
 # effort = "medium"
+# Exclusions apply to new project leads and lead-dispatched workers only.
+# Model patterns match full IDs (* and ? are wildcards, [1m] is literal).
+# A preset tied to an excluded model is also unavailable for dispatch.
+# disabled_models = ["antigravity-acp/claude-*"]
+# disabled_presets = ["Example"]
 # Include full quota snapshots in Lead `project_status` context.
 # Default: false (only freshly confirmed exhausted windows are included; sidebar unaffected).
 # quota_details_in_context = true

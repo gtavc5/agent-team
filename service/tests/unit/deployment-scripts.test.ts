@@ -738,7 +738,14 @@ printf '{"pid":%d,"bootId":"boot-%d","releaseId":"%s"}' $((1000 + n)) "$n" "$cur
 
   it("enforces clean scripts/ layout, zero Node warnings, universal --json, <=20-line human output, and argless status/cancel", () => {
     const repoRoot = resolve(scripts, "..");
-    expect(readdirSync(scripts).sort()).toEqual(["build-web.mjs", "dev", "ops", ...scriptNames]);
+    expect(readdirSync(scripts).sort()).toEqual([
+      "browser-bridge.d.mts",
+      "browser-bridge.mjs",
+      "build-web.mjs",
+      "dev",
+      "ops",
+      ...scriptNames,
+    ]);
     for (const rel of [
       "package.json",
       "service/package.json",

@@ -30,6 +30,8 @@ import { HistoryResidency } from "../workspace/history-residency";
 import { mirrorScheduleRow } from "../workspace/schedule-handoff";
 import { ScheduleStore } from "../workspace/schedule-store";
 import { Workspace } from "../workspace/workspace";
+import { isDeepStrictEqual } from "node:util";
+import { startBrowserBridge } from "./browser-bridge";
 import { Auth } from "./auth";
 import { AsideHub } from "./aside-hub";
 import { DeployControl, type DeployTarget } from "./deploy-control";
@@ -47,6 +49,7 @@ import { WsClientHub } from "./ws-hub";
 import { WsMessageRouter, fetchRemoteImages, type RemoteImage } from "./ws-router";
 
 export class Server {
+  private browserBridge?: Awaited<ReturnType<typeof startBrowserBridge>>;
   private httpServer: http.Server;
   // The port it listens on, once it does: the one the system chose for 0.
   readonly listening: Promise<number>;
@@ -425,6 +428,8 @@ export class Server {
       });
     }
     if (this.closing) return;
+    if (this.config.browser) this.browserBridge = await startBrowserBridge(this.config.browser);
+    if (this.closing) return;
     this.watchConfig();
     const restoring = this.restoreState();
     void this.git.scan();
@@ -516,12 +521,13 @@ export class Server {
       const previousPresets = this.config.presets;
       const previousLanguage = this.config.user.language;
       const previousScheduleAccess = this.config.workspace.agent_schedule;
-      const previousQuotaDetails = this.config.projects.quota_details_in_context;
+      const previousProjects = this.config.projects;
       const previousTelemetry = this.config.telemetry;
       if (this.closing) return;
       try {
         const next = loadConfig(this.baseDir);
         // Service-level environment is fixed for the lifetime of this process.
+        next.browser = this.config.browser;
         next.server.proxy = this.config.server.proxy;
         next.pi.acp = this.config.pi.acp;
         this.config = next;
@@ -544,9 +550,8 @@ export class Server {
             preset.when_to_use !== previousPresets[i].when_to_use,
         );
       const scheduleAccessChanged = this.config.workspace.agent_schedule !== previousScheduleAccess;
-      const quotaDetailsChanged =
-        this.config.projects.quota_details_in_context !== previousQuotaDetails;
-      if (presetsChanged || languageChanged || scheduleAccessChanged || quotaDetailsChanged) {
+      const projectsChanged = !isDeepStrictEqual(previousProjects, this.config.projects);
+      if (presetsChanged || languageChanged || scheduleAccessChanged || projectsChanged) {
         for (const workspace of this.registry.roots()) {
           if (workspace.projectLink?.role === "lead") this.workspaceHub.refreshLeadTools(workspace);
           else if (languageChanged || scheduleAccessChanged)
@@ -721,6 +726,7 @@ export class Server {
     const retiring = this.deploy?.close();
     if (retiring) await retiring;
     if (!this.restored) await this.restoring.catch(() => undefined);
+    await this.browserBridge?.close();
     this.wsHub.stopHeartbeat();
     this.projects.close();
     fs.unwatchFile(yaatLayout(this.baseDir).configFile);

@@ -27,6 +27,7 @@ export interface ModelDiscoveryIssue extends DiagnosticIssue {
     | "model-catalog"
     | "request.model"
     | "agent_presets.model"
+    | "projects.disabled_models"
     | "projects.model";
 }
 
