@@ -2,9 +2,11 @@ import { afterEach, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { catalogMatch } from "../../../shared/models";
+import { FALLBACK_MODELS, resolveAcpModelId } from "../../src/acp-provider/primitives/models";
 import {
   clampGeminiEffort,
   DEFAULT_GEMINI_POOL_PRIORITY,
+  geminiEffortLevels,
   GeminiPoolRouter,
   type GeminiPool,
 } from "../../src/quota/gemini-pools";
@@ -37,6 +39,15 @@ afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
+});
+
+it("keeps Neon xhigh selectable and routes it to ACP before live discovery", () => {
+  const neon = FALLBACK_MODELS.find((model) => model.id === slug)!;
+  expect(geminiEffortLevels(a)).toContain("xhigh");
+  expect(clampGeminiEffort(a, "xhigh")).toBe("xhigh");
+  expect(resolveAcpModelId(neon, "xhigh")).toBe("gemini-4-neon-xhigh");
+  expect(clampGeminiEffort(a, "xhigh", ["low", "medium", "high"])).toBe("high");
+  expect(clampGeminiEffort(`${agy}/gemini-4-carbon`, "xhigh")).toBe("high");
 });
 
 it("selects only catalogued shared models by priority, readiness and the Gemini group quota", () => {

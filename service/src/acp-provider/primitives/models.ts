@@ -98,6 +98,7 @@ export const FALLBACK_MODELS: readonly Model<typeof API_ID>[] = [
     low: "gemini-4-neon-low",
     medium: "gemini-4-neon-medium",
     high: "gemini-4-neon-high",
+    xhigh: "gemini-4-neon-xhigh",
   }),
   reasoningModel("gemini-4-carbon", "Gemini 4 Carbon", {
     low: "gemini-4-carbon-low",
@@ -206,7 +207,7 @@ export type ModelEffort = "low" | "medium" | "high" | "xhigh";
 /** Antigravity advertises effort-qualified ids (`gemini-3.8-flash-high`) while the
  * server's `model` config option takes only the base id and keeps the tier on a
  * selector of its own, so a qualified id has to be split before it is sent.
- * Gemini 4 Hydrogen adds an `xhigh` tier. */
+ * Gemini 4 Hydrogen and Neon offer an `xhigh` tier. */
 export function splitEffortSuffix(
   modelId: string,
 ): { base: string; effort: ModelEffort } | undefined {
