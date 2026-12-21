@@ -1,6 +1,7 @@
 import * as crypto from "crypto";
 import { detectImageExt } from "../storage/image";
-import { json, readBody, readJson } from "./response";
+import { json, readBody, readJson } from "./http/response";
+import { HtmlPreviews } from "./http/html-previews";
 import { yaatLayout, ensurePrivateDir } from "../storage/layout";
 import { StreamSizeLimit, writeAtomicStream } from "../storage/atomic-write";
 import * as fs from "fs";
@@ -30,14 +31,8 @@ import type { Auth } from "./auth";
 import { formatReport, type RuntimeReport } from "./diagnostics";
 import { NotRegularFile, readFileView, resolveFilePath } from "../repo/files";
 import { changes, fileDiff, NotARepository } from "../repo/diff";
-import { boardRef, findBySuffix, resolveProjectPath } from "../project/paths";
+import { boardRef, findBySuffix, resolveProjectPath, type ProjectPaths } from "../project/paths";
 import { telemetryBatchSchema, type TelemetryStore } from "../storage/telemetry";
-
-// Where a project's board paths lead: its repository and its notes.
-export interface ProjectPaths {
-  root: string | null;
-  notesDir: string;
-}
 
 type Disposition = "inline" | "attachment";
 
@@ -50,7 +45,7 @@ function parseRequestTarget(rawUrl: string | undefined) {
   // Normalised before the auth check: "/icons/..%2findex.html" must not
   // count as a public icon.
   const pathname = path.posix.normalize(decodeURIComponent(url.pathname));
-  return { url, pathname, requestPath };
+  return { url, pathname, requestPath, rawPath };
 }
 
 function contentDisposition(disposition: Disposition, filename: string): string {
@@ -69,6 +64,7 @@ const FILE_UPLOAD_PREFIX = "file-";
 // HTTP routes and the shared session boundary for WebSocket upgrades.
 export class HttpHandler {
   private readonly assets: Assets;
+  private htmlPreviews: HtmlPreviews;
   constructor(
     private auth: Auth,
     webDir: string,
@@ -90,6 +86,12 @@ export class HttpHandler {
     private workspacesOf: () => WorkspaceMatchInfo[] = () => [],
   ) {
     this.assets = new Assets(webDir);
+    this.htmlPreviews = new HtmlPreviews(
+      cwdOf,
+      projectOf,
+      notesOf,
+      (ws, input) => this.workspacePath(ws, input, path.isAbsolute(input)).abs,
+    );
   }
 
   buildId(): string {
@@ -98,8 +100,10 @@ export class HttpHandler {
 
   authorizeSocket(req: http.IncomingMessage): boolean {
     try {
-      // Previews share the production socket, never a worktree-specific endpoint.
+      // Previews share the production socket, never a worktree-specific endpoint,
+      // and sandboxed opaque-origin documents must never attach over WebSocket.
       return (
+        req.headers.origin !== "null" &&
         parseUiRoute(parseRequestTarget(req.url).pathname).id === null &&
         this.auth.isAuthenticated(req)
       );
@@ -139,6 +143,14 @@ export class HttpHandler {
       const requestPath = id === null ? raw : pathname;
       const isEntry = pathname === "" || pathname === "/" || pathname === "/index.html";
 
+      if (requestPath.startsWith("/html-preview/") || pathname.startsWith("/html-preview/")) {
+        const previewRawPath =
+          id !== null
+            ? requestTarget.rawPath.slice(("/preview/" + id).length)
+            : requestTarget.rawPath;
+        return this.htmlPreviews.serve(req, res, previewRawPath);
+      }
+
       if (this.auth.enabled) {
         if (pathname === "/login") return this.auth.handleLogin(req, res);
         // Install metadata must be fetchable without a session: iOS reads the
@@ -165,6 +177,13 @@ export class HttpHandler {
           return;
         }
       }
+
+      // Sandboxed content has an opaque origin, even on passwordless installations.
+      if (
+        req.headers.origin === "null" &&
+        (pathname.startsWith("/api/") || pathname === "/upload" || pathname === "/debug/snapshot")
+      )
+        return json(res, 403, { error: "Forbidden origin" });
 
       const uiStatus = pathname === "/api/ui";
       const allowPreviews = (uiStatus || id !== null) && (this.auth.enabled || localRequest(req));
@@ -198,6 +217,8 @@ export class HttpHandler {
           previews,
         });
       }
+      if (pathname === "/api/html-previews" || pathname.startsWith("/api/html-previews/"))
+        return this.htmlPreviews.handle(req, res, pathname);
 
       if (pathname.startsWith("/api/push/")) {
         return void this.handlePush(req, res, pathname.slice("/api/push/".length)).catch(

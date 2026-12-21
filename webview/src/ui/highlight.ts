@@ -51,6 +51,11 @@ const lowlight = createLowlight({
   yaml,
 });
 
+lowlight.registerAlias({
+  markdown: ["md", "mdx", "mkd", "mdown", "rmd"],
+  xml: ["html", "htm", "svg"],
+});
+
 function language(code: Element): string | null {
   const classes = code.properties.className;
   if (!Array.isArray(classes)) return null;
@@ -68,7 +73,7 @@ function textOf(node: ElementContent): string {
 }
 
 function highlightCode(code: Element): void {
-  const lang = language(code);
+  const lang = language(code)?.toLowerCase();
   if (!lang) return;
   const classes = code.properties.className as Array<string | number>;
   classes.unshift("hljs");
@@ -99,5 +104,6 @@ export function rehypeCodeHighlight() {
 // Highlighted tree for a whole file in the file viewer, or null when the
 // language is not one of those bundled.
 export function highlightTree(lang: string, code: string): Root | null {
-  return lowlight.registered(lang) ? lowlight.highlight(lang, code) : null;
+  const name = lang.toLowerCase();
+  return lowlight.registered(name) ? lowlight.highlight(name, code) : null;
 }

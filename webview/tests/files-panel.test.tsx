@@ -4,7 +4,7 @@ import { fileRoots, type FileRoot } from "../src/panels/fileRoots";
 import { FilesPanel } from "../src/panels/FilesPanel";
 import type { FileView } from "../src/panels/fileJson";
 import { fileIconName } from "../src/panels/FileIcon";
-import { languageFor } from "../src/panels/CodeView";
+import { languageFor } from "../src/documents/CodeView";
 import { FileOpenContext, linkFileRef, parseFileRef } from "../src/ui/fileRef";
 import { MdBlock } from "../src/chat/markdown";
 import type { Workspace } from "../src/domain/client";

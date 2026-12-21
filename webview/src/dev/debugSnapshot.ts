@@ -355,6 +355,14 @@ const TOOL_PAYLOAD_SELECTOR = [
 // system items follow it.
 export function trimmedHtml(maxMessages = 3): string {
   const clone = document.documentElement.cloneNode(true) as HTMLElement;
+  for (const block of clone.querySelectorAll("[data-code-source]"))
+    block.removeAttribute("data-code-source");
+  for (const frame of clone.querySelectorAll("iframe")) {
+    frame.removeAttribute("src");
+    frame.removeAttribute("srcdoc");
+  }
+  for (const link of clone.querySelectorAll('a[href*="html-preview/"]'))
+    link.removeAttribute("href");
   const liveLists = document.querySelectorAll(".messages");
   for (const [index, list] of [...clone.querySelectorAll(".messages")].entries()) {
     const items = transcriptItems(list);

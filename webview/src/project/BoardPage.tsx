@@ -3,7 +3,7 @@ import type { ReactNode } from "react";
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { IssueRefContext, ProsePathContext } from "../chat/markdown";
 import type { IssueModules, Project } from "../domain/client";
-import { FileOpenContext, splitFileRef, type FileRef } from "../ui/fileRef";
+import { FileOpenContext, splitFileRef } from "../ui/fileRef";
 import { Icon } from "../ui/Icon";
 import { SegmentedControl } from "../ui/SegmentedControl";
 import { recordTelemetry } from "../ui/telemetry";
@@ -11,6 +11,7 @@ import type { SessionInfo } from "./board";
 import "./BoardPage.css";
 import { IssueBoard, useIssueBoard } from "./IssuesView";
 import { NameInput } from "./NameInput";
+import { useDocumentNavigation } from "../documents/useDocumentNavigation";
 import { NotesView, reachable } from "./NotesView";
 import { ObjectiveBoard, useObjectiveBoard } from "./ObjectiveBoard";
 import { useBoardKeyboard } from "./useBoardKeyboard";
@@ -45,7 +46,8 @@ export const BoardPage = memo(function BoardPage({
   onDelete: () => void;
 }) {
   const [mode, setMode] = useState<"objectives" | "issues" | "notes">("objectives");
-  const [noteFile, setNoteFile] = useState<FileRef | null>(null);
+  const nav = useDocumentNavigation({ path: "" });
+  const { reset } = nav;
   // Where the open file was opened from: closing it goes back there.
   const [fileFrom, setFileFrom] = useState<"objectives" | "issues" | null>(null);
   const modeRef = useRef(mode);
@@ -100,12 +102,12 @@ export const BoardPage = memo(function BoardPage({
         returnScroll.current = pageRef.current?.querySelector(".bp-detail")?.scrollTop ?? null;
       }
       activate("notes");
-      setNoteFile(splitFileRef(ref));
+      reset(splitFileRef(ref));
     },
-    [activate],
+    [activate, reset],
   );
   const closeFile = () => {
-    setNoteFile(null);
+    reset({ path: "" });
     if (fileFrom) activate(fileFrom);
     else returnScroll.current = null;
     setFileFrom(null);
@@ -121,7 +123,6 @@ export const BoardPage = memo(function BoardPage({
     returnScroll.current = null;
     activate(m);
   };
-  const resolveFile = useCallback((path: string) => setNoteFile((f) => f && { ...f, path }), []);
   const sealed = project.status === "sealed";
   const accept = useCallback((path: string) => reachable(path, project.root), [project.root]);
   // Around the details and the notes: the issues and the files their text
@@ -138,7 +139,7 @@ export const BoardPage = memo(function BoardPage({
   const showNotes = mode === "notes";
   useBoardKeyboard(pageRef, (target) => {
     if (showNotes) {
-      if (noteFile) closeFile();
+      if (nav.current.target.path) closeFile();
       else onClose();
     } else if (target === searchRef.current && (showIssues ? issueFilter.search : filter.search)) {
       if (showIssues) setIssueFilter((f) => ({ ...f, search: "" }));
@@ -240,14 +241,13 @@ export const BoardPage = memo(function BoardPage({
           links(
             <NotesView
               project={project.id}
-              file={noteFile}
+              nav={nav}
               onOpen={(path) => {
                 setFileFrom(null);
                 returnScroll.current = null;
-                setNoteFile({ path });
+                if (nav.current.target.path) nav.navigate({ path });
+                else reset({ path });
               }}
-              onRef={openRef}
-              onResolve={resolveFile}
               onClose={closeFile}
             />,
           )

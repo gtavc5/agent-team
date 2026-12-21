@@ -44,13 +44,15 @@ Peers in a layer are independent. Session owns the host handle, panel tool and l
 | `webview/src/dev/`       | Debug snapshots and local replay tools.                                                                                                                        |
 | `webview/src/fonts/`     | Bundled Sarasa Mono SC font subsets and styles.                                                                                                                |
 
+The Files panel and Board notes share `webview/src/documents/` for Markdown, source lines and navigation. Chat repairs nested fences only in the renderer. HTML snippets use sandboxed srcdoc. File previews in `webview/src/media/` use short-lived grants from `service/src/server/http/html-previews.ts`. Keep capability URLs out of diagnostics and reset script permission on document changes.
+
 The eager CSS entry point, `webview/src/styles.css`, imports shared controls and
 subsystem styles in cascade order. The Board and Usage keep view-specific CSS
 in their lazy chunks and share eager rules with their loading surfaces.
 
 Webview imports, including type-only dependencies, point down the following layers (lowest first), with root entries (`App.tsx`, `main.tsx`) at the `shell` layer.
 
-`domain / ui → dev → state → viewport / workspace → chat / composer / usage → panels → project → sidebar → shell`
+`domain / ui → dev → state → viewport / workspace / media → chat / composer / usage → documents → panels → project → sidebar → shell`
 
 The static contract checks in `npm run check` enforce both the service and webview layers and detect import cycles within each subsystem.
 

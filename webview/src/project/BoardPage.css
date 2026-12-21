@@ -820,12 +820,6 @@
   flex-direction: column;
   overflow: auto;
 }
-.file-markdown.bn-md {
-  max-width: 860px;
-  padding: 16px 24px 32px;
-  font-size: var(--fs-text);
-  line-height: 1.7;
-}
 
 @media (max-width: 1100px) {
   .bp-detail {
@@ -960,9 +954,6 @@
   }
   .bn-close {
     display: none;
-  }
-  .file-markdown.bn-md {
-    padding: 12px 16px 24px;
   }
 }
 

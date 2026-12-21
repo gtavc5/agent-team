@@ -1,8 +1,10 @@
 import { useCallback, useContext, useEffect, useState, type ReactNode } from "react";
-import { ImagePathContext, MdBlock, ProsePathContext } from "../chat/markdown";
-import { FileOpenContext, splitFileRef, WIN_DRIVE, type FileRef } from "../ui/fileRef";
-import { CodeView, languageFor } from "../panels/CodeView";
-import { readFileJson, type FileResponse, type FileView } from "../panels/fileJson";
+import { ProsePathContext } from "../chat/markdown";
+import { FileReader, ReaderActions } from "../documents/FileReader";
+import { type DocumentNavigation } from "../documents/useDocumentNavigation";
+import type { ReaderTarget } from "../domain/documentTypes";
+import { WIN_DRIVE } from "../ui/fileRef";
+import { useFileJson, type FileView } from "../panels/fileJson";
 import { FileIcon } from "../panels/FileIcon";
 import { Icon } from "../ui/Icon";
 import { CopyImageButton, ImagePreview, useImagePreview } from "../panels/ImagePreview";
@@ -56,12 +58,6 @@ export function refFrom(from: string, ref: string): string {
 
 type Listing =
   { entries: Array<{ name: string; dir: boolean }> } | { error: string; missing: boolean } | null;
-
-function useFileJson(url: string): FileResponse<FileView> | null {
-  const [state, setState] = useState<{ url: string; result: FileResponse<FileView> }>();
-  useEffect(() => readFileJson<FileView>(url, (result) => setState({ url, result })), [url]);
-  return state?.url === url ? state.result : null;
-}
 
 // The notes' folders, each listed when it is first opened; the archive
 // starts closed, the rest open.
@@ -180,41 +176,28 @@ function NotesTree({
 // text as code with its line marked, a folder's entries, an image.
 export function FilePreview({
   project,
-  file,
-  onRef,
-  onResolve,
+  nav,
   onClose,
 }: {
   project: string;
-  file: FileRef;
-  // The path as the board writes it, when the server found the file under
-  // another (a shorthand for a path in src/, a note).
-  onResolve: (path: string) => void;
-  // A reference in it, resolved against it.
-  onRef: (ref: string) => void;
+  nav: DocumentNavigation;
   onClose: () => void;
 }) {
-  const result = useFileJson(fileUrl(project, file.path));
+  const file = nav.current.target;
+  const result = useFileJson(fileUrl(project, file.path), nav.revision);
   const view = result && "value" in result ? result.value : null;
   const raw = fileUrl(project, file.path, true);
   const image = useImagePreview(raw, view?.kind === "image" ? view.size : null);
   const found = view?.ref;
   const resolveImage = (ref: string) =>
     fileUrl(project, refFrom(found ?? file.path.replace(/\\/g, "/"), ref), true);
+  const { update } = nav;
   useEffect(() => {
-    const bare = (p: string) => p.replace(/\/+$/, "");
-    if (found && bare(found) !== bare(file.path)) onResolve(found);
-  }, [found, file.path, onResolve]);
-  const markdown = view?.kind === "text" && languageFor(file.path) === "markdown" && !file.line;
-  const openRef = useCallback(
-    (ref: string) => {
-      const parsed = splitFileRef(ref);
-      onRef(
-        `${refFrom(file.path, parsed.path)}${parsed.line ? `:${parsed.line}${parsed.endLine ? `-${parsed.endLine}` : ""}` : ""}`,
-      );
-    },
-    [file.path, onRef],
-  );
+    if (found && found.replace(/\/+$/, "") !== file.path.replace(/\/+$/, ""))
+      update({ target: { ...file, path: found } });
+  }, [found, file, update]);
+  const openRef = (r: ReaderTarget) =>
+    nav.navigate({ ...r, path: refFrom(found ?? file.path, r.path) });
   const accept = useContext(ProsePathContext);
   const acceptHere = useCallback(
     (ref: string) => accept?.(refFrom(file.path, ref)) ?? true,
@@ -224,13 +207,14 @@ export function FilePreview({
   return (
     <section className="bn-preview" aria-label={name}>
       <div className="bn-bar">
-        <button className="bp-back bn-back" aria-label="Back" onClick={onClose}>
+        <button className="bp-back bn-back" aria-label="Back to notes" onClick={onClose}>
           <Icon name="chevron" />
         </button>
         <span className="clip bn-path" title={view?.path ?? file.path}>
           <bdi>{file.path}</bdi>
         </span>
         <div className="fp-actions">
+          <ReaderActions nav={nav} path={view?.kind === "text" ? view.path : undefined} />
           {view?.kind === "image" && <CopyImageButton key={raw} raw={raw} preview={image} />}
           {view && view.kind !== "dir" && (
             <a
@@ -258,7 +242,7 @@ export function FilePreview({
               <div className="dir-view" aria-label="Did you mean">
                 <div className="file-note">Did you mean</div>
                 {result.candidates.map((c) => (
-                  <button key={c} className="dir-entry" onClick={() => onRef(c)}>
+                  <button key={c} className="dir-entry" onClick={() => nav.navigate({ path: c })}>
                     <FileIcon name={c.split("/").pop() ?? c} dir={false} />
                     <span className="clip dir-entry-name">{c}</span>
                   </button>
@@ -272,7 +256,7 @@ export function FilePreview({
               <button
                 key={e.name}
                 className={`dir-entry${e.dir ? " is-dir" : ""}`}
-                onClick={() => onRef(`${file.path.replace(/\/$/, "")}/${e.name}`)}
+                onClick={() => nav.navigate({ path: `${file.path.replace(/\/$/, "")}/${e.name}` })}
               >
                 <FileIcon name={e.name} dir={e.dir} />
                 <span className="clip dir-entry-name">{e.name}</span>
@@ -280,19 +264,17 @@ export function FilePreview({
             ))}
           </div>
         ) : view?.kind === "text" ? (
-          markdown ? (
-            <FileOpenContext.Provider value={openRef}>
-              <ProsePathContext.Provider value={acceptHere}>
-                <div className="file-markdown message-content bn-md">
-                  <ImagePathContext.Provider value={resolveImage}>
-                    <MdBlock>{view.content}</MdBlock>
-                  </ImagePathContext.Provider>
-                </div>
-              </ProsePathContext.Provider>
-            </FileOpenContext.Provider>
-          ) : (
-            <CodeView content={view.content} lang={languageFor(file.path)} target={file} />
-          )
+          <ProsePathContext.Provider value={acceptHere}>
+            <FileReader
+              key={JSON.stringify([project, file, nav.current.mode])}
+              nav={nav}
+              context={{ kind: "project", projectId: project }}
+              path={view.path}
+              content={view.content}
+              resolveImage={resolveImage}
+              onNavigate={openRef}
+            />
+          </ProsePathContext.Provider>
         ) : view?.kind === "image" ? (
           <ImagePreview preview={image} alt={name} />
         ) : (
@@ -313,19 +295,16 @@ export function FilePreview({
 
 export function NotesView({
   project,
-  file,
+  nav,
   onOpen,
-  onRef,
-  onResolve,
   onClose,
 }: {
   project: string;
-  file: FileRef | null;
+  nav: DocumentNavigation;
   onOpen: (path: string) => void;
-  onRef: (ref: string) => void;
-  onResolve: (path: string) => void;
   onClose: () => void;
 }) {
+  const file = nav.current.target.path ? nav.current.target : null;
   return (
     <div className={`bp-body bn-page${file ? " has-file" : ""}`}>
       <nav className="bp-nav bn-nav" aria-label="Notes">
@@ -333,14 +312,7 @@ export function NotesView({
       </nav>
       <main className="bp-main bn-main">
         {file ? (
-          <FilePreview
-            key={`${file.path}:${file.line ?? ""}`}
-            project={project}
-            file={file}
-            onRef={onRef}
-            onResolve={onResolve}
-            onClose={onClose}
-          />
+          <FilePreview project={project} nav={nav} onClose={onClose} />
         ) : (
           <div className="bp-empty">
             The lead&apos;s notes: rules, ideas, what each objective found out. Pick one to read it.

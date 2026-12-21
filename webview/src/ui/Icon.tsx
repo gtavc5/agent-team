@@ -14,6 +14,7 @@ export const ICONS = {
   restore: "M6 2.5V6H2.5M10 2.5V6h3.5M10 13.5V10h3.5M6 13.5V10H2.5",
   pin: "M4.5 2h7L11 3.5h-.5V7L13 9v1H3V9l2.5-2V3.5H5zM8 10v4.5",
   parent: "M5 2.5v7a3 3 0 0 0 3 3h5.5M1.75 5.75 5 2.5l3.25 3.25",
+  outline: "M2 4h1m2 0h9M2 8h1m2 0h9M2 12h1m2 0h9",
   chevron: "M6 4l4 4-4 4",
   output: "M2 8h8m-3-3 3 3-3 3M9 2.5h4.5v11H9",
   input: "M2 3h12v10H2zM5 6l2 2-2 2m4 0h2",

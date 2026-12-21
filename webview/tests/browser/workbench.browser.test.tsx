@@ -10,7 +10,7 @@ import { MessageItem } from "../../src/chat/messages";
 import { TranscriptChoiceScope } from "../../src/chat/transcriptChoices";
 import { AgentsPanel } from "../../src/panels/AgentsPanel";
 import { DiffView } from "../../src/panels/ChangesView";
-import { CodeView } from "../../src/panels/CodeView";
+import { CodeView } from "../../src/documents/CodeView";
 import type { UiDialogRequest } from "../../src/domain/client";
 import { AddAgentDialog, CreateWorkspaceDialog } from "../../src/workspace/dialogs";
 import { UiDialogModal } from "../../src/workspace/UiDialogModal";

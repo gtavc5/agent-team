@@ -1,7 +1,8 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { fireEvent, render, renderHook, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { ImagePathContext, MdBlock } from "../src/chat/markdown";
 import { FilesPanel } from "../src/panels/FilesPanel";
+import { useDocumentNavigation } from "../src/documents/useDocumentNavigation";
 import { FilePreview } from "../src/project/NotesView";
 
 const passthrough = [
@@ -140,14 +141,9 @@ it("routes Board and Notes Markdown images using the resolved note reference", a
     ["/p/project/a.png", "/p/project/a.png"],
   ];
   loadMarkdown(`/p/${path}`, [...routes.map(([url]) => url), "uploads/a.png"], path);
+  const { result } = renderHook(() => useDocumentNavigation({ path: "guide.md" }));
   const { container, findAllByRole } = render(
-    <FilePreview
-      project="p 1"
-      file={{ path: "guide.md" }}
-      onRef={vi.fn()}
-      onResolve={vi.fn()}
-      onClose={vi.fn()}
-    />,
+    <FilePreview project="p 1" nav={result.current} onClose={vi.fn()} />,
   );
   await findAllByRole("img");
   expect(sources(container)).toEqual([

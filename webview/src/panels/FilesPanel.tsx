@@ -1,18 +1,15 @@
 import type { FileRoot } from "./fileRoots";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useState, useRef, type ReactNode } from "react";
 import { CopyButton } from "../ui/CopyButton";
-import { ImagePathContext, MdBlock } from "../chat/markdown";
-import {
-  FileOpenContext,
-  splitFileRef,
-  WIN_DRIVE,
-  workspaceRawUrl,
-  type FileRef,
-} from "../ui/fileRef";
+import { FileReader, ReaderActions } from "../documents/FileReader";
+import { useDocumentNavigation } from "../documents/useDocumentNavigation";
+import type { ReaderTarget } from "../domain/documentTypes";
+
+import { WIN_DRIVE, workspaceRawUrl, type FileRef } from "../ui/fileRef";
 import { formatSize, utf8Length } from "../ui/format";
-import { CodeView, languageFor } from "./CodeView";
+import { languageFor } from "../documents/CodeView";
 import { FileIcon } from "./FileIcon";
-import { readFileJson, type FileResponse, type FileView } from "./fileJson";
+import { readFileJson, useFileJson, type FileResponse, type FileView } from "./fileJson";
 import { Icon } from "../ui/Icon";
 import { CopyImageButton, ImagePreview, useImagePreview } from "./ImagePreview";
 import {
@@ -143,10 +140,15 @@ export function FilesPanel({
   changesOnly?: boolean;
   openFile?: (path: string) => void;
 }) {
-  const [ref, setRef] = useState(target);
-  const [load, setLoad] = useState<Fetched<FileView>>({ loading: true });
-  // A line to show is a line of the source, not of the rendered page.
-  const [source, setSource] = useState(!!target.line);
+  const nav = useDocumentNavigation(target);
+  const ref = nav.current.target;
+  const last = useRef(ref);
+  useEffect(() => {
+    if (last.current !== ref) {
+      last.current = ref;
+      onOpen?.(ref);
+    }
+  }, [ref, onOpen]);
   // The branch's changes, and the one whose diff is shown.
   const [changesOn, setChangesOn] = useState(!!changesOnly);
   const [changes, setChanges] = useState<Fetched<Changes>>({ loading: true });
@@ -160,27 +162,17 @@ export function FilesPanel({
       return next;
     });
   const literal = ref.literalPath ? "&literal=1" : "";
-  useEffect(() => {
-    if (changesOnly) return;
-    const query = `ws=${encodeURIComponent(wsId)}&path=${encodeURIComponent(ref.path)}${literal}`;
-    return fetchJson<FileView>(`api/file?${query}`, setLoad);
-  }, [wsId, ref.path, ref.literalPath, changesOnly, literal]);
-
+  const url = `api/file?ws=${encodeURIComponent(wsId)}&path=${encodeURIComponent(ref.path)}${literal}`;
+  const load: Fetched<FileView> = useFileJson(changesOnly ? null : url, nav.revision) ?? {
+    loading: true,
+  };
   const view = "value" in load ? load.value : null;
   const path = view?.path ?? ("path" in load && load.path ? load.path : ref.path);
   const rawUrl = (p: string) => workspaceRawUrl(wsId, p, ref.literalPath);
   const raw = rawUrl(path);
   const filename = path.split(/[\\/]/).pop() || path;
   const image = useImagePreview(raw, !changesOn && view?.kind === "image" ? view.size : null);
-  const isMarkdown = view?.kind === "text" && languageFor(path) === "markdown";
-  const go = (next: FileRef) => {
-    if (next.path !== ref.path || Boolean(next.literalPath) !== Boolean(ref.literalPath)) {
-      setLoad({ loading: true });
-    }
-    setSource(!!next.line);
-    setRef(next);
-    onOpen?.(next);
-  };
+  const go = nav.navigate;
   const open = (p: string) => go({ path: p });
   // A note reads paths as the board does: notes/... in the project's notes,
   // ./ and ../ from the note, the rest from the session's folder.
@@ -196,13 +188,11 @@ export function FilesPanel({
     // A literal preview keeps '..' for the filesystem to walk across symlinks.
     return rawUrl(literal ? `${dir.replace(/[\\/]+$/, "")}/${p}` : resolveFrom(dir, p));
   };
-  const openRef = (r: string) => {
-    const parsed = splitFileRef(r);
+  const openRef = (parsed: ReaderTarget) =>
     go({
       ...parsed,
       path: view?.ref ? noteRef(parsed.path) : resolveFrom(parentOf(path), parsed.path),
     });
-  };
   // Worktrees usually live inside the repository: the deepest folder wins.
   const norm = normPath(path);
   const root = roots
@@ -335,11 +325,7 @@ export function FilesPanel({
           </span>
         </div>
         <div className="fp-actions">
-          {isMarkdown && (
-            <button className="fp-btn" onClick={() => setSource((v) => !v)}>
-              {source ? "Preview" : "Source"}
-            </button>
-          )}
+          <ReaderActions nav={nav} path={view?.kind === "text" ? path : undefined} />
           <CopyButton
             className="fp-btn"
             source={path}
@@ -385,18 +371,17 @@ export function FilesPanel({
         {"loading" in load && <div className="file-note">Loading…</div>}
         {"error" in load && <div className="file-note file-error">{load.error}</div>}
         {view?.kind === "dir" && <DirView view={view} open={open} />}
-        {view?.kind === "text" &&
-          (isMarkdown && !source ? (
-            <div className="file-markdown message-content">
-              <FileOpenContext.Provider value={openRef}>
-                <ImagePathContext.Provider value={resolveImage}>
-                  <MdBlock>{view.content}</MdBlock>
-                </ImagePathContext.Provider>
-              </FileOpenContext.Provider>
-            </div>
-          ) : (
-            <CodeView content={view.content} lang={languageFor(path)} target={ref} />
-          ))}
+        {view?.kind === "text" && (
+          <FileReader
+            key={JSON.stringify([wsId, ref, nav.current.mode])}
+            nav={nav}
+            context={{ kind: "workspace", wsId }}
+            path={path}
+            content={view.content}
+            resolveImage={resolveImage}
+            onNavigate={openRef}
+          />
+        )}
         {view?.kind === "text" && view.truncated && (
           <div className="file-note">
             Showing the first {formatSize(utf8Length(view.content))} of {formatSize(view.size)}.

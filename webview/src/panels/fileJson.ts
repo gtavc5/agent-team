@@ -1,3 +1,5 @@
+import { useState, useEffect } from "react";
+
 interface DirEntry {
   name: string;
   dir: boolean;
@@ -32,4 +34,20 @@ export function readFileJson<T>(url: string, done: (r: FileResponse<T>) => void)
   return () => {
     cancelled = true;
   };
+}
+
+export function useFileJson(url: string | null, revision: number) {
+  const [state, setState] = useState<{
+    url: string;
+    revision: number;
+    result: FileResponse<FileView>;
+  }>();
+  useEffect(
+    () =>
+      url
+        ? readFileJson<FileView>(url, (result) => setState({ url, revision, result }))
+        : undefined,
+    [url, revision],
+  );
+  return state?.url === url && state.revision === revision ? state.result : null;
 }

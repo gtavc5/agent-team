@@ -29,7 +29,7 @@ afterAll(async () => {
 
 export async function pilotBrowser(
   setup: (root: string) => WorkspaceState[],
-  exercise: (page: Page, server: Server) => Promise<void>,
+  exercise: (page: Page, server: Server) => Promise<void | { channel: string; message: string }[]>,
   contextOptions?: BrowserContextOptions,
 ) {
   ensureWebviewBuilt(false, true);
@@ -40,18 +40,21 @@ export async function pilotBrowser(
       const context = await browser.newContext({
         viewport: { width: 1280, height: 800 },
         reducedMotion: "reduce",
+        // Seed only the app origin. Init scripts also run in opaque sandbox frames.
+        storageState: {
+          cookies: [],
+          origins: [{ origin, localStorage: [{ name: "activeWsId", value: firstWorkspaceId }] }],
+        },
         ...contextOptions,
       });
       try {
         const page = await context.newPage();
         page.setDefaultTimeout(6_000);
         const checkErrors = observeBrowserErrors(page);
-        await page.addInitScript((id) => {
-          if (!localStorage.getItem("activeWsId")) localStorage.setItem("activeWsId", id);
-        }, firstWorkspaceId);
         await page.goto(origin);
         try {
-          await exercise(page, server);
+          const expected = await exercise(page, server);
+          checkErrors(expected ?? []);
         } catch (error) {
           console.error(
             await page
@@ -61,7 +64,6 @@ export async function pilotBrowser(
           );
           throw error;
         }
-        checkErrors();
       } finally {
         await context.close();
       }

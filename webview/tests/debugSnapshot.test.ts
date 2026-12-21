@@ -4,7 +4,7 @@ import { createElement, Fragment } from "react";
 import activeTurn from "./fixtures/debug-active-turn.html?raw";
 import queuedTurn from "./fixtures/debug-queued-turn.html?raw";
 import { collectSnapshot, trimmedHtml } from "../src/dev/debugSnapshot";
-import { CodeView } from "../src/panels/CodeView";
+import { CodeView } from "../src/documents/CodeView";
 import { PlainText } from "../src/ui/PlainText";
 
 afterEach(() => {
@@ -76,4 +76,14 @@ it("trimmedHtml clamps transcript and code text only in the cloned DOM", () => {
   expect(clone.querySelector("body style")?.textContent).toBe(css);
   expect(html.length).toBeLessThan(css.length + 5000);
   expect(container.innerHTML).toBe(liveHtml);
+});
+
+it("keeps preview grants and embedded source out of diagnostic snapshots", () => {
+  document.body.innerHTML = `<iframe src="html-preview/private-grant/report.html"></iframe>
+    <a href="html-preview/private-grant/report.html">Open preview</a>
+    <div data-code-source="private-code"><iframe srcdoc="private-snippet"></iframe></div>`;
+  const snapshot = collectSnapshot();
+  expect(snapshot.html).toContain("Open preview");
+  expect(JSON.stringify(snapshot)).not.toContain("private-");
+  expect(document.querySelector("iframe")?.src).toContain("private-grant");
 });

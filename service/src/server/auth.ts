@@ -1,7 +1,7 @@
 import * as crypto from "crypto";
 import type * as http from "http";
 import type { AuthConfig } from "../config/config";
-import { readBody } from "./response";
+import { readBody } from "./http/response";
 
 // Cookie sessions for the one configured user. The config is read on every
 // call: config.toml hot-reloads.

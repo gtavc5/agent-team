@@ -34,14 +34,14 @@ import { CopyButton } from "../ui/CopyButton";
 import { AgentAvatar } from "../workspace/avatar";
 import { agentNameColor } from "../workspace/agents";
 import type { AgentInfo } from "../domain/client";
-import {
-  DiagramPreview,
-  diagramLanguage,
-  diagramSource,
-  useDiagramPreview,
-} from "./DiagramPreview";
-import { type DiagramLanguage } from "./diagramTypes";
+import { DiagramPreview, useDiagramPreview } from "./DiagramPreview";
+import type { DiagramLanguage } from "./diagramTypes";
 
+import { HtmlCodeBlock } from "./HtmlCodeBlock";
+import { MarkdownCodeBlock } from "./MarkdownCodeBlock";
+import { isMarkdownLanguage, repairMarkdownFences } from "./markdownFences";
+import { remarkAlerts, type MdNode } from "./markdownExtensions";
+const MarkdownSource = createContext("");
 const DiagramSlot = createContext("");
 const RawBlocksContext = createContext<{
   raws: RawBlock[];
@@ -57,6 +57,22 @@ function copyCode(pre: HTMLPreElement | null) {
   return code ? codeText(code) : "";
 }
 
+function textOf(node: ReactNode): string {
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map(textOf).join("");
+  return isValidElement<{ children?: ReactNode }>(node) ? textOf(node.props.children) : "";
+}
+
+function incompleteFence(text: string, node: ExtraProps["node"]): boolean {
+  const position = node?.position;
+  if (!position) return false;
+  const raw = text.slice(position.start.offset, position.end.offset);
+  const open = /^(`{3,}|~{3,})/.exec(raw)?.[1];
+  if (!open) return false;
+  const end = raw.lastIndexOf("\n");
+  return end < 0 || !/^[ \t>]*(`{3,}|~{3,})\s*$/.exec(raw.slice(end + 1))?.[1].startsWith(open);
+}
+
 function DiagramCodeBlock({
   language,
   offset,
@@ -68,7 +84,7 @@ function DiagramCodeBlock({
 }) {
   const pre = useRef<HTMLPreElement>(null);
   const slot = useContext(DiagramSlot);
-  const view = useDiagramPreview(language, diagramSource(children), slot, offset);
+  const view = useDiagramPreview(language, textOf(children).replace(/\r?\n$/, ""), slot, offset);
   return (
     <>
       <div className="code-block code-block--diagram">
@@ -90,8 +106,11 @@ function DiagramCodeBlock({
 export function CodeBlock({ children, node, ...rest }: PreProps & ExtraProps) {
   const pre = useRef<HTMLPreElement>(null);
   const rawCtx = useContext(RawBlocksContext);
-  if (rawCtx && isValidElement<{ className?: string }>(children)) {
-    const lang = /(?:^|\s)language-(\S+)/.exec(children.props.className ?? "")?.[1];
+  const text = useContext(MarkdownSource);
+  const lang = isValidElement<{ className?: string }>(children)
+    ? /(?:^|\s)language-(\S+)/.exec(children.props.className ?? "")?.[1]
+    : undefined;
+  if (rawCtx) {
     if (lang?.startsWith(rawCtx.marker)) {
       const idx = Number(lang.slice(rawCtx.marker.length));
       const raw = Number.isInteger(idx) ? rawCtx.raws[idx] : undefined;
@@ -141,8 +160,18 @@ export function CodeBlock({ children, node, ...rest }: PreProps & ExtraProps) {
       }
     }
   }
-  const language = diagramLanguage(children);
-  if (language)
+  const lower = lang?.toLowerCase();
+  if (lang && (isMarkdownLanguage(lang) || lower === "html" || lower === "htm")) {
+    const source = textOf(children).replace(/\r?\n$/, "");
+    const props = { lang, source, preProps: rest, children };
+    if (isMarkdownLanguage(lang)) {
+      return <MarkdownCodeBlock {...props} preview={<MdBlock>{source}</MdBlock>} />;
+    }
+    const streaming = incompleteFence(text, node);
+    return <HtmlCodeBlock key={streaming ? "pending" : source} {...props} streaming={streaming} />;
+  }
+  const language = lower === "dot" ? "graphviz" : lower;
+  if (language === "mermaid" || language === "graphviz")
     return (
       <DiagramCodeBlock {...rest} language={language} offset={node?.position?.start.offset}>
         {children}
@@ -182,14 +211,9 @@ export const IssueRefContext = createContext<IssueRefs | null>(null);
 
 const ISSUE_HREF = "#issue:";
 
-interface MdNode {
-  type: string;
-  value?: string;
-  url?: string;
-  children?: MdNode[];
-  data?: { hName?: string; hProperties?: Record<string, unknown> };
-}
-
+export const DocumentLinkContext = createContext<
+  ((href: string, openable: ((path: string) => boolean) | null) => (() => void) | undefined) | null
+>(null);
 interface Found {
   index: number;
   text: string;
@@ -375,6 +399,7 @@ export function FileRefCode({
 // as code with the target on hover, and open in the file viewer.
 function Link({ href, children, node: _node, ...rest }: ComponentProps<"a"> & ExtraProps) {
   const openable = useOpenable();
+  const resolve = useContext(DocumentLinkContext);
   const issue = useContext(IssueRefContext) ? issueOf(href) : null;
   if (issue)
     return (
@@ -388,6 +413,26 @@ function Link({ href, children, node: _node, ...rest }: ComponentProps<"a"> & Ex
         <InLink.Provider value={true}>{children}</InLink.Provider>
       </a>
     );
+  }
+  if (resolve && href) {
+    const follow = resolve(href, openable);
+    if (follow) {
+      // A path:line reference must never become a browser protocol handler.
+      const local = /^[a-z][a-z0-9+.-]*:/i.test(href) || href.startsWith("//") ? "./" + href : href;
+      return (
+        <a
+          {...rest}
+          href={local}
+          title={rest.title ?? href}
+          onClick={(event) => {
+            event.preventDefault();
+            follow();
+          }}
+        >
+          <InLink.Provider value={true}>{children}</InLink.Provider>
+        </a>
+      );
+    }
   }
   const target = href ? linkFileRef(href) : null;
   return (
@@ -629,6 +674,7 @@ const mdRemarkPlugins: Options["remarkPlugins"] = [
   remarkCjkFriendly,
   remarkHtmlBreaks,
   remarkDetails,
+  remarkAlerts,
 ];
 // A row of text has no blocks to fold.
 const inlineRemarkPlugins: Options["remarkPlugins"] = [
@@ -678,6 +724,8 @@ function useMathPlugins(needed: boolean): MathPlugins | null {
 // Memoized so a re-render only re-parses blocks whose text actually changed
 // (inline plugin arrays would defeat react-markdown's own memoization).
 type MdBlockProps = {
+  repairFences?: boolean;
+  extensions?: Pick<Options, "remarkPlugins" | "rehypePlugins" | "components">;
   children: string;
   thinking?: boolean;
   excerpt?: boolean;
@@ -691,6 +739,7 @@ const MdChunk = memo(function MdChunk({
   children,
   thinking,
   diagramSlot,
+  extensions,
   workerAgent,
   workerPrefix,
 }: Omit<MdBlockProps, "excerpt" | "onOpenRaw">) {
@@ -710,27 +759,35 @@ const MdChunk = memo(function MdChunk({
   const remark = math?.remark ?? mdRemarkPlugins;
   const remarkPlugins = useMemo(
     () =>
-      refs || paths || workerPrefix
+      refs || paths || workerPrefix || extensions
         ? [
             ...(remark ?? []),
             ...(refs ? [remarkIssueRefs(refs.pattern)] : []),
             ...(paths ? [remarkProsePaths(paths)] : []),
+            ...(extensions?.remarkPlugins ?? []),
             ...(workerPrefix ? [remarkWorkerReport(workerPrefix)] : []),
           ]
         : remark,
-    [refs, paths, remark, workerPrefix],
+    [refs, paths, remark, workerPrefix, extensions],
+  );
+  const rehype = math?.rehype ?? mdRehypePlugins;
+  const rehypePlugins = useMemo(
+    () => (extensions ? [...(rehype ?? []), ...(extensions.rehypePlugins ?? [])] : rehype),
+    [extensions, rehype],
   );
   const report = workerAgent && workerPrefix ? { agent: workerAgent, prefix: workerPrefix } : null;
   const block = (
     <WorkerReportContext.Provider value={report}>
-      <Markdown
-        remarkPlugins={remarkPlugins}
-        rehypePlugins={math?.rehype ?? mdRehypePlugins}
-        components={mdComponents}
-        urlTransform={urlTransform}
-      >
-        {text}
-      </Markdown>
+      <MarkdownSource.Provider value={text}>
+        <Markdown
+          remarkPlugins={remarkPlugins}
+          rehypePlugins={rehypePlugins}
+          components={extensions ? { ...mdComponents, ...extensions.components } : mdComponents}
+          urlTransform={urlTransform}
+        >
+          {text}
+        </Markdown>
+      </MarkdownSource.Provider>
     </WorkerReportContext.Provider>
   );
   return diagramSlot ? <DiagramSlot value={diagramSlot}>{block}</DiagramSlot> : block;
@@ -738,6 +795,7 @@ const MdChunk = memo(function MdChunk({
 
 function usePlannedMarkdown(
   source: string,
+  repairFences: boolean,
   excerpt: boolean,
   onOpenRaw?: (block: RawBlock, opener: HTMLElement) => void,
   workerPrefix?: string,
@@ -745,11 +803,11 @@ function usePlannedMarkdown(
   const showExcerpt = excerpt || Boolean(onOpenRaw);
   const plan = useMemo(
     () =>
-      planSource(source, {
+      planSource(repairFences ? repairMarkdownFences(source) : source, {
         aggregateCap: showExcerpt ? CHAT_AGGREGATE_CAP : undefined,
         workerPrefix,
       }),
-    [source, showExcerpt, workerPrefix],
+    [source, repairFences, showExcerpt, workerPrefix],
   );
   const rawCtx = useMemo(
     () =>
@@ -763,12 +821,19 @@ function usePlannedMarkdown(
 
 export const MdBlock = memo(function MdBlock({
   children,
+  repairFences = true,
   excerpt = false,
   onOpenRaw,
   workerPrefix,
   ...rest
 }: MdBlockProps) {
-  const { text, rawCtx } = usePlannedMarkdown(children, excerpt, onOpenRaw, workerPrefix);
+  const { text, rawCtx } = usePlannedMarkdown(
+    children,
+    repairFences,
+    excerpt,
+    onOpenRaw,
+    workerPrefix,
+  );
   // Keep Provider mounted unconditionally so crossing 24 KB never remounts chunks.
   return (
     <RawBlocksContext.Provider value={rawCtx}>
@@ -888,12 +953,19 @@ export function markdownBlocks(text: string): string[] {
 export function StreamingMdBlock({
   children,
   thinking,
+  repairFences = true,
   excerpt = false,
   onOpenRaw,
   workerAgent,
   workerPrefix,
 }: MdBlockProps) {
-  const { text, rawCtx } = usePlannedMarkdown(children, excerpt, onOpenRaw, workerPrefix);
+  const { text, rawCtx } = usePlannedMarkdown(
+    children,
+    repairFences,
+    excerpt,
+    onOpenRaw,
+    workerPrefix,
+  );
   return (
     <RawBlocksContext.Provider value={rawCtx}>
       {markdownBlocks(text).map((block, i) => (

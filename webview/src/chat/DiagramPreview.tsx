@@ -1,6 +1,5 @@
 import type { DiagramLanguage, DiagramTheme } from "./diagramTypes";
 import {
-  isValidElement,
   useContext,
   useEffect,
   useId,
@@ -16,28 +15,6 @@ import { telemetryTarget } from "../ui/telemetryEvents";
 import { DiagramCache, DiagramCacheContext, type DiagramAnswer } from "./diagramCache";
 import { useTranscriptChoice, useTranscriptChoiceOwner } from "./transcriptChoices";
 import "./DiagramPreview.css";
-
-function textOf(node: ReactNode): string {
-  if (typeof node === "string" || typeof node === "number") return String(node);
-  if (Array.isArray(node)) return node.map(textOf).join("");
-  return isValidElement<{ children?: ReactNode }>(node) ? textOf(node.props.children) : "";
-}
-
-export function diagramSource(children: ReactNode): string {
-  return textOf(children).replace(/\r?\n$/, "");
-}
-
-export function diagramLanguage(children: ReactNode): DiagramLanguage | null {
-  if (!isValidElement<{ className?: string }>(children)) return null;
-  const classes = children.props.className?.split(/\s+/) ?? [];
-  const language = classes
-    .find((name) => name.toLowerCase().startsWith("language-"))
-    ?.slice(9)
-    .toLowerCase();
-  if (language === "mermaid") return "mermaid";
-  if (language === "graphviz" || language === "dot") return "graphviz";
-  return null;
-}
 
 function currentTheme(): DiagramTheme {
   return document.documentElement.dataset.theme === "dark" ? "dark" : "light";

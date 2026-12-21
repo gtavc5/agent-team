@@ -3,16 +3,46 @@ import TurndownService from "turndown";
 const turndown = new TurndownService({ headingStyle: "atx", codeBlockStyle: "fenced" });
 // Text copies as it reads: a path keeps its underscores and backslashes.
 turndown.escape = (text) => text;
+function fencedCode(text: string, lang = "") {
+  const longest = (text.match(/`+/g) ?? []).reduce((n, run) => Math.max(n, run.length), 0);
+  const fence = "`".repeat(Math.max(3, longest + 1));
+  return `${fence}${lang}\n${text}\n${fence}`;
+}
+turndown.addRule("readerControls", {
+  filter: (node) => node.matches(".md-heading-anchor,.code-card-bar,.md-alert-title"),
+  replacement: () => "",
+});
+turndown.addRule("codeCard", {
+  filter: (node) =>
+    node.nodeName === "DIV" &&
+    node.classList.contains("code-card") &&
+    node.hasAttribute("data-code-source"),
+  replacement: (_content, node) => {
+    const source = node.getAttribute("data-code-source") ?? "";
+    const lang = node.getAttribute("data-code-lang") ?? "";
+    return `\n${fencedCode(source, lang)}\n`;
+  },
+});
+turndown.addRule("mdAlert", {
+  filter: (node) =>
+    node.nodeName === "BLOCKQUOTE" &&
+    node.classList.contains("md-alert") &&
+    node.hasAttribute("data-alert-type"),
+  replacement: (content, node) => {
+    const kind = (node.getAttribute("data-alert-type") ?? "NOTE").toUpperCase();
+    const lines = content
+      .trim()
+      .split("\n")
+      .map((line) => (line ? `> ${line}` : ">"));
+    return `\n\n> [!${kind}]\n${lines.join("\n")}\n\n`;
+  },
+});
 turndown.addRule("fencedCodeBlock", {
   filter: (node) => node.nodeName === "PRE" && !!node.querySelector("code"),
   replacement: (_content, node) => {
     const code = node.querySelector("code")!;
     const lang = [...code.classList].find((c) => c.startsWith("language-"))?.slice(9) ?? "";
-    const text = codeText(code);
-    // Longer than any run of backticks in the code, so its own ``` stay inside.
-    const longest = (text.match(/`+/g) ?? []).reduce((n, run) => Math.max(n, run.length), 0);
-    const fence = "`".repeat(Math.max(3, longest + 1));
-    return `\n${fence}${lang}\n${text}\n${fence}\n`;
+    return `\n${fencedCode(codeText(code), lang)}\n`;
   },
 });
 
@@ -51,7 +81,8 @@ export function codeText(code: Element): string {
 }
 
 // Drawn with user-select: none; Chrome still puts them in a selection's range.
-const UNSELECTABLE = ".copy-btn, .message-actions, .step-header, .subagent-header";
+const UNSELECTABLE =
+  ".copy-btn, .md-heading-anchor, .code-card-bar, .message-actions, .step-header, .subagent-header";
 
 function codeAround(node: Node): Element | null {
   return (node instanceof Element ? node : node.parentElement)?.closest("pre, code") ?? null;
@@ -69,13 +100,32 @@ function selectionText(): string | null {
     return null;
   }
   const div = document.createElement("div");
-  for (const range of ranges) div.appendChild(range.cloneContents());
+  for (const range of ranges) {
+    const fragment = range.cloneContents();
+    // cloneContents copies attributes even on partially selected ancestors.
+    // Only complete cards may substitute their original source for visible text.
+    for (const [boundary, edge] of [
+      [range.startContainer, "firstChild"],
+      [range.endContainer, "lastChild"],
+    ] as const) {
+      let clone: Node | null = fragment;
+      for (
+        let node = boundary;
+        node !== range.commonAncestorContainer && clone;
+        node = node.parentNode!
+      ) {
+        clone = clone[edge];
+        if (clone instanceof Element) clone.removeAttribute("data-code-source");
+      }
+    }
+    div.appendChild(fragment);
+  }
   for (const el of div.querySelectorAll(UNSELECTABLE)) el.remove();
   const around = ranges.map((range) => codeAround(range.commonAncestorContainer));
   if (around[0] && around.every((code) => code === around[0])) return codeText(div);
   // A triple click takes the start of the next block along, an empty clone.
   // A link's code holds the code it was written with.
-  const codes = [...div.querySelectorAll("code")].filter(
+  const codes = [...div.querySelectorAll("code:not(.code-card code)")].filter(
     (code) => code.textContent?.trim() && !code.querySelector("code"),
   );
   if (codes.length === 1 && codes[0].textContent?.trim() === div.textContent?.trim()) {
