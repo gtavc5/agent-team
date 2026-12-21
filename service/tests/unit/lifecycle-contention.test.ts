@@ -29,7 +29,7 @@ const rec = (i: number, at = 1_700_000_000_000 + i * 100): LifecycleRecord => ({
 });
 
 // These two journeys each open and commit over 1,000 SQLite writes on the runner filesystem.
-const streamingTimeout = process.platform === "win32" ? 30_000 : undefined;
+const streamingTimeout = 30_000;
 
 const writeAll = (dir: string, rows: LifecycleRecord[]) => {
   const write = lifecycleWriter({ dataDir: dir, workspaceId: "ws" }, "pi", () => "s1")!;
