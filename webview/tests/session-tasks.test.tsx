@@ -1,3 +1,4 @@
+import { openAgents } from "./helpers/appTestKit";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { fireEvent, within, act } from "@testing-library/react";
 import type { AgentInfo, Workspace } from "../src/domain/client";
@@ -167,15 +168,14 @@ describe("Stop in the app", () => {
     expect(row.queryByRole("button", { name: "Stop running agents (2)" })).toBeNull();
   });
 
-  it("leaves an agent that only waits on background work to its card's own stops", () => {
+  it("leaves an agent that only waits on background work to its card's own stops", async () => {
     const waiting = agent("a", {
       state: "waiting",
       backgroundTasks: [shellTask],
     });
     const sock = boot([ws("w", [waiting])]);
     expect(document.querySelector(".btn-abort")).toBeNull();
-    const agents = document.querySelector(".agents-chip")!;
-    fireEvent.click(agents);
+    await openAgents();
     fireEvent.click(within(document.body).getByRole("button", { name: "Stop sleep" }));
     expect(sock.frames().at(-1)).toEqual({
       type: "cancel_subagent",

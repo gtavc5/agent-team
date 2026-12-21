@@ -1,3 +1,4 @@
+import { detectHtmlFeatures } from "../../../shared/html-features";
 import * as fs from "fs";
 import * as path from "path";
 
@@ -101,16 +102,6 @@ async function readSnapshotFile(file: string, expected: fs.Stats): Promise<Buffe
   }
 }
 
-function detectScripts(html: string): boolean {
-  return /<script\b|\bon[a-z]{2,20}\s*=|javascript:/i.test(html);
-}
-
-function detectExternalRefs(html: string): boolean {
-  return /(?:src|href|poster|action)\s*=\s*["']?\s*(?:https?:|\/\/)|url\(\s*["']?\s*(?:https?:|\/\/)/i.test(
-    html,
-  );
-}
-
 async function resolveAllowedRoots(roots: readonly string[]): Promise<string[]> {
   const real: string[] = [];
   for (const r of roots) {
@@ -168,9 +159,7 @@ export async function buildHtmlPreviewSnapshot(
   const entryBuf = await readSnapshotFile(realEntry, lstat);
 
   const entryName = path.basename(realEntry);
-  const htmlText = entryBuf.toString("utf-8");
-  const hasScripts = detectScripts(htmlText);
-  const hasExternalRefs = detectExternalRefs(htmlText);
+  const { hasScripts, hasExternalRefs } = detectHtmlFeatures(entryBuf.toString("utf-8"));
 
   const assets = new Map<string, PreviewAsset>();
   assets.set(entryName, {

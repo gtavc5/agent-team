@@ -44,21 +44,26 @@ function seedContextHistory(dir: string, workspaceId: string) {
   saveWorkspace(dir, workspace);
 }
 
+async function openLeadCard(page: Page) {
+  await page.getByRole("button", { name: "Agents and sessions" }).click();
+  const lead = page
+    .getByRole("complementary", { name: "Agents" })
+    .getByRole("region", { name: "agent-team · lead" });
+  await lead.waitFor();
+  const unfold = lead.getByRole("button", { name: /^Unfold / });
+  if (await unfold.isVisible()) await unfold.click();
+  return lead;
+}
+
 async function runClearContextFlow(page: Page, origin: string) {
   await page.goto(origin);
-  const agents = page.getByRole("button", { name: "Agents and sessions" });
-  const actions = page
-    .getByRole("complementary", { name: "Agents" })
-    .getByRole("button", { name: /^Actions for / })
-    .first();
+  const lead = await openLeadCard(page);
+  const actions = lead.getByRole("button", { name: /^Actions for / }).first();
   const open = async () => {
     await actions.click();
     await page.getByRole("button", { name: /Clear .*'s context/ }).click();
   };
   const dialog = page.getByRole("dialog", { name: /Clear .*'s context\?/ });
-  await agents.click();
-  const unfold = page.locator('.ap-session.active .ap-toggle[aria-expanded="false"]');
-  if (await unfold.isVisible()) await unfold.click();
   await open();
   await dialog.waitFor();
   await page.keyboard.press("Escape");
@@ -206,14 +211,12 @@ describe("telemetry enabled", () => {
         });
       });
       await page.goto(origin);
-      await page.getByRole("button", { name: "Agents and sessions" }).first().click();
-      const unfold = page.locator('.ap-session.active .ap-toggle[aria-expanded="false"]');
-      if (await unfold.isVisible()) await unfold.click();
+      const lead = await openLeadCard(page);
       const kinds = ["session", "project", "agent"];
       for (const kind of kinds) {
         const opener =
           kind === "agent"
-            ? page.getByRole("button", { name: "+ Agent" }).first()
+            ? lead.getByRole("button", { name: "+ Agent" })
             : page.getByTitle(`New ${kind}`, { exact: true });
         await opener.click();
         const dialog = page.getByRole("dialog", { name: new RegExp(`${kind}$`, "i") });

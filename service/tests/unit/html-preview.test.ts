@@ -70,7 +70,7 @@ beforeAll(async () => {
     fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(
     join(demo, "index.html"),
-    '<link href="./style.css" rel="stylesheet"><script src="app.js"></script><img src="https://example.org/icon">',
+    '<link href="./style.css" rel="stylesheet"><script src="app.js"></script><img srcset="https://example.org/icon 2x">',
   );
   fs.writeFileSync(join(demo, "style.css"), "body{color:red}");
   fs.writeFileSync(join(demo, "app.js"), "document.title='Ready'");
@@ -248,6 +248,24 @@ describe("HTML preview grants", () => {
     expect(await grant(input)).toMatchObject({ assetCount: 1, truncated: true });
     fs.truncateSync(join(dir, "file.html"), HTML_PREVIEW_LIMITS.maxEntryBytes + 1);
     expect((await create(input)).status).toBe(413);
+  });
+
+  it("evicts the oldest large preview before reaching the grant count limit", async () => {
+    const dir = join(repo, "large");
+    fs.mkdirSync(dir);
+    fs.writeFileSync(join(dir, "index.html"), '<style>@import "//example.org/styles.css";</style>');
+    for (let i = 0; i < 4; i++) {
+      const file = join(dir, i + ".png");
+      fs.writeFileSync(file, "");
+      fs.truncateSync(file, 7 * 1024 * 1024);
+    }
+    const input = { ...entry, path: "large/index.html" };
+    const first = await grant(input);
+    expect(first.hasExternalRefs).toBe(true);
+    const second = await grant(input);
+    for (let i = 0; i < 3; i++) await grant(input);
+    expect((await request("/" + first.url)).status).toBe(404);
+    expect((await request("/" + second.url)).status).toBe(200);
   });
 
   it("fails closed when a grant reaches its expiration time", async () => {

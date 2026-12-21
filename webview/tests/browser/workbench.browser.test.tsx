@@ -638,6 +638,10 @@ it("stacks phone side-panel sheets above Jump to latest and below toasts without
     await expect.element(panel).toBeVisible();
     const el = panel.element();
     if (panelName === "Files") await expect.element(panel.getByText(imageName)).toBeVisible();
+    if (panelName === "Agents") {
+      await expect.element(panel.getByText("npm test")).toBeVisible();
+      expect(panel.getByRole("button", { name: /^(Fold|Unfold) / }).elements()).toHaveLength(0);
+    }
     const rect = box(el);
     expect(rect.left).toBeGreaterThan(0);
     expect(rect.left).toBeCloseTo(innerWidth - rect.right, 1);
@@ -649,10 +653,6 @@ it("stacks phone side-panel sheets above Jump to latest and below toasts without
       expect(rect.height).toBeLessThan(innerHeight * 0.5);
     }
     expect(hits(get(".side-panel-close", el))).toBe(true);
-    if (panelName === "Agents") {
-      expect(get(".ap-session-flat", el)).toBeTruthy();
-      expect(el.querySelector(".ap-session-head")).toBeNull();
-    }
     expectNoHorizontalOverflow(0, el, get(".side-panel-body", el));
     // A short directory can end below Jump. Its scrim still intercepts that tap.
     expect(hits(el, jumpRect) || hits(get(".sheet-scrim"), jumpRect)).toBe(true);

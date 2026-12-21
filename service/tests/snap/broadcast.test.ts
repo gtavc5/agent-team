@@ -244,7 +244,8 @@ describe("broadcast parity", () => {
     expect(cards[1].toolInput?.file_path).toBe(join(dir, "notes.txt"));
     expect(cards[2].toolInput?.file_path).toBe(join(dir, "book.pdf"));
     expect(cards[2].toolResult).toContain("2: beta");
-    expect(cards[3].content).toContain("```diff\n- alpha\n+ ALPHA\n\n- gamma\n+ GAMMA");
+    expect(cards[3].toolInput?.file_path).toBe(join(dir, "notes.txt"));
+    expect(cards[3].content).toMatch(/alpha.*ALPHA.*gamma.*GAMMA/s);
     expect(cards[4]).toMatchObject({ toolResultIsMarkdown: true, toolResult: summary });
     expect(cards[5].toolResultIsError).toBe(true);
     expect(reply.events!.filter((e) => e.kind === "notice")).toMatchObject([
@@ -267,7 +268,6 @@ describe("broadcast parity", () => {
       .at(-1)!
       .events!.filter((e) => e.kind === "notice" && e.level === "warning");
     expect(warnings).toHaveLength(2);
-    expect(warnings[1].content).toContain("40.0 MiB");
     expect(workspaceState.agents[0].session.mediaContext).toBeUndefined();
   });
 

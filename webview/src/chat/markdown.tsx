@@ -16,7 +16,6 @@ import {
 import Markdown, { defaultUrlTransform, type ExtraProps, type Options } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkCjkFriendly from "remark-cjk-friendly";
-import { rehypeCodeHighlight } from "../ui/highlight";
 import { PlainText } from "../ui/PlainText";
 import { CHAT_AGGREGATE_CAP, planSource, scanMarkdownSpans, type RawBlock } from "../ui/planSource";
 import { prepareSource } from "./mdSource";
@@ -103,12 +102,14 @@ function DiagramCodeBlock({
   );
 }
 
+const fenceLanguage = (classes?: string) => /(?:^|\s)language-(\S+)/.exec(classes ?? "")?.[1];
+
 export function CodeBlock({ children, node, ...rest }: PreProps & ExtraProps) {
   const pre = useRef<HTMLPreElement>(null);
   const rawCtx = useContext(RawBlocksContext);
   const text = useContext(MarkdownSource);
   const lang = isValidElement<{ className?: string }>(children)
-    ? /(?:^|\s)language-(\S+)/.exec(children.props.className ?? "")?.[1]
+    ? fenceLanguage(children.props.className)
     : undefined;
   if (rawCtx) {
     if (lang?.startsWith(rawCtx.marker)) {
@@ -450,6 +451,35 @@ function Link({ href, children, node: _node, ...rest }: ComponentProps<"a"> & Ex
   );
 }
 
+// Keep the source and copy target available even on a cold or failed chunk load.
+type Highlighter = typeof import("../ui/highlight");
+let highlighter: Highlighter | undefined;
+
+const FenceText = memo(function FenceText({ lang, text }: { lang: string; text: string }) {
+  const [syntax, setSyntax] = useState(highlighter);
+  useEffect(() => {
+    if (syntax) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    // Token spans replace text nodes. A late chunk must not collapse a selection.
+    const apply = () => {
+      if (signal.aborted) return;
+      if (window.getSelection()?.isCollapsed === false)
+        document.addEventListener("selectionchange", apply, { once: true, signal });
+      else setSyntax(highlighter);
+    };
+    void import("../ui/highlight").then(
+      (module) => {
+        highlighter = module;
+        apply();
+      },
+      () => {},
+    );
+    return () => controller.abort();
+  }, [syntax]);
+  return syntax ? syntax.highlighted(lang, text) : text;
+});
+
 // Inline code naming a file ("src/a.ts:12", "/tmp/report.md") opens it.
 function InlineCode({ children, node: _node, ...rest }: ComponentProps<"code"> & ExtraProps) {
   const openable = useOpenable();
@@ -457,6 +487,14 @@ function InlineCode({ children, node: _node, ...rest }: ComponentProps<"code"> &
   const inCodeLink = useContext(InCodeLink);
   const text = typeof children === "string" ? children : null;
   if (inCodeLink) return <>{children}</>;
+  const lang = fenceLanguage(rest.className);
+  if (lang && text !== null) {
+    return (
+      <code {...rest} className={`hljs ${rest.className}`}>
+        <FenceText lang={lang} text={text} />
+      </code>
+    );
+  }
   if (
     openable &&
     !inLink &&
@@ -682,7 +720,6 @@ const inlineRemarkPlugins: Options["remarkPlugins"] = [
   remarkCjkFriendly,
   remarkHtmlBreaks,
 ];
-const mdRehypePlugins: Options["rehypePlugins"] = [rehypeCodeHighlight];
 
 interface MathPlugins {
   remark: Options["remarkPlugins"];
@@ -696,8 +733,7 @@ export function loadMath(): Promise<MathPlugins> {
     ({ mathRemark, mathRehype }) => {
       mathPlugins = {
         remark: [...mdRemarkPlugins!, [...mathRemark]],
-        // KaTeX first: a ```math block must not reach the highlighter.
-        rehype: [[...mathRehype], ...mdRehypePlugins!],
+        rehype: [[...mathRehype]],
       };
       return mathPlugins;
     },
@@ -770,7 +806,7 @@ const MdChunk = memo(function MdChunk({
         : remark,
     [refs, paths, remark, workerPrefix, extensions],
   );
-  const rehype = math?.rehype ?? mdRehypePlugins;
+  const rehype = math?.rehype;
   const rehypePlugins = useMemo(
     () => (extensions ? [...(rehype ?? []), ...(extensions.rehypePlugins ?? [])] : rehype),
     [extensions, rehype],

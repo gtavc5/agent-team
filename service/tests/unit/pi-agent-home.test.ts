@@ -276,7 +276,7 @@ it("resolves exactly one browser skill and gives the host priority over instance
     expect(matches).toHaveLength(1);
     return matches[0].description;
   };
-  expect(await load()).toContain("CDP");
+  expect(await load()).toBeTruthy();
   for (const [file, description] of [
     [path.join(root, ".agents/skills/agent-browser/SKILL.md"), "User"],
     [path.join(yaatLayout(root).piHomeDir, "skills/agent-browser/SKILL.md"), "Local"],

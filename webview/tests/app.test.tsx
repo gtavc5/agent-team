@@ -6,7 +6,13 @@ import { act, fireEvent, screen } from "@testing-library/react";
 import { AUTO_RELOAD, type AgentInfo, type Message, type Workspace } from "../src/domain/client";
 
 import { FakeSocket, initFrame, messagePage, searchReply } from "./fakeSocket";
-import { advanceTime, event, flushEffects, flushLazyFilesPanel } from "./helpers/appTestKit";
+import {
+  advanceTime,
+  event,
+  openAgents,
+  flushEffects,
+  flushLazyFilesPanel,
+} from "./helpers/appTestKit";
 import { agent, message, newMessageFrame, workspace } from "./helpers/fixtures";
 import { directory, textFile, jsonReply } from "./helpers/fileFixtures";
 import {
@@ -103,7 +109,6 @@ const frame = () => advanceTime(20);
 const composer = () => document.querySelector("textarea")!;
 const searchInput = () => screen.getByPlaceholderText<HTMLInputElement>("Search messages…");
 const typeSearch = (value: string) => fireEvent.change(searchInput(), { target: { value } });
-const openAgents = () => fireEvent.click(document.querySelector(".agents-chip")!);
 const workspaceRow = (name: string) =>
   [...document.querySelectorAll(".task-item")].find(
     (el) => el.querySelector(".task-name-text")!.firstChild!.textContent === name,
@@ -192,7 +197,7 @@ describe("composer", { tags: ["fast"] }, () => {
       update(waiting);
     }
     fireEvent.click(composerStop()!);
-    openAgents();
+    await openAgents();
     const panelStop = () => screen.queryByRole("button", { name: "Stop" });
     fireEvent.click(panelStop()!);
     expect(sock.frames("interrupt")).toEqual([
@@ -227,7 +232,7 @@ describe("composer", { tags: ["fast"] }, () => {
     await acknowledge(sock);
     const model = { id: "test-model", label: "Test model", backend: "pi" };
     receive(sock, { type: "models_update", models: [model] });
-    openAgents();
+    await openAgents();
     for (const [setting, value] of [
       ["reasoning effort", "high"],
       ["model", model.id],

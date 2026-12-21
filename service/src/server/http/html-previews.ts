@@ -20,6 +20,7 @@ interface HtmlPreviewGrant {
 
 const GRANT_TTL_MS = 5 * 60_000;
 const MAX_ACTIVE_GRANTS = 16;
+const MAX_RETAINED_BYTES = 128 * 1024 * 1024;
 const PREVIEW_ROUTE = /^\/html-preview\/([A-Za-z0-9_-]{43})\/(.+)$/;
 const SAFE_ORIGIN_BASE_RE = /^https?:\/\/[a-zA-Z0-9._:\-[\]]+(?:\/[a-zA-Z0-9._~%-]+)*\/$/;
 const PERMISSIONS_POLICY =
@@ -210,8 +211,13 @@ export class HtmlPreviews {
     expiresAt: number,
     id: string,
   ) {
-    const oldest = this.grants.keys().next().value;
-    if (oldest && this.grants.size >= MAX_ACTIVE_GRANTS) this.revoke(oldest);
+    let bytes = snap.totalBytes;
+    for (const { snapshot } of this.grants.values()) bytes += snapshot.totalBytes;
+    for (const [key, grant] of this.grants) {
+      if (this.grants.size < MAX_ACTIVE_GRANTS && bytes <= MAX_RETAINED_BYTES) break;
+      bytes -= grant.snapshot.totalBytes;
+      this.revoke(key);
+    }
     const capability = crypto.randomBytes(32).toString("base64url");
     const prefix = `html-preview/${capability}/`;
     this.grants.set(capability, {

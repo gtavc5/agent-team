@@ -2,7 +2,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { MODEL_OPTIONS } from "../../src/config/presets";
 import { it, expect, onTestFinished } from "vitest";
-import { connectClient, startSeededServer } from "./helpers/seeded-server";
+import { connectClient, seededLeadTool, startSeededServer } from "./helpers/seeded-server";
 import { testDirectory } from "./helpers/temp-directory";
 import { closeHistory, saveIndex, saveWorkspace } from "../../src/workspace/state";
 
@@ -59,37 +59,34 @@ color = "green"
   });
   saveIndex(base, ["parent", "aside"]);
   closeHistory(base);
-  const { server, port, stop } = await startSeededServer(base);
-  onTestFinished(stop);
-  // Use the pinned native catalog offline. No account probe or model turn is needed.
-  server["catalog"].models.push(...MODEL_OPTIONS);
-  const running = await connectClient(port);
+  const running = await startSeededServer(base, base, MODEL_OPTIONS);
+  onTestFinished(running.stop);
   running.send({ type: "create_workspace", name: "Manual", path: base });
   const lead = (await running.next("workspace_created")).workspace as { id: string };
   const manual = (await running.next("workspace_created")).workspace as { id: string };
   return {
     ...running,
     base,
-    server,
-    lead: server["registry"].root(lead.id)!,
+    leadId: lead.id,
     workspaceId: manual.id,
   };
 }
 
 it("enforces exact and wildcard exclusions only for project dispatch", async () => {
-  const { base, server, lead, init, next, send, workspaceId } = await start([
+  const { base, server, leadId, init, next, send, workspaceId, port } = await start([
     blocked,
     "gpt-6-luna*",
     "antigravity-acp/claude-*",
   ]);
   expect(server.modelDiscoverySnapshot().defaultModel).toBe(allowed);
-  expect(lead.resolveAgent()?.info).toMatchObject({ model: allowed, avatar: "G" });
-  const tools = server["projects"].toolsFor(lead).tools;
-  const call = (name: string, args: Record<string, unknown>) =>
-    tools.find((t) => t.name === name)!.handler(args);
+  expect(await next("agent_added")).toMatchObject({
+    workspaceId: leadId,
+    agent: { model: allowed, avatar: "G" },
+  });
+  const call = seededLeadTool(server, leadId);
   const status = await call("project_status", {});
   expect(status).toContain(allowed);
-  expect(status).toContain('"General"');
+  expect(status).toContain("General");
   expect(status).not.toMatch(/Private|private hint|Allen|gpt-6\.3-astra|gpt-6-luna/);
   for (const choice of [
     { model: blocked },
@@ -102,14 +99,11 @@ it("enforces exact and wildcard exclusions only for project dispatch", async () 
       call("start_session", { title: "excluded", cwd: base, task: "test", ...choice }),
     ).rejects.toThrow(/disabled|Unknown preset/);
   }
-  // Reserve the immediate slot so the real worker stays queued throughout this test.
-  server["projects"].takeStartSlot();
   await call("start_session", { title: "auto", cwd: base, task: "test" });
   expect(init.models).toContainEqual(expect.objectContaining({ id: blocked }));
   expect((init.config as { presets: unknown[] }).presets).toContainEqual(
     expect.objectContaining({ name: "Allen" }),
   );
-  await next("agent_added");
   expect((await next("agent_added")).agent).toMatchObject({ name: "General", model: allowed });
   send({
     type: "add_agent",
@@ -133,17 +127,19 @@ it("enforces exact and wildcard exclusions only for project dispatch", async () 
     requestId: "invite",
   });
   expect(await next("aside_result")).toMatchObject({ ok: true, newAgentName: "Private" });
-  expect(server["registry"].aside("aside")?.resolveAgent()?.info.model).toBe(blocked);
+  const { init: reopened } = await connectClient(port);
+  expect(reopened.asides).toMatchObject([{ id: "aside", agents: [{ model: blocked }] }]);
 }, 15000);
 
 it("keeps manual session creation available with all dispatch models excluded", async () => {
-  const { workspaceId, lead, send, next, server } = await start(["*"]);
+  const { workspaceId, leadId, send, next, server, port } = await start(["*"]);
   const snapshot = server.modelDiscoverySnapshot();
   expect(snapshot.defaultModel).toBeNull();
   expect(snapshot.issues).toContainEqual(
     expect.objectContaining({ source: "projects.disabled_models" }),
   );
-  expect(lead.agents.size).toBe(0);
+  const { init } = await connectClient(port);
+  expect(init.workspaces).toContainEqual(expect.objectContaining({ id: leadId, agents: [] }));
   send({
     type: "add_agent",
     workspaceId,

@@ -87,7 +87,6 @@ async function serve() {
   return {
     web,
     preview,
-    handler,
     build,
     first,
     request,
@@ -121,13 +120,12 @@ it("shares auth and data with a live worktree, and confines no-auth previews to 
     const id = info.previews[0].id;
     expect(id).toMatch(/^[a-f0-9]{8}$/);
     expect(info.previews[0].publishedAt).toBeGreaterThan(0);
-    expect(info.previews).toEqual([
+    expect(info.previews).toMatchObject([
       {
         id,
         label: "other tree",
         branch: "feature/test",
         buildId: first,
-        publishedAt: info.previews[0].publishedAt,
         workspaceIds: ["nested"],
       },
     ]);
@@ -187,7 +185,7 @@ it("shares auth and data with a live worktree, and confines no-auth previews to 
 });
 
 it("keeps the worktree and workspace through login and follows production publishes without restarting", async () => {
-  const { request, build, web, handler, login, close } = await serve();
+  const { request, build, web, login, close } = await serve();
   try {
     const cookie = sessionCookie((await login("/login")).headers);
     const info = JSON.parse(
@@ -203,9 +201,11 @@ it("keeps the worktree and workspace through login and follows production publis
     expect((await request(prefix, headers)).status).toBe(200);
     expect((await request(prefix + "api/usage/overview?unit=inference", headers)).status).toBe(400);
     const first = build(web, "hot");
-    expect(handler.buildId()).toBe(first);
+    const production = async () =>
+      (JSON.parse((await request("/api/ui", headers)).body.toString()) as UiInfo).productionBuildId;
+    expect(await production()).toBe(first);
     const second = build(web, "new");
-    expect(handler.buildId()).toBe(second);
+    expect(await production()).toBe(second);
     const html = (await request("/", headers)).body.toString();
     expect(html).toContain(`name="yaat-build" content="${second}"`);
     expect(html).not.toContain("ui-rescue");

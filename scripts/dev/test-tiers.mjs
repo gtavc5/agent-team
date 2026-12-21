@@ -3,7 +3,7 @@
 export const fastFiles = {
   service: [
     "tests/snap/{snap,broadcast,lifecycle}.test.ts",
-    "tests/unit/{queue-cancel-restore,deterministic-process-exit,project-dispatch}.test.ts",
+    "tests/unit/{browser-startup,queue-cancel-restore,deterministic-process-exit,project-dispatch}.test.ts",
   ],
   webview: ["tests/{queue-cancel-restore,queue-journey,liveness,transcript-recording}.test.tsx"],
 };

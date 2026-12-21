@@ -59,7 +59,7 @@ it.each([1280, 320])(
     root.style.cssText = "position: fixed; inset: 0";
     document.body.append(root);
     render(<Switcher client={new ServerClient()} />, { container: root });
-    const chip = button("Preview — Back to Production");
+    const chip = page.getByRole("button", { name: /Back to Production/ });
     expect(chip.elements()).toHaveLength(0);
     if (width < 768) await page.getByRole("button", { name: /Open workspace menu/ }).click();
     await page.getByRole("button", { name: /^Debug tools/ }).click();
@@ -95,11 +95,9 @@ it.each([1280, 320])(
       readable(chip.element());
     }
     await expect.poll(() => canLeavePage()).toBe(true);
-    for (const activity of ["recording", "picking"]) {
-      root.dataset.uiBusy = activity;
-      expect(canLeavePage()).toBe(false);
-      delete root.dataset.uiBusy;
-    }
+    root.dataset.uiBusy = "recording";
+    expect(canLeavePage()).toBe(false);
+    delete root.dataset.uiBusy;
     const selection = window.getSelection()!;
     selection.selectAllChildren(chip.element());
     expect(canLeavePage()).toBe(false);

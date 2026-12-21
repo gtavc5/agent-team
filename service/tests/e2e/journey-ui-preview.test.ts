@@ -24,34 +24,29 @@ it("switches the active session into a live preview and waits for drafts before 
     await chip.waitFor();
     expect(new URL(page.url()).searchParams.get("ws")).toBe(ws);
     expect(await page.locator("#ui-rescue").isVisible()).toBe(false);
+    // An idle tab can adopt each build while this tab has local work.
+    const idle = await page.context().newPage();
+    await idle.goto(page.url());
+    const meta = 'meta[name="yaat-build"]';
+    const waitForBuild = (tab: typeof page, id: string) =>
+      expect.poll(() => tab.locator(meta).getAttribute("content"), { timeout: 12000 }).toBe(id);
+    await waitForBuild(idle, first);
     const input = page.locator("textarea.chat-input");
     await input.fill("keep my draft");
     await input.blur();
-    const next = build(2);
-    const meta = page.locator('meta[name="yaat-build"]');
-    const poll = () =>
-      page.waitForResponse(
-        async (response) =>
-          response.url().endsWith("/api/ui") &&
-          ((await response.json()) as { current: { buildId: string } }).current.buildId === next,
-      );
-    // Let the first update pass its stability window before clearing the draft.
-    await poll();
-    await poll();
-    expect(await meta.getAttribute("content")).toBe(first);
+    await waitForBuild(idle, build(2));
+    expect(await page.locator(meta).getAttribute("content")).toBe(first);
     expect(await input.inputValue()).toBe("keep my draft");
     await input.fill("");
     await input.blur();
     const picker = page.waitForEvent("filechooser");
     await page.getByRole("button", { name: "Attach files" }).click();
     const chooser = await picker;
-    await poll();
-    expect(await meta.getAttribute("content")).toBe(first);
+    const latest = build(3);
+    await waitForBuild(idle, latest);
+    expect(await page.locator(meta).getAttribute("content")).toBe(first);
     await chooser.setFiles([]);
-    await page.waitForFunction(
-      (id) => document.querySelector<HTMLMetaElement>('meta[name="yaat-build"]')?.content === id,
-      next,
-    );
+    await waitForBuild(page, latest);
     await chip.click();
     await page.waitForURL((url) => url.pathname === "/" && url.searchParams.get("ws") === ws);
     await input.waitFor();

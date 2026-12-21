@@ -55,6 +55,7 @@ export function expectProcessExit(child: ChildProcess, expectedCode = 0): Promis
   }).then((exit) => expect(exit).toEqual({ code: expectedCode, signal: null }));
 }
 
+export type ExpectedBrowserError = { channel: string; message: string | RegExp };
 export function observeBrowserErrors(page: Page) {
   const errors: { channel: string; message: string }[] = [];
   page.on("console", (m) => {
@@ -62,7 +63,14 @@ export function observeBrowserErrors(page: Page) {
   });
   page.on("pageerror", (e) => errors.push({ channel: "page", message: e.message }));
   // Opt in to exact occurrences; a broad filter can hide new failures.
-  return (expected: typeof errors = []) => expect(errors).toEqual(expected);
+  return (expected: ExpectedBrowserError[] = []) =>
+    expect(errors).toEqual(
+      expected.map(({ channel, message }) => ({
+        channel,
+        message:
+          typeof message === "string" ? message : (expect.stringMatching(message) as unknown),
+      })),
+    );
 }
 
 export function transcriptState(page: Page) {

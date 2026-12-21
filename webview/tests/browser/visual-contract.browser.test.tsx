@@ -7,7 +7,7 @@ import { MdBlock } from "../../src/chat/markdown";
 import { BannerItem, EventItem, MessageItem, StepGroup } from "../../src/chat/messages";
 import { TranscriptChoiceScope } from "../../src/chat/transcriptChoices";
 import { SidePanel } from "../../src/panels/SidePanel";
-import { FilesPanelFallback } from "../../src/shell/WorkspaceView";
+import { PanelFallback } from "../../src/shell/WorkspaceView";
 import { AgentsPanel } from "../../src/panels/AgentsPanel";
 import { initFrame } from "../fakeSocket";
 import {
@@ -669,7 +669,7 @@ async function filesFallbackGeometry() {
         onClose={no}
         onWidth={no}
       >
-        <FilesPanelFallback failed={failed} retry={no} />
+        <PanelFallback subject="files" failed={failed} retry={no} />
       </SidePanel>
     </div>
   );

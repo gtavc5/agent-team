@@ -4,7 +4,7 @@ import { afterAll } from "vitest";
 import { ensureWebviewBuilt } from "../../../scripts/dev/browser-harness";
 import type { Server } from "../../src/server/server";
 import type { WorkspaceState } from "../../src/workspace/types";
-import { observeBrowserErrors } from "./pilot-assertions";
+import { observeBrowserErrors, type ExpectedBrowserError } from "./pilot-assertions";
 import { pilotServer } from "./pilot-server";
 
 export { pilotModel, sandboxAgent } from "./pilot-server";
@@ -29,7 +29,7 @@ afterAll(async () => {
 
 export async function pilotBrowser(
   setup: (root: string) => WorkspaceState[],
-  exercise: (page: Page, server: Server) => Promise<void | { channel: string; message: string }[]>,
+  exercise: (page: Page, server: Server) => Promise<void | ExpectedBrowserError[]>,
   contextOptions?: BrowserContextOptions,
 ) {
   ensureWebviewBuilt(false, true);

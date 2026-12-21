@@ -43,8 +43,8 @@ it.each([1100, 390])(
         },
       }),
     );
-    fireEvent.click(get(".agents-chip"));
-    fireEvent.click(button("+ Agent"));
+    await page.getByRole("button", { name: "Agents and sessions" }).click();
+    await page.getByRole("button", { name: "+ Agent" }).click();
     const name = screen.getByRole<HTMLInputElement>("textbox", { name: "Name (or use preset)" });
     fireEvent.change(name, { target: { value: "Draft name" } });
     const select = get<HTMLSelectElement>("#add-agent-model");

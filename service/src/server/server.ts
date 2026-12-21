@@ -1,5 +1,6 @@
 import { writeDailyWorkspaceBackup } from "../storage/workspace-backup";
 import type { ServerWsMessage } from "../../../shared/ws-protocol";
+import { once } from "node:events";
 import { spawn } from "child_process";
 import * as fs from "fs";
 import * as http from "http";
@@ -62,7 +63,6 @@ export class Server {
   private branchTimer: ReturnType<typeof setInterval> | null = null;
   private archiveTimer: ReturnType<typeof setInterval> | null = null;
   private readonly catalog: ModelCatalog;
-  private readonly restoring: Promise<void>;
   private workspaceStateLoaded = false;
   private ccpaProxy?: CcpaProxy;
   private closing = false;
@@ -377,10 +377,13 @@ export class Server {
     this.wss.on("connection", (ws) => this.onConnect(ws));
     this.wsHub.startHeartbeat();
 
-    this.restoring = this.startRuntime().finally(() => {
+    // Give the UI first claim on a shared port. Otherwise make the bridge
+    // available before recovering queued work.
+    const sharedPort = this.config.browser?.port === port;
+    const restoring = this.startRuntime(sharedPort).finally(() => {
       this.restored = true;
     });
-    void this.restoring.then(
+    void restoring.then(
       () => {
         for (const w of this.registry.roots()) this.workspaceHub.wakeDueSchedules(w);
       },
@@ -402,24 +405,33 @@ export class Server {
     }, 3600_000);
 
     const host = process.env.AGENT_TEAM_HOST || "0.0.0.0";
-    this.listening = this.restoring.then(
-      () =>
-        new Promise<number>((resolve) => {
-          if (this.closing) {
-            resolve(port);
-            return;
-          }
-          this.httpServer.listen(port, host, () => {
-            const bound = (this.httpServer.address() as AddressInfo).port;
-            console.log(`Agent Team server listening on http://${host}:${bound}`);
-            resolve(bound);
-          });
-        }),
-    );
+    this.listening = restoring.then(async () => {
+      if (this.closing) return port;
+      this.httpServer.listen(port, host);
+      // ws forwards HTTP errors first. Listen there so a failed bind also settles shutdown.
+      await once(this.wss, "listening");
+      const bound = (this.httpServer.address() as AddressInfo).port;
+      if (sharedPort && !this.closing) await this.startBridge();
+      console.log(`Agent Team server listening on http://${host}:${bound}`);
+      return bound;
+    });
     this.controlReady = this.listening.then(() => this.deploy?.listen());
   }
 
-  private async startRuntime(): Promise<void> {
+  private async startBridge(): Promise<void> {
+    const { browser } = this.config;
+    if (!browser) return;
+    try {
+      this.browserBridge = await startBrowserBridge(browser);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      console.warn(
+        `[browser] bridge unavailable on port ${browser.port}: ${code ?? "startup failed"}`,
+      );
+    }
+  }
+
+  private async startRuntime(sharedPort: boolean): Promise<void> {
     const proxy = this.config.pi.acp?.proxy;
     if (proxy?.enabled !== false) {
       this.ccpaProxy = await startCcpaProxy({
@@ -428,7 +440,7 @@ export class Server {
       });
     }
     if (this.closing) return;
-    if (this.config.browser) this.browserBridge = await startBrowserBridge(this.config.browser);
+    if (!sharedPort) await this.startBridge();
     if (this.closing) return;
     this.watchConfig();
     const restoring = this.restoreState();
@@ -725,7 +737,7 @@ export class Server {
     this.quota.stop();
     const retiring = this.deploy?.close();
     if (retiring) await retiring;
-    if (!this.restored) await this.restoring.catch(() => undefined);
+    await this.listening.catch(() => undefined);
     await this.browserBridge?.close();
     this.wsHub.stopHeartbeat();
     this.projects.close();

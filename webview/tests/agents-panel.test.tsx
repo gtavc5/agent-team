@@ -1,3 +1,4 @@
+import { openAgents } from "./helpers/appTestKit";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { fireEvent, within, act } from "@testing-library/react";
 import { scopeSessions, scopeSummary } from "../src/workspace/agents";
@@ -75,12 +76,10 @@ describe("the agents panel in the app", () => {
   afterEach(() => vi.unstubAllGlobals());
   const boot = (active = "lead", workspaces = [lead, w1, w2]) =>
     bootProjectApp(workspaces, [project], active);
-  const openAgents = () => fireEvent.click(document.querySelector(".agents-chip")!);
-  const sessionCard = (name: string) =>
-    document.querySelector<HTMLElement>(`[aria-label="${name}"]`)!;
-  it("opens from the header and stops the worker, not the open lead", () => {
+  const sessionCard = (name: string) => within(document.body).queryByRole("region", { name })!;
+  it("opens from the header and stops the worker, not the open lead", async () => {
     const { sock } = boot("lead", [lead, w1, w2, other]);
-    openAgents();
+    await openAgents();
     expect(sessionCard("other")).toBeNull();
     expect(within(sessionCard("clice · lead")).queryByRole("button", { name: "Stop" })).toBeNull();
     fireEvent.click(within(sessionCard("modules")).getByRole("button", { name: "Stop" }));
@@ -90,26 +89,25 @@ describe("the agents panel in the app", () => {
   });
 
   const usedContext = { tokens: 96_000, window: 1_000_000 };
-  const bootContextCard = (agent: AgentInfo, active = "w1") => {
+  const bootContextCard = async (agent: AgentInfo, active = "w1") => {
     const used = ws("w1", { name: "modules", projectLink: w1.projectLink, agents: [agent] });
     const app = boot(active, [lead, used, w2]);
-    openAgents();
+    await openAgents();
     return app;
   };
   const card = () => sessionCard("modules");
   const foldContextCard = () => {
-    fireEvent.click(card().querySelector(".ap-toggle")!);
+    fireEvent.click(within(card()).getByRole("button", { name: /^(Fold|Unfold) / }));
     return card().querySelector(".ap-brief")!.textContent;
   };
 
-  it.each([undefined, null])("matches a fresh snapshot after a context clear to %s", (context) => {
+  it.each([undefined, null])("matches a fresh snapshot after clearing to %s", async (context) => {
     const original = agent("kisara", { context: usedContext });
     const updated = { ...original, context };
     if (context === undefined) delete updated.context;
-    const live = bootContextCard(original);
+    const live = await bootContextCard(original);
     expect(sessionCard("clice · lead")).toBeNull();
-    expect(card().classList.contains("ap-session-flat")).toBe(true);
-    expect(card().querySelector(".ap-session-head")).toBeNull();
+    expect(within(card()).queryByRole("button", { name: /^(Fold|Unfold) / })).toBeNull();
     expect(card().querySelector(".ap-context")?.textContent).toBe("10% / 1M");
     receive(live.sock, { type: "agent_updated", workspaceId: "w1", agent: updated });
     if (context === undefined) {
@@ -130,21 +128,21 @@ describe("the agents panel in the app", () => {
     const contextLine = () => card().querySelector(".ap-context")?.textContent;
     expect(contextLine()).toBe(expected);
     live.unmount();
-    const overviewLive = bootContextCard(updated, "lead");
+    const overviewLive = await bootContextCard(updated, "lead");
     expect(card().querySelector(".ap-brief")!.textContent).toContain("kisara");
-    fireEvent.click(card().querySelector(".ap-toggle")!);
+    fireEvent.click(within(card()).getByRole("button", { name: /^(Fold|Unfold) / }));
     expect(contextLine()).toBe(expected);
     const brief = foldContextCard();
     overviewLive.unmount();
-    bootContextCard(updated, "lead");
+    await bootContextCard(updated, "lead");
     expect(card().querySelector(".ap-brief")!.textContent).toBe(brief);
   });
 
-  it("shows a Codex goal live via agent_updated and matches a fresh snapshot", () => {
+  it("shows a Codex goal live via agent_updated and matches a fresh snapshot", async () => {
     const initial = agent("codex", { model: "gpt-6-astra", goal: null });
     const active = { ...initial, goal: "Ship Slice 1" };
     const cleared = { ...initial, goal: null };
-    const live = bootContextCard(initial);
+    const live = await bootContextCard(initial);
     expect(within(card()).queryByText(/Ship Slice 1/)).toBeNull();
     receive(live.sock, { type: "agent_updated", workspaceId: "w1", agent: active });
     expect(within(card()).getByText(/Ship Slice 1/)).toBeTruthy();
@@ -152,14 +150,14 @@ describe("the agents panel in the app", () => {
     expect(within(card()).queryByText(/Ship Slice 1/)).toBeNull();
     live.unmount();
 
-    const fresh = bootContextCard(active);
+    const fresh = await bootContextCard(active);
     expect(within(card()).getByText(/Ship Slice 1/)).toBeTruthy();
     fresh.unmount();
   });
 
-  it("hides unloaded context on archive and keeps a single archived session directly restorable", () => {
+  it("hides unloaded context on archive and keeps a single archived session directly restorable", async () => {
     const baseAgent = agent("kisara", { context: null });
-    const { sock } = bootContextCard(baseAgent);
+    const { sock } = await bootContextCard(baseAgent);
     expect(card().querySelector(".ap-context")!.textContent).toBe("ctx unknown");
 
     receive(sock, { type: "workspace_archived", workspaceId: "w1", archivedAt: NOW + 1000 });

@@ -1,5 +1,6 @@
+import { detectHtmlFeatures } from "../../../shared/html-features";
 import { useState } from "react";
-import { buildSnippetSrcdoc, detectHtmlFeatures, sandboxAttrFor } from "../media/htmlPreviewPolicy";
+import { buildSnippetSrcdoc, sandboxAttrFor } from "../media/htmlPreviewPolicy";
 import { CodeCard, type CodeCardProps } from "./CodeCard";
 
 export function HtmlCodeBlock({ streaming, ...props }: CodeCardProps & { streaming: boolean }) {

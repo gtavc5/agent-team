@@ -1,9 +1,7 @@
 import { useMemo } from "react";
 import type { ReactNode, SVGProps } from "react";
-import { toJsxRuntime } from "hast-util-to-jsx-runtime";
-import { Fragment, jsx, jsxs } from "react/jsx-runtime";
 import type { ContextPreviewKind } from "../../../../shared/session-context";
-import { highlightTree } from "../../ui/highlight";
+import { highlighted } from "../../ui/highlight";
 import {
   diffLineClassName,
   HIGHLIGHT_LANGUAGE_ALIASES,
@@ -147,10 +145,7 @@ export function CodePreviewBox({
       ? (HIGHLIGHT_LANGUAGE_ALIASES.get(rawLanguage) ?? rawLanguage)
       : undefined;
     if (!normalizedLanguage) return null;
-    return rawLines.map((line) => {
-      const tree = highlightTree(normalizedLanguage, line);
-      return tree ? (toJsxRuntime(tree, { Fragment, jsx, jsxs }) as ReactNode) : line;
-    });
+    return rawLines.map((line) => highlighted(normalizedLanguage, line));
   }, [text, kind, language, rawLines, exceedsLineLimit]);
 
   if (exceedsLineLimit) return <pre className="ctx-code-box ctx-code-plain">{text}</pre>;

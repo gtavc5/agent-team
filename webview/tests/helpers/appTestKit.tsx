@@ -1,5 +1,5 @@
 import type { ComponentProps } from "react";
-import { act } from "@testing-library/react";
+import { act, fireEvent, screen } from "@testing-library/react";
 import { vi } from "vitest";
 import { MessageItem } from "../../src/chat/messages";
 import type { Message } from "../../src/domain/client";
@@ -15,6 +15,11 @@ export const flushEffects = (action?: () => void) =>
     action?.();
     return Promise.resolve();
   });
+
+export async function openAgents() {
+  fireEvent.click(screen.getByRole("button", { name: "Agents and sessions" }));
+  await act(() => vi.dynamicImportSettled());
+}
 
 export async function flushLazyFilesPanel(action?: () => void) {
   await act(async () => {

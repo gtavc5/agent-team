@@ -1,7 +1,5 @@
 import { useMemo, type CSSProperties, type ReactNode } from "react";
-import { toJsxRuntime } from "hast-util-to-jsx-runtime";
-import { Fragment, jsx, jsxs } from "react/jsx-runtime";
-import { highlightTree } from "../ui/highlight";
+import { highlighted } from "../ui/highlight";
 import { FileIcon } from "./FileIcon";
 
 export type ChangeStatus = "added" | "modified" | "deleted" | "renamed" | "untracked";
@@ -216,12 +214,6 @@ export function ChangesList({
       {changes.truncated && <div className="file-note">Only the first files are listed.</div>}
     </div>
   );
-}
-
-function highlighted(lang: string, text: string): ReactNode {
-  const tree = highlightTree(lang, text);
-  // Its typings name the global JSX namespace React 19 no longer has.
-  return tree ? (toJsxRuntime(tree, { Fragment, jsx, jsxs }) as ReactNode) : text;
 }
 
 // A file's diff, line by line with both line numbers, never wrapped: a line

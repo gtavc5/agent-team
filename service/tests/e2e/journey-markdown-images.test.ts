@@ -254,7 +254,7 @@ it("loads sandboxed PNG and SVG images in chat, Files and Notes", async () => {
       await page.getByRole("treeitem", { name: "links.md", exact: true }).click();
       await checkPreview(
         page.getByText("the nested note", { exact: true }),
-        page.locator(".bn-preview .file-markdown"),
+        page.getByRole("region", { name: "note-guide.md" }),
         "board",
       );
     },

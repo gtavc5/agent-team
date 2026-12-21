@@ -35,7 +35,7 @@ import {
   type Project,
   type Workspace,
 } from "../domain/client";
-import { AgentsPanel, type AgentsPanelActions } from "../panels/AgentsPanel";
+import type { AgentsPanelActions } from "../panels/AgentsPanel";
 import { fileRoots } from "../panels/fileRoots";
 import type { FilesPanel } from "../panels/FilesPanel";
 import * as filesPanelLoader from "../panels/loadFilesPanel";
@@ -220,6 +220,9 @@ function agentsPanelSessions(
   return scopeSessions(active, workspaces, overview ? project : undefined);
 }
 
+const loadAgentsPanel = () =>
+  import("../panels/AgentsPanel").then(({ AgentsPanel }) => ({ default: AgentsPanel }));
+
 function AgentsPanelHost({
   project,
   activeWsId,
@@ -251,43 +254,46 @@ function AgentsPanelHost({
       subtitle={scopeSummary(sessions, overview ? project : undefined)}
       {...chrome}
     >
-      <AgentsPanel
-        sessions={sessions}
-        project={project}
-        activeWsId={activeWsId}
-        connected={connected}
-        models={models}
-        codexAuth={codexAuth}
-        onOpenCodexSetup={onOpenCodexSetup}
-        actions={actions}
-        overview={overview}
+      <LazyOverlay
+        loader={loadAgentsPanel}
+        properties={{
+          sessions,
+          project,
+          activeWsId,
+          connected,
+          models,
+          codexAuth,
+          onOpenCodexSetup,
+          actions,
+          overview,
+        }}
+        loading={<PanelFallback subject="agents" />}
+        error={(retry) => <PanelFallback subject="agents" failed retry={retry} />}
       />
     </SidePanel>
   );
 }
 
-export function FilesPanelFallback({
-  changesOnly = false,
+export function PanelFallback({
+  subject,
   failed = false,
   retry,
 }: {
-  changesOnly?: boolean;
+  subject: "agents" | "files" | "changes";
   failed?: boolean;
   retry?: () => void;
 }) {
   if (!failed) {
     return (
       <div className="file-note" role="status">
-        {changesOnly ? "Loading changes…" : "Loading files…"}
+        Loading {subject}…
       </div>
     );
   }
   return (
     <div className="file-note fp-load-error">
       <p className="file-error" role="alert">
-        {changesOnly
-          ? "Could not load changes. Check your connection and try again."
-          : "Could not load files. Check your connection and try again."}
+        Could not load {subject}. Check your connection and try again.
       </p>
       <button
         type="button"
@@ -322,13 +328,14 @@ function FilesPanelHost({
       a.length === b.length &&
       a.every((root, i) => root.path === b[i].path && root.label === b[i].label),
   );
+  const subject = props.changesOnly ? "changes" : "files";
   return (
     <LazyOverlay
       loader={filesPanelLoader.loadFilesPanel}
       contentKey={contentKey}
       properties={{ ...props, roots }}
-      loading={<FilesPanelFallback changesOnly={props.changesOnly} />}
-      error={(retry) => <FilesPanelFallback changesOnly={props.changesOnly} failed retry={retry} />}
+      loading={<PanelFallback subject={subject} />}
+      error={(retry) => <PanelFallback subject={subject} failed retry={retry} />}
     />
   );
 }
