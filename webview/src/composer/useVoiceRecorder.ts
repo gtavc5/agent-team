@@ -1,3 +1,4 @@
+import { cleanVoiceContext } from "../../../shared/voice-context";
 import { useState, useRef, useCallback, useLayoutEffect } from "react";
 import { readVoiceKey, voiceVendor, voiceVendors, type VoiceVendor } from "../ui/voice";
 
@@ -96,6 +97,7 @@ function describeMicError(err: unknown): string {
 }
 
 interface VoiceClip {
+  context?: string;
   sendRevision?: number | symbol;
   vendor: VoiceVendor;
   durationMs: number;
@@ -105,6 +107,7 @@ interface VoiceClip {
 }
 
 interface UseVoiceRecorderOptions {
+  context?: () => string;
   sendRevision?: () => number | symbol;
   workspaces: readonly { id: string }[];
   workspaceId: string | null;
@@ -122,7 +125,7 @@ export interface VoiceRecorderController {
   level: number;
   error: string | null;
   canRetry: boolean;
-  isBusy: () => boolean;
+  pending: boolean;
   start: () => void;
   cancel: () => void;
   finish: (mode: VoiceFinishMode) => void;
@@ -252,6 +255,13 @@ function voiceKey(vendor: VoiceVendor) {
   return key;
 }
 
+function contextHeader(raw: string, key?: string) {
+  const text = cleanVoiceContext(raw, key);
+  const buffer = new Uint8Array(1024);
+  const { written } = new TextEncoder().encodeInto(text, buffer);
+  return btoa(String.fromCharCode(...buffer.subarray(0, written)));
+}
+
 export function voiceRequest(clip: VoiceClip, signal: AbortSignal, pageUrl: string) {
   const url = new URL("api/transcribe", pageUrl);
   if (clip.workspaceId) url.searchParams.set("ws", clip.workspaceId);
@@ -261,6 +271,8 @@ export function voiceRequest(clip: VoiceClip, signal: AbortSignal, pageUrl: stri
     "X-Voice-Duration-Ms": String(clip.durationMs),
   });
   const key = voiceKey(clip.vendor);
+  const context = clip.context && contextHeader(clip.context, key);
+  if (context) headers.set("X-Voice-Context", context);
   if (key) headers.set("X-Voice-Api-Key", key);
   return new Request(url, {
     method: "POST",
@@ -294,7 +306,17 @@ interface VoiceRun {
   finish?: (mode: VoiceFinishMode) => void;
 }
 
+interface VoiceActivity {
+  workspaceId: string | null;
+  phase: "requesting" | "recording" | "transcribing";
+}
+
+export function voicePhase(activity: VoiceActivity | null, workspaceId: string | null) {
+  return activity?.workspaceId === workspaceId ? activity.phase : "idle";
+}
+
 export function useVoiceRecorder({
+  context,
   workspaces,
   workspaceId,
   disabled = false,
@@ -303,8 +325,8 @@ export function useVoiceRecorder({
   onTranscript,
   onNotice,
 }: UseVoiceRecorderOptions): VoiceRecorderController {
-  const [phase, setPhase] = useState<VoicePhase>("idle");
-  const [requesting, setRequesting] = useState(false);
+  const [activity, setActivity] = useState<VoiceActivity | null>(null);
+  const phase = voicePhase(activity, workspaceId);
   const [finishMode, setFinishMode] = useState<VoiceFinishMode>("draft");
   const [elapsedSec, setElapsedSec] = useState(0);
   const [level, setLevel] = useState(0);
@@ -312,6 +334,7 @@ export function useVoiceRecorder({
   const [failedClip, setFailedClip] = useState<VoiceClip | null>(null);
   const current = useRef<VoiceRun | null>(null);
   const latest = useRef({
+    context,
     onTranscript,
     onNotice,
     workspaceId,
@@ -320,7 +343,15 @@ export function useVoiceRecorder({
     sendRevision,
   });
   useLayoutEffect(() => {
-    latest.current = { onTranscript, onNotice, workspaceId, workspaces, disabled, sendRevision };
+    latest.current = {
+      context,
+      onTranscript,
+      onNotice,
+      workspaceId,
+      workspaces,
+      disabled,
+      sendRevision,
+    };
   });
 
   const dismissError = useCallback(() => {
@@ -331,8 +362,7 @@ export function useVoiceRecorder({
   const cancel = useCallback(() => {
     current.current?.controller.abort();
     current.current = null;
-    setRequesting(false);
-    setPhase("idle");
+    setActivity(null);
     setElapsedSec(0);
     setLevel(0);
   }, []);
@@ -340,7 +370,7 @@ export function useVoiceRecorder({
   const transcribe = useCallback(
     async (clip: VoiceClip, run: VoiceRun) => {
       run.transcribing = true;
-      setPhase("transcribing");
+      setActivity({ workspaceId: clip.workspaceId, phase: "transcribing" });
       setFinishMode(clip.mode);
       dismissError();
       const { signal } = run.controller;
@@ -371,7 +401,7 @@ export function useVoiceRecorder({
       } finally {
         if (!signal.aborted) {
           current.current = null;
-          setPhase("idle");
+          setActivity(null);
         }
       }
       const destination = voiceDestination(clip, signal, latest.current);
@@ -386,7 +416,11 @@ export function useVoiceRecorder({
   );
 
   const start = useCallback(() => {
-    if (disabled || current.current) return;
+    if (disabled || current.current?.workspaceId === workspaceId) return;
+    if (current.current || (failedClip && failedClip.workspaceId !== workspaceId)) {
+      onNotice?.("Finish or dismiss the voice clip in the other session first.");
+      return;
+    }
     let vendor: VoiceVendor;
     try {
       vendor = voiceVendor();
@@ -406,7 +440,7 @@ export function useVoiceRecorder({
     const run: VoiceRun = { controller: new AbortController(), workspaceId, transcribing: false };
     current.current = run;
     const { signal } = run.controller;
-    setRequesting(true);
+    setActivity({ workspaceId, phase: "requesting" });
     dismissError();
     setElapsedSec(0);
     setLevel(0);
@@ -417,8 +451,7 @@ export function useVoiceRecorder({
         const stream = await openVoiceStream(() => !signal.aborted);
         const capture = captureVoice(stream, signal, vendor, setLevel, setElapsedSec);
         run.finish = capture.finish;
-        setRequesting(false);
-        setPhase("recording");
+        setActivity({ workspaceId, phase: "recording" });
         const clip = await capture.result;
         if (signal.aborted) return;
         if (!clip.blob.size) {
@@ -426,14 +459,28 @@ export function useVoiceRecorder({
           latest.current.onNotice?.("No audio recorded.");
           return;
         }
-        void transcribe({ ...clip, workspaceId, vendor, sendRevision: run.sendRevision }, run);
+        const context =
+          latest.current.workspaceId === workspaceId ? latest.current.context?.() : undefined;
+        void transcribe(
+          { ...clip, workspaceId, vendor, context, sendRevision: run.sendRevision },
+          run,
+        );
       } catch (error) {
         if (signal.aborted) return;
         cancel();
         setError(run.finish ? "Recording stopped unexpectedly." : describeMicError(error));
       }
     })();
-  }, [disabled, onBeforeStart, workspaceId, cancel, dismissError, transcribe]);
+  }, [
+    disabled,
+    onBeforeStart,
+    workspaceId,
+    cancel,
+    dismissError,
+    transcribe,
+    failedClip,
+    onNotice,
+  ]);
 
   const retry = useCallback(() => {
     if (disabled || !failedClip || current.current) return;
@@ -475,14 +522,14 @@ export function useVoiceRecorder({
   }, [cancel]);
 
   return {
-    phase,
-    requesting,
+    phase: phase === "requesting" ? "idle" : phase,
+    requesting: phase === "requesting",
     finishMode,
     elapsedSec,
     level,
-    error,
-    canRetry: Boolean(failedClip),
-    isBusy: () => Boolean(current.current),
+    error: failedClip && failedClip.workspaceId !== workspaceId ? null : error,
+    canRetry: failedClip?.workspaceId === workspaceId,
+    pending: Boolean(activity || failedClip),
     start,
     cancel,
     finish: (mode) => {

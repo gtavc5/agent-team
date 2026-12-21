@@ -33,7 +33,7 @@ import { telemetryTarget } from "../ui/telemetryEvents";
 import { PHONE } from "../ui/viewportFacts";
 import { fitComposer } from "../viewport/fitComposer";
 import { ExtensionUi } from "../workspace/ExtensionUi";
-import { agentQueues } from "../workspace/agents";
+import { agentQueues, mentionedAgent } from "../workspace/agents";
 import { AgentAvatar, Avatar } from "../workspace/avatar";
 import { shortModel } from "../workspace/models";
 import { AsideComposerBar, useAsideScope } from "./AsideComposerBar";
@@ -235,7 +235,7 @@ export const ChatComposer = memo(function ChatComposer({
       selectedAsideAgent ||
       (targetOverride &&
         agents.find((a) => a.id === targetOverride || a.name === targetOverride)) ||
-      (mentionTarget && agents.find((a) => a.name.toLowerCase() === mentionTarget.toLowerCase())) ||
+      mentionedAgent(agents, mentionTarget) ||
       predictedAsideAgent ||
       agents.find((a) => a.isDefault) ||
       agents[0] ||
@@ -353,7 +353,7 @@ export const ChatComposer = memo(function ChatComposer({
       openSchedule("command")
     )
       return;
-    if (draftTarget) void handleSend(draftTarget, targetAgent?.id);
+    if (draftTarget) void handleSend(draftTarget, agents);
   };
 
   const applyMention = useCallback(

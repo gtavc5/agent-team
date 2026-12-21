@@ -1,4 +1,9 @@
-import { render } from "@testing-library/react";
+import { act, fireEvent, render, renderHook } from "@testing-library/react";
+import { prepareAnnotations } from "../src/composer/annotationSend";
+import { useMessagePicks } from "../src/composer/useMessagePicks";
+import { ComposerDraftStore } from "../src/composer/draftStore";
+import { ServerClient } from "../src/state/serverClient";
+import { agent, workspace } from "./helpers/fixtures";
 import { CodeCard } from "../src/chat/CodeCard";
 import { buildTextIndex, extractAnchorMarkdown } from "../src/composer/textInk";
 import { describe, it, expect } from "vitest";
@@ -69,19 +74,38 @@ describe("highlighter pure helpers", () => {
     );
   });
 
-  it("allows for imprecise selections and possible dictation without changing the user's limits", () => {
+  it("isolates trailing instructions from quoted selections and recipient mentions", () => {
     const picks = [mk(1, "Preview"), mk(2, "Branch")];
     const note = "这两个位置是不是没对齐？不要修改。";
     const output = formatPicksMessage(picks, note);
     expect(output).toMatch(/\[1\][\s\S]*> Preview[\s\S]*\[2\][\s\S]*> Branch/);
     expect(output.endsWith(note)).toBe(true);
-    expect(output).toMatch(/transcription/i);
+    expect(output.split(note)).toHaveLength(2);
     for (const selection of [picks, picks.slice(0, 1)]) {
       const bare = formatPicksMessage(selection, "@Bob");
-      expect(bare).toMatch(/approximate/i);
-      expect(bare).not.toMatch(/transcription|additional notes/i);
+      expect(bare.startsWith("@Bob\n")).toBe(true);
+      expect(bare.endsWith(`> ${selection.at(-1)!.markdown}`)).toBe(true);
     }
     expect(formatPicksMessage([], note)).toBe(note);
+  });
+
+  it("protects the recipient from mentions inside quoted content", async () => {
+    const agents = [
+      agent("a", { name: "Alice" }),
+      agent("b", { name: "Bob Smith", isDefault: false }),
+    ];
+    const picks = [mk(1, "@media")];
+    const prepare = async (target: string | null) =>
+      (await prepareAnnotations(picks, "", agents, target)).text;
+    expect(await prepare(null)).toMatch(/^@Alice\b/);
+    const inline = await prepareAnnotations(
+      picks,
+      "please @bob review",
+      [...agents, agent("c", { name: "Bob", isDefault: false })],
+      null,
+    );
+    expect(inline.text).toMatch(/^@Bob\b/);
+    expect(await prepare("b")).toMatch(/^@b\b/);
   });
 
   it("groups by intent while retaining item numbers and an explicit recipient", () => {
@@ -142,4 +166,44 @@ it("quotes only selected source when a stroke ends inside a code card", () => {
   expect(result.markdown).toContain("shown");
   expect(result.markdown).not.toContain("hidden-marker");
   unmount();
+});
+
+it("leaves selection shortcuts to focused controls while keeping them active on the page", () => {
+  const client = new ServerClient({ mode: "replay" });
+  const ws = workspace("first");
+  const store = new ComposerDraftStore({
+    workspaceId: ws.id,
+    selectedWsId: { current: ws.id },
+    hasComposer: true,
+    sealed: false,
+    sendMessage: client.sendMessage,
+    cancelQueued: client.cancelQueued,
+    showError: client.showError,
+    setNotice: () => {},
+    dismissSuggestions: () => {},
+  });
+  const { container } = render(
+    <>
+      <select>
+        <option>Branch</option>
+      </select>
+      <button>Back</button>
+      <a href="#branch">Branch</a>
+    </>,
+  );
+  const host = { current: null };
+  const { result } = renderHook(() => useMessagePicks(ws, store, [], host));
+  act(() => result.current.enterPickMode());
+  for (const control of container.querySelectorAll<HTMLElement>("button, select, a")) {
+    control.focus();
+    fireEvent.keyDown(control, { key: "2" });
+    fireEvent.keyDown(control, { key: "b" });
+    expect(result.current.activeIntent).toBe("ask");
+    expect(result.current.boxArmed).toBe(false);
+    control.blur();
+  }
+  fireEvent.keyDown(document.body, { key: "2" });
+  fireEvent.keyDown(document.body, { key: "b" });
+  expect(result.current.activeIntent).toBe("adopt");
+  expect(result.current.boxArmed).toBe(true);
 });

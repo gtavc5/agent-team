@@ -5,6 +5,7 @@ import {
   useVoiceRecorder,
   voiceRequest,
   voiceDestination,
+  voicePhase,
 } from "../src/composer/useVoiceRecorder";
 import { formatElapsed } from "../src/composer/VoiceRecorder";
 import { saveVoiceKey, selectVoiceVendor, voiceVendor } from "../src/ui/voice";
@@ -33,7 +34,7 @@ it.each(["qwen", "gemini"] as const)(
     );
     act(() => result.current.start());
     expect(result.current.error).toMatch(/#.*Voice/);
-    expect(result.current.isBusy()).toBe(false);
+    expect(result.current.pending).toBe(false);
     expect(result.current.canRetry).toBe(false);
     act(() => result.current.dismissError());
     expect(result.current.error).toBeNull();
@@ -53,9 +54,14 @@ it("binds each clip to its original provider through cancellation and key rotati
   const serverKey = voiceRequest(clip, control.signal, url);
   expect(new URL(serverKey.url).searchParams.get("vendor")).toBe("deepseek");
   expect(serverKey.headers.has("X-Voice-Api-Key")).toBe(false);
+  expect(serverKey.headers.has("X-Voice-Context")).toBe(false);
 
   selectVoiceVendor("gemini");
-  const clientClip = { ...clip, vendor: voiceVendor() };
+  const clientClip = {
+    ...clip,
+    vendor: voiceVendor(),
+    context: "  Laffey\n\0   语音 🐬 Bearer private " + "长".repeat(400),
+  };
   const first = crypto.randomUUID();
   saveVoiceKey("gemini", first);
   const request = voiceRequest(clientClip, control.signal, url);
@@ -65,6 +71,9 @@ it("binds each clip to its original provider through cancellation and key rotati
   expect(request.headers.get("X-Voice-Api-Key")).toBe(first);
   expect(request.headers.get("X-Voice-Duration-Ms")).toBe("1234");
   expect(request.headers.get("Content-Type")).toBe("audio/mp4");
+  const excerpt = Buffer.from(request.headers.get("X-Voice-Context")!, "base64");
+  expect(excerpt.length).toBeLessThanOrEqual(1024);
+  expect(excerpt.toString()).toMatch(/^Laffey 语音 🐬 \[redacted\] 长+$/u);
   expect(request.redirect).toBe("error");
   expect(request.mode).toBe("same-origin");
   control.abort();
@@ -76,6 +85,7 @@ it("binds each clip to its original provider through cancellation and key rotati
   saveVoiceKey("gemini", rotated);
   const retry = voiceRequest(clientClip, new AbortController().signal, url);
   expect(retry.url).toBe(request.url);
+  expect(retry.headers.get("X-Voice-Context")).toBe(request.headers.get("X-Voice-Context"));
   expect(retry.headers.get("X-Voice-Api-Key")).toBe(rotated);
   expect(retry.signal.aborted).toBe(false);
   saveVoiceKey("gemini", "");
@@ -87,8 +97,11 @@ it("routes a late result only to its original workspace and never sends when the
   const clip = { workspaceId: "a", mode: "send" as const };
   const target = { workspaceId: "a", workspaces: [{ id: "a" }, { id: "b" }] };
   const deliver = () => voiceDestination(clip, request.signal, target);
+  const phase = () => voicePhase({ ...clip, phase: "transcribing" }, target.workspaceId);
+  expect(phase()).toBe("transcribing");
   expect(deliver()).toEqual(clip);
   target.workspaceId = "b";
+  expect(phase()).toBe("idle");
   expect(deliver()).toEqual({ workspaceId: "a", mode: "draft" });
   target.workspaces.shift();
   expect(deliver()).toBeNull();

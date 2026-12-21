@@ -109,16 +109,15 @@ describe("project files over HTTP", () => {
     const worktree = path.join(base, "worktree");
     const own = path.join(worktree, "own");
     writeFixtureFile(own, "notes/todo.md", "mine\n");
-    const handler = new HttpHandler(
-      new Auth(() => null),
-      base,
-      base,
-      base,
-      (id) => ({ w1: worktree, w2: own })[id],
-      undefined,
-      (id) => (id === "p1" ? { root, notesDir: notes } : undefined),
-      (id) => (id === "w1" || id === "w2" ? notes : undefined),
-    );
+    const handler = new HttpHandler({
+      auth: new Auth(() => null),
+      webDir: base,
+      uploadsDir: base,
+      baseDir: base,
+      cwdOf: (id) => ({ w1: worktree, w2: own })[id],
+      projectOf: (id) => (id === "p1" ? { root, notesDir: notes } : undefined),
+      notesOf: (id) => (id === "w1" || id === "w2" ? notes : undefined),
+    });
     server = http.createServer((req, res) => handler.handle(req, res));
     url = `http://127.0.0.1:${await listenOnLoopback(server)}`;
   });

@@ -75,21 +75,18 @@ beforeAll(async () => {
   fs.writeFileSync(path.join(web, "logo.png"), "png-bytes");
   authConfig = { ...AUTH };
   const auth = new Auth(() => authConfig);
-  handler = new HttpHandler(
+  handler = new HttpHandler({
     auth,
-    web,
-    uploads,
-    base,
-    (id) => (id === "ws-ctx" ? base : undefined),
-    undefined,
-    undefined,
-    undefined,
-    () => ({
+    webDir: web,
+    uploadsDir: uploads,
+    baseDir: base,
+    cwdOf: (id) => (id === "ws-ctx" ? base : undefined),
+    diagnostics: () => ({
       facts: { pi: { value: "/test/pi", source: "instance pin" } },
       issues: [],
       ccpaProxy: proxyHealth,
     }),
-  );
+  });
   server = http.createServer((req, res) => handler.handle(req, res));
   port = await listenOnLoopback(server);
   const login = await request("/login", loginForm);
@@ -438,9 +435,13 @@ it("serves workspace session context and item routes only to authenticated known
   saveWorkspace(base, ws);
   saveIndex(base, [wsId]);
   const original = handler;
-  handler = new HttpHandler(new Auth(() => authConfig), web, uploads, base, (id) =>
-    id === wsId ? base : undefined,
-  );
+  handler = new HttpHandler({
+    auth: new Auth(() => authConfig),
+    webDir: web,
+    uploadsDir: uploads,
+    baseDir: base,
+    cwdOf: (id) => (id === wsId ? base : undefined),
+  });
   setContextWorkerTestConfig({ allowInline: true });
   try {
     const ctx = `/api/workspaces/${wsId}/context`;
@@ -561,7 +562,12 @@ describe("static files", () => {
       process.platform === "win32" ? "junction" : "dir",
     );
     const original = handler;
-    handler = new HttpHandler(new Auth(() => authConfig), web, uploads, temp);
+    handler = new HttpHandler({
+      auth: new Auth(() => authConfig),
+      webDir: web,
+      uploadsDir: uploads,
+      baseDir: temp,
+    });
     try {
       expect((await avatar("logo.png")).status).toBe(404);
     } finally {

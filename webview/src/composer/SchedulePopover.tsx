@@ -90,6 +90,7 @@ export function SchedulePopover({
         <div
           ref={exitPopup}
           id={id}
+          data-ui-busy="overlay"
           className="schedule-popover"
           role="group"
           aria-label="Scheduled messages"

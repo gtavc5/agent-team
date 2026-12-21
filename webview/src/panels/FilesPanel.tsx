@@ -2,7 +2,7 @@ import { SegmentedControl } from "../ui/SegmentedControl";
 import type { FileRoot } from "./fileRoots";
 import { useEffect, useState, useRef, type ReactNode } from "react";
 import { CopyButton } from "../ui/CopyButton";
-import { FileReader, ReaderActions } from "../documents/FileReader";
+import { DocumentReader, ReaderActions } from "../documents/DocumentReader";
 import { useDocumentNavigation } from "../documents/useDocumentNavigation";
 import type { ReaderTarget } from "../domain/documentTypes";
 
@@ -306,55 +306,51 @@ export function FilesPanel({
           )}
         </div>
         <div className="fp-body" aria-busy={"loading" in (changed ? diff : changes)}>
-          {changed ? (
-            renderFetched(diff, (value) => (
-              <DiffView diff={value} lang={languageFor(changed.path)} />
-            ))
-          ) : mode === "local" && list && !("mode" in list) ? (
-            <div className="file-note">Local changes require an updated server.</div>
-          ) : (
-            renderFetched(changes, (value) => (
-              <>
-                {"files" in value ? (
-                  <ChangesList
-                    files={value.files}
-                    title={
-                      value.base ? (
-                        <>
-                          against <span className="changes-base">{value.base}</span>
-                        </>
-                      ) : (
-                        "not committed"
-                      )
-                    }
-                    open={setChanged}
-                    closed={folded}
-                    toggle={fold}
-                  />
-                ) : scopes.some((scope) => value[scope].length) ? (
-                  scopes.map(
-                    (scope) =>
-                      value[scope].length > 0 && (
-                        <ChangesList
-                          key={scope}
-                          scope={scope}
-                          files={value[scope]}
-                          title={scope[0].toUpperCase() + scope.slice(1)}
-                          open={(file) => setChanged({ ...file, scope })}
-                          closed={folded}
-                          toggle={fold}
-                        />
-                      ),
-                  )
-                ) : (
-                  <div className="file-note">No local changes</div>
-                )}
-                {value.truncated && (
-                  <div className="file-note">Only the first files are listed.</div>
-                )}
-              </>
-            ))
-          )}
+          {changed
+            ? renderFetched(diff, (value) => (
+                <DiffView diff={value} lang={languageFor(changed.path)} />
+              ))
+            : renderFetched(changes, (value) => (
+                <>
+                  {"files" in value ? (
+                    <ChangesList
+                      files={value.files}
+                      title={
+                        value.base ? (
+                          <>
+                            against <span className="changes-base">{value.base}</span>
+                          </>
+                        ) : (
+                          "not committed"
+                        )
+                      }
+                      open={setChanged}
+                      closed={folded}
+                      toggle={fold}
+                    />
+                  ) : scopes.some((scope) => value[scope].length) ? (
+                    scopes.map(
+                      (scope) =>
+                        value[scope].length > 0 && (
+                          <ChangesList
+                            key={scope}
+                            scope={scope}
+                            files={value[scope]}
+                            title={scope[0].toUpperCase() + scope.slice(1)}
+                            open={(file) => setChanged({ ...file, scope })}
+                            closed={folded}
+                            toggle={fold}
+                          />
+                        ),
+                    )
+                  ) : (
+                    <div className="file-note">No local changes</div>
+                  )}
+                  {value.truncated && (
+                    <div className="file-note">Only the first files are listed.</div>
+                  )}
+                </>
+              ))}
         </div>
       </div>
     );
@@ -441,7 +437,7 @@ export function FilesPanel({
         {"error" in load && <div className="file-note file-error">{load.error}</div>}
         {view?.kind === "dir" && <DirView view={view} open={open} />}
         {view?.kind === "text" && (
-          <FileReader
+          <DocumentReader
             key={JSON.stringify([wsId, ref, nav.current.mode])}
             nav={nav}
             context={{ kind: "workspace", wsId }}

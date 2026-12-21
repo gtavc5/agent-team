@@ -1,7 +1,7 @@
 import { cleanup, render } from "@testing-library/react";
 import { afterEach, expect, it } from "vitest";
 import { page } from "vitest/browser";
-import { captureVoice } from "../../src/composer/useVoiceRecorder";
+import { captureVoice, voiceRequest } from "../../src/composer/useVoiceRecorder";
 import { VoiceSettings } from "../../src/sidebar/VoiceSettings";
 import { trimmedHtml } from "../../src/dev/debugSnapshot";
 import { button, expectInViewport, expectNoHorizontalOverflow } from "../helpers/appBrowserKit";
@@ -73,7 +73,14 @@ it("encodes a playable clip, honours the first finish, and releases cancelled or
     expect(clip.mode).toBe("draft");
     expect(clip.durationMs).toBeGreaterThan(0);
     expect(stream.active).toBe(false);
-    const decoded = await ctx.decodeAudioData(await clip.blob.arrayBuffer());
+    const upload = voiceRequest(
+      { ...clip, workspaceId: "a", vendor: "deepseek", context: "请看这个 Codex 命令" },
+      control.signal,
+      location.href,
+    );
+    expect(upload.headers.get("Content-Type")).toBe(clip.blob.type);
+    expect(upload.headers.has("X-Voice-Context")).toBe(true);
+    const decoded = await ctx.decodeAudioData(await upload.arrayBuffer());
     expect(decoded.duration).toBeGreaterThan(0);
 
     const second = open();

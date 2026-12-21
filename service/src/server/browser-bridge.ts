@@ -15,7 +15,7 @@ export async function startBrowserBridge(config: BrowserConfig) {
   const allowed = (req: http.IncomingMessage) =>
     req.method === "GET" &&
     req.headers.origin === undefined &&
-    /^(127\.0\.0\.1|localhost)(:\d+)?$/i.test(req.headers.host ?? "");
+    /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(req.headers.host ?? "");
 
   function request(path: string, headers: http.OutgoingHttpHeaders = {}) {
     if (config.token) headers.authorization = `Bearer ${config.token}`;

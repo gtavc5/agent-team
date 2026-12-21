@@ -80,6 +80,15 @@ export default function CaptureTools({
     selectionRevision.current = Symbol();
   }, [pickMode, draftPicks, annotationNote]);
   const voice = useVoiceRecorder({
+    context: () => {
+      if (pickMode) return [annotationNote, ...draftPicks.map((p) => p.preview)].join(" ");
+      const { quotedMsg } = draftStore.getSnapshot();
+      return [
+        draftStore.textFor(workspace.id),
+        ...attachedPicks.map((p) => p.preview),
+        ...(quotedMsg?.sources.map((s) => s.content) ?? []),
+      ].join(" ");
+    },
     sendRevision: () =>
       pickMode ? selectionRevision.current : draftStore.revisionFor(workspace.id),
     workspaceId: inAside ? null : workspace.id,
@@ -97,10 +106,7 @@ export default function CaptureTools({
       }
       draftStore.appendTranscript(id, appendTranscriptToDraft(draftStore.textFor(id), text));
       if (active && mode === "send")
-        void draftStore.handleSend(
-          { workspaceId: id, key: id },
-          recipientFor(workspace.agents, draftStore.textFor(id)).token,
-        );
+        void draftStore.handleSend({ workspaceId: id, key: id }, workspace.agents);
     },
   });
   const consumed = useRef<Activation | null>(null);
@@ -117,9 +123,11 @@ export default function CaptureTools({
     setCapturing(!inAside && !pickMode && (voice.phase !== "idle" || voice.requesting));
   }, [pickMode, voice.phase, voice.requesting, inAside, setPicking, setCapturing]);
   const setPicks = (items: PickItem[]) => draftStore.attachAnnotations(workspace.id, items);
-  if (inAside) return voice.isBusy() || voice.canRetry ? <span data-ui-busy="" hidden /> : null;
+  const pending = voice.pending ? <span data-ui-busy="" hidden /> : null;
+  if (inAside) return pending;
   return (
     <>
+      {voice.phase === "idle" && !voice.requesting && !voice.error && pending}
       {attachedPicks.length > 0 && (
         <AttachedPicksBar
           picks={attachedPicks}

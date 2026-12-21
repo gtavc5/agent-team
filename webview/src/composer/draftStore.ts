@@ -4,6 +4,7 @@ import { sameLogicalModel } from "../../../shared/models";
 import { canRestoreQueuedDraft } from "../../../shared/queued-draft";
 import {
   clipAsidePreview,
+  type AgentInfo,
   type AsideAdvisorSpec,
   type AsideContextMode,
   type AsideQuoteSource,
@@ -804,38 +805,89 @@ export class ComposerDraftStore {
     this.publishSnapshot();
   };
 
+  private async submitDraft(wsId: string, submitted: ComposerDraft, agents: AgentInfo[]) {
+    const { sendMessage, showError } = this.context;
+    let text = submitted.text.trim();
+    const images: MessageAttachment[] = [];
+    const files: MessageAttachment[] = [];
+    if (submitted.attachments.length || submitted.annotations.length) {
+      this.uploading = true;
+      this.publishSnapshot();
+      try {
+        // A definitively failed send or a partial upload reuses completed uploads on retry.
+        const uploaded = await Promise.allSettled(
+          submitted.attachments.map(async (attachment) => {
+            if (attachment.kind === "image") {
+              attachment.uploaded ??= await uploadImage(attachment.file!);
+              return { kind: "image" as const, value: attachment.uploaded };
+            }
+            attachment.uploaded ??= await uploadFile(attachment.file!);
+            return { kind: "file" as const, value: attachment.uploaded };
+          }),
+        );
+        for (const entry of uploaded) {
+          if (entry.status === "rejected") throw entry.reason;
+          if (entry.value.kind === "image") images.push(entry.value.value);
+          else files.push(entry.value.value);
+        }
+        if (submitted.annotations.length) {
+          const { prepareAnnotations } = await import("./annotationSend");
+          const prepared = await prepareAnnotations(
+            submitted.annotations,
+            text,
+            agents,
+            submitted.target,
+          );
+          images.push(...prepared.images);
+          text = prepared.text;
+        }
+      } catch (e) {
+        showError(`Attachment upload failed: ${e instanceof Error ? e.message : String(e)}`);
+        return false;
+      } finally {
+        this.uploading = false;
+        this.publishSnapshot();
+      }
+    }
+    const outcome = await sendMessage(
+      wsId,
+      text,
+      submitted.target ?? undefined,
+      images.length ? images : undefined,
+      toWireQuote(submitted.quote),
+      "composer",
+      files.length ? files : undefined,
+    );
+    // Unknown delivery may already be in the conversation. Only retain a
+    // definitively unsent draft for another attempt.
+    return outcome !== "not_sent" && outcome !== "rejected";
+  }
+
   // Dock sends are independent of the editor's text, quote and attachments.
   sendAnnotations = async (
     wsId: string,
     {
       picks,
       note,
-      recipientToken,
+      agents,
       replacedPicks,
     }: {
       picks: PickItem[];
       note: string;
-      recipientToken?: string;
+      agents: AgentInfo[];
       replacedPicks: PickItem[];
     },
   ) => {
-    const { sealed, selectedWsId, sendMessage, showError } = this.context;
+    const { sealed, selectedWsId, showError } = this.context;
     if (sealed || this.sending || this.activeDraftKey() !== wsId || selectedWsId.current !== wsId)
       return false;
     this.sending = true;
     this.publishSnapshot();
     try {
-      const { prepareAnnotations } = await import("./annotationSend");
-      const { text, images } = await prepareAnnotations(picks, note, recipientToken);
-      const result = await sendMessage(
-        wsId,
-        text,
-        undefined,
-        images.length ? images : undefined,
-        undefined,
-        "composer",
-      );
-      if (result === "rejected" || result === "not_sent") return false;
+      if (
+        !(await this.submitDraft(wsId, { ...EMPTY_DRAFT, text: note, annotations: picks }, agents))
+      )
+        return false;
       const current = this.drafts.get(wsId);
       if (current?.annotations.some((p) => replacedPicks.includes(p))) {
         this.storeDraft(wsId, {
@@ -855,9 +907,9 @@ export class ComposerDraftStore {
 
   handleSend = async (
     { workspaceId: wsId, key: targetKey }: ComposerDraftTarget,
-    recipient?: string,
+    agents: AgentInfo[],
   ): Promise<void> => {
-    const { sealed, sendMessage, showError, selectedWsId } = this.context;
+    const { sealed, showError, selectedWsId } = this.context;
     if (
       this.activeDraftKey() !== targetKey ||
       selectedWsId.current !== wsId ||
@@ -1058,61 +1110,14 @@ export class ComposerDraftStore {
       return;
     }
     const submitted = this.captureDraft(wsId);
-    let text = submitted.text.trim();
-    if (!text && !submitted.attachments.length && !submitted.annotations.length) return;
+    if (!submitted.text.trim() && !submitted.attachments.length && !submitted.annotations.length)
+      return;
     const pickedQuote = this.activeQuote;
     const quote = pickedQuote ?? submitted.quote;
     this.sending = true;
     this.publishSnapshot();
     try {
-      const images: MessageAttachment[] = [];
-      const files: MessageAttachment[] = [];
-      if (submitted.attachments.length || submitted.annotations.length) {
-        this.uploading = true;
-        this.publishSnapshot();
-        try {
-          // A definitively failed send or a partial upload reuses completed uploads on retry.
-          const uploaded = await Promise.allSettled(
-            submitted.attachments.map(async (attachment) => {
-              if (attachment.kind === "image") {
-                attachment.uploaded ??= await uploadImage(attachment.file!);
-                return { kind: "image" as const, value: attachment.uploaded };
-              }
-              attachment.uploaded ??= await uploadFile(attachment.file!);
-              return { kind: "file" as const, value: attachment.uploaded };
-            }),
-          );
-          for (const entry of uploaded) {
-            if (entry.status === "rejected") throw entry.reason;
-            if (entry.value.kind === "image") images.push(entry.value.value);
-            else files.push(entry.value.value);
-          }
-          if (submitted.annotations.length) {
-            const { prepareAnnotations } = await import("./annotationSend");
-            const prepared = await prepareAnnotations(submitted.annotations, text, recipient);
-            images.push(...prepared.images);
-            text = prepared.text;
-          }
-        } catch (e) {
-          showError(`Attachment upload failed: ${e instanceof Error ? e.message : String(e)}`);
-          return;
-        } finally {
-          this.uploading = false;
-          this.publishSnapshot();
-        }
-      }
-      const outcome = await sendMessage(
-        wsId,
-        text,
-        submitted.target ?? undefined,
-        images.length ? images : undefined,
-        toWireQuote(quote),
-        "composer",
-        files.length ? files : undefined,
-      );
-      // Retain only a definitively unsent draft. An unknown delivery may
-      // already be in the conversation; don't leave it ready for a double-send.
-      if (outcome === "not_sent" || outcome === "rejected") return;
+      if (!(await this.submitDraft(wsId, { ...submitted, quote }, agents))) return;
       const current = this.drafts.get(wsId);
       // A slow send must not clear a newer or concurrently recovered draft.
       if (current?.revision !== submitted.revision) return;

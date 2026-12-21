@@ -1,3 +1,4 @@
+import type { ProjectsConfig } from "../config/config";
 import { catalogMatch } from "../../../shared/models";
 import { PiProviderAdapter } from "./acp/adapter";
 
@@ -69,4 +70,22 @@ export function selectDefaultModel(
 ): string | undefined {
   if (configured && catalogMatch(models, configured)) return configured;
   return PiProviderAdapter.preferredModel(models);
+}
+
+// Model IDs aren't paths. Wildcards span providers and [1m] is literal.
+export function projectModelDisabled(model: string | undefined, config?: ProjectsConfig) {
+  return (
+    model !== undefined &&
+    config?.disabled_models?.some((pattern) => {
+      const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+      return new RegExp("^" + escaped.replaceAll("*", ".*").replaceAll("?", ".") + "$").test(model);
+    })
+  );
+}
+
+export function projectModelCatalog(ids: string[], config?: ProjectsConfig) {
+  const models = ids.filter((id) => !projectModelDisabled(id, config));
+  const configured = projectModelDisabled(config?.model, config) ? undefined : config?.model;
+  const defaultModel = selectDefaultModel(models, configured);
+  return { models, defaultModel, allExcluded: ids.length > 0 && !models.length };
 }

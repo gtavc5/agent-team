@@ -1,12 +1,13 @@
 import { execFileSync, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { createServer, type IncomingHttpHeaders } from "node:http";
+import { createServer, type ServerResponse, type IncomingHttpHeaders } from "node:http";
 import { join } from "node:path";
 import { expect, onTestFinished, test } from "vitest";
 import { VoiceRoutes } from "../../src/server/http/voice";
 import { pcmWav } from "../../src/server/http/voice-audio";
-import { HostRegistry } from "../../src/session/host";
+import { HostRegistry, LocalHost } from "../../src/session/host";
 import { hostPaths } from "../../src/storage/host-paths";
 import { yaatLayout } from "../../src/storage/layout";
 import { Workspace } from "../../src/workspace/workspace";
@@ -20,13 +21,14 @@ const wav = Buffer.from(
   "base64",
 );
 
-async function loopback(...responses: { status?: number; body: unknown }[]) {
+async function loopback(...responses: ({ status?: number; body: unknown } | null)[]) {
   const base = testDirectory("voice-");
   const env: NodeJS.ProcessEnv = { HOME: base, USERPROFILE: base };
   const pi = hostPaths(env).piAgent;
   mkdirSync(pi, { recursive: true });
   const auth = (data: object) => writeFileSync(join(pi, "auth.json"), JSON.stringify(data));
-  const workspace = new Workspace("ws", "Dictation", "Notes", "local", base, new HostRegistry());
+  const hosts = new HostRegistry();
+  const workspace = new Workspace("ws", "Dictation", "Notes", "local", base, hosts);
   workspace.git = { branch: "feature/voice", ahead: 0, behind: 0, dirty: 0 };
   workspace.setMessages([
     {
@@ -45,6 +47,7 @@ async function loopback(...responses: { status?: number; body: unknown }[]) {
     req.on("end", () => {
       calls.push({ url: req.url!, headers: req.headers, body: Buffer.concat(chunks) });
       const response = responses.shift();
+      if (response === null) return;
       res.writeHead(response?.status ?? (response ? 200 : 500), {
         "content-type": "application/json",
       });
@@ -52,12 +55,21 @@ async function loopback(...responses: { status?: number; body: unknown }[]) {
     });
   });
   const origin = "http://127.0.0.1:" + (await listenOnLoopback(capture));
-  onTestFinished(() => closeLoopback(capture));
-  const voice = new VoiceRoutes(base, (id) => (id === workspace.id ? workspace : undefined), env, {
-    deepseek: origin,
-    gemini: origin,
-    qwen: origin,
+  onTestFinished(() => {
+    capture.closeAllConnections();
+    return closeLoopback(capture);
   });
+  const voice = new VoiceRoutes(
+    base,
+    (id) => (id === workspace.id ? workspace : undefined),
+    () => ({ name: "Team Notes", presets: ["CustomPreset"] }),
+    env,
+    {
+      deepseek: origin,
+      gemini: origin,
+      qwen: origin,
+    },
+  );
   const server = createServer((req, res) => {
     const url = new URL(req.url!, origin);
     void voice.handle(req, res, url.pathname, url.searchParams);
@@ -82,7 +94,7 @@ async function loopback(...responses: { status?: number; body: unknown }[]) {
       .filter((file) => file.endsWith(".json"))
       .sort()
       .map((file) => readFileSync(join(dir, file), "utf8"));
-  return { send, status, env, auth, calls, dir, metadata };
+  return { send, status, env, auth, calls, dir, metadata, capture, port, workspace, hosts };
 }
 
 test("DeepSeek uses only a host API key, sends raw audio first, and preserves ASR when polish fails", async () => {
@@ -118,6 +130,11 @@ test("DeepSeek uses only a host API key, sends raw audio first, and preserves AS
   expect(file).toBeInstanceOf(File);
   expect(Buffer.from(await (file as File).arrayBuffer())).toEqual(wav);
   const polish = calls[1].body.toString();
+  const { messages } = JSON.parse(polish) as { messages: { content: string }[] };
+  expect(messages[0].content).toMatch(/stutter|filler/i);
+  const payload = JSON.parse(messages[1].content) as { context: string; transcript: string };
+  expect(payload.context).toContain("CustomPreset");
+  expect(payload.transcript).toBe(acoustic.body.text);
   for (const term of [
     "deepseek-flash",
     "voice bar",
@@ -184,6 +201,109 @@ test("Gemini and Qwen send one audio request each and keep credentials out of UR
   }
 });
 
+test("voice resolves Pi models.json keys without running commands or bypassing broken references", async () => {
+  const { env, status, calls, send } = await loopback();
+  const setKey = (apiKey: string) =>
+    writeFileSync(
+      join(hostPaths(env).piAgent, "models.json"),
+      `{ // configured provider
+      "providers":{"deepseek":{"apiKey":${JSON.stringify(apiKey)},},},
+    }`,
+    );
+  env.DEEPSEEK_API_KEY = randomUUID();
+  writeFileSync(
+    join(hostPaths(env).piAgent, "models.json"),
+    JSON.stringify({
+      providers: {
+        deepseek: { apiKey: randomUUID(), baseUrl: "https://gateway.example.invalid/v1" },
+      },
+    }),
+  );
+  expect(await status()).toEqual({ deepseekReady: false });
+  expect((await send("deepseek")).status).toBe(503);
+  expect(calls).toHaveLength(0);
+  setKey("!echo ignored");
+  expect(await status()).toEqual({ deepseekReady: false });
+  setKey("${VOICE_KEY}");
+  expect(await status()).toEqual({ deepseekReady: false });
+  env.VOICE_KEY = randomUUID();
+  expect(await status()).toEqual({ deepseekReady: true });
+  await send("deepseek");
+  expect(calls[0].headers.authorization).toBe("Bearer " + env.VOICE_KEY);
+});
+
+test("dictation sends structured vocabulary and bounded recent turns, redacting before upload and archival", async () => {
+  const { port, hosts, workspace, calls, metadata } = await loopback();
+  const host = new LocalHost("local", "Local");
+  hosts.register(host);
+  onTestFinished(async () => {
+    await workspace.dispose();
+    await host.close();
+  });
+  workspace.addAgent("Reader", "gpt-6-astra", "R", "#444", { backend: "codex" });
+  const row = workspace.messages[0];
+  const secret = randomUUID();
+  const privateTerms = ["sk-", "AIza", "ghp_", "github_pat_", "xoxb-", "eyJ0.e30.", "Bearer "]
+    .map((prefix) => prefix + secret)
+    .join(" ");
+  workspace.setMessages([
+    { ...row, content: "BeforeClear" },
+    { ...row, id: "2", kind: "system", systemKind: "context_cleared", content: "clear" },
+    { ...row, id: "3", kind: "user", content: "SharedVocabulary " + privateTerms },
+    { ...row, id: "4", content: "`KB` `0600` ".repeat(20) + "Laffey VoiceBar" },
+  ]);
+  const upload = async (excerpt: string) =>
+    loopbackRequest(port, "/api/transcribe?ws=ws&vendor=gemini", {
+      method: "POST",
+      body: wav,
+      headers: {
+        "Content-Type": "audio/wav",
+        "X-Voice-Api-Key": randomUUID(),
+        "X-Voice-Context": excerpt,
+      },
+    });
+  await upload(Buffer.from("笔记\nClaude Bearer " + secret).toString("base64"));
+  const request = JSON.parse(calls[0].body.toString()) as {
+    contents: { parts: { text: string }[] }[];
+    systemInstruction: { parts: { text: string }[] };
+  };
+  const context = request.contents[0].parts[1].text;
+  expect(JSON.parse(metadata()[0])).toMatchObject({ context });
+  expect(context).not.toContain(secret);
+  expect(context).not.toContain("BeforeClear");
+  expect(context).toContain("笔记 Claude");
+  expect(context).toContain("Team Notes");
+  expect(context).toContain("SharedVocabulary");
+  expect(context).toMatch(
+    /Agents: Reader[\s\S]+Presets: CustomPreset[\s\S]+Codex[\s\S]+Terms: .*Laffey/,
+  );
+  expect(context.match(/Terms:.*/)?.[0]).not.toMatch(/KB|0600/);
+  expect(request.systemInstruction.parts[0].text).toMatch(/stutter|filler/i);
+  for (const invalid of ["invalid!", Buffer.from("x".repeat(1537)).toString("base64")]) {
+    await upload(invalid);
+    expect(calls.at(-1)!.body.toString()).not.toContain("Draft:");
+  }
+});
+
+test("disconnecting after upload closes the in-flight provider request", async () => {
+  const { port, capture, metadata } = await loopback(null);
+  const controller = new AbortController();
+  const incoming = once(capture, "request");
+  const sent = fetch(`http://127.0.0.1:${port}/api/transcribe?ws=ws&vendor=qwen`, {
+    method: "POST",
+    body: new Uint8Array(wav),
+    headers: { "Content-Type": "audio/wav", "X-Voice-Api-Key": randomUUID() },
+    signal: controller.signal,
+  });
+  const [, response] = (await incoming) as [unknown, ServerResponse];
+  const closed = once(response, "close", { signal: AbortSignal.timeout(2000) });
+  controller.abort();
+  await expect(sent).rejects.toMatchObject({ name: "AbortError" });
+  await closed;
+  expect(response.writableEnded).toBe(false);
+  await expect.poll(() => metadata().length).toBe(1);
+});
+
 test("failed transcription attempts retain only ten private pairs, ordered by request", async () => {
   const { dir, metadata, send } = await loopback();
   mkdirSync(dir, { recursive: true });
@@ -206,6 +326,8 @@ test.skipIf(spawnSync("ffmpeg", ["-version"]).error)(
   "the real ffmpeg pipe seals mono PCM WAV headers for Safari and WebM",
   async () => {
     const signal = new AbortController().signal;
+    const { port, env, calls } = await loopback();
+    env.DEEPSEEK_API_KEY = randomUUID();
     for (const extension of ["m4a", "webm"]) {
       const audio = execFileSync("ffmpeg", [
         "-v",
@@ -219,7 +341,28 @@ test.skipIf(spawnSync("ffmpeg", ["-version"]).error)(
           : ["-f", "webm"]),
         "pipe:1",
       ]);
-      const converted = await pcmWav(audio, extension, 120, signal);
+      const mime = extension === "m4a" ? "audio/mp4" : "audio/webm";
+      for (const vendor of ["deepseek", "gemini", "qwen"]) {
+        await loopbackRequest(port, "/api/transcribe?ws=ws&vendor=" + vendor, {
+          method: "POST",
+          headers: { "Content-Type": mime, "X-Voice-Api-Key": randomUUID() },
+          body: audio,
+        });
+      }
+      const [deepseek, gemini, qwen] = calls.splice(0);
+      const form = await new Response(new Uint8Array(deepseek.body), {
+        headers: { "content-type": deepseek.headers["content-type"]! },
+      }).formData();
+      const file = form.get("file") as File;
+      expect(file.type).toBe("audio/wav");
+      const converted = Buffer.from(await file.arrayBuffer());
+      const mimeType = extension === "m4a" ? "audio/wav" : mime;
+      const data = (extension === "m4a" ? converted : audio).toString("base64");
+      const body = JSON.parse(gemini.body.toString()) as {
+        contents: { parts: { inlineData: unknown }[] }[];
+      };
+      expect(body.contents[0].parts[0].inlineData).toEqual({ mimeType, data });
+      expect(qwen.body.toString()).toContain(`data:${mimeType};base64,${data}`);
       expect(converted.readUInt32LE(4)).toBe(converted.length - 8);
       expect(converted.readUInt16LE(20)).toBe(1);
       expect(converted.readUInt16LE(22)).toBe(1);

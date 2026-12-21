@@ -53,7 +53,7 @@ export function ReaderActions({ nav, path }: { nav: DocumentNavigation; path?: s
   );
 }
 
-export function FileReader({
+export function DocumentReader({
   nav,
   context,
   path,

@@ -28,6 +28,22 @@ function build(content: string) {
   return publish(web, (stage) => bundle(stage, content));
 }
 
+it("publishes through a checkout alias but rejects symlinked output directories", () => {
+  const alias = join(testDirectory("alias-"), "checkout");
+  fs.symlinkSync(repo, alias, "junction");
+  const target = join(alias, "dist/webview");
+  const buildThroughAlias = () => publish(target, (stage) => bundle(stage, "linked"));
+  const id = buildThroughAlias();
+  expect(buildThroughAlias()).toBe(id);
+  expect(readUiRelease(web)?.buildId).toBe(id);
+  const redirected = join(repo, "redirected");
+  fs.symlinkSync(join(repo, "dist"), redirected, "junction");
+  expect(() => publish(join(redirected, "webview"), (stage) => bundle(stage, "unsafe"))).toThrow(
+    "Invalid output directory",
+  );
+  expect(readUiRelease(web)?.buildId).toBe(id);
+});
+
 it("keeps the last complete release on failure and refuses corrupt history", () => {
   const first = build("first");
   expect(build("first")).toBe(first);

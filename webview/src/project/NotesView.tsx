@@ -1,6 +1,6 @@
 import { useCallback, useContext, useEffect, useState, type ReactNode } from "react";
 import { ProsePathContext } from "../chat/markdown";
-import { FileReader, ReaderActions } from "../documents/FileReader";
+import { DocumentReader, ReaderActions } from "../documents/DocumentReader";
 import { type DocumentNavigation } from "../documents/useDocumentNavigation";
 import type { ReaderTarget } from "../domain/documentTypes";
 import { WIN_DRIVE } from "../ui/fileRef";
@@ -265,7 +265,7 @@ export function FilePreview({
           </div>
         ) : view?.kind === "text" ? (
           <ProsePathContext.Provider value={acceptHere}>
-            <FileReader
+            <DocumentReader
               key={JSON.stringify([project, file, nav.current.mode])}
               nav={nav}
               context={{ kind: "project", projectId: project }}

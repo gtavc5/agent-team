@@ -1,4 +1,7 @@
+import { readFileSync } from "node:fs";
+import { isAbsolute } from "node:path";
 import { expect, it } from "vitest";
+import type { ClientWsMessage } from "../../../shared/ws-protocol";
 import { runDemoJourney } from "./demo-journey-harness";
 
 it("keeps an editor draft while painting, reviewing and attaching at phone width", async () => {
@@ -25,6 +28,9 @@ it("keeps an editor draft while painting, reviewing and attaching at phone width
     await pen.click();
     const dock = page.getByRole("region", { name: "Selection toolbar" });
     await dock.waitFor();
+    expect(
+      await dock.locator(".pick-bar").evaluate((bar) => getComputedStyle(bar).backdropFilter),
+    ).toContain("blur(");
     expect(await dock.getAttribute("data-ui-busy")).not.toBeNull();
     await dock.getByRole("button", { name: "Adopt", exact: true }).click();
     await line.evaluate((el) => el.scrollIntoView({ block: "center" }));
@@ -59,7 +65,7 @@ it("keeps an editor draft while painting, reviewing and attaching at phone width
     await page.getByRole("region", { name: "Draft selections" }).waitFor();
     expect(await input.inputValue()).toBe("keep my draft");
     expect(await dock.count()).toBe(0);
-    expect(await page.locator(".ink-strip").count()).toBe(0);
+    await page.locator(".ink-strip:visible").first().waitFor({ state: "hidden" });
 
     await page.getByRole("button", { name: "Edit selections" }).click();
     await dock.getByRole("button", { name: "Review selections (1)" }).click();
@@ -160,6 +166,7 @@ it("keeps a tap distinct from holding and sliding to a tool", async () => {
         draft,
       );
       await dialog.getByRole("button", { name: "Close", exact: true }).tap();
+      await dialog.waitFor({ state: "hidden" });
       await pen.tap();
       const dock = page.getByRole("region", { name: "Selection toolbar" });
       await dock.waitFor();
@@ -182,4 +189,39 @@ it("keeps a tap distinct from holding and sliding to a tool", async () => {
       await alert.waitFor({ state: "hidden" });
     },
   );
+}, 30000);
+
+it("sends a Box snapshot an agent can open from its checkout", async () => {
+  await runDemoJourney("box-", { timeout: 8000 }, async (page, { origin, seed }) => {
+    let content = "";
+    // Observe the real outgoing frame without dispatching a turn to the host account.
+    await page.routeWebSocket("**/*", (socket) => {
+      const server = socket.connectToServer();
+      socket.onMessage((data) => {
+        const frame = JSON.parse(data.toString()) as ClientWsMessage;
+        if (frame.type === "send_message") content = frame.content;
+        else server.send(data);
+      });
+    });
+    await page.goto(`${origin}/?ws=${seed.workspaces.lead}`);
+    const line = page.locator(".message-content p").last();
+    await line.waitFor();
+    await page.getByRole("button", { name: "Selection mode" }).click();
+    const dock = page.getByRole("region", { name: "Selection toolbar" });
+    await dock.getByRole("button", { name: "Box selection" }).click();
+    await line.evaluate((el) => el.scrollIntoView({ block: "center" }));
+    const rect = await line.boundingBox();
+    if (!rect) throw Error("Missing reply");
+    await page.mouse.move(rect.x, rect.y);
+    await page.mouse.down();
+    await page.mouse.move(rect.x + 140, rect.y + 60, { steps: 5 });
+    await page.mouse.up();
+    await dock.getByRole("button", { name: "Review selections (1)" }).waitFor();
+    await dock.getByRole("button", { name: "Send selections" }).click();
+    await expect.poll(() => content).toContain("snapshot-");
+    const file = content.match(/`([^`]+snapshot-[^`]+\.json)`/)?.[1];
+    expect(file && isAbsolute(file)).toBe(true);
+    const snapshot: unknown = JSON.parse(readFileSync(file!, "utf8"));
+    expect(snapshot).toMatchObject({ kind: "region_capture", regions: [expect.any(Object)] });
+  });
 }, 30000);

@@ -58,27 +58,19 @@ async function serve() {
   const auth = new Auth(() =>
     authEnabled ? { username: "u", password: "p", session_secret: "s", max_age_days: 1 } : null,
   );
-  const handler = new HttpHandler(
+  const handler = new HttpHandler({
     auth,
-    web,
-    join(repo, "uploads"),
-    repo,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    new Previews(repo),
-    () => [
+    webDir: web,
+    uploadsDir: join(repo, "uploads"),
+    baseDir: repo,
+    previews: new Previews(repo),
+    workspacesOf: () => [
       { id: "root", cwd: repo, hostId: "local", archived: false },
       { id: "nested", cwd: preview, hostId: "local", archived: false },
       { id: "inactive", cwd: tree, hostId: "local", archived: true },
       { id: "remote", cwd: tree, hostId: "elsewhere", archived: false },
     ],
-  );
+  });
   const server = http.createServer((req, res) => handler.handle(req, res));
   const port = await listenOnLoopback(server);
   const request = (route: string, headers: Record<string, string> = {}) =>

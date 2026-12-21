@@ -8,7 +8,6 @@ import {
   buildTextPick,
   buildWholeMessagePick,
   movePick,
-  recipientFor,
   recolorPick,
   resolveDomPath,
   resolveMediaPickTarget,
@@ -877,9 +876,13 @@ export function useMessagePicks(
   useEffect(() => {
     if (!pickMode) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented) return;
+      if (e.defaultPrevented || e.isComposing) return;
       const target = e.target;
-      if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) return;
+      if (
+        target instanceof HTMLElement &&
+        (target.isContentEditable || target.matches("input, textarea, select"))
+      )
+        return;
       if (e.key === "Escape") {
         e.preventDefault();
         if (boxArmedRef.current) {
@@ -903,6 +906,13 @@ export function useMessagePicks(
         return;
       }
       if (!e.metaKey && !e.ctrlKey && !e.altKey) {
+        if (
+          target instanceof Element &&
+          target.closest(
+            'button, a[href], summary, [tabindex="0"], [role="button"], [role="menuitem"]',
+          )
+        )
+          return;
         if (e.key === "1") setActiveIntent("ask");
         else if (e.key === "2") setActiveIntent("adopt");
         else if (e.key === "3") setActiveIntent("fix");
@@ -1038,12 +1048,11 @@ export function useMessagePicks(
         : annotationNoteRef.current;
       const trimmedNote = combinedNote.trim();
       if (!snapshotPicks.length && !trimmedNote) return false;
-      const { token } = recipientFor(ws.agents, trimmedNote);
       const epoch = generation.current;
       const sent = await send(ws.id, {
         picks: snapshotPicks,
         note: trimmedNote,
-        recipientToken: token,
+        agents: ws.agents,
         replacedPicks: originAttachedRef.current,
       });
       const sameSelection =

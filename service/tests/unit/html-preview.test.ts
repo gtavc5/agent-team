@@ -90,16 +90,15 @@ beforeAll(async () => {
   fs.symlinkSync(notesDir, join(demo, "escape"), "junction");
   const session_secret = crypto.randomUUID();
   const auth = new Auth(() => ({ username: "u", password: "p", session_secret, max_age_days: 1 }));
-  const handler = new HttpHandler(
+  const handler = new HttpHandler({
     auth,
-    join(root, "web"),
-    join(root, "uploads"),
-    root,
+    webDir: join(root, "web"),
+    uploadsDir: join(root, "uploads"),
+    baseDir: root,
     cwdOf,
-    undefined,
     projectOf,
     notesOf,
-  );
+  });
   server = http.createServer((req, res) => handler.handle(req, res));
   port = await listenOnLoopback(server);
   cookie = sessionCookie((await request("/login", loginForm)).headers);

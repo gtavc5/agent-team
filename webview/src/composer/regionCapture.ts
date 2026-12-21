@@ -1,6 +1,13 @@
 import type { AgentInfo, Message } from "../domain/client";
 import { readViewportFacts } from "../ui/viewportFacts";
-import { domPathOf, messageAuthorOf, type Intent, type PickItem } from "./multiSelect";
+import {
+  basenameOf,
+  truncatePreview,
+  domPathOf,
+  messageAuthorOf,
+  type Intent,
+  type PickItem,
+} from "./multiSelect";
 
 import type { ViewportRect, RegionElementDump, RegionDomDump, NormalizedCrop } from "./regionTypes";
 const MAX_REGION_TEXT = 2400;
@@ -93,17 +100,6 @@ function normalizeCrop(box: ViewportRect, host: ViewportRect): NormalizedCrop {
 function formatCropPct(crop: NormalizedCrop): string {
   const pct = (v: number) => `${Math.round(v * 100)}%`;
   return `x=${pct(crop.x)}, y=${pct(crop.y)}, w=${pct(crop.width)}, h=${pct(crop.height)}`;
-}
-
-function basenameOf(path: string): string {
-  const clean = path.split("?")[0].split("#")[0];
-  return clean.split("/").filter(Boolean).pop() ?? "";
-}
-
-function truncate(text: string, max = 80): string {
-  const clean = text.replace(/\s+/g, " ").trim();
-  if (!clean) return "";
-  return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
 }
 
 export function renderedMediaContentRect(
@@ -385,7 +381,7 @@ function collectIntersectingContent(hits: Map<Element, ViewportRect>): {
       const placeholder = el.placeholder?.trim();
       const val = el.value?.trim();
       const desc = val
-        ? `Input · ${truncate(val, 40)}`
+        ? `Input · ${truncatePreview(val, 40)}`
         : placeholder
           ? `Input · ${placeholder}`
           : "Input";
@@ -576,7 +572,7 @@ function buildRegionDomDump(
         : el.childElementCount === 0 && !el.closest("pre")
           ? (el.textContent ?? "")
           : "";
-    const text = truncate(rawText, 120) || undefined;
+    const text = truncatePreview(rawText, 120) || undefined;
     return {
       selector: selectorPathOf(el),
       tag: el.tagName.toLowerCase(),
@@ -659,7 +655,7 @@ export async function uploadRegionSnapshot(picks: PickItem[]): Promise<string | 
     )
     .filter((d): d is NonNullable<typeof d> => d !== null);
   if (dumps.length === 0) return null;
-  const res = await fetch("debug/snapshot", {
+  const res = await fetch("debug/snapshot?absolute=1", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     credentials: "include",
@@ -800,7 +796,7 @@ export async function capturePageRegion(
     intent,
     author,
     markdown: parts.join("\n\n"),
-    preview: truncate(previewText),
+    preview: truncatePreview(previewText),
     region: {
       surface,
       crop: primaryCrop,

@@ -109,7 +109,7 @@ function expectComposerActionsFit() {
   expectNoHorizontalOverflow(0, document.documentElement, get(".input-row"));
   for (const action of [trigger(), page.getByRole("button", { name: "Queue", exact: true })]) {
     expectHittable(action.element());
-    expectTouchCorners(action.element(), 40, 40);
+    expectTouchCorners(action.element(), 44, 44);
   }
 }
 
@@ -774,7 +774,7 @@ async function scheduleGeometry() {
   expect(box(input).width).toBeGreaterThan(100);
   await page.elementLocator(input).fill("");
   const pen = page.getByRole("button", { name: "Selection mode" }).element() as HTMLButtonElement;
-  expectTouchCorners(pen, 40, 40);
+  expectTouchCorners(pen, 44, 44);
   pen.focus();
   await userEvent.keyboard("{ArrowUp}");
   const clockBtn = page.getByRole("button", { name: "Schedule a message" }).element();

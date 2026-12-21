@@ -1,4 +1,3 @@
-import type { ProjectsConfig } from "../config/config";
 import { catalogMatch } from "../../../shared/models";
 import * as os from "os";
 import * as path from "path";
@@ -13,7 +12,8 @@ import {
   ModelSelectionError,
   invalidExplicitModel,
   noModelsAvailable,
-  selectDefaultModel,
+  projectModelCatalog,
+  projectModelDisabled,
 } from "../session/model-selection";
 import type { MessageOrigin } from "../workspace/types";
 import type { Workspace } from "../workspace/workspace";
@@ -47,24 +47,6 @@ interface ScheduledTimer {
   projectId: string;
   label?: string;
   dueAt: number;
-}
-
-// Model IDs aren't paths. Wildcards span providers and [1m] is literal.
-function disabled(model: string | undefined, config?: ProjectsConfig) {
-  return (
-    model !== undefined &&
-    config?.disabled_models?.some((pattern) => {
-      const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&");
-      return new RegExp("^" + escaped.replaceAll("*", ".*").replaceAll("?", ".") + "$").test(model);
-    })
-  );
-}
-
-export function projectModelCatalog(ids: string[], config?: ProjectsConfig) {
-  const models = ids.filter((id) => !disabled(id, config));
-  const configured = disabled(config?.model, config) ? undefined : config?.model;
-  const defaultModel = selectDefaultModel(models, configured);
-  return { models, defaultModel, allExcluded: ids.length > 0 && !models.length };
 }
 
 export class ProjectDispatch {
@@ -149,7 +131,8 @@ export class ProjectDispatch {
   resolveModel(requestModel?: string, presetModel?: string) {
     const { options, models, config, defaultModel, allExcluded } = this.modelCatalog();
     const explicit = requestModel ?? presetModel;
-    if (disabled(explicit, config)) throw new Error("Model disabled for project dispatch");
+    if (projectModelDisabled(explicit, config))
+      throw new Error("Model disabled for project dispatch");
     if (explicit !== undefined && !catalogMatch(models, explicit)) {
       throw invalidExplicitModel(
         requestModel !== undefined ? "request.model" : "agent_presets.model",
@@ -178,7 +161,7 @@ export class ProjectDispatch {
     const configured = this.deps.host.agentPresets?.() ?? AGENT_PRESETS;
     const excluded = new Set(config?.disabled_presets);
     for (const preset of configured) {
-      if (disabled(preset.model, config)) excluded.add(preset.name);
+      if (projectModelDisabled(preset.model, config)) excluded.add(preset.name);
     }
     return (builtIn ? AGENT_PRESETS : configured).filter((p) => !excluded.has(p.name));
   }

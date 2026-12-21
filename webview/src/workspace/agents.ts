@@ -120,6 +120,14 @@ export function isAgentActive(a: AgentInfo): boolean {
   return s === "working" || s === "waiting";
 }
 
+export function mentionedAgent(agents: AgentInfo[], target?: string | null) {
+  if (!target) return;
+  return (
+    agents.find((a) => a.id === target || a.name === target) ??
+    agents.find((a) => a.name.toLowerCase() === target.toLowerCase())
+  );
+}
+
 // Only a turn in progress makes the composer queue instead of send: waiting
 // agents accept a new prompt immediately.
 export function agentQueues(a: AgentInfo): boolean {

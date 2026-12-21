@@ -520,6 +520,13 @@ it.each(viewports)(
         .element(panel.getByTitle("Back beside the chat"))
         .toHaveAttribute("aria-pressed", "true");
       await panel.getByTitle("Back beside the chat").click();
+      // The timeline reflows as the host narrows, moving Load older during the click.
+      await Promise.all(
+        panel
+          .element()
+          .parentElement!.getAnimations()
+          .map((a) => a.finished),
+      );
     }
 
     const loadOlder = panel.getByRole("button", { name: "← Load older (1)" });

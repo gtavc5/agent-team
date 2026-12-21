@@ -117,6 +117,9 @@ describe("a branch's changes", () => {
     await expect(fileDiff(shared.work, { path: "a.txt" }, "HEAD; rm -rf /")).rejects.toThrow(
       "Not a commit",
     );
+    await expect(fileDiff(shared.work, { path: "a.txt" }, against, "unknown")).rejects.toThrow(
+      "Invalid diff scope",
+    );
     const outside = fs.mkdtempSync(path.join(os.tmpdir(), "agent-team-nogit-"));
     dirs.push(outside);
     await expect(changes(outside)).rejects.toBeInstanceOf(NotARepository);
@@ -141,4 +144,34 @@ it("separates index and working tree versions of the same file, renames and new 
   expect(await read("staged")).not.toContain("+unstaged");
   expect(await read("unstaged")).toContain("+unstaged");
   expect(await read("untracked")).toContain("+one");
+});
+
+it("shows an unresolved merge once, with its conflict markers in the working diff", async () => {
+  const { work, git } = repo();
+  git(work, "commit", "-qam", "feature change");
+  git(work, "checkout", "-q", "-b", "other", "HEAD^");
+  fs.writeFileSync(path.join(work, "a.txt"), "other branch\n");
+  git(work, "commit", "-qam", "other change");
+  expect(() => git(work, "merge", "--no-edit", "feature")).toThrow();
+  const local = await localChanges(work);
+  expect(local.staged.some((f) => f.path === "a.txt")).toBe(false);
+  expect(local.unstaged).toMatchObject([{ path: "a.txt", status: "modified" }]);
+  const { diff } = await fileDiff(work, local.unstaged[0], "", "unstaged");
+  expect(diff).toContain("<<<<<<<");
+  expect(diff).toContain(">>>>>>>");
+});
+
+it("shares one local file limit across staged, unstaged and untracked changes", async () => {
+  const { work, git } = repo();
+  // Each index-only addition is also a working-tree deletion.
+  const oid = git(work, "rev-parse", "HEAD:a.txt").trim();
+  execFileSync("git", ["update-index", "--index-info"], {
+    cwd: work,
+    input: Array.from({ length: 1000 }, (_, i) => `100644 ${oid}\tnew-${i}.txt\n`).join(""),
+  });
+  const local = await localChanges(work);
+  expect(local.truncated).toBe(true);
+  expect(local.staged).toHaveLength(1000);
+  expect(local.unstaged).toHaveLength(1000);
+  expect(local.untracked).toEqual([]);
 });

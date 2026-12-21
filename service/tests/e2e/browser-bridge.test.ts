@@ -12,6 +12,7 @@ import {
   socketProbe,
 } from "../../../scripts/browser-bridge.mjs";
 import { startBrowserBridge } from "../../src/server/browser-bridge";
+import { loopbackRequest } from "../unit/helpers/loopback-request";
 import { testDirectory } from "../unit/helpers/temp-directory";
 
 it("rediscovers Chromium after rotation and keeps the forwarded credential off the CDP client", async () => {
@@ -31,6 +32,17 @@ it("rediscovers Chromium after rotation and keeps the forwarded credential off t
   expect((await version(port)).status).toBe(401);
   expect((await version(tcp.port)).status).toBe(503);
   expect((await version(tcp.port, { Origin: "https://example.org" })).status).toBe(403);
+
+  for (const listener of [port, tcp.port]) {
+    const status = async (host: string) =>
+      (
+        await loopbackRequest(listener, "/json/version", {
+          headers: { host, authorization: "Bearer " + token },
+        })
+      ).status;
+    expect(await status("[::1]:1234")).toBe(503);
+    expect(await status("localhost.example.org")).toBe(listener === port ? 401 : 403);
+  }
 
   const listeners = [tcp];
   if (process.platform !== "win32") {

@@ -1,3 +1,4 @@
+import { WEB_MIME } from "../../repo/mime";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import type * as http from "node:http";
@@ -11,24 +12,10 @@ const gzip = promisify(zlib.gzip);
 const GZIP_EXTS = new Set([".js", ".css", ".html", ".json", ".svg", ".webmanifest", ".wasm"]);
 
 export const MIME: Record<string, string> = {
-  ".html": "text/html; charset=utf-8",
-  ".js": "application/javascript; charset=utf-8",
-  ".css": "text/css; charset=utf-8",
-  ".json": "application/json; charset=utf-8",
+  ...WEB_MIME,
   ".webmanifest": "application/manifest+json; charset=utf-8",
-  ".svg": "image/svg+xml",
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".gif": "image/gif",
-  ".webp": "image/webp",
-  ".ico": "image/x-icon",
-  ".woff": "font/woff",
-  ".woff2": "font/woff2",
-  ".ttf": "font/ttf",
   ".wasm": "application/wasm",
   ".pdf": "application/pdf",
-  ".bmp": "image/bmp",
 };
 
 function negotiateEncoding(header: string | string[] | undefined): "identity" | "gzip" | null {

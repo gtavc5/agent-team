@@ -719,6 +719,9 @@
 /* On narrow screens the pending time must still fit when Queue joins Stop.
    Give it space above the controls without moving the pen or the text origin. */
 @media (max-width: 440px) {
+  .input-row {
+    column-gap: 8px;
+  }
   .input-row:has(.composer-schedule) {
     flex-wrap: wrap;
     & .composer-schedule {
@@ -799,7 +802,7 @@
   --context-width: 0px;
   --add-width: 0px;
   /* Share a line after budgeting for one fork, the add button and two gaps. */
-  --chip-width: clamp(87px, (100% - 28px - var(--add-size)) / 2 - var(--chip-gap), 108px);
+  --chip-width: clamp(87px, (100% - 28px - var(--add-size)) / 2 - var(--chip-gap), 140px);
   flex: 1 1 calc(var(--chip-width) + var(--context-width) + var(--add-width));
   min-width: 0;
   max-width: max-content;

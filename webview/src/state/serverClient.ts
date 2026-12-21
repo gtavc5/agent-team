@@ -287,15 +287,7 @@ export class ServerClient {
     this.store.setLastError(null);
   };
 
-  refreshQuota = (force = true, providers?: readonly string[]): boolean =>
-    this.send(
-      {
-        type: "refresh_quota",
-        force,
-        ...(providers ? { providers: [...providers] } : {}),
-      },
-      force,
-    );
+  refreshQuota = (force = true): boolean => this.send({ type: "refresh_quota", force }, force);
 
   recheckCodexAuth = (): void => {
     if (!this.send({ type: "recheck_codex_auth" })) return;

@@ -523,9 +523,13 @@ function withAppendOnFirstRead<T>(file: string, payload: string, fn: () => T): T
   );
 }
 async function serve<T>(base: string, ws: string, fn: (port: number) => Promise<T>): Promise<T> {
-  const handler = new HttpHandler(new Auth(() => null), base, join(base, "uploads"), base, (id) =>
-    id === ws ? base : undefined,
-  );
+  const handler = new HttpHandler({
+    auth: new Auth(() => null),
+    webDir: base,
+    uploadsDir: join(base, "uploads"),
+    baseDir: base,
+    cwdOf: (id) => (id === ws ? base : undefined),
+  });
   const server = createServer((req, res) => handler.handle(req, res));
   const port = await listenOnLoopback(server);
   try {
@@ -1669,6 +1673,46 @@ describe("Native Codex context", () => {
       contextWindow: 828400,
       summary: { modelSwitchCount: 0 },
     });
+  });
+
+  it("pairs each tool result with the input that produced it in the browser and raw viewer", () => {
+    const { base, file } = fixture();
+    writeFileSync(file, recording);
+    const step = 4;
+    const res = ctx(base, workspace, { step });
+    const [first, second, spawn] = allItems(res).filter((i) => i.category === "tool");
+    expect(first.tag).toBe("exec");
+    for (const [result, input, output] of [
+      [first, "text(ALL_TOOLS.filter", "Script completed"],
+      [second, "text(typeof tools.update_plan", "undefined"],
+      [spawn, '{"task_name":"check"', '"task_name":"/root/check"'],
+    ] as const) {
+      expect(result.label.startsWith(input)).toBe(true);
+      expect(result.label).not.toContain("\n");
+      for (const text of [result.preview, item(base, workspace, result.id, step)!.content]) {
+        expect(text).toContain(input);
+        expect(text.indexOf(output)).toBeGreaterThan(text.indexOf(input));
+      }
+    }
+  });
+
+  it("keeps long tool names searchable and flags clipped inputs even with short output", () => {
+    const { base, file } = fixture();
+    const name = "mcp__panel__read_session";
+    writeFileSync(
+      file,
+      recording.replace(
+        '"name":"exec","input":"text(',
+        `"name":"${name}","input":"${"x".repeat(5000)}text(`,
+      ),
+    );
+    const [result] = allItems(ctx(base, workspace, { step: 4 })).filter(
+      (i) => i.category === "tool",
+    );
+    const body = item(base, workspace, result.id, 4)!;
+    expect.soft(body.truncated).toBe(true);
+    expect(body.content).toContain("Script completed");
+    expect(result.label).toContain(name);
   });
 
   it("replays verified compaction, model and effort changes with overlapping tool intervals", () => {

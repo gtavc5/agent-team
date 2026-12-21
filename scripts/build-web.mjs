@@ -37,6 +37,13 @@ function seal(stage) {
 }
 
 export function publish(target, build) {
+  // Resolve aliases above the output tree, but reject links at each output level.
+  const parent = path.dirname(target);
+  target = path.join(
+    fs.realpathSync.native(path.dirname(parent)),
+    path.basename(parent),
+    path.basename(target),
+  );
   directory(path.dirname(target));
   directory(target);
   const releases = directory(path.join(target, ".releases"));

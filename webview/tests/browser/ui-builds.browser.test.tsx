@@ -62,6 +62,7 @@ it.each([1280, 320])(
     const chip = page.getByRole("button", { name: /Back to Production/ });
     expect(chip.elements()).toHaveLength(0);
     if (width < 768) await page.getByRole("button", { name: /Open workspace menu/ }).click();
+    if (width < 768) expect(canLeavePage()).toBe(false);
     await page.getByRole("button", { name: /^Debug tools/ }).click();
     const trigger = button("Previews");
     await trigger.click();

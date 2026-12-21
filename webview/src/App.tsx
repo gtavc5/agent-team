@@ -433,6 +433,7 @@ function AppShell() {
         />
         {(sidebarOpen || sidebarShield) && (
           <div
+            data-ui-busy="overlay"
             className={`sidebar-overlay${sidebarOpen ? "" : " closing"}`}
             onClick={() => setSidebarOpen(false)}
           />

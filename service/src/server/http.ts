@@ -62,36 +62,42 @@ const UPLOAD_LIMIT = 50 * 1024 * 1024;
 const SNAPSHOT_LIMIT = 8 * 1024 * 1024;
 const FILE_UPLOAD_PREFIX = "file-";
 
+interface HttpOptions {
+  auth: Auth;
+  webDir: string;
+  uploadsDir: string;
+  baseDir: string;
+  cwdOf?: (workspaceId: string) => string | undefined;
+  prBaseOf?: (workspaceId: string) => string | null | undefined;
+  projectOf?: (projectId: string) => ProjectPaths | undefined;
+  notesOf?: (workspaceId: string) => string | undefined;
+  diagnostics?: () => RuntimeReport;
+  telemetry?: TelemetryStore;
+  push?: PushStore;
+  contextWindowsOf?: (workspaceId: string) => Record<string, number> | undefined;
+  previews?: Previews;
+  workspacesOf?: () => WorkspaceMatchInfo[];
+  voice?: VoiceRoutes;
+}
+
 // HTTP routes and the shared session boundary for WebSocket upgrades.
 export class HttpHandler {
   private readonly assets: Assets;
-  private htmlPreviews: HtmlPreviews;
-  constructor(
-    private auth: Auth,
-    webDir: string,
-    private uploadsDir: string,
-    private baseDir: string,
-    // A workspace's folder, for file paths relative to it.
-    private cwdOf: (workspaceId: string) => string | undefined = () => undefined,
-    // The base branch of the workspace's pull request, if it has one.
-    private prBaseOf: (workspaceId: string) => string | null | undefined = () => undefined,
-    private projectOf: (projectId: string) => ProjectPaths | undefined = () => undefined,
-    // The notes of the project a workspace belongs to.
-    private notesOf: (workspaceId: string) => string | undefined = () => undefined,
-    private diagnostics?: () => RuntimeReport,
-    private telemetry?: TelemetryStore,
-    private push = new PushStore(baseDir),
-    private contextWindowsOf: (workspaceId: string) => Record<string, number> | undefined = () =>
-      undefined,
-    private previews = new Previews(),
-    private workspacesOf: () => WorkspaceMatchInfo[] = () => [],
-    private voice = new VoiceRoutes(baseDir),
-  ) {
+  private readonly htmlPreviews: HtmlPreviews;
+  private readonly push: PushStore;
+  private readonly previews: Previews;
+  private readonly voice: VoiceRoutes;
+
+  constructor(private readonly options: HttpOptions) {
+    const { webDir, baseDir, cwdOf, projectOf, notesOf } = options;
     this.assets = new Assets(webDir);
+    this.push = options.push ?? new PushStore(baseDir);
+    this.previews = options.previews ?? new Previews();
+    this.voice = options.voice ?? new VoiceRoutes(baseDir);
     this.htmlPreviews = new HtmlPreviews(
-      cwdOf,
-      projectOf,
-      notesOf,
+      cwdOf ?? (() => undefined),
+      projectOf ?? (() => undefined),
+      notesOf ?? (() => undefined),
       (ws, input) => this.workspacePath(ws, input, path.isAbsolute(input)).abs,
     );
   }
@@ -107,7 +113,7 @@ export class HttpHandler {
       return (
         req.headers.origin !== "null" &&
         parseUiRoute(parseRequestTarget(req.url).pathname).id === null &&
-        this.auth.isAuthenticated(req)
+        this.options.auth.isAuthenticated(req)
       );
     } catch {
       return false;
@@ -153,13 +159,13 @@ export class HttpHandler {
         return this.htmlPreviews.serve(req, res, previewRawPath);
       }
 
-      if (this.auth.enabled) {
-        if (pathname === "/login") return this.auth.handleLogin(req, res);
+      if (this.options.auth.enabled) {
+        if (pathname === "/login") return this.options.auth.handleLogin(req, res);
         // Install metadata must be fetchable without a session: iOS reads the
         // manifest and icons when adding to the home screen.
         const publicAsset =
           full === "/sw.js" || full === "/manifest.webmanifest" || full.startsWith("/icons/");
-        if (!publicAsset && !this.auth.isAuthenticated(req)) {
+        if (!publicAsset && !this.options.auth.isAuthenticated(req)) {
           if (
             (id !== null && !isEntry) ||
             pathname === "/api" ||
@@ -188,7 +194,8 @@ export class HttpHandler {
         return json(res, 403, { error: "Forbidden origin" });
 
       const uiStatus = pathname === "/api/ui";
-      const allowPreviews = (uiStatus || id !== null) && (this.auth.enabled || localRequest(req));
+      const allowPreviews =
+        (uiStatus || id !== null) && (this.options.auth.enabled || localRequest(req));
       if (id !== null && !allowPreviews)
         return json(res, 403, { error: "Preview requires direct loopback or authentication" });
       const targets = allowPreviews ? await this.previews.list(uiStatus ? null : id) : [];
@@ -205,7 +212,7 @@ export class HttpHandler {
         if (req.method !== "GET") return json(res, 405, { error: "Expected GET" });
         const productionBuildId = this.assets.release()?.buildId;
         if (!productionBuildId) return json(res, 503, { error: "UI release unavailable" });
-        const matched = matchWorkspacesToPreviews(targets, this.workspacesOf());
+        const matched = matchWorkspacesToPreviews(targets, this.options.workspacesOf?.() ?? []);
         const previews = targets.map((t) => ({
           ...t.info,
           workspaceIds: matched.get(t.info.id) ?? [],
@@ -236,14 +243,14 @@ export class HttpHandler {
           },
         );
       }
-      if (req.method === "POST" && pathname === "/api/telemetry" && this.telemetry)
-        return void receiveTelemetry(req, res, this.telemetry);
-      if (req.method === "GET" && pathname === "/api/telemetry/summary" && this.telemetry) {
+      if (req.method === "POST" && pathname === "/api/telemetry" && this.options.telemetry)
+        return void receiveTelemetry(req, res, this.options.telemetry);
+      if (req.method === "GET" && pathname === "/api/telemetry/summary" && this.options.telemetry) {
         const raw = url.searchParams.get("days") ?? "30";
         const days = Number(raw);
         if (!/^\d{1,3}$/.test(raw) || days < 1 || days > 365)
           return json(res, 400, { error: "days must be an integer from 1 to 365" });
-        return json(res, 200, this.telemetry.summary(days));
+        return json(res, 200, this.options.telemetry.summary(days));
       }
 
       if (req.method === "GET" && pathname === "/api/usage/overview") {
@@ -253,7 +260,7 @@ export class HttpHandler {
         } catch {
           return json(res, 400, { error: "Invalid usage filters" });
         }
-        return void usageView(this.baseDir, request).then(
+        return void usageView(this.options.baseDir, request).then(
           (view) => json(res, 200, view),
           (error: unknown) =>
             error instanceof RangeError
@@ -265,12 +272,12 @@ export class HttpHandler {
       const contextRoute = /^\/api\/workspaces\/([^/]+)\/context(?:\/(item))?$/.exec(pathname);
       if (req.method === "GET" && contextRoute) {
         const workspaceId = contextRoute[1];
-        if (this.cwdOf(workspaceId) === undefined)
+        if (this.options.cwdOf?.(workspaceId) === undefined)
           return json(res, 404, { error: "No such workspace" });
         if (contextRoute[2] === "item") {
           try {
             const query = parseContextItemRequest(workspaceId, url.searchParams);
-            return void sessionContextItemView(this.baseDir, query).then(
+            return void sessionContextItemView(this.options.baseDir, query).then(
               (body) => (body ? json(res, 200, body) : json(res, 404, { error: "No such item" })),
               (error: unknown) =>
                 error instanceof RangeError
@@ -288,9 +295,9 @@ export class HttpHandler {
         try {
           const query = parseContextRequest(workspaceId, url.searchParams);
           return void sessionContextView(
-            this.baseDir,
+            this.options.baseDir,
             query,
-            this.contextWindowsOf(workspaceId),
+            this.options.contextWindowsOf?.(workspaceId),
           ).then(
             (view) => json(res, 200, view),
             (error: unknown) =>
@@ -307,8 +314,8 @@ export class HttpHandler {
         }
       }
 
-      if (req.method === "GET" && pathname === "/api/diagnostics" && this.diagnostics) {
-        const report = this.diagnostics();
+      if (req.method === "GET" && pathname === "/api/diagnostics" && this.options.diagnostics) {
+        const report = this.options.diagnostics();
         if (url.searchParams.get("format") === "text") {
           res.setHeader("Content-Type", "text/plain; charset=utf-8");
           res.setHeader("Cache-Control", "no-store");
@@ -318,7 +325,7 @@ export class HttpHandler {
       }
 
       if (req.method === "POST" && pathname === "/debug/snapshot")
-        return void this.handleSnapshot(req, res);
+        return void this.handleSnapshot(req, res, url.searchParams.get("absolute") === "1");
 
       if (req.method === "GET" && (pathname === "/api/file" || pathname === "/api/file/raw"))
         return this.handleFile(url, pathname === "/api/file/raw", res);
@@ -355,7 +362,7 @@ export class HttpHandler {
         return;
       }
       if (!/^\/uploads\/[\w-][\w.-]*$/.test(requestPath)) return notFound(res);
-      const target = path.join(this.uploadsDir, pathname.slice("/uploads/".length));
+      const target = path.join(this.options.uploadsDir, pathname.slice("/uploads/".length));
       if (!fs.lstatSync(target, { throwIfNoEntry: false })?.isFile()) return notFound(res);
       const ext = path.extname(target).toLowerCase();
       const attachment =
@@ -413,7 +420,7 @@ export class HttpHandler {
 
   private serveAvatar(name: string, res: http.ServerResponse, webDir?: string): void {
     const platform = process.platform;
-    for (const base of [this.baseDir, webDir]) {
+    for (const base of [this.options.baseDir, webDir]) {
       if (!base) continue;
       let realBase: string;
       try {
@@ -505,13 +512,13 @@ export class HttpHandler {
     literalPath = false,
   ): { abs: string; ref?: string } {
     const own = resolveFilePath(
-      this.cwdOf(ws) ?? os.homedir(),
+      this.options.cwdOf?.(ws) ?? os.homedir(),
       input || ".",
       process.platform,
       literalPath,
     );
     if (literalPath) return { abs: own };
-    const notes = this.notesOf(ws);
+    const notes = this.options.notesOf?.(ws);
     if (!notes) return { abs: own };
     const p = input.trim();
     const abs =
@@ -565,7 +572,7 @@ export class HttpHandler {
   ): Promise<
     { abs: string; ref: string; candidates?: string[] } | { status: number; error: string }
   > {
-    const paths = this.projectOf(projectId);
+    const paths = this.options.projectOf?.(projectId);
     if (!paths) return { status: 404, error: "No such project" };
     if (input.length > 4096) return { status: 400, error: "Not a path that can be opened" };
     const abs = resolveProjectPath(input || ".", paths.root, paths.notesDir);
@@ -585,7 +592,7 @@ export class HttpHandler {
   // default) against its base branch, or one file's diff.
   private handleDiff(url: URL, one: boolean, res: http.ServerResponse): void {
     const ws = url.searchParams.get("ws") ?? "";
-    const cwd = this.cwdOf(ws) ?? os.homedir();
+    const cwd = this.options.cwdOf?.(ws) ?? os.homedir();
     const dir = resolveFilePath(cwd, url.searchParams.get("dir") || ".");
     const q = (k: string) => url.searchParams.get(k) ?? "";
     const work = one
@@ -601,7 +608,7 @@ export class HttpHandler {
         )
       : q("mode") === "local"
         ? localChanges(dir)
-        : changes(dir, dir === cwd ? this.prBaseOf(ws) : null);
+        : changes(dir, dir === cwd ? this.options.prBaseOf?.(ws) : null);
     work.then(
       (body) => json(res, 200, body),
       (e: unknown) =>
@@ -659,8 +666,8 @@ export class HttpHandler {
     const saved = await storeRequestBody(
       req,
       res,
-      this.uploadsDir,
-      this.baseDir,
+      this.options.uploadsDir,
+      this.options.baseDir,
       UPLOAD_LIMIT,
       name,
       filename ? 0 : 12,
@@ -674,15 +681,19 @@ export class HttpHandler {
 
   // Layout debug snapshots from the webview (see debugSnapshot.ts) land in
   // logs/debug/ so they can be inspected with the repo tools.
-  private async handleSnapshot(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-    const { debugDir: dir, root } = yaatLayout(this.baseDir);
+  private async handleSnapshot(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    absolute: boolean,
+  ): Promise<void> {
+    const { debugDir: dir, root } = yaatLayout(this.options.baseDir);
     const stamp = new Date().toISOString().replace(/[:.]/g, "-");
     const name = `snapshot-${stamp}-${crypto.randomUUID()}.json`;
     const saved = await storeRequestBody(req, res, dir, root, SNAPSHOT_LIMIT, name);
     if (!saved) return;
     const rel = path.relative(root, saved.file);
     console.log(`[debug] snapshot saved ${rel} (${saved.size} bytes)`);
-    json(res, 200, { path: rel });
+    json(res, 200, { path: absolute ? saved.file : rel });
   }
 }
 

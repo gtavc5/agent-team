@@ -3,6 +3,7 @@
   display: flex;
   height: 100%;
   --rail-width: 44px;
+  --desktop-header-height: 44px;
   /* A saved drag width must leave the composer reachable after a window resize. */
   --sidebar-width: min(var(--sidebar-preferred), 48vw);
   --sidebar-space: calc(var(--sidebar-width) + 2 * var(--float-inset));
@@ -127,6 +128,9 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
   /* Reserve the same title slot even when the drawer covers it. */
   .chat-header {
     --menu-space: 146px;
+    min-height: calc(var(--desktop-header-height) + env(safe-area-inset-top, 0px));
+    /* Balance the bottom hairline so the content shares the drawer's center. */
+    padding-top: calc(5px + env(safe-area-inset-top, 0px));
     grid-template-columns:
       max(108px, var(--sidebar-space) - var(--menu-space) - var(--header-gap))
       minmax(0, 1fr) auto;

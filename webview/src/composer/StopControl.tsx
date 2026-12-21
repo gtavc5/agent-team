@@ -129,7 +129,7 @@ function StopPopover({
         </span>
       </button>
       {mode && (
-        <div ref={exitPopup} className="stop-popover">
+        <div ref={exitPopup} data-ui-busy="overlay" className="stop-popover">
           <div
             ref={panel}
             id={id}

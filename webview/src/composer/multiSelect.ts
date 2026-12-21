@@ -1,5 +1,6 @@
 import type { AgentInfo, Message } from "../domain/client";
 import { MARKDOWN_CHROME, codeText, fencedCode, selectionToMarkdown } from "../ui/clipboard";
+import { mentionedAgent } from "../workspace/agents";
 import { originLabel } from "../domain/client";
 import {
   createTextAnchor,
@@ -69,8 +70,6 @@ const EXCLUDED_SELECTOR =
 
 const CHROME_SELECTOR = MARKDOWN_CHROME;
 
-const PREVIEW_MAX = 80;
-
 export function wholePickKey(messageId: string): string {
   return `whole:${messageId}`;
 }
@@ -94,21 +93,20 @@ export function messageAuthorOf(msg: Message, agents: AgentInfo[]): string {
 export function recipientFor(
   agents: AgentInfo[],
   explicitText = "",
+  override?: string | null,
 ): { agent: AgentInfo | undefined; token: string | undefined } {
-  const mentionTarget = explicitText.match(/(?:^|\s)@(\S+)/)?.[1];
+  const mentionTarget = override ?? explicitText.match(/(?:^|\s)@(\S+)/)?.[1];
   const agent =
-    agents.find((a) => a.name === mentionTarget || a.id === mentionTarget) ??
-    agents.find((a) => a.isDefault) ??
-    agents[0];
+    mentionedAgent(agents, mentionTarget) ?? agents.find((a) => a.isDefault) ?? agents[0];
   if (!agent) return { agent: undefined, token: undefined };
   const token = /\s/.test(agent.name) ? agent.id : agent.name;
   return { agent, token };
 }
 
-function truncatePreview(text: string): string {
+export function truncatePreview(text: string, max = 80): string {
   const clean = text.replace(/\s+/g, " ").trim();
   if (!clean) return "";
-  return clean.length > PREVIEW_MAX ? `${clean.slice(0, PREVIEW_MAX - 1)}…` : clean;
+  return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
 }
 
 function firstNonEmptyLine(text: string): string {
@@ -120,7 +118,7 @@ function firstNonEmptyLine(text: string): string {
   );
 }
 
-function basenameOf(path: string): string {
+export function basenameOf(path: string): string {
   const clean = path.split("?")[0].split("#")[0];
   return clean.split("/").filter(Boolean).pop() ?? "";
 }

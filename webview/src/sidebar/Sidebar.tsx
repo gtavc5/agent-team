@@ -242,7 +242,7 @@ export interface SidebarProps {
   searchResults: { query: string; hits: SearchHit[] };
   systemStatus: SystemStatus | null;
   quota?: QuotaState | null;
-  onRefreshQuota?: (force?: boolean, providers?: readonly string[]) => void;
+  onRefreshQuota?: (force?: boolean) => void;
   now?: number;
   onSelect: (wsId: string) => void;
   onDelete: (wsId: string) => void;
@@ -703,7 +703,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
           )}
         </div>
         {trimmedSearch ? (
-          <div className="search-results">
+          <div data-ui-busy="overlay" className="search-results">
             {searchHits === null ? (
               <div className="search-empty">Searching…</div>
             ) : searchHits.length === 0 ? (

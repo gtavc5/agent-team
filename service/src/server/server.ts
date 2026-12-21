@@ -325,19 +325,19 @@ export class Server {
         },
       );
 
-    this.http = new HttpHandler(
-      this.auth,
+    this.http = new HttpHandler({
+      auth: this.auth,
       webDir,
-      this.uploadsDir,
+      uploadsDir: this.uploadsDir,
       baseDir,
-      (id) => this.registry.root(id)?.cwd,
-      (id) => this.registry.root(id)?.pr?.base,
-      (id) => this.projects.paths(id),
-      (id) => {
+      cwdOf: (id) => this.registry.root(id)?.cwd,
+      prBaseOf: (id) => this.registry.root(id)?.pr?.base,
+      projectOf: (id) => this.projects.paths(id),
+      notesOf: (id) => {
         const project = this.registry.root(id)?.projectLink?.projectId;
         return project && this.projects.paths(project)?.notesDir;
       },
-      () =>
+      diagnostics: () =>
         serviceReport(
           baseDir,
           this.config,
@@ -345,9 +345,9 @@ export class Server {
           process.env,
           this.ccpaProxy?.health() ?? null,
         ),
-      this.telemetry,
-      this.push,
-      (id) => {
+      telemetry: this.telemetry,
+      push: this.push,
+      contextWindowsOf: (id) => {
         const info = this.registry.root(id)?.getInfo(false);
         if (!info) return undefined;
         const windows: Record<string, number> = {};
@@ -358,16 +358,23 @@ export class Server {
         }
         return windows;
       },
-      new Previews(repoDir),
-      () =>
+      previews: new Previews(repoDir),
+      workspacesOf: () =>
         Array.from(this.registry.roots(), (w) => ({
           id: w.id,
           cwd: w.cwd,
           hostId: w.hostId,
           archived: w.isArchived,
         })),
-      new VoiceRoutes(baseDir, (id) => this.registry.any(id)),
-    );
+      voice: new VoiceRoutes(
+        baseDir,
+        (id) => this.registry.any(id),
+        (ws) => ({
+          name: ws.projectLink && this.projects.get(ws.projectLink.projectId)?.name,
+          presets: this.config.presets.map((preset) => preset.name),
+        }),
+      ),
+    });
     this.httpServer = http.createServer((req, res) => this.http.handle(req, res));
     this.wss = new WebSocketServer({
       server: this.httpServer,

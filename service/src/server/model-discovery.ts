@@ -3,8 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { hostPaths } from "../storage/host-paths";
 import type { AppConfig } from "../config/config";
-import { projectModelCatalog } from "../project/dispatch";
-import type { ModelDiscoveryIssue } from "../session/model-selection";
+import { projectModelCatalog, type ModelDiscoveryIssue } from "../session/model-selection";
 import {
   availableModelOptions,
   backendForModel,

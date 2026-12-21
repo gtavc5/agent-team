@@ -304,13 +304,13 @@ describe("Session Context clear epochs", () => {
 
   it("routes valid epochIds through HTTP and rejects path-like or unknown IDs", async () => {
     const { base } = seedPiWorkspace();
-    const handler = new HttpHandler(
-      new Auth(() => null),
-      base,
-      join(base, "uploads"),
-      base,
-      (id) => (id === "ws-epochs" ? base : undefined),
-    );
+    const handler = new HttpHandler({
+      auth: new Auth(() => null),
+      webDir: base,
+      uploadsDir: join(base, "uploads"),
+      baseDir: base,
+      cwdOf: (id) => (id === "ws-epochs" ? base : undefined),
+    });
     const server = createServer((req, res) => handler.handle(req, res));
     const port = await listenOnLoopback(server);
     setContextWorkerTestConfig({ allowInline: true });

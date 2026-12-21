@@ -2,6 +2,7 @@ import {
   createContext,
   useEffect,
   useLayoutEffect,
+  useEffectEvent,
   useState,
   useRef,
   type ReactNode,
@@ -122,7 +123,7 @@ export function canLeavePage() {
     !(focused instanceof HTMLElement && focused.isContentEditable) &&
     window.getSelection()?.isCollapsed !== false &&
     !document.querySelector(
-      ':is([data-ui-busy], :popover-open, [role="menu"], dialog[open], [aria-modal="true"], [role="listbox"], .sidebar-overlay, .board-overlay, .dialog-overlay, .search-results, .schedule-popover, .stop-popover, .aside-advisor-menu)',
+      ':is([data-ui-busy], :popover-open, [role="menu"], dialog[open], [aria-modal="true"], [role="listbox"])',
     )
   );
 }
@@ -152,6 +153,14 @@ export function UiBuildProvider({
     idle.current = watchInteractions(controller.signal);
     return () => controller.abort();
   }, []);
+
+  const reload = useEffectEvent(() => {
+    const url = new URL(location.href);
+    if (workspace) url.searchParams.set("ws", workspace);
+    else url.searchParams.delete("ws");
+    history.replaceState(history.state, "", url);
+    location.reload();
+  });
 
   useEffect(() => {
     const controller = new AbortController();
@@ -188,12 +197,7 @@ export function UiBuildProvider({
             !canLeavePage()
           )
             return;
-          if (claimReload(current, baseline, buildId)) {
-            const url = new URL(location.href);
-            if (workspace) url.searchParams.set("ws", workspace);
-            history.replaceState(history.state, "", url);
-            location.reload();
-          }
+          if (claimReload(current, baseline, buildId)) reload();
         },
         Math.max(0, 1000 - (performance.now() - since)),
       );
@@ -234,27 +238,33 @@ export function UiBuildProvider({
         if (request === pending) request = undefined;
       }
     };
+    let timer: number | undefined;
     const refresh = () => {
+      clearInterval(timer);
       request?.abort();
       request = undefined;
       clearTimeout(scheduled);
+      if (document.visibilityState !== "visible") return;
+      timer = window.setInterval(() => void poll(), 4000);
       void poll();
     };
     window.addEventListener("online", refresh, { signal });
     window.addEventListener("pageshow", refresh, { signal });
     document.addEventListener("visibilitychange", refresh, { signal });
-    const timer = setInterval(() => void poll(), 4000);
-    void poll();
+    refresh();
     return () => {
       controller.abort();
       clearInterval(timer);
       clearTimeout(scheduled);
     };
-  }, [client, current, init, work, workspace]);
+  }, [client, current, init, work]);
 
   const navigate = (id: string) => {
     const pending = work.current.pendingWork();
-    if (pending === "busy" || document.querySelector("[data-ui-busy]")) {
+    if (
+      pending === "busy" ||
+      document.querySelector('[data-ui-busy]:not([data-ui-busy="overlay"])')
+    ) {
       window.alert("Wait for the current action to finish before switching.");
       return;
     }

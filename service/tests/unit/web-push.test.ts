@@ -74,19 +74,13 @@ it("authenticates push, reloads persisted store and prunes only gone endpoints",
   }));
   const web = join(__dirname, "../../../webview/public");
   const handler = () =>
-    new HttpHandler(
-      authn,
-      web,
-      dir,
-      dir,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      store,
-    );
+    new HttpHandler({
+      auth: authn,
+      webDir: web,
+      uploadsDir: dir,
+      baseDir: dir,
+      push: store,
+    });
   const server = createServer((req, res) => handler().handle(req, res));
   const url = `http://127.0.0.1:${await listenOnLoopback(server)}/`;
   try {

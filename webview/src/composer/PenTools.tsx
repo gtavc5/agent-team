@@ -70,8 +70,17 @@ export function PenTools({
   }, [picker, close]);
   useEffect(() => {
     if (disabled) close();
+    const trigger = button.current!;
+    // Even with touch-action: none, Chromium can start a fling after a swipe
+    // and consume the next tap to stop it. Leave taps within the slop alone.
+    const preventFling = (event: TouchEvent) => {
+      const gesture = press.current;
+      if (event.cancelable && (gesture?.opened || gesture?.moved)) event.preventDefault();
+    };
+    trigger.addEventListener("touchmove", preventFling, { passive: false });
     window.addEventListener("blur", close);
     return () => {
+      trigger.removeEventListener("touchmove", preventFling);
       window.removeEventListener("blur", close);
       if (press.current) clearTimeout(press.current.timer);
     };
