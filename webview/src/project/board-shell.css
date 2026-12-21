@@ -1,6 +1,8 @@
 /* Board shell styles also serve the eager loading and retry fallback. */
 
 .board-overlay {
+  --exit-scale: 0.985;
+  transition-duration: var(--motion-panel);
   z-index: var(--z-board);
 }
 .board-page {
@@ -9,15 +11,16 @@
   width: min(1400px, 94vw);
   height: 90vh;
   overflow: hidden;
-  background: var(--bg-primary);
-  border: 1px solid var(--border-strong);
+  background: var(--overlay-fill);
+  backdrop-filter: var(--overlay-filter);
+  border: var(--overlay-edge);
+  box-shadow: var(--island-shadow);
   border-radius: var(--radius-overlay);
-  box-shadow: var(--shadow-elevated);
   font-size: var(--fs-text);
   overflow-wrap: anywhere;
   transition:
-    opacity var(--motion-fast) var(--ease-out),
-    scale var(--motion-fast) var(--ease-out);
+    opacity var(--motion-panel) var(--ease-out),
+    scale var(--motion-panel) var(--ease-out);
   @starting-style {
     opacity: 0;
     scale: 0.985;
@@ -124,9 +127,13 @@
 
 @media (max-width: 768px), (max-height: 500px) {
   .board-overlay {
+    --exit-scale: 1;
     align-items: stretch;
   }
   .board-page {
+    background: var(--bg-primary);
+    backdrop-filter: none;
+    box-shadow: none;
     width: 100vw;
     height: var(--app-height, 100dvh);
     border: 0;

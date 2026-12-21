@@ -87,14 +87,19 @@
 }
 .wallpaper-hint {
   display: none;
+  position: absolute;
+  pointer-events: none;
+  left: 50%;
+  translate: -50%;
+  bottom: 0;
+  z-index: var(--z-toast);
+  opacity: 0;
+  transition:
+    opacity var(--motion-fast) var(--ease-out),
+    display var(--motion-fast) allow-discrete;
   body[data-peek="held"] & {
     display: block;
-    position: absolute;
-    pointer-events: none;
-    left: 50%;
-    translate: -50%;
-    bottom: 0;
-    z-index: var(--z-toast);
+    opacity: 1;
   }
 }
 .wallpaper-hint,
@@ -110,8 +115,11 @@
 body[data-wallpaper] {
   & :is(.side-rail, .resize-handle) {
     transition:
-      opacity var(--motion-panel) var(--ease-out),
+      var(--wallpaper-fade),
       background-color var(--motion-fast) var(--ease-out);
+  }
+  & .main-panel > .empty-state {
+    transition: var(--wallpaper-fade);
   }
   &[data-peek] {
     &

@@ -214,7 +214,7 @@ describe("the panel's actions in a reply", () => {
       "Schedule time must be in the future",
     );
 
-    // Non-create actions remain compact steps with the purple .chip-schedule chip.
+    // Non-create actions remain compact steps with a distinct schedule chip.
     const stepBox = container.querySelector<HTMLElement>(".step-group")!;
     const miniChip = stepBox.querySelector<HTMLElement>(".chip-schedule")!;
     expect(miniChip.textContent).toBe("⏰ Schedule");

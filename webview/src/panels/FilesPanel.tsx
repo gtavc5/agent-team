@@ -333,6 +333,8 @@ export function FilesPanel({
             icon="copyPath"
             text={() => path}
           />
+        </div>
+        <div className="fp-actions">
           {view?.kind === "image" && <CopyImageButton key={raw} raw={raw} preview={image} />}
           {canDownload && (
             <>

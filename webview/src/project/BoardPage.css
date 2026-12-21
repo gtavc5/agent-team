@@ -231,8 +231,8 @@
 .bp-card {
   gap: 5px;
   padding: 10px 12px;
-  &:is(.st-later, .st-done, .st-dropped) {
-    opacity: 0.7;
+  &:is(.st-later, .st-done, .st-dropped) .bp-card-title {
+    color: var(--text-secondary);
   }
   &.st-dropped .bp-card-title {
     text-decoration: line-through;
@@ -317,10 +317,11 @@
 }
 .bp-pill:is(.st-active, .is-open),
 .bp-stage.stage-in-progress {
-  color: var(--accent-text);
+  color: var(--accent-action-text);
   background: var(--accent-soft);
 }
-.bp-pill:is(.st-later, .is-decision),
+.bp-pill.is-decision,
+.bp-stage.stage-review,
 .bp-decide {
   color: var(--warning);
   background: var(--warning-soft);
@@ -343,10 +344,6 @@
 .bp-stage.stage-blocked {
   color: var(--error);
   background: var(--error-soft);
-}
-.bp-stage.stage-review {
-  color: var(--purple);
-  background: var(--purple-soft);
 }
 .bp-live {
   display: inline-flex;
@@ -606,7 +603,7 @@
   color: var(--accent-text);
 }
 .task-review .bp-task-mark {
-  color: var(--purple);
+  color: var(--warning);
 }
 .task-done .bp-task-mark {
   color: var(--success);

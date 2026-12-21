@@ -32,7 +32,7 @@ export function AgentTasks({
     <div className="tp-tasks">
       {outstandingBackgroundTasks(a).map((t) => (
         <div key={t.id} className="tp-task">
-          <span className={`tp-type t-${t.type}`}>{TYPE_LABEL[t.type] ?? t.type}</span>
+          <span className="tp-type">{TYPE_LABEL[t.type] ?? t.type}</span>
           <span className="clip tp-desc" title={t.description}>
             {t.description || t.id}
           </span>

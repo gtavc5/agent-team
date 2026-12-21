@@ -295,6 +295,163 @@ it("sets both persisted themes before the app bundle and restores the workspace"
   });
 }, 45_000);
 
+it("keeps the phone menu anchored and reveals wallpaper only during a stationary edge hold", async () => {
+  const viewport = { width: 402, height: 742 };
+  await fixture.withPage(
+    { ...options, viewport, isMobile: true, hasTouch: true, reducedMotion: "reduce" },
+    async (page) => {
+      await page.goto(fixture.origin);
+      const menu = page.locator(".mobile-menu-btn");
+      await menu.tap();
+      await page.locator(".task-item", { hasText: "mobile panels" }).click();
+      const chat = page.locator(".messages", { hasText: "sheet 头部已经改好" });
+      await chat.waitFor();
+      await page.locator(".sidebar-overlay").waitFor({ state: "detached" });
+      await page.evaluate(() => document.fonts.ready);
+
+      const icon = menu.locator(".icon");
+      const closedIcon = (await icon.boundingBox())!;
+      const closed = (await menu.boundingBox())!;
+      const agents = (await page
+        .getByRole("button", { name: "Agents and sessions" })
+        .boundingBox())!;
+      expect(closed.y).toBeCloseTo(agents.y, 0);
+      expect(closed.height).toBeCloseTo(agents.height, 0);
+      const lane = (await page.locator(".chat-lane").boundingBox())!;
+      expect(lane.x).toBeGreaterThan(0);
+      expect(lane.x).toBeLessThan(5);
+      expect(lane.x).toBeCloseTo(viewport.width - lane.x - lane.width, 0);
+
+      // Tap just outside the painted menu chip, within its touch area.
+      await page.touchscreen.tap(closed.x + closed.width / 2, closed.y - 3);
+      const appearance = page.getByRole("button", { name: "Appearance", exact: true });
+      await appearance.waitFor();
+      expect(await icon.boundingBox()).toEqual(closedIcon);
+      const themeIcon = (await appearance.locator(".icon").boundingBox())!;
+      expect(themeIcon.y + themeIcon.height / 2).toBeCloseTo(
+        closedIcon.y + closedIcon.height / 2,
+        0,
+      );
+      const opened = (await menu.boundingBox())!;
+      expect([opened.x, opened.y]).toEqual([closed.x, closed.y]);
+      // Suppress pointer releases upstream of the preview listener while
+      // preserving Chromium's independent, native touch event stream.
+      const interruption = await page.evaluateHandle(() => {
+        const fault = { armed: false, blocked: 0 };
+        for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
+          window.addEventListener(
+            type,
+            (event) => {
+              if (!fault.armed) return;
+              fault.blocked++;
+              event.stopImmediatePropagation();
+            },
+            true,
+          );
+        }
+        return fault;
+      });
+      await appearance.tap();
+      await page
+        .locator(".appearance-popover input[type=file]")
+        .setInputFiles(join(__dirname, "../../../webview/public/icons/icon-192.png"));
+      await page.getByRole("button", { name: "Hold to preview" }).waitFor();
+      await page.keyboard.press("Escape");
+      await menu.tap();
+      await page.locator(".sidebar-overlay").waitFor({ state: "detached" });
+
+      const cdp = await page.context().newCDPSession(page);
+      const touch = (
+        type: "touchStart" | "touchMove" | "touchEnd" | "touchCancel",
+        x?: number,
+        y = 360,
+      ) =>
+        cdp.send("Input.dispatchTouchEvent", {
+          type,
+          touchPoints: x === undefined ? [] : [{ x, y }],
+        });
+      const visible = () => chat.evaluate((el) => el.checkVisibility({ checkOpacity: true }));
+      const left = lane.x + 6;
+      const right = lane.x + lane.width - 6;
+      await touch("touchStart", left);
+      await page.waitForTimeout(80);
+      expect(await visible()).toBe(true);
+      await touch("touchEnd");
+      await page.waitForTimeout(550);
+      expect(await visible()).toBe(true);
+      for (const [x, release] of [
+        [left, "touchEnd"],
+        [right, "touchCancel"],
+      ] as const) {
+        for (const interrupted of [false, true]) {
+          await touch("touchStart", x);
+          await expect.poll(visible).toBe(false);
+          if (interrupted)
+            await interruption.evaluate((fault) => {
+              fault.armed = true;
+              fault.blocked = 0;
+            });
+          await touch(release);
+          await expect.poll(visible).toBe(true);
+          if (interrupted)
+            expect(
+              await interruption.evaluate((fault) => {
+                fault.armed = false;
+                return fault.blocked;
+              }),
+            ).toBeGreaterThan(0);
+        }
+      }
+
+      await page.emulateMedia({ reducedMotion: "no-preference" });
+      await touch("touchStart", left);
+      await expect.poll(visible).toBe(false);
+      // Sample the actual release and seek the return curve without sleeping
+      // for a fixed fraction of the animation on a busy CI runner.
+      const recovery = await chat.evaluateHandle((el) => {
+        const workspace = el.closest(".workspace-body")!;
+        const opacity = () => Number(getComputedStyle(workspace).opacity);
+        const sample: number[] = [];
+        window.addEventListener(
+          "touchend",
+          () => {
+            const start = opacity();
+            const veil = Number(getComputedStyle(document.body, "::before").opacity);
+            const fade = workspace
+              .getAnimations()
+              .find(
+                (motion) =>
+                  motion instanceof CSSTransition && motion.transitionProperty === "opacity",
+              );
+            if (fade) fade.currentTime = Number(fade.effect!.getComputedTiming().endTime) / 2;
+            sample.push(start, veil, opacity());
+          },
+          { once: true },
+        );
+        return sample;
+      });
+      await touch("touchEnd");
+      const [start, veil, middle] = await recovery.jsonValue();
+      expect(start).toBeGreaterThan(0);
+      expect(veil).toBeCloseTo(start, 2);
+      expect(middle - start).toBeGreaterThan(1 - middle);
+      expect(middle).toBeLessThan(1);
+      await expect
+        .poll(() => page.locator(".workspace-body").evaluate((el) => getComputedStyle(el).opacity))
+        .toBe("1");
+
+      await page.emulateMedia({ reducedMotion: "reduce" });
+      const before = await chat.evaluate((el) => el.scrollTop);
+      await touch("touchStart", left, 300);
+      await touch("touchMove", left, 390);
+      await page.waitForTimeout(550);
+      expect(await visible()).toBe(true);
+      await touch("touchEnd");
+      expect(await chat.evaluate((el) => el.scrollTop)).toBeLessThan(before);
+    },
+  );
+}, 45_000);
+
 it("reopens a note edited on disk without losing the conversation", async () => {
   await fixture.withPage(options, async (page) => {
     const { origin, dir, seed } = fixture;

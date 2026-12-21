@@ -656,9 +656,11 @@ it("JR: holds an intersecting tall reply on stream and recorded re-entry, but re
   expect(scroll.scrollTop).toBeCloseTo(held, 0);
   const button = view.getByRole("button", { name: /Jump to latest/ });
   const style = styleOf(button);
-  expect(
-    paintedContrast(style.color, [style.backgroundColor], { opaque: true }),
-  ).toBeGreaterThanOrEqual(4.5);
+  for (const behind of ["black", "white"]) {
+    expect(
+      paintedContrast(style.color, [behind, style.backgroundColor], { validateColors: true }),
+    ).toBeGreaterThanOrEqual(4.5);
+  }
   get("textarea").focus();
   for (let i = 0; i < 6 && document.activeElement !== button; i++)
     await userEvent.tab({ shift: true });

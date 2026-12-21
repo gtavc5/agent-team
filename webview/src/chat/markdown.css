@@ -61,7 +61,6 @@
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
     padding: 10px 12px;
-    padding-inline-end: var(--code-copy-end, 12px);
     overflow-x: auto;
     font-size: 12px;
     line-height: 1.5;
@@ -137,6 +136,12 @@ code code,
 }
 
 /* Shared single-cell grid overlays sticky actions without scrolling them sideways. */
+:is(.code-block, .event-summary-line) {
+  --code-action-width: 27px;
+  @media (hover: none) {
+    --code-action-width: 28px;
+  }
+}
 .code-block {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -159,7 +164,7 @@ code code,
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 27px;
+  width: var(--code-action-width);
   height: 22px;
   padding: 1px 4px;
   background: var(--bg-elevated);
@@ -241,10 +246,22 @@ span.katex-display {
   .code-block {
     --code-copy-inset: 9px;
     --code-copy-end: 42px;
+    & > pre::before {
+      content: "";
+      float: right;
+      width: var(--code-copy-end);
+      height: 1lh;
+    }
+  }
+  /* Wrapped tool output scrolls vertically beneath the stationary action. */
+  .event-content .code-block > pre {
+    padding-inline-end: var(--code-copy-end);
+    &::before {
+      content: none;
+    }
   }
   :is(.code-block, .event-summary-line) .copy-btn {
     opacity: 1;
-    width: 28px;
     & .icon {
       width: 16px;
       height: 16px;
@@ -316,6 +333,9 @@ span.katex-display {
     display: grid;
     place-items: center;
     min-width: 28px;
+    @media (hover: none) {
+      min-width: var(--hit-control);
+    }
     border-radius: var(--radius-sm);
     &:hover {
       color: var(--text-primary);
@@ -355,9 +375,7 @@ span.katex-display {
 .message-content blockquote.md-alert-tip {
   --alert-accent: var(--success);
 }
-.message-content blockquote.md-alert-important {
-  --alert-accent: var(--purple);
-}
+.message-content blockquote.md-alert-important,
 .message-content blockquote.md-alert-warning {
   --alert-accent: var(--warning);
 }

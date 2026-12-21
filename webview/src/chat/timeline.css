@@ -223,14 +223,10 @@
   font-size: 10px;
 }
 .chip-tool,
-.chip-panel {
-  color: var(--accent-text);
+.chip-panel,
+.chip-thinking.chip-live {
+  color: var(--accent-action-text);
   background: var(--accent-soft);
-  border-color: transparent;
-}
-.chip-thinking {
-  color: var(--warning);
-  background: var(--warning-soft);
   border-color: transparent;
 }
 .chip-tool_result {
@@ -242,9 +238,9 @@
   color: var(--text-secondary);
 }
 .chip-schedule {
-  color: var(--purple);
-  background: var(--purple-soft);
-  border-color: transparent;
+  color: var(--accent-action-text);
+  background: transparent;
+  border-color: color-mix(in srgb, currentColor 35%, transparent);
 }
 .event-summary-line {
   --summary-padding: 8px;
@@ -290,7 +286,6 @@
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
     padding: 8px 10px;
-    padding-inline-end: var(--code-copy-end, 10px);
     overflow-x: auto;
     white-space: pre-wrap;
     word-break: break-word;
@@ -443,33 +438,27 @@
 }
 .banner-wakeup,
 .banner-schedule,
-.banner-skill {
+.banner-action {
+  --banner-accent: var(--accent-action-text);
   color: var(--text-primary);
-  border-color: color-mix(in srgb, var(--purple) 35%, transparent);
-  background: color-mix(in srgb, var(--purple) 6%, transparent);
-  & .banner-icon {
+  border-color: color-mix(in srgb, var(--banner-accent) 30%, transparent);
+  background: color-mix(in srgb, var(--banner-accent) 6%, transparent);
+  & :is(.banner-icon, .banner-label) {
     background: transparent;
-    color: var(--purple);
+    color: var(--banner-accent);
   }
-}
-.banner-skill {
-  color: var(--text-secondary);
+  &[data-action="finish_task"]:not(.banner-pending, .banner-failed) {
+    --banner-accent: var(--success);
+  }
+  &.banner-failed {
+    --banner-accent: var(--error);
+  }
 }
 .banner-schedule .banner-text blockquote {
   margin-top: 4px;
   padding: 2px 10px;
-  border-left: 2px solid var(--purple);
+  border-left: 2px solid var(--banner-accent);
   color: var(--text-secondary);
-}
-.banner-schedule.banner-failed {
-  border-color: color-mix(in srgb, var(--error) 35%, transparent);
-  background: color-mix(in srgb, var(--error) 6%, transparent);
-  & :is(.banner-icon, .banner-label) {
-    color: var(--error);
-  }
-  & .banner-text blockquote {
-    border-left-color: var(--error);
-  }
 }
 .schedule-banner-time {
   flex-shrink: 0;
@@ -479,28 +468,9 @@
   color: var(--text-primary);
   white-space: nowrap;
 }
-.banner-action {
-  color: var(--text-primary);
-  border-color: color-mix(in srgb, var(--accent) 35%, transparent);
-  background: color-mix(in srgb, var(--accent) 6%, transparent);
-  & .banner-icon {
-    background: transparent;
-    color: var(--accent-text);
-  }
-  &:not(.banner-failed) .banner-icon .icon {
-    fill: currentColor;
-    stroke: none;
-  }
-  & .banner-label {
-    color: var(--accent-text);
-  }
-  &.banner-failed {
-    border-color: color-mix(in srgb, var(--error) 35%, transparent);
-    background: color-mix(in srgb, var(--error) 6%, transparent);
-    & :is(.banner-icon, .banner-label) {
-      color: var(--error);
-    }
-  }
+.banner-action:not(.banner-failed) .banner-icon .icon {
+  fill: currentColor;
+  stroke: none;
 }
 .action-target {
   display: inline-block;
@@ -559,14 +529,13 @@
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.4px;
-  color: var(--purple);
+  color: inherit;
   margin-right: 8px;
 }
 
 /* Subagents */
 .subagent-item {
-  --status-accent: var(--purple);
-  --summary-accent: var(--success);
+  --status-accent: var(--accent-text);
   position: relative;
   overflow: hidden;
   margin: 6px 0;
@@ -587,16 +556,13 @@
   }
   &:is(.subagent-failed, .subagent-rejected) {
     --status-accent: var(--error);
-    --summary-accent: var(--error);
   }
   &:is(.subagent-queued, .subagent-paused, .subagent-stopped) {
     --status-accent: var(--text-muted);
-    --summary-accent: var(--text-muted);
     background: transparent;
   }
   &.subagent-partial {
     --status-accent: var(--warning);
-    --summary-accent: var(--warning);
   }
 }
 .subagent-item .subagent-item {
@@ -705,11 +671,11 @@
   font-size: var(--fs-meta);
 }
 .subagent-summary {
-  --callout-accent: var(--summary-accent);
+  --callout-accent: var(--status-accent);
   color: var(--text-secondary);
 }
 .subagent-prompt {
-  --callout-accent: var(--purple);
+  --callout-accent: var(--text-muted);
   color: var(--text-primary);
   & code {
     font-size: var(--fs-meta);
@@ -776,12 +742,11 @@
   .event-summary-line {
     --summary-padding: 6px;
     padding-inline: 8px;
-    font-size: 11.5px;
+    font-size: var(--fs-meta);
   }
   .event-content pre {
     padding: 6px 8px;
-    padding-inline-end: var(--code-copy-end, 8px);
-    font-size: 11.5px;
+    font-size: var(--fs-meta);
   }
   .event-content {
     @media (hover: none) {

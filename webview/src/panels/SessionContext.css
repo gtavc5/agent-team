@@ -732,9 +732,11 @@
     gap: 12px;
   }
   .ctx-epoch-select {
-    min-height: var(--hit-control);
     max-width: min(100%, 220px);
-    font-size: var(--fs-text);
+  }
+  .ctx-browser-search {
+    height: var(--hit-control);
+    font-size: 16px;
   }
 }
 @media (prefers-reduced-motion: reduce) {

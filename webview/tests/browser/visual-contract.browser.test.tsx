@@ -1,4 +1,4 @@
-import { render } from "@testing-library/react";
+import { fireEvent, render } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { cdp, page, userEvent, type Locator } from "vitest/browser";
@@ -34,7 +34,7 @@ import { agentsActions } from "../helpers/agentsPanel";
 import { nextPaint } from "../helpers/browser";
 import { renderTranscript } from "../helpers/transcriptBrowserKit";
 import { paintedContrast } from "../helpers/contrast";
-import { agent, message, workspace } from "../helpers/fixtures";
+import { agent, message, objective, project, workspace } from "../helpers/fixtures";
 import { stubHealth } from "../helpers/sidebar";
 import "../../src/fonts/sarasa-mono-sc/regular/result.css";
 import "../../src/fonts/sarasa-mono-sc/bold/result.css";
@@ -189,6 +189,193 @@ async function narrowStop() {
   ]);
   await expectComposerSettled(before);
   expectComposerActionsFit();
+}
+
+async function sessionOverview() {
+  await emulateMotion("reduce");
+  const advisors = ["Laffey", "Perseus", "Ayanami"].map((name, i) =>
+    agent(name, { name, context: { tokens: (i + 1) * 120000, window: 828000 } }),
+  );
+  const worker = workspace("worker", {
+    name: "Shorekeeper: a long worker title ".repeat(4),
+    agents: [agent("a", { name: "Shorekeeper" })],
+    awaitsUser: true,
+  });
+  const lead = workspace("lead", { agents: advisors });
+  const archived = workspace("archived", { archivedAt: Date.now(), agents: advisors });
+  const busy = workspace("busy", {
+    agents: [
+      agent("running", { state: "working" }),
+      agent("waiting", { name: "Perseus", state: "waiting" }),
+    ],
+  });
+  const { container } = render(
+    <SidePanel
+      title="Agents"
+      subtitle="Project"
+      maximized={false}
+      width={null}
+      onWidth={no}
+      onMaximize={no}
+      onClose={no}
+    >
+      <AgentsPanel
+        sessions={[lead, worker, busy, archived]}
+        project={undefined}
+        activeWsId={lead.id}
+        connected
+        models={[]}
+        overview
+        actions={agentsActions({}, () => no)}
+      />
+    </SidePanel>,
+  );
+  await document.fonts.ready;
+  const cards = [...container.querySelectorAll(".ap-session")];
+  function check(card: Element) {
+    const title = box(get(".ap-session-name .clip", card));
+    const people = [...card.querySelectorAll(".ap-brief-agent")];
+    const last = box(get(".agent-avatar", people[people.length - 1]));
+    const first = box(get(".agent-avatar", people[0]));
+    const dot = box(get(".ap-dot", card));
+    // Compare the visible lines, independently of the larger header hit rectangles.
+    const top = title.top - box(card).top;
+    const bottom = box(card).bottom - last.bottom;
+    expect(Math.abs(top - bottom)).toBeLessThan(4);
+    expect(bottom).toBeGreaterThan(last.height / 2);
+    expect(first.top).toBeGreaterThan(title.bottom);
+    expect(first.left + first.width / 2).toBeCloseTo(dot.left + dot.width / 2, 0);
+    expect(box(get(".clip", people[0])).left).toBeCloseTo(title.left, 0);
+    expectNoHorizontalOverflow(0, card, get(".ap-brief", card));
+    for (const control of card.querySelectorAll("button")) expectHittable(control, 44);
+  }
+  check(cards[0]);
+  check(cards[1]);
+  const toggle = get(".ap-toggle", cards[1]);
+  const title = box(get(".ap-session-name .clip", cards[1]));
+  await page.elementLocator(toggle).click();
+  await expect.element(page.getByRole("button", { name: /^Fold Shorekeeper/ })).toBeVisible();
+  expect(box(get(".ap-agent-name", cards[1])).left).toBeCloseTo(title.left, 0);
+  await page.elementLocator(toggle).click();
+  const summary = get(".ap-archived > summary", container);
+  expectHittable(summary, 44);
+  await page.elementLocator(summary).click();
+  check(cards[3]);
+  const waiting = cards[2].querySelectorAll(".ap-brief-agent")[1];
+  const label = get(".clip", waiting);
+  const status = get(".ap-brief-meta", waiting);
+  expectNoHorizontalOverflow(0, label, status);
+  expect(box(label).width).toBeGreaterThan(0);
+  const stop = get(".ap-actions button", cards[2]);
+  expect(box(status).right).toBeLessThan(box(stop).left);
+  expectHittable(stop, 44);
+}
+
+async function sessionMotion() {
+  await emulateMotion("reduce");
+  const worker = workspace("worker", {
+    cwd: "/repo/mobile",
+    git: { branch: "feat/mobile", dirty: 1, ahead: 0, behind: 0 },
+    agents: [
+      agent("one", {
+        name: "Shorekeeper",
+        state: "working",
+        effort: "high",
+        effortLevels: ["high", "low"],
+      }),
+    ],
+  });
+  const task = objective("ui/layout", { sessions: [worker.id], title: "Review the phone layout" });
+  const board = project("p", { objectives: [task] });
+  const after = Array.from({ length: 10 }, (_, i) => workspace("next" + i, { agents: [alpha] }));
+  const view = (overview: boolean) => (
+    <AgentsPanel
+      sessions={overview ? [worker, ...after] : [worker]}
+      activeWsId={worker.id}
+      project={board}
+      overview={overview}
+      connected
+      models={[]}
+      actions={agentsActions({}, () => no)}
+    />
+  );
+  const { container, rerender } = render(
+    <SidePanel
+      title="Agents"
+      maximized={false}
+      width={null}
+      onWidth={no}
+      onMaximize={no}
+      onClose={no}
+    >
+      {view(true)}
+    </SidePanel>,
+  );
+  await document.fonts.ready;
+  await emulateMotion("no-preference");
+  const card = get(".ap-session", container);
+  const toggle = get(".ap-toggle", card);
+  const next = card.nextElementSibling!;
+  const top = box(toggle).top;
+  const start = box(next).top;
+  function seek(fraction: number) {
+    for (const animation of card.getAnimations({ subtree: true })) {
+      if (animation.effect?.getTiming().iterations === Infinity) continue;
+      if (fraction === 1) animation.finish();
+      else {
+        animation.pause();
+        animation.currentTime = Number(animation.effect!.getComputedTiming().endTime) * fraction;
+      }
+    }
+    expect(box(toggle).top).toBeCloseTo(top, 0);
+    return box(next).top;
+  }
+  function checkDetail() {
+    const model = get(".ap-meta", container);
+    const work = get(".ap-work", container);
+    const checkout = page.getByRole("button", { name: "mobile" }).element();
+    expect(box(model).bottom).toBeLessThan(box(work).top);
+    expect(box(work).bottom).toBeLessThan(box(checkout).top);
+    expect(getComputedStyle(work).borderInlineStartStyle).not.toBe("none");
+    expect(checkout.getAttribute("aria-expanded")).toBe("false");
+  }
+  // Stop and Add use the same trailing edge on phones. The old mark must
+  // not activate a different command while the content is changing.
+  const stop = box(get(".ap-icon-action", card));
+  fireEvent.click(toggle);
+  seek(0);
+  expect(hits(get(".ap-add", card), stop)).toBe(false);
+  const opening = seek(0.2);
+  const end = seek(1);
+  expect(opening).toBeGreaterThan(start);
+  expect(opening).toBeLessThan(end);
+  // The outgoing subtree is released by React after the transition promises settle.
+  await expect.poll(() => hits(get(".ap-add", card))).toBe(true);
+  checkDetail();
+  const add = box(get(".ap-add", card));
+  expectHittable(get(".ap-add", card));
+  fireEvent.click(toggle);
+  seek(0);
+  expect(hits(get(".ap-brief .ap-icon-action", card), add)).toBe(false);
+  const closing = seek(0.6);
+  expect(closing).toBeLessThan(end);
+  expect(closing).toBeGreaterThan(start);
+  expect(page.getByRole("button", { name: "mobile" }).query()).toBeNull();
+  fireEvent.click(toggle);
+  expect(seek(0)).toBeCloseTo(closing, 0);
+  expect(seek(1)).toBeCloseTo(end, 0);
+  await nextPaint();
+  await emulateMotion("reduce");
+  fireEvent.click(toggle);
+  expect(box(next).top).toBeCloseTo(start, 0);
+  const lower = container.querySelectorAll<HTMLElement>(".ap-session")[8];
+  const lowerToggle = get(".ap-toggle", lower);
+  lowerToggle.scrollIntoView({ block: "end" });
+  fireEvent.click(lowerToggle);
+  expect(hits(lowerToggle)).toBe(true);
+  expect(hits(get(".ap-location", lower))).toBe(true);
+  rerender(view(false));
+  checkDetail();
 }
 
 function compactCardStop() {
@@ -440,6 +627,72 @@ async function stickyCopy() {
   }
 }
 
+async function goalGeometry() {
+  await emulateMotion("reduce");
+  const { BoardPage } = await import("../../src/project/BoardPage");
+  const task = {
+    id: "t",
+    text: "Verify the installation guide",
+    state: "review" as const,
+    session: "writer",
+  };
+  const plan = objective("docs/install", {
+    title: "Installation guide",
+    goal: "Let readers install the app without guessing which package to use.",
+    tasks: [task],
+  });
+  const board = project("docs", { objectives: [plan] });
+  const worker = workspace(task.session, {
+    agents: [agent("writer", { goal: "Check every step in a clean directory." })],
+  });
+  const edge = (el: Element) => {
+    expect(box(el).height).toBeGreaterThan(0);
+    const style = getComputedStyle(el);
+    expect(parseFloat(style.borderInlineStartWidth)).toBeGreaterThan(0);
+    expect(paintedContrast(style.borderInlineStartColor, backgrounds(el))).toBeGreaterThanOrEqual(
+      3,
+    );
+    expectNoHorizontalOverflow(1, el);
+    return style.borderInlineStartColor;
+  };
+  const agents = render(
+    <AgentsPanel
+      sessions={[worker]}
+      project={board}
+      activeWsId={worker.id}
+      connected
+      models={[]}
+      actions={agentsActions({}, () => no)}
+    />,
+  );
+  const goalColor = edge(page.getByRole("note", { name: "Agent goal" }).element());
+  expect(edge(get(".ap-work"))).toBe(goalColor);
+  expectLegible(get(".ap-goal"));
+  expectLegible(get(".ap-task"));
+  agents.unmount();
+  render(
+    <BoardPage
+      project={board}
+      sessions={new Map()}
+      onClose={no}
+      onOpenSession={no}
+      onRename={no}
+      onDelete={no}
+    />,
+  );
+  const card = get(".bp-card");
+  expect(edge(get(".bp-card-goal", card))).toBe(goalColor);
+  expectLegible(get(".bp-card-goal", card));
+  const stage = get(".bp-stage", card);
+  expectLegible(stage);
+  const review = getComputedStyle(stage).color;
+  expect(review).not.toBe(goalColor);
+  await page.elementLocator(card).click();
+  expect(edge(get(".bp-goal"))).toBe(goalColor);
+  expectLegible(get(".bp-goal"));
+  expect(getComputedStyle(get(".bp-task-mark")).color).toBe(review);
+}
+
 async function scheduleGeometry() {
   const now = Date.now();
   const date = now - 60_000;
@@ -508,7 +761,7 @@ async function scheduleGeometry() {
   expectLegible(get(".banner-label", banner));
   expectLegible(get(".schedule-banner-time", banner));
 
-  // Composer clock entry and purple next-time trigger fit without overflow.
+  // Composer clock entry and next-time trigger fit without overflow.
   const clockBtn = page.getByRole("button", { name: "Schedule a message" }).element();
   expectHittable(clockBtn);
   expectTouchCorners(clockBtn, 40, 40);
@@ -518,7 +771,7 @@ async function scheduleGeometry() {
   expectLegible(get(".composer-schedule-count", pendingTrigger));
   expectNoHorizontalOverflow(0, document.documentElement, get(".input-row"));
 
-  // Switch to missed state: error styling takes priority over purple.
+  // Switch to missed state: error styling takes priority over the scheduled state.
   socketReceiver(sock).receive({
     type: "workspace_updated",
     workspace: {
@@ -714,6 +967,12 @@ const specimens = [
     specimen("queued actions and draft confirmation", queuedActions, theme, phone),
     specimen("unconfirmed report attached to its row", uncertainDeliveryGeometry, theme, phone),
     specimen("scheduled messages popover", scheduleGeometry, theme, phone),
+    specimen(
+      "goal markers across the session and board",
+      goalGeometry,
+      theme,
+      theme === "light" ? desktop : phone,
+    ),
   ]),
   specimen("pin availability and keyboard access", disabledPin, "light", { width: 1000 }),
   specimen("Files panel loading and error recovery", filesFallbackGeometry, "dark", phone),
@@ -721,6 +980,10 @@ const specimens = [
   specimen("sticky code and diagram controls", stickyCopy, "dark", desktop),
   specimen("transcript status and disclosure in reduced motion", reducedMotion, "dark", compact),
   specimen("composer Stop with touch and keyboard", narrowStop, "light", { ...phone, width: 320 }),
+  specimen("session card alignment", sessionOverview, "dark", { ...phone, width: 402 }),
+  specimen("session card alignment", sessionOverview, "light", { ...phone, width: 320 }),
+  specimen("session disclosure motion and detail parity", sessionMotion, "dark", phone),
+  specimen("session disclosure motion and detail parity", sessionMotion, "light", desktop),
   specimen("collapsed Agents card Stop after scrolling", compactCardStop, "dark", compact),
   specimen("composer Stop hover and keyboard", desktopStop, "dark", desktop),
 ];

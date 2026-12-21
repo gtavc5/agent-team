@@ -358,7 +358,7 @@ function ObjectiveCard({
         <InlineMd>{o.title}</InlineMd>
       </span>
       {o.goal && (
-        <span className="bp-card-goal">
+        <span className="bp-card-goal goal-mark">
           <InlineMd>{o.goal}</InlineMd>
         </span>
       )}

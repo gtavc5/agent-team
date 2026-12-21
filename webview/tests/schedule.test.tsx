@@ -273,7 +273,7 @@ it("keeps schedule actions, transcript provenance and background attention in sy
   expect(attentionButton(/no background sessions need attention/)).toBeTruthy();
 });
 
-it("shows time-first purple next-time trigger for single and multiple pending schedules", () => {
+it("shows time-first trigger for single and multiple pending schedules", () => {
   const { sock } = boot();
   const todayAt = Date.parse("2029-01-01T21:30:00Z");
   const todayText = new Intl.DateTimeFormat(undefined, {

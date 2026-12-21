@@ -1,4 +1,33 @@
 @layer primitives {
+  .goal-mark {
+    border-inline-start: 2px solid var(--goal-accent);
+    padding-inline-start: var(--space-2);
+  }
+  [popover="auto"] {
+    background: var(--overlay-fill);
+    backdrop-filter: var(--overlay-filter);
+    border: var(--overlay-edge);
+    box-shadow: var(--island-shadow);
+    border-radius: var(--popup-radius);
+    padding: var(--popup-inset);
+    opacity: 0;
+    transform: translateY(-6px) scale(0.97);
+    transition:
+      opacity var(--motion-dismiss) var(--ease-exit),
+      transform var(--motion-dismiss) var(--ease-exit),
+      display var(--motion-dismiss) allow-discrete,
+      overlay var(--motion-dismiss) allow-discrete;
+    &:popover-open {
+      opacity: 1;
+      transform: none;
+      transition-duration: var(--motion-popup);
+      transition-timing-function: var(--ease-out);
+      @starting-style {
+        opacity: 0;
+        transform: translateY(-6px) scale(0.97);
+      }
+    }
+  }
   .tnum {
     font-variant-numeric: tabular-nums;
   }

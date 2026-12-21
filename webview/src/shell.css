@@ -232,7 +232,8 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
     animation: var(--motion-animation, pulse) 1.5s infinite;
   }
   &.agent-status-waiting {
-    background: var(--purple);
+    background: transparent;
+    box-shadow: var(--waiting-ring);
     animation: var(--motion-animation, pulse) 1.5s infinite;
   }
 }
@@ -331,13 +332,13 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
   }
 }
 .pr-open .pr-state {
-  color: var(--success);
+  color: var(--accent-text);
 }
 .pr-draft .pr-state {
   color: var(--text-secondary);
 }
 .pr-merged .pr-state {
-  color: var(--purple);
+  color: var(--success);
 }
 .pr-closed .pr-state {
   color: var(--error);
@@ -478,10 +479,10 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
 
 @media (max-width: 768px), (max-height: 500px) {
   .pr-open .pr-number {
-    color: var(--success);
+    color: var(--accent-text);
   }
   .pr-merged .pr-number {
-    color: var(--purple);
+    color: var(--success);
   }
   .pr-closed .pr-number {
     color: var(--error);
@@ -489,10 +490,16 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
   .app,
   .app.sidebar-collapsed {
     --reserve: 0px;
+    --phone-chip-height: 32px;
+    --phone-heading-center: calc(var(--space-1) + var(--hit-control) / 2);
   }
   .chat-column {
-    padding-inline: calc(var(--float-inset) + env(safe-area-inset-left))
-      calc(var(--float-inset) + env(safe-area-inset-right));
+    --chat-inset: 3px;
+    /* The composer's bottom margin already separates the hit targets from the edge. */
+    padding-block: var(--chat-inset)
+      max(var(--chat-inset), calc(env(safe-area-inset-bottom, 0px) - 6px));
+    padding-inline: calc(var(--chat-inset) + env(safe-area-inset-left))
+      calc(var(--chat-inset) + env(safe-area-inset-right));
   }
   .chat-column > .chat-lane {
     width: 100%;
@@ -502,15 +509,15 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
     display: flex;
     flex-direction: column;
     align-items: stretch;
-    gap: 3px;
-    padding: calc(10px + env(safe-area-inset-top, 0px)) calc(10px + env(safe-area-inset-right)) 3px
-      calc(10px + env(safe-area-inset-left));
+    gap: 0;
+    padding: calc(var(--space-1) + env(safe-area-inset-top, 0px))
+      calc(10px + env(safe-area-inset-right)) 0 calc(10px + env(safe-area-inset-left));
   }
   .chat-identity {
     padding-left: clamp(64px, 18vw, 70px);
     display: flex;
     align-items: center;
-    min-height: 32px;
+    min-height: var(--hit-control);
     gap: 8px;
   }
   .panel-title {
@@ -520,19 +527,34 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
   .app:has(.sheet-scrim) .mobile-menu-btn[aria-expanded="false"] {
     visibility: hidden;
   }
+  .chat-identity :is(.preview-chip, .agents-chip) {
+    position: relative;
+    min-height: var(--phone-chip-height);
+    border-radius: var(--radius);
+  }
+  .chat-identity :is(.preview-chip, .agents-chip),
+  .mobile-menu-btn {
+    &::after {
+      content: "";
+      position: absolute;
+      inset-inline: 0;
+      min-width: var(--hit-control);
+      top: 50%;
+      translate: 0 -50%;
+      height: var(--hit-control);
+    }
+  }
   .agents-chip {
-    min-height: 34px;
     max-width: 58%;
     padding: 2px 8px 2px 3px;
     gap: 5px;
-    font-size: 11.5px;
+    font-size: var(--fs-meta);
   }
   [data-keyboard] .chat-meta-zone {
     display: none;
   }
   .chat-meta-zone {
     gap: 4px;
-    padding-top: 2px;
     border-top: 1px solid var(--glass-divider);
     & .sealed-badge,
     & .ws-info-cwd,
@@ -568,9 +590,11 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
       overflow: hidden;
       text-overflow: ellipsis;
     }
-    height: 34px;
-    min-width: 40px;
-    top: calc(10px + env(safe-area-inset-top, 0px));
+    height: var(--phone-chip-height);
+    min-width: var(--hit-control);
+    top: calc(
+      var(--phone-heading-center) - var(--phone-chip-height) / 2 + env(safe-area-inset-top, 0px)
+    );
     &[aria-expanded="false"] .sidebar-title {
       display: none;
     }

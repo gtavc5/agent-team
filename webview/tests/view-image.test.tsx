@@ -72,3 +72,15 @@ it.each([false, true])(
     }
   },
 );
+
+it("lets tool paths wrap at directory boundaries without changing the filename", () => {
+  const path = "docs/long-name/图/one.png";
+  const { container } = render(<EventItem ev={image(path)} />);
+  const summary = container.querySelector(".event-summary-line code")!;
+  expect(summary.textContent).toBe(path);
+  expect(
+    [...summary.querySelectorAll("wbr")].map((br) =>
+      br.previousSibling?.textContent?.endsWith("/"),
+    ),
+  ).toEqual([true, true, true]);
+});

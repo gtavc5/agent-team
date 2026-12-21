@@ -24,26 +24,36 @@
     &.active {
       box-shadow: none;
     }
-    & > .ap-info {
-      padding-bottom: 10px;
-    }
-    & > .ap-agents {
-      gap: 12px;
-      padding-block: 12px;
-      &:first-child {
-        padding-top: 2px;
-        border-top: 0;
-      }
-    }
-    & > .ap-session-foot {
-      padding: 8px var(--ap-pad) 0;
-    }
-    & .ap-work {
-      background: var(--bg-primary);
-    }
+  }
+  --fold-duration: var(--motion-exit);
+  --fold-ease: var(--ease-exit);
+  &.open {
+    --fold-duration: var(--motion-panel);
+    --fold-ease: var(--ease-out);
   }
 }
+.ap-fold {
+  display: grid;
+  grid-template-rows: 1fr;
+  opacity: 1;
+  transition:
+    grid-template-rows var(--fold-duration) var(--fold-ease),
+    opacity var(--fold-duration) var(--fold-ease);
+  &[inert] {
+    grid-template-rows: 0fr;
+    opacity: 0;
+  }
+  & > div {
+    min-height: 0;
+    overflow: hidden;
+  }
+}
+.ap-detail {
+  padding-inline: var(--ap-pad);
+}
 .ap-session-head {
+  /* Reserve the same row for the timestamp and the expanded card's action. */
+  min-height: 44px;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -52,21 +62,23 @@
 }
 .ap-toggle {
   flex-shrink: 0;
-  width: 12px;
+  gap: 8px;
   display: inline-flex;
   align-items: center;
   color: var(--text-muted);
-  & .icon {
-    width: 12px;
-    height: 12px;
-    transition: transform var(--motion-fast) var(--ease-out);
-  }
-  &[aria-expanded="true"] .icon {
-    transform: rotate(90deg);
-  }
   &:hover {
     color: var(--text-primary);
   }
+}
+.ap-toggle .icon,
+.ap-archived > summary .icon {
+  width: 12px;
+  height: 12px;
+  transition: transform var(--motion-fast) var(--ease-out);
+}
+.ap-toggle[aria-expanded="true"] .icon,
+.ap-archived[open] > summary .icon {
+  transform: rotate(90deg);
 }
 .ap-dot {
   flex-shrink: 0;
@@ -79,7 +91,8 @@
     animation: var(--motion-animation, pulse) 1.5s infinite;
   }
   &.ss-waiting {
-    background: var(--purple);
+    background: transparent;
+    box-shadow: var(--waiting-ring);
     animation: var(--motion-animation, pulse) 1.5s infinite;
   }
 }
@@ -99,77 +112,39 @@
     color: var(--accent-text);
   }
 }
-.ap-info,
-.ap-agents {
-  transition: opacity var(--motion-fast) var(--ease-out);
-  @starting-style {
-    opacity: 0;
-  }
-}
 .ap-info {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 0 var(--ap-pad) 12px;
-}
-.ap-where {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 5px 8px;
+  gap: 10px;
   min-width: 0;
-  font-size: var(--fs-meta);
-  color: var(--text-muted);
-}
-.ap-branch {
-  max-width: 100%;
-  padding: 0 7px;
-  line-height: 18px;
-  color: var(--text-secondary);
-  background: var(--bg-tertiary);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  padding-block: 12px;
+  border-top: 1px solid var(--glass-divider);
 }
 .ap-dirty {
-  flex-shrink: 0;
-  white-space: nowrap;
+  display: block;
   color: var(--warning);
-}
-.ap-cwd {
-  min-width: 0;
-  max-width: 100%;
-  font-family: var(--font-mono);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 .ap-work {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 6px;
   min-width: 0;
-  padding: 7px 10px;
-  background: var(--bg-secondary);
-  border-left: 2px solid var(--purple);
-  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
 }
 .ap-work-title {
-  font-size: var(--fs-meta);
-  color: var(--text-muted);
+  font-size: var(--fs-text);
+  font-weight: 600;
+  color: var(--text-primary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .ap-task {
   display: -webkit-box;
-  -webkit-line-clamp: 2;
+  -webkit-line-clamp: 3;
   -webkit-box-orient: vertical;
   overflow: hidden;
   line-height: 1.5;
-  color: var(--text-primary);
+  color: var(--text-secondary);
   overflow-wrap: anywhere;
 }
 .inline-code {
@@ -184,9 +159,8 @@
 .ap-agents {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 10px var(--ap-pad);
-  border-top: 1px solid var(--border);
+  gap: 12px;
+  padding-block: var(--space-2);
 }
 .ap-brief {
   display: flex;
@@ -194,7 +168,6 @@
   flex-wrap: wrap;
   gap: 2px 12px;
   min-width: 0;
-  margin-top: -2px;
   padding: 0 var(--ap-pad) 10px;
   font-size: var(--fs-meta);
 }
@@ -211,13 +184,9 @@
   flex-shrink: 0;
   color: var(--text-muted);
 }
-.ap-brief-meta.as-working,
-.ap-agent.as-working .ap-agent-state {
+.ap-brief-meta:is(.as-working, .as-waiting),
+.ap-agent:is(.as-working, .as-waiting) .ap-agent-state {
   color: var(--accent-text);
-}
-.ap-brief-meta.as-waiting,
-.ap-agent.as-waiting .ap-agent-state {
-  color: var(--purple);
 }
 .ap-brief-tasks {
   flex-shrink: 0;
@@ -225,16 +194,16 @@
   font-size: var(--fs-tag);
   line-height: 15px;
   border-radius: var(--radius-sm);
-  color: var(--purple);
-  background: var(--purple-soft);
+  color: var(--accent-action-text);
+  background: var(--accent-soft);
 }
 .ap-session-foot {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 4px 8px;
-  padding: 4px var(--ap-pad);
-  border-top: 1px solid var(--border);
+  gap: 0 4px;
+  padding-block: 6px;
+  border-top: 1px solid var(--glass-divider);
 }
 .ap-actions {
   display: flex;
@@ -248,8 +217,65 @@
   }
 }
 .ap-add {
-  padding-left: 4px;
-  margin-left: -5px;
+  color: var(--accent-text);
+}
+.ap-location {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: min(100%, 88px);
+  max-width: 100%;
+  min-height: var(--hit-control);
+  flex: 1 1 88px;
+  color: var(--text-secondary);
+  font-size: var(--fs-meta);
+  /* Sibling worktrees often differ only at the end of their names. */
+  & .clip {
+    direction: rtl;
+    text-align: left;
+  }
+  & .icon:last-child {
+    width: 12px;
+    height: 12px;
+    transform: rotate(90deg);
+    transition: transform var(--motion-popup) var(--ease-out);
+  }
+  &[aria-expanded="true"] .icon:last-child {
+    transform: rotate(-90deg);
+  }
+}
+.ap-checkout {
+  order: 1;
+  flex-basis: 100%;
+  min-width: 0;
+  display: grid;
+  grid-template-rows: 1fr;
+  transition: grid-template-rows var(--motion-panel) var(--ease-out);
+  &[inert] {
+    grid-template-rows: 0fr;
+    transition: grid-template-rows var(--motion-exit) var(--ease-exit);
+  }
+  & > div {
+    min-height: 0;
+    overflow: hidden;
+  }
+}
+.ap-checkout-line {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--fs-meta);
+  color: var(--text-secondary);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  user-select: text;
+  & > :nth-child(2) {
+    padding-block: 6px;
+  }
+  & .icon {
+    color: var(--text-muted);
+  }
 }
 .ap-none {
   color: var(--text-muted);
@@ -308,6 +334,9 @@
     overflow: hidden;
   }
 }
+.ap-choice-label {
+  display: none;
+}
 .ap-choice {
   position: relative;
   min-width: 0;
@@ -346,6 +375,10 @@
   min-width: 0;
   font-size: var(--fs-meta);
   color: var(--text-muted);
+}
+.ap-goal {
+  line-height: 1.5;
+  color: var(--text-secondary);
 }
 .ap-agent-state,
 .ap-goal {
@@ -405,30 +438,13 @@
 }
 /* The popover anchors to its invoker and escapes the panel's scroll clip. */
 .ap-action-list {
-  background: var(--bg-elevated);
-  border: 1px solid var(--border);
-  box-shadow: var(--shadow-elevated);
-  padding: var(--popup-inset);
-  border-radius: var(--popup-radius);
   color: var(--text-primary);
   font-size: var(--fs-text);
-  opacity: 0;
-  transition:
-    opacity var(--motion-dismiss) var(--ease-exit),
-    display var(--motion-dismiss) allow-discrete,
-    overlay var(--motion-dismiss) allow-discrete;
+  transform-origin: top right;
   @supports (position-area: bottom span-left) {
     position-area: bottom span-left;
     position-try-fallbacks: flip-block;
     margin: 3px 0;
-  }
-  &:popover-open {
-    opacity: 1;
-    transition-duration: var(--motion-popup);
-    transition-timing-function: var(--ease-out);
-    @starting-style {
-      opacity: 0;
-    }
   }
   & button {
     display: flex;
@@ -451,10 +467,16 @@
     cursor: pointer;
     color: var(--text-muted);
     font-size: var(--fs-meta);
-    margin-bottom: 8px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    list-style: none;
+    &::-webkit-details-marker {
+      display: none;
+    }
   }
   & .ap-session {
-    margin-bottom: 8px;
+    margin-top: 8px;
   }
 }
 
@@ -478,12 +500,8 @@
   font-size: var(--fs-tag);
   line-height: 15px;
   border-radius: var(--radius-sm);
-  color: var(--accent-text);
+  color: var(--accent-action-text);
   background: var(--accent-soft);
-  &.t-local_agent {
-    color: var(--success);
-    background: var(--success-soft);
-  }
 }
 .tp-desc {
   grid-area: desc;
@@ -504,7 +522,9 @@
 
 @media (max-width: 768px), (max-height: 500px) {
   .ap-session-foot {
-    row-gap: 0;
+    & .report-switch {
+      padding-inline: 2px;
+    }
     & .panel-btn {
       --panel-btn-pad: 7px;
       font-size: var(--fs-meta);
@@ -515,31 +535,142 @@
     }
   }
   .ap-session-head {
-    padding-block: 2px;
-  }
-  .ap-toggle {
-    width: 32px;
-    height: 32px;
-    margin: -10px;
-    padding-left: 10px;
-  }
-  .ap-session-name {
-    padding: 8px 0;
-  }
-  .ap-brief {
-    padding-bottom: 2px;
-    & .panel-btn {
-      margin-block: -12px 0;
+    padding: 0 var(--ap-pad) 0 0;
+    & .ap-add {
+      padding-inline: 6px;
+      margin-right: -6px;
+    }
+    gap: 0;
+    & .ap-when {
+      margin-left: var(--space-2);
     }
   }
-  .ap-model {
-    min-height: 32px;
+  .ap-toggle {
+    width: var(--hit-row);
+    height: var(--hit-row);
+    gap: 0;
+    padding-inline: 10px 9px;
+    justify-content: space-between;
+  }
+  .ap-session-name {
+    min-height: var(--hit-row);
+  }
+  /* Align the first avatar with the status dot and both names with the title. */
+  .ap-brief {
+    padding: 0 var(--ap-pad) 12px calc(var(--hit-row) - 21px);
+    gap: 8px 10px;
+    line-height: 18px;
+  }
+  .ap-brief-agent {
+    display: grid;
+    grid-template-columns: auto minmax(0, max-content) auto;
+    align-items: start;
+    & .agent-avatar {
+      margin-top: 1px;
+    }
+  }
+  .ap-brief-meta {
+    overflow-wrap: anywhere;
+  }
+  .ap-session.ap-session-flat {
+    --ap-pad: 0px;
+    & .ap-session-foot {
+      padding-bottom: 0;
+    }
+  }
+  .ap-session:not(.ap-session-flat) .ap-agents {
+    padding-inline-start: calc(var(--hit-row) - 30px - var(--ap-pad));
+  }
+  .ap-session:has(.ap-brief .ap-actions) {
+    position: relative;
+    &:not(.open) .ap-session-head,
+    & .ap-brief {
+      padding-inline-end: calc(var(--ap-pad) + var(--hit-control));
+    }
+    & .ap-brief .ap-actions {
+      position: absolute;
+      inset-inline-end: 0;
+      top: min(50%, 38px);
+      translate: 0 -50%;
+    }
+  }
+  .agents-panel {
+    --fs-name: 15px;
+    --fs-text: 14px;
+    --fs-meta: 13px;
+    --fs-tag: 12px;
+  }
+  .ap-agent > .agent-avatar {
+    margin-top: 5px;
+  }
+  .ap-agent-name {
+    font-size: var(--fs-name);
   }
   .agents-panel .ap-agent-top {
-    gap: 4px;
+    gap: 0;
+  }
+  .ap-identity {
+    min-height: 32px;
+  }
+  .ap-more {
+    position: relative;
+    margin-block: -6px;
+    &::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+    }
+  }
+  .ap-meta {
+    gap: 12px;
+    font-size: var(--fs-text);
+    color: var(--text-secondary);
+  }
+  .ap-identity:has(.ap-more) + .ap-meta {
+    margin-right: var(--hit-row);
+  }
+  /* On narrow cards, clear the menu vertically to leave both pickers the full row. */
+  @container (max-width: 300px) {
+    .ap-identity:has(.ap-more) + .ap-meta {
+      margin-right: 0;
+      padding-top: var(--space-2);
+    }
+    .ap-meta {
+      gap: 6px;
+    }
+  }
+  .ap-choice:has(.ap-effort) {
+    max-width: calc(100% - var(--hit-control) - 12px);
+  }
+  .ap-choice:has(.ap-effort):has(+ .ap-meta-fast) {
+    max-width: calc(100% - var(--hit-control) - 24px - 1em);
+  }
+  /* Keep native picker text at iOS focus size while the visible value follows the row. */
+  .ap-choice {
+    min-height: var(--hit-control);
+    min-width: var(--hit-control);
+    padding-right: 16px;
+    border-radius: var(--radius-sm);
+    &:has(:focus-visible) {
+      outline: 2px solid var(--focus-ring);
+    }
+  }
+  .ap-choice-label {
+    display: block;
+  }
+  .ap-model {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    font-size: 16px;
+    border-radius: 0;
+    opacity: 0;
   }
   .ap-archived > summary {
-    padding: 10px 0;
+    min-height: var(--hit-row);
+    padding-inline-start: 11px;
+    gap: calc(var(--hit-row) - 22px);
   }
   .tp-task {
     display: grid;

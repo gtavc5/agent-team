@@ -1,3 +1,4 @@
+import { exitPopup } from "../ui/useExitMotion";
 import { Icon } from "../ui/Icon";
 import { useContext } from "react";
 import {
@@ -197,6 +198,7 @@ export function AsideTurnRow({
 
   const menuEl = (align: "left" | "right") => (
     <div
+      ref={exitPopup}
       className={`aside-advisor-menu${align === "left" ? " left-aligned" : ""}`}
       role="menu"
       aria-label={`${advisor?.name ?? "Advisor"} actions`}

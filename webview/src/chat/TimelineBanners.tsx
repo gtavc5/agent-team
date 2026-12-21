@@ -214,7 +214,7 @@ export const PanelActionItem = memo(function PanelActionItem({
 });
 
 // A schedule_message(action: "create") call, elevated into the reading stream
-// using the purple .banner-schedule primitive with browser-local time formatting.
+// using the .banner-schedule primitive with browser-local time formatting.
 export const ScheduleBannerItem = memo(function ScheduleBannerItem({
   ev,
   onLoadDetails,

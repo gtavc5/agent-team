@@ -152,7 +152,7 @@ it("routes Board and Notes Markdown images using the resolved note reference", a
   ]);
 });
 
-it("opens stand-alone images in a lightbox and offers Download only for usable URLs", () => {
+it("opens stand-alone images in a lightbox and offers Download only for usable URLs", async () => {
   vi.spyOn(document, "baseURI", "get").mockReturnValue(location.origin + "/mount/");
   const signed = "https://example.test/uploads/a.png?token=a%20b";
   const raw = "/api/file/raw?path=sub%2Fa.png";
@@ -179,18 +179,23 @@ it("opens stand-alone images in a lightbox and offers Download only for usable U
   expect(imgs[5].closest("a")?.getAttribute("href")).toBe("https://example.test/");
   expect(imgs[5].closest("button")).toBeNull();
 
-  const downloads = imgs.map((img, i) => {
-    if (i === 5) return [img.closest("a")?.getAttribute("href"), null, null];
+  const downloads = [];
+  for (const [i, img] of imgs.entries()) {
+    if (i === 5) {
+      downloads.push([img.closest("a")?.getAttribute("href"), null, null]);
+      continue;
+    }
     const btn = img.closest("button")!;
     expect(btn).not.toBeNull();
     fireEvent.click(btn);
     const dialog = screen.getByRole("dialog");
+    await within(dialog).findByRole("group");
     const a = within(dialog).queryByRole<HTMLAnchorElement>("link", { name: "Download" });
     const entry = [a?.getAttribute("href"), a?.download ?? null, a?.target ?? null];
     fireEvent.click(dialog.parentElement!);
     expect(screen.queryByRole("dialog")).toBeNull();
-    return entry;
-  });
+    downloads.push(entry);
+  }
   expect(downloads.map(([href]) => href)).toEqual([
     "uploads/id.png?download=1",
     raw + "&download=1",

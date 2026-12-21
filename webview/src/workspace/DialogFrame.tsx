@@ -1,4 +1,4 @@
-import { exitPanel } from "../ui/useExitMotion";
+import { exitPopup } from "../ui/useExitMotion";
 import {
   useId,
   useLayoutEffect,
@@ -156,7 +156,7 @@ export function DialogFrame({
   };
   return createPortal(
     <div
-      ref={exitPanel}
+      ref={exitPopup}
       className={overlayClass ? `dialog-overlay ${overlayClass}` : "dialog-overlay"}
       inert={suspended || undefined}
       aria-hidden={suspended || undefined}

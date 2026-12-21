@@ -1,4 +1,5 @@
 import { type UiWork } from "../state/uiBuilds";
+import { RoleTag } from "../workspace/RoleTag";
 import { PreviewChip } from "./PreviewChip";
 import {
   memo,
@@ -248,9 +249,27 @@ function AgentsPanelHost({
     (s) => ({ models: s.models, codexAuth: s.codexAuth }),
     shallowEqual,
   );
+  const detail = !overview && sessions.length === 1 ? sessions[0] : undefined;
   return (
     <SidePanel
       title="Agents"
+      actions={
+        detail && (
+          <div className="ap-header-actions">
+            <RoleTag link={detail.projectLink} name={detail.name} />
+            {detail.awaitsUser && sessionState(detail) === "idle" && (
+              <span className="awaits-tag" title="Waiting for your reply">
+                your turn
+              </span>
+            )}
+            {detail.archivedAt == null && project?.status !== "sealed" && (
+              <button className="panel-btn" onClick={() => actions.onAddAgent(detail.id)}>
+                + Agent
+              </button>
+            )}
+          </div>
+        )
+      }
       subtitle={scopeSummary(sessions, overview ? project : undefined)}
       {...chrome}
     >

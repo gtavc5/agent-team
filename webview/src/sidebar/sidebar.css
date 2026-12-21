@@ -744,7 +744,8 @@
     animation: var(--motion-animation, pulse) 1.5s infinite;
   }
   &.waiting {
-    background: var(--purple);
+    background: transparent;
+    box-shadow: var(--waiting-ring);
     opacity: 1;
     animation: var(--motion-animation, pulse) 1.5s infinite;
   }
@@ -1170,7 +1171,8 @@
     display: none;
   }
   .sidebar-header {
-    height: 44px;
+    /* Account for the drawer's outside inset and its 1px border. */
+    height: calc((var(--phone-heading-center) - var(--float-inset) - 1px) * 2);
     padding-inline-end: 12px;
     & button {
       width: clamp(22px, 9cqi, 28px);

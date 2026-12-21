@@ -12,7 +12,8 @@ import { AgentsPanel } from "../../src/panels/AgentsPanel";
 import { DiffView } from "../../src/panels/ChangesView";
 import { CodeView } from "../../src/documents/CodeView";
 import type { UiDialogRequest } from "../../src/domain/client";
-import { AddAgentDialog, CreateWorkspaceDialog } from "../../src/workspace/dialogs";
+import { SidePanel } from "../../src/panels/SidePanel";
+import { ConfirmDialog, AddAgentDialog, CreateWorkspaceDialog } from "../../src/workspace/dialogs";
 import { UiDialogModal } from "../../src/workspace/UiDialogModal";
 import { initFrame } from "../fakeSocket";
 import { agentsActions } from "../helpers/agentsPanel";
@@ -627,6 +628,10 @@ it("stacks phone side-panel sheets above Jump to latest and below toasts without
   const jump = page.getByRole("button", { name: /Jump to latest/ });
   await expect.element(jump).toBeVisible();
   const jumpRect = box(jump.element());
+  const composer = box(".input-area");
+  expect(jumpRect.left + jumpRect.right).toBeCloseTo(composer.left + composer.right, 0);
+  expect(composer.top - jumpRect.bottom).toBeGreaterThan(10);
+  expectTouchCorners(jump.element(), 44, 44);
 
   for (const [buttonName, panelName] of [
     ["Agents and sessions", "Agents"],
@@ -676,9 +681,24 @@ it.each(["light", "dark"])(
     const src = `data:image/svg+xml,${encodeURIComponent(imageBytes)}`;
     render(<ImageLightbox src={src} alt={imageName} onClose={noop} />);
     const dialog = page.getByRole("dialog", { name: imageName });
+    await expect.element(dialog.getByRole("img")).toBeVisible();
     const img = dialog.getByRole("img").element() as HTMLImageElement;
     await img.decode();
+    const dock = dialog.getByRole("group").element();
+    const dockStyle = getComputedStyle(dock);
+    expect(dockStyle.backdropFilter).not.toBe("none");
+    for (const control of dock.querySelectorAll("a,button")) {
+      expect(hits(control)).toBe(true);
+      expect(box(control).height).toBeGreaterThanOrEqual(44);
+      expect(
+        paintedContrast(getComputedStyle(control).color, [
+          theme === "light" ? "black" : "white",
+          dockStyle.backgroundColor,
+        ]),
+      ).toBeGreaterThanOrEqual(4.5);
+    }
     const frame = box(img);
+    expect(frame.bottom).toBeLessThan(box(dock).top);
     expect(frame.width).toBeGreaterThan(0);
     expect(frame.width).toBeLessThan(innerWidth);
     expect((frame.left + frame.right) / 2).toBeCloseTo(innerWidth / 2, 0);
@@ -692,6 +712,187 @@ it.each(["light", "dark"])(
     expect(paintedContrast(title, [behind, overlay])).toBeGreaterThanOrEqual(4.5);
     expect(hits(button("Close", dialog).element())).toBe(true);
     expectNoHorizontalOverflow(0, dialog.element());
+  },
+);
+
+it("enlarges small Graphviz drawings without distorting or changing the inline diagram", async () => {
+  await themedViewport(390, 800, "dark");
+  await emulateMotion("reduce");
+  const { container } = render(<MdBlock>{fence("dot", "digraph { a -> b }")}</MdBlock>);
+  await button("Preview diagram").click();
+  const svg = await renderedDiagram(container);
+  const before = box(svg);
+  await button("Enlarge diagram").click();
+  const image = page.getByRole("dialog").getByRole("img");
+  await expect.element(image).toBeVisible();
+  const frame = box(image.element());
+  expect(frame.width).toBeGreaterThan(before.width);
+  expect(frame.height).toBeGreaterThan(before.height);
+  expect(frame.width / frame.height).toBeCloseTo(before.width / before.height, 1);
+  await escape();
+  expect(box(svg).height).toBe(before.height);
+});
+
+it("keeps wrapped tool output clear of Copy after scrolling within the block", async () => {
+  await themedViewport(390, 800, "light");
+  touch = true;
+  await emulateTouch(true);
+  const { container } = render(
+    <div className="event-content">
+      <MdBlock>{fence("text", "x".repeat(3500))}</MdBlock>
+    </div>,
+  );
+  const output = get("pre", container);
+  output.scrollTop = 150;
+  expect(output.scrollTop).toBeGreaterThan(0);
+  const mark = box(button("Copy").element());
+  const lines = [...contentsRange(get("code", output)).getClientRects()].filter(
+    (line) => line.top < mark.bottom && line.bottom > mark.top,
+  );
+  expect(lines.length).toBeGreaterThan(0);
+  for (const line of lines) expect(line.right).toBeLessThan(mark.left);
+});
+
+it("keeps the preview in front of Files through zoom, reset and Escape", async () => {
+  await themedViewport(1280, 800, "dark");
+  await emulateMotion("reduce");
+  function Files() {
+    const [open, setOpen] = useState(true);
+    return (
+      open && (
+        <SidePanel
+          title="Files"
+          maximized={false}
+          width={null}
+          onWidth={noop}
+          onMaximize={noop}
+          onClose={() => setOpen(false)}
+        >
+          <MdBlock>{`![Drawing](data:image/svg+xml,${encodeURIComponent(imageBytes)})`}</MdBlock>
+        </SidePanel>
+      )
+    );
+  }
+  render(<Files />);
+  const opener = button("Drawing");
+  await opener.click();
+  const modal = page.getByRole("dialog");
+  await expect.element(modal).toHaveAttribute("aria-modal", "true");
+  expect(modal.element().closest("[data-ui-busy]")).toBeTruthy();
+  await button("Zoom in", modal).click();
+  await expect.element(button("Reset zoom", modal)).toHaveTextContent("125%");
+  await button("Reset zoom", modal).click();
+  await expect.element(button("Reset zoom", modal)).toHaveTextContent("100%");
+  await escape();
+  await expect.element(modal).not.toBeInTheDocument();
+  await focused(opener);
+  await escape();
+  await expect.element(page.getByRole("complementary")).not.toBeInTheDocument();
+});
+
+it("retains a usable original link when the browser cannot decode a preview", async () => {
+  await themedViewport(390, 800, "light");
+  const src = "data:image/png;base64,AAAA";
+  render(<MdBlock>{`![Broken](${src})`}</MdBlock>);
+  await expect.element(page.getByRole("img")).not.toBeInTheDocument();
+  await button(/Broken/).click();
+  const modal = page.getByRole("dialog");
+  await expect.element(button("Zoom in", modal)).toBeDisabled();
+  await expect.element(modal.getByRole("link", { name: "Download" })).toHaveAttribute("href", src);
+  await page.elementLocator(get(".lightbox-stage")).click();
+  await expect.element(modal).not.toBeInTheDocument();
+});
+
+it("zooms around the fingers, hands pinch off to bounded pan and dismisses only at fit", async () => {
+  await themedViewport(390, 800, "light");
+  await emulateMotion("reduce");
+  touch = true;
+  await emulateTouch(true);
+  const src = `data:image/svg+xml,${encodeURIComponent(imageBytes)}`;
+  function Viewer() {
+    const [open, setOpen] = useState(true);
+    return open && <ImageLightbox src={src} alt="Drawing" onClose={() => setOpen(false)} />;
+  }
+  render(<Viewer />);
+  const modal = page.getByRole("dialog");
+  const reset = button("Reset zoom", modal);
+  await expect.element(reset).toBeVisible();
+  const image = modal.getByRole("img").element() as HTMLImageElement;
+  await image.decode();
+  const initial = box(image);
+  const y = (initial.top + initial.bottom) / 2;
+  const frame = window.frameElement!.getBoundingClientRect();
+  const gesture = async (
+    type: "touchStart" | "touchMove" | "touchEnd",
+    points: number[][] = [],
+  ) => {
+    await cdp().send("Input.dispatchTouchEvent", {
+      type,
+      touchPoints: points.map(([id, x, top]) => ({
+        id,
+        x: frame.x + (x * frame.width) / innerWidth,
+        y: frame.y + (top * frame.height) / innerHeight,
+      })),
+    });
+  };
+  for (let i = 0; i < 2; i++) {
+    await gesture("touchStart", [[1, 130, y]]);
+    await gesture("touchEnd");
+  }
+  await expect.element(reset).toHaveTextContent("250%");
+  expect(box(image).left + box(image).right).toBeGreaterThan(innerWidth);
+  await reset.click();
+  await expect.element(reset).toHaveTextContent("100%");
+  await gesture("touchStart", [
+    [1, 150, y],
+    [2, 230, y],
+  ]);
+  await gesture("touchMove", [
+    [1, 60, y],
+    [2, 340, y],
+  ]);
+  await nextPaint();
+  expect(box(image).width).toBeGreaterThan(initial.width * 2);
+  // CDP lifts all fingers on touchEnd. Continue the pan with one new contact.
+  await gesture("touchEnd");
+  await gesture("touchStart", [[1, 90, y]]);
+  await gesture("touchMove", [[1, 370, y + 160]]);
+  await gesture("touchEnd");
+  await nextPaint();
+  expect(box(image).left).toBeLessThanOrEqual(initial.left + 1);
+  expect(box(image).right).toBeGreaterThanOrEqual(initial.right - 1);
+  await reset.click();
+  await expect.element(reset).toHaveTextContent("100%");
+  await gesture("touchStart", [[1, 190, y]]);
+  await gesture("touchMove", [[1, 190, y + 170]]);
+  await gesture("touchEnd");
+  await expect.element(modal).not.toBeInTheDocument();
+});
+
+it.each(["light", "dark"])(
+  "keeps dialog text legible over opposing wallpaper in %s",
+  async (theme) => {
+    await themedViewport(1280, 800, theme);
+    await emulateMotion("reduce");
+    render(
+      <ConfirmDialog title="Close" body="Close this workspace?" onClose={noop} onConfirm={noop} />,
+    );
+    const panel = page.getByRole("dialog").element();
+    try {
+      for (const level of ["", "airy", "standard", "focused"]) {
+        document.body.toggleAttribute("data-wallpaper", !!level);
+        document.body.dataset.glass = level;
+        const style = getComputedStyle(panel);
+        const ink = getComputedStyle(get(".dialog-body", panel)).color;
+        expect(style.backdropFilter).not.toBe("none");
+        expect(
+          paintedContrast(ink, [theme === "light" ? "black" : "white", style.backgroundColor]),
+        ).toBeGreaterThanOrEqual(4.5);
+      }
+    } finally {
+      delete document.body.dataset.wallpaper;
+      delete document.body.dataset.glass;
+    }
   },
 );
 
@@ -907,17 +1108,167 @@ it(
     expect(first.length).toBeGreaterThan(0);
     expect(markerIds(previews()[1]).filter((id) => first.includes(id))).toEqual([]);
     const height = previews()[0].offsetHeight;
+    await button("Enlarge diagram").first().click();
+    const modal = page.getByRole("dialog");
+    await expect.element(modal.getByRole("img")).toBeVisible();
+    const drawing = modal.getByRole("img").element() as HTMLImageElement;
+    await drawing.decode();
+    const vb = previews()[0].querySelector("svg")!.viewBox.baseVal;
+    expect(box(drawing).width / box(drawing).height).toBeCloseTo(vb.width / vb.height, 1);
+    for (const id of first) expect(document.querySelectorAll(`#${CSS.escape(id)}`)).toHaveLength(1);
+    await escape();
+    await expect.element(modal).not.toBeInTheDocument();
     for (const id of ["c", "d", "e", "f"]) {
       view.rerender(chat([id]));
       fireEvent.click(toggles().element());
       await expect.poll(() => previews().length).toBe(1);
     }
+    view.container.style.transform = "translateY(200vh)";
     view.rerender(chat(["a"], 300));
     expect(get(".diagram-reservation", view.container).offsetHeight).toBe(height);
     expect(get<HTMLPreElement>("pre", view.container).hidden).toBe(true);
+    await nextPaint();
+    expect(previews()).toHaveLength(0);
+    view.container.style.transform = "";
     await expect.poll(() => previews()[0]?.offsetHeight).toBe(height);
   },
 );
+
+it.each([320, 402])(
+  "keeps the phone agent identity and picker values aligned and operable at %i",
+  async (width) => {
+    await themedViewport(width, 800, width === 320 ? "light" : "dark");
+    await emulateMotion("reduce");
+    const model = "anthropic/claude-opus-5-5";
+    function Panel() {
+      const [effort, setEffort] = useState("");
+      const worker = workspace("worker", {
+        cwd: "/repo/checkouts/mobile",
+        agents: [
+          agent("a", {
+            name: "Shorekeeper",
+            model,
+            effort,
+            effortLevels: ["low", "high"],
+            context: { tokens: 207000, window: 828000 },
+          }),
+        ],
+        projectLink: { projectId: "p", role: "worker" },
+      });
+      return (
+        <SidePanel
+          title="Agents"
+          subtitle={longText}
+          maximized={false}
+          width={null}
+          onWidth={noop}
+          onMaximize={noop}
+          onClose={noop}
+        >
+          <AgentsPanel
+            overview={width === 320}
+            sessions={[worker]}
+            project={undefined}
+            activeWsId={worker.id}
+            connected
+            models={[
+              { id: model, label: "Opus", backend: "pi", defaultEffort: "medium" },
+              { id: "anthropic/claude-fable-5-1", label: "Fable", backend: "pi" },
+            ]}
+            actions={agentsActions(
+              { onSetEffort: (_workspace, _agent, level) => setEffort(level) },
+              () => noop,
+            )}
+          />
+        </SidePanel>
+      );
+    }
+    const { container } = render(<Panel />);
+    if (width === 320) await button(/^Unfold /).click();
+    await document.fonts.ready;
+    const avatar = get(".agent-avatar", container);
+    const name = get(".ap-agent-name", container);
+    const [modelSelect, effortSelect] = container.querySelectorAll("select");
+    const [modelText, effortText] = container.querySelectorAll<HTMLElement>(".ap-choice-label");
+    const more = button("Actions for Shorekeeper").element();
+    const middle = (el: Element) => box(el).top + box(el).height / 2;
+    expect(Math.abs(middle(avatar) - middle(name))).toBeLessThan(2);
+    expect(box(modelText).left).toBeCloseTo(box(name).left, 0);
+    expect(box(modelText).top).toBeGreaterThan(box(name).bottom);
+    if (width === 402)
+      expect(box(effortText).bottom).toBeLessThan(box(button("mobile").element()).top);
+    expect(box(modelSelect).right).toBeLessThanOrEqual(box(effortSelect).left);
+    for (const control of [modelSelect, effortSelect, more]) {
+      expectTouchCorners(control, 44, 44);
+    }
+    expectNoHorizontalOverflow(1, get(".agents-panel"), get(".ap-meta"), effortText);
+    fireEvent.change(effortSelect, { target: { value: "low" } });
+    expect(effortText.textContent).toBe(effortSelect.selectedOptions[0].textContent);
+    await button("Actions for Shorekeeper").click();
+    await expect.element(button("Clear Shorekeeper's context")).toHaveFocus();
+  },
+);
+
+it("reveals long checkout paths and branches without displacing phone session actions", async () => {
+  await themedViewport(320, 920, "dark");
+  await emulateMotion("reduce");
+  const name = "repo-" + "long-".repeat(20) + "checkout";
+  const cwd = "/worktrees/" + name;
+  const branch = "feat/" + "long-name-".repeat(18) + "mobile";
+  const worker = workspace("worker", {
+    cwd,
+    agents: [agent("one"), agent("two"), agent("three")],
+    git: { branch, dirty: 7, ahead: 0, behind: 0 },
+    projectLink: { projectId: "p", role: "worker" },
+  });
+  const { container } = render(
+    <SidePanel
+      title="Agents"
+      maximized={false}
+      width={null}
+      onWidth={noop}
+      onMaximize={noop}
+      onClose={noop}
+    >
+      <AgentsPanel
+        sessions={[worker]}
+        project={undefined}
+        activeWsId={worker.id}
+        connected
+        models={[]}
+        actions={agentsActions({}, () => noop)}
+      />
+    </SidePanel>,
+  );
+  await document.fonts.ready;
+  const directory = button(name);
+  const reporting = button("Reports to lead");
+  const archive = button("Archive");
+  await expect.element(directory).toHaveAttribute("aria-expanded", "false");
+  await expect.element(button("Copy path")).not.toBeInTheDocument();
+  for (const action of [directory, reporting, archive]) expect(hits(action.element())).toBe(true);
+  await directory.click();
+  await expect.element(page.getByText(cwd, { exact: true })).toBeVisible();
+  await expect.element(page.getByText(branch, { exact: true })).toBeVisible();
+  for (const action of [directory, reporting, archive, button("Copy path"), button("Copy branch")])
+    expect(hits(action.element())).toBe(true);
+  expectNoHorizontalOverflow(
+    0,
+    get(".side-panel-body", container),
+    get(".ap-session-foot", container),
+  );
+  await directory.click();
+  await expect.element(directory).toHaveAttribute("aria-expanded", "false");
+  expect(hits(reporting.element())).toBe(true);
+  await page.viewport(844, 390);
+  await emulateMotion();
+  const body = get(".side-panel-body", container);
+  body.scrollTop = body.scrollHeight;
+  const atBottom = body.scrollTop;
+  await directory.click();
+  await expect.poll(() => body.scrollTop).toBeGreaterThan(atBottom);
+  await expect.poll(() => hits(button("Copy path").element())).toBe(true);
+});
 
 it("keeps model, effort and agent actions reachable at a narrow panel width", async () => {
   await themedViewport(1280, 840, "light");

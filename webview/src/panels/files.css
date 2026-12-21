@@ -41,7 +41,7 @@
     padding: 0 6px;
   }
 }
-/* Move the toolbar as a unit when the filename would become unreadable. */
+/* Keep path navigation beside the filename when file actions need another row. */
 .fp-file-bar {
   flex-wrap: wrap;
 }
@@ -414,13 +414,14 @@
 }
 @media (max-width: 768px), (max-height: 500px) {
   .fp-roots {
+    font-size: 16px;
     min-height: var(--hit-control);
   }
   .fp-btn:has(> .icon) {
     width: var(--hit-control);
   }
 
-  /* The 40px touch targets already separate adjacent glyphs. Reserve a
+  /* The touch targets already separate adjacent glyphs. Reserve a
      parent button and a readable filename before moving the actions below. */
   .fp-file-bar .fp-actions {
     gap: 0;

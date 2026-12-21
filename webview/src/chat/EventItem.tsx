@@ -1,6 +1,6 @@
 import { chipClassFor, chipLabelFor, isRunningTool } from "./toolPresentation";
 import { useElapsed } from "./TurnStatus";
-import { createContext, memo, useCallback, useContext, useEffect, useRef } from "react";
+import { Fragment, createContext, memo, useCallback, useContext, useEffect, useRef } from "react";
 import { type StreamEvent } from "../domain/client";
 import { toolNameOf, toolSummary } from "../state/stream";
 import { CopyButton } from "../ui/CopyButton";
@@ -57,6 +57,16 @@ function viewImagePathOf(ev: StreamEvent): string {
   return inner.endsWith("`") ? inner.slice(0, -1) : inner;
 }
 
+function formatWrappableSummary(text: string) {
+  if (!text.includes("/")) return text;
+  return text.split(/(?<=\/)/).map((part, index) => (
+    <Fragment key={index}>
+      {part}
+      {part.endsWith("/") && <wbr />}
+    </Fragment>
+  ));
+}
+
 function ViewImagePath({
   path,
   truncated,
@@ -88,10 +98,10 @@ function ViewImagePath({
     open(path);
   }, [open, openFile, path, truncated]);
 
-  if (!openFile || !path) return <code>{path}</code>;
+  if (!openFile || !path) return <code>{formatWrappableSummary(path)}</code>;
   return (
     <FileRefCode target={path} title="Open image in Files" onOpen={open}>
-      {path}
+      {formatWrappableSummary(path)}
     </FileRefCode>
   );
 }
@@ -289,7 +299,7 @@ export const EventItem = memo(function EventItem({
           {toolName === "ViewImage" ? (
             <ViewImagePath path={summary} truncated={summaryCut} onLoadDetails={onLoadDetails} />
           ) : (
-            <code>{summary}</code>
+            <code>{formatWrappableSummary(summary)}</code>
           )}
         </div>
       )}

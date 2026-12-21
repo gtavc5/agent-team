@@ -1,10 +1,9 @@
 .code-block--diagram {
   position: relative;
-  --diagram-action-width: 27px;
   --diagram-action-gap: 4px;
   --diagram-action-inset: 6px;
   --diagram-status-end: calc(
-    2 * var(--diagram-action-width) + 2 * var(--diagram-action-gap) + var(--diagram-action-inset)
+    2 * var(--code-action-width) + 2 * var(--diagram-action-gap) + var(--diagram-action-inset)
   );
   & > pre[hidden] {
     display: none;
@@ -17,9 +16,12 @@
   & .copy-btn {
     position: static;
     flex: none;
-    width: var(--diagram-action-width);
     margin: 0;
   }
+}
+button.diagram-preview {
+  width: 100%;
+  cursor: zoom-in;
 }
 .diagram-preview {
   max-width: 100%;
@@ -86,7 +88,6 @@
 
 @media (hover: none) {
   .code-block--diagram.code-block {
-    --diagram-action-width: 28px;
     --diagram-action-gap: 10px;
     --diagram-action-inset: var(--code-copy-inset, 9px);
     --code-copy-end: calc(var(--diagram-status-end) + 1px);

@@ -1,5 +1,5 @@
 import { imageDownloadLink } from "../ui/downloadUrl";
-import { ImageLightbox } from "./ImageLightbox";
+import { ImageLightbox, PreviewImage } from "./ImageLightbox";
 import {
   Fragment,
   createContext,
@@ -86,7 +86,7 @@ function DiagramCodeBlock({
   const view = useDiagramPreview(language, textOf(children).replace(/\r?\n$/, ""), slot, offset);
   return (
     <>
-      <div className="code-block code-block--diagram">
+      <div ref={view.block} className="code-block code-block--diagram">
         <DiagramPreview {...view} copy={<CopyButton text={() => copyCode(pre.current)} />} />
         <pre {...rest} ref={pre} hidden={!!(view.display || view.box)}>
           {children}
@@ -680,7 +680,7 @@ function remarkWorkerReport(prefix: string) {
 function MarkdownImage({ node: _node, src, alt, ...rest }: ComponentProps<"img"> & ExtraProps) {
   const inLink = useContext(InLink);
   const [open, setOpen] = useState(false);
-  const image = <img {...rest} src={src} alt={alt} />;
+  const image = <PreviewImage {...rest} src={src} alt={alt} />;
   if (inLink || typeof src !== "string" || !src) return image;
   return (
     <>

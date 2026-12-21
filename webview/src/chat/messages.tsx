@@ -8,7 +8,7 @@ import {
 } from "../domain/client";
 import { AttachmentChip } from "../ui/AttachmentChip";
 import { copySelectionAsMarkdown } from "../ui/clipboard";
-import { ImageLightbox } from "./ImageLightbox";
+import { ImageLightbox, PreviewImage } from "./ImageLightbox";
 import { formatFullDateTime, formatMessageTime } from "../ui/format";
 import { isImageAvatar } from "../workspace/avatar";
 import { AgentHeading, MessageStatus, ReplyAvatar } from "./AgentMessageHeader";
@@ -47,7 +47,7 @@ function MessageImages({ images }: { images: NonNullable<Message["images"]> }) {
             aria-label={img.name ? undefined : "Preview image"}
             onClick={() => setActive(img)}
           >
-            <img src={img.url} alt={img.name} />
+            <PreviewImage src={img.url} alt={img.name} />
           </button>
         ) : (
           <img key={i} src={img.url} alt={img.name} />

@@ -8,6 +8,7 @@ import {
   cleanupSocketApp,
   emulateMotion,
   expectNoHorizontalOverflow,
+  expectTouchCorners,
   get,
   hits,
   mountSocketApp,
@@ -169,6 +170,7 @@ it.each([
 ] as const)("reserves a complete status after long project names at %i", async (width, theme) => {
   await themedViewport(width, 820, theme);
   const chip = openLead();
+  expectTouchCorners(chip, 44, 44);
   const status = get(".agents-chip-status");
   expect(status.textContent).toBe("Ready");
   expect(box(status).right).toBeLessThan(box(chip).right);

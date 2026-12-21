@@ -386,6 +386,12 @@
   border-radius: var(--radius-sm);
   cursor: pointer;
 }
+@media (max-width: 768px), (max-height: 500px) {
+  .fp-viewport {
+    min-height: var(--hit-control);
+    font-size: 16px;
+  }
+}
 .fp-viewport:hover {
   color: var(--text-primary);
   border-color: var(--accent);

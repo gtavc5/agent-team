@@ -10,6 +10,7 @@ import {
   type CSSProperties,
   type ReactNode,
 } from "react";
+import { ImageLightbox } from "./ImageLightbox";
 import { Icon } from "../ui/Icon";
 import { telemetryTarget } from "../ui/telemetryEvents";
 import { DiagramCache, DiagramCacheContext, type DiagramAnswer } from "./diagramCache";
@@ -37,6 +38,7 @@ export function useDiagramPreview(
   const [theme, setTheme] = useState(currentTheme);
   const [answer, setAnswer] = useState<{ key: string; value: DiagramAnswer }>();
   const prior = useRef<{ source: string; theme: DiagramTheme; svg: string } | null>(null);
+  const block = useRef<HTMLDivElement>(null);
   const requestKey = useRef<string | null>(null);
   const open = requested === source;
   const key = useMemo(
@@ -76,8 +78,24 @@ export function useDiagramPreview(
     if (requestKey.current && (!open || requestKey.current !== key))
       cache.abandon(requestKey.current);
     requestKey.current = open ? key : null;
-    if (open && !hit && !current)
-      return cache.request(key, { source, language, theme }, (value) => setAnswer({ key, value }));
+    if (!open || hit || current) return;
+    const render = () =>
+      cache.request(key, { source, language, theme }, (value) => setAnswer({ key, value }));
+    if (language !== "mermaid" || !block.current || typeof IntersectionObserver === "undefined")
+      return render();
+    // Remembered previews can remount far outside the reader's viewport.
+    let unsubscribe: (() => void) | undefined;
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) {
+        observer.disconnect();
+        unsubscribe = render();
+      }
+    });
+    observer.observe(block.current);
+    return () => {
+      observer.disconnect();
+      unsubscribe?.();
+    };
   }, [cache, current, hit, key, language, open, source, theme]);
   useLayoutEffect(() => {
     if (requested !== null && !open) {
@@ -95,7 +113,7 @@ export function useDiagramPreview(
     }
     setRequested(open ? null : source);
   };
-  return { open, toggle, display, box, error, language };
+  return { block, open, toggle, display, box, error, language };
 }
 
 export function DiagramPreview({
@@ -107,6 +125,16 @@ export function DiagramPreview({
   language,
   copy,
 }: ReturnType<typeof useDiagramPreview> & { copy: ReactNode }) {
+  const [expanded, setExpanded] = useState<{ url: string; width?: string }>();
+  // An image document has its own ID namespace, including all marker/defs
+  // references. The sanitizer already derives intrinsic dimensions from viewBox.
+  useEffect(
+    () => () => {
+      if (expanded) URL.revokeObjectURL(expanded.url);
+    },
+    [expanded],
+  );
+  const markup = useMemo(() => ({ __html: display?.svg ?? "" }), [display?.svg]);
   const label = open ? "Show code" : "Preview diagram";
   const loading = open && !display && !error;
   return (
@@ -141,11 +169,31 @@ export function DiagramPreview({
         />
       )}
       {display && (
-        <div
+        <button
+          type="button"
           className={`diagram-preview diagram-preview--${language}`}
           data-theme={display.theme}
-          aria-label="Diagram preview"
-          dangerouslySetInnerHTML={{ __html: display.svg }}
+          aria-label="Enlarge diagram"
+          onClick={(event) => {
+            const view = event.currentTarget.querySelector("svg")?.viewBox.baseVal;
+            const url = URL.createObjectURL(new Blob([display.svg], { type: "image/svg+xml" }));
+            // Fit both stage axes and cap enlargement of small vector drawings.
+            const width =
+              view && view.width > 0 && view.height > 0
+                ? `min(100%, ${view.width * 2.5}px, ${(100 * view.width) / view.height}cqh)`
+                : undefined;
+            setExpanded({ url, width });
+          }}
+          dangerouslySetInnerHTML={markup}
+        />
+      )}
+      {expanded && (
+        <ImageLightbox
+          src={expanded.url}
+          diagramWidth={expanded.width}
+          alt="Diagram preview"
+          suggestedName={`${language}.svg`}
+          onClose={() => setExpanded(undefined)}
         />
       )}
     </>

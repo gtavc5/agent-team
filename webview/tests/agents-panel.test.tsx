@@ -53,6 +53,10 @@ describe("AgentsPanel", () => {
     const { container } = renderAgents([lead, w1, w2], { project, activeWsId: w1.id });
     const modules = container.querySelector<HTMLElement>('[aria-label="modules"]')!;
     expect(scopeSummary([lead, w1, w2], project)).toBe("clice — 2 sessions, 1 working");
+    const checkout = within(modules).getByRole("button", { name: "w1" });
+    expect(checkout.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(checkout);
+    expect(checkout.getAttribute("aria-expanded")).toBe("true");
     for (const text of [
       "feat/modules",
       "2 changed",

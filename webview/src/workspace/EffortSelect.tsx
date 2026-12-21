@@ -16,6 +16,10 @@ export function effortOf(
   };
 }
 
+export function defaultEffortLabel(fallback?: string) {
+  return fallback ? `default (${fallback})` : "default";
+}
+
 // Effort levels, "" for the model's default (`fallback`, when known): always
 // for a new agent, for a running one only while none is set (set_effort moves
 // between levels, not back to none). Nothing when there are no levels.
@@ -48,9 +52,7 @@ export function EffortSelect({
       value={value}
       onChange={(e) => onChange(e.target.value)}
     >
-      {(fresh || !value) && (
-        <option value="">{fallback ? `default (${fallback})` : "default"}</option>
-      )}
+      {(fresh || !value) && <option value="">{defaultEffortLabel(fallback)}</option>}
       {/* A level saved before the model's list lost it still shows as it is. */}
       {[...(value && !levels.includes(value) ? [value] : []), ...levels].map((l) => (
         <option key={l} value={l}>

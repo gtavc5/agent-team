@@ -7,15 +7,17 @@
 }
 .jump-latest {
   z-index: var(--z-float);
-  justify-self: end;
+  justify-self: center;
   pointer-events: auto;
   display: grid;
   place-items: center;
   width: 46px;
   height: 28px;
-  border: 1px solid var(--island-border);
+  background: var(--overlay-fill);
+  backdrop-filter: var(--overlay-filter);
+  border: var(--overlay-edge);
+  box-shadow: var(--island-shadow);
   border-radius: 999px;
-  background: var(--bg-elevated);
   color: var(--text-primary);
   & .icon {
     stroke-width: 1.8;
@@ -24,8 +26,7 @@
   &:hover .icon {
     translate: 0 1px;
   }
-  box-shadow: var(--shadow-small);
-  transform-origin: bottom right;
+  transform-origin: bottom center;
   transition:
     opacity var(--motion-popup) var(--ease-out),
     scale var(--motion-popup) var(--ease-out),
@@ -33,7 +34,7 @@
     border-color var(--motion-fast) var(--ease-out);
   @starting-style {
     opacity: 0;
-    scale: 0.95;
+    scale: 0.97;
   }
   &:hover {
     background: color-mix(in srgb, var(--accent) 8%, var(--bg-elevated));
@@ -157,21 +158,24 @@
 
 /* Composer popovers bloom from their trigger edge without shifting layout. */
 :is(.stop-actions, .schedule-popover, .command-popup, .mention-popup) {
-  background: var(--bg-elevated);
-  border: 1px solid var(--border-strong);
+  background: var(--overlay-fill);
+  backdrop-filter: var(--overlay-filter);
+  border: var(--overlay-edge);
+  box-shadow: var(--island-shadow);
   border-radius: var(--popup-radius);
   padding: var(--popup-inset);
-  box-shadow: var(--shadow-elevated);
+}
+:is(.stop-popover, .schedule-popover, .command-popup, .mention-popup) {
+  --exit-y: 5px;
+  transform-origin: bottom right;
   transition:
     opacity var(--motion-popup) var(--ease-out),
+    scale var(--motion-popup) var(--ease-out),
     translate var(--motion-popup) var(--ease-out);
   @starting-style {
     opacity: 0;
-  }
-}
-:is(.schedule-popover, .command-popup, .mention-popup) {
-  @starting-style {
-    translate: 0 4px;
+    scale: 0.97;
+    translate: 0 var(--exit-y);
   }
 }
 .stop-actions {
@@ -211,16 +215,16 @@
 .input-row .composer-schedule-trigger {
   gap: 4px;
   padding: 0 8px;
-  color: var(--purple);
-  background: var(--purple-soft);
-  border: 1px solid color-mix(in srgb, var(--purple) 28%, transparent);
+  color: var(--accent-action-text);
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent-action-text) 28%, transparent);
   font-size: var(--fs-meta);
   font-variant-numeric: tabular-nums;
   max-width: 100%;
   overflow: hidden;
   &:is(:hover, [aria-expanded="true"]) {
-    background: color-mix(in srgb, var(--purple) 16%, transparent);
-    border-color: color-mix(in srgb, var(--purple) 45%, transparent);
+    background: color-mix(in srgb, var(--accent-action-text) 16%, transparent);
+    border-color: color-mix(in srgb, var(--accent-action-text) 45%, transparent);
   }
   &.has-missed {
     color: var(--error);
@@ -315,6 +319,9 @@
 }
 .composer-overlays {
   bottom: calc(100% + 8px);
+  &:has(.jump-latest) {
+    bottom: calc(100% + 15px);
+  }
 }
 .toasts {
   display: contents;
@@ -587,9 +594,9 @@
   .input-area {
     --composer-radius: 13px;
     --composer-inset: 4px;
-    --composer-control: 32px;
+    --composer-control: 36px;
   }
-  /* Fill the gaps around the slim marks with non-overlapping 40px touch targets. */
+  /* Fill the gaps around the slim marks with non-overlapping 44px touch targets. */
   .input-row {
     gap: 9px;
     & :is(.btn-primary-slot, .btn-attach, .btn-schedule, .btn-abort, .composer-schedule-trigger) {
@@ -603,11 +610,10 @@
   }
   .jump-latest {
     position: relative;
-    height: 32px;
     &::after {
       content: "";
       position: absolute;
-      inset: -4px 0;
+      inset: -9px -1px;
     }
   }
   .mention-popup.aside-model-popup {
@@ -649,7 +655,7 @@
     max-width: min(120px, 34%);
   }
   .schedule-actions .btn-inline {
-    min-height: 40px;
+    min-height: var(--hit-control);
   }
   .image-preview-strip {
     flex-wrap: nowrap;
