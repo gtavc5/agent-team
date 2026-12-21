@@ -12,7 +12,10 @@ const releaseMarker = (name) => ({
       if (errors.length) built.delete(name);
       else built.add(name);
       // Both the server and standalone ESM bundles must be present.
-      if (built.size === 3) fs.writeFileSync(path.join(outdir, "instance-layout-v1"), "");
+      if (built.size === 3) {
+        fs.writeFileSync(path.join(outdir, "ui-release-v1"), "");
+        fs.writeFileSync(path.join(outdir, "instance-layout-v1"), "");
+      }
     });
   },
 });

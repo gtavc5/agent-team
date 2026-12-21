@@ -35,6 +35,7 @@ export const HIDDEN_FLUSH_MS = 1_000;
 export interface ClientState {
   connected: boolean;
   snapshotReady: boolean;
+  buildId?: string;
   connectionEpoch: number;
   lastError: string | null;
   workspaces: Workspace[];
@@ -958,6 +959,7 @@ export class ClientStore {
       issues: msg.issues ?? {},
       quota: msg.quota ?? null,
       snapshotReady: true,
+      buildId: msg.buildId,
     });
   }
 

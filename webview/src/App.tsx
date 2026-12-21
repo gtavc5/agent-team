@@ -31,6 +31,7 @@ import {
   useServerClient,
   useServerSelector,
 } from "./state/serverContext";
+import { UiBuildProvider } from "./state/uiBuilds";
 import { recordTelemetry } from "./ui/telemetry";
 import { recordTelemetryEvent } from "./ui/telemetryEvents";
 import { useMedia } from "./ui/useMedia";
@@ -103,6 +104,8 @@ const ToastHost = memo(function ToastHost({
 });
 
 const NOOP_SHELL_ACTIONS: WorkspaceShellActions = {
+  pendingWork: () => null,
+  reading: () => false,
   saveReadingPosition: () => {},
   forgetReadingPosition: () => {},
   startJump: () => {},
@@ -413,7 +416,7 @@ function AppShell() {
 
   const toasts = <ToastHost notice={notice} onClearNotice={clearNotice} />;
 
-  return (
+  const shell = (
     <SessionLinksProvider>
       <ErrorAutoClear />
       <div
@@ -532,6 +535,13 @@ function AppShell() {
         />
       </div>
     </SessionLinksProvider>
+  );
+  return import.meta.env.DEV ? (
+    shell
+  ) : (
+    <UiBuildProvider work={shellActionsRef} workspace={activeWsId}>
+      {shell}
+    </UiBuildProvider>
   );
 }
 

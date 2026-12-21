@@ -7,7 +7,8 @@ async function appWindows() {
     return (
       client.frameType !== "nested" &&
       url.origin === root.origin &&
-      (url.pathname === root.pathname || url.pathname === root.pathname + "index.html")
+      url.pathname.startsWith(root.pathname) &&
+      /^(?:preview\/[0-9a-f]{8}\/)?(?:index\.html)?$/.test(url.pathname.slice(root.pathname.length))
     );
   });
 }

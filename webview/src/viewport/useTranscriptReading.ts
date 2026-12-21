@@ -95,6 +95,7 @@ export function useTranscriptReading(
     following: snapshot.following,
     isFollowingTail: reader.isFollowingTail,
     latestVisible: snapshot.latestVisible,
+    pendingJump: !!snapshot.pendingJump,
     highlightMsgId: snapshot.highlightMsgId,
     highlightAsideMsgId: snapshot.highlightAsideMsgId,
     onStartingRow: reader.onStartingRow,

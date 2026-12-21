@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import type { SystemStatus } from "../domain/client";
 import { formatBytes } from "../ui/format";
 import { Icon } from "../ui/Icon";
+import { Previews } from "./Previews";
 import { Appearance } from "./Appearance";
 import { SidebarDisclosure } from "./SidebarDisclosure";
 import { quotaTone } from "./quota";
@@ -274,6 +275,7 @@ export function SidebarDebug({
         role="group"
         aria-label="Debug tools"
       >
+        <Previews sidebarOpen={sidebarOpen} />
         {status && (
           <span
             key={status.source}

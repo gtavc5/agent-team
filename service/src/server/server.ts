@@ -35,6 +35,7 @@ import { AsideHub } from "./aside-hub";
 import { DeployControl, type DeployTarget } from "./deploy-control";
 import { serviceReport } from "./diagnostics";
 import { HttpHandler } from "./http";
+import { Previews } from "./http/previews";
 import { ModelCatalog, type ModelDiscoverySnapshot } from "./model-discovery";
 import { ServerQuotaService } from "./quota-service";
 import { RateLimitRetryScheduler } from "./retry-scheduler";
@@ -90,7 +91,13 @@ export class Server {
   private readonly transcript: TranscriptWire;
   private readonly schedules: ScheduleStore;
 
-  constructor(port: number, baseDir: string, webDir: string, deployTarget?: DeployTarget) {
+  constructor(
+    port: number,
+    baseDir: string,
+    webDir: string,
+    deployTarget?: DeployTarget,
+    repoDir = deployTarget?.installedRepoDir,
+  ) {
     const layout = yaatLayout(baseDir);
     if (deployTarget) assertDeploySocketPath(yaatLayout(deployTarget.baseDir).deploySocketFile);
     this.config = loadConfig(baseDir);
@@ -347,11 +354,19 @@ export class Server {
         }
         return windows;
       },
+      new Previews(repoDir),
+      () =>
+        Array.from(this.registry.roots(), (w) => ({
+          id: w.id,
+          cwd: w.cwd,
+          hostId: w.hostId,
+          archived: w.isArchived,
+        })),
     );
     this.httpServer = http.createServer((req, res) => this.http.handle(req, res));
     this.wss = new WebSocketServer({
       server: this.httpServer,
-      verifyClient: (info: { req: http.IncomingMessage }) => this.auth.isAuthenticated(info.req),
+      verifyClient: (info: { req: http.IncomingMessage }) => this.http.authorizeSocket(info.req),
       // History pages and stream events are highly repetitive JSON; deflate
       // cuts them several-fold, which matters most on mobile links.
       perMessageDeflate: { threshold: 1024 },

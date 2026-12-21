@@ -60,7 +60,7 @@ export async function startDemoFixture(prefix: string, prepare?: Prepare): Promi
     prepare?.(dir, seed);
     closeHistory(dir);
     process.env.AGENT_TEAM_HOST = "127.0.0.1";
-    server = new Server(0, dir, join(__dirname, "../../../dist/webview"));
+    server = new Server(0, dir, join(__dirname, "../../../dist/webview"), undefined, seed.repo);
     origin = `http://127.0.0.1:${await server.listening}`;
   } catch (error) {
     try {

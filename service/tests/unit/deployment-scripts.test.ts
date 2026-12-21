@@ -90,7 +90,7 @@ beforeEach(() => {
   mkdirSync(join(root, "scripts"), { recursive: true });
   for (const name of scriptNames) cpSync(join(scripts, name), join(root, "scripts", name));
   cpSync(join(scripts, "ops"), join(root, "scripts/ops"), { recursive: true });
-  for (const name of ["layout.ts", "host-paths.ts", "apfs-compress.ts"])
+  for (const name of ["layout.ts", "host-paths.ts", "apfs-compress.ts", "ui-release.ts"])
     seedFile(
       join(root, "service/src/storage", name),
       read(join(scripts, "../service/src/storage", name)),
@@ -738,7 +738,7 @@ printf '{"pid":%d,"bootId":"boot-%d","releaseId":"%s"}' $((1000 + n)) "$n" "$cur
 
   it("enforces clean scripts/ layout, zero Node warnings, universal --json, <=20-line human output, and argless status/cancel", () => {
     const repoRoot = resolve(scripts, "..");
-    expect(readdirSync(scripts).sort()).toEqual(["dev", "ops", ...scriptNames]);
+    expect(readdirSync(scripts).sort()).toEqual(["build-web.mjs", "dev", "ops", ...scriptNames]);
     for (const rel of [
       "package.json",
       "service/package.json",

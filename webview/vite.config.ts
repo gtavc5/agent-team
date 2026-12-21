@@ -6,6 +6,7 @@ import { bundleBudget } from "./vite.budget.ts";
 import { elkWorkerAlias } from "./vite.elk.ts";
 import { graphvizWasmAsset } from "./vite.graphviz.ts";
 
+const backend = `http://127.0.0.1:${process.env.AGENT_TEAM_PORT || 9800}`;
 const outDir = "../dist/webview";
 
 export default defineConfig({
@@ -31,6 +32,21 @@ export default defineConfig({
     })(),
   ],
   base: "./",
+  server: {
+    host: process.env.YAAT_UI_HOST || "127.0.0.1",
+    port: 5173,
+    proxy: {
+      "^/ws(?:\\?|$)": { target: backend, ws: true },
+      "^/api(?:/|$)": backend,
+      "^/html-preview/": backend,
+      "^/upload(?:\\?|$)": backend,
+      "^/uploads/": backend,
+      "^/avatars/": backend,
+      "^/login(?:\\?|$)": backend,
+      "^/debug/snapshot(?:\\?|$)": backend,
+    },
+  },
+
   // The KaTeX stylesheet and the renderer rehype-katex bundles must be one
   // version: npm installs a copy per dependent.
   resolve: { dedupe: ["katex"] },

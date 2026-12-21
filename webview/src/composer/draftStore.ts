@@ -228,6 +228,7 @@ export class ComposerDraftStore {
   private focusOnOpen: string | null = null;
   private visibleDraft = EMPTY_DRAFT;
   private snapshotTarget: ComposerDraftTarget | null = null;
+  private pendingCancellations = 0;
   private sending = false;
   private uploading = false;
   private snapshot: ComposerDraftSnapshot;
@@ -695,6 +696,18 @@ export class ComposerDraftStore {
     this.publishSnapshot();
   };
 
+  pendingWork(): "busy" | "draft" | null {
+    if (this.sending || this.uploading || this.invitingKey || this.pendingCancellations)
+      return "busy";
+    if (this.activeQuote || this.recoveredDrafts.size || this.textareaRef.current?.value)
+      return "draft";
+    for (const draft of this.drafts.values()) {
+      if (draft.text || draft.quote || draft.attachments.length) return "draft";
+    }
+    for (const picks of this.draftPicksByAnchor.values()) if (picks.length) return "draft";
+    return null;
+  }
+
   composerHasDraft = ({ workspaceId, key }: ComposerDraftTarget): boolean => {
     const draft = this.drafts.get(workspaceId);
     const scopedDraft = key !== workspaceId ? this.drafts.get(key) : undefined;
@@ -712,7 +725,9 @@ export class ComposerDraftStore {
     const { cancelQueued, showError, setNotice } = this.context;
     const authorized = this.captureDraft(wsId);
     const authorizedQuote = this.activeQuote;
+    this.pendingCancellations++;
     void cancelQueued(wsId, message.id).then((outcome) => {
+      this.pendingCancellations--;
       let cancelled: Message | undefined;
       if (outcome.kind === "cancelled") cancelled = outcome.message;
       else if (outcome.kind === "unknown") {

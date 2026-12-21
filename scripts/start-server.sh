@@ -17,7 +17,7 @@ if [ -e "$RELEASES/current" ] || [ -L "$RELEASES/current" ]; then
   [ "$(dirname "$RELEASE_DIR")" = "$RELEASES" ] && [[ "$(basename "$RELEASE_DIR")" =~ ^gen-[a-zA-Z0-9-]+$ ]] || {
     echo 'Invalid current release generation' >&2; exit 1;
   }
-  # Staged servers must serve their own immutable web assets.
+  # Staged servers must serve web assets from their own generation.
   unset AGENT_TEAM_WEB_DIR
 fi
 if [ ! -f "$RELEASE_DIR/server.js" ]; then

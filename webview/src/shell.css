@@ -585,3 +585,36 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
     display: none;
   }
 }
+.preview-chip {
+  grid-column: 3;
+  grid-row: 1;
+  flex: none;
+  font-size: var(--fs-meta);
+  font-weight: 500;
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  border-radius: 99px;
+  padding-inline: var(--space-2);
+  min-height: var(--hit-row);
+  &:hover {
+    background: var(--bg-hover);
+  }
+}
+.main-panel > .preview-chip {
+  align-self: flex-end;
+  margin: calc(var(--float-inset) + env(safe-area-inset-top))
+    calc(var(--float-inset) + env(safe-area-inset-right));
+}
+@media (width > 768px) and (height > 500px) {
+  .chat-header:has(.preview-chip) {
+    grid-auto-columns: auto;
+    & .agents-chip {
+      grid-column: 4;
+    }
+  }
+}
+@media (max-width: 768px), (max-height: 500px) {
+  .preview-chip + .agents-chip {
+    max-width: 46%;
+  }
+}

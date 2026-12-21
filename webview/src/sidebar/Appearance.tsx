@@ -1,6 +1,6 @@
 import { WallpaperPeek } from "./WallpaperPeek";
-import { useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
-import { createPortal } from "react-dom";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { SidebarPopover } from "./SidebarPopover";
 import { formatSize } from "../ui/format";
 import { Icon } from "../ui/Icon";
 import { SegmentedControl } from "../ui/SegmentedControl";
@@ -189,78 +189,26 @@ export function Appearance({
   sidebarOpen: boolean;
 }) {
   const theme = useSyncExternalStore(controller.subscribe, controller.get);
-  const id = useId();
-  const [open, setOpen] = useState(false);
-  const trigger = useRef<HTMLButtonElement>(null);
-  const panel = useRef<HTMLElement>(null);
-  // Keep the top-layer popover attached to its trigger through keyboard collapse and resize.
-  useEffect(() => {
-    if (!open || !trigger.current) return;
-    const observer = new IntersectionObserver(([entry]) => {
-      if (!entry.isIntersecting) panel.current?.hidePopover();
-    });
-    observer.observe(trigger.current);
-    // Native Escape dismisses the popover. Keep any debug strip beneath it open.
-    const escape = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !event.isComposing) event.stopPropagation();
-    };
-    window.addEventListener("keydown", escape, true);
-    return () => {
-      observer.disconnect();
-      window.removeEventListener("keydown", escape, true);
-    };
-  }, [open]);
-  useEffect(() => {
-    if (!sidebarOpen) panel.current?.hidePopover();
-  }, [sidebarOpen]);
-
   return (
-    <>
-      <button
-        type="button"
-        ref={trigger}
-        title="Appearance"
-        aria-label="Appearance"
-        aria-expanded={open}
-        popoverTarget={id}
-      >
-        <Icon name={theme === "dark" ? "moon" : "sun"} />
-      </button>
-      {createPortal(
-        <section
-          id={id}
-          className="appearance-popover"
-          ref={panel}
-          popover="auto"
-          aria-label="Appearance"
-          onToggle={(event) => setOpen(event.newState === "open")}
-        >
-          <header>
-            <h2 title="Saved only in this browser">Appearance</h2>
-            <button
-              type="button"
-              aria-label="Close appearance"
-              popoverTarget={id}
-              popoverTargetAction="hide"
-            >
-              <Icon name="close" />
-            </button>
-          </header>
-          <div className="appearance-group">
-            <span>Theme</span>
-            <SegmentedControl
-              label="Theme"
-              value={theme}
-              options={themes}
-              onChange={(next) => {
-                if (controller.get() !== next) controller.toggle();
-              }}
-            />
-          </div>
-          <LocalWallpaper />
-        </section>,
-        document.body,
-      )}
-    </>
+    <SidebarPopover
+      label="Appearance"
+      icon={theme === "dark" ? "moon" : "sun"}
+      hint="Saved only in this browser"
+      sidebarOpen={sidebarOpen}
+      className="appearance-popover"
+    >
+      <div className="appearance-group">
+        <span>Theme</span>
+        <SegmentedControl
+          label="Theme"
+          value={theme}
+          options={themes}
+          onChange={(next) => {
+            if (controller.get() !== next) controller.toggle();
+          }}
+        />
+      </div>
+      <LocalWallpaper />
+    </SidebarPopover>
   );
 }

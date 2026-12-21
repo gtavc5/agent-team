@@ -1,3 +1,5 @@
+import { type UiWork } from "../state/uiBuilds";
+import { PreviewChip } from "./PreviewChip";
 import {
   memo,
   useCallback,
@@ -100,7 +102,7 @@ const MAX_EXPANDED_ASIDES = 256;
 
 export type SwitchAction = "workspace.switch" | "workspace.sidebar_switch" | null;
 
-export interface WorkspaceShellActions {
+export interface WorkspaceShellActions extends UiWork {
   saveReadingPosition: () => void;
   forgetReadingPosition: (id: string) => void;
   startJump: (wsId: string, msgId: string, fromSearch: boolean) => void;
@@ -469,6 +471,7 @@ export const WorkspaceView = memo(function WorkspaceView({
     following,
     isFollowingTail,
     latestVisible,
+    pendingJump,
     highlightMsgId,
     highlightAsideMsgId,
     onStartingRow,
@@ -784,6 +787,20 @@ export const WorkspaceView = memo(function WorkspaceView({
   });
 
   shellActionsRef.current = {
+    pendingWork: () => draftStore.pendingWork(),
+    reading: () => {
+      if (
+        openPanel ||
+        activeRawView ||
+        pendingJump ||
+        highlightMsgId ||
+        highlightAsideMsgId ||
+        (activeWs && !activeLoaded)
+      )
+        return true;
+      const el = messagesContainerRef.current;
+      return !!el && el.scrollHeight - el.clientHeight - el.scrollTop > 24;
+    },
     saveReadingPosition,
     forgetReadingPosition,
     startJump,
@@ -912,6 +929,7 @@ export const WorkspaceView = memo(function WorkspaceView({
                     </span>
                   );
                 })()}
+                <PreviewChip />
                 <button
                   className="agents-chip"
                   aria-label="Agents and sessions"
@@ -1333,6 +1351,7 @@ export const WorkspaceView = memo(function WorkspaceView({
           </>
         ) : (
           <>
+            <PreviewChip />
             <div className="empty-state">
               {!hasAnyWorkspaces
                 ? "No workspaces yet. Click + to create one."

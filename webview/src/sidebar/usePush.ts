@@ -1,3 +1,4 @@
+import { productionRoot } from "../ui/builds";
 import { useEffect, useRef, useState } from "react";
 
 export function pushGuidance() {
@@ -92,7 +93,11 @@ export function usePush(connected: boolean) {
     const id = latestAction.current;
     const init = async () => {
       // Prepare the worker and application key before the bell gesture, including on iOS.
-      await navigator.serviceWorker.register("./sw.js", { scope: "./", updateViaCache: "none" });
+      const root = productionRoot(location.href);
+      await navigator.serviceWorker.register(new URL("sw.js", root), {
+        scope: root.href,
+        updateViaCache: "none",
+      });
       const [reg, { publicKey }] = await Promise.all([
         navigator.serviceWorker.ready,
         api<{ publicKey: string }>("public-key"),

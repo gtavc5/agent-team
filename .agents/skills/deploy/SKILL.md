@@ -7,6 +7,8 @@ description: Build and verify YAAT safely; use the staged controller only for an
 
 Follow the verification and authorization rules in [AGENTS.md](../../../AGENTS.md) in your worktree. Never overwrite `dist/` in the installed checkout while it serves that directory. To run a second instance, use a separate build, port, and `AGENT_TEAM_BASE_DIR` with a scratch config.
 
+For a compatible webview-only update, `npm run build:ui` in the installed checkout is a live production publish and requires explicit authorization. It leaves the server running. Use `npm run preview:ui` only for trusted code because previews share production sessions and data. See [Live UI releases](../../../docs/ARCHITECTURE.md#live-ui-releases).
+
 ## CLI contract
 
 - **Pass `--json`** on every agent `./scripts/yaat-service.sh` command except `logs` (which rejects `--json`): `status`, `health`, `doctor`, `deploy-status`, `deploy-deferred`, `deploy`, `rollback`, `deploy-cancel`. Without `--json`, output is concise human prose (appropriate when handing a command off to a human shell).

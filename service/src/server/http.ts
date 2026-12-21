@@ -3,13 +3,19 @@ import { detectImageExt } from "../storage/image";
 import { json, readBody, readJson } from "./response";
 import { yaatLayout, ensurePrivateDir } from "../storage/layout";
 import { StreamSizeLimit, writeAtomicStream } from "../storage/atomic-write";
-import { promisify } from "node:util";
 import * as fs from "fs";
 import * as os from "os";
 import type * as http from "http";
 import * as path from "path";
 import { pipeline } from "stream";
-import * as zlib from "zlib";
+import { Assets, MIME, notFound } from "./http/assets";
+import {
+  Previews,
+  localRequest,
+  parseUiRoute,
+  matchWorkspacesToPreviews,
+  type WorkspaceMatchInfo,
+} from "./http/previews";
 import {
   ContextNotFoundError,
   parseContextItemRequest,
@@ -32,27 +38,6 @@ export interface ProjectPaths {
   root: string | null;
   notesDir: string;
 }
-
-const MIME: Record<string, string> = {
-  ".html": "text/html; charset=utf-8",
-  ".js": "application/javascript; charset=utf-8",
-  ".css": "text/css; charset=utf-8",
-  ".json": "application/json; charset=utf-8",
-  ".webmanifest": "application/manifest+json; charset=utf-8",
-  ".svg": "image/svg+xml",
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".gif": "image/gif",
-  ".webp": "image/webp",
-  ".ico": "image/x-icon",
-  ".woff": "font/woff",
-  ".woff2": "font/woff2",
-  ".ttf": "font/ttf",
-  ".wasm": "application/wasm",
-  ".pdf": "application/pdf",
-  ".bmp": "image/bmp",
-};
 
 type Disposition = "inline" | "attachment";
 
@@ -77,23 +62,16 @@ function contentDisposition(disposition: Disposition, filename: string): string 
   return `${disposition}; filename="${fallback}"; filename*=UTF-8''${encoded}`;
 }
 
-const gzip = promisify(zlib.gzip);
 const UPLOAD_LIMIT = 50 * 1024 * 1024;
 const SNAPSHOT_LIMIT = 8 * 1024 * 1024;
 const FILE_UPLOAD_PREFIX = "file-";
 
-const GZIP_EXTS = new Set([".js", ".css", ".html", ".json", ".svg", ".webmanifest", ".wasm"]);
-
-// Everything that is not the WebSocket: login, the app bundle, uploads,
-// file previews and layout debug snapshots.
+// HTTP routes and the shared session boundary for WebSocket upgrades.
 export class HttpHandler {
-  // Keep the in-flight promise so concurrent requests compress each asset version once.
-  private gzipCache = new Map<string, { mtimeMs: number; data: Promise<Buffer> }>();
-  private cachedBuildId: { mtimeMs: number; id: string } | null = null;
-
+  private readonly assets: Assets;
   constructor(
     private auth: Auth,
-    private webDir: string,
+    webDir: string,
     private uploadsDir: string,
     private baseDir: string,
     // A workspace's folder, for file paths relative to it.
@@ -108,9 +86,33 @@ export class HttpHandler {
     private push = new PushStore(baseDir),
     private contextWindowsOf: (workspaceId: string) => Record<string, number> | undefined = () =>
       undefined,
-  ) {}
+    private previews = new Previews(),
+    private workspacesOf: () => WorkspaceMatchInfo[] = () => [],
+  ) {
+    this.assets = new Assets(webDir);
+  }
+
+  buildId(): string {
+    return this.assets.release()?.buildId ?? String(process.pid);
+  }
+
+  authorizeSocket(req: http.IncomingMessage): boolean {
+    try {
+      // Previews share the production socket, never a worktree-specific endpoint.
+      return (
+        parseUiRoute(parseRequestTarget(req.url).pathname).id === null &&
+        this.auth.isAuthenticated(req)
+      );
+    } catch {
+      return false;
+    }
+  }
 
   handle(req: http.IncomingMessage, res: http.ServerResponse): void {
+    void this.route(req, res);
+  }
+
+  private async route(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     try {
       let requestTarget: ReturnType<typeof parseRequestTarget>;
       try {
@@ -123,18 +125,29 @@ export class HttpHandler {
         }
         throw e;
       }
-      const { url, pathname, requestPath } = requestTarget;
+      const { url, pathname: full, requestPath: raw } = requestTarget;
+      const { id, pathname } = parseUiRoute(full);
+      if (
+        (id !== null || raw.startsWith("/preview/")) &&
+        (raw !== full ||
+          /%2f/i.test(url.pathname) ||
+          id === null ||
+          !/^[a-f0-9]{8}$/.test(id) ||
+          !url.pathname.startsWith("/preview/" + id))
+      )
+        return notFound(res);
+      const requestPath = id === null ? raw : pathname;
+      const isEntry = pathname === "" || pathname === "/" || pathname === "/index.html";
 
       if (this.auth.enabled) {
         if (pathname === "/login") return this.auth.handleLogin(req, res);
         // Install metadata must be fetchable without a session: iOS reads the
         // manifest and icons when adding to the home screen.
         const publicAsset =
-          pathname === "/sw.js" ||
-          pathname === "/manifest.webmanifest" ||
-          pathname.startsWith("/icons/");
+          full === "/sw.js" || full === "/manifest.webmanifest" || full.startsWith("/icons/");
         if (!publicAsset && !this.auth.isAuthenticated(req)) {
           if (
+            (id !== null && !isEntry) ||
             pathname === "/api" ||
             pathname.startsWith("/api/") ||
             (req.method === "POST" && (pathname === "/upload" || pathname === "/debug/snapshot"))
@@ -143,15 +156,47 @@ export class HttpHandler {
           }
           // Resolve from the browser's encoded path, below any proxy mount prefix.
           const depth = url.pathname.slice(1).split("/").length - 1;
+          const login =
+            id === null ? "../".repeat(depth) + "login" : pathname ? "login" : id + "/login";
           res.statusCode = 302;
-          const ws = (pathname === "/" || pathname === "/index.html") && url.searchParams.get("ws");
-          res.setHeader(
-            "Location",
-            `${"../".repeat(depth)}login${ws ? `?ws=${encodeURIComponent(ws)}` : ""}`,
-          );
+          const ws = isEntry && url.searchParams.get("ws");
+          res.setHeader("Location", `${login}${ws ? `?ws=${encodeURIComponent(ws)}` : ""}`);
           res.end();
           return;
         }
+      }
+
+      const uiStatus = pathname === "/api/ui";
+      const allowPreviews = (uiStatus || id !== null) && (this.auth.enabled || localRequest(req));
+      if (id !== null && !allowPreviews)
+        return json(res, 403, { error: "Preview requires direct loopback or authentication" });
+      const targets = allowPreviews ? await this.previews.list(uiStatus ? null : id) : [];
+      const preview = targets.find((t) => t.info.id === id);
+      if (id !== null) {
+        if (!preview && !isEntry) return json(res, 404, { error: "Preview removed" });
+        if (!preview || !pathname) {
+          const dest = preview ? id + "/" : pathname ? "../../" : "../";
+          res.writeHead(302, { "Cache-Control": "no-store", Location: dest + url.search }).end();
+          return;
+        }
+      }
+      if (uiStatus) {
+        if (req.method !== "GET") return json(res, 405, { error: "Expected GET" });
+        const productionBuildId = this.assets.release()?.buildId;
+        if (!productionBuildId) return json(res, 503, { error: "UI release unavailable" });
+        const matched = matchWorkspacesToPreviews(targets, this.workspacesOf());
+        const previews = targets.map((t) => ({
+          ...t.info,
+          workspaceIds: matched.get(t.info.id) ?? [],
+        }));
+        return json(res, 200, {
+          productionBuildId,
+          current: previews.find((p) => p.id === id) ?? {
+            id: "production",
+            buildId: productionBuildId,
+          },
+          previews,
+        });
       }
 
       if (pathname.startsWith("/api/push/")) {
@@ -275,86 +320,47 @@ export class HttpHandler {
           name === ".."
         )
           return notFound(res);
-        return this.serveAvatar(name, res);
+        return this.serveAvatar(name, res, (preview?.release ?? this.assets.release())?.dir);
       }
 
-      const upload = pathname.startsWith("/uploads/");
-      if (upload && !/^\/uploads\/[\w-][\w.-]*$/.test(requestPath)) return notFound(res);
-      const root = upload ? this.uploadsDir : this.webDir;
-      const filePath = upload
-        ? pathname.slice("/uploads/".length)
-        : pathname === "/"
-          ? "/index.html"
-          : pathname;
-      const target = path.normalize(path.join(root, filePath));
-      if (!target.startsWith(root + path.sep) && target !== root) {
-        res.statusCode = 403;
-        res.end("Forbidden");
+      if (!pathname.startsWith("/uploads/")) {
+        if (preview) await preview.assets.serve(req, res, pathname, preview.release);
+        else await this.assets.serve(req, res, pathname);
         return;
       }
-      const stat = upload
-        ? fs.lstatSync(target, { throwIfNoEntry: false })
-        : fs.statSync(target, { throwIfNoEntry: false });
-      if (!stat?.isFile()) return notFound(res);
-      const extension = path.extname(target);
-      const ext = upload ? extension.toLowerCase() : extension;
+      if (!/^\/uploads\/[\w-][\w.-]*$/.test(requestPath)) return notFound(res);
+      const target = path.join(this.uploadsDir, pathname.slice("/uploads/".length));
+      if (!fs.lstatSync(target, { throwIfNoEntry: false })?.isFile()) return notFound(res);
+      const ext = path.extname(target).toLowerCase();
       const attachment =
-        upload &&
-        (path.basename(target).startsWith(FILE_UPLOAD_PREFIX) || !ALLOWED_UPLOAD_EXTS.has(ext));
+        path.basename(target).startsWith(FILE_UPLOAD_PREFIX) || !ALLOWED_UPLOAD_EXTS.has(ext);
       res.setHeader(
         "Content-Type",
         attachment ? "application/octet-stream" : (MIME[ext] ?? "application/octet-stream"),
       );
-      const isIndexHtml = !upload && (pathname === "/" || pathname === "/index.html");
-      if (upload) {
-        if (attachment || url.searchParams.get("download") === "1") {
-          const name = sanitizeFilename(url.searchParams.get("name") ?? "");
-          res.setHeader(
-            "Content-Disposition",
-            contentDisposition("attachment", name || path.basename(target)),
-          );
-          res.setHeader("Cache-Control", "no-store");
-        } else res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
-        // Uploads are user-controlled even when their ext is a raster image.
-        res.setHeader("Content-Security-Policy", "sandbox");
-        res.setHeader("X-Content-Type-Options", "nosniff");
-      } else if (pathname === "/sw.js") {
-        res.setHeader("Cache-Control", "no-cache");
-        res.setHeader("Service-Worker-Allowed", "./");
-      } else if (isIndexHtml || pathname === "/manifest.webmanifest") {
-        res.setHeader("Cache-Control", "no-cache");
-      } else if (pathname.startsWith("/assets/")) {
-        // Everything under assets/ is content-hashed by Vite (JS, CSS, fonts).
-        res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
-      } else if (pathname.startsWith("/icons/") || pathname.startsWith("/file-icons/")) {
-        // Not content-hashed, so not immutable; a day spares the home-screen
-        // app a re-download on every cold start.
-        res.setHeader("Cache-Control", "public, max-age=86400");
-      }
-      if (!upload && GZIP_EXTS.has(ext)) {
-        res.setHeader("Vary", "Accept-Encoding");
-        const encoding = negotiateEncoding(req.headers["accept-encoding"]);
-        if (!encoding) {
-          res.setHeader("Cache-Control", "no-store");
-          res.statusCode = 406;
-          res.end();
-          return;
-        }
-        if (encoding === "gzip" || isIndexHtml) {
-          return void this.serveNegotiated(target, stat.mtimeMs, isIndexHtml, encoding, res).catch(
-            (error: unknown) => {
-              if (res.destroyed) return;
-              if ((error as NodeJS.ErrnoException).code === "ENOENT") return notFound(res);
-              res.statusCode = 500;
-              res.end("Could not read asset");
-            },
-          );
-        }
-      }
+      if (attachment || url.searchParams.get("download") === "1") {
+        const name = sanitizeFilename(url.searchParams.get("name") ?? "");
+        res.setHeader(
+          "Content-Disposition",
+          contentDisposition("attachment", name || path.basename(target)),
+        );
+        res.setHeader("Cache-Control", "no-store");
+      } else res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+      // Uploads are user-controlled even when their ext is a raster image.
+      res.setHeader("Content-Security-Policy", "sandbox");
+      res.setHeader("X-Content-Type-Options", "nosniff");
       pipeline(fs.createReadStream(target), res, () => {});
     } catch (e) {
+      if (res.destroyed || res.writableEnded) return;
+      if (res.headersSent) {
+        res.destroy();
+        return;
+      }
+      res.setHeader("Cache-Control", "no-store");
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") return notFound(res);
+      console.error("[http] request failed", (e as NodeJS.ErrnoException).code);
       res.statusCode = 500;
-      res.end(String(e));
+      res.end("Internal Server Error");
     }
   }
 
@@ -379,9 +385,10 @@ export class HttpHandler {
     json(res, 200, { ok: true });
   }
 
-  private serveAvatar(name: string, res: http.ServerResponse): void {
+  private serveAvatar(name: string, res: http.ServerResponse, webDir?: string): void {
     const platform = process.platform;
-    for (const base of [this.baseDir, this.webDir]) {
+    for (const base of [this.baseDir, webDir]) {
+      if (!base) continue;
       let realBase: string;
       try {
         realBase = fs.realpathSync(base);
@@ -434,24 +441,6 @@ export class HttpHandler {
       return;
     }
     notFound(res);
-  }
-
-  // Identifies the served bundle; a client that reconnects and sees a
-  // different id reloads itself (home-screen apps never reload on their own).
-  buildId(): string {
-    const indexPath = path.join(this.webDir, "index.html");
-    try {
-      const mtimeMs = fs.statSync(indexPath).mtimeMs;
-      if (this.cachedBuildId && this.cachedBuildId.mtimeMs === mtimeMs) {
-        return this.cachedBuildId.id;
-      }
-      const html = fs.readFileSync(indexPath, "utf-8");
-      const id = htmlBuildId(html);
-      this.cachedBuildId = { mtimeMs, id };
-      return id;
-    } catch {
-      return String(process.pid);
-    }
   }
 
   // File preview: a view (listing, text, or what kind of file it is) as JSON,
@@ -666,59 +655,6 @@ export class HttpHandler {
     console.log(`[debug] snapshot saved ${rel} (${saved.size} bytes)`);
     json(res, 200, { path: rel });
   }
-
-  private async serveNegotiated(
-    target: string,
-    mtimeMs: number,
-    isIndexHtml: boolean,
-    encoding: "identity" | "gzip",
-    res: http.ServerResponse,
-  ): Promise<void> {
-    const read = async () => {
-      const bytes = await fs.promises.readFile(target);
-      if (!isIndexHtml) return bytes;
-      const html = bytes.toString("utf-8");
-      return Buffer.from(injectBuildId(html, htmlBuildId(html)), "utf-8");
-    };
-    const body = encoding === "gzip" ? await this.gzipped(target, mtimeMs, read) : await read();
-    if (res.destroyed) return;
-    if (encoding === "gzip") res.setHeader("Content-Encoding", "gzip");
-    res.setHeader("Content-Length", body.length);
-    res.end(body);
-  }
-
-  private gzipped(file: string, mtimeMs: number, read: () => Promise<Buffer>): Promise<Buffer> {
-    const hit = this.gzipCache.get(file);
-    if (hit && hit.mtimeMs === mtimeMs) return hit.data;
-    const data = read()
-      .then((body) => gzip(body, { level: 6 }))
-      .catch((error: unknown) => {
-        if (this.gzipCache.get(file)?.data === data) this.gzipCache.delete(file);
-        throw error;
-      });
-    this.gzipCache.set(file, { mtimeMs, data });
-    return data;
-  }
-}
-
-function negotiateEncoding(header: string | string[] | undefined): "identity" | "gzip" | null {
-  const accept = Array.isArray(header) ? header.join(",") : (header ?? "");
-  const qualities = new Map<string, number>();
-  for (const value of accept.split(",")) {
-    const [coding, weight, extra] = value.trim().toLowerCase().split(";");
-    if (extra !== undefined) continue;
-    const parsed = weight?.trim().match(/^q\s*=\s*(0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/);
-    if (weight === undefined || parsed) {
-      const key = coding.trim();
-      const quality = parsed ? Number(parsed[1]) : 1;
-      qualities.set(key, Math.max(qualities.get(key) ?? 0, quality));
-    }
-  }
-  const wildcard = qualities.get("*");
-  const compressed = qualities.get("gzip") ?? wildcard ?? 0;
-  const identity = qualities.get("identity");
-  if (compressed > 0 && compressed >= (identity ?? 0)) return "gzip";
-  return identity === 0 || (identity === undefined && wildcard === 0) ? null : "identity";
 }
 
 async function storeRequestBody(
@@ -758,26 +694,6 @@ async function storeRequestBody(
   } finally {
     res.off("close", abort);
   }
-}
-
-function htmlBuildId(html: string): string {
-  return crypto.createHash("sha1").update(html).digest("hex").slice(0, 12);
-}
-
-function injectBuildId(html: string, buildId: string): string {
-  const tag = `<meta name="yaat-build" content="${buildId}" />`;
-  if (/<head(?:\s[^>]*)?>/i.test(html)) {
-    return html.replace(/<head(?:\s[^>]*)?>/i, (match) => `${match}\n    ${tag}`);
-  }
-  if (/<html(?:\s[^>]*)?>/i.test(html)) {
-    return html.replace(/<html(?:\s[^>]*)?>/i, (match) => `${match}<head>${tag}</head>`);
-  }
-  return `${tag}${html}`;
-}
-
-function notFound(res: http.ServerResponse): void {
-  res.statusCode = 404;
-  res.end("Not found");
 }
 
 function uploadJson(res: http.ServerResponse, body: unknown): void {

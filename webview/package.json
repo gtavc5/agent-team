@@ -1,6 +1,7 @@
 {
   "name": "agent-team-webview",
   "private": true,
+  "yaatPreviewVersion": 1,
   "type": "module",
   "scripts": {
     "dev": "vite",

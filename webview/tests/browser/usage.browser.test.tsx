@@ -903,6 +903,8 @@ it("Session Context fits 371px docked timing cleanly without overlap and expands
 
     // Opens docked by default at the saved 371px width.
     const panelEl = panel.element() as HTMLElement;
+    // The content can become visible while its host is still transitioning the docked width.
+    await Promise.all(panelEl.parentElement!.getAnimations().map((a) => a.finished));
     expect(panelEl.getBoundingClientRect().width).toBeCloseTo(371, 0);
     await expect.element(panel.getByRole("combobox", { name: "Context epoch" })).toBeVisible();
     await expect.element(panel.getByText("Cleared 2×", { exact: true })).toBeVisible();
