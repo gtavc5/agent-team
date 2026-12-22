@@ -369,6 +369,66 @@ function FilesPanelHost({
   );
 }
 
+function SessionContextPanel({
+  workspace,
+  connected,
+  chrome,
+}: {
+  workspace: Workspace;
+  connected: boolean;
+  chrome: ReturnType<typeof useWorkspacePanels>["filesChrome"];
+}) {
+  const [loading, setLoading] = useState(true);
+  const [refreshToken, setRefreshToken] = useState(0);
+  return (
+    <SidePanel
+      title="Session context"
+      subtitle={workspace.name}
+      {...chrome}
+      actions={
+        <button
+          type="button"
+          className="side-panel-btn"
+          aria-label="Refresh"
+          title="Refresh"
+          disabled={loading}
+          onClick={() => {
+            setLoading(true);
+            setRefreshToken((token) => token + 1);
+          }}
+        >
+          <Icon name="refresh" />
+        </button>
+      }
+    >
+      <LazyOverlay
+        loader={sessionContextLoader.loadSessionContext}
+        properties={{
+          workspaceId: workspace.id,
+          connected,
+          agents: workspace.agents,
+          maximized: chrome.maximized,
+          refreshToken,
+          onLoadingChange: setLoading,
+        }}
+        loading={
+          <div className="bp-empty">
+            <p role="status">Loading session context…</p>
+          </div>
+        }
+        error={(retry) => (
+          <div className="bp-empty">
+            <p role="alert">Could not load session context.</p>
+            <button type="button" className="panel-btn" onClick={retry}>
+              Retry
+            </button>
+          </div>
+        )}
+      />
+    </SidePanel>
+  );
+}
+
 export interface WorkspaceViewProps {
   appRef: RefObject<HTMLDivElement | null>;
   activeWsId: string | null;
@@ -1407,36 +1467,12 @@ export const WorkspaceView = memo(function WorkspaceView({
                 </SidePanel>
               )}
               {openPanel === "stats" && (
-                <SidePanel
+                <SessionContextPanel
                   key={activeWs.id}
-                  title="Session context"
-                  subtitle={activeWs.name}
-                  {...filesChrome}
-                >
-                  <LazyOverlay
-                    loader={sessionContextLoader.loadSessionContext}
-                    contentKey={activeWs.id}
-                    properties={{
-                      workspaceId: activeWs.id,
-                      connected,
-                      agents: activeWs.agents,
-                      maximized: filesChrome.maximized,
-                    }}
-                    loading={
-                      <div className="bp-empty">
-                        <p role="status">Loading session context…</p>
-                      </div>
-                    }
-                    error={(retry) => (
-                      <div className="bp-empty">
-                        <p role="alert">Could not load session context.</p>
-                        <button type="button" className="panel-btn" onClick={retry}>
-                          Retry
-                        </button>
-                      </div>
-                    )}
-                  />
-                </SidePanel>
+                  workspace={activeWs}
+                  connected={connected}
+                  chrome={filesChrome}
+                />
               )}
               {activeRawView && (
                 <RawTextPanel

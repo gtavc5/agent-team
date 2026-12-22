@@ -17,57 +17,44 @@
 .side-panel:not(.maximized) .ctx-root {
   scrollbar-gutter: stable;
 }
-:is(.ctx-details, .ctx-inline-error, .ctx-empty, .ctx-honest-empty, .ctx-tl-legend) {
+:is(.ctx-inline-error, .ctx-empty, .ctx-honest-empty, .ctx-tl-legend) {
   display: flex;
   align-items: center;
 }
-:is(.ctx-toolbar, .ctx-inline-error, .ctx-sec-title-group, .ctx-sd-head) {
+:is(.ctx-inline-error, .ctx-sec-title-group, .ctx-sd-head) {
   gap: var(--space-2);
 }
 :is(.ctx-split, .ctx-toolbar, .ctx-inline-error, .ctx-donut-box, .ctx-tl-axis) {
   flex-shrink: 0;
 }
-.ctx-toolbar {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  padding: var(--space-2) 14px;
-  border-bottom: 1px solid var(--border);
-}
-.ctx-toolbar-refresh {
-  grid-area: 1 / 2;
-}
-.ctx-agents {
-  justify-self: start;
-  & > button {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    flex: 1 1 90px;
-    min-width: 64px;
-    height: 44px;
-    padding: 0 6px;
-    font-size: 12px;
-    line-height: 16px;
-    & .clip {
-      max-width: 100%;
-    }
-  }
-}
+.ctx-toolbar,
 .ctx-details {
-  min-width: 0;
-  gap: var(--space-2);
+  display: flex;
   flex-wrap: wrap;
+  align-items: center;
+  min-width: 0;
+  gap: 6px 10px;
   &:empty {
     display: none;
   }
 }
-.ctx-agents ~ .ctx-details {
-  grid-column: 1 / -1;
+.ctx-toolbar {
+  padding: var(--space-2) 14px;
+  border-bottom: 1px solid var(--border);
+  &:has(> .ctx-details:only-child:empty) {
+    display: none;
+  }
+}
+.ctx-agents > button {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 5px;
+  min-height: 28px;
+  padding: 0 8px;
 }
 .ctx-toolbar .ctx-epoch-select {
-  min-height: 36px;
+  min-height: 26px;
   max-width: min(100%, 220px);
   background: var(--glass-well);
   border-radius: var(--radius);
@@ -148,6 +135,9 @@
 }
 .ctx-split {
   grid-template-columns: 1fr;
+  &[hidden] {
+    display: none;
+  }
 }
 .ctx-split.ctx-bottom {
   min-height: 0;
@@ -221,6 +211,13 @@
   gap: 2px;
   padding-left: 8px;
   border-left: 2.5px solid transparent;
+}
+.ctx-tile-val .rolling-text {
+  max-width: 100%;
+  & .rolling-text-value {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
 }
 :is(.ctx-tile-name, .ctx-tile-sub, .ctx-sd-k, .ctx-code-ln) {
   font-size: var(--fs-tag);
@@ -790,6 +787,10 @@
   }
 }
 @media (max-width: 768px), (max-height: 500px) {
+  .ctx-agents > button,
+  .ctx-toolbar .ctx-epoch-select {
+    min-height: 34px;
+  }
   .ctx-timing-mid {
     gap: 12px;
   }

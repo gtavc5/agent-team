@@ -70,47 +70,6 @@
 .usage-mini-stack {
   margin-top: 3px;
 }
-.usage-roll {
-  position: relative;
-  display: inline-flex;
-  align-items: baseline;
-}
-.usage-roll.rolling .usage-roll-text {
-  opacity: 0;
-}
-.usage-roll-overlay {
-  position: absolute;
-  inset: 0;
-  display: inline-flex;
-  align-items: baseline;
-  overflow: hidden;
-  pointer-events: none;
-  user-select: none;
-}
-.usage-roll-col {
-  display: inline-block;
-  height: 1.2em;
-  line-height: 1.2em;
-  overflow: hidden;
-}
-.usage-roll-stack {
-  display: flex;
-  flex-direction: column;
-  animation: usage-roll-in var(--motion-std) var(--ease-out) both;
-}
-.usage-roll-stack > span {
-  display: block;
-  height: 1.2em;
-  line-height: 1.2em;
-}
-@keyframes usage-roll-in {
-  from {
-    transform: translateY(0);
-  }
-  to {
-    transform: translateY(-75%);
-  }
-}
 .usage-chart {
   padding: 14px 18px;
   border-bottom: 1px solid var(--border);
@@ -534,8 +493,7 @@ button.usage-legend-btn[aria-pressed="true"],
 }
 @media (prefers-reduced-motion: reduce) {
   .usage-col,
-  .usage-col-morph,
-  .usage-roll-stack {
+  .usage-col-morph {
     transition: none !important;
     animation: none !important;
   }

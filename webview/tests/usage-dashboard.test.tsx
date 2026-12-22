@@ -415,8 +415,16 @@ describe("SessionContext", () => {
   });
   const ctxFetch = (route: (p: URLSearchParams) => Response | Promise<Response>) =>
     vi.fn<typeof fetch>((input) => Promise.resolve(route(usageUrl(input).searchParams)));
-  const ctxEl = (agents: readonly AgentRuntimeInfo[], connected = true) => (
-    <SessionContext workspaceId="ws-1" connected={connected} agents={agents} maximized />
+  const ignoreLoadingChange = () => {};
+  const ctxEl = (agents: readonly AgentRuntimeInfo[], connected = true, refreshToken = 0) => (
+    <SessionContext
+      workspaceId="ws-1"
+      connected={connected}
+      agents={agents}
+      maximized
+      refreshToken={refreshToken}
+      onLoadingChange={ignoreLoadingChange}
+    />
   );
   const renderCtx = (request: FetchMock, agents = ctxAgents, connected = true) => {
     vi.stubGlobal("fetch", request);
@@ -632,6 +640,88 @@ describe("SessionContext", () => {
     expect(epochSelect().value).toBe("current");
     unmount();
   });
+  it("rolls changed whole-session KPIs on agent, epoch, and manual refresh results", async () => {
+    const retiredEpoch = {
+      ...currentEpoch,
+      id: "retired",
+      current: false,
+      clearedAt: Date.UTC(2026, 4, 22),
+    };
+    const agentReady = deferred();
+    let refreshed = false;
+    const request = ctxFetch((p) => {
+      const agent = p.get("agentId") ?? "agent-a";
+      const selectedEpochId = p.get("epochId") ?? "current";
+      const scale = refreshed ? 4 : selectedEpochId === "retired" ? 3 : agent === "agent-b" ? 2 : 1;
+      const response = res(two(), {
+        agent,
+        selectedEpochId,
+        epochs: [currentEpoch, retiredEpoch],
+        clearCount: 1,
+        summary: {
+          ...ctxSummary,
+          cumulativeTotal: 54_000 * scale,
+          livePromptTokens: 12_000 * scale,
+          cumulativeCacheRead: 37_000 * scale,
+          cumulativeInput: 16_000 * scale,
+          cumulativeOutput: 1_000 * scale,
+          peakPromptTokens: 24_000 * scale,
+          cacheHitRate: (40 + 10 * scale) / 100,
+          compactionCount: scale,
+          contextEditCount: 2 * scale,
+        },
+        timing: { ...ctxTiming, tps: 90 * scale },
+      });
+      return agent === "agent-b" && selectedEpochId === "current"
+        ? agentReady.promise.then(() => response)
+        : response;
+    });
+    const { rerender } = renderCtx(request);
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query !== "(prefers-reduced-motion: reduce)",
+    }));
+    const tokens = () => within(screen.getByRole("region", { name: "Session tokens" }));
+    const timing = () => within(screen.getByRole("region", { name: "Timing stats" }));
+    const assertKpis = (scale: number, rolling = true) => {
+      for (const value of [
+        `${54 * scale}k`,
+        `${12 * scale}k`,
+        `${37 * scale}k`,
+        `${17 * scale}k`,
+        `${24 * scale}k`,
+        `Cache hit ${40 + 10 * scale}.0%`,
+        `${scale} ✂ · ${2 * scale} E`,
+      ]) {
+        const text = tokens().getByText(value, { exact: true });
+        expect(!!text.parentElement?.querySelector('[aria-hidden="true"]')).toBe(rolling);
+      }
+      const tps = timing().getByText(`TPS ${90 * scale} tok/s`, { exact: true });
+      expect(!!tps.parentElement?.querySelector('[aria-hidden="true"]')).toBe(rolling);
+    };
+    await screen.findByText("54k");
+    assertKpis(1, false);
+
+    clickBtn("Agent B");
+    expect(screen.getByText("Loading session context…")).toBeTruthy();
+    expect(screen.queryByRole("region", { name: "Session tokens" })).toBeNull();
+    agentReady.resolve();
+    await screen.findByText("108k");
+    assertKpis(2);
+    expect(lastQuery(request)).toEqual({ agentId: "agent-b" });
+
+    fireEvent.change(screen.getByRole("combobox", { name: "Context epoch" }), {
+      target: { value: "retired" },
+    });
+    await screen.findByText("162k");
+    assertKpis(3);
+    expect(lastQuery(request)).toEqual({ agentId: "agent-b", epochId: "retired" });
+
+    refreshed = true;
+    rerender(ctxEl(ctxAgents, true, 1));
+    await screen.findByText("216k");
+    assertKpis(4);
+    expect(lastQuery(request)).toEqual({ agentId: "agent-b", epochId: "retired" });
+  });
   it("live agents prop is authoritative and inspected raw viewer survives an unrelated agent turn end", async () => {
     const request = ctxFetch((p) => {
       if (p.has("itemId")) return Response.json(rawBody(p));
@@ -826,7 +916,7 @@ describe("SessionContext", () => {
     );
     await screen.findByText("label-2");
     changed = true;
-    clickBtn("Refresh");
+    view.rerender(ctxEl(ctxAgents, true, 1));
     await waitFor(() => expect(hits(view.container)).toEqual(["1", "2", "3"]));
     expect(screen.queryByText("label-2")).toBeNull();
     expect(screen.getByText("Prompt history unavailable.")).toBeTruthy();

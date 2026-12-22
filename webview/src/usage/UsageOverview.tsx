@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 import { useId, useLayoutEffect, useRef, useState } from "react";
 import type { UsageOverview as OverviewData } from "../../../shared/usage";
 import { Icon } from "../ui/Icon";
+import { RollingText } from "../ui/RollingText";
 import { SegmentedControl } from "../ui/SegmentedControl";
 import { useMedia } from "../ui/useMedia";
 import { PHONE } from "../ui/viewportFacts";
@@ -28,44 +29,6 @@ const dtf = (options: Intl.DateTimeFormatOptions) =>
 const shortDate = dtf({ month: "short", day: "numeric" });
 const shortHour = dtf({ month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 const hourOnly = dtf({ hour: "2-digit", minute: "2-digit" });
-// Copy-safe rolling digits: one real text node at rest; aria-hidden reel overlay on change (320ms, skipped if reduced).
-function RollingText({ value }: { value: string }) {
-  const reduced = useMedia("(prefers-reduced-motion: reduce)");
-  const [prev, setPrev] = useState(value);
-  useLayoutEffect(() => {
-    if (prev === value) return;
-    const t = setTimeout(() => setPrev(value), 320);
-    return () => clearTimeout(t);
-  }, [value, prev]);
-  const digits = !reduced && prev !== value ? rollDigits(value) : null;
-  return (
-    <span className={`usage-roll${digits ? " rolling" : ""}`}>
-      <span className="usage-roll-text">{value}</span>
-      {digits && (
-        <span className="usage-roll-overlay" aria-hidden="true">
-          {digits}
-        </span>
-      )}
-    </span>
-  );
-}
-function rollDigits(to: string) {
-  return Array.from({ length: to.length }, (_, i) => {
-    const ch = to[i];
-    if (!/\d/.test(ch)) return <span key={i}>{ch === " " ? "\u00a0" : ch}</span>;
-    const n = Number(ch),
-      seq = [(n + 7) % 10, (n + 8) % 10, (n + 9) % 10, n];
-    return (
-      <span className="usage-roll-col" key={i}>
-        <span className="usage-roll-stack" style={{ animationDelay: `${Math.min(70, i * 16)}ms` }}>
-          {seq.map((digit, s) => (
-            <span key={s}>{digit}</span>
-          ))}
-        </span>
-      </span>
-    );
-  });
-}
 const tokenSeries = tokenKeys.map((key) => ({
   label:
     key === "input"

@@ -1,5 +1,5 @@
+import { useEffect, useEffectEvent, useLayoutEffect, useRef } from "react";
 import type { AgentInfo } from "../domain/client";
-import { Icon } from "../ui/Icon";
 import { AgentAvatar } from "../workspace/avatar";
 import { SegmentedControl } from "../ui/SegmentedControl";
 import "./SessionContext.css";
@@ -18,9 +18,18 @@ export interface SessionContextProps {
   connected: boolean;
   agents: readonly AgentRuntimeInfo[];
   maximized: boolean;
+  refreshToken: number;
+  onLoadingChange: (loading: boolean) => void;
 }
 
-export function SessionContext({ workspaceId, connected, agents, maximized }: SessionContextProps) {
+export function SessionContext({
+  workspaceId,
+  connected,
+  agents,
+  maximized,
+  refreshToken,
+  onLoadingChange,
+}: SessionContextProps) {
   const controller = useSessionContextController({
     workspaceId,
     connected,
@@ -28,6 +37,17 @@ export function SessionContext({ workspaceId, connected, agents, maximized }: Se
     maximized,
   });
   const { snapshot, requestState } = controller;
+  const refresh = useEffectEvent(controller.requestRefresh);
+  const lastRefreshToken = useRef(refreshToken);
+  useEffect(() => {
+    if (lastRefreshToken.current === refreshToken) return;
+    lastRefreshToken.current = refreshToken;
+    refresh();
+  }, [refreshToken]);
+  useLayoutEffect(() => {
+    onLoadingChange(requestState.loading);
+    return () => onLoadingChange(true);
+  }, [onLoadingChange, requestState.loading]);
 
   const agentSwitchOptions = agents.map((agent) => {
     const metadata = snapshot?.agents?.find((candidate) => candidate.id === agent.id);
@@ -37,9 +57,9 @@ export function SessionContext({ workspaceId, connected, agents, maximized }: Se
       label: (
         <>
           <span aria-hidden="true">
-            <AgentAvatar agent={agent} size={24} inline />
+            <AgentAvatar agent={agent} size={18} inline />
           </span>
-          <span className="clip">{agent.name}</span>
+          <span>{agent.name}</span>
         </>
       ),
       title,
@@ -93,16 +113,6 @@ export function SessionContext({ workspaceId, connected, agents, maximized }: Se
             onChange={controller.changeAgent}
           />
         )}
-        <button
-          type="button"
-          className="side-panel-btn ctx-toolbar-refresh"
-          aria-label="Refresh"
-          title="Refresh"
-          disabled={requestState.loading}
-          onClick={controller.requestRefresh}
-        >
-          <Icon name="refresh" />
-        </button>
         <div className="ctx-details">
           {snapshot && snapshot.epochs.length > 1 && (
             <select
@@ -169,68 +179,60 @@ export function SessionContext({ workspaceId, connected, agents, maximized }: Se
           <p>{unavailableReason}</p>
         </div>
       )}
+      <SessionOverviewCards snapshot={snapshot} />
       {snapshot && snapshot.status !== "unavailable" && (
-        <>
-          <SessionOverviewCards
-            isCodex={controller.isCodex}
-            summary={snapshot.summary}
+        <div className="ctx-split ctx-bottom">
+          <ContextTimelinePane
+            steps={controller.steps}
+            timeline={snapshot.timeline}
             timing={snapshot.timing}
+            sourceKind={snapshot.sourceKind}
+            isCodex={controller.isCodex}
             showTurns={controller.showTurns}
-            contextWindow={snapshot.contextWindow}
+            showDurationOverlay={controller.showDurationOverlay}
+            loadingOlder={requestState.loadingOlder}
+            desktopMaximized={controller.desktopMaximized}
+            timelineViewportBox={controller.timelineViewportBox}
+            selection={controller.selection}
+            selectedStepNumber={controller.selectedStepNumber}
+            selectedStepIndex={controller.selectedStepIndex}
+            selectedStepRow={controller.selectedStepRow}
+            tooltip={controller.tooltip}
+            timelineScrollRef={controller.timelineScrollRef}
+            timelineWrapperRef={controller.timelineWrapperRef}
+            onLoadAllOlder={controller.loadAllOlderSteps}
+            onToggleDurationOverlay={controller.toggleDurationOverlay}
+            onSelectStep={controller.selectStep}
+            onTimelineKeyDown={controller.handleTimelineKeyDown}
+            onShowTooltip={controller.showTimelineTooltip}
+            onClearTooltip={controller.clearTimelineTooltip}
           />
-          <div className="ctx-split ctx-bottom">
-            <ContextTimelinePane
-              steps={controller.steps}
-              timeline={snapshot.timeline}
-              timing={snapshot.timing}
-              sourceKind={snapshot.sourceKind}
-              isCodex={controller.isCodex}
-              showTurns={controller.showTurns}
-              showDurationOverlay={controller.showDurationOverlay}
-              loadingOlder={requestState.loadingOlder}
-              desktopMaximized={controller.desktopMaximized}
-              timelineViewportBox={controller.timelineViewportBox}
-              selection={controller.selection}
-              selectedStepNumber={controller.selectedStepNumber}
-              selectedStepIndex={controller.selectedStepIndex}
-              selectedStepRow={controller.selectedStepRow}
-              tooltip={controller.tooltip}
-              timelineScrollRef={controller.timelineScrollRef}
-              timelineWrapperRef={controller.timelineWrapperRef}
-              onLoadAllOlder={controller.loadAllOlderSteps}
-              onToggleDurationOverlay={controller.toggleDurationOverlay}
-              onSelectStep={controller.selectStep}
-              onTimelineKeyDown={controller.handleTimelineKeyDown}
-              onShowTooltip={controller.showTimelineTooltip}
-              onClearTooltip={controller.clearTimelineTooltip}
-            />
-            <ContextBrowserPane
-              snapshot={snapshot}
-              activeBrowser={controller.activeBrowser}
-              steps={controller.steps}
-              selectedStepRow={controller.selectedStepRow}
-              lastStepRow={controller.lastStepRow}
-              selectedEpochId={controller.selectedEpochId}
-              showTurns={controller.showTurns}
-              openCategoryIds={controller.openCategoryIds}
-              expandedItemId={controller.expandedItemId}
-              toolSearchQuery={controller.toolSearchQuery}
-              toolSortOrder={controller.toolSortOrder}
-              rawItemView={controller.rawItemView}
-              stepBrowserError={requestState.stepBrowserError}
-              stepBrowserSourceChanged={requestState.stepBrowserSourceChanged}
-              onRetryStepBrowser={controller.retryStepBrowser}
-              onSelectStep={controller.selectStep}
-              onToggleCategory={controller.toggleCategory}
-              onToggleItem={controller.toggleItem}
-              onToolSearchChange={controller.setToolSearchQuery}
-              onToggleToolSortOrder={controller.toggleToolSortOrder}
-              onOpenRawViewer={controller.openRawViewer}
-              onCloseRawViewer={controller.closeRawViewer}
-              onRetryRawItem={controller.retryRawItem}
-            />
-          </div>
-        </>
+          <ContextBrowserPane
+            snapshot={snapshot}
+            activeBrowser={controller.activeBrowser}
+            steps={controller.steps}
+            selectedStepRow={controller.selectedStepRow}
+            lastStepRow={controller.lastStepRow}
+            selectedEpochId={controller.selectedEpochId}
+            showTurns={controller.showTurns}
+            openCategoryIds={controller.openCategoryIds}
+            expandedItemId={controller.expandedItemId}
+            toolSearchQuery={controller.toolSearchQuery}
+            toolSortOrder={controller.toolSortOrder}
+            rawItemView={controller.rawItemView}
+            stepBrowserError={requestState.stepBrowserError}
+            stepBrowserSourceChanged={requestState.stepBrowserSourceChanged}
+            onRetryStepBrowser={controller.retryStepBrowser}
+            onSelectStep={controller.selectStep}
+            onToggleCategory={controller.toggleCategory}
+            onToggleItem={controller.toggleItem}
+            onToolSearchChange={controller.setToolSearchQuery}
+            onToggleToolSortOrder={controller.toggleToolSortOrder}
+            onOpenRawViewer={controller.openRawViewer}
+            onCloseRawViewer={controller.closeRawViewer}
+            onRetryRawItem={controller.retryRawItem}
+          />
+        </div>
       )}
     </div>
   );

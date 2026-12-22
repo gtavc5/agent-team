@@ -19,7 +19,7 @@ import "../../src/styles.css";
 
 const session = workspace("local:usage", {
   name: "Usage workspace",
-  agents: ["Coder", "Shorekeeper", "Ayanami", "Reviewer with a long name"].map((name, index) =>
+  agents: ["Lead", "Allen", "Shorekeeper", "Perseus", "Ayanami"].map((name, index) =>
     agent(`agent-${index + 1}`, { name, isDefault: index === 0 }),
   ),
 });
@@ -214,19 +214,9 @@ it("Session context opens docked, maximizes on demand, loads older steps, and pr
   const basePayload = (withOlder: boolean): SessionContextResponse => ({
     workspaceId: session.id,
     workspaceName: session.name,
-    agents: [
-      {
-        id: "agent-1",
-        name: "Coder",
-        avatar: "🤖",
-        color: "#4285f4",
-        model: "openai-codex/gpt-6.2-sol",
-        isDefault: true,
-        backend: "pi",
-      },
-    ],
+    agents: session.agents.map((entry) => ({ ...entry, backend: "pi" })),
     selectedAgentId: "agent-1",
-    clearCount: 0,
+    clearCount: 1,
     selectedEpochId: "current",
     epochs: [
       {
@@ -236,6 +226,14 @@ it("Session context opens docked, maximizes on demand, loads older steps, and pr
         model: "openai-codex/gpt-6.2-sol",
         clearedAt: null,
         lastPromptTokens: 48_000,
+      },
+      {
+        id: "retired",
+        current: false,
+        backend: "pi",
+        model: "openai-codex/gpt-6.2-sol",
+        clearedAt: step1.timestamp,
+        lastPromptTokens: 36_000,
       },
     ],
     retiredSessionsLimit: 15,
@@ -343,6 +341,8 @@ it("Session context opens docked, maximizes on demand, loads older steps, and pr
     content: "export const LIMIT = 900000;\nexport const OK = true;",
   };
   const older = deferred<Response>();
+  const refreshReply = deferred<Response>();
+  let holdRefresh = false;
   let requestedOlder = false;
   let native: SessionContextResponse | null = null;
   const contextPath = `/api/workspaces/${encodeURIComponent(session.id)}/context`;
@@ -355,7 +355,9 @@ it("Session context opens docked, maximizes on demand, loads older steps, and pr
       );
     if (pathname === contextPath && native) return Response.json(native);
     if (pathname !== contextPath) return notFound();
-    if (!searchParams.get("beforeStep")) return Response.json(basePayload(true));
+    if (!searchParams.get("beforeStep")) {
+      return holdRefresh ? refreshReply.promise : Response.json(basePayload(true));
+    }
     if (!requestedOlder) {
       requestedOlder = true;
       return older.promise;
@@ -371,11 +373,26 @@ it("Session context opens docked, maximizes on demand, loads older steps, and pr
     .toHaveAttribute("aria-pressed", "false");
   await expect.element(panel.getByText("Session Tokens", { exact: true })).toBeVisible();
   await expect.element(panel.getByText("TPS 250 tok/s", { exact: true })).toBeVisible();
-  expect(
-    panel.getByRole("group", { name: "Workspace agent" }).getByRole("button").elements(),
-  ).toHaveLength(4);
+  const agents = panel.getByRole("group", { name: "Workspace agent" });
+  for (const { name } of session.agents) {
+    await expect.element(agents.getByRole("button", { name, exact: true })).toBeInTheDocument();
+  }
 
-  await panel.getByTitle("Maximise over the chat").click();
+  const refresh = panel.getByRole("button", { name: "Refresh", exact: true });
+  const maximize = panel.getByTitle("Maximise over the chat");
+  expect(refresh.element().parentElement?.tagName).toBe("HEADER");
+  expect(refresh.element().nextElementSibling).toBe(maximize.element());
+  holdRefresh = true;
+  await refresh.click();
+  await expect.element(refresh).toBeDisabled();
+  const refreshed = basePayload(true);
+  refreshed.timing.tps = 315;
+  refreshReply.resolve(Response.json(refreshed));
+  await expect.element(refresh).toBeEnabled();
+  await expect.element(panel.getByText("TPS 315 tok/s", { exact: true })).toBeVisible();
+  holdRefresh = false;
+
+  await maximize.click();
   await expect
     .element(panel.getByTitle("Back beside the chat"))
     .toHaveAttribute("aria-pressed", "true");

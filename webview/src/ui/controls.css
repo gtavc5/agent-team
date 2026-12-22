@@ -31,6 +31,55 @@
   .tnum {
     font-variant-numeric: tabular-nums;
   }
+  .rolling-text {
+    position: relative;
+    display: inline-flex;
+    align-items: baseline;
+  }
+  .rolling-text.is-rolling .rolling-text-value {
+    opacity: 0;
+  }
+  .rolling-text-overlay {
+    position: absolute;
+    inset: 0;
+    display: inline-flex;
+    align-items: baseline;
+    overflow: hidden;
+    pointer-events: none;
+    user-select: none;
+  }
+  .rolling-text-column {
+    display: inline-block;
+    height: 1.2em;
+    line-height: 1.2em;
+    overflow: hidden;
+  }
+  .rolling-text-stack {
+    display: flex;
+    flex-direction: column;
+    animation: rolling-text-in var(--motion-std) var(--ease-out) both;
+  }
+  .rolling-text-stack > span {
+    display: block;
+    height: 1.2em;
+    line-height: 1.2em;
+  }
+  @keyframes rolling-text-in {
+    from {
+      transform: translateY(0);
+    }
+    to {
+      transform: translateY(-75%);
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .rolling-text.is-rolling .rolling-text-value {
+      opacity: 1;
+    }
+    .rolling-text-overlay {
+      display: none;
+    }
+  }
   .meter {
     display: flex;
     height: var(--space-1);
