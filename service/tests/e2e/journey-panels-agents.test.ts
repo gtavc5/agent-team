@@ -514,21 +514,27 @@ it("renames, archives, restores, and seals a project from its board", async () =
     await page.getByRole("dialog", { name: "Saved Board objectives" }).waitFor();
     expect(stored().name).toBe("Saved Board");
 
+    const projectActions = board.getByRole("button", { name: "Project actions", exact: true });
+    await projectActions.click();
     await board.getByRole("button", { name: "Archive project" }).click();
     await expect.poll(() => stored().archivedAt).toBeTypeOf("number");
+    await projectActions.click();
     await board.getByRole("button", { name: "Restore project" }).click();
     await expect.poll(() => stored().archivedAt ?? null).toBeNull();
 
+    await projectActions.click();
     const seal = board.getByRole("button", { name: "Seal project", exact: true });
     const confirm = page.getByRole("dialog", { name: "Seal project" });
     await seal.click();
     await confirm.getByRole("button", { name: "Cancel" }).click();
     await confirm.waitFor({ state: "detached" });
     expect(stored().status).toBe("active");
+    await projectActions.click();
     await seal.click();
     await confirm.getByRole("button", { name: "Seal project", exact: true }).click();
     await board.getByText("Sealed (read-only)", { exact: true }).waitFor();
     expect(stored().status).toBe("sealed");
+    expect(await projectActions.count()).toBe(0);
     for (const name of ["Archive project", "Delete project", "Seal project"]) {
       expect(await board.getByRole("button", { name, exact: true }).count()).toBe(0);
     }

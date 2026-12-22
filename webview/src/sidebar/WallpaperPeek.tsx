@@ -3,19 +3,21 @@ import { Icon } from "../ui/Icon";
 import { useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 
+const PHONE_GUTTER_SELECTOR =
+  ".chat-lane, .messages, .messages-content, .message, .system-message, .empty-state";
+
 // Include the empty chat gutter without putting a hit surface over scrollable content.
 function inPhoneGutter(target: Element, event: PointerEvent) {
-  if (
-    !target.matches(
-      ".chat-lane, .messages, .messages-content, .message, .system-message, .empty-state",
-    )
-  )
-    return false;
   const lane = target.closest(".chat-lane");
   if (!lane || !window.matchMedia(PHONE).matches) return false;
   const { left, right, top, bottom } = lane.getBoundingClientRect();
   const { clientX: x, clientY: y } = event;
-  return Math.min(x - left, right - x, y - top, bottom - y) <= 9;
+  if (Math.min(x - left, right - x, y - top, bottom - y) > 9) return false;
+  if (target.closest("button, a, input, textarea, select, [role='button']")) return false;
+  // Touch hit-testing can retarget an edge-gutter press to an adjacent full-width <pre>;
+  // check the exact touch center so phone edge-hold still works in the 10px gutter.
+  const hit = target.matches(PHONE_GUTTER_SELECTOR) ? target : document.elementFromPoint(x, y);
+  return Boolean(hit?.matches(PHONE_GUTTER_SELECTOR));
 }
 
 // Mounted only while LocalWallpaper owns an image. A hold leaves the native

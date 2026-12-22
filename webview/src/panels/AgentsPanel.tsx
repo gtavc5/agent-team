@@ -245,6 +245,7 @@ function SessionCard({
             aria-expanded={open}
             aria-description={STATE_LABEL[state]}
             aria-label={open ? `Fold ${name}` : `Unfold ${name}`}
+            title={open ? `Fold ${name}` : `Unfold ${name}`}
             onClick={toggle}
           >
             <Icon name="chevron" />
@@ -268,10 +269,13 @@ function SessionCard({
           {open && !readOnly && state !== "archived" ? (
             <button
               className="panel-btn ap-add"
+              aria-label="+ Agent"
+              title="Add agent"
               inert={moving}
               onClick={() => actions.onAddAgent(w.id)}
             >
-              + Agent
+              <Icon name="plus" />
+              <span>Agent</span>
             </button>
           ) : (
             <span className="ap-when">{formatRelative(w.lastMessageAt ?? w.createdAt)}</span>

@@ -18,10 +18,18 @@
     flex: none;
     margin: 0;
   }
+  & .diagram-toggle[aria-pressed="true"] {
+    color: var(--accent-text);
+    background: var(--accent-soft);
+    border-color: color-mix(in srgb, var(--accent) 42%, var(--border-strong));
+  }
 }
 button.diagram-preview {
   width: 100%;
   cursor: zoom-in;
+  /* Snap diagram canvas background with theme flips so re-rendered SVG paint never
+     flashes low-contrast against :where(button)'s background-color transition. */
+  transition: none;
 }
 .diagram-preview {
   max-width: 100%;

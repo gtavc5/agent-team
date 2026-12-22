@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { Icon } from "../ui/Icon";
 
 export type FrontmatterValue = string | string[];
 
@@ -229,9 +230,7 @@ export function FrontmatterCard({
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
       >
-        <span className="md-frontmatter-caret" aria-hidden="true">
-          {open ? "▾" : "▸"}
-        </span>
+        <Icon name="chevron" className="md-frontmatter-caret" />
         <span>{summary}</span>
       </button>
       {open &&

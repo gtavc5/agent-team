@@ -6,7 +6,7 @@ import { shortModel } from "../workspace/models";
 import { agentNameColor } from "../workspace/agents";
 
 export function ReplyAvatar({ agent }: { agent?: AgentInfo }) {
-  return agent ? <AgentAvatar agent={agent} size={32} /> : <div className="avatar-user">?</div>;
+  return agent ? <AgentAvatar agent={agent} size={40} /> : <div className="avatar-user">?</div>;
 }
 
 export function AgentHeading({

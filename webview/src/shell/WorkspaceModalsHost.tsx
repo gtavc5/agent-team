@@ -53,6 +53,7 @@ export function BoardFallback({
             type="button"
             className="side-panel-btn bp-close"
             aria-label="Close"
+            title="Close"
             data-dialog-focus
             onClick={onClose}
           >

@@ -6,6 +6,7 @@ import remarkGfm from "remark-gfm";
 import { REPO_ROOT } from "./script-paths.mjs";
 import { ImportBoundaries } from "./import-boundaries.ts";
 import { importSpecifiers, parseSource, resolveSource } from "./source-syntax.ts";
+import { checkUiContracts } from "./ui-contracts.ts";
 
 type Element = NonNullable<ExtraProps["node"]>;
 
@@ -239,3 +240,4 @@ checkWebviewLayers();
 boundaries.check();
 checkTelemetryActions();
 checkFontAssets();
+checkUiContracts(REPO_ROOT);

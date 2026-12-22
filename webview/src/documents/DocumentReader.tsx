@@ -1,6 +1,7 @@
 import { useCallback, useState } from "react";
 import { classifyDocument, type ReaderContext, type ReaderTarget } from "../domain/documentTypes";
 import { Icon } from "../ui/Icon";
+import { SegmentedControl } from "../ui/SegmentedControl";
 import { HtmlPreview } from "../media/HtmlPreview";
 import { CodeView, languageFor } from "./CodeView";
 import { MarkdownDocument } from "./MarkdownDocument";
@@ -9,45 +10,76 @@ import type { DocumentNavigation } from "./useDocumentNavigation";
 export function ReaderActions({ nav, path }: { nav: DocumentNavigation; path?: string }) {
   const { mode } = nav.current;
   const kind = path && classifyDocument(path);
+  const hasHistory = nav.canBack || nav.canForward;
+  const hasPreviewMode = Boolean(kind && kind !== "source");
+  const showOutline = kind === "markdown" && mode === "preview" && nav.hasHeadings;
   return (
     <>
-      {nav.canBack && (
-        <button className="fp-btn" title="Back" aria-label="Back" onClick={nav.back}>
-          <Icon name="previous" />
-        </button>
+      {hasHistory && (
+        <div className="fp-group">
+          {nav.canBack && (
+            <button
+              type="button"
+              className="fp-btn"
+              title="Back"
+              aria-label="Back"
+              onClick={nav.back}
+            >
+              <Icon name="previous" />
+            </button>
+          )}
+          {nav.canForward && (
+            <button
+              type="button"
+              className="fp-btn"
+              title="Forward"
+              aria-label="Forward"
+              onClick={nav.forward}
+            >
+              <Icon name="next" />
+            </button>
+          )}
+        </div>
       )}
-      {nav.canForward && (
-        <button className="fp-btn" title="Forward" aria-label="Forward" onClick={nav.forward}>
-          <Icon name="next" />
-        </button>
-      )}
-      {kind === "markdown" && mode === "preview" && nav.hasHeadings && (
-        <button
-          data-outline-toggle
-          className="fp-btn"
-          title="Outline"
-          aria-label="Outline"
-          aria-expanded={nav.outline}
-          onClick={() => nav.setOutline(!nav.outline)}
-        >
-          <Icon name="outline" />
-        </button>
-      )}
-      {kind && kind !== "source" && (
-        <button className="fp-btn" title="Refresh" aria-label="Refresh" onClick={nav.refresh}>
-          <Icon name="refresh" />
-        </button>
-      )}
-      {kind && kind !== "source" && (
-        <button
-          className="fp-btn"
-          onClick={() => {
-            nav.setOutline(false);
-            nav.update({ mode: mode === "preview" ? "source" : "preview" });
-          }}
-        >
-          {mode === "preview" ? "Source" : "Preview"}
-        </button>
+      {hasPreviewMode && (
+        <div className="fp-group">
+          {showOutline && (
+            <button
+              type="button"
+              data-outline-toggle
+              className="fp-btn"
+              title="Outline"
+              aria-label="Outline"
+              aria-expanded={nav.outline}
+              onClick={() => nav.setOutline(!nav.outline)}
+            >
+              <Icon name="outline" />
+            </button>
+          )}
+          <button
+            type="button"
+            className="fp-btn"
+            title="Refresh"
+            aria-label="Refresh"
+            onClick={nav.refresh}
+          >
+            <Icon name="refresh" />
+          </button>
+          <SegmentedControl
+            className="fp-mode-switch"
+            label="Document mode"
+            value={mode}
+            options={[
+              { value: "preview", label: "Preview", title: "Rendered preview" },
+              { value: "source", label: "Source", title: "Raw source" },
+            ]}
+            onChange={(next) => {
+              if (next === mode) return;
+              nav.setOutline(false);
+              nav.update({ mode: next });
+            }}
+          />
+        </div>
       )}
     </>
   );

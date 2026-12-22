@@ -81,6 +81,7 @@ export function SidebarPopover({
             <button
               type="button"
               aria-label={`Close ${label.toLowerCase()}`}
+              title={`Close ${label.toLowerCase()}`}
               popoverTarget={id}
               popoverTargetAction="hide"
             >

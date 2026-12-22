@@ -151,6 +151,7 @@ function StepBox({
             aria-expanded={open}
             {...telemetryTarget("trace.step_toggle")}
             aria-label={open ? "Collapse steps" : "Expand steps"}
+            title={open ? "Collapse steps" : "Expand steps"}
           >
             <Icon name="chevron" />
           </button>

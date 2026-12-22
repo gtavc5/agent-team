@@ -142,13 +142,18 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 20px;
+  height: 22px;
   padding: 0 7px;
+  border: 1px solid color-mix(in srgb, var(--accent) 36%, var(--border-strong));
   border-radius: var(--radius-xs);
   background: var(--bg-active);
   color: var(--text-strong);
   font-size: var(--fs-tag);
   white-space: nowrap;
+  & .icon {
+    width: 11px;
+    height: 11px;
+  }
 }
 .usage-spot-chip:hover {
   background: var(--bg-hover-strong);
@@ -181,14 +186,27 @@
   padding: 1px 4px;
   border-radius: var(--radius-xs);
   white-space: nowrap;
+  & .icon {
+    width: 11px;
+    height: 11px;
+  }
+}
+button.usage-legend-btn {
+  padding: 1px 6px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-tertiary);
+  color: var(--text-primary);
 }
 button.usage-legend-btn:hover,
 .usage-rank-row:not(:disabled):hover {
   background: var(--bg-hover);
+  border-color: var(--text-muted);
 }
+button.usage-legend-btn[aria-pressed="true"],
 .usage-legend-btn.active {
-  background: var(--bg-active);
-  color: var(--text-strong);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border-strong));
   font-weight: 600;
 }
 .usage-legend-btn.dimmed {
@@ -448,18 +466,34 @@ button.usage-legend-btn:hover,
   color: var(--text-muted);
 }
 .usage-rank-clear {
+  display: inline-flex;
+  align-items: center;
   flex: none;
   color: var(--accent-text);
   font-weight: 700;
+  & .icon {
+    width: 12px;
+    height: 12px;
+  }
 }
 .usage-rank-jump {
+  display: inline-flex;
+  align-items: center;
   flex: none;
-  font-size: var(--fs-tag);
   color: var(--accent-text);
   opacity: 0;
+  & .icon {
+    width: 12px;
+    height: 12px;
+  }
 }
 .usage-rank-row:not(:disabled):hover .usage-rank-jump {
   opacity: 1;
+}
+@media (hover: none) {
+  .usage-rank-jump {
+    opacity: 0.8;
+  }
 }
 .usage-rank-num {
   text-align: right;

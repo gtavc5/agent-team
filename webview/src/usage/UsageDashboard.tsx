@@ -236,8 +236,14 @@ export function UsageDashboard({ onClose, onSelectWorkspace, workspaces }: Dashb
             <span className="usage-load-state" role="status" aria-live="polite" aria-atomic="true">
               {loadState}
             </span>
-            <button type="button" className="panel-btn" onClick={() => apply({ refresh: true })}>
-              Refresh
+            <button
+              type="button"
+              className="side-panel-btn"
+              aria-label="Refresh"
+              title="Refresh"
+              onClick={() => apply({ refresh: true })}
+            >
+              <Icon name="refresh" />
             </button>
             {canBoxCapture && (
               <button
@@ -252,8 +258,10 @@ export function UsageDashboard({ onClose, onSelectWorkspace, workspaces }: Dashb
               </button>
             )}
             <button
+              type="button"
               className="side-panel-btn bp-close"
               aria-label="Close"
+              title="Close"
               data-dialog-focus
               onClick={onClose}
             >

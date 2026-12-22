@@ -264,8 +264,15 @@ function AgentsPanelHost({
               </span>
             )}
             {detail.archivedAt == null && project?.status !== "sealed" && (
-              <button className="panel-btn" onClick={() => actions.onAddAgent(detail.id)}>
-                + Agent
+              <button
+                type="button"
+                className="panel-btn"
+                aria-label="+ Agent"
+                title="Add agent"
+                onClick={() => actions.onAddAgent(detail.id)}
+              >
+                <Icon name="plus" />
+                <span>Agent</span>
               </button>
             )}
           </div>

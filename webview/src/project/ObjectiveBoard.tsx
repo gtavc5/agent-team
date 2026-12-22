@@ -114,9 +114,6 @@ export function ObjectiveBoard({
   links,
   onOpenSession,
   onOpenIssue,
-  onArchive,
-  onSeal,
-  onDelete,
 }: {
   project: Project;
   state: ReturnType<typeof useObjectiveBoard>;
@@ -126,9 +123,6 @@ export function ObjectiveBoard({
   links: (children: ReactNode) => ReactNode;
   onOpenSession: (workspaceId: string) => void;
   onOpenIssue: (id: string) => void;
-  onArchive?: (archived: boolean) => void;
-  onSeal?: () => void;
-  onDelete: () => void;
 }) {
   const {
     objectives,
@@ -143,7 +137,6 @@ export function ObjectiveBoard({
     setFilter,
     setSelected,
   } = state;
-  const sealed = project.status === "sealed";
   const broken = project.objectives.filter(isBroken);
   const toggleStatus = (s: ObjectiveStatus) =>
     setFilter((f) => ({
@@ -202,23 +195,6 @@ export function ObjectiveBoard({
             )}
           </div>
         </div>
-        {!sealed && (
-          <div className="bp-project-actions">
-            {onArchive && (
-              <button className="bp-archive" onClick={() => onArchive(!project.archivedAt)}>
-                {project.archivedAt ? "Restore project" : "Archive project"}
-              </button>
-            )}
-            {onSeal && (
-              <button className="bp-archive bp-seal" onClick={onSeal}>
-                Seal project
-              </button>
-            )}
-            <button className="bp-delete" onClick={onDelete}>
-              Delete project
-            </button>
-          </div>
-        )}
       </nav>
 
       <main className="bp-main" ref={mainRef}>

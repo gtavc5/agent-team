@@ -58,7 +58,7 @@ export default function ImageViewer({
           title="Zoom out"
           onClick={() => controls.current?.zoom(0.8)}
         >
-          −
+          <Icon name="minus" />
         </button>
         <button
           type="button"

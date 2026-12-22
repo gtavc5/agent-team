@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { useId, useLayoutEffect, useRef, useState } from "react";
 import type { UsageOverview as OverviewData } from "../../../shared/usage";
+import { Icon } from "../ui/Icon";
 import { SegmentedControl } from "../ui/SegmentedControl";
 import { useMedia } from "../ui/useMedia";
 import { PHONE } from "../ui/viewportFacts";
@@ -406,9 +407,15 @@ function TrendChart({
           <h3>Token usage over time</h3>
           <span className="usage-chart-sub">{subText}</span>
           {spot && spotSeries && (
-            <button type="button" className="usage-spot-chip" onClick={() => onSpot(spot)}>
+            <button
+              type="button"
+              className="usage-spot-chip"
+              title="Clear model filter"
+              onClick={() => onSpot(spot)}
+            >
               <span className="usage-legend-swatch" style={{ background: spotSeries.paint }} />
-              {`${spot} · ${compact.format(spotTokens)} (${totalPresent > 0 ? ((spotTokens / totalPresent) * 100).toFixed(1) : "0.0"}%) ×`}
+              <span>{`${spot} · ${compact.format(spotTokens)} (${totalPresent > 0 ? ((spotTokens / totalPresent) * 100).toFixed(1) : "0.0"}%)`}</span>
+              <Icon name="close" />
             </button>
           )}
         </div>
@@ -433,13 +440,15 @@ function TrendChart({
             <>
               <i className={`usage-legend-swatch ${s.fill}`} style={{ background: s.paint }} />
               {s.label}
-              {active ? " ×" : ""}
+              {active && <Icon name="close" />}
             </>
           );
           return (
             <li key={`${s.fill}:${s.label}`}>
               {typeof s.model === "string" ? (
                 <button
+                  type="button"
+                  aria-pressed={active}
                   className={`usage-legend-btn${active ? " active" : ""}${spot && !active ? " dimmed" : ""}`}
                   onClick={() => onSpot(s.model as string)}
                 >
@@ -785,13 +794,13 @@ function Ranking({
                     </span>
                     {active && (
                       <span className="usage-rank-clear" aria-hidden="true">
-                        ×
+                        <Icon name="close" />
                       </span>
                     )}
                     {showTag && <span className="usage-rank-tag">archived</span>}
                     {showJump && (
                       <span className="usage-rank-jump" aria-hidden="true">
-                        ↗
+                        <Icon name="external" />
                       </span>
                     )}
                   </span>

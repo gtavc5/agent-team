@@ -216,6 +216,35 @@ describe("FilesPanel", () => {
     await waitFor(() => expect(container.querySelector(".code-view")).not.toBeNull());
     expect(container.querySelector(".fp-path")!.textContent).toBe("src/app.ts");
   });
+
+  it("exposes Preview/Source active state, Outline aria-expanded, and accessible names on icon buttons", async () => {
+    views = {
+      "/w/guide.md": text("/w/guide.md", "# Overview\n\nIntro\n\n## Details\n\nBody text."),
+    };
+    const { container, getByRole, findByRole } = open("/w/guide.md");
+    await waitFor(() => expect(container.querySelector(".md-doc")).not.toBeNull());
+    const preview = getByRole("button", { name: "Preview" });
+    const source = getByRole("button", { name: "Source" });
+    expect(preview.getAttribute("aria-pressed")).toBe("true");
+    expect(source.getAttribute("aria-pressed")).toBe("false");
+
+    const outline = await findByRole("button", { name: "Outline" });
+    expect(outline.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(outline);
+    expect(outline.getAttribute("aria-expanded")).toBe("true");
+
+    for (const control of container.querySelectorAll<HTMLElement>(
+      ".fp-bar button:has(> .icon), .fp-bar a:has(> .icon)",
+    )) {
+      expect(control.getAttribute("aria-label")).toBeTruthy();
+      expect(control.getAttribute("title")).toBeTruthy();
+    }
+
+    fireEvent.click(source);
+    await waitFor(() => expect(container.querySelector(".code-view")).not.toBeNull());
+    expect(source.getAttribute("aria-pressed")).toBe("true");
+    expect(preview.getAttribute("aria-pressed")).toBe("false");
+  });
 });
 
 describe("fileRoots", () => {

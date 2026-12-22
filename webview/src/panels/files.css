@@ -50,7 +50,8 @@
   flex-wrap: wrap;
 }
 .fp-location,
-.fp-actions {
+.fp-actions,
+.fp-group {
   display: flex;
   align-items: center;
   gap: var(--space-1);
@@ -72,6 +73,25 @@
   max-width: 100%;
   flex-wrap: wrap;
   margin-left: auto;
+}
+.fp-group {
+  flex: none;
+  min-width: 0;
+}
+.fp-actions > .fp-group + .fp-group {
+  margin-inline-start: 2px;
+  padding-inline-start: 6px;
+  border-left: 1px solid var(--border-strong);
+}
+.fp-mode-switch {
+  border-radius: var(--radius-sm);
+  & > button {
+    padding: 3px 8px;
+    border-radius: calc(var(--radius-sm) - 1px);
+  }
+  & .segmented-thumb {
+    border-radius: calc(var(--radius-sm) - 1px);
+  }
 }
 .fp-path {
   flex: 1 1 auto;
@@ -100,13 +120,28 @@
     border-color: var(--border);
   }
 }
+.fp-btn:not(:has(> .icon)) {
+  color: var(--text-primary);
+  background: var(--bg-tertiary);
+  border-color: var(--border-strong);
+  font-weight: 500;
+  &:hover:not(:disabled) {
+    background: var(--bg-hover);
+    border-color: var(--text-muted);
+  }
+}
 .fp-btn:has(> .icon) {
   width: 26px;
   padding: 0;
 }
-
-.fp-toggle.on {
+.fp-btn:is([aria-expanded="true"], [aria-pressed="true"], .on) {
   color: var(--accent-text);
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border-strong));
+  &:hover:not(:disabled) {
+    color: var(--accent-text);
+    border-color: var(--accent);
+  }
 }
 .fp-body {
   flex: 1 1 auto;
@@ -147,9 +182,6 @@
   flex-direction: column;
   align-items: flex-start;
   gap: 8px;
-  & .panel-btn {
-    margin-left: calc(-1px - var(--panel-btn-pad));
-  }
 }
 .code-view,
 .diff-view {
@@ -447,7 +479,14 @@
   /* The touch targets already separate adjacent glyphs. Reserve a
      parent button and a readable filename before moving the actions below. */
   .fp-file-bar .fp-actions {
+    gap: 2px;
+  }
+  .fp-file-bar .fp-group {
     gap: 0;
+  }
+  .fp-actions > .fp-group + .fp-group {
+    margin-inline-start: 2px;
+    padding-inline-start: 4px;
   }
   .fp-location:not(:has(.fp-roots)) {
     flex-basis: calc(var(--hit-control) + var(--space-1) + 64px);

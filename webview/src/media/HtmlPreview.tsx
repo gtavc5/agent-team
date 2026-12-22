@@ -105,6 +105,7 @@ export function HtmlPreview({
           ))}
         </select>
         <button
+          type="button"
           className={`fp-btn fp-js-btn${running ? " is-on" : ""}`}
           aria-pressed={running}
           disabled={!grant}
@@ -141,6 +142,7 @@ export function HtmlPreview({
           <div className="file-note file-error">
             {error}{" "}
             <button
+              type="button"
               className="fp-btn"
               onClick={() => {
                 setError(undefined);

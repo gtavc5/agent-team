@@ -44,7 +44,8 @@ export function VoiceBar({
           onClick={voice.cancel}
           title={voice.requesting ? "Cancel microphone request" : "Cancel transcription"}
         >
-          Cancel
+          <Icon name="close" />
+          <span>Cancel</span>
         </button>
       </div>
     );
@@ -132,6 +133,7 @@ export function VoiceErrorBanner({ voice }: { voice: VoiceRecorderController }) 
         className="voice-error-close"
         onClick={voice.dismissError}
         aria-label="Dismiss voice error"
+        title="Dismiss voice error"
       >
         <Icon name="close" />
       </button>

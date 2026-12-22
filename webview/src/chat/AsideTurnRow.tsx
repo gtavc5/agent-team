@@ -310,7 +310,7 @@ export function AsideTurnRow({
                         onQuoteSingle(aside, prose === body ? msg : { ...msg, content: prose });
                       }}
                     >
-                      ↩
+                      <Icon name="quote" />
                     </button>
                   )}
                   {COPYABLE_STATUSES.has(msg.status) && prose.trim() && (
@@ -321,6 +321,7 @@ export function AsideTurnRow({
                       type="button"
                       className="btn-inline aside-turn-more"
                       aria-label={`More actions for ${advisor?.name ?? "Advisor"}`}
+                      title={`More actions for ${advisor?.name ?? "Advisor"}`}
                       aria-haspopup="menu"
                       aria-expanded={menuOpen === "right"}
                       onClick={(e) => {
@@ -328,7 +329,7 @@ export function AsideTurnRow({
                         onToggleMenu(msg.id, "right");
                       }}
                     >
-                      ⋯
+                      <Icon name="pending" />
                     </button>
                     {menuOpen === "right" && menuEl("right")}
                   </div>

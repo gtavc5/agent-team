@@ -76,8 +76,19 @@
     background: var(--bg-hover);
   }
 }
+.voice-btn-cancel {
+  border: 1px solid var(--border-strong);
+  background: var(--bg-tertiary);
+  color: var(--text-primary);
+  font-weight: 500;
+  &:hover {
+    background: var(--bg-hover);
+    border-color: var(--text-muted);
+  }
+}
 .voice-btn-done,
 .voice-error-retry {
+  border: 1px solid var(--border-strong);
   background: var(--glass-well);
   color: var(--text-primary);
   &:hover {

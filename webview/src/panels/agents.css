@@ -209,15 +209,13 @@
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 4px;
+  gap: 6px;
   margin-left: auto;
-  & > :last-child:not(.ap-icon-action) {
-    padding-right: 4px;
-    margin-right: -5px;
-  }
 }
 .ap-add {
   color: var(--accent-text);
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 36%, var(--border-strong));
 }
 .ap-location {
   display: flex;
@@ -423,10 +421,19 @@
   height: var(--hit-row);
   padding: 0;
   border-radius: var(--radius);
+  border-color: transparent;
+  background: transparent;
+  font-weight: 400;
   color: var(--text-secondary);
+  & .icon {
+    width: 16px;
+    height: 16px;
+  }
 }
 .panel-btn.ap-icon-action.danger {
   color: var(--error);
+  background: transparent;
+  border-color: transparent;
 }
 .ap-more {
   margin-block: -3px;
@@ -537,8 +544,7 @@
   .ap-session-head {
     padding: 0 var(--ap-pad) 0 0;
     & .ap-add {
-      padding-inline: 6px;
-      margin-right: -6px;
+      padding-inline: 8px;
     }
     gap: 0;
     & .ap-when {

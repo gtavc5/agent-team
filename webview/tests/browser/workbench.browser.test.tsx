@@ -321,6 +321,8 @@ it.each(viewports)(
     await expect.element(note).not.toBeInTheDocument();
     await expect.element(notes.getByRole("treeitem", { name: imageName })).toBeVisible();
     await notes.getByRole("button", { name: "Objectives" }).click();
+    const projectActions = board.getByRole("button", { name: "Project actions" });
+    await projectActions.click();
     const seal = board.getByRole("button", { name: "Seal project" });
     await seal.click();
     const confirm = page.getByRole("dialog", { name: "Seal project" });
@@ -332,7 +334,7 @@ it.each(viewports)(
     await userEvent.tab({ shift: true });
     await expect.element(confirm.getByRole("button", { name: "Seal project" })).toHaveFocus();
     await userEvent.keyboard("{Escape}");
-    await expect.element(seal).toHaveFocus();
+    await expect.element(projectActions).toHaveFocus();
     expect(sock.frames().some((frame) => frame.type === "seal_project")).toBe(false);
     await userEvent.keyboard("{Escape}");
     // Reopening must work immediately, including while the board fades.
@@ -1030,6 +1032,7 @@ it.each([
     await expect
       .poll(() => container.querySelector(".diagram-preview")?.getAttribute("data-theme"))
       .toBe(otherTheme);
+    await Promise.all(preview.getAnimations().map((animation) => animation.finished));
     expectPaint();
     await page.getByRole("button", { name: "Show code" }).click();
     expect(pre.hidden).toBe(false);
@@ -1448,18 +1451,18 @@ it.each(viewports)(
         (font) => font.family.includes("Sarasa") && font.status === "loaded",
       ),
     ).toBe(true);
-    const plain = get("#msg-plain .message-content", container);
+    const enhancedMeta = get("#msg-enhanced .message-meta", container);
     const enhanced = get("#msg-enhanced .message-content", container);
-    const prefix = get(".worker-report-prefix", enhanced);
+    const prefix = get(".worker-report-prefix", enhancedMeta);
     const avatar = get(".worker-report-avatar .agent-avatar", prefix);
     const name = get(".worker-report-agent", prefix);
     expect(prefix.textContent).toContain("Finished:");
     expect(name.textContent).toBe("Laffey");
     expect(get("#msg-enhanced .from-author", container).textContent).toBe("modules");
-    expect(box(enhanced).height).toBe(box(plain).height);
-    expect(box(prefix.parentElement!).height).toBe(box(get("p", plain)).height);
-    expect(box(avatar).top).toBeGreaterThanOrEqual(box(prefix.parentElement!).top - 0.5);
-    expect(box(avatar).bottom).toBeLessThanOrEqual(box(prefix.parentElement!).bottom + 0.5);
+    expect(enhanced.querySelector(".worker-report-prefix")).toBeNull();
+    expect(enhanced.textContent).not.toMatch(/^Finished:/);
+    expect(box(avatar).top).toBeGreaterThanOrEqual(box(prefix).top - 0.5);
+    expect(box(avatar).bottom).toBeLessThanOrEqual(box(prefix).bottom + 0.5);
     expect(
       paintedContrast(getComputedStyle(name).color, [
         getComputedStyle(document.body).backgroundColor,
@@ -1469,10 +1472,11 @@ it.each(viewports)(
       contrast(getComputedStyle(avatar).color, getComputedStyle(avatar).backgroundColor),
     ).toBeGreaterThanOrEqual(4.5);
 
+    const longMeta = get("#msg-long .message-meta", container);
     const long = get("#msg-long .message-content", container);
-    const marks = [...contentsRange(get(".worker-report-prefix", long)).getClientRects()];
+    const marks = [...contentsRange(get(".worker-report-prefix", longMeta)).getClientRects()];
     if (width === 390) expect(new Set(marks.map((mark) => mark.top)).size).toBeGreaterThan(1);
-    for (const mark of marks) expect(mark.right).toBeLessThanOrEqual(box(long).right + 0.5);
+    for (const mark of marks) expect(mark.right).toBeLessThanOrEqual(box(longMeta).right + 0.5);
     for (const content of [enhanced, long]) {
       expect(content.textContent).toContain(reportBody);
       expect(content.scrollWidth).toBeLessThanOrEqual(content.clientWidth + 1);

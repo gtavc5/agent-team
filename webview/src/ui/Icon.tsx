@@ -3,10 +3,16 @@
 export const ICONS = {
   undo: "M6 2.5 2.5 6 6 9.5M3 6h6.5a4 4 0 0 1 0 8H7",
   pen: "M3 13.5h10M10.5 2.5l3 3-6.5 6.5H4v-3z",
-  box: "M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4",
+  // Marquee corners with a bottom-right crosshair so Box select stays distinct from maximize.
+  box: "M2.5 5.5V2.5h3M8.5 2.5h3v3M2.5 8.5v3h3M11.5 9v5M9 11.5h5",
   chevronDown: "M4 6l4 4 4-4",
   chevronUp: "M4 10l4-4 4 4",
   chevronLeft: "M10 4L6 8l4 4",
+  quote: "M6 4.5 2.5 8 6 11.5M3 8h6.5a4 4 0 0 1 4 4v1",
+  minus: "M3.5 8h9",
+  jump: "M4 3v5.5a2 2 0 0 0 2 2h7M10 7.5l3 3-3 3",
+  arrowDown: "M8 3v10M4.5 9.5 8 13l3.5-3.5",
+  arrowLeft: "M13 8H3M6.5 4.5 3 8l3.5 3.5",
   mic: "M8 2a2 2 0 0 1 2 2v4a2 2 0 0 1-4 0V4a2 2 0 0 1 2-2zM4.5 7.5a3.5 3.5 0 0 0 7 0M8 11v3M6 14h4",
 
   board: "M2.5 3.5h11v9h-11zM6.2 3.5v9M9.8 3.5v9",
@@ -31,7 +37,7 @@ export const ICONS = {
   sparkles: "M6.5 3Q7.5 8 12 8.5Q7.5 9 6.5 14Q5.5 9 1 8.5Q5.5 8 6.5 3ZM12 1.5v4m-2-2h4",
   compact: "M3 2l5 4 5-4M3 14l5-4 5 4",
   alert: "M13.5 8a5.5 5.5 0 1 1-11 0 5.5 5.5 0 0 1 11 0ZM8 5v3.5m0 2.5h.01",
-  copyPath: "M2 10V2.5h4L7.5 4h4M5 13.5V6h3l1.5 1.5H14v6z",
+  copyPath: "M5.5 5.5h8v8h-8zM2.5 10.5v-8h8M10.75 7.5 8.25 11.5",
   copyImage: "M5 5h9v8.5H5zM2 10V2h9M5 12l3.5-3.5 2.5 2.5 1.5-1.5L14 11M11.5 7h.01",
   download: "M8 2v8M4.5 6.5 8 10l3.5-3.5M2.5 10v3.5h11V10",
   external: "M9 2.5h4.5V7M13 3 7 9M6 3.5H2.5v10h10V10",

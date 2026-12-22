@@ -244,8 +244,10 @@ export function FilesPanel({
         <div className="fp-bar">
           {(changed || !changesOnly) && (
             <button
+              type="button"
               className="fp-btn fp-up"
               title={changed ? "All changes" : "Files"}
+              aria-label={changed ? "All changes" : "Files"}
               onClick={() => (changed ? setChanged(null) : switchMode(undefined))}
             >
               <Icon name="up" />
@@ -283,6 +285,7 @@ export function FilesPanel({
           )}
           {changed && changed.status !== "deleted" && (
             <button
+              type="button"
               className="fp-btn"
               title="Open the file"
               onClick={() => {
@@ -296,8 +299,10 @@ export function FilesPanel({
           )}
           {!changesOnly && (
             <button
+              type="button"
               className="fp-btn fp-toggle on"
               title="Back to the files"
+              aria-label="Back to the files"
               aria-pressed="true"
               onClick={() => switchMode(undefined)}
             >
@@ -362,8 +367,10 @@ export function FilesPanel({
       <div className="fp-bar fp-file-bar">
         <div className="fp-location">
           <button
+            type="button"
             className="fp-btn fp-up"
             title="Parent folder"
+            aria-label="Parent folder"
             onClick={() => open(parentOf(path))}
           >
             <Icon name="parent" />
@@ -389,47 +396,57 @@ export function FilesPanel({
         </div>
         <div className="fp-actions">
           <ReaderActions nav={nav} path={view?.kind === "text" ? path : undefined} />
-          <CopyButton
-            className="fp-btn"
-            source={path}
-            label="Copy path"
-            icon="copyPath"
-            text={() => path}
-          />
+          <div className="fp-group">
+            <CopyButton
+              className="fp-btn"
+              source={path}
+              label="Copy path"
+              icon="copyPath"
+              text={() => path}
+            />
+          </div>
         </div>
         <div className="fp-actions">
-          {view?.kind === "image" && <CopyImageButton key={raw} raw={raw} preview={image} />}
-          {canDownload && (
-            <>
-              <a
-                className="fp-btn"
-                href={raw + "&download=1"}
-                download={filename}
-                title="Download"
-                aria-label="Download"
-              >
-                <Icon name="download" />
-              </a>
-              <a
-                className="fp-btn"
-                href={raw}
-                target="_blank"
-                rel="noopener noreferrer"
-                title="Open raw file in a new tab"
-                aria-label="Raw"
-              >
-                <Icon name="external" />
-              </a>
-            </>
+          {(view?.kind === "image" || canDownload) && (
+            <div className="fp-group">
+              {view?.kind === "image" && <CopyImageButton key={raw} raw={raw} preview={image} />}
+              {canDownload && (
+                <>
+                  <a
+                    className="fp-btn"
+                    href={raw + "&download=1"}
+                    download={filename}
+                    title="Download"
+                    aria-label="Download"
+                  >
+                    <Icon name="download" />
+                  </a>
+                  <a
+                    className="fp-btn"
+                    href={raw}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    title="Open raw file in a new tab"
+                    aria-label="Raw"
+                  >
+                    <Icon name="external" />
+                  </a>
+                </>
+              )}
+            </div>
           )}
-          <button
-            className="fp-btn fp-toggle"
-            title="Changes against the base branch"
-            aria-pressed="false"
-            onClick={() => switchMode("branch")}
-          >
-            <Icon name="changes" />
-          </button>
+          <div className="fp-group">
+            <button
+              type="button"
+              className="fp-btn fp-toggle"
+              title="Changes against the base branch"
+              aria-label="Changes against the base branch"
+              aria-pressed="false"
+              onClick={() => switchMode("branch")}
+            >
+              <Icon name="changes" />
+            </button>
+          </div>
         </div>
       </div>
       <div className="fp-body">

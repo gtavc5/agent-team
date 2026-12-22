@@ -74,6 +74,21 @@
   align-items: center;
   gap: 3px;
   font-variant-numeric: tabular-nums;
+  padding: 1px 4px;
+  color: var(--text-muted);
+  background: transparent;
+  border-color: transparent;
+  font-weight: 400;
+  &:hover:not(:disabled) {
+    color: var(--text-primary);
+    background: var(--bg-hover);
+    border-color: transparent;
+  }
+  &[aria-expanded="true"] {
+    color: var(--accent-text);
+    background: var(--accent-soft);
+    border-color: transparent;
+  }
 }
 .tool-toggle .spinner,
 :is(.tool-toggle, .tool-collapse, .trace-collapse) .icon {
@@ -95,6 +110,15 @@
   margin: 2px auto 0;
   padding-inline: 6px;
   line-height: 16px;
+  color: var(--text-muted);
+  background: transparent;
+  border-color: transparent;
+  font-weight: 400;
+  &:hover:not(:disabled) {
+    color: var(--text-primary);
+    background: var(--bg-hover);
+    border-color: transparent;
+  }
   &:focus-visible {
     outline-offset: 0;
   }
@@ -665,10 +689,17 @@
 .subagent-pagination {
   display: flex;
   flex-wrap: wrap;
-  align-items: baseline;
-  gap: 2px 8px;
+  align-items: center;
+  gap: 2px 4px;
   color: var(--text-muted);
   font-size: var(--fs-meta);
+  & > span {
+    margin-inline-end: 4px;
+  }
+  & .icon {
+    width: 13px;
+    height: 13px;
+  }
 }
 .subagent-summary {
   --callout-accent: var(--status-accent);

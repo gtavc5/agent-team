@@ -101,8 +101,7 @@ function LocalWallpaper() {
   }
 
   return (
-    <div className="appearance-group">
-      <span>Wallpaper</span>
+    <>
       <input
         ref={input}
         type="file"
@@ -143,7 +142,7 @@ function LocalWallpaper() {
             "Replace"
           ) : (
             <>
-              <Icon name="image" /> Choose or drop an image
+              <Icon name="image" /> Choose or drop wallpaper
             </>
           )}
         </button>
@@ -174,8 +173,12 @@ function LocalWallpaper() {
           </div>
         )}
       </div>
-      {(busy || error) && <span role="status">{busy ? "Loading…" : error}</span>}
-    </div>
+      {(busy || error) && (
+        <span className="appearance-status" role="status">
+          {busy ? "Loading…" : error}
+        </span>
+      )}
+    </>
   );
 }
 
@@ -194,10 +197,9 @@ export function Appearance({
       hint="Saved only in this browser"
       sidebarOpen={sidebarOpen}
       className="appearance-popover"
-    >
-      <div className="appearance-group">
-        <span>Theme</span>
+      headerAction={
         <SegmentedControl
+          className="appearance-theme"
           label="Theme"
           value={theme}
           options={themes}
@@ -205,7 +207,8 @@ export function Appearance({
             if (controller.get() !== next) controller.toggle();
           }}
         />
-      </div>
+      }
+    >
       <LocalWallpaper />
     </SidebarPopover>
   );

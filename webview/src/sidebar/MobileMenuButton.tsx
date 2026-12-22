@@ -18,13 +18,15 @@ export function MobileMenuButton({
     (s) => summarizeAttention(s.workspaces, activeWsId, s.projects),
     shallowEqual,
   );
+  const label = `${expanded ? "Close" : "Open"} workspace menu: ${describeAttention(attention, "background session")}`;
   return (
     <button
       type="button"
       className={`mobile-menu-btn${compact ? " compact" : ""}`}
       aria-controls="workspace-sidebar"
       aria-expanded={expanded}
-      aria-label={`${expanded ? "Close" : "Open"} workspace menu: ${describeAttention(attention, "background session")}`}
+      aria-label={label}
+      title={label}
       onClick={onClick}
     >
       <Icon name="sidebar" />

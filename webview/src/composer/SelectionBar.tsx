@@ -43,6 +43,7 @@ function IntentButtons({
           type="button"
           key={intent}
           className="pick-pen-btn"
+          aria-label={icons[intent].label}
           title={icons[intent].label}
           aria-pressed={selected === intent}
           onClick={() => onSelect(intent)}
@@ -266,7 +267,8 @@ function TrayFooter({
             aria-expanded={menu === "recipient"}
             onClick={() => setMenu(menu === "recipient" ? null : "recipient")}
           >
-            To {recipient.name} ▾
+            <span className="clip">To {recipient.name}</span>
+            <Icon name="chevronDown" className="pick-tray-caret" />
           </button>
         )}
         <button
@@ -276,7 +278,8 @@ function TrayFooter({
           aria-expanded={menu === "room"}
           onClick={() => setMenu(menu === "room" ? null : "room")}
         >
-          Move to ▾
+          <span>Move to</span>
+          <Icon name="chevronDown" className="pick-tray-caret" />
         </button>
         <button type="button" className="pick-btn-attach" onClick={onExit}>
           Done

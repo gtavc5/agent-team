@@ -17,7 +17,7 @@ import { PendingDeliveryStatus, QueuedBadge } from "./QueuedDelivery";
 import { SessionLinkContext } from "./TimelineBanners";
 import { timelineBlocks } from "./events";
 import { LocalDayContext, parseLocalDayKey } from "./localDay";
-import { MdBlock, StreamingMdBlock } from "./markdown";
+import { MdBlock, StreamingMdBlock, WorkerReportPrefix } from "./markdown";
 import type { RawBlock, RawViewRequest } from "../ui/planSource";
 import { TranscriptChoiceScope } from "./transcriptChoices";
 
@@ -81,8 +81,16 @@ export function MessageAttachments({ msg }: { msg: Message }) {
   );
 }
 
+const SETEXT_WORKER_REPORT = /^(Finished|Progress):\r?\n\s*[-=]+\s*(?:\r?\n|$)/;
+
 export function workerReportPrefix(content: string): string | undefined {
   return /^(Finished|Progress):(?=\r?\n|$)/.exec(content)?.[0];
+}
+
+function splitLiftedWorkerReport(content: string): { prefix: string; body: string } | undefined {
+  const match = /^(Finished|Progress):(?:\r?\n(?:[ \t]*\r?\n)?|$)/.exec(content);
+  if (!match || SETEXT_WORKER_REPORT.test(content)) return undefined;
+  return { prefix: `${match[1]}:`, body: content.slice(match[0].length) };
 }
 
 export function renderMentionContent(
@@ -271,6 +279,11 @@ export const MessageItem = memo(function MessageItem({
   );
 
   const body = msg.content ?? "";
+  const liftedWorkerReport =
+    isUser && !compact && from?.role === "worker" && workerAgent
+      ? splitLiftedWorkerReport(body)
+      : undefined;
+  const displayBody = liftedWorkerReport ? liftedWorkerReport.body : body;
   const { segments, tailAt, prose } = isUser
     ? { segments: [], tailAt: -1, prose: body }
     : messageSegments(body, detailEvents, streaming);
@@ -328,7 +341,7 @@ export const MessageItem = memo(function MessageItem({
               <ReplyAvatar agent={agent} />
             )}
           </div>
-          <div className="message-body">
+          <div className="message-meta">
             {!compact && (
               <div className="message-header">
                 {isUser ? (
@@ -403,7 +416,11 @@ export const MessageItem = memo(function MessageItem({
               </div>
             )}
             {!isUser && <MessageStatus msg={msg} onOpenContext={onOpenContext} />}
-
+            {liftedWorkerReport && workerAgent && (
+              <WorkerReportPrefix agent={workerAgent} prefix={liftedWorkerReport.prefix} />
+            )}
+          </div>
+          <div className="message-body">
             {msg.status === "outcome_unknown" && (
               <div className="delivery-outcome-unknown" role="status">
                 {from?.role === "worker"
@@ -426,12 +443,12 @@ export const MessageItem = memo(function MessageItem({
             <MessageAttachments msg={msg} />
 
             {isUser
-              ? body && (
+              ? displayBody && (
                   <div className="message-content" onCopy={copySelectionAsMarkdown}>
                     {renderMentionContent(
-                      body,
+                      displayBody,
                       agents,
-                      from?.role === "worker" ? workerAgent : undefined,
+                      !liftedWorkerReport && from?.role === "worker" ? workerAgent : undefined,
                       openMessageRaw,
                     )}
                   </div>
@@ -478,7 +495,7 @@ export const MessageItem = memo(function MessageItem({
             <div className="message-gutter">
               <ReplyAvatar agent={target} />
             </div>
-            <div className="message-body">
+            <div className="message-meta">
               <div className="message-header">
                 <AgentHeading agent={target} starting />
               </div>

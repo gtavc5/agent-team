@@ -225,6 +225,8 @@
   & .panel-btn {
     margin-left: auto;
     color: var(--accent-text);
+    background: var(--accent-soft);
+    border-color: color-mix(in srgb, var(--accent) 36%, var(--border-strong));
   }
 }
 .side-panel-titles {
@@ -279,13 +281,33 @@
 }
 .panel-btn {
   --panel-btn-pad: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
   flex-shrink: 0;
   min-height: 24px;
   padding: 0 var(--panel-btn-pad);
   font-size: var(--fs-meta);
-  color: var(--text-secondary);
-  border: 1px solid transparent;
+  font-weight: 500;
+  color: var(--text-primary);
+  background: var(--bg-tertiary);
+  border: 1px solid var(--border-strong);
   border-radius: var(--radius-sm);
+  & .icon {
+    width: 13px;
+    height: 13px;
+  }
+  &.danger {
+    color: var(--error);
+    background: var(--error-soft);
+    border-color: color-mix(in srgb, var(--error) 40%, var(--border-strong));
+  }
+  &:not(.danger):is([aria-pressed="true"], [aria-expanded="true"]) {
+    color: var(--accent-text);
+    background: var(--accent-soft);
+    border-color: color-mix(in srgb, var(--accent) 42%, var(--border-strong));
+  }
 }
 .side-panel-body {
   flex: 1;
@@ -426,7 +448,8 @@
   }
   .panel-btn {
     &:hover:not(:disabled) {
-      color: var(--text-primary);
+      color: var(--text-strong);
+      background: var(--bg-hover);
       border-color: var(--text-muted);
     }
     &.danger:hover:not(:disabled) {

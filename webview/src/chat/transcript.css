@@ -1,8 +1,7 @@
 :root {
   --chat-gutter-x: 20px;
-  --chat-avatar-size: 32px;
+  --chat-avatar-size: 40px;
   --chat-gutter-gap: 12px;
-  --chat-text-spine: 64px;
 }
 .agent-avatar {
   border-radius: 50%;
@@ -18,13 +17,13 @@
 }
 .avatar-user,
 .avatar-from {
-  width: 32px;
-  height: 32px;
+  width: var(--chat-avatar-size);
+  height: var(--chat-avatar-size);
   border-radius: 50%;
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 14px;
+  font-size: calc(var(--chat-avatar-size) * 0.42);
   font-weight: 600;
 }
 .avatar-user {
@@ -85,12 +84,17 @@
   }
 }
 .message {
-  display: flex;
-  gap: var(--chat-gutter-gap);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
   padding: 8px var(--chat-gutter-x);
   line-height: 1.58;
+  &:has(> .message-gutter) {
+    grid-template-columns: var(--chat-avatar-size) minmax(0, 1fr);
+    grid-template-rows: auto 1fr;
+    column-gap: var(--chat-gutter-gap);
+  }
   /* Keep virtualized text rows on the same grid as integral scroll offsets. */
-  & :is(.message-header, .message-content) {
+  & .message-content {
     line-height: round(nearest, 1.58em, 1px);
   }
   &:hover .message-actions button {
@@ -129,23 +133,87 @@
   }
 }
 .message-gutter {
-  flex-shrink: 0;
-  width: 32px;
-  padding-top: 2px;
+  grid-column: 1;
+  grid-row: 1 / -1;
+  align-self: start;
+  width: var(--chat-avatar-size);
+  /* Avatar diameter matches 2-line .message-meta height (40px wide / 38px narrow) with zero
+     padding-top so top and bottom tangents align flush; stays top-aligned if status/prefix wraps. */
+  --avatar-size-override: var(--chat-avatar-size);
+}
+.message-meta {
+  grid-column: 2;
+  grid-row: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  &:has(> .message-status, > .worker-report-prefix) {
+    min-height: var(--chat-avatar-size);
+    justify-content: space-between;
+  }
 }
 .message-body {
-  flex: 1;
   min-width: 0;
+  margin-top: 4px;
+  &:empty {
+    display: none;
+  }
+}
+.message:has(> .message-gutter) > .message-body {
+  grid-column: 2;
+  grid-row: 2;
+}
+:where(.message-user:not(:has(> .message-meta > .worker-report-prefix)), .message-compact)
+  > .message-body {
+  margin-top: 2px;
 }
 .message-header {
   display: flex;
   align-items: baseline;
   gap: 8px;
-  margin-bottom: 3px;
   min-width: 0;
+  line-height: 18px;
 }
 :is(.message-user, .message-agent) .message-header {
   flex-wrap: nowrap;
+}
+/* Narrow containers (phones & split desktop) switch to top avatar row + full-width body. */
+@container transcript (max-width: 560px) {
+  .message:has(> .message-gutter) {
+    --chat-avatar-size: 38px;
+    --chat-gutter-gap: 10px;
+    grid-template-rows: auto auto;
+    & > .message-gutter {
+      grid-row: 1;
+      align-self: start;
+    }
+    & > .message-body {
+      grid-column: 1 / -1;
+      grid-row: 2;
+      margin-top: 6px;
+    }
+  }
+  /* Single-line headers center beside the 38px avatar; 2-line headers stretch flush top/bottom. */
+  .message:has(> .message-gutter):not(.message-compact)
+    > .message-meta:not(:has(> .message-status, > .worker-report-prefix)) {
+    align-self: center;
+  }
+  .message-header {
+    line-height: 16px;
+  }
+  .message-actions {
+    --message-action-height: 16px;
+  }
+  .message-compact:has(> .message-gutter) > .message-body {
+    margin-top: 4px;
+  }
+  .message-compact .message-gutter {
+    display: none;
+  }
+  .message-compact .message-meta {
+    grid-column: 1 / -1;
+  }
 }
 /* A pinned panel can give the desktop reader less room than a phone. */
 @container transcript (max-width: 320px) {
@@ -175,6 +243,7 @@
 .message-time,
 .delivery-inline-slot {
   font-size: var(--fs-tag);
+  line-height: 1;
   color: var(--text-muted);
   white-space: nowrap;
 }
@@ -241,7 +310,6 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-bottom: 2px;
   min-height: 14px;
 }
 .message-status {
@@ -249,7 +317,6 @@
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
-  margin: 1px 0 5px;
 }
 .status-chip {
   display: inline-flex;
@@ -266,9 +333,10 @@
 }
 .ctx-chip {
   gap: 4px;
-  padding: 1px 7px 1px 5px;
+  padding: 0 7px 0 5px;
   border-radius: 999px;
   font-size: 11px;
+  line-height: 16px;
   font-variant-numeric: tabular-nums;
   color: var(--text-secondary);
   & svg {
@@ -340,6 +408,10 @@
     scale var(--motion-fast) var(--ease-out);
   &:focus-visible {
     opacity: 1;
+  }
+  & .icon {
+    width: 13px;
+    height: 13px;
   }
 }
 .system-message {
@@ -461,6 +533,27 @@
     display: inline-flex;
   }
 }
+.message-meta > .worker-report-prefix {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  column-gap: 4px;
+  row-gap: 2px;
+  align-self: flex-start;
+  max-width: 100%;
+  min-height: 16px;
+  line-height: 16px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  & > .worker-report-avatar {
+    margin-right: 0;
+    flex-shrink: 0;
+  }
+  & > .worker-report-agent {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+}
 .delivery-outcome-unknown {
   font-size: var(--fs-meta);
   color: var(--text-secondary);
@@ -528,6 +621,10 @@
   justify-content: center;
   line-height: 16px;
   color: var(--text-muted);
+  & .icon {
+    width: 12px;
+    height: 12px;
+  }
 }
 .forward-ref-kind {
   flex-shrink: 0;
@@ -681,8 +778,10 @@
     .message-gutter,
     .message-author,
     .message-time,
+    .message-meta > .worker-report-prefix,
     .forward-ref,
     .msg-images,
+    .attachment-chips,
     .message-content
   ) {
   opacity: 0.55;
@@ -691,23 +790,10 @@
 @media (max-width: 768px), (max-height: 500px) {
   :root {
     --chat-gutter-x: 10px;
-    --chat-avatar-size: 28px;
     --chat-gutter-gap: 8px;
-    --chat-text-spine: 46px;
-  }
-  .avatar-user,
-  .avatar-from,
-  .message-gutter .agent-avatar,
-  .message-gutter .agent-avatar img {
-    width: 28px !important;
-    height: 28px !important;
   }
   .message {
     padding: 6px var(--chat-gutter-x);
-    gap: var(--chat-gutter-gap);
-  }
-  .message-gutter {
-    width: 28px;
   }
   :is(.message-user, .message-agent) .message-header:has(.message-scheduled) {
     flex-wrap: wrap;

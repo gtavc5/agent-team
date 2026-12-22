@@ -1,5 +1,6 @@
 import { useMemo, type CSSProperties, type ReactNode } from "react";
 import { highlighted } from "../ui/highlight";
+import { Icon } from "../ui/Icon";
 import { FileIcon } from "./FileIcon";
 
 export type ChangeStatus = "added" | "modified" | "deleted" | "renamed" | "untracked";
@@ -178,7 +179,7 @@ export function ChangesList({
           onClick={() => toggle(key)}
         >
           <span className={`bn-caret${shut ? "" : " open"}`} aria-hidden="true">
-            ›
+            <Icon name="chevron" />
           </span>
           <FileIcon name={d.name.slice(d.name.lastIndexOf("/") + 1)} dir />
           <span className="clip dir-entry-name">{d.name}</span>

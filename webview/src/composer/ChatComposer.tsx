@@ -755,7 +755,10 @@ export const ChatComposer = memo(function ChatComposer({
         {isBundledQuote && draftTarget && quotedMsg && (
           <div className="quote-bar-bundle" role="region" aria-label="Quoted aside conclusions">
             <div className="quote-bundle-head">
-              <span className="quote-bundle-label">↩ Quoted from aside</span>
+              <span className="quote-bundle-label">
+                <Icon name="quote" />
+                Quoted from aside
+              </span>
               <div className="quote-bundle-chips">
                 {quotedMsg.sources.map((source) => {
                   const author = source.agentName ?? "Advisor";

@@ -1,19 +1,29 @@
-.appearance-group {
-  display: grid;
-  gap: 5px;
-  & > span:first-child {
-    padding-inline: 6px;
-    font-weight: 600;
-  }
-  & .segmented {
-    width: 100%;
+.appearance-popover[popover] {
+  width: min(
+    280px,
+    calc(100% - 2 * var(--edge) - env(safe-area-inset-left) - env(safe-area-inset-right))
+  );
+  gap: var(--space-2);
+  & header {
+    gap: var(--space-1);
+    & h2 {
+      margin-right: auto;
+    }
     & > button {
-      display: grid;
-      place-items: center;
-      flex: 1;
-      padding-inline: var(--space-1);
+      width: 32px;
+      height: 32px;
     }
   }
+}
+.appearance-theme > button {
+  display: grid;
+  place-items: center;
+  min-width: 32px;
+  min-height: 26px;
+  padding: 0;
+}
+.appearance-status {
+  padding-inline: 6px;
 }
 .wallpaper-drop {
   display: flex;
@@ -34,12 +44,21 @@
     justify-content: center;
     gap: var(--space-2);
     border-radius: calc(var(--popup-item-radius) - 3px);
-    min-height: max(var(--hit-control), 36px);
-    min-width: max(var(--hit-control), 36px);
+    min-height: 34px;
+    min-width: 34px;
     color: var(--text-secondary);
     &:enabled:hover {
       background: var(--bg-hover);
       color: var(--text-primary);
+    }
+  }
+  &:has(.wallpaper-preview) .wallpaper-choose {
+    background: var(--bg-hover);
+    border: 1px solid var(--glass-divider);
+    color: var(--text-primary);
+    &:enabled:hover {
+      background: var(--bg-hover-strong);
+      border-color: var(--border-strong);
     }
   }
   &.dragging {
@@ -58,7 +77,7 @@
   flex: 0 0 100%;
   display: flex;
   align-items: center;
-  gap: var(--space-2);
+  gap: 6px;
   padding: var(--space-1) 0 0 6px;
   border-top: 1px solid var(--glass-divider);
   & .segmented {
@@ -66,6 +85,13 @@
     min-width: 0;
     border: 0;
     background: transparent;
+    & > button {
+      display: grid;
+      place-items: center;
+      flex: 1;
+      min-height: 32px;
+      padding-inline: var(--space-1);
+    }
   }
 }
 .wallpaper-choose {
@@ -78,10 +104,39 @@
   -webkit-touch-callout: none;
 }
 .wallpaper-thumb {
-  width: 52px;
+  width: 48px;
   align-self: stretch;
   background: var(--wallpaper-image) center / cover;
   border-radius: inherit;
+}
+@media (max-width: 768px), (max-height: 500px) {
+  /* Visually compact header controls; expand touch hit area vertically without bloating card height. */
+  .appearance-popover[popover] header > button {
+    position: relative;
+    width: 34px;
+    height: 34px;
+    &::after {
+      content: "";
+      position: absolute;
+      inset: -5px;
+    }
+  }
+  .appearance-theme > button {
+    min-width: 34px;
+    min-height: 28px;
+    &::after {
+      content: "";
+      position: absolute;
+      inset: -5px 0;
+    }
+  }
+  .wallpaper-drop > button {
+    min-height: 36px;
+    min-width: 36px;
+  }
+  .wallpaper-glass .segmented > button {
+    min-height: 34px;
+  }
 }
 .wallpaper-curtain {
   position: fixed;

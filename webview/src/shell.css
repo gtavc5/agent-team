@@ -35,8 +35,14 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
     background: var(--text-muted);
     transition: background-color var(--motion-fast) var(--ease-out);
   }
-  &.on::before {
-    background: var(--success);
+  &[aria-pressed="true"],
+  &.on {
+    color: var(--success);
+    background: var(--success-soft);
+    border-color: color-mix(in srgb, var(--success) 42%, var(--border-strong));
+    &::before {
+      background: var(--success);
+    }
   }
 }
 .ws-report-btn {
@@ -183,9 +189,9 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
   &[aria-pressed="true"] {
     background: var(--bg-active);
     color: var(--accent-text);
-    border-color: color-mix(in srgb, var(--accent) 30%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 42%, var(--border-strong));
   }
-  &:hover {
+  &:hover:not([aria-pressed="true"]) {
     background: var(--bg-hover);
     color: var(--text-primary);
     border-color: var(--border-strong);

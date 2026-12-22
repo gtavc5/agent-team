@@ -121,11 +121,18 @@
   }
 }
 .bn-caret {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   flex-shrink: 0;
-  width: 10px;
-  text-align: center;
+  width: 12px;
+  height: 12px;
   color: var(--text-muted);
   transition: transform var(--motion-fast) var(--ease-out);
+  & .icon {
+    width: 12px;
+    height: 12px;
+  }
   &.open {
     transform: rotate(90deg);
   }
@@ -168,7 +175,7 @@
       margin-left: auto;
     }
   }
-  .bp-head > .segmented:not(.bp-modes) {
+  .bp-head .segmented:not(.bp-modes) {
     order: 6;
   }
   .bp-chip {

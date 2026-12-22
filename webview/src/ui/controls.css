@@ -149,24 +149,67 @@
     }
   }
   .btn-inline {
-    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    min-height: 22px;
+    color: var(--text-primary);
     font-size: var(--fs-meta);
-    padding: 1px 6px;
-    @media (hover: hover) {
+    font-weight: 500;
+    padding: 1px 7px;
+    border: 1px solid var(--border-strong);
+    background: var(--bg-tertiary);
+    &:hover:not(:disabled) {
+      color: var(--text-strong);
+      background: var(--bg-hover);
+      border-color: var(--text-muted);
+    }
+    &:is([aria-expanded="true"], [aria-pressed="true"]) {
+      color: var(--accent-text);
+      background: var(--accent-soft);
+      border-color: color-mix(in srgb, var(--accent) 42%, var(--border-strong));
+    }
+    /* Compact icon-only inline actions stay quiet at rest and reveal active state on toggle. */
+    &:has(> .icon:only-child) {
+      padding: 0;
+      min-width: 22px;
+      color: var(--text-muted);
+      background: transparent;
+      border-color: transparent;
+      font-weight: 400;
       &:hover:not(:disabled) {
         color: var(--text-primary);
         background: var(--bg-hover);
+        border-color: transparent;
+      }
+      &:is([aria-expanded="true"], [aria-pressed="true"]) {
+        color: var(--accent-text);
+        background: var(--accent-soft);
+        border-color: color-mix(in srgb, var(--accent) 42%, var(--border-strong));
       }
     }
   }
   .btn-ghost {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
     border: 1px solid var(--border-strong);
-    color: var(--text-secondary);
+    background: var(--bg-tertiary);
+    color: var(--text-primary);
     font-size: var(--fs-meta);
+    font-weight: 500;
     padding: 2px 9px;
     &:hover:not(:disabled) {
-      color: var(--text-primary);
+      color: var(--text-strong);
+      background: var(--bg-hover);
       border-color: var(--text-muted);
+    }
+    &:is([aria-expanded="true"], [aria-pressed="true"]) {
+      color: var(--accent-text);
+      background: var(--accent-soft);
+      border-color: color-mix(in srgb, var(--accent) 42%, var(--border-strong));
     }
   }
   .sealed-badge {

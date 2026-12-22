@@ -1,6 +1,7 @@
 import type { Placement } from "../../../shared/extension-ui";
 import type { LiveUi, LiveNotice } from "../state/extensionUi";
 import type { Workspace } from "../domain/client";
+import { Icon } from "../ui/Icon";
 
 // In flow on both sides of the composer, never overlay its controls. Extension
 // output is terminal text, not a chat message or trusted rich content.
@@ -45,9 +46,10 @@ export function ExtensionUi({
                   type="button"
                   className="btn-inline"
                   aria-label="Dismiss notification"
+                  title="Dismiss notification"
                   onClick={() => dismiss(n)}
                 >
-                  ×
+                  <Icon name="close" />
                 </button>
               </div>
             ))}

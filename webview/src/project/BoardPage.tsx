@@ -1,11 +1,16 @@
 import { exitPanel } from "../ui/useExitMotion";
 import type { ReactNode } from "react";
-import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { IssueRefContext, ProsePathContext } from "../chat/markdown";
 import type { IssueModules, Project } from "../domain/client";
 import { FileOpenContext, splitFileRef } from "../ui/fileRef";
 import { Icon } from "../ui/Icon";
-import { requestBoxCapture, useBoxCaptureAvailable } from "../ui/selectionOverlay";
+import {
+  isSelectionOverlayTarget,
+  requestBoxCapture,
+  useBoxCaptureAvailable,
+  useManagedPopover,
+} from "../ui/selectionOverlay";
 import { SegmentedControl } from "../ui/SegmentedControl";
 import { recordTelemetry } from "../ui/telemetry";
 import type { SessionInfo } from "./board";
@@ -75,13 +80,11 @@ export const BoardPage = memo(function BoardPage({
     setView,
     filter,
     setFilter,
-    counts,
     selected,
     setSelected,
     openObjective,
   } = objectiveBoard;
   const {
-    entries,
     shownIssues,
     currentIssue,
     issueFilter,
@@ -171,87 +174,101 @@ export const BoardPage = memo(function BoardPage({
     <div ref={exitPanel} className="board-overlay" onClick={onClose}>
       <div
         ref={pageRef}
-        className={`board-page${detail ? " has-detail" : ""}`}
+        className={`board-page${detail ? " has-detail" : ""}${showNotes ? " is-notes" : ""}`}
         role="dialog"
         aria-modal="true"
         aria-label={`${project.name} ${mode}`}
         tabIndex={-1}
         onClick={(e) => e.stopPropagation()}
       >
-        <header className={`bp-head${showNotes ? " no-search" : ""}`}>
-          <ProjectName name={project.name} onRename={onRename} readOnly={sealed} />
-          {sealed && (
-            <span
-              className="bp-sealed sealed-badge sealed-badge-pill"
-              title={project.sealedReason ?? undefined}
-            >
-              Sealed (read-only)
-            </span>
-          )}
-          <SegmentedControl
-            className="bp-modes"
-            label="Show"
-            value={mode}
-            onChange={choose}
-            options={[
-              { value: "objectives", label: "Objectives" },
-              {
-                value: "issues",
-                label: (
-                  <>Issues{openIssues > 0 && <span className="bp-count">{openIssues}</span>}</>
-                ),
-              },
-              { value: "notes", label: "Notes" },
-            ]}
-          />
-          {!showNotes && (
-            <span className="bp-summary">
-              {showIssues
-                ? `${entries.filter((e) => e.issue.state === "open").length} open, ${entries.filter((e) => e.issue.state === "decision").length} to decide, ${entries.filter((e) => e.issue.state === "accepted").length} accepted`
-                : `${counts.active} active, ${counts.later} later, ${counts.done} done`}
-            </span>
-          )}
-          {!showNotes && (
-            <input
-              ref={searchRef}
-              className="bp-search"
-              type="search"
-              placeholder={showIssues ? "Search issues…" : "Search objectives…"}
-              value={showIssues ? issueFilter.search : filter.search}
-              onChange={(e) =>
-                showIssues
-                  ? setIssueFilter((f) => ({ ...f, search: e.target.value }))
-                  : setFilter((f) => ({ ...f, search: e.target.value }))
-              }
-            />
-          )}
-          {mode === "objectives" && (
+        <header className={`bp-head bp-head-grid${showNotes ? " no-search" : ""}`}>
+          <div className="bp-head-nav">
+            <ProjectName name={project.name} onRename={onRename} readOnly={sealed} />
+          </div>
+          <div className="bp-head-main">
             <SegmentedControl
-              label="View"
-              value={view}
-              onChange={setView}
+              className="bp-modes"
+              label="Show"
+              value={mode}
+              onChange={choose}
               options={[
-                { value: "list", label: "List" },
-                { value: "graph", label: "Dependencies" },
+                { value: "objectives", label: "Objectives" },
+                {
+                  value: "issues",
+                  label: (
+                    <>Issues{openIssues > 0 && <span className="bp-count">{openIssues}</span>}</>
+                  ),
+                },
+                { value: "notes", label: "Notes" },
               ]}
             />
-          )}
-          <div className="bp-head-actions">
-            {canBoxCapture && (
+            {!showNotes && (
+              <input
+                ref={searchRef}
+                className="bp-search"
+                type="search"
+                placeholder={showIssues ? "Search issues…" : "Search objectives…"}
+                value={showIssues ? issueFilter.search : filter.search}
+                onChange={(e) =>
+                  showIssues
+                    ? setIssueFilter((f) => ({ ...f, search: e.target.value }))
+                    : setFilter((f) => ({ ...f, search: e.target.value }))
+                }
+              />
+            )}
+          </div>
+          <div className="bp-head-right">
+            {mode === "objectives" && (
+              <SegmentedControl
+                className="bp-view"
+                label="View"
+                value={view}
+                onChange={setView}
+                options={[
+                  { value: "list", label: "List" },
+                  { value: "graph", label: "Dependencies" },
+                ]}
+              />
+            )}
+            {sealed && (
+              <span
+                className="bp-sealed sealed-badge sealed-badge-pill"
+                title={project.sealedReason ?? undefined}
+              >
+                Sealed (read-only)
+              </span>
+            )}
+            <div className="bp-head-actions">
+              {!sealed && (
+                <ProjectActionsMenu
+                  archived={Boolean(project.archivedAt)}
+                  onArchive={onArchive}
+                  onSeal={onSeal}
+                  onDelete={onDelete}
+                />
+              )}
+              {canBoxCapture && (
+                <button
+                  type="button"
+                  className="side-panel-btn bp-box"
+                  data-box-capture-trigger=""
+                  aria-label="Box select"
+                  title="Select a region to attach to chat"
+                  onClick={() => requestBoxCapture()}
+                >
+                  <Icon name="box" />
+                </button>
+              )}
               <button
                 type="button"
-                className="side-panel-btn bp-box"
-                data-box-capture-trigger=""
-                aria-label="Box select"
-                title="Select a region to attach to chat"
-                onClick={() => requestBoxCapture()}
+                className="side-panel-btn bp-close"
+                aria-label="Close"
+                title="Close"
+                onClick={onClose}
               >
-                <Icon name="box" />
+                <Icon name="close" />
               </button>
-            )}
-            <button className="side-panel-btn bp-close" aria-label="Close" onClick={onClose}>
-              <Icon name="close" />
-            </button>
+            </div>
           </div>
         </header>
 
@@ -288,15 +305,96 @@ export const BoardPage = memo(function BoardPage({
             links={links}
             onOpenSession={onOpenSession}
             onOpenIssue={(id) => issueRefs?.open(id)}
-            onArchive={onArchive}
-            onSeal={onSeal}
-            onDelete={onDelete}
           />
         )}
       </div>
     </div>
   );
 });
+
+function ProjectActionsMenu({
+  archived,
+  onArchive,
+  onSeal,
+  onDelete,
+}: {
+  archived: boolean;
+  onArchive?: (archived: boolean) => void;
+  onSeal?: () => void;
+  onDelete: () => void;
+}) {
+  const id = useId();
+  const [open, setOpen] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const list = useRef<HTMLDivElement>(null);
+  const syncManagedPopover = useManagedPopover(list, trigger, { restoreFocusOnEscape: true });
+  const choose = (action: () => void) => {
+    list.current?.hidePopover?.();
+    // Return focus to the visible trigger before opening any confirmation modal.
+    trigger.current?.focus({ preventScroll: true });
+    action();
+  };
+  return (
+    <div
+      className="bp-menu-wrap"
+      onBlur={(event) => {
+        if (
+          event.relatedTarget &&
+          !event.currentTarget.contains(event.relatedTarget) &&
+          !isSelectionOverlayTarget(event.relatedTarget)
+        ) {
+          list.current?.hidePopover?.();
+        }
+      }}
+    >
+      <button
+        ref={trigger}
+        type="button"
+        className="side-panel-btn bp-menu-trigger"
+        popoverTarget={id}
+        aria-label="Project actions"
+        title="Project actions"
+        aria-expanded={open}
+      >
+        <Icon name="pending" />
+      </button>
+      <div
+        id={id}
+        ref={list}
+        popover="manual"
+        data-popover-surface=""
+        className="bp-action-list"
+        role="group"
+        aria-label="Project actions"
+        inert={!open}
+        onToggle={(event) => {
+          const visible = event.newState === "open";
+          if (list.current) list.current.inert = !visible;
+          syncManagedPopover(visible);
+          setOpen(visible);
+          if (visible) list.current?.querySelector("button")?.focus({ preventScroll: true });
+        }}
+      >
+        {onArchive && (
+          <button type="button" onClick={() => choose(() => onArchive(!archived))}>
+            <Icon name="archive" />
+            <span>{archived ? "Restore project" : "Archive project"}</span>
+          </button>
+        )}
+        {onSeal && (
+          <button type="button" className="bp-action-seal" onClick={() => choose(onSeal)}>
+            <Icon name="alert" />
+            <span>Seal project</span>
+          </button>
+        )}
+        <button type="button" className="bp-action-delete" onClick={() => choose(onDelete)}>
+          <Icon name="trash" />
+          <span>Delete project</span>
+        </button>
+      </div>
+    </div>
+  );
+}
 
 function ProjectName({
   name,

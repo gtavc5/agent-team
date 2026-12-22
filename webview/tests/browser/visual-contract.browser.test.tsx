@@ -1078,3 +1078,897 @@ it.each([1280, 390])("keeps workflow source inside its disclosure at %i px", asy
   await expect.element(code).toBeVisible();
   expectInViewport(code.element());
 });
+
+it.each(themes)(
+  "aligns single-DOM avatar tangents on wide and full-width body on narrow in %s",
+  async (theme) => {
+    applyTheme(theme);
+    await emulateMotion("reduce");
+    const speaker = agent("laffey", {
+      name: "Laffey",
+      model: "antigravity-acp/gemini-4-neon",
+      effort: "high",
+      context: { tokens: 120_000, window: 828_000 },
+    });
+    const userRow = message("u1", {
+      kind: "user",
+      agentId: null,
+      content:
+        "Use our conversation and the quoted context to interpret my annotations as a whole without any drop-cap indent jump on the first line.\n\nSecond paragraph also stays flush left under the avatar.",
+    });
+    const workerReportRow = message("w1", {
+      kind: "user",
+      agentId: null,
+      from: { workspaceId: "worker-1", role: "worker", name: "Laffey: UI polish" },
+      content: "Finished:\n\nImplemented the responsive layout across narrow and wide viewports.",
+    });
+    const agentRow = message("a1", {
+      kind: "agent",
+      agentId: speaker.id,
+      model: speaker.model,
+      effort: speaker.effort ?? undefined,
+      context: speaker.context,
+      content: "Verified alignment across wide and narrow containers.",
+    });
+    const agentPlainRow = message("a-plain", {
+      kind: "agent",
+      agentId: speaker.id,
+      model: speaker.model,
+      content:
+        "Status-less agent reply that wraps across multiple lines without indenting line one.\n\nSecond paragraph also starts flush left.",
+    });
+    const compactRow = message("a2", {
+      kind: "agent",
+      agentId: speaker.id,
+      model: speaker.model,
+      content: "Compact follow-up paragraph.",
+    });
+
+    const { container } = renderTranscript(
+      <>
+        <MessageItem msg={userRow} agents={[speaker]} />
+        <MessageItem msg={workerReportRow} agents={[speaker]} workerAgent={speaker} />
+        <MessageItem msg={agentRow} agents={[speaker]} onOpenContext={no} />
+        <MessageItem msg={agentPlainRow} agents={[speaker]} />
+        <MessageItem msg={compactRow} agents={[speaker]} compact />
+      </>,
+      { height: "720px" },
+    );
+    await document.fonts.ready;
+    const scroller = get<HTMLElement>(".messages", container);
+
+    // Wide (>560px): Discord 2-column grid with top/bottom flush avatar on 2-line meta messages.
+    await page.viewport(1280, 800);
+    scroller.style.width = "820px";
+    await nextPaint();
+    for (const id of ["msg-u1", "msg-w1", "msg-a1"]) {
+      const row = get(`#${id}`, container);
+      expect(row.querySelectorAll(":scope > .message-gutter")).toHaveLength(1);
+      expect(row.querySelectorAll(":scope > .message-meta")).toHaveLength(1);
+      expect(row.querySelectorAll(":scope > .message-body")).toHaveLength(1);
+    }
+    const agentWide = get("#msg-a1", container);
+    const wideAvatar = box(get(".message-gutter .agent-avatar", agentWide));
+    const wideHeader = box(get(".message-header", agentWide));
+    const wideStatus = box(get(".message-status", agentWide));
+    const wideMeta = box(get(".message-meta", agentWide));
+    const wideBody = box(get(".message-body", agentWide));
+    expect(Math.abs(wideAvatar.top - wideHeader.top)).toBeLessThanOrEqual(1);
+    expect(Math.abs(wideAvatar.bottom - wideStatus.bottom)).toBeLessThanOrEqual(1);
+    expect(Math.abs(wideAvatar.height - wideMeta.height)).toBeLessThanOrEqual(1);
+    expect(wideBody.left).toBeGreaterThanOrEqual(wideAvatar.right);
+    expectNoHorizontalOverflow(0, agentWide);
+
+    const workerWide = get("#msg-w1", container);
+    const wideWorkerMeta = get(".message-meta", workerWide);
+    const wideWorkerBody = get(".message-body", workerWide);
+    const wideWorkerPrefix = get(".worker-report-prefix", wideWorkerMeta);
+    expect(wideWorkerBody.querySelector(".worker-report-prefix")).toBeNull();
+    expect(wideWorkerBody.textContent).not.toMatch(/^Finished:/);
+    const wideWorkerAvatar = box(get(".message-gutter .avatar-from", workerWide));
+    const wideWorkerHeader = box(get(".message-header", wideWorkerMeta));
+    const wideWorkerBadgeAvatar = box(get(".worker-report-avatar", wideWorkerPrefix));
+    expect(Math.abs(wideWorkerAvatar.height - wideAvatar.height)).toBeLessThanOrEqual(0.5);
+    expect(Math.abs(wideWorkerAvatar.top - wideWorkerHeader.top)).toBeLessThanOrEqual(1);
+    expect(Math.abs(wideWorkerAvatar.bottom - wideWorkerBadgeAvatar.bottom)).toBeLessThanOrEqual(1);
+    expect(box(wideWorkerBody).left).toBeGreaterThanOrEqual(wideWorkerAvatar.right);
+    expectNoHorizontalOverflow(0, workerWide);
+
+    const userWide = get("#msg-u1", container);
+    const wideUserAvatar = box(get(".message-gutter .avatar-user", userWide));
+    const wideUserHeader = box(get(".message-header", userWide));
+    const wideUserBody = box(get(".message-body", userWide));
+    expect(Math.abs(wideUserAvatar.top - wideUserHeader.top)).toBeLessThanOrEqual(1.5);
+    expect(wideUserBody.left).toBeGreaterThanOrEqual(wideUserAvatar.right);
+    expect(wideUserBody.top - wideUserHeader.bottom).toBeLessThanOrEqual(6);
+
+    // Narrow (<=560px): pure CSS Grid top avatar row + flush-left full-width body on all messages.
+    for (const [vw, containerW] of [
+      [1280, "520px"],
+      [390, "100%"],
+    ] as const) {
+      await page.viewport(vw, 844);
+      scroller.style.width = containerW;
+      await nextPaint();
+
+      const narrowAvatar = box(get(".message-gutter .agent-avatar", agentWide));
+      const narrowHeader = box(get(".message-header", agentWide));
+      const narrowStatus = box(get(".message-status", agentWide));
+      const narrowMeta = box(get(".message-meta", agentWide));
+      const narrowBody = box(get(".message-body", agentWide));
+      expect(narrowAvatar.height).toBeGreaterThanOrEqual(37.5);
+      expect(narrowAvatar.height).toBeLessThanOrEqual(38.5);
+      expect(Math.abs(narrowAvatar.top - narrowHeader.top)).toBeLessThanOrEqual(1);
+      expect(Math.abs(narrowAvatar.bottom - narrowStatus.bottom)).toBeLessThanOrEqual(1);
+      expect(Math.abs(narrowBody.left - narrowAvatar.left)).toBeLessThanOrEqual(1.5);
+      expect(narrowBody.top).toBeGreaterThanOrEqual(narrowAvatar.bottom);
+      expect(narrowBody.width).toBeGreaterThan(narrowMeta.width + 30);
+      expectNoHorizontalOverflow(0, agentWide);
+
+      // Worker report shares the exact same 2-line .message-meta alignment as agent messages.
+      const narrowWorkerMeta = get(".message-meta", workerWide);
+      const narrowWorkerBody = get(".message-body", workerWide);
+      const narrowWorkerAvatar = box(get(".message-gutter .avatar-from", workerWide));
+      const narrowWorkerHeader = box(get(".message-header", narrowWorkerMeta));
+      const narrowWorkerBadgeAvatar = box(
+        get(".worker-report-prefix .worker-report-avatar", narrowWorkerMeta),
+      );
+      const narrowWorkerBodyBox = box(narrowWorkerBody);
+      expect(Math.abs(narrowWorkerAvatar.height - narrowAvatar.height)).toBeLessThanOrEqual(0.5);
+      expect(Math.abs(narrowWorkerAvatar.top - narrowWorkerHeader.top)).toBeLessThanOrEqual(1);
+      expect(
+        Math.abs(narrowWorkerAvatar.bottom - narrowWorkerBadgeAvatar.bottom),
+      ).toBeLessThanOrEqual(1);
+      expect(Math.abs(narrowWorkerBodyBox.left - narrowWorkerAvatar.left)).toBeLessThanOrEqual(1.5);
+      expect(narrowWorkerBodyBox.top).toBeGreaterThanOrEqual(narrowWorkerAvatar.bottom);
+      expectNoHorizontalOverflow(0, workerWide);
+
+      // 1-line header messages keep the same 38px avatar, center .message-meta vertically on Row 1,
+      // and place every line of .message-body flush-left at the avatar's left edge (zero float indent).
+      for (const [rowId, avatarSelector] of [
+        ["#msg-u1", ".message-gutter .avatar-user"],
+        ["#msg-a-plain", ".message-gutter .agent-avatar"],
+      ] as const) {
+        const singleRow = get(rowId, container);
+        const singleAvatar = box(get(avatarSelector, singleRow));
+        const singleMeta = box(get(".message-meta", singleRow));
+        const singleBody = box(get(".message-body", singleRow));
+        const paragraphs = [...singleRow.querySelectorAll<HTMLElement>(".message-content p")];
+        expect(paragraphs.length).toBeGreaterThanOrEqual(2);
+        const firstParaLines = [...contentsRange(paragraphs[0]).getClientRects()].filter(
+          (r) => r.width > 0 && r.height > 0,
+        );
+        expect(firstParaLines.length).toBeGreaterThanOrEqual(2);
+        const avatarCenterY = (singleAvatar.top + singleAvatar.bottom) / 2;
+        const metaCenterY = (singleMeta.top + singleMeta.bottom) / 2;
+        expect(Math.abs(singleAvatar.height - narrowAvatar.height)).toBeLessThanOrEqual(0.5);
+        expect(Math.abs(metaCenterY - avatarCenterY)).toBeLessThanOrEqual(1.5);
+        expect(singleBody.top).toBeGreaterThanOrEqual(singleAvatar.bottom);
+        expect(Math.abs(singleBody.left - singleAvatar.left)).toBeLessThanOrEqual(1.5);
+        for (const line of firstParaLines) {
+          expect(Math.abs(line.left - singleAvatar.left)).toBeLessThanOrEqual(1.5);
+        }
+        const secondLine = contentsRange(paragraphs[1]).getBoundingClientRect();
+        expect(Math.abs(secondLine.left - singleAvatar.left)).toBeLessThanOrEqual(1.5);
+        expectNoHorizontalOverflow(0, singleRow);
+      }
+
+      const compactNarrow = get("#msg-a2", container);
+      expect(
+        Math.abs(box(get(".message-body", compactNarrow)).left - narrowAvatar.left),
+      ).toBeLessThanOrEqual(1.5);
+      expectNoHorizontalOverflow(0, compactNarrow);
+    }
+  },
+);
+
+it.each(themes)(
+  "aligns BoardPage 3-column header slots, tidies filters, compacts cards, and runs header menu in %s",
+  async (theme) => {
+    await page.viewport(1470, 1026);
+    applyTheme(theme);
+    await emulateMotion("reduce");
+    const { BoardPage } = await import("../../src/project/BoardPage");
+    const plans = [
+      objective("ui/layout", {
+        title: "Board header alignment",
+        goal: "Keep the header slots aligned to the three body columns.",
+        status: "active",
+      }),
+      objective("ui/polish", {
+        title: "Later polish item",
+        goal: "Refine empty states after layout ships.",
+        status: "later",
+      }),
+    ];
+    const boardProject = project("yaat", { name: "yaat", objectives: plans });
+    const onArchive = vi.fn();
+    const onSeal = vi.fn();
+    const onDelete = vi.fn();
+    const onClose = vi.fn();
+
+    render(
+      <BoardPage
+        project={boardProject}
+        sessions={new Map()}
+        onClose={onClose}
+        onOpenSession={no}
+        onRename={no}
+        onArchive={onArchive}
+        onSeal={onSeal}
+        onDelete={onDelete}
+      />,
+    );
+    await document.fonts.ready;
+
+    const dialog = page.getByRole("dialog", { name: "yaat objectives" }).element();
+    expect(dialog.querySelector(".bp-summary")).toBeNull();
+    expect(dialog.querySelector(".bp-project-actions")).toBeNull();
+
+    const bpName = get(".bp-name", dialog);
+    const bpNav = get(".bp-nav", dialog);
+    const bpArea = get(".bp-area", bpNav);
+    const bpAreaName = get(".bp-area-name", bpArea);
+    const bpModes = get(".bp-modes", dialog);
+    const bpSearch = get(".bp-search", dialog);
+
+    // Measure both control frames and visible text marks for flush left alignment.
+    expect(Math.abs(box(bpName).left - box(bpArea).left)).toBeLessThanOrEqual(1.5);
+    expect(
+      Math.abs(
+        contentsRange(bpName).getBoundingClientRect().left -
+          contentsRange(bpAreaName).getBoundingClientRect().left,
+      ),
+    ).toBeLessThanOrEqual(1.5);
+    expect(box(bpModes).left).toBeGreaterThanOrEqual(box(bpNav).right - 0.5);
+    expect(box(bpSearch).left).toBeGreaterThanOrEqual(box(bpModes).right);
+
+    // 4 status chips form a balanced 2x2 grid in the 190px nav column (no 3+1 wrap).
+    const chips = [...bpNav.querySelectorAll<HTMLElement>(".bp-statuses > .bp-chip")];
+    expect(chips).toHaveLength(4);
+    const rowTops = [...new Set(chips.map((c) => Math.round(box(c).top)))];
+    expect(rowTops).toHaveLength(2);
+    for (const top of rowTops) {
+      expect(chips.filter((c) => Math.round(box(c).top) === top)).toHaveLength(2);
+    }
+
+    // Open detail: search stays strictly left of bp-detail, and card goals compact away.
+    const card = get(".bp-card", dialog);
+    expect(box(get(".bp-card-goal", card)).height).toBeGreaterThan(0);
+    await page.elementLocator(card).click();
+    const bpDetail = get(".bp-detail", dialog);
+    expect(box(bpSearch).right).toBeLessThanOrEqual(box(bpDetail).left - 0.5);
+    expect(box(bpModes).left).toBeGreaterThanOrEqual(box(bpNav).right - 0.5);
+    expect(box(get(".bp-card-goal", card)).height).toBe(0);
+    expectNoHorizontalOverflow(0, dialog);
+
+    // Quiet header project actions menu opens in top layer and closes on Escape without closing board.
+    const menuTrigger = page.getByRole("button", { name: "Project actions" });
+    await menuTrigger.click();
+    const menu = page.getByRole("group", { name: "Project actions" });
+    await expect.element(menu).toBeVisible();
+    for (const label of ["Archive project", "Seal project", "Delete project"]) {
+      const btn = menu.getByRole("button", { name: label }).element();
+      expectHittable(btn, 24);
+      expectLegible(btn);
+    }
+    await userEvent.keyboard("{Escape}");
+    await expect.element(menu).not.toBeInTheDocument();
+    expect(get(".bp-action-list", dialog).matches(":popover-open")).toBe(false);
+    await expect.element(menuTrigger).toHaveFocus();
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Narrow desktop (800px): search wraps inside .bp-head-main instead of overlapping .bp-view.
+    await page.viewport(800, 800);
+    await nextPaint();
+    const viewCtrl = get(".bp-view", dialog);
+    expect(box(bpSearch).right).toBeLessThanOrEqual(box(viewCtrl).left + 0.5);
+    expectNoHorizontalOverflow(0, dialog);
+
+    // Phone (390px): status chips stay on a single horizontal strip (not a 2x2 grid).
+    await page.viewport(390, 844);
+    await nextPaint();
+    const mobileChips = [...bpNav.querySelectorAll<HTMLElement>(".bp-statuses > .bp-chip")];
+    expect(mobileChips).toHaveLength(4);
+    expect([...new Set(mobileChips.map((c) => Math.round(box(c).top)))]).toHaveLength(1);
+    expectNoHorizontalOverflow(0, dialog);
+  },
+);
+
+it.each(themes)(
+  "renders framed reader mode controls, unmistakable Outline active state, and unclipped toolbars in %s",
+  async (theme) => {
+    await page.viewport(1280, 840);
+    applyTheme(theme);
+    await emulateMotion("reduce");
+    const { FilesPanel } = await import("../../src/panels/FilesPanel");
+    const { BoardPage } = await import("../../src/project/BoardPage");
+
+    const mdContent = "# Reader Guide\n\nIntro paragraph.\n\n## Details\n\nMore details.\n";
+    const htmlContent = "<!doctype html><p>Hello</p>";
+    const fetchStub = vi.fn((input: RequestInfo | URL) => {
+      const url = new URL(
+        typeof input === "string" ? input : input instanceof URL ? input.href : input.url,
+        "http://reader.test/",
+      );
+      const p = url.searchParams.get("path") ?? "";
+      if (url.pathname === "/api/file") {
+        if (p === "notes") {
+          return Promise.resolve(
+            Response.json({
+              kind: "dir",
+              path: "notes",
+              entries: [{ name: "guide.md", dir: false, size: mdContent.length }],
+            }),
+          );
+        }
+        if (p.endsWith("guide.md")) {
+          return Promise.resolve(
+            Response.json({
+              kind: "text",
+              path: p.startsWith("/") ? p : `/repo/${p}`,
+              content: mdContent,
+              size: mdContent.length,
+            }),
+          );
+        }
+        if (p.endsWith("page.html")) {
+          return Promise.resolve(
+            Response.json({
+              kind: "text",
+              path: "/repo/page.html",
+              content: htmlContent,
+              size: htmlContent.length,
+            }),
+          );
+        }
+      }
+      if (url.pathname === "/api/html-previews") {
+        return Promise.resolve(
+          Response.json({
+            id: "g1",
+            mode: "static",
+            url: "about:blank",
+            expiresAt: Date.now() + 60_000,
+          }),
+        );
+      }
+      if (url.pathname.startsWith("/api/html-previews/")) {
+        return Promise.resolve(new Response(null, { status: 204 }));
+      }
+      if (url.pathname === "/api/diff") {
+        return Promise.resolve(
+          Response.json({
+            top: "/repo",
+            against: "HEAD",
+            base: "main",
+            files: [{ path: "src/app.ts", status: "modified", added: 2, removed: 1 }],
+            truncated: false,
+          }),
+        );
+      }
+      if (url.pathname === "/api/diff/file") {
+        return Promise.resolve(
+          Response.json({
+            path: "src/app.ts",
+            diff: "@@ -1 +1 @@\n-old\n+new\n",
+            binary: false,
+            truncated: false,
+          }),
+        );
+      }
+      return Promise.resolve(new Response(null, { status: 404 }));
+    });
+    vi.stubGlobal("fetch", fetchStub);
+    try {
+      // 1. Docked FilesPanel with Markdown document.
+      const docked = render(
+        <div style={{ width: 480, height: 600, display: "flex" }}>
+          <SidePanel
+            title="Files"
+            maximized={false}
+            width={480}
+            pinned
+            onWidth={no}
+            onMaximize={no}
+            onClose={no}
+          >
+            <FilesPanel wsId="w1" target={{ path: "/repo/guide.md" }} roots={[]} />
+          </SidePanel>
+        </div>,
+      );
+      await expect.element(page.getByRole("heading", { name: "Reader Guide" })).toBeVisible();
+      const fpBar = get(".fp-bar", docked.container);
+      expectNoHorizontalOverflow(1, fpBar);
+      for (const control of fpBar.querySelectorAll<HTMLElement>(".fp-btn, .fp-mode-switch")) {
+        expect(box(control).left).toBeGreaterThanOrEqual(box(fpBar).left - 1);
+        expect(box(control).right).toBeLessThanOrEqual(box(fpBar).right + 1);
+      }
+      for (const iconBtn of fpBar.querySelectorAll<HTMLElement>(
+        "button:has(> .icon), a:has(> .icon)",
+      )) {
+        expect(iconBtn.getAttribute("aria-label")).toBeTruthy();
+        expect(iconBtn.getAttribute("title")).toBeTruthy();
+      }
+
+      const previewBtn = page.getByRole("button", { name: "Preview", exact: true }).element();
+      const sourceBtn = page.getByRole("button", { name: "Source", exact: true }).element();
+      expect(previewBtn.getAttribute("aria-pressed")).toBe("true");
+      expect(sourceBtn.getAttribute("aria-pressed")).toBe("false");
+      expectLegible(previewBtn);
+      expectLegible(sourceBtn);
+      const modeThumb = get(".fp-mode-switch .segmented-thumb", fpBar);
+      expect(Math.abs(box(modeThumb).left - box(previewBtn).left)).toBeLessThanOrEqual(2);
+      expect(Math.abs(box(modeThumb).width - box(previewBtn).width)).toBeLessThanOrEqual(2);
+
+      const outlineBtn = page.getByRole("button", { name: "Outline", exact: true }).element();
+      expect(outlineBtn.getAttribute("aria-expanded")).toBe("false");
+      const restingBg = getComputedStyle(outlineBtn).backgroundColor;
+      const restingBorder = getComputedStyle(outlineBtn).borderColor;
+      const restingColor = getComputedStyle(outlineBtn).color;
+      await page.elementLocator(outlineBtn).click();
+      expect(outlineBtn.getAttribute("aria-expanded")).toBe("true");
+      const activeStyle = getComputedStyle(outlineBtn);
+      expect(activeStyle.backgroundColor).not.toBe(restingBg);
+      expect(activeStyle.borderColor).not.toBe(restingBorder);
+      expect(activeStyle.color).not.toBe(restingColor);
+
+      await page.elementLocator(sourceBtn).click();
+      expect(sourceBtn.getAttribute("aria-pressed")).toBe("true");
+      expect(previewBtn.getAttribute("aria-pressed")).toBe("false");
+      docked.unmount();
+
+      // 2. HTML preview Run JS & Changes diff Open framed button chrome at rest.
+      const htmlView = render(
+        <div style={{ width: 480, height: 420, display: "flex" }}>
+          <FilesPanel wsId="w1" target={{ path: "/repo/page.html" }} roots={[]} />
+        </div>,
+      );
+      const runJs = page.getByRole("button", { name: "Run JS", exact: true });
+      await expect.element(runJs).toBeEnabled();
+      const runJsStyle = getComputedStyle(runJs.element());
+      expect(runJsStyle.backgroundColor).not.toBe("rgba(0, 0, 0, 0)");
+      expect(runJsStyle.borderColor).not.toBe("rgba(0, 0, 0, 0)");
+      expectLegible(runJs.element());
+      await page.getByRole("button", { name: "Changes against the base branch" }).click();
+      await page.getByRole("button", { name: /app\.ts/ }).click();
+      const openBtn = page.getByRole("button", { name: "Open", exact: true });
+      await expect.element(openBtn).toBeVisible();
+      const openStyle = getComputedStyle(openBtn.element());
+      expect(openStyle.backgroundColor).not.toBe("rgba(0, 0, 0, 0)");
+      expect(openStyle.borderColor).not.toBe("rgba(0, 0, 0, 0)");
+      expectLegible(openBtn.element());
+      htmlView.unmount();
+
+      // 3. BoardPage Notes view toolbar geometry & active Outline state.
+      render(
+        <BoardPage
+          project={project("p", { name: "ReaderBoard", objectives: [] })}
+          sessions={new Map()}
+          onClose={no}
+          onOpenSession={no}
+          onRename={no}
+          onDelete={no}
+        />,
+      );
+      await page.getByRole("button", { name: "Notes", exact: true }).click();
+      await page.getByRole("treeitem", { name: "guide.md" }).click();
+      await expect.element(page.getByRole("heading", { name: "Reader Guide" })).toBeVisible();
+      const bnBar = get(".bn-bar");
+      expectNoHorizontalOverflow(1, bnBar);
+      for (const control of bnBar.querySelectorAll<HTMLElement>(".fp-btn, .fp-mode-switch")) {
+        expect(box(control).left).toBeGreaterThanOrEqual(box(bnBar).left - 1);
+        expect(box(control).right).toBeLessThanOrEqual(box(bnBar).right + 1);
+      }
+      const notesOutline = get("[data-outline-toggle]", bnBar);
+      const notesRestingBg = getComputedStyle(notesOutline).backgroundColor;
+      await page.elementLocator(notesOutline).click();
+      expect(notesOutline.getAttribute("aria-expanded")).toBe("true");
+      expect(getComputedStyle(notesOutline).backgroundColor).not.toBe(notesRestingBg);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  },
+);
+
+it.each(themes)(
+  "gives kept text action buttons visible resting chrome and toggles a visible active delta in %s",
+  async (theme) => {
+    await page.viewport(1280, 840);
+    applyTheme(theme);
+    await emulateMotion("reduce");
+    const { FrontmatterCard } = await import("../../src/documents/Frontmatter");
+    const { SchedulePopover } = await import("../../src/composer/SchedulePopover");
+    const { BoardPage } = await import("../../src/project/BoardPage");
+    const { UsageOverview } = await import("../../src/usage/UsageOverview");
+    const { ReportSwitch } = await import("../../src/workspace/ReportSwitch");
+    const { AsideCard } = await import("../../src/chat/AsideCard");
+    const { ServerProvider } = await import("../../src/state/serverContext");
+    const { ServerClient } = await import("../../src/state/serverClient");
+    const { overview, recordsUntil } = await import("../usageFixtures");
+
+    const parentBackgrounds = (el: Element) =>
+      el.parentElement ? backgrounds(el.parentElement) : [];
+
+    // Measure actual composited border or fill contrast against the parent surface at rest.
+    function expectRestingChrome(button: Element, label: string) {
+      expectLegible(button);
+      const style = getComputedStyle(button);
+      const parentBg = parentBackgrounds(button);
+      const hasBorder =
+        parseFloat(style.borderTopWidth) > 0 &&
+        style.borderTopStyle !== "none" &&
+        paintedContrast(style.borderTopColor, parentBg, { opaque: true }) >= 1.15;
+      const hasFill = paintedContrast(style.backgroundColor, parentBg, { opaque: true }) >= 1.04;
+      expect(
+        hasBorder || hasFill,
+        `${label} (${theme}) must have visible resting border or background contrast against its parent surface`,
+      ).toBe(true);
+    }
+
+    function snapshotVisualState(el: Element) {
+      const style = getComputedStyle(el);
+      const icon = el.querySelector<SVGElement>(".icon");
+      return {
+        color: style.color,
+        backgroundColor: style.backgroundColor,
+        borderColor: style.borderTopColor,
+        boxShadow: style.boxShadow,
+        filter: style.filter,
+        iconTransform: icon ? getComputedStyle(icon).transform : "none",
+      };
+    }
+
+    function expectVisualDelta(
+      before: ReturnType<typeof snapshotVisualState>,
+      el: Element,
+      label: string,
+    ) {
+      const after = snapshotVisualState(el);
+      const changed =
+        after.color !== before.color ||
+        after.backgroundColor !== before.backgroundColor ||
+        after.borderColor !== before.borderColor ||
+        after.boxShadow !== before.boxShadow ||
+        after.filter !== before.filter ||
+        after.iconTransform !== before.iconTransform;
+      expect(changed, `${label} (${theme}) must exhibit a visible style delta when active`).toBe(
+        true,
+      );
+    }
+
+    // 1. AgentsPanel kept text actions (+ Agent, Stop everything, ReportSwitch, Restore).
+    const busyWorker = workspace("busy-worker", {
+      name: "Busy worker",
+      projectLink: { projectId: "p1", role: "worker", unreported: true },
+      agents: [
+        agent("w1", {
+          name: "Laffey",
+          state: "working",
+          backgroundTasks: [
+            { id: "t1", type: "local_agent", description: "Audit buttons", since: Date.now() },
+          ],
+        }),
+      ],
+    });
+    const archivedWorker = workspace("arch-worker", {
+      name: "Archived worker",
+      archivedAt: Date.now() - 60_000,
+      agents: [agent("w2", { name: "Ayanami" })],
+    });
+    const agentsView = render(
+      <SidePanel
+        title="Agents"
+        maximized={false}
+        width={420}
+        pinned
+        onWidth={no}
+        onMaximize={no}
+        onClose={no}
+      >
+        <AgentsPanel
+          sessions={[busyWorker, archivedWorker]}
+          project={project("p1", { name: "yaat" })}
+          activeWsId={busyWorker.id}
+          connected
+          models={[]}
+          actions={agentsActions({}, () => no)}
+        />
+      </SidePanel>,
+    );
+    await document.fonts.ready;
+    expectRestingChrome(page.getByRole("button", { name: "+ Agent" }).element(), "+ Agent");
+    expectRestingChrome(
+      page.getByRole("button", { name: "Stop everything", exact: true }).element(),
+      "Stop everything",
+    );
+    expectRestingChrome(
+      page.getByRole("button", { name: "Not reporting", exact: true }).element(),
+      "Not reporting",
+    );
+    await page.elementLocator(get(".ap-archived > summary", agentsView.container)).click();
+    expectRestingChrome(
+      page.getByRole("button", { name: "Restore", exact: true }).element(),
+      "Restore",
+    );
+    agentsView.unmount();
+
+    // 2. ReportSwitch aria-pressed="false" -> "true" visual delta.
+    const reportView = render(
+      <div style={{ padding: 16, background: "var(--bg-primary)" }}>
+        <ReportSwitch
+          link={{ projectId: "p1", role: "worker", unreported: true }}
+          className="panel-btn"
+          onSet={no}
+        />
+      </div>,
+    );
+    const reportOff = page.getByRole("button", { name: "Not reporting", exact: true }).element();
+    expect(reportOff.getAttribute("aria-pressed")).toBe("false");
+    const reportBefore = snapshotVisualState(reportOff);
+    reportView.rerender(
+      <div style={{ padding: 16, background: "var(--bg-primary)" }}>
+        <ReportSwitch
+          link={{ projectId: "p1", role: "worker", unreported: false }}
+          className="panel-btn"
+          onSet={no}
+        />
+      </div>,
+    );
+    const reportOn = page.getByRole("button", { name: "Reports to lead", exact: true }).element();
+    expect(reportOn.getAttribute("aria-pressed")).toBe("true");
+    expectRestingChrome(reportOn, "Reports to lead");
+    expectVisualDelta(reportBefore, reportOn, "ReportSwitch");
+    reportView.unmount();
+
+    // 3. PanelFallback Retry resting chrome.
+    const fallbackView = render(
+      <SidePanel
+        title="Files"
+        maximized={false}
+        width={420}
+        pinned
+        onWidth={no}
+        onMaximize={no}
+        onClose={no}
+      >
+        <PanelFallback subject="files" failed retry={no} />
+      </SidePanel>,
+    );
+    expectRestingChrome(
+      page.getByRole("button", { name: "Retry", exact: true }).element(),
+      "Retry",
+    );
+    fallbackView.unmount();
+
+    // 4. SchedulePopover trigger aria-expanded delta + Send now / Dismiss / Cancel resting chrome.
+    const now = Date.now();
+    const schedView = render(
+      <div
+        className="input-row"
+        style={{ padding: 20, marginTop: 220, background: "var(--bg-primary)" }}
+      >
+        <SchedulePopover
+          schedules={[
+            {
+              id: "m1",
+              workspaceId: "w1",
+              text: "Missed follow-up",
+              trigger: { kind: "once", runAt: now - 60_000 },
+              createdAt: now - 120_000,
+              createdBy: "user",
+              status: "missed",
+              triggerId: "t-m1",
+            },
+            {
+              id: "s1",
+              workspaceId: "w1",
+              text: "Upcoming check",
+              trigger: { kind: "once", runAt: now + 600_000 },
+              createdAt: now - 30_000,
+              createdBy: "user",
+              status: "scheduled",
+              triggerId: "t-s1",
+            },
+          ]}
+          agents={[alpha]}
+          disabled={false}
+          onAction={no}
+        />
+      </div>,
+    );
+    const schedTrigger = page.getByRole("button", { name: "2 unsent" }).element();
+    expect(schedTrigger.getAttribute("aria-expanded")).toBe("false");
+    const schedBefore = snapshotVisualState(schedTrigger);
+    await page.elementLocator(schedTrigger).click();
+    expect(schedTrigger.getAttribute("aria-expanded")).toBe("true");
+    expectVisualDelta(schedBefore, schedTrigger, "SchedulePopover trigger");
+    for (const label of ["Send now", "Dismiss", "Cancel"]) {
+      expectRestingChrome(page.getByRole("button", { name: label, exact: true }).element(), label);
+    }
+    schedView.unmount();
+
+    // 5. FrontmatterCard aria-expanded delta with rotating <Icon>.
+    const fmView = render(
+      <div style={{ padding: 16, background: "var(--bg-primary)" }}>
+        <FrontmatterCard
+          frontmatter={{
+            kind: "valid",
+            raw: "title: Spec",
+            fields: [{ key: "title", value: "Spec" }],
+            body: "",
+          }}
+        />
+      </div>,
+    );
+    const fmToggle = page.getByRole("button", { name: /^Metadata/ }).element();
+    expect(fmToggle.getAttribute("aria-expanded")).toBe("false");
+    const fmBefore = snapshotVisualState(fmToggle);
+    await page.elementLocator(fmToggle).click();
+    expect(fmToggle.getAttribute("aria-expanded")).toBe("true");
+    expectVisualDelta(fmBefore, fmToggle, "FrontmatterCard toggle");
+    fmView.unmount();
+
+    // 6. AsideCard kept text chrome (Quote all, Load earlier turns) & iconized Expand/Collapse.
+    const advisorA = agent("adv-a", { name: "Perseus" });
+    const advisorB = agent("adv-b", { name: "Shorekeeper" });
+    const asideWs = workspace("aside-1", {
+      name: "Aside",
+      agents: [advisorA, advisorB],
+      hasMore: true,
+      messagesLoaded: true,
+      messages: [
+        message("am1", { agentId: advisorA.id, content: "Option A." }),
+        message("am2", { agentId: advisorB.id, content: "Option B." }),
+      ],
+      aside: {
+        parentWorkspaceId: "w-parent",
+        anchorMessageId: "m-anchor",
+        anchor: { messageId: "m-anchor", author: "Laffey", content: "Anchor" },
+        advisors: {
+          [advisorA.id]: { agentId: advisorA.id, contextMode: "fresh" },
+          [advisorB.id]: { agentId: advisorB.id, contextMode: "fresh" },
+        },
+        turnCount: 2,
+        latestPreview: "Option B.",
+        lastReplyByAdvisor: {},
+        lastReplyByModel: {},
+      },
+    });
+    const fakeClient = new ServerClient();
+    const asideView = render(
+      <ServerProvider client={fakeClient}>
+        <div style={{ padding: 16, background: "var(--bg-primary)" }}>
+          <AsideCard
+            aside={asideWs}
+            isScoped={false}
+            expanded={false}
+            onExpandedChange={no}
+            onEnterScope={no}
+            onExitScope={no}
+            onQuoteSingle={no}
+            onQuoteBundle={no}
+          />
+          <AsideCard
+            aside={asideWs}
+            isScoped={false}
+            expanded
+            onExpandedChange={no}
+            onEnterScope={no}
+            onExitScope={no}
+            onQuoteSingle={no}
+            onQuoteBundle={no}
+          />
+        </div>
+      </ServerProvider>,
+    );
+    const quoteButtons = page.getByRole("button", { name: "Quote all", exact: true }).elements();
+    expect(quoteButtons).toHaveLength(2);
+    for (const btn of quoteButtons) expectRestingChrome(btn, "Quote all");
+    expectRestingChrome(
+      page.getByRole("button", { name: "Load earlier turns", exact: true }).element(),
+      "Load earlier turns",
+    );
+    for (const iconName of ["Expand", "Collapse"]) {
+      const iconBtn = page.getByRole("button", { name: iconName, exact: true }).element();
+      expect(iconBtn.querySelector("svg.icon")).not.toBeNull();
+      expect(iconBtn.getAttribute("aria-label")).toBe(iconName);
+      expect(iconBtn.getAttribute("title")).toBe(iconName);
+    }
+    asideView.unmount();
+
+    // 7. BoardPage Project actions aria-expanded delta.
+    const boardView = render(
+      <BoardPage
+        project={project("p-toggle", { name: "ToggleBoard", objectives: [] })}
+        sessions={new Map()}
+        onClose={no}
+        onOpenSession={no}
+        onRename={no}
+        onArchive={no}
+        onSeal={no}
+        onDelete={no}
+      />,
+    );
+    const actionsBtn = page.getByRole("button", { name: "Project actions", exact: true }).element();
+    expect(actionsBtn.getAttribute("aria-expanded")).toBe("false");
+    const actionsBefore = snapshotVisualState(actionsBtn);
+    await page.elementLocator(actionsBtn).click();
+    expect(actionsBtn.getAttribute("aria-expanded")).toBe("true");
+    expectVisualDelta(actionsBefore, actionsBtn, "BoardPage Project actions");
+    boardView.unmount();
+
+    // 8. UsageOverview interactive model legend button resting chrome & aria-pressed delta.
+    const firstModel = overview.ranking.find((r) => r.model !== null)!.model!;
+    const usageView = render(
+      <div style={{ padding: 16, background: "var(--bg-primary)" }}>
+        <UsageOverview
+          data={overview}
+          since={Date.UTC(2026, 4, 5)}
+          until={recordsUntil}
+          granularity="day"
+          channelLabel="All channels"
+          mode="models"
+          setMode={no}
+          onSessionSelect={no}
+        />
+      </div>,
+    );
+    const legendBtn = page.getByRole("button", { name: firstModel }).first().element();
+    expectRestingChrome(legendBtn, "Usage legend model filter");
+    expect(legendBtn.getAttribute("aria-pressed")).toBe("false");
+    const legendBefore = snapshotVisualState(legendBtn);
+    await page.elementLocator(legendBtn).click();
+    expect(legendBtn.getAttribute("aria-pressed")).toBe("true");
+    expectVisualDelta(legendBefore, legendBtn, "Usage legend model filter");
+    usageView.unmount();
+
+    // 9. Queued lifted worker report dims .message-meta > .worker-report-prefix and .attachment-chips
+    // without double-dimming a non-lifted Setext prefix inside dimmed .message-content.
+    const reporter = agent("laffey", { name: "Laffey" });
+    const queuedLifted = message("q-lifted", {
+      kind: "user",
+      agentId: null,
+      status: "queued",
+      from: { workspaceId: "w-rep", role: "worker", name: "Laffey: Report" },
+      content: "Finished:\n\nQueued lifted worker report.",
+      files: [{ name: "spec.md", url: "/files/spec.md" }],
+    });
+    const queuedSetext = message("q-setext", {
+      kind: "user",
+      agentId: null,
+      status: "queued",
+      from: { workspaceId: "w-rep", role: "worker", name: "Laffey: Setext" },
+      content: "Finished:\n---\nQueued setext worker report.",
+    });
+    const queuedView = renderTranscript(
+      <>
+        <MessageItem msg={queuedLifted} agents={[reporter]} workerAgent={reporter} />
+        <MessageItem msg={queuedSetext} agents={[reporter]} workerAgent={reporter} />
+      </>,
+    );
+    const liftedRow = get("#msg-q-lifted", queuedView.container);
+    expect(
+      Number(getComputedStyle(get(".message-meta > .worker-report-prefix", liftedRow)).opacity),
+    ).toBeCloseTo(0.55, 2);
+    expect(Number(getComputedStyle(get(".attachment-chips", liftedRow)).opacity)).toBeCloseTo(
+      0.55,
+      2,
+    );
+    expect(Number(getComputedStyle(get(".message-content", liftedRow)).opacity)).toBeCloseTo(
+      0.55,
+      2,
+    );
+
+    const setextRow = get("#msg-q-setext", queuedView.container);
+    expect(setextRow.querySelector(".message-meta > .worker-report-prefix")).toBeNull();
+    expect(Number(getComputedStyle(get(".message-content", setextRow)).opacity)).toBeCloseTo(
+      0.55,
+      2,
+    );
+    expect(
+      Number(getComputedStyle(get(".message-content .worker-report-prefix", setextRow)).opacity),
+    ).toBeCloseTo(1, 2);
+    queuedView.unmount();
+  },
+);

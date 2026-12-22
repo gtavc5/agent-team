@@ -82,13 +82,24 @@ export interface PanelButtonProps {
   onClick: () => void;
   disabled?: boolean;
   className?: string;
+  "aria-label"?: string;
+  title?: string;
 }
 
-export function PanelButton({ children, onClick, disabled, className }: PanelButtonProps) {
+export function PanelButton({
+  children,
+  onClick,
+  disabled,
+  className,
+  "aria-label": ariaLabel,
+  title,
+}: PanelButtonProps) {
   return (
     <button
       type="button"
       className={className ?? "panel-btn"}
+      aria-label={ariaLabel}
+      title={title}
       disabled={disabled}
       onClick={onClick}
     >

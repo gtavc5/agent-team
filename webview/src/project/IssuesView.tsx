@@ -75,7 +75,9 @@ export function IssueNav({
     <nav className="bp-nav" aria-label="Issue filters">
       <div className="bp-areas">
         <button
+          type="button"
           className={`bp-area${filter.module === null ? " active" : ""}`}
+          aria-pressed={filter.module === null}
           onClick={() => onFilter({ ...filter, module: null })}
         >
           <span className="bp-area-name">All modules</span>
@@ -83,8 +85,10 @@ export function IssueNav({
         </button>
         {moduleCounts(modules, entries, filter).map(({ module: m, count: n }) => (
           <button
+            type="button"
             key={m.id}
             className={`bp-area${filter.module === m.id ? " active" : ""}${n ? "" : " empty"}`}
+            aria-pressed={filter.module === m.id}
             title={`${m.id}: ${m.title}`}
             onClick={() => onFilter({ ...filter, module: m.id })}
           >

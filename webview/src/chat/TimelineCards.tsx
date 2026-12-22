@@ -92,6 +92,7 @@ export const SubAgentItem = memo(function SubAgentItem({
           aria-expanded={open}
           {...telemetryTarget("trace.subagent_toggle")}
           aria-label={`${open ? "Collapse" : "Expand"} subagent: ${role}`}
+          title={`${open ? "Collapse" : "Expand"} subagent: ${role}`}
         >
           <Icon name="chevron" />
         </button>
@@ -253,29 +254,35 @@ function SubagentDetails({
               <button
                 type="button"
                 className="btn-inline"
+                aria-label="Earlier"
+                title="Earlier"
                 {...telemetryTarget("trace.subagent_page")}
                 disabled={!page.start || isNavigating || connection?.epoch == null}
                 onClick={() => setCursor({ direction: "before", cursor: page.start })}
               >
-                Earlier
+                <Icon name="previous" />
               </button>
               <button
                 type="button"
                 className="btn-inline"
+                aria-label="Newer"
+                title="Newer"
                 {...telemetryTarget("trace.subagent_page")}
                 disabled={page.end >= page.totalEvents || isNavigating || connection?.epoch == null}
                 onClick={() => setCursor({ direction: "after", cursor: page.end })}
               >
-                Newer
+                <Icon name="next" />
               </button>
               <button
                 type="button"
                 className="btn-inline"
+                aria-label="Latest"
+                title="Latest"
                 {...telemetryTarget("trace.subagent_page")}
                 disabled={cursor.cursor == null || connection?.epoch == null}
                 onClick={reset}
               >
-                Latest
+                <Icon name="last" />
               </button>
             </nav>
           )}

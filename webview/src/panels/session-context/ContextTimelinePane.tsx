@@ -7,6 +7,7 @@ import {
   type SessionContextTiming,
 } from "../../../../shared/session-context";
 import { formatMessageTime, formatRunTime } from "../../ui/format";
+import { Icon } from "../../ui/Icon";
 import {
   ACCENT_TEXT_COLOR,
   AXIS_LABEL_STYLE,
@@ -404,8 +405,6 @@ export function ContextTimelinePane({
   const rightAxisLabels = [0, 0.5, 1].map(
     (fraction) => `${Math.round(maxDurationSeconds * fraction)}s`,
   );
-  const loadOlderButtonText = loadingOlder ? "Loading…" : `← Load older (${timeline.olderCount})`;
-
   const timelineActions = (
     <div className="ctx-tl-actions">
       {timeline.hasOlder && (
@@ -414,7 +413,14 @@ export function ContextTimelinePane({
           disabled={loadingOlder}
           onClick={onLoadAllOlder}
         >
-          {loadOlderButtonText}
+          {loadingOlder ? (
+            "Loading…"
+          ) : (
+            <>
+              <Icon name="arrowLeft" />
+              <span>{`Load older (${timeline.olderCount})`}</span>
+            </>
+          )}
         </PanelButton>
       )}
       {canShowDurationOverlay && (

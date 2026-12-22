@@ -337,7 +337,14 @@
   color: var(--accent-text);
 }
 .ctx-lazy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   border-color: color-mix(in srgb, var(--accent) 42%, var(--border-strong));
+  & .icon {
+    width: 12px;
+    height: 12px;
+  }
 }
 .ctx-lazy-btn:hover:not(:disabled) {
   background: var(--accent-soft);
@@ -563,6 +570,15 @@
   height: 36px;
   border-radius: var(--radius);
 }
+.ctx-browser-toolbar .bp-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  & .icon {
+    width: 12px;
+    height: 12px;
+  }
+}
 .ctx-browser-search {
   display: flex;
   align-items: center;
@@ -652,10 +668,6 @@
 }
 .ctx-prev-actions {
   gap: 10px;
-}
-.ctx-prev-inspect:hover {
-  color: var(--accent-text);
-  text-decoration: underline;
 }
 .ctx-prev-inspect {
   white-space: nowrap;

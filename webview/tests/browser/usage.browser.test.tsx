@@ -484,6 +484,14 @@ it.each(viewports)(
     }
     await expect.element(panel.getByText("Session Tokens", { exact: true })).toBeVisible();
     await expect.element(panel.getByText("TPS 250 tok/s", { exact: true })).toBeVisible();
+    // Wait for the mobile sheet entrance transition before measuring layout rects.
+    await Promise.all(
+      panel
+        .element()
+        .getAnimations({ subtree: true })
+        .filter((animation) => animation instanceof CSSTransition)
+        .map((animation) => animation.finished),
+    );
     const selector = panel.getByRole("group", { name: "Workspace agent" }).element();
     await expectSegmentHighlight(selector);
     const refresh = panel
@@ -498,14 +506,16 @@ it.each(viewports)(
       const hit = tab.getBoundingClientRect();
       const avatar = tab.querySelector(".agent-avatar")!.getBoundingClientRect();
       const name = tab.querySelector(".clip")!.getBoundingClientRect();
-      expect(hit.height).toBeGreaterThanOrEqual(44);
+      // Round to 0.01 px to absorb 1-ULP Blink float32 subtraction (44 - 2^-17 = 43.999992)
+      // when the mobile sheet sits at a fractional 5.5dvh top offset.
+      expect(Math.round(hit.height * 100) / 100).toBeGreaterThanOrEqual(44);
       expect(avatar.width).toBeGreaterThanOrEqual(24);
       expect(avatar.bottom).toBeLessThanOrEqual(name.top);
       expect(name.right).toBeLessThanOrEqual(hit.right);
     }
     const input = panel.getByRole("textbox", { name: "Filter by tool or arguments" }).element();
     const well = input.closest("label")!.getBoundingClientRect();
-    const sort = panel.getByRole("button", { name: "Largest ↓" }).element().getBoundingClientRect();
+    const sort = panel.getByRole("button", { name: "Largest" }).element().getBoundingClientRect();
     expect(parseFloat(getComputedStyle(input).fontSize)).toBeGreaterThanOrEqual(16);
     expect(well.height).toBeGreaterThanOrEqual(36);
     expect(well.top).toBeCloseTo(sort.top, 0);
@@ -528,7 +538,7 @@ it.each(viewports)(
       );
     }
 
-    const loadOlder = panel.getByRole("button", { name: "← Load older (1)" });
+    const loadOlder = panel.getByRole("button", { name: "Load older (1)" });
     await loadOlder.click();
     older.resolve(Response.json(basePayload(false)));
     await expect.element(loadOlder).not.toBeInTheDocument();
@@ -536,7 +546,7 @@ it.each(viewports)(
     await panel.getByRole("button", { name: /webview\/vite\.budget\.ts/ }).click();
     await panel.getByRole("button", { name: "Open raw viewer" }).click();
     await expect.element(panel.getByText("export const OK = true;")).toBeVisible();
-    await panel.getByRole("button", { name: "← Back to browser" }).click();
+    await panel.getByRole("button", { name: "Back to browser" }).click();
     await expect.element(panel.getByText("Context Browser", { exact: true })).toBeVisible();
 
     await panel.getByRole("button", { name: "Close Session context" }).click();

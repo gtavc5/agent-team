@@ -151,7 +151,7 @@ function NotesTree({
           >
             {e.dir ? (
               <span className={`bn-caret${expanded ? " open" : ""}`} aria-hidden="true">
-                ›
+                <Icon name="chevron" />
               </span>
             ) : (
               <span className="bn-caret" aria-hidden="true" />
@@ -207,7 +207,13 @@ export function FilePreview({
   return (
     <section className="bn-preview" aria-label={name}>
       <div className="bn-bar">
-        <button className="bp-back bn-back" aria-label="Back to notes" onClick={onClose}>
+        <button
+          type="button"
+          className="bp-back bn-back"
+          aria-label="Back to notes"
+          title="Back to notes"
+          onClick={onClose}
+        >
           <Icon name="chevron" />
         </button>
         <span className="clip bn-path" title={view?.path ?? file.path}>
@@ -215,19 +221,27 @@ export function FilePreview({
         </span>
         <div className="fp-actions">
           <ReaderActions nav={nav} path={view?.kind === "text" ? view.path : undefined} />
-          {view?.kind === "image" && <CopyImageButton key={raw} raw={raw} preview={image} />}
           {view && view.kind !== "dir" && (
-            <a
-              className="fp-btn"
-              href={raw + "&download=1"}
-              download={name}
-              title="Download"
-              aria-label="Download"
-            >
-              <Icon name="download" />
-            </a>
+            <div className="fp-group">
+              {view.kind === "image" && <CopyImageButton key={raw} raw={raw} preview={image} />}
+              <a
+                className="fp-btn"
+                href={raw + "&download=1"}
+                download={name}
+                title="Download"
+                aria-label="Download"
+              >
+                <Icon name="download" />
+              </a>
+            </div>
           )}
-          <button className="side-panel-btn bn-close" aria-label="Close the file" onClick={onClose}>
+          <button
+            type="button"
+            className="side-panel-btn bn-close"
+            aria-label="Close the file"
+            title="Close the file"
+            onClick={onClose}
+          >
             <Icon name="close" />
           </button>
         </div>

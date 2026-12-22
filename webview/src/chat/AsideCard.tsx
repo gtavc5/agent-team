@@ -280,15 +280,18 @@ function AsideCardBody({
                 onQuoteBundle(aside, bundleSources);
               }}
             >
+              <Icon name="quote" />
               {bundleSources.length >= 2 ? "Quote all" : "Quote"}
             </button>
           )}
           <button
             type="button"
             className="btn-inline aside-expand-btn"
+            aria-label="Expand"
+            title="Expand"
             onClick={() => onExpandedChange(aside.id, true)}
           >
-            Expand
+            <Icon name="chevronDown" />
           </button>
         </div>
       </div>
@@ -364,6 +367,7 @@ function AsideCardBody({
               onQuoteBundle(aside, bundleSources);
             }}
           >
+            <Icon name="quote" />
             {bundleSources.length >= 2 ? "Quote all" : "Quote"}
           </button>
           {streamingAgents.length > 0 && (
@@ -383,13 +387,15 @@ function AsideCardBody({
           <button
             type="button"
             className="btn-inline aside-collapse-btn"
+            aria-label="Collapse"
+            title="Collapse"
             onClick={(e) => {
               e.stopPropagation();
               if (isScoped && onExitScope() === false) return;
               onExpandedChange(aside.id, false);
             }}
           >
-            Collapse
+            <Icon name="chevronUp" />
           </button>
         </div>
       </div>

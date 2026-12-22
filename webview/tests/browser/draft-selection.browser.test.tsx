@@ -40,7 +40,7 @@ it("edits a routing mention at the caret, parks marks and moves the whole draft 
   expect(box(get('.pick-btn-send [title="Beta"]')).width).toBe(16);
   await page.getByText("Explanation", { exact: true }).click();
   await button("Review selections (1)").click();
-  await button("To Beta ▾").click();
+  await button("To Beta").click();
   await page
     .getByRole("group", { name: "Recipient" })
     .getByRole("button", { name: /Alpha/ })
@@ -49,7 +49,7 @@ it("edits a routing mention at the caret, parks marks and moves the whole draft 
   await button("Exit selection mode").click();
   await button("Edit selections").click();
   await button("Review selections (1)").click();
-  await button("Move to ▾").click();
+  await button("Move to").click();
   await button("New Aside on this message").click();
   await expect.element(button("Exit aside")).toBeVisible();
   expect(input.value).toBe("这里@Alpha ，尾部 @other");

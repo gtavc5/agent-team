@@ -235,11 +235,21 @@ export function SidebarDebug({
           {window.yaatTheme && (
             <Appearance controller={window.yaatTheme} sidebarOpen={sidebarOpen} />
           )}
-          <button title="New session" onClick={() => onCreate()}>
+          <button
+            type="button"
+            aria-label="New session"
+            title="New session"
+            onClick={() => onCreate()}
+          >
             <Icon name="plus" />
           </button>
           {onCreateProject && (
-            <button title="New project" onClick={onCreateProject}>
+            <button
+              type="button"
+              aria-label="New project"
+              title="New project"
+              onClick={onCreateProject}
+            >
               <Icon name="newProject" />
             </button>
           )}

@@ -54,6 +54,7 @@ export function UsageFallback({
             type="button"
             className="side-panel-btn bp-close"
             aria-label="Close"
+            title="Close"
             data-dialog-focus
             onClick={onClose}
           >
@@ -172,7 +173,7 @@ function GroupActions({ label, children }: { label?: string; children: ReactNode
           setOpen(false);
       }}
       onClickCapture={(e) => {
-        if (open && e.target !== trigger.current) setOpen(false);
+        if (open && !trigger.current?.contains(e.target as Node)) setOpen(false);
       }}
       onKeyDown={(e) => {
         if (open && e.key === "Escape" && !isSelectionOverlayActive()) {
@@ -188,6 +189,7 @@ function GroupActions({ label, children }: { label?: string; children: ReactNode
           type="button"
           className="ws-actions-toggle"
           aria-label={`Actions for ${label}`}
+          title={`Actions for ${label}`}
           aria-expanded={open}
           onClick={(e) => {
             e.stopPropagation();
@@ -195,7 +197,7 @@ function GroupActions({ label, children }: { label?: string; children: ReactNode
             setOpen(!open);
           }}
         >
-          ⋯
+          <Icon name="pending" />
         </button>
       )}
       {children}
@@ -315,6 +317,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
       <button
         type="button"
         className="task-delete"
+        aria-label={project ? "Delete project" : "Delete session"}
         title={project ? "Delete project" : "Delete session"}
         onClick={(e) => {
           e.stopPropagation();
@@ -546,6 +549,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
               type="button"
               className="events-toggle ws-group-toggle"
               aria-label={expanded ? `Fold ${g.label}` : `Unfold ${g.label}`}
+              title={expanded ? `Fold ${g.label}` : `Unfold ${g.label}`}
               aria-expanded={expanded}
               onClick={(e) => {
                 e.stopPropagation();
@@ -629,6 +633,9 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
                 <button
                   type="button"
                   className="ws-group-add"
+                  aria-label={
+                    g.project ? `New session in ${g.project.name}` : `New workspace in ${g.key}`
+                  }
                   title={
                     g.project ? `New session in ${g.project.name}` : `New workspace in ${g.key}`
                   }
@@ -709,8 +716,10 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
           />
           {searchQuery && (
             <button
+              type="button"
               className="search-clear"
               aria-label="Clear search"
+              title="Clear search"
               onClick={() => {
                 setSearchComposing(false);
                 setSearchQuery("");

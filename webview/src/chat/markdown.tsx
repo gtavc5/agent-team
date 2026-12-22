@@ -658,20 +658,24 @@ function remarkDetails() {
 type WorkerReport = { agent: AgentInfo; prefix: string };
 const WorkerReportContext = createContext<WorkerReport | null>(null);
 
-function WorkerReportIdentity() {
-  const report = useContext(WorkerReportContext);
-  if (!report) return null;
+export function WorkerReportPrefix({ agent, prefix }: { agent: AgentInfo; prefix: string }) {
   return (
     <span className="worker-report-prefix">
       <span className="worker-report-avatar">
-        <AgentAvatar agent={report.agent} size={16} inline />
+        <AgentAvatar agent={agent} size={16} inline />
       </span>
-      <span className="worker-report-agent" style={{ color: agentNameColor(report.agent.color) }}>
-        {report.agent.name}
+      <span className="worker-report-agent" style={{ color: agentNameColor(agent.color) }}>
+        {agent.name}
       </span>{" "}
-      {report.prefix}
+      {prefix}
     </span>
   );
+}
+
+function WorkerReportIdentity() {
+  const report = useContext(WorkerReportContext);
+  if (!report) return null;
+  return <WorkerReportPrefix agent={report.agent} prefix={report.prefix} />;
 }
 
 // Decorate the first parsed text token in place so a soft line ending, a

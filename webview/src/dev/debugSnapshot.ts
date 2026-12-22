@@ -180,12 +180,15 @@ function directChild(parent: Element, cls: string): Element | null {
 
 function isActiveTurnElement(el: Element): boolean {
   if (!el.classList.contains("message") || el.classList.contains("message-user")) return false;
+  const meta = directChild(el, "message-meta");
   const body = directChild(el, "message-body");
-  if (body) {
-    if (directChild(body, "turn-footer")) return true;
-    const header = directChild(body, "message-header") ?? directChild(body, "compact-header");
+  const headerHost = meta ?? body;
+  if (headerHost) {
+    const header =
+      directChild(headerHost, "message-header") ?? directChild(headerHost, "compact-header");
     if (header && directChild(header, "streaming-dot")) return true;
   }
+  if (body && directChild(body, "turn-footer")) return true;
   return el.querySelector(".turn-footer") !== null;
 }
 

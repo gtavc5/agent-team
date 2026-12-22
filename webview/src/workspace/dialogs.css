@@ -166,13 +166,16 @@
 }
 .codex-auth-hint {
   align-self: flex-start;
-  padding: 2px 0;
+  padding: 2px 8px;
   font-size: var(--fs-text);
-  font-style: italic;
-  color: var(--text-muted);
+  font-weight: 500;
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 36%, var(--border-strong));
+  border-radius: var(--radius-sm);
   &:hover {
-    color: var(--accent-text);
-    text-decoration: underline;
+    background: var(--bg-active);
+    border-color: var(--accent);
   }
 }
 .codex-cmd-box {

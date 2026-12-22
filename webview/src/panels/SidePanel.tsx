@@ -141,6 +141,7 @@ export function SidePanel({
           <button
             className="side-panel-btn side-panel-max"
             aria-pressed={maximized}
+            aria-label={maximized ? "Back beside the chat" : "Maximise over the chat"}
             title={maximized ? "Back beside the chat" : "Maximise over the chat"}
             onClick={onMaximize}
           >
@@ -161,6 +162,7 @@ export function SidePanel({
           <button
             className="side-panel-btn side-panel-close"
             aria-label={`Close ${title}`}
+            title={`Close ${title}`}
             onClick={onClose}
           >
             <Icon name="close" />

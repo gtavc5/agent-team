@@ -20,13 +20,22 @@ afterEach(() => {
   delete document.documentElement.dataset.theme;
 });
 
-function mountAppearance() {
-  return render(
-    <Appearance
-      controller={{ get: () => "light", subscribe: () => () => {}, toggle: () => {} }}
-      sidebarOpen
-    />,
-  );
+function mountAppearance(initial: "light" | "dark" = "light") {
+  let theme = initial;
+  const listeners = new Set<() => void>();
+  const controller = {
+    get: () => theme,
+    subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    toggle: () => {
+      theme = theme === "light" ? "dark" : "light";
+      document.documentElement.dataset.theme = theme;
+      for (const listener of listeners) listener();
+    },
+  };
+  return render(<Appearance controller={controller} sidebarOpen />);
 }
 const open = async () => {
   await button("Appearance").click();
@@ -40,7 +49,7 @@ async function makeImage() {
   const blob = await new Promise<Blob>((resolve) => canvas.toBlob((data) => resolve(data!)));
   return new File([blob], "wallpaper.png", { type: blob.type });
 }
-const choose = () => button("Choose or drop an image");
+const choose = () => button("Choose or drop wallpaper");
 const clear = () => button("Clear wallpaper");
 const image = () => getComputedStyle(document.body).getPropertyValue("--wallpaper-image");
 const blobUrl = () => /url\("(blob:[^"]+)"\)/.exec(image())?.[1];
@@ -56,16 +65,45 @@ const expectRevoked = async (url: string) => {
     .toBe(false);
 };
 
+function expectCompactGeometry(panel: Element) {
+  const panelBox = box(panel);
+  expectInViewport(panel);
+  expectNoHorizontalOverflow(1, panel);
+  expect(panelBox.width).toBeLessThanOrEqual(288);
+  expect(panelBox.height).toBeLessThanOrEqual(195);
+
+  const heading = box(get("header h2", panel));
+  const themeGroup = box(page.getByRole("group", { name: "Theme" }).element());
+  const closeBtn = box(button("Close appearance").element());
+  expect(heading.right).toBeLessThan(themeGroup.left);
+  expect(themeGroup.right).toBeLessThan(closeBtn.left);
+  expect(
+    Math.abs(heading.top + heading.height / 2 - (themeGroup.top + themeGroup.height / 2)),
+  ).toBeLessThanOrEqual(4);
+  expect(
+    Math.abs(closeBtn.top + closeBtn.height / 2 - (themeGroup.top + themeGroup.height / 2)),
+  ).toBeLessThanOrEqual(2);
+}
+
 it("persists a scaled wallpaper and glass preference, releases replaced and restored URLs, and clears to a pure surface", async () => {
   await themedViewport(1280, 800, "light");
-  const first = mountAppearance();
+  const first = mountAppearance("light");
   const panel = await open();
   expectInViewport(panel);
   await Promise.all(panel.getAnimations().map((animation) => animation.finished));
+  await expect.element(button("Close appearance")).toHaveAttribute("title", "Close appearance");
   for (const name of ["Light", "Dark"]) {
     const mark = box(get("svg", button(name).element()));
     expect(mark.width).toBeGreaterThanOrEqual(16);
   }
+  const themeGroup = page.getByRole("group", { name: "Theme" });
+  await expectSegmentHighlight(themeGroup.element());
+  await button("Dark").click();
+  await expect.element(button("Dark")).toHaveAttribute("aria-pressed", "true");
+  await expectSegmentHighlight(themeGroup.element());
+  await button("Light").click();
+  await expect.element(button("Light")).toHaveAttribute("aria-pressed", "true");
+
   await expect.element(button("Airy")).not.toBeInTheDocument();
   await expect.element(choose()).toBeEnabled();
   const file = await makeImage();
@@ -74,14 +112,23 @@ it("persists a scaled wallpaper and glass preference, releases replaced and rest
   await expect.element(preview).toHaveAccessibleDescription(/2048 × 1024 · WEBP/);
   await button("Airy").click();
   const glass = page.getByRole("group", { name: "Glass translucency" });
-  for (const width of [1280, 390]) {
-    await page.viewport(width, 800);
+  for (const [width, height, theme] of [
+    [1280, 800, "light"],
+    [390, 800, "light"],
+    [402, 682, "dark"],
+  ] as const) {
+    await themedViewport(width, height, theme);
+    const themeBtn = button(theme === "dark" ? "Dark" : "Light");
+    if (themeBtn.element().getAttribute("aria-pressed") !== "true") await themeBtn.click();
+    await expect.element(themeBtn).toHaveAttribute("aria-pressed", "true");
+    await expectSegmentHighlight(themeGroup.element());
     await expectSegmentHighlight(glass.element());
+    expectCompactGeometry(panel);
     const card = box(get(".wallpaper-drop", panel));
     const footer = box(glass.element());
     expect(footer.top).toBeGreaterThan(box(preview.element()).bottom);
     expect(footer.bottom).toBeLessThan(card.bottom);
-    expectNoHorizontalOverflow(1, glass.element(), panel);
+    expectNoHorizontalOverflow(1, themeGroup.element(), glass.element(), panel);
   }
 
   await expect.poll(blobUrl).toBeTruthy();

@@ -152,7 +152,7 @@ describe("telemetry enabled", () => {
         await page.locator(".task-item-archived", { hasText: "parser crash" }).click();
         await page.getByRole("button", { name: "Session context", exact: true }).click();
         const panel = page.getByRole("complementary", { name: "Session context" });
-        const loadOlder = panel.getByRole("button", { name: "← Load older (5)" });
+        const loadOlder = panel.getByRole("button", { name: "Load older (5)" });
         await loadOlder.click();
         await panel.getByRole("button", { name: /Load older|Loading…/ }).waitFor({
           state: "detached",

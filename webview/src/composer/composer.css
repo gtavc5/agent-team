@@ -115,6 +115,10 @@
   &:hover:not(:disabled) {
     filter: brightness(1.1);
   }
+  &[aria-expanded="true"] {
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--error) 42%, transparent);
+    filter: brightness(1.08);
+  }
   &:focus-visible {
     outline-color: currentColor;
   }
@@ -817,13 +821,17 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 20px;
+  width: 22px;
   height: 24px;
   border-radius: var(--radius-sm);
   color: var(--accent-text);
   font-size: var(--fs-text);
   font-weight: 600;
   line-height: 1;
+  & .icon {
+    width: 14px;
+    height: 14px;
+  }
   &:hover:not(:disabled) {
     background: var(--bg-hover);
   }
@@ -877,7 +885,8 @@
     background: var(--bg-hover);
     color: var(--text-primary);
   }
-  &.active {
+  &.active,
+  &[aria-expanded="true"] {
     border-color: var(--accent);
     background: var(--accent-soft);
     color: var(--text-primary);
@@ -933,10 +942,15 @@
     width: 13px;
     height: 13px;
   }
-  &:hover:not(:disabled),
-  &.active {
+  &:hover:not(:disabled) {
     background: var(--bg-hover);
     color: var(--text-primary);
+  }
+  &.active,
+  &[aria-expanded="true"] {
+    background: var(--accent-soft);
+    color: var(--accent-text);
+    border-color: color-mix(in srgb, var(--accent) 42%, var(--border-strong));
   }
 }
 .mention-popup.aside-model-popup {
@@ -1184,6 +1198,8 @@
 .aside-model-limit-action {
   flex-shrink: 0;
   color: var(--accent-text);
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 36%, var(--border-strong));
   font-weight: 500;
 }
 .aside-model-confirm {
@@ -1211,10 +1227,12 @@
 }
 .aside-model-confirm-add {
   background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 36%, var(--border-strong));
   color: var(--accent-text);
   font-weight: 500;
   &:hover:not(:disabled) {
     background: var(--accent-soft);
+    border-color: var(--accent);
     color: var(--accent-text);
     filter: brightness(1.06);
   }
@@ -1307,10 +1325,17 @@
   min-width: 0;
 }
 .quote-bundle-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   flex-shrink: 0;
   font-size: var(--fs-meta);
   font-weight: 600;
   color: var(--accent-text);
+  & .icon {
+    width: 12px;
+    height: 12px;
+  }
 }
 .quote-bundle-chips {
   display: flex;
