@@ -78,11 +78,15 @@
   max-width: min(440px, calc(100vw - 24px));
 }
 .dialog-title {
+  min-width: 0;
+  overflow-wrap: anywhere;
   font-size: 15px;
   font-weight: 600;
   margin-bottom: 16px;
 }
 .dialog-body {
+  min-width: 0;
+  overflow-wrap: anywhere;
   font-size: 13px;
   color: var(--text-secondary);
   line-height: 1.5;
@@ -249,8 +253,13 @@
   font-size: var(--fs-text);
   cursor: pointer;
   & input {
+    flex-shrink: 0;
     width: 16px;
     height: 16px;
+  }
+  & > span {
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
 }
 .dialog-help {
@@ -296,6 +305,8 @@
 }
 .ui-dialog-option {
   width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
   padding: 10px 12px;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
@@ -359,11 +370,14 @@
 }
 .question-field {
   & legend {
+    max-width: 100%;
+    overflow-wrap: anywhere;
     margin-bottom: 6px;
     font-weight: 600;
   }
   & small {
     display: block;
+    overflow-wrap: anywhere;
     color: var(--text-muted);
   }
 }

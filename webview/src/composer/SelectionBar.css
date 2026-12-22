@@ -286,9 +286,20 @@
   pointer-events: auto;
   border-radius: 16px;
   overflow: hidden;
-  display: flex;
-  flex-direction: column;
-  max-height: min(38dvh, 340px);
+  /* A definite grid height lets the two scrollable rows share space. A max-height
+     alone can leave their intrinsic tracks overflowing behind the footer. */
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  height: min(340px, calc(var(--app-height, 100dvh) * 0.38));
+  max-height: max-content;
+  &:has(.pick-choices) {
+    height: min(340px, calc(var(--app-height, 100dvh) * 0.45));
+    @media (max-height: 500px) {
+      & :is(.pick-tray-head, .pick-tray-foot) {
+        padding-block: 2px;
+      }
+    }
+  }
 }
 .pick-tray-head {
   display: flex;
@@ -296,7 +307,6 @@
   gap: 4px;
   padding: 4px 8px;
   border-bottom: 1px solid var(--glass-divider);
-  flex-shrink: 0;
 }
 .pick-tray-head .pick-tray-btn:last-child {
   margin-left: auto;
@@ -312,8 +322,6 @@
 }
 
 .pick-tray-list {
-  flex: 1;
-  min-height: 0;
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
 }
@@ -386,7 +394,7 @@
   flex-shrink: 0;
 }
 .pick-tray-text-btn {
-  height: 26px;
+  height: 28px;
   padding: 0 6px;
   border-radius: 6px;
   border: none;
@@ -435,7 +443,6 @@
   padding: 8px 12px;
   border-top: 1px solid var(--glass-divider);
   background: var(--glass-well);
-  flex-shrink: 0;
 }
 .pick-tray-voice > .icon {
   color: var(--accent-text);
@@ -458,7 +465,6 @@
   gap: 8px;
   padding: 8px 12px;
   border-top: 1px solid var(--glass-divider);
-  flex-shrink: 0;
 }
 .pick-tray-recipient {
   display: inline-flex;
@@ -511,7 +517,7 @@
   cursor: not-allowed;
 }
 @media (hover: hover) {
-  .pick-btn-attach:hover:not(:disabled) {
+  .pick-btn-attach:hover:not(:disabled, [aria-expanded="true"]) {
     background: var(--bg-hover-strong);
   }
 }
@@ -630,7 +636,7 @@
 }
 
 .pick-adjust-btn {
-  height: 34px;
+  height: 36px;
   padding: 0 12px;
   border-radius: 10px;
   border: 1px solid var(--island-border);
@@ -913,8 +919,8 @@
   .pick-dock-icon:where(:not(.is-active)):hover,
   .pick-pen-btn[aria-pressed="false"]:hover,
   .pick-intent-pill:hover,
-  .pick-count-btn.has-picks:hover,
-  .pick-dock-mic:hover:not(:disabled),
+  .pick-count-btn.has-picks:hover:not([aria-expanded="true"]),
+  .pick-dock-mic:hover:not(:disabled, .is-recording),
   .attached-picks-action:hover {
     background: var(--bg-hover);
     color: var(--text-primary);
@@ -926,6 +932,23 @@
   .attached-pick-remove:hover {
     background: var(--error-soft);
     color: var(--error);
+  }
+}
+
+@media (pointer: coarse) {
+  :is(
+    .pick-adjust-btn,
+    .pick-dock-done,
+    .pick-dock-text,
+    .pick-btn-send,
+    .pick-tray-actions button
+  ) {
+    position: relative;
+    &::after {
+      content: "";
+      position: absolute;
+      inset: -3px 0;
+    }
   }
 }
 
@@ -971,7 +994,6 @@
 }
 
 .pick-choices {
-  flex: 0 1 auto;
   overflow-y: auto;
   max-height: min(30dvh, 200px);
   padding: 4px;

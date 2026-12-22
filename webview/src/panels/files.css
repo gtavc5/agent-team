@@ -110,29 +110,30 @@
   flex-shrink: 0;
   min-height: 26px;
   padding: 0 8px;
+  gap: var(--space-1);
   font-size: var(--fs-meta);
-  color: var(--text-secondary);
   text-decoration: none;
-  border: 1px solid transparent;
+  border: 1px solid var(--border-strong);
   border-radius: var(--radius-sm);
-  &:hover:not(:disabled) {
-    color: var(--text-primary);
-    border-color: var(--border);
-  }
-}
-.fp-btn:not(:has(> .icon)) {
   color: var(--text-primary);
   background: var(--bg-tertiary);
-  border-color: var(--border-strong);
   font-weight: 500;
   &:hover:not(:disabled) {
     background: var(--bg-hover);
     border-color: var(--text-muted);
   }
 }
-.fp-btn:has(> .icon) {
+.fp-btn.icon-btn {
   width: 26px;
   padding: 0;
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-secondary);
+  &:hover:not(:disabled) {
+    color: var(--text-primary);
+    background: var(--bg-hover);
+    border-color: transparent;
+  }
 }
 .fp-btn:is([aria-expanded="true"], [aria-pressed="true"], .on) {
   color: var(--accent-text);
@@ -140,6 +141,7 @@
   border-color: color-mix(in srgb, var(--accent) 42%, var(--border-strong));
   &:hover:not(:disabled) {
     color: var(--accent-text);
+    background: var(--accent-soft);
     border-color: var(--accent);
   }
 }
@@ -308,6 +310,10 @@
   font-size: var(--fs-meta);
   line-height: 14px;
   color: var(--text-muted);
+  & > :first-child {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
 }
 .changes-base {
   color: var(--text-secondary);
@@ -337,7 +343,8 @@
 }
 .changes {
   & .dir-entry {
-    padding-left: calc(16px + var(--depth, 0) * 14px);
+    /* Cap deep-tree indentation so the icon and filename never collapse to zero width. */
+    padding-left: min(calc(16px + var(--depth, 0) * 14px), 55%);
   }
   & .change-status {
     width: 10px;
@@ -472,7 +479,7 @@
     font-size: 16px;
     min-height: var(--hit-control);
   }
-  .fp-btn:has(> .icon) {
+  .fp-btn.icon-btn {
     width: var(--hit-control);
   }
 

@@ -359,7 +359,9 @@
 }
 .turn-activity {
   display: inline-flex;
-  align-items: baseline;
+  align-items: center;
+  max-width: 100%;
+  min-width: 0;
   gap: 6px;
   color: var(--accent-text);
 }
@@ -367,6 +369,7 @@
   display: none;
 }
 .turn-activity-time {
+  flex-shrink: 0;
   font-variant-numeric: tabular-nums;
 }
 .message-error .message-content {
@@ -387,9 +390,7 @@
     height: var(--message-action-height);
   }
 }
-.btn-aside,
-.btn-quote,
-.btn-copy-message {
+.message-actions button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -397,14 +398,12 @@
   height: var(--message-action-height);
   font-size: 12px;
   line-height: 14px;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   color: var(--text-muted);
   opacity: 0;
   transition:
     opacity var(--motion-std) var(--ease-out),
-    border-color var(--motion-fast) var(--ease-out),
+    background-color var(--motion-fast) var(--ease-out),
     scale var(--motion-fast) var(--ease-out);
   &:focus-visible {
     opacity: 1;
@@ -695,7 +694,7 @@
   height: 17px;
   padding: 0 2px 0 6px;
   & .queued-label {
-    width: 6ch;
+    min-width: 6ch;
     text-align: center;
   }
 }
@@ -817,17 +816,21 @@
     --message-action-height: 24px;
     margin-block: -4px;
   }
-  .btn-aside,
-  .btn-quote,
-  .btn-copy-message {
+  .message-actions button {
     opacity: 1;
+    position: relative;
+    &::after {
+      content: "";
+      position: absolute;
+      inset: -4px 0;
+    }
   }
 }
 
 @media (hover: hover) {
-  :is(.btn-aside, .btn-quote, .btn-copy-message):hover {
+  .message-actions button:hover {
     color: var(--accent-text);
-    border-color: var(--accent);
+    background: var(--bg-hover);
   }
   .from-author:is(button):hover {
     text-decoration: underline;

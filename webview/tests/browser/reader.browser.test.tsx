@@ -487,6 +487,25 @@ it("loads, pages and collapses nested SubAgentItem traces", async () => {
   await expect.poll(() => get(".subagent-details", group)).toBeNull();
 });
 
+it("keeps the reader at the start as a late first trace page and new output arrive", async () => {
+  const { scroll, sock, historyPage, receive, streamText } = await boot(1280, "light");
+  const parent = subagentEvent("subagent_start", "task", { description: "Trace" });
+  historyPage(chat.id, [prompt(10, { events: [parent], status: "streaming" })]);
+  await bottom(scroll);
+  const group = get("#msg-m10 .subagent-item");
+  fireEvent.click(get(".trace-header-toggle", group));
+  await nextPaint();
+  expect(scroll.scrollHeight).toBe(scroll.clientHeight);
+  const req = sock.frames("load_subagent_trace")[0];
+  const trace = [traceTask("task", traceRows(24))];
+  receive(readTracePage(req.requestId as number, trace, "task", req));
+  streamText("m10", "\n\nLater streaming text.".repeat(40));
+  await nextPaint();
+  expect(group.textContent).toContain("Trace row 23.");
+  expect(scroll.scrollHeight).toBeGreaterThan(scroll.clientHeight);
+  expect(scroll.scrollTop).toBe(0);
+});
+
 it("keeps Result open when keyboard activation collapses Details", async () => {
   await themedViewport(1280, 720, "light");
   const { getByRole } = render(

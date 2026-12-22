@@ -367,6 +367,34 @@ it("keeps offscreen code out of both the boxed message and its DOM snapshot", as
   expect(JSON.stringify(pick).includes("outside")).toBe(false);
 });
 
+it("changes the recipient after opening Move to without losing the boxed selection", async () => {
+  await themedViewport(360, 640, "light");
+  const agents = [agent("a", { name: "Alpha" }), agent("b", { name: "Beta" })];
+  const main = workspace("main", { agents });
+  const { sock } = mountSocketApp(main.id, initFrame([main]));
+  socketReceiver(sock).historyPage(main.id, [
+    message("topic", { content: "Inspect the retry path.\n\nCheck the timeout too." }),
+  ]);
+  await button("Selection mode").click();
+  await button("Box selection").click();
+  dragOverlayBox(
+    page.getByRole("application", { name: "Select a page region" }).element() as HTMLElement,
+    box("#msg-topic .message-content"),
+  );
+  await button("Review selections (1)").click();
+  await button("Move to").click();
+  await expect.element(page.getByRole("group", { name: "Move draft to" })).toBeVisible();
+  await button("To Alpha").click();
+  await page
+    .getByRole("group", { name: "Recipient" })
+    .getByRole("button", { name: /Beta/ })
+    .click();
+  await expect.element(button("To Beta")).toBeVisible();
+  await expect
+    .element(page.getByRole("region", { name: "Selections" }).getByText(/Inspect the retry path/))
+    .toBeVisible();
+});
+
 it("keeps open top-layer popovers and JS menus alive when arming Box and captures them without chat leakage", async () => {
   await themedViewport(1280, 800, "light");
   const alpha = agent("a", { name: "Alpha", busy: true });

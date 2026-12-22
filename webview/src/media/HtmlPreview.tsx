@@ -124,7 +124,7 @@ export function HtmlPreview({
         </button>
         {grant && (
           <a
-            className="fp-btn"
+            className="fp-btn icon-btn"
             href={grant.url}
             target="_blank"
             rel="noopener noreferrer"

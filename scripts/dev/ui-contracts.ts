@@ -70,7 +70,8 @@ const UNCONDITIONAL_UI_GLYPHS = /[↩↪⋯‹›↳✓✔✕✖✗✘▾▸▴�
 export interface UiContractViolation {
   file: string;
   line: number;
-  rule: "icon-class-bare-text" | "control-unicode-glyph" | "icon-button-metadata";
+  rule:
+    "icon-class-bare-text" | "control-unicode-glyph" | "icon-button-metadata" | "icon-button-class";
   message: string;
 }
 
@@ -335,10 +336,7 @@ export function auditUiContractsSource(file: string, source: string): UiContract
 
       // 1. Bare text (or non-icon dynamic label) inside dedicated icon-only button classes.
       const iconClass = classes.find((cls) => ICON_ONLY_BUTTON_CLASSES.has(cls));
-      if (
-        iconClass &&
-        (analysis.staticTexts.length > 0 || (!analysis.hasIcon && analysis.hasVisibleLabel))
-      ) {
+      if (iconClass && analysis.hasVisibleLabel) {
         const sample = analysis.staticTexts[0];
         violations.push({
           file,
@@ -369,6 +367,20 @@ export function auditUiContractsSource(file: string, source: string): UiContract
         analysis.hasIcon &&
         !analysis.hasVisibleLabel
       ) {
+        const fileAction = classes.includes("fp-btn");
+        if (
+          !classes.includes("icon-btn") &&
+          (fileAction || (classes.includes("btn-inline") && !classes.includes("btn-quiet")))
+        ) {
+          violations.push({
+            file,
+            line: lineOf(source, opening.start),
+            rule: "icon-button-class",
+            message: fileAction
+              ? `Icon-only <${tag}> with fp-btn needs icon-btn`
+              : `Icon-only <${tag}> needs icon-btn for a glyph or btn-quiet for a compound disclosure`,
+          });
+        }
         const missing: string[] = [];
         if (!hasNonEmptyAttr(opening, "aria-label")) missing.push("aria-label");
         if (!hasNonEmptyAttr(opening, "title")) missing.push("title");

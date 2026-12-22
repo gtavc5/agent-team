@@ -253,7 +253,7 @@ function SubagentDetails({
               </span>
               <button
                 type="button"
-                className="btn-inline"
+                className="btn-inline icon-btn"
                 aria-label="Earlier"
                 title="Earlier"
                 {...telemetryTarget("trace.subagent_page")}
@@ -264,7 +264,7 @@ function SubagentDetails({
               </button>
               <button
                 type="button"
-                className="btn-inline"
+                className="btn-inline icon-btn"
                 aria-label="Newer"
                 title="Newer"
                 {...telemetryTarget("trace.subagent_page")}
@@ -275,7 +275,7 @@ function SubagentDetails({
               </button>
               <button
                 type="button"
-                className="btn-inline"
+                className="btn-inline icon-btn"
                 aria-label="Latest"
                 title="Latest"
                 {...telemetryTarget("trace.subagent_page")}

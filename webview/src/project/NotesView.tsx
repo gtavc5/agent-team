@@ -1,4 +1,11 @@
-import { useCallback, useContext, useEffect, useState, type ReactNode } from "react";
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useState,
+  type CSSProperties,
+  type ReactNode,
+} from "react";
 import { ProsePathContext } from "../chat/markdown";
 import { DocumentReader, ReaderActions } from "../documents/DocumentReader";
 import { type DocumentNavigation } from "../documents/useDocumentNavigation";
@@ -145,7 +152,7 @@ function NotesTree({
             aria-expanded={e.dir ? expanded : undefined}
             aria-selected={!e.dir && path === selected}
             className={`bn-item${e.dir ? " is-dir" : ""}${path === selected ? " selected" : ""}`}
-            style={{ paddingLeft: 8 + depth * 14 }}
+            style={{ "--depth": depth } as CSSProperties}
             title={path}
             onClick={() => (e.dir ? toggle(path) : onSelect(path))}
           >
@@ -225,7 +232,7 @@ export function FilePreview({
             <div className="fp-group">
               {view.kind === "image" && <CopyImageButton key={raw} raw={raw} preview={image} />}
               <a
-                className="fp-btn"
+                className="fp-btn icon-btn"
                 href={raw + "&download=1"}
                 download={name}
                 title="Download"
@@ -237,7 +244,7 @@ export function FilePreview({
           )}
           <button
             type="button"
-            className="side-panel-btn bn-close"
+            className="fp-btn icon-btn bn-close"
             aria-label="Close the file"
             title="Close the file"
             onClick={onClose}

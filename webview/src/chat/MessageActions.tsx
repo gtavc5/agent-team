@@ -196,7 +196,7 @@ export function ForwardReference({
               name={forward.fromAgent}
               size={16}
             />
-            {forward.fromAgent}
+            <span className="forward-ref-names">{forward.fromAgent}</span>
           </>
         )}
       </span>

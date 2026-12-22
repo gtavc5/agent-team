@@ -3,50 +3,14 @@
   margin-inline: var(--chat-gutter-x);
   margin-top: 6px;
   margin-bottom: 4px;
+  min-width: 0;
+  position: relative;
+  padding: 7px 13px;
   background: var(--bg-secondary);
   border: 1px solid var(--border);
+  border-radius: var(--radius-overlay);
   font-size: var(--fs-text);
   line-height: 1.5;
-}
-
-.aside-collapsed {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 7px 13px;
-  border-radius: 10px;
-  font-size: var(--fs-meta);
-  line-height: 18px;
-  color: var(--text-secondary);
-  min-width: 0;
-}
-
-.aside-collapsed-summary {
-  flex: 1;
-  min-width: 0;
-}
-
-.aside-collapsed-title {
-  font-weight: 600;
-  color: var(--text-primary);
-}
-
-.aside-collapsed-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-}
-
-.aside-expand-btn {
-  flex-shrink: 0;
-  white-space: nowrap;
-}
-
-.aside-card {
-  position: relative;
-  border-radius: var(--radius-overlay);
-  padding: 10px 13px;
   transition: border-color var(--motion-fast) var(--ease-out);
   &.aside-card-scoped {
     border-color: color-mix(in srgb, var(--accent) 45%, var(--border-strong));
@@ -54,18 +18,16 @@
 }
 
 .aside-card-header {
-  line-height: 18px;
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 8px;
-  padding-bottom: 8px;
-  margin-bottom: 4px;
-  border-bottom: 1px solid var(--border);
-  min-width: 0;
+  font-size: var(--fs-meta);
+  line-height: 18px;
+  color: var(--text-secondary);
 }
 
 .aside-card-title {
+  flex: 1;
   display: flex;
   align-items: center;
   gap: 7px;
@@ -73,18 +35,12 @@
 }
 
 .aside-card-label {
-  font-size: var(--fs-meta);
   font-weight: 600;
   color: var(--text-primary);
   white-space: nowrap;
 }
 
 .aside-capability {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: var(--fs-meta);
   color: var(--text-muted);
 }
 
@@ -104,43 +60,45 @@
 .aside-card-actions {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  justify-content: flex-end;
   gap: 6px;
-  min-width: 0;
+  flex: none;
+  & > button {
+    width: 24px;
+    height: 24px;
+  }
+  & .icon {
+    width: 14px;
+    height: 14px;
+  }
 }
 
-.aside-quote-bundle-btn {
+/* The caret itself carries expanded state, not a tinted action chip. */
+.aside-collapse-btn {
+  color: var(--text-muted);
+  background: transparent;
+  border-color: transparent;
+  & .aside-caret {
+    transform: rotate(180deg);
+  }
+  &:hover {
+    color: var(--text-primary);
+    background: var(--bg-hover);
+  }
+}
+
+.aside-quote-bundle-btn:is(:hover, :focus-visible):not(:disabled) {
   color: var(--accent-text);
-  background: var(--accent-soft);
-  border-color: color-mix(in srgb, var(--accent) 36%, var(--border-strong));
-  font-weight: 500;
-  white-space: nowrap;
-  & .icon {
-    width: 12px;
-    height: 12px;
-  }
-  &:disabled {
-    color: var(--text-muted);
-    background: var(--bg-tertiary);
-    border-color: var(--border-strong);
-  }
 }
 
 .aside-stop-btn {
-  display: inline-grid;
-  place-items: center;
+  color: var(--error);
+  &:hover:not(:disabled) {
+    background: var(--error-soft);
+  }
+}
+.aside-turn-header > .aside-stop-btn {
   min-width: var(--hit-row);
   min-height: var(--hit-row);
-  color: var(--error);
-}
-
-.aside-expand-btn,
-.aside-collapse-btn {
-  flex-shrink: 0;
-  white-space: nowrap;
-  min-width: 24px;
-  min-height: 24px;
   & .icon {
     width: 14px;
     height: 14px;
@@ -151,6 +109,11 @@
   display: flex;
   flex-direction: column;
   min-width: 0;
+  &::before {
+    content: "";
+    margin: 7px 0 4px;
+    border-top: 1px solid var(--border);
+  }
 }
 
 .aside-fold-wrap {
@@ -164,10 +127,7 @@
 }
 
 .aside-fold-toggle {
-  & .icon {
-    transition: transform var(--motion-fast) var(--ease-out);
-  }
-  &[aria-expanded="true"] .icon {
+  &[aria-expanded="true"] .aside-caret {
     transform: rotate(90deg);
   }
   display: inline-flex;
@@ -270,8 +230,7 @@
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  row-gap: 2px;
-  gap: 6px;
+  gap: 2px 6px;
   margin-bottom: 2px;
   min-width: 0;
 }
@@ -334,34 +293,13 @@
   &:has([aria-expanded="true"]) {
     opacity: 1;
   }
-  & :is(.btn-quote, .btn-copy-message, .aside-turn-more) {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: auto;
-    min-width: 22px;
-    height: 22px;
-    padding: 0 4px;
-    border: 1px solid transparent;
-    border-radius: var(--radius-sm);
-    background: transparent;
-    color: var(--text-muted);
-    font-size: var(--fs-meta);
-    line-height: 1;
-    opacity: 1;
-    &:hover:not(:disabled) {
-      color: var(--accent-text);
-      background: var(--bg-hover);
-    }
-    &[aria-expanded="true"] {
-      color: var(--accent-text);
-      background: var(--accent-soft);
-      border-color: color-mix(in srgb, var(--accent) 42%, var(--border-strong));
-    }
+  & .icon-btn {
+    width: 24px;
+    height: 24px;
   }
-  & :is(.btn-quote, .btn-copy-message, .aside-turn-more) .icon {
-    width: 13px;
-    height: 13px;
+  & .icon {
+    width: 14px;
+    height: 14px;
   }
 }
 
@@ -435,7 +373,7 @@
 }
 
 /* Nested flatness (UI_ZEN): strip inner background tints inside aside cards. */
-.aside-card :is(.step-group, .events-list, .step-group-body, .event, .event-detail, .banner) {
+.aside-card-body :is(.step-group, .events-list, .step-group-body, .event, .event-detail, .banner) {
   background: transparent;
 }
 
@@ -450,15 +388,44 @@
   .aside-collapsed {
     padding-inline: 10px;
   }
-  .aside-card-header {
-    flex-wrap: wrap;
-    row-gap: 4px;
+  .aside-card-title {
+    gap: 4px;
   }
   .aside-turn {
     gap: 6px;
   }
-  .aside-turn-actions :is(.btn-quote, .btn-copy-message, .aside-turn-more) {
-    min-width: 28px;
-    min-height: 24px;
+  .aside-card-actions {
+    gap: 2px;
+    & > button {
+      position: relative;
+      width: 32px;
+      height: 32px;
+      /* Keep the 44px hit area within the row's inline bounds. */
+      &::after {
+        content: "";
+        position: absolute;
+        inset: -6px -1px;
+      }
+    }
+  }
+  .aside-turn-header:has(.icon-btn) {
+    /* Leave one pixel between the touch extension and a fractional first line. */
+    margin-bottom: 7px;
+  }
+  .aside-turn-header > .aside-stop-btn {
+    margin-left: auto;
+    min-height: 32px;
+  }
+  .aside-turn-actions .icon-btn {
+    width: 32px;
+    height: 32px;
+  }
+  .aside-turn-header .icon-btn {
+    position: relative;
+    &::after {
+      content: "";
+      position: absolute;
+      inset: -7px -1px;
+    }
   }
 }

@@ -405,6 +405,11 @@ export function ContextTimelinePane({
   const rightAxisLabels = [0, 0.5, 1].map(
     (fraction) => `${Math.round(maxDurationSeconds * fraction)}s`,
   );
+  // Keep the short axis compact; reserve a stable gutter for multi-hour durations.
+  const rightAxisWidth = Math.max(
+    maxDurationSeconds >= 1000 ? 52 : 34,
+    Math.max(...rightAxisLabels.map((label) => label.length)) * 6 + 10,
+  );
   const timelineActions = (
     <div className="ctx-tl-actions">
       {timeline.hasOlder && (
@@ -519,7 +524,7 @@ export function ContextTimelinePane({
           </div>
           {effectiveShowDuration && (
             <TimelineAxis
-              width={34}
+              width={rightAxisWidth}
               labelX={6}
               textAnchor="start"
               height={chartHeight}

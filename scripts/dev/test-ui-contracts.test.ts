@@ -18,7 +18,7 @@ void test("accepts compliant icon-only buttons with both aria-label and title", 
         <button type="button" className="panel-btn ap-icon-action" aria-label="Stop" title="Stop turn">
           <Icon name="stop" />
         </button>
-        <a className="fp-btn" href="#raw" aria-label="Open raw" title="Open raw file">
+        <a className="fp-btn icon-btn" href="#raw" aria-label="Open raw" title="Open raw file">
           <Icon name="external" />
         </a>
         <PanelButton aria-label="Refresh" title="Refresh" onClick={() => {}}>
@@ -31,6 +31,22 @@ void test("accepts compliant icon-only buttons with both aria-label and title", 
       </>
     `),
     [],
+  );
+});
+
+void test("requires explicit quiet geometry for glyph-only inline and file actions", () => {
+  const hits = audit(`
+    <>
+      <button className="btn-inline" aria-label="Go" title="Go"><Icon name="arrowRight" /></button>
+      <a className="fp-btn" href="#raw" aria-label="Open raw" title="Open raw file"><Icon name="external" /></a>
+      <button className="btn-inline btn-quiet" aria-label="Details" title="Details">
+        <Icon name="info" /><Icon name="chevronDown" />
+      </button>
+    </>
+  `);
+  assert.deepEqual(
+    hits.map((hit) => hit.rule),
+    ["icon-button-class", "icon-button-class"],
   );
 });
 
@@ -49,9 +65,15 @@ void test("rejects bare text inside icon-only button classes", () => {
       <button type="button" className="btn-quote" aria-label="Quote" title="Quote">
         {label}
       </button>
+      <button type="button" className="btn-quote" aria-label="Quote" title="Quote">
+        <Icon name="quote" />{label}
+      </button>
+      <button type="button" className="btn-inline icon-btn" aria-label="Quote" title="Quote">
+        <Icon name="quote" />{label}
+      </button>
     </>
   `);
-  assert.equal(hits.length, 4);
+  assert.equal(hits.length, 6);
   assert.ok(hits.every((v) => v.rule === "icon-class-bare-text"));
 });
 
@@ -110,7 +132,7 @@ void test("rejects icon-only buttons and action links missing aria-label or titl
       <button type="button">
         <Icon name="refresh" />
       </button>
-      <a className="fp-btn" href="#download" aria-label="Download">
+      <a className="fp-btn icon-btn" href="#download" aria-label="Download">
         <Icon name="download" />
       </a>
       <PanelButton onClick={() => {}}>

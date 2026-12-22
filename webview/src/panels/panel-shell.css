@@ -339,7 +339,7 @@
     margin-left: auto;
     & .rail-btn {
       width: 36px;
-      height: 34px;
+      height: 36px;
     }
     & .icon {
       width: 18px;
@@ -457,12 +457,12 @@
 }
 
 @media (hover: hover) {
-  .side-panel-btn:hover:not(:disabled, [aria-pressed="true"]) {
+  .side-panel-btn:hover:not(:disabled, [aria-pressed="true"], [aria-expanded="true"]) {
     color: var(--text-primary);
     background: var(--bg-hover);
   }
   .panel-btn {
-    &:hover:not(:disabled) {
+    &:hover:not(:disabled, [aria-pressed="true"], [aria-expanded="true"]) {
       color: var(--text-strong);
       background: var(--bg-hover);
       border-color: var(--text-muted);

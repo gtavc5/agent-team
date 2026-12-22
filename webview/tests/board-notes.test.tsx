@@ -150,9 +150,9 @@ describe("the notes view", () => {
     await waitFor(() =>
       expect(cli().querySelector(".bn-path")!.textContent).toBe("notes/rules/cli.md"),
     );
-    expect(document.querySelector(".bn-item.selected")!.getAttribute("title")).toBe(
-      "notes/rules/cli.md",
-    );
+    const selected = document.querySelector<HTMLElement>(".bn-item.selected")!;
+    expect(selected.title).toBe("notes/rules/cli.md");
+    expect(selected.style.getPropertyValue("--depth")).toBe("1");
     fireEvent.click(await within(cli()).findByText("the engine"));
     await waitFor(() =>
       expect(requests.at(-1)).toBe(

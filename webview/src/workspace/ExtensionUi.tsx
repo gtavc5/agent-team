@@ -44,7 +44,7 @@ export function ExtensionUi({
                 <span>{n.message}</span>
                 <button
                   type="button"
-                  className="btn-inline"
+                  className="btn-inline icon-btn"
                   aria-label="Dismiss notification"
                   title="Dismiss notification"
                   onClick={() => dismiss(n)}

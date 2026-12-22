@@ -602,7 +602,7 @@ export const ChatComposer = memo(function ChatComposer({
                   ) : (
                     <Icon name="agents" />
                   )}{" "}
-                  {author}
+                  <span className="clip">{author}</span>
                 </span>
                 <span className="quote-bar-preview">{preview}</span>
               </QuotePreview>

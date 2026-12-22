@@ -91,10 +91,12 @@ export function TurnFooter({
   return (
     <div className="turn-footer">
       {activity ? (
-        <span className="turn-activity">{activity}</span>
+        <span className="turn-activity">
+          <span className="clip">{activity}</span>
+        </span>
       ) : call ? (
         <span className="turn-activity">
-          <span>{chipLabelFor(toolNameOf(call) ?? "tool")}</span>{" "}
+          <span className="clip">{chipLabelFor(toolNameOf(call) ?? "tool")}</span>{" "}
           <span className="turn-activity-time">
             {formatDuration(elapsedSeconds(now, call.startedAt!) * 1000)}
           </span>

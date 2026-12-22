@@ -463,6 +463,13 @@ describe("SessionContext", () => {
     await screen.findByRole("button", { name: /Load older/ });
     return { ...view, request };
   }
+  it("reserves the duration axis for multi-hour step labels", async () => {
+    const timing = { ...ctxTiming, available: true, mode: "2-part" as const };
+    renderCtx(ctxFetch(() => res([ctxStep(1, { durationMs: 10_800_000 })], { timing })));
+    const axis = (await screen.findByText("10800s")).closest("svg");
+    expect(Number(axis?.getAttribute("width"))).toBeGreaterThanOrEqual(52);
+  });
+
   it("renders Codex elapsed timing as Model & other + Elapsed without 0 calls or an empty Duration toggle", async () => {
     const timing: SessionContextResponse["timing"] = {
       ...ctxTiming,

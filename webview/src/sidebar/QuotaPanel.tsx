@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import type { QuotaRow, QuotaState, QuotaWindow } from "../../../shared/quota";
 import { Icon } from "../ui/Icon";
 import { SidebarPopover } from "./SidebarPopover";
@@ -28,7 +28,15 @@ function quotaIcon(row: QuotaRow) {
   }
 }
 
-function WindowValue({ window: w, now }: { window: QuotaWindow; now: number }) {
+function WindowValue({
+  window: w,
+  now,
+  badge,
+}: {
+  window: QuotaWindow;
+  now: number;
+  badge?: ReactNode;
+}) {
   const left = remaining(w.usedPct);
   return (
     <span className="quota-value">
@@ -38,6 +46,7 @@ function WindowValue({ window: w, now }: { window: QuotaWindow; now: number }) {
           {resetLabel(windowLabel(w.label), w.resetsAt, now)}
         </time>
       )}
+      {badge}
     </span>
   );
 }
@@ -186,12 +195,21 @@ export function QuotaPanel({
                 <>
                   <td>{five ? <WindowValue window={five} now={time} /> : "—"}</td>
                   <td>
-                    {period && windowLabel(period.label) === "Monthly" && (
-                      <abbr className="quota-period" title="Monthly">
-                        1M
-                      </abbr>
+                    {period ? (
+                      <WindowValue
+                        window={period}
+                        now={time}
+                        badge={
+                          windowLabel(period.label) === "Monthly" ? (
+                            <abbr className="quota-period" title="Monthly">
+                              1M
+                            </abbr>
+                          ) : undefined
+                        }
+                      />
+                    ) : (
+                      "—"
                     )}
-                    {period ? <WindowValue window={period} now={time} /> : "—"}
                   </td>
                 </>,
               );

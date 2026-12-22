@@ -15,6 +15,7 @@ type Gesture = {
   offset: number;
   animate: boolean;
   visible: boolean;
+  pinAfterLayout: boolean;
   release?: () => void;
 };
 
@@ -55,7 +56,7 @@ export function useChatFold(open: boolean, toolRow?: BodyRef) {
   const [exiting, setExiting] = useState(false);
   const gesture = useRef<Gesture | null>(null);
 
-  function prepare(edge: Edge) {
+  function prepare(edge: Edge, pin: "always" | "overflow" = "always") {
     const head = header.current!;
     const host = head.closest<HTMLElement>(".messages");
     const bounds = rect(head);
@@ -80,6 +81,10 @@ export function useChatFold(open: boolean, toolRow?: BodyRef) {
     const clip = body.current;
     const content = inner.current;
     const height = clip ? rect(clip).height : 0;
+    // Async details must pin before their first page arrives. Only a known
+    // body can keep following the tail if it fits after expansion.
+    const topHost = visible && edge === "top" ? host : null;
+    const pinNow = topHost && (pin === "always" || topHost.scrollHeight > topHost.clientHeight);
     gesture.current = {
       edge,
       host,
@@ -88,8 +93,8 @@ export function useChatFold(open: boolean, toolRow?: BodyRef) {
       anchor: edge === "bottom" ? rect(head.parentElement!).bottom : bounds.top,
       headerHeight: bounds.height,
       height,
-      release:
-        visible && host && edge === "top" ? beginTopFold(host, open ? height : 0) : undefined,
+      pinAfterLayout: !!topHost && !open && !pinNow,
+      release: pinNow ? beginTopFold(topHost, open ? height : 0) : undefined,
       offset: clip && content ? rect(content).top - rect(clip).top : 0,
     };
     // A length-only summary has nothing to animate yet. Closing it must
@@ -105,6 +110,8 @@ export function useChatFold(open: boolean, toolRow?: BodyRef) {
     const { edge, host, anchor, animate, release } = action;
     const group = head.parentElement!;
     const bottom = edge === "bottom";
+    if (action.pinAfterLayout && host && host.scrollHeight > host.clientHeight)
+      beginTopFold(host, 0);
     const pin = (settled = false) => {
       // Tool content opens below its row. A delayed reply must never scroll
       // back to the position where the reader requested it.

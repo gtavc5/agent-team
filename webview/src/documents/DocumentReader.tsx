@@ -20,7 +20,7 @@ export function ReaderActions({ nav, path }: { nav: DocumentNavigation; path?: s
           {nav.canBack && (
             <button
               type="button"
-              className="fp-btn"
+              className="fp-btn icon-btn"
               title="Back"
               aria-label="Back"
               onClick={nav.back}
@@ -31,7 +31,7 @@ export function ReaderActions({ nav, path }: { nav: DocumentNavigation; path?: s
           {nav.canForward && (
             <button
               type="button"
-              className="fp-btn"
+              className="fp-btn icon-btn"
               title="Forward"
               aria-label="Forward"
               onClick={nav.forward}
@@ -47,7 +47,7 @@ export function ReaderActions({ nav, path }: { nav: DocumentNavigation; path?: s
             <button
               type="button"
               data-outline-toggle
-              className="fp-btn"
+              className="fp-btn icon-btn"
               title="Outline"
               aria-label="Outline"
               aria-expanded={nav.outline}
@@ -58,7 +58,7 @@ export function ReaderActions({ nav, path }: { nav: DocumentNavigation; path?: s
           )}
           <button
             type="button"
-            className="fp-btn"
+            className="fp-btn icon-btn"
             title="Refresh"
             aria-label="Refresh"
             onClick={nav.refresh}

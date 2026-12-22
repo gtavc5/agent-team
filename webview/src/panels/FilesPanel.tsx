@@ -245,7 +245,7 @@ export function FilesPanel({
           {(changed || !changesOnly) && (
             <button
               type="button"
-              className="fp-btn fp-up"
+              className="fp-btn icon-btn fp-up"
               title={changed ? "All changes" : "Files"}
               aria-label={changed ? "All changes" : "Files"}
               onClick={() => (changed ? setChanged(null) : switchMode(undefined))}
@@ -258,7 +258,7 @@ export function FilesPanel({
           </span>
           {changed && (
             <CopyButton
-              className="fp-btn"
+              className="fp-btn icon-btn"
               source={shown}
               label="Copy path"
               icon="copyPath"
@@ -300,7 +300,7 @@ export function FilesPanel({
           {!changesOnly && (
             <button
               type="button"
-              className="fp-btn fp-toggle on"
+              className="fp-btn icon-btn fp-toggle on"
               title="Back to the files"
               aria-label="Back to the files"
               aria-pressed="true"
@@ -368,7 +368,7 @@ export function FilesPanel({
         <div className="fp-location">
           <button
             type="button"
-            className="fp-btn fp-up"
+            className="fp-btn icon-btn fp-up"
             title="Parent folder"
             aria-label="Parent folder"
             onClick={() => open(parentOf(path))}
@@ -398,7 +398,7 @@ export function FilesPanel({
           <ReaderActions nav={nav} path={view?.kind === "text" ? path : undefined} />
           <div className="fp-group">
             <CopyButton
-              className="fp-btn"
+              className="fp-btn icon-btn"
               source={path}
               label="Copy path"
               icon="copyPath"
@@ -413,7 +413,7 @@ export function FilesPanel({
               {canDownload && (
                 <>
                   <a
-                    className="fp-btn"
+                    className="fp-btn icon-btn"
                     href={raw + "&download=1"}
                     download={filename}
                     title="Download"
@@ -422,7 +422,7 @@ export function FilesPanel({
                     <Icon name="download" />
                   </a>
                   <a
-                    className="fp-btn"
+                    className="fp-btn icon-btn"
                     href={raw}
                     target="_blank"
                     rel="noopener noreferrer"
@@ -438,7 +438,7 @@ export function FilesPanel({
           <div className="fp-group">
             <button
               type="button"
-              className="fp-btn fp-toggle"
+              className="fp-btn icon-btn fp-toggle"
               title="Changes against the base branch"
               aria-label="Changes against the base branch"
               aria-pressed="false"

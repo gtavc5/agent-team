@@ -15,7 +15,7 @@ export function BottomCollapse({
   const button = (
     <button
       type="button"
-      className={tool ? "btn-inline tool-collapse" : "trace-collapse"}
+      className={tool ? "btn-inline btn-quiet tool-collapse" : "trace-collapse"}
       {...telemetryTarget(action)}
       aria-label={label}
       title={tool ? label : undefined}

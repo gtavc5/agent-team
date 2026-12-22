@@ -9,6 +9,7 @@ export const ICONS = {
   chevronUp: "M4 10l4-4 4 4",
   chevronLeft: "M10 4L6 8l4 4",
   quote: "M6 4.5 2.5 8 6 11.5M3 8h6.5a4 4 0 0 1 4 4v1",
+  quoteAll: "M5 4.5 1.5 8 5 11.5M9 4.5 5.5 8 9 11.5M6 8h4a4 4 0 0 1 4 4v1",
   minus: "M3.5 8h9",
   jump: "M4 3v5.5a2 2 0 0 0 2 2h7M10 7.5l3 3-3 3",
   arrowDown: "M8 3v10M4.5 9.5 8 13l3.5-3.5",

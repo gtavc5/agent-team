@@ -69,26 +69,11 @@
   display: flow-root;
 }
 .tool-toggle {
-  display: inline-flex;
   flex-shrink: 0;
-  align-items: center;
   gap: 3px;
   font-variant-numeric: tabular-nums;
-  padding: 1px 4px;
-  color: var(--text-muted);
-  background: transparent;
+  padding-inline: 4px;
   border-color: transparent;
-  font-weight: 400;
-  &:hover:not(:disabled) {
-    color: var(--text-primary);
-    background: var(--bg-hover);
-    border-color: transparent;
-  }
-  &[aria-expanded="true"] {
-    color: var(--accent-text);
-    background: var(--accent-soft);
-    border-color: transparent;
-  }
 }
 .tool-toggle .spinner,
 :is(.tool-toggle, .tool-collapse, .trace-collapse) .icon {
@@ -101,24 +86,11 @@
 }
 .tool-collapse {
   display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
   width: fit-content;
   max-width: 100%;
   min-height: 24px;
   margin: 2px auto 0;
   padding-inline: 6px;
-  line-height: 16px;
-  color: var(--text-muted);
-  background: transparent;
-  border-color: transparent;
-  font-weight: 400;
-  &:hover:not(:disabled) {
-    color: var(--text-primary);
-    background: var(--bg-hover);
-    border-color: transparent;
-  }
   &:focus-visible {
     outline-offset: 0;
   }
@@ -498,7 +470,7 @@
 }
 .action-target {
   display: inline-block;
-  vertical-align: bottom;
+  vertical-align: top;
   flex-shrink: 0;
   max-width: 45%;
   margin-right: 8px;
@@ -526,6 +498,12 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.banner-folded {
+  align-items: center;
+  & .banner-icon {
+    margin-top: 0;
+  }
+}
 .banner-folded .banner-text {
   display: flex;
   align-items: baseline;
@@ -544,11 +522,33 @@
 }
 .banner-toggle {
   flex-shrink: 0;
-  align-self: flex-start;
-  margin-left: 4px;
+  /* Share the first line box, even when the expanded body spans several paragraphs. */
+  min-height: 0;
+  line-height: inherit;
+  padding: 0 5px;
+  border: 0;
+  &[aria-expanded="true"] {
+    background: transparent;
+    color: var(--accent-action-text);
+  }
+  &:hover {
+    text-decoration: underline;
+  }
+  @media (max-width: 768px), (max-height: 500px), (pointer: coarse) {
+    position: relative;
+    &::after {
+      content: "";
+      position: absolute;
+      /* Stay within one folded row; adjacent banners can share a margin. */
+      inset: 50% -4px auto;
+      height: max(100%, 32px);
+      translate: 0 -50%;
+    }
+  }
 }
 .banner-label {
   display: inline-block;
+  vertical-align: top;
   font-size: 10px;
   font-weight: 600;
   text-transform: uppercase;
@@ -808,6 +808,10 @@
     min-height: 44px;
     padding: 8px 12px;
     font-size: 12px;
+  }
+  .subagent-pagination .icon-btn {
+    min-width: 32px;
+    min-height: 32px;
   }
   .tool-toggle {
     min-height: 32px;

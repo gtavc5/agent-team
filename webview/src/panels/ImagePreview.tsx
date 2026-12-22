@@ -117,7 +117,7 @@ export function CopyImageButton({ raw, preview }: { raw: string; preview: Previe
 
   return (
     <CopyButton
-      className="fp-btn"
+      className="fp-btn icon-btn"
       label="Copy image"
       icon="copyImage"
       disabled={!preview || "error" in preview}

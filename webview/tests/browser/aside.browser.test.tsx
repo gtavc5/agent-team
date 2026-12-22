@@ -11,7 +11,7 @@ import type {
 } from "../../src/domain/client";
 import { initFrame } from "../fakeSocket";
 import { cleanupSocketApp, get, mountSocketApp, socketReceiver } from "../helpers/appBrowserKit";
-import { nextPaint, scrollTo, themedViewport } from "../helpers/browser";
+import { nextPaint, scrollGap, scrollTo, themedViewport } from "../helpers/browser";
 import { agent as makeAgent, message, streamEvent, workspace } from "../helpers/fixtures";
 import "../../src/styles.css";
 
@@ -206,6 +206,22 @@ afterEach(() => {
 });
 
 describe("Aside in the browser", () => {
+  it("keeps following new output after toggling an Aside that fits without scrolling", async () => {
+    await themedViewport(1280, 900, "light");
+    const { parent, aside, anchor } = buildScenario();
+    const tail = rMsg("tail", "a1", "Working", 200, { status: "streaming" });
+    const sock = await bootBrowserAside({ parent, asides: [aside], history: [anchor, tail] });
+    const host = get(".messages");
+    await expandAside();
+    expect(host.scrollHeight).toBe(host.clientHeight);
+    fireEvent.click(get(".aside-collapse-btn"));
+    await expect.poll(() => document.querySelector(".aside-card-body")).toBeNull();
+    socketReceiver(sock, parent.id).streamText(tail.id, "\n\nNew paragraph.".repeat(40), parent.id);
+    await nextPaint();
+    expect(host.scrollHeight).toBeGreaterThan(host.clientHeight);
+    expect(scrollGap(host)).toBeLessThanOrEqual(1);
+  });
+
   it("handles collapsed Aside quoting, advisor menu actions, model selection and Escape unwinding", async () => {
     await themedViewport(1280, 800, "light");
     const { parent, aside, anchor } = buildScenario();
@@ -237,7 +253,12 @@ describe("Aside in the browser", () => {
     const collapsed = get(`.aside-collapsed[data-aside-id="${collapsedAside.id}"]`);
     const collapsedQuoteBtn = get(".aside-quote-bundle-btn", collapsed);
     const collapsedExpandBtn = get(".aside-expand-btn", collapsed);
-    expect(collapsedQuoteBtn.textContent).toBe("Quote all");
+    await expect
+      .element(page.elementLocator(get(".aside-quote-bundle-btn", card)))
+      .toHaveAccessibleName("Quote aside conclusion");
+    await expect
+      .element(page.elementLocator(collapsedQuoteBtn))
+      .toHaveAccessibleName("Quote all aside conclusions");
 
     fireEvent.click(collapsedQuoteBtn);
     expect(

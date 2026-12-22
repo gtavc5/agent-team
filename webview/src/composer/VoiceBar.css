@@ -131,6 +131,16 @@
   min-width: 0;
   overflow-wrap: anywhere;
 }
+@media (pointer: coarse) {
+  :is(.voice-btn, .voice-error-retry, .voice-error-close) {
+    position: relative;
+    &::after {
+      content: "";
+      position: absolute;
+      inset: -5px -1px;
+    }
+  }
+}
 @container (max-width: 420px) {
   .voice-btn-cancel .voice-btn-label {
     display: none;

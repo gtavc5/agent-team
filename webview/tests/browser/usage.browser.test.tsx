@@ -470,7 +470,9 @@ it("shows remaining capacity, reset windows, and setup command in the Quota popo
   await expect.element(panel.getByText("2h", { exact: true })).toBeVisible();
   await expect.element(panel.getByText("12/27 23:45")).toBeVisible();
   await expect.element(panel.getByText("Stale")).toBeVisible();
-  await expect.element(panel.getByText("1M", { exact: true })).toBeVisible();
+  const monthly = panel.getByText("1M", { exact: true });
+  await expect.element(monthly).toBeVisible();
+  expect(monthly.element().closest(".quota-value")).not.toBeNull();
   await expect.element(panel.getByText("12/27 23:46")).toBeVisible();
   await expect.element(panel.getByText(quota.setupCommand!)).toBeVisible();
 

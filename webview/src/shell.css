@@ -146,6 +146,10 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
       grid-column: 2 / -1;
     }
   }
+  /* Reserve room for "Workspaces" plus a 3-digit attention badge in fallback monospace. */
+  .app:has(> .mobile-menu-btn[aria-expanded="false"] .attention-badge) .chat-header {
+    --menu-space: 174px;
+  }
   .chat-header .agents-chip {
     grid-column: 3;
   }
@@ -430,7 +434,7 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
   border-radius: 10px;
   border: 1px solid transparent;
   &.compact {
-    padding-inline-end: 8px;
+    padding-inline-end: 5px;
     &:has(.sidebar-title) {
       padding-inline-end: 0;
     }
@@ -478,6 +482,8 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
   }
 }
 .sealed-banner {
+  min-width: 0;
+  overflow-wrap: anywhere;
   padding: 7px 10px;
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -530,6 +536,9 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
     min-height: var(--hit-control);
     gap: 8px;
   }
+  .app:has(> .mobile-menu-btn[aria-expanded="false"] .attention-badge) .chat-identity {
+    padding-left: clamp(78px, 22vw, 88px);
+  }
   .panel-title {
     flex: 1;
     font-size: var(--fs-text);
@@ -542,17 +551,15 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
     min-height: var(--phone-chip-height);
     border-radius: var(--radius);
   }
-  .chat-identity :is(.preview-chip, .agents-chip),
-  .mobile-menu-btn {
-    &::after {
-      content: "";
-      position: absolute;
-      inset-inline: 0;
-      min-width: var(--hit-control);
-      top: 50%;
-      translate: 0 -50%;
-      height: var(--hit-control);
-    }
+  .chat-identity :is(.preview-chip, .agents-chip)::after,
+  .mobile-menu-btn::after {
+    content: "";
+    position: absolute;
+    inset-inline: 0;
+    min-width: var(--hit-control);
+    top: 50%;
+    translate: 0 -50%;
+    height: var(--hit-control);
   }
   .agents-chip {
     max-width: 58%;
@@ -596,15 +603,19 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
   }
   .mobile-menu-btn {
     & .attention-badge {
-      max-width: 4ch;
-      overflow: hidden;
-      text-overflow: ellipsis;
+      white-space: nowrap;
     }
     height: var(--phone-chip-height);
-    min-width: var(--hit-control);
+    /* Anchor the glyph in the first square whether the title or badge is visible. */
+    padding-inline: calc((var(--phone-chip-height) - 16px) / 2 - 1px);
     top: calc(
       var(--phone-heading-center) - var(--phone-chip-height) / 2 + env(safe-area-inset-top, 0px)
     );
+    &::after {
+      inset-inline: 50% auto;
+      width: 100%;
+      translate: -50% -50%;
+    }
     &[aria-expanded="false"] .sidebar-title {
       display: none;
     }

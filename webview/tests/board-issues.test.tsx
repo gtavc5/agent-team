@@ -42,6 +42,17 @@ const issuePage = (p = project, modules = issues) => {
 };
 
 describe("the issues view", () => {
+  it("exposes the full tag in the issue list and detail", () => {
+    const longTag = "cross-platform-".repeat(6);
+    const { container } = issuePage(project, [
+      mod("m", { issues: [issue("a", { tags: [longTag] })] }),
+    ]);
+    const tag = container.querySelector<HTMLElement>(".bi-tag")!;
+    expect(tag.title).toBe(longTag);
+    fireEvent.click(tag);
+    expect(within(screen.getByRole("complementary")).getByText(longTag).title).toBe(longTag);
+  });
+
   it("lists readable issues alongside a broken issue file warning", () => {
     const { container } = issuePage();
     expect(rows()).toContain("09-23#12");

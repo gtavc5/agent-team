@@ -2,7 +2,9 @@
 import { summarizeHistoryPage } from "../../service/src/workspace/summary";
 import type { Message as ServerMessage } from "../../service/src/workspace/types";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { act, fireEvent, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import { MobileMenuButton } from "../src/sidebar/MobileMenuButton";
+import { ServerProvider } from "../src/state/serverContext";
 import { AUTO_RELOAD, type AgentInfo, type Message, type Workspace } from "../src/domain/client";
 
 import { FakeSocket, initFrame, messagePage, searchReply } from "./fakeSocket";
@@ -141,6 +143,19 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.useRealTimers();
+});
+
+it("caps the menu badge while keeping the exact attention count accessible", () => {
+  const background = Array.from({ length: 105 }, (_, i) => session(`bg-${i}`, { unread: 1 }));
+  render(
+    <ServerProvider>
+      <MobileMenuButton activeWsId="w1" expanded={false} compact onClick={() => {}} />
+    </ServerProvider>,
+  );
+  act(() => openStateSocket(currentSocket(), initFrame([session("w1"), ...background])));
+  const menu = screen.getByRole("button", { name: /105 background sessions need attention/ });
+  expect(menu.title).toBe(menu.getAttribute("aria-label"));
+  expect(menu.textContent).toBe("99+");
 });
 
 it("routes a cold notification ahead of storage and switches a warm window without losing drafts", () => {

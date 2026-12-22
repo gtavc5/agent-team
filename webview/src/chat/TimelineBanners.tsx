@@ -83,7 +83,7 @@ export const BannerItem = memo(function BannerItem({
       {(folds || truncated) && (
         <button
           type="button"
-          className="btn-inline banner-toggle"
+          className="btn-inline btn-quiet banner-toggle"
           aria-expanded={open}
           onClick={() => {
             if (!open) onLoadDetails?.();
@@ -203,7 +203,7 @@ export const PanelActionItem = memo(function PanelActionItem({
       {(quote || result || partial) && (
         <button
           type="button"
-          className="btn-inline banner-toggle"
+          className="btn-inline btn-quiet banner-toggle"
           aria-expanded={open}
           onClick={() => {
             if (!open) onLoadDetails?.();
@@ -285,7 +285,7 @@ export const ScheduleBannerItem = memo(function ScheduleBannerItem({
       {canToggle && (
         <button
           type="button"
-          className="btn-inline banner-toggle"
+          className="btn-inline btn-quiet banner-toggle"
           aria-expanded={open}
           onClick={() => {
             if (!open) onLoadDetails?.();

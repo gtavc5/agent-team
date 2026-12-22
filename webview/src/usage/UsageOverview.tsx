@@ -414,7 +414,7 @@ function TrendChart({
               onClick={() => onSpot(spot)}
             >
               <span className="usage-legend-swatch" style={{ background: spotSeries.paint }} />
-              <span>{`${spot} · ${compact.format(spotTokens)} (${totalPresent > 0 ? ((spotTokens / totalPresent) * 100).toFixed(1) : "0.0"}%)`}</span>
+              <span className="clip">{`${spot} · ${compact.format(spotTokens)} (${totalPresent > 0 ? ((spotTokens / totalPresent) * 100).toFixed(1) : "0.0"}%)`}</span>
               <Icon name="close" />
             </button>
           )}
@@ -439,7 +439,7 @@ function TrendChart({
           const inner = (
             <>
               <i className={`usage-legend-swatch ${s.fill}`} style={{ background: s.paint }} />
-              {s.label}
+              <span className="clip">{s.label}</span>
               {active && <Icon name="close" />}
             </>
           );

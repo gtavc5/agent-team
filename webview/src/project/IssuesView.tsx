@@ -237,7 +237,7 @@ function IssueRow({
           <span className={`bp-pill is-${x.state}`}>{ISSUE_STATE_LABEL[x.state]}</span>
         )}
         {x.tags.map((t) => (
-          <span key={t} className="bi-tag">
+          <span key={t} className="bi-tag" title={t}>
             {t}
           </span>
         ))}
@@ -276,7 +276,7 @@ export function IssueDetail({
           </span>
         )}
         {x.tags.map((t) => (
-          <span key={t} className="bi-tag">
+          <span key={t} className="bi-tag" title={t}>
             {t}
           </span>
         ))}

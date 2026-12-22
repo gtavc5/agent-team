@@ -126,7 +126,7 @@
 .input-row .composer-tool {
   color: var(--text-secondary);
   line-height: 1;
-  &:hover:not(:disabled) {
+  &:hover:not(:disabled, [aria-expanded="true"], [aria-pressed="true"]) {
     background: var(--bg-hover);
     color: var(--text-primary);
   }
@@ -285,6 +285,10 @@
   color: var(--text-secondary);
   font-size: var(--fs-meta);
   font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+  & > * {
+    min-width: 0;
+  }
 }
 .schedule-actions {
   display: flex;
@@ -929,8 +933,8 @@
   background: transparent;
   color: var(--text-secondary);
   & .icon {
-    width: 13px;
-    height: 13px;
+    width: 14px;
+    height: 14px;
   }
   &:hover:not(:disabled) {
     background: var(--bg-hover);
@@ -1199,9 +1203,10 @@
 .aside-model-limit-action {
   flex-shrink: 0;
   color: var(--accent-text);
-  background: var(--accent-soft);
-  border-color: color-mix(in srgb, var(--accent) 36%, var(--border-strong));
-  font-weight: 500;
+  &:hover:not(:disabled) {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+  }
 }
 .aside-model-confirm {
   display: flex;
@@ -1259,11 +1264,13 @@
   align-items: center;
   justify-content: center;
   width: 22px;
-  height: 22px;
+  height: 24px;
   border-radius: var(--radius-sm);
   color: var(--text-muted);
-  font-size: var(--fs-text);
-  line-height: 1;
+  & .icon {
+    width: 14px;
+    height: 14px;
+  }
   &:hover {
     background: var(--bg-hover);
     color: var(--text-primary);
@@ -1283,11 +1290,10 @@
   }
   .aside-scope-jump {
     width: 28px;
-    height: 30px;
-    margin-top: 1px;
+    height: 32px;
   }
   .aside-scope-chips {
-    --add-size: 30px;
+    --add-size: 32px;
     min-height: 32px;
   }
   .aside-scope-chip {
@@ -1303,7 +1309,7 @@
     &::after {
       content: "";
       position: absolute;
-      inset: -5px -2px -5px -10px;
+      inset: -4px -2px -4px -10px;
     }
   }
   .aside-scope-close::after {

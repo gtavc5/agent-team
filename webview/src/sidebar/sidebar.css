@@ -264,9 +264,16 @@
   }
 }
 .search-clear {
+  display: grid;
+  place-items: center;
   color: var(--text-secondary);
-  font-size: 14px;
-  padding: 0 4px;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-sm);
+  &:hover {
+    color: var(--text-primary);
+    background: var(--bg-hover);
+  }
 }
 .search-results {
   flex: 1;
@@ -886,7 +893,10 @@
         order: 1;
         min-width: 24px;
         height: 24px;
-        color: var(--text-secondary);
+        & .icon {
+          width: 14px;
+          height: 14px;
+        }
       }
       &:has(.ws-actions-toggle[aria-expanded="false"]) .ws-group-actions > :not(.ws-actions-toggle),
       &:has(.ws-actions-toggle[aria-expanded="true"]) :is(.ws-group-status, .ws-group-branch) {
@@ -922,7 +932,7 @@
     & :is(.ws-group-add, .task-archive, .task-delete) {
       width: 24px;
     }
-    & :is(.ws-group-add, .ws-group-pill, .task-archive, .task-delete) {
+    & :is(.ws-group-add, .ws-group-pill, .task-archive, .task-delete, .ws-actions-toggle) {
       position: relative;
       &::after {
         content: "";
@@ -930,6 +940,9 @@
         inset: -9px -5px;
       }
     }
+  }
+  .ws-group-header .ws-actions-toggle::after {
+    inset: -7px -5px;
   }
   .ws-group-header .ws-group-pill::after {
     inset: -9px -6px;
@@ -1014,8 +1027,8 @@
     }
   }
   .search-clear {
-    height: 30px;
-    padding: 0 10px;
+    width: 32px;
+    height: 32px;
   }
   .ws-group-toggle {
     position: relative;

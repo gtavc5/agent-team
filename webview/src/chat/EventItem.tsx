@@ -259,7 +259,7 @@ export const EventItem = memo(function EventItem({
           )}
           {hasHiddenBody && (
             <button
-              className="btn-inline tool-toggle"
+              className="btn-inline btn-quiet tool-toggle"
               aria-label="Details"
               title={bodyOpen ? "Hide details" : "Details"}
               {...telemetryTarget("trace.tool_toggle")}
@@ -273,7 +273,7 @@ export const EventItem = memo(function EventItem({
           )}
           {(isResult || hasResult) && (
             <button
-              className="btn-inline tool-toggle btn-diff"
+              className="btn-inline btn-quiet tool-toggle btn-diff"
               aria-label={resultName}
               title={resultName}
               ref={resultFold.toggle}
