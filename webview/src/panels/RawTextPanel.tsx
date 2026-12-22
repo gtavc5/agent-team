@@ -1,4 +1,8 @@
 import { useEffect, useRef, useState } from "react";
+import { fenceKind, type ReaderMode } from "../domain/documentTypes";
+import { HtmlStage } from "../media/HtmlStage";
+import type { HtmlViewportPreset } from "../media/htmlPreviewPolicy";
+import { SegmentedControl } from "../ui/SegmentedControl";
 import type { RawViewRequest } from "../ui/planSource";
 import { CopyButton } from "../ui/CopyButton";
 import { copySelectionAsMarkdown } from "../ui/clipboard";
@@ -40,6 +44,15 @@ export function RawTextPanel({
 }) {
   const [width, setWidth] = useState<number | null>(initialWidth);
   const [maximized, setMaximized] = useState(false);
+  // Reset script permission for every new request, including other fences in the same message.
+  const [selection, setSelection] = useState({ view, generation: 0 });
+  const [mode, setMode] = useState<ReaderMode>("preview");
+  const [viewport, setViewport] = useState<HtmlViewportPreset>("responsive");
+  const html = fenceKind(view.block.language) === "html";
+  if (selection.view !== view) {
+    setSelection({ view, generation: selection.generation + 1 });
+    setMode("preview");
+  }
   const scrollRef = useRef<HTMLDivElement>(null);
   const restoreOnUnmount = useRef(false);
   const viewRef = useRef(view);
@@ -85,15 +98,45 @@ export function RawTextPanel({
         onClose();
       }}
       onWidth={setWidth}
-      actions={<CopyButton className="side-panel-btn" source={view} text={() => block.raw} />}
+      actions={
+        <>
+          {html && (
+            <SegmentedControl<ReaderMode>
+              label="HTML view mode"
+              value={mode}
+              options={[
+                { value: "preview", label: "Preview" },
+                { value: "source", label: "Source" },
+              ]}
+              onChange={setMode}
+            />
+          )}
+          <CopyButton className="side-panel-btn" source={view} text={() => block.raw} />
+        </>
+      }
     >
-      <div className="code-view raw-text-view" ref={scrollRef}>
-        <pre className="raw-text-pre" onCopy={copySelectionAsMarkdown}>
-          <code className={block.language ? `language-${block.language}` : undefined}>
-            <PlainText text={block.raw} wrap />
-          </code>
-        </pre>
-      </div>
+      {html && mode === "preview" ? (
+        <HtmlStage
+          key={selection.generation}
+          ref={scrollRef}
+          frame={{
+            kind: "srcdoc",
+            source: block.raw,
+            title: "HTML snippet preview",
+            unclosed: block.unclosed,
+          }}
+          viewport={viewport}
+          onViewport={setViewport}
+        />
+      ) : (
+        <div className="code-view raw-text-view" ref={scrollRef}>
+          <pre className="raw-text-pre" onCopy={copySelectionAsMarkdown}>
+            <code className={block.language ? `language-${block.language}` : undefined}>
+              <PlainText text={block.raw} wrap />
+            </code>
+          </pre>
+        </div>
+      )}
     </SidePanel>
   );
 }

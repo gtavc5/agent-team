@@ -1,6 +1,8 @@
 import { act, fireEvent, render } from "@testing-library/react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, expect, it, vi } from "vitest";
+import { fenceKind } from "../src/domain/documentTypes";
+import { MAX_MD_BLOCK_CHARS, planSource } from "../src/ui/planSource";
 import { selectionToMarkdown } from "../src/ui/clipboard";
 import { FileOpenContext } from "../src/ui/fileRef";
 import { InlineMd, loadMath, MdBlock, StreamingMdBlock } from "../src/chat/markdown";
@@ -8,6 +10,37 @@ import { EventItem } from "../src/chat/messages";
 import { agent } from "./helpers/fixtures";
 
 afterEach(() => vi.unstubAllGlobals());
+
+it("classifies fences independently of casing, without promoting SVG", () => {
+  expect(
+    ["HTM", "html", "md", "MDX", "markdown", "mermaid", "DOT", "graphviz", "svg", undefined].map(
+      fenceKind,
+    ),
+  ).toEqual([
+    "html",
+    "html",
+    "markdown",
+    "markdown",
+    "markdown",
+    "diagram",
+    "diagram",
+    "diagram",
+    "text",
+    "text",
+  ]);
+});
+
+it("keeps the shared inline limit and marks only unmatched oversized fences incomplete", () => {
+  const open = "~~~~html\n".padEnd(MAX_MD_BLOCK_CHARS - 5, "x");
+  expect(planSource(open + "\n~~~~").raws).toHaveLength(0);
+  const large = open + "x\n";
+  expect(planSource(large + "~~~~").raws[0].unclosed).toBeFalsy();
+  expect(planSource(large + "````").raws[0]).toMatchObject({ language: "html", unclosed: true });
+  const { getByText } = render(
+    <StreamingMdBlock excerpt>{large + "x".repeat(20)}</StreamingMdBlock>,
+  );
+  expect(getByText(/Preview HTML .*streaming/)).toBeTruthy();
+});
 
 const payload = JSON.stringify({ report: "x".repeat(30 * 1024) });
 

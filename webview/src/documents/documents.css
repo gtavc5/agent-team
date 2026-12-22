@@ -394,9 +394,24 @@
   cursor: pointer;
 }
 @media (max-width: 768px), (max-height: 500px) {
-  .fp-viewport {
+  .html-viewport-control {
+    display: flex;
+    align-items: center;
     min-height: var(--hit-control);
+    margin-block: -4px;
+  }
+  .fp-viewport {
+    min-height: 36px;
     font-size: 16px;
+  }
+  .html-preview-banner .fp-btn {
+    position: relative;
+    min-height: 36px;
+    &::after {
+      content: "";
+      position: absolute;
+      inset: -4px 0;
+    }
   }
 }
 .fp-viewport:hover {

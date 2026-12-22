@@ -1,7 +1,7 @@
-const MARKDOWN_LANGUAGE = /^(?:markdown|md|mdx|mkd|mdown|rmd)$/i;
+import { fenceKind } from "../domain/documentTypes";
 
 export function isMarkdownLanguage(language: string): boolean {
-  return MARKDOWN_LANGUAGE.test(language);
+  return fenceKind(language) === "markdown";
 }
 
 interface Fence {

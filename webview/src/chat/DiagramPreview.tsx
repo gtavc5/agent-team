@@ -124,7 +124,8 @@ export function DiagramPreview({
   error,
   language,
   copy,
-}: ReturnType<typeof useDiagramPreview> & { copy: ReactNode }) {
+  revealSource,
+}: ReturnType<typeof useDiagramPreview> & { copy: ReactNode; revealSource: boolean }) {
   const [expanded, setExpanded] = useState<{ url: string; width?: string }>();
   // An image document has its own ID namespace, including all marker/defs
   // references. The sanitizer already derives intrinsic dimensions from viewBox.
@@ -136,28 +137,30 @@ export function DiagramPreview({
   );
   const markup = useMemo(() => ({ __html: display?.svg ?? "" }), [display?.svg]);
   const label = open ? "Show code" : "Preview diagram";
-  const loading = open && !display && !error;
+  const loading = !revealSource && open && !display && !error;
   return (
     <>
       <div className="code-block-actions">
         {copy}
-        <button
-          type="button"
-          className="copy-btn diagram-toggle"
-          aria-label={label}
-          aria-pressed={open}
-          title={label}
-          {...telemetryTarget(open ? undefined : "chat.diagram_preview")}
-          onClick={toggle}
-        >
-          <Icon name={open ? "code" : "diagram"} />
-        </button>
+        {!revealSource && (
+          <button
+            type="button"
+            className="copy-btn diagram-toggle"
+            aria-label={label}
+            aria-pressed={open}
+            title={label}
+            {...telemetryTarget(open ? undefined : "chat.diagram_preview")}
+            onClick={toggle}
+          >
+            <Icon name={open ? "code" : "diagram"} />
+          </button>
+        )}
       </div>
       {/* Keep the live region mounted so assistive technology can announce its update. */}
       <span className="diagram-preview-status" role="status">
         {loading ? "Rendering diagram…" : null}
       </span>
-      {box && (
+      {!revealSource && box && (
         <div
           className="diagram-preview diagram-reservation"
           style={
@@ -168,7 +171,7 @@ export function DiagramPreview({
           }
         />
       )}
-      {display && (
+      {!revealSource && display && (
         <button
           type="button"
           className={`diagram-preview diagram-preview--${language}`}

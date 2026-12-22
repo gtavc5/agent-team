@@ -1,0 +1,144 @@
+import { useEffect, useMemo, useRef, useState, type Ref, type ReactNode } from "react";
+import { detectHtmlFeatures } from "../../../shared/html-features";
+import { Icon } from "../ui/Icon";
+import {
+  buildSnippetSrcdoc,
+  sandboxAttrFor,
+  type HtmlPreviewMode,
+  type HtmlViewportPreset,
+} from "./htmlPreviewPolicy";
+
+const widths = { responsive: null, mobile: 375, tablet: 768, desktop: 1280 };
+
+type Frame =
+  | {
+      kind: "url";
+      url: string;
+      title: string;
+      mode: HtmlPreviewMode;
+      onToggleMode: () => void;
+      hasExternalRefs: boolean;
+      truncated: boolean;
+      openInNewTabUrl: string;
+    }
+  | { kind: "srcdoc"; source: string; title: string; unclosed?: boolean };
+
+export function HtmlStage({
+  ref,
+  placeholder,
+  frame,
+  viewport,
+  onViewport,
+}: {
+  ref?: Ref<HTMLDivElement>;
+  frame: Frame | undefined;
+  placeholder?: ReactNode;
+  viewport: HtmlViewportPreset;
+  onViewport: (preset: HtmlViewportPreset) => void;
+}) {
+  const stage = useRef<HTMLDivElement>(null);
+  const [available, setAvailable] = useState(0);
+  useEffect(() => {
+    const el = stage.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => setAvailable(el.clientWidth));
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+  const width = widths[viewport];
+  const scale = width && available > 24 ? Math.min(1, (available - 24) / width) : 1;
+  const [enabled, setEnabled] = useState(false);
+  const source = frame?.kind === "srcdoc" ? frame.source : undefined;
+  const mode = frame?.kind === "url" ? frame.mode : enabled ? "interactive" : "static";
+  const running = mode === "interactive";
+  const srcDoc = useMemo(
+    () => (source === undefined ? undefined : buildSnippetSrcdoc(source, mode)),
+    [source, mode],
+  );
+  const features = useMemo(
+    () => (source === undefined ? undefined : detectHtmlFeatures(source)),
+    [source],
+  );
+  return (
+    <div className="html-preview" ref={ref}>
+      <div className="html-preview-banner">
+        <label className="html-viewport-control">
+          <select
+            className="fp-viewport"
+            aria-label="Viewport width"
+            value={viewport}
+            onChange={(e) => onViewport(e.target.value as HtmlViewportPreset)}
+          >
+            <option value="responsive">Responsive</option>
+            <option value="mobile">Mobile · 375px</option>
+            <option value="tablet">Tablet · 768px</option>
+            <option value="desktop">Desktop · 1280px</option>
+          </select>
+        </label>
+        <button
+          disabled={!frame}
+          type="button"
+          className={`fp-btn fp-js-btn${running ? " is-on" : ""}`}
+          aria-pressed={running}
+          title={
+            running
+              ? "Disable JavaScript"
+              : frame?.kind === "url"
+                ? "Run trusted scripts in a sandbox with access to preview assets"
+                : "Run JavaScript in sandbox"
+          }
+          onClick={frame?.kind === "url" ? frame.onToggleMode : () => setEnabled(!enabled)}
+        >
+          {running ? "JS On" : "Run JS"}
+        </button>
+        {frame?.kind === "url" && (
+          <a
+            className="fp-btn icon-btn"
+            href={frame.openInNewTabUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            title="Open preview in a new tab"
+            aria-label="Open preview in a new tab"
+          >
+            <Icon name="external" />
+          </a>
+        )}
+        {(frame?.kind === "url" ? frame.hasExternalRefs : features?.hasExternalRefs) && (
+          <span>External resources blocked</span>
+        )}
+        {frame?.kind === "url" && frame.truncated && <span>Some folder assets omitted</span>}
+        {frame?.kind === "srcdoc" && frame.unclosed && <span>Incomplete fence</span>}
+      </div>
+      <div className="html-preview-stage" ref={stage}>
+        {!frame ? (
+          placeholder
+        ) : (
+          <div
+            className={`html-preview-frame-shell${width ? " is-sized" : ""}`}
+            style={width ? { width: width * scale } : undefined}
+          >
+            <iframe
+              key={frame.kind === "url" ? frame.url : mode}
+              title={frame.title}
+              sandbox={sandboxAttrFor(mode)}
+              referrerPolicy="no-referrer"
+              src={frame.kind === "url" ? frame.url : undefined}
+              srcDoc={srcDoc}
+              className="html-preview-frame"
+              style={
+                width
+                  ? {
+                      width,
+                      height: `${100 / scale}%`,
+                      transform: `scale(${scale})`,
+                      transformOrigin: "top left",
+                    }
+                  : undefined
+              }
+            />
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

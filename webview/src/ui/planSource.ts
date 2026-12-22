@@ -26,6 +26,7 @@ const CONTINUES = /^(\s|[-*+](\s|$)|\d{1,9}[.)](\s|$))/;
 export interface RawBlock {
   raw: string;
   language?: string;
+  unclosed?: boolean;
   lines: number;
   bytes: number;
   head: string;
@@ -115,7 +116,7 @@ function takeTail(raw: string, minPos: number, end: number): string[] {
   return lines.reverse();
 }
 
-function buildExcerpt(raw: string, language?: string): RawBlock {
+export function buildExcerpt(raw: string, language?: string): RawBlock {
   const bytes = utf8Length(raw);
   const lines = countLines(raw);
   const size = formatSize(bytes);
@@ -177,18 +178,18 @@ function splitBlanks(block: string): [string, string, string] {
   return [block.slice(0, start), block.slice(start, end), block.slice(end)];
 }
 
-function unwrapFence(core: string): { raw: string; language?: string } {
+function unwrapFence(core: string): Pick<RawBlock, "raw" | "language" | "unclosed"> {
   const firstNl = core.indexOf("\n");
   const open = firstNl === -1 ? null : FENCE_OPEN.exec(core.slice(0, firstNl));
   if (!open) return { raw: core };
   const language = open[2].trim().split(/\s+/, 1)[0] || undefined;
-  let inner = core.slice(firstNl + 1);
+  const inner = core.slice(firstNl + 1);
   const lastNl = inner.lastIndexOf("\n");
   const close = FENCE_CLOSE.exec(lastNl === -1 ? inner : inner.slice(lastNl + 1))?.[1];
   if (close && close[0] === open[1][0] && close.length >= open[1].length) {
-    inner = stripCr(lastNl === -1 ? "" : inner.slice(0, lastNl));
+    return { raw: stripCr(lastNl === -1 ? "" : inner.slice(0, lastNl)), language };
   }
-  return { raw: inner, language };
+  return { raw: inner, language, unclosed: true };
 }
 
 // Shared fence- and display-math-aware block scanner. When `splitFences` is true,
@@ -275,8 +276,9 @@ export function planSource(
       parts.push(slice);
       return;
     }
-    const { raw, language } = unwrap ? unwrapFence(core) : { raw: core };
+    const { raw, language, unclosed } = unwrap ? unwrapFence(core) : { raw: core };
     const block = buildExcerpt(raw, language);
+    if (unclosed) block.unclosed = true;
     const idx = raws.push(block) - 1;
     const preview = block.tail
       ? `${block.head}\n${block.elisionLabel}\n${block.tail}`

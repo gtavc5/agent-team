@@ -349,6 +349,38 @@ it("scopes reading expansions to their workspace and carries the picked quote", 
   expect(get("button.quote-bar-content").textContent).toContain("Reader reply");
 });
 
+it(
+  "reveals matching HTML and open diagram source until the search is dismissed",
+  { timeout: 25000 },
+  async () => {
+    const { sock, receive, historyPage } = await boot(1280, "light");
+    const msg = prompt(1, {
+      content:
+        "intro\n\n```html\n<p>needle</p><script>let clicks = 0</script>\n```\n\n```dot\ndigraph { needle -> end }\n```",
+    });
+    historyPage(chat.id, [msg], { hasMore: false });
+    await page.getByRole("button", { name: "Preview diagram" }).click();
+    const graphic = page.getByRole("button", { name: "Enlarge diagram" });
+    await expect.element(graphic).toBeVisible();
+    await page.getByRole("button", { name: "Run JS" }).click();
+    const sandbox = get<HTMLIFrameElement>("#msg-m1 iframe").contentWindow!;
+    const search = page.getByPlaceholder("Search messages…");
+    await search.fill("intro needle");
+    await expect.poll(() => sock.frames("search").length).toBe(1);
+    receive(searchReply("intro needle", chat, msg));
+    fireEvent.click(get(".search-result-item"));
+    await expect.poll(() => CSS.highlights.get("search-hits")?.size).toBe(3);
+    const sourceHits = [...CSS.highlights.get("search-hits")!].filter(
+      (range) => range.startContainer.parentElement?.closest("pre")?.hidden === false,
+    );
+    expect(sourceHits).toHaveLength(2);
+    await page.getByRole("button", { name: "Dismiss matches" }).click();
+    await expect.element(graphic).toBeVisible();
+    expect(sandbox.closed).toBe(false);
+    expect(get("#msg-m1 iframe")).not.toBeNull();
+  },
+);
+
 it("lets the reader cancel a pending quote seek and focus the actual search result instead", async () => {
   const { scroll, sock, receive, historyPage } = await boot(390, "dark");
   const rows = history(18);

@@ -54,6 +54,36 @@ function bootMessage(json: string, extra: ReturnType<typeof message>[] = []) {
   );
 }
 
+it.each([false, true])("opens HTML in the sandboxed panel (oversized: %s)", async (large) => {
+  await themedViewport(1280, 800, "light");
+  const source = `<script>document.title='demo'</script><p>${"x".repeat(large ? 26000 : 10)}</p>`;
+  const { sock } = mountSocketApp(room.id, initFrame([room]));
+  socketReceiver(sock).historyPage(
+    room.id,
+    [message("html", { content: `\`\`\`html\n${source}\n\`\`\`` })],
+    { hasMore: false },
+  );
+  const opener = page.getByRole("button", { name: large ? /^Preview HTML · / : "Open in panel" });
+  await expect.element(opener).toBeVisible();
+  expect(!!get("#msg-html iframe")).toBe(!large);
+  await opener.click();
+  const panel = rawPanel();
+  await expect.element(panel).toBeVisible();
+  const frame = () => get<HTMLIFrameElement>("iframe", panel.element());
+  expect(frame().srcdoc).toContain(source);
+  expect(frame().getAttribute("sandbox")).toBe("");
+  const viewport = panel.getByRole("combobox", { name: "Viewport width" });
+  await viewport.selectOptions("desktop");
+  await expect.element(viewport).toHaveValue("desktop");
+  await panel.getByRole("button", { name: "Run JS" }).click();
+  expect(frame().getAttribute("sandbox")).toBe("allow-scripts");
+  expect(panel.element().querySelector("a[href],iframe[src]")).toBeNull();
+  await panel.getByRole("button", { name: "Source" }).click();
+  expect(get("pre", panel.element()).textContent).toBe(source);
+  await panel.getByRole("button", { name: "Close Message text" }).click();
+  await expect.element(opener).toHaveFocus();
+});
+
 function expectFindInRaw(needle: string) {
   const view = get(".raw-text-view", rawPanel().element());
   expect(view.scrollTop).toBe(0);

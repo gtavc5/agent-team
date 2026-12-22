@@ -20,9 +20,15 @@ function extensionOf(filePath: string): string {
   return dot > 0 ? name.slice(dot + 1).toLowerCase() : "";
 }
 
+export function fenceKind(lang?: string) {
+  const name = lang?.toLowerCase() ?? "";
+  if (MARKDOWN_EXTENSIONS.has(name)) return "markdown";
+  if (HTML_EXTENSIONS.has(name)) return "html";
+  if (name === "mermaid" || name === "dot" || name === "graphviz") return "diagram";
+  return "text";
+}
+
 export function classifyDocument(filePath: string): DocumentKind {
-  const ext = extensionOf(filePath);
-  if (MARKDOWN_EXTENSIONS.has(ext)) return "markdown";
-  if (HTML_EXTENSIONS.has(ext)) return "html";
-  return "source";
+  const kind = fenceKind(extensionOf(filePath));
+  return kind === "html" || kind === "markdown" ? kind : "source";
 }

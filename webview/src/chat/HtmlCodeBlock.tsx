@@ -3,7 +3,17 @@ import { useState } from "react";
 import { buildSnippetSrcdoc, sandboxAttrFor } from "../media/htmlPreviewPolicy";
 import { CodeCard, type CodeCardProps } from "./CodeCard";
 
-export function HtmlCodeBlock({ streaming, ...props }: CodeCardProps & { streaming: boolean }) {
+import { Icon } from "../ui/Icon";
+import { buildExcerpt, type RawBlock } from "../ui/planSource";
+
+export function HtmlCodeBlock({
+  streaming,
+  onOpenRaw,
+  ...props
+}: CodeCardProps & {
+  streaming: boolean;
+  onOpenRaw?: (block: RawBlock, opener: HTMLElement) => void;
+}) {
   const [enabled, setEnabled] = useState(false);
   const mode = enabled ? "interactive" : "static";
   const { hasScripts, hasExternalRefs } = detectHtmlFeatures(props.source);
@@ -14,6 +24,23 @@ export function HtmlCodeBlock({ streaming, ...props }: CodeCardProps & { streami
       label="HTML"
       notice={
         streaming ? "Incomplete fence" : hasExternalRefs ? "External resources blocked" : undefined
+      }
+      panelAction={
+        onOpenRaw && (
+          <button
+            type="button"
+            className="copy-btn"
+            aria-label="Open in panel"
+            title="Open in panel"
+            onClick={(e) => {
+              const block = buildExcerpt(props.source, props.lang);
+              if (streaming) block.unclosed = true;
+              onOpenRaw(block, e.currentTarget);
+            }}
+          >
+            <Icon name="maximize" />
+          </button>
+        )
       }
       actions={
         hasScripts && (
