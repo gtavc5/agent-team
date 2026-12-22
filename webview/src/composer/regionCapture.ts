@@ -377,6 +377,68 @@ function subtractCover(hit: ViewportRect, cover: Bounds): ViewportRect | null {
   return best;
 }
 
+type OverflowClip = {
+  el: Element;
+  clipsX: boolean;
+  clipsY: boolean;
+};
+
+const CLIP_BOUNDARY_SELECTOR =
+  ".board-overlay, .dialog-overlay, .pen-tools-popup, .lightbox-overlay";
+
+function clipBoundaryOf(el: Element, scanRoot?: Element): Element | null {
+  return safeClosest(el, ":popover-open") ?? el.closest(CLIP_BOUNDARY_SELECTOR) ?? scanRoot ?? null;
+}
+
+// Top-layer popovers and fixed overlays escape outer overflow ancestors; stop
+// at their boundary so tracked strips and hit tests do not clip to underlying layout.
+function collectOverflowClipAncestors(
+  el: Element,
+  { scanRoot, rejectTransparent = false }: { scanRoot?: Element; rejectTransparent?: boolean } = {},
+): OverflowClip[] | null {
+  const clipBoundary = clipBoundaryOf(el, scanRoot);
+  if (el === clipBoundary || el === scanRoot) return [];
+  if (!rejectTransparent && getComputedStyle(el).position === "fixed") return [];
+
+  const clips: OverflowClip[] = [];
+  for (
+    let ancestor = el.parentElement;
+    ancestor && ancestor !== document.body && ancestor !== document.documentElement;
+    ancestor = ancestor.parentElement
+  ) {
+    if (ancestor === scanRoot) break;
+    const isBoundary = ancestor === clipBoundary;
+    const cs = getComputedStyle(ancestor);
+    if (rejectTransparent && cs.opacity === "0") return null;
+    const clipsX = Boolean(cs.overflowX) && cs.overflowX !== "visible";
+    const clipsY = Boolean(cs.overflowY) && cs.overflowY !== "visible";
+    if (clipsX || clipsY) {
+      clips.push({ el: ancestor, clipsX, clipsY });
+    }
+    if (isBoundary || (!rejectTransparent && cs.position === "fixed")) break;
+  }
+  return clips;
+}
+
+function clipRectByAncestors(
+  rect: ViewportRect,
+  clips: readonly OverflowClip[],
+): ViewportRect | null {
+  let visible: ViewportRect | null = rect;
+  for (const clip of clips) {
+    if (!clip.el.isConnected) return null;
+    const pr = clip.el.getBoundingClientRect();
+    visible = intersect(toBounds(visible), {
+      left: clip.clipsX ? pr.left : -Infinity,
+      right: clip.clipsX ? pr.right : Infinity,
+      top: clip.clipsY ? pr.top : -Infinity,
+      bottom: clip.clipsY ? pr.bottom : Infinity,
+    });
+    if (!visible) return null;
+  }
+  return visible;
+}
+
 // Floating drawers, modals, and top-layer popovers can occupy the same viewport
 // pixels as underlying chat/app content. Scan visible body-portaled overlays too
 // and clip lower layers behind any higher occluder so background DOM never leaks.
@@ -421,31 +483,12 @@ function collectHits(root: Element, box: ViewportRect) {
     }
     const style = getComputedStyle(el);
     if (style.visibility === "hidden" || style.opacity === "0") return;
-    const clipBoundary =
-      safeClosest(el, ":popover-open") ??
-      el.closest(".board-overlay, .dialog-overlay, .pen-tools-popup, .lightbox-overlay") ??
-      scanRoot;
-    for (
-      let ancestor = el.parentElement;
-      ancestor && hit && ancestor !== clipBoundary && ancestor !== scanRoot;
-      ancestor = ancestor.parentElement
-    ) {
-      const cs = getComputedStyle(ancestor);
-      if (cs.opacity === "0") {
-        hit = null;
-        break;
-      }
-      const clipsX = cs.overflowX !== "visible";
-      const clipsY = cs.overflowY !== "visible";
-      if (!clipsX && !clipsY) continue;
-      const pr = ancestor.getBoundingClientRect();
-      hit = intersect(toBounds(hit), {
-        left: clipsX ? pr.left : -Infinity,
-        right: clipsX ? pr.right : Infinity,
-        top: clipsY ? pr.top : -Infinity,
-        bottom: clipsY ? pr.bottom : Infinity,
-      });
-    }
+    const clipAncestors = collectOverflowClipAncestors(el, {
+      scanRoot,
+      rejectTransparent: true,
+    });
+    if (!clipAncestors) return;
+    hit = clipRectByAncestors(hit, clipAncestors);
     if (hit) hits.set(el, hit);
   };
 
@@ -869,19 +912,23 @@ export async function uploadRegionSnapshot(picks: PickItem[]): Promise<string | 
   return data.path;
 }
 
-// Anchor a multi-surface box to the scrollport under its center. Drafts may
-// outlive a modal or a workspace, so they must not retain detached DOM trees.
+// Anchor a box to the innermost scrollport that fully contains it so selections
+// spanning across a container edge do not clip to one side. Drafts may outlive a
+// modal or a workspace, so they must not retain detached DOM trees.
 function scrollAnchorFor(box: ViewportRect) {
+  const bounds = toBounds(box);
   let host = document.elementFromPoint?.(box.left + box.width / 2, box.top + box.height / 2);
   while (host) {
     const style = getComputedStyle(host);
-    if (/(auto|scroll)/.test(style.overflow)) {
+    if (/(auto|scroll)/.test(`${style.overflowX} ${style.overflowY}`)) {
       const rect = host.getBoundingClientRect();
-      return {
-        host: new WeakRef(host),
-        left: box.left - rect.left + host.scrollLeft,
-        top: box.top - rect.top + host.scrollTop,
-      };
+      if (containsRect(rect, bounds)) {
+        return {
+          host: new WeakRef(host),
+          left: box.left - rect.left + host.scrollLeft,
+          top: box.top - rect.top + host.scrollTop,
+        };
+      }
     }
     if (style.position === "fixed" || style.position === "sticky") break;
     host = host.parentElement;
@@ -899,11 +946,22 @@ export function trackRegion(strip: HTMLElement, region: RegionMeta) {
     return;
   }
 
+  // Resolve clipping ancestors once at setup to avoid getComputedStyle on every scroll frame.
+  const clipAncestors = collectOverflowClipAncestors(host) ?? [];
+
   const update = () => {
+    if (!host.isConnected) {
+      strip.hidden = true;
+      return;
+    }
     const rect = host.getBoundingClientRect();
     const left = anchor.left + rect.left - host.scrollLeft;
     const top = anchor.top + rect.top - host.scrollTop;
-    const visible = intersect(rect, toBounds({ left, top, width: box.width, height: box.height }));
+    const withinHost = intersect(
+      rect,
+      toBounds({ left, top, width: box.width, height: box.height }),
+    );
+    const visible = withinHost ? clipRectByAncestors(withinHost, clipAncestors) : null;
     strip.hidden = !visible;
     if (!visible) return;
     strip.style.left = `${visible.left}px`;
@@ -912,12 +970,15 @@ export function trackRegion(strip: HTMLElement, region: RegionMeta) {
     strip.style.height = `${visible.height}px`;
   };
   update();
-  const observer = new ResizeObserver(update);
-  observer.observe(host);
+  const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(update) : null;
+  if (observer) {
+    observer.observe(host);
+    for (const clip of clipAncestors) observer.observe(clip.el);
+  }
   window.addEventListener("scroll", update, true);
   window.addEventListener("resize", update);
   return () => {
-    observer.disconnect();
+    observer?.disconnect();
     window.removeEventListener("scroll", update, true);
     window.removeEventListener("resize", update);
   };

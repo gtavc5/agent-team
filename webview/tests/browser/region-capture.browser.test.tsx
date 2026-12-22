@@ -5,6 +5,10 @@ import { FileOpenContext } from "../../src/ui/fileRef";
 import { MdBlock } from "../../src/chat/markdown";
 import { QuotaPanel } from "../../src/sidebar/QuotaPanel";
 import { capturePageRegion } from "../../src/composer/regionCapture";
+import { SelectionBar } from "../../src/composer/SelectionBar";
+import type { ComposerDraftStore } from "../../src/composer/draftStore";
+import type { PickItem } from "../../src/composer/multiSelect";
+import type { VoiceRecorderController } from "../../src/composer/useVoiceRecorder";
 import { CodeView } from "../../src/documents/CodeView";
 import { DiffView } from "../../src/panels/ChangesView";
 import { SidePanel } from "../../src/panels/SidePanel";
@@ -18,16 +22,76 @@ import {
   mountSocketApp,
   socketReceiver,
 } from "../helpers/appBrowserKit";
-import { themedViewport } from "../helpers/browser";
+import { nextPaint, themedViewport } from "../helpers/browser";
 import { agent, message, objective, project, quotaReading, workspace } from "../helpers/fixtures";
 import { overviewResponse } from "../usageFixtures";
 import "../../src/styles.css";
 
 afterEach(() => {
+  vi.restoreAllMocks();
   clearUsageOverviewCache();
   cleanupSocketApp();
   cleanup();
 });
+
+const idleVoice: VoiceRecorderController = {
+  phase: "idle",
+  requesting: false,
+  finishMode: "draft",
+  elapsedSec: 0,
+  levels: [],
+  error: null,
+  canRetry: false,
+  pending: false,
+  start: () => {},
+  cancel: () => {},
+  finish: () => {},
+  retry: () => {},
+  dismissError: () => {},
+};
+
+function selectionBarProps(
+  picks: PickItem[],
+  overrides: Partial<Parameters<typeof SelectionBar>[0]> = {},
+): Parameters<typeof SelectionBar>[0] {
+  const ws = workspace("ws-strip-test", { agents: [agent("a")] });
+  const store = {
+    getSnapshot: () => ({ text: "", note: "", asideScope: null }),
+    isAsideInviting: false,
+  } as unknown as ComposerDraftStore;
+  return {
+    picks,
+    activeIntent: "ask",
+    onSelectIntent: () => {},
+    editingPick: null,
+    onCancelEdit: () => {},
+    adjustEdge: null,
+    onSetAdjustEdge: () => {},
+    liveExcerpt: null,
+    canUndo: false,
+    onUndo: () => {},
+    trayOpen: false,
+    onToggleTray: () => {},
+    onRecolor: () => {},
+    onRemove: () => {},
+    onMove: () => {},
+    onExpandBlock: () => {},
+    onExpandWhole: () => {},
+    onJump: () => {},
+    onClear: () => {},
+    onExit: () => {},
+    onSendNow: () => {},
+    canSend: picks.length > 0,
+    disabled: false,
+    recipient: null,
+    workspace: ws,
+    asides: [],
+    draftTarget: { key: ws.id, workspaceId: ws.id },
+    store,
+    voice: idleVoice,
+    ...overrides,
+  };
+}
 
 function dragOverlayBox(overlay: HTMLElement, rect: DOMRect) {
   const x1 = Math.round(rect.left + 6);
@@ -545,4 +609,213 @@ it("arms Box directly from Board and Usage headers and captures them without lea
   expect(usageCapture?.region?.surface).toBe("Usage");
   expect(usageCapture?.markdown).toContain("Token usage over time");
   expect(JSON.stringify(usageCapture)).not.toContain("UNDERLYING_CHAT_MODAL_LEAK");
+});
+
+it("keeps full strip width and captures sibling chip when a box crosses an overflow-x: auto grid cell", async () => {
+  await themedViewport(1180, 740, "light");
+  const { container } = render(
+    <header
+      className="chat-header"
+      style={{
+        display: "grid",
+        gridTemplateColumns: "140px minmax(0, 1fr) auto",
+        alignItems: "center",
+        width: 720,
+        height: 44,
+      }}
+    >
+      <div
+        className="chat-meta-zone"
+        style={{ gridColumn: 2, gridRow: 1, overflowX: "auto", display: "flex", minWidth: 0 }}
+      >
+        <span className="ws-info-item ws-info-cwd" style={{ whiteSpace: "nowrap" }}>
+          ~/src/personal/agent-team-wt-3
+        </span>
+      </div>
+      <button
+        type="button"
+        className="agents-chip"
+        aria-label="Agents and sessions"
+        style={{ gridColumn: 3, gridRow: 1 }}
+      >
+        <span className="agents-chip-label">
+          <span className="agents-chip-count">2 agents</span>{" "}
+          <span className="agents-chip-status">working</span>
+        </span>
+      </button>
+    </header>,
+  );
+
+  const metaRect = box(get(".chat-meta-zone", container));
+  const chipRect = box(get(".agents-chip", container));
+  const crossBox = {
+    left: metaRect.left + 8,
+    top: Math.min(metaRect.top, chipRect.top),
+    width: chipRect.right - 4 - (metaRect.left + 8),
+    height: Math.max(metaRect.bottom, chipRect.bottom) - Math.min(metaRect.top, chipRect.top),
+  };
+  // Center falls inside the overflow-x: auto cell while the right edge extends into the sibling chip.
+  expect(crossBox.left + crossBox.width / 2).toBeLessThan(metaRect.right);
+
+  const pick = await capturePageRegion(crossBox, container, "ask", [], []);
+  expect(pick).not.toBeNull();
+  expect(pick?.region?.scrollAnchor).toBeUndefined();
+  expect(pick?.markdown).toContain("working");
+  expect(pick?.markdown).toContain("Agents and sessions");
+
+  render(<SelectionBar {...selectionBarProps([pick!])} />);
+  await nextPaint();
+  const strip = get(".page-box-strip");
+  const stripRect = box(strip);
+  expect(stripRect.left).toBeCloseTo(crossBox.left, 0);
+  expect(stripRect.width).toBeCloseTo(crossBox.width, 0);
+  expect(stripRect.right).toBeGreaterThan(metaRect.right + 20);
+});
+
+it("clips a nested scrollable pre highlight to the outer messages container and anchors spanning boxes to the message", async () => {
+  await themedViewport(1024, 760, "light");
+  const msg = message("code", { content: "Code example" });
+  const { container } = render(
+    <div style={{ display: "flex", flexDirection: "column", width: 420 }}>
+      <div className="chat-header" style={{ height: 44, flex: "none" }}>
+        Header
+      </div>
+      <div className="messages" style={{ height: 180, flex: "none", overflowY: "auto" }}>
+        <div id="msg-code" className="message" style={{ paddingTop: 180, paddingBottom: 260 }}>
+          <div className="ink-layer" />
+          <p className="intro" style={{ margin: "0 0 8px" }}>
+            Leading paragraph
+          </p>
+          <pre
+            style={{
+              width: 260,
+              height: 90,
+              overflow: "auto",
+              margin: 0,
+              whiteSpace: "pre",
+            }}
+          >
+            {Array.from({ length: 8 }, (_, i) => `const line${i} = "${"x".repeat(60)}";`).join(
+              "\n",
+            )}
+          </pre>
+        </div>
+      </div>
+      <div className="input-area" style={{ height: 60 }}>
+        Composer
+      </div>
+    </div>,
+  );
+
+  const messagesEl = get(".messages", container);
+  const preEl = get("pre", container);
+  const introEl = get(".intro", container);
+
+  // Scroll the code block cleanly into the middle of .messages first.
+  messagesEl.scrollTop = 140;
+  await nextPaint();
+
+  const messagesRect = box(messagesEl);
+  const preRect = box(preEl);
+  const introRect = box(introEl);
+
+  // A box spanning from paragraph text into <pre> inside .messages anchors to the message (.ink-layer).
+  const spanningBox = {
+    left: preRect.left + 8,
+    top: introRect.top + 2,
+    width: 140,
+    height: preRect.top + 36 - (introRect.top + 2),
+  };
+  const spanningPick = await capturePageRegion(spanningBox, container, "ask", [agent("a")], [msg]);
+  expect(spanningPick?.region?.messageRect).toBeDefined();
+  expect(spanningPick?.region?.scrollAnchor).toBeUndefined();
+
+  // A box wholly inside <pre> tracks <pre> while staying clipped within .messages.
+  const innerBox = {
+    left: preRect.left + 12,
+    top: preRect.top + 12,
+    width: 120,
+    height: 44,
+  };
+  const innerPick = await capturePageRegion(innerBox, container, "ask", [agent("a")], [msg]);
+  expect(innerPick?.region?.scrollAnchor?.host.deref()).toBe(preEl);
+  expect(innerPick?.region?.viewportRect).toEqual(innerBox);
+
+  render(<SelectionBar {...selectionBarProps([innerPick!])} />);
+  await nextPaint();
+  const strip = get(".page-box-strip");
+  expect(box(strip).top).toBeCloseTo(innerBox.top, 0);
+  expect(box(strip).bottom).toBeCloseTo(innerBox.top + innerBox.height, 0);
+
+  // Scroll .messages down so the boxed region crosses above .messages top (must not bleed into .chat-header).
+  messagesEl.scrollTop += innerBox.top - messagesRect.top + 20;
+  await nextPaint();
+  expect(box(strip).top).toBeCloseTo(messagesRect.top, 0);
+  expect(box(strip).bottom).toBeCloseTo(messagesRect.top + innerBox.height - 20, 0);
+
+  // Scroll further until the boxed region is completely above .messages.
+  messagesEl.scrollTop += 60;
+  await expect.element(page.elementLocator(strip)).not.toBeVisible();
+
+  // Scroll .messages back up so the boxed region crosses below .messages bottom (must not bleed into .input-area).
+  messagesEl.scrollTop = 140 - (messagesRect.bottom - (innerBox.top + innerBox.height) + 20);
+  await nextPaint();
+  expect(box(strip).bottom).toBeCloseTo(messagesRect.bottom, 0);
+  expect(box(strip).top).toBeCloseTo(messagesRect.bottom - (innerBox.height - 20), 0);
+
+  // Scroll further up until the boxed region is completely below .messages.
+  messagesEl.scrollTop = 0;
+  await expect.element(page.elementLocator(strip)).not.toBeVisible();
+});
+
+it("keeps trackRegion attached across unrelated SelectionBar re-renders and cleans up on unmount", async () => {
+  await themedViewport(1024, 760, "light");
+  const { container } = render(
+    <section style={{ width: 320, height: 200, overflow: "auto" }}>
+      <div style={{ padding: "80px 0 320px 40px", width: 600 }}>
+        <p style={{ width: 160, height: 36 }}>Tracked excerpt</p>
+      </div>
+    </section>,
+  );
+  const host = get("section", container);
+  const text = get("p", host);
+  const pick = (await capturePageRegion(box(text), container, "ask", [], []))!;
+  expect(pick.region?.scrollAnchor?.host.deref()).toBe(host);
+
+  const addSpy = vi.spyOn(window, "addEventListener");
+  const removeSpy = vi.spyOn(window, "removeEventListener");
+  const scrollAdds = () => addSpy.mock.calls.filter(([type]) => type === "scroll").length;
+  const scrollRemoves = () => removeSpy.mock.calls.filter(([type]) => type === "scroll").length;
+
+  const { rerender, unmount } = render(<SelectionBar {...selectionBarProps([pick])} />);
+  await nextPaint();
+  expect(scrollAdds()).toBe(1);
+  expect(scrollRemoves()).toBe(0);
+
+  // Scroll host so the live strip moves away from initial viewportRect.
+  host.scrollTo(20, 40);
+  await nextPaint();
+  const strip = get(".page-box-strip");
+  const scrolledTop = box(strip).top;
+  expect(scrolledTop).toBeCloseTo(box(text).top, 0);
+
+  // Unrelated SelectionBar re-renders (streaming deltas, toolbar state, pick recolor) must not
+  // tear down or re-attach trackRegion, and must preserve the scrolled strip position.
+  rerender(
+    <SelectionBar
+      {...selectionBarProps([pick], { targetBusy: true, liveExcerpt: "Streaming delta..." })}
+    />,
+  );
+  rerender(
+    <SelectionBar
+      {...selectionBarProps([{ ...pick, intent: "fix" }], { annotationNote: "Check this" })}
+    />,
+  );
+  await nextPaint();
+  expect(scrollAdds()).toBe(1);
+  expect(scrollRemoves()).toBe(0);
+  expect(box(strip).top).toBeCloseTo(scrolledTop, 0);
+
+  unmount();
+  expect(scrollRemoves()).toBe(1);
 });

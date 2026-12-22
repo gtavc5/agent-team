@@ -3,12 +3,12 @@ import { AgentAvatar } from "../workspace/avatar";
 import { clipAsidePreview, type AgentInfo, type Workspace } from "../domain/client";
 import type { ComposerDraftStore, ComposerDraftTarget } from "./draftStore";
 import { trackRegion } from "./regionCapture";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Icon } from "../ui/Icon";
 import { promoteSelectionLayers } from "../ui/selectionOverlay";
 import type { Intent, PickItem } from "./multiSelect";
-import type { ViewportRect } from "./regionTypes";
+import type { RegionMeta, ViewportRect } from "./regionTypes";
 import { formatElapsed, VoiceErrorBanner } from "./VoiceRecorder";
 import type { VoiceRecorderController } from "./useVoiceRecorder";
 
@@ -67,6 +67,43 @@ function Thumbnail({ file, alt }: { file: File; alt: string }) {
   );
 }
 const MIN_BOX_PX = 10;
+
+// Keyed per pick so trackRegion attaches once on mount (or when region changes)
+// instead of tearing down observers and scroll listeners on every parent render.
+const PageBoxStrip = memo(function PageBoxStrip({
+  region,
+  intent,
+  editing,
+}: {
+  region: RegionMeta;
+  intent: Intent;
+  editing: boolean;
+}) {
+  const stripRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const el = stripRef.current;
+    if (!el) return;
+    return trackRegion(el, region);
+  }, [region]);
+
+  const vr = region.viewportRect!;
+  return (
+    <div
+      ref={stripRef}
+      className={`page-box-strip intent-${intent}${editing ? " is-editing" : ""}`}
+      style={
+        region.scrollAnchor
+          ? undefined
+          : {
+              left: `${vr.left}px`,
+              top: `${vr.top}px`,
+              width: `${vr.width}px`,
+              height: `${vr.height}px`,
+            }
+      }
+    />
+  );
+});
 
 function BoxCaptureOverlay({
   intent,
@@ -508,22 +545,14 @@ export function SelectionBar({
     <>
       {pageRegions.length > 0 && (
         <div popover="manual" className="page-box-layer" aria-hidden="true">
-          {pageRegions.map((p) => {
-            const vr = p.region!.viewportRect!;
-            return (
-              <div
-                key={p.key}
-                ref={(el) => (el ? trackRegion(el, p.region!) : undefined)}
-                className={`page-box-strip intent-${p.intent}${editingPick?.key === p.key ? " is-editing" : ""}`}
-                style={{
-                  left: `${vr.left}px`,
-                  top: `${vr.top}px`,
-                  width: `${vr.width}px`,
-                  height: `${vr.height}px`,
-                }}
-              />
-            );
-          })}
+          {pageRegions.map((p) => (
+            <PageBoxStrip
+              key={p.key}
+              region={p.region!}
+              intent={p.intent}
+              editing={editingPick?.key === p.key}
+            />
+          ))}
         </div>
       )}
 
