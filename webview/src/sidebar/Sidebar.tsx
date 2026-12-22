@@ -285,6 +285,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
   const [searchComposing, setSearchComposing] = useState(false);
   const trimmedSearch = searchQuery.trim();
   const searchStarted = useRef(false);
+  const searchInput = useRef<HTMLInputElement>(null);
   const { connected, connectionEpoch, onSearch, onSearchClear } = p;
   // Defer server search until IME composition settles so preedit letters do not stall the worker.
   useEffect(() => {
@@ -700,9 +701,16 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
         onReplayDemo={p.onReplayDemo}
         onDebugSnapshot={p.onDebugSnapshot}
       >
-        <div className="search-bar">
+        <div
+          className="search-bar"
+          onClick={(e) => {
+            if ((e.target as Element).closest("button, input")) return;
+            searchInput.current?.focus();
+          }}
+        >
           <Icon name="search" />
           <input
+            ref={searchInput}
             type="text"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}

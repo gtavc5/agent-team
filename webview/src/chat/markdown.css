@@ -334,7 +334,7 @@ span.katex-display {
     place-items: center;
     min-width: 28px;
     @media (hover: none) {
-      min-width: var(--hit-control);
+      min-width: 32px;
     }
     border-radius: var(--radius-sm);
     &:hover {
@@ -346,7 +346,14 @@ span.katex-display {
     min-height: 28px;
     white-space: nowrap;
     @media (hover: none) {
-      min-height: var(--hit-control);
+      position: relative;
+      min-height: 32px;
+      /* Fills the 40px bar (4px padding top/bottom) without spilling into message or code content. */
+      &::after {
+        content: "";
+        position: absolute;
+        inset: -4px 0;
+      }
     }
     &[aria-pressed="true"] {
       color: var(--warning);

@@ -263,7 +263,9 @@ it("opens a collapsed group's session from search and opens Debug without steali
     content: "The parser regression is fixed.",
     agentId: teamAgent.id,
   });
-  await search().click();
+  get(".chat-input").focus();
+  await userEvent.click(get(".search-bar .icon"));
+  expect(document.activeElement).toBe(search().element());
   await cdp().send("Input.imeSetComposition", { text: "par", selectionStart: 3, selectionEnd: 3 });
   await expect.element(search()).toHaveValue("par");
   await new Promise((resolve) => setTimeout(resolve, 120));

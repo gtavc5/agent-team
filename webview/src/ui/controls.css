@@ -72,7 +72,13 @@
         font-weight: 600;
       }
       @media (max-width: 768px), (max-height: 500px) {
-        min-height: var(--hit-control);
+        min-height: 34px;
+        /* Bounded by overflow-x: auto on .segmented, which clips taller hit areas. */
+        &::after {
+          content: "";
+          position: absolute;
+          inset: -2px 0;
+        }
       }
     }
     &:not(.has-thumb) > button[aria-pressed="true"] {

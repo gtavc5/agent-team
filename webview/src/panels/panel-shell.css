@@ -428,6 +428,21 @@
       height: 20px;
     }
   }
+  .side-panel-head .side-panel-btn {
+    position: relative;
+    width: 36px;
+    height: 36px;
+    /* Vertical expansion fills the 44px head; keep horizontal expansion inside the 4px gap. */
+    &::after {
+      content: "";
+      position: absolute;
+      inset: -4px -1px;
+    }
+    & .icon {
+      width: 18px;
+      height: 18px;
+    }
+  }
   .panel-btn {
     --panel-btn-pad: 11px;
     min-height: var(--hit-control);

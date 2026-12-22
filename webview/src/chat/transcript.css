@@ -811,6 +811,12 @@
 }
 
 @media (hover: none) {
+  /* Match Aside's 28×24 button size without inflating single-line header rows. */
+  .message-actions {
+    --message-action-width: 28px;
+    --message-action-height: 24px;
+    margin-block: -4px;
+  }
   .btn-aside,
   .btn-quote,
   .btn-copy-message {
@@ -880,6 +886,16 @@
     }
     &:nth-of-type(2) .icon {
       transform: rotate(180deg);
+    }
+    @media (max-width: 768px), (max-height: 500px) {
+      position: relative;
+      width: 32px;
+      height: 32px;
+      &::after {
+        content: "";
+        position: absolute;
+        inset: -4px -1px;
+      }
     }
   }
 }

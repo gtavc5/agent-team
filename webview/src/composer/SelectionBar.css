@@ -975,7 +975,7 @@
   overflow-y: auto;
   max-height: min(30dvh, 200px);
   padding: 4px;
-  border-top: 1px solid var(--overlay-edge);
+  border-top: var(--overlay-edge);
 }
 
 .pick-choices button {

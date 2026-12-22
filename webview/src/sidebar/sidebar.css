@@ -255,6 +255,7 @@
   & input {
     min-width: 0;
     flex: 1;
+    align-self: stretch;
     background: transparent;
     border: 0;
     color: var(--text-primary);
@@ -902,6 +903,12 @@
       width: 18px;
     }
   }
+  .sidebar-debug-strip .sidebar-disclosure-content {
+    gap: 1px;
+  }
+  .sidebar-debug-action {
+    width: 18px;
+  }
   .task-name-text .task-role-isolated,
   .status-full {
     display: none;
@@ -920,12 +927,15 @@
       &::after {
         content: "";
         position: absolute;
-        inset: -10px -5px;
+        inset: -9px -5px;
       }
     }
   }
   .ws-group-header .ws-group-pill::after {
-    inset: -11px -6px;
+    inset: -9px -6px;
+  }
+  .task-list {
+    --hit-row: 36px;
   }
   .sidebar {
     z-index: var(--z-drawer);
@@ -969,17 +979,32 @@
     height: calc((var(--phone-heading-center) - var(--float-inset) - 1px) * 2);
     padding-inline-end: 12px;
     & button {
+      position: relative;
       width: clamp(22px, 9cqi, 28px);
       height: 28px;
       border-radius: 8px;
+      &::after {
+        content: "";
+        position: absolute;
+        inset: -5px 0;
+      }
     }
   }
+  .sidebar-debug-strip .sidebar-disclosure-content {
+    gap: 1px;
+  }
   .sidebar-debug-action {
-    width: 36px;
-    height: 36px;
+    width: clamp(22px, 9cqi, 28px);
+    height: 28px;
+    border-radius: 8px;
+    &::after {
+      content: "";
+      position: absolute;
+      inset: 0 0 -2px;
+    }
     & .sidebar-debug-dot {
-      top: 6px;
-      right: 6px;
+      top: 3px;
+      right: 3px;
     }
   }
   .search-bar {
@@ -1014,7 +1039,7 @@
     height: 14px;
   }
   .ws-archive-toggle {
-    min-height: 36px;
+    min-height: 30px;
   }
 }
 

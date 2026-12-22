@@ -608,6 +608,10 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
     &[aria-expanded="false"] .sidebar-title {
       display: none;
     }
+    /* Match the 38px drawer header when open so the 44px hit box cannot steal taps from the debug strip. */
+    &[aria-expanded="true"]::after {
+      height: calc((var(--phone-heading-center) - var(--float-inset) - 1px) * 2);
+    }
   }
   .chat-lane > .input-area {
     margin: -4px 6px 6px;

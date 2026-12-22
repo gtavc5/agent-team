@@ -9,9 +9,11 @@
     & h2 {
       margin-right: auto;
     }
-    & > button {
-      width: 32px;
-      height: 32px;
+    @media (width > 768px) and (height > 500px) {
+      & > button {
+        width: 32px;
+        height: 32px;
+      }
     }
   }
 }
@@ -89,8 +91,10 @@
       display: grid;
       place-items: center;
       flex: 1;
-      min-height: 32px;
       padding-inline: var(--space-1);
+      @media (width > 768px) and (height > 500px) {
+        min-height: 32px;
+      }
     }
   }
 }
@@ -110,17 +114,6 @@
   border-radius: inherit;
 }
 @media (max-width: 768px), (max-height: 500px) {
-  /* Visually compact header controls; expand touch hit area vertically without bloating card height. */
-  .appearance-popover[popover] header > button {
-    position: relative;
-    width: 34px;
-    height: 34px;
-    &::after {
-      content: "";
-      position: absolute;
-      inset: -5px;
-    }
-  }
   .appearance-theme > button {
     min-width: 34px;
     min-height: 28px;
@@ -133,9 +126,6 @@
   .wallpaper-drop > button {
     min-height: 36px;
     min-width: 36px;
-  }
-  .wallpaper-glass .segmented > button {
-    min-height: 34px;
   }
 }
 .wallpaper-curtain {

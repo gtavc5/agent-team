@@ -60,6 +60,19 @@
     --edge: var(--space-4);
     --top: calc(var(--float-inset) + 54px + env(safe-area-inset-top));
   }
+  :is(.appearance-popover, .previews-popover, .voice-settings, .browser-bridge-popover)
+    header
+    > button {
+    position: relative;
+    width: 34px;
+    height: 34px;
+    /* Keep horizontal expansion within Appearance and Browser bridge's 4px header gap. */
+    &::after {
+      content: "";
+      position: absolute;
+      inset: -5px -1px;
+    }
+  }
   :is(.previews-popover, .voice-settings, .browser-bridge-popover, .quota-popover) {
     width: min(
       390px,
@@ -111,6 +124,7 @@
 }
 @media (max-width: 768px), (max-height: 500px) {
   :is(.previews-popover, .voice-settings, .browser-bridge-popover) {
-    --top: calc(var(--float-inset) + 92px + env(safe-area-inset-top));
+    /* Align the gap below the 28px debug strip (y=76) with Appearance's 15px gap below the header. */
+    --top: calc(var(--float-inset) + 85px + env(safe-area-inset-top));
   }
 }
