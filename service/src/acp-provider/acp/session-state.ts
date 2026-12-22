@@ -249,31 +249,40 @@ function modelInventory(
   );
 }
 
-/** Reverse the inventory used by discovery, including levels the current
- * thought selector lacks, without misinterpreting a whole ID. */
-export function splitSessionModelId(
-  state: SessionState,
-  modelId: string,
-): { base: string; effort: string } | undefined {
+function sessionInventory(state: SessionState) {
   const selector = findSessionSelector(state, "model");
   const thought = findSessionSelector(state, "thought_level");
-  if (!selector) return undefined;
   const levels = thought ? selectorValues(thought) : [];
-  const selection = modelInventory(state, selector, levels).get(modelId)?.selection;
-  return selection?.effort === undefined
-    ? undefined
-    : { base: selection.base, effort: selection.effort };
+  const inventory = selector && modelInventory(state, selector, levels);
+  if (!selector || !inventory?.size) {
+    // Pi recognizes this retry hint. An absent catalog alone proves neither
+    // transport failure nor loss of entitlement; only retry before prompting.
+    throw new AntigravityAcpError(
+      "protocol",
+      "Antigravity ACP returned an empty model catalog. Please retry your request.",
+      { details: { reason: "empty_model_catalog" } },
+    );
+  }
+  return { selector, thought, levels, inventory };
 }
 
-export function sessionModels(
-  state: SessionState,
-): { currentModelId: string; availableModels: AcpModelInfo[] } | undefined {
-  const selector = findSessionSelector(state, "model");
-  if (!selector) return state.models ?? undefined;
-  const thought = findSessionSelector(state, "thought_level");
-  const levels = thought ? selectorValues(thought) : [];
+export function sessionModelSelection(state: SessionState, modelId: string): ModelSelection {
+  const selection = sessionInventory(state).inventory.get(modelId)?.selection;
+  if (!selection)
+    throw new AntigravityAcpError(
+      "model",
+      "Antigravity ACP did not advertise the requested model or effort",
+      { details: { modelId } },
+    );
+  return selection;
+}
+
+export function sessionModels(state: SessionState): {
+  currentModelId: string;
+  availableModels: AcpModelInfo[];
+} {
+  const { selector, thought, levels, inventory } = sessionInventory(state);
   const bases = basesOf(selectorValues(selector), levels);
-  const inventory = modelInventory(state, selector, levels);
   // Legacy currentModelId may be stale; derive this ID from the live selectors.
   const level =
     bases.length > 0 && levels.length > 0 && !carriesLevel(selector.currentValue, levels)

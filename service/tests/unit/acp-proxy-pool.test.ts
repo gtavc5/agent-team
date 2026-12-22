@@ -214,5 +214,5 @@ it("classifies HTTP/2 GOAWAY for a request the upstream did not accept", async (
     if (type === 1) socket.write(frame(7, 0, 0, Buffer.alloc(8))); // Last stream ID 0, NO_ERROR.
   });
   const pool = makePool(await listen(server));
-  await expect(get(pool)).rejects.toMatchObject({ code: "h2_goaway" });
+  await expect(get(pool)).rejects.toMatchObject({ code: "h2_refused" });
 });

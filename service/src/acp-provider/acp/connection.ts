@@ -28,7 +28,7 @@ import { ResourceExhaustionTracker } from "./quota";
 import {
   decodeSessionState,
   findSessionSelector,
-  splitSessionModelId,
+  sessionModelSelection,
   type AcpNewSessionResponse,
   type SessionSelectorCategory,
   type SessionState,
@@ -290,38 +290,20 @@ export class AntigravityAcpConnection {
   async setModel(sessionId: string, modelId: string, signal?: AbortSignal): Promise<void> {
     await this.initialize(signal);
     const state = this.getSessionState(sessionId);
-    const split = splitSessionModelId(state, modelId);
-    if (split) {
-      const baseConfirmed =
-        findSessionSelector(state, "model")?.currentValue === split.base ||
-        (await this.applySelector(sessionId, "model", split.base, signal));
-      if (baseConfirmed) {
-        if (!(await this.applySelector(sessionId, "thought_level", split.effort, signal))) {
-          throw new AntigravityAcpError(
-            "protocol",
-            "Antigravity did not confirm the requested thought_level selection",
-          );
-        }
-        if (
-          findSessionSelector(this.getSessionState(sessionId), "model")?.currentValue !== split.base
-        ) {
-          throw new AntigravityAcpError(
-            "protocol",
-            "Antigravity changed the model during thought_level selection",
-          );
-        }
-        return;
-      }
-    }
-    if (await this.applySelector(sessionId, "model", modelId, signal)) return;
-    await this.withAbort(
-      this.withDeadline(
-        this.connection.agent.request("session/set_model", { sessionId, modelId }),
-        this.operationTimeoutMs,
-        "session/set_model",
-      ),
-      signal,
-    );
+    const { base, effort } = sessionModelSelection(state, modelId);
+    if (findSessionSelector(state, "model")?.currentValue !== base)
+      await this.setSelector(sessionId, "model", base, signal);
+    if (effort === undefined) return;
+    if (!(await this.setSelector(sessionId, "thought_level", effort, signal)))
+      throw new AntigravityAcpError(
+        "protocol",
+        "Antigravity did not advertise a thought_level selector",
+      );
+    if (findSessionSelector(this.getSessionState(sessionId), "model")?.currentValue !== base)
+      throw new AntigravityAcpError(
+        "protocol",
+        "Antigravity changed the model during thought_level selection",
+      );
   }
 
   async setMode(sessionId: string, modeId: string, signal?: AbortSignal): Promise<void> {
@@ -436,20 +418,6 @@ export class AntigravityAcpConnection {
     value: string,
     signal?: AbortSignal,
   ): Promise<boolean> {
-    if (!findSessionSelector(this.getSessionState(sessionId), category)) return false;
-    if (await this.applySelector(sessionId, category, value, signal)) return true;
-    throw new AntigravityAcpError(
-      "protocol",
-      `Antigravity did not confirm the requested ${category} selection`,
-    );
-  }
-
-  private async applySelector(
-    sessionId: string,
-    category: SessionSelectorCategory,
-    value: string,
-    signal?: AbortSignal,
-  ): Promise<boolean> {
     const selector = findSessionSelector(this.sessions.get(sessionId) ?? {}, category);
     if (!selector) return false;
     const response = await this.withAbort(
@@ -465,7 +433,12 @@ export class AntigravityAcpConnection {
       signal,
     );
     const state = this.updateSessionState(sessionId, response);
-    return findSessionSelector(state, category)?.currentValue === value;
+    if (findSessionSelector(state, category)?.currentValue !== value)
+      throw new AntigravityAcpError(
+        "protocol",
+        `Antigravity did not confirm the requested ${category} selection`,
+      );
+    return true;
   }
 
   private async withAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {

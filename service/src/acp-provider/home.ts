@@ -54,13 +54,29 @@ export function prepareAgy(signal?: AbortSignal) {
 }
 export type AgySession = ReturnType<typeof prepareAgy>;
 
-export function agyLaunch(session: AgySession, mode: PermissionMode, childEnv?: NodeJS.ProcessEnv) {
+export function agyLaunch(
+  session: AgySession,
+  mode: PermissionMode,
+  childEnv?: NodeJS.ProcessEnv,
+  piSessionId?: string,
+) {
   const { command, home } = session;
   const args = ["acp", "--app-data-dir", ACP, "--gemini-dir", home];
   if (nativeAgyPermissionPolicy(mode).skipPermissions) args.push("--dangerously-skip-permissions");
   const env: NodeJS.ProcessEnv = { ...process.env, GEMINI_HOME: home };
   delete env.YAAT_MCP_BRIDGE_URL;
   delete env.YAAT_MCP_BRIDGE_TOKEN;
+  // Foreground subagents can share the Pi process. Only the owning session
+  // promotes the inherited shared endpoint to an observed proxy route.
+  if (
+    piSessionId &&
+    piSessionId === env.YAAT_CCPA_OWNER &&
+    env.YAAT_CCPA_ROUTE_URL &&
+    env.PI_SUBAGENT_CHILD !== "1"
+  )
+    env.AGY_ACP_CCPA_BASE_URL = env.YAAT_CCPA_ROUTE_URL;
+  delete env.YAAT_CCPA_OWNER;
+  delete env.YAAT_CCPA_ROUTE_URL;
   if (env.AGY_ACP_CCPA_BASE_URL) args.push("--cloud_code_endpoint", env.AGY_ACP_CCPA_BASE_URL);
   return { nativeCli: { command, args }, env: applyAgySpawnEnv({ ...env, ...childEnv }) };
 }

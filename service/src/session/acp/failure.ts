@@ -9,6 +9,7 @@ const proxyTransport = new Set([
   "ping_timeout",
   "connect_error",
   "h2_goaway",
+  "h2_refused",
   "h2_error",
   "tls_eof",
 ]);
@@ -28,6 +29,7 @@ export function acpDiagnostic(diagnostics: AssistantMessage["diagnostics"]) {
 export function blocksTransportRetry(code: unknown): boolean {
   return (
     code === "auth" ||
+    code === "model" ||
     code === "quota" ||
     code === "overflow" ||
     code === "invalid_input" ||

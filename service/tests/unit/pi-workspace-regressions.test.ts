@@ -569,7 +569,7 @@ it("publishes and persists an interrupted stream before continuing on a fresh pr
   await ws.sendMessage("A");
   const first = h.clients[0];
   const exit = await h.queueBehind(ws, "A", "completed");
-  const url = h.factory.mock.calls[0][0].env!.AGY_ACP_CCPA_BASE_URL!;
+  const url = h.factory.mock.calls[0][0].env!.YAAT_CCPA_ROUTE_URL!;
   const reader = (await postOp(url, stream, { model: "gemini-4-neon" })).body!.getReader();
   let size = 0;
   while (size < bytes.length) size += (await reader.read()).value!.length;

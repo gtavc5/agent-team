@@ -1,4 +1,4 @@
-import { ccpaRequest } from "../../src/acp-proxy/monitor-usage";
+import { CcpaRequest } from "../../src/acp-proxy/monitor-usage";
 import http from "node:http";
 import type { TLSSocket } from "node:tls";
 import { credentials, frame, rawH2Server } from "./helpers/raw-h2";
@@ -14,6 +14,7 @@ import type { MetricRow } from "../../src/acp-proxy/metrics";
 
 import { deferred } from "./helpers/async";
 import { PiProviderAdapter } from "../../src/session/acp/adapter";
+import { agyLaunch } from "../../src/acp-provider/home";
 import { recordUsage } from "../../src/usage/ledger";
 import { readUsage, writePricing } from "../usage-fixtures";
 
@@ -32,7 +33,7 @@ async function expectPostStatuses(post: () => Promise<Response>, statuses: numbe
   }
 }
 
-it("retries exactly one pre-header reset, forwards the original request, and records only redacted metrics", async () => {
+it("does not replay generation after a post-upload reset and records only redacted metrics", async () => {
   const seen: { url: string | undefined; body: string; auth: string | undefined }[] = [];
   const { post, proxy, close, log } = await setup(async (req, res) => {
     const body = await readBody(req);
@@ -40,21 +41,21 @@ it("retries exactly one pre-header reset, forwards the original request, and rec
     if (seen.length === 1) req.socket.destroy();
     else res.end("secret-response");
   });
-  expect(await (await post()).text()).toBe("secret-response");
-  expect(seen).toHaveLength(2);
-  expect(seen[0]).toEqual(seen[1]);
+  expect(await (await post()).json()).toEqual({ error: "pre_header_eof" });
+  expect(seen).toHaveLength(1);
+  expect(JSON.parse(seen[0].body)).toMatchObject({ prompt: "secret-prompt" });
   expect(seen[0].url).toContain("?token=secret-query");
   expect(seen[0].auth).toBe("Bearer secret-auth");
   const health: unknown = await (await fetch(proxy.url + "/__health")).json();
-  expect(health).toMatchObject({ retryRecoveries: 1, perModel: { "carbon-high": 1 } });
+  expect(health).toMatchObject({ retryRecoveries: 0, perModel: { "carbon-high": 1 } });
   await close();
   const logText = await readFile(log, "utf8");
   expect(logText + JSON.stringify(health)).not.toMatch(/secret-/);
   expect(JSON.parse(logText.trim())).toMatchObject({
-    attempts: 2,
-    proxyRetryRecovered: true,
+    attempts: 1,
+    proxyRetryRecovered: false,
     errorCode: "ECONNRESET",
-    bytesOut: 15,
+    bytesOut: 0,
   });
 }, 10000);
 
@@ -328,11 +329,206 @@ const flash = "gemini-2.5-flash-lite",
   sonar = "gemini-4-hydrogen-sonar";
 
 it("excludes child requests and an oversized primary sonar request from monitor usage", () => {
-  const classified = (model: string, request: object, activeModel = "main") =>
-    ccpaRequest(Buffer.from(JSON.stringify({ project: "test", model, request })), activeModel);
+  const classified = (model: string, request: object, activeModel = "main") => {
+    const inspector = new CcpaRequest();
+    inspector.write(Buffer.from(JSON.stringify({ project: "test", model, request })));
+    return inspector.details(activeModel);
+  };
   expect(classified("gemini-4-neon", {})?.monitor).toBe(false);
   expect(classified(flash, { tools: [{ name: "read" }] })?.monitor).toBe(false);
+  expect(classified(flash, { tools: null })?.monitor).toBe(true);
   expect(classified(sonar, { contents: ["x".repeat(2 ** 20)] }, sonar)?.monitor).toBe(false);
+});
+
+it("ignores nested keys, escaped prompt decoys and arbitrarily long tokens across byte boundaries", () => {
+  const scan = (suffix: string) => {
+    const inspector = new CcpaRequest();
+    const feed = (s: string) => {
+      for (const byte of Buffer.from(s)) inspector.write(Buffer.from([byte]));
+    };
+    feed('{"project":"test","requestId":"id","request":{"contents":[{"text":"');
+    const block = Buffer.alloc(64 * 1024, 97);
+    for (let i = 0; i < 1024; i++) inspector.write(block);
+    feed(JSON.stringify('\\\\"},"model":"decoy",{"').slice(1, -1));
+    feed('"}],"tools":[{"args":{"model":"nested"}}]}' + suffix + "}");
+    return inspector.details();
+  };
+  expect(scan("")).toBeUndefined();
+  expect(scan(`,"mo\\u0064el":"${sonar}"`)).toEqual({ model: sonar, monitor: false });
+});
+
+it.each(["before", "after", "chunked"])(
+  "observes large model-matched requests and reset times: %s",
+  async (mode) => {
+    const reset = Math.floor(Date.now() / 1000) + 3600;
+    const { proxy, close, log } = await setup(async (req, res) => {
+      await readBody(req);
+      res.writeHead(429, { "retry-after": "3600" }).end(
+        JSON.stringify({
+          error: {
+            status: "RESOURCE_EXHAUSTED",
+            details: [
+              {
+                "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                reason: "QUOTA_EXHAUSTED",
+                metadata: { quotaResetTimeStamp: new Date(reset * 1000).toISOString() },
+              },
+            ],
+          },
+        }),
+      );
+    });
+    const seen = vi.fn<(o: CcpaObservation) => void>();
+    const route = proxy.registerSession(() => seen);
+    const request = { contents: [{ text: "x".repeat(2 ** 20), model: "nested" }] };
+    const body = JSON.stringify(
+      mode === "before"
+        ? { model: sonar, request }
+        : {
+            project: "test",
+            requestId: "id",
+            request,
+            model: sonar,
+            userAgent: "agy",
+            requestType: "test",
+          },
+    );
+    const req = http.request(route.url + "/v1internal:streamGenerateContent", { method: "POST" });
+    const response = once(req, "response");
+    if (mode === "chunked") req.write(body.slice(0, -15));
+    req.end(mode === "chunked" ? body.slice(-15) : body);
+    const [res] = (await response) as [http.IncomingMessage];
+    await readBody(res);
+    expect(seen).toHaveBeenCalledExactlyOnceWith({
+      kind: "response",
+      model: sonar,
+      limited: true,
+      resetsAt: reset,
+    });
+    await close();
+    expect(await metrics(log)).toMatchObject([
+      { model: sonar, bytesIn: body.length, statusCode: 429 },
+    ]);
+  },
+);
+
+it("forwards an early H2 429 without waiting for the model tail, then attributes its reset", async () => {
+  const reset = Math.floor(Date.now() / 1000) + 3600;
+  const error = {
+    details: [
+      {
+        "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+        reason: "QUOTA_EXHAUSTED",
+        metadata: { quotaResetTimeStamp: new Date(reset * 1000).toISOString() },
+      },
+    ],
+  };
+  const origin = rawH2Server((socket, type, id) => {
+    if (type !== 1) return;
+    // Literal :status 429; never update the initial 65535-byte upload window.
+    socket.write(frame(1, 4, id, Buffer.from([8, 3, 52, 50, 57])));
+    socket.write(frame(0, 1, id, Buffer.from(JSON.stringify({ error }))));
+  });
+  const { proxy, close, log } = await setup(origin, { ca: credentials.cert });
+  const seen = vi.fn<(o: CcpaObservation) => void>();
+  const route = proxy.registerSession(() => seen);
+  const req = http.request(route.url + "/v1internal:streamGenerateContent", { method: "POST" });
+  const response = once(req, "response");
+  req.write('{"request":{"contents":["');
+  req.end("x".repeat(2 ** 20) + `"]},"model":"${sonar}"}`);
+  const [res] = (await response) as [http.IncomingMessage];
+  expect(res.statusCode).toBe(429);
+  expect(JSON.parse(await readBody(res))).toEqual({ error });
+  await vi.waitFor(() =>
+    expect(seen).toHaveBeenCalledExactlyOnceWith({
+      kind: "response",
+      model: sonar,
+      limited: true,
+      resetsAt: reset,
+    }),
+  );
+  await close();
+  expect(await metrics(log)).toMatchObject([{ model: sonar, statusCode: 429 }]);
+});
+
+it("releases an incomplete buffered upload on route retirement without waiting for its tail", async () => {
+  const { proxy } = await setup((_req, res) => void res.end());
+  const route = proxy.registerSession(() => {
+    setImmediate(() => route.dispose());
+    return undefined;
+  });
+  const req = http.request(route.url + "/v1internal:streamGenerateContent", {
+    method: "POST",
+    headers: { "content-length": 2 ** 20 },
+  });
+  const response = once(req, "response");
+  req.write("{");
+  try {
+    const [res] = (await response) as [http.IncomingMessage];
+    expect(res.statusCode).toBe(410);
+    await readBody(res);
+    await vi.waitFor(() => expect(proxy.health().errors).toEqual({ retiring: 1 }));
+  } finally {
+    req.destroy();
+  }
+});
+
+it("routes foreground and detached child failures through the shared breaker without parent evidence", async () => {
+  const { proxy, baseDir } = await setup((req) => {
+    req.socket.destroy();
+  });
+  const adapter = new PiProviderAdapter(proxy);
+  const env: NodeJS.ProcessEnv = {};
+  adapter.bind(env, undefined, false, { piSessionId: "parent" });
+  const banner = vi.fn();
+  adapter.begin("antigravity-acp", "sample", [], banner);
+  for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
+  const launch = (id: string) => {
+    const { nativeCli, env } = agyLaunch(
+      { command: "agy", home: baseDir, credentialId: "offline" },
+      "default",
+      undefined,
+      id,
+    );
+    expect(nativeCli.args.at(-1)).toBe(env.AGY_ACP_CCPA_BASE_URL);
+    return env.AGY_ACP_CCPA_BASE_URL!;
+  };
+  try {
+    vi.stubEnv("PI_SUBAGENT_CHILD", undefined);
+    const parent = launch("parent");
+    const child = launch("child");
+    expect(child).toBe(proxy.url);
+    vi.stubEnv("PI_SUBAGENT_CHILD", "1");
+    expect(launch("parent")).toBe(child);
+    const models = "fetchAvailableModels",
+      generation = "streamGenerateContent";
+    expect((await postOp(child, models)).status).toBe(502);
+    expect((await postOp(child, generation)).status).toBe(502);
+    expect(banner).not.toHaveBeenCalled();
+    const catalog = () =>
+      adapter.diagnose("Empty", [
+        {
+          type: "antigravity-acp:error",
+          timestamp: 1,
+          error: { code: "protocol", message: "Empty" },
+          details: { reason: "empty_model_catalog" },
+        },
+      ]);
+    expect(catalog().proxyFailure).toBeUndefined();
+    expect((await postOp(parent, models)).status).toBe(503);
+    expect(catalog().proxyFailure).toMatchObject({
+      operation: models,
+      status: 503,
+      retryAfterMs: expect.any(Number) as unknown,
+    });
+    expect((await postOp(parent, generation)).status).toBe(502);
+    expect(banner).toHaveBeenCalledOnce();
+    adapter.dispose();
+    expect((await postOp(parent, models)).status).toBe(410);
+    expect((await postOp(child, models)).status).toBe(503);
+  } finally {
+    vi.unstubAllEnvs();
+  }
 });
 
 it("records only monitor usage on the owning route, from bounded SSE or a JSON response", async () => {
@@ -383,7 +579,7 @@ it("records only monitor usage on the owning route, from bounded SSE or a JSON r
     model: string,
     request: object = {},
     stream = false,
-    url = env.AGY_ACP_CCPA_BASE_URL,
+    url = env.YAAT_CCPA_ROUTE_URL,
   ) => {
     const op = stream ? "streamGenerateContent?alt=sse" : "generateContent";
     const response = await postOp(url!, op, { project: "test", model, request });
@@ -478,7 +674,11 @@ it.each([
     const seen = vi.fn<(observation: CcpaObservation) => void>(),
       route = proxy.registerSession(() => seen);
     const req = http.request(`${route.url}/v1internal:streamGenerateContent`, { method: "POST" });
-    req.end('{"model":"m"}');
+    req.end(
+      mode === "continuation"
+        ? JSON.stringify({ request: { contents: ["x".repeat(2 ** 20)] }, model: "m" })
+        : '{"model":"m"}',
+    );
     const [res] = (await once(req, "response")) as [http.IncomingMessage];
     const chunks: Buffer[] = [];
     let received = 0;
@@ -511,75 +711,181 @@ it.each([
   },
 );
 
-it.each(["advancing", "silent", "hard deadline", "idle"])(
-  "retires a PING-silent H2 peer: %s",
+it("does not replay a generation when a silent peer blackholes the uploaded body", async () => {
+  let uploads = 0;
+  const origin = rawH2Server((_socket, type, _id, payload) => {
+    if (type === 0 && payload.length) uploads++;
+  });
+  const { post, close, log } = await setup(origin, {
+    ca: credentials.cert,
+    pingIntervalMs: 20,
+    pingTimeoutMs: 40,
+  });
+  const response = await post();
+  expect(response.status).toBe(502);
+  expect(await response.json()).toEqual({ error: "ping_timeout" });
+  await close();
+  expect(uploads).toBe(1);
+  expect(await metrics(log)).toMatchObject([{ attempts: 1, errorCode: "ping_timeout" }]);
+});
+
+it.each(["refused", "reset-refused", "accepted", "abrupt"])(
+  "replays only unprocessed H2 generation: %s",
   async (mode) => {
-    const ping = deferred(),
-      closed = deferred();
-    const peers: TLSSocket[] = [];
-    let data!: (text: string, end?: boolean) => void;
+    let requests = 0;
     const origin = rawH2Server((socket, type, id) => {
-      if (type === 6) return ping.resolve(); // Deliberately withhold the ACK.
       if (type !== 1) return;
-      peers.push(socket);
-      socket.write(frame(1, 4, id, Buffer.from([0x88]))); // :status 200
-      if (peers.length > 1) return void socket.write(frame(0, 1, id, Buffer.from("fresh")));
-      socket.once("close", closed.resolve);
-      data = (s, end = false) => {
-        socket.write(frame(0, Number(end), id, Buffer.from(s)));
-      };
-      data("a", mode === "idle");
+      if (++requests > 1) return void socket.write(frame(1, 5, id, Buffer.from([0x88])));
+      if (mode === "reset-refused")
+        return void socket.write(frame(3, 0, id, Buffer.from([0, 0, 0, 7])));
+      const payload = Buffer.alloc(8);
+      if (mode === "accepted") payload.writeUInt32BE(id);
+      if (mode === "abrupt") payload.writeUInt32BE(2, 4);
+      socket.write(frame(7, 0, 0, payload));
+      if (mode === "accepted") socket.write(frame(3, 0, id, Buffer.from([0, 0, 0, 8])));
     });
-    vi.useFakeTimers({
-      toFake: ["performance", "setTimeout", "clearTimeout", "setInterval", "clearInterval"],
-    });
-    try {
-      const { post, close, log, proxy } = await setup(origin, {
-        ca: credentials.cert,
-        pingIntervalMs: 100,
-        pingTimeoutMs: 100,
-      });
-      const reader = (await post()).body!.getReader();
-      const chunk = async () => Buffer.from((await reader.read()).value!).toString();
-      expect(await chunk()).toBe("a");
-      if (mode === "idle") expect((await reader.read()).done).toBe(true);
-      vi.advanceTimersByTime(100);
-      await ping.promise;
-      vi.advanceTimersByTime(100);
-      expect(proxy.health().activeH2Sessions).toBe(0);
-      if (mode === "idle") await closed.promise; // no further clock advance
-      if (mode === "advancing" || mode === "idle") {
-        expect(await (await post()).text()).toBe("fresh");
-        expect(peers[1]).not.toBe(peers[0]);
-      }
-      if (mode === "advancing" || mode === "hard deadline") {
-        for (let i = 0; i < (mode === "advancing" ? 2 : 6); i++) {
-          data("b");
-          expect(await chunk()).toBe("b");
-          vi.advanceTimersByTime(200);
-        }
-      }
-      if (mode === "advancing") {
-        data("c", true);
-        expect(await chunk()).toBe("c");
-        expect((await reader.read()).done).toBe(true);
-      } else if (mode !== "idle") {
-        if (mode === "silent") vi.advanceTimersByTime(100);
-        await expect(reader.read()).rejects.toThrow();
-      }
-      await closed.promise;
-      await close();
-      if (["silent", "hard deadline"].includes(mode)) {
-        expect(await metrics(log)).toMatchObject([
-          { attempts: 1, errorClass: "mid_stream_eof", errorCode: "ping_timeout" },
-        ]);
-        expect(proxy.health().errors).toEqual({ mid_stream_eof: 1 });
-      }
-    } finally {
-      vi.useRealTimers();
-    }
+    const { post, close, log } = await setup(origin, { ca: credentials.cert });
+    const response = await post();
+    const safe = mode.endsWith("refused");
+    expect(response.status).toBe(safe ? 200 : 502);
+    await response.text();
+    expect(requests).toBe(safe ? 2 : 1);
+    await close();
+    expect(await metrics(log)).toMatchObject([
+      { errorCode: safe ? "h2_refused" : "h2_goaway", proxyRetryRecovered: safe },
+    ]);
   },
 );
+
+it("keeps Standard independent of a flow-controlled Bulk upload and honors late and subsequent PING ACKs", async () => {
+  const stalled = deferred(),
+    closed = deferred();
+  const pings: Buffer[] = [];
+  let acknowledged: ReturnType<typeof deferred<void>> | undefined;
+  let received = deferred();
+  let bulk: TLSSocket | undefined,
+    stream = 0,
+    bytes = 0;
+  const length = 2 ** 20;
+  const origin = rawH2Server((socket, type, id, payload) => {
+    if (type === 1 && !bulk) {
+      bulk = socket;
+      stream = id;
+      socket.once("close", closed.resolve);
+    }
+    if (socket !== bulk) {
+      if (type === 1) socket.write(frame(1, 5, id, Buffer.from([0x88])));
+      return;
+    }
+    if (type === 4) acknowledged?.resolve();
+    if (type === 6) {
+      pings.push(payload);
+      received.resolve();
+    }
+    if (type !== 0) return;
+    bytes += payload.length;
+    if (bytes === 65535) stalled.resolve();
+    if (bytes === length) socket.write(frame(1, 5, id, Buffer.from([0x88])));
+  });
+  vi.useFakeTimers({
+    toFake: ["performance", "setTimeout", "clearTimeout", "setInterval", "clearInterval"],
+  });
+  try {
+    const { post, proxy } = await setup(origin, {
+      ca: credentials.cert,
+      pingIntervalMs: 100,
+      pingTimeoutMs: 100,
+    });
+    const uploading = post("x".repeat(length));
+    await stalled.promise;
+    expect((await postOp(proxy.url, "fetchAvailableModels")).status).toBe(200);
+    expect(proxy.health().activeH2Sessions).toBe(2);
+    for (let i = 0; i < 3; i++) {
+      vi.advanceTimersByTime(500);
+      await received.promise;
+      // Wait for a SETTINGS round trip behind the ACK before moving the fake clock.
+      acknowledged = deferred();
+      bulk!.write(Buffer.concat([frame(6, 1, 0, pings.shift()), frame(4, 0)]));
+      await acknowledged.promise;
+      received = deferred();
+    }
+    expect(proxy.health().activeH2Sessions).toBe(0);
+    expect(proxy.health().lastPingRttMs).not.toBeNull();
+    const window = Buffer.alloc(4);
+    window.writeUInt32BE(length);
+    bulk!.write(Buffer.concat([frame(8, 0, 0, window), frame(8, 0, stream, window)]));
+    expect((await uploading).status).toBe(200);
+    await closed.promise;
+    expect(bytes).toBe(length);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each(["advancing", "silent", "idle"])("retires a PING-silent H2 peer: %s", async (mode) => {
+  const ping = deferred(),
+    closed = deferred();
+  const peers: TLSSocket[] = [];
+  let data!: (text: string, end?: boolean) => void;
+  const origin = rawH2Server((socket, type, id) => {
+    if (type === 6) return ping.resolve(); // Deliberately withhold the ACK.
+    if (type !== 1) return;
+    peers.push(socket);
+    socket.write(frame(1, 4, id, Buffer.from([0x88]))); // :status 200
+    if (peers.length > 1) return void socket.write(frame(0, 1, id, Buffer.from("fresh")));
+    socket.once("close", closed.resolve);
+    data = (s, end = false) => {
+      socket.write(frame(0, Number(end), id, Buffer.from(s)));
+    };
+    data("a", mode === "idle");
+  });
+  vi.useFakeTimers({
+    toFake: ["performance", "setTimeout", "clearTimeout", "setInterval", "clearInterval"],
+  });
+  try {
+    const { post, close, log, proxy } = await setup(origin, {
+      ca: credentials.cert,
+      pingIntervalMs: 100,
+      pingTimeoutMs: 100,
+    });
+    const reader = (await post()).body!.getReader();
+    const chunk = async () => Buffer.from((await reader.read()).value!).toString();
+    expect(await chunk()).toBe("a");
+    if (mode === "idle") expect((await reader.read()).done).toBe(true);
+    vi.advanceTimersByTime(100);
+    await ping.promise;
+    vi.advanceTimersByTime(100);
+    expect(proxy.health().activeH2Sessions).toBe(0);
+    if (mode === "idle") await closed.promise; // no further clock advance
+    if (mode === "advancing" || mode === "idle") {
+      expect(await (await post()).text()).toBe("fresh");
+      expect(peers[1]).not.toBe(peers[0]);
+    }
+    if (mode === "advancing") {
+      for (let i = 0; i < 10; i++) {
+        data("b");
+        expect(await chunk()).toBe("b");
+        vi.advanceTimersByTime(200);
+      }
+      data("c", true);
+      expect(await chunk()).toBe("c");
+      expect((await reader.read()).done).toBe(true);
+    } else if (mode !== "idle") {
+      vi.advanceTimersByTime(600);
+      await expect(reader.read()).rejects.toThrow();
+    }
+    await closed.promise;
+    await close();
+    if (mode === "silent") {
+      expect(await metrics(log)).toMatchObject([
+        { attempts: 1, errorClass: "mid_stream_eof", errorCode: "ping_timeout" },
+      ]);
+      expect(proxy.health().errors).toEqual({ mid_stream_eof: 1 });
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+});
 
 it("leases one probe per window during an outage, releases on retirement and ages out", async () => {
   let time = 0,
@@ -632,27 +938,42 @@ it("leases one probe per window during an outage, releases on retirement and age
   expect(calls).toBe(10);
 }, 10_000);
 
-it("streams uploads over the retry cap before the client finishes sending", async () => {
+it("streams uploads over the retry cap immediately and attributes failures after the model arrives", async () => {
   const observed = deferred();
   let size = 0;
-  const { proxy } = await setup(async (req, res) => {
+  const { proxy } = await setup(async (req) => {
     for await (const chunk of req as AsyncIterable<Buffer>) {
       size += chunk.length;
       observed.resolve();
     }
-    res.end(String(size));
+    req.socket.destroy();
   });
-  const length = 32 * 1024 * 1024 + 1;
-  const req = http.request(proxy.url + "/upload", {
+  const adapter = new PiProviderAdapter(proxy);
+  const env: NodeJS.ProcessEnv = {};
+  adapter.bind(env, undefined, false, { piSessionId: "owner" });
+  const banner = vi.fn();
+  adapter.begin("antigravity-acp", sonar, [], banner);
+  const prefix = '{"request":{"contents":["',
+    suffix = `"]},"model":"${sonar}"}`;
+  const length = 32 * 1024 * 1024 + prefix.length + suffix.length;
+  const req = http.request(env.YAAT_CCPA_ROUTE_URL + "/v1internal:streamGenerateContent", {
     method: "POST",
     headers: { "content-length": length },
   });
   const response = once(req, "response");
-  req.write("x");
+  req.write(prefix);
   await observed.promise;
-  const block = Buffer.alloc(1024 * 1024);
+  const block = Buffer.alloc(1024 * 1024, 97);
   for (let i = 0; i < 32; i++) if (!req.write(block)) await once(req, "drain");
-  req.end();
+  req.end(suffix);
   const [resp] = (await response) as [http.IncomingMessage];
-  expect(await readBody(resp)).toBe(String(length));
+  expect(resp.statusCode).toBe(502);
+  await readBody(resp);
+  expect(size).toBe(length);
+  expect(banner).toHaveBeenCalledOnce();
+  expect(adapter.diagnose("streamGenerateContent failed").proxyFailure).toMatchObject({
+    model: sonar,
+    attempts: 1,
+    status: 502,
+  });
 });

@@ -765,16 +765,11 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
         : (c.piAntigravityEntryPath ?? packages.piAntigravityEntryPath);
       const acpBoundarySteer = !!providerEntry;
       env.YAAT_PI_ACP_BOUNDARY_STEER = acpBoundarySteer ? "1" : undefined;
-      this.provider.bind(
-        env,
-        providerEntry,
-        options.catalogOnly,
-        options.recordUsage && {
-          piSessionId: id,
-          workspaceId: c.workspaceId,
-          record: options.recordUsage,
-        },
-      );
+      this.provider.bind(env, providerEntry, options.catalogOnly, {
+        piSessionId: id,
+        workspaceId: c.workspaceId,
+        record: options.recordUsage,
+      });
 
       const extension =
         c.piBridgeExtensionPath ??

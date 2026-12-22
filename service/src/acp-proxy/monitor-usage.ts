@@ -17,37 +17,124 @@ const record = (value: unknown) =>
     ? (value as Record<string, unknown>)
     : undefined;
 
-export function ccpaRequest(
-  body: Buffer,
-  activeModel?: string,
-): { model: string; monitor: boolean } | undefined {
-  if (body.length > 1024 * 1024) {
-    // The native CCPA client writes project and model before request, even for a large trajectory.
-    const model =
-      /^\s*\{\s*"project"\s*:\s*"(?:[^"\\]|\\.)*"\s*,\s*"model"\s*:\s*"([\w.-]{1,96})"\s*,\s*"request"\s*:/.exec(
-        body.toString("utf8", 0, 1024),
-      )?.[1];
-    if (model && modelId.test(model))
-      return { model, monitor: model === sonar && model !== activeModel };
-    return;
+// Inspect only the envelope and its direct request object. Everything below
+// them (including prompt text and tool arguments) costs a depth counter, not a
+// parse tree. Keep at most one escaped 96-character ASCII identifier.
+export class CcpaRequest {
+  private state: "start" | "key" | "colon" | "value" | "scalar" | "after" | "done" | "opaque" =
+    "start";
+  private inRequest = false;
+  private hasRequest = false;
+  private checkTools = false;
+  private tools = false;
+  private depth = 0;
+  private quoted = false;
+  private escape = false;
+  private token?: string;
+  private key?: string;
+  private id?: string;
+
+  write(chunk: Buffer) {
+    if (this.state === "opaque") return;
+    for (let i = 0; i < chunk.length; i++) {
+      const byte = chunk[i];
+      if (this.quoted) {
+        if (this.token !== undefined) {
+          if (this.token.length > 1 + 96 * 6) this.token = undefined;
+          else this.token += String.fromCharCode(byte);
+        }
+        if (this.escape) this.escape = false;
+        else if (byte === 92) this.escape = true;
+        else if (byte === 34) {
+          this.quoted = false;
+          if (!this.depth && (this.state === "key" || this.state === "value")) {
+            let value: string | undefined;
+            try {
+              if (this.token) value = JSON.parse(this.token) as string;
+            } catch {
+              this.state = "opaque";
+              return;
+            }
+            if (this.state === "key") {
+              this.key = value;
+              this.state = "colon";
+            } else {
+              if (value && modelId.test(value)) this.id = value;
+              this.state = "after";
+            }
+          }
+        }
+        continue;
+      }
+      if (byte === 32 || byte === 9 || byte === 10 || byte === 13) continue;
+      const c = String.fromCharCode(byte);
+      if (this.checkTools) {
+        this.tools = c !== "]";
+        this.checkTools = false;
+      }
+      if (this.depth) {
+        if (c === '"') {
+          this.quoted = true;
+          this.token = undefined;
+        } else if (c === "{" || c === "[") this.depth++;
+        else if (c === "}" || c === "]") this.depth--;
+        continue;
+      }
+      if (this.state === "scalar") {
+        if (c !== "," && c !== "}") continue;
+        this.state = "after";
+      }
+      if (this.state === "start" && c === "{") this.state = "key";
+      else if (this.state === "key" && c === '"') {
+        this.quoted = true;
+        this.token = c;
+      } else if (this.state === "colon" && c === ":") this.state = "value";
+      else if (this.state === "value") {
+        const model = !this.inRequest && this.key === "model";
+        if (model) this.id = undefined;
+        if (!this.inRequest && this.key === "request") {
+          this.hasRequest = c === "{";
+          if (this.hasRequest) {
+            this.inRequest = true;
+            this.state = "key";
+            continue;
+          }
+        }
+        if (this.inRequest && this.key === "tools") {
+          this.checkTools = c === "[";
+          this.tools = false;
+        }
+        this.state = "after";
+        if (c === '"') {
+          this.quoted = true;
+          this.token = model ? c : undefined;
+          if (model) this.state = "value";
+        } else if (c === "{" || c === "[") this.depth = 1;
+        else if (/[0-9tfn-]/.test(c)) this.state = "scalar";
+        else {
+          this.state = "opaque";
+          return;
+        }
+      } else if (this.state === "after" && c === ",") this.state = "key";
+      else if ((this.state === "key" || this.state === "after") && c === "}") {
+        this.state = this.inRequest ? "after" : "done";
+        this.inRequest = false;
+      } else {
+        this.state = "opaque";
+        return;
+      }
+    }
   }
-  if (!body.length) return;
-  try {
-    const payload = record(JSON.parse(body.toString()));
-    const model = payload?.model;
-    if (typeof model !== "string" || !modelId.test(model)) return;
-    const request = record(payload?.request);
-    const tools = request?.tools;
-    // These exact native monitor IDs are not conversation models. Refuse tool-bearing requests
-    // as well: child conversations may share the parent's route and use a different model.
+
+  details(activeModel?: string) {
+    const model = this.id;
+    if (!model || this.state !== "done") return;
     const monitor =
       model !== activeModel &&
       (model === flashLite || model === sonar) &&
-      !!request &&
-      (!Array.isArray(tools) || !tools.length);
+      this.hasRequest &&
+      !this.tools;
     return { model, monitor };
-  } catch {
-    // Opaque request bodies are valid.
   }
 }
 

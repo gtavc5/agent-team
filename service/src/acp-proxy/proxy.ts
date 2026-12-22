@@ -2,7 +2,7 @@ import http from "node:http";
 import { createHash, randomUUID, randomInt } from "node:crypto";
 import { once } from "node:events";
 import { performance } from "node:perf_hooks";
-import { Readable } from "node:stream";
+import { PassThrough, type Readable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   ccpaObservation,
@@ -14,7 +14,7 @@ import {
 import { UpstreamPool } from "./pool";
 import { ProxyMetrics, transportCode, type MetricRow, type ProxyHealth } from "./metrics";
 import {
-  ccpaRequest,
+  CcpaRequest,
   monitorResponse,
   observeResponse,
   type MonitorObserver,
@@ -43,6 +43,14 @@ export interface CcpaProxy {
 }
 
 const cap = 32 * 1024 * 1024;
+const metadataReads = new Set([
+  "loadCodeAssist",
+  "fetchAvailableModels",
+  "listExperiments",
+  "retrieveUserQuotaSummary",
+  "fetchUserInfo",
+  "fetchAdminControls",
+]);
 
 const initialCooldown = 15_000;
 const maxCooldown = 180_000;
@@ -141,7 +149,16 @@ class FailureBudget {
 
 function transportError(error: unknown): string | null {
   const code = (error as NodeJS.ErrnoException)?.code ?? "";
-  if (["ping_timeout", "pre_header_eof", "tls_eof", "h2_goaway", "connect_error"].includes(code))
+  if (
+    [
+      "ping_timeout",
+      "pre_header_eof",
+      "tls_eof",
+      "h2_goaway",
+      "h2_refused",
+      "connect_error",
+    ].includes(code)
+  )
     return code;
   if (code === "ECONNRESET" || code === "EPIPE" || code === "ERR_STREAM_PREMATURE_CLOSE")
     return "pre_header_eof";
@@ -212,7 +229,7 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
     const operation = route.slice("/v1internal:".length) as CcpaOperation;
     // Capture the owner at admission, never on response (which could arrive
     // after another turn started, or after the process was replaced).
-    const observe =
+    const observer =
       session &&
       method === "POST" &&
       [
@@ -226,6 +243,8 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
     const generation =
       method === "POST" &&
       (route === "/v1internal:streamGenerateContent" || route === "/v1internal:generateContent");
+    const metadata = method === "POST" && metadataReads.has(operation);
+    const idempotent = metadata || method === "GET" || method === "HEAD";
     const monitor = generation ? session?.monitor : undefined;
     const ttl = generation ? maxCooldown : initialCooldown;
     const activeModel = monitor?.activeModel();
@@ -253,6 +272,25 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
       pingRttMs: null,
     };
 
+    // A peer can answer before granting enough flow-control credit to upload
+    // the model tail. Defer only bounded evidence, never the response bytes.
+    const pendingModel = () =>
+      generation && row.model === "unknown" && !req.readableEnded && !req.closed;
+    const afterUpload = (publish: () => void) => {
+      if (pendingModel()) req.once("close", publish);
+      else publish();
+    };
+    const observe: ReturnType<ObserveRequest> =
+      observer &&
+      ((event) => {
+        if (!pendingModel() || event.kind === "quota") return observer(event);
+        // Per-chunk decoder progress is unbounded; only track it once the owner is known.
+        if (event.kind === "decoding") return;
+        afterUpload(() => {
+          if (!session?.retiring.signal.aborted && row.model !== "unknown")
+            observer({ ...event, model: row.model });
+        });
+      });
     const localFailure = (errorClass: string, attempts: number, retryAfterMs?: number) => {
       const failure =
         retryAfterMs === undefined
@@ -276,6 +314,7 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
       // Already forwarded streams keep their original status and bytes.
       if (!res.headersSent) {
         abort();
+        if (!req.complete) res.once("finish", () => req.destroy());
         json(res, 410, { error: "session_retired" });
       }
     };
@@ -285,19 +324,27 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
     let probe: BudgetEntry | undefined;
     let observingBody = false;
     let reservation = 0;
-    let upload: Readable | undefined;
+    let upload: PassThrough | undefined;
     let capture: ReturnType<typeof monitorResponse>;
     let streamCopy: ReturnType<typeof observeResponse>;
     let failureSide: "read" | "write" | undefined;
     let onUpstreamCut: (() => void) | undefined;
 
     try {
-      const declared = Number(
-        req.headers["content-length"] ?? (req.headers["transfer-encoding"] ? cap : 0),
-      );
+      const unknownLength = req.headers["transfer-encoding"] !== undefined;
+      const declared = Number(req.headers["content-length"] ?? (unknownLength ? cap : 0));
+      const inspector = new CcpaRequest();
+      const inspect = (chunk: Buffer) => {
+        row.bytesIn += chunk.length;
+        inspector.write(chunk);
+        // An upstream can answer as soon as we forward the last data chunk,
+        // before the upload iterator reports EOF.
+        row.model = inspector.details(activeModel)?.model ?? "unknown";
+      };
       // Reserve process-wide before reading. An excess or unknown-size upload can still flow
       // with backpressure and a single attempt, without competing for retry buffer memory.
-      const bufferable = declared <= cap && reserved + declared <= 2 * cap;
+      const bufferable =
+        (!unknownLength || metadata) && declared <= cap && reserved + declared <= 2 * cap;
       if (bufferable) {
         reservation = declared;
         reserved += reservation;
@@ -318,7 +365,7 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
             break;
           }
           const chunk = n.value as Buffer;
-          row.bytesIn += chunk.length;
+          inspect(chunk);
           for (let i = 0; i < chunk.length;) {
             if (!slab || offset === slab.length) {
               slab = Buffer.allocUnsafe(Math.min(declared || 1, 64 * 1024));
@@ -336,7 +383,6 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
 
       let body: Buffer | Readable;
       let key: string | undefined;
-      let captureUsage = false;
       if (complete) {
         body = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, row.bytesIn);
         chunks = [];
@@ -347,29 +393,18 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
           .update("\0")
           .update(body)
           .digest("hex");
-        const details = ccpaRequest(body, activeModel);
-        if (details) {
-          row.model = details.model;
-          captureUsage = details.monitor;
-        }
       } else {
-        upload = Readable.from(
-          (async function* () {
-            yield* chunks;
-            chunks = [];
-            for (;;) {
-              const n = await it.next();
-              if (n.done) return;
-              const chunk = n.value as Buffer;
-              row.bytesIn += chunk.length;
-              yield chunk;
-            }
-          })(),
-          { objectMode: false },
-        );
-        body = upload;
+        if (bufferable) await it.return?.();
+        upload = new PassThrough();
+        for (const chunk of chunks) upload.write(chunk);
+        chunks = [];
+        // Observe the inbound leg even if an early response closes the outbound
+        // leg. pipe applies backpressure until that point; finally drains the tail.
+        req.on("data", inspect);
+        body = req.pipe(upload);
       }
 
+      const lane = metadata || declared < 2 ** 20 ? "standard" : "bulk";
       const retryBudget = opts.retryBudgetMs ?? 200_000;
       for (;;) {
         control.signal.throwIfAborted();
@@ -400,7 +435,7 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
         const attempt = performance.now();
         let reply;
         try {
-          reply = await pool.request(method, path, req.headers, body, control.signal);
+          reply = await pool.request(method, path, req.headers, body, control.signal, lane);
         } catch (e) {
           control.signal.throwIfAborted();
           row.errorCode = transportCode(e);
@@ -422,6 +457,8 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
                 ? randomInt(retryBackoffMin, retryBackoffMax)
                 : Math.max(0, retryBackoffMin);
             if (
+              // Pre-header EOF (even an immediate one) does not prove generation was refused.
+              (idempotent || kind === "h2_refused" || (e as { notSent?: boolean }).notSent) &&
               row.attempts === 1 &&
               (opts.maxRetries ?? 1) > 0 &&
               !probe &&
@@ -454,12 +491,17 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
           ? reply.status === 429
           : reply.status === 200 &&
             (operation === "fetchAvailableModels" || operation === "retrieveUserQuotaSummary");
-        const publish = (bytes?: Buffer) =>
-          observe?.(ccpaObservation(operation, row.model, reply.status, reply.headers, bytes));
+        const publish = (bytes?: Buffer) => {
+          if (!observer) return;
+          afterUpload(() => {
+            if (!session?.retiring.signal.aborted)
+              observer(ccpaObservation(operation, row.model, reply.status, reply.headers, bytes));
+          });
+        };
         const successStream = row.isStream && reply.status === 200;
         let rejected = false,
           terminal = false;
-        if (successStream && observe && row.model !== "unknown") {
+        if (successStream && observe && (row.model !== "unknown" || pendingModel())) {
           observe({ kind: "streaming", model: row.model });
           let cut = false;
           const settleCopy = (at: number | undefined, inspected: boolean) => {
@@ -503,21 +545,29 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
           observingBody = true;
           sample = [];
         }
-        if (monitor && captureUsage && reply.status === 200 && monitorSlots > 0) {
+        if (
+          monitor &&
+          (inspector.details(activeModel)?.monitor || pendingModel()) &&
+          reply.status === 200 &&
+          monitorSlots > 0
+        ) {
           capture = monitorResponse(reply.headers, row.isStream, (tokens, timestamp) => {
             if (!tokens || timestamp === undefined) {
               monitorSlots++;
               return;
             }
-            setImmediate(() => {
-              try {
-                monitor.record({ reqId: row.reqId, model: row.model, timestamp, ...tokens });
-              } catch {
-                // A usage recorder cannot affect the response.
-              } finally {
-                monitorSlots++;
-              }
-            });
+            afterUpload(() =>
+              setImmediate(() => {
+                try {
+                  if (inspector.details(activeModel)?.monitor)
+                    monitor.record({ reqId: row.reqId, model: row.model, timestamp, ...tokens });
+                } catch {
+                  // A usage recorder cannot affect the response.
+                } finally {
+                  monitorSlots++;
+                }
+              }),
+            );
           });
           if (capture) monitorSlots--;
         }
@@ -579,15 +629,20 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
       streamCopy?.abort();
       session?.retiring.signal.removeEventListener("abort", retire);
       abort();
-      upload?.destroy();
+      if (upload) {
+        req.unpipe(upload);
+        upload.destroy();
+      }
       req.resume();
       res.off("close", abort);
       req.off("aborted", abort);
-      if (observingBody) observationSlots++;
       reserved -= reservation;
       row.totalMs = Math.round(performance.now() - start);
       row.pingRttMs = pool.lastPingRttMs;
-      metrics.record(row);
+      afterUpload(() => {
+        if (observingBody) observationSlots++;
+        metrics.record(row);
+      });
     }
   };
 

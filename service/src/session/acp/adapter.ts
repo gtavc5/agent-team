@@ -90,23 +90,18 @@ export class PiProviderAdapter {
             : /\bloadCodeAssist failed\b/i.test(prefix)
               ? "loadCodeAssist"
               : undefined;
-    const unknownModel = !reported && /\bUnknown model ID\b/i.test(prefix);
-    const operation = reported ?? (primary && !unknownModel ? "streamGenerateContent" : undefined);
-    if (!operation && !unknownModel) return raw;
-    const observation = unknownModel
-      ? (this.metadata.get("loadCodeAssist")?.failure ??
-        this.metadata.get("fetchAvailableModels")?.failure)
-      : operation === "streamGenerateContent"
+    const empty = diagnostic?.details?.reason === "empty_model_catalog";
+    const operation = empty
+      ? this.metadata.get("loadCodeAssist")?.failure
+        ? "loadCodeAssist"
+        : "fetchAvailableModels"
+      : (reported ?? (primary ? "streamGenerateContent" : undefined));
+    if (!operation) return raw;
+    const observation =
+      operation === "streamGenerateContent"
         ? this.turn?.observation
-        : this.metadata.get(operation!)?.failure;
-    if (
-      observation?.kind !== "proxy_error" ||
-      (unknownModel
-        ? observation.operation !== "loadCodeAssist" &&
-          observation.operation !== "fetchAvailableModels"
-        : observation.operation !== operation)
-    )
-      return raw;
+        : this.metadata.get(operation)?.failure;
+    if (observation?.kind !== "proxy_error" || observation.operation !== operation) return raw;
     const status =
       /\b(?:HTTP(?:\/\d(?:\.\d)?)?\s+|status(?: code)?[ :=]+|failed:\s*)([45]\d\d)\b/i.exec(prefix);
     if (status && Number(status[1]) !== observation.status) return raw;
@@ -120,24 +115,21 @@ export class PiProviderAdapter {
       const remainingSec = Math.ceil((observation.deadline - performance.now()) / 1000);
       const wait = remainingSec > 0 ? ` Retry after ${remainingSec}s.` : "";
       const detail = `YAAT's local proxy paused retries for ${observation.operation} (HTTP 503, circuit breaker). No upstream connection was attempted.${wait}`;
-      return diagnosed(unknownModel ? `agy reported Unknown model ID because ${detail}` : detail);
+      return diagnosed(detail);
     }
     const reasons: Record<string, string> = {
       pre_header_eof: "upstream closed before response headers",
       ping_timeout: "upstream ping timed out",
       connect_error: "upstream connection failed",
       h2_goaway: "upstream closed the HTTP/2 session before response headers",
+      h2_refused: "upstream refused the HTTP/2 stream before processing it",
       h2_error: "upstream HTTP/2 request failed before response headers",
       tls_eof: "upstream TLS connection closed",
       upstream_error: "upstream request failed before response headers",
       proxy_error: "local proxy failed before sending response headers",
     };
     const reason = reasons[observation.errorClass] ?? observation.errorClass;
-    return diagnosed(
-      unknownModel
-        ? `agy reported Unknown model ID because YAAT's local proxy failed ${observation.operation} (HTTP 502: ${reason}).`
-        : `YAAT proxy HTTP 502 for ${observation.operation}: ${reason}.`,
-    );
+    return diagnosed(`YAAT proxy HTTP 502 for ${observation.operation}: ${reason}.`);
   }
 
   constructor(private readonly proxy?: ProviderProxy) {}
@@ -149,7 +141,7 @@ export class PiProviderAdapter {
     usage?: {
       piSessionId: string;
       workspaceId?: string;
-      record: (observation: UsageObservation) => void;
+      record?: (observation: UsageObservation) => void;
     },
   ) {
     this.dispose();
@@ -167,6 +159,8 @@ export class PiProviderAdapter {
     else delete env.YAAT_PI_ANTIGRAVITY_ENTRY;
     bypassLoopbackProxy(env);
 
+    delete env.YAAT_CCPA_OWNER;
+    delete env.YAAT_CCPA_ROUTE_URL;
     if (!this.proxy || env.AGY_ACP_CCPA_BASE_URL !== undefined) return;
     if (!catalogOnly)
       this.route = this.proxy.registerSession(
@@ -235,10 +229,10 @@ export class PiProviderAdapter {
               observation.kind === "proxy_error" ? atReceipt(observation) : observation;
           };
         },
-        usage && {
+        usage?.record && {
           activeModel: () => this.turn?.model,
           record: ({ reqId, ...counts }) =>
-            usage.record({
+            usage.record?.({
               ...counts,
               source: "acp",
               channel: ACP,
@@ -251,7 +245,11 @@ export class PiProviderAdapter {
             }),
         },
       );
-    env.AGY_ACP_CCPA_BASE_URL = this.route?.url ?? this.proxy.url;
+    env.AGY_ACP_CCPA_BASE_URL = this.proxy.url;
+    if (this.route && usage) {
+      env.YAAT_CCPA_OWNER = usage.piSessionId;
+      env.YAAT_CCPA_ROUTE_URL = this.route.url;
+    }
   }
 
   begin(

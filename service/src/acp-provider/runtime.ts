@@ -42,6 +42,7 @@ import {
 import { forkUsageBoundary, stepKey, type ForkOrigin, type ForkAnchor } from "./acp/fork";
 import {
   sessionModels,
+  sessionModelSelection,
   sessionModes,
   type AcpModelInfo,
   type AcpNewSessionResponse,
@@ -328,7 +329,7 @@ export class AntigravityRuntime {
       this.assertEpoch(epoch);
       const session = await connection.newSession(cwd, signal);
       this.assertEpoch(epoch);
-      const models = sessionModels(session)?.availableModels ?? [];
+      const models = sessionModels(session).availableModels;
       connection.bindingReady();
       return models;
     } finally {
@@ -1393,6 +1394,7 @@ export class AntigravityRuntime {
         credential,
         mode,
         { ...bridgeEnv, ...(readOnly && { YAAT_READ_ONLY: "1" }) },
+        piSessionId,
       );
       const initialize = await connection.initialize(signal);
       this.assertSessionEpoch(key, epoch, sessionEpoch);
@@ -1463,7 +1465,7 @@ export class AntigravityRuntime {
             cwd,
             signal,
           );
-          if (sessionModels(session)?.currentModelId !== acpModelId)
+          if (sessionModels(session).currentModelId !== acpModelId)
             throw Error("Incompatible ACP fork model");
           inheritedThrough = forkUsageBoundary(session.sessionId, anchor.messageId);
           forkPrefix = anchor.end;
@@ -1477,6 +1479,8 @@ export class AntigravityRuntime {
         session = await connection.newSession(cwd, signal);
       }
       this.assertSessionEpoch(key, epoch, sessionEpoch);
+      // A stale currentValue is not proof that the model is still selectable.
+      sessionModelSelection(session, acpModelId);
       const acpPolicy = this.acpPermissionPolicy(mode);
       const modeId = permissionModeId(session, acpPolicy);
       if (modeId === undefined) {
@@ -1499,14 +1503,14 @@ export class AntigravityRuntime {
       }
       const currentModel = sessionModels(
         connection.getSessionState(session.sessionId),
-      )?.currentModelId;
+      ).currentModelId;
       if (currentModel !== acpModelId)
         await connection.setModel(session.sessionId, acpModelId, signal);
       this.assertSessionEpoch(key, epoch, sessionEpoch);
       const finalState = connection.getSessionState(session.sessionId);
       if (
         restored &&
-        (sessionModels(finalState)?.currentModelId !== acpModelId ||
+        (sessionModels(finalState).currentModelId !== acpModelId ||
           !confirmsPermissionMode(finalState, acpPolicy, modeId))
       )
         throw new AntigravityAcpError(
@@ -1904,9 +1908,10 @@ export class AntigravityRuntime {
     credential: AgySession,
     mode: PermissionMode = "default",
     childEnv?: NodeJS.ProcessEnv,
+    piSessionId?: string,
   ): AntigravityAcpConnection {
     this.assertActive();
-    const config = { ...options, ...agyLaunch(credential, mode, childEnv) };
+    const config = { ...options, ...agyLaunch(credential, mode, childEnv, piSessionId) };
     const connection = this.connectionFactory
       ? this.connectionFactory(config)
       : new sdk.AntigravityAcpConnection(config);
