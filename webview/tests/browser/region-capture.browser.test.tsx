@@ -13,8 +13,6 @@ import { initFrame } from "../fakeSocket";
 import {
   box,
   button,
-  centerX,
-  centerY,
   cleanupSocketApp,
   get,
   mountSocketApp,
@@ -72,70 +70,65 @@ function dragOverlayBox(overlay: HTMLElement, rect: DOMRect) {
   return { left: x1, top: y1, width: x2 - x1, height: y2 - y1 };
 }
 
-it.each([390, 1180])(
-  "captures the visible Diff row without the chat under a floating drawer at %i px",
-  async (width) => {
-    await page.viewport(width, 740);
-    const { container } = render(
-      <div className="workspace-body" style={{ position: "fixed", inset: 0 }}>
-        <div className="message" id="msg-old" style={{ position: "absolute", inset: 0 }}>
-          <p>Unrelated chat</p>
-        </div>
-        <SidePanel
-          title="Changes"
-          kind="wide"
-          maximized={false}
-          width={null}
-          onWidth={() => {}}
-          onMaximize={() => {}}
-          onClose={() => {}}
-          flush
-        >
-          <div className="files-panel">
-            <div className="fp-bar">
-              <span className="fp-path">client.ts</span>
-            </div>
-            <div className="fp-body">
-              <DiffView
-                lang={null}
-                diff={{
-                  path: "client.ts",
-                  diff: "@@ -1 +1 @@\n-before\n+after\n unchanged",
-                  binary: false,
-                  truncated: false,
-                }}
-              />
-            </div>
+it("captures the visible Diff row without the chat under a floating drawer", async () => {
+  await page.viewport(1180, 740);
+  const { container } = render(
+    <div className="workspace-body" style={{ position: "fixed", inset: 0 }}>
+      <div className="message" id="msg-old" style={{ position: "absolute", inset: 0 }}>
+        <p>Unrelated chat</p>
+      </div>
+      <SidePanel
+        title="Changes"
+        kind="wide"
+        maximized={false}
+        width={null}
+        onWidth={() => {}}
+        onMaximize={() => {}}
+        onClose={() => {}}
+        flush
+      >
+        <div className="files-panel">
+          <div className="fp-bar">
+            <span className="fp-path">client.ts</span>
           </div>
-        </SidePanel>
-      </div>,
-    );
-    const row = container.querySelector(".diff-add")!;
-    await Promise.all(container.getAnimations({ subtree: true }).map((a) => a.finished));
-    const r = row.getBoundingClientRect();
-    const hidden = container.querySelector("p")!;
-    Object.assign(hidden.style, { position: "fixed", left: r.left + "px", top: r.top + "px" });
-    const item = await capturePageRegion(
-      { left: r.left + 10, top: r.top + 4, width: 150, height: r.height - 8 },
-      container,
-      "fix",
-      [],
-      [],
-    );
-    expect(item?.messageId).toBe("__page__");
-    expect(item?.region?.surface).toContain("Diff");
-    expect(item?.markdown).toContain("after");
-    expect(item?.markdown).toContain("client.ts");
-    expect(item?.markdown).not.toContain("before");
-    expect(JSON.stringify(item)).not.toContain("Unrelated chat");
-    expect(
-      item?.region?.dump?.elements.some(
-        (el) => el.styles.display && el.classes.includes("diff-add"),
-      ),
-    ).toBe(true);
-    expect(item?.region?.dump?.html.join("")).toContain("after");
-  },
-);
+          <div className="fp-body">
+            <DiffView
+              lang={null}
+              diff={{
+                path: "client.ts",
+                diff: "@@ -1 +1 @@\n-before\n+after\n unchanged",
+                binary: false,
+                truncated: false,
+              }}
+            />
+          </div>
+        </div>
+      </SidePanel>
+    </div>,
+  );
+  const row = container.querySelector(".diff-add")!;
+  await Promise.all(container.getAnimations({ subtree: true }).map((a) => a.finished));
+  const r = row.getBoundingClientRect();
+  const hidden = container.querySelector("p")!;
+  Object.assign(hidden.style, { position: "fixed", left: r.left + "px", top: r.top + "px" });
+  const item = await capturePageRegion(
+    { left: r.left + 10, top: r.top + 4, width: 150, height: r.height - 8 },
+    container,
+    "fix",
+    [],
+    [],
+  );
+  expect(item?.messageId).toBe("__page__");
+  expect(item?.region?.surface).toContain("Diff");
+  expect(item?.markdown).toContain("after");
+  expect(item?.markdown).toContain("client.ts");
+  expect(item?.markdown).not.toContain("before");
+  expect(JSON.stringify(item)).not.toContain("Unrelated chat");
+  expect(
+    item?.region?.dump?.elements.some((el) => el.styles.display && el.classes.includes("diff-add")),
+  ).toBe(true);
+  expect(item?.region?.dump?.html.join("")).toContain("after");
+});
 
 it("captures the mobile quota drawer without an icon crop or the chat and draft behind it", async () => {
   await page.viewport(390, 844);
@@ -326,8 +319,9 @@ it("keeps open top-layer popovers and JS menus alive when arming Box and capture
   // 1. Native top-layer SidebarPopover (Voice): entering Pick & arming Box keeps it open and stacks above it.
   await page.getByRole("button", { name: /^Debug tools/ }).click();
   await button("Voice").click();
-  const voicePopover = page.getByRole("region", { name: "Voice" }).element() as HTMLElement;
-  await expect.element(page.elementLocator(voicePopover)).toBeVisible();
+  const voiceLoc = page.getByRole("region", { name: "Voice" });
+  await expect.element(voiceLoc).toBeVisible();
+  const voicePopover = voiceLoc.element() as HTMLElement;
   expect(voicePopover.matches(":popover-open")).toBe(true);
 
   await button("Selection mode").click();
@@ -345,12 +339,6 @@ it("keeps open top-layer popovers and JS menus alive when arming Box and capture
   expect(voicePopover.matches(":popover-open")).toBe(true);
 
   const voiceRect = box(voicePopover);
-  const pickBarRect = box(".pick-bar");
-  expect(document.elementFromPoint(centerX(voiceRect), centerY(voiceRect))).toBe(overlay);
-  expect(
-    shell.contains(document.elementFromPoint(centerX(pickBarRect), centerY(pickBarRect))),
-  ).toBe(true);
-
   const voiceBox = dragOverlayBox(overlay, voiceRect);
   await expect.element(button("Review selections (1)")).toBeVisible();
   expect(voicePopover.matches(":popover-open")).toBe(true);
@@ -384,23 +372,24 @@ it("keeps open top-layer popovers and JS menus alive when arming Box and capture
 
   // 2. JS outside-pointerdown menu (StopControl): entering Pick & dragging Box keeps it open with zero chat leakage.
   await button("Stop running agents (2)").click();
-  const stopMenu = page.getByRole("group", { name: "Stop running turns" }).element() as HTMLElement;
-  await expect.element(page.elementLocator(stopMenu)).toBeVisible();
+  const stopMenuLoc = page.getByRole("group", { name: "Stop running turns" });
+  await expect.element(stopMenuLoc).toBeVisible();
+  const stopMenu = stopMenuLoc.element() as HTMLElement;
 
   await button("Selection mode").click();
   await expect.element(page.getByRole("region", { name: "Selection toolbar" })).toBeVisible();
-  await expect.element(page.elementLocator(stopMenu)).toBeVisible();
+  await expect.element(stopMenuLoc).toBeVisible();
 
   await button("Box selection").click();
   const stopOverlayLoc = page.getByRole("application", { name: "Select a page region" });
   await expect.element(stopOverlayLoc).toBeVisible();
   const stopOverlay = stopOverlayLoc.element() as HTMLElement;
-  await expect.element(page.elementLocator(stopMenu)).toBeVisible();
+  await expect.element(stopMenuLoc).toBeVisible();
 
   const stopMenuRect = box(stopMenu);
   const stopBox = dragOverlayBox(stopOverlay, stopMenuRect);
   await expect.element(button("Review selections (2)")).toBeVisible();
-  await expect.element(page.elementLocator(stopMenu)).toBeVisible();
+  await expect.element(stopMenuLoc).toBeVisible();
 
   stopOverlay.style.pointerEvents = "none";
   const stopCapture = await capturePageRegion(
@@ -506,10 +495,6 @@ it("arms Box directly from Board and Usage headers and captures them without lea
   const boardOverlay = boardOverlayLoc.element() as HTMLElement;
   await expect.element(boardDialog).toBeVisible();
   expect(boardOverlay.matches(":popover-open")).toBe(true);
-
-  const milestoneEl = boardDialog.getByText("Board unique milestone").element();
-  const boardRect = box(milestoneEl);
-  expect(document.elementFromPoint(centerX(boardRect), centerY(boardRect))).toBe(boardOverlay);
 
   const boardBox = dragOverlayBox(boardOverlay, box(boardDialog.element()));
   await expect.element(button("Review selections (1)")).toBeVisible();

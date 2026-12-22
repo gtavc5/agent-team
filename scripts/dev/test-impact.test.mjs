@@ -70,8 +70,7 @@ test("composer geometry and shared Markdown navigation survive the shell boundar
     );
   assert.equal(new Set(selected.map((test) => test.file)).size, selected.length);
   for (const source of [stop, css])
-    assert.ok(affected("webview/tests/browser/visual-contract.browser.test.tsx", source));
-  assert.ok(affected("webview/tests/browser/workbench.browser.test.tsx", css));
+    assert.ok(affected("webview/tests/browser/workbench.browser.test.tsx", source));
   assert.ok(affected("service/tests/e2e/journey-panels-agents.test.ts", markdown));
 });
 

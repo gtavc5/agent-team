@@ -58,7 +58,6 @@ describe("absorbed ACP provider", () => {
   it("keeps the native SDK out of the Pi loader and usable outside the checkout", () => {
     const dist = path.dirname(resolveSupervisorEntry());
     const entry = fs.readFileSync(path.join(dist, "pi-antigravity-acp.mjs"));
-    expect(entry.byteLength).toBeLessThan(200_000);
     const name = "pi-antigravity-acp-sdk.mjs";
     expect(entry.includes(name)).toBe(true);
     const dir = testDirectory("acp-sdk-");

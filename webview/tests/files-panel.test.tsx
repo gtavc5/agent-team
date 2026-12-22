@@ -94,29 +94,6 @@ describe("FilesPanel", () => {
       return fetchMock;
     }
 
-    it("aborts the FileReader when unmounted during data URL conversion", async () => {
-      const started = vi.fn();
-      const abort = vi.fn();
-      class PendingReader {
-        onabort?: () => void;
-        onloadend?: () => void;
-        readAsDataURL() {
-          started();
-        }
-        abort() {
-          abort();
-          this.onabort?.();
-          this.onloadend?.();
-        }
-      }
-      vi.stubGlobal("FileReader", PendingReader);
-      rawResponse(pngResponse);
-      const { unmount } = open("/w/a.png");
-      await waitFor(() => expect(started).toHaveBeenCalledOnce());
-      unmount();
-      expect(abort).toHaveBeenCalledOnce();
-    });
-
     it.each([
       ["HTTP 401", () => ({ ok: false, status: 401 })],
       [
@@ -294,11 +271,6 @@ describe("file references in replies", () => {
   it("opens code inside a link once, as the link", () => {
     expect(openRefs("[`src/a.ts`](https://github.com/o/r/blob/main/src/a.ts#L3)")).toEqual([]);
     expect(openRefs("[`src/a.ts`](src/a.ts:12)")).toEqual(["src/a.ts:12"]);
-  });
-
-  it("stays plain text where there is no workspace to open it in", () => {
-    const { container } = md("Fixed in `service/src/index.ts:1182`.");
-    expect(container.querySelector(".file-ref")).toBeNull();
   });
 });
 

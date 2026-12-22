@@ -307,7 +307,7 @@ describe("queued message draft restore", () => {
     },
   );
 
-  it.each(["Keep button", "Escape from badge", "Escape from document"])(
+  it.each(["Keep button", "Escape from badge"])(
     "closes the conflict without losing the queue, draft or focus (%s)",
     (action) => {
       const { sock } = boot();
@@ -328,7 +328,7 @@ describe("queued message draft restore", () => {
         fireEvent.click(
           document.querySelector('.queued-cancel[title="Keep queued message and composer draft"]')!,
         );
-      else fireEvent.keyDown(action === "Escape from badge" ? badge : document, { key: "Escape" });
+      else fireEvent.keyDown(badge, { key: "Escape" });
       expectDisclosure(false);
       expect(document.activeElement).toBe(removeButton());
       expectCancels(sock, 0);

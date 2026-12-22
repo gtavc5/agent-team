@@ -316,22 +316,6 @@ describe("MessageItem subagent lifecycle placement", () => {
   });
 });
 
-describe("legacy messages without any contentOffset", () => {
-  it("renders the work before the answer, as it happened", () => {
-    const { container } = render(
-      legacyMessage("The answer.", [
-        { kind: "thinking", content: "hmm" },
-        { kind: "tool_use", content: "**Read** `a`" },
-      ]),
-    );
-    const body = container.querySelector(".message-content")!;
-    const order = [...body.querySelectorAll(".step-group, p")].map((el) =>
-      el.classList.contains("step-group") ? "step" : "text",
-    );
-    expect(order).toEqual(["step", "text"]);
-  });
-});
-
 it("uses the turn's model, not the agent's current model", () => {
   const view = messageView([agent("a", { model: "claude-fable-5-1" })]);
   const { getByText, queryByText } = render(

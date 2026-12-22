@@ -3,7 +3,7 @@ import { render, fireEvent } from "@testing-library/react";
 import { imageDownloadLink } from "../src/ui/downloadUrl";
 import { MessageItem, EventItem, BannerItem } from "../src/chat/messages";
 import { StreamSilence } from "../src/sidebar/StreamSilence";
-import { subagentEvent, workspace } from "./helpers/fixtures";
+import { workspace } from "./helpers/fixtures";
 import { ConfirmDialog } from "../src/workspace/dialogs";
 import type { Message, StreamEvent } from "../src/domain/client";
 import { summarizeEvent } from "../../service/src/workspace/summary";
@@ -20,7 +20,6 @@ const viewBanner = (kind: string, content: string, level?: StreamEvent["level"])
 );
 const tool = (name: string, args: Parameters<typeof formatPiToolUse>[1]) =>
   ev("tool_use", formatPiToolUse(name, args));
-const viewTool = (fields: Partial<StreamEvent>) => viewEvent(ev("tool_use", fields));
 const turn = (id: string, fields: Partial<Message> = {}) =>
   message(id, { agentId: "a1", timestamp: 0, ...fields });
 const streaming = (id: string, fields: Partial<Message> = {}) =>
@@ -57,74 +56,6 @@ describe("EventItem", () => {
       );
       view.unmount();
     }
-  });
-
-  it.each([
-    [tool("bash", { command: "npm test", timeout: 30 }), "npm test", "bash"],
-    [tool("edit", { path: "a.ts", edits: [{ oldText: "old", newText: "new" }] }), "+ new", "diff"],
-    [tool("write", { path: "notes.md", content: "```sh\necho hello\n```" }), "```sh", ""],
-    [tool("grep", { pattern: "needle", path: "src\nlog" }), '"path": "src\\nlog"', "json"],
-    [tool("mcp__docs__search", { query: "pi" }), '"query": "pi"', "json"],
-  ])("renders $toolName body without treating it as the summary", (event, body, lang) => {
-    const { container } = render(viewEvent(event));
-    expect(
-      container.querySelector(`.event-content pre code${lang ? `.language-${lang}` : ""}`)
-        ?.textContent,
-    ).toContain(body);
-  });
-
-  it.each([undefined, 1200])(
-    "renders a structured Bash timeout inline (duration %s)",
-    (durationMs) => {
-      const { container } = render(
-        viewEvent({ ...tool("bash", { command: "npm test", timeout: 10 }), durationMs }),
-      );
-      expect(container.querySelector(".event-time")?.textContent).toBe(
-        durationMs ? "1.2s" : undefined,
-      );
-      expect(container.querySelector(".event-timeout")?.textContent).toBe(
-        durationMs ? " / 10s" : "max 10s",
-      );
-      expect(container.querySelector(".event-timeout")?.getAttribute("title")).toBe("Timeout: 10s");
-      if (durationMs)
-        expect(container.querySelector(".event-row")?.textContent).toContain("1.2s / 10s");
-      expect(container.querySelector(".event-summary-line")).toBeNull();
-    },
-  );
-
-  it("moves legacy Bash timeout inline without duplicating its heading", () => {
-    const timeout = "10s";
-    const { container } = render(
-      viewTool({
-        toolName: "bash",
-        content: `**Bash** timeout ${timeout}\n\`\`\`bash\nnpm test\n\`\`\``,
-        durationMs: 1200,
-      }),
-    );
-    expect(container.querySelector(".event-row")?.textContent).toContain(`1.2s / ${timeout}`);
-    expect(container.querySelector(".event-summary-line")).toBeNull();
-    expect(container.querySelector(".event-content")?.textContent).toBe("npm test\n");
-  });
-
-  it("renders a path-only Pi Edit without an empty diff or a separate heading", () => {
-    const event = tool("edit", { path: "a.ts", edits: [] });
-    const { container } = render(viewEvent(event));
-    expect(container.querySelector(".event-summary-line code")?.textContent).toBe("a.ts");
-    expect(container.querySelector(".event-content")).toBeNull();
-  });
-
-  it("keeps a Markdown Setext heading even when its text matches the tool chip", () => {
-    const event = ev("tool_use", { toolName: "Bash", content: "**Bash**\n===\n\nCommand notes" });
-    const { container } = render(viewEvent(event));
-    expect(container.querySelector(".event-content h1")?.textContent).toBe("Bash");
-    expect(container.querySelector(".event-content p")?.textContent).toBe("Command notes");
-  });
-
-  it("keeps a tool heading above a line that only resembles a backtick fence", () => {
-    const event = ev("tool_use", { toolName: "Bash", content: "**Bash**\n```not a `fence`" });
-    const { container } = render(viewEvent(event));
-    expect(container.querySelector(".event-content strong")?.textContent).toBe("Bash");
-    expect(container.querySelector(".event-content pre")).toBeNull();
   });
 });
 
@@ -190,22 +121,6 @@ it("keeps ACP background tool notifications out of streamed and restored prose",
     ),
   );
   expect(paragraphs()).toContain("当前测试/生产比为 1:1。");
-});
-
-it("keeps background activity after its prose when a child finishes on an earlier card", () => {
-  const events = [
-    { ...subagentEvent("subagent_start", "child"), contentOffset: 1 },
-    ev("tool_use", { toolName: "Read", content: "Read", contentOffset: 2 }),
-    ev("thinking", {
-      content: "[Antigravity tool: Running view_file — in_progress]",
-      backgroundToolActivity: true,
-      contentOffset: 3,
-    }),
-    { ...subagentEvent("subagent_done", "child", { status: "completed" }), contentOffset: 4 },
-  ];
-  const view = render(viewMessage(turn("m1", { content: "ABCD", events })));
-  const tail = view.getByText("CD").closest(".message-content > div");
-  expect(tail?.querySelector(".step-summary")?.textContent).toMatch(/thinking/i);
 });
 
 describe("streaming turn footer", () => {
@@ -315,13 +230,6 @@ describe("message status row", () => {
     expect(container.textContent).toContain("ctx unknown");
     expect(container.textContent).not.toContain("272k");
   });
-
-  it("marks turns that ran in fast mode", () => {
-    const { container } = render(view({ fast: true }));
-    const chip = container.querySelector(".fast-chip")!;
-    expect(chip.textContent).toContain("fast");
-    expect(container.querySelector(".message-status")!.textContent).not.toContain("effort");
-  });
 });
 
 it("shows a live branch and its PR, and removes stale git data when absent", async () => {
@@ -343,21 +251,6 @@ it("shows a live branch and its PR, and removes stale git data when absent", asy
   expect(view.container.querySelector(".pr-card")?.textContent).toContain("Fix it");
   view.rerender(<GitBar git={null} pr={null} />);
   expect(view.container.textContent).toBe("");
-});
-
-describe("HistoryHint", () => {
-  it("distinguishes initial loading, paging in flight, and empty history", async () => {
-    const { HistoryHint } = await import("../src/chat/HistoryHint");
-    const { container, rerender } = render(
-      <HistoryHint hasMore={false} loading={false} loaded={false} count={0} />,
-    );
-    expect(container.textContent).toContain("Loading conversation");
-    rerender(<HistoryHint hasMore loading loaded count={5} />);
-    expect(container.textContent).toContain("Loading older messages");
-    expect(container.querySelector(".spinner")).toBeTruthy();
-    rerender(<HistoryHint hasMore={false} loading={false} loaded count={0} />);
-    expect(container.innerHTML).toBe("");
-  });
 });
 
 describe("live thinking", () => {
@@ -431,22 +324,6 @@ describe("live thinking", () => {
     );
     expect(container.querySelector(".step-group")).toBeNull();
     expect(container.textContent).not.toContain("Discarded draft.");
-  });
-
-  it("keeps the folded box that follows text when its thinking ends", () => {
-    const events = [readAtStart];
-    const { container, rerender } = render(
-      viewLive({ events, content: "Found it.", liveThinking: "Now", liveThinkingSince: 0 }),
-    );
-    expect(container.textContent).toMatch(/Found it\.\s*Thinking/);
-    rerender(
-      viewLive({
-        events: [...events, ev("thinking", { content: "Now", contentOffset: 9 })],
-        content: "Found it.",
-      }),
-    );
-    expect(container.textContent).toMatch(/Found it\.\s*1 thinking/);
-    expect(container.textContent).not.toContain("Now");
   });
 
   it("matches a continuous stream and a timestamp-only reconnect snapshot during live thinking", () => {

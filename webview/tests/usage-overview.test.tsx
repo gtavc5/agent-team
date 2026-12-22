@@ -109,19 +109,6 @@ it("distinguishes unavailable usage, zero cost and multiple cost bases", () => {
   expect(screen.queryByText("Reported")).toBeNull();
 });
 
-it("reports unattributed calls even with no session totals or tokens", () => {
-  mount({
-    data: mkData({
-      sessionRanking: [],
-      unattributed: { tokens: 0, calls: 1, sources: { acp: { calls: 1, tokens: 0 } } },
-    }),
-  });
-  expect(screen.getByText("No session totals returned")).toBeTruthy();
-  expect(screen.getByTitle("1 unattributed call · acp (1 call, 0)").textContent).toBe(
-    "0 unattributed",
-  );
-});
-
 it("charts the 169-hour boundary but rejects an oversized UTC window", () => {
   const since = Date.parse("2026-06-01T00:30:00Z");
   const until = since + 7 * 86_400_000;

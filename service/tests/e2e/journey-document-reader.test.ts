@@ -178,7 +178,6 @@ it("reads documents in Files and Notes and runs only explicitly enabled HTML pre
         const outline = root.getByRole("navigation", { name: "Document outline" });
         await outline.waitFor();
         expect(await root.getByRole("dialog", { name: "Outline" }).count()).toBe(narrow ? 1 : 0);
-        expect(await root.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
 
         await action(outline, "Details").click();
         if (narrow) await action(root, "Outline").click();
@@ -206,10 +205,6 @@ it("reads documents in Files and Notes and runs only explicitly enabled HTML pre
 
         const mark = root.locator(".code-mark");
         await mark.waitFor();
-        const lineHeight = await root
-          .locator("pre code")
-          .evaluate((el) => parseFloat(getComputedStyle(el).lineHeight));
-        expect((await mark.boundingBox())!.height / lineHeight).toBeCloseTo(2, 1);
         await action(root, "Preview").click();
         await root.getByRole("heading", { name: "Second" }).waitFor();
         await action(root, "Back").click();

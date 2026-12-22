@@ -17,16 +17,16 @@ Start with the [architecture and ownership map](docs/ARCHITECTURE.md). Human-fac
 
 ## Task routing
 
-| Area touched                                           | Read first                                                           | Mandatory skill / check                |
-| ------------------------------------------------------ | -------------------------------------------------------------------- | -------------------------------------- |
-| Test selection, execution or retries                   | [Test policy](#development-and-test-tiers)                           | `.agents/skills/test/SKILL.md`         |
-| Session/workspace/client event projection or rendering | `docs/ARCHITECTURE.md` (`#a-turn-live-and-after-reconnect`)          | `.agents/skills/stream-debug/SKILL.md` |
-| Backend frame mapping or `.snap.md` fixtures           | `service/tests/snap/PI-CAPTURE.md`, `service/tests/corpus/README.md` | `.agents/skills/capture-sdk/SKILL.md`  |
-| Models, `presets.ts`, `enabledModels`, `@openai/codex` | `service/src/config/presets.ts`                                      | `.agents/skills/add-model/SKILL.md`    |
-| `webview/` visible UI or interaction                   | `docs/UI_ZEN.md`                                                     | Browser geometry tests (`test:slow`)   |
-| Build, restart, deploy, rollback, or `deploy-status`   | `scripts/ops/deploy.ts`, `service/src/server/deploy-control.ts`      | `.agents/skills/deploy/SKILL.md`       |
-| Pre-merge linear candidate touching cross-platform ops | `.github/workflows/ci.yml`                                           | `.agents/skills/verify-ci/SKILL.md`    |
-| Non-trivial diff before `finish_task` / commit         | Frozen `/tmp/*.patch`                                                | `.agents/skills/review/SKILL.md`       |
+| Area touched                                           | Read first                                                           | Mandatory skill / check                                   |
+| ------------------------------------------------------ | -------------------------------------------------------------------- | --------------------------------------------------------- |
+| Test selection, execution or retries                   | [Test policy](#development-and-test-tiers)                           | `.agents/skills/test/SKILL.md`                            |
+| Session/workspace/client event projection or rendering | `docs/ARCHITECTURE.md` (`#a-turn-live-and-after-reconnect`)          | `.agents/skills/stream-debug/SKILL.md`                    |
+| Backend frame mapping or `.snap.md` fixtures           | `service/tests/snap/PI-CAPTURE.md`, `service/tests/corpus/README.md` | `.agents/skills/capture-sdk/SKILL.md`                     |
+| Models, `presets.ts`, `enabledModels`, `@openai/codex` | `service/src/config/presets.ts`                                      | `.agents/skills/add-model/SKILL.md`                       |
+| `webview/` visible UI or interaction                   | `docs/UI_ZEN.md`                                                     | Functional browser tests (`test:impact`) & visual preview |
+| Build, restart, deploy, rollback, or `deploy-status`   | `scripts/ops/deploy.ts`, `service/src/server/deploy-control.ts`      | `.agents/skills/deploy/SKILL.md`                          |
+| Pre-merge linear candidate touching cross-platform ops | `.github/workflows/ci.yml`                                           | `.agents/skills/verify-ci/SKILL.md`                       |
+| Non-trivial diff before `finish_task` / commit         | Frozen `/tmp/*.patch`                                                | `.agents/skills/review/SKILL.md`                          |
 
 ## Development and test tiers
 

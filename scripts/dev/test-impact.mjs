@@ -22,27 +22,17 @@ export const domains = {
     /\/sidebar\/|SidebarPane|\/quota\//,
     sidebar,
     browser("appearance"),
-    browser("glass-shell"),
     panels,
     realistic,
     demo,
     e2e("telemetry-browser"),
   ],
   archive: [/archive|project\/(manager|store)|workspace\/state/i, sidebar, panels, demo, realistic],
-  workspace: [
-    /\/workspace\/|workspace-hub/,
-    browser("glass-shell"),
-    workbench,
-    panels,
-    realistic,
-    demo,
-  ],
+  workspace: [/\/workspace\/|workspace-hub/, workbench, panels, realistic, demo],
   composer: [
     /\/composer\//,
     browser("draft-selection"),
-    browser("glass-shell"),
     browser("reader"),
-    browser("visual-contract"),
     browser("voice-input"),
     workbench,
     annotations,
@@ -56,7 +46,6 @@ export const domains = {
   ],
   selection: [
     /selection|select|annotation|region|capture|penTools|textInk/i,
-    browser("aside-ink"),
     browser("draft-selection"),
     browser("region-capture"),
     browser("reader"),
@@ -75,7 +64,6 @@ export const domains = {
     /\/(chat|viewport|documents|media)\/|history|transcript/i,
     browser("reader"),
     browser("raw-viewer"),
-    browser("visual-contract"),
     workbench,
     e2e("journey-history"),
     e2e("journey-document-reader"),
@@ -88,7 +76,6 @@ export const domains = {
   diff: [
     /\/(panels|repo)\//,
     workbench,
-    browser("glass-shell"),
     browser("region-capture"),
     panels,
     demo,
@@ -131,7 +118,7 @@ export const domains = {
     demo,
     "webview/tests/queue-journey.test.tsx",
   ],
-  aside: [/aside/i, browser("aside"), browser("aside-ink"), sidebar, panels],
+  aside: [/aside/i, browser("aside"), sidebar, panels],
 };
 
 const slash = (file) => file.replaceAll("\\", "/");

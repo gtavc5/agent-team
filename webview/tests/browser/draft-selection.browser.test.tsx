@@ -5,7 +5,7 @@ import { App } from "../../src/App";
 import { ServerClient } from "../../src/state/serverClient";
 import { initFrame, messagePage } from "../fakeSocket";
 import { agent, message, workspace } from "../helpers/fixtures";
-import { button, box, get } from "../helpers/appBrowserKit";
+import { button, get } from "../helpers/appBrowserKit";
 import { themedViewport } from "../helpers/browser";
 import "../../src/styles.css";
 
@@ -30,14 +30,13 @@ it("edits a routing mention at the caret, parks marks and moves the whole draft 
   );
   render(<App client={client} />);
   const input = get<HTMLTextAreaElement>(".chat-input");
-  await page.elementLocator(input).fill("这里，尾部 @other");
+  await page.getByRole("textbox").fill("这里，尾部 @other");
   input.setSelectionRange(2, 2);
   await userEvent.keyboard("@B");
   await page.getByRole("option", { name: /Beta/ }).click();
   expect(input.value).toBe("这里@Beta ，尾部 @other");
   await button("Selection mode").click();
   await expect.element(button("Box selection")).toBeVisible();
-  expect(box(get('.pick-btn-send [title="Beta"]')).width).toBe(16);
   await page.getByText("Explanation", { exact: true }).click();
   await button("Review selections (1)").click();
   await button("To Beta").click();

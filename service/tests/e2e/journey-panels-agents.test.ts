@@ -45,57 +45,6 @@ afterAll(async () => {
   await fixture?.close();
 });
 
-it("aligns desktop header marks and keeps phone panel actions inside the header", async () => {
-  await fixture.withPage({ timeout: 7000, reducedMotion: "reduce" }, async (page) => {
-    const { origin, seed } = fixture;
-    await page.goto(`${origin}/?ws=${seed.workspaces.lead}`);
-    await page.locator(".agents-chip").waitFor();
-    for (const [width, height, colorScheme] of [
-      [1280, 800, "light"],
-      [390, 844, "dark"],
-    ] as const) {
-      await page.setViewportSize({ width, height });
-
-      await page.emulateMedia({ colorScheme });
-      await page.locator(`html[data-theme="${colorScheme}"]`).waitFor();
-      await page
-        .locator(width === 390 ? ".header-rail button" : ".side-rail button")
-        .first()
-        .waitFor();
-      const metrics = await page.evaluate(() => {
-        const box = (sel: string) => document.querySelector(sel)!.getBoundingClientRect();
-        const center = (sel: string) => {
-          const b = box(sel);
-          return (b.top + b.bottom) / 2;
-        };
-        const header = box(".chat-header");
-        const rail = document.querySelector(".side-rail .rail-page");
-        return {
-          left: center(".mobile-menu-btn"),
-          middle: center(".agents-chip"),
-          right: center(".side-rail .icon"),
-          sidebar: rail?.getBoundingClientRect().width ? center(".sidebar-header .icon") : 0,
-          divider: rail
-            ? rail.getBoundingClientRect().bottom -
-              parseFloat(getComputedStyle(rail, "::before").bottom)
-            : null,
-          header: header.bottom,
-          phone: box(".header-rail button").bottom,
-        };
-      });
-      if (width === 390) {
-        expect(Math.abs(metrics.left - metrics.middle)).toBeLessThanOrEqual(1);
-        expect(metrics.phone).toBeGreaterThan(metrics.middle);
-        expect(metrics.phone).toBeLessThanOrEqual(metrics.header);
-      } else {
-        for (const y of [metrics.left, metrics.sidebar, metrics.right])
-          expect(Math.abs(y - metrics.middle)).toBeLessThanOrEqual(1);
-        expect(metrics.divider).toBeCloseTo(metrics.header, 0);
-      }
-    }
-  });
-}, 30000);
-
 it("loads saved Usage and opens the seeded workspace from Top sessions", async () => {
   await fixture.withPage(options, async (page) => {
     const { origin } = fixture;
@@ -167,11 +116,6 @@ it("recovers from a real missing file linked by the workspace preview", async ()
       await entry("broken.md").click();
       await panel.getByText("a marked line", { exact: true }).click();
       await panel.locator(".code-mark").waitFor();
-      expect(
-        await panel
-          .locator(".code-mark")
-          .evaluate((element) => element.getBoundingClientRect().height),
-      ).toBe(18);
       await panel.getByRole("button", { name: "Preview", exact: true }).click();
       await panel.getByRole("heading", { name: "Source root" }).waitFor();
 
@@ -285,8 +229,6 @@ it("sets both persisted themes before the app bundle and restores the workspace"
     const visible = () => chat.evaluate((el) => el.checkVisibility({ checkOpacity: true }));
     await page.mouse.down();
     await expect.poll(visible).toBe(false);
-    const header = (await page.locator(".chat-header").boundingBox())!;
-    expect(header.x + header.width).toBe(page.viewportSize()!.width);
     await page.mouse.up();
     await expect.poll(visible).toBe(true);
     await page.keyboard.press("Escape");
@@ -297,7 +239,7 @@ it("sets both persisted themes before the app bundle and restores the workspace"
   });
 }, 45_000);
 
-it("keeps the phone menu anchored and reveals wallpaper only during a stationary edge hold", async () => {
+it("reveals wallpaper only during a stationary edge hold and recovers from interrupted pointer events", async () => {
   const viewport = { width: 402, height: 742 };
   await fixture.withPage(
     { ...options, viewport, isMobile: true, hasTouch: true, reducedMotion: "reduce" },
@@ -309,33 +251,11 @@ it("keeps the phone menu anchored and reveals wallpaper only during a stationary
       const chat = page.locator(".messages", { hasText: "sheet 头部已经改好" });
       await chat.waitFor();
       await page.locator(".sidebar-overlay").waitFor({ state: "detached" });
-      await page.evaluate(() => document.fonts.ready);
 
-      const icon = menu.locator(".icon");
-      const closedIcon = (await icon.boundingBox())!;
-      const closed = (await menu.boundingBox())!;
-      const agents = (await page
-        .getByRole("button", { name: "Agents and sessions" })
-        .boundingBox())!;
-      expect(closed.y).toBeCloseTo(agents.y, 0);
-      expect(closed.height).toBeCloseTo(agents.height, 0);
       const lane = (await page.locator(".chat-lane").boundingBox())!;
-      expect(lane.x).toBeGreaterThan(0);
-      expect(lane.x).toBeLessThan(5);
-      expect(lane.x).toBeCloseTo(viewport.width - lane.x - lane.width, 0);
-
-      // Tap just outside the painted menu chip, within its touch area.
-      await page.touchscreen.tap(closed.x + closed.width / 2, closed.y - 3);
+      await menu.tap();
       const appearance = page.getByRole("button", { name: "Appearance", exact: true });
       await appearance.waitFor();
-      expect(await icon.boundingBox()).toEqual(closedIcon);
-      const themeIcon = (await appearance.locator(".icon").boundingBox())!;
-      expect(themeIcon.y + themeIcon.height / 2).toBeCloseTo(
-        closedIcon.y + closedIcon.height / 2,
-        0,
-      );
-      const opened = (await menu.boundingBox())!;
-      expect([opened.x, opened.y]).toEqual([closed.x, closed.y]);
       // Suppress pointer releases upstream of the preview listener while
       // preserving Chromium's independent, native touch event stream.
       const interruption = await page.evaluateHandle(() => {
@@ -400,44 +320,6 @@ it("keeps the phone menu anchored and reveals wallpaper only during a stationary
         ).toBeGreaterThan(0);
       }
 
-      await page.emulateMedia({ reducedMotion: "no-preference" });
-      await touch("touchStart", left);
-      await expect.poll(visible).toBe(false);
-      // Sample the actual release and seek the return curve without sleeping
-      // for a fixed fraction of the animation on a busy CI runner.
-      const recovery = await chat.evaluateHandle((el) => {
-        const workspace = el.closest(".workspace-body")!;
-        const opacity = () => Number(getComputedStyle(workspace).opacity);
-        const sample: number[] = [];
-        window.addEventListener(
-          "touchend",
-          () => {
-            const start = opacity();
-            const veil = Number(getComputedStyle(document.body, "::before").opacity);
-            const fade = workspace
-              .getAnimations()
-              .find(
-                (motion) =>
-                  motion instanceof CSSTransition && motion.transitionProperty === "opacity",
-              );
-            if (fade) fade.currentTime = Number(fade.effect!.getComputedTiming().endTime) / 2;
-            sample.push(start, veil, opacity());
-          },
-          { once: true },
-        );
-        return sample;
-      });
-      await touch("touchEnd");
-      const [start, veil, middle] = await recovery.jsonValue();
-      expect(start).toBeGreaterThan(0);
-      expect(veil).toBeCloseTo(start, 2);
-      expect(middle - start).toBeGreaterThan(1 - middle);
-      expect(middle).toBeLessThan(1);
-      await expect
-        .poll(() => page.locator(".workspace-body").evaluate((el) => getComputedStyle(el).opacity))
-        .toBe("1");
-
-      await page.emulateMedia({ reducedMotion: "reduce" });
       const before = await chat.evaluate((el) => el.scrollTop);
       await touch("touchStart", left, 300);
       await touch("touchMove", left, 390);
@@ -712,16 +594,8 @@ it("refreshes the open local diff when switching worktrees and selects the worke
       .getByText(/recovered/)
       .first()
       .waitFor();
-    const arrivals = await drawer.evaluateHandle((panel) => {
-      const contents: string[] = [];
-      panel.addEventListener("animationstart", (event) => {
-        if (event.target instanceof HTMLElement) contents.push(event.target.innerText);
-      });
-      return contents;
-    });
     await page.locator(".task-item", { hasText: "wake-up time" }).click();
     await drawer.getByText("wake-only.txt", { exact: true }).waitFor();
-    await expect.poll(() => arrivals.evaluate((rows) => rows.join(""))).toContain("wake-only.txt");
     expect(await drawer.getByRole("button", { name: "Local" }).getAttribute("aria-pressed")).toBe(
       "true",
     );

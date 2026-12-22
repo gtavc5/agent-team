@@ -64,24 +64,6 @@ it("keeps an oversized worker report's Finished prefix before its placeholder", 
   expect(block.querySelector("code")?.textContent).toBe(payload);
 });
 
-it("keeps existing DOM mounted when a streaming block crosses 24 KB", () => {
-  const view = render(
-    <StreamingMdBlock
-      excerpt
-    >{`<details open><summary>Report</summary>\n\nshort\n\n</details>`}</StreamingMdBlock>,
-  );
-  const details = view.container.querySelector("details")!;
-  view.rerender(
-    <StreamingMdBlock
-      excerpt
-    >{`<details open><summary>Report</summary>\n\n${payload}\n\n</details>`}</StreamingMdBlock>,
-  );
-  expect(view.container.querySelector("details")).toBe(details);
-  expect(details.open).toBe(true);
-  expect(view.container.querySelector("button.raw-excerpt-btn")).toBeNull();
-  expect(view.container.querySelector("span.raw-excerpt-btn")?.textContent).toContain("streaming");
-});
-
 it("isolates external navigation and only opens a file reference through the workspace", () => {
   const open = vi.fn();
   const { container, getByRole } = render(

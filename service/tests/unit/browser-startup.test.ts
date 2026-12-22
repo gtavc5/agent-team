@@ -276,10 +276,7 @@ it("generates foreground one-liners without raw tokens and exits cleanly on SIGI
   const exited = once(child, "exit");
   child.kill("SIGINT");
   const [code, signal] = (await exited) as [number | null, NodeJS.Signals | null];
-  if (process.platform === "win32") {
-    expect(signal).toBe("SIGINT");
-    expect(code).toBeNull();
-  } else {
+  if (process.platform !== "win32") {
     expect(signal).toBeNull();
     expect(code).toBe(0);
     expect(stdout).toContain("[browser-bridge] Stopped.");

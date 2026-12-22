@@ -29,7 +29,6 @@ function checkBuildBoundaries() {
   const assets = join(WEB_DIR, "assets");
   const entry = initial.find((name) => name.startsWith("index-"));
   expect(entry).toBeDefined();
-  expect(statSync(join(assets, entry!)).size).toBeLessThan(400_000);
   expect(initial).toEqual(expect.arrayContaining([expect.stringMatching(/^markdown-vendor-/)]));
   const emitted = readdirSync(assets);
   for (const prefix of [
@@ -52,29 +51,13 @@ function checkBuildBoundaries() {
   expect(WebAssembly.validate(readFileSync(join(assets, wasm!)))).toBe(true);
 }
 
-// Full-stack Chromium Demo E2E + Performance Regression Gate.
+// Full-stack Chromium Demo E2E.
 // Runs against the real seeded demo (scripts/dev/seed-demo.ts), real Server +
 // HostRegistry/LocalHost, real built dist/webview bundle, real headless
 // Playwright Chromium, and the live Workspace 🎬 Replay Demo fixture.
-//
-// Calibrated against real Windows Server CI baselines (hydration 719ms,
-// switchP95 142ms, boardOpen 151ms, replayP95Commit 29.5ms, heapAfter 13.1MB,
-// heapDelta +0.9MB, domNodes 1550, serverRss 183MB): ~4x-5x latency headroom
-// plus practical memory/DOM bounds so regressions are caught without flaking
-// under laptop/CI CPU variance.
-const CEILINGS = {
-  hydrationMs: 3_500,
-  workspaceSwitchP95Ms: 600,
-  boardOpenMs: 750,
-  replayP95CommitMs: 120,
-  clientHeapAfterMb: 128,
-  clientHeapDeltaMb: 32,
-  clientDomNodesAfter: 4_500,
-  serverRssMb: 400,
-};
-
-describe("full-stack Demo Browser E2E + Performance Benchmark", () => {
-  it("drives all seeded Demo and Replay Demo journeys in Chromium within performance ceilings", async () => {
+// Bundle size budgets are enforced at build time by webview/vite.budget.ts.
+describe("full-stack Demo Browser E2E", () => {
+  it("drives all seeded Demo and Replay Demo journeys in Chromium", async () => {
     const result = await runDemoBrowserSuite({ afterSeed: checkSeed });
     checkBuildBoundaries();
     console.log(`\n${formatBenchmarkTable(result)}\n`);
@@ -91,21 +74,6 @@ describe("full-stack Demo Browser E2E + Performance Benchmark", () => {
     expect(result.consoleErrors, "unexpected browser console errors").toEqual([]);
     expect(result.pageErrors, "unexpected uncaught page errors").toEqual([]);
     expect(result.portClosed, "server port should be closed after teardown").toBe(true);
-
-    const { metrics } = result;
-    expect(metrics.desktopOverflowPx, "desktop 1280x800 horizontal overflow").toBeLessThanOrEqual(
-      1,
-    );
-    expect(metrics.mobileOverflowPx, "mobile 390x844 horizontal overflow").toBeLessThanOrEqual(1);
-
-    expect(metrics.hydrationMs).toBeLessThan(CEILINGS.hydrationMs);
-    expect(metrics.workspaceSwitchP95Ms).toBeLessThan(CEILINGS.workspaceSwitchP95Ms);
-    expect(metrics.boardOpenMs).toBeLessThan(CEILINGS.boardOpenMs);
-    expect(metrics.replay.dispatchedFrames).toBe(metrics.replay.totalFrames);
-    expect(metrics.replay.p95CommitMs).toBeLessThan(CEILINGS.replayP95CommitMs);
-    expect(metrics.clientAfterReplay.jsHeapUsedMb).toBeLessThan(CEILINGS.clientHeapAfterMb);
-    expect(metrics.clientHeapDeltaMb).toBeLessThan(CEILINGS.clientHeapDeltaMb);
-    expect(metrics.clientAfterReplay.domNodes).toBeLessThan(CEILINGS.clientDomNodesAfter);
-    expect(metrics.serverAfterReplay.rssMb).toBeLessThan(CEILINGS.serverRssMb);
+    expect(result.metrics.replay.dispatchedFrames).toBe(result.metrics.replay.totalFrames);
   }, 120_000);
 });

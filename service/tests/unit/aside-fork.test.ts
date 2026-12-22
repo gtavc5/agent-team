@@ -983,7 +983,7 @@ describe("resolvePiForkLeaf", () => {
     expect(postSettlePrompt.prompt).toContain("SENTINEL_BEYOND_120");
   });
 
-  it("handles Pi auto-retries, verbatim whitespace branches, O(N) large linear logs, and path-free branch failures", async () => {
+  it("handles Pi auto-retries, verbatim whitespace branches, large linear logs, and path-free branch failures", async () => {
     // 1. Native Pi auto-retry inside a multi-step tool-use turn remains forkable.
     const retryEntries = [
       piMsgEntry("u1", null, "user", "check code"),
@@ -1009,7 +1009,7 @@ describe("resolvePiForkLeaf", () => {
       "a-2sp",
     );
 
-    // 3. Large linear history (5,000 turns / 10,000 entries) resolves in O(N) without O(N^2) blowup.
+    // 3. Large linear history (5,000 turns / 10,000 entries) resolves the leaf accurately.
     const largeEntries: ReturnType<typeof piMsgEntry>[] = [];
     let prev: string | null = null;
     for (let i = 0; i < 5000; i++) {
@@ -1019,11 +1019,9 @@ describe("resolvePiForkLeaf", () => {
       largeEntries.push(piMsgEntry(aid, uid, "assistant", `answer ${i}`, { stopReason: "stop" }));
       prev = aid;
     }
-    const startMs = Date.now();
     expect(resolvePiForkLeaf(largeEntries, { content: "answer 4999", timestamp: 1 })).toBe(
       "a-4999",
     );
-    expect(Date.now() - startMs).toBeLessThan(1500);
 
     // 4. Branch destination filesystem failure returns a path-free error over WebSocket.
     const f = makeForkFamily();

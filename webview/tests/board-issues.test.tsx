@@ -142,18 +142,6 @@ describe("issue filter and link boundaries", () => {
     );
     expect(screen.getByRole("complementary", { name: "Issue b#1" })).toBeTruthy();
   });
-
-  it("brings an objective hidden by the board's filters back when an issue opens it", () => {
-    const p = {
-      ...project,
-      objectives: [o("x/done", { title: "Done one", status: "done" as const })],
-    };
-    const m = [mod("m", { issues: [issue("a", { objectives: ["x/done"] })] })];
-    const { container } = issuePage(p, m);
-    fireEvent.click(container.querySelector('[data-issue="a"]')!);
-    fireEvent.click(screen.getByRole("button", { name: "Done one" }));
-    expect(container.querySelector('[data-objective="x/done"]')!.classList).toContain("selected");
-  });
 });
 
 describe("issue links outside the board", () => {

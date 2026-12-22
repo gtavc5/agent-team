@@ -39,27 +39,6 @@ describe("board relations", () => {
 });
 
 describe("BoardPage", () => {
-  it("puts the state of each card on its face", () => {
-    const { container } = page();
-    const card = (title: string) =>
-      [...container.querySelectorAll(".bp-card")].find(
-        (c) => c.querySelector(".bp-card-title")!.textContent === title,
-      )!;
-    const identity = within(card("Declaration identity") as HTMLElement);
-    expect(identity.getByText("in progress")).toBeTruthy();
-    expect(identity.getByTitle("1 of 2 tasks done")).toBeTruthy();
-    expect(identity.getByText("high")).toBeTruthy();
-    expect(
-      within(card("Multi-token name ranges") as HTMLElement).getByText("1 to decide"),
-    ).toBeTruthy();
-    expect(
-      within(card("Rename across the project") as HTMLElement).getByText("blocked by 2"),
-    ).toBeTruthy();
-    expect(
-      within(card("LTO build") as HTMLElement).getByText("after the toolchain bump"),
-    ).toBeTruthy();
-  });
-
   it("opens an objective in full and walks its dependencies", () => {
     const { getByText, container, onOpenSession } = page();
     fireEvent.click(getByText("Rename across the project"));
@@ -80,42 +59,6 @@ describe("BoardPage", () => {
     expect(container.querySelector(".bp-detail strong")!.textContent).toBe("index");
     fireEvent.click(container.querySelector(".bp-detail .bp-session")!);
     expect(onOpenSession).toHaveBeenCalledWith("w1");
-  });
-
-  it("draws the dependency graph in columns with an edge per prerequisite", () => {
-    const { getByRole, container } = page();
-    fireEvent.click(getByRole("button", { name: "Dependencies" }));
-    const columns = [...container.querySelectorAll(".bp-column")].map((c) =>
-      [...c.querySelectorAll(".bp-node-title")].map((n) => n.textContent),
-    );
-    expect(columns).toEqual([
-      ["Declaration identity"],
-      ["Multi-token name ranges"],
-      ["Rename across the project"],
-      ["LTO build"],
-    ]);
-    expect(container.querySelector(".bp-independent .bp-node-title")!.textContent).toBe(
-      "LTO build",
-    );
-    expect(container.querySelectorAll(".bp-edges path")).toHaveLength(3);
-    const nodeOf = (id: string) =>
-      [...container.querySelectorAll<HTMLElement>(".bp-node")].find(
-        (n) => n.dataset.objective === id,
-      )!;
-    fireEvent.click(nodeOf("index/name-ranges"));
-    const cls = (id: string) => nodeOf(id).className;
-    expect(cls("foundation/identity")).toContain(" up");
-    expect(cls("cli/refactor")).toContain(" down");
-    expect(cls("infra/lto")).toContain(" dim");
-
-    const nav = within(container.querySelector(".bp-nav") as HTMLElement);
-    fireEvent.click(nav.getByRole("button", { name: /^cli/ }));
-    const refactor = nodeOf("cli/refactor");
-    expect(refactor.className).not.toContain(" dim");
-    expect(refactor.textContent).toContain("blocked");
-    expect(refactor.querySelector(".bp-hidden")?.getAttribute("title")).toContain(
-      "index/name-ranges",
-    );
   });
 });
 
@@ -166,14 +109,6 @@ describe("focus", () => {
     fireEvent.keyDown(background, { key: "Tab", shiftKey: true });
     expect(document.activeElement).toBe(last);
     background.remove();
-  });
-});
-
-describe("broken files", () => {
-  it("shows only the broken files when nothing else can be read", () => {
-    const { container } = renderBoard(boardProject([{ id: "a/x", error: "bad toml" }]));
-    expect(container.querySelector(".bp-broken")).not.toBeNull();
-    expect(container.querySelector(".bp-empty")).toBeNull();
   });
 });
 

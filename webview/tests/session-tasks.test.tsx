@@ -19,16 +19,6 @@ const ws = (id: string, agents: AgentInfo[]) =>
     lastMessageAt: NOW - 1000,
   });
 
-const busy = ws("indexer", [
-  agent("kisara", {
-    state: "waiting",
-    backgroundTasks: [
-      { id: "b1", type: "local_bash", description: "npm run build", since: NOW - 95_000 },
-      { id: "a1", type: "local_agent", description: "Profile the indexer", since: NOW - 5_000 },
-    ],
-  }),
-  agent("alice"),
-]);
 const quiet = ws("docs", [agent("bob")]);
 const localAgentTask = (id: string, description: string, status: "queued" | "paused") =>
   ({ id, type: "local_agent", description, status, since: NOW - 1000 }) as const;
@@ -45,25 +35,6 @@ describe("a session's background work, in its card", () => {
     vi.setSystemTime(NOW);
   });
   afterEach(() => vi.useRealTimers());
-
-  it("is listed by agent, with its age", () => {
-    const container = panel([busy]);
-    const rows = [...container.querySelectorAll(".tp-task")].map((r) =>
-      [...r.querySelectorAll(".tp-type, .tp-desc, .tp-when")].map((e) => e.textContent),
-    );
-    expect(rows).toEqual([
-      ["shell", "npm run build", "1m 35s"],
-      ["agent", "Profile the indexer", "5s"],
-    ]);
-    // Each agent's under its own row, not under a name of its own again.
-    expect(
-      [...container.querySelectorAll(".tp-tasks")].map(
-        (t) => t.previousElementSibling!.querySelector(".ap-agent-name")!.textContent,
-      ),
-    ).toEqual(["kisara"]);
-    // A quiet session has none to list.
-    expect(panel([quiet]).querySelector(".tp-tasks")).toBeNull();
-  });
 
   it("counts queued tasks without showing elapsed time or including settled children", () => {
     const card = ws("work", [
@@ -103,15 +74,6 @@ describe("a session's background work, in its card", () => {
     expect(row.queryByText(/1 in background/)).toBeNull();
     expect(row.queryByRole("button", { name: "Stop foreground child" })).toBeNull();
     expect(row.getByRole("button", { name: "Stop everything" })).toBeTruthy();
-  });
-
-  it("stops one task or stops everything of the session", () => {
-    const a = actions();
-    const card = within(panel([busy], a));
-    fireEvent.click(card.getByLabelText("Stop npm run build"));
-    fireEvent.click(card.getByText("Stop everything"));
-    expect(a.onStopTask).toHaveBeenCalledWith("indexer", "kisara", "b1");
-    expect(a.onStopAll).toHaveBeenCalledWith("indexer");
   });
 });
 

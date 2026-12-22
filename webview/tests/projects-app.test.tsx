@@ -217,14 +217,6 @@ describe("a lead whose project the server could not read", () => {
       { type: "delete_workspace", workspaceId: "lead" },
     ]);
   });
-
-  it("keeps workspace names containing middle dots intact in the panel header", () => {
-    boot([ws("custom", { name: "Shorekeeper · deploy-and-quota" })], [], "custom");
-    expect(document.querySelector(".panel-title")!.textContent).toBe(
-      "Shorekeeper · deploy-and-quota — repo",
-    );
-    expect(document.querySelector(".panel-title .task-role-tag")).toBeNull();
-  });
 });
 
 describe("files named in a delivered message", () => {

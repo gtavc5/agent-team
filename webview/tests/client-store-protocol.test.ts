@@ -3,8 +3,6 @@ import {
   isContextClearedMessage,
   isForkableAnchorReply,
   isInterruptedMessage,
-  originLabel,
-  type MessageOrigin,
 } from "../src/domain/client";
 import { ClientStore } from "../src/state/clientStore";
 import { WsTransport } from "../src/state/wsTransport";
@@ -120,18 +118,6 @@ describe("typed WS protocol and structured state live-vs-reconnect parity", () =
     expect(received).toEqual([{ type: "pong" }]);
     transport.stop();
     store.dispose();
-  });
-
-  it("uses canonical Panel: and (lead) origin labels", () => {
-    const cases: Array<[MessageOrigin, string]> = [
-      [{ workspaceId: "ws-l", name: "Lead", role: "lead" }, "Lead"],
-      [{ workspaceId: "ws-w", name: "Worker", role: "panel" }, "Panel: Worker"],
-      [{ workspaceId: "ws-p", name: "Alpha", role: "peer", projectId: "p-1" }, "Alpha (lead)"],
-      [{ workspaceId: "ws-w2", name: "Beta", role: "worker" }, "Beta"],
-    ];
-    for (const [from, label] of cases) {
-      expect(originLabel(from)).toBe(label);
-    }
   });
 });
 

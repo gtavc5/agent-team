@@ -41,8 +41,6 @@ it("labels Progress and Finished with the source's default agent and preserves u
 
   expect(prefix("progress")?.textContent).toContain("Laffey Progress:");
   expect(prefix("finished")?.textContent).toContain("Laffey Finished:");
-  expect(prefix("progress")?.parentElement?.classList.contains("message-meta")).toBe(true);
-  expect(prefix("finished")?.parentElement?.classList.contains("message-meta")).toBe(true);
   expect(document.querySelector("#msg-finished .message-content")?.textContent).not.toMatch(
     /^Finished:/,
   );

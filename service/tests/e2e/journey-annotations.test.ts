@@ -28,9 +28,6 @@ it("keeps an editor draft while painting, reviewing and parking selections at ph
     await pen.click();
     const dock = page.getByRole("region", { name: "Selection toolbar" });
     await dock.waitFor();
-    expect(
-      await dock.locator(".pick-bar").evaluate((bar) => getComputedStyle(bar).backdropFilter),
-    ).toContain("blur(");
     expect(await dock.getAttribute("data-ui-busy")).not.toBeNull();
     await dock.getByRole("button", { name: "Adopt", exact: true }).click();
     await line.evaluate((el) => el.scrollIntoView({ block: "center" }));
@@ -89,13 +86,8 @@ it("keeps a tap distinct from holding and sliding to a tool", async () => {
       const menu = page.getByRole("group", { name: "Composer tools" });
       const input = page.locator("textarea.chat-input");
       await pen.waitFor();
-      const start = await input.boundingBox();
       const draft = "我这次真框选一个有问题的地方，正好也跟我们的改动有关，你看看";
       await input.fill(draft);
-      const text = await input.boundingBox();
-      expect(text?.width).toBe(start?.width);
-      expect(text?.x).toBe(start?.x);
-      expect(text!.width).toBeGreaterThan(402 / 2);
       const r = await pen.boundingBox();
       const x = r!.x + r!.width / 2,
         y = r!.y + r!.height / 2;
@@ -181,10 +173,6 @@ it("keeps a tap distinct from holding and sliding to a tool", async () => {
       await dock.getByRole("button", { name: "Record a voice note" }).tap();
       const alert = dock.getByRole("alert");
       await alert.waitFor();
-      const bounds = await alert.boundingBox();
-      expect(bounds!.width).toBeGreaterThan(bounds!.height);
-      expect(bounds!.x).toBeGreaterThanOrEqual(0);
-      expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(402);
       await alert.getByRole("button", { name: "Dismiss voice error" }).tap();
       await alert.waitFor({ state: "hidden" });
     },

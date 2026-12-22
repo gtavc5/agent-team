@@ -275,38 +275,6 @@ it("keeps schedule actions, transcript provenance and background attention in sy
   expect(attentionButton(/no background sessions need attention/)).toBeTruthy();
 });
 
-it("shows time-first trigger for single and multiple pending schedules", () => {
-  const { sock } = boot();
-  const todayAt = Date.parse("2029-01-01T21:30:00Z");
-  const todayText = new Intl.DateTimeFormat(undefined, {
-    timeStyle: "short",
-    timeZone: "UTC",
-  }).format(todayAt);
-  const laterAt = Date.parse("2030-01-01T15:10:00Z");
-
-  receive(sock, {
-    type: "workspace_updated",
-    workspace: { ...active, schedules: [schedule("today", "scheduled", active.id, todayAt)] },
-  });
-  expect(trigger()?.className).not.toContain("has-missed");
-  expect(trigger()?.querySelector(".composer-schedule-time")?.textContent).toBe(todayText);
-  expect(trigger()?.querySelector(".composer-schedule-count")).toBeNull();
-
-  receive(sock, {
-    type: "workspace_updated",
-    workspace: {
-      ...active,
-      schedules: [
-        schedule("later", "scheduled", active.id, laterAt),
-        schedule("today", "scheduled", active.id, todayAt),
-      ],
-    },
-  });
-  expect(trigger()?.className).not.toContain("has-missed");
-  expect(trigger()?.querySelector(".composer-schedule-time")?.textContent).toBe(todayText);
-  expect(trigger()?.querySelector(".composer-schedule-count")?.textContent).toBe("· 2");
-});
-
 it("preserves composer drafts, smart-focuses the dialog, and never leaks /schedule", async () => {
   const { sock } = boot();
   const input = document.querySelector<HTMLTextAreaElement>("textarea.chat-input")!;

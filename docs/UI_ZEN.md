@@ -29,5 +29,5 @@
 ## Engineering Loop
 
 - **Task scoping (only when visible UI/interaction changes):** state the host surface (where it is triggered, where it is read, and which existing primitive it reuses). Skip for pure backend/protocol tasks.
-- **Geometry guards:** browser tests exercise hittability, non-overlap, horizontal overflow, AA contrast and reading continuity. State whether each measurement uses a hit box or the visible marks and sections (see `webview/tests/browser/visual-contract.browser.test.tsx`).
+- **Visual verification:** verify layout, alignment, overflow, and contrast visually in live light/dark desktop/mobile preview (`preview:ui`), not via fragile sub-pixel, computed-style RGB, or transition-timing assertions in browser tests. Reserve browser tests for functional user interactions, keyboard/focus contracts, and security boundaries.
 - **Review & visual check:** review `webview/` UI diffs against `docs/UI_ZEN.md` and verify rendered light/dark desktop/mobile output. Litmus test: _"paginating subagent output bounds data fetching; it never relocates where the user reads."_

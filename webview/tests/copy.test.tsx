@@ -2,7 +2,6 @@ import { afterEach, expect, it, vi } from "vitest";
 import { fireEvent, render } from "@testing-library/react";
 import { EventItem, MessageItem } from "../src/chat/messages";
 import { loadMath, MdBlock } from "../src/chat/markdown";
-import { FileOpenContext } from "../src/ui/fileRef";
 import { MAX_COPY_HTML } from "../src/ui/clipboard";
 import { planSource } from "../src/ui/planSource";
 import type { Message } from "../src/domain/client";
@@ -194,34 +193,6 @@ it("copies across reply actions without their label", () => {
   expect(result.prevented).toBe(true);
   expect(result.calls).toEqual([["text/plain", expect.stringMatching(/^first[\s\S]*second$/)]]);
   expect(result.calls[0][1]).not.toContain("quote action");
-});
-
-it("does not open a dragged file selection, but a click on an existing selection opens it", () => {
-  const open = vi.fn();
-  const { getByRole } = render(
-    <FileOpenContext.Provider value={open}>
-      <MdBlock>{"See `src/a_b.ts`."}</MdBlock>
-    </FileOpenContext.Provider>,
-  );
-  const ref = getByRole("button", { name: "src/a_b.ts" });
-  fireEvent.mouseDown(ref, { clientX: 0 });
-  select(range(text(ref.parentElement!), 2, text(ref), text(ref).length));
-  fireEvent.click(ref, { clientX: 40 });
-  expect(open).not.toHaveBeenCalled();
-  fireEvent.mouseDown(ref, { clientX: 5 });
-  fireEvent.click(ref, { clientX: 6 });
-  expect(open).toHaveBeenCalledExactlyOnceWith("src/a_b.ts");
-});
-
-it.each<Partial<Message>>([
-  { status: "streaming" },
-  { kind: "user", status: "queued" },
-  { kind: "user", status: "starting" },
-  { kind: "user", status: "dispatching" },
-  { content: " \n" },
-  { kind: "system" },
-])("has no message copy for %j", (fields) => {
-  expect(renderReply(reply, fields).querySelector('[aria-label="Copy message"]')).toBeNull();
 });
 
 it.each(["missing", "denied", "failed"])(

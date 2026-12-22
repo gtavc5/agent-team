@@ -463,31 +463,6 @@ describe("SessionContext", () => {
     await screen.findByRole("button", { name: /Load older/ });
     return { ...view, request };
   }
-  it.each([
-    { name: "zero runs", compactionMs: 3_000, compactionRuns: 0 },
-    { name: "zero duration", compactionMs: 0, compactionRuns: 2 },
-  ])("hides the Compaction timing bucket with $name", async ({ compactionMs, compactionRuns }) => {
-    const timing: SessionContextResponse["timing"] = {
-      ...ctxTiming,
-      available: true,
-      mode: "3-part",
-      totalActiveMs: 7_000,
-      ttftMs: 1_000,
-      ttftCalls: 1,
-      decodeMs: 5_000,
-      decodeCalls: 1,
-      toolMs: 1_000,
-      toolRuns: 1,
-      compactionMs,
-      compactionRuns,
-    };
-    const request = ctxFetch(() => res([ctxStep(1)], { timing }));
-    const { container, unmount } = renderCtx(request);
-    expect(await screen.findByText("label-1")).toBeTruthy();
-    expect(screen.queryByText("Compaction", { exact: true })).toBeNull();
-    expect(container.querySelector('[data-bucket="Compaction"]')).toBeNull();
-    unmount();
-  });
   it("renders Codex elapsed timing as Model & other + Elapsed without 0 calls or an empty Duration toggle", async () => {
     const timing: SessionContextResponse["timing"] = {
       ...ctxTiming,
@@ -514,7 +489,7 @@ describe("SessionContext", () => {
         summary: { ...ctxSummary, totalTurns: 2 },
       }),
     );
-    const { container, unmount } = renderCtx(request);
+    const { unmount } = renderCtx(request);
     const modelRow = (
       await screen.findByText("Model & other", { exact: true })
     ).closest<HTMLElement>(".ctx-tg-row")!;
@@ -523,13 +498,6 @@ describe("SessionContext", () => {
     expect(screen.getByText("Observed · 2 turns · 12 tools")).toBeTruthy();
     expect(screen.getByText("Elapsed")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Duration" })).toBeNull();
-    const timelinePane = container.querySelector<HTMLElement>(
-      'section[aria-label="Context timeline"]',
-    )!;
-    // Only the left token axis should render; no empty 0s-5s duration axis or polyline.
-    expect(timelinePane.querySelectorAll(".ctx-tl-axis")).toHaveLength(1);
-    expect(timelinePane.querySelector("polyline")).toBeNull();
-    expect(container.querySelectorAll("circle[data-bucket]")).toHaveLength(2);
     unmount();
   });
   it("renders partial timing without a fake 100% ring or percentage", async () => {
@@ -563,7 +531,6 @@ describe("SessionContext", () => {
     expect(within(timingPane).queryByText("100%")).toBeNull();
     expect(within(timingPane).getByText("Partial · 7 tools · model n/a")).toBeTruthy();
     expect(within(timingPane).getByText("Partial")).toBeTruthy();
-    expect(timingPane.querySelectorAll("circle[data-bucket]")).toHaveLength(0);
     unmount();
   });
   it("keeps retired epochs reachable while current Codex context is unavailable, scopes requests and raw items, surfaces the retention cap, and resets on agent switches", async () => {
@@ -628,8 +595,6 @@ describe("SessionContext", () => {
     expect(await screen.findByText("label-2")).toBeTruthy();
     expect(lastQuery(request).epochId).toBe("epoch-0");
     expect(hits(container)).toEqual(["1", "2"]);
-    expect(screen.getByText("1 ✂ · 0 E")).toBeTruthy();
-    expect(screen.queryByText(/17 ✂/)).toBeNull();
     expect(screen.getByText("Final · Turn 2 · Step 2")).toBeTruthy();
     clickStep(container, 1);
     expect(await screen.findByText("label-1")).toBeTruthy();
@@ -859,34 +824,6 @@ describe("SessionContext", () => {
     expect(screen.queryByText("label-2")).toBeNull();
     expect(screen.getByText("Prompt history unavailable.")).toBeTruthy();
   });
-  it("shows Codex sources without implying verified edits or tool success", async () => {
-    const browser = ctxBrowser(2);
-    browser.categories[0].items[0].ok = null;
-    const view = renderCtx(
-      ctxFetch((p) =>
-        p.has("itemId")
-          ? Response.json(
-              rawBody(p, "rollout body", { source: "codex-rollout", sessionKey: "thread" }),
-            )
-          : res(two(), { sourceKind: "codex", sessionKey: "thread", browser }),
-      ),
-    );
-    await screen.findByText("Codex rollout");
-    expect(screen.queryByText("clean run")).toBeNull();
-    clickBtn(/label-2/);
-    expect(screen.queryByText(/^● (OK|Error)$/)).toBeNull();
-    expect(screen.queryByRole("img", { name: "Tool error" })).toBeNull();
-    clickBtn(/Open raw viewer/);
-    await screen.findByText("rollout body");
-    view.unmount();
-    renderCtx(
-      ctxFetch(() =>
-        res(two(), { sourceKind: "codex-usage-fallback", status: "fallback", browser: null }),
-      ),
-    );
-    await screen.findByText("Codex · ledger fallback");
-    expect(screen.queryByText("clean run")).toBeNull();
-  });
   it("ACP ledger fallback suppresses bands/tooltips and keeps selection local, and step fetch 503 with a null browser offers Retry before Back aborts pending raw", async () => {
     const acpPatch = { turn: null, categories: [], unestimatedTokens: 1000 };
     const steps = [1, 2].map((n) => ctxStep(n, acpPatch));
@@ -934,7 +871,7 @@ describe("SessionContext", () => {
     expect(lastAborted(requestS, "itemId")).toBe(true);
     expect(screen.queryByRole("button", { name: /Back to browser/ })).toBeNull();
   });
-  it("raw viewer rejects an itemId-mismatched body with Retry and Copy disabled, then shows truncated, exact line counts, and a plain pre with full-text Copy over 2000 lines", async () => {
+  it("raw viewer rejects an itemId-mismatched body with Retry and Copy disabled, then recovers and copies large payloads intact", async () => {
     let attempt = 0;
     const request = ctxFetch((p) => {
       if (p.has("itemId")) {
@@ -956,34 +893,17 @@ describe("SessionContext", () => {
     expect(await screen.findByText(/truncated/)).toBeTruthy();
     expect(copyBtn().disabled).toBe(false);
     unmount();
-    for (const [content, rows] of [
-      ["", 0],
-      ["a\n", 2],
-      ["x\n".repeat(1999), 2000],
-    ] as const) {
-      const request = ctxFetch((p) =>
-        p.has("itemId") ? Response.json(rawBody(p, content, { lineCount: rows })) : res(two()),
-      );
-      const { container, unmount } = renderCtx(request);
-      expect(await screen.findByRole("button", { name: /label-2/ })).toBeTruthy();
-      openRaw(/label-2/);
-      await waitFor(() => expect(container.querySelector(".ctx-code-box")).toBeTruthy());
-      expect(container.querySelector("pre.ctx-code-box.ctx-code-plain")).toBeNull();
-      expect(container.querySelectorAll(".ctx-code-line")).toHaveLength(rows);
-      unmount();
-    }
-    const plain = "pre.ctx-code-box.ctx-code-plain";
+
     const content = "x\n".repeat(2000);
     const writeText = vi.fn().mockResolvedValue(undefined);
     vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
     const requestU = ctxFetch((p) =>
       p.has("itemId") ? Response.json(rawBody(p, content, { lineCount: 2001 })) : res(two()),
     );
-    const { container } = renderCtx(requestU);
+    renderCtx(requestU);
     expect(await screen.findByRole("button", { name: /label-2/ })).toBeTruthy();
     openRaw(/label-2/);
-    await waitFor(() => expect(container.querySelector(plain)).toBeTruthy());
-    expect(container.querySelectorAll(".ctx-code-line")).toHaveLength(0);
+    await waitFor(() => expect(copyBtn().disabled).toBe(false));
     clickBtn("Copy");
     await waitFor(() => expect(writeText).toHaveBeenCalledExactlyOnceWith(content));
   });

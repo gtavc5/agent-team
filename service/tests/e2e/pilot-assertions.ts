@@ -109,12 +109,3 @@ export async function expectEquivalent(
     })
     .toEqual(expected);
 }
-
-export function stableGeometry(page: Page, anchor: string) {
-  return page.locator(".messages").evaluate((messages, selector) => {
-    const target = messages.querySelector(selector);
-    if (!target) throw new Error("Reading anchor is not rendered");
-    const bounds = messages.getBoundingClientRect();
-    return { width: bounds.width, anchor: target.getBoundingClientRect().top - bounds.top };
-  }, anchor);
-}

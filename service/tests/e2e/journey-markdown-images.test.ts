@@ -124,11 +124,6 @@ it("loads sandboxed PNG and SVG images in chat, Files and Notes", async () => {
         return img;
       };
       const chart = await loaded("Chart");
-      const button = chat.getByRole("button", { name: "Chart" });
-      expect((await button.boundingBox())!.width).toBeCloseTo(
-        (await chart.boundingBox())!.width,
-        0,
-      );
       await chart.click();
       const preview = page.getByRole("dialog", { name: "Chart" });
       expect(await preview.getByRole("img").getAttribute("src")).toBe(

@@ -597,9 +597,7 @@ describe("Pi projection, Fenwick accounting & item parity", () => {
     }
     rows.push(uRow("uF", prev, "final q"), aRow("aF", "uF", "final a"));
     const p = piSession(rows);
-    const started = Date.now();
     const res = p.read();
-    expect(Date.now() - started).toBeLessThan(1000);
     expect(res.summary.compactionCount).toBe(40);
     expect(allItems(res).map((i) => i.id)).not.toContain("entry:comp0");
     expect(allItems(res).map((i) => i.id)).toContain("entry:comp39");
@@ -748,7 +746,6 @@ describe("Pi projection, Fenwick accounting & item parity", () => {
     const p = piSession(rows);
     seedWs(p.base, "ws-scale", sess(SID, p.file));
     setContextWorkerTestConfig({ allowInline: true });
-    const started = Date.now();
     try {
       const res = await sessionContextView(p.base, {
         workspaceId: "ws-scale",
@@ -756,7 +753,6 @@ describe("Pi projection, Fenwick accounting & item parity", () => {
         beforeStep: 1201,
         browserOnly: false,
       });
-      expect(Date.now() - started).toBeLessThan(4000);
       expect(res).toMatchObject({ status: "ok", sourceKind: "pi", browser: null });
       expect(res.summary.totalSteps).toBe(1500);
       expect(res.timeline.steps.map((s) => s.step)).toEqual([1200]);

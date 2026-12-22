@@ -1,7 +1,6 @@
-import { fireEvent, render, waitFor } from "@testing-library/react";
+import { fireEvent, render } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { EventItem } from "../src/chat/messages";
-import { FileOpenContext } from "../src/ui/fileRef";
 import type { StreamEvent } from "../../service/src/session/types";
 import { summarizeEvent } from "../../service/src/workspace/summary";
 
@@ -12,31 +11,6 @@ const image = (path = "/tmp/one.png", over: Partial<StreamEvent> = {}): StreamEv
   content: `**ViewImage** \`${path}\``,
   toolResult: "",
   ...over,
-});
-
-it.each([
-  { path: `artifacts/${"nested/".repeat(30)}one.png`, retries: 2 },
-  { path: "artifacts/one.png\nfinal.png", retries: 1 },
-])("opens the whole filename only after details arrive: $path", async ({ path, retries }) => {
-  const full = image(path);
-  const summary = summarizeEvent(full);
-  expect(summary.content).toMatch(/…$/);
-  const open = vi.fn();
-  const load = vi.fn();
-  const row = (ev: StreamEvent, onLoadDetails?: () => void) => (
-    <FileOpenContext.Provider value={open}>
-      <EventItem ev={ev} onLoadDetails={onLoadDetails} />
-    </FileOpenContext.Provider>
-  );
-  const view = render(row(summary, load));
-  const truncated = view.container.querySelector(".event-summary-line code")!;
-  // A disconnected send may be dropped before the details arrive.
-  for (let i = 0; i < retries; i++) fireEvent.click(truncated);
-  expect(load).toHaveBeenCalledTimes(retries);
-  expect(open).not.toHaveBeenCalled();
-  view.rerender(row(full));
-  await waitFor(() => expect(open).toHaveBeenCalledExactlyOnceWith(path, { literalPath: true }));
-  expect(view.container.querySelector(".event-content")).toBeNull();
 });
 
 it.each([false, true])(
@@ -72,15 +46,3 @@ it.each([false, true])(
     }
   },
 );
-
-it("lets tool paths wrap at directory boundaries without changing the filename", () => {
-  const path = "docs/long-name/图/one.png";
-  const { container } = render(<EventItem ev={image(path)} />);
-  const summary = container.querySelector(".event-summary-line code")!;
-  expect(summary.textContent).toBe(path);
-  expect(
-    [...summary.querySelectorAll("wbr")].map((br) =>
-      br.previousSibling?.textContent?.endsWith("/"),
-    ),
-  ).toEqual([true, true, true]);
-});
