@@ -23,6 +23,10 @@ export function hostAgyOauthTokenPath(env: NodeJS.ProcessEnv = process.env): str
   return join(hostPaths(env).gemini, "antigravity-cli", "antigravity-oauth-token");
 }
 
+export function hostAgyLastCheckPath(env: NodeJS.ProcessEnv = process.env): string {
+  return join(hostPaths(env).gemini, "antigravity-cli", "last_check.timestamp");
+}
+
 export function isCodexThreadUuid(thread: unknown): thread is string {
   return typeof thread === "string" && /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(thread);
 }

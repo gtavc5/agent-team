@@ -35,19 +35,29 @@ and have the user approve Chrome's connection prompt.
 
 ## Remote Chrome
 
-Use the YAAT host's configured [browser] loopback port (default 9222):
+When YAAT has \`[browser]\` configured and bound, it injects \`YAAT_BROWSER_CDP_PORT\`,
+\`YAAT_BROWSER_CDP_URL\`, and \`YAAT_BROWSER_BRIDGE_STATUS_URL\` into the session environment
+(never raw secrets).
 
-    agent-browser --session remote-check --cdp 9222 tab
-    agent-browser --session remote-check --cdp 9222 snapshot -i
+Check live bridge readiness before attaching:
 
-The Chrome machine runs the standalone script from the YAAT checkout, for example:
+    curl -sf "$YAAT_BROWSER_BRIDGE_STATUS_URL"
 
-    node scripts/browser-bridge.mjs --ssh <host> --remote-socket '~/.cache/yaat/cdp.sock'
+Use the JSON \`state\` to guide next steps:
+- \`connected\`: Chrome is reachable — attach using the injected port:
+    agent-browser --session remote-check --cdp "$YAAT_BROWSER_CDP_PORT" tab
+    agent-browser --session remote-check --cdp "$YAAT_BROWSER_CDP_PORT" snapshot -i
+- \`waiting_for_client\`: YAAT is listening, but the user's foreground bridge is not running.
+  Share the \`connectCommand\` from the status JSON (or point them to \`#\` → Browser bridge;
+  it runs strictly in the foreground and exits on \`Ctrl-C\`).
+- \`waiting_for_chrome\`: the client bridge is connected, but Chrome remote debugging is not
+  enabled or approved yet at \`chrome://inspect/#remote-debugging\`.
+- If \`YAAT_BROWSER_BRIDGE_ERROR\` is set instead, the loopback port failed to bind
+  (\`bind_failed\`); report the port/error rather than guessing another port.
+- If none of those env vars are set, \`[browser]\` is \`unconfigured\` in YAAT.
 
-The remote socket must match [browser].socket in YAAT. For TCP forwarding, the bridge
-handles authentication. Never put tokens in CLI arguments. After sleep or a Chrome
-restart, wait for SSH to reconnect and retry discovery at /json/version on the local
-port. Do not silently switch to another browser if the requested connection fails.
+Do not hardcode port \`9222\` or silently switch to another browser if the requested
+connection fails.
 `;
 
 // Pi's skills directory may link directly into the host profile. Register a

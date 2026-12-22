@@ -32,6 +32,7 @@ const RELEASE_ARTIFACTS = [
   "agy-acp-supervisor.mjs",
   "agy-mcp-stdio.mjs",
   "agy-hook.mjs",
+  "browser-bridge.mjs",
 ];
 
 export type DeployPhase =

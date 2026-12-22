@@ -5,12 +5,16 @@ import esbuild from "esbuild";
 const watch = process.argv.includes("--watch");
 const outdir = path.resolve(process.env.YAAT_BUILD_OUT_DIR ?? "../dist");
 const built = new Set();
+const browserBridgeScript = path.resolve(import.meta.dirname, "../scripts/browser-bridge.mjs");
 const releaseMarker = (name) => ({
   name: "release-marker",
   setup(build) {
     build.onEnd(({ errors }) => {
       if (errors.length) built.delete(name);
       else built.add(name);
+      if (name === "server" && !errors.length) {
+        fs.copyFileSync(browserBridgeScript, path.join(outdir, "browser-bridge.mjs"));
+      }
       // Both the server and standalone ESM bundles must be present.
       if (built.size === 3) {
         fs.writeFileSync(path.join(outdir, "ui-release-v1"), "");

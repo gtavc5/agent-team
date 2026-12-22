@@ -548,6 +548,60 @@ describe("static files", () => {
     for (const name of ["linked", "folder", "..%2findex.html", "../index.html"])
       expect((await avatar(name)).status).toBe(404);
   });
+  it("revalidates avatars for GET and HEAD and serves same-size replacements", async () => {
+    const file = path.join(local(), "cache.jpg");
+    const url = "/avatars/cache.jpg";
+    fs.writeFileSync(file, "first");
+    const time = 1700000000.25;
+    fs.utimesSync(file, time, time);
+    const first = await authenticated(url);
+    expect(first.status).toBe(200);
+    expect(text(first)).toBe("first");
+    const etag = first.headers.etag!;
+    const modified = first.headers["last-modified"]!;
+    expect(etag).toMatch(/^W\/"[^"]+"$/);
+    expect(modified).toBe(new Date(time * 1000).toUTCString());
+    const head = await authenticated(url, { method: "HEAD" });
+    expect(head.status).toBe(200);
+    expect(head.headers.etag).toBe(etag);
+    expect(head.body).toHaveLength(0);
+
+    const invalid = await authenticated(url, { headers: { "If-Modified-Since": "2099" } });
+    expect(invalid.status).toBe(200);
+    expect(text(invalid)).toBe("first");
+
+    const validators: RequestOptions[] = [
+      { headers: { "If-None-Match": etag } },
+      { headers: { "If-None-Match": `"other", ${etag.slice(2)}` } },
+      { headers: { "If-None-Match": "*" }, method: "HEAD" },
+      { headers: { "If-Modified-Since": modified } },
+      { headers: { "If-Modified-Since": "Tuesday, 14-Nov-23 22:13:20 GMT" } },
+      { headers: { "If-Modified-Since": "Tue Nov 14 22:13:21 2023" } },
+    ];
+    for (const options of validators) {
+      const cached = await authenticated(url, options);
+      expect(cached.status).toBe(304);
+      expect(cached.body).toHaveLength(0);
+      expect(cached.headers).toMatchObject({
+        etag,
+        "last-modified": modified,
+        "cache-control": "private, no-cache",
+        "content-security-policy": "sandbox",
+        "x-content-type-options": "nosniff",
+      });
+    }
+
+    fs.writeFileSync(file, "later");
+    fs.utimesSync(file, time, time + 0.5);
+    const changed = await authenticated(url, {
+      headers: { "If-None-Match": etag, "If-Modified-Since": modified },
+    });
+    expect(changed.status).toBe(200);
+    expect(text(changed)).toBe("later");
+    expect(changed.headers.etag).toBeDefined();
+    expect(changed.headers.etag).not.toBe(etag);
+  });
+
   it("serves absolute-form requests for bundled avatars", async () => {
     expect(text(await avatarRequest(`http://127.0.0.1:${port}/avatars/absolute.png`))).toBe(
       "absolute",

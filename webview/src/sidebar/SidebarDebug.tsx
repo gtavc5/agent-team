@@ -3,6 +3,7 @@ import type { SystemStatus } from "../domain/client";
 import { formatBytes } from "../ui/format";
 import { Icon } from "../ui/Icon";
 import { VoiceSettings } from "./VoiceSettings";
+import { BrowserBridgeStatus } from "./BrowserBridgeStatus";
 import { Previews } from "./Previews";
 import { Appearance } from "./Appearance";
 import { SidebarDisclosure } from "./SidebarDisclosure";
@@ -278,6 +279,7 @@ export function SidebarDebug({
       >
         <Previews sidebarOpen={sidebarOpen} />
         <VoiceSettings sidebarOpen={sidebarOpen} />
+        <BrowserBridgeStatus connected={connected} sidebarOpen={sidebarOpen} />
         <button
           type="button"
           className="sidebar-debug-action sidebar-debug-test"

@@ -104,7 +104,7 @@ it("advertises managed agents below user definitions, without changing host sett
     scout: { model: "openai-codex/gpt-6.3-astra", thinking: "low" },
     worker: { model: "openai-codex/gpt-6.2-sol", thinking: "medium" },
     reviewer: { model: "deepseek/deepseek-flash", thinking: "high" },
-    researcher: { model: "antigravity-acp/gemini-4-hydrogen", thinking: "xhigh" },
+    researcher: { model: "antigravity-acp/gemini-helium", thinking: "xhigh" },
   };
   const allPresets = Object.values(presetDefaults).map(({ model }) => model);
   const prepare = (piWebResearch?: boolean | "auto", piPresetModels?: string[]) => {
@@ -120,7 +120,7 @@ it("advertises managed agents below user definitions, without changing host sett
   };
   const subagents = { ...host.subagents, agentOverrides: baseOverrides };
   expect(prepare().subagents).toEqual(subagents);
-  expect(prepare(true, ["google-ai-ultra/gemini-4-hydrogen"]).subagents.agentOverrides).toEqual(
+  expect(prepare(true, ["other-provider/gemini-helium"]).subagents.agentOverrides).toEqual(
     baseOverrides,
   );
   const dir = fs.realpathSync(path.resolve(__dirname, "../../../dist/managed-agents"));

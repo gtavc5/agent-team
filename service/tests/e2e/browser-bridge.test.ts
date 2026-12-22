@@ -6,12 +6,13 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { chromium } from "playwright";
 import { it, expect, onTestFinished } from "vitest";
+import type { BrowserBridgeStatus } from "../../../shared/browser-bridge";
 import {
   createBridgeServer,
   readDevToolsActivePort,
   socketProbe,
 } from "../../../scripts/browser-bridge.mjs";
-import { startBrowserBridge } from "../../src/server/browser-bridge";
+import { BrowserBridgeController, startBrowserBridge } from "../../src/server/browser-bridge";
 import { loopbackRequest } from "../unit/helpers/loopback-request";
 import { testDirectory } from "../unit/helpers/temp-directory";
 
@@ -122,3 +123,53 @@ it.skipIf(process.platform === "win32")(
     expect(lstatSync(file).isFile()).toBe(true);
   },
 );
+
+it("transitions BrowserBridgeController through waiting_for_client, waiting_for_chrome, connected, and back with real Chromium", async () => {
+  const userDataDir = testDirectory("cdp-states-");
+  const token = randomUUID();
+  const reserved = createServer();
+  reserved.listen(0, "127.0.0.1");
+  await once(reserved, "listening");
+  const upstreamPort = (reserved.address() as { port: number }).port;
+  await new Promise<void>((resolve) => reserved.close(() => resolve()));
+
+  const controller = new BrowserBridgeController({
+    port: 0,
+    ssh_host: "yaat-box",
+    ws_endpoint: `ws://127.0.0.1:${upstreamPort}/cdp`,
+    token,
+  });
+  await controller.start();
+  onTestFinished(() => controller.close());
+
+  const { YAAT_BROWSER_BRIDGE_STATUS_URL: statusUrl, YAAT_BROWSER_CDP_PORT: cdpPort } =
+    controller.sessionEnv();
+  expect(statusUrl).toBe(`http://127.0.0.1:${cdpPort}/yaat/status`);
+
+  // 1. Before client bridge starts -> waiting_for_client
+  expect((await controller.status()).state).toBe("waiting_for_client");
+
+  // 2. Client bridge starts, Chromium not launched -> waiting_for_chrome
+  const bridge = createBridgeServer({ userDataDir, token });
+  await bridge.listen(upstreamPort);
+  onTestFinished(() => bridge.close());
+  expect((await controller.status()).state).toBe("waiting_for_chrome");
+
+  // 3. Real Chromium launches -> connected via both controller and loopback /yaat/status
+  const context = await chromium.launchPersistentContext(userDataDir, {
+    args: ["--remote-debugging-port=0"],
+  });
+  try {
+    const live = (await (await fetch(statusUrl)).json()) as BrowserBridgeStatus;
+    expect(live).toMatchObject({
+      state: "connected",
+      port: Number(cdpPort),
+      chrome: { browser: "Chrome (YAAT bridge)", protocolVersion: "1.3" },
+    });
+  } finally {
+    await context.close();
+  }
+
+  // 4. Chromium closes -> returns to waiting_for_chrome (even if DevToolsActivePort lingers)
+  expect((await controller.status()).state).toBe("waiting_for_chrome");
+}, 30000);

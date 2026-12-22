@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { Sidebar } from "../src/sidebar/Sidebar";
 import { flushEffects } from "./helpers/appTestKit";
@@ -216,3 +216,134 @@ it.each(["success", "failure"])(
     expect(status()).toBe("Snapshot saved");
   },
 );
+
+it("renders all five browser bridge states, copyable foreground one-liner, download link, and refresh", async () => {
+  const states = [
+    {
+      state: "unconfigured",
+      configured: false,
+      detail: "No [browser] section configured in config.toml.",
+      nextStep: "Add [browser] to config.toml and restart YAAT.",
+      scriptPath: "api/browser-bridge/script",
+      checkedAt: "2026-12-22T05:00:00.000Z",
+    },
+    {
+      state: "bind_failed",
+      configured: true,
+      configuredPort: 9223,
+      transport: "socket",
+      socket: "/home/user/.cache/yaat/cdp.sock",
+      bindError: { code: "EADDRINUSE", message: "Port 9223 is already in use on 127.0.0.1" },
+      detail: "Failed to bind loopback port 9223 (EADDRINUSE).",
+      nextStep: "Free port 9223 or change [browser].port in config.toml.",
+      connectCommand:
+        "ssh devbox 'cat /opt/yaat/dist/browser-bridge.mjs' | node --input-type=module - --ssh devbox --remote-socket /home/user/.cache/yaat/cdp.sock",
+      scriptPath: "api/browser-bridge/script",
+      checkedAt: "2026-12-22T05:00:01.000Z",
+    },
+    {
+      state: "waiting_for_client",
+      configured: true,
+      configuredPort: 9223,
+      port: 9223,
+      cdpUrl: "http://127.0.0.1:9223",
+      transport: "socket",
+      socket: "/home/user/.cache/yaat/cdp.sock",
+      detail: "Waiting for client bridge.",
+      nextStep: "Run the foreground connect command on the Chrome machine (press Ctrl-C to stop).",
+      connectCommand:
+        "ssh devbox 'cat /opt/yaat/dist/browser-bridge.mjs' | node --input-type=module - --ssh devbox --remote-socket /home/user/.cache/yaat/cdp.sock",
+      scriptPath: "api/browser-bridge/script",
+      checkedAt: "2026-12-22T05:00:02.000Z",
+    },
+    {
+      state: "waiting_for_chrome",
+      configured: true,
+      configuredPort: 9223,
+      port: 9223,
+      cdpUrl: "http://127.0.0.1:9223",
+      transport: "socket",
+      detail: "Client bridge connected, waiting for Chrome remote debugging.",
+      nextStep: "Open Chrome and enable chrome://inspect/#remote-debugging.",
+      connectCommand:
+        "ssh devbox 'cat /opt/yaat/dist/browser-bridge.mjs' | node --input-type=module - --ssh devbox --remote-socket /home/user/.cache/yaat/cdp.sock",
+      scriptPath: "api/browser-bridge/script",
+      checkedAt: "2026-12-22T05:00:03.000Z",
+    },
+    {
+      state: "connected",
+      configured: true,
+      configuredPort: 9223,
+      port: 9223,
+      cdpUrl: "http://127.0.0.1:9223",
+      transport: "socket",
+      detail: "Chrome reachable on 127.0.0.1:9223.",
+      chrome: { browser: "Chrome (YAAT bridge)", protocolVersion: "1.3" },
+      connectCommand:
+        "ssh devbox 'cat /opt/yaat/dist/browser-bridge.mjs' | node --input-type=module - --ssh devbox --remote-socket /home/user/.cache/yaat/cdp.sock",
+      scriptPath: "api/browser-bridge/script",
+      checkedAt: "2026-12-22T05:00:04.000Z",
+    },
+  ] as const;
+
+  let index = 0;
+  const fetch = vi.fn((url: string) => {
+    if (url === "api/diagnostics") return Promise.resolve(healthResponse());
+    if (url === "api/browser-bridge/status") {
+      const payload = states[Math.min(index++, states.length - 1)];
+      return Promise.resolve(Response.json(payload));
+    }
+    return Promise.reject(new Error(`Unexpected request: ${url}`));
+  });
+  vi.stubGlobal("fetch", fetch);
+  vi.stubGlobal(
+    "IntersectionObserver",
+    class {
+      observe() {}
+      disconnect() {}
+    },
+  );
+
+  await openSidebar();
+  // Popover stays lazy: no bridge probe while closed.
+  expect(fetch.mock.calls.map(([url]) => url)).toEqual(["api/diagnostics"]);
+
+  click(debug);
+  const trigger = button("Browser bridge");
+  const panelId = trigger.getAttribute("popovertarget");
+  expect(panelId).toBeTruthy();
+  const panel = document.getElementById(panelId!)!;
+  await flushEffects(() => {
+    const toggle = new Event("toggle");
+    Object.defineProperty(toggle, "newState", { value: "open" });
+    panel.dispatchEvent(toggle);
+  });
+
+  const popoverButton = (name: string) => screen.getByRole("button", { name, hidden: true });
+  // 1. unconfigured (wait for the lazy BrowserBridgePanel chunk + status probe)
+  await waitFor(() => expect(panel.textContent).toContain("Unconfigured"));
+  expect(panel.querySelector("a[download='browser-bridge.mjs']")?.getAttribute("href")).toBe(
+    "api/browser-bridge/script",
+  );
+
+  // 2. bind_failed
+  await flushEffects(() => fireEvent.click(popoverButton("Refresh browser bridge status")));
+  expect(panel.textContent).toContain("Bind failed");
+  expect(panel.textContent).toContain("EADDRINUSE");
+  expect(panel.textContent).toContain("Foreground connect (Ctrl-C to stop)");
+  expect(popoverButton("Copy connect command")).toBeTruthy();
+
+  // 3. waiting_for_client
+  await flushEffects(() => fireEvent.click(popoverButton("Refresh browser bridge status")));
+  expect(panel.textContent).toContain("Waiting for client");
+  expect(panel.textContent).toContain("127.0.0.1:9223 (socket)");
+
+  // 4. waiting_for_chrome
+  await flushEffects(() => fireEvent.click(popoverButton("Refresh browser bridge status")));
+  expect(panel.textContent).toContain("Waiting for Chrome");
+
+  // 5. connected
+  await flushEffects(() => fireEvent.click(popoverButton("Refresh browser bridge status")));
+  expect(panel.textContent).toContain("Connected");
+  expect(panel.textContent).toContain("Chrome reachable on 127.0.0.1:9223.");
+});

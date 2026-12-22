@@ -17,6 +17,7 @@ import { attachments, dispatchAttempt, persistedInput, verifySessionHeader } fro
 import { compactionEntries, completedCompaction } from "./pi-compaction";
 import { futureReset } from "../quota/reset";
 import { applyNonInteractiveGitEnv } from "./git-env";
+import { applyBrowserBridgeEnv } from "./browser-env";
 import { PI_CAPABILITIES, type BoundarySteer, type SessionEventMeta } from "./handle";
 import { HostSessionBase } from "./session-base";
 import { PanelBridge } from "./panel-bridge";
@@ -53,6 +54,7 @@ export interface PiSessionOptions extends Pick<host.SessionConfig, "piBinary" | 
   rpcFactory?: (options: PiRpcSpawnOptions) => PiRpcClient;
   recordUsage?: UsageRecorder["recordUsage"];
   env?: NodeJS.ProcessEnv;
+  sessionEnv?: () => Record<string, string>;
   catalogOnly?: boolean;
   readyTimeoutMs?: number;
   interruptTimeoutMs?: number;
@@ -741,6 +743,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
         YAAT_PANEL_PORT: String(port),
         ...(this.childRoot ? { YAAT_PI_SUBAGENTS_ROOT: this.childRoot } : undefined),
       });
+      applyBrowserBridgeEnv(env, options.catalogOnly ? undefined : options.sessionEnv?.());
       if (!this.childRoot) delete env.YAAT_PI_SUBAGENTS_ROOT;
       if (c.readOnly) env.YAAT_READ_ONLY = "1";
       else delete env.YAAT_READ_ONLY;

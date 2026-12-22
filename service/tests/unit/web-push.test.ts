@@ -136,7 +136,7 @@ it("authenticates push, reloads persisted store and prunes only gone endpoints",
     expect(wire.headers).toMatchObject({
       "Content-Encoding": "aes128gcm",
       TTL: "300",
-      Urgency: "normal",
+      Urgency: "high",
     });
     expect(decrypt(wire)).toEqual({ body: "Test notification", trigger: "test", test: true });
     const [, jwt, k] = /^vapid t=(.*), k=(.*)$/.exec(wire.headers.Authorization)!;

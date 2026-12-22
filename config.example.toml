@@ -154,15 +154,20 @@ advertise = ["scout", "worker", "reviewer", "oracle"]
 # [browser] — Optional remote Chrome (restart required)
 # Only enable on trusted single-user machines. Local processes can control
 # the attached profile via the unauthenticated loopback port.
-# On the Chrome machine, enable chrome://inspect/#remote-debugging and run
-# node scripts/browser-bridge.mjs --ssh devbox --remote-socket '~/.cache/yaat/cdp.sock'
-# Socket recovery requires node on the remote SSH PATH.
-# On the YAAT machine, use agent-browser --session check --cdp 9222 tab.
+# Default port 9223 avoids colliding with local Chrome DevTools (9222).
+# Keep the client bridge foreground on-demand (press Ctrl-C to stop).
+# Copy the ready-to-paste connect command from # -> Browser bridge in the UI
+# (or GET /api/browser-bridge/status). Socket recovery requires node on the
+# remote SSH PATH.
+# Agents receive YAAT_BROWSER_CDP_PORT, YAAT_BROWSER_CDP_URL, and
+# YAAT_BROWSER_BRIDGE_STATUS_URL automatically when the bridge is bound.
 # ---------------------------------------------------------------------------
 # [browser]
-# port = 9222
+# port = 9223
+# Optional SSH host alias used in the generated connect one-liner (defaults to hostname).
+# ssh_host = "devbox"
 # socket = "~/.cache/yaat/cdp.sock"
-# For TCP, replace socket with BOTH settings below. Start the script with
+# For TCP, replace socket with BOTH settings below. Start the bridge with
 # --remote-port 19222 instead of --remote-socket and set YAAT_BROWSER_TOKEN
 # privately on the Chrome machine. Non-loopback endpoints require wss://.
 # ws_endpoint = "ws://127.0.0.1:19222/cdp"

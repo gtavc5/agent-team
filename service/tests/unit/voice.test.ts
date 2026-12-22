@@ -180,9 +180,12 @@ test("Gemini and Qwen send one audio request each and keep credentials out of UR
   expect(JSON.parse((await send("gemini", gemini)).body.toString())).toEqual({ text: "VoiceBar" });
   expect(JSON.parse((await send("qwen", qwen)).body.toString())).toEqual({ text: "VoiceBar" });
   expect(calls.map((c) => c.url)).toEqual([
-    "/v1beta/models/gemini-3.5-flash-lite:generateContent",
+    "/v1beta/models/gemini-3.8-flash:generateContent",
     "/compatible-mode/v1/chat/completions",
   ]);
+  expect(JSON.parse(calls[0].body.toString())).toMatchObject({
+    generationConfig: { thinkingConfig: { thinkingLevel: "low" } },
+  });
   expect(calls[0].headers["x-goog-api-key"]).toBe(gemini);
   expect(calls[1].headers.authorization).toBe("Bearer " + qwen);
   expect(calls[1].body.toString()).toContain("qwen3-asr-flash");
@@ -249,8 +252,15 @@ test("dictation sends structured vocabulary and bounded recent turns, redacting 
   workspace.setMessages([
     { ...row, content: "BeforeClear" },
     { ...row, id: "2", kind: "system", systemKind: "context_cleared", content: "clear" },
-    { ...row, id: "3", kind: "user", content: "SharedVocabulary " + privateTerms },
-    { ...row, id: "4", content: "`KB` `0600` ".repeat(20) + "Laffey VoiceBar" },
+    {
+      ...row,
+      id: "3",
+      kind: "user",
+      content:
+        "SharedVocabulary snapshot-2026-12-22.json f9c472e6-427a-4650-ad48-e87c1962b4cf " +
+        privateTerms,
+    },
+    { ...row, id: "4", content: "`KB` `0600` ".repeat(20) + "Laffey VoiceBar issue worktree" },
   ]);
   const upload = async (excerpt: string) =>
     loopbackRequest(port, "/api/transcribe?ws=ws&vendor=gemini", {
@@ -277,12 +287,54 @@ test("dictation sends structured vocabulary and bounded recent turns, redacting 
   expect(context).toMatch(
     /Agents: Reader[\s\S]+Presets: CustomPreset[\s\S]+Codex[\s\S]+Terms: .*Laffey/,
   );
-  expect(context.match(/Terms:.*/)?.[0]).not.toMatch(/KB|0600/);
+  const termsLine = context.match(/Terms:.*/)?.[0] ?? "";
+  expect(termsLine).toContain("issue");
+  expect(termsLine).toContain("worktree");
+  expect(termsLine).not.toMatch(/KB|0600|snapshot-2026|f9c472e6/);
   expect(request.systemInstruction.parts[0].text).toMatch(/stutter|filler/i);
   for (const invalid of ["invalid!", Buffer.from("x".repeat(1537)).toString("base64")]) {
     await upload(invalid);
     expect(calls.at(-1)!.body.toString()).not.toContain("Draft:");
   }
+});
+
+test("DeepSeek gets deeper head+tail history while Gemini stays compact at 4 turns", async () => {
+  const key = randomUUID();
+  const { send, auth, calls, workspace } = await loopback(
+    { body: { text: "issue", duration_ms: 500 } },
+    { body: { choices: [{ message: { content: "issue" } }] } },
+    { body: { candidates: [{ content: { parts: [{ text: "issue" }] } }] } },
+  );
+  auth({ deepseek: { type: "api_key", key } });
+  const baseMsg = workspace.messages[0];
+  workspace.setMessages(
+    Array.from({ length: 10 }, (_, idx) => ({
+      ...baseMsg,
+      id: `m${idx}`,
+      content: `HEAD_MARKER_${idx} ` + "filler ".repeat(80) + `TAIL_MARKER_${idx}`,
+      timestamp: idx + 1,
+    })),
+  );
+  await send("deepseek");
+  await send("gemini", randomUUID());
+
+  const dsBody = JSON.parse(calls[1].body.toString()) as {
+    messages: { content: string }[];
+  };
+  const dsPayload = JSON.parse(dsBody.messages[1].content) as { context: string };
+  expect(dsBody.messages[0].content).toContain("严禁翻译");
+  expect(dsPayload.context).toContain("HEAD_MARKER_0");
+  expect(dsPayload.context).toContain("TAIL_MARKER_0");
+  expect(dsPayload.context).toContain("HEAD_MARKER_9");
+  expect(dsPayload.context).toContain("TAIL_MARKER_9");
+
+  const gemBody = JSON.parse(calls[2].body.toString()) as {
+    contents: { parts: { text: string }[] }[];
+  };
+  const gemContext = gemBody.contents[0].parts[1].text;
+  expect(gemContext).not.toContain("TAIL_MARKER_5");
+  expect(gemContext).toContain("TAIL_MARKER_6");
+  expect(gemContext).toContain("TAIL_MARKER_9");
 });
 
 test("disconnecting after upload closes the in-flight provider request", async () => {

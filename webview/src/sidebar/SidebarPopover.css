@@ -1,4 +1,10 @@
-:is(.appearance-popover, .previews-popover, .voice-settings, .quota-popover) {
+:is(
+  .appearance-popover,
+  .previews-popover,
+  .voice-settings,
+  .browser-bridge-popover,
+  .quota-popover
+) {
   --edge: calc(var(--float-inset) + 6px);
   --top: calc(var(--float-inset) + 34px + env(safe-area-inset-top));
   position: fixed;
@@ -44,7 +50,13 @@
   }
 }
 @media (max-width: 768px), (max-height: 500px) {
-  :is(.appearance-popover, .previews-popover, .voice-settings, .quota-popover) {
+  :is(
+    .appearance-popover,
+    .previews-popover,
+    .voice-settings,
+    .browser-bridge-popover,
+    .quota-popover
+  ) {
     --edge: var(--space-4);
     --top: calc(var(--float-inset) + 54px + env(safe-area-inset-top));
     width: min(
@@ -53,7 +65,7 @@
     );
   }
 }
-:is(.previews-popover, .voice-settings) {
+:is(.previews-popover, .voice-settings, .browser-bridge-popover) {
   --top: calc(var(--float-inset) + 68px + env(safe-area-inset-top));
   gap: var(--space-1);
 }
@@ -96,7 +108,7 @@
   }
 }
 @media (max-width: 768px), (max-height: 500px) {
-  :is(.previews-popover, .voice-settings) {
+  :is(.previews-popover, .voice-settings, .browser-bridge-popover) {
     --top: calc(var(--float-inset) + 92px + env(safe-area-inset-top));
   }
 }

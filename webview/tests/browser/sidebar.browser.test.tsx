@@ -1133,3 +1133,58 @@ it("reveals the active loose archive on entry and respects an explicit fold", as
   receive({ type: "workspace_updated", workspace: { ...old, lastMessageAt: Date.now() } });
   expect(row(old.name)).toBeUndefined();
 });
+
+it("renders the browser bridge popover without overflow and with hittable framed controls across themes", async () => {
+  const bridgePayload = {
+    state: "waiting_for_client",
+    configured: true,
+    configuredPort: 9223,
+    port: 9223,
+    cdpUrl: "http://127.0.0.1:9223",
+    transport: "socket",
+    socket: "/Users/alice/.cache/yaat/cdp.sock",
+    detail:
+      "Waiting for client bridge (socket /Users/alice/.cache/yaat/cdp.sock is not reachable).",
+    nextStep: "Run the foreground connect command on the Chrome machine (press Ctrl-C to stop).",
+    connectCommand:
+      "ssh devbox 'cat /opt/yaat/dist/browser-bridge.mjs' | node --input-type=module - --ssh devbox --remote-socket /Users/alice/.cache/yaat/cdp.sock",
+    scriptPath: "api/browser-bridge/script",
+    checkedAt: "2026-12-22T05:00:00.000Z",
+  };
+  for (const [width, height, theme] of [
+    [1280, 800, "light"],
+    [1280, 800, "dark"],
+    [390, 844, "dark"],
+  ] as const) {
+    cleanupSocketApp();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        if (url === "api/browser-bridge/status")
+          return Promise.resolve(Response.json(bridgePayload));
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ issues: [] }) });
+      }),
+    );
+    await themedViewport(width, height, theme);
+    const active = teamSession("bridge-room");
+    mountTeam(active.id, [active]);
+    if (width <= 768) {
+      await page.elementLocator(get(".mobile-menu-btn")).click();
+    }
+    await waitForSidebar();
+    await button("Debug tools").click();
+    await button("Browser bridge").click();
+    const popover = get(".browser-bridge-popover");
+    await expect.element(page.getByText("Waiting for client", { exact: true })).toBeVisible();
+    expectNoHorizontalOverflow(1, popover);
+    const copyBtn = popover.querySelector<HTMLElement>(".browser-bridge-copy")!;
+    const refreshBtn = popover.querySelector<HTMLElement>(".browser-bridge-refresh")!;
+    const downloadLink = popover.querySelector<HTMLElement>(".browser-bridge-download")!;
+    expect(isHitTarget(copyBtn)).toBe(true);
+    expect(isHitTarget(refreshBtn)).toBe(true);
+    expect(isHitTarget(downloadLink)).toBe(true);
+    // Framed resting chrome on kept text action (.btn-ghost).
+    expect(parseFloat(getComputedStyle(downloadLink).borderTopWidth)).toBeGreaterThan(0);
+    await userEvent.keyboard("{Escape}");
+  }
+});

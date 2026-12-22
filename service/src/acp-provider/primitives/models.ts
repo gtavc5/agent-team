@@ -78,6 +78,7 @@ export function costRatesFor(modelId: string): Model<typeof API_ID>["cost"] {
   if (base === "gemini-2.5-flash-lite") return FLASH_LITE_RATES;
   if (base === "claude-opus-5-5") return OPUS_55_RATES;
   if (/^(gemini-3\.1-pro|gemini-pro-agent)$/u.test(base)) return PRO_RATES;
+  // Helium has no verified paid-tier rate in the catalog.
   return ZERO_COST;
 }
 
@@ -87,6 +88,12 @@ export const FALLBACK_MODELS: readonly Model<typeof API_ID>[] = [
     low: "gemini-3.8-flash-low",
     medium: "gemini-3.8-flash-medium",
     high: "gemini-3.8-flash-high",
+  }),
+  reasoningModel("gemini-helium", "Gemini Helium", {
+    low: "gemini-helium-low",
+    medium: "gemini-helium-medium",
+    high: "gemini-helium-high",
+    xhigh: "gemini-helium-xhigh",
   }),
   reasoningModel("gemini-4-hydrogen", "Gemini 4 Hydrogen", {
     low: "gemini-4-hydrogen-low",
@@ -207,7 +214,7 @@ export type ModelEffort = "low" | "medium" | "high" | "xhigh";
 /** Antigravity advertises effort-qualified ids (`gemini-3.8-flash-high`) while the
  * server's `model` config option takes only the base id and keeps the tier on a
  * selector of its own, so a qualified id has to be split before it is sent.
- * Gemini 4 Hydrogen and Neon offer an `xhigh` tier. */
+ * Gemini Helium, Gemini 4 Hydrogen and Neon offer an `xhigh` tier. */
 export function splitEffortSuffix(
   modelId: string,
 ): { base: string; effort: ModelEffort } | undefined {
@@ -218,7 +225,10 @@ export function splitEffortSuffix(
 
 function matchesAcpFamily(modelId: string, variant: string): boolean {
   const base = splitEffortSuffix(modelId)?.base ?? modelId;
-  return !base.startsWith("gemini-4-") || (splitEffortSuffix(variant)?.base ?? variant) === base;
+  if (base === "gemini-helium" || base.startsWith("gemini-4-")) {
+    return (splitEffortSuffix(variant)?.base ?? variant) === base;
+  }
+  return true;
 }
 
 export function modelForAcpStream(

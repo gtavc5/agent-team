@@ -103,6 +103,22 @@ function allowed(req) {
   );
 }
 
+function probeChromeTcp(port, timeoutMs = 1_000) {
+  return new Promise((resolve) => {
+    const socket = net.connect({ host: "127.0.0.1", port });
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(ok);
+    };
+    socket.setTimeout(timeoutMs, () => finish(false));
+    socket.once("connect", () => finish(true));
+    socket.once("error", () => finish(false));
+  });
+}
+
 export function createBridgeServer(options = {}) {
   const userDataDir = options.userDataDir ?? defaultChromeUserDataDir(options.channel ?? "stable");
   const token = options.token || "";
@@ -117,34 +133,81 @@ export function createBridgeServer(options = {}) {
   const server = http.createServer((req, res) => {
     const pathname = req.url ?? "/";
     if (pathname === "/healthz") {
-      res.writeHead(200, { "content-type": "text/plain", connection: "close" });
+      res.writeHead(200, {
+        "content-type": "text/plain",
+        "x-yaat-bridge": "1",
+        connection: "close",
+      });
       res.end("ok\n");
       return;
     }
     if (!allowed(req) || !bearerMatches(req.headers.authorization, token)) {
-      res.writeHead(401, { "content-type": "text/plain", connection: "close" });
+      res.writeHead(401, {
+        "content-type": "text/plain",
+        "x-yaat-bridge": "1",
+        connection: "close",
+      });
       res.end("Unauthorized\n");
       return;
     }
     if (pathname === "/json/version" || pathname === "/json/version/") {
+      let target;
       try {
-        readDevToolsActivePort(userDataDir);
-      } catch {
-        res.writeHead(503, { "content-type": "text/plain", connection: "close" });
-        res.end("Chrome debugging unavailable\n");
+        target = readDevToolsActivePort(userDataDir);
+      } catch (err) {
+        res.writeHead(503, {
+          "content-type": "application/json",
+          "x-yaat-bridge": "1",
+          connection: "close",
+        });
+        res.end(
+          JSON.stringify({
+            status: "waiting_for_chrome",
+            reason: "devtools_active_port_missing",
+            message: err instanceof Error ? err.message : "Chrome debugging unavailable",
+          }),
+        );
         return;
       }
-      const host = `127.0.0.1:${boundPort}`;
-      const body = JSON.stringify({
-        Browser: "Chrome (YAAT bridge)",
-        "Protocol-Version": "1.3",
-        webSocketDebuggerUrl: `ws://${host}/cdp`,
+      // Verify the port in DevToolsActivePort is accepting connections so a stale
+      // file after Chrome exits reports waiting_for_chrome instead of connected.
+      void probeChromeTcp(target.port).then((reachable) => {
+        if (res.writableEnded || res.destroyed) return;
+        if (!reachable) {
+          res.writeHead(503, {
+            "content-type": "application/json",
+            "x-yaat-bridge": "1",
+            connection: "close",
+          });
+          res.end(
+            JSON.stringify({
+              status: "waiting_for_chrome",
+              reason: "chrome_port_unreachable",
+              message: `Chrome debugging port 127.0.0.1:${target.port} is not reachable.`,
+            }),
+          );
+          return;
+        }
+        const host = `127.0.0.1:${boundPort}`;
+        const body = JSON.stringify({
+          Browser: "Chrome (YAAT bridge)",
+          "Protocol-Version": "1.3",
+          webSocketDebuggerUrl: `ws://${host}/cdp`,
+        });
+        res.writeHead(200, {
+          "content-type": "application/json",
+          "x-yaat-bridge": "1",
+          connection: "close",
+        });
+        res.end(body);
       });
-      res.writeHead(200, { "content-type": "application/json", connection: "close" });
-      res.end(body);
       return;
     }
-    res.writeHead(404, { "content-type": "text/plain", connection: "close" });
+    res.writeHead(404, {
+      "content-type": "text/plain",
+      "x-yaat-bridge": "1",
+      connection: "close",
+    });
     res.end("Not found\n");
   });
 
@@ -399,6 +462,7 @@ async function runCli() {
 
   console.log(`[browser-bridge] Listening on 127.0.0.1:${boundPort}`);
   console.log(`[browser-bridge] Chrome User Data: ${userDataDir}`);
+  console.log("[browser-bridge] Running in foreground. Press Ctrl-C to stop.");
   try {
     const active = readDevToolsActivePort(userDataDir);
     console.log(`[browser-bridge] Found active Chrome DevTools on 127.0.0.1:${active.port}`);
@@ -410,12 +474,37 @@ async function runCli() {
   let stopping = false;
   let reconnectTimer = null;
 
+  const stopChild = (child) => {
+    if (!child || child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(killTimer);
+        resolve();
+      };
+      child.once("close", done);
+      child.once("error", done);
+      child.kill("SIGTERM");
+      const killTimer = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) {
+          try {
+            child.kill("SIGKILL");
+          } catch {}
+        }
+        done();
+      }, 1_500);
+      killTimer.unref?.();
+    });
+  };
+
   const shutdown = async () => {
     if (stopping) return;
     stopping = true;
     if (reconnectTimer) clearTimeout(reconnectTimer);
-    if (sshChild && sshChild.exitCode === null) sshChild.kill("SIGTERM");
-    await bridge.close();
+    await Promise.allSettled([stopChild(sshChild), bridge.close()]);
+    console.log("[browser-bridge] Stopped.");
     process.exit(0);
   };
   process.on("SIGINT", () => void shutdown());
@@ -469,7 +558,7 @@ async function runCli() {
         ...opts.sshArgs,
         opts.sshHost,
       ],
-      { stdio: "inherit" },
+      { stdio: [process.stdin.isTTY ? "inherit" : "ignore", "inherit", "inherit"] },
     );
     sshChild = child;
     child.on("error", () => console.error("[browser-bridge] Failed to start ssh"));
@@ -488,8 +577,12 @@ async function runCli() {
   connect();
 }
 
+// Support both direct execution (`node scripts/browser-bridge.mjs`) and
+// foreground stdin piping (`ssh host 'cat ...' | node --input-type=module - ...`).
 const isMain =
-  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  process.argv[1] === "-" ||
+  (Boolean(process.argv[1]) &&
+    path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url)));
 
 if (isMain) {
   runCli().catch((err) => {

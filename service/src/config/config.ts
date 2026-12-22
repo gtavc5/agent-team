@@ -220,9 +220,21 @@ function readUsage(value: unknown) {
   return usage;
 }
 
+// Default loopback CDP listener port avoids colliding with a local Chrome
+// instance using DevTools' standard port 9222.
+export const DEFAULT_BROWSER_BRIDGE_PORT = 9223;
+
 const browserSchema = z
   .strictObject({
-    port: z.int().min(1).max(65535).default(9222),
+    port: z.int().min(1).max(65535).default(DEFAULT_BROWSER_BRIDGE_PORT),
+    ssh_host: z
+      .string()
+      .transform((value) => value.trim())
+      .refine(
+        (value) => /^[A-Za-z0-9][A-Za-z0-9._@:-]*$/.test(value),
+        "expected an SSH host name without whitespace or leading dash",
+      )
+      .optional(),
     socket: nonBlankString
       .transform((s) => expandHome(s))
       .refine(isAbsolute, "expected an absolute socket path")

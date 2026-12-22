@@ -32,7 +32,7 @@ import { mirrorScheduleRow } from "../workspace/schedule-handoff";
 import { ScheduleStore } from "../workspace/schedule-store";
 import { Workspace } from "../workspace/workspace";
 import { isDeepStrictEqual } from "node:util";
-import { startBrowserBridge } from "./browser-bridge";
+import { BrowserBridgeController } from "./browser-bridge";
 import { Auth } from "./auth";
 import { AsideHub } from "./aside-hub";
 import { DeployControl, type DeployTarget } from "./deploy-control";
@@ -51,7 +51,7 @@ import { WsClientHub } from "./ws-hub";
 import { WsMessageRouter, fetchRemoteImages, type RemoteImage } from "./ws-router";
 
 export class Server {
-  private browserBridge?: Awaited<ReturnType<typeof startBrowserBridge>>;
+  private readonly browserBridge: BrowserBridgeController;
   private httpServer: http.Server;
   // The port it listens on, once it does: the one the system chose for 0.
   readonly listening: Promise<number>;
@@ -105,6 +105,7 @@ export class Server {
     const layout = yaatLayout(baseDir);
     if (deployTarget) assertDeploySocketPath(yaatLayout(deployTarget.baseDir).deploySocketFile);
     this.config = loadConfig(baseDir);
+    this.browserBridge = new BrowserBridgeController(this.config.browser, { repoDir });
     initializePrivateStorage(layout);
     this.baseDir = baseDir;
     this.uploadsDir = layout.uploadsDir;
@@ -283,7 +284,10 @@ export class Server {
           backendCleanup: this.hostRegistry
             .getAll()
             .reduce((n, host) => n + (host.pendingCleanup ?? 0), 0),
-          probes: (this.catalog.checkingAuth ? 1 : 0) + (this.quotaService.inFlight ? 1 : 0),
+          probes:
+            (this.catalog.checkingAuth ? 1 : 0) +
+            (this.quotaService.inFlight ? 1 : 0) +
+            (this.quotaService.agyUpdateInFlight ? 1 : 0),
           retries: this.retries.pendingCount,
           shutdown: this.closing ? 1 : 0,
         }),
@@ -320,6 +324,7 @@ export class Server {
           const probes = [
             ...(this.catalog.checkingAuth ? ["Auth check in progress"] : []),
             ...(this.quotaService.inFlight ? ["Quota refresh in progress"] : []),
+            ...(this.quotaService.agyUpdateInFlight ? ["agy update in progress"] : []),
           ];
           if (probes.length) details.probes = probes;
           return details;
@@ -345,7 +350,10 @@ export class Server {
           this.modelDiscoverySnapshot(),
           process.env,
           this.ccpaProxy?.health() ?? null,
+          process.platform,
+          this.browserBridge.diagnosticsSummary(),
         ),
+      browserBridge: this.browserBridge,
       telemetry: this.telemetry,
       push: this.push,
       contextWindowsOf: (id) => {
@@ -396,13 +404,19 @@ export class Server {
     void restoring.then(
       () => {
         for (const w of this.registry.roots()) this.workspaceHub.wakeDueSchedules(w);
+        this.quotaService.maybeUpdateAgy();
       },
       () => {},
     );
     // The search index catches up with the history in the background.
     this.residency.searchIndex.changed();
+    let lastAgyUpdatePollAt = Date.now();
     this.statusTimer = setInterval(() => {
       this.quotaService.geminiPools.expire(Date.now());
+      if (!this.closing && this.restored && Date.now() - lastAgyUpdatePollAt >= 15 * 60_000) {
+        lastAgyUpdatePollAt = Date.now();
+        this.quotaService.maybeUpdateAgy();
+      }
       this.broadcastSystemStatus();
     }, 3000);
     this.branchTimer = setInterval(() => {
@@ -429,16 +443,7 @@ export class Server {
   }
 
   private async startBridge(): Promise<void> {
-    const { browser } = this.config;
-    if (!browser) return;
-    try {
-      this.browserBridge = await startBrowserBridge(browser);
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      console.warn(
-        `[browser] bridge unavailable on port ${browser.port}: ${code ?? "startup failed"}`,
-      );
-    }
+    await this.browserBridge.start();
   }
 
   private async startRuntime(sharedPort: boolean): Promise<void> {
@@ -482,6 +487,7 @@ export class Server {
           },
           () => this.ccpaProxy,
           this.backendLifecycle,
+          () => this.browserBridge.sessionEnv(),
         ),
       );
     }
@@ -744,11 +750,11 @@ export class Server {
     this.catalog.close();
     this.projects.recovery.close();
     this.telemetry.close();
-    this.quota.stop();
+    await this.quotaService.close();
     const retiring = this.deploy?.close();
     if (retiring) await retiring;
     await this.listening.catch(() => undefined);
-    await this.browserBridge?.close();
+    await this.browserBridge.close();
     this.wsHub.stopHeartbeat();
     this.projects.close();
     fs.unwatchFile(yaatLayout(this.baseDir).configFile);

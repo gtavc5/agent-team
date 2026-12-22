@@ -29,6 +29,7 @@ import { usageView } from "../usage/service";
 import { PushStore, SubscriptionLimit } from "../push/store";
 import { InvalidSubscription } from "../push/transport";
 import type { Auth } from "./auth";
+import type { BrowserBridgeStatus } from "../../../shared/browser-bridge";
 import { formatReport, type RuntimeReport } from "./diagnostics";
 import { NotRegularFile, readFileView, resolveFilePath } from "../repo/files";
 import { changes, localChanges, fileDiff, NotARepository } from "../repo/diff";
@@ -72,6 +73,10 @@ interface HttpOptions {
   projectOf?: (projectId: string) => ProjectPaths | undefined;
   notesOf?: (workspaceId: string) => string | undefined;
   diagnostics?: () => RuntimeReport;
+  browserBridge?: {
+    status: () => Promise<BrowserBridgeStatus>;
+    scriptFile: () => string | null;
+  };
   telemetry?: TelemetryStore;
   push?: PushStore;
   contextWindowsOf?: (workspaceId: string) => Record<string, number> | undefined;
@@ -314,6 +319,26 @@ export class HttpHandler {
         }
       }
 
+      if (pathname === "/api/browser-bridge/status" && this.options.browserBridge) {
+        if (req.method !== "GET") return json(res, 405, { error: "Expected GET" });
+        return json(res, 200, await this.options.browserBridge.status());
+      }
+      if (pathname === "/api/browser-bridge/script" && this.options.browserBridge) {
+        if (req.method !== "GET") return json(res, 405, { error: "Expected GET" });
+        const scriptFile = this.options.browserBridge.scriptFile();
+        if (!scriptFile) return json(res, 404, { error: "Browser bridge script unavailable" });
+        const source = await fs.promises.readFile(scriptFile, "utf8");
+        res.writeHead(200, {
+          "Content-Type": "text/javascript; charset=utf-8",
+          "Content-Disposition": contentDisposition("attachment", "browser-bridge.mjs"),
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+          "Content-Security-Policy": "sandbox",
+        });
+        res.end(source);
+        return;
+      }
+
       if (req.method === "GET" && pathname === "/api/diagnostics" && this.options.diagnostics) {
         const report = this.options.diagnostics();
         if (url.searchParams.get("format") === "text") {
@@ -353,7 +378,7 @@ export class HttpHandler {
           name === ".."
         )
           return notFound(res);
-        return this.serveAvatar(name, res, (preview?.release ?? this.assets.release())?.dir);
+        return this.serveAvatar(name, req, res, (preview?.release ?? this.assets.release())?.dir);
       }
 
       if (!pathname.startsWith("/uploads/")) {
@@ -418,7 +443,12 @@ export class HttpHandler {
     json(res, 200, { ok: true });
   }
 
-  private serveAvatar(name: string, res: http.ServerResponse, webDir?: string): void {
+  private serveAvatar(
+    name: string,
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    webDir?: string,
+  ): void {
     const platform = process.platform;
     for (const base of [this.options.baseDir, webDir]) {
       if (!base) continue;
@@ -452,26 +482,31 @@ export class HttpHandler {
           continue;
         throw e;
       }
-      let confined = false;
+      let streaming = false;
       try {
-        confined = isConfinedAvatar(fd, file, platform);
-      } catch (e) {
-        fs.closeSync(fd);
-        throw e;
+        if (!isConfinedAvatar(fd, file, platform)) continue;
+        const stat = fs.fstatSync(fd);
+        const tag = `"${stat.size}-${stat.mtimeMs}"`;
+        res.setHeader(
+          "Content-Type",
+          MIME[path.extname(name).toLowerCase()] ?? "application/octet-stream",
+        );
+        res.setHeader("Cache-Control", "private, no-cache");
+        res.setHeader("X-Content-Type-Options", "nosniff");
+        res.setHeader("Content-Security-Policy", "sandbox");
+        res.setHeader("ETag", `W/${tag}`);
+        res.setHeader("Last-Modified", stat.mtime.toUTCString());
+        if (avatarNotModified(req, tag, stat.mtimeMs)) res.statusCode = 304;
+        if (res.statusCode === 304 || req.method === "HEAD") {
+          res.end();
+          return;
+        }
+        pipeline(fs.createReadStream(file, { fd }), res, () => {});
+        streaming = true;
+        return;
+      } finally {
+        if (!streaming) fs.closeSync(fd);
       }
-      if (!confined) {
-        fs.closeSync(fd);
-        continue;
-      }
-      res.setHeader(
-        "Content-Type",
-        MIME[path.extname(name).toLowerCase()] ?? "application/octet-stream",
-      );
-      res.setHeader("Cache-Control", "private, no-cache");
-      res.setHeader("X-Content-Type-Options", "nosniff");
-      res.setHeader("Content-Security-Policy", "sandbox");
-      pipeline(fs.createReadStream(file, { fd }), res, () => {});
-      return;
     }
     notFound(res);
   }
@@ -801,6 +836,29 @@ async function receiveTelemetry(
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function avatarNotModified(req: http.IncomingMessage, tag: string, mtimeMs: number): boolean {
+  if (req.method !== "GET" && req.method !== "HEAD") return false;
+  const match = req.headers["if-none-match"];
+  if (match !== undefined) {
+    return (
+      match.trim() === "*" ||
+      match.split(",").some((value) => value.trim().replace(/^W\//, "") === tag)
+    );
+  }
+  const since = req.headers["if-modified-since"];
+  if (!since) return false;
+  // Date.parse also accepts bare years. Limit validators to HTTP dates, including
+  // the obsolete RFC 850 and asctime forms (the latter is implicitly GMT).
+  const asctime = /^[A-Z][a-z]{2} [A-Z][a-z]{2} [ \d]\d \d{2}:\d{2}:\d{2} \d{4}$/.test(since);
+  const date = new Date(asctime ? since + " GMT" : since);
+  if (!(date.getTime() >= Math.floor(mtimeMs / 1000) * 1000)) return false;
+  return (
+    asctime ||
+    date.toUTCString() === since ||
+    /^[A-Z][a-z]+, \d{2}-[A-Z][a-z]{2}-\d{2} \d{2}:\d{2}:\d{2} GMT$/.test(since)
+  );
 }
 
 function isConfinedAvatar(fd: number, file: string, platform: NodeJS.Platform): boolean {

@@ -10,7 +10,7 @@ import { oauthAdapters, type OAuthQuotaContext } from "../quota/oauth";
 import { QuotaAdapterRegistry } from "../quota/registry";
 import { NATIVE_CODEX, providerId, unavailable } from "../quota/schema";
 import { ACP, ACP_PREPARE_STEP } from "../acp-provider/primitives/constants";
-import { inspectAcpRuntime } from "../acp-provider/agy";
+import { type AgyUpdater, inspectAcpRuntime } from "../acp-provider/agy";
 import type { LocalHost } from "../session/host";
 import { AcpQuotaSource, normalizeAcpSnapshot } from "./acp-quota-source";
 import { CodexQuotaSource } from "./native-codex-quota";
@@ -25,6 +25,7 @@ export interface ServerQuotaServiceDeps {
   hasClients: () => boolean;
   piHomeDir?: string;
   hostPiAgentDir?: string;
+  agyUpdater?: AgyUpdater;
   broadcastQuota: (quota: ReturnType<ServerQuotaService["state"]>) => void;
 }
 
@@ -46,7 +47,11 @@ export class ServerQuotaService {
       changed: () => deps.broadcastQuota(this.state()),
     });
     this.codexQuota = new CodexQuotaSource(deps.hasCodexQuota);
-    this.acpQuota = new AcpQuotaSource(deps.hasAcpQuota ?? (() => false));
+    this.acpQuota = new AcpQuotaSource(
+      deps.hasAcpQuota ?? (() => false),
+      undefined,
+      deps.agyUpdater,
+    );
     this.oauthStore = new PiOAuthCredentialStore({
       piHomeDir: deps.piHomeDir,
       hostPiAgentDir: deps.hostPiAgentDir,
@@ -65,8 +70,22 @@ export class ServerQuotaService {
     return this.monitor.inFlight || this.oauthStore.inFlight;
   }
 
+  get agyUpdateInFlight(): boolean {
+    return this.acpQuota.updateInFlight;
+  }
+
+  maybeUpdateAgy(): void {
+    if (!this.deps.isClosing()) void this.acpQuota.maybeUpdate(process.env);
+  }
+
   stop(): void {
     this.monitor.stop();
+    this.acpQuota.stop();
+  }
+
+  async close(): Promise<void> {
+    this.stop();
+    await this.acpQuota.close();
   }
 
   state(quota = this.monitor.state()) {
@@ -119,7 +138,10 @@ export class ServerQuotaService {
   }
 
   refresh(options?: QuotaRefreshOptions): void {
-    if (!this.deps.isClosing()) void this.monitor.refresh(() => this.oauthStore.context(), options);
+    if (this.deps.isClosing()) return;
+    // Trigger Windows hidden agy updates even when ACP is unready (e.g., < 1.5.30 or logged out).
+    this.maybeUpdateAgy();
+    void this.monitor.refresh(() => this.oauthStore.context(), options);
   }
 
   providerForModel(model: string): string | undefined {

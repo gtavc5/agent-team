@@ -302,7 +302,7 @@ const DEFAULT_SUBAGENT_OVERRIDES = {
   scout: { model: "openai-codex/gpt-6.3-astra", thinking: "low" },
   worker: { model: "openai-codex/gpt-6.2-sol", thinking: "medium" },
   reviewer: { model: "deepseek/deepseek-flash", thinking: "high" },
-  researcher: { model: "antigravity-acp/gemini-4-hydrogen", thinking: "xhigh" },
+  researcher: { model: "antigravity-acp/gemini-helium", thinking: "xhigh" },
 } as const;
 
 const externalCliAgents = [
