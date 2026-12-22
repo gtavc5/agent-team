@@ -1,5 +1,6 @@
 import { ExcerptSearch } from "./markdown";
 import { Icon } from "../ui/Icon";
+import { isSelectionOverlayActive, isSelectionOverlayTarget } from "../ui/selectionOverlay";
 import { messageProse } from "../../../shared/reply-workflow";
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import {
@@ -193,6 +194,7 @@ function AsideCardBody({
   useEffect(() => {
     if (!openMenuKey) return;
     const onPointerDown = (e: PointerEvent) => {
+      if (isSelectionOverlayTarget(e.target)) return;
       if (cardRef.current && !cardRef.current.contains(e.target as Node)) {
         setOpenMenuKey(null);
       } else if (!(e.target as Element)?.closest(".aside-advisor-menu-wrap")) {
@@ -201,6 +203,7 @@ function AsideCardBody({
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        if (isSelectionOverlayActive()) return;
         e.stopPropagation();
         setOpenMenuKey(null);
       }
@@ -327,7 +330,7 @@ function AsideCardBody({
       className={`aside-card${isScoped ? " aside-card-scoped" : ""}`}
       data-aside-id={aside.id}
       onClick={(e) => {
-        if (window.getSelection()?.toString()) return;
+        if (isSelectionOverlayActive() || window.getSelection()?.toString()) return;
         const target = e.target as Element | null;
         if (
           target?.closest(

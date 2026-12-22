@@ -74,3 +74,55 @@ it("focuses and selects without reloading; cold opens the encoded workspace insi
   expect(t.close).toHaveBeenCalledTimes(2);
   expect(t.openWindow).toHaveBeenCalledWith(t.scope + "?ws=w%2F2");
 });
+
+it("reports a blocked test notification to the open app", async () => {
+  const { createServer } = await import("node:http");
+  const { chromium } = await import("playwright");
+  const browser = await chromium.launchPersistentContext("");
+  const server = createServer((req, res) => {
+    if (req.url === "/sw.js") res.writeHead(200, { "Content-Type": "text/javascript" }).end(source);
+    else res.writeHead(200, { "Content-Type": "text/html" }).end("<!doctype html>");
+  });
+  try {
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Missing loopback address");
+    const origin = `http://127.0.0.1:${address.port}`;
+    const page = await browser.newPage();
+    await page.goto(origin);
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send("Browser.setPermission", {
+      permission: { name: "notifications" },
+      setting: "denied",
+      origin,
+    });
+    const registration = new Promise<string>((resolve) => {
+      cdp.on("ServiceWorker.workerRegistrationUpdated", ({ registrations }) => {
+        for (const r of registrations) if (r.scopeURL === origin + "/") resolve(r.registrationId);
+      });
+    });
+    await cdp.send("ServiceWorker.enable");
+    await page.evaluate(async () => {
+      await navigator.serviceWorker.register("/sw.js");
+      await navigator.serviceWorker.ready;
+      navigator.serviceWorker.onmessage = (event) =>
+        (document.body.textContent = JSON.stringify(event.data));
+    });
+    await cdp.send("ServiceWorker.deliverPushMessage", {
+      origin,
+      registrationId: await registration,
+      data: JSON.stringify({ trigger: "test", test: true, body: "Test notification" }),
+    });
+    await page.waitForFunction(() => document.body.textContent);
+    const receipt: unknown = JSON.parse(await page.innerText("body"));
+    expect(receipt).toMatchObject({
+      type: "yaat.push-test-receipt",
+      ok: false,
+      permission: "denied",
+    });
+    expect(receipt).toHaveProperty("error", expect.any(String));
+  } finally {
+    await browser.close();
+    server.close();
+  }
+}, 15000);

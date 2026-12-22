@@ -4,7 +4,7 @@ import { expect, it } from "vitest";
 import type { ClientWsMessage } from "../../../shared/ws-protocol";
 import { runDemoJourney } from "./demo-journey-harness";
 
-it("keeps an editor draft while painting, reviewing and attaching at phone width", async () => {
+it("keeps an editor draft while painting, reviewing and parking selections at phone width", async () => {
   await runDemoJourney("annotations-", { timeout: 10000 }, async (page, { origin, seed }) => {
     await page.goto(`${origin}/?ws=${seed.workspaces.lead}`);
     const input = page.locator(".chat-input");
@@ -42,8 +42,8 @@ it("keeps an editor draft while painting, reviewing and attaching at phone width
     await page.mouse.up();
     await page.locator(".ink-strip").first().waitFor();
     await dock.getByRole("button", { name: "Review selections (1)" }).click();
-    const attach = dock.getByRole("button", { name: "Add to draft" });
-    await attach.waitFor();
+    const done = dock.getByRole("button", { name: "Done", exact: true });
+    await done.waitFor();
     await page.setViewportSize({ width: 390, height: 740 });
     const review = dock.getByRole("region", { name: "Selections", exact: true });
     await review.getByRole("button", { name: /change to Revise/i }).click();
@@ -61,7 +61,7 @@ it("keeps an editor draft while painting, reviewing and attaching at phone width
         return r && r.x >= 0 && r.y >= 0 && r.x + r.width <= 390 && r.y + r.height <= 740;
       })
       .toBe(true);
-    await attach.click();
+    await done.click();
     await page.getByRole("region", { name: "Draft selections" }).waitFor();
     expect(await input.inputValue()).toBe("keep my draft");
     expect(await dock.count()).toBe(0);
@@ -70,7 +70,7 @@ it("keeps an editor draft while painting, reviewing and attaching at phone width
     await page.getByRole("button", { name: "Edit selections" }).click();
     await dock.getByRole("button", { name: "Review selections (1)" }).click();
     await review.waitFor();
-    await page.getByRole("button", { name: "Remove all selections from draft" }).click();
+    await review.getByRole("button", { name: "Clear all selections" }).click();
     await review.waitFor({ state: "hidden" });
     const empty = dock.getByRole("button", { name: "Review selections (0)" });
     expect(await empty.isDisabled()).toBe(true);
@@ -194,18 +194,32 @@ it("keeps a tap distinct from holding and sliding to a tool", async () => {
 it("sends a Box snapshot an agent can open from its checkout", async () => {
   await runDemoJourney("box-", { timeout: 8000 }, async (page, { origin, seed }) => {
     let content = "";
+    let uploaded = "";
     // Observe the real outgoing frame without dispatching a turn to the host account.
     await page.routeWebSocket("**/*", (socket) => {
       const server = socket.connectToServer();
       socket.onMessage((data) => {
         const frame = JSON.parse(data.toString()) as ClientWsMessage;
-        if (frame.type === "send_message") content = frame.content;
-        else server.send(data);
+        if (frame.type === "send_message") {
+          content = frame.content;
+          uploaded = frame.files?.[0]?.url ?? "";
+        } else server.send(data);
       });
     });
     await page.goto(`${origin}/?ws=${seed.workspaces.lead}`);
     const line = page.locator(".message-content p").last();
     await line.waitFor();
+    await page.locator(".chat-input").fill("Also check the attachment");
+    const picker = page.waitForEvent("filechooser");
+    await page.getByRole("button", { name: "Selection mode" }).click({ button: "right" });
+    await page.getByRole("button", { name: "Attach files" }).click();
+    await (
+      await picker
+    ).setFiles({
+      name: "example.txt",
+      mimeType: "text/plain",
+      buffer: Buffer.from("review"),
+    });
     await page.getByRole("button", { name: "Selection mode" }).click();
     const dock = page.getByRole("region", { name: "Selection toolbar" });
     await dock.getByRole("button", { name: "Box selection" }).click();
@@ -219,6 +233,8 @@ it("sends a Box snapshot an agent can open from its checkout", async () => {
     await dock.getByRole("button", { name: "Review selections (1)" }).waitFor();
     await dock.getByRole("button", { name: "Send selections" }).click();
     await expect.poll(() => content).toContain("snapshot-");
+    expect(content).toContain("Also check the attachment");
+    expect(uploaded).toMatch(/^uploads\/file-/);
     const file = content.match(/`([^`]+snapshot-[^`]+\.json)`/)?.[1];
     expect(file && isAbsolute(file)).toBe(true);
     const snapshot: unknown = JSON.parse(readFileSync(file!, "utf8"));

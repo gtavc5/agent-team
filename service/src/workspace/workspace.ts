@@ -1,3 +1,4 @@
+import { routeMessage } from "../../../shared/mentions";
 import { clampGeminiEffort } from "../quota/gemini-pools";
 import { sharedGeminiSlug } from "../../../shared/models";
 import {
@@ -94,6 +95,30 @@ import {
   projectLiveProgress,
   withoutLiveTiming,
 } from "./stream-projection";
+
+export function asideForwardRef(
+  quote: MessageQuote,
+  sources: NonNullable<MessageQuote["sources"]>,
+): ForwardRef {
+  return {
+    messageId: quote.messageId || sources[0].messageId,
+    ...(quote.workspaceId && { workspaceId: quote.workspaceId }),
+    ...(quote.asideId && { asideId: quote.asideId }),
+    ...(quote.anchorMessageId && { anchorMessageId: quote.anchorMessageId }),
+    sources: sources.map((s) => ({
+      agentName: s.agentName,
+      ...(s.agentAvatar !== undefined && { agentAvatar: s.agentAvatar }),
+      messageId: s.messageId,
+      ...(s.contextMode !== undefined && { contextMode: s.contextMode }),
+    })),
+    fromAgent: sources.length === 1 ? sources[0].agentName : "Aside",
+    fromAvatar: sources[0]?.agentAvatar ?? "",
+    preview:
+      sources.length === 1
+        ? clipAsidePreview(sources[0].content, 80)
+        : sources.map((s) => `${s.agentName}: ${clipAsidePreview(s.content, 60)}`).join(" | "),
+  };
+}
 
 function makeForwardRef(
   messageId: string,
@@ -604,7 +629,10 @@ export class Workspace {
             // Rebuilt aside metadata (included) rides every input update so
             // a live client matches a fresh snapshot.
             ...(msg.aside && { aside: msg.aside }),
-            ...(canPromoteQueued(msg, { unreported: this.projectLink?.unreported }) && {
+            ...(canPromoteQueued(msg, {
+              agents: this.agents,
+              unreported: this.projectLink?.unreported,
+            }) && {
               canPromote: true,
             }),
             ...(msg.pendingDelivery && { pendingDelivery: msg.pendingDelivery }),
@@ -1424,13 +1452,12 @@ export class Workspace {
     files?: Array<{ name: string; url: string; path: string }>,
   ): Promise<void> {
     this.dispatcher.assertWritable();
-    let resolvedTarget = target;
-    let cleanContent = content;
-    const mentionMatch = content.match(/(?:^|\s)@(\S+)/);
-    if (mentionMatch) {
-      if (!resolvedTarget) resolvedTarget = mentionMatch[1];
-      cleanContent = content.replace(/(?:^|\s)@\S+\s*/, " ").trim();
-    }
+    const routed = routeMessage(
+      content,
+      [...this.agents.values()].map(({ info }) => info),
+    );
+    const resolvedTarget = target || routed.agent?.id;
+    let cleanContent = routed.content;
 
     const agent = this.resolveAgent(resolvedTarget);
     if (!agent)
@@ -1475,26 +1502,7 @@ export class Workspace {
         recipient: { id: agent.info.id, name: agent.info.name, model: agent.info.model },
         userText: cleanContent,
       });
-      forwardRef = {
-        messageId: quote.messageId || quote.sources[0].messageId,
-        ...(quote.workspaceId && { workspaceId: quote.workspaceId }),
-        ...(quote.asideId && { asideId: quote.asideId }),
-        ...(quote.anchorMessageId && { anchorMessageId: quote.anchorMessageId }),
-        sources: quote.sources.map((s) => ({
-          agentName: s.agentName,
-          ...(s.agentAvatar !== undefined && { agentAvatar: s.agentAvatar }),
-          messageId: s.messageId,
-          ...(s.contextMode !== undefined && { contextMode: s.contextMode }),
-        })),
-        fromAgent: quote.sources.length === 1 ? quote.sources[0].agentName : "Aside",
-        fromAvatar: quote.sources[0]?.agentAvatar ?? "",
-        preview:
-          quote.sources.length === 1
-            ? clipAsidePreview(quote.sources[0].content, 80)
-            : quote.sources
-                .map((s) => `${s.agentName}: ${clipAsidePreview(s.content, 60)}`)
-                .join(" | "),
-      };
+      forwardRef = asideForwardRef(quote, quote.sources);
     } else if (quote) {
       const sourceId = quote.workspaceId;
       let provenance: string;
@@ -1577,7 +1585,7 @@ export class Workspace {
       attachmentIds?: string[];
     }>,
     onAdmitted?: (failedTargets: Array<{ agentId: string; error: string }>) => void,
-    quoteMeta?: { forwardRef?: ForwardRef; quote?: MessageQuote },
+    meta?: Pick<Message, "forwardRef" | "quote" | "images" | "files">,
   ): Promise<{ failedTargets: Array<{ agentId: string; error: string }> }> {
     this.dispatcher.assertWritable();
     if (!targets.length) throw new Error("No target advisors specified");
@@ -1600,8 +1608,7 @@ export class Workspace {
       content,
       first.prompt,
       {
-        ...(quoteMeta?.forwardRef ? { forwardRef: quoteMeta.forwardRef } : undefined),
-        ...(quoteMeta?.quote ? { quote: quoteMeta.quote } : undefined),
+        ...meta,
         aside: { fanout, index: 0, included: first.included },
         ...(first.attachmentIds?.length ? { attachmentIds: first.attachmentIds } : undefined),
       },
@@ -1619,8 +1626,7 @@ export class Workspace {
           content,
           t.prompt,
           {
-            ...(quoteMeta?.forwardRef ? { forwardRef: quoteMeta.forwardRef } : undefined),
-            ...(quoteMeta?.quote ? { quote: quoteMeta.quote } : undefined),
+            ...meta,
             aside: { fanout, index, included: t.included },
             ...(t.attachmentIds?.length ? { attachmentIds: t.attachmentIds } : undefined),
           },

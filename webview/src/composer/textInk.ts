@@ -1,5 +1,20 @@
 import { selectionToMarkdown, fencedCode, cloneSelection } from "../ui/clipboard";
 
+export const MESSAGE_ROW = ".message, .aside-turn";
+
+export function rowMessageId(row: Element) {
+  return row.id.replace(/^(?:msg-|aside-msg:)/, "");
+}
+
+export function rowAsideId(row: Element) {
+  return row.closest<HTMLElement>(".aside-card")?.dataset.asideId;
+}
+
+export function findMessageRow(messageId: string, asideId?: string) {
+  const row = document.getElementById((asideId ? "aside-msg:" : "msg-") + messageId);
+  return row && rowAsideId(row) === asideId && !row.closest("[inert]") ? row : null;
+}
+
 export type Intent = "ask" | "adopt" | "fix";
 
 export interface TextAnchor {
@@ -38,6 +53,7 @@ export interface InkStripRect {
 }
 
 export interface InkOverlayItem {
+  message: Element | null;
   key: string;
   messageId: string;
   intent: Intent;
@@ -158,7 +174,7 @@ function surfaceOf(el: Element): "prose" | "code" | "table-head" {
 export function buildTextIndex(msgEl: Element): TextIndex | null {
   const root = msgEl.querySelector(".message-content");
   if (!root) return null;
-  const messageId = msgEl.id.startsWith("msg-") ? msgEl.id.slice(4) : msgEl.id;
+  const messageId = rowMessageId(msgEl);
   const runs: TextRun[] = [];
   let text = "";
   let prevBlock: Element | null = null;
@@ -823,17 +839,17 @@ export function paintInkLayers(
   resolveElement?: (msgEl: Element, blockPath: string) => Element | null,
 ): PaintedHit[] {
   if (!container) return [];
-  const byMsg = new Map<string, InkOverlayItem[]>();
+  const byMsg = new Map<Element, InkOverlayItem[]>();
   for (const item of items) {
-    const list = byMsg.get(item.messageId);
+    if (!item.message || !container.contains(item.message)) continue;
+    const list = byMsg.get(item.message);
     if (list) list.push(item);
-    else byMsg.set(item.messageId, [item]);
+    else byMsg.set(item.message, [item]);
   }
 
   const hits: PaintedHit[] = [];
-  for (const id of byMsg.keys()) {
-    const message = document.getElementById("msg-" + id);
-    if (!message || !container.contains(message) || message.querySelector(".ink-layer")) continue;
+  for (const message of byMsg.keys()) {
+    if (message.querySelector(".ink-layer")) continue;
     const layer = document.createElement("div");
     layer.className = "ink-layer";
     layer.setAttribute("aria-hidden", "true");
@@ -851,9 +867,8 @@ export function paintInkLayers(
   }> = [];
 
   for (const layer of layers) {
-    const msgEl = layer.closest(".message");
-    const msgId = msgEl?.id.startsWith("msg-") ? msgEl.id.slice(4) : "";
-    const msgItems = msgId ? byMsg.get(msgId) : undefined;
+    const msgEl = layer.parentElement;
+    const msgItems = msgEl ? byMsg.get(msgEl) : undefined;
     if (!msgEl || !msgItems || msgItems.length === 0) {
       plan.push({ layer, strips: [] });
       continue;
@@ -879,7 +894,7 @@ export function paintInkLayers(
           },
         ];
       } else if (item.wholeMessage) {
-        const body = msgEl.querySelector(".message-body");
+        const body = msgEl.querySelector(".message-body, .aside-turn-body");
         if (body) rects = measureElementRects(layer, body);
       } else if (item.blockPath && resolveElement) {
         const target = resolveElement(msgEl, item.blockPath);

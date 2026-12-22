@@ -1,6 +1,5 @@
-import type { AgentInfo, Message } from "../domain/client";
+import type { AgentInfo, Message, Workspace } from "../domain/client";
 import { MARKDOWN_CHROME, codeText, fencedCode, selectionToMarkdown } from "../ui/clipboard";
-import { mentionedAgent } from "../workspace/agents";
 import { originLabel } from "../domain/client";
 import {
   createTextAnchor,
@@ -28,6 +27,7 @@ export type PickKind =
   | "media";
 
 export interface PickItem {
+  sourceWsId?: string;
   key: string;
   messageId: string;
   blockPath: string | null;
@@ -70,37 +70,17 @@ const EXCLUDED_SELECTOR =
 
 const CHROME_SELECTOR = MARKDOWN_CHROME;
 
-export function wholePickKey(messageId: string): string {
-  return `whole:${messageId}`;
+function textPickKey(messageId: string, start: number, end: number, sourceWsId?: string): string {
+  return `text:${sourceWsId}:${messageId}:${start}:${end}`;
 }
 
-export function blockPickKey(messageId: string, blockPath: string): string {
-  return `block:${messageId}:${blockPath}`;
-}
-
-export function textPickKey(messageId: string, start: number, end: number): string {
-  return `text:${messageId}:${start}:${end}`;
-}
-
-export function messageAuthorOf(msg: Message, agents: AgentInfo[]): string {
+export function messageAuthorOf(msg: Message, agents: AgentInfo[], inAside = false): string {
+  const suffix = inAside ? " (Aside)" : "";
   if (msg.kind === "user") {
-    return msg.from ? originLabel(msg.from) : "You";
+    return (msg.from ? originLabel(msg.from) : "You") + suffix;
   }
   const agent = agents.find((a) => a.id === msg.agentId);
-  return agent?.name ?? "Agent";
-}
-
-export function recipientFor(
-  agents: AgentInfo[],
-  explicitText = "",
-  override?: string | null,
-): { agent: AgentInfo | undefined; token: string | undefined } {
-  const mentionTarget = override ?? explicitText.match(/(?:^|\s)@(\S+)/)?.[1];
-  const agent =
-    mentionedAgent(agents, mentionTarget) ?? agents.find((a) => a.isDefault) ?? agents[0];
-  if (!agent) return { agent: undefined, token: undefined };
-  const token = /\s/.test(agent.name) ? agent.id : agent.name;
-  return { agent, token };
+  return (agent?.name ?? "Agent") + suffix;
 }
 
 export function truncatePreview(text: string, max = 80): string {
@@ -254,10 +234,10 @@ export function extractBlockContent(
 
 export function buildWholeMessagePick(
   msg: Message,
-  agents: AgentInfo[],
+  ws: Workspace,
   intent: Intent = "ask",
 ): PickItem {
-  const author = messageAuthorOf(msg, agents);
+  const author = messageAuthorOf(msg, ws.agents, !!ws.aside);
   const body = (msg.content ?? "").trim();
   const imageLines = (msg.images ?? []).map((img) => `![${img.name || "image"}](${img.url})`);
   const markdown = [body, ...imageLines].filter(Boolean).join("\n\n");
@@ -265,7 +245,8 @@ export function buildWholeMessagePick(
     firstNonEmptyLine(body) || (imageLines.length > 0 ? `🖼 ${msg.images![0].name}` : "");
   const preview = truncatePreview(rawPreview.replace(/[*_`#>]/g, "")) || "Message";
   return {
-    key: wholePickKey(msg.id),
+    key: `whole:${ws.id}:${msg.id}`,
+    sourceWsId: ws.id,
     messageId: msg.id,
     blockPath: null,
     kind: "message",
@@ -278,7 +259,7 @@ export function buildWholeMessagePick(
 
 export function buildTextPick(
   msg: Message,
-  agents: AgentInfo[],
+  ws: Workspace,
   index: TextIndex,
   start: number,
   end: number,
@@ -287,10 +268,11 @@ export function buildTextPick(
 ): PickItem | null {
   const anchor = createTextAnchor(index, start, end, blockPath ?? undefined);
   if (!anchor) return null;
-  const author = messageAuthorOf(msg, agents);
+  const author = messageAuthorOf(msg, ws.agents, !!ws.aside);
   const { markdown, preview } = extractAnchorMarkdown(index, anchor.start, anchor.end);
   return {
-    key: textPickKey(msg.id, anchor.start, anchor.end),
+    key: textPickKey(msg.id, anchor.start, anchor.end, ws.id),
+    sourceWsId: ws.id,
     messageId: msg.id,
     blockPath: blockPath ?? null,
     kind: "text",
@@ -428,14 +410,15 @@ export function resolvePickTarget(
 
 export function buildBlockPick(
   msg: Message,
-  agents: AgentInfo[],
+  ws: Workspace,
   target: ResolvedPickTarget,
   intent: Intent = "ask",
 ): PickItem {
-  const author = messageAuthorOf(msg, agents);
+  const author = messageAuthorOf(msg, ws.agents, !!ws.aside);
   const { markdown, preview } = extractBlockContent(target.element, target.kind);
   return {
-    key: blockPickKey(msg.id, target.blockPath),
+    key: `block:${ws.id}:${msg.id}:${target.blockPath}`,
+    sourceWsId: ws.id,
     messageId: msg.id,
     blockPath: target.blockPath,
     kind: target.kind,
@@ -459,7 +442,7 @@ function rebuildTextSlice(
     const { markdown, preview } = extractAnchorMarkdown(index, anchor.start, anchor.end);
     return {
       ...base,
-      key: textPickKey(base.messageId, anchor.start, anchor.end),
+      key: textPickKey(base.messageId, anchor.start, anchor.end, base.sourceWsId),
       markdown: markdown || anchor.exact,
       preview: truncatePreview(preview || anchor.exact) || "Excerpt",
       anchor,
@@ -482,7 +465,7 @@ function rebuildTextSlice(
       : base.anchor.suffix;
   return {
     ...base,
-    key: textPickKey(base.messageId, nextStart, nextEnd),
+    key: textPickKey(base.messageId, nextStart, nextEnd, base.sourceWsId),
     markdown: exact.trim(),
     preview: truncatePreview(exact) || "Excerpt",
     anchor: {
@@ -515,7 +498,7 @@ function mergeTwoTextPicks(a: PickItem, b: PickItem, index?: TextIndex | null): 
     second.anchor!.end >= first.anchor!.end ? second.anchor!.suffix : first.anchor!.suffix;
   return {
     ...b,
-    key: textPickKey(b.messageId, start, end),
+    key: textPickKey(b.messageId, start, end, b.sourceWsId),
     markdown: exact.trim(),
     preview: truncatePreview(exact) || "Excerpt",
     anchor: {
@@ -541,7 +524,11 @@ export function applyTextHighlight(
   let insertAt = -1;
 
   for (const item of picks) {
-    if (item.messageId !== incoming.messageId || !item.anchor) {
+    if (
+      item.sourceWsId !== incoming.sourceWsId ||
+      item.messageId !== incoming.messageId ||
+      !item.anchor
+    ) {
       next.push(item);
       continue;
     }
@@ -616,50 +603,56 @@ function quoteLines(markdown: string, indent = ""): string {
     .join("\n");
 }
 
-function hasMentionToken(text: string): boolean {
-  return /(?:^|\s)@\S+/.test(text);
+function picksByIntent(picks: PickItem[]) {
+  const numbered = picks.map((pick, idx) => ({ pick, num: idx + 1 }));
+  return INTENT_ORDER.map((intent) => ({
+    intent,
+    entries: numbered.filter(({ pick }) => (pick.intent ?? "ask") === intent),
+  }));
+}
+
+export function orderedCropFiles(picks: PickItem[]): File[] {
+  return picksByIntent(picks).flatMap(({ entries }) =>
+    entries.flatMap(({ pick }) => pick.region?.file ?? []),
+  );
 }
 
 export function formatPicksMessage(
   picks: PickItem[],
   note = "",
-  recipientToken?: string,
   snapshotPath?: string | null,
+  imageOffset = 0,
 ): string {
   const trimmedNote = note.trim();
   if (picks.length === 0) return trimmedNote;
 
-  let mentionHeader = "";
-  let bodyNote = trimmedNote;
-  const leadingMention = trimmedNote.match(/^(@\S+)(?:\s+([\s\S]*))?$/);
-  if (leadingMention) {
-    mentionHeader = leadingMention[1];
-    bodyNote = (leadingMention[2] ?? "").trim();
-  }
+  // Keep the user's prose contiguous. Splitting off a leading token can
+  // change the recipient for names with spaces and break inline code.
+  const bodyNote = trimmedNote;
+  let imageIndex = imageOffset;
+  const quote = (pick: PickItem, indent = "") => {
+    const crop = pick.region?.file ? `Cropped image #${++imageIndex} attached.\n` : "";
+    const source = pick.sourceWsId && pick.messageId !== "__page__" ? `From ${pick.author}\n` : "";
+    return quoteLines(source + crop + (pick.markdown.trim() || pick.preview), indent);
+  };
 
   let body: string;
   if (picks.length === 1 && !bodyNote) {
     const only = picks[0];
     const intent = only.intent ?? "ask";
-    const quoted = only.markdown.trim() ? quoteLines(only.markdown.trim()) : `> ${only.preview}`;
-    body = `${SELECTION_CONTEXT}\n\n${INTENT_META[intent].instruction}\n\n${quoted}`;
+    body = `${SELECTION_CONTEXT}\n\n${INTENT_META[intent].instruction}\n\n${quote(only)}`;
     if (snapshotPath) {
       body += `\n\nDOM/HTML snapshot · \`${snapshotPath}\``;
     }
   } else {
-    const numbered = picks.map((pick, idx) => ({ pick, num: idx + 1 }));
     const groups: string[] = [];
-    for (const intent of INTENT_ORDER) {
-      const group = numbered.filter(({ pick }) => (pick.intent ?? "ask") === intent);
-      if (group.length === 0) continue;
+    for (const { intent, entries } of picksByIntent(picks)) {
+      if (entries.length === 0) continue;
       const meta = INTENT_META[intent];
-      const entries = group.map(({ pick, num }) => {
-        const quoted = pick.markdown.trim()
-          ? quoteLines(pick.markdown.trim(), "  ")
-          : `  > ${pick.preview}`;
-        return `- [${num}] ${meta.instruction}\n${quoted}`;
-      });
-      groups.push(`### ${meta.label}\n${entries.join("\n")}`);
+      const lines = entries.map(
+        ({ pick, num }) => `- [${num}] ${meta.instruction}\n${quote(pick, "  ")}`,
+      );
+      groups.push(`### ${meta.label}\n${lines.join("\n")}`);
     }
     const guidance = bodyNote
       ? `${SELECTION_CONTEXT} Allow for transcription errors. Respect explicit limits.`
@@ -670,8 +663,5 @@ export function formatPicksMessage(
     body = sections.join("\n\n");
   }
 
-  if (!mentionHeader && recipientToken && hasMentionToken(body)) {
-    mentionHeader = `@${recipientToken}`;
-  }
-  return mentionHeader ? `${mentionHeader}\n\n${body}` : body;
+  return body;
 }

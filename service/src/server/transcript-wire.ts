@@ -79,6 +79,7 @@ export function workspaceMessagesFrame(
       ? Math.min(200, Math.max(0, Math.trunc(requested)))
       : 50;
   const page = summarizeHistoryPage(workspace.getMessages(), before, limit, {
+    agents: workspace.agents,
     unreported: workspace.projectLink?.unreported,
   });
   return {
@@ -131,6 +132,7 @@ export class TranscriptWire {
       onNewMessage: (wsId, message) =>
         broadcast(
           newMessageFrame(wsId, message, {
+            agents: this.registry.any(wsId)?.agents,
             unreported: this.registry.any(wsId)?.projectLink?.unreported,
           }),
         ),

@@ -606,6 +606,27 @@
         inset: -4px;
       }
     }
+    /* Separate the mobile mic control from the blank right side of the textarea
+       so thumb taps aimed at voice cannot graze the input and open the keyboard. */
+    & .btn-voice {
+      margin-left: 6px;
+      background: var(--glass-well);
+      box-shadow: inset 0 0 0 1px var(--glass-divider);
+      &::before {
+        content: "";
+        position: absolute;
+        left: -8px;
+        top: 50%;
+        width: 1px;
+        height: 18px;
+        transform: translateY(-50%);
+        background: var(--glass-divider);
+        pointer-events: none;
+      }
+      &::after {
+        inset: -4px -4px -4px -7px;
+      }
+    }
   }
   .jump-latest {
     position: relative;
@@ -721,6 +742,15 @@
 @media (max-width: 440px) {
   .input-row {
     column-gap: 8px;
+    & .btn-voice {
+      margin-left: 4px;
+      &::before {
+        left: -6px;
+      }
+      &::after {
+        inset: -4px -3px -4px -6px;
+      }
+    }
   }
   .input-row:has(.composer-schedule) {
     flex-wrap: wrap;
@@ -732,6 +762,18 @@
     }
     & .schedule-popover {
       text-align: left;
+    }
+  }
+}
+
+@media (max-width: 360px) {
+  .input-row .btn-voice {
+    margin-left: 2px;
+    &::before {
+      left: -5px;
+    }
+    &::after {
+      inset: -4px -3px -4px -5px;
     }
   }
 }

@@ -370,6 +370,50 @@ test.skipIf(spawnSync("ffmpeg", ["-version"]).error)(
       expect(converted.readUInt16LE(34)).toBe(16);
       expect(converted.readUInt32LE(40)).toBe(converted.length - 44);
     }
+    // iOS WebKit MediaRecorder emits Opus WebM whose opening packets share
+    // pts/dts=0 with pre-skip, triggering benign non-monotonic negative DTS
+    // during 16 kHz resampling (fatal under -xerror).
+    const opusWebm = execFileSync("ffmpeg", [
+      "-v",
+      "error",
+      "-f",
+      "lavfi",
+      "-i",
+      "sine=duration=0.1",
+      "-c:a",
+      "libopus",
+      "-f",
+      "webm",
+      "pipe:1",
+    ]);
+    const webkitLikeWebm = execFileSync(
+      "ffmpeg",
+      [
+        "-v",
+        "error",
+        "-f",
+        "webm",
+        "-i",
+        "pipe:0",
+        "-c:a",
+        "copy",
+        "-bsf:a",
+        "setts=pts='if(lt(N,3),0,PTS)':dts='if(lt(N,3),0,DTS)'",
+        "-f",
+        "webm",
+        "pipe:1",
+      ],
+      { input: opusWebm },
+    );
+    const webkitWav = await pcmWav(webkitLikeWebm, "webm", 120, signal);
+    expect(webkitWav.toString("ascii", 0, 4)).toBe("RIFF");
+    expect(webkitWav.toString("ascii", 36, 40)).toBe("data");
+    expect(webkitWav.readUInt32LE(4)).toBe(webkitWav.length - 8);
+    expect(webkitWav.readUInt16LE(20)).toBe(1);
+    expect(webkitWav.readUInt16LE(22)).toBe(1);
+    expect(webkitWav.readUInt32LE(24)).toBe(16000);
+    expect(webkitWav.readUInt16LE(34)).toBe(16);
+    expect(webkitWav.readUInt32LE(40)).toBe(webkitWav.length - 44);
     await expect(pcmWav(Buffer.from("bad"), "webm", 120, signal)).rejects.toMatchObject({
       status: 422,
     });

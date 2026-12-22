@@ -22,8 +22,8 @@ declare global {
 }
 
 const themes = [
-  { value: "light", label: "Light" },
-  { value: "dark", label: "Dark" },
+  { value: "light", label: <Icon name="sun" />, title: "Light" },
+  { value: "dark", label: <Icon name="moon" />, title: "Dark" },
 ] as const;
 const translucencies = [
   { value: "airy", label: "Airy" },
@@ -101,83 +101,81 @@ function LocalWallpaper() {
   }
 
   return (
-    <>
-      <div className="appearance-group">
-        <span>Wallpaper</span>
-        <input
-          ref={input}
-          type="file"
-          hidden
-          accept="image/*"
-          onChange={(event) => {
-            const file = event.currentTarget.files?.[0];
-            event.currentTarget.value = "";
-            if (file) void change(file);
-          }}
-        />
-        <div
-          className={dragging ? "wallpaper-drop dragging" : "wallpaper-drop"}
-          onDragOver={(event) => {
-            event.preventDefault();
-            setDragging(true);
-          }}
-          onDragLeave={() => setDragging(false)}
-          onDrop={(event) => {
-            event.preventDefault();
-            setDragging(false);
-            const file = event.dataTransfer.files[0];
-            if (file) void change(file);
-          }}
+    <div className="appearance-group">
+      <span>Wallpaper</span>
+      <input
+        ref={input}
+        type="file"
+        hidden
+        accept="image/*"
+        onChange={(event) => {
+          const file = event.currentTarget.files?.[0];
+          event.currentTarget.value = "";
+          if (file) void change(file);
+        }}
+      />
+      <div
+        className={dragging ? "wallpaper-drop dragging" : "wallpaper-drop"}
+        onDragOver={(event) => {
+          event.preventDefault();
+          setDragging(true);
+        }}
+        onDragLeave={() => setDragging(false)}
+        onDrop={(event) => {
+          event.preventDefault();
+          setDragging(false);
+          const file = event.dataTransfer.files[0];
+          if (file) void change(file);
+        }}
+      >
+        {wallpaper && (
+          <WallpaperPeek
+            details={`${wallpaper.width} × ${wallpaper.height} · ${wallpaper.blob.type.slice(6).toUpperCase()} · ${formatSize(wallpaper.originalSize)} → ${formatSize(wallpaper.blob.size)}`}
+          />
+        )}
+        <button
+          type="button"
+          className="wallpaper-choose"
+          disabled={busy}
+          onClick={() => input.current?.click()}
         >
-          {wallpaper && (
-            <WallpaperPeek
-              details={`${wallpaper.width} × ${wallpaper.height} · ${wallpaper.blob.type.slice(6).toUpperCase()} · ${formatSize(wallpaper.originalSize)} → ${formatSize(wallpaper.blob.size)}`}
-            />
+          {wallpaper ? (
+            "Replace"
+          ) : (
+            <>
+              <Icon name="image" /> Choose or drop an image
+            </>
           )}
+        </button>
+        {(wallpaper || (wallpaper === undefined && error)) && (
           <button
             type="button"
-            className="wallpaper-choose"
+            className="wallpaper-clear"
             disabled={busy}
-            onClick={() => input.current?.click()}
+            aria-label="Clear wallpaper"
+            title="Clear wallpaper"
+            onClick={() => void change(null)}
           >
-            {wallpaper ? (
-              "Replace"
-            ) : (
-              <>
-                <Icon name="image" /> Choose or drop an image
-              </>
-            )}
+            <Icon name="trash" />
           </button>
-          {(wallpaper || (wallpaper === undefined && error)) && (
-            <button
-              type="button"
-              className="wallpaper-clear"
-              disabled={busy}
-              aria-label="Clear wallpaper"
-              title="Clear wallpaper"
-              onClick={() => void change(null)}
-            >
-              <Icon name="trash" />
-            </button>
-          )}
-        </div>
-        {(busy || error) && <span role="status">{busy ? "Loading…" : error}</span>}
+        )}
+        {wallpaper && (
+          <div className="wallpaper-glass">
+            <span>Glass</span>
+            <SegmentedControl
+              label="Glass translucency"
+              value={glass}
+              options={translucencies}
+              onChange={(next) => {
+                setGlass(next);
+                writeSetting(setting, next);
+              }}
+            />
+          </div>
+        )}
       </div>
-      {wallpaper && (
-        <div className="appearance-group">
-          <span>Glass</span>
-          <SegmentedControl
-            label="Glass translucency"
-            value={glass}
-            options={translucencies}
-            onChange={(next) => {
-              setGlass(next);
-              writeSetting(setting, next);
-            }}
-          />
-        </div>
-      )}
-    </>
+      {(busy || error) && <span role="status">{busy ? "Loading…" : error}</span>}
+    </div>
   );
 }
 

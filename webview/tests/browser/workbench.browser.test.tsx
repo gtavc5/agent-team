@@ -16,7 +16,7 @@ import { SidePanel } from "../../src/panels/SidePanel";
 import { ConfirmDialog, AddAgentDialog, CreateWorkspaceDialog } from "../../src/workspace/dialogs";
 import { UiDialogModal } from "../../src/workspace/UiDialogModal";
 import { initFrame } from "../fakeSocket";
-import { agentsActions } from "../helpers/agentsPanel";
+import { agentsActions, renderAgents } from "../helpers/agentsPanel";
 import {
   bounds,
   box,
@@ -1280,6 +1280,49 @@ it("reveals long checkout paths and branches without displacing phone session ac
   await directory.click();
   await expect.poll(() => body.scrollTop).toBeGreaterThan(atBottom);
   await expect.poll(() => hits(button("Copy path").element())).toBe(true);
+});
+
+it.each(viewports)(
+  "shows a distinct active Box on the $theme toolbar",
+  async ({ width, theme }) => {
+    await themedViewport(width, 844, theme);
+    await emulateMotion("reduce");
+    const ws = workspace("pen", { agents: [agent("a")] });
+    mountSocketApp(ws.id, initFrame([ws]));
+    await button("Selection mode").click();
+    const toggle = button("Box selection");
+    await toggle.click();
+    await expect.element(toggle).toHaveAttribute("aria-pressed", "true");
+    const bar = getComputedStyle(get(".pick-bar"));
+    const active = getComputedStyle(toggle.element());
+    const base = theme === "light" ? "white" : "black";
+    expect(paintedContrast(bar.backgroundColor, [base])).toBeLessThan(1.5);
+    expect(
+      paintedContrast(bar.color, [theme === "light" ? "black" : "white", bar.backgroundColor]),
+    ).toBeGreaterThanOrEqual(4.5);
+    expect(paintedContrast(active.color, [active.backgroundColor])).toBeGreaterThanOrEqual(3);
+    for (const color of [active.backgroundColor, bar.borderTopColor]) {
+      expect(paintedContrast(color, [base, bar.backgroundColor])).toBeGreaterThanOrEqual(3);
+    }
+  },
+);
+
+it("lets Escape close a confirmation immediately after the Actions popover hides", async () => {
+  await themedViewport(1280, 840, "light");
+  const lead = agent("a", { name: "Alpha" });
+  renderAgents([workspace("lead", { agents: [lead] })], { actions: agentsActions({}, () => noop) });
+  const trigger = button("Actions for Alpha");
+  await trigger.click();
+  const clear = button("Clear Alpha's context");
+  await expect.element(clear).toHaveFocus();
+
+  // The menu action calls hidePopover(). Dispatch before the browser delivers its queued toggle.
+  fireEvent.click(clear.element());
+  const dialog = get('[role="dialog"]');
+  expect(dialog.contains(document.activeElement)).toBe(true);
+  fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+  await expect.poll(() => dialog.isConnected).toBe(false);
+  await expect.element(trigger).toHaveFocus();
 });
 
 it("keeps model, effort and agent actions reachable at a narrow panel width", async () => {

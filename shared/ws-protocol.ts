@@ -144,6 +144,8 @@ export type ClientWsMessage =
       parentWorkspaceId: string;
       anchorMessageId: string;
       content: string;
+      images?: MessageAttachment[];
+      files?: MessageAttachment[];
       advisors?: AsideAdvisorSpec[];
       targetAgentIds?: string[];
       retryTargetsOnly?: boolean;
@@ -594,6 +596,29 @@ function parseAttachments(raw: unknown): MessageAttachment[] | undefined | null 
   return images;
 }
 
+export function isUploadImage(url: string): boolean {
+  return /^\/?uploads\/(?!file-)[a-z0-9_\-][\w.\-]*\.(?:jpe?g|png|webp|gif)$/i.test(url);
+}
+
+export function isUploadFile(url: string): boolean {
+  return /^uploads\/file-\d+-[a-f0-9]{32}(?:\.[a-z0-9]{1,16})?$/.test(url);
+}
+
+function parseMessageAttachments(raw: Record<string, unknown>) {
+  const files = parseAttachments(raw.files);
+  if (files === null || files?.some((f) => !f.name.trim() || !isUploadFile(f.url)))
+    return { ok: false, error: "Invalid file attachment" } as const;
+  const images = parseAttachments(raw.images);
+  if (images === null) return { ok: false, error: "Invalid images" } as const;
+  return {
+    ok: true,
+    value: {
+      ...(images !== undefined ? { images } : {}),
+      ...(files?.length ? { files } : {}),
+    },
+  } as const;
+}
+
 function parseAsideAdvisorSpec(raw: unknown): AsideAdvisorSpec | null {
   if (!isRecord(raw) || typeof raw.name !== "string" || typeof raw.model !== "string") {
     return null;
@@ -913,19 +938,8 @@ export function parseClientWsMessage(raw: Record<string, unknown>): ParseClientW
       if (typeof raw.workspaceId !== "string" || typeof raw.content !== "string") {
         return { ok: false, error: "Invalid send_message payload" };
       }
-      const files = parseAttachments(raw.files);
-      if (
-        files === null ||
-        files?.some(
-          (f) =>
-            !f.name.trim() || !/^uploads\/file-\d+-[a-f0-9]{32}(?:\.[a-z0-9]{1,16})?$/.test(f.url),
-        )
-      )
-        return { ok: false, error: "Invalid file attachment" };
-      const images = parseAttachments(raw.images);
-      if (images === null) {
-        return { ok: false, error: "Invalid images" };
-      }
+      const attachments = parseMessageAttachments(raw);
+      if (!attachments.ok) return attachments;
       let quote: MessageQuote | undefined;
       if (raw.quote !== undefined) {
         const parsedQuote = parseMessageQuote(raw.quote);
@@ -939,8 +953,7 @@ export function parseClientWsMessage(raw: Record<string, unknown>): ParseClientW
           workspaceId: raw.workspaceId,
           content: raw.content,
           ...(optString(raw.target) !== undefined ? { target: optString(raw.target) } : {}),
-          ...(images !== undefined ? { images } : {}),
-          ...(files?.length ? { files } : {}),
+          ...attachments.value,
           ...(quote ? { quote } : {}),
           ...(optString(raw.requestId) !== undefined
             ? { requestId: optString(raw.requestId) }
@@ -1081,6 +1094,10 @@ export function parseClientWsMessage(raw: Record<string, unknown>): ParseClientW
       ) {
         return { ok: false, error: "Invalid aside_send payload" };
       }
+      const attachments = parseMessageAttachments(raw);
+      if (!attachments.ok) return attachments;
+      if (attachments.value.images?.some((image) => !isUploadImage(image.url)))
+        return { ok: false, error: "Invalid images" };
       let advisors: AsideAdvisorSpec[] | undefined;
       if (Array.isArray(raw.advisors)) {
         const validated: AsideAdvisorSpec[] = [];
@@ -1118,6 +1135,7 @@ export function parseClientWsMessage(raw: Record<string, unknown>): ParseClientW
           parentWorkspaceId: raw.parentWorkspaceId,
           anchorMessageId: raw.anchorMessageId,
           content: raw.content,
+          ...attachments.value,
           ...(advisors !== undefined ? { advisors } : {}),
           ...(targetAgentIds !== undefined ? { targetAgentIds } : {}),
           ...(raw.retryTargetsOnly === true ? { retryTargetsOnly: true } : {}),

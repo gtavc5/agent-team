@@ -23,19 +23,26 @@ it.each(["qwen", "gemini"] as const)(
   "points to Voice settings before requesting the microphone for %s without a key",
   (vendor) => {
     selectVoiceVendor(vendor);
-    const { result } = renderHook(() =>
-      useVoiceRecorder({
-        workspaceId: "a",
-        workspaces: [{ id: "a" }],
-        onTranscript: () => {
-          throw new Error("Unexpected transcription");
-        },
-      }),
+    const { result, rerender } = renderHook(
+      (draftKey: string) =>
+        useVoiceRecorder({
+          draftKey,
+          contextWs: draftKey,
+          workspaces: [{ id: "a" }, { id: "b" }],
+          onTranscript: () => {
+            throw new Error("Unexpected transcription");
+          },
+        }),
+      { initialProps: "a" },
     );
     act(() => result.current.start());
     expect(result.current.error).toMatch(/#.*Voice/);
     expect(result.current.pending).toBe(false);
     expect(result.current.canRetry).toBe(false);
+    rerender("b");
+    expect(result.current.error).toBeNull();
+    rerender("a");
+    expect(result.current.error).toMatch(/#.*Voice/);
     act(() => result.current.dismissError());
     expect(result.current.error).toBeNull();
   },
@@ -44,7 +51,8 @@ it.each(["qwen", "gemini"] as const)(
 it("binds each clip to its original provider through cancellation and key rotation", () => {
   const url = "https://example.test/preview/abc12345/?ws=other";
   const clip = {
-    workspaceId: "a&b",
+    draftKey: "a&b",
+    contextWs: "a&b",
     blob: new Blob([], { type: "audio/mp4" }),
     durationMs: 1234,
     mode: "draft" as const,
@@ -94,31 +102,30 @@ it("binds each clip to its original provider through cancellation and key rotati
 
 it("routes a late result only to its original workspace and never sends when the target is no longer active", () => {
   const request = new AbortController();
-  const clip = { workspaceId: "a", mode: "send" as const };
-  const target = { workspaceId: "a", workspaces: [{ id: "a" }, { id: "b" }] };
+  const clip = { contextWs: "a", draftKey: "a", mode: "send" as const };
+  const target = { draftKey: "a", workspaces: [{ id: "a" }, { id: "b" }] };
   const deliver = () => voiceDestination(clip, request.signal, target);
-  const phase = () => voicePhase({ ...clip, phase: "transcribing" }, target.workspaceId);
+  const phase = () => voicePhase({ ...clip, phase: "transcribing" }, target.draftKey);
   expect(phase()).toBe("transcribing");
-  expect(deliver()).toEqual(clip);
-  target.workspaceId = "b";
+  expect(deliver()).toEqual({ draftKey: "a", mode: "send" });
+  target.draftKey = "b";
   expect(phase()).toBe("idle");
-  expect(deliver()).toEqual({ workspaceId: "a", mode: "draft" });
+  expect(deliver()).toEqual({ draftKey: "a", mode: "draft" });
   target.workspaces.shift();
   expect(deliver()).toBeNull();
   target.workspaces.push({ id: "a" });
-  target.workspaceId = "a";
+  target.draftKey = "a";
   request.abort();
   expect(deliver()).toBeNull();
 });
 
 it("keeps late dock sends and retries out of unrelated editor drafts", () => {
-  const selection = Symbol();
-  const clip = { workspaceId: "a", mode: "send" as const, sendRevision: selection };
-  const target = { workspaceId: "a", workspaces: [{ id: "a" }] };
+  const selection = {};
+  const clip = { contextWs: "a", draftKey: "a", mode: "send" as const, sendRevision: selection };
+  const target = { draftKey: "a", workspaces: [{ id: "a" }] };
   const signal = new AbortController().signal;
-  const resolve = (revision: number | symbol) =>
+  const resolve = (revision: object) =>
     voiceDestination(clip, signal, { ...target, sendRevision: () => revision })?.mode;
   expect(resolve(selection)).toBe("send");
-  expect(resolve(1)).toBe("draft");
-  expect(resolve(Symbol())).toBe("draft");
+  expect(resolve({})).toBe("draft");
 });

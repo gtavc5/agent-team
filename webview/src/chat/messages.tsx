@@ -1,3 +1,4 @@
+import { agentMentions } from "../../../shared/mentions";
 import { memo, useContext, useMemo, useState } from "react";
 import {
   DEFAULT_USER,
@@ -65,6 +66,21 @@ function MessageImages({ images }: { images: NonNullable<Message["images"]> }) {
   );
 }
 
+export function MessageAttachments({ msg }: { msg: Message }) {
+  return (
+    <>
+      {msg.images && msg.images.length > 0 && <MessageImages images={msg.images} />}
+      {msg.kind === "user" && !!msg.files?.length && (
+        <div className="attachment-chips">
+          {msg.files.map((file) => (
+            <AttachmentChip key={file.url} name={file.name} url={file.url} />
+          ))}
+        </div>
+      )}
+    </>
+  );
+}
+
 export function workerReportPrefix(content: string): string | undefined {
   return /^(Finished|Progress):(?=\r?\n|$)/.exec(content)?.[0];
 }
@@ -75,8 +91,8 @@ export function renderMentionContent(
   workerAgent?: AgentInfo,
   onOpenRaw?: (block: RawBlock, opener: HTMLElement) => void,
 ) {
-  const match = content.match(/^@(\S+)(\s+|$)/);
-  if (!match) {
+  const match = agentMentions(content, agents)[0];
+  if (match?.start !== 0) {
     const workerPrefix = workerAgent && workerReportPrefix(content);
     return (
       <MdBlock
@@ -88,20 +104,14 @@ export function renderMentionContent(
       </MdBlock>
     );
   }
-  const mentionName = match[1];
-  const rest = content.slice(match[0].length);
-  const mentioned = agents.find((a) => a.name === mentionName);
+  const rest = content.slice(match.end).trimStart();
   return (
     <>
       <span
         className="mention-pill"
-        style={
-          mentioned
-            ? { background: `color-mix(in srgb, ${mentioned.color} 12%, transparent)` }
-            : undefined
-        }
+        style={{ background: `color-mix(in srgb, ${match.agent.color} 12%, transparent)` }}
       >
-        @{mentionName}
+        {content.slice(0, match.end)}
       </span>
       {rest && <MdBlock onOpenRaw={onOpenRaw}>{rest}</MdBlock>}
     </>
@@ -413,15 +423,7 @@ export const MessageItem = memo(function MessageItem({
               />
             )}
 
-            {msg.images && msg.images.length > 0 && <MessageImages images={msg.images} />}
-
-            {isUser && !!msg.files?.length && (
-              <div className="attachment-chips">
-                {msg.files.map((file) => (
-                  <AttachmentChip key={file.url} name={file.name} url={file.url} />
-                ))}
-              </div>
-            )}
+            <MessageAttachments msg={msg} />
 
             {isUser
               ? body && (

@@ -278,20 +278,9 @@ export function SidebarDebug({
       >
         <Previews sidebarOpen={sidebarOpen} />
         <VoiceSettings sidebarOpen={sidebarOpen} />
-        {status && (
-          <span
-            key={status.source}
-            className={`sidebar-debug-status${status.tone ? ` sidebar-debug-status-${status.tone}` : ""}`}
-            role="status"
-            title={status.source === "push" ? status.text : undefined}
-            aria-live={status.source === "snapshot" ? "polite" : undefined}
-          >
-            {status.text}
-          </span>
-        )}
         <button
           type="button"
-          className="sidebar-debug-action"
+          className="sidebar-debug-action sidebar-debug-test"
           aria-label="Send test push"
           title="Send test push"
           disabled={!connected || push.testing}
@@ -335,6 +324,17 @@ export function SidebarDebug({
         >
           <Icon name="camera" />
         </button>
+        {status && (
+          <span
+            key={status.source}
+            className={`sidebar-debug-status${status.tone ? ` sidebar-debug-status-${status.tone}` : ""}`}
+            role="status"
+            title={status.source === "push" ? status.text : undefined}
+            aria-live={status.source === "snapshot" ? "polite" : undefined}
+          >
+            {status.text}
+          </span>
+        )}
       </SidebarDisclosure>
       {children}
       {systemStatus && (

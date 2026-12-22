@@ -1,4 +1,5 @@
 import { exitPopup } from "../ui/useExitMotion";
+import { isSelectionOverlayActive } from "../ui/selectionOverlay";
 import {
   useId,
   useLayoutEffect,
@@ -71,7 +72,13 @@ export function useDialogKeys(
 
     // Listen in capture phase so Escape/Tab trap before workspace-wide shortcuts can observe them.
     const keydown = (event: KeyboardEvent) => {
-      if (event.isComposing || event.defaultPrevented || top() !== entry) return;
+      if (
+        event.isComposing ||
+        event.defaultPrevented ||
+        top() !== entry ||
+        isSelectionOverlayActive()
+      )
+        return;
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopImmediatePropagation();

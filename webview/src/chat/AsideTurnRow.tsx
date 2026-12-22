@@ -26,7 +26,7 @@ import { LocalDayContext, parseLocalDayKey } from "./localDay";
 import { CopyButton } from "../ui/CopyButton";
 import { MdBlock, StreamingMdBlock } from "./markdown";
 import { messageSegments } from "./messageSegments";
-import { renderMentionContent } from "./messages";
+import { MessageAttachments, renderMentionContent } from "./messages";
 import { TranscriptChoiceScope } from "./transcriptChoices";
 
 const COPYABLE_STATUSES = new Set(["done", "error", "outcome_unknown"]);
@@ -157,6 +157,7 @@ export function AsideTurnRow({
               onJumpToWorkspaceMessage={onJumpToWorkspaceMessage}
             />
           )}
+          <MessageAttachments msg={msg} />
           {msg.content && (
             <div className="aside-turn-content message-content" onCopy={copySelectionAsMarkdown}>
               {renderMentionContent(msg.content, aside.agents)}

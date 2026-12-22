@@ -98,22 +98,28 @@ function describeMicError(err: unknown): string {
 
 interface VoiceClip {
   context?: string;
-  sendRevision?: number | symbol;
+  sendRevision?: object;
   vendor: VoiceVendor;
   durationMs: number;
   blob: Blob;
-  workspaceId: string | null;
+  draftKey: string;
+  contextWs: string;
+  note?: boolean;
   mode: VoiceFinishMode;
 }
 
 interface UseVoiceRecorderOptions {
   context?: () => string;
-  sendRevision?: () => number | symbol;
+  sendRevision?: () => object;
   workspaces: readonly { id: string }[];
-  workspaceId: string | null;
+  draftKey: string;
+  contextWs: string;
+  note?: boolean;
+  resolveDraftKey?: (key: string) => string;
   disabled?: boolean;
+  allowSend?: boolean;
   onBeforeStart?: () => void;
-  onTranscript: (text: string, workspaceId: string | null, mode: VoiceFinishMode) => void;
+  onTranscript: (text: string, draftKey: string, mode: VoiceFinishMode, note: boolean) => void;
   onNotice?: (message: string) => void;
 }
 
@@ -122,7 +128,7 @@ export interface VoiceRecorderController {
   requesting: boolean;
   finishMode: VoiceFinishMode;
   elapsedSec: number;
-  level: number;
+  levels: readonly number[];
   error: string | null;
   canRetry: boolean;
   pending: boolean;
@@ -146,21 +152,27 @@ function getAudioContextCtor(): AudioContextConstructor | null {
   return w.AudioContext ?? w.webkitAudioContext ?? null;
 }
 
-function startMeter(stream: MediaStream, onLevel: (level: number) => void) {
+const SILENT_METER: readonly number[] = Array(10).fill(0);
+
+function startMeter(stream: MediaStream, onLevels: (levels: readonly number[]) => void) {
   const AudioCtx = getAudioContextCtor();
   if (!AudioCtx) return;
   let ctx: AudioContext | undefined;
   try {
     ctx = new AudioCtx();
+    void ctx.resume?.().catch(() => {});
     const analyser = ctx.createAnalyser();
-    analyser.fftSize = 256;
+    analyser.fftSize = 2048;
     ctx.createMediaStreamSource(stream).connect(analyser);
     const samples = new Uint8Array(analyser.fftSize);
+    let levels = SILENT_METER;
     const timer = setInterval(() => {
       analyser.getByteTimeDomainData(samples);
       let sum = 0;
       for (const sample of samples) sum += ((sample - 128) / 128) ** 2;
-      onLevel(Math.min(1, Math.sqrt(sum / samples.length) * 4.5));
+      const rms = Math.sqrt(sum / samples.length);
+      levels = [...levels.slice(1), Math.log1p(100 * rms) / Math.log1p(100)];
+      onLevels(levels);
     }, 80);
     return () => {
       clearInterval(timer);
@@ -176,7 +188,7 @@ export function captureVoice(
   stream: MediaStream,
   signal: AbortSignal,
   vendor: VoiceVendor,
-  onLevel: (level: number) => void,
+  onLevels: (levels: readonly number[]) => void,
   onElapsed: (seconds: number) => void,
 ) {
   const release = () => {
@@ -196,7 +208,7 @@ export function captureVoice(
 
   const chunks: Blob[] = [];
   const started = performance.now();
-  const meter = startMeter(stream, onLevel);
+  const meter = startMeter(stream, onLevels);
   let mode: VoiceFinishMode = "draft";
   let durationMs: number | undefined;
   const finish = (choice: VoiceFinishMode) => {
@@ -264,7 +276,7 @@ function contextHeader(raw: string, key?: string) {
 
 export function voiceRequest(clip: VoiceClip, signal: AbortSignal, pageUrl: string) {
   const url = new URL("api/transcribe", pageUrl);
-  if (clip.workspaceId) url.searchParams.set("ws", clip.workspaceId);
+  url.searchParams.set("ws", clip.contextWs);
   url.searchParams.set("vendor", clip.vendor);
   const headers = new Headers({
     "Content-Type": clip.blob.type || "audio/webm",
@@ -285,60 +297,83 @@ export function voiceRequest(clip: VoiceClip, signal: AbortSignal, pageUrl: stri
 }
 
 export function voiceDestination(
-  clip: Pick<VoiceClip, "mode" | "workspaceId" | "sendRevision">,
+  clip: Pick<VoiceClip, "mode" | "contextWs" | "draftKey" | "sendRevision">,
   signal: AbortSignal,
-  target: Pick<UseVoiceRecorderOptions, "workspaceId" | "workspaces" | "disabled" | "sendRevision">,
+  target: Pick<
+    UseVoiceRecorderOptions,
+    "draftKey" | "resolveDraftKey" | "workspaces" | "disabled" | "sendRevision"
+  >,
 ) {
-  if (signal.aborted || !target.workspaces.some((ws) => ws.id === clip.workspaceId)) return null;
+  if (signal.aborted || !target.workspaces.some((ws) => ws.id === clip.contextWs)) return null;
   // A retry or late result cannot authorize sending a different draft or selection.
   const active =
     !target.disabled &&
-    target.workspaceId === clip.workspaceId &&
+    target.draftKey === clip.draftKey &&
     clip.sendRevision === target.sendRevision?.();
-  return { workspaceId: clip.workspaceId, mode: active ? clip.mode : ("draft" as const) };
+  return {
+    draftKey: target.resolveDraftKey?.(clip.draftKey) ?? clip.draftKey,
+    mode: active ? clip.mode : ("draft" as const),
+  };
 }
 
 interface VoiceRun {
   controller: AbortController;
-  workspaceId: string | null;
+  contextWs: string;
+  requesting?: boolean;
+  draftKey: string;
   transcribing: boolean;
-  sendRevision?: number | symbol;
+  sendRevision?: object;
   finish?: (mode: VoiceFinishMode) => void;
 }
 
+export function finishVoiceOnSwitch(run: Pick<VoiceRun, "draftKey" | "finish">, draftKey: string) {
+  if (run.draftKey === draftKey || !run.finish) return;
+  run.finish("draft");
+  run.finish = undefined;
+}
+
 interface VoiceActivity {
-  workspaceId: string | null;
+  draftKey: string;
   phase: "requesting" | "recording" | "transcribing";
 }
 
-export function voicePhase(activity: VoiceActivity | null, workspaceId: string | null) {
-  return activity?.workspaceId === workspaceId ? activity.phase : "idle";
+export function voicePhase(activity: VoiceActivity | null, draftKey: string) {
+  return activity?.draftKey === draftKey ? activity.phase : "idle";
 }
 
 export function useVoiceRecorder({
   context,
   workspaces,
-  workspaceId,
+  draftKey,
+  contextWs,
+  note,
+  resolveDraftKey,
   disabled = false,
+  allowSend = true,
   sendRevision,
   onBeforeStart,
   onTranscript,
   onNotice,
 }: UseVoiceRecorderOptions): VoiceRecorderController {
   const [activity, setActivity] = useState<VoiceActivity | null>(null);
-  const phase = voicePhase(activity, workspaceId);
+  const phase = voicePhase(activity, draftKey);
   const [finishMode, setFinishMode] = useState<VoiceFinishMode>("draft");
   const [elapsedSec, setElapsedSec] = useState(0);
-  const [level, setLevel] = useState(0);
-  const [error, setError] = useState<string | null>(null);
+  const [levels, setLevels] = useState(SILENT_METER);
+  const [error, setError] = useState<{
+    draftKey: string;
+    contextWs: string;
+    message: string;
+  } | null>(null);
   const [failedClip, setFailedClip] = useState<VoiceClip | null>(null);
   const current = useRef<VoiceRun | null>(null);
   const latest = useRef({
     context,
     onTranscript,
     onNotice,
-    workspaceId,
+    draftKey,
     workspaces,
+    resolveDraftKey,
     disabled,
     sendRevision,
   });
@@ -347,8 +382,9 @@ export function useVoiceRecorder({
       context,
       onTranscript,
       onNotice,
-      workspaceId,
+      draftKey,
       workspaces,
+      resolveDraftKey,
       disabled,
       sendRevision,
     };
@@ -364,13 +400,13 @@ export function useVoiceRecorder({
     current.current = null;
     setActivity(null);
     setElapsedSec(0);
-    setLevel(0);
+    setLevels(SILENT_METER);
   }, []);
 
   const transcribe = useCallback(
     async (clip: VoiceClip, run: VoiceRun) => {
       run.transcribing = true;
-      setActivity({ workspaceId: clip.workspaceId, phase: "transcribing" });
+      setActivity({ draftKey: clip.draftKey, phase: "transcribing" });
       setFinishMode(clip.mode);
       dismissError();
       const { signal } = run.controller;
@@ -392,11 +428,14 @@ export function useVoiceRecorder({
       } catch (error) {
         if (signal.aborted) return;
         setFailedClip(clip);
-        setError(
-          error instanceof Error && !(error instanceof TypeError)
-            ? error.message
-            : "Transcription failed.",
-        );
+        setError({
+          draftKey: clip.draftKey,
+          contextWs: clip.contextWs,
+          message:
+            error instanceof Error && !(error instanceof TypeError)
+              ? error.message
+              : "Transcription failed.",
+        });
         return;
       } finally {
         if (!signal.aborted) {
@@ -410,14 +449,14 @@ export function useVoiceRecorder({
         latest.current.onNotice?.("No speech detected.");
         return;
       }
-      latest.current.onTranscript(text, destination.workspaceId, destination.mode);
+      latest.current.onTranscript(text, destination.draftKey, destination.mode, !!clip.note);
     },
     [dismissError],
   );
 
   const start = useCallback(() => {
-    if (disabled || current.current?.workspaceId === workspaceId) return;
-    if (current.current || (failedClip && failedClip.workspaceId !== workspaceId)) {
+    if (disabled || current.current?.draftKey === draftKey) return;
+    if (current.current || (failedClip && failedClip.draftKey !== draftKey)) {
       onNotice?.("Finish or dismiss the voice clip in the other session first.");
       return;
     }
@@ -426,32 +465,44 @@ export function useVoiceRecorder({
       vendor = voiceVendor();
       voiceKey(vendor);
     } catch (err) {
-      setError(
-        err instanceof DOMException ? "Could not access browser storage." : (err as Error).message,
-      );
+      setError({
+        draftKey,
+        contextWs,
+        message:
+          err instanceof DOMException
+            ? "Could not access browser storage."
+            : (err as Error).message,
+      });
       return;
     }
     const unsupported = voiceSupportError();
     if (unsupported) {
-      setError(unsupported);
+      setError({ draftKey, contextWs, message: unsupported });
       return;
     }
     onBeforeStart?.();
-    const run: VoiceRun = { controller: new AbortController(), workspaceId, transcribing: false };
+    const run: VoiceRun = {
+      controller: new AbortController(),
+      draftKey,
+      contextWs,
+      requesting: true,
+      transcribing: false,
+    };
     current.current = run;
     const { signal } = run.controller;
-    setActivity({ workspaceId, phase: "requesting" });
+    setActivity({ draftKey, phase: "requesting" });
     dismissError();
     setElapsedSec(0);
-    setLevel(0);
+    setLevels(SILENT_METER);
     setFinishMode("draft");
 
     void (async () => {
       try {
         const stream = await openVoiceStream(() => !signal.aborted);
-        const capture = captureVoice(stream, signal, vendor, setLevel, setElapsedSec);
+        const capture = captureVoice(stream, signal, vendor, setLevels, setElapsedSec);
+        run.requesting = false;
         run.finish = capture.finish;
-        setActivity({ workspaceId, phase: "recording" });
+        setActivity({ draftKey, phase: "recording" });
         const clip = await capture.result;
         if (signal.aborted) return;
         if (!clip.blob.size) {
@@ -460,21 +511,27 @@ export function useVoiceRecorder({
           return;
         }
         const context =
-          latest.current.workspaceId === workspaceId ? latest.current.context?.() : undefined;
+          latest.current.draftKey === draftKey ? latest.current.context?.() : undefined;
         void transcribe(
-          { ...clip, workspaceId, vendor, context, sendRevision: run.sendRevision },
+          { ...clip, draftKey, contextWs, note, vendor, context, sendRevision: run.sendRevision },
           run,
         );
       } catch (error) {
         if (signal.aborted) return;
         cancel();
-        setError(run.finish ? "Recording stopped unexpectedly." : describeMicError(error));
+        setError({
+          draftKey,
+          contextWs,
+          message: run.finish ? "Recording stopped unexpectedly." : describeMicError(error),
+        });
       }
     })();
   }, [
     disabled,
     onBeforeStart,
-    workspaceId,
+    draftKey,
+    contextWs,
+    note,
     cancel,
     dismissError,
     transcribe,
@@ -486,7 +543,8 @@ export function useVoiceRecorder({
     if (disabled || !failedClip || current.current) return;
     const run = {
       controller: new AbortController(),
-      workspaceId: failedClip.workspaceId,
+      draftKey: failedClip.draftKey,
+      contextWs: failedClip.contextWs,
       transcribing: true,
     };
     current.current = run;
@@ -495,15 +553,13 @@ export function useVoiceRecorder({
 
   useLayoutEffect(() => {
     const run = current.current;
-    if (
-      run &&
-      ((!run.transcribing && run.workspaceId !== workspaceId) ||
-        (run.workspaceId && !workspaces.some((w) => w.id === run.workspaceId)))
-    )
-      cancel();
-    if (failedClip?.workspaceId && !workspaces.some((w) => w.id === failedClip.workspaceId))
-      dismissError();
-  }, [workspaceId, workspaces, failedClip, cancel, dismissError]);
+    if (run && !workspaces.some((w) => w.id === run.contextWs)) cancel();
+    else if (run && !run.transcribing) {
+      if (run.requesting && run.draftKey !== draftKey) cancel();
+      else finishVoiceOnSwitch(run, draftKey);
+    }
+    if (error && !workspaces.some((w) => w.id === error.contextWs)) dismissError();
+  }, [draftKey, workspaces, error, cancel, dismissError]);
 
   useLayoutEffect(() => {
     const releaseMic = () => {
@@ -526,9 +582,13 @@ export function useVoiceRecorder({
     requesting: phase === "requesting",
     finishMode,
     elapsedSec,
-    level,
-    error: failedClip && failedClip.workspaceId !== workspaceId ? null : error,
-    canRetry: failedClip?.workspaceId === workspaceId,
+    levels,
+    error:
+      error && (resolveDraftKey?.(error.draftKey) ?? error.draftKey) === draftKey
+        ? error.message
+        : null,
+    canRetry:
+      !!failedClip && (resolveDraftKey?.(failedClip.draftKey) ?? failedClip.draftKey) === draftKey,
     pending: Boolean(activity || failedClip),
     start,
     cancel,
@@ -536,7 +596,7 @@ export function useVoiceRecorder({
       const run = current.current;
       if (!run?.finish) return;
       run.sendRevision = sendRevision?.();
-      run.finish(mode);
+      run.finish(allowSend ? mode : "draft");
       run.finish = undefined;
     },
     retry,

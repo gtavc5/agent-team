@@ -237,6 +237,7 @@ export class Server {
     });
     this.projects = new ProjectManager(baseDir, this.workspaceHub.projectHost());
     this.asideHub = new AsideHub({
+      hydrateAsideQuote: (quote, target) => this.workspaceHub.hydrateAsideQuote(quote, target),
       baseDir,
       uploadsDir: this.uploadsDir,
       registry: this.registry,

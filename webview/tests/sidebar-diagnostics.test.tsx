@@ -40,12 +40,12 @@ function stubPush({ stale = false } = {}) {
   vi.stubGlobal("Notification", notification);
   vi.stubGlobal("navigator", {
     userAgent: "Desktop",
-    serviceWorker: {
+    serviceWorker: Object.assign(new EventTarget(), {
       register: vi.fn().mockResolvedValue(undefined),
       ready: Promise.resolve({
         pushManager: { getSubscription: () => Promise.resolve(stale ? old : null), subscribe },
       }),
-    },
+    }),
   });
   return { endpoint, unsubscribe, subscribe, notification, oldEndpoint, removeOld };
 }
@@ -153,7 +153,7 @@ it("replaces a stale subscription, sends a test, and unsubscribes only on explic
   expect(bell().getAttribute("aria-pressed")).toBe("true");
   click(debug);
   await flushEffects(() => click("Send test push"));
-  expect(status()).toBe("1 failed, 2 accepted");
+  expect(status()).toBe("Sent to push relay (2) · 1 failed");
   await clickBell();
   expect(unsubscribe).toHaveBeenCalledTimes(1);
   expect(removeOld).toHaveBeenCalledTimes(1);

@@ -38,7 +38,7 @@ it("keeps file choices and text edits with the draft that started them", () => {
   draft.syncContext(context("first"));
   draft.presentActiveDraft();
   expect(draft.getSnapshot().attachments.map((entry) => entry.file?.name)).toEqual(["voice.m4a"]);
-  expect(draft.getSnapshot().hasInput).toBe(true);
+  expect(draft.getSnapshot().text).toBe("First note");
 });
 
 it("renders files separately from ordinary message text", () => {

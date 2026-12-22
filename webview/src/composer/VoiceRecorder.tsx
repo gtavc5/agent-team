@@ -3,8 +3,6 @@ import type { VoiceRecorderController } from "./useVoiceRecorder";
 
 import "./VoiceBar.css";
 
-const METER_BARS = [0.45, 0.75, 1, 0.8, 0.5];
-
 export function formatElapsed(seconds: number): string {
   const safe = Math.max(0, Math.floor(seconds));
   const mins = Math.floor(safe / 60);
@@ -73,16 +71,13 @@ export function VoiceBar({
         <span className="voice-dot" aria-hidden="true" />
         <span className="voice-timer">{formatElapsed(voice.elapsedSec)}</span>
         <span className="voice-meter" aria-hidden="true">
-          {METER_BARS.map((weight, i) => {
-            const h = Math.max(0.18, Math.min(1, 0.18 + voice.level * weight));
-            return (
-              <span
-                key={i}
-                className="voice-meter-bar"
-                style={{ transform: `scaleY(${h.toFixed(2)})` }}
-              />
-            );
-          })}
+          {voice.levels.map((level, i) => (
+            <span
+              key={i}
+              className="voice-meter-bar"
+              style={{ transform: `scaleY(${(0.16 + 0.84 * level).toFixed(2)})` }}
+            />
+          ))}
         </span>
       </div>
       <div className="voice-actions">

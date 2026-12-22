@@ -1,7 +1,6 @@
 import { useState, useRef, useCallback, useEffect, useLayoutEffect } from "react";
-import type { Workspace } from "../domain/client";
+import type { Workspace, AsideJumpTarget } from "../domain/client";
 import type { ComposerDraftStore } from "./draftStore";
-import { appendTranscriptToDraft } from "./useVoiceRecorder";
 import {
   applyTextHighlight,
   buildBlockPick,
@@ -17,6 +16,10 @@ import {
 } from "./multiSelect";
 import {
   buildTextIndex,
+  findMessageRow,
+  rowAsideId,
+  rowMessageId,
+  MESSAGE_ROW,
   endpointExcerpt,
   hitTestPaintedInk,
   INK_EXCLUDED_SELECTOR,
@@ -41,7 +44,7 @@ const AUTOSCROLL_EDGE_PX = 28;
 const AUTOSCROLL_MAX_PX_S = 260;
 
 const DRAG_EXCLUDED_SELECTOR =
-  ".message-header, .compact-header, .step-header, .subagent-header, .banner-toggle, .history-hint";
+  ".aside-turn-header, .message-header, .compact-header, .step-header, .subagent-header, .banner-toggle, .history-hint";
 
 function isPickableDragTarget(target: Element | null): Element | null {
   if (!target) return null;
@@ -52,7 +55,7 @@ function isPickableDragTarget(target: Element | null): Element | null {
   ) {
     return null;
   }
-  const msgEl = target.closest(".message");
+  const msgEl = target.closest(MESSAGE_ROW);
   return msgEl && msgEl.querySelector(".message-content, .msg-images") ? msgEl : null;
 }
 
@@ -73,45 +76,47 @@ type TouchPhase = "idle" | "pending" | "armed" | "paint" | "scroll" | "cancelled
 export type MessagePicks = ReturnType<typeof useMessagePicks>;
 
 export function useMessagePicks(
-  activeWs: Workspace | undefined,
+  activeWs: Workspace,
   store: ComposerDraftStore,
-  attachedPicks: PickItem[],
+  annotations: PickItem[],
   messagesContainerRef: React.RefObject<HTMLDivElement | null>,
+  asides: readonly Workspace[],
+  onJumpToAside?: (target: AsideJumpTarget) => void,
 ) {
-  const { sendAnnotations: send } = store;
-  const activeWsId = activeWs?.id;
-  const activeWsRef = useRef(activeWs);
-  activeWsRef.current = activeWs;
+  const draftKey = store.getSnapshot().target?.key;
+  const sources = useRef(new Map<string, Workspace>());
+  sources.current = new Map([activeWs, ...asides].map((ws) => [ws.id, ws]));
+
+  const rowFor = useCallback(
+    (item: PickItem) =>
+      findMessageRow(item.messageId, item.sourceWsId === activeWs.id ? undefined : item.sourceWsId),
+    [activeWs.id],
+  );
+  const sourceFor = useCallback(
+    (row: Element) => sources.current.get(rowAsideId(row) ?? activeWs.id),
+    [activeWs.id],
+  );
 
   const [pickMode, setPickMode] = useState(false);
   const [activeIntent, setActiveIntent] = useState<Intent>("ask");
   const [boxArmed, setBoxArmed] = useState(false);
-  const [draftPicks, setDraftPicks] = useState<PickItem[]>([]);
   const [undoStack, setUndoStack] = useState<PickItem[][]>([]);
   const [editingKey, setEditingKey] = useState<string | null>(null);
   const [adjustEdge, setAdjustEdge] = useState<"start" | "end" | null>(null);
   const [liveExcerpt, setLiveExcerpt] = useState<string | null>(null);
   const [pickTrayOpen, setPickTrayOpen] = useState(false);
-  const [annotationNote, setAnnotationNote] = useState("");
-
   const activeIntentRef = useRef(activeIntent);
   activeIntentRef.current = activeIntent;
   const boxArmedRef = useRef(boxArmed);
   boxArmedRef.current = boxArmed;
-  const draftPicksRef = useRef(draftPicks);
-  draftPicksRef.current = draftPicks;
   const editingKeyRef = useRef(editingKey);
   editingKeyRef.current = editingKey;
   const adjustEdgeRef = useRef(adjustEdge);
   adjustEdgeRef.current = adjustEdge;
-  const annotationNoteRef = useRef(annotationNote);
-  annotationNoteRef.current = annotationNote;
-
   const liveStrokeRef = useRef<LiveStroke | null>(null);
   const isPaintingRef = useRef(false);
   const generation = useRef(0);
   const paintedHitsRef = useRef<PaintedHit[]>([]);
-  const originAttachedRef = useRef<PickItem[]>([]);
   const rafPaintRef = useRef<number | null>(null);
   const lastGestureHandledAtRef = useRef(0);
 
@@ -123,15 +128,17 @@ export function useMessagePicks(
     window.getSelection()?.removeAllRanges();
   }, []);
 
-  const commitPicks = useCallback((updater: (prev: PickItem[]) => PickItem[]) => {
-    setDraftPicks((prev) => {
+  const commitPicks = useCallback(
+    (updater: (prev: PickItem[]) => PickItem[]) => {
+      const { target, annotations: prev } = store.getSnapshot();
+      if (!target || target.key !== draftKey) return;
       const next = updater(prev);
-      if (next !== prev) {
-        setUndoStack((stack) => [...stack.slice(-24), prev]);
-      }
-      return next;
-    });
-  }, []);
+      if (next === prev) return;
+      setUndoStack((stack) => [...stack.slice(-24), prev]);
+      store.attachAnnotations(target.key, next);
+    },
+    [draftKey, store],
+  );
 
   const paintNow = useCallback(() => {
     const container = messagesContainerRef.current;
@@ -140,8 +147,9 @@ export function useMessagePicks(
       paintedHitsRef.current = paintInkLayers(container, [], resolveDomPath);
       return;
     }
-    const items: InkOverlayItem[] = draftPicksRef.current.map((p) => ({
+    const items: InkOverlayItem[] = store.getSnapshot().annotations.map((p) => ({
       key: p.key,
+      message: p.region?.viewportRect ? null : rowFor(p),
       messageId: p.messageId,
       intent: p.intent,
       anchor: p.anchor,
@@ -154,6 +162,7 @@ export function useMessagePicks(
     if (live && live.end > live.start) {
       items.push({
         key: "__live__",
+        message: live.msgEl,
         messageId: live.messageId,
         intent: live.intent,
         anchor: {
@@ -168,7 +177,7 @@ export function useMessagePicks(
       });
     }
     paintedHitsRef.current = paintInkLayers(container, items, resolveDomPath);
-  }, [messagesContainerRef, pickMode]);
+  }, [messagesContainerRef, pickMode, rowFor, store]);
 
   const schedulePaint = useCallback(() => {
     if (rafPaintRef.current != null) return;
@@ -187,8 +196,6 @@ export function useMessagePicks(
 
   const enterPickMode = useCallback(() => {
     blurActiveInput();
-    originAttachedRef.current = attachedPicks;
-    setDraftPicks(attachedPicks);
     setUndoStack([]);
     setBoxArmed(false);
     setEditingKey(null);
@@ -196,34 +203,29 @@ export function useMessagePicks(
     setLiveExcerpt(null);
     setPickTrayOpen(false);
     setPickMode(true);
-  }, [attachedPicks, blurActiveInput]);
+  }, [blurActiveInput]);
+
+  const enterBoxMode = useCallback(() => {
+    enterPickMode();
+    setBoxArmed(true);
+  }, [enterPickMode]);
 
   const exitPickMode = useCallback(() => {
     liveStrokeRef.current = null;
     isPaintingRef.current = false;
     generation.current++;
-    originAttachedRef.current = [];
     setPickMode(false);
     setBoxArmed(false);
-    setDraftPicks([]);
     setUndoStack([]);
     setEditingKey(null);
     setAdjustEdge(null);
     setLiveExcerpt(null);
     setPickTrayOpen(false);
-    setAnnotationNote("");
   }, [isPaintingRef]);
 
-  const attachedRef = useRef(attachedPicks);
   useLayoutEffect(() => {
-    const previous = attachedRef.current;
-    attachedRef.current = attachedPicks;
-    if (!pickMode || !previous.length) return;
-    const removed = previous.filter((p) => !attachedPicks.includes(p));
-    if (removed.length) setDraftPicks((current) => current.filter((p) => !removed.includes(p)));
-  }, [pickMode, attachedPicks]);
-
-  useLayoutEffect(exitPickMode, [activeWsId, exitPickMode]);
+    exitPickMode();
+  }, [draftKey, exitPickMode]);
 
   useLayoutEffect(() => {
     const list = messagesContainerRef.current;
@@ -236,7 +238,7 @@ export function useMessagePicks(
   }, [messagesContainerRef, pickMode]);
   useLayoutEffect(() => {
     paintNow();
-  }, [paintNow, pickMode, draftPicks, editingKey, activeWs?.messages]);
+  }, [paintNow, pickMode, annotations, editingKey, activeWs.messages, asides]);
 
   useEffect(() => {
     const container = messagesContainerRef.current;
@@ -246,7 +248,7 @@ export function useMessagePicks(
       typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => schedulePaint()) : null;
     if (ro) {
       ro.observe(container);
-      for (const msg of container.querySelectorAll(".message")) ro.observe(msg);
+      for (const msg of container.querySelectorAll(MESSAGE_ROW)) ro.observe(msg);
     }
 
     const mo =
@@ -255,12 +257,24 @@ export function useMessagePicks(
             for (const rec of records) {
               const t = rec.target;
               if (t instanceof Element && t.closest(".ink-layer")) continue;
+              if (
+                rec.type === "childList" &&
+                [...rec.addedNodes, ...rec.removedNodes].every(
+                  (n) => n instanceof Element && n.matches(".ink-layer"),
+                )
+              )
+                continue;
               schedulePaint();
               break;
             }
           })
         : null;
-    mo?.observe(container, { childList: true, subtree: true, characterData: true });
+    mo?.observe(container, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+      attributeFilter: ["inert"],
+    });
 
     const onNestedScroll = () => schedulePaint();
     container.addEventListener("scroll", onNestedScroll, true);
@@ -282,7 +296,7 @@ export function useMessagePicks(
         rafPaintRef.current = null;
       }
     };
-  }, [pickMode, messagesContainerRef, schedulePaint, activeWs?.messages.length]);
+  }, [pickMode, messagesContainerRef, schedulePaint, activeWs.messages.length]);
 
   const computeRange = (
     index: TextIndex,
@@ -312,13 +326,13 @@ export function useMessagePicks(
       schedulePaint();
       return;
     }
-    const ws = activeWsRef.current;
+    const ws = sourceFor(live.msgEl);
     const msg = ws?.messages.find((m) => m.id === live.messageId);
     if (!ws || !msg) {
       schedulePaint();
       return;
     }
-    const item = buildTextPick(msg, ws.agents, live.index, live.start, live.end, live.intent);
+    const item = buildTextPick(msg, ws, live.index, live.start, live.end, live.intent);
     if (!item) {
       schedulePaint();
       return;
@@ -326,18 +340,18 @@ export function useMessagePicks(
     setEditingKey(null);
     setAdjustEdge(null);
     commitPicks((prev) => applyTextHighlight(prev, item, live.index));
-  }, [commitPicks, isPaintingRef, schedulePaint]);
+  }, [commitPicks, isPaintingRef, schedulePaint, sourceFor]);
 
   const adjustEditedBoundary = useCallback(
     (msgEl: Element, x: number, y: number, target: Element | null) => {
       const key = editingKeyRef.current;
       const edge = adjustEdgeRef.current;
       if (!key || !edge) return false;
-      const current = draftPicksRef.current.find((p) => p.key === key);
+      const current = store.getSnapshot().annotations.find((p) => p.key === key);
       if (!current?.anchor) return false;
-      const msgId = msgEl.id.startsWith("msg-") ? msgEl.id.slice(4) : "";
-      if (msgId !== current.messageId) return false;
-      const ws = activeWsRef.current;
+      const msgId = rowMessageId(msgEl);
+      if (msgEl !== rowFor(current)) return false;
+      const ws = sourceFor(msgEl);
       const msg = ws?.messages.find((m) => m.id === msgId);
       if (!ws || !msg) return false;
       const index = buildTextIndex(msgEl);
@@ -360,7 +374,7 @@ export function useMessagePicks(
         nextEnd = Math.max(offset, nextStart + 1);
       }
       if (nextEnd <= nextStart) return false;
-      const updated = buildTextPick(msg, ws.agents, index, nextStart, nextEnd, current.intent);
+      const updated = buildTextPick(msg, ws, index, nextStart, nextEnd, current.intent);
       if (!updated) return false;
       commitPicks((prev) => {
         const rest = prev.filter((p) => p.key !== key);
@@ -369,16 +383,16 @@ export function useMessagePicks(
       setEditingKey(updated.key);
       return true;
     },
-    [commitPicks],
+    [commitPicks, rowFor, sourceFor, store],
   );
 
   const handleTapOnContent = useCallback(
     (target: Element, x: number, y: number) => {
-      const msgEl = target.closest(".message");
+      const msgEl = target.closest(MESSAGE_ROW);
       if (!msgEl) return false;
       if (target.closest(INK_EXCLUDED_SELECTOR) || target.closest("summary")) return false;
-      const msgId = msgEl.id.startsWith("msg-") ? msgEl.id.slice(4) : "";
-      const ws = activeWsRef.current;
+      const msgId = rowMessageId(msgEl);
+      const ws = sourceFor(msgEl);
       const msg = ws?.messages.find((m) => m.id === msgId);
       if (!ws || !msg) return false;
 
@@ -401,8 +415,8 @@ export function useMessagePicks(
 
       const mediaTarget = resolveMediaPickTarget(target, msgEl);
       if (mediaTarget) {
-        const item = buildBlockPick(msg, ws.agents, mediaTarget, activeIntentRef.current);
-        const existing = draftPicksRef.current.find((p) => p.key === item.key);
+        const item = buildBlockPick(msg, ws, mediaTarget, activeIntentRef.current);
+        const existing = store.getSnapshot().annotations.find((p) => p.key === item.key);
         if (existing) {
           setEditingKey(existing.key);
           return true;
@@ -432,7 +446,7 @@ export function useMessagePicks(
       const blockPath = resolvePickTarget(target, msgEl)?.blockPath ?? null;
       const item = buildTextPick(
         msg,
-        ws.agents,
+        ws,
         index,
         range.start,
         range.end,
@@ -443,7 +457,7 @@ export function useMessagePicks(
       commitPicks((prev) => applyTextHighlight(prev, item, index));
       return true;
     },
-    [adjustEditedBoundary, commitPicks],
+    [adjustEditedBoundary, commitPicks, sourceFor, store],
   );
 
   // Native touch + pointer gesture arbitration & selection suppression while pickMode is active.
@@ -862,16 +876,14 @@ export function useMessagePicks(
   ]);
 
   const handleUndo = useCallback(() => {
-    setUndoStack((stack) => {
-      if (stack.length === 0) return stack;
-      const prev = stack[stack.length - 1];
-      setDraftPicks(prev);
-      setEditingKey(null);
-      setAdjustEdge(null);
-      if (prev.length === 0) setPickTrayOpen(false);
-      return stack.slice(0, -1);
-    });
-  }, []);
+    const prev = undoStack.at(-1);
+    if (!prev || !draftKey || store.getSnapshot().target?.key !== draftKey) return;
+    store.attachAnnotations(draftKey, prev);
+    setUndoStack(undoStack.slice(0, -1));
+    setEditingKey(null);
+    setAdjustEdge(null);
+    if (prev.length === 0) setPickTrayOpen(false);
+  }, [draftKey, store, undoStack]);
 
   useEffect(() => {
     if (!pickMode) return;
@@ -879,12 +891,14 @@ export function useMessagePicks(
       if (e.defaultPrevented || e.isComposing) return;
       const target = e.target;
       if (
+        e.key !== "Escape" &&
         target instanceof HTMLElement &&
         (target.isContentEditable || target.matches("input, textarea, select"))
       )
         return;
       if (e.key === "Escape") {
         e.preventDefault();
+        e.stopImmediatePropagation();
         if (boxArmedRef.current) {
           setBoxArmed(false);
         } else if (liveStrokeRef.current) {
@@ -925,19 +939,20 @@ export function useMessagePicks(
         }
       }
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    // Capture phase ensures Pick/Box handles Escape before underlying overlays or popovers.
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [pickMode, pickTrayOpen, clearLiveStroke, exitPickMode, handleUndo]);
 
   const handleRecolorPick = useCallback(
     (key: string, intent: Intent) => {
-      const item = draftPicksRef.current.find((p) => p.key === key);
+      const item = store.getSnapshot().annotations.find((p) => p.key === key);
       if (!item) return;
-      const msgEl = document.getElementById(`msg-${item.messageId}`);
+      const msgEl = rowFor(item);
       const index = msgEl ? buildTextIndex(msgEl) : null;
       commitPicks((prev) => recolorPick(prev, key, intent, index));
     },
-    [commitPicks],
+    [commitPicks, rowFor, store],
   );
 
   const handleRemoveDraftPick = useCallback(
@@ -971,17 +986,17 @@ export function useMessagePicks(
 
   const handleExpandPickToBlock = useCallback(
     (key: string) => {
-      const item = draftPicksRef.current.find((p) => p.key === key);
-      const ws = activeWsRef.current;
-      const msg = ws?.messages.find((m) => m.id === item?.messageId);
+      const item = store.getSnapshot().annotations.find((p) => p.key === key);
+      const ws = item?.sourceWsId && sources.current.get(item.sourceWsId);
+      const msg = ws ? ws.messages.find((m) => m.id === item?.messageId) : undefined;
       if (!item || !ws || !msg || !item.blockPath) return;
-      const msgEl = document.getElementById(`msg-${item.messageId}`);
+      const msgEl = rowFor(item);
       if (!msgEl) return;
       const target = resolveDomPath(msgEl, item.blockPath);
       if (!target) return;
       const resolved = resolvePickTarget(target, msgEl);
       if (!resolved) return;
-      const expanded = buildBlockPick(msg, ws.agents, resolved, item.intent);
+      const expanded = buildBlockPick(msg, ws, resolved, item.intent);
       commitPicks((prev) => {
         const filtered = prev.filter((p) => p.key !== key && p.key !== expanded.key);
         const idx = prev.findIndex((p) => p.key === key);
@@ -991,16 +1006,16 @@ export function useMessagePicks(
       });
       if (editingKeyRef.current === key) setEditingKey(expanded.key);
     },
-    [commitPicks],
+    [commitPicks, rowFor, store],
   );
 
   const handleExpandPickToWhole = useCallback(
     (key: string) => {
-      const item = draftPicksRef.current.find((p) => p.key === key);
-      const ws = activeWsRef.current;
-      const msg = ws?.messages.find((m) => m.id === item?.messageId);
+      const item = store.getSnapshot().annotations.find((p) => p.key === key);
+      const ws = item?.sourceWsId && sources.current.get(item.sourceWsId);
+      const msg = ws ? ws.messages.find((m) => m.id === item?.messageId) : undefined;
       if (!item || !ws || !msg) return;
-      const whole = buildWholeMessagePick(msg, ws.agents, item.intent);
+      const whole = buildWholeMessagePick(msg, ws, item.intent);
       commitPicks((prev) => {
         const idx = prev.findIndex((p) => p.key === key);
         const filtered = prev.filter((p) => p.key !== key && p.key !== whole.key);
@@ -1010,77 +1025,26 @@ export function useMessagePicks(
       });
       if (editingKeyRef.current === key) setEditingKey(whole.key);
     },
-    [commitPicks],
+    [commitPicks, store],
   );
 
-  const handleJumpToPick = useCallback((pick: PickItem) => {
-    const msgEl = document.getElementById(`msg-${pick.messageId}`);
-    msgEl?.scrollIntoView({ behavior: "smooth", block: "center" });
-    setEditingKey(pick.key);
-    setPickTrayOpen(false);
-  }, []);
-
-  const appendAnnotationNote = useCallback((transcript: string) => {
-    setAnnotationNote((prev) => appendTranscriptToDraft(prev, transcript));
-  }, []);
-
-  const handleAttachPicks = useCallback(() => {
-    const currentPicks = draftPicksRef.current;
-    const note = annotationNoteRef.current.trim();
-    if (!currentPicks.length && !note) return;
-    if (activeWsId)
-      store.attachAnnotations(
-        activeWsId,
-        currentPicks,
-        appendTranscriptToDraft(store.textFor(activeWsId), note),
-      );
-    exitPickMode();
-  }, [activeWsId, exitPickMode, store]);
-
-  const handleSendPicksNow = useCallback(
-    async (extraNote?: string) => {
-      const ws = activeWsRef.current;
-      if (!ws) return false;
-      const snapshotWsId = ws.id;
-      const snapshotPicks = draftPicksRef.current;
-      const combinedNote = extraNote
-        ? appendTranscriptToDraft(annotationNoteRef.current, extraNote)
-        : annotationNoteRef.current;
-      const trimmedNote = combinedNote.trim();
-      if (!snapshotPicks.length && !trimmedNote) return false;
-      const epoch = generation.current;
-      const sent = await send(ws.id, {
-        picks: snapshotPicks,
-        note: trimmedNote,
-        agents: ws.agents,
-        replacedPicks: originAttachedRef.current,
-      });
-      const sameSelection =
-        generation.current === epoch && activeWsRef.current?.id === snapshotWsId;
-      if (!sent) {
-        if (extraNote) {
-          if (sameSelection) appendAnnotationNote(extraNote);
-          else
-            store.appendTranscript(
-              snapshotWsId,
-              appendTranscriptToDraft(store.textFor(snapshotWsId), extraNote),
-            );
-        }
-        return false;
-      }
-      if (!sameSelection) return true;
-      const remaining = draftPicksRef.current.filter((p) => !snapshotPicks.includes(p));
-      if (remaining.length === 0) {
-        exitPickMode();
+  const handleJumpToPick = useCallback(
+    (pick: PickItem) => {
+      const ws = pick.sourceWsId ? sources.current.get(pick.sourceWsId) : undefined;
+      if (ws?.aside && onJumpToAside) {
+        onJumpToAside({
+          rootWorkspaceId: ws.aside.parentWorkspaceId,
+          messageId: ws.aside.anchorMessageId,
+          asideId: ws.id,
+          asideMessageId: pick.messageId,
+        });
       } else {
-        setDraftPicks(remaining);
-        if (annotationNoteRef.current === combinedNote || !extraNote) {
-          setAnnotationNote("");
-        }
+        rowFor(pick)?.scrollIntoView({ behavior: "smooth", block: "center" });
       }
-      return true;
+      setEditingKey(pick.key);
+      setPickTrayOpen(false);
     },
-    [exitPickMode, send, appendAnnotationNote, store],
+    [onJumpToAside, rowFor],
   );
 
   const toggleBoxArmed = useCallback(() => {
@@ -1092,24 +1056,24 @@ export function useMessagePicks(
 
   const handleCaptureBox = useCallback(
     async (box: ViewportRect) => {
-      const ws = activeWsRef.current;
       const appRoot = document.querySelector(".app") ?? document.body;
-      if (!ws || !appRoot) return;
       const epoch = generation.current;
       const item = await capturePageRegion(
         box,
         appRoot,
         activeIntentRef.current,
-        ws.agents,
-        ws.messages,
+        activeWs.agents,
+        activeWs.messages,
+        activeWs.id,
+        asides,
       );
       if (!item || epoch !== generation.current) return;
       commitPicks((prev) => [...prev, item]);
     },
-    [commitPicks],
+    [activeWs, asides, commitPicks],
   );
 
-  const editingPick = editingKey ? (draftPicks.find((p) => p.key === editingKey) ?? null) : null;
+  const editingPick = editingKey ? (annotations.find((p) => p.key === editingKey) ?? null) : null;
 
   return {
     pickMode,
@@ -1119,7 +1083,6 @@ export function useMessagePicks(
     setBoxArmed,
     toggleBoxArmed,
     handleCaptureBox,
-    draftPicks,
     editingKey,
     editingPick,
     setEditingKey,
@@ -1130,12 +1093,9 @@ export function useMessagePicks(
     handleUndo,
     pickTrayOpen,
     setPickTrayOpen,
-    annotationNote,
-    setAnnotationNote,
-    appendAnnotationNote,
-    hasPendingAnnotation: draftPicks.length > 0 || annotationNote.trim().length > 0,
     isPaintingRef,
     enterPickMode,
+    enterBoxMode,
     exitPickMode,
     handleRecolorPick,
     handleRemoveDraftPick,
@@ -1144,7 +1104,5 @@ export function useMessagePicks(
     handleExpandPickToBlock,
     handleExpandPickToWhole,
     handleJumpToPick,
-    handleAttachPicks,
-    handleSendPicksNow,
   };
 }

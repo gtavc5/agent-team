@@ -34,6 +34,7 @@ import {
 } from "./SessionTasks";
 import { CopyButton } from "../ui/CopyButton";
 import { Icon } from "../ui/Icon";
+import { isSelectionOverlayTarget, useManagedPopover } from "../ui/selectionOverlay";
 import { ContextRing, contextPercent } from "../ui/ContextRing";
 import { InlineMd } from "../chat/markdown";
 import { RoleTag } from "../workspace/RoleTag";
@@ -487,6 +488,7 @@ function AgentActions({
   const id = useId();
   const trigger = useRef<HTMLButtonElement>(null);
   const list = useRef<HTMLDivElement>(null);
+  const syncManagedPopover = useManagedPopover(list, trigger, { restoreFocusOnEscape: true });
   function confirm(action: "clear" | "remove") {
     list.current?.hidePopover();
     // The trigger stays visible throughout confirmation and receives focus on dismissal.
@@ -496,13 +498,12 @@ function AgentActions({
   return (
     <div
       className="ap-agent-actions"
-      onKeyDown={(event) => {
-        // Let native Escape dismiss the popover without also closing the panel.
-        if (event.key === "Escape" && list.current?.matches(":popover-open"))
-          event.stopPropagation();
-      }}
       onBlur={(event) => {
-        if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget))
+        if (
+          event.relatedTarget &&
+          !event.currentTarget.contains(event.relatedTarget) &&
+          !isSelectionOverlayTarget(event.relatedTarget)
+        )
           list.current?.hidePopover();
       }}
     >
@@ -519,13 +520,15 @@ function AgentActions({
       <div
         id={id}
         ref={list}
-        popover="auto"
+        popover="manual"
+        data-popover-surface=""
         className="ap-action-list"
         role="group"
         aria-label={`Actions for ${name}`}
         onToggle={(event) => {
-          if (event.newState === "open")
-            list.current?.querySelector("button")?.focus({ preventScroll: true });
+          const visible = event.newState === "open";
+          syncManagedPopover(visible);
+          if (visible) list.current?.querySelector("button")?.focus({ preventScroll: true });
         }}
       >
         <button

@@ -557,7 +557,10 @@ export class WsMessageRouter {
             cancelled,
             ...(cancelled &&
               queued && {
-                message: wireMessage(queued, { unreported: anyWorkspace?.projectLink?.unreported }),
+                message: wireMessage(queued, {
+                  agents: anyWorkspace?.agents,
+                  unreported: anyWorkspace?.projectLink?.unreported,
+                }),
               }),
           });
         };
@@ -654,8 +657,12 @@ export class WsMessageRouter {
             }
             return asideResult({ ok: true, asideId: res.aside.id });
           };
-          const work = hub
-            .sendAside({
+          const send = async () => {
+            const missing = this.uploadImages(msg)?.filter((img) => !fs.existsSync(img.path));
+            if (missing?.length) await this.deps.fetchRemoteImages(missing);
+            return hub.sendAside({
+              images: msg.images,
+              files: msg.files,
               parentWorkspaceId,
               anchorMessageId,
               content,
@@ -664,7 +671,9 @@ export class WsMessageRouter {
               ...(retryTargetsOnly ? { retryTargetsOnly: true } : undefined),
               ...(quote ? { quote } : undefined),
               onAdmitted: sendResult,
-            })
+            });
+          };
+          const work = send()
             .then(sendResult)
             .catch((e: unknown) => {
               settleAdmission();
@@ -718,6 +727,14 @@ export class WsMessageRouter {
     }
   }
 
+  private uploadImages(msg: Extract<ClientWsMessage, { type: "send_message" | "aside_send" }>) {
+    return msg.images?.map(({ name, url }) => ({
+      name,
+      url,
+      path: path.join(this.deps.uploadsDir, path.basename(url)),
+    }));
+  }
+
   private handleSendMessage(
     ws: WebSocket,
     msg: Extract<ClientWsMessage, { type: "send_message" }>,
@@ -737,11 +754,7 @@ export class WsMessageRouter {
       if (msg.requestId !== undefined)
         this.deps.wsHub.sendJson(ws, { type: "send_receipt", requestId: msg.requestId });
     };
-    const images: RemoteImage[] | undefined = msg.images?.map((img) => ({
-      name: img.name,
-      url: img.url,
-      path: path.join(this.deps.uploadsDir, path.basename(img.url)),
-    }));
+    const images = this.uploadImages(msg);
     const send = async () => {
       try {
         await this.deps.workspaceHub.sendMessage(

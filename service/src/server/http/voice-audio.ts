@@ -20,6 +20,9 @@ export const audioExtensions = new Map([
 
 // Explicit demuxers and pipe-only input prevent an uploaded playlist or
 // container from redirecting ffmpeg to network resources or local files.
+// Omit -xerror: iOS WebKit WebM Opus clips emit non-monotonic negative
+// pre-skip DTS on opening packets, which ffmpeg fixes up cleanly unless
+// -xerror aborts muxing.
 export function pcmWav(audio: Buffer, extension: string, maxSeconds: number, signal: AbortSignal) {
   return new Promise<Buffer>((resolve, reject) => {
     signal.throwIfAborted();
@@ -29,7 +32,6 @@ export function pcmWav(audio: Buffer, extension: string, maxSeconds: number, sig
         "-nostdin",
         "-v",
         "error",
-        "-xerror",
         "-protocol_whitelist",
         "pipe",
         "-f",

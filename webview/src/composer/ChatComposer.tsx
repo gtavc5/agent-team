@@ -1,9 +1,11 @@
+import { agentMentions, asideMentions, mentionTrigger } from "../../../shared/mentions";
 import {
   lazy,
   Suspense,
   memo,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type ChangeEvent,
@@ -27,13 +29,14 @@ import {
 } from "../state/serverContext";
 import { exitPopup } from "../ui/useExitMotion";
 import { Icon } from "../ui/Icon";
+import { subscribeBoxCapture } from "../ui/selectionOverlay";
 import { AttachmentChip } from "../ui/AttachmentChip";
 import { isImeKeyEvent } from "../ui/ime";
 import { telemetryTarget } from "../ui/telemetryEvents";
 import { PHONE } from "../ui/viewportFacts";
 import { fitComposer } from "../viewport/fitComposer";
 import { ExtensionUi } from "../workspace/ExtensionUi";
-import { agentQueues, mentionedAgent } from "../workspace/agents";
+import { agentQueues } from "../workspace/agents";
 import { AgentAvatar, Avatar } from "../workspace/avatar";
 import { shortModel } from "../workspace/models";
 import { AsideComposerBar, useAsideScope } from "./AsideComposerBar";
@@ -44,7 +47,25 @@ import { StopControl } from "./StopControl";
 import type { ComposerDraftStore, ComposerDraftTarget } from "./draftStore";
 import { useComposerDraftState } from "./useComposerDraft";
 
-const CaptureTools = lazy(() => import("./CaptureTools"));
+let captureToolsPromise: Promise<typeof import("./CaptureTools")> | null = null;
+function loadCaptureTools() {
+  return (captureToolsPromise ??= import("./CaptureTools"));
+}
+const CaptureTools = lazy(loadCaptureTools);
+
+function blurActiveTextInput(textarea: HTMLTextAreaElement | null) {
+  textarea?.blur();
+  const active = document.activeElement;
+  if (
+    active instanceof HTMLElement &&
+    active !== textarea &&
+    (active instanceof HTMLInputElement ||
+      active instanceof HTMLTextAreaElement ||
+      active.isContentEditable)
+  ) {
+    active.blur();
+  }
+}
 
 const SCHEDULE_COMMAND: CommandInfo = {
   name: "schedule",
@@ -72,6 +93,23 @@ function chooseSuggestion<T extends { name: string }>(
     setIndex((i) => (i + direction + options.length) % options.length);
   }
   return true;
+}
+
+export function ComposerInputRow({
+  capturing,
+  textareaRef,
+  children,
+}: {
+  capturing: boolean;
+  textareaRef: RefObject<HTMLTextAreaElement | null>;
+  children: ReactNode;
+}) {
+  useLayoutEffect(() => {
+    // The draft store can append a transcript before React reveals the row.
+    if (!capturing && textareaRef.current) fitComposer(textareaRef.current);
+  }, [capturing, textareaRef]);
+
+  return <div className={capturing ? "input-row voice-hidden" : "input-row"}>{children}</div>;
 }
 
 export interface ChatComposerProps {
@@ -135,9 +173,9 @@ export const ChatComposer = memo(function ChatComposer({
     target: draftTarget,
     attachments,
     annotations,
-    targetOverride,
-    mentionTarget,
-    hasInput,
+    text,
+    note,
+    recoveredRecipient,
     sending,
     uploading,
     asideScope,
@@ -172,9 +210,22 @@ export const ChatComposer = memo(function ChatComposer({
     handleSend,
   } = draftStore;
 
-  const [activation, setActivation] = useState<{ kind: "pen" | "mic"; ws: string } | null>(null);
+  const [activation, setActivation] = useState<{ kind: "pen" | "mic" | "box"; ws: string } | null>(
+    null,
+  );
   const [capturing, setCapturing] = useState(false);
   const [picking, setPicking] = useState(false);
+  const draftKey = draftTarget?.key ?? workspace.id;
+  const canBoxFromOverlay = !projectSealed && !capturing;
+
+  useEffect(() => {
+    if (!canBoxFromOverlay) return;
+    return subscribeBoxCapture(() => {
+      void loadCaptureTools();
+      blurActiveTextInput(textareaRef.current);
+      setActivation({ kind: "box", ws: draftKey });
+    });
+  }, [canBoxFromOverlay, textareaRef, draftKey]);
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const [mentionIdx, setMentionIdx] = useState(0);
   const [asideInviting, setAsideInviting] = useState(false);
@@ -223,26 +274,28 @@ export const ChatComposer = memo(function ChatComposer({
       : [];
   const retryTargetBusy = retryTargetAgents.some((a) => agentQueues(a));
   const retryTargetNames = retryTargetAgents.map((a) => a.name).join(", ");
-  // The agent a Send would go to: selected aside advisor or first @mention in
-  // the draft, else the default agent. Recovery can be stopped without making Send queue.
-  const predictedAsideAgent =
-    isLiveAside && predictedAsideAgentId && !selectedAsideAgent
-      ? (agents.find((a) => a.id === predictedAsideAgentId) ?? null)
-      : null;
+  const routingText = [text, note].join("\n\n");
+  const mentioned = isLiveAside
+    ? asideMentions(
+        routingText,
+        agents.map((a) => ({ ...a, presetName: resolvedAside?.aside?.advisors[a.id]?.presetName })),
+      )
+    : agentMentions(routingText, agents).slice(0, 1);
   const targetAgent = isDraftAside
     ? null
-    : retryTargetAgents[0] ||
-      selectedAsideAgent ||
-      (targetOverride &&
-        agents.find((a) => a.id === targetOverride || a.name === targetOverride)) ||
-      mentionedAgent(agents, mentionTarget) ||
-      predictedAsideAgent ||
-      agents.find((a) => a.isDefault) ||
-      agents[0] ||
-      null;
+    : (retryTargetAgents[0] ??
+      agents.find((a) => a.id === recoveredRecipient) ??
+      mentioned[0]?.agent ??
+      selectedAsideAgent ??
+      agents.find((a) => a.id === predictedAsideAgentId) ??
+      agents.find((a) => a.isDefault) ??
+      agents[0] ??
+      null);
   const targetBusy = retryTargetAgents.length
     ? retryTargetBusy
-    : !!targetAgent && agentQueues(targetAgent);
+    : mentioned.length && !recoveredRecipient
+      ? mentioned.some(({ agent }) => agentQueues(agent))
+      : !!targetAgent && agentQueues(targetAgent);
   const stoppableAgents =
     connected && !isDraftAside
       ? agents.filter(
@@ -349,23 +402,28 @@ export const ChatComposer = memo(function ChatComposer({
 
   const sendFromComposer = () => {
     if (
+      !annotations.length &&
+      !note &&
+      !attachments.length &&
       textareaRef.current?.value.trim() === `/${SCHEDULE_COMMAND.name}` &&
       openSchedule("command")
     )
       return;
-    if (draftTarget) void handleSend(draftTarget, agents);
+    if (draftTarget) void handleSend(draftTarget);
   };
 
   const applyMention = useCallback(
     (candidate: MentionCandidate) => {
       const token = candidate.insertText ?? candidate.name;
       const val = textareaRef.current?.value ?? "";
-      const atIdx = val.lastIndexOf("@");
-      if (draftTarget && atIdx !== -1) {
-        replaceComposerText(draftTarget, val.slice(0, atIdx) + `@${token} `);
-      }
+      const cursor = textareaRef.current?.selectionStart ?? val.length;
+      const trigger = mentionTrigger(val, cursor);
       setMentionQuery(null);
-      if (draftTarget) draftStore.focusDraft(draftTarget);
+      if (!draftTarget || !trigger) return;
+      const before = val.slice(0, trigger.start) + `@${token} `;
+      replaceComposerText(draftTarget, before + val.slice(cursor));
+      draftStore.focusDraft(draftTarget);
+      textareaRef.current?.setSelectionRange(before.length, before.length);
     },
     [draftStore, draftTarget, replaceComposerText, textareaRef],
   );
@@ -380,8 +438,7 @@ export const ChatComposer = memo(function ChatComposer({
   const hasDraftPicks =
     !isDraftAside || (asideScope?.kind === "draft" && asideScope.picks.length > 0);
   const canSend =
-    (hasInput || (!inAsideScope && (annotations.length > 0 || attachments.length > 0))) &&
-    hasDraftPicks;
+    (!!text.trim() || !!note || annotations.length > 0 || attachments.length > 0) && hasDraftPicks;
   const showPrimary = !targetBusy || canSend || sending || uploading;
   const primaryLabel = uploading ? "Uploading..." : targetBusy ? "Queue" : "Send";
 
@@ -429,9 +486,7 @@ export const ChatComposer = memo(function ChatComposer({
 
     fitComposer(el);
 
-    const before = val.slice(0, el.selectionStart);
-
-    const atMatch = before.match(/(?:^|\s)@([^\s]*)$/);
+    const atMatch = mentionTrigger(val, el.selectionStart);
     if (atMatch) {
       if (inAsideScope && asideScope?.pickerOpen && asideInviting) {
         // Typing @ mid-batch must not unmount the picker or open the mention popup.
@@ -440,7 +495,7 @@ export const ChatComposer = memo(function ChatComposer({
         if (inAsideScope && asideScope?.pickerOpen) {
           if (draftTarget) draftStore.setAsidePickerOpen(draftTarget, false);
         }
-        setMentionQuery(atMatch[1]);
+        setMentionQuery(atMatch.query);
         setMentionIdx(0);
       }
     } else {
@@ -456,19 +511,19 @@ export const ChatComposer = memo(function ChatComposer({
     }
   };
 
-  const isBundledQuote = !inAsideScope && !!quotedMsg?.aside;
+  const isBundledQuote = !!quotedMsg?.aside && (!inAsideScope || quotedMsg.sources.length > 1);
   const isFusedDock = inAsideScope || isBundledQuote;
 
   return (
     <div
       className="input-area"
       onDragOver={(event) => {
-        if (!inAsideScope && event.dataTransfer.types.includes("Files")) event.preventDefault();
+        if (event.dataTransfer.types.includes("Files")) event.preventDefault();
       }}
       onDrop={(event) => {
         if (!event.dataTransfer.files.length) return;
         event.preventDefault();
-        if (draftTarget && !inAsideScope && !projectSealed && hasAgents)
+        if (draftTarget && !projectSealed && hasAgents)
           appendFiles(draftTarget, Array.from(event.dataTransfer.files));
       }}
     >
@@ -628,7 +683,7 @@ export const ChatComposer = memo(function ChatComposer({
           ))}
         </div>
       )}
-      {draftTarget && !inAsideScope && attachments.length > 0 && (
+      {draftTarget && attachments.length > 0 && (
         <div className="image-preview-strip">
           {attachments.map((attachment, index) => {
             const name = attachment.uploaded?.name ?? attachment.file?.name ?? "";
@@ -655,25 +710,6 @@ export const ChatComposer = memo(function ChatComposer({
           })}
         </div>
       )}
-      {(activation || annotations.length > 0) && (
-        <Suspense fallback={<span data-ui-busy="" />}>
-          <CaptureTools
-            {...{
-              workspace,
-              draftStore,
-              messagesContainerRef,
-              activation,
-              onNotice,
-              setCapturing,
-              setPicking,
-              annotations,
-              targetBusy,
-            }}
-            disabled={!hasAgents || projectSealed || uploading || sending}
-            inAside={inAsideScope}
-          />
-        </Suspense>
-      )}
       <ExtensionUi
         workspace={stopTargetWs}
         ui={extensionUi}
@@ -684,6 +720,7 @@ export const ChatComposer = memo(function ChatComposer({
         className={`composer-dock${isFusedDock ? " fused" : ""}`}
         onKeyDown={(e) => {
           if (
+            !e.defaultPrevented &&
             e.key === "Escape" &&
             inAsideScope &&
             !asideScope?.pickerOpen &&
@@ -811,31 +848,52 @@ export const ChatComposer = memo(function ChatComposer({
             </div>
           </div>
         )}
-        <div className={capturing ? "input-row voice-hidden" : "input-row"}>
-          {!inAsideScope && (
-            <>
-              <input ref={fileInputRef} type="file" multiple hidden onChange={handleFileSelect} />
-              <PenTools
-                key={workspace.id}
-                active={picking}
-                count={annotations.length}
-                disabled={projectSealed || capturing}
-                onPick={() => setActivation({ kind: "pen", ws: workspace.id })}
-                onAttach={
-                  hasAgents
-                    ? () => {
-                        const input = fileInputRef.current;
-                        filePickerTarget.current = draftTarget;
-                        input?.click();
-                        dismissSuggestions();
-                        return input;
-                      }
-                    : undefined
-                }
-                onSchedule={scheduleAvailable ? () => openSchedule("button") : undefined}
-              />
-            </>
-          )}
+        {draftTarget && (activation || annotations.length > 0 || note) && (
+          <Suspense fallback={<span data-ui-busy="" />}>
+            <CaptureTools
+              {...{
+                workspace,
+                draftStore,
+                messagesContainerRef,
+                activation,
+                onNotice,
+                setCapturing,
+                setPicking,
+                annotations,
+                note,
+                draftTarget,
+                onJumpToAside,
+                targetAgent,
+                hasDraftPicks,
+                canSend,
+                targetBusy,
+              }}
+              disabled={!hasAgents || projectSealed || uploading || sending}
+              inAside={inAsideScope}
+            />
+          </Suspense>
+        )}
+        <ComposerInputRow capturing={capturing} textareaRef={textareaRef}>
+          <input ref={fileInputRef} type="file" multiple hidden onChange={handleFileSelect} />
+          <PenTools
+            key={`pen:${draftKey}`}
+            active={picking}
+            count={annotations.length}
+            disabled={projectSealed || capturing}
+            onPick={() => setActivation({ kind: "pen", ws: draftKey })}
+            onAttach={
+              hasAgents
+                ? () => {
+                    const input = fileInputRef.current;
+                    filePickerTarget.current = draftTarget;
+                    input?.click();
+                    dismissSuggestions();
+                    return input;
+                  }
+                : undefined
+            }
+            onSchedule={scheduleAvailable ? () => openSchedule("button") : undefined}
+          />
           <textarea
             ref={textareaRef}
             className="chat-input"
@@ -854,7 +912,7 @@ export const ChatComposer = memo(function ChatComposer({
               compositionEndTsRef.current = e.timeStamp;
             }}
             onPaste={(e) => {
-              if (!draftTarget || inAsideScope || projectSealed || !hasAgents) return;
+              if (!draftTarget || projectSealed || !hasAgents) return;
               const files = Array.from(e.clipboardData.files);
               if (!files.length) return;
               e.preventDefault();
@@ -882,18 +940,23 @@ export const ChatComposer = memo(function ChatComposer({
             }
             rows={1}
           />
-          {!inAsideScope && (
-            <button
-              type="button"
-              className="composer-tool btn-voice"
-              disabled={!hasAgents || projectSealed || sending || uploading}
-              title="Voice input"
-              aria-label="Voice input"
-              onClick={() => setActivation({ kind: "mic", ws: workspace.id })}
-            >
-              <Icon name="mic" />
-            </button>
-          )}
+          <button
+            type="button"
+            className="composer-tool btn-voice"
+            disabled={!hasAgents || projectSealed || sending || uploading}
+            title="Voice input"
+            aria-label="Voice input"
+            onMouseDown={(e) => e.preventDefault()}
+            onPointerDown={() => {
+              void loadCaptureTools();
+            }}
+            onClick={() => {
+              blurActiveTextInput(textareaRef.current);
+              setActivation({ kind: "mic", ws: draftKey });
+            }}
+          >
+            <Icon name="mic" />
+          </button>
           {!!visibleSchedules?.length && (
             <SchedulePopover
               key={`schedules:${workspace.id}`}
@@ -940,7 +1003,7 @@ export const ChatComposer = memo(function ChatComposer({
               <Icon name={uploading ? "pending" : targetBusy ? "queue" : "up"} />
             </button>
           )}
-        </div>
+        </ComposerInputRow>
       </div>
       <ExtensionUi
         workspace={stopTargetWs}

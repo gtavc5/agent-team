@@ -180,3 +180,18 @@
     white-space: nowrap;
   }
 }
+
+@media (max-width: 768px) {
+  .system-status-panel.quota-panel {
+    grid-template-columns: repeat(5, minmax(0, 44px));
+    justify-content: center;
+    padding-block: 0 4px;
+    gap: 0;
+  }
+  .quota-gauge {
+    min-height: 40px;
+  }
+  .quota-dial {
+    width: min(36px, 100%);
+  }
+}

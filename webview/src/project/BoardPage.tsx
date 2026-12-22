@@ -5,6 +5,7 @@ import { IssueRefContext, ProsePathContext } from "../chat/markdown";
 import type { IssueModules, Project } from "../domain/client";
 import { FileOpenContext, splitFileRef } from "../ui/fileRef";
 import { Icon } from "../ui/Icon";
+import { requestBoxCapture, useBoxCaptureAvailable } from "../ui/selectionOverlay";
 import { SegmentedControl } from "../ui/SegmentedControl";
 import { recordTelemetry } from "../ui/telemetry";
 import type { SessionInfo } from "./board";
@@ -139,6 +140,7 @@ export const BoardPage = memo(function BoardPage({
 
   const showIssues = mode === "issues";
   const showNotes = mode === "notes";
+  const canBoxCapture = useBoxCaptureAvailable();
   useBoardKeyboard(pageRef, (target) => {
     if (showNotes) {
       if (nav.current.target.path) closeFile();
@@ -234,9 +236,23 @@ export const BoardPage = memo(function BoardPage({
               ]}
             />
           )}
-          <button className="side-panel-btn bp-close" aria-label="Close" onClick={onClose}>
-            <Icon name="close" />
-          </button>
+          <div className="bp-head-actions">
+            {canBoxCapture && (
+              <button
+                type="button"
+                className="side-panel-btn bp-box"
+                data-box-capture-trigger=""
+                aria-label="Box select"
+                title="Select a region to attach to chat"
+                onClick={() => requestBoxCapture()}
+              >
+                <Icon name="box" />
+              </button>
+            )}
+            <button className="side-panel-btn bp-close" aria-label="Close" onClick={onClose}>
+              <Icon name="close" />
+            </button>
+          </div>
         </header>
 
         {showNotes ? (

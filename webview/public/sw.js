@@ -34,12 +34,28 @@ self.addEventListener("push", (event) => {
       )
         return;
       const wsId = typeof notice.wsId === "string" ? notice.wsId : "";
-      await self.registration.showNotification("YAAT", {
-        body: notice.body,
-        tag: `yaat:${wsId}:${notice.trigger}`,
-        data: { wsId },
-        icon: new URL("icons/icon-192.png", root).href,
-      });
+      let error;
+      try {
+        await self.registration.showNotification("YAAT", {
+          body: notice.body,
+          tag: `yaat:${wsId}:${notice.trigger}`,
+          data: { wsId },
+          icon: new URL("icons/icon-192.png", root).href,
+        });
+      } catch (cause) {
+        if (notice.test !== true) throw cause;
+        error = cause?.name || "Notification failed";
+      }
+      if (notice.test === true) {
+        for (const client of await appWindows()) {
+          client.postMessage({
+            type: "yaat.push-test-receipt",
+            ok: !error,
+            error,
+            permission: self.Notification?.permission,
+          });
+        }
+      }
     })(),
   );
 });

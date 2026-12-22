@@ -1,6 +1,12 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { agentMentions } from "../../../shared/mentions";
+import { AgentAvatar } from "../workspace/avatar";
+import { clipAsidePreview, type AgentInfo, type Workspace } from "../domain/client";
+import type { ComposerDraftStore, ComposerDraftTarget } from "./draftStore";
+import { trackRegion } from "./regionCapture";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Icon } from "../ui/Icon";
+import { promoteSelectionLayers } from "../ui/selectionOverlay";
 import type { Intent, PickItem } from "./multiSelect";
 import type { ViewportRect } from "./regionTypes";
 import { formatElapsed, VoiceErrorBanner } from "./VoiceRecorder";
@@ -72,6 +78,10 @@ function BoxCaptureOverlay({
   const startRef = useRef<{ id: number; x: number; y: number } | null>(null);
   const [box, setBox] = useState<ViewportRect | null>(null);
 
+  useLayoutEffect(() => {
+    promoteSelectionLayers();
+  }, []);
+
   const computeBox = (x1: number, y1: number, x2: number, y2: number): ViewportRect => ({
     left: Math.min(x1, x2),
     top: Math.min(y1, y2),
@@ -81,6 +91,7 @@ function BoxCaptureOverlay({
 
   const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0 && e.pointerType === "mouse") return;
+    e.stopPropagation();
     e.preventDefault();
     startRef.current = { id: e.pointerId, x: e.clientX, y: e.clientY };
     setBox({ left: e.clientX, top: e.clientY, width: 0, height: 0 });
@@ -120,6 +131,7 @@ function BoxCaptureOverlay({
   return createPortal(
     <div
       ref={overlayRef}
+      popover="manual"
       className="box-capture-overlay"
       role="application"
       aria-label="Select a page region"
@@ -149,6 +161,131 @@ function BoxCaptureOverlay({
   );
 }
 
+interface SelectionRouting {
+  recipient: AgentInfo | null;
+  workspace: Workspace;
+  asides: Workspace[];
+  draftTarget: ComposerDraftTarget;
+  store: ComposerDraftStore;
+  disabled: boolean;
+}
+
+function TrayFooter({
+  recipient,
+  workspace,
+  asides,
+  draftTarget,
+  store,
+  disabled,
+  first,
+  onExit,
+}: SelectionRouting & { first?: PickItem; onExit: () => void }) {
+  const [menu, setMenu] = useState<"recipient" | "room" | null>(null);
+  const { text, note, asideScope } = store.getSnapshot();
+  const choose = (agent: AgentInfo) => {
+    const token = "@" + agent.name;
+    const replace = (value: string, match: { start: number; end: number }) =>
+      value.slice(0, match.start) + token + value.slice(match.end);
+    const match = agentMentions(text, workspace.agents)[0];
+    const spoken = agentMentions(note, workspace.agents)[0];
+    if (!match && spoken) store.setNote(draftTarget.key, replace(note, spoken));
+    else store.replaceComposerText(draftTarget, match ? replace(text, match) : token + " " + text);
+    setMenu(null);
+  };
+  const anchor =
+    first &&
+    workspace.messages.some((m) => m.id === first.messageId) &&
+    (!first.sourceWsId || first.sourceWsId === workspace.id) &&
+    !asides.some((a) => a.aside?.anchorMessageId === first.messageId) &&
+    !(asideScope?.kind === "draft" && asideScope.anchorMessageId === first.messageId)
+      ? first.messageId
+      : null;
+  return (
+    <>
+      {menu && (
+        <div
+          className="pick-choices"
+          role="group"
+          aria-label={menu === "room" ? "Move draft to" : "Recipient"}
+        >
+          {menu === "recipient" ? (
+            workspace.agents.map((a) => (
+              <button
+                type="button"
+                key={a.id}
+                aria-pressed={a.id === recipient?.id}
+                onClick={() => choose(a)}
+              >
+                <AgentAvatar agent={a} size={18} />
+                {a.name}
+              </button>
+            ))
+          ) : (
+            <>
+              <button
+                type="button"
+                disabled={!asideScope}
+                onClick={() => store.moveDraft(draftTarget, { kind: "main" })}
+              >
+                Main
+              </button>
+              {asides.map((a) => (
+                <button
+                  type="button"
+                  key={a.id}
+                  disabled={asideScope?.kind === "live" && asideScope.asideId === a.id}
+                  onClick={() => store.moveDraft(draftTarget, { kind: "live", asideId: a.id })}
+                >
+                  {a.agents.slice(0, 3).map((agent) => (
+                    <AgentAvatar key={agent.id} agent={agent} size={18} />
+                  ))}
+                  <span className="clip">
+                    {clipAsidePreview(a.aside?.anchor.content ?? "", 60) || "Aside"}
+                  </span>
+                </button>
+              ))}
+              {anchor && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    store.moveDraft(draftTarget, { kind: "draft", anchorMessageId: anchor })
+                  }
+                >
+                  New Aside on this message
+                </button>
+              )}
+            </>
+          )}
+        </div>
+      )}
+      <div className="pick-tray-foot">
+        {recipient && (
+          <button
+            type="button"
+            className="pick-tray-recipient clip"
+            aria-expanded={menu === "recipient"}
+            onClick={() => setMenu(menu === "recipient" ? null : "recipient")}
+          >
+            To {recipient.name} ▾
+          </button>
+        )}
+        <button
+          type="button"
+          className="pick-btn-attach"
+          disabled={disabled || store.isAsideInviting}
+          aria-expanded={menu === "room"}
+          onClick={() => setMenu(menu === "room" ? null : "room")}
+        >
+          Move to ▾
+        </button>
+        <button type="button" className="pick-btn-attach" onClick={onExit}>
+          Done
+        </button>
+      </div>
+    </>
+  );
+}
+
 export function SelectionBar({
   picks,
   activeIntent,
@@ -173,15 +310,14 @@ export function SelectionBar({
   onJump,
   onClear,
   onExit,
-  onAttach,
   onSendNow,
   canSend,
   targetBusy,
-  targetName,
   voice,
   annotationNote,
   onClearNote,
-}: {
+  ...routing
+}: SelectionRouting & {
   picks: PickItem[];
   activeIntent: Intent;
   onSelectIntent: (intent: Intent) => void;
@@ -205,11 +341,9 @@ export function SelectionBar({
   onJump: (pick: PickItem) => void;
   onClear: () => void;
   onExit: () => void;
-  onAttach: () => void;
   onSendNow: () => void;
   canSend: boolean;
   targetBusy?: boolean;
-  targetName?: string;
   voice: VoiceRecorderController;
 
   annotationNote?: string;
@@ -351,7 +485,7 @@ export function SelectionBar({
     : targetBusy
       ? "Queue selections"
       : "Send selections";
-  const sendEnabled = canSend && !isTranscribing && (count > 0 || note.length > 0 || isRecording);
+  const sendEnabled = !routing.disabled && !isTranscribing && (canSend || isRecording);
 
   const handleSendClick = () => {
     if (isRecording) {
@@ -363,15 +497,20 @@ export function SelectionBar({
 
   const pageRegions = picks.filter((p) => p.region?.viewportRect);
 
+  useLayoutEffect(() => {
+    promoteSelectionLayers();
+  }, [boxArmed, pageRegions.length]);
+
   return createPortal(
     <>
       {pageRegions.length > 0 && (
-        <div className="page-box-layer" aria-hidden="true">
+        <div popover="manual" className="page-box-layer" aria-hidden="true">
           {pageRegions.map((p) => {
             const vr = p.region!.viewportRect!;
             return (
               <div
                 key={p.key}
+                ref={(el) => (el ? trackRegion(el, p.region!) : undefined)}
                 className={`page-box-strip intent-${p.intent}${editingPick?.key === p.key ? " is-editing" : ""}`}
                 style={{
                   left: `${vr.left}px`,
@@ -391,10 +530,12 @@ export function SelectionBar({
 
       <div
         ref={shellRef}
+        popover="manual"
         data-ui-busy=""
         className={`pick-shell is-floating${boxArmed ? " is-box-armed" : ""}`}
         role="region"
         aria-label="Selection toolbar"
+        onPointerDown={(e) => e.stopPropagation()}
         style={{
           ...(dockBottom != null ? { bottom: `${dockBottom}px` } : {}),
           ...(dragOffset.x !== 0 || dragOffset.y !== 0
@@ -582,19 +723,7 @@ export function SelectionBar({
                 )}
               </div>
             )}
-            <div className="pick-tray-foot">
-              <span className="pick-tray-recipient">
-                {targetName ? `To ${targetName}` : "No recipient"}
-              </span>
-              <button
-                type="button"
-                className="pick-btn-attach"
-                disabled={count === 0 && !note}
-                onClick={onAttach}
-              >
-                Add to draft
-              </button>
-            </div>
+            <TrayFooter {...routing} first={picks[0]} onExit={onExit} />
           </div>
         )}
 
@@ -639,6 +768,11 @@ export function SelectionBar({
                 onClick={handleSendClick}
               >
                 <Icon name={targetBusy ? "queue" : "up"} />
+                {routing.recipient && (
+                  <span className="pick-send-avatar" title={routing.recipient.name}>
+                    <AgentAvatar agent={routing.recipient} size={16} />
+                  </span>
+                )}
               </button>
             </>
           ) : editingPick ? (
@@ -774,7 +908,7 @@ export function SelectionBar({
                   else if (isTranscribing) voice.cancel();
                   else voice.start();
                 }}
-                disabled={!canSend && !isRecording && !isTranscribing}
+                disabled={routing.disabled && !isRecording && !isTranscribing}
                 aria-label={micLabel}
                 title={micLabel}
               >
@@ -799,6 +933,11 @@ export function SelectionBar({
                 onClick={handleSendClick}
               >
                 <Icon name={targetBusy ? "queue" : "up"} />
+                {routing.recipient && (
+                  <span className="pick-send-avatar" title={routing.recipient.name}>
+                    <AgentAvatar agent={routing.recipient} size={16} />
+                  </span>
+                )}
               </button>
             </>
           )}
@@ -811,17 +950,18 @@ export function SelectionBar({
 
 export function AttachedPicksBar({
   picks,
+  note,
   onRemove,
   onClear,
   onPickMore,
 }: {
   picks: PickItem[];
+  note: string;
   onRemove: (key: string) => void;
   onClear: () => void;
   onPickMore: () => void;
 }) {
   const [expanded, setExpanded] = useState(false);
-  if (picks.length === 0) return null;
 
   return (
     <div className="attached-picks-bar" role="region" aria-label="Draft selections">
@@ -838,7 +978,10 @@ export function AttachedPicksBar({
             ))}
           </span>
           <span className="attached-picks-title">
-            {picks.length} {picks.length === 1 ? "selection" : "selections"}
+            {picks.length
+              ? `${picks.length} ${picks.length === 1 ? "selection" : "selections"}`
+              : ""}
+            {note && (picks.length ? " · Voice note" : "Voice note")}
           </span>
           <Icon name={expanded ? "chevronDown" : "chevron"} className="attached-picks-chevron" />
         </button>
@@ -865,6 +1008,7 @@ export function AttachedPicksBar({
       </div>
       {expanded && (
         <div className="attached-picks-list">
+          {note && <div className="attached-pick-text">{note}</div>}
           {picks.map((pick, i) => (
             <div key={pick.key} className="attached-pick-chip">
               <span className={`attached-chip-dot intent-${pick.intent ?? "ask"}`} />

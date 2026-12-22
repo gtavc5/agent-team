@@ -1,5 +1,6 @@
+import { routeMessage } from "../../../shared/mentions";
 import type { DispatchAttempt, PromptEnvelope } from "../session/types";
-import type { Message, MessageOrigin, TurnInput } from "./types";
+import type { AgentEntry, Message, MessageOrigin, TurnInput } from "./types";
 
 export type DispatchResult = "done" | "error" | "outcome_unknown";
 
@@ -11,8 +12,13 @@ export function pairedPanelMessageId(userMessageId: string): string {
   return `${userMessageId}:panel`;
 }
 
+export interface PromotionOptions {
+  agents?: ReadonlyMap<string, AgentEntry>;
+  unreported?: boolean;
+}
+
 // The browser gets this predicate, not the stored prompt (which can contain private panel context).
-export function canPromoteQueued(msg: Message, opts?: { unreported?: boolean }): boolean {
+export function canPromoteQueued(msg: Message, opts?: PromotionOptions): boolean {
   const envelope = msg.queuedEnvelope;
   return !!(
     msg.kind === "user" &&
@@ -26,9 +32,11 @@ export function canPromoteQueued(msg: Message, opts?: { unreported?: boolean }):
     !envelope.reportId &&
     envelope.panelContext === undefined &&
     !envelope.text.trimStart().startsWith("/") &&
-    !msg.content
-      .replace(/(?:^|\s)@\S+\s*/, " ")
-      .trimStart()
+    !routeMessage(
+      msg.content,
+      [...(opts?.agents?.values() ?? [])].map(({ info }) => info),
+    )
+      .content.trimStart()
       .startsWith("/")
   );
 }
@@ -136,7 +144,7 @@ export class DeliveryQueue {
     msg: Message,
     expectedTurnId: string,
     directWrite: boolean,
-    opts?: { unreported?: boolean },
+    opts?: PromotionOptions,
   ): (() => void) | null {
     if (msg.status !== "queued" || !canPromoteQueued(msg, opts)) return null;
     const rollback = this.snapshot(msg);

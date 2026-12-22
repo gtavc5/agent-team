@@ -1,5 +1,5 @@
-import type { AgentInfo, Message } from "../domain/client";
-import { readViewportFacts } from "../ui/viewportFacts";
+import type { AgentInfo, Message, Workspace } from "../domain/client";
+import { PHONE, readViewportFacts } from "../ui/viewportFacts";
 import {
   basenameOf,
   truncatePreview,
@@ -9,7 +9,14 @@ import {
   type PickItem,
 } from "./multiSelect";
 
-import type { ViewportRect, RegionElementDump, RegionDomDump, NormalizedCrop } from "./regionTypes";
+import { MESSAGE_ROW, rowAsideId, rowMessageId } from "./textInk";
+import type {
+  RegionMeta,
+  ViewportRect,
+  RegionElementDump,
+  RegionDomDump,
+  NormalizedCrop,
+} from "./regionTypes";
 const MAX_REGION_TEXT = 2400;
 const MAX_DUMP_ELEMENTS = 60;
 const MAX_DUMP_HTML_ROOTS = 8;
@@ -203,10 +210,53 @@ function messageRectFor(msgEl: Element | null, box: ViewportRect) {
 
 const DIFF_SURFACE = "Changes · Diff";
 
+const FLOATING_MENU_SELECTOR = [
+  ".stop-popover",
+  ".schedule-popover",
+  ".command-popup",
+  ".mention-popup",
+  ".aside-advisor-menu",
+  ".md-outline-popover",
+].join(", ");
+
+function safeQueryAll(parent: ParentNode, selector: string): Element[] {
+  try {
+    return [...parent.querySelectorAll(selector)];
+  } catch {
+    return [];
+  }
+}
+
+function safeClosest(el: Element | null, selector: string): Element | null {
+  if (!el) return null;
+  try {
+    return el.closest(selector);
+  } catch {
+    return null;
+  }
+}
+
 function surfaceLabelOf(el: Element | null): string {
   if (!el) return "Page";
-  if (el.closest(".input-area, .input-row, .voice-bar")) return "Composer";
+  const popover = safeClosest(el, ":popover-open");
+  if (popover && !popover.closest(REGION_IGNORE_SELECTOR)) {
+    return popover.getAttribute("aria-label")?.trim() || "Menu";
+  }
+  const menu = el.closest(`${FLOATING_MENU_SELECTOR}, .pen-tools-popup`);
+  if (menu) {
+    return (
+      menu.getAttribute("aria-label")?.trim() ||
+      menu.querySelector("[aria-label]")?.getAttribute("aria-label")?.trim() ||
+      "Menu"
+    );
+  }
+  const dialog = el.closest(".dialog");
+  if (dialog) {
+    return dialog.getAttribute("aria-label")?.trim() || "Dialog";
+  }
+  if (el.closest(".usage-page")) return "Usage";
   if (el.closest(".board-page")) return "Board";
+  if (el.closest(".input-area, .input-row, .voice-bar")) return "Composer";
   if (
     el.closest(
       '.changes, .diff-view, .side-panel[aria-label="Changes"], :is(.side-panel,.files-panel):has(.diff-view, .changes)',
@@ -218,32 +268,166 @@ function surfaceLabelOf(el: Element | null): string {
   if (el.closest(".sidebar")) return "Sidebar";
   if (el.closest(".chat-header")) return "Workspace header";
   if (el.closest(".step-group, .subagent-item")) return "Tool step";
-  if (el.closest(".message")) return "Chat";
+  if (el.closest(MESSAGE_ROW)) return "Chat";
   return "Page";
 }
 
-// A floating drawer and the transcript can occupy the same viewport pixels.
-// Only consider the portion of each hit outside the covering drawer.
-function collectHits(root: Element, box: ViewportRect) {
-  const bounds = toBounds(box, EXPAND_HIT_PX);
-  const panel = root.querySelector(".side-panel:not([inert])");
-  const cover = panel?.getBoundingClientRect();
-  const hits = new Map<Element, ViewportRect>();
-  for (const el of root.querySelectorAll("*")) {
-    let hit = intersect(bounds, el.getBoundingClientRect());
-    if (!hit || el.closest(REGION_IGNORE_SELECTOR)) continue;
-    if (cover && !panel?.contains(el)) {
-      const r = toBounds(hit);
-      if (r.top >= cover.top && r.bottom <= cover.bottom) {
-        if (r.left >= cover.left && r.right <= cover.right) continue;
-        if (r.left < cover.left && r.right > cover.left) hit.width = cover.left - hit.left;
+function isVisibleOverlay(el: Element): boolean {
+  if (el.closest(REGION_IGNORE_SELECTOR)) return false;
+  const rect = el.getBoundingClientRect();
+  if (rect.width <= 0.5 || rect.height <= 0.5) return false;
+  const cs = getComputedStyle(el);
+  return cs.display !== "none" && cs.visibility !== "hidden" && cs.opacity !== "0";
+}
+
+function collectScanRoots(appRoot: Element): Element[] {
+  const roots: Element[] = [appRoot];
+  if (!appRoot.isConnected || typeof document === "undefined" || !document.body) return roots;
+  const candidates: Element[] = [
+    ...safeQueryAll(document.body, ":popover-open"),
+    ...document.body.querySelectorAll(
+      ":scope > .board-overlay:not([inert]), :scope > .dialog-overlay:not([inert]), :scope > .pen-tools-popup, :scope > .lightbox-overlay",
+    ),
+  ];
+  for (const el of candidates) {
+    if (!isVisibleOverlay(el)) continue;
+    if (roots.some((existing) => existing === el || existing.contains(el))) continue;
+    roots.push(el);
+  }
+  return roots;
+}
+
+type Bounds = { left: number; top: number; right: number; bottom: number };
+
+type Occluder = {
+  el: Element;
+  rect: Bounds;
+  rank: number;
+  order: number;
+};
+
+function collectOccluders(roots: Element[]): Occluder[] {
+  const seen = new Set<Element>();
+  const list: Occluder[] = [];
+  let order = 0;
+  const add = (el: Element, rank: number) => {
+    if (seen.has(el) || !isVisibleOverlay(el)) return;
+    seen.add(el);
+    const r = el.getBoundingClientRect();
+    list.push({
+      el,
+      rect: { left: r.left, top: r.top, right: r.right, bottom: r.bottom },
+      rank,
+      order: order++,
+    });
+  };
+  for (const root of roots) {
+    for (const el of root.querySelectorAll(".side-panel:not([inert])")) add(el, 10);
+    for (const el of root.querySelectorAll(FLOATING_MENU_SELECTOR)) add(el, 15);
+    if (window.matchMedia?.(PHONE).matches) {
+      for (const el of root.querySelectorAll(".sidebar.sidebar-open")) {
+        const { position } = getComputedStyle(el);
+        if (position === "absolute" || position === "fixed") add(el, 18);
       }
     }
+    if (root.matches(".board-overlay:not([inert])")) add(root, 20);
+    for (const el of root.querySelectorAll(".board-overlay:not([inert])")) add(el, 20);
+    if (root.matches(".pen-tools-popup")) add(root, 25);
+    for (const el of root.querySelectorAll(".pen-tools-popup")) add(el, 25);
+    if (root.matches(".dialog-overlay:not([inert]), .lightbox-overlay")) add(root, 30);
+    for (const el of root.querySelectorAll(".dialog-overlay:not([inert]), .lightbox-overlay"))
+      add(el, 30);
+    if (safeClosest(root, ":popover-open") === root) add(root, 40);
+    for (const el of safeQueryAll(root, ":popover-open")) add(el, 40);
+  }
+  return list;
+}
+
+function containsRect(outer: Bounds, inner: Bounds, eps = 0.5): boolean {
+  return (
+    inner.left >= outer.left - eps &&
+    inner.right <= outer.right + eps &&
+    inner.top >= outer.top - eps &&
+    inner.bottom <= outer.bottom + eps
+  );
+}
+
+function subtractCover(hit: ViewportRect, cover: Bounds): ViewportRect | null {
+  const r = toBounds(hit);
+  if (!intersect(r, cover)) return hit;
+  if (containsRect(cover, r)) return null;
+  const candidates: Bounds[] = [
+    { left: r.left, top: r.top, right: r.right, bottom: Math.min(r.bottom, cover.top) },
+    { left: r.left, top: Math.max(r.top, cover.bottom), right: r.right, bottom: r.bottom },
+    { left: r.left, top: r.top, right: Math.min(r.right, cover.left), bottom: r.bottom },
+    { left: Math.max(r.left, cover.right), top: r.top, right: r.right, bottom: r.bottom },
+  ];
+  let best: ViewportRect | null = null;
+  let bestArea = 0;
+  for (const c of candidates) {
+    const width = c.right - c.left;
+    const height = c.bottom - c.top;
+    if (width <= 0.5 || height <= 0.5) continue;
+    const area = width * height;
+    if (area > bestArea) {
+      bestArea = area;
+      best = { left: c.left, top: c.top, width, height };
+    }
+  }
+  return best;
+}
+
+// Floating drawers, modals, and top-layer popovers can occupy the same viewport
+// pixels as underlying chat/app content. Scan visible body-portaled overlays too
+// and clip lower layers behind any higher occluder so background DOM never leaks.
+function collectHits(root: Element, box: ViewportRect) {
+  const roots = collectScanRoots(root);
+  const occluders = collectOccluders(roots);
+  const bounds = toBounds(box, EXPAND_HIT_PX);
+  const exactBounds = toBounds(box);
+  const hits = new Map<Element, ViewportRect>();
+
+  const ownerRankOf = (el: Element) => {
+    let rank = 0;
+    let order = -1;
+    for (const occ of occluders) {
+      if (!occ.el.contains(el)) continue;
+      if (occ.rank > rank || (occ.rank === rank && occ.order > order)) {
+        rank = occ.rank;
+        order = occ.order;
+      }
+    }
+    return { rank, order };
+  };
+
+  const visit = (el: Element, scanRoot: Element) => {
+    if (hits.has(el) || el.closest(REGION_IGNORE_SELECTOR)) return;
+    const elRect = el.getBoundingClientRect();
+    let hit = intersect(bounds, elRect);
+    if (!hit) return;
+    const exactHit = intersect(exactBounds, elRect);
+    const { rank, order } = ownerRankOf(el);
+    for (const occ of occluders) {
+      if (occ.el.contains(el)) continue;
+      if (occ.rank < rank || (occ.rank === rank && occ.order <= order)) continue;
+      if (
+        containsRect(occ.rect, exactBounds) ||
+        (exactHit && containsRect(occ.rect, toBounds(exactHit)))
+      ) {
+        return;
+      }
+      hit = subtractCover(hit, occ.rect);
+      if (!hit) return;
+    }
     const style = getComputedStyle(el);
-    if (style.visibility === "hidden" || style.opacity === "0") continue;
+    if (style.visibility === "hidden" || style.opacity === "0") return;
+    const clipBoundary =
+      safeClosest(el, ":popover-open") ??
+      el.closest(".board-overlay, .dialog-overlay, .pen-tools-popup, .lightbox-overlay") ??
+      scanRoot;
     for (
       let ancestor = el.parentElement;
-      ancestor && hit && ancestor !== root;
+      ancestor && hit && ancestor !== clipBoundary && ancestor !== scanRoot;
       ancestor = ancestor.parentElement
     ) {
       const cs = getComputedStyle(ancestor);
@@ -263,6 +447,11 @@ function collectHits(root: Element, box: ViewportRect) {
       });
     }
     if (hit) hits.set(el, hit);
+  };
+
+  for (const scanRoot of roots) {
+    if (scanRoot !== root) visit(scanRoot, scanRoot);
+    for (const el of scanRoot.querySelectorAll("*")) visit(el, scanRoot);
   }
   return hits;
 }
@@ -325,7 +514,7 @@ function collectIntersectingContent(hits: Map<Element, ViewportRect>): {
       seenSurfaces.add(label);
       surfaces.push(label);
     }
-    const msg = el.closest(".message");
+    const msg = el.closest(MESSAGE_ROW);
     if (msg) touchedMessages.add(msg);
   };
 
@@ -350,8 +539,9 @@ function collectIntersectingContent(hits: Map<Element, ViewportRect>): {
   for (const [el, hit] of hits) {
     if (
       el.matches(
-        ".chat-header, .sidebar, .input-row, .input-area, .board-page, .side-panel, .files-panel, .side-rail",
-      )
+        `.chat-header, .sidebar, .input-row, .input-area, .board-page, .usage-page, .dialog, .side-panel, .files-panel, .side-rail, .pen-tools-popup, ${FLOATING_MENU_SELECTOR}`,
+      ) ||
+      safeClosest(el, ":popover-open") === el
     ) {
       recordPrimary(el, hit);
     }
@@ -419,8 +609,13 @@ function captureImageAddon(img: HTMLImageElement, box: ViewportRect) {
   const wrap = img.closest(".msg-image-btn, .md-image-btn, .file-image");
   const src = img.getAttribute("src") || "";
   const asset = /^(?:data|blob):/.test(src) ? "" : src.split(/[?#]/)[0];
+  const raw = /^\/?api\/file\/raw\?/.test(src) ? new URL(img.src).searchParams : null;
+  const scope = raw?.has("project") ? "project" : "ws";
+  const source = raw?.get("path")
+    ? [raw.has(scope) && `${scope}=${raw.get(scope)}`, raw.get("path")].filter(Boolean).join(" · ")
+    : asset;
   const label = img.getAttribute("alt")?.trim() || basenameOf(asset) || "image";
-  const msgEl = img.closest(".message");
+  const msgEl = img.closest(MESSAGE_ROW);
   const blockPath = msgEl && wrap ? domPathOf(msgEl, wrap) : null;
 
   const canPixelCrop =
@@ -432,6 +627,7 @@ function captureImageAddon(img: HTMLImageElement, box: ViewportRect) {
   return {
     crop,
     asset,
+    source,
     label,
     file,
     msgEl,
@@ -470,9 +666,9 @@ function captureMermaidAddon(mermaidEl: Element, box: ViewportRect) {
     src,
     svgCoords,
     labels,
-    msgEl: mermaidEl.closest(".message"),
-    blockPath: mermaidEl.closest(".message")
-      ? domPathOf(mermaidEl.closest(".message")!, mermaidEl)
+    msgEl: mermaidEl.closest(MESSAGE_ROW),
+    blockPath: mermaidEl.closest(MESSAGE_ROW)
+      ? domPathOf(mermaidEl.closest(MESSAGE_ROW)!, mermaidEl)
       : null,
   };
 }
@@ -555,8 +751,10 @@ function buildRegionDomDump(
     ) {
       return true;
     }
-    return el.matches(
-      ".chat-header, .panel-title, .agents-chip, .sidebar, .task-item, .ws-group-header, .input-area, .input-row, .message, .step-group, .subagent-item, .side-panel, .files-panel, .diff-row, .code-view, .board-page, .diagram-preview--mermaid, .status-chip",
+    return (
+      el.matches(
+        `.chat-header, .panel-title, .agents-chip, .sidebar, .task-item, .ws-group-header, .input-area, .input-row, .message, .aside-turn, .step-group, .subagent-item, .side-panel, .files-panel, .diff-row, .code-view, .board-page, .usage-page, .dialog, .pen-tools-popup, ${FLOATING_MENU_SELECTOR}, .diagram-preview--mermaid, .status-chip`,
+      ) || safeClosest(el, ":popover-open") === el
     );
   });
   const pickedEls = (interesting.length > 0 ? interesting : candidates).slice(0, MAX_DUMP_ELEMENTS);
@@ -671,12 +869,68 @@ export async function uploadRegionSnapshot(picks: PickItem[]): Promise<string | 
   return data.path;
 }
 
+// Anchor a multi-surface box to the scrollport under its center. Drafts may
+// outlive a modal or a workspace, so they must not retain detached DOM trees.
+function scrollAnchorFor(box: ViewportRect) {
+  let host = document.elementFromPoint?.(box.left + box.width / 2, box.top + box.height / 2);
+  while (host) {
+    const style = getComputedStyle(host);
+    if (/(auto|scroll)/.test(style.overflow)) {
+      const rect = host.getBoundingClientRect();
+      return {
+        host: new WeakRef(host),
+        left: box.left - rect.left + host.scrollLeft,
+        top: box.top - rect.top + host.scrollTop,
+      };
+    }
+    if (style.position === "fixed" || style.position === "sticky") break;
+    host = host.parentElement;
+  }
+  return undefined;
+}
+
+export function trackRegion(strip: HTMLElement, region: RegionMeta) {
+  const anchor = region.scrollAnchor;
+  const box = region.viewportRect;
+  if (!anchor || !box) return;
+  const host = anchor.host.deref();
+  if (!host?.isConnected) {
+    strip.hidden = true;
+    return;
+  }
+
+  const update = () => {
+    const rect = host.getBoundingClientRect();
+    const left = anchor.left + rect.left - host.scrollLeft;
+    const top = anchor.top + rect.top - host.scrollTop;
+    const visible = intersect(rect, toBounds({ left, top, width: box.width, height: box.height }));
+    strip.hidden = !visible;
+    if (!visible) return;
+    strip.style.left = `${visible.left}px`;
+    strip.style.top = `${visible.top}px`;
+    strip.style.width = `${visible.width}px`;
+    strip.style.height = `${visible.height}px`;
+  };
+  update();
+  const observer = new ResizeObserver(update);
+  observer.observe(host);
+  window.addEventListener("scroll", update, true);
+  window.addEventListener("resize", update);
+  return () => {
+    observer.disconnect();
+    window.removeEventListener("scroll", update, true);
+    window.removeEventListener("resize", update);
+  };
+}
+
 export async function capturePageRegion(
   box: ViewportRect,
   appRoot: Element,
   intent: Intent,
   agents: AgentInfo[],
   messages: Message[],
+  workspaceId?: string,
+  asides: readonly Workspace[] = [],
 ): Promise<PickItem | null> {
   if (box.width < 8 || box.height < 8) return null;
   const hits = collectHits(appRoot, box);
@@ -686,8 +940,17 @@ export async function capturePageRegion(
   for (const [el, hit] of hits) {
     if (
       el instanceof HTMLImageElement &&
-      !el.closest(".agent-avatar, .avatar-user, .aside-avatar-user, .system-avatar")
+      !el.closest(
+        '.agent-avatar, .avatar-user, .aside-avatar-user, .system-avatar, .quota-logo, .file-icon, [aria-hidden="true"]',
+      )
     ) {
+      const { width, height } = el.getBoundingClientRect();
+      if (
+        width < 48 &&
+        height < 48 &&
+        !el.closest(".msg-image-btn, .md-image-btn, .file-image, .lightbox-overlay")
+      )
+        continue;
       const selected = intersect(toBounds(hit), toBounds(box));
       if (!selected) continue;
       const score = selected.width * selected.height;
@@ -731,8 +994,13 @@ export async function capturePageRegion(
         : mermaidAddon?.msgEl && collected.surfaces.length === 0
           ? mermaidAddon.msgEl
           : null;
-  const msgId = onlyMessage?.id.startsWith("msg-") ? onlyMessage.id.slice(4) : null;
-  const msg = msgId ? messages.find((m) => m.id === msgId) : undefined;
+  const msgId = onlyMessage ? rowMessageId(onlyMessage) : null;
+  const asideId = onlyMessage ? rowAsideId(onlyMessage) : undefined;
+  const aside = asideId ? asides.find((ws) => ws.id === asideId) : undefined;
+  const sourceWsId = asideId ?? workspaceId;
+  const msg = msgId
+    ? (asideId ? aside?.messages : messages)?.find((m) => m.id === msgId)
+    : undefined;
 
   const surfaceList = [...collected.surfaces];
   if (imgAddon && !surfaceList.includes("Image")) surfaceList.unshift("Image");
@@ -742,11 +1010,13 @@ export async function capturePageRegion(
     .filter((label) => label !== "Page")
     .map((label) => (label === DIFF_SURFACE ? "Changes" : label));
   const author = msg
-    ? messageAuthorOf(msg, agents)
+    ? messageAuthorOf(msg, aside?.agents ?? agents, !!aside)
     : sources.join(", ") || surfaceLabelOf(fallbackEl);
 
   const primaryCrop = imgAddon?.crop ?? mermaidAddon?.crop ?? pageCrop;
-  const messageRect = onlyMessage ? messageRectFor(onlyMessage, box) : undefined;
+  const scrollAnchor = scrollAnchorFor(box);
+  const nestedScroll = onlyMessage?.contains(scrollAnchor?.host.deref() ?? null);
+  const messageRect = onlyMessage && !nestedScroll ? messageRectFor(onlyMessage, box) : undefined;
   const dump = buildRegionDomDump(hits, box, primaryCrop, surface);
   const file = await imgAddon?.file;
   const parts: string[] = [];
@@ -755,9 +1025,14 @@ export async function capturePageRegion(
     ?.querySelector(".fp-path")?.textContent;
   if (filePath) collected.lines.unshift(filePath);
   if (imgAddon) {
-    parts.push(
-      `![${imgAddon.label}](${imgAddon.asset})\nSelected image region (${formatCropPct(imgAddon.crop)}${file ? ", cropped image attached" : ""})`,
+    const { asset, label, crop } = imgAddon;
+    // Markdown links to uploads resolve as checkout files. Keep the scoped source literal.
+    const citation = ["Source image", label, imgAddon.source].filter(Boolean).join(" · ");
+    const fence = "`".repeat(
+      1 + Math.max(0, ...(citation.match(/`+/g) ?? []).map((s) => s.length)),
     );
+    const source = file ? `${fence} ${citation} ${fence}` : `![${label}](${asset})`;
+    parts.push(`${source}\nSelected image region (${formatCropPct(crop)})`);
   }
   if (mermaidAddon) {
     parts.push(
@@ -789,7 +1064,8 @@ export async function capturePageRegion(
         (collected.controls.length > 0 ? `${surface}: ${collected.controls[0]}` : surface));
 
   return {
-    key: `region:${msgId ?? "page"}:${Date.now()}:${Math.round(box.left)}:${Math.round(box.top)}`,
+    sourceWsId,
+    key: `region:${sourceWsId}:${msgId ?? "page"}:${Date.now()}:${Math.round(box.left)}:${Math.round(box.top)}`,
     messageId: msgId ?? "__page__",
     blockPath: imgAddon?.blockPath ?? mermaidAddon?.blockPath ?? null,
     kind: "region",
@@ -801,6 +1077,7 @@ export async function capturePageRegion(
       surface,
       crop: primaryCrop,
       file: file ?? undefined,
+      scrollAnchor: messageRect ? undefined : scrollAnchor,
       viewportRect: messageRect ? undefined : box,
       messageRect,
       dump,

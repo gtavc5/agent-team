@@ -28,7 +28,7 @@
   border-radius: 50%;
   background: var(--error);
   flex-shrink: 0;
-  animation: voice-pulse 1.2s ease-in-out infinite;
+  animation: var(--motion-animation, voice-pulse) 1.2s ease-in-out infinite;
 }
 @keyframes voice-pulse {
   50% {
@@ -43,7 +43,7 @@
 .voice-meter {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  gap: 2px;
   height: 18px;
 }
 .voice-meter-bar {
@@ -99,7 +99,7 @@
   border: 2px solid var(--border-strong);
   border-top-color: var(--accent);
   flex-shrink: 0;
-  animation: voice-spin 0.8s linear infinite;
+  animation: var(--motion-animation, voice-spin) 0.8s linear infinite;
 }
 @keyframes voice-spin {
   to {
@@ -131,6 +131,12 @@
   }
   .voice-live {
     gap: var(--space-1);
+  }
+  .voice-meter {
+    gap: 1px;
+  }
+  .voice-meter-bar {
+    width: 2px;
   }
 }
 @container (max-width: 252px) {

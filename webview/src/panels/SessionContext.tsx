@@ -1,4 +1,6 @@
 import type { AgentInfo } from "../domain/client";
+import { Icon } from "../ui/Icon";
+import { AgentAvatar } from "../workspace/avatar";
 import { SegmentedControl } from "../ui/SegmentedControl";
 import "./SessionContext.css";
 import { ContextBrowserPane } from "./session-context/ContextBrowserPane";
@@ -30,19 +32,32 @@ export function SessionContext({ workspaceId, connected, agents, maximized }: Se
   const agentSwitchOptions = agents.map((agent) => {
     const metadata = snapshot?.agents?.find((candidate) => candidate.id === agent.id);
     const title = metadata ? `${metadata.backend} / ${metadata.model}` : agent.model || undefined;
-    return { id: agent.id, name: agent.name, title };
+    return {
+      value: agent.id,
+      label: (
+        <>
+          <span aria-hidden="true">
+            <AgentAvatar agent={agent} size={24} inline />
+          </span>
+          <span className="clip">{agent.name}</span>
+        </>
+      ),
+      title,
+    };
   });
   const selectedAgentSwitchValue =
     [controller.explicitAgentId, snapshot?.selectedAgentId].find(
-      (id) => id && agentSwitchOptions.some((option) => option.id === id),
+      (id) => id && agentSwitchOptions.some((option) => option.value === id),
     ) ??
     controller.defaultAgentId ??
-    agentSwitchOptions[0]?.id ??
+    agentSwitchOptions[0]?.value ??
     "";
 
-  const modelMetadataText = snapshot
-    ? [snapshot.model, snapshot.channel].filter(Boolean).join(" · ")
-    : "";
+  const { model, channel } = snapshot ?? {};
+  const modelMetadataText =
+    channel && model?.startsWith(`${channel}/`)
+      ? model
+      : [model, channel].filter(Boolean).join(" · ");
   const retiredEpochCount = snapshot?.epochs.filter((epoch) => !epoch.current).length ?? 0;
   const epochLabels = snapshot ? formatEpochLabels(snapshot.epochs) : [];
   const isClearHistoryCapped =
@@ -73,49 +88,57 @@ export function SessionContext({ workspaceId, connected, agents, maximized }: Se
           <SegmentedControl
             label="Workspace agent"
             value={selectedAgentSwitchValue}
-            options={agentSwitchOptions.map((option) => ({
-              value: option.id,
-              label: option.name,
-              title: option.title,
-            }))}
+            className="ctx-agents"
+            options={agentSwitchOptions}
             onChange={controller.changeAgent}
           />
         )}
-        {snapshot && snapshot.epochs.length > 1 && (
-          <select
-            className="fp-roots ctx-epoch-select"
-            aria-label="Context epoch"
-            title={isClearHistoryCapped ? clearHistoryTitle : "Select current or retired context"}
-            value={controller.selectedEpochId}
-            onChange={(event) => controller.selectEpoch(event.target.value)}
-          >
-            {snapshot.epochs.map((epoch, index) => (
-              <option key={epoch.id} value={epoch.id}>
-                {epochLabels[index]}
-              </option>
-            ))}
-          </select>
-        )}
-        {snapshot && snapshot.clearCount > 0 && (
-          <span
-            className="ctx-toolbar-meta ctx-clear-count"
-            aria-label={clearHistoryTitle}
-            title={clearHistoryTitle}
-          >
-            Cleared {snapshot.clearCount}×
-            {isClearHistoryCapped ? ` · recent ${snapshot.retiredSessionsLimit}` : ""}
-          </span>
-        )}
-        {modelMetadataText && <span className="ctx-toolbar-meta">{modelMetadataText}</span>}
-        {statusPillText && <span className="ctx-status-pill">{statusPillText}</span>}
-        {requestState.loadingStepBrowser && <span className="ctx-toolbar-meta">Loading step…</span>}
-        <PanelButton
-          className="panel-btn ctx-toolbar-refresh"
+        <button
+          type="button"
+          className="side-panel-btn ctx-toolbar-refresh"
+          aria-label="Refresh"
+          title="Refresh"
           disabled={requestState.loading}
           onClick={controller.requestRefresh}
         >
-          Refresh
-        </PanelButton>
+          <Icon name="refresh" />
+        </button>
+        <div className="ctx-details">
+          {snapshot && snapshot.epochs.length > 1 && (
+            <select
+              className="fp-roots ctx-epoch-select"
+              aria-label="Context epoch"
+              title={isClearHistoryCapped ? clearHistoryTitle : "Select current or retired context"}
+              value={controller.selectedEpochId}
+              onChange={(event) => controller.selectEpoch(event.target.value)}
+            >
+              {snapshot.epochs.map((epoch, index) => (
+                <option key={epoch.id} value={epoch.id}>
+                  {epochLabels[index]}
+                </option>
+              ))}
+            </select>
+          )}
+          {snapshot && snapshot.clearCount > 0 && (
+            <span
+              className="ctx-toolbar-meta ctx-clear-count"
+              aria-label={clearHistoryTitle}
+              title={clearHistoryTitle}
+            >
+              Cleared {snapshot.clearCount}×
+              {isClearHistoryCapped ? ` · recent ${snapshot.retiredSessionsLimit}` : ""}
+            </span>
+          )}
+          {modelMetadataText && (
+            <span className="ctx-toolbar-meta" title={modelMetadataText}>
+              {modelMetadataText}
+            </span>
+          )}
+          {statusPillText && <span className="ctx-status-pill">{statusPillText}</span>}
+          {requestState.loadingStepBrowser && (
+            <span className="ctx-toolbar-meta">Loading step…</span>
+          )}
+        </div>
       </div>
       {snapshot && (requestState.snapshotError || requestState.olderError) && (
         <ErrorBanner

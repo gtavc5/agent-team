@@ -581,6 +581,8 @@ export class ServerClient {
     advisors?: AsideAdvisorSpec[];
     targetAgentIds?: string[];
     retryTargetsOnly?: boolean;
+    images?: Message["images"];
+    files?: Message["files"];
     quote?: MessageQuote;
   }): Promise<AsideResult> => {
     if (this.transport.isProbing()) await this.transport.waitForProbe();
@@ -589,6 +591,8 @@ export class ServerClient {
       parentWorkspaceId: params.parentWorkspaceId,
       anchorMessageId: params.anchorMessageId,
       content: params.content,
+      images: params.images,
+      files: params.files,
       ...(params.advisors?.length ? { advisors: params.advisors } : {}),
       ...(params.targetAgentIds?.length ? { targetAgentIds: params.targetAgentIds } : {}),
       ...(params.retryTargetsOnly ? { retryTargetsOnly: true } : {}),

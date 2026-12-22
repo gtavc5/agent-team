@@ -19,7 +19,7 @@ import {
 import { expectSegmentHighlight } from "../helpers/segmented";
 import { themedViewport } from "../helpers/browser";
 import { deferred } from "../helpers/deferred";
-import { workspace } from "../helpers/fixtures";
+import { agent, workspace } from "../helpers/fixtures";
 import { clearUsageOverviewCache } from "../../src/usage/UsageDashboard";
 import { overview, overviewResponse, recordsUntil, usageUrl } from "../usageFixtures";
 import "../../src/styles.css";
@@ -28,7 +28,12 @@ const viewports = [
   { width: 1280, height: 800, theme: "light", mobile: false },
   { width: 390, height: 760, theme: "dark", mobile: true },
 ];
-const session = workspace("local:usage", { name: "Usage workspace" });
+const session = workspace("local:usage", {
+  name: "Usage workspace",
+  agents: ["Coder", "Shorekeeper", "Ayanami", "Reviewer with a long name"].map((name, index) =>
+    agent(`agent-${index + 1}`, { name, isDefault: index === 0 }),
+  ),
+});
 const notFound = () => new Response(null, { status: 404 });
 const unavailable = () => new Response(null, { status: 503 });
 
@@ -512,6 +517,33 @@ it.each(viewports)(
     }
     await expect.element(panel.getByText("Session Tokens", { exact: true })).toBeVisible();
     await expect.element(panel.getByText("TPS 250 tok/s", { exact: true })).toBeVisible();
+    const selector = panel.getByRole("group", { name: "Workspace agent" }).element();
+    await expectSegmentHighlight(selector);
+    const refresh = panel
+      .getByRole("button", { name: "Refresh" })
+      .element()
+      .getBoundingClientRect();
+    expect(refresh.left).toBeGreaterThan(selector.getBoundingClientRect().right);
+    expect(refresh.top).toBeLessThan(selector.getBoundingClientRect().bottom);
+    const tabs = selector.querySelectorAll("button");
+    expect(tabs).toHaveLength(4);
+    for (const tab of tabs) {
+      const hit = tab.getBoundingClientRect();
+      const avatar = tab.querySelector(".agent-avatar")!.getBoundingClientRect();
+      const name = tab.querySelector(".clip")!.getBoundingClientRect();
+      expect(hit.height).toBeGreaterThanOrEqual(44);
+      expect(avatar.width).toBeGreaterThanOrEqual(24);
+      expect(avatar.bottom).toBeLessThanOrEqual(name.top);
+      expect(name.right).toBeLessThanOrEqual(hit.right);
+    }
+    const input = panel.getByRole("textbox", { name: "Filter by tool or arguments" }).element();
+    const well = input.closest("label")!.getBoundingClientRect();
+    const sort = panel.getByRole("button", { name: "Largest ↓" }).element().getBoundingClientRect();
+    expect(parseFloat(getComputedStyle(input).fontSize)).toBeGreaterThanOrEqual(16);
+    expect(well.height).toBeGreaterThanOrEqual(36);
+    expect(well.top).toBeCloseTo(sort.top, 0);
+    expect(well.bottom).toBeCloseTo(sort.bottom, 0);
+    expect(well.right).toBeLessThan(sort.left);
     expectNoHorizontalOverflow(1, panel.element().querySelector(".side-panel-body")!);
 
     if (!mobile) {
@@ -949,6 +981,9 @@ it("Session Context fits 371px docked timing cleanly without overlap and expands
     expect(panelEl.getBoundingClientRect().width).toBeCloseTo(371, 0);
     await expect.element(panel.getByRole("combobox", { name: "Context epoch" })).toBeVisible();
     await expect.element(panel.getByText("Cleared 2×", { exact: true })).toBeVisible();
+    const epoch = panel.getByRole("combobox", { name: "Context epoch" }).element();
+    expect(epoch.getBoundingClientRect().height).toBeGreaterThanOrEqual(36);
+    await expect.element(panel.getByText(payload.model!, { exact: true })).toBeVisible();
     // Measure element boxes in Timing Stats: zero overlap or overflow at 371px.
     const timingPane = panelEl.querySelector<HTMLElement>('section[aria-label="Timing stats"]')!;
     const paneRect = timingPane.getBoundingClientRect();

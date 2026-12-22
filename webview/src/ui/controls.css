@@ -3,7 +3,7 @@
     border-inline-start: 2px solid var(--goal-accent);
     padding-inline-start: var(--space-2);
   }
-  [popover="auto"] {
+  :is([popover="auto"], [popover="manual"][data-popover-surface]) {
     background: var(--overlay-fill);
     backdrop-filter: var(--overlay-filter);
     border: var(--overlay-edge);

@@ -37,9 +37,15 @@
   border-bottom: 1px solid var(--border);
   background: var(--bg-secondary);
   min-width: 0;
-  &.no-search .bp-close {
+  &.no-search :is(.bp-head-actions, .bp-close) {
     margin-left: auto;
   }
+}
+.bp-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
 }
 .bp-name,
 .bp-name-input {
@@ -147,10 +153,19 @@
   .bp-head {
     flex-wrap: wrap;
     gap: 8px;
-    & .bp-close {
+    & .bp-head-actions {
+      order: 2;
       margin-left: auto;
+    }
+    & .bp-modes {
+      order: 3;
+    }
+    & :is(.bp-box, .bp-close) {
       width: 44px;
       height: 44px;
+    }
+    & > .bp-close {
+      margin-left: auto;
     }
   }
   .bp-head > .segmented:not(.bp-modes) {

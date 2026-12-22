@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { type UsageOverviewResponse, usageVendors } from "../../../shared/usage";
 import { Icon } from "../ui/Icon";
+import { requestBoxCapture, useBoxCaptureAvailable } from "../ui/selectionOverlay";
 import { SegmentedControl, type SegmentedOption } from "../ui/SegmentedControl";
 import { useDialogKeys } from "../workspace/DialogFrame";
 import { UsageOverview, type TrendMode, type WorkspaceRef } from "./UsageOverview";
@@ -185,6 +186,7 @@ export function UsageDashboard({ onClose, onSelectWorkspace, workspaces }: Dashb
   );
   const emptyText =
     fetching || !isFailed ? "Loading usage…" : "Could not load usage. Use Refresh to try again.";
+  const canBoxCapture = useBoxCaptureAvailable();
   const partialTitle = `${data?.incompleteSources ?? 0} source(s) unavailable or partially read`;
   const scanChip = (
     <span className="bp-chip warn" role="status">
@@ -237,6 +239,18 @@ export function UsageDashboard({ onClose, onSelectWorkspace, workspaces }: Dashb
             <button type="button" className="panel-btn" onClick={() => apply({ refresh: true })}>
               Refresh
             </button>
+            {canBoxCapture && (
+              <button
+                type="button"
+                className="side-panel-btn bp-box"
+                data-box-capture-trigger=""
+                aria-label="Box select"
+                title="Select a region to attach to chat"
+                onClick={() => requestBoxCapture()}
+              >
+                <Icon name="box" />
+              </button>
+            )}
             <button
               className="side-panel-btn bp-close"
               aria-label="Close"

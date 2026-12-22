@@ -12,6 +12,7 @@ import {
 } from "./groups";
 import { workspaceStatus, type GroupStatus } from "./workspaceStatus";
 import { Icon } from "../ui/Icon";
+import { isSelectionOverlayActive, isSelectionOverlayTarget } from "../ui/selectionOverlay";
 import { DEFAULT_BRANCH } from "../workspace/agents";
 import { formatRelative } from "../ui/format";
 import { RoleTag } from "../workspace/RoleTag";
@@ -151,7 +152,8 @@ function GroupActions({ label, children }: { label?: string; children: ReactNode
   useEffect(() => {
     if (!open) return;
     const outside = (e: PointerEvent) => {
-      if (!root.current?.contains(e.target as Node)) setOpen(false);
+      if (root.current?.contains(e.target as Node) || isSelectionOverlayTarget(e.target)) return;
+      setOpen(false);
     };
     document.addEventListener("pointerdown", outside);
     return () => document.removeEventListener("pointerdown", outside);
@@ -162,13 +164,18 @@ function GroupActions({ label, children }: { label?: string; children: ReactNode
       ref={root}
       onBlur={(e) => {
         // WebKit can blur the trigger without focusing the tapped action.
-        if (e.relatedTarget && !e.currentTarget.contains(e.relatedTarget)) setOpen(false);
+        if (
+          e.relatedTarget &&
+          !e.currentTarget.contains(e.relatedTarget) &&
+          !isSelectionOverlayTarget(e.relatedTarget)
+        )
+          setOpen(false);
       }}
       onClickCapture={(e) => {
         if (open && e.target !== trigger.current) setOpen(false);
       }}
       onKeyDown={(e) => {
-        if (open && e.key === "Escape") {
+        if (open && e.key === "Escape" && !isSelectionOverlayActive()) {
           e.preventDefault();
           trigger.current?.focus();
           setOpen(false);
@@ -340,19 +347,30 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
     }
   }, [groups, p.activeWsId, now]);
   const archived = archivedWorkspaces(p.workspaces, p.projects);
-  const [archivedOpen, setArchivedOpen] = useState(false);
-  const activeIsArchived = archived.some((w) => w.id === p.activeWsId);
-  const showArchived = archivedOpen || activeIsArchived;
   const live = groups.filter((g) => !g.project?.archivedAt);
   const shelved = groups.filter((g) => g.project?.archivedAt);
-  const [shelfOpen, setShelfOpen] = useState(false);
-  const showShelf =
-    shelfOpen ||
-    shelved.some((g) => [...g.workspaces, ...g.archived].some((w) => w.id === p.activeWsId));
-  // The project whose name is being edited.
   const [renaming, setRenaming] = useState<string | null>(null);
-  // Groups whose archived sessions are unfolded.
   const [openArchives, setOpenArchives] = useState<ReadonlySet<string>>(new Set());
+  const activeIsArchived = archived.some((w) => w.id === p.activeWsId);
+  const activeOnShelf = shelved.some((g) =>
+    [...g.workspaces, ...g.archived].some((w) => w.id === p.activeWsId),
+  );
+  const activeArchive = groups.find((g) =>
+    g.archived.some((w) => w.id === p.activeWsId && w.projectLink?.role !== "lead"),
+  )?.key;
+  // Reveal on entry, without overriding a later fold on workspace updates.
+  useLayoutEffect(() => {
+    if (!activeIsArchived && !activeOnShelf && !activeArchive) return;
+    setOpenArchives((prev) => {
+      const next = new Set(prev);
+      if (activeIsArchived) next.add("sessions");
+      if (activeOnShelf) next.add("projects");
+      if (activeArchive) next.add(activeArchive);
+      return next;
+    });
+  }, [p.activeWsId, activeIsArchived, activeOnShelf, activeArchive]);
+  const showArchived = openArchives.has("sessions");
+  const showShelf = openArchives.has("projects");
   const toggleArchive = (key: string) => {
     setOpenArchives((prev) => {
       const next = new Set(prev);
@@ -440,7 +458,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
 
   // A group's archived sessions, folded until asked for (or one is open).
   const archiveList = (g: WorkspaceGroup, list: Workspace[]) => {
-    const open = openArchives.has(g.key) || list.some((w) => w.id === p.activeWsId);
+    const open = openArchives.has(g.key);
     return (
       <>
         <div
@@ -734,7 +752,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
                   label="Archived projects"
                   open={showShelf}
                   count={shelved.length}
-                  onToggle={() => setShelfOpen((v) => !v)}
+                  onToggle={() => toggleArchive("projects")}
                   title="Projects filed away. Their leads and history are still there."
                 />
                 {showShelf && (
@@ -748,7 +766,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
                   label="Archived"
                   open={showArchived}
                   count={showArchived ? archived.length : undefined}
-                  onToggle={() => setArchivedOpen((v) => !v)}
+                  onToggle={() => toggleArchive("sessions")}
                   title="Idle workspaces. History stays on disk; sending a message restores one."
                 >
                   {showArchived &&

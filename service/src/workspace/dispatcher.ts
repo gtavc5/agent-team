@@ -422,7 +422,10 @@ export class WorkspaceDispatcher {
   promoteQueuedToCurrentTurn(messageId: string, expectedTurnId: string): boolean {
     const msg = this.workspace.findMessage(messageId);
     const agent = msg?.queuedFor ? this.workspace.agents.get(msg.queuedFor) : undefined;
-    const promoteOpts = { unreported: this.workspace.projectLink?.unreported };
+    const promoteOpts = {
+      agents: this.workspace.agents,
+      unreported: this.workspace.projectLink?.unreported,
+    };
     if (
       !msg ||
       !agent ||

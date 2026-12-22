@@ -7,7 +7,9 @@
   }
   & .segmented {
     width: 100%;
-    & button {
+    & > button {
+      display: grid;
+      place-items: center;
       flex: 1;
       padding-inline: var(--space-1);
     }
@@ -15,6 +17,7 @@
 }
 .wallpaper-drop {
   display: flex;
+  flex-wrap: wrap;
   gap: var(--space-1);
   align-items: center;
   border: 1px solid var(--island-border);
@@ -25,7 +28,7 @@
     border-style: dashed;
     border-color: var(--border-strong);
   }
-  & button {
+  & > button {
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -49,6 +52,20 @@
   & .wallpaper-clear:enabled:hover {
     color: var(--error);
     background: var(--error-soft);
+  }
+}
+.wallpaper-glass {
+  flex: 0 0 100%;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) 0 0 6px;
+  border-top: 1px solid var(--glass-divider);
+  & .segmented {
+    flex: 1;
+    min-width: 0;
+    border: 0;
+    background: transparent;
   }
 }
 .wallpaper-choose {

@@ -1,15 +1,16 @@
 import { useEffect, useLayoutEffect, useRef, type RefObject } from "react";
-import type { Workspace } from "../domain/client";
-import { useServerSelector } from "../state/serverContext";
-import { agentQueues } from "../workspace/agents";
-import { recipientFor, type PickItem } from "./multiSelect";
-import type { ComposerDraftStore } from "./draftStore";
+import type { Workspace, AgentInfo, AsideJumpTarget } from "../domain/client";
+import { useServerSelector, useWorkspaceAsides } from "../state/serverContext";
+import { promoteSelectionLayers } from "../ui/selectionOverlay";
+
+import { type PickItem } from "./multiSelect";
+import type { ComposerDraftStore, ComposerDraftTarget } from "./draftStore";
 import { useMessagePicks } from "./useMessagePicks";
 import { SelectionBar, AttachedPicksBar } from "./SelectionBar";
 import { VoiceBar, VoiceErrorBanner } from "./VoiceRecorder";
 import { useVoiceRecorder, appendTranscriptToDraft } from "./useVoiceRecorder";
 
-type Activation = { kind: "mic" | "pen"; ws: string };
+type Activation = { kind: "mic" | "pen" | "box"; ws: string };
 export default function CaptureTools({
   workspace,
   draftStore,
@@ -18,7 +19,13 @@ export default function CaptureTools({
   onNotice,
   setPicking,
   setCapturing,
-  annotations: attachedPicks,
+  annotations,
+  note,
+  draftTarget,
+  onJumpToAside,
+  targetAgent,
+  hasDraftPicks,
+  canSend,
   targetBusy,
   disabled,
   inAside,
@@ -31,25 +38,35 @@ export default function CaptureTools({
   setPicking: (value: boolean) => void;
   setCapturing: (value: boolean) => void;
   annotations: PickItem[];
+  note: string;
+  draftTarget: ComposerDraftTarget;
+  onJumpToAside?: (target: AsideJumpTarget) => void;
+  targetAgent: AgentInfo | null;
+  hasDraftPicks: boolean;
+  canSend: boolean;
   targetBusy: boolean;
   disabled: boolean;
   inAside: boolean;
 }) {
   const workspaces = useServerSelector((s) => s.workspaces);
+  const asides = useWorkspaceAsides(workspace.id);
+  const { key } = draftTarget;
   const picks = useMessagePicks(
-    inAside ? undefined : workspace,
+    workspace,
     draftStore,
-    attachedPicks,
+    annotations,
     messagesContainerRef,
+    asides,
+    onJumpToAside,
   );
   const {
     pickMode,
     activeIntent,
     setActiveIntent,
     boxArmed,
+    setBoxArmed,
     toggleBoxArmed,
     handleCaptureBox,
-    draftPicks,
     editingPick,
     setEditingKey,
     adjustEdge,
@@ -59,9 +76,8 @@ export default function CaptureTools({
     handleUndo,
     pickTrayOpen,
     setPickTrayOpen,
-    annotationNote,
-    setAnnotationNote,
     enterPickMode,
+    enterBoxMode,
     exitPickMode,
     handleRecolorPick,
     handleRemoveDraftPick,
@@ -70,69 +86,88 @@ export default function CaptureTools({
     handleExpandPickToBlock,
     handleExpandPickToWhole,
     handleJumpToPick,
-    handleAttachPicks,
-    handleSendPicksNow,
   } = picks;
 
-  const { agent: targetAgent } = recipientFor(workspace.agents, annotationNote);
-  const selectionRevision = useRef(Symbol());
-  useLayoutEffect(() => {
-    selectionRevision.current = Symbol();
-  }, [pickMode, draftPicks, annotationNote]);
   const voice = useVoiceRecorder({
     context: () => {
-      if (pickMode) return [annotationNote, ...draftPicks.map((p) => p.preview)].join(" ");
       const { quotedMsg } = draftStore.getSnapshot();
       return [
-        draftStore.textFor(workspace.id),
-        ...attachedPicks.map((p) => p.preview),
+        draftStore.textFor(key),
+        note,
+        ...annotations.map((p) => p.preview),
         ...(quotedMsg?.sources.map((s) => s.content) ?? []),
       ].join(" ");
     },
-    sendRevision: () =>
-      pickMode ? selectionRevision.current : draftStore.revisionFor(workspace.id),
-    workspaceId: inAside ? null : workspace.id,
+    // The snapshot changes on chip and advisor edits as well as draft edits.
+    sendRevision: draftStore.getSnapshot,
+    allowSend: hasDraftPicks,
+    contextWs: workspace.id,
+    draftKey: key,
+    note: pickMode,
+    resolveDraftKey: draftStore.resolveDraftKey,
     workspaces,
-    disabled: disabled || inAside,
-    onBeforeStart: () => draftStore.textareaRef.current?.blur(),
-    onNotice,
-    onTranscript: (text, id, mode) => {
-      if (!id) return;
-      const active = id === workspace.id && !inAside;
-      if (active && pickMode) {
-        if (mode === "send") void handleSendPicksNow(text);
-        else picks.appendAnnotationNote(text);
-        return;
+    disabled,
+    onBeforeStart: () => {
+      draftStore.textareaRef.current?.blur();
+      const active = document.activeElement;
+      if (
+        active instanceof HTMLElement &&
+        active !== draftStore.textareaRef.current &&
+        (active instanceof HTMLInputElement ||
+          active instanceof HTMLTextAreaElement ||
+          active.isContentEditable)
+      ) {
+        active.blur();
       }
-      draftStore.appendTranscript(id, appendTranscriptToDraft(draftStore.textFor(id), text));
-      if (active && mode === "send")
-        void draftStore.handleSend({ workspaceId: id, key: id }, workspace.agents);
+    },
+    onNotice,
+    onTranscript: (text, id, mode, asNote) => {
+      if (asNote) draftStore.setNote(id, appendTranscriptToDraft(draftStore.noteFor(id), text));
+      else draftStore.appendTranscript(id, appendTranscriptToDraft(draftStore.textFor(id), text));
+      if (id === key && mode === "send" && hasDraftPicks) void draftStore.handleSend(draftTarget);
     },
   });
+  const wasSending = useRef(false);
+  const { sending } = draftStore.getSnapshot();
+  useLayoutEffect(() => {
+    if (wasSending.current && !sending && !canSend && pickMode) exitPickMode();
+    wasSending.current = sending;
+  }, [sending, canSend, pickMode, exitPickMode]);
   const consumed = useRef<Activation | null>(null);
   useEffect(() => {
     if (!activation || consumed.current === activation) return;
     consumed.current = activation;
-    if (activation.ws !== workspace.id || inAside) return;
+    if (activation.ws !== key) return;
     if (activation.kind === "mic") voice.start();
-    else if (pickMode) exitPickMode();
+    else if (activation.kind === "box") {
+      if (pickMode) {
+        setBoxArmed(true);
+        promoteSelectionLayers();
+      } else {
+        enterBoxMode();
+      }
+    } else if (pickMode) exitPickMode();
     else enterPickMode();
-  }, [activation, workspace.id, inAside, voice, pickMode, exitPickMode, enterPickMode]);
+  }, [activation, key, voice, pickMode, setBoxArmed, exitPickMode, enterPickMode, enterBoxMode]);
   useLayoutEffect(() => {
     setPicking(pickMode);
-    setCapturing(!inAside && !pickMode && (voice.phase !== "idle" || voice.requesting));
-  }, [pickMode, voice.phase, voice.requesting, inAside, setPicking, setCapturing]);
-  const setPicks = (items: PickItem[]) => draftStore.attachAnnotations(workspace.id, items);
+    setCapturing(!pickMode && (voice.phase !== "idle" || voice.requesting));
+  }, [pickMode, voice.phase, voice.requesting, setPicking, setCapturing]);
+  const setPicks = (items: PickItem[]) => draftStore.attachAnnotations(key, items);
   const pending = voice.pending ? <span data-ui-busy="" hidden /> : null;
-  if (inAside) return pending;
+
   return (
     <>
       {voice.phase === "idle" && !voice.requesting && !voice.error && pending}
-      {attachedPicks.length > 0 && (
+      {!pickMode && (annotations.length > 0 || note) && (
         <AttachedPicksBar
-          picks={attachedPicks}
-          onRemove={(key) => setPicks(attachedPicks.filter((p) => p.key !== key))}
-          onClear={() => setPicks([])}
+          picks={annotations}
+          note={note}
+          onRemove={(key) => setPicks(annotations.filter((p) => p.key !== key))}
+          onClear={() => {
+            setPicks([]);
+            draftStore.setNote(key, "");
+          }}
           onPickMore={enterPickMode}
         />
       )}
@@ -142,7 +177,7 @@ export default function CaptureTools({
       )}
       {pickMode && (
         <SelectionBar
-          picks={draftPicks}
+          picks={annotations}
           activeIntent={activeIntent}
           onSelectIntent={setActiveIntent}
           boxArmed={boxArmed}
@@ -168,16 +203,18 @@ export default function CaptureTools({
           onJump={handleJumpToPick}
           onClear={handleClearDraftPicks}
           onExit={exitPickMode}
-          onAttach={handleAttachPicks}
-          onSendNow={() => {
-            void handleSendPicksNow();
-          }}
-          canSend={!disabled}
-          targetBusy={!!targetAgent && agentQueues(targetAgent)}
-          targetName={targetAgent?.name}
+          onSendNow={() => void draftStore.handleSend(draftTarget)}
+          canSend={!disabled && hasDraftPicks && canSend}
+          disabled={disabled}
+          targetBusy={targetBusy}
+          recipient={!inAside && workspace.agents.length > 1 ? targetAgent : null}
+          workspace={workspace}
+          asides={asides}
+          draftTarget={draftTarget}
+          store={draftStore}
           voice={voice}
-          annotationNote={annotationNote}
-          onClearNote={() => setAnnotationNote("")}
+          annotationNote={note}
+          onClearNote={() => draftStore.setNote(key, "")}
         />
       )}
     </>

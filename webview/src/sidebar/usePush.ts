@@ -72,7 +72,18 @@ export function usePush(connected: boolean) {
   const [key, setKey] = useState("");
   const [sub, setSub] = useState<PushSubscription | null>(null);
   const [status, setStatus] = useState<PushStatus>();
+  const [busy, setBusy] = useState(false),
+    [testing, setTesting] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const guidance = pushGuidance();
+
   const latestAction = useRef(0);
+
+  useEffect(() => {
+    if (!status || busy || testing) return;
+    const timer = setTimeout(() => setStatus(undefined), status.tone === "error" ? 8000 : 4000);
+    return () => clearTimeout(timer);
+  }, [status, busy, testing]);
 
   // Fence async status updates so a slow background init or earlier click cannot clobber a newer gesture.
   function startAction() {
@@ -81,11 +92,6 @@ export function usePush(connected: boolean) {
       if (latestAction.current === id) setStatus(text ? { text, tone } : undefined);
     };
   }
-
-  const [busy, setBusy] = useState(false),
-    [testing, setTesting] = useState(false);
-  const [attempt, setAttempt] = useState(0);
-  const guidance = pushGuidance();
 
   useEffect(() => {
     if (!connected || guidance) return;
@@ -197,9 +203,42 @@ export function usePush(connected: boolean) {
     }
   }
 
+  const receipt = useRef<((status: PushStatus) => void) | null>(null);
+  useEffect(() => {
+    const worker = navigator.serviceWorker;
+    if (!worker) return;
+    function receive({
+      data,
+    }: MessageEvent<{ type?: unknown; ok?: unknown; permission?: unknown; error?: unknown }>) {
+      if (data?.type !== "yaat.push-test-receipt" || typeof data.ok !== "boolean") return;
+      receipt.current?.(
+        data.ok
+          ? {
+              text: "Test notification received here. If hidden, check system notification settings.",
+              tone: "saved",
+            }
+          : {
+              text:
+                data.permission === "denied"
+                  ? "Notifications are blocked in browser settings"
+                  : typeof data.error === "string"
+                    ? `Could not show notification (${data.error})`
+                    : "Could not show notification",
+              tone: "error",
+            },
+      );
+    }
+    worker.addEventListener("message", receive);
+    return () => worker.removeEventListener("message", receive);
+  }, []);
+
   async function testPush() {
     if (testing || !connected) return;
     const report = startAction();
+    // The browser can receive the push before the broadcast HTTP response.
+    const delivery = new Promise<PushStatus>((resolve) => {
+      receipt.current = resolve;
+    });
     setTesting(true);
     report("Sending test push…");
     try {
@@ -208,17 +247,34 @@ export function usePush(connected: boolean) {
         expired: number;
         failed: number;
       }>("test", {});
-      // Put problems first so they stay visible when a narrow strip truncates the status.
-      const counts = [
-        failed && `${failed} failed`,
-        expired && `${expired} expired`,
-        accepted && `${accepted} accepted`,
-      ].filter(Boolean);
-      if (counts.length) report(counts.join(", "), failed || expired ? "error" : "saved");
-      else report(sub || guidance ? "No subscribed devices" : "Enable notifications first");
+      const problems = [failed && `${failed} failed`, expired && `${expired} expired`]
+        .filter(Boolean)
+        .join(", ");
+      const relay = accepted ? `Sent to push relay (${accepted})` : "";
+      if (!relay && !problems) {
+        report(sub || guidance ? "No subscribed devices" : "Enable notifications first");
+        return;
+      }
+      const result = (text: string, tone?: PushStatus["tone"]) =>
+        report([text, problems].filter(Boolean).join(" · "), problems ? "error" : tone);
+      result(relay);
+      if (accepted && sub && !guidance) {
+        const timer = setTimeout(
+          () =>
+            receipt.current?.({
+              text: `${relay}. No receipt here yet. Check the network or other devices.`,
+              tone: "error",
+            }),
+          4500,
+        );
+        const received = await delivery;
+        clearTimeout(timer);
+        result(received.text, received.tone);
+      }
     } catch (error) {
       report(failure(error, "Test push failed"), "error");
     } finally {
+      receipt.current = null;
       setTesting(false);
     }
   }

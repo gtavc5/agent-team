@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { exitPopup } from "../ui/useExitMotion";
 import { Icon } from "../ui/Icon";
+import { isSelectionOverlayActive, isSelectionOverlayTarget } from "../ui/selectionOverlay";
 import type { ScheduledMessage } from "../../../shared/schedule";
 import { formatNextScheduleTime, formatScheduleTime } from "./scheduleTime";
 import type { AgentInfo, ScheduleAction } from "../domain/client";
@@ -37,7 +38,9 @@ export function SchedulePopover({
   useEffect(() => {
     if (!open) return;
     const outside = (event: PointerEvent) => {
-      if (!root.current?.contains(event.target as Node)) setOpen(false);
+      if (root.current?.contains(event.target as Node) || isSelectionOverlayTarget(event.target))
+        return;
+      setOpen(false);
     };
     document.addEventListener("pointerdown", outside);
     return () => document.removeEventListener("pointerdown", outside);
@@ -53,11 +56,16 @@ export function SchedulePopover({
       ref={root}
       className="composer-schedule"
       onBlur={(event) => {
-        if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget))
+        if (
+          event.relatedTarget &&
+          !event.currentTarget.contains(event.relatedTarget) &&
+          !isSelectionOverlayTarget(event.relatedTarget)
+        )
           setOpen(false);
       }}
       onKeyDown={(event) => {
-        if (!open || event.key !== "Escape" || event.defaultPrevented) return;
+        if (!open || event.key !== "Escape" || event.defaultPrevented || isSelectionOverlayActive())
+          return;
         event.preventDefault();
         trigger.current?.focus();
         setOpen(false);

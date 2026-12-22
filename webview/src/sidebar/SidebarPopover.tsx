@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Icon, type IconName } from "../ui/Icon";
+import { useManagedPopover } from "../ui/selectionOverlay";
 import "./SidebarPopover.css";
 
 export function SidebarPopover({
@@ -30,6 +31,7 @@ export function SidebarPopover({
   const [open, setOpen] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLElement>(null);
+  const syncManagedPopover = useManagedPopover(panel, trigger, { restoreFocusOnEscape: true });
   // Keep the top-layer popover attached to its trigger through keyboard collapse and resize.
   useEffect(() => {
     if (!open || !trigger.current) return;
@@ -37,14 +39,8 @@ export function SidebarPopover({
       if (!entry.isIntersecting) panel.current?.hidePopover?.();
     });
     observer.observe(trigger.current);
-    // Native Escape dismisses the popover. Keep any debug strip beneath it open.
-    const escape = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !event.isComposing) event.stopPropagation();
-    };
-    window.addEventListener("keydown", escape, true);
     return () => {
       observer.disconnect();
-      window.removeEventListener("keydown", escape, true);
     };
   }, [open]);
   useEffect(() => {
@@ -69,10 +65,12 @@ export function SidebarPopover({
           id={id}
           className={className}
           ref={panel}
-          popover="auto"
+          popover="manual"
+          data-popover-surface=""
           aria-label={label}
           onToggle={(event) => {
             const visible = event.newState === "open";
+            syncManagedPopover(visible);
             setOpen(visible);
             onOpenChange?.(visible);
           }}

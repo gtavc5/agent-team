@@ -9,6 +9,7 @@ import {
 } from "react";
 import { createPortal, flushSync } from "react-dom";
 import { Icon } from "../ui/Icon";
+import { isSelectionOverlayActive, isSelectionOverlayTarget } from "../ui/selectionOverlay";
 import { exitPopup } from "../ui/useExitMotion";
 import "./PenTools.css";
 
@@ -97,10 +98,13 @@ export function PenTools({
     };
     const outside = (event: Event) => {
       const target = event.target;
+      if (isSelectionOverlayTarget(target)) return;
       if (target instanceof Node && !popup.contains(target) && !trigger.contains(target)) close();
     };
     const key = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing) return;
       if (event.key === "Escape") {
+        if (isSelectionOverlayActive()) return;
         event.preventDefault();
         event.stopPropagation();
         close();

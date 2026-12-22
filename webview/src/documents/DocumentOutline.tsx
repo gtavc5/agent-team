@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { isSelectionOverlayActive, isSelectionOverlayTarget } from "../ui/selectionOverlay";
 
 export interface DocumentHeading {
   slug: string;
@@ -59,12 +60,14 @@ export function DocumentOutlinePopover({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        if (isSelectionOverlayActive()) return;
         e.preventDefault();
         e.stopPropagation();
         onClose();
       }
     };
     const onPointerDown = (e: MouseEvent) => {
+      if (isSelectionOverlayTarget(e.target)) return;
       if (
         e.target instanceof Element &&
         !e.target.closest("[data-outline-toggle]") &&

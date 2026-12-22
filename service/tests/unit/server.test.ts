@@ -368,13 +368,14 @@ describe("server websocket", () => {
     send({
       type: "send_message",
       workspaceId: "ws-h",
-      content: "@first look at this",
+      target: "first",
+      content: "look at this",
       images: [
         { name: "slow", url: "uploads/slow.png" },
         { name: "rejected", url: `uploads/${refused}` },
       ],
     });
-    send({ type: "send_message", workspaceId: "ws-h", content: "@second then fix it" });
+    send({ type: "send_message", workspaceId: "ws-h", target: "second", content: "then fix it" });
     expect([(await next("error")).message, (await next("error")).message]).toEqual([
       "Agent not found: first",
       "Agent not found: second",

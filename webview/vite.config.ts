@@ -64,6 +64,12 @@ export default defineConfig({
         codeSplitting: {
           includeDependenciesRecursively: false,
           groups: [
+            // Keep shared routing and transcript rules cacheable across UI-only changes.
+            {
+              name: "conversation",
+              includeDependenciesRecursively: true,
+              test: /[\\/]shared[\\/](?:aside|mentions|stream-projection|ws-protocol)\.ts$/,
+            },
             {
               name: "react-vendor",
               test: /[\\/]node_modules[\\/](?:react|react-dom|scheduler)[\\/]/,

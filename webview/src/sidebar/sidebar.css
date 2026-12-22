@@ -166,7 +166,7 @@
   & .sidebar-disclosure-content {
     display: flex;
     align-items: center;
-    justify-content: flex-end;
+    flex-wrap: wrap;
     gap: 2px;
     padding: 0 4px 2px 6px;
     margin: 0 var(--space-2) 2px;
@@ -211,13 +211,13 @@
   box-shadow: 0 0 0 1.5px var(--bg-secondary);
   pointer-events: none;
 }
+.sidebar-debug-test {
+  margin-left: auto;
+}
 .sidebar-debug-status {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  margin-right: auto;
-  padding-right: 6px;
+  flex-basis: 100%;
+  overflow-wrap: anywhere;
+  padding-block: 2px 4px;
   font-size: var(--fs-meta);
   color: var(--text-secondary);
 }
@@ -918,7 +918,7 @@
   .sidebar {
     z-index: var(--z-drawer);
     width: min(
-      312px,
+      var(--drawer-width, 312px),
       calc(100% - 3 * var(--space-4) - env(safe-area-inset-left) - env(safe-area-inset-right))
     );
     border-radius: 18px;
@@ -1009,5 +1009,11 @@
 @media (prefers-reduced-motion: reduce) {
   .sidebar-disclosure {
     transition: none;
+  }
+}
+
+@media (max-width: 768px) {
+  .sidebar {
+    --drawer-width: 276px;
   }
 }

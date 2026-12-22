@@ -223,14 +223,16 @@ export function ContextBrowserPane({
                   <>
                     {group.id === "tool" && (
                       <div className="ctx-browser-toolbar">
-                        <input
-                          className="ctx-browser-search"
-                          type="text"
-                          placeholder="Filter by tool or arguments…"
-                          value={toolSearchQuery}
-                          onChange={(event) => onToolSearchChange(event.target.value)}
-                          aria-label="Filter by tool or arguments"
-                        />
+                        <label className="ctx-browser-search">
+                          <Icon name="search" />
+                          <input
+                            type="text"
+                            placeholder="Filter by tool or arguments…"
+                            value={toolSearchQuery}
+                            onChange={(event) => onToolSearchChange(event.target.value)}
+                            aria-label="Filter by tool or arguments"
+                          />
+                        </label>
                         <PanelButton className="bp-chip" onClick={onToggleToolSortOrder}>
                           {toolSortOrder === "size" ? "Largest ↓" : "Newest ↓"}
                         </PanelButton>

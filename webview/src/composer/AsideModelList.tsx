@@ -23,6 +23,7 @@ import {
 } from "../state/serverContext";
 import { exitPopup, useExitMotion } from "../ui/useExitMotion";
 import { Icon } from "../ui/Icon";
+import { isSelectionOverlayActive, isSelectionOverlayTarget } from "../ui/selectionOverlay";
 import { formatMessageTime } from "../ui/format";
 import { recordTelemetry } from "../ui/telemetry";
 import { Avatar } from "../workspace/avatar";
@@ -127,13 +128,14 @@ export function AsideModelList({
   useEffect(() => {
     const onPointerDown = (e: PointerEvent) => {
       if (inviting) return;
+      if (isSelectionOverlayTarget(e.target)) return;
       const target = e.target as Element | null;
       if (popupRef.current?.contains(target)) return;
       if (target?.closest(".aside-scope-add")) return;
       onClose("outside");
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
+      if (e.key !== "Escape" || isSelectionOverlayActive()) return;
       e.preventDefault();
       e.stopPropagation();
       // Mid-batch the picker stays open (Escape must not exit the aside scope)

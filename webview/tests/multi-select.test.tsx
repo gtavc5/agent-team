@@ -11,6 +11,7 @@ import {
   applyTextHighlight,
   formatPicksMessage,
   movePick,
+  orderedCropFiles,
   recolorPick,
   type PickItem,
 } from "../src/composer/multiSelect";
@@ -61,11 +62,11 @@ describe("highlighter pure helpers", () => {
   it("keeps quoted text and notes in their original language within English annotations", () => {
     const picks = [mk(1, "顶部"), mk(2, "工具栏", "fix"), mk(3, "方案", "adopt")];
     const note = "比较第一项和第二项";
-    const output = formatPicksMessage(picks, note, undefined, "snapshot.json");
+    const output = formatPicksMessage(picks, note, "snapshot.json");
     for (const pick of picks) {
       expect(output).toContain(`> ${pick.markdown}`);
       expect(
-        formatPicksMessage([pick], "", undefined, "snapshot.json").replace(pick.markdown, ""),
+        formatPicksMessage([pick], "", "snapshot.json").replace(pick.markdown, ""),
       ).not.toMatch(/\p{Script=Han}/u);
     }
     expect(output).toContain(note);
@@ -83,43 +84,58 @@ describe("highlighter pure helpers", () => {
     expect(output.split(note)).toHaveLength(2);
     for (const selection of [picks, picks.slice(0, 1)]) {
       const bare = formatPicksMessage(selection, "@Bob");
-      expect(bare.startsWith("@Bob\n")).toBe(true);
-      expect(bare.endsWith(`> ${selection.at(-1)!.markdown}`)).toBe(true);
+      expect(bare.endsWith("@Bob")).toBe(true);
+      expect(bare).toContain(`> ${selection.at(-1)!.markdown}`);
     }
     expect(formatPicksMessage([], note)).toBe(note);
   });
 
   it("protects the recipient from mentions inside quoted content", async () => {
-    const agents = [
-      agent("a", { name: "Alice" }),
-      agent("b", { name: "Bob Smith", isDefault: false }),
-    ];
-    const picks = [mk(1, "@media")];
-    const prepare = async (target: string | null) =>
-      (await prepareAnnotations(picks, "", agents, target)).text;
-    expect(await prepare(null)).toMatch(/^@Alice\b/);
-    const inline = await prepareAnnotations(
-      picks,
-      "please @bob review",
-      [...agents, agent("c", { name: "Bob", isDefault: false })],
-      null,
-    );
-    expect(inline.text).toMatch(/^@Bob\b/);
-    expect(await prepare("b")).toMatch(/^@b\b/);
+    const { agentMentions } = await import("../../shared/mentions");
+    const agents = [agent("a", { name: "Alice" }), agent("b", { name: "Bob" })];
+    const picks = [mk(1, "@Alice")];
+    const bare = await prepareAnnotations(picks, "");
+    expect(agentMentions(bare.text, agents)).toHaveLength(0);
+    const inline = await prepareAnnotations(picks, "这里@Bob，review");
+    expect(agentMentions(inline.text, agents).map((m) => m.agent.id)).toEqual(["b"]);
   });
 
   it("groups by intent while retaining item numbers and an explicit recipient", () => {
     const output = formatPicksMessage(
       [mk(1, "@media"), mk(2, "proposal", "adopt"), mk(3, "typo", "fix")],
       "@Bob note",
-      "Alice",
       "snapshot.json",
     );
     expect(output).toMatch(
-      /^@Bob[\s\S]*\[2\][\s\S]*proposal[\s\S]*\[3\][\s\S]*typo[\s\S]*\[1\][\s\S]*@media[\s\S]*snapshot.json[\s\S]*note/,
+      /\[2\][\s\S]*proposal[\s\S]*\[3\][\s\S]*typo[\s\S]*\[1\][\s\S]*@media[\s\S]*snapshot.json[\s\S]*@Bob note/,
     );
-    expect(formatPicksMessage([mk(1, "@Bob")], "", "Alice")).toMatch(/^@Alice\b/);
   });
+
+  it("numbers crops in reading order after any images already in the draft", () => {
+    const crop = (i: number, name: string, intent: PickItem["intent"]): PickItem => ({
+      ...mk(i, name, intent),
+      kind: "region",
+      region: {
+        surface: "Image",
+        crop: { x: 0, y: 0, width: 1, height: 1 },
+        file: new File([], name, { type: "image/png" }),
+      },
+    });
+    const picks = [
+      crop(1, "detail.png", "ask"),
+      crop(2, "layout.png", "adopt"),
+      mk(3, "Caption", "fix"),
+      crop(4, "color.png", "fix"),
+    ];
+    const names = orderedCropFiles(picks).map((file) => file.name);
+    expect(names).toEqual(["layout.png", "color.png", "detail.png"]);
+    const text = formatPicksMessage(picks, "", undefined, 1);
+    expect(
+      [...text.matchAll(/#(\d+).*\n\s*> (.+\.png)/g)].map(([, n, name]) => [+n, name]),
+    ).toEqual(names.map((name, index) => [index + 2, name]));
+    expect(formatPicksMessage([picks[0]])).toContain("#1");
+  });
+
   it("merges same-intent overlaps and splits/replaces different-intent over-paints cleanly", () => {
     const full = "alpha beta gamma delta";
     const first = mkAnchorPick(0, 10, full, "ask"); // "alpha beta"
@@ -192,7 +208,7 @@ it("leaves selection shortcuts to focused controls while keeping them active on 
     </>,
   );
   const host = { current: null };
-  const { result } = renderHook(() => useMessagePicks(ws, store, [], host));
+  const { result } = renderHook(() => useMessagePicks(ws, store, [], host, []));
   act(() => result.current.enterPickMode());
   for (const control of container.querySelectorAll<HTMLElement>("button, select, a")) {
     control.focus();
@@ -206,4 +222,128 @@ it("leaves selection shortcuts to focused controls while keeping them active on 
   fireEvent.keyDown(document.body, { key: "b" });
   expect(result.current.activeIntent).toBe("adopt");
   expect(result.current.boxArmed).toBe(true);
+});
+
+it("parks independent drafts, moves annotations, note, quote and file together and follows graduation for late voice", async () => {
+  const { voiceDestination } = await import("../src/composer/useVoiceRecorder");
+  const client = new ServerClient();
+  const ctx = {
+    workspaceId: "first",
+    selectedWsId: { current: "first" },
+    hasComposer: true,
+    sealed: false,
+    sendMessage: client.sendMessage,
+    sendAside: client.sendAside,
+    cancelQueued: client.cancelQueued,
+    showError: client.showError,
+    setNotice: () => {},
+    dismissSuggestions: () => {},
+  };
+  const store = new ComposerDraftStore(ctx);
+  const target = () => store.getSnapshot().target!;
+  const pick: PickItem = {
+    key: "one",
+    messageId: "m",
+    sourceWsId: "first",
+    blockPath: null,
+    kind: "message",
+    intent: "ask",
+    author: "Alpha",
+    markdown: "selected",
+    preview: "selected",
+  };
+  store.attachAnnotations(target().key, [pick]);
+  expect(store.pendingWork()).toBe("draft");
+  store.setNote(target().key, "spoken");
+  store.recordTextEdit(target(), "typed");
+  const quote = {
+    sources: [{ workspaceId: "first", agentId: "a", messageId: "q", content: "quoted" }] as const,
+  };
+  store.setQuote(target(), quote);
+  const file = new File(["contents"], "notes.md");
+  store.appendFiles(target(), [file]);
+  const whole = {
+    text: "typed",
+    note: "spoken",
+    annotations: [pick],
+    quotedMsg: quote,
+    attachments: [{ file }],
+  };
+  store.enterDraftAsideScope("first", "m");
+  expect(store.getSnapshot()).toMatchObject({
+    text: "",
+    note: "",
+    annotations: [],
+    quotedMsg: null,
+    attachments: [],
+  });
+  store.recordTextEdit(target(), "first aside");
+  const activeVoice = () => ({
+    draftKey: target().key,
+    workspaces: [{ id: "first" }],
+    sendRevision: store.getSnapshot,
+  });
+  const voiceSend = () => ({
+    ...activeVoice(),
+    contextWs: "first",
+    mode: "send" as const,
+    sendRevision: store.getSnapshot(),
+  });
+  const signal = new AbortController().signal;
+  const zero = voiceSend();
+  store.toggleDraftPick(target(), {
+    model: "model",
+    name: "B",
+    avatar: "B",
+    color: "#444",
+    carryForward: false,
+  });
+  expect(voiceDestination(zero, signal, activeVoice())?.mode).toBe("draft");
+  const clip = { draftKey: target().key, contextWs: "first", mode: "send" as const };
+  store.enterAsideScope("first", "second");
+  store.attachAnnotations(target().key, [{ ...pick, key: "second" }]);
+  store.exitAsideScope(target());
+  expect(store.getSnapshot()).toMatchObject(whole);
+  ctx.selectedWsId.current = "another";
+  store.syncContext({ ...ctx, workspaceId: "another" });
+  expect(store.getSnapshot()).toMatchObject({
+    text: "",
+    annotations: [],
+    note: "",
+    quotedMsg: quote,
+    attachments: [],
+  });
+  ctx.selectedWsId.current = "first";
+  store.syncContext(ctx);
+  expect(store.getSnapshot()).toMatchObject(whole);
+  store.moveDraft(target(), { kind: "draft", anchorMessageId: "m" });
+  expect(store.getSnapshot()).toMatchObject({ ...whole, text: "first aside\n\ntyped" });
+  store.syncContext({ ...ctx, findAsideIdByAnchor: () => "live" });
+  store.reconcileAsideScope();
+  const beforeRetarget = voiceSend();
+  store.setAsideTargetAgent(target(), "advisor-b");
+  expect(voiceDestination(beforeRetarget, signal, activeVoice())?.mode).toBe("draft");
+  const liveKey = target().key;
+  expect(liveKey).not.toBe(clip.draftKey);
+  expect(store.getSnapshot()).toMatchObject({ ...whole, text: "first aside\n\ntyped" });
+  store.enterAsideScope("first", "second");
+  expect(store.getSnapshot().annotations.map((p) => p.key)).toEqual(["second"]);
+  expect(
+    voiceDestination(clip, new AbortController().signal, {
+      draftKey: target().key,
+      workspaces: [{ id: "first" }],
+      resolveDraftKey: store.resolveDraftKey,
+    }),
+  ).toEqual({ draftKey: liveKey, mode: "draft" });
+  store.exitAsideScope(target());
+  expect(store.getSnapshot()).toMatchObject({
+    text: "",
+    annotations: [],
+    note: "",
+    quotedMsg: null,
+    attachments: [],
+  });
+  store.enterAsideScope("first", "live");
+  store.moveDraft(target(), { kind: "main" });
+  expect(store.getSnapshot()).toMatchObject({ ...whole, text: "first aside\n\ntyped" });
 });

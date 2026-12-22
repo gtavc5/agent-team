@@ -1074,9 +1074,13 @@ it("keeps project and session text level through hover and selection, and turns 
       (item) => item.querySelector(".task-name-text .clip")?.textContent,
     ),
   ).toEqual([past.name]);
-  await page.elementLocator(header).click();
+  await page.elementLocator(row(past.name)!).click();
+  await expect.element(page.elementLocator(row(past.name)!)).toHaveClass(/active/);
+  await page.elementLocator(get(".ws-shelf .ws-archive-toggle")).click();
+  expect(row(past.name)).toBeUndefined();
   await page.elementLocator(shelf).click();
   await expect.poll(angle).toBe(0);
+  expect(document.querySelector(".ws-shelf .ws-group-project")).toBeNull();
 });
 
 it("keeps project and loose folder actions scoped while navigating the sidebar", async () => {
@@ -1117,4 +1121,15 @@ it("keeps project and loose folder actions scoped while navigating the sidebar",
   expect(sock.frames("purge_archived")).toHaveLength(0);
   await button("Delete all").click();
   expect(sock.frames("purge_archived")).toEqual([{ type: "purge_archived", projectId: null }]);
+});
+
+it("reveals the active loose archive on entry and respects an explicit fold", async () => {
+  await themedViewport(1280, 800, "light");
+  const old = workspace("Previous session", { archivedAt: 1 });
+  const { receive } = mountTeam(old.id, [old]);
+  await waitForSidebar();
+  expect(row(old.name)).toBeTruthy();
+  await page.elementLocator(get(".ws-archived-header")).click();
+  receive({ type: "workspace_updated", workspace: { ...old, lastMessageAt: Date.now() } });
+  expect(row(old.name)).toBeUndefined();
 });

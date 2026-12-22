@@ -63,6 +63,7 @@ export interface RegionMeta {
   crop: NormalizedCrop;
   file?: File;
   viewportRect?: ViewportRect;
+  scrollAnchor?: { host: WeakRef<Element>; left: number; top: number };
   messageRect?: { left: number; top: number; width: number; height: number };
   dump?: RegionDomDump;
 }

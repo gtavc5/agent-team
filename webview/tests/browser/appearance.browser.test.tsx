@@ -61,6 +61,11 @@ it("persists a scaled wallpaper and glass preference, releases replaced and rest
   const first = mountAppearance();
   const panel = await open();
   expectInViewport(panel);
+  await Promise.all(panel.getAnimations().map((animation) => animation.finished));
+  for (const name of ["Light", "Dark"]) {
+    const mark = box(get("svg", button(name).element()));
+    expect(mark.width).toBeGreaterThanOrEqual(16);
+  }
   await expect.element(button("Airy")).not.toBeInTheDocument();
   await expect.element(choose()).toBeEnabled();
   const file = await makeImage();
@@ -69,9 +74,15 @@ it("persists a scaled wallpaper and glass preference, releases replaced and rest
   await expect.element(preview).toHaveAccessibleDescription(/2048 × 1024 · WEBP/);
   await button("Airy").click();
   const glass = page.getByRole("group", { name: "Glass translucency" });
-  await expectSegmentHighlight(glass.element());
-  await page.viewport(390, 800);
-  await expectSegmentHighlight(glass.element());
+  for (const width of [1280, 390]) {
+    await page.viewport(width, 800);
+    await expectSegmentHighlight(glass.element());
+    const card = box(get(".wallpaper-drop", panel));
+    const footer = box(glass.element());
+    expect(footer.top).toBeGreaterThan(box(preview.element()).bottom);
+    expect(footer.bottom).toBeLessThan(card.bottom);
+    expectNoHorizontalOverflow(1, glass.element(), panel);
+  }
 
   await expect.poll(blobUrl).toBeTruthy();
   const original = blobUrl()!;
