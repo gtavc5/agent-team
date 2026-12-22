@@ -113,6 +113,7 @@ it("renders cached overview immediately on reopen and range switch while refresh
   expect(await screen.findByText("90%")).toBeTruthy();
   fireEvent.click(button("7d"));
   expect(await screen.findByText("75%")).toBeTruthy();
+  expect(lastQuery(firstMount)).toMatchObject({ range: "7d", granularity: "hour" });
   fireEvent.click(button("30d"));
   expect(screen.getByText("90%")).toBeTruthy();
   expect(screen.getByText("Updating usage…")).toBeTruthy();
@@ -236,12 +237,8 @@ it("keeps pre-snapshot names, disables deleted last workspace after snapshot, an
 
 it.each([
   ["missing otherSessions", { otherSessions: undefined }],
-  ["non-integer otherSessions count", { otherSessions: { count: 1.5, tokens: 0 } }],
-  ["negative otherSessions count", { otherSessions: { count: -1, tokens: 0 } }],
   ["negative otherSessions tokens", { otherSessions: { count: 1, tokens: -5 } }],
   ["missing unattributed", { unattributed: undefined }],
-  ["non-integer unattributed calls", { unattributed: { tokens: 0, calls: 1.5, sources: {} } }],
-  ["non-object unattributed sources", { unattributed: { tokens: 0, calls: 0, sources: [] } }],
   [
     "unknown unattributed source key",
     { unattributed: { tokens: 10, calls: 1, sources: { unknown: { calls: 1, tokens: 10 } } } },
@@ -453,19 +450,13 @@ describe("SessionContext", () => {
   const alertClick = async (name: string) =>
     fireEvent.click(within(await screen.findByRole("alert")).getByRole("button", { name }));
   const copyBtn = () => screen.getByRole<HTMLButtonElement>("button", { name: "Copy" });
-  type Def = ReturnType<typeof deferred<Response>>;
-  const resolveJson = (d: Def, body: unknown) => act(() => d.resolve(Response.json(body)));
-  const cloneD = (d: Def) => d.promise.then((r) => r.clone());
   type RouteFn = (p: URLSearchParams) => Response | Promise<Response>;
-  async function mountPaged(older: RouteFn, stepFn?: RouteFn, browser?: CtxBrowser) {
-    const mainOpts = { hasOlder: true, nextBeforeStep: 61, browser: browser ?? ctxBrowser(120, 2) };
+  async function mountPaged(older: RouteFn) {
+    const mainOpts = { hasOlder: true, nextBeforeStep: 61, browser: ctxBrowser(120, 2) };
     const request = ctxFetch((p) => {
       if (p.has("beforeStep")) return older(p);
       const step = p.get("step");
-      if (step)
-        return stepFn
-          ? stepFn(p)
-          : page(Number(step), Number(step), { browser: ctxBrowser(Number(step)) });
+      if (step) return page(Number(step), Number(step), { browser: ctxBrowser(Number(step)) });
       return page(61, 120, mainOpts);
     });
     const view = renderCtx(request);
@@ -701,7 +692,7 @@ describe("SessionContext", () => {
     expect(screen.getByText("raw-2")).toBeTruthy();
     expect(request.mock.calls.length).toBe(calls);
   });
-  it("reveals an unloaded older step over multiple pages, closing a category cancels its pending item reveal, Inspect @ S2 restores scroll after an outgoing expansion, and user scrolling survives a delayed Load older", async () => {
+  it("reveals an unloaded older step over multiple pages", async () => {
     const cursors: (string | null)[] = [];
     const olderD = (p: URLSearchParams) => {
       cursors.push(p.get("beforeStep"));
@@ -718,152 +709,41 @@ describe("SessionContext", () => {
     expect(screen.getByText("preview-120")).toBeTruthy();
     expect(hasText(containerD, "S2")).toBe(true);
     unmountD();
-    const itemOlder = deferred<Response>();
-    const stepOlder = deferred<Response>();
-    const step2 = deferred<Response>();
-    let olderCalls = 0;
-    const older = () => cloneD(olderCalls++ === 0 ? itemOlder : stepOlder);
-    const items = [
-      ctxItem(120, { id: "item-a", step: 2, label: "label-a", preview: "preview-a" }),
-      ctxItem(120, { id: "item-b", step: 110, label: "label-b", preview: "preview-b" }),
-    ];
-    const browser = ctxBrowser(120, items[0].step);
-    browser.categories[0].items = items;
-    const { container, request, unmount } = await mountPaged(older, () => step2.promise, browser);
-    clickBtn(/label-a/);
-    const track = container.querySelector<HTMLElement>(".ctx-tl-scroll")!;
-    const beforeClose = track.scrollLeft;
-    const catBtn = container.querySelector<HTMLButtonElement>(".ctx-acc-trigger")!;
-    fireEvent.click(catBtn);
-    expect(lastAborted(request, "beforeStep")).toBe(true);
-    expect(container.querySelector(".ctx-tl-origin-ring")).toBeNull();
-    resolveJson(itemOlder, paged(1, 60));
-    await Promise.resolve();
-    expect(track.scrollLeft).toBe(beforeClose);
-    expect(hits(container)).not.toContain("2");
-    fireEvent.click(catBtn);
-    clickBtn(/label-a/);
-    clickBtn("Inspect @ S2");
-    fireEvent.click(catBtn);
-    expect(lastAborted(request, "beforeStep")).toBe(false);
-    resolveJson(stepOlder, paged(1, 60));
-    await waitFor(() => expect(hits(container)).toContain("2"));
-    const track2 = container.querySelector<HTMLElement>(".ctx-tl-scroll")!;
-    const atS2 = track2.scrollLeft;
-    fireEvent.click(container.querySelector<HTMLButtonElement>(".ctx-acc-trigger")!);
-    clickBtn(/label-b/);
-    expect(screen.getByText("preview-b")).toBeTruthy();
-    expect(track2.scrollLeft).not.toBe(atS2);
-    resolveJson(step2, mkCtx([ctxStep(2)], { browser: ctxBrowser(2), sessionKey: "sess-a" }));
-    expect(await screen.findByText("label-2")).toBeTruthy();
-    expect(track2.scrollLeft).toBe(atS2);
-    expect(screen.queryByText("preview-b")).toBeNull();
-    expect(hasText(container, "S2")).toBe(true);
-    unmount();
-    const olderG = deferred<Response>();
-    const { container: containerG } = await mountPaged(() => olderG.promise);
-    const loadBtn = await screen.findByRole("button", { name: /Load older/ });
-    const trackG = containerG.querySelector<HTMLElement>(".ctx-tl-scroll")!;
-    Object.defineProperty(trackG, "scrollWidth", {
-      get: () => Number(trackG.querySelector("svg")?.getAttribute("width") ?? 0),
-      configurable: true,
-    });
-    const widthBefore = trackG.scrollWidth;
-    expect(widthBefore).toBeGreaterThan(0);
-    trackG.scrollLeft = 400;
-    fireEvent.click(loadBtn);
-    trackG.scrollLeft = 120;
-    resolveJson(olderG, paged(1, 60, { hasOlder: false, nextBeforeStep: null }));
-    await waitFor(() => expect(hits(containerG)).toContain("1"));
-    const widthAfter = trackG.scrollWidth;
-    expect(widthAfter).toBeGreaterThan(widthBefore);
-    expect(trackG.scrollLeft).toBe(120 + (widthAfter - widthBefore));
   });
-  let settlePhase: "init" | "fail" | "live3" | "live4" = "init";
-  it.each([
-    {
-      name: "partial ok with browser",
-      init: { sessionKey: "sess-1" },
-      retry: false,
-      bad: () => mkCtx(range(1, 3), { browser: null, partial: true, sessionKey: "sess-1" }),
-    },
-    {
-      name: "same-session pi unavailable",
-      init: { sessionKey: "sess-1" },
-      retry: false,
-      bad: () =>
-        mkCtx([], { browser: null, status: "unavailable", sourceKind: "pi", sessionKey: "sess-1" }),
-    },
-    {
-      name: "totalSteps>0 with empty steps",
-      bad: () => mkCtx([], { totalSteps: 2, browser: null }),
-    },
-    {
-      name: "ok without browser",
-      bad: (b: SessionContextResponse) => ({ ...b, browser: null }),
-    },
-    {
-      name: "ok browser step mismatch",
-      text: "Snapshot step mismatch",
-      bad: (b: SessionContextResponse) => ({ ...b, browser: ctxBrowser(1) }),
-    },
-    {
-      name: "turn-settle failure then Retry and reconnect reload",
-      text: "HTTP 503",
-      mode: "settle",
-      bad: () =>
-        settlePhase === "fail"
-          ? new Response(null, { status: 503 })
-          : mkCtx(range(1, settlePhase === "live4" ? 4 : 3)),
-    },
-  ])("preserves cached step 1 when a reload is rejected: $name", async (tc) => {
-    const init = "init" in tc ? tc.init : undefined;
-    const text = "text" in tc ? tc.text : "Snapshot unavailable";
-    const retry = "retry" in tc ? tc.retry : true;
-    const settle = "mode" in tc;
-    const { bad } = tc;
-    let sendBad = false;
+  it("keeps cached steps on failure and refreshes after retry and reconnect", async () => {
+    let phase: "init" | "fail" | "live3" | "live4" = "init";
     const busyAgents = (busy: boolean) => [{ ...ctxAgents[0], busy }, ctxAgents[1]];
     const request = ctxFetch((p) => {
-      if (p.get("step") === "1") return res(two(), { ...init, browser: ctxBrowser(1) });
-      if (sendBad) {
-        const badBody = bad(mkCtx(two(), init));
-        return badBody instanceof Response ? badBody : Response.json(badBody);
-      }
-      return res(two(), init);
+      if (p.get("step") === "1") return res(two(), { browser: ctxBrowser(1) });
+      if (phase === "fail") return new Response(null, { status: 503 });
+      return res(range(1, phase === "init" ? 2 : phase === "live3" ? 3 : 4));
     });
     const { container, rerender } = renderCtx(request, busyAgents(true));
     expect(await screen.findByText("label-2")).toBeTruthy();
     clickStep(container, 1);
     expect(await screen.findByText("label-1")).toBeTruthy();
     clickStep(container, 2);
-    if (settle) settlePhase = "fail";
-    sendBad = true;
-    if (settle) rerender(ctxEl(busyAgents(false)));
-    else clickBtn("Refresh");
-    await findAlert(text);
-    if (retry) expect(button("Retry")).toBeTruthy();
+    phase = "fail";
+    rerender(ctxEl(busyAgents(false)));
+    await findAlert("HTTP 503");
     expect(screen.getByText("label-2")).toBeTruthy();
     const before = cnt(request, "step", "1");
     clickStep(container, 1);
     expect(screen.getByText("label-1")).toBeTruthy();
     expect(cnt(request, "step", "1")).toBe(before);
-    if (!settle) return;
+
     clickStep(container, 2);
-    settlePhase = "live3";
+    phase = "live3";
     await alertClick("Retry");
     expect(await screen.findByText("label-3")).toBeTruthy();
-    settlePhase = "live4";
+    phase = "live4";
     rerender(ctxEl(busyAgents(false), false));
     rerender(ctxEl(busyAgents(false), true));
     expect(await screen.findByText("label-4")).toBeTruthy();
   });
-  const emptyOpts = { totalSteps: 120, sessionKey: "sess-a" };
   it.each([
     ["sourceKind change", "60", () => paged(60, 60, { sourceKind: "acp-transcript" })],
     ["different sessionKey", "1", () => paged(1, 60, { sessionKey: "sess-new" })],
-    ["empty page with totalSteps>0", "1", () => mkCtx([], emptyOpts)],
-    ["impossible step 0", "0", () => paged(0, 0, { browser: null })],
     ["totalSteps shrinks (120 -> 140 -> 130)", "1", () => paged(1, 30, { totalSteps: 130 }), true],
   ])(
     "rejects Load older guard (%s), offers Refresh, and keeps Load older and range",

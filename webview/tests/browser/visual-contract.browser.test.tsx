@@ -983,7 +983,6 @@ const specimens = [
   ...themes.flatMap((theme) => [
     specimen("queued actions and draft confirmation", queuedActions, theme, phone),
     specimen("unconfirmed report attached to its row", uncertainDeliveryGeometry, theme, phone),
-    specimen("scheduled messages popover", scheduleGeometry, theme, phone),
     specimen(
       "goal markers across the session and board",
       goalGeometry,
@@ -991,6 +990,7 @@ const specimens = [
       theme === "light" ? desktop : phone,
     ),
   ]),
+  specimen("scheduled messages popover", scheduleGeometry, "dark", phone),
   specimen("scheduled messages with Stop and Queue", scheduleGeometry, "light", {
     ...phone,
     width: 320,

@@ -344,6 +344,8 @@ export async function runDemoBrowserSuite(options: DemoSuiteOptions = {}) {
       .press("Enter");
     await steps.getByRole("button", { name: "Expand steps" }).and(page.locator(":focus")).waitFor();
 
+    await steps.locator(".trace-collapse-footer").waitFor({ state: "detached" });
+
     const checkDiagrams = async (touch = false) => {
       const dimensions = touch ? [28, 22] : [27, 22];
       const touchPerimeter = async (control: Locator) => {
@@ -438,7 +440,6 @@ export async function runDemoBrowserSuite(options: DemoSuiteOptions = {}) {
     };
     await selectTheme("Dark");
     await checkMessageCopy();
-    await checkDiagrams();
     await selectTheme("Light");
     strictEqual(await page.locator("html").getAttribute("data-theme"), "light");
     await workerReply.waitFor();

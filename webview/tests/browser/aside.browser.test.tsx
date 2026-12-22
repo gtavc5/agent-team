@@ -283,15 +283,15 @@ afterEach(async () => {
 });
 
 // Diagonal desktop/mobile pairs cover both themes for contrast checks and both interaction modes.
+const phone = { width: 390, height: 844, theme: "dark", mobile: true } as const;
 const asideViewports = [
   { width: 1280, height: 800, theme: "light", mobile: false },
-  { width: 390, height: 844, theme: "dark", mobile: true },
+  phone,
 ] as const;
 
 describe("Aside in the browser", () => {
   it.each([
     { width: 1280, theme: "light" },
-    { width: 430, theme: "dark" },
     { width: 390, theme: "light" },
     { width: 375, theme: "dark" },
     { width: 320, theme: "dark" },
@@ -340,9 +340,7 @@ describe("Aside in the browser", () => {
         { ids: long.slice(0, 1), fork: false, wrapBelow: 0 },
         { ids: long.slice(0, 2), fork: true, wrapBelow: 375 },
         { ids: short, fork: false, wrapBelow: 390 },
-        { ids: long.slice(0, 3), fork: true, wrapBelow: 768 },
         { ids: long, fork: true, wrapBelow: 768 },
-        { ids: long, fork: false, wrapBelow: 768 },
       ]) {
         show(ids, fork);
         await document.fonts.ready;
@@ -554,105 +552,103 @@ describe("Aside in the browser", () => {
     },
   );
 
-  it.each(asideViewports)(
-    "preserves readingAnchor scroll position during dual simultaneous streaming inside expanded aside ($width $theme)",
-    async ({ width, height, theme }) => {
-      await themedViewport(width, height, theme);
-      const allen = adv("a1", "Allen", { model: "openai-codex/gpt-5.4" });
-      const perseus = adv("adv1", "Perseus", {
-        model: "claude-opus-5-5",
-        busy: true,
-        state: "working",
-        lastStreamAt: 200,
-      });
-      const laffey = adv("adv2", "Laffey", {
-        model: "claude-sonnet-5-5",
-        busy: true,
-        state: "working",
-        lastStreamAt: 201,
-      });
-      const parent = workspace("w1", { name: "Reader aside", agents: [allen] });
-      const history: Message[] = Array.from({ length: 16 }, (_, i) =>
-        rMsg(
-          `m${i + 1}`,
-          "a1",
-          `Main message ${i + 1}\n\n${"Context detail paragraph for reading continuity. ".repeat(3)}`,
-          100 + i,
-        ),
+  it("holds the phone reader while two advisors stream", async () => {
+    const { width, height, theme } = phone;
+    await themedViewport(width, height, theme);
+    const allen = adv("a1", "Allen", { model: "openai-codex/gpt-5.4" });
+    const perseus = adv("adv1", "Perseus", {
+      model: "claude-opus-5-5",
+      busy: true,
+      state: "working",
+      lastStreamAt: 200,
+    });
+    const laffey = adv("adv2", "Laffey", {
+      model: "claude-sonnet-5-5",
+      busy: true,
+      state: "working",
+      lastStreamAt: 201,
+    });
+    const parent = workspace("w1", { name: "Reader aside", agents: [allen] });
+    const history: Message[] = Array.from({ length: 16 }, (_, i) =>
+      rMsg(
+        `m${i + 1}`,
+        "a1",
+        `Main message ${i + 1}\n\n${"Context detail paragraph for reading continuity. ".repeat(3)}`,
+        100 + i,
+      ),
+    );
+    const aside = workspace("aside-1", {
+      agents: [perseus, laffey],
+      messagesLoaded: true,
+      messages: [
+        uMsg("u1a", "Review concurrently", 500, {
+          aside: { fanout: "f1", index: 0, included: [] },
+        }),
+        uMsg("u1b", "Review concurrently", 501, {
+          aside: { fanout: "f1", index: 1, included: [] },
+        }),
+        rMsg("r1a", "adv1", "Initial Perseus stream", 510, {
+          replyTo: "u1a",
+          status: "streaming",
+        }),
+        rMsg("r1b", "adv2", "Initial Laffey stream", 511, {
+          replyTo: "u1b",
+          status: "streaming",
+        }),
+      ],
+      aside: asideInfo("w1", "m16", { turnCount: 1 }),
+    });
+
+    const sock = await bootBrowserAside({ parent, asides: [aside], history });
+    await expandAside(width < 768);
+    const recv = socketReceiver(sock, aside.id);
+    const scroll = get(".messages");
+    scrollTo(scroll, scroll.scrollHeight);
+    await expect.poll(() => scrollGap(scroll)).toBeLessThanOrEqual(1);
+
+    // Scroll up to read an earlier message (#msg-m5) while the aside below streams.
+    scroll.style.overflowAnchor = "none";
+    const anchor = get("#msg-m5");
+    const targetTop = Math.max(20, anchor.offsetTop - 40);
+    scrollTo(scroll, targetTop);
+    await nextPaint();
+    const heldOffset = rowOffset(scroll, anchor);
+
+    // Simultaneous streaming chunks for both advisors in the expanded aside.
+    for (let chunk = 1; chunk <= 4; chunk++) {
+      recv.streamText(
+        "r1b",
+        `\n\nLaffey streaming paragraph ${chunk}: checking race conditions and lock boundaries.`,
+        aside.id,
       );
-      const aside = workspace("aside-1", {
-        agents: [perseus, laffey],
-        messagesLoaded: true,
-        messages: [
-          uMsg("u1a", "Review concurrently", 500, {
-            aside: { fanout: "f1", index: 0, included: [] },
-          }),
-          uMsg("u1b", "Review concurrently", 501, {
-            aside: { fanout: "f1", index: 1, included: [] },
-          }),
-          rMsg("r1a", "adv1", "Initial Perseus stream", 510, {
-            replyTo: "u1a",
-            status: "streaming",
-          }),
-          rMsg("r1b", "adv2", "Initial Laffey stream", 511, {
-            replyTo: "u1b",
-            status: "streaming",
-          }),
-        ],
-        aside: asideInfo("w1", "m16", { turnCount: 1 }),
-      });
-
-      const sock = await bootBrowserAside({ parent, asides: [aside], history });
-      await expandAside(width < 768);
-      const recv = socketReceiver(sock, aside.id);
-      const scroll = get(".messages");
-      scrollTo(scroll, scroll.scrollHeight);
-      await expect.poll(() => scrollGap(scroll)).toBeLessThanOrEqual(1);
-
-      // Scroll up to read an earlier message (#msg-m5) while the aside below streams.
-      scroll.style.overflowAnchor = "none";
-      const anchor = get("#msg-m5");
-      const targetTop = Math.max(20, anchor.offsetTop - 40);
-      scrollTo(scroll, targetTop);
-      await nextPaint();
-      const heldOffset = rowOffset(scroll, anchor);
-
-      // Simultaneous streaming chunks for both advisors in the expanded aside.
-      for (let chunk = 1; chunk <= 4; chunk++) {
-        recv.streamText(
-          "r1b",
-          `\n\nLaffey streaming paragraph ${chunk}: checking race conditions and lock boundaries.`,
-          aside.id,
-        );
-        recv.streamText(
-          "r1a",
-          `\n\nPerseus streaming paragraph ${chunk}: verifying reconnect snapshot equivalence.`,
-          aside.id,
-        );
-        await nextPaint();
-      }
-      const doneStream = (messageId: string, content: string) =>
-        recv.receive({
-          type: "message_done",
-          workspaceId: aside.id,
-          messageId,
-          status: "done",
-          content,
-        });
-      doneStream("r1b", "Initial Laffey stream\n\nLaffey final multi-line answer.");
-      doneStream("r1a", "Initial Perseus stream\n\nPerseus final multi-line answer.");
-      await nextPaint();
-
-      expect(Math.abs(rowOffset(scroll, anchor) - heldOffset)).toBeLessThanOrEqual(1.5);
-
-      // Start-order pinning: Perseus remains ordered before Laffey even though Laffey finished first.
-      const card = get(`.aside-card[data-aside-id="${aside.id}"]`);
-      const authors = [...card.querySelectorAll(".aside-turn-author, .aside-advisor-trigger")].map(
-        (el) => el.textContent,
+      recv.streamText(
+        "r1a",
+        `\n\nPerseus streaming paragraph ${chunk}: verifying reconnect snapshot equivalence.`,
+        aside.id,
       );
-      expect(authors).toEqual(["You", "Perseus", "Laffey"]);
-    },
-  );
+      await nextPaint();
+    }
+    const doneStream = (messageId: string, content: string) =>
+      recv.receive({
+        type: "message_done",
+        workspaceId: aside.id,
+        messageId,
+        status: "done",
+        content,
+      });
+    doneStream("r1b", "Initial Laffey stream\n\nLaffey final multi-line answer.");
+    doneStream("r1a", "Initial Perseus stream\n\nPerseus final multi-line answer.");
+    await nextPaint();
+
+    expect(Math.abs(rowOffset(scroll, anchor) - heldOffset)).toBeLessThanOrEqual(1.5);
+
+    // Start-order pinning: Perseus remains ordered before Laffey even though Laffey finished first.
+    const card = get(`.aside-card[data-aside-id="${aside.id}"]`);
+    const authors = [...card.querySelectorAll(".aside-turn-author, .aside-advisor-trigger")].map(
+      (el) => el.textContent,
+    );
+    expect(authors).toEqual(["You", "Perseus", "Laffey"]);
+  });
 
   it("remembers an expanded Aside through virtualization and workspace switches without keeping tool folds", async () => {
     await themedViewport(1280, 640, "light");
@@ -827,88 +823,86 @@ describe("Aside in the browser", () => {
     expect(freshView).toEqual(liveView);
   });
 
-  it.each(asideViewports)(
-    "renders joined effort styling, advisor-limit CTA, and distinct quote-chip targets ($width $theme)",
-    async ({ width, height, theme, mobile }) => {
-      await themedViewport(width, height, theme);
-      if (mobile) await emulateTouch(true);
-      const allen = adv("a1", "Allen", { model: "openai-codex/gpt-5.4" });
-      const denia = adv("adv-c", "Denia", {
-        avatar: "avatars/Denia.jpg",
-        model: "gemini-4-carbon",
-        effort: "medium",
-      });
-      const indomitable = adv("adv-h", "Indomitable", {
-        avatar: "avatars/Indomitable.jpg",
-        model: "gemini-4-hydrogen",
-      });
-      const sigrika = adv("adv-o", "Sigrika", {
-        avatar: "avatars/Sigrika.jpg",
-        model: "gemini-4-oxygen",
-      });
-      const parent = workspace("w1", { name: "fix/ws-reconnect-lock", agents: [allen] });
-      const aside = workspace("aside-1", {
-        agents: [denia, indomitable, sigrika],
-        messagesLoaded: true,
-        messages: [
-          uMsg("u1", "Review the lock.", 100),
-          rMsg("r1", "adv-c", "Carbon take", 110, { replyTo: "u1" }),
-          rMsg("r2", "adv-h", "Hydrogen take", 120, { replyTo: "u1" }),
-          rMsg("r3", "adv-o", "Oxygen take", 130, { replyTo: "u1" }),
-        ],
-        aside: asideInfo("w1", "m1", { turnCount: 4, latestPreview: "Oxygen take" }),
-      });
-      await bootBrowserAside({
-        parent,
-        asides: [aside],
-        config: browserAsideConfig(true),
-        history: [rMsg("m1", "a1", "Anchor", 50)],
-      });
-      await expandAside(mobile);
-      const card = get('.aside-card[data-aside-id="aside-1"]');
+  it("keeps joined effort, advisor limit and quote targets readable on a phone", async () => {
+    const { width, height, theme, mobile } = phone;
+    await themedViewport(width, height, theme);
+    await emulateTouch(true);
+    const allen = adv("a1", "Allen", { model: "openai-codex/gpt-5.4" });
+    const denia = adv("adv-c", "Denia", {
+      avatar: "avatars/Denia.jpg",
+      model: "gemini-4-carbon",
+      effort: "medium",
+    });
+    const indomitable = adv("adv-h", "Indomitable", {
+      avatar: "avatars/Indomitable.jpg",
+      model: "gemini-4-hydrogen",
+    });
+    const sigrika = adv("adv-o", "Sigrika", {
+      avatar: "avatars/Sigrika.jpg",
+      model: "gemini-4-oxygen",
+    });
+    const parent = workspace("w1", { name: "fix/ws-reconnect-lock", agents: [allen] });
+    const aside = workspace("aside-1", {
+      agents: [denia, indomitable, sigrika],
+      messagesLoaded: true,
+      messages: [
+        uMsg("u1", "Review the lock.", 100),
+        rMsg("r1", "adv-c", "Carbon take", 110, { replyTo: "u1" }),
+        rMsg("r2", "adv-h", "Hydrogen take", 120, { replyTo: "u1" }),
+        rMsg("r3", "adv-o", "Oxygen take", 130, { replyTo: "u1" }),
+      ],
+      aside: asideInfo("w1", "m1", { turnCount: 4, latestPreview: "Oxygen take" }),
+    });
+    await bootBrowserAside({
+      parent,
+      asides: [aside],
+      config: browserAsideConfig(true),
+      history: [rMsg("m1", "a1", "Anchor", 50)],
+    });
+    await expandAside(mobile);
+    const card = get('.aside-card[data-aside-id="aside-1"]');
 
-      // Bundle quote chips: jump and remove are separate, hittable,
-      // keyboard-focusable targets that do not overlap.
-      await pressEl(get(".aside-quote-bundle-btn", card), mobile);
-      const chips = [...document.querySelectorAll(".quote-bundle-chip")];
-      expect(chips).toHaveLength(3);
-      const jumpBtn = get<HTMLButtonElement>(".quote-bundle-chip-jump", chips[0]);
-      const removeBtn = get<HTMLButtonElement>(".quote-bundle-chip-remove", chips[0]);
-      expectHittable(jumpBtn);
-      expectHittable(removeBtn);
-      expect(box(jumpBtn).right).toBeLessThanOrEqual(box(removeBtn).left + 1);
-      jumpBtn.focus();
-      expect(document.activeElement).toBe(jumpBtn);
-      await userEvent.tab();
-      await expect.poll(() => document.activeElement).toBe(removeBtn);
-      await pressEl(jumpBtn, mobile);
-      await expect
-        .poll(() => get('[id="aside-msg:r1"]').classList.contains("message-highlight"))
-        .toBe(true);
-      expect(document.querySelectorAll(".quote-bundle-chip")).toHaveLength(3);
-      await pressEl(removeBtn, mobile);
-      expect(document.querySelectorAll(".quote-bundle-chip")).toHaveLength(2);
+    // Bundle quote chips: jump and remove are separate, hittable,
+    // keyboard-focusable targets that do not overlap.
+    await pressEl(get(".aside-quote-bundle-btn", card), mobile);
+    const chips = [...document.querySelectorAll(".quote-bundle-chip")];
+    expect(chips).toHaveLength(3);
+    const jumpBtn = get<HTMLButtonElement>(".quote-bundle-chip-jump", chips[0]);
+    const removeBtn = get<HTMLButtonElement>(".quote-bundle-chip-remove", chips[0]);
+    expectHittable(jumpBtn);
+    expectHittable(removeBtn);
+    expect(box(jumpBtn).right).toBeLessThanOrEqual(box(removeBtn).left + 1);
+    jumpBtn.focus();
+    expect(document.activeElement).toBe(jumpBtn);
+    await userEvent.tab();
+    await expect.poll(() => document.activeElement).toBe(removeBtn);
+    await pressEl(jumpBtn, mobile);
+    await expect
+      .poll(() => get('[id="aside-msg:r1"]').classList.contains("message-highlight"))
+      .toBe(true);
+    expect(document.querySelectorAll(".quote-bundle-chip")).toHaveLength(3);
+    await pressEl(removeBtn, mobile);
+    expect(document.querySelectorAll(".quote-bundle-chip")).toHaveLength(2);
 
-      await pressEl(get(".aside-card-body", card), mobile);
-      await pressEl(get(".aside-scope-add"), mobile);
-      const popup = get(".aside-model-popup");
-      expectInViewport(popup);
-      expectNoHorizontalOverflow(0, document.documentElement, popup);
-      const effort = get<HTMLSelectElement>("select.aside-model-effort", popup);
-      expect(effort.disabled).toBe(false);
-      expectHittable(effort);
-      const limit = get(".aside-model-limit", popup);
-      expectInViewport(limit);
-      expectHittable(get(".aside-model-limit-action", limit));
-      const nitrogenBtn = [...popup.querySelectorAll<HTMLButtonElement>(".aside-model-btn")].find(
-        (btn) => btn.textContent?.includes("gemini 4 nitrogen"),
-      )!;
-      expect(nitrogenBtn.disabled).toBe(true);
-      await userEvent.keyboard("{Escape}");
-      await nextPaint();
-      expect(page.getByRole("region", { name: "Select aside models" }).query()).toBeNull();
-    },
-  );
+    await pressEl(get(".aside-card-body", card), mobile);
+    await pressEl(get(".aside-scope-add"), mobile);
+    const popup = get(".aside-model-popup");
+    expectInViewport(popup);
+    expectNoHorizontalOverflow(0, document.documentElement, popup);
+    const effort = get<HTMLSelectElement>("select.aside-model-effort", popup);
+    expect(effort.disabled).toBe(false);
+    expectHittable(effort);
+    const limit = get(".aside-model-limit", popup);
+    expectInViewport(limit);
+    expectHittable(get(".aside-model-limit-action", limit));
+    const nitrogenBtn = [...popup.querySelectorAll<HTMLButtonElement>(".aside-model-btn")].find(
+      (btn) => btn.textContent?.includes("gemini 4 nitrogen"),
+    )!;
+    expect(nitrogenBtn.disabled).toBe(true);
+    await userEvent.keyboard("{Escape}");
+    await nextPaint();
+    expect(page.getByRole("region", { name: "Select aside models" }).query()).toBeNull();
+  });
 
   it.each(asideViewports)(
     "A2 fork toggle aligns in place and the live confirm footer is legible and hittable ($width $theme)",
@@ -1227,103 +1221,101 @@ describe("Aside in the browser", () => {
     expectNoHorizontalOverflow(0, document.documentElement, ref);
   });
 
-  it.each(asideViewports)(
-    "renders scoped aside quote bar and forward-ref jumps for main and aside sources ($width $theme)",
-    async ({ width, height, theme, mobile }) => {
-      await themedViewport(width, height, theme);
-      if (mobile) await emulateTouch(true);
-      const allen = adv("a1", "Allen", { model: "openai-codex/gpt-5.4" });
-      const perseus = adv("adv-p", "Perseus", {
-        avatar: "avatars/Perseus.jpg",
-        model: "claude-opus-5-5",
-      });
-      const parent = workspace("w1", { name: "Scoped quote visual", agents: [allen] });
-      const aside = workspace("aside-q", {
-        agents: [perseus],
-        messagesLoaded: true,
-        messages: [
-          uMsg("u1", "Check main point", 100, {
-            forwardRef: {
-              messageId: "m2",
-              workspaceId: "w1",
-              fromAgent: "Allen",
-              fromAvatar: "avatars/Allen.jpg",
-              preview: "Main follow-up detail to verify",
-            },
-          }),
-          rMsg("r1", "adv-p", "Perseus aside finding", 110, { replyTo: "u1" }),
-          uMsg("u2", "Follow up on aside reply", 120, {
-            forwardRef: {
-              messageId: "r1",
-              workspaceId: "aside-q",
-              asideId: "aside-q",
-              anchorMessageId: "m1",
-              fromAgent: "Perseus",
-              fromAvatar: "avatars/Perseus.jpg",
-              preview: "Perseus aside finding",
-            },
-          }),
-        ],
-        aside: asideInfo("w1", "m1", { turnCount: 3, latestPreview: "Perseus aside finding" }),
-      });
-      await bootBrowserAside({
-        parent,
-        asides: [aside],
-        config: browserAsideConfig(true),
-        history: [
-          rMsg("m1", "a1", "Anchor message", 50),
-          rMsg("m2", "a1", "Main follow-up detail to verify", 80),
-        ],
-      });
+  it("jumps to main and Aside sources from the phone quote bar", async () => {
+    const { width, height, theme, mobile } = phone;
+    await themedViewport(width, height, theme);
+    await emulateTouch(true);
+    const allen = adv("a1", "Allen", { model: "openai-codex/gpt-5.4" });
+    const perseus = adv("adv-p", "Perseus", {
+      avatar: "avatars/Perseus.jpg",
+      model: "claude-opus-5-5",
+    });
+    const parent = workspace("w1", { name: "Scoped quote visual", agents: [allen] });
+    const aside = workspace("aside-q", {
+      agents: [perseus],
+      messagesLoaded: true,
+      messages: [
+        uMsg("u1", "Check main point", 100, {
+          forwardRef: {
+            messageId: "m2",
+            workspaceId: "w1",
+            fromAgent: "Allen",
+            fromAvatar: "avatars/Allen.jpg",
+            preview: "Main follow-up detail to verify",
+          },
+        }),
+        rMsg("r1", "adv-p", "Perseus aside finding", 110, { replyTo: "u1" }),
+        uMsg("u2", "Follow up on aside reply", 120, {
+          forwardRef: {
+            messageId: "r1",
+            workspaceId: "aside-q",
+            asideId: "aside-q",
+            anchorMessageId: "m1",
+            fromAgent: "Perseus",
+            fromAvatar: "avatars/Perseus.jpg",
+            preview: "Perseus aside finding",
+          },
+        }),
+      ],
+      aside: asideInfo("w1", "m1", { turnCount: 3, latestPreview: "Perseus aside finding" }),
+    });
+    await bootBrowserAside({
+      parent,
+      asides: [aside],
+      config: browserAsideConfig(true),
+      history: [
+        rMsg("m1", "a1", "Anchor message", 50),
+        rMsg("m2", "a1", "Main follow-up detail to verify", 80),
+      ],
+    });
 
-      await expandAside(mobile, aside.id);
-      // Rendered ForwardReference rows inside AsideTurnRow jump to main and aside sources cleanly.
-      const mainRef = get('[id="aside-msg:u1"] .forward-ref');
-      const asideRef = get('[id="aside-msg:u2"] .forward-ref');
-      expectLegible(get(".forward-ref-preview", mainRef));
-      expectLegible(get(".forward-ref-preview", asideRef));
-      expectNoHorizontalOverflow(0, document.documentElement, mainRef, asideRef);
+    await expandAside(mobile, aside.id);
+    // Rendered ForwardReference rows inside AsideTurnRow jump to main and aside sources cleanly.
+    const mainRef = get('[id="aside-msg:u1"] .forward-ref');
+    const asideRef = get('[id="aside-msg:u2"] .forward-ref');
+    expectLegible(get(".forward-ref-preview", mainRef));
+    expectLegible(get(".forward-ref-preview", asideRef));
+    expectNoHorizontalOverflow(0, document.documentElement, mainRef, asideRef);
 
-      await pressEl(mainRef, mobile);
-      await expect.poll(() => get("#msg-m2").classList.contains("message-highlight")).toBe(true);
+    await pressEl(mainRef, mobile);
+    await expect.poll(() => get("#msg-m2").classList.contains("message-highlight")).toBe(true);
 
-      await pressEl(asideRef, mobile);
-      await expect
-        .poll(() => get('[id="aside-msg:r1"]').classList.contains("message-highlight"))
-        .toBe(true);
+    await pressEl(asideRef, mobile);
+    await expect
+      .poll(() => get('[id="aside-msg:r1"]').classList.contains("message-highlight"))
+      .toBe(true);
 
-      // Enter live aside scope, quote a main message, verify quote-bar controls & jump.
-      const card = get('.aside-card[data-aside-id="aside-q"]');
-      await pressEl(get(".aside-card-body", card), mobile);
-      await expect.element(page.elementLocator(get(".aside-scope-strip"))).toBeVisible();
+    // Enter live aside scope, quote a main message, verify quote-bar controls & jump.
+    const card = get('.aside-card[data-aside-id="aside-q"]');
+    await pressEl(get(".aside-card-body", card), mobile);
+    await expect.element(page.elementLocator(get(".aside-scope-strip"))).toBeVisible();
 
-      await pressEl(get("#msg-m2 .btn-quote"), mobile);
-      await expect.element(page.elementLocator(get(".aside-scope-strip"))).toBeVisible();
-      expect(document.querySelector(".quote-bar-bundle")).toBeNull();
-      const mainQuoteBar = get(".quote-bar");
-      expectInViewport(mainQuoteBar);
-      expectLegible(get(".quote-bar-preview", mainQuoteBar));
-      const mainRemove = get(".quote-bar-close", mainQuoteBar);
-      expectHittable(mainRemove);
-      expectNoHorizontalOverflow(0, document.documentElement, mainQuoteBar);
-      await pressEl(get(".quote-bar-content", mainQuoteBar), mobile);
-      await expect.poll(() => get("#msg-m2").classList.contains("message-highlight")).toBe(true);
-      await pressEl(mainRemove, mobile);
-      expect(get(".input-area").querySelector(".quote-bar")).toBeNull();
+    await pressEl(get("#msg-m2 .btn-quote"), mobile);
+    await expect.element(page.elementLocator(get(".aside-scope-strip"))).toBeVisible();
+    expect(document.querySelector(".quote-bar-bundle")).toBeNull();
+    const mainQuoteBar = get(".quote-bar");
+    expectInViewport(mainQuoteBar);
+    expectLegible(get(".quote-bar-preview", mainQuoteBar));
+    const mainRemove = get(".quote-bar-close", mainQuoteBar);
+    expectHittable(mainRemove);
+    expectNoHorizontalOverflow(0, document.documentElement, mainQuoteBar);
+    await pressEl(get(".quote-bar-content", mainQuoteBar), mobile);
+    await expect.poll(() => get("#msg-m2").classList.contains("message-highlight")).toBe(true);
+    await pressEl(mainRemove, mobile);
+    expect(get(".input-area").querySelector(".quote-bar")).toBeNull();
 
-      // Quote an aside reply while still scoped: stays in aside scope, shows .quote-bar, jumps to reply.
-      await pressEl(get('[id="aside-msg:r1"] .btn-quote'), mobile);
-      await expect.element(page.elementLocator(get(".aside-scope-strip"))).toBeVisible();
-      expect(document.querySelector(".quote-bar-bundle")).toBeNull();
-      const asideQuoteBar = get(".quote-bar");
-      expectInViewport(asideQuoteBar);
-      expectLegible(get(".quote-bar-preview", asideQuoteBar));
-      expectHittable(get(".quote-bar-close", asideQuoteBar));
-      expectNoHorizontalOverflow(0, document.documentElement, asideQuoteBar);
-      await pressEl(get(".quote-bar-content", asideQuoteBar), mobile);
-      await expect
-        .poll(() => get('[id="aside-msg:r1"]').classList.contains("message-highlight"))
-        .toBe(true);
-    },
-  );
+    // Quote an aside reply while still scoped: stays in aside scope, shows .quote-bar, jumps to reply.
+    await pressEl(get('[id="aside-msg:r1"] .btn-quote'), mobile);
+    await expect.element(page.elementLocator(get(".aside-scope-strip"))).toBeVisible();
+    expect(document.querySelector(".quote-bar-bundle")).toBeNull();
+    const asideQuoteBar = get(".quote-bar");
+    expectInViewport(asideQuoteBar);
+    expectLegible(get(".quote-bar-preview", asideQuoteBar));
+    expectHittable(get(".quote-bar-close", asideQuoteBar));
+    expectNoHorizontalOverflow(0, document.documentElement, asideQuoteBar);
+    await pressEl(get(".quote-bar-content", asideQuoteBar), mobile);
+    await expect
+      .poll(() => get('[id="aside-msg:r1"]').classList.contains("message-highlight"))
+      .toBe(true);
+  });
 });

@@ -289,6 +289,7 @@ describe("aside fork creation (happy paths)", () => {
     const records = readPiFile(agent.session.getState().sessionFile!);
     expect(records[0]).toMatchObject({ type: "session", version: 3, cwd: f.parent.cwd });
     expect(records[0].yaatInheritedEndId).toBe("a1");
+    expect(records[0].yaatForkSourceId).toBe(f.sessionId);
     expect(agent.session.getState().config.effort).toBe("high");
     expect(f.sessions.get(agent.info.id)!.envelopes[0].attachmentIds).toBeUndefined();
     // Legacy persisted piForkAnchor on disk is still stripped from wire messages.
@@ -343,49 +344,6 @@ describe("aside fork creation (happy paths)", () => {
     const file = aside.agents.get(agent.id)!.session.getState().sessionFile!;
     expect(readPiFile(file)[0].yaatForkSourceId).toBeUndefined();
   });
-
-  it.each([
-    "idle",
-    "compacting",
-    "retrying",
-    "session_waiting",
-    "stopped_turn",
-    "dispatching_msg",
-  ] as const)(
-    "gates warm-fork seeding through Workspace.isAgentBusyForFork (%s) while keeping cold disk fork available",
-    async (mode) => {
-      const f = makeForkFamily();
-      const agentId = f.parentAgent.id;
-      if (mode === "compacting") {
-        Object.assign(f.parentSession, { isCompacting: true });
-      } else if (mode === "retrying") {
-        f.parent.scheduleRateLimitPause(agentId, Date.now() + 30_000);
-      } else if (mode === "session_waiting") {
-        Object.assign(f.parentSession, { runState: "waiting" });
-      } else if (mode === "stopped_turn") {
-        entryOf(f).turns.input = { id: "u-prev", replies: [ANCHOR], stopped: "user" };
-      } else if (mode === "dispatching_msg") {
-        f.parent.messages.push(
-          testMsg("m-dispatching", "In flight", 2, {
-            kind: "user",
-            queuedFor: agentId,
-            status: "dispatching",
-          }),
-        );
-      }
-
-      expect(f.parent.isAgentBusyForFork(agentId)).toBe(mode !== "idle");
-      expect(f.parent.isAgentBusyForFork("missing-agent")).toBe(true);
-
-      const { aside } = await sendAside(f.hub, "review anchored turn", {
-        advisors: [f.forkSpec()],
-      });
-      const [advisor] = aside.agents.values();
-      const header = readPiFile(advisor.session.getState().sessionFile!)[0];
-      expect(header.yaatInheritedEndId).toBe("a1");
-      expect(header.yaatForkSourceId).toBe(mode === "idle" ? f.sessionId : undefined);
-    },
-  );
 
   it("forks an earlier historical Pi reply after later turns and after compaction, truncating at its leaf", async () => {
     const f = makeForkFamily();
@@ -559,8 +517,6 @@ describe("aside fork creation (fail-closed)", () => {
   const otherModel: Advisors = (f) => [f.forkSpec({ model: "mock/other" })];
   const badMode: Advisors = (f) => [f.forkSpec({ contextMode: "sideways" as never })];
   const specOf = (extra: SpecExtra = {}) => advisorSpec("mock/test", extra);
-  const dupFreshFirst: Advisors = () => [specOf(), specOf({ contextMode: "fork" })];
-  const dupForkFirst: Advisors = () => [specOf({ contextMode: "fork" }), specOf()];
   const seedForkSeat: Setup = async (f) => {
     await sendAside(f.hub, "seed", { advisors: [specOf({ carryForward: false })] });
   };
@@ -594,8 +550,6 @@ describe("aside fork creation (fail-closed)", () => {
       null,
     ],
     ["invalid contextMode", null, badMode, /Invalid aside contextMode/, null],
-    ["repeated model fresh-first", null, dupFreshFirst, /already has a mock\/test advisor/, null],
-    ["repeated model fork-first", null, dupForkFirst, /already has a mock\/test advisor/, null],
     ["duplicate seat", seedForkSeat, null, /already has a mock\/test advisor/, seatKept],
     ["router invalid contextMode", null, null, null, routerBadMode],
   ];

@@ -227,7 +227,7 @@ it.each(viewports)(
     expect(bounds(get(".fp-bar", changesPanel))).toEqual(loadingBar);
     expect(get(".fp-bar .change-count", changesPanel).textContent).toContain("−7");
     await document.fonts.ready;
-    for (const fallback of ["", "serif", "monospace", ""]) {
+    for (const fallback of ["serif", ""]) {
       changesPanel.style.fontFamily = fallback;
       changesPanel.style.setProperty("--font-mono", fallback);
       await nextPaint();

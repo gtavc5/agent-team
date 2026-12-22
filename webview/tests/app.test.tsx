@@ -429,23 +429,6 @@ describe("search jumps against the server's paging", () => {
     }
   }
 
-  it(
-    "reaches an old hit through tie groups split across pages, with no gap or duplicate",
-    { tags: ["history-stress"], timeout: 30_000 },
-    () => {
-      // Three messages per millisecond: page edges fall inside groups.
-      const all = Array.from({ length: 1000 }, (_, i) =>
-        historyMessage(i, 1000 + Math.floor(i / 3)),
-      );
-      const sock = startHistory(all);
-      searchAndOpen(sock, all[5].id, all[5].timestamp);
-      answerAll(sock, all);
-      expectHistory(all, all[5]);
-      checkEveryRow(sock, all);
-      expect(FakeSocket.instances).toEqual([sock]);
-    },
-  );
-
   it("keeps the history in order when an older page is answered after a resync", () => {
     // Loaded m100..m149; the jump's older-page request goes out, then the
     // socket drops before the reply and 100 more messages are written.

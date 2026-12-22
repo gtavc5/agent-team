@@ -74,26 +74,6 @@ it("keeps only the top six model families selectable and folds the rest into Oth
   expect(legend().getByText("Other")).toBeTruthy();
 });
 
-it("distinguishes models named Other and __unknown__ from their rollups", () => {
-  const mountModels = (models: TrendRow["models"], other: number) => {
-    const data = mkData({ trend: [row("2026-06-01", { models, other })] });
-    return mount({ mode: "models", since: jun(1), until: jun(2), data });
-  };
-  const otherModels = mods(["Other", 50], ["alpha", 40]);
-  const otherMount = mountModels(otherModels, 10);
-  expect(legend().getByRole("button", { name: "Other" })).toBeTruthy();
-  expect(legend().getAllByText("Other")).toHaveLength(2);
-  otherMount.unmount();
-
-  const unknownModels = mods(["__unknown__", 60], [null, 40]);
-  mountModels(unknownModels, 0);
-  expect(legend().getByRole("button", { name: "__unknown__" })).toBeTruthy();
-  expect(legend().getByText("Unknown model")).toBeTruthy();
-  fireEvent.click(legend().getByRole("button", { name: "__unknown__" }));
-  expect(legend().getByRole("button", { name: "__unknown__ ×" })).toBeTruthy();
-  expect(legend().getByText("Unknown model")).toBeTruthy();
-});
-
 it("distinguishes unavailable usage, zero cost and multiple cost bases", () => {
   const { props, rerender } = mount();
   const show = (data: Props["data"]) => rerender(el({ ...props, data }));

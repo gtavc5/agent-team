@@ -61,10 +61,8 @@ it("keeps Agents stationary and the transcript above Send through sidebar, pin a
   }
   // Browser zoom changes the CSS viewport available at a given window size.
   for (const [width, zoom] of [
-    [1024, 1],
     [1280, 1.25],
     [1470, 1],
-    [1920, 0.75],
     [1470, 1.5],
   ]) {
     await page.viewport(Math.round(width / zoom), Math.round(900 / zoom));

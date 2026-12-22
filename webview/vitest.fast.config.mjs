@@ -1,5 +1,5 @@
 import { fastFiles, mixedFiles } from "../scripts/dev/test-tiers.mjs";
-import { workerSlots } from "../scripts/dev/test-resources.mjs";
+import { hostSlots, workerSlots } from "../scripts/dev/test-resources.mjs";
 import { BaseSequencer } from "vitest/node";
 import unit from "./vitest.config.ts";
 
@@ -21,7 +21,7 @@ export default {
   test: {
     ...unit.test,
     sequence: { sequencer: FastSequencer },
-    maxWorkers: Math.max(1, Math.min(5, Math.ceil(workerSlots() / 2))),
+    maxWorkers: workerSlots(Math.min(5, Math.ceil(hostSlots() / 2))),
     tagsFilter: ["!mixed-tier or fast"],
     include: [...fastFiles.webview, ...mixedFiles.webview],
   },

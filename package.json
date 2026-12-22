@@ -20,6 +20,7 @@
     "test:e2e": "node scripts/dev/run-tests.mjs root e2e",
     "bench:demo": "tsx scripts/dev/bench-demo.ts",
     "bench:heavy": "tsx scripts/dev/bench-heavy-transcript.ts",
+    "test:impact": "node scripts/dev/run-tests.mjs root impact",
     "test:slow": "node scripts/dev/run-tests.mjs root slow",
     "test:ci": "node scripts/dev/run-tests.mjs root ci",
     "typecheck": "node scripts/dev/run-tests.mjs root typecheck",

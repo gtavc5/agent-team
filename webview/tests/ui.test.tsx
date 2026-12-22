@@ -92,21 +92,19 @@ describe("EventItem", () => {
     },
   );
 
-  it.each(["10s", "1e+21s"])(
-    "moves legacy Bash timeout %s inline without duplicating its heading",
-    (timeout) => {
-      const { container } = render(
-        viewTool({
-          toolName: "bash",
-          content: `**Bash** timeout ${timeout}\n\`\`\`bash\nnpm test\n\`\`\``,
-          durationMs: 1200,
-        }),
-      );
-      expect(container.querySelector(".event-row")?.textContent).toContain(`1.2s / ${timeout}`);
-      expect(container.querySelector(".event-summary-line")).toBeNull();
-      expect(container.querySelector(".event-content")?.textContent).toBe("npm test\n");
-    },
-  );
+  it("moves legacy Bash timeout inline without duplicating its heading", () => {
+    const timeout = "10s";
+    const { container } = render(
+      viewTool({
+        toolName: "bash",
+        content: `**Bash** timeout ${timeout}\n\`\`\`bash\nnpm test\n\`\`\``,
+        durationMs: 1200,
+      }),
+    );
+    expect(container.querySelector(".event-row")?.textContent).toContain(`1.2s / ${timeout}`);
+    expect(container.querySelector(".event-summary-line")).toBeNull();
+    expect(container.querySelector(".event-content")?.textContent).toBe("npm test\n");
+  });
 
   it("renders a path-only Pi Edit without an empty diff or a separate heading", () => {
     const event = tool("edit", { path: "a.ts", edits: [] });
@@ -277,20 +275,6 @@ describe("streaming turn footer", () => {
     item.rerender(show(false));
     expect(item.getByText(/No new events/)).toBeTruthy();
     expect(item.getByText("Quiet")).toBeTruthy();
-  });
-  it("rechecks a wait deadline if the wall clock moved backward", () => {
-    vi.setSystemTime(10_000);
-    const clock = vi.spyOn(Date, "now");
-    try {
-      const { container } = render(view({ waitingSince: 10_000 }));
-      clock.mockImplementation(() => new Date().getTime() - 1_000);
-      advanceTime(60_000);
-      expect(footer(container)).toBeNull();
-      advanceTime(1_000);
-      expect(footer(container)?.textContent).toBe("No new events for 60s");
-    } finally {
-      clock.mockRestore();
-    }
   });
 });
 

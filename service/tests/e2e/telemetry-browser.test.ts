@@ -67,7 +67,8 @@ async function runClearContextFlow(page: Page, origin: string) {
   await open();
   await dialog.waitFor();
   await page.keyboard.press("Escape");
-  expect(await actions.evaluate((el) => document.activeElement === el)).toBe(true);
+  await dialog.waitFor({ state: "detached" });
+  await actions.and(page.locator(":focus")).waitFor();
   await open();
   await dialog.getByRole("button", { name: "Clear context", exact: true }).press("Enter");
   await open();

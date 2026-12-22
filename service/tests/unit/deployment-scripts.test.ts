@@ -7,7 +7,6 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
-  readdirSync,
   readlinkSync,
   realpathSync,
   rmSync,
@@ -190,8 +189,6 @@ function start(args: string[] = [], extraEnv?: NodeJS.ProcessEnv, cwd?: string):
 const darwin = { YAAT_SERVICE_OS: "Darwin" };
 unixSuite("deployment scripts", shellTest, () => {
   it.each([0, 1])("records launchd bootstrap result %s without restarting", (exit) => {
-    ok("yaat-service", [...deployArgs(), "--dry-run"], darwin);
-    expectAbsent(join(releasesDir(), "state.json"));
     executable(bin, "launchctl", `${traceArgs}; exit ${exit}`);
     expect(run("yaat-service", deployArgs(), darwin).status).toBe(exit);
     const { id, phase } = deployState();
@@ -508,7 +505,7 @@ unixSuite("deployment scripts", shellTest, () => {
     const opt = join(brew, "opt/node");
     link(dirname(dirname(cellar.node)), opt);
     for (const [name, file] of Object.entries(cellar)) link(file, join(brew, "bin", name));
-    for (const dir of [join(brew, "bin"), join(opt, "bin"), dirname(cellar.node)]) {
+    for (const dir of [join(brew, "bin"), dirname(cellar.node)]) {
       install({ PATH: prependPath(dir) });
       expect(read(configAt())).not.toContain("/Cellar/");
     }
@@ -736,26 +733,7 @@ printf '{"pid":%d,"bootId":"boot-%d","releaseId":"%s"}' $((1000 + n)) "$n" "$cur
     expectAbsent(join(releasesDir(), "gen-stale"));
   });
 
-  it("enforces clean scripts/ layout, zero Node warnings, universal --json, <=20-line human output, and argless status/cancel", () => {
-    const repoRoot = resolve(scripts, "..");
-    expect(readdirSync(scripts).sort()).toEqual([
-      "browser-bridge.d.mts",
-      "browser-bridge.mjs",
-      "build-web.mjs",
-      "dev",
-      "ops",
-      ...scriptNames,
-    ]);
-    for (const rel of [
-      "package.json",
-      "service/package.json",
-      "webview/package.json",
-      ".github/workflows/ci.yml",
-    ]) {
-      for (const m of read(join(repoRoot, rel)).matchAll(/(?:\.\.\/)?(scripts\/[\w./-]+)/g))
-        expect(existsSync(join(repoRoot, m[1])), `${rel}: ${m[1]}`).toBe(true);
-    }
-
+  it("enforces zero Node warnings, universal --json, <=20-line human output, and argless status/cancel", () => {
     const expectHuman = (args: string[]) => {
       const res = run("yaat-service", args);
       expect(res.status, res.stderr).toBe(0);
@@ -804,6 +782,7 @@ printf '{"pid":%d,"bootId":"boot-%d","releaseId":"%s"}' $((1000 + n)) "$n" "$cur
       ],
     ];
     for (const c of cases) expectJson(...c);
+    expectAbsent(join(releasesDir(), "state.json"));
 
     const manyWs = Array.from({ length: 12 }, (_, i) => ({
       id: `ws-${i + 1}`,

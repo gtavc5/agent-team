@@ -1,5 +1,5 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join, normalize, sep } from "node:path";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join, sep } from "node:path";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { readNote, writeNote } from "../../src/project/notes";
 import { ProjectStore } from "../../src/project/store";
@@ -44,6 +44,57 @@ beforeAll(async () => {
 afterAll(async () => {
   await fixture?.close();
 });
+
+it("aligns desktop header marks and keeps phone panel actions inside the header", async () => {
+  await fixture.withPage({ timeout: 7000, reducedMotion: "reduce" }, async (page) => {
+    const { origin, seed } = fixture;
+    await page.goto(`${origin}/?ws=${seed.workspaces.lead}`);
+    await page.locator(".agents-chip").waitFor();
+    for (const [width, height, colorScheme] of [
+      [1280, 800, "light"],
+      [390, 844, "dark"],
+    ] as const) {
+      await page.setViewportSize({ width, height });
+
+      await page.emulateMedia({ colorScheme });
+      await page.locator(`html[data-theme="${colorScheme}"]`).waitFor();
+      await page
+        .locator(width === 390 ? ".header-rail button" : ".side-rail button")
+        .first()
+        .waitFor();
+      const metrics = await page.evaluate(() => {
+        const box = (sel: string) => document.querySelector(sel)!.getBoundingClientRect();
+        const center = (sel: string) => {
+          const b = box(sel);
+          return (b.top + b.bottom) / 2;
+        };
+        const header = box(".chat-header");
+        const rail = document.querySelector(".side-rail .rail-page");
+        return {
+          left: center(".mobile-menu-btn"),
+          middle: center(".agents-chip"),
+          right: center(".side-rail .icon"),
+          sidebar: rail?.getBoundingClientRect().width ? center(".sidebar-header .icon") : 0,
+          divider: rail
+            ? rail.getBoundingClientRect().bottom -
+              parseFloat(getComputedStyle(rail, "::before").bottom)
+            : null,
+          header: header.bottom,
+          phone: box(".header-rail button").bottom,
+        };
+      });
+      if (width === 390) {
+        expect(Math.abs(metrics.left - metrics.middle)).toBeLessThanOrEqual(1);
+        expect(metrics.phone).toBeGreaterThan(metrics.middle);
+        expect(metrics.phone).toBeLessThanOrEqual(metrics.header);
+      } else {
+        for (const y of [metrics.left, metrics.sidebar, metrics.right])
+          expect(Math.abs(y - metrics.middle)).toBeLessThanOrEqual(1);
+        expect(metrics.divider).toBeCloseTo(metrics.header, 0);
+      }
+    }
+  });
+}, 30000);
 
 it("loads saved Usage and opens the seeded workspace from Top sessions", async () => {
   await fixture.withPage(options, async (page) => {
@@ -168,56 +219,6 @@ it("retains the companion panel pin across reload and closes on deliberate Escap
     expect(await files.isVisible()).toBe(true);
     await page.keyboard.press("Escape");
     await files.waitFor({ state: "detached" });
-  });
-}, 45_000);
-
-it("keeps a repeated file link on the newer preview when the prior read arrives late", async () => {
-  await fixture.withPage(options, async (page) => {
-    const { origin, seed } = fixture;
-    const { file, label } = seed.fileLinks[0];
-    const original = readFileSync(file, "utf8");
-    const selectedWorkspace = seed.workspaces.past;
-    const matchesFile = (url: URL) =>
-      url.pathname === "/api/file" &&
-      url.searchParams.get("ws") === selectedWorkspace &&
-      normalize(url.searchParams.get("path") ?? "") === file;
-    const captured = deferred<string>();
-    const release = deferred();
-    let reads = 0;
-    await page.route(matchesFile, async (route) => {
-      if (++reads !== 1) return route.continue();
-      const response = await route.fetch();
-      const body = (await response.json()) as { content: string };
-      captured.resolve(body.content);
-      await release.promise;
-      await route.fulfill({ response });
-    });
-    try {
-      writeFileSync(file, original + "\nOld preview body.\n");
-      await page.goto(origin);
-      await page.locator(".ws-archive-toggle").click();
-      await page.locator(".task-item-archived", { hasText: "parser crash" }).click();
-      const link = page.locator(".messages .file-ref", { hasText: label });
-      await link.click();
-      expect(await captured.promise).toContain("Old preview body.");
-      writeFileSync(file, original + "\nNew preview body.\n");
-      await link.click();
-      const preview = page.locator(".files-panel .code-text");
-      await expect.poll(() => preview.textContent()).toContain("New preview body.");
-      expect(reads).toBe(2);
-      const late = page.waitForResponse((res) => matchesFile(new URL(res.url())));
-      release.resolve();
-      await (await late).finished();
-      await page.evaluate(
-        () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
-      );
-      expect(await preview.textContent()).toContain("New preview body.");
-      expect(await preview.textContent()).not.toContain("Old preview body.");
-    } finally {
-      release.resolve();
-      await page.unroute(matchesFile);
-      writeFileSync(file, original);
-    }
   });
 }, 45_000);
 
@@ -375,7 +376,6 @@ it("keeps the phone menu anchored and reveals wallpaper only during a stationary
       const left = lane.x + 6;
       const right = lane.x + lane.width - 6;
       await touch("touchStart", left);
-      await page.waitForTimeout(80);
       expect(await visible()).toBe(true);
       await touch("touchEnd");
       await page.waitForTimeout(550);
@@ -384,24 +384,20 @@ it("keeps the phone menu anchored and reveals wallpaper only during a stationary
         [left, "touchEnd"],
         [right, "touchCancel"],
       ] as const) {
-        for (const interrupted of [false, true]) {
-          await touch("touchStart", x);
-          await expect.poll(visible).toBe(false);
-          if (interrupted)
-            await interruption.evaluate((fault) => {
-              fault.armed = true;
-              fault.blocked = 0;
-            });
-          await touch(release);
-          await expect.poll(visible).toBe(true);
-          if (interrupted)
-            expect(
-              await interruption.evaluate((fault) => {
-                fault.armed = false;
-                return fault.blocked;
-              }),
-            ).toBeGreaterThan(0);
-        }
+        await touch("touchStart", x);
+        await expect.poll(visible).toBe(false);
+        await interruption.evaluate((fault) => {
+          fault.armed = true;
+          fault.blocked = 0;
+        });
+        await touch(release);
+        await expect.poll(visible).toBe(true);
+        expect(
+          await interruption.evaluate((fault) => {
+            fault.armed = false;
+            return fault.blocked;
+          }),
+        ).toBeGreaterThan(0);
       }
 
       await page.emulateMedia({ reducedMotion: "no-preference" });

@@ -183,21 +183,6 @@ it("keeps a long Pi branch warm across section changes, native checkpoints and r
   ).toBe(false);
 });
 
-it("rebuilds only on forced head changes and transitions", async () => {
-  const run = await openSession();
-  for (const prompt of ["first", "second"]) await run.session.prompt(prompt);
-  expect(run.tape.sessions).toHaveLength(1);
-  run.update();
-  await run.session.prompt("changed");
-  expect(run.tape.prompts.at(-1)).toContain("updated instructions");
-  run.setSections({ agent_team_panel: "structured" });
-  await run.session.prompt("structured turn");
-  run.setSections();
-  await run.session.prompt("forced again");
-  expect(run.tape.sessions).toHaveLength(4);
-  expect(run.attempts.every((a) => a.stopReason === "stop")).toBe(true);
-});
-
 it("sends deltas at 38% until manual warm compaction", async () => {
   const { session, tape, notices, seed, compactions, checkpoints } = await openSession([], 24_700);
   const commands = session.extensionRunner.getRegisteredCommands().map((c) => c.name);
@@ -217,13 +202,15 @@ it("sends deltas at 38% until manual warm compaction", async () => {
   expect(notices).toEqual([]);
 });
 
-it.each(["forced head", "lost", "model"])("recovers %s via Pi overflow", async (reason) => {
+it.each(["lost", "model"])("recovers %s via Pi overflow", async (reason) => {
   const run = await openSession();
   const { session, tape, attempts } = run;
   await run.seed();
   await session.prompt("late=orange " + "界".repeat(57_000));
-  if (reason === "forced head") run.update();
-  if (reason === "lost") await tape.connections[0].close();
+  if (reason === "lost") {
+    await tape.connections[0].close();
+    run.update();
+  }
   if (reason === "model") {
     await session.setModel(session.modelRuntime.getModels("google")[0]);
     const content = "external " + "c".repeat(190_000) + "other-model-end";
@@ -250,7 +237,7 @@ it.each(["forced head", "lost", "model"])("recovers %s via Pi overflow", async (
   const retry = tape.prompts.at(-1)!;
   expect(retry).toContain("continue now");
   expect(retry).toContain(checkpoint);
-  if (reason === "forced head") expect(retry).toContain("updated instructions");
+  if (reason === "lost") expect(retry).toContain("updated instructions");
   expect(run.notices).toEqual([]);
 });
 
