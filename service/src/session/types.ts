@@ -168,7 +168,6 @@ export interface SessionConfig {
   piWebResearch?: boolean | "auto";
   piSubagents?: {
     delegation?: PiSubagentsDelegation;
-    advertise?: readonly string[];
   };
   piPresetModels?: readonly string[];
   piAcpBindingIdleMs?: number;

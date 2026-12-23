@@ -833,3 +833,105 @@ it("normalizes only missed transient backend-unavailable errors via a pure messa
     }),
   ).toBeUndefined();
 });
+
+it("injects parent-only principle-based subagent delegation policy and omits it for children, read-only, and manual+scripts-enabled sessions", async () => {
+  const runBefore = async (
+    env: Record<string, string | undefined>,
+    selectedTools: string[],
+    child?: "env" | "header",
+  ) => {
+    for (const [k, v] of Object.entries({
+      YAAT_READ_ONLY: undefined,
+      YAAT_PI_SUBAGENTS_DELEGATION: undefined,
+      YAAT_PI_SUBAGENTS_WORKFLOW_SCRIPTS_DISABLED: undefined,
+      ...env,
+    }))
+      vi.stubEnv(k, v);
+    const h = await fixture(child);
+    const options = { selectedTools: [...selectedTools], sections: {} as Record<string, string> };
+    if (h.hooks.has("before_agent_start")) {
+      await h.run("before_agent_start", { systemPromptOptions: options });
+    }
+    return options.sections.subagent_delegation;
+  };
+
+  const proactiveDisabled = await runBefore(
+    {
+      YAAT_PI_SUBAGENTS_DELEGATION: "proactive",
+      YAAT_PI_SUBAGENTS_WORKFLOW_SCRIPTS_DISABLED: "1",
+    },
+    ["read", "subagent"],
+  );
+  expect(proactiveDisabled).toContain("STANDING DELEGATION POLICY (YAAT default):");
+  expect(proactiveDisabled).toContain("worktree: true");
+  expect(proactiveDisabled).toContain("options.chain");
+  expect(proactiveDisabled).toContain("subagent_workflow");
+  expect(proactiveDisabled).toContain("16 KiB");
+  expect(proactiveDisabled).toContain("options.gate");
+  expect(proactiveDisabled).not.toMatch(/<~20|>150k/i);
+
+  const proactiveEnabled = await runBefore(
+    {
+      YAAT_PI_SUBAGENTS_DELEGATION: "proactive",
+      YAAT_PI_SUBAGENTS_WORKFLOW_SCRIPTS_DISABLED: "0",
+    },
+    ["read", "subagent"],
+  );
+  expect(proactiveEnabled).toContain("STANDING DELEGATION POLICY (YAAT default):");
+  expect(proactiveEnabled).not.toContain("`workflow-scripts` is disabled here.");
+  expect(proactiveEnabled).toContain("16 KiB");
+
+  const manualDisabled = await runBefore(
+    {
+      YAAT_PI_SUBAGENTS_DELEGATION: "manual",
+      YAAT_PI_SUBAGENTS_WORKFLOW_SCRIPTS_DISABLED: "1",
+    },
+    ["read", "subagent"],
+  );
+  expect(manualDisabled).toContain("`workflow-scripts` is disabled here.");
+  expect(manualDisabled).not.toContain("STANDING DELEGATION POLICY");
+
+  expect(
+    await runBefore(
+      {
+        YAAT_PI_SUBAGENTS_DELEGATION: "manual",
+        YAAT_PI_SUBAGENTS_WORKFLOW_SCRIPTS_DISABLED: "0",
+      },
+      ["read", "subagent"],
+    ),
+  ).toBeUndefined();
+
+  expect(
+    await runBefore(
+      {
+        YAAT_PI_SUBAGENTS_DELEGATION: "proactive",
+        YAAT_PI_SUBAGENTS_WORKFLOW_SCRIPTS_DISABLED: "1",
+      },
+      ["read"],
+    ),
+  ).toBeUndefined();
+
+  expect(
+    await runBefore(
+      {
+        YAAT_READ_ONLY: "1",
+        YAAT_PI_SUBAGENTS_DELEGATION: "proactive",
+        YAAT_PI_SUBAGENTS_WORKFLOW_SCRIPTS_DISABLED: "1",
+      },
+      ["read", "subagent"],
+    ),
+  ).toBeUndefined();
+
+  for (const child of ["env", "header"] as const) {
+    expect(
+      await runBefore(
+        {
+          YAAT_PI_SUBAGENTS_DELEGATION: "proactive",
+          YAAT_PI_SUBAGENTS_WORKFLOW_SCRIPTS_DISABLED: "1",
+        },
+        ["read", "subagent"],
+        child,
+      ),
+    ).toBeUndefined();
+  }
+});

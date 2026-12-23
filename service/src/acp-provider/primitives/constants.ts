@@ -1,5 +1,7 @@
+import { dependencies } from "../../../package.json";
+
 export const PACKAGE_VERSION = "0.1.26";
-export const ACP_SDK_VERSION = "2.12.1";
+export const ACP_SDK_VERSION = dependencies["@agentclientprotocol/sdk"];
 export const ACP_PROTOCOL_VERSION = 1;
 export const ACP = "antigravity-acp";
 export const PI_ACP_PACKAGE = "pi-antigravity-acp-provider";

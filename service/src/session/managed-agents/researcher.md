@@ -1,7 +1,6 @@
 ---
 name: researcher
 description: Research current public information and compare primary sources with dated citations.
-advertise: true
 tools: read, web_search, fetch_content
 acceptanceRole: read-only
 extensions:

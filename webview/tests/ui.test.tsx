@@ -568,6 +568,68 @@ describe("reply workflow scripts", () => {
     view.rerender(viewMessage({ ...live, status: "done" }));
     expect(view.getByText(/documented example/)).toBeTruthy();
   });
+
+  it("folds reply workflow fences for 0.91.0 subagent_workflow calls live and on summary reload while keeping file calls in prose", () => {
+    const body = "Running.\n\n```js workflow\nconst v091Script = 42;\n```";
+    const completed = applyEventsToMessage(streaming("wf-091"), [
+      { kind: "text_delta", content: body },
+      {
+        ...tool("subagent_workflow", { async: true }),
+        toolUseId: "wf-1",
+        contentOffset: body.length,
+      },
+      { kind: "tool_result", toolUseId: "wf-1", content: "Started", isError: false },
+      { kind: "text_delta", content: "Done." },
+    ]);
+    const view = render(viewMessage(completed));
+    expect(view.getByText("Running.")).toBeTruthy();
+    expect(view.getByText("Done.")).toBeTruthy();
+    expect(view.container.textContent).not.toContain("v091Script");
+    fireEvent.click(view.getByRole("button", { name: "Expand steps" }));
+    expect(view.container.querySelector(".event-tool_use .language-js")?.textContent).toContain(
+      "v091Script",
+    );
+    view.unmount();
+
+    const summarized = render(
+      viewMessage({
+        ...completed,
+        status: "done",
+        detail: "summary",
+        events: completed.events?.map((event) => summarizeEvent({ ...event, kind: "tool_use" })),
+      }),
+    );
+    expect(summarized.container.textContent).not.toContain("v091Script");
+    fireEvent.click(summarized.getByRole("button", { name: "Expand steps" }));
+    expect(
+      summarized.container.querySelector(".event-tool_use .language-js")?.textContent,
+    ).toContain("v091Script");
+    summarized.unmount();
+
+    const fileCall = applyEventsToMessage(streaming("wf-file"), [
+      { kind: "text_delta", content: body },
+      {
+        ...tool("subagent_workflow", { file: "./run.js" }),
+        toolUseId: "wf-2",
+        contentOffset: body.length,
+      },
+      { kind: "tool_result", toolUseId: "wf-2", content: "Started", isError: false },
+    ]);
+    const fileView = render(viewMessage({ ...fileCall, status: "done" }));
+    expect(fileView.container.textContent).toContain("v091Script");
+    fileView.unmount();
+
+    // Summary reload strips JSON args from tool_use; file-based subagent_workflow must still stay in prose.
+    const fileSummary = render(
+      viewMessage({
+        ...fileCall,
+        status: "done",
+        detail: "summary",
+        events: fileCall.events?.map((event) => summarizeEvent({ ...event, kind: "tool_use" })),
+      }),
+    );
+    expect(fileSummary.container.textContent).toContain("v091Script");
+  });
 });
 
 it.each([

@@ -160,7 +160,7 @@ interface Binding {
   nativeTools?: NativeTools;
   toolBatchTimer: ReturnType<typeof setTimeout> | undefined;
   bridge: PiMcpBridge | undefined;
-  mcpHttp: boolean;
+  piBridge: boolean;
   toolFingerprint: string;
   omittedTools: ToolOmission[];
   turnCompletion: Promise<"returned" | "failed"> | undefined;
@@ -209,7 +209,7 @@ export interface RuntimeSnapshot {
     waitingForPermission: boolean;
     waitingForTools: number;
     agentVersion: string | undefined;
-    mcpHttp: boolean;
+    piBridge: boolean;
     restored: boolean;
     ignoredStdoutNoiseLines: number;
     stderrTail?: string;
@@ -367,7 +367,7 @@ export class AntigravityRuntime {
           waitingForPermission: binding.permission !== undefined,
           waitingForTools: binding.pendingTools.size,
           agentVersion: binding.initialize.agentInfo?.version,
-          mcpHttp: binding.mcpHttp,
+          piBridge: binding.piBridge,
           restored: binding.restored,
           ignoredStdoutNoiseLines: binding.connection.process.ignoredStdoutNoiseLines,
           ...(includeStderr ? { stderrTail: binding.connection.process.stderrTail } : {}),
@@ -1545,7 +1545,7 @@ export class AntigravityRuntime {
         pendingTools: new Map(),
         toolBatchTimer: undefined,
         bridge,
-        mcpHttp: !!bridgeEnv,
+        piBridge: !!bridgeEnv,
         toolFingerprint: bridge?.fingerprint ?? piToolFingerprint(tools),
         omittedTools: bridge?.omissions ?? [],
         turnCompletion: undefined,

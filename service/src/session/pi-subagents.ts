@@ -27,9 +27,10 @@ type Seed = {
   context?: ReturnType<typeof childContext>;
 };
 
-function launchSeeds(args: Row): Map<string, Seed> {
+function launchSeeds(args: Row, toolName?: string): Map<string, Seed> {
   const seeds = new Map<string, Seed>();
-  const context = childContext(args.context);
+  const opts = row(args.options);
+  const context = childContext(args.context, opts.context);
   if (context) seeds.set("", { context }); // Custom workflow keys are unknown at launch.
   const set = (id: string, data: Row) =>
     seeds.set(id, {
@@ -39,7 +40,7 @@ function launchSeeds(args: Row): Map<string, Seed> {
       context: childContext(context, data.context),
     });
   const tasks = rows(args.workflow === "parallel" ? row(args.args).tasks : args.tasks);
-  const chain = rows(args.chain);
+  const chain = rows(args.chain ?? opts.chain);
   let index = 0;
   const child = (key: string, data: Row) => {
     set(key, data);
@@ -52,7 +53,13 @@ function launchSeeds(args: Row): Map<string, Seed> {
       if (parallel.length) parallel.forEach((task, j) => child(`step-${i + 1}-${j + 1}`, task));
       else child(`step-${i + 1}`, step);
     });
-  else if (!args.workflow && human(args.agent)) set("step:0", args);
+  else if (
+    toolName !== "subagent_workflow" &&
+    toolName !== "subagent_resume" &&
+    !args.workflow &&
+    human(args.agent)
+  )
+    set("step:0", args);
   return seeds;
 }
 
@@ -130,15 +137,19 @@ export class PiSubagents {
     for (const { runId, asyncDir } of targets) this.runs.set(runId, { asyncDir, restored: true });
   }
 
-  start(callId: string, args: Row) {
-    if (args.action != null && args.action !== "resume") {
+  start(callId: string, args: Row, toolName?: string) {
+    if (toolName === "subagent_workflow" && args.validate === true) {
+      this.calls.set(callId, "ignore");
+      return;
+    }
+    if ((!toolName || toolName === "subagent") && args.action != null && args.action !== "resume") {
       this.calls.set(callId, "ignore");
       return;
     }
     const foreground =
       args.async === false || args.foregroundOnly === true || args.clarify === true;
     this.calls.set(callId, foreground ? "foreground" : "launch");
-    const seeds = launchSeeds(args);
+    const seeds = launchSeeds(args, toolName);
     if (seeds.size) this.seeds.set(callId, seeds);
   }
 
@@ -255,7 +266,9 @@ export class PiSubagents {
       childContext(seed?.context, data.context, data.resolvedContext),
     );
 
+    // Structured snapshot nodes carry an activity object; fleet/workflow rows may carry a display string.
     const activity = row(data.activity),
+      activityText = text(data.activity),
       usage = row(data.usage);
     // Status and JSONL can be published in either order. Both counters are cumulative.
     const complete = (progress: Row) =>
@@ -299,7 +312,7 @@ export class PiSubagents {
       lastTool:
         trace?.lastTool ?? text(activity.currentTool ?? data.currentTool) ?? previous?.lastTool,
       summary: live
-        ? (text(data.progressText) ?? text(data.summary) ?? previous?.summary)
+        ? (text(data.progressText) ?? text(data.summary) ?? activityText ?? previous?.summary)
         : ((provisional ? trace?.finalText : output) ??
           output ??
           text(data.summary) ??
@@ -368,7 +381,7 @@ export class PiSubagents {
     const details = row(value);
     if (details.mode === "management") return;
 
-    const run = text(details.runId) ?? callId;
+    const run = text(details.runId) ?? text(details.asyncId) ?? callId;
     const asyncDir = text(details.asyncDir);
     if (asyncDir) {
       const prev = this.runs.get(run);

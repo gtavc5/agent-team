@@ -22,7 +22,7 @@ import { PI_CAPABILITIES, type BoundarySteer, type SessionEventMeta } from "./ha
 import { HostSessionBase } from "./session-base";
 import { PanelBridge } from "./panel-bridge";
 import { PiProviderAdapter, type PiFailure, type NativeTool } from "./acp/adapter";
-import { DEFAULT_IDLE_RETIRE_SECONDS } from "../config/config";
+import { DEFAULT_IDLE_RETIRE_SECONDS, DEFAULT_PI_SUBAGENTS_DELEGATION } from "../config/config";
 import type {
   BackendRetireReason,
   BackendSessionEvents,
@@ -31,7 +31,12 @@ import type {
 import { allowsBoundarySteer, bundledProvider } from "./acp/capabilities";
 
 import { providerProcessTarget, type AcpProcessTarget } from "./acp/process-exit";
-import { discoverLocalPiPackages, prepareControlledPiAgentHome } from "./pi-agent-home";
+import {
+  discoverLocalPiPackages,
+  isWorkflowScriptsDisabled,
+  prepareControlledPiAgentHome,
+  readSubagentConfig,
+} from "./pi-agent-home";
 import { PiExtensionUi } from "./pi-extension-ui";
 import { PiRpcClient, PiRpcResponseError, type PiRpcSpawnOptions, type Command } from "./pi-rpc";
 import { encodePrompt } from "./pi-recovery";
@@ -93,6 +98,7 @@ function readOnlyToolset(tools: PanelToolset | null): PanelToolset {
 }
 
 const MEDIA_WARN_BYTES = 20 * 1024 * 1024;
+const SUBAGENT_RUN_TOOLS = new Set(["subagent", "subagent_workflow", "subagent_resume"]);
 const MEDIA_EXT = new Set(
   "png jpg jpeg gif webp bmp tif tiff heic heif avif mp4 mov webm mkv avi m4v mpeg mpg 3gp wav mp3 m4a ogg flac aac amr opus wma pdf".split(
     " ",
@@ -735,6 +741,10 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
       return (shutdown ??= rpc?.shutdown() ?? Promise.resolve());
     };
     try {
+      const workflowScriptsDisabled = home
+        ? home.workflowScriptsDisabled
+        : isWorkflowScriptsDisabled(readSubagentConfig(agentDir));
+      const subagentsDelegation = c.piSubagents?.delegation ?? DEFAULT_PI_SUBAGENTS_DELEGATION;
       const env = applyNonInteractiveGitEnv({
         ...process.env,
         ...options.env,
@@ -742,10 +752,20 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
         YAAT_PANEL_KEY: key,
         YAAT_PANEL_TOKEN: token,
         YAAT_PANEL_PORT: String(port),
-        ...(this.childRoot ? { YAAT_PI_SUBAGENTS_ROOT: this.childRoot } : undefined),
+        ...(this.childRoot
+          ? {
+              YAAT_PI_SUBAGENTS_ROOT: this.childRoot,
+              YAAT_PI_SUBAGENTS_DELEGATION: subagentsDelegation,
+              YAAT_PI_SUBAGENTS_WORKFLOW_SCRIPTS_DISABLED: workflowScriptsDisabled ? "1" : "0",
+            }
+          : undefined),
       });
       applyBrowserBridgeEnv(env, options.catalogOnly ? undefined : options.sessionEnv?.());
-      if (!this.childRoot) delete env.YAAT_PI_SUBAGENTS_ROOT;
+      if (!this.childRoot) {
+        delete env.YAAT_PI_SUBAGENTS_ROOT;
+        delete env.YAAT_PI_SUBAGENTS_DELEGATION;
+        delete env.YAAT_PI_SUBAGENTS_WORKFLOW_SCRIPTS_DISABLED;
+      }
       if (c.readOnly) env.YAAT_READ_ONLY = "1";
       else delete env.YAAT_READ_ONLY;
       // Strip parent-session markers when YAAT itself runs inside a host Pi or subagent.
@@ -1463,7 +1483,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
     if (f.type === "tool_execution_start") {
       const startedAt = Date.now();
       const args = obj(f.args);
-      if (name === "subagent") this.children.start(id, args);
+      if (SUBAGENT_RUN_TOOLS.has(name)) this.children.start(id, args, name);
       const use = formatPiToolUse(name, args, this.ownerTools, this.tools?.tools);
       turn.tools.set(id, {
         name: use.toolName,
@@ -1475,7 +1495,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
       return;
     }
 
-    if (name === "subagent") this.children.tool(id, result.details, done);
+    if (SUBAGENT_RUN_TOOLS.has(name)) this.children.tool(id, result.details, done);
     if (f.type === "tool_execution_update" && turn.tools.has(id)) this.emit("stream_progress");
     if (done) {
       const call = turn.tools.get(id);

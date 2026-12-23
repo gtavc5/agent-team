@@ -610,6 +610,115 @@ it("rejects startup when the required child extensions did not register without 
   await expect(session.ensureStarted()).rejects.toThrow("Pi subagent RPC unavailable");
 });
 
+it("routes only 0.91.0 run/resume subagent tools to child cards and exports delegation env only when active", async () => {
+  const h = harness({
+    config: {
+      piSubagentsRoot: "fixture",
+      piSubagents: { delegation: "manual" },
+    },
+  });
+  const events: StreamEvent[] = [];
+  h.session.on("event", (event: StreamEvent) => events.push(event));
+  await h.session.send("check subagents");
+  expect(h.factory.mock.calls[0][0].env).toMatchObject({
+    YAAT_PI_SUBAGENTS_ROOT: "fixture",
+    YAAT_PI_SUBAGENTS_DELEGATION: "manual",
+    YAAT_PI_SUBAGENTS_WORKFLOW_SCRIPTS_DISABLED: "0",
+  });
+
+  // Management/read-only split tools must never project subagent cards even if details include results.
+  for (const toolName of [
+    "subagent_agents",
+    "subagent_status",
+    "subagent_steer",
+    "subagent_stop",
+    "subagent_wait",
+    "subagent_reply",
+  ]) {
+    const id = `call-${toolName}`;
+    h.emit({ type: "tool_execution_start", toolCallId: id, toolName, args: { id: "r1" } });
+    h.emit({
+      type: "tool_execution_end",
+      toolCallId: id,
+      toolName,
+      isError: false,
+      result: {
+        content: [{ type: "text", text: "ok" }],
+        details: {
+          runId: `bogus-${toolName}`,
+          results: [{ index: 0, agent: "scout", exitCode: 0 }],
+        },
+      },
+    });
+  }
+  expect(events.filter((e) => e.kind.startsWith("subagent_"))).toEqual([]);
+
+  // subagent_workflow (foreground) projects child cards cleanly, and subagent_resume (async)
+  // registers the resumed run while management errors produce no cards.
+  h.emit({
+    type: "tool_execution_start",
+    toolCallId: "call-wf",
+    toolName: "subagent_workflow",
+    args: { async: false, script: "return 1;" },
+  });
+  h.emit({
+    type: "tool_execution_end",
+    toolCallId: "call-wf",
+    toolName: "subagent_workflow",
+    isError: false,
+    result: {
+      content: [{ type: "text", text: "done" }],
+      details: {
+        runId: "wf-1",
+        results: [{ index: 0, agent: "worker", exitCode: 0, finalOutput: "workflow ok" }],
+      },
+    },
+  });
+  expect(events.filter((e) => e.kind === "subagent_done")).toMatchObject([
+    { subagent: { taskId: "pi:wf-1/step%3A0", status: "completed", summary: "workflow ok" } },
+  ]);
+
+  h.emit({
+    type: "tool_execution_start",
+    toolCallId: "call-resume-err",
+    toolName: "subagent_resume",
+    args: { id: "old", message: "continue", options: { async: false } },
+  });
+  h.emit({
+    type: "tool_execution_end",
+    toolCallId: "call-resume-err",
+    toolName: "subagent_resume",
+    isError: true,
+    result: {
+      content: [{ type: "text", text: "subagent_resume always continues in the background" }],
+      details: { mode: "management", results: [] },
+    },
+  });
+  expect(events.filter((e) => e.kind === "subagent_done")).toHaveLength(1);
+
+  // Read-only sessions strip YAAT_PI_SUBAGENTS_* env vars.
+  const ro = harness({
+    config: {
+      readOnly: true,
+      piSubagentsRoot: "fixture",
+      piSubagents: { delegation: "proactive" },
+    },
+    options: {
+      env: {
+        YAAT_PI_SUBAGENTS_ROOT: "inherited",
+        YAAT_PI_SUBAGENTS_DELEGATION: "proactive",
+        YAAT_PI_SUBAGENTS_WORKFLOW_SCRIPTS_DISABLED: "1",
+      },
+    },
+  });
+  await ro.session.ensureStarted();
+  expect(ro.factory.mock.calls[0][0].env?.YAAT_PI_SUBAGENTS_ROOT).toBeUndefined();
+  expect(ro.factory.mock.calls[0][0].env?.YAAT_PI_SUBAGENTS_DELEGATION).toBeUndefined();
+  expect(
+    ro.factory.mock.calls[0][0].env?.YAAT_PI_SUBAGENTS_WORKFLOW_SCRIPTS_DISABLED,
+  ).toBeUndefined();
+});
+
 describe("PiSession ACP readiness", () => {
   const acp = { provider: "antigravity-acp", id: "sample" };
   const rejected = {

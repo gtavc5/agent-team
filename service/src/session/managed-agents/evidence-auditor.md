@@ -1,7 +1,6 @@
 ---
 name: evidence-auditor
 description: Audit claims and citations against primary sources and flag contradictions or missing evidence.
-advertise: true
 tools: read, web_search, fetch_content
 acceptanceRole: read-only
 extensions:

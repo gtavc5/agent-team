@@ -119,8 +119,9 @@ export class AntigravityAcpConnection {
       },
       closeOnProtocolError: true,
     });
-    // Antigravity uses ACP v1 draft fields such as prompt usage and session
-    // resume. Opt into the full v1 surface, not the experimental v2 protocol.
+    // Antigravity uses ACP v1 unstable fields such as prompt usage and session
+    // fork (resume is stable). Opt into the full v1 surface, not the experimental
+    // v2 protocol.
     this.connection = client({ name: "pi-antigravity-acp-provider" })
       .onRequest(methods.client.session.requestPermission, async ({ params: request }) => {
         this.exhaustion.get(request.sessionId)?.noteProgress();

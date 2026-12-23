@@ -28,6 +28,8 @@ import { childCompletion, childStarted } from "./panel-dispatch";
 import { futureReset, headerReset, notRecoverable } from "../quota/reset";
 import * as recovery from "./pi-recovery";
 import { GOOGLE_AI_ULTRA, piUltraLimit } from "./pi-ultra-limit";
+import { buildSubagentDelegationPolicy } from "./pi-subagents-policy";
+import type { PiSubagentsDelegation } from "../config/config";
 
 type QuotaContext = OAuthQuotaContext;
 type Tool = Parameters<ExtensionAPI["registerTool"]>[0];
@@ -150,6 +152,11 @@ export default function piExtension(pi: ExtensionAPI) {
 
   // Do not open a panel connection if a detached child loads this via ambient settings.
   if (!port || !key || !token || env.PI_SUBAGENT_CHILD) return;
+
+  const rawDelegation = env.YAAT_PI_SUBAGENTS_DELEGATION;
+  const subagentDelegation: PiSubagentsDelegation | undefined =
+    rawDelegation === "proactive" || rawDelegation === "manual" ? rawDelegation : undefined;
+  const workflowScriptsDisabled = env.YAAT_PI_SUBAGENTS_WORKFLOW_SCRIPTS_DISABLED === "1";
 
   let toolset: Wire.PanelToolsetFrame | undefined;
   let connected = false;
@@ -476,6 +483,12 @@ export default function piExtension(pi: ExtensionAPI) {
     const instructions = providerCapabilities(ctx.model?.provider).instructions;
     if (instructions) options.sections.provider_panel = instructions;
     else delete options.sections.provider_panel;
+    const delegationPolicy =
+      !readOnly && subagentDelegation && options.selectedTools.includes("subagent")
+        ? buildSubagentDelegationPolicy(subagentDelegation, workflowScriptsDisabled)
+        : "";
+    if (delegationPolicy) options.sections.subagent_delegation = delegationPolicy;
+    else delete options.sections.subagent_delegation;
 
     if (!pair) return;
     const { panelContext: content, reportId } = pair;

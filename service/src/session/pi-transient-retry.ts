@@ -7,7 +7,8 @@ import {
 import { notRecoverable } from "../quota/reset";
 import { hasAuthOrQuotaFailure } from "./acp/failure";
 
-// Pi 1.8.0 misses gateway "backend ... temporarily unavailable" wording after HTTP 200 SSE drops.
+// Still needed through Pi 1.11.0: pi-ai's retry matcher covers "service/provider ... temporarily unavailable"
+// but misses gateway "backend ... temporarily unavailable" wording and "backend_unavailable" after HTTP 200 SSE drops.
 // At `message_end` only formatted `errorMessage` is visible (dropped SSE codes are out of scope);
 // anchor `backend_unavailable` strictly to code positions and never match bare "temporarily unavailable".
 const transientBackendUnavailable = [

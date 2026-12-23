@@ -3,7 +3,9 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { describe, expect, it } from "vitest";
 import { testDirectory } from "./helpers/temp-directory";
+import { PROTOCOL_VERSION } from "@agentclientprotocol/sdk/unstable";
 import { resolveSupervisorEntry } from "../../src/acp-provider/acp/process";
+import { ACP_PROTOCOL_VERSION, ACP_SDK_VERSION } from "../../src/acp-provider/primitives/constants";
 import {
   acpRetryStatus,
   contextOverflow,
@@ -56,6 +58,17 @@ it("projects sanitized native retry status until progress or prompt disposal", (
 });
 
 describe("absorbed ACP provider", () => {
+  it("reports ACP SDK metadata from service/package.json and the protocol version used at initialize", () => {
+    const manifest = JSON.parse(
+      fs.readFileSync(path.resolve(__dirname, "../../package.json"), "utf8"),
+    ) as { dependencies: Record<string, string> };
+    expect(ACP_SDK_VERSION).toBe(manifest.dependencies["@agentclientprotocol/sdk"]);
+    expect(ACP_PROTOCOL_VERSION).toBe(PROTOCOL_VERSION);
+    const dist = path.dirname(resolveSupervisorEntry());
+    const entry = fs.readFileSync(path.join(dist, "pi-antigravity-acp.mjs"), "utf8");
+    expect(entry).toContain(`"@agentclientprotocol/sdk":"${ACP_SDK_VERSION}"`);
+  });
+
   it("keeps the native SDK out of the Pi loader and usable outside the checkout", () => {
     const dist = path.dirname(resolveSupervisorEntry());
     const entry = fs.readFileSync(path.join(dist, "pi-antigravity-acp.mjs"));

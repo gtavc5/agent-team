@@ -41,7 +41,6 @@ export function piSessionConfig(config: AppConfig): PiRuntimeSessionConfig {
     piWebResearch: config.pi.web_research.enabled,
     piSubagents: {
       delegation: config.pi.subagents.delegation,
-      advertise: [...config.pi.subagents.advertise],
     },
     piPresetModels: [
       ...new Set(

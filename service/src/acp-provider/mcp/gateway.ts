@@ -36,16 +36,20 @@ export const EAGER_TOOLS: string[] = [
   "pi_query_history",
   "pi_list_projects",
   "pi_message_project",
-  "pi_bg_wait",
-  "pi_subagent_supervisor",
 ];
 
 // Classify from the actual Pi catalog, not the static eager candidates.
 const PRUNED_ALWAYS = new Set(["pi_read", "pi_edit", "pi_write"]);
 const PRUNED_NON_SUBAGENT = new Set(["pi_contact_supervisor"]);
 const FOLDED_SUBAGENT_ALL_ROLES = new Set([
-  "pi_bg_wait",
-  "pi_subagent_supervisor",
+  "pi_subagent_agents",
+  "pi_subagent_status",
+  "pi_subagent_steer",
+  "pi_subagent_resume",
+  "pi_subagent_stop",
+  "pi_subagent_wait",
+  "pi_subagent_reply",
+  "pi_subagent_workflow",
   "pi_schedule_message",
 ]);
 
