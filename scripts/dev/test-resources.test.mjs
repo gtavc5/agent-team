@@ -6,10 +6,11 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
 import {
-  browserWorkers,
+  localWorkers,
   runBudgetedTasks,
   runParallelChecks,
   unsignedGitEnv,
+  workerSlots,
 } from "./test-resources.mjs";
 
 test("a one-slot budget completes queued work after its reserved installer exits", async () => {
@@ -147,13 +148,10 @@ test("unsignedGitEnv disables GPG signing without clobbering existing GIT_CONFIG
   assert.equal(appended.GIT_CONFIG_VALUE_3, "false");
 });
 
-test("browserWorkers scales to 2 on 6-8 slot hosts and caps at 4", () => {
-  assert.equal(browserWorkers(1), 1);
-  assert.equal(browserWorkers(5), 1);
-  assert.equal(browserWorkers(6), 2);
-  assert.equal(browserWorkers(7), 2);
-  assert.equal(browserWorkers(8), 2);
-  assert.equal(browserWorkers(9), 3);
-  assert.equal(browserWorkers(12), 4);
-  assert.equal(browserWorkers(32), 4);
+test("local pools have two workers unless explicitly limited to one", () => {
+  assert.equal(localWorkers(1), 1);
+  assert.equal(localWorkers(2), 2);
+  assert.equal(localWorkers(8), 2);
+  for (const invalid of [0, -1, 1.5, NaN])
+    assert.throws(() => workerSlots(7, invalid), /positive integer/);
 });

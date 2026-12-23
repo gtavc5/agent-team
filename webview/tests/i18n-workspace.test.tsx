@@ -247,6 +247,7 @@ describe("QuotaPanel and quota helper localization", () => {
       <QuotaPanel
         now={NOW}
         connected
+        sidebarOpen={false}
         refresh={vi.fn()}
         quota={{
           refreshing: false,
@@ -265,28 +266,23 @@ describe("QuotaPanel and quota helper localization", () => {
       />,
     );
 
-    expect(screen.getByText("配额使用")).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "刷新" })).toBeNull();
+    expect(screen.getByRole("button", { name: "配额" })).toBeTruthy();
+    const popover = document.querySelector<HTMLElement>(".quota-popover")!;
+    expect(popover.querySelector<HTMLButtonElement>('button[aria-label="刷新配额"]')!.title).toBe(
+      "刷新配额",
+    );
+    expect(popover.querySelector("table.quota-details")!.getAttribute("aria-label")).toBe(
+      "剩余配额与重置时间",
+    );
 
-    const agyRow = screen.getByRole("button", { name: /Agy: Gemini/ });
-    expect(agyRow.textContent).not.toContain("已过期");
-    expect(agyRow.textContent).toContain("周 34%");
-    fireEvent.click(agyRow);
-    expect(screen.getByRole("button", { name: "刷新" }).title).toBe("刷新配额");
-    expect(screen.getByText(/每周:/)).toBeTruthy();
-    expect(screen.getByText("已用 34%")).toBeTruthy();
-    expect(screen.getByText(/重置于 /)).toBeTruthy();
-    expect(screen.getByText(/已过期，更新于16分钟前/)).toBeTruthy();
-
-    const codexRow = screen.getByRole("button", { name: /Codex/ });
-    fireEvent.click(codexRow);
-    expect(screen.getByText("不可用: 用量不可用")).toBeTruthy();
-    expect(screen.getAllByText("尚未获取").length).toBeGreaterThanOrEqual(1);
-
-    const setupRow = screen.getByRole("button", { name: /acp-2: Setup/ });
-    expect(setupRow.textContent).toContain("等待配置");
-    fireEvent.click(setupRow);
-    expect(screen.getByText(/等待显式完成 ACP 配置/)).toBeTruthy();
+    const agyGauge = screen.getByTitle("Agy: Gemini · 剩余 66%");
+    expect(agyGauge.textContent).toContain("66");
+    expect(agyGauge.textContent).not.toContain("已过期");
+    expect(popover.querySelector("small[title]")!.getAttribute("title")).toMatch(/^已过期，更新于/);
+    const text = popover.textContent ?? "";
+    expect(text).toContain("已过期");
+    expect(text).toContain("用量不可用");
+    expect(text).toContain("等待提供商配置");
   });
 });
 

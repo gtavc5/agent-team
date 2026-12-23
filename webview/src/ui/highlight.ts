@@ -1,4 +1,6 @@
-import type { Element, ElementContent, Root, RootContent } from "hast";
+import { toJsxRuntime } from "hast-util-to-jsx-runtime";
+import type { ReactNode } from "react";
+import { Fragment, jsx, jsxs } from "react/jsx-runtime";
 import { createLowlight } from "lowlight";
 import bash from "highlight.js/lib/languages/bash";
 import c from "highlight.js/lib/languages/c";
@@ -51,53 +53,15 @@ const lowlight = createLowlight({
   yaml,
 });
 
-function language(code: Element): string | null {
-  const classes = code.properties.className;
-  if (!Array.isArray(classes)) return null;
-  for (const cls of classes) {
-    const name = String(cls);
-    if (name.startsWith("language-")) return name.slice(9);
-  }
-  return null;
-}
+lowlight.registerAlias({
+  markdown: ["md", "mdx", "mkd", "mdown", "rmd"],
+  xml: ["html", "htm", "svg"],
+});
 
-function textOf(node: ElementContent): string {
-  if (node.type === "text") return node.value;
-  if (node.type === "element") return node.children.map(textOf).join("");
-  return "";
-}
-
-function highlightCode(code: Element): void {
-  const lang = language(code);
-  if (!lang) return;
-  const classes = code.properties.className as Array<string | number>;
-  classes.unshift("hljs");
-  if (!lowlight.registered(lang)) return;
-  const tree = lowlight.highlight(lang, code.children.map(textOf).join(""));
-  if (tree.children.length > 0) code.children = tree.children as ElementContent[];
-}
-
-function visit(node: Root | RootContent, parent: Root | Element | null): void {
-  if (node.type === "element") {
-    if (node.tagName === "code" && parent?.type === "element" && parent.tagName === "pre") {
-      highlightCode(node);
-      return;
-    }
-    for (const child of node.children) visit(child, node);
-  } else if (node.type === "root") {
-    for (const child of node.children) visit(child, node);
-  }
-}
-
-// Syntax highlighting for fenced code with a language, as rehype-highlight
-// does it: blocks without one stay untouched, unknown languages get the
-// code-block styling but no colours.
-export function rehypeCodeHighlight() {
-  return (tree: Root) => visit(tree, null);
-}
-
-// Highlighted tree for a whole file in the file viewer, or null when the
-// language is not one of those bundled.
-export function highlightTree(lang: string, code: string): Root | null {
-  return lowlight.registered(lang) ? lowlight.highlight(lang, code) : null;
+export function highlighted(lang: string, text: string): ReactNode {
+  const name = lang.toLowerCase();
+  if (!lowlight.registered(name)) return text;
+  const tree = lowlight.highlight(name, text);
+  // Its typings name the global JSX namespace React 19 no longer has.
+  return toJsxRuntime(tree, { Fragment, jsx, jsxs }) as ReactNode;
 }

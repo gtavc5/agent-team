@@ -1,7 +1,7 @@
 import { constants, zstdCompressSync, zstdDecompressSync } from "node:zlib";
 import { createHash } from "crypto";
 import type { DatabaseSync } from "node:sqlite";
-import { isRecord } from "../../../shared/ws-protocol";
+import { isRecord } from "../../../shared/ws-protocol.ts";
 import { openPrivateDatabase } from "../storage/layout.ts";
 import type { Message } from "./types";
 

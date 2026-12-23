@@ -67,7 +67,7 @@ it("traps Tab before passive effects and returns to the board opener", async () 
       const board = screen.getByRole("dialog", { name: "clice objectives" });
       expect(board.getAttribute("aria-modal")).toBe("true");
       expect(document.activeElement).toBe(board);
-      const last = screen.getByRole("button", { name: "Delete project" });
+      const last = screen.getByRole("button", { name: /^Dropped/ });
       last.focus();
       fireEvent.keyDown(last, { key: "Tab" });
       focusAfterEarlyTab = document.activeElement;

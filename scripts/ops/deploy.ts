@@ -7,6 +7,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import type { BlockingWorkspace, DeployTarget } from "../../service/src/server/deploy-control.ts";
 import { MISSING_AFSCTOOL, resolveAfsctool } from "../../service/src/storage/apfs-compress.ts";
 import { ensurePrivateDir, yaatLayout } from "../../service/src/storage/layout.ts";
+import { readUiRelease, uiReleaseDir } from "../../service/src/storage/ui-release.ts";
 import { dependencyPlan } from "./dependencies.ts";
 import { checkoutLayout } from "./paths.ts";
 import { runtime, type Runtime } from "./runtime.ts";
@@ -31,6 +32,7 @@ const RELEASE_ARTIFACTS = [
   "agy-acp-supervisor.mjs",
   "agy-mcp-stdio.mjs",
   "agy-hook.mjs",
+  "browser-bridge.mjs",
 ];
 
 export type DeployPhase =
@@ -327,6 +329,29 @@ async function withDeployLock<T>(repo: string, op: () => T | Promise<T>): Promis
   }
 }
 
+// Resolve the generation under the cutover lock, including the first transition
+// from dist. Publishing never acquires a server seal or waits for idle sessions.
+export function publishProductionUi<T>(repo: string, publish: (webDir: string) => T) {
+  const run = () => {
+    const { releasesDir: root } = checkoutLayout(repo);
+    checkInterrupted(root, false, readState(root, true));
+    const current = readPointer(root, "current");
+    if (!current && fs.lstatSync(path.join(root, "current"), { throwIfNoEntry: false }))
+      throw new Error("Invalid current release pointer");
+    const dir = current ? path.join(root, current) : path.join(repo, "dist");
+    if (
+      (current || fs.existsSync(path.join(dir, "server.js"))) &&
+      !fs.existsSync(path.join(dir, "ui-release-v1"))
+    )
+      throw new Error(
+        "This server predates UI publishing. Build or deploy the updated server first.",
+      );
+    return publish(path.join(dir, "webview"));
+  };
+  // Windows supports standalone dist builds only.
+  return process.platform === "win32" ? Promise.resolve(run()) : withDeployLock(repo, run);
+}
+
 async function acquireLock<T>(repo: string, root: string, force: boolean, op: () => Promise<T>) {
   for (let attempt = 0; ; attempt++) {
     try {
@@ -364,7 +389,11 @@ async function verifyBooted(
 ): Promise<ServerIdentity> {
   const until = now() + (Number(process.env.YAAT_DEPLOY_HEALTH_WAIT_SEC) || 15) * 1000;
   const expected: DeployTarget = { ...targetIdentity(unit), releaseId: release };
-  const manifest = fs.readFileSync(path.join(root, release, "webview/manifest.webmanifest"));
+  const webDir = path.join(root, release, "webview");
+  const ui = readUiRelease(webDir);
+  const manifest = fs.readFileSync(
+    path.join(ui ? uiReleaseDir(webDir, ui.buildId) : webDir, "manifest.webmanifest"),
+  );
   let lastError = "Health verification timed out";
   do {
     try {
@@ -856,7 +885,10 @@ export async function runDeploy(
           const dist = path.join(unit.repo, "dist");
           if (!fs.existsSync(path.join(dist, "server.js")))
             throw new Error(`Legacy ${dist}/server.js not found; run npm run build first`);
-          fs.cpSync(dist, path.join(root, prior), { recursive: true });
+          fs.cpSync(dist, path.join(root, prior), {
+            recursive: true,
+            filter: (src) => src !== path.join(dist, "webview-preview"),
+          });
         }
       }
 

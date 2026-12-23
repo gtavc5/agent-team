@@ -29,10 +29,10 @@ export function extractMentionName(text: string): string | null {
 }
 
 export function findMentionedAgent(text: string, agents: AgentInfo[]): AgentInfo | null {
-  const name = extractMentionName(text);
-  if (!name) return null;
-  if (isAllMention(name)) return getDefaultAgent(agents);
-  return agents.find((a) => a.name === name || a.id === name) ?? null;
+  const { firstExplicit, first } = parseRoomTargets(text, agents);
+  if (firstExplicit) return firstExplicit;
+  if (first && isAllMention(first)) return getDefaultAgent(agents);
+  return null;
 }
 
 export function getDefaultAgent(agents: AgentInfo[]): AgentInfo | null {

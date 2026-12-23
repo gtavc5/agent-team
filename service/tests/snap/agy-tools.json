@@ -1,0 +1,258 @@
+{
+  "source": "Upstream 8e08ba7 agy/{turn,lazy-mcp,search-web,interrupt}.jsonl session/update excerpts. Paths rebased to relative test files. Search transcript shape checked against a private GENERIC step, body from upstream agy-session.test.ts.",
+  "updates": [
+    {
+      "sessionUpdate": "tool_call",
+      "toolCallId": "call_3498320946430366474",
+      "name": "write_file",
+      "args": {
+        "Content": "hello\n",
+        "Path": "notes.txt"
+      },
+      "status": "in_progress",
+      "kind": "edit",
+      "title": "File notes.txt",
+      "locations": [
+        {
+          "path": "notes.txt"
+        }
+      ],
+      "rawInput": {
+        "Content": "hello\n",
+        "Path": "notes.txt"
+      }
+    },
+    {
+      "sessionUpdate": "tool_call_update",
+      "toolCallId": "call_3498320946430366474",
+      "name": "write_file",
+      "args": {
+        "Content": "hello\n",
+        "Path": "notes.txt"
+      },
+      "status": "completed",
+      "kind": "edit",
+      "title": "File notes.txt",
+      "locations": [
+        {
+          "path": "notes.txt"
+        }
+      ],
+      "rawInput": {
+        "Content": "hello\n",
+        "Path": "notes.txt"
+      },
+      "rawOutput": {},
+      "content": [
+        {
+          "type": "diff",
+          "path": "notes.txt",
+          "newText": "hello\n"
+        }
+      ]
+    },
+    {
+      "sessionUpdate": "tool_call",
+      "toolCallId": "call_4845443393527570146",
+      "name": "read_file",
+      "args": {
+        "Path": "notes.txt"
+      },
+      "status": "in_progress",
+      "kind": "read",
+      "title": "File notes.txt",
+      "locations": [
+        {
+          "path": "notes.txt"
+        }
+      ],
+      "rawInput": {
+        "Path": "notes.txt"
+      }
+    },
+    {
+      "sessionUpdate": "tool_call_update",
+      "toolCallId": "call_4845443393527570146",
+      "name": "read_file",
+      "args": {
+        "Path": "notes.txt"
+      },
+      "status": "completed",
+      "kind": "read",
+      "title": "File notes.txt",
+      "locations": [
+        {
+          "path": "notes.txt"
+        }
+      ],
+      "rawInput": {
+        "Path": "notes.txt"
+      },
+      "rawOutput": "Showing lines 1-3 of 3\n1: alpha\n2: beta\n3: gamma",
+      "content": [
+        {
+          "type": "content",
+          "content": {
+            "type": "text",
+            "text": "Showing lines 1-3 of 3\n1: alpha\n2: beta\n3: gamma"
+          }
+        }
+      ]
+    },
+    {
+      "sessionUpdate": "tool_call",
+      "toolCallId": "call_11877815345094467191",
+      "name": "edit_file",
+      "args": {
+        "Edits": [
+          {
+            "Replacement": "ALPHA",
+            "Target": "alpha"
+          },
+          {
+            "Replacement": "GAMMA",
+            "Target": "gamma"
+          }
+        ],
+        "Path": "notes.txt"
+      },
+      "status": "in_progress",
+      "kind": "edit",
+      "title": "File notes.txt",
+      "locations": [
+        {
+          "path": "notes.txt"
+        }
+      ],
+      "rawInput": {
+        "Edits": [
+          {
+            "Replacement": "ALPHA",
+            "Target": "alpha"
+          },
+          {
+            "Replacement": "GAMMA",
+            "Target": "gamma"
+          }
+        ],
+        "Path": "notes.txt"
+      }
+    },
+    {
+      "sessionUpdate": "tool_call_update",
+      "toolCallId": "call_11877815345094467191",
+      "name": "edit_file",
+      "args": {
+        "Edits": [
+          {
+            "Replacement": "ALPHA",
+            "Target": "alpha"
+          },
+          {
+            "Replacement": "GAMMA",
+            "Target": "gamma"
+          }
+        ],
+        "Path": "notes.txt"
+      },
+      "status": "completed",
+      "kind": "edit",
+      "title": "File notes.txt",
+      "locations": [
+        {
+          "path": "notes.txt"
+        }
+      ],
+      "rawInput": {
+        "Edits": [
+          {
+            "Replacement": "ALPHA",
+            "Target": "alpha"
+          },
+          {
+            "Replacement": "GAMMA",
+            "Target": "gamma"
+          }
+        ],
+        "Path": "notes.txt"
+      },
+      "rawOutput": {},
+      "content": [
+        {
+          "type": "diff",
+          "path": "notes.txt",
+          "newText": "ALPHA\nbeta\nGAMMA\n",
+          "oldText": "alpha\nbeta\ngamma\n"
+        }
+      ]
+    },
+    {
+      "sessionUpdate": "tool_call",
+      "toolCallId": "call_2149224499967177411",
+      "name": "search_web",
+      "args": {
+        "query": "RFC 9110 HTTP Semantics status code 418"
+      },
+      "status": "in_progress",
+      "kind": "search",
+      "title": "\"RFC 9110 HTTP Semantics status code 418\" on Web",
+      "rawInput": {
+        "query": "RFC 9110 HTTP Semantics status code 418"
+      }
+    },
+    {
+      "sessionUpdate": "tool_call_update",
+      "toolCallId": "call_2149224499967177411",
+      "name": "search_web",
+      "args": {
+        "query": "RFC 9110 HTTP Semantics status code 418"
+      },
+      "status": "completed",
+      "kind": "search",
+      "title": "\"RFC 9110 HTTP Semantics status code 418\" on Web",
+      "rawInput": {
+        "query": "RFC 9110 HTTP Semantics status code 418"
+      }
+    },
+    {
+      "sessionUpdate": "tool_call",
+      "toolCallId": "call_52592626626355319",
+      "name": "mcp_panel_run",
+      "args": {
+        "command": "sleep 30 && echo late",
+        "description": "Sleep 30 seconds and echo late",
+        "toolSummary": "Delayed echo execution",
+        "wait_seconds": 45
+      },
+      "status": "in_progress",
+      "kind": "other",
+      "title": "Run mcp_panel_run",
+      "rawInput": {
+        "command": "sleep 30 && echo late",
+        "description": "Sleep 30 seconds and echo late",
+        "toolSummary": "Delayed echo execution",
+        "wait_seconds": 45
+      }
+    },
+    {
+      "sessionUpdate": "tool_call_update",
+      "toolCallId": "call_52592626626355319",
+      "name": "mcp_panel_run",
+      "args": {
+        "command": "sleep 30 && echo late",
+        "description": "Sleep 30 seconds and echo late",
+        "toolSummary": "Delayed echo execution",
+        "wait_seconds": 45
+      },
+      "status": "failed",
+      "kind": "other",
+      "title": "Run mcp_panel_run",
+      "rawInput": {
+        "command": "sleep 30 && echo late",
+        "description": "Sleep 30 seconds and echo late",
+        "toolSummary": "Delayed echo execution",
+        "wait_seconds": 45
+      }
+    }
+  ]
+}

@@ -61,12 +61,11 @@
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
     padding: 10px 12px;
-    padding-inline-end: var(--code-copy-end, 12px);
     overflow-x: auto;
     font-size: 12px;
     line-height: 1.5;
   }
-  & :is(pre, .code-block):not(:where(.code-block > pre)) {
+  & :is(pre, .code-block):not(:where(.code-block > pre, .code-card > pre)) {
     margin: 8px 0;
   }
   & blockquote {
@@ -137,6 +136,12 @@ code code,
 }
 
 /* Shared single-cell grid overlays sticky actions without scrolling them sideways. */
+:is(.code-block, .event-summary-line) {
+  --code-action-width: 27px;
+  @media (hover: none) {
+    --code-action-width: 28px;
+  }
+}
 .code-block {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -159,7 +164,7 @@ code code,
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 27px;
+  width: var(--code-action-width);
   height: 22px;
   padding: 1px 4px;
   background: var(--bg-elevated);
@@ -241,10 +246,22 @@ span.katex-display {
   .code-block {
     --code-copy-inset: 9px;
     --code-copy-end: 42px;
+    & > pre::before {
+      content: "";
+      float: right;
+      width: var(--code-copy-end);
+      height: 1lh;
+    }
+  }
+  /* Wrapped tool output scrolls vertically beneath the stationary action. */
+  .event-content .code-block > pre {
+    padding-inline-end: var(--code-copy-end);
+    &::before {
+      content: none;
+    }
   }
   :is(.code-block, .event-summary-line) .copy-btn {
     opacity: 1;
-    width: 28px;
     & .icon {
       width: 16px;
       height: 16px;
@@ -279,4 +296,122 @@ span.katex-display {
     padding: 10px 0;
     margin: -8px 0;
   }
+}
+
+.code-card {
+  margin: 8px 0;
+  min-width: 0;
+  border: 1px solid var(--glass-divider);
+  border-radius: var(--radius-sm);
+  & > pre {
+    margin: 0;
+    border: none;
+    border-top-left-radius: 0;
+    border-top-right-radius: 0;
+  }
+}
+
+.code-card-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 6px 4px 10px;
+  border-bottom: 1px solid var(--glass-divider);
+  background: var(--glass-well);
+  color: var(--text-secondary);
+  font-size: var(--fs-meta);
+  user-select: none;
+  & .code-card-label {
+    flex: 1 1 auto;
+    margin-right: auto;
+  }
+  & .segmented > button {
+    padding-inline: 7px;
+  }
+  & .copy-btn {
+    display: grid;
+    place-items: center;
+    min-width: 28px;
+    @media (hover: none) {
+      min-width: 32px;
+    }
+    border-radius: var(--radius-sm);
+    &:hover {
+      color: var(--text-primary);
+      background: var(--bg-active);
+    }
+  }
+  & > button {
+    min-height: 28px;
+    white-space: nowrap;
+    @media (hover: none) {
+      position: relative;
+      min-height: 32px;
+      /* Fills the 40px bar (4px padding top/bottom) without spilling into message or code content. */
+      &::after {
+        content: "";
+        position: absolute;
+        inset: -4px 0;
+      }
+    }
+    &[aria-pressed="true"] {
+      color: var(--warning);
+      background: var(--warning-soft);
+    }
+  }
+}
+.md-card-preview {
+  padding: 10px 12px;
+  & > :first-child {
+    margin-top: 0;
+  }
+  & > :last-child {
+    margin-bottom: 0;
+  }
+}
+.message-content blockquote.md-alert {
+  --alert-accent: var(--accent-text);
+  border-left: 3px solid var(--alert-accent);
+  padding: 6px 12px;
+  margin: 10px 0;
+  background: color-mix(in srgb, var(--alert-accent) 7%, transparent);
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  color: var(--text-primary);
+}
+.message-content blockquote.md-alert-tip {
+  --alert-accent: var(--success);
+}
+.message-content blockquote.md-alert-important,
+.message-content blockquote.md-alert-warning {
+  --alert-accent: var(--warning);
+}
+.message-content blockquote.md-alert-caution {
+  --alert-accent: var(--error);
+}
+.message-content .md-alert-title {
+  margin: 0 0 4px;
+  font-weight: 600;
+  font-size: 0.92em;
+  color: var(--alert-accent);
+}
+
+/* GFM Footnotes */
+.message-content .footnotes {
+  margin-top: 24px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-strong);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.message-content .footnotes ol {
+  padding-left: 20px;
+}
+.message-content .footnotes .sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
 }

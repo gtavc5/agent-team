@@ -37,7 +37,7 @@ export function messageSegments(body: string, detailEvents: StreamEvent[], strea
       last = e.contentOffset ?? last;
       resolved.set(e, (taskId ? startOffsets.get(taskId) : undefined) ?? last);
     }
-    // ACP reports background tool activity as thinking while the same Markdown block streams.
+    // ACP can report background tools while the same Markdown block streams.
     // Keep it with the next step boundary (or the tail), preserving event order and Markdown.
     let boundary = body.length;
     for (let i = detailEvents.length - 1; i >= 0; i--) {

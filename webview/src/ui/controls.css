@@ -1,6 +1,84 @@
 @layer primitives {
+  .goal-mark {
+    border-inline-start: 2px solid var(--goal-accent);
+    padding-inline-start: var(--space-2);
+  }
+  :is([popover="auto"], [popover="manual"][data-popover-surface]) {
+    background: var(--overlay-fill);
+    backdrop-filter: var(--overlay-filter);
+    border: var(--overlay-edge);
+    box-shadow: var(--island-shadow);
+    border-radius: var(--popup-radius);
+    padding: var(--popup-inset);
+    opacity: 0;
+    transform: translateY(-6px) scale(0.97);
+    transition:
+      opacity var(--motion-dismiss) var(--ease-exit),
+      transform var(--motion-dismiss) var(--ease-exit),
+      display var(--motion-dismiss) allow-discrete,
+      overlay var(--motion-dismiss) allow-discrete;
+    &:popover-open {
+      opacity: 1;
+      transform: none;
+      transition-duration: var(--motion-popup);
+      transition-timing-function: var(--ease-out);
+      @starting-style {
+        opacity: 0;
+        transform: translateY(-6px) scale(0.97);
+      }
+    }
+  }
   .tnum {
     font-variant-numeric: tabular-nums;
+  }
+  .rolling-text {
+    position: relative;
+    display: inline-flex;
+    align-items: baseline;
+  }
+  .rolling-text.is-rolling .rolling-text-value {
+    opacity: 0;
+  }
+  .rolling-text-overlay {
+    position: absolute;
+    inset: 0;
+    display: inline-flex;
+    align-items: baseline;
+    overflow: hidden;
+    pointer-events: none;
+    user-select: none;
+  }
+  .rolling-text-column {
+    display: inline-block;
+    height: 1.2em;
+    line-height: 1.2em;
+    overflow: hidden;
+  }
+  .rolling-text-stack {
+    display: flex;
+    flex-direction: column;
+    animation: rolling-text-in var(--motion-std) var(--ease-out) both;
+  }
+  .rolling-text-stack > span {
+    display: block;
+    height: 1.2em;
+    line-height: 1.2em;
+  }
+  @keyframes rolling-text-in {
+    from {
+      transform: translateY(0);
+    }
+    to {
+      transform: translateY(-75%);
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .rolling-text.is-rolling .rolling-text-value {
+      opacity: 1;
+    }
+    .rolling-text-overlay {
+      display: none;
+    }
   }
   .meter {
     display: flex;
@@ -43,7 +121,13 @@
         font-weight: 600;
       }
       @media (max-width: 768px), (max-height: 500px) {
-        min-height: var(--hit-control);
+        min-height: 34px;
+        /* Bounded by overflow-x: auto on .segmented, which clips taller hit areas. */
+        &::after {
+          content: "";
+          position: absolute;
+          inset: -2px 0;
+        }
       }
     }
     &:not(.has-thumb) > button[aria-pressed="true"] {
@@ -119,26 +203,48 @@
       outline-color: currentColor;
     }
   }
-  .btn-inline {
-    color: var(--text-muted);
+  .btn-inline,
+  .btn-ghost {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    border: 1px solid var(--border-strong);
+    background: var(--bg-tertiary);
+    color: var(--text-primary);
     font-size: var(--fs-meta);
-    padding: 1px 6px;
-    @media (hover: hover) {
-      &:hover:not(:disabled) {
+    font-weight: 500;
+    line-height: 1.4;
+    min-height: 22px;
+    padding: 1px 7px;
+    /* A sibling text node is invisible to structural selectors. Opt in at the call site. */
+    &.icon-btn {
+      padding: 0;
+      min-width: 22px;
+    }
+    &:is(.icon-btn, .btn-quiet) {
+      color: var(--text-muted);
+      background: transparent;
+      border-color: transparent;
+      font-weight: 400;
+    }
+    &:hover:not(:disabled, [aria-expanded="true"], [aria-pressed="true"]) {
+      color: var(--text-strong);
+      background: var(--bg-hover);
+      border-color: var(--text-muted);
+      &:is(.icon-btn, .btn-quiet) {
         color: var(--text-primary);
-        background: var(--bg-hover);
+        border-color: transparent;
       }
+    }
+    &:is([aria-expanded="true"], [aria-pressed="true"]) {
+      color: var(--accent-text);
+      background: var(--accent-soft);
+      border-color: color-mix(in srgb, var(--accent) 42%, var(--border-strong));
     }
   }
   .btn-ghost {
-    border: 1px solid var(--border-strong);
-    color: var(--text-secondary);
-    font-size: var(--fs-meta);
     padding: 2px 9px;
-    &:hover:not(:disabled) {
-      color: var(--text-primary);
-      border-color: var(--text-muted);
-    }
   }
   .sealed-badge {
     flex-shrink: 0;

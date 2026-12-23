@@ -104,7 +104,7 @@ it("advertises managed agents below user definitions, without changing host sett
     scout: { model: "openai-codex/gpt-6.3-astra", thinking: "low" },
     worker: { model: "openai-codex/gpt-6.2-sol", thinking: "medium" },
     reviewer: { model: "deepseek/deepseek-flash", thinking: "high" },
-    researcher: { model: "antigravity-acp/gemini-4-hydrogen", thinking: "xhigh" },
+    researcher: { model: "antigravity-acp/gemini-helium", thinking: "xhigh" },
   };
   const allPresets = Object.values(presetDefaults).map(({ model }) => model);
   const prepare = (piWebResearch?: boolean | "auto", piPresetModels?: string[]) => {
@@ -120,7 +120,7 @@ it("advertises managed agents below user definitions, without changing host sett
   };
   const subagents = { ...host.subagents, agentOverrides: baseOverrides };
   expect(prepare().subagents).toEqual(subagents);
-  expect(prepare(true, ["google-ai-ultra/gemini-4-hydrogen"]).subagents.agentOverrides).toEqual(
+  expect(prepare(true, ["other-provider/gemini-helium"]).subagents.agentOverrides).toEqual(
     baseOverrides,
   );
   const dir = fs.realpathSync(path.resolve(__dirname, "../../../dist/managed-agents"));
@@ -139,6 +139,7 @@ it("advertises managed agents below user definitions, without changing host sett
     },
     packages: [],
     defaultProjectTrust: "always",
+    skills: [expect.stringContaining("agent-browser")],
   };
   expect(prepare(true, allPresets)).toEqual(enabled);
   vi.stubEnv("DEEPSEEK_API_KEY", "available");
@@ -308,6 +309,33 @@ it.runIf(process.platform === "win32")(
   },
 );
 
+it("resolves exactly one browser skill and gives the host priority over instance and bundled copies", async () => {
+  const root = testDirectory("pi-browser-");
+  vi.stubEnv("HOME", root);
+  const source = path.join(root, "agent");
+  const cwd = path.join(root, "repo");
+  fs.mkdirSync(cwd);
+  const load = async () => {
+    const { piAgentDir } = prepareControlledPiAgentHome({}, root, source);
+    const loader = new DefaultResourceLoader({ cwd, agentDir: piAgentDir });
+    await loader.reload();
+    const matches = loader.getSkills().skills.filter((s) => s.name === "agent-browser");
+    expect(matches).toHaveLength(1);
+    return matches[0].description;
+  };
+  expect(await load()).toBeTruthy();
+  for (const [file, description] of [
+    [path.join(root, ".agents/skills/agent-browser/SKILL.md"), "User"],
+    [path.join(yaatLayout(root).piHomeDir, "skills/agent-browser/SKILL.md"), "Local"],
+    [path.join(source, "skills/agent-browser.md"), "Flat"],
+    [path.join(source, "skills/agent-browser/SKILL.md"), "Host"],
+  ]) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, `---\nname: agent-browser\ndescription: ${description}\n---\n`);
+    expect(await load()).toBe(description);
+  }
+});
+
 it("preserves existing managed skills and override when the host has both", () => {
   const root = testDirectory("pi-agent-home-");
   const source = path.join(root, "agent");
@@ -430,6 +458,7 @@ it("deduplicates unchanged settings.json writes and rewrites on content, mode, o
     enabledModels: ["m1"],
     subagents: { agentOverrides: { ...defaultAdvertisedAgents, ...disabledCliAgents } },
     defaultProjectTrust: "always",
+    skills: [expect.stringContaining("agent-browser")],
     packages: [],
   });
   if (process.platform !== "win32") expect(fs.lstatSync(settingsPath).mode & 0o777).toBe(0o600);
@@ -459,6 +488,7 @@ it("deduplicates unchanged settings.json writes and rewrites on content, mode, o
     enabledModels: ["m2"],
     subagents: { agentOverrides: { ...defaultAdvertisedAgents, ...disabledCliAgents } },
     defaultProjectTrust: "always",
+    skills: [expect.stringContaining("agent-browser")],
     packages: [],
   });
 
@@ -523,6 +553,7 @@ it("syncs dynamic subagent tool descriptions and pi-subagents skill filter with 
     return loader
       .getSkills()
       .skills.map((s) => s.name)
+      .filter((name) => name !== "agent-browser")
       .sort();
   };
 

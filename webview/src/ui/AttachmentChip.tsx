@@ -29,9 +29,10 @@ export function AttachmentChip({
       )}
       {onRemove && (
         <button
-          className="btn-inline attachment-chip-remove"
+          className="btn-inline icon-btn attachment-chip-remove"
           type="button"
           aria-label={`Remove ${name}`}
+          title={`Remove ${name}`}
           onClick={onRemove}
         >
           <Icon name="close" />

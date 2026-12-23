@@ -1,3 +1,4 @@
+import type { ModelOption } from "../../../src/config/presets";
 import { onTestFinished, vi } from "vitest";
 import { Server } from "../../../src/server/server";
 import { frameOfType, type Frame } from "./workspace-test-frames";
@@ -87,11 +88,17 @@ export async function connectClient(port: number, cookie?: string) {
   return { socket, frames, send, all, next, init };
 }
 
-export async function startSeededServer(base: string, web = base) {
+export async function startSeededServer(
+  base: string,
+  web = base,
+  models: readonly ModelOption[] = [],
+) {
   isolateHome(base);
   const server = new Server(0, base, web);
   try {
     const port = await server.listening;
+    // Vitest forbids launching the Codex app-server. Seed offline options before init.
+    if (models.length) server["catalog"].models.push(...models);
     const client = await connectClient(port);
     const stop = async () => {
       client.socket.terminate();
@@ -102,4 +109,16 @@ export async function startSeededServer(base: string, web = base) {
     await server.close();
     throw error;
   }
+}
+
+// Panel tools belong to the session, not the UI socket. Keep that binding
+// here so tests can observe dispatch through ordinary client frames.
+export function seededLeadTool(server: Server, workspaceId: string) {
+  const projects = server["projects"];
+  const { tools } = projects.toolsFor(server["registry"].root(workspaceId)!);
+  return (name: string, args: Record<string, unknown>) => {
+    // Keep a real worker queued until teardown, without launching a model turn.
+    if (name === "start_session") projects.takeStartSlot();
+    return tools.find((tool) => tool.name === name)!.handler(args);
+  };
 }

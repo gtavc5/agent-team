@@ -3,7 +3,6 @@
 import { describe, it, expect, vi } from "vitest";
 import { render, fireEvent } from "@testing-library/react";
 import { MessageItem, SessionLinkContext } from "../src/chat/messages";
-import { chipClassFor, chipLabelFor } from "../src/chat/toolPresentation";
 import { formatScheduleTime } from "../src/composer/scheduleTime";
 import type { Message, StreamEvent } from "../src/domain/client";
 
@@ -73,19 +72,6 @@ describe("the panel's actions in a reply", () => {
     expect(actions[0].querySelector(".action-result")!.textContent).toContain(
       "Started session ws-17-abc",
     );
-  });
-
-  it("shows the archive action and links to its session", () => {
-    const open = vi.fn();
-    const archive = call("manage_session", "**manage_session** archive `ws-9`", {
-      toolResult: 'Archived "worker".',
-    });
-    const { container } = render(
-      <MessageItem msg={{ ...msg, events: [archive] }} agents={[]} onOpenWorkspace={open} />,
-    );
-    expect(container.querySelector(".banner-label")?.textContent).toBe("Archived");
-    fireEvent.click(container.querySelector(".action-target")!);
-    expect(open).toHaveBeenCalledWith("ws-9");
   });
 
   it("name sessions as they are called now, from a history page too", () => {
@@ -214,7 +200,7 @@ describe("the panel's actions in a reply", () => {
       "Schedule time must be in the future",
     );
 
-    // Non-create actions remain compact steps with the purple .chip-schedule chip.
+    // Non-create actions remain compact steps with a distinct schedule chip.
     const stepBox = container.querySelector<HTMLElement>(".step-group")!;
     const miniChip = stepBox.querySelector<HTMLElement>(".chip-schedule")!;
     expect(miniChip.textContent).toBe("⏰ Schedule");
@@ -261,38 +247,5 @@ describe("the panel's actions in a reply", () => {
     );
     fireEvent.click(snapBanners[1].querySelector(".banner-toggle")!);
     expect(load).toHaveBeenCalledWith("m1");
-  });
-
-  it("keeps historical ScheduleWakeup, CronCreate, CronDelete, and schedule notices intact", () => {
-    expect(chipClassFor("ScheduleWakeup", "tool_use")).toBe("chip-schedule");
-    expect(chipClassFor("CronCreate", "tool_use")).toBe("chip-schedule");
-    expect(chipClassFor("CronDelete", "tool_use")).toBe("chip-schedule");
-    expect(chipLabelFor("ScheduleWakeup")).toBe("⏰ Wake-up");
-
-    const { container } = render(
-      <MessageItem
-        msg={{
-          ...msg,
-          events: [
-            {
-              kind: "tool_use",
-              toolName: "ScheduleWakeup",
-              toolUseId: "t-wake",
-              content: "**ScheduleWakeup** in 8m — watching CI\n\n> check the CI run",
-            },
-            {
-              kind: "notice",
-              level: "schedule",
-              content: "in 8m — watching CI\n\n> check the CI run",
-            },
-          ],
-        }}
-        agents={[]}
-      />,
-    );
-    expect(container.querySelector(".step-group .chip-schedule")?.textContent).toBe("⏰ Wake-up");
-    expect(container.querySelector(".banner-schedule .banner-label")?.textContent).toBe(
-      "Scheduled",
-    );
   });
 });

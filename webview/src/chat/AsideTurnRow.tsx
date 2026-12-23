@@ -1,3 +1,4 @@
+import { exitPopup } from "../ui/useExitMotion";
 import { Icon } from "../ui/Icon";
 import { useContext } from "react";
 import {
@@ -25,7 +26,7 @@ import { LocalDayContext, parseLocalDayKey } from "./localDay";
 import { CopyButton } from "../ui/CopyButton";
 import { MdBlock, StreamingMdBlock } from "./markdown";
 import { messageSegments } from "./messageSegments";
-import { renderMentionContent } from "./messages";
+import { MessageAttachments, renderMentionContent } from "./messages";
 import { TranscriptChoiceScope } from "./transcriptChoices";
 
 const COPYABLE_STATUSES = new Set(["done", "error", "outcome_unknown"]);
@@ -156,6 +157,7 @@ export function AsideTurnRow({
               onJumpToWorkspaceMessage={onJumpToWorkspaceMessage}
             />
           )}
+          <MessageAttachments msg={msg} />
           {msg.content && (
             <div className="aside-turn-content message-content" onCopy={copySelectionAsMarkdown}>
               {renderMentionContent(msg.content, aside.agents)}
@@ -197,6 +199,7 @@ export function AsideTurnRow({
 
   const menuEl = (align: "left" | "right") => (
     <div
+      ref={exitPopup}
       className={`aside-advisor-menu${align === "left" ? " left-aligned" : ""}`}
       role="menu"
       aria-label={`${advisor?.name ?? "Advisor"} actions`}
@@ -283,7 +286,7 @@ export function AsideTurnRow({
               {streaming && advisor && (
                 <button
                   type="button"
-                  className="btn-inline aside-stop-btn"
+                  className="btn-inline icon-btn aside-stop-btn"
                   aria-label={`Stop ${advisor.name}`}
                   title={`Stop ${advisor.name}`}
                   onClick={(e) => {
@@ -299,7 +302,7 @@ export function AsideTurnRow({
                   {segments.length > 0 && (
                     <button
                       type="button"
-                      className="btn-quote"
+                      className="btn-inline icon-btn btn-quote"
                       aria-label="Quote this reply"
                       title="Quote this reply"
                       onClick={(e) => {
@@ -307,17 +310,22 @@ export function AsideTurnRow({
                         onQuoteSingle(aside, prose === body ? msg : { ...msg, content: prose });
                       }}
                     >
-                      ↩
+                      <Icon name="quote" />
                     </button>
                   )}
                   {COPYABLE_STATUSES.has(msg.status) && prose.trim() && (
-                    <CopyButton className="btn-copy-message" label="Copy" text={() => prose} />
+                    <CopyButton
+                      className="btn-inline icon-btn btn-copy-message"
+                      label="Copy"
+                      text={() => prose}
+                    />
                   )}
                   <div className="aside-advisor-menu-wrap">
                     <button
                       type="button"
-                      className="btn-inline aside-turn-more"
+                      className="btn-inline icon-btn aside-turn-more"
                       aria-label={`More actions for ${advisor?.name ?? "Advisor"}`}
+                      title={`More actions for ${advisor?.name ?? "Advisor"}`}
                       aria-haspopup="menu"
                       aria-expanded={menuOpen === "right"}
                       onClick={(e) => {
@@ -325,7 +333,7 @@ export function AsideTurnRow({
                         onToggleMenu(msg.id, "right");
                       }}
                     >
-                      ⋯
+                      <Icon name="pending" />
                     </button>
                     {menuOpen === "right" && menuEl("right")}
                   </div>

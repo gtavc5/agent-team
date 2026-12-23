@@ -59,39 +59,9 @@ export const get = <T extends HTMLElement = HTMLElement>(
   root: ParentNode = document,
 ) => root.querySelector<T>(selector)!;
 
-export const styleOf = (element: Element) => getComputedStyle(element);
 export const hover = (element: Element) => page.elementLocator(element).hover();
 export const box = (target: Element | string) =>
   (typeof target === "string" ? get(target) : target).getBoundingClientRect();
-export const centerY = ({ top, bottom }: DOMRect) => (top + bottom) / 2;
-export function bounds(element: Element | string) {
-  const { x, y, width, height } = box(element);
-  return { x, y, width, height };
-}
-
-export function expectInViewport(element: Element, slack = 0) {
-  const { left, right, top, bottom } = box(element);
-  expect(Math.min(left, top)).toBeGreaterThanOrEqual(-slack);
-  expect(right).toBeLessThanOrEqual(innerWidth + slack);
-  expect(bottom).toBeLessThanOrEqual(innerHeight + slack);
-}
-
-export function expectNoHorizontalOverflow(slack: number, ...regions: Element[]) {
-  for (const region of regions) {
-    expect(region.scrollWidth, region.className).toBeLessThanOrEqual(region.clientWidth + slack);
-  }
-}
-export const centerX = ({ left, right }: DOMRect) => (left + right) / 2;
-export const hits = (element: Element, rect = box(element), dx = 0, dy = 0) =>
-  element.contains(document.elementFromPoint(centerX(rect) + dx, centerY(rect) + dy));
-
-export function expectTouchCorners(element: Element, width: number, height: number) {
-  const mark = box(element);
-  const dx = width / 2 - 0.25;
-  const dy = height / 2 - 0.25;
-  for (const x of [-dx, dx])
-    for (const y of [-dy, dy]) expect(hits(element, mark, x, y)).toBe(true);
-}
 
 export function contentsRange(node: Node) {
   const range = document.createRange();
@@ -99,16 +69,12 @@ export function contentsRange(node: Node) {
   return range;
 }
 
-export const themes = ["light", "dark"] as const;
-export const useTheme = (theme: string) => (document.documentElement.dataset.theme = theme);
+const centerX = ({ left, right }: DOMRect) => (left + right) / 2;
+const centerY = ({ top, bottom }: DOMRect) => (top + bottom) / 2;
+const hits = (element: Element, rect: DOMRect) =>
+  element.contains(document.elementFromPoint(centerX(rect), centerY(rect)));
 
-export async function tapCenter(element: Element, checkHit = false, session = cdp()) {
-  const rect = box(element);
-  if (checkHit) expect(hits(element, rect)).toBe(true);
-  await tapPoint({ x: centerX(rect), y: centerY(rect) }, session);
-}
-
-export async function tapPoint(point: { x: number; y: number }, session = cdp()) {
+async function tapPoint(point: { x: number; y: number }, session = cdp()) {
   // The runner scales the test iframe; CDP takes outer viewport coordinates.
   const frame = window.frameElement!.getBoundingClientRect();
   await session.send("Input.dispatchTouchEvent", {
@@ -121,6 +87,12 @@ export async function tapPoint(point: { x: number; y: number }, session = cdp())
     ],
   });
   await session.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+}
+
+export async function tapCenter(element: Element, checkHit = false, session = cdp()) {
+  const rect = box(element);
+  if (checkHit) expect(hits(element, rect)).toBe(true);
+  await tapPoint({ x: centerX(rect), y: centerY(rect) }, session);
 }
 
 export async function emulateTouch(enabled: boolean, session = cdp()) {
@@ -157,7 +129,3 @@ export async function emulateTouch(enabled: boolean, session = cdp()) {
     y: -1,
   });
 }
-export const emulateMotion = (motion?: string) =>
-  cdp().send("Emulation.setEmulatedMedia", {
-    features: motion ? [{ name: "prefers-reduced-motion", value: motion }] : [],
-  });

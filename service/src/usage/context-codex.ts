@@ -108,6 +108,7 @@ function summarize(steps: Step[], compactionCount = 0) {
 // Keep only the requested body. Previews and indices also need an upper bound
 // for files containing millions of tiny records within the byte budget.
 const MAX_ITEMS = 10_000;
+const MAX_CALL_INPUT = 4096;
 const MAX_STEPS = 50_000;
 const sanitized = (text: string) =>
   text.replace(/data:image\/[^,\s]+;base64,[\w+/=-]+/gi, "[image]");
@@ -263,6 +264,18 @@ class Timing {
   }
 }
 
+interface ToolCall {
+  name: string;
+  step: number;
+  summary: string;
+  input: string;
+  clipped: boolean;
+}
+
+function withInput(output: string, input?: string) {
+  return input ? `Input:\n${input}\n\nOutput:\n${output}` : output;
+}
+
 class Prompt {
   epoch = 0;
   private readonly stepEpochs: number[] = [];
@@ -270,7 +283,7 @@ class Prompt {
   private readonly totals = { system: 0, schema: 0, user: 0, assistant: 0, tool: 0 };
   private readonly items: SC.SessionContextBrowserItem[] = [];
   private readonly schemas = new Set<string>();
-  private readonly calls = new Map<string, { name: string; step: number }>();
+  private readonly calls = new Map<string, ToolCall>();
   private readonly pending: SC.SessionContextBrowserItem[] = [];
   private next = 1;
   private userSummary = "";
@@ -285,22 +298,29 @@ class Prompt {
   private add(
     category: Category,
     tag: string,
-    value: string | ReturnType<typeof blocks>,
+    value: string | (ReturnType<typeof blocks> & { call?: ToolCall }),
     step: number,
     label?: string,
     id = "item:" + this.items.length,
   ) {
-    const { text: content, images } =
-      typeof value === "string" ? { text: sanitized(value), images: 0 } : value;
-    if (!content) return;
+    const { text, images, call } =
+      typeof value === "string" ? { text: sanitized(value), images: 0, call: undefined } : value;
+    const input = call?.input;
+    if (!text) return;
     if (this.items.length >= MAX_ITEMS) {
       this.partial = true;
       return;
     }
+    // The input already counts toward the assistant call. Repeat it only for display.
     const estimatedTokens =
-      Math.ceil((content.length - images * "[image]".length) / 4) +
+      Math.ceil((text.length - images * "[image]".length) / 4) +
       images * shared.IMAGE_TOKEN_ESTIMATE;
-    const title = label || oneLine(content, 80);
+    const content = withInput(text, input);
+    const previewInput = input && oneLine(input, shared.MAX_PREVIEW_CHARS / 2);
+    const preview = shared.buildPreview(
+      input === previewInput ? content : withInput(text, previewInput),
+    );
+    const title = label || oneLine(text, 80);
     const meta = {
       category,
       step,
@@ -318,7 +338,8 @@ class Prompt {
       timestamp: this.timestamp,
       ok: null,
       durationMs: null,
-      ...shared.buildPreview(content),
+      preview: preview.preview,
+      hasMoreBody: preview.hasMoreBody || input !== previewInput,
     };
     this.items.push(item);
     this.itemEpochs.set(id, this.epoch);
@@ -331,6 +352,7 @@ class Prompt {
         title,
         source: "codex-rollout",
         ...shared.capRawBody(content),
+        ...(call?.clipped && { truncated: true }),
       };
   }
 
@@ -431,24 +453,38 @@ class Prompt {
       case "function_call":
       case "custom_tool_call": {
         const name = sanitized(str(p.name)).slice(0, 128) || "tool";
-        const text = sanitized(name + " " + str(p.arguments ?? p.input));
-        if (str(p.call_id)) this.calls.set(digest(str(p.call_id)), { name, step: this.next });
+        const input = sanitized(str(p.arguments ?? p.input));
+        const tag = shared.shortToolTag(name);
+        const summary = oneLine(tag === name ? input : name + " " + input) || "No input";
+        if (str(p.call_id))
+          this.calls.set(digest(str(p.call_id)), {
+            name,
+            step: this.next,
+            summary,
+            clipped: input.length > MAX_CALL_INPUT,
+            input:
+              input.length > MAX_CALL_INPUT
+                ? input.slice(0, MAX_CALL_INPUT - 1) + "…"
+                : input.trimEnd(),
+          });
         if (!replay) {
           this.toolName = name;
-          this.toolSummary = oneLine(text);
+          this.toolSummary = summary;
         }
-        this.add("assistant", shared.shortToolTag(name), text, outputStep);
+        this.add("assistant", tag, name + " " + input, outputStep, summary);
         break;
       }
       case "function_call_output":
       case "custom_tool_call_output": {
-        const call = this.calls.get(digest(str(p.call_id)));
+        const id = digest(str(p.call_id));
+        const call = this.calls.get(id);
+        this.calls.delete(id);
         this.add(
           "tool",
           shared.shortToolTag(call?.name ?? "tool"),
-          blocks(p.output),
+          { ...blocks(p.output), call },
           replay ? this.next : Math.max(this.next, (call?.step ?? 0) + 1),
-          call?.name,
+          call?.summary,
         );
         break;
       }

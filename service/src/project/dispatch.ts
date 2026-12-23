@@ -12,7 +12,8 @@ import {
   ModelSelectionError,
   invalidExplicitModel,
   noModelsAvailable,
-  selectDefaultModel,
+  projectModelCatalog,
+  projectModelDisabled,
 } from "../session/model-selection";
 import type { MessageOrigin } from "../workspace/types";
 import type { Workspace } from "../workspace/workspace";
@@ -120,16 +121,18 @@ export class ProjectDispatch {
 
   modelCatalog() {
     const options = this.deps.host.modelOptions?.();
-    const models = (options ?? MODEL_OPTIONS).map((model) => model.id);
     const config = this.deps.host.projectDefaults?.();
-    return { options, models, config, defaultModel: selectDefaultModel(models, config?.model) };
+    const ids = (options ?? MODEL_OPTIONS).map((model) => model.id);
+    return { options, config, ...projectModelCatalog(ids, config) };
   }
 
   // Lead and worker launch share catalog validation, but a worker can take
   // its explicit model from a named preset (and gets that error source).
   resolveModel(requestModel?: string, presetModel?: string) {
-    const { options, models, config, defaultModel } = this.modelCatalog();
+    const { options, models, config, defaultModel, allExcluded } = this.modelCatalog();
     const explicit = requestModel ?? presetModel;
+    if (projectModelDisabled(explicit, config))
+      throw new Error("Model disabled for project dispatch");
     if (explicit !== undefined && !catalogMatch(models, explicit)) {
       throw invalidExplicitModel(
         requestModel !== undefined ? "request.model" : "agent_presets.model",
@@ -137,6 +140,7 @@ export class ProjectDispatch {
     }
     const model = explicit ?? defaultModel;
     if (model === undefined) {
+      if (allExcluded) throw new Error("All models disabled for project dispatch");
       const issue = this.deps.host.modelDiscoveryIssue?.();
       throw issue ? new ModelSelectionError(issue) : noModelsAvailable();
     }
@@ -152,8 +156,14 @@ export class ProjectDispatch {
     return { model, levels, defaultEffort };
   }
 
-  agentPresets(): AgentPreset[] {
-    return this.deps.host.agentPresets?.() ?? AGENT_PRESETS;
+  agentPresets(builtIn = false): AgentPreset[] {
+    const config = this.deps.host.projectDefaults?.();
+    const configured = this.deps.host.agentPresets?.() ?? AGENT_PRESETS;
+    const excluded = new Set(config?.disabled_presets);
+    for (const preset of configured) {
+      if (projectModelDisabled(preset.model, config)) excluded.add(preset.name);
+    }
+    return (builtIn ? AGENT_PRESETS : configured).filter((p) => !excluded.has(p.name));
   }
 
   // The first time `earliest` ms from now or later that is START_SPACING_MS
@@ -241,7 +251,8 @@ export class ProjectDispatch {
     let candidates = effort === undefined ? [] : modelMatches.filter((p) => p.effort === effort);
     if (!candidates.length) candidates = modelMatches;
     if (!candidates.length) candidates = presets.filter((p) => !p.model);
-    if (!candidates.length) candidates = AGENT_PRESETS;
+    if (!candidates.length) candidates = this.agentPresets(true);
+    if (!candidates.length) return { name: "Worker", avatar: "W", color: "#8AB4F8" };
     if (candidates.length === 1) return candidates[0];
 
     const workers = projectMembers(this.deps.host.workspaces(), projectId).filter(

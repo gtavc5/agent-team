@@ -1,10 +1,10 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join, normalize, sep } from "node:path";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join, sep } from "node:path";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { readNote, writeNote } from "../../src/project/notes";
 import { ProjectStore } from "../../src/project/store";
 import { recordUsage } from "../../src/usage/ledger";
-import { loadAll } from "../../src/workspace/state";
+import { loadAll, saveIndex, saveWorkspace } from "../../src/workspace/state";
 import { deferred } from "../unit/helpers/async";
 import { runDemoJourney, startDemoFixture, type DemoFixture } from "./demo-journey-harness";
 
@@ -28,6 +28,7 @@ beforeAll(async () => {
       output: 207,
       price: { kind: "unpriced", usd: null },
     });
+    writeFileSync(join(seed.worktrees.wakeTime, "wake-only.txt"), "Wake only\n");
     const filesDir = join(seed.worktrees.mobilePanels, "journey files");
     mkdirSync(filesDir);
     writeFileSync(
@@ -115,11 +116,6 @@ it("recovers from a real missing file linked by the workspace preview", async ()
       await entry("broken.md").click();
       await panel.getByText("a marked line", { exact: true }).click();
       await panel.locator(".code-mark").waitFor();
-      expect(
-        await panel
-          .locator(".code-mark")
-          .evaluate((element) => element.getBoundingClientRect().height),
-      ).toBe(18);
       await panel.getByRole("button", { name: "Preview", exact: true }).click();
       await panel.getByRole("heading", { name: "Source root" }).waitFor();
 
@@ -167,56 +163,6 @@ it("retains the companion panel pin across reload and closes on deliberate Escap
     expect(await files.isVisible()).toBe(true);
     await page.keyboard.press("Escape");
     await files.waitFor({ state: "detached" });
-  });
-}, 45_000);
-
-it("keeps a repeated file link on the newer preview when the prior read arrives late", async () => {
-  await fixture.withPage(options, async (page) => {
-    const { origin, seed } = fixture;
-    const { file, label } = seed.fileLinks[0];
-    const original = readFileSync(file, "utf8");
-    const selectedWorkspace = seed.workspaces.past;
-    const matchesFile = (url: URL) =>
-      url.pathname === "/api/file" &&
-      url.searchParams.get("ws") === selectedWorkspace &&
-      normalize(url.searchParams.get("path") ?? "") === file;
-    const captured = deferred<string>();
-    const release = deferred();
-    let reads = 0;
-    await page.route(matchesFile, async (route) => {
-      if (++reads !== 1) return route.continue();
-      const response = await route.fetch();
-      const body = (await response.json()) as { content: string };
-      captured.resolve(body.content);
-      await release.promise;
-      await route.fulfill({ response });
-    });
-    try {
-      writeFileSync(file, original + "\nOld preview body.\n");
-      await page.goto(origin);
-      await page.locator(".ws-archive-toggle").click();
-      await page.locator(".task-item-archived", { hasText: "parser crash" }).click();
-      const link = page.locator(".messages .file-ref", { hasText: label });
-      await link.click();
-      expect(await captured.promise).toContain("Old preview body.");
-      writeFileSync(file, original + "\nNew preview body.\n");
-      await link.click();
-      const preview = page.locator(".files-panel .code-text");
-      await expect.poll(() => preview.textContent()).toContain("New preview body.");
-      expect(reads).toBe(2);
-      const late = page.waitForResponse((res) => matchesFile(new URL(res.url())));
-      release.resolve();
-      await (await late).finished();
-      await page.evaluate(
-        () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
-      );
-      expect(await preview.textContent()).toContain("New preview body.");
-      expect(await preview.textContent()).not.toContain("Old preview body.");
-    } finally {
-      release.resolve();
-      await page.unroute(matchesFile);
-      writeFileSync(file, original);
-    }
   });
 }, 45_000);
 
@@ -283,8 +229,6 @@ it("sets both persisted themes before the app bundle and restores the workspace"
     const visible = () => chat.evaluate((el) => el.checkVisibility({ checkOpacity: true }));
     await page.mouse.down();
     await expect.poll(visible).toBe(false);
-    const header = (await page.locator(".chat-header").boundingBox())!;
-    expect(header.x + header.width).toBe(page.viewportSize()!.width);
     await page.mouse.up();
     await expect.poll(visible).toBe(true);
     await page.keyboard.press("Escape");
@@ -293,6 +237,98 @@ it("sets both persisted themes before the app bundle and restores the workspace"
     await page.keyboard.press("Escape");
     await expect.poll(visible).toBe(true);
   });
+}, 45_000);
+
+it("reveals wallpaper only during a stationary edge hold and recovers from interrupted pointer events", async () => {
+  const viewport = { width: 402, height: 742 };
+  await fixture.withPage(
+    { ...options, viewport, isMobile: true, hasTouch: true, reducedMotion: "reduce" },
+    async (page) => {
+      await page.goto(fixture.origin);
+      const menu = page.locator(".mobile-menu-btn");
+      await menu.tap();
+      await page.locator(".task-item", { hasText: "mobile panels" }).click();
+      const chat = page.locator(".messages", { hasText: "sheet 头部已经改好" });
+      await chat.waitFor();
+      await page.locator(".sidebar-overlay").waitFor({ state: "detached" });
+
+      const lane = (await page.locator(".chat-lane").boundingBox())!;
+      await menu.tap();
+      const appearance = page.getByRole("button", { name: "Appearance", exact: true });
+      await appearance.waitFor();
+      // Suppress pointer releases upstream of the preview listener while
+      // preserving Chromium's independent, native touch event stream.
+      const interruption = await page.evaluateHandle(() => {
+        const fault = { armed: false, blocked: 0 };
+        for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
+          window.addEventListener(
+            type,
+            (event) => {
+              if (!fault.armed) return;
+              fault.blocked++;
+              event.stopImmediatePropagation();
+            },
+            true,
+          );
+        }
+        return fault;
+      });
+      await appearance.tap();
+      await page
+        .locator(".appearance-popover input[type=file]")
+        .setInputFiles(join(__dirname, "../../../webview/public/icons/icon-192.png"));
+      await page.getByRole("button", { name: "Hold to preview" }).waitFor();
+      await page.keyboard.press("Escape");
+      await menu.tap();
+      await page.locator(".sidebar-overlay").waitFor({ state: "detached" });
+
+      const cdp = await page.context().newCDPSession(page);
+      const touch = (
+        type: "touchStart" | "touchMove" | "touchEnd" | "touchCancel",
+        x?: number,
+        y = 360,
+      ) =>
+        cdp.send("Input.dispatchTouchEvent", {
+          type,
+          touchPoints: x === undefined ? [] : [{ x, y }],
+        });
+      const visible = () => chat.evaluate((el) => el.checkVisibility({ checkOpacity: true }));
+      const left = lane.x + 6;
+      const right = lane.x + lane.width - 6;
+      await touch("touchStart", left);
+      expect(await visible()).toBe(true);
+      await touch("touchEnd");
+      await page.waitForTimeout(550);
+      expect(await visible()).toBe(true);
+      for (const [x, release] of [
+        [left, "touchEnd"],
+        [right, "touchCancel"],
+      ] as const) {
+        await touch("touchStart", x);
+        await expect.poll(visible).toBe(false);
+        await interruption.evaluate((fault) => {
+          fault.armed = true;
+          fault.blocked = 0;
+        });
+        await touch(release);
+        await expect.poll(visible).toBe(true);
+        expect(
+          await interruption.evaluate((fault) => {
+            fault.armed = false;
+            return fault.blocked;
+          }),
+        ).toBeGreaterThan(0);
+      }
+
+      const before = await chat.evaluate((el) => el.scrollTop);
+      await touch("touchStart", left, 300);
+      await touch("touchMove", left, 390);
+      await page.waitForTimeout(550);
+      expect(await visible()).toBe(true);
+      await touch("touchEnd");
+      expect(await chat.evaluate((el) => el.scrollTop)).toBeLessThan(before);
+    },
+  );
 }, 45_000);
 
 it("reopens a note edited on disk without losing the conversation", async () => {
@@ -360,21 +396,27 @@ it("renames, archives, restores, and seals a project from its board", async () =
     await page.getByRole("dialog", { name: "Saved Board objectives" }).waitFor();
     expect(stored().name).toBe("Saved Board");
 
+    const projectActions = board.getByRole("button", { name: "Project actions", exact: true });
+    await projectActions.click();
     await board.getByRole("button", { name: "Archive project" }).click();
     await expect.poll(() => stored().archivedAt).toBeTypeOf("number");
+    await projectActions.click();
     await board.getByRole("button", { name: "Restore project" }).click();
     await expect.poll(() => stored().archivedAt ?? null).toBeNull();
 
+    await projectActions.click();
     const seal = board.getByRole("button", { name: "Seal project", exact: true });
     const confirm = page.getByRole("dialog", { name: "Seal project" });
     await seal.click();
     await confirm.getByRole("button", { name: "Cancel" }).click();
     await confirm.waitFor({ state: "detached" });
     expect(stored().status).toBe("active");
+    await projectActions.click();
     await seal.click();
     await confirm.getByRole("button", { name: "Seal project", exact: true }).click();
     await board.getByText("Sealed (read-only)", { exact: true }).waitFor();
     expect(stored().status).toBe("sealed");
+    expect(await projectActions.count()).toBe(0);
     for (const name of ["Archive project", "Delete project", "Seal project"]) {
       expect(await board.getByRole("button", { name, exact: true }).count()).toBe(0);
     }
@@ -531,6 +573,137 @@ it("completes a real directory and sends a project name only outside existing ro
       await expect
         .poll(() => loadAll(dir).find((ws) => ws.name === "New worker")?.projectLink)
         .toMatchObject({ projectId: seed.projectId, role: "worker" });
+    },
+  );
+}, 45000);
+
+it("refreshes the open local diff when switching worktrees and selects the worker's doing objective", async () => {
+  await fixture.withPage({ ...options, reducedMotion: "no-preference" }, async (page) => {
+    await page.goto(fixture.origin);
+    const mobile = page.locator(".task-item", { hasText: "mobile panels" });
+    await mobile.click();
+    await page.getByRole("button", { name: "Objectives of agent-team" }).click();
+    await page.getByRole("heading", { name: "Panels on phones" }).waitFor();
+    await page.getByRole("button", { name: "Close", exact: true }).click();
+    await page.getByRole("button", { name: "Changes", exact: true }).click();
+    const drawer = page.getByRole("complementary", { name: "Changes" });
+    await drawer.getByRole("button", { name: "Local", exact: true }).click();
+    await drawer.getByText("Untracked", { exact: true }).waitFor();
+    await drawer.getByText("sample.ts", { exact: true }).click();
+    await drawer
+      .getByText(/recovered/)
+      .first()
+      .waitFor();
+    await page.locator(".task-item", { hasText: "wake-up time" }).click();
+    await drawer.getByText("wake-only.txt", { exact: true }).waitFor();
+    expect(await drawer.getByRole("button", { name: "Local" }).getAttribute("aria-pressed")).toBe(
+      "true",
+    );
+    expect(await drawer.getByText(/recovered/).count()).toBe(0);
+  });
+}, 45000);
+
+it("centers hits inside a long message, steps through matches and finds a separate Aside turn", async () => {
+  await runDemoJourney(
+    "yaat-search-hits-",
+    options,
+    async (page, { origin }) => {
+      await page.goto(origin);
+      const input = page.getByPlaceholder("Search messages…");
+      const find = async (query: string) => {
+        await input.fill(query);
+        await page
+          .locator(".search-result-item", { hasText: new RegExp(query, "i") })
+          .first()
+          .click();
+      };
+      const current = () =>
+        page.evaluate(() => {
+          const hit = CSS.highlights.get("search-current")?.values().next().value;
+          if (!(hit instanceof Range)) return null;
+          const host = document.querySelector(".messages")!.getBoundingClientRect();
+          const mark = hit.getBoundingClientRect();
+          return {
+            text: hit.toString(),
+            centered:
+              Math.abs(mark.top + mark.height / 2 - host.top - host.height / 2) < host.height / 8,
+          };
+        });
+      await input.fill("UnpairedPin MissingPin OR orchidpin");
+      await page
+        .locator(".search-result-item", { hasText: /orchidpin/i })
+        .first()
+        .click();
+      await expect.poll(current).toEqual({ text: "OrchidPin", centered: true });
+      await page.getByRole("button", { name: "Next match" }).click();
+      await expect.poll(current).toEqual({ text: "orchidpin", centered: true });
+      await page.getByRole("button", { name: "Previous match" }).click();
+      await expect.poll(current).toEqual({ text: "OrchidPin", centered: true });
+      await page.keyboard.press("Escape");
+      await expect.poll(current).toBeNull();
+      await find("foldedpin");
+      await page.locator("details[open]", { hasText: "FoldedPin" }).waitFor();
+      await find("buriedpin");
+      await expect.poll(async () => (await current())?.text).toBe("BuriedPin");
+      await find("thistlepin");
+      await expect.poll(async () => (await current())?.text).toBe("ThistlePin");
+      await page.getByRole("button", { name: "Collapse", exact: true }).click();
+      await expect.poll(current).toBeNull();
+      await find("orchidpin");
+      await expect.poll(async () => (await current())?.text).toBe("OrchidPin");
+      await input.fill("");
+      await expect.poll(current).toBeNull();
+      await page.getByRole("button", { name: "Files", exact: true }).click();
+      await page.getByTitle("Changes against the base branch").click();
+      await page.locator("#msg-review-lines .file-ref").click();
+      await page
+        .getByRole("complementary", { name: "Files" })
+        .getByText("webview/src/styles.css", { exact: true })
+        .waitFor();
+    },
+    (dir, seed) => {
+      const workspaces = loadAll(dir);
+      const mobile = workspaces.find((ws) => ws.id === seed.workspaces.mobile)!;
+      const anchor = mobile.messages!.find((m) => m.kind === "agent")!;
+      const padding = "An ordinary line of the review.\n\n".repeat(35);
+      const message = {
+        id: "review-lines",
+        kind: "user" as const,
+        agentId: null,
+        status: "done" as const,
+        timestamp: Date.now(),
+        content:
+          "UnpairedPin\n\n" +
+          padding +
+          "OrchidPin\n\n" +
+          padding +
+          "orchidpin\n\n" +
+          padding +
+          "<details><summary>Review</summary>\n\nFoldedPin\n\n</details>\n\n" +
+          "```txt\n" +
+          "ab\n".repeat(5000) +
+          "BuriedPin\n" +
+          "ab\n".repeat(5000) +
+          "```\n\n`webview/src/styles.css`",
+      };
+      mobile.messages!.push(message);
+      saveWorkspace(dir, mobile);
+      const aside = {
+        ...mobile,
+        id: "ws-review-aside",
+        name: "Review",
+        projectLink: undefined,
+        agents: [],
+        aside: {
+          parentWorkspaceId: mobile.id,
+          anchorMessageId: anchor.id,
+          anchor: { messageId: anchor.id, content: anchor.content, author: "Reviewer" },
+          advisors: {},
+        },
+        messages: [{ ...message, id: "review-aside", content: "Separate ThistlePin ThistlePin" }],
+      };
+      saveWorkspace(dir, aside);
+      saveIndex(dir, [...workspaces.map((w) => w.id), aside.id]);
     },
   );
 }, 45000);

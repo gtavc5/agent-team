@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef, type RefObject } from "react";
+import { isSelectionOverlayActive } from "../ui/selectionOverlay";
 
 const FOCUSABLE =
   ':is(button, input, textarea, select):not(:disabled), a[href], summary, [tabindex="0"]';
@@ -23,6 +24,7 @@ export function useBoardKeyboard(
       if (e.isComposing || e.defaultPrevented) return;
       const target = e.target as Node | null;
       if (target instanceof Element && target.closest(".dialog-overlay")) return;
+      if (isSelectionOverlayActive()) return;
       if (e.key === "Tab") {
         const page = pageRef.current;
         if (!page) return;

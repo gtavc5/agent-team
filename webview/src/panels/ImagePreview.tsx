@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { usePanelT } from "../ui/i18n/panels";
 import { CopyButton } from "../ui/CopyButton";
+import { PanelSpinner } from "./SidePanel";
 
 export const INLINE_IMAGE_LIMIT = 10 * 1024 * 1024;
 
@@ -72,7 +73,7 @@ export function useImagePreview(raw: string, size: number | null): Preview | nul
 
 export function ImagePreview({ preview, alt }: { preview: Preview | null; alt: string }) {
   const t = usePanelT();
-  if (!preview) return <div className="file-note">{t("loading")}</div>;
+  if (!preview) return <PanelSpinner label={t("loadingImage")} />;
   if ("error" in preview) {
     const error =
       preview.error instanceof ImageLoadError ? t(preview.error.key) : String(preview.error);
@@ -134,7 +135,7 @@ export function CopyImageButton({ raw, preview }: { raw: string; preview: Previe
 
   return (
     <CopyButton
-      className="fp-btn"
+      className="fp-btn icon-btn"
       label={t("copyImage")}
       icon="copyImage"
       disabled={!preview || "error" in preview}

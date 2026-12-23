@@ -46,6 +46,7 @@ import {
   type TurnError,
 } from "./codex-rpc";
 import { applyNonInteractiveGitEnv } from "./git-env";
+import { applyBrowserBridgeEnv } from "./browser-env";
 import { CODEX_CAPABILITIES, CODEX_COMPACT_ARGS_ERROR, hasCompactArguments } from "./handle";
 import { parsePanelToolArgs } from "./panel-dispatch";
 import { panelToolJsonSchema } from "./panel-schema";
@@ -453,12 +454,15 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
   private readonly seenUsageCheckpoints = new Set<string>();
 
   private readonly observation: CodexObservation;
+  private readonly sessionEnv?: () => Record<string, string>;
 
   constructor(
     public config: SessionConfig,
     usageRecorder?: UsageRecorder,
+    sessionEnv?: () => Record<string, string>,
   ) {
     super();
+    this.sessionEnv = sessionEnv;
     this.idleRetireSeconds = config.idleRetireSeconds ?? DEFAULT_IDLE_RETIRE_SECONDS;
     this.observation = new CodexObservation(config, usageRecorder, (turnId) =>
       this.matchesTurn(turnId),
@@ -559,7 +563,7 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
   }
 
   private env(): NodeJS.ProcessEnv {
-    return applyNonInteractiveGitEnv(codexProcessEnv());
+    return applyBrowserBridgeEnv(applyNonInteractiveGitEnv(codexProcessEnv()), this.sessionEnv?.());
   }
 
   private connect(requireExistingThread = false): Promise<AppServerClient> {
@@ -1565,8 +1569,12 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
     };
   }
 
-  static fromState(state: SessionState, usageRecorder?: UsageRecorder): CodexSession {
-    const session = new CodexSession(state.config, usageRecorder);
+  static fromState(
+    state: SessionState,
+    usageRecorder?: UsageRecorder,
+    sessionEnv?: () => Record<string, string>,
+  ): CodexSession {
+    const session = new CodexSession(state.config, usageRecorder, sessionEnv);
     session.sessionId = state.sessionId;
     session.codexRollout = state.codexRollout;
     session.panelToolsDeclared = state.panelToolsDeclared === true;

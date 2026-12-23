@@ -9,6 +9,9 @@
     "webview"
   ],
   "scripts": {
+    "dev:ui": "npm run dev -w webview --",
+    "build:ui": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/build-web.mjs",
+    "preview:ui": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/build-web.mjs --preview",
     "build": "npm run build -w webview && npm run build -w service",
     "test:fast": "node scripts/dev/run-tests.mjs root fast",
     "test": "node scripts/dev/run-tests.mjs root unit",
@@ -17,6 +20,7 @@
     "test:e2e": "node scripts/dev/run-tests.mjs root e2e",
     "bench:demo": "tsx scripts/dev/bench-demo.ts",
     "bench:heavy": "tsx scripts/dev/bench-heavy-transcript.ts",
+    "test:impact": "node scripts/dev/run-tests.mjs root impact",
     "test:slow": "node scripts/dev/run-tests.mjs root slow",
     "test:ci": "node scripts/dev/run-tests.mjs root ci",
     "typecheck": "node scripts/dev/run-tests.mjs root typecheck",

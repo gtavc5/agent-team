@@ -10,7 +10,13 @@ import {
   type QuotaSnapshot,
 } from "../quota/schema";
 import { ACP } from "../acp-provider/primitives/constants";
-import { inspectAcpRuntime, resolveAgyCliBinary } from "../acp-provider/agy";
+import {
+  AgyUpdater,
+  agySpawnCommand,
+  applyAgySpawnEnv,
+  inspectAcpRuntime,
+  resolveAgyCliBinary,
+} from "../acp-provider/agy";
 
 const execFileAsync = promisify(execFile);
 const AGY_USAGE_TIMEOUT_MS = 15_000;
@@ -73,22 +79,20 @@ export async function readAgyUsage(
   if (signal?.aborted) return null;
   const binary = resolveAgyCliBinary(env);
   if (!binary) return null;
-  const isCmd = process.platform === "win32" && /\.(?:cmd|bat)$/i.test(binary);
-  if (isCmd && binary.includes('"')) return null;
-  const command = isCmd ? env.ComSpec || "cmd.exe" : binary;
-  const args = isCmd ? ["/d", "/s", "/c", `""${binary}" usage --json"`] : ["usage", "--json"];
-  const childEnv = { ...env };
+  const target = agySpawnCommand(binary, ["usage", "--json"], env);
+  if (!target) return null;
+  const childEnv = applyAgySpawnEnv(env);
   if (env.YAAT_AGY_USAGE_KEEP_GEMINI_HOME !== "1") {
     delete childEnv.GEMINI_HOME;
   }
   try {
-    const { stdout } = await execFileAsync(command, args, {
+    const { stdout } = await execFileAsync(target.command, target.args, {
       env: childEnv,
       signal,
       timeout: AGY_USAGE_TIMEOUT_MS,
       maxBuffer: AGY_USAGE_MAX_BYTES,
       windowsHide: true,
-      ...(isCmd ? { windowsVerbatimArguments: true } : {}),
+      ...(target.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
     });
     return JSON.parse(stdout) as unknown;
   } catch (error) {
@@ -142,11 +146,31 @@ export function parseAgyUsageQuota(raw: unknown, at = Date.now()): QuotaSnapshot
 
 export class AcpQuotaSource implements QuotaProviderAdapter<unknown> {
   readonly id = ACP;
+  private readonly updater: AgyUpdater;
 
   constructor(
     private readonly configured: () => boolean = () => true,
     private readonly runtimeReady: () => boolean = () => inspectAcpRuntime().ready,
-  ) {}
+    updater?: AgyUpdater,
+  ) {
+    this.updater = updater ?? new AgyUpdater();
+  }
+
+  get updateInFlight(): boolean {
+    return this.updater.busy;
+  }
+
+  maybeUpdate(env: NodeJS.ProcessEnv = process.env): Promise<boolean> {
+    return this.updater.maybeUpdate(env);
+  }
+
+  stop(): void {
+    this.updater.stop();
+  }
+
+  close(): Promise<void> {
+    return this.updater.close();
+  }
 
   isConfigured(): boolean {
     return this.configured() && this.runtimeReady();
@@ -182,6 +206,10 @@ export class AcpQuotaSource implements QuotaProviderAdapter<unknown> {
         return { ...unavailable(ACP, at), reason: "not configured" };
       }
       throw error;
+    } finally {
+      if (!signal.aborted && this.isConfigured()) {
+        void this.updater.maybeUpdate(process.env);
+      }
     }
   }
 }

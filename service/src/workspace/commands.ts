@@ -18,7 +18,7 @@ import type {
   SessionConfig,
   SessionState,
 } from "../session/types";
-import type { AgentEntry, Message } from "./types";
+import type { AgentEntry } from "./types";
 
 export const NO_ACTIVE_SESSION = "No active session — send a message first to start a session.";
 export const NO_ACTIVE_SESSION_ZH = "当前没有活跃会话——请先发送一条消息以启动会话。";
@@ -461,52 +461,6 @@ export function appliesWhen(agent: AgentEntry, state: RunState, zh = false): str
   return zh ? "从下一条消息开始生效。" : "Applies from the next message.";
 }
 
-export function isLegacyLocalCommandReply(input: Message | undefined, reply: Message): boolean {
-  if (
-    input?.kind !== "user" ||
-    input.from ||
-    input.status !== "done" ||
-    reply.status !== "done" ||
-    !reply.turnId ||
-    reply.events?.length !== 0
-  )
-    return false;
-  const prompt = input.content.replace(/(?:^|\s)@\S+\s*/, " ").trim();
-  const hasArgs = (name: string) => prompt === name || prompt.startsWith(`${name} `);
-  // Older local commands wrote adjacent user/reply pairs with no localCommand marker.
-  if (hasArgs("/model"))
-    return /^\*\*.*\*\* (?:runs on|already runs on|moves from|cannot move to|cannot switch models)\b/.test(
-      reply.content,
-    );
-  if (hasArgs("/effort"))
-    return /^(?:Effort (?:levels for|for)|Invalid effort level|\*\*[^\n]+(?:does not support|\nEffort:))/.test(
-      reply.content,
-    );
-  if (hasArgs("/fast"))
-    return /^(?:Fast mode (?:in this session )?for |Usage: `\/fast|\*\*.*\*\* .*does not support fast mode)/.test(
-      reply.content,
-    );
-  if (prompt === "/usage" || prompt === "/cost")
-    return (
-      reply.content.startsWith("## Session Usage") ||
-      reply.content.startsWith("## 会话用量") ||
-      reply.content === NO_ACTIVE_SESSION ||
-      reply.content === NO_ACTIVE_SESSION_ZH
-    );
-  if (prompt === "/context")
-    return (
-      reply.content.startsWith("## Context Usage") ||
-      reply.content.startsWith("## 上下文占用") ||
-      reply.content === NO_ACTIVE_SESSION ||
-      reply.content === NO_ACTIVE_SESSION_ZH
-    );
-  return (
-    hasArgs("/goal") &&
-    /^(?:\/goal is disabled\.|\*\*.*\*\* (?:is pursuing the goal:|has no active goal\.|.*does not support goals))/.test(
-      reply.content,
-    )
-  );
-}
 
 export function formatUsageInfo(data: Record<string, unknown>, zh = false): string {
   const lines: string[] = [zh ? "## 会话用量" : "## Session Usage"];

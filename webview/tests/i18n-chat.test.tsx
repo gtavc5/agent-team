@@ -476,7 +476,7 @@ describe("App shell localization", () => {
     expect(container.querySelector("textarea")!.getAttribute("placeholder")).toBe(
       "项目已封存（只读）",
     );
-    expect(screen.getByRole("button", { name: "附加图片" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "语音输入" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "发送" })).toBeTruthy();
     expect(container.querySelector(".agents-chip")!.getAttribute("title")).toBe("代理与会话");
 

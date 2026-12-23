@@ -1,6 +1,21 @@
 // The panels' icons: 16px line drawings in one stroke, so the rail, the
 // panel headers and the row actions read as one family.
 export const ICONS = {
+  undo: "M6 2.5 2.5 6 6 9.5M3 6h6.5a4 4 0 0 1 0 8H7",
+  pen: "M3 13.5h10M10.5 2.5l3 3-6.5 6.5H4v-3z",
+  // Marquee corners with a bottom-right crosshair so Box select stays distinct from maximize.
+  box: "M2.5 5.5V2.5h3M8.5 2.5h3v3M2.5 8.5v3h3M11.5 9v5M9 11.5h5",
+  chevronDown: "M4 6l4 4 4-4",
+  chevronUp: "M4 10l4-4 4 4",
+  chevronLeft: "M10 4L6 8l4 4",
+  quote: "M6 4.5 2.5 8 6 11.5M3 8h6.5a4 4 0 0 1 4 4v1",
+  quoteAll: "M5 4.5 1.5 8 5 11.5M9 4.5 5.5 8 9 11.5M6 8h4a4 4 0 0 1 4 4v1",
+  minus: "M3.5 8h9",
+  jump: "M4 3v5.5a2 2 0 0 0 2 2h7M10 7.5l3 3-3 3",
+  arrowDown: "M8 3v10M4.5 9.5 8 13l3.5-3.5",
+  arrowLeft: "M13 8H3M6.5 4.5 3 8l3.5 3.5",
+  mic: "M8 2a2 2 0 0 1 2 2v4a2 2 0 0 1-4 0V4a2 2 0 0 1 2-2zM4.5 7.5a3.5 3.5 0 0 0 7 0M8 11v3M6 14h4",
+
   board: "M2.5 3.5h11v9h-11zM6.2 3.5v9M9.8 3.5v9",
   sidebar:
     "M4.5 2.5h7a2.5 2.5 0 0 1 2.5 2.5v6a2.5 2.5 0 0 1-2.5 2.5h-7A2.5 2.5 0 0 1 2 11V5a2.5 2.5 0 0 1 2.5-2.5ZM6 2.5v11",
@@ -14,6 +29,7 @@ export const ICONS = {
   restore: "M6 2.5V6H2.5M10 2.5V6h3.5M10 13.5V10h3.5M6 13.5V10H2.5",
   pin: "M4.5 2h7L11 3.5h-.5V7L13 9v1H3V9l2.5-2V3.5H5zM8 10v4.5",
   parent: "M5 2.5v7a3 3 0 0 0 3 3h5.5M1.75 5.75 5 2.5l3.25 3.25",
+  outline: "M2 4h1m2 0h9M2 8h1m2 0h9M2 12h1m2 0h9",
   chevron: "M6 4l4 4-4 4",
   output: "M2 8h8m-3-3 3 3-3 3M9 2.5h4.5v11H9",
   input: "M2 3h12v10H2zM5 6l2 2-2 2m4 0h2",
@@ -22,7 +38,7 @@ export const ICONS = {
   sparkles: "M6.5 3Q7.5 8 12 8.5Q7.5 9 6.5 14Q5.5 9 1 8.5Q5.5 8 6.5 3ZM12 1.5v4m-2-2h4",
   compact: "M3 2l5 4 5-4M3 14l5-4 5 4",
   alert: "M13.5 8a5.5 5.5 0 1 1-11 0 5.5 5.5 0 0 1 11 0ZM8 5v3.5m0 2.5h.01",
-  copyPath: "M2 10V2.5h4L7.5 4h4M5 13.5V6h3l1.5 1.5H14v6z",
+  copyPath: "M5.5 5.5h8v8h-8zM2.5 10.5v-8h8M10.75 7.5 8.25 11.5",
   copyImage: "M5 5h9v8.5H5zM2 10V2h9M5 12l3.5-3.5 2.5 2.5 1.5-1.5L14 11M11.5 7h.01",
   download: "M8 2v8M4.5 6.5 8 10l3.5-3.5M2.5 10v3.5h11V10",
   external: "M9 2.5h4.5V7M13 3 7 9M6 3.5H2.5v10h10V10",
@@ -65,13 +81,19 @@ export const ICONS = {
   aside: "M2.5 3.5h11v7.5H7l-3 2.5V11H2.5z",
   clock: "M13.5 8a5.5 5.5 0 1 1-11 0 5.5 5.5 0 0 1 11 0ZM8 5v3l2.2 1.4",
   settings: "M2.5 4.5h11M2.5 8h11M2.5 11.5h11M5.5 3v3M10.5 6.5v3M6.5 10v3",
+  globe:
+    "M8 2a6 6 0 1 0 0 12 6 6 0 0 0 0-12ZM2.3 8h11.4M8 2c1.8 1.6 2.7 3.7 2.7 6S9.8 12.4 8 14M8 2C6.2 3.6 5.3 5.7 5.3 8s.9 4.4 2.7 6",
 } as const;
 
 export type IconName = keyof typeof ICONS;
 
-export function Icon({ name }: { name: IconName }) {
+export function Icon({ name, className }: { name: IconName; className?: string }) {
   return (
-    <svg className="icon" viewBox="0 0 16 16" aria-hidden="true">
+    <svg
+      className={className ? `icon ${className}` : "icon"}
+      viewBox="0 0 16 16"
+      aria-hidden="true"
+    >
       <path
         d={ICONS[name]}
         fill={name === "stop" || name === "diamond" ? "currentColor" : undefined}

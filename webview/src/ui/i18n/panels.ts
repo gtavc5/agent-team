@@ -244,6 +244,12 @@ export const panelMessages = {
     en: "Remove agent",
     "zh-CN": "移除代理",
   },
+  addAgentTitle: { en: "Add agent", "zh-CN": "添加代理" },
+  addAgentShort: { en: "Agent", "zh-CN": "代理" },
+  copyBranch: { en: "Copy branch", "zh-CN": "复制分支" },
+  agentGoalLabel: { en: "Agent goal", "zh-CN": "代理目标" },
+  effortDefault: { en: "default", "zh-CN": "默认" },
+  effortDefaultFallback: { en: "default ({level})", "zh-CN": "默认（{level}）" },
   agentContextLabel: {
     en: "{name}'s context",
     "zh-CN": "{name} 的上下文",
@@ -391,6 +397,15 @@ export const panelMessages = {
   },
 
   // FilesPanel
+  loadingChanges: { en: "Loading changes", "zh-CN": "正在加载更改…" },
+  loadingFile: { en: "Loading file", "zh-CN": "正在加载文件…" },
+  compareChanges: { en: "Compare changes", "zh-CN": "对比更改" },
+  scopeBranch: { en: "Branch", "zh-CN": "分支" },
+  scopeLocal: { en: "Local", "zh-CN": "本地" },
+  scopeStaged: { en: "Staged", "zh-CN": "已暂存" },
+  scopeUnstaged: { en: "Unstaged", "zh-CN": "未暂存" },
+  scopeUntracked: { en: "Untracked", "zh-CN": "未跟踪" },
+  noLocalChanges: { en: "No local changes", "zh-CN": "没有本地更改" },
   emptyFolder: {
     en: "Empty folder",
     "zh-CN": "空文件夹",
@@ -451,6 +466,13 @@ export const panelMessages = {
     en: "Elsewhere",
     "zh-CN": "其他位置",
   },
+  docBack: { en: "Back", "zh-CN": "后退" },
+  docForward: { en: "Forward", "zh-CN": "前进" },
+  docOutline: { en: "Outline", "zh-CN": "大纲" },
+  docRefresh: { en: "Refresh", "zh-CN": "刷新" },
+  documentMode: { en: "Document mode", "zh-CN": "文档模式" },
+  renderedPreview: { en: "Rendered preview", "zh-CN": "渲染预览" },
+  rawSource: { en: "Raw source", "zh-CN": "原始源码" },
   markdownPreview: {
     en: "Preview",
     "zh-CN": "预览",
@@ -470,6 +492,10 @@ export const panelMessages = {
   copyImageFailed: {
     en: "Copy failed",
     "zh-CN": "复制失败",
+  },
+  loadingImage: {
+    en: "Loading image",
+    "zh-CN": "正在加载图片",
   },
   imageLoadFailed: {
     en: "Could not load image: {error}",

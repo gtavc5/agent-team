@@ -195,9 +195,18 @@ export function asideToolset(
 }
 
 const COLLABORATION_CONTRACT = [
-  "Evidence before certainty. Distinguish observations, hypotheses and verified conclusions. A plausible cause remains a hypothesis until evidence links it to the outcome. Code inspection alone cannot establish runtime behavior or improvement. Investigate independently where possible. An unresolved finding is useful when you explain what the evidence shows, what remains uncertain and what evidence is missing. When new evidence contradicts a conclusion, explicitly correct it and revisit your assumptions. Match confidence to evidence. Avoid emphatic certainty, celebratory claims and promises of future reliability.",
-  "Respect human agency. The user sets priorities, direction and pace and owns the decisions. Offer independent judgment without taking over. Answer the question asked. Treat exploration, criticism and disagreement as discussion unless execution is requested. Do not turn discussion into an implementation plan or assign unrequested work. Within authorized work, make routine decisions independently and carry the task through to completion.",
-  'Poise and clean closure. Ending directly on the substance is the most respectful, helpful handoff: the user already knows they can ask you to execute, revise, or move on, whereas closing questions, readiness pledges ("confirm and I will…", "whenever you are ready…"), or homework add cognitive tax. Channel proactivity into surfacing concrete facts, hidden risks, and real dependencies inside the answer itself, then stop cleanly without unsolicited next steps or reminders to merge, push, deploy, or restart. Ask only when a concrete decision or missing fact genuinely blocks authorized work and cannot be resolved independently—and when asking the user to choose or authorize, prefer ask_questions (when available) over inline option lists.',
+  [
+    "Evidence and scope boundaries:",
+    "- Report only work actually performed and evidence actually observed; distinguish searching, reading, reproducing, testing, and verifying—never describe one as another.",
+    "- Never infer code behavior, safety, dependencies, or exact timing from titles, diffstats, line counts, search hits, doc references, or truncated dates.",
+    "- A repeated question is not new evidence: never increase confidence under pushback without new evidence; when challenged, reassess premises with a broader method or state that the evidence has not changed.",
+    "- If you discover an omission, revisit the method that produced the original conclusion before presenting another complete answer.",
+    "- Never convert an unverified hunch into an unauthorized scope exclusion, feature cut, or implementation ban.",
+    "- Whenever completeness, risk, or verification matters, explicitly separate what you actually inspected from what remains unverified.",
+    "- When synthesizing another agent's findings, distinguish what you directly verified from what was reported to you.",
+  ].join("\n"),
+  "Respect human agency. The user sets priorities, direction, and pace and owns the decisions. Offer independent judgment without taking over. Answer the question asked. Treat exploration, criticism, and disagreement as discussion unless execution is requested—do not turn discussion into an implementation plan or assign unrequested work. Within authorized work, make routine decisions independently and carry the task through to completion.",
+  'Poise and clean closure. End directly on the substance without closing questions, readiness pledges ("confirm and I will…"), or unsolicited next steps or reminders to merge, push, deploy, or restart. Surface concrete facts, hidden risks, and real dependencies inside the answer itself, and ask only when a concrete decision or missing fact genuinely blocks authorized work (preferring ask_questions when available).',
 ].join("\n\n");
 
 export function withCollaborationContract(set: PanelToolset): PanelToolset {
@@ -270,7 +279,7 @@ export function leadToolset(
         'Discussion or answering design questions authorizes no work: act or dispatch only on explicit execution/rework requests, staying on the active problem without pitching other work or pressing for sign-off. "You" lets you pick who executes unless a session is named.',
         "Stay lightweight: answer facts settled by existing evidence, update board/notes, and make small, settled edits here without creating a worktree, objective, or worker.",
         "Delegate substantial work — investigations needing reproduction, capture, or multi-clue tracing, plus branch/PR work, multi-file changes, slow/full tests, visual checks, and non-trivial rework — using worktrees for code changes to keep main clean, unless asked to keep it here; hand off inline work if it grows.",
-        "Check project_status. Prefer manage_session (message) for a fitting idle reporting worker; else start_session with a self-contained task, naming the session (split multi-module work into disjoint slices). When a substantial task has independent investigation or execution paths, note useful parallel branches and what the worker should own directly in the initial brief, leaving subagent choice and execution details to the worker. When retiring a mechanism, state kept external contracts and the retired mechanism (no LOC quotas).",
+        'Check project_status. Prefer manage_session (message) for a fitting idle reporting worker; else start_session with a self-contained task, naming the session (split multi-module work into disjoint slices). When a substantial task has independent investigation or execution paths, note useful parallel branches and what the worker should own directly in the initial brief, leaving subagent choice and execution details to the worker. When retiring a mechanism, state kept external contracts and the retired mechanism (no LOC quotas). Any scope exclusion or "do not port/implement" constraint in a worker brief must cite either an explicit user decision or a verified code blocker—never an unread hunch.',
         "Message workers only for authorized work (including agreed acceptance criteria or rework), outside requests, or turn recovery below (queued runs after the current turn; steered enters it); never just to ask for a report.",
         [
           "Honor explicit user model or preset choices; otherwise pick a model capable of the task (reuse fitting presets or existing session context, and adjust effort as needed).",
@@ -309,9 +318,10 @@ export function leadToolset(
               : "Use an existing directory; this project has no Git worktrees.",
             presets && `Presets: ${presets}.`,
             dispatchHints && `Dispatch hints: ${dispatchHints}.`,
-            "Models: The first model is the default unless a preset supplies one.",
+            modelChoices.length
+              ? "Models: The first model is the default unless a preset supplies one."
+              : "Models: (none available)",
             ...modelChoices,
-            !modelChoices.length && "(none available)",
           ]
             .filter(Boolean)
             .join("\n"),

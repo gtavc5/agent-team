@@ -25,7 +25,7 @@
   --success: #24643e;
   --warning: #765009;
   --error: #a52b3c;
-  --purple: #694396;
+  --goal-accent: #694396;
   --syntax-keyword: #9b3754;
   --syntax-string: #215e50;
   --syntax-literal: #005b9f;
@@ -44,7 +44,7 @@
   --success-soft: color-mix(in srgb, var(--success) 10%, transparent);
   --warning-soft: color-mix(in srgb, var(--warning) 10%, transparent);
   --error-soft: color-mix(in srgb, var(--error) 10%, transparent);
-  --purple-soft: color-mix(in srgb, var(--purple) 10%, transparent);
+  --waiting-ring: inset 0 0 0 2px var(--accent-text);
   --scrollbar-thumb: color-mix(in srgb, var(--text-muted) 32%, transparent);
   --scrollbar-thumb-hover: color-mix(in srgb, var(--text-muted) 75%, transparent);
   --radius-xs: 3px;
@@ -165,7 +165,7 @@
   --success: #9bcca6;
   --warning: #e6c183;
   --error: #f49ca5;
-  --purple: #cbb0e9;
+  --goal-accent: #cbb0e9;
   --syntax-keyword: #e9a4b8;
   --syntax-string: #a4cdb4;
   --syntax-literal: #96c3ef;
@@ -201,30 +201,45 @@
   --timing-compaction: #9aa0a6;
 }
 
+body {
+  --overlay-opacity: 94%;
+  --overlay-fill: color-mix(in srgb, var(--glass-color) var(--overlay-opacity), transparent);
+  --overlay-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  --overlay-edge: 1px solid var(--island-border);
+}
+
 body[data-wallpaper] {
   background-image: var(--wallpaper-image);
+  /* Start a little way into the return curve so the first frame after
+     release already contains text. Both times go to zero for reduced motion. */
+  --wallpaper-fade: opacity var(--motion-exit) var(--ease-out) calc(-0.05 * var(--motion-exit));
+  &[data-peek] {
+    --wallpaper-fade: opacity var(--motion-panel) var(--ease-out);
+  }
   &::before {
     content: "";
     position: absolute;
     inset: 0;
     pointer-events: none;
     background: var(--glass-veil);
-    transition: opacity var(--motion-panel) var(--ease-out);
+    transition: var(--wallpaper-fade);
   }
   &[data-peek]::before {
     opacity: 0;
   }
   background-size: cover;
   background-position: center;
-  --glass-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  --glass-filter: var(--overlay-filter);
   --island-bg: color-mix(in srgb, var(--glass-color) var(--glass-opacity), transparent);
   --island-strong: color-mix(in srgb, var(--glass-color) 92%, transparent);
   --chrome-bg: color-mix(in srgb, var(--glass-color) 80%, transparent);
   &[data-glass="airy"] {
+    --overlay-opacity: 92%;
     --glass-opacity: 56%;
     --glass-blur: 18px;
   }
   &[data-glass="focused"] {
+    --overlay-opacity: 96%;
     --glass-opacity: 88%;
     --glass-blur: 28px;
   }
@@ -237,8 +252,8 @@ body[data-wallpaper] {
     --fs-text: 13px;
     --fs-meta: 12px;
     --fs-tag: 11px;
-    --hit-row: 40px;
-    --hit-control: 40px;
+    --hit-row: 44px;
+    --hit-control: 44px;
   }
 }
 

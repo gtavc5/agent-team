@@ -1,6 +1,5 @@
 import type { DiagramLanguage, DiagramTheme } from "./diagramTypes";
 import {
-  isValidElement,
   useContext,
   useEffect,
   useId,
@@ -11,34 +10,13 @@ import {
   type CSSProperties,
   type ReactNode,
 } from "react";
+import { ImageLightbox } from "./ImageLightbox";
 import { Icon } from "../ui/Icon";
 import { telemetryTarget } from "../ui/telemetryEvents";
 import { useT } from "../ui/i18n/chat";
 import { DiagramCache, DiagramCacheContext, type DiagramAnswer } from "./diagramCache";
 import { useTranscriptChoice, useTranscriptChoiceOwner } from "./transcriptChoices";
 import "./DiagramPreview.css";
-
-function textOf(node: ReactNode): string {
-  if (typeof node === "string" || typeof node === "number") return String(node);
-  if (Array.isArray(node)) return node.map(textOf).join("");
-  return isValidElement<{ children?: ReactNode }>(node) ? textOf(node.props.children) : "";
-}
-
-export function diagramSource(children: ReactNode): string {
-  return textOf(children).replace(/\r?\n$/, "");
-}
-
-export function diagramLanguage(children: ReactNode): DiagramLanguage | null {
-  if (!isValidElement<{ className?: string }>(children)) return null;
-  const classes = children.props.className?.split(/\s+/) ?? [];
-  const language = classes
-    .find((name) => name.toLowerCase().startsWith("language-"))
-    ?.slice(9)
-    .toLowerCase();
-  if (language === "mermaid") return "mermaid";
-  if (language === "graphviz" || language === "dot") return "graphviz";
-  return null;
-}
 
 function currentTheme(): DiagramTheme {
   return document.documentElement.dataset.theme === "dark" ? "dark" : "light";
@@ -61,6 +39,7 @@ export function useDiagramPreview(
   const [theme, setTheme] = useState(currentTheme);
   const [answer, setAnswer] = useState<{ key: string; value: DiagramAnswer }>();
   const prior = useRef<{ source: string; theme: DiagramTheme; svg: string } | null>(null);
+  const block = useRef<HTMLDivElement>(null);
   const requestKey = useRef<string | null>(null);
   const open = requested === source;
   const key = useMemo(
@@ -100,8 +79,24 @@ export function useDiagramPreview(
     if (requestKey.current && (!open || requestKey.current !== key))
       cache.abandon(requestKey.current);
     requestKey.current = open ? key : null;
-    if (open && !hit && !current)
-      return cache.request(key, { source, language, theme }, (value) => setAnswer({ key, value }));
+    if (!open || hit || current) return;
+    const render = () =>
+      cache.request(key, { source, language, theme }, (value) => setAnswer({ key, value }));
+    if (language !== "mermaid" || !block.current || typeof IntersectionObserver === "undefined")
+      return render();
+    // Remembered previews can remount far outside the reader's viewport.
+    let unsubscribe: (() => void) | undefined;
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) {
+        observer.disconnect();
+        unsubscribe = render();
+      }
+    });
+    observer.observe(block.current);
+    return () => {
+      observer.disconnect();
+      unsubscribe?.();
+    };
   }, [cache, current, hit, key, language, open, source, theme]);
   useLayoutEffect(() => {
     if (requested !== null && !open) {
@@ -119,7 +114,7 @@ export function useDiagramPreview(
     }
     setRequested(open ? null : source);
   };
-  return { open, toggle, display, box, error, language };
+  return { block, open, toggle, display, box, error, language };
 }
 
 export function DiagramPreview({
@@ -130,31 +125,44 @@ export function DiagramPreview({
   error,
   language,
   copy,
-}: ReturnType<typeof useDiagramPreview> & { copy: ReactNode }) {
+  revealSource,
+}: ReturnType<typeof useDiagramPreview> & { copy: ReactNode; revealSource: boolean }) {
   const tr = useT();
+  const [expanded, setExpanded] = useState<{ url: string; width?: string }>();
+  // An image document has its own ID namespace, including all marker/defs
+  // references. The sanitizer already derives intrinsic dimensions from viewBox.
+  useEffect(
+    () => () => {
+      if (expanded) URL.revokeObjectURL(expanded.url);
+    },
+    [expanded],
+  );
+  const markup = useMemo(() => ({ __html: display?.svg ?? "" }), [display?.svg]);
   const label = open ? tr("showCode") : tr("previewDiagram");
-  const loading = open && !display && !error;
+  const loading = !revealSource && open && !display && !error;
   return (
     <>
       <div className="code-block-actions">
         {copy}
-        <button
-          type="button"
-          className="copy-btn diagram-toggle"
-          aria-label={label}
-          aria-pressed={open}
-          title={label}
-          {...telemetryTarget(open ? undefined : "chat.diagram_preview")}
-          onClick={toggle}
-        >
-          <Icon name={open ? "code" : "diagram"} />
-        </button>
+        {!revealSource && (
+          <button
+            type="button"
+            className="copy-btn diagram-toggle"
+            aria-label={label}
+            aria-pressed={open}
+            title={label}
+            {...telemetryTarget(open ? undefined : "chat.diagram_preview")}
+            onClick={toggle}
+          >
+            <Icon name={open ? "code" : "diagram"} />
+          </button>
+        )}
       </div>
       {/* Keep the live region mounted so assistive technology can announce its update. */}
       <span className="diagram-preview-status" role="status">
         {loading ? tr("renderingDiagram") : null}
       </span>
-      {box && (
+      {!revealSource && box && (
         <div
           className="diagram-preview diagram-reservation"
           style={
@@ -165,12 +173,32 @@ export function DiagramPreview({
           }
         />
       )}
-      {display && (
-        <div
+      {!revealSource && display && (
+        <button
+          type="button"
           className={`diagram-preview diagram-preview--${language}`}
           data-theme={display.theme}
-          aria-label={tr("diagramPreview")}
-          dangerouslySetInnerHTML={{ __html: display.svg }}
+          aria-label={tr("enlargeDiagram")}
+          onClick={(event) => {
+            const view = event.currentTarget.querySelector("svg")?.viewBox.baseVal;
+            const url = URL.createObjectURL(new Blob([display.svg], { type: "image/svg+xml" }));
+            // Fit both stage axes and cap enlargement of small vector drawings.
+            const width =
+              view && view.width > 0 && view.height > 0
+                ? `min(100%, ${view.width * 2.5}px, ${(100 * view.width) / view.height}cqh)`
+                : undefined;
+            setExpanded({ url, width });
+          }}
+          dangerouslySetInnerHTML={markup}
+        />
+      )}
+      {expanded && (
+        <ImageLightbox
+          src={expanded.url}
+          diagramWidth={expanded.width}
+          alt={tr("diagramPreview")}
+          suggestedName={`${language}.svg`}
+          onClose={() => setExpanded(undefined)}
         />
       )}
     </>

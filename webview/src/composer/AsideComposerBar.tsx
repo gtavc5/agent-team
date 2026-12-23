@@ -94,6 +94,7 @@ export function AsideComposerBar({
             key={pick.model}
             type="button"
             className="aside-scope-chip"
+            aria-expanded={asideScope.pickerOpen}
             title={`${pick.name} (${shortModel(pick.model)})`}
             onClick={() => onTogglePicker(!asideScope.pickerOpen)}
           >
@@ -137,7 +138,7 @@ export function AsideComposerBar({
         disabled={!anchorMessageId}
         onClick={() => anchorMessageId && onJumpToMessage(anchorMessageId)}
       >
-        ↳
+        <Icon name="jump" />
       </button>
       <div className="aside-scope-chips">
         {chips.slice(0, -1)}

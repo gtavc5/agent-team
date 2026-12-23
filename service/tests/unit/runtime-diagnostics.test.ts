@@ -230,3 +230,32 @@ it("emits a non-blocking MISSING_AFSCTOOL warning only on darwin when afsctool i
     expect.objectContaining({ code: MISSING_AFSCTOOL.code }),
   );
 });
+
+it("reports browser bridge config in doctor without leaking token and warns on bind failure", () => {
+  const dir = base(
+    '[pi]\nenabled = false\n[browser]\nws_endpoint = "ws://127.0.0.1:19222/cdp"\ntoken = "supersecret"\n',
+  );
+  const { ok, report } = doctor(dir);
+  expect(ok).toBe(true);
+  expect(report.facts.browserBridge).toEqual({
+    value: "configured (port 9223, tcp)",
+    source: "config.toml: browser",
+  });
+  redact(report);
+
+  const live = serviceReport(dir, loadConfig(dir), undefined, process.env, null, process.platform, {
+    configured: true,
+    configuredPort: 9223,
+    transport: "tcp",
+    bindError: { code: "EADDRINUSE", message: "Port 9223 is already in use on 127.0.0.1" },
+  });
+  expect(live.facts.browserBridge.value).toBe("bind failed on port 9223 (EADDRINUSE)");
+  expect(live.issues).toContainEqual(
+    expect.objectContaining({
+      severity: "warning",
+      stage: "browser",
+      code: "browser_bridge_bind_failed",
+    }),
+  );
+  redact(live);
+});

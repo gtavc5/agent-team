@@ -58,6 +58,7 @@ function serve() {
     baseDir,
     staged ? path.join(generation, "webview") : webDir,
     target,
+    installedRepoDir ?? path.dirname(generation),
   );
   void server.controlReady.catch((error: unknown) => {
     void server.listening.then(

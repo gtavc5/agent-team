@@ -1,8 +1,6 @@
 import { useLayoutEffect, useMemo, useRef, type ReactNode } from "react";
-import { toJsxRuntime } from "hast-util-to-jsx-runtime";
-import { Fragment, jsx, jsxs } from "react/jsx-runtime";
 import type { FileRef } from "../ui/fileRef";
-import { highlightTree } from "../ui/highlight";
+import { highlighted } from "../ui/highlight";
 
 // Fixed so the line gutter, the code and the target-line band stay aligned.
 const LINE_HEIGHT = 18;
@@ -76,9 +74,7 @@ export function CodeView({
   }, [content]);
   const body = useMemo((): ReactNode => {
     if (!lang || content.length > HIGHLIGHT_LIMIT) return content;
-    const tree = highlightTree(lang, content);
-    // Its typings name the global JSX namespace React 19 no longer has.
-    return tree ? (toJsxRuntime(tree, { Fragment, jsx, jsxs }) as ReactNode) : content;
+    return highlighted(lang, content);
   }, [content, lang]);
   const scroller = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {

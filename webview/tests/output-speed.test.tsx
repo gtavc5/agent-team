@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MessageStatus } from "../src/chat/AgentMessageHeader";
 import type { OutputSpeed } from "../src/domain/client";
@@ -124,7 +124,7 @@ describe("AgentsPanel output speed", () => {
     expect(container.querySelector(".ap-speed")).toBeNull();
   });
 
-  it("re-renders AgentsPanelHost live when only agent.outputSpeed changes mid-turn", () => {
+  it("re-renders AgentsPanelHost live when only agent.outputSpeed changes mid-turn", async () => {
     stubAppSocket();
     try {
       const a1 = agent("a1", {
@@ -140,6 +140,7 @@ describe("AgentsPanel output speed", () => {
       );
       try {
         fireEvent.click(document.querySelector(".agents-chip")!);
+        await waitFor(() => expect(document.querySelector(".ap-agent")).toBeTruthy());
         expect(document.querySelector(".ap-speed")).toBeNull();
         receive(sock, {
           type: "agent_updated",

@@ -19,10 +19,12 @@
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  :is(.trace-header-toggle, .tool-toggle) .icon:last-child {
+  :is(.trace-header-toggle, .tool-toggle) .icon:last-child,
+  [aria-expanded] > .aside-caret {
     transition: transform var(--motion-exit) var(--ease-exit);
   }
-  :is(.trace-header-toggle, .tool-toggle)[aria-expanded="true"] .icon:last-child {
+  :is(.trace-header-toggle, .tool-toggle)[aria-expanded="true"] .icon:last-child,
+  [aria-expanded="true"] > .aside-caret {
     transition: transform var(--motion-panel) var(--ease-out);
   }
 }

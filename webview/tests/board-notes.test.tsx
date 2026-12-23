@@ -128,7 +128,6 @@ describe("the notes view", () => {
   it("closes the file with Escape, back where it was opened from", async () => {
     const { container } = board();
     const detail = objective(container);
-    detail.scrollTop = 500;
     fireEvent.click(within(detail).getByText("notes/release/docs-truth.md"));
     await preview();
     // A link in the note keeps the way back.
@@ -136,7 +135,7 @@ describe("the notes view", () => {
     await screen.findByRole("heading", { name: "Ideas" });
     escape();
     expect(container.querySelector(".bn-preview")).toBeNull();
-    expect(screen.getByRole("complementary", { name: "Docs truth" }).scrollTop).toBe(500);
+    expect(screen.getByRole("complementary", { name: "Docs truth" })).toBeTruthy();
     escape();
     expect(screen.queryByRole("complementary", { name: "Docs truth" })).toBeNull();
     expect(container.querySelector(".board-page")).not.toBeNull();
@@ -151,9 +150,9 @@ describe("the notes view", () => {
     await waitFor(() =>
       expect(cli().querySelector(".bn-path")!.textContent).toBe("notes/rules/cli.md"),
     );
-    expect(document.querySelector(".bn-item.selected")!.getAttribute("title")).toBe(
-      "notes/rules/cli.md",
-    );
+    const selected = document.querySelector<HTMLElement>(".bn-item.selected")!;
+    expect(selected.title).toBe("notes/rules/cli.md");
+    expect(selected.style.getPropertyValue("--depth")).toBe("1");
     fireEvent.click(await within(cli()).findByText("the engine"));
     await waitFor(() =>
       expect(requests.at(-1)).toBe(

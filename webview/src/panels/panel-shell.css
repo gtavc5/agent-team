@@ -6,7 +6,9 @@
   align-items: center;
   gap: 3px;
   width: var(--rail-width);
-  padding: calc(10px + env(safe-area-inset-top, 0px)) 0 10px;
+  --rail-button: 32px;
+  --rail-inset: calc((var(--desktop-header-height) - var(--rail-button)) / 2);
+  padding: calc(var(--rail-inset) + env(safe-area-inset-top, 0px)) 0 10px;
   background: var(--chrome-bg);
   backdrop-filter: var(--glass-filter);
   border-left: 1px solid var(--island-border);
@@ -16,7 +18,7 @@
       content: "";
       position: absolute;
       inset-inline: 6px;
-      bottom: -6px;
+      bottom: calc(-1 * var(--rail-inset));
       border-bottom: 1px solid var(--border);
     }
   }
@@ -29,8 +31,8 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 32px;
-  height: 32px;
+  width: var(--rail-button, 32px);
+  height: var(--rail-button, 32px);
   color: var(--text-muted);
   border-radius: var(--radius);
   transition:
@@ -84,7 +86,7 @@
   --panel-width: var(--panel-target);
   transition:
     --panel-width var(--motion-panel) var(--ease-out),
-    opacity var(--motion-panel) var(--ease-out);
+    var(--wallpaper-fade, opacity var(--motion-panel) var(--ease-out));
   &:has(> .side-panel[data-companion].maximized) {
     --panel-width: var(--panel-max-width);
   }
@@ -198,6 +200,35 @@
   padding: var(--space-2) 10px var(--space-2) 14px;
   border-bottom: 1px solid var(--glass-divider);
 }
+.side-panel-head:has(.ap-header-actions) {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto auto;
+  row-gap: 0;
+  @media (max-width: 768px), (max-height: 500px) {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+  }
+  & .side-panel-titles {
+    display: contents;
+  }
+  & .side-panel-sub {
+    grid-area: 2 / 1 / 3 / -1;
+    padding-right: 8px;
+  }
+}
+.ap-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px 8px;
+  flex-wrap: wrap;
+  padding-left: 4px;
+  font-size: var(--fs-meta);
+  & .panel-btn {
+    margin-left: auto;
+    color: var(--accent-text);
+    background: var(--accent-soft);
+    border-color: color-mix(in srgb, var(--accent) 36%, var(--border-strong));
+  }
+}
 .side-panel-titles {
   display: flex;
   flex-direction: column;
@@ -250,13 +281,33 @@
 }
 .panel-btn {
   --panel-btn-pad: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
   flex-shrink: 0;
   min-height: 24px;
   padding: 0 var(--panel-btn-pad);
   font-size: var(--fs-meta);
-  color: var(--text-secondary);
-  border: 1px solid transparent;
+  font-weight: 500;
+  color: var(--text-primary);
+  background: var(--bg-tertiary);
+  border: 1px solid var(--border-strong);
   border-radius: var(--radius-sm);
+  & .icon {
+    width: 13px;
+    height: 13px;
+  }
+  &.danger {
+    color: var(--error);
+    background: var(--error-soft);
+    border-color: color-mix(in srgb, var(--error) 40%, var(--border-strong));
+  }
+  &:not(.danger):is([aria-pressed="true"], [aria-expanded="true"]) {
+    color: var(--accent-text);
+    background: var(--accent-soft);
+    border-color: color-mix(in srgb, var(--accent) 42%, var(--border-strong));
+  }
 }
 .side-panel-body {
   flex: 1;
@@ -288,7 +339,7 @@
     margin-left: auto;
     & .rail-btn {
       width: 36px;
-      height: 34px;
+      height: 36px;
     }
     & .icon {
       width: 18px;
@@ -345,6 +396,26 @@
       }
     }
   }
+  .sheet-scrim:has(+ .side-panel[data-kind="list"]) {
+    background: light-dark(rgb(30 40 56 / 20%), rgb(14 14 14 / 38%));
+    backdrop-filter: blur(1.5px);
+  }
+  .side-panel[data-kind="list"] {
+    background: var(--overlay-fill);
+    backdrop-filter: none;
+    & .side-panel-head {
+      padding: 6px 8px 12px 16px;
+    }
+    & .side-panel-title {
+      font-size: 16px;
+    }
+    & .side-panel-sub {
+      font-size: var(--fs-text);
+    }
+    & .side-panel-body {
+      padding: 12px 16px;
+    }
+  }
   .side-panel-head {
     min-height: 44px;
     padding: 0 8px 0 14px;
@@ -355,6 +426,21 @@
     & .icon {
       width: 20px;
       height: 20px;
+    }
+  }
+  .side-panel-head .side-panel-btn {
+    position: relative;
+    width: 36px;
+    height: 36px;
+    /* Vertical expansion fills the 44px head; keep horizontal expansion inside the 4px gap. */
+    &::after {
+      content: "";
+      position: absolute;
+      inset: -4px -1px;
+    }
+    & .icon {
+      width: 18px;
+      height: 18px;
     }
   }
   .panel-btn {
@@ -371,13 +457,14 @@
 }
 
 @media (hover: hover) {
-  .side-panel-btn:hover:not(:disabled, [aria-pressed="true"]) {
+  .side-panel-btn:hover:not(:disabled, [aria-pressed="true"], [aria-expanded="true"]) {
     color: var(--text-primary);
     background: var(--bg-hover);
   }
   .panel-btn {
-    &:hover:not(:disabled) {
-      color: var(--text-primary);
+    &:hover:not(:disabled, [aria-pressed="true"], [aria-expanded="true"]) {
+      color: var(--text-strong);
+      background: var(--bg-hover);
       border-color: var(--text-muted);
     }
     &.danger:hover:not(:disabled) {

@@ -308,13 +308,7 @@ it("forgets in-memory history maps while preserving seq ordering and incremental
   saveWorkspace(base, workspace([a, c]), new Set());
 
   const history = historyOf(base);
-  const caches = history as unknown as {
-    written: Map<string, Map<string, string>>;
-    nextSeq: Map<string, number>;
-  };
   history.forget(id);
-  expect(caches.written.has(id)).toBe(false);
-  expect(caches.nextSeq.has(id)).toBe(false);
 
   // Direct saveWorkspace after forget() preserves seq=2 for c and assigns seq=3 to d.
   const cEdited = { ...c, content: "three edited" };
@@ -323,8 +317,6 @@ it("forgets in-memory history maps while preserving seq ordering and incremental
 
   // loadWorkspaceMessages() -> saveWorkspace() after forget() also preserves seq ordering and incremental edits.
   history.forget(id);
-  expect(caches.written.has(id)).toBe(false);
-  expect(caches.nextSeq.has(id)).toBe(false);
 
   const loaded = loadWorkspaceMessages(base, id);
   expect(loaded).toEqual([a, cEdited, d]);

@@ -41,6 +41,7 @@ it("locates host profiles independently of the instance and honors the Codex ove
   const home = resolve("host-home");
   expect(hostPaths({}, home)).toEqual({
     piAgent: join(home, ".pi", "agent"),
+    userSkills: join(home, ".agents", "skills"),
     gemini: join(home, ".gemini"),
     codex: join(home, ".codex"),
   });

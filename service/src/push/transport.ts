@@ -179,7 +179,7 @@ export function encodePush(sub: Subscription, key: webcrypto.JsonWebKey, text: s
     headers: {
       Authorization: `vapid t=${claims}.${signature}, k=${rawKey(key).toString("base64url")}`,
       TTL: "300",
-      Urgency: "normal",
+      Urgency: "high",
       "Content-Type": "application/octet-stream",
       "Content-Encoding": "aes128gcm",
     },

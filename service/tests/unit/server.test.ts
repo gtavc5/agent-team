@@ -1,6 +1,7 @@
 // Real child-process entry point with isolated home, config, and data.
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { once } from "node:events";
+import { WebSocket } from "ws";
 import { spawn, ChildProcess } from "child_process";
 import * as fs from "fs";
 import * as http from "http";
@@ -233,6 +234,15 @@ describe("file preview", () => {
 });
 
 describe("server websocket", () => {
+  it("rejects a sandboxed origin even with a session cookie", async () => {
+    const socket = new WebSocket(`ws://127.0.0.1:${port}`, {
+      origin: "null",
+      headers: { Cookie: cookie },
+    });
+    const [error] = (await once(socket, "error")) as [Error];
+    expect(error.message).toContain("401");
+  });
+
   it("rejects malformed input and stays responsive to authenticated clients", async () => {
     await new Promise<void>((resolve, reject) => {
       const s = net.connect(port, "127.0.0.1", () => {
@@ -358,13 +368,14 @@ describe("server websocket", () => {
     send({
       type: "send_message",
       workspaceId: "ws-h",
-      content: "@first look at this",
+      target: "first",
+      content: "look at this",
       images: [
         { name: "slow", url: "uploads/slow.png" },
         { name: "rejected", url: `uploads/${refused}` },
       ],
     });
-    send({ type: "send_message", workspaceId: "ws-h", content: "@second then fix it" });
+    send({ type: "send_message", workspaceId: "ws-h", target: "second", content: "then fix it" });
     expect([(await next("error")).message, (await next("error")).message]).toEqual([
       "Agent not found: first",
       "Agent not found: second",

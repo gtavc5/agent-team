@@ -81,21 +81,18 @@ beforeAll(async () => {
   fs.writeFileSync(path.join(web, "logo.png"), "png-bytes");
   authConfig = { ...AUTH };
   const auth = new Auth(() => authConfig);
-  handler = new HttpHandler(
+  handler = new HttpHandler({
     auth,
-    web,
-    uploads,
-    base,
-    (id) => (id === "ws-ctx" ? base : undefined),
-    undefined,
-    undefined,
-    undefined,
-    () => ({
+    webDir: web,
+    uploadsDir: uploads,
+    baseDir: base,
+    cwdOf: (id) => (id === "ws-ctx" ? base : undefined),
+    diagnostics: () => ({
       facts: { pi: { value: "/test/pi", source: "instance pin" } },
       issues: [],
       ccpaProxy: proxyHealth,
     }),
-  );
+  });
   server = http.createServer((req, res) => handler.handle(req, res));
   port = await listenOnLoopback(server);
   const login = await request("/login", loginForm);
@@ -444,9 +441,13 @@ it("serves workspace session context and item routes only to authenticated known
   saveWorkspace(base, ws);
   saveIndex(base, [wsId]);
   const original = handler;
-  handler = new HttpHandler(new Auth(() => authConfig), web, uploads, base, (id) =>
-    id === wsId ? base : undefined,
-  );
+  handler = new HttpHandler({
+    auth: new Auth(() => authConfig),
+    webDir: web,
+    uploadsDir: uploads,
+    baseDir: base,
+    cwdOf: (id) => (id === wsId ? base : undefined),
+  });
   setContextWorkerTestConfig({ allowInline: true });
   try {
     const ctx = `/api/workspaces/${wsId}/context`;
@@ -553,6 +554,60 @@ describe("static files", () => {
     for (const name of ["linked", "folder", "..%2findex.html", "../index.html"])
       expect((await avatar(name)).status).toBe(404);
   });
+  it("revalidates avatars for GET and HEAD and serves same-size replacements", async () => {
+    const file = path.join(local(), "cache.jpg");
+    const url = "/avatars/cache.jpg";
+    fs.writeFileSync(file, "first");
+    const time = 1700000000.25;
+    fs.utimesSync(file, time, time);
+    const first = await authenticated(url);
+    expect(first.status).toBe(200);
+    expect(text(first)).toBe("first");
+    const etag = first.headers.etag!;
+    const modified = first.headers["last-modified"]!;
+    expect(etag).toMatch(/^W\/"[^"]+"$/);
+    expect(modified).toBe(new Date(time * 1000).toUTCString());
+    const head = await authenticated(url, { method: "HEAD" });
+    expect(head.status).toBe(200);
+    expect(head.headers.etag).toBe(etag);
+    expect(head.body).toHaveLength(0);
+
+    const invalid = await authenticated(url, { headers: { "If-Modified-Since": "2099" } });
+    expect(invalid.status).toBe(200);
+    expect(text(invalid)).toBe("first");
+
+    const validators: RequestOptions[] = [
+      { headers: { "If-None-Match": etag } },
+      { headers: { "If-None-Match": `"other", ${etag.slice(2)}` } },
+      { headers: { "If-None-Match": "*" }, method: "HEAD" },
+      { headers: { "If-Modified-Since": modified } },
+      { headers: { "If-Modified-Since": "Tuesday, 14-Nov-23 22:13:20 GMT" } },
+      { headers: { "If-Modified-Since": "Tue Nov 14 22:13:21 2023" } },
+    ];
+    for (const options of validators) {
+      const cached = await authenticated(url, options);
+      expect(cached.status).toBe(304);
+      expect(cached.body).toHaveLength(0);
+      expect(cached.headers).toMatchObject({
+        etag,
+        "last-modified": modified,
+        "cache-control": "private, no-cache",
+        "content-security-policy": "sandbox",
+        "x-content-type-options": "nosniff",
+      });
+    }
+
+    fs.writeFileSync(file, "later");
+    fs.utimesSync(file, time, time + 0.5);
+    const changed = await authenticated(url, {
+      headers: { "If-None-Match": etag, "If-Modified-Since": modified },
+    });
+    expect(changed.status).toBe(200);
+    expect(text(changed)).toBe("later");
+    expect(changed.headers.etag).toBeDefined();
+    expect(changed.headers.etag).not.toBe(etag);
+  });
+
   it("serves absolute-form requests for bundled avatars", async () => {
     expect(text(await avatarRequest(`http://127.0.0.1:${port}/avatars/absolute.png`))).toBe(
       "absolute",
@@ -567,7 +622,12 @@ describe("static files", () => {
       process.platform === "win32" ? "junction" : "dir",
     );
     const original = handler;
-    handler = new HttpHandler(new Auth(() => authConfig), web, uploads, temp);
+    handler = new HttpHandler({
+      auth: new Auth(() => authConfig),
+      webDir: web,
+      uploadsDir: uploads,
+      baseDir: temp,
+    });
     try {
       expect((await avatar("logo.png")).status).toBe(404);
     } finally {

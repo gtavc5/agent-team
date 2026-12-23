@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import { exitPopup } from "../ui/useExitMotion";
 import { Icon } from "../ui/Icon";
 import { useT } from "../ui/i18n/chat";
+import { isSelectionOverlayActive, isSelectionOverlayTarget } from "../ui/selectionOverlay";
 import type { AgentInfo } from "../domain/client";
 
 export function StopControl({
@@ -51,12 +52,13 @@ function StopPopover({
   useEffect(() => {
     if (!mode) return;
     const outside = (event: PointerEvent) => {
-      if (root.current?.contains(event.target as Node)) return;
+      if (root.current?.contains(event.target as Node) || isSelectionOverlayTarget(event.target))
+        return;
       clearTimeout(timer.current);
       setMode(null);
     };
     const escape = (event: globalThis.KeyboardEvent) => {
-      if (event.key !== "Escape" || event.defaultPrevented) return;
+      if (event.key !== "Escape" || event.defaultPrevented || isSelectionOverlayActive()) return;
       clearTimeout(timer.current);
       if (root.current?.contains(document.activeElement)) trigger.current?.focus();
       setMode(null);
@@ -100,13 +102,19 @@ function StopPopover({
         if (mode === "hover") {
           // Delay close across the trigger-to-menu gap and keep open if keyboard focus moved inside.
           timer.current = setTimeout(() => {
-            if (!panel.current?.contains(document.activeElement)) setMode(null);
+            if (!panel.current?.contains(document.activeElement) && !isSelectionOverlayActive())
+              setMode(null);
           }, 180);
         }
       }}
       onBlur={(event) => {
         // Presses on the bridge or scrollbar can blur without moving focus.
-        if (!event.relatedTarget || event.currentTarget.contains(event.relatedTarget)) return;
+        if (
+          !event.relatedTarget ||
+          event.currentTarget.contains(event.relatedTarget) ||
+          isSelectionOverlayTarget(event.relatedTarget)
+        )
+          return;
         clearTimeout(timer.current);
         setMode(null);
       }}
@@ -132,7 +140,7 @@ function StopPopover({
         </span>
       </button>
       {mode && (
-        <div ref={exitPopup} className="stop-popover">
+        <div ref={exitPopup} data-ui-busy="overlay" className="stop-popover">
           <div
             ref={panel}
             id={id}

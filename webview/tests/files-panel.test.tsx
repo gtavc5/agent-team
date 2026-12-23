@@ -1,10 +1,10 @@
 import { FileIcon } from "../src/panels/FileIcon";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, fireEvent, waitFor, act } from "@testing-library/react";
-import { FilesPanel } from "../src/panels/FilesPanel";
 import { fileRoots, type FileRoot } from "../src/panels/fileRoots";
+import { FilesPanel } from "../src/panels/FilesPanel";
 import type { FileView } from "../src/panels/fileJson";
-import { languageFor } from "../src/panels/CodeView";
+import { languageFor } from "../src/documents/CodeView";
 import { FileOpenContext, linkFileRef, parseFileRef } from "../src/ui/fileRef";
 import { MdBlock } from "../src/chat/markdown";
 import type { Workspace } from "../src/domain/client";
@@ -93,29 +93,6 @@ describe("FilesPanel", () => {
       );
       return fetchMock;
     }
-
-    it("aborts the FileReader when unmounted during data URL conversion", async () => {
-      const started = vi.fn();
-      const abort = vi.fn();
-      class PendingReader {
-        onabort?: () => void;
-        onloadend?: () => void;
-        readAsDataURL() {
-          started();
-        }
-        abort() {
-          abort();
-          this.onabort?.();
-          this.onloadend?.();
-        }
-      }
-      vi.stubGlobal("FileReader", PendingReader);
-      rawResponse(pngResponse);
-      const { unmount } = open("/w/a.png");
-      await waitFor(() => expect(started).toHaveBeenCalledOnce());
-      unmount();
-      expect(abort).toHaveBeenCalledOnce();
-    });
 
     it.each([
       ["HTTP 401", () => ({ ok: false, status: 401 })],
@@ -216,6 +193,35 @@ describe("FilesPanel", () => {
     await waitFor(() => expect(container.querySelector(".code-view")).not.toBeNull());
     expect(container.querySelector(".fp-path")!.textContent).toBe("src/app.ts");
   });
+
+  it("exposes Preview/Source active state, Outline aria-expanded, and accessible names on icon buttons", async () => {
+    views = {
+      "/w/guide.md": text("/w/guide.md", "# Overview\n\nIntro\n\n## Details\n\nBody text."),
+    };
+    const { container, getByRole, findByRole } = open("/w/guide.md");
+    await waitFor(() => expect(container.querySelector(".md-doc")).not.toBeNull());
+    const preview = getByRole("button", { name: "Preview" });
+    const source = getByRole("button", { name: "Source" });
+    expect(preview.getAttribute("aria-pressed")).toBe("true");
+    expect(source.getAttribute("aria-pressed")).toBe("false");
+
+    const outline = await findByRole("button", { name: "Outline" });
+    expect(outline.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(outline);
+    expect(outline.getAttribute("aria-expanded")).toBe("true");
+
+    for (const control of container.querySelectorAll<HTMLElement>(
+      ".fp-bar button:has(> .icon), .fp-bar a:has(> .icon)",
+    )) {
+      expect(control.getAttribute("aria-label")).toBeTruthy();
+      expect(control.getAttribute("title")).toBeTruthy();
+    }
+
+    fireEvent.click(source);
+    await waitFor(() => expect(container.querySelector(".code-view")).not.toBeNull());
+    expect(source.getAttribute("aria-pressed")).toBe("true");
+    expect(preview.getAttribute("aria-pressed")).toBe("false");
+  });
 });
 
 describe("fileRoots", () => {
@@ -265,11 +271,6 @@ describe("file references in replies", () => {
   it("opens code inside a link once, as the link", () => {
     expect(openRefs("[`src/a.ts`](https://github.com/o/r/blob/main/src/a.ts#L3)")).toEqual([]);
     expect(openRefs("[`src/a.ts`](src/a.ts:12)")).toEqual(["src/a.ts:12"]);
-  });
-
-  it("stays plain text where there is no workspace to open it in", () => {
-    const { container } = md("Fixed in `service/src/index.ts:1182`.");
-    expect(container.querySelector(".file-ref")).toBeNull();
   });
 });
 

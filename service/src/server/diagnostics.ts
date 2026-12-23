@@ -6,6 +6,7 @@ import { hostPaths } from "../storage/host-paths";
 
 import type { AppConfig } from "../config/config";
 import type { ProxyHealth } from "../acp-proxy/metrics";
+import type { BrowserBridgeDiagnosticsSummary } from "./browser-bridge";
 import { discoverLocalPiPackages, packageName } from "../session/pi-agent-home";
 import type { ModelDiscoverySnapshot } from "./model-discovery";
 import { inspectAcpRuntime } from "../acp-provider/agy";
@@ -61,6 +62,7 @@ export function serviceReport(
   env = process.env,
   ccpaProxy: ProxyHealth | null = null,
   platform: NodeJS.Platform = process.platform,
+  browserBridge?: BrowserBridgeDiagnosticsSummary | null,
 ): RuntimeReport {
   const report = runtimeReport(baseDir, env);
   report.ccpaProxy = ccpaProxy;
@@ -136,6 +138,37 @@ export function serviceReport(
         nextStep: acp.error ?? ACP_PREPARE_STEP,
       });
     }
+  }
+
+  if (config.browser) {
+    const transport = config.browser.socket ? "socket" : "tcp";
+    if (browserBridge?.bindError) {
+      report.facts.browserBridge = fact(
+        `bind failed on port ${config.browser.port} (${browserBridge.bindError.code ?? "error"})`,
+        "config.toml: browser",
+      );
+      report.issues.push({
+        severity: "warning",
+        stage: "browser",
+        code: "browser_bridge_bind_failed",
+        value: `port ${config.browser.port} (${browserBridge.bindError.code ?? "bind failed"})`,
+        source: "config.toml: browser.port",
+        impact: "Remote Chrome bridge is unavailable; other YAAT features continue working.",
+        nextStep: `Free port ${config.browser.port} or change [browser].port in config.toml and restart YAAT.`,
+      });
+    } else if (browserBridge?.port) {
+      report.facts.browserBridge = fact(
+        `listening on 127.0.0.1:${browserBridge.port} (${transport})`,
+        "config.toml: browser",
+      );
+    } else {
+      report.facts.browserBridge = fact(
+        `configured (port ${config.browser.port}, ${transport})`,
+        "config.toml: browser",
+      );
+    }
+  } else {
+    report.facts.browserBridge = fact("unconfigured", "config.toml");
   }
 
   for (const [key, value] of Object.entries(config.server.proxy ?? {}))

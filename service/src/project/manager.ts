@@ -160,7 +160,15 @@ export class ProjectManager {
   }
 
   create(name: string, root: string | null, requestModel?: string, cwd?: string): Project {
-    const { model, defaultEffort } = this.dispatch.resolveModel(requestModel);
+    return this.createProject(name, root, cwd, this.dispatch.resolveModel(requestModel));
+  }
+
+  private createProject(
+    name: string,
+    root: string | null,
+    cwd?: string,
+    selection?: { model: string; defaultEffort?: string },
+  ) {
     const taken = root !== null && this.findByRoot(root);
     if (taken) throw new Error(`${root} is already the project "${taken.name}"`);
     const project = this.store.create(name, root);
@@ -174,16 +182,19 @@ export class ProjectManager {
       project.lead = { hostId: lead.hostId, workspaceId: lead.id };
       this.store.save(project);
       this.board.issues(project.id);
-      const preset = this.dispatch.agentPresets()[0];
-      const identity = this.host.projectDefaults?.();
-      this.host.addAgent(
-        lead,
-        identity?.lead_name ?? "Lead",
-        model,
-        identity?.lead_avatar ?? preset.avatar,
-        identity?.lead_color ?? preset.color,
-        defaultEffort,
-      );
+      if (selection) {
+        const { model, defaultEffort } = selection;
+        const preset = this.dispatch.agentPresets()[0] ?? this.dispatch.agentPresets(true)[0];
+        const identity = this.host.projectDefaults?.();
+        this.host.addAgent(
+          lead,
+          identity?.lead_name ?? "Lead",
+          model,
+          identity?.lead_avatar ?? preset?.avatar ?? "L",
+          identity?.lead_color ?? preset?.color ?? "#8AB4F8",
+          defaultEffort,
+        );
+      }
       info = this.projectInfo(project);
     } catch (e) {
       try {
@@ -223,7 +234,13 @@ export class ProjectManager {
     const root = repositoryRoot(cwd);
     const existing = this.findByRoot(root);
     if (existing?.status === "sealed") throw new Error("Project is sealed");
-    const project = existing ?? this.create(name?.trim() || path.basename(root) || root, root);
+    // A manual session still needs its project when no automatic lead is allowed.
+    const title = name?.trim() || path.basename(root) || root;
+    const project =
+      existing ??
+      (this.dispatch.modelCatalog().allExcluded
+        ? this.createProject(title, root)
+        : this.create(title, root));
     // Work there again brings an archived project back.
     if (project.archivedAt && project.status === "active") this.setArchived(project.id, false);
     return project;

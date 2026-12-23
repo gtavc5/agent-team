@@ -40,7 +40,6 @@ import { isCompletedCompactEvent } from "../../../shared/stream-events";
 import { toolCallFor } from "../../../shared/stream-projection";
 import { applyExtensionUi } from "../../../shared/extension-ui";
 import {
-  isAllMention,
   parseRoomTargets,
   type DiscussionRounds,
 } from "../../../shared/room-targets";
@@ -76,7 +75,6 @@ import {
   agentEffortLevels,
   applyEffortChange,
   shouldPersistLocalCommand,
-  isLegacyLocalCommandReply,
   tryHandleCommand,
   type WorkspaceCommandContext,
 } from "./commands";
@@ -102,6 +100,30 @@ import {
   conclusionOf,
   withoutLiveTiming,
 } from "./stream-projection";
+
+export function asideForwardRef(
+  quote: MessageQuote,
+  sources: NonNullable<MessageQuote["sources"]>,
+): ForwardRef {
+  return {
+    messageId: quote.messageId || sources[0].messageId,
+    ...(quote.workspaceId && { workspaceId: quote.workspaceId }),
+    ...(quote.asideId && { asideId: quote.asideId }),
+    ...(quote.anchorMessageId && { anchorMessageId: quote.anchorMessageId }),
+    sources: sources.map((s) => ({
+      agentName: s.agentName,
+      ...(s.agentAvatar !== undefined && { agentAvatar: s.agentAvatar }),
+      messageId: s.messageId,
+      ...(s.contextMode !== undefined && { contextMode: s.contextMode }),
+    })),
+    fromAgent: sources.length === 1 ? sources[0].agentName : "Aside",
+    fromAvatar: sources[0]?.agentAvatar ?? "",
+    preview:
+      sources.length === 1
+        ? clipAsidePreview(sources[0].content, 80)
+        : sources.map((s) => `${s.agentName}: ${clipAsidePreview(s.content, 60)}`).join(" | "),
+  };
+}
 
 function makeForwardRef(
   messageId: string,
@@ -619,7 +641,10 @@ export class Workspace {
             // Rebuilt aside metadata (included) rides every input update so
             // a live client matches a fresh snapshot.
             ...(msg.aside && { aside: msg.aside }),
-            ...(canPromoteQueued(msg, { unreported: this.projectLink?.unreported }) && {
+            ...(canPromoteQueued(msg, {
+              agents: this.agents,
+              unreported: this.projectLink?.unreported,
+            }) && {
               canPromote: true,
             }),
             ...(msg.pendingDelivery && { pendingDelivery: msg.pendingDelivery }),
@@ -1435,13 +1460,10 @@ export class Workspace {
       !state.usage.turns &&
       !this.dispatcher.hasActiveForAgent(agent.info.id) &&
       !this.messages.some(
-        (m, index) =>
+        (m) =>
           m.queuedFor === agent.info.id ||
           m.roomInputs?.some((input) => input.queuedFor === agent.info.id) ||
-          (m.kind === "agent" &&
-            m.agentId === agent.info.id &&
-            !m.localCommand &&
-            !isLegacyLocalCommandReply(this.messages[index - 1], m)),
+          (m.kind === "agent" && m.agentId === agent.info.id && !m.localCommand),
       )
     );
   }
@@ -1549,10 +1571,10 @@ export class Workspace {
     }
     const resolvedTarget =
       target ||
-      (group || (room.first && isAllMention(room.first))
+      (group
         ? (room.firstExplicit?.id ?? this.resolveAgent()?.info.id)
-        : room.first);
-    let cleanContent = group ? room.clean : room.singleClean;
+        : room.firstExplicit?.id);
+    let cleanContent = group || room.first !== undefined ? room.clean : content;
 
     const agent = this.resolveAgent(resolvedTarget);
     if (!agent)
@@ -1615,26 +1637,7 @@ export class Workspace {
         recipient: { id: agent.info.id, name: agent.info.name, model: agent.info.model },
         userText: cleanContent,
       });
-      forwardRef = {
-        messageId: quote.messageId || quote.sources[0].messageId,
-        ...(quote.workspaceId && { workspaceId: quote.workspaceId }),
-        ...(quote.asideId && { asideId: quote.asideId }),
-        ...(quote.anchorMessageId && { anchorMessageId: quote.anchorMessageId }),
-        sources: quote.sources.map((s) => ({
-          agentName: s.agentName,
-          ...(s.agentAvatar !== undefined && { agentAvatar: s.agentAvatar }),
-          messageId: s.messageId,
-          ...(s.contextMode !== undefined && { contextMode: s.contextMode }),
-        })),
-        fromAgent: quote.sources.length === 1 ? quote.sources[0].agentName : "Aside",
-        fromAvatar: quote.sources[0]?.agentAvatar ?? "",
-        preview:
-          quote.sources.length === 1
-            ? clipAsidePreview(quote.sources[0].content, 80)
-            : quote.sources
-                .map((s) => `${s.agentName}: ${clipAsidePreview(s.content, 60)}`)
-                .join(" | "),
-      };
+      forwardRef = asideForwardRef(quote, quote.sources);
     } else if (quote) {
       const sourceId = quote.workspaceId;
       let provenance: string;
@@ -1712,7 +1715,7 @@ export class Workspace {
       attachmentIds?: string[];
     }>,
     onAdmitted?: (failedTargets: Array<{ agentId: string; error: string }>) => void,
-    quoteMeta?: { forwardRef?: ForwardRef; quote?: MessageQuote },
+    meta?: Pick<Message, "forwardRef" | "quote" | "images" | "files">,
   ): Promise<{ failedTargets: Array<{ agentId: string; error: string }> }> {
     this.dispatcher.assertWritable();
     if (!targets.length) throw new Error("No target advisors specified");
@@ -1735,8 +1738,7 @@ export class Workspace {
       content,
       first.prompt,
       {
-        ...(quoteMeta?.forwardRef ? { forwardRef: quoteMeta.forwardRef } : undefined),
-        ...(quoteMeta?.quote ? { quote: quoteMeta.quote } : undefined),
+        ...meta,
         aside: { fanout, index: 0, included: first.included },
         ...(first.attachmentIds?.length ? { attachmentIds: first.attachmentIds } : undefined),
       },
@@ -1754,8 +1756,7 @@ export class Workspace {
           content,
           t.prompt,
           {
-            ...(quoteMeta?.forwardRef ? { forwardRef: quoteMeta.forwardRef } : undefined),
-            ...(quoteMeta?.quote ? { quote: quoteMeta.quote } : undefined),
+            ...meta,
             aside: { fanout, index, included: t.included },
             ...(t.attachmentIds?.length ? { attachmentIds: t.attachmentIds } : undefined),
           },

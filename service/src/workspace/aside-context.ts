@@ -123,6 +123,19 @@ export const ASIDE_FRESH_FRAMING =
   "The main session may have continued past the anchored message, and files on disk and project records reflect current live state. " +
   "Your replies stay in this aside and are not written back to the main session.";
 
+export function asideUserText(turn: Pick<Message, "content" | "images" | "files">): string {
+  const lines = [turn.content];
+  if (turn.images?.length)
+    lines.push(
+      `[Attached images: ${turn.images.map((image) => JSON.stringify(image.name)).join(", ")}]`,
+    );
+  if (turn.files?.length)
+    lines.push(
+      `[Attached files: ${turn.files.map((file) => JSON.stringify(file.name)).join(", ")}]`,
+    );
+  return lines.filter(Boolean).join("\n");
+}
+
 export function buildAsidePrompt(opts: {
   aside: AsideState;
   messages: readonly Message[];
@@ -179,7 +192,7 @@ export function buildAsidePrompt(opts: {
       const quotedPrefix = quotedContent
         ? `[Quoted from ${quotedFrom}]:\n${quotedContent}\n\n`
         : "";
-      turnBlocks.push(`You:\n${quotedPrefix}${item.primary.content}`);
+      turnBlocks.push(`You:\n${quotedPrefix}${asideUserText(item.primary)}`);
       continue;
     }
     const reply = item.message;

@@ -55,6 +55,7 @@ export class LocalHost implements Host {
     private readonly usageRecorder?: UsageRecorder,
     private readonly ccpaProxy?: () => ProviderProxy | undefined,
     private readonly backendObserver?: BackendObserver,
+    private readonly sessionEnv?: () => Record<string, string>,
   ) {
     this.id = id;
     this.label = label;
@@ -154,12 +155,13 @@ export class LocalHost implements Host {
     let session: HostSessionHandle;
     if (cfg.backend === "codex") {
       session = restored
-        ? CodexSession.fromState({ ...restored, config: cfg }, recorder)
-        : new CodexSession(cfg, recorder);
+        ? CodexSession.fromState({ ...restored, config: cfg }, recorder, this.sessionEnv)
+        : new CodexSession(cfg, recorder, this.sessionEnv);
     } else if (cfg.backend === "pi") {
       const options = {
         ...this.piOptions(),
         recordUsage: recorder?.recordUsage,
+        sessionEnv: this.sessionEnv,
       };
       session = restored
         ? PiSession.fromState({ ...restored, config: cfg }, options)

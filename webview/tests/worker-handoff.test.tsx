@@ -63,7 +63,7 @@ it("places the actionable question after the folded session brief", () => {
   const preview = screen.getByRole("button", { name: prompt });
   expect(preview.title).toBe(prompt);
   expect(preview.textContent).toBe(prompt);
-  expect(preview.previousElementSibling?.className).toBe("ap-brief");
+  expect(preview.previousElementSibling?.className).toBe("ap-fold");
   fireEvent.click(preview);
   expect(actions.onOpen).toHaveBeenCalledWith("w1");
   act(() => setLocaleOverride("zh-CN"));
@@ -92,9 +92,9 @@ it("clears the prompt when the authoritative workspace update omits it", () => {
   expect(session().awaitsUser).toBe(false);
   expect(session().awaitsUserPrompt).toBeUndefined();
 });
-it("opens the waiting worker from the lead's Agents panel", () => {
+it("opens the waiting worker from the lead's Agents panel", async () => {
   bootProjectApp([lead, waiting], [project], lead.id);
   fireEvent.click(document.querySelector(".agents-chip")!);
-  fireEvent.click(screen.getByRole("button", { name: prompt }));
+  fireEvent.click(await screen.findByRole("button", { name: prompt }));
   expect(localStorage.getItem("activeWsId")).toBe(waiting.id);
 });

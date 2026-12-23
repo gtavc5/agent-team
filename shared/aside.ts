@@ -586,38 +586,6 @@ export function countAsideTurns(messages: readonly AsideSummaryMessage[]): numbe
   return count;
 }
 
-const MENTION_BOUNDARY = /^$|[\s.,，。：:;；!?！？]/;
-
-export function extractAsideMentions(
-  content: string,
-  knownNames: readonly string[] = [],
-): string[] {
-  const sortedKnown = [
-    ...new Set(knownNames.map((n) => n.trim()).filter((n) => n.includes(" "))),
-  ].sort((a, b) => b.length - a.length);
-  const names: string[] = [];
-  const regex = /(?:^|\s)@/g;
-  for (const match of content.matchAll(regex)) {
-    const start = (match.index ?? 0) + match[0].length;
-    const rest = content.slice(start);
-    const restLower = rest.toLowerCase();
-    const multiWord = sortedKnown.find((name) => {
-      const lower = name.toLowerCase();
-      return (
-        restLower.startsWith(lower) &&
-        MENTION_BOUNDARY.test(rest.slice(name.length, name.length + 1))
-      );
-    });
-    if (multiWord) {
-      names.push(multiWord);
-      continue;
-    }
-    const token = rest.match(/^(\S+)/)?.[1]?.trim();
-    if (token) names.push(token);
-  }
-  return names;
-}
-
 /**
  * Single default-target rule shared by AsideHub routing and ChatComposer hints:
  * walks backward over replies, targeted inputs, and `joined` dividers so inviting

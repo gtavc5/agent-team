@@ -1,3 +1,4 @@
+import { productionRoot } from "../ui/builds";
 import { useEffect, useRef, useState } from "react";
 import { tWorkspace } from "../ui/i18n/workspace";
 
@@ -72,7 +73,18 @@ export function usePush(connected: boolean) {
   const [key, setKey] = useState("");
   const [sub, setSub] = useState<PushSubscription | null>(null);
   const [status, setStatus] = useState<PushStatus>();
+  const [busy, setBusy] = useState(false),
+    [testing, setTesting] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const guidance = pushGuidance();
+
   const latestAction = useRef(0);
+
+  useEffect(() => {
+    if (!status || busy || testing) return;
+    const timer = setTimeout(() => setStatus(undefined), status.tone === "error" ? 8000 : 4000);
+    return () => clearTimeout(timer);
+  }, [status, busy, testing]);
 
   // Fence async status updates so a slow background init or earlier click cannot clobber a newer gesture.
   function startAction() {
@@ -82,18 +94,17 @@ export function usePush(connected: boolean) {
     };
   }
 
-  const [busy, setBusy] = useState(false),
-    [testing, setTesting] = useState(false);
-  const [attempt, setAttempt] = useState(0);
-  const guidance = pushGuidance();
-
   useEffect(() => {
     if (!connected || guidance) return;
     let live = true;
     const id = latestAction.current;
     const init = async () => {
       // Prepare the worker and application key before the bell gesture, including on iOS.
-      await navigator.serviceWorker.register("./sw.js", { scope: "./", updateViaCache: "none" });
+      const root = productionRoot(location.href);
+      await navigator.serviceWorker.register(new URL("sw.js", root), {
+        scope: root.href,
+        updateViaCache: "none",
+      });
       const [reg, { publicKey }] = await Promise.all([
         navigator.serviceWorker.ready,
         api<{ publicKey: string }>("public-key"),
@@ -189,9 +200,42 @@ export function usePush(connected: boolean) {
     }
   }
 
+  const receipt = useRef<((status: PushStatus) => void) | null>(null);
+  useEffect(() => {
+    const worker = navigator.serviceWorker;
+    if (!worker) return;
+    function receive({
+      data,
+    }: MessageEvent<{ type?: unknown; ok?: unknown; permission?: unknown; error?: unknown }>) {
+      if (data?.type !== "yaat.push-test-receipt" || typeof data.ok !== "boolean") return;
+      receipt.current?.(
+        data.ok
+          ? {
+              text: "Test notification received here. If hidden, check system notification settings.",
+              tone: "saved",
+            }
+          : {
+              text:
+                data.permission === "denied"
+                  ? "Notifications are blocked in browser settings"
+                  : typeof data.error === "string"
+                    ? `Could not show notification (${data.error})`
+                    : "Could not show notification",
+              tone: "error",
+            },
+      );
+    }
+    worker.addEventListener("message", receive);
+    return () => worker.removeEventListener("message", receive);
+  }, []);
+
   async function testPush() {
     if (testing || !connected) return;
     const report = startAction();
+    // The browser can receive the push before the broadcast HTTP response.
+    const delivery = new Promise<PushStatus>((resolve) => {
+      receipt.current = resolve;
+    });
     setTesting(true);
     report(tWorkspace("pushSendingTest"));
     try {
@@ -201,17 +245,37 @@ export function usePush(connected: boolean) {
         failed: number;
       }>("test", {});
       // Put problems first so they stay visible when a narrow strip truncates the status.
-      const counts = [
+      const problems = [
         failed && tWorkspace("pushCountFailed", { count: failed }),
         expired && tWorkspace("pushCountExpired", { count: expired }),
-        accepted && tWorkspace("pushCountAccepted", { count: accepted }),
-      ].filter(Boolean);
-      if (counts.length)
-        report(counts.join(tWorkspace("gitListSep")), failed || expired ? "error" : "saved");
-      else report(sub || guidance ? tWorkspace("pushNoDevices") : tWorkspace("pushEnableFirst"));
+      ]
+        .filter(Boolean)
+        .join(tWorkspace("gitListSep"));
+      const relay = accepted ? tWorkspace("pushSentRelay", { count: accepted }) : "";
+      if (!relay && !problems) {
+        report(sub || guidance ? tWorkspace("pushNoDevices") : tWorkspace("pushEnableFirst"));
+        return;
+      }
+      const result = (text: string, tone?: PushStatus["tone"]) =>
+        report([text, problems].filter(Boolean).join(" · "), problems ? "error" : tone);
+      result(relay);
+      if (accepted && sub && !guidance) {
+        const timer = setTimeout(
+          () =>
+            receipt.current?.({
+              text: tWorkspace("pushNoReceipt", { relay }),
+              tone: "error",
+            }),
+          4500,
+        );
+        const received = await delivery;
+        clearTimeout(timer);
+        result(received.text, received.tone);
+      }
     } catch (error) {
       report(failure(error, tWorkspace("pushTestFailed")), "error");
     } finally {
+      receipt.current = null;
       setTesting(false);
     }
   }

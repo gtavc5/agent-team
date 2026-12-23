@@ -8,20 +8,25 @@ import { setTimeout as delay } from "node:timers/promises";
 
 import { isCI } from "./test-reporter.mjs";
 
-export function workerSlots() {
-  const cap = Number(process.env.YAAT_TEST_MAX_WORKERS ?? Infinity);
-  if (!(cap === Infinity || (Number.isSafeInteger(cap) && cap >= 1)))
-    throw new Error("YAAT_TEST_MAX_WORKERS must be a positive integer");
-  // Leave room for the OS, Vite and the two Vitest coordinators.
-  return Math.max(
-    1,
-    Math.min(availableParallelism(), Math.floor((totalmem() / 2 ** 30 - 2) / 2), cap),
-  );
+// Reserve memory for the OS, Vite and the two Vitest coordinators.
+export function hostSlots() {
+  return Math.max(1, Math.min(availableParallelism(), Math.floor((totalmem() / 2 ** 30 - 2) / 2)));
 }
 
-// Each browser worker starts Chromium's renderer and utility processes in addition to Vitest.
-export function browserWorkers(slots = workerSlots()) {
-  return Math.max(1, Math.min(4, Math.floor(slots / 3)));
+// Size each pool from host capacity before applying the operator's per-pool limit.
+export function workerSlots(
+  automatic = hostSlots(),
+  cap = Number(process.env.YAAT_TEST_MAX_WORKERS ?? Infinity),
+) {
+  if (!(cap === Infinity || (Number.isSafeInteger(cap) && cap >= 1)))
+    throw new Error("YAAT_TEST_MAX_WORKERS must be a positive integer");
+  return Math.max(1, Math.min(automatic, cap));
+}
+
+// Local pools have a predictable default independent of host capacity.
+// CI and build/check scheduling still use the host budget.
+export function localWorkers(limit = Number(process.env.YAAT_TEST_MAX_WORKERS ?? 2)) {
+  return workerSlots(2, limit);
 }
 
 export async function runBudgetedTasks(tasks, { budget = workerSlots(), reserved = null } = {}) {

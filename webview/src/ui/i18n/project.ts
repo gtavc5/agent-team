@@ -174,6 +174,18 @@ export const projectMessages = {
     en: "Delete project",
     "zh-CN": "删除项目",
   },
+  projectActionsLabel: {
+    en: "Project actions",
+    "zh-CN": "项目操作",
+  },
+  boxSelectLabel: {
+    en: "Box select",
+    "zh-CN": "框选",
+  },
+  boxSelectTitle: {
+    en: "Select a region to attach to chat",
+    "zh-CN": "选择要附加到聊天的区域",
+  },
 
   // Board banners & empty states
   brokenFileSuffix: {
@@ -251,6 +263,10 @@ export const projectMessages = {
   backLabel: {
     en: "Back",
     "zh-CN": "返回",
+  },
+  backToNotes: {
+    en: "Back to notes",
+    "zh-CN": "返回笔记",
   },
   askLead: {
     en: "Ask the lead",

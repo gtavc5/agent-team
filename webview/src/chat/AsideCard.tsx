@@ -1,4 +1,6 @@
+import { ExcerptSearch } from "./markdown";
 import { Icon } from "../ui/Icon";
+import { isSelectionOverlayActive, isSelectionOverlayTarget } from "../ui/selectionOverlay";
 import { messageProse } from "../../../shared/reply-workflow";
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import {
@@ -109,6 +111,7 @@ export interface AsideCardProps {
   onCancelSubagent?: (asideId: string, agentId: string, taskId: string) => void;
   expandSignalRev?: number;
   highlightAsideMessageId?: string | null;
+  searchTarget?: { asideMessageId?: string; query?: string };
 }
 
 export const AsideCard = memo(function AsideCard(props: AsideCardProps) {
@@ -135,6 +138,7 @@ function AsideCardBody({
   onLoadDetails,
   onCancelSubagent,
   highlightAsideMessageId = null,
+  searchTarget,
 }: AsideCardProps) {
   const client = useServerClient();
   const { connected, snapshotReady, connectionEpoch } = useConnectionStatus();
@@ -150,6 +154,7 @@ function AsideCardBody({
     null,
   );
   const cardRef = useRef<HTMLDivElement>(null);
+  const cardFold = useChatFold(expanded);
   const fold = useChatFold(foldOpen);
 
   // An openly rendered card must never sit blank waiting for history nobody
@@ -190,6 +195,7 @@ function AsideCardBody({
   useEffect(() => {
     if (!openMenuKey) return;
     const onPointerDown = (e: PointerEvent) => {
+      if (isSelectionOverlayTarget(e.target)) return;
       if (cardRef.current && !cardRef.current.contains(e.target as Node)) {
         setOpenMenuKey(null);
       } else if (!(e.target as Element)?.closest(".aside-advisor-menu-wrap")) {
@@ -198,6 +204,7 @@ function AsideCardBody({
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        if (isSelectionOverlayActive()) return;
         e.stopPropagation();
         setOpenMenuKey(null);
       }
@@ -247,6 +254,9 @@ function AsideCardBody({
   ) : null;
 
   const bundleSources = collectBundleSources(aside);
+  const quoteAll = bundleSources.length >= 2;
+  const quoteLabel = quoteAll ? "Quote all aside conclusions" : "Quote aside conclusion";
+  const toggleLabel = expanded ? "Collapse" : "Expand";
   const streamingAgents = aside.agents.filter((a) => isAdvisorStreaming(a, aside.messages));
 
   const handleToggleMenu = useCallback((id: string, align: "left" | "right") => {
@@ -254,73 +264,42 @@ function AsideCardBody({
   }, []);
   const handleCloseMenu = useCallback(() => setOpenMenuKey(null), []);
 
-  if (!expanded) {
-    return (
-      <div className="aside-collapsed" data-aside-id={aside.id}>
-        <AsideAvatars agents={aside.agents} />
-        <span className="clip aside-collapsed-summary">
-          <span className="aside-collapsed-title">Aside</span> · {turnCount}{" "}
-          {turnCount === 1 ? "turn" : "turns"}
-          {latestPreview && ` · ${latestPreview}`}
-        </span>
-        <div className="aside-collapsed-actions">
-          {bundleSources.length > 0 && (
-            <button
-              type="button"
-              className="btn-inline aside-quote-bundle-btn"
-              title="Quote aside conclusions into main composer"
-              onClick={(e) => {
-                e.stopPropagation();
-                onQuoteBundle(aside, bundleSources);
-              }}
-            >
-              {bundleSources.length >= 2 ? "Quote all" : "Quote"}
-            </button>
-          )}
-          <button
-            type="button"
-            className="btn-inline aside-expand-btn"
-            onClick={() => onExpandedChange(aside.id, true)}
-          >
-            Expand
-          </button>
-        </div>
-      </div>
-    );
-  }
-
   const renderItem = (item: AsideDisplayItem<Message>) => (
-    <AsideTurnRow
+    <ExcerptSearch
       key={item.id}
-      item={item}
-      aside={aside}
-      parentAgents={parentAgents}
-      user={user}
-      openMenuKey={openMenuKey}
-      onToggleMenu={handleToggleMenu}
-      onCloseMenu={handleCloseMenu}
-      onQuoteSingle={onQuoteSingle}
-      onJumpToMessage={onJumpToMessage}
-      onJumpToAside={onJumpToAside}
-      onJumpToWorkspaceMessage={onJumpToWorkspaceMessage}
-      onOpenRaw={onOpenRaw}
-      onLoadDetails={onLoadDetails}
-      onCancelSubagent={onCancelSubagent}
-      highlighted={
-        highlightAsideMessageId != null &&
-        ((item.kind === "agent" && item.message.id === highlightAsideMessageId) ||
-          (item.kind === "user" && item.primary.id === highlightAsideMessageId))
-      }
-    />
+      value={searchTarget?.asideMessageId === item.id ? searchTarget.query : undefined}
+    >
+      <AsideTurnRow
+        item={item}
+        aside={aside}
+        parentAgents={parentAgents}
+        user={user}
+        openMenuKey={openMenuKey}
+        onToggleMenu={handleToggleMenu}
+        onCloseMenu={handleCloseMenu}
+        onQuoteSingle={onQuoteSingle}
+        onJumpToMessage={onJumpToMessage}
+        onJumpToAside={onJumpToAside}
+        onJumpToWorkspaceMessage={onJumpToWorkspaceMessage}
+        onOpenRaw={onOpenRaw}
+        onLoadDetails={onLoadDetails}
+        onCancelSubagent={onCancelSubagent}
+        highlighted={
+          highlightAsideMessageId != null &&
+          ((item.kind === "agent" && item.message.id === highlightAsideMessageId) ||
+            (item.kind === "user" && item.primary.id === highlightAsideMessageId))
+        }
+      />
+    </ExcerptSearch>
   );
 
   return (
     <div
       ref={cardRef}
-      className={`aside-card${isScoped ? " aside-card-scoped" : ""}`}
+      className={expanded ? `aside-card${isScoped ? " aside-card-scoped" : ""}` : "aside-collapsed"}
       data-aside-id={aside.id}
       onClick={(e) => {
-        if (window.getSelection()?.toString()) return;
+        if (!expanded || isSelectionOverlayActive() || window.getSelection()?.toString()) return;
         const target = e.target as Element | null;
         if (
           target?.closest(
@@ -332,34 +311,29 @@ function AsideCardBody({
         onEnterScope(aside.id);
       }}
     >
-      <div className="aside-card-header">
+      <div className="aside-card-header" ref={cardFold.header}>
         <div className="aside-card-title">
           <AsideAvatars agents={aside.agents} />
           <span className="aside-card-label">Aside</span>
-          <span
-            className="aside-capability"
-            title="Read-only: advisors can inspect files but cannot edit them."
-          >
-            · no file edits
-          </span>
+          {expanded ? (
+            <span
+              className="clip aside-capability"
+              title="Read-only: advisors can inspect files but cannot edit them."
+            >
+              · no file edits
+            </span>
+          ) : (
+            <span className="clip aside-collapsed-summary">
+              · {turnCount} {turnCount === 1 ? "turn" : "turns"}
+              {latestPreview && ` · ${latestPreview}`}
+            </span>
+          )}
         </div>
         <div className="aside-card-actions">
-          <button
-            type="button"
-            className="btn-inline aside-quote-bundle-btn"
-            disabled={bundleSources.length === 0}
-            title="Quote aside conclusions into main composer"
-            onClick={(e) => {
-              e.stopPropagation();
-              onQuoteBundle(aside, bundleSources);
-            }}
-          >
-            {bundleSources.length >= 2 ? "Quote all" : "Quote"}
-          </button>
-          {streamingAgents.length > 0 && (
+          {expanded && streamingAgents.length > 0 && (
             <button
               type="button"
-              className="btn-inline aside-stop-btn"
+              className="btn-inline icon-btn aside-stop-btn"
               aria-label="Stop aside"
               title="Stop aside"
               onClick={(e) => {
@@ -370,55 +344,82 @@ function AsideCardBody({
               <Icon name="stop" />
             </button>
           )}
+          {(expanded || bundleSources.length > 0) && (
+            <button
+              type="button"
+              className="btn-inline icon-btn aside-quote-bundle-btn"
+              aria-label={quoteLabel}
+              title={quoteLabel}
+              disabled={bundleSources.length === 0}
+              onClick={(e) => {
+                e.stopPropagation();
+                onQuoteBundle(aside, bundleSources);
+              }}
+            >
+              <Icon name={quoteAll ? "quoteAll" : "quote"} />
+            </button>
+          )}
           <button
             type="button"
-            className="btn-inline aside-collapse-btn"
+            className={`btn-inline icon-btn ${expanded ? "aside-collapse-btn" : "aside-expand-btn"}`}
+            ref={cardFold.toggle}
+            aria-expanded={expanded}
+            aria-label={toggleLabel}
+            title={toggleLabel}
             onClick={(e) => {
               e.stopPropagation();
-              if (isScoped && onExitScope() === false) return;
-              onExpandedChange(aside.id, false);
+              if (expanded && isScoped && onExitScope() === false) return;
+              cardFold.prepare("top", aside.messagesLoaded ? "overflow" : "always");
+              onExpandedChange(aside.id, !expanded);
             }}
           >
-            Collapse
+            <Icon name="chevronDown" className="aside-caret" />
           </button>
         </div>
       </div>
 
-      <div className="aside-card-body">
-        {!hasFold && loadOlderButton}
-        {foldedTurnCount > 0 && (
-          <div className="aside-fold-wrap">
-            <div className="aside-fold-head" ref={fold.header}>
-              <button
-                type="button"
-                className="aside-fold-toggle"
-                ref={fold.toggle}
-                aria-expanded={foldOpen}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  fold.prepare("top");
-                  setFoldOpen((prev) => !prev);
-                }}
-              >
-                <Icon name="chevron" />
-                <span>{foldLabel}</span>
-              </button>
+      {cardFold.mounted && (
+        <ChatFoldBody
+          body={cardFold.body}
+          inner={cardFold.inner}
+          open={expanded}
+          className="aside-card-body"
+        >
+          {!hasFold && loadOlderButton}
+          {foldedTurnCount > 0 && (
+            <div className="aside-fold-wrap">
+              <div className="aside-fold-head" ref={fold.header}>
+                <button
+                  type="button"
+                  className="aside-fold-toggle"
+                  ref={fold.toggle}
+                  aria-expanded={foldOpen}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    fold.prepare("top");
+                    setFoldOpen((prev) => !prev);
+                  }}
+                >
+                  <Icon name="chevron" className="aside-caret" />
+                  <span>{foldLabel}</span>
+                </button>
+              </div>
+              {fold.mounted && (
+                <ChatFoldBody
+                  body={fold.body}
+                  inner={fold.inner}
+                  open={foldOpen}
+                  className="aside-fold-list"
+                >
+                  {loadOlderButton}
+                  {olderItems.map(renderItem)}
+                </ChatFoldBody>
+              )}
             </div>
-            {fold.mounted && (
-              <ChatFoldBody
-                body={fold.body}
-                inner={fold.inner}
-                open={foldOpen}
-                className="aside-fold-list"
-              >
-                {loadOlderButton}
-                {olderItems.map(renderItem)}
-              </ChatFoldBody>
-            )}
-          </div>
-        )}
-        {visibleItems.map(renderItem)}
-      </div>
+          )}
+          {visibleItems.map(renderItem)}
+        </ChatFoldBody>
+      )}
     </div>
   );
 }

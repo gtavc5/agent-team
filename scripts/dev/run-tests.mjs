@@ -3,10 +3,11 @@ import { createRequire } from "node:module";
 import { availableParallelism, totalmem } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { fastFiles, offlinePiJourneys } from "./test-tiers.mjs";
+import { offlinePiJourneys } from "./test-tiers.mjs";
 import { entryHint, isCI, rerunCommand, useNativeReporter } from "./test-reporter.mjs";
 import {
-  browserWorkers,
+  localWorkers,
+  hostSlots,
   jobPreload,
   runCiTestPhases,
   runParallelChecks,
@@ -97,15 +98,107 @@ async function timed(label, run) {
   return status;
 }
 
-async function runRoot() {
+const parallel = async (...runs) => (await Promise.all(runs)).find(Boolean) ?? 0;
+const journeyFlags = (workers) => ["--fileParallelism", `--maxWorkers=${Math.min(2, workers)}`];
+
+async function runSelected(tier, args) {
+  const { impactArgs, isIgnoredDoc } = await import("./test-impact.mjs");
+  const slow = tier === "slow";
+  const { plan, json, dryRun } = impactArgs(args, slow);
+  const { selected, skipped, mode } = plan;
+  if (json) {
+    console.log(JSON.stringify(plan, null, 2));
+    return 0;
+  }
+  for (const reason of plan.reasons) console.log(reason);
+  if (plan.tags) console.log(`[slow] tags: ${plan.tags.join(", ")}`);
+  console.log(
+    `[${tier}]${slow ? "" : " " + mode} · ${selected.length} selected · ${skipped} skipped`,
+  );
+  if (dryRun) {
+    for (const { file, reasons } of selected) console.log(`${file} — ${reasons.join(", ")}`);
+    return 0;
+  }
+  if (mode === "full")
+    throw Error(
+      "Review the impact and explicitly name each required tag with npm run test:slow -- <tags>.",
+    );
+  if (mode === "targeted" && !selected.length) {
+    if (!plan.files.length)
+      throw Error(
+        "Empty Git diff. To test committed changes, pass a base SHA before the changes or use --files <paths>.",
+      );
+    if (!plan.files.every(isIgnoredDoc))
+      throw Error("No runnable tests selected. Use --files <paths> to specify affected tests.");
+    console.log("[impact] Documentation changes only. No tests run.");
+    return 0;
+  }
+  const groups = Object.groupBy(selected, (test) => test.suite);
+  const paths = (name) => (groups[name] ?? []).map((test) => test.file);
+  const workers = localWorkers();
+  const run = (name, workspace, suite, flags) => {
+    const files = paths(name);
+    if (!files.length) return Promise.resolve(0);
+    const filters = files.map((file) => file.slice(workspace.length + 1));
+    return runWorkspace(workspace, suite, [...flags, ...filters], join(repo, workspace), true);
+  };
+  const workerFlag = `--maxWorkers=${workers}`;
+  const units = (name) =>
+    run(name, name, "unit", [workerFlag, ...(slow ? ["--tagsFilter=!mixed-tier or !fast"] : [])]);
+  const tooling = () =>
+    paths("tooling").length
+      ? runAsync(["--test", `--test-concurrency=${workers}`, ...paths("tooling")], repo)
+      : Promise.resolve(0);
+  const service = () => units("service");
+  const web = () =>
+    workers === 1
+      ? units("webview").then((status) => status || tooling())
+      : parallel(units("webview"), tooling());
+  const browser = () => run("browser", "webview", "browser", ["--from-suite", workerFlag]);
+  const e2e = async () => {
+    if (!paths("e2e").length) return 0;
+    const offline = paths("e2e").some((file) =>
+      offlinePiJourneys.includes(file.slice("service/".length)),
+    );
+    return (
+      (await buildWebview()) ||
+      run("e2e", "service", "e2e", ["--from-suite", ...(offline ? [] : journeyFlags(workers))])
+    );
+  };
+  const execute = async () => {
+    if ((paths("service").length || paths("e2e").length) && (await buildPiExtensions())) return 1;
+    if (workers === 1) return (await service()) || (await web()) || (await browser()) || e2e();
+    if (totalmem() > 24 * 2 ** 30 && hostSlots() > 4 * workers)
+      return parallel(service(), web(), browser(), e2e());
+    // On smaller hosts share Chromium only after jsdom exits. Keep full-stack journeys exclusive.
+    const frontend = web();
+    if (hostSlots() >= 3 * workers + 1)
+      return (
+        (await parallel(
+          service(),
+          frontend.then((status) => status || browser()),
+        )) || e2e()
+      );
+    return (await parallel(service(), frontend)) || (await browser()) || e2e();
+  };
+  const lock = slow
+    ? "slow"
+    : paths("browser").length
+      ? "browser"
+      : paths("e2e").length
+        ? "e2e"
+        : "unit";
+  return withTestLock(lock, () => timed(tier, execute));
+}
+
+async function runRoot(tier, args) {
   const workspaceRun = (workspace, suite, flags = []) =>
-    runWorkspace(workspace, suite, flags, join(repo, workspace), tier === "ci" || tier === "slow");
-  const parallel = async (...runs) => (await Promise.all(runs)).find(Boolean) ?? 0;
+    runWorkspace(workspace, suite, flags, join(repo, workspace), tier === "ci");
   const workers = !(tier === "ci" && isCI(process.env))
-    ? Math.max(1, Math.min(4, Math.floor(workerSlots() / 2)))
-    : Math.max(1, Math.min(4, Math.ceil(availableParallelism() / 3)));
+    ? localWorkers()
+    : workerSlots(Math.min(4, hostSlots(), Math.ceil(availableParallelism() / 3)));
   const pools = async (...jobs) => {
-    if (isCI(process.env) || workerSlots() > 1) return parallel(...jobs.map((run) => run()));
+    if (workers > 1) return parallel(...jobs.map((run) => run()));
     for (const run of jobs) {
       const failure = await run();
       if (failure) return failure;
@@ -113,15 +206,21 @@ async function runRoot() {
     return 0;
   };
   const workerFlag = `--maxWorkers=${workers}`;
-  const tooling = () => runAsync(["--test", "scripts/dev/*.test.{ts,mjs}"], repo);
-  const chromiumWorkers = tier === "ci" && isCI(process.env) ? workers : browserWorkers();
+  const tooling = () =>
+    runAsync(
+      [
+        "--test",
+        ...(tier === "ci" ? [] : [`--test-concurrency=${workers}`]),
+        "scripts/dev/*.test.{ts,mjs}",
+      ],
+      repo,
+    );
   const browser = () =>
-    workspaceRun("webview", "browser", ["--from-suite", `--maxWorkers=${chromiumWorkers}`]);
+    workspaceRun("webview", "browser", ["--from-suite", `--maxWorkers=${workers}`]);
   const localJourneys = () =>
     workspaceRun("service", "e2e", [
       "--from-suite",
-      "--fileParallelism",
-      `--maxWorkers=${Math.min(2, chromiumWorkers)}`,
+      ...journeyFlags(workers),
       ...offlinePiJourneys.map((file) => `--exclude=${file}`),
     ]);
   switch (tier) {
@@ -132,10 +231,10 @@ async function runRoot() {
       if (args.length) throw new Error("Use npm run check without filters.");
       return runCheck();
     case "unit":
-      return (
-        (await workspaceRun("service", tier, args)) ||
-        (await workspaceRun("webview", tier, args)) ||
-        (args.length ? 0 : tooling())
+      return pools(
+        () => workspaceRun("service", tier, args),
+        () => workspaceRun("webview", tier, args),
+        ...(args.length ? [] : [tooling]),
       );
     case "fast":
       if (args.length)
@@ -150,31 +249,6 @@ async function runRoot() {
       return workspaceRun("webview", tier, args);
     case "e2e":
       return workspaceRun("service", tier, args);
-    case "slow": {
-      if (args.length) throw new Error("Use npm run test:slow without filters.");
-      const stabilityE2e = async () => (await buildWebview()) || localJourneys();
-      const exclude = (globs) => globs.map((glob) => `--exclude=${glob}`);
-      const remainingUnits = (workspace) =>
-        workspaceRun(workspace, "unit", [
-          workerFlag,
-          ...exclude(fastFiles[workspace]),
-          "--tagsFilter=!mixed-tier or !fast",
-        ]);
-      const units = () =>
-        pools(
-          () => remainingUnits("service"),
-          () => remainingUnits("webview"),
-          tooling,
-        );
-      const otherSlowSlots = 2 * workers + chromiumWorkers + Math.min(2, chromiumWorkers);
-      return timed("slow", async () => {
-        const built = await buildPiExtensions();
-        if (built) return built;
-        if (totalmem() <= 24 * 2 ** 30 || workerSlots() <= otherSlowSlots)
-          return (await units()) || (await browser()) || stabilityE2e();
-        return parallel(units(), browser(), stabilityE2e());
-      });
-    }
     case "ci": {
       if (args.length) throw new Error("Use npm run test:ci without filters.");
       const check = process.env.YAAT_CI_CHECK === "1";
@@ -257,8 +331,8 @@ async function runWorkspace(workspace, tier, input, cwd = process.cwd(), built =
   }[tier];
   const fromSuite = args[0] === "--from-suite";
   if (fromSuite) args.shift();
-  if (tier === "browser" && !fromSuite && !args.some((arg) => /^--maxWorkers(?:=|$)/.test(arg)))
-    args.unshift(`--maxWorkers=${browserWorkers()}`);
+  if (tier !== "e2e" && !fromSuite && !args.some((arg) => /^--maxWorkers(?:=|$)/.test(arg)))
+    args.unshift(`--maxWorkers=${localWorkers()}`);
   const flags = [...(config ? ["--config", config] : []), ...args];
   const delimiter = flags.indexOf("--");
   const cliFlags = flags.slice(0, delimiter < 0 ? undefined : delimiter);
@@ -319,6 +393,15 @@ async function runWorkspace(workspace, tier, input, cwd = process.cwd(), built =
   });
 }
 
-process.exitCode = await withTestLock(tier, () =>
-  workspace === "root" ? runRoot() : runWorkspace(workspace, tier, args),
-);
+if (workspace === "root" && ["impact", "slow"].includes(tier)) {
+  try {
+    process.exitCode = await runSelected(tier, args);
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = 1;
+  }
+} else {
+  process.exitCode = await withTestLock(tier, () =>
+    workspace === "root" ? runRoot(tier, args) : runWorkspace(workspace, tier, args),
+  );
+}

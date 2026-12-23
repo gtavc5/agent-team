@@ -244,6 +244,14 @@ export const workspaceMessages = {
   pushCountFailed: { en: "{count} failed", "zh-CN": "{count} 失败" },
   pushCountExpired: { en: "{count} expired", "zh-CN": "{count} 已过期" },
   pushCountAccepted: { en: "{count} accepted", "zh-CN": "{count} 已接受" },
+  pushSentRelay: {
+    en: "Sent to push relay ({count})",
+    "zh-CN": "已发送到推送中继（{count}）",
+  },
+  pushNoReceipt: {
+    en: "{relay}. No receipt here yet. Check the network or other devices.",
+    "zh-CN": "{relay}。尚未收到回执，请检查网络或其他设备。",
+  },
   pushNoDevices: { en: "No subscribed devices", "zh-CN": "没有已订阅的设备" },
   pushEnableFirst: { en: "Enable notifications first", "zh-CN": "请先启用通知" },
   pushTestFailed: { en: "Test push failed", "zh-CN": "测试推送失败" },
@@ -384,6 +392,19 @@ export const workspaceMessages = {
 
   // Quota panel
   noQuotaData: { en: "No quota data", "zh-CN": "暂无配额数据" },
+  quotaLabel: { en: "Quota", "zh-CN": "配额" },
+  quotaLeftPct: { en: "{pct}% left", "zh-CN": "剩余 {pct}%" },
+  quotaAwaitingRefresh: { en: "Awaiting refresh", "zh-CN": "等待刷新" },
+  quotaWaitingProviderSetup: {
+    en: "Waiting for provider setup",
+    "zh-CN": "等待提供商配置",
+  },
+  quotaNoUsageReported: { en: "No usage reported", "zh-CN": "未报告用量" },
+  quotaRemainingTableLabel: {
+    en: "Remaining quota and reset times",
+    "zh-CN": "剩余配额与重置时间",
+  },
+  quotaProviderHeader: { en: "Provider", "zh-CN": "提供商" },
   quotaUsed: {
     en: "Quota used",
     "zh-CN": "配额使用",
@@ -506,7 +527,7 @@ export const workspaceMessages = {
     "zh-CN": "不支持",
   },
   quotaStale: {
-    en: "stale",
+    en: "Stale",
     "zh-CN": "已过期",
   },
   quotaPctUsed: {
@@ -547,6 +568,7 @@ export const workspaceMessages = {
   themeDark: { en: "Dark", "zh-CN": "深色" },
   localWallpaper: { en: "Local wallpaper", "zh-CN": "本地壁纸" },
   chooseOrDropImage: { en: "Choose or drop an image", "zh-CN": "选择或拖入图片" },
+  chooseOrDropWallpaper: { en: "Choose or drop wallpaper", "zh-CN": "选择或拖入壁纸" },
   loadingWallpaper: { en: "Loading…", "zh-CN": "加载中…" },
   noWallpaper: { en: "No wallpaper", "zh-CN": "无壁纸" },
   clearWallpaper: { en: "Clear wallpaper", "zh-CN": "清除壁纸" },

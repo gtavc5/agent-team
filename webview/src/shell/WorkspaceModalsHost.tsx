@@ -55,6 +55,7 @@ export function BoardFallback({
             type="button"
             className="side-panel-btn bp-close"
             aria-label={tr("close")}
+            title={tr("close")}
             data-dialog-focus
             onClick={onClose}
           >
@@ -109,6 +110,7 @@ export interface WorkspaceModalsHostProps {
 }
 
 function WorkspaceModalsOpen({
+  activeWsId,
   base,
   closeBase,
   codexSetupOpen,
@@ -215,6 +217,7 @@ function WorkspaceModalsOpen({
             )}
             properties={{
               project: boardProject,
+              sessionId: activeWsId,
               issues: issues[boardProject.id] ?? NO_ISSUES,
               sessions: boardSessions,
               onClose: closeBoard,

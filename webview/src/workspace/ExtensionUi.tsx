@@ -2,6 +2,7 @@ import type { Placement } from "../../../shared/extension-ui";
 import { useWorkspaceT } from "../ui/i18n/workspace";
 import type { LiveUi, LiveNotice } from "../state/extensionUi";
 import type { Workspace } from "../domain/client";
+import { Icon } from "../ui/Icon";
 
 // In flow on both sides of the composer, never overlay its controls. Extension
 // output is terminal text, not a chat message or trusted rich content.
@@ -48,11 +49,12 @@ export function ExtensionUi({
                 <span>{n.message}</span>
                 <button
                   type="button"
-                  className="btn-inline"
+                  className="btn-inline icon-btn"
                   aria-label={tr("dismissNotification")}
+                  title={tr("dismissNotification")}
                   onClick={() => dismiss(n)}
                 >
-                  ×
+                  <Icon name="close" />
                 </button>
               </div>
             ))}

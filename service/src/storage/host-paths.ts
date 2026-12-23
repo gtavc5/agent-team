@@ -13,6 +13,7 @@ export function hostPaths(
   const gemini = join(home, ".gemini");
   return {
     piAgent: join(home, ".pi", "agent"),
+    userSkills: join(env.HOME || home, ".agents", "skills"),
     gemini,
     codex: env.CODEX_HOME || join(home, ".codex"),
   };
@@ -20,6 +21,10 @@ export function hostPaths(
 
 export function hostAgyOauthTokenPath(env: NodeJS.ProcessEnv = process.env): string {
   return join(hostPaths(env).gemini, "antigravity-cli", "antigravity-oauth-token");
+}
+
+export function hostAgyLastCheckPath(env: NodeJS.ProcessEnv = process.env): string {
+  return join(hostPaths(env).gemini, "antigravity-cli", "last_check.timestamp");
 }
 
 export function isCodexThreadUuid(thread: unknown): thread is string {

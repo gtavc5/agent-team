@@ -15,6 +15,8 @@ export function fitComposer(input: HTMLTextAreaElement) {
     return;
   }
   // Let the current CSS minimum define the single-line height.
+  const previous = input.style.height;
   input.style.height = "auto";
-  input.style.height = Math.min(input.scrollHeight, MAX_HEIGHT) + "px";
+  const height = input.scrollHeight;
+  input.style.height = height ? `${Math.min(height, MAX_HEIGHT)}px` : previous;
 }

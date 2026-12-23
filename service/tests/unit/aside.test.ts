@@ -1684,3 +1684,151 @@ describe("Aside parent effort", () => {
       expect(resolve(unset, "low")).toMatchObject({ persona: { defaultEffort: "low" } });
   });
 });
+
+it("delivers uploaded images to fresh and forked advisors, replays included screenshots and rebuilds queued inputs", async () => {
+  const { base, root, web } = serverDirectories("yaat-aside-uploads-", (dir) => {
+    onTestFinished(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
+  });
+  const uploads = yaatLayout(base).uploadsDir;
+  fs.mkdirSync(uploads, { recursive: true });
+  const image = (name: string) => {
+    fs.writeFileSync(path.join(uploads, name), Buffer.from("89504e470d0a1a0a", "hex"));
+    return { name, url: "uploads/" + name };
+  };
+  const anchorImage = image("anchor.png");
+  const prior = image("prior.png");
+  const current = image("new.png");
+  const parent = "ws-parent";
+  const id = "ws-aside";
+  const aside = asideState(parent);
+  aside.anchor.images = [anchorImage];
+  aside.advisors = {
+    a: { agentId: "a", contextMode: "fresh", presetName: "Review" },
+    b: { agentId: "b", contextMode: "fork" },
+    c: { agentId: "c", contextMode: "fresh" },
+  };
+  seedWorkspace(base, root, parent, [
+    seedMsg(aside.anchorMessageId, "anchor", 1001, { images: [anchorImage] }),
+  ]);
+  const advisors = ["a", "b", "c"].map((key, index) => {
+    const agent = savedAgent(key, ["First", "Second", "Third"][index], root);
+    agent.model = "provider/model-" + key;
+    agent.session.config = { cwd: root, backend: "pi", model: agent.model };
+    return agent;
+  });
+  seedWorkspace(
+    base,
+    root,
+    id,
+    [
+      seedMsg("earlier", "", 1002, {
+        kind: "user",
+        agentId: null,
+        images: [prior, prior],
+        aside: { fanout: "earlier", index: 0, included: [] },
+      }),
+      seedMsg("reply", "saw it", 1003, { agentId: "c", replyTo: "earlier" }),
+    ],
+    { agents: advisors, aside },
+  );
+  const sourceId = "source-aside";
+  const source = asideState(parent);
+  source.anchorMessageId = "other-anchor";
+  seedWorkspace(
+    base,
+    root,
+    sourceId,
+    [
+      seedMsg("r1", "First recommendation", 1001, { agentId: "d" }),
+      seedMsg("r2", "Second recommendation", 1002, { agentId: "e" }),
+    ],
+    { agents: [savedAgent("d", "Left", root), savedAgent("e", "Right", root)], aside: source },
+  );
+  saveIndex(base, [parent, id, sourceId]);
+  closeHistory(base);
+  await using running = await startSeededServer(base, web);
+  const room = running.server["registry"].aside(id)!;
+  for (const { id } of advisors) room.pauseAgent(id, Date.now() + 60000);
+  const send = async (params: Partial<SendAsideParams>) => {
+    running.send({
+      type: "aside_send",
+      parentWorkspaceId: parent,
+      anchorMessageId: aside.anchorMessageId,
+      content: "",
+      requestId: crypto.randomUUID(),
+      ...params,
+    });
+    return running.next("aside_result");
+  };
+  expect(await send({ images: [{ name: "bad", url: "uploads/../new.png" }] })).toMatchObject({
+    ok: false,
+  });
+  expect(await send({ images: [{ name: "missing", url: "uploads/missing.png" }] })).toMatchObject({
+    ok: false,
+  });
+  const file = { name: "notes.txt", url: "uploads/file-123-" + "a".repeat(32) + ".txt" };
+  fs.writeFileSync(path.join(uploads, path.basename(file.url)), "notes");
+  const content = "> @Third\n`@Third` 这里＠Review，@model-b";
+  const images = [current];
+  expect(await send({ content, images, files: [file], targetAgentIds: ["c"] })).toMatchObject({
+    ok: true,
+  });
+  const live = running.all("new_message").filter((frame) => frame.workspaceId === id);
+  expect(live.map((frame) => frame.message)).toMatchObject([
+    { images, files: [file] },
+    { images, files: [file] },
+  ]);
+  const inputs = room.messages.filter((m) => m.content === content);
+  expect(inputs.map((m) => m.queuedFor)).toEqual(["a", "b"]);
+  for (const row of inputs) {
+    const expected = row.queuedFor === "a" ? [anchorImage, prior, current] : [prior, current];
+    expect(row).toMatchObject({
+      status: "queued",
+      images,
+      files: [file],
+      aside: { included: ["earlier", "reply"] },
+    });
+    const envelope = row.queuedEnvelope!;
+    expect(envelope.attachmentIds).toEqual(expected.map((i) => i.name));
+    expect(envelope.text).toContain(path.basename(file.url));
+    const rebuilt = running.server["asideHub"].prepareAsideDispatch(room, row, {
+      inputId: row.id,
+      text: row.content,
+    });
+    expect(rebuilt.attachmentIds).toEqual(envelope.attachmentIds);
+    expect(rebuilt.text).toContain(path.basename(file.url));
+  }
+  running.send({ type: "load_messages", workspaceId: id });
+  const page = await running.next("workspace_messages");
+  const reloaded = (page.messages as Message[]).filter((m) => m.content === content);
+  expect(reloaded).toHaveLength(2);
+  for (const message of reloaded) expect(message).toMatchObject({ images, files: [file] });
+  expect(
+    await send({ content, images, retryTargetsOnly: true, targetAgentIds: ["c"] }),
+  ).toMatchObject({ ok: true });
+  expect(room.messages.at(-1)?.queuedFor).toBe("c");
+  expect(await send({ images: [current], targetAgentIds: ["c"] })).toMatchObject({ ok: true });
+  expect(room.messages.at(-1)).toMatchObject({
+    content: "",
+    images: [current],
+    queuedEnvelope: { attachmentIds: [current.name] },
+  });
+  const sources = ["r1", "r2"].map((messageId) => ({
+    workspaceId: sourceId,
+    messageId,
+    agentName: "Preview",
+    agentId: "",
+    content: "preview",
+  }));
+  expect(
+    await send({
+      content: "Compare",
+      targetAgentIds: ["c"],
+      quote: { ...sources[0], asideId: sourceId, sources },
+    }),
+  ).toMatchObject({ ok: true });
+  const compared = room.messages.at(-1)!;
+  expect(compared.queuedEnvelope?.text).toContain("First recommendation");
+  expect(compared.queuedEnvelope?.text).toContain("Second recommendation");
+  expect(compared.forwardRef?.sources?.map((s) => s.agentName)).toEqual(["Left", "Right"]);
+});

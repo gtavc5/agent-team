@@ -96,7 +96,7 @@ export function QueuedBadge({
           }}
         >
           <span className="queued-confirm-glyph" aria-hidden="true">
-            ✓
+            <Icon name="check" />
           </span>
         </button>
       ) : null}

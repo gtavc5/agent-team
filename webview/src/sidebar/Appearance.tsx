@@ -1,6 +1,6 @@
 import { WallpaperPeek } from "./WallpaperPeek";
-import { useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
-import { createPortal } from "react-dom";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { SidebarPopover } from "./SidebarPopover";
 import { formatSize } from "../ui/format";
 import { Icon } from "../ui/Icon";
 import { useWorkspaceT } from "../ui/i18n/workspace";
@@ -107,82 +107,81 @@ function LocalWallpaper() {
 
   return (
     <>
-      <div className="appearance-group">
-        <span>{tr("localWallpaper")}</span>
-        <input
-          ref={input}
-          type="file"
-          hidden
-          accept="image/*"
-          onChange={(event) => {
-            const file = event.currentTarget.files?.[0];
-            event.currentTarget.value = "";
-            if (file) void change(file);
-          }}
-        />
-        <div
-          className={dragging ? "wallpaper-drop dragging" : "wallpaper-drop"}
-          onDragOver={(event) => {
-            event.preventDefault();
-            setDragging(true);
-          }}
-          onDragLeave={() => setDragging(false)}
-          onDrop={(event) => {
-            event.preventDefault();
-            setDragging(false);
-            const file = event.dataTransfer.files[0];
-            if (file) void change(file);
-          }}
+      <input
+        ref={input}
+        type="file"
+        hidden
+        accept="image/*"
+        onChange={(event) => {
+          const file = event.currentTarget.files?.[0];
+          event.currentTarget.value = "";
+          if (file) void change(file);
+        }}
+      />
+      <div
+        className={dragging ? "wallpaper-drop dragging" : "wallpaper-drop"}
+        onDragOver={(event) => {
+          event.preventDefault();
+          setDragging(true);
+        }}
+        onDragLeave={() => setDragging(false)}
+        onDrop={(event) => {
+          event.preventDefault();
+          setDragging(false);
+          const file = event.dataTransfer.files[0];
+          if (file) void change(file);
+        }}
+      >
+        {wallpaper && (
+          <WallpaperPeek
+            details={`${wallpaper.width} × ${wallpaper.height} · ${wallpaper.blob.type.slice(6).toUpperCase()} · ${formatSize(wallpaper.originalSize)} → ${formatSize(wallpaper.blob.size)}`}
+          />
+        )}
+        <button
+          type="button"
+          className="wallpaper-choose"
+          disabled={busy}
+          onClick={() => input.current?.click()}
         >
-          {wallpaper && (
-            <WallpaperPeek
-              details={`${wallpaper.width} × ${wallpaper.height} · ${wallpaper.blob.type.slice(6).toUpperCase()} · ${formatSize(wallpaper.originalSize)} → ${formatSize(wallpaper.blob.size)}`}
-            />
+          {wallpaper ? (
+            tr("replaceWallpaper")
+          ) : (
+            <>
+              <Icon name="image" /> {tr("chooseOrDropWallpaper")}
+            </>
           )}
+        </button>
+        {(wallpaper || (wallpaper === undefined && error)) && (
           <button
             type="button"
-            className="wallpaper-choose"
+            className="wallpaper-clear"
             disabled={busy}
-            onClick={() => input.current?.click()}
+            aria-label={tr("clearWallpaper")}
+            title={tr("clearWallpaper")}
+            onClick={() => void change(null)}
           >
-            {wallpaper ? (
-              tr("replaceWallpaper")
-            ) : (
-              <>
-                <Icon name="image" /> {tr("chooseOrDropImage")}
-              </>
-            )}
+            <Icon name="trash" />
           </button>
-          {(wallpaper || (wallpaper === undefined && error)) && (
-            <button
-              type="button"
-              className="wallpaper-clear"
-              disabled={busy}
-              aria-label={tr("clearWallpaper")}
-              title={tr("clearWallpaper")}
-              onClick={() => void change(null)}
-            >
-              <Icon name="trash" />
-            </button>
-          )}
-        </div>
-        {(busy || error) && (
-          <span role="status">{busy ? tr("loadingWallpaper") : error ? tr(error) : null}</span>
+        )}
+        {wallpaper && (
+          <div className="wallpaper-glass">
+            <span>{tr("glassLabel")}</span>
+            <SegmentedControl
+              label={tr("glassTranslucency")}
+              value={glass}
+              options={translucencies}
+              onChange={(next) => {
+                setGlass(next);
+                writeSetting(setting, next);
+              }}
+            />
+          </div>
         )}
       </div>
-      {wallpaper && (
-        <div className="appearance-group">
-          <span>{tr("glassLabel")}</span>
-          <SegmentedControl
-            label={tr("glassTranslucency")}
-            value={glass}
-            options={translucencies}
-            onChange={(next) => {
-              setGlass(next);
-              writeSetting(setting, next);
-            }}
-          />
-        </div>
+      {(busy || error) && (
+        <span className="appearance-status" role="status">
+          {busy ? tr("loadingWallpaper") : error ? tr(error) : null}
+        </span>
       )}
     </>
   );
@@ -198,81 +197,29 @@ export function Appearance({
   const tr = useWorkspaceT();
   const theme = useSyncExternalStore(controller.subscribe, controller.get);
   const themes = [
-    { value: "light", label: tr("themeLight") },
-    { value: "dark", label: tr("themeDark") },
+    { value: "light", label: <Icon name="sun" />, title: tr("themeLight") },
+    { value: "dark", label: <Icon name="moon" />, title: tr("themeDark") },
   ] as const;
-  const id = useId();
-  const [open, setOpen] = useState(false);
-  const trigger = useRef<HTMLButtonElement>(null);
-  const panel = useRef<HTMLElement>(null);
-  // Keep the top-layer popover attached to its trigger through keyboard collapse and resize.
-  useEffect(() => {
-    if (!open || !trigger.current) return;
-    const observer = new IntersectionObserver(([entry]) => {
-      if (!entry.isIntersecting) panel.current?.hidePopover();
-    });
-    observer.observe(trigger.current);
-    // Native Escape dismisses the popover. Keep any debug strip beneath it open.
-    const escape = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !event.isComposing) event.stopPropagation();
-    };
-    window.addEventListener("keydown", escape, true);
-    return () => {
-      observer.disconnect();
-      window.removeEventListener("keydown", escape, true);
-    };
-  }, [open]);
-  useEffect(() => {
-    if (!sidebarOpen) panel.current?.hidePopover();
-  }, [sidebarOpen]);
-
   return (
-    <>
-      <button
-        type="button"
-        ref={trigger}
-        title={tr("appearance")}
-        aria-label={tr("appearance")}
-        aria-expanded={open}
-        popoverTarget={id}
-      >
-        <Icon name={theme === "dark" ? "moon" : "sun"} />
-      </button>
-      {createPortal(
-        <section
-          id={id}
-          className="appearance-popover"
-          ref={panel}
-          popover="auto"
-          aria-label={tr("appearance")}
-          onToggle={(event) => setOpen(event.newState === "open")}
-        >
-          <header>
-            <h2 title={tr("savedInBrowser")}>{tr("appearance")}</h2>
-            <button
-              type="button"
-              aria-label={tr("closeAppearance")}
-              popoverTarget={id}
-              popoverTargetAction="hide"
-            >
-              <Icon name="close" />
-            </button>
-          </header>
-          <div className="appearance-group">
-            <span>{tr("themeLabel")}</span>
-            <SegmentedControl
-              label={tr("themeLabel")}
-              value={theme}
-              options={themes}
-              onChange={(next) => {
-                if (controller.get() !== next) controller.toggle();
-              }}
-            />
-          </div>
-          <LocalWallpaper />
-        </section>,
-        document.body,
-      )}
-    </>
+    <SidebarPopover
+      label={tr("appearance")}
+      icon={theme === "dark" ? "moon" : "sun"}
+      hint={tr("savedInBrowser")}
+      sidebarOpen={sidebarOpen}
+      className="appearance-popover"
+      headerAction={
+        <SegmentedControl
+          className="appearance-theme"
+          label={tr("themeLabel")}
+          value={theme}
+          options={themes}
+          onChange={(next) => {
+            if (controller.get() !== next) controller.toggle();
+          }}
+        />
+      }
+    >
+      <LocalWallpaper />
+    </SidebarPopover>
   );
 }

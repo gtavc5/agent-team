@@ -1,5 +1,6 @@
 import { QuestionDialogs } from "./questions";
 import { randomUUID } from "node:crypto";
+import { fileURLToPath } from "node:url";
 import { once } from "node:events";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -10,16 +11,18 @@ import { estimatedContext, type ContextUsage } from "../../../shared/context-usa
 import { TurnOutputSpeed } from "../../../shared/output-speed";
 import type { PanelToolset } from "./panel-tools";
 import { classifyNetworkFailure } from "./network-failure";
+import { expandHome } from "../storage/host-paths";
 import * as storage from "../storage/layout";
 import { lifecycleWriter, type LifecycleRecord } from "./lifecycle";
 import { attachments, dispatchAttempt, persistedInput, verifySessionHeader } from "./pi-storage";
 import { compactionEntries, completedCompaction } from "./pi-compaction";
 import { futureReset } from "../quota/reset";
 import { applyNonInteractiveGitEnv } from "./git-env";
+import { applyBrowserBridgeEnv } from "./browser-env";
 import { PI_CAPABILITIES, type BoundarySteer, type SessionEventMeta } from "./handle";
 import { HostSessionBase } from "./session-base";
 import { PanelBridge } from "./panel-bridge";
-import { PiProviderAdapter, type PiFailure } from "./acp/adapter";
+import { PiProviderAdapter, type PiFailure, type NativeTool } from "./acp/adapter";
 import { DEFAULT_IDLE_RETIRE_SECONDS } from "../config/config";
 import type {
   BackendRetireReason,
@@ -52,6 +55,7 @@ export interface PiSessionOptions extends Pick<host.SessionConfig, "piBinary" | 
   rpcFactory?: (options: PiRpcSpawnOptions) => PiRpcClient;
   recordUsage?: UsageRecorder["recordUsage"];
   env?: NodeJS.ProcessEnv;
+  sessionEnv?: () => Record<string, string>;
   catalogOnly?: boolean;
   readyTimeoutMs?: number;
   interruptTimeoutMs?: number;
@@ -89,12 +93,22 @@ function readOnlyToolset(tools: PanelToolset | null): PanelToolset {
   return { tools: filtered, instructions };
 }
 
+const MEDIA_WARN_BYTES = 20 * 1024 * 1024;
+const MEDIA_EXT = new Set(
+  "png jpg jpeg gif webp bmp tif tiff heic heif avif mp4 mov webm mkv avi m4v mpeg mpg 3gp wav mp3 m4a ogg flac aac amr opus wma pdf".split(
+    " ",
+  ),
+);
+
 class Turn {
   readonly id = randomUUID();
   readonly startedAt = Date.now();
   readonly reply = new PiReply();
   readonly speed = new TurnOutputSpeed();
-  readonly tools = new Map<string, { name: string; start: number }>();
+  readonly tools = new Map<
+    string,
+    { name: string; start: number; readPath?: string; native?: true }
+  >();
   accepted = false;
   failure?: PiFailure;
   stoppedMessage?: AssistantMessage;
@@ -143,6 +157,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
   readonly canSteer = false; // Only the explicit Pi turn boundary can claim a queued input.
   private file: string | null = null;
   private acpBound: boolean;
+  private mediaContext?: host.SessionState["mediaContext"];
 
   private life: Life = { phase: "idle" };
   // Set by send() to block concurrent sends across async startup, and retained
@@ -224,6 +239,16 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
       : (config.initialSession?.sessionFile ?? null);
     this.fileMaterialized = !!this.file;
     this.acpBound = restored?.acpBound === true;
+    const media = restored?.mediaContext;
+    if (
+      this.sessionId &&
+      media &&
+      Number.isSafeInteger(media.bytes) &&
+      media.bytes > 0 &&
+      Number.isSafeInteger(media.files) &&
+      media.files > 0
+    )
+      this.mediaContext = { ...media };
     if (restored) this.usage = { ...restored.usage };
     this.log = lifecycleWriter(config, "pi", () => this.sessionId);
 
@@ -482,6 +507,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
     return {
       sessionId: this.sessionId,
       sessionFile: this.fileMaterialized ? this.file : null,
+      ...(this.mediaContext && { mediaContext: { ...this.mediaContext } }),
       ...(this.acpBound ? { acpBound: true } : {}),
       config: { ...this.config },
       usage: { ...this.usage },
@@ -721,6 +747,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
         YAAT_PANEL_PORT: String(port),
         ...(this.childRoot ? { YAAT_PI_SUBAGENTS_ROOT: this.childRoot } : undefined),
       });
+      applyBrowserBridgeEnv(env, options.catalogOnly ? undefined : options.sessionEnv?.());
       if (!this.childRoot) delete env.YAAT_PI_SUBAGENTS_ROOT;
       if (c.readOnly) env.YAAT_READ_ONLY = "1";
       else delete env.YAAT_READ_ONLY;
@@ -742,16 +769,11 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
         : (c.piAntigravityEntryPath ?? packages.piAntigravityEntryPath);
       const acpBoundarySteer = !!providerEntry;
       env.YAAT_PI_ACP_BOUNDARY_STEER = acpBoundarySteer ? "1" : undefined;
-      this.provider.bind(
-        env,
-        providerEntry,
-        options.catalogOnly,
-        options.recordUsage && {
-          piSessionId: id,
-          workspaceId: c.workspaceId,
-          record: options.recordUsage,
-        },
-      );
+      this.provider.bind(env, providerEntry, options.catalogOnly, {
+        piSessionId: id,
+        workspaceId: c.workspaceId,
+        record: options.recordUsage,
+      });
 
       const extension =
         c.piBridgeExtensionPath ??
@@ -1215,6 +1237,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
           this.mark(turn, "compaction", "compaction", randomUUID(), { ...marker, at, durationMs });
         turn.compactionStartedAt = turn.compactionFloor = undefined;
       }
+      if (marker) this.mediaContext = undefined;
       if (event.context !== undefined) this.context = event.context;
       if (turn) turn.compacting = false;
       this.emit("compaction_changed");
@@ -1260,6 +1283,13 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
         turn.firstDelta = true;
         turn.firstDeltaAt = Date.now();
         this.mark(turn, "model", "firstDelta", turn.modelStep);
+      }
+      if (update.nativeActivity === true) {
+        if (update.type === "thinking_end" && update.nativeTool) {
+          this.confirmSteer(turn);
+          this.nativeTool(turn, update.nativeTool as NativeTool);
+        }
+        return;
       }
       const content = str(update.delta ?? update.content) ?? "";
       if (content || update.type === "toolcall_start") this.confirmSteer(turn);
@@ -1325,7 +1355,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
     const stepEndAt = Date.now();
     if (["stop", "toolUse", "length"].includes(String(msg.stopReason))) this.confirmSteer(turn);
     rows(msg.content).forEach((b, i) => {
-      if (b.type === "text" || b.type === "thinking")
+      if (b.type === "text" || (b.type === "thinking" && !b.nativeActivity))
         turn.reply.update(
           i,
           `${b.type}_end`,
@@ -1398,6 +1428,61 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
     });
   }
 
+  private mediaRead(file: string, native = false) {
+    if (this.config.readOnly || !MEDIA_EXT.has(path.extname(file).slice(1).toLowerCase())) return;
+    let stat: fs.Stats;
+    try {
+      // Pi normalizes pasted file references before reading. Native ACP paths are already absolute.
+      const raw = native
+        ? file
+        : file.replace(/^@/u, "").replace(/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/gu, " ");
+      const resolved = raw.startsWith("file://")
+        ? fileURLToPath(raw)
+        : path.resolve(this.config.cwd, expandHome(raw));
+      stat = fs.statSync(resolved);
+    } catch {
+      return;
+    }
+    if (!stat.isFile() || !stat.size) return;
+    const previous = this.mediaContext?.bytes ?? 0;
+    const bytes = previous + stat.size;
+    const files = (this.mediaContext?.files ?? 0) + 1;
+    this.mediaContext = { bytes, files };
+    if (Math.floor(bytes / MEDIA_WARN_BYTES) > Math.floor(previous / MEDIA_WARN_BYTES))
+      this.event({
+        kind: "notice",
+        level: "warning",
+        ...(native && { backgroundToolActivity: true }),
+        content: `This session has loaded ${files} media file${files === 1 ? "" : "s"} (${(bytes / 1024 / 1024).toFixed(1)} MiB) since the last compaction. Large media can slow each request. Run /compact or inspect media in a subagent.`,
+      });
+  }
+
+  private nativeTool(turn: Turn, tool: NativeTool) {
+    const { id } = tool;
+    if (tool.status === "in_progress") {
+      turn.tools.set(id, { name: tool.name, start: tool.startedAt, native: true });
+      this.mark(turn, "tool", "toolStart", id, { toolCallId: id });
+      this.event(turn.reply.nativeUse(tool));
+      return;
+    }
+    if (!tool.hidden) {
+      const call = turn.tools.get(id);
+      if (!call?.native) return;
+      turn.tools.delete(id);
+      this.mark(turn, "tool", "toolResult", id, { toolCallId: id });
+      this.event({
+        kind: "tool_result",
+        toolName: call.name,
+        toolUseId: id,
+        content: tool.content,
+        durationMs: tool.durationMs,
+        isError: tool.status === "failed",
+        ...(call.name === "WebSearch" && tool.status === "completed" && { isMarkdown: true }),
+      });
+    }
+    if (tool.file?.name === "Read") this.mediaRead(tool.file.path, true);
+  }
+
   private tool(turn: Turn, f: Row) {
     const id = str(f.toolCallId),
       name = str(f.toolName);
@@ -1410,7 +1495,11 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
       const args = obj(f.args);
       if (name === "subagent") this.children.start(id, args);
       const use = formatPiToolUse(name, args, this.ownerTools, this.tools?.tools);
-      turn.tools.set(id, { name: use.toolName, start: startedAt });
+      turn.tools.set(id, {
+        name: use.toolName,
+        start: startedAt,
+        readPath: name === "read" ? str(args.path ?? args.file_path) : undefined,
+      });
       this.mark(turn, "tool", "toolStart", id, { toolCallId: id });
       this.event({ kind: "tool_use", ...use, toolUseId: id, startedAt });
       return;
@@ -1430,6 +1519,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
         isError: f.isError === true,
         durationMs: call && Date.now() - call.start,
       });
+      if (call?.readPath && f.isError === false) this.mediaRead(call.readPath);
     }
   }
 
@@ -1465,6 +1555,14 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
     // result is not a failure receipt: the tool may already have had side effects.
     const verifyTools = !!swallowed?.error && turn.tools.size > 0;
     const localTransport = swallowed?.error !== undefined && swallowed.localTransport === true;
+    for (const [id, call] of turn.tools)
+      if (call.native)
+        this.nativeTool(turn, {
+          id,
+          status: "failed",
+          content: interrupted ? "Interrupted" : "No result received",
+          durationMs: Math.max(0, Date.now() - call.start),
+        });
     const failure = swallowed?.error
       ? {
           raw: swallowed.error,
@@ -1649,6 +1747,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
     this.file = this.sessionId = null;
     this.fileMaterialized = false;
     this.acpBound = false;
+    this.mediaContext = undefined;
     this.context = null;
     // Old runners belong to the retired conversation, not the next session file.
     this.children.endForeground();

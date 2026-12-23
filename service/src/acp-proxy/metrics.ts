@@ -54,7 +54,7 @@ export function transportCode(error: unknown): string | null {
     if (
       typeof value === "string" &&
       value.length <= 64 &&
-      /^(?:[A-Z][A-Z0-9_]*|ping_timeout|h2_goaway|pre_header_eof|connect_error|tls_eof)$/.test(
+      /^(?:[A-Z][A-Z0-9_]*|ping_timeout|h2_goaway|h2_refused|pre_header_eof|connect_error|tls_eof)$/.test(
         value,
       )
     )

@@ -2,11 +2,19 @@
 import { summarizeHistoryPage } from "../../service/src/workspace/summary";
 import type { Message as ServerMessage } from "../../service/src/workspace/types";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { act, fireEvent, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import { MobileMenuButton } from "../src/sidebar/MobileMenuButton";
+import { ServerProvider } from "../src/state/serverContext";
 import { AUTO_RELOAD, type AgentInfo, type Message, type Workspace } from "../src/domain/client";
 
 import { FakeSocket, initFrame, messagePage, searchReply } from "./fakeSocket";
-import { advanceTime, event, flushEffects, flushLazyFilesPanel } from "./helpers/appTestKit";
+import {
+  advanceTime,
+  event,
+  openAgents,
+  flushEffects,
+  flushLazyFilesPanel,
+} from "./helpers/appTestKit";
 import { agent, message, newMessageFrame, workspace } from "./helpers/fixtures";
 import { directory, textFile, jsonReply } from "./helpers/fileFixtures";
 import {
@@ -103,7 +111,6 @@ const frame = () => advanceTime(20);
 const composer = () => document.querySelector("textarea")!;
 const searchInput = () => screen.getByPlaceholderText<HTMLInputElement>("Search messages…");
 const typeSearch = (value: string) => fireEvent.change(searchInput(), { target: { value } });
-const openAgents = () => fireEvent.click(document.querySelector(".agents-chip")!);
 const workspaceRow = (name: string) =>
   [...document.querySelectorAll(".task-item")].find(
     (el) => el.querySelector(".task-name-text")!.firstChild!.textContent === name,
@@ -136,6 +143,19 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.useRealTimers();
+});
+
+it("caps the menu badge while keeping the exact attention count accessible", () => {
+  const background = Array.from({ length: 105 }, (_, i) => session(`bg-${i}`, { unread: 1 }));
+  render(
+    <ServerProvider>
+      <MobileMenuButton activeWsId="w1" expanded={false} compact onClick={() => {}} />
+    </ServerProvider>,
+  );
+  act(() => openStateSocket(currentSocket(), initFrame([session("w1"), ...background])));
+  const menu = screen.getByRole("button", { name: /105 background sessions need attention/ });
+  expect(menu.title).toBe(menu.getAttribute("aria-label"));
+  expect(menu.textContent).toBe("99+");
 });
 
 it("routes a cold notification ahead of storage and switches a warm window without losing drafts", () => {
@@ -192,7 +212,7 @@ describe("composer", { tags: ["fast"] }, () => {
       update(waiting);
     }
     fireEvent.click(composerStop()!);
-    openAgents();
+    await openAgents();
     const panelStop = () => screen.queryByRole("button", { name: "Stop" });
     fireEvent.click(panelStop()!);
     expect(sock.frames("interrupt")).toEqual([
@@ -227,7 +247,7 @@ describe("composer", { tags: ["fast"] }, () => {
     await acknowledge(sock);
     const model = { id: "test-model", label: "Test model", backend: "pi" };
     receive(sock, { type: "models_update", models: [model] });
-    openAgents();
+    await openAgents();
     for (const [setting, value] of [
       ["reasoning effort", "high"],
       ["model", model.id],
@@ -423,23 +443,6 @@ describe("search jumps against the server's paging", () => {
       index = start + mounted.length;
     }
   }
-
-  it(
-    "reaches an old hit through tie groups split across pages, with no gap or duplicate",
-    { tags: ["history-stress"], timeout: 30_000 },
-    () => {
-      // Three messages per millisecond: page edges fall inside groups.
-      const all = Array.from({ length: 1000 }, (_, i) =>
-        historyMessage(i, 1000 + Math.floor(i / 3)),
-      );
-      const sock = startHistory(all);
-      searchAndOpen(sock, all[5].id, all[5].timestamp);
-      answerAll(sock, all);
-      expectHistory(all, all[5]);
-      checkEveryRow(sock, all);
-      expect(FakeSocket.instances).toEqual([sock]);
-    },
-  );
 
   it("keeps the history in order when an older page is answered after a resync", () => {
     // Loaded m100..m149; the jump's older-page request goes out, then the

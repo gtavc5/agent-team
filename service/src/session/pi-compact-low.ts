@@ -7,7 +7,7 @@ import {
   SettingsManager,
   type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
-import { providerCapabilities } from "./acp/capabilities";
+import { collectNativeFiles, providerCapabilities } from "./acp/capabilities";
 import { replayTextTokens } from "./pi-token-estimate";
 import { row } from "./lf-json";
 
@@ -17,6 +17,14 @@ export default function piCompactLow(pi: ExtensionAPI) {
     if (!model || providerCapabilities(model.provider).ownsCompaction) return;
     const { preparation, branchEntries, customInstructions, signal } = event;
     try {
+      // A provider switch can leave native ACP reads and edits in this span.
+      for (const messages of [
+        preparation.messagesToSummarize,
+        preparation.turnPrefixMessages ?? [],
+      ])
+        for (const message of messages)
+          if (message.role === "assistant")
+            collectNativeFiles(message, preparation.fileOps.read, preparation.fileOps.edited);
       // Pi skips file details from hook-generated summaries on the next compaction.
       const previous = branchEntries.filter((entry) => entry.type === "compaction").at(-1);
       if (previous?.fromHook && previous.summary === preparation.previousSummary) {

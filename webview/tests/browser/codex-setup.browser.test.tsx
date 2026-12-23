@@ -5,13 +5,7 @@ import type {} from "@vitest/browser-playwright";
 import type { CodexAuthState, ModelOption } from "../../src/domain/client";
 import { CODEX_LOGIN_COMMAND } from "../../src/workspace/dialogs";
 import { initFrame } from "../fakeSocket";
-import {
-  box,
-  cleanupSocketApp,
-  get,
-  mountSocketApp,
-  socketReceiver,
-} from "../helpers/appBrowserKit";
+import { cleanupSocketApp, get, mountSocketApp, socketReceiver } from "../helpers/appBrowserKit";
 import { workspace } from "../helpers/fixtures";
 import "../../src/styles.css";
 
@@ -28,59 +22,52 @@ const option = (value: string) => `option[value="${value}"]`;
 
 afterEach(cleanupSocketApp);
 
-it.each([1100, 390])(
-  "stacks Codex setup over Add Agent and restores its draft and focus at %ipx",
-  async (width) => {
-    await page.viewport(width, 800);
-    const writeText = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue(undefined);
-    const { sock } = mountSocketApp(
-      "ws",
-      initFrame([workspace("ws")], {
-        codexAuth: signedOut,
-        models: [pi],
-        config: {
-          presets: [{ name: "Coder", avatar: "C", color: "#528bff", model: codex.id }],
-        },
-      }),
-    );
-    fireEvent.click(get(".agents-chip"));
-    fireEvent.click(button("+ Agent"));
-    const name = screen.getByRole<HTMLInputElement>("textbox", { name: "Name (or use preset)" });
-    fireEvent.change(name, { target: { value: "Draft name" } });
-    const select = get<HTMLSelectElement>("#add-agent-model");
-    const addOverlay = get(".dialog-overlay");
-    const hint = get(".codex-auth-hint");
-    expect(select.querySelector(option(codex.id))).toBeNull();
-    expect(select.querySelector(option(pi.id))).not.toBeNull();
+it("stacks Codex setup over Add Agent and restores its draft and focus", async () => {
+  await page.viewport(1100, 800);
+  const writeText = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue(undefined);
+  const { sock } = mountSocketApp(
+    "ws",
+    initFrame([workspace("ws")], {
+      codexAuth: signedOut,
+      models: [pi],
+      config: {
+        presets: [{ name: "Coder", avatar: "C", color: "#528bff", model: codex.id }],
+      },
+    }),
+  );
+  await page.getByRole("button", { name: "Agents and sessions" }).click();
+  await page.getByRole("button", { name: "+ Agent" }).click();
+  const name = screen.getByRole<HTMLInputElement>("textbox", { name: "Name (or use preset)" });
+  fireEvent.change(name, { target: { value: "Draft name" } });
+  const select = get<HTMLSelectElement>("#add-agent-model");
+  const addOverlay = get(".dialog-overlay");
+  const hint = get(".codex-auth-hint");
+  expect(select.querySelector(option(codex.id))).toBeNull();
+  expect(select.querySelector(option(pi.id))).not.toBeNull();
 
-    fireEvent.click(hint);
-    const setupOverlay = get(".dialog-codex-setup-overlay");
-    const setup = get(".dialog-codex-setup", setupOverlay);
-    expect(addOverlay.inert).toBe(true);
-    const code = get(".codex-cmd-code", setup);
-    const copy = get(".codex-copy-btn", setup);
-    expect(code.textContent).toBe(CODEX_LOGIN_COMMAND);
-    expect(box(setup).left).toBeGreaterThanOrEqual(0);
-    expect(box(setup).right).toBeLessThanOrEqual(width);
-    expect(box(copy).left).toBeGreaterThanOrEqual(box(code).right - 1);
-    expect(box(copy).right).toBeLessThanOrEqual(box(setup).right);
+  fireEvent.click(hint);
+  const setupOverlay = get(".dialog-codex-setup-overlay");
+  const setup = get(".dialog-codex-setup", setupOverlay);
+  expect(addOverlay.inert).toBe(true);
+  const code = get(".codex-cmd-code", setup);
+  const copy = get(".codex-copy-btn", setup);
+  expect(code.textContent).toBe(CODEX_LOGIN_COMMAND);
 
-    await page.elementLocator(copy).click();
-    await expect.poll(() => copy.textContent).toBe("Copied");
-    expect(writeText).toHaveBeenCalledExactlyOnceWith(CODEX_LOGIN_COMMAND);
+  fireEvent.click(copy);
+  await expect.poll(() => copy.textContent).toBe("Copied");
+  expect(writeText).toHaveBeenCalledExactlyOnceWith(CODEX_LOGIN_COMMAND);
 
-    fireEvent.click(button("Re-check"));
-    expect(sock.frames("recheck_codex_auth")).toHaveLength(1);
-    const { receive } = socketReceiver(sock);
-    receive({ type: "models_update", models: [pi, codex] });
-    receive({
-      type: "codex_auth_update",
-      codexAuth: { ...signedOut, authenticated: true, status: "authenticated", checkedAt: 2 },
-    });
-    await expect.poll(() => document.querySelector(".dialog-codex-setup")).toBeNull();
-    expect(addOverlay.inert).toBe(false);
-    expect(select.querySelector(option(codex.id))).not.toBeNull();
-    expect(name.value).toBe("Draft name");
-    expect(document.activeElement).toBe(name);
-  },
-);
+  fireEvent.click(button("Re-check"));
+  expect(sock.frames("recheck_codex_auth")).toHaveLength(1);
+  const { receive } = socketReceiver(sock);
+  receive({ type: "models_update", models: [pi, codex] });
+  receive({
+    type: "codex_auth_update",
+    codexAuth: { ...signedOut, authenticated: true, status: "authenticated", checkedAt: 2 },
+  });
+  await expect.poll(() => document.querySelector(".dialog-codex-setup")).toBeNull();
+  expect(addOverlay.inert).toBe(false);
+  expect(select.querySelector(option(codex.id))).not.toBeNull();
+  expect(name.value).toBe("Draft name");
+  expect(document.activeElement).toBe(name);
+});

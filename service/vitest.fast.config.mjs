@@ -1,5 +1,5 @@
 import { fastFiles, mixedFiles } from "../scripts/dev/test-tiers.mjs";
-import { workerSlots } from "../scripts/dev/test-resources.mjs";
+import { hostSlots, workerSlots } from "../scripts/dev/test-resources.mjs";
 import unit from "./vitest.config.mjs";
 
 // Cover core journeys and keep their operator/contributor entry points usable.
@@ -9,7 +9,7 @@ export default {
   test: {
     ...unit.test,
     tagsFilter: ["!mixed-tier or fast"],
-    maxWorkers: Math.max(1, Math.min(5, Math.floor(workerSlots() / 2))),
+    maxWorkers: workerSlots(Math.min(5, Math.floor(hostSlots() / 2))),
     include: [...fastFiles.service, ...mixedFiles.service],
   },
 };

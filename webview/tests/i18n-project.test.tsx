@@ -145,7 +145,6 @@ describe("BoardPage localization", () => {
     expect(screen.getByRole("button", { name: "目标" })).toBeTruthy();
     expect(screen.getByRole("button", { name: /^问题/ }).textContent).toBe("问题2");
     expect(screen.getByRole("button", { name: "笔记" })).toBeTruthy();
-    expect(container.querySelector(".bp-summary")!.textContent).toBe("2 进行中，1 稍后，0 已完成");
     expect(screen.getByPlaceholderText("搜索目标…")).toBeTruthy();
 
     const nav = within(screen.getByRole("navigation", { name: "筛选" }));
@@ -156,9 +155,10 @@ describe("BoardPage localization", () => {
     expect(statuses.getByRole("button", { name: /^已完成/ })).toBeTruthy();
     expect(statuses.getByRole("button", { name: /^已放弃/ })).toBeTruthy();
     expect(statuses.getByRole("button", { name: /^归档/ })).toBeTruthy();
-    expect(nav.getByRole("button", { name: "归档项目" })).toBeTruthy();
-    expect(nav.getByRole("button", { name: "封存项目" })).toBeTruthy();
-    expect(nav.getByRole("button", { name: "删除项目" })).toBeTruthy();
+    const actions = container.querySelector(".bp-action-list")!.textContent ?? "";
+    expect(actions).toContain("归档项目");
+    expect(actions).toContain("封存项目");
+    expect(actions).toContain("删除项目");
 
     expect(container.querySelector(".bp-broken")!.textContent).toBe(
       "infra/broken.toml 无法读取：bad toml",
@@ -224,7 +224,7 @@ describe("BoardPage localization", () => {
         onDelete={vi.fn()}
       />,
     );
-    expect(screen.getByRole("button", { name: "恢复项目" })).toBeTruthy();
+    expect(container.querySelector(".bp-action-list")!.textContent).toContain("恢复项目");
     fireEvent.click(screen.getByTitle("重命名"));
     expect(screen.getByLabelText("项目名称")).toBeTruthy();
     fireEvent.keyDown(screen.getByLabelText("项目名称"), { key: "Escape" });
@@ -234,8 +234,7 @@ describe("BoardPage localization", () => {
       setLocaleOverride("en");
     });
     expect(screen.getByRole("dialog", { name: "clice objectives" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Restore project" })).toBeTruthy();
-    expect(container.querySelector(".bp-summary")!.textContent).toBe("2 active, 1 later, 0 done");
+    expect(container.querySelector(".bp-action-list")!.textContent).toContain("Restore project");
   });
 });
 
@@ -256,9 +255,6 @@ describe("IssuesView localization", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /^问题/ }));
     expect(screen.getByPlaceholderText("搜索问题…")).toBeTruthy();
-    expect(container.querySelector(".bp-summary")!.textContent).toBe(
-      "1 待处理，1 待决策，1 已接受",
-    );
 
     const nav = within(screen.getByRole("navigation", { name: "问题筛选" }));
     expect(nav.getByRole("button", { name: /^全部模块/ })).toBeTruthy();
@@ -342,7 +338,7 @@ describe("NotesView localization", () => {
     fireEvent.click(await tree.findByRole("treeitem", { name: /bin\.dat/ }));
     const preview = await screen.findByRole("region", { name: "bin.dat" });
     await within(preview).findByText("二进制文件，无法预览。");
-    expect(within(preview).getByLabelText("返回")).toBeTruthy();
+    expect(within(preview).getByLabelText("返回笔记")).toBeTruthy();
     expect(within(preview).getByRole("button", { name: "关闭文件" })).toBeTruthy();
     expect(within(preview).queryByTitle("在 VS Code 中打开")).toBeNull();
 

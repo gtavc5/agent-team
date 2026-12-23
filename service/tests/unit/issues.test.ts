@@ -255,6 +255,40 @@ describe("issue tools", () => {
     );
   });
 
+  it("prunes only groups emptied by closing issues and keeps notes and objective links", async () => {
+    const { writeIssues, leadTool, dir } = await withModule();
+    const store = new IssueStore(dir);
+    const module = "hosting";
+    await leadTool("write_issue_group", { module, group: "bare", title: "Bare" });
+    await leadTool("write_issue_group", { module, group: "unused", title: "Unused" });
+    await leadTool("write_issue_group", {
+      module,
+      group: "linked",
+      title: "Linked",
+      objective_ids: ["index/hosts"],
+    });
+    await writeIssues(
+      { id: "p#1", module, group: "bare", text: "First" },
+      { id: "p#2", module, group: "bare", text: "Last" },
+      { id: "p#3", module, group: "chain", text: "With notes" },
+      { id: "p#4", module, group: "linked", text: "With objective" },
+    );
+    await leadTool("close_issues", { ids: ["p#1"], fixed_by: "PR #1" });
+    expect(store.get(module)?.groups.find((g) => g.id === "bare")?.issues).toMatchObject([
+      { id: "p#2" },
+    ]);
+    const closed = await leadTool("close_issues", {
+      ids: ["p#2", "p#3", "p#4"],
+      fixed_by: "PR #2",
+    });
+    expect(closed).toContain("in hosting/bare");
+    expect(store.get(module)?.groups).toMatchObject([
+      { id: "chain", notes: "One scan mixes configurations.", issues: [] },
+      { id: "unused", issues: [] },
+      { id: "linked", objectives: ["index/hosts"], issues: [] },
+    ]);
+  });
+
   it("only remove an empty group or module", async () => {
     const { writeIssues, leadTool } = await withModule();
     await writeIssues({ id: "c#1", module: "hosting", group: "chain", text: "t" });

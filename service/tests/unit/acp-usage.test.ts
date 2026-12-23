@@ -19,7 +19,9 @@ import { yaatLayout } from "../../src/storage/layout";
 import { recordUsage, withLedger } from "../../src/usage/ledger";
 import { pruneArchivedAcp } from "../../src/usage/acp-prune";
 import { syncAcp, syncSources } from "../../src/usage/sync";
-import { queryUsage, usageObservation } from "../usage-fixtures";
+import { saveIndex, saveWorkspace } from "../../src/workspace/state";
+import type { WorkspaceState } from "../../src/workspace/types";
+import { queryUsage, usageAgent, usageObservation, usageWorkspace } from "../usage-fixtures";
 import { overview } from "../../src/usage/queries";
 import * as acpReader from "../../src/usage/acp";
 
@@ -306,13 +308,8 @@ describe("readAcpUsage", () => {
     // Archived forks remain prunable even after registry eviction.
     writeRegistry([]);
     const old = new Date(Date.now() - 40 * 86400_000);
-    const cache = join(base, "cache");
-    mkdirSync(join(cache, "workspaces"), { recursive: true });
-    writeFileSync(join(cache, "index.json"), JSON.stringify({ workspaceIds: ["ws-fork"] }));
-    writeFileSync(
-      join(cache, "workspaces/ws-fork.json"),
-      JSON.stringify({ id: "ws-fork", archivedAt: +old, agents: [] }),
-    );
+    saveIndex(base, ["ws-fork"]);
+    saveWorkspace(base, usageWorkspace("ws-fork", +old));
     utimesSync(childFile, old, old);
     expect(syncAcp(base)).toBe(0);
     expect(existsSync(childFile)).toBe(process.platform === "win32");
@@ -532,7 +529,7 @@ describe("archived ACP pruning after ingestion", () => {
     archivedAt?: number | null;
     lastActive?: number;
     extraReg?: Record<string, unknown>[];
-    extraWs?: Record<string, unknown>[];
+    extraWs?: WorkspaceState[];
   };
   function seedPrune(o: SeedOpts = {}) {
     const base = join(home, ".yaat"),
@@ -541,8 +538,7 @@ describe("archived ACP pruning after ingestion", () => {
       pi = o.pi ?? piId,
       acp = o.acp ?? acpId,
       old = new Date(Date.now() - (o.ageDays ?? 8) * 86400_000),
-      archivedAt = "archivedAt" in o ? o.archivedAt : +old,
-      wsDir = join(base, "cache/workspaces");
+      archivedAt = "archivedAt" in o ? o.archivedAt : +old;
     mkdirSync(join(base, "logs/pi-sessions", ws), { recursive: true });
     writeFileSync(
       join(base, "logs/pi-sessions", ws, `sample_${pi}.jsonl`),
@@ -561,13 +557,9 @@ describe("archived ACP pruning after ingestion", () => {
       ...(o.extraReg ?? []),
     ]);
     const extraWs = o.extraWs ?? [];
-    mkdirSync(wsDir, { recursive: true });
-    writeFileSync(
-      join(base, "cache/index.json"),
-      JSON.stringify({ workspaceIds: [ws, ...extraWs.map((w) => String(w.id))] }),
-    );
-    writeFileSync(join(wsDir, `${ws}.json`), JSON.stringify({ id: ws, archivedAt, agents: [] }));
-    for (const w of extraWs) writeFileSync(join(wsDir, `${String(w.id)}.json`), JSON.stringify(w));
+    saveIndex(base, [ws, ...extraWs.map((w) => w.id)]);
+    saveWorkspace(base, usageWorkspace(ws, archivedAt ?? null));
+    for (const w of extraWs) saveWorkspace(base, w);
     return { base, layout, file, meta, old, brainDir: join(layout.acpBrainDir, acp) };
   }
 
@@ -616,23 +608,25 @@ describe("archived ACP pruning after ingestion", () => {
     keep(recent);
     writeRegistry([{ piSessionId: piId, acpSessionId: acpId }]);
     keep(recent);
+    const active = usageAgent(otherPi, "pi");
+    active.retiredSessions = [
+      {
+        id: "retired",
+        backend: "pi",
+        model,
+        sessionId: null,
+        sessionFile: null,
+        acpSessionIds: [acpId],
+        clearedAt: Date.now(),
+        lastPromptTokens: null,
+      },
+    ];
     const ref = seedPrune({
       ageDays: 10,
-      extraWs: [
-        {
-          id: "ws-active",
-          archivedAt: null,
-          agents: [
-            { session: { sessionId: otherPi }, retiredSessions: [{ acpSessionIds: [acpId] }] },
-          ],
-        },
-      ],
+      extraWs: [usageWorkspace("ws-active", null, [active])],
     });
     keep(ref);
-    writeFileSync(
-      join(ref.base, "cache/workspaces/ws-active.json"),
-      JSON.stringify({ id: "ws-active", archivedAt: null, agents: [] }),
-    );
+    saveWorkspace(ref.base, usageWorkspace("ws-active", null));
     withLedger(ref.base, (db) =>
       db.prepare("INSERT OR IGNORE INTO usage_workspace VALUES('pi',?,'ws-active')").run(piId),
     );
@@ -699,14 +693,9 @@ describe("archived ACP pruning after ingestion", () => {
     writeFileSync(meta, "");
     const old = new Date(Date.now() - 40 * 86400_000);
     for (const f of [file, meta]) utimesSync(f, old, old);
-    const cache = join(base, "cache");
-    mkdirSync(join(cache, "workspaces"), { recursive: true });
-    writeFileSync(join(cache, "index.json"), JSON.stringify({ workspaceIds: [ws] }));
+    saveIndex(base, [ws]);
     const archive = (archivedAt: number | null) =>
-      writeFileSync(
-        join(cache, "workspaces", ws + ".json"),
-        JSON.stringify({ id: ws, archivedAt, agents: [] }),
-      );
+      saveWorkspace(base, usageWorkspace(ws, archivedAt));
     archive(+old);
     expect(syncAcp(base)).toBe(0);
     expect(existsSync(file)).toBe(true);

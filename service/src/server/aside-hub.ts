@@ -1,10 +1,12 @@
+import { isUploadFile, isUploadImage } from "../../../shared/ws-protocol";
+import type { MessageAttachment } from "../../../shared/workspace-types";
+import { asideMentions } from "../../../shared/mentions";
 import { messageProse } from "../../../shared/reply-workflow";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
   countAsideTurns,
   defaultAsideTargetId,
-  extractAsideMentions,
   isAcceptedAsideReply,
   isAsideGuestName,
   resolveAsidePersona,
@@ -12,12 +14,7 @@ import {
   type AsideAnchorSnapshot,
   type AsideForkOrigin,
 } from "../../../shared/aside";
-import {
-  catalogMatch,
-  logicalModelKey,
-  sameLogicalModel,
-  shortModel,
-} from "../../../shared/models";
+import { logicalModelKey, sameLogicalModel } from "../../../shared/models";
 import type { AppConfig } from "../config/config";
 import {
   AGENT_PRESETS,
@@ -31,7 +28,7 @@ import { prepareSessionAttachments, type AttachedImage } from "../session/handle
 import type { HostRegistry } from "../session/host";
 import type { PromptEnvelope } from "../session/types";
 import type { SessionConfig } from "../session/types";
-import { buildAsidePrompt, hasAcceptedAsideTurn } from "../workspace/aside-context";
+import { asideUserText, buildAsidePrompt, hasAcceptedAsideTurn } from "../workspace/aside-context";
 import { genId } from "../workspace/dispatcher";
 import type { HistoryResidency } from "../workspace/history-residency";
 import type {
@@ -42,13 +39,19 @@ import type {
   MessageQuote,
   WorkspaceInfo,
 } from "../workspace/types";
-import { originLabel, Workspace, type WorkspaceCallbacks } from "../workspace/workspace";
+import {
+  asideForwardRef,
+  originLabel,
+  Workspace,
+  type WorkspaceCallbacks,
+} from "../workspace/workspace";
 import type { WorkspaceRegistry } from "./workspace-registry";
 import type { WsClientHub } from "./ws-hub";
 
 const UNSETTLED_STATUSES = new Set(["streaming", "starting", "dispatching", "queued"]);
 
 export interface AsideHubDeps {
+  hydrateAsideQuote: (quote: MessageQuote, target: Workspace) => MessageQuote;
   baseDir: string;
   uploadsDir: string;
   registry: WorkspaceRegistry;
@@ -105,21 +108,6 @@ function anchorSnapshot(parent: Workspace, msg: Message): AsideAnchorSnapshot {
   };
 }
 
-function findAdvisorByName(aside: Workspace, name: string): AgentEntry | undefined {
-  const needle = name.trim().toLowerCase();
-  if (!needle) return undefined;
-  for (const entry of aside.agents.values()) {
-    const meta = aside.aside?.advisors[entry.info.id];
-    if (
-      entry.info.name.trim().toLowerCase() === needle ||
-      meta?.presetName?.trim().toLowerCase() === needle
-    ) {
-      return entry;
-    }
-  }
-  return undefined;
-}
-
 function findAdvisorByModel(aside: Workspace, modelId: string): AgentEntry | undefined {
   const needle = modelId.trim();
   if (!needle) return undefined;
@@ -139,41 +127,6 @@ function uniquePresets(presets: readonly AgentPreset[]): AgentPreset[] {
     out.push(p);
   }
   return out;
-}
-
-export function matchParticipantModelMention(
-  candidate: string,
-  participantModels: readonly string[],
-): string | undefined {
-  const needle = candidate.trim().toLowerCase();
-  if (!needle || !participantModels.length) return undefined;
-
-  const exact = participantModels.find((id) => id.toLowerCase() === needle);
-  if (exact) return exact;
-
-  const matched = catalogMatch(participantModels, needle);
-  if (matched) return matched;
-  // A short @mention still identifies one model when Pi advertises both pool aliases.
-  const unique = (matches: string[]) =>
-    new Set(matches.map(logicalModelKey)).size === 1 ? matches[0] : undefined;
-  const shortMatches = participantModels.filter((id) => shortModel(id).toLowerCase() === needle);
-  const short = unique(shortMatches);
-  if (short) return short;
-
-  const hyphenMatches = participantModels.filter(
-    (id) => shortModel(id).toLowerCase().replace(/\s+/g, "-") === needle,
-  );
-  const hyphen = unique(hyphenMatches);
-  if (hyphen) return hyphen;
-
-  const segmentSuffixMatches = participantModels.filter((id) => {
-    const lower = id.toLowerCase();
-    const hyphen = shortModel(id).toLowerCase().replace(/\s+/g, "-");
-    return (
-      lower.endsWith(`/${needle}`) || lower.endsWith(`-${needle}`) || hyphen.endsWith(`-${needle}`)
-    );
-  });
-  return unique(segmentSuffixMatches);
 }
 
 export class AsideHub {
@@ -520,22 +473,19 @@ export class AsideHub {
     return { content: reply.content, timestamp: reply.timestamp };
   }
 
-  private resolveAnchorImages(aside: Workspace): AttachedImage[] {
-    const anchor = aside.aside?.anchor;
-    if (!anchor) return [];
-    const raw = [...(anchor.replyToImages ?? []), ...(anchor.images ?? [])];
-    if (!raw.length) return [];
-    const seen = new Set<string>();
-    const resolved: AttachedImage[] = [];
-    for (const img of raw) {
-      const base = path.basename(img.url);
-      if (!base || base === "." || base === ".." || seen.has(base)) continue;
-      const filePath = path.join(this.deps.uploadsDir, base);
-      if (!fs.existsSync(filePath)) continue;
-      seen.add(base);
-      resolved.push({ name: img.name, url: img.url, path: filePath });
-    }
-    return resolved;
+  private resolveUpload(upload: MessageAttachment, kind: "anchor" | "image" | "file") {
+    const base = path.basename(upload.url);
+    const file = path.join(this.deps.uploadsDir, base);
+    // Main-thread anchors can reference remotely mirrored images. As in
+    // normal sends, only the basename of a mirrored URL identifies an upload.
+    const valid =
+      kind === "file"
+        ? isUploadFile(upload.url)
+        : isUploadImage(kind === "anchor" ? `uploads/${base}` : upload.url);
+    if (valid && fs.lstatSync(file, { throwIfNoEntry: false })?.isFile())
+      return { ...upload, path: file };
+    if (kind === "anchor") return undefined;
+    throw new Error(`Uploaded ${kind} is unavailable`);
   }
 
   private resolveAsideQuote(
@@ -543,6 +493,18 @@ export class AsideHub {
     aside: Workspace,
     quote: MessageQuote,
   ): { forwardRef: ForwardRef; quoteBlock: string; quote: MessageQuote } {
+    if (quote.sources?.length) {
+      const hydrated = this.deps.hydrateAsideQuote(quote, aside);
+      const sources = hydrated.sources;
+      if (!sources || sources.length !== quote.sources.length)
+        throw new Error("Quoted aside reply not found");
+      const content = sources.map((s) => `${s.agentName}: ${s.content}`).join("\n\n");
+      return {
+        quote: { ...hydrated, content },
+        quoteBlock: `[Quoted from aside]:\n${content}`,
+        forwardRef: asideForwardRef(hydrated, sources),
+      };
+    }
     const sourceAsideId =
       quote.asideId ||
       (quote.workspaceId && this.deps.registry.aside(quote.workspaceId)
@@ -635,7 +597,7 @@ export class AsideHub {
   private buildAsideDispatchPrompt(
     aside: Workspace,
     agentId: string,
-    userText: string,
+    input: Pick<Message, "content" | "images" | "files">,
     excludeFanout?: string,
     quoteBlock?: string,
   ): { prompt: string; included: string[]; attachmentIds?: string[] } {
@@ -647,28 +609,49 @@ export class AsideHub {
       messages: aside.messages,
       agents: agentMap,
       targetAgentId: agentId,
-      userText,
+      userText: asideUserText(input),
       ...(quoteBlock ? { quoteBlock } : undefined),
       carryForwardReply: this.loadCarryForwardReply(aside, agentId),
       ...(excludeFanout ? { excludeFanout } : {}),
     });
-    let prompt = built.prompt;
-    let attachmentIds: string[] | undefined;
-    const entry = aside.agents.get(agentId);
-    // Forked history already contains the anchored reply/images; don't reattach.
-    const forkedAdvisor = aside.aside?.advisors[agentId]?.contextMode === "fork";
-    if (entry && !forkedAdvisor && !hasAcceptedAsideTurn(aside.messages, agentId)) {
-      const anchorImages = this.resolveAnchorImages(aside);
-      if (anchorImages.length) {
-        const prepared = prepareSessionAttachments(
-          entry.session,
-          anchorImages,
-          this.deps.uploadsDir,
-        );
-        attachmentIds = prepared.attachmentIds;
-        if (prepared.promptPrefix) prompt = `${prepared.promptPrefix}${prompt}`;
+    const images = new Map<string, AttachedImage>();
+    const files = new Map<string, MessageAttachment & { path: string }>();
+    const collect = (
+      turn: Pick<Message, "images" | "files">,
+      kind: "anchor" | "image" = "image",
+    ) => {
+      for (const item of turn.images ?? []) {
+        const image = this.resolveUpload(item, kind);
+        if (image) images.set(image.path, image);
       }
+      for (const item of turn.files ?? []) {
+        const file = this.resolveUpload(item, "file");
+        if (file) files.set(file.path, file);
+      }
+    };
+    const state = aside.aside!;
+    // Only the anchor is inherited on fork. A queued rebuild must still
+    // deliver this input and the exact prior turns present in its prompt.
+    if (
+      state.advisors[agentId]?.contextMode !== "fork" &&
+      !hasAcceptedAsideTurn(aside.messages, agentId)
+    ) {
+      collect({ images: state.anchor.replyToImages }, "anchor");
+      collect(state.anchor, "anchor");
     }
+    const included = new Set(built.included);
+    for (const turn of aside.messages) {
+      if (turn.kind === "user" && included.has(turn.id)) collect(turn);
+    }
+    collect(input);
+    const { attachmentIds, promptPrefix } = prepareSessionAttachments(
+      aside.agents.get(agentId)!.session,
+      [...images.values()],
+      this.deps.uploadsDir,
+    );
+    const paths = [...files.values()].map(({ name, path }) => JSON.stringify({ name, path }));
+    const filePrefix = paths.length ? `[Attached files]\n${paths.join("\n")}\n\n` : "";
+    const prompt = (promptPrefix ?? "") + filePrefix + built.prompt;
     return {
       prompt,
       included: built.included,
@@ -693,7 +676,7 @@ export class AsideHub {
     const built = this.buildAsideDispatchPrompt(
       aside,
       msg.queuedFor,
-      msg.content,
+      msg,
       msg.aside.fanout,
       quoteBlock,
     );
@@ -705,6 +688,8 @@ export class AsideHub {
     parentWorkspaceId: string;
     anchorMessageId: string;
     content: string;
+    images?: MessageAttachment[];
+    files?: MessageAttachment[];
     advisors?: AsideAdvisorSpec[];
     targetAgentIds?: string[];
     retryTargetsOnly?: boolean;
@@ -829,77 +814,27 @@ export class AsideHub {
       });
     }
 
-    // Aside @mentions route strictly to current participants (seated advisors and
-    // resolved draft picks); unmatched @tokens stay plain text.
-    const knownMentionNames = [
-      ...[...(aside?.agents.values() ?? [])].flatMap((e) => {
-        const presetName = aside?.aside?.advisors[e.info.id]?.presetName;
-        return presetName ? [e.info.name, presetName] : [e.info.name];
-      }),
-      ...newSpecs.map((s) => s.name),
+    // Only seated advisors and this send's draft picks can be addressed.
+    const participants = [
+      ...[...(aside?.agents.values() ?? [])].map(({ info }) => ({
+        ...info,
+        presetName: aside?.aside?.advisors[info.id]?.presetName,
+      })),
+      ...newSpecs.map((spec, index) => ({ ...spec, index })),
     ];
-    // retryTargetsOnly skips @mention parsing; targets resolve strictly to validatedTargetIds.
-    const mentions = params.retryTargetsOnly
-      ? []
-      : extractAsideMentions(content, knownMentionNames);
-    const mentionedExistingAgentIds: string[] = [];
+    const mentionedExistingAgentIds = new Set<string>();
     const mentionedNewSpecIndices = new Set<number>();
-    const participantModels = [
-      ...new Set([
-        ...[...(aside?.agents.values() ?? [])].map((e) => e.info.model.trim()).filter(Boolean),
-        ...newSpecs.map((s) => s.model.trim()).filter(Boolean),
-      ]),
-    ];
-    for (const rawMention of mentions) {
-      const candidates = [rawMention, rawMention.replace(/[.,，。：:;；!?！？]+$/, "")].filter(
-        Boolean,
-      );
-      let matched = false;
-      if (aside) {
-        for (const candidate of candidates) {
-          const existing = findAdvisorByName(aside, candidate);
-          if (existing) {
-            if (!mentionedExistingAgentIds.includes(existing.info.id)) {
-              mentionedExistingAgentIds.push(existing.info.id);
-            }
-            matched = true;
-            break;
-          }
-        }
-      }
-      if (matched) continue;
-      for (const candidate of candidates) {
-        const needle = candidate.trim().toLowerCase();
-        const idx = newSpecs.findIndex((s) => s.name.trim().toLowerCase() === needle);
-        if (idx >= 0) {
-          mentionedNewSpecIndices.add(idx);
-          matched = true;
-          break;
-        }
-      }
-      if (matched) continue;
-      for (const candidate of candidates) {
-        const modelId = matchParticipantModelMention(candidate, participantModels);
-        if (!modelId) continue;
-        const existingByModel = aside && findAdvisorByModel(aside, modelId);
-        if (existingByModel) {
-          if (!mentionedExistingAgentIds.includes(existingByModel.info.id)) {
-            mentionedExistingAgentIds.push(existingByModel.info.id);
-          }
-          break;
-        }
-        const idx = newSpecs.findIndex((s) => sameLogicalModel(s.model.trim(), modelId));
-        if (idx >= 0) {
-          mentionedNewSpecIndices.add(idx);
-          break;
-        }
+    if (!params.retryTargetsOnly) {
+      for (const { agent } of asideMentions(content, participants)) {
+        if ("index" in agent) mentionedNewSpecIndices.add(agent.index);
+        else mentionedExistingAgentIds.add(agent.id);
       }
     }
 
     // Validate fallback targets before mutation; a resolved @mention ignores stale ids.
     let validatedTargetIds: string[] | undefined;
     if (
-      !mentionedExistingAgentIds.length &&
+      !mentionedExistingAgentIds.size &&
       !mentionedNewSpecIndices.size &&
       params.targetAgentIds?.length
     ) {
@@ -933,12 +868,48 @@ export class AsideHub {
     }
     // Existing aside stays archived untouched until advisors below succeed.
 
-    const hadPrior = aside.agents.size > 0 || countAsideTurns(aside.messages) > 0;
     const priorCount = countAsideTurns(aside.messages);
+    const hadPrior = aside.agents.size > 0 || priorCount > 0;
     const addedAgents: AgentInfo[] = [];
+    const targets = [];
+    const resolvedQuote = params.quote
+      ? this.resolveAsideQuote(parent, aside, params.quote)
+      : undefined;
     try {
       for (const spec of newSpecs) {
         addedAgents.push(this.addReadOnlyAdvisor(aside, parentWorkspaceId, spec));
+      }
+      const mentionedAddedIds = addedAgents
+        .filter((_, i) => mentionedNewSpecIndices.has(i))
+        .map((a) => a.id);
+      const resolvedMentionIds = [
+        ...new Set([...mentionedExistingAgentIds, ...mentionedAddedIds]),
+      ].filter((id) => aside.agents.has(id));
+      let targetIds = resolvedMentionIds.length
+        ? resolvedMentionIds
+        : validatedTargetIds?.length
+          ? validatedTargetIds
+          : addedAgents.map((a) => a.id);
+      if (!targetIds.length) {
+        const recent = defaultAsideTargetId(
+          aside.messages,
+          [...aside.agents.values()].map((e) => e.info),
+        );
+        targetIds = recent ? [recent] : [];
+      }
+
+      if (!targetIds.length) throw new Error("No target advisor in aside");
+      for (const agentId of targetIds) {
+        targets.push({
+          agentId,
+          ...this.buildAsideDispatchPrompt(
+            aside,
+            agentId,
+            params,
+            undefined,
+            resolvedQuote?.quoteBlock,
+          ),
+        });
       }
     } catch (error) {
       await this.cleanupDetachedAdvisors(
@@ -947,47 +918,6 @@ export class AsideHub {
       );
       throw error;
     }
-
-    const mentionedAddedIds = addedAgents
-      .filter((_, i) => mentionedNewSpecIndices.has(i))
-      .map((a) => a.id);
-    const resolvedMentionIds = [
-      ...new Set([...mentionedExistingAgentIds, ...mentionedAddedIds]),
-    ].filter((id) => aside.agents.has(id));
-    let targetIds = resolvedMentionIds.length
-      ? resolvedMentionIds
-      : validatedTargetIds?.length
-        ? validatedTargetIds
-        : addedAgents.map((a) => a.id);
-    if (!targetIds.length) {
-      const recent = defaultAsideTargetId(
-        aside.messages,
-        [...aside.agents.values()].map((e) => e.info),
-      );
-      targetIds = recent ? [recent] : [];
-    }
-
-    if (!targetIds.length) {
-      await this.cleanupDetachedAdvisors(
-        aside.hostId,
-        this.detachAddedAdvisors(aside, addedAgents),
-      );
-      throw new Error("No target advisor in aside");
-    }
-
-    const resolvedQuote = params.quote
-      ? this.resolveAsideQuote(parent, aside, params.quote)
-      : undefined;
-    const targets = targetIds.map((agentId) => ({
-      agentId,
-      ...this.buildAsideDispatchPrompt(
-        aside,
-        agentId,
-        content,
-        undefined,
-        resolvedQuote?.quoteBlock,
-      ),
-    }));
 
     if (created) {
       this.deps.registry.add(aside);
@@ -1041,14 +971,12 @@ export class AsideHub {
       params.onAdmitted?.(formatResult(admittedFailures));
     };
 
-    const { failedTargets } = await aside.sendAsideFanout(
-      content,
-      targets,
-      publishAdmitted,
-      resolvedQuote
-        ? { forwardRef: resolvedQuote.forwardRef, quote: resolvedQuote.quote }
-        : undefined,
-    );
+    const { failedTargets } = await aside.sendAsideFanout(content, targets, publishAdmitted, {
+      images: params.images,
+      files: params.files,
+      forwardRef: resolvedQuote?.forwardRef,
+      quote: resolvedQuote?.quote,
+    });
     return formatResult(failedTargets);
   }
 

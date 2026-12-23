@@ -21,7 +21,7 @@ JAQ8pt9jK/wxfxzCbCCt73PGTGJzOXlHlRVPQg==
 `;
 export const credentials = { key, cert };
 const empty = Buffer.alloc(0);
-export function frame(type: number, flags: number, streamId = 0, payload = empty): Buffer {
+export function frame(type: number, flags: number, streamId = 0, payload: Buffer = empty): Buffer {
   const header = Buffer.alloc(9);
   header.writeUIntBE(payload.length, 0, 3);
   header[3] = type;
@@ -32,7 +32,10 @@ export function frame(type: number, flags: number, streamId = 0, payload = empty
 
 // Minimal wire peer for behavior Node's normal server API can't produce: suppress
 // automatic PING ACKs or send RST_STREAM without first ending the response.
-function rawH2(socket: tls.TLSSocket, onFrame: (type: number, streamId: number) => void) {
+function rawH2(
+  socket: tls.TLSSocket,
+  onFrame: (type: number, streamId: number, payload: Buffer) => void,
+) {
   socket.on("error", () => {});
   socket.write(frame(4, 0)); // SETTINGS
   let input = empty;
@@ -49,16 +52,16 @@ function rawH2(socket: tls.TLSSocket, onFrame: (type: number, streamId: number) 
       if (input.length < size) break;
       const type = input[3];
       if (type === 4 && input[4] === 0) socket.write(frame(4, 1)); // SETTINGS ACK
-      onFrame(type, input.readUInt32BE(5));
+      onFrame(type, input.readUInt32BE(5), input.subarray(9, size));
       input = input.subarray(size);
     }
   });
 }
 
 export function rawH2Server(
-  onFrame: (socket: tls.TLSSocket, type: number, streamId: number) => void,
+  onFrame: (socket: tls.TLSSocket, type: number, streamId: number, payload: Buffer) => void,
 ) {
   return tls.createServer({ ...credentials, ALPNProtocols: ["h2"] }, (socket) => {
-    rawH2(socket, (type, streamId) => onFrame(socket, type, streamId));
+    rawH2(socket, (type, streamId, payload) => onFrame(socket, type, streamId, payload));
   });
 }

@@ -32,6 +32,7 @@ import {
   useServerClient,
   useServerSelector,
 } from "./state/serverContext";
+import { UiBuildProvider } from "./state/uiBuilds";
 import { recordTelemetry } from "./ui/telemetry";
 import { recordTelemetryEvent } from "./ui/telemetryEvents";
 import { useMedia } from "./ui/useMedia";
@@ -110,9 +111,12 @@ const ToastHost = memo(function ToastHost({
 });
 
 const NOOP_SHELL_ACTIONS: WorkspaceShellActions = {
+  pendingWork: () => null,
+  reading: () => false,
   saveReadingPosition: () => {},
   forgetReadingPosition: () => {},
-  startJump: () => {},
+  searchJump: () => {},
+  dismissSearch: () => {},
   hidePanel: () => {},
   hidePanelOnPhone: () => {},
 };
@@ -318,16 +322,13 @@ function AppShell() {
     setSidebarOpen(false);
   }, [client, selectWorkspace]);
 
-  const jumpFromSearch = useCallback(
-    (wsId: string, msgId: string) => {
-      setSidebarOpen(false);
-      shellActionsRef.current.hidePanelOnPhone?.();
-      const changed = selectWorkspace(wsId, null);
-      shellActionsRef.current.startJump(wsId, msgId, true);
-      recordTelemetry("search.jump", changed ? "switched" : "stayed");
-    },
-    [selectWorkspace],
-  );
+  const clearSearch = useCallback(() => shellActionsRef.current.dismissSearch(), []);
+  const jumpFromSearch = useCallback((wsId: string, msgId: string, query: string) => {
+    setSidebarOpen(false);
+    shellActionsRef.current.hidePanelOnPhone?.();
+    const changed = shellActionsRef.current.searchJump(wsId, msgId, query);
+    recordTelemetry("search.jump", changed ? "switched" : "stayed");
+  }, []);
 
   const phone = useMedia(PHONE);
   const toggleWorkspaceMenu = useCallback(() => {
@@ -421,7 +422,7 @@ function AppShell() {
 
   const toasts = <ToastHost notice={notice} onClearNotice={clearNotice} />;
 
-  return (
+  const shell = (
     <SessionLinksProvider>
       <ErrorAutoClear />
       <div
@@ -440,6 +441,7 @@ function AppShell() {
         />
         {(sidebarOpen || sidebarShield) && (
           <div
+            data-ui-busy="overlay"
             className={`sidebar-overlay${sidebarOpen ? "" : " closing"}`}
             onClick={() => setSidebarOpen(false)}
           />
@@ -456,6 +458,7 @@ function AppShell() {
             onDelete={onDeleteWorkspace}
             onDeleteProject={askDeleteProject}
             onJump={jumpFromSearch}
+            onSearchClear={clearSearch}
             onCreate={onCreateWorkspace}
             onCreateProject={onCreateProject}
             onReplayDemo={onReplayDemo}
@@ -544,6 +547,13 @@ function AppShell() {
         />
       </div>
     </SessionLinksProvider>
+  );
+  return import.meta.env.DEV ? (
+    shell
+  ) : (
+    <UiBuildProvider work={shellActionsRef} workspace={activeWsId}>
+      {shell}
+    </UiBuildProvider>
   );
 }
 

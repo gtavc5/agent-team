@@ -1,6 +1,6 @@
 import * as crypto from "node:crypto";
 import type * as http from "node:http";
-import { json, readJson } from "./response";
+import { json, readJson } from "./http/response";
 import { MMSP_BASE_URL_HEADER, resolveMmspProviderConfig } from "./settings-service";
 
 export interface MmspContentItem {

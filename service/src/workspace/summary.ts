@@ -1,7 +1,7 @@
 import { isReplyWorkflowCall } from "../../../shared/reply-workflow";
 import { isBackgroundToolActivity } from "../../../shared/stream-events";
 import type { Message } from "./types";
-import { canPromoteQueued } from "./delivery-queue";
+import { canPromoteQueued, type PromotionOptions } from "./delivery-queue";
 import { definedFields, type StreamEvent } from "../session/types";
 import { isScheduleCreate, panelActionOf } from "../../../shared/panel-actions";
 
@@ -150,7 +150,7 @@ export function summarizeEvent(e: StreamEvent): StreamEvent {
   return base;
 }
 
-export type WireMessageOptions = { unreported?: boolean };
+export type WireMessageOptions = PromotionOptions;
 
 /** Strip persistence-only dispatch fields before broadcasting a message over WS. */
 export function wireMessage(m: Message, opts?: WireMessageOptions): Message {

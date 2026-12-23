@@ -252,7 +252,7 @@ describe("AgentsPanel and SessionTasks localization", () => {
     expect(activeCard.getByLabelText("折叠 modules")).toBeTruthy();
     expect(activeCard.getByTitle("打开此会话")).toBeTruthy();
     expect(activeCard.getByText("3 处更改")).toBeTruthy();
-    expect(activeCard.getByText("+ 代理")).toBeTruthy();
+    expect(activeCard.getByLabelText("+ 代理")).toBeTruthy();
     expect(activeCard.getByText("全部停止")).toBeTruthy();
     expect(activeCard.getByLabelText("kisara 的模型")).toBeTruthy();
     expect(activeCard.getByLabelText("kisara 的推理强度")).toBeTruthy();
@@ -330,17 +330,28 @@ describe("ChangesView and FilesPanel localization", () => {
       files: [{ path: "src/a.ts", status: "modified", added: 2, removed: 1 }],
     };
     const list = render(
-      <ChangesList changes={changes} open={vi.fn()} closed={new Set()} toggle={vi.fn()} />,
+      <ChangesList
+        files={changes.files}
+        title={
+          <>
+            {tPanel("changesAgainstPrefix")}
+            <span className="changes-base">{changes.base}</span>
+          </>
+        }
+        open={vi.fn()}
+        closed={new Set()}
+        toggle={vi.fn()}
+      />,
     );
     expect(list.container.querySelector(".changes-head")!.textContent).toBe(
       "对比 origin/main 1 个文件",
     );
     expect(list.container.querySelector(".change-status")!.getAttribute("title")).toBe("已修改");
-    expect(list.getByText("仅列出前一部分文件。")).toBeTruthy();
 
     const empty = render(
       <ChangesList
-        changes={{ ...changes, base: null, truncated: false, files: [] }}
+        files={[]}
+        title={tPanel("changesNotCommitted")}
         open={vi.fn()}
         closed={new Set()}
         toggle={vi.fn()}

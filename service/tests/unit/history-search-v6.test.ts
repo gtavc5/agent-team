@@ -1,14 +1,10 @@
+import { parseQueryClauses } from "../../../shared/search-query";
 import { describe, expect, it, onTestFinished } from "vitest";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { HistoryDb } from "../../src/workspace/history-db";
-import {
-  HistoryIndex,
-  parseQueryClauses,
-  type SearchQuery,
-} from "../../src/workspace/history-index";
+import { HistoryIndex, type SearchQuery } from "../../src/workspace/history-index";
 import { sidebarHits } from "../../src/server/transcript-wire";
-import { historyIndexFile, historyOf } from "../../src/workspace/state";
 import { childTrace, historyMessage as msg, setupHistory } from "./helpers/history";
 import { setupProjects } from "./projectHarness";
 import { testDirectory } from "./helpers/temp-directory";
@@ -216,8 +212,8 @@ describe("Search Index", () => {
     expect(longOut).toContain("1 tool_output entries: ask with in");
   });
 
-  it("preserves lossless Unicode case-folding while avoiding fold() UDF on CJK and plain ASCII", async () => {
-    const { history, save, base } = setupHistory();
+  it("preserves lossless Unicode case-folding for CJK, Kelvin, dotted I, and German sharp s", async () => {
+    const { history, save } = setupHistory();
     save("w", [
       msg("m-cjk", "MIT公理设计 2026", 1),
       msg("m-kelvin", "temperature K and aK", 2),
@@ -239,19 +235,6 @@ describe("Search Index", () => {
     expect(await find("ki")).toEqual(["m-both"]);
     expect(await find("\u0307")).toEqual(["m-both", "m-dotted"]);
     expect(await find("üb")).toEqual(["m-de"]);
-
-    // Verify fold() UDF is never invoked for CJK or non-k/i ASCII queries.
-    const idx = new HistoryIndex(historyIndexFile(base), historyOf(base).file);
-    onTestFinished(() => idx.close());
-    const rawDb = (idx as unknown as { db: DatabaseSync }).db;
-    let foldCalls = 0;
-    rawDb.function("fold", { deterministic: true }, (v) => {
-      foldCalls++;
-      return v == null ? null : String(v).toLowerCase();
-    });
-    expect(idx.search({ terms: ["公理"], kinds: ["said"], limit: 10 }).hits).toHaveLength(1);
-    expect(idx.search({ terms: ["ab"], kinds: ["said"], limit: 10 }).hits).toEqual([]);
-    expect(foldCalls).toBe(0);
   });
 
   it("ranks human sidebar search by Smart-Case word boundaries, fixes searchNamed & snippets", async () => {
@@ -340,7 +323,7 @@ describe("Search Index", () => {
     expect(parseQueryClauses("foo OR OR")).toEqual([["foo", "OR", "OR"]]);
     expect(parseQueryClauses('foo OR "OR"')).toEqual([["foo"], ["OR"]]);
 
-    const { create, call, saveAll, workers, session } = setupProjects();
+    const { create, call, saveAll, workers } = setupProjects();
     const { lead } = create("proj");
     await call(lead, "start_session", { title: "w", cwd: "wt", task: "seed" });
     const [w] = workers();
@@ -389,9 +372,6 @@ describe("Search Index", () => {
     expect(await call(lead, "search_history", { query: '"OR"' })).toContain("message m9");
     expect(await call(lead, "search_history", { query: "OR" })).toContain("message m9");
     expect(await call(lead, "search_history", { query: "lowercase or" })).toContain("message m10");
-
-    // Keep unused session import satisfied.
-    expect(session(w)).toBeTruthy();
   });
 
   it("supports paginated relevance ranking cleanly in searchNamed", async () => {

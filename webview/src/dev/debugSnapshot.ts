@@ -180,12 +180,15 @@ function directChild(parent: Element, cls: string): Element | null {
 
 function isActiveTurnElement(el: Element): boolean {
   if (!el.classList.contains("message") || el.classList.contains("message-user")) return false;
+  const meta = directChild(el, "message-meta");
   const body = directChild(el, "message-body");
-  if (body) {
-    if (directChild(body, "turn-footer")) return true;
-    const header = directChild(body, "message-header") ?? directChild(body, "compact-header");
+  const headerHost = meta ?? body;
+  if (headerHost) {
+    const header =
+      directChild(headerHost, "message-header") ?? directChild(headerHost, "compact-header");
     if (header && directChild(header, "streaming-dot")) return true;
   }
+  if (body && directChild(body, "turn-footer")) return true;
   return el.querySelector(".turn-footer") !== null;
 }
 
@@ -355,6 +358,16 @@ const TOOL_PAYLOAD_SELECTOR = [
 // system items follow it.
 export function trimmedHtml(maxMessages = 3): string {
   const clone = document.documentElement.cloneNode(true) as HTMLElement;
+  for (const field of clone.querySelectorAll('input[type="password"], input[type="hidden"]'))
+    field.remove();
+  for (const block of clone.querySelectorAll("[data-code-source]"))
+    block.removeAttribute("data-code-source");
+  for (const frame of clone.querySelectorAll("iframe")) {
+    frame.removeAttribute("src");
+    frame.removeAttribute("srcdoc");
+  }
+  for (const link of clone.querySelectorAll('a[href*="html-preview/"]'))
+    link.removeAttribute("href");
   const liveLists = document.querySelectorAll(".messages");
   for (const [index, list] of [...clone.querySelectorAll(".messages")].entries()) {
     const items = transcriptItems(list);

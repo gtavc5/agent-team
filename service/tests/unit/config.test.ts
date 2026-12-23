@@ -3,7 +3,7 @@ import { describe, it, expect } from "vitest";
 import * as fs from "fs";
 import * as path from "path";
 import { AGENT_PRESETS } from "../../src/config/presets";
-import { loadConfig, loadUsagePricing } from "../../src/config/config";
+import { DEFAULT_BROWSER_BRIDGE_PORT, loadConfig, loadUsagePricing } from "../../src/config/config";
 import { channelEstimate } from "../../src/usage/pricing";
 import { type TomlTable, usageObservation, writeConfig, writePricing } from "../usage-fixtures";
 
@@ -34,6 +34,35 @@ it.each([
 );
 
 describe("loadConfig", () => {
+  it("validates the optional browser transport and project exclusions", () => {
+    expect(config().browser).toBeUndefined();
+    expect(config({ browser: { socket: "~/cdp.sock" } }).browser?.port).toBe(
+      DEFAULT_BROWSER_BRIDGE_PORT,
+    );
+    expect(DEFAULT_BROWSER_BRIDGE_PORT).not.toBe(9222);
+    expect(
+      config({ browser: { socket: "~/cdp.sock", port: 9222, ssh_host: " devbox.local " } }).browser,
+    ).toMatchObject({ port: 9222, ssh_host: "devbox.local" });
+    const ws_endpoint = "ws://127.0.0.1:19222/cdp";
+    for (const browser of [
+      {},
+      { socket: "relative" },
+      { ws_endpoint },
+      { ws_endpoint, token: "x", socket: "~/cdp.sock" },
+      { ws_endpoint, token: "x", port: 19222 },
+      { ws_endpoint: "ws://example.org/cdp", token: "x" },
+      { socket: "~/cdp.sock", port: 0 },
+      { socket: "~/cdp.sock", ssh_host: "-oProxyCommand=bad" },
+      { socket: "~/cdp.sock", ssh_host: "host;rm -rf /" },
+      { socket: "~/cdp.sock", ssh_host: "bad host" },
+    ]) {
+      expect(() => config({ browser })).toThrow("Invalid browser");
+    }
+    for (const key of ["disabled_models", "disabled_presets"]) {
+      expect(() => config({ projects: { [key]: [" "] } })).toThrow("Invalid projects");
+    }
+  });
+
   it("ignores legacy account and cursor sections and keeps defaults", () => {
     const legacy = config({
       accounts: { work: { oauth_token: "legacy-token" } },

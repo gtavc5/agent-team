@@ -33,11 +33,11 @@ export function Avatar({
       style={
         {
           "--avatar-color": color,
-          width: size,
-          height: size,
+          width: `var(--avatar-size-override, ${size}px)`,
+          height: `var(--avatar-size-override, ${size}px)`,
           background: isImg ? "transparent" : inline ? "var(--bg-tertiary)" : color,
           color: inline && !isImg ? "var(--text-primary)" : undefined,
-          fontSize: size * 0.5,
+          fontSize: `calc(var(--avatar-size-override, ${size}px) * 0.5)`,
         } as CSSProperties
       }
       title={title ?? name}
@@ -46,7 +46,7 @@ export function Avatar({
         <img
           src={avatar}
           alt={name}
-          style={{ width: size, height: size, borderRadius: "50%", objectFit: "cover" }}
+          style={{ width: "100%", height: "100%", borderRadius: "50%", objectFit: "cover" }}
         />
       ) : (
         avatar

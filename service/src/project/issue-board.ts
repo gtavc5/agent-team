@@ -273,6 +273,11 @@ export class IssueBoard {
     for (const at of found) {
       const from = at.group ?? at.module;
       from.issues.splice(from.issues.indexOf(at.issue), 1);
+      // Only prune subgroups emptied here. A required title alone does not retain one.
+      const group = at.group;
+      if (group && !group.issues.length && !group.notes?.trim() && !group.objectives.length) {
+        at.module.groups = at.module.groups.filter((g) => g !== group);
+      }
       touched.add(at.module.id);
     }
     this.store.reserve(found.map((x) => x.issue.id));

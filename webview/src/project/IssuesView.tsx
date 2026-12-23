@@ -82,7 +82,9 @@ export function IssueNav({
     <nav className="bp-nav" aria-label={tr("issueFiltersLabel")}>
       <div className="bp-areas">
         <button
+          type="button"
           className={`bp-area${filter.module === null ? " active" : ""}`}
+          aria-pressed={filter.module === null}
           onClick={() => onFilter({ ...filter, module: null })}
         >
           <span className="bp-area-name">{tr("allModules")}</span>
@@ -90,8 +92,10 @@ export function IssueNav({
         </button>
         {moduleCounts(modules, entries, filter).map(({ module: m, count: n }) => (
           <button
+            type="button"
             key={m.id}
             className={`bp-area${filter.module === m.id ? " active" : ""}${n ? "" : " empty"}`}
+            aria-pressed={filter.module === m.id}
             title={`${m.id}: ${m.title}`}
             onClick={() => onFilter({ ...filter, module: m.id })}
           >
@@ -241,7 +245,7 @@ function IssueRow({
           <span className={`bp-pill is-${x.state}`}>{tr(ISSUE_STATE_KEY[x.state])}</span>
         )}
         {x.tags.map((t) => (
-          <span key={t} className="bi-tag">
+          <span key={t} className="bi-tag" title={t}>
             {t}
           </span>
         ))}
@@ -281,7 +285,7 @@ export function IssueDetail({
           </span>
         )}
         {x.tags.map((t) => (
-          <span key={t} className="bi-tag">
+          <span key={t} className="bi-tag" title={t}>
             {t}
           </span>
         ))}

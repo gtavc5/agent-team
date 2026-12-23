@@ -1,6 +1,8 @@
 /* Board shell styles also serve the eager loading and retry fallback. */
 
 .board-overlay {
+  --exit-scale: 0.985;
+  transition-duration: var(--motion-panel);
   z-index: var(--z-board);
 }
 .board-page {
@@ -9,15 +11,16 @@
   width: min(1400px, 94vw);
   height: 90vh;
   overflow: hidden;
-  background: var(--bg-primary);
-  border: 1px solid var(--border-strong);
+  background: var(--overlay-fill);
+  backdrop-filter: var(--overlay-filter);
+  border: var(--overlay-edge);
+  box-shadow: var(--island-shadow);
   border-radius: var(--radius-overlay);
-  box-shadow: var(--shadow-elevated);
   font-size: var(--fs-text);
   overflow-wrap: anywhere;
   transition:
-    opacity var(--motion-fast) var(--ease-out),
-    scale var(--motion-fast) var(--ease-out);
+    opacity var(--motion-panel) var(--ease-out),
+    scale var(--motion-panel) var(--ease-out);
   @starting-style {
     opacity: 0;
     scale: 0.985;
@@ -34,9 +37,15 @@
   border-bottom: 1px solid var(--border);
   background: var(--bg-secondary);
   min-width: 0;
-  &.no-search .bp-close {
+  &.no-search :is(.bp-head-actions, .bp-close) {
     margin-left: auto;
   }
+}
+.bp-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
 }
 .bp-name,
 .bp-name-input {
@@ -112,11 +121,18 @@
   }
 }
 .bn-caret {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   flex-shrink: 0;
-  width: 10px;
-  text-align: center;
+  width: 12px;
+  height: 12px;
   color: var(--text-muted);
   transition: transform var(--motion-fast) var(--ease-out);
+  & .icon {
+    width: 12px;
+    height: 12px;
+  }
   &.open {
     transform: rotate(90deg);
   }
@@ -124,9 +140,13 @@
 
 @media (max-width: 768px), (max-height: 500px) {
   .board-overlay {
+    --exit-scale: 1;
     align-items: stretch;
   }
   .board-page {
+    background: var(--bg-primary);
+    backdrop-filter: none;
+    box-shadow: none;
     width: 100vw;
     height: var(--app-height, 100dvh);
     border: 0;
@@ -140,13 +160,22 @@
   .bp-head {
     flex-wrap: wrap;
     gap: 8px;
-    & .bp-close {
+    & .bp-head-actions {
+      order: 2;
       margin-left: auto;
+    }
+    & .bp-modes {
+      order: 3;
+    }
+    & :is(.bp-box, .bp-close) {
       width: 44px;
       height: 44px;
     }
+    & > .bp-close {
+      margin-left: auto;
+    }
   }
-  .bp-head > .segmented:not(.bp-modes) {
+  .bp-head .segmented:not(.bp-modes) {
     order: 6;
   }
   .bp-chip {

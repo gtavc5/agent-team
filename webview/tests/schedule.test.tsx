@@ -45,8 +45,10 @@ const schedule = (
 const boot = () => mountStateApp(initFrame([active, other]));
 const reply = (sock: FakeSocket, frame: object) => flushEffects(() => sock.receive(frame));
 const trigger = () => document.querySelector<HTMLButtonElement>(".composer-schedule-trigger");
-const clockButton = () =>
-  screen.queryByRole<HTMLButtonElement>("button", { name: "Schedule a message" });
+function openScheduleTool() {
+  fireEvent.keyDown(screen.getByRole("button", { name: "Selection mode" }), { key: "ArrowUp" });
+  fireEvent.click(screen.getByRole("button", { name: "Schedule a message" }));
+}
 const fill = (field: HTMLElement, value: string) => fireEvent.change(field, { target: { value } });
 const openForm = () => {
   const input = document.querySelector<HTMLTextAreaElement>("textarea.chat-input")!;
@@ -275,52 +277,26 @@ it("keeps schedule actions, transcript provenance and background attention in sy
   expect(attentionButton(/no background sessions need attention/)).toBeTruthy();
 });
 
-it("shows time-first purple next-time trigger for single and multiple pending schedules", () => {
-  const { sock } = boot();
-  const todayAt = Date.parse("2029-01-01T21:30:00Z");
-  const todayText = new Intl.DateTimeFormat(undefined, {
-    timeStyle: "short",
-    timeZone: "UTC",
-  }).format(todayAt);
-  const laterAt = Date.parse("2030-01-01T15:10:00Z");
-
-  receive(sock, {
-    type: "workspace_updated",
-    workspace: { ...active, schedules: [schedule("today", "scheduled", active.id, todayAt)] },
-  });
-  expect(trigger()?.className).not.toContain("has-missed");
-  expect(trigger()?.querySelector(".composer-schedule-time")?.textContent).toBe(todayText);
-  expect(trigger()?.querySelector(".composer-schedule-count")).toBeNull();
-
-  receive(sock, {
-    type: "workspace_updated",
-    workspace: {
-      ...active,
-      schedules: [
-        schedule("later", "scheduled", active.id, laterAt),
-        schedule("today", "scheduled", active.id, todayAt),
-      ],
-    },
-  });
-  expect(trigger()?.className).not.toContain("has-missed");
-  expect(trigger()?.querySelector(".composer-schedule-time")?.textContent).toBe(todayText);
-  expect(trigger()?.querySelector(".composer-schedule-count")?.textContent).toBe("· 2");
-});
-
 it("preserves composer drafts, smart-focuses the dialog, and never leaks /schedule", async () => {
   const { sock } = boot();
   const input = document.querySelector<HTMLTextAreaElement>("textarea.chat-input")!;
-  expect(clockButton()).toBeTruthy();
 
-  // Empty composer via clock button focuses the Message textarea.
-  fireEvent.click(clockButton()!);
+  // Empty composer via the tools menu focuses the Message textarea.
+  openScheduleTool();
   let dialog = within(screen.getByRole("dialog", { name: "Schedule a message" }));
   expect(document.activeElement).toBe(dialog.getByLabelText("Message"));
   fireEvent.click(dialog.getByRole("button", { name: "Close" }));
 
-  // Typing /schedule and clicking clock does not leak /schedule into the dialog.
+  fill(input, "/sched");
+  openScheduleTool();
+  dialog = within(screen.getByRole("dialog", { name: "Schedule a message" }));
+  expect(dialog.getByLabelText<HTMLTextAreaElement>("Message").value).toBe("");
+  fireEvent.click(dialog.getByRole("button", { name: "Close" }));
+  expect(input.value).toBe("/sched");
+
+  // Typing /schedule and opening the schedule tool does not leak /schedule into the dialog.
   fill(input, "/schedule");
-  fireEvent.click(clockButton()!);
+  openScheduleTool();
   dialog = within(screen.getByRole("dialog", { name: "Schedule a message" }));
   expect(dialog.getByLabelText<HTMLTextAreaElement>("Message").value).toBe("");
   expect(document.activeElement).toBe(dialog.getByLabelText("Message"));
@@ -337,7 +313,7 @@ it("preserves composer drafts, smart-focuses the dialog, and never leaks /schedu
   // Non-command draft is copied into the dialog without clearing composer, focuses time input,
   // and stays intact on cancel.
   fill(input, "Deploy after CI turns green");
-  fireEvent.click(clockButton()!);
+  openScheduleTool();
   expect(input.value).toBe("Deploy after CI turns green");
   dialog = within(screen.getByRole("dialog", { name: "Schedule a message" }));
   expect(dialog.getByLabelText<HTMLTextAreaElement>("Message").value).toBe(
@@ -348,7 +324,7 @@ it("preserves composer drafts, smart-focuses the dialog, and never leaks /schedu
   expect(input.value).toBe("Deploy after CI turns green");
 
   // Submitting clears the composer draft when it still matches the copied draft.
-  fireEvent.click(clockButton()!);
+  openScheduleTool();
   dialog = within(screen.getByRole("dialog", { name: "Schedule a message" }));
   fireEvent.click(dialog.getByRole("button", { name: "Schedule message" }));
   const [firstCreate] = sock.frames("schedule_create");
@@ -362,7 +338,7 @@ it("preserves composer drafts, smart-focuses the dialog, and never leaks /schedu
 
   // If the composer draft changed before schedule_created resolves, keep the newer draft.
   fill(input, "Original draft");
-  fireEvent.click(clockButton()!);
+  openScheduleTool();
   dialog = within(screen.getByRole("dialog", { name: "Schedule a message" }));
   fireEvent.click(dialog.getByRole("button", { name: "Schedule message" }));
   fill(input, "Edited while waiting");

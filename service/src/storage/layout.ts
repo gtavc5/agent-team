@@ -121,6 +121,7 @@ export function yaatLayout(instanceDir: string) {
     proxyMetricsFile: path.join(logsDir, "ccpa-proxy-metrics.jsonl"),
     proxyMetricsRotatedFile: path.join(logsDir, "ccpa-proxy-metrics.jsonl.1"),
     debugDir: path.join(logsDir, "debug"),
+    voiceClipsDir: path.join(logsDir, "voice-clips"),
     runDir,
     deploySocketFile: path.join(runDir, "deploy.sock"),
     releasesDir,
@@ -298,6 +299,7 @@ export function initializePrivateStorage(layout: YaatLayout): void {
     layout.lifecyclePendingDir,
     layout.piSessionsDir,
     layout.debugDir,
+    layout.voiceClipsDir,
     path.join(logsDir, "deploy"),
   ])
     hardenTree(dir);

@@ -104,7 +104,7 @@ describe("project role toolsets", () => {
     const contract = h.manager
       .toolsFor(lead)
       .instructions.split("</project_local_instructions>")[1];
-    expect(contract).toContain("Evidence before certainty");
+    expect(contract).toContain("Evidence and scope boundaries:");
     for (const workspace of [lead, worker, own]) {
       const { instructions } = h.manager.toolsFor(workspace);
       expect(instructions).toContain(

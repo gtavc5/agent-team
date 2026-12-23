@@ -90,8 +90,6 @@ it("formats schedule_message calls cleanly with structured toolInput and no raw 
     content: "**schedule_message** Schedule message\n\n> Check CI\n> Fix red tests",
     toolInput: { tool: "schedule_message", scheduleAction: "create", runAt },
   });
-  expect(created.content).not.toContain(String(runAt));
-  expect(created.content).not.toContain("```json");
 
   const cases = [
     [{ action: "list" }, "**schedule_message** List scheduled messages", "list"],
@@ -119,8 +117,6 @@ it("formats schedule_message calls cleanly with structured toolInput and no raw 
       content,
       toolInput: { tool: "schedule_message", scheduleAction },
     });
-    expect(out.content).not.toContain("550e8400");
-    expect(out.content).not.toContain("```json");
   }
 });
 

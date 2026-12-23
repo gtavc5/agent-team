@@ -37,7 +37,7 @@ export function AgentTasks({
         const typeKey = TYPE_LABEL_KEY[task.type];
         return (
           <div key={task.id} className="tp-task">
-            <span className={`tp-type t-${task.type}`}>{typeKey ? t(typeKey) : task.type}</span>
+            <span className="tp-type">{typeKey ? t(typeKey) : task.type}</span>
             <span className="clip tp-desc" title={task.description}>
               {task.description || task.id}
             </span>

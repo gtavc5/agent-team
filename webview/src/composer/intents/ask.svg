@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="30" height="30" viewBox="0 0 64 64" role="img" aria-label="Ask" color="#e5c07b" fill="currentColor">
+  <path opacity=".70" d="M15 60 Q22 54 16 49 Q11 46 10 40 Q9 51 2 52 C4 45 0 33 11 33 Q13 28 18 26 Q17 18 23 18 Q26 18 29 21 Q21 19 22 24 C30 24 34 27 37 32 L34 32 Q35 35 39 36 Q41 37 38 39 C39 45 37 47 32 48 L31 60 Z"/>
+  <path d="M40 13.5C40 3 59 3 59 13.5C59 21 49.5 20 49.5 26.5" fill="none" stroke="currentColor" stroke-width="7" stroke-linecap="round"/><circle cx="49.5" cy="36" r="3.85"/>
+</svg>

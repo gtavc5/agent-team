@@ -1,0 +1,104 @@
+.dialog-overlay.lightbox-overlay {
+  z-index: calc(var(--z-modal) + 30);
+  background: var(--overlay-fill);
+  backdrop-filter: var(--overlay-filter);
+}
+.lightbox {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 100%;
+  height: 100%;
+  padding: calc(6px + env(safe-area-inset-top)) max(12px, env(safe-area-inset-right))
+    calc(10px + env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+  outline: none;
+  overflow: hidden;
+  transition: scale var(--motion-popup) var(--ease-out);
+  @starting-style {
+    scale: 0.98;
+  }
+}
+.lightbox-bar {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  gap: 12px;
+}
+.lightbox-title {
+  flex: 1;
+  padding-left: 6px;
+  font-size: var(--fs-text);
+  color: var(--text-secondary);
+}
+.lightbox-stage {
+  container-type: size;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: clip;
+  touch-action: none;
+  overscroll-behavior: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+  margin-block: 8px;
+  & img {
+    max-width: 100%;
+    max-height: 100%;
+    flex: none;
+    cursor: zoom-in;
+    border-radius: var(--radius);
+    box-shadow: var(--island-shadow);
+    &[data-zoomed] {
+      cursor: grab;
+      &:active {
+        cursor: grabbing;
+      }
+    }
+    &[data-settle] {
+      transition:
+        transform var(--motion-panel) var(--ease-out),
+        opacity var(--motion-panel) var(--ease-out);
+    }
+  }
+}
+.lightbox-dock {
+  display: flex;
+  align-items: center;
+  flex: none;
+  padding: 3px;
+  gap: 2px;
+  background: var(--overlay-fill);
+  backdrop-filter: var(--overlay-filter);
+  border: var(--overlay-edge);
+  box-shadow: var(--island-shadow);
+  border-radius: 999px;
+}
+.lightbox-btn {
+  display: grid;
+  place-items: center;
+  width: var(--hit-control);
+  height: var(--hit-control);
+  color: var(--text-primary);
+  font-size: 18px;
+  text-decoration: none;
+  border-radius: 999px;
+  &:hover:not(:disabled) {
+    background: var(--bg-hover-strong);
+  }
+}
+.lightbox-reset {
+  width: 5ch;
+  min-width: var(--hit-control);
+  font-size: var(--fs-text);
+  font-variant-numeric: tabular-nums;
+}
+.image-failure {
+  display: inline-block;
+  line-height: 1.5;
+  font-size: var(--fs-meta);
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}

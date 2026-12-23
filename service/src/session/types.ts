@@ -202,6 +202,7 @@ export interface SessionState {
   codexRollout?: string;
   sessionFile?: string | null;
   acpBound?: boolean;
+  mediaContext?: { bytes: number; files: number };
   // Codex dynamic panel tools are bound at thread/start and cannot be added on thread/resume.
   panelToolsDeclared?: boolean;
   // Observed settled admission; Codex must independently confirm the latest failed turn.

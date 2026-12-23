@@ -12,10 +12,30 @@ export function quotaConstraintTone(pct: number, available: boolean): ReturnType
   return !available || pct < 80 ? "normal" : pct >= 100 ? "danger" : "warn";
 }
 
+export function remaining(used: number) {
+  const pct = Math.max(0, Math.min(100, 100 - used));
+  return {
+    pct,
+    text: pct > 0 && pct < 1 ? "<1" : String(Math.round(pct)),
+    tone: pct <= 10 ? "critical" : pct <= 25 ? "warning" : "healthy",
+  };
+}
+export function resetCountdown(at: number, now: number) {
+  const minutes = Math.ceil((at - now) / 60000);
+  if (minutes <= 0) return tWorkspace("quotaAwaitingRefresh");
+  const hours = Math.floor(minutes / 60);
+  return hours >= 24
+    ? `${Math.floor(hours / 24)}d ${hours % 24}h`
+    : hours
+      ? minutes % 60
+        ? `${hours}h ${minutes % 60}m`
+        : `${hours}h`
+      : `${minutes}m`;
+}
 export const GOOGLE_AI_ULTRA = "google-ai-ultra";
 
 const PROVIDER_SHORT_LABEL: Record<string, string> = {
-  [GOOGLE_AI_ULTRA]: "Ultra",
+  [GOOGLE_AI_ULTRA]: "Google AI Ultra",
   "antigravity-acp": "Agy",
   "openai-codex": "Codex",
   "native-codex": "Codex",
@@ -68,6 +88,31 @@ export function quotaRowLabels(rows: QuotaRow[]): string[] {
   });
 }
 
+export function windowLabel(label: string) {
+  const trimmed = label.trim();
+  if (/^5h$/i.test(trimmed)) return "5H";
+  if (/^(7d|weekly|168h)$/i.test(trimmed)) return "7D";
+  return trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
+}
+
+export function resetLabel(label: string, at: number, now: number) {
+  if (at <= now || label === "5H") return resetCountdown(at, now);
+  const date = new Date(at);
+  const pad = (part: number) => String(part).padStart(2, "0");
+  return `${pad(date.getMonth() + 1)}/${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+export { formatShortDateTime } from "../ui/format";
+
+export function isQuotaStale(row: QuotaRow, now: number): boolean {
+  return (
+    row.availability === "available" &&
+    row.windows.length > 0 &&
+    row.observedAt > 0 &&
+    now - row.observedAt >= QUOTA_STALE_AFTER
+  );
+}
+
 export function shortWindowLabel(label: string): string {
   const trimmed = label.trim();
   const lower = trimmed.toLowerCase();
@@ -113,8 +158,6 @@ export function selectSummaryWindows(windows: QuotaWindow[]): QuotaWindow[] {
     .map((entry) => entry.w);
 }
 
-export { formatShortDateTime } from "../ui/format";
-
 export function quotaAvailabilityLabel(availability: QuotaRow["availability"]): string {
   switch (availability) {
     case "available":
@@ -156,13 +199,4 @@ export function quotaWaitingHint(row: QuotaRow): string | undefined {
     default:
       return row.observedAt === 0 && !row.reason ? tWorkspace("quotaWarmingUp") : undefined;
   }
-}
-
-export function isQuotaStale(row: QuotaRow, now: number): boolean {
-  return (
-    row.availability === "available" &&
-    row.windows.length > 0 &&
-    row.observedAt > 0 &&
-    now - row.observedAt >= QUOTA_STALE_AFTER
-  );
 }

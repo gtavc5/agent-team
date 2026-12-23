@@ -33,7 +33,6 @@
   inset-inline: 0;
   height: var(--app-height, 100dvh);
   background: var(--backdrop);
-  backdrop-filter: blur(2px);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -43,14 +42,17 @@
   }
 }
 .dialog-overlay {
+  --exit-scale: 0.98;
   z-index: var(--z-modal);
   &.dialog-codex-setup-overlay {
     z-index: calc(var(--z-modal) + 10);
   }
 }
 .dialog {
-  background: var(--bg-elevated);
-  border: 1px solid var(--border-strong);
+  background: var(--overlay-fill);
+  backdrop-filter: var(--overlay-filter);
+  border: var(--overlay-edge);
+  box-shadow: var(--island-shadow);
   --dialog-inset: 12px;
   border-radius: calc(var(--dialog-inset) + var(--radius));
   padding: var(--dialog-inset);
@@ -61,7 +63,6 @@
   max-width: min(520px, calc(100vw - 24px));
   max-height: calc(var(--app-height, 100dvh) - 24px);
   overflow-y: auto;
-  box-shadow: var(--shadow-elevated);
   transition:
     opacity var(--motion-popup) var(--ease-out),
     scale var(--motion-popup) var(--ease-out);
@@ -77,11 +78,15 @@
   max-width: min(440px, calc(100vw - 24px));
 }
 .dialog-title {
+  min-width: 0;
+  overflow-wrap: anywhere;
   font-size: 15px;
   font-weight: 600;
   margin-bottom: 16px;
 }
 .dialog-body {
+  min-width: 0;
+  overflow-wrap: anywhere;
   font-size: 13px;
   color: var(--text-secondary);
   line-height: 1.5;
@@ -165,13 +170,16 @@
 }
 .codex-auth-hint {
   align-self: flex-start;
-  padding: 2px 0;
+  padding: 2px 8px;
   font-size: var(--fs-text);
-  font-style: italic;
-  color: var(--text-muted);
+  font-weight: 500;
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 36%, var(--border-strong));
+  border-radius: var(--radius-sm);
   &:hover {
-    color: var(--accent-text);
-    text-decoration: underline;
+    background: var(--bg-active);
+    border-color: var(--accent);
   }
 }
 .codex-cmd-box {
@@ -245,8 +253,13 @@
   font-size: var(--fs-text);
   cursor: pointer;
   & input {
+    flex-shrink: 0;
     width: 16px;
     height: 16px;
+  }
+  & > span {
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
 }
 .dialog-help {
@@ -292,6 +305,8 @@
 }
 .ui-dialog-option {
   width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
   padding: 10px 12px;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
@@ -355,103 +370,24 @@
 }
 .question-field {
   & legend {
+    max-width: 100%;
+    overflow-wrap: anywhere;
     margin-bottom: 6px;
     font-weight: 600;
   }
   & small {
     display: block;
+    overflow-wrap: anywhere;
     color: var(--text-muted);
   }
 }
 .question-stop {
   margin-right: auto;
 }
-.lightbox-overlay {
-  background: light-dark(rgb(246 248 252 / 88%), rgb(12 14 19 / 86%));
-  backdrop-filter: blur(18px) saturate(165%);
-}
-.lightbox {
-  display: flex;
-  flex-direction: column;
-  width: 100%;
-  height: 100%;
-  outline: none;
-}
-.lightbox-bar {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  flex-shrink: 0;
-  padding: calc(10px + env(safe-area-inset-top, 0px)) 16px 8px 20px;
-  color: var(--text-primary);
-}
-.lightbox-title {
-  flex: 1;
-  font-size: var(--fs-text);
-  color: var(--text-secondary);
-}
-.lightbox-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
-}
-.lightbox-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 30px;
-  height: 30px;
-  color: var(--text-primary);
-  text-decoration: none;
-  background: var(--bg-hover);
-  border: 1px solid var(--island-border);
-  border-radius: var(--radius-sm);
-  &:hover:not(:disabled) {
-    background: var(--bg-hover-strong);
-    border-color: var(--border-strong);
-  }
-}
-.lightbox-stage {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 4px 24px calc(20px + env(safe-area-inset-bottom, 0px));
-}
-.lightbox-img {
-  display: block;
-  max-width: 100%;
-  max-height: 100%;
-  width: auto;
-  height: auto;
-  object-fit: contain;
-  border-radius: var(--radius);
-  box-shadow: 0 18px 44px light-dark(rgb(15 23 42 / 18%), rgb(0 0 0 / 52%));
-  transition:
-    opacity var(--motion-fast) var(--ease-out),
-    scale var(--motion-fast) var(--ease-out);
-  @starting-style {
-    opacity: 0;
-    scale: 0.985;
-  }
-}
-
 @media (max-width: 768px), (max-height: 500px) {
   .dialog-field :is(input, select, textarea),
   .dialog-field .ui-dialog-editor {
     font-size: 16px;
-  }
-  .lightbox-bar {
-    padding: calc(8px + env(safe-area-inset-top, 0px)) 10px 6px 14px;
-  }
-  .lightbox-btn {
-    width: var(--hit-control);
-    height: var(--hit-control);
-  }
-  .lightbox-stage {
-    padding: 4px 10px calc(16px + env(safe-area-inset-bottom, 0px));
   }
 }
 

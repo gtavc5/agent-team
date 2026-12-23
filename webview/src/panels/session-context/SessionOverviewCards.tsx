@@ -1,8 +1,7 @@
-import type {
-  SessionContextSummary,
-  SessionContextTiming,
-} from "../../../../shared/session-context";
+import { useState } from "react";
+import type { SessionContextResponse } from "../../../../shared/session-context";
 import { formatDuration } from "../../ui/format";
+import { RollingText } from "../../ui/RollingText";
 import { formatPercentage, formatTokenCount } from "./helpers";
 import { CenteredSvgText, DonutArcCircle, SectionHeader } from "./primitives";
 
@@ -11,14 +10,6 @@ interface TimingBucket {
   durationMs: number;
   color: string;
   subtitle: string;
-}
-
-export interface SessionOverviewCardsProps {
-  isCodex: boolean;
-  summary: SessionContextSummary;
-  timing: SessionContextTiming;
-  showTurns: boolean;
-  contextWindow: number | null;
 }
 
 const DONUT_CENTER_PRIMARY_STYLE = {
@@ -31,13 +22,16 @@ const DONUT_CENTER_SUBTITLE_STYLE = {
   fill: "var(--text-muted)",
 } as const;
 
-export function SessionOverviewCards({
-  isCodex,
-  summary,
-  timing,
-  showTurns,
-  contextWindow,
-}: SessionOverviewCardsProps) {
+export function SessionOverviewCards({ snapshot }: { snapshot: SessionContextResponse | null }) {
+  // Keep the reels mounted across scope requests without showing the previous scope's counts.
+  const [previousSnapshot, setPreviousSnapshot] = useState(snapshot);
+  if (snapshot && snapshot !== previousSnapshot) setPreviousSnapshot(snapshot);
+  const overview = snapshot ?? previousSnapshot;
+  if (!overview || overview.status === "unavailable") return null;
+
+  const { summary, timing, contextWindow, status, sourceKind } = overview;
+  const isCodex = sourceKind === "codex" || sourceKind === "codex-usage-fallback";
+  const showTurns = status !== "fallback";
   const cacheHitPercent =
     summary.cacheHitRate != null ? `${(summary.cacheHitRate * 100).toFixed(1)}%` : null;
   const heroWindowSuffix =
@@ -237,7 +231,7 @@ export function SessionOverviewCards({
   );
 
   return (
-    <div className="ctx-split ctx-top">
+    <div className="ctx-split ctx-top" hidden={!snapshot}>
       <section className="ctx-pane" aria-label="Session tokens">
         <SectionHeader
           title="Session Tokens"
@@ -247,17 +241,27 @@ export function SessionOverviewCards({
             </>
           }
           trailing={
-            cacheHitPercent && <span className="ctx-sec-sub tnum">Cache hit {cacheHitPercent}</span>
+            <span className="ctx-sec-sub tnum" hidden={!cacheHitPercent}>
+              <RollingText value={cacheHitPercent ? `Cache hit ${cacheHitPercent}` : ""} />
+            </span>
           }
         />
         <div className="ctx-hero">
           <div>
-            <span className="ctx-hero-num tnum">{formatTokenCount(summary.cumulativeTotal)}</span>
+            <span className="ctx-hero-num tnum">
+              <RollingText value={formatTokenCount(summary.cumulativeTotal)} />
+            </span>
             <span className="ctx-hero-cap tnum">cumulative total</span>
           </div>
           <div className="ctx-hero-right tnum">
             <strong>
-              {summary.livePromptTokens !== null ? formatTokenCount(summary.livePromptTokens) : "—"}
+              <RollingText
+                value={
+                  summary.livePromptTokens !== null
+                    ? formatTokenCount(summary.livePromptTokens)
+                    : "—"
+                }
+              />
             </strong>
             {heroWindowSuffix}
           </div>
@@ -276,7 +280,9 @@ export function SessionOverviewCards({
           {tokenTiles.map(([borderColor, tileName, tileValue, tileSubtitle, subtitleClass]) => (
             <div key={tileName} className="ctx-tile" style={{ borderLeftColor: borderColor }}>
               <span className="ctx-tile-name">{tileName}</span>
-              <span className="ctx-tile-val tnum">{tileValue}</span>
+              <span className="ctx-tile-val tnum">
+                <RollingText value={tileValue} />
+              </span>
               <span className={subtitleClass ?? "ctx-tile-sub tnum"}>{tileSubtitle}</span>
             </div>
           ))}
@@ -291,7 +297,9 @@ export function SessionOverviewCards({
               className="ctx-sec-sub tnum ctx-tps"
               title={timing.tpsBasis ? `Basis: ${timing.tpsBasis}` : undefined}
             >
-              {timing.tps !== null ? `TPS ${Math.round(timing.tps)} tok/s` : "TPS —"}
+              <RollingText
+                value={timing.tps !== null ? `TPS ${Math.round(timing.tps)} tok/s` : "TPS —"}
+              />
             </span>
           }
         />

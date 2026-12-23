@@ -1,5 +1,6 @@
 import { writeDailyWorkspaceBackup } from "../storage/workspace-backup";
 import type { ServerWsMessage } from "../../../shared/ws-protocol";
+import { once } from "node:events";
 import { spawn } from "child_process";
 import * as fs from "fs";
 import * as http from "http";
@@ -30,11 +31,15 @@ import { HistoryResidency } from "../workspace/history-residency";
 import { mirrorScheduleRow } from "../workspace/schedule-handoff";
 import { ScheduleStore } from "../workspace/schedule-store";
 import { Workspace } from "../workspace/workspace";
+import { isDeepStrictEqual } from "node:util";
+import { BrowserBridgeController } from "./browser-bridge";
 import { Auth } from "./auth";
 import { AsideHub } from "./aside-hub";
 import { DeployControl, type DeployTarget } from "./deploy-control";
 import { serviceReport } from "./diagnostics";
 import { HttpHandler } from "./http";
+import { Previews } from "./http/previews";
+import { VoiceRoutes } from "./http/voice";
 import { ModelCatalog, type ModelDiscoverySnapshot } from "./model-discovery";
 import { ServerQuotaService } from "./quota-service";
 import { RateLimitRetryScheduler } from "./retry-scheduler";
@@ -46,6 +51,7 @@ import { WsClientHub } from "./ws-hub";
 import { WsMessageRouter, fetchRemoteImages, type RemoteImage } from "./ws-router";
 
 export class Server {
+  private readonly browserBridge: BrowserBridgeController;
   private httpServer: http.Server;
   // The port it listens on, once it does: the one the system chose for 0.
   readonly listening: Promise<number>;
@@ -58,7 +64,6 @@ export class Server {
   private branchTimer: ReturnType<typeof setInterval> | null = null;
   private archiveTimer: ReturnType<typeof setInterval> | null = null;
   private readonly catalog: ModelCatalog;
-  private readonly restoring: Promise<void>;
   private workspaceStateLoaded = false;
   private ccpaProxy?: CcpaProxy;
   private closing = false;
@@ -90,10 +95,17 @@ export class Server {
   private readonly transcript: TranscriptWire;
   private readonly schedules: ScheduleStore;
 
-  constructor(port: number, baseDir: string, webDir: string, deployTarget?: DeployTarget) {
+  constructor(
+    port: number,
+    baseDir: string,
+    webDir: string,
+    deployTarget?: DeployTarget,
+    repoDir = deployTarget?.installedRepoDir,
+  ) {
     const layout = yaatLayout(baseDir);
     if (deployTarget) assertDeploySocketPath(yaatLayout(deployTarget.baseDir).deploySocketFile);
     this.config = loadConfig(baseDir);
+    this.browserBridge = new BrowserBridgeController(this.config.browser, { repoDir });
     initializePrivateStorage(layout);
     this.baseDir = baseDir;
     this.uploadsDir = layout.uploadsDir;
@@ -229,6 +241,7 @@ export class Server {
     });
     this.projects = new ProjectManager(baseDir, this.workspaceHub.projectHost());
     this.asideHub = new AsideHub({
+      hydrateAsideQuote: (quote, target) => this.workspaceHub.hydrateAsideQuote(quote, target),
       baseDir,
       uploadsDir: this.uploadsDir,
       registry: this.registry,
@@ -274,7 +287,11 @@ export class Server {
           backendCleanup: this.hostRegistry
             .getAll()
             .reduce((n, host) => n + (host.pendingCleanup ?? 0), 0),
-          probes: (this.catalog.checkingAuth ? 1 : 0) + (this.quotaService.inFlight ? 1 : 0),
+          probes:
+            (this.catalog.checkingAuth ? 1 : 0) +
+            (this.quotaService.inFlight ? 1 : 0) +
+            (this.quotaService.agyUpdateInFlight ? 1 : 0),
+
           retries: this.retries.pendingCount,
           shutdown: this.closing ? 1 : 0,
         }),
@@ -311,35 +328,39 @@ export class Server {
           const probes = [
             ...(this.catalog.checkingAuth ? ["Auth check in progress"] : []),
             ...(this.quotaService.inFlight ? ["Quota refresh in progress"] : []),
+            ...(this.quotaService.agyUpdateInFlight ? ["agy update in progress"] : []),
           ];
           if (probes.length) details.probes = probes;
           return details;
         },
       );
 
-    this.http = new HttpHandler(
-      this.auth,
+    this.http = new HttpHandler({
+      auth: this.auth,
       webDir,
-      this.uploadsDir,
+      uploadsDir: this.uploadsDir,
       baseDir,
-      (id) => this.registry.root(id)?.cwd,
-      (id) => this.registry.root(id)?.pr?.base,
-      (id) => this.projects.paths(id),
-      (id) => {
+      cwdOf: (id) => this.registry.root(id)?.cwd,
+      prBaseOf: (id) => this.registry.root(id)?.pr?.base,
+      projectOf: (id) => this.projects.paths(id),
+      notesOf: (id) => {
         const project = this.registry.root(id)?.projectLink?.projectId;
         return project && this.projects.paths(project)?.notesDir;
       },
-      () =>
+      diagnostics: () =>
         serviceReport(
           baseDir,
           this.config,
           this.modelDiscoverySnapshot(),
           process.env,
           this.ccpaProxy?.health() ?? null,
+          process.platform,
+          this.browserBridge.diagnosticsSummary(),
         ),
-      this.telemetry,
-      this.push,
-      (id) => {
+      browserBridge: this.browserBridge,
+      telemetry: this.telemetry,
+      push: this.push,
+      contextWindowsOf: (id) => {
         const info = this.registry.root(id)?.getInfo(false);
         if (!info) return undefined;
         const windows: Record<string, number> = {};
@@ -350,12 +371,28 @@ export class Server {
         }
         return windows;
       },
-      () => this.applySettingsUpdate(),
-    );
+      onSettingsUpdated: () => this.applySettingsUpdate(),
+      previews: new Previews(repoDir),
+      workspacesOf: () =>
+        Array.from(this.registry.roots(), (w) => ({
+          id: w.id,
+          cwd: w.cwd,
+          hostId: w.hostId,
+          archived: w.isArchived,
+        })),
+      voice: new VoiceRoutes(
+        baseDir,
+        (id) => this.registry.any(id),
+        (ws) => ({
+          name: ws.projectLink && this.projects.get(ws.projectLink.projectId)?.name,
+          presets: this.config.presets.map((preset) => preset.name),
+        }),
+      ),
+    });
     this.httpServer = http.createServer((req, res) => this.http.handle(req, res));
     this.wss = new WebSocketServer({
       server: this.httpServer,
-      verifyClient: (info: { req: http.IncomingMessage }) => this.auth.isAuthenticated(info.req),
+      verifyClient: (info: { req: http.IncomingMessage }) => this.http.authorizeSocket(info.req),
       // History pages and stream events are highly repetitive JSON; deflate
       // cuts them several-fold, which matters most on mobile links.
       perMessageDeflate: { threshold: 1024 },
@@ -363,19 +400,28 @@ export class Server {
     this.wss.on("connection", (ws) => this.onConnect(ws));
     this.wsHub.startHeartbeat();
 
-    this.restoring = this.startRuntime().finally(() => {
+    // Give the UI first claim on a shared port. Otherwise make the bridge
+    // available before recovering queued work.
+    const sharedPort = this.config.browser?.port === port;
+    const restoring = this.startRuntime(sharedPort).finally(() => {
       this.restored = true;
     });
-    void this.restoring.then(
+    void restoring.then(
       () => {
         for (const w of this.registry.roots()) this.workspaceHub.wakeDueSchedules(w);
+        this.quotaService.maybeUpdateAgy();
       },
       () => {},
     );
     // The search index catches up with the history in the background.
     this.residency.searchIndex.changed();
+    let lastAgyUpdatePollAt = Date.now();
     this.statusTimer = setInterval(() => {
       this.quotaService.geminiPools.expire(Date.now());
+      if (!this.closing && this.restored && Date.now() - lastAgyUpdatePollAt >= 15 * 60_000) {
+        lastAgyUpdatePollAt = Date.now();
+        this.quotaService.maybeUpdateAgy();
+      }
       this.broadcastSystemStatus();
     }, 3000);
     this.branchTimer = setInterval(() => {
@@ -388,24 +434,24 @@ export class Server {
     }, 3600_000);
 
     const host = process.env.AGENT_TEAM_HOST || "0.0.0.0";
-    this.listening = this.restoring.then(
-      () =>
-        new Promise<number>((resolve) => {
-          if (this.closing) {
-            resolve(port);
-            return;
-          }
-          this.httpServer.listen(port, host, () => {
-            const bound = (this.httpServer.address() as AddressInfo).port;
-            console.log(`Agent Team server listening on http://${host}:${bound}`);
-            resolve(bound);
-          });
-        }),
-    );
+    this.listening = restoring.then(async () => {
+      if (this.closing) return port;
+      this.httpServer.listen(port, host);
+      // ws forwards HTTP errors first. Listen there so a failed bind also settles shutdown.
+      await once(this.wss, "listening");
+      const bound = (this.httpServer.address() as AddressInfo).port;
+      if (sharedPort && !this.closing) await this.startBridge();
+      console.log(`Agent Team server listening on http://${host}:${bound}`);
+      return bound;
+    });
     this.controlReady = this.listening.then(() => this.deploy?.listen());
   }
 
-  private async startRuntime(): Promise<void> {
+  private async startBridge(): Promise<void> {
+    await this.browserBridge.start();
+  }
+
+  private async startRuntime(sharedPort: boolean): Promise<void> {
     const proxy = this.config.pi.acp?.proxy;
     if (proxy?.enabled !== false) {
       this.ccpaProxy = await startCcpaProxy({
@@ -413,6 +459,8 @@ export class Server {
         upstreamUrl: proxy?.upstream_url,
       });
     }
+    if (this.closing) return;
+    if (!sharedPort) await this.startBridge();
     if (this.closing) return;
     this.watchConfig();
     const restoring = this.restoreState();
@@ -444,6 +492,7 @@ export class Server {
           },
           () => this.ccpaProxy,
           this.backendLifecycle,
+          () => this.browserBridge.sessionEnv(),
         ),
       );
     }
@@ -517,11 +566,13 @@ export class Server {
     const previousPresets = this.config.presets;
     const previousLanguage = this.config.user.language;
     const previousScheduleAccess = this.config.workspace.agent_schedule;
-    const previousQuotaDetails = this.config.projects.quota_details_in_context;
+    const previousProjects = this.config.projects;
     const previousTelemetry = this.config.telemetry;
     if (this.closing) return;
     try {
       const next = loadConfig(this.baseDir);
+      // Service-level environment is fixed for file-watched reloads.
+      next.browser = this.config.browser;
       if (updateProxy) {
         applyRuntimeEnvironment(next.server.proxy);
       } else {
@@ -549,9 +600,8 @@ export class Server {
           preset.when_to_use !== previousPresets[i].when_to_use,
       );
     const scheduleAccessChanged = this.config.workspace.agent_schedule !== previousScheduleAccess;
-    const quotaDetailsChanged =
-      this.config.projects.quota_details_in_context !== previousQuotaDetails;
-    if (presetsChanged || languageChanged || scheduleAccessChanged || quotaDetailsChanged) {
+    const projectsChanged = !isDeepStrictEqual(previousProjects, this.config.projects);
+    if (presetsChanged || languageChanged || scheduleAccessChanged || projectsChanged) {
       for (const workspace of this.registry.roots()) {
         if (workspace.projectLink?.role === "lead") this.workspaceHub.refreshLeadTools(workspace);
         else if (languageChanged || scheduleAccessChanged)
@@ -726,10 +776,11 @@ export class Server {
     this.catalog.close();
     this.projects.recovery.close();
     this.telemetry.close();
-    this.quota.stop();
+    await this.quotaService.close();
     const retiring = this.deploy?.close();
     if (retiring) await retiring;
-    if (!this.restored) await this.restoring.catch(() => undefined);
+    await this.listening.catch(() => undefined);
+    await this.browserBridge.close();
     this.wsHub.stopHeartbeat();
     this.projects.close();
     fs.unwatchFile(yaatLayout(this.baseDir).configFile);

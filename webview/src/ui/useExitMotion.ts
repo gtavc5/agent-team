@@ -29,11 +29,17 @@ function exitRef(token: string, end: Keyframe) {
       const root = document.getElementById("root") ?? document.body;
       const { x, y, width, height } = node.getBoundingClientRect();
       const { opacity, zIndex } = style;
+      // Keep the full-screen scrim stationary while its content settles.
+      const scale = style.getPropertyValue("--exit-scale").trim();
+      const travel = style.getPropertyValue("--exit-travel").trim();
+      const offset = style.getPropertyValue("--exit-y").trim();
+      const settle = { ...end, ...(offset && { translate: `0 ${offset}` }) };
       const easing = style.getPropertyValue("--ease-exit");
       queueMicrotask(() => {
         if (node.isConnected || !root.isConnected) return;
         node.inert = true;
         node.dataset.exiting = "";
+        delete node.dataset.uiBusy;
         node.setAttribute("aria-hidden", "true");
         node.removeAttribute("id");
         for (const el of node.querySelectorAll("[id], [aria-modal]")) {
@@ -56,7 +62,13 @@ function exitRef(token: string, end: Keyframe) {
           pointerEvents: "none",
         });
         root.append(node);
-        const motion = node.animate([{ opacity }, { opacity: 0, ...end }], { duration, easing });
+        const options = { duration, easing };
+        if (travel) node.firstElementChild?.animate({ translate: ["0 0", `0 ${travel}`] }, options);
+        else if (scale) node.firstElementChild?.animate({ scale: ["1", scale] }, options);
+        const motion = node.animate(
+          [{ opacity }, { opacity: 0, ...(scale ? {} : settle) }],
+          options,
+        );
         motion.finished.then(
           () => node.remove(),
           () => node.remove(),

@@ -42,6 +42,7 @@ import {
 import { forkUsageBoundary, stepKey, type ForkOrigin, type ForkAnchor } from "./acp/fork";
 import {
   sessionModels,
+  sessionModelSelection,
   sessionModes,
   type AcpModelInfo,
   type AcpNewSessionResponse,
@@ -54,6 +55,7 @@ import {
   PERMISSION_TOOL_NAME,
 } from "./primitives/constants";
 export { PERMISSION_RESULT_KIND, PERMISSION_TOOL_NAME } from "./primitives/constants";
+import { NativeTools } from "./stream/native-tools";
 import { mapSessionUpdate } from "./acp/events";
 import { localCredentialId } from "./auth";
 import { prepareAgy, agyLaunch, type AgySession } from "./home";
@@ -155,6 +157,7 @@ interface Binding {
   permission: PendingPermission | undefined;
   pendingTools: Map<string, PendingPiTool>;
   slices?: SliceUsage;
+  nativeTools?: NativeTools;
   toolBatchTimer: ReturnType<typeof setTimeout> | undefined;
   bridge: PiMcpBridge | undefined;
   mcpHttp: boolean;
@@ -326,7 +329,7 @@ export class AntigravityRuntime {
       this.assertEpoch(epoch);
       const session = await connection.newSession(cwd, signal);
       this.assertEpoch(epoch);
-      const models = sessionModels(session)?.availableModels ?? [];
+      const models = sessionModels(session).availableModels;
       connection.bindingReady();
       return models;
     } finally {
@@ -833,6 +836,7 @@ export class AntigravityRuntime {
           binding = await acquire();
         } else {
           binding.writer = writer;
+          binding.nativeTools?.flush(writer);
           // A tool-use slice is a different Pi entry, never the final anchor.
           delete binding.messageId;
           this.touchBinding(binding);
@@ -989,6 +993,12 @@ export class AntigravityRuntime {
         }
         delete binding.messageId;
         delete binding.pendingAnchor;
+        binding.nativeTools = new NativeTools(
+          binding.home,
+          binding.session.sessionId,
+          binding.cwd,
+          this.toolActivityMode,
+        );
         binding.slices = new SliceUsage(binding.home, binding.session.sessionId, model);
         binding.turnCompletion = new Promise<"returned" | "failed">((resolve) => {
           completeTurn = resolve;
@@ -1128,6 +1138,7 @@ export class AntigravityRuntime {
         cancelPiTools(binding, "Antigravity prompt ended before Pi returned the tool result");
         binding.turnCompletion = undefined;
         binding.abortRequested = false;
+        binding.nativeTools = undefined;
         binding.writer = undefined;
         this.touchBinding(binding);
         const steering = binding.steering;
@@ -1383,6 +1394,7 @@ export class AntigravityRuntime {
         credential,
         mode,
         { ...bridgeEnv, ...(readOnly && { YAAT_READ_ONLY: "1" }) },
+        piSessionId,
       );
       const initialize = await connection.initialize(signal);
       this.assertSessionEpoch(key, epoch, sessionEpoch);
@@ -1453,7 +1465,7 @@ export class AntigravityRuntime {
             cwd,
             signal,
           );
-          if (sessionModels(session)?.currentModelId !== acpModelId)
+          if (sessionModels(session).currentModelId !== acpModelId)
             throw Error("Incompatible ACP fork model");
           inheritedThrough = forkUsageBoundary(session.sessionId, anchor.messageId);
           forkPrefix = anchor.end;
@@ -1467,6 +1479,8 @@ export class AntigravityRuntime {
         session = await connection.newSession(cwd, signal);
       }
       this.assertSessionEpoch(key, epoch, sessionEpoch);
+      // A stale currentValue is not proof that the model is still selectable.
+      sessionModelSelection(session, acpModelId);
       const acpPolicy = this.acpPermissionPolicy(mode);
       const modeId = permissionModeId(session, acpPolicy);
       if (modeId === undefined) {
@@ -1489,14 +1503,14 @@ export class AntigravityRuntime {
       }
       const currentModel = sessionModels(
         connection.getSessionState(session.sessionId),
-      )?.currentModelId;
+      ).currentModelId;
       if (currentModel !== acpModelId)
         await connection.setModel(session.sessionId, acpModelId, signal);
       this.assertSessionEpoch(key, epoch, sessionEpoch);
       const finalState = connection.getSessionState(session.sessionId);
       if (
         restored &&
-        (sessionModels(finalState)?.currentModelId !== acpModelId ||
+        (sessionModels(finalState).currentModelId !== acpModelId ||
           !confirmsPermissionMode(finalState, acpPolicy, modeId))
       )
         throw new AntigravityAcpError(
@@ -1767,11 +1781,7 @@ export class AntigravityRuntime {
       else if (activity.type === "thought") binding.writer.thinking(activity.delta);
       else if (activity.type === "plan") binding.writer.thinking(activity.text, true);
       else if (activity.type === "tool") {
-        if (this.toolActivityMode === "full") {
-          binding.writer.thinking(activity.text, true);
-        } else if (this.toolActivityMode === "compact" && !activity.isUpdate) {
-          binding.writer.thinking(activity.compactText, true);
-        }
+        binding.nativeTools?.accept(activity.update, binding.writer);
       } else if (activity.type === "usage") {
         binding.slices?.observe(activity.used);
         if (!binding.writer.finished) binding.writer.message.usage.totalTokens = activity.used;
@@ -1898,9 +1908,10 @@ export class AntigravityRuntime {
     credential: AgySession,
     mode: PermissionMode = "default",
     childEnv?: NodeJS.ProcessEnv,
+    piSessionId?: string,
   ): AntigravityAcpConnection {
     this.assertActive();
-    const config = { ...options, ...agyLaunch(credential, mode, childEnv) };
+    const config = { ...options, ...agyLaunch(credential, mode, childEnv, piSessionId) };
     const connection = this.connectionFactory
       ? this.connectionFactory(config)
       : new sdk.AntigravityAcpConnection(config);

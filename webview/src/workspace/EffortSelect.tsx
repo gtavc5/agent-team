@@ -40,6 +40,10 @@ function effortLabel(level: string, tr: ReturnType<typeof useWorkspaceT>): strin
   }
 }
 
+export function defaultEffortLabel(fallback?: string) {
+  return fallback ? `default (${fallback})` : "default";
+}
+
 // Effort levels, "" for the model's default (`fallback`, when known): always
 // for a new agent, for a running one only while none is set (set_effort moves
 // between levels, not back to none). Nothing when there are no levels.

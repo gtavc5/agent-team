@@ -112,6 +112,11 @@ const messages = {
   nextPage: { en: "Next page", "zh-CN": "跳到下一页" },
   lastPage: { en: "Last page", "zh-CN": "跳到末页" },
   refresh: { en: "Refresh", "zh-CN": "刷新" },
+  boxSelectLabel: { en: "Box select", "zh-CN": "框选" },
+  boxSelectTitle: {
+    en: "Select a region to attach to chat",
+    "zh-CN": "选择要附加到聊天的区域",
+  },
   close: { en: "Close", "zh-CN": "关闭" },
   unknownModel: { en: "Unknown model", "zh-CN": "未知模型" },
   unknown: { en: "Unknown", "zh-CN": "未知" },

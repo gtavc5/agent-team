@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useId, useMemo, useState } from "react";
+import { Icon } from "../ui/Icon";
 import {
   PI_PROVIDER_APIS,
   type PiModelConfigEntry,
@@ -448,7 +449,7 @@ export function SettingsPanel({ serverModels = [], onSaved }: SettingsPanelProps
                         onClick={() => toggleProviderCollapsed(pIdx)}
                       >
                         <span className="sp-chevron" aria-hidden="true">
-                          {isCollapsed ? "▸" : "▾"}
+                          <Icon name={isCollapsed ? "chevron" : "chevronDown"} />
                         </span>
                         <span className="clip">
                           {provider.name || provider.id || `#${pIdx + 1}`}
@@ -619,7 +620,7 @@ export function SettingsPanel({ serverModels = [], onSaved }: SettingsPanelProps
                                       aria-label={t("settingsDeleteModel")}
                                       onClick={() => handleRemoveModel(pIdx, mIdx)}
                                     >
-                                      ✕ {t("settingsDeleteModel")}
+                                      <Icon name="close" /> {t("settingsDeleteModel")}
                                     </button>
                                   </div>
 

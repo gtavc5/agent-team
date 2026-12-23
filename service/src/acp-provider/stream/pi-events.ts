@@ -11,6 +11,7 @@ import {
 import { AntigravityAcpError, errorMessage } from "../primitives/errors";
 import { ERROR_DIAGNOSTIC_TYPE } from "../primitives/constants";
 import { isJsonObject } from "../primitives/json";
+import type { NativeTool } from "../acp/events";
 import { emptyUsage } from "./usage";
 
 export class PiEventWriter {
@@ -57,6 +58,28 @@ export class PiEventWriter {
       Object.assign(block, { backgroundToolActivity: true });
     block.thinking += delta;
     this.stream.push({ type: "thinking_delta", contentIndex: index, delta, partial: this.message });
+  }
+
+  // Pi executes every toolCall. Native tools have already run in agy. Keep the
+  // result on the RPC event only, and just the file inventory in Pi history.
+  nativeTool(tool: NativeTool): void {
+    if (this.terminal) return;
+    this.start();
+    this.closeOpen();
+    const file = tool.status === "in_progress" ? undefined : tool.file;
+    const thinking = file ? `[${file.name} ${JSON.stringify(file.path)}]\n` : "";
+    const contentIndex = this.message.content.length;
+    const block = {
+      type: "thinking" as const,
+      thinking,
+      nativeActivity: true,
+      ...(file && { nativeFile: file }),
+    };
+    this.message.content.push(block);
+    const common = { contentIndex, partial: this.message, nativeActivity: true };
+    this.stream.push({ type: "thinking_start", ...common });
+    const end = { type: "thinking_end" as const, content: thinking, ...common, nativeTool: tool };
+    this.stream.push(end);
   }
 
   toolCall(id: string, name: string, args: Record<string, unknown>): void {

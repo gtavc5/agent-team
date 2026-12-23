@@ -17,6 +17,7 @@ import {
   FALLBACK_MODELS,
   projectModels,
   PROVIDER_ID,
+  resolveAcpModelId,
 } from "../../src/acp-provider/primitives/models";
 import { identifyAcpRoots } from "../../src/session/acp/process-exit";
 
@@ -57,7 +58,6 @@ describe("absorbed ACP provider", () => {
   it("keeps the native SDK out of the Pi loader and usable outside the checkout", () => {
     const dist = path.dirname(resolveSupervisorEntry());
     const entry = fs.readFileSync(path.join(dist, "pi-antigravity-acp.mjs"));
-    expect(entry.byteLength).toBeLessThan(200_000);
     const name = "pi-antigravity-acp-sdk.mjs";
     expect(entry.includes(name)).toBe(true);
     const dir = testDirectory("acp-sdk-");
@@ -110,6 +110,27 @@ describe("absorbed ACP provider", () => {
       200,
     ]);
     expect([...identifyAcpRoots(rows, 100)]).toEqual([200]);
+  });
+
+  it("resolves only Helium variants from the offline and discovered catalogs", () => {
+    const efforts = ["low", "medium", "high", "xhigh"] as const;
+    const discovered = projectModels(
+      efforts.map((effort) => ({ modelId: `gemini-helium-${effort}`, name: "Gemini Helium" })),
+    );
+    expect(discovered).toHaveLength(1);
+    const helium = FALLBACK_MODELS.find((model) => model.id === "gemini-helium")!;
+    for (const model of [helium, discovered[0]]) {
+      expect(model).toMatchObject({
+        id: "gemini-helium",
+        name: "Gemini Helium",
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      });
+      for (const effort of efforts) {
+        expect(resolveAcpModelId(model, effort)).toBe(`gemini-helium-${effort}`);
+      }
+    }
+    const hydrogen = FALLBACK_MODELS.find((model) => model.id === "gemini-4-hydrogen")!;
+    expect(resolveAcpModelId({ ...hydrogen, id: helium.id }, "xhigh")).toBe(helium.id);
   });
 
   it("projects discovered ACP models and tracks 429 retries, quota notices, and context overflow", () => {

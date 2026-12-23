@@ -1,7 +1,7 @@
 import { useT, type ChatKey } from "../ui/i18n/chat";
 import { chipClassFor, chipLabelFor, isRunningTool } from "./toolPresentation";
 import { useElapsed } from "./TurnStatus";
-import { createContext, memo, useCallback, useContext, useEffect, useRef } from "react";
+import { Fragment, createContext, memo, useCallback, useContext, useEffect, useRef } from "react";
 import { type StreamEvent } from "../domain/client";
 import { toolNameOf, toolSummary } from "../state/stream";
 import { CopyButton } from "../ui/CopyButton";
@@ -67,6 +67,16 @@ function viewImagePathOf(ev: StreamEvent): string {
   return inner.endsWith("`") ? inner.slice(0, -1) : inner;
 }
 
+function formatWrappableSummary(text: string) {
+  if (!text.includes("/")) return text;
+  return text.split(/(?<=\/)/).map((part, index) => (
+    <Fragment key={index}>
+      {part}
+      {part.endsWith("/") && <wbr />}
+    </Fragment>
+  ));
+}
+
 function ViewImagePath({
   path,
   truncated,
@@ -99,10 +109,10 @@ function ViewImagePath({
     open(path);
   }, [open, openFile, path, truncated]);
 
-  if (!openFile || !path) return <code>{path}</code>;
+  if (!openFile || !path) return <code>{formatWrappableSummary(path)}</code>;
   return (
     <FileRefCode target={path} title={tr("openImageFiles")} onOpen={open}>
-      {path}
+      {formatWrappableSummary(path)}
     </FileRefCode>
   );
 }
@@ -267,7 +277,7 @@ export const EventItem = memo(function EventItem({
           )}
           {hasHiddenBody && (
             <button
-              className="btn-inline tool-toggle"
+              className="btn-inline btn-quiet tool-toggle"
               aria-label={tr("details")}
               title={bodyOpen ? tr("hideDetails") : tr("details")}
               {...telemetryTarget("trace.tool_toggle")}
@@ -281,7 +291,7 @@ export const EventItem = memo(function EventItem({
           )}
           {(isResult || hasResult) && (
             <button
-              className="btn-inline tool-toggle btn-diff"
+              className="btn-inline btn-quiet tool-toggle btn-diff"
               aria-label={resultName}
               title={resultName}
               ref={resultFold.toggle}
@@ -307,7 +317,7 @@ export const EventItem = memo(function EventItem({
           {toolName === "ViewImage" ? (
             <ViewImagePath path={summary} truncated={summaryCut} onLoadDetails={onLoadDetails} />
           ) : (
-            <code>{summary}</code>
+            <code>{formatWrappableSummary(summary)}</code>
           )}
         </div>
       )}

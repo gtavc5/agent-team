@@ -1,8 +1,7 @@
 :root {
   --chat-gutter-x: 20px;
-  --chat-avatar-size: 32px;
+  --chat-avatar-size: 40px;
   --chat-gutter-gap: 12px;
-  --chat-text-spine: 64px;
 }
 .agent-avatar {
   border-radius: 50%;
@@ -18,13 +17,13 @@
 }
 .avatar-user,
 .avatar-from {
-  width: 32px;
-  height: 32px;
+  width: var(--chat-avatar-size);
+  height: var(--chat-avatar-size);
   border-radius: 50%;
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 14px;
+  font-size: calc(var(--chat-avatar-size) * 0.42);
   font-weight: 600;
 }
 .avatar-user {
@@ -58,6 +57,7 @@
   }
 }
 .messages {
+  position: relative;
   container: transcript / inline-size;
   min-height: 0;
   min-width: 0;
@@ -84,12 +84,17 @@
   }
 }
 .message {
-  display: flex;
-  gap: var(--chat-gutter-gap);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
   padding: 8px var(--chat-gutter-x);
   line-height: 1.58;
+  &:has(> .message-gutter) {
+    grid-template-columns: var(--chat-avatar-size) minmax(0, 1fr);
+    grid-template-rows: auto 1fr;
+    column-gap: var(--chat-gutter-gap);
+  }
   /* Keep virtualized text rows on the same grid as integral scroll offsets. */
-  & :is(.message-header, .message-content) {
+  & .message-content {
     line-height: round(nearest, 1.58em, 1px);
   }
   &:hover .message-actions button {
@@ -128,23 +133,87 @@
   }
 }
 .message-gutter {
-  flex-shrink: 0;
-  width: 32px;
-  padding-top: 2px;
+  grid-column: 1;
+  grid-row: 1 / -1;
+  align-self: start;
+  width: var(--chat-avatar-size);
+  /* Avatar diameter matches 2-line .message-meta height (40px wide / 38px narrow) with zero
+     padding-top so top and bottom tangents align flush; stays top-aligned if status/prefix wraps. */
+  --avatar-size-override: var(--chat-avatar-size);
+}
+.message-meta {
+  grid-column: 2;
+  grid-row: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  &:has(> .message-status, > .worker-report-prefix) {
+    min-height: var(--chat-avatar-size);
+    justify-content: space-between;
+  }
 }
 .message-body {
-  flex: 1;
   min-width: 0;
+  margin-top: 4px;
+  &:empty {
+    display: none;
+  }
+}
+.message:has(> .message-gutter) > .message-body {
+  grid-column: 2;
+  grid-row: 2;
+}
+:where(.message-user:not(:has(> .message-meta > .worker-report-prefix)), .message-compact)
+  > .message-body {
+  margin-top: 2px;
 }
 .message-header {
   display: flex;
   align-items: baseline;
   gap: 8px;
-  margin-bottom: 3px;
   min-width: 0;
+  line-height: 18px;
 }
 :is(.message-user, .message-agent) .message-header {
   flex-wrap: nowrap;
+}
+/* Narrow containers (phones & split desktop) switch to top avatar row + full-width body. */
+@container transcript (max-width: 560px) {
+  .message:has(> .message-gutter) {
+    --chat-avatar-size: 38px;
+    --chat-gutter-gap: 10px;
+    grid-template-rows: auto auto;
+    & > .message-gutter {
+      grid-row: 1;
+      align-self: start;
+    }
+    & > .message-body {
+      grid-column: 1 / -1;
+      grid-row: 2;
+      margin-top: 6px;
+    }
+  }
+  /* Single-line headers center beside the 38px avatar; 2-line headers stretch flush top/bottom. */
+  .message:has(> .message-gutter):not(.message-compact)
+    > .message-meta:not(:has(> .message-status, > .worker-report-prefix)) {
+    align-self: center;
+  }
+  .message-header {
+    line-height: 16px;
+  }
+  .message-actions {
+    --message-action-height: 16px;
+  }
+  .message-compact:has(> .message-gutter) > .message-body {
+    margin-top: 4px;
+  }
+  .message-compact .message-gutter {
+    display: none;
+  }
+  .message-compact .message-meta {
+    grid-column: 1 / -1;
+  }
 }
 /* A pinned panel can give the desktop reader less room than a phone. */
 @container transcript (max-width: 320px) {
@@ -174,6 +243,7 @@
 .message-time,
 .delivery-inline-slot {
   font-size: var(--fs-tag);
+  line-height: 1;
   color: var(--text-muted);
   white-space: nowrap;
 }
@@ -206,9 +276,9 @@
   font-weight: 600;
   line-height: 16px;
   letter-spacing: 0.2px;
-  color: var(--purple);
-  background: var(--purple-soft);
-  border: 1px solid color-mix(in srgb, var(--purple) 25%, transparent);
+  color: var(--accent-action-text);
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent-action-text) 25%, transparent);
   white-space: nowrap;
 }
 .message-scheduled-icon {
@@ -240,7 +310,6 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-bottom: 2px;
   min-height: 14px;
 }
 .message-status {
@@ -248,7 +317,6 @@
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
-  margin: 1px 0 5px;
 }
 .status-chip {
   display: inline-flex;
@@ -268,9 +336,10 @@
 }
 .ctx-chip {
   gap: 4px;
-  padding: 1px 7px 1px 5px;
+  padding: 0 7px 0 5px;
   border-radius: 999px;
   font-size: 11px;
+  line-height: 16px;
   font-variant-numeric: tabular-nums;
   color: var(--text-secondary);
   & svg {
@@ -299,7 +368,9 @@
 }
 .turn-activity {
   display: inline-flex;
-  align-items: baseline;
+  align-items: center;
+  max-width: 100%;
+  min-width: 0;
   gap: 6px;
   color: var(--accent-text);
 }
@@ -307,6 +378,7 @@
   display: none;
 }
 .turn-activity-time {
+  flex-shrink: 0;
   font-variant-numeric: tabular-nums;
 }
 .message-error .message-content {
@@ -327,9 +399,7 @@
     height: var(--message-action-height);
   }
 }
-.btn-aside,
-.btn-quote,
-.btn-copy-message {
+.message-actions button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -337,17 +407,19 @@
   height: var(--message-action-height);
   font-size: 12px;
   line-height: 14px;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   color: var(--text-muted);
   opacity: 0;
   transition:
     opacity var(--motion-std) var(--ease-out),
-    border-color var(--motion-fast) var(--ease-out),
+    background-color var(--motion-fast) var(--ease-out),
     scale var(--motion-fast) var(--ease-out);
   &:focus-visible {
     opacity: 1;
+  }
+  & .icon {
+    width: 13px;
+    height: 13px;
   }
 }
 .system-message {
@@ -363,7 +435,6 @@
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
     padding: 8px 10px;
-    padding-inline-end: var(--code-copy-end, 10px);
     overflow-x: auto;
     text-align: left;
     font-size: 12px;
@@ -470,6 +541,27 @@
     display: inline-flex;
   }
 }
+.message-meta > .worker-report-prefix {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  column-gap: 4px;
+  row-gap: 2px;
+  align-self: flex-start;
+  max-width: 100%;
+  min-height: 16px;
+  line-height: 16px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  & > .worker-report-avatar {
+    margin-right: 0;
+    flex-shrink: 0;
+  }
+  & > .worker-report-agent {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+}
 .delivery-outcome-unknown {
   font-size: var(--fs-meta);
   color: var(--text-secondary);
@@ -537,6 +629,10 @@
   justify-content: center;
   line-height: 16px;
   color: var(--text-muted);
+  & .icon {
+    width: 12px;
+    height: 12px;
+  }
 }
 .forward-ref-kind {
   flex-shrink: 0;
@@ -607,7 +703,7 @@
   height: 17px;
   padding: 0 2px 0 6px;
   & .queued-label {
-    width: 6ch;
+    min-width: 6ch;
     text-align: center;
   }
 }
@@ -690,8 +786,10 @@
     .message-gutter,
     .message-author,
     .message-time,
+    .message-meta > .worker-report-prefix,
     .forward-ref,
     .msg-images,
+    .attachment-chips,
     .message-content
   ) {
   opacity: 0.55;
@@ -700,23 +798,10 @@
 @media (max-width: 768px), (max-height: 500px) {
   :root {
     --chat-gutter-x: 10px;
-    --chat-avatar-size: 28px;
     --chat-gutter-gap: 8px;
-    --chat-text-spine: 46px;
-  }
-  .avatar-user,
-  .avatar-from,
-  .message-gutter .agent-avatar,
-  .message-gutter .agent-avatar img {
-    width: 28px !important;
-    height: 28px !important;
   }
   .message {
     padding: 6px var(--chat-gutter-x);
-    gap: var(--chat-gutter-gap);
-  }
-  .message-gutter {
-    width: 28px;
   }
   :is(.message-user, .message-agent) .message-header:has(.message-scheduled) {
     flex-wrap: wrap;
@@ -734,17 +819,27 @@
 }
 
 @media (hover: none) {
-  .btn-aside,
-  .btn-quote,
-  .btn-copy-message {
+  /* Match Aside's 28×24 button size without inflating single-line header rows. */
+  .message-actions {
+    --message-action-width: 28px;
+    --message-action-height: 24px;
+    margin-block: -4px;
+  }
+  .message-actions button {
     opacity: 1;
+    position: relative;
+    &::after {
+      content: "";
+      position: absolute;
+      inset: -4px 0;
+    }
   }
 }
 
 @media (hover: hover) {
-  :is(.btn-aside, .btn-quote, .btn-copy-message):hover {
+  .message-actions button:hover {
     color: var(--accent-text);
-    border-color: var(--accent);
+    background: var(--bg-hover);
   }
   .from-author:is(button):hover {
     text-decoration: underline;
@@ -798,4 +893,63 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+::highlight(search-hits) {
+  background-color: #ffe18b;
+  color: #382500;
+}
+::highlight(search-current) {
+  background-color: #ffad42;
+  color: #201000;
+}
+.search-marks {
+  position: absolute;
+  pointer-events: none;
+  & span {
+    position: absolute;
+    background: #ffcb4266;
+  }
+  & .current {
+    outline: 2px solid #ffad42;
+  }
+}
+.search-stepper {
+  position: absolute;
+  top: var(--space-2);
+  right: var(--space-4);
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 4px 2px 10px;
+  color: var(--text-primary);
+  background: var(--island-strong);
+  backdrop-filter: var(--glass-filter);
+  border: 1px solid var(--island-border);
+  box-shadow: var(--island-shadow);
+  border-radius: var(--popup-radius);
+  font-size: var(--fs-meta);
+  & button {
+    width: var(--hit-row);
+    height: var(--hit-row);
+    display: grid;
+    place-items: center;
+    border-radius: 8px;
+    &:hover {
+      background: var(--bg-hover);
+    }
+    &:nth-of-type(2) .icon {
+      transform: rotate(180deg);
+    }
+    @media (max-width: 768px), (max-height: 500px) {
+      position: relative;
+      width: 32px;
+      height: 32px;
+      &::after {
+        content: "";
+        position: absolute;
+        inset: -4px -1px;
+      }
+    }
+  }
 }

@@ -27,6 +27,7 @@ export const AGENT_PRESETS: AgentPreset[] = [
 const CODEX_EFFORT = ["low", "medium", "high", "xhigh"];
 const CODEX_EFFORT_MAX = [...CODEX_EFFORT, "max"];
 const CODEX_EFFORT_ULTRA = [...CODEX_EFFORT_MAX, "ultra"];
+const CODEX_EFFORT_PERSISTENT = [...CODEX_EFFORT_ULTRA, "persistent"];
 const CODEX_CONTEXT = 272_000;
 const CODEX_CONTEXT_1M = 872_000;
 const CODEX_FAST = "priority";
@@ -57,7 +58,7 @@ function codexPair(
 
 const PICKER_FAMILIES = [
   codexPair("gpt-6.2-sol", "GPT-6.2-Sol", "low", 500_000),
-  codexPair("gpt-6.3-astra", "GPT-6.3-Astra", "low"),
+  codexPair("gpt-6.3-astra", "GPT-6.3-Astra", "low", CODEX_CONTEXT, CODEX_EFFORT_PERSISTENT),
   codexPair("gpt-6-luna", "GPT-6-Luna", "medium", CODEX_CONTEXT, CODEX_EFFORT_MAX),
 ];
 const CODEX_MODELS = PICKER_FAMILIES.map(([, longContext]) => longContext);

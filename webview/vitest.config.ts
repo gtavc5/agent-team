@@ -14,7 +14,6 @@ export default defineConfig({
     tags: [
       { name: "mixed-tier", description: "Fast selects tagged cases in this file" },
       { name: "fast", description: "A Fast regression in a mixed-tier file" },
-      { name: "history-stress", description: "Large transcript paging for Slow and CI" },
     ],
     include: ["tests/**/*.test.{ts,tsx}"],
     exclude: [...configDefaults.exclude, "tests/browser/**"],

@@ -11,6 +11,9 @@ import { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } fr
 import { dirname, join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { MAX_COLD_CHUNKS } from "../../src/acp-provider/compaction";
+import { performance } from "node:perf_hooks";
+import { AntigravityAcpConnection } from "../../src/acp-provider/acp/connection";
+import { proxyFixture, postOp } from "./helpers/ccpa-proxy";
 import { registerAntigravityAcp } from "../../src/acp-provider/extension";
 import { buildPromptParts, MAX_PROMPT_BYTES } from "../../src/acp-provider/stream/context";
 import { piFrames } from "../snap/pi-wire";
@@ -35,7 +38,10 @@ async function openSession(history: Input[] = [], contextWindow = model.contextW
   const file = join(cwd, "fact.txt");
   writeFileSync(instructions, "initial instructions");
   let sections: Record<string, string> | undefined;
-  const settingsManager = SettingsManager.inMemory({ compaction: { reserveTokens: 1024 } });
+  const settingsManager = SettingsManager.inMemory({
+    compaction: { reserveTokens: 1024 },
+    retry: { enabled: true, maxRetries: 6, baseDelayMs: 2000, maxAgentDelayMs: 30000 },
+  });
   const options = { cwd, agentDir: tape.layout.piHomeDir, settingsManager };
   const resourceLoader = new DefaultResourceLoader({
     ...options,
@@ -117,6 +123,77 @@ async function openSession(history: Input[] = [], contextWindow = model.contextW
   };
 }
 
+it.each(["breaker", "permanent", "retired", "auth"])(
+  "uses bounded Pi recovery only for an empty ACP catalog: %s",
+  async (mode) => {
+    const { session, tape, attempts } = await openSession();
+    let time = 0,
+      calls = 0;
+    using _clock = vi.spyOn(performance, "now").mockImplementation(() => time);
+    const { proxy } = await proxyFixture(
+      (req, res) => {
+        if (++calls <= 2) req.socket.destroy();
+        else res.end("{}");
+      },
+      { retryBackoffMs: [0, 0] },
+    );
+    const statuses: number[] = [],
+      delays: number[] = [];
+    if (mode === "auth") tape.replies = { "session/new": ["auth"] };
+    // oxlint-disable-next-line typescript/unbound-method -- apply below supplies each new connection as receiver.
+    const original = AntigravityAcpConnection.prototype.newSession;
+    // Inject missing *decoded* inventory into the recorded session, not synthetic ACP frames.
+    using _open = vi
+      .spyOn(AntigravityAcpConnection.prototype, "newSession")
+      .mockImplementation(async function (this: AntigravityAcpConnection, ...args) {
+        const state = await original.apply(this, args);
+        if (mode === "breaker") {
+          const response = await postOp(proxy.url, "fetchAvailableModels");
+          statuses.push(response.status);
+          await response.text();
+          if (response.ok) return state;
+        }
+        for (const option of state.configOptions ?? []) {
+          if (option.id !== "model" || option.type !== "select") continue;
+          if (mode === "retired") option.options = [{ value: "other", name: "Other" }];
+          else option.options = [];
+        }
+        return state;
+      });
+    session.subscribe((event) => {
+      if (event.type !== "auto_retry_start") return;
+      delays.push(event.delayMs);
+      time += event.delayMs;
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      queueMicrotask(() => {
+        vi.advanceTimersByTime(event.delayMs);
+        vi.useRealTimers();
+      });
+    });
+    try {
+      await session.prompt("offline request");
+    } finally {
+      vi.useRealTimers();
+    }
+    if (mode === "auth" || mode === "retired") {
+      expect(delays).toEqual([]);
+      expect(attempts[0].diagnostics?.[0].error?.code).toBe(mode === "auth" ? "auth" : "model");
+    } else {
+      expect(delays).toEqual(
+        mode === "breaker" ? [2000, 4000, 8000, 16000] : [2000, 4000, 8000, 16000, 30000, 30000],
+      );
+      for (const attempt of attempts.filter((a) => a.stopReason === "error"))
+        expect(attempt.diagnostics?.[0].details).toMatchObject({ reason: "empty_model_catalog" });
+    }
+    const recovered = mode === "breaker";
+    if (recovered) expect(statuses).toEqual([502, 503, 503, 503, 200]);
+    expect(attempts.at(-1)?.stopReason).toBe(recovered ? "stop" : "error");
+    expect(tape.connections).toHaveLength(delays.length + 1);
+    expect(tape.sessions).toHaveLength(delays.length + 1);
+    expect(tape.prompts).toHaveLength(recovered ? 1 : 0);
+  },
+);
+
 it("keeps a long Pi branch warm across section changes, native checkpoints and removals", async () => {
   const run = await openSession();
   const { session, tape, setSections } = run;
@@ -183,21 +260,6 @@ it("keeps a long Pi branch warm across section changes, native checkpoints and r
   ).toBe(false);
 });
 
-it("rebuilds only on forced head changes and transitions", async () => {
-  const run = await openSession();
-  for (const prompt of ["first", "second"]) await run.session.prompt(prompt);
-  expect(run.tape.sessions).toHaveLength(1);
-  run.update();
-  await run.session.prompt("changed");
-  expect(run.tape.prompts.at(-1)).toContain("updated instructions");
-  run.setSections({ agent_team_panel: "structured" });
-  await run.session.prompt("structured turn");
-  run.setSections();
-  await run.session.prompt("forced again");
-  expect(run.tape.sessions).toHaveLength(4);
-  expect(run.attempts.every((a) => a.stopReason === "stop")).toBe(true);
-});
-
 it("sends deltas at 38% until manual warm compaction", async () => {
   const { session, tape, notices, seed, compactions, checkpoints } = await openSession([], 24_700);
   const commands = session.extensionRunner.getRegisteredCommands().map((c) => c.name);
@@ -217,13 +279,15 @@ it("sends deltas at 38% until manual warm compaction", async () => {
   expect(notices).toEqual([]);
 });
 
-it.each(["forced head", "lost", "model"])("recovers %s via Pi overflow", async (reason) => {
+it.each(["lost", "model"])("recovers %s via Pi overflow", async (reason) => {
   const run = await openSession();
   const { session, tape, attempts } = run;
   await run.seed();
   await session.prompt("late=orange " + "界".repeat(57_000));
-  if (reason === "forced head") run.update();
-  if (reason === "lost") await tape.connections[0].close();
+  if (reason === "lost") {
+    await tape.connections[0].close();
+    run.update();
+  }
   if (reason === "model") {
     await session.setModel(session.modelRuntime.getModels("google")[0]);
     const content = "external " + "c".repeat(190_000) + "other-model-end";
@@ -250,7 +314,7 @@ it.each(["forced head", "lost", "model"])("recovers %s via Pi overflow", async (
   const retry = tape.prompts.at(-1)!;
   expect(retry).toContain("continue now");
   expect(retry).toContain(checkpoint);
-  if (reason === "forced head") expect(retry).toContain("updated instructions");
+  if (reason === "lost") expect(retry).toContain("updated instructions");
   expect(run.notices).toEqual([]);
 });
 

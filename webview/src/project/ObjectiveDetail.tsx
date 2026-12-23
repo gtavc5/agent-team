@@ -98,7 +98,7 @@ export function ObjectiveDetail({
 
       {o.goal && (
         <DetailSection title={tr("sectionGoal")}>
-          <p className="bp-goal">
+          <p className="bp-goal goal-mark">
             <InlineMd>{o.goal}</InlineMd>
           </p>
         </DetailSection>

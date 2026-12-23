@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import { useT } from "../ui/i18n/chat";
+import { Icon } from "../ui/Icon";
 import type { AgentInfo } from "../domain/client";
 import { AgentAvatar } from "../workspace/avatar";
 import { shortModel } from "../workspace/models";
@@ -99,7 +100,7 @@ export function TargetAgentSelect(props: TargetAgentSelectProps) {
         </span>
         <span className="target-select-name">{effectiveAgent.name}</span>
         <span className="target-select-caret" aria-hidden="true">
-          ▾
+          <Icon name="chevronDown" />
         </span>
       </button>
       {open && (
@@ -134,7 +135,7 @@ export function TargetAgentSelect(props: TargetAgentSelectProps) {
                 </span>
                 {a.isDefault && <span className="target-select-badge">{tr("defaultBadge")}</span>}
                 <span className="target-select-check" aria-hidden="true">
-                  {isBaseSelected ? "✓" : ""}
+                  {isBaseSelected ? <Icon name="check" /> : null}
                 </span>
               </button>
             );

@@ -1,6 +1,5 @@
 import { expect, it } from "vitest";
-import { readViewportFacts } from "../src/ui/viewportFacts";
-import { fullHeight, keyboardOpen, readSafeTop, viewportVars } from "../src/viewport/viewport";
+import { fullHeight, keyboardOpen, viewportVars } from "../src/viewport/viewport";
 
 const browser = {
   vvHeight: 844,
@@ -40,13 +39,4 @@ it.each([
   expect(fullHeight(metrics)).toBe(full);
   expect(keyboardOpen(metrics)).toBe(keyboard);
   expect(viewportVars(metrics)).toEqual({ height, offset });
-});
-
-it("reads window facts and unsupported safe areas without leaking either probe", () => {
-  expect(readSafeTop()).toBe(0);
-  expect(document.body.childElementCount).toBe(0);
-  const facts = readViewportFacts();
-  expect(document.body.childElementCount).toBe(0);
-  expect(facts.inner).toBe(window.innerHeight);
-  expect(typeof facts.standalone).toBe("boolean");
 });

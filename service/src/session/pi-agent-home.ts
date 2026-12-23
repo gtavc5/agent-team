@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 import { expandHome, hostPaths } from "../storage/host-paths";
 import * as storage from "../storage/layout";
 import { readJson, writeAtomicJson, writeAtomicText } from "../storage/atomic-write";
+import { browserSkill } from "./browser-skill";
 import { bundledProvider } from "./acp/capabilities";
 import { packageEntry, manifest } from "./pi-package-entry";
 import {
@@ -88,7 +89,8 @@ export function buildDefaultSubagentToolDescription(
     "{{compactDescription}}",
     "",
     "STANDING DELEGATION POLICY (YAAT default):",
-    "- Any available or advertised `subagent` is pre-authorized without a per-turn request. Keep tightly coupled single-module edits direct. Delegate by default for broad read-only exploration and audits (`scout`), separable parallel slices (`worker`), high-risk second opinions (`oracle`), independent post-edit review (`reviewer`), and other enabled specialties.",
+    "- Any available or advertised `subagent` is pre-authorized without a per-turn request. Keep single-file lookups, tightly coupled single-module edits, and small tightly coupled multi-hop traces (<~20 small files) direct. Delegate for genuinely separable multi-module read-only exploration and audits (`scout`), fresh-context completeness or cross-check audits in long sessions (>150k tokens) to preserve context headroom, separable parallel slices (`worker`), high-risk second opinions (`oracle`), independent post-edit review (`reviewer`), and other enabled specialties.",
+    "- When synthesizing child findings, distinguish what you directly read from what a subagent reported; spot-check high-risk or contested file:line claims rather than re-reading every file the child already covered (still verify any claimed defect before acting on it).",
     "- Concurrent readers may share `cwd`. Isolate concurrent writers with top-level `worktree: true`; Git must have no uncommitted changes or untracked files.",
     `- ${workflowScriptsDisabled ? `${WORKFLOW_DISABLED_NOTICE} ${SPEC_CAP_TIP}` : SPEC_CAP_TIP}`,
     "- Pick fitting models and effort levels. Use `options.gate` when a deterministic post-edit check should guard a writer child.",
@@ -373,7 +375,7 @@ const DEFAULT_SUBAGENT_OVERRIDES = {
   scout: { model: "openai-codex/gpt-6.3-astra", thinking: "low" },
   worker: { model: "openai-codex/gpt-6.2-sol", thinking: "medium" },
   reviewer: { model: "deepseek/deepseek-flash", thinking: "high" },
-  researcher: { model: "antigravity-acp/gemini-4-hydrogen", thinking: "xhigh" },
+  researcher: { model: "antigravity-acp/gemini-helium", thinking: "xhigh" },
 } as const;
 
 const externalCliAgents = [
@@ -442,6 +444,7 @@ export function writeHomeSettings(
   const next: Record<string, unknown> = {
     ...Object.fromEntries(values),
     subagents,
+    skills: [browserSkill(piAgentDir, source)],
     defaultProjectTrust: "always",
     packages,
   };

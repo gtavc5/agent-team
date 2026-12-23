@@ -3,6 +3,7 @@
   display: flex;
   height: 100%;
   --rail-width: 44px;
+  --desktop-header-height: 44px;
   /* A saved drag width must leave the composer reachable after a window resize. */
   --sidebar-width: min(var(--sidebar-preferred), 48vw);
   --sidebar-space: calc(var(--sidebar-width) + 2 * var(--float-inset));
@@ -34,8 +35,14 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
     background: var(--text-muted);
     transition: background-color var(--motion-fast) var(--ease-out);
   }
-  &.on::before {
-    background: var(--success);
+  &[aria-pressed="true"],
+  &.on {
+    color: var(--success);
+    background: var(--success-soft);
+    border-color: color-mix(in srgb, var(--success) 42%, var(--border-strong));
+    &::before {
+      background: var(--success);
+    }
   }
 }
 .ws-report-btn {
@@ -127,6 +134,9 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
   /* Reserve the same title slot even when the drawer covers it. */
   .chat-header {
     --menu-space: 146px;
+    min-height: calc(var(--desktop-header-height) + env(safe-area-inset-top, 0px));
+    /* Balance the bottom hairline so the content shares the drawer's center. */
+    padding-top: calc(5px + env(safe-area-inset-top, 0px));
     grid-template-columns:
       max(108px, var(--sidebar-space) - var(--menu-space) - var(--header-gap))
       minmax(0, 1fr) auto;
@@ -135,6 +145,10 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
     & > :is(.sealed-banner, .archived-banner) {
       grid-column: 2 / -1;
     }
+  }
+  /* Reserve room for "Workspaces" plus a 3-digit attention badge in fallback monospace. */
+  .app:has(> .mobile-menu-btn[aria-expanded="false"] .attention-badge) .chat-header {
+    --menu-space: 174px;
   }
   .chat-header .agents-chip {
     grid-column: 3;
@@ -179,9 +193,9 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
   &[aria-pressed="true"] {
     background: var(--bg-active);
     color: var(--accent-text);
-    border-color: color-mix(in srgb, var(--accent) 30%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 42%, var(--border-strong));
   }
-  &:hover {
+  &:hover:not([aria-pressed="true"]) {
     background: var(--bg-hover);
     color: var(--text-primary);
     border-color: var(--border-strong);
@@ -232,7 +246,8 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
     animation: var(--motion-animation, pulse) 1.5s infinite;
   }
   &.agent-status-waiting {
-    background: var(--purple);
+    background: transparent;
+    box-shadow: var(--waiting-ring);
     animation: var(--motion-animation, pulse) 1.5s infinite;
   }
 }
@@ -331,13 +346,13 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
   }
 }
 .pr-open .pr-state {
-  color: var(--success);
+  color: var(--accent-text);
 }
 .pr-draft .pr-state {
   color: var(--text-secondary);
 }
 .pr-merged .pr-state {
-  color: var(--purple);
+  color: var(--success);
 }
 .pr-closed .pr-state {
   color: var(--error);
@@ -419,7 +434,7 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
   border-radius: 10px;
   border: 1px solid transparent;
   &.compact {
-    padding-inline-end: 8px;
+    padding-inline-end: 5px;
     &:has(.sidebar-title) {
       padding-inline-end: 0;
     }
@@ -467,6 +482,8 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
   }
 }
 .sealed-banner {
+  min-width: 0;
+  overflow-wrap: anywhere;
   padding: 7px 10px;
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -478,10 +495,10 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
 
 @media (max-width: 768px), (max-height: 500px) {
   .pr-open .pr-number {
-    color: var(--success);
+    color: var(--accent-text);
   }
   .pr-merged .pr-number {
-    color: var(--purple);
+    color: var(--success);
   }
   .pr-closed .pr-number {
     color: var(--error);
@@ -489,10 +506,16 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
   .app,
   .app.sidebar-collapsed {
     --reserve: 0px;
+    --phone-chip-height: 32px;
+    --phone-heading-center: calc(var(--space-1) + var(--hit-control) / 2);
   }
   .chat-column {
-    padding-inline: calc(var(--float-inset) + env(safe-area-inset-left))
-      calc(var(--float-inset) + env(safe-area-inset-right));
+    --chat-inset: 3px;
+    /* The composer's bottom margin already separates the hit targets from the edge. */
+    padding-block: var(--chat-inset)
+      max(var(--chat-inset), calc(env(safe-area-inset-bottom, 0px) - 6px));
+    padding-inline: calc(var(--chat-inset) + env(safe-area-inset-left))
+      calc(var(--chat-inset) + env(safe-area-inset-right));
   }
   .chat-column > .chat-lane {
     width: 100%;
@@ -502,16 +525,19 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
     display: flex;
     flex-direction: column;
     align-items: stretch;
-    gap: 3px;
-    padding: calc(10px + env(safe-area-inset-top, 0px)) calc(10px + env(safe-area-inset-right)) 3px
-      calc(10px + env(safe-area-inset-left));
+    gap: 0;
+    padding: calc(var(--space-1) + env(safe-area-inset-top, 0px))
+      calc(10px + env(safe-area-inset-right)) 0 calc(10px + env(safe-area-inset-left));
   }
   .chat-identity {
     padding-left: clamp(64px, 18vw, 70px);
     display: flex;
     align-items: center;
-    min-height: 32px;
+    min-height: var(--hit-control);
     gap: 8px;
+  }
+  .app:has(> .mobile-menu-btn[aria-expanded="false"] .attention-badge) .chat-identity {
+    padding-left: clamp(78px, 22vw, 88px);
   }
   .panel-title {
     flex: 1;
@@ -520,19 +546,32 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
   .app:has(.sheet-scrim) .mobile-menu-btn[aria-expanded="false"] {
     visibility: hidden;
   }
+  .chat-identity :is(.preview-chip, .agents-chip) {
+    position: relative;
+    min-height: var(--phone-chip-height);
+    border-radius: var(--radius);
+  }
+  .chat-identity :is(.preview-chip, .agents-chip)::after,
+  .mobile-menu-btn::after {
+    content: "";
+    position: absolute;
+    inset-inline: 0;
+    min-width: var(--hit-control);
+    top: 50%;
+    translate: 0 -50%;
+    height: var(--hit-control);
+  }
   .agents-chip {
-    min-height: 34px;
     max-width: 58%;
     padding: 2px 8px 2px 3px;
     gap: 5px;
-    font-size: 11.5px;
+    font-size: var(--fs-meta);
   }
   [data-keyboard] .chat-meta-zone {
     display: none;
   }
   .chat-meta-zone {
     gap: 4px;
-    padding-top: 2px;
     border-top: 1px solid var(--glass-divider);
     & .sealed-badge,
     & .ws-info-cwd,
@@ -564,15 +603,25 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
   }
   .mobile-menu-btn {
     & .attention-badge {
-      max-width: 4ch;
-      overflow: hidden;
-      text-overflow: ellipsis;
+      white-space: nowrap;
     }
-    height: 34px;
-    min-width: 40px;
-    top: calc(10px + env(safe-area-inset-top, 0px));
+    height: var(--phone-chip-height);
+    /* Anchor the glyph in the first square whether the title or badge is visible. */
+    padding-inline: calc((var(--phone-chip-height) - 16px) / 2 - 1px);
+    top: calc(
+      var(--phone-heading-center) - var(--phone-chip-height) / 2 + env(safe-area-inset-top, 0px)
+    );
+    &::after {
+      inset-inline: 50% auto;
+      width: 100%;
+      translate: -50% -50%;
+    }
     &[aria-expanded="false"] .sidebar-title {
       display: none;
+    }
+    /* Match the 38px drawer header when open so the 44px hit box cannot steal taps from the debug strip. */
+    &[aria-expanded="true"]::after {
+      height: calc((var(--phone-heading-center) - var(--float-inset) - 1px) * 2);
     }
   }
   .chat-lane > .input-area {
@@ -583,5 +632,38 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
 @media (max-width: 335px) {
   .mobile-menu-btn .sidebar-title {
     display: none;
+  }
+}
+.preview-chip {
+  grid-column: 3;
+  grid-row: 1;
+  flex: none;
+  font-size: var(--fs-meta);
+  font-weight: 500;
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  border-radius: 99px;
+  padding-inline: var(--space-2);
+  min-height: var(--hit-row);
+  &:hover {
+    background: var(--bg-hover);
+  }
+}
+.main-panel > .preview-chip {
+  align-self: flex-end;
+  margin: calc(var(--float-inset) + env(safe-area-inset-top))
+    calc(var(--float-inset) + env(safe-area-inset-right));
+}
+@media (width > 768px) and (height > 500px) {
+  .chat-header:has(.preview-chip) {
+    grid-auto-columns: auto;
+    & .agents-chip {
+      grid-column: 4;
+    }
+  }
+}
+@media (max-width: 768px), (max-height: 500px) {
+  .preview-chip + .agents-chip {
+    max-width: 46%;
   }
 }

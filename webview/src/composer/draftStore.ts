@@ -2,6 +2,7 @@ import { t } from "../ui/i18n/chat";
 import type { DiscussionRounds } from "../../../shared/room-targets";
 import type { AgentInfo } from "../domain/client";
 import { getDefaultAgent, clearConflictingMention, resolveTargetState } from "./targetRouting";
+import type { PickItem } from "./multiSelect";
 import type { RefObject } from "react";
 import { sameLogicalModel } from "../../../shared/models";
 import { canRestoreQueuedDraft } from "../../../shared/queued-draft";
@@ -76,11 +77,15 @@ export type AsideScope =
 export type ComposerDraftSnapshot = {
   quotedMsg: QuotedComposerMessage | null;
   target: ComposerDraftTarget | null;
+  annotations: PickItem[];
   attachments: PendingAttachment[];
   targetState: ReturnType<typeof resolveTargetState>;
   discussionRounds: DiscussionRounds;
   mentionTarget: string | null;
   hasInput: boolean;
+  recoveredRecipient: string | null;
+  text: string;
+  note: string;
   sending: boolean;
   uploading: boolean;
   asideScope: AsideScope | null;
@@ -107,6 +112,8 @@ export type ComposerDraftContext = {
     parentWorkspaceId: string;
     anchorMessageId: string;
     content: string;
+    images?: MessageAttachment[];
+    files?: MessageAttachment[];
     advisors?: AsideAdvisorSpec[];
     targetAgentIds?: string[];
     retryTargetsOnly?: boolean;
@@ -124,20 +131,60 @@ export type ComposerDraftContext = {
 type ComposerDraft = {
   text: string;
   quote: QuotedComposerMessage | null;
+  annotations: PickItem[];
   attachments: PendingAttachment[];
-  target: string | null;
+  recoveredRecipient: string | null;
+  note: string;
   rounds?: DiscussionRounds;
 };
 type VersionedDraft = ComposerDraft & { revision: number };
+const EMPTY_DRAFT: ComposerDraft = {
+  text: "",
+  quote: null,
+  annotations: [],
+  attachments: [],
+  recoveredRecipient: null,
+  note: "",
+};
+
+type SendPayload = { content: string; images?: MessageAttachment[]; files?: MessageAttachment[] };
+
+function draftContent(draft: ComposerDraft) {
+  return [draft.text.trim(), draft.note.trim()].filter(Boolean).join("\n\n");
+}
+
+function hasPayload(draft: ComposerDraft) {
+  return !!(draftContent(draft) || draft.annotations.length || draft.attachments.length);
+}
+
+function combineDrafts(a: ComposerDraft, b: ComposerDraft): ComposerDraft {
+  return {
+    text: [a.text, b.text].filter(Boolean).join("\n\n"),
+    note: [a.note, b.note].filter(Boolean).join("\n\n"),
+    quote: a.quote ?? b.quote,
+    annotations: [...a.annotations, ...b.annotations],
+    attachments: [...a.attachments, ...b.attachments],
+    recoveredRecipient: null,
+    rounds: a.rounds ?? b.rounds,
+  };
+}
+
+export type DraftDestination =
+  { kind: "main" } | { kind: "live"; asideId: string } | { kind: "draft"; anchorMessageId: string };
+
 const EMPTY_AGENTS: AgentInfo[] = [];
-const EMPTY_DRAFT: ComposerDraft = { text: "", quote: null, attachments: [], target: null };
 
 // A cancelled queue entry already has an admitted recipient; the persistent
 // workspace lock resumes only after this restored draft is sent or edited.
 function draftRouting(agents: AgentInfo[], lock: string | undefined, draft: ComposerDraft) {
-  if (!draft.target) return resolveTargetState(agents, lock, draft.text);
-  const recovered = agents.find((a) => a.id === draft.target || a.name === draft.target);
-  return { ...resolveTargetState(agents, recovered?.id, ""), sendTarget: draft.target };
+  if (!draft.recoveredRecipient) return resolveTargetState(agents, lock, draft.text);
+  const recovered = agents.find(
+    (a) => a.id === draft.recoveredRecipient || a.name === draft.recoveredRecipient,
+  );
+  return {
+    ...resolveTargetState(agents, recovered?.id, ""),
+    sendTarget: draft.recoveredRecipient,
+  };
 }
 
 function asideDraftKey(asideId: string): string {
@@ -171,7 +218,7 @@ function toWireQuote(
   if (!quote) return undefined;
   const [first] = quote.sources;
   const { aside } = quote;
-  const bundle = !!aside && !inAside;
+  const bundle = !!aside && (!inAside || quote.sources.length > 1);
   const sources = bundle
     ? quote.sources.map(({ from: _from, ...source }) => ({
         ...source,
@@ -222,9 +269,11 @@ function fromWireQuote(quote: MessageQuote): QuotedComposerMessage {
 function sameDraft(a: ComposerDraft, b: ComposerDraft): boolean {
   return (
     a.text === b.text &&
-    a.target === b.target &&
     a.rounds === b.rounds &&
+    a.recoveredRecipient === b.recoveredRecipient &&
+    a.note === b.note &&
     a.quote === b.quote &&
+    a.annotations === b.annotations &&
     a.attachments.length === b.attachments.length &&
     a.attachments.every((attachment, index) => attachment === b.attachments[index])
   );
@@ -234,8 +283,9 @@ export class ComposerDraftStore {
   readonly textareaRef = { current: null as HTMLTextAreaElement | null };
 
   private readonly locks = new Map<string, string>();
+  private readonly graduated = new Map<string, string>();
   private readonly drafts = new Map<string, VersionedDraft>();
-  private readonly draftPicksByAnchor = new Map<string, DraftAsidePick[]>();
+  private readonly advisorsByAnchor = new Map<string, DraftAsidePick[]>();
   private retryByAside = new Map<string, { targets: string[]; draftRevision: number }>();
   private readonly asideRouteEpoch = new Map<string, number>();
   private readonly recoveredDrafts = new Map<string, ComposerDraft>();
@@ -247,6 +297,7 @@ export class ComposerDraftStore {
   private focusOnOpen: string | null = null;
   private visibleDraft = EMPTY_DRAFT;
   private snapshotTarget: ComposerDraftTarget | null = null;
+  private pendingCancellations = 0;
   private sending = false;
   private uploading = false;
   private snapshot: ComposerDraftSnapshot;
@@ -314,11 +365,15 @@ export class ComposerDraftStore {
     return {
       target: this.snapshotTarget,
       quotedMsg: inAside ? this.visibleDraft.quote : (this.activeQuote ?? this.visibleDraft.quote),
+      annotations: this.visibleDraft.annotations,
       attachments: this.visibleDraft.attachments,
       targetState: this.routing(this.visibleDraft),
       discussionRounds: this.visibleDraft.rounds ?? 0,
       mentionTarget: this.visibleDraft.text.match(/(?:^|\s)@(\S+)/)?.[1] ?? null,
       hasInput: this.visibleDraft.text.trim().length > 0,
+      recoveredRecipient: this.visibleDraft.recoveredRecipient,
+      text: this.visibleDraft.text,
+      note: this.visibleDraft.note,
       sending: this.sending,
       uploading: this.uploading,
       asideScope: inAside ? this.asideScope : null,
@@ -342,6 +397,7 @@ export class ComposerDraftStore {
     if (
       next.target === previous.target &&
       next.quotedMsg === previous.quotedMsg &&
+      next.annotations === previous.annotations &&
       next.attachments === previous.attachments &&
       next.discussionRounds === previous.discussionRounds &&
       next.targetState.effectiveAgent === previous.targetState.effectiveAgent &&
@@ -354,6 +410,9 @@ export class ComposerDraftStore {
       ) &&
       next.mentionTarget === previous.mentionTarget &&
       next.hasInput === previous.hasInput &&
+      next.recoveredRecipient === previous.recoveredRecipient &&
+      next.text === previous.text &&
+      next.note === previous.note &&
       next.sending === previous.sending &&
       next.uploading === previous.uploading &&
       next.asideScope === previous.asideScope &&
@@ -438,13 +497,14 @@ export class ComposerDraftStore {
     if (this.context.selectedWsId.current !== parentWorkspaceId || this.isAsideInviting) return;
     this.stashCurrentDraft(parentWorkspaceId);
     const key = draftAsideKey(parentWorkspaceId, anchorMessageId);
+    this.graduated.delete(key);
     const current = this.asideScope;
     const picks =
       current?.kind === "draft" &&
       current.parentWorkspaceId === parentWorkspaceId &&
       current.anchorMessageId === anchorMessageId
         ? current.picks
-        : (this.draftPicksByAnchor.get(key) ?? []);
+        : (this.advisorsByAnchor.get(key) ?? []);
     this.asideScope = {
       kind: "draft",
       parentWorkspaceId,
@@ -474,7 +534,7 @@ export class ComposerDraftStore {
       ? this.asideScope.picks.filter((p) => !sameLogicalModel(p.model, pick.model))
       : [...this.asideScope.picks, pick];
     this.asideScope = { ...this.asideScope, picks };
-    this.draftPicksByAnchor.set(
+    this.advisorsByAnchor.set(
       draftAsideKey(this.asideScope.parentWorkspaceId, this.asideScope.anchorMessageId),
       picks,
     );
@@ -495,7 +555,7 @@ export class ComposerDraftStore {
     });
     if (!changed) return;
     this.asideScope = { ...this.asideScope, picks };
-    this.draftPicksByAnchor.set(
+    this.advisorsByAnchor.set(
       draftAsideKey(this.asideScope.parentWorkspaceId, this.asideScope.anchorMessageId),
       picks,
     );
@@ -525,6 +585,8 @@ export class ComposerDraftStore {
   ): void => {
     if (this.context.selectedWsId.current !== parentWorkspaceId || this.isAsideInviting) return;
     this.stashCurrentDraft(parentWorkspaceId);
+    const anchor = this.context.getAsideAnchorMessageId?.(asideId);
+    if (anchor) this.migrateDraftAsideToLive(draftAsideKey(parentWorkspaceId, anchor), asideId);
     if (targetAgentId != null) this.bumpAsideRoute(asideId);
     this.asideScope = {
       kind: "live",
@@ -550,30 +612,26 @@ export class ComposerDraftStore {
     this.publishSnapshot();
   };
 
-  // Move any unsent text from a draft aside key into the live aside's draft
+  // Move any unsent content from a draft aside key into the live aside's draft
   // slot, deleting the old draft key and updating the textarea only if that
   // live aside is currently active in the composer.
   private migrateDraftAsideToLive(draftKey: string, asideId: string): VersionedDraft {
     const draft = this.drafts.get(draftKey);
     this.drafts.delete(draftKey);
-    this.draftPicksByAnchor.delete(draftKey);
+    this.advisorsByAnchor.delete(draftKey);
     const liveKey = asideDraftKey(asideId);
     const existingLive = this.drafts.get(liveKey);
-    const hasDraftPayload = Boolean(draft?.text || draft?.quote);
-    let merged: VersionedDraft;
-    if (!existingLive && hasDraftPayload && draft) {
-      // Preserve the draft revision when moving into an empty live slot.
-      this.drafts.set(liveKey, draft);
-      merged = draft;
-    } else {
-      const live = this.captureDraft(liveKey);
-      const nextText = live.text || draft?.text || "";
-      const nextQuote = live.quote ?? draft?.quote ?? null;
-      merged =
-        nextText !== live.text || nextQuote !== live.quote
-          ? this.storeDraft(liveKey, { ...live, text: nextText, quote: nextQuote })
-          : live;
+    this.graduated.set(draftKey, liveKey);
+    let merged = existingLive;
+    if (draft && (hasPayload(draft) || draft.quote)) {
+      if (!existingLive || (!hasPayload(existingLive) && !existingLive.quote)) {
+        this.drafts.set(liveKey, draft);
+        merged = draft;
+      } else {
+        merged = this.storeDraft(liveKey, combineDrafts(existingLive, draft));
+      }
     }
+    merged ??= this.captureDraft(liveKey);
     if (
       merged !== existingLive &&
       this.activeDraftKey() === liveKey &&
@@ -654,19 +712,19 @@ export class ComposerDraftStore {
 
   recordTextEdit = ({ key }: ComposerDraftTarget, text: string): void => {
     // The revision bump disarms any retry pinned to the previous revision.
-    this.storeDraft(key, { ...this.captureDraft(key), text, target: null });
+    this.storeDraft(key, { ...this.captureDraft(key), text, recoveredRecipient: null });
     this.publishSnapshot();
   };
 
   replaceComposerText = ({ key }: ComposerDraftTarget, text: string): void => {
-    this.applyDraft(key, { ...this.captureDraft(key), text, target: null }, true);
+    this.applyDraft(key, { ...this.captureDraft(key), text, recoveredRecipient: null }, true);
     this.publishSnapshot();
   };
 
   clearTextIfMatches = (wsId: string, expectedText: string): boolean => {
     const current = this.drafts.get(wsId);
     if (!current || current.text !== expectedText) return false;
-    this.applyDraft(wsId, { ...current, text: "", target: null }, false);
+    this.applyDraft(wsId, { ...current, text: "", recoveredRecipient: null }, false);
     this.publishSnapshot();
     return true;
   };
@@ -709,7 +767,8 @@ export class ComposerDraftStore {
     const draft = this.captureDraft(workspaceId);
     if (chosen) {
       const text = clearConflictingMention(draft.text, chosen, agents);
-      if (text !== draft.text || draft.target) this.replaceComposerText(target, text);
+      if (text !== draft.text || draft.recoveredRecipient)
+        this.replaceComposerText(target, text);
     }
     this.publishSnapshot();
     this.focusDraft(target);
@@ -757,8 +816,9 @@ export class ComposerDraftStore {
     if (this.quoteAt(target) === quote) this.updateQuote(target, null);
   };
 
-  appendFiles = ({ workspaceId, key }: ComposerDraftTarget, files: readonly File[]): void => {
-    if (key !== workspaceId || !files.length) return;
+  appendFiles = ({ key }: ComposerDraftTarget, files: readonly File[]): void => {
+    if (!files.length) return;
+    key = this.resolveDraftKey(key);
     const draft = this.captureDraft(key);
     const attachments = files.map((file): PendingAttachment =>
       file.type.startsWith("image/")
@@ -780,15 +840,29 @@ export class ComposerDraftStore {
     this.publishSnapshot();
   };
 
+  pendingWork(): "busy" | "draft" | null {
+    if (this.sending || this.uploading || this.invitingKey || this.pendingCancellations)
+      return "busy";
+    if (this.activeQuote || this.recoveredDrafts.size || this.textareaRef.current?.value)
+      return "draft";
+    for (const draft of this.drafts.values()) {
+      if (hasPayload(draft) || draft.quote) return "draft";
+    }
+    for (const picks of this.advisorsByAnchor.values()) if (picks.length) return "draft";
+    return null;
+  }
+
   composerHasDraft = ({ workspaceId, key }: ComposerDraftTarget): boolean => {
     const draft = this.drafts.get(workspaceId);
     const scopedDraft = key !== workspaceId ? this.drafts.get(key) : undefined;
     return !!(
       this.activeQuote ||
+      draft?.note ||
       draft?.text.trim() ||
       draft?.quote ||
+      draft?.annotations.length ||
       draft?.attachments.length ||
-      scopedDraft?.text.trim() ||
+      (scopedDraft && hasPayload(scopedDraft)) ||
       scopedDraft?.quote
     );
   };
@@ -797,7 +871,9 @@ export class ComposerDraftStore {
     const { cancelQueued, showError, setNotice } = this.context;
     const authorized = this.captureDraft(wsId);
     const authorizedQuote = this.activeQuote;
+    this.pendingCancellations++;
     void cancelQueued(wsId, message.id).then((outcome) => {
+      this.pendingCancellations--;
       let cancelled: Message | undefined;
       if (outcome.kind === "cancelled") cancelled = outcome.message;
       else if (outcome.kind === "unknown") {
@@ -813,6 +889,7 @@ export class ComposerDraftStore {
       const recovered: ComposerDraft = {
         text,
         quote: cancelled.quote ? fromWireQuote(cancelled.quote) : null,
+        annotations: [],
         attachments: [
           ...(cancelled.images ?? []).map((uploaded): PendingAttachment => ({
             kind: "image",
@@ -822,7 +899,8 @@ export class ComposerDraftStore {
           })),
           ...files.map((uploaded): PendingAttachment => ({ kind: "file", file: null, uploaded })),
         ],
-        target: cancelled.queuedFor ?? null,
+        note: "",
+        recoveredRecipient: cancelled.queuedFor ?? null,
       };
       // A newer draft was never approved for replacement. Keep the
       // recovered draft for the next successful send of that newer one.
@@ -843,11 +921,173 @@ export class ComposerDraftStore {
     });
   };
 
+  textFor = (key: string) => this.captureDraft(key).text;
+
+  appendTranscript = (wsId: string, text: string) => {
+    this.applyDraft(wsId, { ...this.captureDraft(wsId), text });
+    this.publishSnapshot();
+  };
+
+  attachAnnotations = (key: string, annotations: PickItem[]) => {
+    this.storeDraft(key, { ...this.captureDraft(key), annotations });
+    this.publishSnapshot();
+  };
+
+  noteFor(key: string) {
+    return this.captureDraft(key).note;
+  }
+  setNote(key: string, note: string) {
+    this.storeDraft(key, { ...this.captureDraft(key), note });
+    this.publishSnapshot();
+  }
+
+  resolveDraftKey = (key: string) => this.graduated.get(key) ?? key;
+
+  moveDraft(target: ComposerDraftTarget, destination: DraftDestination) {
+    if (!this.isActiveTarget(target) || this.sending || this.isAsideInviting) return;
+    const { workspaceId, key } = target;
+    const to =
+      destination.kind === "main"
+        ? workspaceId
+        : destination.kind === "live"
+          ? asideDraftKey(destination.asideId)
+          : draftAsideKey(workspaceId, destination.anchorMessageId);
+    if (to === key) return;
+    const from = this.captureDraft(key);
+    const quote = this.quoteAt(target);
+    const existing = this.captureDraft(to);
+    if (
+      (quote && (existing.quote || (to === workspaceId && this.activeQuote))) ||
+      (key === workspaceId && this.activeQuote && from.quote) ||
+      existing.annotations.some((p) => from.annotations.some((other) => p.key === other.key))
+    ) {
+      this.context.showError("Resolve overlapping selections or quotes before moving the draft.");
+      return;
+    }
+    if (key === workspaceId) this.activeQuote = null;
+    this.storeDraft(to, combineDrafts(existing, { ...from, quote }));
+    this.storeDraft(key, EMPTY_DRAFT);
+    if (destination.kind === "main") this.exitAsideScope(target);
+    else if (destination.kind === "live") this.enterAsideScope(workspaceId, destination.asideId);
+    else this.enterDraftAsideScope(workspaceId, destination.anchorMessageId);
+  }
+
+  private async preparePayload(submitted: ComposerDraft): Promise<SendPayload> {
+    let text = draftContent(submitted);
+    const images: MessageAttachment[] = [];
+    const files: MessageAttachment[] = [];
+
+    this.uploading = true;
+    this.publishSnapshot();
+    try {
+      // A definitively failed send or a partial upload reuses completed uploads on retry.
+      const uploaded = await Promise.allSettled(
+        submitted.attachments.map(async (attachment) => {
+          if (attachment.kind === "image") {
+            attachment.uploaded ??= await uploadImage(attachment.file!);
+            return { kind: "image" as const, value: attachment.uploaded };
+          }
+          attachment.uploaded ??= await uploadFile(attachment.file!);
+          return { kind: "file" as const, value: attachment.uploaded };
+        }),
+      );
+      for (const entry of uploaded) {
+        if (entry.status === "rejected") throw entry.reason;
+        if (entry.value.kind === "image") images.push(entry.value.value);
+        else files.push(entry.value.value);
+      }
+      if (submitted.annotations.length) {
+        const { prepareAnnotations } = await import("./annotationSend");
+        const prepared = await prepareAnnotations(submitted.annotations, text, images.length);
+        images.push(...prepared.images);
+        text = prepared.text;
+      }
+    } catch (e) {
+      throw new Error(
+        t("attachmentUploadFailed", { error: e instanceof Error ? e.message : String(e) }),
+      );
+    } finally {
+      this.uploading = false;
+      this.publishSnapshot();
+    }
+    return { content: text, ...(images.length && { images }), ...(files.length && { files }) };
+  }
+
+  private async sendToAside(
+    scope: AsideScope,
+    submitted: VersionedDraft,
+    payload: SendPayload,
+    epoch: number,
+    retry: string[] | null,
+  ) {
+    const { sendAside, getAsideAnchorMessageId, showError } = this.context;
+    const anchorMessageId =
+      scope.kind === "draft" ? scope.anchorMessageId : getAsideAnchorMessageId?.(scope.asideId);
+    if (!anchorMessageId || !sendAside) {
+      showError("Aside session unavailable.");
+      return;
+    }
+    const route =
+      scope.kind === "draft"
+        ? {
+            advisors: scope.picks.map((p) => ({
+              ...p,
+              carryForward: p.contextMode === "fork" ? false : p.carryForward,
+            })),
+          }
+        : retry?.length
+          ? { targetAgentIds: retry, retryTargetsOnly: true }
+          : scope.targetAgentId
+            ? { targetAgentIds: [scope.targetAgentId] }
+            : {};
+    const result = await sendAside({
+      parentWorkspaceId: scope.parentWorkspaceId,
+      anchorMessageId,
+      ...payload,
+      ...route,
+      quote: toWireQuote(submitted.quote, true),
+    });
+    if (!result.ok) showError(result.error ?? "Failed to send aside message.");
+    const id =
+      scope.kind === "live"
+        ? scope.asideId
+        : (result.asideId ??
+          this.context.findAsideIdByAnchor?.(scope.parentWorkspaceId, anchorMessageId));
+    const key = scopeDraftKey(scope);
+    const liveKey = id ? asideDraftKey(id) : key;
+    if (scope.kind === "draft" && id) {
+      this.migrateDraftAsideToLive(key, id);
+      if (this.activeDraftKey() === key) {
+        this.asideScope = {
+          kind: "live",
+          parentWorkspaceId: scope.parentWorkspaceId,
+          asideId: id,
+          targetAgentId: null,
+          pickerOpen: false,
+        };
+        this.presentActiveLiveDraft(liveKey);
+      }
+    }
+    if (this.drafts.get(liveKey)?.revision !== submitted.revision) return;
+    if (!result.ok) {
+      if (id && result.failedAgentIds?.length && (this.asideRouteEpoch.get(id) ?? 0) === epoch)
+        this.retryByAside.set(id, {
+          targets: [...new Set(result.failedAgentIds)],
+          draftRevision: submitted.revision,
+        });
+      return;
+    }
+    if (id) this.retryByAside.delete(id);
+    this.applyDraft(liveKey, EMPTY_DRAFT);
+    for (const a of submitted.attachments)
+      if (a.kind === "image" && a.file) URL.revokeObjectURL(a.preview);
+  }
+
   handleSend = async ({
     workspaceId: wsId,
     key: targetKey,
   }: ComposerDraftTarget): Promise<void> => {
-    const { sealed, sendMessage, showError, selectedWsId } = this.context;
+    const { sealed, showError, selectedWsId } = this.context;
     if (
       this.activeDraftKey() !== targetKey ||
       selectedWsId.current !== wsId ||
@@ -855,251 +1095,35 @@ export class ComposerDraftStore {
       this.sending
     )
       return;
-    if (this.asideScope && scopeDraftKey(this.asideScope) === targetKey) {
-      if (this.asideScope.kind === "draft") {
-        const scope = this.asideScope;
-        const key = draftAsideKey(scope.parentWorkspaceId, scope.anchorMessageId);
-        const submitted = this.captureDraft(key);
-        const text = submitted.text.trim();
-        if (!text || scope.picks.length === 0) return;
-        if (!this.context.sendAside) {
-          showError("Aside session unavailable.");
-          return;
-        }
-        this.sending = true;
-        this.publishSnapshot();
-        let settled = false;
-        const wireQuote = toWireQuote(submitted.quote, true);
-        try {
-          const result = await this.context.sendAside({
-            parentWorkspaceId: scope.parentWorkspaceId,
-            anchorMessageId: scope.anchorMessageId,
-            content: text,
-            advisors: scope.picks.map((p) => ({
-              name: p.name,
-              model: p.model,
-              avatar: p.avatar,
-              color: p.color,
-              ...(p.effort ? { effort: p.effort } : {}),
-              ...(p.contextMode ? { contextMode: p.contextMode } : {}),
-              carryForward: p.contextMode === "fork" ? false : p.carryForward,
-            })),
-            ...(wireQuote ? { quote: wireQuote } : {}),
-          });
-          if (!result.ok) {
-            showError(result.error ?? "Failed to send aside message.");
-            if (result.asideId) {
-              // Aside created but some advisors missed it: move the unsent
-              // text live and pin a retry to the submitted revision only.
-              const asideId = result.asideId;
-              const liveKey = asideDraftKey(asideId);
-              const failedIds = [...new Set(result.failedAgentIds ?? [])];
-              this.draftPicksByAnchor.delete(key);
-              const draftEntry = this.drafts.get(key);
-              const liveEntry = this.drafts.get(liveKey);
-              if (draftEntry) {
-                this.drafts.delete(key);
-                if (!liveEntry && (draftEntry.text.trim().length > 0 || draftEntry.quote)) {
-                  this.drafts.set(liveKey, draftEntry);
-                }
-              }
-              if (
-                failedIds.length > 0 &&
-                this.drafts.get(liveKey)?.revision === submitted.revision &&
-                (this.asideRouteEpoch.get(asideId) ?? 0) === 0
-              ) {
-                this.retryByAside.set(asideId, {
-                  targets: failedIds,
-                  draftRevision: submitted.revision,
-                });
-              }
-              const currentScope = this.asideScope;
-              if (
-                currentScope?.kind === "draft" &&
-                currentScope.parentWorkspaceId === scope.parentWorkspaceId &&
-                currentScope.anchorMessageId === scope.anchorMessageId
-              ) {
-                this.asideScope = {
-                  kind: "live",
-                  parentWorkspaceId: scope.parentWorkspaceId,
-                  asideId,
-                  targetAgentId: null,
-                  pickerOpen: false,
-                };
-              }
-              if (this.activeDraftKey() === liveKey) this.presentActiveLiveDraft(liveKey);
-              this.publishSnapshot();
-            }
-            return;
-          }
-          settled = true;
-          const current = this.drafts.get(key);
-          const sameDraftText = current?.revision === submitted.revision;
-          const targetAsideId =
-            result.asideId ??
-            this.context.findAsideIdByAnchor?.(scope.parentWorkspaceId, scope.anchorMessageId);
-          this.draftPicksByAnchor.delete(key);
-          if (sameDraftText) this.drafts.delete(key);
-          const liveKey = targetAsideId ? asideDraftKey(targetAsideId) : undefined;
-          const liveCurrent = liveKey ? this.drafts.get(liveKey) : undefined;
-          if (targetAsideId && !sameDraftText && (current?.text.trim().length || current?.quote)) {
-            // Edited follow-up typed in flight: migrate it live, do not blank it.
-            this.migrateDraftAsideToLive(key, targetAsideId);
-          }
-          const currentScope = this.asideScope;
-          if (
-            targetAsideId &&
-            liveKey &&
-            currentScope?.kind === "draft" &&
-            currentScope.parentWorkspaceId === scope.parentWorkspaceId &&
-            currentScope.anchorMessageId === scope.anchorMessageId
-          ) {
-            this.asideScope = {
-              kind: "live",
-              parentWorkspaceId: scope.parentWorkspaceId,
-              asideId: targetAsideId,
-              targetAgentId: null,
-              pickerOpen: false,
-            };
-            if (liveCurrent?.revision === submitted.revision) {
-              this.applyDraft(liveKey, EMPTY_DRAFT);
-            } else if (this.activeDraftKey() === liveKey) {
-              this.presentActiveLiveDraft(liveKey);
-            }
-          } else if (liveKey && liveCurrent?.revision === submitted.revision) {
-            this.applyDraft(liveKey, EMPTY_DRAFT);
-          } else if (liveKey && this.activeDraftKey() === liveKey) {
-            this.presentActiveLiveDraft(liveKey);
-          } else if (sameDraftText) {
-            this.applyDraft(key, EMPTY_DRAFT);
-          }
-        } finally {
-          this.sending = false;
-          if (!settled) {
-            const existingAsideId = this.context.findAsideIdByAnchor?.(
-              scope.parentWorkspaceId,
-              scope.anchorMessageId,
-            );
-            if (
-              this.asideScope?.kind === "draft" &&
-              this.asideScope.parentWorkspaceId === scope.parentWorkspaceId &&
-              this.asideScope.anchorMessageId === scope.anchorMessageId
-            ) {
-              this.reconcileAsideScope();
-            } else if (existingAsideId) {
-              this.migrateDraftAsideToLive(key, existingAsideId);
-            }
-          }
-          this.publishSnapshot();
-        }
-        return;
-      }
-      const scope = this.asideScope;
-      const key = asideDraftKey(scope.asideId);
-      const submitted = this.captureDraft(key);
-      const text = submitted.text.trim();
-      if (!text) return;
-      const anchorMessageId = this.context.getAsideAnchorMessageId?.(scope.asideId);
-      if (!anchorMessageId || !this.context.sendAside) {
-        showError("Aside session unavailable.");
-        return;
-      }
-      const retryIds = this.activeRetryFor(scope.asideId);
-      const routeEpoch = this.asideRouteEpoch.get(scope.asideId) ?? 0;
-      const wireQuote = toWireQuote(submitted.quote, true);
-      this.sending = true;
-      this.publishSnapshot();
-      try {
-        const result = await this.context.sendAside({
-          parentWorkspaceId: scope.parentWorkspaceId,
-          anchorMessageId,
-          content: text,
-          ...(retryIds?.length
-            ? { targetAgentIds: retryIds, retryTargetsOnly: true }
-            : scope.targetAgentId
-              ? { targetAgentIds: [scope.targetAgentId] }
-              : {}),
-          ...(wireQuote ? { quote: wireQuote } : {}),
-        });
-        if (!result.ok) {
-          showError(result.error ?? "Failed to send aside message.");
-          if (
-            result.failedAgentIds?.length &&
-            this.drafts.get(key)?.revision === submitted.revision &&
-            (this.asideRouteEpoch.get(scope.asideId) ?? 0) === routeEpoch &&
-            submitted.text.trim().length > 0
-          ) {
-            this.retryByAside.set(scope.asideId, {
-              targets: [...new Set(result.failedAgentIds)],
-              draftRevision: submitted.revision,
-            });
-            this.publishSnapshot();
-          }
-          return;
-        }
-        this.retryByAside.delete(scope.asideId);
-        if (this.drafts.get(key)?.revision === submitted.revision) {
-          this.applyDraft(key, EMPTY_DRAFT);
-        }
-      } finally {
-        this.sending = false;
-        this.publishSnapshot();
-      }
-      return;
-    }
-    const submitted = this.captureDraft(wsId);
-    const text = submitted.text.trim();
+    const submitted = this.captureDraft(targetKey);
+    if (!hasPayload(submitted)) return;
     const routing = this.routing(submitted);
-    if (!text && !submitted.attachments.length) return;
-    const pickedQuote = this.activeQuote;
-    const quote = pickedQuote ?? submitted.quote;
+    const scope = this.asideScope;
+    if (scope?.kind === "draft" && !scope.picks.length) return;
+    const pickedQuote = scope ? null : this.activeQuote;
     this.sending = true;
     this.publishSnapshot();
     try {
-      const images: MessageAttachment[] = [];
-      const files: MessageAttachment[] = [];
-      if (submitted.attachments.length) {
-        this.uploading = true;
-        this.publishSnapshot();
-        try {
-          // A definitively failed send or a partial upload reuses completed uploads on retry.
-          const uploaded = await Promise.allSettled(
-            submitted.attachments.map(async (attachment) => {
-              if (attachment.kind === "image") {
-                attachment.uploaded ??= await uploadImage(attachment.file!);
-                return { kind: "image" as const, value: attachment.uploaded };
-              }
-              attachment.uploaded ??= await uploadFile(attachment.file!);
-              return { kind: "file" as const, value: attachment.uploaded };
-            }),
-          );
-          for (const entry of uploaded) {
-            if (entry.status === "rejected") throw entry.reason;
-            if (entry.value.kind === "image") images.push(entry.value.value);
-            else files.push(entry.value.value);
-          }
-        } catch (e) {
-          showError(
-            t("attachmentUploadFailed", { error: e instanceof Error ? e.message : String(e) }),
-          );
-          return;
-        } finally {
-          this.uploading = false;
-          this.publishSnapshot();
-        }
+      const epoch = scope?.kind === "live" ? (this.asideRouteEpoch.get(scope.asideId) ?? 0) : 0;
+      const retry = scope?.kind === "live" ? this.activeRetryFor(scope.asideId) : null;
+      const payload: SendPayload =
+        submitted.attachments.length || submitted.annotations.length
+          ? await this.preparePayload(submitted)
+          : { content: draftContent(submitted) };
+      if (scope) {
+        await this.sendToAside(scope, submitted, payload, epoch, retry);
+        return;
       }
-      const outcome = await sendMessage(
+      const outcome = await this.context.sendMessage(
         wsId,
-        text,
+        payload.content,
         routing.sendTarget,
-        images.length ? images : undefined,
-        toWireQuote(quote),
+        payload.images,
+        toWireQuote(pickedQuote ?? submitted.quote),
         "composer",
         routing.targetAgents.length > 1 ? (submitted.rounds ?? 0) : undefined,
-        files.length ? files : undefined,
+        payload.files,
       );
-      // Retain only a definitively unsent draft. An unknown delivery may
-      // already be in the conversation; don't leave it ready for a double-send.
       if (outcome === "not_sent" || outcome === "rejected") return;
       const current = this.drafts.get(wsId);
       // A slow send must not clear a newer or concurrently recovered draft.
@@ -1120,6 +1144,8 @@ export class ComposerDraftStore {
         )
           URL.revokeObjectURL(attachment.preview);
       }
+    } catch (error) {
+      showError(error instanceof Error ? error.message : "Send failed.");
     } finally {
       this.sending = false;
       this.publishSnapshot();

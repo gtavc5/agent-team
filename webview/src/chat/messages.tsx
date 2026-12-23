@@ -1,10 +1,11 @@
+import { agentMentions } from "../../../shared/mentions";
 import { originLabel } from "../workspace/originLabel";
 import { useT } from "../ui/i18n/chat";
 import { memo, useContext, useMemo, useState } from "react";
 import { DEFAULT_USER, type AgentInfo, type Message, type MessageOrigin } from "../domain/client";
 import { AttachmentChip } from "../ui/AttachmentChip";
 import { copySelectionAsMarkdown } from "../ui/clipboard";
-import { ImageLightbox } from "./ImageLightbox";
+import { ImageLightbox, PreviewImage } from "./ImageLightbox";
 import { formatFullDateTime, formatMessageTime } from "../ui/format";
 import { isImageAvatar } from "../workspace/avatar";
 import { AgentHeading, MessageStatus, ReplyAvatar } from "./AgentMessageHeader";
@@ -12,7 +13,7 @@ import { PendingDeliveryStatus, QueuedBadge } from "./QueuedDelivery";
 import { SessionLinkContext } from "./TimelineBanners";
 import { timelineBlocks } from "./events";
 import { LocalDayContext, parseLocalDayKey } from "./localDay";
-import { MdBlock, StreamingMdBlock } from "./markdown";
+import { MdBlock, StreamingMdBlock, WorkerReportPrefix } from "./markdown";
 import type { RawBlock, RawViewRequest } from "../ui/planSource";
 import { TranscriptChoiceScope } from "./transcriptChoices";
 
@@ -43,7 +44,7 @@ function MessageImages({ images }: { images: NonNullable<Message["images"]> }) {
             aria-label={img.name ? undefined : "Preview image"}
             onClick={() => setActive(img)}
           >
-            <img src={img.url} alt={img.name} />
+            <PreviewImage src={img.url} alt={img.name} />
           </button>
         ) : (
           <img key={i} src={img.url} alt={img.name} />
@@ -61,8 +62,31 @@ function MessageImages({ images }: { images: NonNullable<Message["images"]> }) {
   );
 }
 
+export function MessageAttachments({ msg }: { msg: Message }) {
+  return (
+    <>
+      {msg.images && msg.images.length > 0 && <MessageImages images={msg.images} />}
+      {msg.kind === "user" && !!msg.files?.length && (
+        <div className="attachment-chips">
+          {msg.files.map((file) => (
+            <AttachmentChip key={file.url} name={file.name} url={file.url} />
+          ))}
+        </div>
+      )}
+    </>
+  );
+}
+
+const SETEXT_WORKER_REPORT = /^(Finished|Progress):\r?\n\s*[-=]+\s*(?:\r?\n|$)/;
+
 export function workerReportPrefix(content: string): string | undefined {
   return /^(Finished|Progress):(?=\r?\n|$)/.exec(content)?.[0];
+}
+
+function splitLiftedWorkerReport(content: string): { prefix: string; body: string } | undefined {
+  const match = /^(Finished|Progress):(?:\r?\n(?:[ \t]*\r?\n)?|$)/.exec(content);
+  if (!match || SETEXT_WORKER_REPORT.test(content)) return undefined;
+  return { prefix: `${match[1]}:`, body: content.slice(match[0].length) };
 }
 
 export function renderMentionContent(
@@ -71,8 +95,8 @@ export function renderMentionContent(
   workerAgent?: AgentInfo,
   onOpenRaw?: (block: RawBlock, opener: HTMLElement) => void,
 ) {
-  const match = content.match(/^@(\S+)(\s+|$)/);
-  if (!match) {
+  const match = agentMentions(content, agents)[0];
+  if (match?.start !== 0) {
     const workerPrefix = workerAgent && workerReportPrefix(content);
     return (
       <MdBlock
@@ -84,20 +108,14 @@ export function renderMentionContent(
       </MdBlock>
     );
   }
-  const mentionName = match[1];
-  const rest = content.slice(match[0].length);
-  const mentioned = agents.find((a) => a.name === mentionName);
+  const rest = content.slice(match.end).trimStart();
   return (
     <>
       <span
         className="mention-pill"
-        style={
-          mentioned
-            ? { background: `color-mix(in srgb, ${mentioned.color} 12%, transparent)` }
-            : undefined
-        }
+        style={{ background: `color-mix(in srgb, ${match.agent.color} 12%, transparent)` }}
       >
-        @{mentionName}
+        {content.slice(0, match.end)}
       </span>
       {rest && <MdBlock onOpenRaw={onOpenRaw}>{rest}</MdBlock>}
     </>
@@ -264,6 +282,11 @@ export const MessageItem = memo(function MessageItem({
   );
 
   const body = msg.content ?? "";
+  const liftedWorkerReport =
+    isUser && !compact && from?.role === "worker" && workerAgent
+      ? splitLiftedWorkerReport(body)
+      : undefined;
+  const displayBody = liftedWorkerReport ? liftedWorkerReport.body : body;
   const { segments, tailAt, prose } = isUser
     ? { segments: [], tailAt: -1, prose: body }
     : messageSegments(body, detailEvents, streaming);
@@ -321,7 +344,7 @@ export const MessageItem = memo(function MessageItem({
               <ReplyAvatar agent={agent} />
             )}
           </div>
-          <div className="message-body">
+          <div className="message-meta">
             {!compact && (
               <div className="message-header">
                 {isUser ? (
@@ -396,7 +419,11 @@ export const MessageItem = memo(function MessageItem({
               </div>
             )}
             {!isUser && <MessageStatus msg={msg} onOpenContext={onOpenContext} />}
-
+            {liftedWorkerReport && workerAgent && (
+              <WorkerReportPrefix agent={workerAgent} prefix={liftedWorkerReport.prefix} />
+            )}
+          </div>
+          <div className="message-body">
             {msg.status === "outcome_unknown" && (
               <div className="delivery-outcome-unknown" role="status">
                 {from?.role === "worker" ? tr("unknownReport") : tr("deliveryUnknownBody")}
@@ -414,23 +441,15 @@ export const MessageItem = memo(function MessageItem({
               />
             )}
 
-            {msg.images && msg.images.length > 0 && <MessageImages images={msg.images} />}
-
-            {isUser && !!msg.files?.length && (
-              <div className="attachment-chips">
-                {msg.files.map((file) => (
-                  <AttachmentChip key={file.url} name={file.name} url={file.url} />
-                ))}
-              </div>
-            )}
+            <MessageAttachments msg={msg} />
 
             {isUser
-              ? body && (
+              ? displayBody && (
                   <div className="message-content" onCopy={copySelectionAsMarkdown}>
                     {renderMentionContent(
-                      body,
+                      displayBody,
                       agents,
-                      from?.role === "worker" ? workerAgent : undefined,
+                      !liftedWorkerReport && from?.role === "worker" ? workerAgent : undefined,
                       openMessageRaw,
                     )}
                   </div>
@@ -494,7 +513,7 @@ export const MessageItem = memo(function MessageItem({
             <div className="message-gutter">
               <ReplyAvatar agent={target} />
             </div>
-            <div className="message-body">
+            <div className="message-meta">
               <div className="message-header">
                 <AgentHeading agent={target} starting />
               </div>

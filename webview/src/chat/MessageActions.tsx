@@ -37,7 +37,7 @@ export function MessageActions({
         title={tr("quoteMessage")}
         onClick={() => onQuote(body === msg.content ? msg : { ...msg, content: body })}
       >
-        ↩
+        <Icon name="quote" />
       </button>
     ) : null;
   const copyBody =
@@ -157,7 +157,9 @@ export function ForwardReference({
         onClick: handleClick,
       })}
     >
-      <span className="forward-ref-icon">↩</span>
+      <span className="forward-ref-icon" aria-hidden="true">
+        <Icon name="quote" />
+      </span>
       {sources && <span className="forward-ref-kind">Aside</span>}
       <span className="forward-ref-agent">
         {sources ? (
@@ -200,7 +202,7 @@ export function ForwardReference({
               name={forward.fromAgent}
               size={16}
             />
-            {forward.fromAgent}
+            <span className="forward-ref-names">{forward.fromAgent}</span>
           </>
         )}
       </span>

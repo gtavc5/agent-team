@@ -1070,11 +1070,18 @@ describe("PiSession dispatch and stream state", () => {
     observe("fetchAvailableModels")(failure);
     expect(adapter.explain(error)).toMatch(/502.*closed before response headers/);
     observe("fetchAvailableModels")(ccpaObservation("fetchAvailableModels", "unknown", 200, {}));
-    // loadCodeAssist proxy failures and their downstream "Unknown model ID" manifestation.
-    const unknownModel = "Antigravity ACP error -32602: Unknown model ID: gemini-4-neon-high";
-    // Genuine Unknown model ID with no bootstrap proxy failure stays untouched and non-transient.
-    const genuine = adapter.diagnose(unknownModel);
-    expect(genuine).toEqual({ raw: unknownModel, content: unknownModel });
+    const empty = "Catalog unavailable";
+    const diagnostics = [
+      {
+        type: "antigravity-acp:error",
+        timestamp: 1,
+        error: { code: "protocol", message: empty },
+        details: { reason: "empty_model_catalog" },
+      },
+    ];
+    const diagnose = () => adapter.diagnose(empty, diagnostics);
+    const genuine = diagnose();
+    expect(genuine).toEqual({ raw: empty, content: empty, diagnostics });
     expect(
       classifyNetworkFailure({
         backend: "pi",
@@ -1092,10 +1099,16 @@ describe("PiSession dispatch and stream state", () => {
       errorClass: "pre_header_eof",
     } as const;
     observe("loadCodeAssist")(load502);
-    const diagnosed502 = adapter.diagnose(unknownModel);
-    expect(diagnosed502.content).toMatch(
-      /Unknown model ID.*loadCodeAssist.*502.*closed before response headers/i,
-    );
+    for (const code of ["model", "auth"]) {
+      const message = "Unknown model ID";
+      expect(
+        adapter.diagnose(message, [
+          { type: "antigravity-acp:error", timestamp: 1, error: { code, message } },
+        ]).proxyFailure,
+      ).toBeUndefined();
+    }
+    const diagnosed502 = diagnose();
+    expect(diagnosed502.content).toMatch(/502.*loadCodeAssist.*closed before response headers/i);
     expect(diagnosed502.proxyFailure).toMatchObject(load502);
     expect(
       classifyNetworkFailure({
@@ -1107,10 +1120,10 @@ describe("PiSession dispatch and stream state", () => {
 
     // A subsequent 200 on loadCodeAssist clears its metadata failure; fallback checks fetchAvailableModels.
     observe("loadCodeAssist")(ccpaObservation("loadCodeAssist", "unknown", 200, {}));
-    expect(adapter.diagnose(unknownModel)).toEqual({ raw: unknownModel, content: unknownModel });
+    expect(diagnose()).toEqual(genuine);
     observe("fetchAvailableModels")(failure);
-    const diagnosedModels = adapter.diagnose(unknownModel);
-    expect(diagnosedModels.content).toMatch(/Unknown model ID.*fetchAvailableModels.*502/i);
+    const diagnosedModels = diagnose();
+    expect(diagnosedModels.content).toMatch(/502.*fetchAvailableModels/i);
     expect(
       classifyNetworkFailure({
         backend: "pi",
@@ -1120,7 +1133,7 @@ describe("PiSession dispatch and stream state", () => {
     ).toBe("transient");
   });
 
-  it.each(["auth", "quota", "overflow", "invalid_input", "aborted", "spawn", "protocol"])(
+  it.each(["auth", "model", "quota", "overflow", "invalid_input", "aborted", "spawn", "protocol"])(
     "uses ACP %s diagnostics before primary transport evidence",
     async (code) => {
       const model = { provider: "antigravity-acp", id: "test" };

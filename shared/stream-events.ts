@@ -98,9 +98,9 @@ export function appendLiveThinking(current: string, delta: string): string {
   return LIVE_THINKING_TRUNCATED_PREFIX + body;
 }
 
-// Summaries omit thinking bodies. Placement must survive without inspecting their text.
+// Placement survives summary reload without inspecting thinking or tool bodies.
 export function isBackgroundToolActivity(event: StreamEvent) {
-  return event.kind === "thinking" && event.backgroundToolActivity === true;
+  return event.backgroundToolActivity === true;
 }
 
 export function isCompletedCompactEvent(

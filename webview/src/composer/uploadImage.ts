@@ -50,6 +50,10 @@ export async function uploadImage(file: File): Promise<{ name: string; url: stri
   } catch {
     blob = file;
   }
+  return uploadOriginalImage(file, blob);
+}
+
+export async function uploadOriginalImage(file: File, blob: Blob = file) {
   const contentType = blob.type || "image/jpeg";
   const res = await fetch("upload", {
     method: "POST",

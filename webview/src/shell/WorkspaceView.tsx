@@ -1,6 +1,8 @@
 import { tPanel } from "../ui/i18n/panels";
 import { useT, t } from "../ui/i18n/chat";
-import { fileRoots } from "../panels/fileRoots";
+import { type UiWork } from "../state/uiBuilds";
+import { RoleTag } from "../workspace/RoleTag";
+import { PreviewChip } from "./PreviewChip";
 import {
   memo,
   useCallback,
@@ -19,7 +21,7 @@ import { ColdHistoryHint, HistoryHint } from "../chat/HistoryHint";
 import type { AsideJumpTarget } from "../chat/MessageActions";
 import { DiagramCacheScope } from "../chat/diagramCache";
 import { LocalDayProvider } from "../chat/localDay";
-import { ImagePathContext } from "../chat/markdown";
+import { ImagePathContext, ExcerptSearch } from "../chat/markdown";
 import { MessageBoundary, MessageItem, workerReportPrefix } from "../chat/messages";
 import { SubagentTraceContext } from "../chat/subagentTrace";
 import { TranscriptChoiceScope, type TranscriptChoices } from "../chat/transcriptChoices";
@@ -36,14 +38,15 @@ import {
   type Project,
   type Workspace,
 } from "../domain/client";
-import { AgentsPanel, type AgentsPanelActions } from "../panels/AgentsPanel";
+import type { AgentsPanelActions } from "../panels/AgentsPanel";
+import { fileRoots } from "../panels/fileRoots";
 import type { FilesPanel } from "../panels/FilesPanel";
 import * as filesPanelLoader from "../panels/loadFilesPanel";
 import * as sessionContextLoader from "../panels/loadSessionContext";
 import * as settingsPanelLoader from "../panels/loadSettingsPanel";
 import { Rail } from "../panels/Rail";
 import { RawTextPanel } from "../panels/RawTextPanel";
-import { SidePanel } from "../panels/SidePanel";
+import { PanelSpinner, SidePanel } from "../panels/SidePanel";
 import { scopeSessions, scopeSummary, stateSummary } from "../workspace/agents";
 import { useWorkspacePanels } from "../panels/useWorkspacePanels";
 import { steerKey } from "../state/serverClient";
@@ -103,10 +106,11 @@ const MAX_EXPANDED_ASIDES = 256;
 
 export type SwitchAction = "workspace.switch" | "workspace.sidebar_switch" | null;
 
-export interface WorkspaceShellActions {
+export interface WorkspaceShellActions extends UiWork {
   saveReadingPosition: () => void;
   forgetReadingPosition: (id: string) => void;
-  startJump: (wsId: string, msgId: string, fromSearch: boolean) => void;
+  searchJump: (wsId: string, msgId: string, query: string) => boolean | void;
+  dismissSearch: () => void;
   hidePanel: () => void;
   hidePanelOnPhone?: () => void;
 }
@@ -223,6 +227,9 @@ function agentsPanelSessions(
   return scopeSessions(active, workspaces, overview ? project : undefined);
 }
 
+const loadAgentsPanel = () =>
+  import("../panels/AgentsPanel").then(({ AgentsPanel }) => ({ default: AgentsPanel }));
+
 function AgentsPanelHost({
   project,
   activeWsId,
@@ -249,49 +256,78 @@ function AgentsPanelHost({
     (s) => ({ models: s.models, codexAuth: s.codexAuth }),
     shallowEqual,
   );
+  const detail = !overview && sessions.length === 1 ? sessions[0] : undefined;
   return (
     <SidePanel
       title={tr("agents")}
+      actions={
+        detail && (
+          <div className="ap-header-actions">
+            <RoleTag link={detail.projectLink} name={detail.name} />
+            {detail.awaitsUser && sessionState(detail) === "idle" && (
+              <span className="awaits-tag" title={tr("waitingForReplyTitle")}>
+                {tr("yourTurnTag")}
+              </span>
+            )}
+            {detail.archivedAt == null && project?.status !== "sealed" && (
+              <button
+                type="button"
+                className="panel-btn"
+                aria-label={tr("addAgent")}
+                title={tr("addAgentTitle")}
+                onClick={() => actions.onAddAgent(detail.id)}
+              >
+                <Icon name="plus" />
+                <span>{tr("addAgentShort")}</span>
+              </button>
+            )}
+          </div>
+        )
+      }
       subtitle={scopeSummary(sessions, overview ? project : undefined)}
       {...chrome}
     >
-      <AgentsPanel
-        sessions={sessions}
-        project={project}
-        activeWsId={activeWsId}
-        connected={connected}
-        models={models}
-        codexAuth={codexAuth}
-        onOpenCodexSetup={onOpenCodexSetup}
-        actions={actions}
-        overview={overview}
+      <LazyOverlay
+        loader={loadAgentsPanel}
+        properties={{
+          sessions,
+          project,
+          activeWsId,
+          connected,
+          models,
+          codexAuth,
+          onOpenCodexSetup,
+          actions,
+          overview,
+        }}
+        loading={<PanelFallback subject="agents" />}
+        error={(retry) => <PanelFallback subject="agents" failed retry={retry} />}
       />
     </SidePanel>
   );
 }
 
-export function FilesPanelFallback({
-  changesOnly = false,
+export function PanelFallback({
+  subject,
   failed = false,
   retry,
 }: {
-  changesOnly?: boolean;
+  subject: "agents" | "files" | "changes";
   failed?: boolean;
   retry?: () => void;
 }) {
   if (!failed) {
+    if (subject !== "agents") return <PanelSpinner label={`Loading ${subject}`} />;
     return (
       <div className="file-note" role="status">
-        {changesOnly ? "Loading changes…" : "Loading files…"}
+        Loading {subject}…
       </div>
     );
   }
   return (
     <div className="file-note fp-load-error">
       <p className="file-error" role="alert">
-        {changesOnly
-          ? "Could not load changes. Check your connection and try again."
-          : "Could not load files. Check your connection and try again."}
+        Could not load {subject}. Check your connection and try again.
       </p>
       <button
         type="button"
@@ -326,13 +362,15 @@ function FilesPanelHost({
       a.length === b.length &&
       a.every((root, i) => root.path === b[i].path && root.label === b[i].label),
   );
+  const [mode, setMode] = useState<"branch" | "local">();
+  const subject = props.changesOnly ? "changes" : "files";
   return (
     <LazyOverlay
       loader={filesPanelLoader.loadFilesPanel}
       contentKey={contentKey}
-      properties={{ ...props, roots }}
-      loading={<FilesPanelFallback changesOnly={props.changesOnly} />}
-      error={(retry) => <FilesPanelFallback changesOnly={props.changesOnly} failed retry={retry} />}
+      properties={{ ...props, roots, initialMode: mode, onModeChange: setMode }}
+      loading={<PanelFallback subject={subject} />}
+      error={(retry) => <PanelFallback subject={subject} failed retry={retry} />}
     />
   );
 }
@@ -359,6 +397,67 @@ function SettingsPanelHost({ onSaved }: { onSaved: (message: string) => void }) 
         </div>
       )}
     />
+  );
+}
+
+function SessionContextPanel({
+  workspace,
+  connected,
+  chrome,
+}: {
+  workspace: Workspace;
+  connected: boolean;
+  chrome: ReturnType<typeof useWorkspacePanels>["filesChrome"];
+}) {
+  const tr = useT();
+  const [loading, setLoading] = useState(true);
+  const [refreshToken, setRefreshToken] = useState(0);
+  return (
+    <SidePanel
+      title={tr("sessionContext")}
+      subtitle={workspace.name}
+      {...chrome}
+      actions={
+        <button
+          type="button"
+          className="side-panel-btn"
+          aria-label={tr("refresh")}
+          title={tr("refresh")}
+          disabled={loading}
+          onClick={() => {
+            setLoading(true);
+            setRefreshToken((token) => token + 1);
+          }}
+        >
+          <Icon name="refresh" />
+        </button>
+      }
+    >
+      <LazyOverlay
+        loader={sessionContextLoader.loadSessionContext}
+        properties={{
+          workspaceId: workspace.id,
+          connected,
+          agents: workspace.agents,
+          maximized: chrome.maximized,
+          refreshToken,
+          onLoadingChange: setLoading,
+        }}
+        loading={
+          <div className="bp-empty">
+            <p role="status">{tr("loadingSessionContext")}</p>
+          </div>
+        }
+        error={(retry) => (
+          <div className="bp-empty">
+            <p role="alert">{tr("sessionContextLoadFailed")}</p>
+            <button type="button" className="panel-btn" onClick={retry}>
+              {tr("retry")}
+            </button>
+          </div>
+        )}
+      />
+    </SidePanel>
   );
 }
 
@@ -502,11 +601,16 @@ export const WorkspaceView = memo(function WorkspaceView({
     following,
     isFollowingTail,
     latestVisible,
+    pendingJump,
     highlightMsgId,
     highlightAsideMsgId,
     onStartingRow,
     onMessagesScrollTrack,
     startJump,
+    search,
+    searchTarget,
+    stepSearch,
+    dismissSearch,
     startAsideJump,
     jumpToMessageInActiveWs,
     jumpToLatest,
@@ -724,7 +828,10 @@ export const WorkspaceView = memo(function WorkspaceView({
   );
 
   const jumpToAside = useCallback(
-    ({ asideId, asideMessageId }: AsideJumpTarget) => {
+    (
+      { asideId, asideMessageId }: Pick<AsideJumpTarget, "asideId" | "asideMessageId">,
+      query?: string,
+    ) => {
       const aside = asideId ? client.getState().asides.find((a) => a.id === asideId) : undefined;
       const rootWorkspaceId = aside?.aside?.parentWorkspaceId;
       const anchorMessageId = aside?.aside?.anchorMessageId;
@@ -734,15 +841,17 @@ export const WorkspaceView = memo(function WorkspaceView({
         showNotice("That aside is no longer available.");
         return;
       }
-      if (rootWorkspaceId !== activeWsRef.current?.id) {
-        selectWorkspace(rootWorkspaceId, null);
-      }
-      startAsideJump({
-        rootWorkspaceId,
-        messageId: anchorMessageId,
-        asideId: aside.id,
-        ...(asideMessageId && { asideMessageId }),
-      });
+      const changed = selectWorkspace(rootWorkspaceId, null);
+      startAsideJump(
+        {
+          rootWorkspaceId,
+          messageId: anchorMessageId,
+          asideId: aside.id,
+          ...(asideMessageId && { asideMessageId }),
+        },
+        query,
+      );
+      return changed;
     },
     [client, workspaceIds, selectWorkspace, startAsideJump, showNotice],
   );
@@ -802,6 +911,7 @@ export const WorkspaceView = memo(function WorkspaceView({
     panelStyle,
     railItems,
     fileScope,
+    explicitOpen,
     files,
     showFile,
     keepFile,
@@ -817,9 +927,30 @@ export const WorkspaceView = memo(function WorkspaceView({
   });
 
   shellActionsRef.current = {
+    pendingWork: () => draftStore.pendingWork(),
+    reading: () => {
+      if (
+        openPanel ||
+        activeRawView ||
+        pendingJump ||
+        highlightMsgId ||
+        highlightAsideMsgId ||
+        (activeWs && !activeLoaded)
+      )
+        return true;
+      const el = messagesContainerRef.current;
+      return !!el && el.scrollHeight - el.clientHeight - el.scrollTop > 24;
+    },
     saveReadingPosition,
     forgetReadingPosition,
-    startJump,
+    dismissSearch,
+    searchJump(wsId, msgId, query) {
+      if (!workspaceIds.has(wsId))
+        return jumpToAside({ asideId: wsId, asideMessageId: msgId }, query);
+      const changed = selectWorkspace(wsId, null);
+      startJump(wsId, msgId, true, { query });
+      return changed;
+    },
     hidePanel,
     hidePanelOnPhone,
   };
@@ -945,6 +1076,7 @@ export const WorkspaceView = memo(function WorkspaceView({
                     </span>
                   );
                 })()}
+                <PreviewChip />
                 <button
                   className="agents-chip"
                   aria-label="Agents and sessions"
@@ -1226,21 +1358,35 @@ export const WorkspaceView = memo(function WorkspaceView({
                                             id={msg.id}
                                             choices={transcriptChoices}
                                           >
-                                            <MessageBoundary messageId={msg.id}>
-                                              {from && from !== activeWs.id ? (
-                                                <TranscriptFiles
-                                                  wsId={workspaceIds.has(from) ? from : null}
-                                                  open={fileOpener}
-                                                >
-                                                  {item}
-                                                </TranscriptFiles>
-                                              ) : (
-                                                item
-                                              )}
-                                            </MessageBoundary>
+                                            <ExcerptSearch
+                                              value={
+                                                searchTarget?.msgId === msg.id &&
+                                                !searchTarget.asideId
+                                                  ? searchTarget.query
+                                                  : undefined
+                                              }
+                                            >
+                                              <MessageBoundary messageId={msg.id}>
+                                                {from && from !== activeWs.id ? (
+                                                  <TranscriptFiles
+                                                    wsId={workspaceIds.has(from) ? from : null}
+                                                    open={fileOpener}
+                                                  >
+                                                    {item}
+                                                  </TranscriptFiles>
+                                                ) : (
+                                                  item
+                                                )}
+                                              </MessageBoundary>
+                                            </ExcerptSearch>
                                             {anchoredAside && (
                                               <AsideCard
                                                 aside={anchoredAside}
+                                                searchTarget={
+                                                  searchTarget?.asideId === anchoredAside.id
+                                                    ? searchTarget
+                                                    : undefined
+                                                }
                                                 isScoped={scopedAsideId === anchoredAside.id}
                                                 expanded={
                                                   scopedAsideId === anchoredAside.id ||
@@ -1283,7 +1429,37 @@ export const WorkspaceView = memo(function WorkspaceView({
                     </div>
                   </div>
 
+                  {search && search.count > 1 && (
+                    <div className="search-stepper tnum" role="group" aria-label="Message matches">
+                      <span aria-live="polite">
+                        {search.index + 1}/{search.count}
+                      </span>
+                      <button
+                        aria-label="Previous match"
+                        title="Previous match"
+                        onClick={() => stepSearch(-1)}
+                      >
+                        <Icon name="up" />
+                      </button>
+                      <button
+                        aria-label="Next match"
+                        title="Next match"
+                        onClick={() => stepSearch(1)}
+                      >
+                        <Icon name="up" />
+                      </button>
+                      <button
+                        aria-label="Dismiss matches"
+                        title="Dismiss matches"
+                        onClick={dismissSearch}
+                      >
+                        <Icon name="close" />
+                      </button>
+                    </div>
+                  )}
                   <ChatComposer
+                    messagesContainerRef={messagesContainerRef}
+                    onNotice={showNotice}
                     workspace={activeWs}
                     draftStore={draftStore}
                     projectSealed={projectSealed}
@@ -1318,7 +1494,8 @@ export const WorkspaceView = memo(function WorkspaceView({
                   <FilesPanelHost
                     activeWsId={activeWsId}
                     project={activeProject}
-                    contentKey={`${files.wsId}:${files.seq}`}
+                    key={explicitOpen}
+                    contentKey={`${fileScope}:${files.wsId}:${files.seq}`}
                     wsId={files.wsId}
                     target={files.ref}
                     onOpen={keepFile}
@@ -1330,7 +1507,7 @@ export const WorkspaceView = memo(function WorkspaceView({
                   <FilesPanelHost
                     activeWsId={activeWsId}
                     project={activeProject}
-                    contentKey={activeWs.id}
+                    contentKey={JSON.stringify([activeWs.id, activeWs.cwd])}
                     wsId={activeWs.id}
                     target={{ path: activeWs.cwd }}
                     changesOnly
@@ -1342,36 +1519,12 @@ export const WorkspaceView = memo(function WorkspaceView({
                 </SidePanel>
               )}
               {openPanel === "stats" && (
-                <SidePanel
+                <SessionContextPanel
                   key={activeWs.id}
-                  title={tr("sessionContext")}
-                  subtitle={activeWs.name}
-                  {...filesChrome}
-                >
-                  <LazyOverlay
-                    loader={sessionContextLoader.loadSessionContext}
-                    contentKey={activeWs.id}
-                    properties={{
-                      workspaceId: activeWs.id,
-                      connected,
-                      agents: activeWs.agents,
-                      maximized: filesChrome.maximized,
-                    }}
-                    loading={
-                      <div className="bp-empty">
-                        <p role="status">{tr("loadingSessionContext")}</p>
-                      </div>
-                    }
-                    error={(retry) => (
-                      <div className="bp-empty">
-                        <p role="alert">{tr("sessionContextLoadFailed")}</p>
-                        <button type="button" className="panel-btn" onClick={retry}>
-                          {tr("retry")}
-                        </button>
-                      </div>
-                    )}
-                  />
-                </SidePanel>
+                  workspace={activeWs}
+                  connected={connected}
+                  chrome={filesChrome}
+                />
               )}
               {openPanel === "settings" && (
                 <SidePanel
@@ -1393,6 +1546,7 @@ export const WorkspaceView = memo(function WorkspaceView({
           </>
         ) : (
           <>
+            <PreviewChip />
             <div className="empty-state">
               {!hasAnyWorkspaces ? tr("noWorkspaces") : tr("selectWorkspace")}
             </div>

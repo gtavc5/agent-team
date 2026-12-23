@@ -22,20 +22,21 @@ export function defaultRoomAgent<T extends RoomAgent>(agents: readonly T[]): T |
   return agents.find((a) => a.isDefault) ?? agents[0] ?? null;
 }
 
-// Mask code without moving offsets or turning a suffix into a new token.
+// Mask code and block quotes without moving offsets or turning a suffix into a new token.
 export function roomProse(text: string): string {
-  if (!/[`~]/.test(text)) return text;
   let fence: { char: string; length: number } | undefined;
   const mask = (code: string) => code.replace(/[^\r\n]/g, "\0");
   return text
     .split("\n")
     .map((line) => {
-      const run = /^(?: {0,3}> ?)* {0,3}(`{3,}|~{3,})(.*)$/.exec(line.trimEnd());
       if (fence) {
-        if (run && run[1][0] === fence.char && run[1].length >= fence.length && !run[2])
+        const close = /^ {0,3}(`{3,}|~{3,})\s*$/.exec(line.trimEnd());
+        if (close && close[1][0] === fence.char && close[1].length >= fence.length)
           fence = undefined;
         return mask(line);
       }
+      if (line.trimStart().startsWith(">")) return mask(line);
+      const run = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line.trimEnd());
       if (!run) return line;
       fence = { char: run[1][0], length: run[1].length };
       return mask(line);
@@ -44,10 +45,10 @@ export function roomProse(text: string): string {
     .replace(/(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)/g, mask);
 }
 
-const roomMention = /(^|\s)@([^\s\0]+)/g;
+const roomMention = /(?<![A-Za-z0-9._%+\-])[@＠]([^\s\0]+)/g;
 
 export function firstMention(text: string): string | undefined {
-  return roomProse(text).matchAll(roomMention).next().value?.[2];
+  return roomProse(text).matchAll(roomMention).next().value?.[1];
 }
 
 export function isAllMention(name: string): boolean {
@@ -61,24 +62,54 @@ export function parseRoomTargets<T extends RoomAgent>(text: string, agents: read
   let singleClean = text;
   let clean = "";
   let offset = 0;
-  for (const token of roomProse(text).matchAll(roomMention)) {
-    const [match, prefix, name] = token;
-    const start = token.index;
-    const end = start + match.length;
+  const prose = roomProse(text);
+  const labels = [...new Set(agents.flatMap((a) => [a.name, a.id]).filter(Boolean))].sort((a, b) =>
+    b.length - a.length,
+  );
+  const opener = /(?<![A-Za-z0-9._%+\-])[@＠]/g;
+  let m: RegExpExecArray | null;
+  while ((m = opener.exec(prose))) {
+    const at = m.index;
+    const nameStart = at + 1;
+    const token = prose.slice(nameStart).match(/^[^\s\0]+/)?.[0] ?? "";
+    if (!token) continue;
+    const lower = token.toLowerCase();
+    const boundary = (len: number) =>
+      !/[A-Za-z0-9_\-/]/.test(token[len] ?? "");
+    let name: string | undefined;
+    let matched: T | undefined;
+    let all = false;
+    for (const alias of ["全体", "all"]) {
+      if (lower.startsWith(alias) && boundary(alias.length)) {
+        all = true;
+        name = token.slice(0, alias.length);
+        break;
+      }
+    }
+    if (name === undefined) {
+      for (const label of labels) {
+        if (!lower.startsWith(label.toLowerCase()) || !boundary(label.length)) continue;
+        matched = agents.find((a) => a.name === label || a.id === label);
+        if (matched) {
+          name = token.slice(0, label.length);
+          break;
+        }
+      }
+    }
+    if (name === undefined) continue;
+    const end = nameStart + name.length;
     if (first === undefined) {
       first = name;
-      singleClean = `${text.slice(0, start)} ${text.slice(end).trimStart()}`.trim();
+      singleClean = `${text.slice(0, at)} ${text.slice(end).trimStart()}`.trim();
     }
-    if (isAllMention(name)) {
-      for (const agent of agents) targets.add(agent);
-    } else {
-      const agent = agents.find((a) => a.name === name || a.id === name);
-      if (!agent) continue;
-      firstExplicit ??= agent;
-      targets.add(agent);
+    if (all) for (const agent of agents) targets.add(agent);
+    else if (matched) {
+      firstExplicit ??= matched;
+      targets.add(matched);
     }
-    clean += text.slice(offset, start + prefix.length);
+    clean += text.slice(offset, at);
     offset = end;
+    opener.lastIndex = end;
   }
   clean = (clean + text.slice(offset)).trim();
   return {

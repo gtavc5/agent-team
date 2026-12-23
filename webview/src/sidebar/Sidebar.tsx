@@ -14,6 +14,7 @@ import {
 } from "./groups";
 import { workspaceStatus, type GroupStatus } from "./workspaceStatus";
 import { Icon } from "../ui/Icon";
+import { isSelectionOverlayActive, isSelectionOverlayTarget } from "../ui/selectionOverlay";
 import { DEFAULT_BRANCH } from "../workspace/agents";
 import { formatRelative } from "../ui/format";
 import { RoleTag } from "../workspace/RoleTag";
@@ -56,6 +57,7 @@ export function UsageFallback({
             type="button"
             className="side-panel-btn bp-close"
             aria-label={tr("close")}
+            title={tr("close")}
             data-dialog-focus
             onClick={onClose}
           >
@@ -165,7 +167,8 @@ function GroupActions({ label, children }: { label?: string; children: ReactNode
   useEffect(() => {
     if (!open) return;
     const outside = (e: PointerEvent) => {
-      if (!root.current?.contains(e.target as Node)) setOpen(false);
+      if (root.current?.contains(e.target as Node) || isSelectionOverlayTarget(e.target)) return;
+      setOpen(false);
     };
     document.addEventListener("pointerdown", outside);
     return () => document.removeEventListener("pointerdown", outside);
@@ -176,13 +179,18 @@ function GroupActions({ label, children }: { label?: string; children: ReactNode
       ref={root}
       onBlur={(e) => {
         // WebKit can blur the trigger without focusing the tapped action.
-        if (e.relatedTarget && !e.currentTarget.contains(e.relatedTarget)) setOpen(false);
+        if (
+          e.relatedTarget &&
+          !e.currentTarget.contains(e.relatedTarget) &&
+          !isSelectionOverlayTarget(e.relatedTarget)
+        )
+          setOpen(false);
       }}
       onClickCapture={(e) => {
-        if (open && e.target !== trigger.current) setOpen(false);
+        if (open && !trigger.current?.contains(e.target as Node)) setOpen(false);
       }}
       onKeyDown={(e) => {
-        if (open && e.key === "Escape") {
+        if (open && e.key === "Escape" && !isSelectionOverlayActive()) {
           e.preventDefault();
           trigger.current?.focus();
           setOpen(false);
@@ -195,6 +203,7 @@ function GroupActions({ label, children }: { label?: string; children: ReactNode
           type="button"
           className="ws-actions-toggle"
           aria-label={`Actions for ${label}`}
+          title={`Actions for ${label}`}
           aria-expanded={open}
           onClick={(e) => {
             e.stopPropagation();
@@ -202,7 +211,7 @@ function GroupActions({ label, children }: { label?: string; children: ReactNode
             setOpen(!open);
           }}
         >
-          ⋯
+          <Icon name="pending" />
         </button>
       )}
       {children}
@@ -256,7 +265,7 @@ export interface SidebarProps {
   searchResults: { query: string; hits: SearchHit[] };
   systemStatus: SystemStatus | null;
   quota?: QuotaState | null;
-  onRefreshQuota?: (force?: boolean, providers?: readonly string[]) => void;
+  onRefreshQuota?: (force?: boolean) => void;
   now?: number;
   onSelect: (wsId: string) => void;
   onDelete: (wsId: string) => void;
@@ -264,7 +273,8 @@ export interface SidebarProps {
   onDeleteProject?: (projectId: string) => void;
   onToggleGroup: (key: string, expanded: boolean) => void;
   onSearch: (q: string) => boolean;
-  onJump: (wsId: string, msgId: string) => void;
+  onJump: (wsId: string, msgId: string, query: string) => void;
+  onSearchClear?: () => void;
   onCreate: () => void;
   onCreateProject?: () => void;
   // Create a workspace in a group's folder (the "+" on the group header).
@@ -290,11 +300,13 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
   const [searchComposing, setSearchComposing] = useState(false);
   const trimmedSearch = searchQuery.trim();
   const searchStarted = useRef(false);
-  const { connected, connectionEpoch, onSearch } = p;
+  const searchInput = useRef<HTMLInputElement>(null);
+  const { connected, connectionEpoch, onSearch, onSearchClear } = p;
   // Defer server search until IME composition settles so preedit letters do not stall the worker.
   useEffect(() => {
     if (searchComposing) return;
     if (!trimmedSearch) {
+      if (searchStarted.current) onSearchClear?.();
       if (searchStarted.current && connected) onSearch("");
       searchStarted.current = false;
       return;
@@ -307,7 +319,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
       }
     }, 80);
     return () => clearTimeout(t);
-  }, [trimmedSearch, searchComposing, connected, connectionEpoch, onSearch]);
+  }, [trimmedSearch, searchComposing, connected, connectionEpoch, onSearch, onSearchClear]);
   const searchHits = p.searchResults.query === trimmedSearch ? p.searchResults.hits : null;
   const deleting = p.workspaces.find((ws) => ws.id === deleteId);
   // A lead takes its project with it; one whose project is unknown (its
@@ -321,6 +333,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
       <button
         type="button"
         className="task-delete"
+        aria-label={project ? tr("deleteProject") : tr("deleteSession")}
         title={project ? tr("deleteProject") : tr("deleteSession")}
         onClick={(e) => {
           e.stopPropagation();
@@ -353,19 +366,30 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
     }
   }, [groups, p.activeWsId, now]);
   const archived = archivedWorkspaces(p.workspaces, p.projects);
-  const [archivedOpen, setArchivedOpen] = useState(false);
-  const activeIsArchived = archived.some((w) => w.id === p.activeWsId);
-  const showArchived = archivedOpen || activeIsArchived;
   const live = groups.filter((g) => !g.project?.archivedAt);
   const shelved = groups.filter((g) => g.project?.archivedAt);
-  const [shelfOpen, setShelfOpen] = useState(false);
-  const showShelf =
-    shelfOpen ||
-    shelved.some((g) => [...g.workspaces, ...g.archived].some((w) => w.id === p.activeWsId));
-  // The project whose name is being edited.
   const [renaming, setRenaming] = useState<string | null>(null);
-  // Groups whose archived sessions are unfolded.
   const [openArchives, setOpenArchives] = useState<ReadonlySet<string>>(new Set());
+  const activeIsArchived = archived.some((w) => w.id === p.activeWsId);
+  const activeOnShelf = shelved.some((g) =>
+    [...g.workspaces, ...g.archived].some((w) => w.id === p.activeWsId),
+  );
+  const activeArchive = groups.find((g) =>
+    g.archived.some((w) => w.id === p.activeWsId && w.projectLink?.role !== "lead"),
+  )?.key;
+  // Reveal on entry, without overriding a later fold on workspace updates.
+  useLayoutEffect(() => {
+    if (!activeIsArchived && !activeOnShelf && !activeArchive) return;
+    setOpenArchives((prev) => {
+      const next = new Set(prev);
+      if (activeIsArchived) next.add("sessions");
+      if (activeOnShelf) next.add("projects");
+      if (activeArchive) next.add(activeArchive);
+      return next;
+    });
+  }, [p.activeWsId, activeIsArchived, activeOnShelf, activeArchive]);
+  const showArchived = openArchives.has("sessions");
+  const showShelf = openArchives.has("projects");
   const toggleArchive = (key: string) => {
     setOpenArchives((prev) => {
       const next = new Set(prev);
@@ -453,7 +477,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
 
   // A group's archived sessions, folded until asked for (or one is open).
   const archiveList = (g: WorkspaceGroup, list: Workspace[]) => {
-    const open = openArchives.has(g.key) || list.some((w) => w.id === p.activeWsId);
+    const open = openArchives.has(g.key);
     return (
       <>
         <div
@@ -544,6 +568,9 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
               aria-label={
                 expanded ? tr("foldGroup", { name: g.label }) : tr("unfoldGroup", { name: g.label })
               }
+              title={
+                expanded ? tr("foldGroup", { name: g.label }) : tr("unfoldGroup", { name: g.label })
+              }
               aria-expanded={expanded}
               onClick={(e) => {
                 e.stopPropagation();
@@ -627,6 +654,9 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
                 <button
                   type="button"
                   className="ws-group-add"
+                  aria-label={
+                    g.project ? `New session in ${g.project.name}` : `New workspace in ${g.key}`
+                  }
                   title={
                     g.project
                       ? tr("newSessionIn", { name: g.project.name })
@@ -693,9 +723,16 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
         onReplayDemo={p.onReplayDemo}
         onDebugSnapshot={p.onDebugSnapshot}
       >
-        <div className="search-bar">
+        <div
+          className="search-bar"
+          onClick={(e) => {
+            if ((e.target as Element).closest("button, input")) return;
+            searchInput.current?.focus();
+          }}
+        >
           <Icon name="search" />
           <input
+            ref={searchInput}
             type="text"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
@@ -709,8 +746,10 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
           />
           {searchQuery && (
             <button
+              type="button"
               className="search-clear"
               aria-label={tr("clearSearch")}
+              title={tr("clearSearch")}
               onClick={() => {
                 setSearchComposing(false);
                 setSearchQuery("");
@@ -721,7 +760,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
           )}
         </div>
         {trimmedSearch ? (
-          <div className="search-results">
+          <div data-ui-busy="overlay" className="search-results">
             {searchHits === null ? (
               <div className="search-empty">{tr("searching")}</div>
             ) : searchHits.length === 0 ? (
@@ -731,7 +770,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
                 <div
                   key={`${r.workspaceId}:${r.messageId}:${i}`}
                   className="search-result-item"
-                  onClick={() => p.onJump(r.workspaceId, r.messageId)}
+                  onClick={() => p.onJump(r.workspaceId, r.messageId, trimmedSearch)}
                 >
                   <div className="search-result-ws">{r.workspaceName}</div>
                   <div className="search-result-snippet">{r.snippet}</div>
@@ -752,7 +791,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
                   label={tr("archivedProjects")}
                   open={showShelf}
                   count={shelved.length}
-                  onToggle={() => setShelfOpen((v) => !v)}
+                  onToggle={() => toggleArchive("projects")}
                   title={tr("archivedProjectsTitle")}
                 />
                 {showShelf && (
@@ -766,7 +805,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
                   label={tr("archived")}
                   open={showArchived}
                   count={showArchived ? archived.length : undefined}
-                  onToggle={() => setArchivedOpen((v) => !v)}
+                  onToggle={() => toggleArchive("sessions")}
                   title={tr("archivedWorkspacesTitle")}
                 >
                   {showArchived && clearArchived(null, tr("deleteLooseArchivedTitle"))}
@@ -782,6 +821,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
         )}
         {p.quota && (
           <QuotaPanel
+            sidebarOpen={p.sidebarOpen ?? true}
             quota={p.quota}
             refresh={p.onRefreshQuota}
             now={now}

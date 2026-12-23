@@ -70,47 +70,6 @@
 .usage-mini-stack {
   margin-top: 3px;
 }
-.usage-roll {
-  position: relative;
-  display: inline-flex;
-  align-items: baseline;
-}
-.usage-roll.rolling .usage-roll-text {
-  opacity: 0;
-}
-.usage-roll-overlay {
-  position: absolute;
-  inset: 0;
-  display: inline-flex;
-  align-items: baseline;
-  overflow: hidden;
-  pointer-events: none;
-  user-select: none;
-}
-.usage-roll-col {
-  display: inline-block;
-  height: 1.2em;
-  line-height: 1.2em;
-  overflow: hidden;
-}
-.usage-roll-stack {
-  display: flex;
-  flex-direction: column;
-  animation: usage-roll-in var(--motion-std) var(--ease-out) both;
-}
-.usage-roll-stack > span {
-  display: block;
-  height: 1.2em;
-  line-height: 1.2em;
-}
-@keyframes usage-roll-in {
-  from {
-    transform: translateY(0);
-  }
-  to {
-    transform: translateY(-75%);
-  }
-}
 .usage-chart {
   padding: 14px 18px;
   border-bottom: 1px solid var(--border);
@@ -130,6 +89,7 @@
   align-items: baseline;
   gap: 10px;
   min-width: 0;
+  max-width: 100%;
 }
 .usage-chart-title h3,
 .usage-rank-head h3 {
@@ -142,13 +102,20 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 20px;
+  max-width: 100%;
+  min-width: 0;
+  min-height: 22px;
   padding: 0 7px;
+  border: 1px solid color-mix(in srgb, var(--accent) 36%, var(--border-strong));
   border-radius: var(--radius-xs);
   background: var(--bg-active);
   color: var(--text-strong);
   font-size: var(--fs-tag);
   white-space: nowrap;
+  & .icon {
+    width: 11px;
+    height: 11px;
+  }
 }
 .usage-spot-chip:hover {
   background: var(--bg-hover-strong);
@@ -172,23 +139,39 @@
 .usage-legend li {
   display: flex;
   align-items: center;
-  min-width: 0;
+  flex: none;
 }
 .usage-legend-btn {
   display: inline-flex;
   align-items: center;
+  max-width: 100%;
+  min-width: 0;
   gap: 5px;
   padding: 1px 4px;
   border-radius: var(--radius-xs);
   white-space: nowrap;
+  & .icon {
+    width: 11px;
+    height: 11px;
+  }
+}
+button.usage-legend-btn {
+  min-height: 22px;
+  padding: 1px 6px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-tertiary);
+  color: var(--text-primary);
 }
 button.usage-legend-btn:hover,
 .usage-rank-row:not(:disabled):hover {
   background: var(--bg-hover);
+  border-color: var(--text-muted);
 }
+button.usage-legend-btn[aria-pressed="true"],
 .usage-legend-btn.active {
-  background: var(--bg-active);
-  color: var(--text-strong);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border-strong));
   font-weight: 600;
 }
 .usage-legend-btn.dimmed {
@@ -441,6 +424,9 @@ button.usage-legend-btn:hover,
   font-weight: 600;
   color: var(--text-strong);
   min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .usage-rank-tag {
   flex: none;
@@ -448,18 +434,34 @@ button.usage-legend-btn:hover,
   color: var(--text-muted);
 }
 .usage-rank-clear {
+  display: inline-flex;
+  align-items: center;
   flex: none;
   color: var(--accent-text);
   font-weight: 700;
+  & .icon {
+    width: 12px;
+    height: 12px;
+  }
 }
 .usage-rank-jump {
+  display: inline-flex;
+  align-items: center;
   flex: none;
-  font-size: var(--fs-tag);
   color: var(--accent-text);
   opacity: 0;
+  & .icon {
+    width: 12px;
+    height: 12px;
+  }
 }
 .usage-rank-row:not(:disabled):hover .usage-rank-jump {
   opacity: 1;
+}
+@media (hover: none) {
+  .usage-rank-jump {
+    opacity: 0.8;
+  }
 }
 .usage-rank-num {
   text-align: right;
@@ -491,10 +493,18 @@ button.usage-legend-btn:hover,
 }
 @media (prefers-reduced-motion: reduce) {
   .usage-col,
-  .usage-col-morph,
-  .usage-roll-stack {
+  .usage-col-morph {
     transition: none !important;
     animation: none !important;
+  }
+}
+@media (max-width: 960px), (max-height: 500px) {
+  .usage-rank-split {
+    grid-template-columns: 1fr;
+  }
+  .usage-rank-pane + .usage-rank-pane {
+    border-left: 0;
+    border-top: 1px solid var(--border);
   }
 }
 @media (max-width: 768px), (max-height: 500px) {
@@ -516,18 +526,20 @@ button.usage-legend-btn:hover,
   .usage-chart-title {
     gap: 4px 8px;
   }
+  .usage-spot-chip,
+  button.usage-legend-btn {
+    min-height: 32px;
+  }
   .usage-legend {
     flex-wrap: wrap;
     overflow-x: visible;
     min-height: 0;
     gap: 4px 10px;
-  }
-  .usage-rank-split {
-    grid-template-columns: 1fr;
-  }
-  .usage-rank-pane + .usage-rank-pane {
-    border-left: 0;
-    border-top: 1px solid var(--border);
+    & li {
+      flex: 0 1 auto;
+      max-width: 100%;
+      min-width: 0;
+    }
   }
   .usage-rank-columns,
   .usage-rank-row {

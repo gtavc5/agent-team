@@ -209,7 +209,8 @@ describe("picked quote", () => {
 
       vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:source-draft");
       typeDraft("Source draft");
-      fireEvent.click(document.querySelector(".btn-attach")!);
+      fireEvent.keyDown(screen.getByRole("button", { name: "Selection mode" }), { key: "ArrowUp" });
+      fireEvent.click(screen.getByRole("button", { name: "Attach files" }));
       fireEvent.change(document.querySelector('input[type="file"]')!, {
         target: { files: [new File(["image"], "source.png", { type: "image/png" })] },
       });
@@ -328,7 +329,7 @@ describe("queued message draft restore", () => {
     await pressEnter();
     expect(lastSend(sock)).toMatchObject({ content: "ordinary", target: lock.id });
   });
-  it.each(["Keep button", "Escape from badge", "Escape from document"])(
+  it.each(["Keep button", "Escape from badge"])(
     "closes the conflict without losing the queue, draft or focus (%s)",
     (action) => {
       const { sock } = boot();
@@ -349,7 +350,7 @@ describe("queued message draft restore", () => {
         fireEvent.click(
           document.querySelector('.queued-cancel[title="Keep queued message and composer draft"]')!,
         );
-      else fireEvent.keyDown(action === "Escape from badge" ? badge : document, { key: "Escape" });
+      else fireEvent.keyDown(badge, { key: "Escape" });
       expectDisclosure(false);
       expect(document.activeElement).toBe(removeButton());
       expectCancels(sock, 0);

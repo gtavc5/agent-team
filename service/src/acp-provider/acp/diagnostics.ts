@@ -19,7 +19,6 @@ export type AcpOperation =
   | "session/fork"
   | "session/load"
   | "session/resume"
-  | "session/set_model"
   | "session/set_mode"
   | "session/set_config_option"
   | "session/prompt";

@@ -18,15 +18,17 @@ function MobileMenuButtonView({
 }) {
   const tr = useWorkspaceT();
   const attentionText = describeAttention(attention, "background session");
+  const label = tr(expanded ? "closeWorkspaceMenu" : "openWorkspaceMenu", {
+    attention: attentionText,
+  });
   return (
     <button
       type="button"
       className={`mobile-menu-btn${compact ? " compact" : ""}`}
       aria-controls="workspace-sidebar"
       aria-expanded={expanded}
-      aria-label={tr(expanded ? "closeWorkspaceMenu" : "openWorkspaceMenu", {
-        attention: attentionText,
-      })}
+      aria-label={label}
+      title={label}
       onClick={onClick}
     >
       <Icon name="sidebar" />
@@ -38,7 +40,7 @@ function MobileMenuButtonView({
           className={`attention-badge${attention.failed || attention.missed ? " attention-badge-failed" : attention.yourTurn > 0 ? " attention-badge-your-turn" : ""}`}
           aria-hidden="true"
         >
-          {attention.count}
+          {attention.count > 99 ? "99+" : attention.count}
         </span>
       )}
     </button>

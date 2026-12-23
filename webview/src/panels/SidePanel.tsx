@@ -29,6 +29,10 @@ export function panelWidth(kind: "list" | "wide", width: number | null) {
   return `clamp(${PANEL_MIN_WIDTH}px, ${preferred}, 100% - ${MIN_CHAT_WIDTH}px - 2 * var(--float-inset))`;
 }
 
+export function PanelSpinner({ label }: { label: string }) {
+  return <span className="spinner panel-spinner" role="status" aria-label={label} />;
+}
+
 export function SidePanel({
   title,
   subtitle,
@@ -139,6 +143,7 @@ export function SidePanel({
           <button
             className="side-panel-btn side-panel-max"
             aria-pressed={maximized}
+            aria-label={maximized ? t("panelRestoreTitle") : t("panelMaximizeTitle")}
             title={maximized ? t("panelRestoreTitle") : t("panelMaximizeTitle")}
             onClick={onMaximize}
           >
@@ -159,6 +164,7 @@ export function SidePanel({
           <button
             className="side-panel-btn side-panel-close"
             aria-label={t("panelCloseLabel", { title })}
+            title={t("panelCloseLabel", { title })}
             onClick={onClose}
           >
             <Icon name="close" />

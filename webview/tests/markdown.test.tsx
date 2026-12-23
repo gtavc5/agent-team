@@ -1,6 +1,9 @@
-import { fireEvent, render } from "@testing-library/react";
+import { act, fireEvent, render } from "@testing-library/react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, expect, it, vi } from "vitest";
+import { fenceKind } from "../src/domain/documentTypes";
+import { MAX_MD_BLOCK_CHARS, planSource } from "../src/ui/planSource";
+import { selectionToMarkdown } from "../src/ui/clipboard";
 import { FileOpenContext } from "../src/ui/fileRef";
 import { InlineMd, loadMath, MdBlock, StreamingMdBlock } from "../src/chat/markdown";
 import { EventItem } from "../src/chat/messages";
@@ -8,7 +11,57 @@ import { agent } from "./helpers/fixtures";
 
 afterEach(() => vi.unstubAllGlobals());
 
+it("classifies fences independently of casing, without promoting SVG", () => {
+  expect(
+    ["HTM", "html", "md", "MDX", "markdown", "mermaid", "DOT", "graphviz", "svg", undefined].map(
+      fenceKind,
+    ),
+  ).toEqual([
+    "html",
+    "html",
+    "markdown",
+    "markdown",
+    "markdown",
+    "diagram",
+    "diagram",
+    "diagram",
+    "text",
+    "text",
+  ]);
+});
+
+it("keeps the shared inline limit and marks only unmatched oversized fences incomplete", () => {
+  const open = "~~~~html\n".padEnd(MAX_MD_BLOCK_CHARS - 5, "x");
+  expect(planSource(open + "\n~~~~").raws).toHaveLength(0);
+  const large = open + "x\n";
+  expect(planSource(large + "~~~~").raws[0].unclosed).toBeFalsy();
+  expect(planSource(large + "````").raws[0]).toMatchObject({ language: "html", unclosed: true });
+  const { getByText } = render(
+    <StreamingMdBlock excerpt>{large + "x".repeat(20)}</StreamingMdBlock>,
+  );
+  expect(getByText(/Preview HTML .*streaming/)).toBeTruthy();
+});
+
 const payload = JSON.stringify({ report: "x".repeat(30 * 1024) });
+
+it("keeps selected source intact while highlighting and leaves unknown languages plain", async () => {
+  const { container } = render(
+    <MdBlock>{"```cpp\nint x = 0;\n```\n\n```unknown\nx = 1\n```"}</MdBlock>,
+  );
+  const code = () => container.querySelectorAll("pre code");
+  const selection = window.getSelection()!;
+  const first = document.createTreeWalker(code()[0], NodeFilter.SHOW_TEXT).nextNode()!;
+  selection.setBaseAndExtent(first, 0, first, 3);
+  await act(() => vi.dynamicImportSettled());
+  expect(selection.toString()).toBe("int");
+  selection.removeAllRanges();
+  await expect.poll(() => code()[0].childElementCount).toBeGreaterThan(0);
+  expect(selectionToMarkdown(container.querySelector("pre")!.outerHTML)).toBe(
+    "```cpp\nint x = 0;\n```",
+  );
+  expect(code()[1].childElementCount).toBe(0);
+  expect(code()[1].textContent).toBe("x = 1\n");
+});
 
 it.each([
   ["MdBlock", MdBlock],
@@ -42,24 +95,6 @@ it("keeps an oversized worker report's Finished prefix before its placeholder", 
   const block = container.querySelector(".code-block")!;
   expect(prefix.parentElement?.nextElementSibling).toBe(block);
   expect(block.querySelector("code")?.textContent).toBe(payload);
-});
-
-it("keeps existing DOM mounted when a streaming block crosses 24 KB", () => {
-  const view = render(
-    <StreamingMdBlock
-      excerpt
-    >{`<details open><summary>Report</summary>\n\nshort\n\n</details>`}</StreamingMdBlock>,
-  );
-  const details = view.container.querySelector("details")!;
-  view.rerender(
-    <StreamingMdBlock
-      excerpt
-    >{`<details open><summary>Report</summary>\n\n${payload}\n\n</details>`}</StreamingMdBlock>,
-  );
-  expect(view.container.querySelector("details")).toBe(details);
-  expect(details.open).toBe(true);
-  expect(view.container.querySelector("button.raw-excerpt-btn")).toBeNull();
-  expect(view.container.querySelector("span.raw-excerpt-btn")?.textContent).toContain("streaming");
 });
 
 it("isolates external navigation and only opens a file reference through the workspace", () => {
@@ -130,16 +165,6 @@ it("resolves escaped reference labels across streamed blocks", () => {
     <StreamingMdBlock>{"See [docs][a\\]b].\n\n[a\\]b]: https://example.test"}</StreamingMdBlock>,
   );
   expect(getByRole("link", { name: "docs" }).getAttribute("href")).toBe("https://example.test");
-});
-
-it("highlights supported code without interpreting an unknown language", () => {
-  const { container } = render(
-    <MdBlock>{"```cpp\nint x = 0;\n```\n\n```unknown\nx = 1\n```"}</MdBlock>,
-  );
-  const [known, unknown] = container.querySelectorAll("pre code");
-  expect(known.querySelector(".hljs-type, .hljs-keyword")).not.toBeNull();
-  expect(unknown.childElementCount).toBe(0);
-  expect(unknown.textContent).toBe("x = 1\n");
 });
 
 it("preserves CJK emphasis and separates bare URLs at punctuation, not explicit URLs", () => {

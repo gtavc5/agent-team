@@ -1,19 +1,18 @@
+import { SegmentedControl } from "../ui/SegmentedControl";
 import type { FileRoot } from "./fileRoots";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useState, useRef, type ReactNode } from "react";
 import { CopyButton } from "../ui/CopyButton";
-import { ImagePathContext, MdBlock } from "../chat/markdown";
-import {
-  FileOpenContext,
-  splitFileRef,
-  WIN_DRIVE,
-  workspaceRawUrl,
-  type FileRef,
-} from "../ui/fileRef";
+import { DocumentReader, ReaderActions } from "../documents/DocumentReader";
+import { useDocumentNavigation } from "../documents/useDocumentNavigation";
+import type { ReaderTarget } from "../domain/documentTypes";
+
+import { WIN_DRIVE, workspaceRawUrl, type FileRef } from "../ui/fileRef";
 import { formatSize, utf8Length } from "../ui/format";
-import { CodeView, languageFor } from "./CodeView";
+import { languageFor } from "../documents/CodeView";
 import { FileIcon } from "./FileIcon";
+import { PanelSpinner } from "./SidePanel";
 import { tPanel, usePanelT } from "../ui/i18n/panels";
-import { readFileJson, type FileResponse, type FileView } from "./fileJson";
+import { useFileJson, type FileResponse, type FileView } from "./fileJson";
 import { Icon } from "../ui/Icon";
 import { CopyImageButton, ImagePreview, useImagePreview } from "./ImagePreview";
 import {
@@ -23,18 +22,16 @@ import {
   DiffView,
   type ChangedFile,
   type Changes,
+  type LocalChanges,
+  type LocalScope,
+  scopes,
   type FileDiff,
 } from "./ChangesView";
 
 type Fetched<T> = FileResponse<T> | { loading: true };
 
-function fetchJson<T>(url: string, done: (r: Fetched<T>) => void) {
-  done({ loading: true });
-  return readFileJson(url, done);
-}
-
 function renderFetched<T>(state: Fetched<T>, render: (value: T) => ReactNode) {
-  if ("loading" in state) return <div className="file-note">{tPanel("loading")}</div>;
+  if ("loading" in state) return <PanelSpinner label={tPanel("loadingChanges")} />;
   if ("error" in state) return <div className="file-note file-error">{state.error}</div>;
   return render(state.value);
 }
@@ -134,6 +131,8 @@ export function FilesPanel({
   roots,
   onOpen,
   changesOnly,
+  initialMode,
+  onModeChange,
   openFile,
 }: {
   wsId: string;
@@ -143,18 +142,28 @@ export function FilesPanel({
   onOpen?: (ref: FileRef) => void;
   // Only the changes of `target`'s folder, a changed file opened elsewhere.
   changesOnly?: boolean;
+  initialMode?: "branch" | "local";
+  onModeChange?: (mode: undefined | "branch" | "local") => void;
   openFile?: (path: string) => void;
 }) {
   const t = usePanelT();
-  const [ref, setRef] = useState(target);
-  const [load, setLoad] = useState<Fetched<FileView>>({ loading: true });
-  // A line to show is a line of the source, not of the rendered page.
-  const [source, setSource] = useState(!!target.line);
-  // The branch's changes, and the one whose diff is shown.
-  const [changesOn, setChangesOn] = useState(!!changesOnly);
-  const [changes, setChanges] = useState<Fetched<Changes>>({ loading: true });
-  const [changed, setChanged] = useState<ChangedFile | null>(null);
-  const [diff, setDiff] = useState<Fetched<FileDiff>>({ loading: true });
+  const nav = useDocumentNavigation(target);
+  const ref = nav.current.target;
+  const last = useRef(ref);
+  useEffect(() => {
+    if (last.current !== ref) {
+      last.current = ref;
+      onOpen?.(ref);
+    }
+  }, [ref, onOpen]);
+  const [mode, setMode] = useState(initialMode ?? (changesOnly ? "branch" : undefined));
+  const changesOn = !!mode;
+  const [changed, setChanged] = useState<(ChangedFile & { scope?: LocalScope }) | null>(null);
+  const switchMode = (next: typeof mode) => {
+    setMode(next);
+    onModeChange?.(next);
+    setChanged(null);
+  };
   const [folded, setFolded] = useState<ReadonlySet<string>>(new Set());
   const fold = (folder: string) =>
     setFolded((c) => {
@@ -163,27 +172,17 @@ export function FilesPanel({
       return next;
     });
   const literal = ref.literalPath ? "&literal=1" : "";
-  useEffect(() => {
-    if (changesOnly) return;
-    const query = `ws=${encodeURIComponent(wsId)}&path=${encodeURIComponent(ref.path)}${literal}`;
-    return fetchJson<FileView>(`api/file?${query}`, setLoad);
-  }, [wsId, ref.path, ref.literalPath, changesOnly, literal]);
-
+  const url = `api/file?ws=${encodeURIComponent(wsId)}&path=${encodeURIComponent(ref.path)}${literal}`;
+  const load: Fetched<FileView> = useFileJson(changesOnly ? null : url, nav.revision) ?? {
+    loading: true,
+  };
   const view = "value" in load ? load.value : null;
   const path = view?.path ?? ("path" in load && load.path ? load.path : ref.path);
   const rawUrl = (p: string) => workspaceRawUrl(wsId, p, ref.literalPath);
   const raw = rawUrl(path);
   const filename = path.split(/[\\/]/).pop() || path;
   const image = useImagePreview(raw, !changesOn && view?.kind === "image" ? view.size : null);
-  const isMarkdown = view?.kind === "text" && languageFor(path) === "markdown";
-  const go = (next: FileRef) => {
-    if (next.path !== ref.path || Boolean(next.literalPath) !== Boolean(ref.literalPath)) {
-      setLoad({ loading: true });
-    }
-    setSource(!!next.line);
-    setRef(next);
-    onOpen?.(next);
-  };
+  const go = nav.navigate;
   const open = (p: string) => go({ path: p });
   // A note reads paths as the board does: notes/... in the project's notes,
   // ./ and ../ from the note, the rest from the session's folder.
@@ -199,13 +198,11 @@ export function FilesPanel({
     // A literal preview keeps '..' for the filesystem to walk across symlinks.
     return rawUrl(literal ? `${dir.replace(/[\\/]+$/, "")}/${p}` : resolveFrom(dir, p));
   };
-  const openRef = (r: string) => {
-    const parsed = splitFileRef(r);
+  const openRef = (parsed: ReaderTarget) =>
     go({
       ...parsed,
       path: view?.ref ? noteRef(parsed.path) : resolveFrom(parentOf(path), parsed.path),
     });
-  };
   // Worktrees usually live inside the repository: the deepest folder wins.
   const norm = normPath(path);
   const root = roots
@@ -218,20 +215,29 @@ export function FilesPanel({
       undefined,
     );
 
-  const dir = root?.path ?? ".";
+  const dir = changesOnly ? target.path : (root?.path ?? ".");
   const repo = `ws=${encodeURIComponent(wsId)}&dir=${encodeURIComponent(dir)}`;
-  useEffect(
-    () => (changesOn ? fetchJson<Changes>(`api/diff?${repo}`, setChanges) : undefined),
-    [changesOn, repo],
-  );
-  const against = "value" in changes ? changes.value.against : null;
-  useEffect(() => {
-    if (!changed || !against) return;
-    const q = new URLSearchParams({ path: changed.path, against });
+  const changes: Fetched<Changes | LocalChanges> = useFileJson<Changes | LocalChanges>(
+    changesOn ? `api/diff?${repo}${mode === "local" ? "&mode=local" : ""}` : null,
+    0,
+  ) ?? { loading: true };
+  const list = "value" in changes ? changes.value : null;
+  const q = new URLSearchParams();
+  if (changed) {
+    q.set("path", changed.path);
     if (changed.oldPath) q.set("old", changed.oldPath);
-    if (changed.status === "untracked") q.set("untracked", "1");
-    return fetchJson<FileDiff>(`api/diff/file?${repo}&${q}`, setDiff);
-  }, [changed, against, repo]);
+    if (changed.scope) q.set("scope", changed.scope);
+    else if (list && "against" in list) {
+      q.set("against", list.against);
+      if (changed.status === "untracked") q.set("untracked", "1");
+    }
+  }
+  const diff: Fetched<FileDiff> = useFileJson<FileDiff>(
+    changed && list ? `api/diff/file?${repo}&${q}` : null,
+    0,
+  ) ?? {
+    loading: true,
+  };
   const top = "value" in changes ? changes.value.top : dir;
 
   if (changesOn) {
@@ -241,23 +247,23 @@ export function FilesPanel({
         <div className="fp-bar">
           {(changed || !changesOnly) && (
             <button
-              className="fp-btn fp-up"
+              type="button"
+              className="fp-btn icon-btn fp-up"
               title={changed ? t("allChangesTitle") : t("filesTitle")}
-              onClick={() => (changed ? setChanged(null) : setChangesOn(false))}
+              aria-label={changed ? t("allChangesTitle") : t("filesTitle")}
+              onClick={() => (changed ? setChanged(null) : switchMode(undefined))}
             >
               <Icon name="up" />
             </button>
           )}
           <span className="clip fp-path" title={shown}>
-            <bdi>
-              {changed ? changed.path : changesOnly ? (root?.label ?? top) : t("changesTitle")}
-            </bdi>
+            <bdi>{changed ? changed.path : changesOnly ? (root?.label ?? top) : t("changesTitle")}</bdi>
           </span>
           {changed && (
             <CopyButton
-              className="fp-btn"
+              className="fp-btn icon-btn"
               source={shown}
-              label="Copy path"
+              label={t("copyPathTitle")}
               icon="copyPath"
               text={() => shown}
             />
@@ -265,16 +271,29 @@ export function FilesPanel({
           {changed ? (
             <ChangeCount added={changed.added} removed={changed.removed} />
           ) : (
-            "value" in changes && <ChangeCount {...changeTotals(changes.value.files)} />
+            <>
+              {mode === "branch" && list && "files" in list && (
+                <ChangeCount {...changeTotals(list.files)} />
+              )}
+              <SegmentedControl
+                label={t("compareChanges")}
+                value={mode}
+                options={[
+                  { value: "branch", label: t("scopeBranch") },
+                  { value: "local", label: t("scopeLocal") },
+                ]}
+                onChange={switchMode}
+              />
+            </>
           )}
           {changed && changed.status !== "deleted" && (
             <button
+              type="button"
               className="fp-btn"
               title={t("openFileTitle")}
               onClick={() => {
                 if (changesOnly) return openFile?.(shown);
-                setChangesOn(false);
-                setChanged(null);
+                switchMode(undefined);
                 open(shown);
               }}
             >
@@ -283,25 +302,63 @@ export function FilesPanel({
           )}
           {!changesOnly && (
             <button
-              className="fp-btn fp-toggle on"
+              type="button"
+              className="fp-btn icon-btn fp-toggle on"
               title={t("backToFilesTitle")}
+              aria-label={t("backToFilesTitle")}
               aria-pressed="true"
-              onClick={() => {
-                setChangesOn(false);
-                setChanged(null);
-              }}
+              onClick={() => switchMode(undefined)}
             >
               <Icon name="changes" />
             </button>
           )}
         </div>
-        <div className="fp-body">
+        <div className="fp-body" aria-busy={"loading" in (changed ? diff : changes)}>
           {changed
             ? renderFetched(diff, (value) => (
                 <DiffView diff={value} lang={languageFor(changed.path)} />
               ))
             : renderFetched(changes, (value) => (
-                <ChangesList changes={value} open={setChanged} closed={folded} toggle={fold} />
+                <>
+                  {"files" in value ? (
+                    <ChangesList
+                      files={value.files}
+                      title={
+                        value.base ? (
+                          <>
+                            {t("changesAgainstPrefix")}
+                            <span className="changes-base">{value.base}</span>
+                          </>
+                        ) : (
+                          t("changesNotCommitted")
+                        )
+                      }
+                      open={setChanged}
+                      closed={folded}
+                      toggle={fold}
+                    />
+                  ) : scopes.some((scope) => value[scope].length) ? (
+                    scopes.map(
+                      (scope) =>
+                        value[scope].length > 0 && (
+                          <ChangesList
+                            key={scope}
+                            scope={scope}
+                            files={value[scope]}
+                            title={t(scope === "staged" ? "scopeStaged" : scope === "unstaged" ? "scopeUnstaged" : "scopeUntracked")}
+                            open={(file) => setChanged({ ...file, scope })}
+                            closed={folded}
+                            toggle={fold}
+                          />
+                        ),
+                    )
+                  ) : (
+                    <div className="file-note">{t("noLocalChanges")}</div>
+                  )}
+                  {value.truncated && (
+                    <div className="file-note">{t("changesTruncated")}</div>
+                  )}
+                </>
               ))}
         </div>
       </div>
@@ -314,8 +371,10 @@ export function FilesPanel({
       <div className="fp-bar fp-file-bar">
         <div className="fp-location">
           <button
-            className="fp-btn fp-up"
+            type="button"
+            className="fp-btn icon-btn fp-up"
             title={t("parentFolderTitle")}
+            aria-label={t("parentFolderTitle")}
             onClick={() => open(parentOf(path))}
           >
             <Icon name="parent" />
@@ -340,68 +399,75 @@ export function FilesPanel({
           </span>
         </div>
         <div className="fp-actions">
-          {isMarkdown && (
-            <button className="fp-btn" onClick={() => setSource((v) => !v)}>
-              {source ? t("markdownPreview") : t("markdownSource")}
+          <ReaderActions nav={nav} path={view?.kind === "text" ? path : undefined} />
+          <div className="fp-group">
+            <CopyButton
+              className="fp-btn icon-btn"
+              source={path}
+              label={t("copyPathTitle")}
+              icon="copyPath"
+              text={() => path}
+            />
+          </div>
+        </div>
+        <div className="fp-actions">
+          {(view?.kind === "image" || canDownload) && (
+            <div className="fp-group">
+              {view?.kind === "image" && <CopyImageButton key={raw} raw={raw} preview={image} />}
+              {canDownload && (
+                <>
+                  <a
+                    className="fp-btn icon-btn"
+                    href={raw + "&download=1"}
+                    download={filename}
+                    title={t("downloadFile")}
+                    aria-label={t("downloadFile")}
+                  >
+                    <Icon name="download" />
+                  </a>
+                  <a
+                    className="fp-btn icon-btn"
+                    href={raw}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    title={t("rawFileTitle")}
+                    aria-label={t("rawFile")}
+                  >
+                    <Icon name="external" />
+                  </a>
+                </>
+              )}
+            </div>
+          )}
+          <div className="fp-group">
+            <button
+              type="button"
+              className="fp-btn icon-btn fp-toggle"
+              title={t("changesAgainstBaseTitle")}
+              aria-label={t("changesAgainstBaseTitle")}
+              aria-pressed="false"
+              onClick={() => switchMode("branch")}
+            >
+              <Icon name="changes" />
             </button>
-          )}
-          <CopyButton
-            className="fp-btn"
-            source={path}
-            label={t("copyPathTitle")}
-            icon="copyPath"
-            text={() => path}
-          />
-          {view?.kind === "image" && <CopyImageButton key={raw} raw={raw} preview={image} />}
-          {canDownload && (
-            <>
-              <a
-                className="fp-btn"
-                href={raw + "&download=1"}
-                download={filename}
-                title={t("downloadFile")}
-                aria-label={t("downloadFile")}
-              >
-                <Icon name="download" />
-              </a>
-              <a
-                className="fp-btn"
-                href={raw}
-                target="_blank"
-                rel="noopener noreferrer"
-                title={t("rawFileTitle")}
-                aria-label={t("rawFile")}
-              >
-                <Icon name="external" />
-              </a>
-            </>
-          )}
-          <button
-            className="fp-btn fp-toggle"
-            title={t("changesAgainstBaseTitle")}
-            aria-pressed="false"
-            onClick={() => setChangesOn(true)}
-          >
-            <Icon name="changes" />
-          </button>
+          </div>
         </div>
       </div>
       <div className="fp-body">
-        {"loading" in load && <div className="file-note">{t("loading")}</div>}
+        {"loading" in load && <PanelSpinner label={t("loadingFile")} />}
         {"error" in load && <div className="file-note file-error">{load.error}</div>}
         {view?.kind === "dir" && <DirView view={view} open={open} />}
-        {view?.kind === "text" &&
-          (isMarkdown && !source ? (
-            <div className="file-markdown message-content">
-              <FileOpenContext.Provider value={openRef}>
-                <ImagePathContext.Provider value={resolveImage}>
-                  <MdBlock>{view.content}</MdBlock>
-                </ImagePathContext.Provider>
-              </FileOpenContext.Provider>
-            </div>
-          ) : (
-            <CodeView content={view.content} lang={languageFor(path)} target={ref} />
-          ))}
+        {view?.kind === "text" && (
+          <DocumentReader
+            key={JSON.stringify([wsId, ref, nav.current.mode])}
+            nav={nav}
+            context={{ kind: "workspace", wsId }}
+            path={path}
+            content={view.content}
+            resolveImage={resolveImage}
+            onNavigate={openRef}
+          />
+        )}
         {view?.kind === "text" && view.truncated && (
           <div className="file-note">
             {t("fileTruncated", {

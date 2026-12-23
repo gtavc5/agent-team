@@ -85,13 +85,21 @@ export function DetailHead({ id, close }: { id: string; close: () => void }) {
   const tr = useProjectT();
   return (
     <div className="bp-detail-head">
-      <button className="bp-back" aria-label={tr("backLabel")} onClick={close}>
-        ‹
+      <button
+        type="button"
+        className="bp-back"
+        aria-label={tr("backLabel")}
+        title={tr("backLabel")}
+        onClick={close}
+      >
+        <Icon name="chevronLeft" />
       </button>
       <span className="clip bp-id">{id}</span>
       <button
+        type="button"
         className="side-panel-btn bp-close bp-detail-close"
         aria-label={tr("closeDetailsLabel")}
+        title={tr("closeDetailsLabel")}
         onClick={close}
       >
         <Icon name="close" />

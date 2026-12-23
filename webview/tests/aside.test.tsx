@@ -821,50 +821,6 @@ describe("Message-anchored Aside", () => {
     expect(asideLoads(next)).toHaveLength(1);
   });
 
-  it("preserves unsent draft text when a failed draft send reconciles into a concurrently created aside", async () => {
-    const laffey = presetAgent("a1", "Laffey", "openai-codex/gpt-5.4");
-    const parent = workspace("w1", { name: "aside-race", agents: [laffey] });
-    const app = bootProjectApp([parent], [], "w1", {
-      ...asideTestConfig(models, true),
-    });
-    app.history("w1", [rMsg("m1", "a1", "Anchor reply", 100)]);
-
-    fireEvent.click(app.container.querySelector("#msg-m1 .btn-aside")!);
-    const perseusRow = Array.from(
-      app.container.querySelectorAll<HTMLButtonElement>(".aside-model-btn"),
-    ).find((el) => el.textContent?.includes("Perseus"))!;
-    fireEvent.click(perseusRow);
-
-    const textarea = app.container.querySelector<HTMLTextAreaElement>(".chat-input")!;
-    fireEvent.change(textarea, { target: { value: "Unsent draft" } });
-    fireEvent.keyDown(textarea, { key: "Enter" });
-
-    const sentReq = app.sock.frames("aside_send").at(-1)!;
-    const createdAside = workspace("aside-1", {
-      agents: [adv("adv1", "Perseus", { avatar: "avatars/Perseus.jpg", model: "claude-opus-5-5" })],
-      aside: makeAsideInfo("w1", "m1"),
-    });
-
-    act(() => {
-      app.recv({ type: "aside_created", aside: createdAside });
-    });
-    await act(async () => {
-      app.recv({
-        type: "aside_result",
-        requestId: sentReq.requestId,
-        ok: false,
-        error: "Rejected",
-      });
-      await Promise.resolve();
-    });
-
-    // Transitions to the expanded live aside and retains the unconfirmed draft.
-    expect(app.container.querySelector(".aside-scope-strip")).not.toBeNull();
-    expect(app.getByRole("button", { name: "Collapse" })).not.toBeNull();
-    expect(app.container.querySelector(".aside-model-popup")).toBeNull();
-    expect(textarea.value).toBe("Unsent draft");
-  });
-
   const recvApp = (a: App, ...fs: unknown[]) =>
     act(async () => {
       for (const f of fs) a.recv(f);
@@ -884,32 +840,23 @@ describe("Message-anchored Aside", () => {
     ok: true,
     asideId: "aside-1",
   });
-  type DraftRetryOpts = AsideBootOpts & {
-    prompt?: string;
-    picks?: RegExp[];
-    forkModel?: string;
-    createdAgents?: AgentInfo[];
-  };
-  const bootDraftRetry = (opts: DraftRetryOpts = {}) => {
-    const { prompt = "Old prompt", picks, forkModel, createdAgents, ...bootOpts } = opts;
-    const parentAgents = bootOpts.parentAgents ?? [adv("a1", "Allen")];
-    const { app } = bootAnchoredAside({
-      ...bootOpts,
-      parentAgents,
-      noAside: true,
-      bootFields: bootOpts.bootFields ?? { ...asideTestConfig(models, true) },
-      history: bootOpts.history ?? [rMsg("m1", parentAgents[0]?.id ?? "a1", "Anchor", 50)],
+  it("draft partial failure toasts, drops fork picks, moves text live, and retries only missed targets ignoring @mentions until ok", async () => {
+    const prompt = "@Laffey Check all?";
+    const app = bootDraftPicker({
+      parentAgents: [presetAgent("al", "Laffey", "claude-sonnet-5-5", { backend: "pi" })],
+      history: [rMsg("m1", "al", "Anchor", 50)],
     });
-    fireEvent.click(app.container.querySelector<HTMLButtonElement>("#msg-m1 .btn-aside")!);
-    for (const pick of picks ?? [/opus 5\.5/i, /sonnet 5\.5/i]) clickButton(app, pick);
-    if (forkModel) fireEvent.click(ctxToggle(app, forkModel)!);
+    for (const pick of [/sonnet 5\.5/i, /opus 5\.5/i, /gemini 4 carbon/i]) clickButton(app, pick);
+    fireEvent.click(ctxToggle(app, "sonnet 5.5")!);
     const textarea = app.container.querySelector<HTMLTextAreaElement>("textarea.chat-input")!;
     fireEvent.change(textarea, { target: { value: prompt } });
     clickButton(app, "Send");
-    const sent = app.sock.frames("aside_send").at(-1)!;
-    const agents = createdAgents ?? [
-      presetAgent("1", "Perseus", "claude-opus-5-5"),
-      presetAgent("2", "Laffey", "claude-sonnet-5-5"),
+    const lastSend = () => app.sock.frames("aside_send").at(-1)!;
+    const sent = lastSend();
+    const agents = [
+      presetAgent("adv-l", "Laffey", "claude-sonnet-5-5"),
+      presetAgent("adv-p", "Perseus", "claude-opus-5-5"),
+      adv("adv-c", "Denia", { avatar: "avatars/Denia.jpg", model: "gemini-4-carbon" }),
     ];
     const createdAside = workspace("aside-1", {
       agents,
@@ -917,33 +864,10 @@ describe("Message-anchored Aside", () => {
       messages: [rMsg("pr1", agents[0].id, "Take", 310)],
       aside: makeAsideInfo("w1", "m1", { turnCount: 2, latestPreview: "Take" }),
     });
-    return {
-      app,
-      textarea,
-      sent,
-      createdAside,
-      recv: (...f: unknown[]) => recvApp(app, ...f),
-      lastSend: () => app.sock.frames("aside_send").at(-1)!,
-    };
-  };
-
-  it("draft partial failure toasts, drops fork picks, moves text live, and retries only missed targets ignoring @mentions until ok", async () => {
-    const prompt = "@Laffey Check all?";
-    const { app, textarea, sent, createdAside, recv, lastSend } = bootDraftRetry({
-      prompt,
-      parentAgents: [presetAgent("al", "Laffey", "claude-sonnet-5-5", { backend: "pi" })],
-      history: [rMsg("m1", "al", "Anchor", 50)],
-      picks: [/sonnet 5\.5/i, /opus 5\.5/i, /gemini 4 carbon/i],
-      forkModel: "sonnet 5.5",
-      createdAgents: [
-        presetAgent("adv-l", "Laffey", "claude-sonnet-5-5"),
-        presetAgent("adv-p", "Perseus", "claude-opus-5-5"),
-        adv("adv-c", "Denia", { avatar: "avatars/Denia.jpg", model: "gemini-4-carbon" }),
-      ],
-    });
     const advisors = sent.advisors as Array<Record<string, unknown>>;
     expect(advisors[0]).toMatchObject({ contextMode: "fork" });
-    await recv(
+    await recvApp(
+      app,
       { type: "aside_created", aside: createdAside },
       partialFrame(sent.requestId, ["adv-p", "adv-c"], "deliver failed"),
     );
@@ -959,7 +883,7 @@ describe("Message-anchored Aside", () => {
       retryTargetsOnly: true,
     });
     expect(retry.advisors).toBeUndefined();
-    await recv(okFrame(retry.requestId));
+    await recvApp(app, okFrame(retry.requestId));
     expect(textarea.value).toBe("");
     fireEvent.change(textarea, { target: { value: "Follow up?" } });
     clickButton(app, "Send");

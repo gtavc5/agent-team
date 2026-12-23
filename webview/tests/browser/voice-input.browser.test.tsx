@@ -1,0 +1,170 @@
+import { cleanup, render } from "@testing-library/react";
+import { afterEach, expect, it, onTestFinished } from "vitest";
+import { page } from "vitest/browser";
+import {
+  captureVoice,
+  voiceRequest,
+  finishVoiceOnSwitch,
+} from "../../src/composer/useVoiceRecorder";
+import { selectVoiceVendor } from "../../src/ui/voice";
+import "../../src/composer/VoiceBar.css";
+import { VoiceSettings } from "../../src/sidebar/VoiceSettings";
+import { trimmedHtml } from "../../src/dev/debugSnapshot";
+import { initFrame } from "../fakeSocket";
+import { agent, workspace } from "../helpers/fixtures";
+import {
+  button,
+  cleanupSocketApp,
+  emulateTouch,
+  get,
+  mountSocketApp,
+  tapCenter,
+} from "../helpers/appBrowserKit";
+import { themedViewport } from "../helpers/browser";
+import "../../src/styles.css";
+
+afterEach(() => {
+  cleanupSocketApp();
+  cleanup();
+});
+
+it("separates local voice keys and excludes them from debug HTML across popover toggles", async () => {
+  await themedViewport(1280, 800, "light");
+  render(<VoiceSettings sidebarOpen />);
+  await button("Voice").click();
+  await expect.element(button("DeepSeek")).toHaveAttribute("aria-pressed", "true");
+  await button("Gemini").click();
+  const key = page.getByLabelText("API key");
+  const secret = crypto.randomUUID();
+  await key.fill(secret);
+  expect(trimmedHtml().includes(secret)).toBe(false);
+  await button("Qwen").click();
+  await expect.element(key).toHaveValue("");
+  await key.fill(crypto.randomUUID());
+  await button("Close voice").click();
+  await expect.element(button("Voice")).toHaveAttribute("aria-expanded", "false");
+  await button("Voice").click();
+  await expect.element(button("Qwen")).toHaveAttribute("aria-pressed", "true");
+  await button("Gemini").click();
+  await expect.element(key).toHaveValue(secret);
+  await button("DeepSeek").click();
+  await expect.element(key).toBeDisabled();
+});
+
+it("encodes a playable draft on room switch, honours the first finish, and releases cancelled or late streams", async () => {
+  const ctx = new AudioContext();
+  const tone = ctx.createOscillator();
+  const open = () => {
+    const audio = ctx.createMediaStreamDestination();
+    audio.channelCount = 1;
+    tone.connect(audio);
+    return audio.stream;
+  };
+  try {
+    tone.start();
+    const control = new AbortController();
+    const stream = open();
+    const meters: (readonly number[])[] = [];
+    const capture = captureVoice(
+      stream,
+      control.signal,
+      "deepseek",
+      (levels) => {
+        meters.push(levels);
+      },
+      () => {},
+    );
+    await expect
+      .poll(() => meters.filter((levels) => levels.some((v) => v > 0)).length)
+      .toBeGreaterThanOrEqual(3);
+    const onset = meters.find((levels) => levels.some((v) => v > 0))!;
+    expect(Math.min(...onset)).toBe(0);
+    expect(Math.max(...onset)).toBeLessThan(1);
+    finishVoiceOnSwitch({ draftKey: "aside:a", finish: capture.finish }, "main");
+    capture.finish("send");
+    const clip = await capture.result;
+    expect(clip.mode).toBe("draft");
+    expect(clip.durationMs).toBeGreaterThan(0);
+    expect(stream.active).toBe(false);
+    const upload = voiceRequest(
+      {
+        ...clip,
+        draftKey: "a",
+        contextWs: "a",
+        vendor: "deepseek",
+        context: "请看这个 Codex 命令",
+      },
+      control.signal,
+      location.href,
+    );
+    expect(upload.headers.get("Content-Type")).toBe(clip.blob.type);
+    expect(upload.headers.has("X-Voice-Context")).toBe(true);
+    const decoded = await ctx.decodeAudioData(await upload.arrayBuffer());
+    expect(decoded.duration).toBeGreaterThan(0);
+
+    const second = open();
+    const pending = captureVoice(
+      second,
+      control.signal,
+      "deepseek",
+      () => {},
+      () => {},
+    );
+    pending.finish("send");
+    control.abort();
+    await expect(pending.result).rejects.toMatchObject({ name: "AbortError" });
+    expect(second.active).toBe(false);
+
+    const late = open();
+    expect(() =>
+      captureVoice(
+        late,
+        control.signal,
+        "deepseek",
+        () => {},
+        () => {},
+      ),
+    ).toThrow();
+    expect(late.active).toBe(false);
+  } finally {
+    tone.stop();
+    await ctx.close();
+  }
+});
+
+it("blurs the active mobile textarea synchronously when tapping Voice input and dismissing an error", async () => {
+  onTestFinished(() => emulateTouch(false));
+  await emulateTouch(true);
+  await themedViewport(390, 844, "light");
+  selectVoiceVendor("qwen");
+  const ws = workspace("ws-voice-mobile", { agents: [agent("a")] });
+  mountSocketApp(ws.id, initFrame([ws]));
+
+  const textarea = get<HTMLTextAreaElement>(".chat-input");
+  const mic = page.getByRole("button", { name: "Voice input", exact: true }).element();
+
+  textarea.focus();
+  expect(document.activeElement).toBe(textarea);
+  let blurredDuringClick = false;
+  let refocused = false;
+  const onRefocus = () => {
+    refocused = true;
+  };
+  const onDocumentClick = () => {
+    blurredDuringClick = document.activeElement !== textarea;
+    textarea.addEventListener("focus", onRefocus);
+  };
+  document.addEventListener("click", onDocumentClick, { once: true });
+
+  await tapCenter(mic, true);
+  expect(blurredDuringClick).toBe(true);
+  expect(document.activeElement).not.toBe(textarea);
+
+  const dismiss = page.getByRole("button", { name: "Dismiss voice error", exact: true });
+  await expect.element(dismiss).toBeVisible();
+  expect(document.activeElement).not.toBe(textarea);
+  await tapCenter(dismiss.element(), true);
+  await expect.element(dismiss).not.toBeInTheDocument();
+  expect(refocused).toBe(false);
+  expect(document.activeElement).not.toBe(textarea);
+});

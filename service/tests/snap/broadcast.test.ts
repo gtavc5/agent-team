@@ -1,6 +1,6 @@
 // Replays Codex and Pi fixtures through the real session and workspace,
 // captures broadcast frames, and folds them with the client's own functions.
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, onTestFinished, vi } from "vitest";
 import type { StreamEvent } from "../../src/session/types";
 import { LocalHost, HostRegistry } from "../../src/session/host";
 import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
@@ -9,6 +9,11 @@ import { summarizeMessages, toWireEvent, wireMessage } from "../../src/workspace
 import { streamEventFrame } from "../../src/server/transcript-wire";
 import { readTracePage } from "../../../shared/subagent-trace";
 import type { ServerWsMessage } from "../../../shared/ws-protocol";
+import { nativeTape, summary } from "./native-tools";
+import { closeHistory, saveWorkspace, saveIndex, loadAll } from "../../src/workspace/state";
+import { PiSession } from "../../src/session/pi";
+import { join } from "node:path";
+import { messageSegments } from "../../../webview/src/chat/messageSegments";
 import { splitEvents } from "../../../webview/src/chat/events";
 import {
   type Backend,
@@ -186,6 +191,101 @@ describe("broadcast parity", () => {
   });
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it("keeps native cards and media warnings identical on the wire and in reopened history", async () => {
+    const { tape, dir } = await nativeTape();
+    const { frames, messages, workspaceState } = await captureBroadcast(
+      "pi",
+      tape,
+      await loadFixture("pi", "antigravity-acp-turn"),
+    );
+    onTestFinished(() => closeHistory(dir));
+    saveWorkspace(dir, { ...workspaceState, messages });
+    saveIndex(dir, [workspaceState.id]);
+    closeHistory(dir);
+    const [reloaded] = loadAll(dir);
+    const reply = reloaded.messages!.at(-1)!;
+    const live = clientFold(
+      frames.slice(
+        0,
+        frames.findIndex((f) => f.type === "message_done" && f.messageId === reply.id),
+      ),
+      "each",
+    ).msgs.at(-1)!;
+    const persisted = clone(reply.events!.map(toWireEvent));
+    // waitingSince clocks are live-only until message_done.
+    expect(clone(live.events!.map(({ waitingSince: _, ...event }) => event))).toEqual(persisted);
+    expect(clone(clientFold(frames, "hidden").msgs.at(-1)!.events)).toEqual(persisted);
+    expect(reply.content).toBe("BeforeAfter");
+    for (const message of [live, summarizeMessages([reply])[0]]) {
+      const { segments } = messageSegments(
+        message.content,
+        message.events!,
+        message.status === "streaming",
+      );
+      expect(segments.map((s) => s.text).filter(Boolean)).toEqual(["BeforeAfter"]);
+    }
+    const cards = reply.events!.filter((e) => e.kind === "tool_use");
+    expect(cards.map((e) => e.toolName)).toEqual([
+      "read",
+      "Write",
+      "Read",
+      "Edit",
+      "WebSearch",
+      "mcp_panel_run",
+    ]);
+    for (const card of cards.slice(1))
+      expect(card).toMatchObject({
+        contentOffset: 6,
+        toolUseId: expect.any(String) as unknown,
+        durationMs: expect.any(Number) as unknown,
+      });
+    expect(cards[1].toolInput?.file_path).toBe(join(dir, "notes.txt"));
+    expect(cards[2].toolInput?.file_path).toBe(join(dir, "book.pdf"));
+    expect(cards[2].toolResult).toContain("2: beta");
+    expect(cards[3].toolInput?.file_path).toBe(join(dir, "notes.txt"));
+    expect(cards[3].content).toMatch(/alpha.*ALPHA.*gamma.*GAMMA/s);
+    expect(cards[4]).toMatchObject({ toolResultIsMarkdown: true, toolResult: summary });
+    expect(cards[5].toolResultIsError).toBe(true);
+    expect(reply.events!.filter((e) => e.kind === "notice")).toMatchObject([
+      { level: "warning", content: expect.stringContaining("/compact") as unknown },
+    ]);
+    const restored = PiSession.fromState(reloaded.agents[0].session);
+    expect(restored.getState().mediaContext).toEqual({ bytes: 20 * 1024 * 1024, files: 2 });
+    restored.resetContext();
+    expect(restored.getState().mediaContext).toBeUndefined();
+  });
+
+  it("resets the media counter on successful Pi compaction", async () => {
+    const { tape } = await nativeTape("compact");
+    const { workspaceState, messages } = await captureBroadcast(
+      "pi",
+      tape,
+      await loadFixture("pi", "antigravity-acp-turn"),
+    );
+    const warnings = messages
+      .at(-1)!
+      .events!.filter((e) => e.kind === "notice" && e.level === "warning");
+    expect(warnings).toHaveLength(2);
+    expect(workspaceState.agents[0].session.mediaContext).toBeUndefined();
+  });
+
+  it("closes a pending native read on abort without counting the file", async () => {
+    const { tape } = await nativeTape("abort");
+    const { messages, workspaceState } = await captureBroadcast(
+      "pi",
+      tape,
+      await loadFixture("pi", "antigravity-acp-turn"),
+    );
+    expect(messages.at(-1)!.events!.find((e) => e.toolName === "Read")).toMatchObject({
+      toolResult: "Interrupted",
+      toolResultIsError: true,
+    });
+    expect(workspaceState.agents[0].session.mediaContext).toEqual({
+      bytes: 12 * 1024 * 1024,
+      files: 1,
+    });
   });
 
   it("opens the reasoning clock on native item start and closes it even with an empty summary", async () => {

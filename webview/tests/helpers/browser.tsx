@@ -19,9 +19,6 @@ export async function themedViewport(width: number, height: number, theme: strin
 export const scrollGap = (scroller: HTMLElement) =>
   scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop;
 
-export const rowOffset = (scroller: HTMLElement, row: HTMLElement) =>
-  row.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
-
 export function scrollTo(scroller: HTMLElement, top: number) {
   scroller.scrollTop = top;
   fireEvent.scroll(scroller);

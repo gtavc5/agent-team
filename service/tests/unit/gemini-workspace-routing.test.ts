@@ -127,7 +127,7 @@ async function exhaustBoth() {
   await advance();
   expect(h.pools.ultraRow().windows).toEqual([{ label: "allowance", usedPct: 100 }]);
   expect(h.session.sent).toEqual(["work", "work"]);
-  expect(h.session.setRoutedModel).toHaveBeenLastCalledWith(acp, "high");
+  expect(h.session.getState().config).toMatchObject({ model: acp, effort: "xhigh" });
   h.session.limit(20000);
   h.session.limit(20000); // duplicate terminal notification
   expect(h.retries.pendingCount).toBe(1);

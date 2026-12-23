@@ -5,6 +5,7 @@ import {
   type ClientWsType,
   type ServerWsMessage,
 } from "../../../shared/ws-protocol";
+import { productionRoot } from "../ui/builds";
 import { configureTelemetry, recordTelemetry } from "../ui/telemetry";
 
 // A parked mobile page can lose its socket without a close event.
@@ -13,12 +14,9 @@ export const HEARTBEAT_MS = 30_000;
 export const RECONNECT_DELAY_MS = 2_000;
 
 export function resolveWsUrl(): string {
-  const loc = window.location;
-  if (loc.port === "5173" || loc.port === "9800") {
-    return `ws://${loc.hostname}:9800`;
-  }
-  const proto = loc.protocol === "https:" ? "wss:" : "ws:";
-  return `${proto}//${loc.host}${loc.pathname}`;
+  const url = new URL(import.meta.env.DEV ? "ws" : ".", productionRoot(location.href));
+  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  return url.href;
 }
 
 type WsTelemetry = { kind: "direct" | "mixed"; action: TelemetryAction } | "caller" | "excluded";

@@ -5,6 +5,9 @@ import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import type { SystemStatus } from "../domain/client";
 import { formatBytes } from "../ui/format";
 import { Icon } from "../ui/Icon";
+import { VoiceSettings } from "./VoiceSettings";
+import { BrowserBridgeStatus } from "./BrowserBridgeStatus";
+import { Previews } from "./Previews";
 import { Appearance } from "./Appearance";
 import { SidebarDisclosure } from "./SidebarDisclosure";
 import { quotaTone } from "./quota";
@@ -238,11 +241,21 @@ export function SidebarDebug({
           {window.yaatTheme && (
             <Appearance controller={window.yaatTheme} sidebarOpen={sidebarOpen} />
           )}
-          <button title={tr("newSession")} onClick={() => onCreate()}>
+          <button
+            type="button"
+            aria-label={tr("newSession")}
+            title={tr("newSession")}
+            onClick={() => onCreate()}
+          >
             <Icon name="plus" />
           </button>
           {onCreateProject && (
-            <button title={tr("newProject")} onClick={onCreateProject}>
+            <button
+              type="button"
+              aria-label={tr("newProject")}
+              title={tr("newProject")}
+              onClick={onCreateProject}
+            >
               <Icon name="newProject" />
             </button>
           )}
@@ -296,20 +309,12 @@ export function SidebarDebug({
             简体中文
           </option>
         </select>
-        {status && (
-          <span
-            key={status.source}
-            className={`sidebar-debug-status${status.tone ? ` sidebar-debug-status-${status.tone}` : ""}`}
-            role="status"
-            title={status.source === "push" ? status.text : undefined}
-            aria-live={status.source === "snapshot" ? "polite" : undefined}
-          >
-            {status.text}
-          </span>
-        )}
+        <Previews sidebarOpen={sidebarOpen} />
+        <VoiceSettings sidebarOpen={sidebarOpen} />
+        <BrowserBridgeStatus connected={connected} sidebarOpen={sidebarOpen} />
         <button
           type="button"
-          className="sidebar-debug-action"
+          className="sidebar-debug-action sidebar-debug-test"
           aria-label={tr("sendTestPush")}
           title={tr("sendTestPush")}
           disabled={!connected || push.testing}
@@ -355,6 +360,17 @@ export function SidebarDebug({
         >
           <Icon name="camera" />
         </button>
+        {status && (
+          <span
+            key={status.source}
+            className={`sidebar-debug-status${status.tone ? ` sidebar-debug-status-${status.tone}` : ""}`}
+            role="status"
+            title={status.source === "push" ? status.text : undefined}
+            aria-live={status.source === "snapshot" ? "polite" : undefined}
+          >
+            {status.text}
+          </span>
+        )}
       </SidebarDisclosure>
       {children}
       {systemStatus && (

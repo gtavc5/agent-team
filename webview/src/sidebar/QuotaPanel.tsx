@@ -1,213 +1,288 @@
-import { useEffect, useId, useState } from "react";
-import type { QuotaState } from "../../../shared/quota";
-import { formatRelative } from "../ui/format";
+import { useEffect, useState, type ReactNode } from "react";
+import type { QuotaRow, QuotaState, QuotaWindow } from "../../../shared/quota";
 import { Icon } from "../ui/Icon";
+import { SidebarPopover } from "./SidebarPopover";
 import { useWorkspaceT } from "../ui/i18n/workspace";
-import { SidebarDisclosure } from "./SidebarDisclosure";
 import {
-  detailWindowLabel,
+  windowLabel,
   formatShortDateTime,
   GOOGLE_AI_ULTRA,
   isQuotaStale,
+  quotaRowLabels,
   quotaAvailabilityLabel,
   quotaReasonLabel,
-  quotaRowLabels,
-  quotaConstraintTone,
-  quotaWaitingHint,
-  selectSummaryWindows,
-  shortWindowLabel,
+  remaining,
+  resetLabel,
 } from "./quota";
+import "./QuotaPanel.css";
+
+function quotaIcon(row: QuotaRow) {
+  switch (row.provider) {
+    case "native-codex":
+    case "openai-codex":
+      return "codex";
+    case "kimi-coding":
+      return "kimi";
+    case GOOGLE_AI_ULTRA:
+      return "google";
+    case "antigravity-acp":
+      if (/gemini/i.test(row.name)) return "gemini";
+      if (/claude/i.test(row.name)) return "claude";
+  }
+}
+
+function WindowValue({
+  window: w,
+  now,
+  badge,
+}: {
+  window: QuotaWindow;
+  now: number;
+  badge?: ReactNode;
+}) {
+  const left = remaining(w.usedPct);
+  return (
+    <span className="quota-value">
+      <b data-tone={left.tone}>{left.text}%</b>
+      {w.resetsAt && (
+        <time dateTime={new Date(w.resetsAt).toISOString()} title={formatShortDateTime(w.resetsAt)}>
+          {resetLabel(windowLabel(w.label), w.resetsAt, now)}
+        </time>
+      )}
+      {badge}
+    </span>
+  );
+}
+
+const ARC = "M6.44 31.9A19 19 0 1 1 37.56 31.9";
 
 export function QuotaPanel({
   quota,
   now,
   refresh,
   connected,
+  sidebarOpen,
 }: {
   quota: QuotaState;
   now: number;
-  refresh?: (force?: boolean, providers?: readonly string[]) => void;
+  refresh?: (force?: boolean) => void;
   connected: boolean;
+  sidebarOpen: boolean;
 }) {
   const tr = useWorkspaceT();
-  const panelId = useId();
+  const [open, setOpen] = useState(false);
   const [clock, setClock] = useState(now);
-  const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
-
   useEffect(() => {
-    if (expanded.size === 0) return;
-    const timer = setInterval(() => setClock(Date.now()), 30_000);
+    if (!open) return;
+    const timer = setInterval(() => setClock(Date.now()), 60000);
     return () => clearInterval(timer);
-  }, [expanded.size]);
-
-  // Clamp against `now` so a fresh prop snapshot never appears older than a lagging local tick.
-  const displayTime = Math.max(now, clock);
+  }, [open]);
+  const time = Math.max(now, clock);
   const labels = quotaRowLabels(quota.rows);
-
-  const toggleRow = (key: string, provider: string) => {
-    const opening = !expanded.has(key);
-    setExpanded((prev) => {
-      const next = new Set(prev);
-      if (!next.delete(key)) next.add(key);
-      return next;
-    });
-    if (opening) setClock(Date.now());
-    if (opening && connected) refresh?.(false, [provider]);
-  };
-
+  const rows = quota.rows.map((row, i) => {
+    const available = row.availability === "available";
+    const statusOnly = row.provider === GOOGLE_AI_ULTRA && !row.windows.length;
+    const status = statusOnly
+      ? available
+        ? tr("quotaReady")
+        : tr("quotaNotAvailable")
+      : row.reason === "waiting for provider setup"
+        ? tr("quotaWaitingProviderSetup")
+        : row.reason
+          ? quotaReasonLabel(row.reason)
+          : available
+            ? tr("quotaNoUsageReported")
+            : quotaAvailabilityLabel(row.availability);
+    const gauge = row.windows.length
+      ? remaining(Math.max(...row.windows.map((w) => w.usedPct)))
+      : null;
+    return {
+      row,
+      label: labels[i],
+      icon: quotaIcon(row),
+      status,
+      gauge,
+      available,
+      key: row.provider + "/" + row.name,
+    };
+  });
   return (
-    <section className="quota-panel system-status-panel tnum" aria-label={tr("quotaUsed")}>
-      <header className="quota-header">
-        <span className="quota-heading">{tr("quotaUsed")}</span>
-        {quota.rows.length === 0 && <span className="quota-detail-meta">{tr("noQuotaData")}</span>}
-        {refresh && (expanded.size > 0 || quota.rows.length === 0) && (
+    <SidebarPopover
+      label={tr("quotaLabel")}
+      sidebarOpen={sidebarOpen}
+      className="quota-popover tnum"
+      triggerClass="quota-panel system-status-panel tnum"
+      onOpenChange={(visible) => {
+        setOpen(visible);
+        if (visible) {
+          setClock(Date.now());
+          if (connected) refresh?.(false);
+        }
+      }}
+      triggerContent={
+        rows.length ? (
+          <>
+            {rows.map(({ row, key, label, status, gauge, available, icon }) => (
+              <span
+                key={key}
+                className="quota-gauge"
+                title={
+                  label + " · " + (gauge ? tr("quotaLeftPct", { pct: gauge.text }) : status)
+                }
+                aria-current={row.active || undefined}
+                data-tone={available ? (gauge?.tone ?? "healthy") : "unknown"}
+              >
+                <span className="quota-dial">
+                  <svg viewBox="0 0 44 36" aria-hidden="true">
+                    <path d={ARC} strokeDasharray={gauge ? undefined : "0.5 5"} />
+                    {gauge && gauge.pct > 0 && (
+                      <path
+                        d={ARC}
+                        pathLength="100"
+                        strokeDasharray={gauge.pct + " 100"}
+                        stroke="currentColor"
+                      />
+                    )}
+                  </svg>
+                  {icon ? (
+                    <img
+                      className="quota-logo"
+                      alt={label}
+                      src={`icons/quota/${icon}.svg`}
+                      draggable={false}
+                    />
+                  ) : (
+                    <span className="clip">{label.split(":")[0]}</span>
+                  )}
+                </span>
+                {gauge ? (
+                  <strong>{gauge.text}</strong>
+                ) : (
+                  <span className="quota-dot" role="img" aria-label={status} />
+                )}
+              </span>
+            ))}
+          </>
+        ) : (
+          <span>
+            {tr("quotaLabel")} · {tr("noQuotaData")}
+          </span>
+        )
+      }
+      headerAction={
+        refresh && (
           <button
             type="button"
-            className="quota-refresh"
             disabled={!connected || quota.refreshing}
             onClick={() => refresh(true)}
-            aria-label={quota.refreshing ? tr("refreshing") : tr("refresh")}
-            title={quota.refreshing ? tr("refreshing") : tr("refreshQuota")}
+            aria-label={quota.refreshing ? tr("refreshing") : tr("refreshQuota")}
+            title={tr("refreshQuota")}
           >
             <Icon name="refresh" />
           </button>
-        )}
-      </header>
-      {quota.rows.length > 0 && (
-        <div className="quota-list">
-          {quota.rows.map((row, index) => {
-            const key = `${row.provider}/${row.name}`;
-            const open = expanded.has(key);
-            const detailsId = `${panelId}-row-${index}`;
-            const isUnavailable = row.availability !== "available";
-            const statusOnly = row.provider === GOOGLE_AI_ULTRA && row.windows.length === 0;
-            const waitingHint = isUnavailable && !statusOnly ? quotaWaitingHint(row) : undefined;
-            const isError = isUnavailable && !statusOnly && !waitingHint;
-            const needsSetup = row.reason === "waiting for provider setup";
-            const isStale = isQuotaStale(row, displayTime);
-            const summaryWindows = selectSummaryWindows(row.windows);
-            const localizedReason = row.reason ? quotaReasonLabel(row.reason) : undefined;
-            const [first, second] = summaryWindows;
-            const highest = second && second.usedPct > first.usedPct ? second : first;
-            const statusText = statusOnly
-              ? isUnavailable
-                ? tr("quotaNotAvailable")
-                : tr("quotaReady")
-              : needsSetup
-                ? tr("quotaWaitingExplicitAcpSetup")
-                : waitingHint
-                  ? (localizedReason ?? waitingHint)
-                  : [quotaAvailabilityLabel(row.availability), localizedReason]
-                      .filter(Boolean)
-                      .join(": ");
-            const rowLabel = labels[index];
-
+        )
+      }
+    >
+      {!rows.length ? (
+        <span>{tr("noQuotaData")}</span>
+      ) : (
+        <table className="quota-details" aria-label={tr("quotaRemainingTableLabel")}>
+          <thead>
+            <tr>
+              <th aria-label={tr("quotaProviderHeader")} />
+              <th scope="col">5H</th>
+              <th scope="col">7D</th>
+            </tr>
+          </thead>
+          {rows.map(({ row, key, label, icon, status, available }) => {
+            const five = row.windows.find((w) => windowLabel(w.label) === "5H");
+            const period =
+              row.windows.find((w) => windowLabel(w.label) === "7D") ??
+              row.windows.find((w) => windowLabel(w.label) === "Monthly");
+            const extra = row.windows.filter((w) => w !== five && w !== period);
+            const stale = isQuotaStale(row, time);
+            const lines = [];
+            if (five || period)
+              lines.push(
+                <>
+                  <td>{five ? <WindowValue window={five} now={time} /> : "—"}</td>
+                  <td>
+                    {period ? (
+                      <WindowValue
+                        window={period}
+                        now={time}
+                        badge={
+                          windowLabel(period.label) === "Monthly" ? (
+                            <abbr className="quota-period" title={tr("quotaDetailMonthly")}>
+                              1M
+                            </abbr>
+                          ) : undefined
+                        }
+                      />
+                    ) : (
+                      "—"
+                    )}
+                  </td>
+                </>,
+              );
+            for (const w of extra)
+              lines.push(
+                <td colSpan={2}>
+                  {windowLabel(w.label)} <WindowValue window={w} now={time} />
+                </td>,
+              );
+            if (!available || !row.windows.length)
+              lines.push(
+                <td colSpan={2}>
+                  {status}
+                  {row.reason === "waiting for provider setup" && quota.setupCommand && (
+                    <>
+                      {" "}
+                      · <code>{quota.setupCommand}</code>
+                    </>
+                  )}
+                </td>,
+              );
             return (
-              <div
-                className={`quota-group${open ? " open" : ""}${isError ? " quota-group-error" : ""}`}
-                key={key}
-              >
-                <button
-                  type="button"
-                  className="quota-row-toggle"
-                  aria-current={row.active || undefined}
-                  aria-expanded={open}
-                  aria-controls={detailsId}
-                  onClick={() => toggleRow(key, row.provider)}
-                  title={statusOnly || isUnavailable ? `${rowLabel} — ${statusText}` : rowLabel}
-                >
-                  <span className="quota-caret" aria-hidden="true">
-                    <Icon name="chevron" />
-                  </span>{" "}
-                  <span className="clip quota-name">{rowLabel}</span>{" "}
-                  <span className="quota-summary">
-                    {statusOnly && <span className="quota-detail-meta">{statusText}</span>}
-                    {waitingHint && <span className="quota-detail-meta">{waitingHint}</span>}
-                    {isError && (
-                      <span className="quota-status-error" title={statusText}>
-                        <span
-                          role="img"
-                          className="quota-badge quota-badge-error"
-                          aria-label={statusText}
-                        >
-                          !
-                        </span>
-                        {!row.windows.length &&
-                          (localizedReason ?? quotaAvailabilityLabel(row.availability))}
-                      </span>
-                    )}
-                    {summaryWindows.map((w) => {
-                      const pct = Math.round(w.usedPct);
-                      return (
-                        <span
-                          className={w === highest ? "quota-metric quota-highest" : "quota-metric"}
-                          key={w.label}
-                        >
-                          <span className="quota-win-label">{shortWindowLabel(w.label)}</span>{" "}
-                          <span
-                            className={`quota-pct quota-pct-${quotaConstraintTone(w.usedPct, !isUnavailable)}`}
-                          >
-                            {pct}%
-                          </span>
-                        </span>
-                      );
-                    })}
-                  </span>
-                </button>
-                <SidebarDisclosure id={detailsId} className="quota-details" open={open}>
-                  <div className="quota-details-content">
-                    {isUnavailable && !statusOnly && (
-                      <div className={isError ? "quota-detail-status" : "quota-detail-meta"}>
-                        {statusText}
-                        {needsSetup && quota.setupCommand && (
-                          <>
-                            {": "}
-                            <code>{quota.setupCommand}</code>
-                          </>
+              <tbody key={key}>
+                {lines.map((cells, i) => (
+                  <tr key={i}>
+                    {i === 0 && (
+                      <th
+                        scope="rowgroup"
+                        rowSpan={lines.length}
+                        title={label}
+                        aria-current={row.active || undefined}
+                      >
+                        {icon ? (
+                          <img
+                            className="quota-logo"
+                            alt={label}
+                            src={`icons/quota/${icon}.svg`}
+                            draggable={false}
+                          />
+                        ) : (
+                          label
                         )}
-                      </div>
+                        {stale && (
+                          <small
+                            title={tr("quotaStaleUpdatedAt", {
+                              time: formatShortDateTime(row.observedAt),
+                            })}
+                          >
+                            {tr("quotaStale")}
+                          </small>
+                        )}
+                      </th>
                     )}
-                    {row.windows.map((w) => {
-                      const pct = Math.round(w.usedPct);
-                      return (
-                        <div className="quota-detail-window" key={w.label}>
-                          <span className="quota-detail-main">
-                            <span className="quota-detail-label">
-                              {detailWindowLabel(w.label)}:
-                            </span>{" "}
-                            <span
-                              className={`quota-pct quota-pct-${quotaConstraintTone(w.usedPct, !isUnavailable)}`}
-                            >
-                              {tr("quotaPctUsed", { pct })}
-                            </span>
-                          </span>
-                          {w.resetsAt && (
-                            <>
-                              {" "}
-                              <span className="quota-detail-reset">
-                                {tr("quotaResetsAt", { time: formatShortDateTime(w.resetsAt) })}
-                              </span>
-                            </>
-                          )}
-                        </div>
-                      );
-                    })}
-                    <div className="quota-detail-meta">
-                      {statusOnly
-                        ? tr("quotaNoUsagePct")
-                        : row.windows.length > 0 && row.observedAt > 0
-                          ? tr(isStale ? "quotaStaleUpdatedAt" : "quotaUpdatedAt", {
-                              time: formatRelative(row.observedAt, displayTime),
-                            })
-                          : tr("quotaNotYetObserved")}
-                    </div>
-                  </div>
-                </SidebarDisclosure>
-              </div>
+                    {cells}
+                  </tr>
+                ))}
+              </tbody>
             );
           })}
-        </div>
+        </table>
       )}
-    </section>
+    </SidebarPopover>
   );
 }

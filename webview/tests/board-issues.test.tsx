@@ -42,6 +42,17 @@ const issuePage = (p = project, modules = issues) => {
 };
 
 describe("the issues view", () => {
+  it("exposes the full tag in the issue list and detail", () => {
+    const longTag = "cross-platform-".repeat(6);
+    const { container } = issuePage(project, [
+      mod("m", { issues: [issue("a", { tags: [longTag] })] }),
+    ]);
+    const tag = container.querySelector<HTMLElement>(".bi-tag")!;
+    expect(tag.title).toBe(longTag);
+    fireEvent.click(tag);
+    expect(within(screen.getByRole("complementary")).getByText(longTag).title).toBe(longTag);
+  });
+
   it("lists readable issues alongside a broken issue file warning", () => {
     const { container } = issuePage();
     expect(rows()).toContain("09-23#12");
@@ -141,18 +152,6 @@ describe("issue filter and link boundaries", () => {
       screen.getByRole("complementary", { name: "Issue a" }).querySelector(".issue-ref")!,
     );
     expect(screen.getByRole("complementary", { name: "Issue b#1" })).toBeTruthy();
-  });
-
-  it("brings an objective hidden by the board's filters back when an issue opens it", () => {
-    const p = {
-      ...project,
-      objectives: [o("x/done", { title: "Done one", status: "done" as const })],
-    };
-    const m = [mod("m", { issues: [issue("a", { objectives: ["x/done"] })] })];
-    const { container } = issuePage(p, m);
-    fireEvent.click(container.querySelector('[data-issue="a"]')!);
-    fireEvent.click(screen.getByRole("button", { name: "Done one" }));
-    expect(container.querySelector('[data-objective="x/done"]')!.classList).toContain("selected");
   });
 });
 

@@ -8,7 +8,7 @@ import {
   type AsideContextMode,
   type AsideQuoteSource,
 } from "../../../shared/aside";
-import { shortModel } from "../../../shared/models";
+import { asideMentions } from "../../../shared/mentions";
 import type { InitFrame } from "../../../shared/ws-protocol";
 import type { AppConfig } from "../config/config";
 import {
@@ -33,7 +33,7 @@ import type {
   AgentInfo,
 } from "../workspace/types";
 import { originLabel, Workspace, type WorkspaceCallbacks } from "../workspace/workspace";
-import { matchParticipantModelMention, type AsideHub } from "./aside-hub";
+import type { AsideHub } from "./aside-hub";
 import { commandsForLanguage } from "../workspace/commands";
 import { DEPLOY_RETRY } from "./deploy-control";
 import { piSessionConfig, type ModelCatalog, type ModelDiscoverySnapshot } from "./model-discovery";
@@ -305,7 +305,7 @@ export class WorkspaceHub {
     this.deps.residency.schedule(workspaceId);
   }
 
-  private hydrateAsideQuote(quote: MessageQuote, targetWorkspace: Workspace): MessageQuote {
+  hydrateAsideQuote(quote: MessageQuote, targetWorkspace: Workspace): MessageQuote {
     const fallbackAsideId =
       quote.asideId ||
       (quote.workspaceId && this.deps.registry.aside(quote.workspaceId)
@@ -327,7 +327,6 @@ export class WorkspaceHub {
     if (!rawSources?.length) return quote;
 
     const displayOrderByAside = new Map<string, Map<string, number>>();
-    const participantMatcherByAside = new Map<string, { names: string[]; models: string[] }>();
     const getAsideOrder = (aside: Workspace): Map<string, number> => {
       let map = displayOrderByAside.get(aside.id);
       if (!map) {
@@ -342,29 +341,6 @@ export class WorkspaceHub {
       }
       return map;
     };
-    const getAsideParticipants = (aside: Workspace): { names: string[]; models: string[] } => {
-      let info = participantMatcherByAside.get(aside.id);
-      if (!info) {
-        const names: string[] = [];
-        const models: string[] = [];
-        for (const entry of aside.agents.values()) {
-          names.push(entry.info.name);
-          const model = entry.info.model.trim();
-          if (model) models.push(model);
-          const presetName = aside.aside?.advisors[entry.info.id]?.presetName;
-          if (presetName) names.push(presetName);
-        }
-        const uniqueModels = [...new Set(models)];
-        for (const model of uniqueModels) {
-          const short = shortModel(model);
-          if (matchParticipantModelMention(short, uniqueModels)) names.push(short);
-        }
-        info = { names, models: uniqueModels };
-        participantMatcherByAside.set(aside.id, info);
-      }
-      return info;
-    };
-
     let primaryAside: Workspace | undefined;
     let bundleAsideId: string | undefined = quote.asideId || undefined;
     const hydrated: Array<{ order: number; origIndex: number; source: AsideQuoteSource }> = [];
@@ -409,10 +385,9 @@ export class WorkspaceHub {
           ? advisorMeta?.forkedFrom?.agentId
           : undefined;
       const replyToMsg = msg.replyTo ? aside.findMessage(msg.replyTo) : undefined;
-      const participants = getAsideParticipants(aside);
       const asked =
         replyToMsg?.kind === "user"
-          ? stripLeadingAsideMentions(replyToMsg.content, participants.names, participants.models)
+          ? stripLeadingAsideMentions(replyToMsg.content, aside)
           : undefined;
       const order = getAsideOrder(aside).get(msg.id) ?? Number.MAX_SAFE_INTEGER;
       hydrated.push({
@@ -874,50 +849,17 @@ export class WorkspaceHub {
 }
 
 const ACCEPTED_AFTER_ANCHOR = new Set<MessageStatus>(["done", "streaming"]);
-const ASKED_MENTION_BOUNDARY = /^$|[\s.,，。：:;；!?！？]/;
-
-function stripLeadingAsideMentions(
-  raw: string,
-  knownNames: readonly string[],
-  participantModels: readonly string[],
-): string | undefined {
-  const sortedNames = [...new Set(knownNames.map((t) => t.trim()).filter(Boolean))].sort(
-    (a, b) => b.length - a.length,
-  );
-  let rest = raw.trimStart();
-  while (rest.startsWith("@")) {
-    const afterAt = rest.slice(1);
-    const afterAtLower = afterAt.toLowerCase();
-    const matchedName = sortedNames.find((token) => {
-      const lower = token.toLowerCase();
-      return (
-        afterAtLower.startsWith(lower) &&
-        ASKED_MENTION_BOUNDARY.test(afterAt.slice(token.length, token.length + 1))
-      );
-    });
-    if (matchedName) {
-      rest = afterAt
-        .slice(matchedName.length)
-        .replace(/^[.,，。：:;；!?！？]+/, "")
-        .trimStart();
-      continue;
-    }
-    const tokenMatch = rest.match(/^@([^\s]+)/);
-    if (tokenMatch) {
-      const rawToken = tokenMatch[1];
-      const stripped = rawToken.replace(/[.,，。：:;；!?！？]+$/, "");
-      if (
-        matchParticipantModelMention(rawToken, participantModels) ||
-        (stripped && matchParticipantModelMention(stripped, participantModels))
-      ) {
-        rest = rest.slice(tokenMatch[0].length).trimStart();
-        continue;
-      }
-    }
-    break;
+function stripLeadingAsideMentions(raw: string, aside: Workspace): string | undefined {
+  const participants = [...aside.agents.values()].map(({ info }) => ({
+    ...info,
+    presetName: aside.aside?.advisors[info.id]?.presetName,
+  }));
+  let offset = 0;
+  for (const { start, end } of asideMentions(raw, participants)) {
+    if (raw.slice(offset, start).trim()) break;
+    offset = end + (raw.slice(end).match(/^[.,，。：:;；!?！？]+/)?.[0].length ?? 0);
   }
-  const clipped = clipAsidePreview(rest, 200);
-  return clipped || undefined;
+  return clipAsidePreview(raw.slice(offset), 200) || undefined;
 }
 
 function genId(prefix: string): string {

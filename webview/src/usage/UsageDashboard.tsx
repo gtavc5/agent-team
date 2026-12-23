@@ -4,6 +4,7 @@ import { createPortal } from "react-dom";
 import { type UsageOverviewResponse, usageVendors } from "../../../shared/usage";
 import { Icon } from "../ui/Icon";
 import { useUsageT } from "../ui/i18n/usage";
+import { requestBoxCapture, useBoxCaptureAvailable } from "../ui/selectionOverlay";
 import { SegmentedControl, type SegmentedOption } from "../ui/SegmentedControl";
 import { useDialogKeys } from "../workspace/DialogFrame";
 import { UsageOverview, type TrendMode, type WorkspaceRef } from "./UsageOverview";
@@ -185,6 +186,7 @@ export function UsageDashboard({ onClose, onSelectWorkspace, workspaces }: Dashb
     />
   );
   const emptyText = fetching || !isFailed ? tr("loading") : tr("loadError");
+  const canBoxCapture = useBoxCaptureAvailable();
   const partialTitle = tr("partialTitle", { count: data?.incompleteSources ?? 0 });
   const scanChip = (
     <span className="bp-chip warn" role="status">
@@ -234,12 +236,32 @@ export function UsageDashboard({ onClose, onSelectWorkspace, workspaces }: Dashb
             <span className="usage-load-state" role="status" aria-live="polite" aria-atomic="true">
               {loadState}
             </span>
-            <button type="button" className="panel-btn" onClick={() => apply({ refresh: true })}>
-              {tr("refresh")}
-            </button>
             <button
+              type="button"
+              className="side-panel-btn"
+              aria-label={tr("refresh")}
+              title={tr("refresh")}
+              onClick={() => apply({ refresh: true })}
+            >
+              <Icon name="refresh" />
+            </button>
+            {canBoxCapture && (
+              <button
+                type="button"
+                className="side-panel-btn bp-box"
+                data-box-capture-trigger=""
+                aria-label={tr("boxSelectLabel")}
+                title={tr("boxSelectTitle")}
+                onClick={() => requestBoxCapture()}
+              >
+                <Icon name="box" />
+              </button>
+            )}
+            <button
+              type="button"
               className="side-panel-btn bp-close"
               aria-label={tr("close")}
+              title={tr("close")}
               data-dialog-focus
               onClick={onClose}
             >

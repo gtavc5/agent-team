@@ -36,10 +36,14 @@ interface H2Connection {
   active: number;
   used: boolean;
   ready: boolean;
-  lastProgress: number;
-  drain?: { timer?: NodeJS.Timeout; failure?: Error };
+  drain?: { lastAlive: number; timer?: NodeJS.Timeout; failure?: Error };
   goaway?: { code: number; lastStreamId: number };
   tlsHandshakeMs: number;
+}
+
+class Lane {
+  readonly connections = new Set<H2Connection>();
+  opening?: Promise<void>;
 }
 
 const keepAliveMs = 15_000;
@@ -132,10 +136,9 @@ export class UpstreamPool {
   private readonly url: URL;
   private readonly shutdown = new AbortController();
   private readonly pendingSockets = new Set<tls.TLSSocket>();
-  private readonly h2Connections = new Set<H2Connection>();
+  private readonly lanes = { standard: new Lane(), bulk: new Lane() };
   private readonly handshakeTimes = new WeakMap<Socket, number>();
   private h1Agent?: http.Agent;
-  private opening?: Promise<void>;
   private pingRtt: number | null = null;
 
   constructor(private readonly opts: UpstreamPoolOptions) {
@@ -147,10 +150,12 @@ export class UpstreamPool {
   }
 
   get activeH2Sessions(): number {
-    return [...this.h2Connections].filter(
-      ({ session, goaway, ready, drain }) =>
-        ready && !goaway && !drain && !session.closed && !session.destroyed,
-    ).length;
+    return Object.values(this.lanes)
+      .flatMap((lane) => [...lane.connections])
+      .filter(
+        ({ session, goaway, ready, drain }) =>
+          ready && !goaway && !drain && !session.closed && !session.destroyed,
+      ).length;
   }
 
   get lastPingRttMs(): number | null {
@@ -162,7 +167,8 @@ export class UpstreamPool {
     const error = upstreamError("ERR_UPSTREAM_POOL_CLOSED", "Upstream pool is closed");
     this.shutdown.abort(error);
     for (const socket of this.pendingSockets) socket.destroy();
-    for (const { session } of this.h2Connections) session.destroy(error);
+    for (const lane of Object.values(this.lanes))
+      for (const { session } of lane.connections) session.destroy(error);
     this.h1Agent?.destroy();
   }
 
@@ -172,7 +178,9 @@ export class UpstreamPool {
     headers: http.IncomingHttpHeaders,
     body: Buffer | Readable,
     signal: AbortSignal,
+    laneName: "standard" | "bulk" = "standard",
   ): Promise<UpstreamResponse> {
+    const lane = this.lanes[laneName];
     const cancellation = new AbortController();
     const abortRequest = () =>
       cancellation.abort(upstreamError("ABORT_ERR", "Upstream request was aborted"));
@@ -198,7 +206,7 @@ export class UpstreamPool {
       for (;;) {
         combined.throwIfAborted();
         if (this.h1Agent) return await this.requestH1(forwarded);
-        for (const connection of this.h2Connections) {
+        for (const connection of lane.connections) {
           const { session, goaway, limit, active } = connection;
           if (
             !connection.drain &&
@@ -211,10 +219,13 @@ export class UpstreamPool {
           }
         }
         // Coalesce concurrent cold starts onto one TLS dial until SETTINGS reveals stream capacity.
-        this.opening ??= this.openTls().finally(() => {
-          this.opening = undefined;
+        lane.opening ??= this.openTls(lane).finally(() => {
+          lane.opening = undefined;
         });
-        await untilAbort(this.opening, combined);
+        await untilAbort(lane.opening, combined).catch((error: unknown) => {
+          combined.throwIfAborted();
+          throw Object.assign(classify(error), { notSent: true });
+        });
       }
     } catch (error) {
       cleanup();
@@ -223,7 +234,7 @@ export class UpstreamPool {
     }
   }
 
-  private async openTls(): Promise<void> {
+  private async openTls(lane: Lane): Promise<void> {
     const host = this.url.hostname.replace(/^\[|\]$/g, "");
     const started = performance.now();
     const socket = configureSocket(
@@ -261,7 +272,8 @@ export class UpstreamPool {
     this.shutdown.signal.throwIfAborted();
     const elapsed = performance.now() - started;
     if (socket.alpnProtocol !== "h2") {
-      this.useHttps(socket, elapsed);
+      if (this.h1Agent) socket.destroy();
+      else this.useHttps(socket, elapsed);
       return;
     }
 
@@ -273,10 +285,9 @@ export class UpstreamPool {
       active: 0,
       used: false,
       ready: false,
-      lastProgress: performance.now(),
       tlsHandshakeMs: elapsed,
     };
-    this.h2Connections.add(connection);
+    lane.connections.add(connection);
     await new Promise<void>((resolve, reject) => {
       let stopPing: (() => void) | undefined;
       const timeout = setTimeout(
@@ -306,7 +317,7 @@ export class UpstreamPool {
         clearTimeout(timeout);
         stopPing?.();
         clearTimeout(connection.drain?.timer);
-        this.h2Connections.delete(connection);
+        lane.connections.delete(connection);
         reject(disconnected());
       });
     });
@@ -344,48 +355,50 @@ export class UpstreamPool {
 
   private startPing(connection: H2Connection): () => void {
     const { session } = connection;
-    let timeout: NodeJS.Timeout | undefined;
-    const stop = () => {
-      clearInterval(interval);
-      clearTimeout(timeout);
-      timeout = undefined;
-    };
-    const retire = (error: Error) => {
-      stop();
+    const { pingIntervalMs, pingTimeoutMs } = this.opts;
+    // Allow three complete probe cycles after admission closes. This is a silence
+    // bound, not a deadline on inference or a clock inherited from an older stream.
+    const silence = 3 * (pingIntervalMs + pingTimeoutMs);
+    const drain = () => {
       if (session.closed || session.destroyed || connection.drain) return;
-      if (!connection.active) return session.destroy(error);
-      const drain: NonNullable<H2Connection["drain"]> = {};
-      connection.drain = drain;
-      // Give an advancing response three PING timeouts of silence (at most 30s).
-      // Even continuous traffic must vacate the suspect connection in four such windows.
-      const stall = Math.min(30_000, 3 * this.opts.pingTimeoutMs);
-      const deadline = performance.now() + 4 * stall;
+      if (!connection.active) return session.destroy();
+      const state: NonNullable<H2Connection["drain"]> = { lastAlive: performance.now() };
+      connection.drain = state;
       const check = () => {
         if (session.destroyed) return;
-        const left = Math.min(deadline, connection.lastProgress + stall) - performance.now();
-        if (left > 0) drain.timer = setTimeout(check, Math.ceil(left)).unref();
+        const left = state.lastAlive + silence - performance.now();
+        if (left > 0) state.timer = setTimeout(check, Math.ceil(left)).unref();
         else {
           // Node can surface a generic RST_STREAM when the session is destroyed.
-          drain.failure = error;
-          session.destroy(error);
+          state.failure = upstreamError("ping_timeout", "Upstream HTTP/2 PING timed out");
+          session.destroy(state.failure);
         }
       };
       check();
     };
+    let pending: NodeJS.Timeout | undefined;
     const interval = setInterval(() => {
-      if (timeout || session.closed || session.destroyed) return;
-      timeout = setTimeout(() => {
-        retire(upstreamError("ping_timeout", "Upstream HTTP/2 PING timed out"));
-      }, this.opts.pingTimeoutMs).unref();
+      if (pending || session.closed || session.destroyed) return;
+      const timeout = setTimeout(() => {
+        pending = undefined;
+        drain();
+      }, pingTimeoutMs).unref();
+      pending = timeout;
       session.ping((error, duration) => {
-        if (!timeout) return; // A late ACK cannot revive a retired connection.
-        clearTimeout(timeout);
-        timeout = undefined;
-        if (!error) this.pingRtt = duration;
-        else retire(error);
+        // Late ACKs prove life but must not cancel a newer probe or reopen admission.
+        if (pending === timeout) {
+          clearTimeout(timeout);
+          pending = undefined;
+        }
+        if (error) return drain();
+        this.pingRtt = duration;
+        if (connection.drain) connection.drain.lastAlive = performance.now();
       });
-    }, this.opts.pingIntervalMs).unref();
-    return stop;
+    }, pingIntervalMs).unref();
+    return () => {
+      clearInterval(interval);
+      clearTimeout(pending);
+    };
   }
 
   private requestH2(
@@ -403,7 +416,7 @@ export class UpstreamPool {
         { endStream: false },
       );
       const connReused = connection.used;
-      if (connection.active++ === 0) connection.lastProgress = performance.now();
+      connection.active++;
       connection.used = true;
       let responseBody: PassThrough | undefined;
       const abort = () => {
@@ -422,14 +435,19 @@ export class UpstreamPool {
       };
       const fail = (cause: Error) => {
         const { goaway, drain } = connection;
-        // Graceful NO_ERROR GOAWAY still lets streams <= lastStreamId complete; only > lastStreamId was refused.
+        const refused = goaway
+          ? goaway.code === http2.constants.NGHTTP2_NO_ERROR &&
+            stream.id !== undefined &&
+            stream.id > goaway.lastStreamId
+          : stream.rstCode === http2.constants.NGHTTP2_REFUSED_STREAM;
         const error = signal.aborted
           ? classify(signal.reason)
-          : goaway &&
-              (goaway.code !== http2.constants.NGHTTP2_NO_ERROR ||
-                (stream.id ?? Infinity) > goaway.lastStreamId)
-            ? upstreamError("h2_goaway", "Upstream HTTP/2 session rejected the stream with GOAWAY")
-            : (drain?.failure ?? cause);
+          : (drain?.failure ??
+            (refused
+              ? upstreamError("h2_refused", "Upstream HTTP/2 stream was not processed")
+              : goaway
+                ? upstreamError("h2_goaway", "Upstream HTTP/2 session received GOAWAY")
+                : cause));
         reject(error);
         responseBody?.destroy(error);
       };
@@ -447,7 +465,7 @@ export class UpstreamPool {
       });
       stream.once("response", (response) => {
         const progress = () => {
-          connection.lastProgress = performance.now();
+          if (connection.drain) connection.drain.lastAlive = performance.now();
         };
         progress();
         const readable = new PassThrough();
@@ -505,8 +523,18 @@ export class UpstreamPool {
         cleanup();
         stopUpload();
       };
-      request.once("socket", configureSocket);
-      request.once("error", reject);
+      let connected = false;
+      request.once("socket", (socket) => {
+        configureSocket(socket);
+        if (!socket.connecting) connected = true;
+        else
+          socket.once("connect", () => {
+            connected = true;
+          });
+      });
+      request.once("error", (error) =>
+        reject(connected ? error : Object.assign(error, { notSent: true })),
+      );
       request.once("close", () => {
         if (!response) finish();
         reject(disconnected());

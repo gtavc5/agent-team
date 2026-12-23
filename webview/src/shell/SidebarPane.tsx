@@ -66,7 +66,8 @@ export interface SidebarPaneProps {
   onSelect: (id: string) => void;
   onDelete: (id: string) => void;
   onDeleteProject: (projectId: string) => void;
-  onJump: (wsId: string, msgId: string) => void;
+  onJump: (wsId: string, msgId: string, query: string) => void;
+  onSearchClear?: () => void;
   onCreate: (path?: string) => void;
   onCreateProject: () => void;
   onReplayDemo: () => void;
@@ -81,6 +82,7 @@ export const SidebarPane = memo(function SidebarPane({
   onDelete,
   onDeleteProject,
   onJump,
+  onSearchClear,
   onCreate,
   onCreateProject,
   onReplayDemo,
@@ -182,6 +184,7 @@ export const SidebarPane = memo(function SidebarPane({
         onToggleGroup={toggleGroup}
         onSearch={client.searchServer}
         onJump={onJump}
+        onSearchClear={onSearchClear}
         onCreate={onCreate}
         onCreateProject={onCreateProject}
         onCreateIn={onCreate}

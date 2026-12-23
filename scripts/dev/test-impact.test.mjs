@@ -1,0 +1,213 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import {
+  globSync,
+  readFileSync,
+  statSync,
+  mkdtempDisposableSync,
+  mkdirSync,
+  writeFileSync,
+  unlinkSync,
+} from "node:fs";
+import { dirname, join } from "node:path";
+import { test } from "node:test";
+import { REPO_ROOT } from "./script-paths.mjs";
+import { fastFiles, mixedFiles, offlinePiJourneys } from "./test-tiers.mjs";
+import { domains, impactArgs, planImpact, planSlow, slowTags, suite } from "./test-impact.mjs";
+
+test("exact test paths override harness fallback, even across runners", () => {
+  const files = [
+    "scripts/dev/test-impact.test.mjs",
+    "service/tests/e2e/journey-history.test.ts",
+    "service/tests/unit/web-push.test.ts",
+    "webview/tests/browser/sidebar.browser.test.tsx",
+    "webview/tests/voice-input.test.tsx",
+  ];
+  const { plan, dryRun } = impactArgs(["--json", "--files", ...files, files[0]]);
+  assert.ok(dryRun);
+  assert.equal(plan.mode, "targeted");
+  assert.deepEqual(
+    plan.selected.map((test) => test.file),
+    files,
+  );
+  assert.deepEqual(
+    plan.selected.map((test) => test.suite),
+    ["tooling", "e2e", "service", "browser", "webview"],
+  );
+});
+
+test("real import chains and overlapping journey tags select only affected files", () => {
+  const sidebar = "webview/src/sidebar/Sidebar.tsx";
+  const voice = "webview/src/composer/useVoiceRecorder.ts";
+  const push = "service/src/push/transport.ts";
+  const plan = planImpact([voice, push, sidebar]);
+  assert.equal(plan.mode, "targeted");
+  const selected = new Map(plan.selected.map((test) => [test.file, test.reasons]));
+  const expectReason = (file, reason) =>
+    assert.ok(selected.get(file)?.includes(reason), file + " " + reason);
+  expectReason("webview/tests/sidebar-diagnostics.test.tsx", `imports: ${sidebar}`);
+  expectReason("webview/tests/app.test.tsx", `imports: ${sidebar}`);
+  expectReason("webview/tests/browser/sidebar.browser.test.tsx", `sidebar: ${sidebar}`);
+  expectReason("service/tests/e2e/journey-panels-agents.test.ts", `sidebar: ${sidebar}`);
+  expectReason("service/tests/unit/web-push.test.ts", `imports: ${push}`);
+  expectReason("webview/tests/push-worker.test.ts", `push: ${push}`);
+  expectReason("webview/tests/voice-input.test.tsx", `imports: ${voice}`);
+  expectReason("webview/tests/browser/voice-input.browser.test.tsx", `voice: ${voice}`);
+  expectReason("service/tests/e2e/journey-annotations.test.ts", `composer: ${voice}`);
+  assert.ok(!selected.has("service/tests/e2e/journey-mermaid.test.ts"));
+  assert.ok(!selected.has("service/tests/e2e/pi-deterministic.test.ts"));
+});
+
+test("composer geometry and shared Markdown navigation survive the shell boundary", () => {
+  const stop = "webview/src/composer/StopControl.tsx";
+  const css = "webview/src/composer/composer.css";
+  const markdown = "webview/src/chat/markdown.tsx";
+  const { selected } = planImpact([stop, css, markdown]);
+  const affected = (target, source) =>
+    selected.some(
+      ({ file, reasons }) => file === target && reasons.some((reason) => reason.endsWith(source)),
+    );
+  assert.equal(new Set(selected.map((test) => test.file)).size, selected.length);
+  for (const source of [stop, css])
+    assert.ok(affected("webview/tests/browser/workbench.browser.test.tsx", source));
+  assert.ok(affected("service/tests/e2e/journey-panels-agents.test.ts", markdown));
+});
+
+test("global edits explain full Slow and preserve its Fast and CI exclusions", () => {
+  for (const file of [
+    "scripts/dev/run-tests.mjs",
+    "package-lock.json",
+    "shared/protocol.ts",
+    "shared/ws-protocol.ts",
+    "webview/src/ui/base.css",
+    "webview/src/shell/WorkspaceView.tsx",
+    "service/src/server/server.ts",
+  ]) {
+    const plan = planImpact([file]);
+    assert.equal(plan.mode, "full");
+    assert.ok(plan.reasons.some((reason) => reason.includes(file)));
+    const files = plan.selected.map((test) => test.file);
+    assert.ok(files.includes("webview/tests/app.test.tsx"));
+    assert.ok(!files.includes("webview/tests/liveness.test.tsx"));
+    assert.ok(!files.includes("service/tests/e2e/pi-recovery-context.test.ts"));
+  }
+});
+
+test("global changes keep removed tests visible in the preview", () => {
+  const removed = "service/tests/unit/deleted.test.ts";
+  const plan = planImpact([removed, "package.json"]);
+  assert.ok(plan.reasons.some((reason) => reason.includes(removed)));
+});
+
+test("every domain target exists and belongs to a test runner", () => {
+  for (const [, ...files] of Object.values(domains))
+    for (const file of files) {
+      assert.ok(suite(file), file);
+      assert.ok(statSync(join(REPO_ROOT, file)).isFile(), file);
+    }
+});
+
+test("Slow requires explicit tags and merges overlapping journeys once", () => {
+  for (const tags of [[], ["all"], ["*"], ["voice", "unknown"]])
+    assert.throws(() => planSlow(tags), /explicitly/);
+  const { plan } = impactArgs(["--dry-run", "composer", "voice", "voice"], true);
+  const files = plan.selected.map((test) => test.file);
+  assert.equal(files.filter((file) => file.endsWith("voice-input.browser.test.tsx")).length, 1);
+  assert.ok(files.includes("webview/tests/voice-input.test.tsx"));
+  assert.ok(!files.includes("service/tests/unit/deploy.test.ts"));
+  const complete = planSlow(slowTags).selected;
+  for (const [tag, [, ...targets]] of Object.entries(domains))
+    for (const test of complete.filter((test) => targets.includes(test.file)))
+      assert.ok(test.reasons.includes(tag), test.file);
+  for (const tag of slowTags)
+    assert.ok(
+      complete.some((test) => test.reasons.length === 1 && test.reasons[0] === tag),
+      tag,
+    );
+});
+
+test("Slow covers the local inventory exactly once outside Fast, with every journey mapped", () => {
+  const inventory = (patterns) =>
+    globSync(patterns, { cwd: REPO_ROOT }).map((file) => file.replaceAll("\\", "/"));
+  const slow = planSlow(slowTags).selected.map((test) => test.file);
+  const mapped = new Set(Object.values(domains).flatMap(([, ...files]) => files));
+  const expected = inventory("scripts/dev/*.test.{ts,mjs}");
+  for (const workspace of ["service", "webview"]) {
+    const expand = (patterns) => inventory(patterns.map((pattern) => workspace + "/" + pattern));
+    const fast = expand(fastFiles[workspace]);
+    const mixed = expand(mixedFiles[workspace]);
+    for (const file of expand(["tests/**/*.test.{ts,mjs,tsx}"])) {
+      if (offlinePiJourneys.some((path) => file === "service/" + path)) continue;
+      assert.ok(suite(file), file);
+      if (["browser", "e2e"].includes(suite(file))) assert.ok(mapped.has(file), file);
+      const split = readFileSync(join(REPO_ROOT, file), "utf8").includes("@module-tag mixed-tier");
+      assert.equal(mixed.includes(file), split, file);
+      if (fast.includes(file)) assert.ok(!split, file);
+      else expected.push(file);
+    }
+  }
+  assert.deepEqual(slow, expected.sort());
+});
+
+test("impact execution rejects an empty diff or removed tests and permits documentation alone", () => {
+  using repo = mkdtempDisposableSync(join(tmpdir(), "yaat-impact-"));
+  // A caller inside a Git hook may have exported its own index or object directory.
+  const env = Object.fromEntries(
+    Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)),
+  );
+  env.GIT_DIR = join(repo.path, ".git");
+  env.GIT_WORK_TREE = repo.path;
+  const git = (...args) => execFileSync("git", args, { cwd: repo.path, env });
+  const run = (...args) =>
+    spawnSync(process.execPath, ["scripts/dev/run-tests.mjs", "root", "impact", ...args], {
+      cwd: REPO_ROOT,
+      env,
+      encoding: "utf8",
+    });
+  git("init", "-q");
+  const file = join(repo.path, "scripts/dev/removed.test.mjs");
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, "");
+  git("add", ".");
+  git(
+    "-c",
+    "user.name=Test",
+    "-c",
+    "user.email=test@example.invalid",
+    "-c",
+    "commit.gpgsign=false",
+    "commit",
+    "-qm",
+    "baseline",
+  );
+  const empty = run();
+  assert.equal(empty.status, 1, empty.stderr);
+  assert.match(empty.stderr, /base SHA.*--files/);
+  assert.equal(run("--dry-run").status, 0);
+  assert.deepEqual(JSON.parse(run("--json").stdout).files, []);
+  writeFileSync(join(repo.path, "README.md"), "# Notes");
+  const docs = run();
+  assert.equal(docs.status, 0, docs.stderr);
+  assert.match(docs.stdout, /Documentation changes only/);
+  unlinkSync(file);
+  const removed = run();
+  assert.equal(removed.status, 1, removed.stderr);
+  assert.match(removed.stderr, /No runnable tests/);
+});
+
+test("the test skill lists every Slow tag exactly once", () => {
+  const skill = readFileSync(join(REPO_ROOT, ".agents/skills/test/SKILL.md"), "utf8");
+  const listed = [...skill.matchAll(/^- [^:\n]+: `([^`\n]+)`\s*$/gm)].flatMap(([, tags]) =>
+    tags.split(/\s+/),
+  );
+  assert.deepEqual(listed.sort(), slowTags.toSorted());
+});
+
+test("impact previews reject paths outside the checkout", () => {
+  const outside = ["..", "../README.md"];
+  if (process.platform === "win32")
+    outside.push(/^D:/i.test(REPO_ROOT) ? "C:/README.md" : "D:/README.md");
+  for (const file of outside)
+    assert.throws(() => impactArgs(["--dry-run", "--files", file]), /Expected a repository file/);
+});

@@ -3,6 +3,12 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 
+// Where a project's board paths lead: its repository and its notes.
+export interface ProjectPaths {
+  root: string | null;
+  notesDir: string;
+}
+
 // A path as a project's board writes it, made absolute: notes/... in the
 // project's notes (./notes/... is the repository's), other relative paths
 // in its repository, absolute ones as they are. Null when it lands outside

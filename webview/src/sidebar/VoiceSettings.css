@@ -1,0 +1,42 @@
+.voice-controls {
+  display: grid;
+  padding: var(--space-1) var(--space-1) var(--space-2);
+  & .segmented button {
+    flex: 1;
+    padding-inline: var(--space-1);
+  }
+  & p {
+    margin: var(--space-2) var(--space-1) 0;
+    color: var(--text-secondary);
+  }
+}
+.voice-key {
+  display: grid;
+  grid-template-rows: 1fr;
+  transition: grid-template-rows var(--motion-std) var(--ease-out);
+  &[inert] {
+    grid-template-rows: 0fr;
+  }
+  & > div {
+    overflow: hidden;
+    min-height: 0;
+  }
+  & input {
+    margin-top: var(--space-2);
+    width: 100%;
+    min-height: var(--hit-control);
+    border-radius: var(--radius);
+    border: 1px solid var(--island-border);
+    background: var(--glass-well);
+    color: var(--text-primary);
+    padding-inline: var(--space-2);
+    font-size: var(--fs-name);
+    &:focus {
+      outline: none;
+      border-color: var(--focus-ring);
+    }
+    @media (max-width: 768px), (max-height: 500px) {
+      font-size: 16px;
+    }
+  }
+}

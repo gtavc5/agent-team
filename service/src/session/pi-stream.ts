@@ -1,3 +1,5 @@
+import type { NativeTool } from "./acp/adapter";
+import { formatPiToolUse } from "./pi-tool-format";
 import type { StreamEvent } from "./types";
 
 type Block = { sent: string; start: number; end?: number; ended?: boolean; text: boolean };
@@ -16,6 +18,33 @@ export class PiReply {
   split() {
     this.base = 0;
     this.text = "";
+  }
+
+  nativeUse(tool: Extract<NativeTool, { status: "in_progress" }>): StreamEvent {
+    const { id, name, args, startedAt } = tool;
+    const base = {
+      kind: "tool_use" as const,
+      toolName: name,
+      toolUseId: id,
+      startedAt,
+      contentOffset: this.text.length,
+      backgroundToolActivity: true,
+    };
+    if (name === "WebSearch") {
+      const detail = [
+        typeof args.query === "string" && args.query && `\`${args.query}\``,
+        typeof args.domain === "string" && args.domain && `(${args.domain})`,
+      ]
+        .filter(Boolean)
+        .join(" ");
+      return {
+        ...base,
+        toolSource: "builtin",
+        content: ["**WebSearch**", detail].filter(Boolean).join(" "),
+      };
+    }
+    const builtin = ["Read", "Write", "Edit", "Bash"].includes(name);
+    return { ...formatPiToolUse(builtin ? name.toLowerCase() : name, args), ...base };
   }
 
   update(

@@ -223,16 +223,19 @@ export function ContextBrowserPane({
                   <>
                     {group.id === "tool" && (
                       <div className="ctx-browser-toolbar">
-                        <input
-                          className="ctx-browser-search"
-                          type="text"
-                          placeholder="Filter by tool or arguments…"
-                          value={toolSearchQuery}
-                          onChange={(event) => onToolSearchChange(event.target.value)}
-                          aria-label="Filter by tool or arguments"
-                        />
+                        <label className="ctx-browser-search">
+                          <Icon name="search" />
+                          <input
+                            type="text"
+                            placeholder="Filter by tool or arguments…"
+                            value={toolSearchQuery}
+                            onChange={(event) => onToolSearchChange(event.target.value)}
+                            aria-label="Filter by tool or arguments"
+                          />
+                        </label>
                         <PanelButton className="bp-chip" onClick={onToggleToolSortOrder}>
-                          {toolSortOrder === "size" ? "Largest ↓" : "Newest ↓"}
+                          <span>{toolSortOrder === "size" ? "Largest" : "Newest"}</span>
+                          <Icon name="arrowDown" />
                         </PanelButton>
                       </div>
                     )}
@@ -293,7 +296,7 @@ export function ContextBrowserPane({
                                   <span className="ctx-prev-actions">
                                     {item.step !== activeBrowser.step && (
                                       <PanelButton
-                                        className="ctx-prev-inspect"
+                                        className="panel-btn ctx-prev-inspect"
                                         onClick={() => onSelectStep(item.step)}
                                       >
                                         {`Inspect @ S${item.step}`}
@@ -362,7 +365,10 @@ export function ContextBrowserPane({
         <div className="ctx-raw-view">
           <div className="ctx-sec-head ctx-raw-head">
             <div className="ctx-sec-title-group ctx-raw-title-group">
-              <PanelButton onClick={onCloseRawViewer}>← Back to browser</PanelButton>
+              <PanelButton onClick={onCloseRawViewer}>
+                <Icon name="arrowLeft" />
+                <span>Back to browser</span>
+              </PanelButton>
               <span className="ctx-sec-title ctx-raw-title">
                 {rawItemView.body?.title ?? rawItemView.item.label}
               </span>

@@ -10,7 +10,7 @@ import type {
 
 type Rgb = readonly [number, number, number];
 
-// These mirror theme tokens exercised in visual-contract.browser.test.tsx.
+// Mirrors the light/dark surface tokens in webview/src/ui/base.css.
 // A 4.55 target leaves room for the browser's 8-bit color-mix rounding.
 const NAME_THEMES = {
   light: {
