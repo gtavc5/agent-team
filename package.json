@@ -44,10 +44,5 @@
     "tsx": "^4.23.15",
     "typescript": "~7.0.2",
     "vite": "^8.4.1"
-  },
-  "overrides": {
-    "@earendil-works/pi-coding-agent@1.10.0": {
-      "minimatch": "^11.0.11"
-    }
   }
 }

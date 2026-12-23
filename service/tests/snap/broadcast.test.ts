@@ -330,25 +330,51 @@ describe("broadcast parity", () => {
     expect(JSON.stringify(workspaceState)).not.toContain("liveThinking");
   });
 
-  it.each([
-    ["codex", "steer-late-command", "item/commandExecution/outputDelta"],
-    ["pi", "tools-bash-edit", "tool_execution_update"],
-  ] as const)("%s publishes tool output as agent progress only", async (backend, name, method) => {
-    const tape = readRecording(recordingPath(backend, name));
+  it("pi publishes tool output as agent progress only", async () => {
+    const tape = readRecording(recordingPath("pi", "tools-bash-edit"));
     const output = tape.entries.find(
-      (e) =>
-        "frame" in e &&
-        (e.frame as Record<string, unknown>)[backend === "codex" ? "method" : "type"] === method,
+      (e) => "frame" in e && (e.frame as Record<string, unknown>).type === "tool_execution_update",
     )!;
     const base = Date.parse(tape.header.recordedAt) - tape.entries.at(-1)!.t;
     const at = base + output.t;
-    const { frames } = await captureBroadcast(backend, tape, await loadFixture(backend, name));
+    const { frames } = await captureBroadcast(
+      "pi",
+      tape,
+      await loadFixture("pi", "tools-bash-edit"),
+    );
     const updates = frames.filter((f) => f.t === at);
     expect(updates).toHaveLength(1);
     expect(updates[0]).toMatchObject({
       type: "agent_updated",
       agent: { busy: true, lastStreamAt: at },
     });
+  });
+
+  it("codex publishes bounded tool_progress alongside agent progress for outputDelta", async () => {
+    const tape = readRecording(recordingPath("codex", "steer-late-command"));
+    const output = tape.entries.find(
+      (e) =>
+        "frame" in e &&
+        (e.frame as Record<string, unknown>).method === "item/commandExecution/outputDelta",
+    )!;
+    const base = Date.parse(tape.header.recordedAt) - tape.entries.at(-1)!.t;
+    const at = base + output.t;
+    const { frames, workspaceState } = await captureBroadcast(
+      "codex",
+      tape,
+      await loadFixture("codex", "steer-late-command"),
+    );
+    const updates = frames.filter((f) => f.t === at);
+    expect(updates).toHaveLength(2);
+    expect(updates[0]).toMatchObject({
+      type: "stream_event",
+      event: { kind: "tool_progress", content: "apricot\n" },
+    });
+    expect(updates[1]).toMatchObject({
+      type: "agent_updated",
+      agent: { busy: true, lastStreamAt: at },
+    });
+    expect(JSON.stringify(workspaceState)).not.toContain("liveOutput");
   });
 
   it.each([

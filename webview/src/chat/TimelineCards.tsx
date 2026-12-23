@@ -164,6 +164,7 @@ function eventFromTraceRow(row: TraceRow): StreamEvent {
     toolName: row.toolName,
     toolUseId: row.toolUseId,
     toolResult: row.toolResult,
+    liveOutput: row.liveOutput,
     isMarkdown: row.isMarkdown,
     toolResultIsMarkdown: row.toolResultIsMarkdown,
     ...(row.failed && (row.kind === "tool_use" ? { toolResultIsError: true } : { isError: true })),
@@ -293,7 +294,7 @@ function SubagentDetails({
           {page.truncated && (
             <div className="subagent-loading">Some detail was shortened to fit this page.</div>
           )}
-          {!page.totalEvents && !page.prompt && !page.result && (
+          {!page.totalEvents && !page.prompt && !page.result && !page.liveText && (
             <div className="subagent-loading">
               {status === "queued"
                 ? "Starting…"
@@ -323,6 +324,11 @@ function SubagentDetails({
                       </TranscriptChoiceScope>,
                     ],
               )}
+            </div>
+          )}
+          {page.liveText && !page.result && (
+            <div className="subagent-summary">
+              <MdBlock>{page.liveText}</MdBlock>
             </div>
           )}
           {page.result && (

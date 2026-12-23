@@ -33,8 +33,8 @@ const CODEX_CONTEXT = 272_000;
 const CODEX_CONTEXT_1M = 872_000;
 const CODEX_FAST = "priority";
 
-// Native catalog defaults and maximum context windows (including 0.177.3's
-// embedded GPT-6.3-Astra). [1m] is a YAAT override, not a wire slug.
+// Native catalog defaults and maximum context windows (pinned at 0.179.0,
+// including embedded GPT-6.3-Astra). [1m] is a YAAT override, not a wire slug.
 function codexPair(
   id: string,
   label: string,

@@ -356,3 +356,71 @@ it("uses the turn's model, not the agent's current model", () => {
   expect(getByText("opus 5.5")).toBeTruthy();
   expect(queryByText("fable 5.1")).toBeNull();
 });
+
+describe("live tool output and subagent preview", () => {
+  it("shows live output on a running tool call and transitions to final result", () => {
+    const view = messageView([agent("a1", { name: "A", model: "m", avatar: "x", color: "#fff" })]);
+    const runningEv = event("tool_use", {
+      toolName: "Bash",
+      toolUseId: "cmd_1",
+      content: "**Bash**\n```bash\nsleep 10\n```",
+      liveOutput: "step 1\n",
+      startedAt: Date.now() - 1000,
+    });
+    const dom = render(
+      view(message("m1", { agentId: "a1", status: "streaming", events: [runningEv] })),
+    );
+    fireEvent.click(dom.getByRole("button", { name: "Expand steps" }));
+    const toggle = dom.getByRole("button", { name: /Live output \(7 chars, live\)/ });
+    fireEvent.click(toggle);
+    expect(dom.getByText("step 1")).toBeTruthy();
+
+    dom.rerender(
+      view(
+        message("m1", {
+          agentId: "a1",
+          status: "done",
+          events: [
+            { ...runningEv, liveOutput: undefined, toolResult: "finished", durationMs: 500 },
+          ],
+        }),
+      ),
+    );
+    expect(dom.getByRole("button", { name: /Hide result \(8 chars\)/ })).toBeTruthy();
+    expect(dom.getByText("finished")).toBeTruthy();
+  });
+
+  it("renders running subagent liveText and child tool liveOutput from trace pages", () => {
+    const ev = sa({
+      status: "running",
+      liveText: "Scanning files…",
+      events: [
+        event("tool_use", {
+          toolName: "Bash",
+          toolUseId: "child_cmd",
+          content: "**Bash**\n```bash\nls\n```",
+          liveOutput: "fileA\n",
+        }),
+      ],
+    });
+    const view = render(
+      <SubagentTraceContext
+        value={{
+          workspaceId: "ws",
+          epoch: 1,
+          requestPage: ({ taskId }, window, receive) => {
+            receive(readTracePage(1, [ev], taskId, window));
+            return () => {};
+          },
+        }}
+      >
+        <SubAgentItem ev={ev} messageId="reply" />
+      </SubagentTraceContext>,
+    );
+    fireEvent.click(view.getByRole("button", { name: /Expand subagent/ }));
+    expect(view.getByText("Scanning files…")).toBeTruthy();
+    expect(view.queryByText("Working…")).toBeNull();
+    fireEvent.click(view.getByRole("button", { name: /Live output \(6 chars, live\)/ }));
+    expect(view.getByText("fileA")).toBeTruthy();
+  });
+});

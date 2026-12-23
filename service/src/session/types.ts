@@ -40,6 +40,7 @@ export type StreamEventKind =
   | "text"
   | "text_delta"
   | "tool_use"
+  | "tool_progress"
   | "tool_result"
   | "result"
   | "error"

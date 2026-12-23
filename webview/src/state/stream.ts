@@ -183,7 +183,11 @@ function sameEvents(cur: StreamEvent[] = [], next: StreamEvent[] = []): boolean 
       if (n.kind === "tool_use") {
         const had = c.toolResult != null || c.resultLength != null;
         const has = n.toolResult != null || n.resultLength != null;
-        return had === has && !!c.toolResultIsError === !!n.toolResultIsError;
+        return (
+          had === has &&
+          !!c.toolResultIsError === !!n.toolResultIsError &&
+          c.liveOutput === n.liveOutput
+        );
       }
       if (!n.subagent) return true;
       return (

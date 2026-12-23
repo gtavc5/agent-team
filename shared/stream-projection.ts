@@ -89,13 +89,25 @@ export function mergeToolResult<E extends StreamEvent>(
     ...(result.isError && { toolResultIsError: true }),
     ...(result.durationMs != null && { durationMs: result.durationMs }),
   };
-  return fieldsMatch(call, fields) ? call : { ...call, ...fields };
+  if (call.liveOutput === undefined && fieldsMatch(call, fields)) return call;
+  const { liveOutput: _live, ...rest } = call;
+  return { ...(rest as E), ...fields };
 }
 
 export function attachToolResult<E extends StreamEvent>(events: readonly E[], result: E) {
   if (result.kind !== "tool_result" || !result.toolUseId) return;
   const index = events.findIndex(toolCallFor(result.toolUseId));
   if (index >= 0) return { index, event: mergeToolResult(events[index], result) };
+}
+
+export function attachToolProgress<E extends StreamEvent>(events: readonly E[], progress: E) {
+  if (progress.kind !== "tool_progress" || !progress.toolUseId) return;
+  const index = events.findIndex(toolCallFor(progress.toolUseId));
+  if (index < 0) return;
+  const call = events[index];
+  if (call.toolResult != null) return;
+  if (call.liveOutput === progress.content) return;
+  return { index, event: { ...call, liveOutput: progress.content } };
 }
 
 export function executionFields(patch?: SubAgentInfo): Partial<SubAgentInfo> {
@@ -125,6 +137,7 @@ export function finishSubagentInfo<S extends SubAgentInfo>(
   } else {
     subagent.usage = usage;
   }
+  delete subagent.liveText;
   return subagent;
 }
 
@@ -203,6 +216,13 @@ export class StreamProjection<E extends StreamEvent> {
 
   attachToolResult(result: E): boolean {
     const attached = attachToolResult(this.events, result);
+    if (!attached) return false;
+    this.replace(attached.index, attached.event);
+    return true;
+  }
+
+  attachToolProgress(progress: E): boolean {
+    const attached = attachToolProgress(this.events, progress);
     if (!attached) return false;
     this.replace(attached.index, attached.event);
     return true;
@@ -326,6 +346,9 @@ export class StreamProjection<E extends StreamEvent> {
       case "tool_result":
         if (this.attachToolResult(event)) return event;
         break;
+      case "tool_progress":
+        this.attachToolProgress(event);
+        return event;
       case "retry": {
         if (!event.content) return event;
         if (this.noRetry) break;

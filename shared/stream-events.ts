@@ -40,6 +40,8 @@ export interface SubAgentInfo {
   transcriptRevision?: number;
   eventCount?: number;
   cancellable?: boolean;
+  // Ephemeral live reasoning/reply tail while running; served via trace paging, never persisted.
+  liveText?: string;
 }
 
 export interface StreamEvent {
@@ -68,6 +70,8 @@ export interface StreamEvent {
   thinkingFollows?: true;
   // Start of a tool call or a live thinking block (ms since the epoch).
   startedAt?: number;
+  // Ephemeral bounded output tail for a running tool call; never persisted.
+  liveOutput?: string;
   waitingSince?: number | null;
   tokens?: number;
   // Null means unknown occupancy; omission leaves it unchanged.
@@ -82,18 +86,27 @@ export interface StreamEvent {
 // Bounded in-flight thinking buffer shared by server projection and client hydration
 // so reconnect snapshots and live streams converge on the same visible tail.
 export const LIVE_THINKING_MAX_CHARS = 64 * 1024;
-const LIVE_THINKING_TRUNCATED_PREFIX = "…";
+export const LIVE_TOOL_OUTPUT_MAX_CHARS = 4 * 1024;
+const LIVE_TRUNCATED_PREFIX = "…";
 
-export function appendLiveThinking(current: string, delta: string): string {
+function appendLiveTail(current: string, delta: string, maxChars: number): string {
   if (!delta) return current;
   const combined = current + delta;
-  if (combined.length <= LIVE_THINKING_MAX_CHARS) return combined;
-  let body = combined.slice(-(LIVE_THINKING_MAX_CHARS - LIVE_THINKING_TRUNCATED_PREFIX.length));
+  if (combined.length <= maxChars) return combined;
+  let body = combined.slice(-(maxChars - LIVE_TRUNCATED_PREFIX.length));
   // Avoid splitting a UTF-16 surrogate pair at the truncation boundary.
   if (body.length > 0 && body.charCodeAt(0) >= 0xdc00 && body.charCodeAt(0) <= 0xdfff) {
     body = body.slice(1);
   }
-  return LIVE_THINKING_TRUNCATED_PREFIX + body;
+  return LIVE_TRUNCATED_PREFIX + body;
+}
+
+export function appendLiveThinking(current: string, delta: string): string {
+  return appendLiveTail(current, delta, LIVE_THINKING_MAX_CHARS);
+}
+
+export function appendLiveToolOutput(current: string, delta: string): string {
+  return appendLiveTail(current, delta, LIVE_TOOL_OUTPUT_MAX_CHARS);
 }
 
 // Placement survives summary reload without inspecting thinking or tool bodies.

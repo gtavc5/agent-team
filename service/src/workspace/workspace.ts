@@ -89,9 +89,11 @@ import {
   clearRetry,
   clearLiveTiming,
   findMessageEvent,
+  isEphemeralStreamEvent,
   normalizeEvents,
   projectReplyEvent,
   projectSubagentEvent,
+  projectToolProgress,
   projectToolResult,
   projectLiveProgress,
   withoutLiveTiming,
@@ -584,6 +586,11 @@ export class Workspace {
   // Every change a client is told about is one to save.
   private streamed(msg: Message, event: StreamEvent): void {
     this.changed.add(msg.id);
+    this.streamEphemeral(msg, event);
+  }
+
+  // Ephemeral live progress updates clients without marking the transcript dirty on disk.
+  private streamEphemeral(msg: Message, event: StreamEvent): void {
     const agent = msg.agentId ? this.agents.get(msg.agentId) : undefined;
     const { timed, streamAt, retryLabel } = projectLiveProgress(msg, event, agent);
     this.cb?.onStreamEvent(this.id, msg, timed, streamAt, retryLabel);
@@ -778,7 +785,9 @@ export class Workspace {
 
   private streamSubagent(msg: Message, event: StreamEvent): void {
     const projected = projectSubagentEvent(msg, event);
-    if (projected) this.streamed(msg, projected);
+    if (!projected) return;
+    if (isEphemeralStreamEvent(event)) this.streamEphemeral(msg, projected);
+    else this.streamed(msg, projected);
   }
 
   private streamLateToolResult(message: Message, event: StreamEvent): void {
@@ -898,6 +907,11 @@ export class Workspace {
       if (event.kind === "retry" && !event.content) {
         if (entry.live.currentMsg && clearRetry(entry.live.currentMsg, event))
           this.streamed(entry.live.currentMsg, event);
+        return;
+      }
+      if (event.kind === "tool_progress" && event.toolUseId) {
+        const owner = projectToolProgress(this.messages, event, entry.live.currentMsg ?? undefined);
+        if (owner) this.streamEphemeral(owner, event);
         return;
       }
 
