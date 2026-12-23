@@ -77,7 +77,7 @@ export function quotaRowLabels(rows: QuotaRow[]): string[] {
     const base = bases[i];
     if ((providersByBase.get(base)?.size ?? 0) <= 1) return base;
     if (row.provider === "native-codex") return `${base} (native)`;
-    if (row.provider === "openai-codex") return `${base} (Pi)`;
+    if (row.provider === "openai-codex") return `${base} (𝝿)`;
     return `${base} (${row.provider})`;
   });
 }

@@ -213,7 +213,8 @@ export function UsageDashboard({ onClose, onSelectWorkspace, workspaces }: Dashb
               {data.sourcesPending && scanChip}
               {data.incompleteSources > 0 && (
                 <span className="bp-chip warn" title={partialTitle}>
-                  {data.incompleteSources} partial
+                  {data.incompleteSources} partial{" "}
+                  {data.incompleteSources === 1 ? "source" : "sources"}
                 </span>
               )}
             </span>

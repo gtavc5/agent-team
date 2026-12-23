@@ -167,7 +167,7 @@ export class ProjectManager {
     name: string,
     root: string | null,
     cwd?: string,
-    selection?: { model: string; defaultEffort?: string },
+    selection?: { model: string; defaultEffort?: string; impliedEffort?: string },
   ) {
     const taken = root !== null && this.findByRoot(root);
     if (taken) throw new Error(`${root} is already the project "${taken.name}"`);
@@ -183,7 +183,7 @@ export class ProjectManager {
       this.store.save(project);
       this.board.issues(project.id);
       if (selection) {
-        const { model, defaultEffort } = selection;
+        const { model, defaultEffort, impliedEffort } = selection;
         const preset = this.dispatch.agentPresets()[0] ?? this.dispatch.agentPresets(true)[0];
         const identity = this.host.projectDefaults?.();
         this.host.addAgent(
@@ -192,7 +192,7 @@ export class ProjectManager {
           model,
           identity?.lead_avatar ?? preset?.avatar ?? "L",
           identity?.lead_color ?? preset?.color ?? "#8AB4F8",
-          defaultEffort,
+          impliedEffort ?? defaultEffort,
         );
       }
       info = this.projectInfo(project);

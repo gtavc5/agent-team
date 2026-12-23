@@ -10,6 +10,8 @@ import { ErrorBanner, PanelButton } from "./session-context/primitives";
 import { SessionOverviewCards } from "./session-context/SessionOverviewCards";
 import { useSessionContextController } from "./session-context/useSessionContextController";
 
+export { clearSessionContextCache } from "./session-context/useContextSnapshots";
+
 /** The webview-side runtime agent shape (mirrors the service AgentRuntimeInfo). */
 export type AgentRuntimeInfo = AgentInfo;
 
@@ -51,7 +53,9 @@ export function SessionContext({
 
   const agentSwitchOptions = agents.map((agent) => {
     const metadata = snapshot?.agents?.find((candidate) => candidate.id === agent.id);
-    const title = metadata ? `${metadata.backend} / ${metadata.model}` : agent.model || undefined;
+    const title = metadata
+      ? `${metadata.backend === "pi" ? "𝝿" : metadata.backend} / ${metadata.model}`
+      : agent.model || undefined;
     return {
       value: agent.id,
       label: (
@@ -139,14 +143,14 @@ export function SessionContext({
               {isClearHistoryCapped ? ` · recent ${snapshot.retiredSessionsLimit}` : ""}
             </span>
           )}
-          {modelMetadataText && (
-            <span className="ctx-toolbar-meta" title={modelMetadataText}>
-              {modelMetadataText}
-            </span>
-          )}
           {statusPillText && <span className="ctx-status-pill">{statusPillText}</span>}
           {requestState.loadingStepBrowser && (
-            <span className="ctx-toolbar-meta">Loading step…</span>
+            <span className="ctx-toolbar-meta ctx-loading-step">Loading step…</span>
+          )}
+          {modelMetadataText && (
+            <span className="ctx-toolbar-meta ctx-model-meta" title={modelMetadataText}>
+              {modelMetadataText}
+            </span>
           )}
         </div>
       </div>
@@ -219,7 +223,9 @@ export function SessionContext({
             expandedItemId={controller.expandedItemId}
             toolSearchQuery={controller.toolSearchQuery}
             toolSortOrder={controller.toolSortOrder}
+            toolExtraCount={controller.toolExtraCount}
             rawItemView={controller.rawItemView}
+            itemPreviews={controller.itemPreviews}
             stepBrowserError={requestState.stepBrowserError}
             stepBrowserSourceChanged={requestState.stepBrowserSourceChanged}
             onRetryStepBrowser={controller.retryStepBrowser}
@@ -228,6 +234,8 @@ export function SessionContext({
             onToggleItem={controller.toggleItem}
             onToolSearchChange={controller.setToolSearchQuery}
             onToggleToolSortOrder={controller.toggleToolSortOrder}
+            onLoadMoreTools={controller.loadMoreTools}
+            onRetryItemPreview={controller.retryItemPreview}
             onOpenRawViewer={controller.openRawViewer}
             onCloseRawViewer={controller.closeRawViewer}
             onRetryRawItem={controller.retryRawItem}

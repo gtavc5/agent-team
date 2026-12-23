@@ -426,6 +426,7 @@ describe("Aside in the browser", () => {
         (el) => el.textContent,
       );
       const transcript = card().textContent;
+      expect(transcript).toContain("Perseus & Laffey · blind parallel");
       expect(transcript).toMatch(/Review\?[\s\S]*Perseus take[\s\S]*Laffey take/);
       return { personas, collapsedSummary, transcript };
     };

@@ -1,4 +1,5 @@
 import type { ModelOption } from "../domain/client";
+import { sameLogicalModel } from "./models";
 
 export function selectableLevels(levels?: string[]): levels is string[] {
   return !!levels?.some((level) => level !== "off");
@@ -9,7 +10,8 @@ export function effortOf(
   models: ModelOption[],
   model: string,
 ): { levels: string[]; fallback?: string } {
-  const opt = models.find((m) => m.id === model);
+  const opt =
+    models.find((m) => m.id === model) ?? models.find((m) => sameLogicalModel(m.id, model));
   return {
     levels: selectableLevels(opt?.effortLevels) ? opt.effortLevels : [],
     fallback: opt?.effort ?? opt?.defaultEffort,

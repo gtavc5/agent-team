@@ -190,18 +190,25 @@ export function SessionOverviewCards({ snapshot }: { snapshot: SessionContextRes
         cumulativeArcOffset += arcLength;
         return arc;
       });
+  const plural = (n: number, unit: string) => `${n} ${n === 1 ? unit : `${unit}s`}`;
   const timingSubtitle = !timing.available
     ? "Observed timing unavailable"
     : isPartialTiming
       ? timing.toolRuns > 0
-        ? `Partial · ${timing.toolRuns} tools · model n/a`
-        : `Partial · ${timing.compactionRuns} ${timing.compactionRuns === 1 ? "compaction" : "compactions"} · model n/a`
+        ? `Partial · ${plural(timing.toolRuns, "tool")} · model n/a`
+        : `Partial · ${plural(timing.compactionRuns, "compaction")} · model n/a`
       : isElapsedTiming
-        ? `Observed · ${summary.totalTurns > 0 ? `${summary.totalTurns} ${summary.totalTurns === 1 ? "turn" : "turns"} · ` : ""}${timing.toolRuns} tools`
-        : `Observed · ${observedCallCount} calls · ${timing.toolRuns} tools`;
+        ? `Observed · ${summary.totalTurns > 0 ? `${plural(summary.totalTurns, "turn")} · ` : ""}${plural(timing.toolRuns, "tool")}`
+        : `Observed · ${plural(observedCallCount, "call")} · ${plural(timing.toolRuns, "tool")}`;
 
   const timingDonut = (
-    <svg width={92} height={92} viewBox="0 0 92 92" role="img" aria-label="Active time breakdown">
+    <svg
+      width={92}
+      height={92}
+      viewBox="0 0 92 92"
+      role="img"
+      aria-label={`${donutCenterSubtitle} time breakdown`}
+    >
       <DonutArcCircle stroke="var(--border)" strokeWidth={8.5} />
       {donutArcs.map((arc, index) => {
         const dashArray = `${arc.arcLength.toFixed(1)} ${(circumference - arc.arcLength).toFixed(1)}`;
@@ -237,7 +244,10 @@ export function SessionOverviewCards({ snapshot }: { snapshot: SessionContextRes
           title="Session Tokens"
           subtitle={
             <>
-              {summary.totalSteps} steps{showTurns ? ` · ${summary.totalTurns} turns` : ""}
+              {plural(summary.totalSteps, "step")}
+              {showTurns && summary.totalTurns > 0
+                ? ` · ${plural(summary.totalTurns, "turn")}`
+                : ""}
             </>
           }
           trailing={

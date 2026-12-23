@@ -3,13 +3,14 @@ import type { AgentInfo, CodexAuthState, ModelOption, Project, Workspace } from 
 import { AgentAvatar } from "../workspace/avatar";
 import { ConfirmDialog } from "../workspace/dialogs";
 import {
-  CODEX_SETUP_VALUE,
+  dedupeLogicalModels,
   isCodexSetup,
-  modelLabels,
   needsCodexSetup,
+  sameLogicalModel,
   shortModel,
   usableModels,
 } from "../workspace/models";
+import { ModelSelect } from "../workspace/ModelSelect";
 import {
   defaultEffortLabel,
   EffortSelect,
@@ -369,7 +370,7 @@ function SessionCard({
                     )}
                     <ReportSwitch
                       link={w.projectLink}
-                      className="panel-btn"
+                      className=""
                       onSet={(reports) => actions.onSetReporting(w.id, reports)}
                     />
                     {state === "archived" ? (
@@ -582,8 +583,7 @@ function AgentRow({
     ctx &&
     `${ctx.estimated ? "Estimate: " : ""}${ctx.tokens.toLocaleString()} of ${ctx.window.toLocaleString()} tokens`;
   const hiddenTasks = archived || readOnly ? outstandingBackgroundTasks(a).length : 0;
-  const { backend, allowOtherBackend, ids } = switchable(a, models, codexAuth);
-  const modelOptions = modelLabels(ids);
+  const { backend, allowOtherBackend, options: modelOptions } = switchable(a, models, codexAuth);
   const showCodexSetup =
     !archived &&
     !readOnly &&
@@ -645,36 +645,21 @@ function AgentRow({
             </div>
             <span className="ap-meta">
               {hasModelSelect ? (
-                <span className="ap-choice">
-                  <span className="ap-choice-label clip" aria-hidden="true">
-                    {modelOptions.find(({ id }) => id === a.model)?.label}
-                  </span>
-                  <select
-                    className="ap-model"
-                    aria-label={`${a.name}'s model`}
-                    title={`${a.model} · Switch model and keep the conversation`}
-                    value={a.model}
-                    onChange={(e) => {
-                      if (isCodexSetup(e.target.value)) {
-                        onOpenCodexSetup?.();
-                        return;
-                      }
-                      onModel(e.target.value);
-                    }}
-                  >
-                    {modelOptions.map(({ id, label }) => (
-                      <option key={id} value={id}>
-                        {label}
-                      </option>
-                    ))}
-                    {showCodexSetup && (
-                      <option value={CODEX_SETUP_VALUE} className="codex-unauth-option">
-                        Codex (not signed in)
-                      </option>
-                    )}
-                  </select>
-                  <Icon name="chevron" />
-                </span>
+                <ModelSelect
+                  variant="inline"
+                  models={modelOptions}
+                  value={a.model}
+                  showCodexSetup={showCodexSetup}
+                  ariaLabel={`${a.name}'s model`}
+                  title={`${a.model} · Switch model and keep the conversation`}
+                  onChange={(next) => {
+                    if (isCodexSetup(next)) {
+                      onOpenCodexSetup?.();
+                      return;
+                    }
+                    onModel(next);
+                  }}
+                />
               ) : (
                 <span className="clip ap-meta-model" title={a.model}>
                   {shortModel(a.model)}
@@ -741,20 +726,26 @@ function AgentRow({
   );
 }
 
-// A conversation stays on its backend. The current model is always selectable.
+// A conversation stays on its backend. The current model is always selectable,
+// and shared Gemini quota lanes collapse to one logical option.
 function switchable(
   a: AgentInfo,
   models: ModelOption[],
   codexAuth?: CodexAuthState | null,
-): { backend: "pi" | "codex"; allowOtherBackend: boolean; ids: string[] } {
+): { backend: "pi" | "codex"; allowOtherBackend: boolean; options: ModelOption[] } {
   const backend =
-    models.find((m) => m.id === a.model)?.backend ?? (a.model.startsWith("gpt-") ? "codex" : "pi");
+    (models.find((m) => m.id === a.model) ?? models.find((m) => sameLogicalModel(m.id, a.model)))
+      ?.backend ?? (a.model.startsWith("gpt-") ? "codex" : "pi");
   const allowOtherBackend = !!(a.canSwitchBackend && !a.busy && agentState(a) === "idle");
   const usable = usableModels(models, codexAuth);
-  const ids = usable.filter((m) => allowOtherBackend || m.backend === backend).map((m) => m.id);
-  return {
-    backend,
-    allowOtherBackend,
-    ids: ids.includes(a.model) ? ids : [a.model, ...ids],
-  };
+  const logical = dedupeLogicalModels(
+    usable.filter((m) => allowOtherBackend || m.backend === backend),
+    [a.model],
+  );
+  const options = logical.some((m) => m.id === a.model)
+    ? logical
+    : logical.some((m) => sameLogicalModel(m.id, a.model))
+      ? logical.map((m) => (sameLogicalModel(m.id, a.model) ? { ...m, id: a.model } : m))
+      : [{ id: a.model, label: shortModel(a.model), backend }, ...logical];
+  return { backend, allowOtherBackend, options };
 }

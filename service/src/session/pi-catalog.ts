@@ -52,6 +52,8 @@ export class PiCatalog {
   private available: PiAvailableModel[] = [];
   private filtered?: PiAvailableModel[];
   private replayModels = new Set<string>();
+  // Maps canonical model ID -> (advertised ACP variant ID -> reasoning effort).
+  private variantLevels = new Map<string, Map<string, string>>();
   applied?: string;
   effort?: string;
   levels?: string[];
@@ -66,6 +68,17 @@ export class PiCatalog {
 
     this.agentDir = agentDir;
     this.available = models.map(metadata);
+    this.variantLevels = new Map();
+    for (const model of models) {
+      if (!providerCapabilities(model.provider).variantEfforts || !model.thinkingLevelMap) continue;
+      const byVariant = new Map<string, string>();
+      for (const level of levels) {
+        const variant = model.thinkingLevelMap[level];
+        if (typeof variant === "string" && variant.length > 0 && !byVariant.has(variant))
+          byVariant.set(variant, level);
+      }
+      if (byVariant.size) this.variantLevels.set(`${model.provider}/${model.id}`, byVariant);
+    }
     this.replayModels = new Set(
       models
         .filter(({ provider, api }) => statelessPiReplay(provider, api))
@@ -90,9 +103,22 @@ export class PiCatalog {
       // path.matchesGlob treats '/' as a directory separator, so flatten provider/model
       // separators first so a single '*' wildcard can span across 'provider/model'.
       const flat = (id: string) => id.replaceAll("/", ":");
-      const match = (id: string) =>
-        filters.some((p) => typeof p === "string" && path.matchesGlob(flat(id), flat(p)));
-      this.filtered = this.available.filter((m) => match(m.id) || match(m.modelId));
+      const patterns = filters.filter((p): p is string => typeof p === "string");
+      const exact = new Set(patterns);
+      const match = (id: string) => patterns.some((p) => path.matchesGlob(flat(id), flat(p)));
+      // Let an exact legacy effort-qualified ACP pin match the canonical model whose
+      // thinkingLevelMap advertises that variant ID without expanding globs over variants.
+      const matchVariant = (m: PiAvailableModel) => {
+        const variants = this.variantLevels.get(m.id);
+        if (!variants) return false;
+        for (const variant of variants.keys()) {
+          if (exact.has(`${m.provider}/${variant}`) || exact.has(variant)) return true;
+        }
+        return false;
+      };
+      this.filtered = this.available.filter(
+        (m) => match(m.id) || match(m.modelId) || matchVariant(m),
+      );
     } else this.filtered = this.available;
     return this.filtered;
   }
@@ -101,8 +127,36 @@ export class PiCatalog {
     return this.replayModels.has(id);
   }
 
+  /** Resolve a requested model ID (including legacy effort-qualified ACP variant IDs)
+   * against the currently enabled catalog, returning any effort implied by the variant. */
+  resolve(
+    id = this.applied,
+    effort?: string,
+  ): { model: PiAvailableModel; effort?: string } | undefined {
+    if (!id) return undefined;
+    const exact = this.models.find((m) => m.id === id || m.modelId === id);
+    if (exact) return { model: exact };
+    for (const m of this.models) {
+      const variants = this.variantLevels.get(m.id);
+      if (!variants) continue;
+      const matched =
+        (id.startsWith(`${m.provider}/`)
+          ? variants.get(id.slice(m.provider.length + 1))
+          : undefined) ?? (!id.includes("/") ? variants.get(id) : undefined);
+      if (matched) return { model: m, effort: matched };
+    }
+    // Reverse fallback when an account only advertises a single effort-qualified variant ID.
+    if (effort) {
+      const single = this.models.find(
+        (m) => m.id === `${id}-${effort}` || m.modelId === `${id}-${effort}`,
+      );
+      if (single) return { model: single, effort };
+    }
+    return undefined;
+  }
+
   find(id = this.applied) {
-    return this.models.find((m) => m.id === id || m.modelId === id);
+    return this.resolve(id)?.model;
   }
 
   constructor(
@@ -128,9 +182,15 @@ export class PiCatalog {
       if (isCurrent && !isCurrent()) throw new Error("Pi startup identity mismatch");
     };
     const config = route ?? this.config;
-    const m = this.find(config.model);
+    const resolved = this.resolve(config.model, config.effort);
+    const m = resolved?.model;
     if (config.model && !m && (route || config.model !== this.applied))
       throw Error(`Pi model not available: ${config.model}`);
+    if (!route && m && config.model && m.id !== config.model) {
+      config.model = m.id;
+      if (!config.effort && resolved?.effort) config.effort = resolved.effort;
+    }
+    const desiredEffort = config.effort ?? resolved?.effort;
     const changingModel = m && config.model && m.id !== this.applied;
     if (changingModel) {
       const selected = await rpc.call("set_model", { provider: m.provider, modelId: m.modelId });
@@ -147,14 +207,15 @@ export class PiCatalog {
     if (route?.effort && !this.levels?.includes(route.effort))
       throw Error(`Pi model ${this.applied} has no effort ${route.effort}`);
     if (!route) {
-      if (this.effort === undefined && config.effort && !this.levels?.includes(config.effort)) {
+      if (this.effort === undefined && desiredEffort && !this.levels?.includes(desiredEffort)) {
         this.effort = (await rpc.call("get_state")).thinkingLevel;
         guard();
       }
       this.validate();
     }
-    if (config.effort && config.effort !== this.effort) {
-      const requested = config.effort;
+    const effectiveEffort = route ? desiredEffort : config.effort;
+    if (effectiveEffort && effectiveEffort !== this.effort) {
+      const requested = effectiveEffort;
       await rpc.call("set_thinking_level", { level: requested });
       guard();
       this.effort = route ? undefined : requested;

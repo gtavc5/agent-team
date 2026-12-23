@@ -41,6 +41,7 @@ import { fileRoots } from "../panels/fileRoots";
 import type { FilesPanel } from "../panels/FilesPanel";
 import * as filesPanelLoader from "../panels/loadFilesPanel";
 import * as sessionContextLoader from "../panels/loadSessionContext";
+import { clearSessionContextForWorkspace } from "../panels/session-context/useContextSnapshots";
 import { Rail } from "../panels/Rail";
 import { RawTextPanel } from "../panels/RawTextPanel";
 import { PanelSpinner, SidePanel } from "../panels/SidePanel";
@@ -369,62 +370,116 @@ function FilesPanelHost({
   );
 }
 
-function SessionContextPanel({
+function ToolSidePanel({
+  openPanel,
   workspace,
+  project,
   connected,
+  files,
+  fileScope,
+  explicitOpen,
+  keepFile,
+  onOpenFile,
   chrome,
 }: {
+  openPanel: "files" | "changes" | "stats";
   workspace: Workspace;
+  project: Project | undefined;
   connected: boolean;
+  files: ReturnType<typeof useWorkspacePanels>["files"];
+  fileScope: string;
+  explicitOpen: number;
+  keepFile: ReturnType<typeof useWorkspacePanels>["keepFile"];
+  onOpenFile: (path: string) => void;
   chrome: ReturnType<typeof useWorkspacePanels>["filesChrome"];
 }) {
-  const [loading, setLoading] = useState(true);
-  const [refreshToken, setRefreshToken] = useState(0);
-  return (
-    <SidePanel
-      title="Session context"
-      subtitle={workspace.name}
-      {...chrome}
-      actions={
-        <button
-          type="button"
-          className="side-panel-btn"
-          aria-label="Refresh"
-          title="Refresh"
-          disabled={loading}
-          onClick={() => {
-            setLoading(true);
-            setRefreshToken((token) => token + 1);
-          }}
-        >
-          <Icon name="refresh" />
-        </button>
-      }
-    >
-      <LazyOverlay
-        loader={sessionContextLoader.loadSessionContext}
-        properties={{
-          workspaceId: workspace.id,
-          connected,
-          agents: workspace.agents,
-          maximized: chrome.maximized,
-          refreshToken,
-          onLoadingChange: setLoading,
-        }}
-        loading={
-          <div className="bp-empty">
-            <p role="status">Loading session context…</p>
-          </div>
+  const baseContextState = (wsId: string) => ({ wsId, loading: true, refreshToken: 0 });
+  const [contextState, setContextState] = useState(() => baseContextState(workspace.id));
+  const currentContext =
+    contextState.wsId === workspace.id ? contextState : baseContextState(workspace.id);
+  const setContextLoading = useCallback(
+    (loading: boolean) =>
+      setContextState((previous) => {
+        const base = previous.wsId === workspace.id ? previous : baseContextState(workspace.id);
+        return base.loading === loading ? previous : { ...base, loading };
+      }),
+    [workspace.id],
+  );
+  const title =
+    openPanel === "files" ? "Files" : openPanel === "changes" ? "Changes" : "Session context";
+  const subtitle = openPanel === "files" ? (project?.name ?? workspace.name) : workspace.name;
+  const actions =
+    openPanel === "stats" ? (
+      <button
+        type="button"
+        className="side-panel-btn"
+        aria-label="Refresh"
+        title="Refresh"
+        disabled={currentContext.loading}
+        onClick={() =>
+          setContextState((previous) => {
+            const base = previous.wsId === workspace.id ? previous : baseContextState(workspace.id);
+            return { ...base, loading: true, refreshToken: base.refreshToken + 1 };
+          })
         }
-        error={(retry) => (
-          <div className="bp-empty">
-            <p role="alert">Could not load session context.</p>
-            <button type="button" className="panel-btn" onClick={retry}>
-              Retry
-            </button>
-          </div>
-        )}
-      />
+      >
+        <Icon name="refresh" />
+      </button>
+    ) : undefined;
+  // Share one SidePanel shell across Files, Changes, and Session context so tab switches
+  // never stack exitPanel's vertical drop under @starting-style's horizontal slide.
+  return (
+    <SidePanel title={title} subtitle={subtitle} {...chrome} actions={actions} focusKey={openPanel}>
+      {openPanel === "files" && files && (
+        <FilesPanelHost
+          activeWsId={workspace.id}
+          project={project}
+          key={`files:${explicitOpen}`}
+          contentKey={`${fileScope}:${files.wsId}:${files.seq}`}
+          wsId={files.wsId}
+          target={files.ref}
+          onOpen={keepFile}
+        />
+      )}
+      {openPanel === "changes" && (
+        <FilesPanelHost
+          key="changes"
+          activeWsId={workspace.id}
+          project={project}
+          contentKey={JSON.stringify([workspace.id, workspace.cwd])}
+          wsId={workspace.id}
+          target={{ path: workspace.cwd }}
+          changesOnly
+          openFile={onOpenFile}
+        />
+      )}
+      {openPanel === "stats" && (
+        <LazyOverlay
+          key={workspace.id}
+          loader={sessionContextLoader.loadSessionContext}
+          properties={{
+            workspaceId: workspace.id,
+            connected,
+            agents: workspace.agents,
+            maximized: chrome.maximized,
+            refreshToken: currentContext.refreshToken,
+            onLoadingChange: setContextLoading,
+          }}
+          loading={
+            <div className="bp-empty">
+              <p role="status">Loading session context…</p>
+            </div>
+          }
+          error={(retry) => (
+            <div className="bp-empty">
+              <p role="alert">Could not load session context.</p>
+              <button type="button" className="panel-btn" onClick={retry}>
+                Retry
+              </button>
+            </div>
+          )}
+        />
+      )}
     </SidePanel>
   );
 }
@@ -875,6 +930,7 @@ export const WorkspaceView = memo(function WorkspaceView({
     hidePanel,
     hidePanelOnPhone,
     panelStyle,
+    panelAnimateWidth,
     railItems,
     fileScope,
     explicitOpen,
@@ -933,7 +989,10 @@ export const WorkspaceView = memo(function WorkspaceView({
       onRestore: client.unarchiveWorkspace,
       onSetReporting: client.setReporting,
       onAddAgent: openAddAgent,
-      onClearContext: client.clearContext,
+      onClearContext: (id, agentId) => {
+        clearSessionContextForWorkspace(id, agentId);
+        client.clearContext(id, agentId);
+      },
       onRemoveAgent: client.removeAgent,
       // Through the chat, so the switch shows where it happened.
       onSetModel: (id, agentId, model) => void client.sendMessage(id, `/model ${model}`, agentId),
@@ -1066,6 +1125,9 @@ export const WorkspaceView = memo(function WorkspaceView({
                         <span className="clip agents-chip-count">
                           {activeWs.agents.length} agents
                         </span>{" "}
+                        <span className="agents-chip-sep" aria-hidden="true">
+                          ·
+                        </span>{" "}
                         <span className="agents-chip-status">
                           {chipStatus(activeWs, connected)}
                         </span>
@@ -1140,7 +1202,11 @@ export const WorkspaceView = memo(function WorkspaceView({
               )}
             </div>
 
-            <div className="workspace-body" style={panelStyle}>
+            <div
+              className="workspace-body"
+              data-panel-animate={panelAnimateWidth ? "" : undefined}
+              style={panelStyle}
+            >
               <div
                 className="chat-column"
                 onFocusCapture={(event) => {
@@ -1433,44 +1499,22 @@ export const WorkspaceView = memo(function WorkspaceView({
                   chrome={listChrome}
                 />
               )}
-              {files && openPanel === "files" && (
-                <SidePanel
-                  title="Files"
-                  subtitle={activeProject?.name ?? activeWs?.name}
-                  {...filesChrome}
-                >
-                  <FilesPanelHost
-                    activeWsId={activeWsId}
-                    project={activeProject}
-                    key={explicitOpen}
-                    contentKey={`${fileScope}:${files.wsId}:${files.seq}`}
-                    wsId={files.wsId}
-                    target={files.ref}
-                    onOpen={keepFile}
-                  />
-                </SidePanel>
-              )}
-              {openPanel === "changes" && (
-                <SidePanel title="Changes" subtitle={activeWs.name} {...filesChrome}>
-                  <FilesPanelHost
-                    activeWsId={activeWsId}
-                    project={activeProject}
-                    contentKey={JSON.stringify([activeWs.id, activeWs.cwd])}
-                    wsId={activeWs.id}
-                    target={{ path: activeWs.cwd }}
-                    changesOnly
-                    openFile={(path) => {
-                      recordTelemetry("panel.files");
-                      showFile(activeWs.id, { path }, fileScope);
-                    }}
-                  />
-                </SidePanel>
-              )}
-              {openPanel === "stats" && (
-                <SessionContextPanel
-                  key={activeWs.id}
+              {((openPanel === "files" && files) ||
+                openPanel === "changes" ||
+                openPanel === "stats") && (
+                <ToolSidePanel
+                  openPanel={openPanel}
                   workspace={activeWs}
+                  project={activeProject}
                   connected={connected}
+                  files={files}
+                  fileScope={fileScope}
+                  explicitOpen={explicitOpen}
+                  keepFile={keepFile}
+                  onOpenFile={(path) => {
+                    recordTelemetry("panel.files");
+                    showFile(activeWs.id, { path }, fileScope);
+                  }}
                   chrome={filesChrome}
                 />
               )}
@@ -1597,7 +1641,7 @@ function chipStatus(ws: Workspace, connected: boolean): string {
       return s === "working" || s === "waiting" ? s : "idle";
     }),
   );
-  return summary === "idle" ? "Ready" : summary;
+  return summary === "idle" ? "ready" : summary;
 }
 
 function chipDot(ws: Workspace, connected: boolean): string {

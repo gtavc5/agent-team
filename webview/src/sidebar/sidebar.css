@@ -84,9 +84,30 @@
   user-select: none;
   border-radius: 99px;
   z-index: calc(var(--z-float) + 1);
-  transition: background-color var(--motion-fast) var(--ease-out);
-  &:is(:hover, :active, :focus-visible) {
-    background: color-mix(in srgb, var(--accent) 50%, transparent);
+  &::before {
+    content: "";
+    position: absolute;
+    inset: 0 auto 0 50%;
+    translate: -50% 0;
+    width: 2px;
+    pointer-events: none;
+    border-radius: 2px;
+    background: linear-gradient(
+      to bottom,
+      transparent calc(var(--resize-y, 50%) - 140px),
+      color-mix(in srgb, var(--accent) 28%, transparent) calc(var(--resize-y, 50%) - 56px),
+      var(--accent) var(--resize-y, 50%),
+      color-mix(in srgb, var(--accent) 28%, transparent) calc(var(--resize-y, 50%) + 56px),
+      transparent calc(var(--resize-y, 50%) + 140px)
+    );
+    opacity: 0;
+    transition: opacity var(--motion-fast) var(--ease-out);
+  }
+  &:is(:hover, :focus-visible)::before {
+    opacity: 0.78;
+  }
+  &:active::before {
+    opacity: 0.95;
   }
 }
 .sidebar-header {

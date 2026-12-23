@@ -174,7 +174,7 @@ export const BoardPage = memo(function BoardPage({
     <div ref={exitPanel} className="board-overlay" onClick={onClose}>
       <div
         ref={pageRef}
-        className={`board-page${detail ? " has-detail" : ""}${showNotes ? " is-notes" : ""}`}
+        className={`board-page${detail ? " has-detail" : ""}`}
         role="dialog"
         aria-modal="true"
         aria-label={`${project.name} ${mode}`}

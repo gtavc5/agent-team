@@ -351,6 +351,7 @@ class Prompt {
         itemId: id,
         title,
         source: "codex-rollout",
+        preview: preview.preview,
         ...shared.capRawBody(content),
         ...(call?.clipped && { truncated: true }),
       };
@@ -455,7 +456,7 @@ class Prompt {
         const name = sanitized(str(p.name)).slice(0, 128) || "tool";
         const input = sanitized(str(p.arguments ?? p.input));
         const tag = shared.shortToolTag(name);
-        const summary = oneLine(tag === name ? input : name + " " + input) || "No input";
+        const summary = shared.formatToolLabel(tag, name, input, "No input");
         if (str(p.call_id))
           this.calls.set(digest(str(p.call_id)), {
             name,
@@ -530,7 +531,7 @@ class Prompt {
       return {
         id,
         name: shared.PI_CATEGORY_NAMES[id],
-        items,
+        items: id === "tool" ? shared.stripOlderToolPreviews(items) : items,
         recorded: items.length > 0,
         estimatedTokens: step.categories.find((c) => c.id === id)?.tokens ?? 0,
       };
@@ -783,7 +784,11 @@ export function readCodexContext(
     logicalSessionKey,
     partial,
     model: latest,
-    channel,
+    channel: shared.resolveDisplayChannel(
+      steps.at(-1)?.model ? null : model,
+      steps.at(-1)?.model ?? null,
+      channel,
+    ),
     contextWindow: shared.inferContextWindow(latest, rollout?.window ?? configured),
     summary: summarize(steps, rollout?.compactionCount),
     timing: rollout?.timing ?? shared.emptyTiming(),

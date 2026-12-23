@@ -6,7 +6,7 @@ import { SUBAGENT_KINDS } from "../domain/streamEvents";
 import { formatRunTime, formatTokens } from "../ui/format";
 import { Icon, type IconName } from "../ui/Icon";
 import { telemetryTarget } from "../ui/telemetryEvents";
-import { shortModel } from "../workspace/models";
+import { normalizeSubagentModel, shortModel } from "../workspace/models";
 import { timelineBlocks, type TimelineBlock } from "./events";
 import { MdBlock } from "./markdown";
 import { SubagentTraceContext, useTracePage } from "./subagentTrace";
@@ -77,6 +77,10 @@ export const SubAgentItem = memo(function SubAgentItem({
   const outstanding = isOutstandingSubagentStatus(status);
   const ran = sa.durationMs ?? (outstanding ? undefined : sa.usage?.durationMs);
   const role = sa.description || "Subagent";
+  const { model: subagentModel, effort: subagentEffort } = normalizeSubagentModel(
+    sa.model,
+    sa.effort,
+  );
   return (
     <div className={`subagent-item subagent-${status}`}>
       <div
@@ -103,14 +107,14 @@ export const SubAgentItem = memo(function SubAgentItem({
           <span className="subagent-desc clip" title={role}>
             {role}
           </span>
-          {sa.model && (
-            <span className="subagent-model clip" title={sa.model}>
-              {shortModel(sa.model)}
+          {subagentModel && (
+            <span className="subagent-model clip" title={subagentModel}>
+              {shortModel(subagentModel)}
             </span>
           )}
-          {sa.effort && (
-            <span className="subagent-effort clip" title={`Effort: ${sa.effort}`}>
-              {sa.effort}
+          {subagentEffort && (
+            <span className="subagent-effort clip" title={`Effort: ${subagentEffort}`}>
+              {subagentEffort}
             </span>
           )}
         </span>

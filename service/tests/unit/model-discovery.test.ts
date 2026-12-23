@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../../src/config/config";
-import { probeModelDiscovery } from "../../src/server/model-discovery";
+import { describeModelDiscovery, probeModelDiscovery } from "../../src/server/model-discovery";
 import * as codex from "../../src/session/codex";
 import { LocalHost } from "../../src/session/host";
 import { startSeededServer } from "./helpers/seeded-server";
@@ -78,6 +78,24 @@ describe("probeModelDiscovery", () => {
       }),
     );
     expect(JSON.stringify(result)).not.toContain(secret);
+  });
+});
+
+describe("describeModelDiscovery", () => {
+  it("does not claim a canonical default when only a single physical ACP variant exists", () => {
+    const canonical = "antigravity-acp/gemini-4-neon";
+    const physical = `${canonical}-medium`;
+    fs.writeFileSync(path.join(base, "config.toml"), `[projects]\nmodel = "${canonical}"\n`);
+    const result = describeModelDiscovery(
+      loadConfig(base),
+      [{ id: physical, label: "Neon", backend: "pi", effortLevels: ["medium"] }],
+      undefined,
+      "authenticated",
+    );
+    expect(result.defaultModel).toBe(physical);
+    expect(result.issues).toContainEqual(
+      expect.objectContaining({ code: "configured_model_unavailable", source: "projects.model" }),
+    );
   });
 });
 

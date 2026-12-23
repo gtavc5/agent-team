@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import type * as SC from "../../../shared/session-context";
+import { recentToolStepSet } from "../../../shared/session-context";
 import { bundledProvider } from "../session/acp/capabilities";
 import { MODEL_OPTIONS } from "../config/presets";
 import type { LifecycleRecord } from "../session/lifecycle";
@@ -357,6 +358,72 @@ export function summarizeOneLine(text: string, maxChars = 140): string {
   return compact.length <= maxChars ? compact : `${compact.slice(0, maxChars - 1).trimEnd()}…`;
 }
 
+const TOOL_SUMMARY_KEYS =
+  "command Command cmd path Path file_path filepath file query url pattern prompt description summary toolSummary input text".split(
+    " ",
+  );
+
+export function resolveDisplayChannel(
+  configuredModel: string | null,
+  observedModel: string | null,
+  observedChannel: string | null,
+  fallbackChannel: string | null = null,
+): string | null {
+  if (!configuredModel) return observedChannel ?? fallbackChannel;
+  const prefix = configuredModel.includes("/")
+    ? configuredModel.slice(0, configuredModel.indexOf("/"))
+    : null;
+  if (observedModel && configuredModel !== observedModel) {
+    return prefix ?? fallbackChannel;
+  }
+  if (!observedModel && prefix && observedChannel && prefix !== observedChannel) {
+    return prefix;
+  }
+  return observedChannel ?? fallbackChannel;
+}
+
+export function summarizeToolArgs(args: unknown, maxChars = 140): string | null {
+  let target = args;
+  if (typeof target === "string") {
+    const trimmed = target.trim();
+    if (!trimmed) return null;
+    if (trimmed.startsWith("{")) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        if (isRecord(parsed)) target = parsed;
+      } catch {
+        // Fall through to plain one-line summary for malformed or truncated JSON strings.
+      }
+    }
+    if (typeof target === "string") return summarizeOneLine(target, maxChars);
+  }
+  if (!isRecord(target)) return null;
+  for (const value of [...TOOL_SUMMARY_KEYS.map((key) => target[key]), ...Object.values(target)]) {
+    let text: string | null = null;
+    if (typeof value === "string") text = value;
+    else if ((typeof value === "number" && Number.isFinite(value)) || typeof value === "boolean") {
+      text = String(value);
+    } else if (Array.isArray(value) && value.every((entry) => typeof entry === "string")) {
+      text = value.join(" ");
+    }
+    if (text !== null && text.trim().length > 0) return summarizeOneLine(text, maxChars);
+  }
+  return null;
+}
+
+/** Preserve the full tool name when `shortToolTag` aliases or truncates it so search still finds it. */
+export function formatToolLabel(
+  tag: string,
+  name: string,
+  args: unknown,
+  fallback = name,
+  maxChars = 140,
+): string {
+  const argSummary = summarizeToolArgs(args, maxChars);
+  if (tag === name) return argSummary || fallback;
+  return argSummary ? summarizeOneLine(`${name} ${argSummary}`, maxChars) : name;
+}
+
 export function countLines(text: string): number {
   return text ? text.split("\n").length : 0;
 }
@@ -367,6 +434,18 @@ export function buildPreview(text: string): { preview: string; hasMoreBody: bool
   let preview = joined;
   if (preview.length > MAX_PREVIEW_CHARS) preview = `${preview.slice(0, MAX_PREVIEW_CHARS - 1)}…`;
   return { preview, hasMoreBody: lines.length > MAX_PREVIEW_LINES || preview !== joined };
+}
+
+/** Strip `preview` from tool items outside the default recent-step slice; full text loads via /context/item. */
+export function stripOlderToolPreviews(
+  items: readonly SC.SessionContextBrowserItem[],
+): SC.SessionContextBrowserItem[] {
+  const keepSteps = recentToolStepSet(items);
+  return items.map((item) => {
+    if (keepSteps.has(item.step) || item.preview === undefined) return item;
+    const { preview: _preview, ...metaOnly } = item;
+    return metaOnly;
+  });
 }
 
 const TRUNCATION_NOTICE = "\n\n[Truncated at 512 KiB for browser safety]";
@@ -544,6 +623,7 @@ export function projectItemBody(
   body: string,
   truncated = false,
   kind = detectPreviewKind(body),
+  preview?: string,
 ): SC.SessionContextItemBody {
   const capped = capRawBody(body);
   return {
@@ -553,5 +633,6 @@ export function projectItemBody(
     lineCount: countLines(capped.content),
     previewKind: kind.previewKind,
     ...(kind.language ? { language: kind.language } : {}),
+    ...(preview !== undefined ? { preview } : {}),
   };
 }

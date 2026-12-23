@@ -27,23 +27,34 @@
 :is(.ctx-split, .ctx-toolbar, .ctx-inline-error, .ctx-donut-box, .ctx-tl-axis) {
   flex-shrink: 0;
 }
-.ctx-toolbar,
-.ctx-details {
+.ctx-toolbar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   min-width: 0;
   gap: 6px 10px;
-  &:empty {
-    display: none;
-  }
-}
-.ctx-toolbar {
   padding: var(--space-2) 14px;
   border-bottom: 1px solid var(--border);
   &:has(> .ctx-details:only-child:empty) {
     display: none;
   }
+}
+/* Lock details to one row so switching agents with/without epoch select or long model names never shifts height. */
+.ctx-details {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 26px;
+  gap: 6px 8px;
+  overflow: hidden;
+  &:empty {
+    display: none;
+  }
+}
+.ctx-toolbar:has(> .ctx-agents) > .ctx-details {
+  flex: 0 0 100%;
 }
 .ctx-agents > button {
   display: inline-flex;
@@ -54,13 +65,25 @@
   padding: 0 8px;
 }
 .ctx-toolbar .ctx-epoch-select {
+  flex: 0 1 auto;
+  min-width: 0;
   min-height: 26px;
-  max-width: min(100%, 220px);
+  max-width: min(100%, 190px);
   background: var(--glass-well);
   border-radius: var(--radius);
 }
 .ctx-clear-count {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 132px;
+}
+.ctx-status-pill,
+.ctx-loading-step {
   flex-shrink: 0;
+}
+.ctx-model-meta {
+  flex: 1 1 auto;
+  min-width: 0;
 }
 :is(.ctx-toolbar-meta, .ctx-tile-name, .ctx-tile-val, .ctx-tile-sub) {
   overflow: hidden;
@@ -562,12 +585,12 @@
   gap: 6px;
   padding: 6px 4px;
 }
-.ctx-browser-toolbar .bp-chip,
+:is(.ctx-browser-pane, .ctx-timeline-pane) .bp-chip,
 .ctx-browser-search {
-  height: 36px;
-  border-radius: var(--radius);
+  height: 26px;
+  border-radius: var(--radius-sm);
 }
-.ctx-browser-toolbar .bp-chip {
+:is(.ctx-browser-pane, .ctx-timeline-pane) .bp-chip {
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -579,18 +602,23 @@
 .ctx-browser-search {
   display: flex;
   align-items: center;
-  padding: 0 8px;
-  gap: 6px;
+  padding: 0 7px;
+  gap: 5px;
   color: var(--text-muted);
-  border: 1px solid transparent;
+  border: 1px solid var(--border);
   background: var(--glass-well);
+  & > .icon {
+    width: 12px;
+    height: 12px;
+    flex-shrink: 0;
+  }
   & input {
     min-width: 0;
     flex: 1;
     background: transparent;
     border: 0;
     color: var(--text-primary);
-    font-size: 16px;
+    font-size: var(--fs-meta);
     outline: none;
   }
   &:focus-within {
@@ -656,6 +684,18 @@
   gap: 4px 10px;
   margin-bottom: 6px;
 }
+:is(.ctx-prev-ok, .ctx-prev-err) {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  &::before {
+    content: "";
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: currentColor;
+  }
+}
 .ctx-prev-ok {
   color: var(--success);
 }
@@ -666,8 +706,21 @@
 .ctx-prev-actions {
   gap: 10px;
 }
-.ctx-prev-inspect {
+.panel-btn.ctx-prev-inspect {
+  min-height: var(--hit-row);
+  border-radius: var(--radius);
+  color: var(--text-secondary);
+  background: transparent;
+  border-color: transparent;
+  font-weight: 400;
   white-space: nowrap;
+}
+@media (hover: hover) {
+  .panel-btn.ctx-prev-inspect:hover:not(:disabled) {
+    color: var(--text-primary);
+    background: var(--bg-hover);
+    border-color: transparent;
+  }
 }
 .ctx-browser-note {
   padding: 12px;
@@ -675,6 +728,12 @@
 .ctx-browser-note .panel-btn {
   margin-inline-start: 8px;
   vertical-align: middle;
+}
+.ctx-browser-more {
+  display: flex;
+  justify-content: center;
+  padding: 8px 6px;
+  border-top: 1px solid var(--border);
 }
 /* Inline preview / raw-view code. */
 .ctx-code-box {
@@ -751,6 +810,9 @@
   :is(.side-panel.maximized .ctx-toolbar, .side-panel.maximized .ctx-fallback-banner) {
     padding: 8px 18px;
   }
+  .side-panel.maximized .ctx-toolbar:has(> .ctx-agents) > .ctx-details {
+    flex: 1 1 auto;
+  }
   .side-panel.maximized .ctx-inline-error {
     padding: 6px 18px;
   }
@@ -788,8 +850,18 @@
 }
 @media (max-width: 768px), (max-height: 500px) {
   .ctx-agents > button,
+  .ctx-details,
   .ctx-toolbar .ctx-epoch-select {
     min-height: 34px;
+  }
+  :is(.ctx-browser-pane, .ctx-timeline-pane) .bp-chip,
+  .ctx-browser-search {
+    height: 34px;
+    border-radius: var(--radius);
+  }
+  /* Keep 16px on mobile to prevent iOS Safari focus zoom. */
+  .ctx-browser-search input {
+    font-size: 16px;
   }
   .ctx-timing-mid {
     gap: 12px;

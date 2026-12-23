@@ -611,3 +611,40 @@ it("opens the literal ViewImage path with a native keyboard action", async () =>
     observer.disconnect();
   }
 });
+
+it("keeps normal KaTeX scrollbar-free while scrolling genuinely over-wide inline math", async () => {
+  const { historyPage } = await boot(390, "dark");
+  historyPage(chat.id, [
+    prompt(1, {
+      content: [
+        String.raw`$$z_k = b_k + W_k^\top x_{\text{local}} + \sum_m I_m V_{m,k}^\top c_m$$`,
+        "",
+        String.raw`Items (\(N_{\text{effective}}\), \(N_{\text{disagree}}\))`,
+        "",
+        String.raw`Long: \(\text{abcdefghijklmnopqrstuvwxyz\_ABCDEFGHIJKLMNOPQRSTUVWXYZ\_0123456789}\)，用于检查下一行间距。`,
+      ].join("\n"),
+    }),
+  ]);
+  await expect.poll(() => document.querySelectorAll(".message-content .katex").length).toBe(4);
+  await document.fonts.ready;
+  const display = get(".message-content span.katex-display");
+  expect(display.scrollHeight).toBeLessThanOrEqual(display.clientHeight);
+  const inline = [
+    ...document.querySelectorAll(".message-content .katex:not(.katex-display .katex)"),
+  ];
+  expect(inline).toHaveLength(3);
+  for (const el of inline.slice(0, 2)) {
+    expect(el.scrollWidth).toBeLessThanOrEqual(el.clientWidth);
+    expect(el.scrollHeight).toBeLessThanOrEqual(el.clientHeight);
+  }
+  const overWide = inline[2];
+  expect(getComputedStyle(overWide).overflowX).toBe("auto");
+  expect(overWide.scrollWidth).toBeGreaterThan(overWide.clientWidth);
+  const p = overWide.closest("p")!;
+  expect(p.scrollWidth).toBeLessThanOrEqual(p.clientWidth);
+  const tailRange = document.createRange();
+  tailRange.selectNodeContents(overWide.nextSibling!);
+  expect(overWide.getBoundingClientRect().bottom).toBeLessThanOrEqual(
+    tailRange.getBoundingClientRect().top + 0.5,
+  );
+});

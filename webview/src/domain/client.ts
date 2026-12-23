@@ -32,6 +32,7 @@ export {
   countAsideOtherAdvisors,
   countAsideTurns,
   defaultAsideTargetId,
+  formatAsideDivider,
   hasInterruptedReplyMarker,
   isAcceptedAsideReply,
   isAsideGuestName,

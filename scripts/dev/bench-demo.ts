@@ -429,7 +429,7 @@ export async function runDemoBrowserSuite(options: DemoSuiteOptions = {}) {
     const mobileCard = agents.getByRole("region", { name: "mobile panels", exact: true });
     await visible(mobileCard);
     await mobileCard.getByRole("button", { name: "Unfold mobile panels" }).click();
-    await visible(mobileCard.locator('select[aria-label$="model"]'));
+    await visible(mobileCard.getByRole("combobox", { name: /'s model$/ }));
     await closeSidePanel();
     await hidden(panel);
     journeysVerified.push("side-panels-files-diff-agents");

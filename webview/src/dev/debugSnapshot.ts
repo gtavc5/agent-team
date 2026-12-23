@@ -184,9 +184,10 @@ function isActiveTurnElement(el: Element): boolean {
   const body = directChild(el, "message-body");
   const headerHost = meta ?? body;
   if (headerHost) {
-    const header =
-      directChild(headerHost, "message-header") ?? directChild(headerHost, "compact-header");
-    if (header && directChild(header, "streaming-dot")) return true;
+    for (const cls of ["message-status", "compact-header", "message-header"]) {
+      const container = directChild(headerHost, cls);
+      if (container && directChild(container, "streaming-dot")) return true;
+    }
   }
   if (body && directChild(body, "turn-footer")) return true;
   return el.querySelector(".turn-footer") !== null;

@@ -137,9 +137,9 @@ export function projectModels(models: readonly AcpModelInfo[]): Model<typeof API
 
   for (const candidate of safe) {
     const id = candidate.modelId.trim();
-    const parsed = effortFromName(candidate.name) ?? effortFromId(id);
-    if (!id.startsWith("gemini-") || !parsed) continue;
-    const key = parsed.baseName.toLowerCase();
+    const parsed = effortFromName(candidate.name) ?? effortFromId(id, candidate.name);
+    if (!parsed) continue;
+    const key = parsed.groupKey;
     const group = groups.get(key) ?? { name: parsed.baseName, variants: {}, members: [] };
     group.variants[parsed.effort] = id;
     group.members.push(candidate);
@@ -152,8 +152,8 @@ export function projectModels(models: readonly AcpModelInfo[]): Model<typeof API
   for (const candidate of safe) {
     const id = candidate.modelId.trim();
     if (emittedIds.has(id)) continue;
-    const parsed = effortFromName(candidate.name) ?? effortFromId(id);
-    const key = parsed?.baseName.toLowerCase();
+    const parsed = effortFromName(candidate.name) ?? effortFromId(id, candidate.name);
+    const key = parsed?.groupKey;
     const group = key ? groups.get(key) : undefined;
     if (group && key && Object.keys(group.variants).length >= 2) {
       if (emittedGroups.has(key)) continue;
@@ -169,7 +169,7 @@ export function projectModels(models: readonly AcpModelInfo[]): Model<typeof API
     // public/ACP ID and expose only that tier rather than guessing at the
     // variants available to this account.
     projected.push(
-      id.startsWith("gemini-") && parsed
+      parsed
         ? reasoningModel(id, candidate.name.trim() || id, { [parsed.effort]: id })
         : fixedModel(id, candidate.name.trim() || id),
     );
@@ -179,16 +179,21 @@ export function projectModels(models: readonly AcpModelInfo[]): Model<typeof API
 
 /** Rebuild a catalog persisted by an earlier discovery. Entries are rebuilt from
  * their id, name and advertised tiers rather than trusted verbatim, so current
- * cost rates and model limits apply and malformed or foreign entries are skipped. */
+ * cost rates and model limits apply and malformed or foreign entries are skipped.
+ * Unprojected legacy effort-variant rows (e.g. pre-fix Claude Low/Medium/High
+ * saved as fixed models) are re-projected so offline restore matches discovery. */
 export function restoreModels(stored: readonly unknown[]): Model<typeof API_ID>[] {
-  const restored: Model<typeof API_ID>[] = [];
-  const ids = new Set<string>();
+  type StoredEntry =
+    { kind: "reasoning"; model: Model<typeof API_ID> } | { kind: "fixed"; info: AcpModelInfo };
+  const valid: StoredEntry[] = [];
+  const seenRawIds = new Set<string>();
+  const explicitReasoningIds = new Set<string>();
   for (const entry of stored) {
     if (!entry || typeof entry !== "object") continue;
     const candidate = entry as Partial<Model<typeof API_ID>>;
     if (candidate.provider !== PROVIDER_ID || candidate.api !== API_ID) continue;
     const id = typeof candidate.id === "string" ? candidate.id.trim() : "";
-    if (!validModelId(id) || ids.has(id)) continue;
+    if (!validModelId(id) || seenRawIds.has(id)) continue;
     const name =
       typeof candidate.name === "string" && candidate.name.trim() ? candidate.name.trim() : id;
     if (candidate.reasoning === true) {
@@ -198,13 +203,39 @@ export function restoreModels(stored: readonly unknown[]): Model<typeof API_ID>[
         if (typeof value === "string" && validModelId(value)) variants[effort] = value;
       }
       if (Object.keys(variants).length === 0) continue;
-      restored.push(reasoningModel(id, name, variants));
+      valid.push({ kind: "reasoning", model: reasoningModel(id, name, variants) });
+      explicitReasoningIds.add(id);
     } else if (candidate.reasoning === false) {
-      restored.push(fixedModel(id, name));
+      valid.push({ kind: "fixed", info: { modelId: id, name } });
     } else {
       continue;
     }
-    ids.add(id);
+    seenRawIds.add(id);
+  }
+
+  const fixedInfos = valid
+    .filter((entry): entry is { kind: "fixed"; info: AcpModelInfo } => entry.kind === "fixed")
+    .map((entry) => entry.info)
+    .filter((info) => {
+      const base = splitEffortSuffix(info.modelId)?.base;
+      return !base || !explicitReasoningIds.has(base);
+    });
+  const projectedByMember = new Map<string, Model<typeof API_ID>>();
+  for (const model of projectModels(fixedInfos)) {
+    projectedByMember.set(model.id, model);
+    for (const variant of Object.values(model.thinkingLevelMap ?? {})) {
+      if (typeof variant === "string") projectedByMember.set(variant, model);
+    }
+  }
+
+  const restored: Model<typeof API_ID>[] = [];
+  const ids = new Set<string>();
+  for (const entry of valid) {
+    const model =
+      entry.kind === "reasoning" ? entry.model : projectedByMember.get(entry.info.modelId);
+    if (!model || ids.has(model.id)) continue;
+    restored.push(model);
+    ids.add(model.id);
   }
   return restored;
 }
@@ -225,7 +256,7 @@ export function splitEffortSuffix(
 
 function matchesAcpFamily(modelId: string, variant: string): boolean {
   const base = splitEffortSuffix(modelId)?.base ?? modelId;
-  if (base === "gemini-helium" || base.startsWith("gemini-4-")) {
+  if (base === "gemini-helium" || base.startsWith("gemini-4-") || base.startsWith("claude-")) {
     return (splitEffortSuffix(variant)?.base ?? variant) === base;
   }
   return true;
@@ -320,15 +351,35 @@ function baseModel(
   };
 }
 
-function effortFromName(name: string): { baseName: string; effort: Effort } | undefined {
+function effortFromName(
+  name: string,
+): { groupKey: string; baseName: string; effort: Effort } | undefined {
   const match = name.trim().match(/^(.+?)\s*\((low|medium|high|xhigh)\)$/iu);
   if (!match?.[1] || !match[2]) return undefined;
-  return { baseName: match[1].trim(), effort: match[2].toLowerCase() as Effort };
+  const baseName = match[1].trim();
+  return {
+    groupKey: `name:${baseName.toLowerCase()}`,
+    baseName,
+    effort: match[2].toLowerCase() as Effort,
+  };
 }
 
-function effortFromId(id: string): { baseName: string; effort: Effort } | undefined {
+function effortFromId(
+  id: string,
+  name?: string,
+): { groupKey: string; baseName: string; effort: Effort } | undefined {
   const split = splitEffortSuffix(id);
-  return split ? { baseName: titleFromId(split.base), effort: split.effort } : undefined;
+  if (!split) return undefined;
+  const trimmed = name?.trim();
+  const stripped =
+    trimmed && trimmed !== id
+      ? trimmed.replace(new RegExp(`(?:\\s+|\\s*[-–—]\\s*)${split.effort}$`, "iu"), "").trim()
+      : "";
+  return {
+    groupKey: `id:${split.base.toLowerCase()}`,
+    baseName: stripped || titleFromId(split.base),
+    effort: split.effort,
+  };
 }
 
 function canonicalId(name: string, variants: Variants): string {

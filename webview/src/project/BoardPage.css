@@ -1,11 +1,8 @@
 /* Lazy Board styles, loaded after the eager shell. */
 
 .board-page {
-  --bp-nav-width: 190px;
+  --bp-nav-width: 240px;
   --bp-detail-width: 440px;
-  &.is-notes {
-    --bp-nav-width: 240px;
-  }
 }
 /* Align BoardPage header slots to the 3-column body grid (nav | main | detail). */
 .bp-head-grid {
@@ -852,7 +849,6 @@
 
 /* Notes */
 .bn-nav {
-  width: 240px;
   padding: 8px 4px;
 }
 .bn-tree {
@@ -928,7 +924,7 @@
     position: absolute;
     inset: 0 0 0 auto;
     z-index: 3;
-    width: min(440px, 88%);
+    width: min(var(--bp-detail-width), 88%);
     box-shadow: var(--shadow-elevated);
   }
 }

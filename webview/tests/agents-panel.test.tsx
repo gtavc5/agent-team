@@ -185,8 +185,8 @@ describe("the agents panel in the app", () => {
 describe("switching an agent's model and effort", () => {
   const five = ["low", "medium", "high", "xhigh", "max"];
   const models = [
-    model("claude-opus-5-5", "Opus 5.5", { effortLevels: five }),
-    model("claude-fable-5-1", "Fable 5.1", { effortLevels: five }),
+    model("claude-opus-5-5", "Claude Opus 5.5", { effortLevels: five }),
+    model("claude-fable-5-1", "Claude Fable 5.1", { effortLevels: five }),
     model("gpt-6-astra", "GPT-6 Astra", {
       backend: "codex",
       effortLevels: ["low", "high"],
@@ -197,32 +197,86 @@ describe("switching an agent's model and effort", () => {
     model("agy/gemini-4-carbon", "Gemini 4 Carbon", { effortLevels: ["low", "medium", "high"] }),
     model("agy/gemini-3.8-flash", "Gemini 3.8 Flash", { effortLevels: ["low", "medium", "high"] }),
   ];
-  const renderModelAgent = (agent: AgentInfo, connected = true, available = models) =>
-    renderAgents([ws("s", { agents: [agent] })], { connected, models: available });
-  const modelSelect = (root: ParentNode) =>
-    root.querySelector<HTMLSelectElement>(".ap-model:not(.ap-effort)")!;
+  const renderModelAgent = (
+    agent: AgentInfo,
+    connected = true,
+    available = models,
+    extra: Partial<Parameters<typeof renderAgents>[1]> = {},
+  ) => renderAgents([ws("s", { agents: [agent] })], { connected, models: available, ...extra });
+  const modelTrigger = (root: HTMLElement) =>
+    within(root).queryByRole("combobox", { name: /'s model$/ });
+  const openModelMenu = (root: HTMLElement) => {
+    const trigger = within(root).getByRole("combobox", { name: /'s model$/ });
+    if (trigger.getAttribute("aria-expanded") !== "true") fireEvent.click(trigger);
+    return { trigger, listbox: within(root).getByRole("listbox") };
+  };
   const effortSelect = (root: ParentNode) => root.querySelector<HTMLSelectElement>(".ap-effort");
   const options = (el: HTMLSelectElement) => [...el.options].map((o) => o.textContent);
 
-  it("offers both backends when the server says the session is empty", () => {
+  it("offers both backends with harness bands when the server says the session is empty", () => {
     const emptyAgent = agent("a", { model: "claude-opus-5-5", canSwitchBackend: true });
     const { container, actions } = renderModelAgent(emptyAgent);
-    const select = container.querySelector(".ap-model") as HTMLSelectElement;
-    expect([...select.options].map((o) => o.value)).toEqual(models.map((m) => m.id));
-    fireEvent.change(select, { target: { value: "gpt-6-astra" } });
+    const { trigger, listbox } = openModelMenu(container);
+    expect(trigger.textContent).toContain("Claude Opus 5.5");
+    expect(within(listbox).getByRole("group", { name: "𝝿" })).toBeTruthy();
+    expect(within(listbox).getByRole("group", { name: "Codex" })).toBeTruthy();
+    expect(within(listbox).getAllByRole("option")).toHaveLength(models.length);
+    fireEvent.click(within(listbox).getByRole("option", { name: "GPT-6 Astra" }));
     expect(actions.onSetModel).toHaveBeenCalledWith("s", "a", "gpt-6-astra");
   });
-  it("moves a Codex thread between Codex models, and offers nothing while offline", () => {
+
+  it("moves a Codex thread between Codex models without a single-harness band, and offers nothing while offline", () => {
     const { container, actions } = renderModelAgent(agent("c", { model: "gpt-6-astra" }));
-    const select = modelSelect(container);
-    expect(options(select)).toEqual(["gpt 6 astra", "gpt 5.6 sol"]);
-    fireEvent.change(select, { target: { value: "gpt-5.6-sol" } });
+    const { listbox } = openModelMenu(container);
+    expect(within(listbox).queryByRole("group", { name: "𝝿" })).toBeNull();
+    expect(
+      within(listbox)
+        .getAllByRole("option")
+        .map((o) => o.textContent),
+    ).toEqual(["GPT-6 Astra", "GPT-5.6 Sol"]);
+    fireEvent.click(within(listbox).getByRole("option", { name: "GPT-5.6 Sol" }));
     expect(actions.onSetModel).toHaveBeenCalledWith("s", "c", "gpt-5.6-sol");
     expect(
-      renderModelAgent(agent("a", { model: "claude-opus-5-5" }), false).container.querySelector(
-        ".ap-model",
-      ),
+      modelTrigger(renderModelAgent(agent("a", { model: "claude-opus-5-5" }), false).container),
     ).toBeNull();
+  });
+
+  it("opens Codex setup from the inline switcher when Codex CLI is available but signed out", () => {
+    const onOpenCodexSetup = vi.fn();
+    const emptyAgent = agent("a", { model: "claude-opus-5-5", canSwitchBackend: true });
+    const { container, actions } = renderModelAgent(emptyAgent, true, models, {
+      codexAuth: {
+        cliAvailable: true,
+        authenticated: false,
+        status: "unauthenticated",
+        checkedAt: 1,
+      },
+      onOpenCodexSetup,
+    });
+    const { trigger, listbox } = openModelMenu(container);
+    const codexGroup = within(listbox).getByRole("group", { name: "Codex" });
+    fireEvent.click(within(codexGroup).getByRole("option", { name: "Codex (not signed in)" }));
+    expect(onOpenCodexSetup).toHaveBeenCalledOnce();
+    expect(actions.onSetModel).not.toHaveBeenCalled();
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+
+    // Existing Codex thread whose auth expired still keeps the setup option reachable.
+    const codexAgent = agent("c", { model: "gpt-6-astra" });
+    const expired = renderModelAgent(codexAgent, true, models, {
+      codexAuth: {
+        cliAvailable: true,
+        authenticated: false,
+        status: "unauthenticated",
+        checkedAt: 2,
+      },
+      onOpenCodexSetup,
+    });
+    const expiredMenu = openModelMenu(expired.container);
+    fireEvent.click(
+      within(expiredMenu.listbox).getByRole("option", { name: "Codex (not signed in)" }),
+    );
+    expect(onOpenCodexSetup).toHaveBeenCalledTimes(2);
+    expect(expired.actions.onSetModel).not.toHaveBeenCalled();
   });
 
   it("offers the model's effort levels, its default while none is set", () => {
@@ -259,4 +313,130 @@ describe("switching an agent's model and effort", () => {
       expect(effortSelect(container)).toBeNull();
     },
   );
+
+  it("collapses shared Gemini 4 and Helium quota lanes while keeping an existing Ultra agent valid on one row", () => {
+    const dualCatalog = [
+      model("antigravity-acp/claude-opus-5-5", "Claude Opus 5.5", {
+        effortLevels: ["low", "medium", "high"],
+      }),
+      model("antigravity-acp/gemini-4-carbon", "Gemini 4 Carbon", {
+        effortLevels: ["low", "medium", "high"],
+      }),
+      model("google-ai-ultra/gemini-4-carbon", "Gemini 4 Carbon", {
+        effortLevels: ["low", "medium", "high"],
+      }),
+      model("antigravity-acp/gemini-4-neon", "Gemini 4 Neon", {
+        effortLevels: ["low", "medium", "high", "xhigh"],
+        defaultEffort: "medium",
+      }),
+      model("google-ai-ultra/gemini-4-neon", "Gemini 4 Neon", {
+        effortLevels: ["low", "medium", "high", "xhigh"],
+        defaultEffort: "medium",
+      }),
+      model("antigravity-acp/gemini-helium", "Gemini Helium", {
+        effortLevels: ["low", "medium", "high", "xhigh"],
+        defaultEffort: "medium",
+      }),
+      model("google-ai-ultra/gemini-helium", "Gemini Helium", {
+        effortLevels: ["low", "medium", "high", "xhigh"],
+        defaultEffort: "medium",
+      }),
+      model("deepseek/deepseek-flash", "DeepSeek Flash"),
+      model("deepseek/deepseek-pro", "DeepSeek Pro"),
+      model("kimi-coding/k3.1-pro", "Kimi K3.1 Pro"),
+      model("kimi-coding/k3.1-pro-highspeed", "Kimi K3.1 Pro Highspeed"),
+      model("openai-codex/gpt-6.2-sol", "GPT-6.2-Sol"),
+      model("gpt-6.2-sol[1m]", "GPT-6.2-Sol (1M)", { backend: "codex" }),
+    ];
+
+    // Existing workspace physically on google-ai-ultra/gemini-helium renders ONE Helium row
+    // with no single-harness band and valid xhigh effort metadata.
+    const ultraAgent = agent("u", {
+      model: "google-ai-ultra/gemini-helium",
+      effort: null,
+      effortLevels: ["low", "medium", "high", "xhigh"],
+    });
+    const { container, actions } = renderModelAgent(ultraAgent, true, dualCatalog);
+    const { trigger, listbox } = openModelMenu(container);
+    expect(trigger.textContent).toContain("Gemini Helium");
+    expect(within(listbox).queryByRole("group", { name: "𝝿" })).toBeNull();
+    expect(
+      within(listbox)
+        .getAllByRole("option")
+        .map((o) => o.textContent),
+    ).toEqual([
+      "Opus 5.5",
+      "Carbon",
+      "Neon",
+      "Helium",
+      "Flash",
+      "Pro",
+      "K3.1 Pro",
+      "K3.1 Pro Highspeed",
+      "GPT-6.2-Sol",
+    ]);
+    expect(
+      within(listbox).getByRole("option", { name: "Helium" }).getAttribute("aria-selected"),
+    ).toBe("true");
+    expect(options(effortSelect(container)!)).toEqual([
+      "default (medium)",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+    ]);
+    fireEvent.click(within(listbox).getByRole("option", { name: "Neon" }));
+    expect(actions.onSetModel).toHaveBeenCalledWith("s", "u", "antigravity-acp/gemini-4-neon");
+
+    // Even when only the alternate ACP pool is in the catalog, the Ultra workspace still
+    // renders ONE valid row and finds its logical effort fallback.
+    const acpOnly = dualCatalog.filter((m) => !m.id.startsWith("google-ai-ultra/"));
+    const alt = renderModelAgent(ultraAgent, true, acpOnly);
+    const altMenu = openModelMenu(alt.container);
+    expect(altMenu.trigger.textContent).toContain("Gemini Helium");
+    expect(within(altMenu.listbox).getAllByRole("option", { name: "Helium" })).toHaveLength(1);
+    expect(
+      within(altMenu.listbox).getByRole("option", { name: "Helium" }).getAttribute("aria-selected"),
+    ).toBe("true");
+    expect(options(effortSelect(alt.container)!)).toEqual([
+      "default (medium)",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+    ]);
+
+    // An empty agent can switch across Pi openai-codex and native Codex [1m] while keeping
+    // shared Gemini collapsed to the priority pool.
+    const emptyClaude = agent("c", {
+      model: "antigravity-acp/claude-opus-5-5",
+      effort: "high",
+      effortLevels: ["low", "medium", "high"],
+      canSwitchBackend: true,
+    });
+    const claudeView = renderModelAgent(emptyClaude, true, dualCatalog);
+    const claudeMenu = openModelMenu(claudeView.container);
+    expect(within(claudeMenu.listbox).getByRole("group", { name: "𝝿" })).toBeTruthy();
+    expect(within(claudeMenu.listbox).getByRole("group", { name: "Codex" })).toBeTruthy();
+    expect(
+      within(claudeMenu.listbox)
+        .getAllByRole("option")
+        .map((o) => o.textContent),
+    ).toEqual([
+      "Opus 5.5",
+      "Carbon",
+      "Neon",
+      "Helium",
+      "Flash",
+      "Pro",
+      "K3.1 Pro",
+      "K3.1 Pro Highspeed",
+      "GPT-6.2-Sol",
+      "GPT-6.2-Sol1M",
+    ]);
+    fireEvent.click(within(claudeMenu.listbox).getByRole("option", { name: "GPT-6.2-Sol1M" }));
+    expect(claudeView.actions.onSetModel).toHaveBeenCalledWith("s", "c", "gpt-6.2-sol[1m]");
+    expect(effortSelect(claudeView.container)!.value).toBe("high");
+    expect(options(effortSelect(claudeView.container)!)).toEqual(["low", "medium", "high"]);
+  });
 });

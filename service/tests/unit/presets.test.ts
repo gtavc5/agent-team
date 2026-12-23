@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import {
+  LEGACY_MODELS,
   MODEL_OPTIONS,
   availableModelOptions,
   backendForModel,
@@ -48,12 +49,122 @@ describe("codex model presets", () => {
     const picker = [
       ["gpt-6.2-sol[1m]", "GPT-6.2-Sol (1M)"],
       ["gpt-6.3-astra[1m]", "GPT-6.3-Astra (1M)"],
+      ["gpt-6.1-terra[1m]", "GPT-6.1 Terra (1M)"],
       ["gpt-6-luna[1m]", "GPT-6-Luna (1M)"],
     ];
     expect(MODEL_OPTIONS.every((m) => m.backend === "codex")).toBe(true);
     expect(MODEL_OPTIONS.map(({ id, label }) => [id, label])).toEqual(
       isCodexCliAvailable() ? picker : [],
     );
+    const legacyIds = LEGACY_MODELS.map((m) => m.id);
+    expect(new Set(legacyIds).size).toBe(legacyIds.length);
+    expect(legacyIds.filter((id) => id === "gpt-6.1-terra")).toHaveLength(1);
+    expect(legacyIds).not.toContain("gpt-6.1-terra[1m]");
+  });
+
+  it("keeps full physical Gemini 4 pools ordered by priority and preserves genuine distinctions", () => {
+    const piModels = [
+      {
+        id: "google-ai-ultra/gemini-4-neon",
+        provider: "google-ai-ultra",
+        modelId: "gemini-4-neon",
+        name: "Gemini 4 Neon",
+      },
+      {
+        id: "antigravity-acp/gemini-4-neon",
+        provider: "antigravity-acp",
+        modelId: "gemini-4-neon",
+        name: "Gemini 4 Neon",
+      },
+      {
+        id: "google-ai-ultra/gemini-4-carbon",
+        provider: "google-ai-ultra",
+        modelId: "gemini-4-carbon",
+        name: "Gemini 4 Carbon",
+      },
+      {
+        id: "antigravity-acp/gemini-4-carbon",
+        provider: "antigravity-acp",
+        modelId: "gemini-4-carbon",
+        name: "Gemini 4 Carbon",
+      },
+      {
+        id: "deepseek/deepseek-flash",
+        provider: "deepseek",
+        modelId: "deepseek-flash",
+        name: "DeepSeek Flash",
+      },
+      {
+        id: "deepseek/deepseek-pro",
+        provider: "deepseek",
+        modelId: "deepseek-pro",
+        name: "DeepSeek Pro",
+      },
+      {
+        id: "kimi-coding/k3.1-pro",
+        provider: "kimi-coding",
+        modelId: "k3.1-pro",
+        name: "Kimi K3.1 Pro",
+      },
+      {
+        id: "kimi-coding/k3.1-pro-highspeed",
+        provider: "kimi-coding",
+        modelId: "k3.1-pro-highspeed",
+        name: "Kimi K3.1 Pro Highspeed",
+      },
+      {
+        id: "openai-codex/gpt-6.2-sol",
+        provider: "openai-codex",
+        modelId: "gpt-6.2-sol",
+        name: "GPT-6.2-Sol",
+      },
+      {
+        id: "antigravity-acp/claude-opus-5-5",
+        provider: "antigravity-acp",
+        modelId: "claude-opus-5-5",
+        name: "Claude Opus 5.5",
+        effortLevels: ["low", "medium", "high"],
+      },
+    ];
+    const acpFirst = availableModelOptions(piModels, {
+      codexAuthenticated: false,
+      geminiPoolPriority: ["antigravity-acp", "google-ai-ultra"],
+    });
+    expect(acpFirst.map((m) => m.id)).toEqual([
+      "antigravity-acp/claude-opus-5-5",
+      "antigravity-acp/gemini-4-carbon",
+      "google-ai-ultra/gemini-4-carbon",
+      "antigravity-acp/gemini-4-neon",
+      "google-ai-ultra/gemini-4-neon",
+      "deepseek/deepseek-flash",
+      "deepseek/deepseek-pro",
+      "kimi-coding/k3.1-pro",
+      "kimi-coding/k3.1-pro-highspeed",
+      "openai-codex/gpt-6.2-sol",
+    ]);
+
+    const ultraFirst = availableModelOptions(piModels, {
+      codexAuthenticated: false,
+      geminiPoolPriority: ["google-ai-ultra", "antigravity-acp"],
+    });
+    expect(ultraFirst.map((m) => m.id)).toEqual([
+      "antigravity-acp/claude-opus-5-5",
+      "google-ai-ultra/gemini-4-carbon",
+      "antigravity-acp/gemini-4-carbon",
+      "google-ai-ultra/gemini-4-neon",
+      "antigravity-acp/gemini-4-neon",
+      "deepseek/deepseek-flash",
+      "deepseek/deepseek-pro",
+      "kimi-coding/k3.1-pro",
+      "kimi-coding/k3.1-pro-highspeed",
+      "openai-codex/gpt-6.2-sol",
+    ]);
+
+    expect(effortLevelsForModel("antigravity-acp/claude-opus-5-5-high", acpFirst)).toEqual([
+      "low",
+      "medium",
+      "high",
+    ]);
   });
 
   it("keeps exact metadata and wire options for picker and saved session IDs", () => {

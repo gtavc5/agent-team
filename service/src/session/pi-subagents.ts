@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import * as states from "../../../shared/subagent-status";
+import { normalizeSubagentModel } from "../../../shared/models";
 const isLive = states.isOutstandingSubagentStatus;
 type Status = states.SubagentStatus;
 import type { SessionState, StreamEvent, SubAgentInfo } from "./types";
@@ -281,6 +282,10 @@ export class PiSubagents {
     const elapsed = duration ?? previous?.usage?.durationMs;
     const provisional = !output || output.startsWith("Transcript tail:\n");
     const parsedModel = splitModelThinking(text(data.model) ?? previous?.model);
+    const normalizedModel = normalizeSubagentModel(
+      parsedModel.model,
+      text(data.thinking) ?? parsedModel.effort,
+    );
 
     const info: SubAgentInfo = {
       ...previous,
@@ -289,8 +294,8 @@ export class PiSubagents {
       description:
         label ?? sessionName ?? seed?.label ?? agentType ?? previous?.description ?? "Subagent",
       prompt: seed?.task ?? human(data.task) ?? previous?.prompt,
-      model: parsedModel.model,
-      effort: text(data.thinking) ?? parsedModel.effort ?? previous?.effort,
+      model: normalizedModel.model,
+      effort: normalizedModel.effort ?? previous?.effort,
       lastTool:
         trace?.lastTool ?? text(activity.currentTool ?? data.currentTool) ?? previous?.lastTool,
       summary: live

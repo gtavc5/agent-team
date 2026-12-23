@@ -230,6 +230,88 @@ describe("message status row", () => {
     expect(container.textContent).toContain("ctx unknown");
     expect(container.textContent).not.toContain("272k");
   });
+
+  it("places agent effort inline on Line 1 and timestamp + context on Line 2 without effort prefix", () => {
+    const { container, rerender } = render(
+      view({
+        effort: "xhigh",
+        fast: true,
+        context: { tokens: 279000, window: 450000 },
+      }),
+    );
+    const header = container.querySelector(".message-header")!;
+    const status = container.querySelector(".message-status")!;
+    expect(header.querySelector(".message-effort")?.textContent).toBe("· xhigh");
+    expect(header.textContent).not.toContain("effort");
+    expect(header.querySelector(".message-time")).toBeNull();
+    expect(status.querySelector(".message-time")?.textContent).toBeTruthy();
+    expect(status.textContent).toContain("62% / 450k");
+    expect(status.textContent).toContain("⚡ fast");
+    expect(status.textContent).not.toContain("effort");
+
+    rerender(
+      <MessageItem
+        msg={{ ...base, effort: "high", model: "" }}
+        agents={[makeAgent("a1", { name: "Alice", model: "" })]}
+      />,
+    );
+    expect(container.querySelector(".message-header .message-effort")?.textContent).toBe("high");
+  });
+
+  it("places user and lead dispatch identity on Line 1 and timestamp + delivery badges on Line 2", () => {
+    const userMsg = message("u1", {
+      kind: "user",
+      agentId: null,
+      content: "Ship it",
+      timestamp: base.timestamp,
+      status: "queued",
+      triggerId: "sched-1",
+    });
+    const { container, rerender } = render(viewMessage(userMsg));
+    const header = container.querySelector(".message-header")!;
+    const status = container.querySelector(".message-status")!;
+    expect(header.querySelector(".user-author")?.textContent).toBe("You");
+    expect(header.querySelector(".message-time")).toBeNull();
+    expect(header.querySelector(".queued-badge")).toBeNull();
+    expect(header.querySelector(".message-scheduled")).toBeNull();
+    expect(status.querySelector(".message-time")?.textContent).toBeTruthy();
+    expect(status.querySelector(".queued-badge")).not.toBeNull();
+    expect(status.querySelector(".message-scheduled")?.textContent).toContain("Scheduled");
+
+    rerender(
+      viewMessage({
+        ...userMsg,
+        status: "done",
+        triggerId: undefined,
+        from: { workspaceId: "ws-lead", name: "Lead", role: "lead" },
+      }),
+    );
+    expect(container.querySelector(".message-header .from-author")?.textContent).toBe("Lead");
+    expect(container.querySelector(".message-header .message-time")).toBeNull();
+    expect(container.querySelector(".message-status .message-time")?.textContent).toBeTruthy();
+  });
+
+  it("keeps compact header single-line without duplicating timestamp or streaming dot", () => {
+    const { container } = render(
+      viewMessage(
+        turn("c1", {
+          status: "streaming",
+          effort: "high",
+          context: { tokens: 1000, window: 100000 },
+          content: "Continuation",
+          timestamp: base.timestamp,
+        }),
+        { compact: true },
+      ),
+    );
+    expect(container.querySelector(".message-header")).toBeNull();
+    expect(container.querySelector(".compact-header .message-time")?.textContent).toBeTruthy();
+    expect(container.querySelectorAll(".message-time")).toHaveLength(1);
+    expect(container.querySelectorAll(".streaming-dot")).toHaveLength(1);
+    expect(container.querySelector(".message-status .message-time")).toBeNull();
+    expect(container.querySelector(".message-status")?.textContent).toContain("1% / 100k");
+    expect(container.querySelector(".message-status")?.textContent).not.toContain("effort");
+  });
 });
 
 it("shows a live branch and its PR, and removes stale git data when absent", async () => {

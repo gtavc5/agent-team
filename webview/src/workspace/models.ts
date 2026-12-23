@@ -1,7 +1,8 @@
 import type { CodexAuthState, ModelOption } from "../domain/client";
 export {
+  dedupeLogicalModels,
   logicalModelKey,
-  modelLabels,
+  normalizeSubagentModel,
   parseModelId,
   sameLogicalModel,
   shortModel,

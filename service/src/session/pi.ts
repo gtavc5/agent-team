@@ -539,12 +539,13 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
   setModel(model: string, effort?: string) {
     const switching = this.engine && model !== this.config.model;
     if (switching) this.catalog.invalidateFilter();
-    const selected = this.catalog.find(model);
-    if (switching && !selected) throw Error(`Pi model not available: ${model}`);
-    const next = selected?.id ?? model;
+    const resolved = this.catalog.resolve(model, effort);
+    if (switching && !resolved) throw Error(`Pi model not available: ${model}`);
+    const next = resolved?.model.id ?? model;
+    const nextEffort = effort ?? resolved?.effort;
     if (next !== this.config.model) this.routed = false;
     this.config.model = next;
-    this.config.effort = effort;
+    this.config.effort = nextEffort;
     if (
       this.life.phase === "ready" &&
       !this.opening &&

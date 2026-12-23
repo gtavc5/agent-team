@@ -1,6 +1,6 @@
 import { routeMessage } from "../../../shared/mentions";
 import { clampGeminiEffort } from "../quota/gemini-pools";
-import { sharedGeminiSlug } from "../../../shared/models";
+import { sharedGeminiSlug, splitAcpEffortModel } from "../../../shared/models";
 import {
   isContextClearedMessage,
   originLabel,
@@ -33,6 +33,7 @@ import {
   INTERRUPTED_REPLY_MARKER,
   clipAsidePreview,
   computeAsideSummary,
+  formatAsideDivider,
   formatAsideQuotePrompt,
   type AsideSummaryAgent,
 } from "../../../shared/aside";
@@ -1557,11 +1558,7 @@ export class Workspace {
   }
 
   pushAsideDivider(divider: AsideDividerMeta): Message {
-    const names = divider.advisorNames.join(" · ");
-    const content =
-      divider.kind === "parallel"
-        ? `${names} · blind parallel`
-        : `${names} joined · read ${divider.priorCount ?? 0} above`;
+    const content = formatAsideDivider(divider);
     const msg: Message = {
       id: genId("msg"),
       kind: "system",
@@ -2265,10 +2262,23 @@ export class Workspace {
 
     const host = hostRegistry.get(hostId) ?? hostRegistry.getDefault()!;
     for (const agentState of state.agents) {
+      // Normalize legacy effort-qualified ACP model IDs (e.g. claude-opus-5-5-high)
+      // in memory on restore while preserving their effort intent without rewriting disk state.
+      const legacyAgent = splitAcpEffortModel(agentState.model);
+      const legacySession =
+        typeof agentState.session.config.model === "string"
+          ? splitAcpEffortModel(agentState.session.config.model)
+          : undefined;
+      const restoredModel = legacyAgent?.model ?? agentState.model;
+      const restoredSessionModel = legacySession?.model ?? agentState.session.config.model;
+      const restoredEffort =
+        agentState.session.config.effort ?? legacySession?.effort ?? legacyAgent?.effort;
       const session = host.restoreSession(agentState.id, {
         ...agentState.session,
         config: {
           ...agentState.session.config,
+          ...(restoredSessionModel !== undefined ? { model: restoredSessionModel } : undefined),
+          ...(restoredEffort !== undefined ? { effort: restoredEffort } : undefined),
           ...(ws.aside ? { readOnly: true } : undefined),
           ...ws.sessionStorage(),
         },
@@ -2279,7 +2289,7 @@ export class Workspace {
         {
           id: agentState.id,
           name: agentState.name,
-          model: agentState.model,
+          model: restoredModel,
           avatar: agentState.avatar,
           color: agentState.color,
           isDefault: agentState.isDefault,

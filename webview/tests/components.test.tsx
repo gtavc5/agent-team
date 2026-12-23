@@ -185,6 +185,35 @@ describe("SubAgentItem", () => {
     expect(view.getByText(copy)).toBeTruthy();
     expect(view.container.textContent).not.toMatch(/trace/i);
   });
+
+  it.each([
+    ["antigravity-acp/claude-opus-5-5-high", "high", "opus 5.5", "high", 1],
+    ["claude-opus-5-5-high", "high", "opus 5.5", "high", 1],
+    ["antigravity-acp/claude-sonnet-5-5-medium", undefined, "sonnet 5.5", "medium", 1],
+    ["kimi-coding/k3.1-pro-highspeed", "high", "k3.1 pro highspeed", "high", 2],
+  ] as const)(
+    "renders normalized model and effort for %s (%s)",
+    (model, effort, expectedModel, expectedEffort, effortMatches) => {
+      const ev: StreamEvent = {
+        kind: "subagent_start",
+        content: "",
+        subagent: {
+          taskId: "task-1",
+          description: "explore the repo",
+          agentType: "Explore",
+          status: "completed",
+          model,
+          ...(effort !== undefined ? { effort } : {}),
+        },
+      };
+      const view = render(<SubAgentItem ev={ev} messageId="reply" />);
+      expect(view.getByText(expectedModel)).toBeTruthy();
+      expect(view.getByText(expectedEffort)).toBeTruthy();
+      expect(
+        (view.container.textContent ?? "").match(new RegExp(expectedEffort, "gi")),
+      ).toHaveLength(effortMatches);
+    },
+  );
 });
 
 it("lets a failed transcript row receive programmatic jump focus", () => {
@@ -255,11 +284,14 @@ describe("MessageItem delivery state", () => {
       if (cold) {
         const row = indicator.closest(".message-starting");
         expect(row?.textContent).toContain("Alice");
+        expect(row?.querySelector(".message-header .message-effort")?.textContent).toBe("· high");
+        expect(indicator.closest(".message-starting .message-status")).not.toBeNull();
+        expect(row?.querySelector(".message-status")?.textContent).not.toContain("effort");
         rerender(view("dispatching", "a1", pending));
         expect(getByRole("status").closest(".message-starting")).toBe(row);
         expect(container.querySelector(".queued-cancel")).toBeNull();
       } else {
-        expect(indicator.closest(".message-user .message-header")).not.toBeNull();
+        expect(indicator.closest(".message-user .message-status")).not.toBeNull();
         expect(indicator.textContent?.trim()).toBe("Sending…");
       }
       rerender(view("dispatching", "a1", pending, true));

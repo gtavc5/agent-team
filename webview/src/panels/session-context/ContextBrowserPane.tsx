@@ -1,11 +1,13 @@
 import { Fragment } from "react";
 import type { ReactNode } from "react";
-import type {
-  SessionContextBrowser,
-  SessionContextBrowserItem,
-  SessionContextCategoryGroup,
-  SessionContextResponse,
-  SessionContextStep,
+import {
+  DEFAULT_TOOL_PAGE_SIZE,
+  recentToolStepSet,
+  type SessionContextBrowser,
+  type SessionContextBrowserItem,
+  type SessionContextCategoryGroup,
+  type SessionContextResponse,
+  type SessionContextStep,
 } from "../../../../shared/session-context";
 import { CopyButton } from "../../ui/CopyButton";
 import { Icon } from "../../ui/Icon";
@@ -17,6 +19,7 @@ import {
   formatTokenCount,
   formatTokenDelta,
   SCOPE_EVENT_BADGES,
+  type ItemPreviewState,
   type RawItemViewState,
 } from "./helpers";
 import { BrowserNote, CodePreviewBox, ErrorBanner, PanelButton, SectionHeader } from "./primitives";
@@ -34,7 +37,9 @@ export interface ContextBrowserPaneProps {
   expandedItemId: string | null;
   toolSearchQuery: string;
   toolSortOrder: "size" | "time";
+  toolExtraCount: number;
   rawItemView: RawItemViewState | null;
+  itemPreviews: Record<string, ItemPreviewState>;
   stepBrowserError: string | null;
   stepBrowserSourceChanged: boolean;
   onRetryStepBrowser: () => void;
@@ -43,6 +48,8 @@ export interface ContextBrowserPaneProps {
   onToggleItem: (item: SessionContextBrowserItem) => void;
   onToolSearchChange: (query: string) => void;
   onToggleToolSortOrder: () => void;
+  onLoadMoreTools: () => void;
+  onRetryItemPreview: (item: SessionContextBrowserItem) => void;
   onOpenRawViewer: (item: SessionContextBrowserItem) => void;
   onCloseRawViewer: () => void;
   onRetryRawItem: () => void;
@@ -60,7 +67,9 @@ export function ContextBrowserPane({
   expandedItemId,
   toolSearchQuery,
   toolSortOrder,
+  toolExtraCount,
   rawItemView,
+  itemPreviews,
   stepBrowserError,
   stepBrowserSourceChanged,
   onRetryStepBrowser,
@@ -69,6 +78,8 @@ export function ContextBrowserPane({
   onToggleItem,
   onToolSearchChange,
   onToggleToolSortOrder,
+  onLoadMoreTools,
+  onRetryItemPreview,
   onOpenRawViewer,
   onCloseRawViewer,
   onRetryRawItem,
@@ -178,6 +189,7 @@ export function ContextBrowserPane({
     ? activeBrowser.categories.map((group) => {
         const isOpen = openCategoryIds.includes(group.id);
         let visibleItems = group.items;
+        let remainingToolCount = 0;
         if (group.id === "tool") {
           const normalizedQuery = toolSearchQuery.trim().toLowerCase();
           if (normalizedQuery) {
@@ -187,11 +199,18 @@ export function ContextBrowserPane({
                 item.tag.toLowerCase().includes(normalizedQuery),
             );
           }
-          visibleItems = [...visibleItems].sort((left, right) =>
+          const sortedItems = [...visibleItems].sort((left, right) =>
             toolSortOrder === "size"
               ? right.estimatedTokens - left.estimatedTokens || right.step - left.step
               : right.step - left.step,
           );
+          let baseCount = DEFAULT_TOOL_PAGE_SIZE;
+          if (!normalizedQuery && toolSortOrder === "time") {
+            const recentSteps = recentToolStepSet(sortedItems);
+            baseCount = sortedItems.filter((item) => recentSteps.has(item.step)).length;
+          }
+          visibleItems = sortedItems.slice(0, baseCount + toolExtraCount);
+          remainingToolCount = Math.max(0, sortedItems.length - visibleItems.length);
         }
         const categoryShareText =
           activeBrowser.estimatedTotalTokens > 0
@@ -246,6 +265,17 @@ export function ContextBrowserPane({
                           item.step === activeBrowser.step && (isExpanded || !activeBrowser.isLive);
                         const itemClockText =
                           item.timestamp !== null ? formatClockTime(item.timestamp) : "";
+                        const lazyPreview =
+                          item.preview === undefined ? itemPreviews[item.id] : undefined;
+                        const previewText = item.preview ?? lazyPreview?.preview ?? null;
+                        const previewKind =
+                          item.preview !== undefined
+                            ? item.previewKind
+                            : (lazyPreview?.previewKind ?? item.previewKind);
+                        const previewLanguage =
+                          item.preview !== undefined
+                            ? item.language
+                            : (lazyPreview?.language ?? item.language);
 
                         return (
                           <div
@@ -287,11 +317,11 @@ export function ContextBrowserPane({
                                 <div className="ctx-prev-meta tnum">
                                   {item.ok !== null && (
                                     <span className={item.ok ? "ctx-prev-ok" : "ctx-prev-err"}>
-                                      {item.ok ? "● OK" : "● Error"}
+                                      {item.ok ? "OK" : "Error"}
                                     </span>
                                   )}
                                   <span>
-                                    {`Step ${item.step}${item.timestamp !== null ? ` · ${formatMessageTime(item.timestamp)}` : ""} · ${item.lineCount} lines${item.durationMs !== null ? ` · ${formatRunTime(item.durationMs)}` : ""}`}
+                                    {`Step ${item.step}${item.timestamp !== null ? ` · ${formatMessageTime(item.timestamp)}` : ""} · ${item.lineCount} ${item.lineCount === 1 ? "line" : "lines"}${item.durationMs !== null ? ` · ${formatRunTime(item.durationMs)}` : ""}`}
                                   </span>
                                   <span className="ctx-prev-actions">
                                     {item.step !== activeBrowser.step && (
@@ -313,11 +343,28 @@ export function ContextBrowserPane({
                                     </button>
                                   </span>
                                 </div>
-                                <CodePreviewBox
-                                  text={item.preview}
-                                  kind={item.previewKind}
-                                  language={item.language}
-                                />
+                                {previewText !== null ? (
+                                  <CodePreviewBox
+                                    text={previewText}
+                                    kind={previewKind}
+                                    language={previewLanguage}
+                                  />
+                                ) : lazyPreview?.error ? (
+                                  <ErrorBanner
+                                    message={`Could not load preview: ${lazyPreview.error}`}
+                                    actionLabel={lazyPreview.sourceChanged ? "Refresh" : "Retry"}
+                                    onAction={() => onRetryItemPreview(item)}
+                                  />
+                                ) : lazyPreview?.loading ? (
+                                  <BrowserNote role="status">Loading preview…</BrowserNote>
+                                ) : (
+                                  <BrowserNote>
+                                    Preview not loaded.
+                                    <PanelButton onClick={() => onRetryItemPreview(item)}>
+                                      Load preview
+                                    </PanelButton>
+                                  </BrowserNote>
+                                )}
                               </div>
                             )}
                           </div>
@@ -329,6 +376,13 @@ export function ContextBrowserPane({
                             ? "No items match the filter."
                             : `No items at Step ${activeBrowser.step}`}
                         </BrowserNote>
+                      )}
+                      {remainingToolCount > 0 && (
+                        <div className="ctx-browser-more">
+                          <PanelButton className="bp-chip" onClick={onLoadMoreTools}>
+                            {`Load more (${remainingToolCount})`}
+                          </PanelButton>
+                        </div>
                       )}
                     </div>
                   </>

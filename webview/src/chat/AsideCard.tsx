@@ -324,8 +324,8 @@ function AsideCardBody({
             </span>
           ) : (
             <span className="clip aside-collapsed-summary">
-              · {turnCount} {turnCount === 1 ? "turn" : "turns"}
-              {latestPreview && ` · ${latestPreview}`}
+              {turnCount > 0 ? `· ${turnCount} ${turnCount === 1 ? "turn" : "turns"}` : ""}
+              {latestPreview && `${turnCount > 0 ? " · " : "· "}${latestPreview}`}
             </span>
           )}
         </div>

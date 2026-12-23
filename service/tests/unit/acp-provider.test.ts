@@ -18,6 +18,7 @@ import {
   projectModels,
   PROVIDER_ID,
   resolveAcpModelId,
+  restoreModels,
 } from "../../src/acp-provider/primitives/models";
 import { identifyAcpRoots } from "../../src/session/acp/process-exit";
 
@@ -131,6 +132,125 @@ describe("absorbed ACP provider", () => {
     }
     const hydrogen = FALLBACK_MODELS.find((model) => model.id === "gemini-4-hydrogen")!;
     expect(resolveAcpModelId({ ...hydrogen, id: helium.id }, "xhigh")).toBe(helium.id);
+  });
+
+  it("projects Antigravity Claude Opus 5.5 and Sonnet 5.5 effort variants into canonical models and restores persisted catalogs", () => {
+    const upstream = [
+      { modelId: "claude-opus-5-5-low", name: "Claude Opus 5.5 (Low)" },
+      { modelId: "claude-opus-5-5-medium", name: "Claude Opus 5.5 (Medium)" },
+      { modelId: "claude-opus-5-5-high", name: "Claude Opus 5.5 (High)" },
+      { modelId: "claude-sonnet-5-5-low", name: "Claude Sonnet 5.5 (Low)" },
+      { modelId: "claude-sonnet-5-5-medium", name: "Claude Sonnet 5.5 (Medium)" },
+      { modelId: "claude-sonnet-5-5-high", name: "Claude Sonnet 5.5 (High)" },
+    ];
+    const projected = projectModels(upstream);
+    expect(projected.map((m) => [m.id, m.name, m.reasoning])).toEqual([
+      ["claude-opus-5-5", "Claude Opus 5.5", true],
+      ["claude-sonnet-5-5", "Claude Sonnet 5.5", true],
+    ]);
+    const [opus, sonnet] = projected;
+    expect(opus.thinkingLevelMap).toEqual({
+      off: null,
+      minimal: null,
+      low: "claude-opus-5-5-low",
+      medium: "claude-opus-5-5-medium",
+      high: "claude-opus-5-5-high",
+      xhigh: null,
+      max: null,
+    });
+    expect(opus.cost).toEqual({ input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 });
+    expect(sonnet.thinkingLevelMap).toEqual({
+      off: null,
+      minimal: null,
+      low: "claude-sonnet-5-5-low",
+      medium: "claude-sonnet-5-5-medium",
+      high: "claude-sonnet-5-5-high",
+      xhigh: null,
+      max: null,
+    });
+
+    for (const [model, base] of [
+      [opus, "claude-opus-5-5"],
+      [sonnet, "claude-sonnet-5-5"],
+    ] as const) {
+      expect(resolveAcpModelId(model, "low")).toBe(`${base}-low`);
+      expect(resolveAcpModelId(model, "medium")).toBe(`${base}-medium`);
+      expect(resolveAcpModelId(model, "high")).toBe(`${base}-high`);
+      expect(resolveAcpModelId(model, undefined)).toBe(`${base}-medium`);
+      expect(resolveAcpModelId(model, "minimal")).toBe(`${base}-low`);
+      expect(resolveAcpModelId(model, "xhigh")).toBe(`${base}-high`);
+    }
+    // Cross-family stale thinkingLevelMap must not leak Opus variants onto Sonnet.
+    expect(resolveAcpModelId({ ...opus, id: sonnet.id }, "high")).toBe(sonnet.id);
+
+    // Round-trip restore of the canonical persisted catalog preserves exact variants & rates.
+    expect(restoreModels(projected)).toEqual(projected);
+
+    // Offline restore of a pre-fix persisted catalog (where Claude variants were saved as
+    // separate reasoning:false models) collapses them into canonical reasoning models.
+    const legacyStored = upstream.map(({ modelId, name }) => ({
+      id: modelId,
+      name,
+      api: PROVIDER_ID,
+      provider: PROVIDER_ID,
+      reasoning: false,
+    }));
+    expect(restoreModels(legacyStored)).toEqual(projected);
+  });
+
+  it("groups non-parenthesized effort variants by ID base while keeping parenthesized special variants together", () => {
+    const nonParenthesized = [
+      { modelId: "claude-opus-5-5-low", name: "Claude Opus 5.5 Low" },
+      { modelId: "claude-opus-5-5-medium", name: "Claude Opus 5.5 Medium" },
+      { modelId: "claude-opus-5-5-high", name: "Claude Opus 5.5 High" },
+    ];
+    const projected = projectModels(nonParenthesized);
+    expect(projected).toHaveLength(1);
+    expect(projected[0]).toMatchObject({
+      id: "claude-opus-5-5",
+      name: "Claude Opus 5.5",
+      reasoning: true,
+      thinkingLevelMap: {
+        off: null,
+        minimal: null,
+        low: "claude-opus-5-5-low",
+        medium: "claude-opus-5-5-medium",
+        high: "claude-opus-5-5-high",
+        xhigh: null,
+        max: null,
+      },
+    });
+    expect(
+      restoreModels(
+        nonParenthesized.map(({ modelId, name }) => ({
+          id: modelId,
+          name,
+          api: PROVIDER_ID,
+          provider: PROVIDER_ID,
+          reasoning: false,
+        })),
+      ),
+    ).toEqual(projected);
+
+    const specialVariant = projectModels([
+      { modelId: "gemini-3.1-pro-low", name: "Gemini 3.1 Pro (Low)" },
+      { modelId: "gemini-pro-agent", name: "Gemini 3.1 Pro (High)" },
+    ]);
+    expect(specialVariant).toHaveLength(1);
+    expect(specialVariant[0]).toMatchObject({
+      id: "gemini-3.1-pro",
+      name: "Gemini 3.1 Pro",
+      reasoning: true,
+      thinkingLevelMap: {
+        off: null,
+        minimal: null,
+        low: "gemini-3.1-pro-low",
+        medium: null,
+        high: "gemini-pro-agent",
+        xhigh: null,
+        max: null,
+      },
+    });
   });
 
   it("projects discovered ACP models and tracks 429 retries, quota notices, and context overflow", () => {

@@ -668,6 +668,9 @@ it("keeps full strip width and captures sibling chip when a box crosses an overf
       >
         <span className="agents-chip-label">
           <span className="agents-chip-count">2 agents</span>{" "}
+          <span className="agents-chip-sep" aria-hidden="true">
+            ·
+          </span>{" "}
           <span className="agents-chip-status">working</span>
         </span>
       </button>

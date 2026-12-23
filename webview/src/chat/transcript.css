@@ -1,6 +1,6 @@
 :root {
   --chat-gutter-x: 20px;
-  --chat-avatar-size: 40px;
+  --chat-avatar-size: 32px;
   --chat-gutter-gap: 12px;
 }
 .agent-avatar {
@@ -10,7 +10,7 @@
   justify-content: center;
   flex-shrink: 0;
   line-height: 1;
-  box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--avatar-color, var(--border)) 40%, var(--border));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--avatar-color, var(--border)) 40%, var(--border));
 }
 .agent-avatar-compact {
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--avatar-color, var(--border)) 18%, var(--border));
@@ -29,7 +29,7 @@
 .avatar-user {
   background: var(--accent-solid);
   color: var(--on-solid);
-  box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--accent) 35%, var(--border));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 35%, var(--border));
 }
 .avatar-from {
   background: var(--bg-tertiary);
@@ -90,7 +90,7 @@
   line-height: 1.58;
   &:has(> .message-gutter) {
     grid-template-columns: var(--chat-avatar-size) minmax(0, 1fr);
-    grid-template-rows: auto 1fr;
+    grid-template-rows: auto auto;
     column-gap: var(--chat-gutter-gap);
   }
   /* Keep virtualized text rows on the same grid as integral scroll offsets. */
@@ -134,11 +134,12 @@
 }
 .message-gutter {
   grid-column: 1;
-  grid-row: 1 / -1;
+  grid-row: 1;
   align-self: start;
   width: var(--chat-avatar-size);
-  /* Avatar diameter matches 2-line .message-meta height (40px wide / 38px narrow) with zero
-     padding-top so top and bottom tangents align flush; stays top-aligned if status/prefix wraps. */
+  /* Avatar stays in row 1 alongside the 2-line .message-meta (never spans into .message-body),
+     aligned to the visible ink span rather than line-box height so it stays flush when wrapping. */
+  margin-top: 3px;
   --avatar-size-override: var(--chat-avatar-size);
 }
 .message-meta {
@@ -148,10 +149,10 @@
   flex-direction: column;
   gap: 2px;
   min-width: 0;
-  &:has(> .message-status, > .worker-report-prefix) {
-    min-height: var(--chat-avatar-size);
-    justify-content: space-between;
-  }
+}
+.message:has(> .message-gutter):not(.message-compact) > .message-meta {
+  min-height: var(--chat-avatar-size);
+  justify-content: space-between;
 }
 .message-body {
   min-width: 0;
@@ -164,8 +165,7 @@
   grid-column: 2;
   grid-row: 2;
 }
-:where(.message-user:not(:has(> .message-meta > .worker-report-prefix)), .message-compact)
-  > .message-body {
+.message-compact > .message-body {
   margin-top: 2px;
 }
 .message-header {
@@ -181,23 +181,15 @@
 /* Narrow containers (phones & split desktop) switch to top avatar row + full-width body. */
 @container transcript (max-width: 560px) {
   .message:has(> .message-gutter) {
-    --chat-avatar-size: 38px;
+    --chat-avatar-size: 30px;
     --chat-gutter-gap: 10px;
-    grid-template-rows: auto auto;
     & > .message-gutter {
-      grid-row: 1;
-      align-self: start;
+      margin-top: 2px;
     }
     & > .message-body {
       grid-column: 1 / -1;
-      grid-row: 2;
       margin-top: 6px;
     }
-  }
-  /* Single-line headers center beside the 38px avatar; 2-line headers stretch flush top/bottom. */
-  .message:has(> .message-gutter):not(.message-compact)
-    > .message-meta:not(:has(> .message-status, > .worker-report-prefix)) {
-    align-self: center;
   }
   .message-header {
     line-height: 16px;
@@ -240,6 +232,7 @@
   white-space: nowrap;
 }
 .message-model,
+.message-effort,
 .message-time,
 .delivery-inline-slot {
   font-size: var(--fs-tag);
@@ -247,14 +240,19 @@
   color: var(--text-muted);
   white-space: nowrap;
 }
-.message-time,
-.delivery-inline-slot {
+.message-effort,
+.message-time {
   flex-shrink: 0;
 }
 .message-model {
+  /* Shrink model before agent name and effort when header space is tight. */
+  flex: 0 100 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.message-model + .message-effort {
+  margin-inline-start: -2px;
 }
 .streaming-dot {
   width: 6px;
@@ -286,8 +284,9 @@
   line-height: 1;
 }
 .delivery-inline-slot {
-  flex: 1 1 0;
-  min-width: min(85px, 35%);
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
   &:empty {
     display: none;
   }
@@ -317,6 +316,7 @@
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
+  min-height: 18px;
 }
 .status-chip {
   display: inline-flex;
@@ -532,13 +532,12 @@
     display: inline-flex;
   }
 }
-.message-meta > .worker-report-prefix {
+.message-status > .worker-report-prefix {
   display: inline-flex;
   align-items: center;
   flex-wrap: wrap;
   column-gap: 4px;
   row-gap: 2px;
-  align-self: flex-start;
   max-width: 100%;
   min-height: 16px;
   line-height: 16px;
@@ -777,7 +776,7 @@
     .message-gutter,
     .message-author,
     .message-time,
-    .message-meta > .worker-report-prefix,
+    .message-status > .worker-report-prefix,
     .forward-ref,
     .msg-images,
     .attachment-chips,
@@ -793,13 +792,6 @@
   }
   .message {
     padding: 6px var(--chat-gutter-x);
-  }
-  :is(.message-user, .message-agent) .message-header:has(.message-scheduled) {
-    flex-wrap: wrap;
-    row-gap: 2px;
-    & :is(.from-author, .user-author, .message-author) {
-      min-width: min(4ch, 100%);
-    }
   }
   .msg-images {
     --preview-width: 200px;

@@ -1,6 +1,8 @@
 import type { PanelTool, PanelToolset } from "../session/panel-tools";
 import { READ_ONLY_ADVISOR_INSTRUCTIONS } from "../../../shared/aside";
+import { splitAcpEffortModel } from "../../../shared/models";
 import { questionTool, workerQuestionTool } from "../session/questions";
+import { canonicalizeModelId } from "../session/model-selection";
 import { z } from "zod";
 import { definedFields as defined } from "../session/types";
 import { effortLevelsForModel, type AgentPreset, type ModelOption } from "../config/presets";
@@ -260,7 +262,13 @@ export function leadToolset(
   const selectablePresets = agentPresets.filter((preset) => uniqueNames.has(preset.name));
   const presets = selectablePresets
     .map(({ name, model, effort }) => {
-      const defaults = [model, effort && `effort ${effort}`].filter(Boolean).join(", ");
+      const legacy = model ? splitAcpEffortModel(model) : undefined;
+      const canonical = model ? (canonicalizeModelId(models, model) ?? model) : undefined;
+      const effectiveEffort =
+        effort ?? (canonical && canonical !== model ? legacy?.effort : undefined);
+      const defaults = [canonical, effectiveEffort && `effort ${effectiveEffort}`]
+        .filter(Boolean)
+        .join(", ");
       return `${JSON.stringify(name)}${defaults ? ` (${defaults})` : ""}`;
     })
     .join(", ");

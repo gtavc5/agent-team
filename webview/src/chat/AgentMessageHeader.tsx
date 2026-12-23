@@ -6,22 +6,18 @@ import { shortModel } from "../workspace/models";
 import { agentNameColor } from "../workspace/agents";
 
 export function ReplyAvatar({ agent }: { agent?: AgentInfo }) {
-  return agent ? <AgentAvatar agent={agent} size={40} /> : <div className="avatar-user">?</div>;
+  return agent ? <AgentAvatar agent={agent} size={32} /> : <div className="avatar-user">?</div>;
 }
 
 export function AgentHeading({
   agent,
   model,
-  time,
-  timeTitle,
-  streaming,
+  effort,
   starting,
 }: {
   agent?: AgentInfo;
   model?: string;
-  time?: string;
-  timeTitle?: string;
-  streaming?: boolean;
+  effort?: string;
   starting?: boolean;
 }) {
   const modelLabel = agent && shortModel(model ?? agent.model);
@@ -36,41 +32,55 @@ export function AgentHeading({
           {agent?.name ?? "Agent"}
         </span>
       )}
-      {modelLabel !== undefined && (
+      {modelLabel && (
         <span className="message-model" title={modelLabel}>
           {modelLabel}
         </span>
       )}
-      <span
-        className={`message-time${starting || streaming ? " message-live-time" : ""}`}
-        title={timeTitle}
-        role={starting ? "status" : undefined}
-      >
-        {starting ? "Starting…" : time}
-      </span>
-      {(starting || streaming) && <span className="streaming-dot" aria-hidden="true" />}
+      {effort && (
+        <span className="message-effort" title={`Reasoning effort: ${effort}`}>
+          {modelLabel ? `· ${effort}` : effort}
+        </span>
+      )}
     </>
   );
 }
 
-// Effort, fast mode and context occupancy line under an agent message
+// Timestamp, fast mode and context occupancy line under an agent message
 // header. Thinking time and tokens show on the blocks in the steps.
 export function MessageStatus({
-  msg: { effort, fast, context: ctx },
+  msg: { fast, context: ctx },
+  time,
+  timeTitle,
+  starting,
+  streaming,
   onOpenContext,
 }: {
   onOpenContext?: () => void;
-  msg: Pick<AgentInfo, "effort" | "fast" | "context">;
+  msg: Pick<AgentInfo, "fast" | "context">;
+  time?: string;
+  timeTitle?: string;
+  starting?: boolean;
+  streaming?: boolean;
 }) {
-  if (!effort && !fast && ctx === undefined) return null;
+  const hasTime = Boolean(starting || time);
   const pct = contextPercent(ctx);
+  const hasCtx = ctx === null || (ctx != null && pct != null);
+  if (!hasTime && !fast && !hasCtx) return null;
   const Chip = onOpenContext ? "button" : "span";
   return (
     <div className="message-status">
-      {effort && (
-        <span className="status-chip" title="Reasoning effort">
-          effort {effort}
-        </span>
+      {hasTime && (
+        <>
+          <span
+            className={`message-time${starting || streaming ? " message-live-time" : ""}`}
+            title={timeTitle}
+            role={starting ? "status" : undefined}
+          >
+            {starting ? "Starting…" : time}
+          </span>
+          {(starting || streaming) && <span className="streaming-dot" aria-hidden="true" />}
+        </>
       )}
       {fast && (
         <span className="status-chip fast-chip" title="Fast mode">

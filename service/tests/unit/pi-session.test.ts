@@ -1896,3 +1896,271 @@ describe("cross-provider Pi replay", () => {
     expect(ws.getMessages().find((msg) => msg.content === "One user prompt")?.status).toBe("done");
   }
 });
+
+it("resolves legacy effort-qualified ACP model IDs to canonical models while preserving effort intent", async () => {
+  const canonical = {
+    provider: "antigravity-acp",
+    id: "claude-opus-5-5",
+    reasoning: true,
+    thinkingLevelMap: {
+      off: null,
+      minimal: null,
+      low: "claude-opus-5-5-low",
+      medium: "claude-opus-5-5-medium",
+      high: "claude-opus-5-5-high",
+      xhigh: null,
+      max: null,
+    },
+  };
+  const h = harness({
+    config: { model: "antigravity-acp/claude-opus-5-5-high" },
+    startupModel: { provider: "antigravity-acp", id: "gemini-3.8-flash" },
+    models: [canonical, { provider: "antigravity-acp", id: "gemini-3.8-flash" }],
+  });
+  await h.session.ensureStarted();
+  expect(requests(h.clients[0].wire, "set_model")).toEqual([
+    expect.objectContaining({
+      type: "set_model",
+      provider: "antigravity-acp",
+      modelId: "claude-opus-5-5",
+    }),
+  ]);
+  expect(requests(h.clients[0].wire, "set_thinking_level")).toEqual([
+    expect.objectContaining({ type: "set_thinking_level", level: "high" }),
+  ]);
+  expect(h.session.getState().config).toMatchObject({
+    model: "antigravity-acp/claude-opus-5-5",
+    effort: "high",
+  });
+
+  // Restoring a persisted workspace/aside with a legacy variant normalizes in memory
+  // without marking transcript/disk state dirty.
+  const dir = temp();
+  let restoredConfig: SessionConfig | undefined;
+  const registry = stubLocalRegistry("Local", {
+    createSession: () => h.session,
+    restoreSession: (_id, state) => {
+      restoredConfig = state.config;
+      return h.session;
+    },
+  });
+  const restored = Workspace.fromState(
+    {
+      id: "ws-legacy-claude",
+      name: "Archived",
+      project: "demo",
+      hostId: "local",
+      cwd: dir,
+      createdAt: 1,
+      archivedAt: 2,
+      agents: [
+        {
+          id: "a1",
+          name: "Perseus",
+          model: "antigravity-acp/claude-opus-5-5-high",
+          avatar: "p",
+          color: "#fff",
+          isDefault: true,
+          session: {
+            sessionId: "s1",
+            config: {
+              cwd: dir,
+              backend: "pi",
+              model: "antigravity-acp/claude-opus-5-5-high",
+            },
+            usage: { ...emptyUsage },
+          },
+        },
+      ],
+      messages: [],
+    },
+    registry,
+  );
+  expect(restored.hasChanges()).toBe(false);
+  expect(restored.agents.get("a1")?.info.model).toBe("antigravity-acp/claude-opus-5-5");
+  expect(restoredConfig).toMatchObject({
+    model: "antigravity-acp/claude-opus-5-5",
+    effort: "high",
+  });
+});
+
+it("allows an exact legacy effort-qualified ACP enabledModels pin to match and start the canonical model", async () => {
+  const opus = {
+    provider: "antigravity-acp",
+    id: "claude-opus-5-5",
+    reasoning: true,
+    thinkingLevelMap: {
+      off: null,
+      minimal: null,
+      low: "claude-opus-5-5-low",
+      medium: "claude-opus-5-5-medium",
+      high: "claude-opus-5-5-high",
+      xhigh: null,
+      max: null,
+    },
+  };
+  const sonnet = {
+    provider: "antigravity-acp",
+    id: "claude-sonnet-5-5",
+    reasoning: true,
+    thinkingLevelMap: {
+      off: null,
+      minimal: null,
+      low: "claude-sonnet-5-5-low",
+      medium: "claude-sonnet-5-5-medium",
+      high: "claude-sonnet-5-5-high",
+      xhigh: null,
+      max: null,
+    },
+  };
+  const flash = { provider: "antigravity-acp", id: "gemini-3.8-flash" };
+  const catalog = [opus, sonnet, flash];
+
+  const writeFilter = (dir: string, enabledModels: string[]) =>
+    fs.writeFileSync(path.join(dir, "home", "settings.json"), JSON.stringify({ enabledModels }));
+
+  // Catalog-only discovery must not throw PiModelsFilteredError for an exact legacy pin.
+  const discovery = harness({
+    options: { catalogOnly: true },
+    startupModel: { provider: "antigravity-acp", id: "gemini-3.8-flash" },
+    models: catalog,
+  });
+  writeFilter(discovery.dir, ["antigravity-acp/claude-opus-5-5-high"]);
+  await discovery.session.ensureStarted();
+  expect(discovery.session.getAvailableModels().map((m) => m.id)).toEqual([
+    "antigravity-acp/claude-opus-5-5",
+  ]);
+
+  // A real PiSession with the same legacy pin starts and applies canonical + implied high.
+  const h = harness({
+    config: { model: "antigravity-acp/claude-opus-5-5-high" },
+    startupModel: { provider: "antigravity-acp", id: "gemini-3.8-flash" },
+    models: catalog,
+  });
+  writeFilter(h.dir, ["antigravity-acp/claude-opus-5-5-high"]);
+  await h.session.ensureStarted();
+  expect(h.session.getAvailableModels().map((m) => m.id)).toEqual([
+    "antigravity-acp/claude-opus-5-5",
+  ]);
+  expect(requests(h.clients[0].wire, "set_model")).toEqual([
+    expect.objectContaining({
+      type: "set_model",
+      provider: "antigravity-acp",
+      modelId: "claude-opus-5-5",
+    }),
+  ]);
+  expect(requests(h.clients[0].wire, "set_thinking_level")).toEqual([
+    expect.objectContaining({ type: "set_thinking_level", level: "high" }),
+  ]);
+  expect(h.session.getState().config).toMatchObject({
+    model: "antigravity-acp/claude-opus-5-5",
+    effort: "high",
+  });
+
+  // Preserve glob matching on canonical IDs and exact-pin semantics on variants.
+  writeFilter(h.dir, ["antigravity-acp/claude-*"]);
+  h.session.setPiConfig({});
+  expect(h.session.getAvailableModels().map((m) => m.id)).toEqual([
+    "antigravity-acp/claude-opus-5-5",
+    "antigravity-acp/claude-sonnet-5-5",
+  ]);
+
+  writeFilter(h.dir, ["claude-opus-5-5-high"]);
+  h.session.setPiConfig({});
+  expect(h.session.getAvailableModels().map((m) => m.id)).toEqual([
+    "antigravity-acp/claude-opus-5-5",
+  ]);
+
+  for (const unmatched of [["antigravity-acp/*-high"], ["other-provider/claude-opus-5-5-high"]]) {
+    writeFilter(h.dir, unmatched);
+    h.session.setPiConfig({});
+    expect(h.session.getAvailableModels()).toEqual([]);
+  }
+});
+
+it("canonicalizes legacy effort-qualified ACP /model switches without a not-in-list warning while applying implied effort", async () => {
+  const opus = {
+    provider: "antigravity-acp",
+    id: "claude-opus-5-5",
+    name: "Claude Opus 5.5",
+    reasoning: true,
+    thinkingLevelMap: {
+      off: null,
+      minimal: null,
+      low: "claude-opus-5-5-low",
+      medium: "claude-opus-5-5-medium",
+      high: "claude-opus-5-5-high",
+      xhigh: null,
+      max: null,
+    },
+  };
+  const flash = {
+    provider: "antigravity-acp",
+    id: "gemini-3.8-flash",
+    name: "Gemini 3.8 Flash",
+    reasoning: true,
+  };
+  const h = harness({
+    config: { model: "antigravity-acp/gemini-3.8-flash", effort: "low" },
+    startupModel: { provider: "antigravity-acp", id: "gemini-3.8-flash" },
+    models: [flash, opus],
+  });
+  const { ws, agent } = workspaceWithPi(
+    h,
+    {
+      modelOptions: () => [
+        {
+          id: "antigravity-acp/gemini-3.8-flash",
+          label: "Gemini 3.8 Flash",
+          backend: "pi",
+          effortLevels: ["low", "medium", "high"],
+        },
+        {
+          id: "antigravity-acp/claude-opus-5-5",
+          label: "Claude Opus 5.5",
+          backend: "pi",
+          effortLevels: ["low", "medium", "high"],
+        },
+      ],
+    },
+    "antigravity-acp/gemini-3.8-flash",
+  );
+  await h.session.ensureStarted();
+
+  await ws.sendMessage("/model antigravity-acp/claude-opus-5-5-high", agent.id);
+  const switchReply = ws.getMessages().at(-1)!.content;
+  expect(switchReply).toContain("**Claude Opus 5.5**");
+  expect(switchReply).not.toContain("not in the model list");
+  expect(switchReply).not.toContain("claude-opus-5-5-high");
+  expect(ws.getInfo().agents[0].model).toBe("antigravity-acp/claude-opus-5-5");
+  expect(h.session.getState().config).toMatchObject({
+    model: "antigravity-acp/claude-opus-5-5",
+    effort: "high",
+  });
+  await vi.waitFor(() => {
+    expect(requests(h.clients[0].wire, "set_model")).toContainEqual(
+      expect.objectContaining({ provider: "antigravity-acp", modelId: "claude-opus-5-5" }),
+    );
+    expect(requests(h.clients[0].wire, "set_thinking_level")).toContainEqual(
+      expect.objectContaining({ level: "high" }),
+    );
+  });
+
+  // Lowering effort then re-issuing the legacy -high model ID updates effort cleanly.
+  await ws.sendMessage("/effort low", agent.id);
+  await vi.waitFor(() => expect(h.session.optionsPending).toBe(false));
+  await ws.sendMessage("/model antigravity-acp/claude-opus-5-5-high", agent.id);
+  const effortReply = ws.getMessages().at(-1)!.content;
+  expect(effortReply).toContain("set to **high**");
+  expect(effortReply).not.toContain("not in the model list");
+  expect(effortReply).not.toContain("moves from Claude Opus 5.5 to");
+  expect(h.session.getState().config).toMatchObject({
+    model: "antigravity-acp/claude-opus-5-5",
+    effort: "high",
+  });
+  await vi.waitFor(() => expect(h.session.optionsPending).toBe(false));
+
+  // Re-issuing when already on canonical Opus at high reports already running.
+  await ws.sendMessage("/model antigravity-acp/claude-opus-5-5-high", agent.id);
+  expect(ws.getMessages().at(-1)!.content).toBe("**Pi** already runs on **Claude Opus 5.5**.");
+});

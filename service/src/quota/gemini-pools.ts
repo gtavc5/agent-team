@@ -9,7 +9,8 @@ const efforts = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 export function geminiEffortLevels(model: string) {
   const slug = sharedGeminiSlug(model);
   if (!slug) return;
-  const extended = slug === "gemini-4-hydrogen" || slug === "gemini-4-neon";
+  const extended =
+    slug === "gemini-4-hydrogen" || slug === "gemini-4-neon" || slug === "gemini-helium";
   return efforts.slice(2, extended ? 6 : 5);
 }
 

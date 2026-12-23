@@ -84,9 +84,13 @@
 .workspace-body {
   --panel-max-width: calc(100% - var(--float-inset));
   --panel-width: var(--panel-target);
-  transition:
-    --panel-width var(--motion-panel) var(--ease-out),
-    var(--wallpaper-fade, opacity var(--motion-panel) var(--ease-out));
+  transition: var(--wallpaper-fade, opacity var(--motion-panel) var(--ease-out));
+  /* Ease width only across already-open panels so opening Agents from closed never shrinks from wide. */
+  &[data-panel-animate] {
+    transition:
+      --panel-width var(--motion-panel) var(--ease-out),
+      var(--wallpaper-fade, opacity var(--motion-panel) var(--ease-out));
+  }
   &:has(> .side-panel[data-companion].maximized) {
     --panel-width: var(--panel-max-width);
   }
@@ -180,15 +184,26 @@
   &::before {
     content: "";
     position: absolute;
-    inset: 20% auto 20% 0;
+    inset: 0 auto 0 0;
     width: 2px;
-    background: var(--accent);
+    pointer-events: none;
+    background: linear-gradient(
+      to bottom,
+      transparent calc(var(--resize-y, 50%) - 140px),
+      color-mix(in srgb, var(--accent) 28%, transparent) calc(var(--resize-y, 50%) - 56px),
+      var(--accent) var(--resize-y, 50%),
+      color-mix(in srgb, var(--accent) 28%, transparent) calc(var(--resize-y, 50%) + 56px),
+      transparent calc(var(--resize-y, 50%) + 140px)
+    );
     border-radius: 2px;
     opacity: 0;
     transition: opacity var(--motion-fast) var(--ease-out);
   }
-  &:is(:hover, :active)::before {
-    opacity: 0.7;
+  &:hover::before {
+    opacity: 0.78;
+  }
+  &:active::before {
+    opacity: 0.95;
   }
 }
 .side-panel-head {
@@ -224,9 +239,13 @@
   font-size: var(--fs-meta);
   & .panel-btn {
     margin-left: auto;
+    min-height: var(--hit-row);
+    padding-inline: 8px;
+    border-radius: var(--radius);
     color: var(--accent-text);
-    background: var(--accent-soft);
-    border-color: color-mix(in srgb, var(--accent) 36%, var(--border-strong));
+    background: transparent;
+    border-color: transparent;
+    font-weight: 500;
   }
 }
 .side-panel-titles {
@@ -460,6 +479,12 @@
   .side-panel-btn:hover:not(:disabled, [aria-pressed="true"], [aria-expanded="true"]) {
     color: var(--text-primary);
     background: var(--bg-hover);
+  }
+  .ap-header-actions
+    .panel-btn:hover:not(:disabled, [aria-pressed="true"], [aria-expanded="true"]) {
+    color: var(--accent-text);
+    background: var(--accent-soft);
+    border-color: transparent;
   }
   .panel-btn {
     &:hover:not(:disabled, [aria-pressed="true"], [aria-expanded="true"]) {

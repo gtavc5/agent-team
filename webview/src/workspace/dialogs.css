@@ -164,10 +164,6 @@
   gap: 8px;
   margin-top: 18px;
 }
-.codex-unauth-option {
-  font-style: italic;
-  color: var(--text-muted);
-}
 .codex-auth-hint {
   align-self: flex-start;
   padding: 2px 8px;

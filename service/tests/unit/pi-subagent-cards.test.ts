@@ -866,4 +866,61 @@ describe("Pi child cards", () => {
       ["pi:fg-run/task-3", "failed", "timed out"],
     ]);
   });
+
+  it("normalizes legacy effort-qualified ACP subagent models without duplicating effort", () => {
+    const { cards, events } = harness();
+    cards.start("norm", {
+      async: false,
+      tasks: [{ agent: "a" }, { agent: "b" }, { agent: "c" }, { agent: "d" }],
+    });
+    cards.tool(
+      "norm",
+      {
+        runId: "norm-run",
+        results: [
+          {
+            index: 0,
+            workflowKey: "task-1",
+            agent: "a",
+            model: "antigravity-acp/claude-opus-5-5-high",
+            thinking: "high",
+            exitCode: 0,
+          },
+          {
+            index: 1,
+            workflowKey: "task-2",
+            agent: "b",
+            model: "claude-opus-5-5-high:high",
+            exitCode: 0,
+          },
+          {
+            index: 2,
+            workflowKey: "task-3",
+            agent: "c",
+            model: "antigravity-acp/claude-sonnet-5-5-medium",
+            exitCode: 0,
+          },
+          {
+            index: 3,
+            workflowKey: "task-4",
+            agent: "d",
+            model: "kimi-coding/k3.1-pro-highspeed",
+            thinking: "high",
+            exitCode: 0,
+          },
+        ],
+      },
+      true,
+    );
+    expect(
+      events
+        .filter((e) => e.kind === "subagent_done")
+        .map((e) => [e.subagent?.model, e.subagent?.effort]),
+    ).toEqual([
+      ["antigravity-acp/claude-opus-5-5", "high"],
+      ["claude-opus-5-5", "high"],
+      ["antigravity-acp/claude-sonnet-5-5", "medium"],
+      ["kimi-coding/k3.1-pro-highspeed", "high"],
+    ]);
+  });
 });

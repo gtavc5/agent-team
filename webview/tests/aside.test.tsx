@@ -320,17 +320,20 @@ describe("Message-anchored Aside", () => {
         agents: [first],
         messages: [
           uMsg("u1", "Review?", 100),
-          rMsg("r1", first.id, "GPT take", 110, { replyTo: "u1" }),
+          rMsg("r1", first.id, "GPT take", 110, { replyTo: "u1", effort: firstReply.effort }),
         ],
         asideOverrides: { turnCount: 2, latestPreview: "GPT take" },
         bootFields: { ...asideTestConfig(catalog), config: { presets, telemetryEnabled: true } },
       });
 
       clickButton(app, "Expand");
-      // Subtle model · effort next to the advisor name in the turn header.
-      expect(app.container.querySelector(".aside-card")?.textContent).toContain(
+      // Subtle model · effort next to the advisor name in the turn header, never duplicated in MessageStatus.
+      const asideAgentTurn = app.container.querySelector(".aside-turn-agent")!;
+      expect(asideAgentTurn.querySelector(".aside-turn-effort")?.textContent).toBe(
         `· ${firstReply.effort}`,
       );
+      expect(asideAgentTurn.querySelector(".message-status")).toBeNull();
+      expect(asideAgentTurn.textContent).not.toContain(`effort ${firstReply.effort}`);
 
       fireEvent.click(app.container.querySelector(".aside-card-body")!);
       clickButton(app, "Add or remove models");

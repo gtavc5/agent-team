@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   READ_ONLY_ADVISOR_INSTRUCTIONS,
   READ_ONLY_PI_TOOLS,
+  formatAsideDivider,
   isAsideGuestName,
   resolveAsidePersona,
   type AsideInfo,
@@ -1831,4 +1832,37 @@ it("delivers uploaded images to fresh and forked advisors, replays included scre
   expect(compared.queuedEnvelope?.text).toContain("First recommendation");
   expect(compared.queuedEnvelope?.text).toContain("Second recommendation");
   expect(compared.forwardRef?.sources?.map((s) => s.agentName)).toEqual(["Left", "Right"]);
+});
+
+it("formats aside divider advisor lists with commas and ampersand instead of middle dots", () => {
+  expect(
+    formatAsideDivider({
+      kind: "parallel",
+      advisorNames: ["Perseus", "Sigrika"],
+      advisorIds: ["a", "b"],
+    }),
+  ).toBe("Perseus & Sigrika · blind parallel");
+  expect(
+    formatAsideDivider({
+      kind: "parallel",
+      advisorNames: ["Perseus", "Sigrika", "Laffey"],
+      advisorIds: ["a", "b", "c"],
+    }),
+  ).toBe("Perseus, Sigrika & Laffey · blind parallel");
+  expect(
+    formatAsideDivider({
+      kind: "joined",
+      advisorNames: ["Perseus"],
+      advisorIds: ["a"],
+      priorCount: 0,
+    }),
+  ).toBe("Perseus joined");
+  expect(
+    formatAsideDivider({
+      kind: "joined",
+      advisorNames: ["Perseus", "Sigrika", "Laffey"],
+      advisorIds: ["a", "b", "c"],
+      priorCount: 4,
+    }),
+  ).toBe("Perseus, Sigrika & Laffey joined · read 4 above");
 });
