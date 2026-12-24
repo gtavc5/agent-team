@@ -749,6 +749,30 @@ it("carries an exact Ultra allowance reset, not a per-minute hint", async () => 
   expect(fail("429 Rate limit exceeded (requests per minute)")).toBeUndefined();
 });
 
+it("distinguishes subsecond reset evidence from a queue-only 429", async () => {
+  const h = await fixture();
+  const failure = piFrames("messages/retry-failed").find(
+    (f) => f.type === "message_end" && f.message?.stopReason === "error",
+  )!;
+  const message = { ...failure.message, errorMessage: "429 usage_limit_reached: model_cooldown" };
+  const now = Date.now();
+  vi.setSystemTime(now);
+  try {
+    h.run("after_provider_response", {
+      status: 429,
+      headers: { "retry-after-ms": "250", "retry-after": "1" },
+    });
+    expect(h.run("message_end", { message })).toMatchObject({
+      message: { yaatLimitReset: now / 1000 + 0.25 },
+    });
+    h.run("after_provider_response", { status: 429, headers: {} });
+    expect(h.run("message_end", failure)).toMatchObject({ message: { yaatRateLimited: true } });
+    expect(h.run("message_end", failure)).toBeUndefined();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("keeps native rate-limit evidence on its own failed response", async () => {
   const h = await fixture();
   const at = Math.floor(Date.now() / 1000) + 300;

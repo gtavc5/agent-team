@@ -36,7 +36,9 @@ it("blocks a pending dialog but accepts a Lead message while the unfinished task
   expect(lastUpdate()?.awaitsUser).toBe(true);
   const unread = worker.unseen;
   expect(await call(lead, "project_status")).toContain(" — idle — last reply: Parser checked.");
-  await expect(send()).resolves.toContain("starts are spaced out");
+  const delayed = await send();
+  expect(delayed).toContain("starts are spaced out");
+  expect(delayed).toMatch(/asynchronously.*\[From session .*after your turn ends/);
   expect(worker.hasQueuedInput).toBe(true);
   expect(lastUpdate()).toEqual({ type: "workspace_updated", id: worker.id });
   expect(worker.getState().attention).toMatchObject({ unread, awaitsUser: false });
@@ -96,7 +98,9 @@ it.each(["direct message", "backend slash command", "Stop"])(
     expect(restored.isArchived).toBe(true);
 
     const message = messageWorker(call, lead, restored);
-    expect(await message("Check tests too")).toBe('Sent to "worker".');
+    expect(await message("Check tests too")).toMatch(
+      /^Sent to "worker".*\[From session .*after your turn ends/,
+    );
     expect(restored.isArchived).toBe(false);
     expect(session(restored).sent.at(-1)).toBe("[From the project lead]\n\nCheck tests too");
     expect(restored.lastDelivered()[0]).toMatchObject({ since: false, stopped: undefined });
@@ -115,6 +119,24 @@ it.each(["direct message", "backend slash command", "Stop"])(
     ]);
   },
 );
+
+it("reports only the failed Lead input that did not already finish", async () => {
+  const { worker, lead, call, session } = await setupWorkerProject(task);
+  await call(worker, "finish_task", { summary: "Parser verified" });
+  failSessionTurn(session(worker), "429 model_cooldown");
+  expect(worker.pendingTurnFailures()).toEqual([]);
+  await vi.advanceTimersByTimeAsync(SETTLE_MS);
+  const reports = () =>
+    lead.messages.filter((m) => m.from?.workspaceId === worker.id).map((m) => m.content);
+  expect(reports()).toEqual(["Finished:\n\nParser verified"]);
+
+  await messageWorker(call, lead, worker)("Check tests too");
+  failSessionTurn(session(worker), "429 model_cooldown");
+  await vi.advanceTimersByTimeAsync(SETTLE_MS);
+  expect(reports().slice(1)).toEqual([
+    expect.stringContaining('Worker turn failed on your message "Check tests too"'),
+  ]);
+});
 
 it("runs a Lead follow-up queued behind a reporting worker's user turn", async () => {
   const { worker, lead, call, session, endTurn } = await setupWorkerProject(task);

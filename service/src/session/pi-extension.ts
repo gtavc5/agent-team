@@ -25,7 +25,7 @@ import { providerCapabilities, allowsBoundarySteer, bundledProvider } from "./ac
 import type * as Wire from "./panel-dispatch";
 import { row as object } from "./lf-json";
 import { childCompletion, childStarted } from "./panel-dispatch";
-import { futureReset, headerReset, notRecoverable } from "../quota/reset";
+import { futureReset, headerReset, isRateLimitError, notRecoverable } from "../quota/reset";
 import * as recovery from "./pi-recovery";
 import { GOOGLE_AI_ULTRA, piUltraLimit } from "./pi-ultra-limit";
 import { buildSubagentDelegationPolicy } from "./pi-subagents-policy";
@@ -500,14 +500,17 @@ export default function piExtension(pi: ExtensionAPI) {
 
   // Carry 429/SSE reset hints across transport hooks until `message_end` sees the assistant error.
   let reset: number | undefined, detail: string | undefined;
+  let http429 = false;
   let ultraReset: { model: string; at: number } | undefined;
   pi.on("turn_start", () => {
+    http429 = false;
     reset = detail = ultraReset = undefined;
   });
 
   pi.on("after_provider_response", ({ status, headers }, ctx) => {
     detail = undefined;
-    reset = status === 429 ? headerReset(headers) : undefined;
+    http429 = status === 429;
+    reset = http429 ? headerReset(headers) : undefined;
     ultraReset = undefined;
     if (status === 429 && ctx.model?.provider === GOOGLE_AI_ULTRA) {
       const seconds = Number(headers["retry-after"]);
@@ -521,7 +524,11 @@ export default function piExtension(pi: ExtensionAPI) {
     const failed = f.type === "response.failed" ? object(f.response).error : undefined;
     const error = object(failed ?? (f.type === "error" ? (f.error ?? f) : undefined));
     const code = String(error.code ?? error.type);
-    if (["usage_limit_reached", "rate_limit_exceeded", "rate_limit_error"].includes(code)) {
+    if (
+      ["usage_limit_reached", "rate_limit_exceeded", "rate_limit_error", "model_cooldown"].includes(
+        code,
+      )
+    ) {
       detail = typeof error.message === "string" ? error.message : code;
       reset = futureReset(error.resets_at) ?? reset;
     } else reset = detail = undefined;
@@ -531,9 +538,9 @@ export default function piExtension(pi: ExtensionAPI) {
     if (!started) return;
     if (message.role === "assistant") {
       const error = message.errorMessage ?? "";
-      const limited =
-        (detail && error.includes(detail)) ||
-        /\b(?:429|rate[ _-]limit(?:ed|_exceeded)?|usage limit|too many requests)\b/i.test(error);
+      const limited = (detail && error.includes(detail)) || isRateLimitError(error);
+      const cooldown = limited || (http429 && !notRecoverable(error));
+      http429 = false;
       const retry =
         message.provider === GOOGLE_AI_ULTRA
           ? message.api === "google-interactions" &&
@@ -543,11 +550,13 @@ export default function piExtension(pi: ExtensionAPI) {
           : limited && !notRecoverable(error) && futureReset(reset);
       reset = detail = ultraReset = undefined;
       if (
-        retry &&
         message.stopReason === "error" &&
-        providerCapabilities(message.provider).nativeLimitReset
-      )
-        return { message: { ...message, yaatLimitReset: retry } };
+        providerCapabilities(message.provider, message.api).nativeLimitReset
+      ) {
+        if (retry) return { message: { ...message, yaatLimitReset: retry } };
+        if (cooldown && message.provider !== GOOGLE_AI_ULTRA)
+          return { message: { ...message, yaatRateLimited: true } };
+      }
     }
     const authenticated = recovery.authenticatePiRecoveryMessage(message, token);
     if (authenticated) return { message: authenticated as typeof message };

@@ -23,7 +23,9 @@ import {
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import type { SessionConfig, SessionState, StreamEvent } from "../../src/session/types";
 
-import { piFrame, piReply } from "../snap/pi-wire";
+import { RateLimitRetryScheduler } from "../../src/server/retry-scheduler";
+import { formatReportMarker } from "../../src/session/types";
+import { piFrame, piFrames, piReply } from "../snap/pi-wire";
 import { piHarness, privateAcpRoute, type PiHarnessOverrides } from "./helpers/pi-session-harness";
 import { writeSession } from "./helpers/pi-wire-harness";
 import { workspaceCallbacks } from "./helpers/workspace-fixture";
@@ -1288,6 +1290,116 @@ describe("PiSession dispatch and stream state", () => {
     end();
     expect(limits).toEqual([{ resetsAt, refusalText }]);
   });
+
+  it.each(["resume", "cancel", "clear", "refusal", "expired"] as const)(
+    "holds queued reports after a reset-less 429 (%s)",
+    async (action) => {
+      const h = harness();
+      const receipts: string[] = [];
+      const { ws, agent, registry } = workspaceWithPi(h, {
+        onReportDeliveryState: (id, state) => receipts.push(`${id}:${state}`),
+        onRouteWake: (id, agentId, delay) =>
+          delay === undefined
+            ? retries.cancelRetry(id, agentId)
+            : retries.scheduleRetry(id, agentId, delay),
+      });
+      const retries = new RateLimitRetryScheduler({
+        workspace: () => ws,
+        loadWorkspace: (w) => w.messagesLoaded,
+        schedulePersist: () => {},
+        takeStartSlot: (delay = 0) => delay,
+        onWorkerIdle: () => {},
+      });
+      await h.session.ensureStarted();
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+      try {
+        const prompts = () => h.clients.flatMap((client) => promptTexts(client.wire));
+        for (const id of ["first", "second"]) {
+          const text = formatReportMarker(id);
+          ws.ensureReportQueued(
+            id,
+            agent.id,
+            { inputId: id, reportId: id, text },
+            { workspaceId: "worker", name: "Worker", role: "worker" },
+            text,
+          );
+        }
+        ws.dequeueNext(agent.id);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(prompts()).toEqual([formatReportMarker("first")]);
+        // Replay the recorded exhausted retry, substituting the incident's error for scrubbed text.
+        const error = action === "expired" ? "spent" : "429 usage_limit_reached: model_cooldown";
+        const tape = piFrames("messages/retry-failed");
+        const last = tape
+          .filter((f) => f.type === "message_end" && f.message?.stopReason === "error")
+          .at(-1)!;
+        if (action === "refusal") last.message!.content = [{ type: "text", text: error }];
+        if (action === "expired") last.message!.yaatLimitReset = Date.now() / 1000 + 0.01;
+        for (const frame of tape) {
+          if (action === "expired" && frame.type === "agent_settled")
+            vi.setSystemTime(Date.now() + 20);
+          if (frame.type === "response") continue;
+          if (frame.type === "message_end" && frame.message?.role === "user") {
+            h.emit(capturedUserEnd(prompts()[0]));
+            continue;
+          }
+          if (frame.message?.stopReason === "error") frame.message.errorMessage = error;
+          if (frame.type === "auto_retry_end") frame.finalError = error;
+          h.emit(frame);
+        }
+        await vi.advanceTimersByTimeAsync(1);
+        const until = ws.retryDeadline(agent.id)!;
+        expect(until - Date.now()).toBe(59_999);
+        expect(ws.getInfo().agents[0].retryPending).toBe(false);
+        expect(ws.hasPendingWake(agent.id)).toBe(true);
+        expect(ws.deployBusy).toBe(true);
+        expect(
+          ws.messages.some(
+            (m) => m.kind === "system" && m.content.includes("without a reset time"),
+          ),
+        ).toBe(true);
+        expect(receipts).toContain("first:settled");
+        expect(ws.findMessage("second")?.status).toBe("queued");
+        const state = structuredClone(ws.getState());
+        expect(state.agents[0].lastEnvelope).toBeUndefined();
+        const restored = Workspace.fromState(state, registry, workspaceCallbacks);
+        expect(restored.retryDeadline(agent.id)).toBe(until);
+        expect(restored.hasPendingWake(agent.id)).toBe(true);
+        if (action === "clear") {
+          expect(ws.clearContext(agent.id)).toBe(true);
+        }
+        if (action === "cancel") {
+          expect(ws.cancelQueued("second")).toBe(true);
+          expect(restored.cancelQueued("second")).toBe(true);
+        }
+        await vi.advanceTimersByTimeAsync(until - Date.now() - 1);
+        expect(prompts()).toHaveLength(1);
+        await vi.advanceTimersByTimeAsync(2);
+        expect(ws.hasPendingWake(agent.id)).toBe(false);
+        if (action === "clear") {
+          await vi.waitFor(() => expect(prompts()).toHaveLength(2));
+        }
+        expect(prompts()).toEqual(
+          action !== "cancel"
+            ? [formatReportMarker("first"), formatReportMarker("second")]
+            : [formatReportMarker("first")],
+        );
+        if (action !== "clear")
+          expect(
+            fs.readFileSync(h.clients[0].sessionFile, "utf8").split(formatReportMarker("first")),
+          ).toHaveLength(2);
+        if (action === "cancel") {
+          expect(ws.deployBusy).toBe(false);
+          expect(restored.retryLast(agent.id)).toBe(false);
+          expect(restored.hasPendingWake(agent.id)).toBe(false);
+        }
+        await restored.dispose();
+      } finally {
+        retries.close();
+        vi.useRealTimers();
+      }
+    },
+  );
 
   it.each(["final", "retry-success", "unknown-delivery", "bare", "acp"])(
     "only promotes turn-final native evidence (%s)",

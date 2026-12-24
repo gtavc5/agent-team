@@ -2,6 +2,7 @@ import { parseQueryClauses } from "../../../shared/search-query";
 import * as fs from "fs";
 import * as path from "path";
 import { QUOTA_STALE_AFTER, type QuotaState } from "../../../shared/quota";
+import { isUnsentInboxRow } from "../workspace/delivery-queue";
 import { gitStatus, gitWorktrees } from "../repo/git";
 import {
   type EntryInfo,
@@ -121,6 +122,12 @@ export function projectQueries(deps: ProjectQueryDeps): QueryTools {
         project.root ? `Repository: ${project.root}` : "No Git repository.",
         `Notes: ${store.notesDir(projectId)}`,
       ];
+      const lead = dispatch ? projectLead(host, project) : undefined;
+      const pending = lead?.messages.filter((row) => row.queuedFor && isUnsentInboxRow(row)).length;
+      if (pending)
+        out.push(
+          `Pending inbox: ${pending} worker report${pending === 1 ? "" : "s"} queued for you — end your turn to receive ${pending === 1 ? "it" : "them"}.`,
+        );
       if (dispatch) out.push("", dispatch);
       const quota = host.quotaState?.();
       if (quota?.rows.length) {

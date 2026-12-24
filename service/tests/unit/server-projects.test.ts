@@ -807,7 +807,7 @@ describe("server project boundaries", () => {
     const reply = await launches[0]
       .projectTool("manage_session")
       .handler({ action: "message", session_id: "ws-w", message: "please rebase" });
-    expect(reply).toBe('Sent to "worker".');
+    expect(reply).toContain('Sent to "worker".');
     await waitForLaunch(2, "worker query");
     expect(launches[1].panelTools?.tools.map((t) => t.name)).toEqual(workerBoardToolNames);
     await waitForFrame("new_message", "delivered frame", (f) => f.workspaceId === "ws-w");

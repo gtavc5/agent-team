@@ -722,7 +722,7 @@ export class Server {
     for (const workspace of this.registry.all()) {
       if (workspace.isArchived || this.isProjectSealed(workspace)) continue;
       for (const [agentId] of workspace.agents) {
-        if (workspace.isRetryPending(agentId)) {
+        if (workspace.hasPendingWake(agentId)) {
           this.retries.scheduleRetry(
             workspace.id,
             agentId,

@@ -91,6 +91,8 @@ export interface SessionEventMeta {
   readonly contextPending?: Promise<ContextUsage | null>;
   readonly limit?: TurnLimit & { readonly rateLimitType?: "ultra_cooldown" };
   readonly rateLimit?: { readonly rateLimitType: "ultra_unavailable"; readonly turnFinal: true };
+  // No reset evidence. Protect queued inputs without authorizing a retry.
+  readonly queueCooldown?: { readonly refusalText: string };
   readonly isolation?: ProcessIsolation;
 }
 

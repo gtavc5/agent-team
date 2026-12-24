@@ -3,6 +3,7 @@ import { clampGeminiEffort } from "../quota/gemini-pools";
 import { sharedGeminiSlug, splitAcpEffortModel } from "../../../shared/models";
 import {
   isContextClearedMessage,
+  needsWake,
   originLabel,
   type AsideDividerMeta,
   type AsideInfo,
@@ -505,6 +506,11 @@ export class Workspace {
 
   isRetryPending(agentId: string): boolean {
     return this.dispatcher.isRetryPending(agentId);
+  }
+
+  hasPendingWake(agentId: string): boolean {
+    const entry = this.agents.get(agentId);
+    return !!entry && needsWake(entry.dispatch.hold);
   }
 
   retryDeadline(agentId: string): number | undefined {
@@ -1037,6 +1043,7 @@ export class Workspace {
         const confirmed = !!retry;
         const refusal =
           isolation?.refusalText ??
+          meta?.queueCooldown?.refusalText ??
           (rateLimit && "refusalText" in rateLimit && typeof rateLimit.refusalText === "string"
             ? rateLimit.refusalText
             : undefined);
@@ -1058,6 +1065,8 @@ export class Workspace {
           activeTurn &&
           input &&
           !input.stopped &&
+          !input.finished &&
+          !input.answered &&
           !confirmed &&
           !this.dispatcher.hasPendingRetry(entry) &&
           this.projectLink?.role === "worker" &&
@@ -1079,6 +1088,14 @@ export class Workspace {
         });
         this.touch([msg.id]);
         if (retry) this.cb?.onRateLimit?.(this.id, agentId, retry);
+        else if (
+          meta?.queueCooldown &&
+          activeTurn &&
+          !progress &&
+          !input?.stopped &&
+          this.dispatcher.isWritable()
+        )
+          this.dispatcher.pauseLimitedQueue(entry);
         this.streamed(msg, projected);
         this.finishMessage(msg, "error", definedFields({ context: msg.context }));
         this.cb?.onLeadTerminal?.(
@@ -1921,7 +1938,7 @@ export class Workspace {
     const entry = this.agents.get(agentId);
     if (!entry) return;
     this.cb?.onLeadStop?.(this, agentId);
-    this.dispatcher.dropRetry(entry);
+    if (this.dispatcher.hasPendingRetry(entry)) this.dispatcher.dropRetry(entry);
     const session = entry.session;
     const opening = this.dispatcher.opening(entry);
     if (
@@ -2017,7 +2034,7 @@ export class Workspace {
     if (this.dispatcher.dispatchHeld(entry)) return false;
     if (this.hasWork(entry) && entry.turns.input) entry.turns.input.stopped = "user";
     entry.turns.pendingFailures = [];
-    this.dispatcher.dropRetry(entry);
+    if (this.dispatcher.hasPendingRetry(entry)) this.dispatcher.dropRetry(entry);
     this.retireContext(entry);
     if (entry.session.resetContext) entry.session.resetContext();
     else {

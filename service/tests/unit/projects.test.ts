@@ -777,7 +777,7 @@ describe("manage_session and read_session", () => {
       const s = session(worker);
       const steer = vi.fn(() => Promise.resolve(true));
       Object.assign(s, { steer, steerTurnId: "worker-turn" });
-      expect(await sendFollowUp()).toBe(
+      expect(await sendFollowUp()).toContain(
         'Sent to "w" (it is working: the message goes into its running turn).',
       );
       await vi.advanceTimersByTimeAsync(0);
@@ -936,6 +936,7 @@ describe("worker tasks held back for spacing", () => {
     async () => {
       const { reply, w1, session, registry } = await twoStarts();
       expect(reply).toContain("Its task goes out in 15 s");
+      expect(reply).toMatch(/asynchronously.*\[From session .*after your turn ends/);
       const task = w1.messages.find((m) => m.kind === "user")!;
       expect(task).toMatchObject({ status: "queued", content: "second", from: { role: "lead" } });
       const restored = Workspace.fromState(w1.getState(), registry);

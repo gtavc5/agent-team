@@ -2,6 +2,7 @@ import { validateToolArguments, type JsonObject, type JsonValue } from "@earendi
 import { z } from "zod";
 import { Value } from "typebox/value";
 import { expect, it, vi } from "vitest";
+import { providerCapabilities } from "../../src/session/acp/capabilities";
 import { projectToolSchema } from "../../src/acp-provider/mcp/schema";
 import {
   asideToolset,
@@ -28,6 +29,22 @@ const reporting = ["ask_questions", "finish_task", "report_progress", "current_t
 const reads = ["list_issues", "read_issue", "read_note"];
 const worker = (api: PanelApi, isolated = false, unreported = false) =>
   workerToolset(api, "w", project, "notes", isolated, unreported);
+
+it("puts worker wakeups in shared Lead instructions and both dispatch tools", () => {
+  const { instructions, tools } = leadToolset({} as PanelApi, project, "notes", []);
+  expect(instructions).toMatch(/MUST end your turn.*independent work.*ready step/);
+  expect(instructions).toMatch(/blocks .*reports.*wakes you asynchronously/);
+  expect(instructions).toMatch(/Never sleep or poll read_session or project_status/);
+  expect(instructions).toMatch(/without finish_task.*await the user/);
+  for (const name of ["start_session", "manage_session"])
+    expect(tools.find((tool) => tool.name === name)?.description).toMatch(
+      /asynchronously.*\[From session .*after your turn ends/,
+    );
+  const acp = providerCapabilities("antigravity-acp").instructions;
+  expect(acp).toContain("`schedule`");
+  expect(acp).toContain("`ask_question`");
+  expect(acp).not.toMatch(/worker reports|start_session|manage_session/);
+});
 
 it("publishes exactly the role-scoped eager and deferred catalogs", () => {
   const api = {} as PanelApi;

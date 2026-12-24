@@ -201,6 +201,21 @@ describe("Project v2", () => {
 });
 
 describe("Report outbox crash boundaries", () => {
+  it("counts only unsent reports and leaves both the queue and journal intact on read", async () => {
+    const f = await reportFixture();
+    expect(await f.call(f.lead, "project_status")).not.toContain("Pending inbox");
+    await f.lead.sendMessage("Review");
+    await f.lead.sendMessage("Queued follow-up");
+    await f.call(f.worker, "report_progress", { text: "Blocked on a decision" });
+    await f.finish();
+    const rows = structuredClone(f.lead.getMessages());
+    const journal = f.journal();
+    expect(await f.call(f.lead, "project_status")).toContain("Pending inbox: 2 worker reports");
+    await f.call(f.lead, "read_session", { session_id: f.worker.id });
+    expect(f.journal()).toEqual(journal);
+    expect(f.lead.getMessages()).toEqual(rows);
+  });
+
   it("1: no ACK or dirty board before the first journal commit; same callId can retry", async () => {
     const f = await reportFixture();
     const append = vi.spyOn(ReportJournalStore.prototype, "append").mockImplementationOnce(() => {

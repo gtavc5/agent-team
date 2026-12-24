@@ -9,6 +9,8 @@ export interface RateLimitRetryDeps {
 }
 
 // Rate-limit recovery policy:
+// Queue-only cooldowns use the same timer, but retryLast only releases the
+// hold. dequeueNext is then a no-op if all queued inputs were cancelled.
 // Keep the original envelope only for an unanswered prompt. After progress,
 // a queued input takes over; otherwise retryLast sends one continuation.
 // Agents limited in the same window share its reset: their retries take
@@ -37,7 +39,7 @@ export class RateLimitRetryScheduler {
         () => {
           this.retryTimers.delete(key);
           const w = this.deps.workspace(wsId);
-          if (!w || !w.isRetryPending(agentId) || w.isArchived) return;
+          if (!w || !w.hasPendingWake(agentId) || w.isArchived) return;
           const remaining = (w.retryDeadline(agentId) ?? 0) - Date.now();
           if (remaining > 0) {
             this.scheduleRetry(wsId, agentId, remaining);
@@ -48,7 +50,7 @@ export class RateLimitRetryScheduler {
             this.scheduleRetry(wsId, agentId, 60_000);
             return;
           }
-          if (!w.isRetryPending(agentId)) return;
+          if (!w.hasPendingWake(agentId)) return;
           if (!w.retryLast(agentId)) w.dequeueNext(agentId);
           this.deps.schedulePersist(wsId);
           this.deps.onWorkerIdle(w);
@@ -62,7 +64,7 @@ export class RateLimitRetryScheduler {
     if (w.isArchived) return;
     for (const agentId of w.agents.keys()) {
       if (
-        w.isRetryPending(agentId) ||
+        w.hasPendingWake(agentId) ||
         !w.messages.some((m) => m.status === "queued" && m.queuedFor === agentId)
       )
         continue;
@@ -73,7 +75,7 @@ export class RateLimitRetryScheduler {
         key,
         setTimeout(() => {
           this.retryTimers.delete(key);
-          if (this.deps.workspace(w.id) === w && !w.isArchived && !w.isRetryPending(agentId))
+          if (this.deps.workspace(w.id) === w && !w.isArchived && !w.hasPendingWake(agentId))
             w.dequeueNext(agentId);
         }, this.deps.takeStartSlot(1000)),
       );

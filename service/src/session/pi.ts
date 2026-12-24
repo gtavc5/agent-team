@@ -16,7 +16,7 @@ import * as storage from "../storage/layout";
 import { lifecycleWriter, type LifecycleRecord } from "./lifecycle";
 import { attachments, dispatchAttempt, persistedInput, verifySessionHeader } from "./pi-storage";
 import { compactionEntries, completedCompaction } from "./pi-compaction";
-import { futureReset } from "../quota/reset";
+import { futureReset, isRateLimitError } from "../quota/reset";
 import { applyNonInteractiveGitEnv } from "./git-env";
 import { applyBrowserBridgeEnv } from "./browser-env";
 import { PI_CAPABILITIES, type BoundarySteer, type SessionEventMeta } from "./handle";
@@ -115,7 +115,7 @@ class Turn {
     { name: string; start: number; readPath?: string; native?: true }
   >();
   accepted = false;
-  failure?: PiFailure;
+  failure?: PiFailure & { rateLimited?: boolean };
   stoppedMessage?: AssistantMessage;
   settling?: { interrupted: boolean; drained: Promise<void> };
   reset = 0;
@@ -1402,9 +1402,14 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
       turn.failure
         ? piUltraLimit(turn.failure.raw, message.model)
         : undefined;
+    const native = PiProviderAdapter.capabilities(message.provider, message.api).nativeLimitReset;
+    if (native && !ultra && turn.failure)
+      turn.failure.rateLimited =
+        msg.yaatRateLimited === true ||
+        typeof msg.yaatLimitReset === "number" ||
+        isRateLimitError(turn.failure.raw);
     const nativeReset =
-      PiProviderAdapter.capabilities(message.provider).nativeLimitReset &&
-      (!ultra || turn.ultraLimit?.kind === "allowance")
+      native && (!ultra || turn.ultraLimit?.kind === "allowance")
         ? futureReset(msg.yaatLimitReset)
         : undefined;
     turn.reset = classified?.resetsAt ?? nativeReset ?? 0;
@@ -1581,12 +1586,16 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
             refusalText: turn.refusal,
             ...(!ultraReset && { rateLimitType: "ultra_cooldown" }),
           }
-        : canRecover && !turn.ultraLimit && turn.reset
+        : canRecover && !turn.ultraLimit && futureReset(turn.reset)
           ? { resetsAt: turn.reset, refusalText: turn.refusal }
           : undefined;
     const rateLimit: SessionEventMeta["rateLimit"] =
       ultraLimit?.kind === "unavailable"
         ? { rateLimitType: "ultra_unavailable", turnFinal: true }
+        : undefined;
+    const queueCooldown =
+      canRecover && !this.stopping && !limit && turn.failure?.rateLimited
+        ? { refusalText: turn.refusal }
         : undefined;
     const terminal: host.StreamEvent =
       failure && !interrupted
@@ -1594,6 +1603,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
             kind: "error",
             content: failure.content,
             ...(!swallowed?.error &&
+              !queueCooldown &&
               !this.stopping &&
               classifyNetworkFailure({
                 backend: "pi",
@@ -1644,7 +1654,9 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
     this.set(ready);
     terminal.context = compact ? this.context : null;
     const meta: SessionEventMeta | undefined =
-      contextPending || limit || rateLimit ? { contextPending, limit, rateLimit } : undefined;
+      contextPending || limit || rateLimit || queueCooldown
+        ? { contextPending, limit, rateLimit, queueCooldown }
+        : undefined;
     this.emitEvent(terminal, meta);
     this.emit("done", terminal);
   }

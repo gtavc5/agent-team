@@ -3,6 +3,9 @@ import type { GroupPatch, IssueFilter, IssuePatch } from "./issue-board";
 import type { Note, NoteSummary } from "./notes";
 import type { ObjectiveStatus, Priority, TaskState } from "./objectives";
 
+export const WORKER_REPORT_NOTICE =
+  "Worker reports arrive asynchronously as [From session …] messages after your turn ends.";
+
 export interface StartSessionArgs {
   title: string;
   cwd: string;

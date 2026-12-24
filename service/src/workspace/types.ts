@@ -134,6 +134,8 @@ export interface AgentState extends AgentInfo {
   pausedUntil?: number;
   lastEnvelope?: PromptEnvelope;
   geminiRetry?: GeminiRetry;
+  // An independent queue wake has no replayable input.
+  queuePausedUntil?: number;
 }
 
 export interface WorkspaceInfo extends Omit<
@@ -189,6 +191,8 @@ export type AgentHoldState =
   | { readonly kind: "none" }
   // Spaced start pause: lifts automatically when the timer expires; never persisted.
   | { readonly kind: "spacing"; readonly until: number }
+  // A local cooldown wakes only queued work. No replay or carry-on.
+  | { readonly kind: "queue_cooldown"; readonly until: number }
   // Usage/rate-limit backoff: persisted across restarts; retries `envelope` or carries on.
   | {
       readonly kind: "rate_limit_retry";
@@ -210,12 +214,16 @@ export function isRetryPending(
   return hold.kind === "rate_limit_retry" || hold.kind === "isolation_resume";
 }
 
+export function needsWake(hold: AgentHoldState): boolean {
+  return hold.kind === "queue_cooldown" || isRetryPending(hold);
+}
+
 export function holdDeadline(hold: AgentHoldState): number | undefined {
-  return hold.kind === "spacing" || hold.kind === "rate_limit_retry" ? hold.until : undefined;
+  return "until" in hold ? hold.until : undefined;
 }
 
 export function isAgentHeld(hold: AgentHoldState, now = Date.now()): boolean {
-  return isRetryPending(hold) || (hold.kind === "spacing" && now < hold.until);
+  return needsWake(hold) || (hold.kind === "spacing" && now < hold.until);
 }
 
 // Mutually exclusive dispatch fence states owned by WorkspaceDispatcher.

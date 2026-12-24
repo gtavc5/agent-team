@@ -22,7 +22,7 @@ import type { ProjectBoard } from "./board";
 import type { ProjectHost } from "./host";
 import { oneLine, projectLead, projectMembers } from "./session-view";
 import type { Project, ProjectStore } from "./store";
-import { selectablePresetNames, type StartSessionArgs } from "./domain";
+import { WORKER_REPORT_NOTICE, selectablePresetNames, type StartSessionArgs } from "./domain";
 
 // A lead asked to start everything at once must not spawn a burst of CLI
 // sessions on the user's account: worker tasks go out this far apart.
@@ -401,9 +401,9 @@ export class ProjectDispatch {
     }
     const { delay } = this.deliverFromLead(projectId, w, a.task);
     const started = `Started session ${w.id} ("${a.title}") in ${cwd} on ${model}.`;
-    return delay === 0
-      ? started
-      : `${started} Its task goes out in ${Math.ceil(delay / 1000)} s: starts are spaced out.`;
+    const spacing =
+      delay > 0 ? ` Its task goes out in ${Math.ceil(delay / 1000)} s: starts are spaced out.` : "";
+    return `${started}${spacing} ${WORKER_REPORT_NOTICE}`;
   }
 
   messageSession(projectId: string, sessionId: string, text: string): string {
@@ -415,7 +415,7 @@ export class ProjectDispatch {
     // A queued follow-up clears “Your turn” before the agent starts its next turn.
     if (outcome === "queued") this.deps.onQueuedMessage(w);
     if (delay > 0) {
-      return `Sent to "${w.name}"; it goes out in ${Math.ceil(delay / 1000)} s: starts are spaced out.`;
+      return `Sent to "${w.name}"; it goes out in ${Math.ceil(delay / 1000)} s: starts are spaced out. ${WORKER_REPORT_NOTICE}`;
     }
     const note =
       outcome === "queued"
@@ -423,7 +423,7 @@ export class ProjectDispatch {
         : outcome === "steered"
           ? " (it is working: the message goes into its running turn)"
           : "";
-    return `Sent to "${w.name}"${note}.`;
+    return `Sent to "${w.name}"${note}. ${WORKER_REPORT_NOTICE}`;
   }
 
   stopSession(projectId: string, sessionId: string): string {

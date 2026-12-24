@@ -29,6 +29,7 @@ import {
   holdDeadline,
   isAgentHeld,
   isRetryPending,
+  needsWake,
   type AgentDispatchPhase,
   type AgentDispatchState,
   type AgentEntry,
@@ -137,7 +138,7 @@ export class WorkspaceDispatcher {
   }
 
   isBusyForFork(entry: AgentEntry): boolean {
-    return entry.dispatch.phase.kind !== "idle" || isRetryPending(entry.dispatch.hold);
+    return entry.dispatch.phase.kind !== "idle" || needsWake(entry.dispatch.hold);
   }
 
   geminiLogicalModel(entry: AgentEntry | undefined): string | undefined {
@@ -1365,6 +1366,21 @@ export class WorkspaceDispatcher {
     void this.dispatchPrompt(entry, envelope, row, undefined, "auto", preferredPhysical);
   }
 
+  pauseLimitedQueue(entry: AgentEntry): void {
+    const id = entry.info.id;
+    if (!this.queue.hasQueued(id) || this.workspace.leadOutage || needsWake(entry.dispatch.hold))
+      return;
+    const delay = 60_000;
+    const until = Date.now() + delay;
+    entry.dispatch.lastEnvelope = undefined;
+    entry.dispatch.hold = { kind: "queue_cooldown", until };
+    this.cb?.onAgentUpdated?.(this.workspace.id, this.workspace.agentInfo(entry));
+    this.workspace.postSystemMessage(
+      `⏳ **${entry.info.name}** hit a rate limit without a reset time. Queued messages can resume at ${new Date(until).toLocaleTimeString()}. The failed input won't be retried.`,
+    );
+    this.cb?.onRouteWake?.(this.workspace.id, id, delay);
+  }
+
   // Hold an agent's queue until `until`; with `retry`, a rate-limit backoff
   // that only retryLast ends.
   pauseAgent(agentId: string, until: number, retry = false, gemini?: GeminiRetry): void {
@@ -1407,9 +1423,7 @@ export class WorkspaceDispatcher {
 
   retryDeadline(agentId: string): number | undefined {
     const entry = this.workspace.agents.get(agentId);
-    return entry && isRetryPending(entry.dispatch.hold)
-      ? holdDeadline(entry.dispatch.hold)
-      : undefined;
+    return entry && needsWake(entry.dispatch.hold) ? holdDeadline(entry.dispatch.hold) : undefined;
   }
 
   clearRetry(agentId: string): void {
@@ -1433,7 +1447,7 @@ export class WorkspaceDispatcher {
       entry.dispatch.lastEnvelope = undefined;
     }
     if (
-      isRetryPending(entry.dispatch.hold) &&
+      needsWake(entry.dispatch.hold) &&
       (retryPhysical || (holdDeadline(entry.dispatch.hold) ?? 0) > now)
     ) {
       return null;
@@ -1451,7 +1465,9 @@ export class WorkspaceDispatcher {
 
   persistedHold(
     entry: AgentEntry,
-  ): Pick<AgentState, "pausedUntil" | "lastEnvelope" | "geminiRetry"> {
+  ): Pick<AgentState, "pausedUntil" | "queuePausedUntil" | "lastEnvelope" | "geminiRetry"> {
+    if (entry.dispatch.hold.kind === "queue_cooldown")
+      return { queuePausedUntil: entry.dispatch.hold.until };
     if (entry.dispatch.hold.kind !== "rate_limit_retry") return {};
     return {
       pausedUntil: entry.dispatch.hold.until,
@@ -1462,9 +1478,13 @@ export class WorkspaceDispatcher {
 
   restoreHold(
     entry: AgentEntry,
-    state: Pick<AgentState, "pausedUntil" | "geminiRetry">,
+    state: Pick<AgentState, "pausedUntil" | "queuePausedUntil" | "geminiRetry">,
     restoredEnvelope?: PromptEnvelope,
   ): void {
+    if (state.queuePausedUntil !== undefined) {
+      entry.dispatch.hold = { kind: "queue_cooldown", until: state.queuePausedUntil };
+      return;
+    }
     entry.dispatch.lastEnvelope = restoredEnvelope;
     if (state.pausedUntil !== undefined) {
       entry.dispatch.hold = {
@@ -1518,8 +1538,11 @@ export class WorkspaceDispatcher {
 
   dropRetry(entry: AgentEntry, clearEnvelope = false): void {
     if (clearEnvelope) entry.dispatch.lastEnvelope = undefined;
-    if (!isRetryPending(entry.dispatch.hold)) return;
-    if (entry.dispatch.hold.kind === "rate_limit_retry" && entry.dispatch.hold.gemini)
+    if (!needsWake(entry.dispatch.hold)) return;
+    if (
+      entry.dispatch.hold.kind === "queue_cooldown" ||
+      (entry.dispatch.hold.kind === "rate_limit_retry" && entry.dispatch.hold.gemini)
+    )
       this.cb?.onRouteWake?.(this.workspace.id, entry.info.id);
     entry.dispatch.hold = { kind: "none" };
     this.cb?.onAgentUpdated?.(this.workspace.id, this.workspace.agentInfo(entry));
@@ -1531,14 +1554,13 @@ export class WorkspaceDispatcher {
   // it goes when that turn ends.
   retryLast(agentId: string): boolean {
     const entry = this.workspace.agents.get(agentId);
-    if (
-      !this.canDequeue() ||
-      !entry ||
-      !isRetryPending(entry.dispatch.hold) ||
-      this.dispatchHeld(entry)
-    )
-      return false;
+    if (!entry) return false;
     const hold = entry.dispatch.hold;
+    if (hold.kind === "queue_cooldown") {
+      if (Date.now() >= hold.until) this.dropRetry(entry);
+      return false;
+    }
+    if (!this.canDequeue() || !isRetryPending(hold) || this.dispatchHeld(entry)) return false;
     let preferredPhysical: string | undefined;
     if (hold.kind === "rate_limit_retry" && hold.gemini) {
       if (Date.now() < hold.until) return false;
