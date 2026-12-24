@@ -74,9 +74,9 @@ async function registerChildExtensions(root: string, sessionId: string, acpEntry
   const base = import.meta.url;
   const extensions = ["bash-timeout", "transient-retry", "compact-low"].map((name) => ({
     id: `yaat-${name}`,
-    path: realpathSync(fileURLToPath(new URL(`./pi-${name}.mjs`, base))),
+    path: realpathSync.native(fileURLToPath(new URL(`./pi-${name}.mjs`, base))),
   }));
-  if (acpEntry) extensions.push({ id: bundledProvider.id, path: realpathSync(acpEntry) });
+  if (acpEntry) extensions.push({ id: bundledProvider.id, path: realpathSync.native(acpEntry) });
   const options = { sessionId, extensions };
   type Register = (opts: typeof options) => { dispose(): void };
   const api = (await import(module.href)) as { registerRequiredChildExtensions: Register };

@@ -7,7 +7,7 @@ import { join, resolve } from "node:path";
 import { Auth } from "../../src/server/auth";
 import { HttpHandler } from "../../src/server/http";
 import { HtmlPreviews } from "../../src/server/http/html-previews";
-import { HTML_PREVIEW_LIMITS } from "../../src/repo/html-preview";
+import { buildHtmlPreviewSnapshot, HTML_PREVIEW_LIMITS } from "../../src/repo/html-preview";
 import {
   closeLoopback,
   listenOnLoopback,
@@ -110,6 +110,23 @@ afterAll(async () => {
 });
 
 describe("HTML preview grants", () => {
+  it("shares sibling assets only if the volume identifies the same root", async () => {
+    const folder = join(root, "Site");
+    const alias = join(root, "site");
+    fs.mkdirSync(folder);
+    const insensitive = fs.existsSync(alias);
+    if (!insensitive) fs.mkdirSync(alias);
+    const entry = join(alias, "index.html");
+    fs.writeFileSync(entry, "<html></html>");
+    fs.writeFileSync(join(alias, "preview.css"), "body{}");
+    const snapshot = await buildHtmlPreviewSnapshot(entry, [folder]);
+    expect(snapshot.assets.has("preview.css")).toBe(insensitive);
+    if (!insensitive)
+      await expect(buildHtmlPreviewSnapshot(entry, [folder], true)).rejects.toMatchObject({
+        status: 403,
+      });
+  });
+
   it("requires a signed-in UI and rejects opaque and cross-site requests, including ordinary APIs", async () => {
     expect((await create(entry, { cookie: "" })).status).toBe(401);
     expect((await create(entry, { "X-Agent-Team-UI": "" })).status).toBe(403);

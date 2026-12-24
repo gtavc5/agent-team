@@ -27,8 +27,7 @@ import {
   type QuoteSource,
   type Message,
 } from "./types";
-import * as fs from "node:fs";
-import * as path from "node:path";
+import { canonicalPath, diskSpelling } from "../storage/path-identity";
 import {
   INTERRUPTED_REPLY_MARKER,
   clipAsidePreview,
@@ -266,9 +265,8 @@ export class Workspace {
     this.name = name;
     this.project = project;
     this.hostId = hostId;
-    this.cwd = cwd;
-    this.normalizedCwd =
-      normalizedCwd ?? (fs.existsSync(cwd) ? fs.realpathSync.native(cwd) : path.resolve(cwd));
+    this.cwd = hostId === "local" ? diskSpelling(cwd) : cwd;
+    this.normalizedCwd = canonicalPath(normalizedCwd ?? cwd);
     this.hostRegistry = hostRegistry;
     if (aside) {
       const { parentWorkspaceId, anchorMessageId, anchor, advisors, summary } = aside;

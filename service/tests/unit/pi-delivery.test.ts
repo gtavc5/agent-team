@@ -8,6 +8,9 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { compactionEntries } from "../../src/session/pi-compaction";
 import {
   dispatchAttempt,
+  entries,
+  verifySessionHeader,
+  readChildSession,
   hasPersistedPiReport,
   persistedInput,
 } from "../../src/session/pi-storage";
@@ -16,6 +19,57 @@ import { piHarness } from "./helpers/pi-session-harness";
 import { piSessionTestFiles } from "./helpers/pi-test-scenarios";
 
 const files = piSessionTestFiles("pi-delivery-");
+it("resumes the same on-disk workspace and keeps child reads under its session stem", () => {
+  const base = fs.realpathSync.native(testDirectory("pi-case-"));
+  const cwd = path.join(base, "Projects");
+  const alias = path.join(base, "projects");
+  fs.mkdirSync(cwd);
+  const insensitive = fs.existsSync(alias);
+  const pi = SessionManager.create(cwd, cwd);
+  const native = { file: pi.getSessionFile()!, id: pi.getSessionId() };
+  const user = { role: "user", content: "first", timestamp: 1 } as const;
+  pi.appendMessage(user);
+  if (!insensitive) {
+    fs.mkdirSync(alias);
+    expect(() => verifySessionHeader(native, alias)).toThrow(/does not match/);
+    expect(() => entries(native, alias)).toThrow(/does not match/);
+  }
+  const saved = insensitive ? alias : cwd;
+  verifySessionHeader(native, saved);
+  expect(entries(native, saved)).toEqual(pi.getEntries());
+  expect(compactionEntries(native, saved)).toEqual(pi.getEntries());
+  const input = { inputId: "second", text: "again" };
+  const attempt = dispatchAttempt(input, 2, native, saved);
+  SessionManager.open(native.file, cwd).appendMessage({ ...user, content: input.text });
+  expect(persistedInput(attempt, saved, input.text)).toBe(true);
+
+  const stem = native.file.slice(0, -6);
+  fs.mkdirSync(stem);
+  const child = path.join(stem, "child.jsonl");
+  fs.writeFileSync(child, "private");
+  const parent = path.join(saved, path.basename(native.file));
+  const read = (file: string) => {
+    let text: string | undefined;
+    readChildSession(parent, file, (fd) => {
+      text = fs.readFileSync(fd, "utf8");
+    });
+    return text;
+  };
+  expect(read(child)).toBe("private");
+  if (insensitive) expect(read(path.join(stem, "CHILD.jsonl"))).toBe("private");
+  expect(read(native.file)).toBeUndefined();
+  expect(
+    read(stem + path.sep + ".." + path.sep + path.basename(stem) + path.sep + "child.jsonl"),
+  ).toBeUndefined();
+  fs.mkdirSync(path.join(stem, "forks"));
+  fs.copyFileSync(child, path.join(stem, "forks", "copy.jsonl"));
+  expect(read(path.join(stem, "forks", "copy.jsonl"))).toBeUndefined();
+  fs.symlinkSync(stem, path.join(stem, "link"), "junction");
+  expect(read(path.join(stem, "link", "child.jsonl"))).toBeUndefined();
+  fs.linkSync(child, path.join(stem, "hard.jsonl"));
+  expect(read(child)).toBeUndefined();
+});
+
 it.each(["before write", "after write", "persisted"] as const)(
   "distinguishes %s at the native session-file boundary",
   async (mode) => {

@@ -853,6 +853,14 @@ describe("streamed attachments and debug snapshots", () => {
     });
     expect(download.headers["content-disposition"]).toMatch(/^attachment;/);
     expect(download.body).toEqual(bytes);
+    if (ext === ".png") {
+      const alias = url.replace("file-", "FILE-");
+      const alternate = await authenticated(`/${alias}`);
+      if (fs.existsSync(path.join(uploads, path.basename(alias)))) {
+        expect(alternate.headers["content-type"]).toBe("application/octet-stream");
+        expect(alternate.headers["content-disposition"]).toMatch(/^attachment;/);
+      } else expect(alternate.status).toBe(404);
+    }
     expect((await request(`/${url}`)).status).toBe(302);
   });
 

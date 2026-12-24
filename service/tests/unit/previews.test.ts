@@ -54,6 +54,8 @@ async function serve() {
     });
   }
   const first = build(preview, "first");
+  const alias = join(repo, "OTHER TREE");
+  const saved = fs.existsSync(alias) ? join(alias, "dist/webview-preview") : preview;
   let authEnabled = true;
   const auth = new Auth(() =>
     authEnabled ? { username: "u", password: "p", session_secret: "s", max_age_days: 1 } : null,
@@ -66,7 +68,7 @@ async function serve() {
     previews: new Previews(repo),
     workspacesOf: () => [
       { id: "root", cwd: repo, hostId: "local", archived: false },
-      { id: "nested", cwd: preview, hostId: "local", archived: false },
+      { id: "nested", cwd: saved, hostId: "local", archived: false },
       { id: "inactive", cwd: tree, hostId: "local", archived: true },
       { id: "remote", cwd: tree, hostId: "elsewhere", archived: false },
     ],

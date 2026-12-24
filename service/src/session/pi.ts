@@ -1,3 +1,4 @@
+import { samePathOrId, relativeUnder } from "../storage/path-identity";
 import { QuestionDialogs } from "./questions";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
@@ -689,7 +690,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
     const startedAt = performance.now();
     const c = this.config,
       options = this.options,
-      cwd = fs.realpathSync(c.cwd),
+      cwd = fs.realpathSync.native(c.cwd),
       layout = storage.yaatLayout(storage.resolveInstanceDir(c.dataDir, cwd));
     const dir = c.piSessionDir ?? layout.piSessionDir(c.workspaceId ?? "local");
     storage.ensurePrivateDir(dir, c.piSessionDir ?? layout.root);
@@ -839,7 +840,12 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
         if (this.engine !== engine || !current()) return;
         if (!this.fileMaterialized && this.file && fs.existsSync(this.file))
           this.fileMaterialized = true;
-        if (!hardened && this.fileMaterialized && this.file && path.dirname(this.file) === dir) {
+        if (
+          !hardened &&
+          this.fileMaterialized &&
+          this.file &&
+          relativeUnder(dir, path.dirname(this.file)) === ""
+        ) {
           storage.restrictPrivateFile(this.file, layout.root);
           hardened = true;
         }
@@ -866,7 +872,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
 
       if (generation !== this.generation || state.sessionId !== id)
         throw new Error("Pi startup identity mismatch");
-      if (this.file && this.file !== state.sessionFile)
+      if (this.file && (!state.sessionFile || !samePathOrId(this.file, state.sessionFile)))
         throw new Error("Pi resumed a different session file");
       if (this.childRoot && (!ready.subagentsSessionId || !ready.requiredExtensionsRegistered))
         throw new Error("Pi subagent RPC unavailable");

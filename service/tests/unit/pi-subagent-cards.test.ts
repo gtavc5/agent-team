@@ -585,9 +585,18 @@ describe("Pi child cards", () => {
         ["subagent_done", "stopped", undefined],
       ]);
     }
-    writeStatus(asyncDir, status);
+    const root = fs.realpathSync.native(asyncDir);
+    const alias = path.join(path.dirname(root), path.basename(root).toUpperCase());
+    const saved = fs.existsSync(alias) ? alias : root;
+    const owner = path.join(root, "parent.jsonl");
+    fs.writeFileSync(owner, "");
+    writeStatus(asyncDir, {
+      ...status,
+      sessionId: path.join(saved, "parent.jsonl"),
+      steps: [{ status: "completed", savedOutputPath: path.join(saved, "final.md") }],
+    });
     const { cards, events } = harness([target]);
-    await cards.recover("owner");
+    await cards.recover(owner);
     expect(events.at(-1)).toMatchObject({
       kind: "subagent_done",
       subagent: { summary: "cold output" },

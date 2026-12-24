@@ -1,3 +1,4 @@
+import { diskSpelling, relativeUnder } from "../../storage/path-identity";
 import { execFile } from "child_process";
 import { createHash } from "crypto";
 import * as fs from "fs";
@@ -70,7 +71,7 @@ export class Previews {
       for (const record of stdout.split("\0\0")) {
         const [line, ...fields] = record.split("\0");
         if (!line.startsWith("worktree ") || fields.some((f) => f.startsWith("prunable"))) continue;
-        const root = path.resolve(line.slice(9));
+        const root = diskSpelling(line.slice(9));
         try {
           if (fs.realpathSync.native(root) !== root) continue;
         } catch {
@@ -139,7 +140,7 @@ export function matchWorkspacesToPreviews(
     let bestLen = -1;
     for (const target of targets) {
       const root = target.root;
-      if (canonicalCwd === root || canonicalCwd.startsWith(root + path.sep)) {
+      if (relativeUnder(root, canonicalCwd) !== undefined) {
         if (root.length > bestLen) {
           bestLen = root.length;
           bestId = target.info.id;

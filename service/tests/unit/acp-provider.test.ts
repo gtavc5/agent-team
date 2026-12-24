@@ -124,6 +124,11 @@ describe("absorbed ACP provider", () => {
       200,
     ]);
     expect([...identifyAcpRoots(rows, 100)]).toEqual([200]);
+    const dir = path.dirname(supervisor);
+    const alias = path.join(path.dirname(dir), path.basename(dir).toUpperCase());
+    expect([...identifyAcpRoots(rows, 100, { providerDir: alias })]).toEqual(
+      fs.existsSync(alias) ? [200] : [],
+    );
   });
 
   it("resolves only Helium variants from the offline and discovered catalogs", () => {

@@ -1,3 +1,4 @@
+import { samePathOrId } from "../storage/path-identity";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { readChildSession } from "./pi-storage";
@@ -32,7 +33,8 @@ function ownsLink(parent: string, link: unknown) {
   return (
     typeof link === "string" &&
     path.isAbsolute(link) &&
-    (link === parent || optional(() => fs.realpathSync(link) === fs.realpathSync(parent)))
+    (link === parent ||
+      optional(() => fs.realpathSync.native(link) === fs.realpathSync.native(parent)))
   );
 }
 
@@ -86,9 +88,9 @@ export class PiChildTrace {
   }
 
   private follow(parent: string, file: string) {
-    if (this.cursor?.path === file && this.cursor.offset >= MAX_BYTES) return;
+    const cursor = this.cursor && samePathOrId(this.cursor.path, file) ? this.cursor : undefined;
+    if (cursor && cursor.offset >= MAX_BYTES) return;
     readChildSession(parent, file, (fd, size, { dev, ino }) => {
-      const cursor = this.cursor?.path === file ? this.cursor : undefined;
       const offset = cursor?.offset ?? 0;
       if ((cursor && (cursor.dev !== dev || cursor.ino !== ino)) || size <= offset) return;
       const buffer = Buffer.allocUnsafe(Math.min(size, MAX_BYTES) - offset);

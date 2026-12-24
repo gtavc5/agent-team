@@ -74,7 +74,7 @@ export async function runDemoBrowserSuite(options: DemoSuiteOptions = {}) {
   ensureWebviewBuilt(options.rebuildWebview, options.quiet);
   const suiteStarted = performance.now();
 
-  const tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "yaat-demo-e2e-")));
+  const tmpDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "yaat-demo-e2e-")));
   let server: Server | undefined;
   let port: number | undefined;
   let browser: Browser | undefined;

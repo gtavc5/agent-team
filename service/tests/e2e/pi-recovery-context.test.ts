@@ -44,9 +44,10 @@ it.skipIf(!process.env.CI && !localPiBinary)(
         });
       }`,
     );
+    const alias = path.join(path.dirname(home), path.basename(home).replace("yaat-", "YAAT-"));
     const config: SessionConfig = {
       backend: "pi",
-      cwd: home,
+      cwd: fs.existsSync(alias) ? alias : home,
       piAgentDir: home,
       piSessionDir: path.join(home, "sessions"),
       piArgs: ["--no-extensions", "--no-context-files", "--no-mcp", "-e", extension],

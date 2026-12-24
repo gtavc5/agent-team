@@ -20,7 +20,7 @@ import { usage } from "./usage.ts";
 import { CliError, emit, errorMessage } from "./values.ts";
 
 async function main(args: string[]) {
-  const repo = realpathSync(dirname(dirname(import.meta.dirname)));
+  const repo = realpathSync.native(dirname(dirname(import.meta.dirname)));
   if (args[0] === "__worker") {
     const p = parseCli(repo, ["worker"]);
     if (p.help) throw new Error("Invalid deploy worker arguments");

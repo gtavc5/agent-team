@@ -1,3 +1,4 @@
+import { samePathOrId, relativeUnder } from "../storage/path-identity";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -161,7 +162,7 @@ export class PiSubagents {
       asyncDir: started.asyncDir,
       callId,
       seeds,
-      observedDisk: prev?.asyncDir === started.asyncDir && prev.observedDisk,
+      observedDisk: prev && samePathOrId(prev.asyncDir, started.asyncDir) && prev.observedDisk,
     });
     if (started.toolCallId) this.calls.delete(started.toolCallId);
   }
@@ -390,7 +391,7 @@ export class PiSubagents {
         asyncDir,
         callId: prev?.callId ?? callId,
         seeds: prev?.seeds ?? seeds,
-        observedDisk: prev?.asyncDir === asyncDir && prev.observedDisk,
+        observedDisk: prev && samePathOrId(prev.asyncDir, asyncDir) && prev.observedDisk,
       });
       return void this.refresh();
     }
@@ -778,7 +779,7 @@ function ownedStatus(dir: string, id: string, owner: string | null) {
   const status = row(JSON.parse(bytes.toString()));
   if (typeof status.sessionId !== "string" || typeof status.runId !== "string")
     throw new Error("Missing async run identity");
-  if (!owner || status.sessionId !== owner || status.runId !== id)
+  if (!owner || !samePathOrId(status.sessionId, owner) || status.runId !== id)
     throw new AsyncOwnerMismatch("Async run owner mismatch");
   return status;
 }
@@ -862,15 +863,16 @@ function runnerExited(pid: unknown) {
 function artifact(dir: string, name: unknown): string | undefined {
   if (typeof name !== "string") return;
   return optional(() => {
-    const root = fs.realpathSync(dir);
+    const root = fs.realpathSync.native(dir);
     const candidate = path.resolve(root, name);
-    if (!candidate.startsWith(root + path.sep)) return;
+    const relative = relativeUnder(root, candidate);
+    if (!relative) return;
     let cur = root;
-    for (const seg of path.relative(root, candidate).split(path.sep)) {
+    for (const seg of relative.split(path.sep)) {
       cur = path.join(cur, seg);
       if (fs.lstatSync(cur).isSymbolicLink()) return;
     }
-    const { bytes, truncated } = readBounded(candidate, 120 * 1024);
+    const { bytes, truncated } = readBounded(cur, 120 * 1024);
     return bytes.toString() + (truncated ? "\n[output truncated]" : "");
   });
 }

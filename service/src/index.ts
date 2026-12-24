@@ -1,3 +1,4 @@
+import { diskSpelling } from "./storage/path-identity";
 import * as path from "path";
 import { realpathSync } from "node:fs";
 import { refreshUsage } from "./usage/service";
@@ -35,9 +36,10 @@ if (
 }
 
 function serve() {
-  const installedRepoDir = process.env.AGENT_TEAM_INSTALLED_REPO;
+  const installedRepoDir =
+    layoutContext.installedRepoDir && diskSpelling(layoutContext.installedRepoDir);
   const label = process.env.YAAT_SERVICE_LABEL;
-  const generation = realpathSync(__dirname);
+  const generation = realpathSync.native(__dirname);
   const legacy = installedRepoDir && generation === path.join(installedRepoDir, "dist");
   const checkoutLayout = installedRepoDir
     ? yaatLayout(resolveInstanceDir(undefined, installedRepoDir))

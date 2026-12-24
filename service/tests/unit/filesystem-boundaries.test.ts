@@ -1,3 +1,12 @@
+import { testDirectory } from "./helpers/temp-directory";
+import { readRegularUnderRoot } from "../../src/storage/regular";
+import { resolveWorkspacePath, ensureProjectDir } from "../../src/repo/dirs";
+import { readNote, writeNote } from "../../src/project/notes";
+import { absolutePath } from "../../../scripts/ops/paths";
+import { Workspace } from "../../src/workspace/workspace";
+import { HostRegistry } from "../../src/session/host";
+import { closeHistory, historyOf } from "../../src/workspace/state";
+
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import { tmpdir } from "node:os";
@@ -5,11 +14,16 @@ import { join, resolve } from "node:path";
 import { expect, it, onTestFinished } from "vitest";
 import {
   acpProfileLayout,
+  ensurePrivateDir,
   removePrivateDirectory,
   resolveInstanceDir,
   yaatLayout,
 } from "../../src/storage/layout";
-import { hostAgyOauthTokenPath, hostPaths } from "../../src/storage/host-paths";
+import {
+  codexRolloutBinding,
+  hostAgyOauthTokenPath,
+  hostPaths,
+} from "../../src/storage/host-paths";
 import { checkoutGitEnv } from "./helpers/checkout-git";
 import { seedFile } from "./helpers/fs-test";
 
@@ -128,4 +142,55 @@ it("only stages allowlisted source roots; ignores instance data and misplaced ar
   git(["add", "--all"]);
   const staged = git(["ls-files", "-z"]).split("\0").filter(Boolean);
   expect(staged.sort()).toEqual([".gitignore", ...allowed].sort());
+});
+
+it("uses the volume's spelling for workspace, project, private storage and host boundaries", () => {
+  const base = fs.realpathSync.native(testDirectory("yaat-case-"));
+  const root = join(base, "Projects");
+  const alias = join(base, "projects");
+  fs.mkdirSync(root);
+  const insensitive = fs.existsSync(alias);
+  expect(resolveWorkspacePath(alias)).toBe(insensitive ? root : null);
+  const thread = "11111111-1111-1111-1111-111111111111";
+  const rollout = join(root, "sessions", `rollout-${thread}.jsonl`);
+  const prev = process.env.CODEX_HOME;
+  try {
+    process.env.CODEX_HOME = alias;
+    expect(codexRolloutBinding(thread, rollout)).toBe(
+      insensitive ? `sessions/rollout-${thread}.jsonl` : undefined,
+    );
+  } finally {
+    if (prev === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prev;
+  }
+  if (!insensitive) fs.mkdirSync(alias);
+  const saved = insensitive ? alias : root;
+  expect(absolutePath(join(saved, "future", "worktree"))).toBe(join(root, "future", "worktree"));
+  expect(ensureProjectDir(join(saved, "created"))).toEqual({
+    path: join(root, "created"),
+    created: true,
+  });
+  const registry = new HostRegistry();
+  const workspace = new Workspace("stored", "stored", "project", "local", root, registry);
+  const state = { ...workspace.getState(), cwd: saved, normalizedCwd: saved };
+  expect(Workspace.fromState(state, registry).getState()).toMatchObject({
+    cwd: root,
+    normalizedCwd: root,
+  });
+  try {
+    expect(historyOf(saved)).toBe(historyOf(root));
+  } finally {
+    closeHistory(saved);
+    closeHistory(root);
+  }
+  const dir = join(root, "Notes");
+  ensurePrivateDir(dir, saved);
+  writeNote(dir, "case", "note");
+  expect(readNote(insensitive ? join(saved, "notes") : dir, "case").content).toBe("note");
+  const read = (parent: string) =>
+    readRegularUnderRoot(parent, join(dir, "case.md"), (fd) => fs.readFileSync(fd, "utf8"));
+  expect(read(saved)).toBe("note");
+  if (!insensitive) expect(() => read(alias)).toThrow(/escapes/);
+  fs.symlinkSync(dir, join(root, "link"), "junction");
+  expect(() => readRegularUnderRoot(saved, join(root, "link", "case.md"), () => {})).toThrow();
 });

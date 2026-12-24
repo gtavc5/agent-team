@@ -9,6 +9,7 @@ import { MISSING_AFSCTOOL, resolveAfsctool } from "../../service/src/storage/apf
 import { ensurePrivateDir, yaatLayout } from "../../service/src/storage/layout.ts";
 import { readUiRelease, uiReleaseDir } from "../../service/src/storage/ui-release.ts";
 import { dependencyPlan } from "./dependencies.ts";
+import { diskSpelling, samePathOrId } from "../../service/src/storage/path-identity.ts";
 import { checkoutLayout } from "./paths.ts";
 import { runtime, type Runtime } from "./runtime.ts";
 import * as svc from "./unit.ts";
@@ -130,7 +131,9 @@ function readCancelId(root: string): string | null {
 export function readPointer(root: string, name: "current" | "previous"): string | null {
   try {
     const rel = fs.readlinkSync(path.join(root, name));
-    return hasRelease(root, rel) ? rel : null;
+    if (!hasRelease(root, rel)) return null;
+    const release = path.basename(diskSpelling(path.join(root, rel)));
+    return RELEASE_ID.test(release) ? release : null;
   } catch {
     return null;
   }
@@ -222,10 +225,10 @@ export function controlRequest(baseDir: string, msg: unknown, timeout = 1000): P
 
 function targetIdentity(unit: Unit): Omit<DeployTarget, "releaseId"> {
   const baseDir = fs.existsSync(unit.instance.root)
-    ? fs.realpathSync(unit.instance.root)
+    ? fs.realpathSync.native(unit.instance.root)
     : unit.instance.root;
   return {
-    installedRepoDir: fs.realpathSync(unit.repo),
+    installedRepoDir: fs.realpathSync.native(unit.repo),
     baseDir,
     label: unit.label,
     port: Number(unit.port),
@@ -240,7 +243,18 @@ function matchIdentity(
     return null;
   if (typeof raw.bootId !== "string" || !raw.bootId || typeof raw.releaseId !== "string")
     return null;
-  if (Object.entries(expected).some(([k, v]) => v !== undefined && raw[k] !== v)) return null;
+  for (const [key, value] of Object.entries(expected)) {
+    if (value === undefined || raw[key] === value) continue;
+    const actual = raw[key];
+    if (
+      (key === "installedRepoDir" || key === "baseDir") &&
+      typeof actual === "string" &&
+      typeof value === "string" &&
+      samePathOrId(actual, value)
+    )
+      continue;
+    return null;
+  }
   return { ...expected, pid: raw.pid, bootId: raw.bootId, releaseId: raw.releaseId };
 }
 
@@ -254,7 +268,7 @@ export async function pruneReleases(
   } catch {
     return [];
   }
-  const realRoot = fs.realpathSync(root);
+  const realRoot = fs.realpathSync.native(root);
   const procs = listProcesses
     ? await listProcesses()
     : spawnSync("/bin/ps", ["-ww", "-axo", "pid=,command="], {
@@ -270,6 +284,13 @@ export async function pruneReleases(
   if (procText === null) return [];
   const keep = new Set([readPointer(realRoot, "current"), readPointer(realRoot, "previous")]);
   const removed: string[] = [];
+  const inUse = (full: string) => {
+    const prefix = full + path.sep;
+    if (procText.includes(prefix)) return true;
+    // Process listings retain argv spelling even when the mount ignores case.
+    const pattern = new RegExp(prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi");
+    return [...procText.matchAll(pattern)].some(([candidate]) => samePathOrId(candidate, full));
+  };
   for (const item of fs.readdirSync(realRoot, { withFileTypes: true })) {
     const full = path.join(realRoot, item.name);
     if (/^(?:jobs|cancel|transaction)/.test(item.name)) {
@@ -278,7 +299,7 @@ export async function pruneReleases(
       item.isDirectory() &&
       RELEASE_ID.test(item.name) &&
       !keep.has(item.name) &&
-      !procText.includes(`${full}${path.sep}`)
+      !inUse(full)
     ) {
       fs.rmSync(full, { recursive: true, force: true });
       removed.push(item.name);

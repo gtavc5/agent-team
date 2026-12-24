@@ -89,7 +89,13 @@ beforeEach(() => {
   mkdirSync(join(root, "scripts"), { recursive: true });
   for (const name of scriptNames) cpSync(join(scripts, name), join(root, "scripts", name));
   cpSync(join(scripts, "ops"), join(root, "scripts/ops"), { recursive: true });
-  for (const name of ["layout.ts", "host-paths.ts", "apfs-compress.ts", "ui-release.ts"])
+  for (const name of [
+    "path-identity.ts",
+    "layout.ts",
+    "host-paths.ts",
+    "apfs-compress.ts",
+    "ui-release.ts",
+  ])
     seedFile(
       join(root, "service/src/storage", name),
       read(join(scripts, "../service/src/storage", name)),

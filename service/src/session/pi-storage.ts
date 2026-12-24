@@ -1,3 +1,4 @@
+import { diskSpelling, relativeUnder } from "../storage/path-identity";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -8,7 +9,7 @@ import { contentText } from "./pi-tool-format";
 import { PI_PANEL_CONTEXT_TYPE } from "./pi-recovery";
 import { formatReportMarker, type DispatchAttempt, type PromptEnvelope } from "./types";
 
-import { optional, readRegular, readBounded } from "../storage/regular";
+import { optional, readRegular, readBounded, rejectRawDotSegments } from "../storage/regular";
 import { ensurePrivateDir, PRIVATE_FILE_MODE } from "../storage/layout";
 
 export function attachments(dir: string | undefined, ids: string[] = [], encode = true) {
@@ -22,7 +23,7 @@ export function attachments(dir: string | undefined, ids: string[] = [], encode 
     const kind = ext === "jpg" ? "jpeg" : ext;
     if (name !== path.basename(name) || !["png", "jpeg", "gif", "webp"].includes(kind))
       throw new Error(`Unsupported attachment MIME: ${id}`);
-    const file = path.join(fs.realpathSync(dir), name);
+    const file = path.join(fs.realpathSync.native(dir), name);
     const { bytes } = readBounded(file, available, oversized);
     if (detectImageExt(bytes) !== (kind === "jpeg" ? ".jpg" : `.${kind}`))
       throw new Error(`Invalid attachment image MIME: ${id}`);
@@ -53,7 +54,7 @@ function readHeader(fd: number, id: string, cwd: string): Buffer {
         header.id !== id ||
         typeof header.cwd !== "string" ||
         header.cwd === "" ||
-        fs.realpathSync(header.cwd) !== fs.realpathSync(cwd)
+        fs.realpathSync.native(header.cwd) !== fs.realpathSync.native(cwd)
       )
         throw new Error("Pi session header does not match this workspace");
       return prefix.subarray(end + 1, length + count);
@@ -160,21 +161,22 @@ export function readChildSession(
   if (!parent || !path.isAbsolute(parent) || !path.isAbsolute(file) || !file.endsWith(".jsonl"))
     return;
   return optional(() => {
+    rejectRawDotSegments(file);
     const parentDir = path.dirname(parent);
     const stem = path.basename(parent, ".jsonl");
     if (!stem || stem === "." || stem === "..") return;
-    const relative = path.relative(path.join(parentDir, stem), file);
+    const realParent = fs.realpathSync.native(parentDir);
+    const relative =
+      relativeUnder(path.join(parentDir, stem), file) ??
+      relativeUnder(path.join(realParent, stem), file);
     if (
       !relative ||
       // Pi stores branched copies here, even before resolved context reaches the panel.
-      relative.split(path.sep, 1)[0].toLowerCase() === "forks" ||
-      relative === ".." ||
-      relative.startsWith(`..${path.sep}`) ||
-      path.isAbsolute(relative)
+      relative.split(path.sep, 1)[0].toLowerCase() === "forks"
     )
       return;
-    const expected = path.join(fs.realpathSync(parentDir), stem, relative);
-    if (fs.realpathSync(expected) !== expected) return;
+    const expected = diskSpelling(path.join(realParent, stem, relative));
+    if (fs.realpathSync.native(expected) !== expected) return;
     const before = fs.lstatSync(expected, { bigint: true });
     if (!before.isFile() || before.nlink !== 1n) return;
     // Re-verify dev/ino and realpath on the open fd to close symlink/hardlink swap races.
@@ -183,7 +185,7 @@ export function readChildSession(
       if (
         stat.ino === before.ino &&
         stat.dev === before.dev &&
-        fs.realpathSync(expected) === expected
+        fs.realpathSync.native(expected) === expected
       )
         read(fd, size, stat);
     });
@@ -411,7 +413,13 @@ export function createPiBranchedSession(opts: {
   const timestamp = new Date().toISOString();
   const inheritedEndId = labelEntries.at(-1)?.id ?? kept.at(-1)?.id;
   // Omit parentSession (would mark this a child session); yaatInheritedEndId lets import skip the prefix.
-  const header = { type: "session", version: 3, id: newSessionId, timestamp, cwd };
+  const header = {
+    type: "session",
+    version: 3,
+    id: newSessionId,
+    timestamp,
+    cwd: diskSpelling(cwd),
+  };
   if (inheritedEndId) Object.assign(header, { yaatInheritedEndId: inheritedEndId });
   // Only attest to an active-branch ancestor. A historical sibling can still
   // be copied, but must be reconstructed from the copied entries alone.

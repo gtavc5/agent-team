@@ -1,3 +1,4 @@
+import { canonicalPath, diskSpelling, relativeUnder } from "../storage/path-identity";
 import * as crypto from "crypto";
 import { detectImageExt } from "../storage/image";
 import { json, readBody, readJson } from "./http/response";
@@ -391,7 +392,8 @@ export class HttpHandler {
       if (!fs.lstatSync(target, { throwIfNoEntry: false })?.isFile()) return notFound(res);
       const ext = path.extname(target).toLowerCase();
       const attachment =
-        path.basename(target).startsWith(FILE_UPLOAD_PREFIX) || !ALLOWED_UPLOAD_EXTS.has(ext);
+        path.basename(fs.realpathSync.native(target)).startsWith(FILE_UPLOAD_PREFIX) ||
+        !ALLOWED_UPLOAD_EXTS.has(ext);
       res.setHeader(
         "Content-Type",
         attachment ? "application/octet-stream" : (MIME[ext] ?? "application/octet-stream"),
@@ -454,7 +456,7 @@ export class HttpHandler {
       if (!base) continue;
       let realBase: string;
       try {
-        realBase = fs.realpathSync(base);
+        realBase = fs.realpathSync.native(base);
       } catch (e) {
         if (["ENOENT", "ENOTDIR"].includes((e as NodeJS.ErrnoException).code ?? "")) continue;
         throw e;
@@ -560,8 +562,8 @@ export class HttpHandler {
       /^notes([\\/]|$)/.test(p) && !fs.existsSync(own)
         ? path.resolve(notes, p.slice("notes".length).replace(/^[\\/]+/, "") || ".")
         : own;
-    const rel = path.relative(notes, abs);
-    if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return { abs };
+    const rel = relativeUnder(notes, abs);
+    if (rel === undefined) return { abs };
     const normRel = rel.replace(/\\/g, "/");
     return { abs, ref: normRel ? `notes/${normRel}` : "notes" };
   }
@@ -643,7 +645,10 @@ export class HttpHandler {
         )
       : q("mode") === "local"
         ? localChanges(dir)
-        : changes(dir, dir === cwd ? this.options.prBaseOf?.(ws) : null);
+        : changes(
+            dir,
+            canonicalPath(dir) === canonicalPath(cwd) ? this.options.prBaseOf?.(ws) : null,
+          );
     work.then(
       (body) => json(res, 200, body),
       (e: unknown) =>
@@ -868,16 +873,14 @@ function isConfinedAvatar(fd: number, file: string, platform: NodeJS.Platform): 
   if (platform === "linux") return fs.readlinkSync(`/proc/self/fd/${fd}`) === file;
   let realFile: string;
   try {
-    realFile = fs.realpathSync(file);
+    realFile = fs.realpathSync.native(file);
   } catch (e) {
     if (["ENOENT", "ENOTDIR", "ELOOP"].includes((e as NodeJS.ErrnoException).code ?? "")) {
       return false;
     }
     throw e;
   }
-  const samePath =
-    platform === "win32" ? realFile.toLowerCase() === file.toLowerCase() : realFile === file;
-  if (!samePath) return false;
+  if (realFile !== diskSpelling(file)) return false;
   const pathStat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
   return Boolean(pathStat?.isFile() && pathStat.dev === fdStat.dev && pathStat.ino === fdStat.ino);
 }

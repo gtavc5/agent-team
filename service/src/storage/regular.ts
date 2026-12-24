@@ -1,3 +1,4 @@
+import { relativeUnder } from "./path-identity";
 import fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -63,8 +64,9 @@ function resolveUnderRoot(rootDir: string, file: string, allowEmpty = false) {
   const filePath = path.resolve(file);
   const isChild = (rel: string) =>
     rel === "" ? allowEmpty : !path.isAbsolute(rel) && rel.split(/[\\/]+/)[0] !== "..";
-  const relative = [rootPath, realRoot].map((r) => path.relative(r, filePath)).find(isChild);
-  if (relative === undefined) throw new InvalidRegularFile(`Path escapes root: ${file}`);
+  const relative = relativeUnder(rootPath, filePath) ?? relativeUnder(realRoot, filePath);
+  if (relative === undefined || !isChild(relative))
+    throw new InvalidRegularFile(`Path escapes root: ${file}`);
   const parts = relative === "" ? [] : relative.split(isWin ? /[\\/]+/ : "/");
   check(allowEmpty || parts.length > 0, `Bad path: ${file}`);
   return { realRoot, rootStat: realStat, parts, canonical: path.join(realRoot, ...parts) };
@@ -215,13 +217,10 @@ function copyFdToFile(src: number, dst: string, budget: { remaining: number }): 
     fs.closeSync(dstFd);
   }
 }
-function isPathInsideOrEqual(parent: string, child: string): boolean {
-  const rel = path.relative(parent, child);
-  return !(rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel));
-}
 export function resolveScratchParentOutsideRoot(realRoot: string, candidate = os.tmpdir()): string {
-  check(!isPathInsideOrEqual(realRoot, fs.realpathSync.native(candidate)), "Scratch inside root");
-  return fs.realpathSync.native(candidate);
+  const real = fs.realpathSync.native(candidate);
+  check(relativeUnder(realRoot, real) === undefined, "Scratch inside root");
+  return real;
 }
 export const DISALLOW_SQLITE_SCRATCH = Symbol("disallow-sqlite-scratch");
 export type SqliteScratchPolicy = string | typeof DISALLOW_SQLITE_SCRATCH | null;
@@ -241,7 +240,7 @@ function allocateSqliteScratchParent(realRoot: string): string {
   if (policy === null) return resolveScratchParentOutsideRoot(realRoot);
   const parent = resolveScratchParentOutsideRoot(realRoot, path.dirname(policy));
   const target = path.join(parent, path.basename(policy));
-  check(!isPathInsideOrEqual(realRoot, target), "Scratch inside root");
+  check(relativeUnder(realRoot, target) === undefined, "Scratch inside root");
   fs.mkdirSync(target, { mode: PRIVATE_DIR_MODE, recursive: true });
   return resolveScratchParentOutsideRoot(realRoot, target);
 }

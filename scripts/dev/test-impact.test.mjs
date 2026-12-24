@@ -211,3 +211,17 @@ test("impact previews reject paths outside the checkout", () => {
   for (const file of outside)
     assert.throws(() => impactArgs(["--dry-run", "--files", file]), /Expected a repository file/);
 });
+
+test("explicit file aliases select the actual repository test only on matching volumes", () => {
+  const file = "service/tests/unit/dirs.test.ts";
+  const alias = join(REPO_ROOT, "SERVICE/tests/unit/dirs.test.ts");
+  if (!statSync(alias, { throwIfNoEntry: false })) {
+    assert.throws(() => impactArgs(["--files", alias]), /Expected a repository file/);
+    return;
+  }
+  const { plan } = impactArgs(["--json", "--files", alias]);
+  assert.deepEqual(
+    plan.selected.map((test) => test.file),
+    [file],
+  );
+});

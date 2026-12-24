@@ -1,3 +1,4 @@
+import { diskSpelling } from "../storage/path-identity";
 import * as fs from "fs";
 import * as path from "path";
 import {
@@ -177,7 +178,7 @@ export class ProjectStore {
       schemaVersion: 2,
       id,
       name,
-      root,
+      root: root && diskSpelling(root),
       status: "active",
       lead: null,
       leadWorkspaceId: null,

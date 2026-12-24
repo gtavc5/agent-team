@@ -1,3 +1,4 @@
+import { relativeUnder } from "../storage/path-identity";
 import { WEB_MIME } from "./mime";
 import { detectHtmlFeatures } from "../../../shared/html-features";
 import * as fs from "fs";
@@ -53,11 +54,6 @@ export class HtmlPreviewError extends Error {
   ) {
     super(message);
   }
-}
-
-function relativeToRoot(target: string, root: string): string | undefined {
-  const rel = path.relative(root, target);
-  return rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel) ? undefined : rel;
 }
 
 // Open the verified file once, and never read beyond the size we admitted.
@@ -139,7 +135,7 @@ export async function buildHtmlPreviewSnapshot(
   const realEntry = await fs.promises.realpath(entryAbs);
   const realRoots = await resolveAllowedRoots(allowedRoots);
   const relative = realRoots
-    .map((root) => relativeToRoot(realEntry, root))
+    .map((root) => relativeUnder(root, realEntry))
     .find((rel) => rel !== undefined);
   if (requireRoot && relative === undefined)
     throw new HtmlPreviewError(403, "Outside the project's repository and notes");

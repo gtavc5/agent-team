@@ -1,3 +1,4 @@
+import { samePathOrId } from "../storage/path-identity";
 import type {
   ContentBlock,
   InitializeResponse,
@@ -580,7 +581,7 @@ export class AntigravityRuntime {
         binding.checkpoint ||
         binding.credentialId !== credentialId ||
         binding.trust !== "exact" ||
-        binding.cwd !== (this.sessionCwds.get(piSessionId) ?? process.cwd()) ||
+        !samePathOrId(binding.cwd, this.sessionCwds.get(piSessionId) ?? process.cwd()) ||
         binding.mode !== this.permissionMode ||
         this.confirmedMode(binding) !== this.permissionMode
       )
@@ -1272,7 +1273,7 @@ export class AntigravityRuntime {
       }
       if (
         resolved.piSessionId &&
-        resolved.cwd !== (this.sessionCwds.get(resolved.piSessionId) ?? process.cwd())
+        !samePathOrId(resolved.cwd, this.sessionCwds.get(resolved.piSessionId) ?? process.cwd())
       ) {
         const parked = isParked(resolved);
         await this.invalidateBinding(resolved);
@@ -1357,7 +1358,8 @@ export class AntigravityRuntime {
           ? this.sessionStore?.get(piSessionId)
           : undefined;
       const canRestore =
-        saved?.cwd === cwd &&
+        saved &&
+        samePathOrId(saved.cwd, cwd) &&
         hasCursor(saved) &&
         saved.credentialId === credentialId &&
         (!checkpoint?.restoreOnly || saved.acpSessionId === checkpoint.restoreOnly.acpSessionId) &&
@@ -1451,7 +1453,7 @@ export class AntigravityRuntime {
         const parent = this.sessionStore?.forkParent(origin.sourceId);
         const anchor =
           parent &&
-          parent.cwd === cwd &&
+          samePathOrId(parent.cwd, cwd) &&
           parent.credentialId === credentialId &&
           parent.acpModelId === acpModelId
             ? exactAnchor(parent, origin, context.messages, model.id)

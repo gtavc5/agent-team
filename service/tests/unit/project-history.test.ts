@@ -80,6 +80,16 @@ describe("a folder's project", () => {
 });
 
 describe("the lead's history tools", () => {
+  it("filters history by the on-disk folder, including a missing worktree tail", async () => {
+    const { root, search, old } = historyProject();
+    const alias = path.join(root, "WT");
+    old("sub", path.join(root, "wt", "deleted", "sub"), [msg("m1", "needle here", 1000)]);
+    old("other", path.join(root, "wt-other"), [msg("m2", "needle elsewhere", 2000)]);
+    const hits = await search({ query: "needle", folder: path.join(alias, "deleted") });
+    expect(hits.includes("needle here")).toBe(fs.existsSync(alias));
+    expect(hits).not.toContain("needle elsewhere");
+  });
+
   it("reach the archived sessions of no project in the repository's folders, the others with *", async () => {
     const { leadTool, search, root, base, old } = historyProject();
     old("parser work", root, [msg("m1", "zebra in the repo", 1000)]);

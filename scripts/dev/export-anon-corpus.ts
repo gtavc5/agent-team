@@ -1,8 +1,7 @@
 import { decodeMessageBody } from "../../service/src/workspace/history-db.ts";
 import { readFileSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { isScriptMain } from "./script-paths.mjs";
 import { DatabaseSync } from "node:sqlite";
-import { pathToFileURL } from "node:url";
 import {
   TELEMETRY_ACTIONS,
   TELEMETRY_LAYOUTS,
@@ -368,7 +367,7 @@ function run(args: string[]): void {
   });
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+if (isScriptMain("export-anon-corpus.ts")) {
   try {
     run(process.argv.slice(2));
   } catch (error) {

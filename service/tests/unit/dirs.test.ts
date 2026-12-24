@@ -35,6 +35,11 @@ describe("completeDirs", () => {
     expect(dirs).toEqual([path.join(root, "alpha") + path.sep, path.join(root, "alps") + path.sep]);
   });
 
+  it("completes a directory prefix only when its spelling resolves on this volume", () => {
+    const names = completeDirs(path.join(root, "ALP")).map((p) => path.basename(p));
+    expect(names).toEqual(fs.existsSync(path.join(root, "ALPHA")) ? ["alpha", "alps"] : []);
+  });
+
   it("shows hidden directories only when the partial starts with a dot", () => {
     expect(completeDirs(root + path.sep)).not.toContain(path.join(root, ".hidden") + path.sep);
     expect(completeDirs(path.join(root, ".hi"))).toEqual([path.join(root, ".hidden") + path.sep]);
@@ -100,6 +105,8 @@ describe("ensureProjectDir", () => {
     const link = path.join(root, "dir-link");
     fs.symlinkSync(target, link, process.platform === "win32" ? "junction" : "dir");
     expect(ensureProjectDir(link)).toEqual({ path: link, created: false });
+    const alias = path.join(root, "DIR-LINK");
+    expect(resolveWorkspacePath(alias)).toBe(fs.existsSync(alias) ? link : null);
     fs.rmdirSync(target);
     expect(ensureProjectDir(link)).toEqual({ error: `Not a directory: ${link}` });
     expect(fs.lstatSync(link).isSymbolicLink()).toBe(true);

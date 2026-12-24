@@ -211,7 +211,8 @@ describe("project role toolsets", () => {
 
       const external = path.join(h.root, "AGENTS.md");
       fs.writeFileSync(external, "External content", { mode: 0o644 });
-      fs.linkSync(external, file);
+      const lower = path.join(path.dirname(file), "agents.md");
+      fs.linkSync(external, fs.existsSync(path.join(h.base, "PROJECTS")) ? lower : file);
       expect(() => initializePrivateStorage(yaatLayout(h.base))).not.toThrow();
       const rejected = set.instructions;
       expect(rejected).toContain(`Skipped ${file}: expected a readable, regular UTF-8 file.`);
