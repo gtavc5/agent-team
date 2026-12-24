@@ -639,6 +639,43 @@ it("arms Box directly from Board and Usage headers and captures them without lea
   expect(JSON.stringify(usageCapture)).not.toContain("UNDERLYING_CHAT_MODAL_LEAK");
 });
 
+it("treats a newly mounted overlay at frame 0 of its @starting-style fade as visible while ignoring static opacity: 0", async () => {
+  await themedViewport(1280, 800, "light");
+  const { container } = render(
+    <div className="app" style={{ position: "relative", width: 1000, height: 600 }}>
+      <div className="messages">
+        <div className="message message-agent" data-message-id="m-under">
+          <p>UNDERLYING_CHAT_FADE_LEAK</p>
+        </div>
+      </div>
+    </div>,
+  );
+  const app = container.querySelector(".app") as HTMLElement;
+
+  // Mount a `.board-overlay` + `.board-page` directly so it starts on frame 0 of
+  // `@starting-style { opacity: 0 }` with its CSS opacity transition running.
+  const overlay = document.createElement("div");
+  overlay.className = "board-overlay";
+  const board = document.createElement("div");
+  board.className = "board-page";
+  const heading = document.createElement("p");
+  heading.textContent = "Frame-zero board title";
+  const hiddenHint = document.createElement("p");
+  hiddenHint.textContent = "STATIC_TRANSPARENT_HIDDEN";
+  hiddenHint.style.opacity = "0";
+  board.append(heading, hiddenHint);
+  overlay.append(board);
+  app.append(overlay);
+
+  expect(getComputedStyle(overlay).opacity).toBe("0");
+
+  const capture = await capturePageRegion(box(board), app, "ask", [], []);
+  expect(capture?.region?.surface).toBe("Board");
+  expect(capture?.markdown).toContain("Frame-zero board title");
+  expect(JSON.stringify(capture)).not.toContain("UNDERLYING_CHAT_FADE_LEAK");
+  expect(JSON.stringify(capture)).not.toContain("STATIC_TRANSPARENT_HIDDEN");
+});
+
 it("keeps full strip width and captures sibling chip when a box crosses an overflow-x: auto grid cell", async () => {
   await themedViewport(1180, 740, "light");
   const { container } = render(

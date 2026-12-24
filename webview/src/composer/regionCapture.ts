@@ -272,12 +272,32 @@ function surfaceLabelOf(el: Element | null): string {
   return "Page";
 }
 
+function isTransparentHidden(el: Element, cs: CSSStyleDeclaration): boolean {
+  if (cs.opacity !== "0") return false;
+  if (el.hasAttribute("inert") || (el as HTMLElement).dataset?.exiting !== undefined) {
+    return true;
+  }
+  // On frames 0-1 of a `@starting-style { opacity: 0 }` entrance fade, computed
+  // opacity is still "0" while the running transition already targets visible
+  // opacity; keep the entering overlay active so background DOM cannot leak.
+  if (typeof el.getAnimations === "function") {
+    return !el.getAnimations().some((anim) => {
+      if (anim.playState !== "running") return false;
+      const keyframes = (anim.effect as KeyframeEffect | null)?.getKeyframes?.();
+      if (!keyframes || keyframes.length < 2) return false;
+      const endOpacity = keyframes[keyframes.length - 1]?.opacity;
+      return endOpacity !== undefined && Number(endOpacity) > 0;
+    });
+  }
+  return true;
+}
+
 function isVisibleOverlay(el: Element): boolean {
   if (el.closest(REGION_IGNORE_SELECTOR)) return false;
   const rect = el.getBoundingClientRect();
   if (rect.width <= 0.5 || rect.height <= 0.5) return false;
   const cs = getComputedStyle(el);
-  return cs.display !== "none" && cs.visibility !== "hidden" && cs.opacity !== "0";
+  return cs.display !== "none" && cs.visibility !== "hidden" && !isTransparentHidden(el, cs);
 }
 
 function collectScanRoots(appRoot: Element): Element[] {
@@ -409,7 +429,7 @@ function collectOverflowClipAncestors(
     if (ancestor === scanRoot) break;
     const isBoundary = ancestor === clipBoundary;
     const cs = getComputedStyle(ancestor);
-    if (rejectTransparent && cs.opacity === "0") return null;
+    if (rejectTransparent && isTransparentHidden(ancestor, cs)) return null;
     const clipsX = Boolean(cs.overflowX) && cs.overflowX !== "visible";
     const clipsY = Boolean(cs.overflowY) && cs.overflowY !== "visible";
     if (clipsX || clipsY) {
@@ -482,7 +502,7 @@ function collectHits(root: Element, box: ViewportRect) {
       if (!hit) return;
     }
     const style = getComputedStyle(el);
-    if (style.visibility === "hidden" || style.opacity === "0") return;
+    if (style.visibility === "hidden" || isTransparentHidden(el, style)) return;
     const clipAncestors = collectOverflowClipAncestors(el, {
       scanRoot,
       rejectTransparent: true,
