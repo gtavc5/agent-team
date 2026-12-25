@@ -1,3 +1,4 @@
+import { sameLogicalModel } from "../../../shared/models";
 import type { DiagnosticIssue } from "../session/model-selection";
 import { yaatLayout } from "../storage/layout";
 import { MISSING_AFSCTOOL, resolveAfsctool } from "../storage/apfs-compress";
@@ -85,7 +86,9 @@ export function serviceReport(
     report.facts.defaultModel = {
       value: discovery.defaultModel ?? "none",
       source:
-        discovery.defaultModel && discovery.defaultModel === config.projects.model
+        discovery.defaultModel &&
+        sameLogicalModel(config.projects.model, discovery.defaultModel) &&
+        !discovery.issues.some((issue) => issue.code === "configured_model_unavailable")
           ? "config.toml: projects.model"
           : "available model catalog",
     };

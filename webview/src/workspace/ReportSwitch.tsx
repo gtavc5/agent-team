@@ -6,7 +6,7 @@ import type { ProjectLink } from "../domain/client";
 export function ReportSwitch({
   link,
   onSet,
-  className = "btn-ghost ws-report-btn",
+  className = "ws-report-btn",
 }: {
   link?: ProjectLink;
   onSet: (reports: boolean) => void;
@@ -17,7 +17,7 @@ export function ReportSwitch({
   const reports = !link.unreported;
   return (
     <button
-      className={`${className} report-switch${reports ? " on" : ""}`}
+      className={`${className ? `${className} ` : ""}report-switch${reports ? " on" : ""}`}
       aria-pressed={reports}
       title={reports ? tr("reportsToLeadTitle") : tr("notReportingTitle")}
       onClick={() => onSet(!reports)}

@@ -1,4 +1,5 @@
-import { classifyNetworkFailure } from "./network-failure";
+import { appendLiveToolOutput } from "../../../shared/stream-events";
+import { CODEX_TERMINAL_SPEND_LIMITS, classifyNetworkFailure } from "./network-failure";
 import type { RateLimitWindow, ThreadItem, TurnError } from "./codex-rpc";
 import { normalizePanelToolArgs } from "./panel-schema";
 import type { PanelTool } from "./panel-tools";
@@ -13,6 +14,18 @@ import {
 
 export const PANEL_NAMESPACE = "panel";
 
+const TOOL_PROGRESS_THROTTLE_MS = 250;
+
+type InFlightCommand = {
+  id: string;
+  description: string;
+  startedAt: number;
+  background: boolean;
+  liveOutput: string;
+  lastEmitAt: number;
+  timer?: NodeJS.Timeout;
+};
+
 type SubagentRun = {
   taskId: string;
   runSeq: number;
@@ -20,6 +33,15 @@ type SubagentRun = {
   startedAt: number;
   lastText: string;
   openTools: Set<string>;
+  commands: Map<string, InFlightCommand>;
+  reasoningStartedAt: Map<string, number>;
+  liveTextItemId?: string;
+  liveText: string;
+  liveReasoningItemId?: string;
+  liveReasoningSummary: string;
+  liveReasoningText: string;
+  liveDeltaLastEmitAt: number;
+  liveDeltaTimer?: NodeJS.Timeout;
   done: boolean;
   model?: string;
   effort?: string;
@@ -32,12 +54,13 @@ export class CodexStreamProjector {
   private readonly itemText = new Map<string, number>();
   private readonly itemStartedAt = new Map<string, number>();
   private readonly openTools = new Set<string>();
-  private readonly commandsInFlight = new Set<string>();
+  private readonly commandsInFlight = new Map<string, InFlightCommand>();
   private readonly subagents = new Map<string, SubagentRun>();
 
   constructor(
     private readonly emit: (event: StreamEvent) => void,
     private readonly findPanelTool?: (name: string) => Pick<PanelTool, "shape"> | undefined,
+    private readonly onBackgroundTasksChanged?: () => void,
   ) {}
 
   resetTurn(): void {
@@ -56,6 +79,20 @@ export class CodexStreamProjector {
     return false;
   }
 
+  hasActiveSubagent(threadId: string): boolean {
+    const run = this.subagents.get(threadId);
+    return Boolean(run && !run.done);
+  }
+
+  get hasBackgroundCommands(): boolean {
+    for (const cmd of this.commandsInFlight.values()) if (cmd.background) return true;
+    return false;
+  }
+
+  get hasActiveBackgroundTasks(): boolean {
+    return this.hasActiveSubagents || this.hasBackgroundCommands;
+  }
+
   get backgroundTaskList(): BackgroundTask[] {
     const tasks: BackgroundTask[] = [];
     for (const run of this.subagents.values()) {
@@ -68,6 +105,16 @@ export class CodexStreamProjector {
           cancellable: false,
         });
     }
+    for (const cmd of this.commandsInFlight.values()) {
+      if (cmd.background)
+        tasks.push({
+          id: cmd.id,
+          type: "local_bash",
+          description: cmd.description,
+          since: cmd.startedAt,
+          cancellable: false,
+        });
+    }
     return tasks;
   }
 
@@ -76,21 +123,161 @@ export class CodexStreamProjector {
   }
 
   // Interrupted/failed turns may never get a completion. A normal completed
-  // turn may leave a background command running until its late completion.
-  closeOpenTools(content: string, { clearCommands = false } = {}): void {
+  // turn promotes still-running root commands into background tasks so their
+  // late completion attaches to the original call instead of being dropped.
+  closeOpenTools(content: string, { clearCommands = false } = {}): boolean {
+    let promoted = false;
     for (const id of this.openTools) {
-      if (clearCommands) this.commandsInFlight.delete(id);
+      const cmd = this.commandsInFlight.get(id);
+      if (cmd && !clearCommands) {
+        this.itemStartedAt.delete(id);
+        if (!cmd.background) {
+          cmd.background = true;
+          promoted = true;
+        }
+        continue;
+      }
+      if (cmd) {
+        this.disposeCommandTimer(cmd);
+        this.commandsInFlight.delete(id);
+      }
       this.emit({ kind: "tool_result", content, toolUseId: id, isError: true });
     }
     this.openTools.clear();
+    return promoted;
   }
 
   // The process is gone, and the commands and subagents it ran with it.
   clearProcessActivity(): void {
+    let changed = false;
+    for (const cmd of this.commandsInFlight.values()) {
+      this.disposeCommandTimer(cmd);
+      if (cmd.background) {
+        changed = true;
+        this.emit({
+          kind: "tool_result",
+          content: "(stopped)",
+          toolUseId: cmd.id,
+          isError: true,
+          durationMs: Date.now() - cmd.startedAt,
+        });
+      }
+    }
     this.commandsInFlight.clear();
     for (const card of this.subagents.values()) {
       if (!card.done) this.finishSubagent(card);
     }
+    if (changed) this.onBackgroundTasksChanged?.();
+  }
+
+  projectCommandOutputDelta(itemId: unknown, delta: unknown): boolean {
+    if (typeof itemId !== "string") return false;
+    const cmd = this.commandsInFlight.get(itemId);
+    if (!cmd) return false;
+    if (typeof delta === "string" && delta) {
+      this.appendCommandDelta(cmd, delta, (content) =>
+        this.emit({ kind: "tool_progress", toolUseId: cmd.id, content }),
+      );
+    }
+    return true;
+  }
+
+  projectTerminalInteraction(itemId: unknown, stdin: unknown): boolean {
+    if (typeof itemId !== "string") return false;
+    const cmd = this.commandsInFlight.get(itemId);
+    if (!cmd) return false;
+    const chunk = typeof stdin === "string" ? formatTerminalInteraction(cmd.liveOutput, stdin) : "";
+    if (chunk) {
+      this.appendCommandDelta(cmd, chunk, (content) =>
+        this.emit({ kind: "tool_progress", toolUseId: cmd.id, content }),
+      );
+    }
+    return true;
+  }
+
+  projectSubagentCommandOutputDelta(threadId: string, itemId: unknown, delta: unknown): boolean {
+    const card = this.subagents.get(threadId);
+    if (!card || card.done || typeof itemId !== "string") return false;
+    const cmd = card.commands.get(itemId);
+    if (cmd && typeof delta === "string" && delta) {
+      this.appendCommandDelta(cmd, delta, (content) =>
+        this.emit({
+          kind: "subagent_progress",
+          content: "",
+          subagent: {
+            taskId: card.taskId,
+            description: "",
+            _innerEvent: { kind: "tool_progress", toolUseId: cmd.id, content },
+          },
+        }),
+      );
+    }
+    return true;
+  }
+
+  projectSubagentTerminalInteraction(threadId: string, itemId: unknown, stdin: unknown): boolean {
+    const card = this.subagents.get(threadId);
+    if (!card || card.done || typeof itemId !== "string") return false;
+    const cmd = card.commands.get(itemId);
+    if (cmd && typeof stdin === "string") {
+      const chunk = formatTerminalInteraction(cmd.liveOutput, stdin);
+      if (chunk) {
+        this.appendCommandDelta(cmd, chunk, (content) =>
+          this.emit({
+            kind: "subagent_progress",
+            content: "",
+            subagent: {
+              taskId: card.taskId,
+              description: "",
+              _innerEvent: { kind: "tool_progress", toolUseId: cmd.id, content },
+            },
+          }),
+        );
+      }
+    }
+    return true;
+  }
+
+  projectSubagentTextDelta(threadId: string, itemId: unknown, delta: unknown): boolean {
+    const card = this.subagents.get(threadId);
+    if (!card || card.done) return false;
+    if (typeof itemId === "string" && typeof delta === "string" && delta) {
+      if (card.liveTextItemId !== itemId) {
+        card.liveTextItemId = itemId;
+        card.liveText = "";
+      }
+      const next = appendLiveToolOutput(card.liveText, delta);
+      if (next !== card.liveText) {
+        card.liveText = next;
+        this.scheduleChildLiveText(card);
+      }
+    }
+    return true;
+  }
+
+  projectSubagentReasoningDelta(
+    threadId: string,
+    itemId: unknown,
+    delta: unknown,
+    channel: "summary" | "text",
+  ): boolean {
+    const card = this.subagents.get(threadId);
+    if (!card || card.done) return false;
+    if (typeof itemId === "string" && typeof delta === "string" && delta) {
+      if (card.liveReasoningItemId !== itemId) {
+        card.liveReasoningItemId = itemId;
+        card.liveReasoningSummary = "";
+        card.liveReasoningText = "";
+      }
+      const current = channel === "summary" ? card.liveReasoningSummary : card.liveReasoningText;
+      const next = appendLiveToolOutput(current, delta);
+      if (next !== current) {
+        if (channel === "summary") card.liveReasoningSummary = next;
+        else card.liveReasoningText = next;
+        this.scheduleChildLiveText(card);
+      }
+    }
+    return true;
   }
 
   // Several agent messages in a turn are paragraphs of one reply.
@@ -136,20 +323,29 @@ export class CodexStreamProjector {
         return;
     }
     // Only root commands can outlive their owning turn independently.
-    if (item.type === "commandExecution") {
-      if (started) this.commandsInFlight.add(item.id);
-      else this.commandsInFlight.delete(item.id);
-    }
+    const cmd = item.type === "commandExecution" ? this.commandsInFlight.get(item.id) : undefined;
     const event = this.toolEvent(item, started);
     if (!event) return;
     if (event.kind === "tool_use") {
       this.openTools.add(item.id);
       this.itemStartedAt.set(item.id, event.startedAt);
+      if (item.type === "commandExecution") {
+        this.commandsInFlight.set(item.id, this.makeInFlightCommand(item, event.startedAt));
+      }
     } else {
-      if (!this.openTools.delete(item.id)) return;
-      const start = this.itemStartedAt.get(item.id);
+      const wasOpen = this.openTools.delete(item.id);
+      if (!wasOpen && !cmd) return;
+      const wasBackground = cmd?.background === true;
+      const start = cmd?.startedAt ?? this.itemStartedAt.get(item.id);
+      if (cmd) {
+        this.disposeCommandTimer(cmd);
+        this.commandsInFlight.delete(item.id);
+      }
       if (start !== undefined) event.durationMs ??= Date.now() - start;
       this.itemStartedAt.delete(item.id);
+      this.emit(event);
+      if (wasBackground) this.onBackgroundTasksChanged?.();
+      return;
     }
     this.emit(event);
   }
@@ -220,33 +416,116 @@ export class CodexStreamProjector {
       case "sleep":
         if (started) return use("Sleep", `**Sleep** ${formatSleepDuration(item.durationMs)}`);
         return result("done");
-      case "collabAgentToolCall":
+      case "collabAgentToolCall": {
         if (started)
           return use("Agent", `**Agent** ${item.tool}${item.prompt ? `\n\n> ${item.prompt}` : ""}`);
-        return result("done");
+        const { content, isError } = this.collabAgentToolCallResult(item);
+        return result(content, isError);
+      }
     }
+  }
+
+  private collabAgentToolCallResult(item: Extract<ThreadItem, { type: "collabAgentToolCall" }>): {
+    content: string;
+    isError: boolean;
+  } {
+    const isError = item.status === "failed" || item.status === "interrupted";
+    const targets: string[] = [];
+    const seen = new Set<string>();
+    const addTarget = (id: string) => {
+      if (!id || seen.has(id)) return;
+      seen.add(id);
+      targets.push(id);
+    };
+    for (const id of item.receiverThreadIds ?? []) addTarget(id);
+    for (const id of Object.keys(item.agentsStates ?? {})) addTarget(id);
+    const lines = targets.map((id) => {
+      const label = this.subagents.get(id)?.description ?? id;
+      const state = item.agentsStates?.[id];
+      if (!state) return label;
+      const msg = trimmedNonEmpty(state.message);
+      const bounded = msg ? clipText(msg.replace(/\s+/g, " "), 200) : undefined;
+      return `${label}: ${state.status}${bounded ? ` — ${bounded}` : ""}`;
+    });
+    if (lines.length === 0) {
+      return { content: item.status === "completed" ? "done" : item.status, isError };
+    }
+    return { content: `${item.status}\n${lines.join("\n")}`, isError };
   }
 
   projectSubagentItem(threadId: string, item: ThreadItem, started: boolean): void {
     const card = this.subagents.get(threadId);
     if (!card || card.done) return;
     let event: StreamEvent | undefined;
-    if (!started && item.type === "agentMessage") {
+    let liveTextPatch: string | undefined;
+    if (item.type === "reasoning") {
+      if (started) {
+        card.reasoningStartedAt.set(item.id, Date.now());
+        return;
+      }
+      const start = card.reasoningStartedAt.get(item.id);
+      card.reasoningStartedAt.delete(item.id);
+      const cleared = this.clearChildLiveReasoning(card, item.id);
+      const text = (item.summary.length ? item.summary : item.content).join("\n\n").trim();
+      if (!text) {
+        if (cleared !== undefined) {
+          this.emit({
+            kind: "subagent_progress",
+            content: "",
+            subagent: { taskId: card.taskId, description: "", liveText: cleared },
+          });
+        }
+        return;
+      }
+      event = {
+        kind: "thinking",
+        content: text,
+        ...(start != null && { durationMs: Date.now() - start }),
+      };
+      liveTextPatch = cleared;
+    } else if (!started && item.type === "agentMessage") {
+      const cleared = this.clearChildLiveText(card, item.id);
       const text = item.text.trim();
-      if (!text) return;
+      if (!text) {
+        if (cleared !== undefined) {
+          this.emit({
+            kind: "subagent_progress",
+            content: "",
+            subagent: { taskId: card.taskId, description: "", liveText: cleared },
+          });
+        }
+        return;
+      }
       card.lastText = text;
       event = { kind: "text", content: text };
+      liveTextPatch = cleared;
     } else {
       event = this.toolEvent(item, started);
       if (!event) return;
       // A late completion from a previous run must not enter the new trace.
-      if (started) card.openTools.add(item.id);
-      else if (!card.openTools.delete(item.id)) return;
+      if (started) {
+        card.openTools.add(item.id);
+        if (item.type === "commandExecution") {
+          card.commands.set(item.id, this.makeInFlightCommand(item, event.startedAt ?? Date.now()));
+        }
+      } else {
+        if (!card.openTools.delete(item.id)) return;
+        const cmd = card.commands.get(item.id);
+        if (cmd) {
+          this.disposeCommandTimer(cmd);
+          card.commands.delete(item.id);
+        }
+      }
     }
     this.emit({
       kind: "subagent_progress",
       content: "",
-      subagent: { taskId: card.taskId, description: "", _innerEvent: event },
+      subagent: {
+        taskId: card.taskId,
+        description: "",
+        _innerEvent: event,
+        ...(liveTextPatch !== undefined && { liveText: liveTextPatch }),
+      },
     });
   }
 
@@ -275,6 +554,12 @@ export class CodexStreamProjector {
         startedAt: Date.now(),
         lastText: "",
         openTools: new Set(),
+        commands: new Map(),
+        reasoningStartedAt: new Map(),
+        liveText: "",
+        liveReasoningSummary: "",
+        liveReasoningText: "",
+        liveDeltaLastEmitAt: 0,
         done: false,
         model,
         effort,
@@ -318,6 +603,16 @@ export class CodexStreamProjector {
   private finishSubagent(card: SubagentRun, status?: "completed" | "stopped"): void {
     card.done = true;
     card.openTools.clear();
+    card.reasoningStartedAt.clear();
+    for (const cmd of card.commands.values()) this.disposeCommandTimer(cmd);
+    card.commands.clear();
+    clearTimeout(card.liveDeltaTimer);
+    card.liveDeltaTimer = undefined;
+    card.liveTextItemId = undefined;
+    card.liveText = "";
+    card.liveReasoningItemId = undefined;
+    card.liveReasoningSummary = "";
+    card.liveReasoningText = "";
     this.emit({
       kind: "subagent_done",
       content: "",
@@ -332,26 +627,129 @@ export class CodexStreamProjector {
       },
     });
   }
+
+  private makeInFlightCommand(
+    item: Extract<ThreadItem, { type: "commandExecution" }>,
+    startedAt: number,
+  ): InFlightCommand {
+    return {
+      id: item.id,
+      description: commandText(item),
+      startedAt,
+      background: false,
+      liveOutput: "",
+      lastEmitAt: 0,
+    };
+  }
+
+  private appendCommandDelta(
+    cmd: InFlightCommand,
+    chunk: string,
+    emitProgress: (content: string) => void,
+  ): void {
+    const next = appendLiveToolOutput(cmd.liveOutput, chunk);
+    if (next === cmd.liveOutput) return;
+    cmd.liveOutput = next;
+    const now = Date.now();
+    const wait = TOOL_PROGRESS_THROTTLE_MS - (now - cmd.lastEmitAt);
+    if (wait <= 0) {
+      this.disposeCommandTimer(cmd);
+      cmd.lastEmitAt = now;
+      emitProgress(cmd.liveOutput);
+      return;
+    }
+    if (!cmd.timer) {
+      cmd.timer = setTimeout(() => {
+        cmd.timer = undefined;
+        cmd.lastEmitAt = Date.now();
+        emitProgress(cmd.liveOutput);
+      }, wait).unref();
+    }
+  }
+
+  private disposeCommandTimer(cmd: InFlightCommand): void {
+    if (cmd.timer) {
+      clearTimeout(cmd.timer);
+      cmd.timer = undefined;
+    }
+  }
+
+  private childLiveText(card: SubagentRun): string {
+    return card.liveText || card.liveReasoningSummary || card.liveReasoningText;
+  }
+
+  private scheduleChildLiveText(card: SubagentRun): void {
+    const now = Date.now();
+    const wait = TOOL_PROGRESS_THROTTLE_MS - (now - card.liveDeltaLastEmitAt);
+    const flush = () => {
+      card.liveDeltaTimer = undefined;
+      if (card.done) return;
+      card.liveDeltaLastEmitAt = Date.now();
+      this.emit({
+        kind: "subagent_progress",
+        content: "",
+        subagent: { taskId: card.taskId, description: "", liveText: this.childLiveText(card) },
+      });
+    };
+    if (wait <= 0) {
+      clearTimeout(card.liveDeltaTimer);
+      flush();
+      return;
+    }
+    if (!card.liveDeltaTimer) {
+      card.liveDeltaTimer = setTimeout(flush, wait).unref();
+    }
+  }
+
+  private clearChildLiveText(card: SubagentRun, itemId: string): string | undefined {
+    if (card.liveTextItemId !== itemId) return undefined;
+    card.liveTextItemId = undefined;
+    card.liveText = "";
+    const remaining = this.childLiveText(card);
+    if (!remaining) {
+      clearTimeout(card.liveDeltaTimer);
+      card.liveDeltaTimer = undefined;
+    }
+    return remaining;
+  }
+
+  private clearChildLiveReasoning(card: SubagentRun, itemId: string): string | undefined {
+    if (card.liveReasoningItemId !== itemId) return undefined;
+    card.liveReasoningItemId = undefined;
+    card.liveReasoningSummary = "";
+    card.liveReasoningText = "";
+    const remaining = this.childLiveText(card);
+    if (!remaining) {
+      clearTimeout(card.liveDeltaTimer);
+      card.liveDeltaTimer = undefined;
+    }
+    return remaining;
+  }
 }
 
 export function codexTerminalError(error: TurnError | null, notice: TurnError | null): StreamEvent {
-  const content = `[Codex error] ${errorText(error?.message)}`;
+  const info = error?.codexErrorInfo ?? notice?.codexErrorInfo;
+  const fallback =
+    typeof info === "string" && Object.hasOwn(CODEX_TERMINAL_SPEND_LIMITS, info)
+      ? CODEX_TERMINAL_SPEND_LIMITS[info]
+      : undefined;
+  const content = `[Codex error] ${errorText(error?.message, fallback)}`;
   const transient =
     classifyNetworkFailure({
       backend: "codex",
-      codexErrorInfo: error?.codexErrorInfo ?? notice?.codexErrorInfo,
+      codexErrorInfo: info,
       errorMessage: error?.message,
     }) === "transient";
   return { kind: "error", content, ...(transient && { networkFailure: true }) };
 }
 
 // A backend error codex passes on as the response body: its message.
-function errorText(message: string | undefined): string {
-  if (!message) return "Turn failed";
+function errorText(message: string | undefined, fallback = "Turn failed"): string {
+  if (!message?.trim()) return fallback;
   try {
     const body = JSON.parse(message) as { detail?: unknown; error?: { message?: unknown } };
     const text = body.detail ?? body.error?.message;
-    if (typeof text === "string") return text;
+    if (typeof text === "string" && text.trim()) return text;
   } catch {
     // plain text
   }
@@ -454,6 +852,17 @@ function formatByteSize(bytes: number): string {
 
 function trimmedNonEmpty(value: string | null | undefined): string | undefined {
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+function clipText(text: string, maxChars: number): string {
+  return text.length <= maxChars ? text : `${text.slice(0, maxChars - 1)}…`;
+}
+
+function formatTerminalInteraction(current: string, stdin: string): string {
+  if (!stdin) return "";
+  const prefix = current && !current.endsWith("\n") ? "\n" : "";
+  const bounded = clipText(stdin.replace(/\r\n/g, "\n"), 200);
+  return `${prefix}[stdin] ${bounded}${bounded.endsWith("\n") ? "" : "\n"}`;
 }
 
 function formatSleepDuration(durationMs: number): string {

@@ -1,4 +1,4 @@
-import { holdDeadline, isRetryPending } from "../workspace/types";
+import { holdDeadline, needsWake } from "../workspace/types";
 import type { Project } from "./store";
 import type { Workspace } from "../workspace/workspace";
 
@@ -11,11 +11,14 @@ export function sessionState(w: Workspace): string {
   const agents = [...w.agents.values()];
   const working = agents.some((a) => a.session.isRunning);
   const retries =
-    w.projectLink?.role === "worker" ? agents.filter((a) => isRetryPending(a.dispatch.hold)) : [];
+    w.projectLink?.role === "worker" ? agents.filter((a) => needsWake(a.dispatch.hold)) : [];
   if (retries.length) {
     const next = Math.min(...retries.map((a) => holdDeadline(a.dispatch.hold) ?? Infinity));
     const at = Number.isFinite(next) ? ` at ${new Date(next).toISOString()}` : "";
-    return `${working ? "working; " : ""}waiting to retry${at}`;
+    const status = retries.every((a) => a.dispatch.hold.kind === "queue_cooldown")
+      ? "queue resumes"
+      : "waiting to retry";
+    return `${working ? "working; " : ""}${status}${at}`;
   }
   if (working) return "working";
   if (agents.some((a) => (a.live.runState ?? a.session.runState) === "waiting")) {

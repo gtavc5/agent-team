@@ -130,10 +130,22 @@ export interface SessionContextBrowserItem {
   ok: boolean | null;
   durationMs: number | null;
   lineCount: number;
-  preview: string;
+  preview?: string;
   previewKind: ContextPreviewKind;
   language?: string;
   hasMoreBody: boolean;
+}
+
+export const DEFAULT_VISIBLE_TOOL_STEPS = 3;
+export const DEFAULT_TOOL_PAGE_SIZE = 10;
+
+/** Distinct `step` numbers of the most recent tool calls (descending order). */
+export function recentToolStepSet(
+  items: readonly Pick<SessionContextBrowserItem, "step">[],
+  limit = DEFAULT_VISIBLE_TOOL_STEPS,
+): Set<number> {
+  const distinct = [...new Set(items.map((item) => item.step))].sort((a, b) => b - a);
+  return new Set(distinct.slice(0, limit));
 }
 
 export interface SessionContextCategoryGroup {
@@ -202,5 +214,7 @@ export interface SessionContextItemBody {
   sessionKey?: string | null;
   previewKind: ContextPreviewKind;
   language?: string;
+  /** Canonical inline preview matching the browser item (present when returned by /context/item). */
+  preview?: string;
   content: string;
 }

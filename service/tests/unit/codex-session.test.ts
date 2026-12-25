@@ -17,8 +17,10 @@ import type { ThreadItem, RpcMessage, Transport, UserInput } from "../../src/ses
 import type { StreamEvent, UiDialogRequest } from "../../src/session/types";
 import { HostRegistry, LocalHost } from "../../src/session/host";
 import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
-import { wireMessage } from "../../src/workspace/summary";
+import { summarizeHistoryPage, toWireStreamEvent, wireMessage } from "../../src/workspace/summary";
+import { LIVE_TOOL_OUTPUT_MAX_CHARS } from "../../../shared/stream-events";
 import { leadToolset, standaloneToolset, type PanelApi } from "../../src/project/tools";
+import { normalizeEvents, withoutLiveTiming } from "../../src/workspace/stream-projection";
 import type { Project } from "../../src/project/store";
 import { type PanelToolset } from "../../src/session/panel-tools";
 import { scheduleMessageTool } from "../../src/project/schedule-tool";
@@ -84,6 +86,11 @@ class FakeServer {
 
   notify(method: string, params: Record<string, unknown>): void {
     this.peer!.deliver({ method, params: { ...codexFields(method), ...params } });
+  }
+
+  // Only for protocol notifications absent from recorded snap tapes (e.g. terminalInteraction).
+  notifyUnrecorded(method: string, params: Record<string, unknown>): void {
+    this.peer!.deliver({ method, params });
   }
 
   request(method: string, params: Record<string, unknown>): Promise<unknown> {
@@ -2294,6 +2301,224 @@ describe("codex steering through the workspace", () => {
       expect(ws.getPendingDialogs()).toEqual([dialog]);
     },
   );
+
+  it(
+    "streams coalesced bounded liveOutput and terminalInteraction with reconnect parity and no persistence",
+    { tags: ["fast"] },
+    async () => {
+      const { ws } = makeWorkspace();
+      const session = [...ws.agents.values()][0].session as CodexSession;
+      const progressCalls: string[] = [];
+      session.on("stream_progress", () => progressCalls.push("tick"));
+
+      await sendWorkspaceTurn(ws, "long cmd");
+      server.commandStarted("cmd_live", "npm test");
+      // First chunk emits immediately; burst coalesces into a single trailing update.
+      server.notify("item/commandExecution/outputDelta", {
+        threadId: "thr_1",
+        turnId: "turn_1",
+        itemId: "cmd_live",
+        delta: "line 1\n",
+      });
+      server.notify("item/commandExecution/outputDelta", {
+        threadId: "thr_1",
+        turnId: "turn_1",
+        itemId: "cmd_live",
+        delta: "line 2\n",
+      });
+      server.notifyUnrecorded("item/commandExecution/terminalInteraction", {
+        threadId: "thr_1",
+        turnId: "turn_1",
+        itemId: "cmd_live",
+        processId: "12",
+        stdin: "",
+      });
+      server.notifyUnrecorded("item/commandExecution/terminalInteraction", {
+        threadId: "thr_1",
+        turnId: "turn_1",
+        itemId: "cmd_live",
+        processId: "12",
+        stdin: "yes\n",
+      });
+      server.notifyUnrecorded("item/commandExecution/terminalInteraction", {
+        threadId: "thr_1",
+        turnId: "turn_1",
+        itemId: "cmd_missing",
+        processId: "99",
+        stdin: "",
+      });
+      expect(progressCalls).toHaveLength(4);
+      const reply = ws.messages.find((m) => m.kind === "agent")!;
+      const toolBeforeFlush = reply.events!.find((e) => e.toolUseId === "cmd_live")!;
+      expect(toolBeforeFlush.liveOutput).toBe("line 1\n");
+
+      await vi.advanceTimersByTimeAsync(250);
+      const toolAfterFlush = reply.events!.find((e) => e.toolUseId === "cmd_live")!;
+      expect(toolAfterFlush.liveOutput).toBe("line 1\nline 2\n[stdin] yes\n");
+
+      // Reconnect summary exposes liveOutput; persisted snapshot strips it.
+      const page = summarizeHistoryPage(ws.messages, Infinity, 50);
+      const wireTool = page.messages
+        .find((m) => m.id === reply.id)!
+        .events!.find((e) => e.toolUseId === "cmd_live")!;
+      expect(wireTool.liveOutput).toBe("line 1\nline 2\n[stdin] yes\n");
+      const persisted = withoutLiveTiming(reply);
+      expect(persisted.events!.find((e) => e.toolUseId === "cmd_live")!.liveOutput).toBeUndefined();
+
+      // Bounded tail cap holds even on large output bursts.
+      server.notify("item/commandExecution/outputDelta", {
+        threadId: "thr_1",
+        turnId: "turn_1",
+        itemId: "cmd_live",
+        delta: "x".repeat(LIVE_TOOL_OUTPUT_MAX_CHARS + 500),
+      });
+      await vi.advanceTimersByTimeAsync(250);
+      expect(reply.events!.find((e) => e.toolUseId === "cmd_live")!.liveOutput!.length).toBe(
+        LIVE_TOOL_OUTPUT_MAX_CHARS,
+      );
+
+      // Completion clears liveOutput and cancels timers.
+      server.item("completed", {
+        type: "commandExecution",
+        id: "cmd_live",
+        command: "npm test",
+        commandActions: [],
+        status: "completed",
+        aggregatedOutput: "PASS\n",
+        exitCode: 0,
+        durationMs: 900,
+      });
+      server.completeTurn("completed");
+      const doneTool = reply.events!.find((e) => e.toolUseId === "cmd_live")!;
+      expect(doneTool.liveOutput).toBeUndefined();
+      expect(doneTool.toolResult).toBe("PASS\n");
+      await ws.dispose();
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
+
+  it(
+    "surfaces child reasoning, command output deltas, and liveText heartbeats without leaking across reused runs",
+    { tags: ["fast"] },
+    async () => {
+      const { ws } = makeWorkspace();
+      const session = [...ws.agents.values()][0].session as CodexSession;
+      const heartbeats: number[] = [];
+      session.on("stream_progress", () => heartbeats.push(Date.now()));
+
+      await sendWorkspaceTurn(ws, "spawn");
+      const start = codexFields("item/started:subAgentActivity").item as Extract<
+        ThreadItem,
+        { type: "subAgentActivity" }
+      >;
+      const childId = start.agentThreadId;
+      server.item("started", start, "thr_1", "turn_1");
+
+      // Child reasoning deltas produce liveText & heartbeat, cleared on completion with no duplicate.
+      server.item("started", { type: "reasoning", id: "r1", summary: [], content: [] }, childId);
+      server.notify("item/reasoning/summaryTextDelta", {
+        threadId: childId,
+        turnId: "c1",
+        itemId: "r1",
+        delta: "Checking logs",
+        summaryIndex: 0,
+      });
+      const reply = ws.messages.find((m) => m.kind === "agent")!;
+      const card = () => reply.events!.find((e) => e.kind === "subagent_start")!.subagent!;
+      expect(heartbeats).toHaveLength(1);
+      expect(card().liveText).toBe("Checking logs");
+      expect(
+        toWireStreamEvent(
+          {
+            kind: "subagent_progress",
+            content: "",
+            subagent: { taskId: childId, description: "", liveText: "Checking logs" },
+          },
+          reply,
+        ).kind,
+      ).toBe("subagent_enrichment");
+
+      server.item(
+        "completed",
+        { type: "reasoning", id: "r1", summary: ["Checking logs"], content: [] },
+        childId,
+      );
+      expect(card().liveText).toBeUndefined();
+      expect(card().events).toMatchObject([{ kind: "thinking", content: "Checking logs" }]);
+
+      // Child command outputDelta updates only the child tool without touching root deployBusy.
+      server.item(
+        "started",
+        {
+          type: "commandExecution",
+          id: "child_cmd",
+          command: "echo child",
+          commandActions: [],
+          status: "inProgress",
+          aggregatedOutput: null,
+          exitCode: null,
+          durationMs: null,
+        },
+        childId,
+      );
+      server.notify("item/commandExecution/outputDelta", {
+        threadId: childId,
+        turnId: "c1",
+        itemId: "child_cmd",
+        delta: "partial child\n",
+      });
+      server.notifyUnrecorded("item/commandExecution/terminalInteraction", {
+        threadId: childId,
+        turnId: "c1",
+        itemId: "child_cmd",
+        processId: "13",
+        stdin: "y\n",
+      });
+      expect(card().events!.find((e) => e.toolUseId === "child_cmd")!.liveOutput).toBe(
+        "partial child\n",
+      );
+      await vi.advanceTimersByTimeAsync(250);
+      expect(card().events!.find((e) => e.toolUseId === "child_cmd")!.liveOutput).toBe(
+        "partial child\n[stdin] y\n",
+      );
+      expect(session.backgroundTaskList.map((t) => t.type)).toEqual(["local_agent"]);
+      const strippedChild = withoutLiveTiming(reply).events!.find(
+        (e) => e.kind === "subagent_start",
+      )!.subagent!;
+      expect(
+        strippedChild.events!.find((e) => e.toolUseId === "child_cmd")!.liveOutput,
+      ).toBeUndefined();
+
+      // Reused run (#2) starts clean with no leaked liveText or command state.
+      server.item("completed", { ...start, kind: "completed" }, "thr_1", "turn_1");
+      server.item("started", { ...start, kind: "completed" }, "thr_1", "turn_1");
+      server.item("started", { ...start, kind: "interacted" }, "thr_1", "turn_1");
+      server.notify("item/agentMessage/delta", {
+        threadId: childId,
+        turnId: "c2",
+        itemId: "m2",
+        delta: "Run two",
+      });
+      const cards = () =>
+        reply.events!.filter((e) => e.kind === "subagent_start").map((e) => e.subagent!);
+      expect(cards()).toHaveLength(2);
+      expect(cards()[0].liveText).toBeUndefined();
+      expect(cards()[1]).toMatchObject({ taskId: `${childId}#2`, liveText: "Run two" });
+      server.item("completed", { type: "agentMessage", id: "m2", text: "Run two done" }, childId);
+      expect(cards()[1].liveText).toBeUndefined();
+      expect(cards()[1].events).toEqual([{ kind: "text", content: "Run two done" }]);
+      server.item("started", { ...start, kind: "completed" }, "thr_1", "turn_1");
+      server.completeTurn("completed");
+      await ws.dispose();
+
+      // Restored history strips any ephemeral liveOutput / liveText fields.
+      const copy = structuredClone(reply.events!);
+      copy[0].subagent!.liveText = "stale";
+      normalizeEvents(copy);
+      expect(copy[0].subagent!.liveText).toBeUndefined();
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
 });
 
 describe("native Codex child runs", () => {
@@ -2436,6 +2661,230 @@ describe("native Codex child runs", () => {
       ]);
       expect(events.at(-1)).toMatchObject({ kind: "result", interrupted: true });
       expect(events.at(-1)).not.toHaveProperty("context");
+    },
+  );
+
+  it(
+    "classifies gatewaySpendLimitExceeded as a terminal non-retryable error without emitting rateLimit",
+    { tags: ["fast"] },
+    async () => {
+      const { session, events } = makeSession();
+      const limits: unknown[] = [];
+      session.on("rateLimit", (l: unknown) => limits.push(l));
+
+      await sendAndStart(session, "spend");
+      server.completeTurn("failed", {
+        message: "Gateway spend limit hit",
+        codexErrorInfo: "gatewaySpendLimitExceeded",
+        additionalDetails: null,
+      });
+      expect(events.at(-1)).toEqual({
+        kind: "error",
+        content: "[Codex error] Gateway spend limit hit",
+        context: null,
+      });
+      expect(events.at(-1)?.networkFailure).toBeUndefined();
+      expect(limits).toEqual([]);
+
+      await sendAndStart(session, "spend empty");
+      server.completeTurn("failed", {
+        message: "",
+        codexErrorInfo: "gatewaySpendLimitExceeded",
+        additionalDetails: null,
+      });
+      expect(events.at(-1)).toEqual({
+        kind: "error",
+        content: "[Codex error] Gateway spend limit exceeded",
+        context: null,
+      });
+      expect(limits).toEqual([]);
+    },
+  );
+
+  it(
+    "surfaces background root commands as local_bash tasks, keeps late completions, and cleans up on close",
+    { tags: ["fast"] },
+    async () => {
+      const { session, events } = makeSession();
+      const taskUpdates: unknown[] = [];
+      const states: string[] = [];
+      session.on("backgroundTasks", () => taskUpdates.push(session.backgroundTaskList));
+      session.on("runState", (s: string) => states.push(s));
+
+      await sendAndStart(session, "run bg");
+      server.commandStarted("cmd_bg", "tail -f app.log");
+      server.completeTurn("completed");
+
+      // Not stamped as "(no result)" error; surfaced as local_bash waiting task.
+      expect(events.filter((e) => e.kind === "tool_result")).toEqual([]);
+      expect(session.runState).toBe("waiting");
+      expect(session.deployBusy).toBe(true);
+      expect(session.canAutoRetire).toBe(false);
+      expect(session.backgroundTaskList).toEqual([
+        {
+          id: "cmd_bg",
+          type: "local_bash",
+          description: "tail -f app.log",
+          since: expect.any(Number) as number,
+          cancellable: false,
+        },
+      ]);
+      expect(taskUpdates).toHaveLength(1);
+      expect(states.at(-1)).toBe("waiting");
+
+      // A later interrupted turn clears only its own command, leaving cmd_bg alive.
+      await sendAndStart(session, "interrupt next");
+      server.commandStarted("cmd_int", "sleep 30");
+      server.completeTurn("interrupted");
+      expect(events.filter((e) => e.kind === "tool_result")).toEqual([
+        { kind: "tool_result", content: "(interrupted)", toolUseId: "cmd_int", isError: true },
+      ]);
+      expect(session.runState).toBe("waiting");
+      expect(session.backgroundTaskList.map((t) => t.id)).toEqual(["cmd_bg"]);
+
+      // Late completion lands with real output and exit code, clearing task & waiting state.
+      server.item("completed", {
+        type: "commandExecution",
+        id: "cmd_bg",
+        command: "tail -f app.log",
+        commandActions: [],
+        status: "completed",
+        aggregatedOutput: "ready\n",
+        exitCode: 0,
+        durationMs: 2400,
+      });
+      expect(events.at(-1)).toEqual({
+        kind: "tool_result",
+        content: "ready\n",
+        toolUseId: "cmd_bg",
+        durationMs: 2400,
+      });
+      expect(session.backgroundTaskList).toEqual([]);
+      expect(session.runState).toBe("idle");
+      expect(session.deployBusy).toBe(false);
+      expect(session.canAutoRetire).toBe(true);
+
+      // Process close clears any remaining background command and closes its tool card.
+      await sendAndStart(session, "run bg 2");
+      server.commandStarted("cmd_bg2", "sleep 60");
+      server.completeTurn("completed");
+      expect(session.backgroundTaskList.map((t) => t.id)).toEqual(["cmd_bg2"]);
+      server.exit("eof");
+      expect(events.at(-1)).toMatchObject({
+        kind: "tool_result",
+        content: "(stopped)",
+        toolUseId: "cmd_bg2",
+        isError: true,
+      });
+      expect(session.backgroundTaskList).toEqual([]);
+      expect(session.runState).toBe("idle");
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
+
+  it(
+    "honors collabAgentToolCall status and receiverThreadIds/agentsStates with known subagent names",
+    { tags: ["fast"] },
+    () => {
+      const events: StreamEvent[] = [];
+      const projector = new CodexStreamProjector((e) => events.push(e));
+      const start = codexFields("item/started:subAgentActivity").item as Extract<
+        ThreadItem,
+        { type: "subAgentActivity" }
+      >;
+      projector.projectRootItem(start, true);
+      const longMsg = "detail ".repeat(40);
+
+      projector.projectRootItem(
+        {
+          type: "collabAgentToolCall",
+          id: "col_fail",
+          tool: "wait",
+          status: "inProgress",
+          receiverThreadIds: [start.agentThreadId, "thr_unknown"],
+          prompt: null,
+        },
+        true,
+      );
+      projector.projectRootItem(
+        {
+          type: "collabAgentToolCall",
+          id: "col_fail",
+          tool: "wait",
+          status: "failed",
+          receiverThreadIds: [start.agentThreadId, "thr_unknown"],
+          prompt: null,
+          agentsStates: {
+            [start.agentThreadId]: { status: "errored", message: longMsg },
+            thr_unknown: { status: "interrupted", message: null },
+          },
+        },
+        false,
+      );
+      const failed = events.at(-1)!;
+      expect(failed.kind).toBe("tool_result");
+      expect(failed.isError).toBe(true);
+      expect(failed.content).toContain("failed\n");
+      expect(failed.content).toContain(`${start.agentPath.split("/").at(-1)}: errored — detail`);
+      expect(failed.content).toContain("…");
+      expect(failed.content).toContain("thr_unknown: interrupted");
+
+      projector.projectRootItem(
+        {
+          type: "collabAgentToolCall",
+          id: "col_int",
+          tool: "wait",
+          status: "inProgress",
+          receiverThreadIds: [],
+          prompt: null,
+        },
+        true,
+      );
+      projector.projectRootItem(
+        {
+          type: "collabAgentToolCall",
+          id: "col_int",
+          tool: "wait",
+          status: "interrupted",
+          receiverThreadIds: [],
+          prompt: null,
+        },
+        false,
+      );
+      expect(events.at(-1)).toMatchObject({
+        kind: "tool_result",
+        content: "interrupted",
+        isError: true,
+      });
+
+      projector.projectRootItem(
+        {
+          type: "collabAgentToolCall",
+          id: "col_ok",
+          tool: "wait",
+          status: "inProgress",
+          receiverThreadIds: [],
+          prompt: null,
+        },
+        true,
+      );
+      projector.projectRootItem(
+        {
+          type: "collabAgentToolCall",
+          id: "col_ok",
+          tool: "wait",
+          status: "completed",
+          receiverThreadIds: [],
+          prompt: null,
+        },
+        false,
+      );
+      expect(events.at(-1)).toEqual({
+        kind: "tool_result",
+        content: "done",
+        toolUseId: "col_ok",
+        durationMs: 0,
+      });
     },
   );
 });

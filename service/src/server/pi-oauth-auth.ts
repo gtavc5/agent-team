@@ -168,7 +168,7 @@ export class PiOAuthCredentialStore {
     if (Date.now() < current.entry.expires) return current.entry.access;
 
     // Pi locks the real target, not the controlled home's symlink (#11655).
-    const target = fs.realpathSync(current.file);
+    const target = fs.realpathSync.native(current.file);
     const key = `${target}\0${id}`;
     let pending = this.pending.get(key);
     if (!pending) {

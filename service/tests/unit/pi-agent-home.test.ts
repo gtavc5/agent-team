@@ -4,22 +4,13 @@ import { DefaultResourceLoader } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { hasDeepSeekCredential } from "../../src/session/pi-web-research";
 import {
-  buildDefaultSubagentToolDescription,
   DEFAULT_PI_SUBAGENTS_CONFIG,
-  DEFAULT_SUBAGENT_TOOL_DESCRIPTION,
   prepareControlledPiAgentHome,
   resolveBundledAcpEntry,
   writeHomeSettings,
 } from "../../src/session/pi-agent-home";
 import { yaatLayout } from "../../src/storage/layout";
 import { testDirectory } from "./helpers/temp-directory";
-
-const defaultAdvertisedAgents = {
-  scout: { advertise: true },
-  worker: { advertise: true },
-  reviewer: { advertise: true },
-  oracle: { advertise: true },
-};
 
 const disabledCliAgents = {
   "claude-code": { disabled: true },
@@ -82,7 +73,7 @@ it("probes Pi credentials without executing commands or bypassing a stored crede
   expect(hasDeepSeekCredential(source)).toBe(false);
 });
 
-it("advertises managed agents below user definitions, without changing host settings or model selection", () => {
+it("merges managed subagent defaults below host overrides, never emits removed advertise fields, and strips inherited host advertise without mutating host settings", () => {
   const root = testDirectory("pi-research-");
   const source = path.join(root, "agent");
   fs.mkdirSync(source);
@@ -112,10 +103,8 @@ it("advertises managed agents below user definitions, without changing host sett
     return JSON.parse(fs.readFileSync(home.settingsPath, "utf8")) as typeof host;
   };
   const baseOverrides = {
-    ...defaultAdvertisedAgents,
     ...disabledCliAgents,
     ...host.subagents.agentOverrides,
-    scout: { advertise: true, ...host.subagents.agentOverrides.scout },
     "cursor-agent": { disabled: true, model: "custom" },
   };
   const subagents = { ...host.subagents, agentOverrides: baseOverrides };
@@ -131,9 +120,9 @@ it("advertises managed agents below user definitions, without changing host sett
       agentScanDirs: [dir, "custom"],
       agentOverrides: {
         ...baseOverrides,
-        scout: { advertise: true, ...presetDefaults.scout, thinking: "high" },
-        worker: { advertise: true, ...presetDefaults.worker },
-        reviewer: { advertise: true, ...presetDefaults.reviewer },
+        scout: { ...presetDefaults.scout, thinking: "high" },
+        worker: { ...presetDefaults.worker },
+        reviewer: { ...presetDefaults.reviewer },
         researcher: { ...presetDefaults.researcher, description: "mine" },
       },
     },
@@ -148,38 +137,47 @@ it("advertises managed agents below user definitions, without changing host sett
     ...subagents,
     agentOverrides: {
       ...baseOverrides,
-      scout: { advertise: true, ...presetDefaults.scout, thinking: "high" },
-      worker: { advertise: true, ...presetDefaults.worker },
-      reviewer: { advertise: true, ...presetDefaults.reviewer },
+      scout: { ...presetDefaults.scout, thinking: "high" },
+      worker: { ...presetDefaults.worker },
+      reviewer: { ...presetDefaults.reviewer },
     },
   });
-  // Respect advertise: [], explicit advertise: false, nested host agents, frontmatter names, and agentScanDirs.
-  fs.mkdirSync(path.join(source, "agents", "team"), { recursive: true });
-  fs.mkdirSync(path.join(source, "custom"), { recursive: true });
-  fs.writeFileSync(path.join(source, "agents", "team", "worker.md"), "---\nname: worker\n---\n");
-  fs.writeFileSync(path.join(source, "custom", "x.md"), '---\nname: "oracle"\n---\n');
+  // Strip removed 0.91.0 `advertise` keys from inherited host agentOverrides and agentOverridesByProvider
+  // without mutating host settings.json.
   const nextHost = {
     ...host,
     subagents: {
       ...host.subagents,
-      agentOverrides: { ...host.subagents.agentOverrides, reviewer: { advertise: false } },
+      agentOverrides: {
+        ...host.subagents.agentOverrides,
+        scout: { advertise: true, thinking: "high" },
+        reviewer: { advertise: false },
+      },
+      agentOverridesByProvider: {
+        "antigravity-acp": {
+          scout: { advertise: true, thinking: "medium" },
+          oracle: { advertise: true },
+        },
+      },
     },
   };
   fs.writeFileSync(settings, JSON.stringify(nextHost));
-  const filtered = JSON.parse(
+  const stripped = JSON.parse(
     fs.readFileSync(prepareControlledPiAgentHome({}, root, source).settingsPath, "utf8"),
-  ) as { subagents: { agentOverrides: Record<string, Record<string, unknown>> } };
-  expect(filtered.subagents.agentOverrides).not.toHaveProperty("worker");
-  expect(filtered.subagents.agentOverrides).not.toHaveProperty("oracle");
-  expect(filtered.subagents.agentOverrides.reviewer).toEqual({ advertise: false });
-  expect(filtered.subagents.agentOverrides.scout).toEqual({ advertise: true, thinking: "high" });
-  const none = JSON.parse(
-    fs.readFileSync(
-      prepareControlledPiAgentHome({ piSubagents: { advertise: [] } }, root, source).settingsPath,
-      "utf8",
-    ),
-  ) as { subagents: { agentOverrides: Record<string, Record<string, unknown>> } };
-  expect(none.subagents.agentOverrides.scout).toEqual({ thinking: "high" });
+  ) as {
+    subagents: {
+      agentOverrides: Record<string, Record<string, unknown>>;
+      agentOverridesByProvider: Record<string, Record<string, Record<string, unknown>>>;
+    };
+  };
+  expect(stripped.subagents.agentOverrides.scout).toEqual({ thinking: "high" });
+  expect(stripped.subagents.agentOverrides).not.toHaveProperty("reviewer");
+  expect(stripped.subagents.agentOverridesByProvider["antigravity-acp"]).toEqual({
+    scout: { thinking: "medium" },
+  });
+  for (const override of Object.values(stripped.subagents.agentOverrides)) {
+    expect(override).not.toHaveProperty("advertise");
+  }
   expect(JSON.parse(fs.readFileSync(settings, "utf8"))).toEqual(nextHost);
 });
 
@@ -198,7 +196,6 @@ it.each(["researcher", "evidence-auditor"])(
     expect(fields).toEqual({
       name,
       description: fields.description,
-      advertise: "true",
       tools: "read, web_search, fetch_content",
       acceptanceRole: "read-only",
       extensions: "",
@@ -357,7 +354,7 @@ it("preserves existing managed skills and override when the host has both", () =
   expect(fs.readFileSync(obsolete, "utf8")).toBe("Existing regular file");
 });
 
-it("merges host pi-subagents config overrides into a managed regular file and falls back to bundled tool description when host copy is removed", () => {
+it("merges host pi-subagents config overrides into a managed regular file, strips removed 0.91.0 keys, preserves host timeoutMs, and cleans stale managed tool descriptions", () => {
   if (process.platform === "win32") return;
   const root = testDirectory("pi-agent-home-subagent-");
   const source = path.join(root, "agent");
@@ -366,37 +363,54 @@ it("merges host pi-subagents config overrides into a managed regular file and fa
   const subCfg = path.join("extensions", "subagent", "config.json");
   const desc = "subagent-tool-description.md";
   fs.mkdirSync(path.join(source, "extensions", "subagent"), { recursive: true });
-  fs.writeFileSync(path.join(source, subCfg), '{"waitTool":true}\n');
+  const hostRaw = JSON.stringify({
+    asyncByDefault: false,
+    timeoutMs: 90_000,
+    toolActivation: "eager",
+    toolDescriptionMode: "custom",
+    waitTool: false,
+  });
+  fs.writeFileSync(path.join(source, subCfg), `${hostRaw}\n`);
   fs.writeFileSync(path.join(source, desc), "{{compactDescription}}\n");
   // Unmanaged sibling extensions must not be linked into the managed Pi home.
   fs.writeFileSync(path.join(source, "extensions", "unrelated.ts"), "export {};\n");
+  // Seed a stale managed regular file left over from pre-0.91.0 YAAT.
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, desc), "stale managed description\n");
 
-  prepareControlledPiAgentHome({}, instance, source);
+  const first = prepareControlledPiAgentHome({}, instance, source);
+  expect(first.workflowScriptsDisabled).toBe(true);
   expect(fs.lstatSync(path.join(dir, subCfg)).isSymbolicLink()).toBe(false);
   expect(fs.lstatSync(path.join(dir, subCfg)).isFile()).toBe(true);
   expect(JSON.parse(fs.readFileSync(path.join(dir, subCfg), "utf8"))).toEqual({
     ...DEFAULT_PI_SUBAGENTS_CONFIG,
-    waitTool: true,
+    asyncByDefault: false,
+    timeoutMs: 90_000,
   });
-  expect(fs.readFileSync(path.join(source, subCfg), "utf8")).toBe('{"waitTool":true}\n');
-  expect(fs.lstatSync(path.join(dir, desc)).isSymbolicLink()).toBe(true);
-  expect(fs.readFileSync(path.join(dir, desc), "utf8")).toBe("{{compactDescription}}\n");
+  expect(fs.readFileSync(path.join(source, subCfg), "utf8")).toBe(`${hostRaw}\n`);
+  expect(fs.lstatSync(path.join(dir, desc), { throwIfNoEntry: false })).toBeUndefined();
+  expect(fs.readFileSync(path.join(source, desc), "utf8")).toBe("{{compactDescription}}\n");
   expect(
     fs.lstatSync(path.join(dir, "extensions", "unrelated.ts"), { throwIfNoEntry: false }),
   ).toBeUndefined();
 
+  // Also clean up a stale symlink in managed pi-home without touching the host target.
+  fs.symlinkSync(path.join(source, desc), path.join(dir, desc), "file");
   fs.unlinkSync(path.join(source, subCfg));
-  fs.unlinkSync(path.join(source, desc));
-  prepareControlledPiAgentHome({}, instance, source);
+  const second = prepareControlledPiAgentHome({}, instance, source);
+  expect(second.workflowScriptsDisabled).toBe(true);
   const defaults = JSON.parse(fs.readFileSync(path.join(dir, subCfg), "utf8")) as Record<
     string,
     unknown
   >;
   expect(defaults).toEqual(DEFAULT_PI_SUBAGENTS_CONFIG);
   expect(defaults.disabledFeatures).toContain("workflow-scripts");
-  expect(fs.lstatSync(path.join(dir, desc)).isSymbolicLink()).toBe(false);
-  expect(fs.lstatSync(path.join(dir, desc)).isFile()).toBe(true);
-  expect(fs.readFileSync(path.join(dir, desc), "utf8")).toBe(DEFAULT_SUBAGENT_TOOL_DESCRIPTION);
+  expect(defaults).not.toHaveProperty("toolActivation");
+  expect(defaults).not.toHaveProperty("toolDescriptionMode");
+  expect(defaults).not.toHaveProperty("waitTool");
+  expect(defaults).not.toHaveProperty("timeoutMs");
+  expect(fs.lstatSync(path.join(dir, desc), { throwIfNoEntry: false })).toBeUndefined();
+  expect(fs.readFileSync(path.join(source, desc), "utf8")).toBe("{{compactDescription}}\n");
 });
 
 it("refuses a linked extensions/subagent parent directory before unlinking a host config symlink", () => {
@@ -408,7 +422,7 @@ it("refuses a linked extensions/subagent parent directory before unlinking a hos
   const hostSubDir = path.join(source, "extensions", "subagent");
   fs.mkdirSync(hostSubDir, { recursive: true });
   const realHostTarget = path.join(root, "real-subagent-config.json");
-  fs.writeFileSync(realHostTarget, '{"waitTool":true}\n');
+  fs.writeFileSync(realHostTarget, '{"asyncByDefault":false}\n');
   const hostLink = path.join(hostSubDir, "config.json");
   fs.symlinkSync(realHostTarget, hostLink, "file");
 
@@ -419,7 +433,7 @@ it("refuses a linked extensions/subagent parent directory before unlinking a hos
     "Expected a private directory",
   );
   expect(fs.lstatSync(hostLink).isSymbolicLink()).toBe(true);
-  expect(fs.readFileSync(realHostTarget, "utf8")).toBe('{"waitTool":true}\n');
+  expect(fs.readFileSync(realHostTarget, "utf8")).toBe('{"asyncByDefault":false}\n');
 });
 
 it("loads bundled ACP without provisioning a provider profile or mapping host login", () => {
@@ -456,7 +470,7 @@ it("deduplicates unchanged settings.json writes and rewrites on content, mode, o
   const settingsPath = first.settingsPath;
   expect(JSON.parse(fs.readFileSync(settingsPath, "utf8"))).toEqual({
     enabledModels: ["m1"],
-    subagents: { agentOverrides: { ...defaultAdvertisedAgents, ...disabledCliAgents } },
+    subagents: { agentOverrides: disabledCliAgents },
     defaultProjectTrust: "always",
     skills: [expect.stringContaining("agent-browser")],
     packages: [],
@@ -486,7 +500,7 @@ it("deduplicates unchanged settings.json writes and rewrites on content, mode, o
   if (process.platform !== "win32") expect(afterChanged.mode & 0o777).toBe(0o600);
   expect(JSON.parse(fs.readFileSync(settingsPath, "utf8"))).toEqual({
     enabledModels: ["m2"],
-    subagents: { agentOverrides: { ...defaultAdvertisedAgents, ...disabledCliAgents } },
+    subagents: { agentOverrides: disabledCliAgents },
     defaultProjectTrust: "always",
     skills: [expect.stringContaining("agent-browser")],
     packages: [],
@@ -514,14 +528,9 @@ it("deduplicates unchanged settings.json writes and rewrites on content, mode, o
   }
 });
 
-it("syncs dynamic subagent tool descriptions and pi-subagents skill filter with workflow-scripts state", async () => {
+it("reports effective workflow-scripts state and passes pi-subagents package entry unchanged", () => {
   const root = testDirectory("pi-agent-home-subagents-");
-  const [emptyHome, source, instance, cwd] = ["home", "agent", "instance", "repo"].map((d) =>
-    path.join(root, d),
-  );
-  for (const d of [emptyHome, cwd]) fs.mkdirSync(d, { recursive: true });
-  vi.stubEnv("HOME", emptyHome);
-  vi.stubEnv("USERPROFILE", emptyHome);
+  const [source, instance] = ["agent", "instance"].map((d) => path.join(root, d));
   const pkg = path.join(source, "npm", "node_modules", "pi-subagents");
   const write = (file: string, content: string) => {
     fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -535,56 +544,17 @@ it("syncs dynamic subagent tool descriptions and pi-subagents skill filter with 
     }),
   );
   write(path.join(pkg, "bundle", "index.js"), "export default function() {};\n");
-  write(
-    path.join(pkg, "skills", "pi-subagents", "SKILL.md"),
-    "---\nname: pi-subagents\ndescription: s\n---\n",
-  );
-  write(
-    path.join(pkg, "skills", "council-mode", "SKILL.md"),
-    "---\nname: council-mode\ndescription: c\n---\n",
-  );
   const settingsFile = path.join(source, "settings.json");
   const subCfg = path.join(source, "extensions", "subagent", "config.json");
-  const descFile = path.join(yaatLayout(instance).piHomeDir, "subagent-tool-description.md");
   write(settingsFile, JSON.stringify({ packages: ["npm:pi-subagents"] }));
-  const skills = async (agentDir: string) => {
-    const loader = new DefaultResourceLoader({ cwd, agentDir });
-    await loader.reload();
-    return loader
-      .getSkills()
-      .skills.map((s) => s.name)
-      .filter((name) => name !== "agent-browser")
-      .sort();
-  };
 
-  expect(DEFAULT_SUBAGENT_TOOL_DESCRIPTION).toContain("STANDING DELEGATION POLICY (YAAT default):");
-  expect(DEFAULT_SUBAGENT_TOOL_DESCRIPTION).not.toMatch(/\(user instructions\)|~\/src\/scratch/);
-  const home = prepareControlledPiAgentHome({}, instance, source);
-  expect(fs.readFileSync(descFile, "utf8")).toBe(DEFAULT_SUBAGENT_TOOL_DESCRIPTION);
-  expect(await skills(home.piAgentDir)).toEqual(["council-mode"]);
+  const first = prepareControlledPiAgentHome({}, instance, source);
+  expect(first.workflowScriptsDisabled).toBe(true);
+  expect(JSON.parse(fs.readFileSync(first.settingsPath, "utf8"))).toMatchObject({
+    packages: [fs.realpathSync.native(pkg)],
+  });
 
-  prepareControlledPiAgentHome({ piSubagents: { delegation: "manual" } }, instance, source);
-  expect(fs.readFileSync(descFile, "utf8")).toBe(
-    buildDefaultSubagentToolDescription("manual", true),
-  );
-
-  write(
-    settingsFile,
-    JSON.stringify({
-      packages: [{ source: "npm:pi-subagents", skills: ["skills/pi-subagents/SKILL.md"] }],
-    }),
-  );
-  prepareControlledPiAgentHome({}, instance, source);
-  expect(await skills(home.piAgentDir)).toEqual(["pi-subagents"]);
-
-  write(settingsFile, JSON.stringify({ packages: ["npm:pi-subagents"] }));
   write(subCfg, JSON.stringify({ disabledFeatures: [] }));
-  prepareControlledPiAgentHome({ piSubagents: { delegation: "proactive" } }, instance, source);
-  expect(fs.readFileSync(descFile, "utf8")).toBe(
-    buildDefaultSubagentToolDescription("proactive", false),
-  );
-  expect(await skills(home.piAgentDir)).toEqual(["council-mode", "pi-subagents"]);
-
-  prepareControlledPiAgentHome({ piSubagents: { delegation: "manual" } }, instance, source);
-  expect(fs.readFileSync(descFile, "utf8")).toBe("{{compactDescription}}\n");
+  const second = prepareControlledPiAgentHome({}, instance, source);
+  expect(second.workflowScriptsDisabled).toBe(false);
 });

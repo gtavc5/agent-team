@@ -1,6 +1,7 @@
 import type { Message } from "../domain/client";
 import { MAX_PEER_RELAY_HOPS } from "../../../shared/room-targets";
 import { useT } from "../ui/i18n/chat";
+import { isZh } from "../ui/i18n/locale";
 import type { AgentInfo } from "../domain/client";
 import { formatRunTime, formatTokens, formatTokensPerSecond } from "../ui/format";
 import { ContextRing, contextPercent } from "../ui/ContextRing";
@@ -9,22 +10,18 @@ import { shortModel } from "../workspace/models";
 import { agentNameColor } from "../workspace/agents";
 
 export function ReplyAvatar({ agent }: { agent?: AgentInfo }) {
-  return agent ? <AgentAvatar agent={agent} size={40} /> : <div className="avatar-user">?</div>;
+  return agent ? <AgentAvatar agent={agent} size={32} /> : <div className="avatar-user">?</div>;
 }
 
 export function AgentHeading({
   agent,
   model,
-  time,
-  timeTitle,
-  streaming,
+  effort,
   starting,
 }: {
   agent?: AgentInfo;
   model?: string;
-  time?: string;
-  timeTitle?: string;
-  streaming?: boolean;
+  effort?: string;
   starting?: boolean;
 }) {
   const tr = useT();
@@ -40,36 +37,43 @@ export function AgentHeading({
           {agent?.name ?? tr("startingAgentFallback")}
         </span>
       )}
-      {modelLabel !== undefined && (
+      {modelLabel && (
         <span className="message-model" title={modelLabel}>
           {modelLabel}
         </span>
       )}
-      <span
-        className={`message-time${starting || streaming ? " message-live-time" : ""}`}
-        title={timeTitle}
-        role={starting ? "status" : undefined}
-      >
-        {starting ? tr("starting") : time}
-      </span>
-      {(starting || streaming) && <span className="streaming-dot" aria-hidden="true" />}
+      {effort && (
+        <span className="message-effort" title={tr("effortTitle", { effort })}>
+          {isZh() ? tr("effortChip", { effort }) : modelLabel ? `· ${effort}` : effort}
+        </span>
+      )}
     </>
   );
 }
 
-// Effort, fast mode, context occupancy, and output throughput line under an
-// agent message header. Thinking time and tokens show on the blocks in the steps.
+// Timestamp, fast mode, context occupancy, discussion and output throughput line
+// under an agent message header. Thinking time and tokens show on the blocks in the steps.
 export function MessageStatus({
-  msg: { effort, fast, context: ctx, outputSpeed, discussion },
+  msg: { fast, context: ctx, outputSpeed, discussion },
+  time,
+  timeTitle,
+  starting,
+  streaming,
   onOpenContext,
 }: {
   onOpenContext?: () => void;
-  msg: Pick<Message, "effort" | "fast" | "context" | "outputSpeed" | "discussion">;
+  msg: Pick<Message, "fast" | "context" | "outputSpeed" | "discussion">;
+  time?: string;
+  timeTitle?: string;
+  starting?: boolean;
+  streaming?: boolean;
 }) {
   const tr = useT();
-  const speed = outputSpeed && outputSpeed.tps > 0 ? outputSpeed : null;
-  if (!effort && !fast && ctx === undefined && !speed && !discussion) return null;
+  const hasTime = Boolean(starting || time);
   const pct = contextPercent(ctx);
+  const hasCtx = ctx === null || (ctx != null && pct != null);
+  const speed = outputSpeed && outputSpeed.tps > 0 ? outputSpeed : null;
+  if (!hasTime && !fast && !hasCtx && !speed && !discussion) return null;
   const tone = pct == null ? "" : pct >= 90 ? " ctx-high" : pct >= 70 ? " ctx-warn" : "";
   const Chip = onOpenContext ? "button" : "span";
   const speedTps = speed ? formatTokensPerSecond(speed.tps) : null;
@@ -85,6 +89,18 @@ export function MessageStatus({
       : undefined;
   return (
     <div className="message-status">
+      {hasTime && (
+        <>
+          <span
+            className={`message-time${starting || streaming ? " message-live-time" : ""}`}
+            title={timeTitle}
+            role={starting ? "status" : undefined}
+          >
+            {starting ? tr("starting") : time}
+          </span>
+          {(starting || streaming) && <span className="streaming-dot" aria-hidden="true" />}
+        </>
+      )}
       {discussion && (
         <span className="status-chip">
           {discussion.kind === "review"
@@ -100,11 +116,6 @@ export function MessageStatus({
       )}
       {discussion?.kind === "relay" && discussion.limitReached && (
         <span className="status-chip">{tr("peerRelayLimit")}</span>
-      )}
-      {effort && (
-        <span className="status-chip" title={tr("reasoningEffort")}>
-          {tr("effortChip", { effort })}
-        </span>
       )}
       {fast && (
         <span className="status-chip fast-chip" title={tr("fastMode")}>

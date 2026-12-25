@@ -348,63 +348,23 @@ export const MessageItem = memo(function MessageItem({
             {!compact && (
               <div className="message-header">
                 {isUser ? (
-                  <>
-                    {from && onOpenWorkspace ? (
-                      <button
-                        className="message-author from-author"
-                        title={tr("openThatSession")}
-                        onClick={() => onOpenWorkspace(from.workspaceId)}
-                      >
-                        {originLabel(from)}
-                      </button>
-                    ) : from ? (
-                      <span className="message-author from-author">{originLabel(from)}</span>
-                    ) : (
-                      <span className="message-author user-author" title={user.name}>
-                        {user.name}
-                      </span>
-                    )}
-                    {(queued || (sending && msg.steering)) && (
-                      <QueuedBadge
-                        msg={msg}
-                        hasDraft={composerHasDraft}
-                        onCancel={onCancelQueued}
-                        onSteer={
-                          workspaceId && steerTurnId && onSteerQueued
-                            ? () => onSteerQueued(workspaceId, msg.id, steerTurnId)
-                            : undefined
-                        }
-                        steerPending={steerPending}
-                      />
-                    )}
-                    <span className="message-time" title={timeTitle}>
-                      {time}
+                  from && onOpenWorkspace ? (
+                    <button
+                      className="message-author from-author"
+                      title={tr("openThatSession")}
+                      onClick={() => onOpenWorkspace(from.workspaceId)}
+                    >
+                      {originLabel(from)}
+                    </button>
+                  ) : from ? (
+                    <span className="message-author from-author">{originLabel(from)}</span>
+                  ) : (
+                    <span className="message-author user-author" title={user.name}>
+                      {user.name}
                     </span>
-                    {msg.triggerId && (
-                      <span className="message-scheduled">
-                        <span className="message-scheduled-icon" aria-hidden="true">
-                          ⏰
-                        </span>
-                        <span>{tr("scheduled")}</span>
-                      </span>
-                    )}
-                    {!queued && !msg.steering && (
-                      <span className="delivery-inline-slot">
-                        {msg.status === "outcome_unknown" && (
-                          <span className="delivery-inline">{tr("unconfirmed")}</span>
-                        )}
-                        {showSending && <PendingDeliveryStatus label={tr("sending")} />}
-                      </span>
-                    )}
-                  </>
+                  )
                 ) : (
-                  <AgentHeading
-                    agent={agent}
-                    model={msg.model}
-                    time={time}
-                    timeTitle={timeTitle}
-                    streaming={streaming}
-                  />
+                  <AgentHeading agent={agent} model={msg.model} effort={msg.effort} />
                 )}
                 {actions}
               </div>
@@ -414,13 +374,57 @@ export const MessageItem = memo(function MessageItem({
                 <span className="message-time" title={timeTitle}>
                   {time}
                 </span>
-                {streaming && <span className="streaming-dot" />}
+                {streaming && <span className="streaming-dot" aria-hidden="true" />}
                 {actions}
               </div>
             )}
-            {!isUser && <MessageStatus msg={msg} onOpenContext={onOpenContext} />}
-            {liftedWorkerReport && workerAgent && (
-              <WorkerReportPrefix agent={workerAgent} prefix={liftedWorkerReport.prefix} />
+            {!compact && isUser && (
+              <div className="message-status">
+                <span className="message-time" title={timeTitle}>
+                  {time}
+                </span>
+                {liftedWorkerReport && workerAgent && (
+                  <WorkerReportPrefix agent={workerAgent} prefix={liftedWorkerReport.prefix} />
+                )}
+                {(queued || (sending && msg.steering)) && (
+                  <QueuedBadge
+                    msg={msg}
+                    hasDraft={composerHasDraft}
+                    onCancel={onCancelQueued}
+                    onSteer={
+                      workspaceId && steerTurnId && onSteerQueued
+                        ? () => onSteerQueued(workspaceId, msg.id, steerTurnId)
+                        : undefined
+                    }
+                    steerPending={steerPending}
+                  />
+                )}
+                {msg.triggerId && (
+                  <span className="message-scheduled">
+                    <span className="message-scheduled-icon" aria-hidden="true">
+                      ⏰
+                    </span>
+                    <span>{tr("scheduled")}</span>
+                  </span>
+                )}
+                {!queued && !msg.steering && (
+                  <span className="delivery-inline-slot">
+                    {msg.status === "outcome_unknown" && (
+                      <span className="delivery-inline">{tr("unconfirmed")}</span>
+                    )}
+                    {showSending && <PendingDeliveryStatus label={tr("sending")} />}
+                  </span>
+                )}
+              </div>
+            )}
+            {!isUser && (
+              <MessageStatus
+                msg={msg}
+                time={compact ? undefined : time}
+                timeTitle={compact ? undefined : timeTitle}
+                streaming={compact ? false : streaming}
+                onOpenContext={onOpenContext}
+              />
             )}
           </div>
           <div className="message-body">
@@ -515,13 +519,13 @@ export const MessageItem = memo(function MessageItem({
             </div>
             <div className="message-meta">
               <div className="message-header">
-                <AgentHeading agent={target} starting />
-              </div>
-              {target && (
-                <MessageStatus
-                  msg={{ effort: target.effort ?? target.effectiveEffort, fast: target.fast }}
+                <AgentHeading
+                  agent={target}
+                  effort={target?.effort ?? target?.effectiveEffort}
+                  starting
                 />
-              )}
+              </div>
+              <MessageStatus msg={{ fast: target?.fast }} starting />
             </div>
           </div>
         )}

@@ -7,7 +7,7 @@ import { SUBAGENT_KINDS } from "../domain/streamEvents";
 import { formatRunTime, formatTokens } from "../ui/format";
 import { Icon, type IconName } from "../ui/Icon";
 import { telemetryTarget } from "../ui/telemetryEvents";
-import { shortModel } from "../workspace/models";
+import { normalizeSubagentModel, shortModel } from "../workspace/models";
 import { timelineBlocks, type TimelineBlock } from "./events";
 import { MdBlock } from "./markdown";
 import { SubagentTraceContext, useTracePage } from "./subagentTrace";
@@ -93,6 +93,10 @@ export const SubAgentItem = memo(function SubAgentItem({
   );
   const ran = sa.durationMs ?? (outstanding ? undefined : sa.usage?.durationMs);
   const role = sa.description || tr("subagent");
+  const { model: subagentModel, effort: subagentEffort } = normalizeSubagentModel(
+    sa.model,
+    sa.effort,
+  );
   return (
     <div className={`subagent-item subagent-${status}`}>
       <div
@@ -124,14 +128,17 @@ export const SubAgentItem = memo(function SubAgentItem({
           <span className="subagent-desc clip" title={role}>
             {role}
           </span>
-          {sa.model && (
-            <span className="subagent-model clip" title={sa.model}>
-              {shortModel(sa.model)}
+          {subagentModel && (
+            <span className="subagent-model clip" title={subagentModel}>
+              {shortModel(subagentModel)}
             </span>
           )}
-          {sa.effort && (
-            <span className="subagent-effort clip" title={tr("effortTitle", { effort: sa.effort })}>
-              {sa.effort}
+          {subagentEffort && (
+            <span
+              className="subagent-effort clip"
+              title={tr("effortTitle", { effort: subagentEffort })}
+            >
+              {subagentEffort}
             </span>
           )}
         </span>
@@ -181,6 +188,7 @@ function eventFromTraceRow(row: TraceRow, tr: ReturnType<typeof useT>): StreamEv
     toolName: row.toolName,
     toolUseId: row.toolUseId,
     toolResult: row.toolResult,
+    liveOutput: row.liveOutput,
     isMarkdown: row.isMarkdown,
     toolResultIsMarkdown: row.toolResultIsMarkdown,
     ...(row.failed && (row.kind === "tool_use" ? { toolResultIsError: true } : { isError: true })),
@@ -314,7 +322,7 @@ function SubagentDetails({
             </nav>
           )}
           {page.truncated && <div className="subagent-loading">{tr("traceShortened")}</div>}
-          {!page.totalEvents && !page.prompt && !page.result && (
+          {!page.totalEvents && !page.prompt && !page.result && !page.liveText && (
             <div className="subagent-loading">
               {tr(
                 status === "queued"
@@ -346,6 +354,11 @@ function SubagentDetails({
                       </TranscriptChoiceScope>,
                     ],
               )}
+            </div>
+          )}
+          {page.liveText && !page.result && (
+            <div className="subagent-summary">
+              <MdBlock>{page.liveText}</MdBlock>
             </div>
           )}
           {page.result && (

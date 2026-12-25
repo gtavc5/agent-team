@@ -25,7 +25,9 @@ import {
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import type { SessionConfig, SessionState, StreamEvent } from "../../src/session/types";
 
-import { piFrame, piReply } from "../snap/pi-wire";
+import { RateLimitRetryScheduler } from "../../src/server/retry-scheduler";
+import { formatReportMarker } from "../../src/session/types";
+import { piFrame, piFrames, piReply } from "../snap/pi-wire";
 import { piHarness, privateAcpRoute, type PiHarnessOverrides } from "./helpers/pi-session-harness";
 import { writeSession } from "./helpers/pi-wire-harness";
 import { workspaceCallbacks } from "./helpers/workspace-fixture";
@@ -694,6 +696,115 @@ it("rejects startup when the required child extensions did not register without 
   await expect(session.ensureStarted()).rejects.toThrow("Pi subagent RPC unavailable");
 });
 
+it("routes only 0.91.0 run/resume subagent tools to child cards and exports delegation env only when active", async () => {
+  const h = harness({
+    config: {
+      piSubagentsRoot: "fixture",
+      piSubagents: { delegation: "manual" },
+    },
+  });
+  const events: StreamEvent[] = [];
+  h.session.on("event", (event: StreamEvent) => events.push(event));
+  await h.session.send("check subagents");
+  expect(h.factory.mock.calls[0][0].env).toMatchObject({
+    YAAT_PI_SUBAGENTS_ROOT: "fixture",
+    YAAT_PI_SUBAGENTS_DELEGATION: "manual",
+    YAAT_PI_SUBAGENTS_WORKFLOW_SCRIPTS_DISABLED: "0",
+  });
+
+  // Management/read-only split tools must never project subagent cards even if details include results.
+  for (const toolName of [
+    "subagent_agents",
+    "subagent_status",
+    "subagent_steer",
+    "subagent_stop",
+    "subagent_wait",
+    "subagent_reply",
+  ]) {
+    const id = `call-${toolName}`;
+    h.emit({ type: "tool_execution_start", toolCallId: id, toolName, args: { id: "r1" } });
+    h.emit({
+      type: "tool_execution_end",
+      toolCallId: id,
+      toolName,
+      isError: false,
+      result: {
+        content: [{ type: "text", text: "ok" }],
+        details: {
+          runId: `bogus-${toolName}`,
+          results: [{ index: 0, agent: "scout", exitCode: 0 }],
+        },
+      },
+    });
+  }
+  expect(events.filter((e) => e.kind.startsWith("subagent_"))).toEqual([]);
+
+  // subagent_workflow (foreground) projects child cards cleanly, and subagent_resume (async)
+  // registers the resumed run while management errors produce no cards.
+  h.emit({
+    type: "tool_execution_start",
+    toolCallId: "call-wf",
+    toolName: "subagent_workflow",
+    args: { async: false, script: "return 1;" },
+  });
+  h.emit({
+    type: "tool_execution_end",
+    toolCallId: "call-wf",
+    toolName: "subagent_workflow",
+    isError: false,
+    result: {
+      content: [{ type: "text", text: "done" }],
+      details: {
+        runId: "wf-1",
+        results: [{ index: 0, agent: "worker", exitCode: 0, finalOutput: "workflow ok" }],
+      },
+    },
+  });
+  expect(events.filter((e) => e.kind === "subagent_done")).toMatchObject([
+    { subagent: { taskId: "pi:wf-1/step%3A0", status: "completed", summary: "workflow ok" } },
+  ]);
+
+  h.emit({
+    type: "tool_execution_start",
+    toolCallId: "call-resume-err",
+    toolName: "subagent_resume",
+    args: { id: "old", message: "continue", options: { async: false } },
+  });
+  h.emit({
+    type: "tool_execution_end",
+    toolCallId: "call-resume-err",
+    toolName: "subagent_resume",
+    isError: true,
+    result: {
+      content: [{ type: "text", text: "subagent_resume always continues in the background" }],
+      details: { mode: "management", results: [] },
+    },
+  });
+  expect(events.filter((e) => e.kind === "subagent_done")).toHaveLength(1);
+
+  // Read-only sessions strip YAAT_PI_SUBAGENTS_* env vars.
+  const ro = harness({
+    config: {
+      readOnly: true,
+      piSubagentsRoot: "fixture",
+      piSubagents: { delegation: "proactive" },
+    },
+    options: {
+      env: {
+        YAAT_PI_SUBAGENTS_ROOT: "inherited",
+        YAAT_PI_SUBAGENTS_DELEGATION: "proactive",
+        YAAT_PI_SUBAGENTS_WORKFLOW_SCRIPTS_DISABLED: "1",
+      },
+    },
+  });
+  await ro.session.ensureStarted();
+  expect(ro.factory.mock.calls[0][0].env?.YAAT_PI_SUBAGENTS_ROOT).toBeUndefined();
+  expect(ro.factory.mock.calls[0][0].env?.YAAT_PI_SUBAGENTS_DELEGATION).toBeUndefined();
+  expect(
+    ro.factory.mock.calls[0][0].env?.YAAT_PI_SUBAGENTS_WORKFLOW_SCRIPTS_DISABLED,
+  ).toBeUndefined();
+});
+
 describe("PiSession ACP readiness", () => {
   const acp = { provider: "antigravity-acp", id: "sample" };
   const rejected = {
@@ -1329,6 +1440,115 @@ describe("PiSession dispatch and stream state", () => {
     expect(h.clients).toHaveLength(2);
     expect(h.session.sessionId).toBe(sessionId);
   });
+  it.each(["resume", "cancel", "clear", "refusal", "expired"] as const)(
+    "holds queued reports after a reset-less 429 (%s)",
+    async (action) => {
+      const h = harness();
+      const receipts: string[] = [];
+      const { ws, agent, registry } = workspaceWithPi(h, {
+        onReportDeliveryState: (id, state) => receipts.push(`${id}:${state}`),
+        onRouteWake: (id, agentId, delay) =>
+          delay === undefined
+            ? retries.cancelRetry(id, agentId)
+            : retries.scheduleRetry(id, agentId, delay),
+      });
+      const retries = new RateLimitRetryScheduler({
+        workspace: () => ws,
+        loadWorkspace: (w) => w.messagesLoaded,
+        schedulePersist: () => {},
+        takeStartSlot: (delay = 0) => delay,
+        onWorkerIdle: () => {},
+      });
+      await h.session.ensureStarted();
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+      try {
+        const prompts = () => h.clients.flatMap((client) => promptTexts(client.wire));
+        for (const id of ["first", "second"]) {
+          const text = formatReportMarker(id);
+          ws.ensureReportQueued(
+            id,
+            agent.id,
+            { inputId: id, reportId: id, text },
+            { workspaceId: "worker", name: "Worker", role: "worker" },
+            text,
+          );
+        }
+        ws.dequeueNext(agent.id);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(prompts()).toEqual([formatReportMarker("first")]);
+        // Replay the recorded exhausted retry, substituting the incident's error for scrubbed text.
+        const error = action === "expired" ? "spent" : "429 usage_limit_reached: model_cooldown";
+        const tape = piFrames("messages/retry-failed");
+        const last = tape
+          .filter((f) => f.type === "message_end" && f.message?.stopReason === "error")
+          .at(-1)!;
+        if (action === "refusal") last.message!.content = [{ type: "text", text: error }];
+        if (action === "expired") last.message!.yaatLimitReset = Date.now() / 1000 + 0.01;
+        for (const frame of tape) {
+          if (action === "expired" && frame.type === "agent_settled")
+            vi.setSystemTime(Date.now() + 20);
+          if (frame.type === "response") continue;
+          if (frame.type === "message_end" && frame.message?.role === "user") {
+            h.emit(capturedUserEnd(prompts()[0]));
+            continue;
+          }
+          if (frame.message?.stopReason === "error") frame.message.errorMessage = error;
+          if (frame.type === "auto_retry_end") frame.finalError = error;
+          h.emit(frame);
+        }
+        await vi.advanceTimersByTimeAsync(1);
+        const until = ws.retryDeadline(agent.id)!;
+        expect(until - Date.now()).toBe(59_999);
+        expect(ws.getInfo().agents[0].retryPending).toBe(false);
+        expect(ws.hasPendingWake(agent.id)).toBe(true);
+        expect(ws.deployBusy).toBe(true);
+        expect(
+          ws.messages.some(
+            (m) => m.kind === "system" && m.content.includes("without a reset time"),
+          ),
+        ).toBe(true);
+        expect(receipts).toContain("first:settled");
+        expect(ws.findMessage("second")?.status).toBe("queued");
+        const state = structuredClone(ws.getState());
+        expect(state.agents[0].lastEnvelope).toBeUndefined();
+        const restored = Workspace.fromState(state, registry, workspaceCallbacks);
+        expect(restored.retryDeadline(agent.id)).toBe(until);
+        expect(restored.hasPendingWake(agent.id)).toBe(true);
+        if (action === "clear") {
+          expect(ws.clearContext(agent.id)).toBe(true);
+        }
+        if (action === "cancel") {
+          expect(ws.cancelQueued("second")).toBe(true);
+          expect(restored.cancelQueued("second")).toBe(true);
+        }
+        await vi.advanceTimersByTimeAsync(until - Date.now() - 1);
+        expect(prompts()).toHaveLength(1);
+        await vi.advanceTimersByTimeAsync(2);
+        expect(ws.hasPendingWake(agent.id)).toBe(false);
+        if (action === "clear") {
+          await vi.waitFor(() => expect(prompts()).toHaveLength(2));
+        }
+        expect(prompts()).toEqual(
+          action !== "cancel"
+            ? [formatReportMarker("first"), formatReportMarker("second")]
+            : [formatReportMarker("first")],
+        );
+        if (action !== "clear")
+          expect(
+            fs.readFileSync(h.clients[0].sessionFile, "utf8").split(formatReportMarker("first")),
+          ).toHaveLength(2);
+        if (action === "cancel") {
+          expect(ws.deployBusy).toBe(false);
+          expect(restored.retryLast(agent.id)).toBe(false);
+          expect(restored.hasPendingWake(agent.id)).toBe(false);
+        }
+        await restored.dispose();
+      } finally {
+        retries.close();
+        vi.useRealTimers();
+      }
+    },
+  );
 
   it.each(["final", "retry-success", "unknown-delivery", "bare", "acp"])(
     "only promotes turn-final native evidence (%s)",
@@ -2045,4 +2265,272 @@ describe("cross-provider Pi replay", () => {
     expect(h.session.isRunning).toBe(false);
     expect(ws.getMessages().find((msg) => msg.content === "One user prompt")?.status).toBe("done");
   }
+});
+
+it("resolves legacy effort-qualified ACP model IDs to canonical models while preserving effort intent", async () => {
+  const canonical = {
+    provider: "antigravity-acp",
+    id: "claude-opus-5-5",
+    reasoning: true,
+    thinkingLevelMap: {
+      off: null,
+      minimal: null,
+      low: "claude-opus-5-5-low",
+      medium: "claude-opus-5-5-medium",
+      high: "claude-opus-5-5-high",
+      xhigh: null,
+      max: null,
+    },
+  };
+  const h = harness({
+    config: { model: "antigravity-acp/claude-opus-5-5-high" },
+    startupModel: { provider: "antigravity-acp", id: "gemini-3.8-flash" },
+    models: [canonical, { provider: "antigravity-acp", id: "gemini-3.8-flash" }],
+  });
+  await h.session.ensureStarted();
+  expect(requests(h.clients[0].wire, "set_model")).toEqual([
+    expect.objectContaining({
+      type: "set_model",
+      provider: "antigravity-acp",
+      modelId: "claude-opus-5-5",
+    }),
+  ]);
+  expect(requests(h.clients[0].wire, "set_thinking_level")).toEqual([
+    expect.objectContaining({ type: "set_thinking_level", level: "high" }),
+  ]);
+  expect(h.session.getState().config).toMatchObject({
+    model: "antigravity-acp/claude-opus-5-5",
+    effort: "high",
+  });
+
+  // Restoring a persisted workspace/aside with a legacy variant normalizes in memory
+  // without marking transcript/disk state dirty.
+  const dir = temp();
+  let restoredConfig: SessionConfig | undefined;
+  const registry = stubLocalRegistry("Local", {
+    createSession: () => h.session,
+    restoreSession: (_id, state) => {
+      restoredConfig = state.config;
+      return h.session;
+    },
+  });
+  const restored = Workspace.fromState(
+    {
+      id: "ws-legacy-claude",
+      name: "Archived",
+      project: "demo",
+      hostId: "local",
+      cwd: dir,
+      createdAt: 1,
+      archivedAt: 2,
+      agents: [
+        {
+          id: "a1",
+          name: "Perseus",
+          model: "antigravity-acp/claude-opus-5-5-high",
+          avatar: "p",
+          color: "#fff",
+          isDefault: true,
+          session: {
+            sessionId: "s1",
+            config: {
+              cwd: dir,
+              backend: "pi",
+              model: "antigravity-acp/claude-opus-5-5-high",
+            },
+            usage: { ...emptyUsage },
+          },
+        },
+      ],
+      messages: [],
+    },
+    registry,
+  );
+  expect(restored.hasChanges()).toBe(false);
+  expect(restored.agents.get("a1")?.info.model).toBe("antigravity-acp/claude-opus-5-5");
+  expect(restoredConfig).toMatchObject({
+    model: "antigravity-acp/claude-opus-5-5",
+    effort: "high",
+  });
+});
+
+it("allows an exact legacy effort-qualified ACP enabledModels pin to match and start the canonical model", async () => {
+  const opus = {
+    provider: "antigravity-acp",
+    id: "claude-opus-5-5",
+    reasoning: true,
+    thinkingLevelMap: {
+      off: null,
+      minimal: null,
+      low: "claude-opus-5-5-low",
+      medium: "claude-opus-5-5-medium",
+      high: "claude-opus-5-5-high",
+      xhigh: null,
+      max: null,
+    },
+  };
+  const sonnet = {
+    provider: "antigravity-acp",
+    id: "claude-sonnet-5-5",
+    reasoning: true,
+    thinkingLevelMap: {
+      off: null,
+      minimal: null,
+      low: "claude-sonnet-5-5-low",
+      medium: "claude-sonnet-5-5-medium",
+      high: "claude-sonnet-5-5-high",
+      xhigh: null,
+      max: null,
+    },
+  };
+  const flash = { provider: "antigravity-acp", id: "gemini-3.8-flash" };
+  const catalog = [opus, sonnet, flash];
+
+  const writeFilter = (dir: string, enabledModels: string[]) =>
+    fs.writeFileSync(path.join(dir, "home", "settings.json"), JSON.stringify({ enabledModels }));
+
+  // Catalog-only discovery must not throw PiModelsFilteredError for an exact legacy pin.
+  const discovery = harness({
+    options: { catalogOnly: true },
+    startupModel: { provider: "antigravity-acp", id: "gemini-3.8-flash" },
+    models: catalog,
+  });
+  writeFilter(discovery.dir, ["antigravity-acp/claude-opus-5-5-high"]);
+  await discovery.session.ensureStarted();
+  expect(discovery.session.getAvailableModels().map((m) => m.id)).toEqual([
+    "antigravity-acp/claude-opus-5-5",
+  ]);
+
+  // A real PiSession with the same legacy pin starts and applies canonical + implied high.
+  const h = harness({
+    config: { model: "antigravity-acp/claude-opus-5-5-high" },
+    startupModel: { provider: "antigravity-acp", id: "gemini-3.8-flash" },
+    models: catalog,
+  });
+  writeFilter(h.dir, ["antigravity-acp/claude-opus-5-5-high"]);
+  await h.session.ensureStarted();
+  expect(h.session.getAvailableModels().map((m) => m.id)).toEqual([
+    "antigravity-acp/claude-opus-5-5",
+  ]);
+  expect(requests(h.clients[0].wire, "set_model")).toEqual([
+    expect.objectContaining({
+      type: "set_model",
+      provider: "antigravity-acp",
+      modelId: "claude-opus-5-5",
+    }),
+  ]);
+  expect(requests(h.clients[0].wire, "set_thinking_level")).toEqual([
+    expect.objectContaining({ type: "set_thinking_level", level: "high" }),
+  ]);
+  expect(h.session.getState().config).toMatchObject({
+    model: "antigravity-acp/claude-opus-5-5",
+    effort: "high",
+  });
+
+  // Preserve glob matching on canonical IDs and exact-pin semantics on variants.
+  writeFilter(h.dir, ["antigravity-acp/claude-*"]);
+  h.session.setPiConfig({});
+  expect(h.session.getAvailableModels().map((m) => m.id)).toEqual([
+    "antigravity-acp/claude-opus-5-5",
+    "antigravity-acp/claude-sonnet-5-5",
+  ]);
+
+  writeFilter(h.dir, ["claude-opus-5-5-high"]);
+  h.session.setPiConfig({});
+  expect(h.session.getAvailableModels().map((m) => m.id)).toEqual([
+    "antigravity-acp/claude-opus-5-5",
+  ]);
+
+  for (const unmatched of [["antigravity-acp/*-high"], ["other-provider/claude-opus-5-5-high"]]) {
+    writeFilter(h.dir, unmatched);
+    h.session.setPiConfig({});
+    expect(h.session.getAvailableModels()).toEqual([]);
+  }
+});
+
+it("canonicalizes legacy effort-qualified ACP /model switches without a not-in-list warning while applying implied effort", async () => {
+  const opus = {
+    provider: "antigravity-acp",
+    id: "claude-opus-5-5",
+    name: "Claude Opus 5.5",
+    reasoning: true,
+    thinkingLevelMap: {
+      off: null,
+      minimal: null,
+      low: "claude-opus-5-5-low",
+      medium: "claude-opus-5-5-medium",
+      high: "claude-opus-5-5-high",
+      xhigh: null,
+      max: null,
+    },
+  };
+  const flash = {
+    provider: "antigravity-acp",
+    id: "gemini-3.8-flash",
+    name: "Gemini 3.8 Flash",
+    reasoning: true,
+  };
+  const h = harness({
+    config: { model: "antigravity-acp/gemini-3.8-flash", effort: "low" },
+    startupModel: { provider: "antigravity-acp", id: "gemini-3.8-flash" },
+    models: [flash, opus],
+  });
+  const { ws, agent } = workspaceWithPi(
+    h,
+    {
+      modelOptions: () => [
+        {
+          id: "antigravity-acp/gemini-3.8-flash",
+          label: "Gemini 3.8 Flash",
+          backend: "pi",
+          effortLevels: ["low", "medium", "high"],
+        },
+        {
+          id: "antigravity-acp/claude-opus-5-5",
+          label: "Claude Opus 5.5",
+          backend: "pi",
+          effortLevels: ["low", "medium", "high"],
+        },
+      ],
+    },
+    "antigravity-acp/gemini-3.8-flash",
+  );
+  await h.session.ensureStarted();
+
+  await ws.sendMessage("/model antigravity-acp/claude-opus-5-5-high", agent.id);
+  const switchReply = ws.getMessages().at(-1)!.content;
+  expect(switchReply).toContain("**Claude Opus 5.5**");
+  expect(switchReply).not.toContain("not in the model list");
+  expect(switchReply).not.toContain("claude-opus-5-5-high");
+  expect(ws.getInfo().agents[0].model).toBe("antigravity-acp/claude-opus-5-5");
+  expect(h.session.getState().config).toMatchObject({
+    model: "antigravity-acp/claude-opus-5-5",
+    effort: "high",
+  });
+  await vi.waitFor(() => {
+    expect(requests(h.clients[0].wire, "set_model")).toContainEqual(
+      expect.objectContaining({ provider: "antigravity-acp", modelId: "claude-opus-5-5" }),
+    );
+    expect(requests(h.clients[0].wire, "set_thinking_level")).toContainEqual(
+      expect.objectContaining({ level: "high" }),
+    );
+  });
+
+  // Lowering effort then re-issuing the legacy -high model ID updates effort cleanly.
+  await ws.sendMessage("/effort low", agent.id);
+  await vi.waitFor(() => expect(h.session.optionsPending).toBe(false));
+  await ws.sendMessage("/model antigravity-acp/claude-opus-5-5-high", agent.id);
+  const effortReply = ws.getMessages().at(-1)!.content;
+  expect(effortReply).toContain("set to **high**");
+  expect(effortReply).not.toContain("not in the model list");
+  expect(effortReply).not.toContain("moves from Claude Opus 5.5 to");
+  expect(h.session.getState().config).toMatchObject({
+    model: "antigravity-acp/claude-opus-5-5",
+    effort: "high",
+  });
+  await vi.waitFor(() => expect(h.session.optionsPending).toBe(false));
+
+  // Re-issuing when already on canonical Opus at high reports already running.
+  await ws.sendMessage("/model antigravity-acp/claude-opus-5-5-high", agent.id);
+  expect(ws.getMessages().at(-1)!.content).toBe("**Pi** already runs on **Claude Opus 5.5**.");
 });

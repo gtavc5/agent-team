@@ -6,7 +6,7 @@ export const USAGE_VENDORS = [
     label: "Google",
     channels: [
       { id: "antigravity-acp", label: "Agy" },
-      { id: "google-ai-ultra", label: "Pi-Native" },
+      { id: "google-ai-ultra", label: "𝝿-Native" },
     ],
   },
   {
@@ -14,7 +14,7 @@ export const USAGE_VENDORS = [
     label: "OpenAI",
     channels: [
       { id: CODEX_CLI_CHANNEL, label: "Codex" },
-      { id: "openai-codex", label: "Pi-Native" },
+      { id: "openai-codex", label: "𝝿-Native" },
     ],
   },
   { id: "kimi-coding", label: "Kimi", channels: [{ id: "kimi-coding", label: "Kimi" }] },

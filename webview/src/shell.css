@@ -25,8 +25,14 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
 .report-switch {
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
   gap: 5px;
   white-space: nowrap;
+  font-size: var(--fs-meta);
+  font-weight: 400;
+  color: var(--text-secondary);
+  background: transparent;
+  border: 1px solid transparent;
   &::before {
     content: "";
     width: 6px;
@@ -39,14 +45,19 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
   &.on {
     color: var(--success);
     background: var(--success-soft);
-    border-color: color-mix(in srgb, var(--success) 42%, var(--border-strong));
+    border-color: transparent;
+    font-weight: 500;
     &::before {
       background: var(--success);
     }
   }
 }
-.ws-report-btn {
-  margin-right: 6px;
+@media (hover: hover) {
+  .report-switch:hover:not(:disabled, [aria-pressed="true"], .on) {
+    color: var(--text-primary);
+    background: var(--bg-hover);
+    border-color: transparent;
+  }
 }
 .main-panel {
   flex: 1;
@@ -172,7 +183,13 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
   }
   .chat-meta-zone .git-badge {
     font-size: 11px;
-    padding: 1px 6px;
+    padding: 0 6px;
+    line-height: 16px;
+  }
+  .chat-meta-zone .ws-report-btn {
+    min-height: 26px;
+    padding-inline: 9px;
+    border-radius: var(--radius);
   }
 }
 .agents-chip {
@@ -183,13 +200,20 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
   align-items: center;
   gap: 6px;
   min-width: 0;
+  min-height: 26px;
   max-width: min(32vw, 24rem);
-  padding: 2px 10px 2px 3px;
-  font-size: 12px;
+  padding: 2px 9px 2px 2px;
+  font-size: var(--fs-meta);
   color: var(--text-secondary);
   background: var(--bg-primary);
   border: 1px solid var(--border);
-  border-radius: 9px;
+  border-radius: var(--radius);
+  &:not(:has(.agents-chip-avatars > *)) {
+    padding-left: 9px;
+    & .agents-chip-avatars {
+      display: none;
+    }
+  }
   &[aria-pressed="true"] {
     background: var(--bg-active);
     color: var(--accent-text);
@@ -203,7 +227,8 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
 }
 .agents-chip-label {
   display: inline-flex;
-  align-items: baseline;
+  align-items: center;
+  gap: 4px;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -211,18 +236,30 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
 }
 .agents-chip-count {
   flex: 0 1 auto;
+  overflow: clip;
+}
+.agents-chip-sep {
+  flex-shrink: 0;
+  color: var(--text-muted);
+  opacity: 0.6;
 }
 .agents-chip-status {
   flex-shrink: 0;
-  max-width: calc(100% - 3px);
+  max-width: 100%;
   white-space: normal;
   text-wrap: balance;
   color: var(--text-muted);
-  margin-inline-start: 3px;
 }
 .agents-chip-avatars {
   display: flex;
   flex-shrink: 0;
+  & > .agent-avatar {
+    box-shadow: 0 0 0 1px var(--border-strong);
+  }
+  & > :not(:last-child) {
+    /* Cut a clean crescent around the next 20px avatar (-6px overlap => center at 100% + 4px) so overlapping rings stay legible on any pill tint. */
+    mask-image: radial-gradient(circle at calc(100% + 4px) 50%, transparent 11px, black 11.5px);
+  }
   & > * + * {
     margin-left: -6px;
   }
@@ -298,8 +335,9 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
 }
 .ws-branch-name {
   min-width: 0;
-  overflow: hidden;
+  overflow: clip;
   text-overflow: ellipsis;
+  line-height: 16px;
 }
 .git-badge,
 .pr-state {
@@ -312,7 +350,21 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
   color: var(--text-muted);
 }
 .git-dirty {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   color: var(--warning);
+  font-variant-numeric: tabular-nums;
+  &::before {
+    content: "";
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: currentColor;
+    flex-shrink: 0;
+    /* Align the dot to the digit's optical waist rather than the descender-weighted line box. */
+    transform: translateY(-1px);
+  }
 }
 .git-ahead {
   color: var(--accent-text);
@@ -562,10 +614,13 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
     height: var(--hit-control);
   }
   .agents-chip {
-    max-width: 58%;
-    padding: 2px 8px 2px 3px;
+    max-width: 68%;
+    padding: 2px 8px 2px 5px;
     gap: 5px;
     font-size: var(--fs-meta);
+    &:not(:has(.agents-chip-avatars > *)) {
+      padding-left: 8px;
+    }
   }
   [data-keyboard] .chat-meta-zone {
     display: none;
@@ -585,6 +640,9 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
     flex-shrink: 1;
     max-width: none;
     gap: 2px;
+    & .ws-branch-name {
+      line-height: 14px;
+    }
     & .git-badge {
       padding-inline: 2px;
     }

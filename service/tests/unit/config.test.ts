@@ -78,7 +78,6 @@ describe("loadConfig", () => {
       web_research: { enabled: "auto" },
       subagents: {
         delegation: "proactive",
-        advertise: ["scout", "worker", "reviewer", "oracle"],
       },
     });
     expect(legacy.projects).toEqual({ quota_details_in_context: false });
@@ -171,19 +170,15 @@ describe("loadConfig", () => {
     expect(() => config(`[pi.web_research]\nenabled = ${value}`)).toThrow("pi.web_research");
   });
 
-  it("reads and validates [pi.subagents]", () => {
+  it("reads and validates [pi.subagents] and ignores retired advertise entries", () => {
     expect(
-      config({ pi: { subagents: { delegation: "manual", advertise: [" scout "] } } }).pi.subagents,
+      config({ pi: { subagents: { delegation: "manual", advertise: ["scout"] } } }).pi.subagents,
     ).toEqual({
       delegation: "manual",
-      advertise: ["scout"],
     });
-    expect(config({ pi: { subagents: { advertise: [] } } }).pi.subagents.advertise).toEqual([]);
     for (const [toml, err] of [
       ['[pi]\nsubagents = "bad"\n', "pi.subagents"],
       ['[pi.subagents]\ndelegation = "auto"\n', "pi.subagents.delegation"],
-      ["[pi.subagents]\nadvertise = [123]\n", "pi.subagents.advertise.0"],
-      ['[pi.subagents]\nadvertise = [" "]\n', "pi.subagents.advertise.0"],
     ]) {
       expect(() => config(toml)).toThrow(err);
     }

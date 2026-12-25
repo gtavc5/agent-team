@@ -19,8 +19,11 @@ export function useContextTimeline(snapshot: SessionContextResponse | null, maxi
   const timelineWrapperRef = useRef<HTMLDivElement>(null);
   const isPhone = useMedia(PHONE);
   const desktopMaximized = maximized && !isPhone;
-  const [timelineViewportBox, setTimelineViewportBox] = useState({
-    scrollWidth: 0,
+  const [timelineViewportBox, setTimelineViewportBox] = useState<{
+    scrollWidth: number | null;
+    wrapperHeight: number;
+  }>({
+    scrollWidth: null,
     wrapperHeight: 0,
   });
 
@@ -32,9 +35,35 @@ export function useContextTimeline(snapshot: SessionContextResponse | null, maxi
   const steps = useMemo(() => snapshot?.timeline.steps ?? [], [snapshot?.timeline.steps]);
   latestStepsRef.current = steps;
 
+  // Measure before initial scroll so the SVG mounts at its real width and never flashes 600px.
   useLayoutEffect(() => {
     const scrollContainer = timelineScrollRef.current;
-    if (!scrollContainer) return;
+    const wrapper = desktopMaximized ? timelineWrapperRef.current : null;
+    if (!scrollContainer && !wrapper) return;
+    const measure = () => {
+      const measuredScroll = scrollContainer ? Math.round(scrollContainer.clientWidth) : 0;
+      const scrollWidth =
+        scrollContainer && (measuredScroll > 0 || typeof ResizeObserver === "undefined")
+          ? measuredScroll
+          : null;
+      const wrapperHeight = wrapper ? Math.round(wrapper.clientHeight) : 0;
+      setTimelineViewportBox((previous) =>
+        previous.scrollWidth === scrollWidth && previous.wrapperHeight === wrapperHeight
+          ? previous
+          : { scrollWidth, wrapperHeight },
+      );
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    if (scrollContainer) observer.observe(scrollContainer);
+    if (wrapper) observer.observe(wrapper);
+    return () => observer.disconnect();
+  }, [snapshot, desktopMaximized]);
+
+  useLayoutEffect(() => {
+    const scrollContainer = timelineScrollRef.current;
+    if (!scrollContainer || timelineViewportBox.scrollWidth === null) return;
     if (snapshot && !timelineInitialScrollDoneRef.current) {
       timelineInitialScrollDoneRef.current = true;
       scrollContainer.scrollLeft = scrollContainer.scrollWidth;
@@ -61,7 +90,7 @@ export function useContextTimeline(snapshot: SessionContextResponse | null, maxi
         savedScroll.left + (scrollContainer.scrollWidth - savedScroll.width);
       pendingOlderScrollRef.current = null;
     }
-  }, [steps, snapshot]);
+  }, [steps, snapshot, timelineViewportBox.scrollWidth]);
 
   useEffect(() => {
     const scrollContainer = timelineScrollRef.current;
@@ -76,27 +105,6 @@ export function useContextTimeline(snapshot: SessionContextResponse | null, maxi
     scrollContainer.addEventListener("wheel", handleWheel, { passive: false });
     return () => scrollContainer.removeEventListener("wheel", handleWheel);
   }, [snapshot]);
-
-  useLayoutEffect(() => {
-    const scrollContainer = timelineScrollRef.current;
-    const wrapper = desktopMaximized ? timelineWrapperRef.current : null;
-    if (!scrollContainer && !wrapper) return;
-    const measure = () => {
-      const scrollWidth = scrollContainer ? Math.round(scrollContainer.clientWidth) : 0;
-      const wrapperHeight = wrapper ? Math.round(wrapper.clientHeight) : 0;
-      setTimelineViewportBox((previous) =>
-        previous.scrollWidth === scrollWidth && previous.wrapperHeight === wrapperHeight
-          ? previous
-          : { scrollWidth, wrapperHeight },
-      );
-    };
-    measure();
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(measure);
-    if (scrollContainer) observer.observe(scrollContainer);
-    if (wrapper) observer.observe(wrapper);
-    return () => observer.disconnect();
-  }, [snapshot, desktopMaximized]);
 
   function scrollStepIntoView(stepNumber: number) {
     const scrollContainer = timelineScrollRef.current;

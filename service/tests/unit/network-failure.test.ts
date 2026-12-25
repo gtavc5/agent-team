@@ -156,6 +156,11 @@ describe("classifyNetworkFailure", () => {
     undefined,
     "unauthorized",
     "serverOverloaded",
+    "gatewaySpendLimitExceeded",
+    "sessionBudgetExceeded",
+    "apiKeySpendLimitExceeded",
+    "projectSpendLimitExceeded",
+    "organizationSpendLimitExceeded",
     "httpConnectionFailed",
     { httpConnectionFailed: { httpStatusCode: 401 } },
     { responseStreamDisconnected: { httpStatusCode: 429 } },
@@ -170,7 +175,12 @@ describe("classifyNetworkFailure", () => {
   });
 
   it("does not fall back to text when Codex supplied unknown or denial evidence", () => {
-    for (const codexErrorInfo of ["other", "unauthorized", "rateLimitExceeded"]) {
+    for (const codexErrorInfo of [
+      "other",
+      "unauthorized",
+      "rateLimitExceeded",
+      "gatewaySpendLimitExceeded",
+    ]) {
       expect(
         classifyNetworkFailure({
           backend: "codex",

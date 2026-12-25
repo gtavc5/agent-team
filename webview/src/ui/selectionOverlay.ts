@@ -1,4 +1,4 @@
-import { useEffect, useRef, useSyncExternalStore, type RefObject } from "react";
+import { useCallback, useEffect, useRef, useSyncExternalStore, type RefObject } from "react";
 
 export const SELECTION_OVERLAY_SELECTOR =
   ".btn-pick-toggle, .pick-shell, .box-capture-overlay, .page-box-layer, [data-box-capture-trigger]";
@@ -38,6 +38,7 @@ type ManagedPopoverEntry = {
   panel: HTMLElement;
   trigger: HTMLElement | null;
   restoreFocusOnEscape: boolean;
+  onDismiss?: () => void;
 };
 
 const openManagedPopovers: ManagedPopoverEntry[] = [];
@@ -58,14 +59,23 @@ function* liveManagedPopovers() {
   }
 }
 
+function dismissManagedEntry(entry: ManagedPopoverEntry) {
+  if (typeof entry.panel.hidePopover === "function") {
+    try {
+      entry.panel.hidePopover();
+    } catch {}
+  } else {
+    removeManagedPopover(entry.panel);
+    entry.onDismiss?.();
+  }
+}
+
 function onDocumentPointerDown(event: PointerEvent) {
   if (isSelectionOverlayTarget(event.target)) return;
   const target = event.target instanceof Node ? event.target : null;
   for (const entry of liveManagedPopovers()) {
     if (target && (entry.panel.contains(target) || entry.trigger?.contains(target))) continue;
-    try {
-      entry.panel.hidePopover?.();
-    } catch {}
+    dismissManagedEntry(entry);
   }
 }
 
@@ -77,12 +87,11 @@ function onWindowKeyDown(event: KeyboardEvent) {
   const shouldRestore =
     entry.restoreFocusOnEscape &&
     document.activeElement instanceof Node &&
-    entry.panel.contains(document.activeElement);
+    (entry.panel.contains(document.activeElement) ||
+      Boolean(entry.trigger?.contains(document.activeElement)));
   event.preventDefault();
   event.stopImmediatePropagation();
-  try {
-    entry.panel.hidePopover?.();
-  } catch {}
+  dismissManagedEntry(entry);
   if (shouldRestore) entry.trigger?.focus({ preventScroll: true });
 }
 
@@ -110,6 +119,7 @@ export function setManagedPopoverOpen(
   trigger: HTMLElement | null,
   open: boolean,
   restoreFocusOnEscape = false,
+  onDismiss?: () => void,
 ) {
   if (!panel) return;
   if (!open) {
@@ -119,12 +129,16 @@ export function setManagedPopoverOpen(
   for (const other of [...openManagedPopovers]) {
     if (other.panel === panel) continue;
     removeManagedPopover(other.panel);
-    try {
-      other.panel.hidePopover?.();
-    } catch {}
+    if (typeof other.panel.hidePopover === "function") {
+      try {
+        other.panel.hidePopover();
+      } catch {}
+    } else {
+      other.onDismiss?.();
+    }
   }
   removeManagedPopover(panel);
-  openManagedPopovers.push({ panel, trigger, restoreFocusOnEscape });
+  openManagedPopovers.push({ panel, trigger, restoreFocusOnEscape, onDismiss });
   syncManagedPopoverListeners();
   if (isSelectionOverlayActive()) promoteSelectionLayers();
 }
@@ -132,19 +146,33 @@ export function setManagedPopoverOpen(
 export function useManagedPopover(
   panelRef: RefObject<HTMLElement | null>,
   triggerRef: RefObject<HTMLElement | null>,
-  { restoreFocusOnEscape = false }: { restoreFocusOnEscape?: boolean } = {},
+  {
+    restoreFocusOnEscape = false,
+    onDismiss,
+  }: { restoreFocusOnEscape?: boolean; onDismiss?: () => void } = {},
 ) {
   const mountedPanel = useRef<HTMLElement | null>(null);
+  const dismissRef = useRef(onDismiss);
+  dismissRef.current = onDismiss;
   useEffect(() => {
     mountedPanel.current = panelRef.current;
     return () => {
       if (mountedPanel.current) removeManagedPopover(mountedPanel.current);
     };
   }, [panelRef]);
-  return (open: boolean) => {
-    mountedPanel.current = panelRef.current;
-    setManagedPopoverOpen(panelRef.current, triggerRef.current, open, restoreFocusOnEscape);
-  };
+  return useCallback(
+    (open: boolean) => {
+      mountedPanel.current = panelRef.current;
+      setManagedPopoverOpen(
+        panelRef.current,
+        triggerRef.current,
+        open,
+        restoreFocusOnEscape,
+        dismissRef.current,
+      );
+    },
+    [panelRef, restoreFocusOnEscape, triggerRef],
+  );
 }
 
 type BoxCaptureListener = () => void;

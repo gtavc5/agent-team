@@ -90,7 +90,7 @@ export function SchedulePopover({
             <span className="composer-schedule-time">
               {hasNext ? formatNextScheduleTime(nextRunAt) : schedules.length}
             </span>
-            {schedules.length > 1 && (
+            {hasNext && schedules.length > 1 && (
               <span className="composer-schedule-count">· {schedules.length}</span>
             )}
           </>

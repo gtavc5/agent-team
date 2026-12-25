@@ -84,6 +84,9 @@ export const chatCatalog = {
   enlargeDiagram: { en: "Enlarge diagram", "zh-CN": "放大图表" },
   stopButton: { en: "Stop", "zh-CN": "停止" },
   toggleResult: { en: "{action} ({size})", "zh-CN": "{action}（{size}）" },
+  hideOutput: { en: "Hide output", "zh-CN": "隐藏输出" },
+  liveOutputLabel: { en: "Live output", "zh-CN": "实时输出" },
+  toggleLiveResult: { en: "{action} ({size}, live)", "zh-CN": "{action}（{size}，实时）" },
   toggleFailedResult: { en: "{action} ({size}, failed)", "zh-CN": "{action}（{size}，已失败）" },
   agentCount: { en: "{count} agents", "zh-CN": "{count} 个代理" },
   // App shell, toasts, banners, and confirmation dialogs
@@ -425,7 +428,7 @@ export const chatCatalog = {
     en: "Could not load settings. Check your connection and try again.",
     "zh-CN": "无法加载配置。请检查连接后重试。",
   },
-  readyStatus: { en: "Ready", "zh-CN": "就绪" },
+  readyStatus: { en: "ready", "zh-CN": "就绪" },
   askAside: { en: "Ask aside", "zh-CN": "旁路提问" },
   pickModelFirst: { en: "Pick a model first", "zh-CN": "请先选择模型" },
   voiceInput: { en: "Voice input", "zh-CN": "语音输入" },

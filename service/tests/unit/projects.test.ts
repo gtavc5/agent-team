@@ -211,7 +211,8 @@ describe("project role toolsets", () => {
 
       const external = path.join(h.root, "AGENTS.md");
       fs.writeFileSync(external, "External content", { mode: 0o644 });
-      fs.linkSync(external, file);
+      const lower = path.join(path.dirname(file), "agents.md");
+      fs.linkSync(external, fs.existsSync(path.join(h.base, "PROJECTS")) ? lower : file);
       expect(() => initializePrivateStorage(yaatLayout(h.base))).not.toThrow();
       const rejected = set.instructions;
       expect(rejected).toContain(`Skipped ${file}: expected a readable, regular UTF-8 file.`);
@@ -776,7 +777,7 @@ describe("manage_session and read_session", () => {
       const s = session(worker);
       const steer = vi.fn(() => Promise.resolve(true));
       Object.assign(s, { steer, steerTurnId: "worker-turn" });
-      expect(await sendFollowUp()).toBe(
+      expect(await sendFollowUp()).toContain(
         'Sent to "w" (it is working: the message goes into its running turn).',
       );
       await vi.advanceTimersByTimeAsync(0);
@@ -935,6 +936,7 @@ describe("worker tasks held back for spacing", () => {
     async () => {
       const { reply, w1, session, registry } = await twoStarts();
       expect(reply).toContain("Its task goes out in 15 s");
+      expect(reply).toMatch(/asynchronously.*\[From session .*after your turn ends/);
       const task = w1.messages.find((m) => m.kind === "user")!;
       expect(task).toMatchObject({ status: "queued", content: "second", from: { role: "lead" } });
       const restored = Workspace.fromState(w1.getState(), registry);

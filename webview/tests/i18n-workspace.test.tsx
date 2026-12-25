@@ -222,7 +222,7 @@ describe("QuotaPanel and quota helper localization", () => {
     const codex = quotaReading(NOW - 120_000).rows[0];
     expect(quotaRowLabels([{ ...codex, provider: "native-codex" }, codex])).toEqual([
       "Codex（原生）",
-      "Codex (Pi)",
+      "Codex (𝝿)",
     ]);
     const unavailable = (provider: string, name: string, reason: QuotaRow["reason"]): QuotaRow => ({
       provider,

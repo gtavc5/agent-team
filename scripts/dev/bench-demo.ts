@@ -74,7 +74,7 @@ export async function runDemoBrowserSuite(options: DemoSuiteOptions = {}) {
   ensureWebviewBuilt(options.rebuildWebview, options.quiet);
   const suiteStarted = performance.now();
 
-  const tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "yaat-demo-e2e-")));
+  const tmpDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "yaat-demo-e2e-")));
   let server: Server | undefined;
   let port: number | undefined;
   let browser: Browser | undefined;
@@ -429,7 +429,7 @@ export async function runDemoBrowserSuite(options: DemoSuiteOptions = {}) {
     const mobileCard = agents.getByRole("region", { name: "mobile panels", exact: true });
     await visible(mobileCard);
     await mobileCard.getByRole("button", { name: "Unfold mobile panels" }).click();
-    await visible(mobileCard.locator('select[aria-label$="model"]'));
+    await visible(mobileCard.getByRole("combobox", { name: /'s model$/ }));
     await closeSidePanel();
     await hidden(panel);
     journeysVerified.push("side-panels-files-diff-agents");

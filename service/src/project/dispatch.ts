@@ -1,4 +1,4 @@
-import { catalogMatch } from "../../../shared/models";
+import { sameLogicalModel, splitAcpEffortModel } from "../../../shared/models";
 import * as os from "os";
 import * as path from "path";
 import {
@@ -10,6 +10,7 @@ import {
 import { resolveWorkspacePath } from "../repo/dirs";
 import {
   ModelSelectionError,
+  canonicalizeModelId,
   invalidExplicitModel,
   noModelsAvailable,
   projectModelCatalog,
@@ -21,7 +22,7 @@ import type { ProjectBoard } from "./board";
 import type { ProjectHost } from "./host";
 import { oneLine, projectLead, projectMembers } from "./session-view";
 import type { Project, ProjectStore } from "./store";
-import { selectablePresetNames, type StartSessionArgs } from "./domain";
+import { WORKER_REPORT_NOTICE, selectablePresetNames, type StartSessionArgs } from "./domain";
 
 // A lead asked to start everything at once must not spawn a burst of CLI
 // sessions on the user's account: worker tasks go out this far apart.
@@ -129,31 +130,55 @@ export class ProjectDispatch {
   // Lead and worker launch share catalog validation, but a worker can take
   // its explicit model from a named preset (and gets that error source).
   resolveModel(requestModel?: string, presetModel?: string) {
-    const { options, models, config, defaultModel, allExcluded } = this.modelCatalog();
+    const { options, models, config, defaultModel, configuredModel, allExcluded } =
+      this.modelCatalog();
     const explicit = requestModel ?? presetModel;
     if (projectModelDisabled(explicit, config))
       throw new Error("Model disabled for project dispatch");
-    if (explicit !== undefined && !catalogMatch(models, explicit)) {
-      throw invalidExplicitModel(
-        requestModel !== undefined ? "request.model" : "agent_presets.model",
-      );
+    let model: string | undefined;
+    if (explicit !== undefined) {
+      model = canonicalizeModelId(models, explicit);
+      if (!model) {
+        throw invalidExplicitModel(
+          requestModel !== undefined ? "request.model" : "agent_presets.model",
+        );
+      }
+      if (projectModelDisabled(model, config))
+        throw new Error("Model disabled for project dispatch");
+    } else {
+      model = defaultModel;
     }
-    const model = explicit ?? defaultModel;
     if (model === undefined) {
       if (allExcluded) throw new Error("All models disabled for project dispatch");
       const issue = this.deps.host.modelDiscoveryIssue?.();
       throw issue ? new ModelSelectionError(issue) : noModelsAvailable();
     }
     const levels = effortLevelsForModel(model, options);
-    const configuredEffort = config?.effort;
-    const defaultEffort =
-      model &&
-      model === config?.model &&
-      configuredEffort &&
-      levels?.includes(configuredEffort) !== false
-        ? configuredEffort
+    const supported = (effort: string | undefined) =>
+      effort !== undefined && levels?.includes(effort) !== false ? effort : undefined;
+    const impliedEffort =
+      explicit !== undefined && model !== explicit
+        ? supported(splitAcpEffortModel(explicit)?.effort)
         : undefined;
-    return { model, levels, defaultEffort };
+    const configuredImplied =
+      (explicit === undefined || model === configuredModel) &&
+      configuredModel !== undefined &&
+      config?.model !== undefined &&
+      configuredModel !== config.model
+        ? supported(splitAcpEffortModel(config.model)?.effort)
+        : undefined;
+    const configuredEffort =
+      configuredModel !== undefined && model === configuredModel
+        ? supported(config?.effort)
+        : undefined;
+    const presetImpliedEffort =
+      presetModel !== undefined &&
+      model !== presetModel &&
+      model === canonicalizeModelId(models, presetModel)
+        ? supported(splitAcpEffortModel(presetModel)?.effort)
+        : undefined;
+    const defaultEffort = configuredEffort ?? configuredImplied;
+    return { model, levels, defaultEffort, impliedEffort, presetImpliedEffort };
   }
 
   agentPresets(builtIn = false): AgentPreset[] {
@@ -247,8 +272,15 @@ export class ProjectDispatch {
     model: string,
     effort?: string,
   ): AgentPreset {
-    const modelMatches = presets.filter((p) => p.model === model);
-    let candidates = effort === undefined ? [] : modelMatches.filter((p) => p.effort === effort);
+    const modelMatches = presets.filter(
+      (p) => p.model !== undefined && sameLogicalModel(p.model, model),
+    );
+    let candidates =
+      effort === undefined
+        ? []
+        : modelMatches.filter(
+            (p) => (p.effort ?? splitAcpEffortModel(p.model!)?.effort) === effort,
+          );
     if (!candidates.length) candidates = modelMatches;
     if (!candidates.length) candidates = presets.filter((p) => !p.model);
     if (!candidates.length) candidates = this.agentPresets(true);
@@ -309,7 +341,10 @@ export class ProjectDispatch {
       throw new Error(
         `Ambiguous preset ${JSON.stringify(a.preset)}; ${matches.length} presets have this name`,
       );
-    const { model, levels, defaultEffort } = this.resolveModel(a.model, chosen?.model);
+    const { model, levels, defaultEffort, impliedEffort, presetImpliedEffort } = this.resolveModel(
+      a.model,
+      chosen?.model,
+    );
     if (a.effort && levels && !levels.includes(a.effort)) {
       throw new Error(
         levels.length
@@ -331,15 +366,21 @@ export class ProjectDispatch {
 
     // A named preset's effort prevails over the project default; a model
     // override with a preset does not implicitly inherit the project's effort.
+    // A legacy effort-qualified ACP model supplies its implied effort when no
+    // higher-precedence explicit effort is set.
+    const presetEffort =
+      chosen?.effort !== undefined && levels?.includes(chosen.effort) ? chosen.effort : undefined;
     let effort: string | undefined;
     if (a.effort != null) {
       effort = a.effort;
-    } else {
-      if (chosen?.effort !== undefined) {
-        if (levels?.includes(chosen.effort)) effort = chosen.effort;
-      } else if (!chosen || a.model === undefined) {
-        effort = defaultEffort;
-      }
+    } else if (presetEffort !== undefined) {
+      effort = presetEffort;
+    } else if (impliedEffort !== undefined) {
+      effort = impliedEffort;
+    } else if (presetImpliedEffort !== undefined) {
+      effort = presetImpliedEffort;
+    } else if (chosen?.effort === undefined && (!chosen || a.model === undefined)) {
+      effort = defaultEffort;
     }
     const preset = chosen ?? this.workerPreset(projectId, presets, model, effort);
     const w = this.deps.host.createWorkspace(a.title, cwd, {
@@ -366,9 +407,9 @@ export class ProjectDispatch {
     }
     const { delay } = this.deliverFromLead(projectId, w, a.task);
     const started = `Started session ${w.id} ("${a.title}") in ${cwd} on ${model}.`;
-    return delay === 0
-      ? started
-      : `${started} Its task goes out in ${Math.ceil(delay / 1000)} s: starts are spaced out.`;
+    const spacing =
+      delay > 0 ? ` Its task goes out in ${Math.ceil(delay / 1000)} s: starts are spaced out.` : "";
+    return `${started}${spacing} ${WORKER_REPORT_NOTICE}`;
   }
 
   messageSession(projectId: string, sessionId: string, text: string): string {
@@ -380,7 +421,7 @@ export class ProjectDispatch {
     // A queued follow-up clears “Your turn” before the agent starts its next turn.
     if (outcome === "queued") this.deps.onQueuedMessage(w);
     if (delay > 0) {
-      return `Sent to "${w.name}"; it goes out in ${Math.ceil(delay / 1000)} s: starts are spaced out.`;
+      return `Sent to "${w.name}"; it goes out in ${Math.ceil(delay / 1000)} s: starts are spaced out. ${WORKER_REPORT_NOTICE}`;
     }
     const note =
       outcome === "queued"
@@ -388,7 +429,7 @@ export class ProjectDispatch {
         : outcome === "steered"
           ? " (it is working: the message goes into its running turn)"
           : "";
-    return `Sent to "${w.name}"${note}.`;
+    return `Sent to "${w.name}"${note}. ${WORKER_REPORT_NOTICE}`;
   }
 
   stopSession(projectId: string, sessionId: string): string {

@@ -47,6 +47,7 @@ export function SidePanel({
   flush,
   actions,
   inert,
+  focusKey,
   children,
 }: {
   title: string;
@@ -65,11 +66,20 @@ export function SidePanel({
   flush?: boolean;
   actions?: ReactNode;
   inert?: boolean;
+  focusKey?: string;
   children: ReactNode;
 }) {
   const t = usePanelT();
   const drag = useRef<{ x: number; w: number; max: number } | null>(null);
   const self = useRef<HTMLElement>(null);
+  const inertRef = useRef(inert);
+  inertRef.current = inert;
+  const setResizeY = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.currentTarget.style.setProperty(
+      "--resize-y",
+      `${e.clientY - e.currentTarget.getBoundingClientRect().top}px`,
+    );
+  };
   useExitMotion(self, exitPanel);
   const [canDock, setCanDock] = useState(true);
   // The shell already accounts for the rail, sidebar and safe areas.
@@ -84,8 +94,11 @@ export function SidePanel({
   }, [onPin]);
   const docked = pinned && canDock;
   const pinLabel = canDock ? t("panelPinTitle") : t("panelPinTooNarrowTitle");
-  // Focus moves in, so Escape closes the panel just opened.
-  useEffect(() => self.current?.focus({ preventScroll: true }), []);
+  // Focus moves in on open and shared-shell tab switches so Escape closes the active panel.
+  // Read `inert` via ref so closing RawTextPanel keeps its explicit focus restoration.
+  useEffect(() => {
+    if (!inertRef.current) self.current?.focus({ preventScroll: true });
+  }, [focusKey]);
   return (
     <>
       {!inert && (
@@ -110,8 +123,10 @@ export function SidePanel({
             className="side-panel-resize"
             title={t("panelResizeTitle")}
             onDoubleClick={() => onWidth(null)}
+            onPointerEnter={setResizeY}
             onPointerDown={(e) => {
               if (e.button !== 0) return;
+              setResizeY(e);
               e.currentTarget.setPointerCapture?.(e.pointerId);
               const panel = self.current!;
               const rect = panel.getBoundingClientRect();
@@ -122,6 +137,7 @@ export function SidePanel({
               };
             }}
             onPointerMove={(e) => {
+              setResizeY(e);
               if (!drag.current || !(e.buttons & 1)) return;
               const next = drag.current.w + drag.current.x - e.clientX;
               onWidth(Math.round(Math.min(drag.current.max, Math.max(PANEL_MIN_WIDTH, next))));

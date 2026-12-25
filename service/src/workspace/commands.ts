@@ -1,4 +1,4 @@
-import { sharedGeminiSlug } from "../../../shared/models";
+import { sharedGeminiSlug, splitAcpEffortModel } from "../../../shared/models";
 import { isChineseLanguage } from "../config/i18n";
 import {
   MODEL_OPTIONS,
@@ -11,6 +11,7 @@ import {
 } from "../config/presets";
 import { clampGeminiEffort } from "../quota/gemini-pools";
 import { CODEX_COMPACT_ARGS_ERROR, hasCompactArguments } from "../session/handle";
+import { canonicalizeModelId } from "../session/model-selection";
 import type {
   CommandInfo,
   ContextUsage,
@@ -242,9 +243,19 @@ export function handleModelCommand(
         : "Use `/model <id>` to switch; the conversation carries over.",
     ].join("\n");
   }
-  const next = arg;
-  if (next === current && (pending || unconfirmed)) return selection;
-  if (next === current) {
+  const raw = arg;
+  const legacy = splitAcpEffortModel(raw);
+  const canonical = legacy
+    ? canonicalizeModelId(
+        catalog.map((m) => m.id),
+        raw,
+      )
+    : undefined;
+  const next = canonical ?? raw;
+  const impliedEffort = canonical && canonical !== raw ? legacy?.effort : undefined;
+  const sameModel = next === current;
+  if (sameModel && (!impliedEffort || impliedEffort === state.config.effort)) {
+    if (pending || unconfirmed) return selection;
     return zh
       ? `**${name}** 当前已在使用 **${label(current)}**。`
       : `**${name}** already runs on **${label(current)}**.`;
@@ -281,11 +292,13 @@ export function handleModelCommand(
   const effort = state.config.effort;
   const fallback = target?.effort ?? target?.defaultEffort ?? defaultEffortForModel(next);
   const keep =
-    effort && declared?.includes(effort)
-      ? effort
-      : fallback && declared?.includes(fallback) !== false
-        ? fallback
-        : undefined;
+    impliedEffort && declared?.includes(impliedEffort) !== false
+      ? impliedEffort
+      : effort && declared?.includes(effort)
+        ? effort
+        : fallback && declared?.includes(fallback) !== false
+          ? fallback
+          : undefined;
   const fast = Boolean(state.config.fast) && supportsFastMode(next);
   const selected = ctx.selectGeminiModel(next);
   const physical = selected?.model ?? next;
@@ -311,6 +324,15 @@ export function handleModelCommand(
   agent.info.model = next;
   ctx.onModelChanged(agent);
   ctx.notifyAgentUpdated(agent);
+  if (sameModel) {
+    const appliedEffort = physicalEffort ?? keep;
+    if (appliedEffort && appliedEffort !== effort) {
+      return `Effort for **${name}** set to **${appliedEffort}**${effort ? ` (was ${effort})` : ""}. ${appliesWhen(agent, ctx.agentState(agent))}`;
+    }
+    return pending || unconfirmed
+      ? selection
+      : `**${name}** already runs on **${label(current)}**.`;
+  }
   const known = choices.some((m) => m.id === next);
   const applies = appliesWhen(agent, ctx.agentState(agent), zh);
   if (zh) {
@@ -460,7 +482,6 @@ export function appliesWhen(agent: AgentEntry, state: RunState, zh = false): str
   }
   return zh ? "从下一条消息开始生效。" : "Applies from the next message.";
 }
-
 
 export function formatUsageInfo(data: Record<string, unknown>, zh = false): string {
   const lines: string[] = [zh ? "## 会话用量" : "## Session Usage"];

@@ -1,7 +1,9 @@
+import { samePathOrId, relativeUnder } from "../storage/path-identity";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import * as states from "../../../shared/subagent-status";
+import { normalizeSubagentModel } from "../../../shared/models";
 const isLive = states.isOutstandingSubagentStatus;
 type Status = states.SubagentStatus;
 import type { SessionState, StreamEvent, SubAgentInfo } from "./types";
@@ -26,9 +28,10 @@ type Seed = {
   context?: ReturnType<typeof childContext>;
 };
 
-function launchSeeds(args: Row): Map<string, Seed> {
+function launchSeeds(args: Row, toolName?: string): Map<string, Seed> {
   const seeds = new Map<string, Seed>();
-  const context = childContext(args.context);
+  const opts = row(args.options);
+  const context = childContext(args.context, opts.context);
   if (context) seeds.set("", { context }); // Custom workflow keys are unknown at launch.
   const set = (id: string, data: Row) =>
     seeds.set(id, {
@@ -38,7 +41,7 @@ function launchSeeds(args: Row): Map<string, Seed> {
       context: childContext(context, data.context),
     });
   const tasks = rows(args.workflow === "parallel" ? row(args.args).tasks : args.tasks);
-  const chain = rows(args.chain);
+  const chain = rows(args.chain ?? opts.chain);
   let index = 0;
   const child = (key: string, data: Row) => {
     set(key, data);
@@ -51,7 +54,13 @@ function launchSeeds(args: Row): Map<string, Seed> {
       if (parallel.length) parallel.forEach((task, j) => child(`step-${i + 1}-${j + 1}`, task));
       else child(`step-${i + 1}`, step);
     });
-  else if (!args.workflow && human(args.agent)) set("step:0", args);
+  else if (
+    toolName !== "subagent_workflow" &&
+    toolName !== "subagent_resume" &&
+    !args.workflow &&
+    human(args.agent)
+  )
+    set("step:0", args);
   return seeds;
 }
 
@@ -129,15 +138,19 @@ export class PiSubagents {
     for (const { runId, asyncDir } of targets) this.runs.set(runId, { asyncDir, restored: true });
   }
 
-  start(callId: string, args: Row) {
-    if (args.action != null && args.action !== "resume") {
+  start(callId: string, args: Row, toolName?: string) {
+    if (toolName === "subagent_workflow" && args.validate === true) {
+      this.calls.set(callId, "ignore");
+      return;
+    }
+    if ((!toolName || toolName === "subagent") && args.action != null && args.action !== "resume") {
       this.calls.set(callId, "ignore");
       return;
     }
     const foreground =
       args.async === false || args.foregroundOnly === true || args.clarify === true;
     this.calls.set(callId, foreground ? "foreground" : "launch");
-    const seeds = launchSeeds(args);
+    const seeds = launchSeeds(args, toolName);
     if (seeds.size) this.seeds.set(callId, seeds);
   }
 
@@ -149,7 +162,7 @@ export class PiSubagents {
       asyncDir: started.asyncDir,
       callId,
       seeds,
-      observedDisk: prev?.asyncDir === started.asyncDir && prev.observedDisk,
+      observedDisk: prev && samePathOrId(prev.asyncDir, started.asyncDir) && prev.observedDisk,
     });
     if (started.toolCallId) this.calls.delete(started.toolCallId);
   }
@@ -254,7 +267,9 @@ export class PiSubagents {
       childContext(seed?.context, data.context, data.resolvedContext),
     );
 
+    // Structured snapshot nodes carry an activity object; fleet/workflow rows may carry a display string.
     const activity = row(data.activity),
+      activityText = text(data.activity),
       usage = row(data.usage);
     // Status and JSONL can be published in either order. Both counters are cumulative.
     const complete = (progress: Row) =>
@@ -281,6 +296,10 @@ export class PiSubagents {
     const elapsed = duration ?? previous?.usage?.durationMs;
     const provisional = !output || output.startsWith("Transcript tail:\n");
     const parsedModel = splitModelThinking(text(data.model) ?? previous?.model);
+    const normalizedModel = normalizeSubagentModel(
+      parsedModel.model,
+      text(data.thinking) ?? parsedModel.effort,
+    );
 
     const info: SubAgentInfo = {
       ...previous,
@@ -289,12 +308,12 @@ export class PiSubagents {
       description:
         label ?? sessionName ?? seed?.label ?? agentType ?? previous?.description ?? "Subagent",
       prompt: seed?.task ?? human(data.task) ?? previous?.prompt,
-      model: parsedModel.model,
-      effort: text(data.thinking) ?? parsedModel.effort ?? previous?.effort,
+      model: normalizedModel.model,
+      effort: normalizedModel.effort ?? previous?.effort,
       lastTool:
         trace?.lastTool ?? text(activity.currentTool ?? data.currentTool) ?? previous?.lastTool,
       summary: live
-        ? (text(data.progressText) ?? text(data.summary) ?? previous?.summary)
+        ? (text(data.progressText) ?? text(data.summary) ?? activityText ?? previous?.summary)
         : ((provisional ? trace?.finalText : output) ??
           output ??
           text(data.summary) ??
@@ -363,7 +382,7 @@ export class PiSubagents {
     const details = row(value);
     if (details.mode === "management") return;
 
-    const run = text(details.runId) ?? callId;
+    const run = text(details.runId) ?? text(details.asyncId) ?? callId;
     const asyncDir = text(details.asyncDir);
     if (asyncDir) {
       const prev = this.runs.get(run);
@@ -372,7 +391,7 @@ export class PiSubagents {
         asyncDir,
         callId: prev?.callId ?? callId,
         seeds: prev?.seeds ?? seeds,
-        observedDisk: prev?.asyncDir === asyncDir && prev.observedDisk,
+        observedDisk: prev && samePathOrId(prev.asyncDir, asyncDir) && prev.observedDisk,
       });
       return void this.refresh();
     }
@@ -760,7 +779,7 @@ function ownedStatus(dir: string, id: string, owner: string | null) {
   const status = row(JSON.parse(bytes.toString()));
   if (typeof status.sessionId !== "string" || typeof status.runId !== "string")
     throw new Error("Missing async run identity");
-  if (!owner || status.sessionId !== owner || status.runId !== id)
+  if (!owner || !samePathOrId(status.sessionId, owner) || status.runId !== id)
     throw new AsyncOwnerMismatch("Async run owner mismatch");
   return status;
 }
@@ -844,15 +863,16 @@ function runnerExited(pid: unknown) {
 function artifact(dir: string, name: unknown): string | undefined {
   if (typeof name !== "string") return;
   return optional(() => {
-    const root = fs.realpathSync(dir);
+    const root = fs.realpathSync.native(dir);
     const candidate = path.resolve(root, name);
-    if (!candidate.startsWith(root + path.sep)) return;
+    const relative = relativeUnder(root, candidate);
+    if (!relative) return;
     let cur = root;
-    for (const seg of path.relative(root, candidate).split(path.sep)) {
+    for (const seg of relative.split(path.sep)) {
       cur = path.join(cur, seg);
       if (fs.lstatSync(cur).isSymbolicLink()) return;
     }
-    const { bytes, truncated } = readBounded(candidate, 120 * 1024);
+    const { bytes, truncated } = readBounded(cur, 120 * 1024);
     return bytes.toString() + (truncated ? "\n[output truncated]" : "");
   });
 }

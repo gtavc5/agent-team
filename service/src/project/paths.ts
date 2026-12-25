@@ -1,3 +1,4 @@
+import { canonicalPath, diskSpelling, realPathNear, relativeUnder } from "../storage/path-identity";
 import { execFile } from "child_process";
 import * as fs from "fs";
 import * as os from "os";
@@ -31,22 +32,34 @@ export function resolveProjectPath(
           : null;
   if (!abs) return null;
   const bases = root ? [root, notesDir] : [notesDir];
-  const reals = bases.map(realOr);
-  const base = [...bases, ...reals].find((b) => within(b, abs));
-  const real = base && realNear(base, abs);
-  return real && reals.some((b) => within(b, real)) ? abs : null;
+  const reals = bases.flatMap((base) => {
+    try {
+      return [realPathNear(base)];
+    } catch {
+      return [];
+    }
+  });
+  if (![...bases, ...reals].some((b) => relativeUnder(b, abs) !== undefined)) return null;
+  try {
+    const real = realPathNear(abs);
+    return reals.some((b) => relativeUnder(b, real) !== undefined) ? diskSpelling(abs) : null;
+  } catch {
+    return null;
+  }
 }
 
 // How the board writes a path inside the project, read back by
 // resolveProjectPath to the same file.
 export function boardRef(abs: string, root: string | null, notesDir: string): string {
-  for (const notes of [notesDir, realOr(notesDir)]) {
-    if (within(notes, abs))
-      return path.join("notes", path.relative(notes, abs)).split(path.sep).join("/");
+  abs = diskSpelling(abs);
+  for (const notes of [diskSpelling(notesDir), canonicalPath(notesDir)]) {
+    const relative = relativeUnder(notes, abs);
+    if (relative !== undefined) return path.join("notes", relative).split(path.sep).join("/");
   }
-  for (const repo of root ? [root, realOr(root)] : []) {
-    if (!within(repo, abs)) continue;
-    const rel = path.relative(repo, abs).split(path.sep).join("/") || ".";
+  for (const repo of root ? [diskSpelling(root), canonicalPath(root)] : []) {
+    const relative = relativeUnder(repo, abs);
+    if (relative === undefined) continue;
+    const rel = relative.split(path.sep).join("/") || ".";
     return /^(notes|~)(\/|$)/.test(rel) ? `./${rel}` : rel;
   }
   return abs;
@@ -71,25 +84,42 @@ export async function findBySuffix(
   if (!p || p.length > MAX_PATH || /^(notes|\.\.|~)(\/|$)/.test(t) || path.isAbsolute(p)) return [];
   // Matches by the path they would have, many files of one folder one match.
   const found = new Map<string, string>();
+  // Text matching only shortlists candidates. The filesystem must agree
+  // before accepting any spelling that differs from the Git index.
+  const suffix = new RegExp(`/(?=${p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:/|$))`, "gi");
   const look = (base: string, board: (rel: string) => string, files: string[]) => {
     for (const f of files) {
-      for (let at = `/${f}`.indexOf(`/${p}`); at >= 0; at = `/${f}`.indexOf(`/${p}`, at + 1)) {
+      for (const { index: at } of `/${f}`.matchAll(suffix)) {
         const end = at + p.length;
-        if (end !== f.length && f[end] !== "/") continue;
         const ref = board(f.slice(0, end));
         if (found.has(ref)) continue;
+        if (f.slice(at, end) !== p) {
+          const alias = path.join(base, f.slice(0, at), p);
+          if (
+            !fs.existsSync(alias) ||
+            diskSpelling(alias) !== diskSpelling(path.join(base, f.slice(0, end)))
+          )
+            continue;
+        }
         found.set(ref, path.join(base, f.slice(0, end)));
         if (found.size > limit) return;
       }
     }
   };
   const inRepo = (rel: string) => (/^(notes|~)(\/|$)/.test(rel) ? `./${rel}` : rel);
-  if (root) look(root, inRepo, await repoFiles(root));
-  if (found.size <= limit) look(notesDir, (rel) => `notes/${rel}`, listFiles(notesDir));
-  return [...found]
-    .filter(([ref, abs]) => fs.existsSync(abs) && resolveProjectPath(ref, root, notesDir) === abs)
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([ref, abs]) => ({ ref, abs }));
+  if (root) {
+    const repo = diskSpelling(root);
+    look(repo, inRepo, await repoFiles(repo));
+  }
+  if (found.size <= limit)
+    look(diskSpelling(notesDir), (rel) => `notes/${rel}`, listFiles(notesDir));
+  const matches = new Map<string, string>();
+  for (const [ref, candidate] of found) {
+    if (!fs.existsSync(candidate)) continue;
+    const abs = resolveProjectPath(ref, root, notesDir);
+    if (abs && abs === diskSpelling(candidate)) matches.set(boardRef(abs, root, notesDir), abs);
+  }
+  return [...matches].sort(([a], [b]) => a.localeCompare(b)).map(([ref, abs]) => ({ ref, abs }));
 }
 
 const listed = new Map<string, { at: number; files: Promise<string[]> }>();
@@ -133,59 +163,12 @@ function listFiles(dir: string, rel = ""): string[] {
   });
 }
 
-function within(dir: string, p: string): boolean {
-  const r = path.relative(dir, p);
-  return r === "" || (r !== ".." && !r.startsWith(`..${path.sep}`) && !path.isAbsolute(r));
-}
-
-function realOr(p: string): string {
-  try {
-    return fs.realpathSync(p);
-  } catch {
-    return p;
-  }
-}
-
-// The real path of `abs`, inside `base`: walked down one lstat a segment,
-// so that a file not there yet still cannot be reached through a symlink
-// out of the repository. Null past a symlink to nowhere, which may come to
-// point anywhere.
-function realNear(base: string, abs: string): string | null {
-  let cur = realOr(base);
-  const rest = path.relative(base, abs).split(path.sep).filter(Boolean);
-  for (let i = 0; i < rest.length; i++) {
-    const next = path.join(cur, rest[i]);
-    let link: boolean;
-    try {
-      link = fs.lstatSync(next).isSymbolicLink();
-    } catch {
-      return path.join(next, ...rest.slice(i + 1));
-    }
-    if (!link) cur = next;
-    else {
-      try {
-        cur = fs.realpathSync(next);
-      } catch {
-        return null;
-      }
-    }
-  }
-  return cur;
-}
-
-export function containsFolder(parent: string, child: string): boolean {
-  return (
-    child === parent ||
-    child.startsWith(parent.endsWith(path.sep) ? parent : `${parent}${path.sep}`)
-  );
-}
-
-export function canonicalPath(dir: string): string {
-  try {
-    return fs.realpathSync.native(dir);
-  } catch {
-    return path.resolve(dir);
-  }
+export function inFolders(roots: string[]) {
+  const parents = roots.map(canonicalPath);
+  return (child: string) => {
+    const dir = canonicalPath(child);
+    return parents.some((parent) => relativeUnder(parent, dir) !== undefined);
+  };
 }
 
 export function sameRoot(a: string | null, b: string): boolean {

@@ -192,12 +192,20 @@ export function useWorkspacePanels({
     onWidth: setFilesWidth,
   };
 
+  const panelOpen = openPanel !== null;
+  const wasPanelOpenRef = useRef(false);
+  const panelAnimateWidth = panelOpen && wasPanelOpenRef.current;
+  useEffect(() => {
+    wasPanelOpenRef.current = panelOpen;
+  }, [panelOpen]);
+
   const panelStyle = {
     "--panel-target":
       openPanel === "agents" ? panelWidth("list", listWidth) : panelWidth("wide", filesWidth),
   } as CSSProperties;
   return {
     panelStyle,
+    panelAnimateWidth,
     openPanel,
     activeRawView,
     openRawView,

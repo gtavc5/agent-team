@@ -661,7 +661,9 @@ export const ChatComposer = memo(function ChatComposer({
               onClick={() => applyCommand(cmd.name)}
             >
               <span className="command-name">/{cmd.name}</span>
-              {cmd.source && <span className="command-source">{cmd.source}</span>}
+              {cmd.source && (
+                <span className="command-source">{cmd.source === "pi" ? "𝝿" : cmd.source}</span>
+              )}
               {cmd.argumentHint && <span className="command-hint">{cmd.argumentHint}</span>}
               <span className="command-desc">{cmd.description}</span>
             </div>

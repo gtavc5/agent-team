@@ -21,6 +21,7 @@ import {
   emptyTimeline,
   emptyTiming,
   finiteNumber,
+  formatToolLabel,
   inferContextWindow,
   isAbsentOrRejectedPathError,
   isAcpAssistantMessage,
@@ -29,12 +30,15 @@ import {
   nonNegativeNumber,
   parseTimestampMs,
   PI_CATEGORY_NAMES,
+  resolveDisplayChannel,
   safeJsonStringify,
   safeNonNegativeInt,
   scanCompleteLines,
   shortToolTag,
   sliceTimelineSteps,
+  stripOlderToolPreviews,
   summarizeOneLine,
+  summarizeToolArgs,
   unionIntervalMs,
   type ByteBudget,
   type JsonRecord,
@@ -640,11 +644,13 @@ function walkActivePath(activePath: SessionEntry[]) {
         const toolCallBlocks = blocks.filter((block) => block.type === "toolCall");
         const firstToolCall = toolCallBlocks[0];
         const toolName = firstToolCall ? nonEmptyString(firstToolCall.name) : null;
-        const firstToolArgs = firstToolCall ? safeJsonStringify(firstToolCall.arguments) : "";
+        const firstToolSummary = firstToolCall ? summarizeToolArgs(firstToolCall.arguments) : null;
         let toolSummary = "";
         if (firstToolCall) {
           const extraSuffix = toolCallBlocks.length > 1 ? ` +${toolCallBlocks.length - 1}` : "";
-          const label = `${toolName ?? "tool"}${firstToolArgs && firstToolArgs !== "{}" ? ` ${firstToolArgs}` : ""}${extraSuffix}`;
+          const label = firstToolSummary
+            ? `${toolName ?? "tool"} ${firstToolSummary}${extraSuffix}`
+            : `${toolName ?? "tool"}${extraSuffix}`;
           toolSummary = summarizeOneLine(label);
         }
 
@@ -1095,6 +1101,7 @@ function buildContextItems(
   }
 
   const items: BuiltContextItem[] = [];
+  const toolCallSummaries = new Map<string, string>();
   const pushItem = (draft: ContextItemDraft) => {
     if (requestedId && draft.id !== requestedId) return;
     const { body, previewSource, language, ...rest } = draft;
@@ -1208,11 +1215,21 @@ function buildContextItems(
   }
 
   for (const projectedEntry of projection.entries) {
+    const rawMessages = projectedEntry.messages.map(asRecord);
+    for (const message of rawMessages) {
+      if (message.role !== "assistant") continue;
+      for (const block of contentBlocksOf(message.content)) {
+        if (block.type !== "toolCall") continue;
+        const callId = nonEmptyString(block.id);
+        const argSummary = summarizeToolArgs(block.arguments, 80);
+        if (callId && argSummary) toolCallSummaries.set(callId, argSummary);
+      }
+    }
     const id = boundedItemId("entry:", projectedEntry.sourceEntry.id);
     if (requestedId && id !== requestedId) continue;
-    const visibleMessages = projectedEntry.messages
-      .map(asRecord)
-      .filter((message) => !(message.role === "bashExecution" && message.excludeFromContext));
+    const visibleMessages = rawMessages.filter(
+      (message) => !(message.role === "bashExecution" && message.excludeFromContext),
+    );
     const entryMessages = visibleMessages.some((message) => message.role !== "system")
       ? visibleMessages.filter((message) => message.role !== "system")
       : visibleMessages;
@@ -1249,12 +1266,8 @@ function buildContextItems(
       const thinkingBlock = primaryBlocks.find((block) => block.type === "thinking");
       if (toolCallBlock) {
         const toolName = nonEmptyString(toolCallBlock.name) ?? "tool";
-        const serializedArgs = safeJsonStringify(toolCallBlock.arguments);
         tag = shortToolTag(toolName);
-        label = summarizeOneLine(
-          serializedArgs && serializedArgs !== "{}" ? `${toolName} ${serializedArgs}` : toolName,
-          80,
-        );
+        label = formatToolLabel(tag, toolName, toolCallBlock.arguments, toolName, 80);
       } else if (primaryBlocks.some((block) => isTextBlock(block) && block.text.trim())) {
         tag = "reply";
         label = summarizeOneLine(primaryPreview, 80) || "Assistant reply";
@@ -1271,8 +1284,13 @@ function buildContextItems(
       }
     } else if (primaryMessage.role === "toolResult") {
       const toolName = nonEmptyString(primaryMessage.toolName);
+      const toolCallId = nonEmptyString(primaryMessage.toolCallId);
       tag = shortToolTag(toolName ?? "tool");
-      label = toolName ?? "Tool result";
+      label =
+        (toolCallId ? toolCallSummaries.get(toolCallId) : undefined) ||
+        summarizeOneLine(primaryPreview, 80) ||
+        toolName ||
+        "Tool result";
     } else if (primaryMessage.role === "bashExecution") {
       tag = "bash";
       label = summarizeOneLine(nonEmptyString(primaryMessage.command) ?? "", 80) || "Bash command";
@@ -1714,6 +1732,9 @@ export function readPiContext(options: PiContextReadOptions): PiContextResult {
           if (group.id !== "system" && group.id !== "schema") {
             group.recorded = group.items.length > 0;
           }
+          if (group.id === "tool") {
+            group.items = stripOlderToolPreviews(group.items);
+          }
         }
         const estimatedTotalTokens = orderedCategories.reduce(
           (sum, group) => sum + group.estimatedTokens,
@@ -1737,14 +1758,21 @@ export function readPiContext(options: PiContextReadOptions): PiContextResult {
     }
   }
 
-  const model = nonEmptyString(options.model) ?? steps.at(-1)?.model ?? null;
+  const lastStep = steps.at(-1);
+  const configuredModel = nonEmptyString(options.model);
+  const model = configuredModel ?? lastStep?.model ?? null;
+  const channel = resolveDisplayChannel(
+    configuredModel,
+    lastStep?.model ?? null,
+    walk.lastProvider,
+  );
   return {
     status: "ok",
     sessionKey: effectiveSessionId,
     logicalSessionKey: effectiveSessionId,
     partial,
     model,
-    channel: walk.lastProvider,
+    channel,
     contextWindow: inferContextWindow(model, options.contextWindow),
     summary: walk.summary,
     timing,
@@ -1793,5 +1821,6 @@ export function readPiContextItem(options: {
     matched.content,
     matched.truncated,
     matched,
+    matched.preview,
   );
 }

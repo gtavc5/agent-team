@@ -1,15 +1,16 @@
 import { useState, useRef, useEffect, useMemo, useId } from "react";
-import { catalogMatch } from "../../../shared/models";
+import { catalogMatch, splitAcpEffortModel } from "../../../shared/models";
 import type { TelemetryAction, TelemetryConfirmation } from "../../../shared/telemetry";
 import { recordTelemetry } from "../ui/telemetry";
 import { useWorkspaceT } from "../ui/i18n/workspace";
 import { EffortSelect, effortOf } from "./EffortSelect";
+import { ModelSelect } from "./ModelSelect";
 import type { AgentPreset, CodexAuthState, ModelOption, HostInfo } from "../domain/client";
 import { isImageAvatar } from "./avatar";
 import { DialogFrame } from "./DialogFrame";
 import { copyText } from "../ui/clipboard";
 
-import { CODEX_SETUP_VALUE, isCodexSetup, needsCodexSetup, usableModels } from "./models";
+import { dedupeLogicalModels, isCodexSetup, needsCodexSetup, usableModels } from "./models";
 export const CODEX_LOGIN_COMMAND = "npx codex login";
 
 // Small modal confirmation used for destructive actions (purging archived
@@ -104,11 +105,6 @@ function FormActions({
   );
 }
 
-const BACKEND_GROUPS: Array<[ModelOption["backend"], string]> = [
-  ["pi", "Pi"],
-  ["codex", "Codex"],
-];
-
 function defaultAddSelection(
   selectableModels: ModelOption[],
   preset: AgentPreset | undefined,
@@ -121,11 +117,14 @@ function defaultAddSelection(
       preset.model,
     );
   const model = available ?? fallback;
+  const requestedEffort =
+    preset?.effort ??
+    (preset?.model && available ? splitAcpEffortModel(preset.model)?.effort : undefined);
   const effort =
     (!preset?.model || available) &&
-    preset?.effort &&
-    effortOf(selectableModels, model).levels.includes(preset.effort)
-      ? preset.effort
+    requestedEffort &&
+    effortOf(selectableModels, model).levels.includes(requestedEffort)
+      ? requestedEffort
       : "";
   return { model, effort };
 }
@@ -149,7 +148,10 @@ export function AddAgentDialog({
 }) {
   const tr = useWorkspaceT();
   const showCodexHint = needsCodexSetup(codexAuth);
-  const selectableModels = useMemo(() => usableModels(models, codexAuth), [codexAuth, models]);
+  const selectableModels = useMemo(
+    () => dedupeLogicalModels(usableModels(models, codexAuth)),
+    [codexAuth, models],
+  );
 
   const [selectedPreset, setSelectedPreset] = useState(0);
   const initial = defaultAddSelection(selectableModels, presets[0], selectableModels[0]?.id ?? "");
@@ -160,6 +162,17 @@ export function AddAgentDialog({
   // Re-check), pick a valid model if nothing usable was selected yet.
   useEffect(() => {
     if (model && selectableModels.some((m) => m.id === model)) return;
+    const matched = model
+      ? catalogMatch(
+          selectableModels.map((m) => m.id),
+          model,
+        )
+      : undefined;
+    if (matched) {
+      setModel(matched);
+      setEffort((prev) => (effortOf(selectableModels, matched).levels.includes(prev) ? prev : ""));
+      return;
+    }
     const next = defaultAddSelection(
       selectableModels,
       presets[selectedPreset],
@@ -258,37 +271,16 @@ export function AddAgentDialog({
         <label className="dialog-field-label" htmlFor="add-agent-model">
           {tr("modelLabel")}
         </label>
-        <select id="add-agent-model" value={model} onChange={(e) => chooseModel(e.target.value)}>
-          {selectableModels.length === 0 && (
-            <option value="" disabled>
-              {tr("noModelsAvailable")}
-            </option>
-          )}
-          {BACKEND_GROUPS.map(([backend, label]) => {
-            const group = selectableModels.filter((m) => m.backend === backend);
-            if (group.length > 0) {
-              return (
-                <optgroup key={backend} label={label}>
-                  {group.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.label}
-                    </option>
-                  ))}
-                </optgroup>
-              );
-            }
-            if (backend === "codex" && showCodexHint) {
-              return (
-                <optgroup key={backend} label={label}>
-                  <option value={CODEX_SETUP_VALUE} className="codex-unauth-option">
-                    {tr("codexNotSignedIn")}
-                  </option>
-                </optgroup>
-              );
-            }
-            return null;
-          })}
-        </select>
+        <ModelSelect
+          id="add-agent-model"
+          variant="dialog"
+          models={selectableModels}
+          value={model}
+          showCodexSetup={showCodexHint}
+          codexSetupLabel={tr("codexNotSignedIn")}
+          emptyLabel={tr("noModelsAvailable")}
+          onChange={chooseModel}
+        />
         {showCodexHint && onOpenCodexSetup && (
           <button type="button" className="codex-auth-hint" onClick={onOpenCodexSetup}>
             {tr("signInToCodexEllipsis")}

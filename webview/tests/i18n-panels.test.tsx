@@ -254,7 +254,7 @@ describe("AgentsPanel and SessionTasks localization", () => {
     expect(activeCard.getByText("3 处更改")).toBeTruthy();
     expect(activeCard.getByLabelText("+ 代理")).toBeTruthy();
     expect(activeCard.getByText("全部停止")).toBeTruthy();
-    expect(activeCard.getByLabelText("kisara 的模型")).toBeTruthy();
+    expect(activeCard.getByRole("combobox", { name: "kisara 的模型" })).toBeTruthy();
     expect(activeCard.getByLabelText("kisara 的推理强度")).toBeTruthy();
     expect(activeCard.getByText("Codex（未登录）")).toBeTruthy();
     expect(activeCard.getByLabelText("清空 kisara 的上下文")).toBeTruthy();

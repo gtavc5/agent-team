@@ -151,3 +151,45 @@ it("keeps nested targets requestable through the depth limit and retains tool pr
   });
   expect(readTracePage(3, [branch], "0", { path: [...path, "deep"] }).unavailable).toBe(true);
 });
+
+it("includes bounded liveText and liveOutput only while running and settled tools hide liveOutput", () => {
+  const running = {
+    kind: "subagent_start",
+    content: "",
+    subagent: {
+      taskId: "live",
+      description: "Live child",
+      status: "running" as const,
+      liveText: "thinking through options",
+      events: [
+        {
+          kind: "tool_use",
+          content: "**Bash**\n```bash\nsleep 10\n```",
+          toolName: "Bash",
+          toolUseId: "cmd_1",
+          liveOutput: "line 1\nline 2\n",
+        },
+        {
+          kind: "tool_use",
+          content: "**Bash**\n```bash\necho done\n```",
+          toolName: "Bash",
+          toolUseId: "cmd_2",
+          liveOutput: "stale",
+          toolResult: "done",
+        },
+      ],
+    },
+  };
+  const livePage = readTracePage(1, [running], "live", {});
+  expect(livePage.liveText).toBe("thinking through options");
+  expect(livePage.events[0].liveOutput).toBe("line 1\nline 2\n");
+  expect(livePage.events[1].liveOutput).toBeUndefined();
+
+  const settled = {
+    ...running,
+    kind: "subagent_done",
+    subagent: { ...running.subagent, status: "completed" as const },
+  };
+  const donePage = readTracePage(2, [settled], "live", {});
+  expect(donePage.liveText).toBeUndefined();
+});

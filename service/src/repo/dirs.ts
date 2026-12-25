@@ -1,3 +1,4 @@
+import { diskSpelling } from "../storage/path-identity";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -25,7 +26,7 @@ export function completeDirs(prefix: string, limit = 50): string[] {
   if (!path.isAbsolute(p)) return [];
 
   const endsWithSep = p.endsWith(path.sep);
-  const dir = endsWithSep ? p : path.dirname(p);
+  const dir = diskSpelling(endsWithSep ? p : path.dirname(p));
   const partial = endsWithSep ? "" : path.basename(p);
 
   let entries: fs.Dirent[];
@@ -36,7 +37,14 @@ export function completeDirs(prefix: string, limit = 50): string[] {
   }
 
   return entries
-    .filter((e) => e.name.startsWith(partial))
+    .filter(({ name }) => {
+      if (name.startsWith(partial)) return true;
+      const candidate = partial + name.slice(partial.length);
+      return (
+        candidate.toUpperCase() === name.toUpperCase() &&
+        diskSpelling(path.join(dir, candidate)) === path.join(dir, name)
+      );
+    })
     .filter((e) => partial.startsWith(".") || !e.name.startsWith("."))
     .filter((e) => e.isDirectory() || (e.isSymbolicLink() && isDirectory(path.join(dir, e.name))))
     .map((e) => e.name)
@@ -54,7 +62,7 @@ function normalizeDirPath(input: string): string | null {
 // Expand ~ and normalize; returns null unless the result is an existing directory.
 export function resolveWorkspacePath(input: string): string | null {
   const target = normalizeDirPath(input);
-  return target && isDirectory(target) ? target : null;
+  return target && isDirectory(target) ? diskSpelling(target) : null;
 }
 
 export function ensureProjectDir(
@@ -63,7 +71,8 @@ export function ensureProjectDir(
   const target = normalizeDirPath(input);
   if (!target) return { error: `Not a directory: ${input}` };
   const notDirectory = { error: `Not a directory: ${target}` };
-  const existing = () => (isDirectory(target) ? { path: target, created: false } : notDirectory);
+  const existing = () =>
+    isDirectory(target) ? { path: diskSpelling(target), created: false } : notDirectory;
   try {
     // A dangling symlink still occupies the target and must not be replaced.
     fs.lstatSync(target);
@@ -91,7 +100,7 @@ export function ensureProjectDir(
 
   try {
     fs.mkdirSync(target);
-    return { path: target, created: true };
+    return { path: diskSpelling(target), created: true };
   } catch (error) {
     const { code, message } = error as NodeJS.ErrnoException;
     if (code === "EEXIST") return existing();

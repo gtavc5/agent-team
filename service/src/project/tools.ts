@@ -1,11 +1,13 @@
 import type { PanelTool, PanelToolset } from "../session/panel-tools";
 import { READ_ONLY_ADVISOR_INSTRUCTIONS } from "../../../shared/aside";
+import { splitAcpEffortModel } from "../../../shared/models";
 import { questionTool, workerQuestionTool } from "../session/questions";
+import { canonicalizeModelId } from "../session/model-selection";
 import { z } from "zod";
 import { definedFields as defined } from "../session/types";
 import { effortLevelsForModel, type AgentPreset, type ModelOption } from "../config/presets";
 import { ENTRY_KINDS } from "../workspace/history-index";
-import { uniquePresetNames, type PanelApi, type ToolResult } from "./domain";
+import { WORKER_REPORT_NOTICE, uniquePresetNames, type PanelApi, type ToolResult } from "./domain";
 import type { Project } from "./store";
 import { LIMITS, OBJECTIVE_STATUSES, PRIORITIES, TASK_STATES } from "./objectives";
 import { EVIDENCE, ISSUE_STATES, ISSUE_TEXT_LIMIT } from "./issues";
@@ -260,7 +262,13 @@ export function leadToolset(
   const selectablePresets = agentPresets.filter((preset) => uniqueNames.has(preset.name));
   const presets = selectablePresets
     .map(({ name, model, effort }) => {
-      const defaults = [model, effort && `effort ${effort}`].filter(Boolean).join(", ");
+      const legacy = model ? splitAcpEffortModel(model) : undefined;
+      const canonical = model ? (canonicalizeModelId(models, model) ?? model) : undefined;
+      const effectiveEffort =
+        effort ?? (canonical && canonical !== model ? legacy?.effort : undefined);
+      const defaults = [canonical, effectiveEffort && `effort ${effectiveEffort}`]
+        .filter(Boolean)
+        .join(", ");
       return `${JSON.stringify(name)}${defaults ? ` (${defaults})` : ""}`;
     })
     .join(", ");
@@ -279,7 +287,8 @@ export function leadToolset(
         'Discussion or answering design questions authorizes no work: act or dispatch only on explicit execution/rework requests, staying on the active problem without pitching other work or pressing for sign-off. "You" lets you pick who executes unless a session is named.',
         "Stay lightweight: answer facts settled by existing evidence, update board/notes, and make small, settled edits here without creating a worktree, objective, or worker.",
         "Delegate substantial work — investigations needing reproduction, capture, or multi-clue tracing, plus branch/PR work, multi-file changes, slow/full tests, visual checks, and non-trivial rework — using worktrees for code changes to keep main clean, unless asked to keep it here; hand off inline work if it grows.",
-        'Check project_status. Prefer manage_session (message) for a fitting idle reporting worker; else start_session with a self-contained task, naming the session (split multi-module work into disjoint slices). When a substantial task has independent investigation or execution paths, note useful parallel branches and what the worker should own directly in the initial brief, leaving subagent choice and execution details to the worker. When retiring a mechanism, state kept external contracts and the retired mechanism (no LOC quotas). Any scope exclusion or "do not port/implement" constraint in a worker brief must cite either an explicit user decision or a verified code blocker—never an unread hunch.',
+        'Check project_status. Prefer manage_session (message) for a fitting idle reporting worker; else start_session with a self-contained task, naming the session (split multi-module work into disjoint slices). When a substantial task has independent investigation or execution paths, note useful parallel branches in the initial brief, leaving subagent choice and execution details to the worker. When retiring a mechanism, state kept external contracts and the retired mechanism (no LOC quotas). Any scope exclusion or "do not port/implement" constraint in a worker brief must cite either an explicit user decision or a verified code blocker—never an unread hunch.',
+        "After starting or messaging a worker, you MUST end your turn once no independent work remains. Delegating and ending your turn completes the ready step. Keeping the turn open blocks [From session …] reports. The panel wakes you asynchronously when workers report. Never sleep or poll read_session or project_status to wait for workers.",
         "Message workers only for authorized work (including agreed acceptance criteria or rework), outside requests, or turn recovery below (queued runs after the current turn; steered enters it); never just to ask for a report.",
         [
           "Honor explicit user model or preset choices; otherwise pick a model capable of the task (reuse fitting presets or existing session context, and adjust effort as needed).",
@@ -291,7 +300,7 @@ export function leadToolset(
       [
         "User-created or unreported sessions (marked in project_status) are not yours to message, stop, or archive.",
         "No panel notice if the user messages or stops a reporting worker: leave it alone unless asked to continue/rework there (use manage_session, not a duplicate), and surface ownership/worktree blockers.",
-        "A “Your turn” badge alone does not block dispatch (check project_status), but a pending dialog does. If a worker asks the user a question, name the waiting session; never answer for the user, relay, chase, or poll.",
+        "A “Your turn” badge alone does not block dispatch (check project_status), but a pending dialog does. An initial worker turn that ends cleanly without finish_task may await the user without waking you. If a worker asks the user a question, name the waiting session; never answer for the user, relay, chase, or poll.",
       ].join("\n"),
       [
         "[From session …]: Finished reports move tasks to review; mark done tasks done (dropped if called off), delete the objective once all work is done, and clear board traces of anything replaced. Save User corrections: only for cross-task decisions. Read read_session or diff only if unclear/risky. If agreed acceptance items are missing and the user has not stepped in, message that worker to finish them; bring trade-offs, broken premises, or stalled rework to the user. Within the execution scope the user authorized, carry out any ready step of the agreed plan before summarizing briefly. Surface progress only if it changes the plan.",
@@ -329,7 +338,7 @@ export function leadToolset(
         ...notesTools(api, id),
         writeTool(
           "start_session",
-          "Start a worker in cwd with task as its first message. Investigations report findings with evidence, hypotheses ruled out and remaining unknowns, even if the cause is unresolved. Read-only evidence gathering needs no feature branch. See project_status for models, presets and worktrees.",
+          `Start a worker in cwd with task as its first message. ${WORKER_REPORT_NOTICE} Investigations report findings with evidence, hypotheses ruled out and remaining unknowns, even if the cause is unresolved. Read-only evidence gathering needs no feature branch. See project_status for models, presets and worktrees.`,
           {
             title: z.string(),
             cwd: z.string(),
@@ -362,7 +371,7 @@ export function leadToolset(
         ...historyTools(api, id),
         writeTool(
           "manage_session",
-          "Message a reporting worker (queued if busy), or archive an idle one. A later message restores it.",
+          `Message a reporting worker (queued if busy), or archive an idle one. A later message restores it. ${WORKER_REPORT_NOTICE}`,
           {
             action: z.enum(["message", "archive"]),
             session_id: z.string(),

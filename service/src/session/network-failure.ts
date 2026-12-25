@@ -30,6 +30,14 @@ const codexTransport = new Set([
   "responseStreamDisconnected",
 ]);
 
+export const CODEX_TERMINAL_SPEND_LIMITS: Readonly<Record<string, string>> = {
+  sessionBudgetExceeded: "Session budget exceeded",
+  apiKeySpendLimitExceeded: "API key spend limit exceeded",
+  projectSpendLimitExceeded: "Project spend limit exceeded",
+  organizationSpendLimitExceeded: "Organization spend limit exceeded",
+  gatewaySpendLimitExceeded: "Gateway spend limit exceeded",
+};
+
 function codexTransportFailure(info: CodexErrorInfo | null | undefined): boolean {
   if (!info || typeof info !== "object") return false;
   const entries = Object.entries(info);
@@ -50,6 +58,12 @@ export function classifyNetworkFailure(evidence: NetworkFailureEvidence): Networ
   const code =
     evidence.backend === "pi" ? acpDiagnostic(evidence.diagnostics)?.error?.code : undefined;
   if (blocksTransportRetry(code)) return "not-transient";
+  if (
+    evidence.backend === "codex" &&
+    typeof evidence.codexErrorInfo === "string" &&
+    Object.hasOwn(CODEX_TERMINAL_SPEND_LIMITS, evidence.codexErrorInfo)
+  )
+    return "not-transient";
   const transient =
     evidence.backend === "codex" && evidence.codexErrorInfo != null
       ? !hasAuthOrQuotaFailure(message) && codexTransportFailure(evidence.codexErrorInfo)

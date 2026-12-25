@@ -43,6 +43,7 @@ export type StreamEventKind =
   | "text"
   | "text_delta"
   | "tool_use"
+  | "tool_progress"
   | "tool_result"
   | "result"
   | "error"
@@ -172,7 +173,6 @@ export interface SessionConfig {
   piWebResearch?: boolean | "auto";
   piSubagents?: {
     delegation?: PiSubagentsDelegation;
-    advertise?: readonly string[];
   };
   piPresetModels?: readonly string[];
   piAcpBindingIdleMs?: number;

@@ -1,11 +1,28 @@
 // These exact slugs have the same model identity across the two quota pools.
 export const sharedGeminiSlug = (id: string) =>
-  /^(?:antigravity-acp|google-ai-ultra)\/(gemini-4-(?:neon|hydrogen|carbon))$/.exec(id)?.[1];
+  /^(?:antigravity-acp|google-ai-ultra)\/(gemini-(?:4-(?:neon|hydrogen|carbon)|helium))$/.exec(
+    id,
+  )?.[1];
+
+const EFFORT_SUFFIX = /^(.*)-(low|medium|high|xhigh)$/;
+
+export type AcpEffortTier = "low" | "medium" | "high" | "xhigh";
+
+/** Split legacy effort-qualified Antigravity ACP model IDs into canonical model + effort. */
+export function splitAcpEffortModel(
+  id: string,
+): { model: string; effort: AcpEffortTier } | undefined {
+  if (!id.startsWith("antigravity-acp/")) return undefined;
+  const match = EFFORT_SUFFIX.exec(id);
+  if (!match?.[1] || !match[2]) return undefined;
+  return { model: match[1], effort: match[2] as AcpEffortTier };
+}
 
 // Comparison only: keep the selected provider-qualified ID for storage and dispatch.
 export function logicalModelKey(id: string): string {
-  const slug = sharedGeminiSlug(id);
-  return slug ? `antigravity-acp/${slug}` : id;
+  const base = splitAcpEffortModel(id)?.model ?? id;
+  const slug = sharedGeminiSlug(base);
+  return slug ? `antigravity-acp/${slug}` : base;
 }
 
 export function sameLogicalModel(a: string | undefined, b: string): boolean {
@@ -15,6 +32,49 @@ export function sameLogicalModel(a: string | undefined, b: string): boolean {
 export function catalogMatch(ids: readonly string[], selected: string): string | undefined {
   if (ids.includes(selected)) return selected;
   return ids.find((id) => sameLogicalModel(id, selected));
+}
+
+/** Collapse logically identical models (e.g. shared Gemini 4 quota pools) while keeping
+ * caller ordering and preferring exact IDs in `preferredIds` when present. */
+export function dedupeLogicalModels<T extends { id: string }>(
+  models: readonly T[],
+  preferredIds?: readonly string[],
+): T[] {
+  const preferred = preferredIds?.length ? new Set(preferredIds) : undefined;
+  const indexByKey = new Map<string, number>();
+  const out: T[] = [];
+  for (const model of models) {
+    const key = logicalModelKey(model.id);
+    const existing = indexByKey.get(key);
+    if (existing === undefined) {
+      indexByKey.set(key, out.length);
+      out.push(model);
+    } else if (preferred?.has(model.id) && !preferred.has(out[existing].id)) {
+      out[existing] = model;
+    }
+  }
+  return out;
+}
+
+/** Normalize legacy effort-qualified ACP/subagent model IDs so cards do not render duplicate effort. */
+export function normalizeSubagentModel(
+  model?: string,
+  effort?: string,
+): { model?: string; effort?: string } {
+  if (!model) return { model, effort };
+  const acp = splitAcpEffortModel(model);
+  if (acp) return { model: acp.model, effort: effort ?? acp.effort };
+  const match = !model.includes("/") ? EFFORT_SUFFIX.exec(model) : null;
+  if (
+    match?.[1] &&
+    match[2] &&
+    (match[1].startsWith("claude-") ||
+      match[1].startsWith("gemini-") ||
+      effort?.toLowerCase() === match[2])
+  ) {
+    return { model: match[1], effort: effort ?? match[2] };
+  }
+  return { model, effort };
 }
 
 /** Parses a model ID into provider, snapshot date, and short display label. */
@@ -35,33 +95,4 @@ export function parseModelId(id: string) {
 /** Returns the human-friendly short name for a model ID. */
 export function shortModel(id: string): string {
   return parseModelId(id).short;
-}
-
-// Keep full IDs as select values; only add provider and snapshot date to labels
-// when needed to distinguish otherwise identical short names.
-export function modelLabels(ids: string[]): Array<{ id: string; label: string }> {
-  const parsed = ids.map(parseModelId);
-  const groups = new Map<string, { providers: Set<string>; dates: Set<string>; count: number }>();
-  for (const item of parsed) {
-    let group = groups.get(item.short);
-    if (!group)
-      groups.set(item.short, (group = { providers: new Set(), dates: new Set(), count: 0 }));
-    group.providers.add(item.provider);
-    group.dates.add(item.date);
-    group.count++;
-  }
-  const counts = new Map<string, number>();
-  const labels = parsed.map(({ id, short, provider, date }) => {
-    const group = groups.get(short)!;
-    const detail =
-      group.count > 1
-        ? [group.providers.size > 1 && provider, group.dates.size > 1 && date]
-            .filter(Boolean)
-            .join(", ")
-        : "";
-    const label = detail ? `${short} (${detail})` : short;
-    counts.set(label, (counts.get(label) ?? 0) + 1);
-    return { id, label };
-  });
-  return labels.map(({ id, label }) => ({ id, label: counts.get(label)! > 1 ? id : label }));
 }

@@ -159,7 +159,19 @@ export const EventItem = memo(function EventItem({
   const [bodyOpen, setBodyOpen] = useTranscriptChoice<boolean>("tool-body", false);
   const row = useRef<HTMLDivElement>(null);
   const isResult = ev.kind === "tool_result";
-  const result = isResult ? ev.content || undefined : ev.toolResult;
+  const isToolUse = ev.kind === "tool_use";
+  const placeholderResult =
+    isToolUse &&
+    toolNameOf(ev) === "ViewImage" &&
+    !ev.toolResultIsError &&
+    (ev.toolResult === "" ||
+      ev.toolResult === "done" ||
+      (ev.toolResult == null && ev.resultLength === 0));
+  const hasResult =
+    isToolUse && !placeholderResult && (ev.toolResult != null || ev.resultLength != null);
+  const liveOutput = isToolUse && !hasResult && ev.liveOutput ? ev.liveOutput : undefined;
+  const hasLiveOutput = liveOutput != null;
+  const result = isResult ? ev.content || undefined : hasResult ? ev.toolResult : liveOutput;
   const pending = resultOpen && result == null && !!onLoadDetails;
   // Wait for the body before consuming the gesture that animates its reveal.
   const resultFold = useChatFold(resultOpen && result != null, row);
@@ -172,7 +184,6 @@ export const EventItem = memo(function EventItem({
     return <BannerItem ev={ev} onLoadDetails={onLoadDetails} />;
   }
 
-  const isToolUse = ev.kind === "tool_use";
   const isThinking = ev.kind === "thinking";
   const toolName = isToolUse ? toolNameOf(ev) : null;
   const timeoutSeconds = isToolUse ? bashTimeoutSeconds(ev) : undefined;
@@ -213,15 +224,9 @@ export const EventItem = memo(function EventItem({
     isToolUse && toolName !== "ViewImage" && !showBodyByDefault && bodyLen > summary.length + 16;
   const resultLen = isResult
     ? (ev.contentLength ?? ev.content.length)
-    : (ev.resultLength ?? ev.toolResult?.length ?? 0);
-  const placeholderResult =
-    toolName === "ViewImage" &&
-    !ev.toolResultIsError &&
-    (ev.toolResult === "" ||
-      ev.toolResult === "done" ||
-      (ev.toolResult == null && ev.resultLength === 0));
-  const hasResult =
-    isToolUse && !placeholderResult && (ev.toolResult != null || ev.resultLength != null);
+    : hasResult
+      ? (ev.resultLength ?? ev.toolResult?.length ?? 0)
+      : (liveOutput?.length ?? 0);
   // A summarised body renders as a placeholder until the details arrive.
   const bodyMissing =
     summarized && !isToolUse && !isResult && !ev.content && (ev.contentLength ?? 0) > 0;
@@ -242,14 +247,20 @@ export const EventItem = memo(function EventItem({
 
   const failed = ev.isError || ev.toolResultIsError;
   const resultMarkdown = isResult ? ev.isMarkdown : ev.toolResultIsMarkdown;
+  const resultAction = pending
+    ? tr("loadingResult")
+    : resultOpen
+      ? tr(hasLiveOutput ? "hideOutput" : isResult ? "hide" : "hideResult")
+      : tr(hasLiveOutput ? "liveOutputLabel" : isResult ? "show" : "result");
+  const resultSizeLabel = resultLabel(resultLen, tr);
   const resultName =
-    isResult || hasResult
-      ? tr(failed ? "toggleFailedResult" : "toggleResult", {
-          action: pending
-            ? tr("loadingResult")
-            : tr(isResult ? (resultOpen ? "hide" : "show") : resultOpen ? "hideResult" : "result"),
-          size: resultLabel(resultLen, tr),
-        })
+    isResult || hasResult || hasLiveOutput
+      ? hasLiveOutput && !resultOpen && !failed
+        ? tr("toggleLiveResult", { action: resultAction, size: resultSizeLabel })
+        : tr(failed ? "toggleFailedResult" : "toggleResult", {
+            action: resultAction,
+            size: resultSizeLabel,
+          })
       : undefined;
   return (
     <div
@@ -289,7 +300,7 @@ export const EventItem = memo(function EventItem({
               <Icon name="chevron" />
             </button>
           )}
-          {(isResult || hasResult) && (
+          {(isResult || hasResult || hasLiveOutput) && (
             <button
               className="btn-inline btn-quiet tool-toggle btn-diff"
               aria-label={resultName}
@@ -370,7 +381,7 @@ export const EventItem = memo(function EventItem({
           <MdBlock>{ev.workflowScript}</MdBlock>
         </div>
       )}
-      {(isResult || hasResult) && resultFold.mounted && result != null && (
+      {(isResult || hasResult || hasLiveOutput) && resultFold.mounted && result != null && (
         <ChatFoldBody
           body={resultFold.body}
           inner={resultFold.inner}
@@ -387,7 +398,7 @@ export const EventItem = memo(function EventItem({
           {result && (
             <BottomCollapse
               onClick={() => toggleResult("bottom")}
-              label={tr("hideResult")}
+              label={hasLiveOutput ? tr("hideOutput") : tr("hideResult")}
               tool="output"
               action="trace.tool_toggle"
             />

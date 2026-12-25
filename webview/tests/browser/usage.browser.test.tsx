@@ -8,6 +8,7 @@ import type {
   SessionContextResponse,
 } from "../../../shared/session-context";
 import { QuotaPanel } from "../../src/sidebar/QuotaPanel";
+import { clearSessionContextCache } from "../../src/panels/session-context/useContextSnapshots";
 import { clearUsageOverviewCache } from "../../src/usage/UsageDashboard";
 import { initFrame } from "../fakeSocket";
 import { cleanupSocketApp, mountSocketApp } from "../helpers/appBrowserKit";
@@ -34,6 +35,7 @@ function boot(request: typeof fetch = () => Promise.resolve(notFound()), quota?:
 }
 
 afterEach(() => {
+  clearSessionContextCache();
   clearUsageOverviewCache();
   cleanupSocketApp();
 });
@@ -149,7 +151,7 @@ it("filters Google, OpenAI, and Kimi channels in the Usage overview", async () =
   await dialog.getByRole("button", { name: "Google" }).click();
   const group = dialog.getByRole("group", { name: "Google channels" });
   const agy = group.getByRole("button", { name: "Agy" });
-  const native = group.getByRole("button", { name: "Pi-Native" });
+  const native = group.getByRole("button", { name: "𝝿-Native" });
 
   const both = "antigravity-acp,google-ai-ultra";
   const expectFilter = async (agyPressed: boolean, nativePressed: boolean, model: string) => {
@@ -321,6 +323,21 @@ it("Session context opens docked, maximizes on demand, loads older steps, and pr
                   language: "ts",
                   hasMoreBody: true,
                 },
+                {
+                  id: "entry:t3",
+                  category: "tool",
+                  step: 3,
+                  tag: "bash",
+                  label: "service/src/index.ts",
+                  timestamp: Date.UTC(2026, 4, 22, 10, 6),
+                  estimatedTokens: 1_200,
+                  ok: true,
+                  durationMs: 40,
+                  lineCount: 1,
+                  preview: "ok",
+                  previewKind: "text",
+                  hasMoreBody: false,
+                },
               ],
             },
           ],
@@ -342,7 +359,8 @@ it("Session context opens docked, maximizes on demand, loads older steps, and pr
   };
   const older = deferred<Response>();
   const refreshReply = deferred<Response>();
-  let holdRefresh = false;
+  const reopenReply = deferred<Response>();
+  let holdRefresh: "none" | "reopen" | "refresh" = "none";
   let requestedOlder = false;
   let native: SessionContextResponse | null = null;
   const contextPath = `/api/workspaces/${encodeURIComponent(session.id)}/context`;
@@ -356,7 +374,9 @@ it("Session context opens docked, maximizes on demand, loads older steps, and pr
     if (pathname === contextPath && native) return Response.json(native);
     if (pathname !== contextPath) return notFound();
     if (!searchParams.get("beforeStep")) {
-      return holdRefresh ? refreshReply.promise : Response.json(basePayload(true));
+      if (holdRefresh === "reopen") return reopenReply.promise;
+      if (holdRefresh === "refresh") return refreshReply.promise;
+      return Response.json(basePayload(true));
     }
     if (!requestedOlder) {
       requestedOlder = true;
@@ -366,6 +386,7 @@ it("Session context opens docked, maximizes on demand, loads older steps, and pr
   });
 
   const opener = page.getByRole("button", { name: "Session context" });
+  const filesTab = page.getByRole("button", { name: "Files", exact: true });
   await opener.click();
   const panel = page.getByRole("complementary", { name: "Session context" });
   await expect
@@ -373,6 +394,24 @@ it("Session context opens docked, maximizes on demand, loads older steps, and pr
     .toHaveAttribute("aria-pressed", "false");
   await expect.element(panel.getByText("Session Tokens", { exact: true })).toBeVisible();
   await expect.element(panel.getByText("TPS 250 tok/s", { exact: true })).toBeVisible();
+  const timelineScroll = panel.element().querySelector<HTMLElement>(".ctx-tl-scroll")!;
+  const timelineSvg = timelineScroll.querySelector("svg")!;
+  expect(Number(timelineSvg.getAttribute("width"))).toBe(Math.round(timelineScroll.clientWidth));
+  const sharedPanelNode = panel.element();
+  await filesTab.click();
+  await expect.element(page.getByRole("complementary", { name: "Files" })).toBeVisible();
+  expect(page.getByRole("complementary", { name: "Files" }).element()).toBe(sharedPanelNode);
+  expect(document.activeElement).toBe(sharedPanelNode);
+  expect(document.querySelector("[data-exiting]")).toBeNull();
+  holdRefresh = "reopen";
+  await opener.click();
+  expect(panel.element()).toBe(sharedPanelNode);
+  expect(document.activeElement).toBe(sharedPanelNode);
+  expect(panel.element().textContent).not.toContain("Loading session context…");
+  await expect.element(panel.getByText("Session Tokens", { exact: true })).toBeVisible();
+  reopenReply.resolve(Response.json(basePayload(true)));
+  await expect.element(panel.getByRole("button", { name: "Refresh", exact: true })).toBeEnabled();
+  holdRefresh = "none";
   const agents = panel.getByRole("group", { name: "Workspace agent" });
   for (const { name } of session.agents) {
     await expect.element(agents.getByRole("button", { name, exact: true })).toBeInTheDocument();
@@ -382,7 +421,7 @@ it("Session context opens docked, maximizes on demand, loads older steps, and pr
   const maximize = panel.getByTitle("Maximise over the chat");
   expect(refresh.element().parentElement?.tagName).toBe("HEADER");
   expect(refresh.element().nextElementSibling).toBe(maximize.element());
-  holdRefresh = true;
+  holdRefresh = "refresh";
   await refresh.click();
   await expect.element(refresh).toBeDisabled();
   const refreshed = basePayload(true);
@@ -390,7 +429,7 @@ it("Session context opens docked, maximizes on demand, loads older steps, and pr
   refreshReply.resolve(Response.json(refreshed));
   await expect.element(refresh).toBeEnabled();
   await expect.element(panel.getByText("TPS 315 tok/s", { exact: true })).toBeVisible();
-  holdRefresh = false;
+  holdRefresh = "none";
 
   await maximize.click();
   await expect
@@ -405,6 +444,15 @@ it("Session context opens docked, maximizes on demand, loads older steps, and pr
   await loadOlder.click();
   older.resolve(Response.json(basePayload(false)));
   await expect.element(loadOlder).not.toBeInTheDocument();
+
+  const rowLabels = () =>
+    [...panel.element().querySelectorAll(".ctx-item-label")].map((el) => el.textContent?.trim());
+  const sort = panel.getByRole("button", { name: "Newest", exact: true });
+  await expect.element(sort).toBeVisible();
+  expect(rowLabels()).toEqual(["service/src/index.ts", "webview/vite.budget.ts"]);
+  await sort.click();
+  await expect.element(panel.getByRole("button", { name: "Largest", exact: true })).toBeVisible();
+  expect(rowLabels()).toEqual(["webview/vite.budget.ts", "service/src/index.ts"]);
 
   await panel.getByRole("button", { name: /webview\/vite\.budget\.ts/ }).click();
   await panel.getByRole("button", { name: "Open raw viewer" }).click();

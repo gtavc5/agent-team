@@ -3,9 +3,11 @@ import { render } from "@testing-library/react";
 import { createElement, Fragment } from "react";
 import activeTurn from "./fixtures/debug-active-turn.html?raw";
 import queuedTurn from "./fixtures/debug-queued-turn.html?raw";
+import { MessageItem } from "../src/chat/messages";
 import { collectSnapshot, trimmedHtml } from "../src/dev/debugSnapshot";
 import { CodeView } from "../src/documents/CodeView";
 import { PlainText } from "../src/ui/PlainText";
+import { agent, message } from "./helpers/fixtures";
 
 afterEach(() => {
   document.body.replaceChildren();
@@ -86,4 +88,19 @@ it("keeps preview grants and embedded source out of diagnostic snapshots", () =>
   expect(snapshot.html).toContain("Open preview");
   expect(JSON.stringify(snapshot)).not.toContain("private-");
   expect(document.querySelector("iframe")?.src).toContain("private-grant");
+});
+
+it("detects a live streaming agent turn whose streaming dot sits in message-status", () => {
+  render(
+    createElement(
+      "div",
+      { className: "messages" },
+      createElement(MessageItem, {
+        msg: message("live-reply", { status: "streaming", agentId: "a1", content: "Streaming…" }),
+        agents: [agent("a1", { name: "Alice" })],
+      }),
+    ),
+  );
+  const snapshot = collectSnapshot();
+  expect(snapshot.activeTurn?.id).toBe("msg-live-reply");
 });

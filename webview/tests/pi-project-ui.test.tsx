@@ -350,7 +350,7 @@ it(
       native.close();
       await expect.poll(() => app.container.querySelector(".extension-widget")).toBeNull();
       act(() => stale());
-      expect(app.queryByText("ready")).toBeNull();
+      expect(app.container.querySelector(".extension-status")).toBeNull();
     }),
   15000,
 );

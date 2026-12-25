@@ -479,7 +479,6 @@ async function runDeterministicPiScenario() {
       JSON.stringify({
         asyncByDefault: false,
         disabledFeatures: ["workflow-scripts"],
-        toolActivation: "eager",
       }),
     );
     write(

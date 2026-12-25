@@ -29,13 +29,59 @@ import {
   validateSnapshotConsistency,
   type SessionIdentity,
 } from "./protocol";
-import type { useContextBrowser } from "./useContextBrowser";
+import { isContextAuthDenied, type useContextBrowser } from "./useContextBrowser";
 import type { useContextTimeline } from "./useContextTimeline";
 import {
   sessionContextParams,
   type ContextQuery,
   type useSessionContextScope,
 } from "./useSessionContextScope";
+
+const SESSION_CONTEXT_CACHE_LIMIT = 24;
+const snapshotCache = new Map<string, SessionContextResponse>();
+
+export function contextCacheKey(
+  workspaceId: string,
+  agentId: string | null,
+  epochId: string,
+): string {
+  return JSON.stringify([workspaceId, agentId ?? "", epochId]);
+}
+
+export function getCachedSessionContext(key: string): SessionContextResponse | null {
+  const cached = snapshotCache.get(key) ?? null;
+  if (cached) {
+    snapshotCache.delete(key);
+    snapshotCache.set(key, cached);
+  }
+  return cached;
+}
+
+function putCachedSessionContext(key: string, body: SessionContextResponse): void {
+  snapshotCache.delete(key);
+  snapshotCache.set(key, body);
+  if (snapshotCache.size > SESSION_CONTEXT_CACHE_LIMIT) {
+    const oldest = snapshotCache.keys().next().value;
+    if (oldest !== undefined) snapshotCache.delete(oldest);
+  }
+}
+
+export function clearSessionContextCache(): void {
+  snapshotCache.clear();
+}
+
+export function clearSessionContextForWorkspace(workspaceId: string, agentId?: string): void {
+  for (const key of snapshotCache.keys()) {
+    try {
+      const [cachedWs, cachedAgent] = JSON.parse(key) as [string, string, string];
+      if (cachedWs !== workspaceId) continue;
+      if (agentId !== undefined && cachedAgent !== "" && cachedAgent !== agentId) continue;
+      snapshotCache.delete(key);
+    } catch {
+      snapshotCache.delete(key);
+    }
+  }
+}
 
 interface ContextSnapshotOptions {
   snapshot: SessionContextResponse | null;
@@ -81,6 +127,7 @@ export function useContextSnapshots({
   const lastResolvedAgentIdRef = useRef<string | null>(null);
   const lastExecutedRequestRef = useRef({
     workspaceId: "",
+    requestedAgentId: null as string | null,
     refreshTick: -1,
     reloadTick: -1,
     epochId: "current",
@@ -105,6 +152,7 @@ export function useContextSnapshots({
   function abortSecondaryRequests() {
     abortAndClearController(olderAbortRef);
     abortAndClearController(stepAbortRef);
+    browser.abortPreviewRequest();
     browser.abortRawRequest();
   }
 
@@ -137,39 +185,70 @@ export function useContextSnapshots({
     stepRequestSeqRef.current += 1;
 
     if (previousScopeKeyRef.current !== null && previousScopeKeyRef.current !== scopeKey) {
-      setSnapshot(null);
+      const cached = getCachedSessionContext(scopeKey);
+      setSnapshot(cached);
       setBrowserSnapshot(null);
       workingBrowserSessionRef.current = null;
       browser.closeRawViewer();
       browserSnapshotCacheRef.current.clear();
       timelineView.resetInitialScroll();
+      if (cached) {
+        const initialStep = cached.browser?.step ?? cached.timeline.steps.at(-1)?.step ?? null;
+        setSelection({ step: initialStep, turn: null, originStep: null });
+        browser.resetBrowser(cached.browser);
+      }
     }
     previousScopeKeyRef.current = scopeKey;
     patchRequestState({ loading: true, snapshotError: null });
     resetPendingSecondaryState();
   });
 
-  const commitSnapshot = useEffectEvent((body: SessionContextResponse, agentId: string | null) => {
-    lastResolvedAgentIdRef.current = body.selectedAgentId ?? agentId;
-    browserSnapshotCacheRef.current.clear();
-    stepRequestSeqRef.current += 1;
-    olderRequestSeqRef.current += 1;
+  const commitSnapshot = useEffectEvent(
+    (body: SessionContextResponse, agentId: string | null, scopeKey: string) => {
+      putCachedSessionContext(scopeKey, body);
+      lastResolvedAgentIdRef.current = body.selectedAgentId ?? agentId;
+      browserSnapshotCacheRef.current.clear();
+      stepRequestSeqRef.current += 1;
+      olderRequestSeqRef.current += 1;
+      abortSecondaryRequests();
+      revealOwnerRef.current = null;
+      resetPendingSecondaryState();
+      timelineView.resetInitialScroll();
+      setSnapshot(body);
+      setBrowserSnapshot(body.browser);
+      workingBrowserSessionRef.current = body.browser ? extractSessionIdentity(body) : null;
+      if (body.browser) {
+        browserSnapshotCacheRef.current.set(body.browser.step, body.browser);
+      }
+      const initialStep = body.browser?.step ?? body.timeline.steps.at(-1)?.step ?? null;
+      setSelection({ step: initialStep, turn: null, originStep: null });
+      browser.resetBrowser(body.browser);
+    },
+  );
+
+  function clearOnAuthDenied(error: string) {
+    clearSessionContextCache();
     abortSecondaryRequests();
-    revealOwnerRef.current = null;
-    resetPendingSecondaryState();
+    browserSnapshotCacheRef.current.clear();
+    workingBrowserSessionRef.current = null;
+    setSnapshot(null);
+    setBrowserSnapshot(null);
+    browser.resetBrowser(null);
     timelineView.resetInitialScroll();
-    setSnapshot(body);
-    setBrowserSnapshot(body.browser);
-    workingBrowserSessionRef.current = body.browser ? extractSessionIdentity(body) : null;
-    if (body.browser) {
-      browserSnapshotCacheRef.current.set(body.browser.step, body.browser);
-    }
-    const initialStep = body.browser?.step ?? body.timeline.steps.at(-1)?.step ?? null;
-    setSelection({ step: initialStep, turn: null, originStep: null });
-    browser.resetBrowser(body.browser);
-  });
+    patchRequestState({
+      loading: false,
+      snapshotError: error,
+      loadingOlder: false,
+      olderError: null,
+      olderSourceChanged: false,
+      loadingStepBrowser: false,
+      stepBrowserError: null,
+      stepBrowserSourceChanged: false,
+    });
+  }
 
   const abortSnapshotChildren = useEffectEvent(abortSecondaryRequests);
+  const denySnapshotAccess = useEffectEvent(clearOnAuthDenied);
 
   useEffect(() => {
     const lastExecuted = lastExecutedRequestRef.current;
@@ -182,6 +261,7 @@ export function useContextSnapshots({
       explicitAgentIdRef.current === null &&
       requestedAgentId !== null &&
       requestedAgentId === lastResolvedAgentIdRef.current &&
+      requestedAgentId === lastExecuted.requestedAgentId &&
       lastExecuted.workspaceId === workspaceId &&
       lastExecuted.refreshTick === requestState.refreshTick &&
       lastExecuted.reloadTick === reloadTick &&
@@ -191,6 +271,7 @@ export function useContextSnapshots({
     }
     lastExecutedRequestRef.current = {
       workspaceId,
+      requestedAgentId,
       refreshTick: requestState.refreshTick,
       reloadTick: reloadTick,
       epochId: selectedEpochId,
@@ -198,7 +279,8 @@ export function useContextSnapshots({
 
     const generation = ++snapshotGenerationRef.current;
     const abortController = new AbortController();
-    beginSnapshotRequest(`${workspaceId}:${requestedAgentId ?? ""}:${selectedEpochId}`);
+    const scopeKey = contextCacheKey(workspaceId, requestedAgentId, selectedEpochId);
+    beginSnapshotRequest(scopeKey);
 
     void (async () => {
       try {
@@ -212,15 +294,19 @@ export function useContextSnapshots({
         );
         if (consistencyError) throw new Error(consistencyError);
 
-        commitSnapshot(body, requestedAgentId);
+        commitSnapshot(body, requestedAgentId, scopeKey);
       } catch (error) {
         if (generation === snapshotGenerationRef.current && !abortController.signal.aborted) {
-          if (selectedEpochId !== "current" && errorMessageOf(error) === "HTTP 404") {
+          const message = errorMessageOf(error);
+          if (isContextAuthDenied(message)) {
+            denySnapshotAccess(message);
+          } else if (selectedEpochId !== "current" && message === "HTTP 404") {
             // Another tab can evict a listed epoch. Return to Current so Retry
             // and the epoch picker cannot strand the panel on the stale ID.
+            snapshotCache.delete(scopeKey);
             selectEpoch("current");
           } else {
-            patchRequestState({ snapshotError: errorMessageOf(error) });
+            patchRequestState({ snapshotError: message });
           }
         }
       } finally {
@@ -380,12 +466,17 @@ export function useContextSnapshots({
         });
       } catch (error) {
         if (isCurrentRequest()) {
+          const message = errorMessageOf(error);
+          if (isContextAuthDenied(message)) {
+            clearOnAuthDenied(message);
+            return;
+          }
           timelineView.clearPendingScroll();
           failedOlderTargetRef.current = targetStep ?? null;
           failedOlderOwnerRef.current = targetStep !== undefined ? owner : null;
           patchRequestState({
             failedOlderTarget: targetStep ?? null,
-            olderError: errorMessageOf(error),
+            olderError: message,
           });
         }
       } finally {
@@ -413,6 +504,7 @@ export function useContextSnapshots({
     abortAndClearController(stepAbortRef);
     setSelection({ step: stepNumber, turn: turnBand, originStep: null });
     browser.closeRawViewer();
+    browser.resetToolPagination();
     timelineView.clearTimelineTooltip();
     patchRequestState({ stepBrowserSourceChanged: false });
     cancelPendingOlderReveal();
@@ -486,13 +578,16 @@ export function useContextSnapshots({
         ) {
           return;
         }
-        if (errorMessageOf(error) === "STEP_OUT_OF_RANGE") {
+        const message = errorMessageOf(error);
+        if (isContextAuthDenied(message)) {
+          clearOnAuthDenied(message);
+        } else if (message === "STEP_OUT_OF_RANGE") {
           patchRequestState({
             stepBrowserSourceChanged: true,
             stepBrowserError: "Step is no longer in this session — refresh to reload",
           });
         } else {
-          patchRequestState({ stepBrowserError: errorMessageOf(error) });
+          patchRequestState({ stepBrowserError: message });
         }
       } finally {
         if (
@@ -545,7 +640,8 @@ export function useContextSnapshots({
     lastStepRow,
     isCodex,
     showTurns,
-    rawStep: browserSnapshot?.step ?? selectedStepNumber,
+    rawStep: activeBrowser?.step ?? selectedStepNumber,
+    clearOnAuthDenied,
     requestRefresh,
     retryMainError,
     retryStepBrowser,

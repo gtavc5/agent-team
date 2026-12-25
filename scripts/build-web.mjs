@@ -1,3 +1,4 @@
+import { diskSpelling } from "../service/src/storage/path-identity.ts";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -6,7 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { readUiRelease, uiReleaseDir } from "../service/src/storage/ui-release.ts";
 import { publishProductionUi } from "./ops/deploy.ts";
 
-const root = path.resolve(import.meta.dirname, "..");
+const root = fs.realpathSync.native(path.resolve(import.meta.dirname, ".."));
 
 function directory(dir) {
   if (!fs.existsSync(dir)) fs.mkdirSync(dir);
@@ -113,7 +114,7 @@ if (import.meta.main) {
     if (
       !entries
         .split("\0")
-        .some((line) => line.startsWith("worktree ") && path.normalize(line.slice(9)) === worktree)
+        .some((line) => line.startsWith("worktree ") && diskSpelling(line.slice(9)) === worktree)
     )
       throw new Error("Unknown worktree");
     const manifest = JSON.parse(

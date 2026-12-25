@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { SETTLE_MS, START_SPACING_MS } from "../../src/project/manager";
 import { endSessionTurn, failSessionTurn, messageWorker } from "./helpers/project-scenarios";
 import { setupWorkerProject } from "./helpers/project-worker";
-import { useRecoveryClock } from "./projectHarness";
+import { setupProjects, useRecoveryClock } from "./projectHarness";
 
 beforeEach(useRecoveryClock);
 afterEach(() => vi.useRealTimers());
@@ -36,7 +36,9 @@ it("blocks a pending dialog but accepts a Lead message while the unfinished task
   expect(lastUpdate()?.awaitsUser).toBe(true);
   const unread = worker.unseen;
   expect(await call(lead, "project_status")).toContain(" — idle — last reply: Parser checked.");
-  await expect(send()).resolves.toContain("starts are spaced out");
+  const delayed = await send();
+  expect(delayed).toContain("starts are spaced out");
+  expect(delayed).toMatch(/asynchronously.*\[From session .*after your turn ends/);
   expect(worker.hasQueuedInput).toBe(true);
   expect(lastUpdate()).toEqual({ type: "workspace_updated", id: worker.id });
   expect(worker.getState().attention).toMatchObject({ unread, awaitsUser: false });
@@ -96,7 +98,9 @@ it.each(["direct message", "backend slash command", "Stop"])(
     expect(restored.isArchived).toBe(true);
 
     const message = messageWorker(call, lead, restored);
-    expect(await message("Check tests too")).toBe('Sent to "worker".');
+    expect(await message("Check tests too")).toMatch(
+      /^Sent to "worker".*\[From session .*after your turn ends/,
+    );
     expect(restored.isArchived).toBe(false);
     expect(session(restored).sent.at(-1)).toBe("[From the project lead]\n\nCheck tests too");
     expect(restored.lastDelivered()[0]).toMatchObject({ since: false, stopped: undefined });
@@ -115,6 +119,24 @@ it.each(["direct message", "backend slash command", "Stop"])(
     ]);
   },
 );
+
+it("reports only the failed Lead input that did not already finish", async () => {
+  const { worker, lead, call, session } = await setupWorkerProject(task);
+  await call(worker, "finish_task", { summary: "Parser verified" });
+  failSessionTurn(session(worker), "429 model_cooldown");
+  expect(worker.pendingTurnFailures()).toEqual([]);
+  await vi.advanceTimersByTimeAsync(SETTLE_MS);
+  const reports = () =>
+    lead.messages.filter((m) => m.from?.workspaceId === worker.id).map((m) => m.content);
+  expect(reports()).toEqual(["Finished:\n\nParser verified"]);
+
+  await messageWorker(call, lead, worker)("Check tests too");
+  failSessionTurn(session(worker), "429 model_cooldown");
+  await vi.advanceTimersByTimeAsync(SETTLE_MS);
+  expect(reports().slice(1)).toEqual([
+    expect.stringContaining('Worker turn failed on your message "Check tests too"'),
+  ]);
+});
 
 it("runs a Lead follow-up queued behind a reporting worker's user turn", async () => {
   const { worker, lead, call, session, endTurn } = await setupWorkerProject(task);
@@ -187,4 +209,120 @@ it("reports waiting on background tasks in project_status while a worker's subag
   expect(await call(lead, "project_status")).toContain(
     `- ${worker.id} "${worker.name}" in ${worker.cwd} — idle — last reply: Waiting on independent review.`,
   );
+});
+
+it("canonicalizes legacy ACP models in project dispatch, preserves effort precedence, and keeps legacy preset personas", async () => {
+  const opus = "antigravity-acp/claude-opus-5-5";
+  const opusHigh = "antigravity-acp/claude-opus-5-5-high";
+  const flash = "antigravity-acp/gemini-3.8-flash";
+  const h = setupProjects();
+  h.host.modelOptions = () => [
+    { id: opus, backend: "pi", label: "Claude Opus 5.5", effortLevels: ["low", "medium", "high"] },
+    {
+      id: flash,
+      backend: "pi",
+      label: "Gemini 3.8 Flash",
+      effortLevels: ["low", "medium", "high"],
+    },
+  ];
+  const defaults: { model: string; effort?: string; quota_details_in_context: boolean } = {
+    model: opusHigh,
+    quota_details_in_context: false,
+  };
+  h.host.projectDefaults = () => defaults;
+  h.host.agentPresets = () => [
+    { name: "Perseus", model: opusHigh, avatar: "avatars/Perseus.jpg", color: "#C0C0C0" },
+    {
+      name: "Careful",
+      model: opusHigh,
+      effort: "medium",
+      avatar: "avatars/Allen.jpg",
+      color: "#8AB4F8",
+    },
+    { name: "Fast", effort: "low", avatar: "avatars/Laffey.jpg", color: "#D8A0D8" },
+  ];
+
+  // Lead created from legacy project default stores canonical model and implied high effort.
+  const { lead } = h.create("legacy-acp");
+  expect(lead.resolveAgent()?.info.model).toBe(opus);
+  expect(lead.resolveAgent()?.session.getState().config.effort).toBe("high");
+
+  // project_status displays canonical model/presets without duplicate model+effort text.
+  const status = await h.call(lead, "project_status");
+  expect(status).toContain(`"Perseus" (${opus}, effort high)`);
+  expect(status).toContain(`"Careful" (${opus}, effort medium)`);
+  expect(status).not.toContain(opusHigh);
+
+  // 1. Default worker inherits canonical model + implied high and matches legacy preset persona.
+  await h.call(lead, "start_session", { cwd: h.root, title: "default", task: "t1" });
+  expect(h.workers().at(-1)?.resolveAgent()?.info).toMatchObject({
+    name: "Perseus",
+    model: opus,
+  });
+  expect(h.workers().at(-1)?.resolveAgent()?.session.getState().config.effort).toBe("high");
+
+  // 2. Explicit per-call effort wins over legacy -high suffix.
+  await h.call(lead, "start_session", {
+    cwd: h.root,
+    title: "explicit-effort",
+    task: "t2",
+    model: opusHigh,
+    effort: "low",
+  });
+  expect(h.workers().at(-1)?.resolveAgent()?.info.model).toBe(opus);
+  expect(h.workers().at(-1)?.resolveAgent()?.session.getState().config.effort).toBe("low");
+
+  // 3. Named preset effort wins over project default and legacy suffix.
+  await h.call(lead, "start_session", {
+    cwd: h.root,
+    title: "preset-effort",
+    task: "t3",
+    preset: "Careful",
+  });
+  expect(h.workers().at(-1)?.resolveAgent()?.info).toMatchObject({ name: "Careful", model: opus });
+  expect(h.workers().at(-1)?.resolveAgent()?.session.getState().config.effort).toBe("medium");
+
+  await h.call(lead, "start_session", {
+    cwd: h.root,
+    title: "preset-over-default",
+    task: "t4",
+    preset: "Fast",
+  });
+  expect(h.workers().at(-1)?.resolveAgent()?.info).toMatchObject({ name: "Fast", model: opus });
+  expect(h.workers().at(-1)?.resolveAgent()?.session.getState().config.effort).toBe("low");
+
+  // 4. Explicit project default effort wins over legacy projects.model suffix.
+  defaults.effort = "low";
+  await h.call(lead, "start_session", { cwd: h.root, title: "project-effort", task: "t5" });
+  expect(h.workers().at(-1)?.resolveAgent()?.info.model).toBe(opus);
+  expect(h.workers().at(-1)?.resolveAgent()?.session.getState().config.effort).toBe("low");
+
+  // 5. Explicit legacy -high model request still supplies high when no per-call/preset effort is set.
+  await h.call(lead, "start_session", {
+    cwd: h.root,
+    title: "legacy-explicit",
+    task: "t6",
+    model: opusHigh,
+  });
+  expect(h.workers().at(-1)?.resolveAgent()?.info).toMatchObject({ name: "Perseus", model: opus });
+  expect(h.workers().at(-1)?.resolveAgent()?.session.getState().config.effort).toBe("high");
+
+  // 6. Explicit canonical IDs retain the matching configured/preset implied effort.
+  delete defaults.effort;
+  await h.call(lead, "start_session", {
+    cwd: h.root,
+    title: "canonical-project-default",
+    task: "t7",
+    model: opus,
+  });
+  expect(h.workers().at(-1)?.resolveAgent()?.session.getState().config.effort).toBe("high");
+
+  await h.call(lead, "start_session", {
+    cwd: h.root,
+    title: "canonical-preset-default",
+    task: "t8",
+    preset: "Perseus",
+    model: opus,
+  });
+  expect(h.workers().at(-1)?.resolveAgent()?.session.getState().config.effort).toBe("high");
 });

@@ -1,3 +1,4 @@
+import { samePathOrId, relativeUnder } from "../storage/path-identity";
 import { QuestionDialogs } from "./questions";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
@@ -16,14 +17,14 @@ import * as storage from "../storage/layout";
 import { lifecycleWriter, type LifecycleRecord } from "./lifecycle";
 import { attachments, dispatchAttempt, persistedInput, verifySessionHeader } from "./pi-storage";
 import { compactionEntries, completedCompaction } from "./pi-compaction";
-import { futureReset } from "../quota/reset";
+import { futureReset, isRateLimitError } from "../quota/reset";
 import { applyNonInteractiveGitEnv } from "./git-env";
 import { applyBrowserBridgeEnv } from "./browser-env";
 import { PI_CAPABILITIES, type BoundarySteer, type SessionEventMeta } from "./handle";
 import { HostSessionBase } from "./session-base";
 import { PanelBridge } from "./panel-bridge";
 import { PiProviderAdapter, type PiFailure, type NativeTool } from "./acp/adapter";
-import { DEFAULT_IDLE_RETIRE_SECONDS } from "../config/config";
+import { DEFAULT_IDLE_RETIRE_SECONDS, DEFAULT_PI_SUBAGENTS_DELEGATION } from "../config/config";
 import type {
   BackendRetireReason,
   BackendSessionEvents,
@@ -32,7 +33,12 @@ import type {
 import { allowsBoundarySteer, bundledProvider } from "./acp/capabilities";
 
 import { providerProcessTarget, type AcpProcessTarget } from "./acp/process-exit";
-import { discoverLocalPiPackages, prepareControlledPiAgentHome } from "./pi-agent-home";
+import {
+  discoverLocalPiPackages,
+  isWorkflowScriptsDisabled,
+  prepareControlledPiAgentHome,
+  readSubagentConfig,
+} from "./pi-agent-home";
 import { PiExtensionUi } from "./pi-extension-ui";
 import { PiRpcClient, PiRpcResponseError, type PiRpcSpawnOptions, type Command } from "./pi-rpc";
 import { encodePrompt } from "./pi-recovery";
@@ -94,6 +100,7 @@ function readOnlyToolset(tools: PanelToolset | null): PanelToolset {
 }
 
 const MEDIA_WARN_BYTES = 20 * 1024 * 1024;
+const SUBAGENT_RUN_TOOLS = new Set(["subagent", "subagent_workflow", "subagent_resume"]);
 const MEDIA_EXT = new Set(
   "png jpg jpeg gif webp bmp tif tiff heic heif avif mp4 mov webm mkv avi m4v mpeg mpg 3gp wav mp3 m4a ogg flac aac amr opus wma pdf".split(
     " ",
@@ -110,7 +117,7 @@ class Turn {
     { name: string; start: number; readPath?: string; native?: true }
   >();
   accepted = false;
-  failure?: PiFailure;
+  failure?: PiFailure & { rateLimited?: boolean };
   stoppedMessage?: AssistantMessage;
   settling?: { interrupted: boolean; drained: Promise<void> };
   reset = 0;
@@ -543,12 +550,13 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
   setModel(model: string, effort?: string) {
     const switching = this.engine && model !== this.config.model;
     if (switching) this.catalog.invalidateFilter();
-    const selected = this.catalog.find(model);
-    if (switching && !selected) throw Error(`Pi model not available: ${model}`);
-    const next = selected?.id ?? model;
+    const resolved = this.catalog.resolve(model, effort);
+    if (switching && !resolved) throw Error(`Pi model not available: ${model}`);
+    const next = resolved?.model.id ?? model;
+    const nextEffort = effort ?? resolved?.effort;
     if (next !== this.config.model) this.routed = false;
     this.config.model = next;
-    this.config.effort = effort;
+    this.config.effort = nextEffort;
     if (
       this.life.phase === "ready" &&
       !this.opening &&
@@ -686,7 +694,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
     const startedAt = performance.now();
     const c = this.config,
       options = this.options,
-      cwd = fs.realpathSync(c.cwd),
+      cwd = fs.realpathSync.native(c.cwd),
       layout = storage.yaatLayout(storage.resolveInstanceDir(c.dataDir, cwd));
     const dir = c.piSessionDir ?? layout.piSessionDir(c.workspaceId ?? "local");
     storage.ensurePrivateDir(dir, c.piSessionDir ?? layout.root);
@@ -738,6 +746,10 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
       return (shutdown ??= rpc?.shutdown() ?? Promise.resolve());
     };
     try {
+      const workflowScriptsDisabled = home
+        ? home.workflowScriptsDisabled
+        : isWorkflowScriptsDisabled(readSubagentConfig(agentDir));
+      const subagentsDelegation = c.piSubagents?.delegation ?? DEFAULT_PI_SUBAGENTS_DELEGATION;
       const env = applyNonInteractiveGitEnv({
         ...process.env,
         ...options.env,
@@ -745,10 +757,20 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
         YAAT_PANEL_KEY: key,
         YAAT_PANEL_TOKEN: token,
         YAAT_PANEL_PORT: String(port),
-        ...(this.childRoot ? { YAAT_PI_SUBAGENTS_ROOT: this.childRoot } : undefined),
+        ...(this.childRoot
+          ? {
+              YAAT_PI_SUBAGENTS_ROOT: this.childRoot,
+              YAAT_PI_SUBAGENTS_DELEGATION: subagentsDelegation,
+              YAAT_PI_SUBAGENTS_WORKFLOW_SCRIPTS_DISABLED: workflowScriptsDisabled ? "1" : "0",
+            }
+          : undefined),
       });
       applyBrowserBridgeEnv(env, options.catalogOnly ? undefined : options.sessionEnv?.());
-      if (!this.childRoot) delete env.YAAT_PI_SUBAGENTS_ROOT;
+      if (!this.childRoot) {
+        delete env.YAAT_PI_SUBAGENTS_ROOT;
+        delete env.YAAT_PI_SUBAGENTS_DELEGATION;
+        delete env.YAAT_PI_SUBAGENTS_WORKFLOW_SCRIPTS_DISABLED;
+      }
       if (c.readOnly) env.YAAT_READ_ONLY = "1";
       else delete env.YAAT_READ_ONLY;
       // Strip parent-session markers when YAAT itself runs inside a host Pi or subagent.
@@ -822,7 +844,12 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
         if (this.engine !== engine || !current()) return;
         if (!this.fileMaterialized && this.file && fs.existsSync(this.file))
           this.fileMaterialized = true;
-        if (!hardened && this.fileMaterialized && this.file && path.dirname(this.file) === dir) {
+        if (
+          !hardened &&
+          this.fileMaterialized &&
+          this.file &&
+          relativeUnder(dir, path.dirname(this.file)) === ""
+        ) {
           storage.restrictPrivateFile(this.file, layout.root);
           hardened = true;
         }
@@ -849,7 +876,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
 
       if (generation !== this.generation || state.sessionId !== id)
         throw new Error("Pi startup identity mismatch");
-      if (this.file && this.file !== state.sessionFile)
+      if (this.file && (!state.sessionFile || !samePathOrId(this.file, state.sessionFile)))
         throw new Error("Pi resumed a different session file");
       if (this.childRoot && (!ready.subagentsSessionId || !ready.requiredExtensionsRegistered))
         throw new Error("Pi subagent RPC unavailable");
@@ -1406,9 +1433,14 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
       turn.failure
         ? piUltraLimit(turn.failure.raw, message.model)
         : undefined;
+    const native = PiProviderAdapter.capabilities(message.provider, message.api).nativeLimitReset;
+    if (native && !ultra && turn.failure)
+      turn.failure.rateLimited =
+        msg.yaatRateLimited === true ||
+        typeof msg.yaatLimitReset === "number" ||
+        isRateLimitError(turn.failure.raw);
     const nativeReset =
-      PiProviderAdapter.capabilities(message.provider).nativeLimitReset &&
-      (!ultra || turn.ultraLimit?.kind === "allowance")
+      native && (!ultra || turn.ultraLimit?.kind === "allowance")
         ? futureReset(msg.yaatLimitReset)
         : undefined;
     turn.reset = classified?.resetsAt ?? nativeReset ?? 0;
@@ -1493,7 +1525,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
     if (f.type === "tool_execution_start") {
       const startedAt = Date.now();
       const args = obj(f.args);
-      if (name === "subagent") this.children.start(id, args);
+      if (SUBAGENT_RUN_TOOLS.has(name)) this.children.start(id, args, name);
       const use = formatPiToolUse(name, args, this.ownerTools, this.tools?.tools);
       turn.tools.set(id, {
         name: use.toolName,
@@ -1505,7 +1537,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
       return;
     }
 
-    if (name === "subagent") this.children.tool(id, result.details, done);
+    if (SUBAGENT_RUN_TOOLS.has(name)) this.children.tool(id, result.details, done);
     if (f.type === "tool_execution_update" && turn.tools.has(id)) this.emit("stream_progress");
     if (done) {
       const call = turn.tools.get(id);
@@ -1586,7 +1618,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
             refusalText: turn.refusal,
             ...(!ultraReset && { rateLimitType: "ultra_cooldown" }),
           }
-        : canRecover && !turn.ultraLimit && turn.reset
+        : canRecover && !turn.ultraLimit && futureReset(turn.reset)
           ? { resetsAt: turn.reset, refusalText: turn.refusal }
           : undefined;
     const rateLimit: SessionEventMeta["rateLimit"] =
@@ -1594,13 +1626,17 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
         ? { rateLimitType: "ultra_unavailable", turnFinal: true }
         : undefined;
     const terminalSpeed = turn.speed.snapshot();
+    const queueCooldown =
+      canRecover && !this.stopping && !limit && turn.failure?.rateLimited
+        ? { refusalText: turn.refusal }
+        : undefined;
     const terminal: host.StreamEvent =
       failure && !interrupted
         ? {
             kind: "error",
             content: failure.content,
-            ...(terminalSpeed && { outputSpeed: terminalSpeed }),
             ...((!swallowed?.error || (localTransport && !verifyTools)) &&
+              !queueCooldown &&
               !this.stopping &&
               classifyNetworkFailure({
                 backend: "pi",
@@ -1661,7 +1697,9 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
     this.set(ready);
     terminal.context = compact ? this.context : null;
     const meta: SessionEventMeta | undefined =
-      contextPending || limit || rateLimit ? { contextPending, limit, rateLimit } : undefined;
+      contextPending || limit || rateLimit || queueCooldown
+        ? { contextPending, limit, rateLimit, queueCooldown }
+        : undefined;
     this.emitEvent(terminal, meta);
     this.emit("done", terminal);
   }

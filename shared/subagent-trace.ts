@@ -1,4 +1,4 @@
-import type { SubagentStatus } from "./subagent-status";
+import { isOutstandingSubagentStatus, type SubagentStatus } from "./subagent-status";
 
 export const TRACE_MAX_EVENTS = 24;
 export const TRACE_MAX_BYTES = 32 * 1024;
@@ -30,6 +30,7 @@ export interface TraceRow {
   toolName?: string;
   toolUseId?: string;
   toolResult?: string;
+  liveOutput?: string;
   isMarkdown?: boolean;
   toolResultIsMarkdown?: boolean;
   failed?: boolean;
@@ -52,6 +53,7 @@ export interface TracePage {
   unavailable?: true;
   prompt?: string;
   result?: string;
+  liveText?: string;
   usage?: TraceUsage;
 }
 
@@ -65,6 +67,7 @@ interface TraceRun {
   transcriptRevision?: number;
   summary?: string;
   prompt?: string;
+  liveText?: string;
   usage?: TraceUsage;
   events?: TraceEvent[];
 }
@@ -75,6 +78,7 @@ interface TraceEvent {
   toolName?: string;
   toolUseId?: string;
   toolResult?: string;
+  liveOutput?: string;
   isMarkdown?: boolean;
   toolResultIsMarkdown?: boolean;
   toolResultIsError?: boolean;
@@ -126,11 +130,13 @@ function rowOf(event: TraceEvent, chars: number, includeChild: boolean): TraceRo
   const childId = child?.taskId;
   const showChild = includeChild && child && childId && childId.length <= TRACE_ID_CHARS;
   const content = showChild ? "" : child ? (child.summary ?? child.description) : event.content;
+  const showLiveOutput = event.toolResult == null && !!event.liveOutput;
   const truncated =
     (!!child && !showChild) ||
     (showChild && child.description.length > Math.min(chars, 160)) ||
     (content?.length ?? 0) > chars ||
     (event.toolResult?.length ?? 0) > chars ||
+    (showLiveOutput && event.liveOutput!.length > chars) ||
     (event.toolName?.length ?? 0) > Math.min(chars, 80);
   return {
     kind: clip(event.kind, 40) ?? "event",
@@ -141,6 +147,7 @@ function rowOf(event: TraceEvent, chars: number, includeChild: boolean): TraceRo
         ? event.toolUseId
         : undefined,
     toolResult: clip(event.toolResult, chars),
+    ...(showLiveOutput && { liveOutput: clip(event.liveOutput, chars) }),
     ...(event.isMarkdown && { isMarkdown: true }),
     ...(event.toolResultIsMarkdown && { toolResultIsMarkdown: true }),
     ...((event.toolResultIsError || event.isError) && { failed: true }),
@@ -207,23 +214,27 @@ export function readTracePage(
       page.truncated = true;
     }
   }
-  if (run?.prompt != null || run?.summary != null) {
-    // Fit both fields fairly; use exact wire sizes for escaping and UTF-8.
+  const activeLiveText =
+    run && isOutstandingSubagentStatus(run.status) && run.liveText ? run.liveText : undefined;
+  if (run?.prompt != null || run?.summary != null || activeLiveText != null) {
+    // Fit metadata fields fairly; use exact wire sizes for escaping and UTF-8.
     function withText(chars: number): TracePage {
       return {
         ...page,
         prompt: chars ? clip(run?.prompt, chars) : undefined,
         result: chars ? clip(run?.summary, chars) : undefined,
+        ...(activeLiveText != null && chars ? { liveText: clip(activeLiveText, chars) } : {}),
         truncated:
           page.truncated ||
           (run?.prompt?.length ?? 0) > chars ||
-          (run?.summary?.length ?? 0) > chars,
+          (run?.summary?.length ?? 0) > chars ||
+          (activeLiveText?.length ?? 0) > chars,
       };
     }
     let low = 0;
     let high = Math.min(
       TRACE_TEXT_CHARS,
-      Math.max(run?.prompt?.length ?? 0, run?.summary?.length ?? 0),
+      Math.max(run?.prompt?.length ?? 0, run?.summary?.length ?? 0, activeLiveText?.length ?? 0),
     );
     if (traceBytes(withText(high)) <= metadataBudget) low = high;
     while (low < high) {

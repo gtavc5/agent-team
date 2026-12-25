@@ -212,10 +212,39 @@
   gap: 6px;
   margin-left: auto;
 }
-.ap-add {
+.panel-btn.ap-add {
+  min-height: var(--hit-row);
+  padding-inline: 8px;
+  border-radius: var(--radius);
   color: var(--accent-text);
-  background: var(--accent-soft);
-  border-color: color-mix(in srgb, var(--accent) 36%, var(--border-strong));
+  background: transparent;
+  border-color: transparent;
+}
+.ap-session-foot .panel-btn:not(.danger) {
+  min-height: var(--hit-row);
+  padding-inline: 8px;
+  border-radius: var(--radius);
+  color: var(--text-secondary);
+  background: transparent;
+  border-color: transparent;
+  font-weight: 400;
+}
+.ap-session-foot .report-switch {
+  min-height: var(--hit-row);
+  padding-inline: 8px;
+  border-radius: var(--radius);
+}
+@media (hover: hover) {
+  .panel-btn.ap-add:hover:not(:disabled, [aria-pressed="true"], [aria-expanded="true"]) {
+    color: var(--accent-text);
+    background: var(--accent-soft);
+    border-color: transparent;
+  }
+  .ap-session-foot .panel-btn:not(.danger):hover:not(:disabled) {
+    color: var(--text-primary);
+    background: var(--bg-hover);
+    border-color: transparent;
+  }
 }
 .ap-location {
   display: flex;
@@ -551,9 +580,6 @@
   }
   .ap-session-head {
     padding: 0 var(--ap-pad) 0 0;
-    & .ap-add {
-      padding-inline: 8px;
-    }
     gap: 0;
     & .ap-when {
       margin-left: var(--space-2);

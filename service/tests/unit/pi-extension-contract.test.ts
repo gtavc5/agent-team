@@ -749,6 +749,30 @@ it("carries an exact Ultra allowance reset, not a per-minute hint", async () => 
   expect(fail("429 Rate limit exceeded (requests per minute)")).toBeUndefined();
 });
 
+it("distinguishes subsecond reset evidence from a queue-only 429", async () => {
+  const h = await fixture();
+  const failure = piFrames("messages/retry-failed").find(
+    (f) => f.type === "message_end" && f.message?.stopReason === "error",
+  )!;
+  const message = { ...failure.message, errorMessage: "429 usage_limit_reached: model_cooldown" };
+  const now = Date.now();
+  vi.setSystemTime(now);
+  try {
+    h.run("after_provider_response", {
+      status: 429,
+      headers: { "retry-after-ms": "250", "retry-after": "1" },
+    });
+    expect(h.run("message_end", { message })).toMatchObject({
+      message: { yaatLimitReset: now / 1000 + 0.25 },
+    });
+    h.run("after_provider_response", { status: 429, headers: {} });
+    expect(h.run("message_end", failure)).toMatchObject({ message: { yaatRateLimited: true } });
+    expect(h.run("message_end", failure)).toBeUndefined();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("keeps native rate-limit evidence on its own failed response", async () => {
   const h = await fixture();
   const at = Math.floor(Date.now() / 1000) + 300;
@@ -832,4 +856,106 @@ it("normalizes only missed transient backend-unavailable errors via a pure messa
       errorMessage: "backend_unavailable: x",
     }),
   ).toBeUndefined();
+});
+
+it("injects parent-only principle-based subagent delegation policy and omits it for children, read-only, and manual+scripts-enabled sessions", async () => {
+  const runBefore = async (
+    env: Record<string, string | undefined>,
+    selectedTools: string[],
+    child?: "env" | "header",
+  ) => {
+    for (const [k, v] of Object.entries({
+      YAAT_READ_ONLY: undefined,
+      YAAT_PI_SUBAGENTS_DELEGATION: undefined,
+      YAAT_PI_SUBAGENTS_WORKFLOW_SCRIPTS_DISABLED: undefined,
+      ...env,
+    }))
+      vi.stubEnv(k, v);
+    const h = await fixture(child);
+    const options = { selectedTools: [...selectedTools], sections: {} as Record<string, string> };
+    if (h.hooks.has("before_agent_start")) {
+      await h.run("before_agent_start", { systemPromptOptions: options });
+    }
+    return options.sections.subagent_delegation;
+  };
+
+  const proactiveDisabled = await runBefore(
+    {
+      YAAT_PI_SUBAGENTS_DELEGATION: "proactive",
+      YAAT_PI_SUBAGENTS_WORKFLOW_SCRIPTS_DISABLED: "1",
+    },
+    ["read", "subagent"],
+  );
+  expect(proactiveDisabled).toContain("STANDING DELEGATION POLICY (YAAT default):");
+  expect(proactiveDisabled).toContain("worktree: true");
+  expect(proactiveDisabled).toContain("options.chain");
+  expect(proactiveDisabled).toContain("subagent_workflow");
+  expect(proactiveDisabled).toContain("16 KiB");
+  expect(proactiveDisabled).toContain("options.gate");
+  expect(proactiveDisabled).not.toMatch(/<~20|>150k/i);
+
+  const proactiveEnabled = await runBefore(
+    {
+      YAAT_PI_SUBAGENTS_DELEGATION: "proactive",
+      YAAT_PI_SUBAGENTS_WORKFLOW_SCRIPTS_DISABLED: "0",
+    },
+    ["read", "subagent"],
+  );
+  expect(proactiveEnabled).toContain("STANDING DELEGATION POLICY (YAAT default):");
+  expect(proactiveEnabled).not.toContain("`workflow-scripts` is disabled here.");
+  expect(proactiveEnabled).toContain("16 KiB");
+
+  const manualDisabled = await runBefore(
+    {
+      YAAT_PI_SUBAGENTS_DELEGATION: "manual",
+      YAAT_PI_SUBAGENTS_WORKFLOW_SCRIPTS_DISABLED: "1",
+    },
+    ["read", "subagent"],
+  );
+  expect(manualDisabled).toContain("`workflow-scripts` is disabled here.");
+  expect(manualDisabled).not.toContain("STANDING DELEGATION POLICY");
+
+  expect(
+    await runBefore(
+      {
+        YAAT_PI_SUBAGENTS_DELEGATION: "manual",
+        YAAT_PI_SUBAGENTS_WORKFLOW_SCRIPTS_DISABLED: "0",
+      },
+      ["read", "subagent"],
+    ),
+  ).toBeUndefined();
+
+  expect(
+    await runBefore(
+      {
+        YAAT_PI_SUBAGENTS_DELEGATION: "proactive",
+        YAAT_PI_SUBAGENTS_WORKFLOW_SCRIPTS_DISABLED: "1",
+      },
+      ["read"],
+    ),
+  ).toBeUndefined();
+
+  expect(
+    await runBefore(
+      {
+        YAAT_READ_ONLY: "1",
+        YAAT_PI_SUBAGENTS_DELEGATION: "proactive",
+        YAAT_PI_SUBAGENTS_WORKFLOW_SCRIPTS_DISABLED: "1",
+      },
+      ["read", "subagent"],
+    ),
+  ).toBeUndefined();
+
+  for (const child of ["env", "header"] as const) {
+    expect(
+      await runBefore(
+        {
+          YAAT_PI_SUBAGENTS_DELEGATION: "proactive",
+          YAAT_PI_SUBAGENTS_WORKFLOW_SCRIPTS_DISABLED: "1",
+        },
+        ["read", "subagent"],
+        child,
+      ),
+    ).toBeUndefined();
+  }
 });

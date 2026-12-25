@@ -254,7 +254,7 @@ export class ProjectReporting {
         const superseded = new Set(
           w
             .lastDelivered()
-            .filter(({ since, stopped }) => since || stopped === "user")
+            .filter(({ since, stopped, answered }) => since || stopped === "user" || answered)
             .map(({ input }) => input.id),
         );
         let committed = false;

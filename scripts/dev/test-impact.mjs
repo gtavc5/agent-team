@@ -1,6 +1,7 @@
+import { diskSpelling, relativeUnder } from "../../service/src/storage/path-identity.ts";
 import { execFileSync } from "node:child_process";
 import { globSync, readFileSync, statSync } from "node:fs";
-import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { dirname, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { REPO_ROOT } from "./script-paths.mjs";
 import { importSpecifiers, resolveSource } from "./source-syntax.ts";
@@ -327,15 +328,14 @@ export function impactArgs(args, slow = false) {
   if (values.files) {
     if (!positionals.length) throw Error("--files needs at least one file");
     files = positionals.map((arg) => {
-      const file = local(resolve(REPO_ROOT, slash(arg)));
+      const absolute = diskSpelling(resolve(REPO_ROOT, slash(arg)));
+      const file = relativeUnder(REPO_ROOT, absolute);
       if (
-        isAbsolute(file) ||
-        file === ".." ||
-        file.startsWith("../") ||
-        (!dryRun && !statSync(resolve(REPO_ROOT, file), { throwIfNoEntry: false })?.isFile())
+        file === undefined ||
+        (!dryRun && !statSync(absolute, { throwIfNoEntry: false })?.isFile())
       )
         throw Error(`Expected a repository file: ${arg}`);
-      return file;
+      return slash(file);
     });
   } else {
     if (positionals.length > 1) throw Error("Use one Git base or --files <paths>");

@@ -2,6 +2,7 @@ import { parseQueryClauses } from "../../../shared/search-query";
 import * as fs from "fs";
 import * as path from "path";
 import { QUOTA_STALE_AFTER, type QuotaState } from "../../../shared/quota";
+import { isUnsentInboxRow } from "../workspace/delivery-queue";
 import { gitStatus, gitWorktrees } from "../repo/git";
 import {
   type EntryInfo,
@@ -16,7 +17,7 @@ import { originLabel, type Workspace } from "../workspace/workspace";
 import { issueSummary } from "./issue-board";
 import type { IssueStore } from "./issues";
 import type { ObjectiveStore } from "./objectives";
-import { canonicalPath, containsFolder, sameRoot } from "./paths";
+import { inFolders, sameRoot } from "./paths";
 import { oneLine, projectLead, projectMembers, sessionState } from "./session-view";
 import type { Project, ProjectStore } from "./store";
 import type { PanelApi } from "./domain";
@@ -83,11 +84,10 @@ export function projectQueries(deps: ProjectQueryDeps): QueryTools {
     // A project's history includes archived sessions with no project in its folders.
     const root = target && store.require(target.id).root;
     if (root) {
-      const roots = await gitWorktrees(root);
+      const inProject = inFolders(await gitWorktrees(root));
       for (const w of host.workspaces()) {
         if (!w.isArchived || w.projectLink) continue;
-        const cwd = canonicalPath(w.cwd);
-        if (roots.some((r) => containsFolder(canonicalPath(r), cwd))) sessions.push(w);
+        if (inProject(w.cwd)) sessions.push(w);
       }
     }
     return (target ? [...new Set(sessions)] : sessions).sort(
@@ -122,6 +122,12 @@ export function projectQueries(deps: ProjectQueryDeps): QueryTools {
         project.root ? `Repository: ${project.root}` : "No Git repository.",
         `Notes: ${store.notesDir(projectId)}`,
       ];
+      const lead = dispatch ? projectLead(host, project) : undefined;
+      const pending = lead?.messages.filter((row) => row.queuedFor && isUnsentInboxRow(row)).length;
+      if (pending)
+        out.push(
+          `Pending inbox: ${pending} worker report${pending === 1 ? "" : "s"} queued for you — end your turn to receive ${pending === 1 ? "it" : "them"}.`,
+        );
       if (dispatch) out.push("", dispatch);
       const quota = host.quotaState?.();
       if (quota?.rows.length) {
@@ -202,13 +208,14 @@ export function projectQueries(deps: ProjectQueryDeps): QueryTools {
         : target(projectId, project);
       const base = selected ?? store.require(projectId);
       const within =
-        folder && path.resolve(base.root ?? projectLead(host, base)?.cwd ?? baseDir, folder);
+        folder &&
+        inFolders([path.resolve(base.root ?? projectLead(host, base)?.cwd ?? baseDir, folder)]);
       const rawSessions = restrictToProject
         ? session
           ? [await projectAllowedSession(projectId, session)]
           : await scope(selected)
         : await scope(selected, session);
-      const sessions = rawSessions.filter((w) => !within || containsFolder(within, w.cwd));
+      const sessions = rawSessions.filter((w) => !within || within(w.cwd));
       const names = new Map(sessions.map((w) => [w.id, w.name]));
       const kinds: EntryKind[] =
         requestedKinds ??

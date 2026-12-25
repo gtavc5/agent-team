@@ -483,10 +483,25 @@ function AppShell() {
           aria-valuemax={SIDEBAR_MAX}
           aria-valuenow={sidebarWidth}
           tabIndex={0}
+          onFocus={(event) => {
+            if (event.currentTarget.matches(":focus-visible")) {
+              event.currentTarget.style.removeProperty("--resize-y");
+            }
+          }}
+          onPointerEnter={(event) => {
+            event.currentTarget.style.setProperty(
+              "--resize-y",
+              `${event.clientY - event.currentTarget.getBoundingClientRect().top}px`,
+            );
+          }}
           onPointerDown={(event) => {
             if (event.button !== 0) return;
             // Snapping the sidebar shut removes its box while the handle keeps capture.
             const handle = event.currentTarget;
+            handle.style.setProperty(
+              "--resize-y",
+              `${event.clientY - handle.getBoundingClientRect().top}px`,
+            );
             dragOrigin.current =
               handle.getBoundingClientRect().left +
               handle.offsetWidth / 2 -
@@ -494,7 +509,12 @@ function AppShell() {
             handle.setPointerCapture(event.pointerId);
           }}
           onPointerMove={(event) => {
-            if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
+            const handle = event.currentTarget;
+            handle.style.setProperty(
+              "--resize-y",
+              `${event.clientY - handle.getBoundingClientRect().top}px`,
+            );
+            if (!handle.hasPointerCapture(event.pointerId)) return;
             const rawWidth = Math.round(event.clientX - dragOrigin.current);
             setDesktopSidebar((sidebar) =>
               rawWidth < SIDEBAR_SNAP

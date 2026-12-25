@@ -2,14 +2,29 @@ import type { StreamEvent } from "./stream-events";
 
 // Pi's extension tool formatter writes the original arguments as a JSON fence.
 export function isReplyWorkflowCall(event: StreamEvent): boolean {
-  if (
-    event.kind !== "tool_use" ||
-    (event.toolName ?? /^\*\*([^*]+)\*\*/.exec(event.content)?.[1]) !== "subagent"
-  )
-    return false;
+  if (event.kind !== "tool_use") return false;
+  const name = event.toolName ?? /^\*\*([^*]+)\*\*/.exec(event.content)?.[1];
+  if (name !== "subagent" && name !== "subagent_workflow") return false;
   if (event.replyWorkflow) return true;
-  const json = /^\*\*subagent\*\*\n(`{3,})json\n([\s\S]+)\n\1$/.exec(event.content)?.[2];
+  const match = /^\*\*(subagent(?:_workflow)?)\*\*(?:\n(`{3,})json\n([\s\S]+)\n\2)?$/.exec(
+    event.content,
+  );
+  if (!match || match[1] !== name) return false;
+  const json = match[3];
   if (!json) return false;
+  if (name === "subagent_workflow") {
+    try {
+      const args = JSON.parse(json) as {
+        script?: unknown;
+        file?: unknown;
+        name?: unknown;
+      } | null;
+      const absent = (value: unknown) => value == null || value === "null";
+      return absent(args?.script) && absent(args?.file) && absent(args?.name);
+    } catch {
+      return false;
+    }
+  }
   try {
     const args = JSON.parse(json) as { workflow?: unknown; options?: { script?: unknown } } | null;
     // Pi normalizes these model-supplied string values before executing the call.

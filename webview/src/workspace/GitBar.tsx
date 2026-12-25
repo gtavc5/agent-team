@@ -50,7 +50,7 @@ export function GitBar({ git, pr }: { git: GitInfo | null; pr: PrInfo | null }) 
         <span className="ws-info-item ws-info-branch" title={dirtyTitle}>
           <Icon name="branch" />
           <span className="ws-branch-name">{git.branch}</span>
-          {git.dirty > 0 && <span className="git-badge git-dirty">●{git.dirty}</span>}
+          {git.dirty > 0 && <span className="git-badge git-dirty">{git.dirty}</span>}
           {git.ahead > 0 && <span className="git-badge git-ahead">↑{git.ahead}</span>}
           {git.behind > 0 && <span className="git-badge git-behind">↓{git.behind}</span>}
         </span>

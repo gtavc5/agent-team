@@ -57,11 +57,9 @@ export type PiSubagentsDelegation = "proactive" | "manual";
 
 export interface PiSubagentsConfig {
   delegation: PiSubagentsDelegation;
-  advertise: string[];
 }
 
 export const DEFAULT_PI_SUBAGENTS_DELEGATION: PiSubagentsDelegation = "proactive";
-export const DEFAULT_PI_SUBAGENTS_ADVERTISE = ["scout", "worker", "reviewer", "oracle"] as const;
 
 export interface PiConfig {
   enabled: boolean;
@@ -288,15 +286,9 @@ export interface AppConfig {
   pi: PiConfig;
 }
 
-const piSubagentRoleName = z
-  .string({ error: "must be a non-empty role name" })
-  .transform((value) => value.trim())
-  .pipe(z.string().min(1, { message: "must be a non-empty role name" }));
-
 const piSubagentsSchema = tomlTableSchema("must be a table").pipe(
   z.object({
     delegation: z.enum(["proactive", "manual"]).default(DEFAULT_PI_SUBAGENTS_DELEGATION),
-    advertise: z.array(piSubagentRoleName).default(() => [...DEFAULT_PI_SUBAGENTS_ADVERTISE]),
   }),
 );
 

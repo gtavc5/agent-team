@@ -60,7 +60,7 @@ export function toWireEvent(e: StreamEvent): StreamEvent {
 }
 
 export function toWireStreamEvent(e: StreamEvent, message: Message): StreamEvent {
-  if (!e.subagent?._innerEvent) return toWireEvent(e);
+  if (!e.subagent?._innerEvent && e.subagent?.liveText === undefined) return toWireEvent(e);
   const owner = message.events?.find(
     (start) => start.kind === "subagent_start" && start.subagent?.taskId === e.subagent?.taskId,
   )?.subagent;
@@ -124,6 +124,8 @@ export function summarizeEvent(e: StreamEvent): StreamEvent {
         base.resultLength = e.toolResult.length;
         if (viewImage && (e.toolResult === "" || e.toolResult === "done"))
           base.toolResult = e.toolResult;
+      } else if (e.liveOutput != null) {
+        base.liveOutput = e.liveOutput;
       }
       break;
     }

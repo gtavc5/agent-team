@@ -1,5 +1,6 @@
 // Seed a dev instance with a remote-free Git clone, worktrees, transcripts and a board.
 // No sessions start. Usage: npm run demo -- .yaat/dev-9801
+import { realPathNear } from "../../service/src/storage/path-identity";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -86,14 +87,16 @@ export function seedDemo(baseDir: string, options: SeedDemoOptions = {}): SeedDe
   if (path.basename(base) === ".agent-team") {
     throw new Error(`${base} is a legacy data directory; seed a new instance instead`);
   }
-  const inRepo = path.relative(ROOT, base);
-  if (
-    inRepo !== ".." &&
-    !inRepo.startsWith(`..${path.sep}`) &&
-    !path.isAbsolute(inRepo) &&
-    !inRepo.startsWith(`.yaat${path.sep}`)
-  ) {
-    throw new Error(`${base} is in the repository; use a dir under .yaat/ or outside it`);
+  for (const candidate of [base, realPathNear(base)]) {
+    const inRepo = path.relative(ROOT, candidate);
+    if (
+      inRepo !== ".." &&
+      !inRepo.startsWith(`..${path.sep}`) &&
+      !path.isAbsolute(inRepo) &&
+      !inRepo.startsWith(`.yaat${path.sep}`)
+    ) {
+      throw new Error(`${base} is in the repository; use a dir under .yaat/ or outside it`);
+    }
   }
   const config = fs.lstatSync(configFile, { throwIfNoEntry: false });
   if (config && !config.isFile()) throw new Error(`${configFile} must be a regular file`);

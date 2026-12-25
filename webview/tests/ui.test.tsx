@@ -230,6 +230,88 @@ describe("message status row", () => {
     expect(container.textContent).toContain("ctx unknown");
     expect(container.textContent).not.toContain("272k");
   });
+
+  it("places agent effort inline on Line 1 and timestamp + context on Line 2 without effort prefix", () => {
+    const { container, rerender } = render(
+      view({
+        effort: "xhigh",
+        fast: true,
+        context: { tokens: 279000, window: 450000 },
+      }),
+    );
+    const header = container.querySelector(".message-header")!;
+    const status = container.querySelector(".message-status")!;
+    expect(header.querySelector(".message-effort")?.textContent).toBe("· xhigh");
+    expect(header.textContent).not.toContain("effort");
+    expect(header.querySelector(".message-time")).toBeNull();
+    expect(status.querySelector(".message-time")?.textContent).toBeTruthy();
+    expect(status.textContent).toContain("62% / 450k");
+    expect(status.textContent).toContain("⚡ fast");
+    expect(status.textContent).not.toContain("effort");
+
+    rerender(
+      <MessageItem
+        msg={{ ...base, effort: "high", model: "" }}
+        agents={[makeAgent("a1", { name: "Alice", model: "" })]}
+      />,
+    );
+    expect(container.querySelector(".message-header .message-effort")?.textContent).toBe("high");
+  });
+
+  it("places user and lead dispatch identity on Line 1 and timestamp + delivery badges on Line 2", () => {
+    const userMsg = message("u1", {
+      kind: "user",
+      agentId: null,
+      content: "Ship it",
+      timestamp: base.timestamp,
+      status: "queued",
+      triggerId: "sched-1",
+    });
+    const { container, rerender } = render(viewMessage(userMsg));
+    const header = container.querySelector(".message-header")!;
+    const status = container.querySelector(".message-status")!;
+    expect(header.querySelector(".user-author")?.textContent).toBe("You");
+    expect(header.querySelector(".message-time")).toBeNull();
+    expect(header.querySelector(".queued-badge")).toBeNull();
+    expect(header.querySelector(".message-scheduled")).toBeNull();
+    expect(status.querySelector(".message-time")?.textContent).toBeTruthy();
+    expect(status.querySelector(".queued-badge")).not.toBeNull();
+    expect(status.querySelector(".message-scheduled")?.textContent).toContain("Scheduled");
+
+    rerender(
+      viewMessage({
+        ...userMsg,
+        status: "done",
+        triggerId: undefined,
+        from: { workspaceId: "ws-lead", name: "Lead", role: "lead" },
+      }),
+    );
+    expect(container.querySelector(".message-header .from-author")?.textContent).toBe("Lead");
+    expect(container.querySelector(".message-header .message-time")).toBeNull();
+    expect(container.querySelector(".message-status .message-time")?.textContent).toBeTruthy();
+  });
+
+  it("keeps compact header single-line without duplicating timestamp or streaming dot", () => {
+    const { container } = render(
+      viewMessage(
+        turn("c1", {
+          status: "streaming",
+          effort: "high",
+          context: { tokens: 1000, window: 100000 },
+          content: "Continuation",
+          timestamp: base.timestamp,
+        }),
+        { compact: true },
+      ),
+    );
+    expect(container.querySelector(".message-header")).toBeNull();
+    expect(container.querySelector(".compact-header .message-time")?.textContent).toBeTruthy();
+    expect(container.querySelectorAll(".message-time")).toHaveLength(1);
+    expect(container.querySelectorAll(".streaming-dot")).toHaveLength(1);
+    expect(container.querySelector(".message-status .message-time")).toBeNull();
+    expect(container.querySelector(".message-status")?.textContent).toContain("1% / 100k");
+    expect(container.querySelector(".message-status")?.textContent).not.toContain("effort");
+  });
 });
 
 it("shows a live branch and its PR, and removes stale git data when absent", async () => {
@@ -485,6 +567,68 @@ describe("reply workflow scripts", () => {
     expect(view.queryByText(/documented example/)).toBeNull();
     view.rerender(viewMessage({ ...live, status: "done" }));
     expect(view.getByText(/documented example/)).toBeTruthy();
+  });
+
+  it("folds reply workflow fences for 0.91.0 subagent_workflow calls live and on summary reload while keeping file calls in prose", () => {
+    const body = "Running.\n\n```js workflow\nconst v091Script = 42;\n```";
+    const completed = applyEventsToMessage(streaming("wf-091"), [
+      { kind: "text_delta", content: body },
+      {
+        ...tool("subagent_workflow", { async: true }),
+        toolUseId: "wf-1",
+        contentOffset: body.length,
+      },
+      { kind: "tool_result", toolUseId: "wf-1", content: "Started", isError: false },
+      { kind: "text_delta", content: "Done." },
+    ]);
+    const view = render(viewMessage(completed));
+    expect(view.getByText("Running.")).toBeTruthy();
+    expect(view.getByText("Done.")).toBeTruthy();
+    expect(view.container.textContent).not.toContain("v091Script");
+    fireEvent.click(view.getByRole("button", { name: "Expand steps" }));
+    expect(view.container.querySelector(".event-tool_use .language-js")?.textContent).toContain(
+      "v091Script",
+    );
+    view.unmount();
+
+    const summarized = render(
+      viewMessage({
+        ...completed,
+        status: "done",
+        detail: "summary",
+        events: completed.events?.map((event) => summarizeEvent({ ...event, kind: "tool_use" })),
+      }),
+    );
+    expect(summarized.container.textContent).not.toContain("v091Script");
+    fireEvent.click(summarized.getByRole("button", { name: "Expand steps" }));
+    expect(
+      summarized.container.querySelector(".event-tool_use .language-js")?.textContent,
+    ).toContain("v091Script");
+    summarized.unmount();
+
+    const fileCall = applyEventsToMessage(streaming("wf-file"), [
+      { kind: "text_delta", content: body },
+      {
+        ...tool("subagent_workflow", { file: "./run.js" }),
+        toolUseId: "wf-2",
+        contentOffset: body.length,
+      },
+      { kind: "tool_result", toolUseId: "wf-2", content: "Started", isError: false },
+    ]);
+    const fileView = render(viewMessage({ ...fileCall, status: "done" }));
+    expect(fileView.container.textContent).toContain("v091Script");
+    fileView.unmount();
+
+    // Summary reload strips JSON args from tool_use; file-based subagent_workflow must still stay in prose.
+    const fileSummary = render(
+      viewMessage({
+        ...fileCall,
+        status: "done",
+        detail: "summary",
+        events: fileCall.events?.map((event) => summarizeEvent({ ...event, kind: "tool_use" })),
+      }),
+    );
+    expect(fileSummary.container.textContent).toContain("v091Script");
   });
 });
 

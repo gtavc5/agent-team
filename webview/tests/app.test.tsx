@@ -248,14 +248,11 @@ describe("composer", { tags: ["fast"] }, () => {
     const model = { id: "test-model", label: "Test model", backend: "pi" };
     receive(sock, { type: "models_update", models: [model] });
     await openAgents();
-    for (const [setting, value] of [
-      ["reasoning effort", "high"],
-      ["model", model.id],
-    ]) {
-      fireEvent.change(screen.getByRole("combobox", { name: `Alice's ${setting}` }), {
-        target: { value },
-      });
-    }
+    fireEvent.change(screen.getByRole("combobox", { name: "Alice's reasoning effort" }), {
+      target: { value: "high" },
+    });
+    fireEvent.click(screen.getByRole("combobox", { name: "Alice's model" }));
+    fireEvent.click(screen.getByRole("option", { name: model.label }));
     expect(sock.frames("send_message")).toMatchObject([
       { content: "first" },
       { content: "second" },
@@ -695,5 +692,30 @@ describe("read state shared by every device", { tags: ["fast"] }, () => {
     expect(marks(sock)).toEqual([]);
     windowEvent("keydown");
     expect(marks(sock)).toEqual(["w1"]);
+  });
+
+  it("shows multi-agent idle status in lowercase with a spaced decorative separator", () => {
+    boot([], {
+      agents: [AGENT, { ...AGENT, id: "a2", name: "Bob" }],
+    });
+    const status = document.getElementById("agent-status")!;
+    expect(status.textContent).toBe("2 agents · ready");
+    expect(status.querySelector(".agents-chip-sep")?.getAttribute("aria-hidden")).toBe("true");
+  });
+
+  it("enables side-panel width easing only across already-open panels", async () => {
+    boot([], {});
+    const body = () => document.querySelector(".workspace-body")!;
+    expect(body().hasAttribute("data-panel-animate")).toBe(false);
+    await openAgents();
+    expect(body().hasAttribute("data-panel-animate")).toBe(false);
+    fireEvent.click(screen.getAllByRole("button", { name: "Files" })[0]);
+    await flushEffects();
+    expect(body().hasAttribute("data-panel-animate")).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Close Files" }));
+    await flushEffects();
+    expect(body().hasAttribute("data-panel-animate")).toBe(false);
+    await openAgents();
+    expect(body().hasAttribute("data-panel-animate")).toBe(false);
   });
 });

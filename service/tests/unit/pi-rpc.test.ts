@@ -11,8 +11,6 @@ import * as path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_PI_SUBAGENTS_CONFIG,
-  DEFAULT_SUBAGENT_TOOL_DESCRIPTION,
-  PI_SUBAGENTS_SKILL_EXCLUDE,
   discoverLocalPiPackages,
   resolveBundledAcpEntry,
   type PiPackageEntry,
@@ -607,9 +605,7 @@ describe("prepareControlledPiAgentHome", () => {
     const first = runtime();
     expect(first.resolvedPackages.piAntigravityEntryPath).toBe(entry);
     expect(JSON.parse(fs.readFileSync(first.settingsPath, "utf8"))).toMatchObject({
-      packages: [
-        { source: fs.realpathSync.native(subagents), skills: [PI_SUBAGENTS_SKILL_EXCLUDE] },
-      ],
+      packages: [fs.realpathSync.native(subagents)],
     });
     expect(fs.readFileSync(path.join(sourceAgentDir, "settings.json"), "utf8")).toBe(
       hostSettingsBefore,
@@ -628,9 +624,7 @@ describe("prepareControlledPiAgentHome", () => {
     const aliased = runtime();
     expect(aliased.resolvedPackages.piAntigravityEntryPath).toBe(entry);
     expect(JSON.parse(fs.readFileSync(aliased.settingsPath, "utf8"))).toMatchObject({
-      packages: [
-        { source: fs.realpathSync.native(subagents), skills: [PI_SUBAGENTS_SKILL_EXCLUDE] },
-      ],
+      packages: [fs.realpathSync.native(subagents)],
     });
     expect(
       runtime({ excludePackages: ["pi-antigravity-acp-provider"] }).resolvedPackages
@@ -697,7 +691,7 @@ describe("prepareControlledPiAgentHome", () => {
     expect(discoverLocalPiPackages(sourceAgentDir).piSubagentsRoot).toBeUndefined();
   });
 
-  it("seeds zero-config pi-subagents defaults, shallow-merges host overrides without mutating host symlinks, and seeds fallback tool descriptions", () => {
+  it("seeds zero-config pi-subagents defaults, strips removed 0.91.0 host keys without mutating host files, and cleans stale managed tool descriptions", () => {
     const { sourceAgentDir, runtime } = source();
     const initial = runtime();
     const managedSubagentCfg = path.join(initial.piAgentDir, "extensions/subagent/config.json");
@@ -707,20 +701,24 @@ describe("prepareControlledPiAgentHome", () => {
     expect(JSON.parse(fs.readFileSync(managedSubagentCfg, "utf8"))).toEqual(
       DEFAULT_PI_SUBAGENTS_CONFIG,
     );
-    expect(fs.lstatSync(managedToolDesc).isFile()).toBe(true);
-    expect(fs.readFileSync(managedToolDesc, "utf8")).toBe(DEFAULT_SUBAGENT_TOOL_DESCRIPTION);
+    expect(fs.lstatSync(managedToolDesc, { throwIfNoEntry: false })).toBeUndefined();
 
     const hostSubagentCfg = path.join(sourceAgentDir, "extensions/subagent/config.json");
     fs.mkdirSync(path.dirname(hostSubagentCfg), { recursive: true });
-    const hostConfigText = JSON.stringify({ asyncByDefault: false, waitTool: true });
+    const hostConfigText = JSON.stringify({
+      asyncByDefault: false,
+      timeoutMs: 120_000,
+      toolActivation: "eager",
+      toolDescriptionMode: "custom",
+      waitTool: true,
+    });
     fs.writeFileSync(hostSubagentCfg, hostConfigText);
     if (process.platform !== "win32") {
       fs.unlinkSync(managedSubagentCfg);
       fs.symlinkSync(hostSubagentCfg, managedSubagentCfg);
     }
 
-    const hostToolDesc = path.join(sourceAgentDir, "subagent-tool-description.md");
-    fs.writeFileSync(hostToolDesc, "Custom host subagent policy\n");
+    fs.writeFileSync(managedToolDesc, "stale managed description\n");
 
     runtime();
     expect(fs.lstatSync(managedSubagentCfg).isSymbolicLink()).toBe(false);
@@ -728,14 +726,10 @@ describe("prepareControlledPiAgentHome", () => {
     expect(JSON.parse(fs.readFileSync(managedSubagentCfg, "utf8"))).toEqual({
       ...DEFAULT_PI_SUBAGENTS_CONFIG,
       asyncByDefault: false,
-      waitTool: true,
+      timeoutMs: 120_000,
     });
     expect(fs.readFileSync(hostSubagentCfg, "utf8")).toBe(hostConfigText);
-
-    if (process.platform !== "win32") {
-      expect(fs.lstatSync(managedToolDesc).isSymbolicLink()).toBe(true);
-    }
-    expect(fs.readFileSync(managedToolDesc, "utf8")).toBe("Custom host subagent policy\n");
+    expect(fs.lstatSync(managedToolDesc, { throwIfNoEntry: false })).toBeUndefined();
   });
 
   it.each(["test-synthetic", "test-copied-creds"] as const)(

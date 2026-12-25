@@ -440,6 +440,10 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
       }
     },
     (name) => this.allowedPanelTools().find((t) => t.name === name),
+    () => {
+      this.syncRunState();
+      this.emit("backgroundTasks");
+    },
   );
   private readonly steers = new Map<
     string,
@@ -497,7 +501,11 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
   }
 
   get runState(): RunState {
-    return this.turn !== null ? "working" : this.projector.hasActiveSubagents ? "waiting" : "idle";
+    return this.turn !== null
+      ? "working"
+      : this.projector.hasActiveBackgroundTasks
+        ? "waiting"
+        : "idle";
   }
 
   get backgroundTaskList() {
@@ -1217,10 +1225,11 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
       return;
     }
     const interrupted = turnFrame.status === "interrupted";
-    this.projector.closeOpenTools(interrupted ? "(interrupted)" : "(no result)", {
+    const promoted = this.projector.closeOpenTools(interrupted ? "(interrupted)" : "(no result)", {
       clearCommands: interrupted,
     });
     this.endTurn(this.resultEvent(active, interrupted), turnFrame.id);
+    if (promoted) this.emit("backgroundTasks");
   }
 
   private resultEvent(turn: CodexActiveTurn, interrupted: boolean): StreamEvent {
@@ -1334,7 +1343,52 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
       lifecycleSample,
     );
     if (threadId && !root) {
-      if (item) this.projector.projectSubagentItem(threadId, item, started);
+      if (item) {
+        this.projector.projectSubagentItem(threadId, item, started);
+        return;
+      }
+      let active = false;
+      switch (method) {
+        case "item/commandExecution/outputDelta":
+          active = this.projector.projectSubagentCommandOutputDelta(
+            threadId,
+            params.itemId,
+            params.delta,
+          );
+          break;
+        case "item/commandExecution/terminalInteraction":
+          active = this.projector.projectSubagentTerminalInteraction(
+            threadId,
+            params.itemId,
+            params.stdin,
+          );
+          break;
+        case "item/agentMessage/delta":
+          active = this.projector.projectSubagentTextDelta(threadId, params.itemId, params.delta);
+          break;
+        case "item/reasoning/summaryTextDelta":
+          active = this.projector.projectSubagentReasoningDelta(
+            threadId,
+            params.itemId,
+            params.delta,
+            "summary",
+          );
+          break;
+        case "item/reasoning/textDelta":
+          active = this.projector.projectSubagentReasoningDelta(
+            threadId,
+            params.itemId,
+            params.delta,
+            "text",
+          );
+          break;
+        case "item/fileChange/outputDelta":
+        case "item/fileChange/patchUpdated":
+        case "item/mcpToolCall/progress":
+          active = this.projector.hasActiveSubagent(threadId);
+          break;
+      }
+      if (active) this.emit("stream_progress");
       return;
     }
     switch (method) {
@@ -1367,6 +1421,21 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
       case "item/completed":
         return this.projectItem(item as ThreadItem, false, params.turnId);
       case "item/commandExecution/outputDelta":
+        if (
+          root &&
+          this.projector.projectCommandOutputDelta(params.itemId, params.delta) &&
+          this.matchesTurn(params.turnId)
+        )
+          this.emit("stream_progress");
+        return;
+      case "item/commandExecution/terminalInteraction":
+        if (
+          root &&
+          this.projector.projectTerminalInteraction(params.itemId, params.stdin) &&
+          this.matchesTurn(params.turnId)
+        )
+          this.emit("stream_progress");
+        return;
       case "item/fileChange/outputDelta":
       case "item/fileChange/patchUpdated":
       case "item/mcpToolCall/progress":

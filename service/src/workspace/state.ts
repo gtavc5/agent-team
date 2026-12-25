@@ -1,5 +1,5 @@
 import * as fs from "fs";
-import * as path from "path";
+import { diskSpelling } from "../storage/path-identity";
 import { isRecord } from "../../../shared/ws-protocol";
 import { readJson, writeAtomicJson } from "../storage/atomic-write";
 import {
@@ -26,13 +26,13 @@ export function historyIndexFile(baseDir: string): string {
 const histories = new Map<string, HistoryDb>();
 
 export function historyOf(baseDir: string): HistoryDb {
-  const file = path.resolve(historyFile(baseDir));
+  const file = diskSpelling(historyFile(baseDir));
   if (!histories.has(file)) histories.set(file, new HistoryDb(file));
   return histories.get(file)!;
 }
 
 export function closeHistory(baseDir: string): void {
-  const file = path.resolve(historyFile(baseDir));
+  const file = diskSpelling(historyFile(baseDir));
   histories.get(file)?.close();
   histories.delete(file);
 }

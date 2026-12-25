@@ -48,7 +48,7 @@ export function instructionsFor(messages: Message[]) {
         });
         if (update) parts.push("# Updated Pi session instructions\n\n" + update);
         if (watermark && watermark !== previous.watermark) {
-          const reminder = ["agent_team_panel", "provider_panel"]
+          const reminder = ["agent_team_panel", "provider_panel", "subagent_delegation"]
             .filter((name) => !Object.hasOwn(patch, name))
             .map((name) => sections[name])
             .filter(Boolean)

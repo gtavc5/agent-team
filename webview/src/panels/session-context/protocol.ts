@@ -181,7 +181,7 @@ export function isValidSessionContextResponse(body: unknown): body is SessionCon
             (isBoolean(item.ok) || item.ok === null) &&
             isString(item.label) &&
             isString(item.tag) &&
-            isString(item.preview) &&
+            (item.preview === undefined ? category.id === "tool" : isString(item.preview)) &&
             isFiniteNumber(item.estimatedTokens),
         ),
     )
@@ -202,6 +202,7 @@ export function isValidSessionContextItemBody(body: unknown): body is SessionCon
     VALID_ITEM_SOURCES.has(body.source) &&
     VALID_PREVIEW_KINDS.has(body.previewKind) &&
     (body.language === undefined || isString(body.language)) &&
+    (body.preview === undefined || isString(body.preview)) &&
     isOptionalStringOrNull(body.sessionKey)
   );
 }

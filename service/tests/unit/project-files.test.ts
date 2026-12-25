@@ -7,7 +7,7 @@ import * as path from "path";
 import { Auth } from "../../src/server/auth";
 import { HttpHandler } from "../../src/server/http";
 import { execFileSync } from "child_process";
-import { findBySuffix, resolveProjectPath } from "../../src/project/paths";
+import { boardRef, findBySuffix, resolveProjectPath } from "../../src/project/paths";
 import { listenOnLoopback, closeLoopback } from "./helpers/http-test-scenarios";
 
 let base: string;
@@ -57,6 +57,40 @@ it("maps board paths and confines symlinks to the project", () => {
     expect(resolveProjectPath(input, root, notes), input).toBe(expected);
   }
   expect(resolveProjectPath(source, link, notes)).toBe(source);
+});
+
+it("round-trips mixed-case board roots, including missing paths, without following escapes", async () => {
+  const alias = path.join(base, "REPO");
+  const source = path.join(root, "src", "a.cpp");
+  const missing = path.join(root, "src", "new", "later.cpp");
+  if (!fs.existsSync(alias)) {
+    fs.mkdirSync(alias);
+    expect(resolveProjectPath(source, alias, notes)).toBeNull();
+    expect(boardRef(source, alias, notes)).toBe(source);
+    expect(await findBySuffix("CLI.md", alias, notes)).toEqual([]);
+    return;
+  }
+  expect(resolveProjectPath(source, alias, notes)).toBe(source);
+  expect(resolveProjectPath(path.join(alias, "SRC", "new", "later.cpp"), root, notes)).toBe(
+    missing,
+  );
+  expect(boardRef(missing, alias, notes)).toBe("src/new/later.cpp");
+  expect(resolveProjectPath("OUT/new/file", alias, notes)).toBeNull();
+  expect(await findBySuffix("CLI.md", alias, notes)).toEqual([
+    { ref: "notes/rules/cli.md", abs: path.join(notes, "rules", "cli.md") },
+  ]);
+});
+
+it("returns the working-tree spelling when only the index still uses the old case", async () => {
+  const repo = path.join(base, "case-rename");
+  writeFixtureFile(repo, "src/File.ts");
+  execFileSync("git", ["init", "-q"], { cwd: repo });
+  execFileSync("git", ["add", "src/File.ts"], { cwd: repo });
+  const indexed = path.join(repo, "src", "File.ts");
+  const actual = path.join(repo, "src", "file.ts");
+  fs.renameSync(indexed, actual);
+  const hits = await findBySuffix("File.ts", repo, notes);
+  expect(hits).toEqual(fs.existsSync(indexed) ? [{ ref: "src/file.ts", abs: actual }] : []);
 });
 
 it("finds exact path suffixes in Git and notes", async () => {
@@ -115,7 +149,8 @@ describe("project files over HTTP", () => {
       webDir: base,
       uploadsDir: base,
       baseDir: base,
-      cwdOf: (id) => ({ w1: worktree, w2: own })[id],
+      cwdOf: (id) => ({ w1: worktree, w2: own, git: path.join(base, "WORKTREE") })[id],
+      prBaseOf: () => "feature-base",
       projectOf: (id) => (id === "p1" ? { root, notesDir: notes } : undefined),
       notesOf: (id) => (id === "w1" || id === "w2" ? notes : undefined),
     });
@@ -129,6 +164,24 @@ describe("project files over HTTP", () => {
     return { status: response.status, body: (await response.json()) as Record<string, unknown> };
   }
   const get = (query: string) => json(`/api/file${query}`);
+  it("maps absolute notes and retains the PR base for a directory alias", async () => {
+    const worktree = path.join(base, "worktree");
+    const alias = path.join(base, "WORKTREE");
+    const note = path.join(base, "DATA", "notes", "rules", "cli.md");
+    const res = await get(`?ws=w1&path=${encodeURIComponent(note)}`);
+    if (!fs.existsSync(alias)) {
+      expect(res.status).toBe(404);
+      return;
+    }
+    expect(res.body.ref).toBe("notes/rules/cli.md");
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: worktree });
+    git("init", "-q", "-b", "feature-base");
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "base");
+    expect((await json(`/api/diff?ws=git&dir=${encodeURIComponent(worktree)}`)).body.base).toBe(
+      "feature-base",
+    );
+  });
+
   it("reads and lists notes and enforces project boundaries", async () => {
     expect(await get("?project=p1&path=notes/rules/cli.md")).toMatchObject({
       status: 200,

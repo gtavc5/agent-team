@@ -181,7 +181,7 @@ export class WorkspaceHub {
 
     // Same-folder workspaces share the scanner's cache; seed from it so the
     // header has branch/PR info from the first frame.
-    const cached = this.deps.git.cached(cwd);
+    const cached = this.deps.git.cached(workspace.cwd);
     if (cached) {
       workspace.git = cached.git;
       workspace.pr = cached.pr;

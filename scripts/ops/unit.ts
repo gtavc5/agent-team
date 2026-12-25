@@ -16,6 +16,7 @@ import {
   restrictPrivateFile,
   type YaatLayout,
 } from "../../service/src/storage/layout.ts";
+import { samePathOrId } from "../../service/src/storage/path-identity.ts";
 import { absolutePath, pathEntry } from "./paths.ts";
 import { emit } from "./values.ts";
 
@@ -153,8 +154,26 @@ export function assertRegisteredTarget(u: Unit): void {
       `Service registration not found at ${file} (run 'scripts/yaat-service.sh install' first)`,
     );
   const raw = readFileSync(file, "utf8");
-  const text = isMac ? raw.replace(/>\s+</g, "><") : raw;
   const launcher = join(u.repo, "scripts/start-server.sh");
+  // Match existing launchd entries by filesystem spelling without folding the
+  // label, port, XML keys, or unrelated environment variables.
+  const text = isMac
+    ? raw
+        .replace(/>\s+</g, "><")
+        .replace(/<string>([^<]*)<\/string>/g, (tag: string, value: string) => {
+          if (!value.startsWith("/")) return tag;
+          const decoded = value
+            .replaceAll("&lt;", "<")
+            .replaceAll("&gt;", ">")
+            .replaceAll("&quot;", '"')
+            .replaceAll("&apos;", "'")
+            .replaceAll("&amp;", "&");
+          for (const expected of [launcher, u.instance.root]) {
+            if (samePathOrId(expected, decoded)) return xmlString(expected);
+          }
+          return tag;
+        })
+    : raw;
   const kv = (k: string, v: string) =>
     isMac ? `<key>${k}</key>${xmlString(v)}` : `Environment=${systemdQuote(`${k}=${v}`)}`;
   const expected = [

@@ -1,7 +1,8 @@
 import { clampGeminiEffort } from "../quota/gemini-pools";
-import { sharedGeminiSlug } from "../../../shared/models";
+import { sharedGeminiSlug, splitAcpEffortModel } from "../../../shared/models";
 import {
   isContextClearedMessage,
+  needsWake,
   originLabel,
   type AsideDividerMeta,
   type AsideInfo,
@@ -26,12 +27,12 @@ import {
   type QuoteSource,
   type Message,
 } from "./types";
-import * as fs from "node:fs";
-import * as path from "node:path";
+import { canonicalPath, diskSpelling } from "../storage/path-identity";
 import {
   INTERRUPTED_REPLY_MARKER,
   clipAsidePreview,
   computeAsideSummary,
+  formatAsideDivider,
   formatAsideQuotePrompt,
   type AsideSummaryAgent,
 } from "../../../shared/aside";
@@ -39,10 +40,7 @@ import { isOutstandingSubagentStatus } from "../../../shared/subagent-status";
 import { isCompletedCompactEvent } from "../../../shared/stream-events";
 import { toolCallFor } from "../../../shared/stream-projection";
 import { applyExtensionUi } from "../../../shared/extension-ui";
-import {
-  parseRoomTargets,
-  type DiscussionRounds,
-} from "../../../shared/room-targets";
+import { parseRoomTargets, type DiscussionRounds } from "../../../shared/room-targets";
 import {
   SessionConfig,
   StreamEvent,
@@ -92,9 +90,11 @@ import {
   clearRetry,
   clearLiveTiming,
   findMessageEvent,
+  isEphemeralStreamEvent,
   normalizeEvents,
   projectReplyEvent,
   projectSubagentEvent,
+  projectToolProgress,
   projectToolResult,
   projectLiveProgress,
   conclusionOf,
@@ -273,9 +273,8 @@ export class Workspace {
     this.name = name;
     this.project = project;
     this.hostId = hostId;
-    this.cwd = cwd;
-    this.normalizedCwd =
-      normalizedCwd ?? (fs.existsSync(cwd) ? fs.realpathSync.native(cwd) : path.resolve(cwd));
+    this.cwd = hostId === "local" ? diskSpelling(cwd) : cwd;
+    this.normalizedCwd = canonicalPath(normalizedCwd ?? cwd);
     this.hostRegistry = hostRegistry;
     if (aside) {
       const { parentWorkspaceId, anchorMessageId, anchor, advisors, summary } = aside;
@@ -518,6 +517,11 @@ export class Workspace {
     return this.dispatcher.isRetryPending(agentId);
   }
 
+  hasPendingWake(agentId: string): boolean {
+    const entry = this.agents.get(agentId);
+    return !!entry && needsWake(entry.dispatch.hold);
+  }
+
   retryDeadline(agentId: string): number | undefined {
     return this.dispatcher.retryDeadline(agentId);
   }
@@ -595,6 +599,11 @@ export class Workspace {
   // Every change a client is told about is one to save.
   private streamed(msg: Message, event: StreamEvent): void {
     this.changed.add(msg.id);
+    this.streamEphemeral(msg, event);
+  }
+
+  // Ephemeral live progress updates clients without marking the transcript dirty on disk.
+  private streamEphemeral(msg: Message, event: StreamEvent): void {
     const agent = msg.agentId ? this.agents.get(msg.agentId) : undefined;
     const { timed, streamAt, retryLabel } = projectLiveProgress(msg, event, agent);
     this.cb?.onStreamEvent(this.id, msg, timed, streamAt, retryLabel);
@@ -795,7 +804,9 @@ export class Workspace {
 
   private streamSubagent(msg: Message, event: StreamEvent): void {
     const projected = projectSubagentEvent(msg, event);
-    if (projected) this.streamed(msg, projected);
+    if (!projected) return;
+    if (isEphemeralStreamEvent(event)) this.streamEphemeral(msg, projected);
+    else this.streamed(msg, projected);
   }
 
   private streamLateToolResult(message: Message, event: StreamEvent): void {
@@ -946,6 +957,11 @@ export class Workspace {
           this.streamed(entry.live.currentMsg, event);
         return;
       }
+      if (event.kind === "tool_progress" && event.toolUseId) {
+        const owner = projectToolProgress(this.messages, event, entry.live.currentMsg ?? undefined);
+        if (owner) this.streamEphemeral(owner, event);
+        return;
+      }
 
       // Nothing in flight: a late tool result belongs to the call that
       // made it, and a banner (CLI notice, post-turn compaction, hook
@@ -1086,6 +1102,7 @@ export class Workspace {
         const confirmed = !!retry;
         const refusal =
           isolation?.refusalText ??
+          meta?.queueCooldown?.refusalText ??
           (rateLimit && "refusalText" in rateLimit && typeof rateLimit.refusalText === "string"
             ? rateLimit.refusalText
             : undefined);
@@ -1108,6 +1125,8 @@ export class Workspace {
           activeTurn &&
           input &&
           !input.stopped &&
+          !input.finished &&
+          !input.answered &&
           !confirmed &&
           !this.dispatcher.hasPendingRetry(entry) &&
           this.projectLink?.role === "worker" &&
@@ -1134,6 +1153,14 @@ export class Workspace {
         });
         this.touch([msg.id]);
         if (retry) this.cb?.onRateLimit?.(this.id, agentId, retry);
+        else if (
+          meta?.queueCooldown &&
+          activeTurn &&
+          !progress &&
+          !input?.stopped &&
+          this.dispatcher.isWritable()
+        )
+          this.dispatcher.pauseLimitedQueue(entry);
         this.streamed(msg, projected);
         this.finishMessage(
           msg,
@@ -1571,9 +1598,7 @@ export class Workspace {
     }
     const resolvedTarget =
       target ||
-      (group
-        ? (room.firstExplicit?.id ?? this.resolveAgent()?.info.id)
-        : room.firstExplicit?.id);
+      (group ? (room.firstExplicit?.id ?? this.resolveAgent()?.info.id) : room.firstExplicit?.id);
     let cleanContent = group || room.first !== undefined ? room.clean : content;
 
     const agent = this.resolveAgent(resolvedTarget);
@@ -1687,11 +1712,7 @@ export class Workspace {
   }
 
   pushAsideDivider(divider: AsideDividerMeta): Message {
-    const names = divider.advisorNames.join(" · ");
-    const content =
-      divider.kind === "parallel"
-        ? `${names} · blind parallel`
-        : `${names} joined · read ${divider.priorCount ?? 0} above`;
+    const content = formatAsideDivider(divider);
     const msg: Message = {
       id: genId("msg"),
       kind: "system",
@@ -2073,7 +2094,7 @@ export class Workspace {
     const entry = this.agents.get(agentId);
     if (!entry) return;
     this.cb?.onLeadStop?.(this, agentId);
-    this.dispatcher.dropRetry(entry);
+    if (this.dispatcher.hasPendingRetry(entry)) this.dispatcher.dropRetry(entry);
     const session = entry.session;
     const opening = this.dispatcher.opening(entry);
     if (
@@ -2196,7 +2217,7 @@ export class Workspace {
     if (this.hasWork(entry) && entry.turns.input) entry.turns.input.stopped = "user";
     entry.turns.pendingFailures = [];
     entry.roomCursor = undefined;
-    this.dispatcher.dropRetry(entry);
+    if (this.dispatcher.hasPendingRetry(entry)) this.dispatcher.dropRetry(entry);
     this.retireContext(entry);
     if (entry.session.resetContext) entry.session.resetContext();
     else {
@@ -2477,10 +2498,23 @@ export class Workspace {
 
     const host = hostRegistry.get(hostId) ?? hostRegistry.getDefault()!;
     for (const agentState of state.agents) {
+      // Normalize legacy effort-qualified ACP model IDs (e.g. claude-opus-5-5-high)
+      // in memory on restore while preserving their effort intent without rewriting disk state.
+      const legacyAgent = splitAcpEffortModel(agentState.model);
+      const legacySession =
+        typeof agentState.session.config.model === "string"
+          ? splitAcpEffortModel(agentState.session.config.model)
+          : undefined;
+      const restoredModel = legacyAgent?.model ?? agentState.model;
+      const restoredSessionModel = legacySession?.model ?? agentState.session.config.model;
+      const restoredEffort =
+        agentState.session.config.effort ?? legacySession?.effort ?? legacyAgent?.effort;
       const session = host.restoreSession(agentState.id, {
         ...agentState.session,
         config: {
           ...agentState.session.config,
+          ...(restoredSessionModel !== undefined ? { model: restoredSessionModel } : undefined),
+          ...(restoredEffort !== undefined ? { effort: restoredEffort } : undefined),
           ...(ws.aside ? { readOnly: true } : undefined),
           ...ws.sessionStorage(),
         },
@@ -2491,7 +2525,7 @@ export class Workspace {
         {
           id: agentState.id,
           name: agentState.name,
-          model: agentState.model,
+          model: restoredModel,
           avatar: agentState.avatar,
           color: agentState.color,
           isDefault: agentState.isDefault,

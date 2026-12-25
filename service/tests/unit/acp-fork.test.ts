@@ -12,6 +12,7 @@ import { classifyNetworkFailure } from "../../src/session/network-failure";
 import { PiProviderAdapter } from "../../src/session/acp/adapter";
 import { createReadTool } from "@earendil-works/pi-coding-agent";
 import {
+  existsSync,
   mkdirSync,
   readFileSync,
   readdirSync,
@@ -611,7 +612,12 @@ it("resumes a changed bridge on the same ID and preserves the cursor on transpor
       )
       .stream.result();
   try {
+    const original = join(tape.root, "Projects");
+    const alias = join(tape.root, "projects");
+    mkdirSync(original);
+    runtime.setSessionCwd(author, original);
     messages.push(await send("original"), question);
+    if (existsSync(alias)) runtime.setSessionCwd(author, alias);
     const before = store.get(author);
     tape.replies = { "session/resume": ["exit"] };
     expect((await send("edited")).stopReason).toBe("error");

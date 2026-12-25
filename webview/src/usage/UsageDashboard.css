@@ -44,6 +44,10 @@
   }
   .usage-page .bp-head .usage-head-actions {
     order: 3;
+    & .side-panel-btn {
+      width: 44px;
+      height: 44px;
+    }
   }
   .usage-page .bp-head .usage-range {
     order: 4;

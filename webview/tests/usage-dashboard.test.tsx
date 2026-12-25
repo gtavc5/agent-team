@@ -2,13 +2,18 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SessionContextResponse } from "../../shared/session-context";
 import { App } from "../src/App";
-import { SessionContext, type AgentRuntimeInfo } from "../src/panels/SessionContext";
+import {
+  SessionContext,
+  clearSessionContextCache,
+  type AgentRuntimeInfo,
+} from "../src/panels/SessionContext";
 import { UsageDashboard, clearUsageOverviewCache } from "../src/usage/UsageDashboard";
 import { FakeSocket, initFrame } from "./fakeSocket";
 import { deferred } from "./helpers/deferred";
 import { workspace } from "./helpers/fixtures";
 import { overview, overviewResponse, usageUrl } from "./usageFixtures";
 afterEach(() => {
+  clearSessionContextCache();
   clearUsageOverviewCache();
   vi.unstubAllGlobals();
 });
@@ -68,7 +73,7 @@ it("keeps newly available channels and keyboard focus when showing cached aggreg
   fireEvent.click(button("All"));
   await waitFor(() => expect(scrollBusy(screen.getByText("92.31%"))).toBe("false"));
   fireEvent.click(button("Google"));
-  const native = await screen.findByRole("button", { name: "Pi-Native", pressed: true });
+  const native = await screen.findByRole("button", { name: "𝝿-Native", pressed: true });
   native.focus();
   fireEvent.click(native);
   expect(lastQuery(request).channel).toBe("antigravity-acp");
@@ -1059,5 +1064,164 @@ describe("SessionContext", () => {
     await alertClick("Refresh");
     expect(await screen.findByText("label-1")).toBeTruthy();
     expect(hits(container)).toEqual(["1"]);
+  });
+  it("reopens from cached snapshot without flashing loading and still replaces it on a session swap", async () => {
+    const refreshReply = deferred<Response>();
+    let phase: "initial" | "reopen" = "initial";
+    const request = ctxFetch(() => {
+      if (phase === "initial") return res(two(), { sessionKey: "pi-1" });
+      return refreshReply.promise;
+    });
+    const first = renderCtx(request);
+    expect(await screen.findByText("label-2")).toBeTruthy();
+    first.unmount();
+
+    phase = "reopen";
+    renderCtx(request);
+    expect(screen.queryByText("Loading session context…")).toBeNull();
+    expect(screen.getByText("label-2")).toBeTruthy();
+
+    refreshReply.resolve(
+      res([ctxStep(1)], {
+        sourceKind: "codex",
+        sessionKey: "codex-1",
+        browser: {
+          ...ctxBrowser(1),
+          categories: [{ ...cat, items: [ctxItem(1, { label: "codex-item" })] }],
+        },
+      }),
+    );
+    expect(await screen.findByText("codex-item")).toBeTruthy();
+    expect(screen.getByText("Codex rollout")).toBeTruthy();
+  });
+  it("slices Tool Results by recent 3 steps / top 10 largest, searches all items, and lazily fetches missing previews", async () => {
+    const items = Array.from({ length: 12 }, (_, idx) => {
+      const step = idx + 1;
+      return ctxItem(step, {
+        estimatedTokens: step === 1 ? 9000 : step * 100,
+        preview: step >= 10 ? `inline-preview-${step}` : undefined,
+      });
+    });
+    const browser: CtxBrowser = {
+      step: 12,
+      isLive: true,
+      measuredPromptTokens: 12_000,
+      estimatedTotalTokens: 12_000,
+      unestimatedTokens: 0,
+      categories: [{ ...cat, items }],
+    };
+    const request = ctxFetch((p) => {
+      if (p.has("itemId")) {
+        return Response.json(rawBody(p, "lazy-preview-body", { step: 1 }));
+      }
+      return res(range(1, 12), { browser });
+    });
+    const { container } = renderCtx(request);
+    await screen.findByText("label-12");
+    const visibleLabels = () =>
+      [...container.querySelectorAll(".ctx-item-label")].map((el) => el.textContent?.trim());
+
+    expect(visibleLabels()).toEqual(["label-12", "label-11", "label-10"]);
+    clickBtn("Load more (9)");
+    expect(visibleLabels()).toHaveLength(12);
+    expect(screen.queryByRole("button", { name: /^Load more/ })).toBeNull();
+
+    clickBtn("Newest");
+    expect(visibleLabels()).toHaveLength(10);
+    expect(visibleLabels()[0]).toBe("label-1");
+    expect(screen.getByRole("button", { name: "Load more (2)" })).toBeTruthy();
+
+    clickBtn(/label-1\b/);
+    expect(await screen.findByText("lazy-preview-body")).toBeTruthy();
+    expect(cnt(request, "itemId", "item-1")).toBe(1);
+    clickBtn(/label-1\b/);
+    clickBtn(/label-1\b/);
+    expect(await screen.findByText("lazy-preview-body")).toBeTruthy();
+    expect(cnt(request, "itemId", "item-1")).toBe(1);
+
+    clickBtn("Largest");
+    expect(visibleLabels()).toEqual(["label-12", "label-11", "label-10"]);
+    fireEvent.change(screen.getByRole("textbox", { name: "Filter by tool or arguments" }), {
+      target: { value: "label-2" },
+    });
+    expect(visibleLabels()).toEqual(["label-2"]);
+  });
+  it("recovers aborted lazy previews on A -> B -> A and raw -> back, and clears cache on 401", async () => {
+    const items = [
+      ctxItem(1, { preview: undefined }),
+      ctxItem(2, { preview: undefined }),
+      ctxItem(3, { preview: "eager-3" }),
+    ];
+    const browser: CtxBrowser = {
+      step: 3,
+      isLive: true,
+      measuredPromptTokens: 3000,
+      estimatedTotalTokens: 3000,
+      unestimatedTokens: 0,
+      categories: [{ ...cat, items }],
+    };
+    const item1First = deferred<Response>();
+    const item1Retry = deferred<Response>();
+    const item2First = deferred<Response>();
+    let item1Calls = 0;
+    let deny = false;
+    const request = ctxFetch((p) => {
+      if (deny) return new Response(null, { status: 401 });
+      if (p.get("itemId") === "item-1") {
+        item1Calls += 1;
+        return item1Calls === 1 ? item1First.promise : item1Retry.promise;
+      }
+      if (p.get("itemId") === "item-2") return item2First.promise;
+      return res(range(1, 3), { browser });
+    });
+    const first = renderCtx(request);
+    await screen.findByText("label-3");
+    clickBtn(/label-1\b/);
+    expect(await screen.findByText("Loading preview…")).toBeTruthy();
+    clickBtn(/label-2\b/);
+    expect(item1Calls).toBe(1);
+    clickBtn(/label-1\b/);
+    expect(item1Calls).toBe(2);
+    item1Retry.resolve(
+      Response.json(rawBody(new URLSearchParams("itemId=item-1"), "recovered-1", { step: 1 })),
+    );
+    expect(await screen.findByText("recovered-1")).toBeTruthy();
+    first.unmount();
+
+    deny = true;
+    renderCtx(request);
+    await findAlert("HTTP 401");
+    expect(screen.queryByText("label-3")).toBeNull();
+  });
+  it("prefers canonical backend preview on lazy item fetches instead of clipping raw content", async () => {
+    const items = [
+      ctxItem(1, { preview: undefined, previewKind: "code", language: "bash" }),
+      ctxItem(2, { preview: "eager-2" }),
+    ];
+    const browser: CtxBrowser = {
+      step: 2,
+      isLive: true,
+      measuredPromptTokens: 2000,
+      estimatedTotalTokens: 2000,
+      unestimatedTokens: 0,
+      categories: [{ ...cat, items }],
+    };
+    const request = ctxFetch((p) => {
+      if (p.get("itemId") === "item-1") {
+        return Response.json(
+          rawBody(p, "[Error]\nfull raw body", {
+            step: 1,
+            previewKind: "text",
+            preview: "canonical preview output",
+          }),
+        );
+      }
+      return res(range(1, 2), { browser });
+    });
+    renderCtx(request);
+    await screen.findByText("label-2");
+    clickBtn(/label-1\b/);
+    expect(await screen.findByText("canonical preview output")).toBeTruthy();
+    expect(screen.queryByText("[Error]")).toBeNull();
   });
 });

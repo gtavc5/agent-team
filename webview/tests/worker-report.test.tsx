@@ -39,6 +39,16 @@ it("labels Progress and Finished with the source's default agent and preserves u
   const finished = "Finished:\n\nAll checks passed.";
   const { sock } = showReports(report("progress", progress), report("finished", finished));
 
+  expect(document.querySelector("#msg-finished .message-header .from-author")?.textContent).toBe(
+    "modules",
+  );
+  expect(document.querySelector("#msg-finished .message-header .message-time")).toBeNull();
+  expect(
+    document.querySelector("#msg-finished .message-status .message-time")?.textContent,
+  ).toBeTruthy();
+  expect(
+    document.querySelector("#msg-finished .message-status > .worker-report-prefix"),
+  ).not.toBeNull();
   expect(prefix("progress")?.textContent).toContain("Laffey Progress:");
   expect(prefix("finished")?.textContent).toContain("Laffey Finished:");
   expect(document.querySelector("#msg-finished .message-content")?.textContent).not.toMatch(

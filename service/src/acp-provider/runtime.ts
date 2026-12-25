@@ -1,3 +1,4 @@
+import { samePathOrId } from "../storage/path-identity";
 import type {
   ContentBlock,
   InitializeResponse,
@@ -160,7 +161,7 @@ interface Binding {
   nativeTools?: NativeTools;
   toolBatchTimer: ReturnType<typeof setTimeout> | undefined;
   bridge: PiMcpBridge | undefined;
-  mcpHttp: boolean;
+  piBridge: boolean;
   toolFingerprint: string;
   omittedTools: ToolOmission[];
   turnCompletion: Promise<"returned" | "failed"> | undefined;
@@ -209,7 +210,7 @@ export interface RuntimeSnapshot {
     waitingForPermission: boolean;
     waitingForTools: number;
     agentVersion: string | undefined;
-    mcpHttp: boolean;
+    piBridge: boolean;
     restored: boolean;
     ignoredStdoutNoiseLines: number;
     stderrTail?: string;
@@ -367,7 +368,7 @@ export class AntigravityRuntime {
           waitingForPermission: binding.permission !== undefined,
           waitingForTools: binding.pendingTools.size,
           agentVersion: binding.initialize.agentInfo?.version,
-          mcpHttp: binding.mcpHttp,
+          piBridge: binding.piBridge,
           restored: binding.restored,
           ignoredStdoutNoiseLines: binding.connection.process.ignoredStdoutNoiseLines,
           ...(includeStderr ? { stderrTail: binding.connection.process.stderrTail } : {}),
@@ -580,7 +581,7 @@ export class AntigravityRuntime {
         binding.checkpoint ||
         binding.credentialId !== credentialId ||
         binding.trust !== "exact" ||
-        binding.cwd !== (this.sessionCwds.get(piSessionId) ?? process.cwd()) ||
+        !samePathOrId(binding.cwd, this.sessionCwds.get(piSessionId) ?? process.cwd()) ||
         binding.mode !== this.permissionMode ||
         this.confirmedMode(binding) !== this.permissionMode
       )
@@ -1272,7 +1273,7 @@ export class AntigravityRuntime {
       }
       if (
         resolved.piSessionId &&
-        resolved.cwd !== (this.sessionCwds.get(resolved.piSessionId) ?? process.cwd())
+        !samePathOrId(resolved.cwd, this.sessionCwds.get(resolved.piSessionId) ?? process.cwd())
       ) {
         const parked = isParked(resolved);
         await this.invalidateBinding(resolved);
@@ -1357,7 +1358,8 @@ export class AntigravityRuntime {
           ? this.sessionStore?.get(piSessionId)
           : undefined;
       const canRestore =
-        saved?.cwd === cwd &&
+        saved &&
+        samePathOrId(saved.cwd, cwd) &&
         hasCursor(saved) &&
         saved.credentialId === credentialId &&
         (!checkpoint?.restoreOnly || saved.acpSessionId === checkpoint.restoreOnly.acpSessionId) &&
@@ -1451,7 +1453,7 @@ export class AntigravityRuntime {
         const parent = this.sessionStore?.forkParent(origin.sourceId);
         const anchor =
           parent &&
-          parent.cwd === cwd &&
+          samePathOrId(parent.cwd, cwd) &&
           parent.credentialId === credentialId &&
           parent.acpModelId === acpModelId
             ? exactAnchor(parent, origin, context.messages, model.id)
@@ -1545,7 +1547,7 @@ export class AntigravityRuntime {
         pendingTools: new Map(),
         toolBatchTimer: undefined,
         bridge,
-        mcpHttp: !!bridgeEnv,
+        piBridge: !!bridgeEnv,
         toolFingerprint: bridge?.fingerprint ?? piToolFingerprint(tools),
         omittedTools: bridge?.omissions ?? [],
         turnCompletion: undefined,

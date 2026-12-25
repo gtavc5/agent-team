@@ -74,6 +74,19 @@ export interface AsideDividerMeta {
   priorCount?: number;
 }
 
+function formatAsideNames(names: readonly string[]): string {
+  if (names.length <= 1) return names[0] ?? "";
+  if (names.length === 2) return `${names[0]} & ${names[1]}`;
+  return `${names.slice(0, -1).join(", ")} & ${names[names.length - 1]}`;
+}
+
+export function formatAsideDivider(divider: AsideDividerMeta): string {
+  const names = formatAsideNames(divider.advisorNames);
+  if (divider.kind === "parallel") return `${names} · blind parallel`;
+  const prior = divider.priorCount ?? 0;
+  return prior > 0 ? `${names} joined · read ${prior} above` : `${names} joined`;
+}
+
 export interface AsideQuoteSource {
   workspaceId: string;
   messageId: string;

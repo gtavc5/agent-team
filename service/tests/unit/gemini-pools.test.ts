@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { catalogMatch } from "../../../shared/models";
+import { catalogMatch, dedupeLogicalModels } from "../../../shared/models";
 import { FALLBACK_MODELS, resolveAcpModelId } from "../../src/acp-provider/primitives/models";
 import {
   clampGeminiEffort,
@@ -12,7 +12,7 @@ import {
 } from "../../src/quota/gemini-pools";
 import { setupProjects } from "./projectHarness";
 import type { QuotaRow, QuotaState } from "../../src/quota/schema";
-import { selectDefaultModel } from "../../src/session/model-selection";
+import { canonicalizeModelId, selectDefaultModel } from "../../src/session/model-selection";
 import * as codex from "../../src/session/codex";
 import { LocalHost } from "../../src/session/host";
 import { connectClient, startSeededServer } from "./helpers/seeded-server";
@@ -41,13 +41,31 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
-it("keeps Neon xhigh selectable and routes it to ACP before live discovery", () => {
+it("keeps Neon and Helium xhigh selectable, clamps minimal to low, and routes to ACP before live discovery", () => {
   const neon = FALLBACK_MODELS.find((model) => model.id === slug)!;
   expect(geminiEffortLevels(a)).toContain("xhigh");
   expect(clampGeminiEffort(a, "xhigh")).toBe("xhigh");
   expect(resolveAcpModelId(neon, "xhigh")).toBe("gemini-4-neon-xhigh");
   expect(clampGeminiEffort(a, "xhigh", ["low", "medium", "high"])).toBe("high");
   expect(clampGeminiEffort(`${agy}/gemini-4-carbon`, "xhigh")).toBe("high");
+
+  const heliumAcp = `${agy}/gemini-helium`;
+  const heliumUltra = `${ultra}/gemini-helium`;
+  const helium = FALLBACK_MODELS.find((model) => model.id === "gemini-helium")!;
+  expect(geminiEffortLevels(heliumAcp)).toEqual(["low", "medium", "high", "xhigh"]);
+  expect(geminiEffortLevels(heliumUltra)).toEqual(["low", "medium", "high", "xhigh"]);
+  expect(clampGeminiEffort(heliumAcp, "xhigh")).toBe("xhigh");
+  expect(clampGeminiEffort(heliumAcp, "minimal")).toBe("low");
+  expect(resolveAcpModelId(helium, "xhigh")).toBe("gemini-helium-xhigh");
+  expect(resolveAcpModelId(helium, "minimal")).toBe("gemini-helium-low");
+  expect(catalogMatch([heliumAcp], heliumUltra)).toBe(heliumAcp);
+  expect(catalogMatch([heliumUltra], heliumAcp)).toBe(heliumUltra);
+  expect(dedupeLogicalModels([{ id: heliumAcp }, { id: heliumUltra }]).map((m) => m.id)).toEqual([
+    heliumAcp,
+  ]);
+  expect(
+    dedupeLogicalModels([{ id: heliumAcp }, { id: heliumUltra }], [heliumUltra]).map((m) => m.id),
+  ).toEqual([heliumUltra]);
 });
 
 it("selects only catalogued shared models by priority, readiness and the Gemini group quota", () => {
@@ -63,7 +81,7 @@ it("selects only catalogued shared models by priority, readiness and the Gemini 
     changed: () => {},
   });
   expect(router.catalogKnown).toBe(false);
-  for (const id of ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"]) {
+  for (const id of ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-helium"]) {
     const acpModel = `${agy}/${id}`;
     const ultraModel = `${ultra}/${id}`;
     router.setModels([{ id: acpModel }, { id: ultraModel }]);
@@ -93,6 +111,15 @@ it("selects only catalogued shared models by priority, readiness and the Gemini 
   expect(router.select(a)).toEqual({ model: a, retryAt: now + 30000 });
   vi.setSystemTime(now + 30000);
   expect(router.select(a)).toEqual({ model: a });
+});
+
+it("canonicalizes legacy ACP variants without changing providers or inventing a canonical default", () => {
+  expect(canonicalizeModelId([u, a], `${a}-high`)).toBe(a);
+  expect(canonicalizeModelId([a], u)).toBe(u);
+  expect(canonicalizeModelId([a], `${a}-high`)).toBe(a);
+  expect(canonicalizeModelId([`${a}-medium`], `${a}-medium`)).toBe(`${a}-medium`);
+  expect(canonicalizeModelId([`${a}-medium`], `${a}-high`)).toBeUndefined();
+  expect(canonicalizeModelId([`${a}-medium`], a)).toBeUndefined();
 });
 
 it("keeps a configured project default and named worker preset valid when only the alternate physical pool is advertised", async () => {

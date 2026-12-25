@@ -1,3 +1,4 @@
+import { relativeUnder, samePathOrId } from "../../storage/path-identity";
 import { resolveAgyCliBinary } from "../../acp-provider/agy";
 import { execFile } from "node:child_process";
 import * as fs from "node:fs";
@@ -40,8 +41,8 @@ export function providerProcessTarget(
   bundledEntry?: string,
 ): AcpProcessTarget | undefined {
   const acpProviderDir =
-    providerEntry === bundledEntry
-      ? providerEntry && path.dirname(providerEntry)
+    providerEntry && bundledEntry && samePathOrId(providerEntry, bundledEntry)
+      ? path.dirname(providerEntry)
       : providerEntry
         ? resolvePackageRoot(providerEntry)
         : undefined;
@@ -194,6 +195,8 @@ function isInsideDir(
   const normalized = normalizePath(candidate, caseInsensitive);
   for (const dir of dirs) {
     if (normalized.startsWith(`${dir}/`)) return true;
+    if (!caseInsensitive && path.isAbsolute(candidate) && relativeUnder(dir, candidate))
+      return true;
   }
   return false;
 }
@@ -206,6 +209,8 @@ function matchesBinary(
   if (!binaries.size) return false;
   const normalized = normalizePath(candidate, caseInsensitive);
   if (binaries.has(normalized)) return true;
+  if (!caseInsensitive && [...binaries].some((binary) => samePathOrId(binary, candidate)))
+    return true;
   return caseInsensitive && !normalized.endsWith(".exe") && binaries.has(`${normalized}.exe`);
 }
 

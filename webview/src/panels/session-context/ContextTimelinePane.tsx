@@ -69,7 +69,7 @@ export interface ContextTimelinePaneProps {
   showDurationOverlay: boolean;
   loadingOlder: boolean;
   desktopMaximized: boolean;
-  timelineViewportBox: { scrollWidth: number; wrapperHeight: number };
+  timelineViewportBox: { scrollWidth: number | null; wrapperHeight: number };
   selection: StepSelectionState;
   selectedStepNumber: number | null;
   selectedStepIndex: number;
@@ -110,8 +110,8 @@ export function ContextTimelinePane({
   onShowTooltip,
   onClearTooltip,
 }: ContextTimelinePaneProps) {
-  const viewportWidth =
-    timelineViewportBox.scrollWidth || timelineScrollRef.current?.clientWidth || 600;
+  const hasMeasuredWidth = timelineViewportBox.scrollWidth !== null;
+  const viewportWidth = timelineViewportBox.scrollWidth || 600;
   const canShowDurationOverlay = timing.available && steps.some((step) => step.durationMs !== null);
   const effectiveShowDuration = showDurationOverlay && canShowDurationOverlay;
   const baseChartHeight = effectiveShowDuration ? 228 : 194;
@@ -469,58 +469,60 @@ export function ContextTimelinePane({
             aria-label="Context timeline"
             onKeyDown={onTimelineKeyDown}
           >
-            <svg
-              role="img"
-              aria-label="Measured prompt tokens across session steps"
-              width={Math.round(innerWidth)}
-              height={chartHeight}
-              viewBox={`0 0 ${Math.round(innerWidth)} ${chartHeight}`}
-            >
-              {activeTurnSpan && (
-                <SvgBarRect
-                  className="ctx-tl-band-glide"
-                  x={turnBandX}
-                  y={TIMELINE_PADDING_TOP - 3}
-                  width={turnBandWidth}
-                  height={plotHeight + 6}
-                  fill="var(--accent-soft)"
-                  opacity={selection.turn !== null ? 0.6 : 0.28}
-                  rx={4}
-                />
-              )}
-              {selectedStepIndex >= 0 && (
-                <SvgBarRect
-                  className="ctx-tl-band-glide"
-                  x={4 + selectedStepIndex * columnWidth + columnWidth * 0.02}
-                  y={TIMELINE_PADDING_TOP - 2}
-                  width={columnWidth * 0.96}
-                  height={plotHeight + 4}
-                  fill="var(--bg-active)"
-                  opacity={0.95}
-                  rx={3}
-                />
-              )}
-              {gridLines}
-              {stepBars}
-              {effectiveShowDuration &&
-                (
-                  [
-                    [2.4, "var(--bg-primary)", undefined],
-                    [1.2, "var(--text-muted)", 0.86],
-                  ] as const
-                ).map(([strokeWidth, strokeColor, opacity]) => (
-                  <polyline
-                    key={strokeColor}
-                    points={durationPolylinePoints}
-                    fill="none"
-                    stroke={strokeColor}
-                    strokeWidth={strokeWidth}
-                    opacity={opacity}
-                    strokeLinejoin="round"
+            {hasMeasuredWidth && (
+              <svg
+                role="img"
+                aria-label="Measured prompt tokens across session steps"
+                width={Math.round(innerWidth)}
+                height={chartHeight}
+                viewBox={`0 0 ${Math.round(innerWidth)} ${chartHeight}`}
+              >
+                {activeTurnSpan && (
+                  <SvgBarRect
+                    className="ctx-tl-band-glide"
+                    x={turnBandX}
+                    y={TIMELINE_PADDING_TOP - 3}
+                    width={turnBandWidth}
+                    height={plotHeight + 6}
+                    fill="var(--accent-soft)"
+                    opacity={selection.turn !== null ? 0.6 : 0.28}
+                    rx={4}
                   />
-                ))}
-              {turnPillElements}
-            </svg>
+                )}
+                {selectedStepIndex >= 0 && (
+                  <SvgBarRect
+                    className="ctx-tl-band-glide"
+                    x={4 + selectedStepIndex * columnWidth + columnWidth * 0.02}
+                    y={TIMELINE_PADDING_TOP - 2}
+                    width={columnWidth * 0.96}
+                    height={plotHeight + 4}
+                    fill="var(--bg-active)"
+                    opacity={0.95}
+                    rx={3}
+                  />
+                )}
+                {gridLines}
+                {stepBars}
+                {effectiveShowDuration &&
+                  (
+                    [
+                      [2.4, "var(--bg-primary)", undefined],
+                      [1.2, "var(--text-muted)", 0.86],
+                    ] as const
+                  ).map(([strokeWidth, strokeColor, opacity]) => (
+                    <polyline
+                      key={strokeColor}
+                      points={durationPolylinePoints}
+                      fill="none"
+                      stroke={strokeColor}
+                      strokeWidth={strokeWidth}
+                      opacity={opacity}
+                      strokeLinejoin="round"
+                    />
+                  ))}
+                {turnPillElements}
+              </svg>
+            )}
           </div>
           {effectiveShowDuration && (
             <TimelineAxis

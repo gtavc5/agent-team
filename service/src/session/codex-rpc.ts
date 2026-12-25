@@ -321,6 +321,13 @@ export interface ImageGenerationInputImage {
   sha256: string;
 }
 
+export type CollabAgentToolCallStatus = "inProgress" | "completed" | "failed" | "interrupted";
+
+export interface CollabAgentState {
+  status: string;
+  message: string | null;
+}
+
 export type ThreadItem = { id: string } & (
   | { type: "userMessage"; clientId: string | null; content: unknown[] }
   | { type: "agentMessage"; text: string }
@@ -361,9 +368,10 @@ export type ThreadItem = { id: string } & (
   | {
       type: "collabAgentToolCall";
       tool: string;
-      status: string;
+      status: CollabAgentToolCallStatus;
       receiverThreadIds: string[];
       prompt: string | null;
+      agentsStates?: Record<string, CollabAgentState | undefined>;
     }
   | {
       type: "subAgentActivity";

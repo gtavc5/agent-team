@@ -25,9 +25,11 @@ import { providerCapabilities, allowsBoundarySteer, bundledProvider } from "./ac
 import type * as Wire from "./panel-dispatch";
 import { row as object } from "./lf-json";
 import { childCompletion, childStarted } from "./panel-dispatch";
-import { futureReset, headerReset, notRecoverable } from "../quota/reset";
+import { futureReset, headerReset, isRateLimitError, notRecoverable } from "../quota/reset";
 import * as recovery from "./pi-recovery";
 import { GOOGLE_AI_ULTRA, piUltraLimit } from "./pi-ultra-limit";
+import { buildSubagentDelegationPolicy } from "./pi-subagents-policy";
+import type { PiSubagentsDelegation } from "../config/config";
 
 type QuotaContext = OAuthQuotaContext;
 type Tool = Parameters<ExtensionAPI["registerTool"]>[0];
@@ -72,9 +74,9 @@ async function registerChildExtensions(root: string, sessionId: string, acpEntry
   const base = import.meta.url;
   const extensions = ["bash-timeout", "transient-retry", "compact-low"].map((name) => ({
     id: `yaat-${name}`,
-    path: realpathSync(fileURLToPath(new URL(`./pi-${name}.mjs`, base))),
+    path: realpathSync.native(fileURLToPath(new URL(`./pi-${name}.mjs`, base))),
   }));
-  if (acpEntry) extensions.push({ id: bundledProvider.id, path: realpathSync(acpEntry) });
+  if (acpEntry) extensions.push({ id: bundledProvider.id, path: realpathSync.native(acpEntry) });
   const options = { sessionId, extensions };
   type Register = (opts: typeof options) => { dispose(): void };
   const api = (await import(module.href)) as { registerRequiredChildExtensions: Register };
@@ -150,6 +152,11 @@ export default function piExtension(pi: ExtensionAPI) {
 
   // Do not open a panel connection if a detached child loads this via ambient settings.
   if (!port || !key || !token || env.PI_SUBAGENT_CHILD) return;
+
+  const rawDelegation = env.YAAT_PI_SUBAGENTS_DELEGATION;
+  const subagentDelegation: PiSubagentsDelegation | undefined =
+    rawDelegation === "proactive" || rawDelegation === "manual" ? rawDelegation : undefined;
+  const workflowScriptsDisabled = env.YAAT_PI_SUBAGENTS_WORKFLOW_SCRIPTS_DISABLED === "1";
 
   let toolset: Wire.PanelToolsetFrame | undefined;
   let connected = false;
@@ -476,6 +483,12 @@ export default function piExtension(pi: ExtensionAPI) {
     const instructions = providerCapabilities(ctx.model?.provider).instructions;
     if (instructions) options.sections.provider_panel = instructions;
     else delete options.sections.provider_panel;
+    const delegationPolicy =
+      !readOnly && subagentDelegation && options.selectedTools.includes("subagent")
+        ? buildSubagentDelegationPolicy(subagentDelegation, workflowScriptsDisabled)
+        : "";
+    if (delegationPolicy) options.sections.subagent_delegation = delegationPolicy;
+    else delete options.sections.subagent_delegation;
 
     if (!pair) return;
     const { panelContext: content, reportId } = pair;
@@ -487,14 +500,17 @@ export default function piExtension(pi: ExtensionAPI) {
 
   // Carry 429/SSE reset hints across transport hooks until `message_end` sees the assistant error.
   let reset: number | undefined, detail: string | undefined;
+  let http429 = false;
   let ultraReset: { model: string; at: number } | undefined;
   pi.on("turn_start", () => {
+    http429 = false;
     reset = detail = ultraReset = undefined;
   });
 
   pi.on("after_provider_response", ({ status, headers }, ctx) => {
     detail = undefined;
-    reset = status === 429 ? headerReset(headers) : undefined;
+    http429 = status === 429;
+    reset = http429 ? headerReset(headers) : undefined;
     ultraReset = undefined;
     if (status === 429 && ctx.model?.provider === GOOGLE_AI_ULTRA) {
       const seconds = Number(headers["retry-after"]);
@@ -508,7 +524,11 @@ export default function piExtension(pi: ExtensionAPI) {
     const failed = f.type === "response.failed" ? object(f.response).error : undefined;
     const error = object(failed ?? (f.type === "error" ? (f.error ?? f) : undefined));
     const code = String(error.code ?? error.type);
-    if (["usage_limit_reached", "rate_limit_exceeded", "rate_limit_error"].includes(code)) {
+    if (
+      ["usage_limit_reached", "rate_limit_exceeded", "rate_limit_error", "model_cooldown"].includes(
+        code,
+      )
+    ) {
       detail = typeof error.message === "string" ? error.message : code;
       reset = futureReset(error.resets_at) ?? reset;
     } else reset = detail = undefined;
@@ -518,9 +538,9 @@ export default function piExtension(pi: ExtensionAPI) {
     if (!started) return;
     if (message.role === "assistant") {
       const error = message.errorMessage ?? "";
-      const limited =
-        (detail && error.includes(detail)) ||
-        /\b(?:429|rate[ _-]limit(?:ed|_exceeded)?|usage limit|too many requests)\b/i.test(error);
+      const limited = (detail && error.includes(detail)) || isRateLimitError(error);
+      const cooldown = limited || (http429 && !notRecoverable(error));
+      http429 = false;
       const retry =
         message.provider === GOOGLE_AI_ULTRA
           ? message.api === "google-interactions" &&
@@ -530,11 +550,13 @@ export default function piExtension(pi: ExtensionAPI) {
           : limited && !notRecoverable(error) && futureReset(reset);
       reset = detail = ultraReset = undefined;
       if (
-        retry &&
         message.stopReason === "error" &&
-        providerCapabilities(message.provider).nativeLimitReset
-      )
-        return { message: { ...message, yaatLimitReset: retry } };
+        providerCapabilities(message.provider, message.api).nativeLimitReset
+      ) {
+        if (retry) return { message: { ...message, yaatLimitReset: retry } };
+        if (cooldown && message.provider !== GOOGLE_AI_ULTRA)
+          return { message: { ...message, yaatRateLimited: true } };
+      }
     }
     const authenticated = recovery.authenticatePiRecoveryMessage(message, token);
     if (authenticated) return { message: authenticated as typeof message };

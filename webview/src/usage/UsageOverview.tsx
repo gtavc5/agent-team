@@ -658,7 +658,8 @@ function formatUnattributedBreakdown(
       (a, b) => b[1].tokens - a[1].tokens || b[1].calls - a[1].calls || a[0].localeCompare(b[0]),
     )
     .map(
-      ([source, entry]) => `${source} (${callsText(entry.calls)}, ${compact.format(entry.tokens)})`,
+      ([source, entry]) =>
+        `${source === "pi" ? "𝝿" : source} (${callsText(entry.calls)}, ${compact.format(entry.tokens)})`,
     );
   const head = tr(unattributed.calls === 1 ? "unattributedCallOne" : "unattributedCallMany", {
     count: count.format(unattributed.calls),

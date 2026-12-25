@@ -12,7 +12,6 @@ import * as http from "node:http";
 import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
-import { fileURLToPath } from "node:url";
 
 const SAFE_REMOTE_PATH = /^(?:~\/|\/)[A-Za-z0-9._/@+-]+$/;
 
@@ -579,10 +578,7 @@ async function runCli() {
 
 // Support both direct execution (`node scripts/browser-bridge.mjs`) and
 // foreground stdin piping (`ssh host 'cat ...' | node --input-type=module - ...`).
-const isMain =
-  process.argv[1] === "-" ||
-  (Boolean(process.argv[1]) &&
-    path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url)));
+const isMain = process.argv[1] === "-" || import.meta.main;
 
 if (isMain) {
   runCli().catch((err) => {

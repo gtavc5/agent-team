@@ -96,12 +96,18 @@ describe("Pi child cards", () => {
     cards.start("status", { action: "status", agent: "scout", task: "Not a launch" });
     cards.tool("status", { mode: "management", results: [{ task: redacted }] }, true);
     expect(events).toEqual([]);
-    cards.start("call", {
-      chain: [
-        { agent: "scout", task: "Task one" },
-        { parallel: [{ agent: "scout", task: "Task two", label: "Second lane" }] },
-      ],
-    });
+    cards.start(
+      "call",
+      {
+        options: {
+          chain: [
+            { agent: "scout", task: "Task one" },
+            { parallel: [{ agent: "scout", task: "Task two", label: "Second lane" }] },
+          ],
+        },
+      },
+      "subagent",
+    );
     const results = ["step-2-1", "step-1"].map((workflowKey) => ({
       workflowKey,
       task: redacted,
@@ -116,6 +122,96 @@ describe("Pi child cards", () => {
       ["Second lane", "Task two"],
       ["scout", "Task one"],
     ]);
+  });
+
+  it("handles 0.91.0 subagent_workflow, subagent_resume, asyncId-only details, and string vs object activity safely", async () => {
+    const { cards, events, request } = harness([], "owner");
+    // Dry-run validate on subagent_workflow and refused subagent_resume management errors are ignored.
+    cards.start("val", { validate: true, script: "return 1;" }, "subagent_workflow");
+    cards.tool("val", { mode: "management", results: [] }, true);
+    cards.start(
+      "refused-resume",
+      { id: "old-run", message: "Follow up", options: { async: false } },
+      "subagent_resume",
+    );
+    cards.tool("refused-resume", { mode: "management", results: [] }, true);
+    expect(events).toEqual([]);
+
+    // Foreground subagent_workflow supports async: false; string activity falls back to summary without
+    // being conflated with the structured activity object.
+    cards.start("fg-wf", { async: false, script: "return 1;" }, "subagent_workflow");
+    cards.tool(
+      "fg-wf",
+      {
+        runId: "fg-run",
+        progress: [{ index: 0, agent: "worker", activity: "Running checks · bash" }],
+      },
+      false,
+    );
+    expect(events.filter((e) => e.kind === "subagent_start")).toMatchObject([
+      {
+        toolUseId: "fg-wf",
+        subagent: {
+          taskId: "pi:fg-run/step%3A0",
+          description: "worker",
+          summary: "Running checks · bash",
+          cancellable: false,
+          lastTool: undefined,
+        },
+      },
+    ]);
+    cards.tool(
+      "fg-wf",
+      {
+        runId: "fg-run",
+        results: [{ index: 0, agent: "worker", exitCode: 0, finalOutput: "Done" }],
+      },
+      true,
+    );
+    expect(events.at(-1)).toMatchObject({
+      kind: "subagent_done",
+      subagent: { taskId: "pi:fg-run/step%3A0", status: "completed", summary: "Done" },
+    });
+
+    // Async subagent_resume runs in the background and can return asyncId without runId.
+    const asyncDir = dir();
+    request.mockResolvedValueOnce({
+      asyncSnapshot: {
+        runs: [
+          {
+            id: "resumed-run",
+            kind: "subagent",
+            children: [
+              {
+                kind: "step",
+                id: "step:0",
+                state: "running",
+                agent: "scout",
+                progressText: "Scanning routes",
+                activity: { currentTool: "grep" },
+              },
+            ],
+          },
+        ],
+      },
+    });
+    cards.start("bg-resume", { id: "old-run", message: "Continue" }, "subagent_resume");
+    cards.tool(
+      "bg-resume",
+      { mode: "single", results: [], asyncId: "resumed-run", asyncDir },
+      true,
+    );
+    await cards.refresh();
+    expect(events.filter((e) => e.kind === "subagent_start").at(-1)).toMatchObject({
+      toolUseId: "bg-resume",
+      subagent: {
+        taskId: "pi:resumed-run/step%3A0",
+        description: "scout",
+        summary: "Scanning routes",
+        lastTool: "grep",
+        cancellable: true,
+      },
+    });
   });
 
   it("follows a late-created native file once, including split UTF-8 and matched tool results", () => {
@@ -489,9 +585,18 @@ describe("Pi child cards", () => {
         ["subagent_done", "stopped", undefined],
       ]);
     }
-    writeStatus(asyncDir, status);
+    const root = fs.realpathSync.native(asyncDir);
+    const alias = path.join(path.dirname(root), path.basename(root).toUpperCase());
+    const saved = fs.existsSync(alias) ? alias : root;
+    const owner = path.join(root, "parent.jsonl");
+    fs.writeFileSync(owner, "");
+    writeStatus(asyncDir, {
+      ...status,
+      sessionId: path.join(saved, "parent.jsonl"),
+      steps: [{ status: "completed", savedOutputPath: path.join(saved, "final.md") }],
+    });
     const { cards, events } = harness([target]);
-    await cards.recover("owner");
+    await cards.recover(owner);
     expect(events.at(-1)).toMatchObject({
       kind: "subagent_done",
       subagent: { summary: "cold output" },
@@ -864,6 +969,63 @@ describe("Pi child cards", () => {
       ["pi:fg-run/task-1", "stopped", undefined],
       ["pi:fg-run/task-2", "paused", undefined],
       ["pi:fg-run/task-3", "failed", "timed out"],
+    ]);
+  });
+
+  it("normalizes legacy effort-qualified ACP subagent models without duplicating effort", () => {
+    const { cards, events } = harness();
+    cards.start("norm", {
+      async: false,
+      tasks: [{ agent: "a" }, { agent: "b" }, { agent: "c" }, { agent: "d" }],
+    });
+    cards.tool(
+      "norm",
+      {
+        runId: "norm-run",
+        results: [
+          {
+            index: 0,
+            workflowKey: "task-1",
+            agent: "a",
+            model: "antigravity-acp/claude-opus-5-5-high",
+            thinking: "high",
+            exitCode: 0,
+          },
+          {
+            index: 1,
+            workflowKey: "task-2",
+            agent: "b",
+            model: "claude-opus-5-5-high:high",
+            exitCode: 0,
+          },
+          {
+            index: 2,
+            workflowKey: "task-3",
+            agent: "c",
+            model: "antigravity-acp/claude-sonnet-5-5-medium",
+            exitCode: 0,
+          },
+          {
+            index: 3,
+            workflowKey: "task-4",
+            agent: "d",
+            model: "kimi-coding/k3.1-pro-highspeed",
+            thinking: "high",
+            exitCode: 0,
+          },
+        ],
+      },
+      true,
+    );
+    expect(
+      events
+        .filter((e) => e.kind === "subagent_done")
+        .map((e) => [e.subagent?.model, e.subagent?.effort]),
+    ).toEqual([
+      ["antigravity-acp/claude-opus-5-5", "high"],
+      ["claude-opus-5-5", "high"],
+      ["antigravity-acp/claude-sonnet-5-5", "medium"],
+      ["kimi-coding/k3.1-pro-highspeed", "high"],
     ]);
   });
 });

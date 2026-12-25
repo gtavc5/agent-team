@@ -118,7 +118,9 @@ describe.skipIf(process.platform === "win32")("two-version deploy", () => {
   it("prunes unused generations while keeping current, previous, and live process releases", async () => {
     for (const id of ["curr", "prev", "live", "old1", "old2"])
       write(path.join(root, `gen-${id}/server.js`), id);
-    fs.symlinkSync("gen-curr", path.join(root, "current"));
+    const current = fs.existsSync(path.join(root, "gen-CURR")) ? "gen-CURR" : "gen-curr";
+    fs.symlinkSync(current, path.join(root, "current"));
+    expect(deploy.readPointer(root, "current")).toBe("gen-curr");
     fs.symlinkSync("gen-prev", path.join(root, "previous"));
     writeJson("jobs/legacy/status.json", {});
     writeDeployState("x", "restarting", { mode: "force" });
@@ -133,8 +135,10 @@ describe.skipIf(process.platform === "win32")("two-version deploy", () => {
 
     fs.rmSync(path.join(root, "state.json"));
     const liveDir = path.join(root, "gen-live");
+    const alias = path.join(root, "gen-LIVE");
+    const reported = fs.existsSync(alias) ? alias : liveDir;
     expect(
-      await deploy.pruneReleases(root, () => Promise.resolve(`123 node ${liveDir}/server.js\n`)),
+      await deploy.pruneReleases(root, () => Promise.resolve(`123 node ${reported}/server.js\n`)),
     ).toEqual(["gen-old1", "gen-old2"]);
     expect(fs.existsSync(liveDir)).toBe(true);
     expect(fs.existsSync(path.join(root, "jobs"))).toBe(false);
@@ -540,6 +544,10 @@ fi`,
       expect(() => assertRegisteredTarget(unit)).toThrow("Service registration not found");
       await register(unit, true, true);
       expect(() => assertRegisteredTarget(unit)).not.toThrow();
+      const other = { ...unit, instance: yaatLayout(path.join(dir, "BASE")) };
+      if (fs.existsSync(other.instance.root))
+        expect(() => assertRegisteredTarget(other)).not.toThrow();
+      else expect(() => assertRegisteredTarget(other)).toThrow(/does not match/);
       expect(() => assertRegisteredTarget({ ...unit, port: "19999" })).toThrow("does not match");
       await expectPhase(
         forceRun("hung", {

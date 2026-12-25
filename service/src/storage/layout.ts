@@ -1,3 +1,4 @@
+import { diskSpelling, relativeUnder, samePathOrId } from "./path-identity.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -55,7 +56,7 @@ export const PROJECT_INSTRUCTIONS_FILE = "AGENTS.md";
 export function resolveInstanceDir(explicit?: string, cwd = process.cwd()): string {
   if (explicit) rejectRawDotSegments(explicit);
   rejectRawDotSegments(cwd);
-  return path.resolve(cwd, explicit || ".yaat");
+  return diskSpelling(path.resolve(cwd, explicit || ".yaat"));
 }
 
 /** An explicit instance directory is already the root; never append another .yaat. */
@@ -170,9 +171,8 @@ function statOf(file: string) {
 }
 
 function privateParents(dir: string, root: string, ensure = false): boolean {
-  const relative = path.relative(root, dir);
-  if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative))
-    throw new Error(`Directory ${dir} is outside ${root}`);
+  const relative = relativeUnder(root, dir);
+  if (relative === undefined) throw new Error(`Directory ${dir} is outside ${root}`);
   let current = root;
   for (const segment of ["", ...relative.split(path.sep).filter(Boolean)]) {
     current = path.join(current, segment);
@@ -200,9 +200,8 @@ export function removePrivateDirectory(dir: string, root: string): boolean {
   rejectRawDotSegments(root);
   const resolvedRoot = path.resolve(root);
   const resolvedDir = path.resolve(dir);
-  const rel = path.relative(resolvedRoot, resolvedDir);
-  if (!rel || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel))
-    throw new Error(`Directory ${dir} is outside ${root}`);
+  const rel = relativeUnder(resolvedRoot, resolvedDir);
+  if (!rel) throw new Error(`Directory ${dir} is outside ${root}`);
   if (!privateDirectoryExists(path.dirname(resolvedDir), resolvedRoot)) return false;
   const stat = statOf(resolvedDir);
   if (!stat) return false;
@@ -246,7 +245,7 @@ function hardenTree(file: string, skip?: (file: string) => boolean): void {
 
 export function restrictPiHome(dir: string): void {
   for (const [parent, names] of [
-    [dir, ["auth.json", "settings.json", "models-store.json", "subagent-tool-description.md"]],
+    [dir, ["auth.json", "settings.json", "models-store.json"]],
     [path.join(dir, "extensions", "subagent"), ["config.json"]],
     [acpProfileLayout(dir).acpProfileDir, ["config.json", "sessions.json"]],
   ] as const) {
@@ -288,8 +287,8 @@ export function initializePrivateStorage(layout: YaatLayout): void {
   hardenTree(
     projectsDir,
     (file) =>
-      path.basename(file) === PROJECT_INSTRUCTIONS_FILE &&
-      path.dirname(path.dirname(file)) === projectsDir,
+      path.dirname(path.dirname(file)) === projectsDir &&
+      samePathOrId(file, path.join(path.dirname(file), PROJECT_INSTRUCTIONS_FILE)),
   );
   for (const dir of [
     layout.workspaceCacheDir,

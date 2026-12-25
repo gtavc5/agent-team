@@ -1,5 +1,6 @@
+import { relativeUnder } from "./path-identity.ts";
 import { homedir } from "node:os";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { isAbsolute, join, sep } from "node:path";
 
 export const expandHome = (value: string, home = homedir()) =>
   value.replace(/^~(?:[\\/](.*))?$/, (_, suffix: string | undefined) => join(home, suffix ?? ""));
@@ -40,7 +41,8 @@ export function codexRolloutBinding(thread: string, file: unknown): string | und
     file.split(/[\\/]/).some((part) => part === ".." || part === ".")
   )
     return;
-  const rel = isAbsolute(file) ? relative(hostPaths().codex, file) : file;
+  const rel = isAbsolute(file) ? relativeUnder(hostPaths().codex, file) : file;
+  if (!rel) return;
   const portable = rel.split(sep).join("/");
   const match = /^sessions\/(?:\d+\/)*rollout-(?:[\dT-]+-)?([a-f\d-]{36})\.jsonl$/i.exec(portable);
   return match?.[1] === thread ? portable : undefined;

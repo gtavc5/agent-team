@@ -215,6 +215,35 @@ describe("SubAgentItem", () => {
     expect(view.getByText(copy)).toBeTruthy();
     expect(view.container.textContent).not.toMatch(/trace/i);
   });
+
+  it.each([
+    ["antigravity-acp/claude-opus-5-5-high", "high", "opus 5.5", "high", 1],
+    ["claude-opus-5-5-high", "high", "opus 5.5", "high", 1],
+    ["antigravity-acp/claude-sonnet-5-5-medium", undefined, "sonnet 5.5", "medium", 1],
+    ["kimi-coding/k3.1-pro-highspeed", "high", "k3.1 pro highspeed", "high", 2],
+  ] as const)(
+    "renders normalized model and effort for %s (%s)",
+    (model, effort, expectedModel, expectedEffort, effortMatches) => {
+      const ev: StreamEvent = {
+        kind: "subagent_start",
+        content: "",
+        subagent: {
+          taskId: "task-1",
+          description: "explore the repo",
+          agentType: "Explore",
+          status: "completed",
+          model,
+          ...(effort !== undefined ? { effort } : {}),
+        },
+      };
+      const view = render(<SubAgentItem ev={ev} messageId="reply" />);
+      expect(view.getByText(expectedModel)).toBeTruthy();
+      expect(view.getByText(expectedEffort)).toBeTruthy();
+      expect(
+        (view.container.textContent ?? "").match(new RegExp(expectedEffort, "gi")),
+      ).toHaveLength(effortMatches);
+    },
+  );
 });
 
 it("lets a failed transcript row receive programmatic jump focus", () => {
@@ -285,11 +314,14 @@ describe("MessageItem delivery state", () => {
       if (cold) {
         const row = indicator.closest(".message-starting");
         expect(row?.textContent).toContain("Alice");
+        expect(row?.querySelector(".message-header .message-effort")?.textContent).toBe("· high");
+        expect(indicator.closest(".message-starting .message-status")).not.toBeNull();
+        expect(row?.querySelector(".message-status")?.textContent).not.toContain("effort");
         rerender(view("dispatching", "a1", pending));
         expect(getByRole("status").closest(".message-starting")).toBe(row);
         expect(container.querySelector(".queued-cancel")).toBeNull();
       } else {
-        expect(indicator.closest(".message-user .message-header")).not.toBeNull();
+        expect(indicator.closest(".message-user .message-status")).not.toBeNull();
         expect(indicator.textContent?.trim()).toBe("Sending…");
       }
       rerender(view("dispatching", "a1", pending, true));
@@ -353,4 +385,72 @@ it("uses the turn's model, not the agent's current model", () => {
   );
   expect(getByText("opus 5.5")).toBeTruthy();
   expect(queryByText("fable 5.1")).toBeNull();
+});
+
+describe("live tool output and subagent preview", () => {
+  it("shows live output on a running tool call and transitions to final result", () => {
+    const view = messageView([agent("a1", { name: "A", model: "m", avatar: "x", color: "#fff" })]);
+    const runningEv = event("tool_use", {
+      toolName: "Bash",
+      toolUseId: "cmd_1",
+      content: "**Bash**\n```bash\nsleep 10\n```",
+      liveOutput: "step 1\n",
+      startedAt: Date.now() - 1000,
+    });
+    const dom = render(
+      view(message("m1", { agentId: "a1", status: "streaming", events: [runningEv] })),
+    );
+    fireEvent.click(dom.getByRole("button", { name: "Expand steps" }));
+    const toggle = dom.getByRole("button", { name: /Live output \(7 chars, live\)/ });
+    fireEvent.click(toggle);
+    expect(dom.getByText("step 1")).toBeTruthy();
+
+    dom.rerender(
+      view(
+        message("m1", {
+          agentId: "a1",
+          status: "done",
+          events: [
+            { ...runningEv, liveOutput: undefined, toolResult: "finished", durationMs: 500 },
+          ],
+        }),
+      ),
+    );
+    expect(dom.getByRole("button", { name: /Hide result \(8 chars\)/ })).toBeTruthy();
+    expect(dom.getByText("finished")).toBeTruthy();
+  });
+
+  it("renders running subagent liveText and child tool liveOutput from trace pages", () => {
+    const ev = sa({
+      status: "running",
+      liveText: "Scanning files…",
+      events: [
+        event("tool_use", {
+          toolName: "Bash",
+          toolUseId: "child_cmd",
+          content: "**Bash**\n```bash\nls\n```",
+          liveOutput: "fileA\n",
+        }),
+      ],
+    });
+    const view = render(
+      <SubagentTraceContext
+        value={{
+          workspaceId: "ws",
+          epoch: 1,
+          requestPage: ({ taskId }, window, receive) => {
+            receive(readTracePage(1, [ev], taskId, window));
+            return () => {};
+          },
+        }}
+      >
+        <SubAgentItem ev={ev} messageId="reply" />
+      </SubagentTraceContext>,
+    );
+    fireEvent.click(view.getByRole("button", { name: /Expand subagent/ }));
+    expect(view.getByText("Scanning files…")).toBeTruthy();
+    expect(view.queryByText("Working…")).toBeNull();
+    fireEvent.click(view.getByRole("button", { name: /Live output \(6 chars, live\)/ }));
+    expect(view.getByText("fileA")).toBeTruthy();
+  });
 });

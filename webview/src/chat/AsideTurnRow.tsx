@@ -3,6 +3,7 @@ import { Icon } from "../ui/Icon";
 import { useContext } from "react";
 import {
   DEFAULT_USER,
+  formatAsideDivider,
   type AgentInfo,
   type AsideDisplayItem,
   type Message,
@@ -76,14 +77,9 @@ export function AsideTurnRow({
   const now = localDayKey ? parseLocalDayKey(localDayKey) : Date.now();
 
   if (item.kind === "divider") {
-    const { divider } = item;
-    const label =
-      divider.kind === "parallel"
-        ? `${divider.advisorNames.join(" · ")} · blind parallel`
-        : `${divider.advisorNames.join(" · ")} joined · read ${divider.priorCount ?? 0} above`;
     return (
       <div className="aside-divider" role="separator">
-        <span>{label}</span>
+        <span>{formatAsideDivider(item.divider)}</span>
       </div>
     );
   }

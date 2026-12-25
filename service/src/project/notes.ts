@@ -1,3 +1,4 @@
+import { diskSpelling, relativeUnder } from "../storage/path-identity";
 import * as crypto from "crypto";
 import * as fs from "fs";
 import * as path from "path";
@@ -75,7 +76,7 @@ function resolveNotesDir(notesDir: string, create: boolean): string | null {
   const realParent = fs.realpathSync.native(path.dirname(notesDir));
   if (
     path.dirname(realDir) !== realParent ||
-    path.basename(realDir) !== path.basename(notesDir) ||
+    path.basename(realDir) !== path.basename(diskSpelling(notesDir)) ||
     !fs.statSync(realDir).isDirectory()
   ) {
     throw new Error(`Notes directory "${notesDir}" resolves outside its project directory`);
@@ -84,13 +85,7 @@ function resolveNotesDir(notesDir: string, create: boolean): string | null {
 }
 
 function assertInside(realDir: string, realTarget: string, slug: string): void {
-  const relative = path.relative(realDir, realTarget);
-  if (
-    !relative ||
-    relative === ".." ||
-    relative.startsWith(`..${path.sep}`) ||
-    path.isAbsolute(relative)
-  ) {
+  if (!relativeUnder(realDir, realTarget)) {
     throw new Error(
       `Note "${slug}" resolves outside the notes directory; refusing symbolic-link escape`,
     );

@@ -123,6 +123,20 @@
     border-color: var(--text-muted);
   }
 }
+.fp-bar .fp-btn:not(.icon-btn, .fp-js-btn) {
+  border-radius: var(--radius);
+  color: var(--text-secondary);
+  background: transparent;
+  border-color: transparent;
+  font-weight: 400;
+}
+@media (hover: hover) {
+  .fp-bar .fp-btn:not(.icon-btn, .fp-js-btn):hover:not(:disabled) {
+    color: var(--text-primary);
+    background: var(--bg-hover);
+    border-color: transparent;
+  }
+}
 .fp-btn.icon-btn {
   width: 26px;
   padding: 0;

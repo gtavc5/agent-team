@@ -161,6 +161,7 @@ export class Server {
                   ({ session }) => session.getAvailableModels?.() ?? [],
                 ),
           ),
+      geminiPriority: () => this.config.pi?.gemini_pool_priority,
       modelsChanged: (previous, current) => {
         this.quotaService.onModelsChanged(previous, current);
         this.workspaceHub.modelsChanged(previous, current);
@@ -568,6 +569,7 @@ export class Server {
     const previousScheduleAccess = this.config.workspace.agent_schedule;
     const previousProjects = this.config.projects;
     const previousTelemetry = this.config.telemetry;
+    const previousGeminiPriority = this.config.pi.gemini_pool_priority;
     if (this.closing) return;
     try {
       const next = loadConfig(this.baseDir);
@@ -628,6 +630,9 @@ export class Server {
     const piConfig = this.workspaceHub.piConfig();
     for (const workspace of this.registry.all()) {
       for (const agent of workspace.agents.values()) agent.session.setPiConfig?.(piConfig);
+    }
+    if (!isDeepStrictEqual(previousGeminiPriority, this.config.pi.gemini_pool_priority)) {
+      this.catalog.refresh();
     }
     if (!updateProxy && this.dispatchAllowed) void this.track(this.refreshPiCatalog());
     console.log("[config] reloaded config.toml");
@@ -743,7 +748,7 @@ export class Server {
     for (const workspace of this.registry.all()) {
       if (workspace.isArchived || this.isProjectSealed(workspace)) continue;
       for (const [agentId] of workspace.agents) {
-        if (workspace.isRetryPending(agentId)) {
+        if (workspace.hasPendingWake(agentId)) {
           this.retries.scheduleRetry(
             workspace.id,
             agentId,

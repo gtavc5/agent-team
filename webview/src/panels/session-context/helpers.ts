@@ -1,5 +1,6 @@
 import type {
   ContextCategoryId,
+  ContextPreviewKind,
   ContextStepEvent,
   SessionContextBrowserItem,
   SessionContextEpoch,
@@ -76,6 +77,15 @@ export interface RawItemViewState {
   item: SessionContextBrowserItem;
   step: number;
   body: SessionContextItemBody | null;
+  loading: boolean;
+  error: string | null;
+  sourceChanged?: boolean;
+}
+
+export interface ItemPreviewState {
+  preview: string | null;
+  previewKind: ContextPreviewKind;
+  language?: string;
   loading: boolean;
   error: string | null;
   sourceChanged?: boolean;

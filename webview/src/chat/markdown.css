@@ -221,20 +221,27 @@ code code,
   }
 }
 
-/* Unlayered so it always outranks the lazily imported KaTeX stylesheet. */
+/* Unlayered so it always outranks the lazily imported KaTeX stylesheet.
+   `inline-flex` keeps baseline alignment even with `overflow-x: auto`, unlike `inline-block`
+   (CSS 2.1 §10.8.1). Padding absorbs KaTeX's strut overhang and trailing 2px `.vlist-s` spacer
+   so only genuinely over-wide inline formulas scroll. Keep `margin-bottom: 0` so a horizontal
+   scrollbar reserves space instead of pulling the next line into the thumb. */
 .message-content .katex:not(.katex-display .katex) {
-  display: inline-block;
+  display: inline-flex;
+  align-items: baseline;
   max-width: 100%;
   overflow-x: auto;
   overflow-y: hidden;
-  vertical-align: bottom;
+  padding: 0.35em 2px 0.3em 0;
+  margin: -0.35em -2px 0 0;
 }
 span.katex-display {
   overflow-x: auto;
   overflow-y: hidden;
   max-width: 100%;
   margin: 8px 0;
-  padding: 2px 0;
+  /* Absorb KaTeX strut overhang and trailing `.vlist-s` 2px spacer so display math avoids clipping or false scrollbars. */
+  padding: 0.35em 2px;
 }
 @media (hover: none) {
   :is(.event-content, .system-message) .code-block {

@@ -86,10 +86,6 @@ const ROW_TITLES: Record<string, string> = {
   CHECKPOINT: "Checkpoint",
   SYSTEM_MESSAGE: "System message",
 };
-const TOOL_SUMMARY_KEYS =
-  "command Command cmd path Path file_path filepath file query url pattern prompt description summary toolSummary input text".split(
-    " ",
-  );
 
 const {
   isAbsentOrRejectedPathError,
@@ -207,18 +203,6 @@ function readSegmentStepTimings(
   }
 }
 
-function summaryFrom(source: JsonRecord): string | null {
-  for (const value of [...TOOL_SUMMARY_KEYS.map((key) => source[key]), ...Object.values(source)]) {
-    let text: string | null = null;
-    if (typeof value === "string") text = value;
-    else if ((typeof value === "number" && Number.isFinite(value)) || typeof value === "boolean") {
-      text = String(value);
-    }
-    if (text !== null && text.trim().length > 0) return shared.summarizeOneLine(text);
-  }
-  return null;
-}
-
 function toolInfo(
   call: JsonRecord | undefined,
   row: TranscriptRow,
@@ -227,18 +211,30 @@ function toolInfo(
   const name = (call ? (nonEmpty(call.name) ?? nonEmpty(call.tool)) : null) ?? row.type;
   if (call) {
     const args = call.args ?? call.arguments;
-    if (isRecord(args)) {
-      const fromArgs = summaryFrom(args);
-      if (fromArgs) return { name, summary: fromArgs };
-    } else if (typeof args === "string" && args.trim().length > 0) {
-      return { name, summary: shared.summarizeOneLine(args) };
-    }
+    const fromArgs = shared.summarizeToolArgs(args);
+    if (fromArgs) return { name, summary: fromArgs };
     const rest = Object.fromEntries(
-      Object.entries(call).filter(([key]) => !["name", "tool", "args", "arguments"].includes(key)),
+      Object.entries(call).filter(
+        ([key]) =>
+          ![
+            "name",
+            "tool",
+            "args",
+            "arguments",
+            "id",
+            "call_id",
+            "callId",
+            "toolCallId",
+            "status",
+            "type",
+          ].includes(key),
+      ),
     );
-    const fromCall = summaryFrom(rest);
+    const fromCall = shared.summarizeToolArgs(rest);
     if (fromCall) return { name, summary: fromCall };
-    if (isRecord(args)) return { name, summary: shared.summarizeOneLine(JSON.stringify(args)) };
+    if (isRecord(args) && Object.keys(args).length > 0) {
+      return { name, summary: shared.summarizeOneLine(JSON.stringify(args)) };
+    }
   }
   const firstLine = stripTimingPrefix(content)
     .split("\n")
@@ -645,7 +641,12 @@ function fallbackResult(
     status: "fallback",
     statusReason: "Native ACP transcript unavailable; showing measured usage ledger totals only.",
     sourceKind: "acp-usage-fallback",
-    ...resultBase(opts, opts.model ?? lastModel, lastChannel ?? "antigravity-acp", partial),
+    ...resultBase(
+      opts,
+      opts.model ?? lastModel,
+      shared.resolveDisplayChannel(opts.model ?? null, lastModel, lastChannel, "antigravity-acp"),
+      partial,
+    ),
     summary: shared.summarizeTokens(steps, { compactionCount: 0, modelSwitchCount: 0 }),
     timing: shared.emptyTiming(),
     timeline: shared.sliceTimelineSteps(steps, opts.beforeStep, opts.limit),
@@ -1077,7 +1078,7 @@ function buildAcpBrowserSnapshot(
       name: shared.ACP_CATEGORY_NAMES[id],
       estimatedTokens: groupItems.reduce((sum, item) => sum + item.estimatedTokens, 0),
       recorded: id !== "system",
-      items: groupItems,
+      items: id === "tool" ? shared.stripOlderToolPreviews(groupItems) : groupItems,
     };
   });
   const estimatedTotalTokens = categories.reduce((sum, group) => sum + group.estimatedTokens, 0);
@@ -1201,6 +1202,9 @@ export function readAcpContextItem(
             sessionKey: chain.sessionKey,
           },
           bodyText,
+          false,
+          undefined,
+          shared.buildPreview(bodyText).preview,
         );
       }
       const matched = included[0];
@@ -1222,7 +1226,7 @@ export function readAcpContextItem(
       return shared.projectItemBody(
         {
           itemId: opts.itemId,
-          title: ROW_TITLES[row.type] ?? row.type,
+          title: matched.label || ROW_TITLES[row.type] || row.type,
           step: matched.step,
           category: matched.category,
           estimatedTokens:
@@ -1234,6 +1238,8 @@ export function readAcpContextItem(
         },
         formattedBody,
         Array.isArray(row.truncated_fields) && row.truncated_fields.length > 0,
+        undefined,
+        matched.preview,
       );
     });
   } catch (error) {

@@ -32,7 +32,13 @@ import {
   withSqliteScratchDir,
 } from "../../src/storage/regular";
 import { resolveInstanceDir, yaatLayout } from "../../src/storage/layout";
-import { capRawBody, createByteBudget } from "../../src/usage/context-shared";
+import {
+  capRawBody,
+  createByteBudget,
+  resolveDisplayChannel,
+  stripOlderToolPreviews,
+  summarizeToolArgs,
+} from "../../src/usage/context-shared";
 import * as cpi from "../../src/usage/context-pi";
 import { readAcpContext, readAcpContextItem } from "../../src/usage/context-acp";
 import type { ContextQuery } from "../../src/usage/context-request";
@@ -819,7 +825,7 @@ describe("Pi projection, Fenwick accounting & item parity", () => {
     expect(allItems(res).map((i) => i.id)).not.toEqual(
       expect.arrayContaining(["entry:bad1", "entry:weird1"]),
     );
-    expect(allItems(res).some((i) => i.preview.includes("secret-word"))).toBe(false);
+    expect(allItems(res).some((i) => i.preview?.includes("secret-word"))).toBe(false);
     expect(p.item("entry:a2")).not.toBeNull();
     expect(piSession([hdr("x"), ...SMALL], '{"type":"message","id":"x"').read()).toMatchObject({
       status: "ok",
@@ -1678,14 +1684,17 @@ describe("Native Codex context", () => {
     const res = ctx(base, workspace, { step });
     const [first, second, spawn] = allItems(res).filter((i) => i.category === "tool");
     expect(first.tag).toBe("exec");
-    for (const [result, input, output] of [
-      [first, "text(ALL_TOOLS.filter", "Script completed"],
-      [second, "text(typeof tools.update_plan", "undefined"],
-      [spawn, '{"task_name":"check"', '"task_name":"/root/check"'],
+    for (const [result, labelPrefix, input, output] of [
+      [first, "text(ALL_TOOLS.filter", "text(ALL_TOOLS.filter", "Script completed"],
+      [second, "text(typeof tools.update_plan", "text(typeof tools.update_plan", "undefined"],
+      [spawn, "check", '{"task_name":"check"', '"task_name":"/root/check"'],
     ] as const) {
-      expect(result.label.startsWith(input)).toBe(true);
+      expect(result.label.startsWith(labelPrefix)).toBe(true);
       expect(result.label).not.toContain("\n");
-      for (const text of [result.preview, item(base, workspace, result.id, step)!.content]) {
+      expect(result.preview).toBeDefined();
+      const body = item(base, workspace, result.id, step)!;
+      expect(body.preview).toBe(result.preview);
+      for (const text of [result.preview!, body.content]) {
         expect(text).toContain(input);
         expect(text.indexOf(output)).toBeGreaterThan(text.indexOf(input));
       }
@@ -2587,5 +2596,185 @@ describe("Security boundaries, ByteBudget, read-only SQLite & worker isolation",
     } finally {
       writer.close();
     }
+  });
+});
+describe("Option A tool preview trimming", () => {
+  it("keeps preview only for the 3 most recent distinct tool steps and preserves full /context/item reads", () => {
+    const rows = [hdr("x"), uRow("u1", null)];
+    let prev = "u1";
+    for (let s = 1; s <= 5; s++) {
+      const aId = `a${s}`;
+      const cId = `c${s}`;
+      const tId = `t${s}`;
+      rows.push(aRow(aId, prev, [callBlock(cId)]));
+      rows.push(toolResRow(tId, aId, cId, { content: [textBlock(`tool-body-${s}`)] }));
+      prev = tId;
+    }
+    rows.push(aRow("a6", prev, "done"));
+    const p = piSession(rows);
+    const snap = p.read();
+    const tools = allItems(snap).filter((i) => i.category === "tool");
+    expect(tools).toHaveLength(5);
+    const byStep = new Map(tools.map((i) => [i.step, i]));
+    for (const oldStep of [1, 2]) {
+      const item = byStep.get(oldStep)!;
+      expect("preview" in item).toBe(false);
+      expect(item.preview).toBeUndefined();
+      expect(item.label).toBeTruthy();
+      expect(item.lineCount).toBe(1);
+    }
+    for (const recentStep of [3, 4, 5]) {
+      expect(byStep.get(recentStep)?.preview).toContain(`tool-body-${recentStep}`);
+    }
+    expect(p.item("entry:t1")?.content).toBe("tool-body-1");
+
+    const sample = (id: string, step: number) => ({
+      id,
+      category: "tool" as const,
+      step,
+      tag: "read",
+      label: id,
+      timestamp: null,
+      estimatedTokens: 10,
+      ok: true,
+      durationMs: null,
+      lineCount: 1,
+      preview: `p-${id}`,
+      previewKind: "text" as const,
+      hasMoreBody: false,
+    });
+    const trimmed = stripOlderToolPreviews([
+      sample("old", 1),
+      sample("a", 2),
+      sample("b", 2),
+      sample("c", 3),
+      sample("d", 4),
+    ]);
+    expect(trimmed.find((i) => i.id === "old")?.preview).toBeUndefined();
+    expect(trimmed.find((i) => i.id === "a")?.preview).toBe("p-a");
+    expect(trimmed.find((i) => i.id === "b")?.preview).toBe("p-b");
+    expect(trimmed.find((i) => i.id === "c")?.preview).toBe("p-c");
+    expect(trimmed.find((i) => i.id === "d")?.preview).toBe("p-d");
+  });
+
+  it("labels Pi toolResult items from matching toolCall arguments, falls back to output, and drops stale provider channel", () => {
+    const p = piSession([
+      hdr("x"),
+      uRow("u1", null),
+      aRow(
+        "a1",
+        "u1",
+        [
+          {
+            type: "toolCall",
+            id: "c-read",
+            name: "read",
+            arguments: { path: "webview/src/App.tsx" },
+          },
+          {
+            type: "toolCall",
+            id: "c-bash",
+            name: "bash",
+            arguments: { command: "git status --short" },
+          },
+          { type: "toolCall", id: "c-empty", name: "bash", arguments: {} },
+        ],
+        { provider: "kimi-coding", model: "kimi-k2" },
+      ),
+      toolResRow("t-read", "a1", "c-read", {
+        toolName: "read",
+        content: [textBlock("export function App() {}")],
+      }),
+      toolResRow("t-bash", "t-read", "c-bash", {
+        toolName: "bash",
+        content: [textBlock("M a.ts")],
+      }),
+      toolResRow("t-empty", "t-bash", "c-empty", {
+        toolName: "bash",
+        content: [textBlock("fallback output line")],
+      }),
+    ]);
+    const snap = p.read({ model: "deepseek/deepseek-flash" });
+    const tools = allItems(snap).filter((i) => i.category === "tool");
+    const byId = new Map(tools.map((i) => [i.id, i]));
+    expect(byId.get("entry:t-read")?.label).toBe("webview/src/App.tsx");
+    expect(byId.get("entry:t-bash")?.label).toBe("git status --short");
+    expect(byId.get("entry:t-empty")?.label).toBe("fallback output line");
+    expect(p.item("entry:t-read")?.title).toBe("webview/src/App.tsx");
+    expect(snap.model).toBe("deepseek/deepseek-flash");
+    expect(snap.channel).toBe("deepseek");
+  });
+
+  it("summarizes Pi assistant toolCall rows and step summaries, unwraps JSON/array args, strips ACP call metadata, and returns canonical item previews", () => {
+    expect(summarizeToolArgs('{"command":["bash","-lc","ls -la"]}')).toBe("bash -lc ls -la");
+    expect(resolveDisplayChannel("deepseek/deepseek-flash", null, "kimi-coding")).toBe("deepseek");
+    expect(resolveDisplayChannel("kimi-k2", "kimi-k2", "kimi-coding")).toBe("kimi-coding");
+    expect(
+      resolveDisplayChannel(
+        "deepseek/deepseek-flash",
+        "gemini-2.5",
+        "antigravity-acp",
+        "antigravity-acp",
+      ),
+    ).toBe("deepseek");
+
+    const p = piSession([
+      hdr("p-sum"),
+      uRow("u1", null),
+      aRow(
+        "a1",
+        "u1",
+        [
+          {
+            type: "toolCall",
+            id: "c-bash",
+            name: "bash",
+            arguments: { command: "git status --short" },
+          },
+        ],
+        { provider: "kimi-coding", model: "kimi-k2" },
+      ),
+      toolResRow("t-bash", "a1", "c-bash", {
+        toolName: "bash",
+        content: [textBlock("line 1"), { type: "image", mimeType: "image/png", data: "YWJj" }],
+      }),
+    ]);
+    const piSnap = p.read({});
+    const assistantItem = allItems(piSnap).find((i) => i.category === "assistant");
+    const toolItem = allItems(piSnap).find((i) => i.category === "tool");
+    expect(assistantItem?.label).toBe("git status --short");
+    expect(piSnap.timeline.steps[0]?.toolSummary).toBe("bash git status --short");
+    expect(p.item(toolItem!.id)?.preview).toBe(toolItem?.preview);
+
+    const t0 = Date.UTC(2026, 11, 13, 10, 0, 0);
+    const a = acpSession([
+      acpRow(0, "USER_INPUT", t0, { content: "check" }),
+      planner(1, t0, 500, 0, 100, "running", {
+        tool_calls: [{ name: "run_command", id: "opaque-call-id", status: "DONE", args: {} }],
+      }),
+      acpRow(2, "GENERIC", t0 + 100, {
+        status: "ERROR",
+        error: "boom",
+        content: `Created At: ${iso(t0 + 100)}\nCompleted At: ${iso(t0 + 200)}\nactual tool output`,
+      }),
+    ]);
+    const acpOpts = {
+      baseDir: a.base,
+      workspaceId: "ws-acp-summary",
+      piSessionId: PI_SID,
+      sessionFile: null,
+      acpSessionIds: [ACP_SID],
+      model: null,
+      contextWindow: null,
+      limit: 10,
+    };
+    const acpSnap = readAcpContext(acpOpts);
+    const acpTool = allItems(acpSnap).find((i) => i.category === "tool")!;
+    expect(acpTool.label).toBe("actual tool output");
+    const acpItemBody = readAcpContextItem({ ...acpOpts, itemId: acpTool.id, step: 1 })!;
+    expect(acpItemBody.title).toBe(acpTool.label);
+    expect(acpItemBody.preview).toBe(acpTool.preview);
+    expect(acpItemBody.content).toContain("[Error]");
+    expect(acpItemBody.preview).not.toContain("Created At:");
   });
 });

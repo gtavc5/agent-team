@@ -15,6 +15,7 @@ import type {
 } from "../../../shared/ws-protocol";
 import type { HistoryResidency } from "../workspace/history-residency";
 import type { HistoryService, NamedSession } from "../workspace/history-service";
+import { isEphemeralStreamEvent } from "../workspace/stream-projection";
 import { bestLineTermMatch } from "../workspace/history-index";
 import type { Message } from "../workspace/types";
 import type { Workspace, WorkspaceCallbacks } from "../workspace/workspace";
@@ -141,10 +142,11 @@ export class TranscriptWire {
         if (lastResult === undefined) this.residency.schedule(workspaceId);
       },
       onStreamEvent: (...args) => {
-        const [wsId, message] = args;
+        const [wsId, message, event] = args;
         broadcast(streamEventFrame(...args));
         // A finished message changed later: its turn will not save it.
-        if (message.status !== "streaming") this.residency.schedule(wsId);
+        if (message.status !== "streaming" && !isEphemeralStreamEvent(event))
+          this.residency.schedule(wsId);
       },
       onMessageDone: (...args) => {
         broadcast(messageDoneFrame(args, (id) => this.registry.any(id)?.hasQueuedInput));

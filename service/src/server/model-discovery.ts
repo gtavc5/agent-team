@@ -41,7 +41,6 @@ export function piSessionConfig(config: AppConfig): PiRuntimeSessionConfig {
     piWebResearch: config.pi.web_research.enabled,
     piSubagents: {
       delegation: config.pi.subagents.delegation,
-      advertise: [...config.pi.subagents.advertise],
     },
     piPresetModels: [
       ...new Set(
@@ -197,7 +196,7 @@ export function describeModelDiscovery(
   } = {},
 ): ModelDiscoverySnapshot {
   const configured = config.projects.model;
-  const { defaultModel, allExcluded } = projectModelCatalog(
+  const { defaultModel, configuredModel, allExcluded } = projectModelCatalog(
     models.map((model) => model.id),
     config.projects,
   );
@@ -223,7 +222,7 @@ export function describeModelDiscovery(
       !hasCodexCredentials(context.codexEnv ?? codexProcessEnv());
     issues.push({ ...codexIssue, severity: optional ? "info" : "warning" });
   }
-  if (allExcluded || (configured && configured !== defaultModel)) {
+  if (allExcluded || (configured && !configuredModel)) {
     issues.push({
       severity: "warning",
       stage: "model-selection",
@@ -245,6 +244,7 @@ export function describeModelDiscovery(
 
 interface CatalogEvents {
   sessionModels(): PiAvailableModel[];
+  geminiPriority?: () => readonly string[] | undefined;
   modelsChanged(previous: ModelOption[], current: ModelOption[]): void;
   codexQuotaChanged(wasConfigured: boolean, notify: boolean): void;
   authChanged(auth: CodexAuthState): void;
@@ -380,6 +380,7 @@ export class ModelCatalog {
     const previous = this.options;
     const current = availableModelOptions([...this.pi.models, ...this.events.sessionModels()], {
       codexAuthenticated: this.account.authenticated,
+      geminiPoolPriority: this.events.geminiPriority?.(),
     });
     if (JSON.stringify(current) === JSON.stringify(previous)) return;
     this.options = current;
@@ -400,7 +401,10 @@ export async function probeModelDiscovery(
       probePiCatalog(config, dataDir, host),
       probeCodexAuth(codexEnv),
     ]);
-    const models = availableModelOptions(pi.models, { codexAuthenticated: codex.authenticated });
+    const models = availableModelOptions(pi.models, {
+      codexAuthenticated: codex.authenticated,
+      geminiPoolPriority: config.pi.gemini_pool_priority,
+    });
     return describeModelDiscovery(config, models, pi.issue, codex.status, { codexEnv });
   } finally {
     await host.close();

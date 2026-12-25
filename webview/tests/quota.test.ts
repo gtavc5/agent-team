@@ -24,6 +24,23 @@ it("keeps distinct Claude quota groups readable in the sidebar", () => {
     windows: [{ label: "5h", usedPct: 40 }],
   }));
   expect(quotaRowLabels(rows)).toEqual(["Agy: Claude and GPT models", "Agy: Claude"]);
+  const colliding: QuotaRow[] = [
+    {
+      provider: "native-codex",
+      name: "Codex",
+      availability: "available",
+      observedAt: Date.now(),
+      windows: [],
+    },
+    {
+      provider: "openai-codex",
+      name: "Codex",
+      availability: "available",
+      observedAt: Date.now(),
+      windows: [],
+    },
+  ];
+  expect(quotaRowLabels(colliding)).toEqual(["Codex (native)", "Codex (𝝿)"]);
 });
 
 it("replaces the snapshot after reconnect", () => {
