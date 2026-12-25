@@ -79,6 +79,23 @@ type SliderLocator = ReturnType<typeof sliders>["master"];
 const setSlider = (locator: SliderLocator, value: number) =>
   fireEvent.change(locator.element(), { target: { value: String(value) } });
 
+const presets = () => ({
+  airy: button("Airy"),
+  standard: button("Standard"),
+  focused: button("Focused"),
+});
+const allPresets = () => Object.values(presets());
+const expectPressed = async (pressed: "airy" | "standard" | "focused" | null) => {
+  for (const [name, preset] of Object.entries(presets()) as [
+    "airy" | "standard" | "focused",
+    ReturnType<typeof button>,
+  ][]) {
+    await expect
+      .element(preset)
+      .toHaveAttribute("aria-pressed", name === pressed ? "true" : "false");
+  }
+};
+
 const bodyVariable = (name: string) =>
   getComputedStyle(document.body).getPropertyValue(name).trim();
 
@@ -126,11 +143,17 @@ it("persists a scaled wallpaper, releases replaced and restored URLs, and clears
 
   await expect.element(choose()).toBeEnabled();
   await expect.element(sliders().master).not.toBeInTheDocument();
+  for (const preset of allPresets()) {
+    await expect.element(preset).not.toBeInTheDocument();
+  }
   const file = await makeImage();
   fireEvent.change(get('input[type="file"]', panel), { target: { files: [file] } });
   const preview = button("Hold to preview");
   await expect.element(preview).toHaveAccessibleDescription(/2048 × 1024 · WEBP/);
   await expect.element(sliders().master).toBeVisible();
+  for (const preset of allPresets()) {
+    await expect.element(preset).toBeVisible();
+  }
 
   await expect.poll(blobUrl).toBeTruthy();
   const original = blobUrl()!;
@@ -159,6 +182,9 @@ it("persists a scaled wallpaper, releases replaced and restored URLs, and clears
   await clear().click();
   await expect.element(choose()).toBeEnabled();
   await expect.element(sliders().master).not.toBeInTheDocument();
+  for (const preset of allPresets()) {
+    await expect.element(preset).not.toBeInTheDocument();
+  }
   await expectRevoked(restored);
 
   second.unmount();
@@ -177,10 +203,17 @@ it("shows percentage glass controls only with a wallpaper and persists master ad
   for (const slider of allSliders()) {
     await expect.element(slider).not.toBeInTheDocument();
   }
+  for (const preset of allPresets()) {
+    await expect.element(preset).not.toBeInTheDocument();
+  }
 
   fireEvent.change(get('input[type="file"]', panel), { target: { files: [await makeImage()] } });
   await expect.element(button("Hold to preview")).toBeVisible();
 
+  for (const preset of allPresets()) {
+    await expect.element(preset).toBeVisible();
+  }
+  await expectPressed("standard");
   for (const slider of allSliders()) {
     await expect.element(slider).toBeVisible();
     await expect.element(slider).toHaveAttribute("value", "78");
@@ -200,6 +233,7 @@ it("shows percentage glass controls only with a wallpaper and persists master ad
     await expect.element(slider).toHaveAttribute("value", "40");
     await expect.element(slider).toHaveAttribute("aria-valuetext", "40%");
   }
+  await expectPressed(null);
   expect(get(".glass-master .glass-value").textContent).toBe("40%");
   expect(bodyVariable("--glass-sidebar-opacity")).toBe("40%");
   expect(bodyVariable("--glass-sidebar-blur")).toBe("12px");
@@ -228,7 +262,92 @@ it("shows percentage glass controls only with a wallpaper and persists master ad
   for (const slider of allSliders()) {
     await expect.element(slider).toHaveAttribute("value", "40");
   }
+  await expectPressed(null);
   second.unmount();
+});
+
+it("applies and persists glass presets and highlights only exact matches", async () => {
+  await themedViewport(1280, 800, "light");
+  const first = mountAppearance("light");
+  const panel = await open();
+
+  fireEvent.change(get('input[type="file"]', panel), { target: { files: [await makeImage()] } });
+  await expect.element(button("Hold to preview")).toBeVisible();
+  expect(page.getByRole("group", { name: "Glass presets" }).element()).toBeTruthy();
+  for (const preset of allPresets()) await expect.element(preset).toBeVisible();
+  await expectPressed("standard");
+  await expect
+    .poll(() => get(".glass-presets .segmented-thumb").getBoundingClientRect().width)
+    .toBeGreaterThan(0);
+
+  await button("Airy").click();
+  for (const slider of allSliders()) {
+    await expect.element(slider).toHaveAttribute("value", "56");
+    await expect.element(slider).toHaveAttribute("aria-valuetext", "56%");
+  }
+  expect(get(".glass-master .glass-value").textContent).toBe("56%");
+  await expectPressed("airy");
+  expect(JSON.parse(localStorage.getItem(GLASS_STORAGE_KEY)!)).toEqual({
+    sidebar: 56,
+    chat: 56,
+    panel: 56,
+  });
+  await expect.poll(() => bodyVariable("--glass-sidebar-opacity")).toBe("56%");
+
+  first.unmount();
+  const second = mountAppearance();
+  await open();
+  await expect.element(sliders().master).toBeVisible();
+  await expectPressed("airy");
+  for (const slider of allSliders()) {
+    await expect.element(slider).toHaveAttribute("value", "56");
+  }
+
+  await button("Focused").click();
+  for (const slider of allSliders()) {
+    await expect.element(slider).toHaveAttribute("value", "88");
+    await expect.element(slider).toHaveAttribute("aria-valuetext", "88%");
+  }
+  expect(get(".glass-master .glass-value").textContent).toBe("88%");
+  await expectPressed("focused");
+  expect(JSON.parse(localStorage.getItem(GLASS_STORAGE_KEY)!)).toEqual({
+    sidebar: 88,
+    chat: 88,
+    panel: 88,
+  });
+
+  second.unmount();
+  const third = mountAppearance();
+  await open();
+  await expect.element(sliders().master).toBeVisible();
+  await expectPressed("focused");
+  for (const slider of allSliders()) {
+    await expect.element(slider).toHaveAttribute("value", "88");
+  }
+
+  setSlider(sliders().master, 40);
+  for (const slider of allSliders()) {
+    await expect.element(slider).toHaveAttribute("value", "40");
+  }
+  await expectPressed(null);
+
+  await button("Standard").click();
+  for (const slider of allSliders()) {
+    await expect.element(slider).toHaveAttribute("value", "78");
+  }
+  await expectPressed("standard");
+
+  setSlider(sliders().sidebar, 62);
+  await expect.element(sliders().sidebar).toHaveAttribute("value", "62");
+  await expectPressed(null);
+  expect(get(".glass-master .glass-value").textContent).toBe("Custom");
+
+  await button("Airy").click();
+  for (const slider of allSliders()) {
+    await expect.element(slider).toHaveAttribute("value", "56");
+  }
+  await expectPressed("airy");
+  third.unmount();
 });
 
 it("adjusts each region independently, persists custom values, resets, and restores pure surfaces", async () => {
@@ -253,6 +372,7 @@ it("adjusts each region independently, persists custom values, resets, and resto
   await expect.element(sliders().chat).toHaveAttribute("value", "50");
   await expect.element(sliders().panel).toHaveAttribute("value", "0");
   await expect.element(sliders().master).toHaveAttribute("value", "27");
+  await expectPressed(null);
   expect(get(".glass-master .glass-value").textContent).toBe("Custom");
   await expect.element(button("Reset")).toBeVisible();
 
@@ -298,6 +418,7 @@ it("adjusts each region independently, persists custom values, resets, and resto
   }
   expect(get(".glass-master .glass-value").textContent).toBe("78%");
   await expect.element(button("Reset")).not.toBeInTheDocument();
+  await expectPressed("standard");
   expect(bodyVariable("--glass-sidebar-opacity")).toBe("78%");
   expect(bodyVariable("--glass-chat-opacity")).toBe("78%");
   expect(bodyVariable("--glass-panel-opacity")).toBe("78%");
@@ -311,6 +432,9 @@ it("adjusts each region independently, persists custom values, resets, and resto
   await expect.element(choose()).toBeEnabled();
   await expect.poll(() => document.body.hasAttribute("data-wallpaper")).toBe(false);
   await expect.element(sliders().master).not.toBeInTheDocument();
+  for (const preset of allPresets()) {
+    await expect.element(preset).not.toBeInTheDocument();
+  }
 
   const restored = surfaceStyles(regions);
   expect(restored.sidebar.background).toBe(pure.sidebar.background);
@@ -353,8 +477,12 @@ it("fits the glass controls without horizontal overflow on desktop and narrow mo
     expect(box.left, `${width} ${theme}`).toBeGreaterThanOrEqual(0);
     expect(box.right, `${width} ${theme}`).toBeLessThanOrEqual(window.innerWidth);
     expect(popover.scrollWidth, `${width} ${theme}`).toBeLessThanOrEqual(popover.clientWidth + 1);
+    const presetGroup = get(".glass-presets", popover);
+    expect(presetGroup.scrollWidth, `${width} ${theme} presets`).toBeLessThanOrEqual(
+      presetGroup.clientWidth + 1,
+    );
     for (const child of popover.querySelectorAll<HTMLElement>(
-      ".glass-row, .glass-label, .glass-slider, .glass-value, .glass-reset",
+      ".glass-presets, .glass-presets > button, .glass-row, .glass-label, .glass-slider, .glass-value, .glass-reset",
     )) {
       const rect = child.getBoundingClientRect();
       expect(rect.left, `${width} ${theme} ${child.className}`).toBeGreaterThanOrEqual(

@@ -2,6 +2,7 @@ import { WallpaperPeek } from "./WallpaperPeek";
 import {
   useEffect,
   useId,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -17,9 +18,11 @@ import {
   GLASS_REGIONS,
   GLASS_STYLE_PROPERTIES,
   glassOverall,
+  glassPresetSettings,
   glassStyleVariables,
   isDefaultGlass,
   isUniformGlass,
+  matchingGlassPreset,
   readGlassSettings,
   writeGlassSettings,
   type GlassSettings,
@@ -65,6 +68,17 @@ function LocalWallpaper() {
   const overall = glassOverall(glass);
   const uniform = isUniformGlass(glass);
   const changed = !isDefaultGlass(glass);
+  const activePreset = matchingGlassPreset(glass);
+  const presetOptions = useMemo(
+    () =>
+      [
+        { value: "airy", label: tr("glassAiry") },
+        { value: "standard", label: tr("glassStandard") },
+        { value: "focused", label: tr("glassFocused") },
+      ] as const,
+    [tr],
+  );
+  const presetValues = useMemo(() => (activePreset ? [activePreset] : []), [activePreset]);
   const regionLabels = {
     sidebar: { label: tr("glassSidebar"), ariaLabel: tr("glassSidebarSlider") },
     chat: { label: tr("glassChat"), ariaLabel: tr("glassChatSlider") },
@@ -190,6 +204,13 @@ function LocalWallpaper() {
         )}
         {wallpaper && (
           <div className="wallpaper-glass">
+            <SegmentedControl
+              className="glass-presets"
+              label={tr("glassPresets")}
+              values={presetValues}
+              options={presetOptions}
+              onChange={(preset) => updateGlass(glassPresetSettings(preset))}
+            />
             <div className="glass-row glass-master">
               <label className="glass-label" htmlFor={`${idPrefix}-all`}>
                 {tr("glassLabel")}

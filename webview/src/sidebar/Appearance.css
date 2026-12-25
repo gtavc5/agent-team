@@ -84,6 +84,15 @@
   padding: var(--space-2) 4px 2px;
   border-top: 1px solid var(--glass-divider);
 }
+.glass-presets {
+  width: 100%;
+  margin-bottom: 2px;
+  & > button {
+    flex: 1;
+    min-width: 0;
+    padding-inline: var(--space-1);
+  }
+}
 .glass-row {
   display: grid;
   grid-template-columns: 56px minmax(0, 1fr) 48px;

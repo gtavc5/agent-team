@@ -1,7 +1,9 @@
 import { readSetting, writeSetting } from "../workspace/viewSettings";
 
 export const GLASS_STORAGE_KEY = "yaat-glass";
-export const DEFAULT_GLASS_PERCENT = 78;
+export const GLASS_PRESETS = { airy: 56, standard: 78, focused: 88 } as const;
+export type GlassPreset = keyof typeof GLASS_PRESETS;
+export const DEFAULT_GLASS_PERCENT = GLASS_PRESETS.standard;
 export const GLASS_REGIONS = ["sidebar", "chat", "panel"] as const;
 
 export type GlassRegion = (typeof GLASS_REGIONS)[number];
@@ -16,12 +18,6 @@ export const DEFAULT_GLASS_SETTINGS: GlassSettings = {
   sidebar: DEFAULT_GLASS_PERCENT,
   chat: DEFAULT_GLASS_PERCENT,
   panel: DEFAULT_GLASS_PERCENT,
-};
-
-const LEGACY_PRESETS: Record<string, number> = {
-  airy: 56,
-  standard: 78,
-  focused: 88,
 };
 
 const NUMERIC_STRING = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/;
@@ -57,6 +53,24 @@ function uniform(percent: number): GlassSettings {
   return { sidebar: value, chat: value, panel: value };
 }
 
+function isGlassPreset(value: string): value is GlassPreset {
+  return Object.hasOwn(GLASS_PRESETS, value);
+}
+
+export function glassPresetSettings(preset: GlassPreset): GlassSettings {
+  return uniform(GLASS_PRESETS[preset]);
+}
+
+export function matchingGlassPreset(settings: GlassSettings): GlassPreset | null {
+  const { sidebar, chat, panel } = normalizeGlassSettings(settings);
+  if (sidebar !== chat || chat !== panel) return null;
+  return (
+    (Object.keys(GLASS_PRESETS) as GlassPreset[]).find(
+      (preset) => GLASS_PRESETS[preset] === sidebar,
+    ) ?? null
+  );
+}
+
 export function normalizeGlassSettings(
   settings: Partial<Record<keyof GlassSettings, unknown>>,
 ): GlassSettings {
@@ -78,8 +92,7 @@ export function parseGlassSettings(raw: string | null | undefined): GlassSetting
   const trimmed = raw.trim();
   if (!trimmed) return { ...DEFAULT_GLASS_SETTINGS };
 
-  const legacy = LEGACY_PRESETS[trimmed];
-  if (legacy !== undefined) return uniform(legacy);
+  if (isGlassPreset(trimmed)) return glassPresetSettings(trimmed);
 
   if (NUMERIC_STRING.test(trimmed)) return uniform(Number(trimmed));
 

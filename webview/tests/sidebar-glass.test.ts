@@ -1,13 +1,16 @@
 import { afterEach, describe, expect, it } from "vitest";
 import {
   DEFAULT_GLASS_SETTINGS,
+  GLASS_PRESETS,
   GLASS_STORAGE_KEY,
   GLASS_STYLE_PROPERTIES,
   glassBlur,
   glassOverall,
+  glassPresetSettings,
   glassStyleVariables,
   isDefaultGlass,
   isUniformGlass,
+  matchingGlassPreset,
   parseGlassSettings,
   readGlassSettings,
   serializeGlassSettings,
@@ -105,6 +108,20 @@ describe("glassSettings storage and derivation", () => {
     expect(glassBlur(100)).toBe(30);
     expect(glassBlur(-10)).toBe(0);
     expect(glassBlur(200)).toBe(30);
+  });
+
+  it("maps each preset to uniform settings and matches only exact preset values", () => {
+    expect(GLASS_PRESETS).toEqual({ airy: 56, standard: 78, focused: 88 });
+    expect(glassPresetSettings("airy")).toEqual({ sidebar: 56, chat: 56, panel: 56 });
+    expect(glassPresetSettings("standard")).toEqual({ sidebar: 78, chat: 78, panel: 78 });
+    expect(glassPresetSettings("focused")).toEqual({ sidebar: 88, chat: 88, panel: 88 });
+
+    expect(matchingGlassPreset(glassPresetSettings("airy"))).toBe("airy");
+    expect(matchingGlassPreset(glassPresetSettings("standard"))).toBe("standard");
+    expect(matchingGlassPreset(glassPresetSettings("focused"))).toBe("focused");
+    expect(matchingGlassPreset({ sidebar: 56, chat: 56, panel: 78 })).toBeNull();
+    expect(matchingGlassPreset({ sidebar: 40, chat: 40, panel: 40 })).toBeNull();
+    expect(matchingGlassPreset({ sidebar: 100, chat: 100, panel: 100 })).toBeNull();
   });
 
   it("derives overall, uniform, default and CSS variable state", () => {
