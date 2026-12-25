@@ -498,8 +498,8 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
     height: 16px;
   }
   &[aria-expanded="false"] {
-    background: var(--island-bg);
-    backdrop-filter: var(--glass-filter);
+    background: var(--island-bg-sidebar, var(--island-bg));
+    backdrop-filter: var(--glass-filter-sidebar, var(--glass-filter));
     border-color: var(--island-border);
     box-shadow: var(--shadow-small);
     &:hover {

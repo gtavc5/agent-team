@@ -110,8 +110,8 @@
   z-index: var(--z-panel);
   min-width: 0;
   overflow: hidden;
-  background: var(--island-bg);
-  backdrop-filter: var(--glass-filter);
+  background: var(--island-bg-panel, var(--island-bg));
+  backdrop-filter: var(--glass-filter-panel, var(--glass-filter));
   border: 1px solid var(--island-border);
   border-radius: var(--island-radius);
   box-shadow: var(--island-shadow);

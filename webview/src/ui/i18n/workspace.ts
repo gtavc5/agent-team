@@ -590,10 +590,15 @@ export const workspaceMessages = {
   },
   glassTranslucency: { en: "Glass translucency", "zh-CN": "毛玻璃透明度" },
   glassLabel: { en: "Glass", "zh-CN": "毛玻璃" },
+  glassSidebar: { en: "Sidebar", "zh-CN": "左侧栏" },
+  glassChat: { en: "Chat", "zh-CN": "对话区" },
+  glassPanel: { en: "Panel", "zh-CN": "右侧面板" },
+  glassSidebarSlider: { en: "Sidebar glass translucency", "zh-CN": "左侧栏毛玻璃透明度" },
+  glassChatSlider: { en: "Chat glass translucency", "zh-CN": "对话区毛玻璃透明度" },
+  glassPanelSlider: { en: "Panel glass translucency", "zh-CN": "右侧面板毛玻璃透明度" },
+  glassCustom: { en: "Custom", "zh-CN": "自定义" },
+  glassReset: { en: "Reset", "zh-CN": "重置" },
   replaceWallpaper: { en: "Replace", "zh-CN": "更换" },
-  glassAiry: { en: "Airy", "zh-CN": "通透" },
-  glassStandard: { en: "Standard", "zh-CN": "标准" },
-  glassFocused: { en: "Focused", "zh-CN": "专注" },
 
   // Workspace dialogs
   addAgentTitle: {

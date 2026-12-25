@@ -51,8 +51,8 @@
     position: absolute;
     inset: 0;
     border-radius: calc(var(--island-radius) - 1px);
-    background: var(--island-bg);
-    backdrop-filter: var(--glass-filter);
+    background: var(--island-bg-chat, var(--island-bg));
+    backdrop-filter: var(--glass-filter-chat, var(--glass-filter));
     pointer-events: none;
   }
 }

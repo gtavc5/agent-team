@@ -1,11 +1,29 @@
 import { WallpaperPeek } from "./WallpaperPeek";
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import {
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type CSSProperties,
+} from "react";
 import { SidebarPopover } from "./SidebarPopover";
 import { formatSize } from "../ui/format";
 import { Icon } from "../ui/Icon";
 import { useWorkspaceT } from "../ui/i18n/workspace";
 import { SegmentedControl } from "../ui/SegmentedControl";
-import { readSetting, writeSetting } from "../workspace/viewSettings";
+import {
+  DEFAULT_GLASS_SETTINGS,
+  GLASS_REGIONS,
+  GLASS_STYLE_PROPERTIES,
+  glassOverall,
+  glassStyleVariables,
+  isDefaultGlass,
+  isUniformGlass,
+  readGlassSettings,
+  writeGlassSettings,
+  type GlassSettings,
+} from "./glassSettings";
 import { storedWallpaper, transcode, type Wallpaper } from "./wallpaper";
 import "./Appearance.css";
 
@@ -22,32 +40,39 @@ declare global {
   }
 }
 
-const translucencyValues = ["airy", "standard", "focused"] as const;
-const setting = "yaat-glass";
-
 function LocalWallpaper() {
   const tr = useWorkspaceT();
-  const [glass, setGlass] = useState(() => {
-    const saved = readSetting(setting);
-    return translucencyValues.find((value) => value === saved) ?? "standard";
-  });
+  const idPrefix = useId();
+  const [glass, setGlass] = useState<GlassSettings>(readGlassSettings);
+  // An unreadable record may still need to be cleared. Only null means empty.
+  const [wallpaper, setWallpaper] = useState<Wallpaper | null>();
+  const hasWallpaper = wallpaper != null;
   useEffect(() => {
-    document.body.dataset.glass = glass;
+    if (!hasWallpaper) return;
+    const style = document.body.style;
+    for (const [property, value] of Object.entries(glassStyleVariables(glass))) {
+      style.setProperty(property, value);
+    }
     return () => {
-      delete document.body.dataset.glass;
+      for (const property of GLASS_STYLE_PROPERTIES) style.removeProperty(property);
     };
-  }, [glass]);
+  }, [glass, hasWallpaper]);
 
-  const translucencies = [
-    { value: "airy", label: tr("glassAiry") },
-    { value: "standard", label: tr("glassStandard") },
-    { value: "focused", label: tr("glassFocused") },
-  ] as const;
+  const updateGlass = (next: GlassSettings) => {
+    setGlass(next);
+    writeGlassSettings(next);
+  };
+  const overall = glassOverall(glass);
+  const uniform = isUniformGlass(glass);
+  const changed = !isDefaultGlass(glass);
+  const regionLabels = {
+    sidebar: { label: tr("glassSidebar"), ariaLabel: tr("glassSidebarSlider") },
+    chat: { label: tr("glassChat"), ariaLabel: tr("glassChatSlider") },
+    panel: { label: tr("glassPanel"), ariaLabel: tr("glassPanelSlider") },
+  } as const;
 
   const input = useRef<HTMLInputElement>(null);
   const [dragging, setDragging] = useState(false);
-  // An unreadable record may still need to be cleared. Only null means empty.
-  const [wallpaper, setWallpaper] = useState<Wallpaper | null>();
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState<
     | ""
@@ -165,16 +190,73 @@ function LocalWallpaper() {
         )}
         {wallpaper && (
           <div className="wallpaper-glass">
-            <span>{tr("glassLabel")}</span>
-            <SegmentedControl
-              label={tr("glassTranslucency")}
-              value={glass}
-              options={translucencies}
-              onChange={(next) => {
-                setGlass(next);
-                writeSetting(setting, next);
-              }}
-            />
+            <div className="glass-row glass-master">
+              <label className="glass-label" htmlFor={`${idPrefix}-all`}>
+                {tr("glassLabel")}
+              </label>
+              <input
+                id={`${idPrefix}-all`}
+                className="glass-slider"
+                type="range"
+                min={0}
+                max={100}
+                step={1}
+                value={overall}
+                aria-label={tr("glassTranslucency")}
+                aria-valuetext={`${overall}%`}
+                style={{ "--glass-range-progress": `${overall}%` } as CSSProperties}
+                onChange={(event) => {
+                  const value = Number(event.currentTarget.value);
+                  updateGlass({ sidebar: value, chat: value, panel: value });
+                }}
+              />
+              <output className="glass-value" htmlFor={`${idPrefix}-all`}>
+                {uniform ? `${overall}%` : tr("glassCustom")}
+              </output>
+            </div>
+            <div className="glass-regions">
+              {GLASS_REGIONS.map((region) => {
+                const value = glass[region];
+                const id = `${idPrefix}-${region}`;
+                return (
+                  <div className="glass-row" key={region}>
+                    <label className="glass-label" htmlFor={id}>
+                      {regionLabels[region].label}
+                    </label>
+                    <input
+                      id={id}
+                      className="glass-slider"
+                      type="range"
+                      min={0}
+                      max={100}
+                      step={1}
+                      value={value}
+                      aria-label={regionLabels[region].ariaLabel}
+                      aria-valuetext={`${value}%`}
+                      style={{ "--glass-range-progress": `${value}%` } as CSSProperties}
+                      onChange={(event) => {
+                        const percent = Number(event.currentTarget.value);
+                        updateGlass({ ...glass, [region]: percent });
+                      }}
+                    />
+                    <output className="glass-value" htmlFor={id}>
+                      {value}%
+                    </output>
+                  </div>
+                );
+              })}
+            </div>
+            {changed && (
+              <div className="glass-actions">
+                <button
+                  type="button"
+                  className="btn-inline btn-quiet glass-reset"
+                  onClick={() => updateGlass(DEFAULT_GLASS_SETTINGS)}
+                >
+                  {tr("glassReset")}
+                </button>
+              </div>
+            )}
           </div>
         )}
       </div>

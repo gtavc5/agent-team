@@ -56,8 +56,8 @@
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  background: var(--island-bg);
-  backdrop-filter: var(--glass-filter);
+  background: var(--island-bg-sidebar, var(--island-bg));
+  backdrop-filter: var(--glass-filter-sidebar, var(--glass-filter));
   border: 1px solid var(--island-border);
   border-radius: var(--island-radius);
   box-shadow: var(--island-shadow);
@@ -978,7 +978,7 @@
       calc(100% - 3 * var(--space-4) - env(safe-area-inset-left) - env(safe-area-inset-right))
     );
     border-radius: 18px;
-    background: var(--island-strong);
+    background: var(--island-bg-sidebar, var(--island-strong));
     &:not(.sidebar-open) {
       display: none;
     }

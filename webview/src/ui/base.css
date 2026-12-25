@@ -233,16 +233,27 @@ body[data-wallpaper] {
   --island-bg: color-mix(in srgb, var(--glass-color) var(--glass-opacity), transparent);
   --island-strong: color-mix(in srgb, var(--glass-color) 92%, transparent);
   --chrome-bg: color-mix(in srgb, var(--glass-color) 80%, transparent);
-  &[data-glass="airy"] {
-    --overlay-opacity: 92%;
-    --glass-opacity: 56%;
-    --glass-blur: 18px;
-  }
-  &[data-glass="focused"] {
-    --overlay-opacity: 96%;
-    --glass-opacity: 88%;
-    --glass-blur: 28px;
-  }
+  --island-bg-sidebar: color-mix(
+    in srgb,
+    var(--glass-color) var(--glass-sidebar-opacity, var(--glass-opacity)),
+    transparent
+  );
+  --island-bg-chat: color-mix(
+    in srgb,
+    var(--glass-color) var(--glass-chat-opacity, var(--glass-opacity)),
+    transparent
+  );
+  --island-bg-panel: color-mix(
+    in srgb,
+    var(--glass-color) var(--glass-panel-opacity, var(--glass-opacity)),
+    transparent
+  );
+  --glass-filter-sidebar: blur(var(--glass-sidebar-blur, var(--glass-blur)))
+    saturate(var(--glass-sidebar-saturation, var(--glass-saturation)));
+  --glass-filter-chat: blur(var(--glass-chat-blur, var(--glass-blur)))
+    saturate(var(--glass-chat-saturation, var(--glass-saturation)));
+  --glass-filter-panel: blur(var(--glass-panel-blur, var(--glass-blur)))
+    saturate(var(--glass-panel-saturation, var(--glass-saturation)));
 }
 
 @media (max-width: 768px), (max-height: 500px) {
