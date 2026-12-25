@@ -1,4 +1,5 @@
 import { tPanel } from "../ui/i18n/panels";
+import { useWorkspaceT } from "../ui/i18n/workspace";
 import { useT, t } from "../ui/i18n/chat";
 import { type UiWork } from "../state/uiBuilds";
 import { RoleTag } from "../workspace/RoleTag";
@@ -13,6 +14,7 @@ import {
   useState,
   useSyncExternalStore,
   type ComponentProps,
+  type CSSProperties,
   type ReactNode,
   type RefObject,
 } from "react";
@@ -70,6 +72,18 @@ import { telemetryTarget } from "../ui/telemetryEvents";
 import { shouldShowJumpToLatest } from "../viewport/jumpLatest";
 import { useTranscriptReading } from "../viewport/useTranscriptReading";
 import { GitBar } from "../workspace/GitBar";
+import {
+  CHAT_WIDTH_STEP,
+  chatLaneMetrics,
+  chatReadingWidthValue,
+  leftChatDragWidth,
+  readChatLaneGeometry,
+  readChatWidth,
+  rightChatDragWidth,
+  stepChatWidth,
+  writeChatWidth,
+  type ChatWidthPreference,
+} from "../workspace/chatWidth";
 import { LazyOverlay } from "../workspace/LazyOverlay";
 import { ReportSwitch } from "../workspace/ReportSwitch";
 import { agentState, isAgentActive, pillLabel, sessionState } from "../workspace/agents";
@@ -520,6 +534,127 @@ function ToolSidePanel({
   );
 }
 
+function ChatLaneResizeHandle({
+  side,
+  width,
+  onWidthChange,
+  columnRef,
+  laneRef,
+}: {
+  side: "left" | "right";
+  width: ChatWidthPreference;
+  onWidthChange: (width: ChatWidthPreference) => void;
+  columnRef: RefObject<HTMLDivElement | null>;
+  laneRef: RefObject<HTMLDivElement | null>;
+}) {
+  const wtr = useWorkspaceT();
+  const drag = useRef<{
+    pointerId: number;
+    startX: number;
+    startWidth: number;
+    geometry: ReturnType<typeof readChatLaneGeometry>;
+  } | null>(null);
+  const setResizeY = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.currentTarget.style.setProperty(
+      "--resize-y",
+      `${e.clientY - e.currentTarget.getBoundingClientRect().top}px`,
+    );
+  };
+  return (
+    <div
+      className={`chat-lane-resize chat-lane-resize-${side}`}
+      role="separator"
+      aria-orientation="vertical"
+      aria-label={wtr("chatWidthName")}
+      aria-valuetext={
+        width === null
+          ? wtr("chatWidthDefault")
+          : width === "full"
+            ? wtr("chatWidthFull")
+            : wtr("chatWidthPixels", { count: width })
+      }
+      title={wtr("chatWidthResize")}
+      tabIndex={0}
+      onFocus={(e) => {
+        if (e.currentTarget.matches(":focus-visible")) {
+          e.currentTarget.style.removeProperty("--resize-y");
+        }
+      }}
+      onPointerEnter={setResizeY}
+      onPointerDown={(e) => {
+        if (e.button !== 0) return;
+        const column = columnRef.current;
+        const lane = laneRef.current;
+        if (!column || !lane) return;
+        setResizeY(e);
+        e.currentTarget.setPointerCapture?.(e.pointerId);
+        drag.current = {
+          pointerId: e.pointerId,
+          startX: e.clientX,
+          startWidth: lane.getBoundingClientRect().width,
+          geometry: readChatLaneGeometry(column),
+        };
+      }}
+      onPointerMove={(e) => {
+        setResizeY(e);
+        const active = drag.current;
+        if (
+          !active ||
+          active.pointerId !== e.pointerId ||
+          !e.currentTarget.hasPointerCapture(e.pointerId)
+        ) {
+          return;
+        }
+        onWidthChange(
+          side === "right"
+            ? rightChatDragWidth(e.clientX, active.geometry)
+            : leftChatDragWidth(e.clientX, active.startWidth, active.startX, active.geometry),
+        );
+      }}
+      onPointerUp={(e) => {
+        if (drag.current?.pointerId === e.pointerId) drag.current = null;
+      }}
+      onPointerCancel={(e) => {
+        if (drag.current?.pointerId === e.pointerId) drag.current = null;
+      }}
+      onLostPointerCapture={() => {
+        drag.current = null;
+      }}
+      onDoubleClick={() => {
+        drag.current = null;
+        onWidthChange(null);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "Home") {
+          e.preventDefault();
+          onWidthChange(null);
+          return;
+        }
+        if (e.key === "End") {
+          e.preventDefault();
+          onWidthChange("full");
+          return;
+        }
+        if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+        const column = columnRef.current;
+        const lane = laneRef.current;
+        if (!column || !lane) return;
+        e.preventDefault();
+        const { maxW } = chatLaneMetrics(readChatLaneGeometry(column));
+        const outwardSign = side === "right" ? 1 : -1;
+        const arrowSign = e.key === "ArrowRight" ? 1 : -1;
+        onWidthChange(
+          stepChatWidth(
+            lane.getBoundingClientRect().width,
+            outwardSign * arrowSign * CHAT_WIDTH_STEP,
+            maxW,
+          ),
+        );
+      }}
+    />
+  );
+}
+
 export interface WorkspaceViewProps {
   appRef: RefObject<HTMLDivElement | null>;
   activeWsId: string | null;
@@ -554,6 +689,13 @@ export const WorkspaceView = memo(function WorkspaceView({
   const client = useServerClient();
   const tr = useT();
   const activeWs = useWorkspace(activeWsId);
+  const chatColumnRef = useRef<HTMLDivElement>(null);
+  const chatLaneRef = useRef<HTMLDivElement>(null);
+  const [chatWidth, setChatWidth] = useState<ChatWidthPreference>(readChatWidth);
+  const changeChatWidth = useCallback((next: ChatWidthPreference) => {
+    setChatWidth(next);
+    writeChatWidth(next);
+  }, []);
   const activeProject = useProject(activeWs?.projectLink?.projectId);
   const { connected, snapshotReady, connectionEpoch } = useConnectionStatus();
   const workspaceIds = useWorkspaceIds();
@@ -1250,12 +1392,28 @@ export const WorkspaceView = memo(function WorkspaceView({
               style={panelStyle}
             >
               <div
+                ref={chatColumnRef}
                 className="chat-column"
+                style={{ "--reading-width": chatReadingWidthValue(chatWidth) } as CSSProperties}
                 onFocusCapture={(event) => {
                   if (event.target.matches(".chat-input")) hidePanelOnPhone();
                 }}
               >
-                <div className="chat-lane">
+                <div ref={chatLaneRef} className="chat-lane">
+                  <ChatLaneResizeHandle
+                    side="left"
+                    width={chatWidth}
+                    onWidthChange={changeChatWidth}
+                    columnRef={chatColumnRef}
+                    laneRef={chatLaneRef}
+                  />
+                  <ChatLaneResizeHandle
+                    side="right"
+                    width={chatWidth}
+                    onWidthChange={changeChatWidth}
+                    columnRef={chatColumnRef}
+                    laneRef={chatLaneRef}
+                  />
                   <div
                     className="messages"
                     ref={messagesContainerRef}
