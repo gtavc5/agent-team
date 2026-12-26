@@ -40,6 +40,7 @@ function seedRelease(targetDir: string) {
     "agy-mcp-stdio.mjs",
     "agy-hook.mjs",
     "browser-bridge.mjs",
+    "yaat-browser.mjs",
     "webview/index.html",
   ])
     write(path.join(targetDir, file), "new");
@@ -443,6 +444,7 @@ describe.skipIf(process.platform === "win32")("two-version deploy", () => {
     "agy-mcp-stdio.mjs",
     "agy-hook.mjs",
     "browser-bridge.mjs",
+    "yaat-browser.mjs",
     "pi-deepseek-web.mjs",
     "managed-agents/researcher.md",
     "managed-agents/evidence-auditor.md",

@@ -431,19 +431,16 @@ it("reveals the active loose archive on entry and respects an explicit fold", as
 
 it("renders the browser bridge popover controls from Debug tools", async () => {
   const bridgePayload = {
-    state: "waiting_for_client",
+    state: "waiting_for_approval",
+    tabs: { state: "reload_required" },
     configured: true,
-    configuredPort: 9223,
     port: 9223,
-    cdpUrl: "http://127.0.0.1:9223",
     transport: "socket",
-    socket: "/Users/alice/.cache/yaat/cdp.sock",
-    detail:
-      "Waiting for client bridge (socket /Users/alice/.cache/yaat/cdp.sock is not reachable).",
-    nextStep: "Run the foreground connect command on the Chrome machine (press Ctrl-C to stop).",
+    detail: "Approve remote debugging in Chrome.",
     connectCommand:
-      "ssh devbox 'cat /opt/yaat/dist/browser-bridge.mjs' | node --input-type=module - --ssh devbox --remote-socket /Users/alice/.cache/yaat/cdp.sock",
+      "node ~/Downloads/yaat-browser-bridge-0123abcd.mjs --install --ssh devbox --remote-socket /Users/alice/.cache/yaat/cdp.sock",
     scriptPath: "api/browser-bridge/script",
+    scriptFilename: "yaat-browser-bridge-0123abcd.mjs",
     checkedAt: "2026-12-22T05:00:00.000Z",
   };
   vi.stubGlobal(
@@ -458,10 +455,23 @@ it("renders the browser bridge popover controls from Debug tools", async () => {
   mountTeam(active.id, [active]);
   await button("Debug tools").click();
   await button("Browser bridge").click();
-  const popover = get(".browser-bridge-popover");
-  await expect.element(page.getByText("Waiting for client", { exact: true })).toBeVisible();
-  expect(popover.querySelector(".browser-bridge-copy")).not.toBeNull();
-  expect(popover.querySelector(".browser-bridge-refresh")).not.toBeNull();
-  expect(popover.querySelector(".browser-bridge-download")).not.toBeNull();
+  const popover = page.getByRole("region", { name: "Browser bridge" });
+  await expect.element(page.getByText("Waiting for approval", { exact: true })).toBeVisible();
+  const link = popover
+    .getByRole("link", { name: "Download script" })
+    .element() as HTMLAnchorElement;
+  const install = popover.getByText(/^Install & start/).element();
+  expect(link.compareDocumentPosition(install) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  const command = popover.getByText(/^node ~\/Downloads\//).element().textContent;
+  expect(link.download).toBe(bridgePayload.scriptFilename);
+  expect(command).toContain(`~/Downloads/${link.download} --install`);
+  await expect.element(page.getByText("Tabs · Reload required")).toBeVisible();
+  bridgePayload.state = "connected";
+  bridgePayload.tabs.state = "connected";
+  bridgePayload.detail = "Chrome is connected.";
+  await expect
+    .element(popover.getByText("Connected", { exact: true }), { timeout: 4500 })
+    .toBeVisible();
+  await expect.element(popover.getByText("Tabs · Connected")).toBeVisible();
   await userEvent.keyboard("{Escape}");
 });

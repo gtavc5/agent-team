@@ -34,6 +34,7 @@ const RELEASE_ARTIFACTS = [
   "agy-mcp-stdio.mjs",
   "agy-hook.mjs",
   "browser-bridge.mjs",
+  "yaat-browser.mjs",
 ];
 
 export type DeployPhase =

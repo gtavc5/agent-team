@@ -1,3 +1,4 @@
+import { scriptFilename } from "./browser-bridge";
 import { canonicalPath, diskSpelling, relativeUnder } from "../storage/path-identity";
 import * as crypto from "crypto";
 import { detectImageExt } from "../storage/image";
@@ -331,7 +332,7 @@ export class HttpHandler {
         const source = await fs.promises.readFile(scriptFile, "utf8");
         res.writeHead(200, {
           "Content-Type": "text/javascript; charset=utf-8",
-          "Content-Disposition": contentDisposition("attachment", "browser-bridge.mjs"),
+          "Content-Disposition": contentDisposition("attachment", scriptFilename(source)),
           "Cache-Control": "no-store",
           "X-Content-Type-Options": "nosniff",
           "Content-Security-Policy": "sandbox",

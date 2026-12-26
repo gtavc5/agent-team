@@ -254,7 +254,7 @@ async function runRoot(tier, args) {
       const check = process.env.YAAT_CI_CHECK === "1";
       const installChromium = process.env.YAAT_CI_INSTALL_CHROMIUM === "1";
       return timed("ci", async () => {
-        // Download headless Chromium alongside checks and build when the CI cache misses.
+        // Download Chromium (including extension support) alongside checks and build when the CI cache misses.
         // All browser suites run headless; omit --with-deps outside Linux so Windows Server
         // skips the ~3m DISM Server-Media-Foundation feature install.
         let chromiumActive = installChromium;
@@ -264,8 +264,8 @@ async function runRoot(tier, args) {
               const cli = join(dirname(require.resolve("playwright/package.json")), "cli.js");
               const installArgs =
                 process.platform === "linux"
-                  ? [cli, "install", "--with-deps", "--only-shell", "chromium"]
-                  : [cli, "install", "--only-shell", "chromium"];
+                  ? [cli, "install", "--with-deps", "chromium"]
+                  : [cli, "install", "chromium"];
               return timed("playwright-install", () => runAsync(installArgs, repo)).finally(() => {
                 chromiumActive = false;
               });

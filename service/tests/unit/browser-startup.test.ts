@@ -1,23 +1,22 @@
-import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { join, resolve } from "node:path";
-import { EventEmitter, once } from "node:events";
+import { createRequire } from "node:module";
+import { buildSync } from "esbuild";
+import { createServer as httpServer } from "node:http";
+import { setTimeout as delay } from "node:timers/promises";
+import { once } from "node:events";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
-import type { BrowserBridgeStatus } from "../../../shared/browser-bridge";
+import { BROWSER_BRIDGE_ENV_KEYS, type BrowserBridgeStatus } from "../../../shared/browser-bridge";
 import { createBridgeServer } from "../../../scripts/browser-bridge.mjs";
-import {
-  BrowserBridgeController,
-  buildConnectCommand,
-  resolveBridgeScriptPath,
-} from "../../src/server/browser-bridge";
+import { BrowserBridgeController } from "../../src/server/browser-bridge";
 import { Server } from "../../src/server/server";
 import { browserSkill } from "../../src/session/browser-skill";
 import { CodexSession } from "../../src/session/codex";
 import { LocalHost } from "../../src/session/host";
 import { PiSession } from "../../src/session/pi";
-import type { PiRpcClient, PiRpcSpawnOptions } from "../../src/session/pi-rpc";
 import { listenOnLoopback } from "./helpers/http-test-scenarios";
 import { loopbackRequest } from "./helpers/loopback-request";
 import { startSeededServer } from "./helpers/seeded-server";
@@ -56,8 +55,9 @@ port = ${port}
     bindError: { code: "EADDRINUSE" },
     scriptPath: "api/browser-bridge/script",
   });
-  expect(status.connectCommand).toContain("--ssh devbox");
-  expect(status.connectCommand).toContain("--remote-socket");
+  expect(status.connectCommand).toContain(
+    `node ~/Downloads/${status.scriptFilename} --install --ssh devbox --remote-socket `,
+  );
   expect(status.connectCommand).toContain("cdp.sock");
 
   const diagRes = await fetch(`http://127.0.0.1:${client.port}/api/diagnostics`);
@@ -116,297 +116,218 @@ session_secret = "0123456789abcdef0123456789abcdef"
     headers: { Cookie: cookie },
   });
   expect(scriptRes.status).toBe(200);
-  expect(scriptRes.headers.get("content-disposition")).toContain("browser-bridge.mjs");
+  const hash = createHash("sha256")
+    .update(await scriptRes.text())
+    .digest("hex")
+    .slice(0, 8);
+  expect(status.scriptFilename).toBe(`yaat-browser-bridge-${hash}.mjs`);
+  expect(scriptRes.headers.get("content-disposition")).toContain(status.scriptFilename);
   expect(scriptRes.headers.get("content-security-policy")).toBe("sandbox");
-  expect(await scriptRes.text()).toContain("createBridgeServer");
 });
 
-it("distinguishes waiting_for_client, waiting_for_chrome (missing or stale port), and connected without leaking tokens", async () => {
-  const userDataDir = testDirectory("browser-states-");
-  const token = `tok-${randomUUID()}`;
+async function unusedPort() {
+  await using server = createServer();
+  return await listenOnLoopback(server);
+}
 
-  // Reserve a free port for the upstream client bridge, then close it so it starts unreachable.
-  const reserved = createServer();
-  const upstreamPort = await listenOnLoopback(reserved);
-  await new Promise<void>((resolve) => reserved.close(() => resolve()));
+function rejectingEndpoint() {
+  return httpServer().on("upgrade", (_, socket) => socket.destroy());
+}
 
-  const controller = new BrowserBridgeController(
-    {
-      port: 0,
-      ssh_host: "workstation",
-      ws_endpoint: `ws://127.0.0.1:${upstreamPort}/cdp`,
-      token,
-    },
-    { probeTimeoutMs: 1_000 },
-  );
+it("keeps the status endpoint available when a release lacks the bridge script", async () => {
+  const release = testDirectory("bridge-release-");
+  const file = join(release, "controller.cjs");
+  buildSync({
+    entryPoints: [resolve(__dirname, "../../src/server/browser-bridge.ts")],
+    platform: "node",
+    format: "cjs",
+    outfile: file,
+  });
+  const { BrowserBridgeController: Controller } = createRequire(file)(
+    file,
+  ) as typeof import("../../src/server/browser-bridge");
+  const controller = new Controller({ port: 0, socket: join(release, "missing.sock") });
   await controller.start();
   onTestFinished(() => controller.close());
-
   const env = controller.sessionEnv();
-  expect(env.YAAT_BROWSER_CDP_PORT).toMatch(/^\d+$/);
-  expect(env.YAAT_BROWSER_CDP_URL).toBe(`http://127.0.0.1:${env.YAAT_BROWSER_CDP_PORT}`);
-  expect(env.YAAT_BROWSER_BRIDGE_STATUS_URL).toBe(
-    `http://127.0.0.1:${env.YAAT_BROWSER_CDP_PORT}/yaat/status`,
-  );
-  expect(JSON.stringify(env)).not.toContain(token);
-
-  // 1. waiting_for_client: client bridge is not listening yet.
-  const waitingClient = await controller.status();
-  expect(waitingClient.state).toBe("waiting_for_client");
-  expect(waitingClient.connectCommand).toContain("--ssh workstation");
-  expect(waitingClient.connectCommand).toContain(`--remote-port ${upstreamPort}`);
-  expect(JSON.stringify(waitingClient)).not.toContain(token);
-
-  // Loopback /yaat/status serves the same status and enforces Origin/Host guards.
-  const localPort = Number(env.YAAT_BROWSER_CDP_PORT);
-  const viaLoopback = await fetch(`http://127.0.0.1:${localPort}/yaat/status`);
-  expect(viaLoopback.status).toBe(200);
-  expect(((await viaLoopback.json()) as BrowserBridgeStatus).state).toBe("waiting_for_client");
-  expect(
-    (
-      await fetch(`http://127.0.0.1:${localPort}/yaat/status`, {
-        headers: { Origin: "https://example.org" },
-      })
-    ).status,
-  ).toBe(403);
-  expect(
-    (
-      await loopbackRequest(localPort, "/yaat/status", {
-        headers: { host: "evil.example.org" },
-      })
-    ).status,
-  ).toBe(403);
-
-  // 2. waiting_for_chrome: client bridge starts, but DevToolsActivePort does not exist yet.
-  const clientBridge = createBridgeServer({ userDataDir, token });
-  await clientBridge.listen(upstreamPort);
-  onTestFinished(() => clientBridge.close());
-
-  const missingPortFile = await controller.status();
-  expect(missingPortFile.state).toBe("waiting_for_chrome");
-  expect(JSON.stringify(missingPortFile)).not.toContain(token);
-
-  // 3. waiting_for_chrome: stale DevToolsActivePort points to a closed TCP port.
-  const dead = createServer();
-  const deadPort = await listenOnLoopback(dead);
-  await new Promise<void>((resolve) => dead.close(() => resolve()));
-  writeFileSync(join(userDataDir, "DevToolsActivePort"), `${deadPort}\n/devtools/browser/stale\n`);
-  const stalePortFile = await controller.status();
-  expect(stalePortFile.state).toBe("waiting_for_chrome");
-  expect(stalePortFile.detail).toContain("not reachable");
-
-  // 4. connected: live TCP listener matches DevToolsActivePort.
-  await using liveChromePort = createServer();
-  const chromePort = await listenOnLoopback(liveChromePort);
-  writeFileSync(join(userDataDir, "DevToolsActivePort"), `${chromePort}\n/devtools/browser/live\n`);
-  const connected = await controller.status();
-  expect(connected.state).toBe("connected");
-  expect(connected.port).toBe(localPort);
-  expect(connected.chrome).toMatchObject({
-    browser: "Chrome (YAAT bridge)",
-    protocolVersion: "1.3",
-  });
-  expect(JSON.stringify(connected)).not.toContain(token);
+  expect(env.YAAT_BROWSER_CLI).toBeUndefined();
+  const status = (await (
+    await fetch(env.YAAT_BROWSER_BRIDGE_STATUS_URL)
+  ).json()) as BrowserBridgeStatus;
+  expect(status.state).toBe("waiting_for_client");
+  expect(status.scriptPath).toBeUndefined();
+  expect(status.connectCommand).toBeUndefined();
 });
 
-it("generates foreground one-liners without raw tokens and exits cleanly on SIGINT when piped via stdin", async () => {
-  const token = "super-secret-browser-token";
-  const socketCmd = buildConnectCommand(
-    { port: 9223, ssh_host: "mac-mini", socket: "/Users/alice/.cache/yaat/cdp.sock" },
-    { scriptPath: "/opt/yaat/dist/browser-bridge.mjs" },
+it("distinguishes an unreachable bridge from a stale Chrome port without leaking tokens", async () => {
+  const userDataDir = testDirectory("browser-states-");
+  const token = randomUUID();
+  const upstreamPort = await unusedPort();
+  const controller = new BrowserBridgeController({
+    port: 0,
+    ssh_host: "workstation",
+    http_endpoint: `http://127.0.0.1:${upstreamPort}`,
+    token,
+  });
+  await controller.start();
+  onTestFinished(() => controller.close());
+  const env = controller.sessionEnv();
+  expect(env.YAAT_BROWSER_CLI).toMatch(/yaat-browser\.mjs$/);
+  expect(env.YAAT_BROWSER_BRIDGE_STATUS_URL).toBe(env.YAAT_BROWSER_BRIDGE_URL + "/yaat/status");
+  expect(JSON.stringify(env)).not.toContain(token);
+  const localPort = Number(new URL(env.YAAT_BROWSER_BRIDGE_URL).port);
+  const status = async () => {
+    const res = await fetch(env.YAAT_BROWSER_BRIDGE_STATUS_URL);
+    expect(res.status).toBe(200);
+    const body = await res.text();
+    expect(body).not.toContain(token);
+    return JSON.parse(body) as BrowserBridgeStatus;
+  };
+  const waiting = await status();
+  expect(waiting.state).toBe("waiting_for_client");
+  expect(waiting.connectCommand).toContain(
+    `~/Downloads/${waiting.scriptFilename} --install --ssh workstation --remote-port ${upstreamPort}`,
   );
-  expect(socketCmd).toBe(
-    "ssh mac-mini 'cat /opt/yaat/dist/browser-bridge.mjs' | node --input-type=module - --ssh mac-mini --remote-socket /Users/alice/.cache/yaat/cdp.sock",
-  );
+  for (const [key, value] of [
+    ["host", "invalid.example"],
+    ["origin", "null"],
+  ]) {
+    const res = await loopbackRequest(localPort, "/yaat/status", { headers: { [key]: value } });
+    expect(res.status).toBe(403);
+  }
+  const deadPort = await unusedPort();
+  writeFileSync(join(userDataDir, "DevToolsActivePort"), `${deadPort}\n/devtools/browser/stale\n`);
+  const client = createBridgeServer({
+    userDataDir,
+    token,
+    socketPath: join(userDataDir, "absent"),
+  });
+  await client.listen(upstreamPort);
+  onTestFinished(() => client.close());
+  // Give both initial discovery and the next scheduled probe a chance to fail.
+  await delay(1200);
+  expect((await status()).state).toBe("waiting_for_chrome");
+  // Leave DevToolsActivePort unchanged. Discovery must retry the same TCP address.
+  await using recovered = rejectingEndpoint();
+  recovered.listen(deadPort, "127.0.0.1");
+  await once(recovered, "listening");
+  await expect.poll(async () => (await status()).state, { timeout: 4000 }).toBe("approval_denied");
+}, 10000);
 
-  const tcpCmd = buildConnectCommand(
-    { port: 9223, ssh_host: "devbox", ws_endpoint: "ws://127.0.0.1:19222/cdp", token },
-    { scriptPath: "/opt/yaat/dist/browser-bridge.mjs" },
-  );
-  expect(tcpCmd).toContain("YAAT_BROWSER_TOKEN='<your-browser-token>'");
-  expect(tcpCmd).toContain("--remote-port 19222");
-  expect(tcpCmd).not.toContain(token);
-
-  // Execute the real script over stdin (`node --input-type=module -`) just like the one-liner.
-  const scriptFile = resolveBridgeScriptPath(resolve(__dirname, "../../.."));
-  expect(scriptFile).toBeTruthy();
-  const userDataDir = testDirectory("bridge-stdin-");
-  const child = spawn(
+it("runs the installed bridge from another directory with its chosen port and profile, stops and uninstalls", async () => {
+  const home = testDirectory("bridge-install-");
+  const env = {
+    ...process.env,
+    HOME: home,
+    USERPROFILE: home,
+    PATH: "",
+    YAAT_BROWSER_TOKEN: randomUUID(),
+  };
+  const script = resolve(__dirname, "../../../scripts/browser-bridge.mjs");
+  const dir = join(home, ".local/share/yaat-browser-bridge");
+  const installed = join(dir, "browser-bridge.mjs");
+  const profile = join(home, "custom");
+  mkdirSync(profile);
+  const port = await unusedPort();
+  execFileSync(
     process.execPath,
-    ["--input-type=module", "-", "--port", "0", "--user-data-dir", userDataDir],
-    {
-      env: { ...process.env, YAAT_BROWSER_TOKEN: token },
-      stdio: ["pipe", "pipe", "pipe"],
-    },
+    [script, "--install", "--no-start", "--port", String(port), "--user-data-dir", "custom"],
+    { env, cwd: home },
   );
+  const manifest = join(profile, "NativeMessagingHosts", "dev.yaat.tab_bridge.json");
+  if (process.platform !== "win32") expect(existsSync(manifest)).toBe(true);
+  const child = spawn(process.execPath, [installed, "--installed"], {
+    env,
+    cwd: dir,
+    stdio: "ignore",
+  });
   onTestFinished(() => {
     if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
   });
-
-  let stdout = "";
-  let boundPort = 0;
-  const listening = new Promise<number>((resolvePort, rejectPort) => {
-    child.stdout.on("data", (chunk: Buffer) => {
-      stdout += chunk.toString("utf8");
-      const match = stdout.match(/Listening on 127\.0\.0\.1:(\d+)/);
-      if (match && stdout.includes("Press Ctrl-C to stop.") && !boundPort) {
-        boundPort = Number(match[1]);
-        resolvePort(boundPort);
-      }
+  const status = async () => {
+    const res = await loopbackRequest(port, "/yaat/status", {
+      headers: { authorization: "Bearer " + env.YAAT_BROWSER_TOKEN },
     });
-    child.once("exit", (code) => {
-      if (!boundPort) rejectPort(new Error(`Bridge exited early with code ${code}: ${stdout}`));
-    });
-  });
-
-  child.stdin.end(readFileSync(scriptFile!, "utf8"));
-  const port = await listening;
-  expect(stdout).toContain("Press Ctrl-C to stop.");
-
-  const res = await fetch(`http://127.0.0.1:${port}/json/version`, {
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  expect(res.status).toBe(503);
-  expect(res.headers.get("x-yaat-bridge")).toBe("1");
-  expect(await res.json()).toMatchObject({ status: "waiting_for_chrome" });
-
-  // Ctrl-C (SIGINT) stops cleanly with exit code 0 on POSIX; on Windows, Node's
-  // child.kill("SIGINT") invokes TerminateProcess on piped non-TTY children rather
-  // than delivering a catchable console CTRL_C_EVENT.
-  const exited = once(child, "exit");
-  child.kill("SIGINT");
-  const [code, signal] = (await exited) as [number | null, NodeJS.Signals | null];
-  if (process.platform !== "win32") {
-    expect(signal).toBeNull();
-    expect(code).toBe(0);
-    expect(stdout).toContain("[browser-bridge] Stopped.");
-  }
-});
-
-it("injects live browser bridge env into Pi and Codex sessions, strips stale inherited values, and avoids hardcoded 9222 in browser-skill", async () => {
-  vi.stubEnv("YAAT_BROWSER_CDP_PORT", "9222");
-  vi.stubEnv("YAAT_BROWSER_CDP_URL", "http://127.0.0.1:9222");
-  vi.stubEnv("YAAT_BROWSER_BRIDGE_STATUS_URL", "http://127.0.0.1:9222/yaat/status");
-  vi.stubEnv("YAAT_BROWSER_BRIDGE_ERROR", "bind_failed:9222:EADDRINUSE");
-
-  // 1. Codex session receives live env from LocalHost and never receives raw tokens.
-  const codexEnvs: NodeJS.ProcessEnv[] = [];
-  CodexSession.hooks = {
-    transport: (_session, env) => {
-      codexEnvs.push(env);
-      throw new Error("stop-after-env-capture");
-    },
+    expect(res.status).toBe(200);
+    return (JSON.parse(res.body.toString()) as BrowserBridgeStatus).state;
   };
-  const boundHost = new LocalHost(
-    "local",
-    "Local",
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    () => ({
-      YAAT_BROWSER_CDP_PORT: "9223",
-      YAAT_BROWSER_CDP_URL: "http://127.0.0.1:9223",
-      YAAT_BROWSER_BRIDGE_STATUS_URL: "http://127.0.0.1:9223/yaat/status",
-    }),
-  );
-  onTestFinished(() => boundHost.close());
-  const codex = boundHost.createSession("a1", { cwd: process.cwd(), backend: "codex" });
-  await codex.send("hi");
-  expect(codexEnvs[0]).toMatchObject({
-    YAAT_BROWSER_CDP_PORT: "9223",
-    YAAT_BROWSER_CDP_URL: "http://127.0.0.1:9223",
-    YAAT_BROWSER_BRIDGE_STATUS_URL: "http://127.0.0.1:9223/yaat/status",
-  });
-  expect(codexEnvs[0]?.YAAT_BROWSER_BRIDGE_ERROR).toBeUndefined();
+  await expect.poll(status, { timeout: 4000 }).toBe("waiting_for_chrome");
+  // Only discovery from the saved directory can reach this deliberately rejected upgrade.
+  await using boundary = rejectingEndpoint();
+  const chromePort = await listenOnLoopback(boundary);
+  writeFileSync(join(profile, "DevToolsActivePort"), `${chromePort}\n/devtools/browser/profile\n`);
+  await expect.poll(status, { timeout: 4000 }).toBe("approval_denied");
+  const exit = once(child, "exit");
+  child.kill("SIGINT");
+  const result = await exit;
+  // Windows terminates piped children without delivering a console Ctrl-C event.
+  if (process.platform !== "win32") expect(result).toEqual([0, null]);
+  execFileSync(process.execPath, [installed, "--installed", "--uninstall"], { env });
+  expect(existsSync(manifest)).toBe(false);
+  expect(existsSync(dir)).toBe(false);
+}, 12000);
 
-  // 2. Unconfigured host strips stale inherited YAAT_BROWSER_* vars.
-  const unconfiguredHost = new LocalHost(
-    "local",
-    "Local",
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    () => ({}),
-  );
-  onTestFinished(() => unconfiguredHost.close());
-  const codexUnconf = unconfiguredHost.createSession("a2", {
-    cwd: process.cwd(),
-    backend: "codex",
-  });
-  await codexUnconf.send("hi");
-  expect(codexEnvs[1]?.YAAT_BROWSER_CDP_PORT).toBeUndefined();
-  expect(codexEnvs[1]?.YAAT_BROWSER_CDP_URL).toBeUndefined();
-  expect(codexEnvs[1]?.YAAT_BROWSER_BRIDGE_STATUS_URL).toBeUndefined();
-  expect(codexEnvs[1]?.YAAT_BROWSER_BRIDGE_ERROR).toBeUndefined();
+const bound = {
+  YAAT_BROWSER_CLI: "/release/yaat-browser.mjs",
+  YAAT_BROWSER_BRIDGE_URL: "http://127.0.0.1:9223",
+  YAAT_BROWSER_BRIDGE_STATUS_URL: "http://127.0.0.1:9223/yaat/status",
+};
 
-  // 3. PiSession injects bind_failed error and strips stale CDP port.
-  const piRoot = testDirectory("pi-browser-env-");
-  let piSpawnEnv: NodeJS.ProcessEnv | undefined;
-  const pi = new PiSession(
-    {
-      cwd: piRoot,
-      backend: "pi",
-      dataDir: piRoot,
-      piAgentDir: piRoot,
-      piSessionDir: join(piRoot, "sessions"),
-      piBridgeExtensionPath: resolve(__dirname, "../../../service/src/session/pi.ts"),
-    },
-    {
-      sessionEnv: () => ({ YAAT_BROWSER_BRIDGE_ERROR: "bind_failed:9223:EADDRINUSE" }),
-      rpcFactory: (opts: PiRpcSpawnOptions) => {
-        piSpawnEnv = opts.env;
-        const fake = Object.assign(new EventEmitter(), {
-          call: () => Promise.reject(new Error("stop-after-pi-env")),
-          shutdown: () => Promise.resolve(),
-        });
-        return fake as unknown as PiRpcClient;
-      },
-    },
-  );
-  onTestFinished(() => pi.dispose());
-  await expect(pi.ensureStarted()).rejects.toThrow("stop-after-pi-env");
-  expect(piSpawnEnv?.YAAT_BROWSER_BRIDGE_ERROR).toBe("bind_failed:9223:EADDRINUSE");
-  expect(piSpawnEnv?.YAAT_BROWSER_CDP_PORT).toBeUndefined();
-  expect(piSpawnEnv?.YAAT_BROWSER_CDP_URL).toBeUndefined();
-  expect(piSpawnEnv?.YAAT_BROWSER_BRIDGE_STATUS_URL).toBeUndefined();
+it.each([
+  ["codex", false, bound],
+  ["codex", false, {}],
+  ["pi", false, { YAAT_BROWSER_BRIDGE_ERROR: "bind_failed:9223:EADDRINUSE" }],
+  ["pi", true, bound],
+] as const)(
+  "isolates browser settings at %s spawn (catalog only %s, settings %j)",
+  async (backend, catalogOnly, settings) => {
+    for (const key of BROWSER_BRIDGE_ENV_KEYS) vi.stubEnv(key, "stale");
+    vi.stubEnv("YAAT_BROWSER_TOKEN", randomUUID());
+    const sessionEnv = (): Record<string, string> => settings;
+    let captured: NodeJS.ProcessEnv | undefined;
+    function capture(env?: NodeJS.ProcessEnv): never {
+      captured = env;
+      throw new Error("captured spawn environment");
+    }
+    const cwd = testDirectory("browser-env-");
+    if (backend === "codex") {
+      CodexSession.hooks = { transport: (_, env) => capture(env) };
+      const host = new LocalHost(
+        "local",
+        "Local",
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        sessionEnv,
+      );
+      onTestFinished(() => host.close());
+      await host.createSession("agent", { cwd, backend }).send("hi");
+    } else {
+      const pi = new PiSession(
+        {
+          cwd,
+          backend,
+          dataDir: cwd,
+          piAgentDir: cwd,
+          piSessionDir: join(cwd, "sessions"),
+          piBridgeExtensionPath: resolve(__dirname, "../../src/session/pi.ts"),
+        },
+        { catalogOnly, sessionEnv, rpcFactory: ({ env }) => capture(env) },
+      );
+      onTestFinished(() => pi.dispose());
+      await expect(pi.ensureStarted()).rejects.toThrow("captured spawn environment");
+    }
+    expect(captured).toBeDefined();
+    expect(captured!.YAAT_BROWSER_TOKEN).toBeUndefined();
+    for (const key of BROWSER_BRIDGE_ENV_KEYS)
+      expect(captured![key]).toBe(catalogOnly ? undefined : sessionEnv()[key]);
+  },
+);
 
-  // 4. Pi catalogOnly probe also strips stale inherited YAAT_BROWSER_* vars.
-  let piCatalogEnv: NodeJS.ProcessEnv | undefined;
-  const piCatalog = new PiSession(
-    {
-      cwd: piRoot,
-      backend: "pi",
-      dataDir: piRoot,
-      piAgentDir: piRoot,
-      piSessionDir: join(piRoot, "catalog-sessions"),
-      piBridgeExtensionPath: resolve(__dirname, "../../../service/src/session/pi.ts"),
-    },
-    {
-      catalogOnly: true,
-      sessionEnv: () => ({ YAAT_BROWSER_CDP_PORT: "9223" }),
-      rpcFactory: (opts: PiRpcSpawnOptions) => {
-        piCatalogEnv = opts.env;
-        const fake = Object.assign(new EventEmitter(), {
-          call: () => Promise.reject(new Error("stop-after-catalog-env")),
-          shutdown: () => Promise.resolve(),
-        });
-        return fake as unknown as PiRpcClient;
-      },
-    },
-  );
-  onTestFinished(() => piCatalog.dispose());
-  await expect(piCatalog.ensureStarted()).rejects.toThrow("stop-after-catalog-env");
-  expect(piCatalogEnv?.YAAT_BROWSER_CDP_PORT).toBeUndefined();
-  expect(piCatalogEnv?.YAAT_BROWSER_BRIDGE_ERROR).toBeUndefined();
-
-  // 5. Managed browser skill references injected env vars rather than hardcoded --cdp 9222.
-  const skillRoot = testDirectory("browser-skill-");
-  const skillFile = browserSkill(join(skillRoot, "managed"), join(skillRoot, "host"));
-  const text = readFileSync(skillFile, "utf8");
+it("registers the session CLI and status variables in the managed skill", () => {
+  const text = readFileSync(browserSkill(testDirectory("browser-skill-")), "utf8");
   expect(text).toContain("$YAAT_BROWSER_BRIDGE_STATUS_URL");
-  expect(text).toContain("$YAAT_BROWSER_CDP_PORT");
+  expect(text).toContain("$YAAT_BROWSER_CLI");
   expect(text).toContain("YAAT_BROWSER_BRIDGE_ERROR");
-  expect(text).not.toContain("--cdp 9222");
 });

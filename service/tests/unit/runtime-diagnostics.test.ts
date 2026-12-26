@@ -224,7 +224,7 @@ it("emits a non-blocking MISSING_AFSCTOOL warning only on darwin when afsctool i
 
 it("reports browser bridge config in doctor without leaking token and warns on bind failure", () => {
   const dir = base(
-    '[pi]\nenabled = false\n[browser]\nws_endpoint = "ws://127.0.0.1:19222/cdp"\ntoken = "supersecret"\n',
+    '[pi]\nenabled = false\n[browser]\nhttp_endpoint = "http://127.0.0.1:19222"\ntoken = "supersecret"\n',
   );
   const { ok, report } = doctor(dir);
   expect(ok).toBe(true);

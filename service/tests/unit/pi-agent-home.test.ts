@@ -128,7 +128,7 @@ it("merges managed subagent defaults below host overrides, never emits removed a
     },
     packages: [],
     defaultProjectTrust: "always",
-    skills: [expect.stringContaining("agent-browser")],
+    skills: [expect.stringContaining("yaat-browser")],
   };
   expect(prepare(true, allPresets)).toEqual(enabled);
   vi.stubEnv("DEEPSEEK_API_KEY", "available");
@@ -236,8 +236,15 @@ it("loads host skills and override instructions in managed Pi and removes obsole
   expect(prepare().piAgentDir).toBe(dir);
   expect(fs.lstatSync(path.join(dir, obsolete), { throwIfNoEntry: false })).toBeUndefined();
   const resources = new DefaultResourceLoader({ cwd, agentDir: dir });
-  await resources.reload();
-  expect(resources.getSkills().skills.map((skill) => skill.name)).toContain("sample");
+  const skills = async () => {
+    await resources.reload();
+    const loaded = resources.getSkills().skills;
+    const browser = loaded.filter((skill) => skill.name === "yaat-browser");
+    expect(browser).toHaveLength(1);
+    expect(browser[0].description).toBeTruthy();
+    return loaded.map((skill) => skill.name);
+  };
+  expect(await skills()).toContain("sample");
   expect(resources.getAgentsFiles().agentsFiles.map((file) => file.content)).toEqual([
     ...(fileLinks ? ["Host override"] : []),
     "Repository instructions",
@@ -250,40 +257,12 @@ it("loads host skills and override instructions in managed Pi and removes obsole
   prepare();
   for (const name of ["skills", override])
     expect(fs.lstatSync(path.join(dir, name), { throwIfNoEntry: false })).toBeUndefined();
-  await resources.reload();
-  expect(resources.getSkills().skills.map((skill) => skill.name)).not.toContain("sample");
+  expect(await skills()).not.toContain("sample");
   expect(resources.getAgentsFiles().agentsFiles.map((file) => file.content)).toEqual([
     ...(fileLinks ? ["Host default"] : []),
     "Repository instructions",
   ]);
   expect(fs.readFileSync(path.join(source, obsolete), "utf8")).toBe("Obsolete host file");
-});
-
-it("resolves exactly one browser skill and gives the host priority over instance and bundled copies", async () => {
-  const root = testDirectory("pi-browser-");
-  vi.stubEnv("HOME", root);
-  const source = path.join(root, "agent");
-  const cwd = path.join(root, "repo");
-  fs.mkdirSync(cwd);
-  const load = async () => {
-    const { piAgentDir } = prepareControlledPiAgentHome({}, root, source);
-    const loader = new DefaultResourceLoader({ cwd, agentDir: piAgentDir });
-    await loader.reload();
-    const matches = loader.getSkills().skills.filter((s) => s.name === "agent-browser");
-    expect(matches).toHaveLength(1);
-    return matches[0].description;
-  };
-  expect(await load()).toBeTruthy();
-  for (const [file, description] of [
-    [path.join(root, ".agents/skills/agent-browser/SKILL.md"), "User"],
-    [path.join(yaatLayout(root).piHomeDir, "skills/agent-browser/SKILL.md"), "Local"],
-    [path.join(source, "skills/agent-browser.md"), "Flat"],
-    [path.join(source, "skills/agent-browser/SKILL.md"), "Host"],
-  ]) {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, `---\nname: agent-browser\ndescription: ${description}\n---\n`);
-    expect(await load()).toBe(description);
-  }
 });
 
 it("preserves existing managed skills and override when the host has both", () => {
@@ -425,7 +404,7 @@ it("deduplicates unchanged settings.json writes and rewrites on content, mode, o
     enabledModels: ["m1"],
     subagents: { agentOverrides: disabledCliAgents },
     defaultProjectTrust: "always",
-    skills: [expect.stringContaining("agent-browser")],
+    skills: [expect.stringContaining("yaat-browser")],
     packages: [],
   });
   if (process.platform !== "win32") expect(fs.lstatSync(settingsPath).mode & 0o777).toBe(0o600);
@@ -455,7 +434,7 @@ it("deduplicates unchanged settings.json writes and rewrites on content, mode, o
     enabledModels: ["m2"],
     subagents: { agentOverrides: disabledCliAgents },
     defaultProjectTrust: "always",
-    skills: [expect.stringContaining("agent-browser")],
+    skills: [expect.stringContaining("yaat-browser")],
     packages: [],
   });
 

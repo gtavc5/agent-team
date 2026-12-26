@@ -6,6 +6,7 @@ export function applyBrowserBridgeEnv(
   env: NodeJS.ProcessEnv,
   values?: Readonly<Record<string, string>>,
 ): NodeJS.ProcessEnv {
+  delete env.YAAT_BROWSER_TOKEN;
   for (const key of BROWSER_BRIDGE_ENV_KEYS) delete env[key];
   if (values) {
     for (const [key, value] of Object.entries(values)) {

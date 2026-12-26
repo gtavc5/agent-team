@@ -105,7 +105,7 @@ export class Server {
     const layout = yaatLayout(baseDir);
     if (deployTarget) assertDeploySocketPath(yaatLayout(deployTarget.baseDir).deploySocketFile);
     this.config = loadConfig(baseDir);
-    this.browserBridge = new BrowserBridgeController(this.config.browser, { repoDir });
+    this.browserBridge = new BrowserBridgeController(this.config.browser, repoDir);
     initializePrivateStorage(layout);
     this.baseDir = baseDir;
     this.uploadsDir = layout.uploadsDir;

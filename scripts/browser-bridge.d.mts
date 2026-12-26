@@ -2,7 +2,7 @@ import type { Server } from "node:http";
 
 export function createBridgeServer(options?: {
   userDataDir?: string;
-  channel?: string;
+  socketPath?: string;
   token?: string;
 }): {
   server: Server;
@@ -10,5 +10,4 @@ export function createBridgeServer(options?: {
   close(): Promise<void>;
 };
 
-export function readDevToolsActivePort(userDataDir: string): { port: number; wsPath: string };
 export const socketProbe: string;

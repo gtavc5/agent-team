@@ -292,7 +292,7 @@ export function writeHomeSettings(
   const next: Record<string, unknown> = {
     ...Object.fromEntries(values),
     subagents,
-    skills: [browserSkill(piAgentDir, source)],
+    skills: [browserSkill(piAgentDir)],
     defaultProjectTrust: "always",
     packages,
   };

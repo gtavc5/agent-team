@@ -43,14 +43,14 @@ describe("loadConfig", () => {
     expect(
       config({ browser: { socket: "~/cdp.sock", port: 9222, ssh_host: " devbox.local " } }).browser,
     ).toMatchObject({ port: 9222, ssh_host: "devbox.local" });
-    const ws_endpoint = "ws://127.0.0.1:19222/cdp";
+    const http_endpoint = "http://127.0.0.1:19222";
     for (const browser of [
       {},
       { socket: "relative" },
-      { ws_endpoint },
-      { ws_endpoint, token: "x", socket: "~/cdp.sock" },
-      { ws_endpoint, token: "x", port: 19222 },
-      { ws_endpoint: "ws://example.org/cdp", token: "x" },
+      { http_endpoint },
+      { http_endpoint, token: "x", socket: "~/cdp.sock" },
+      { http_endpoint, token: "x", port: 19222 },
+      { http_endpoint: "http://example.org", token: "x" },
       { socket: "~/cdp.sock", port: 0 },
       { socket: "~/cdp.sock", ssh_host: "-oProxyCommand=bad" },
       { socket: "~/cdp.sock", ssh_host: "host;rm -rf /" },
