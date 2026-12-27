@@ -1,11 +1,19 @@
 import { formatPicksMessage, orderedCropFiles, type PickItem } from "./multiSelect";
 import { uploadRegionSnapshot } from "./regionCapture";
-import { uploadOriginalImage } from "./uploadImage";
+import { uploadImages, type PendingImage } from "./uploadImage";
 
-export async function prepareAnnotations(picks: PickItem[], note: string, imageOffset = 0) {
-  const [snapshot, images] = await Promise.all([
-    picks.some((p) => p.region?.dump) ? uploadRegionSnapshot(picks) : null,
-    Promise.all(orderedCropFiles(picks).map((file) => uploadOriginalImage(file))),
-  ]);
-  return { text: formatPicksMessage(picks, note, snapshot, imageOffset), images };
+export async function prepareAnnotations(
+  picks: PickItem[],
+  note: string,
+  attachments: PendingImage[] = [],
+  usesPi = () => false,
+) {
+  const snapshot = picks.some((p) => p.region?.dump) ? await uploadRegionSnapshot(picks) : null;
+  const groups = await uploadImages(attachments, orderedCropFiles(picks), usesPi);
+  const imageOffset = groups.slice(0, attachments.length).flat().length;
+  const counts = groups.slice(attachments.length).map((group) => group.length);
+  return {
+    text: formatPicksMessage(picks, note, snapshot, imageOffset, counts),
+    images: groups.flat(),
+  };
 }

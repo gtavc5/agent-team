@@ -1,5 +1,6 @@
 import { type UiWork } from "../state/uiBuilds";
 import { RoleTag } from "../workspace/RoleTag";
+import { TimeMachineRail } from "./TimeMachineRail";
 import { PreviewChip } from "./PreviewChip";
 import {
   memo,
@@ -1487,6 +1488,16 @@ export const WorkspaceView = memo(function WorkspaceView({
                     toasts={toasts}
                   />
                 </div>
+                {!openPanel && !activeRawView && (
+                  <TimeMachineRail
+                    key={activeWs.id}
+                    workspace={activeWs}
+                    scroller={messagesContainerRef}
+                    asideByAnchor={asideByAnchor}
+                    startJump={startJump}
+                    onQuote={handleQuote}
+                  />
+                )}
               </div>
               {openPanel === "agents" && (
                 <AgentsPanelHost

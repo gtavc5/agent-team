@@ -123,21 +123,18 @@ export class ProjectReporting {
       this.deps.store.get(w.projectLink.projectId)?.status !== "active"
     )
       return;
-    this.showAwaiting(w, true);
+    this.showAwaiting(w);
     const lead = this.leadOf(w.projectLink.projectId);
     if (lead) this.deps.host.onWorkersSettling?.(lead);
     this.settleAfter(w, SETTLE_MS);
   }
 
-  // Only an edge into waiting counts, not each snapshot or later idle check.
-  showAwaiting(w: Workspace, live = false): void {
+  // A dialog can change the question flag without changing overall waiting.
+  showAwaiting(w: Workspace, refresh = false): void {
     const waiting = this.awaitsUser(w);
-    if (waiting === w.projectedAwaitsUser) return;
+    if (!refresh && waiting === w.projectedAwaitsUser) return;
+    if (waiting && !w.projectedAwaitsUser) w.unseen++;
     w.projectedAwaitsUser = waiting;
-    if (waiting) {
-      w.unseen++;
-      if (live) this.deps.host.onWorkerWaiting?.(w);
-    }
     this.deps.host.persistWorkspace(w);
     this.deps.host.workspaceChanged(w);
   }
@@ -496,12 +493,17 @@ export class ProjectReporting {
   // A reply to a progress report or an older final in a batch is not the Lead's wrap-up.
   finalReportState(w: Workspace, ids: string[]): "none" | "busy" | "ready" {
     const id = w.projectLink!.projectId;
-    const latest = this.journal(id)
-      .list()
-      .filter((row) => row.kind === "final")
-      .at(-1);
-    if (!latest || !ids.includes(latest.leadMessageId)) return "none";
-    return this.workers(id).every((worker) => worker.isArchived || worker.isQuiet)
+    const reports = this.journal(id).list();
+    // A direct reply has no report identity, but it must wait for the same inbox.
+    if (ids.length) {
+      const latest = reports.filter((row) => row.kind === "final").at(-1);
+      if (!latest || !ids.includes(latest.leadMessageId)) return "none";
+    }
+    // A journal append precedes materialization in the workspace queue.
+    if (reports.some((row) => row.leadDelivery.state === "pending")) return "busy";
+    return this.workers(id).every(
+      (worker) => worker.isArchived || worker.projectLink?.unreported || worker.settledForReply,
+    )
       ? "ready"
       : "busy";
   }
@@ -602,6 +604,7 @@ export class ProjectReporting {
     ) {
       for (const agentId of target.agents.keys()) target.dequeueNext(agentId);
     }
+    if (target) this.deps.host.onWorkersSettling?.(target);
   }
 }
 

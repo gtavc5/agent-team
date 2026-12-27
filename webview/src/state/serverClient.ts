@@ -1,6 +1,6 @@
 import type { TracePage, TraceTarget, TraceWindow } from "../../../shared/subagent-trace";
 import type { UiDialogAnswer } from "../../../shared/ui-dialog";
-import type { ClientWsMessage, ServerWsMessage } from "../../../shared/ws-protocol";
+import type { ClientWsMessage, ServerWsMessage, TurnDescriptor } from "../../../shared/ws-protocol";
 import {
   type AsideAdvisorSpec,
   type AsideResult,
@@ -61,6 +61,9 @@ export class ServerClient {
   // for the same first page in one commit, and it must go out once.
   private readonly initialLoads = new Set<string>();
   private stopped = true;
+  private tabCue?: { title: string; icon: HTMLLinkElement };
+  private turnSequence = 0;
+  private turnRequest?: { wsId: string; reqId: string; receive: (turns: TurnDescriptor[]) => void };
 
   constructor(options: ServerClientOptions = {}) {
     this.mode = options.mode ?? detectMode();
@@ -86,7 +89,10 @@ export class ServerClient {
         this.store.setRecheckingCodexAuth(false);
       },
       onFrame: (msg) => this.handleServerMessage(msg),
-      onVisible: () => this.refreshQuota(false),
+      onVisible: () => {
+        this.clearTabCue();
+        this.refreshQuota(false);
+      },
     });
   }
 
@@ -109,8 +115,17 @@ export class ServerClient {
     this.transport.start();
   };
 
+  private clearTabCue() {
+    if (!this.tabCue) return;
+    document.title = this.tabCue.title;
+    this.tabCue.icon.remove();
+    this.tabCue = undefined;
+  }
+
   stop = (): void => {
     this.stopped = true;
+    this.clearTabCue();
+    this.turnRequest = undefined;
     this.transport.stop();
     this.store.dispose();
     this.traceTracker.dispose();
@@ -125,6 +140,7 @@ export class ServerClient {
     this.sendTracker.failAll();
     this.cancelTracker.failAll();
     this.steerTracker.failAll(steerError);
+    this.turnRequest = undefined;
     this.scheduleTracker.failAll();
     this.asideTracker.failAll();
   }
@@ -147,6 +163,14 @@ export class ServerClient {
         configureTelemetry(msg.telemetryEnabled === true);
         break;
 
+      case "turns_list": {
+        const request = this.turnRequest;
+        if (request && request.wsId === msg.wsId && request.reqId === msg.reqId) {
+          this.turnRequest = undefined;
+          request.receive(msg.turns);
+        }
+        break;
+      }
       case "workspace_messages": {
         const { workspaceId } = msg;
         // Only a first-page reply retires an initial load; a paged (older)
@@ -178,6 +202,21 @@ export class ServerClient {
         }
         break;
       }
+
+      case "workspace_updated":
+        if (msg.attentionTitle && document.visibilityState === "hidden") {
+          if (!this.tabCue) {
+            const icon = document.createElement("link");
+            icon.rel = "icon";
+            icon.href =
+              'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" fill="%23e5a02a"/></svg>';
+            document.head.append(icon);
+            this.tabCue = { title: document.title, icon };
+          }
+          document.title = `• ${msg.attentionTitle}`;
+        }
+        this.store.applyFrame(msg);
+        break;
 
       case "workspace_deleted":
         this.wantedDetails.delete(msg.workspaceId);
@@ -454,6 +493,15 @@ export class ServerClient {
       });
     }
     return sent;
+  };
+
+  listTurns = (wsId: string, receive: (turns: TurnDescriptor[]) => void) => {
+    const reqId = String(++this.turnSequence);
+    this.turnRequest = { wsId, reqId, receive };
+    if (!this.send({ type: "list_turns", wsId, reqId })) this.turnRequest = undefined;
+    return () => {
+      if (this.turnRequest?.reqId === reqId) this.turnRequest = undefined;
+    };
   };
 
   loadMessages = (wsId: string, before?: number, pageSize?: number): boolean => {

@@ -7,6 +7,8 @@ import {
   type Message,
   type MessageOrigin,
 } from "../domain/client";
+import { MediaPlayer } from "../media/MediaPlayer";
+import { playbackKind } from "../media/localMedia";
 import { AttachmentChip } from "../ui/AttachmentChip";
 import { copySelectionAsMarkdown } from "../ui/clipboard";
 import { ImageLightbox, PreviewImage } from "./ImageLightbox";
@@ -48,7 +50,7 @@ function MessageImages({ images }: { images: NonNullable<Message["images"]> }) {
             aria-label={img.name ? undefined : "Preview image"}
             onClick={() => setActive(img)}
           >
-            <PreviewImage src={img.url} alt={img.name} />
+            <PreviewImage chip src={img.url} alt={img.name} />
           </button>
         ) : (
           <img key={i} src={img.url} alt={img.name} />
@@ -72,9 +74,17 @@ export function MessageAttachments({ msg }: { msg: Message }) {
       {msg.images && msg.images.length > 0 && <MessageImages images={msg.images} />}
       {msg.kind === "user" && !!msg.files?.length && (
         <div className="attachment-chips">
-          {msg.files.map((file) => (
-            <AttachmentChip key={file.url} name={file.name} url={file.url} />
-          ))}
+          {msg.files.map(({ name, url }) => {
+            const kind = playbackKind(url);
+            return kind ? (
+              <div className="attachment-media" key={url}>
+                <MediaPlayer kind={kind} src={url} name={name} />
+                <AttachmentChip name={name} url={url} />
+              </div>
+            ) : (
+              <AttachmentChip key={url} name={name} url={url} />
+            );
+          })}
         </div>
       )}
     </>
@@ -310,7 +320,7 @@ export const MessageItem = memo(function MessageItem({
     <MessageActions
       msg={msg}
       body={prose}
-      canQuote={!isUser && segments.length > 0}
+      canQuote={isUser ? settled && !msg.localCommand && !!body.trim() : segments.length > 0}
       canAside={settled && !pending}
       pending={starting || sending}
       streaming={streaming}

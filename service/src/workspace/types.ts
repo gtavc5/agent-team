@@ -170,7 +170,12 @@ export interface WorkspaceState {
   archivedAt?: number | null;
   projectLink?: ProjectLink;
   aside?: AsideState;
-  attention?: { unread: number; lastResult?: WorkspaceInfo["lastResult"]; awaitsUser: boolean };
+  attention?: {
+    unread: number;
+    lastResult?: WorkspaceInfo["lastResult"];
+    awaitsUser: boolean;
+    hasTerminalFailure?: boolean;
+  };
 }
 
 // Mutually exclusive queue-hold / retry states for an agent.

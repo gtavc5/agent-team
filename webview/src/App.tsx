@@ -382,7 +382,7 @@ function AppShell() {
     if (activeWsId) {
       try {
         const url = new URL(location.href);
-        if (url.searchParams.has("ws") && url.searchParams.get("ws") !== activeWsId) {
+        if (url.searchParams.get("ws") !== activeWsId) {
           url.searchParams.set("ws", activeWsId);
           history.replaceState(history.state, "", url);
         }

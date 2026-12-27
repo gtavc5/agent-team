@@ -61,7 +61,6 @@ export interface ProjectHost {
   sealWorkspaceChildren?(workspace: Workspace): Promise<void>;
   // Its name or project link changed.
   workspaceChanged(workspace: Workspace): void;
-  onWorkerWaiting?(workspace: Workspace): void;
   onRecoveryExhausted?(workspace: Workspace): void;
   onRecoveredReply?(
     w: Workspace,

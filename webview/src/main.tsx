@@ -16,6 +16,15 @@ if (import.meta.env.DEV && !new URLSearchParams(location.search).has("replay")) 
   if (session?.status === 401) location.replace("./login" + location.search);
 }
 
+navigator.serviceWorker?.addEventListener("message", (event: MessageEvent<{ type?: unknown }>) => {
+  if (event.data?.type === "yaat.focus-workspace")
+    event.ports[0]?.postMessage(
+      document.visibilityState === "visible" && document.hasFocus()
+        ? new URL(location.href).searchParams.get("ws")
+        : null,
+    );
+});
+
 createRoot(document.getElementById("root")!, {
   onUncaughtError(error, info) {
     console.error(error, info.componentStack);

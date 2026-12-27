@@ -60,6 +60,7 @@ const wsTelemetry: Record<ClientWsType, WsTelemetry> = {
   ping: "excluded",
   mark_seen: "excluded",
   list_dirs: "excluded",
+  list_turns: "excluded",
   load_subagent_trace: "excluded",
   recheck_codex_auth: "excluded",
   restart_server: "excluded",

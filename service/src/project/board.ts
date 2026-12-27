@@ -451,7 +451,7 @@ export class ProjectBoard {
           !m.steering &&
           !m.triggerId &&
           !m.localCommand &&
-          !all[i + 1]?.localCommand &&
+          !(all[i + 1]?.kind === "agent" && all[i + 1].localCommand) &&
           m.id !== excludeInput &&
           !/^\/(compact|quota)(?:\s|$)/.test(m.content.trim()) &&
           (!m.from || (!lead && !unreported && m.from.role === "lead")),

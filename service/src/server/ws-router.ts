@@ -30,6 +30,7 @@ import type { WorkspaceRegistry } from "./workspace-registry";
 import type { WsClientHub } from "./ws-hub";
 
 const READ_ONLY_WS_TYPES: ReadonlySet<ClientWsType> = new Set([
+  "list_turns",
   "load_messages",
   "load_message_details",
   "load_subagent_trace",
@@ -264,6 +265,8 @@ export class WsMessageRouter {
       }
       case "recheck_codex_auth":
         return void catalog.recheckAuth(true);
+      case "list_turns":
+        return wsHub.sendJson(ws, transcript.listTurns(msg.wsId, msg.reqId));
       case "load_messages":
       case "load_message_details":
       case "load_subagent_trace": {

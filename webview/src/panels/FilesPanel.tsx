@@ -13,6 +13,8 @@ import { FileIcon } from "./FileIcon";
 import { PanelSpinner } from "./SidePanel";
 import { useFileJson, type FileResponse, type FileView } from "./fileJson";
 import { Icon } from "../ui/Icon";
+import { MediaPlayer } from "../media/MediaPlayer";
+import { playbackKind } from "../media/localMedia";
 import { CopyImageButton, ImagePreview, useImagePreview } from "./ImagePreview";
 import {
   ChangeCount,
@@ -178,7 +180,8 @@ export function FilesPanel({
   const rawUrl = (p: string) => workspaceRawUrl(wsId, p, ref.literalPath);
   const raw = rawUrl(path);
   const filename = path.split(/[\\/]/).pop() || path;
-  const image = useImagePreview(raw, !changesOn && view?.kind === "image" ? view.size : null);
+  const image = useImagePreview(!changesOn && view?.kind === "image" ? raw : undefined);
+  const media = view?.kind === "binary" && playbackKind(raw);
   const go = nav.navigate;
   const open = (p: string) => go({ path: p });
   // A note reads paths as the board does: notes/... in the project's notes,
@@ -470,13 +473,17 @@ export function FilesPanel({
           </div>
         )}
         {view?.kind === "image" && <ImagePreview preview={image} alt={path} />}
-        {view?.kind === "binary" && (
-          <div className="file-note">
-            Binary file ({formatSize(view.size)}).{" "}
-            <a href={raw} target="_blank" rel="noopener noreferrer">
-              Open raw
-            </a>
-          </div>
+        {media ? (
+          <MediaPlayer key={raw} kind={media} src={raw} name={filename} />
+        ) : (
+          view?.kind === "binary" && (
+            <div className="file-note">
+              Binary file ({formatSize(view.size)}).{" "}
+              <a href={raw} target="_blank" rel="noopener noreferrer">
+                Open raw
+              </a>
+            </div>
+          )
         )}
       </div>
     </div>

@@ -1,3 +1,6 @@
+import { asideMentions, routeMessage } from "../../../shared/mentions";
+import { defaultAsideTargetId } from "../domain/client";
+import { useServerClient } from "../state/serverContext";
 import { useLayoutEffect, useRef, useSyncExternalStore } from "react";
 import {
   ComposerDraftStore,
@@ -6,10 +9,47 @@ import {
 } from "./draftStore";
 
 export function useComposerDraftController(ctx: ComposerDraftContext): ComposerDraftStore {
+  const client = useServerClient();
+  const usesPi: NonNullable<ComposerDraftContext["usesPi"]> = (
+    wsId,
+    scope,
+    text,
+    target,
+    retry,
+  ) => {
+    const state = client.getState();
+    if (scope?.kind === "draft") {
+      const mentions = asideMentions(text, scope.picks);
+      const picks = mentions.length ? mentions.map((m) => m.agent) : scope.picks;
+      return picks.some((pick) => state.models.find((m) => m.id === pick.model)?.backend === "pi");
+    }
+    if (scope?.kind === "live") {
+      const aside = state.asides.find((a) => a.id === scope.asideId);
+      if (!aside) return false;
+      const agents = aside.agents.map((a) => ({
+        ...a,
+        presetName: aside.aside?.advisors[a.id]?.presetName,
+      }));
+      const mentions = asideMentions(text, agents);
+      const ids =
+        retry ??
+        (mentions.length
+          ? mentions.map((m) => m.agent.id)
+          : [scope.targetAgentId ?? defaultAsideTargetId(aside.messages, agents)]);
+      return agents.some((a) => a.backend === "pi" && ids.includes(a.id));
+    }
+    const agents = state.workspaces.find((ws) => ws.id === wsId)?.agents ?? [];
+    const agent =
+      agents.find((a) => a.id === target) ??
+      routeMessage(text, agents).agent ??
+      agents.find((a) => a.isDefault) ??
+      agents[0];
+    return agent?.backend === "pi";
+  };
   const storeRef = useRef<ComposerDraftStore | null>(null);
   if (!storeRef.current) storeRef.current = new ComposerDraftStore(ctx);
   const store = storeRef.current;
-  store.syncContext(ctx);
+  store.syncContext({ ...ctx, usesPi });
   useLayoutEffect(() => {
     store.presentActiveDraft();
   }, [store, ctx.workspaceId, ctx.hasComposer]);

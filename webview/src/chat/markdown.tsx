@@ -1,4 +1,6 @@
 import { imageDownloadLink } from "../ui/downloadUrl";
+import { MediaPlayer } from "../media/MediaPlayer";
+import { playbackKind } from "../media/localMedia";
 import { ImageLightbox, PreviewImage } from "./ImageLightbox";
 import {
   Fragment,
@@ -738,6 +740,10 @@ function remarkWorkerReport(prefix: string) {
 function MarkdownImage({ node: _node, src, alt, ...rest }: ComponentProps<"img"> & ExtraProps) {
   const inLink = useContext(InLink);
   const [open, setOpen] = useState(false);
+  if (!inLink && typeof src === "string") {
+    const kind = playbackKind(src);
+    if (kind) return <MediaPlayer key={src} kind={kind} src={src} name={alt || kind} />;
+  }
   const image = <PreviewImage {...rest} src={src} alt={alt} />;
   if (inLink || typeof src !== "string" || !src) return image;
   return (

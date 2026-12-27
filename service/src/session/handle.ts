@@ -148,6 +148,7 @@ export interface HostSessionHandle extends EventEmitter {
   readonly runState?: RunState;
   readonly effectiveEffort?: string | null;
   readonly backgroundTaskList?: BackgroundTask[];
+  readonly goalActive?: boolean;
   readonly nextTurnOptions?: { model?: string; effort?: string; fast?: boolean };
   readonly optionsPending?: boolean;
   readonly modelConfirmed?: boolean;
@@ -178,7 +179,6 @@ export interface HostSessionHandle extends EventEmitter {
   reload?(): Promise<void>;
   readonly routedModel?: string;
   setRoutedModel?(model: string, effort?: string): Promise<void>;
-  readonly goalActive?: boolean;
   setGoal?(goal: string | null): void;
   interrupt?(): Promise<boolean>;
   readonly interruptPending?: boolean;

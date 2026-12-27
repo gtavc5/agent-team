@@ -64,6 +64,9 @@
     }
   }
 }
+.lightbox-original {
+  margin-bottom: var(--space-2);
+}
 .lightbox-dock {
   display: flex;
   align-items: center;

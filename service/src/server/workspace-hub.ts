@@ -433,7 +433,12 @@ export class WorkspaceHub {
           for (let i = anchorIdx + 1; i < parent.messages.length; i++) {
             const m = parent.messages[i];
             if (m.kind === "system" || m.localCommand) continue;
-            if (m.kind === "user" && parent.messages[i + 1]?.localCommand) continue;
+            if (
+              m.kind === "user" &&
+              parent.messages[i + 1]?.kind === "agent" &&
+              parent.messages[i + 1].localCommand
+            )
+              continue;
             if (ACCEPTED_AFTER_ANCHOR.has(m.status)) {
               stale = true;
               break;
@@ -614,6 +619,7 @@ export class WorkspaceHub {
   private workspaceTurnIdle(workspace: Workspace): void {
     this.deps.projects().workerIdle(workspace);
     this.flushPendingLeadTools(workspace);
+    this.deps.cues.flush(workspace);
   }
 
   private agentCommands(wsId: string, agentId: string, list: CommandInfo[]): void {
@@ -672,10 +678,11 @@ export class WorkspaceHub {
       cancelWorkspaceTimers: (w) => this.deps.retries.cancelWorkspace(w),
       sealWorkspaceChildren: (w) =>
         this.deps.asideHub?.().sealChildrenOf(w.id) ?? Promise.resolve(),
-      onWorkerWaiting: (w) => this.deps.cues.waiting(w),
       onWorkersSettling: (w) => this.deps.cues.flush(w),
-      onRecoveredReply: (w, agentId, reply, direct, ids) =>
-        this.deps.cues.conclusion(w, agentId, reply, direct, ids),
+      onRecoveredReply: (w, agentId, reply, direct, ids) => {
+        this.deps.cues.conclusion(w, agentId, reply, direct, ids);
+        this.deps.cues.flush(w);
+      },
       onRecoveryExhausted: (w) => {
         if (w.leadOutage) this.deps.cues.failure(w, w.leadOutage.agentId);
       },
@@ -686,6 +693,10 @@ export class WorkspaceHub {
   }
 
   makeCallbacks(id: string): WorkspaceCallbacks {
+    const backgroundSettled = (w: Workspace) => {
+      this.deps.cues.flush(w);
+      if (w.projectLink?.role === "worker" && w.settledForReply) this.deps.projects().workerIdle(w);
+    };
     const transcriptCallbacks = this.deps.transcript.callbacks((frame) =>
       this.deps.wsHub.broadcastUI(frame),
     );
@@ -718,8 +729,11 @@ export class WorkspaceHub {
           streamAt,
         });
         const ws = this.deps.registry.root(wsId);
-        if (ws) this.deps.projects().showAwaiting(ws);
-        else {
+        if (ws) {
+          const failed = ws.hasTerminalFailure;
+          ws.hasTerminalFailure = false;
+          this.deps.projects().showAwaiting(ws, failed);
+        } else {
           const aside = this.deps.registry.aside(wsId);
           if (aside) this.touchAsideParent(aside);
         }
@@ -753,10 +767,11 @@ export class WorkspaceHub {
         if (provider && this.deps.wsHub.size > 0)
           this.deps.quotaService.refresh({ force: false, providers: [provider] });
       },
+      onBackgroundSettled: backgroundSettled,
       onAgentState: (wsId, agentId, state) => {
         this.deps.wsHub.broadcastUI({ type: "agent_state", workspaceId: wsId, agentId, state });
         const ws = this.deps.registry.root(wsId);
-        if (ws) this.deps.projects().showAwaiting(ws, true);
+        if (ws) this.deps.projects().showAwaiting(ws);
         if (ws && state === "idle") this.workspaceTurnIdle(ws);
       },
       onLeadTerminal: (w, agentId, reply, interrupted, liveTurn) => {
@@ -793,12 +808,17 @@ export class WorkspaceHub {
         this.deps.observeDeployActivity();
         this.deps.wsHub.broadcastUI({ type: "ui_dialog_request", dialog });
         const w = this.deps.registry.root(id);
-        if (w) this.deps.projects().showAwaiting(w, true);
+        if (!w) return;
+        this.deps.projects().showAwaiting(w, true);
+        this.deps.cues.waiting(w, dialog);
       },
       onUiDialogResolved: (dialog) => {
         this.deps.wsHub.broadcastUI({ type: "ui_dialog_resolved", ...dialog });
         const w = this.deps.registry.root(id);
-        if (w) this.deps.projects().showAwaiting(w);
+        if (w) {
+          this.deps.projects().showAwaiting(w, true);
+          backgroundSettled(w);
+        }
       },
       onCommandsUpdate: (agentId, commands) => this.agentCommands(id, agentId, commands),
       onSessionCapabilities: (wsId, agentId) => {

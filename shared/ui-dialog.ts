@@ -19,6 +19,10 @@ export interface UiDialogRequest {
   expiresAt: number;
 }
 
+export function isQuestionDialog(dialog: UiDialogRequest) {
+  return dialog.method === "questions";
+}
+
 export interface UiDialogAnswer {
   answers?: QuestionAnswer[];
   value?: string;

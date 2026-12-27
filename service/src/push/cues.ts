@@ -1,34 +1,11 @@
+import { conclusionText, replyPreview } from "../../../shared/reply-preview";
+import { isQuestionDialog, type UiDialogRequest } from "../../../shared/ui-dialog";
 import type { Message, TurnInput } from "../workspace/types";
 import type { Workspace } from "../workspace/workspace";
 import type { PushNotice } from "./store";
 
-export function replyPreview(text: string) {
-  const plain = text
-    .slice(0, 8192)
-    .replace(/```[\s\S]*?(?:```|$)/g, " ")
-    .replace(/!?\[([^\]]*)\]\([^)]+\)/g, "$1")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/^\s*(?:#{1,6}|>|[-*+] |\d+\. )\s*/gm, "")
-    .replace(/[*`~]|__+/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
-  const sentences = Array.from(new Intl.Segmenter("en", { granularity: "sentence" }).segment(plain))
-    .slice(0, 2)
-    .map((s) => s.segment)
-    .join("")
-    .trim();
-  // English sentence segmentation cannot reliably bound CJK punctuation or code-only snippets;
-  // fall back to a generic cue rather than pushing mangled or oversized payload text.
-  if (
-    !/\p{L}/u.test(sentences) ||
-    /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(sentences)
-  )
-    return "Lead replied";
-  const chars = Array.from(sentences);
-  return chars.length > 180 ? `${chars.slice(0, 179).join("").trimEnd()}…` : sentences;
-}
-
-// These callbacks are live transitions, not observers of workspace snapshots.
+// Capture a live conclusion at the terminal event; only the ensuing idle
+// transition (or the last worker settling) may release it.
 export class PushCues {
   private notified = new WeakSet<TurnInput>();
   private pending = new WeakMap<
@@ -41,15 +18,24 @@ export class PushCues {
     private eligible: (w: Workspace) => boolean,
     private finalState: (w: Workspace, ids: string[]) => "none" | "busy" | "ready",
     private emit: (notice: PushNotice) => void,
+    private projectName: (id: string) => string | undefined,
   ) {}
 
   private active(w: Workspace): boolean {
     return this.eligible(w) && !w.isArchived;
   }
 
-  waiting(w: Workspace) {
-    if (this.active(w) && w.projectLink?.role === "worker")
-      this.emit({ wsId: w.id, trigger: "yourTurn", body: "Waiting for your reply" });
+  private send(w: Workspace, agentId: string, trigger: PushNotice["trigger"], body: string) {
+    const project = w.projectLink && this.projectName(w.projectLink.projectId);
+    const sender = w.agents.get(agentId)?.info.name ?? w.name;
+    const title = `${(project || w.name).slice(0, 80)} / ${sender.slice(0, 80)}`;
+    this.emit({ wsId: w.id, title, trigger, body });
+  }
+
+  waiting(w: Workspace, dialog: UiDialogRequest) {
+    if (!this.active(w) || !isQuestionDialog(dialog)) return;
+    const question = dialog.questions?.[0]?.question || dialog.title;
+    this.send(w, dialog.agentId, "yourTurn", replyPreview(question, "Question"));
   }
 
   failure(w: Workspace, agentId: string) {
@@ -60,14 +46,13 @@ export class PushCues {
       if (outage.phase !== "held" || this.failedOutages.has(outage)) return;
       this.failedOutages.add(outage);
     }
-    this.emit({ wsId: w.id, trigger: "failed", body: "Run failed — needs attention" });
+    w.hasTerminalFailure = true;
+    this.send(w, agentId, "failed", "Run failed — needs attention");
   }
 
   terminal(w: Workspace, agentId: string, reply: Message, interrupted: boolean) {
-    const agent = w.agents.get(agentId);
-    const input = agent?.turns.input;
+    const input = w.agentInput(agentId);
     if (
-      !agent ||
       !this.active(w) ||
       interrupted ||
       w.isRetryPending(agentId) ||
@@ -75,17 +60,9 @@ export class PushCues {
       (w.leadOutage?.agentId === agentId && w.leadOutage.phase !== "held")
     )
       return;
-    if (reply.status === "error") {
-      this.failure(w, agentId);
-      return;
-    }
-    if (
-      reply.status !== "done" ||
-      w.projectLink?.role !== "lead" ||
-      !input ||
-      this.notified.has(input)
-    )
-      return;
+    if (reply.status === "error") return this.failure(w, agentId);
+    if (reply.status !== "done" || !input || input.recovery || w.aside) return;
+    if (w.projectLink?.role === "worker" && !w.projectLink.unreported) return;
     const msg = w.findMessage(input.id);
     if (msg?.kind !== "user" || msg.localCommand || (msg.from && msg.from.role !== "worker"))
       return;
@@ -95,45 +72,37 @@ export class PushCues {
   conclusion(w: Workspace, agentId: string, reply: Message, direct: boolean, ids: string[]) {
     const turn = w.agentInput(agentId);
     if (!turn || turn.stopped || !this.active(w) || this.notified.has(turn)) return;
-    // Slice past the last tool/subagent offset so intermediate preamble before a dispatch tool call
-    // is not mistaken for a final user-facing conclusion.
-    const tools =
-      reply.events?.filter((e) => ["tool_use", "tool_result", "subagent_start"].includes(e.kind)) ??
-      [];
-    const text = reply.content
-      .slice(tools.reduce((n, e) => Math.max(n, e.contentOffset ?? 0), 0))
-      .trim();
-    if (tools.length && !text) return;
-    const body = replyPreview(text);
+    const text = conclusionText(reply);
     this.pending.delete(w);
-    if (!direct) {
-      // A fast Lead can wrap up before finish_task has returned to the reporting worker.
-      this.pending.set(w, { agentId, turn, ids, body });
-      this.flush(w);
-      return;
-    }
-    this.notified.add(turn);
-    this.emit({ wsId: w.id, trigger: "reply", body });
+    if (!text) return;
+    this.pending.set(w, {
+      agentId,
+      turn,
+      ids: direct ? [] : ids,
+      body: replyPreview(text),
+    });
   }
 
   flush(w: Workspace) {
     const pending = this.pending.get(w);
     if (!pending) return;
     const { agentId, turn, ids, body } = pending;
-    this.pending.delete(w);
     if (
       !this.active(w) ||
-      w.projectLink?.role !== "lead" ||
       w.agentInput(agentId) !== turn ||
       turn.stopped ||
       this.notified.has(turn)
-    )
+    ) {
+      this.pending.delete(w);
       return;
-    const state = this.finalState(w, ids);
-    if (state === "busy") this.pending.set(w, pending);
+    }
+    if (!w.settledForReply) return;
+    const state = w.projectLink?.role === "lead" ? this.finalState(w, ids) : "ready";
+    if (state === "busy") return;
+    this.pending.delete(w);
     if (state === "ready") {
       this.notified.add(turn);
-      this.emit({ wsId: w.id, trigger: "reply", body });
+      this.send(w, agentId, "reply", body);
     }
   }
 }

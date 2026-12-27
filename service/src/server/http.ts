@@ -11,6 +11,8 @@ import * as os from "os";
 import type * as http from "http";
 import * as path from "path";
 import { pipeline } from "stream";
+import { pipeline as streamTo } from "node:stream/promises";
+import { MediaPreviewCache } from "./http/media-preview";
 import { Assets, MIME, notFound } from "./http/assets";
 import {
   Previews,
@@ -60,6 +62,31 @@ function contentDisposition(disposition: Disposition, filename: string): string 
   return `${disposition}; filename="${fallback}"; filename*=UTF-8''${encoded}`;
 }
 
+const AV_MIME: Record<string, string> = {
+  ".mp4": "video/mp4",
+  ".m4v": "video/mp4",
+  ".mov": "video/quicktime",
+  ".webm": "video/webm",
+  ".ogv": "video/ogg",
+  ".mkv": "video/x-matroska",
+  ".mp3": "audio/mpeg",
+  ".m4a": "audio/mp4",
+  ".aac": "audio/aac",
+  ".wav": "audio/wav",
+  ".ogg": "audio/ogg",
+  ".oga": "audio/ogg",
+  ".opus": "audio/ogg",
+  ".flac": "audio/flac",
+};
+
+function byteRange(range: string, size: number) {
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(range);
+  if (!match || (!match[1] && !match[2])) return null;
+  const start = match[1] ? Number(match[1]) : Math.max(0, size - Number(match[2]));
+  const end = match[1] && match[2] ? Math.min(size - 1, Number(match[2])) : size - 1;
+  return start <= end ? { start, end } : null;
+}
+
 const UPLOAD_LIMIT = 50 * 1024 * 1024;
 const SNAPSHOT_LIMIT = 8 * 1024 * 1024;
 const FILE_UPLOAD_PREFIX = "file-";
@@ -88,6 +115,8 @@ interface HttpOptions {
 
 // HTTP routes and the shared session boundary for WebSocket upgrades.
 export class HttpHandler {
+  private readonly mediaPreviews = new MediaPreviewCache();
+  private readonly fileTags = new Map<string, string>();
   private readonly assets: Assets;
   private readonly htmlPreviews: HtmlPreviews;
   private readonly push: PushStore;
@@ -360,7 +389,10 @@ export class HttpHandler {
       if (req.method === "POST" && pathname === "/debug/snapshot")
         return void this.handleSnapshot(req, res, url.searchParams.get("absolute") === "1");
 
-      if (req.method === "GET" && (pathname === "/api/file" || pathname === "/api/file/raw"))
+      if (
+        (req.method === "GET" && pathname === "/api/file") ||
+        ((req.method === "GET" || req.method === "HEAD") && pathname === "/api/file/raw")
+      )
         return this.handleFile(url, pathname === "/api/file/raw", res);
 
       if (req.method === "GET" && (pathname === "/api/diff" || pathname === "/api/diff/file"))
@@ -397,26 +429,19 @@ export class HttpHandler {
       if (!/^\/uploads\/[\w-][\w.-]*$/.test(requestPath)) return notFound(res);
       const target = path.join(this.options.uploadsDir, pathname.slice("/uploads/".length));
       if (!fs.lstatSync(target, { throwIfNoEntry: false })?.isFile()) return notFound(res);
+      if (req.method !== "GET" && req.method !== "HEAD") return notFound(res);
       const ext = path.extname(target).toLowerCase();
-      const attachment =
-        path.basename(fs.realpathSync.native(target)).startsWith(FILE_UPLOAD_PREFIX) ||
-        !ALLOWED_UPLOAD_EXTS.has(ext);
-      res.setHeader(
-        "Content-Type",
-        attachment ? "application/octet-stream" : (MIME[ext] ?? "application/octet-stream"),
-      );
-      if (attachment || url.searchParams.get("download") === "1") {
-        const name = sanitizeFilename(url.searchParams.get("name") ?? "");
-        res.setHeader(
-          "Content-Disposition",
-          contentDisposition("attachment", name || path.basename(target)),
-        );
-        res.setHeader("Cache-Control", "no-store");
-      } else res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
-      // Uploads are user-controlled even when their ext is a raster image.
-      res.setHeader("Content-Security-Policy", "sandbox");
-      res.setHeader("X-Content-Type-Options", "nosniff");
-      pipeline(fs.createReadStream(target), res, () => {});
+      const raster =
+        ALLOWED_UPLOAD_EXTS.has(ext) &&
+        !path.basename(fs.realpathSync.native(target)).startsWith(FILE_UPLOAD_PREFIX);
+      const download = url.searchParams.get("download") === "1" || (!raster && !AV_MIME[ext]);
+      await this.sendRegularFile(target, res, {
+        upload: true,
+        type: raster ? MIME[ext] : download ? "application/octet-stream" : AV_MIME[ext],
+        disposition: download ? "attachment" : raster ? undefined : "inline",
+        name: sanitizeFilename(url.searchParams.get("name") ?? "") || path.basename(target),
+        preview: url.searchParams.get("preview"),
+      });
     } catch (e) {
       if (res.destroyed || res.writableEnded) return;
       if (res.headersSent) {
@@ -502,7 +527,7 @@ export class HttpHandler {
         res.setHeader("X-Content-Type-Options", "nosniff");
         res.setHeader("Content-Security-Policy", "sandbox");
         res.setHeader("ETag", `W/${tag}`);
-        if (avatarNotModified(req, tag)) res.statusCode = 304;
+        if (notModified(req, tag)) res.statusCode = 304;
         if (res.statusCode === 304 || req.method === "HEAD") {
           res.end();
           return;
@@ -524,22 +549,18 @@ export class HttpHandler {
   // and only its notes and repository are read.
   private handleFile(url: URL, raw: boolean, res: http.ServerResponse): void {
     const input = url.searchParams.get("path") ?? "";
-    const disposition = raw
-      ? url.searchParams.get("download") === "1"
-        ? "attachment"
-        : "inline"
-      : null;
+    const rawParams = raw ? url.searchParams : null;
     const literalPath = url.searchParams.get("literal") === "1";
     const project = url.searchParams.get("project");
     if (project === null) {
       const found = this.workspacePath(url.searchParams.get("ws") ?? "", input, literalPath);
-      return this.sendFile(found.abs, disposition, res, undefined, found.ref);
+      return this.sendFile(found.abs, rawParams, res, undefined, found.ref);
     }
     this.projectPath(project, input).then(
       (found) =>
         "status" in found
           ? json(res, found.status, { error: found.error })
-          : this.sendFile(found.abs, disposition, res, found.candidates, found.ref),
+          : this.sendFile(found.abs, rawParams, res, found.candidates, found.ref),
       (e: unknown) => json(res, 500, { error: errorMessage(e) }),
     );
   }
@@ -576,7 +597,7 @@ export class HttpHandler {
   // for a shorthand), and `candidates`, what a path not there may mean.
   private sendFile(
     abs: string,
-    disposition: Disposition | null,
+    rawParams: URLSearchParams | null,
     res: http.ServerResponse,
     candidates?: string[],
     ref?: string,
@@ -599,7 +620,20 @@ export class HttpHandler {
         JSON.stringify({ error, path: abs, ...(status === 404 && candidates && { candidates }) }),
       );
     };
-    if (disposition) return this.sendRaw(abs, disposition, res, fail);
+    if (rawParams) {
+      const ext = path.extname(abs).trim().toLowerCase();
+      void this.sendRegularFile(abs, res, {
+        type: AV_MIME[ext] ?? MIME[ext] ?? "application/octet-stream",
+        disposition: rawParams.get("download") === "1" ? "attachment" : "inline",
+        name: path.basename(abs),
+        preview: rawParams.get("preview"),
+      }).catch((e) => {
+        if (res.destroyed) return;
+        if (res.headersSent) res.destroy();
+        else fail(e);
+      });
+      return;
+    }
     readFileView(abs).then((view) => {
       res.setHeader("Content-Type", "application/json; charset=utf-8");
       res.setHeader("Cache-Control", "no-store");
@@ -662,32 +696,101 @@ export class HttpHandler {
     );
   }
 
-  // Headers go out only once the file is open, so an unreadable file is
-  // still an error response; a cancelled download closes the file.
-  private sendRaw(
+  private async sendRegularFile(
     abs: string,
-    disposition: Disposition,
     res: http.ServerResponse,
-    fail: (e: unknown) => void,
-  ): void {
-    fs.promises.stat(abs).then((stat) => {
-      if (!stat.isFile()) return fail(new NotRegularFile());
-      const stream = fs.createReadStream(abs);
-      stream.once("error", (e) => {
-        if (!res.headersSent) fail(e);
-      });
-      stream.once("open", () => {
-        const ext = path.extname(abs).trim().toLowerCase();
-        res.setHeader("Content-Type", MIME[ext] ?? "application/octet-stream");
-        // A previewed .html/.svg must not run script on the app's origin; a
-        // sandboxed PDF would not render at all.
-        if (ext !== ".pdf") res.setHeader("Content-Security-Policy", "sandbox");
-        res.setHeader("X-Content-Type-Options", "nosniff");
-        res.setHeader("Cache-Control", "no-store");
-        res.setHeader("Content-Disposition", contentDisposition(disposition, path.basename(abs)));
-        pipeline(stream, res, () => {});
-      });
-    }, fail);
+    options: {
+      type: string;
+      disposition?: Disposition;
+      name: string;
+      preview: string | null;
+      upload?: boolean;
+    },
+  ) {
+    const { req } = res;
+    const { type, disposition, name, preview, upload } = options;
+    if (!upload && !(await fs.promises.stat(abs)).isFile()) throw new NotRegularFile();
+    const flags =
+      fs.constants.O_RDONLY |
+      (fs.constants.O_NONBLOCK ?? 0) |
+      (upload ? (fs.constants.O_NOFOLLOW ?? 0) : 0);
+    const file = await fs.promises.open(abs, flags);
+    try {
+      const stat = await file.stat({ bigint: true });
+      if (!stat.isFile()) throw new NotRegularFile();
+      let size = Number(stat.size);
+      // Reuse the content digest across seeks, not a size/mtime validator. Read and
+      // stream the same open descriptor even if the pathname is replaced mid-request.
+      const key = `${abs}:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+      let tag = this.fileTags.get(key);
+      if (!tag) {
+        const hash = crypto.createHash("sha256");
+        const buffer = Buffer.allocUnsafe(Math.min(size, 256 * 1024));
+        for (let pos = 0; pos < size;) {
+          if (res.destroyed) return;
+          const { bytesRead } = await file.read(
+            buffer,
+            0,
+            Math.min(buffer.length, size - pos),
+            pos,
+          );
+          if (!bytesRead) throw new Error("File changed during read");
+          hash.update(buffer.subarray(0, bytesRead));
+          pos += bytesRead;
+        }
+        tag = `"${hash.digest("hex")}"`;
+        if (this.fileTags.size >= 128) this.fileTags.delete(this.fileTags.keys().next().value!);
+        this.fileTags.set(key, tag);
+      }
+      const image =
+        preview && disposition !== "attachment"
+          ? await this.mediaPreviews.get(file, size, tag, type, preview)
+          : null;
+      if (res.destroyed) return;
+      if (image) {
+        size = image.length;
+        tag = `"${crypto.hash("sha256", image)}"`;
+      }
+      res.setHeader("Content-Type", image ? "image/webp" : type);
+      // Only raw PDFs need an unsandboxed viewer. Never allow uploaded content to run scripts.
+      if (upload || type !== "application/pdf") res.setHeader("Content-Security-Policy", "sandbox");
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      res.setHeader(
+        "Cache-Control",
+        upload && !disposition && (!preview || image)
+          ? "public, max-age=31536000, immutable"
+          : "no-store",
+      );
+      if (disposition) res.setHeader("Content-Disposition", contentDisposition(disposition, name));
+      res.setHeader("Accept-Ranges", "bytes");
+      res.setHeader("ETag", tag);
+      if (notModified(req, tag)) {
+        res.statusCode = 304;
+        res.end();
+        return;
+      }
+      const { range, "if-range": validator } = req.headers;
+      let start = 0,
+        end = size - 1;
+      if (range !== undefined && (validator === undefined || validator === tag)) {
+        const part = byteRange(range, size);
+        if (!part) {
+          res.statusCode = 416;
+          res.setHeader("Content-Range", `bytes */${size}`);
+          res.end();
+          return;
+        }
+        ({ start, end } = part);
+        res.statusCode = 206;
+        res.setHeader("Content-Range", `bytes ${start}-${end}/${size}`);
+      }
+      res.setHeader("Content-Length", end - start + 1);
+      if (req.method === "HEAD" || !size) res.end();
+      else if (image) res.end(image.subarray(start, end + 1));
+      else await streamTo(file.createReadStream({ start, end }), res);
+    } finally {
+      await file.close();
+    }
   }
 
   private async handleUpload(
@@ -814,7 +917,7 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function avatarNotModified(req: http.IncomingMessage, tag: string): boolean {
+function notModified(req: http.IncomingMessage, tag: string): boolean {
   if (req.method !== "GET" && req.method !== "HEAD") return false;
   const match = req.headers["if-none-match"];
   if (match === undefined) return false;

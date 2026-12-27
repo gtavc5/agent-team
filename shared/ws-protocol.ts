@@ -41,6 +41,7 @@ export type ClientWsMessage =
   | { type: "ping" }
   | { type: "refresh_quota"; force?: boolean; providers?: string[] }
   | { type: "recheck_codex_auth" }
+  | { type: "list_turns"; wsId: string; reqId: string }
   | { type: "load_messages"; workspaceId: string; before?: number | null; limit?: number }
   | { type: "load_message_details"; workspaceId: string; messageId: string }
   | ({ type: "load_subagent_trace"; requestId: number } & TraceTarget & TraceWindow)
@@ -167,6 +168,7 @@ const CLIENT_WS_TYPE_LIST: readonly ClientWsType[] = [
   "ping",
   "refresh_quota",
   "recheck_codex_auth",
+  "list_turns",
   "load_messages",
   "load_message_details",
   "load_subagent_trace",
@@ -216,6 +218,18 @@ export interface InitConfigPayload {
   presets?: AgentPreset[];
   user?: UserProfile;
   telemetryEnabled?: boolean;
+}
+
+export interface TurnDescriptor {
+  inputId: string;
+  replyId?: string;
+  timestamp: number;
+  senderName?: string;
+  senderRole?: "user" | "worker" | "lead";
+  userPreview: string;
+  agentPreview?: string;
+  agentId?: string;
+  hasAside?: boolean;
 }
 
 export interface WorkspaceMessagesFrame {
@@ -272,7 +286,7 @@ export interface InitFrame {
 export type ServerWsMessage =
   | InitFrame
   | { type: "telemetry_config"; telemetryEnabled: boolean }
-  | { type: "workspace_updated"; workspace: WireWorkspaceInfo }
+  | { type: "workspace_updated"; workspace: WireWorkspaceInfo; attentionTitle?: string }
   | {
       type: "workspace_attention";
       workspaceId: string;
@@ -285,6 +299,7 @@ export type ServerWsMessage =
   | { type: "workspace_archived"; workspaceId: string; archivedAt: number }
   | { type: "workspace_unarchived"; workspaceId: string }
   | { type: "workspace_git_update"; workspaceId: string; git: GitInfo | null; pr: PrInfo | null }
+  | { type: "turns_list"; wsId: string; reqId: string; turns: TurnDescriptor[] }
   | WorkspaceMessagesFrame
   | { type: "aside_created"; aside: WireWorkspaceInfo }
   | ({ type: "aside_result"; requestId: string } & AsideResult)
@@ -377,6 +392,7 @@ const SERVER_WS_TYPE_LIST: readonly ServerWsType[] = [
   "workspace_archived",
   "workspace_unarchived",
   "workspace_git_update",
+  "turns_list",
   "workspace_messages",
   "aside_created",
   "aside_result",
@@ -443,6 +459,12 @@ export function isServerWsMessage(value: unknown): value is ServerWsMessage {
       return typeof value.workspaceId === "string";
     case "workspace_archived":
       return typeof value.workspaceId === "string" && typeof value.archivedAt === "number";
+    case "turns_list":
+      return (
+        typeof value.wsId === "string" &&
+        typeof value.reqId === "string" &&
+        Array.isArray(value.turns)
+      );
     case "workspace_messages":
       return typeof value.workspaceId === "string" && Array.isArray(value.messages);
     case "aside_created":
@@ -666,6 +688,11 @@ export function parseClientWsMessage(raw: Record<string, unknown>): ParseClientW
         },
       };
     }
+
+    case "list_turns":
+      return typeof raw.wsId === "string" && typeof raw.reqId === "string"
+        ? { ok: true, message: { type, wsId: raw.wsId, reqId: raw.reqId } }
+        : { ok: false, error: "Invalid list_turns payload" };
 
     case "load_messages": {
       if (typeof raw.workspaceId !== "string") {

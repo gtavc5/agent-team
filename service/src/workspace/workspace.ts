@@ -1,3 +1,5 @@
+import { conclusionText } from "../../../shared/reply-preview";
+import { isQuestionDialog } from "../../../shared/ui-dialog";
 import { routeMessage } from "../../../shared/mentions";
 import { clampGeminiEffort } from "../quota/gemini-pools";
 import { sharedGeminiSlug, splitAcpEffortModel } from "../../../shared/models";
@@ -187,6 +189,7 @@ export interface WorkspaceCallbacks extends DispatchCallbacks {
   onLeadStop?: (workspace: Workspace, agentId?: string) => void;
   onAgentBusy?: (wsId: string, agentId: string, streamAt: number) => void;
   onAgentIdle?: (wsId: string, agentId: string) => void;
+  onBackgroundSettled?: (w: Workspace) => void;
   prepareManualInput?: (
     workspace: Workspace,
     agentId: string,
@@ -233,6 +236,7 @@ export class Workspace {
     "turnCount" | "latestPreview" | "lastReplyByAdvisor" | "lastReplyByModel"
   >;
   unseen = 0;
+  hasTerminalFailure = false;
   lastResult: WorkspaceInfo["lastResult"];
   // Last projected wait state, persisted so reconnecting does not re-mark it unread.
   projectedAwaitsUser = false;
@@ -337,6 +341,15 @@ export class Workspace {
     return true;
   }
 
+  // Goal continuations can span an idle gap between two native turns.
+  get settledForReply(): boolean {
+    if (this.hasPendingDialogs || this.leadOutage || !this.isQuiet) return false;
+    for (const { session, live } of this.agents.values()) {
+      if (live.currentMsg || session.goalActive || session.backgroundTaskList?.length) return false;
+    }
+    return true;
+  }
+
   // Classifies why a staged service cutover must wait on this workspace.
   get deployBusyReason(): string | undefined {
     if (this.disposed) return undefined;
@@ -432,7 +445,8 @@ export class Workspace {
           m.kind === "user" &&
           m.status !== "queued" &&
           !m.content.trimStart().startsWith("/") &&
-          !this.messages[idx + 1]?.localCommand
+          !m.localCommand &&
+          !(this.messages[idx + 1]?.kind === "agent" && this.messages[idx + 1].localCommand)
         );
       };
       let i = this.messages.length - 1;
@@ -978,7 +992,7 @@ export class Workspace {
         if (event.interrupted && entry.turns.input) entry.turns.input.stopped ??= "user";
         if (entry.live.currentMsg) {
           const currentMsg = entry.live.currentMsg;
-          if (!event.interrupted && (concludingText(currentMsg) || entry.turns.input?.finished)) {
+          if (!event.interrupted && (conclusionText(currentMsg) || entry.turns.input?.finished)) {
             const handedOff =
               this.projectLink?.role === "worker" &&
               !this.projectLink.unreported &&
@@ -1302,8 +1316,12 @@ export class Workspace {
       this.cb?.onRateLimit?.(this.id, agentId, info);
     });
     session.on("deploy_activity", () => this.cb?.onDeployActivity?.());
+    session.on("goalState", (active: boolean) => {
+      if (!active) this.cb?.onBackgroundSettled?.(this);
+    });
     session.on("backgroundTasks", () => {
       if (session.runState === "waiting") this.cb?.onDeployActivity?.();
+      else if (!session.backgroundTaskList?.length) this.cb?.onBackgroundSettled?.(this);
       this.cb?.onSaveNow?.();
       updateAgent(true);
     });
@@ -1523,6 +1541,7 @@ export class Workspace {
     }
     if (cmdResult !== null) {
       const userMsg = makeUserMessage(content, "done");
+      userMsg.localCommand = true;
       this.pushMessage(userMsg);
 
       const agentMsg = this.makeAgentMsg(agent.info.id);
@@ -2167,6 +2186,8 @@ export class Workspace {
       ...(aside && { aside }),
       unread: this.unseen,
       lastResult: this.lastResult,
+      hasPendingQuestions: this.getPendingDialogs().some(isQuestionDialog),
+      hasTerminalFailure: this.hasTerminalFailure,
       queued: this.hasQueuedInput,
     };
   }
@@ -2231,6 +2252,7 @@ export class Workspace {
         unread: this.unseen,
         lastResult: this.lastResult,
         awaitsUser: this.projectedAwaitsUser,
+        ...(this.hasTerminalFailure && { hasTerminalFailure: true }),
       },
     });
   }
@@ -2261,6 +2283,7 @@ export class Workspace {
     // Old unread counts included input, placeholders, and system messages.
     ws.unseen = state.attention?.unread ?? 0;
     ws.lastResult = state.attention?.lastResult;
+    ws.hasTerminalFailure = state.attention?.hasTerminalFailure ?? false;
     ws.projectedAwaitsUser = state.attention?.awaitsUser ?? false;
     // No messages: the history could not be read, and a save must not
     // write an empty one over it.
@@ -2404,17 +2427,6 @@ function restoreMessage(
 function answered(msg: Message, content = msg.content): boolean {
   const output = ["thinking", "tool_use", "subagent_start"];
   return !!content.trim() || !!msg.events?.some((e) => output.includes(e.kind));
-}
-
-// A plan or preamble before the last tool call is not the turn's conclusion.
-function concludingText(msg: Message): boolean {
-  let after = 0;
-  for (const e of msg.events ?? []) {
-    if (e.kind === "tool_use" || e.kind === "tool_result" || e.kind === "subagent_start") {
-      after = Math.max(after, e.contentOffset ?? 0);
-    }
-  }
-  return !!msg.content.slice(after).trim();
 }
 
 // A turn the user stopped keeps what it said, marked both structurally and visibly.

@@ -1,3 +1,5 @@
+import { agentPreview, userPreview } from "../../../shared/reply-preview";
+import { transcriptTurns } from "../../../shared/turns";
 import { parseQueryClauses } from "../../../shared/search-query";
 import {
   summarizeHistoryPage,
@@ -11,6 +13,7 @@ import type {
   ClientWsMessage,
   MessageDoneFrame,
   ServerWsMessage,
+  TurnDescriptor,
   WorkspaceMessagesFrame,
 } from "../../../shared/ws-protocol";
 import type { HistoryResidency } from "../workspace/history-residency";
@@ -153,6 +156,39 @@ export class TranscriptWire {
         this.residency.schedule(args[0]);
       },
     };
+  }
+
+  listTurns(wsId: string, reqId: string): ServerWsMessage {
+    // load_messages has already established residency. Never wake an evicted archive.
+    const workspace = this.registry.root(wsId);
+    const { inputs, replies } = transcriptTurns(
+      workspace?.messagesLoaded ? workspace.getMessages() : [],
+    );
+    const anchors = new Set(
+      this.registry.childrenOf(wsId).map((child) => child.aside?.anchorMessageId),
+    );
+    const turns = inputs.map((input): TurnDescriptor => {
+      const reply = replies.get(input.id);
+      const from = input.from;
+      return {
+        inputId: input.id,
+        timestamp: input.timestamp,
+        senderName: from?.name,
+        senderRole: !from
+          ? "user"
+          : from.role === "peer"
+            ? "lead"
+            : from.role === "panel"
+              ? undefined
+              : from.role,
+        userPreview: userPreview(input),
+        replyId: reply?.id,
+        agentId: reply?.agentId ?? undefined,
+        agentPreview: reply && agentPreview(reply),
+        hasAside: anchors.has(input.id) || (!!reply && anchors.has(reply.id)),
+      };
+    });
+    return { type: "turns_list", wsId, reqId, turns };
   }
 
   reply(msg: TranscriptRequest, workspace: Workspace | undefined): ServerWsMessage | undefined {

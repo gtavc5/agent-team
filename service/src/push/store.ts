@@ -19,6 +19,7 @@ import {
 
 export interface PushNotice {
   wsId?: string;
+  title?: string;
   trigger: "yourTurn" | "failed" | "reply" | "test";
   body: string;
   test?: true;

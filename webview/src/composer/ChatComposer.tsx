@@ -833,9 +833,12 @@ export const ChatComposer = memo(function ChatComposer({
       {draftTarget && attachments.length > 0 && (
         <div className="image-preview-strip">
           {attachments.map((attachment, index) => {
-            const name = attachment.uploaded?.name ?? attachment.file?.name ?? "";
+            const name =
+              attachment.kind === "image"
+                ? attachment.name
+                : (attachment.uploaded?.name ?? attachment.file?.name ?? "");
             return attachment.kind === "image" ? (
-              <div key={attachment.preview} className="image-preview-item">
+              <div key={`${index}:${attachment.preview}`} className="image-preview-item">
                 <img src={attachment.preview} alt={name} />
                 <button
                   type="button"

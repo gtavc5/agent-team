@@ -133,10 +133,20 @@ export class Server {
         (!w.projectLink || this.projects.get(w.projectLink.projectId)?.archivedAt == null),
       (w, ids) => this.projects.finalReportState(w, ids),
       (notice) => {
+        const w = notice.wsId && this.registry.any(notice.wsId);
+        if (w) {
+          if (notice.trigger === "failed") this.residency.schedule(w.id);
+          this.wsHub.broadcastUI({
+            type: "workspace_updated",
+            workspace: this.workspaceHub.listInfo(w),
+            attentionTitle: notice.title,
+          });
+        }
         void this.push
           .broadcast(notice)
           .catch(() => console.warn("[push] Notification delivery unavailable"));
       },
+      (id) => this.projects.get(id)?.name,
     );
     this.schedules = new ScheduleStore(baseDir, {
       onWake: (id) => {
