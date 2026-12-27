@@ -1,3 +1,4 @@
+import { Toast } from "../ui/Toast";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import type { SystemStatus } from "../domain/client";
 import { formatBytes } from "../ui/format";
@@ -337,15 +338,21 @@ export function SidebarDebug({
           <Icon name="camera" />
         </button>
         {status && (
-          <span
+          <div
+            className="sidebar-debug-status"
             key={status.source}
-            className={`sidebar-debug-status${status.tone ? ` sidebar-debug-status-${status.tone}` : ""}`}
             role="status"
             title={status.source === "push" ? status.text : undefined}
             aria-live={status.source === "snapshot" ? "polite" : undefined}
           >
-            {status.text}
-          </span>
+            <Toast
+              role="presentation"
+              title={status.text}
+              tone={
+                status.tone === "saved" ? "success" : status.tone === "error" ? "error" : "info"
+              }
+            />
+          </div>
         )}
       </SidebarDisclosure>
       {children}

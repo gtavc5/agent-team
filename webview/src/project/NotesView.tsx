@@ -12,6 +12,7 @@ import { type DocumentNavigation } from "../documents/useDocumentNavigation";
 import type { ReaderTarget } from "../domain/documentTypes";
 import { WIN_DRIVE } from "../ui/fileRef";
 import { useFileJson, type FileView } from "../panels/fileJson";
+import { FileActions } from "../panels/FileActions";
 import { FileIcon } from "../panels/FileIcon";
 import { Icon } from "../ui/Icon";
 import { MediaPlayer } from "../media/MediaPlayer";
@@ -230,21 +231,23 @@ export function FilePreview({
           <bdi>{file.path}</bdi>
         </span>
         <div className="fp-actions">
-          <ReaderActions nav={nav} path={view?.kind === "text" ? view.path : undefined} />
-          {view && view.kind !== "dir" && (
-            <div className="fp-group">
-              {view.kind === "image" && <CopyImageButton key={raw} raw={raw} preview={image} />}
-              <a
-                className="fp-btn icon-btn"
-                href={raw + "&download=1"}
-                download={name}
-                title="Download"
-                aria-label="Download"
-              >
-                <Icon name="download" />
-              </a>
-            </div>
-          )}
+          <FileActions>
+            <ReaderActions nav={nav} path={view?.kind === "text" ? view.path : undefined} />
+            {view && view.kind !== "dir" && (
+              <div className="fp-group">
+                {view.kind === "image" && <CopyImageButton key={raw} raw={raw} preview={image} />}
+                <a
+                  className="fp-btn icon-btn"
+                  href={raw + "&download=1"}
+                  download={name}
+                  title="Download"
+                  aria-label="Download"
+                >
+                  <Icon name="download" />
+                </a>
+              </div>
+            )}
+          </FileActions>
           <button
             type="button"
             className="fp-btn icon-btn bn-close"

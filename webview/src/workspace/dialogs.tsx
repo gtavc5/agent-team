@@ -1,11 +1,11 @@
-import { useState, useRef, useEffect, useMemo, useId } from "react";
+import { useState, useRef, useEffect, useMemo, useId, type CSSProperties } from "react";
 import { catalogMatch, splitAcpEffortModel } from "../../../shared/models";
 import type { TelemetryAction, TelemetryConfirmation } from "../../../shared/telemetry";
 import { recordTelemetry } from "../ui/telemetry";
 import { EffortSelect, effortOf } from "./EffortSelect";
 import { ModelSelect } from "./ModelSelect";
 import type { AgentPreset, CodexAuthState, ModelOption, HostInfo } from "../domain/client";
-import { isImageAvatar } from "./avatar";
+import { Avatar } from "./avatar";
 import { DialogFrame } from "./DialogFrame";
 import { copyText } from "../ui/clipboard";
 
@@ -126,6 +126,7 @@ function defaultAddSelection(
 }
 
 export function AddAgentDialog({
+  newChat = false,
   presets,
   models,
   codexAuth,
@@ -134,6 +135,7 @@ export function AddAgentDialog({
   onClose,
   onAdd,
 }: {
+  newChat?: boolean;
   presets: AgentPreset[];
   models: ModelOption[];
   codexAuth?: CodexAuthState | null;
@@ -188,18 +190,20 @@ export function AddAgentDialog({
   const [customName, setCustomName] = useState("");
 
   const preset = presets[selectedPreset];
+  const effortOptions = effortOf(selectableModels, model);
   const finalName = customName || preset?.name || "Agent";
-  const cancel = cancelAddDialog("dialog.add_agent", onClose);
+  const cancel = newChat ? onClose : cancelAddDialog("dialog.add_agent", onClose);
 
   return (
     <DialogFrame
-      title="Add Agent"
+      className="agent-dialog"
+      title={newChat ? "New chat" : "Add Agent"}
       onClose={cancel}
       suspended={suspended}
       onSubmit={(event) => {
         event.preventDefault();
         if (!model) return;
-        recordTelemetry("dialog.add_agent", "confirm");
+        if (!newChat) recordTelemetry("dialog.add_agent", "confirm");
         onAdd(
           finalName,
           model,
@@ -210,7 +214,12 @@ export function AddAgentDialog({
         onClose();
       }}
     >
-      <div className="preset-grid" role="group" aria-label="Agent presets">
+      <div
+        className="preset-list"
+        role="group"
+        aria-label="Agent presets"
+        style={{ "--preset-index": selectedPreset } as CSSProperties}
+      >
         {presets.map((p, i) => (
           <button
             key={p.name}
@@ -227,74 +236,60 @@ export function AddAgentDialog({
               setCustomName("");
             }}
           >
-            <span
-              className="agent-avatar"
-              aria-hidden="true"
-              style={{
-                width: 36,
-                height: 36,
-                background: isImageAvatar(p.avatar) ? "transparent" : p.color,
-                fontSize: 18,
-              }}
-            >
-              {isImageAvatar(p.avatar) ? (
-                <img
-                  src={p.avatar}
-                  alt=""
-                  style={{ width: 36, height: 36, borderRadius: "50%", objectFit: "cover" }}
-                />
-              ) : (
-                p.avatar
-              )}
+            <span aria-hidden="true">
+              <Avatar avatar={p.avatar} color={p.color} name={p.name} size={28} inline />
             </span>
-            <span>{p.name}</span>
+            <span className="clip" title={p.name}>
+              {p.name}
+            </span>
           </button>
         ))}
       </div>
 
-      <label className="dialog-field">
-        <span>Name (or use preset)</span>
-        <input
-          data-dialog-focus
-          value={customName}
-          onChange={(e) => setCustomName(e.target.value)}
-          placeholder={preset?.name}
-        />
-      </label>
+      <div className="agent-settings">
+        <div className="dialog-field agent-model">
+          <label className="dialog-field-label" htmlFor="add-agent-model">
+            Model
+          </label>
+          <ModelSelect
+            id="add-agent-model"
+            variant="dialog"
+            models={selectableModels}
+            value={model}
+            showCodexSetup={showCodexHint}
+            onChange={chooseModel}
+          />
+          {showCodexHint && onOpenCodexSetup && (
+            <button type="button" className="codex-auth-hint" onClick={onOpenCodexSetup}>
+              Sign in to Codex…
+            </button>
+          )}
+        </div>
 
-      <div className="dialog-field">
-        <label className="dialog-field-label" htmlFor="add-agent-model">
-          Model
-        </label>
-        <ModelSelect
-          id="add-agent-model"
-          variant="dialog"
-          models={selectableModels}
-          value={model}
-          showCodexSetup={showCodexHint}
-          onChange={chooseModel}
-        />
-        {showCodexHint && onOpenCodexSetup && (
-          <button type="button" className="codex-auth-hint" onClick={onOpenCodexSetup}>
-            Sign in to Codex…
-          </button>
-        )}
-      </div>
-
-      {effortOf(selectableModels, model).levels.length > 0 && (
         <label className="dialog-field">
-          <span>Effort</span>
-          <EffortSelect
-            {...effortOf(selectableModels, model)}
-            value={effort}
-            onChange={setEffort}
-            label="Reasoning effort"
-            fresh
+          <span>Name (or use preset)</span>
+          <input
+            data-dialog-focus
+            value={customName}
+            onChange={(e) => setCustomName(e.target.value)}
+            placeholder={preset?.name}
           />
         </label>
-      )}
 
-      <FormActions label="Add" disabled={!model} onClose={cancel} />
+        {effortOptions.levels.length > 0 && (
+          <label className="dialog-field">
+            <span>Effort</span>
+            <EffortSelect
+              {...effortOptions}
+              value={effort}
+              onChange={setEffort}
+              label="Reasoning effort"
+              fresh
+            />
+          </label>
+        )}
+      </div>
+      <FormActions label={newChat ? "Create chat" : "Add"} disabled={!model} onClose={cancel} />
     </DialogFrame>
   );
 }

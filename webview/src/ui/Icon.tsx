@@ -1,3 +1,5 @@
+const queue = "M2.5 8H11M7 4l4 4-4 4M13.5 4v8";
+
 // The panels' icons: 16px line drawings in one stroke, so the rail, the
 // panel headers and the row actions read as one family.
 export const ICONS = {
@@ -21,6 +23,7 @@ export const ICONS = {
     "M4.5 2.5h7a2.5 2.5 0 0 1 2.5 2.5v6a2.5 2.5 0 0 1-2.5 2.5h-7A2.5 2.5 0 0 1 2 11V5a2.5 2.5 0 0 1 2.5-2.5ZM6 2.5v11",
   image: "M2 3h12v10H2zM5 6h.1M2.5 11.5l3.3-3.2 2.4 2.3 1.9-1.7 3.4 2.6",
   search: "M11.5 7A4.5 4.5 0 1 1 2.5 7a4.5 4.5 0 0 1 9 0ZM10.2 10.2l3.3 3.3",
+  filter: "M2 3h12L9.5 8.5v4l-3 1v-5z",
   usage: "M2.5 2.5v11h11M5.5 10.5V8M8.5 10.5V5.5M11.5 10.5V3.5",
   stats: "M2.5 11.5a5.5 5.5 0 0 1 11 0M8 11l3-4M5 8l.7.7M11 8l-.7.7M8 5.5v1",
   agents: "M8 8a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5zM3 13.5c.6-2.2 2.6-3.5 5-3.5s4.4 1.3 5 3.5",
@@ -34,6 +37,8 @@ export const ICONS = {
   output: "M2 8h8m-3-3 3 3-3 3M9 2.5h4.5v11H9",
   input: "M2 3h12v10H2zM5 6l2 2-2 2m4 0h2",
   diamond: "M8 4l4 4-4 4-4-4z",
+  question:
+    "M13.5 8a5.5 5.5 0 1 1-11 0 5.5 5.5 0 0 1 11 0ZM6.4 6.3a1.65 1.65 0 1 1 2.5 1.4Q8 8.2 8 9.1M8 11h.01",
   info: "M13.5 8a5.5 5.5 0 1 1-11 0 5.5 5.5 0 0 1 11 0ZM8 7v4M8 5h.01",
   bolt: "M9 1 3 9h4l-1 6 7-9H9z",
   sparkles: "M6.5 3Q7.5 8 12 8.5Q7.5 9 6.5 14Q5.5 9 1 8.5Q5.5 8 6.5 3ZM12 1.5v4m-2-2h4",
@@ -52,7 +57,8 @@ export const ICONS = {
   partial: "M8 2.5a5.5 5.5 0 1 0 0 11z",
   rejected: "M13.5 8a5.5 5.5 0 1 1-11 0 5.5 5.5 0 0 1 11 0ZM4 4l8 8",
   stop: "M4 4h8v8H4z",
-  queue: "M2.5 8H11M7 4l4 4-4 4M13.5 4v8",
+  queue,
+  queued: queue + "M2.5 4h2M2.5 12h2",
   first: "M2.5 3.5v9M13 3.5 6 8l7 4.5z",
   previous: "M12.5 3.5 5 8l7.5 4.5z",
   next: "M3.5 3.5 11 8l-7.5 4.5z",

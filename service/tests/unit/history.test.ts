@@ -6,7 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { childTrace, historyMessage as msg, setupHistory as setup } from "./helpers/history";
 import { entriesOf, type SearchQuery } from "../../src/workspace/history-index";
 import { HistoryService } from "../../src/workspace/history-service";
-import { sidebarHits } from "../../src/server/transcript-wire";
+import { sidebarHits } from "../../src/server/palette-search";
 import { historyIndexFile, historyOf } from "../../src/workspace/state";
 import type { StreamEvent } from "../../src/session/types";
 

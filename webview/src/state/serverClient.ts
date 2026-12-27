@@ -9,6 +9,7 @@ import {
   type MessageQuote,
   type ScheduleAction,
   type ScheduleCreateResult,
+  type SearchScope,
   type SendOutcome,
   type StreamEvent,
   type UiDialogRequest,
@@ -337,7 +338,10 @@ export class ServerClient {
   };
 
   onChatCreated?: (id: string) => void;
-  createChat = () => this.send({ type: "create_chat" });
+  createChat = (name: string, model: string, avatar: string, color: string, effort?: string) => {
+    if (!this.send({ type: "create_chat_with_agent", name, model, avatar, color, effort }))
+      this.store.setLastError("Not connected. Reconnect to start a chat.");
+  };
   promoteChat = (workspaceId: string) => this.send({ type: "promote_chat", workspaceId });
   attachRepo = (projectId: string, root: string) =>
     this.send({ type: "attach_repo", projectId, root });
@@ -482,7 +486,8 @@ export class ServerClient {
   clearContext = (workspaceId: string, agentId: string): boolean =>
     this.send({ type: "clear_context", workspaceId, agentId });
 
-  searchServer = (query: string): boolean => this.send({ type: "search", query, palette: true });
+  searchServer = (query: string, scope?: SearchScope): boolean =>
+    this.send({ type: "search", query, scope, palette: true });
 
   listDirs = (prefix: string): boolean => this.send({ type: "list_dirs", prefix });
 
@@ -617,11 +622,9 @@ export class ServerClient {
       }
     });
     if (outcome === "unknown") {
-      this.store.setLastError(
-        "Delivery is unconfirmed. Check the conversation before sending again.",
-      );
+      this.store.setLastError("Delivery unconfirmed\nCheck the conversation before sending again.");
     } else if (outcome === "not_sent") {
-      this.store.setLastError("Not connected: the message was not sent. You can retry.");
+      this.store.setLastError("Message not sent\nReconnect and try again.");
     }
     return outcome;
   };

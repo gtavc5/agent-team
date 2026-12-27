@@ -223,7 +223,6 @@ function SessionCard({
   const name = sessionName(w, project);
   const tasks = workCount([w]);
   const branch = w.git?.branch;
-  const awaits = Boolean(w.awaitsUser && state === "idle");
   const stop = readOnly ? null : (
     <button
       className="panel-btn danger ap-icon-action"
@@ -261,11 +260,6 @@ function SessionCard({
             <span className="clip" title={w.name}>
               {name}
             </span>
-            {awaits && (
-              <span className="awaits-tag" title="Waiting for your reply">
-                your turn
-              </span>
-            )}
           </button>
           {open && !readOnly && state !== "archived" ? (
             <button

@@ -1,15 +1,15 @@
 import { telemetryTarget } from "../ui/telemetryEvents";
-import { AgentAvatar } from "../workspace/avatar";
-import { FilterChip } from "../project/parts";
+import type { ArchiveActions } from "./ArchiveContents";
+import { LazyOverlay } from "../workspace/LazyOverlay";
 import { SidebarPopover } from "./SidebarPopover";
 import type { QuotaState } from "../../../shared/quota";
 import { memo, useState, useEffect, useLayoutEffect, useMemo, useRef, type ReactNode } from "react";
-import type { Workspace, Project, SystemStatus, UiDialogRequest } from "../domain/client";
+import type { Workspace, Project, SystemStatus } from "../domain/client";
 import { archivedFolderLabel, groupWorkspaces, type WorkspaceGroup } from "./groups";
-import { workspaceStatus, type GroupStatus } from "./workspaceStatus";
 import { Icon } from "../ui/Icon";
 import { isSelectionOverlayActive, isSelectionOverlayTarget } from "../ui/selectionOverlay";
-import { DEFAULT_BRANCH } from "../workspace/agents";
+import { AgentStack, type ActiveAdvisor, type Peek } from "./AgentStack";
+import { DEFAULT_BRANCH, workspaceStatus } from "../workspace/agents";
 import { formatRelative } from "../ui/format";
 import { RoleTag } from "../workspace/RoleTag";
 import { NameInput } from "../project/NameInput";
@@ -17,7 +17,7 @@ import { ConfirmDialog } from "../workspace/dialogs";
 import { DialogFrame, useDialogKeys } from "../workspace/DialogFrame";
 import { createPortal } from "react-dom";
 import { QuotaPanel } from "./QuotaPanel";
-import { collapsedAttention, sessionAttention } from "./attention";
+import { NeedsAvatars, NeedReasons, type Attention } from "../workspace/attention";
 import { StreamSilence } from "./StreamSilence";
 import { SidebarDebug } from "./SidebarDebug";
 
@@ -104,44 +104,19 @@ function SessionCue({
   connected: boolean;
   activeWsId: string | null;
 }) {
-  const cue = workspace.id === activeWsId ? undefined : sessionAttention(workspace);
-  if (!cue) return connected ? <SessionWait workspace={workspace} /> : null;
-  if (cue === "unread") {
-    const count = workspace.unread ?? 0;
-    return (
-      <span
-        className="session-attention attention-badge"
-        title={`${count} unread result${count === 1 ? "" : "s"}`}
-      >
-        <span className="clip">{count}</span>
-      </span>
-    );
-  }
+  const count = workspace.id === activeWsId ? 0 : (workspace.unread ?? 0);
+  if (!count) return connected ? <SessionWait workspace={workspace} /> : null;
   return (
     <span
-      className={`session-attention attention-${cue}${cue === "yourTurn" ? " awaits-tag" : ""}`}
+      className="session-attention attention-badge"
+      title={`${count} unread result${count === 1 ? "" : "s"}`}
     >
-      <span className="clip">
-        {
-          {
-            yourTurn: "Your turn",
-            missed: "Missed schedule",
-            failed: "Failed",
-          }[cue]
-        }
-      </span>
+      {count}
     </span>
   );
 }
 
-function statusDotClass(state: GroupStatus): string {
-  if (state === "working") return "running";
-  if (state === "waiting") return "waiting";
-  if (state === "aside") return "aside";
-  return "idle";
-}
-
-function GroupActions({ label, children }: { label?: string; children: ReactNode }) {
+function GroupActions({ label, children }: { label: string; children: ReactNode }) {
   const [open, setOpen] = useState(false);
   const root = useRef<HTMLSpanElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -178,53 +153,50 @@ function GroupActions({ label, children }: { label?: string; children: ReactNode
         }
       }}
     >
-      {label && (
-        <button
-          ref={trigger}
-          type="button"
-          className="ws-actions-toggle"
-          aria-label={`Actions for ${label}`}
-          title={`Actions for ${label}`}
-          aria-expanded={open}
-          onClick={(e) => {
-            e.stopPropagation();
-            e.currentTarget.focus();
-            setOpen(!open);
-          }}
-        >
-          <Icon name="pending" />
-        </button>
-      )}
+      <button
+        ref={trigger}
+        type="button"
+        className="ws-actions-toggle"
+        aria-label={`Actions for ${label}`}
+        title={`Actions for ${label}`}
+        aria-expanded={open}
+        onClick={(e) => {
+          e.stopPropagation();
+          e.currentTarget.focus();
+          setOpen(!open);
+        }}
+      >
+        <Icon name="pending" />
+      </button>
       {children}
     </span>
   );
 }
 
-export interface SidebarProps {
+export interface SidebarProps extends ArchiveActions {
+  onPeek: Peek;
   workspaces: Workspace[];
   projects?: Project[];
-  asideBusyIds?: ReadonlySet<string>;
+  asideActivity?: ReadonlyMap<string, ActiveAdvisor[]>;
   activeWsId: string | null;
   connected: boolean;
   sidebarOpen?: boolean;
   committedProjectId: string | null;
   peekWsId: string | null;
-  pendingDialogs?: UiDialogRequest[];
+  attention?: Attention;
   projectOrder?: string[];
   sessionOrder?: Record<string, string[]>;
   systemStatus: SystemStatus | null;
   quota?: QuotaState | null;
   onRefreshQuota?: (force?: boolean) => void;
   now?: number;
-  onSelect: (wsId: string) => void;
-  onPeek: (wsId: string) => void;
+  onSelect: (wsId: string, source?: "project" | "session") => void;
   onOpenPalette: () => void;
   onCreateChat: () => void;
   onPromote: (wsId: string) => void;
   onAttach: (projectId: string, root: string) => void;
   onOrderProjects: (ids: string[]) => void;
   onOrderSessions: (projectId: string, ids: string[]) => void;
-  onRestore: (wsId: string) => void;
   onDelete: (wsId: string) => void;
   onDeleteProject?: (projectId: string) => void;
   onCreate: () => void;
@@ -232,203 +204,70 @@ export interface SidebarProps {
   onCreateIn: (cwd: string) => void;
   onReplayDemo: () => void;
   onDebugSnapshot: () => void | Promise<unknown>;
-  onPurgeArchived: (projectId: string | null) => void;
   onArchiveWorkspace?: (wsId: string) => void;
   onArchiveProject?: (projectId: string) => void;
   onRenameProject?: (projectId: string, name: string) => void;
-  onRestoreProject?: (projectId: string) => void;
   onOpenUsage?: () => void;
 }
 
-function Avatars({ ws }: { ws: Workspace }) {
-  return (
-    <span className="ws-avatars">
-      {ws.agents.slice(0, 2).map((a) => (
-        <AgentAvatar key={a.id} agent={a} size={18} inline />
-      ))}
-    </span>
-  );
-}
-
 function NeedsYou({
-  sessions,
+  attention,
+  sidebarOpen,
   onPeek,
-  pendingDialogs,
-}: { sessions: Workspace[] } & Pick<SidebarProps, "onPeek" | "pendingDialogs">) {
-  const [dismissed, setDismissed] = useState<Record<string, number>>({});
-  const rows = sessions.map((ws) => {
-    const at = ws.lastMessageAt ?? ws.createdAt;
-    const reason = Boolean(ws.hasPendingQuestions)
-      ? "Ask"
-      : ws.schedules?.some((s) => s.status === "missed")
-        ? "Missed schedule"
-        : Boolean(ws.hasTerminalFailure) && dismissed[ws.id] !== at
-          ? "Failed"
-          : null;
-    if (!reason) return null;
-    const question =
-      reason === "Ask" &&
-      pendingDialogs?.find((d) => d.workspaceId === ws.id && d.method === "questions");
-    const waiting = question && ws.agents.find((a) => a.id === question.agentId);
-    return (
-      <div key={ws.id} className="needs-row">
-        <button type="button" onClick={() => onPeek(ws.id)}>
-          {waiting ? <AgentAvatar agent={waiting} size={18} inline /> : <Avatars ws={ws} />}
-          <span className="clip">{ws.name}</span>
-          <span className={reason === "Failed" ? "attention-failed" : "attention-yourTurn"}>
-            {reason}
-          </span>
-        </button>
-        {reason === "Failed" && (
-          <button
-            type="button"
-            className="btn-inline icon-btn"
-            aria-label={`Dismiss failure in ${ws.name}`}
-            title="Dismiss failure"
-            onClick={() => setDismissed({ ...dismissed, [ws.id]: at })}
-          >
-            <Icon name="close" />
-          </button>
-        )}
-      </div>
-    );
-  });
-  return rows.some(Boolean) ? (
-    <>
-      <h3 className="ws-section">Needs you</h3>
-      {rows}
-    </>
-  ) : null;
+}: Pick<SidebarProps, "attention" | "sidebarOpen" | "onPeek">) {
+  if (!attention?.items.length) return null;
+  return (
+    <SidebarPopover
+      label="Needs you"
+      hint={`${attention.items.length} pending session${attention.items.length === 1 ? "" : "s"}`}
+      sidebarOpen={sidebarOpen ?? true}
+      triggerClass="needs-trigger"
+      className="needs-popover"
+      triggerContent={
+        <>
+          Needs you
+          <span className="attention-badge attention-badge-needs">{attention.items.length}</span>
+          <NeedsAvatars agents={attention.items.flatMap((item) => item.agents)} size={18} />
+        </>
+      }
+    >
+      {(open) =>
+        open &&
+        attention.items.map(({ id, name, context, reasons, agents, failedAt }) => (
+          <div key={id} className="needs-row">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.currentTarget.closest("section")?.hidePopover();
+                onPeek(id);
+              }}
+            >
+              {agents.length ? <NeedsAvatars agents={agents} size={26} /> : <Icon name="agents" />}
+              <span className="needs-title">
+                <strong className="clip">{name}</strong>
+                <small className="clip">{context}</small>
+              </span>
+              <NeedReasons reasons={reasons} />
+            </button>
+            {failedAt != null && (
+              <button
+                type="button"
+                className="btn-inline icon-btn"
+                aria-label={`Dismiss failure in ${name}`}
+                title="Dismiss failure"
+                onClick={() => attention.dismissFailure(id, failedAt)}
+              >
+                <Icon name="close" />
+              </button>
+            )}
+          </div>
+        ))
+      }
+    </SidebarPopover>
+  );
 }
 
-function ArchiveContents({
-  groups,
-  archived,
-  owners,
-  p,
-}: ReturnType<typeof groupWorkspaces> & { p: SidebarProps }) {
-  const [query, setQuery] = useState("");
-  const [tab, setTab] = useState("All");
-  const matches = (text: string) => text.toLowerCase().includes(query.trim().toLowerCase());
-  const projects = groups.filter((g) => g.project.archivedAt != null && matches(g.project.name));
-  const sessions = archived.filter((ws) =>
-    matches(`${ws.name} ${owners.get(ws.projectLink?.projectId ?? "")?.name ?? ""}`),
-  );
-  const isChat = (ws: Workspace) => !ws.projectLink || !owners.has(ws.projectLink.projectId);
-  const chats = sessions.filter(isChat);
-  const recent = sessions.filter((w) => !isChat(w)).slice(0, 10);
-  const entries =
-    tab === "Chats"
-      ? chats
-      : tab === "Projects"
-        ? []
-        : tab === "Sessions"
-          ? sessions
-          : [...chats, ...recent];
-  const counts = {
-    All: projects.length + chats.length + recent.length,
-    Projects: projects.length,
-    Sessions: sessions.length,
-    Chats: chats.length,
-  };
-  return (
-    <div
-      className="archive-content"
-      onClick={(e) => {
-        if ((e.target as Element).closest("[data-leave-shelf]"))
-          e.currentTarget.closest("section")?.hidePopover();
-      }}
-    >
-      <input
-        type="search"
-        aria-label="Filter archive"
-        placeholder="Filter archive"
-        value={query}
-        onChange={(e) => setQuery(e.target.value)}
-      />
-      <div className="archive-tabs">
-        {Object.entries(counts).map(([label, count]) => (
-          <FilterChip
-            key={label}
-            label={label}
-            count={count}
-            pressed={tab === label}
-            onClick={() => setTab(label)}
-          />
-        ))}
-      </div>
-      <div className="archive-entries">
-        {(tab === "All" || tab === "Projects") &&
-          projects.map(({ project, lead }) => (
-            <div key={project.id}>
-              <button
-                type="button"
-                className="clip"
-                data-leave-shelf
-                disabled={!lead}
-                onClick={() => lead && p.onPeek(lead.id)}
-              >
-                <Icon name="folder" />
-                {project.name}
-              </button>
-              {project.status !== "sealed" && (
-                <button
-                  type="button"
-                  className="btn-inline"
-                  aria-label={`Restore ${project.name}`}
-                  onClick={() => p.onRestoreProject?.(project.id)}
-                >
-                  Restore
-                </button>
-              )}
-            </div>
-          ))}
-        {entries.map((ws) => {
-          const project = owners.get(ws.projectLink?.projectId ?? "");
-          return (
-            <div key={ws.id}>
-              <button
-                type="button"
-                className="clip"
-                data-leave-shelf
-                aria-label={`Open archived ${ws.name}`}
-                title={ws.cwd}
-                onClick={() => p.onPeek(ws.id)}
-              >
-                {ws.name}
-                <small>{project?.name ?? "Chat"}</small>
-              </button>
-              {project?.status !== "sealed" && (
-                <button
-                  type="button"
-                  className="btn-inline"
-                  aria-label={`Restore ${ws.name}`}
-                  onClick={() => p.onRestore(ws.id)}
-                >
-                  Restore
-                </button>
-              )}
-            </div>
-          );
-        })}
-        {!entries.length && (!(tab === "All" || tab === "Projects") || !projects.length) && (
-          <p>No matches</p>
-        )}
-      </div>
-      {chats.length > 0 && (tab === "All" || tab === "Chats") && (
-        <button
-          type="button"
-          className="btn-quiet"
-          data-leave-shelf
-          title="Delete the archived workspaces that belong to no project"
-          onClick={() => p.onPurgeArchived(null)}
-        >
-          Clear archived chats
-        </button>
-      )}
-    </div>
-  );
-}
+const loadArchive = () => import("./ArchiveContents");
 
 function activate(e: React.KeyboardEvent<HTMLElement>) {
   if (e.target !== e.currentTarget || !["Enter", " "].includes(e.key)) return;
@@ -506,18 +345,32 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
     lastPositions.current = next;
   }, [p.committedProjectId, model, p.peekWsId, archiveId]);
 
+  const dragImage = useRef<HTMLSpanElement>(null);
   const drag = useRef<{ id: string; project?: string } | null>(null);
+  function finishDrag() {
+    drag.current = null;
+    list.current
+      ?.querySelectorAll("[data-reorder]")
+      .forEach((row) => row.removeAttribute("data-reorder"));
+  }
   function reorder(id: string, group?: WorkspaceGroup) {
     const project = group?.project.id;
-    const move = (source: string, delta = 0) => {
+    function side(e: React.DragEvent<HTMLElement>) {
+      const { top, height } = e.currentTarget.getBoundingClientRect();
+      return e.clientY < top + height / 2 ? "before" : "after";
+    }
+    const move = (source: string, placement: "before" | "after" | number) => {
       const ids = group
         ? group.items.map((w) => w.id)
         : other.filter((g) => g.project.archivedAt == null).map((g) => g.project.id);
-      const destination = ids.indexOf(id) + delta;
       const from = ids.indexOf(source);
+      const order = ids.filter((item) => item !== source);
+      const destination =
+        typeof placement === "number"
+          ? from + placement
+          : order.indexOf(id) + Number(placement === "after");
       if (from < 0 || destination < 0 || from === destination || destination >= ids.length) return;
-      const order = [...ids];
-      order.splice(destination, 0, ...order.splice(from, 1));
+      order.splice(destination, 0, source);
       if (project) p.onOrderSessions(project, order);
       else {
         // Reinsert the hidden current and archived projects in their manual slots.
@@ -529,22 +382,33 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
     };
     return {
       draggable: true,
-      onDragStart: (e: React.DragEvent) => {
+      onDragStart: (e: React.DragEvent<HTMLElement>) => {
+        if (e.target !== e.currentTarget) return e.preventDefault();
         drag.current = { id, project };
-        e.dataTransfer.setData("text/plain", id);
+        e.currentTarget.dataset.reorder = "source";
+        // Keep native edge scrolling and Escape, but leave the preview in the list.
+        e.dataTransfer.setDragImage(dragImage.current!, 0, 0);
         e.dataTransfer.effectAllowed = "move";
       },
-      onDragOver: (e: React.DragEvent) => {
-        if (drag.current && drag.current.project === project) e.preventDefault();
-      },
-      onDrop: (e: React.DragEvent) => {
+      onDragOver: (e: React.DragEvent<HTMLElement>) => {
+        if (!drag.current || drag.current.project !== project || drag.current.id === id) return;
         e.preventDefault();
-        if (drag.current && drag.current.project === project) move(drag.current.id);
-        drag.current = null;
+        e.currentTarget.dataset.reorder = side(e);
       },
-      onDragEnd: () => {
-        drag.current = null;
+      onDragLeave: (e: React.DragEvent<HTMLElement>) => {
+        if (
+          e.currentTarget.dataset.reorder !== "source" &&
+          !e.currentTarget.contains(e.relatedTarget as Node | null)
+        )
+          delete e.currentTarget.dataset.reorder;
       },
+      onDrop: (e: React.DragEvent<HTMLElement>) => {
+        e.preventDefault();
+        if (drag.current && drag.current.project === project && drag.current.id !== id)
+          move(drag.current.id, side(e));
+        finishDrag();
+      },
+      onDragEnd: finishDrag,
       onKeyDown: (e: React.KeyboardEvent<HTMLElement>) => {
         if (e.target === e.currentTarget && e.altKey && ["ArrowUp", "ArrowDown"].includes(e.key)) {
           e.preventDefault();
@@ -576,7 +440,8 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
   };
   function sessionRow(ws: Workspace, group?: WorkspaceGroup, peek = false) {
     const archived = ws.archivedAt != null;
-    const state = archived ? "idle" : workspaceStatus(ws, p.asideBusyIds);
+    const state = archived ? "idle" : workspaceStatus(ws, p.asideActivity?.has(ws.id));
+    const hasAdvisors = !!p.asideActivity?.get(ws.id)?.length;
     const owner = ws.projectLink && owners.get(ws.projectLink.projectId);
     const canArchive =
       !archived &&
@@ -595,11 +460,21 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
         {...(group && !archived && !peek ? reorder(ws.id, group) : { onKeyDown: activate })}
         className={`task-item ${archived ? "task-item-archived " : ""}${ws.id === p.activeWsId ? "active" : ""}`}
         title={ws.cwd}
-        onClick={() => (archived || peek ? p.onPeek : p.onSelect)(ws.id)}
+        onClick={() => (archived || owner?.archivedAt != null ? p.onPeek : p.onSelect)(ws.id)}
       >
-        <Avatars ws={ws} />
-        {state !== "idle" && (
-          <div className={`task-status ${statusDotClass(state)}`} aria-hidden="true" />
+        {!archived && (!group || state === "working" || hasAdvisors) && (
+          <AgentStack
+            onPeek={p.onPeek}
+            activeWsId={p.activeWsId}
+            asideActivity={p.asideActivity}
+            label={ws.name}
+            sessions={[ws]}
+            mode={group ? "worker" : "chat"}
+            sidebarOpen={p.sidebarOpen ?? true}
+          />
+        )}
+        {(state === "waiting" || (state === "aside" && !hasAdvisors)) && (
+          <div className={`task-status ${state}`} aria-hidden="true" />
         )}
         <div className="task-info">
           <div className="task-name">
@@ -670,10 +545,12 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
     const peek =
       !expanded &&
       (lead?.id === p.peekWsId ? lead : [...items, ...past].find((w) => w.id === p.peekWsId));
-    const attention = !expanded && collapsedAttention(live, p.activeWsId);
-    const statuses = (expanded && lead ? [lead] : live).map((w) =>
-      workspaceStatus(w, p.asideBusyIds),
-    );
+    const unread = !expanded && live.filter((w) => w.id !== p.activeWsId && w.unread).length;
+    const sessions = (lead ? [lead] : [])
+      .concat(expanded ? [] : items)
+      .filter((w) => w !== peek && w.archivedAt == null);
+    const hasAdvisors = sessions.some((w) => p.asideActivity?.get(w.id)?.length);
+    const statuses = sessions.map((w) => workspaceStatus(w, p.asideActivity?.has(w.id)));
     const status = (["working", "waiting", "aside"] as const).find((s) => statuses.includes(s));
     const git = lead?.git;
     const editing = renaming === id;
@@ -691,10 +568,22 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
             ? reorder(id)
             : { onKeyDown: activate })}
           onClick={() => {
-            if (target && !editing) (project.archivedAt ? p.onPeek : p.onSelect)(target.id);
+            if (!target || editing) return;
+            if (project.archivedAt) p.onPeek(target.id);
+            else p.onSelect(target.id, "project");
           }}
         >
-          {lead && <Avatars ws={lead} />}
+          {(expanded || status === "working" || hasAdvisors) && (
+            <AgentStack
+              onPeek={p.onPeek}
+              activeWsId={p.activeWsId}
+              asideActivity={p.asideActivity}
+              label={name}
+              sessions={sessions}
+              mode={expanded ? "lead" : "project"}
+              sidebarOpen={p.sidebarOpen ?? true}
+            />
+          )}
           {peek && <Icon name="eye" />}
           {editing ? (
             <NameInput
@@ -738,30 +627,28 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
           )}
           {!editing && (
             <span className="ws-group-status">
-              {status && (
-                <span className={`task-status ${statusDotClass(status)}`} aria-hidden="true" />
+              {(status === "waiting" || (status === "aside" && !hasAdvisors)) && (
+                <span className={`task-status ${status}`} aria-hidden="true" />
               )}
-              {attention ? (
+              {unread ? (
                 <span
-                  className={`ws-group-attention attention-${attention.category}`}
-                  role="status"
-                  aria-label={`${name}: ${attention.summary}`}
-                  title={attention.summary}
+                  className="attention-badge"
+                  title={`${unread} unread session${unread === 1 ? "" : "s"}`}
                 >
-                  {attention.label}
+                  {unread}
                 </span>
               ) : (
                 lead && (
                   <SessionCue activeWsId={p.activeWsId} workspace={lead} connected={p.connected} />
                 )
               )}
-              {!expanded && !attention && items.length > 0 && (
+              {!expanded && !unread && items.length > 0 && (
                 <span className="ws-group-count">{items.length}</span>
               )}
             </span>
           )}
           {!editing && canEdit && (
-            <GroupActions label={expanded ? name : undefined}>
+            <GroupActions label={name}>
               <button
                 type="button"
                 className="ws-group-add"
@@ -849,15 +736,9 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
           <span className="clip">Sessions, files, code…</span>
           <kbd>⌘K</kbd>
         </button>
+        <NeedsYou attention={p.attention} sidebarOpen={p.sidebarOpen} onPeek={p.onPeek} />
+        <span ref={dragImage} aria-hidden="true" className="ws-drag-image" />
         <div className="task-list" ref={list}>
-          <NeedsYou
-            pendingDialogs={p.pendingDialogs}
-            sessions={groups
-              .filter((g) => !g.project.archivedAt)
-              .flatMap((g) => g.live)
-              .concat(chats)}
-            onPeek={p.onPeek}
-          />
           {current && <h3 className="ws-section">Current project</h3>}
           {current && renderGroup(current)}
           {other.length > 0 && <h3 className="ws-section">Other projects</h3>}
@@ -885,10 +766,26 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
             <>
               <Icon name="archive" />
               Archived
+              <span className="ws-group-count">
+                {model.archived.length + groups.filter((g) => g.project.archivedAt != null).length}
+              </span>
             </>
           }
         >
-          {(open) => open && <ArchiveContents {...model} p={p} />}
+          {(open) =>
+            open && (
+              <LazyOverlay
+                loader={loadArchive}
+                properties={{ ...model, p, now: p.now }}
+                loading={<span role="status">Loading archive…</span>}
+                error={(retry) => (
+                  <button type="button" className="btn-ghost" onClick={retry}>
+                    Retry loading archive
+                  </button>
+                )}
+              />
+            )
+          }
         </SidebarPopover>
         {p.quota && (
           <QuotaPanel

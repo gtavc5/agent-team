@@ -8,7 +8,7 @@ import type {
   SessionContextResponse,
 } from "../../../shared/session-context";
 import { QuotaPanel } from "../../src/sidebar/QuotaPanel";
-import { clearSessionContextCache } from "../../src/panels/session-context/useContextSnapshots";
+import { clearSessionContextCache } from "../../src/panels/session-context/snapshotCache";
 import { clearUsageOverviewCache } from "../../src/usage/UsageDashboard";
 import { initFrame } from "../fakeSocket";
 import { cleanupSocketApp, mountSocketApp } from "../helpers/appBrowserKit";

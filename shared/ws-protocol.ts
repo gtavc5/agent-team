@@ -24,6 +24,7 @@ import type {
   PrInfo,
   RunState,
   SearchHit,
+  SearchScope,
   UiPrefs,
   SystemStatus,
   UiDialogIdentity,
@@ -37,6 +38,14 @@ import type {
 // ---- Client → Server frames ------------------------------------------------
 
 export type ScheduleClientActionType = "schedule_cancel" | "schedule_send_now" | "schedule_dismiss";
+
+export interface AgentChoice {
+  name: string;
+  model: string;
+  avatar: string;
+  color: string;
+  effort?: string;
+}
 
 export type ClientWsMessage =
   | { type: "ping" }
@@ -89,7 +98,7 @@ export type ClientWsMessage =
   | { type: "rename_project"; projectId: string; name: string }
   | { type: "delete_project"; projectId: string }
   | { type: "list_dirs"; prefix?: string }
-  | { type: "search"; query?: string; palette?: boolean }
+  | { type: "search"; query?: string; palette?: boolean; scope?: SearchScope }
   | { type: "create_chat" }
   | { type: "promote_chat"; workspaceId: string }
   | { type: "attach_repo"; projectId: string; root: string }
@@ -97,16 +106,9 @@ export type ClientWsMessage =
   | { type: "order_sessions"; projectId: string; ids: string[] }
   | { type: "visit_workspace"; workspaceId: string }
   | { type: "delete_workspace"; workspaceId: string }
-  | {
-      type: "add_agent";
-      workspaceId: string;
-      name: string;
-      model: string;
-      avatar: string;
-      color: string;
-      permissionMode?: string;
-      effort?: string;
-    }
+  // Old servers ignore extra create_chat fields and would pick a different agent.
+  | ({ type: "create_chat_with_agent" } & AgentChoice)
+  | ({ type: "add_agent"; workspaceId: string; permissionMode?: string } & AgentChoice)
   | {
       type: "set_effort";
       workspaceId: string;
@@ -192,6 +194,7 @@ const CLIENT_WS_TYPE_LIST: readonly ClientWsType[] = [
   "list_dirs",
   "search",
   "create_chat",
+  "create_chat_with_agent",
   "promote_chat",
   "attach_repo",
   "order_projects",
@@ -236,6 +239,7 @@ export interface InitConfigPayload {
 export interface TurnDescriptor {
   inputId: string;
   replyId?: string;
+  replyTimestamp?: number;
   timestamp: number;
   senderName?: string;
   senderRole?: "user" | "worker" | "lead";
@@ -280,6 +284,7 @@ export interface MessageDoneFrame {
 export interface InitFrame {
   type: "init";
   uiPrefs?: UiPrefs;
+  sessionSearch?: boolean;
   quota?: QuotaState;
   buildId?: string;
   workspaces?: WireWorkspaceInfo[];
@@ -381,10 +386,10 @@ export type ServerWsMessage =
       runAt: number;
     }
   | TracePage
-  | { type: "search_results"; query: string; hits: SearchHit[] }
+  | { type: "search_results"; query: string; hits: SearchHit[]; scope?: SearchScope }
   | { type: "dirs"; prefix: string; dirs: string[] }
   | { type: "quota_snapshot"; quota: QuotaState }
-  | ({ type: "system_status" } & SystemStatus)
+  | ({ type: "system_status"; fastCommand?: true } & SystemStatus)
   | { type: "pong" }
   | {
       type: "error";
@@ -454,6 +459,16 @@ export const SERVER_WS_TYPES: ReadonlySet<ServerWsType> = new Set(SERVER_WS_TYPE
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isSearchScope(value: unknown): value is SearchScope {
+  return (
+    isRecord(value) &&
+    Object.keys(value).every((key) => key === "workspaceId" || key === "agentId") &&
+    typeof value.workspaceId === "string" &&
+    !!value.workspaceId.trim() &&
+    (value.agentId === undefined || (typeof value.agentId === "string" && !!value.agentId.trim()))
+  );
 }
 
 export function isServerWsMessage(value: unknown): value is ServerWsMessage {
@@ -593,7 +608,11 @@ export function isServerWsMessage(value: unknown): value is ServerWsMessage {
     case "subagent_trace_page":
       return typeof value.requestId === "number" && Array.isArray(value.events);
     case "search_results":
-      return typeof value.query === "string" && Array.isArray(value.hits);
+      return (
+        typeof value.query === "string" &&
+        Array.isArray(value.hits) &&
+        (value.scope === undefined || isSearchScope(value.scope))
+      );
     case "dirs":
       return typeof value.prefix === "string" && Array.isArray(value.dirs);
     case "quota_snapshot":
@@ -936,12 +955,15 @@ export function parseClientWsMessage(raw: Record<string, unknown>): ParseClientW
       };
 
     case "search":
+      if (raw.scope !== undefined && (raw.palette !== true || !isSearchScope(raw.scope)))
+        return { ok: false, error: "Invalid search scope" };
       return {
         ok: true,
         message: {
           type,
           ...(optString(raw.query) !== undefined ? { query: optString(raw.query) } : {}),
           ...(raw.palette === true && { palette: true }),
+          ...(raw.scope !== undefined && { scope: raw.scope }),
         },
       };
 
@@ -957,27 +979,37 @@ export function parseClientWsMessage(raw: Record<string, unknown>): ParseClientW
       return { ok: true, message: { type, workspaceId: raw.workspaceId } };
     }
 
+    case "create_chat_with_agent":
     case "add_agent": {
-      if (
-        typeof raw.workspaceId !== "string" ||
-        typeof raw.name !== "string" ||
-        typeof raw.model !== "string"
-      ) {
-        return { ok: false, error: "Invalid add_agent payload" };
+      if (typeof raw.name !== "string" || typeof raw.model !== "string")
+        return { ok: false, error: `Invalid ${type} payload` };
+      const agent = {
+        name: raw.name,
+        model: raw.model,
+        avatar: typeof raw.avatar === "string" ? raw.avatar : "",
+        color: typeof raw.color === "string" ? raw.color : "",
+        ...(optString(raw.effort) ? { effort: optString(raw.effort) } : {}),
+      };
+      if (type === "create_chat_with_agent") {
+        if (
+          !agent.name.trim() ||
+          !agent.model.trim() ||
+          (raw.effort !== undefined && !agent.effort)
+        )
+          return { ok: false, error: "Choose an agent and model" };
+        return { ok: true, message: { type, ...agent } };
       }
+      if (typeof raw.workspaceId !== "string")
+        return { ok: false, error: "Invalid add_agent payload" };
       return {
         ok: true,
         message: {
           type,
           workspaceId: raw.workspaceId,
-          name: raw.name,
-          model: raw.model,
-          avatar: typeof raw.avatar === "string" ? raw.avatar : "",
-          color: typeof raw.color === "string" ? raw.color : "",
+          ...agent,
           ...(optString(raw.permissionMode) !== undefined
             ? { permissionMode: optString(raw.permissionMode) }
             : {}),
-          ...(optString(raw.effort) ? { effort: optString(raw.effort) } : {}),
         },
       };
     }

@@ -1,3 +1,4 @@
+import { FAST_NOTICE_ID, type Notice } from "../../../shared/extension-ui";
 import { sharedGeminiSlug, splitAcpEffortModel } from "../../../shared/models";
 import type { GlobalFastState } from "../../../shared/workspace-types";
 import {
@@ -23,7 +24,8 @@ import type { AgentEntry } from "./types";
 
 export const NO_ACTIVE_SESSION = "No active session — send a message first to start a session.";
 
-export type CommandOutcome = string | { forward: string } | null;
+type FastResult = { notice: Notice | null };
+export type CommandOutcome = string | { forward: string } | FastResult | null;
 
 export interface GlobalFastControl {
   current(): GlobalFastState | null;
@@ -149,9 +151,12 @@ export function handleGoalCommand(
 export function handleFastCommand(
   arg: string,
   agent: AgentEntry,
-  ctx: Pick<WorkspaceCommandContext, "agentState" | "notifyAgentUpdated" | "globalFast">,
-): string {
-  const { model, name } = agent.info;
+  ctx: Pick<WorkspaceCommandContext, "notifyAgentUpdated" | "globalFast">,
+): FastResult {
+  const notify = (message: string, level: Notice["level"] = "info"): FastResult => ({
+    notice: { kind: "notify", id: FAST_NOTICE_ID, level, message },
+  });
+  const { model } = agent.info;
   const global = ctx.globalFast;
   const current = Boolean(agent.session.getState().config.fast);
   arg = arg.toLowerCase();
@@ -161,13 +166,13 @@ export function handleFastCommand(
       agent.session.setFastMode?.(false);
       ctx.notifyAgentUpdated(agent);
     }
-    return `Global fast mode is off. Local fast mode for **${name}** is off.`;
+    return { notice: null };
   }
   if (!supportsFastMode(model) || !agent.session.setFastMode) {
-    return `**${name}** (${model}) does not support fast mode.`;
+    return notify(`${model} does not support Fast.`, "warning");
   }
   if (arg === "" && !current && global?.current()) {
-    return "Global fast mode is active. Use `/fast off` to disable it for all sessions or `/fast on` to keep this session fast.";
+    return notify("Global Fast already on.");
   }
   if (arg && arg !== "on" && arg !== "off") {
     const duration = /^(\d+(?:\.\d+)?)(s|m|h|d)$/.exec(arg);
@@ -178,24 +183,19 @@ export function handleFastCommand(
       : arg === "reset"
         ? global?.nextReset()
         : undefined;
-    if (arg === "reset" && !until)
-      return "No current Codex quota reset is known. Refresh quota or use a duration such as `/fast 2h`.";
+    if (arg === "reset" && !until) return notify("No current Codex quota reset.", "warning");
     if (!global || !until || !Number.isSafeInteger(until) || until <= now || until > 8.64e15) {
-      return "Usage: `/fast [on|off]` or `/fast 2h` / `/fast reset` for all fast-capable sessions.";
+      return notify("Invalid Fast setting.", "warning");
     }
     global.set({ until, source: duration ? "duration" : "reset" });
-    return `Global fast mode is on for all supported sessions until **${new Date(until).toISOString()}**. Use \`/fast off\` to stop it.`;
+    return { notice: null };
   }
   const on = arg === "" ? !current : arg === "on";
-  if (on === current) {
-    return `Fast mode in this session for **${name}** is already **${on ? "on" : "off"}**.`;
-  }
+  if (on === current) return notify(`Local Fast already ${on ? "on" : "off"}.`);
   agent.session.setFastMode(on);
   ctx.notifyAgentUpdated(agent);
-  if (!on && global?.current())
-    return `Local fast mode for **${name}** is off. Global fast mode is still active.`;
-  const cost = on ? " Faster responses at higher usage." : "";
-  return `Fast mode in this session for **${name}** turned **${on ? "on" : "off"}**.${cost} ${appliesWhen(agent, ctx.agentState(agent))}`;
+  if (!on && global?.current()) return notify("Local Fast off. Global Fast remains on.");
+  return notify(`Local Fast ${on ? "on" : "off"} from the next turn.`);
 }
 
 export function handleModelCommand(

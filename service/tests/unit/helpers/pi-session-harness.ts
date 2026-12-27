@@ -25,10 +25,7 @@ export type PiHarnessOverrides = {
   config?: Partial<SessionConfig>;
   options?: Partial<PiSessionOptions>;
   state?: (config: SessionConfig) => SessionState;
-  disposition?: string;
-  delayedQuota?: boolean;
-  requiredExtensionsRegistered?: boolean;
-  retire?: { trailing?: object; code?: number; ignoreEof?: boolean };
+  retire?: { ignoreEof?: boolean };
   holdPromptReply?: boolean;
   // Withhold the automatic response for this RPC command until the test
   // releases it via clients[i].respond(frame) (startup race tests).
@@ -74,11 +71,10 @@ export function piHarness(
     event: (frame: object) => void;
     respond: (frame: Frame, data?: unknown, success?: boolean) => void;
     end: ReturnType<typeof vi.fn>;
-    exit?: (code?: number, trailing?: () => void) => void;
+    exit?: (code: number) => void;
     sessionFile: string;
     disconnect: () => void;
   }[] = [];
-  const disposition = override.disposition ?? "started";
   const factory = vi.fn((opts: PiRpcSpawnOptions) => {
     expect(register).toHaveBeenCalledTimes(clients.length + 1);
     expect(opts.env?.YAAT_PANEL_KEY).toBeUndefined();
@@ -90,15 +86,13 @@ export function piHarness(
       dir,
       model,
       override.models ?? [{ provider: "mock", id: "test", contextWindow: 100 }],
-      ["quota", "antigravity-acp", "gemini-acp"].map((name) => ({ name, source: "extension" })),
+      [],
       ["low", "high"],
     );
     const peer = piPanelConnection(opts);
     peer.read((frame) => {
       if (frame.kind === "toolset") {
-        const report = piReadyReport(sessionId);
-        report.requiredExtensionsRegistered = override.requiredExtensionsRegistered ?? true;
-        peer.send({ kind: "ready", report });
+        peer.send({ kind: "ready", report: piReadyReport(sessionId) });
       } else if (frame.kind === "call_reply") peer.resolve(frame);
     });
     cleanup.push(() => peer.close());
@@ -126,10 +120,7 @@ export function piHarness(
           thinkingLevel = String(frame.level);
           if (frame.type !== override.holdCommand) respond(frame);
         } else if (frame.type === "prompt") {
-          if (!override.holdPromptReply && override.delayedQuota && frame.message === "/quota")
-            setTimeout(() => respond(frame, { disposition }), 31000);
-          else if (!override.holdPromptReply)
-            respond(frame, { disposition }, disposition !== "rejected");
+          if (!override.holdPromptReply) respond(frame, { disposition: "started" });
         } else if (
           frame.type !== "compact" &&
           frame.type !== "steer" &&
@@ -156,9 +147,7 @@ export function piHarness(
       if (!retired) return void stdout.end();
       stdin.emit("close"); // Writable EOF can precede trailing stdout on OS pipes.
       if (override.retire?.ignoreEof) return;
-      retired.exit(override.retire?.code ?? 0, () => {
-        if (override.retire?.trailing) event(override.retire.trailing);
-      });
+      retired.exit(0);
     });
     stdin.on("finish", end);
     const rpc = new PiRpcClient(
@@ -187,7 +176,7 @@ export function piHarness(
       wire,
       respond,
       end,
-      exit: retired ? (code = 0, trailing) => retired.exit(code, trailing) : undefined,
+      exit: retired?.exit,
       sessionFile,
       disconnect,
     });

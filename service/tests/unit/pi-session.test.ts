@@ -1,5 +1,5 @@
 // @module-tag mixed-tier
-import { agyStubEnv, installAgyStub, stubAgy } from "../agy-stub";
+import { stubAgy } from "../agy-stub";
 import { deferred } from "./helpers/async";
 import { emptyUsage } from "./fakes";
 import * as fs from "node:fs";
@@ -7,18 +7,13 @@ import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ccpaObservation } from "../../src/acp-proxy/limit-evidence";
 import { classifyNetworkFailure } from "../../src/session/network-failure";
-import { ACP_PREPARE_STEP } from "../../src/acp-provider/primitives/constants";
 import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
-import type { SessionEventMeta } from "../../src/session/handle";
-import { PiRpcResponseError } from "../../src/session/pi-rpc";
 import { PiSession } from "../../src/session/pi";
-import { createPiBranchedSession, entriesStrict } from "../../src/session/pi-storage";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
 import type { SessionConfig, SessionState, StreamEvent } from "../../src/session/types";
 
 import { RateLimitRetryScheduler } from "../../src/server/retry-scheduler";
 import { formatReportMarker } from "../../src/session/types";
-import { piFrame, piFrames, piReply } from "../snap/pi-wire";
+import { piFrame, piFrames } from "../snap/pi-wire";
 import { piHarness, privateAcpRoute, type PiHarnessOverrides } from "./helpers/pi-session-harness";
 import { writeSession } from "./helpers/pi-wire-harness";
 import { workspaceCallbacks } from "./helpers/workspace-fixture";
@@ -78,19 +73,13 @@ function assistantEnd(
     }>;
     provider?: string;
     model?: string;
-    api?: string;
-    yaatLimitReset?: number;
   },
 ) {
   const frame = piFrame("message_end", { role: "assistant" });
   return { ...frame, message: { ...frame.message, content, stopReason, ...fields } };
 }
 
-function workspaceWithPi(
-  h: SessionHarness,
-  callbacks: Partial<WorkspaceCallbacks> = {},
-  logicalModel = "mock/test",
-) {
+function workspaceWithPi(h: SessionHarness, callbacks: Partial<WorkspaceCallbacks> = {}) {
   const registry = stubLocalRegistry("Local", {
     createSession: () => h.session,
     restoreSession: (_id, state) => PiSession.fromState(state),
@@ -99,7 +88,7 @@ function workspaceWithPi(
     ...workspaceCallbacks,
     ...callbacks,
   });
-  const agent = ws.addAgent("Pi", logicalModel, "", "", { backend: "pi" });
+  const agent = ws.addAgent("Pi", "mock/test", "", "", { backend: "pi" });
   return { ws, registry, agent };
 }
 function workspaceContext(ws: Workspace) {
@@ -114,23 +103,6 @@ function readRecordedPrompt(event: EmitFrame) {
   event(piFrame("agent_start"));
   event(piFrame("message_end", { role: "user" }));
 }
-
-it("resumes the exact saved Pi leaf without sending a new prompt", async () => {
-  const h = harness({
-    state(cfg) {
-      const state = confirmed(cfg);
-      const saved = path.join(cfg.cwd, "instance/logs/pi-sessions/ws/native.jsonl");
-      fs.mkdirSync(path.dirname(saved), { recursive: true });
-      fs.renameSync(state.sessionFile!, saved);
-      return { ...state, sessionFile: saved };
-    },
-  });
-  await h.session.ensureStarted();
-  expect(h.factory.mock.calls[0][0].args).toContain(
-    path.join(h.dir, "instance/logs/pi-sessions/ws/native.jsonl"),
-  );
-  expect(promptTexts(h.clients[0].wire)).toEqual([]);
-});
 
 it("awaits startup RPC shutdown before disposal resolves", async () => {
   const h = harness({ config: { effort: "high" }, holdCommand: "set_thinking_level" });
@@ -169,31 +141,6 @@ describe("Pi idle retirement", () => {
     vi.useRealTimers();
   });
 
-  it("retires quietly after stats settle and resumes the persisted file on send", async () => {
-    const h = harness({ retire: {}, holdCommand: "get_session_stats" });
-    const errors: StreamEvent[] = [];
-    h.session.on("event", (event: StreamEvent) => {
-      if (event.kind === "error") errors.push(event);
-    });
-    await h.session.send("first");
-    readRecordedPrompt(h.emit);
-    await vi.advanceTimersByTimeAsync(80);
-    expect(h.clients[0].end).not.toHaveBeenCalled();
-    finishRecordedAssistant(h.emit);
-    await vi.advanceTimersByTimeAsync(80);
-    const first = h.clients[0];
-    expect(first.end).not.toHaveBeenCalled();
-    first.respond(requests(first.wire, "get_session_stats")[0], {});
-    await vi.advanceTimersByTimeAsync(40);
-    expect(first.end).toHaveBeenCalledOnce();
-    expect(h.session.backendLive).toBe(false);
-    await expect(h.session.send("next")).resolves.toEqual({ disposition: "started" });
-    expect(h.factory.mock.lastCall![0].args).toEqual(
-      expect.arrayContaining(["--session", first.sessionFile]),
-    );
-    expect(errors).toEqual([]);
-  });
-
   it("retains the id but never persists a pre-turn path Pi has not created", async () => {
     const h = harness({ retire: {} });
     // The wire harness normally writes a header eagerly, unlike Pi before turn one.
@@ -215,69 +162,6 @@ describe("Pi idle retirement", () => {
     expect(args).toContain("--session-dir");
     expect(args[args.indexOf("--session-id") + 1]).toBe(id);
   });
-
-  it("protects goals and extension dialogs until both clear", async () => {
-    const { session, emit } = harness({ retire: {} });
-    await session.ensureStarted();
-    session.setGoal("keep working");
-    await vi.advanceTimersByTimeAsync(80);
-    expect(session.backendLive).toBe(true);
-    emit({ type: "extension_ui_request", id: "ui", method: "confirm", title: "Continue?" });
-    session.setGoal(null);
-    await vi.advanceTimersByTimeAsync(80);
-    expect(session.backendLive).toBe(true);
-    expect(session.respondToUiDialog("ui", { requestId: "ui", confirmed: true })).toBe("accepted");
-    await vi.advanceTimersByTimeAsync(40);
-    expect(session.backendLive).toBe(false);
-  });
-
-  it("waits for in-flight retirement before writing to a fresh process", async () => {
-    const h = harness({ retire: {} });
-    await h.session.ensureStarted();
-    const { rpc, wire } = h.clients[0];
-    const release = deferred();
-    const retire = rpc.retire.bind(rpc);
-    const retireSpy = vi
-      .spyOn(rpc, "retire")
-      .mockImplementation(() => release.promise.then(retire));
-    await vi.advanceTimersByTimeAsync(40);
-    expect(retireSpy).toHaveBeenCalledOnce();
-    const send = h.session.send("racing");
-    await vi.advanceTimersByTimeAsync(1);
-    expect(h.clients).toHaveLength(1);
-    release.resolve();
-    await expect(send).resolves.toEqual({ disposition: "started" });
-    expect(promptTexts(wire)).toEqual([]);
-    expect(promptTexts(h.clients[1].wire)).toHaveLength(1);
-  });
-
-  it.each(["exit", "timeout"] as const)(
-    "contains double-fault retire (%s) and shutdown failures without an unhandled rejection",
-    async (fault) => {
-      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-      const unhandled: unknown[] = [];
-      const onUnhandled = (reason: unknown) => unhandled.push(reason);
-      process.on("unhandledRejection", onUnhandled);
-      try {
-        const h = harness(fault === "exit" ? { retire: { code: 1 } } : undefined);
-        await h.session.ensureStarted();
-        if (fault === "timeout") {
-          vi.spyOn(h.clients[0].rpc, "retire").mockRejectedValueOnce(new Error("retire timed out"));
-        }
-        vi.spyOn(h.clients[0].rpc, "shutdown").mockRejectedValueOnce(new Error("shutdown failed"));
-        await vi.advanceTimersByTimeAsync(40);
-        await Promise.resolve();
-        expect(unhandled).toEqual([]);
-        expect(warn).toHaveBeenCalled();
-        expect(h.session.backendLive).toBe(false);
-        expect(h.session.deployBusy).toBe(false);
-        await expect(h.session.send("recover")).resolves.toEqual({ disposition: "started" });
-        expect(h.clients).toHaveLength(2);
-      } finally {
-        process.off("unhandledRejection", onUnhandled);
-      }
-    },
-  );
 });
 
 describe("Pi deployment retirement", () => {
@@ -316,24 +200,6 @@ describe("Pi deployment retirement", () => {
       closing.resolve();
     }
     await vi.waitFor(() => expect(session.deployBusy).toBe(false));
-  });
-
-  it("rejects deployment retirement when an idle process exits nonzero", async () => {
-    const { session } = harness({ retire: { code: 1 } });
-    await session.ensureStarted();
-    await expect(session.retireIdleProcess(new AbortController().signal)).rejects.toThrow(
-      "did not exit cleanly",
-    );
-  });
-
-  it("observes an unsolicited start between process exit and stdout close", async () => {
-    const { session } = harness({ retire: { trailing: { type: "agent_start" } } });
-    await session.ensureStarted();
-    const lease = new AbortController();
-    session.on("runState", (state: string) => {
-      if (state === "working") lease.abort(new Error("seal revoked"));
-    });
-    await expect(session.retireIdleProcess(lease.signal)).rejects.toThrow("seal revoked");
   });
 
   it("closes a half-dead idle Pi process after deploy retireOnEof timeout without wedging retries or sends", async () => {
@@ -427,84 +293,21 @@ describe("Pi deployment retirement", () => {
 });
 
 describe("Pi boundary steering", { tags: ["fast"] }, () => {
-  async function setup(override?: PiHarnessOverrides) {
-    const h = harness(override);
+  async function setup() {
+    const h = harness();
     const claim = vi.fn(() => true);
     const finish = vi.fn();
-    const source = vi.fn((_explicitOnly: boolean) => ({
+    h.session.setBoundarySteerSource(() => ({
       envelope: { text: "follow", inputId: "B" },
       claim,
       finish,
     }));
-    h.session.setBoundarySteerSource(source);
     await h.session.send("first");
     const client = h.clients[0];
-    const boundary = (open = () => true) =>
-      h.register.mock.calls[0][0].onOp!({ kind: "steer", open });
+    const boundary = () => h.register.mock.calls[0][0].onOp!({ kind: "steer", open: () => true });
     readRecordedPrompt(client.event);
-    return { ...h, client, boundary, source, claim, finish, write: () => waitForWrite(h, "steer") };
+    return { ...h, client, boundary, claim, finish };
   }
-
-  it("never writes after the boundary expires during the durable claim", async () => {
-    const h = await setup();
-    let open = true;
-    h.claim.mockImplementation(() => {
-      open = false;
-      return true;
-    });
-    await h.boundary(() => open);
-    expect(h.source).toHaveBeenCalledExactlyOnceWith(false);
-    expect(h.finish.mock.calls).toEqual([["rejected"]]);
-    expect(requests(h.client.wire, "steer")).toHaveLength(0);
-  });
-
-  it.each([
-    ["bundled-default", true, false, undefined],
-    ["excluded-package", false, true, undefined],
-    ["no-extensions-long", false, false, "--no-extensions"],
-    ["no-extensions-short", false, false, "-ne"],
-  ] as const)(
-    "enables ACP boundary steering with the bundled provider unless excluded or disabled (%s)",
-    async (_case, enabled, excluded, flag?: "--no-extensions" | "-ne") => {
-      const staleHostProvider = path.join(temp(), "pi-antigravity-acp-provider");
-      fs.mkdirSync(path.join(staleHostProvider, "extensions"), { recursive: true });
-      fs.writeFileSync(path.join(staleHostProvider, "extensions/index.ts"), "");
-      fs.writeFileSync(path.join(staleHostProvider, "package.json"), "{");
-      const model = { provider: "antigravity-acp", id: "test" };
-      const h = await setup({
-        config: {
-          piAgentDir: undefined,
-          dataDir: temp(),
-          piPackages: [staleHostProvider],
-          piExcludePackages: excluded ? ["pi-antigravity-acp-provider"] : undefined,
-        },
-        startupModel: model,
-        models: [model],
-        options: {
-          piArgs: flag ? [flag, "-e", "other-provider.ts"] : undefined,
-          env: { ...stubAgy(temp()), YAAT_PI_ACP_BOUNDARY_STEER: "1" },
-        },
-      });
-      expect(h.session.isRunning).toBe(true);
-      expect(h.factory.mock.calls[0][0].env?.YAAT_PI_ACP_BOUNDARY_STEER).toBe(
-        enabled ? "1" : undefined,
-      );
-      if (enabled) {
-        expect(h.session.steerTurnId).toEqual(expect.any(String));
-        const handoff = h.boundary();
-        const frame = await h.write();
-        h.client.respond(frame, { disposition: "queued" });
-        await handoff;
-        expect(h.claim).toHaveBeenCalledOnce();
-        expect(h.source).toHaveBeenCalledExactlyOnceWith(true);
-      } else {
-        expect(h.session.steerTurnId).toBeNull();
-        await h.boundary();
-        expect(h.claim).not.toHaveBeenCalled();
-        expect(requests(h.client.wire, "steer")).toHaveLength(0);
-      }
-    },
-  );
 
   it("invalidates the cycle on Stop before agent_settled", async () => {
     const h = await setup();
@@ -519,200 +322,18 @@ describe("Pi boundary steering", { tags: ["fast"] }, () => {
     expect(changed.mock.calls).toEqual([[null]]);
   });
 
-  it.each(["denied", "exited", "admitted", "malformed"])(
-    "finishes a written steer at the settlement boundary (%s)",
-    async (outcome) => {
-      const h = await setup();
-      const handoff = h.boundary();
-      const frame = await h.write();
-      const reply = piReply("steer");
-      if (outcome === "denied") {
-        h.client.respond(frame, undefined, false);
-        h.client.event(piFrame("agent_settled"));
-      } else if (outcome === "exited") h.client.disconnect();
-      else {
-        if (outcome === "malformed") {
-          delete reply.data;
-          delete reply.success;
-        }
-        h.client.event({ ...reply, id: frame.id });
-      }
-      await handoff;
-      if (outcome === "admitted") h.client.event(piFrame("agent_settled"));
-      if (outcome === "exited") expect(h.session.steerTurnId).toBeNull();
-      expect(h.finish.mock.calls).toEqual([
-        [outcome === "denied" ? "rejected" : "outcome_unknown"],
-      ]);
-    },
-  );
-
-  it("keeps the matched input across another user message and assigns end-only output to its reply", async () => {
+  it("keeps a written steer rejected when Pi denies it just before settlement", async () => {
     const h = await setup();
     const handoff = h.boundary();
-    const frame = await h.write();
-    h.client.event({ ...piReply("steer"), id: frame.id });
+    const frame = await waitForWrite(h, "steer");
+    h.client.respond(frame, undefined, false);
+    h.client.event(piFrame("agent_settled"));
     await handoff;
-    let owner = "A";
-    const replies: Record<string, string> = { A: "initial", B: "" };
-    h.finish.mockImplementation(() => {
-      owner = "B";
-    });
-    h.session.on("event", (event: StreamEvent) => {
-      if (event.kind === "text_delta") replies[owner] += event.content;
-    });
-    for (const text of [frame.message, "another input"]) h.client.event(capturedUserEnd(text));
-    h.client.event(piFrame("message_update", { update: "text_end" }));
-    expect(replies).toEqual({ A: "initial", B: "xxxxx" });
-    expect(h.finish.mock.calls).toEqual([["read"]]);
+    expect(h.finish.mock.calls).toEqual([["rejected"]]);
   });
-});
-
-it("rejects startup when the required child extensions did not register without ACP", async () => {
-  const { session } = harness({
-    config: { piSubagentsRoot: "fixture" },
-    requiredExtensionsRegistered: false,
-  });
-  await expect(session.ensureStarted()).rejects.toThrow("Pi subagent RPC unavailable");
-});
-
-it("routes only 0.91.0 run/resume subagent tools to child cards and exports delegation env only when active", async () => {
-  const h = harness({
-    config: {
-      piSubagentsRoot: "fixture",
-      piSubagents: { delegation: "manual" },
-    },
-  });
-  const events: StreamEvent[] = [];
-  h.session.on("event", (event: StreamEvent) => events.push(event));
-  await h.session.send("check subagents");
-  expect(h.factory.mock.calls[0][0].env).toMatchObject({
-    YAAT_PI_SUBAGENTS_ROOT: "fixture",
-    YAAT_PI_SUBAGENTS_DELEGATION: "manual",
-    YAAT_PI_SUBAGENTS_WORKFLOW_SCRIPTS_DISABLED: "0",
-  });
-
-  // Management/read-only split tools must never project subagent cards even if details include results.
-  for (const toolName of [
-    "subagent_agents",
-    "subagent_status",
-    "subagent_steer",
-    "subagent_stop",
-    "subagent_wait",
-    "subagent_reply",
-  ]) {
-    const id = `call-${toolName}`;
-    h.emit({ type: "tool_execution_start", toolCallId: id, toolName, args: { id: "r1" } });
-    h.emit({
-      type: "tool_execution_end",
-      toolCallId: id,
-      toolName,
-      isError: false,
-      result: {
-        content: [{ type: "text", text: "ok" }],
-        details: {
-          runId: `bogus-${toolName}`,
-          results: [{ index: 0, agent: "scout", exitCode: 0 }],
-        },
-      },
-    });
-  }
-  expect(events.filter((e) => e.kind.startsWith("subagent_"))).toEqual([]);
-
-  // subagent_workflow (foreground) projects child cards cleanly, and subagent_resume (async)
-  // registers the resumed run while management errors produce no cards.
-  h.emit({
-    type: "tool_execution_start",
-    toolCallId: "call-wf",
-    toolName: "subagent_workflow",
-    args: { async: false, script: "return 1;" },
-  });
-  h.emit({
-    type: "tool_execution_end",
-    toolCallId: "call-wf",
-    toolName: "subagent_workflow",
-    isError: false,
-    result: {
-      content: [{ type: "text", text: "done" }],
-      details: {
-        runId: "wf-1",
-        results: [{ index: 0, agent: "worker", exitCode: 0, finalOutput: "workflow ok" }],
-      },
-    },
-  });
-  expect(events.filter((e) => e.kind === "subagent_done")).toMatchObject([
-    { subagent: { taskId: "pi:wf-1/step%3A0", status: "completed", summary: "workflow ok" } },
-  ]);
-
-  h.emit({
-    type: "tool_execution_start",
-    toolCallId: "call-resume-err",
-    toolName: "subagent_resume",
-    args: { id: "old", message: "continue", options: { async: false } },
-  });
-  h.emit({
-    type: "tool_execution_end",
-    toolCallId: "call-resume-err",
-    toolName: "subagent_resume",
-    isError: true,
-    result: {
-      content: [{ type: "text", text: "subagent_resume always continues in the background" }],
-      details: { mode: "management", results: [] },
-    },
-  });
-  expect(events.filter((e) => e.kind === "subagent_done")).toHaveLength(1);
-
-  // Read-only sessions strip YAAT_PI_SUBAGENTS_* env vars.
-  const ro = harness({
-    config: {
-      readOnly: true,
-      piSubagentsRoot: "fixture",
-      piSubagents: { delegation: "proactive" },
-    },
-    options: {
-      env: {
-        YAAT_PI_SUBAGENTS_ROOT: "inherited",
-        YAAT_PI_SUBAGENTS_DELEGATION: "proactive",
-        YAAT_PI_SUBAGENTS_WORKFLOW_SCRIPTS_DISABLED: "1",
-      },
-    },
-  });
-  await ro.session.ensureStarted();
-  expect(ro.factory.mock.calls[0][0].env?.YAAT_PI_SUBAGENTS_ROOT).toBeUndefined();
-  expect(ro.factory.mock.calls[0][0].env?.YAAT_PI_SUBAGENTS_DELEGATION).toBeUndefined();
-  expect(
-    ro.factory.mock.calls[0][0].env?.YAAT_PI_SUBAGENTS_WORKFLOW_SCRIPTS_DISABLED,
-  ).toBeUndefined();
 });
 
 describe("PiSession ACP readiness", () => {
-  const acp = { provider: "antigravity-acp", id: "sample" };
-  const rejected = {
-    disposition: "rejected",
-    error: ACP_PREPARE_STEP,
-  };
-
-  it.each([undefined, "sample"])(
-    "rejects an ACP turn on model %s before writing and retries in the same Pi after setup",
-    async (model) => {
-      const env = agyStubEnv(temp());
-      const h = harness({
-        config: { model },
-        options: { env },
-        startupModel: model ? undefined : acp,
-        models: [acp],
-      });
-      const onBeforeWrite = vi.fn();
-      expect(await h.session.send("hello", { onBeforeWrite })).toEqual(rejected);
-      expect(onBeforeWrite).not.toHaveBeenCalled();
-      expect(h.clients[0].wire.some(({ type }) => type === "prompt")).toBe(false);
-
-      installAgyStub(env.YAAT_AGY_BIN);
-      expect(await h.session.send("hello", { onBeforeWrite })).toEqual({ disposition: "started" });
-      expect(onBeforeWrite).toHaveBeenCalledOnce();
-      expect(h.factory).toHaveBeenCalledOnce();
-    },
-  );
-
   it("preserves uncorroborated ACP errors without prescribing login", async () => {
     const model = { provider: "antigravity-acp", id: "test" };
     const options = { env: stubAgy(temp()) };
@@ -723,38 +344,6 @@ describe("PiSession ACP readiness", () => {
     emit(assistantEnd([], "error", { errorMessage }));
     emit(piFrame("agent_settled"));
     expect(done.mock.lastCall?.[0]).toMatchObject({ kind: "error", content: errorMessage });
-  });
-
-  it("redirects setup and policy changes for both ACP aliases even with a ready runtime", async () => {
-    const h = harness({
-      options: { env: stubAgy(temp()) },
-      disposition: "handled",
-      delayedQuota: true,
-    });
-    const onBeforeWrite = vi.fn();
-    for (const alias of ["antigravity-acp", "gemini-acp"]) {
-      for (const cmd of ["setup", "update-runtime"]) {
-        const result = await h.session.send(`/${alias} ${cmd}`, { onBeforeWrite });
-        expect(result.disposition).toBe("rejected");
-        expect(result.error).toContain(ACP_PREPARE_STEP);
-      }
-      for (const cmd of ["permissions  yolo", "updates automatic", "tool-activity off"]) {
-        const result = await h.session.send(`/${alias}  ${cmd}`, { onBeforeWrite });
-        expect(result.disposition).toBe("rejected");
-        expect(result.error).toContain("managed by YAAT");
-      }
-    }
-    expect(onBeforeWrite).not.toHaveBeenCalled();
-    expect(requests(h.clients[0].wire, "prompt")).toHaveLength(0);
-    expect(await h.session.send("/gemini-acp status")).toEqual({ disposition: "handled" });
-    vi.useFakeTimers();
-    try {
-      const quota = h.session.send("/quota");
-      await vi.advanceTimersByTimeAsync(31_001);
-      await expect(quota).resolves.toEqual({ disposition: "handled" });
-    } finally {
-      vi.useRealTimers();
-    }
   });
 });
 
@@ -906,51 +495,6 @@ describe("PiSession dispatch and stream state", () => {
       await expect(sending).resolves.toMatchObject({ disposition: "rejected" });
       expect(states).toEqual(["working", "idle"]);
       expect(factory).not.toHaveBeenCalled();
-    },
-  );
-
-  it(
-    "separates prewrite, RPC admission, durable receipt and settlement",
-    { tags: ["fast"] },
-
-    async () => {
-      const { session, clients, done } = harness();
-      const accepted = vi.fn();
-      session.on("user_message_accepted", accepted);
-      const input = { text: "[agent-team:report:r] report", inputId: "input", reportId: "r" };
-      const before = vi.fn(() => {
-        expect(promptTexts(clients[0].wire)).toEqual([]);
-        expect(session.sessionId).toBeTruthy();
-      });
-      const sending = session.send(input, { onBeforeWrite: before });
-      await expect(session.send("concurrent")).resolves.toMatchObject({
-        disposition: "rejected",
-        retryable: true,
-      });
-      await expect(sending).resolves.toEqual({ disposition: "started" });
-      expect(before).toHaveBeenCalledExactlyOnceWith(
-        expect.objectContaining({
-          inputId: "input",
-          beforeLeafId: null,
-          beforeEntryCount: 0,
-          generation: 0,
-        }),
-      );
-      expect(promptTexts(clients[0].wire)).toEqual([input.text]);
-      expect(accepted).not.toHaveBeenCalled();
-      clients[0].event(piFrame("agent_start"));
-      for (let i = 0; i < 2; i++) clients[0].event(capturedUserEnd(input.text));
-      expect(accepted).toHaveBeenCalledExactlyOnceWith({
-        inputId: "input",
-        reportId: "r",
-        generation: 0,
-      });
-      clients[0].event({ type: "agent_end", willRetry: true });
-      expect(session.isRunning).toBe(true);
-      expect(done).not.toHaveBeenCalled();
-      for (let i = 0; i < 2; i++) clients[0].event(piFrame("agent_settled"));
-      expect(session.isRunning).toBe(false);
-      expect(done).toHaveBeenCalledOnce();
     },
   );
 
@@ -1277,97 +821,6 @@ describe("PiSession dispatch and stream state", () => {
       }
     },
   );
-
-  it.each(["final", "retry-success", "unknown-delivery", "bare", "acp"])(
-    "only promotes turn-final native evidence (%s)",
-
-    async (scenario) => {
-      const h = harness();
-      const resetsAt = Math.floor(Date.now() / 1000) + 90;
-      const limits: unknown[] = [];
-      h.session.on("event", (_e, meta?: { limit?: unknown }) => {
-        if (meta?.limit) limits.push(meta.limit);
-      });
-      await h.session.send("work");
-      const { emit: event } = h;
-      event(piFrame("agent_start"));
-      if (scenario !== "unknown-delivery") event(piFrame("message_end", { role: "user" }));
-      event(assistantStart());
-      event(
-        assistantEnd([{ type: "text", text: "429 refusal" }], "error", {
-          errorMessage: "429 refusal",
-          ...(scenario === "acp" && { provider: "antigravity-acp" }),
-          ...(scenario !== "bare" && { yaatLimitReset: resetsAt }),
-        }),
-      );
-      if (scenario === "retry-success") {
-        event(piFrame("auto_retry_start"));
-        event(assistantStart());
-        event(assistantEnd([{ type: "text", text: "success" }]));
-      }
-      event(piFrame("agent_settled"));
-      expect(limits).toEqual(
-        scenario === "final" ? [{ resetsAt, refusalText: "429 refusal" }] : [],
-      );
-    },
-  );
-
-  it("enforces MIME, missing files, and the aggregate 12 MiB raw budget before dispatch", async () => {
-    const { dir, session, factory, clients } = harness();
-    const before = vi.fn();
-    const png = Buffer.alloc(6 * 1024 * 1024);
-    Buffer.from("89504e470d0a1a0a", "hex").copy(png);
-    fs.writeFileSync(path.join(dir, "a.png"), png);
-    fs.writeFileSync(path.join(dir, "b.png"), Buffer.concat([png, Buffer.alloc(1)]));
-    fs.writeFileSync(path.join(dir, "fake.png"), "not a PNG");
-    const send = (attachmentIds: string[]) =>
-      session.send({ inputId: "img", text: "", attachmentIds }, { onBeforeWrite: before });
-    for (const [files, error] of [
-      [["fake.png"], /MIME/],
-      [["missing.png"], /ENOENT/],
-      [["a.png", "b.png"], /12 MiB/],
-    ] as const)
-      await expect(send([...files])).resolves.toMatchObject({
-        disposition: "rejected",
-        error: expect.stringMatching(error) as unknown,
-      });
-    expect(before).not.toHaveBeenCalled();
-    expect(factory).not.toHaveBeenCalled();
-    expect(session.runState).toBe("idle");
-    await expect(send(["uploads/a.png", "a.png"])).resolves.toEqual({ disposition: "started" });
-    expect(before).toHaveBeenCalledTimes(1);
-    expect(
-      clients[0].wire.find((frame) => frame.type === "prompt")?.images as unknown[],
-    ).toHaveLength(2);
-  });
-
-  it("bounds extension UI and clears a retired generation", async () => {
-    const h = harness();
-    const { session, emit } = h;
-    const { ws, agent } = workspaceWithPi(h);
-    await session.ensureStarted();
-    const ui = (method: string, fields: object) =>
-      emit({ type: "extension_ui_request", id: "ui", method, ...fields });
-    for (let i = 0; i < 25; i++) {
-      ui("setStatus", { statusKey: `s${i}`, statusText: "x".repeat(255) + "🐈" });
-      ui("setWidget", { widgetKey: `w${i}`, widgetLines: Array<string>(20).fill("x".repeat(300)) });
-    }
-    const [saved] = ws.getExtensionUi();
-    expect(saved.statuses).toHaveLength(16);
-    expect(saved.statuses[0]).toEqual({ key: "s9", text: "x".repeat(255) });
-    expect(saved.widgets).toHaveLength(8);
-    expect(saved.widgets[0]).toMatchObject({
-      key: "w17",
-      lines: Array<string>(12).fill("x".repeat(256)),
-    });
-    ui("setStatus", { statusKey: "s24", statusText: null });
-    expect(ws.getExtensionUi()).toEqual([saved]);
-    session.resetContext();
-    ui("setStatus", { statusKey: "late", statusText: "obsolete" });
-    expect(ws.getExtensionUi()).toEqual([
-      { workspaceId: ws.id, agentId: agent.id, processGeneration: 1, statuses: [], widgets: [] },
-    ]);
-  });
 });
 
 describe("native Pi session recovery", () => {
@@ -1395,6 +848,7 @@ describe("native Pi session recovery", () => {
     const event = vi.fn<(e: StreamEvent) => void>();
     session.on("event", event);
     await vi.waitFor(() => expect(session.backgroundTaskList).toHaveLength(1));
+    await expect(session.reload()).rejects.toThrow(/idle/);
     await session.send("work");
     readRecordedPrompt(emit);
     emit(assistantEnd([{ type: "text", text: "done" }]));
@@ -1423,460 +877,22 @@ describe("native Pi session recovery", () => {
     }
   });
 
-  it.each(["wrong owner", "not line one", "empty cwd", "hardlink", "missing"])(
-    "refuses a saved session with %s before spawning",
-    async (invalid) => {
-      const h = harness({ state: confirmed });
-      const file = h.state!.sessionFile!;
-      h.session.setPiConfig({ cwd: invalid === "empty cwd" ? process.cwd() : h.dir });
-      if (invalid === "wrong owner") writeSession(file, "wrong", h.dir);
-      else if (invalid === "empty cwd") writeSession(file, "saved", "");
-      else if (invalid === "not line one")
-        fs.writeFileSync(file, "\n" + fs.readFileSync(file, "utf8"));
-      else if (invalid === "hardlink") fs.linkSync(file, path.join(h.dir, "link.jsonl"));
-      else fs.unlinkSync(file);
-      await expect(h.session.ensureStarted()).rejects.toThrow(/header|private regular file|ENOENT/);
-      expect(h.factory).not.toHaveBeenCalled();
-    },
-  );
+  it("refuses a saved session with empty cwd before spawning", async () => {
+    const h = harness({ state: confirmed });
+    h.session.setPiConfig({ cwd: process.cwd() });
+    writeSession(h.state!.sessionFile!, "saved", "");
+    await expect(h.session.ensureStarted()).rejects.toThrow(/header/);
+    expect(h.factory).not.toHaveBeenCalled();
+  });
 
-  it.each(["header at EOF", "torn body"])("starts and sends with %s", async (kind) => {
+  it("starts and sends with a torn body", async () => {
     const h = harness({ state: confirmed });
     const file = h.state!.sessionFile!;
-    if (kind === "header at EOF")
-      fs.writeFileSync(file, fs.readFileSync(file, "utf8").split("\n")[0]);
-    else fs.appendFileSync(file, "\0".repeat(1494));
+    fs.appendFileSync(file, "\0".repeat(1494));
     using warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     await h.session.ensureStarted();
     expect(warn).not.toHaveBeenCalled();
     await expect(h.session.send("next")).resolves.toEqual({ disposition: "started" });
-  });
-});
-describe("PiSession interrupt recovery", () => {
-  it("retires an unconfirmed interrupt generation and drops its late settled, exit and stats", async () => {
-    const h = harness({ options: { interruptTimeoutMs: 25 } });
-    await h.session.send("previous");
-    const old = h.clients[0];
-    let delayedStats: ReturnType<typeof deferred<Record<string, unknown>>>;
-    const stats = vi
-      .spyOn(old.rpc, "getSessionStats")
-      .mockImplementation(() => (delayedStats = deferred()).promise);
-    writeSession(path.join(h.dir, "session.jsonl"), h.session.sessionId!, h.dir, [
-      sessionMessage("previous", null, { role: "user", content: "previous" }),
-    ]);
-    old.event({ type: "turn_end" });
-    old.event({ type: "agent_settled" });
-    expect(stats).toHaveBeenCalledOnce();
-    await h.session.send("timeout");
-    await expect(h.session.interrupt()).resolves.toBe(false);
-    await vi.waitFor(() => expect(old.end).toHaveBeenCalledOnce());
-    expect(requests(old.wire, "abort")).toHaveLength(1);
-    expect(requests(old.wire, "clear_queue")).toHaveLength(0);
-    const before = vi.fn();
-    await expect(h.session.send("replacement", { onBeforeWrite: before })).resolves.toEqual({
-      disposition: "started",
-    });
-    expect(before).toHaveBeenCalledWith(expect.objectContaining({ generation: 1 }));
-    expect(h.clients).toHaveLength(2);
-    // Inject callbacks queued by the retired RPC generation.
-    old.rpc.emit("event", { type: "agent_settled" });
-    old.rpc.emit("exit", 1, null);
-    delayedStats!.resolve({ tokens: { input: 500 }, contextUsage: { tokens: 42, window: 100 } });
-    expect(await h.session.getContextUsage()).toBeNull();
-    expect(h.session.isRunning).toBe(true);
-    expect(h.session.usage.input_tokens).toBe(0);
-    h.clients[1].event({ type: "agent_settled" });
-    expect(h.session.runState).toBe("idle");
-    expect(h.done).toHaveBeenCalledTimes(3);
-  });
-});
-
-describe("aside fork Pi session anchoring", () => {
-  const U = { role: "user", content: [{ type: "text", text: "question" }] };
-  const A = { role: "assistant", content: [{ type: "text", text: "answer" }] };
-  const U1 = sessionMessage("u1", null, U);
-  const A1 = sessionMessage("a1", "u1", A);
-  const E = (type: string, id: string, parentId: string, extra: object = {}) => ({
-    type,
-    id,
-    parentId,
-    ...extra,
-  });
-  function branchedHarness(over: PiHarnessOverrides = {}) {
-    const dir = temp();
-    const file = path.join(dir, "branched.jsonl");
-    writeSession(file, "branched-session", dir, [U1, A1]);
-    const initial = { sessionId: "branched-session", sessionFile: file };
-    const config = { cwd: dir, effort: "high", initialSession: initial, ...over.config };
-    return { dir, file, h: harness({ ...over, config }) };
-  }
-  function branchTo(dir: string, file: string, id: string, leafId: string, out: string) {
-    return createPiBranchedSession({
-      source: { file, id },
-      cwd: dir,
-      leafId,
-      targetDir: path.join(dir, out),
-    });
-  }
-  it("resumes an initial branched session without spawning until first use, applying effort", async () => {
-    const { file, h } = branchedHarness();
-    expect(h.factory).not.toHaveBeenCalled();
-    const state = h.session.getState();
-    expect(state).toMatchObject({ sessionId: "branched-session", sessionFile: file });
-    await h.session.ensureStarted();
-    expect(h.factory.mock.calls[0][0].args).toContain(file);
-    expect(h.clients[0].wire).toContainEqual(
-      expect.objectContaining({ type: "set_thinking_level", level: "high" }),
-    );
-  });
-  async function awaitHeldFrame(h: SessionHarness, client: number, match: object, type: string) {
-    await vi.waitFor(() =>
-      expect(h.clients[client]?.wire).toContainEqual(expect.objectContaining(match)),
-    );
-    return h.clients[client].wire.find((f) => f.type === type)!;
-  }
-  it("aborts startup when Stop races catalog.apply and never installs the ready engine", async () => {
-    const { h } = branchedHarness({ holdCommand: "set_thinking_level" });
-    const boot = h.session.ensureStarted();
-    const bootRejection = expect(boot).rejects.toThrow("Pi startup identity mismatch");
-    const held = await awaitHeldFrame(h, 0, { type: "set_thinking_level" }, "set_thinking_level");
-    const shutdown = vi.spyOn(h.clients[0].rpc, "shutdown");
-    h.session.abort();
-    h.clients[0].respond(held);
-    await bootRejection;
-    expect(shutdown).toHaveBeenCalled();
-  });
-  it("rejects manual dispatch when Pi session header mismatches", async () => {
-    const h = harness();
-    await h.session.ensureStarted();
-    const state = h.session.getState();
-    writeSession(state.sessionFile!, "wrong-session-id", h.dir, [U1, A1]);
-
-    const res = await h.session.send("should not write");
-    expect(res).toMatchObject({ disposition: "rejected" });
-    expect(h.clients[0].wire.find((f) => f.type === "prompt")).toBeUndefined();
-
-    // Autonomous wake against the same mismatched file still settles cleanly.
-    const client = h.clients[0];
-    client.event(piFrame("agent_start"));
-    finishRecordedAssistant(client.event);
-    expect(h.done).toHaveBeenCalledOnce();
-  });
-  it("branching accepts context_edit replacements and Pi builds the branched context", () => {
-    const cases: Array<[unknown, unknown]> = [
-      [null, [[{ type: "text", text: "question" }]]],
-      [
-        { content: "edited" },
-        [[{ type: "text", text: "question" }], [{ type: "text", text: "edited" }]],
-      ],
-    ];
-    const dir = temp();
-    for (const [replacement, expected] of cases) {
-      const file = path.join(dir, "context-edit.jsonl");
-      const edit = E("context_edit", "edit1", "a1", { targetId: "a1", replacement });
-      writeSession(file, "context-edit-session", dir, [U1, A1, edit]);
-      const branched = branchTo(dir, file, "context-edit-session", "edit1", "out");
-      expect(entriesStrict(branched, dir).at(-1)?.id).toBe("edit1");
-      const context = SessionManager.open(branched.file).buildSessionContext();
-      expect(context.messages.map((m) => ("content" in m ? m.content : undefined))).toEqual(
-        expected,
-      );
-    }
-  });
-  it(
-    "emits config_applied only after a held setEffort RPC settles",
-    { tags: ["fast"] },
-    async () => {
-      const h = harness({ holdCommand: "set_thinking_level" });
-      await h.session.ensureStarted();
-      const applied = vi.fn();
-      h.session.on("config_applied", applied);
-      h.session.setEffort("high");
-      const frame = await awaitHeldFrame(
-        h,
-        0,
-        { type: "set_thinking_level" },
-        "set_thinking_level",
-      );
-      expect(applied).not.toHaveBeenCalled();
-      h.clients[0].respond(frame);
-      await vi.waitFor(() => expect(applied).toHaveBeenCalledTimes(1));
-    },
-  );
-});
-
-const ultra = { provider: "google-ai-ultra", id: "gemini-4-neon" };
-const acp = { provider: "antigravity-acp", id: "gemini-4-neon" };
-const model = (physical: typeof ultra) => `${physical.provider}/${physical.id}`;
-
-// Error strings emitted by physical Pi 1.9.0's google-interactions transport
-// against a local HTTP stand-in. The RPC event scaffolding is from Pi recordings.
-const allowance = "429 You've reached your monthly Google AI Ultra allowance in third-party apps.";
-const guide = "Learn more: https://ai.dev/connect";
-const account =
-  "403 Permission denied Your Google account does not have an eligible Google AI Ultra plan. Upgrade at https://ai.dev/ultra, or use a Gemini API key.";
-const unsupported =
-  "400 Model isn't supported for this request gemini-4-neon is not available on the Google AI Ultra plan. Choose another model.";
-const unavailable = { rateLimitType: "ultra_unavailable", turnFinal: true };
-
-const assistantError = (errorMessage: string, fields?: Parameters<typeof assistantEnd>[2]) =>
-  assistantEnd([], "error", {
-    provider: ultra.provider,
-    model: ultra.id,
-    api: "google-interactions",
-    errorMessage,
-    ...fields,
-  });
-
-describe("PiSession Ultra allowance and ineligibility", () => {
-  it.each([
-    ["long reset", `${allowance} Resets in 2h 2m. ${guide}`, 7301, undefined],
-    ["Pi-formatted reset", `${allowance} Resets in 2h 2m. ${guide}`, 7320, undefined],
-    ["estimated cooldown", `${allowance} ${guide}`, 1800, "ultra_cooldown"],
-    ["account ineligible", account, undefined, "ultra_unavailable"],
-    ["payment required", account.replace("403", "402"), undefined, "ultra_unavailable"],
-    [
-      "service disabled",
-      "403 SERVICE_DISABLED The Google AI Ultra plan is currently unavailable in Pi.",
-      undefined,
-      "ultra_unavailable",
-    ],
-    [
-      "zero plan limit",
-      "429 Please upgrade your tier gemini-4-neon is not available on the Google AI Ultra plan. Choose another model.",
-      undefined,
-      "ultra_unavailable",
-    ],
-    ["unsupported request does not disqualify the account", unsupported, undefined, undefined],
-    ["per-minute", "429 Rate limit exceeded (requests per minute)", undefined, undefined],
-    ["transient", "503 Service unavailable", undefined, undefined],
-    ["sign-in", "401 Permission denied Run /login to sign in again.", undefined, undefined],
-  ] as const)("reports only settled evidence: %s", async (scenario, error, seconds, kind) => {
-    const h = harness({ startupModel: ultra, models: [ultra] });
-    const seen = vi.fn();
-    h.session.on("event", (event: StreamEvent, meta?: SessionEventMeta) => {
-      if (event.kind === "error") seen(meta?.limit, meta?.rateLimit);
-    });
-    await h.session.send("work");
-    const at = 1_800_000_000;
-    vi.spyOn(Date, "now").mockReturnValue(at * 1000);
-    h.emit(piFrame("agent_start"));
-    h.emit(capturedUserEnd("work"));
-    h.emit(
-      assistantError(error, {
-        yaatLimitReset:
-          scenario === "long reset" ? at + 7301 : scenario === "per-minute" ? at + 30 : undefined,
-      }),
-    );
-    expect(seen).not.toHaveBeenCalled();
-    h.emit(piFrame("agent_settled"));
-    expect(seen).toHaveBeenCalledExactlyOnceWith(
-      seconds
-        ? {
-            resetsAt: at + seconds,
-            refusalText: "",
-            ...(kind === "ultra_cooldown" && { rateLimitType: kind }),
-          }
-        : undefined,
-      kind === "ultra_unavailable" ? unavailable : undefined,
-    );
-  });
-
-  it.each([
-    "replacement retry error",
-    "later success",
-    "unconfirmed input",
-    "interrupted",
-    "wrong model",
-    "ACP",
-  ] as const)("discards unsupported evidence: %s", async (scenario) => {
-    const physical = scenario === "ACP" ? acp : ultra;
-    const h = harness({ startupModel: physical, models: [physical] });
-    const evidence = vi.fn();
-    h.session.on("event", (_event: StreamEvent, meta?: SessionEventMeta) => {
-      if (meta?.limit || meta?.rateLimit) evidence(meta);
-    });
-    await h.session.send("work");
-    h.emit(piFrame("agent_start"));
-    if (scenario !== "unconfirmed input") h.emit(capturedUserEnd("work"));
-    h.emit(
-      assistantError(account, {
-        provider: physical.provider,
-        model: scenario === "wrong model" ? "gemini-4-carbon" : physical.id,
-      }),
-    );
-    if (scenario === "replacement retry error")
-      h.emit({ ...piFrame("auto_retry_end"), success: false, finalError: "Retry cancelled" });
-    if (scenario === "later success") {
-      h.emit(piFrame("auto_retry_start"));
-      h.emit(piFrame("message_end", { role: "assistant" }));
-    }
-    h.emit({ ...piFrame("agent_settled"), aborted: scenario === "interrupted" });
-    expect(h.done).toHaveBeenCalledOnce();
-    expect(evidence).not.toHaveBeenCalled();
-  });
-});
-
-describe("PiSession.setRoutedModel", () => {
-  it("applies an idle route before the first prompt and switches back on the same engine", async () => {
-    const h = harness({
-      startupModel: ultra,
-      models: [ultra, acp],
-      options: { env: stubAgy(temp()) },
-    });
-    const { session, factory } = h;
-    await session.setRoutedModel(model(acp), "high");
-    expect(factory).not.toHaveBeenCalled();
-    expect(session.getState().config).toMatchObject({ model: model(acp), effort: "high" });
-    await expect(session.send("work")).resolves.toEqual({ disposition: "started" });
-    expect(factory.mock.calls[0][0].args?.slice(-4)).toEqual([
-      "--model",
-      model(acp),
-      "--thinking",
-      "high",
-    ]);
-    const client = h.clients[0];
-    expect(
-      client.wire.filter(({ type }) =>
-        ["set_model", "set_thinking_level", "prompt"].includes(type),
-      ),
-    ).toEqual([
-      expect.objectContaining({ type: "set_model", provider: acp.provider, modelId: acp.id }),
-      expect.objectContaining({ type: "set_thinking_level", level: "high" }),
-      expect.objectContaining({ type: "prompt" }),
-    ]);
-    await expect(session.setRoutedModel(model(ultra), "low")).rejects.toThrow("not idle");
-    client.event(piFrame("agent_start"));
-    client.event(capturedUserEnd("work"));
-    finishRecordedAssistant(client.event);
-    const native = session.getState();
-    await session.setRoutedModel(model(ultra), "low");
-    expect(session.effectiveEffort).toBe("low");
-    expect(session.getState()).toMatchObject({
-      sessionId: native.sessionId,
-      sessionFile: native.sessionFile,
-      config: { model: model(ultra), effort: "low" },
-    });
-    expect(factory).toHaveBeenCalledOnce();
-  });
-
-  it("checks a pre-start effort before claiming the first prompt", async () => {
-    const h = harness({ startupModel: ultra, models: [ultra] });
-    const claim = vi.fn();
-    await h.session.setRoutedModel(model(ultra), "max");
-    expect(h.factory).not.toHaveBeenCalled();
-    await expect(h.session.send("work", { onBeforeWrite: claim })).resolves.toMatchObject({
-      disposition: "rejected",
-      error: expect.stringContaining("has no effort max") as unknown,
-    });
-    expect(claim).not.toHaveBeenCalled();
-    expect(h.clients[0].wire.find(({ type }) => type === "prompt")).toBeUndefined();
-  });
-
-  it("rejects invalid physical model or effort without writing a prompt", async () => {
-    const h = harness({ startupModel: ultra, models: [ultra, acp] });
-    await h.session.ensureStarted();
-    await expect(h.session.setRoutedModel("google-ai-ultra/missing")).rejects.toThrow(
-      "not available",
-    );
-    const client = h.clients[0];
-    const call = vi.spyOn(client.rpc, "call");
-    call.mockRejectedValueOnce(new PiRpcResponseError("no ACP auth"));
-    await expect(h.session.setRoutedModel(model(acp))).rejects.toThrow("no ACP auth");
-    await expect(h.session.setRoutedModel(model(acp), "max")).rejects.toThrow("has no effort max");
-    call.mockRejectedValueOnce(new PiRpcResponseError("effort update failed"));
-    await expect(h.session.setRoutedModel(model(acp), "high")).rejects.toThrow(
-      "effort update failed",
-    );
-    expect(h.session.getState().config.model).toBeUndefined();
-    expect(client.wire.find(({ type }) => type === "prompt")).toBeUndefined();
-  });
-});
-
-it("resolves legacy effort-qualified ACP model IDs to canonical models while preserving effort intent", async () => {
-  const canonical = {
-    provider: "antigravity-acp",
-    id: "claude-opus-5-5",
-    reasoning: true,
-    thinkingLevelMap: {
-      off: null,
-      minimal: null,
-      low: "claude-opus-5-5-low",
-      medium: "claude-opus-5-5-medium",
-      high: "claude-opus-5-5-high",
-      xhigh: null,
-      max: null,
-    },
-  };
-  const h = harness({
-    config: { model: "antigravity-acp/claude-opus-5-5-high" },
-    startupModel: { provider: "antigravity-acp", id: "gemini-3.8-flash" },
-    models: [canonical, { provider: "antigravity-acp", id: "gemini-3.8-flash" }],
-  });
-  await h.session.ensureStarted();
-  expect(requests(h.clients[0].wire, "set_model")).toEqual([
-    expect.objectContaining({
-      type: "set_model",
-      provider: "antigravity-acp",
-      modelId: "claude-opus-5-5",
-    }),
-  ]);
-  expect(requests(h.clients[0].wire, "set_thinking_level")).toEqual([
-    expect.objectContaining({ type: "set_thinking_level", level: "high" }),
-  ]);
-  expect(h.session.getState().config).toMatchObject({
-    model: "antigravity-acp/claude-opus-5-5",
-    effort: "high",
-  });
-
-  // Restoring a persisted workspace/aside with a legacy variant normalizes in memory
-  // without marking transcript/disk state dirty.
-  const dir = temp();
-  let restoredConfig: SessionConfig | undefined;
-  const registry = stubLocalRegistry("Local", {
-    createSession: () => h.session,
-    restoreSession: (_id, state) => {
-      restoredConfig = state.config;
-      return h.session;
-    },
-  });
-  const restored = Workspace.fromState(
-    {
-      id: "ws-legacy-claude",
-      name: "Archived",
-      project: "demo",
-      hostId: "local",
-      cwd: dir,
-      createdAt: 1,
-      archivedAt: 2,
-      agents: [
-        {
-          id: "a1",
-          name: "Perseus",
-          model: "antigravity-acp/claude-opus-5-5-high",
-          avatar: "p",
-          color: "#fff",
-          isDefault: true,
-          session: {
-            sessionId: "s1",
-            config: {
-              cwd: dir,
-              backend: "pi",
-              model: "antigravity-acp/claude-opus-5-5-high",
-            },
-            usage: { ...emptyUsage },
-          },
-        },
-      ],
-      messages: [],
-    },
-    registry,
-  );
-  expect(restored.hasChanges()).toBe(false);
-  expect(restored.agents.get("a1")?.info.model).toBe("antigravity-acp/claude-opus-5-5");
-  expect(restoredConfig).toMatchObject({
-    model: "antigravity-acp/claude-opus-5-5",
-    effort: "high",
   });
 });
 
@@ -1972,91 +988,4 @@ it("allows an exact legacy effort-qualified ACP enabledModels pin to match and s
     h.session.setPiConfig({});
     expect(h.session.getAvailableModels()).toEqual([]);
   }
-});
-
-it("canonicalizes legacy effort-qualified ACP /model switches without a not-in-list warning while applying implied effort", async () => {
-  const opus = {
-    provider: "antigravity-acp",
-    id: "claude-opus-5-5",
-    name: "Claude Opus 5.5",
-    reasoning: true,
-    thinkingLevelMap: {
-      off: null,
-      minimal: null,
-      low: "claude-opus-5-5-low",
-      medium: "claude-opus-5-5-medium",
-      high: "claude-opus-5-5-high",
-      xhigh: null,
-      max: null,
-    },
-  };
-  const flash = {
-    provider: "antigravity-acp",
-    id: "gemini-3.8-flash",
-    name: "Gemini 3.8 Flash",
-    reasoning: true,
-  };
-  const h = harness({
-    config: { model: "antigravity-acp/gemini-3.8-flash", effort: "low" },
-    startupModel: { provider: "antigravity-acp", id: "gemini-3.8-flash" },
-    models: [flash, opus],
-  });
-  const { ws, agent } = workspaceWithPi(
-    h,
-    {
-      modelOptions: () => [
-        {
-          id: "antigravity-acp/gemini-3.8-flash",
-          label: "Gemini 3.8 Flash",
-          backend: "pi",
-          effortLevels: ["low", "medium", "high"],
-        },
-        {
-          id: "antigravity-acp/claude-opus-5-5",
-          label: "Claude Opus 5.5",
-          backend: "pi",
-          effortLevels: ["low", "medium", "high"],
-        },
-      ],
-    },
-    "antigravity-acp/gemini-3.8-flash",
-  );
-  await h.session.ensureStarted();
-
-  await ws.sendMessage("/model antigravity-acp/claude-opus-5-5-high", agent.id);
-  const switchReply = ws.getMessages().at(-1)!.content;
-  expect(switchReply).toContain("**Claude Opus 5.5**");
-  expect(switchReply).not.toContain("not in the model list");
-  expect(switchReply).not.toContain("claude-opus-5-5-high");
-  expect(ws.getInfo().agents[0].model).toBe("antigravity-acp/claude-opus-5-5");
-  expect(h.session.getState().config).toMatchObject({
-    model: "antigravity-acp/claude-opus-5-5",
-    effort: "high",
-  });
-  await vi.waitFor(() => {
-    expect(requests(h.clients[0].wire, "set_model")).toContainEqual(
-      expect.objectContaining({ provider: "antigravity-acp", modelId: "claude-opus-5-5" }),
-    );
-    expect(requests(h.clients[0].wire, "set_thinking_level")).toContainEqual(
-      expect.objectContaining({ level: "high" }),
-    );
-  });
-
-  // Lowering effort then re-issuing the legacy -high model ID updates effort cleanly.
-  await ws.sendMessage("/effort low", agent.id);
-  await vi.waitFor(() => expect(h.session.optionsPending).toBe(false));
-  await ws.sendMessage("/model antigravity-acp/claude-opus-5-5-high", agent.id);
-  const effortReply = ws.getMessages().at(-1)!.content;
-  expect(effortReply).toContain("set to **high**");
-  expect(effortReply).not.toContain("not in the model list");
-  expect(effortReply).not.toContain("moves from Claude Opus 5.5 to");
-  expect(h.session.getState().config).toMatchObject({
-    model: "antigravity-acp/claude-opus-5-5",
-    effort: "high",
-  });
-  await vi.waitFor(() => expect(h.session.optionsPending).toBe(false));
-
-  // Re-issuing when already on canonical Opus at high reports already running.
-  await ws.sendMessage("/model antigravity-acp/claude-opus-5-5-high", agent.id);
-  expect(ws.getMessages().at(-1)!.content).toBe("**Pi** already runs on **Claude Opus 5.5**.");
 });

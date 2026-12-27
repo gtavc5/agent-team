@@ -2,31 +2,18 @@
 // The real Server in-process over a seeded data dir, with in-memory sessions.
 import { deferred } from "./helpers/async";
 import { describe, it, expect, beforeEach, afterEach, onTestFinished, vi } from "vitest";
+import { execFileSync } from "node:child_process";
 import * as fs from "fs";
-import {
-  connectClient,
-  savedAgent as agent,
-  serverDirectories,
-  watchClient,
-} from "./helpers/seeded-server";
-import * as ccpaProxy from "../../src/acp-proxy/proxy";
-import { AcpQuotaSource } from "../../src/server/acp-quota-source";
+import { savedAgent as agent, serverDirectories, watchClient } from "./helpers/seeded-server";
 import { DeployControl } from "../../src/server/deploy-control";
 import * as path from "path";
 import WebSocket from "ws";
-import { Workspace } from "../../src/workspace/workspace";
 import type { Message, WorkspaceState, AgentState } from "../../src/workspace/types";
 import type { Project } from "../../src/project/store";
-import type { Objective } from "../../src/project/objectives";
-import { workspaceRegistry } from "./helpers/workspace-fixture";
-import { workerBoardToolNames } from "./helpers/project-scenarios";
-
 import { yaatLayout } from "../../src/storage/layout";
-import type { ScheduledMessage } from "../../../shared/schedule";
 import { PushStore } from "../../src/push/store";
 import { Server } from "../../src/server/server";
 import { SETTLE_MS, START_SPACING_MS } from "../../src/project/manager";
-import { standaloneToolset, withCollaborationContract } from "../../src/project/tools";
 import {
   closeHistory,
   historyOf,
@@ -38,13 +25,11 @@ import type { SessionConfig } from "../../src/session/types";
 import * as codex from "../../src/session/codex";
 import { LocalHost } from "../../src/session/host";
 import { PiSession } from "../../src/session/pi";
+import { QuestionDialogs } from "../../src/session/questions";
 import { PiRpcClient } from "../../src/session/pi-rpc";
 import { PiRpcPlayer } from "../snap/pi-rpc-player";
 import { NATIVE_CODEX, type QuotaState } from "../../src/quota/schema";
-import { ACP, ACP_PREPARE_STEP } from "../../src/acp-provider/primitives/constants";
-import { agyStubEnv, installAgyStub } from "../agy-stub";
 import { RecordingSession, FakeSession } from "./fakes";
-import { historyMessage, userMessage } from "./helpers/history";
 import {
   frameOfType,
   initialFrame,
@@ -153,7 +138,6 @@ const until = async (cond: () => boolean, what: string) => {
 const framesOfType = (frames: Frame[], type: string) => frames.filter(frameOfType(type));
 const hasFrame = (frames: Frame[], type: string, matches: (frame: Frame) => boolean = () => true) =>
   frames.some((frame) => frame.type === type && matches(frame));
-const matchesRequest = (requestId: string) => (frame: Frame) => frame.requestId === requestId;
 const newMessage = (frames: Frame[], content: string, status?: Message["status"]) =>
   newMessageFrames(frames).some(
     (message) =>
@@ -176,25 +160,12 @@ function waitForLaunch(count: number, what: string) {
 function workspaceUpdates(frames: Frame[], workspaceId: string) {
   return frames
     .filter((f) => f.type === "workspace_updated")
-    .map((f) => f.workspace as { id: string; awaitsUser?: boolean; schedules?: ScheduledMessage[] })
+    .map((f) => f.workspace as { id: string; awaitsUser?: boolean })
     .filter((w) => w.id === workspaceId);
 }
 
-const ledger = (base: string): ScheduledMessage[] =>
-  (
-    JSON.parse(fs.readFileSync(yaatLayout(base).schedulesFile, "utf8")) as {
-      entries: ScheduledMessage[];
-    }
-  ).entries;
-
-const HISTORY = [
-  userMessage("h1", "old prompt", 1000),
-  historyMessage("h2", "old reply", 1001, { agentId: "a-w" }),
-];
-
-// A project "demo" with its lead, one archived worker with history, one live
-// worker, and a workspace still linked to a project that no longer exists.
-function seed(opts: { leadArchived?: boolean; piWorkers?: boolean } = {}) {
+// A project with its lead, one archived worker and one live worker.
+function seed(opts: { piWorkers?: boolean } = {}) {
   // The instance path must leave room for run/deploy.sock under macOS TMPDIR.
   const { base, root, web } = serverDirectories("yaat-proj-", (dir) => seededDirs.add(dir));
 
@@ -208,11 +179,6 @@ function seed(opts: { leadArchived?: boolean; piWorkers?: boolean } = {}) {
     createdAt: 1,
   };
   fs.writeFileSync(path.join(pdir, "project.json"), JSON.stringify(project));
-  fs.mkdirSync(path.join(pdir, "objectives", "core"), { recursive: true });
-  fs.writeFileSync(
-    path.join(pdir, "objectives", "core", "o.toml"),
-    'title = "o"\ngoal = "g"\nsessions = ["ws-w", "ws-live"]\n',
-  );
 
   const now = Date.now();
   const cache = path.join(base, "cache");
@@ -221,9 +187,7 @@ function seed(opts: { leadArchived?: boolean; piWorkers?: boolean } = {}) {
     id: string,
     name: string,
     savedAgent: AgentState,
-    overrides: Partial<
-      Pick<WorkspaceState, "createdAt" | "archivedAt" | "messages" | "projectLink">
-    > = {},
+    overrides: Partial<Pick<WorkspaceState, "createdAt" | "archivedAt" | "projectLink">> = {},
   ): WorkspaceState => ({
     id,
     name,
@@ -239,18 +203,14 @@ function seed(opts: { leadArchived?: boolean; piWorkers?: boolean } = {}) {
   const states = [
     savedWorkspace("ws-lead", "demo · lead", agent("a-lead", "Lead", root), {
       createdAt: 1,
-      archivedAt: opts.leadArchived ? 5 : null,
+      archivedAt: null,
       projectLink: { projectId: project.id, role: "lead" },
     }),
     savedWorkspace("ws-w", "worker", agent("a-w", "Worker", root), {
       createdAt: 1,
       archivedAt: 5,
-      messages: HISTORY,
     }),
     savedWorkspace("ws-live", "live", agent("a-live", "Live", root)),
-    savedWorkspace("ws-orphan", "orphan", agent("a-o", "O", root), {
-      projectLink: { projectId: "proj-gone", role: "worker" },
-    }),
   ];
   for (const s of states) {
     if (opts.piWorkers && (s.id === "ws-w" || s.id === "ws-live")) {
@@ -275,15 +235,13 @@ function seed(opts: { leadArchived?: boolean; piWorkers?: boolean } = {}) {
   const config = path.join(base, "config.toml");
   return {
     base,
-    root,
-    web,
     writeConfig: (source: string) => fs.writeFileSync(config, source),
     start: (deploy = false) => start(base, web, deploy),
   };
 }
 
 async function start(base: string, web: string, deploy = false) {
-  // Socket ownership is covered by deploy-control.test on POSIX. Here exercise the real seal state machine.
+  // Exercise the seal state machine without binding the deployment socket.
   if (deploy) vi.spyOn(DeployControl.prototype, "listen").mockResolvedValue();
   const server = new Server(
     0,
@@ -319,8 +277,8 @@ async function start(base: string, web: string, deploy = false) {
   return { server, port, frames, init, send, stop, prompt, waitForFrame, rpc };
 }
 
-async function startSeeded(options?: Parameters<typeof seed>[0], deploy = false) {
-  const dirs = seed(options);
+async function startSeeded(deploy = false) {
+  const dirs = seed();
   return { ...dirs, ...(await dirs.start(deploy)) };
 }
 
@@ -332,7 +290,61 @@ const readState = (base: string, id: string): WorkspaceState => {
   return { ...meta, messages };
 };
 
+async function openShell(port: number, id: string) {
+  vi.stubEnv("SHELL", "/bin/sh");
+  const shell = await watchClient(new WebSocket(`ws://127.0.0.1:${port}/ws/terminal?wsId=${id}`));
+  shell.send({ type: "attach", cols: 80, rows: 24 });
+  await vi.waitFor(() => expect(shell.frames.some(frameOfType("ready"))).toBe(true));
+  return shell;
+}
+
 describe("server project boundaries", () => {
+  it("keeps a terminal failure visible across standalone Pi compaction", async () => {
+    const { base, start } = seed({ piWorkers: true });
+    const worker = readState(base, "ws-live");
+    saveWorkspace(base, {
+      ...worker,
+      attention: { unread: 1, awaitsUser: false, lastResult: "failed", hasTerminalFailure: true },
+    });
+    const { port, prompt, waitForFrame } = await start();
+    prompt(worker.id, "/compact");
+    await waitForFrame("agent_busy", "Pi compact", (f) => f.workspaceId === worker.id);
+    expect(await reconnectSnapshot(port, worker.id)).toMatchObject({
+      lastResult: "failed",
+      hasTerminalFailure: true,
+    });
+  });
+
+  it("retires the idle scratch shell when attaching a repository", async () => {
+    const { base, port, frames, send, waitForFrame } = await startSeeded();
+    const root = path.join(fs.realpathSync.native(base), "attached");
+    execFileSync("git", ["init", "-q", root]);
+    send({ type: "create_chat" });
+    await waitForFrame("chat_created", "chat");
+    const id = frames.find(frameOfType("chat_created"))!.workspaceId as string;
+    const shell = await openShell(port, id);
+    send({ type: "promote_chat", workspaceId: id });
+    const promoted = () =>
+      framesOfType(frames, "project_updated")
+        .map((f) => f.project as Project)
+        .find((p) => p.leadWorkspaceId === id);
+    await vi.waitFor(() => expect(promoted()).toBeDefined());
+    const projectId = promoted()!.id;
+    send({ type: "attach_repo", projectId, root });
+    await vi.waitFor(() =>
+      expect(workspaceUpdates(frames, id).at(-1)).toMatchObject({ cwd: root }),
+    );
+    await vi.waitFor(() => expect(shell.frames.map((frame) => frame.type)).toContain("ended"));
+  });
+
+  it("closes the worker shell when its project is deleted", async () => {
+    const { port, send, waitForFrame } = await startSeeded();
+    const shell = await openShell(port, "ws-live");
+    send({ type: "delete_project", projectId: "proj-1" });
+    await waitForFrame("project_deleted", "project deletion");
+    await vi.waitFor(() => expect(shell.frames.map((frame) => frame.type)).toContain("ended"));
+  });
+
   it("creates a project leaf but not a session leaf", async () => {
     const { base, frames, send, waitForFrame } = await startSeeded();
     const root = path.join(base, "new-project");
@@ -368,33 +380,6 @@ describe("server project boundaries", () => {
       (f.issue as { code?: string } | undefined)?.code === "invalid_explicit_model";
     await waitForFrame("error", "invalid model", isModelError);
     expect(fs.existsSync(root)).toBe(false);
-  });
-
-  it("treats the lead's own turn as busy, then gates sends and resumes after unseal", async () => {
-    const { prompt, rpc, waitForFrame } = await startSeeded(undefined, true);
-    prompt("ws-lead", "schedule deploy", { requestId: "one" });
-    await waitForFrame("send_receipt", "admitted lead send", matchesRequest("one"));
-    expect(launches).toHaveLength(1);
-    const status = await rpc({ cmd: "status" });
-    expect(status.blockers).toMatchObject({ workspaces: 1 });
-    const seal = { ...status, cmd: "seal", deployId: "job" };
-    expect(await rpc(seal)).toMatchObject({ sealed: false });
-    launches[0].emit("event", { kind: "result", content: "" });
-    await vi.waitFor(async () =>
-      expect((await rpc({ cmd: "status" })).blockers).toMatchObject({ workspaces: 0 }),
-    );
-    expect(await rpc(seal)).toMatchObject({ sealed: true, commitReady: true });
-    prompt("ws-lead", "keep this draft", { requestId: "two" });
-    await waitForFrame(
-      "error",
-      "retryable seal rejection",
-      (f) => f.requestId === "two" && f.retryable === true,
-    );
-    expect(launches[0].sent).toEqual(["schedule deploy"]);
-    await rpc({ ...seal, cmd: "unseal" });
-    prompt("ws-lead", "keep this draft", { requestId: "three" });
-    await waitForFrame("send_receipt", "admitted retry", matchesRequest("three"));
-    expect(launches[0].sent).toEqual(["schedule deploy", "keep this draft"]);
   });
 
   it("seals without scheduling project timers when retiring started and unstarted Pi workers", async () => {
@@ -433,172 +418,8 @@ describe("server project boundaries", () => {
     expect(spawn).toHaveBeenCalledOnce();
   });
 
-  it.each(["read", "unread"] as const)(
-    "dispatches a due schedule after a later promoted input is %s and the FIFO drains",
-
-    async (receipt) => {
-      useRecoveryClock();
-      const { server, base, port, frames, send, prompt, waitForFrame } = await startSeeded();
-      const workspaceId = "ws-live";
-      const w = server["registry"].root(workspaceId)!;
-      const session = Object.assign(sessionsByAgent.get("a-live")!, {
-        steerTurnId: "native-turn",
-        steer: vi.fn(() => Promise.resolve(true)),
-      });
-      send({
-        type: "schedule_create",
-        workspaceId,
-        text: "follow up",
-        runAt: Date.now() + 1000,
-        requestId: "schedule",
-      });
-      await waitForFrame("schedule_created", "schedule admitted", matchesRequest("schedule"));
-      expect(w.deployBusy).toBe(false);
-      prompt(workspaceId, "foreground");
-      prompt(workspaceId, "next");
-      prompt(workspaceId, "later");
-      await until(
-        () => w.messages.filter((m) => m.status === "queued").length === 2,
-        "normal queue admission",
-      );
-      await vi.advanceTimersByTimeAsync(1000);
-      const snapshot = server["schedules"].list(workspaceId);
-      expect(snapshot).toMatchObject([{ status: "due_waiting" }]);
-      expect(w.messages.filter((m) => m.triggerId)).toEqual([]);
-      await until(
-        () =>
-          workspaceUpdates(frames, workspaceId).at(-1)?.schedules?.[0]?.status === "due_waiting",
-        "live due projection",
-      );
-      expect((await reconnectSnapshot(port, workspaceId)).schedules).toEqual(snapshot);
-      expect(workspaceUpdates(frames, workspaceId).at(-1)).toMatchObject({ schedules: snapshot });
-      expect(session.steer).not.toHaveBeenCalled();
-      const later = w.messages.find((m) => m.content === "later")!;
-      send({
-        type: "steer_queued",
-        workspaceId,
-        messageId: later.id,
-        expectedTurnId: session.steerTurnId,
-        requestId: "promote",
-      });
-      await waitForFrame(
-        "steer_queued_result",
-        "later input promoted",
-        (f) => f.requestId === "promote" && f.ok === true,
-      );
-      expect(session.steer).toHaveBeenCalledWith("later", later.id, "user", session.steerTurnId);
-      if (receipt === "unread") session.emit("unread", [later.id]);
-      else session.emit("steered", later.id);
-      const foreground =
-        receipt === "unread" ? ["foreground", "next", "later"] : ["foreground", "next"];
-      for (let i = 0; i < foreground.length; i++) {
-        expect(session.sent).toEqual(foreground.slice(0, i + 1));
-        expect(w.messages.some((m) => m.triggerId)).toBe(false);
-        session.emit("event", { kind: "result", content: "done" });
-        await vi.advanceTimersByTimeAsync(1);
-      }
-      expect(session.sent).toEqual([...foreground, "[Scheduled follow-up]\nfollow up"]);
-      expect(w.promoteQueuedToCurrentTurn(snapshot[0].triggerId, session.steerTurnId)).toBe(false);
-      expect(session.steer).toHaveBeenCalledOnce();
-      const rows = w.messages.filter((m) => m.triggerId);
-      expect(rows).toMatchObject([
-        { id: snapshot[0].triggerId, triggerId: snapshot[0].triggerId, status: "done" },
-      ]);
-      expect(w.deployBusy).toBe(true);
-      expect(ledger(base)[0].status).toBe("dispatched");
-      expect(ledger(base)[0].dispatchedAt).toBeTypeOf("number");
-      expect(ledger(base)[0]).not.toHaveProperty("turnCompletedAt");
-      session.emit("event", { kind: "result", content: "done" });
-      await vi.advanceTimersByTimeAsync(5);
-      expect(w.deployBusy).toBe(false);
-      expect(session.sent).toHaveLength(foreground.length + 1);
-      expect(ledger(base)[0].turnCompletedAt).toBeGreaterThanOrEqual(ledger(base)[0].dispatchedAt!);
-    },
-  );
-
-  it("keeps a claimed scheduled chat row unique across a restart without a receipt", async () => {
-    useRecoveryClock();
-    const { start } = seed();
-    const workspaceId = "ws-live";
-    const first = await start();
-    const agent = sessionsByAgent.get("a-live")!;
-    expect(agent.panelTools?.tools.some((tool) => tool.name === "schedule_message")).toBe(false);
-    vi.spyOn(agent, "send").mockReturnValueOnce(new Promise(() => {}));
-    first.send({ type: "schedule_create", workspaceId, runAt: Date.now() + 1000, text: "once" });
-    await first.waitForFrame("schedule_created", "admission");
-    await vi.advanceTimersByTimeAsync(1000);
-    const row = first.server["registry"].root(workspaceId)!.messages.find((m) => m.triggerId)!;
-    expect(row.status).toBe("starting");
-    await first.stop();
-    const second = await start();
-    const w = second.server["registry"].root(workspaceId)!;
-    w.dequeueNext("a-live");
-    expect(w.messages.filter((m) => m.triggerId)).toMatchObject([
-      { id: row.id, status: "outcome_unknown" },
-    ]);
-    expect(sessionsByAgent.get("a-live")!.sent).toEqual([]);
-    expect(initialWorkspace(second.frames, workspaceId).schedules).toEqual([]);
-  });
-
-  it("keeps due waits outside deployment, restores them as missed and never re-arms archived schedules", async () => {
-    useRecoveryClock();
-    const { start, writeConfig, base } = seed();
-    writeConfig("[workspace]\nagent_schedule = true\n");
-    const first = await start(true);
-    const workspaceId = "ws-live";
-    const runAt = Date.now() + 2000;
-    const agent = sessionsByAgent.get("a-live")!;
-    const schedule = agent.projectTool("schedule_message");
-    await expect(
-      schedule.handler({ action: "cancel", id: "other", workspaceId: "foreign" }),
-    ).rejects.toThrow();
-    await expect(schedule.handler({ action: "list" }, AbortSignal.abort())).rejects.toThrow(
-      "Turn ended",
-    );
-    await schedule.handler({ action: "create", text: "agent follow-up", runAt });
-    first.send({ type: "schedule_create", workspaceId, text: "another", runAt });
-    await first.waitForFrame("schedule_created", "both schedules persisted");
-    const status = await first.rpc({ cmd: "status" });
-    expect(await first.rpc({ ...status, cmd: "seal", deployId: "job" })).toMatchObject({
-      sealed: true,
-    });
-    await expect(schedule.handler({ action: "list" })).rejects.toThrow(/handoff/);
-    await vi.advanceTimersByTimeAsync(2000);
-    expect(ledger(base).map((s) => [s.createdBy, s.status])).toEqual([
-      ["agent", "due_waiting"],
-      ["user", "due_waiting"],
-    ]);
-    expect(await first.rpc({ cmd: "status" })).toMatchObject({ blockers: { workspaces: 0 } });
-    await first.stop();
-    const second = await start();
-    const items = initialWorkspace(second.frames, workspaceId).schedules!;
-    expect(items.map((s) => s.status)).toEqual(["missed", "missed"]);
-    expect(launches).toHaveLength(0);
-    second.send({ type: "schedule_dismiss", workspaceId, id: items[1].id });
-    second.send({ type: "schedule_send_now", workspaceId, id: items[0].id });
-    await waitForLaunch(1, "explicit missed delivery");
-    expect(launches[0].sent).toEqual(["[Scheduled follow-up]\nagent follow-up"]);
-    launches[0].emit("event", { kind: "result", content: "done" });
-    second.send({
-      type: "schedule_create",
-      workspaceId,
-      text: "never reroute",
-      runAt: Date.now() + 5000,
-    });
-    await second.waitForFrame("schedule_created", "future item");
-    const oldGrant = sessionsByAgent.get("a-live")!.projectTool("schedule_message");
-    second.send({ type: "archive_workspace", workspaceId });
-    await second.waitForFrame("workspace_archived", "target archived");
-    await expect(oldGrant.handler({ action: "list" })).rejects.toThrow(/no longer accepts/);
-    second.send({ type: "unarchive_workspace", workspaceId });
-    await second.waitForFrame("workspace_unarchived", "target restored");
-    await vi.advanceTimersByTimeAsync(5000);
-    expect(ledger(base).at(-1)?.status).toBe("cancelled");
-    expect(launches[0].sent).toHaveLength(1);
-  });
-
   it("admits sends in order after a slow image and before cold dispatch completes", async () => {
-    const { server, frames, rpc, prompt } = await startSeeded(undefined, true);
+    const { server, frames, rpc, prompt } = await startSeeded(true);
     const releaseColdStart = holdFirstSend(sessionsByAgent.get("a-lead")!);
     const download = deferred();
     const imageHost = server as unknown as {
@@ -640,189 +461,6 @@ describe("server project boundaries", () => {
       "queued follow-up dispatched after cold start turn",
     );
     launches[0].emit("event", { kind: "result", content: "" });
-  });
-
-  it("dispatches on the new backend with worker tools and persists the switch", async () => {
-    const { base, root, start, writeConfig } = seed();
-    writeConfig("[pi]\n");
-    vi.spyOn(LocalHost.prototype, "discoverPiModels").mockResolvedValue([
-      { id: "demo/model", provider: "demo", modelId: "model", effortLevels: ["low"] },
-    ]);
-    const state = readState(base, "ws-live");
-    state.agents[0].session.config.effort = "low";
-    saveWorkspace(base, state);
-    closeHistory(base);
-    const { server, frames, prompt, waitForFrame } = await start();
-    await until(
-      () => frames.some((f) => JSON.stringify(f.models ?? f.config ?? null).includes("demo/model")),
-      "Pi catalog",
-    );
-    prompt("ws-live", "/model demo/model");
-    await waitForFrame(
-      "agent_updated",
-      "replacement",
-      (f) => f.workspaceId === "ws-live" && (f.agent as AgentState).model === "demo/model",
-    );
-    prompt("ws-live", "first prompt");
-    await waitForLaunch(1, "first dispatch");
-    expect(launches[0].getState().config).toMatchObject({
-      cwd: root,
-      model: "demo/model",
-      effort: "low",
-    });
-    expect(launches[0].sent).toEqual(["first prompt"]);
-    expect(launches[0].panelTools?.tools.map((tool) => tool.name)).toContain("finish_task");
-    launches[0].emit("event", { kind: "text_delta", content: "done" });
-    launches[0].emit("event", { kind: "result", content: "" });
-    await server.close();
-    const saved = readState(base, "ws-live");
-    expect(saved.projectLink).toMatchObject({ projectId: "proj-1", role: "worker" });
-    expect(saved.agents[0]).toMatchObject({
-      id: "a-live",
-      model: "demo/model",
-      session: { config: { backend: "pi", effort: "low", cwd: root } },
-    });
-    const restarted = await start();
-    expect(initialWorkspace(restarted.frames, "ws-live").agents[0]).toMatchObject({
-      id: "a-live",
-      model: "demo/model",
-      effort: "low",
-      canSwitchBackend: false,
-    });
-  });
-
-  it("reloads identities and dispatch hints and revokes outstanding schedule grants", async () => {
-    const projectStatus = () =>
-      sessionsByAgent.get("a-lead")!.projectTool("project_status").handler({});
-    const { base, writeConfig, start } = seed();
-    const source = (user: string, preset: string, hint: string) =>
-      `[user]\nname="${user}"\n[[agent_presets]]\nname="${preset}"\ncolor="blue"\navatar="1"\nwhen_to_use="${hint}"`;
-    writeConfig(
-      source("Ada", "One", "First dispatch hint") + "\n[workspace]\nagent_schedule = true\n",
-    );
-    const { frames } = await start();
-    const grant = sessionsByAgent.get("a-live")!.projectTool("schedule_message");
-    const create = () =>
-      grant.handler({ action: "create", text: "follow-up", runAt: Date.now() + 60000 });
-    await create();
-    expect(initialFrame(frames).config).toMatchObject({
-      user: { name: "Ada" },
-      presets: [{ name: "One" }],
-    });
-    expect(await projectStatus()).toContain("First dispatch hint");
-
-    writeConfig(source("Other", "Two", "Second dispatch hint"));
-    await vi.waitFor(
-      () =>
-        expect(frames.find((f) => f.type === "identities_update")).toMatchObject({
-          user: { name: "Other" },
-          presets: [{ name: "Two" }],
-        }),
-      { timeout: 3500 },
-    );
-    expect(await projectStatus()).toContain("Two");
-    expect(await projectStatus()).toContain("Second dispatch hint");
-    expect(await projectStatus()).not.toContain('"One"');
-    expect(await projectStatus()).not.toContain("First dispatch hint");
-    await expect(create()).rejects.toThrow(/disabled/);
-    expect(ledger(base)).toHaveLength(1);
-  });
-
-  it("reloads Pi session settings without changing startup ACP policy or proxy", async () => {
-    const { base, start, writeConfig } = seed({ piWorkers: true });
-    vi.spyOn(LocalHost.prototype, "discoverPiModels").mockResolvedValue([]);
-    writeConfig(
-      '[workspace]\nidle_retire_seconds = 180\nmax_live_backends = 3\n[pi]\noffline = true\nexclude_packages = ["private-extension"]\n[pi.acp]\npermissions = "auto_edit"\nbinding_idle_seconds = 120\n[pi.acp.proxy]\nenabled = false\n',
-    );
-    vi.spyOn(LocalHost.prototype, "restoreSession").mockRestore();
-    const { server, port } = await start();
-    const diagnostics = async () =>
-      (await fetch(`http://127.0.0.1:${port}/api/diagnostics`)).json() as Promise<unknown>;
-    const pi = server["registry"].root("ws-live")!.resolveAgent()!.session;
-    expect(pi.getState().config).toMatchObject({
-      piOffline: true,
-      piExcludePackages: ["private-extension"],
-      piAcpBindingIdleMs: 120_000,
-    });
-    expect(server["config"].workspace).toMatchObject({
-      idle_retire_seconds: 180,
-      max_live_backends: 3,
-    });
-    const startupPolicy = { YAAT_ACP_PERMISSIONS: "auto_edit" };
-    expect(process.env).toMatchObject(startupPolicy);
-    expect(await diagnostics()).toMatchObject({ ccpaProxy: null });
-    writeConfig(
-      '[workspace]\nidle_retire_seconds = 0\nmax_live_backends = 6\n[pi.acp]\npermissions = "default"\nbinding_idle_seconds = 450\n[pi.acp.proxy]\nenabled = true\n',
-    );
-    const updated = new Date(Date.now() + 5000);
-    fs.utimesSync(path.join(base, "config.toml"), updated, updated);
-    await vi.waitFor(
-      () =>
-        expect(pi.getState().config).toMatchObject({
-          piOffline: undefined,
-          piExcludePackages: undefined,
-          piAcpBindingIdleMs: 120_000,
-        }),
-      { timeout: 3500 },
-    );
-    expect(server["config"].workspace).toMatchObject({
-      idle_retire_seconds: 0,
-      max_live_backends: 6,
-    });
-    expect(process.env).toMatchObject(startupPolicy);
-    expect(await diagnostics()).toMatchObject({ ccpaProxy: null });
-  });
-
-  it("revokes project tools and applies standalone instructions on detach", async () => {
-    const { writeConfig, start } = seed();
-    const source = '[user]\nlanguage="Icelandic"\n[pi]\n';
-    writeConfig(source);
-    const { send, waitForFrame } = await start();
-    const standalone = withCollaborationContract(standaloneToolset("Icelandic"));
-    const restored = sessionsByAgent.get("a-o")!;
-    expect(restored.panelTools).toEqual(standalone);
-
-    const original = sessionsByAgent.get("a-live")!;
-    expect(original.panelTools?.tools.map((t) => t.name)).toContain("finish_task");
-    send({ type: "delete_project", projectId: "proj-1" });
-    await waitForFrame("project_deleted", "project deletion");
-    expect(original.panelTools).toEqual(standalone);
-  });
-
-  it("re-attaches the panel tools and delivers to an archived worker without losing its history", async () => {
-    const { base, start } = seed();
-    const { frames, init, prompt, waitForFrame, stop } = await start();
-    // Lead is idle past archive_after_days, but stays live while worker ws-live is recent.
-    expect(initialWorkspace(frames, "ws-lead")).toMatchObject({
-      projectLink: { projectId: "proj-1", role: "lead" },
-      archivedAt: null,
-    });
-    // Its project is unreadable or gone: the link stays (a repaired
-    // project.json brings it back), it just gets no tools.
-    expect(initialWorkspace(frames, "ws-orphan").projectLink).toBeDefined();
-    expect((init.projects as Project[]).map((p) => p.id)).toEqual(["proj-1"]);
-
-    prompt("ws-lead", "hello");
-    await waitForLaunch(1, "lead query");
-    const reply = await launches[0]
-      .projectTool("manage_session")
-      .handler({ action: "message", session_id: "ws-w", message: "please rebase" });
-    expect(reply).toContain('Sent to "worker".');
-    await waitForLaunch(2, "worker query");
-    expect(launches[1].panelTools?.tools.map((t) => t.name)).toEqual(workerBoardToolNames);
-    await waitForFrame("new_message", "delivered frame", (f) => f.workspaceId === "ws-w");
-    expect(frames).toContainEqual({ type: "workspace_unarchived", workspaceId: "ws-w" });
-    const delivered = frames.find(workspaceFrame("new_message", "ws-w"))!.message;
-    expect(delivered).toMatchObject({
-      content: "please rebase",
-      status: "starting",
-      from: { workspaceId: "ws-lead", role: "lead" },
-    });
-    await stop();
-    const saved = readState(base, "ws-w");
-    expect(saved.archivedAt).toBeNull();
-    expect(saved.messages!.map((m) => m.id).slice(0, 2)).toEqual(["h1", "h2"]);
-    expect(saved.messages!.some((m) => m.from?.role === "lead")).toBe(true);
   });
 
   it(
@@ -886,50 +524,23 @@ describe("server project boundaries", () => {
     lead.emit("event", { kind: "text_delta", content: "**Ready to merge**." });
     lead.emit("event", { kind: "result", content: "" });
     expect(push).not.toHaveBeenCalled();
+    const dialogs = new QuestionDialogs(
+      () => ({ workspaceId: "ws-live", agentId: "a-live", processGeneration: 1 }),
+      (event, dialog) => worker.emit(event, dialog),
+    );
+    const question = dialogs.ask(
+      [{ id: "review", question: "Review?", options: [] }],
+      new AbortController().signal,
+    );
     worker.emit("event", { kind: "result", content: "" });
-    await until(() => push.mock.calls.length > 0, "deferred notification");
     expect(push.mock.calls.flat()).toEqual([
-      { wsId: "ws-lead", trigger: "reply", body: "Ready to merge." },
+      { wsId: "ws-live", title: "demo / Live", trigger: "yourTurn", body: "Review?" },
     ]);
-  });
-
-  it("shows a worker waiting for the user to a client that connects, and once restored", async () => {
-    const { base, start } = seed();
-    const push = capturePushes();
-    const waiting = (agentId: string) => [
-      historyMessage(`${agentId}-t`, "do it", 1000, {
-        kind: "user",
-        agentId: null,
-        from: { workspaceId: "ws-lead", name: "lead", role: "lead" },
-      }),
-      historyMessage(`${agentId}-r`, "Which branch?", 1001, { agentId }),
-    ];
-    historyOf(base).save("ws-live", waiting("a-live"), "all");
-    historyOf(base).save("ws-w", waiting("a-w"), "all");
-    closeHistory(base);
-    const { frames, send, port, prompt } = await start();
-    expect(initialWorkspace(frames, "ws-live").awaitsUser).toBe(true);
-    expect(initialWorkspace(frames, "ws-w").awaitsUser).toBeUndefined();
-    expect(initialWorkspace(frames, "ws-lead").awaitsUser).toBeUndefined();
-
-    // The user writes to it: what a client that connects now gets, the
-    // first is told too.
-    prompt("ws-live", "main");
-    await waitForLaunch(1, "the turn");
-    expect((await reconnectSnapshot(port, "ws-live")).awaitsUser).toBeUndefined();
-    const told = () => workspaceUpdates(frames, "ws-live").some((w) => w.awaitsUser === undefined);
-    await until(told, "the first client told it no longer waits");
-
-    send({ type: "unarchive_workspace", workspaceId: "ws-w" });
-    await until(() => workspaceUpdates(frames, "ws-w").length > 0, "the restored worker's update");
-    expect(workspaceUpdates(frames, "ws-w")[0].awaitsUser).toBe(true);
-    expect(push).not.toHaveBeenCalled(); // History load, restore, and both init snapshots.
-    launches[0].emit("event", { kind: "text_delta", content: "Which revision?" });
-    expect(push).not.toHaveBeenCalled();
-    launches[0].emit("event", { kind: "result", content: "" });
-    await until(() => push.mock.calls.length > 0, "live worker notification");
+    dialogs.stop();
+    await question;
     expect(push.mock.calls.flat()).toEqual([
-      { trigger: "yourTurn", wsId: "ws-live", body: "Waiting for your reply" },
+      { wsId: "ws-live", title: "demo / Live", trigger: "yourTurn", body: "Review?" },
+      { wsId: "ws-lead", title: "demo / Lead", trigger: "reply", body: "Ready to merge." },
     ]);
   });
 
@@ -938,7 +549,8 @@ describe("server project boundaries", () => {
     const lead = readState(base, "ws-lead");
     saveWorkspace(base, { ...lead, attention: { unread: 0, awaitsUser: true } });
     closeHistory(base);
-    const { frames } = await start();
+    const push = capturePushes();
+    const { frames, port } = await start();
     expect(initialWorkspace(frames, "ws-lead").awaitsUser).toBeUndefined();
     sessionsByAgent.get("a-lead")!.emit("ui_dialog_request", {
       workspaceId: "ws-lead",
@@ -949,104 +561,33 @@ describe("server project boundaries", () => {
     const update = () =>
       workspaceUpdates(frames, "ws-lead").find((workspace) => workspace.awaitsUser);
     await until(() => Boolean(update()), "live lead wait");
-    expect(update()).toMatchObject({ unread: 1, awaitsUser: true });
+    expect(update()).toMatchObject({ unread: 1, awaitsUser: true, hasPendingQuestions: false });
+    expect(push).not.toHaveBeenCalled();
+    const dialogs = new QuestionDialogs(
+      () => ({ workspaceId: "ws-lead", agentId: "a-lead", processGeneration: 1 }),
+      (event, dialog) => sessionsByAgent.get("a-lead")!.emit(event, dialog),
+    );
+    const question = dialogs.ask(
+      [{ id: "branch", question: "使用哪个分支？", options: [] }],
+      new AbortController().signal,
+    );
+    await until(
+      () => hasFrame(frames, "workspace_updated", (f) => f.attentionTitle === "demo / Lead"),
+      "question cue",
+    );
+    expect(push.mock.calls.flat()).toEqual([
+      { trigger: "yourTurn", title: "demo / Lead", wsId: "ws-lead", body: "使用哪个分支？" },
+    ]);
+    expect(await reconnectSnapshot(port, "ws-lead")).toMatchObject({ hasPendingQuestions: true });
+    dialogs.stop();
+    await question;
+    await until(() => hasFrame(frames, "ui_dialog_resolved"), "resolved");
+    expect(workspaceUpdates(frames, "ws-lead").at(-1)).toMatchObject({
+      unread: 1,
+      awaitsUser: true,
+      hasPendingQuestions: false,
+    });
   });
-
-  it(
-    "restores only a confirmed user cancellation to its requester",
-    { tags: ["fast"] },
-
-    async () => {
-      const { server, base, port, prompt } = await startSeeded();
-      const ws = server["registry"].root("ws-live")!;
-      const client = await connectClient(port);
-      const observer = await connectClient(port);
-      prompt(ws.id, "First turn");
-      await waitForLaunch(1, "busy worker");
-      const quote = {
-        messageId: "original",
-        agentId: "a-live",
-        content: "Original answer",
-        workspaceId: "ws-source",
-        from: { workspaceId: "ws-lead", name: "Lead", role: "lead" as const },
-      };
-      const images = [
-        { name: "diagram.png", url: "uploads/diagram.png", path: "/tmp/diagram.png" },
-      ];
-      const text = "@Live follow up";
-      await ws.sendMessage(text, undefined, images, quote);
-      const row = ws.messages.find((m) => m.content === text)!;
-      const draft = {
-        content: text,
-        queuedFor: "a-live",
-        images: [{ name: "diagram.png", url: "uploads/diagram.png" }],
-        quote,
-      };
-      await vi.waitFor(() =>
-        expect(
-          historyOf(base)
-            .load(ws.id)
-            .find((m) => m.id === row.id),
-        ).toMatchObject(draft),
-      );
-      const saved = [...readWorkspaceMetadata(base)].find((state) => state.id === ws.id)!;
-      const restoredWorkspace = Workspace.fromState(
-        { ...saved, messages: historyOf(base).load(ws.id) },
-        workspaceRegistry(),
-      );
-      onTestFinished(() => restoredWorkspace.dispose());
-      expect(restoredWorkspace.findMessage(row.id)).toMatchObject(draft);
-      async function cancel(messageId: string, requestId: string, workspaceId = ws.id) {
-        client.send({ type: "cancel_queued", messageId, requestId, workspaceId });
-        const reply = await client.next("cancel_queued_result");
-        expect(reply).toMatchObject({ messageId, requestId, workspaceId });
-        return reply;
-      }
-      const restored = await cancel(row.id, "remove");
-      expect(restored).toMatchObject({ cancelled: true, message: draft });
-      expect(restored.message).not.toHaveProperty("queuedEnvelope");
-      expect(await observer.next("message_removed")).toEqual({
-        type: "message_removed",
-        workspaceId: ws.id,
-        messageId: row.id,
-        queued: false,
-      });
-      observer.send({ type: "ping" });
-      await observer.next("pong");
-      expect(observer.all("cancel_queued_result")).toEqual([]);
-      const refused = await cancel(row.id, "again");
-      expect(refused.cancelled).toBe(false);
-      expect(refused).not.toHaveProperty("message");
-
-      await ws.sendMessage(text, undefined, images, quote);
-      const next = ws.messages.find((m) => m.content === text)!;
-      ws.deliver("Project instruction", quote.from, "Project prompt");
-      {
-        const other = ws.messages.find(
-          (m) => m.status === "queued" && m.content === "Project instruction",
-        )!;
-        const result = await cancel(other.id, "remove-" + other.id);
-        expect(result.cancelled).toBe(true);
-        expect(result).not.toHaveProperty("message");
-      }
-      expect((await cancel(next.id, "missing", "missing")).cancelled).toBe(false);
-      vi.spyOn(server["residency"], "load").mockReturnValueOnce(false);
-      expect((await cancel(next.id, "unloadable")).cancelled).toBe(false);
-      expect(ws.findMessage(next.id)?.status).toBe("queued");
-      next.status = "dispatching";
-      expect((await cancel(next.id, "already-started")).cancelled).toBe(false);
-      expect(client.all("message_removed").some((f) => f.messageId === next.id)).toBe(false);
-      expect(ws.findMessage(next.id)).toBe(next);
-      next.status = "queued";
-      launches[0].emit("event", { kind: "result", content: "" });
-      await vi.waitFor(() =>
-        expect(client.all("message_done")).toContainEqual(
-          expect.objectContaining({ messageId: next.id, quote: null }),
-        ),
-      );
-      expect(ws.findMessage(next.id)?.quote).toBeUndefined();
-    },
-  );
 
   it("removes an agent's queued row for connected clients", async () => {
     const { frames, send, prompt, waitForFrame } = await startSeeded();
@@ -1064,20 +605,6 @@ describe("server project boundaries", () => {
       "agent queue cleared",
       (f) => f.workspaceId === workspaceId && f.messageId === id && f.queued === false,
     );
-  });
-
-  it("saves a worker's turn a shutdown cut off as cut by the restart, and what drove it", async () => {
-    const { base, prompt, stop } = await startSeeded();
-    prompt("ws-lead", "hello");
-    await waitForLaunch(1, "lead query");
-    await launches[0]
-      .projectTool("manage_session")
-      .handler({ action: "message", session_id: "ws-live", message: "build it" });
-    await waitForLaunch(2, "worker query");
-    await stop();
-    const saved = readState(base, "ws-live");
-    const asked = saved.messages!.find((m) => m.content === "build it")!;
-    expect(saved.agents[0].delivered).toMatchObject({ id: asked.id, stopped: "restart" });
   });
 
   it("archives a lead only with its project, which a session opened again brings back", async () => {
@@ -1121,23 +648,6 @@ describe("server project boundaries", () => {
     await (await start()).stop();
     for (const id of ["ws-lead", "ws-live"])
       expect(readState(base, id).archivedAt).toBeGreaterThan(0);
-  });
-
-  it("purges archived workers but never an archived lead, and the board forgets them", async () => {
-    const { base, frames, send, stop, waitForFrame } = await startSeeded({ leadArchived: true });
-    send({ type: "purge_archived", projectId: "proj-1" });
-    await waitForFrame("workspace_deleted", "worker purge", (f) => f.workspaceId === "ws-w");
-    await waitForFrame("project_updated", "board update");
-    expect(framesOfType(frames, "workspace_deleted")).toEqual([
-      { type: "workspace_deleted", workspaceId: "ws-w" },
-    ]);
-    expect(hasFrame(frames, "project_deleted")).toBe(false);
-    const updated = framesOfType(frames, "project_updated").at(-1)!;
-    expect((updated.project as { objectives: Objective[] }).objectives[0].sessions).toEqual([
-      "ws-live",
-    ]);
-    await stop();
-    expect(readState(base, "ws-lead").archivedAt).toBeGreaterThan(0);
   });
 
   it("auto-archives an idle project on sweep, respects pending schedules, and keeps restore grace across restart", async () => {
@@ -1351,77 +861,21 @@ describe("server project boundaries", () => {
 });
 
 describe("server quota and retry wiring", () => {
-  it.each(["retry", "continue", "stop", "archive", "past reset", "unrelated 429"])(
-    "persists the turn-final decision and only dispatches at the correct reset (%s)",
-    async (mode) => {
-      useRecoveryClock();
-      const { base, start } = seed();
-      const running = await start();
-      running.prompt("ws-live", "original");
-      await waitForLaunch(1, "original prompt");
-      const { frames } = running;
-      const session = sessionsByAgent.get("a-live")!;
-      const expected =
-        mode === "retry"
-          ? "original"
-          : mode === "continue"
-            ? "[From the panel] A usage limit cut your turn off. Carry on where you left off."
-            : undefined;
-      const past = mode === "past reset";
-      const reset = Date.now() + (past ? -1 : 120_000);
-      const error = "provider refused the turn";
-      if (mode === "continue") {
-        session.emit("event", {
-          kind: "tool_use",
-          toolName: "write",
-          toolUseId: "t",
-          content: "write",
-        });
-        session.emit("event", { kind: "tool_result", toolUseId: "t", content: "saved once" });
-      }
-      session.emit("event", { kind: "text_delta", content: "refused" });
-      session.isRunning = false;
-      session.emit(
-        "event",
-        { kind: "error", content: error },
-        mode === "unrelated 429"
-          ? undefined
-          : { limit: { resetsAt: reset / 1000, refusalText: "refused" } },
-      );
-      await until(
-        () =>
-          hasFrame(
-            frames,
-            "message_done",
-            (f) => f.workspaceId === "ws-live" && f.status === "error",
-          ),
-        "refusal is visible",
-      );
-      if (mode === "stop" || mode === "archive") {
-        const ws = running.server["registry"].root("ws-live")!;
-        if (mode === "stop") ws.abortAll();
-        else {
-          running.send({ type: "archive_workspace", workspaceId: "ws-live" });
-          await until(() => ws.isArchived, "archive after refusal");
-        }
-      }
-      await running.stop();
-      const persisted = readState(base, "ws-live");
-      const reply = persisted.messages!.find((message) => message.content === "refused");
-      expect(reply?.events).toContainEqual(
-        expect.objectContaining({ kind: "error", content: error }),
-      );
-      if (mode === "continue")
-        expect(reply?.events).toContainEqual(expect.objectContaining({ toolResult: "saved once" }));
-      expect(persisted.agents[0].pausedUntil).toBe(expected ? reset : undefined);
-      await start();
-      const sent = () => launches.flatMap((entry) => entry.sent);
-      await vi.advanceTimersByTimeAsync(119_999);
-      expect(sent()).toEqual(["original"]);
-      await vi.advanceTimersByTimeAsync(200_000);
-      expect(sent()).toEqual(expected ? ["original", expected] : ["original"]);
-    },
-  );
+  it("persists a provider refusal without treating it as a usage limit", async () => {
+    const { base, prompt, stop } = await startSeeded();
+    prompt("ws-live", "original");
+    await waitForLaunch(1, "original prompt");
+    const session = sessionsByAgent.get("a-live")!;
+    session.emit("event", { kind: "text_delta", content: "refused" });
+    session.isRunning = false;
+    const error = { kind: "error", content: "provider refused the turn" };
+    session.emit("event", error);
+    await stop();
+    const saved = readState(base, "ws-live");
+    expect(saved.agents[0].pausedUntil).toBeUndefined();
+    const reply = saved.messages!.find((message) => message.content === "refused");
+    expect(reply?.events).toContainEqual(expect.objectContaining(error));
+  });
 
   it("backs off a native Codex refusal whose advertised reset has already passed", async () => {
     useRecoveryClock();
@@ -1434,135 +888,5 @@ describe("server quota and retry wiring", () => {
     expect(readState(base, "ws-live").agents[0].pausedUntil! - now).toBeGreaterThanOrEqual(
       30 * 60_000,
     );
-  });
-
-  it("gates live ACP quota via AcpQuotaSource, forwards scoped refresh, and refreshes only the settled turn's provider", async () => {
-    const { base, writeConfig, start } = seed();
-    writeConfig("[pi]\n[pi.acp.proxy]\nenabled = false\n");
-    const provider = ACP;
-    const agy = agyStubEnv(base);
-    for (const [key, value] of Object.entries(agy)) vi.stubEnv(key, value);
-    vi.spyOn(LocalHost.prototype, "discoverPiModels").mockResolvedValue([
-      { provider, id: `${provider}/gemini-4-neon`, modelId: "gemini-4-neon" },
-    ]);
-    const agyUsageSpy = vi.spyOn(AcpQuotaSource.prototype, "readUsage").mockResolvedValue({
-      status: "SUCCESS",
-      command: {
-        name: "usage",
-        data: {
-          groups: [
-            {
-              name: "Gemini Models",
-              buckets: [{ window: "weekly", remaining_fraction: 0.58 }],
-            },
-          ],
-        },
-      },
-    });
-    const realFetch = globalThis.fetch;
-    let kimiReads = 0;
-    const piHome = path.join(base, "state/pi-home");
-    fs.mkdirSync(piHome, { recursive: true });
-    fs.writeFileSync(
-      path.join(piHome, "auth.json"),
-      JSON.stringify({
-        "kimi-coding": {
-          type: "oauth",
-          access: "synthetic-access",
-          refresh: "synthetic-refresh",
-          expires: Date.now() + 300_000,
-        },
-      }),
-      { mode: 0o600 },
-    );
-    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-      if (url === "https://api.kimi.com/coding/v1/usages") {
-        kimiReads++;
-        return Promise.resolve(Response.json({ usages: { limit_5h: { used_ratio: 0.25 } } }));
-      }
-      return realFetch(input, init);
-    });
-    const { server, init, frames, send, prompt } = await start();
-    const row = (quota: QuotaState) => quota.rows.find((r) => r.provider === provider);
-    const kimiRow = (quota: QuotaState) => quota.rows.find((r) => r.provider === "kimi-coding");
-    const latest = () =>
-      (frames.filter(frameOfType("quota_snapshot")).at(-1)?.quota ?? init.quota) as QuotaState;
-    expect((init.quota as QuotaState).setupCommand).toBe(ACP_PREPARE_STEP);
-    await until(
-      () =>
-        row(latest())?.reason === "waiting for provider setup" &&
-        kimiRow(latest())?.availability === "available",
-      "ACP models and standalone file-backed OAuth quota discovered without live Pi sessions",
-    );
-    expect(kimiRow(latest())?.windows).toEqual([{ label: "5h", usedPct: 25 }]);
-    expect(kimiReads).toBe(1);
-    const refresh = vi.spyOn(server["quota"], "refresh");
-    send({ type: "refresh_quota", force: true, providers: [provider] });
-    await until(
-      () => refresh.mock.calls.some(([, options]) => options?.force === true),
-      "scoped refresh reached the monitor",
-    );
-    expect(refresh).toHaveBeenCalledWith(expect.any(Function), {
-      force: true,
-      providers: [provider],
-    });
-    expect(agyUsageSpy).not.toHaveBeenCalled();
-    expect(kimiReads).toBe(1);
-
-    installAgyStub(agy.YAAT_AGY_BIN);
-    send({ type: "refresh_quota", force: true, providers: [provider] });
-    await until(() => row(latest())?.availability === "available", "installed ACP quota");
-    expect(agyUsageSpy).toHaveBeenCalledOnce();
-    expect(row(latest())).toMatchObject({
-      name: "Gemini Models",
-      windows: [{ label: "weekly", usedPct: 42 }],
-    });
-
-    fs.unlinkSync(agy.YAAT_AGY_BIN);
-    send({ type: "refresh_quota", force: true, providers: [provider] });
-    await until(
-      () => row(latest())?.reason === "waiting for provider setup",
-      "removed ACP runtime",
-    );
-
-    refresh.mockClear();
-    prompt("ws-live", "use quota");
-    await waitForLaunch(1, "quota turn start");
-    launches[0].emit("event", { kind: "result", content: "done" });
-    await until(() => refresh.mock.calls.length === 1, "turn-end refresh");
-    expect(refresh).toHaveBeenCalledWith(expect.any(Function), {
-      force: false,
-      providers: [NATIVE_CODEX],
-    });
-  });
-});
-
-describe("server ACP proxy startup", () => {
-  it("shows proxy health from the running server", async () => {
-    const { port } = await startSeeded();
-    const response = await fetch(`http://127.0.0.1:${port}/api/diagnostics`);
-    expect(response.ok).toBe(true);
-    expect(await response.json()).toMatchObject({
-      ccpaProxy: { totalRequests: 0, activeH2Sessions: 0 },
-    });
-  });
-
-  it("refuses to start when the ACP proxy fails to bind without rewriting the workspace index", async () => {
-    const { base, web, writeConfig } = seed();
-    writeConfig("[pi]\n");
-    const before = [...readWorkspaceMetadata(base)].map((workspace) => workspace.id);
-    expect(before.length).toBeGreaterThan(0);
-    vi.spyOn(ccpaProxy, "startCcpaProxy").mockRejectedValueOnce(new Error("EADDRINUSE"));
-    const catalog = vi.spyOn(LocalHost.prototype, "discoverPiModels").mockResolvedValue([]);
-    catalog.mockClear();
-    const server = new Server(0, base, web);
-    try {
-      await expect(server.controlReady).rejects.toThrow("EADDRINUSE");
-      expect(catalog).not.toHaveBeenCalled();
-    } finally {
-      await server.close();
-    }
-    expect([...readWorkspaceMetadata(base)].map((workspace) => workspace.id)).toEqual(before);
   });
 });

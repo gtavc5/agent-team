@@ -1,0 +1,110 @@
+.toast {
+  --toast-ink: var(--accent-action-text);
+  z-index: var(--z-toast);
+  /* Persistent actions belong below sheets, the board and blocking dialogs. */
+  &:has(> button:not(.toast-dismiss)) {
+    z-index: var(--z-float);
+  }
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  max-width: min(100%, 420px);
+  pointer-events: auto;
+  padding: 9px 14px;
+  border-radius: 20px;
+  border: var(--overlay-edge);
+  background: color-mix(in srgb, var(--bg-elevated) 76%, transparent);
+  backdrop-filter: var(--overlay-filter);
+  color: var(--text-primary);
+  font-size: var(--fs-text);
+  line-height: 1.45;
+  text-align: start;
+  box-shadow: var(--shadow-small);
+  transform-origin: bottom center;
+  transition:
+    opacity var(--motion-popup) var(--ease-out),
+    scale var(--motion-popup) var(--ease-out);
+  @starting-style {
+    opacity: 0;
+    scale: 0.97;
+  }
+  &:has(strong) {
+    border-radius: 16px;
+  }
+  &:has(.toast-dismiss) {
+    padding: 0;
+  }
+  &:has(> .toast-copy + button) {
+    padding: 5px 6px 5px 12px;
+  }
+  & > .toast-copy + .btn-inline:not(.icon-btn) {
+    flex: none;
+    min-height: var(--hit-row);
+    color: var(--accent-action-text);
+  }
+  & > .icon-btn {
+    flex: none;
+    min-width: 32px;
+    min-height: 32px;
+    color: var(--text-secondary);
+  }
+}
+.toast-dismiss {
+  display: flex;
+  gap: inherit;
+  align-items: center;
+  min-width: 0;
+  padding: 9px 14px;
+  border-radius: inherit;
+  text-align: inherit;
+}
+.toast-copy {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+  white-space: pre-line;
+  max-height: min(30dvh, 16em);
+  overflow: auto;
+  overscroll-behavior: contain;
+  & strong {
+    display: block;
+    font-weight: 600;
+    text-wrap: balance;
+  }
+  & strong + span {
+    display: block;
+    margin-top: 2px;
+    font-size: var(--fs-meta);
+    color: var(--text-secondary);
+  }
+}
+.toast-symbol {
+  display: grid;
+  flex: none;
+  place-items: center;
+  color: var(--toast-ink);
+  & .icon {
+    width: 18px;
+    height: 18px;
+    stroke-width: 1.65;
+  }
+}
+.toast-warning,
+.toast-error {
+  --toast-ink: var(--warning);
+  padding-inline-start: 10px;
+  border-color: color-mix(in srgb, var(--toast-ink) 26%, var(--island-border));
+  & .toast-dismiss {
+    padding-inline-start: 10px;
+  }
+  & .toast-symbol {
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    background: color-mix(in srgb, currentColor 10%, transparent);
+  }
+}
+.toast-error {
+  --toast-ink: var(--error);
+}

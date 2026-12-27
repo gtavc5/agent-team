@@ -1,5 +1,10 @@
 import type { BrokenObjective, Objective, ObjectiveStatus, Priority } from "../domain/client";
 
+export interface BoardTarget {
+  kind: "board" | "note" | "issue";
+  id: string;
+}
+
 // The board's view of a project's objectives: dependencies both ways, where
 // each objective stands, and the layout of the dependency graph. The server
 // keeps the same relations for the lead (project/objectives.ts).

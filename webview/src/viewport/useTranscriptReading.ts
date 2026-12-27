@@ -64,6 +64,7 @@ export function useTranscriptReading(
     activeWs,
     connected,
     snapshotReady,
+    hasError,
     transcriptMessages,
     transcript.geometry,
     transcript.indices,

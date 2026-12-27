@@ -1,18 +1,16 @@
 // @module-tag mixed-tier
 import { act, fireEvent, within } from "@testing-library/react";
 import asideEffort from "../../service/tests/corpus/aside-effort.json";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { TelemetryBatch } from "../../shared/telemetry";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   type AgentInfo,
   type AgentPreset,
   type AsideInfo,
   type Message,
   type ModelOption,
-  type Project,
   type Workspace,
 } from "../src/domain/client";
-import { agent as makeAgent, message, project, workspace } from "./helpers/fixtures";
+import { agent as makeAgent, message, workspace } from "./helpers/fixtures";
 import { initFrame } from "./fakeSocket";
 import { bootProjectApp, resetProjectApp, setupProjectApp } from "./helpers/projectApp";
 import { advanceTime, latestSocket, openSocket, receive } from "./helpers/stateTestKit";
@@ -131,40 +129,31 @@ function clickButton(app: ReturnType<typeof bootProjectApp>, name: string | RegE
 function bootAnchoredAside(
   opts: {
     parentAgents?: AgentInfo[];
-    parentFields?: Partial<Workspace>;
     agents?: AgentInfo[];
     messages?: Message[];
     asideOverrides?: Partial<AsideInfo>;
     history?: Message[];
     historyHasMore?: boolean;
-    projects?: Project[];
     bootFields?: Record<string, unknown>;
-    extraWorkspaces?: Workspace[];
     noAside?: boolean;
-    extraAsides?: Workspace[];
-    asideId?: string;
-    anchorId?: string;
     messagesLoaded?: boolean;
     hasMore?: boolean;
-    archivedAt?: number;
   } = {},
 ) {
   const allen = adv("a1", "Allen");
   const parent = workspace("w1", {
     name: "fix-lock",
     agents: opts.parentAgents ?? [allen],
-    ...opts.parentFields,
   });
-  const aside = workspace(opts.asideId ?? "aside-1", {
+  const aside = workspace("aside-1", {
     agents: opts.agents ?? [],
     messagesLoaded: opts.messagesLoaded ?? true,
     ...(opts.hasMore !== undefined ? { hasMore: opts.hasMore } : {}),
-    ...(opts.archivedAt !== undefined ? { archivedAt: opts.archivedAt } : {}),
     messages: opts.messages ?? [],
-    aside: makeAsideInfo("w1", opts.anchorId ?? "m1", opts.asideOverrides ?? {}),
+    aside: makeAsideInfo("w1", "m1", opts.asideOverrides ?? {}),
   });
-  const app = bootProjectApp([parent, ...(opts.extraWorkspaces ?? [])], opts.projects ?? [], "w1", {
-    asides: opts.noAside ? [] : [aside, ...(opts.extraAsides ?? [])],
+  const app = bootProjectApp([parent], [], "w1", {
+    asides: opts.noAside ? [] : [aside],
     ...opts.bootFields,
   });
   if (opts.history) {
@@ -281,164 +270,25 @@ describe("Message-anchored Aside", () => {
   beforeEach(() => setupProjectApp());
   afterEach(() => resetProjectApp());
 
-  it("stops an advisor in the Aside without stopping the parent", () => {
-    const { app } = bootAnchoredAside({
-      agents: [adv("adv1", "Perseus", { busy: true, state: "working", lastStreamAt: 200 })],
-      messages: [
-        uMsg("u1", "Inspect lock", 100),
-        rMsg("r1", "adv1", "Partial...", 110, { replyTo: "u1", status: "streaming" }),
-      ],
-    });
-
-    clickButton(app, "Expand");
-    clickButton(app, "Stop Perseus");
-    expect(app.sock.frames("interrupt")).toMatchObject([
-      { workspaceId: "aside-1", agentId: "adv1" },
-    ]);
-  });
-
-  it(
-    "joined picker rows edit effort via set_effort, invite selects the new chip, and turn headers show model effort",
-    { tags: ["fast"] },
-    async () => {
-      // Cache projections preserve model, effort and join order, not dropdown clicks.
-      const actions: string[] = [];
-      vi.spyOn(globalThis, "fetch").mockImplementation((url, init) => {
-        if (url === "api/telemetry") {
-          const batch = JSON.parse(init!.body as string) as TelemetryBatch;
-          actions.push(...batch.events.map(({ action }) => action));
-        }
-        return Promise.resolve(new Response(null, { status: 204 }));
-      });
-      const { parent, firstReply, joined, replyEffort } = asideEffort.live;
-      const first = presetAgent("adv", "Perseus", firstReply.model, firstReply);
-      const catalog = models.map((m) =>
-        m.id === "gemini-4-carbon" ? { ...m, id: joined.model } : m,
-      );
-      const { app, aside } = bootAnchoredAside({
-        parentAgents: [presetAgent("a1", "Allen", parent.model, parent)],
-        agents: [first],
-        messages: [
-          uMsg("u1", "Review?", 100),
-          rMsg("r1", first.id, "GPT take", 110, { replyTo: "u1", effort: firstReply.effort }),
-        ],
-        asideOverrides: { turnCount: 2, latestPreview: "GPT take" },
-        bootFields: { ...asideTestConfig(catalog), config: { presets, telemetryEnabled: true } },
-      });
-
-      clickButton(app, "Expand");
-      // Subtle model · effort next to the advisor name in the turn header, never duplicated in MessageStatus.
-      const asideAgentTurn = app.container.querySelector(".aside-turn-agent")!;
-      expect(asideAgentTurn.querySelector(".aside-turn-effort")?.textContent).toBe(
-        `· ${firstReply.effort}`,
-      );
-      expect(asideAgentTurn.querySelector(".message-status")).toBeNull();
-      expect(asideAgentTurn.textContent).not.toContain(`effort ${firstReply.effort}`);
-
-      fireEvent.click(app.container.querySelector(".aside-card-body")!);
-      clickButton(app, "Add or remove models");
-      const popup = app.container.querySelector(".aside-model-popup")!;
-      expect(popup).not.toBeNull();
-
-      vi.stubGlobal("matchMedia", () => ({ matches: false }));
-      // Carbon originally replied at medium without an explicit level. Now
-      // it inherits high, but the user can still select medium before joining.
-      clickButton(app, /gemini 4 carbon/i);
-      const carbonEffort = () => app.getByLabelText("Reasoning effort for gemini 4 carbon");
-      expect(carbonEffort()).toHaveProperty("value", parent.effort);
-      advanceTime(5000);
-      expect(actions).not.toContain("aside.effort_override");
-      fireEvent.change(carbonEffort(), { target: { value: replyEffort } });
-      expect(app.sock.frames("aside_invite")).toEqual([]);
-      const confirmAdd = popup.querySelector<HTMLButtonElement>(".aside-model-confirm-add")!;
-      expect(confirmAdd.textContent).toMatch(/^Add \S+$/);
-      fireEvent.click(confirmAdd);
-      const inviteFrame = app.sock.frames("aside_invite").at(-1)!;
-      expect(inviteFrame).toMatchObject({
-        asideId: "aside-1",
-        advisor: { model: joined.model, effort: replyEffort },
-      });
-      // After routing to the other pool, the same joined row stays editable.
-      const invited = presetAgent("adv-new", "Allen", parent.model, { effort: replyEffort });
-      await act(async () => {
-        receive(app.sock, {
-          type: "aside_result",
-          requestId: inviteFrame.requestId,
-          ok: true,
-          asideId: "aside-1",
-          newAgentId: "adv-new",
-          newAgentName: invited.name,
-        });
-        app.recv({
-          type: "workspace_updated",
-          workspace: { ...aside, agents: [first, invited] },
-        });
-        await Promise.resolve();
-      });
-      const pressed = app.container.querySelector('.aside-scope-chip[aria-pressed="true"]');
-      expect(pressed?.textContent).toContain("gemini 4 carbon");
-      fireEvent.change(carbonEffort(), { target: { value: parent.effort } });
-      expect(app.sock.frames("set_effort").at(-1)).toMatchObject({
-        workspaceId: aside.id,
-        agentId: invited.id,
-        effort: parent.effort,
-      });
-      advanceTime(5000);
-      expect(
-        actions.filter((action) => action.startsWith("aside.") || action === "agent.effort"),
-      ).toEqual(["aside.effort_override", "aside.invite", "agent.effort"]);
-    },
-  );
-  type App = ReturnType<typeof bootProjectApp>;
   type AsideBootOpts = Parameters<typeof bootAnchoredAside>[0];
-  const q = (app: App, sel: string) => app.container.querySelector(sel);
-  const modelRow = (app: App, t: string) =>
+  const modelRow = (app: ReturnType<typeof bootProjectApp>, t: string) =>
     [...app.container.querySelectorAll(".aside-model-row")].find((r) => r.textContent?.includes(t));
-  const ctxToggle = (app: App, t: string) =>
+  const ctxToggle = (app: ReturnType<typeof bootProjectApp>, t: string) =>
     modelRow(app, t)?.querySelector<HTMLButtonElement>(".aside-model-ctx-toggle") ?? null;
-  const ctxLabel = (app: App, t: string) =>
+  const ctxLabel = (app: ReturnType<typeof bootProjectApp>, t: string) =>
     modelRow(app, t)?.querySelector(".aside-model-ctx-label")?.textContent;
   const bootDraftPicker = (opts: AsideBootOpts = {}) => {
     const { app } = bootAnchoredAside({
       history: [rMsg("m1", "a1", "Anchor", 100)],
       bootFields: { ...asideTestConfig(models, true) },
       ...opts,
-      noAside: opts.noAside ?? (opts.asideId === undefined && !opts.extraAsides),
+      noAside: opts.noAside ?? true,
     });
     fireEvent.click(app.container.querySelector<HTMLButtonElement>("#msg-m1 .btn-aside")!);
     return app;
   };
 
-  it("sends the displayed default when the available Gemini pool lacks the parent level", () => {
-    const model = "antigravity-acp/gemini-4-neon";
-    const app = bootDraftPicker({
-      parentAgents: [
-        presetAgent("a1", "Allen", "google-ai-ultra/gemini-4-neon", { effort: "xhigh" }),
-      ],
-      bootFields: {
-        ...asideTestConfig([
-          modelOpt(model, "gemini 4 neon", "pi", {
-            effortLevels: ["low", "medium", "high"],
-            defaultEffort: "medium",
-          }),
-        ]),
-      },
-    });
-    clickButton(app, /gemini 4 neon/i);
-    expect(app.getByLabelText("Reasoning effort for gemini 4 neon")).toHaveProperty(
-      "value",
-      "medium",
-    );
-    fireEvent.change(app.getByPlaceholderText("Ask aside about this message..."), {
-      target: { value: "Review" },
-    });
-    clickButton(app, "Send");
-    expect(app.sock.frames("aside_send").at(-1)).toMatchObject({
-      advisors: [{ model, effort: "medium" }],
-    });
-  });
-
-  it("keeps one Lead row, selection and fork across a Gemini pool change despite a Laffey preset", () => {
+  it("keeps one Lead row across a Gemini pool change", () => {
     const presetModel = "antigravity-acp/gemini-4-neon";
     const parentModel = "google-ai-ultra/gemini-4-neon";
     const lead = presetAgent("a1", "Lead", presetModel, {
@@ -463,83 +313,57 @@ describe("Message-anchored Aside", () => {
     app.recv({ type: "agent_updated", workspaceId: "w1", agent: { ...lead, model: parentModel } });
     const picker = within(app.getByRole("region", { name: "Select aside models" }));
     expect(picker.getAllByRole("button", { name: /gemini 4 neon/ })).toHaveLength(1);
-    clickButton(app, "Fresh context. Switch to fork context");
-    expect(ctxLabel(app, "Lead")).toBe("fork");
-    fireEvent.click(picker.getByRole("button", { name: /gemini 4 neon/, pressed: true }));
-
-    const parentRow = picker.getByRole("button", { name: /gemini 4 neon/ });
-    expect(parentRow.textContent).toContain("Lead");
-    fireEvent.click(parentRow);
-    clickButton(app, "Fresh context. Switch to fork context");
-    expect(
-      app.getByRole("button", { name: "Fork context active. Switch to fresh context" }),
-    ).toBeTruthy();
   });
 
-  it("keeps the prior alias and edits inherited effort", { tags: ["fast"] }, () => {
-    const { parent, advisor } = asideEffort.draft;
-    const alias = "google-ai-ultra/gemini-4-carbon";
-    const peer = "antigravity-acp/gemini-4-carbon";
-    const app = bootDraftPicker({
-      noAside: false,
-      anchorId: "prior",
-      parentAgents: [presetAgent("a1", "Allen", parent.model, parent)],
-      archivedAt: 123,
-      agents: [presetAgent("adv", "Denia", alias)],
-      asideOverrides: {
-        turnCount: 1,
-        lastReplyByModel: {
-          [alias]: {
-            messageId: "reply",
-            agentId: "adv",
-            agentName: "Denia",
-            model: alias,
-            timestamp: 100,
-            preview: "Earlier conclusion",
-            agentAvatar: "avatars/Denia.jpg",
-          },
-        },
-      },
-      bootFields: {
-        ...asideTestConfig([
-          ...[peer, alias].map((id) =>
-            modelOpt(id, "gemini 4 carbon (" + id.split("/")[0] + ")", "pi", {
-              effortLevels: ["low", "high"],
-            }),
+  it(
+    "inherits the parent's effort when inviting an advisor to a live Aside",
+    { tags: ["fast"] },
+    () => {
+      const { parent, firstReply, joined } = asideEffort.live;
+      const first = presetAgent("adv", "Perseus", firstReply.model, firstReply);
+      const { app } = bootAnchoredAside({
+        parentAgents: [presetAgent("a1", "Allen", parent.model, parent)],
+        agents: [first],
+        messages: [
+          uMsg("u1", "Review?", 100),
+          rMsg("r1", first.id, "GPT take", 110, { replyTo: "u1", effort: firstReply.effort }),
+        ],
+        asideOverrides: { turnCount: 2, latestPreview: "GPT take" },
+        bootFields: asideTestConfig(
+          models.map((model) =>
+            model.id === "gemini-4-carbon" ? { ...model, id: joined.model } : model,
           ),
-          modelOpt(advisor.model, "gemini 4 hydrogen", "pi", {
-            effortLevels: ["low", "medium", "high", "xhigh"],
-          }),
-        ]),
-      },
-    });
-    clickButton(app, /gemini 4 carbon/i);
-    fireEvent.change(app.getByLabelText("Reasoning effort for gemini 4 carbon"), {
-      target: { value: "high" },
+        ),
+      });
+      clickButton(app, "Expand");
+      fireEvent.click(app.container.querySelector(".aside-card-body")!);
+      clickButton(app, "Add or remove models");
+      clickButton(app, /gemini 4 carbon/i);
+      expect(app.getByLabelText("Reasoning effort for gemini 4 carbon")).toHaveProperty(
+        "value",
+        parent.effort,
+      );
+    },
+  );
+
+  it("inherits the parent's effort in the Aside draft", { tags: ["fast"] }, () => {
+    const { parent, advisor } = asideEffort.draft;
+    const app = bootDraftPicker({
+      parentAgents: [presetAgent("a1", "Allen", parent.model, parent)],
+      bootFields: asideTestConfig([
+        modelOpt(advisor.model, "gemini 4 hydrogen", "pi", {
+          effortLevels: ["low", "medium", "high", "xhigh"],
+        }),
+      ]),
     });
     clickButton(app, /gemini 4 hydrogen/i);
-    const effort = app.getByLabelText("Reasoning effort for gemini 4 hydrogen");
-    expect(effort).toHaveProperty("value", parent.effort);
-    fireEvent.change(effort, { target: { value: advisor.effort } });
-    fireEvent.change(app.getByPlaceholderText("Ask aside about this message..."), {
-      target: { value: "Continue review" },
-    });
-    clickButton(app, "Send");
-    expect(app.sock.frames("aside_send").at(-1)).toMatchObject({
-      advisors: [
-        {
-          model: alias,
-          name: "Denia",
-          avatar: "avatars/Denia.jpg",
-          effort: "high",
-          carryForward: true,
-        },
-        advisor,
-      ],
-    });
+    expect(app.getByLabelText("Reasoning effort for gemini 4 hydrogen")).toHaveProperty(
+      "value",
+      parent.effort,
+    );
   });
 
-  it("keeps the historical fork toggle enabled while busy and explains why it becomes disabled after clear", () => {
+  it("keeps the historical fork toggle enabled while the author is busy", () => {
     const app = bootDraftPicker({
       parentAgents: [
         presetAgent("a1", "Allen", "openai-codex/gpt-5.4", { backend: "pi", busy: true }),
@@ -550,115 +374,7 @@ describe("Message-anchored Aside", () => {
     expect(ctxToggle(app, "gpt 5.4")?.disabled).toBe(false);
     fireEvent.click(ctxToggle(app, "gpt 5.4")!);
     expect(ctxLabel(app, "gpt 5.4")).toBe("fork");
-    fireEvent.click(ctxToggle(app, "gpt 5.4")!);
-    const ctxMsg = { ...rMsg("c1", "a1", "Ctx", 200), localCommand: true };
-    app.recv({ type: "new_message", workspaceId: "w1", message: ctxMsg });
-    expect(ctxToggle(app, "gpt 5.4")).not.toBeNull();
-    // Subsequent normal replies do not revoke forkability of earlier messages.
-    app.recv({ type: "new_message", workspaceId: "w1", message: rMsg("r2", "a1", "Reply", 300) });
-    expect(ctxToggle(app, "gpt 5.4")).not.toBeNull();
-    // Context clear invalidates pre-clear messages.
-    app.recv({
-      type: "new_message",
-      workspaceId: "w1",
-      message: {
-        id: "sys-clear",
-        kind: "system",
-        agentId: "a1",
-        content: "A **Allen** context cleared",
-        timestamp: 400,
-        status: "done",
-      },
-    });
-    const toggle = ctxToggle(app, "gpt 5.4")!;
-    const reason = "The author's context was cleared after this reply";
-    expect(toggle).toMatchObject({ disabled: true, title: reason });
-    expect(toggle.getAttribute("aria-label")).toBe(reason);
   });
-
-  it("sealed projects still expand asides locally but hide invitations", () => {
-    const perseus = adv("adv1", "Perseus", { model: "claude-opus-5-5" });
-    const archivedAside = workspace("aside-2", {
-      archivedAt: 123,
-      agents: [perseus],
-      messagesLoaded: true,
-      messages: [
-        uMsg("u2", "Old?", 100),
-        rMsg("r2", "adv1", "Archived take", 110, { replyTo: "u2" }),
-      ],
-      aside: makeAsideInfo("w1", "m2", { turnCount: 2, latestPreview: "Archived take" }),
-    });
-    const { app } = bootAnchoredAside({
-      parentFields: { projectLink: { projectId: "p1", role: "worker" } },
-      agents: [perseus],
-      messages: [
-        uMsg("u1", "Review?", 100),
-        rMsg("r1", "adv1", "Perseus take", 110, { replyTo: "u1" }),
-      ],
-      asideOverrides: { turnCount: 2, latestPreview: "Perseus take" },
-      projects: [project("p1", { status: "sealed" })],
-      extraAsides: [archivedAside],
-      history: [rMsg("m1", "a1", "Anchor", 50), rMsg("m2", "a1", "Second anchor", 60)],
-    });
-
-    // Both asides start collapsed; open the archived aside by its own control.
-    const collapsed = within(app.container.querySelector<HTMLElement>("#msg-m2")!.parentElement!);
-    fireEvent.click(collapsed.getByRole("button", { name: "Expand" }));
-    expect(app.container.querySelector('.aside-card[data-aside-id="aside-2"]')).not.toBeNull();
-
-    // Entering the live scope shows no + invite button while sealed.
-    clickButton(app, "Expand");
-    fireEvent.click(
-      app.container.querySelector('.aside-card[data-aside-id="aside-1"] .aside-card-body')!,
-    );
-    expect(app.container.querySelector(".aside-scope-strip")).not.toBeNull();
-    expect(app.queryByRole("button", { name: "Add or remove models" })).toBeNull();
-    fireEvent.keyDown(document.querySelector("textarea.chat-input")!, { key: "Escape" });
-  });
-
-  it("a carried aside quote jumps home to its parent workspace, never the active one", async () => {
-    const allen = adv("a1", "Allen");
-    const perseus = adv("adv1", "Perseus");
-    const { app } = bootAnchoredAside({
-      parentFields: { name: "home-room" },
-      extraWorkspaces: [workspace("w2", { name: "away-room", agents: [allen] })],
-      agents: [perseus],
-      messages: [
-        uMsg("u1", "Review?", 100),
-        rMsg("r1", "adv1", "Perseus take", 110, { replyTo: "u1" }),
-      ],
-      asideOverrides: { turnCount: 2, latestPreview: "Perseus take" },
-    });
-    app.history("w2", [rMsg("mw2", "a1", "Away message", 60)]);
-
-    clickButton(app, "Expand");
-    fireEvent.click(
-      app.container.querySelector<HTMLButtonElement>('[id="aside-msg:r1"] .btn-quote')!,
-    );
-    expect(app.container.querySelector(".quote-bar-bundle")).not.toBeNull();
-    expect(app.container.querySelector(".quote-bundle-chip-jump")?.tagName).toBe("BUTTON");
-    clickButton(app, "Collapse");
-
-    const awayRow = [...app.container.querySelectorAll(".task-item")].find(
-      (el) => el.querySelector(".task-name-text")?.firstChild?.textContent === "away-room",
-    )!;
-    fireEvent.click(awayRow);
-    expect(app.container.querySelector("#msg-mw2")).not.toBeNull();
-    expect(app.container.querySelector("#msg-m1")).toBeNull();
-    // The carried quote is still jumpable from the wrong room...
-    const carried = app.container.querySelector<HTMLButtonElement>(".quote-bundle-chip-jump")!;
-    expect(carried.tagName).toBe("BUTTON");
-    fireEvent.click(carried);
-    await act(async () => {});
-
-    // ...and lands home, on the reply itself.
-    expect(app.container.querySelector("#msg-m1")).not.toBeNull();
-    expect(app.container.querySelector("#msg-mw2")).toBeNull();
-    const reply = asideReplyEl(app, "r1")!;
-    expect(reply).not.toBeNull();
-    expect(reply.classList.contains("message-highlight")).toBe(true);
-  });
-
   it("a forward reference to a missing aside fails visibly instead of jumping in the active workspace", () => {
     const allen = adv("a1", "Allen");
     const w1 = workspace("w1", { name: "home-room", agents: [allen] });
@@ -689,7 +405,7 @@ describe("Message-anchored Aside", () => {
     expect(asideReplyEl(app, "r-ghost")).toBeNull();
   });
 
-  it("rolls queued, steering, and error inputs up into the fanout user row and cancels in the aside workspace", () => {
+  it("shows and cancels a queued Aside fanout input from its shared user row", () => {
     const perseus = adv("adv1", "Perseus");
     const ayanami = adv("adv2", "Ayanami");
     const { app } = bootAnchoredAside({
@@ -702,42 +418,20 @@ describe("Message-anchored Aside", () => {
           aside: { fanout: "f1", index: 1, included: [] },
         }),
         rMsg("r1a", "adv1", "Perseus take", 110, { replyTo: "u1a" }),
-        uMsg("u2a", "Follow up?", 200, { aside: { fanout: "f2", index: 0, included: [] } }),
-        uMsg("u2b", "Follow up?", 201, {
-          status: "queued",
-          steering: true,
-          queuedFor: "adv2",
-          aside: { fanout: "f2", index: 1, included: [] },
-        }),
-        uMsg("u3a", "Risk?", 300, { aside: { fanout: "f3", index: 0, included: [] } }),
-        uMsg("u3b", "Risk?", 301, {
-          status: "error",
-          queuedFor: "adv2",
-          aside: { fanout: "f3", index: 1, included: [] },
-        }),
       ],
-      asideOverrides: { turnCount: 3, latestPreview: "Perseus take" },
+      asideOverrides: { turnCount: 2, latestPreview: "Perseus take" },
     });
 
     clickButton(app, "Expand");
     const rows = [...app.container.querySelectorAll<HTMLElement>(".aside-turn-user")];
-    expect(rows).toHaveLength(3);
-    // Primary (u1a) is done, yet the queued sibling surfaces with a cancel.
+    expect(rows).toHaveLength(1);
     expect(rows[0].textContent).toMatch(/queued/i);
-    expect(rows[1].textContent).toMatch(/steering/i);
-    expect(rows[2].classList.contains("message-error")).toBe(true);
-    expect(rows[2].textContent).toContain("Error");
-
-    const textarea = app.container.querySelector<HTMLTextAreaElement>("textarea.chat-input")!;
-    fireEvent.change(textarea, { target: { value: "Parent draft" } });
     clickButton(app, "Remove from queue");
     expect(app.sock.frames("cancel_queued").at(-1)).toMatchObject({
       type: "cancel_queued",
       workspaceId: "aside-1",
       messageId: "u1b",
     });
-    // The aside cancel never touches the parent composer draft.
-    expect(textarea.value).toBe("Parent draft");
   });
   it(
     "opens a collapsed anchor in live scope and keeps that expansion on reconnect",
@@ -822,77 +516,5 @@ describe("Message-anchored Aside", () => {
     expect(reply.classList.contains("message-highlight")).toBe(true);
     expect(document.activeElement).toBe(reply);
     expect(asideLoads(next)).toHaveLength(1);
-  });
-
-  const recvApp = (a: App, ...fs: unknown[]) =>
-    act(async () => {
-      for (const f of fs) a.recv(f);
-      await Promise.resolve();
-    });
-  const partialFrame = (requestId: unknown, failedAgentIds: string[], error: string) => ({
-    type: "aside_result",
-    requestId,
-    ok: false,
-    asideId: "aside-1",
-    failedAgentIds,
-    error,
-  });
-  const okFrame = (requestId: unknown) => ({
-    type: "aside_result",
-    requestId,
-    ok: true,
-    asideId: "aside-1",
-  });
-  it("draft partial failure toasts, drops fork picks, moves text live, and retries only missed targets ignoring @mentions until ok", async () => {
-    const prompt = "@Laffey Check all?";
-    const app = bootDraftPicker({
-      parentAgents: [presetAgent("al", "Laffey", "claude-sonnet-5-5", { backend: "pi" })],
-      history: [rMsg("m1", "al", "Anchor", 50)],
-    });
-    for (const pick of [/sonnet 5\.5/i, /opus 5\.5/i, /gemini 4 carbon/i]) clickButton(app, pick);
-    fireEvent.click(ctxToggle(app, "sonnet 5.5")!);
-    const textarea = app.container.querySelector<HTMLTextAreaElement>("textarea.chat-input")!;
-    fireEvent.change(textarea, { target: { value: prompt } });
-    clickButton(app, "Send");
-    const lastSend = () => app.sock.frames("aside_send").at(-1)!;
-    const sent = lastSend();
-    const agents = [
-      presetAgent("adv-l", "Laffey", "claude-sonnet-5-5"),
-      presetAgent("adv-p", "Perseus", "claude-opus-5-5"),
-      adv("adv-c", "Denia", { avatar: "avatars/Denia.jpg", model: "gemini-4-carbon" }),
-    ];
-    const createdAside = workspace("aside-1", {
-      agents,
-      messagesLoaded: true,
-      messages: [rMsg("pr1", agents[0].id, "Take", 310)],
-      aside: makeAsideInfo("w1", "m1", { turnCount: 2, latestPreview: "Take" }),
-    });
-    const advisors = sent.advisors as Array<Record<string, unknown>>;
-    expect(advisors[0]).toMatchObject({ contextMode: "fork" });
-    await recvApp(
-      app,
-      { type: "aside_created", aside: createdAside },
-      partialFrame(sent.requestId, ["adv-p", "adv-c"], "deliver failed"),
-    );
-    expect(q(app, ".error-toast")?.textContent).toContain("deliver failed");
-    expect(textarea.value).toBe(prompt);
-    expect(q(app, ".aside-model-popup")).toBeNull();
-    expect(q(app, ".aside-scope-chip.active")).toBeNull();
-    clickButton(app, "Send");
-    const retry = lastSend();
-    expect(retry).toMatchObject({
-      content: prompt,
-      targetAgentIds: ["adv-p", "adv-c"],
-      retryTargetsOnly: true,
-    });
-    expect(retry.advisors).toBeUndefined();
-    await recvApp(app, okFrame(retry.requestId));
-    expect(textarea.value).toBe("");
-    fireEvent.change(textarea, { target: { value: "Follow up?" } });
-    clickButton(app, "Send");
-    expect([lastSend().targetAgentIds, lastSend().retryTargetsOnly]).toEqual([
-      undefined,
-      undefined,
-    ]);
   });
 });

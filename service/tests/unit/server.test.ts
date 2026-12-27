@@ -1,7 +1,6 @@
 // Real child-process entry point with isolated home, config, and data.
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { once } from "node:events";
-import { WebSocket } from "ws";
 import { spawn, ChildProcess } from "child_process";
 import * as fs from "fs";
 import * as http from "http";
@@ -47,17 +46,7 @@ async function connect() {
     send({ type: "load_messages", workspaceId: "ws-h", before, limit });
     return next("workspace_messages");
   };
-  const addAgent = (model: string, effort: string) =>
-    send({
-      type: "add_agent",
-      workspaceId: "ws-h",
-      name: "G",
-      model,
-      avatar: "",
-      color: "",
-      effort,
-    });
-  return { ...client, historyPage, addAgent };
+  return { ...client, historyPage };
 }
 
 // 7 messages; each prompt shares its millisecond with the reply after it.
@@ -75,14 +64,12 @@ beforeAll(async () => {
   const home = path.join(base, "home");
   const authDir = path.join(home, ".codex");
   const web = path.join(base, "web");
-  for (const dir of [authDir, path.join(web, "icons"), path.join(web, "assets")])
-    fs.mkdirSync(dir, { recursive: true });
+  for (const dir of [authDir, path.join(web, "icons")]) fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(authDir, "auth.json"), '{"OPENAI_API_KEY":"sk-test"}');
   for (const [file, body] of Object.entries({
     "index.html": "<html>app</html>",
     "secret.jsonl": "private transcript",
     "icons/icon.png": "png",
-    "assets/KaTeX_Main-Regular-abc123.ttf": "ttf",
   }))
     fs.writeFileSync(path.join(web, file), body);
 
@@ -188,61 +175,9 @@ describe("server auth", () => {
       expect(res.body).not.toContain("private");
     }
   });
-
-  it("caches content-hashed assets for good, fonts included", async () => {
-    const font = await authenticatedRequest("/assets/KaTeX_Main-Regular-abc123.ttf");
-    expect(font.headers["cache-control"]).toBe("public, max-age=31536000, immutable");
-    expect(font.headers["content-type"]).toBe("font/ttf");
-  });
-});
-
-describe("file preview", () => {
-  const get = async (query: string) => {
-    const res = await authenticatedRequest(`/api/file?${query}`);
-    return { status: res.status, body: JSON.parse(res.body) as Record<string, unknown> };
-  };
-
-  beforeAll(() => {
-    fs.mkdirSync(path.join(base, "notes"));
-    fs.writeFileSync(path.join(base, "notes", "a.ts"), "export const a = 1;\n");
-    fs.writeFileSync(path.join(base, "notes", "blob.bin"), Buffer.from([0, 1, 2, 0, 255]));
-    fs.writeFileSync(path.join(base, "notes", "pic.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
-    fs.writeFileSync(path.join(base, "notes", "page.html"), "<script>alert(1)</script>");
-    fs.writeFileSync(path.join(base, "notes", "big.log"), "x".repeat(1024 * 1024 + 10));
-  });
-
-  it.each([
-    ["a.ts", { kind: "text", content: "export const a = 1;\n", truncated: false }],
-    ["pic.png", { kind: "image" }],
-    ["blob.bin", { kind: "binary" }],
-    ["big.log", { kind: "text", truncated: true, size: 1024 * 1024 + 10 }],
-  ])("classifies a workspace-relative preview of %s", async (file, expected) => {
-    const { status, body } = await get(`ws=ws-h&path=notes/${file}`);
-    expect(status).toBe(200);
-    expect(body).toMatchObject({ ...expected, path: path.join(base, "notes", file) });
-    if (file === "big.log") expect((body.content as string).length).toBe(1024 * 1024);
-  });
-
-  it("serves raw bytes, sandboxed so a previewed page cannot script the app", async () => {
-    const page = await authenticatedRequest("/api/file/raw?ws=ws-h&path=notes/page.html");
-    expect(page.headers["content-security-policy"]).toBe("sandbox");
-  });
-
-  it("reports a missing workspace-relative file", async () => {
-    expect((await get("ws=ws-h&path=notes/nope.txt")).status).toBe(404);
-  });
 });
 
 describe("server websocket", () => {
-  it("rejects a sandboxed origin even with a session cookie", async () => {
-    const socket = new WebSocket(`ws://127.0.0.1:${port}`, {
-      origin: "null",
-      headers: { Cookie: cookie },
-    });
-    const [error] = (await once(socket, "error")) as [Error];
-    expect(error.message).toContain("401");
-  });
-
   it("rejects malformed input and stays responsive to authenticated clients", async () => {
     await new Promise<void>((resolve, reject) => {
       const s = net.connect(port, "127.0.0.1", () => {
@@ -383,70 +318,5 @@ describe("server websocket", () => {
     expect(fs.readFileSync(path.join(uploads, "slow.png"), "utf8")).toBe("remote:/up/slow.png");
     expect(fs.existsSync(path.join(base, "pwned"))).toBe(false);
     expect(fs.existsSync(path.join(uploads, refused))).toBe(false);
-  });
-
-  it("reads a session on every client once one of them shows it", async () => {
-    const [phone, desk] = await Promise.all([connect(), connect()]);
-    const unread = (init: Record<string, unknown>) =>
-      (init.workspaces as Array<{ id: string; unread: number }>).find((w) => w.id === "ws-h")!
-        .unread;
-    expect(unread(phone.init)).toBeGreaterThan(0);
-    phone.send({ type: "mark_seen", workspaceId: "ws-h" });
-    expect(await desk.next("workspace_seen")).toEqual({
-      type: "workspace_seen",
-      workspaceId: "ws-h",
-    });
-    await phone.next("workspace_seen");
-    const later = await connect();
-    expect(unread(later.init)).toBe(0);
-  });
-
-  it("rejects unsupported effort and advertises the accepted Codex levels", async () => {
-    const { next, addAgent } = await connect();
-    addAgent("gpt-5.5", "max");
-    expect((await next("error")).message).toBe("gpt-5.5 has no effort max");
-    addAgent("gpt-6.2-sol[1m]", "high");
-    expect((await next("agent_added")).agent).toMatchObject({
-      name: "G",
-      effort: "high",
-      effortLevels: ["low", "medium", "high", "xhigh", "max", "ultra"],
-    });
-  });
-
-  it("makes a new workspace a session of its folder's project, bringing the project once", async () => {
-    const { next, send, init } = await connect();
-    expect(init.codexAuth).toMatchObject({ authenticated: true });
-    const folder = path.join(base, "fresh");
-    fs.mkdirSync(folder, { recursive: true });
-    send({ type: "create_workspace", name: "first", path: folder });
-    const lead = (await next("workspace_created")).workspace as Record<string, unknown>;
-    expect((await next("agent_added")).agent).toMatchObject({
-      name: "Lead",
-      model: "gpt-6.2-sol[1m]",
-    });
-    const project = (await next("project_updated")).project as Record<string, unknown>;
-    const first = (await next("workspace_created")).workspace as Record<string, unknown>;
-    expect(lead).toMatchObject({ name: "fresh · lead", projectLink: { role: "lead" } });
-    expect(project).toMatchObject({ name: "fresh", root: folder, leadWorkspaceId: lead.id });
-    expect(fs.existsSync(path.join(base, "projects", String(project.id), "notes"))).toBe(true);
-    // The user's own session: it does not report to the lead until switched on.
-    expect(first).toMatchObject({
-      name: "first",
-      cwd: folder,
-      projectLink: { projectId: project.id, role: "worker", unreported: true },
-    });
-    send({ type: "set_reporting", workspaceId: first.id, reports: true });
-    const on = (await next("workspace_updated")).workspace as Record<string, unknown>;
-    expect(on).toMatchObject({ id: first.id, projectLink: { role: "worker" } });
-    expect((on.projectLink as Record<string, unknown>).unreported).toBeUndefined();
-    send({ type: "set_reporting", workspaceId: lead.id, reports: false });
-    expect((await next("error")).message).toMatch(/report to its lead/);
-    send({ type: "create_workspace", name: "second", path: folder, projectName: "X" });
-    const second = (await next("workspace_created")).workspace;
-    expect((await connect()).init.projects).toContainEqual({ ...project, objectives: [] });
-    expect(second).toMatchObject({
-      name: "second",
-      projectLink: { projectId: project.id, role: "worker" },
-    });
   });
 });

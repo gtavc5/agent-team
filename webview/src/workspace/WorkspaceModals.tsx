@@ -1,6 +1,7 @@
+import { Toast } from "../ui/Toast";
 import type { ComponentProps, ReactNode } from "react";
 import type { Project, UiDialogRequest, Workspace } from "../domain/client";
-import { uiDialogKey } from "../state/uiDialogs";
+import { uiDialogKey, type selectUiDialogs } from "../state/uiDialogs";
 import {
   AddAgentDialog,
   CodexSetupDialog,
@@ -9,61 +10,64 @@ import {
   CreateWorkspaceDialog,
 } from "./dialogs";
 import { UiDialogModal } from "./UiDialogModal";
-import type { WorkspaceModalState } from "./useWorkspaceDialogs";
+
+export type BaseModal =
+  | { kind: "createSession"; path?: string }
+  | { kind: "createProject" }
+  | { kind: "createChat" }
+  | { kind: "purge"; projectId: string | null }
+  | { kind: "deleteProject"; projectId: string }
+  | { kind: "sealProject"; projectId: string }
+  | { kind: "addAgent"; workspaceId: string };
+
+export interface ModalControls {
+  base: BaseModal | null;
+  closeBase: () => void;
+  codexSetupOpen: boolean;
+  openCodexSetup: () => void;
+  closeCodexSetup: () => void;
+}
 
 type AddAgentProps = ComponentProps<typeof AddAgentDialog>;
 type CodexSetupProps = ComponentProps<typeof CodexSetupDialog>;
 type CreateWorkspaceProps = ComponentProps<typeof CreateWorkspaceDialog>;
 type UiDialogProps = ComponentProps<typeof UiDialogModal>;
-type ModalConnection = Pick<AddAgentProps, "presets" | "models"> &
+type ModalCatalog = Pick<AddAgentProps, "presets" | "models"> &
   Pick<CodexSetupProps, "codexAuth"> &
   Pick<CreateWorkspaceProps, "hosts" | "dirSuggestions"> & {
     recheckingCodexAuth: CodexSetupProps["rechecking"];
-    recheckCodexAuth: CodexSetupProps["onRecheck"];
-    listDirs: CreateWorkspaceProps["onListDirs"];
-    createWorkspace: CreateWorkspaceProps["onCreate"];
-    createProject: ComponentProps<typeof CreateProjectDialog>["onCreate"];
-    purgeArchived: (projectId: string | null) => void;
-    sealProject: (projectId: string) => void;
-    deleteProject: (projectId: string) => void;
-    addAgent: (workspaceId: string, ...agent: Parameters<AddAgentProps["onAdd"]>) => void;
-    interrupt: (workspaceId: string, agentIds: string[], dialog: UiDialogRequest) => void;
-    setUiDialogDraft: UiDialogProps["onDraftChange"];
-    respondUiDialog: UiDialogProps["onRespond"];
   };
 
+// The view needs a narrow set of actions, independently of catalog updates.
+interface ModalActions {
+  recheckCodexAuth: CodexSetupProps["onRecheck"];
+  listDirs: CreateWorkspaceProps["onListDirs"];
+  createWorkspace: CreateWorkspaceProps["onCreate"];
+  createChat: AddAgentProps["onAdd"];
+  createProject: ComponentProps<typeof CreateProjectDialog>["onCreate"];
+  purgeArchived: (projectId: string | null) => void;
+  sealProject: (projectId: string) => void;
+  deleteProject: (projectId: string) => void;
+  addAgent: (workspaceId: string, ...agent: Parameters<AddAgentProps["onAdd"]>) => void;
+  interrupt: (workspaceId: string, agentIds: string[], dialog: UiDialogRequest) => void;
+  setUiDialogDraft: UiDialogProps["onDraftChange"];
+  respondUiDialog: UiDialogProps["onRespond"];
+}
+
 interface WorkspaceModalsProps {
-  dialogs: WorkspaceModalState;
+  dialogs: ModalControls;
+  currentDialog?: UiDialogRequest;
   board?: ReactNode;
   projects: Project[];
   workspaces: Workspace[];
-  connection: ModalConnection;
+  catalog: ModalCatalog;
+  actions: ModalActions;
 }
 
 export function WorkspaceModals(props: WorkspaceModalsProps) {
-  const { dialogs, board, projects, workspaces, connection } = props;
+  const { dialogs, currentDialog, board, projects, workspaces, actions, catalog } = props;
   const { base, closeBase, codexSetupOpen, openCodexSetup, closeCodexSetup } = dialogs;
-  const { currentDialog } = dialogs.requests;
-  const {
-    presets,
-    models,
-    codexAuth,
-    recheckingCodexAuth,
-    recheckCodexAuth,
-    hosts,
-    listDirs,
-    dirSuggestions,
-    createWorkspace,
-    createProject,
-    purgeArchived,
-    sealProject,
-    deleteProject,
-    addAgent,
-    interrupt,
-    setUiDialogDraft,
-    respondUiDialog,
-  } = connection;
-
+  const { presets, models, codexAuth, recheckingCodexAuth, hosts, dirSuggestions } = catalog;
   const projectToDelete =
     base?.kind === "deleteProject" ? projects.find((p) => p.id === base.projectId) : undefined;
   const addAgentWorkspace =
@@ -78,9 +82,9 @@ export function WorkspaceModals(props: WorkspaceModalsProps) {
       {base?.kind === "createProject" && (
         <CreateProjectDialog
           onClose={closeBase}
-          onCreate={createProject}
+          onCreate={actions.createProject}
           hosts={hosts}
-          onListDirs={listDirs}
+          onListDirs={actions.listDirs}
           dirSuggestions={dirSuggestions}
         />
       )}
@@ -89,8 +93,8 @@ export function WorkspaceModals(props: WorkspaceModalsProps) {
         <CreateWorkspaceDialog
           hosts={hosts}
           onClose={closeBase}
-          onCreate={createWorkspace}
-          onListDirs={listDirs}
+          onCreate={actions.createWorkspace}
+          onListDirs={actions.listDirs}
           dirSuggestions={dirSuggestions}
           initialPath={base.path}
           projectFolders={[
@@ -106,7 +110,7 @@ export function WorkspaceModals(props: WorkspaceModalsProps) {
           body={purgeBody(workspaces, projects, base.projectId)}
           confirmLabel="Delete all"
           danger
-          onConfirm={() => purgeArchived(base.projectId)}
+          onConfirm={() => actions.purgeArchived(base.projectId)}
           onClose={closeBase}
         />
       )}
@@ -120,7 +124,7 @@ export function WorkspaceModals(props: WorkspaceModalsProps) {
           body="Sealing stops its sessions and makes its history, board and notes permanently read-only."
           confirmLabel="Seal project"
           danger
-          onConfirm={() => sealProject(base.projectId)}
+          onConfirm={() => actions.sealProject(base.projectId)}
           onClose={closeBase}
         />
       )}
@@ -131,7 +135,7 @@ export function WorkspaceModals(props: WorkspaceModalsProps) {
           body={deleteProjectBody(workspaces, projectToDelete)}
           confirmLabel="Delete project"
           danger
-          onConfirm={() => deleteProject(projectToDelete.id)}
+          onConfirm={() => actions.deleteProject(projectToDelete.id)}
           onClose={closeBase}
         />
       )}
@@ -140,23 +144,29 @@ export function WorkspaceModals(props: WorkspaceModalsProps) {
         <UiDialogModal
           key={uiDialogKey(currentDialog)}
           dialog={currentDialog}
-          onDraftChange={setUiDialogDraft}
-          onRespond={respondUiDialog}
+          onDraftChange={actions.setUiDialogDraft}
+          onRespond={actions.respondUiDialog}
           onStop={() =>
-            interrupt(currentDialog.workspaceId, [currentDialog.agentId], currentDialog)
+            actions.interrupt(currentDialog.workspaceId, [currentDialog.agentId], currentDialog)
           }
         />
       )}
 
-      {base?.kind === "addAgent" && addAgentWorkspace && !addAgentProjectSealed && (
+      {(base?.kind === "createChat" ||
+        (base?.kind === "addAgent" && addAgentWorkspace && !addAgentProjectSealed)) && (
         <AddAgentDialog
+          newChat={base.kind === "createChat"}
           presets={presets}
           models={models}
           codexAuth={codexAuth}
           onOpenCodexSetup={openCodexSetup}
           suspended={codexSetupOpen}
           onClose={closeBase}
-          onAdd={(...agent) => addAgent(base.workspaceId, ...agent)}
+          onAdd={
+            base.kind === "createChat"
+              ? actions.createChat
+              : (...agent) => actions.addAgent(base.workspaceId, ...agent)
+          }
         />
       )}
 
@@ -164,7 +174,7 @@ export function WorkspaceModals(props: WorkspaceModalsProps) {
         <CodexSetupDialog
           codexAuth={codexAuth}
           rechecking={recheckingCodexAuth}
-          onRecheck={recheckCodexAuth}
+          onRecheck={actions.recheckCodexAuth}
           onClose={closeCodexSetup}
         />
       )}
@@ -173,23 +183,29 @@ export function WorkspaceModals(props: WorkspaceModalsProps) {
 }
 
 export function WorkspaceDialogAlert({
-  requests: { otherDialog, otherDialogCount },
+  requests: { currentDialog, otherDialog, otherDialogCount },
   onSelectWorkspace,
 }: {
-  requests: WorkspaceModalState["requests"];
+  requests: ReturnType<typeof selectUiDialogs>;
   onSelectWorkspace: (id: string) => void;
 }) {
-  if (!otherDialog) return null;
+  if (currentDialog || !otherDialog) return null;
   return (
-    <div className="ui-dialog-alert" role="alert">
-      <span>
-        {otherDialogCount} other session{otherDialogCount === 1 ? "" : "s"} waiting for your
-        response
-      </span>
-      <button type="button" onClick={() => onSelectWorkspace(otherDialog.workspaceId)}>
+    <Toast
+      role="alert"
+      tone="warning"
+      title={
+        otherDialogCount === 1 ? "1 session needs you" : `${otherDialogCount} sessions need you`
+      }
+    >
+      <button
+        type="button"
+        className="btn-inline btn-quiet"
+        onClick={() => onSelectWorkspace(otherDialog.workspaceId)}
+      >
         Open session
       </button>
-    </div>
+    </Toast>
   );
 }
 

@@ -38,7 +38,8 @@ function syncStack() {
 
 type DialogKeys = {
   onEscape: () => void;
-  initialFocus?: string;
+  // null keeps focus on the dialog itself while its children load.
+  initialFocus?: string | null;
   suspended?: boolean;
   priority?: number;
 };
@@ -62,6 +63,7 @@ export function useDialogKeys(
       frame,
       priority,
       focus: () => {
+        if (initialFocus === null) return frame.focus();
         const items = focusable();
         (items.find((item) => item.matches(initialFocus)) ?? items[0] ?? frame).focus();
       },

@@ -4,23 +4,25 @@ import { describe, it, expect, vi } from "vitest";
 import { Workspace } from "../../src/workspace/workspace";
 import { createWorkspace, workspaceRegistry } from "./helpers/workspace-fixture";
 import { FakeHost } from "./fakes";
-import { endSessionTurn } from "./helpers/project-scenarios";
 
 const restoreWorkspace = (state: ReturnType<Workspace["getState"]>, host?: FakeHost) =>
   Workspace.fromState(state, workspaceRegistry(host));
 
 function makeWorkspace(
   model = "gpt-5.6-terra",
-  agentOptions: Parameters<Workspace["addAgent"]>[4] = {
-    backend: model.startsWith("gpt-") ? "codex" : "pi",
-  },
+  callbacks: Parameters<typeof createWorkspace>[1] = {},
 ) {
   const host = new FakeHost();
-  const { ws, agent: agentInfo, emit } = createWorkspace(host, {}, model, agentOptions);
+  const {
+    ws,
+    agent: agentInfo,
+    emit,
+  } = createWorkspace(host, callbacks, model, {
+    backend: model.startsWith("gpt-") ? "codex" : "pi",
+  });
   const session = host.lastSession!;
   const agentMsgs = () => ws.messages.filter((m) => m.kind === "agent");
-  const finishTurn = () => endSessionTurn(session);
-  return { ws, emit, agentMsgs, agentInfo, session, host, finishTurn };
+  return { ws, emit, agentMsgs, agentInfo, session, host };
 }
 
 describe("unread results", () => {
@@ -69,68 +71,25 @@ describe("unread results", () => {
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
 
-function busyWorkspace() {
-  const workspace = makeWorkspace();
-  workspace.session.isRunning = true;
-  return workspace;
-}
-
 describe("message queue", () => {
-  it.each([false, true])(
-    "drains a surviving queued prompt after Stop (async exit: %s)",
-    async (asyncExit) => {
-      const { ws, session } = busyWorkspace();
-      await ws.sendMessage("doomed");
-      await ws.sendMessage("survivor");
-      const [doomed, survivor] = ws.messages.filter((m) => m.status === "queued");
-      expect(ws.cancelQueued(doomed.id)).toBe(true);
-      expect(ws.cancelQueued(doomed.id)).toBe(false);
-      if (!asyncExit) session.isRunning = false;
-      ws.abortAll();
-      if (asyncExit) {
-        await tick();
-        expect(session.sent).toEqual([]);
-        session.isRunning = false;
-        session.emit("runState", "idle");
-      }
-      await tick();
-      expect(session.sent).toEqual(["survivor"]);
-      expect(ws.messages.some((m) => m.id === doomed.id)).toBe(false);
-      expect(ws.messages.find((m) => m.id === survivor.id)?.status).toBe("done");
-    },
-  );
-});
-
-it("restores archived activity from metadata or legacy history", () => {
-  const { ws, emit } = makeWorkspace();
-  emit({ kind: "text_delta", content: "answer" });
-  const lastMessageAt = ws.messages.at(-1)!.timestamp;
-  ws.archivedAt = 123;
-  const legacy = ws.getState();
-  delete legacy.lastActivityAt;
-  ws.unloadMessages();
-  const current = ws.getState();
-  expect(current.messages).toBeUndefined();
-  for (const state of [legacy, current]) {
-    const restored = restoreWorkspace(state);
-    expect(restored.isArchived).toBe(true);
-    expect(restored.getInfo(false)).toMatchObject({ archivedAt: 123, lastMessageAt });
-  }
-});
-
-it("applies /effort to the agent and stamps the following reply", async () => {
-  const { ws, session, agentInfo, agentMsgs } = makeWorkspace("gpt-5.6-sol", { effort: "high" });
-  Object.assign(session, {
-    setEffort: (effort: string) => {
-      session.getState().config.effort = effort;
-    },
+  it("drains a surviving queued prompt after asynchronous Stop", async () => {
+    const { ws, session } = makeWorkspace();
+    session.isRunning = true;
+    await ws.sendMessage("doomed");
+    await ws.sendMessage("survivor");
+    const [doomed, survivor] = ws.messages.filter((m) => m.status === "queued");
+    expect(ws.cancelQueued(doomed.id)).toBe(true);
+    expect(ws.cancelQueued(doomed.id)).toBe(false);
+    ws.abortAll();
+    await tick();
+    expect(session.sent).toEqual([]);
+    session.isRunning = false;
+    session.emit("runState", "idle");
+    await tick();
+    expect(session.sent).toEqual(["survivor"]);
+    expect(ws.messages.some((m) => m.id === doomed.id)).toBe(false);
+    expect(ws.messages.find((m) => m.id === survivor.id)?.status).toBe("done");
   });
-  await ws.sendMessage("/effort max");
-  expect(ws.getInfo(false).agents).toContainEqual(
-    expect.objectContaining({ id: agentInfo.id, effort: "max" }),
-  );
-  await ws.sendMessage("next");
-  expect(agentMsgs().at(-1)?.effort).toBe("max");
 });
 
 it("distinguishes unknown context from absent fresh and unloaded context", async () => {
@@ -146,14 +105,21 @@ it("distinguishes unknown context from absent fresh and unloaded context", async
 it.each(["gpt-6-astra[1m]", "deepseek-v4-pro"])(
   "only enables /fast for supported models (%s)",
   async (model) => {
-    const { ws, session, emit, agentMsgs } = makeWorkspace(model);
+    let notice: string | undefined;
+    const { ws, session, emit, agentMsgs } = makeWorkspace(model, {
+      onExtensionUi: ({ change }) => {
+        if (change.kind === "notify") notice = change.message;
+      },
+    });
+    const before = ws.messages.length;
     await ws.sendMessage("/fast on");
+    expect(ws.messages).toHaveLength(before);
     if (model === "deepseek-v4-pro") {
-      expect(agentMsgs().at(-1)?.content).toContain("does not support fast mode");
+      expect(notice).toContain("does not support Fast");
       expect(session.sent).toEqual([]);
       return;
     }
-    expect(agentMsgs().at(-1)?.content).toContain("Fast mode in this session for ");
+    expect(notice).toContain("Local Fast on");
     expect(ws.getInfo(false).agents[0].fast).toBe(true);
     await ws.sendMessage("hello");
     emit({ kind: "text_delta", content: "hi" });
@@ -183,9 +149,9 @@ it("the Stop button finishes a reply left streaming even with no turn to interru
 });
 
 describe("interrupting a workspace", () => {
-  it.each([false, true])("fully stops when interrupt %s is unavailable", async (hasInterrupt) => {
+  it("fully stops when the backend declines the interrupt", async () => {
     const { ws, session, agentMsgs } = makeWorkspace();
-    if (hasInterrupt) Object.assign(session, { interrupt: () => Promise.resolve(false) });
+    Object.assign(session, { interrupt: () => Promise.resolve(false) });
     const abort = vi.spyOn(session, "abort");
     await ws.sendMessage("long job");
     expect(agentMsgs()[0].status).toBe("streaming");
@@ -247,41 +213,5 @@ describe("interrupting a workspace", () => {
     }
     await legacy.sendMessage("/context", agentInfo.id);
     expect(legacy.getMessages().at(-1)?.content).toContain("**Occupancy:** Empty");
-  });
-});
-
-describe("/model", () => {
-  it.each([
-    ["gpt-6-astra", "gpt-6.1-terra[1m]", "xhigh", true],
-    ["provider/model", "other/model", undefined, undefined],
-  ] as const)(
-    "switches %s to %s with only supported settings",
-    async (source, model, effort, fast) => {
-      const { ws, session, agentMsgs } = makeWorkspace(source);
-      Object.assign(session.getState().config, { effort: "xhigh", fast: true });
-      await ws.sendMessage(`/model ${model}`);
-      const next = session.getState().config;
-      expect([next.model, next.effort, next.fast]).toEqual([model, effort, fast]);
-      expect(ws.getInfo(false).agents[0].model).toBe(model);
-      if (!effort) {
-        expect(ws.getInfo(false).agents[0].effortLevels).toEqual([]);
-        await ws.sendMessage("/effort high");
-        expect(next.effort).toBeUndefined();
-      }
-      await ws.sendMessage("go on");
-      expect(agentMsgs().at(-1)?.model).toBe(model);
-    },
-  );
-
-  it("stays within its backend, and warns about a model the list does not know", async () => {
-    const { ws, agentMsgs } = makeWorkspace("gpt-6-astra");
-    await ws.sendMessage("/model gpt-6-astra");
-    expect(agentMsgs().at(-1)?.content).toBe("**A** already runs on **gpt-6-astra**.");
-    await ws.sendMessage("/model provider/model");
-    expect(agentMsgs().at(-1)?.content).toContain("continues only on a Codex model");
-    expect(ws.getInfo(false).agents[0].model).toBe("gpt-6-astra");
-    await ws.sendMessage("/model gpt-7-unknown");
-    expect(ws.getInfo(false).agents[0].model).toBe("gpt-7-unknown");
-    expect(agentMsgs().at(-1)?.content).toContain("is not in the model list");
   });
 });

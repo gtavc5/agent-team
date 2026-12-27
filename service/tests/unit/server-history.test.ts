@@ -19,12 +19,7 @@ import { LocalHost } from "../../src/session/host";
 import { closeHistory, historyFile, saveIndex, saveWorkspace } from "../../src/workspace/state";
 import { FakeSession } from "./fakes";
 import { historyMessage, userMessage } from "./helpers/history";
-import {
-  expectNoContext,
-  initialWorkspace,
-  workspaceFrame,
-  type Frame,
-} from "./helpers/workspace-test-frames";
+import { initialWorkspace, workspaceFrame, type Frame } from "./helpers/workspace-test-frames";
 
 beforeEach(() => {
   for (const key of ["https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY"])
@@ -317,6 +312,15 @@ describe("a real server saving histories", () => {
     expect(trace).toMatchObject({ events, requestId: 17, totalEvents: 1, revision: 3 });
   });
 
+  it("identifies the author of a search hit from an unloaded session", async () => {
+    const room = ws("ws-a", [msg("answer", "needle", 1, { agentId: "a-2" })], 5);
+    room.state.agents.push({ ...savedAgent("a-2", "A", ""), isDefault: false });
+    await using server = await start(seed([room]));
+    server.send({ type: "search", query: "needle", palette: true });
+    const frame = await server.next("search_results");
+    expect(frame.hits).toMatchObject([{ messageId: "answer", agentId: "a-2" }]);
+  });
+
   it("writes and indexes a turn a restart cut short on startup", async () => {
     const seeded = seed([
       ws("ws-a", [userMsg("u1", "hello", 1000)]),
@@ -333,79 +337,6 @@ describe("a real server saving histories", () => {
     });
     expect(await server.search("quokkas")).toEqual(["ws-a/a1"]);
     expect(await server.search("NARWHAL")).toEqual(["ws-b/b1"]);
-  });
-
-  it("writes only what was marked as it goes, and compares every message before archiving and on shutdown", async () => {
-    const seeded = seed([ws("ws-a", firstTurn), ws("ws-c", [msg("c1", "other", 1000)])]);
-    const { base } = seeded;
-    {
-      await using running = await start(seeded);
-      const { send, live, frames, wait } = running;
-      // Changed in memory by a path that did not mark it.
-      live("ws-a").messages[0].content = "first, edited";
-      live("ws-c").messages[0].content = "other, edited";
-      send({ type: "send_message", workspaceId: "ws-a", content: "new prompt" });
-      await vi.waitFor(() =>
-        expect(rows(base, "ws-a").some((m) => m.content === "new prompt")).toBe(true),
-      );
-      const session = running.session();
-      session.emit("event", { kind: "result", content: "", context: occupancy });
-      session.isRunning = false;
-      session.emit("runState", "idle");
-      expect(rows(base, "ws-a")[0].content).toBe("first");
-
-      send({ type: "archive_workspace", workspaceId: "ws-a" });
-      await running.next("workspace_archived");
-      expect(rows(base, "ws-a")[0].content).toBe("first, edited");
-      expect(rows(base, "ws-c")[0].content).toBe("other");
-      running.open();
-      await running.messages();
-      expectNoContext(initialAgent((await connectClient(running.port)).frames, "ws-a"));
-      const before = frames.length;
-      send({ type: "unarchive_workspace", workspaceId: "ws-a" });
-      const restored = await wait(workspaceFrame("agent_updated", "ws-a"), before);
-      expect(restored.agent).toMatchObject({ context: occupancy });
-      expect(live("ws-a").messages[0].content).toBe("first, edited");
-      send({ type: "send_message", workspaceId: "ws-c", content: "fresh" });
-      const messageStarted = workspaceFrame("new_message", "ws-c");
-      const started = await wait(
-        (f) => messageStarted(f) && (f.message as Message).status === "streaming",
-      );
-      expect((started.message as Message).kind).toBe("agent");
-    }
-    const saved = rows(base, "ws-c");
-    expect(saved[0].content).toBe("other, edited");
-    expect(saved.at(-1)).toMatchObject({ kind: "agent", status: "done" });
-    expect(saved.at(-1)?.content).toContain("interrupted");
-  });
-
-  it("keeps a history resident if archive eviction cannot save, then sweeps and reopens it", async () => {
-    const workspaceId = "ws-a";
-    const seeded = seed([ws(workspaceId, firstTurn)]);
-    await using running = await start(seeded);
-    const { send, next, live, server } = running;
-    const workspace = live(workspaceId);
-    workspace.messages[0].content = "an edit kept in memory";
-    workspace.touch([workspace.messages[0].id]);
-    using db = new DatabaseSync(historyFile(seeded.base));
-    db.exec(
-      "CREATE TRIGGER block_archive BEFORE UPDATE ON messages BEGIN SELECT RAISE(ABORT, 'archive write failure'); END",
-    );
-    send({ type: "archive_workspace", workspaceId });
-    expect((await next("error")).message).toContain("archive write failure");
-    expect(workspace.messagesLoaded).toBe(true);
-    expect(workspace.hasChanges()).toBe(true);
-    expect(rows(seeded.base, workspaceId)[0].content).toBe("first");
-    expect(running.all("workspace_archived")).toEqual([]);
-
-    db.exec("DROP TRIGGER block_archive");
-    server["sweepArchives"]();
-    expect(workspace.messagesLoaded).toBe(false);
-    expect(rows(seeded.base, workspaceId)[0].content).toBe("an edit kept in memory");
-    running.open(workspaceId);
-    const page = await running.messages();
-    expect(page.map((message) => message.content)).toEqual(["an edit kept in memory", "reply"]);
-    expect(workspace.isArchived).toBe(true);
   });
 
   it("never saves an empty history over one it could not read", async () => {

@@ -82,6 +82,7 @@ export class ImportBoundaries {
   private readonly graphs = new Map<string, Graph>();
   private readonly service: string;
   private readonly root: string;
+  private crossRootImport?: string;
 
   constructor(repo: string) {
     this.service = resolve(repo, "service/src");
@@ -96,10 +97,16 @@ export class ImportBoundaries {
         throw Error(`ACP quarantine: ${source} imports ${portable(this.service, dep)}`);
     }
     const to = portable(this.root, dep);
-    if (!to.startsWith("../")) addPackageEdge(this.graphs, portable(this.root, file), to);
+    if (to.startsWith("../")) return;
+    const from = portable(this.root, file);
+    const app = to.split("/", 1)[0];
+    if ((app === "service" || app === "webview") && !from.startsWith(app + "/"))
+      this.crossRootImport ??= `${from} imports ${to}`;
+    addPackageEdge(this.graphs, from, to);
   }
   check() {
     for (const [scope, graph] of this.graphs)
       assertAcyclicPackages(resolve(this.root, scope), graph);
+    if (this.crossRootImport) throw Error(`Cross-root import: ${this.crossRootImport}`);
   }
 }

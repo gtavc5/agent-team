@@ -43,26 +43,3 @@ export async function withProjectWatchClock(run: () => Promise<void>) {
     vi.useRealTimers();
   }
 }
-
-// Ordered panel contract shared by direct toolset tests and restored server sessions.
-export const workerBoardToolNames = [
-  "ask_questions",
-  "report_progress",
-  "finish_task",
-  "current_task",
-  "read_board",
-  "write_objective",
-  "write_item",
-  "list_issues",
-  "read_issue",
-  "write_issues",
-  "write_issue_group",
-  "close_issues",
-  "read_note",
-  "write_note",
-  "project_status",
-  "read_session",
-  "search_history",
-  "read_entry",
-  "query_history",
-];

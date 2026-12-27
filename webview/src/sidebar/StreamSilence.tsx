@@ -1,5 +1,6 @@
 import { useEffect, useId, useState } from "react";
 import type { Workspace } from "../domain/client";
+import { Icon } from "../ui/Icon";
 import { agentQueues } from "../workspace/agents";
 
 export const SILENCE_MS = 120_000;
@@ -8,7 +9,11 @@ export const SILENCE_MS = 120_000;
 // Do not invent a start time from when the browser opened the session.
 export function StreamSilence({ workspace }: { workspace: Workspace }) {
   const busy = workspace.agents.filter((a) => !a.compacting && (a.busy || agentQueues(a)));
-  const queued = workspace.queued ? <span className="session-silence">Queued</span> : null;
+  const queued = workspace.queued ? (
+    <span className="session-silence session-queued" role="img" aria-label="Queued" title="Queued">
+      <Icon name="queued" />
+    </span>
+  ) : null;
   if (!busy.length || busy.some((a) => a.lastStreamAt == null)) return queued;
   const since = Math.max(...busy.map((a) => a.lastStreamAt!));
   return <ElapsedSilence key={since} since={since} queued={queued} />;

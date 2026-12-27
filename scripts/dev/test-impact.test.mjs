@@ -19,7 +19,7 @@ import { domains, impactArgs, planImpact, planSlow, slowTags, suite } from "./te
 test("exact test paths override harness fallback, even across runners", () => {
   const files = [
     "scripts/dev/test-impact.test.mjs",
-    "service/tests/e2e/journey-history.test.ts",
+    "service/tests/e2e/journey-markdown-images.test.ts",
     "service/tests/unit/web-push.test.ts",
     "webview/tests/browser/sidebar.browser.test.tsx",
     "webview/tests/voice-input.test.tsx",
@@ -59,7 +59,7 @@ test("real import chains and overlapping journey tags select only affected files
   assert.ok(!selected.has("service/tests/e2e/pi-deterministic.test.ts"));
 });
 
-test("composer geometry and shared Markdown navigation survive the shell boundary", () => {
+test("composer selection and Markdown image journeys survive the shell boundary", () => {
   const stop = "webview/src/composer/StopControl.tsx";
   const css = "webview/src/composer/composer.css";
   const markdown = "webview/src/chat/markdown.tsx";
@@ -69,9 +69,11 @@ test("composer geometry and shared Markdown navigation survive the shell boundar
       ({ file, reasons }) => file === target && reasons.some((reason) => reason.endsWith(source)),
     );
   assert.equal(new Set(selected.map((test) => test.file)).size, selected.length);
-  for (const source of [stop, css])
-    assert.ok(affected("webview/tests/browser/workbench.browser.test.tsx", source));
-  assert.ok(affected("service/tests/e2e/journey-panels-agents.test.ts", markdown));
+  for (const source of [stop, css]) {
+    assert.ok(affected("webview/tests/browser/draft-selection.browser.test.tsx", source));
+    assert.ok(affected("webview/tests/browser/region-capture.browser.test.tsx", source));
+  }
+  assert.ok(affected("service/tests/e2e/journey-markdown-images.test.ts", markdown));
 });
 
 test("global edits explain full Slow and preserve its Fast and CI exclusions", () => {
@@ -90,7 +92,7 @@ test("global edits explain full Slow and preserve its Fast and CI exclusions", (
     const files = plan.selected.map((test) => test.file);
     assert.ok(files.includes("webview/tests/app.test.tsx"));
     assert.ok(!files.includes("webview/tests/liveness.test.tsx"));
-    assert.ok(!files.includes("service/tests/e2e/pi-recovery-context.test.ts"));
+    for (const file of offlinePiJourneys) assert.ok(!files.includes(`service/${file}`));
   }
 });
 

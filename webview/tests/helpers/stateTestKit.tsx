@@ -3,6 +3,14 @@ import type { ReactNode } from "react";
 import { App } from "../../src/App";
 import { ServerProvider, useServerClient } from "../../src/state/serverContext";
 import { FakeSocket } from "../fakeSocket";
+import { afterEach } from "vitest";
+
+// App mirrors selection to the URL. Each test starts in a fresh browser tab.
+afterEach(() => {
+  const url = new URL(location.href);
+  url.searchParams.delete("ws");
+  history.replaceState(history.state, "", url);
+});
 
 export const latestSocket = () => FakeSocket.instances.at(-1)!;
 export const receive = (socket: FakeSocket, ...frames: unknown[]) =>

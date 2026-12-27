@@ -1,4 +1,12 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import { InlineMd, NoLinks, type IssueRefs } from "../chat/markdown";
 import type { Evidence, IssueModule, IssueModules, IssueState, Objective } from "../domain/client";
 import { formatRelative } from "../ui/format";
@@ -330,29 +338,28 @@ export function useIssueBoard(issues: IssueModules, activate: (mode: "issues") =
     [entries, issueFilter],
   );
   const currentIssue = entries.find((e) => e.issue.id === selectedIssue) ?? null;
-  const issueFilterRef = useRef(issueFilter);
-  issueFilterRef.current = issueFilter;
   const openIssues = entries.filter(isOpen).length;
+  const openIssue = useCallback(
+    (id: string) => {
+      const entry = entries.find((x) => x.issue.id === id);
+      activate("issues");
+      setSelectedIssue(id);
+      if (entry)
+        setIssueFilter((filter) =>
+          issueMatches(entry, filter)
+            ? filter
+            : {
+                ...DEFAULT_ISSUE_FILTER,
+                states: [...new Set([...DEFAULT_ISSUE_FILTER.states, entry.issue.state])],
+              },
+        );
+    },
+    [activate, entries],
+  );
   const issueRefs = useMemo<IssueRefs | null>(() => {
     const pattern = issueIdPattern(entries.map((e) => e.issue.id));
-    return pattern
-      ? {
-          pattern,
-          open: (id) => {
-            const e = entries.find((x) => x.issue.id === id);
-            activate("issues");
-            setSelectedIssue(id);
-            // One the filter hides is shown with the defaults and its state.
-            if (e && !issueMatches(e, issueFilterRef.current)) {
-              setIssueFilter({
-                ...DEFAULT_ISSUE_FILTER,
-                states: [...new Set([...DEFAULT_ISSUE_FILTER.states, e.issue.state])],
-              });
-            }
-          },
-        }
-      : null;
-  }, [entries, activate]);
+    return pattern ? { pattern, open: openIssue } : null;
+  }, [entries, openIssue]);
   useEffect(() => {
     if (selectedIssue && !currentIssue) setSelectedIssue(null);
   }, [selectedIssue, currentIssue]);
@@ -367,11 +374,13 @@ export function useIssueBoard(issues: IssueModules, activate: (mode: "issues") =
     selectedIssue,
     setSelectedIssue,
     openIssues,
+    openIssue,
     issueRefs,
   };
 }
 
 export function IssueBoard({
+  children,
   issues,
   state,
   objectives,
@@ -379,6 +388,7 @@ export function IssueBoard({
   links,
   openObjective,
 }: {
+  children: ReactNode;
   issues: IssueModules;
   state: ReturnType<typeof useIssueBoard>;
   objectives: Objective[];
@@ -386,26 +396,13 @@ export function IssueBoard({
   links: (children: ReactNode) => ReactNode;
   openObjective: (id: string) => void;
 }) {
-  const {
-    modules,
-    entries,
-    issueFilter,
-    shownIssues,
-    currentIssue,
-    selectedIssue,
-    setIssueFilter,
-    setSelectedIssue,
-  } = state;
+  const { entries, issueFilter, shownIssues, currentIssue, selectedIssue, setSelectedIssue } =
+    state;
   const brokenModules = issues.filter(isBrokenModule);
   const duplicates = useMemo(() => duplicateIds(issues), [issues]);
   return (
     <div className="bp-body">
-      <IssueNav
-        modules={modules}
-        entries={entries}
-        filter={issueFilter}
-        onFilter={setIssueFilter}
-      />
+      {children}
       <main className="bp-main" ref={mainRef}>
         {brokenModules.map(brokenFile)}
         {duplicates.map((d) => (

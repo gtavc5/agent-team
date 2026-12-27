@@ -1,3 +1,4 @@
+import { Toast } from "../ui/Toast";
 import { Icon } from "../ui/Icon";
 import type { VoiceRecorderController } from "./useVoiceRecorder";
 
@@ -121,22 +122,23 @@ export function VoiceBar({
 export function VoiceErrorBanner({ voice }: { voice: VoiceRecorderController }) {
   if (!voice.error) return null;
   return (
-    <div data-ui-busy={voice.canRetry ? "" : undefined} className="voice-error-bar" role="alert">
-      <span className="voice-error-text">{voice.error}</span>
-      {voice.canRetry && (
-        <button type="button" className="voice-error-retry" onClick={voice.retry}>
-          Retry
+    <div data-ui-busy={voice.canRetry ? "" : undefined} className="voice-error-bar">
+      <Toast title={voice.error} tone={voice.canRetry ? "error" : "warning"} role="alert">
+        {voice.canRetry && (
+          <button type="button" className="voice-error-retry" onClick={voice.retry}>
+            Retry
+          </button>
+        )}
+        <button
+          type="button"
+          className="voice-error-close"
+          onClick={voice.dismissError}
+          aria-label="Dismiss voice error"
+          title="Dismiss voice error"
+        >
+          <Icon name="close" />
         </button>
-      )}
-      <button
-        type="button"
-        className="voice-error-close"
-        onClick={voice.dismissError}
-        aria-label="Dismiss voice error"
-        title="Dismiss voice error"
-      >
-        <Icon name="close" />
-      </button>
+      </Toast>
     </div>
   );
 }

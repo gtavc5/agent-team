@@ -8,14 +8,9 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from "react";
-import type {
-  AsideAdvisorLastReply,
-  CommandInfo,
-  Project,
-  UiDialogRequest,
-  Workspace,
-} from "../domain/client";
+import type { AsideAdvisorLastReply, CommandInfo, Project, Workspace } from "../domain/client";
 import { selectAgentCommands, type ClientState } from "./clientStore";
+import { selectUiDialogs } from "./uiDialogs";
 import { ServerClient } from "./serverClient";
 
 const ServerClientContext = createContext<ServerClient | null>(null);
@@ -145,8 +140,11 @@ export function useLastError(): string | null {
   return useServerSelector((s) => s.lastError);
 }
 
-export function usePendingDialogs(): UiDialogRequest[] {
-  return useServerSelector((s) => s.pendingDialogs);
+export function useSessionDialogs(activeWsId: string | null) {
+  return useServerSelector(
+    (s) => selectUiDialogs(s.pendingDialogs, activeWsId, s.asides),
+    shallowEqual,
+  );
 }
 
 export function useAgentCommands(

@@ -13,13 +13,17 @@ import {
 } from "../ui/selectionOverlay";
 import { SegmentedControl } from "../ui/SegmentedControl";
 import { recordTelemetry } from "../ui/telemetry";
-import type { SessionInfo } from "./board";
+import { useMedia } from "../ui/useMedia";
+import { PHONE } from "../ui/viewportFacts";
+import type { BoardTarget, SessionInfo } from "./board";
 import "./BoardPage.css";
-import { IssueBoard, useIssueBoard } from "./IssuesView";
+import { STATUS_LABEL } from "./ObjectiveDetail";
+import { OPEN_STATES } from "./issues";
+import { IssueBoard, IssueNav, ISSUE_STATE_LABEL, useIssueBoard } from "./IssuesView";
 import { NameInput } from "./NameInput";
 import { useDocumentNavigation } from "../documents/useDocumentNavigation";
 import { NotesView, reachable } from "./NotesView";
-import { ObjectiveBoard, useObjectiveBoard } from "./ObjectiveBoard";
+import { ObjectiveBoard, ObjectiveNav, useObjectiveBoard } from "./ObjectiveBoard";
 import { useBoardKeyboard } from "./useBoardKeyboard";
 export type { SessionInfo } from "./board";
 
@@ -43,7 +47,7 @@ export const BoardPage = memo(function BoardPage({
   onDelete,
 }: {
   project: Project;
-  target?: { kind: "board" | "note"; id: string };
+  target?: BoardTarget;
   sessionId?: string | null;
   issues?: IssueModules;
   sessions: Map<string, SessionInfo>;
@@ -56,6 +60,9 @@ export const BoardPage = memo(function BoardPage({
   onDelete: () => void;
 }) {
   const [mode, setMode] = useState<"objectives" | "issues" | "notes">("objectives");
+  const phone = useMedia(PHONE);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const searchTrigger = useRef<HTMLButtonElement>(null);
   const nav = useDocumentNavigation({ path: "" });
   const { reset } = nav;
   // Where the open file was opened from: closing it goes back there.
@@ -68,6 +75,7 @@ export const BoardPage = memo(function BoardPage({
       next === "objectives" ? "panel.board" : next === "issues" ? "panel.issues" : "panel.notes",
       "activate",
     );
+    setSearchOpen(false);
     setMode(next);
   }, []);
   // The details' scroll when a file was opened from them, to come back to.
@@ -94,6 +102,7 @@ export const BoardPage = memo(function BoardPage({
     selectedIssue,
     setSelectedIssue,
     openIssues,
+    openIssue,
     issueRefs,
   } = issueBoard;
   const pageRef = useRef<HTMLDivElement>(null);
@@ -119,8 +128,9 @@ export const BoardPage = memo(function BoardPage({
     if (!target || opened.current === target) return;
     opened.current = target;
     if (target.kind === "note") openRef(`notes/${target.id}.md`);
+    else if (target.kind === "issue") openIssue(target.id);
     else if (objectives.some((o) => o.id === target.id)) openObjective(target.id);
-    else if (issueBoard.entries.some((e) => e.issue.id === target.id)) issueRefs?.open(target.id);
+    else if (issueBoard.entries.some((e) => e.issue.id === target.id)) openIssue(target.id);
     else {
       activate("issues");
       setIssueFilter((filter) => ({ ...filter, search: target.id }));
@@ -131,7 +141,7 @@ export const BoardPage = memo(function BoardPage({
     objectives,
     openObjective,
     issueBoard.entries,
-    issueRefs,
+    openIssue,
     activate,
     setIssueFilter,
   ]);
@@ -166,14 +176,23 @@ export const BoardPage = memo(function BoardPage({
 
   const showIssues = mode === "issues";
   const showNotes = mode === "notes";
+  const search = showIssues ? issueFilter.search : filter.search;
+  const searching = searchOpen || !!search;
+  const searchLabel = showIssues ? "Search issues" : "Search objectives";
+  const setSearch = (search: string) => {
+    if (showIssues) setIssueFilter((f) => ({ ...f, search }));
+    else setFilter((f) => ({ ...f, search }));
+  };
   const canBoxCapture = useBoxCaptureAvailable();
   useBoardKeyboard(pageRef, (target) => {
     if (showNotes) {
       if (nav.current.target.path) closeFile();
       else onClose();
-    } else if (target === searchRef.current && (showIssues ? issueFilter.search : filter.search)) {
-      if (showIssues) setIssueFilter((f) => ({ ...f, search: "" }));
-      else setFilter((f) => ({ ...f, search: "" }));
+    } else if (target === searchRef.current && search) {
+      setSearch("");
+    } else if (phone && searching && target === searchRef.current) {
+      setSearchOpen(false);
+      searchTrigger.current?.focus();
     } else if (showIssues ? selectedIssue : selected) {
       if (showIssues) setSelectedIssue(null);
       else setSelected(null);
@@ -193,6 +212,44 @@ export const BoardPage = memo(function BoardPage({
     if (!opensOn.current) mainRef.current?.scrollTo?.(0, 0);
   }, [mode, view, filter.archive]);
 
+  const viewPicker = mode === "objectives" && (
+    <SegmentedControl
+      className="bp-view"
+      label="View"
+      value={view}
+      onChange={setView}
+      options={[
+        { value: "list", label: "List" },
+        { value: "graph", label: "Dependencies" },
+      ]}
+    />
+  );
+  const filters = showIssues ? (
+    <IssueNav
+      modules={issueBoard.modules}
+      entries={issueBoard.entries}
+      filter={issueFilter}
+      onFilter={setIssueFilter}
+    />
+  ) : (
+    <ObjectiveNav state={objectiveBoard} />
+  );
+  const summaryParts = showIssues
+    ? [
+        issueFilter.module,
+        statusSummary(issueFilter.states, OPEN_STATES, ISSUE_STATE_LABEL),
+        ...issueFilter.evidence,
+        ...issueFilter.tags,
+      ]
+    : [
+        filter.area,
+        filter.archive
+          ? "Archive"
+          : statusSummary(filter.statuses, ["active", "later"], STATUS_LABEL),
+        !filter.archive && view === "graph" && "Dependencies",
+      ];
+  const summary = phone && !showNotes ? summaryParts.filter(Boolean).join(" · ") : "";
+
   return (
     <div ref={exitPanel} className="board-overlay" onClick={onClose}>
       <div
@@ -207,6 +264,11 @@ export const BoardPage = memo(function BoardPage({
         <header className={`bp-head bp-head-grid${showNotes ? " no-search" : ""}`}>
           <div className="bp-head-nav">
             <ProjectName name={project.name} onRename={onRename} readOnly={sealed} />
+            {summary && (
+              <span className="bp-summary clip" title={summary}>
+                {summary}
+              </span>
+            )}
           </div>
           <div className="bp-head-main">
             <SegmentedControl
@@ -225,34 +287,45 @@ export const BoardPage = memo(function BoardPage({
                 { value: "notes", label: "Notes" },
               ]}
             />
-            {!showNotes && (
+            {phone && !showNotes && (
+              <>
+                <button
+                  ref={searchTrigger}
+                  className="side-panel-btn bp-search-toggle"
+                  type="button"
+                  aria-expanded={searching}
+                  aria-label={searching ? "Close search" : searchLabel}
+                  title={searching ? "Close search" : searchLabel}
+                  onClick={() => {
+                    if (searching) setSearch("");
+                    setSearchOpen(!searching);
+                  }}
+                >
+                  <Icon name={searching ? "close" : "search"} />
+                </button>
+                <MobileFilters key={mode} active={!!summary}>
+                  {viewPicker}
+                  {filters}
+                </MobileFilters>
+              </>
+            )}
+            {!showNotes && (!phone || searching) && (
               <input
                 ref={searchRef}
+                autoFocus={phone && searchOpen}
                 className="bp-search"
                 type="search"
-                placeholder={showIssues ? "Search issues…" : "Search objectives…"}
-                value={showIssues ? issueFilter.search : filter.search}
-                onChange={(e) =>
-                  showIssues
-                    ? setIssueFilter((f) => ({ ...f, search: e.target.value }))
-                    : setFilter((f) => ({ ...f, search: e.target.value }))
-                }
+                placeholder={searchLabel + "…"}
+                value={search}
+                onChange={(e) => {
+                  if (phone) setSearchOpen(true);
+                  setSearch(e.target.value);
+                }}
               />
             )}
           </div>
           <div className="bp-head-right">
-            {mode === "objectives" && (
-              <SegmentedControl
-                className="bp-view"
-                label="View"
-                value={view}
-                onChange={setView}
-                options={[
-                  { value: "list", label: "List" },
-                  { value: "graph", label: "Dependencies" },
-                ]}
-              />
-            )}
+            {!phone && viewPicker}
             {sealed && (
               <span
                 className="bp-sealed sealed-badge sealed-badge-pill"
@@ -317,7 +390,9 @@ export const BoardPage = memo(function BoardPage({
             mainRef={mainRef}
             links={links}
             openObjective={openObjective}
-          />
+          >
+            {!phone && filters}
+          </IssueBoard>
         ) : (
           <ObjectiveBoard
             project={project}
@@ -327,13 +402,57 @@ export const BoardPage = memo(function BoardPage({
             mainRef={mainRef}
             links={links}
             onOpenSession={onOpenSession}
-            onOpenIssue={(id) => issueRefs?.open(id)}
-          />
+            onOpenIssue={openIssue}
+          >
+            {!phone && filters}
+          </ObjectiveBoard>
         )}
       </div>
     </div>
   );
 });
+
+function statusSummary<T extends string>(picked: T[], defaults: T[], labels: Record<T, string>) {
+  if (picked.length === defaults.length && defaults.every((s) => picked.includes(s))) return "";
+  return picked.map((s) => labels[s]).join(", ") || "No statuses";
+}
+
+function MobileFilters({ active, children }: { active: boolean; children: ReactNode }) {
+  const id = useId();
+  const trigger = useRef<HTMLButtonElement>(null);
+  const panel = useRef<HTMLDivElement>(null);
+  const sync = useManagedPopover(panel, trigger, { restoreFocusOnEscape: true });
+  return (
+    <>
+      <button
+        ref={trigger}
+        type="button"
+        className={`side-panel-btn bp-filter-toggle${active ? " active" : ""}`}
+        popoverTarget={id}
+        aria-label="Filters"
+        title="Filters"
+      >
+        <Icon name="filter" />
+      </button>
+      <div
+        id={id}
+        ref={panel}
+        popover="manual"
+        data-popover-surface=""
+        className="bp-filter-menu"
+        onBeforeToggle={(e) => sync(e.newState === "open")}
+        onToggle={(e) => {
+          if (e.newState === "open")
+            e.currentTarget
+              .querySelector<HTMLElement>(".bp-view button, .bp-statuses button:enabled")
+              ?.focus({ preventScroll: true });
+        }}
+      >
+        {children}
+      </div>
+    </>
+  );
+}
 
 function ProjectActionsMenu({
   archived,

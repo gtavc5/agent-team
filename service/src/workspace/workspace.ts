@@ -231,10 +231,7 @@ export class Workspace {
   archivedAt: number | null = null;
   projectLink?: ProjectLink;
   aside?: AsideState;
-  private cachedAsideSummary?: Pick<
-    AsideInfo,
-    "turnCount" | "latestPreview" | "lastReplyByAdvisor" | "lastReplyByModel"
-  >;
+  private cachedAsideSummary?: AsideState["summary"];
   unseen = 0;
   hasTerminalFailure = false;
   lastResult: WorkspaceInfo["lastResult"];
@@ -1291,9 +1288,7 @@ export class Workspace {
         processGeneration < (entry.live.extensionUi?.processGeneration ?? 0)
       )
         return;
-      const event = { workspaceId: this.id, agentId, processGeneration, change };
-      entry.live.extensionUi = applyExtensionUi(entry.live.extensionUi, event);
-      this.cb?.onExtensionUi?.(event);
+      this.publishExtensionUi(entry, change, processGeneration);
     });
     session.on("ui_dialog_request", (dialog: UiDialogRequest) => {
       const normalized = { ...dialog, workspaceId: this.id, agentId };
@@ -1536,24 +1531,28 @@ export class Workspace {
     const command = files?.length
       ? null
       : tryHandleCommand(cleanContent.trim(), agent, this.commandContext());
-    let cmdResult = command instanceof Promise ? await command : command;
-    if (cmdResult !== null && typeof cmdResult !== "string") {
+    const cmdResult = command instanceof Promise ? await command : command;
+    if (cmdResult && typeof cmdResult !== "string" && "forward" in cmdResult) {
       cleanContent = cmdResult.forward;
-      cmdResult = null;
       this.cb?.onSaveNow?.();
-    }
-    if (cmdResult !== null) {
-      const userMsg = makeUserMessage(content, "done");
-      userMsg.localCommand = true;
-      this.pushMessage(userMsg);
+    } else if (cmdResult !== null) {
+      if (typeof cmdResult === "string") {
+        const userMsg = makeUserMessage(content, "done");
+        userMsg.localCommand = true;
+        this.pushMessage(userMsg);
 
-      const agentMsg = this.makeAgentMsg(agent.info.id);
-      agentMsg.content = cmdResult;
-      agentMsg.status = "done";
-      agentMsg.localCommand = true;
-      clearLiveTiming(agentMsg);
-      this.pushMessage(agentMsg);
-      this.finished(agentMsg, "done", cmdResult);
+        const agentMsg = this.makeAgentMsg(agent.info.id);
+        agentMsg.content = cmdResult;
+        agentMsg.status = "done";
+        agentMsg.localCommand = true;
+        clearLiveTiming(agentMsg);
+        this.pushMessage(agentMsg);
+        this.finished(agentMsg, "done", cmdResult);
+      } else if (cmdResult.notice) {
+        this.publishExtensionUi(agent, cmdResult.notice);
+      }
+      // Global Fast changes are announced by system_status. All handled
+      // commands still owe the composer exactly one admission receipt.
       if (shouldPersistLocalCommand(cleanContent.trim())) this.cb?.onSaveNow?.();
       onAccepted?.();
       return;
@@ -1848,6 +1847,16 @@ export class Workspace {
 
   get hasPendingDialogs(): boolean {
     return this.pendingDialogs.size > 0;
+  }
+
+  private publishExtensionUi(
+    agent: AgentEntry,
+    change: ExtensionUiEvent["change"],
+    processGeneration = agent.live.extensionUi?.processGeneration ?? 0,
+  ): void {
+    const event = { workspaceId: this.id, agentId: agent.info.id, processGeneration, change };
+    agent.live.extensionUi = applyExtensionUi(agent.live.extensionUi, event);
+    this.cb?.onExtensionUi?.(event);
   }
 
   getExtensionUi(): ExtensionUiSnapshot[] {
@@ -2216,6 +2225,7 @@ export class Workspace {
       : (this.cachedAsideSummary ?? this.aside.summary);
     const summary = {
       turnCount: rawSummary?.turnCount ?? 0,
+      topicPreview: rawSummary?.topicPreview,
       latestPreview: rawSummary?.latestPreview ?? "",
       lastReplyByAdvisor: rawSummary?.lastReplyByAdvisor ?? {},
       lastReplyByModel: rawSummary?.lastReplyByModel ?? {},

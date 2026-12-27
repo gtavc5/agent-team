@@ -1,6 +1,7 @@
 import { SegmentedControl } from "../ui/SegmentedControl";
 import type { FileRoot } from "./fileRoots";
 import { useEffect, useState, useRef, type ReactNode } from "react";
+import { FileActions } from "./FileActions";
 import { CopyButton } from "../ui/CopyButton";
 import { DocumentReader, ReaderActions } from "../documents/DocumentReader";
 import { useDocumentNavigation } from "../documents/useDocumentNavigation";
@@ -397,60 +398,62 @@ export function FilesPanel({
             <bdi>{shownPath(path, root, roots.length > 1)}</bdi>
           </span>
         </div>
-        <div className="fp-actions">
-          <ReaderActions nav={nav} path={view?.kind === "text" ? path : undefined} />
-          <div className="fp-group">
-            <CopyButton
-              className="fp-btn icon-btn"
-              source={path}
-              label="Copy path"
-              icon="copyPath"
-              text={() => path}
-            />
-          </div>
-        </div>
-        <div className="fp-actions">
-          {(view?.kind === "image" || canDownload) && (
+        <FileActions>
+          <div className="fp-actions">
+            <ReaderActions nav={nav} path={view?.kind === "text" ? path : undefined} />
             <div className="fp-group">
-              {view?.kind === "image" && <CopyImageButton key={raw} raw={raw} preview={image} />}
-              {canDownload && (
-                <>
-                  <a
-                    className="fp-btn icon-btn"
-                    href={raw + "&download=1"}
-                    download={filename}
-                    title="Download"
-                    aria-label="Download"
-                  >
-                    <Icon name="download" />
-                  </a>
-                  <a
-                    className="fp-btn icon-btn"
-                    href={raw}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    title="Open raw file in a new tab"
-                    aria-label="Raw"
-                  >
-                    <Icon name="external" />
-                  </a>
-                </>
-              )}
+              <CopyButton
+                className="fp-btn icon-btn"
+                source={path}
+                label="Copy path"
+                icon="copyPath"
+                text={() => path}
+              />
             </div>
-          )}
-          <div className="fp-group">
-            <button
-              type="button"
-              className="fp-btn icon-btn fp-toggle"
-              title="Changes against the base branch"
-              aria-label="Changes against the base branch"
-              aria-pressed="false"
-              onClick={() => switchMode("branch")}
-            >
-              <Icon name="changes" />
-            </button>
           </div>
-        </div>
+          <div className="fp-actions">
+            {(view?.kind === "image" || canDownload) && (
+              <div className="fp-group">
+                {view?.kind === "image" && <CopyImageButton key={raw} raw={raw} preview={image} />}
+                {canDownload && (
+                  <>
+                    <a
+                      className="fp-btn icon-btn"
+                      href={raw + "&download=1"}
+                      download={filename}
+                      title="Download"
+                      aria-label="Download"
+                    >
+                      <Icon name="download" />
+                    </a>
+                    <a
+                      className="fp-btn icon-btn"
+                      href={raw}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      title="Open raw file in a new tab"
+                      aria-label="Raw"
+                    >
+                      <Icon name="external" />
+                    </a>
+                  </>
+                )}
+              </div>
+            )}
+            <div className="fp-group">
+              <button
+                type="button"
+                className="fp-btn icon-btn fp-toggle"
+                title="Changes against the base branch"
+                aria-label="Changes against the base branch"
+                aria-pressed="false"
+                onClick={() => switchMode("branch")}
+              >
+                <Icon name="changes" />
+              </button>
+            </div>
+          </div>
+        </FileActions>
       </div>
       <div className="fp-body">
         {"loading" in load && <PanelSpinner label="Loading file" />}

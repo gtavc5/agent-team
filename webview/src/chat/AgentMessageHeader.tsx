@@ -46,7 +46,7 @@ export function AgentHeading({
   );
 }
 
-// Timestamp, fast mode and context occupancy line under an agent message
+// Fast mode, timestamp and context occupancy line under an agent message
 // header. Thinking time and tokens show on the blocks in the steps.
 export function MessageStatus({
   msg: { fast, context: ctx },
@@ -70,22 +70,18 @@ export function MessageStatus({
   const Chip = onOpenContext ? "button" : "span";
   return (
     <div className="message-status">
-      {hasTime && (
-        <>
-          <span
-            className={`message-time${starting || streaming ? " message-live-time" : ""}`}
-            title={timeTitle}
-            role={starting ? "status" : undefined}
-          >
-            {starting ? "Starting…" : time}
-          </span>
-          {(starting || streaming) && <span className="streaming-dot" aria-hidden="true" />}
-        </>
-      )}
       {fast && (
         <span className="status-chip fast-chip" title="Fast mode">
           ⚡ fast
         </span>
+      )}
+      {hasTime && (
+        <>
+          {(starting || streaming) && <span className="streaming-dot" aria-hidden="true" />}
+          <span className="message-time" title={timeTitle} role={starting ? "status" : undefined}>
+            {starting ? "Starting…" : time}
+          </span>
+        </>
       )}
       {ctx === null && <span className="status-chip ctx-chip">ctx unknown</span>}
       {ctx && pct != null && (

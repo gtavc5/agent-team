@@ -12,7 +12,7 @@ import {
   type AsideQuoteSource,
 } from "../../../shared/aside";
 import { asideMentions } from "../../../shared/mentions";
-import type { InitFrame } from "../../../shared/ws-protocol";
+import type { AgentChoice, InitFrame } from "../../../shared/ws-protocol";
 import type { AppConfig } from "../config/config";
 import {
   MODEL_OPTIONS,
@@ -118,6 +118,7 @@ export class WorkspaceHub {
       models: this.deps.catalog.models,
       codexAuth: this.deps.catalog.auth,
       globalFast: this.deps.globalFast.current(),
+      sessionSearch: true,
       globalCommands,
       commandsByAgent,
       extensionUi: allWorkspaces.flatMap((w) => w.getExtensionUi()),
@@ -161,7 +162,14 @@ export class WorkspaceHub {
     return scheduleAction(this.deps.schedules, w, action, args, by);
   }
 
-  createChat(): Workspace {
+  createChat(choice?: AgentChoice): Workspace {
+    const models = this.deps.catalog.models;
+    if (choice) {
+      if (!models.some((m) => m.id === choice.model))
+        throw new Error(`Model unavailable: ${choice.model}`);
+      if (choice.effort && !effortLevelsForModel(choice.model, models)?.includes(choice.effort))
+        throw new Error(`${choice.model} has no effort ${choice.effort}`);
+    }
     const id = genId("ws");
     const names = new Set([...this.deps.registry.roots()].map((w) => w.name));
     let name = "New chat";
@@ -174,8 +182,8 @@ export class WorkspaceHub {
       id,
     );
     try {
-      const models = this.deps.catalog.models;
-      const preset = this.deps.config().presets.find((p) => models.some((m) => m.id === p.model));
+      const preset =
+        choice ?? this.deps.config().presets.find((p) => models.some((m) => m.id === p.model));
       const model = preset?.model ?? models[0]?.id;
       if (model)
         this.addAgentTo(

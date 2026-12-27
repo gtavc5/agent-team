@@ -1,3 +1,4 @@
+import type { Notice } from "../ui/Toast";
 import type { PickItem } from "./multiSelect";
 import type { RefObject } from "react";
 import { sameLogicalModel } from "../../../shared/models";
@@ -120,7 +121,7 @@ export type ComposerDraftContext = {
   hasAside?: (asideId: string) => boolean;
   cancelQueued: (wsId: string, messageId: string) => Promise<CancelQueuedOutcome>;
   showError: (message: string) => void;
-  setNotice: (notice: string) => void;
+  setNotice: (notice: Notice) => void;
   dismissSuggestions: () => void;
 };
 
@@ -784,7 +785,7 @@ export class ComposerDraftStore {
         if (outcome.removed) cancelled = message;
         else {
           showError(
-            "Queue cancellation is unconfirmed. Check the queue before retrying; your draft is unchanged.",
+            "Queue cancellation unconfirmed\nYour draft is unchanged. Check the queue before retrying.",
           );
           return;
         }
@@ -807,7 +808,10 @@ export class ComposerDraftStore {
       // recovered draft for the next successful send of that newer one.
       if (this.drafts.get(wsId)?.revision !== authorized.revision) {
         this.recoveredDrafts.set(wsId, recovered);
-        setNotice("Newer draft kept; the cancelled draft will return after this draft is sent.");
+        setNotice({
+          title: "Newer draft kept",
+          detail: "The cancelled draft will return after you send this one.",
+        });
         return;
       }
       this.recoveredDrafts.delete(wsId);

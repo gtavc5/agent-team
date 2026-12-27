@@ -48,13 +48,13 @@ export interface AsideState {
   anchorMessageId: string;
   anchor: AsideAnchorSnapshot;
   advisors: Record<string, AsideAdvisorMeta>;
-  summary?: Pick<
-    AsideInfo,
-    "turnCount" | "latestPreview" | "lastReplyByAdvisor" | "lastReplyByModel"
-  >;
+  summary?: AsideSummary;
 }
 
-export interface AsideInfo extends AsideState {
+export interface AsideInfo extends AsideState, AsideSummary {}
+
+export interface AsideSummary {
+  topicPreview?: string;
   turnCount: number;
   latestPreview: string;
   lastReplyByAdvisor: Record<string, AsideAdvisorLastReply>;
@@ -624,6 +624,14 @@ export function defaultAsideTargetId(
   return agents.find((a) => a.isDefault)?.id ?? agents[0]?.id;
 }
 
+// The first question describes the thread, even if several advisors answer in parallel.
+export function asideTopic(messages: readonly AsideSummaryMessage[]) {
+  const prompt = messages.find(
+    (m) => m.kind === "user" && !m.localCommand && !m.asideDivider && m.content.trim(),
+  );
+  return prompt && clipAsidePreview(prompt.content);
+}
+
 /**
  * Counts accepted visible turns (user fanout groups + done agent replies, excluding
  * system dividers, local commands, and failed turns), finds the latest preview text,
@@ -632,7 +640,7 @@ export function defaultAsideTargetId(
 export function computeAsideSummary(
   messages: readonly AsideSummaryMessage[],
   agents: readonly AsideSummaryAgent[],
-): Pick<AsideInfo, "turnCount" | "latestPreview" | "lastReplyByAdvisor" | "lastReplyByModel"> {
+): AsideSummary {
   const agentById = new Map(agents.map((a) => [a.id, a]));
   const turnCount = countAsideTurns(messages);
   let latestAgentPreview = "";
@@ -677,6 +685,7 @@ export function computeAsideSummary(
 
   return {
     turnCount,
+    topicPreview: asideTopic(messages),
     latestPreview: latestAgentPreview || latestFallbackPreview,
     lastReplyByAdvisor,
     lastReplyByModel,

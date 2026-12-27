@@ -1,3 +1,4 @@
+import { Toast } from "../ui/Toast";
 import { agentMentions, asideMentions, mentionTrigger } from "../../../shared/mentions";
 import {
   lazy,
@@ -5,6 +6,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useRef,
   useState,
@@ -28,15 +30,15 @@ import {
   useServerSelector,
 } from "../state/serverContext";
 import { exitPopup } from "../ui/useExitMotion";
-import { formatDuration } from "../ui/format";
-import { Icon } from "../ui/Icon";
+import { formatShortDateTime } from "../ui/format";
+import { Icon, type IconName } from "../ui/Icon";
 import { subscribeBoxCapture } from "../ui/selectionOverlay";
 import { AttachmentChip } from "../ui/AttachmentChip";
 import { isImeKeyEvent } from "../ui/ime";
 import { telemetryTarget } from "../ui/telemetryEvents";
 import { PHONE } from "../ui/viewportFacts";
 import { fitComposer } from "../viewport/fitComposer";
-import { ExtensionUi } from "../workspace/ExtensionUi";
+import { ExtensionNotices, ExtensionUi } from "../workspace/ExtensionUi";
 import { agentQueues } from "../workspace/agents";
 import { AgentAvatar, Avatar } from "../workspace/avatar";
 import { shortModel } from "../workspace/models";
@@ -75,44 +77,32 @@ const SCHEDULE_COMMAND: CommandInfo = {
   source: "panel",
 };
 
-function FastPill({
-  until,
-  local,
-  disabled,
-  onClick,
-  children,
-}: {
-  until: number;
-  local: boolean;
-  disabled: boolean;
-  onClick: () => void;
-  children: ReactNode;
-}) {
-  const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    if (now >= until) return;
-    const timer = setTimeout(() => setNow(Date.now()), Math.min(1000, until - now));
-    return () => clearTimeout(timer);
-  }, [until, now]);
-  if (now >= until) return null;
-  return (
-    <div className="composer-fast">
-      <button
-        type="button"
-        className="composer-fast-pill"
-        disabled={disabled}
-        title={
-          local
-            ? "Global Fast active · Toggle local Fast"
-            : "Global Fast active · Turn off for all sessions…"
-        }
-        onClick={onClick}
-      >
-        <Icon name="bolt" /> Fast · {formatDuration(Math.ceil((until - now) / 1000) * 1000)}
-      </button>
-      {children}
-    </div>
-  );
+// Keep the picker copy independent of the server's full slash syntax.
+function commandLabel(cmd: CommandInfo): [IconName, string] {
+  if (cmd.source === "panel") {
+    switch (cmd.name) {
+      case "effort":
+        return ["stats", "Set reasoning effort"];
+      case "model":
+        return ["diamond", "Switch model, keeping the conversation"];
+      case "fast":
+        return ["bolt", "Toggle Fast for this session or all sessions"];
+      case "goal":
+        return ["pin", "Set, inspect or clear a persistent goal"];
+      case "context":
+        return ["outline", "View context window usage"];
+      case "usage":
+        return ["usage", "View token usage and cost"];
+      case "schedule":
+        return ["clock", cmd.description];
+    }
+  }
+  if (cmd.name === "compact") return ["compact", cmd.description];
+  if (cmd.name === "reload") return ["refresh", cmd.description];
+  return [
+    cmd.source === "skill" ? "sparkles" : cmd.source === "prompt" ? "files" : "input",
+    cmd.description,
+  ];
 }
 
 function chooseSuggestion<T extends { name: string }>(
@@ -277,6 +267,7 @@ export const ChatComposer = memo(function ChatComposer({
     commandDraft?: string;
   } | null>(null);
   const [cmdIdx, setCmdIdx] = useState(0);
+  const commandListId = useId();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const filePickerTarget = useRef<ComposerDraftTarget | null>(null);
   const composingRef = useRef(false);
@@ -416,6 +407,17 @@ export const ChatComposer = memo(function ChatComposer({
   const globalUntil = useServerSelector((s) => s.globalFast?.until);
   const fastUntil = !inAsideScope && globalUntil && globalUntil > Date.now() ? globalUntil : null;
   const globalOnly = !!fastUntil && !targetAgent?.fast;
+  const confirmingFast =
+    globalOnly && confirmFast?.until === fastUntil && confirmFast.agentId === targetAgent?.id;
+  const noticeUntil = useServerSelector((s) => s.fastNoticeUntil);
+  const [fastNotice, setFastNotice] = useState(false);
+  useEffect(() => {
+    const remaining = Math.min(noticeUntil, globalUntil ?? Infinity) - Date.now();
+    setFastNotice(remaining > 0);
+    if (remaining <= 0) return;
+    const timer = setTimeout(() => setFastNotice(false), remaining);
+    return () => clearTimeout(timer);
+  }, [noticeUntil, globalUntil]);
   const leading = mentioned[0];
   const commandText =
     leading && !text.slice(0, leading.start).trim() && leading.end <= text.length
@@ -452,6 +454,12 @@ export const ChatComposer = memo(function ChatComposer({
       add({ name: "reload", description: "Reload Pi settings and extensions", argumentHint: "" });
     for (const cmd of commands) if (cmd.source !== "panel") add(cmd);
   }
+
+  const activeCmd = filteredCmds[cmdIdx] ?? filteredCmds[0];
+  const activeCmdId = activeCmd && `${commandListId}-${activeCmd.name}`;
+  useLayoutEffect(() => {
+    if (activeCmdId) document.getElementById(activeCmdId)?.scrollIntoView?.({ block: "nearest" });
+  }, [activeCmdId]);
 
   const sendFast = async (command: "/fast" | "/fast off", commandDraft?: string) => {
     if (!targetAgent || !fastUntil || Date.now() >= fastUntil) return;
@@ -552,12 +560,7 @@ export const ChatComposer = memo(function ChatComposer({
       return;
     }
     if (
-      !(
-        e.key === "Enter" &&
-        !e.shiftKey &&
-        cmdQuery === "fast" &&
-        filteredCmds[cmdIdx]?.name === "fast"
-      ) &&
+      !(e.key === "Enter" && !e.shiftKey && cmdQuery === "fast" && activeCmd?.name === "fast") &&
       chooseSuggestion(
         e,
         filteredCmds,
@@ -638,6 +641,52 @@ export const ChatComposer = memo(function ChatComposer({
     >
       <div className="composer-overlays">
         {toasts}
+        <ExtensionNotices
+          workspace={stopTargetWs}
+          ui={extensionUi}
+          dismiss={client.dismissNotice}
+        />
+        {fastNotice && !globalUntil && (
+          <Toast
+            title="Global Fast is off."
+            tone="success"
+            onDismiss={() => setFastNotice(false)}
+          />
+        )}
+        {fastUntil && targetAgent && (confirmingFast || fastNotice) && (
+          <div className="toast composer-fast" ref={exitPopup} role="status">
+            <Icon name="bolt" />
+            {confirmingFast ? (
+              <>
+                <button
+                  type="button"
+                  className="btn-inline"
+                  disabled={!connected || projectSealed || sending || uploading}
+                  onClick={() => void sendFast("/fast off", confirmFast.commandDraft)}
+                >
+                  Turn off for all sessions
+                </button>
+                <button type="button" className="btn-inline" onClick={() => setConfirmFast(null)}>
+                  Cancel
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                className="composer-fast-pill"
+                disabled={!connected || projectSealed || sending || uploading}
+                title={
+                  targetAgent.fast
+                    ? "Global Fast active · Toggle local Fast"
+                    : "Global Fast active · Turn off for all sessions…"
+                }
+                onClick={() => requestFast()}
+              >
+                <span>Fast · All sessions</span> <span>until {formatShortDateTime(fastUntil)}</span>
+              </button>
+            )}
+          </div>
+        )}
         {showJumpToLatest && (
           <button
             type="button"
@@ -727,34 +776,65 @@ export const ChatComposer = memo(function ChatComposer({
             </div>
           );
         })()}
-      {cmdQuery !== null && filteredCmds.length > 0 && (
-        <div ref={exitPopup} className="command-popup" role="listbox" aria-label="Commands">
+      {activeCmd && (
+        <div
+          ref={exitPopup}
+          id={commandListId}
+          className="command-popup"
+          role="listbox"
+          aria-label="Commands"
+        >
           <div className="command-target clip">
             {targetAgent?.name}
             {backend && ` · ${backend === "pi" ? "Pi" : "Codex"}`}
           </div>
-          {filteredCmds.map((cmd, i) => (
-            <div
-              key={cmd.name}
-              role="option"
-              aria-selected={i === cmdIdx}
-              className={`command-item ${i === cmdIdx ? "active" : ""}`}
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => applyCommand(cmd.name)}
-            >
-              <span className="command-name">/{cmd.name}</span>
-              {cmd.source && (
-                <span className="command-source">{cmd.source === "pi" ? "𝝿" : cmd.source}</span>
-              )}
-              {cmd.argumentHint && <span className="command-hint">{cmd.argumentHint}</span>}
-              <span className="command-desc">{cmd.description}</span>
-              {cmd.name === "fast" && (
-                <span className="command-fast-note">
-                  All sessions: /fast 8h for a duration, or /fast reset until quota reset.
-                </span>
-              )}
-            </div>
-          ))}
+          <div className="command-list">
+            {filteredCmds.map((cmd, i) => {
+              const [icon, description] = commandLabel(cmd);
+              const selected = cmd === activeCmd;
+              const panel = cmd.source === "panel";
+              return (
+                <div
+                  key={cmd.name}
+                  id={`${commandListId}-${cmd.name}`}
+                  role="option"
+                  aria-selected={selected}
+                  className={`command-item${selected ? " active" : ""}`}
+                  onPointerMove={(e) => {
+                    if (e.pointerType === "mouse" && !selected) setCmdIdx(i);
+                  }}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => applyCommand(cmd.name)}
+                >
+                  <Icon name={icon} />
+                  <div className="command-copy">
+                    <div className="command-heading">
+                      <span className="command-name">/{cmd.name}</span>
+                      {!panel && cmd.argumentHint && (
+                        <span className="command-hint clip" title={cmd.argumentHint}>
+                          {cmd.argumentHint}
+                        </span>
+                      )}
+                      {cmd.source && !panel && cmd.source !== "pi" && (
+                        <span className="command-source">{cmd.source}</span>
+                      )}
+                    </div>
+                    {description && (
+                      <div
+                        className={panel ? "command-summary" : "command-desc"}
+                        title={panel ? undefined : description}
+                      >
+                        {description}
+                      </div>
+                    )}
+                    {selected && panel && cmd.name === "fast" && (
+                      <div className="command-fast-note">Local: on · Global: 8h / reset</div>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
         </div>
       )}
       {inAsideScope && asideScope && asideScope.pickerOpen && !projectSealed && (
@@ -803,33 +883,6 @@ export const ChatComposer = memo(function ChatComposer({
           ))}
         </div>
       )}
-      {fastUntil && targetAgent && (
-        <FastPill
-          key={fastUntil}
-          until={fastUntil}
-          local={!!targetAgent.fast}
-          disabled={!connected || projectSealed || sending || uploading}
-          onClick={() => requestFast()}
-        >
-          {globalOnly &&
-            confirmFast?.until === fastUntil &&
-            confirmFast.agentId === targetAgent.id && (
-              <span className="composer-fast-actions">
-                <button
-                  type="button"
-                  className="btn-inline"
-                  disabled={!connected || projectSealed || sending || uploading}
-                  onClick={() => void sendFast("/fast off", confirmFast.commandDraft)}
-                >
-                  Turn off for all sessions
-                </button>
-                <button type="button" className="btn-inline" onClick={() => setConfirmFast(null)}>
-                  Cancel
-                </button>
-              </span>
-            )}
-        </FastPill>
-      )}
       {draftTarget && attachments.length > 0 && (
         <div className="image-preview-strip">
           {attachments.map((attachment, index) => {
@@ -860,12 +913,7 @@ export const ChatComposer = memo(function ChatComposer({
           })}
         </div>
       )}
-      <ExtensionUi
-        workspace={stopTargetWs}
-        ui={extensionUi}
-        placement="aboveEditor"
-        dismiss={client.dismissNotice}
-      />
+      <ExtensionUi workspace={stopTargetWs} ui={extensionUi} placement="aboveEditor" />
       <div
         className={`composer-dock${isFusedDock ? " fused" : ""}`}
         onKeyDown={(e) => {
@@ -1051,6 +1099,8 @@ export const ChatComposer = memo(function ChatComposer({
             ref={textareaRef}
             className="chat-input"
             name="chat-message"
+            aria-controls={activeCmd ? commandListId : undefined}
+            aria-activedescendant={activeCmdId}
             autoComplete="off"
             autoCorrect="off"
             autoCapitalize="off"
@@ -1158,12 +1208,7 @@ export const ChatComposer = memo(function ChatComposer({
           )}
         </ComposerInputRow>
       </div>
-      <ExtensionUi
-        workspace={stopTargetWs}
-        ui={extensionUi}
-        placement="belowEditor"
-        dismiss={client.dismissNotice}
-      />
+      <ExtensionUi workspace={stopTargetWs} ui={extensionUi} placement="belowEditor" />
     </div>
   );
 });

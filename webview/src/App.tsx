@@ -1,4 +1,5 @@
-import { exitPopup } from "./ui/useExitMotion";
+import { archiveBlocker } from "../../shared/workspace-types";
+import { Toast, type Notice } from "./ui/Toast";
 import {
   memo,
   useCallback,
@@ -11,11 +12,14 @@ import {
 } from "react";
 import { flushSync } from "react-dom";
 import { SessionLinkContext } from "./chat/messages";
+import type { Peek } from "./sidebar/AgentStack";
+import { useAttention } from "./workspace/attention";
 import { MobileMenuButton } from "./sidebar/MobileMenuButton";
 import { SidebarPane } from "./shell/SidebarPane";
-import { CommandPalette } from "./palette/CommandPalette";
+import type { BoardTarget } from "./project/board";
+import { PaletteHost } from "./palette/PaletteHost";
 import { useProjectFocus } from "./shell/useProjectFocus";
-import { readSetting, writeSetting } from "./workspace/viewSettings";
+import { readSetting, rememberSwitch, writeSetting } from "./workspace/viewSettings";
 import {
   BoardFallback,
   WorkspaceDialogAlertHost,
@@ -35,12 +39,13 @@ import {
   useServerSelector,
 } from "./state/serverContext";
 import { UiBuildProvider } from "./state/uiBuilds";
+import { selectUiDialogs } from "./state/uiDialogs";
 import { dismissManagedPopovers } from "./ui/selectionOverlay";
 import { recordTelemetry } from "./ui/telemetry";
 import { recordTelemetryEvent } from "./ui/telemetryEvents";
 import { useMedia } from "./ui/useMedia";
 import { PHONE } from "./ui/viewportFacts";
-import type { BaseModal } from "./workspace/useWorkspaceDialogs";
+import type { BaseModal } from "./workspace/WorkspaceModals";
 
 export { BoardFallback };
 
@@ -64,46 +69,59 @@ function SessionLinksProvider({ children }: { children: ReactNode }) {
 
 // Server errors (busy agent, cancel failures...) were previously only
 // logged to the console; surface them as a dismissible toast.
-function ErrorAutoClear() {
+function ErrorAutoClear({ activeWsId }: { activeWsId: string | null }) {
   const client = useServerClient();
   const lastError = useLastError();
+  const shownInDialog = useServerSelector(
+    (s) =>
+      !!s.lastError &&
+      selectUiDialogs(s.pendingDialogs, activeWsId, s.asides).currentDialog?.rejection ===
+        s.lastError,
+  );
   useEffect(() => {
     if (!lastError) return;
+    if (shownInDialog) return client.clearError();
     const t = setTimeout(client.clearError, 6000);
     return () => clearTimeout(t);
-  }, [lastError, client]);
+  }, [lastError, shownInDialog, client]);
   return null;
+}
+
+function errorNotice(message: string): Notice {
+  const busy = archiveBlocker(message);
+  if (busy?.kind === "project")
+    return {
+      tone: "warning",
+      title: "Project still active",
+      detail: `Stop ${busy.names} before archiving.`,
+    };
+  if (busy?.kind === "session")
+    return {
+      tone: "warning",
+      title: "Session still active",
+      detail: "Stop work and clear queued messages before archiving.",
+    };
+  const split = message.indexOf("\n");
+  if (split > 0 && split <= 72)
+    return { tone: "warning", title: message.slice(0, split), detail: message.slice(split + 1) };
+  return { tone: "warning", title: message };
 }
 
 const ToastHost = memo(function ToastHost({
   notice,
   onClearNotice,
 }: {
-  notice: string | null;
+  notice: Notice | null;
   onClearNotice: () => void;
 }) {
   const client = useServerClient();
   const lastError = useLastError();
   if (!notice && !lastError) return null;
   return (
-    <div className="toasts">
-      {notice && (
-        <div
-          ref={exitPopup}
-          className="info-toast"
-          role="status"
-          onClick={onClearNotice}
-          title="Dismiss"
-        >
-          {notice}
-        </div>
-      )}
-      {lastError && (
-        <div ref={exitPopup} className="error-toast" onClick={client.clearError} title="Dismiss">
-          ⚠ {lastError}
-        </div>
-      )}
-    </div>
+    <>
+      {notice && <Toast {...notice} onDismiss={onClearNotice} />}
+      {lastError && <Toast {...errorNotice(lastError)} onDismiss={client.clearError} />}
+    </>
   );
 });
 
@@ -112,6 +130,7 @@ const NOOP_SHELL_ACTIONS: WorkspaceShellActions = {
   reading: () => false,
   saveReadingPosition: () => {},
   forgetReadingPosition: () => {},
+  revealAside: () => {},
   searchJump: () => {},
   openFile: () => {},
   hidePanel: () => {},
@@ -120,7 +139,7 @@ const NOOP_SHELL_ACTIONS: WorkspaceShellActions = {
 
 function AppShell() {
   const client = useServerClient();
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<Notice | null>(null);
   const clearNotice = useCallback(() => setNotice(null), []);
   useEffect(() => {
     if (!notice) return;
@@ -135,16 +154,20 @@ function AppShell() {
     const pending = import("./dev/debugSnapshot")
       .then(({ collectSnapshot, uploadSnapshot }) => {
         const snapshot = collectSnapshot();
-        setNotice("Saving debug snapshot…");
+        setNotice({ title: "Saving debug snapshot…" });
         return uploadSnapshot(snapshot);
       })
       .then(
         (p) => {
-          setNotice(`Snapshot saved: ${p}`);
+          setNotice({ tone: "success", title: "Snapshot saved", detail: p });
           return p;
         },
         (e) => {
-          setNotice(`Snapshot failed: ${e instanceof Error ? e.message : e}`);
+          setNotice({
+            tone: "error",
+            title: "Snapshot failed",
+            detail: String(e instanceof Error ? e.message : e),
+          });
           throw e;
         },
       )
@@ -196,6 +219,7 @@ function AppShell() {
     setRenderedWsId(id);
   }, []);
 
+  const attention = useAttention(activeWsId);
   const { current, peekWsId, navigate, onSubmit, back } = useProjectFocus(activeWsId);
   const [palette, setPalette] = useState(false);
   const openPalette = useCallback(() => setPalette(true), []);
@@ -264,15 +288,15 @@ function AppShell() {
   }, []);
 
   const [requestedBoardId, setBoardProjectId] = useState<string | null>(null);
-  const [boardTarget, setBoardTarget] = useState<{ kind: "note" | "board"; id: string }>();
+  const [boardTarget, setBoardTarget] = useState<BoardTarget>();
   const boardProjectId = useProject(requestedBoardId ?? undefined)?.id ?? null;
   useEffect(() => {
     if (requestedBoardId && !boardProjectId) {
       setBoardProjectId((current) => (current === requestedBoardId ? null : current));
     }
   }, [requestedBoardId, boardProjectId]);
-  const openBoard = useCallback((id: string, kind?: "board" | "note", targetId?: string) => {
-    setBoardTarget(kind && targetId ? { kind, id: targetId } : undefined);
+  const openBoard = useCallback((id: string, target?: BoardTarget) => {
+    setBoardTarget(target);
     setSidebarOpen(false);
     shellActionsRef.current.hidePanelOnPhone?.();
     setBoardProjectId((current) => {
@@ -287,7 +311,10 @@ function AppShell() {
     (id: string, action: SwitchAction = "workspace.switch") => {
       navigate(null);
       if (id === selectedWsId.current) return false;
-      if (action) recordTelemetry(action);
+      if (action) {
+        rememberSwitch(id);
+        recordTelemetry(action);
+      }
       shellActionsRef.current.saveReadingPosition();
       setActiveWsId(id);
       return true;
@@ -303,15 +330,19 @@ function AppShell() {
     [selectWorkspace],
   );
   const onSelectSidebar = useCallback(
-    (id: string) => onSelectWorkspace(id, "workspace.sidebar_switch"),
-    [onSelectWorkspace],
+    (id: string, source: "project" | "session" = "session") => {
+      // Opening a project also reveals the workers the user can choose next.
+      selectWorkspace(id, "workspace.sidebar_switch");
+      if (source === "session") setSidebarOpen(false);
+    },
+    [selectWorkspace],
   );
   // Links to other sessions (message senders, the board, the lead) can
   // outlive the session they point at.
   const openWorkspace = useCallback(
     (id: string, action?: SwitchAction) => {
       if (client.getState().workspaceIds.has(id)) return onSelectWorkspace(id, action);
-      setNotice("That session no longer exists.");
+      setNotice({ tone: "warning", title: "That session no longer exists." });
       return false;
     },
     [client, onSelectWorkspace],
@@ -342,17 +373,26 @@ function AppShell() {
     },
     [client, leaveBoard, navigate, onSelectWorkspace],
   );
-  const peekFromSidebar = useCallback(
-    (id: string) => onPeek(id, "workspace.sidebar_switch"),
-    [onPeek],
+  const peekFromSidebar = useCallback<Peek>(
+    (id, aside) => {
+      if (!aside) return onPeek(id, "workspace.sidebar_switch");
+      const info = client.getState().asides.find((a) => a.id === aside.id)?.aside;
+      if (info?.parentWorkspaceId !== id || !onPeek(id, "workspace.sidebar_switch")) {
+        setNotice({ tone: "warning", title: "That aside is no longer available." });
+        return;
+      }
+      shellActionsRef.current.revealAside(id, info.anchorMessageId, aside.id, aside.agentId);
+    },
+    [client, onPeek],
   );
   const onBack = useCallback(() => {
     const id = back();
     if (id) onSelectWorkspace(id);
   }, [back, onSelectWorkspace]);
   const createChat = useCallback(() => {
-    if (!client.createChat()) setNotice("Not connected. Reconnect to start a chat.");
-  }, [client]);
+    setSidebarOpen(false);
+    setBaseModal({ kind: "createChat" });
+  }, []);
   useEffect(() => {
     client.onChatCreated = (id) => {
       leaveBoard();
@@ -483,20 +523,35 @@ function AppShell() {
     }
   }, [fallbackWsId, activeWsId, setActiveWsId, navigate]);
 
-  const toasts = <ToastHost notice={notice} onClearNotice={clearNotice} />;
+  const toasts = (
+    <>
+      <WorkspaceDialogAlertHost activeWsId={activeWsId} onSelectWorkspace={onPeek} />
+      <ToastHost notice={notice} onClearNotice={clearNotice} />
+    </>
+  );
 
   const shell = (
     <SessionLinksProvider>
-      <ErrorAutoClear />
+      <ErrorAutoClear activeWsId={activeWsId} />
       <div
         className={desktopSidebar.collapsed ? "app sidebar-collapsed" : "app"}
         ref={appRef}
         style={{ "--sidebar-preferred": desktopSidebar.width + "px" } as CSSProperties}
         onClickCapture={recordTelemetryEvent}
       >
-        {!hasActiveWs && toasts}
+        {!hasActiveWs && <div className="toasts">{toasts}</div>}
         {palette && (
-          <CommandPalette
+          <PaletteHost
+            focusSearch={!phone}
+            needs={attention.items}
+            onWorkspaces={
+              phone
+                ? () => {
+                    setPalette(false);
+                    setSidebarOpen(true);
+                  }
+                : undefined
+            }
             activeWsId={activeWsId}
             onClose={() => setPalette(false)}
             onPeek={onPeek}
@@ -507,12 +562,12 @@ function AppShell() {
             onBoard={openBoard}
           />
         )}
-        <WorkspaceDialogAlertHost activeWsId={activeWsId} onSelectWorkspace={onSelectWorkspace} />
         <MobileMenuButton
-          activeWsId={activeWsId}
+          attention={attention}
           expanded={phone ? sidebarOpen : !desktopSidebar.collapsed}
           compact={!phone && desktopSidebar.width < 252}
-          onClick={toggleWorkspaceMenu}
+          search={phone && !sidebarOpen}
+          onClick={phone && !sidebarOpen ? openPalette : toggleWorkspaceMenu}
         />
         {(sidebarOpen || sidebarShield) && (
           <div
@@ -527,6 +582,7 @@ function AppShell() {
           id="workspace-sidebar"
         >
           <SidebarPane
+            attention={attention}
             activeWsId={activeWsId}
             sidebarOpen={phone ? sidebarOpen : !desktopSidebar.collapsed}
             committedProjectId={current?.id ?? null}
@@ -614,6 +670,7 @@ function AppShell() {
           appRef={appRef}
           activeWsId={activeWsId}
           selectedWsId={selectedWsId}
+          drawerOpen={phone && sidebarOpen}
           onSubmit={onSubmit}
           backTo={peekWsId ? current?.name : undefined}
           onBack={onBack}

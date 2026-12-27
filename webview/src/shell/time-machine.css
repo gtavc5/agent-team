@@ -58,58 +58,72 @@
 .turn-preview {
   position: absolute;
   right: 100%;
-  transform: translateY(-50%);
-  width: 248px;
-  background: var(--bg-elevated);
-  border-radius: var(--radius);
-  box-shadow: var(--shadow-elevated);
-  padding: 4px 10px;
+  width: 288px;
+  max-height: min(420px, 100dvh - 16px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: var(--overlay-fill);
+  backdrop-filter: var(--overlay-filter);
+  border: var(--overlay-edge);
+  border-radius: var(--popup-radius);
+  box-shadow: var(--island-shadow);
+  padding: 2px 11px;
   font-size: var(--fs-text);
 }
 .turn-excerpt {
-  display: block;
-  width: 100%;
-  padding: 6px 0;
-  text-align: left;
-  line-height: 1.4;
-  &:hover {
-    color: var(--accent-text);
-  }
-  & > span:first-child {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    font-size: var(--fs-meta);
-    color: var(--text-secondary);
-    margin-bottom: 3px;
-    & time {
-      margin-left: auto;
-      white-space: nowrap;
-    }
-  }
-  & > span:last-child {
-    display: -webkit-box;
-    -webkit-box-orient: vertical;
-    -webkit-line-clamp: 2;
-    overflow: hidden;
-    overflow-wrap: anywhere;
-  }
+  position: relative;
   & + & {
-    border-top: 1px solid var(--border);
-    & > span:last-child {
-      -webkit-line-clamp: 3;
+    border-top: 1px solid var(--glass-divider);
+  }
+  & > .icon-btn {
+    position: absolute;
+    right: -3px;
+    top: 5px;
+    width: 24px;
+    height: 24px;
+    & .icon {
+      width: 14px;
+      height: 14px;
     }
   }
 }
-.turn-actions {
+.turn-jump {
+  display: block;
+  width: 100%;
+  text-align: left;
+  line-height: 1.45;
+  padding: 5px 0 8px;
+  &:hover {
+    color: var(--accent-text);
+  }
+}
+.turn-byline {
   display: flex;
-  justify-content: end;
-  gap: 2px;
-  & button {
-    font-size: var(--fs-meta);
-    padding-inline: 4px;
+  align-items: center;
+  height: 24px;
+  gap: 6px;
+  padding-right: 26px;
+  font-size: var(--fs-meta);
+  color: var(--text-primary);
+  & time {
+    margin-left: auto;
+    white-space: nowrap;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
   }
-  & button:not([aria-label]) {
-    margin-right: auto;
-  }
+}
+.turn-count {
+  color: var(--text-muted);
+  font-size: var(--fs-tag);
+}
+.turn-copy {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  margin-top: 3px;
+}
+.turn-reply {
+  -webkit-line-clamp: 3;
 }

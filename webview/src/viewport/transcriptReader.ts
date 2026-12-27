@@ -36,7 +36,7 @@ type PendingJump = {
   asideLoadEpoch?: number;
   asideExpanded?: boolean;
   fromSearch: boolean;
-  turn?: { quote?: (message: Message) => void };
+  turn?: { quote?: (message: Message) => void; advisorId?: string };
   query?: string;
 };
 type TailSlack = ReturnType<typeof attachTranscriptTailSlack>;
@@ -385,6 +385,9 @@ export class TranscriptReader {
       el &&
       ws?.messagesLoaded &&
       this.sessionId === ws.id &&
+      // A pending jump pins the target window. Tracking the old viewport
+      // would request the tail again on every render while history loads.
+      !this.state.pendingJump &&
       this.win.track(el, ws.id, msgs, this.state.following)
     )
       this.setState({});
@@ -538,6 +541,29 @@ export class TranscriptReader {
       this.ctx.expandAside?.(jump.asideId);
       this.setState({ pendingJump: { ...jump, asideExpanded: true } });
       return;
+    }
+    // A cold sidebar knows which advisor is busy before its parent page
+    // supplies the actual reply. Wait for that bundle before fetching separately.
+    const advisorId = jump.turn?.advisorId;
+    if (advisorId && jump.asideId && !jump.asideMessageId) {
+      const aside = this.asideById(jump.asideId);
+      if (aside && aside.messagesEpoch === this.ctx.connectionEpoch) {
+        const reply = aside.messages.find(
+          (m) => m.agentId === advisorId && m.status === "streaming",
+        );
+        if (reply) return this.setState({ pendingJump: { ...jump, asideMessageId: reply.id } });
+      } else if (
+        aside &&
+        this.ctx.connected &&
+        this.win.geometry.indexById.has("msg-" + jump.msgId)
+      ) {
+        if (this.ctx.refreshPending?.(ws.id) || this.ctx.refreshPending?.(aside.id)) return;
+        if (jump.asideLoadEpoch !== this.ctx.connectionEpoch && this.ctx.loadMessages(aside.id)) {
+          return this.setState({
+            pendingJump: { ...jump, asideLoadEpoch: this.ctx.connectionEpoch },
+          });
+        }
+      }
     }
     // Aside landing first: only the mounted, expanded turn settles. A turn
     // that exists in loaded messages but is not mounted yet keeps waiting

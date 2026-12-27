@@ -1,0 +1,160 @@
+/* Keep native momentum and hit testing, with one thumb on touch screens. */
+@media (any-pointer: coarse) {
+  .messages:has(> .turn-dock) {
+    overscroll-behavior-y: none;
+    scrollbar-width: none;
+    &::-webkit-scrollbar {
+      display: none;
+    }
+  }
+}
+.turn-dock {
+  position: sticky;
+  bottom: 0;
+  height: 0;
+  flex: none;
+  pointer-events: none;
+  z-index: var(--z-float);
+}
+.turn-track {
+  position: absolute;
+  inset: auto 0 12px;
+  overflow: clip;
+  container: turn-track / size;
+  &::after {
+    content: "";
+    position: absolute;
+    inset: 0 2px 0 auto;
+    width: 1px;
+    background: linear-gradient(
+      to bottom,
+      color-mix(in srgb, var(--text-primary) 27%, transparent) var(--progress),
+      color-mix(in srgb, var(--text-primary) 10%, transparent) var(--progress)
+    );
+    opacity: 0;
+    transition: opacity var(--motion-exit) var(--ease-out);
+  }
+  &:is([data-mode="scroll"], [data-mode="scrub"])::after {
+    opacity: 1;
+  }
+  &:has(.turn-preview) {
+    &::before {
+      content: "";
+      position: absolute;
+      inset: 0 0 0 auto;
+      width: 54px;
+      background: linear-gradient(to left, var(--overlay-fill) 24%, transparent);
+      mask-image: linear-gradient(transparent, black 22px, black calc(100% - 22px), transparent);
+    }
+  }
+  & .turn-preview {
+    right: 46px;
+    background: color-mix(in srgb, var(--overlay-fill) 36%, var(--glass-color));
+    width: min(320px, 100% - 60px);
+    max-height: 100%;
+    overflow: hidden;
+    padding: 10px 15px 5px;
+    border-radius: 18px;
+    box-shadow:
+      0 -9px 0 -4px color-mix(in srgb, var(--overlay-fill) 64%, transparent),
+      var(--island-shadow);
+    transition:
+      opacity var(--motion-fast) var(--ease-out),
+      scale var(--motion-popup) var(--ease-out);
+    transform-origin: right center;
+    @starting-style {
+      opacity: 0;
+      scale: 0.95;
+    }
+    & .icon-btn {
+      display: none;
+    }
+    & .turn-byline {
+      padding-right: 0;
+    }
+    & .turn-copy {
+      -webkit-line-clamp: 2;
+    }
+  }
+}
+.turn-position {
+  color: var(--text-secondary);
+  font-size: var(--fs-meta);
+  font-variant-numeric: tabular-nums;
+}
+.messages.is-pick-mode .turn-dock {
+  display: none;
+}
+.turn-grip {
+  position: absolute;
+  right: 0;
+  /* Leave the centre of the last message action clear on narrow phones. */
+  top: clamp(5px, var(--progress), 100% - 5px);
+  width: 22px;
+  height: 48px;
+  transform: translateY(-50%);
+  pointer-events: auto;
+  touch-action: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+  transition: opacity var(--motion-fast) var(--ease-out);
+  &::before {
+    content: "";
+    position: absolute;
+    inset: 7px 1px 7px auto;
+    width: 3px;
+    background: var(--text-primary);
+    border-radius: 2px;
+    opacity: 0.48;
+  }
+  .turn-track[data-mode="idle"] & {
+    opacity: 0.56;
+    transition: opacity var(--motion-exit) var(--ease-exit);
+  }
+  & i {
+    position: absolute;
+    right: 6px;
+    top: calc(50% - 1px);
+    height: 2px;
+    border-radius: 1px;
+    background: var(--text-primary);
+    pointer-events: none;
+    transition:
+      width var(--motion-popup) var(--ease-out),
+      opacity var(--motion-fast) var(--ease-out);
+  }
+}
+@container turn-track (height < 310px) {
+  .turn-track .turn-preview {
+    & .turn-copy {
+      -webkit-line-clamp: 1;
+    }
+    & .turn-jump {
+      padding-block: 2px;
+    }
+    & .turn-byline {
+      height: 19px;
+    }
+  }
+}
+
+@container turn-track (height < 212px) {
+  .turn-track .turn-preview {
+    padding-block: 4px;
+    & .turn-jump {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+    }
+    & .turn-byline {
+      flex: none;
+    }
+    & .turn-copy {
+      margin-top: 0;
+    }
+    & time,
+    & .turn-count {
+      display: none;
+    }
+  }
+}

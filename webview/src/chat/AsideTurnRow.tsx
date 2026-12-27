@@ -233,6 +233,7 @@ export function AsideTurnRow({
         <div
           id={`aside-msg:${msg.id}`}
           tabIndex={-1}
+          data-aside-reply={msg.id}
           className={`aside-turn aside-turn-agent${highlighted ? " message-highlight" : ""}${msg.status === "error" ? " message-error" : ""}`}
         >
           <div className="aside-turn-gutter">

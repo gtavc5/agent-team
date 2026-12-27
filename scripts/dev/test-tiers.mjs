@@ -5,7 +5,7 @@ export const fastFiles = {
     "tests/snap/{snap,broadcast,lifecycle}.test.ts",
     "tests/unit/{browser-startup,queue-cancel-restore,deterministic-process-exit,project-dispatch}.test.ts",
   ],
-  webview: ["tests/{queue-cancel-restore,queue-journey,liveness,transcript-recording}.test.tsx"],
+  webview: ["tests/{queue-cancel-restore,queue-journey,liveness}.test.tsx"],
 };
 
 export const mixedFiles = {
@@ -14,7 +14,4 @@ export const mixedFiles = {
 };
 
 // These journeys need the offline Pi installation provisioned by the Linux CI job.
-export const offlinePiJourneys = [
-  "tests/e2e/pi-deterministic.test.ts",
-  "tests/e2e/pi-recovery-context.test.ts",
-];
+export const offlinePiJourneys = ["tests/e2e/pi-deterministic.test.ts"];

@@ -212,33 +212,118 @@
     color: var(--accent-text);
   }
 }
-.preset-grid {
+.agent-dialog {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(88px, 100%), 1fr));
-  gap: 8px;
-  margin-bottom: 16px;
+  width: 486px;
+  grid-template-columns: 136px minmax(0, 1fr);
+  column-gap: 16px;
+  & .dialog-title {
+    grid-column: 1 / -1;
+    margin-bottom: 12px;
+  }
+  & .dialog-actions {
+    align-self: end;
+    margin-top: 12px;
+  }
+  &:has(.preset-list:empty) {
+    grid-template-columns: minmax(0, 1fr);
+    width: 360px;
+  }
+}
+.agent-settings {
+  display: grid;
+  grid-template-columns: 132px minmax(0, 1fr);
+  gap: 12px;
+  align-content: start;
+  & .dialog-field {
+    min-width: 0;
+    margin: 0;
+  }
+  & select {
+    padding-inline: 6px;
+  }
+  & .agent-model {
+    grid-column: 1 / -1;
+  }
+}
+.preset-list {
+  --preset-height: max(40px, var(--hit-row));
+  grid-row: 2 / 4;
+  position: relative;
+  align-self: start;
+  max-height: calc(6 * var(--preset-height));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  &:empty {
+    display: none;
+  }
+  &::before {
+    content: "";
+    position: absolute;
+    inset: 0 0 auto;
+    height: var(--preset-height);
+    background: var(--bg-active);
+    border-radius: var(--radius);
+    translate: 0 calc(var(--preset-index) * 100%);
+    transition: translate var(--motion-std) var(--ease-out);
+    pointer-events: none;
+  }
 }
 .preset-item {
+  position: relative;
   display: flex;
-  flex-direction: column;
   align-items: center;
-  gap: 4px;
-  padding: 8px 4px;
+  width: 100%;
+  height: var(--preset-height);
+  gap: 8px;
+  padding: 0 8px;
   border-radius: var(--radius);
-  border: 2px solid transparent;
-  overflow-wrap: anywhere;
-  font-size: var(--fs-meta);
-  line-height: 1.4;
+  font-size: var(--fs-text);
   color: var(--text-secondary);
   &:hover {
     background: var(--bg-hover);
   }
   &:focus-visible {
-    outline-offset: 1px;
+    outline-offset: -2px;
+  }
+  & .agent-avatar {
+    transition: scale var(--motion-std) var(--ease-out);
   }
   &[aria-pressed="true"] {
-    border-color: var(--accent);
-    background: var(--bg-active);
+    color: var(--accent-action-text);
+    font-weight: 600;
+    & .agent-avatar {
+      scale: 1.08;
+    }
+  }
+}
+@media (max-width: 509px) {
+  .agent-dialog {
+    grid-template-columns: 84px minmax(0, 1fr);
+    column-gap: 10px;
+    & .dialog-actions button {
+      padding-inline: 9px;
+    }
+    & .ms-trigger-label {
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+  }
+  .agent-settings {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .preset-list {
+    --preset-height: 56px;
+  }
+  .preset-item {
+    flex-direction: column;
+    justify-content: center;
+    gap: 3px;
+    padding: 0 3px;
+    font-size: var(--fs-meta);
+    & .clip {
+      max-width: 100%;
+    }
   }
 }
 .dialog-checkbox {
@@ -326,34 +411,6 @@
   font-size: var(--fs-meta);
   text-align: right;
 }
-.ui-dialog-alert {
-  position: fixed;
-  top: 12px;
-  right: 12px;
-  z-index: var(--z-float);
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  max-width: min(440px, calc(100vw - 24px));
-  padding: 10px 12px;
-  border: 1px solid var(--warning);
-  border-radius: var(--radius-overlay);
-  background: var(--bg-secondary);
-  color: var(--warning);
-  box-shadow: var(--shadow-elevated);
-  font-size: var(--fs-text);
-  transition: opacity var(--motion-fast) var(--ease-out);
-  @starting-style {
-    opacity: 0;
-  }
-  & button {
-    flex-shrink: 0;
-    padding: 5px 8px;
-    border: 1px solid var(--warning);
-    border-radius: var(--radius-sm);
-    color: var(--warning);
-  }
-}
 .question-fields,
 .question-field {
   border: 0;
@@ -381,39 +438,20 @@
   margin-right: auto;
 }
 @media (max-width: 768px), (max-height: 500px) {
+  .dialog {
+    --dialog-inset: var(--space-4);
+  }
+  .dialog-title {
+    margin-bottom: var(--space-3);
+  }
+  .dialog-actions {
+    margin-top: var(--space-4);
+  }
+  .question-field .dialog-field {
+    margin-bottom: 0;
+  }
   .dialog-field :is(input, select, textarea),
   .dialog-field .ui-dialog-editor {
     font-size: 16px;
-  }
-}
-
-@media (hover: hover) {
-  .ui-dialog-alert button:hover:not(:disabled) {
-    background: var(--warning-soft);
-  }
-}
-
-@media (max-width: 768px), (max-height: 500px) {
-  @supports (bottom: anchor(top)) {
-    .app:has(> .ui-dialog-alert) > .main-panel {
-      position: relative;
-      inset: auto;
-    }
-    .app:has(> .ui-dialog-alert) .input-area {
-      anchor-name: --ui-dialog-composer;
-    }
-    .app:has(> .ui-dialog-alert) .jump-latest {
-      anchor-name: --ui-dialog-jump;
-    }
-    .app:has(.input-area) > .ui-dialog-alert {
-      position: absolute;
-      top: auto;
-      bottom: calc(anchor(--ui-dialog-jump top, anchor(--ui-dialog-composer top)) + 8px);
-    }
-  }
-  .ui-dialog-alert {
-    top: calc(12px + env(safe-area-inset-top, 0px));
-    left: 12px;
-    justify-content: space-between;
   }
 }

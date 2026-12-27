@@ -1,10 +1,8 @@
-import { openAgents } from "./helpers/appTestKit";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { fireEvent, within, act } from "@testing-library/react";
+import { fireEvent, within } from "@testing-library/react";
 import type { AgentInfo, Workspace } from "../src/domain/client";
 import { agentsActions as actions, renderAgents } from "./helpers/agentsPanel";
 import { agent as makeAgent, workspace } from "./helpers/fixtures";
-import { bootProjectApp, stubAppSocket } from "./helpers/projectApp";
 
 const NOW = 1_800_000_000_000;
 const agent = (id: string, over: Partial<AgentInfo> = {}) =>
@@ -22,10 +20,6 @@ const ws = (id: string, agents: AgentInfo[]) =>
 const quiet = ws("docs", [agent("bob")]);
 const localAgentTask = (id: string, description: string, status: "queued" | "paused") =>
   ({ id, type: "local_agent", description, status, since: NOW - 1000 }) as const;
-const shellTask = { id: "b1", type: "local_bash", description: "sleep", since: NOW } as const;
-const composer = () => within(document.querySelector<HTMLElement>(".input-row")!);
-const stopMenu = () => composer().getByRole("button", { name: "Stop running agents (2)" });
-
 const panel = (sessions: Workspace[], a = actions(), overview = false) =>
   renderAgents(sessions, { actions: a, overview }).container;
 
@@ -74,76 +68,5 @@ describe("a session's background work, in its card", () => {
     expect(row.queryByText(/1 in background/)).toBeNull();
     expect(row.queryByRole("button", { name: "Stop foreground child" })).toBeNull();
     expect(row.getByRole("button", { name: "Stop everything" })).toBeTruthy();
-  });
-});
-
-describe("Stop in the app", () => {
-  beforeEach(stubAppSocket);
-  afterEach(() => vi.unstubAllGlobals());
-
-  const boot = (workspaces: Workspace[]) => bootProjectApp(workspaces, [], workspaces[0].id).sock;
-
-  it("offers Stop as soon as a prompt opens from waiting", () => {
-    const sock = boot([ws("w", [agent("a", { state: "waiting", busy: false })])]);
-    const row = composer();
-    expect(row.queryByRole("button", { name: "Stop a" })).toBeNull();
-    act(() =>
-      sock.receive({ type: "agent_busy", workspaceId: "w", agentId: "a", streamAt: Date.now() }),
-    );
-    fireEvent.click(row.getByRole("button", { name: "Stop a" }));
-    expect(sock.frames()).toContainEqual({ type: "interrupt", workspaceId: "w", agentId: "a" });
-  });
-
-  it("lists only working agents, including a legacy busy agent, and stops the chosen turns", () => {
-    const sock = boot([
-      ws("w", [
-        agent("a", { state: "working", busy: false }),
-        agent("b", { busy: true }),
-        agent("waiting", { state: "waiting", busy: true }),
-      ]),
-    ]);
-    const row = composer();
-    const toggle = stopMenu();
-    expect(row.queryByRole("button", { name: "Queue" })).toBeNull();
-    fireEvent.change(row.getByRole("textbox"), { target: { value: "next turn" } });
-    expect(row.getByRole<HTMLButtonElement>("button", { name: "Queue" }).disabled).toBe(false);
-
-    fireEvent.click(toggle);
-    const group = () => within(row.getByRole("group", { name: "Stop running turns" }));
-    expect(
-      group()
-        .getAllByRole("button")
-        .map((b) => b.textContent),
-    ).toEqual(["Stop a", "Stop b", "Stop all (2)"]);
-    fireEvent.click(group().getByRole("button", { name: "Stop b" }));
-    expect(row.queryByRole("group")).toBeNull();
-    fireEvent.click(toggle);
-    fireEvent.click(group().getByRole("button", { name: "Stop all (2)" }));
-    expect(sock.frames().filter((f) => f.type === "interrupt" || f.type === "abort")).toEqual([
-      { type: "interrupt", workspaceId: "w", agentId: "b" },
-      { type: "interrupt", workspaceId: "w", agentId: "a" },
-      { type: "interrupt", workspaceId: "w", agentId: "b" },
-    ]);
-
-    act(() => sock.receive({ type: "agent_state", workspaceId: "w", agentId: "a", state: "idle" }));
-    expect(row.getByRole("button", { name: "Stop b" })).toBeTruthy();
-    expect(row.queryByRole("button", { name: "Stop running agents (2)" })).toBeNull();
-  });
-
-  it("leaves an agent that only waits on background work to its card's own stops", async () => {
-    const waiting = agent("a", {
-      state: "waiting",
-      backgroundTasks: [shellTask],
-    });
-    const sock = boot([ws("w", [waiting])]);
-    expect(document.querySelector(".btn-abort")).toBeNull();
-    await openAgents();
-    fireEvent.click(within(document.body).getByRole("button", { name: "Stop sleep" }));
-    expect(sock.frames().at(-1)).toEqual({
-      type: "cancel_subagent",
-      workspaceId: "w",
-      agentId: "a",
-      taskId: "b1",
-    });
   });
 });

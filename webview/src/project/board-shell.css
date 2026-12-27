@@ -160,13 +160,6 @@
   .bp-head {
     flex-wrap: wrap;
     gap: 8px;
-    & .bp-head-actions {
-      order: 2;
-      margin-left: auto;
-    }
-    & .bp-modes {
-      order: 3;
-    }
     & :is(.bp-box, .bp-close) {
       width: 44px;
       height: 44px;
@@ -181,5 +174,23 @@
   .bp-chip {
     height: 28px;
     padding: 0 11px;
+  }
+}
+
+@media (width < 600px) {
+  .board-page .bp-head:not(.bp-head-grid) {
+    gap: var(--space-1) var(--space-2);
+    padding: var(--space-1) var(--space-4) var(--space-2);
+    &:has(.segmented)::after {
+      content: "";
+      order: 2;
+      flex-basis: 100%;
+    }
+    & > .bp-name {
+      margin-left: -7px;
+    }
+    & > .bp-close {
+      margin-right: calc(-1 * var(--space-3));
+    }
   }
 }

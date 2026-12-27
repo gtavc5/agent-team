@@ -11,11 +11,12 @@ import {
   type ModelOption,
   type Project,
   type SearchHit,
+  type SearchScope,
   type SystemStatus,
   type UiDialogRequest,
   type Workspace,
 } from "../domain/client";
-import { sameAgent } from "../../../shared/extension-ui";
+import { FAST_NOTICE_ID, sameAgent } from "../../../shared/extension-ui";
 import type { QuotaState } from "../../../shared/quota";
 import type { UiDialogRequest as WireDialog } from "../../../shared/ui-dialog";
 import type { GlobalFastState, UiDialogIdentity } from "../../../shared/workspace-types";
@@ -45,6 +46,7 @@ export interface ClientState {
   workspaceIds: ReadonlySet<string>;
   projects: Project[];
   uiPrefs?: InitFrame["uiPrefs"];
+  sessionSearch?: boolean;
   issues: Record<string, IssueModules>;
   user: typeof DEFAULT_USER;
   presets: AgentPreset[];
@@ -53,11 +55,12 @@ export interface ClientState {
   recheckingCodexAuth: boolean;
   hosts: HostInfo[];
   globalFast: GlobalFastState | null;
+  fastNoticeUntil: number;
   globalCommands: CommandInfo[];
   commandsByAgent: CommandsByAgent;
   quota: QuotaState | null;
   systemStatus: SystemStatus | null;
-  searchResults: { query: string; hits: SearchHit[] };
+  searchResults: { query: string; hits: SearchHit[]; scope?: SearchScope };
   dirSuggestions: { prefix: string; dirs: string[] };
   extensionUi: LiveUi;
   pendingDialogs: UiDialogRequest[];
@@ -228,6 +231,7 @@ export class ClientStore {
     recheckingCodexAuth: false,
     hosts: [],
     globalFast: null,
+    fastNoticeUntil: 0,
     globalCommands: [],
     commandsByAgent: {},
     quota: null,
@@ -649,8 +653,12 @@ export class ClientStore {
         break;
 
       case "extension_ui": {
-        const { extensionUi } = this.state;
+        const { extensionUi, activeTranscriptId } = this.state;
+        const { workspaceId, change } = msg.event;
         this.commit({
+          ...(workspaceId === activeTranscriptId &&
+            change.kind === "notify" &&
+            change.id === FAST_NOTICE_ID && { fastNoticeUntil: 0 }),
           extensionUi: keepUi(extensionUi, receiveUi(extensionUi, msg.event, this.now())),
         });
         break;
@@ -877,6 +885,7 @@ export class ClientStore {
         this.commit({
           searchResults: keepRecord(searchResults, {
             query: msg.query,
+            scope: msg.scope,
             hits: keepList(searchResults.hits, msg.hits),
           }),
         });
@@ -898,9 +907,21 @@ export class ClientStore {
         this.commit({ quota: msg.quota });
         break;
 
-      case "system_status":
+      case "system_status": {
+        const { extensionUi } = this.state;
+        // An explicit command can confirm an unchanged deadline. Natural expiry
+        // also supersedes a local toast, but an ordinary heartbeat must not.
+        const announceFast =
+          msg.fastCommand || msg.globalFast?.until !== this.state.globalFast?.until;
         this.commit({
+          ...(announceFast && {
+            extensionUi: keepUi(extensionUi, {
+              ...extensionUi,
+              notices: extensionUi.notices.filter((notice) => notice.id !== FAST_NOTICE_ID),
+            }),
+          }),
           globalFast: msg.globalFast ?? null,
+          fastNoticeUntil: announceFast ? this.now() + 5000 : this.state.fastNoticeUntil,
           systemStatus: {
             osName: msg.osName,
             osArch: msg.osArch,
@@ -914,6 +935,7 @@ export class ClientStore {
           },
         });
         break;
+      }
     }
   }
 
@@ -956,6 +978,7 @@ export class ClientStore {
       codexAuth: msg.codexAuth ?? null,
       recheckingCodexAuth: false,
       globalFast: msg.globalFast ?? null,
+      fastNoticeUntil: 0,
       globalCommands: msg.globalCommands ?? [],
       commandsByAgent: msg.commandsByAgent ?? {},
       extensionUi: {
@@ -966,6 +989,7 @@ export class ClientStore {
       hosts: msg.hosts || hosts,
       projects: msg.projects ?? [],
       uiPrefs: msg.uiPrefs,
+      sessionSearch: msg.sessionSearch === true,
       issues: msg.issues ?? {},
       quota: msg.quota ?? null,
       snapshotReady: true,

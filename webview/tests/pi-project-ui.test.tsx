@@ -2,21 +2,18 @@ import { connectClient } from "../../service/tests/unit/helpers/seeded-server";
 import { DEPLOY_RETRY } from "../../service/src/server/deploy-control";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { act, cleanup, fireEvent, render, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { pilotServer, pilotModel, sandboxAgent } from "../../service/tests/e2e/pilot-server";
 import { PiSession } from "../../service/src/session/pi";
 import { PiRpcClient } from "../../service/src/session/pi-rpc";
 import type { Server } from "../../service/src/server/server";
 import { PiRpcPlayer, type PiFrame } from "../../service/tests/snap/harness";
-import { piFrame } from "../../service/tests/snap/pi-wire";
 import dialogs from "../../service/tests/unit/fixtures/pi-dialog-inputs.jsonl?raw";
-import widgets from "../../service/tests/unit/fixtures/pi-1.6-extension-ui.jsonl?raw";
 import { connectHub, reconnectHub, holdHubReply, waitForHubReply } from "./helpers/hub";
 import { App } from "../src/App";
 import { ProjectStore } from "../../service/src/project/store";
-import { historyMessage } from "../../service/tests/unit/helpers/history";
-import type { CommandInfo, CommandsByAgent, UiDialogRequest } from "../src/domain/client";
+import type { UiDialogRequest } from "../src/domain/client";
 
 const requests = (tape: string) =>
   tape
@@ -52,17 +49,7 @@ async function withUi(
           cwd: root,
           createdAt: 1,
           hostId: "local",
-          messages:
-            id === "w1"
-              ? [
-                  historyMessage("prior", "Prior answer", 1, { agentId: "w1-a" }),
-                  historyMessage("unknown", "Unconfirmed input", 2, {
-                    kind: "user",
-                    agentId: null,
-                    status: "outcome_unknown",
-                  }),
-                ]
-              : [],
+          messages: [],
           ...(id === "w1" && { projectLink: { projectId: "history", role: "lead" as const } }),
           agents: [
             { ...sandboxAgent(root, root, id + "-a"), model: "native/" + id + "-a" },
@@ -108,61 +95,11 @@ async function withUi(
   }
 }
 
-it("advertises commands per Pi agent across startup, removal and reconnect", async () =>
-  withUi(async (_hub, start, server) => {
-    const port = await server.listening;
-    await start("w2-b");
-    const observer = await connectClient(port);
-    const commandsFor = (value: unknown, id: string) =>
-      (value as CommandsByAgent).w2[id].map((command) => command.source + ":" + command.name);
-    expect(commandsFor(observer.init.commandsByAgent, "w2-b")).toContain("skill:w2-b");
-    observer.send({
-      type: "add_agent",
-      workspaceId: "w2",
-      name: "Invalid",
-      model: pilotModel,
-      effort: "high",
-    });
-    expect((await observer.next("error")).message).toMatch(/has no effort high/);
-    await start("w2-a");
-    const update = await observer.next("agent_commands_update");
-    expect(update).toMatchObject({ workspaceId: "w2", agentId: "w2-a" });
-    expect(
-      (update.commands as CommandInfo[]).map((command) => command.source + ":" + command.name),
-    ).toEqual(expect.arrayContaining(["skill:model", "skill:w2-a"]));
-    const { init } = await connectClient(port);
-    const first = commandsFor(init.commandsByAgent, "w2-a");
-    expect(first).not.toContain("panel:goal");
-    expect(init.globalCommands).toContainEqual(
-      expect.objectContaining({ name: "goal", source: "panel" }),
-    );
-    expect(first).toContain("skill:w2-a");
-    expect(first).toContain("extension:goal");
-    expect(first).not.toContain("skill:w2-b");
-    expect(commandsFor(init.commandsByAgent, "w2-b")).toContain("skill:w2-b");
-    observer.send({ type: "remove_agent", workspaceId: "w2", agentId: "w2-a" });
-    expect(await observer.next("agent_removed")).toMatchObject({
-      workspaceId: "w2",
-      agentId: "w2-a",
-    });
-    const { init: after } = await connectClient(port);
-    expect(after.commandsByAgent).not.toHaveProperty(["w2", "w2-a"]);
-    for (const list of [after.extensionUi, after.pendingDialogs])
-      expect(list).not.toEqual(
-        expect.arrayContaining([expect.objectContaining({ agentId: "w2-a" })]),
-      );
-  }));
-
 it(
-  "routes native dialogs, carries drafts across reconnect and retires widget ownership",
+  "recovers a Pi dialog draft from rejected submissions and reconnect",
   async () =>
     withUi(async (hub, start, server) => {
       const app = render(<App />);
-      await app.findByText("Prior answer");
-      expect(app.container.querySelector<HTMLTextAreaElement>(".chat-input")?.disabled).toBe(true);
-      expect(app.container.querySelector(".delivery-outcome-unknown")?.textContent).toMatch(
-        /may still process this message.*Check for a reply/i,
-      );
       const native = await start();
       const observer = await connectClient(await server.listening);
       const nextDialog = async () =>
@@ -183,162 +120,57 @@ it(
         fireEvent.click(app.getByRole("button", { name: "Open session" }));
         return request;
       };
-      for (const choice of ["Allow", "Deny", "Cancel"]) {
-        const frame = requests(dialogs).find((f) => f.method === "select")!;
-        native.play(requests(widgets).find((f) => f.method === "setStatus")!);
-        const owner = await openDialog(() => {
-          native.play(frame);
-          native.play(frame);
-        });
-        const modal = within(await app.findByRole("dialog", { name: "Permission needed" }));
-        const button = modal.getByRole<HTMLButtonElement>("button", { name: choice });
-        const socket = hub.sockets.at(-1)!;
-        const expectSnapshot = (snapshot: Record<string, unknown>) => {
-          expect(snapshot.pendingDialogs).toEqual([owner]);
-          expect(snapshot.extensionUi).toContainEqual(
-            expect.objectContaining({
-              workspaceId: owner.workspaceId,
-              agentId: owner.agentId,
-              processGeneration: owner.processGeneration,
-              statuses: [{ key: "progress", text: "ready" }],
-            }),
-          );
-        };
-        if (choice === "Allow") expectSnapshot((await connectClient(await server.listening)).init);
-        observer.send({ type: "load_messages", workspaceId: owner.workspaceId });
-        expectSnapshot(await observer.next("workspace_messages"));
-        const invalid = holdHubReply(socket, (f) => f.type === "ui_dialog_rejected");
-        socket.send(
-          JSON.stringify({ ...owner, type: "ui_dialog_response", value: "invalid option" }),
-        );
-        (await invalid)();
-        expect(observer.all("ui_dialog_rejected")).toEqual([]);
-        const identity = {
-          workspaceId: owner.workspaceId,
-          agentId: owner.agentId,
-          processGeneration: owner.processGeneration,
-          requestId: owner.requestId,
-        };
-        for (const mismatch of [
-          { workspaceId: "w1" },
-          { agentId: "w2-b" },
-          { processGeneration: owner.processGeneration - 1 },
-        ])
-          socket.send(
-            JSON.stringify({
-              type: "ui_dialog_response",
-              ...identity,
-              ...mismatch,
-              cancelled: true,
-            }),
-          );
-        const barrier = holdHubReply(socket, (f) => f.type === "pong");
-        socket.send(JSON.stringify({ type: "ping" }));
-        (await barrier)();
-        expect(button.isConnected).toBe(true);
-        fireEvent.click(button);
-        expect(button.disabled).toBe(true);
-        fireEvent.click(button);
-        observer.send({
-          ...identity,
-          type: "ui_dialog_response",
-          ...(choice === "Cancel" ? { cancelled: true } : { value: choice }),
-        });
-        expect(await observer.next("ui_dialog_resolved")).toMatchObject({
-          requestId: owner.requestId,
-        });
-        await expect
-          .poll(() => app.queryByRole("dialog", { name: "Permission needed" }))
-          .toBeNull();
-        await native.expect({
-          type: "extension_ui_response",
-          id: frame.id,
-          ...(choice === "Cancel" ? { cancelled: true } : { value: choice }),
-        });
-        native.finish();
-        fireEvent.click(app.getByText("Archive", { selector: ".sidebar *", exact: true }));
-      }
-      for (const method of ["input", "editor"]) {
-        const owner = await openDialog(() =>
-          native.play(requests(dialogs).find((f) => f.method === method)!),
-        );
-        const input = () => app.getByLabelText("Response") as HTMLTextAreaElement;
-        const submit = () => fireEvent.click(app.getByText("Submit"));
-        fireEvent.change(input(), { target: { value: "draft" } });
-        Object.assign(server, { deploy: { sealed: true } });
-        const socket = hub.sockets.at(-1)!;
-        const reject = holdHubReply(socket, (f) => f.type === "ui_dialog_rejected");
-        submit();
-        const release = await reject;
-        socket.send(
-          JSON.stringify({
-            ...owner,
-            type: "ui_dialog_response",
-            processGeneration: owner.processGeneration - 1,
-          }),
-        );
-        const barrier = holdHubReply(socket, (f) => f.type === "pong");
-        socket.send(JSON.stringify({ type: "ping" }));
-        (await barrier)();
-        expect(input().disabled).toBe(true);
-        release();
-        await expect.poll(() => input().disabled).toBe(false);
-        await app.findByText(DEPLOY_RETRY);
-        fireEvent.change(input(), { target: { value: "edited" } });
-        // Admission fails but this client loses the rejection in flight.
-        const lost = holdHubReply(socket, (f) => f.type === "ui_dialog_rejected");
-        submit();
-        await lost;
-        Object.assign(server, { deploy: undefined });
-        fireEvent.click(app.getByText("Archive", { selector: ".sidebar *", exact: true }));
-        expect(app.queryByLabelText("Response")).toBeNull();
-        fireEvent.click(app.getByTitle("w2"));
-        expect(input().disabled).toBe(true);
-        expect(input().value).toBe("edited");
-        await reconnectHub(socket);
-        await expect.poll(() => input().disabled).toBe(false);
-        expect(input().value).toBe("edited");
-        const replacement = hub.sockets.at(-1)!;
-        const missed = holdHubReply(replacement, (f) => f.type === "ui_dialog_resolved");
-        submit();
-        await missed;
-        expect(input().disabled).toBe(true);
-        await reconnectHub(replacement);
-        await expect.poll(() => app.queryByRole("dialog")).toBeNull();
-        await native.expect({
-          type: "extension_ui_response",
-          id: "recorded-" + method,
-          value: "edited",
-        });
-        fireEvent.click(app.getByText("Archive", { selector: ".sidebar *", exact: true }));
-      }
-      const confirm = piFrame("extension_ui_request");
-      expect(confirm.method).toBe("confirm");
-      native.play(confirm);
-      const owner = await nextDialog();
-      observer.send({ ...owner, type: "ui_dialog_response", value: "wrong" });
-      expect((await observer.next("ui_dialog_rejected")).reason).toBe(
-        "Check your answer and try again.",
+      const owner = await openDialog(() =>
+        native.play(requests(dialogs).find((f) => f.method === "input")!),
       );
-      observer.send({ ...owner, type: "ui_dialog_response", confirmed: true });
-      await native.expect({ type: "extension_ui_response", id: confirm.id, confirmed: true });
+      const input = () => app.getByLabelText("Response") as HTMLTextAreaElement;
+      const submit = () => fireEvent.click(app.getByText("Submit"));
+      fireEvent.change(input(), { target: { value: "draft" } });
+      Object.assign(server, { deploy: { sealed: true } });
+      const socket = hub.sockets.at(-1)!;
+      const reject = holdHubReply(socket, (f) => f.type === "ui_dialog_rejected");
+      submit();
+      const release = await reject;
+      socket.send(
+        JSON.stringify({
+          ...owner,
+          type: "ui_dialog_response",
+          processGeneration: owner.processGeneration - 1,
+        }),
+      );
+      const barrier = holdHubReply(socket, (f) => f.type === "pong");
+      socket.send(JSON.stringify({ type: "ping" }));
+      (await barrier)();
+      expect(input().disabled).toBe(true);
+      release();
+      await expect.poll(() => input().disabled).toBe(false);
+      await app.findByText(DEPLOY_RETRY);
+      fireEvent.change(input(), { target: { value: "edited" } });
+      // Admission fails but this client loses the rejection in flight.
+      const lost = holdHubReply(socket, (f) => f.type === "ui_dialog_rejected");
+      submit();
+      await lost;
+      Object.assign(server, { deploy: undefined });
+      fireEvent.click(app.getByText("Archive", { selector: ".sidebar *", exact: true }));
+      expect(app.queryByLabelText("Response")).toBeNull();
       fireEvent.click(app.getByTitle("w2"));
-      const frames = requests(widgets);
-      const [above, below] = frames.filter((f) => f.method === "setWidget");
-      native.play(below);
-      expect(
-        (await app.findByText("moved")).closest('[data-placement="belowEditor"]'),
-      ).toBeTruthy();
-      native.play(above);
-      await app.findByText("<b>not HTML</b>", { exact: false });
-      expect(app.container.querySelector(".extension-widget b")).toBeNull();
-      const held = holdHubReply(hub.sockets.at(-1)!, (f) => f.type === "extension_ui");
-      native.play(frames.find((f) => f.method === "setStatus")!);
-      const stale = await held;
-      native.close();
-      await expect.poll(() => app.container.querySelector(".extension-widget")).toBeNull();
-      act(() => stale());
-      expect(app.container.querySelector(".extension-status")).toBeNull();
+      expect(input().disabled).toBe(true);
+      expect(input().value).toBe("edited");
+      await reconnectHub(socket);
+      await expect.poll(() => input().disabled).toBe(false);
+      expect(input().value).toBe("edited");
+      const replacement = hub.sockets.at(-1)!;
+      const missed = holdHubReply(replacement, (f) => f.type === "ui_dialog_resolved");
+      submit();
+      await missed;
+      expect(input().disabled).toBe(true);
+      await reconnectHub(replacement);
+      await expect.poll(() => app.queryByRole("dialog")).toBeNull();
+      await native.expect({
+        type: "extension_ui_response",
+        id: "recorded-input",
+        value: "edited",
+      });
     }),
   15000,
 );

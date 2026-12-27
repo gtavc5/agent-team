@@ -24,6 +24,9 @@ export function cleanupSocketApp() {
   delete document.documentElement.dataset.theme;
   localStorage.clear();
   sessionStorage.clear();
+  const url = new URL(location.href);
+  url.searchParams.delete("ws");
+  history.replaceState(history.state, "", url);
   FakeSocket.instances = [];
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -59,7 +62,6 @@ export const get = <T extends HTMLElement = HTMLElement>(
   root: ParentNode = document,
 ) => root.querySelector<T>(selector)!;
 
-export const hover = (element: Element) => page.elementLocator(element).hover();
 export const box = (target: Element | string) =>
   (typeof target === "string" ? get(target) : target).getBoundingClientRect();
 

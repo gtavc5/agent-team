@@ -4,7 +4,7 @@ import { FakeSocket, initFrame, messagePage } from "../fakeSocket";
 import { project, workspace } from "./fixtures";
 import { advanceTime, mountStateApp, receive } from "./stateTestKit";
 
-export const repoSession = (id: string, now: number, fields: Partial<Workspace> = {}) =>
+const repoSession = (id: string, now: number, fields: Partial<Workspace> = {}) =>
   workspace(id, {
     cwd: `/repo/${id}`,
     git: null,
@@ -40,7 +40,7 @@ export function bootProjectApp(
   active: string,
   fields: Record<string, unknown> = {},
 ) {
-  localStorage.setItem("activeWsId", active);
+  window.history.replaceState(null, "", `?ws=${encodeURIComponent(active)}`);
   const { view, sock } = mountStateApp(initFrame(workspaces, { projects, ...fields }));
   const recv = (frame: unknown) => receive(sock, frame);
   const history = (...args: Parameters<typeof messagePage>) => recv(messagePage(...args));

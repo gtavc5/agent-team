@@ -61,6 +61,9 @@ it("loads sandboxed PNG and SVG images in chat, Files and Notes", async () => {
       }
       writeFileSync(join(notes, "links.md"), "Open [the nested note](note-guide.md).\n");
       writeFileSync(join(notes, "figures", "standalone.svg"), wideSvg);
+      // Use uncached URLs so the preceding Markdown preview cannot satisfy the native image load.
+      writeFileSync(join(docs, "figures", "copy.png"), pixel);
+      writeFileSync(join(docs, "figures", "copy 图.svg"), wideSvg);
       writeFileSync(join(docs, "figures", "large.png"), oversizedPng());
       const base = { hostId: "local", project: "Image project", createdAt: 1, cwd };
       const lead = "image-pilot";
@@ -208,15 +211,16 @@ it("loads sandboxed PNG and SVG images in chat, Files and Notes", async () => {
           reads.push(request.resourceType());
         }
       });
-      async function checkCopy(name: string, resourceTypes: string[], dimensions = [1, 1]) {
+      async function checkCopy(name: string, dimensions = [1, 1]) {
         reads.length = 0;
         await panel.locator(".dir-entry-name").getByText(name, { exact: true }).click();
         const image = panel.getByRole("img");
         await image.evaluate((el: HTMLImageElement) => el.decode());
-        expect(reads).toEqual(resourceTypes);
+        expect(reads).toEqual(["image"]);
         const copy = panel.getByRole("button", { name: "Copy image" });
         await copy.press("Enter");
         await panel.getByRole("button", { name: "Copied" }).waitFor();
+        expect(reads).toEqual(["image", "fetch"]);
         const actual = await page.evaluate(async () => {
           const [item] = await navigator.clipboard.read();
           const bitmap = await createImageBitmap(await item.getType("image/png"));
@@ -228,16 +232,14 @@ it("loads sandboxed PNG and SVG images in chat, Files and Notes", async () => {
         return panel.getByRole("link", { name: "Download", exact: true });
       }
       await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
-      const downloadLink = await checkCopy("pixel.png", ["fetch"]);
-      expect(reads).toEqual(["fetch"]);
+      const downloadLink = await checkCopy("copy.png");
       expect(await panel.getByRole("img").evaluate((el) => el.closest("a") === null)).toBe(true);
       const [download] = await Promise.all([page.waitForEvent("download"), downloadLink.click()]);
-      expect(download.suggestedFilename()).toBe("pixel.png");
+      expect(download.suggestedFilename()).toBe("copy.png");
       await panel.getByTitle("Parent folder").click();
-      await checkCopy("wide 图.svg", ["fetch"], [2000, 400]);
+      await checkCopy("copy 图.svg", [2000, 400]);
       await panel.getByTitle("Parent folder").click();
-      await checkCopy("large.png", ["image"]);
-      expect(reads).toEqual(["image", "fetch"]);
+      await checkCopy("large.png");
 
       await checkPreview(
         chat.getByText("notes/nested/note-guide.md", { exact: true }),

@@ -20,7 +20,7 @@ import type { Message } from "./types";
 // so any substring (a path, an identifier, Chinese) is found. Built in a
 // worker thread (history-worker.ts); derived, so a new INDEX_VERSION or a
 // deleted or damaged file just rebuilds it.
-const INDEX_VERSION = 8;
+const INDEX_VERSION = 9;
 const COLD_AGE_MS = 7 * 86400_000;
 // Level 19 runs synchronously in the index worker. Yield between small
 // chunks, keeping an individual entry intact even when larger.
@@ -253,6 +253,8 @@ function walk(
 
 export interface SearchQuery {
   palette?: boolean;
+  // Direct replies in the palette's dedicated prose index.
+  agentId?: string;
   // Every one must be in the entry: substrings (spaces allowed), any case
   // unless caseSensitive.
   terms: string[];
@@ -298,6 +300,7 @@ export interface EntryInfo {
 }
 
 export interface Hit extends EntryInfo {
+  agentId?: string;
   // `match` false: a line of context, or of an entry listed without words.
   lines: Array<{ n: number; text: string; match: boolean }>;
   // Matching lines not shown (lines, for an entry listed without words).
@@ -359,6 +362,7 @@ interface Row {
   tool: string | null;
   depth: number;
   subagent_task_id: string | null;
+  agent_id?: string | null;
   lines: number;
   call: number | null;
   text?: string;
@@ -759,6 +763,10 @@ function conditions(q: SearchQuery, opts: { table?: "entries" | "said"; cold?: b
     if (q.kinds.length === 1) add("e.kind = ?", q.kinds[0]);
     else add("e.kind in (select value from json_each(?))", JSON.stringify(q.kinds));
   }
+  if (q.agentId !== undefined) {
+    if (table === "said") add("e.agent_id = ?", q.agentId);
+    else add("0");
+  }
   if (q.depth) add(q.depth === "main" ? "e.depth = 0" : "e.depth > 0");
   if (q.subagentTaskId != null) add("e.subagent_task_id = ?", q.subagentTaskId);
   if (q.message) add("e.message = ?", q.message);
@@ -942,6 +950,7 @@ export class HistoryIndex {
             message text not null,
             ts integer not null,
             role text,
+            agent_id text,
             depth integer not null,
             subagent_task_id text,
             lines integer not null,
@@ -1033,7 +1042,7 @@ export class HistoryIndex {
     );
     const writeWarm = this.warmWriter();
     const insertSaid = this.write(
-      "insert into said (id, session, message, ts, role, depth, subagent_task_id, lines, text) values (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "insert into said (id, session, message, ts, role, agent_id, depth, subagent_task_id, lines, text) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     );
     const insertAlias = this.write("insert into formula_fts (rowid, text) values (?, ?)");
     const insertSaidFts = this.write("insert into said_fts (rowid, text) values (?, ?)");
@@ -1115,6 +1124,8 @@ export class HistoryIndex {
                 message,
                 row.ts,
                 e.role,
+                // Panel commands use agent-shaped rows but supply their own prose.
+                e.role === "agent" && !parsed?.localCommand ? (parsed?.agentId ?? null) : null,
                 e.depth,
                 e.subagentTaskId,
                 lines,
@@ -1308,7 +1319,7 @@ export class HistoryIndex {
     const need = offset + q.limit + 1;
     if (said) {
       const statement = this.db.prepare(`select e.id, e.session, e.message, e.ts, 'said' as kind,
-        e.role, null as tool, e.depth, e.subagent_task_id, e.lines, null as call, e.text
+        e.role, e.agent_id, null as tool, e.depth, e.subagent_task_id, e.lines, null as call, e.text
         from said e ${where} ${order} ${ranked ? "" : "limit ? offset ?"}`);
       if (!ranked) params.push(q.limit + 1, offset);
       for (const row of statement.iterate(...params)) yield row as unknown as Row;
@@ -1405,6 +1416,7 @@ export class HistoryIndex {
     const hits = page.slice(0, q.limit).map(({ row, tier, bestTerms }): Hit => {
       const hit: Hit = {
         ...info(row),
+        ...(q.palette && row.agent_id && { agentId: row.agent_id }),
         ...matchingLines(row.text!, q, re, bestTerms),
         ...(tier != null && { tier }),
       };

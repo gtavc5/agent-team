@@ -169,6 +169,18 @@
     animation: var(--motion-animation, diff-reveal) var(--motion-std) var(--ease-out);
   }
 }
+/* Constrain the media itself, so the play control stays over the picture. */
+:is(.fp-body, .bn-body):has(> :is(.media-video, .media-audio)) {
+  container-type: size;
+  padding: var(--space-3);
+  & > :is(.media-video, .media-audio) {
+    margin: auto;
+  }
+  & > .media-video video {
+    max-height: 100cqh;
+    max-width: 100cqw;
+  }
+}
 .spinner.panel-spinner {
   display: block;
   width: 18px;
@@ -497,27 +509,108 @@
     width: var(--hit-control);
   }
 
-  /* The touch targets already separate adjacent glyphs. Reserve a
-     parent button and a readable filename before moving the actions below. */
-  .fp-file-bar .fp-actions {
-    gap: 2px;
+  .fp-bar {
+    flex-wrap: nowrap;
+    min-height: calc(var(--hit-control) + 5px);
+    padding: 2px 4px;
+    gap: 0;
+    border-color: var(--glass-divider);
+    &:not(:has(.fp-up)) {
+      padding-inline: 12px;
+    }
+    /* In the summary the parent arrow already returns to Files. */
+    &:has(.fp-up):has(.segmented) .fp-toggle.on {
+      display: none;
+    }
+    & > .fp-path {
+      min-width: min(11ch, 23%);
+    }
+    & > .fp-btn:not(.icon-btn) {
+      padding-inline: 6px;
+      min-width: var(--hit-control);
+    }
+    & .change-count {
+      display: flex;
+      flex-shrink: 1;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+      column-gap: 4px;
+      padding-inline: 4px;
+    }
   }
-  .fp-file-bar .fp-group {
+  .fp-file-bar,
+  .bn-bar {
+    padding-inline: 0;
+    flex-wrap: nowrap;
     gap: 0;
   }
-  .fp-actions > .fp-group + .fp-group {
-    margin-inline-start: 2px;
-    padding-inline-start: 4px;
-  }
-  .fp-location:not(:has(.fp-roots)) {
-    flex-basis: calc(var(--hit-control) + var(--space-1) + 64px);
-  }
-  .fp-bar {
-    flex-wrap: wrap;
-    min-height: calc(var(--hit-control) + 13px);
+  .fp-location {
+    gap: 0;
+    & .fp-roots {
+      max-width: 44%;
+    }
+    & .fp-path {
+      min-width: 0;
+    }
   }
   .fp-path {
     flex-basis: 0;
+  }
+  .bn-bar .fp-btn:has(+ .fp-action-list:empty) {
+    display: none;
+  }
+  .fp-action-list {
+    width: min(236px, 100vw - 24px);
+    max-height: max(
+      88px,
+      calc(
+        var(--app-height, 100dvh) - 164px - env(safe-area-inset-top) - env(safe-area-inset-bottom)
+      )
+    );
+    overflow: auto;
+    overscroll-behavior: contain;
+    color: var(--text-primary);
+    transform-origin: top right;
+    @supports (position-area: bottom span-left) {
+      position-area: bottom span-left;
+      position-try-fallbacks: flip-block;
+      margin: 2px 0;
+    }
+    & .fp-actions,
+    & .fp-actions > .fp-group,
+    & > .fp-group {
+      display: block;
+      margin: 0;
+      padding: 0;
+      border: 0;
+    }
+    & .fp-btn.icon-btn {
+      justify-content: flex-start;
+      gap: 10px;
+      padding-inline: var(--space-3);
+      width: 100%;
+      font-size: var(--fs-text);
+      color: var(--text-primary);
+      &::after {
+        content: attr(aria-label);
+      }
+      &[target="_blank"]::after {
+        content: "Open in new tab";
+      }
+      &.fp-toggle::after {
+        content: "Changes";
+      }
+      &:disabled {
+        opacity: 0.45;
+      }
+    }
+    & .segmented {
+      display: flex;
+      margin: var(--space-1);
+      & button {
+        flex: 1;
+      }
+    }
   }
   .fp-btn {
     min-height: var(--hit-control);

@@ -187,6 +187,7 @@ export async function runDemoBrowserSuite(options: DemoSuiteOptions = {}) {
     const query = "TemplateResolver";
     await searchInput.fill(query);
     const searchHit = page.getByRole("option").filter({ hasText: "parser crash" }).first();
+    await visible(searchHit.getByRole("img", { name: "Ayanami" }), 10_000);
     await searchHit.click({ timeout: 10_000 });
     await transcript("TemplateResolver::resolve");
     await hidden(searchInput);
@@ -562,8 +563,13 @@ export async function runDemoBrowserSuite(options: DemoSuiteOptions = {}) {
 
     // Mobile viewport check (390x844): Replay Demo + mobile sidebar drawer + seeded worker.
     await page.setViewportSize({ width: 390, height: 844 });
-    await visible(page.locator("button.mobile-menu-btn"));
-    await page.locator("button.mobile-menu-btn").click();
+    const phoneSearch = page.getByRole("button", { name: /^Search and switch/ });
+    await visible(phoneSearch);
+    await phoneSearch.click();
+    await page
+      .getByRole("dialog", { name: "Command palette" })
+      .getByRole("button", { name: "Workspaces", exact: true })
+      .click();
     await visible(page.locator(".sidebar-title", { hasText: "Workspaces" }));
     await worker("mobile panels").click();
     await visible(workerReply, 10_000);

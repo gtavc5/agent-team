@@ -103,9 +103,11 @@
 }
 .wallpaper-preview {
   padding: 0 8px 0 0;
-  touch-action: none;
-  user-select: none;
-  -webkit-touch-callout: none;
+  @media (width > 768px) and (height > 500px) {
+    touch-action: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+  }
 }
 .wallpaper-thumb {
   width: 48px;
@@ -147,7 +149,7 @@
     justify-items: center;
   }
 }
-.wallpaper-hint {
+.toast.wallpaper-hint {
   display: none;
   position: absolute;
   pointer-events: none;
@@ -167,12 +169,6 @@
 .wallpaper-hint,
 .wallpaper-curtain button {
   margin-bottom: calc(22px + env(safe-area-inset-bottom));
-  padding: 8px 14px;
-  font-size: var(--fs-meta);
-  color: var(--text-secondary);
-  background: var(--island-strong);
-  border-radius: 99px;
-  box-shadow: var(--shadow-small);
 }
 body[data-wallpaper] {
   & :is(.side-rail, .resize-handle) {
@@ -193,7 +189,7 @@ body[data-wallpaper] {
         .resize-handle,
         .appearance-popover,
         .ap-action-list,
-        .ui-dialog-alert
+        .app > .toasts
       ) {
       opacity: 0;
       pointer-events: none;

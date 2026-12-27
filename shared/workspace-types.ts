@@ -412,13 +412,40 @@ export interface SystemStatus {
   hostname: string;
 }
 
+// Archive refusals travel in the existing error message field. Keep its
+// wire spelling and decoding together, independent of the displayed copy.
+export const SESSION_ARCHIVE_BUSY = "Workspace is still busy";
+const BUSY_PREFIX = "Still busy: ";
+const BUSY_SUFFIX = "; stop them first";
+
+export function projectArchiveBusy(sessions: readonly { name: string }[]): string {
+  return BUSY_PREFIX + sessions.map((w) => `"${w.name}"`).join(", ") + BUSY_SUFFIX;
+}
+
+export function archiveBlocker(message: string) {
+  if (message === SESSION_ARCHIVE_BUSY) return { kind: "session" } as const;
+  if (message.startsWith(BUSY_PREFIX + '"') && message.endsWith('"' + BUSY_SUFFIX)) {
+    return {
+      kind: "project",
+      names: message.slice(BUSY_PREFIX.length, -BUSY_SUFFIX.length),
+    } as const;
+  }
+}
+
 export interface UiPrefs {
   projectOrder: string[];
   recentWsIds: string[];
   sessionOrder?: Record<string, string[]>;
 }
 
+export interface SearchScope {
+  workspaceId: string;
+  agentId?: string;
+}
+
 export interface SearchHit {
+  /** Direct agent prose only, resolved in the hit's own workspace. */
+  agentId?: string;
   kind?:
     | "file"
     | "code"

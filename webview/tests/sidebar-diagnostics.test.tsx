@@ -4,7 +4,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { Sidebar } from "../src/sidebar/Sidebar";
 import { flushEffects } from "./helpers/appTestKit";
 import { deferred } from "./helpers/deferred";
-import { workspace } from "./helpers/fixtures";
+import { project, workspace } from "./helpers/fixtures";
 import { healthResponse, sidebarProps, stubHealth } from "./helpers/sidebar";
 
 const button = (name: string) => screen.getByRole("button", { name });
@@ -75,7 +75,14 @@ it("opens diagnostics and dispatches Demo and folder actions without capturing",
   const onDebugSnapshot = vi.fn(),
     onReplayDemo = vi.fn(),
     onCreateIn = vi.fn();
-  await openSidebar({ onDebugSnapshot, onReplayDemo, onCreateIn, workspaces: [workspace("w")] });
+  await openSidebar({
+    onDebugSnapshot,
+    onReplayDemo,
+    onCreateIn,
+    projects: [project("p")],
+    committedProjectId: "p",
+    workspaces: [workspace("lead", { projectLink: { projectId: "p", role: "lead" } })],
+  });
   expect(fetch).toHaveBeenCalledTimes(1);
   const [url, init] = fetch.mock.calls[0];
   expect(url).toBe("api/diagnostics");
@@ -87,7 +94,7 @@ it("opens diagnostics and dispatches Demo and folder actions without capturing",
   expect(link.getAttribute("target")).toBe("_blank");
   expect(link.getAttribute("rel")).toBe("noopener noreferrer");
   click("Replay demo");
-  fireEvent.click(screen.getByTitle("New workspace in /repo"));
+  fireEvent.click(screen.getByTitle("New session in Project"));
   expect(onReplayDemo).toHaveBeenCalledTimes(1);
   expect(onCreateIn).toHaveBeenCalledExactlyOnceWith("/repo");
   fireEvent.keyDown(link, { key: "Escape" });

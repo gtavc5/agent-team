@@ -2,7 +2,7 @@ import * as fs from "fs";
 import * as path from "path";
 import type { WebSocket } from "ws";
 import { canRestoreQueuedDraft } from "../../../shared/queued-draft";
-import type { AsideResult } from "../../../shared/workspace-types";
+import { SESSION_ARCHIVE_BUSY, type AsideResult } from "../../../shared/workspace-types";
 import {
   isClientWsType,
   isRecord,
@@ -311,8 +311,11 @@ export class WsMessageRouter {
       }
 
       case "create_chat":
+      case "create_chat_with_agent":
         return this.projectAction(ws, () => {
-          const chat = workspaceHub.createChat();
+          const chat = workspaceHub.createChat(
+            msg.type === "create_chat_with_agent" ? msg : undefined,
+          );
           wsHub.sendJson(ws, { type: "chat_created", workspaceId: chat.id });
         });
       case "promote_chat":
@@ -433,12 +436,7 @@ export class WsMessageRouter {
       }
 
       case "search":
-        return transcript.search(
-          ws,
-          msg.query ?? "",
-          (reply) => wsHub.sendJson(ws, reply),
-          msg.palette,
-        );
+        return transcript.search(ws, msg, (reply) => wsHub.sendJson(ws, reply));
 
       case "delete_workspace":
         return workspaceHub.deleteWorkspace(msg.workspaceId);
@@ -547,7 +545,7 @@ export class WsMessageRouter {
         if (!workspace || workspace.isArchived) return;
         if (workspace.projectLink?.role === "lead")
           return wsHub.broadcastError("A lead goes with its project: archive the project");
-        if (!registry.familyIdle(workspace)) return wsHub.broadcastError("Workspace is still busy");
+        if (!registry.familyIdle(workspace)) return wsHub.broadcastError(SESSION_ARCHIVE_BUSY);
         return workspaceHub.archive(workspace);
 
       case "unarchive_workspace": {
@@ -790,7 +788,7 @@ export class WsMessageRouter {
     msg: Extract<ClientWsMessage, { type: "send_message" }>,
     reject: (message: string, retryable?: boolean) => void,
   ): void {
-    // send_receipt marks admission (persisted and broadcast into the transcript);
+    // send_receipt marks admission or a handled local command;
     // any later failure during dispatchPrompt is a delivery error, not a draft rejection.
     let receiptSent = false;
     let settleAdmission!: () => void;

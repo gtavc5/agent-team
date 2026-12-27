@@ -30,10 +30,3 @@ export const changesAt = (top: string, files: Changes["files"]): Changes => ({
   truncated: false,
   files,
 });
-
-export const diffFile = (path: string, diff: string) => ({
-  path,
-  diff,
-  binary: false,
-  truncated: false,
-});

@@ -1,3 +1,6 @@
+import { useMedia } from "../ui/useMedia";
+import { PHONE } from "../ui/viewportFacts";
+import { ActionMenu } from "../ui/ActionMenu";
 import { Icon, type IconName } from "../ui/Icon";
 import { telemetryTarget } from "../ui/telemetryEvents";
 
@@ -13,24 +16,59 @@ export interface RailItem {
   onClick: () => void;
 }
 
-// The panel buttons: a column at the window's right edge on desktop, a row
-// in the chat header on phones (the same items, two placements).
-export function Rail({ items, className }: { items: RailItem[]; className: string }) {
+function panelButton(item: RailItem, showLabel: boolean) {
+  const props = {
+    "aria-pressed": item.active,
+    onClick: item.onClick,
+    ...telemetryTarget(item.telemetry),
+  };
+  return showLabel ? (
+    <button
+      key={item.id}
+      type="button"
+      className="btn-inline btn-quiet"
+      aria-label={item.label}
+      title={item.label}
+      {...props}
+    >
+      <Icon name={item.icon} />
+      <span className="clip">{item.label}</span>
+    </button>
+  ) : (
+    <button
+      key={item.id}
+      type="button"
+      className={`rail-btn${item.page ? " rail-page" : ""}${item.quiet ? " rail-btn-quiet" : ""}`}
+      aria-label={item.label}
+      title={item.label}
+      {...props}
+    >
+      <Icon name={item.icon} />
+    </button>
+  );
+}
+
+export function Rail({
+  items,
+  className,
+  compact,
+}: {
+  items: RailItem[];
+  className: "side-rail" | "header-rail";
+  compact?: boolean;
+}) {
+  const phone = useMedia(PHONE);
+  // Unmount the phone menu on rotation, even if its popover was open.
+  if (phone !== (className === "header-rail")) return null;
+  const primary = (item: RailItem) => !phone || (!compact && (item.page || item.id === "files"));
   return (
-    <nav className={className} aria-label="Panels">
-      {items.map((i) => (
-        <button
-          key={i.id}
-          className={`rail-btn${i.page ? " rail-page" : ""}${i.quiet ? " rail-btn-quiet" : ""}`}
-          aria-label={i.label}
-          aria-pressed={i.active}
-          title={i.label}
-          {...telemetryTarget(i.telemetry)}
-          onClick={i.onClick}
-        >
-          <Icon name={i.icon} />
-        </button>
-      ))}
+    <nav className={className} aria-label="Panels" data-compact={compact || undefined}>
+      {items.filter(primary).map((item) => panelButton(item, false))}
+      {phone && (
+        <ActionMenu label="More panels" triggerClass="rail-btn" listClass="rail-actions">
+          {items.filter((item) => !primary(item)).map((item) => panelButton(item, true))}
+        </ActionMenu>
+      )}
     </nav>
   );
 }

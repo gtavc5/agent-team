@@ -25,6 +25,7 @@
   }
   & .side-panel-body {
     flex: 0 1 auto;
+    padding-bottom: var(--space-2);
     overscroll-behavior: contain;
   }
 }
@@ -634,10 +635,35 @@
   .ap-brief-meta {
     overflow-wrap: anywhere;
   }
+  .agent-popover .side-panel-body {
+    padding-top: var(--space-2);
+    &:has(.ap-session-flat) {
+      padding-inline: var(--space-4) 0;
+    }
+  }
   .ap-session.ap-session-flat {
     --ap-pad: 0px;
+    /* A 44px trailing action already contributes the optical end inset. */
+    & :is(.ap-agent-state, .ap-goal, .ap-identity:not(:has(.ap-more)), .ap-meta) {
+      padding-inline-end: var(--space-4);
+    }
+    & .ap-info {
+      margin-inline-end: var(--space-4);
+    }
     & .ap-session-foot {
+      position: relative;
       padding-bottom: 0;
+      border-top: 0;
+      &:not(:has(.ap-icon-action)) {
+        padding-inline-end: var(--space-4);
+      }
+      &::before {
+        content: "";
+        position: absolute;
+        inset: 0 var(--space-4) auto 0;
+        height: 1px;
+        background: var(--glass-divider);
+      }
     }
   }
   .ap-session:not(.ap-session-flat) .ap-agents {

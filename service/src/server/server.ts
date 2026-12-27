@@ -279,7 +279,7 @@ export class Server {
         nextReset: () => this.quotaService.nextCodexReset(),
         set: (state) => {
           this.globalFast = state;
-          this.broadcastSystemStatus();
+          this.broadcastSystemStatus({ fastCommand: true });
         },
       },
       residency: this.residency,
@@ -616,9 +616,9 @@ export class Server {
     };
   }
 
-  private broadcastSystemStatus(): void {
+  private broadcastSystemStatus(command?: { fastCommand: true }): void {
     if (this.wsHub.size === 0) return;
-    this.wsHub.broadcastUI(this.getSystemStatus());
+    this.wsHub.broadcastUI({ ...this.getSystemStatus(), ...command });
   }
 
   private onConnect(ws: WebSocket): void {

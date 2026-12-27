@@ -1,5 +1,6 @@
 import * as path from "path";
 import * as fs from "node:fs";
+import { projectArchiveBusy } from "../../../shared/workspace-types";
 import { genId } from "../storage/id";
 import { createScratch } from "../storage/layout";
 import { diskSpelling } from "../storage/path-identity";
@@ -298,7 +299,7 @@ export class ProjectManager {
       (w) => !(this.host.isFamilyIdle ? this.host.isFamilyIdle(w) : w.isIdle),
     );
     if (archived && busy.length) {
-      throw new Error(`Still busy: ${busy.map((w) => `"${w.name}"`).join(", ")}; stop them first`);
+      throw new Error(projectArchiveBusy(busy));
     }
     const now = Date.now();
     project.archivedAt = archived ? now : null;

@@ -39,7 +39,7 @@ afterAll(async () => {
   await browser?.close();
 });
 
-export interface DemoFixture {
+interface DemoFixture {
   dir: string;
   seed: SeedDemoResult;
   server: Server;
@@ -48,7 +48,7 @@ export interface DemoFixture {
   close(): Promise<void>;
 }
 
-export async function startDemoFixture(prefix: string, prepare?: Prepare): Promise<DemoFixture> {
+async function startDemoFixture(prefix: string, prepare?: Prepare): Promise<DemoFixture> {
   ensureWebviewBuilt();
   const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
   const previousHost = process.env.AGENT_TEAM_HOST;
