@@ -55,6 +55,7 @@ export class PiChildTrace {
   private native = false;
   private file?: string;
   private context?: ChildContext;
+  private pendingToolCalls?: string[];
   tokens?: number;
   private changed = false;
   finalText?: string;
@@ -146,6 +147,7 @@ export class PiChildTrace {
           header = false;
           this.tokens = undefined;
           this.native = true;
+          this.pendingToolCalls = undefined;
           this.changed ||= this.events.length > 0;
           this.events = [];
           this.calls.clear();
@@ -254,9 +256,19 @@ export class PiChildTrace {
       this.current = { tool, args, start };
       add(tool, args);
     }
-    if (!this.events.length && terminal) {
-      for (const call of rows(data.toolCalls).slice(-64)) {
-        const summary = preview(call.expandedText ?? call.text).trim();
+    const toolCalls = rows(data.toolCalls)
+      .slice(-64)
+      .map((call) => preview(call.expandedText ?? call.text).trim())
+      .filter(Boolean);
+    if (this.events.length) {
+      this.pendingToolCalls = undefined;
+      return;
+    }
+    if (toolCalls.length) this.pendingToolCalls = toolCalls;
+    if (terminal) {
+      const calls = toolCalls.length ? toolCalls : (this.pendingToolCalls ?? []);
+      this.pendingToolCalls = undefined;
+      for (const summary of calls) {
         const [name] = summary.split(/\s/, 1);
         if (name) add(name === "$" ? "bash" : name, summary.slice(name.length).trimStart());
       }

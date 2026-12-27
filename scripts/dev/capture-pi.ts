@@ -83,16 +83,16 @@ const publicNumber =
 // These extra fields belong to the credential-free subagent scenario. Keep the
 // same default redaction for account-backed captures and unknown protocol fields.
 const scenarioKeys = new Set(
-  `action activity asyncSnapshot byteLimitExceeded caps children completion endedAt expandedText
-  generatedAt inventoryComplete kind lastActivityAt maxChildrenPerNode maxDepth maxRuns
-  maxSerializedBytes maxStringLength omitted parentToolCallId state toolCount updatedAt workflowState`.split(
-    /\s+/,
-  ),
+  `action activity asyncSnapshot byteLimitExceeded caps children completion currentTool endedAt
+  expandedText generatedAt inventoryComplete kind lastActivityAt maxChildrenPerNode maxDepth maxRuns
+  maxSerializedBytes maxStringLength omitted parentToolCallId progress progressSummary progressText
+  state timedOut timeoutMs toolCount updatedAt workflowState`.split(/\s+/),
 );
 const scenarioNumbers = [
   /^result\.asyncSnapshot\.(?:version|generatedAt|caps\.(?:maxRuns|maxChildrenPerNode|maxDepth|maxStringLength|maxSerializedBytes)|omitted\.(?:runs|children))$/,
   /^completion\.results\[\]\.index$/,
-  /^result\.details\.results\[\]\.(?:exitCode|index)$/,
+  /^(?:result|partialResult)\.details\.results\[\]\.(?:exitCode|index)$/,
+  /^partialResult\.details\.(?:progress\[\]|results\[\]\.(?:progress|progressSummary))\.(?:durationMs|index|lastActivityAt|tokens|toolCount)$/,
   /^(?:result|partialResult)\.details\.workflowChildren\.(?:version|children\[\]\.activity\.(?:durationMs|lastActivityAt|tokens|toolCount))$/,
 ];
 
@@ -167,14 +167,16 @@ export function sanitizer(slots = new Map<string, string>(), { subagentScenario 
     // An offline child preview remains readable after stripping its arguments.
     if (
       subagentScenario &&
-      /^result\.details\.results\[\]\.toolCalls\[\]\.(?:text|expandedText)$/.test(at)
+      /^(?:result|partialResult)\.details\.results\[\]\.toolCalls\[\]\.(?:text|expandedText)$/.test(
+        at,
+      )
     )
       return /^(?:hold_fixture|\$)(?=\s|$)/.exec(v)?.[0] ?? "sample";
     // Preserve the concatenation of streamed deltas and finalized content.
     if (
       textKeys.has(key) ||
       (subagentScenario &&
-        /^(?:args\.tasks\[\]\.task|(?:completion|result\.details)\.results\[\]\.finalOutput)$/.test(
+        /^(?:args\.(?:task|tasks\[\]\.task)|(?:completion|result\.details)\.results\[\]\.finalOutput)$/.test(
           at,
         ))
     )
@@ -193,7 +195,19 @@ function modelName(msg: Record<string, unknown>) {
   return `${String(msg.provider)}/${String(msg.model)}`;
 }
 export async function capturePi(args: string[], snap: string) {
-  if (args.length === 1 && ["scenario", "scenario-widgets", "retry-failed"].includes(args[0])) {
+  if (
+    args.length === 1 &&
+    ["scenario", "scenario-widgets", "retry-failed", "pi-subagents-foreground-error"].includes(
+      args[0],
+    )
+  ) {
+    if (args[0] === "pi-subagents-foreground-error") {
+      const mod = (await import(
+        new URL("./capture-pi-foreground-timeout.mjs", import.meta.url).href
+      )) as { captureForegroundTimeout: (snap: string) => Promise<void> };
+      await mod.captureForegroundTimeout(snap);
+      return;
+    }
     const scenario = args[0] === "scenario" || args[0] === "scenario-widgets";
     const url = new URL(
       scenario ? "./capture-pi-scenario.mjs" : "./capture-pi-retry.mjs",

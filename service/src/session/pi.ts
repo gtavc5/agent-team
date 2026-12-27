@@ -1667,7 +1667,15 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
       return;
     }
 
-    if (SUBAGENT_RUN_TOOLS.has(name)) this.children.tool(id, result.details, done);
+    const content = done ? extractPiToolResultText(result.content) : undefined;
+    if (SUBAGENT_RUN_TOOLS.has(name)) {
+      this.children.tool(
+        id,
+        result.details,
+        done,
+        done ? { isError: f.isError === true, content } : undefined,
+      );
+    }
     if (f.type === "tool_execution_update" && turn.tools.has(id)) this.emit("stream_progress");
     if (done) {
       const call = turn.tools.get(id);
@@ -1677,7 +1685,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
         kind: "tool_result",
         toolName: call?.name ?? name,
         toolUseId: id,
-        content: extractPiToolResultText(result.content),
+        content: content ?? "",
         isError: f.isError === true,
         durationMs: call && Date.now() - call.start,
       });
@@ -1706,6 +1714,8 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
     // Pi may retain a native queued steer after abort; settlement alone is not a rejection.
     this.uncertain(turn, "Pi settled without confirming the input");
     this.cancelDialogs();
+    // Synchronous foreground subagent calls cannot outlive turn settlement.
+    this.children.endForeground();
     if (!turn.envelope || turn.accepted)
       this.emit("agent_settled", { inputId: turn.envelope?.inputId });
 
