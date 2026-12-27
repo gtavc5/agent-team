@@ -1,6 +1,7 @@
 import * as crypto from "node:crypto";
 import type * as http from "node:http";
 import { json, readJson } from "./http/response";
+import { resolveProviderApiKey } from "./provider-credentials";
 import { MMSP_BASE_URL_HEADER, resolveMmspProviderConfig } from "./settings-service";
 
 export interface MmspContentItem {
@@ -311,6 +312,15 @@ function extractBearerToken(authHeader: string | string[] | undefined): string {
   return match ? match[1].trim() : "";
 }
 
+// A configured credential that cannot be resolved must fail closed, not 500.
+function safeResolveApiKey(raw: string): string {
+  try {
+    return resolveProviderApiKey(raw);
+  } catch {
+    return "";
+  }
+}
+
 export async function handleMmspBridgeRequest(
   req: http.IncomingMessage,
   res: http.ServerResponse,
@@ -321,10 +331,10 @@ export async function handleMmspBridgeRequest(
 ): Promise<void> {
   const decodedId = decodeURIComponent(providerId);
   const configured = resolveMmspProviderConfig(decodedId, baseDir);
+  const configuredKey = configured?.apiKey ? safeResolveApiKey(configured.apiKey) : "";
   const bearerKey = extractBearerToken(req.headers.authorization);
   const loopback = isLoopbackAddress(req.socket?.remoteAddress);
-  const validToken =
-    Boolean(configured?.apiKey) && Boolean(bearerKey) && configured!.apiKey === bearerKey;
+  const validToken = Boolean(configuredKey) && Boolean(bearerKey) && configuredKey === bearerKey;
 
   if (!loopback && !isBrowserAuthenticated && !validToken) {
     json(res, 401, { error: { message: "Authentication required", type: "auth_error" } });
@@ -344,8 +354,7 @@ export async function handleMmspBridgeRequest(
     return;
   }
 
-  const effectiveApiKey =
-    configured?.apiKey || (bearerKey && bearerKey !== "unused" ? bearerKey : "");
+  const effectiveApiKey = configuredKey || (bearerKey && bearerKey !== "unused" ? bearerKey : "");
 
   if (subpath === "models" && req.method === "GET") {
     try {

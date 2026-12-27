@@ -16,6 +16,7 @@ import { loadConfig } from "../config/config";
 import { readProxy, RuntimeConfigError } from "../config/runtime";
 import { isTomlTable } from "../config/toml";
 import { prepareControlledPiAgentHome } from "../session/pi-agent-home";
+import { resolveProviderApiKey } from "./provider-credentials";
 import { readJson, writeAtomicJson, writeAtomicText } from "../storage/atomic-write";
 import { hostPaths } from "../storage/host-paths";
 import { ensurePrivateDir, yaatLayout } from "../storage/layout";
@@ -573,10 +574,18 @@ export async function probeProviderModels(
   const headers: Record<string, string> = {
     Accept: "application/json",
   };
-  if (apiKey) {
-    headers.Authorization = `Bearer ${apiKey}`;
-    headers["x-api-key"] = apiKey;
-    headers["x-goog-api-key"] = apiKey;
+  let resolvedKey: string;
+  try {
+    resolvedKey = resolveProviderApiKey(apiKey);
+  } catch (error) {
+    throw new SettingsValidationError(
+      error instanceof Error ? error.message : "Failed to resolve API key",
+    );
+  }
+  if (resolvedKey) {
+    headers.Authorization = `Bearer ${resolvedKey}`;
+    headers["x-api-key"] = resolvedKey;
+    headers["x-goog-api-key"] = resolvedKey;
   }
 
   const response = await fetch(`${baseUrl}/models`, {

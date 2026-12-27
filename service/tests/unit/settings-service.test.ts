@@ -7,6 +7,7 @@ import { loadConfig } from "../../src/config/config";
 import { convertOpenAiToMmspRequest, handleMmspBridgeRequest } from "../../src/server/mmsp-bridge";
 import {
   MMSP_BASE_URL_HEADER,
+  probeProviderModels,
   readSettingsSnapshot,
   resolveMmspProviderConfig,
   SettingsValidationError,
@@ -450,6 +451,62 @@ describe("settings-service", () => {
     } finally {
       await new Promise<void>((resolve) => bridgeServer.close(() => resolve()));
       await new Promise<void>((resolve) => upstreamServer.close(() => resolve()));
+    }
+  });
+
+  it("resolves !command and $ENV apiKey references when probing provider models", async () => {
+    const dir = testDirectory("settings-probe-");
+    const baseDir = path.join(dir, "instance");
+    const piAgentDir = path.join(dir, "pi-agent");
+    fs.mkdirSync(baseDir, { recursive: true });
+    fs.mkdirSync(piAgentDir, { recursive: true });
+    const secretFile = path.join(dir, "key.txt");
+    fs.writeFileSync(secretFile, "sk-command-secret\n");
+    fs.writeFileSync(
+      path.join(piAgentDir, "models.json"),
+      JSON.stringify({
+        providers: {
+          cmd: { baseUrl: "http://127.0.0.1:1/v1", apiKey: `!/bin/cat ${secretFile}` },
+          env: { baseUrl: "http://127.0.0.1:1/v1", apiKey: "${QCE_TEST_PROVIDER_KEY}" },
+        },
+      }),
+    );
+
+    const seen: Array<string | undefined> = [];
+    const server = http.createServer((req, res) => {
+      seen.push(req.headers.authorization);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ data: [{ id: "model-a" }, { id: "model-b" }] }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as AddressInfo).port;
+    const baseUrl = `http://127.0.0.1:${port}/v1`;
+    try {
+      const fromCommand = await probeProviderModels(
+        { providerId: "cmd", baseUrl },
+        baseDir,
+        piAgentDir,
+      );
+      expect(fromCommand.models.map((m) => m.id)).toEqual(["model-a", "model-b"]);
+      expect(seen[0]).toBe("Bearer sk-command-secret");
+
+      process.env.QCE_TEST_PROVIDER_KEY = "sk-env-secret";
+      try {
+        const fromEnv = await probeProviderModels(
+          { providerId: "env", baseUrl },
+          baseDir,
+          piAgentDir,
+        );
+        expect(fromEnv.models).toHaveLength(2);
+        expect(seen[1]).toBe("Bearer sk-env-secret");
+      } finally {
+        delete process.env.QCE_TEST_PROVIDER_KEY;
+      }
+      await expect(
+        probeProviderModels({ providerId: "env", baseUrl }, baseDir, piAgentDir),
+      ).rejects.toThrow(SettingsValidationError);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
 });
