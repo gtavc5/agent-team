@@ -641,9 +641,15 @@ describe("server project boundaries", () => {
       { trigger: "yourTurn", title: "demo / Lead", wsId: "ws-lead", body: "使用哪个分支？" },
     ]);
     expect(await reconnectSnapshot(port, "ws-lead")).toMatchObject({ hasPendingQuestions: true });
+    const updatesBeforeResolve = workspaceUpdates(frames, "ws-lead").length;
     dialogs.stop();
     await question;
-    await until(() => hasFrame(frames, "ui_dialog_resolved"), "resolved");
+    await until(
+      () =>
+        hasFrame(frames, "ui_dialog_resolved") &&
+        workspaceUpdates(frames, "ws-lead").length > updatesBeforeResolve,
+      "resolved",
+    );
     expect(workspaceUpdates(frames, "ws-lead").at(-1)).toMatchObject({
       unread: 1,
       awaitsUser: true,

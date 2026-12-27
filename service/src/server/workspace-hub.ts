@@ -271,7 +271,7 @@ export class WorkspaceHub {
           family.forEach((w, i) => w.reopenAfterAttachment(next?.[i] ?? w.getState()));
       }
       // A new shell should start in the attached repo. Keep foreground jobs alive.
-      if (lead.cwd !== previousCwd) this.closeTerminal(lead, true);
+      if (lead.cwd !== previousCwd) void this.closeTerminal(lead, true);
       projects.publishAttachment(project, lead);
       for (const w of family)
         this.deps.wsHub.broadcastUI({ type: "workspace_updated", workspace: this.listInfo(w) });
@@ -330,7 +330,7 @@ export class WorkspaceHub {
       (w) => w.projectLink?.projectId === projectId && w.projectLink.role === "worker",
     );
     this.deps.projects().delete(projectId);
-    for (const worker of workers) this.closeTerminal(worker, false);
+    for (const worker of workers) void this.closeTerminal(worker, false);
   }
 
   // Deleting a project's lead deletes the project; a worker leaves its
@@ -352,7 +352,7 @@ export class WorkspaceHub {
   removeWorkspace(workspaceId: string): void {
     const ws = this.deps.registry.root(workspaceId);
     if (!ws) return;
-    this.closeTerminal(ws, false);
+    const terminalClosed = this.closeTerminal(ws, false);
     this.deps.asideHub?.().deleteChildrenOf(workspaceId);
     this.deps.schedules.invalidate(workspaceId);
     this.deps.projects().recovery.cancel(ws);
@@ -367,7 +367,7 @@ export class WorkspaceHub {
     this.deps.residency.remove(workspaceId);
     // A promoted Chat can now have a repo as cwd. Only its original scratch is ours.
     const { scratchDir } = yaatLayout(this.deps.baseDir);
-    try {
+    const cleanupScratch = () => {
       const scratch = path.join(scratchDir, workspaceId);
       // Project deletion detaches workers, which can still use the Lead's scratch.
       if (existsSync(scratch)) {
@@ -375,8 +375,26 @@ export class WorkspaceHub {
         if (!this.deps.registry.all().some((w) => inside(w.cwd)))
           removePrivateDirectory(scratch, scratchDir);
       }
+    };
+    try {
+      cleanupScratch();
     } catch (error) {
-      console.error("[workspace] scratch cleanup", error);
+      const code = (error as NodeJS.ErrnoException).code;
+      if (
+        process.platform === "win32" &&
+        terminalClosed &&
+        (code === "EPERM" || code === "EBUSY")
+      ) {
+        void terminalClosed.finally(() => {
+          try {
+            cleanupScratch();
+          } catch (retryError) {
+            console.error("[workspace] scratch cleanup", retryError);
+          }
+        });
+      } else {
+        console.error("[workspace] scratch cleanup", error);
+      }
     }
     try {
       this.deps.wsHub.broadcastUI({ type: "workspace_deleted", workspaceId });
@@ -646,8 +664,8 @@ export class WorkspaceHub {
   // is on disk only, its idle CLI child processes are gone, and the branch
   // scanner skips it. Any interaction that needs the history restores it.
 
-  private closeTerminal(ws: Workspace, idleOnly: boolean): void {
-    void this.deps.hostRegistry
+  private closeTerminal(ws: Workspace, idleOnly: boolean): Promise<void> | undefined {
+    return this.deps.hostRegistry
       .get(ws.hostId)
       ?.terminals?.remove(ws.id, idleOnly)
       .catch((error) => console.error("[workspace] terminal cleanup failed", error));
@@ -657,7 +675,7 @@ export class WorkspaceHub {
     this.deps.asideHub?.().archiveChildrenOf(ws.id);
     this.deps.schedules.invalidate(ws.id);
     const archivedAt = this.deps.residency.archive(ws);
-    this.closeTerminal(ws, true);
+    void this.closeTerminal(ws, true);
     this.deps.wsHub.broadcastUI({ type: "workspace_archived", workspaceId: ws.id, archivedAt });
     this.deps.onWorkspaceArchived?.(ws.id);
   }
