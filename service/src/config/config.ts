@@ -222,6 +222,12 @@ function readUsage(value: unknown) {
 // instance using DevTools' standard port 9222.
 export const DEFAULT_BROWSER_BRIDGE_PORT = 9223;
 
+const term = z.string().trim().min(1);
+const voiceSchema = z.strictObject({
+  vocabulary: z.array(term).optional(),
+  replacements: z.record(term, term).optional(),
+});
+
 const browserSchema = z
   .strictObject({
     port: z.int().min(1).max(65535).default(DEFAULT_BROWSER_BRIDGE_PORT),
@@ -286,6 +292,7 @@ const previewSchema = z.strictObject({
 });
 
 export interface AppConfig {
+  voice?: z.infer<typeof voiceSchema>;
   browser?: BrowserConfig;
   preview?: z.infer<typeof previewSchema>;
   user: { name: string; avatar: string; language?: string };
@@ -445,6 +452,7 @@ export function loadConfig(baseDir: string): AppConfig {
 
   const user = userSchema.parse(parsed.user);
   return {
+    voice: readSection(voiceSchema.optional(), parsed.voice, "voice"),
     browser: readSection(browserSchema.optional(), parsed.browser, "browser"),
     preview: readSection(previewSchema.optional(), parsed.preview, "preview"),
     server,

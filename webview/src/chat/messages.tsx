@@ -13,7 +13,7 @@ import { AttachmentChip } from "../ui/AttachmentChip";
 import { copySelectionAsMarkdown } from "../ui/clipboard";
 import { ImageLightbox, PreviewImage } from "./ImageLightbox";
 import { formatFullDateTime, formatMessageTime } from "../ui/format";
-import { isImageAvatar } from "../workspace/avatar";
+import { Avatar } from "../workspace/avatar";
 import { AgentHeading, MessageStatus, ReplyAvatar } from "./AgentMessageHeader";
 import { PendingDeliveryStatus, QueuedBadge } from "./QueuedDelivery";
 import { SessionLinkContext } from "./TimelineBanners";
@@ -341,22 +341,7 @@ export const MessageItem = memo(function MessageItem({
             {compact ? null : from ? (
               <div className="avatar-from">{ORIGIN_GLYPH[from.role]}</div>
             ) : isUser ? (
-              <div className="avatar-user">
-                {isImageAvatar(user.avatar) ? (
-                  <img
-                    src={user.avatar}
-                    alt={user.name}
-                    style={{
-                      width: "100%",
-                      height: "100%",
-                      borderRadius: "50%",
-                      objectFit: "cover",
-                    }}
-                  />
-                ) : (
-                  user.avatar
-                )}
-              </div>
+              <Avatar avatar={user.avatar} name={user.name} color="var(--accent-solid)" size={32} />
             ) : (
               <ReplyAvatar agent={agent} />
             )}

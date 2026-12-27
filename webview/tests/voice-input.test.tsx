@@ -127,5 +127,8 @@ it("keeps late dock sends and retries out of unrelated editor drafts", () => {
   const resolve = (revision: object) =>
     voiceDestination(clip, signal, { ...target, sendRevision: () => revision })?.mode;
   expect(resolve(selection)).toBe("send");
+  expect(
+    voiceDestination(clip, signal, { ...target, sendRevision: () => selection }, true)?.mode,
+  ).toBe("draft");
   expect(resolve({})).toBe("draft");
 });

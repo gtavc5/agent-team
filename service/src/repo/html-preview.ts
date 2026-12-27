@@ -1,4 +1,4 @@
-import { relativeUnder } from "../storage/path-identity";
+import { relativeUnder, sameStatIdentity } from "../storage/path-identity";
 import { WEB_MIME } from "./mime";
 import { detectHtmlFeatures } from "../../../shared/html-features";
 import * as fs from "fs";
@@ -58,21 +58,20 @@ export class HtmlPreviewError extends Error {
 
 // Open the verified file once, and never read beyond the size we admitted.
 // A concurrent build can swap a path for a link or grow it after lstat.
-async function readSnapshotFile(file: string, expected: fs.Stats): Promise<Buffer> {
+async function readSnapshotFile(file: string, expected: fs.BigIntStats): Promise<Buffer> {
   const flags =
     fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | (fs.constants.O_NOFOLLOW ?? 0);
   const handle = await fs.promises.open(file, flags);
   try {
-    const st = await handle.stat();
+    const st = await handle.stat({ bigint: true });
     if (
       !st.isFile() ||
-      st.dev !== expected.dev ||
-      st.ino !== expected.ino ||
+      !sameStatIdentity(st, expected) ||
       st.size !== expected.size ||
       (await fs.promises.realpath(file)) !== file
     )
       throw new HtmlPreviewError(409, "File changed while creating preview");
-    const body = Buffer.alloc(st.size);
+    const body = Buffer.alloc(Number(st.size));
     let offset = 0;
     while (offset < body.length) {
       const { bytesRead } = await handle.read(body, offset, body.length - offset, offset);
@@ -111,9 +110,9 @@ export async function buildHtmlPreviewSnapshot(
     throw new HtmlPreviewError(400, "Only HTML files can be previewed");
   }
 
-  let lstat: fs.Stats;
+  let lstat: fs.BigIntStats;
   try {
-    lstat = await fs.promises.lstat(entryAbs);
+    lstat = await fs.promises.lstat(entryAbs, { bigint: true });
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
     if (code === "ENOENT" || code === "ENOTDIR") {
@@ -199,11 +198,11 @@ export async function buildHtmlPreviewSnapshot(
         const assetExt = path.extname(d.name).toLowerCase();
         const mime = PREVIEW_MIME[assetExt];
         if (!mime || !d.isFile()) continue;
-        const st = await fs.promises.lstat(full);
+        const st = await fs.promises.lstat(full, { bigint: true });
         if (!st.isFile()) continue;
         if (
           st.size > HTML_PREVIEW_LIMITS.maxAssetBytes ||
-          totalBytes + st.size > HTML_PREVIEW_LIMITS.maxTotalBytes
+          totalBytes + Number(st.size) > HTML_PREVIEW_LIMITS.maxTotalBytes
         ) {
           truncated = true;
           continue;

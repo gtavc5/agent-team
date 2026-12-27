@@ -76,13 +76,13 @@ it("encodes a playable draft on room switch, honours the first finish, and relea
     );
     await expect
       .poll(() => meters.filter((levels) => levels.some((v) => v > 0)).length)
-      .toBeGreaterThanOrEqual(3);
+      .toBeGreaterThanOrEqual(4);
     const onset = meters.find((levels) => levels.some((v) => v > 0))!;
     expect(Math.min(...onset)).toBe(0);
     expect(Math.max(...onset)).toBeLessThan(1);
     finishVoiceOnSwitch({ draftKey: "aside:a", finish: capture.finish }, "main");
     capture.finish("send");
-    const clip = await capture.result;
+    const clip = (await capture.result)!;
     expect(clip.mode).toBe("draft");
     expect(clip.durationMs).toBeGreaterThan(0);
     expect(stream.active).toBe(false);
@@ -132,6 +132,29 @@ it("encodes a playable draft on room switch, honours the first finish, and relea
   }
 });
 
+it("rejects accidental taps and sustained silence before upload", async () => {
+  const ctx = new AudioContext();
+  try {
+    const silent = () =>
+      captureVoice(
+        ctx.createMediaStreamDestination().stream,
+        new AbortController().signal,
+        "deepseek",
+        () => {},
+        () => {},
+      );
+    const tap = silent();
+    tap.finish("send");
+    await expect(tap.result).resolves.toBeNull();
+    const empty = silent();
+    await new Promise((resolve) => setTimeout(resolve, 768));
+    empty.finish("draft");
+    await expect(empty.result).resolves.toBeNull();
+  } finally {
+    await ctx.close();
+  }
+});
+
 it("blurs the active mobile textarea synchronously when tapping Voice input and dismissing an error", async () => {
   onTestFinished(() => emulateTouch(false));
   await emulateTouch(true);
@@ -166,5 +189,17 @@ it("blurs the active mobile textarea synchronously when tapping Voice input and 
   await tapCenter(dismiss.element(), true);
   await expect.element(dismiss).not.toBeInTheDocument();
   expect(refocused).toBe(false);
+  expect(document.activeElement).not.toBe(textarea);
+
+  textarea.focus();
+  textarea.dispatchEvent(
+    new KeyboardEvent("keydown", {
+      bubbles: true,
+      code: "Semicolon",
+      shiftKey: true,
+      ctrlKey: true,
+    }),
+  );
+  await expect.element(dismiss).toBeVisible();
   expect(document.activeElement).not.toBe(textarea);
 });

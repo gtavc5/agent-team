@@ -56,18 +56,13 @@ function loadCaptureTools() {
 }
 const CaptureTools = lazy(loadCaptureTools);
 
-function blurActiveTextInput(textarea: HTMLTextAreaElement | null) {
-  textarea?.blur();
+function blurActiveTextInput() {
   const active = document.activeElement;
   if (
     active instanceof HTMLElement &&
-    active !== textarea &&
-    (active instanceof HTMLInputElement ||
-      active instanceof HTMLTextAreaElement ||
-      active.isContentEditable)
-  ) {
+    (active.matches("input,textarea") || active.isContentEditable)
+  )
     active.blur();
-  }
 }
 
 const SCHEDULE_COMMAND: CommandInfo = {
@@ -253,10 +248,10 @@ export const ChatComposer = memo(function ChatComposer({
     if (!canBoxFromOverlay) return;
     return subscribeBoxCapture(() => {
       void loadCaptureTools();
-      blurActiveTextInput(textareaRef.current);
+      blurActiveTextInput();
       setActivation({ kind: "box", ws: draftKey });
     });
-  }, [canBoxFromOverlay, textareaRef, draftKey]);
+  }, [canBoxFromOverlay, draftKey]);
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const [mentionIdx, setMentionIdx] = useState(0);
   const [asideInviting, setAsideInviting] = useState(false);
@@ -301,6 +296,11 @@ export const ChatComposer = memo(function ChatComposer({
   const stopTargetWs = isLiveAside && resolvedAside ? resolvedAside : workspace;
   const agents = isLiveAside && resolvedAside ? resolvedAside.agents : workspace.agents;
   const hasAgents = isDraftAside ? true : agents.length > 0;
+  const voiceDisabled = !hasAgents || projectSealed || sending || uploading;
+  const startVoice = () => {
+    blurActiveTextInput();
+    setActivation({ kind: "mic", ws: draftKey });
+  };
   // A pending missed-advisor retry retargets the next send to exactly those
   // advisors, whatever the draft @mentions or the predicted default is.
   const retryTargetAgents =
@@ -554,6 +554,11 @@ export const ChatComposer = memo(function ChatComposer({
 
   const handleKeyDown = (e: KeyboardEvent) => {
     if (isImeKeyEvent(e, composingRef.current, compositionEndTsRef.current)) return;
+    if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && e.code === "Semicolon") {
+      e.preventDefault();
+      if (!e.repeat && !voiceDisabled && draftTarget) startVoice();
+      return;
+    }
     if (e.key === "Escape" && confirmFast) {
       setConfirmFast(null);
       e.preventDefault();
@@ -1146,17 +1151,15 @@ export const ChatComposer = memo(function ChatComposer({
           <button
             type="button"
             className="composer-tool btn-voice"
-            disabled={!hasAgents || projectSealed || sending || uploading}
-            title="Voice input"
+            disabled={voiceDisabled}
+            aria-keyshortcuts="Control+Shift+;"
+            title="Voice input (Ctrl+Shift+;)"
             aria-label="Voice input"
             onMouseDown={(e) => e.preventDefault()}
             onPointerDown={() => {
               void loadCaptureTools();
             }}
-            onClick={() => {
-              blurActiveTextInput(textareaRef.current);
-              setActivation({ kind: "mic", ws: draftKey });
-            }}
+            onClick={startVoice}
           >
             <Icon name="mic" />
           </button>

@@ -5,6 +5,7 @@ import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "n
 import { createServer, type ServerResponse, type IncomingHttpHeaders } from "node:http";
 import { join } from "node:path";
 import { expect, onTestFinished, test } from "vitest";
+import { loadConfig } from "../../src/config/config";
 import { VoiceRoutes } from "../../src/server/http/voice";
 import { pcmWav } from "../../src/server/http/voice-audio";
 import { HostRegistry, LocalHost } from "../../src/session/host";
@@ -59,10 +60,15 @@ async function loopback(...responses: ({ status?: number; body: unknown } | null
     capture.closeAllConnections();
     return closeLoopback(capture);
   });
+  let settings: ReturnType<typeof loadConfig>["voice"];
+  function configure(toml: string) {
+    writeFileSync(yaatLayout(base).configFile, toml);
+    settings = loadConfig(base).voice;
+  }
   const voice = new VoiceRoutes(
     base,
     (id) => (id === workspace.id ? workspace : undefined),
-    () => ({ name: "Team Notes", presets: ["CustomPreset"] }),
+    () => ({ name: "Team Notes", presets: ["CustomPreset"], ...settings }),
     env,
     {
       deepseek: origin,
@@ -94,7 +100,20 @@ async function loopback(...responses: ({ status?: number; body: unknown } | null
       .filter((file) => file.endsWith(".json"))
       .sort()
       .map((file) => readFileSync(join(dir, file), "utf8"));
-  return { send, status, env, auth, calls, dir, metadata, capture, port, workspace, hosts };
+  return {
+    configure,
+    send,
+    status,
+    env,
+    auth,
+    calls,
+    dir,
+    metadata,
+    capture,
+    port,
+    workspace,
+    hosts,
+  };
 }
 
 test("DeepSeek uses only a host API key, sends raw audio first, and preserves ASR when polish fails", async () => {
@@ -145,7 +164,10 @@ test("DeepSeek uses only a host API key, sends raw audio first, and preserves AS
     "feature/voice",
   ])
     expect(polish).toContain(term);
-  expect(JSON.parse((await send("deepseek")).body.toString())).toEqual({ text: "voice bar" });
+  expect(JSON.parse((await send("deepseek")).body.toString())).toEqual({
+    text: "voice bar",
+    degraded: true,
+  });
   const entries = metadata();
   expect(entries.join("")).not.toContain(key);
   expect(JSON.parse(entries[0])).toMatchObject({
@@ -178,7 +200,10 @@ test("Gemini and Qwen send one audio request each and keep credentials out of UR
   );
   expect((await send("qwen")).status).toBe(503);
   expect(JSON.parse((await send("gemini", gemini)).body.toString())).toEqual({ text: "VoiceBar" });
-  expect(JSON.parse((await send("qwen", qwen)).body.toString())).toEqual({ text: "VoiceBar" });
+  expect(JSON.parse((await send("qwen", qwen)).body.toString())).toEqual({
+    text: "VoiceBar",
+    degraded: true,
+  });
   expect(calls.map((c) => c.url)).toEqual([
     "/v1beta/models/gemini-3.8-flash:generateContent",
     "/compatible-mode/v1/chat/completions",
@@ -189,6 +214,7 @@ test("Gemini and Qwen send one audio request each and keep credentials out of UR
   expect(calls[0].headers["x-goog-api-key"]).toBe(gemini);
   expect(calls[1].headers.authorization).toBe("Bearer " + qwen);
   expect(calls[1].body.toString()).toContain("qwen3-asr-flash");
+  expect(calls[1].body.toString()).not.toContain("Recent:");
   for (const call of calls) {
     expect(call.body.toString()).toContain(wav.toString("base64"));
     expect(call.body.toString()).toContain("VoiceBar");
@@ -260,7 +286,15 @@ test("dictation sends structured vocabulary and bounded recent turns, redacting 
         "SharedVocabulary snapshot-2026-12-22.json f9c472e6-427a-4650-ad48-e87c1962b4cf " +
         privateTerms,
     },
-    { ...row, id: "4", content: "`KB` `0600` ".repeat(20) + "Laffey VoiceBar issue worktree" },
+    { ...row, id: "old", content: Array.from({ length: 20 }, (_, i) => "OldKey" + i).join(" ") },
+    {
+      ...row,
+      id: "4",
+      content:
+        "Your Current Other /tmp/tempShot/photo.png `毛玻璃` “AI工具” " +
+        "`KB` `0600` ".repeat(20) +
+        "Laffey VoiceBar issue worktree",
+    },
   ]);
   const upload = async (excerpt: string) =>
     loopbackRequest(port, "/api/transcribe?ws=ws&vendor=gemini", {
@@ -288,6 +322,9 @@ test("dictation sends structured vocabulary and bounded recent turns, redacting 
     /Agents: Reader[\s\S]+Presets: CustomPreset[\s\S]+Codex[\s\S]+Terms: .*Laffey/,
   );
   const termsLine = context.match(/Terms:.*/)?.[0] ?? "";
+  expect(termsLine).toContain("毛玻璃");
+  expect(termsLine).toContain("AI工具");
+  expect(termsLine).not.toMatch(/Your|Current|Other|tempShot/);
   expect(termsLine).toContain("issue");
   expect(termsLine).toContain("worktree");
   expect(termsLine).not.toMatch(/KB|0600|snapshot-2026|f9c472e6/);
@@ -471,3 +508,52 @@ test.skipIf(spawnSync("ffmpeg", ["-version"]).error)(
     });
   },
 );
+
+test("empty ASR returns 422 and confirmations bypass proofreading", async () => {
+  const { send, env, calls } = await loopback(
+    { body: null },
+    { body: { text: null } },
+    { body: { text: "做吧。" } },
+  );
+  env.DEEPSEEK_API_KEY = randomUUID();
+  for (let i = 0; i < 2; i++) {
+    const response = await send("deepseek");
+    expect(response.status).toBe(422);
+    expect(JSON.parse(response.body.toString())).toEqual({ error: "No usable speech detected." });
+  }
+  expect(JSON.parse((await send("deepseek")).body.toString())).toEqual({ text: "做吧。" });
+  expect(calls.map((c) => c.url)).toEqual(Array(3).fill("/v1/tools/asr"));
+});
+
+test("Qwen uses the host proofreader and demotes answers and expansions", async () => {
+  const completion = (content: string) => ({ body: { choices: [{ message: { content } }] } });
+  const raw = "帮我检查这个问题";
+  const { send, env, calls } = await loopback(
+    ...["好的，我来检查", "不相关的内容".repeat(4), "帮我检查这个问题。"].flatMap((text) => [
+      completion(raw),
+      completion(text),
+    ]),
+  );
+  env.DEEPSEEK_API_KEY = randomUUID();
+  const dictate = async () =>
+    JSON.parse((await send("qwen", randomUUID())).body.toString()) as unknown;
+  expect(await dictate()).toEqual({ text: raw, degraded: true });
+  expect(await dictate()).toEqual({ text: raw, degraded: true });
+  expect(await dictate()).toEqual({ text: raw + "。" });
+  expect(calls[1].headers.authorization).toBe("Bearer " + env.DEEPSEEK_API_KEY);
+  expect(calls[1].body.toString()).toContain("Recent:");
+});
+
+test("voice config adds vocabulary and replaces whole terms once", async () => {
+  const { configure, send, calls } = await loopback({
+    body: { choices: [{ message: { content: "说AOMA和双科儿，XAOMA AOMA2" } }] },
+  });
+  configure(`[voice]
+ vocabulary=["独立词条"]
+ replacements={"AOMA"="Alma","Alma"="Other","双科儿"="Shorekeeper"}`);
+  expect(JSON.parse((await send("qwen", randomUUID())).body.toString())).toEqual({
+    text: "说Alma和Shorekeeper，XAOMA AOMA2",
+    degraded: true,
+  });
+  expect(calls[0].body.toString()).toContain("独立词条");
+});

@@ -1,4 +1,4 @@
-import { diskSpelling, relativeUnder } from "../storage/path-identity";
+import { diskSpelling, relativeUnder, sameStatIdentity } from "../storage/path-identity";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -219,11 +219,7 @@ export function readChildSession(
     // Re-verify dev/ino and realpath on the open fd to close symlink/hardlink swap races.
     readRegular(expected, (fd, size) => {
       const stat = fs.fstatSync(fd, { bigint: true });
-      if (
-        stat.ino === before.ino &&
-        stat.dev === before.dev &&
-        fs.realpathSync.native(expected) === expected
-      )
+      if (sameStatIdentity(stat, before) && fs.realpathSync.native(expected) === expected)
         read(fd, size, stat);
     });
   });

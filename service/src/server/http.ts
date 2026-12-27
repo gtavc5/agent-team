@@ -1,4 +1,9 @@
-import { canonicalPath, diskSpelling, relativeUnder } from "../storage/path-identity";
+import {
+  canonicalPath,
+  diskSpelling,
+  relativeUnder,
+  sameStatIdentity,
+} from "../storage/path-identity";
 import * as crypto from "crypto";
 import { detectImageExt } from "../storage/image";
 import { isSameOriginRequest, isUnsafeHttpMethod, json, readJson } from "./http/response";
@@ -532,7 +537,10 @@ export class HttpHandler {
           res.end();
           return;
         }
-        pipeline(fs.createReadStream(file, { fd }), res, () => {});
+        pipeline(fs.createReadStream(file, { fd }), res, (error) => {
+          if (error && error.code !== "ERR_STREAM_PREMATURE_CLOSE" && error.code !== "ECONNRESET")
+            console.error("[http] avatar stream failed", error.code);
+        });
         streaming = true;
         return;
       } finally {
@@ -943,7 +951,7 @@ function isConfinedAvatar(fd: number, file: string, platform: NodeJS.Platform): 
   }
   if (realFile !== diskSpelling(file)) return false;
   const pathStat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
-  return Boolean(pathStat?.isFile() && pathStat.dev === fdStat.dev && pathStat.ino === fdStat.ino);
+  return Boolean(pathStat?.isFile() && sameStatIdentity(pathStat, fdStat, platform));
 }
 
 const UPLOAD_MIME_EXT = new Map([

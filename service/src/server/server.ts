@@ -444,6 +444,8 @@ export class Server {
         (ws) => ({
           name: ws.projectLink && this.projects.get(ws.projectLink.projectId)?.name,
           presets: this.config.presets.map((preset) => preset.name),
+          projects: this.projects.list().map((project) => project.name),
+          ...this.config.voice,
         }),
       ),
     });

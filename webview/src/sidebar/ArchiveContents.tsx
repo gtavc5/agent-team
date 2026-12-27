@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { Workspace } from "../domain/client";
 import { formatRelative } from "../ui/format";
+import { fuzzyScore } from "../ui/fuzzy";
 import { Icon } from "../ui/Icon";
 import { SegmentedControl } from "../ui/SegmentedControl";
 import { AgentAvatar } from "../workspace/avatar";
@@ -25,18 +26,30 @@ export default function ArchiveContents({
   const [query, setQuery] = useState("");
   const [tab, setTab] = useState("All");
   const all = tab === "All";
-  const filter = query.trim().toLowerCase();
-  const matches = (text: string) => text.toLowerCase().includes(filter);
   const owner = (ws: Workspace) => ws.projectLink && owners.get(ws.projectLink.projectId);
-  const projects = groups.filter((g) => g.project.archivedAt != null && matches(g.project.name));
+  const projects = groups
+    .flatMap((g) => {
+      if (g.project.archivedAt == null) return [];
+      const score = fuzzyScore(query, [g.project.name]);
+      return score === null ? [] : [{ g, score, at: g.project.archivedAt }];
+    })
+    .sort((a, b) => b.score - a.score || b.at - a.at)
+    .map(({ g }) => g);
+  // groupWorkspaces already supplies newest first, preserved for tied scores.
+  const matches = archived
+    .flatMap((ws) => {
+      const score = fuzzyScore(query, [
+        ws.name,
+        owner(ws)?.name,
+        ws.git?.branch,
+        ...ws.agents.map((a) => a.name),
+      ]);
+      return score === null ? [] : [{ ws, score }];
+    })
+    .sort((a, b) => b.score - a.score);
   const chats: Workspace[] = [];
   const sessions: Workspace[] = [];
-  for (const ws of archived) {
-    const project = owner(ws);
-    if (matches(`${ws.name} ${project?.name ?? ""}`)) {
-      (project ? sessions : chats).push(ws);
-    }
-  }
+  for (const { ws } of matches) (owner(ws) ? sessions : chats).push(ws);
   const recent = all && sessions.length > 3;
   const sections = [
     { tab: "Projects", title: "Archived projects", rows: projects },

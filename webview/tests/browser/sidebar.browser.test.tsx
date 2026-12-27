@@ -301,7 +301,8 @@ it("opens the chosen project when two search scopes have the same name", async (
   await page.getByRole("button", { name: "Clear scope" }).click();
   receive(initFrame(sessions, { projects: [team, first, { ...second, name: "Design" }] }));
   await input.fill("@des");
-  await page.getByRole("option", { name: /@Design/ }).click();
+  await userEvent.keyboard("{Enter}");
+  await expect.element(page.getByRole("button", { name: "Clear scope" })).toBeVisible();
   for (const name of [second.name, second.id]) {
     receive(initFrame(sessions, { projects: [team, { ...first, name }, second] }));
     expect(page.getByRole("option", { name: /Review notes/ }).query()).not.toBeNull();
@@ -313,7 +314,7 @@ it("browses recent archived workers separately from chats and restores a filtere
   await page.viewport(390, 844);
   const lead = teamSession("lead");
   const past = Array.from({ length: 5 }, (_, i) =>
-    teamSession("Review " + i, { archivedAt: 100 + i }),
+    teamSession(i ? "Review " + i : "Review", { archivedAt: 100 + i }),
   );
   const chat = workspace("Archived chat", { archivedAt: 120 });
   const { sock } = mountTeam(lead.id, [lead, ...past, chat]);
@@ -326,13 +327,20 @@ it("browses recent archived workers separately from chats and restores a filtere
     .element(drawer.getByRole("button", { name: "Open archived Review 4" }))
     .toBeVisible();
   expect(drawer.getByRole("button", { name: /Open archived Review/ }).all()).toHaveLength(3);
+  await filter.fill("Review");
+  expect(
+    drawer
+      .getByRole("button", { name: /Open archived Review/ })
+      .all()
+      .map((row) => row.element().getAttribute("aria-label")),
+  ).toEqual(["Open archived Review", "Open archived Review 4", "Open archived Review 3"]);
   await drawer.getByRole("button", { name: /See all/ }).click();
   expect(drawer.getByRole("button", { name: /Open archived Review/ }).all()).toHaveLength(5);
   expect(drawer.getByRole("button", { name: "Open archived Archived chat" }).query()).toBeNull();
-  await filter.fill("Review 0 " + team.name);
-  await drawer.getByRole("button", { name: "Open archived Review 0" }).hover();
-  await drawer.getByRole("button", { name: "Restore Review 0" }).click();
-  expect(sock.frames("unarchive_workspace")).toMatchObject([{ workspaceId: past[0].id }]);
+  await filter.fill("Review 1 " + team.name);
+  await drawer.getByRole("button", { name: "Open archived Review 1" }).hover();
+  await drawer.getByRole("button", { name: "Restore Review 1" }).click();
+  expect(sock.frames("unarchive_workspace")).toMatchObject([{ workspaceId: past[1].id }]);
   expect(location.search).not.toContain("Review");
 });
 

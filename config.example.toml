@@ -157,6 +157,13 @@ delegation = "proactive"
 # upstream_url = "https://daily-cloudcode-pa.googleapis.com" # HTTP(S) origin only
 
 # ---------------------------------------------------------------------------
+# [voice] — Optional dictation vocabulary and exact, case-sensitive corrections.
+# Vocabulary goes to the provider. Replacements run locally once after transcription.
+# Only map unambiguous mishearings. English words match at word boundaries.
+# [voice]
+# vocabulary = ["Alma", "毛玻璃"]
+# replacements = { "AOMA" = "Alma", "双科儿" = "Shorekeeper" }
+
 # [browser] — Optional remote Chrome (restart required)
 # Only enable on trusted single-user machines. Local processes can control
 # the attached profile via the unauthenticated loopback port.

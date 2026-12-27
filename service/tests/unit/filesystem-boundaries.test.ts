@@ -1,3 +1,4 @@
+import { sameStatIdentity } from "../../src/storage/path-identity";
 import { testDirectory } from "./helpers/temp-directory";
 import { readRegularUnderRoot } from "../../src/storage/regular";
 import { resolveWorkspacePath, ensureProjectDir } from "../../src/repo/dirs";
@@ -192,4 +193,16 @@ it("uses the volume's spelling for workspace, project, private storage and host 
   if (!insensitive) expect(() => read(alias)).toThrow(/escapes/);
   fs.symlinkSync(dir, join(root, "link"), "junction");
   expect(() => readRegularUnderRoot(saved, join(root, "link", "case.md"), () => {})).toThrow();
+});
+
+it("requires corroborating metadata when Windows omits a volume serial", () => {
+  const fd = { dev: 9n, ino: 1n, size: 2n, mtimeNs: 3n };
+  const file = { ...fd, dev: 0n };
+  expect(sameStatIdentity(file, fd, "win32")).toBe(true);
+  expect(sameStatIdentity(fd, file, "win32")).toBe(true);
+  expect(sameStatIdentity(file, fd, "linux")).toBe(false);
+  for (const field of ["ino", "size", "mtimeNs", "dev"])
+    expect(sameStatIdentity({ ...file, [field]: 99n }, fd, "win32")).toBe(false);
+  expect(sameStatIdentity({ ...file, ino: 0n }, { ...fd, ino: 0n }, "win32")).toBe(false);
+  expect(sameStatIdentity(fd, { ...fd, size: 4n }, "win32")).toBe(true);
 });

@@ -1,3 +1,4 @@
+import { Avatar } from "../src/workspace/avatar";
 import { afterEach, describe, it, expect, vi } from "vitest";
 import { act, render, fireEvent, within } from "@testing-library/react";
 import { MessageBoundary, SubAgentItem } from "../src/chat/messages";
@@ -478,4 +479,14 @@ describe("live tool output and subagent preview", () => {
     fireEvent.click(view.getByRole("button", { name: /Live output \(6 chars, live\)/ }));
     expect(view.getByText("fileA")).toBeTruthy();
   });
+});
+
+it("shows a monogram after an image error and retries when the avatar changes", () => {
+  const avatar = (src: string) => <Avatar avatar={src} name="Alice" color="blue" />;
+  const view = render(avatar("avatars/a.jpg"));
+  fireEvent.error(view.getByRole("img"));
+  expect(view.queryByRole("img")).toBeNull();
+  expect(view.getByText("A")).toBeTruthy();
+  view.rerender(avatar("avatars/b.jpg"));
+  expect(view.getByRole("img").getAttribute("src")).toBe("avatars/b.jpg");
 });

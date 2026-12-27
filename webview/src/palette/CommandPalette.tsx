@@ -16,6 +16,7 @@ import {
   useServerSelector,
   useWorkspaces,
 } from "../state/serverContext";
+import { fuzzyScore } from "../ui/fuzzy";
 import { Icon } from "../ui/Icon";
 import { isImeKeyEvent } from "../ui/ime";
 import { recordTelemetry } from "../ui/telemetry";
@@ -45,7 +46,7 @@ interface Props {
   onBoard: (projectId: string, target?: BoardTarget) => void;
 }
 
-type Row = { group: string; key: string } & (
+type Row = { group: string; key: string; score?: number } & (
   | { session: Workspace }
   | { scope: string; name: string; root?: string | null }
   | { hit: SearchHit }
@@ -136,16 +137,15 @@ export default function CommandPalette({
   const { order, activeAsides } = useQuickSwitch(home, workspaces, activeWsId, needs, archivedAt);
   const addSession = (group: string, session: Workspace) =>
     rows.push({ group, key: session.id, session });
-  const needle = filter.trim().toLowerCase();
-  const terms = term.toLowerCase().split(/\s+/);
-  const matches = (text: string) => terms.every((word) => text.includes(word));
+  const byScore = (a: Row, b: Row) => (b.score ?? 0) - (a.score ?? 0);
   const choosingProject =
     picker === "project" || (!picker && !within && query.startsWith("@") && !scope?.prefix);
   if (picker === "agent") {
     for (const agent of room?.agents ?? []) {
-      if (agent.name.toLowerCase().includes(needle))
-        rows.push({ group: "Authors", agent, key: agent.id });
+      const score = fuzzyScore(filter, [agent.name, agent.model]);
+      if (score !== null) rows.push({ group: "Authors", score, agent, key: agent.id });
     }
+    rows.sort(byScore);
   } else if (home) {
     const byId = new Map(workspaces.map((w) => [w.id, w]));
     for (const [id, group] of order ?? []) {
@@ -156,10 +156,11 @@ export default function CommandPalette({
   } else if (!picker && category === "Issues" && scope) {
     for (const p of scope.projects) {
       for (const { issue } of issueEntries(issues[p.id] ?? [])) {
-        if (!matches([p.name, issue.id, issue.text, ...issue.tags].join(" ").toLowerCase()))
-          continue;
+        const score = fuzzyScore(term, [issue.id, p.name, issue.text, ...issue.tags]);
+        if (score === null) continue;
         rows.push({
           group: "Issues",
+          score,
           key: "issue/" + p.id + "/" + issue.id,
           issue: issue.id,
           text: issue.text,
@@ -168,31 +169,40 @@ export default function CommandPalette({
         });
       }
     }
+    rows.sort(byScore);
   } else if (picker === "session" || (!picker && !within && category !== "Files")) {
     for (const ws of workspaces) {
       if (scope && !scope.includesSession(ws.projectLink?.projectId)) continue;
       const past = archivedAt(ws) != null;
       if (category === "Archived" && !past) continue;
       if (category === "Sessions" && past) continue;
-      const text = [ws.name, owner(ws)?.name, ws.git?.branch].join(" ").toLowerCase();
-      if (picker ? !text.includes(needle) : !matches(text)) continue;
-      if (picker && ws.id === activeWsId)
-        rows.unshift({ group: "This session", key: ws.id, session: ws });
-      else addSession(past ? "Archived" : "Sessions", ws);
+      const score = fuzzyScore(picker ? filter : term, [ws.name, owner(ws)?.name, ws.git?.branch]);
+      if (score === null) continue;
+      const group =
+        picker && ws.id === activeWsId ? "This session" : past ? "Archived" : "Sessions";
+      rows.push({ group, key: ws.id, session: ws, score });
     }
     rows.sort(
       (a, b) =>
+        Number(b.group === "This session") - Number(a.group === "This session") ||
         Number(a.group === "Archived") - Number(b.group === "Archived") ||
-        (a.group === "Archived" && "session" in a && "session" in b
-          ? archivedAt(b.session)! - archivedAt(a.session)!
+        byScore(a, b) ||
+        ("session" in a && "session" in b
+          ? a.group === "Archived"
+            ? archivedAt(b.session)! - archivedAt(a.session)!
+            : (b.session.lastMessageAt ?? b.session.createdAt) -
+              (a.session.lastMessageAt ?? a.session.createdAt)
           : 0),
     );
   }
   if (choosingProject) {
-    const filter = picker ? needle : query.slice(1).replaceAll('"', "").toLowerCase();
+    const text = picker ? filter : query.slice(1);
+    const suggestions: Row[] = [];
     for (const p of projects) {
-      if (!p.name.toLowerCase().includes(filter)) continue;
-      rows.push({
+      const score = fuzzyScore(text, [p.name]);
+      if (score === null) continue;
+      suggestions.push({
+        score,
         group: "Projects",
         key: "project:" + p.id,
         name: p.name,
@@ -200,8 +210,11 @@ export default function CommandPalette({
         scope: `@${p.id}`,
       });
     }
-    if (category !== "Issues" && category !== "Files" && "chats".includes(filter))
-      rows.push({ group: "Projects", key: "chats", name: "chats", scope: "@chats" });
+    const score = fuzzyScore(text, ["chats"]);
+    if (category !== "Issues" && category !== "Files" && score !== null)
+      suggestions.push({ score, group: "Projects", key: "chats", name: "chats", scope: "@chats" });
+    // Folding removes @, so session hits may now share the typed project prefix.
+    rows.unshift(...suggestions.sort(byScore));
   }
   const waiting =
     request !== null &&
