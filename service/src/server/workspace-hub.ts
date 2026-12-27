@@ -1,7 +1,8 @@
 import { readIndexedStates } from "../workspace/state";
 import { genId } from "../storage/id";
-import { createScratch, yaatLayout } from "../storage/layout";
+import { createScratch, removePrivateDirectory, yaatLayout } from "../storage/layout";
 import { existsSync } from "node:fs";
+import { inFolders } from "../project/paths";
 import { prepareAttach, recoverAttach } from "../project/attach";
 import { messageProse } from "../../../shared/reply-workflow";
 import * as path from "path";
@@ -162,7 +163,7 @@ export class WorkspaceHub {
     return scheduleAction(this.deps.schedules, w, action, args, by);
   }
 
-  createChat(choice?: AgentChoice): Workspace {
+  createChat(choice?: AgentChoice & { title?: string }): Workspace {
     const models = this.deps.catalog.models;
     if (choice) {
       if (!models.some((m) => m.id === choice.model))
@@ -171,9 +172,12 @@ export class WorkspaceHub {
         throw new Error(`${choice.model} has no effort ${choice.effort}`);
     }
     const id = genId("ws");
-    const names = new Set([...this.deps.registry.roots()].map((w) => w.name));
-    let name = "New chat";
-    for (let i = 2; names.has(name); i++) name = `New chat ${i}`;
+    let name = choice?.title;
+    if (!name) {
+      const names = new Set([...this.deps.registry.roots()].map((w) => w.name));
+      name = "New chat";
+      for (let i = 2; names.has(name); i++) name = `New chat ${i}`;
+    }
     const chat = this.makeWorkspace(
       name,
       createScratch(this.deps.baseDir, id),
@@ -200,6 +204,13 @@ export class WorkspaceHub {
       this.removeWorkspace(chat.id);
       throw error;
     }
+  }
+
+  renameChat(workspaceId: string, title: string) {
+    const chat = this.deps.registry.root(workspaceId);
+    if (!chat || chat.projectLink || chat.isArchived) throw new Error("Chat not found");
+    chat.rename(title);
+    this.deps.wsHub.broadcastUI({ type: "workspace_updated", workspace: this.listInfo(chat) });
   }
 
   async promoteChat(workspaceId: string): Promise<void> {
@@ -353,6 +364,19 @@ export class WorkspaceHub {
     this.commandsByAgent.delete(workspaceId);
     this.deps.catalog.refresh();
     this.deps.residency.remove(workspaceId);
+    // A promoted Chat can now have a repo as cwd. Only its original scratch is ours.
+    const { scratchDir } = yaatLayout(this.deps.baseDir);
+    try {
+      const scratch = path.join(scratchDir, workspaceId);
+      // Project deletion detaches workers, which can still use the Lead's scratch.
+      if (existsSync(scratch)) {
+        const inside = inFolders([scratch]);
+        if (!this.deps.registry.all().some((w) => inside(w.cwd)))
+          removePrivateDirectory(scratch, scratchDir);
+      }
+    } catch (error) {
+      console.error("[workspace] scratch cleanup", error);
+    }
     try {
       this.deps.wsHub.broadcastUI({ type: "workspace_deleted", workspaceId });
     } catch (error) {

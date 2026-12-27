@@ -71,11 +71,13 @@ export type ObjectiveFilter = { area?: string; status?: string; archived?: boole
 type IssueTarget = Pick<IssuePatch, "id" | "module" | "group">;
 export type ToolResult = string | Promise<string>;
 
+export type PanelCaller = string | { workspaceId: string };
+
 export interface PanelApi {
   projectStatus(projectId: string, dispatch?: string): Promise<string>;
   startSession(projectId: string, args: StartSessionArgs): ToolResult;
   readSession(
-    projectId: string,
+    caller: PanelCaller,
     sessionId: string,
     count: number,
     around?: string,
@@ -83,9 +85,9 @@ export interface PanelApi {
     start?: boolean,
     restrictToProject?: boolean,
   ): Promise<string>;
-  searchHistory(projectId: string, search: HistorySearch): Promise<string>;
+  searchHistory(caller: PanelCaller, search: HistorySearch): Promise<string>;
   readEntry(
-    projectId: string,
+    caller: PanelCaller,
     entry: number | string,
     from: number,
     count: number,
@@ -93,7 +95,7 @@ export interface PanelApi {
     restrictToProject?: boolean,
   ): Promise<string>;
   queryHistory(
-    projectId: string,
+    caller: PanelCaller,
     query: string,
     project?: string,
     restrictToProject?: boolean,
@@ -102,13 +104,13 @@ export interface PanelApi {
   stopSession(projectId: string, sessionId: string): string;
   archiveSession(projectId: string, sessionId: string): string;
   listObjectives(
-    projectId: string,
+    caller: PanelCaller,
     filter: ObjectiveFilter,
     project?: string,
     restrictToProject?: boolean,
   ): string;
   readObjective(
-    projectId: string,
+    caller: PanelCaller,
     id: string,
     project?: string,
     restrictToProject?: boolean,
@@ -130,13 +132,13 @@ export interface PanelApi {
   ): ToolResult;
   deleteObjective(projectId: string, id: string): ToolResult;
   listIssues(
-    projectId: string,
+    caller: PanelCaller,
     filter: IssueFilter,
     project?: string,
     restrictToProject?: boolean,
   ): string;
   readIssue(
-    projectId: string,
+    caller: PanelCaller,
     target: IssueTarget,
     project?: string,
     restrictToProject?: boolean,
@@ -145,8 +147,8 @@ export interface PanelApi {
   writeIssues(projectId: string, patches: IssuePatch[], sessionId?: string): Promise<string>;
   writeIssueGroup(projectId: string, patch: GroupPatch): ToolResult;
   closeIssues(projectId: string, ids: string[], fixedBy: string): ToolResult;
-  listProjects(projectId: string): string;
-  messageProject(projectId: string, targetId: string, text: string): string;
+  listProjects(caller: PanelCaller): string;
+  messageProject(caller: PanelCaller, targetId: string, text: string): string;
   listNotes(projectId: string): NoteSummary[];
   readNote(projectId: string, slug: string): Note;
   writeNote(

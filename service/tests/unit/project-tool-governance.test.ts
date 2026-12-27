@@ -7,7 +7,7 @@ import { projectToolSchema } from "../../src/acp-provider/mcp/schema";
 import {
   asideToolset,
   leadToolset,
-  standaloneToolset,
+  questionOnlyToolset,
   workerToolset,
   type PanelApi,
 } from "../../src/project/tools";
@@ -236,7 +236,7 @@ it("accepts null-padded calls across roles without relaxing required or unknown 
     lead,
     worker(api),
     worker(api, true, true),
-    standaloneToolset(),
+    questionOnlyToolset(),
     asideToolset(api, project, "notes"),
   ]) {
     for (const tool of set.tools) {

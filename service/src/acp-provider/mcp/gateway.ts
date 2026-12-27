@@ -56,6 +56,15 @@ const FOLDED_SUBAGENT_ALL_ROLES = new Set([
 const HISTORY_FOLDED = ["pi_search_history", "pi_read_entry", "pi_query_history"];
 
 const ROLE_PANEL_FOLDED_TOOLS = {
+  chat: new Set([
+    ...HISTORY_FOLDED,
+    "pi_read_session",
+    "pi_read_board",
+    "pi_list_issues",
+    "pi_read_issue",
+    "pi_list_projects",
+    "pi_message_project",
+  ]),
   lead: new Set([
     "pi_write_issues",
     "pi_write_issue_group",
@@ -120,6 +129,14 @@ function detectRole(names: ReadonlySet<string>): keyof typeof ROLE_PANEL_FOLDED_
   const hasProjectWrites = PROJECT_WRITE_TOOLS.some((name) => names.has(name));
 
   if (names.has("pi_start_session") && !hasReporting) return "lead";
+  if (
+    !hasReporting &&
+    !hasProjectWrites &&
+    names.has("pi_message_project") &&
+    names.has("pi_list_projects") &&
+    !names.has("pi_current_task")
+  )
+    return "chat";
   if (hasReporting && !hasLeadDispatch) {
     return hasProjectReads || hasProjectWrites ? "reporting_worker" : "isolated_reporting_worker";
   }

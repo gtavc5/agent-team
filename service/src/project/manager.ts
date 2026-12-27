@@ -11,7 +11,7 @@ import type { Workspace } from "../workspace/workspace";
 import { ProjectBoard } from "./board";
 import { ProjectCommitLock } from "./commit-lock";
 import { ProjectDispatch, START_SPACING_MS } from "./dispatch";
-import type { PanelApi } from "./domain";
+import type { PanelApi, PanelCaller } from "./domain";
 import { historyReferences } from "./history-references";
 import { projectQueries } from "./history-queries";
 import type { ProjectHost, ProjectInfo } from "./host";
@@ -28,7 +28,8 @@ import { ProjectStore, type Project } from "./store";
 import {
   asideToolset,
   leadToolset,
-  standaloneToolset,
+  chatToolset,
+  questionOnlyToolset,
   withCollaborationContract,
   withProjectLocalInstructions,
   workerToolset,
@@ -575,18 +576,19 @@ export class ProjectManager {
     const projectId = (workspace.aside ? this.host.workspace(parentId) : workspace)?.projectLink
       ?.projectId;
     const grants = (name: string) => set.tools.some((t) => t.name === name && t.access === "read");
-    if (!projectId || (!grants("current_task") && !grants("read_entry"))) return set;
+    if (!grants("current_task") && !grants("read_entry")) return set;
     set.continuity = async (agentId, keys, task, excludeInput) => {
-      const link = this.host.workspace(parentId)?.projectLink;
+      const parent = this.host.workspace(parentId);
+      const link = parent?.projectLink;
       if (
-        !link ||
-        link.projectId !== projectId ||
-        this.store.get(projectId)?.status !== "active" ||
+        !parent ||
+        link?.projectId !== projectId ||
+        (projectId && this.store.get(projectId)?.status !== "active") ||
         !workspace.agents.has(agentId)
       )
         return { activeWork: "", references: {} };
       const references =
-        grants("read_entry") && !link.isolated
+        grants("read_entry") && !link?.isolated
           ? historyReferences(this.host, workspace, agentId, keys)
           : {};
       const activeWork =
@@ -627,7 +629,12 @@ export class ProjectManager {
           );
         }
       }
-      return asideToolset(this.api, undefined, undefined, language);
+      return asideToolset(
+        this.api,
+        parent && !parent.aside && !link ? { workspaceId: parentId } : undefined,
+        undefined,
+        language,
+      );
     }
     const set = this.roleToolset(workspace);
     if (this.host.scheduleAction && this.host.agentScheduleEnabled?.()) {
@@ -652,7 +659,8 @@ export class ProjectManager {
     const link = workspace.projectLink;
     const project = link && this.store.get(link.projectId);
     const language = this.host.userLanguage?.();
-    if (!link || !project) return standaloneToolset(language);
+    if (!link) return chatToolset(this.api, workspace.id, language);
+    if (!project) return questionOnlyToolset(language);
     const notes = this.store.notesDir(project.id);
     if (link.role !== "lead") {
       return workerToolset(
@@ -803,10 +811,11 @@ export class ProjectManager {
   }
 
   private boardReadProject(
-    projectId: string,
+    caller: PanelCaller,
     project?: string,
     restrictToProject?: boolean,
   ): string {
+    const projectId = typeof caller === "string" ? caller : undefined;
     const target = this.store.resolveProject(projectId, project);
     if (restrictToProject && target.id !== projectId)
       throw new Error("Aside board and issue tools are restricted to the current project");

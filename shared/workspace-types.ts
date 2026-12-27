@@ -80,19 +80,20 @@ export interface ProjectLink {
 }
 
 // Who sent a message the user did not type: the project's lead, one of its
-// worker sessions, another project's lead, or the panel about a worker.
+// worker sessions, a peer (project lead or Chat), or the panel about a worker.
 export interface MessageOrigin {
   workspaceId: string;
   name: string;
   role: "lead" | "worker" | "peer" | "panel";
-  // The sender's project, for a peer.
+  // Snapshot the peer kind so promotion cannot relabel earlier messages.
+  chat?: true;
   projectId?: string;
 }
 
 export function originLabel(from: MessageOrigin): string {
   if (from.role === "lead") return "Lead";
   if (from.role === "panel") return `Panel: ${from.name}`;
-  return from.role === "peer" ? `${from.name} (lead)` : from.name;
+  return from.role === "peer" ? `${from.name} (${from.chat ? "chat" : "lead"})` : from.name;
 }
 
 export interface MessageQuote {

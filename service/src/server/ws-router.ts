@@ -318,6 +318,8 @@ export class WsMessageRouter {
           );
           wsHub.sendJson(ws, { type: "chat_created", workspaceId: chat.id });
         });
+      case "rename_chat":
+        return this.projectAction(ws, () => workspaceHub.renameChat(msg.workspaceId, msg.title));
       case "promote_chat":
         return this.projectAction(ws, () => workspaceHub.promoteChat(msg.workspaceId));
       case "attach_repo": {

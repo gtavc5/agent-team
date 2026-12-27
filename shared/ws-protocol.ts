@@ -100,6 +100,7 @@ export type ClientWsMessage =
   | { type: "list_dirs"; prefix?: string }
   | { type: "search"; query?: string; palette?: boolean; scope?: SearchScope }
   | { type: "create_chat" }
+  | { type: "rename_chat"; workspaceId: string; title: string }
   | { type: "promote_chat"; workspaceId: string }
   | { type: "attach_repo"; projectId: string; root: string }
   | { type: "order_projects"; ids: string[] }
@@ -107,7 +108,7 @@ export type ClientWsMessage =
   | { type: "visit_workspace"; workspaceId: string }
   | { type: "delete_workspace"; workspaceId: string }
   // Old servers ignore extra create_chat fields and would pick a different agent.
-  | ({ type: "create_chat_with_agent" } & AgentChoice)
+  | ({ type: "create_chat_with_agent"; title?: string } & AgentChoice)
   | ({ type: "add_agent"; workspaceId: string; permissionMode?: string } & AgentChoice)
   | {
       type: "set_effort";
@@ -195,6 +196,7 @@ const CLIENT_WS_TYPE_LIST: readonly ClientWsType[] = [
   "search",
   "create_chat",
   "create_chat_with_agent",
+  "rename_chat",
   "promote_chat",
   "attach_repo",
   "order_projects",
@@ -242,7 +244,7 @@ export interface TurnDescriptor {
   replyTimestamp?: number;
   timestamp: number;
   senderName?: string;
-  senderRole?: "user" | "worker" | "lead";
+  senderRole?: "user" | "worker" | "lead" | "chat";
   userPreview: string;
   agentPreview?: string;
   agentId?: string;
@@ -967,6 +969,12 @@ export function parseClientWsMessage(raw: Record<string, unknown>): ParseClientW
         },
       };
 
+    case "rename_chat": {
+      if (typeof raw.workspaceId !== "string" || typeof raw.title !== "string" || !raw.title.trim())
+        return { ok: false, error: "Invalid rename_chat payload" };
+      return { ok: true, message: { type, workspaceId: raw.workspaceId, title: raw.title.trim() } };
+    }
+
     case "visit_workspace":
     case "promote_chat":
     case "delete_workspace":
@@ -997,7 +1005,9 @@ export function parseClientWsMessage(raw: Record<string, unknown>): ParseClientW
           (raw.effort !== undefined && !agent.effort)
         )
           return { ok: false, error: "Choose an agent and model" };
-        return { ok: true, message: { type, ...agent } };
+        if (raw.title !== undefined && typeof raw.title !== "string")
+          return { ok: false, error: "Invalid chat title" };
+        return { ok: true, message: { type, ...agent, title: raw.title?.trim() } };
       }
       if (typeof raw.workspaceId !== "string")
         return { ok: false, error: "Invalid add_agent payload" };

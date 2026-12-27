@@ -155,6 +155,7 @@ export function WorkspaceModals(props: WorkspaceModalsProps) {
       {(base?.kind === "createChat" ||
         (base?.kind === "addAgent" && addAgentWorkspace && !addAgentProjectSealed)) && (
         <AddAgentDialog
+          key={base.kind}
           newChat={base.kind === "createChat"}
           presets={presets}
           models={models}

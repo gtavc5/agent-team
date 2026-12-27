@@ -312,6 +312,17 @@ export class Workspace {
     );
   }
 
+  rename(name: string) {
+    const previous = this.name;
+    this.name = name;
+    try {
+      this.cb?.onSaveNow?.();
+    } catch (error) {
+      this.name = previous;
+      throw error;
+    }
+  }
+
   get isArchived(): boolean {
     return this.archivedAt !== null;
   }

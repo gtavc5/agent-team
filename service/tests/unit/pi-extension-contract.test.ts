@@ -37,7 +37,7 @@ import { verifiesPiSession } from "../../src/usage/workspace-bindings";
 import { panelToolset } from "../../src/session/panel-dispatch";
 import {
   leadToolset,
-  standaloneToolset,
+  questionOnlyToolset,
   workerToolset,
   type PanelApi,
 } from "../../src/project/tools";
@@ -223,7 +223,7 @@ it("loads deferred tools through Pi search, retains them across turns and hides 
   expect(h.active()).not.toContain("tool_search");
   h.send(frame);
   await vi.waitFor(() => expect(h.active()).toContain("query_history"));
-  h.send(panelToolset(2, standaloneToolset()));
+  h.send(panelToolset(2, questionOnlyToolset()));
   await vi.waitFor(() =>
     expect(h.registered.get("query_history")).toMatchObject({ exposure: "hidden" }),
   );

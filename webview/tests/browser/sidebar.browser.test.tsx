@@ -520,3 +520,20 @@ it("appends late requests without moving an earlier target", async () => {
   expect(firstNew.getByText("Task 1", { exact: true }).query()).not.toBeNull();
   expect(rows.last().getByText("Task 0", { exact: true }).query()).not.toBeNull();
 });
+
+it("edits a chat title inline and cancels without sending a rename", async () => {
+  await page.viewport(1280, 800);
+  const { sock } = mountSocketApp("chat", initFrame([workspace("chat", { name: "Notes" })]));
+  await userEvent.dblClick(row("Notes")!.querySelector(".clip")!);
+  const field = page.getByRole("textbox", { name: "Chat title" });
+  await field.fill("Discard");
+  await userEvent.keyboard("{Escape}");
+  expect(sock.frames("rename_chat")).toEqual([]);
+  await userEvent.hover(row("Notes")!);
+  await page.getByRole("button", { name: "Rename chat" }).click();
+  await field.fill("  Research  ");
+  await userEvent.keyboard("{Enter}");
+  expect(sock.frames("rename_chat")).toEqual([
+    { type: "rename_chat", workspaceId: "chat", title: "Research" },
+  ]);
+});

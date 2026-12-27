@@ -6,7 +6,7 @@ import type { QuotaState } from "../../../shared/quota";
 import { memo, useState, useEffect, useLayoutEffect, useMemo, useRef, type ReactNode } from "react";
 import type { Workspace, Project, SystemStatus } from "../domain/client";
 import { archivedFolderLabel, groupWorkspaces, type WorkspaceGroup } from "./groups";
-import { Icon } from "../ui/Icon";
+import { Icon, type IconName } from "../ui/Icon";
 import { isSelectionOverlayActive, isSelectionOverlayTarget } from "../ui/selectionOverlay";
 import { AgentStack, type ActiveAdvisor, type Peek } from "./AgentStack";
 import { DEFAULT_BRANCH, workspaceStatus } from "../workspace/agents";
@@ -206,6 +206,7 @@ export interface SidebarProps extends ArchiveActions {
   onDebugSnapshot: () => void | Promise<unknown>;
   onArchiveWorkspace?: (wsId: string) => void;
   onArchiveProject?: (projectId: string) => void;
+  onRenameChat?: (workspaceId: string, title: string) => void;
   onRenameProject?: (projectId: string, name: string) => void;
   onOpenUsage?: () => void;
 }
@@ -418,28 +419,67 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
     };
   }
 
-  const deleteButton = (ws: Workspace) => {
-    const owner = ws.projectLink && owners.get(ws.projectLink.projectId);
-    if (owner?.status === "sealed") return null;
-    const project = ws.projectLink?.role === "lead" ? owner?.id : undefined;
+  function rowAction(
+    icon: IconName,
+    label: string,
+    action: () => void,
+    className = "task-archive",
+  ) {
     return (
       <button
         type="button"
-        className="task-delete"
-        aria-label={project ? "Delete project" : "Delete session"}
-        title={project ? "Delete project" : "Delete session"}
+        className={className}
+        aria-label={label}
+        title={label}
         onClick={(e) => {
           e.stopPropagation();
-          if (project && p.onDeleteProject) p.onDeleteProject(project);
-          else setDeleteId(ws.id);
+          action();
         }}
       >
-        <Icon name="close" />
+        <Icon name={icon} />
       </button>
     );
-  };
+  }
+  function deleteButton(ws: Workspace) {
+    const owner = ws.projectLink && owners.get(ws.projectLink.projectId);
+    if (owner?.status === "sealed") return null;
+    const project = ws.projectLink?.role === "lead" ? owner?.id : undefined;
+    return rowAction(
+      "close",
+      project ? "Delete project" : "Delete session",
+      () => {
+        if (project && p.onDeleteProject) p.onDeleteProject(project);
+        else setDeleteId(ws.id);
+      },
+      "task-delete",
+    );
+  }
+  function renameInput(
+    { id, name }: Workspace | Project,
+    label: string,
+    rename: SidebarProps["onRenameChat"],
+  ) {
+    return (
+      <NameInput
+        name={name}
+        label={label}
+        className="ws-group-rename"
+        onDone={(next) => {
+          setRenaming(null);
+          if (next) rename?.(id, next);
+        }}
+      />
+    );
+  }
   function sessionRow(ws: Workspace, group?: WorkspaceGroup, peek = false) {
     const archived = ws.archivedAt != null;
+    const canRename = !group && !archived && !ws.projectLink && p.onRenameChat;
+    if (canRename && renaming === ws.id)
+      return (
+        <div key={ws.id} className={`task-item${ws.id === p.activeWsId ? " active" : ""}`}>
+          {renameInput(ws, "Chat title", p.onRenameChat)}
+        </div>
+      );
     const state = archived ? "idle" : workspaceStatus(ws, p.asideActivity?.has(ws.id));
     const hasAdvisors = !!p.asideActivity?.get(ws.id)?.length;
     const owner = ws.projectLink && owners.get(ws.projectLink.projectId);
@@ -480,7 +520,11 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
           <div className="task-name">
             <span className="task-name-text">
               {!archived && <RoleTag link={ws.projectLink} />}
-              <span className="clip" title={ws.name}>
+              <span
+                className="clip"
+                title={ws.name}
+                onDoubleClick={canRename ? () => setRenaming(ws.id) : undefined}
+              >
                 {ws.name}
               </span>
             </span>
@@ -493,34 +537,14 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
           {folder && <div className="task-meta">{folder}</div>}
         </div>
         <span className="task-hover">
-          {!archived && !ws.projectLink && (
-            <button
-              type="button"
-              className="task-archive"
-              title="Promote to project"
-              aria-label="Promote to project"
-              onClick={(e) => {
-                e.stopPropagation();
-                p.onPromote(ws.id);
-              }}
-            >
-              <Icon name="up" />
-            </button>
-          )}
-          {canArchive && (
-            <button
-              type="button"
-              className="task-archive"
-              title="Archive session"
-              aria-label="Archive session"
-              onClick={(e) => {
-                e.stopPropagation();
-                p.onArchiveWorkspace!(ws.id);
-              }}
-            >
-              <Icon name="archive" />
-            </button>
-          )}
+          {canRename &&
+            ws.id === p.activeWsId &&
+            rowAction("pen", "Rename chat", () => setRenaming(ws.id))}
+          {!archived &&
+            !ws.projectLink &&
+            rowAction("up", "Promote to project", () => p.onPromote(ws.id))}
+          {canArchive &&
+            rowAction("archive", "Archive session", () => p.onArchiveWorkspace!(ws.id))}
           {archived && owner?.status !== "sealed" && (
             <button
               type="button"
@@ -586,15 +610,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
           )}
           {peek && <Icon name="eye" />}
           {editing ? (
-            <NameInput
-              name={name}
-              label="Project name"
-              className="ws-group-rename"
-              onDone={(next) => {
-                setRenaming(null);
-                if (next) p.onRenameProject?.(id, next);
-              }}
-            />
+            renameInput(project, "Project name", p.onRenameProject)
           ) : (
             <span className="ws-group-title">
               <span
@@ -649,31 +665,21 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
           )}
           {!editing && canEdit && (
             <GroupActions label={name}>
-              <button
-                type="button"
-                className="ws-group-add"
-                aria-label={project.root ? `New session in ${name}` : "Attach repo"}
-                title={project.root ? `New session in ${name}` : "Attach repo"}
-                onClick={(e) => {
-                  e.stopPropagation();
+              {rowAction(
+                project.root ? "plus" : "folder",
+                project.root ? `New session in ${name}` : "Attach repo",
+                () => {
                   if (project.root) p.onCreateIn(project.root);
                   else setAttach(project);
-                }}
-              >
-                <Icon name={project.root ? "plus" : "folder"} />
-              </button>
-              <button
-                type="button"
-                className="task-archive ws-group-archive"
-                aria-label={`Archive ${name} with its sessions`}
-                title={`Archive ${name} with its sessions`}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  p.onArchiveProject?.(id);
-                }}
-              >
-                <Icon name="archive" />
-              </button>
+                },
+                "ws-group-add",
+              )}
+              {rowAction(
+                "archive",
+                `Archive ${name} with its sessions`,
+                () => p.onArchiveProject?.(id),
+                "task-archive ws-group-archive",
+              )}
               {lead && deleteButton(lead)}
             </GroupActions>
           )}

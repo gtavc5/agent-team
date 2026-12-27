@@ -185,7 +185,9 @@ export class TranscriptWire {
         senderRole: !from
           ? "user"
           : from.role === "peer"
-            ? "lead"
+            ? from.chat
+              ? "chat"
+              : "lead"
             : from.role === "panel"
               ? undefined
               : from.role,

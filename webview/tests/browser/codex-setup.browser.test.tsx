@@ -82,4 +82,8 @@ it("lets an empty sidebar choose the first chat's agent before creating anything
   await page.getByRole("button", { name: "New chat" }).click();
   expect(sock.frames("create_chat", "create_chat_with_agent")).toEqual([]);
   await expect.element(page.getByRole("button", { name: "Coder" })).toBeVisible();
+  await page.getByRole("textbox", { name: "Chat title" }).fill("Notes");
+  await page.getByRole("button", { name: "Coder" }).click();
+  await page.getByRole("button", { name: "Create chat" }).click();
+  expect(sock.frames("create_chat_with_agent")).toMatchObject([{ title: "Notes", name: "Coder" }]);
 });

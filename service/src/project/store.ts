@@ -107,8 +107,11 @@ export class ProjectStore {
     return project;
   }
 
-  resolveProject(projectId: string, project?: string): Project {
-    if (project === undefined) return this.require(projectId);
+  resolveProject(projectId: string | undefined, project?: string): Project {
+    if (project === undefined) {
+      if (projectId === undefined) throw new Error("A project name or id is required");
+      return this.require(projectId);
+    }
     const all = this.list();
     if (project !== "*") {
       const byId = all.find((p) => p.id === project);

@@ -338,9 +338,20 @@ export class ServerClient {
   };
 
   onChatCreated?: (id: string) => void;
-  createChat = (name: string, model: string, avatar: string, color: string, effort?: string) => {
-    if (!this.send({ type: "create_chat_with_agent", name, model, avatar, color, effort }))
+  createChat = (
+    name: string,
+    model: string,
+    avatar: string,
+    color: string,
+    effort?: string,
+    title?: string,
+  ) => {
+    if (!this.send({ type: "create_chat_with_agent", name, model, avatar, color, effort, title }))
       this.store.setLastError("Not connected. Reconnect to start a chat.");
+  };
+  renameChat = (workspaceId: string, title: string) => {
+    if (!this.send({ type: "rename_chat", workspaceId, title }))
+      this.store.setLastError("Not connected. Reconnect to rename a chat.");
   };
   promoteChat = (workspaceId: string) => this.send({ type: "promote_chat", workspaceId });
   attachRepo = (projectId: string, root: string) =>

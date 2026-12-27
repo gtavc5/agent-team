@@ -17,7 +17,7 @@ import type { StreamEvent, UiDialogRequest } from "../../src/session/types";
 import { HostRegistry, LocalHost } from "../../src/session/host";
 import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
 import { makeUserMessage } from "../../src/workspace/dispatcher";
-import { standaloneToolset } from "../../src/project/tools";
+import { questionOnlyToolset } from "../../src/project/tools";
 
 it("delivers completed commands with Unicode separators and the final turn before stdout closes", async () => {
   const tape = readFileSync(join(__dirname, "../snap/codex/steer-late-command.jsonl"), "utf8");
@@ -729,7 +729,7 @@ describe("codex sessions through the workspace", () => {
         agent = ws.resolveAgent()!.info;
       }
       const session = ws.agents.get(agent.id)!.session;
-      session.setPanelTools?.(standaloneToolset());
+      session.setPanelTools?.(questionOnlyToolset());
       await sendWorkspaceTurn(ws, "ask");
       const questions = [{ id: "q1", question: "Proceed?", options: [{ label: "Yes" }] }];
       const answers = [{ id: "q1", selected: ["Yes"] }];

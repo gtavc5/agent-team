@@ -315,7 +315,55 @@ describe("server project boundaries", () => {
     });
   });
 
-  it("retires the idle scratch shell when attaching a repository", async () => {
+  it("keeps chat titles separate from agent names through rename and reload", async () => {
+    const dirs = seed();
+    const { port, init, frames, send, waitForFrame, stop } = await dirs.start();
+    const model = (init.models as { id: string }[])[0].id;
+    const create = async (title: string, expected: string) => {
+      const count = framesOfType(frames, "chat_created").length;
+      send({
+        type: "create_chat_with_agent",
+        title,
+        model,
+        name: "Writer",
+        avatar: "W",
+        color: "blue",
+      });
+      await until(() => framesOfType(frames, "chat_created").length > count, "chat creation");
+      const id = framesOfType(frames, "chat_created").at(-1)!.workspaceId as string;
+      expect(await reconnectSnapshot(port, id)).toMatchObject({
+        name: expected,
+        agents: [{ name: "Writer" }],
+      });
+      return id;
+    };
+    const id = await create("  Notes  ", "Notes");
+    await create(" ", "New chat");
+    await create("", "New chat 2");
+    send({ type: "rename_chat", workspaceId: id, title: "  Research  " });
+    await waitForFrame(
+      "workspace_updated",
+      "renamed chat",
+      (f) => (f.workspace as { name: string }).name === "Research",
+    );
+    expect(await reconnectSnapshot(port, id)).toMatchObject({ name: "Research" });
+    await stop();
+    expect(initialWorkspace((await dirs.start()).frames, id).name).toBe("Research");
+  });
+
+  it("deletes a Chat's private scratch directory with its files", async () => {
+    const { base, frames, send, waitForFrame } = await startSeeded();
+    send({ type: "create_chat" });
+    await waitForFrame("chat_created", "chat");
+    const workspaceId = frames.find(frameOfType("chat_created"))!.workspaceId as string;
+    const scratch = path.join(base, "scratch", workspaceId);
+    fs.writeFileSync(path.join(scratch, "note"), "test");
+    send({ type: "delete_workspace", workspaceId });
+    await waitForFrame("workspace_deleted", "chat deletion");
+    expect(fs.existsSync(scratch)).toBe(false);
+  });
+
+  it("retires the scratch shell on attach and deletes only scratch on project deletion", async () => {
     const { base, port, frames, send, waitForFrame } = await startSeeded();
     const root = path.join(fs.realpathSync.native(base), "attached");
     execFileSync("git", ["init", "-q", root]);
@@ -335,13 +383,27 @@ describe("server project boundaries", () => {
       expect(workspaceUpdates(frames, id).at(-1)).toMatchObject({ cwd: root }),
     );
     await vi.waitFor(() => expect(shell.frames.map((frame) => frame.type)).toContain("ended"));
+
+    const scratch = path.join(base, "scratch", id);
+    expect(fs.existsSync(scratch)).toBe(true);
+    send({ type: "delete_project", projectId });
+    await waitForFrame("project_deleted", "project deletion");
+    expect(fs.existsSync(scratch)).toBe(false);
+    expect(fs.existsSync(path.join(root, ".git"))).toBe(true);
   });
 
-  it("closes the worker shell when its project is deleted", async () => {
-    const { port, send, waitForFrame } = await startSeeded();
+  it("closes the detached worker shell but keeps its working directory on project deletion", async () => {
+    const { base, start } = seed();
+    const scratch = path.join(base, "scratch", "ws-lead");
+    const cwd = path.join(scratch, "worker");
+    fs.mkdirSync(cwd, { recursive: true });
+    fs.writeFileSync(path.join(cwd, "note"), "keep");
+    saveWorkspace(base, { ...readState(base, "ws-live"), cwd });
+    const { port, send, waitForFrame } = await start();
     const shell = await openShell(port, "ws-live");
     send({ type: "delete_project", projectId: "proj-1" });
     await waitForFrame("project_deleted", "project deletion");
+    expect(fs.readFileSync(path.join(cwd, "note"), "utf8")).toBe("keep");
     await vi.waitFor(() => expect(shell.frames.map((frame) => frame.type)).toContain("ended"));
   });
 

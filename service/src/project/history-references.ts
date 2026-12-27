@@ -52,8 +52,7 @@ export function historyReferences(
   )
     return {};
   const source = origin ? host.workspace(origin.workspaceId) : w;
-  if (!source || source.projectLink?.isolated || !source.projectLink || !host.loadWorkspace(source))
-    return {};
+  if (!source || source.projectLink?.isolated || !host.loadWorkspace(source)) return {};
   const author = origin?.agentId ?? agentId;
   const anchorId = origin?.messageId;
   const all = source.getMessages();

@@ -242,7 +242,7 @@
   & select {
     padding-inline: 6px;
   }
-  & .agent-model {
+  & :is(.agent-model, .chat-title) {
     grid-column: 1 / -1;
   }
 }

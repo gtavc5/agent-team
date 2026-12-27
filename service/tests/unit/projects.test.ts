@@ -331,7 +331,6 @@ describe("project role toolsets", () => {
     const standalone = h.manager.toolsFor(
       new Workspace("solo", "Solo", "repo", "local", h.root, h.registry),
     );
-    expect(standalone.tools.map((t) => t.name)).toEqual(["ask_questions"]);
     for (const set of [standalone, leadTools, workerTools, isolatedTools, ownTools]) {
       expect(set.tools.filter((t) => t.name === "ask_questions")).toHaveLength(1);
       for (const t of set.tools) expect(t.description.length, t.name).toBeLessThan(MCP_TEXT_LIMIT);

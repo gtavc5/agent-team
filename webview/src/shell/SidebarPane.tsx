@@ -188,6 +188,7 @@ export const SidebarPane = memo(function SidebarPane({
         onPurgeArchived={onPurgeArchived}
         onArchiveWorkspace={client.archiveWorkspace}
         onArchiveProject={onArchiveProject}
+        onRenameChat={client.renameChat}
         onRenameProject={client.renameProject}
         onRestoreProject={onRestoreProject}
         onDebugSnapshot={onDebugSnapshot}

@@ -1,5 +1,6 @@
 // Every folder is part of a project; the workspaces from before projects
 // are its history, which the lead can search and read.
+import { historyKey } from "../../src/session/acp/capabilities";
 import { describe, it, expect } from "vitest";
 import { execFileSync } from "child_process";
 import * as fs from "fs";
@@ -215,5 +216,101 @@ describe("the lead's history tools", () => {
     fs.mkdirSync(path.join(base, "b2"));
     manager.create("b", path.join(base, "b2"));
     await expect(search("b")).rejects.toThrow('"b" names 2 projects; give the id');
+  });
+});
+
+describe("standalone Chat history", () => {
+  function room() {
+    const h = setup();
+    const chat = h.old("Chat", h.root, [], false);
+    const author = chat.resolveAgent()!.info.id;
+    chat.messages.push(historyMessage("anchor", "needle parent", 1, { agentId: author }));
+    const aside = h.old("Aside", h.root, [], false);
+    const sibling = h.old("Sibling", h.root, [msg("m", "needle sibling", 2)], false);
+    const advisor = aside.resolveAgent()!.info.id;
+    for (const child of [aside, sibling]) {
+      h.workspaces.delete(child.id);
+      child.aside = {
+        parentWorkspaceId: chat.id,
+        anchorMessageId: "anchor",
+        anchor: { messageId: "anchor", author: "A", content: "needle parent" },
+        advisors: {},
+      };
+    }
+    aside.aside!.advisors[advisor] = {
+      agentId: advisor,
+      contextMode: "fork",
+      forkedFrom: { workspaceId: chat.id, agentId: author, messageId: "anchor" },
+    };
+    h.host.asidesOf = (id) => [aside, sibling].filter((w) => w.aside?.parentWorkspaceId === id);
+    h.store(sibling, sibling.messages);
+    const call = (w: Workspace, name: string, args: Record<string, unknown>) =>
+      h.manager
+        .toolsFor(w)
+        .tools.find((t) => t.name === name)!
+        .handler(args);
+    return { ...h, chat, author, aside, advisor, sibling, call };
+  }
+
+  it("searches only this room by default and keeps Aside lookups within the room", async () => {
+    const { chat, aside, sibling, call, root, old, create, saveAll } = room();
+    const other = old("Other", root, [msg("m", "needle other", 3)], false);
+    const { lead } = create("Target");
+    lead.messages.push(msg("m", "needle project", 4));
+    saveAll();
+    const sql = "select name from sessions order by name";
+    for (const w of [chat, aside]) {
+      expect(await call(w, "query_history", { sql })).toBe("name\nAside\nChat\nSibling\n(3 rows)");
+      const hits = await call(w, "search_history", { query: "needle" });
+      expect(hits).toContain("needle sibling");
+      expect(hits).toContain("needle parent");
+      expect(hits).not.toContain("needle other");
+      expect(await call(w, "read_session", { session_id: sibling.id })).toContain("needle sibling");
+    }
+    expect(
+      await call(chat, "query_history", { sql: "select id from sessions", project: "Target" }),
+    ).toBe(`id\n${lead.id}\n(1 rows)`);
+    const all = await call(chat, "search_history", { query: "needle", project: "*" });
+    expect(all).toContain("needle project");
+    expect(all).toContain("needle other");
+    const entry = Number(all.match(new RegExp(`#(\\d+) · ${other.id} `))![1]);
+    await expect(call(aside, "read_entry", { entry })).rejects.toThrow("outside Chat");
+    await expect(call(aside, "read_session", { session_id: other.id })).rejects.toThrow(
+      "outside Chat",
+    );
+    await expect(call(aside, "search_history", { session_id: other.id })).rejects.toThrow(
+      "outside Chat",
+    );
+    await expect(call(aside, "query_history", { sql, project: "*" })).rejects.toThrow("restricted");
+    await expect(call(aside, "search_history", { project: "Target" })).rejects.toThrow(
+      "restricted",
+    );
+  });
+
+  it("reopens a fork's original Chat reference before and after promotion", async () => {
+    const { chat, aside, sibling, author, advisor, manager, call } = room();
+    const key = historyKey("needle parent");
+    const entry = `${chat.id}/anchor/${key}`;
+    for (const [w, id] of [
+      [chat, author],
+      [aside, advisor],
+    ] as const) {
+      expect(await manager.toolsFor(w).continuity!(id, [key], true)).toEqual({
+        activeWork: "",
+        references: { [key]: entry },
+      });
+      expect(await call(w, "read_entry", { entry })).toContain("needle parent");
+    }
+    const stale = manager.toolsFor(aside).tools.find((t) => t.name === "read_entry")!;
+    const project = manager.planAttachment(chat);
+    chat.projectLink = { projectId: project.id, role: "lead" };
+    manager.publishAttachment(project, chat);
+    expect(await call(chat, "search_history", { query: "needle" })).toContain("needle sibling");
+    expect(await call(chat, "read_session", { session_id: sibling.id })).toContain(
+      "needle sibling",
+    );
+    await expect(stale.handler({ entry })).rejects.toThrow("no longer available");
+    for (const w of [chat, aside])
+      expect(await call(w, "read_entry", { entry })).toContain("needle parent");
   });
 });

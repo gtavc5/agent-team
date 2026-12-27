@@ -85,6 +85,7 @@ export function yaatLayout(instanceDir: string) {
   const releasesDir = path.join(root, "releases");
   return {
     root,
+    scratchDir: path.join(root, "scratch"),
     configFile: path.join(root, "config.toml"),
     projectsDir,
     projectDir: (id: string) => path.join(projectsDir, id),
@@ -191,10 +192,9 @@ function privateParents(dir: string, root: string, ensure = false): boolean {
 }
 
 export function createScratch(baseDir: string, workspaceId: string): string {
-  const { root } = yaatLayout(baseDir);
-  const parent = path.join(root, "scratch");
-  ensurePrivateDir(parent, root);
-  const dir = path.join(parent, workspaceId);
+  const { root, scratchDir } = yaatLayout(baseDir);
+  ensurePrivateDir(scratchDir, root);
+  const dir = path.join(scratchDir, workspaceId);
   fs.mkdirSync(dir, { mode: 0o700 });
   return dir;
 }

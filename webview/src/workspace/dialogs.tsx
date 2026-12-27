@@ -142,7 +142,14 @@ export function AddAgentDialog({
   onOpenCodexSetup?: () => void;
   suspended?: boolean;
   onClose: () => void;
-  onAdd: (name: string, model: string, avatar: string, color: string, effort?: string) => void;
+  onAdd: (
+    name: string,
+    model: string,
+    avatar: string,
+    color: string,
+    effort?: string,
+    title?: string,
+  ) => void;
 }) {
   const showCodexHint = needsCodexSetup(codexAuth);
   const selectableModels = useMemo(
@@ -187,6 +194,7 @@ export function AddAgentDialog({
     setModel(next);
     if (!effortOf(selectableModels, next).levels.includes(effort)) setEffort("");
   };
+  const [title, setTitle] = useState("");
   const [customName, setCustomName] = useState("");
 
   const preset = presets[selectedPreset];
@@ -210,6 +218,7 @@ export function AddAgentDialog({
           preset?.avatar ?? "🤖",
           preset?.color ?? "#888",
           effort || undefined,
+          ...(newChat && title.trim() ? [title.trim()] : []),
         );
         onClose();
       }}
@@ -247,6 +256,17 @@ export function AddAgentDialog({
       </div>
 
       <div className="agent-settings">
+        {newChat && (
+          <label className="dialog-field chat-title">
+            <span>Chat title</span>
+            <input
+              data-dialog-focus
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              placeholder="New chat"
+            />
+          </label>
+        )}
         <div className="dialog-field agent-model">
           <label className="dialog-field-label" htmlFor="add-agent-model">
             Model
@@ -267,9 +287,9 @@ export function AddAgentDialog({
         </div>
 
         <label className="dialog-field">
-          <span>Name (or use preset)</span>
+          <span>{newChat ? "Agent name" : "Name (or use preset)"}</span>
           <input
-            data-dialog-focus
+            data-dialog-focus={newChat ? undefined : true}
             value={customName}
             onChange={(e) => setCustomName(e.target.value)}
             placeholder={preset?.name}

@@ -20,8 +20,8 @@ import type { IssueStore } from "./issues";
 import type { ObjectiveStore } from "./objectives";
 import { inFolders, sameRoot } from "./paths";
 import { oneLine, projectLead, projectMembers, sessionState } from "./session-view";
-import type { Project, ProjectStore } from "./store";
-import type { PanelApi } from "./domain";
+import type { ProjectStore } from "./store";
+import type { ObjectiveFilter, PanelApi, PanelCaller } from "./domain";
 
 type QueryTools = Pick<
   PanelApi,
@@ -34,6 +34,7 @@ interface ProjectQueryDeps {
   quotaDetailsInContext(): boolean;
   host: {
     workspaces(): Iterable<Workspace>;
+    asidesOf?(parentWorkspaceId: string): Iterable<Workspace>;
     workspace(id: string): Workspace | undefined;
     loadWorkspace(workspace: Workspace): boolean;
     history: HistoryService;
@@ -42,7 +43,7 @@ interface ProjectQueryDeps {
   objectives: {
     files(id: string): ObjectiveStore;
     sessionWork(id: string): Map<string, string[]>;
-    listObjectives: PanelApi["listObjectives"];
+    listObjectives(projectId: string, filter: ObjectiveFilter): string;
   };
   issuesFor: (id: string) => IssueStore;
 }
@@ -64,26 +65,49 @@ export function projectQueries(deps: ProjectQueryDeps): QueryTools {
     ].join("\n");
   }
 
-  // Any session, by its id: one is only known from a search or a message.
+  // The project host enumerates roots separately from anchored Asides.
+  // Promotion keeps the Chat's child rooms on the same Lead workspace.
+  function withAsides(w: Workspace): Workspace[] {
+    return w.projectLink?.role === "worker" ? [w] : [w, ...(host.asidesOf?.(w.id) ?? [])];
+  }
+
+  function allSessions() {
+    return [...host.workspaces()].flatMap(withAsides);
+  }
+
   function readable(sessionId: string): Workspace {
-    const w = host.workspace(sessionId);
+    const w = host.workspace(sessionId) ?? allSessions().find((w) => w.id === sessionId);
     if (!w) throw new Error(`No session ${sessionId}`);
     return w;
   }
 
-  // The project a history tool reads: its own, another by name or id, or
-  // none for every session ("*").
-  function target(projectId: string, project?: string): Project | null {
-    return project === "*" ? null : store.resolveProject(projectId, project);
+  // null means all sessions. A Chat has no project or repository scope.
+  function target(caller: PanelCaller, project?: string, restricted = false): PanelCaller | null {
+    if (project === undefined) return caller;
+    if (restricted) {
+      if (typeof caller !== "string")
+        throw new Error("Aside history tools are restricted to the parent Chat");
+      const own = store.require(caller);
+      if (project !== own.id && project.toLowerCase() !== own.name.toLowerCase())
+        throw new Error("Aside history tools are restricted to the current project");
+      return caller;
+    }
+    return project === "*" ? null : store.resolveProject(undefined, project).id;
   }
 
-  // What the history tools reach: a project's sessions, its lead's included,
-  // and the archived ones of no project in its folders; or every session.
-  async function scope(target: Project | null, session?: string): Promise<Workspace[]> {
-    if (session) return [readable(session)];
-    const sessions = target ? projectMembers(host.workspaces(), target.id) : [...host.workspaces()];
+  async function scope(target: PanelCaller | null): Promise<Workspace[]> {
+    let sessions: Workspace[];
+    if (target === null) sessions = allSessions();
+    else if (typeof target === "string")
+      sessions = projectMembers(host.workspaces(), target).flatMap(withAsides);
+    else {
+      const chat = readable(target.workspaceId);
+      if (chat.projectLink || chat.aside)
+        throw new Error("Chat history access is no longer available");
+      sessions = withAsides(chat);
+    }
     // A project's history includes archived sessions with no project in its folders.
-    const root = target && store.require(target.id).root;
+    const root = typeof target === "string" && store.require(target).root;
     if (root) {
       const inProject = inFolders(await gitWorktrees(root));
       for (const w of host.workspaces()) {
@@ -91,28 +115,22 @@ export function projectQueries(deps: ProjectQueryDeps): QueryTools {
         if (inProject(w.cwd)) sessions.push(w);
       }
     }
-    return (target ? [...new Set(sessions)] : sessions).sort(
-      (a, b) => b.lastActivityAt - a.lastActivityAt,
-    );
+    return sessions.sort((a, b) => b.lastActivityAt - a.lastActivityAt);
   }
 
-  async function projectAllowedSession(projectId: string, sessionId: string): Promise<Workspace> {
-    const allowed = await scope(store.require(projectId));
-    const found = allowed.find((w) => w.id === sessionId);
-    if (!found) throw new Error(`Session ${sessionId} is outside project ${projectId}`);
+  async function allowedSession(caller: PanelCaller, sessionId: string): Promise<Workspace> {
+    const found = (await scope(caller)).find((w) => w.id === sessionId);
+    if (!found) {
+      const room = typeof caller === "string" ? `project ${caller}` : `Chat ${caller.workspaceId}`;
+      throw new Error(`Session ${sessionId} is outside ${room}`);
+    }
     return found;
   }
 
-  function assertProjectScope(projectId: string, project?: string): Project {
-    const own = store.require(projectId);
-    if (
-      project !== undefined &&
-      project !== own.id &&
-      project.toLowerCase() !== own.name.toLowerCase()
-    ) {
-      throw new Error("Aside history tools are restricted to the current project");
-    }
-    return own;
+  function folderBase(caller: PanelCaller) {
+    if (typeof caller !== "string") return readable(caller.workspaceId).cwd;
+    const project = store.require(caller);
+    return project.root ?? projectLead(host, project)?.cwd ?? baseDir;
   }
 
   return {
@@ -194,7 +212,7 @@ export function projectQueries(deps: ProjectQueryDeps): QueryTools {
       return out.join("\n");
     },
 
-    async searchHistory(projectId, args) {
+    async searchHistory(caller, args) {
       const {
         project,
         session,
@@ -204,18 +222,11 @@ export function projectQueries(deps: ProjectQueryDeps): QueryTools {
         restrictToProject,
         ...search
       } = args;
-      const selected = restrictToProject
-        ? assertProjectScope(projectId, project)
-        : target(projectId, project);
-      const base = selected ?? store.require(projectId);
-      const within =
-        folder &&
-        inFolders([path.resolve(base.root ?? projectLead(host, base)?.cwd ?? baseDir, folder)]);
-      const rawSessions = restrictToProject
-        ? session
-          ? [await projectAllowedSession(projectId, session)]
-          : await scope(selected)
-        : await scope(selected, session);
+      const selected = target(caller, project, restrictToProject);
+      const within = folder && inFolders([path.resolve(folderBase(selected ?? caller), folder)]);
+      const rawSessions = session
+        ? [restrictToProject ? await allowedSession(caller, session) : readable(session)]
+        : await scope(selected);
       const sessions = rawSessions.filter((w) => !within || within(w.cwd));
       const names = new Map(sessions.map((w) => [w.id, w.name]));
       const kinds: EntryKind[] =
@@ -261,14 +272,12 @@ export function projectQueries(deps: ProjectQueryDeps): QueryTools {
       return out.join("\n");
     },
 
-    async readEntry(projectId, entry, from, count, fromChar, restrictToProject) {
+    async readEntry(caller, entry, from, count, fromChar, restrictToProject) {
       if (typeof entry === "string") {
         const [session, message, key, ...extra] = entry.split("/");
         if (!session || !message || !key || extra.length)
           throw new Error("Invalid history reference");
-        const w = restrictToProject
-          ? await projectAllowedSession(projectId, session)
-          : readable(session);
+        const w = restrictToProject ? await allowedSession(caller, session) : readable(session);
         if (!host.loadWorkspace(w)) throw new Error("Session cannot be loaded");
         const all = readHistoryPart(w, message, key).split("\n");
         const lines = all.slice(from - 1, from - 1 + count);
@@ -281,16 +290,12 @@ export function projectQueries(deps: ProjectQueryDeps): QueryTools {
       }
       const e = await host.history.read(entry, from, count, fromChar);
       if (!e) throw new Error(`No entry #${entry}`);
-      const w = restrictToProject
-        ? await projectAllowedSession(projectId, e.session)
-        : readable(e.session);
+      const w = restrictToProject ? await allowedSession(caller, e.session) : readable(e.session);
       return formatEntryPage(e, entryHeader(e, w.name), fromChar);
     },
 
-    async readSession(projectId, sessionId, count, around, tools, start, restrictToProject) {
-      const w = restrictToProject
-        ? await projectAllowedSession(projectId, sessionId)
-        : readable(sessionId);
+    async readSession(caller, sessionId, count, around, tools, start, restrictToProject) {
+      const w = restrictToProject ? await allowedSession(caller, sessionId) : readable(sessionId);
       if (!host.loadWorkspace(w)) throw new Error(`"${w.name}" cannot be loaded`);
       const agents = new Map([...w.agents.values()].map((a) => [a.info.id, a.info.name]));
       const messages = w.getMessages().filter((x) => x.kind !== "system");
@@ -347,10 +352,8 @@ export function projectQueries(deps: ProjectQueryDeps): QueryTools {
     },
 
     // One read-only SQL statement over the histories search_history reaches.
-    async queryHistory(projectId, query, project, restrictToProject) {
-      const selected = restrictToProject
-        ? assertProjectScope(projectId, project)
-        : target(projectId, project);
+    async queryHistory(caller, query, project, restrictToProject) {
+      const selected = target(caller, project, restrictToProject);
       const sessions: SessionRow[] = (await scope(selected)).map((w) => ({
         id: w.id,
         name: w.name,
@@ -364,8 +367,8 @@ export function projectQueries(deps: ProjectQueryDeps): QueryTools {
       return queryHistoryTable(host.history, query, sessions);
     },
 
-    listProjects(projectId) {
-      store.require(projectId);
+    listProjects(caller) {
+      const projectId = typeof caller === "string" ? store.require(caller).id : undefined;
       const others = store.list().filter((p) => p.id !== projectId);
       if (others.length === 0) return "(no other projects)";
       return others
