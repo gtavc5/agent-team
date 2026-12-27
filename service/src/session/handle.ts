@@ -172,10 +172,13 @@ export interface HostSessionHandle extends EventEmitter {
   retireIdleProcess?(signal: AbortSignal): Promise<void>;
   setEffort?(level: string): void;
   setFastMode?(on: boolean): void;
+  setGlobalFastSource?(active: () => boolean): void;
   setModel?(model: string, effort: string | undefined, fast: boolean): void;
   ensureStarted?(): Promise<void>;
+  reload?(): Promise<void>;
   readonly routedModel?: string;
   setRoutedModel?(model: string, effort?: string): Promise<void>;
+  readonly goalActive?: boolean;
   setGoal?(goal: string | null): void;
   interrupt?(): Promise<boolean>;
   readonly interruptPending?: boolean;

@@ -74,11 +74,17 @@ import {
   applyEffortChange,
   shouldPersistLocalCommand,
   tryHandleCommand,
+  type GlobalFastControl,
   type WorkspaceCommandContext,
 } from "./commands";
 import { WorkspaceDispatcher, canPromoteQueued, isLeadInput, makeUserMessage } from "./dispatcher";
 
-import { backendForModel, type Backend, type ModelOption } from "../config/presets";
+import {
+  backendForModel,
+  supportsFastMode,
+  type Backend,
+  type ModelOption,
+} from "../config/presets";
 
 import {
   clearRetry,
@@ -147,6 +153,7 @@ export { originLabel };
 export type { PreparedPiFork, WorkspaceRateLimit };
 
 export interface WorkspaceCallbacks extends DispatchCallbacks {
+  globalFast?: GlobalFastControl;
   onStreamEvent: (
     wsId: string,
     msg: Message,
@@ -161,7 +168,7 @@ export interface WorkspaceCallbacks extends DispatchCallbacks {
     status: MessageStatus,
     content: string,
     events?: StreamEvent[],
-    patch?: Partial<Pick<Message, "context" | "effort" | "thinking" | "interrupted">> & {
+    patch?: Partial<Pick<Message, "context" | "effort" | "fast" | "thinking" | "interrupted">> & {
       queuedFor?: string | null;
       quote?: MessageQuote | null;
       steering?: boolean;
@@ -605,6 +612,7 @@ export class Workspace {
   }
 
   private endedTurn(entry: AgentEntry): void {
+    entry.live.turnFast = undefined;
     entry.live.lastStreamAt = undefined;
     entry.live.retryLabel = undefined;
     this.cb?.onAgentIdle?.(this.id, entry.info.id);
@@ -621,7 +629,7 @@ export class Workspace {
     status = message.status,
     content = message.content,
     events?: StreamEvent[],
-    patch?: Partial<Pick<Message, "context" | "effort" | "thinking">> & {
+    patch?: Partial<Pick<Message, "context" | "effort" | "fast" | "thinking">> & {
       quote?: MessageQuote | null;
     },
   ): void {
@@ -716,7 +724,7 @@ export class Workspace {
     this.pushMessage(msg);
   }
 
-  private makeAgentMsg(agentId: string): Message {
+  private makeAgentMsg(agentId: string, turnFast?: boolean): Message {
     const session = this.agents.get(agentId)?.session;
     const config = session?.nextTurnOptions ?? session?.getState().config;
     const effort = config?.effort ?? session?.effectiveEffort ?? undefined;
@@ -739,7 +747,7 @@ export class Workspace {
       events: [],
       turnId: genId("turn"),
       effort: effort || undefined,
-      fast: config?.fast ? true : undefined,
+      fast: (turnFast ?? config?.fast) || undefined,
       model: model || undefined,
     });
   }
@@ -766,7 +774,7 @@ export class Workspace {
   private ensureAgentMsg(entry: AgentEntry): Message {
     if (!entry.live.currentMsg) {
       const opening = this.dispatcher.replyOpened(entry);
-      entry.live.currentMsg = this.makeAgentMsg(entry.info.id);
+      entry.live.currentMsg = this.makeAgentMsg(entry.info.id, entry.live.turnFast);
       if (opening?.input) entry.live.currentMsg.replyTo = opening.input.id;
       else if (opening?.envelope.inputId) {
         // Automatic replay re-sends the original envelope with no input row
@@ -1210,6 +1218,20 @@ export class Workspace {
   ): (e: StreamEvent, meta?: SessionEventMeta) => void {
     const handler = this.createEventHandler(agentId);
     session.on("event", handler);
+    if (session.setGlobalFastSource) {
+      session.setGlobalFastSource(() => Boolean(this.cb?.globalFast?.current()));
+      session.on("turn_fast", (fast: boolean) => {
+        const entry = this.agents.get(agentId);
+        if (entry?.session !== session) return;
+        entry.live.turnFast = fast;
+        // A retry may reuse an already published reply across a tier change.
+        const msg = entry.live.currentMsg;
+        if (msg && Boolean(msg.fast) !== fast) {
+          msg.fast = fast || undefined;
+          this.finished(msg, msg.status, msg.content, undefined, { fast });
+        }
+      });
+    }
     session.on("commands", (cmds: CommandInfo[]) => {
       this.cb?.onCommandsUpdate?.(agentId, cmds);
       this.cb?.onSessionCapabilities?.(this.id, agentId);
@@ -1446,6 +1468,7 @@ export class Workspace {
 
   private commandContext(): WorkspaceCommandContext {
     return {
+      globalFast: this.cb?.globalFast,
       lastContext: (agent) => this.lastContext(agent),
       agentState: (agent) => this.agentState(agent),
       canSwitchBackend: (agent, state) => this.canSwitchBackend(agent, state),
@@ -1693,7 +1716,7 @@ export class Workspace {
     if (!msg.from) entry.turns.pendingFailures = [];
     entry.turns.input = { id: msg.id, replies: [] };
     if (msg.from) entry.turns.delivered = entry.turns.input;
-    entry.live.currentMsg = this.makeAgentMsg(agentId);
+    entry.live.currentMsg = this.makeAgentMsg(agentId, entry.live.turnFast);
     entry.turns.input.replies.push(entry.live.currentMsg.id);
     this.pushMessage(entry.live.currentMsg);
   }
@@ -1718,6 +1741,7 @@ export class Workspace {
   }
 
   private beginDispatchTurn(entry: AgentEntry, envelope: PromptEnvelope): void {
+    entry.live.turnFast = undefined;
     if (entry.live.currentMsg) this.settle(entry.live.currentMsg);
     entry.live.currentMsg = null;
     entry.live.lastStreamAt = undefined;
@@ -2070,6 +2094,7 @@ export class Workspace {
         effort: state.config.effort ?? null,
         effectiveEffort: effectiveEffort || undefined,
         effortLevels: agentEffortLevels(a, a.info.model, this.cb?.modelOptions?.()) ?? [],
+        supportsFast: !!a.session.setFastMode && supportsFastMode(a.info.model),
         fast: Boolean(state.config.fast),
         goal: state.config.goal ?? null,
         backgroundTasks: a.session.backgroundTaskList ?? [],

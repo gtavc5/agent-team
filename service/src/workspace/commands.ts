@@ -1,4 +1,5 @@
 import { sharedGeminiSlug, splitAcpEffortModel } from "../../../shared/models";
+import type { GlobalFastState } from "../../../shared/workspace-types";
 import {
   MODEL_OPTIONS,
   backendForModel,
@@ -24,7 +25,14 @@ export const NO_ACTIVE_SESSION = "No active session — send a message first to 
 
 export type CommandOutcome = string | { forward: string } | null;
 
+export interface GlobalFastControl {
+  current(): GlobalFastState | null;
+  set(state: GlobalFastState | null): void;
+  nextReset(): number | undefined;
+}
+
 export interface WorkspaceCommandContext {
+  globalFast?: GlobalFastControl;
   lastContext(agent: AgentEntry): ContextUsage | null | undefined;
   agentState(agent: AgentEntry): RunState;
   canSwitchBackend(agent: AgentEntry, state: SessionState): boolean;
@@ -45,7 +53,7 @@ export interface WorkspaceCommandContext {
 }
 
 export function shouldPersistLocalCommand(text: string): boolean {
-  return /^\/fast(?: |$)|^\/(?:model|effort) +\S/.test(text);
+  return /^\/fast(?: +(on|off))?$/i.test(text) || /^\/(?:model|effort) +\S/.test(text);
 }
 
 // A slash command handled here answers locally; other commands go to the backend.
@@ -58,6 +66,15 @@ export function tryHandleCommand(
     const state = agent.session.getState();
     const backend = state.config.backend ?? backendForModel(agent.info.model);
     if (backend === "codex") throw new Error(CODEX_COMPACT_ARGS_ERROR);
+  }
+  if (/^\/reload(?:\s|$)/.test(text)) {
+    if (!agent.session.reload) return "`/reload` is available only in Pi sessions.";
+    if (text !== "/reload") return "Usage: `/reload` (no arguments).";
+    if (ctx.agentState(agent) !== "idle")
+      return "Wait for Pi and its subagents to finish before reloading.";
+    return agent.session
+      .reload()
+      .then(() => "Reloaded Pi settings, extensions, skills and prompts.");
   }
   if (text === "/usage" || text === "/cost") {
     const u = agent.session.usage;
@@ -132,24 +149,51 @@ export function handleGoalCommand(
 export function handleFastCommand(
   arg: string,
   agent: AgentEntry,
-  ctx: Pick<WorkspaceCommandContext, "agentState" | "notifyAgentUpdated">,
+  ctx: Pick<WorkspaceCommandContext, "agentState" | "notifyAgentUpdated" | "globalFast">,
 ): string {
-  const model = agent.info.model;
-  const name = agent.info.name;
+  const { model, name } = agent.info;
+  const global = ctx.globalFast;
+  const current = Boolean(agent.session.getState().config.fast);
+  arg = arg.toLowerCase();
+  if (arg === "off" && global?.current()) {
+    global.set(null);
+    if (current) {
+      agent.session.setFastMode?.(false);
+      ctx.notifyAgentUpdated(agent);
+    }
+    return `Global fast mode is off. Local fast mode for **${name}** is off.`;
+  }
   if (!supportsFastMode(model) || !agent.session.setFastMode) {
     return `**${name}** (${model}) does not support fast mode.`;
   }
-  const current = Boolean(agent.session.getState().config.fast);
-  const want = arg === "" ? !current : arg.toLowerCase();
-  if (want !== true && want !== false && want !== "on" && want !== "off") {
-    return `Usage: \`/fast [on|off]\` — fast mode in this session for **${name}** is currently **${current ? "on" : "off"}**.`;
+  if (arg === "" && !current && global?.current()) {
+    return "Global fast mode is active. Use `/fast off` to disable it for all sessions or `/fast on` to keep this session fast.";
   }
-  const on = want === true || want === "on";
+  if (arg && arg !== "on" && arg !== "off") {
+    const duration = /^(\d+(?:\.\d+)?)(s|m|h|d)$/.exec(arg);
+    const units: Record<string, number> = { s: 1000, m: 60000, h: 3600000, d: 86400000 };
+    const now = Date.now();
+    const until = duration
+      ? now + Number(duration[1]) * units[duration[2]]
+      : arg === "reset"
+        ? global?.nextReset()
+        : undefined;
+    if (arg === "reset" && !until)
+      return "No current Codex quota reset is known. Refresh quota or use a duration such as `/fast 2h`.";
+    if (!global || !until || !Number.isSafeInteger(until) || until <= now || until > 8.64e15) {
+      return "Usage: `/fast [on|off]` or `/fast 2h` / `/fast reset` for all fast-capable sessions.";
+    }
+    global.set({ until, source: duration ? "duration" : "reset" });
+    return `Global fast mode is on for all supported sessions until **${new Date(until).toISOString()}**. Use \`/fast off\` to stop it.`;
+  }
+  const on = arg === "" ? !current : arg === "on";
   if (on === current) {
     return `Fast mode in this session for **${name}** is already **${on ? "on" : "off"}**.`;
   }
   agent.session.setFastMode(on);
   ctx.notifyAgentUpdated(agent);
+  if (!on && global?.current())
+    return `Local fast mode for **${name}** is off. Global fast mode is still active.`;
   const cost = on ? " Faster responses at higher usage." : "";
   return `Fast mode in this session for **${name}** turned **${on ? "on" : "off"}**.${cost} ${appliesWhen(agent, ctx.agentState(agent))}`;
 }
@@ -407,7 +451,7 @@ export const globalCommands: CommandInfo[] = [
   {
     name: "fast",
     description: "Toggle fast mode (quicker responses, higher usage)",
-    argumentHint: "[on|off]",
+    argumentHint: "[on|off|duration|reset]",
   },
   {
     name: "goal",

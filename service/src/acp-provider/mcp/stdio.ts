@@ -15,10 +15,9 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { randomUUID } from "node:crypto";
 import { request as httpRequest, type IncomingMessage } from "node:http";
-import { createInterface } from "node:readline";
 import { json } from "node:stream/consumers";
 import { PACKAGE_VERSION } from "../primitives/constants";
-import { resolveGatewayCall, transformToolsList } from "./gateway";
+import { isPruned, resolveGatewayCall, transformToolsList } from "./gateway";
 
 function bridgeTarget() {
   const token = process.env.YAAT_MCP_BRIDGE_TOKEN;
@@ -42,11 +41,24 @@ function bridgeTarget() {
   };
 }
 
+async function* eventLines(stream: IncomingMessage): AsyncGenerator<string> {
+  let partial = "";
+  let afterCR = false;
+  for await (const chunk of stream.setEncoding("utf8")) {
+    const text = String(chunk);
+    // CR terminates immediately, even if its optional LF arrives in another chunk.
+    const lines = (afterCR && text.startsWith("\n") ? text.slice(1) : text).split(/\r\n?|\n/u);
+    afterCR = text.endsWith("\r");
+    lines[0] = partial + lines[0];
+    partial = lines.pop()!;
+    yield* lines;
+  }
+}
+
 async function* readEvents(stream: IncomingMessage): AsyncGenerator<unknown> {
-  const lines = createInterface({ input: stream, crlfDelay: Infinity });
   let data: string[] = [];
   try {
-    for await (const line of lines) {
+    for await (const line of eventLines(stream)) {
       if (line === "") {
         if (data.length) {
           let message: unknown;
@@ -63,7 +75,6 @@ async function* readEvents(stream: IncomingMessage): AsyncGenerator<unknown> {
       }
     }
   } finally {
-    lines.close();
     stream.destroy();
   }
 }
@@ -71,7 +82,6 @@ async function* readEvents(stream: IncomingMessage): AsyncGenerator<unknown> {
 async function run(): Promise<void> {
   const target = bridgeTarget();
   const isSubagentChild = process.env.PI_SUBAGENT_CHILD === "1";
-  const shutdown = new AbortController();
   const server = new Server(
     { name: "pi-bridge", version: PACKAGE_VERSION },
     { capabilities: { tools: {} } },
@@ -107,15 +117,6 @@ async function run(): Promise<void> {
   ): Promise<unknown> {
     signal.throwIfAborted();
     const id = randomUUID();
-    const cancel = () => {
-      void post({ method: "notifications/cancelled", params: { requestId: id } }, shutdown.signal)
-        .then((response) => {
-          response.on("error", () => undefined);
-          response.resume();
-        })
-        .catch(() => undefined);
-    };
-    signal.addEventListener("abort", cancel, { once: true });
     const match = async (value: unknown) => {
       const message = JSONRPCMessageSchema.safeParse(value);
       if (!message.success) return undefined;
@@ -128,37 +129,33 @@ async function run(): Promise<void> {
       }
       return undefined;
     };
+    let response: IncomingMessage;
     try {
-      let response: IncomingMessage;
-      try {
-        response = await post({ id, method, params }, signal);
-      } catch (error) {
-        if (error instanceof McpError) throw error;
-        throw new McpError(-32000, "Pi MCP bridge request failed");
-      }
-      const status = response.statusCode ?? 0;
-      if (status < 200 || status >= 300) {
-        response.destroy();
-        throw new McpError(-32000, `Pi MCP bridge HTTP ${status}`);
-      }
-      const outcome = (reply: NonNullable<Awaited<ReturnType<typeof match>>>) => {
-        if ("error" in reply) throw Object.assign(new Error(reply.error.message), reply.error);
-        return reply.result;
-      };
-      const contentType = response.headers["content-type"]?.split(";", 1)[0].trim().toLowerCase();
-      if (contentType === "text/event-stream") {
-        for await (const event of readEvents(response)) {
-          const reply = await match(event);
-          if (reply) return outcome(reply);
-        }
-      } else {
-        const reply = await match(await json(response));
+      response = await post({ id, method, params }, signal);
+    } catch (error) {
+      if (error instanceof McpError) throw error;
+      throw new McpError(-32000, "Pi MCP bridge request failed");
+    }
+    const status = response.statusCode ?? 0;
+    if (status < 200 || status >= 300) {
+      response.destroy();
+      throw new McpError(-32000, `Pi MCP bridge HTTP ${status}`);
+    }
+    const outcome = (reply: NonNullable<Awaited<ReturnType<typeof match>>>) => {
+      if ("error" in reply) throw Object.assign(new Error(reply.error.message), reply.error);
+      return reply.result;
+    };
+    const contentType = response.headers["content-type"]?.split(";", 1)[0].trim().toLowerCase();
+    if (contentType === "text/event-stream") {
+      for await (const event of readEvents(response)) {
+        const reply = await match(event);
         if (reply) return outcome(reply);
       }
-      throw new McpError(-32000, "Pi MCP bridge returned no matching response");
-    } finally {
-      signal.removeEventListener("abort", cancel);
+    } else {
+      const reply = await match(await json(response));
+      if (reply) return outcome(reply);
     }
+    throw new McpError(-32000, "Pi MCP bridge returned no matching response");
   }
 
   async function listCatalog(params: Record<string, unknown>, signal: AbortSignal) {
@@ -174,6 +171,12 @@ async function run(): Promise<void> {
   });
   server.setRequestHandler(CallToolRequestSchema, async ({ params }, extra) => {
     if (!target) throw new McpError(-32000, "Pi MCP bridge is unbound");
+    if (isPruned(params.name, isSubagentChild)) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: `Unavailable tool: ${params.name}` }],
+      };
+    }
     if (params.name === "pi_panel_tool") {
       if (!folded) {
         const catalog = await listCatalog({}, extra.signal);
@@ -187,7 +190,6 @@ async function run(): Promise<void> {
     return CallToolResultSchema.parse(result);
   });
   const close = () => {
-    shutdown.abort();
     void server.close();
   };
   process.stdin.once("end", close);

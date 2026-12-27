@@ -437,6 +437,46 @@
     background: var(--bg-active);
   }
 }
+.command-target {
+  padding: 5px 9px;
+  font-size: var(--fs-meta);
+  color: var(--text-secondary);
+}
+.command-item:has(.command-fast-note) {
+  flex-wrap: wrap;
+  row-gap: 2px;
+}
+.command-fast-note {
+  flex-basis: 100%;
+  font-size: var(--fs-meta);
+  color: var(--warning);
+}
+.composer-fast {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 0 var(--composer-inset) 5px;
+  font-size: var(--fs-meta);
+}
+.composer-fast-actions {
+  display: flex;
+  gap: 6px;
+}
+.composer-fast-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: var(--glass-well);
+  backdrop-filter: var(--glass-filter);
+  color: var(--warning);
+  font-variant-numeric: tabular-nums;
+  &:hover:not(:disabled) {
+    background: var(--warning-soft);
+  }
+}
 .command-name {
   min-width: 0;
   overflow: hidden;

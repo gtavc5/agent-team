@@ -19,6 +19,15 @@ const compact: CommandInfo = {
   argumentHint: "[instructions]",
 };
 
+const hiddenExtensions = new Set([
+  "pi-subagents-bridge",
+  "prompt-workflow",
+  "quota",
+  "gemini-acp",
+  "antigravity-acp",
+  "yaat-reload",
+]);
+
 const levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
 function metadata(model: Model): PiAvailableModel {
@@ -58,6 +67,13 @@ export class PiCatalog {
   effort?: string;
   levels?: string[];
   commands: CommandInfo[] = [];
+
+  get displayCommands() {
+    return this.commands.filter(
+      ({ source, name }) =>
+        source !== "extension" || (!name.startsWith("subagents-") && !hiddenExtensions.has(name)),
+    );
+  }
 
   load(models: Model[], commands: Commands, agentDir: string, catalogOnly?: boolean) {
     const native = commands.map((c) => {

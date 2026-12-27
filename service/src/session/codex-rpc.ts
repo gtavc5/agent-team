@@ -1,6 +1,7 @@
 import { codexBinary } from "../config/codex-binary";
 import { spawn, type ChildProcessWithoutNullStreams } from "child_process";
-import * as readline from "readline";
+import { StringDecoder } from "node:string_decoder";
+import { parseJson } from "./lf-json";
 import { retireOnEof } from "./retire";
 import { explainSpawnError } from "./spawn-error";
 
@@ -49,6 +50,33 @@ export interface Transport {
   readonly pid?: number;
 }
 
+export function readAppServerMessages(
+  stdout: NodeJS.ReadableStream,
+  deliver: (msg: RpcMessage) => void,
+): void {
+  // Unlike Pi, Codex accepts a final unterminated row and recovers after malformed rows.
+  const utf8 = new StringDecoder("utf8");
+  let partial = "";
+  const dispatch = (line: string) => {
+    const message = parseJson<RpcMessage>(line);
+    if (message && typeof message === "object") deliver(message);
+  };
+  stdout.on("data", (chunk: Buffer) => {
+    const text = utf8.write(chunk);
+    let start = 0;
+    for (let lf = text.indexOf("\n"); lf !== -1; lf = text.indexOf("\n", start)) {
+      dispatch(partial + text.slice(start, lf));
+      partial = "";
+      start = lf + 1;
+    }
+    partial += text.slice(start);
+  });
+  stdout.once("end", () => {
+    partial += utf8.end();
+    if (partial) dispatch(partial);
+  });
+}
+
 export function spawnAppServer(opts: {
   cwd: string;
   args?: string[];
@@ -79,13 +107,7 @@ export function spawnAppServer(opts: {
   child.stderr.on("data", (d: Buffer) => {
     stderr = (stderr + d.toString()).slice(-2000);
   });
-  readline.createInterface({ input: child.stdout }).on("line", (line) => {
-    let msg: RpcMessage;
-    try {
-      msg = JSON.parse(line) as RpcMessage;
-    } catch {
-      return;
-    }
+  readAppServerMessages(child.stdout, (msg) => {
     for (const cb of listeners) cb(msg);
   });
   child.on("error", (e) => close(explainSpawnError(e, opts.cwd).message));

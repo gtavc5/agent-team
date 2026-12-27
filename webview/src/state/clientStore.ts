@@ -18,7 +18,7 @@ import {
 import { sameAgent } from "../../../shared/extension-ui";
 import type { QuotaState } from "../../../shared/quota";
 import type { UiDialogRequest as WireDialog } from "../../../shared/ui-dialog";
-import type { UiDialogIdentity } from "../../../shared/workspace-types";
+import type { GlobalFastState, UiDialogIdentity } from "../../../shared/workspace-types";
 import type {
   InitFrame,
   MessageDoneFrame,
@@ -51,6 +51,7 @@ export interface ClientState {
   codexAuth: CodexAuthState | null;
   recheckingCodexAuth: boolean;
   hosts: HostInfo[];
+  globalFast: GlobalFastState | null;
   globalCommands: CommandInfo[];
   commandsByAgent: CommandsByAgent;
   quota: QuotaState | null;
@@ -225,6 +226,7 @@ export class ClientStore {
     codexAuth: null,
     recheckingCodexAuth: false,
     hosts: [],
+    globalFast: null,
     globalCommands: [],
     commandsByAgent: {},
     quota: null,
@@ -893,6 +895,7 @@ export class ClientStore {
 
       case "system_status":
         this.commit({
+          globalFast: msg.globalFast ?? null,
           systemStatus: {
             osName: msg.osName,
             osArch: msg.osArch,
@@ -947,6 +950,7 @@ export class ClientStore {
       models: msg.models,
       codexAuth: msg.codexAuth ?? null,
       recheckingCodexAuth: false,
+      globalFast: msg.globalFast ?? null,
       globalCommands: msg.globalCommands ?? [],
       commandsByAgent: msg.commandsByAgent ?? {},
       extensionUi: {
@@ -1101,8 +1105,9 @@ export class ClientStore {
           m.id !== messageId
             ? m
             : keepRecord(m, {
-                ...withoutLiveTiming(m),
+                ...(status === "streaming" ? m : withoutLiveTiming(m)),
                 status,
+                ...(msg.fast !== undefined && { fast: msg.fast || undefined }),
                 content,
                 ...("queuedFor" in msg && {
                   queuedFor: msg.queuedFor ?? undefined,

@@ -10,6 +10,7 @@ export const childKey = ({ childId, workflowKey, runId }: Row, index: number) =>
 
 const names = z.array(z.string().min(1).max(256)).max(2048);
 export const readySchema = z.object({
+  instanceId: z.uuid().optional(),
   ownerToolNames: names,
   requiredExtensionsRegistered: z.boolean(),
   subagentsSessionId: z.string().nullable(),

@@ -223,6 +223,15 @@ export default function piExtension(pi: ExtensionAPI) {
   // Do not open a panel connection if a detached child loads this via ambient settings.
   if (!port || !token || env.PI_SUBAGENT_CHILD) return;
 
+  // Only a command context exposes reload. Keep the instance ID across socket
+  // reconnects, but not across Pi's replacement of the extension runner.
+  const instanceId = randomUUID();
+  pi.registerCommand("yaat-reload", {
+    handler: async (args, ctx) => {
+      if (args === instanceId && ctx.isIdle()) await ctx.reload();
+    },
+  });
+
   const unregister = registerContinuity(pi, async ({ keys, task, signal: cancel }) => {
     if (!peer || !connected) throw new Error("Panel connection unavailable");
     return (await peer.request(
@@ -464,6 +473,7 @@ export default function piExtension(pi: ExtensionAPI) {
     }
 
     const report: Wire.PanelReadyReport = {
+      instanceId,
       subagentsSessionId,
       ownerToolNames: [],
       requiredExtensionsRegistered: !!required,

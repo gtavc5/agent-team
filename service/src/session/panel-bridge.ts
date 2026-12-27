@@ -26,7 +26,7 @@ type Route = PanelSessionRegistration & {
   abort: AbortController;
   bus: EventEmitter;
   peer?: PanelSocket;
-  ready?: PanelReadyReport;
+  ready?: { peer: PanelSocket; report: PanelReadyReport };
 };
 
 // Native Codex quota uses its own app-server RPC; reject `native-*` snapshots over the Pi bridge.
@@ -93,7 +93,37 @@ export class PanelBridge {
   async waitForReady(token: string, ms: number): Promise<PanelReadyReport> {
     const route = this.require(token);
     const signal = AbortSignal.any([route.abort.signal, AbortSignal.timeout(ms)]);
-    return route.ready ?? ((await once(route.bus, "ready", { signal }))[0] as PanelReadyReport);
+    if (route.ready && route.ready.peer === route.peer) return route.ready.report;
+    return (await once(route.bus, "ready", { signal }))[0] as PanelReadyReport;
+  }
+
+  async reload(token: string, ms: number, request: (instanceId: string) => Promise<void>) {
+    const route = this.require(token);
+    const previous = route.ready;
+    if (!previous?.report.instanceId || previous.peer !== route.peer)
+      throw Error("Pi reload is unavailable");
+    const signal = AbortSignal.any([route.abort.signal, AbortSignal.timeout(ms)]);
+    // A toolset update reannounces readiness; a transport reconnect even replaces
+    // the socket. Only a new extension instance on a new peer proves reload.
+    const replacement = async () => {
+      for (;;) {
+        await once(route.bus, "ready", { signal });
+        const next = route.ready;
+        if (
+          next?.report.instanceId &&
+          next.peer === route.peer &&
+          next.peer !== previous.peer &&
+          next.report.instanceId !== previous.report.instanceId
+        )
+          return next;
+      }
+    };
+    const [{ peer, report }] = await Promise.all([
+      replacement(),
+      request(previous.report.instanceId),
+    ]);
+    peer.signal.throwIfAborted();
+    return { report, signal: peer.signal };
   }
 
   async request(token: string, control: PanelRequest, ms = 3000): Promise<unknown> {
@@ -161,7 +191,7 @@ export class PanelBridge {
             })
             .finally(() => calls.delete(op.id));
         } else if (op.kind === "reply") peer.resolve(op);
-        else if (op.kind !== "auth") void this.notify(route, op).catch(() => undefined);
+        else if (op.kind !== "auth") void this.notify(route, peer, op).catch(() => undefined);
         else peer.close();
       },
       () => peer.close(!route),
@@ -202,10 +232,12 @@ export class PanelBridge {
 
   private async notify(
     route: Route,
+    peer: PanelSocket,
     op: Extract<PanelOp, { kind: "ready" | "quota" | "jobs_changed" }>,
   ) {
     if (op.kind === "ready") {
-      const ready = (route.ready = readySchema.parse(op.report));
+      const ready = readySchema.parse(op.report);
+      route.ready = { peer, report: ready };
       route.onTools?.(ready.ownerToolNames);
       route.bus.emit("ready", ready);
     } else if (op.kind === "quota")

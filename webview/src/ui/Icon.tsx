@@ -35,6 +35,7 @@ export const ICONS = {
   input: "M2 3h12v10H2zM5 6l2 2-2 2m4 0h2",
   diamond: "M8 4l4 4-4 4-4-4z",
   info: "M13.5 8a5.5 5.5 0 1 1-11 0 5.5 5.5 0 0 1 11 0ZM8 7v4M8 5h.01",
+  bolt: "M9 1 3 9h4l-1 6 7-9H9z",
   sparkles: "M6.5 3Q7.5 8 12 8.5Q7.5 9 6.5 14Q5.5 9 1 8.5Q5.5 8 6.5 3ZM12 1.5v4m-2-2h4",
   compact: "M3 2l5 4 5-4M3 14l5-4 5 4",
   alert: "M13.5 8a5.5 5.5 0 1 1-11 0 5.5 5.5 0 0 1 11 0ZM8 5v3.5m0 2.5h.01",

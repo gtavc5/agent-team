@@ -14,6 +14,7 @@ import type {
   CommandsByAgent,
   DiagnosticIssue,
   GitInfo,
+  GlobalFastState,
   HostInfo,
   IssueModules,
   MessageAttachment,
@@ -244,6 +245,7 @@ export interface MessageDoneFrame {
   aside?: WireMessage["aside"];
   context?: ContextUsage | null;
   effort?: string;
+  fast?: boolean;
   thinking?: ThinkingStats;
   interrupted?: boolean;
 }
@@ -256,6 +258,7 @@ export interface InitFrame {
   asides?: WireWorkspaceInfo[];
   models: ModelOption[];
   codexAuth?: CodexAuthState | null;
+  globalFast?: GlobalFastState | null;
   globalCommands?: CommandInfo[];
   commandsByAgent?: CommandsByAgent;
   extensionUi?: ExtensionUiSnapshot[];

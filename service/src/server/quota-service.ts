@@ -5,6 +5,7 @@ import {
   type GeminiPool,
 } from "../quota/gemini-pools";
 import { backendForModel } from "../config/presets";
+import { QUOTA_STALE_AFTER } from "../../../shared/quota";
 import { QuotaMonitor, type QuotaRefreshOptions } from "../quota/monitor";
 import { oauthAdapters, type OAuthQuotaContext } from "../quota/oauth";
 import { QuotaAdapterRegistry } from "../quota/registry";
@@ -132,6 +133,25 @@ export class ServerQuotaService {
     return this.monitor.state().rows.some((row) => row.provider === parsed.data)
       ? parsed.data
       : undefined;
+  }
+
+  nextCodexReset(): number | undefined {
+    const now = Date.now();
+    let next: number | undefined;
+    // The monitor retains failed observations and separate limit IDs (e.g. other model pools).
+    for (const row of this.monitor.state().rows) {
+      if (
+        row.provider !== NATIVE_CODEX ||
+        !/^codex$/i.test(row.name) ||
+        row.availability !== "available" ||
+        now - row.observedAt >= QUOTA_STALE_AFTER
+      )
+        continue;
+      for (const { resetsAt } of row.windows) {
+        if (resetsAt && resetsAt > now && (next === undefined || resetsAt < next)) next = resetsAt;
+      }
+    }
+    return next;
   }
 
   onCodexQuotaChanged(wasQuotaConfigured: boolean, notify: boolean): void {

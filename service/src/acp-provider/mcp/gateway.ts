@@ -256,6 +256,10 @@ function buildPanelGatewayTool(foldedTools: Tool[]): Tool {
   };
 }
 
+export function isPruned(name: string, isSubagentChild: boolean): boolean {
+  return PRUNED_ALWAYS.has(name) || (!isSubagentChild && PRUNED_NON_SUBAGENT.has(name));
+}
+
 export function transformToolsList(
   tools: Tool[],
   isSubagentChild: boolean,
@@ -268,9 +272,7 @@ export function transformToolsList(
   const eager: Tool[] = [];
   const folded = new Map<string, Tool>();
   for (const tool of tools) {
-    if (PRUNED_ALWAYS.has(tool.name) || (!isSubagentChild && PRUNED_NON_SUBAGENT.has(tool.name))) {
-      continue;
-    }
+    if (isPruned(tool.name, isSubagentChild)) continue;
     if (foldedNames.has(tool.name)) folded.set(tool.name, tool);
     else eager.push(tool);
   }

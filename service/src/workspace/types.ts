@@ -251,6 +251,7 @@ export type ContextCache =
 
 export interface AgentLiveState {
   currentMsg: Message | null;
+  turnFast?: boolean;
   // Abort reason active while `session.abort()` runs: a backend may emit its
   // interrupted result synchronously from abort(), before finalizeAbort.
   abortingBy?: "user" | "restart" | "lead";

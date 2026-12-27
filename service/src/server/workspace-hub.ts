@@ -34,7 +34,7 @@ import type {
 } from "../workspace/types";
 import { originLabel, Workspace, type WorkspaceCallbacks } from "../workspace/workspace";
 import type { AsideHub } from "./aside-hub";
-import { globalCommands } from "../workspace/commands";
+import { globalCommands, type GlobalFastControl } from "../workspace/commands";
 import { DEPLOY_RETRY } from "./deploy-control";
 import { piSessionConfig, type ModelCatalog, type ModelDiscoverySnapshot } from "./model-discovery";
 import type { ServerQuotaService } from "./quota-service";
@@ -59,6 +59,7 @@ export interface WorkspaceHubDeps {
   cues: PushCues;
   wsHub: WsClientHub;
   quotaService: ServerQuotaService;
+  globalFast: GlobalFastControl;
   retries: RateLimitRetryScheduler;
   projects: () => ProjectManager;
   dispatchAllowed: () => boolean;
@@ -111,6 +112,7 @@ export class WorkspaceHub {
       asides: [...registry.asides()].map((w) => this.listInfo(w)),
       models: this.deps.catalog.models,
       codexAuth: this.deps.catalog.auth,
+      globalFast: this.deps.globalFast.current(),
       globalCommands,
       commandsByAgent,
       extensionUi: allWorkspaces.flatMap((w) => w.getExtensionUi()),
@@ -689,6 +691,7 @@ export class WorkspaceHub {
     );
     return {
       ...transcriptCallbacks,
+      globalFast: this.deps.globalFast,
       onMessageDone: (...args) => {
         transcriptCallbacks.onMessageDone(...args);
         const aside = this.deps.registry.aside(args[0]);

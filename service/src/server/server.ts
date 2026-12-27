@@ -1,5 +1,6 @@
 import { writeDailyWorkspaceBackup } from "../storage/workspace-backup";
 import type { ServerWsMessage } from "../../../shared/ws-protocol";
+import type { GlobalFastState } from "../../../shared/workspace-types";
 import { once } from "node:events";
 import { spawn } from "child_process";
 import * as fs from "fs";
@@ -90,6 +91,7 @@ export class Server {
   private readonly asideHub: AsideHub;
   private readonly wsRouter: WsMessageRouter;
   private system = new SystemMonitor();
+  private globalFast: GlobalFastState | null = null;
   private git: GitScanner<Workspace>;
   private projects: ProjectManager;
   private readonly residency: HistoryResidency;
@@ -187,7 +189,17 @@ export class Server {
       isClosing: () => this.closing,
       hasClients: () => this.wsHub.size > 0,
       piHomeDir: layout.piHomeDir,
-      broadcastQuota: (quota) => this.wsHub.broadcastUI({ type: "quota_snapshot", quota }),
+      broadcastQuota: (quota) => {
+        this.wsHub.broadcastUI({ type: "quota_snapshot", quota });
+        // A sparse quota sample may have omitted the nearer window. Never extend a deadline.
+        if (this.globalFast?.source === "reset") {
+          const until = this.quotaService.nextCodexReset();
+          if (until && until < this.globalFast.until) {
+            this.globalFast = { source: "reset", until };
+            this.broadcastSystemStatus();
+          }
+        }
+      },
     });
     this.quota = this.quotaService.monitor;
     this.apfsCompressor = new ApfsPiSessionCompressor(baseDir);
@@ -226,6 +238,14 @@ export class Server {
       asideHub: () => this.asideHub,
       config: () => this.config,
       hostRegistry: this.hostRegistry,
+      globalFast: {
+        current: () => this.currentGlobalFast(),
+        nextReset: () => this.quotaService.nextCodexReset(),
+        set: (state) => {
+          this.globalFast = state;
+          this.broadcastSystemStatus();
+        },
+      },
       residency: this.residency,
       transcript: this.transcript,
       schedules: this.schedules,
@@ -499,8 +519,18 @@ export class Server {
     return registry;
   }
 
+  // Check at use, not on a timer: queued turns may cross the deadline while opening a thread.
+  private currentGlobalFast(): GlobalFastState | null {
+    if (this.globalFast && Date.now() >= this.globalFast.until) this.globalFast = null;
+    return this.globalFast;
+  }
+
   private getSystemStatus(): Extract<ServerWsMessage, { type: "system_status" }> {
-    return { type: "system_status", ...this.system.snapshot() };
+    return {
+      type: "system_status",
+      ...this.system.snapshot(),
+      globalFast: this.currentGlobalFast(),
+    };
   }
 
   private broadcastSystemStatus(): void {

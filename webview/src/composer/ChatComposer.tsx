@@ -28,6 +28,7 @@ import {
   useServerSelector,
 } from "../state/serverContext";
 import { exitPopup } from "../ui/useExitMotion";
+import { formatDuration } from "../ui/format";
 import { Icon } from "../ui/Icon";
 import { subscribeBoxCapture } from "../ui/selectionOverlay";
 import { AttachmentChip } from "../ui/AttachmentChip";
@@ -73,6 +74,46 @@ const SCHEDULE_COMMAND: CommandInfo = {
   argumentHint: "",
   source: "panel",
 };
+
+function FastPill({
+  until,
+  local,
+  disabled,
+  onClick,
+  children,
+}: {
+  until: number;
+  local: boolean;
+  disabled: boolean;
+  onClick: () => void;
+  children: ReactNode;
+}) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (now >= until) return;
+    const timer = setTimeout(() => setNow(Date.now()), Math.min(1000, until - now));
+    return () => clearTimeout(timer);
+  }, [until, now]);
+  if (now >= until) return null;
+  return (
+    <div className="composer-fast">
+      <button
+        type="button"
+        className="composer-fast-pill"
+        disabled={disabled}
+        title={
+          local
+            ? "Global Fast active · Toggle local Fast"
+            : "Global Fast active · Turn off for all sessions…"
+        }
+        onClick={onClick}
+      >
+        <Icon name="bolt" /> Fast · {formatDuration(Math.ceil((until - now) / 1000) * 1000)}
+      </button>
+      {children}
+    </div>
+  );
+}
 
 function chooseSuggestion<T extends { name: string }>(
   event: KeyboardEvent,
@@ -229,7 +270,12 @@ export const ChatComposer = memo(function ChatComposer({
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const [mentionIdx, setMentionIdx] = useState(0);
   const [asideInviting, setAsideInviting] = useState(false);
-  const [cmdQuery, setCmdQuery] = useState<string | null>(null);
+  const [showCommands, setShowCommands] = useState(false);
+  const [confirmFast, setConfirmFast] = useState<{
+    agentId: string;
+    until: number;
+    commandDraft?: string;
+  } | null>(null);
   const [cmdIdx, setCmdIdx] = useState(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const filePickerTarget = useRef<ComposerDraftTarget | null>(null);
@@ -238,7 +284,8 @@ export const ChatComposer = memo(function ChatComposer({
 
   const dismissSuggestions = useCallback(() => {
     setMentionQuery(null);
-    setCmdQuery(null);
+    setShowCommands(false);
+    setConfirmFast(null);
   }, []);
   useEffect(() => {
     dismissSuggestionsRef.current = dismissSuggestions;
@@ -364,21 +411,68 @@ export const ChatComposer = memo(function ChatComposer({
         ({ status }) => status === "scheduled" || status === "due_waiting" || status === "missed",
       )
     : undefined;
-  const composerCommands = inAsideScope
-    ? []
-    : scheduleAvailable
-      ? [...commands.filter((command) => command.name !== SCHEDULE_COMMAND.name), SCHEDULE_COMMAND]
-      : commands;
-  const filteredCmds = composerCommands.filter((c) => {
-    if (cmdQuery === null) return false;
-    if (cmdQuery === "") return true;
-    return c.name.toLowerCase().startsWith(cmdQuery.toLowerCase());
-  });
+  const model = useServerSelector((s) => s.models.find((m) => m.id === targetAgent?.model));
+  const backend = targetAgent?.backend ?? model?.backend;
+  const globalUntil = useServerSelector((s) => s.globalFast?.until);
+  const fastUntil = !inAsideScope && globalUntil && globalUntil > Date.now() ? globalUntil : null;
+  const globalOnly = !!fastUntil && !targetAgent?.fast;
+  const leading = mentioned[0];
+  const commandText =
+    leading && !text.slice(0, leading.start).trim() && leading.end <= text.length
+      ? text.slice(leading.end).trimStart()
+      : text.trimStart();
+  const cmdQuery =
+    showCommands && !inAsideScope ? (/^\/([\w:-]*)$/.exec(commandText)?.[1] ?? null) : null;
+  const filteredCmds: CommandInfo[] = [];
+  if (cmdQuery !== null && targetAgent) {
+    const seen = new Set<string>();
+    const add = (cmd: CommandInfo) => {
+      if (!cmd.name.toLowerCase().startsWith(cmdQuery.toLowerCase()) || seen.has(cmd.name)) return;
+      if (
+        cmd.name === "effort" &&
+        (targetAgent.effortLevels ?? model?.effortLevels ?? []).length <= 1
+      )
+        return;
+      if (cmd.name === "fast" && !(targetAgent.supportsFast ?? model?.fastTier)) return;
+      if (cmd.name === "goal" && backend !== "codex") return;
+      if (cmd.name === "reload" && backend !== "pi") return;
+      if (cmd.name === "schedule" && !scheduleAvailable) return;
+      seen.add(cmd.name);
+      filteredCmds.push(cmd);
+    };
+    for (const cmd of commands) if (cmd.source === "panel") add(cmd);
+    add(SCHEDULE_COMMAND);
+    if (backend)
+      add({
+        name: "compact",
+        description: "Compact conversation context",
+        argumentHint: backend === "pi" ? "[instructions]" : "",
+      });
+    if (backend === "pi")
+      add({ name: "reload", description: "Reload Pi settings and extensions", argumentHint: "" });
+    for (const cmd of commands) if (cmd.source !== "panel") add(cmd);
+  }
+
+  const sendFast = async (command: "/fast" | "/fast off", commandDraft?: string) => {
+    if (!targetAgent || !fastUntil || Date.now() >= fastUntil) return;
+    dismissSuggestions();
+    const outcome = await client.sendMessage(workspace.id, command, targetAgent.id);
+    if (commandDraft && (outcome === "accepted" || outcome === "unknown")) {
+      draftStore.clearTextIfMatches(workspace.id, commandDraft);
+    }
+  };
+  const requestFast = (commandDraft?: string) => {
+    if (!targetAgent || !fastUntil) return;
+    if (globalOnly) {
+      dismissSuggestions();
+      setConfirmFast({ agentId: targetAgent.id, until: fastUntil, commandDraft });
+    } else void sendFast("/fast");
+  };
 
   const openSchedule = (source: "command" | "button") => {
     if (!draftTarget || !scheduleAvailable || !targetAgent) return false;
     const raw = textareaRef.current?.value ?? "";
-    const trimmed = raw.trim();
+    const trimmed = commandText.trim();
     if (source === "command") {
       // Clear only the /schedule command text when triggered as a slash command.
       replaceComposerText(draftTarget, "");
@@ -390,22 +484,30 @@ export const ChatComposer = memo(function ChatComposer({
       /^\/schedule(?:\s|$)/i.test(trimmed) || (cmdQuery !== null && /^\/[\w-]*$/.test(trimmed));
     dismissSuggestions();
     const draft =
-      trimmed.length > 0 && !isCommandText ? { initialText: raw, sourceDraft: raw } : undefined;
+      raw.trim().length > 0 && !isCommandText ? { initialText: raw, sourceDraft: raw } : undefined;
     onOpenSchedule(workspace.id, targetAgent.id, draft);
     return true;
   };
 
   const applyCommand = (cmdName: string) => {
     if (cmdName === SCHEDULE_COMMAND.name && openSchedule("command")) return;
-    if (draftTarget) replaceComposerText(draftTarget, `/${cmdName} `);
+    if (draftTarget)
+      replaceComposerText(
+        draftTarget,
+        `${text.slice(0, text.length - commandText.length)}/${cmdName} `,
+      );
   };
 
   const sendFromComposer = () => {
+    if (fastUntil && Date.now() < fastUntil && globalOnly && commandText.trim() === "/fast") {
+      requestFast(text);
+      return;
+    }
     if (
       !annotations.length &&
       !note &&
       !attachments.length &&
-      textareaRef.current?.value.trim() === `/${SCHEDULE_COMMAND.name}` &&
+      commandText.trim() === `/${SCHEDULE_COMMAND.name}` &&
       openSchedule("command")
     )
       return;
@@ -444,14 +546,25 @@ export const ChatComposer = memo(function ChatComposer({
 
   const handleKeyDown = (e: KeyboardEvent) => {
     if (isImeKeyEvent(e, composingRef.current, compositionEndTsRef.current)) return;
+    if (e.key === "Escape" && confirmFast) {
+      setConfirmFast(null);
+      e.preventDefault();
+      return;
+    }
     if (
+      !(
+        e.key === "Enter" &&
+        !e.shiftKey &&
+        cmdQuery === "fast" &&
+        filteredCmds[cmdIdx]?.name === "fast"
+      ) &&
       chooseSuggestion(
         e,
         filteredCmds,
         cmdIdx,
         setCmdIdx,
         (cmd) => applyCommand(cmd.name),
-        () => setCmdQuery(null),
+        () => setShowCommands(false),
       )
     )
       return;
@@ -502,13 +615,9 @@ export const ChatComposer = memo(function ChatComposer({
       setMentionQuery(null);
     }
 
-    const cmdMatch = !inAsideScope ? val.match(/^\/([\w-]*)$/) : null;
-    if (cmdMatch) {
-      setCmdQuery(cmdMatch[1]);
-      setCmdIdx(0);
-    } else {
-      setCmdQuery(null);
-    }
+    setConfirmFast(null);
+    setShowCommands(!inAsideScope);
+    setCmdIdx(0);
   };
 
   const isBundledQuote = !!quotedMsg?.aside && (!inAsideScope || quotedMsg.sources.length > 1);
@@ -620,9 +729,13 @@ export const ChatComposer = memo(function ChatComposer({
         })()}
       {cmdQuery !== null && filteredCmds.length > 0 && (
         <div ref={exitPopup} className="command-popup" role="listbox" aria-label="Commands">
+          <div className="command-target clip">
+            {targetAgent?.name}
+            {backend && ` · ${backend === "pi" ? "Pi" : "Codex"}`}
+          </div>
           {filteredCmds.map((cmd, i) => (
             <div
-              key={`${cmd.source ?? "unknown"}:${cmd.name}:${i}`}
+              key={cmd.name}
               role="option"
               aria-selected={i === cmdIdx}
               className={`command-item ${i === cmdIdx ? "active" : ""}`}
@@ -635,6 +748,11 @@ export const ChatComposer = memo(function ChatComposer({
               )}
               {cmd.argumentHint && <span className="command-hint">{cmd.argumentHint}</span>}
               <span className="command-desc">{cmd.description}</span>
+              {cmd.name === "fast" && (
+                <span className="command-fast-note">
+                  All sessions: /fast 8h for a duration, or /fast reset until quota reset.
+                </span>
+              )}
             </div>
           ))}
         </div>
@@ -684,6 +802,33 @@ export const ChatComposer = memo(function ChatComposer({
             </div>
           ))}
         </div>
+      )}
+      {fastUntil && targetAgent && (
+        <FastPill
+          key={fastUntil}
+          until={fastUntil}
+          local={!!targetAgent.fast}
+          disabled={!connected || projectSealed || sending || uploading}
+          onClick={() => requestFast()}
+        >
+          {globalOnly &&
+            confirmFast?.until === fastUntil &&
+            confirmFast.agentId === targetAgent.id && (
+              <span className="composer-fast-actions">
+                <button
+                  type="button"
+                  className="btn-inline"
+                  disabled={!connected || projectSealed || sending || uploading}
+                  onClick={() => void sendFast("/fast off", confirmFast.commandDraft)}
+                >
+                  Turn off for all sessions
+                </button>
+                <button type="button" className="btn-inline" onClick={() => setConfirmFast(null)}>
+                  Cancel
+                </button>
+              </span>
+            )}
+        </FastPill>
       )}
       {draftTarget && attachments.length > 0 && (
         <div className="image-preview-strip">

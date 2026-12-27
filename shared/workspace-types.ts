@@ -190,6 +190,7 @@ export interface AgentRuntimeFields {
   effectiveEffort?: string;
   // The levels /effort takes for its model.
   effortLevels: string[];
+  supportsFast?: boolean;
   fast: boolean;
   // Codex goal objective in force, if one was set with /goal.
   goal: string | null;
@@ -391,7 +392,13 @@ export interface CommandInfo {
 
 export type CommandsByAgent = Record<string, Record<string, CommandInfo[]>>;
 
+export interface GlobalFastState {
+  until: number;
+  source: "duration" | "reset";
+}
+
 export interface SystemStatus {
+  globalFast?: GlobalFastState | null;
   osName: string;
   osArch: string;
   cpuModel: string;
