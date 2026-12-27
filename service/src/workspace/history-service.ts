@@ -28,6 +28,26 @@ export interface NamedSession {
   name: string;
 }
 
+export interface HistoryWorkerMemoryStats {
+  active: boolean;
+  mode: "worker" | "inline" | "idle";
+  timedOut?: boolean;
+  memory?: {
+    rss: number;
+    heapTotal: number;
+    heapUsed: number;
+    external: number;
+    arrayBuffers: number;
+  };
+  v8?: {
+    totalHeapSize: number;
+    usedHeapSize: number;
+    heapSizeLimit: number;
+    mallocedMemory: number;
+    externalMemory: number;
+  };
+}
+
 // The search index, run in a worker thread (history-worker.js beside the
 // server bundle) so neither indexing nor a slow query holds up the server.
 // Without the bundle (tests, scripts) it runs in this thread.
@@ -191,6 +211,29 @@ export class HistoryService {
           maxRows,
         }),
       );
+    });
+  }
+
+  async memoryUsage(timeoutMs = 2000): Promise<HistoryWorkerMemoryStats> {
+    // Never spawn the search worker solely to report diagnostics.
+    const worker = this.worker;
+    if (!worker) return { active: false, mode: this.local ? "inline" : "idle" };
+    const id = ++this.nextId;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.waiting.delete(id);
+        resolve({ active: true, mode: "worker", timedOut: true });
+      }, timeoutMs);
+      timer.unref();
+      this.waiting.set(id, {
+        resolve: (value) => {
+          const stats = value as Pick<HistoryWorkerMemoryStats, "memory" | "v8">;
+          resolve({ active: true, mode: "worker", ...stats });
+        },
+        reject: () => resolve({ active: false, mode: "idle" }),
+        timer,
+      });
+      worker.postMessage({ id, control: "memory" });
     });
   }
 

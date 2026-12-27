@@ -39,6 +39,12 @@ import { Auth, isLoopbackHost } from "./auth";
 import { AsideHub } from "./aside-hub";
 import { DeployControl, type DeployTarget } from "./deploy-control";
 import { serviceReport } from "./diagnostics";
+import {
+  appendMemorySample,
+  collectMemoryDiagnostics,
+  toMemorySample,
+  type MemorySampleReason,
+} from "./memory-diagnostics";
 import { HttpHandler } from "./http";
 import { Previews } from "./http/previews";
 import { json } from "./http/response";
@@ -86,6 +92,7 @@ export class Server {
   private statusTimer: ReturnType<typeof setInterval> | null = null;
   private branchTimer: ReturnType<typeof setInterval> | null = null;
   private archiveTimer: ReturnType<typeof setInterval> | null = null;
+  private memorySamplePending: Promise<void> = Promise.resolve();
   private readonly catalog: ModelCatalog;
   private workspaceStateLoaded = false;
   private ccpaProxy?: CcpaProxy;
@@ -392,6 +399,7 @@ export class Server {
           if (probes.length) details.probes = probes;
           return details;
         },
+        (top) => this.collectMemory(top),
       );
 
     this.http = new HttpHandler({
@@ -416,6 +424,7 @@ export class Server {
           process.platform,
           this.browserBridge.diagnosticsSummary(),
         ),
+      memoryDiagnostics: (top) => this.collectMemory(top),
       browserBridge: this.browserBridge,
       telemetry: this.telemetry,
       push: this.push,
@@ -528,6 +537,7 @@ export class Server {
       if (!this.recoveryReady || this.closing) return;
       this.backup();
       this.sweepArchives();
+      this.recordMemorySample("hourly");
     }, 3600_000);
 
     this.listening = restoring.then(async () => {
@@ -562,7 +572,10 @@ export class Server {
     void this.git.scan();
     await restoring;
 
-    if (!this.closing) this.sweepArchives();
+    if (!this.closing) {
+      this.sweepArchives();
+      this.recordMemorySample("startup");
+    }
   }
 
   private get dispatchAllowed(): boolean {
@@ -637,6 +650,30 @@ export class Server {
 
   private isProjectSealed(w: Workspace): boolean {
     return this.workspaceHub.isProjectSealed(w);
+  }
+
+  private collectMemory(top?: number) {
+    return collectMemoryDiagnostics(
+      {
+        registry: this.registry,
+        residency: this.residency,
+        wsHub: this.wsHub,
+        baseDir: this.baseDir,
+      },
+      top,
+    );
+  }
+
+  private recordMemorySample(reason: MemorySampleReason): void {
+    const run = async () => {
+      if (this.closing) return;
+      const report = await this.collectMemory(5);
+      if (this.closing) return;
+      appendMemorySample(this.baseDir, toMemorySample(report, reason));
+    };
+    this.memorySamplePending = this.memorySamplePending
+      .then(run)
+      .catch((error: unknown) => console.error(`[memory-diag] ${reason} sample failed:`, error));
   }
 
   private sweepArchives(): void {
@@ -889,6 +926,7 @@ export class Server {
     if (this.branchTimer) clearInterval(this.branchTimer);
     await this.git.pending; // git retains its Windows cwd until the scan process exits.
     if (this.archiveTimer) clearInterval(this.archiveTimer);
+    await this.memorySamplePending;
     const allWorkspaces = this.registry.all();
     for (const ws of allWorkspaces) {
       try {

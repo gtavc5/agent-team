@@ -31,6 +31,11 @@ export function historyOf(baseDir: string): HistoryDb {
   return histories.get(file)!;
 }
 
+export function historyCacheStats(baseDir: string): { sessions: number; entries: number } {
+  const file = diskSpelling(historyFile(baseDir));
+  return histories.get(file)?.cacheStats() ?? { sessions: 0, entries: 0 };
+}
+
 export function closeHistory(baseDir: string): void {
   const file = diskSpelling(historyFile(baseDir));
   histories.get(file)?.close();

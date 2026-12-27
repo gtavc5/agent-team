@@ -121,6 +121,7 @@ export function yaatLayout(instanceDir: string) {
     workspaceMetadataFile: (id: string) => path.join(workspaceCacheDir, `${id}.json`),
     backupsDir: path.join(root, "backups"),
     logsDir,
+    memoryLogFile: path.join(logsDir, "memory-footprint.jsonl"),
     piSessionsDir,
     piSessionDir: (id: string) => path.join(piSessionsDir, id),
     proxyMetricsFile: path.join(logsDir, "ccpa-proxy-metrics.jsonl"),

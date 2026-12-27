@@ -135,6 +135,21 @@ describe("the history index in its worker thread", () => {
     expect(worker()).not.toBe(first);
   });
 
+  it("reports worker memory without spawning an idle worker", async () => {
+    const { threaded, worker } = setup();
+    expect(await threaded.memoryUsage()).toEqual({ active: false, mode: "idle" });
+    expect(worker()).toBeNull();
+
+    await threaded.search({ terms: ["zebra"], limit: 1 });
+    expect(worker()).not.toBeNull();
+
+    const stats = await threaded.memoryUsage();
+    expect(stats.active).toBe(true);
+    expect(stats.mode).toBe("worker");
+    expect(stats.memory?.heapUsed).toBeGreaterThan(0);
+    expect(stats.v8?.usedHeapSize).toBeGreaterThan(0);
+  });
+
   it("fails what is pending when closed", async () => {
     const { threaded } = await withStartedWorker();
     const pending = threaded.search({ terms: ["zebra"], limit: 1 });

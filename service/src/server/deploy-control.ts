@@ -51,6 +51,7 @@ export class DeployControl {
     private readonly leaseMs = 20_000,
     private readonly blockingWorkspaces?: () => BlockingWorkspace[],
     private readonly blockerDetails?: () => BlockerDetails,
+    private readonly memory?: (top?: number) => Promise<unknown>,
   ) {}
 
   get sealed(): boolean {
@@ -97,7 +98,19 @@ export class DeployControl {
     };
   }
 
-  async request(msg: Record<string, unknown>) {
+  request(msg: { cmd: "memory"; top?: number }): Promise<unknown>;
+  request(msg: Record<string, unknown>): Promise<ReturnType<DeployControl["status"]>>;
+  async request(msg: Record<string, unknown>): Promise<unknown> {
+    if (msg.cmd === "memory") {
+      if (!this.memory) throw new Error("Unavailable command");
+      const rawTop = msg.top;
+      if (
+        rawTop !== undefined &&
+        (typeof rawTop !== "number" || !Number.isInteger(rawTop) || rawTop < 1 || rawTop > 100)
+      )
+        throw new Error("Invalid top value");
+      return this.memory(rawTop);
+    }
     const state = this.status();
     if (msg.cmd === "status") {
       // A sealed dependency install can outlast the crash-recovery lease.

@@ -31,6 +31,10 @@ export class HistoryResidency {
 
   readonly searchIndex: HistoryService;
 
+  get pendingSaveCount(): number {
+    return this.timers.size;
+  }
+
   constructor(
     private readonly baseDir: string,
     private readonly lookup: WorkspaceLookup,
