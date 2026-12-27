@@ -1,5 +1,6 @@
 import type { Provider } from "@earendil-works/pi-ai";
 
+import type { AcpSessionStore } from "./acp/session-store";
 import { loadConfig } from "./primitives/config";
 import { PACKAGE_VERSION } from "./primitives/constants";
 import { createAntigravityProvider } from "./provider";
@@ -18,13 +19,14 @@ const slots = globalThis as unknown as Record<symbol, SharedRuntime | undefined>
 
 export function acquireSharedRuntime(
   connectionFactory?: AntigravityConnectionFactory,
+  sessionStore?: AcpSessionStore,
 ): SharedRuntime {
   let shared = slots[KEY];
   if (shared?.version !== PACKAGE_VERSION) {
     // A different package version never shares; an unreferenced old stack would otherwise leak.
     if (shared && shared.refs === 0) void shared.runtime.close();
     const config = loadConfig();
-    const runtime = new AntigravityRuntime(connectionFactory, config.permissions, undefined, {
+    const runtime = new AntigravityRuntime(connectionFactory, config.permissions, sessionStore, {
       toolActivityMode: config.toolActivity,
     });
     shared = {

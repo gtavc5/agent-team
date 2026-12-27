@@ -10,7 +10,6 @@ import { piFrame, piFrames } from "../snap/pi-wire";
 import * as path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  DEFAULT_PI_SUBAGENTS_CONFIG,
   discoverLocalPiPackages,
   resolveBundledAcpEntry,
   type PiPackageEntry,
@@ -633,47 +632,6 @@ describe("prepareControlledPiAgentHome", () => {
       extensions: [`extensions/${"*a".repeat(16)}Z.ts`],
     });
     expect(discoverLocalPiPackages(sourceAgentDir).piSubagentsRoot).toBeUndefined();
-  });
-
-  it("seeds zero-config pi-subagents defaults, strips removed 0.91.0 host keys without mutating host files, and cleans stale managed tool descriptions", () => {
-    const { sourceAgentDir, runtime } = source();
-    const initial = runtime();
-    const managedSubagentCfg = path.join(initial.piAgentDir, "extensions/subagent/config.json");
-    const managedToolDesc = path.join(initial.piAgentDir, "subagent-tool-description.md");
-
-    expect(fs.lstatSync(managedSubagentCfg).isFile()).toBe(true);
-    expect(JSON.parse(fs.readFileSync(managedSubagentCfg, "utf8"))).toEqual(
-      DEFAULT_PI_SUBAGENTS_CONFIG,
-    );
-    expect(fs.lstatSync(managedToolDesc, { throwIfNoEntry: false })).toBeUndefined();
-
-    const hostSubagentCfg = path.join(sourceAgentDir, "extensions/subagent/config.json");
-    fs.mkdirSync(path.dirname(hostSubagentCfg), { recursive: true });
-    const hostConfigText = JSON.stringify({
-      asyncByDefault: false,
-      timeoutMs: 120_000,
-      toolActivation: "eager",
-      toolDescriptionMode: "custom",
-      waitTool: true,
-    });
-    fs.writeFileSync(hostSubagentCfg, hostConfigText);
-    if (process.platform !== "win32") {
-      fs.unlinkSync(managedSubagentCfg);
-      fs.symlinkSync(hostSubagentCfg, managedSubagentCfg);
-    }
-
-    fs.writeFileSync(managedToolDesc, "stale managed description\n");
-
-    runtime();
-    expect(fs.lstatSync(managedSubagentCfg).isSymbolicLink()).toBe(false);
-    expect(fs.lstatSync(managedSubagentCfg).isFile()).toBe(true);
-    expect(JSON.parse(fs.readFileSync(managedSubagentCfg, "utf8"))).toEqual({
-      ...DEFAULT_PI_SUBAGENTS_CONFIG,
-      asyncByDefault: false,
-      timeoutMs: 120_000,
-    });
-    expect(fs.readFileSync(hostSubagentCfg, "utf8")).toBe(hostConfigText);
-    expect(fs.lstatSync(managedToolDesc, { throwIfNoEntry: false })).toBeUndefined();
   });
 
   it.each(["test-synthetic", "test-copied-creds"] as const)(

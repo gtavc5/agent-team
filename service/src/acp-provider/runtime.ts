@@ -113,9 +113,16 @@ interface SessionUi {
   setRetryStatus(status: string | undefined): void;
 }
 
-interface CheckpointBindingOptions {
+interface BindingOptions {
   cwd?: string;
   restoreOnly?: SavedSessionRecord;
+  checkpoint?: boolean;
+}
+
+class SavedSessionUnavailableError extends AntigravityAcpError {
+  constructor(message: string) {
+    super("protocol", message);
+  }
 }
 
 interface SummaryResult {
@@ -482,41 +489,90 @@ export class AntigravityRuntime {
     await this.dropBinding(key, binding, false);
   }
 
-  // A saved cursor alone cannot prove that agy still has the session. Only
-  // budget a delta against the live binding that would accept this history.
-  async replayContinuation(piSessionId: string, modelId: string, projected: Message[]) {
+  // A saved cursor alone cannot prove that agy still has the session. Budget a
+  // delta only against a live binding — restoring a saved ACP session on demand
+  // after restart or idle retirement, and falling back to cold replay if agy
+  // cannot restore it.
+  async replayContinuation(
+    piSessionId: string,
+    model: AntigravityModel,
+    modelId: string,
+    projected: Message[],
+    signal?: AbortSignal,
+  ) {
     const key = `sid:${piSessionId}`;
-    const binding = await this.bindings.get(key)?.catch(() => undefined);
-    if (!binding) return;
     const instructions = instructionsFor(projected);
-    const { piToolFingerprint } = await loadSdk();
-    if (
-      this.bindings.get(key) !== this.bindingPromises.get(binding) ||
-      isConnectionDead(binding.connection) ||
-      binding.checkpoint ||
-      binding.turnCompletion ||
-      binding.toolsFenced ||
-      binding.modelId !== modelId ||
-      binding.trust === "divergent" ||
-      binding.credentialId !== localCredentialId(process.env) ||
-      !samePathOrId(binding.cwd, this.sessionCwds.get(piSessionId) ?? process.cwd()) ||
-      binding.mode !== this.permissionMode ||
-      this.confirmedMode(binding) !== this.permissionMode ||
-      binding.readOnly !== readOnlyLaunch(instructions.tools) ||
-      binding.toolFingerprint !== piToolFingerprint(instructions.tools) ||
-      !binding.cursor.count ||
-      binding.delivered?.base !== instructions.base
-    )
-      return;
     const messages = nonSystemMessages(projected);
-    if (!matchesPrefix(binding.cursor, messages)) return;
-    const unseenStart = unseenBoundary(binding, messages);
-    if (binding.expectedAssistant && unseenStart === binding.cursor.count) return;
-    const update = instructions.prepare(
-      binding.delivered,
-      binding.checkpoints.read(binding.home, binding.session.sessionId),
-    ).text;
-    return { unseenStart, update };
+    const credentialId = localCredentialId(process.env);
+    if (!credentialId) return;
+    const cwd = this.sessionCwds.get(piSessionId) ?? process.cwd();
+    const epoch = this.bindingEpoch;
+    const sessionEpoch = this.sessionEpoch(key);
+    this.retainBusyKey(key);
+    try {
+      signal?.throwIfAborted();
+      let binding = await this.bindings.get(key)?.catch(() => undefined);
+      if (!binding || isConnectionDead(binding.connection)) {
+        const saved = !this.discardedSessions.has(piSessionId)
+          ? this.sessionStore?.get(piSessionId)
+          : undefined;
+        if (
+          !saved ||
+          !hasCursor(saved) ||
+          saved.trust === "divergent" ||
+          saved.credentialId !== credentialId ||
+          !samePathOrId(saved.cwd, cwd) ||
+          saved.delivered.base !== instructions.base ||
+          !matchesPrefix(saved.cursor, messages) ||
+          (saved.expectedAssistant && unseenBoundary(saved, messages) === saved.cursor.count)
+        )
+          return;
+        try {
+          binding = await this.getBinding(
+            key,
+            model,
+            modelId,
+            undefined,
+            instructions.tools,
+            signal,
+            { restoreOnly: saved },
+          );
+        } catch (error) {
+          if (error instanceof SavedSessionUnavailableError) return;
+          throw error;
+        }
+      }
+      this.assertSessionEpoch(key, epoch, sessionEpoch);
+      const { piToolFingerprint } = await loadSdk();
+      if (
+        this.bindings.get(key) !== this.bindingPromises.get(binding) ||
+        isConnectionDead(binding.connection) ||
+        binding.checkpoint ||
+        binding.turnCompletion ||
+        binding.toolsFenced ||
+        binding.modelId !== modelId ||
+        binding.trust === "divergent" ||
+        binding.credentialId !== credentialId ||
+        !samePathOrId(binding.cwd, cwd) ||
+        binding.mode !== this.permissionMode ||
+        this.confirmedMode(binding) !== this.permissionMode ||
+        binding.readOnly !== readOnlyLaunch(instructions.tools) ||
+        binding.toolFingerprint !== piToolFingerprint(instructions.tools) ||
+        !binding.cursor.count ||
+        binding.delivered?.base !== instructions.base
+      )
+        return;
+      if (!matchesPrefix(binding.cursor, messages)) return;
+      const unseenStart = unseenBoundary(binding, messages);
+      if (binding.expectedAssistant && unseenStart === binding.cursor.count) return;
+      const update = instructions.prepare(
+        binding.delivered,
+        binding.checkpoints.read(binding.home, binding.session.sessionId),
+      ).text;
+      return { unseenStart, update };
+    } finally {
+      this.releaseBusyKey(key);
+    }
   }
 
   /** Returns the current ACP binding ID, including a saved binding if the process is closed. */
@@ -621,6 +677,7 @@ export class AntigravityRuntime {
         )
           return;
         binding = await this.getBinding(key, model, saved.acpModelId, undefined, [], signal, {
+          checkpoint: true,
           restoreOnly: saved,
         });
       }
@@ -711,7 +768,7 @@ export class AntigravityRuntime {
         undefined,
         [],
         signal,
-        { cwd },
+        { checkpoint: true, cwd },
       );
       binding.checkpoint = {};
       try {
@@ -1310,7 +1367,7 @@ export class AntigravityRuntime {
     writer: PiEventWriter | undefined,
     tools: Context["tools"],
     signal?: AbortSignal,
-    checkpoint?: CheckpointBindingOptions,
+    options?: BindingOptions,
     replay?: Replay,
   ): Promise<Binding> {
     for (;;) {
@@ -1363,7 +1420,7 @@ export class AntigravityRuntime {
         tools ?? [],
         () => created,
         signal,
-        checkpoint,
+        options,
         replay,
       );
     })().catch((error) => {
@@ -1384,12 +1441,12 @@ export class AntigravityRuntime {
     tools: NonNullable<Context["tools"]>,
     getEntryPromise: () => Promise<Binding>,
     signal?: AbortSignal,
-    checkpoint?: CheckpointBindingOptions,
+    options?: BindingOptions,
     replay?: Replay,
   ): Promise<Binding> {
     const piSessionId = key.startsWith("sid:") ? key.slice(4) : undefined;
     const cwd =
-      checkpoint?.cwd ??
+      options?.cwd ??
       (piSessionId ? this.sessionCwds.get(piSessionId) : undefined) ??
       process.cwd();
     let binding: Binding | undefined;
@@ -1399,7 +1456,7 @@ export class AntigravityRuntime {
     const { credentialId } = credential;
     const mode = this.permissionMode;
     let connection: AntigravityAcpConnection | undefined;
-    const freshReason = checkpoint
+    const freshReason = options?.checkpoint
       ? "checkpoint"
       : this.compactedKeys.has(key)
         ? "post-compaction"
@@ -1417,7 +1474,7 @@ export class AntigravityRuntime {
         samePathOrId(saved.cwd, cwd) &&
         hasCursor(saved) &&
         saved.credentialId === credentialId &&
-        (!checkpoint?.restoreOnly || saved.acpSessionId === checkpoint.restoreOnly.acpSessionId) &&
+        (!options?.restoreOnly || saved.acpSessionId === options.restoreOnly.acpSessionId) &&
         (!context ||
           (saved.delivered.base === replay?.base && matchesPrefix(saved.cursor, context.messages)));
       const origin = piSessionId && context && this.forkOrigins.get(piSessionId);
@@ -1442,7 +1499,7 @@ export class AntigravityRuntime {
         {
           cwd,
           bindingSetup,
-          ...(checkpoint && { checkpoint: true }),
+          ...(options?.checkpoint && { checkpoint: true }),
           handlers: {
             onUpdate: (notification) => this.consumeUpdate(binding, notification),
             onPermission: (request) => this.requestPermission(binding, request),
@@ -1460,7 +1517,7 @@ export class AntigravityRuntime {
       if (canRestore && saved) {
         if (initialize.agentCapabilities?.sessionCapabilities?.resume) {
           try {
-            if (!checkpoint) bindingSetup.reason = "resume";
+            if (!options?.checkpoint) bindingSetup.reason = "resume";
             const resumed = await connection.resumeSession(saved.acpSessionId, cwd, signal);
             session = { sessionId: saved.acpSessionId, ...resumed };
             restored = true;
@@ -1477,7 +1534,7 @@ export class AntigravityRuntime {
         }
         if (!session && initialize.agentCapabilities?.loadSession === true) {
           try {
-            if (!checkpoint) bindingSetup.reason = "load";
+            if (!options?.checkpoint) bindingSetup.reason = "load";
             const loaded = await connection.loadSession(saved.acpSessionId, cwd, signal);
             session = { sessionId: saved.acpSessionId, ...loaded };
             restored = true;
@@ -1487,10 +1544,11 @@ export class AntigravityRuntime {
           }
         }
       }
-      if (!session && checkpoint?.restoreOnly)
-        throw new AntigravityAcpError(
-          "protocol",
-          "Saved Antigravity session cannot be restored for checkpointing",
+      if (!session && options?.restoreOnly)
+        throw new SavedSessionUnavailableError(
+          options.checkpoint
+            ? "Saved Antigravity session cannot be restored for checkpointing"
+            : "Saved Antigravity session cannot be restored",
         );
       let inheritedThrough = restored ? saved?.inheritedThrough : undefined;
       let forkPrefix: number | undefined;
@@ -1649,7 +1707,7 @@ export class AntigravityRuntime {
           tools,
           getEntryPromise,
           signal,
-          checkpoint,
+          options,
           replay,
         );
       }
@@ -2143,7 +2201,10 @@ function matchesPrefix(cursor: ConversationCursor, messages: Message[]) {
   );
 }
 
-function unseenBoundary(binding: Binding, messages: Message[]) {
+function unseenBoundary(
+  binding: { cursor: ConversationCursor; expectedAssistant?: string | undefined },
+  messages: Message[],
+) {
   const { count } = binding.cursor;
   const expected = messages[count];
   return count &&

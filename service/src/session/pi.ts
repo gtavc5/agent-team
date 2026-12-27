@@ -1177,13 +1177,21 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
         throw new Error("Prompt dispatch cancelled");
     };
     const checkReplay = async () => {
-      const result = await this.bridge.request(engine.token, {
-        kind: "replay_check",
-        target,
-        ...(this.catalog.find()?.provider === bundledProvider.id && {
-          pending: pendingText(envelope),
-        }),
-      });
+      const isAcp = this.catalog.find()?.provider === bundledProvider.id;
+      const result = await this.bridge.request(
+        engine.token,
+        {
+          kind: "replay_check",
+          target,
+          ...(isAcp && {
+            pending: pendingText(envelope),
+            // Shorter than the 60s host bridge timeout so the extension aborts
+            // and cleans up a stalled agy restore before the host rejects dispatch.
+            timeoutMs: 50_000,
+          }),
+        },
+        isAcp ? 60_000 : undefined,
+      );
       current();
       if (typeof result !== "boolean") throw new Error("Pi replay estimation returned no result");
       return result;

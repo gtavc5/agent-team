@@ -80,7 +80,7 @@ export type PanelOp =
   | { kind: "steer"; id: string; until: number };
 export type PanelRequest =
   | { kind: "subagents"; method: string; params?: unknown }
-  | { kind: "replay_check"; target: string; pending?: string[] };
+  | { kind: "replay_check"; target: string; pending?: string[]; timeoutMs?: number };
 
 export function panelToolset(version: number, tools: PanelToolset | null) {
   return {
