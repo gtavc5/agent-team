@@ -1,4 +1,5 @@
 import { conclusionText } from "../../../shared/reply-preview";
+import { summarizeLastPreview, summarizeTurnProgress } from "../../../shared/peek-summary";
 import { isQuestionDialog } from "../../../shared/ui-dialog";
 import { routeMessage } from "../../../shared/mentions";
 import { clampGeminiEffort } from "../quota/gemini-pools";
@@ -232,6 +233,7 @@ export class Workspace {
   projectLink?: ProjectLink;
   aside?: AsideState;
   private cachedAsideSummary?: AsideState["summary"];
+  private cachedLastPreview?: string;
   unseen = 0;
   hasTerminalFailure = false;
   lastResult: WorkspaceInfo["lastResult"];
@@ -707,8 +709,11 @@ export class Workspace {
   // Drop the history from memory (it stays on disk). Only meaningful for an
   // idle workspace; the server persists before calling this.
   unloadMessages(): void {
-    if (this.aside && this.messagesLoaded) {
-      this.cachedAsideSummary = computeAsideSummary(this.messages, this.asideSummaryAgents());
+    if (this.messagesLoaded) {
+      if (this.aside) {
+        this.cachedAsideSummary = computeAsideSummary(this.messages, this.asideSummaryAgents());
+      }
+      this.cachedLastPreview = summarizeLastPreview(this.messages) ?? this.cachedLastPreview;
     }
     this.messages = [];
     this.messagesLoaded = false;
@@ -726,6 +731,7 @@ export class Workspace {
     this.messages = messages;
     this.messagesLoaded = true;
     this.cachedAsideSummary = undefined;
+    this.cachedLastPreview = summarizeLastPreview(messages) ?? this.cachedLastPreview;
     const last = messages[messages.length - 1];
     if (last && last.timestamp > this.lastActivityAt) this.lastActivityAt = last.timestamp;
   }
@@ -2177,16 +2183,28 @@ export class Workspace {
     const state = a.session.getState();
     const context = this.lastContext(a);
     const effectiveEffort = a.session.effectiveEffort;
+    const runState = this.agentState(a);
+    const busy = a.session.isRunning || this.dispatcher.isOpening(a);
+    const backgroundTasks = a.session.backgroundTaskList ?? [];
+    const turnProgress =
+      busy || runState !== "idle"
+        ? summarizeTurnProgress(
+            this.messagesLoaded ? this.messages : [],
+            a.info.id,
+            backgroundTasks,
+          )
+        : undefined;
     return {
       ...a.info,
       steerTurnId: this.dispatcher.steerTurnId(a),
       ...definedFields({
         canSwitchBackend: this.canSwitchBackend(a, state),
-        busy: a.session.isRunning || this.dispatcher.isOpening(a),
+        busy,
         networkWaiting: a.live.networkWaiting,
         retryPending: this.dispatcher.hasPendingRetry(a),
-        state: this.agentState(a),
+        state: runState,
         activity: a.live.activity,
+        turnProgress,
         lastStreamAt: a.live.lastStreamAt ?? undefined,
         compacting: a.session.isCompacting || undefined,
         retryLabel: a.live.retryLabel || undefined,
@@ -2196,7 +2214,7 @@ export class Workspace {
         supportsFast: !!a.session.setFastMode && supportsFastMode(a.info.model),
         fast: Boolean(state.config.fast),
         goal: state.config.goal ?? null,
-        backgroundTasks: a.session.backgroundTaskList ?? [],
+        backgroundTasks,
         backend: state.config.backend,
         context,
       }),
@@ -2250,6 +2268,9 @@ export class Workspace {
 
   getInfo(includeMessages = true): WorkspaceInfo {
     const aside = this.projectAsideInfo();
+    const lastPreview = this.messagesLoaded
+      ? (summarizeLastPreview(this.messages) ?? this.cachedLastPreview)
+      : this.cachedLastPreview;
     return {
       id: this.id,
       name: this.name,
@@ -2262,6 +2283,7 @@ export class Workspace {
       messages: includeMessages ? this.messages : [],
       createdAt: this.createdAt,
       lastMessageAt: this.lastActivityAt,
+      ...(lastPreview && { lastPreview }),
       archivedAt: this.archivedAt,
       ...(this.projectLink && { projectLink: this.projectLink }),
       ...(aside && { aside }),
@@ -2311,6 +2333,9 @@ export class Workspace {
       messages: this.messagesLoaded ? this.messages.map(withoutLiveTiming) : undefined,
       createdAt: this.createdAt,
       lastActivityAt: this.lastActivityAt,
+      lastPreview: this.messagesLoaded
+        ? (summarizeLastPreview(this.messages) ?? this.cachedLastPreview)
+        : this.cachedLastPreview,
       archivedAt: this.archivedAt,
       projectLink: this.projectLink ?? undefined,
       aside: this.aside
@@ -2360,6 +2385,7 @@ export class Workspace {
     );
     ws.createdAt = state.createdAt;
     ws.archivedAt = state.archivedAt ?? null;
+    ws.cachedLastPreview = state.lastPreview;
     ws.projectLink = state.projectLink;
     ws.leadOutage = state.leadOutage;
     // Old unread counts included input, placeholders, and system messages.

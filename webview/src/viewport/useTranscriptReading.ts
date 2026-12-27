@@ -110,6 +110,15 @@ export function useTranscriptReading(
   }, [reader, snapshot.search]);
   useEffect(() => () => reader.dispose(), [reader]);
 
+  const jumpProgress =
+    snapshot.pendingJump && (snapshot.pendingJump.pages > 0 || snapshot.pendingJump.aroundRequested)
+      ? {
+          label: snapshot.pendingJump.turn?.label,
+          loaded: transcriptMessages.length,
+          around: !!snapshot.pendingJump.aroundRequested,
+        }
+      : null;
+
   return {
     activeLoaded,
     coldPage: snapshot.coldPage,
@@ -120,6 +129,9 @@ export function useTranscriptReading(
     isFollowingTail: reader.isFollowingTail,
     latestVisible: snapshot.latestVisible,
     pendingJump: !!snapshot.pendingJump,
+    jumpProgress,
+    cancelPendingJump: reader.cancelPendingJump,
+    clearPendingPeek: reader.clearPendingPeek,
     highlightMsgId: snapshot.highlightMsgId,
     highlightAsideMsgId: snapshot.highlightAsideMsgId,
     onStartingRow: reader.onStartingRow,

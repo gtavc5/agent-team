@@ -52,7 +52,14 @@ export type ClientWsMessage =
   | { type: "refresh_quota"; force?: boolean; providers?: string[] }
   | { type: "recheck_codex_auth" }
   | { type: "list_turns"; wsId: string; reqId: string }
-  | { type: "load_messages"; workspaceId: string; before?: number | null; limit?: number }
+  | {
+      type: "load_messages";
+      workspaceId: string;
+      before?: number | null;
+      after?: number | null;
+      around?: string | null;
+      limit?: number;
+    }
   | { type: "load_message_details"; workspaceId: string; messageId: string }
   | ({ type: "load_subagent_trace"; requestId: number } & TraceTarget & TraceWindow)
   | {
@@ -98,7 +105,15 @@ export type ClientWsMessage =
   | { type: "rename_project"; projectId: string; name: string }
   | { type: "delete_project"; projectId: string }
   | { type: "list_dirs"; prefix?: string }
-  | { type: "search"; query?: string; palette?: boolean; scope?: SearchScope }
+  | {
+      type: "search";
+      query?: string;
+      palette?: boolean;
+      scope?: SearchScope;
+      files?: boolean;
+      activeProjectId?: string;
+      offset?: number;
+    }
   | { type: "create_chat" }
   | { type: "rename_chat"; workspaceId: string; title: string }
   | { type: "promote_chat"; workspaceId: string }
@@ -256,9 +271,12 @@ export interface WorkspaceMessagesFrame {
   workspaceId: string;
   messages: WireMessage[];
   hasMore?: boolean;
+  hasNewer?: boolean;
   extensionUi?: ExtensionUiSnapshot[];
   pendingDialogs?: UiDialogRequest[];
   before?: number | null;
+  after?: number | null;
+  around?: string | null;
   asides?: WorkspaceMessagesFrame[];
 }
 
@@ -287,6 +305,7 @@ export interface InitFrame {
   type: "init";
   uiPrefs?: UiPrefs;
   sessionSearch?: boolean;
+  historyWindow?: boolean;
   quota?: QuotaState;
   buildId?: string;
   workspaces?: WireWorkspaceInfo[];
@@ -388,7 +407,15 @@ export type ServerWsMessage =
       runAt: number;
     }
   | TracePage
-  | { type: "search_results"; query: string; hits: SearchHit[]; scope?: SearchScope }
+  | {
+      type: "search_results";
+      query: string;
+      hits: SearchHit[];
+      scope?: SearchScope;
+      files?: boolean;
+      more?: boolean;
+      offset?: number;
+    }
   | { type: "dirs"; prefix: string; dirs: string[] }
   | { type: "quota_snapshot"; quota: QuotaState }
   | ({ type: "system_status"; fastCommand?: true } & SystemStatus)
@@ -700,6 +727,10 @@ function parseAsideAdvisorSpec(raw: unknown): AsideAdvisorSpec | null {
   return raw as unknown as AsideAdvisorSpec;
 }
 
+export const SEARCH_PAGE_SIZE = 50;
+export const SEARCH_FILES_PAGE_SIZE = 20;
+export const MAX_SEARCH_OFFSET = 50_000;
+
 export function parseClientWsMessage(raw: Record<string, unknown>): ParseClientWsResult {
   const type = raw.type;
   if (!isClientWsType(type)) {
@@ -762,12 +793,26 @@ export function parseClientWsMessage(raw: Record<string, unknown>): ParseClientW
       }
       const before =
         raw.before === null ? null : typeof raw.before === "number" ? raw.before : undefined;
+      const after =
+        raw.after === null ? null : typeof raw.after === "number" ? raw.after : undefined;
+      const around =
+        raw.around === null
+          ? null
+          : typeof raw.around === "string" && raw.around.length > 0
+            ? raw.around
+            : undefined;
+      const activeCursors = [before != null, after != null, around != null].filter(Boolean).length;
+      if (activeCursors > 1) {
+        return { ok: false, error: `Invalid ${type} payload` };
+      }
       return {
         ok: true,
         message: {
           type,
           workspaceId: raw.workspaceId,
           ...(before !== undefined ? { before } : {}),
+          ...(after !== undefined ? { after } : {}),
+          ...(around !== undefined ? { around } : {}),
           ...(optNumber(raw.limit) !== undefined ? { limit: optNumber(raw.limit) } : {}),
         },
       };
@@ -956,18 +1001,33 @@ export function parseClientWsMessage(raw: Record<string, unknown>): ParseClientW
         },
       };
 
-    case "search":
+    case "search": {
       if (raw.scope !== undefined && (raw.palette !== true || !isSearchScope(raw.scope)))
         return { ok: false, error: "Invalid search scope" };
+      const rawOffset = raw.offset;
+      if (
+        rawOffset !== undefined &&
+        (typeof rawOffset !== "number" ||
+          !Number.isInteger(rawOffset) ||
+          rawOffset < 0 ||
+          rawOffset > MAX_SEARCH_OFFSET)
+      )
+        return { ok: false, error: "Invalid search offset" };
       return {
         ok: true,
         message: {
           type,
           ...(optString(raw.query) !== undefined ? { query: optString(raw.query) } : {}),
           ...(raw.palette === true && { palette: true }),
+          ...(raw.files === true && { files: true }),
+          ...(optString(raw.activeProjectId) !== undefined
+            ? { activeProjectId: optString(raw.activeProjectId) }
+            : {}),
+          ...(rawOffset !== undefined && rawOffset > 0 && { offset: rawOffset }),
           ...(raw.scope !== undefined && { scope: raw.scope }),
         },
       };
+    }
 
     case "rename_chat": {
       if (typeof raw.workspaceId !== "string" || typeof raw.title !== "string" || !raw.title.trim())

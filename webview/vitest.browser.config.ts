@@ -7,7 +7,13 @@ import { elkWorkerAlias } from "./vite.elk.ts";
 export default defineConfig({
   plugins: [react(), elkWorkerAlias()],
   optimizeDeps: {
-    include: ["hast-util-to-jsx-runtime", "react-dom/client"],
+    include: [
+      "hast-util-to-jsx-runtime",
+      "mdast-util-gfm",
+      "micromark-extension-gfm",
+      "react-dom/client",
+      "remark-cjk-friendly/parseOnly",
+    ],
   },
   test: {
     include: ["tests/browser/**/*.browser.test.{ts,tsx}"],

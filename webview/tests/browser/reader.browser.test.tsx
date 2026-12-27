@@ -121,7 +121,7 @@ it(
     await page.getByRole("button", { name: "Run JS" }).click();
     const sandbox = get<HTMLIFrameElement>("#msg-m1 iframe").contentWindow!;
     await userEvent.keyboard("{Control>}k{/Control}");
-    const search = page.getByPlaceholder("Sessions, files, code…");
+    const search = page.getByRole("combobox", { name: "Sessions, files, code…" });
     await search.fill("intro needle");
     await expect.poll(() => sock.frames("search").length).toBe(1);
     receive(searchReply("intro needle", chat, msg));
@@ -320,4 +320,208 @@ it("keeps phone text in place as attachment and Markdown previews decode", async
   await Promise.all([photo.decode(), diagram.decode(), linked.decode()]);
   await nextPaint();
   expect(lines()).toEqual(before);
+});
+
+function buildTurns(n: number, qPrefix = "Question", aPrefix = "Answer") {
+  return Array.from({ length: n }, (_, i) => [
+    prompt(i * 2, { kind: "user", agentId: null, content: `${qPrefix} ${i}` }),
+    prompt(i * 2 + 1, {
+      replyTo: `m${i * 2}`,
+      content: `${aPrefix} ${i}\n\n${"Detail. ".repeat(16)}`,
+    }),
+  ]);
+}
+
+function toDescriptors(turns: ReturnType<typeof buildTurns>, qPrefix: string, aPrefix: string) {
+  return turns.map(([u, a], i) => ({
+    inputId: u.id,
+    replyId: a.id,
+    timestamp: u.timestamp,
+    replyTimestamp: a.timestamp,
+    userPreview: `${qPrefix} ${i}`,
+    agentPreview: `${aPrefix} ${i}`,
+    agentId: agent.id,
+  }));
+}
+
+it("hides desktop time machine on short chats and steps with wheel without snapping back", async () => {
+  const { scroll, historyPage } = await boot(1280, "light");
+  historyPage(chat.id, buildTurns(8).flat(), { hasMore: false });
+  await bottom(scroll);
+  await nextPaint();
+  expect(document.querySelector(".time-machine")).toBeNull();
+
+  historyPage(chat.id, buildTurns(16).flat(), { hasMore: false });
+  await scrollAndPaint(scroll, scroll.scrollHeight);
+  await bottom(scroll);
+
+  const slider = page.getByRole("slider", { name: "Time machine" });
+  await expect.element(slider).toBeVisible();
+  const box = slider.element().getBoundingClientRect();
+  await slider.hover({ position: { x: box.width / 2, y: box.height - 24 } });
+  await expect.poll(() => get(".turn-position")?.textContent).toContain("16 / 16");
+
+  const before = scroll.scrollTop;
+  const track = get(".turn-ticks");
+  fireEvent.wheel(track, { deltaY: -100, clientY: box.bottom - 24 });
+  await expect.poll(() => get(".turn-position")?.textContent).toContain("15 / 16");
+  fireEvent.wheel(track, { deltaY: -100, clientY: box.bottom - 24 });
+  await expect.poll(() => get(".turn-position")?.textContent).toContain("14 / 16");
+
+  // Slight pointer move after wheeling must continue from turn 14 instead of snapping back to 16.
+  fireEvent.pointerMove(track, { clientX: box.left + 8, clientY: box.bottom - 34 });
+  await expect
+    .poll(() => Number(get(".turn-position")?.textContent?.split("/")[0]))
+    .toBeLessThanOrEqual(14);
+  expect(scroll.scrollTop).toBe(before);
+});
+
+it("jumps to cold history via anchored around window, pages forward, and returns cleanly to live tail", async () => {
+  await themedViewport(1280, 844, "light");
+  const { sock } = mountSocketApp(undefined, { ...initFrame([chat]), historyWindow: true });
+  const scroll = get(".messages");
+  const { receive, historyPage } = socketReceiver(sock, chat.id);
+  const allTurns = buildTurns(120, "Cold question", "Cold answer");
+  const allMessages = allTurns.flat();
+
+  historyPage(chat.id, allMessages.slice(-20), { hasMore: true });
+  await bottom(scroll);
+  await expect.poll(() => sock.frames("list_turns").length).toBe(1);
+  receive({
+    type: "turns_list",
+    wsId: chat.id,
+    reqId: sock.frames("list_turns")[0].reqId as string,
+    turns: toDescriptors(allTurns, "Cold question", "Cold answer"),
+  });
+
+  const slider = page.getByRole("slider", { name: "Time machine" });
+  await expect.element(slider).toHaveAttribute("aria-valuemax", "120");
+  slider.element().focus();
+  await userEvent.keyboard("{Home}{Enter}");
+  await expect.poll(() => sock.frames("load_messages").find((f) => f.around === "m0")).toBeTruthy();
+
+  receive({
+    type: "workspace_messages",
+    workspaceId: chat.id,
+    around: "m0",
+    hasMore: false,
+    hasNewer: true,
+    messages: allMessages.slice(0, 20),
+  });
+  await expect.poll(() => get("#msg-m0")).toBeTruthy();
+  expect(get(".messages-content").dataset.loadedMessages).toBe("20");
+
+  await scrollAndPaint(scroll, scroll.scrollHeight);
+  await expect
+    .poll(() => sock.frames("load_messages").find((f) => f.after === allMessages[19].timestamp))
+    .toBeTruthy();
+  receive({
+    type: "workspace_messages",
+    workspaceId: chat.id,
+    after: allMessages[19].timestamp,
+    hasNewer: true,
+    messages: allMessages.slice(20, 30),
+  });
+  await expect.poll(() => get(".messages-content").dataset.loadedMessages).toBe("30");
+
+  const beforeTailCount = sock.frames("load_messages").length;
+  await page.getByRole("button", { name: /Jump to latest/i }).click();
+  await expect
+    .poll(() =>
+      sock
+        .frames("load_messages")
+        .slice(beforeTailCount)
+        .find((f) => f.before == null && f.after == null && f.around == null),
+    )
+    .toBeTruthy();
+  receive({
+    type: "workspace_messages",
+    workspaceId: chat.id,
+    before: null,
+    hasMore: true,
+    hasNewer: false,
+    messages: allMessages.slice(-20),
+  });
+  await expect.poll(() => get("#msg-m239")).toBeTruthy();
+  expect(get(".messages-content").dataset.loadedMessages).toBe("20");
+});
+
+it("drops cancelled around replies, isolates delayed cold quotes across workspaces, and keeps trailing-prompt reply previews", async () => {
+  await themedViewport(1280, 844, "light");
+  const { sock } = mountSocketApp(undefined, { ...initFrame([chat, other]), historyWindow: true });
+  const scroll = get(".messages");
+  const { receive, historyPage } = socketReceiver(sock, chat.id);
+  const allTurns = buildTurns(80, "Cold prompt", "Cold reply");
+  const allMessages = allTurns.flat();
+
+  historyPage(chat.id, allMessages.slice(-20), { hasMore: true });
+  await bottom(scroll);
+  await expect.poll(() => sock.frames("list_turns").length).toBe(1);
+  receive({
+    type: "turns_list",
+    wsId: chat.id,
+    reqId: sock.frames("list_turns")[0].reqId as string,
+    turns: toDescriptors(allTurns, "Cold prompt", "Cold reply"),
+  });
+
+  // 1. Cancelled around jump drops its delayed reply so the live tail stays intact.
+  const slider = page.getByRole("slider", { name: "Time machine" });
+  await expect.element(slider).toHaveAttribute("aria-valuemax", "80");
+  slider.element().focus();
+  await userEvent.keyboard("{Home}{Enter}");
+  await expect.poll(() => sock.frames("load_messages").find((f) => f.around === "m0")).toBeTruthy();
+  await page.getByRole("button", { name: "Cancel history jump" }).click();
+  receive({
+    type: "workspace_messages",
+    workspaceId: chat.id,
+    around: "m0",
+    hasMore: false,
+    hasNewer: true,
+    messages: allMessages.slice(0, 20),
+  });
+  await nextPaint();
+  expect(get("#msg-m159")).toBeTruthy();
+  expect(document.getElementById("msg-m0")).toBeNull();
+
+  // 2. Trailing prompt in a detached window still shows its remote reply excerpt.
+  slider.element().focus();
+  await userEvent.keyboard("{Home}{Enter}");
+  await expect
+    .poll(() => sock.frames("load_messages").filter((f) => f.around === "m0").length)
+    .toBe(2);
+  receive({
+    type: "workspace_messages",
+    workspaceId: chat.id,
+    around: "m0",
+    hasMore: false,
+    hasNewer: true,
+    messages: allMessages.slice(0, 19),
+  });
+  await expect.poll(() => get("#msg-m0")).toBeTruthy();
+  slider.element().focus();
+  await userEvent.keyboard("{Home}");
+  for (let k = 0; k < 9; k++) await userEvent.keyboard("{ArrowDown}");
+  await expect.poll(() => get(".turn-position")?.textContent).toContain("10 / 80");
+  expect(get(".turn-preview").textContent).toContain("Cold reply 9");
+
+  // 3. Delayed cold quote peek does not leak into another workspace after switching.
+  await userEvent.keyboard("{End}");
+  await expect.poll(() => get(".turn-position")?.textContent).toContain("80 / 80");
+  fireEvent.click(get('button[aria-label="Quote prompt"]'));
+  await expect
+    .poll(() => sock.frames("load_messages").find((f) => f.around === "m158" && f.limit === 1))
+    .toBeTruthy();
+  await page.getByText(other.name, { exact: true }).click();
+  historyPage(other.id, [prompt(1, { content: "Other message" })], { hasMore: false });
+  await expect.poll(() => get("#msg-m1")).toBeTruthy();
+  receive({
+    type: "workspace_messages",
+    workspaceId: chat.id,
+    around: "m158",
+    hasMore: true,
+    hasNewer: true,
+    messages: [allMessages[158]],
+  });
+  await nextPaint();
+  expect(document.querySelector(".quote-bar-content")).toBeNull();
 });

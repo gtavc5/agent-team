@@ -139,14 +139,22 @@ describe("Aside in the browser", () => {
       history: [
         prompt,
         { ...anchor, replyTo: prompt.id },
-        ...[1, 2, 3].map((i) => uMsg("later-" + i, "Follow-up " + i, 60 + i)),
+        ...Array.from({ length: 16 }, (_, i) =>
+          uMsg(
+            "later-" + i,
+            `Follow-up ${i}\n\n${"Longer conversation context. ".repeat(24)}`,
+            60 + i,
+          ),
+        ),
       ],
     });
     const draft = page.getByRole("textbox");
     await draft.fill("Keep this draft");
     const rail = page.getByRole("navigation", { name: "Time machine" });
-    const tick = rail.getByRole("button", { name: "Jump to turn 1" });
-    await tick.hover();
+    const slider = rail.getByRole("slider", { name: "Time machine" });
+    await expect.element(slider).toBeVisible();
+    const box = slider.element().getBoundingClientRect();
+    await slider.hover({ position: { x: box.width / 2, y: 24 } });
     const topic = rail.getByText("Check the lock ordering and read safety.");
     await expect.element(topic).toBeVisible();
     for (const name of ["You", "Perseus", "Shorekeeper"])
@@ -158,7 +166,7 @@ describe("Aside in the browser", () => {
     await expect.element(quote.getByText(/Refresh the snapshot first/)).toBeVisible();
     await expect.element(draft).toHaveValue("Keep this draft");
     expect(sock.frames("load_messages").some((f) => f.workspaceId === aside.id)).toBe(false);
-    await tick.hover();
+    await slider.hover({ position: { x: box.width / 2, y: 24 } });
     await topic.click();
     await expect.element(page.getByRole("button", { name: "Collapse", exact: true })).toBeVisible();
     await expect
@@ -234,7 +242,7 @@ describe("Aside in the browser", () => {
     await trigger.click();
     const details = page.getByRole("region", { name: `Agents in ${parent.name}` });
     await expect.element(details).toBeVisible();
-    expect(details.element().textContent?.match(/Aside ·/g)).toHaveLength(2);
+    expect(details.element().textContent?.match(/\bAside\b/g)).toHaveLength(2);
     expect(details.getByRole("img", { name: "Working" }).all()).toHaveLength(2);
     socketReceiver(sock).receive({
       type: "workspace_updated",

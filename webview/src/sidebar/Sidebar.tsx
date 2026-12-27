@@ -13,7 +13,7 @@ import { DEFAULT_BRANCH, workspaceStatus } from "../workspace/agents";
 import { formatRelative } from "../ui/format";
 import { RoleTag } from "../workspace/RoleTag";
 import { NameInput } from "../project/NameInput";
-import { ConfirmDialog } from "../workspace/dialogs";
+import { ConfirmDialog } from "../workspace/ConfirmDialog";
 import { DialogFrame, useDialogKeys } from "../workspace/DialogFrame";
 import { createPortal } from "react-dom";
 import { QuotaPanel } from "./QuotaPanel";
@@ -502,17 +502,21 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
         title={ws.cwd}
         onClick={() => (archived || owner?.archivedAt != null ? p.onPeek : p.onSelect)(ws.id)}
       >
-        {!archived && (!group || state === "working" || hasAdvisors) && (
-          <AgentStack
-            onPeek={p.onPeek}
-            activeWsId={p.activeWsId}
-            asideActivity={p.asideActivity}
-            label={ws.name}
-            sessions={[ws]}
-            mode={group ? "worker" : "chat"}
-            sidebarOpen={p.sidebarOpen ?? true}
-          />
-        )}
+        {!archived &&
+          (!group ||
+            state === "working" ||
+            hasAdvisors ||
+            (ws.id !== p.activeWsId && (ws.unread ?? 0) > 0)) && (
+            <AgentStack
+              onPeek={p.onPeek}
+              activeWsId={p.activeWsId}
+              asideActivity={p.asideActivity}
+              label={ws.name}
+              sessions={[ws]}
+              mode={group ? "worker" : "chat"}
+              sidebarOpen={p.sidebarOpen ?? true}
+            />
+          )}
         {(state === "waiting" || (state === "aside" && !hasAdvisors)) && (
           <div className={`task-status ${state}`} aria-hidden="true" />
         )}
@@ -597,7 +601,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
             else p.onSelect(target.id, "project");
           }}
         >
-          {(expanded || status === "working" || hasAdvisors) && (
+          {(expanded || status === "working" || hasAdvisors || !!unread) && (
             <AgentStack
               onPeek={p.onPeek}
               activeWsId={p.activeWsId}

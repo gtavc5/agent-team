@@ -4,7 +4,9 @@ import { RoleTag } from "../workspace/RoleTag";
 import { TimeMachineRail } from "./TimeMachineRail";
 import { PreviewChip } from "./PreviewChip";
 import {
+  lazy,
   memo,
+  Suspense,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -19,7 +21,12 @@ import {
 import { createPortal } from "react-dom";
 import { useManagedPopover } from "../ui/selectionOverlay";
 import { AsideCard } from "../chat/AsideCard";
-import { ColdHistoryHint, HistoryHint } from "../chat/HistoryHint";
+import {
+  ColdHistoryHint,
+  HistoryHint,
+  HistoryNewerHint,
+  JumpLoadingHint,
+} from "../chat/HistoryHint";
 import type { AsideJumpTarget } from "../chat/MessageActions";
 import { DiagramCacheScope } from "../chat/diagramCache";
 import { LocalDayProvider } from "../chat/localDay";
@@ -47,12 +54,17 @@ import * as filesPanelLoader from "../panels/loadFilesPanel";
 import * as sessionContextLoader from "../panels/loadSessionContext";
 import { clearSessionContextForWorkspace } from "../panels/session-context/snapshotCache";
 import { Rail } from "../panels/Rail";
-import { RawTextPanel } from "../panels/RawTextPanel";
 import { PanelSpinner, SidePanel } from "../panels/SidePanel";
 import { scopeSessions, scopeSummary, stateSummary } from "../workspace/agents";
 import { useWorkspacePanels } from "../panels/useWorkspacePanels";
-import { VerificationPanel } from "../panels/VerificationPanel";
 import { steerKey } from "../state/serverClient";
+
+const LazyVerificationPanel = lazy(() =>
+  import("../panels/VerificationPanel").then((m) => ({ default: m.VerificationPanel })),
+);
+const LazyRawTextPanel = lazy(() =>
+  import("../panels/RawTextPanel").then((m) => ({ default: m.RawTextPanel })),
+);
 import {
   shallowEqual,
   useConnectionStatus,
@@ -571,6 +583,7 @@ export const WorkspaceView = memo(function WorkspaceView({
   const { connected, snapshotReady, connectionEpoch } = useConnectionStatus();
   const workspaceIds = useWorkspaceIds();
   const user = useServerSelector((s) => s.user);
+  const historyWindow = useServerSelector((s) => s.historyWindow === true);
   const hasError = useServerSelector((s) => s.lastError !== null);
   const hasAnyWorkspaces = useServerSelector((s) => s.workspaces.length > 0);
   const pendingSteers = useServerSelector((s) => s.pendingSteers);
@@ -594,33 +607,11 @@ export const WorkspaceView = memo(function WorkspaceView({
     [setNotice],
   );
 
-  const draftStore = useComposerDraftController({
-    workspaceId: activeWs?.id ?? null,
-    selectedWsId,
-    hasComposer: !!activeWs,
-    sealed: projectSealed,
-    sendMessage: (id, content, target, images, quote, source, files) =>
-      client.sendMessage(id, content, target, images, quote, source, files, onSubmit(id)),
-    sendAside: client.sendAside,
-    getAsideAnchorMessageId: (asideId) =>
-      client.getState().asides.find((a) => a.id === asideId)?.aside?.anchorMessageId,
-    findAsideIdByAnchor: (parentWorkspaceId, anchorMessageId) =>
-      client
-        .getState()
-        .asides.find(
-          (a) =>
-            a.aside?.parentWorkspaceId === parentWorkspaceId &&
-            a.aside?.anchorMessageId === anchorMessageId,
-        )?.id,
-    hasAside: (asideId) => client.getState().asides.some((a) => a.id === asideId),
-    cancelQueued: client.cancelQueued,
-    showError: client.showError,
-    setNotice,
-    dismissSuggestions,
-  });
-
   const activeWsRef = useRef(activeWs);
   activeWsRef.current = activeWs;
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const chatColumnRef = useRef<HTMLDivElement>(null);
+  const chatLaneRef = useRef<HTMLDivElement>(null);
 
   // A workspace switch used to remount and reset every fold.
   // oxlint-disable-next-line react/exhaustive-deps
@@ -677,6 +668,9 @@ export const WorkspaceView = memo(function WorkspaceView({
     isFollowingTail,
     latestVisible,
     pendingJump,
+    jumpProgress,
+    cancelPendingJump,
+    clearPendingPeek,
     highlightMsgId,
     highlightAsideMsgId,
     onStartingRow,
@@ -693,20 +687,56 @@ export const WorkspaceView = memo(function WorkspaceView({
     forgetReadingPosition,
   } = useTranscriptReading({
     appRef,
-    textareaRef: draftStore.textareaRef,
+    textareaRef,
     activeWsId,
     activeWs,
     connected,
     snapshotReady,
     connectionEpoch,
+    historyWindow,
     setActiveTranscript: client.setActiveTranscript,
     hasError,
     loadMessages: client.loadMessages,
+    loadMessagesAfter: client.loadMessagesAfter,
+    loadMessagesAround: client.loadMessagesAround,
+    cancelLoadingAround: client.cancelLoadingAround,
+    peekMessage: client.peekMessage,
     refreshPending: client.refreshPending,
     setNotice: showNotice,
     getAside: (asideId: string) => client.getState().asides.find((a) => a.id === asideId),
     expandAside: forceExpandAside,
     asides: workspaceAsides,
+  });
+
+  const draftStore = useComposerDraftController({
+    workspaceId: activeWs?.id ?? null,
+    selectedWsId,
+    textareaRef,
+    hasComposer: !!activeWs,
+    sealed: projectSealed,
+    sendMessage: (id, content, target, images, quote, source, files) => {
+      if (activeWsRef.current?.id === id) {
+        if (activeWsRef.current.hasNewer) jumpToLatest();
+        else cancelPendingJump();
+      }
+      return client.sendMessage(id, content, target, images, quote, source, files, onSubmit(id));
+    },
+    sendAside: client.sendAside,
+    getAsideAnchorMessageId: (asideId) =>
+      client.getState().asides.find((a) => a.id === asideId)?.aside?.anchorMessageId,
+    findAsideIdByAnchor: (parentWorkspaceId, anchorMessageId) =>
+      client
+        .getState()
+        .asides.find(
+          (a) =>
+            a.aside?.parentWorkspaceId === parentWorkspaceId &&
+            a.aside?.anchorMessageId === anchorMessageId,
+        )?.id,
+    hasAside: (asideId) => client.getState().asides.some((a) => a.id === asideId),
+    cancelQueued: client.cancelQueued,
+    showError: client.showError,
+    setNotice,
+    dismissSuggestions,
   });
 
   // Keep data-inactive-transcript-bytes accurate without subscribing WorkspaceView
@@ -790,6 +820,7 @@ export const WorkspaceView = memo(function WorkspaceView({
 
   const handleQuote = useCallback(
     (msg: Message) => {
+      clearPendingPeek();
       const target = draftStore.getSnapshot().target;
       if (!target || selectedWsId.current !== target.workspaceId) return;
       draftStore.setQuote(target, {
@@ -805,7 +836,7 @@ export const WorkspaceView = memo(function WorkspaceView({
       });
       if (target.key !== target.workspaceId) draftStore.focusDraft(target);
     },
-    [draftStore, selectedWsId],
+    [clearPendingPeek, draftStore, selectedWsId],
   );
 
   const quoteAside = useCallback(
@@ -1294,12 +1325,13 @@ export const WorkspaceView = memo(function WorkspaceView({
               style={panelStyle}
             >
               <div
+                ref={chatColumnRef}
                 className="chat-column"
                 onFocusCapture={(event) => {
                   if (event.target.matches(".chat-input")) hidePanelOnPhone();
                 }}
               >
-                <div className="chat-lane">
+                <div ref={chatLaneRef} className="chat-lane">
                   <div
                     className="messages"
                     data-transcript-scroller
@@ -1520,6 +1552,10 @@ export const WorkspaceView = memo(function WorkspaceView({
                                     })}
                                     {spacer(next, total)}
                                   </DiagramCacheScope>
+                                  <HistoryNewerHint
+                                    hasNewer={!!activeWs.hasNewer}
+                                    loading={!!activeWs.loadingNewer}
+                                  />
                                 </>
                               );
                             })()}
@@ -1529,6 +1565,14 @@ export const WorkspaceView = memo(function WorkspaceView({
                       <div aria-hidden="true" style={{ overflowAnchor: "none" }} />
                     </div>
                   </div>
+                  {jumpProgress && (
+                    <JumpLoadingHint
+                      label={jumpProgress.label}
+                      loaded={jumpProgress.loaded}
+                      around={jumpProgress.around}
+                      onCancel={cancelPendingJump}
+                    />
+                  )}
 
                   {search && search.count > 1 && (
                     <div className="search-stepper tnum" role="group" aria-label="Message matches">
@@ -1578,6 +1622,8 @@ export const WorkspaceView = memo(function WorkspaceView({
                   <TimeMachineRail
                     key={activeWs.id}
                     workspace={activeWs}
+                    column={chatColumnRef}
+                    lane={chatLaneRef}
                     scroller={messagesContainerRef}
                     pendingJump={pendingJump}
                     asideByAnchor={asideByAnchor}
@@ -1622,18 +1668,22 @@ export const WorkspaceView = memo(function WorkspaceView({
                 />
               )}
               {openPanel === "verification" && (
-                <VerificationPanel
-                  workspace={activeWs}
-                  chrome={filesChrome}
-                  previewLink={previewLink}
-                />
+                <Suspense fallback={null}>
+                  <LazyVerificationPanel
+                    workspace={activeWs}
+                    chrome={filesChrome}
+                    previewLink={previewLink}
+                  />
+                </Suspense>
               )}
               {activeRawView && (
-                <RawTextPanel
-                  view={activeRawView}
-                  initialWidth={filesChrome.width}
-                  onClose={closeRawView}
-                />
+                <Suspense fallback={null}>
+                  <LazyRawTextPanel
+                    view={activeRawView}
+                    initialWidth={filesChrome.width}
+                    onClose={closeRawView}
+                  />
+                </Suspense>
               )}
             </div>
           </>

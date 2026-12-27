@@ -255,12 +255,18 @@ export interface SearchQuery {
   palette?: boolean;
   // Direct replies in the palette's dedicated prose index.
   agentId?: string;
+  // Multi-agent filter (e.g. `from:Laffey` matching agent IDs across workspaces).
+  agentIds?: string[];
+  // Direct reply speaker filter (e.g. `from:user` / `from:me`).
+  role?: "user" | "agent";
   // Every one must be in the entry: substrings (spaces allowed), any case
   // unless caseSensitive.
   terms: string[];
   // Optional DNF clauses (OR of AND term groups); when present and non-empty,
   // overrides `terms`.
   clauses?: string[][];
+  // Negated substrings (`-word` / `-"phrase"`) that must NOT appear in the entry.
+  excludes?: string[];
   // A JavaScript regular expression the entry must match (^ and $ at lines).
   regex?: string;
   caseSensitive?: boolean;
@@ -641,19 +647,54 @@ function matchingLines(text: string, q: SearchQuery, re: RegExp | null, highligh
   }
   const rawTerms = highlightTerms ?? matchedClauseTerms(text, clauses, q.caseSensitive);
   if (q.rank === "relevance" && rawTerms.length > 0 && !re) {
-    const rankedMatches: Array<{ i: number; pos: number; tier: number }> = [];
+    const uniqueTerms = [...new Set(rawTerms)];
+    const rankedMatches: Array<{
+      i: number;
+      pos: number;
+      tier: number;
+      covered: Set<number>;
+    }> = [];
     all.forEach((line, i) => {
       const searchable = q.palette ? formulaText(line) : line;
-      const m = bestLineTermMatch(searchable, rawTerms, q.caseSensitive);
-      if (m)
+      const folded = q.caseSensitive ? searchable : searchable.toLowerCase();
+      let best: { tier: number; at: number } | null = null;
+      const covered = new Set<number>();
+      for (let t = 0; t < uniqueTerms.length; t++) {
+        const m = termMatch(searchable, folded, uniqueTerms[t], q.caseSensitive);
+        if (!m) continue;
+        covered.add(t);
+        if (!best || m.tier < best.tier || (m.tier === best.tier && m.at < best.at)) {
+          best = m;
+        }
+      }
+      if (best)
         rankedMatches.push({
           i,
-          pos: searchable === line ? m.at : originalPosition(line, m.at),
-          tier: m.tier,
+          pos: searchable === line ? best.at : originalPosition(line, best.at),
+          tier: best.tier,
+          covered,
         });
     });
-    rankedMatches.sort((a, b) => a.tier - b.tier || a.i - b.i);
-    const shown = rankedMatches.slice(0, max);
+    rankedMatches.sort((a, b) => b.covered.size - a.covered.size || a.tier - b.tier || a.i - b.i);
+    let shown: typeof rankedMatches;
+    if (max > 1 && uniqueTerms.length > 1 && rankedMatches.length > 1) {
+      shown = [rankedMatches[0]];
+      const covered = new Set(rankedMatches[0].covered);
+      for (let k = 1; k < rankedMatches.length && shown.length < max; k++) {
+        const cand = rankedMatches[k];
+        if ([...cand.covered].some((t) => !covered.has(t))) {
+          shown.push(cand);
+          for (const t of cand.covered) covered.add(t);
+        }
+      }
+      if (!q.palette) {
+        for (let k = 1; k < rankedMatches.length && shown.length < max; k++) {
+          if (!shown.includes(rankedMatches[k])) shown.push(rankedMatches[k]);
+        }
+      }
+    } else {
+      shown = rankedMatches.slice(0, max);
+    }
     const context = q.context ?? 0;
     const keep = new Map<number, number>();
     for (const { i } of shown) {
@@ -766,6 +807,14 @@ function conditions(q: SearchQuery, opts: { table?: "entries" | "said"; cold?: b
   if (q.agentId !== undefined) {
     if (table === "said") add("e.agent_id = ?", q.agentId);
     else add("0");
+  } else if (q.agentIds !== undefined) {
+    if (table !== "said" || q.agentIds.length === 0) add("0");
+    else if (q.agentIds.length === 1) add("e.agent_id = ?", q.agentIds[0]);
+    else add("e.agent_id in (select value from json_each(?))", JSON.stringify(q.agentIds));
+  }
+  if (q.role !== undefined) {
+    if (table === "said") add("e.role = ?", q.role);
+    else add("0");
   }
   if (q.depth) add(q.depth === "main" ? "e.depth = 0" : "e.depth > 0");
   if (q.subagentTaskId != null) add("e.subagent_task_id = ?", q.subagentTaskId);
@@ -835,6 +884,12 @@ function conditions(q: SearchQuery, opts: { table?: "entries" | "said"; cold?: b
       return tests.join(" and ");
     });
     where.push(`(${branches.join(" or ")})`);
+  }
+  if (q.excludes?.length) {
+    for (const ex of q.excludes) {
+      const expr = containsExpr("e.text", ex, q.caseSensitive);
+      add(`not (${expr.sql})`, ...expr.params);
+    }
   }
   if (q.regex) add(q.caseSensitive ? "regexp(?, e.text)" : "iregexp(?, e.text)", q.regex);
   if (table === "entries" && q.call) {

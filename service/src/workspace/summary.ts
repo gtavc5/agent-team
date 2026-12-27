@@ -208,3 +208,39 @@ export function summarizeHistoryPage(
     hasMore: older.length > limit,
   };
 }
+
+export function summarizeHistoryAfter(
+  all: readonly Message[],
+  after: number,
+  limit: number,
+  opts?: WireMessageOptions,
+) {
+  const newer = all.filter((m) => m.timestamp > after);
+  // Replay timestamp ties at the cursor so the client dedupes by ID cleanly.
+  const tied = limit === 0 ? [] : all.filter((m) => m.timestamp === after);
+  return {
+    messages: limit === 0 ? [] : summarizeMessages([...tied, ...newer.slice(0, limit)], opts),
+    hasNewer: newer.length > limit,
+  };
+}
+
+export function summarizeHistoryAround(
+  all: readonly Message[],
+  aroundId: string,
+  limit: number,
+  opts?: WireMessageOptions,
+) {
+  const index = all.findIndex((m) => m.id === aroundId);
+  if (index < 0 || limit <= 0) {
+    return { messages: [], hasMore: false, hasNewer: false };
+  }
+  const halfBefore = Math.floor(limit / 2);
+  let start = Math.max(0, index - halfBefore);
+  const end = Math.min(all.length, start + limit);
+  if (end - start < limit) start = Math.max(0, end - limit);
+  return {
+    messages: summarizeMessages(all.slice(start, end), opts),
+    hasMore: start > 0,
+    hasNewer: end < all.length,
+  };
+}

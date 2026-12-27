@@ -120,6 +120,7 @@ export class WorkspaceHub {
       codexAuth: this.deps.catalog.auth,
       globalFast: this.deps.globalFast.current(),
       sessionSearch: true,
+      historyWindow: true,
       globalCommands,
       commandsByAgent,
       extensionUi: allWorkspaces.flatMap((w) => w.getExtensionUi()),

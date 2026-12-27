@@ -3,61 +3,99 @@
 }
 .time-machine {
   position: absolute;
-  right: 2px;
-  top: 50%;
-  transform: translateY(-50%);
   z-index: var(--z-float);
+  width: 36px;
 }
 .turn-ticks {
   position: relative;
-  max-height: min(60vh, 520px);
-  width: 32px;
-  overflow: auto;
-  overscroll-behavior: contain;
-  scrollbar-width: none;
-  padding-block: 16px;
-  mask-image: linear-gradient(transparent, black 16px, black calc(100% - 16px), transparent);
-  & button {
-    width: 100%;
-    height: 12px;
-    display: flex;
-    align-items: center;
-    justify-content: end;
-    padding-right: 5px;
-    color: var(--text-muted);
-    &::after {
-      content: "";
-      width: 10px;
-      height: 1px;
-      background: currentColor;
-      opacity: 0.52;
-      transition: width var(--motion-fast) var(--ease-out);
-    }
-    &[aria-current="true"] {
-      color: var(--accent);
-      &::after {
-        opacity: 1;
-      }
-    }
-    &:has(+ button + button:is(:hover, :focus-visible))::after,
-    &:is(:hover, :focus-visible) + button + button::after {
-      width: 13px;
-    }
-    &:has(+ button:is(:hover, :focus-visible))::after,
-    &:is(:hover, :focus-visible) + button::after {
-      width: 17px;
-    }
-    &:is(:hover, :focus-visible)::after {
-      width: 22px;
-      transform: scaleY(1.5);
-      opacity: 1;
-      background: var(--text-primary);
-    }
+  width: 100%;
+  height: 100%;
+  overflow-y: clip;
+  cursor: pointer;
+  user-select: none;
+  touch-action: none;
+  /* Back-to-back with .messages's scrollbar across .chat-lane's right border. */
+  &::after {
+    content: "";
+    position: absolute;
+    inset: 0 auto 0 2px;
+    width: 1px;
+    background: linear-gradient(
+      to bottom,
+      color-mix(in srgb, var(--text-primary) 22%, transparent) var(--progress, 100%),
+      color-mix(in srgb, var(--text-primary) 8%, transparent) var(--progress, 100%)
+    );
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity var(--motion-exit) var(--ease-out);
+  }
+  .time-machine:is([data-mode="scroll"], [data-mode="scrub"]) &::after {
+    opacity: 1;
+  }
+  &:focus-visible {
+    outline-offset: 2px;
   }
 }
-.turn-preview {
+.turn-reading-dot {
+  position: absolute;
+  left: 0.5px;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--text-primary) 55%, transparent);
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+.turn-desktop-grip {
+  position: absolute;
+  left: 0;
+  top: clamp(24px, var(--grip-y, var(--progress, 100%)), calc(100% - 24px));
+  width: 24px;
+  height: 48px;
+  transform: translateY(-50%);
+  pointer-events: none;
+  transition: opacity var(--motion-fast) var(--ease-out);
+  &::before {
+    content: "";
+    position: absolute;
+    inset: 7px auto 7px 1px;
+    width: 3px;
+    background: var(--text-primary);
+    border-radius: 2px;
+    opacity: 0.34;
+    transition: opacity var(--motion-fast) var(--ease-out);
+  }
+  .time-machine[data-mode="idle"] & {
+    opacity: 0.44;
+    transition: opacity var(--motion-exit) var(--ease-exit);
+  }
+  .time-machine[data-mode="tail"] & {
+    opacity: 0.52;
+  }
+  .time-machine[data-mode="scrub"] &::before {
+    opacity: 0.62;
+  }
+  /* Mirrored outward to the right of .chat-lane so ticks bloom away from the scrollbar. */
+  & i {
+    position: absolute;
+    left: 6px;
+    top: calc(50% - 1px);
+    height: 1.5px;
+    border-radius: 1px;
+    background: color-mix(in srgb, var(--text-primary) 78%, transparent);
+    pointer-events: none;
+    transition:
+      width var(--motion-popup) var(--ease-out),
+      opacity var(--motion-fast) var(--ease-out);
+  }
+}
+.turn-preview-wrap {
   position: absolute;
   right: 100%;
+  padding-right: 8px;
+}
+.turn-preview {
+  position: relative;
   width: 288px;
   max-height: min(420px, 100dvh - 16px);
   overflow-y: auto;
@@ -69,6 +107,46 @@
   box-shadow: var(--island-shadow);
   padding: 2px 11px;
   font-size: var(--fs-text);
+  transition:
+    opacity var(--motion-fast) var(--ease-out),
+    scale var(--motion-popup) var(--ease-out);
+  transform-origin: right center;
+  @starting-style {
+    opacity: 0;
+    scale: 0.97;
+  }
+}
+.turn-track .turn-preview {
+  position: absolute;
+}
+body[data-wallpaper] .time-machine .turn-preview {
+  background: color-mix(in srgb, var(--glass-color) 80%, transparent);
+}
+.time-machine .turn-position {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 0 4px;
+  border-bottom: 1px solid var(--glass-divider);
+  color: var(--text-secondary);
+  font-size: var(--fs-meta);
+  font-variant-numeric: tabular-nums;
+}
+.turn-current-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--accent-text);
+  font-size: var(--fs-tag);
+  font-weight: 500;
+  &::before {
+    content: "";
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--accent);
+  }
 }
 .turn-excerpt {
   position: relative;

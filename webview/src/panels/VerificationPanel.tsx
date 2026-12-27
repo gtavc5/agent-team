@@ -14,6 +14,70 @@ const LEASE = "verification.origin";
 
 type Request = { url: string; tab: boolean };
 
+function isIpLiteral(host: string): boolean {
+  return /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) || host.includes(":");
+}
+
+// Common multi-label public/shared suffixes where two sibling subdomains are
+// treated as cross-site by browsers (so SameSite=Lax cookies will not send).
+const SHARED_PARENT_SECOND_LABELS = new Set([
+  "co",
+  "com",
+  "net",
+  "org",
+  "gov",
+  "edu",
+  "ac",
+  "ne",
+  "or",
+  "go",
+  "mil",
+  "github",
+  "gitlab",
+  "pages",
+  "vercel",
+  "netlify",
+  "workers",
+  "ts",
+  "herokuapp",
+  "appspot",
+  "amazonaws",
+  "cloudfront",
+  "azurewebsites",
+  "fly",
+  "onrender",
+]);
+
+function isLikelyPublicSuffix(labels: readonly string[]): boolean {
+  if (labels.length < 2) return true;
+  if (labels.length === 2) {
+    return SHARED_PARENT_SECOND_LABELS.has(labels[0]);
+  }
+  return false;
+}
+
+// Same-host (different port) and sibling/nested subdomains of a private registrable
+// domain share a site so SameSite=Lax preview cookies work inside an iframe.
+function sameSitePreviewHost(previewHost: string, pageHost: string): boolean {
+  const a = previewHost.toLowerCase().replace(/\.$/, "");
+  const b = pageHost.toLowerCase().replace(/\.$/, "");
+  if (a === b) return true;
+  if (isIpLiteral(a) || isIpLiteral(b)) return false;
+  const aParts = a.split(".");
+  const bParts = b.split(".");
+  if (aParts.length < 2 || bParts.length < 2) return false;
+  if (a.endsWith(`.${b}`) && !isLikelyPublicSuffix(bParts)) return true;
+  if (b.endsWith(`.${a}`) && !isLikelyPublicSuffix(aParts)) return true;
+  if (aParts.length >= 3 && bParts.length >= 3) {
+    const parentA = aParts.slice(1);
+    const parentB = bParts.slice(1);
+    if (parentA.join(".") === parentB.join(".") && !isLikelyPublicSuffix(parentA)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function VerificationPanel({
   workspace,
   chrome,
@@ -56,6 +120,7 @@ function Preview({ link }: { link?: { url: string } }) {
   const [address, setAddress] = useState(() => link?.url ?? readSetting(LEASE) ?? "");
   const [frame, setFrame] = useState<string>();
   const [notice, setNotice] = useState("");
+  const [canOpenInTab, setCanOpenInTab] = useState(false);
   const [replace, setReplace] = useState<{ from: string; request: Request }>();
   const current = useRef<AbortController | null>(null);
 
@@ -65,6 +130,7 @@ function Preview({ link }: { link?: { url: string } }) {
       current.current?.abort();
       setReplace(undefined);
       setFrame(undefined);
+      setCanOpenInTab(false);
       setNotice(
         event.newValue
           ? `Preview switched to ${event.newValue} in another tab.`
@@ -82,6 +148,7 @@ function Preview({ link }: { link?: { url: string } }) {
     current.current?.abort();
     setReplace(undefined);
     setNotice("");
+    setCanOpenInTab(false);
     const raw = request.url.trim();
     const target = URL.parse(/^https?:\/\//i.test(raw) ? raw : `http://${raw}`);
     if (!target || target.username || target.password)
@@ -108,13 +175,19 @@ function Preview({ link }: { link?: { url: string } }) {
       const preview = new URL(body.url);
       if (preview.origin === location.origin || !/^https?:$/.test(preview.protocol))
         throw new Error("A separate preview origin is required.");
-      if (
-        !tab &&
-        ((location.protocol === "https:" && preview.protocol === "http:") ||
-          preview.hostname !== location.hostname)
-      ) {
-        setNotice("Open in a new tab, or configure an HTTPS preview origin on this host.");
-        return;
+      if (!tab) {
+        if (location.protocol === "https:" && preview.protocol === "http:") {
+          setCanOpenInTab(true);
+          setNotice(
+            "Cannot embed HTTP preview inside an HTTPS page. Configure [preview].preview_origin with an HTTPS origin, or open it in a new tab.",
+          );
+          return;
+        }
+        if (!sameSitePreviewHost(preview.hostname, location.hostname)) {
+          setCanOpenInTab(true);
+          setNotice("Preview origin is on another site and cannot embed inline.");
+          return;
+        }
       }
       writeSetting(LEASE, target.origin);
       if (tab) {
@@ -186,8 +259,21 @@ function Preview({ link }: { link?: { url: string } }) {
           </button>
         </div>
       ) : notice ? (
-        <div className="verification-hint" role="status">
-          {notice}
+        <div
+          className={canOpenInTab ? "verification-hint verification-fallback" : "verification-hint"}
+          role="status"
+        >
+          <span>{notice}</span>
+          {canOpenInTab && (
+            <button
+              type="button"
+              className="btn-inline"
+              onClick={() => void open({ url: address, tab: true })}
+            >
+              <Icon name="external" />
+              Open in new tab
+            </button>
+          )}
         </div>
       ) : (
         !frame && (

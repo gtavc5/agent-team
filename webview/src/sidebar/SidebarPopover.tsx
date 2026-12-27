@@ -6,6 +6,7 @@ import "./SidebarPopover.css";
 
 export function SidebarPopover({
   label,
+  heading,
   icon,
   triggerContent,
   onOpenChange,
@@ -18,6 +19,7 @@ export function SidebarPopover({
   children,
 }: {
   label: string;
+  heading?: string;
   icon?: IconName;
   triggerContent?: ReactNode;
   headerAction?: ReactNode;
@@ -129,19 +131,21 @@ export function SidebarPopover({
             onOpenChange?.(visible);
           }}
         >
-          <header>
-            <h2 title={hint}>{label}</h2>
-            {headerAction}
-            <button
-              type="button"
-              aria-label={`Close ${label.toLowerCase()}`}
-              title={`Close ${label.toLowerCase()}`}
-              popoverTarget={id}
-              popoverTargetAction="hide"
-            >
-              <Icon name="close" />
-            </button>
-          </header>
+          {(open || typeof children !== "function") && (
+            <header>
+              <h2 title={hint}>{heading ?? label}</h2>
+              {headerAction}
+              <button
+                type="button"
+                aria-label={`Close ${label.toLowerCase()}`}
+                title={`Close ${label.toLowerCase()}`}
+                popoverTarget={id}
+                popoverTargetAction="hide"
+              >
+                <Icon name="close" />
+              </button>
+            </header>
+          )}
           {typeof children === "function" ? children(open) : children}
         </section>,
         document.body,

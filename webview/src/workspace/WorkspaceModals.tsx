@@ -1,7 +1,6 @@
-import { Toast } from "../ui/Toast";
 import type { ComponentProps, ReactNode } from "react";
 import type { Project, UiDialogRequest, Workspace } from "../domain/client";
-import { uiDialogKey, type selectUiDialogs } from "../state/uiDialogs";
+import { uiDialogKey } from "../state/uiDialogs";
 import {
   AddAgentDialog,
   CodexSetupDialog,
@@ -10,6 +9,8 @@ import {
   CreateWorkspaceDialog,
 } from "./dialogs";
 import { UiDialogModal } from "./UiDialogModal";
+
+export { WorkspaceDialogAlert } from "./WorkspaceDialogAlert";
 
 export type BaseModal =
   | { kind: "createSession"; path?: string }
@@ -180,33 +181,6 @@ export function WorkspaceModals(props: WorkspaceModalsProps) {
         />
       )}
     </>
-  );
-}
-
-export function WorkspaceDialogAlert({
-  requests: { currentDialog, otherDialog, otherDialogCount },
-  onSelectWorkspace,
-}: {
-  requests: ReturnType<typeof selectUiDialogs>;
-  onSelectWorkspace: (id: string) => void;
-}) {
-  if (currentDialog || !otherDialog) return null;
-  return (
-    <Toast
-      role="alert"
-      tone="warning"
-      title={
-        otherDialogCount === 1 ? "1 session needs you" : `${otherDialogCount} sessions need you`
-      }
-    >
-      <button
-        type="button"
-        className="btn-inline btn-quiet"
-        onClick={() => onSelectWorkspace(otherDialog.workspaceId)}
-      >
-        Open session
-      </button>
-    </Toast>
   );
 }
 

@@ -168,6 +168,7 @@ export interface WorkspaceState {
   messages?: Message[];
   createdAt: number;
   lastActivityAt?: number;
+  lastPreview?: string;
   archivedAt?: number | null;
   projectLink?: ProjectLink;
   aside?: AsideState;

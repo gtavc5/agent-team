@@ -1,4 +1,7 @@
+import { execFileSync } from "node:child_process";
+import * as os from "node:os";
 import { decodeMessageBody } from "../../src/workspace/history-db";
+import { projectHits, projectHitsPage } from "../../src/server/palette-search";
 // Real Server and history.db, with offline sessions.
 import { describe, it, expect, beforeEach, afterEach, onTestFinished, vi } from "vitest";
 import * as fs from "fs";
@@ -372,5 +375,220 @@ describe("a real server saving histories", () => {
     const note = await wait(workspaceFrame("new_message", "ws-a"), before);
     expect(note.message).not.toHaveProperty("context");
     expect(initialAgent((await connectClient(port)).frames, "ws-a")).toEqual(cleared.agent);
+  });
+
+  it("pages anchored windows via around/after without loading intermediate history", async () => {
+    const all: Message[] = [];
+    for (let i = 0; i < 60; i++) {
+      // Include a timestamp tie between user and assistant on turn 15.
+      const ts = i === 15 ? 5000 : 1000 + i * 2;
+      all.push(userMsg(`u${i}`, `Question ${i}`, ts));
+      all.push(msg(`a${i}`, `Answer ${i}`, i === 15 ? 5000 : ts + 1, { replyTo: `u${i}` }));
+    }
+    await using server = await start(seed([ws("ws-a", all)]));
+    const { frames, send, next } = server;
+    const init = frames.find((f) => f.type === "init");
+    expect(init?.historyWindow).toBe(true);
+
+    // Jump directly around turn 10 with a 10-message window.
+    send({ type: "load_messages", workspaceId: "ws-a", around: "u10", limit: 10 });
+    const centered = await next("workspace_messages");
+    const centeredMsgs = centered.messages as Message[];
+    expect(centered.around).toBe("u10");
+    expect(centered.hasMore).toBe(true);
+    expect(centered.hasNewer).toBe(true);
+    expect(centeredMsgs).toHaveLength(10);
+    expect(centeredMsgs.map((m) => m.id)).toContain("u10");
+
+    // Page forward past the timestamp tie at turn 15.
+    const lastTs = centeredMsgs.at(-1)!.timestamp;
+    send({ type: "load_messages", workspaceId: "ws-a", after: lastTs, limit: 20 });
+    const forward = await next("workspace_messages");
+    const forwardMsgs = forward.messages as Message[];
+    expect(forward.after).toBe(lastTs);
+    expect(forward.hasNewer).toBe(true);
+    expect(forwardMsgs.map((m) => m.id)).toContain("u15");
+    expect(forwardMsgs.map((m) => m.id)).toContain("a15");
+
+    // Page forward to the live tail clears hasNewer.
+    const tailAfter = all[all.length - 6].timestamp;
+    send({ type: "load_messages", workspaceId: "ws-a", after: tailAfter, limit: 20 });
+    const toTail = await next("workspace_messages");
+    expect(toTail.hasNewer).toBe(false);
+    expect((toTail.messages as Message[]).at(-1)?.id).toBe("a59");
+  });
+
+  it("includes lastPreview across restart and separates local_bash from subagents in init turnProgress", async () => {
+    const fixture = seed([
+      ws("ws-a", [
+        userMsg("u1", "Check memory usage", 1000),
+        msg("a1", "Memory looks clean.", 1001),
+      ]),
+    ]);
+    await using server = await start(fixture);
+    expect(initialWorkspace(server.frames, "ws-a").lastPreview).toBe("Memory looks clean.");
+
+    const session = server.session("ws-a");
+    Object.assign(session, {
+      backgroundTaskList: [
+        { id: "bg-1", type: "local_bash", description: "npm test", since: Date.now() },
+        { id: "sa-2", type: "local_agent", description: "scout", since: Date.now() },
+      ],
+    });
+    session.emit("runState", "waiting");
+    const waitingClient = await connectClient(server.port);
+    expect(initialWorkspace(waitingClient.frames, "ws-a").agents[0].turnProgress).toMatchObject({
+      subagentCount: 1,
+      subagentLabel: "scout",
+      backgroundCount: 1,
+      backgroundLabel: "npm test",
+    });
+  });
+
+  it("ranks active-project and boundary file hits before the 20-hit cap, honors OR/-exclude/from:, and paginates deterministically", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "yaat-palette-rank-"));
+    onTestFinished(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    const makeProj = (id: string, name: string, files: string[]) => {
+      const root = path.join(tmp, id);
+      fs.mkdirSync(root, { recursive: true });
+      execFileSync("git", ["init", "-q"], { cwd: root });
+      for (const rel of files) {
+        const full = path.join(root, rel);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, "hello\n");
+      }
+      return { id, name, root, leadWorkspaceId: `ws-${id}`, createdAt: 1, objectives: [] };
+    };
+    const projA = makeProj(
+      "a",
+      "Noisy A",
+      Array.from({ length: 16 }, (_, i) => `primitives/f-${i}.ts`),
+    );
+    const projB = makeProj(
+      "b",
+      "Noisy B",
+      Array.from({ length: 16 }, (_, i) => `commitments/i-${i}.ts`),
+    );
+    const active = makeProj("active", "Active", ["MIT-LICENSE.md", "primitives/other.ts"]);
+    fs.writeFileSync(
+      path.join(active.root, "code.ts"),
+      [
+        "needle skip 1",
+        "needle skip 2",
+        "needle skip 3",
+        "needle skip 4",
+        "needle valid 5",
+        `needle ${"x".repeat(220)} skip-far`,
+      ].join("\n") + "\n",
+    );
+    const projects = [projA, projB, active] as never;
+    const mgr = { issueSets: () => ({}), paths: () => undefined } as never;
+    const run = (query: string) =>
+      projectHits(mgr, { projects, query }, new AbortController().signal, {
+        includeRepo: true,
+        activeProjectId: "active",
+      });
+
+    // Active-project basename match beats 32 mid-word directory hits before the 20-hit cap.
+    const mitFiles = (await run("MIT")).filter((h) => h.kind === "file");
+    expect(mitFiles).toHaveLength(20);
+    expect(mitFiles[0]).toMatchObject({ projectId: "active", path: "MIT-LICENSE.md" });
+
+    // OR evaluates all clauses; code -exclude runs on full lines before 4-hit cap; from: suppresses repo hits.
+    expect((await run("nonexistent OR MIT-LICENSE")).some((h) => h.path === "MIT-LICENSE.md")).toBe(
+      true,
+    );
+    expect((await run("needle -skip")).filter((h) => h.kind === "code").map((h) => h.line)).toEqual(
+      [5],
+    );
+    expect(
+      (await run("code.ts valid")).filter((h) => h.kind === "code").map((h) => h.line),
+    ).toEqual([5]);
+    expect(await run("from:Laffey MIT")).toEqual([]);
+
+    // Reversed project input order still produces identical pagination order.
+    const key = (h: { projectId?: string; path?: string; line?: number }) =>
+      `${h.projectId}:${h.path}:${h.line}`;
+    const fwd = await projectHitsPage(
+      mgr,
+      { projects: [projA, projB] as never, query: "hello" },
+      new AbortController().signal,
+      { includeRepo: true, offset: 0 },
+    );
+    const rev = await projectHitsPage(
+      mgr,
+      { projects: [projB, projA] as never, query: "hello" },
+      new AbortController().signal,
+      { includeRepo: true, offset: 0 },
+    );
+    expect(fwd.hits.map(key)).toEqual(rev.hits.map(key));
+  });
+
+  it("supports Google AND, -exclude, from:author, and multi-term snippets in palette search", async () => {
+    const room = ws(
+      "ws-a",
+      [
+        userMsg("u-1", "请检查 MIT 授权并对比 --force 行为", 1000),
+        msg(
+          "a-laffey-both",
+          "第一段：MIT 协议检查通过。\n中间很多其他内容。\n结尾：矩阵计算已收敛。",
+          1001,
+          { agentId: "a-1" },
+        ),
+        msg("a-laffey-bad", "MIT 矩阵但是包含 bad 噪声", 1002, { agentId: "a-1" }),
+        msg("a-allen", "MIT 矩阵结果来自另一个模型", 1003, { agentId: "a-2" }),
+      ],
+      5,
+    );
+    room.state.agents[0].name = "Laffey";
+    room.state.agents.push({ ...savedAgent("a-2", "Allen", ""), isDefault: false });
+    await using server = await start(seed([room]));
+
+    // 1. Explicit uppercase AND matches both terms (without requiring literal "and") and surfaces both in snippet.
+    server.send({ type: "search", query: "MIT AND 矩阵 -bad", palette: true });
+    const andFrame = await server.next("search_results");
+    const andIds = (andFrame.hits as Array<{ messageId: string }>).map((h) => h.messageId);
+    expect(andIds).toEqual(["a-allen", "a-laffey-both"]);
+    const splitHit = (andFrame.hits as Array<{ messageId: string; snippet: string }>).find(
+      (h) => h.messageId === "a-laffey-both",
+    )!;
+    expect(splitHit.snippet).toContain("MIT");
+    expect(splitHit.snippet).toContain("矩阵");
+
+    // 2. from:Laffey filters by agent name; from:user filters user turns; --force stays literal.
+    server.send({ type: "search", query: "from:Laffey MIT AND 矩阵 -bad", palette: true });
+    const fromLaffey = await server.next("search_results");
+    expect((fromLaffey.hits as Array<{ messageId: string }>).map((h) => h.messageId)).toEqual([
+      "a-laffey-both",
+    ]);
+
+    server.send({ type: "search", query: "from:user --force", palette: true });
+    const fromUser = await server.next("search_results");
+    expect((fromUser.hits as Array<{ messageId: string }>).map((h) => h.messageId)).toEqual([
+      "u-1",
+    ]);
+  });
+
+  it("paginates palette search with more flag and offset without duplicates", async () => {
+    const msgs = Array.from({ length: 65 }, (_, i) =>
+      msg(`m-${i}`, `包含高频字的消息 的 编号 ${i}`, 1000 + i),
+    );
+    await using server = await start(seed([ws("ws-page", msgs, 5)]));
+
+    server.send({ type: "search", query: "的", palette: true });
+    const page1 = await server.next("search_results");
+    expect((page1.hits as unknown[]).length).toBe(50);
+    expect(page1.more).toBe(true);
+    expect(page1.offset).toBeUndefined();
+
+    server.send({ type: "search", query: "的", palette: true, offset: 50 });
+    const page2 = await server.next("search_results");
+    expect((page2.hits as unknown[]).length).toBe(15);
+    expect(page2.more).toBe(false);
+    expect(page2.offset).toBe(50);
+
+    const ids1 = new Set((page1.hits as Array<{ messageId: string }>).map((h) => h.messageId));
+    const ids2 = (page2.hits as Array<{ messageId: string }>).map((h) => h.messageId);
+    expect(ids2.every((id) => !ids1.has(id))).toBe(true);
   });
 });

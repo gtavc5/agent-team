@@ -22,20 +22,28 @@ describe("Search Index", () => {
     execFileSync("git", ["init", "-q"], { cwd: root });
     writeFileSync(path.join(root, "modules.txt"), "@types/node\nmodules\n");
     execFileSync("git", ["add", "modules.txt"], { cwd: root });
-    const search = (term: string) =>
-      projectHits(manager, parsePaletteQuery(term, manager.list()), new AbortController().signal);
-    const hits = await search('@"Core Library" modules');
-    expect(hits.map((h) => h.workspaceId)).toEqual(Array(4).fill(lead.id));
-    expect(hits).toMatchObject([
-      { kind: "file", path: "modules.txt" },
+    const search = (term: string, includeRepo = false) =>
+      projectHits(manager, parsePaletteQuery(term, manager.list()), new AbortController().signal, {
+        includeRepo,
+      });
+    // Default search returns board + note destinations without mixing repo files/code.
+    const defaultHits = await search('@"Core Library" modules', false);
+    expect(defaultHits.map((h) => h.workspaceId)).toEqual(Array(2).fill(lead.id));
+    expect(defaultHits).toMatchObject([
       { kind: "board", targetId: "core/modules" },
       { kind: "note", targetId: "design" },
+    ]);
+    // Explicit Files search returns repo file + code destinations.
+    const repoResults = await search('@"Core Library" modules', true);
+    expect(repoResults.map((h) => h.workspaceId)).toEqual(Array(2).fill(lead.id));
+    expect(repoResults).toMatchObject([
+      { kind: "file", path: "modules.txt" },
       { kind: "code", path: "modules.txt", line: 2 },
     ]);
-    expect(await search('@"Core Library" modules.txt:7')).toMatchObject([
+    expect(await search('@"Core Library" modules.txt:7', true)).toMatchObject([
       { path: "modules.txt", line: 7 },
     ]);
-    expect(await search("@types/node")).toMatchObject([
+    expect(await search("@types/node", true)).toMatchObject([
       { kind: "code", path: "modules.txt", line: 1 },
     ]);
   });
@@ -202,9 +210,14 @@ describe("Search Index", () => {
     const sidebarRes = await sidebarHits(history, "sidebar", sessions, 10);
     expect(sidebarRes.map((h) => h.messageId)).toEqual(["m-sidebar-cap", "m-sidebar-sub"]);
 
-    // Non-alnum edges ("pi-sessions", "-Wall") match as Tier 0.
-    const dashRes = await sidebarHits(history, "pi-sessions -Wall", sessions, 10);
+    // Non-alnum edges ("pi-sessions", quoted "-Wall", or lone "-Wall") match as Tier 0,
+    // while unquoted "-Wall" after a positive term acts as Google exclude.
+    const dashRes = await sidebarHits(history, 'pi-sessions "-Wall"', sessions, 10);
     expect(dashRes.map((h) => h.messageId)).toEqual(["m-dash"]);
+    const loneDashRes = await sidebarHits(history, "-Wall", sessions, 10);
+    expect(loneDashRes.map((h) => h.messageId)).toEqual(["m-dash"]);
+    const excludeDashRes = await sidebarHits(history, "pi-sessions -Wall", sessions, 10);
+    expect(excludeDashRes).toEqual([]);
   });
 
   it("supports paginated relevance ranking cleanly in searchNamed", async () => {

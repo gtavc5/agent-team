@@ -87,6 +87,7 @@ export type ComposerDraftSnapshot = {
 export type ComposerDraftContext = {
   workspaceId: string | null;
   selectedWsId: RefObject<string | null>;
+  textareaRef?: RefObject<HTMLTextAreaElement | null>;
   hasComposer: boolean;
   sealed: boolean;
   usesPi?: (
@@ -259,7 +260,7 @@ function sameDraft(a: ComposerDraft, b: ComposerDraft): boolean {
 }
 
 export class ComposerDraftStore {
-  readonly textareaRef = { current: null as HTMLTextAreaElement | null };
+  readonly textareaRef: { current: HTMLTextAreaElement | null };
 
   private readonly graduated = new Map<string, string>();
   private readonly drafts = new Map<string, VersionedDraft>();
@@ -281,6 +282,7 @@ export class ComposerDraftStore {
   private snapshot: ComposerDraftSnapshot;
 
   constructor(private context: ComposerDraftContext) {
+    this.textareaRef = context.textareaRef ?? { current: null };
     this.snapshot = this.readSnapshot();
   }
 

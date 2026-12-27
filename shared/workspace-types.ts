@@ -174,6 +174,17 @@ export interface AgentBaseInfo {
   backend?: Backend;
 }
 
+export interface AgentTurnProgress {
+  toolCount: number;
+  lastTool?: string;
+  phase?: "thinking" | "tool" | "replying";
+  subagentCount?: number;
+  subagentLabel?: string;
+  backgroundCount?: number;
+  backgroundLabel?: string;
+  preview?: string;
+}
+
 export interface AgentRuntimeFields {
   // Both capability and identity: null unless this specific turn can accept manual steering.
   steerTurnId: string | null;
@@ -183,6 +194,7 @@ export interface AgentRuntimeFields {
   retryPending: boolean;
   state: RunState;
   activity: string | null;
+  turnProgress?: AgentTurnProgress | null;
   compacting?: boolean;
   lastStreamAt?: number;
   retryLabel?: string;
@@ -225,6 +237,7 @@ export interface WireWorkspaceInfo {
   messages: WireMessage[];
   createdAt: number;
   lastMessageAt?: number;
+  lastPreview?: string;
   archivedAt?: number | null;
   projectLink?: ProjectLink;
   awaitsUser?: boolean;

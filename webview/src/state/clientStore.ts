@@ -17,6 +17,7 @@ import {
   type Workspace,
 } from "../domain/client";
 import { FAST_NOTICE_ID, sameAgent } from "../../../shared/extension-ui";
+import { summarizeLastPreview } from "../../../shared/peek-summary";
 import type { QuotaState } from "../../../shared/quota";
 import type { UiDialogRequest as WireDialog } from "../../../shared/ui-dialog";
 import type { GlobalFastState, UiDialogIdentity } from "../../../shared/workspace-types";
@@ -47,6 +48,7 @@ export interface ClientState {
   projects: Project[];
   uiPrefs?: InitFrame["uiPrefs"];
   sessionSearch?: boolean;
+  historyWindow?: boolean;
   issues: Record<string, IssueModules>;
   user: typeof DEFAULT_USER;
   presets: AgentPreset[];
@@ -60,7 +62,14 @@ export interface ClientState {
   commandsByAgent: CommandsByAgent;
   quota: QuotaState | null;
   systemStatus: SystemStatus | null;
-  searchResults: { query: string; hits: SearchHit[]; scope?: SearchScope };
+  searchResults: {
+    query: string;
+    hits: SearchHit[];
+    scope?: SearchScope;
+    files?: boolean;
+    more?: boolean;
+    offset?: number;
+  };
   dirSuggestions: { prefix: string; dirs: string[] };
   extensionUi: LiveUi;
   pendingDialogs: UiDialogRequest[];
@@ -179,6 +188,41 @@ function applyMessagesPageToWorkspace(
 ): Workspace {
   const incoming = frame.messages;
   const hasMore = Boolean(frame.hasMore);
+  const around = frame.around ?? null;
+  if (around != null) {
+    // Reject stale or cancelled anchored jumps so late replies never overwrite
+    // the user's current transcript window.
+    if (w.loadingAround !== around) return w;
+    // Missing target: leave the current transcript intact so the reader can notify.
+    if (incoming.length === 0)
+      return { ...w, loadingOlder: false, loadingNewer: false, loadingAround: undefined };
+    const hasNewer = Boolean(frame.hasNewer);
+    return {
+      ...w,
+      messages: keepList(w.messages, incoming),
+      messagesLoaded: true,
+      ...(hasNewer ? {} : { messagesEpoch: epoch }),
+      hasMore,
+      hasNewer,
+      loadingOlder: false,
+      loadingNewer: false,
+      loadingAround: undefined,
+    };
+  }
+  const after = frame.after ?? null;
+  if (after != null) {
+    if (!w.messagesLoaded || !w.hasNewer || after !== w.messages.at(-1)?.timestamp) return w;
+    const existingIds = new Set(w.messages.map((m) => m.id));
+    const newMsgs = incoming.filter((m) => !existingIds.has(m.id));
+    const hasNewer = Boolean(frame.hasNewer);
+    return {
+      ...w,
+      messages: newMsgs.length ? [...w.messages, ...newMsgs] : w.messages,
+      ...(hasNewer ? {} : { messagesEpoch: epoch }),
+      hasNewer,
+      loadingNewer: false,
+    };
+  }
   // Set on older-page replies; null/absent on a fetch of the newest page.
   const before = frame.before ?? null;
   if (before != null) {
@@ -193,6 +237,22 @@ function applyMessagesPageToWorkspace(
       loadingOlder: false,
     };
   }
+  // Returning from a detached historical slice replaces it cleanly instead of
+  // splicing a disjoint old window onto the live tail.
+  if (w.hasNewer) {
+    return {
+      ...w,
+      messages: keepList(w.messages, incoming),
+      messagesLoaded: true,
+      messagesEpoch: epoch,
+      lastPreview: summarizeLastPreview(incoming) ?? w.lastPreview,
+      hasMore,
+      hasNewer: false,
+      loadingOlder: false,
+      loadingNewer: false,
+      loadingAround: undefined,
+    };
+  }
   // The newest page wins where it overlaps even a contiguous live tail.
   const merged = mergeLatestPage(w.messages, incoming);
   // A complete snapshot can prove an older cached row was removed.
@@ -205,9 +265,13 @@ function applyMessagesPageToWorkspace(
     // An unpaged reply stamps this epoch (roots and bundled asides alike),
     // so an open aside waits for its parent instead of refetching standalone.
     messagesEpoch: epoch,
+    lastPreview: summarizeLastPreview(messages) ?? w.lastPreview,
     hasMore: messages.length > incoming.length ? !w.messagesLoaded || w.hasMore : hasMore,
+    hasNewer: false,
     // A newest-page reply cannot complete a request still targeting the same cursor.
     loadingOlder: !!w.loadingOlder && messages[0]?.timestamp === w.messages[0]?.timestamp,
+    loadingNewer: false,
+    loadingAround: undefined,
   };
 }
 
@@ -462,6 +526,46 @@ export class ClientStore {
     );
   }
 
+  markLoadingNewer(workspaceId: string, after: number): void {
+    this.updateWorkspace(workspaceId, (w) =>
+      w.messagesLoaded && w.hasNewer && w.messages.at(-1)?.timestamp === after
+        ? { ...w, loadingNewer: true }
+        : w,
+    );
+  }
+
+  markLoadingAround(workspaceId: string, around: string): void {
+    this.updateWorkspace(workspaceId, (w) => ({ ...w, loadingAround: around }));
+  }
+
+  cancelLoadingAround(workspaceId: string): void {
+    this.updateWorkspace(workspaceId, (w) =>
+      w.loadingAround !== undefined ? { ...w, loadingAround: undefined } : w,
+    );
+  }
+
+  clearLoadingHistory(workspaceIds?: Iterable<string>): void {
+    const ids = workspaceIds ? new Set(workspaceIds) : null;
+    const clear = (list: Workspace[]) =>
+      keepList(
+        list,
+        list.map((w) =>
+          (!ids || ids.has(w.id)) && (w.loadingOlder || w.loadingNewer || w.loadingAround)
+            ? keepRecord(w, {
+                ...w,
+                loadingOlder: false,
+                loadingNewer: false,
+                loadingAround: undefined,
+              })
+            : w,
+        ),
+      );
+    this.commit({
+      workspaces: clear(this.state.workspaces),
+      asides: clear(this.state.asides),
+    });
+  }
+
   // Failed root refresh: advance only the root epoch, leaving the aside's
   // older epoch (and cached messages/loaded state) untouched.
   markRefreshAttempted(workspaceIds: Iterable<string>): void {
@@ -542,11 +646,15 @@ export class ClientStore {
         const isAside = !!info.aside || this.state.asides.some((w) => w.id === info.id);
         const merge = (w: Workspace) => ({
           ...info,
+          lastPreview: info.lastPreview ?? w.lastPreview,
           messages: w.messages,
           messagesLoaded: w.messagesLoaded,
           messagesEpoch: w.messagesEpoch,
           hasMore: w.hasMore,
+          hasNewer: w.hasNewer,
           loadingOlder: w.loadingOlder,
+          loadingNewer: w.loadingNewer,
+          loadingAround: w.loadingAround,
         });
         if (isAside) {
           const asides =
@@ -755,6 +863,7 @@ export class ClientStore {
           lastStreamAt: agent.lastStreamAt,
           compacting: agent.compacting,
           retryLabel: agent.retryLabel,
+          turnProgress: agent.turnProgress ?? undefined,
         }));
         break;
       }
@@ -765,12 +874,18 @@ export class ClientStore {
 
       case "new_message":
         this.flushStreamEvents();
-        this.updateWorkspace(msg.workspaceId, (w) => ({
-          ...w,
-          messages: [...w.messages, msg.message],
-          lastMessageAt: Math.max(w.lastMessageAt ?? w.createdAt, msg.message.timestamp),
-          queued: msg.queued ?? w.queued,
-        }));
+        this.updateWorkspace(msg.workspaceId, (w) => {
+          const messages = w.hasNewer ? w.messages : [...w.messages, msg.message];
+          const preview = summarizeLastPreview([msg.message]);
+          return {
+            ...w,
+            // Never splice live tail messages onto a detached historical slice.
+            messages,
+            ...(preview && { lastPreview: preview }),
+            lastMessageAt: Math.max(w.lastMessageAt ?? w.createdAt, msg.message.timestamp),
+            queued: msg.queued ?? w.queued,
+          };
+        });
         break;
 
       case "stream_event":
@@ -808,6 +923,7 @@ export class ClientStore {
           compacting: undefined,
           lastStreamAt: undefined,
           retryLabel: undefined,
+          turnProgress: undefined,
         }));
         break;
 
@@ -830,7 +946,10 @@ export class ClientStore {
           messages: keepList(w.messages, []),
           messagesLoaded: false,
           hasMore: false,
+          hasNewer: false,
           loadingOlder: false,
+          loadingNewer: false,
+          loadingAround: undefined,
         }));
         break;
 
@@ -882,11 +1001,37 @@ export class ClientStore {
 
       case "search_results": {
         const { searchResults } = this.state;
+        const sameQuery =
+          msg.query === searchResults.query &&
+          msg.files === searchResults.files &&
+          msg.scope?.workspaceId === searchResults.scope?.workspaceId &&
+          msg.scope?.agentId === searchResults.scope?.agentId;
+        const isAppend = typeof msg.offset === "number" && msg.offset > 0 && sameQuery;
+        let nextHits: SearchHit[];
+        if (isAppend) {
+          const keyOf = (h: SearchHit) =>
+            `${h.kind ?? "said"}\0${h.workspaceId}\0${h.messageId}\0${h.path ?? ""}\0${h.line ?? ""}\0${h.targetId ?? ""}`;
+          const seen = new Set(searchResults.hits.map(keyOf));
+          const merged = [...searchResults.hits];
+          for (const hit of msg.hits) {
+            const k = keyOf(hit);
+            if (!seen.has(k)) {
+              seen.add(k);
+              merged.push(hit);
+            }
+          }
+          nextHits = merged;
+        } else {
+          nextHits = keepList(searchResults.hits, msg.hits);
+        }
         this.commit({
           searchResults: keepRecord(searchResults, {
             query: msg.query,
             scope: msg.scope,
-            hits: keepList(searchResults.hits, msg.hits),
+            files: msg.files,
+            more: msg.more,
+            offset: msg.offset ?? 0,
+            hits: nextHits,
           }),
         });
         break;
@@ -953,10 +1098,12 @@ export class ClientStore {
         return old?.messagesLoaded
           ? keepRecord(old, {
               ...w,
+              lastPreview: w.lastPreview ?? old.lastPreview,
               messages: old.messages,
               messagesLoaded: true,
               messagesEpoch: old.messagesEpoch,
               hasMore: old.hasMore,
+              hasNewer: old.hasNewer,
             })
           : w;
       });
@@ -990,6 +1137,7 @@ export class ClientStore {
       projects: msg.projects ?? [],
       uiPrefs: msg.uiPrefs,
       sessionSearch: msg.sessionSearch === true,
+      historyWindow: msg.historyWindow === true,
       issues: msg.issues ?? {},
       quota: msg.quota ?? null,
       snapshotReady: true,
@@ -1126,10 +1274,8 @@ export class ClientStore {
     const pendingDelivery =
       status === "starting" || status === "dispatching" ? msg.pendingDelivery : undefined;
     this.flushStreamEvents();
-    this.updateWorkspace(workspaceId, (w) => ({
-      ...w,
-      queued: msg.queued ?? w.queued,
-      messages: keepList(
+    this.updateWorkspace(workspaceId, (w) => {
+      const nextMessages = keepList(
         w.messages,
         w.messages.map((m) =>
           m.id !== messageId
@@ -1154,8 +1300,16 @@ export class ClientStore {
                 ...(thinking && { thinking }),
               }),
         ),
-      ),
-    }));
+      );
+      const doneMsg = nextMessages.find((m) => m.id === messageId);
+      const preview = !w.hasNewer && doneMsg ? summarizeLastPreview([doneMsg]) : undefined;
+      return {
+        ...w,
+        queued: msg.queued ?? w.queued,
+        messages: nextMessages,
+        ...(preview && { lastPreview: preview }),
+      };
+    });
   }
 
   dispose(): void {

@@ -15,9 +15,19 @@ import {
   type ComponentProps,
   type ReactNode,
 } from "react";
+import { gfmFromMarkdown } from "mdast-util-gfm";
+import { gfm, type Options as GfmOptions } from "micromark-extension-gfm";
+import type { Processor } from "unified";
 import Markdown, { defaultUrlTransform, type ExtraProps, type Options } from "react-markdown";
-import remarkGfm from "remark-gfm";
-import remarkCjkFriendly from "remark-cjk-friendly";
+import remarkCjkFriendly from "remark-cjk-friendly/parseOnly";
+
+// react-markdown only parses Markdown; skipping remark-gfm's gfmToMarkdown
+// keeps mdast-util-to-markdown and table/width serializers out of the initial bundle.
+function remarkGfm(this: Processor, options?: GfmOptions | null) {
+  const data = this.data() as Record<string, unknown[]>;
+  (data.micromarkExtensions ??= []).push(gfm(options ?? {}));
+  (data.fromMarkdownExtensions ??= []).push(gfmFromMarkdown());
+}
 import { PlainText } from "../ui/PlainText";
 import { CHAT_AGGREGATE_CAP, planSource, scanMarkdownSpans, type RawBlock } from "../ui/planSource";
 import { prepareSource } from "./mdSource";

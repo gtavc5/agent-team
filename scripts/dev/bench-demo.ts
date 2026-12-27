@@ -183,7 +183,7 @@ export async function runDemoBrowserSuite(options: DemoSuiteOptions = {}) {
     await lead.click();
     await transcript("分成两件事");
     await page.locator(".search-bar").click();
-    const searchInput = page.getByPlaceholder("Sessions, files, code…");
+    const searchInput = page.getByRole("combobox", { name: "Sessions, files, code…" });
     const query = "TemplateResolver";
     await searchInput.fill(query);
     const searchHit = page.getByRole("option").filter({ hasText: "parser crash" }).first();

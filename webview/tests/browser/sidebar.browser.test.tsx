@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, it } from "vitest";
 import { page, userEvent } from "vitest/browser";
 import type {} from "@vitest/browser-playwright";
 import type { Workspace } from "../../src/domain/client";
-import { initFrame } from "../fakeSocket";
+import { FakeSocket, initFrame } from "../fakeSocket";
 import { cleanupSocketApp, get, mountSocketApp, socketReceiver } from "../helpers/appBrowserKit";
 import {
   agent,
@@ -536,4 +536,274 @@ it("edits a chat title inline and cancels without sending a rename", async () =>
   expect(sock.frames("rename_chat")).toEqual([
     { type: "rename_chat", workspaceId: "chat", title: "Research" },
   ]);
+});
+
+it("separates background shells from subagents and keeps reconnect peek previews ahead of stale cache", async () => {
+  await page.viewport(1280, 800);
+  const aureole = project("aureole", { name: "aureole", leadWorkspaceId: "aureole-lead" });
+  const lead = workspace("aureole-lead", {
+    name: "aureole",
+    projectLink: { projectId: aureole.id, role: "lead" },
+    agents: [agent("lead-a", { name: "Lead", model: "gemini-4-neon" })],
+    lastPreview: "Finished auditing memory pool retention.",
+  });
+  const waitingChat = workspace("chat-wait", {
+    name: "Mixed background",
+    agents: [
+      agent("c-a", {
+        name: "Laffey",
+        model: "gemini-4-neon",
+        state: "waiting",
+        backgroundTasks: [
+          { id: "t1", type: "local_agent", description: "reviewer", since: 1 },
+          { id: "t2", type: "local_bash", description: "npm test", since: 2 },
+        ],
+      }),
+    ],
+  });
+  const { sock, historyPage } = mountTeam(lead.id, [lead, waitingChat], [aureole]);
+
+  // 1. Waiting chat keeps local_bash distinct from subagents.
+  await page.getByRole("button", { name: "Agents in Mixed background", exact: true }).click();
+  const waitPanel = page.getByRole("region", { name: "Agents in Mixed background" });
+  await expect.element(waitPanel).toBeVisible();
+  const waitText = (waitPanel.element() as HTMLElement).innerText;
+  expect(waitText).toContain("subagent (reviewer)");
+  expect(waitText).toContain("shell (npm test)");
+  expect(waitText).not.toContain("2 subagents");
+  await userEvent.keyboard("{Escape}");
+
+  // 2. Stale pre-reconnect cached messages never override a fresh server lastPreview.
+  historyPage(lead.id, [message("old-1", { agentId: "lead-a", content: "Stale tail message" })], {
+    hasMore: true,
+  });
+  const priorSockets = FakeSocket.instances.length;
+  sock.drop();
+  window.dispatchEvent(new Event("online"));
+  await expect.poll(() => FakeSocket.instances.length).toBeGreaterThan(priorSockets);
+  const reconnectedSock = FakeSocket.instances.at(-1)!;
+  reconnectedSock.open();
+  reconnectedSock.receive(
+    initFrame([{ ...lead, lastPreview: "Server updated preview after reconnect." }, waitingChat], {
+      projects: [aureole],
+    }),
+  );
+  await page.getByRole("button", { name: "Agents in aureole", exact: true }).click();
+  const panel = page.getByRole("region", { name: "Agents in aureole" });
+  await expect.element(panel).toBeVisible();
+  const text = (panel.element() as HTMLElement).innerText;
+  expect(text).toContain("Server updated preview after reconnect.");
+  expect(text).not.toContain("Stale tail message");
+});
+
+it("keeps default search free of repo spam, highlights split file matches, filters local OR/phrases, and paginates Show more", async () => {
+  await page.viewport(1280, 800);
+  const other = project("other", { name: "Other team", leadWorkspaceId: "other-lead" });
+  const lead = teamSession("lead", { name: "Main lead" });
+  const review = teamSession("Review work");
+  const otherLead = workspace("other-lead", {
+    name: "Other lead",
+    projectLink: { projectId: other.id, role: "lead" },
+  });
+  const { sock, receive } = mountTeam(lead.id, [lead, review, otherLead], [team, other]);
+
+  await userEvent.keyboard("{Control>}k{/Control}");
+  const dialog = page.getByRole("dialog", { name: "Command palette" });
+  const input = dialog.getByRole("combobox");
+
+  // 1. Default All hides repo file spam; Tab switches to Files, ranks boundary hits first, and highlights split paths.
+  await input.fill("MIT");
+  await expect.poll(() => sock.frames("search").find((f) => f.query === "MIT")).toBeTruthy();
+  receive({
+    type: "search_results",
+    query: "MIT",
+    files: false,
+    hits: [
+      {
+        kind: "file",
+        projectId: team.id,
+        workspaceId: lead.id,
+        workspaceName: team.name,
+        path: "primitives/config.ts",
+        snippet: "primitives/config.ts",
+        messageId: "",
+        timestamp: 1,
+      },
+      {
+        kind: "said",
+        workspaceId: review.id,
+        workspaceName: review.name,
+        messageId: "m-mit",
+        snippet: "Discussed MIT license wording",
+        timestamp: 100,
+      },
+    ],
+  });
+  await expect.element(dialog.getByText("Discussed MIT license wording")).toBeVisible();
+  expect((dialog.element() as HTMLElement).innerText).not.toContain("primitives");
+
+  await userEvent.keyboard("{Tab}");
+  await expect
+    .poll(() =>
+      sock
+        .frames("search")
+        .find((f) => f.query === "MIT" && f.files === true && f.activeProjectId === team.id),
+    )
+    .toBeTruthy();
+  receive({
+    type: "search_results",
+    query: "MIT",
+    files: true,
+    hits: [
+      {
+        kind: "file",
+        projectId: other.id,
+        workspaceId: otherLead.id,
+        workspaceName: other.name,
+        path: "primitives/config.ts",
+        snippet: "primitives/config.ts",
+        messageId: "",
+        timestamp: 1,
+      },
+      {
+        kind: "file",
+        projectId: team.id,
+        workspaceId: lead.id,
+        workspaceName: team.name,
+        path: "MIT-LICENSE.md",
+        snippet: "MIT-LICENSE.md",
+        messageId: "",
+        timestamp: 1,
+      },
+    ],
+  });
+  const options = dialog.getByRole("option");
+  await expect.poll(() => options.all().length).toBe(2);
+  expect((options.nth(0).element() as HTMLElement).innerText).toContain("MIT-LICENSE.md");
+
+  await input.fill("src/config.ts");
+  await expect
+    .poll(() => sock.frames("search").find((f) => f.query === "src/config.ts" && f.files === true))
+    .toBeTruthy();
+  receive({
+    type: "search_results",
+    query: "src/config.ts",
+    files: true,
+    hits: [
+      {
+        kind: "file",
+        projectId: team.id,
+        workspaceId: lead.id,
+        workspaceName: team.name,
+        path: "service/src/config.ts",
+        snippet: "service/src/config.ts",
+        messageId: "",
+        timestamp: 1,
+      },
+    ],
+  });
+  await expect.poll(() => options.all().length).toBe(1);
+  expect([...options.nth(0).element().querySelectorAll("mark")].map((m) => m.textContent)).toEqual([
+    "config.ts",
+    "src",
+  ]);
+
+  // 2. Local session filter respects OR and quoted phrases.
+  await userEvent.keyboard("{Shift>}{Tab}{/Shift}");
+  await input.fill("nonexistent OR Review");
+  await expect.element(dialog.getByRole("option", { name: /Review work/ })).toBeVisible();
+  await input.fill('"work Review"');
+  await expect.poll(() => dialog.getByRole("option").all().length).toBe(0);
+
+  // 3. Show more displays "50+ results", spinner while fetching offset, and clears "+" on exhausted final page.
+  await input.fill("高频词");
+  await expect.poll(() => sock.frames("search").find((f) => f.query === "高频词")).toBeTruthy();
+  receive({
+    type: "search_results",
+    query: "高频词",
+    files: false,
+    more: true,
+    hits: Array.from({ length: 50 }, (_, i) => ({
+      kind: "said" as const,
+      workspaceId: review.id,
+      workspaceName: review.name,
+      messageId: `m-page-1-${i}`,
+      snippet: `第一页 高频词 命中 ${i}`,
+      timestamp: 2000 - i,
+    })),
+  });
+  await expect.element(dialog.getByText("50+ results")).toBeVisible();
+  await dialog.getByRole("option", { name: "Show more" }).click();
+  await expect.element(dialog.getByText("Loading more…")).toBeVisible();
+  await expect
+    .poll(() => sock.frames("search").find((f) => f.query === "高频词" && f.offset === 50))
+    .toBeTruthy();
+  receive({
+    type: "search_results",
+    query: "高频词",
+    files: false,
+    more: false,
+    offset: 50,
+    hits: [
+      {
+        kind: "said",
+        workspaceId: review.id,
+        workspaceName: review.name,
+        messageId: "m-page-2",
+        snippet: "第二页 高频词 命中",
+        timestamp: 100,
+      },
+    ],
+  });
+  await expect.element(dialog.getByText("第二页 高频词 命中")).toBeVisible();
+  await expect.element(dialog.getByText("51 results")).toBeVisible();
+});
+
+it("fetches unread peek preview on demand without marking the session read", async () => {
+  await page.viewport(1280, 800);
+  const lead = teamSession("lead", { name: "Main lead" });
+  const unreadWorker = teamSession("Transfer sessions", {
+    id: "ws-cold-unread",
+    unread: 2,
+    messages: [],
+    messagesLoaded: false,
+    agents: [agent("laffey", { name: "Laffey", model: "antigravity-acp/gemini-4-neon" })],
+  });
+  const { sock, receive } = mountTeam(lead.id, [lead, unreadWorker]);
+
+  await page.getByRole("button", { name: "Agents in Transfer sessions", exact: true }).click();
+  const panel = page.getByRole("region", { name: "Agents in Transfer sessions" });
+  await expect
+    .poll(() => sock.frames("load_messages").find((f) => f.workspaceId === "ws-cold-unread"))
+    .toBeTruthy();
+  expect(sock.frames("mark_seen").filter((f) => f.workspaceId === "ws-cold-unread")).toHaveLength(
+    0,
+  );
+
+  receive({
+    type: "workspace_messages",
+    workspaceId: "ws-cold-unread",
+    hasMore: false,
+    hasNewer: false,
+    before: null,
+    messages: [
+      message("u-1", {
+        kind: "user",
+        agentId: null,
+        content: "Clean sessions on win4090",
+        timestamp: 1000,
+      }),
+      message("a-1", {
+        agentId: "laffey",
+        content: "Transferred 14 sessions on win4090.",
+        timestamp: 1001,
+      }),
+    ],
+  });
+
+  await expect.element(panel.getByText("Transferred 14 sessions on win4090.")).toBeVisible();
+  await expect.element(panel.getByText("2 new")).toBeVisible();
+  expect(sock.frames("mark_seen").filter((f) => f.workspaceId === "ws-cold-unread")).toHaveLength(
+    0,
+  );
 });

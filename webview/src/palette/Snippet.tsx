@@ -1,7 +1,7 @@
 import { AgentAvatar } from "../workspace/avatar";
 import { useServerSelector } from "../state/serverContext";
 import type { Root, ElementContent } from "hast";
-import { parseQueryClauses } from "../../../shared/search-query";
+import { parseQueryClauses, parseSearchQuery } from "../../../shared/search-query";
 import type { SearchHit } from "../domain/client";
 import { formatRelative } from "../ui/format";
 import { memo, useEffect, useState } from "react";
@@ -49,6 +49,27 @@ function markTerms(query: string) {
   };
 }
 
+function HighlightedRange({ text, start, end }: { text: string; start: number; end: number }) {
+  const s = Math.max(0, start);
+  const e = Math.min(text.length, end);
+  if (s >= e) return <>{text}</>;
+  return (
+    <>
+      {text.slice(0, s)}
+      <mark>{text.slice(s, e)}</mark>
+      {text.slice(e)}
+    </>
+  );
+}
+
+function HighlightedText({ text, needle }: { text: string; needle: string }) {
+  const clean = needle.trim();
+  if (!clean) return <>{text}</>;
+  const at = text.toLowerCase().indexOf(clean.toLowerCase());
+  if (at < 0) return <>{text}</>;
+  return <HighlightedRange text={text} start={at} end={at + clean.length} />;
+}
+
 const labels = {
   file: "File",
   code: "Code",
@@ -79,8 +100,23 @@ export default function Hit({
     const list = kind === "aside" ? s.asides : s.workspaces;
     return list.find((w) => w.id === hit.workspaceId)?.agents.find((a) => a.id === hit.agentId);
   });
+  const isFile = kind === "file" && !!path;
   const code = kind === "code";
-  const at = code ? snippet.toLowerCase().indexOf(term.toLowerCase()) : -1;
+  const parsedFile = isFile || code ? parseSearchQuery(term) : undefined;
+  const fileTerms = (parsedFile?.clauses.flat() ?? [term])
+    .map((t) => t.replace(/:\d+$/, "").trim())
+    .filter(Boolean);
+  const haystackForNeedle = (isFile ? path : snippet).toLowerCase();
+  const fileNeedle =
+    fileTerms.find((t) => haystackForNeedle.includes(t.toLowerCase())) ?? fileTerms[0] ?? "";
+  const slash = isFile ? Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) : -1;
+  const fileNameBase = isFile ? path.slice(slash + 1) : "";
+  const fileDir = isFile && slash > 0 ? path.slice(0, slash) : "";
+  // Match against the complete path so queries like "src/config.ts" highlight across the split.
+  const fullMatchStart =
+    isFile && fileNeedle ? path.toLowerCase().indexOf(fileNeedle.toLowerCase()) : -1;
+  const fullMatchEnd = fullMatchStart >= 0 ? fullMatchStart + fileNeedle.length : -1;
+
   return (
     <>
       {agent ? (
@@ -96,23 +132,39 @@ export default function Hit({
         <strong title={title}>
           {title !== workspaceName && <span className="palette-project clip">{workspaceName}</span>}
           {agent && <span className="clip palette-author-name">{agent.name}</span>}
-          {!(scoped && agent) && (
-            <span className={agent ? "palette-origin clip" : "clip"}>{title}</span>
+          {isFile ? (
+            <span className="clip">
+              {fullMatchStart >= 0 ? (
+                <HighlightedRange
+                  text={fileNameBase}
+                  start={fullMatchStart - (slash + 1)}
+                  end={fullMatchEnd - (slash + 1)}
+                />
+              ) : (
+                fileNameBase
+              )}
+              {line ? `:${line}` : ""}
+            </span>
+          ) : (
+            !(scoped && agent) && (
+              <span className={agent ? "palette-origin clip" : "clip"}>{title}</span>
+            )
           )}
         </strong>
+        {isFile && fileDir && (
+          <small className="palette-file-dir clip">
+            {fullMatchStart >= 0 ? (
+              <HighlightedRange text={fileDir} start={fullMatchStart} end={fullMatchEnd} />
+            ) : (
+              fileDir
+            )}
+          </small>
+        )}
         {kind !== "file" && (
           <div className="palette-hit">
             {code ? (
               <code>
-                {at < 0 ? (
-                  snippet
-                ) : (
-                  <>
-                    {snippet.slice(0, at)}
-                    <mark>{snippet.slice(at, at + term.length)}</mark>
-                    {snippet.slice(at + term.length)}
-                  </>
-                )}
+                <HighlightedText text={snippet} needle={fileNeedle} />
               </code>
             ) : (
               <Snippet text={snippet} term={term} />

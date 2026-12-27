@@ -148,13 +148,17 @@ export const AUTO_RELOAD_TARGET = "agentTeamAutoReloadTarget";
 export interface Workspace extends Omit<WireWorkspaceInfo, "messages"> {
   messages: Message[];
   hasMore?: boolean;
+  // True when showing a detached historical window that does not reach the live tail.
+  hasNewer?: boolean;
   messagesLoaded?: boolean;
   // Connection epoch of the last unpaged history fetch for this workspace:
   // an open aside whose stamp lags the current epoch is stale across a
   // reconnect and must refetch even though cached messages are retained.
   messagesEpoch?: number;
-  // An older page has been requested and not yet arrived.
+  // An older, newer, or anchored history page has been requested and not yet arrived.
   loadingOlder?: boolean;
+  loadingNewer?: boolean;
+  loadingAround?: string;
 }
 
 export type ScheduleAction = "schedule_cancel" | "schedule_send_now" | "schedule_dismiss";
