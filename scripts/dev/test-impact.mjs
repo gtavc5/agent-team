@@ -59,6 +59,7 @@ export const domains = {
   reader: [
     /\/(chat|viewport|documents|media)\/|history|transcript/i,
     browser("reader"),
+    browser("chat-lane-resize"),
     browser("raw-viewer"),
     workbench,
     e2e("journey-markdown-images"),
@@ -160,12 +161,12 @@ const owners = {
   sidebar: /^(sidebar-|quota|oauth-quota|gemini-|pwa|debugSnapshot)/,
   archive: /^(history|server-history|workspace-backup|summary)/,
   workspace:
-    /^(workspace-(?!backup)|server$|state|ws-router|client-store|recovery-|context-clear|lifecycle-|task|session-tasks|schedule|app$|components|dialog-|lazy-|ui$|agents-|add-agent|panel-actions|worker-report|network-)/,
+    /^(settings-|i18n-|app-target-routing|server-client-no-react|target-agent|worker-handoff|workspace-(?!backup)|server$|state|ws-router|client-store|recovery-|context-clear|lifecycle-|task|session-tasks|schedule|app$|components|dialog-|lazy-|ui$|agents-|add-agent|panel-actions|worker-report|network-)/,
   composer: /^(composer-|ime|attachment-)/,
   voice: /^voice/,
   selection: /^(multi-select|copy)/,
   board: /^(board-|issues|objectives|notes-|projects|project-|cross-project|lead-|server-projects)/,
-  usage: /^(usage|session-context|telemetry)/,
+  usage: /^(usage|output-speed|session-context|telemetry)/,
   reader: /^(chat-|markdown|diagram-|message-|viewport|view-image|replayFixture)/,
   diff: /^(diff|git|dirs|files-panel|filesystem-)/,
   push: /^(push-|web-push)/,

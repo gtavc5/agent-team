@@ -281,7 +281,7 @@ export const BoardPage = memo(function BoardPage({
           <div className="bp-head-main">
             <SegmentedControl
               className="bp-modes"
-              label={tr("viewGroupLabel")}
+              label={tr("showGroupLabel")}
               value={mode}
               onChange={choose}
               options={[

@@ -190,7 +190,8 @@ delegation = "proactive"
 # Used as the sole default model/effort for new leads, workers without an explicit model,
 # aside fallbacks, and model-catalog default selection.
 # ---------------------------------------------------------------------------
-# [projects]
+# init-config copies this section and everything below it.
+[projects]
 # model = "provider/model"
 # effort = "medium"
 # Exclusions apply to new project leads and lead-dispatched workers only.
@@ -201,10 +202,9 @@ delegation = "proactive"
 # Include full quota snapshots in Lead `project_status` context.
 # Default: false (only freshly confirmed exhausted windows are included; sidebar unaffected).
 # quota_details_in_context = true
-# Optional lead identity overrides (defaults to first preset's avatar and color).
-# lead_name = "Lead"
-# lead_avatar = "avatars/lead.jpg"
-# lead_color = "#D8A0D8"
+lead_name = "sisi"
+lead_avatar = "avatars/guanghai-sisi.png"
+lead_color = "#D8A0D8"
 
 # ---------------------------------------------------------------------------
 # [user] — User display identity and chat language
@@ -225,6 +225,31 @@ language = "简体中文"
 # YAAT applies Pi subagent defaults only when a preset names the exact provider/model ID.
 # See docs/DEPLOY.md#optional-pi-web-research for the IDs and host override rules.
 # ---------------------------------------------------------------------------
+[[agent_presets]]
+name = "sisi"
+avatar = "avatars/guanghai-sisi.png"
+color = "#D8A0D8"
+
+[[agent_presets]]
+name = "cc"
+avatar = "avatars/guanghai-cc.png"
+color = "#8AB4F8"
+
+[[agent_presets]]
+name = "shen"
+avatar = "avatars/guanghai-shen.png"
+color = "#C0C0C0"
+
+[[agent_presets]]
+name = "mumu"
+avatar = "avatars/guanghai-mumu.png"
+color = "#7DD3FC"
+
+[[agent_presets]]
+name = "ning"
+avatar = "avatars/guanghai-ning.png"
+color = "#A5B4FC"
+
 # [[agent_presets]]
 # name = "Scout"
 # avatar = "🔎"
@@ -235,7 +260,6 @@ language = "简体中文"
 
 # ---------------------------------------------------------------------------
 # Usage pricing — Channel rate schedules and exact-invoice receipts
-# Note: `yaat-service.sh init-config` copies from the table header below to EOF.
 # Rates are USD per million tokens; see service/src/usage/README.md for matching rules.
 # ---------------------------------------------------------------------------
 [usage.pricing]
