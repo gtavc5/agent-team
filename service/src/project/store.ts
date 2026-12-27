@@ -1,4 +1,5 @@
 import { diskSpelling } from "../storage/path-identity";
+import { genId } from "../storage/id";
 import * as fs from "fs";
 import * as path from "path";
 import {
@@ -106,8 +107,11 @@ export class ProjectStore {
     return project;
   }
 
-  resolveProject(projectId: string, project?: string): Project {
-    if (project === undefined) return this.require(projectId);
+  resolveProject(projectId: string | undefined, project?: string): Project {
+    if (project === undefined) {
+      if (projectId === undefined) throw new Error("A project name or id is required");
+      return this.require(projectId);
+    }
     const all = this.list();
     if (project !== "*") {
       const byId = all.find((p) => p.id === project);
@@ -172,11 +176,10 @@ export class ProjectStore {
     }
   }
 
-  create(name: string, root: string | null): Project {
-    const id = `proj-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    const project: Project = {
+  draft(name: string, root: string | null): Project {
+    return {
       schemaVersion: 2,
-      id,
+      id: genId("proj"),
       name,
       root: root && diskSpelling(root),
       status: "active",
@@ -184,6 +187,11 @@ export class ProjectStore {
       leadWorkspaceId: null,
       createdAt: Date.now(),
     };
+  }
+
+  create(name: string, root: string | null): Project {
+    const project = this.draft(name, root);
+    const { id } = project;
     try {
       for (const dir of [this.notesDir(id), this.objectivesDir(id)])
         ensurePrivateDir(dir, this.layout.root);
@@ -199,6 +207,10 @@ export class ProjectStore {
     project.leadWorkspaceId = project.lead?.workspaceId ?? null;
     ensurePrivateDir(this.projectDir(project.id), this.layout.root);
     writeAtomicJson(path.join(this.projectDir(project.id), "project.json"), project);
+    this.publish(project);
+  }
+
+  publish(project: Project): void {
     this.projects.set(project.id, project);
   }
 

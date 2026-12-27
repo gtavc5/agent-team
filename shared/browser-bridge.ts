@@ -1,5 +1,11 @@
 export type BrowserBridgeState =
-  "unconfigured" | "bind_failed" | "waiting_for_client" | "waiting_for_chrome" | "connected";
+  | "unconfigured"
+  | "bind_failed"
+  | "waiting_for_client"
+  | "waiting_for_chrome"
+  | "waiting_for_approval"
+  | "approval_denied"
+  | "connected";
 
 export type BrowserBridgeTransport = "socket" | "tcp";
 
@@ -8,9 +14,10 @@ export interface BrowserBridgeBindError {
   message: string;
 }
 
-export interface BrowserBridgeChromeInfo {
-  browser?: string;
-  protocolVersion?: string;
+export interface BrowserBridgeTabs {
+  state: "connected" | "waiting_for_extension" | "reload_required" | "unavailable";
+  extensionVersion?: string;
+  expectedVersion?: string;
 }
 
 export interface BrowserBridgeStatus {
@@ -18,24 +25,22 @@ export interface BrowserBridgeStatus {
   configured: boolean;
   configuredPort?: number;
   port?: number;
-  cdpUrl?: string;
+  scriptFilename?: string;
   transport?: BrowserBridgeTransport;
   socket?: string;
-  wsEndpoint?: string;
+  endpoint?: string;
   bindError?: BrowserBridgeBindError;
   detail: string;
   nextStep?: string;
-  chrome?: BrowserBridgeChromeInfo;
+  tabs?: BrowserBridgeTabs;
   connectCommand?: string;
   scriptPath?: string;
   checkedAt: string;
 }
 
 export const BROWSER_BRIDGE_ENV_KEYS = [
-  "YAAT_BROWSER_CDP_PORT",
-  "YAAT_BROWSER_CDP_URL",
+  "YAAT_BROWSER_CLI",
+  "YAAT_BROWSER_BRIDGE_URL",
   "YAAT_BROWSER_BRIDGE_STATUS_URL",
   "YAAT_BROWSER_BRIDGE_ERROR",
 ] as const;
-
-export type BrowserBridgeEnvKey = (typeof BROWSER_BRIDGE_ENV_KEYS)[number];

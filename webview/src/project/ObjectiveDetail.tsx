@@ -1,7 +1,7 @@
 import { STATUS_KEY, PRIORITY_KEY, TASK_STATE_KEY } from "./objectiveLabels";
-import { useProjectT } from "../ui/i18n/project";
+import { tProject, useProjectT } from "../ui/i18n/project";
 import { InlineMd, NoLinks } from "../chat/markdown";
-import type { Objective, TaskState } from "../domain/client";
+import type { Objective, ObjectiveStatus, TaskState } from "../domain/client";
 import { formatRelative } from "../ui/format";
 import type { SessionInfo } from "./board";
 import { progress, type Relations } from "./board";
@@ -223,3 +223,7 @@ export function ObjectiveDetail({
     </DetailPane>
   );
 }
+
+export const STATUS_LABEL = Object.fromEntries(
+  Object.entries(STATUS_KEY).map(([k, key]) => [k, tProject(key, undefined, "en")]),
+) as Record<ObjectiveStatus, string>;

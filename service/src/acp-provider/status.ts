@@ -54,24 +54,24 @@ export function quotaFromPrompt(response: PromptResponse): QuotaSnapshot | undef
   const remaining =
     number(quota.remainingRequests) ?? number(quota.remainingQueries) ?? number(quota.remaining);
   const limit = number(quota.requestLimit) ?? number(quota.queryLimit) ?? number(quota.limit);
-  const reset = quota.resetTimestamp ?? quota.resetAt ?? quota.reset_time;
+  const resetAt = formatReset(quota.resetTimestamp ?? quota.resetAt ?? quota.reset_time);
   const tier = quota.tier ?? quota.plan;
   const model = quota.model ?? quota.modelId;
   const snapshot: QuotaSnapshot = {
     ...(remaining !== undefined ? { remaining } : {}),
     ...(limit !== undefined ? { limit } : {}),
-    ...(typeof reset === "string" || typeof reset === "number"
-      ? {
-          resetAt:
-            typeof reset === "number"
-              ? new Date(reset > 1e12 ? reset : reset * 1000).toISOString()
-              : reset,
-        }
-      : {}),
+    ...(resetAt !== undefined ? { resetAt } : {}),
     ...(typeof tier === "string" ? { tier } : {}),
     ...(typeof model === "string" ? { model } : {}),
   };
   return Object.keys(snapshot).length > 0 ? snapshot : undefined;
+}
+
+function formatReset(value: unknown): string | undefined {
+  if (typeof value === "string") return value;
+  if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
+  const date = new Date(value > 1e12 ? value : value * 1000);
+  return Number.isFinite(date.getTime()) ? date.toISOString() : undefined;
 }
 
 function record(value: unknown): Record<string, unknown> | undefined {

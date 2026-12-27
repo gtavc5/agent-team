@@ -13,6 +13,32 @@ description: Required before selecting, running or retrying YAAT tests.
   - Broad production fix → run full Slow on the settled change.
   - Unchanged failure → reproduce the exact file/case using the reporter command. Diagnose the cause before retrying. Never reroll for green.
 
+## Evidence for regression tests
+
+A green run tells you what the current build did. To know whether a test can detect a defect, observe it fail for that defect. A recording can preserve the exact input while an assertion misses the failure entirely. Every extra case costs review time, fixture maintenance and time on each run.
+
+### What earns a place
+
+- **Historical defect.** Run the same input and assertion against the faulty revision and its fix. Verify the old failure matches the reported behavior and the fixed version passes. A missing dependency, incompatible harness or unrelated timeout leaves the comparison inconclusive.
+- **Development defect.** An existing test exposed a real mistake during implementation, or a focused reproducer failed on the actual in-progress defect before the fix. Verify the fix with the same assertion. A broken test, incidental wording drift or an invented fault alone does not establish this.
+- **When both versions pass.** Check whether the input reaches the failing path and the assertion observes its consequence. Correct the replay and try again if the evidence supports it. Keep the case for a different defect only if it caught that one. Otherwise remove the redundant regression case, including helpers and fixtures used only by it. Preserve independent checks in mixed tests.
+
+### Choose the smallest faithful replay
+
+1. Start with the user action and the first observable wrong result. Look for an existing test that already exercises that path. Extend it when a better assertion is sufficient.
+2. Prefer recorded actions, telemetry and [captured backend events](../capture-sdk/SKILL.md). Keep only the sequence, state and data properties needed to reproduce the failure. For a size limit, measure the encoded request after masking. For a race, preserve ordering and the relevant time gaps. A local review reproducer can use real files or pure input data. Do not invent protocol frames or claim a recording exists.
+3. Use the cheapest boundary that still exposes the defect. Check what was delivered, persisted, reopened or displayed. For a race, keep one demonstrated interleaving. Avoid exporting private helpers just to assert call counts or cache hits.
+4. Recheck the minimized case against both behaviors. Use a separate worktree for historical code when needed. Keep the input and expected outcome fixed across revisions. If the harness needs an adapter, verify it only translates the interface. When replacing a mock, check which outcomes and platforms its replacement actually exercises.
+5. Report evidence and gaps to the owner in the working session. Keep private timelines, reproduction notes and lists of past failures out of public docs and test names. When comparing cost, include fixtures and shared helpers, count compressed text after decompression and distinguish file timings from suite wall time.
+
+### Good and bad examples
+
+| Good case                                                                                                                             | Bad case                                                                                             |
+| ------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| Replay a saved conversation, reopen it and verify the next request reaches the provider once with the outstanding input intact.       | Check that a summary exists. The next request can still fail.                                        |
+| Replay a delivery failure with the original event order and verify the recipient sees one copy after reconnect.                       | Generate many queue sizes and assert that a retry helper ran.                                        |
+| Keep a case that caught an edit being counted twice during development, even if an older release already handled that edit correctly. | Claim a test protects every behavior in a shared function without checking which failure it detects. |
+
 ## Commands
 
 State the intended scope first. Slow requires individual tags. Bare calls, unknown names and `all` are rejected. For full coverage spell out each tag. Suites shared across tags run once. Each local pool defaults to two workers. Set `YAAT_TEST_MAX_WORKERS=1` only for serial diagnosis.

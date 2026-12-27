@@ -103,6 +103,12 @@
       env(safe-area-inset-bottom)
   );
   transform-origin: bottom left;
+  @media (max-width: 768px), (max-height: 500px) {
+    gap: var(--space-1);
+    & > span {
+      padding: 0 var(--space-2) var(--space-2);
+    }
+  }
   & h2 {
     margin-right: auto;
   }

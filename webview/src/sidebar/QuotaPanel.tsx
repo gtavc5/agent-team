@@ -126,9 +126,7 @@ export function QuotaPanel({
               <span
                 key={key}
                 className="quota-gauge"
-                title={
-                  label + " · " + (gauge ? tr("quotaLeftPct", { pct: gauge.text }) : status)
-                }
+                title={label + " · " + (gauge ? tr("quotaLeftPct", { pct: gauge.text }) : status)}
                 aria-current={row.active || undefined}
                 data-tone={available ? (gauge?.tone ?? "healthy") : "unknown"}
               >

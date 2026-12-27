@@ -1,3 +1,11 @@
+import { bodyDigest } from "../primitives/continuity";
+import {
+  projectVerifiedReferences,
+  renderActiveWorkSection,
+  type ActiveWorkContext,
+  type ReplacedReferenceRecord,
+  type VerifiedReference,
+} from "../../../../shared/context-continuity";
 import { REQUEST_HEADING, REQUEST_BOUNDARY, RESOURCE_PREFIX } from "../primitives/prompt";
 import type { ContentBlock } from "@agentclientprotocol/sdk/unstable";
 import {
@@ -63,9 +71,18 @@ export function currentSystemInstructions(context: Context): string {
   return prompt;
 }
 
+export interface PromptProjectionOptions {
+  activeWork?: ActiveWorkContext;
+  verifiedReferences?: ReadonlyArray<VerifiedReference>;
+  entryIds?: ReadonlyArray<string | undefined>;
+  protectRecentCount?: number;
+  minReferenceBodyBytes?: number;
+}
+
 export interface PromptParts {
   prompt: ContentBlock[];
   truncatedToolResults: number;
+  replacedReferences?: ReplacedReferenceRecord[];
 }
 
 interface HistoryEntry {
@@ -83,6 +100,7 @@ export function buildPromptParts(
   replayFrom?: number,
   inheritedPrefix = 0,
   update = "",
+  options?: PromptProjectionOptions,
 ): PromptParts {
   const checkpointIndex = context.messages.findIndex((message) => message.role !== "system");
   const checkpoint = context.messages[checkpointIndex];
@@ -164,15 +182,37 @@ export function buildPromptParts(
           .some((message) => message.role === "toolResult")
       ? toolStart - 1
       : toolStart;
-  const { entries, attachments } = collectHistory(context.messages, {
-    start: historyStart,
-    end: historyEnd,
-    requestStart,
-    pinStart,
-    attachmentStart,
-    hasTrailingResults,
-    checkpointIndex: hasCheckpoint ? checkpointIndex : -1,
-  });
+  const collect = (messages: readonly Message[]) =>
+    collectHistory(messages, {
+      start: historyStart,
+      end: historyEnd,
+      requestStart,
+      pinStart,
+      attachmentStart,
+      hasTrailingResults,
+      checkpointIndex: hasCheckpoint ? checkpointIndex : -1,
+    });
+  const activeWorkText = renderActiveWorkSection(options?.activeWork);
+  const neutralizedActiveWork = activeWorkText ? neutralizeSlashCommands(activeWorkText) : "";
+  const activeWorkTrimmed = activeWorkText.trim();
+  const neutralizedActiveWorkTrimmed = neutralizedActiveWork.trim();
+  const withActiveWork = (baseEntries: HistoryEntry[]): HistoryEntry[] => {
+    if (!activeWorkTrimmed) return baseEntries;
+    const duplicate = baseEntries.some((entry) => {
+      const body = entry.body?.trim();
+      const label = entry.label.trim();
+      return (
+        body === activeWorkTrimmed ||
+        label === activeWorkTrimmed ||
+        body === neutralizedActiveWorkTrimmed ||
+        label === neutralizedActiveWorkTrimmed
+      );
+    });
+    if (duplicate) return baseEntries;
+    return [...baseEntries, { label: neutralizedActiveWork }];
+  };
+  let { entries, attachments } = collect(context.messages);
+  entries = withActiveWork(entries);
   // A warm session which already received this request only needs new results
   // and a continuation. Resending its text/images could restart completed work.
   const continuing =
@@ -237,11 +277,34 @@ export function buildPromptParts(
     instructionBytes -
     tailBytes(withHistory) -
     (instructions ? utf8Bytes(REQUEST_BOUNDARY) : 0);
-  const { text: history, truncatedToolResults } = boundedSection(
-    fresh ? HISTORY_HEADING : DELTA_HEADING,
-    entries,
-    historyBudget,
-  );
+  const heading = fresh ? HISTORY_HEADING : DELTA_HEADING;
+  const renderedBytes = (list: HistoryEntry[]) =>
+    list.length
+      ? utf8Bytes([heading, ...list.map((entry) => renderEntry(entry))].join(ENTRY_SEPARATOR))
+      : 0;
+  let replacedReferences: ReplacedReferenceRecord[] | undefined;
+  if (options?.verifiedReferences?.length && renderedBytes(entries) > historyBudget) {
+    const projected = projectVerifiedReferences(context.messages, {
+      references: options.verifiedReferences,
+      sha256: bodyDigest,
+      startIndex: historyStart,
+      targetBytes: historyBudget,
+      currentBytes: (candidateMessages) =>
+        renderedBytes(withActiveWork(collect(candidateMessages).entries)),
+      entryIds: options.entryIds,
+      protectFromIndex: Math.min(pinStart, requestStart, historyEnd),
+      protectRecentCount: options.protectRecentCount,
+      minBodyBytes: options.minReferenceBodyBytes,
+      transformStub: (stub) => neutralizeSlashCommands(stub),
+    });
+    if (projected.replaced.length > 0) {
+      const collected = collect(projected.messages);
+      entries = withActiveWork(collected.entries);
+      attachments = collected.attachments;
+      replacedReferences = projected.replaced;
+    }
+  }
+  const { text: history, truncatedToolResults } = boundedSection(heading, entries, historyBudget);
   const contextText = [instructionSection, history].filter(Boolean).join(REQUEST_BOUNDARY);
   const prompt = history ? withHistory : withoutHistory;
   if (contextText)
@@ -250,7 +313,11 @@ export function buildPromptParts(
     );
   if (prompt.length === 0)
     throw new AntigravityAcpError("invalid_input", "User message has no supported content");
-  return { prompt, truncatedToolResults };
+  return {
+    prompt,
+    truncatedToolResults,
+    ...(replacedReferences ? { replacedReferences } : {}),
+  };
 }
 
 function userRequestParts(content: UserMessage["content"]): ContentBlock[] {
@@ -360,7 +427,7 @@ function tailUtf8(text: string, budget: number): string {
 }
 
 function collectHistory(
-  messages: Message[],
+  messages: readonly Message[],
   {
     start,
     end,

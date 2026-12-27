@@ -320,52 +320,16 @@
   position: absolute;
   inset-inline: 16px;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   justify-items: center;
   gap: 8px;
   pointer-events: none;
 }
 .app > .toasts {
-  z-index: var(--z-toast);
   bottom: calc(16px + env(safe-area-inset-bottom, 0px));
 }
 .composer-overlays {
-  bottom: calc(100% + 8px);
-  &:has(.jump-latest) {
-    bottom: calc(100% + 15px);
-  }
-}
-.toasts {
-  display: contents;
-}
-.info-toast,
-.error-toast {
-  z-index: var(--z-toast);
-  max-width: min(100%, 420px);
-  overflow-wrap: anywhere;
-  pointer-events: auto;
-  padding: 10px 14px;
-  border-radius: var(--radius-overlay);
-  background: var(--bg-secondary);
-  font-size: var(--fs-text);
-  cursor: pointer;
-  box-shadow: var(--shadow-elevated);
-  transform-origin: bottom center;
-  transition:
-    opacity var(--motion-popup) var(--ease-out),
-    scale var(--motion-popup) var(--ease-out);
-  @starting-style {
-    opacity: 0;
-    scale: 0.97;
-  }
-}
-.info-toast {
-  border: 1px solid var(--border-strong);
-  color: var(--text-primary);
-  word-break: break-all;
-}
-.error-toast {
-  border: 1px solid color-mix(in srgb, var(--error) 50%, transparent);
-  color: var(--error);
+  bottom: calc(100% + 16px);
 }
 .image-preview-strip {
   display: flex;
@@ -419,9 +383,16 @@
   transform-origin: bottom left;
 }
 .command-popup {
-  width: max-content;
-  min-width: min(320px, calc(100% - 40px));
-  max-width: min(560px, calc(100% - 40px));
+  display: flex;
+  flex-direction: column;
+  width: min(340px, 100% - 40px);
+  max-height: min(320px, var(--app-height, 100dvh) * 0.45);
+  overflow: hidden;
+}
+.command-list {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
 }
 .mention-popup {
   width: max-content;
@@ -437,43 +408,115 @@
   border-radius: var(--popup-item-radius);
   cursor: pointer;
   transition: background-color var(--motion-fast) var(--ease-out);
-  &:is(:hover, .active) {
+  &:is(.mention-item:hover, .active) {
     background: var(--bg-active);
   }
 }
+.command-target {
+  flex: none;
+  padding: 5px 9px 7px;
+  font-size: var(--fs-meta);
+  color: var(--text-muted);
+}
+.command-item {
+  gap: 10px;
+  min-height: var(--hit-row);
+  & .icon {
+    color: var(--text-muted);
+  }
+  &.active :is(.icon, .command-name) {
+    color: var(--accent-action-text);
+  }
+}
+.command-copy {
+  display: grid;
+  grid-template-columns: minmax(7ch, 1fr) minmax(0, max-content);
+  flex: 1;
+  min-width: 0;
+  line-height: 1.35;
+  font-size: var(--fs-meta);
+  color: var(--text-muted);
+}
+.command-heading {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
 .command-name {
   min-width: 0;
-  overflow: hidden;
-  font-size: 13px;
-  font-weight: 600;
+  overflow-wrap: anywhere;
+  font: 600 var(--fs-name)/1.3 var(--font-mono);
   color: var(--text-primary);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-family: var(--font-mono);
-}
-.command-hint {
-  font-size: var(--fs-meta);
-  color: var(--accent-text);
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-family: var(--font-mono);
-}
-.command-desc {
-  min-width: 0;
-  font-size: var(--fs-meta);
-  color: var(--text-secondary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 .command-source {
-  flex-shrink: 0;
-  padding: 2px 6px;
-  color: var(--text-muted);
-  font-size: var(--fs-meta);
-  line-height: 14px;
+  margin-left: auto;
+  font-size: var(--fs-tag);
+}
+.command-summary,
+.command-desc {
+  grid-column: 1 / -1;
+  margin-top: 2px;
+  overflow-wrap: anywhere;
+}
+.command-summary {
+  text-wrap: balance;
+}
+.command-desc {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 1;
+  overflow: hidden;
+  .command-item:only-child & {
+    -webkit-line-clamp: 3;
+  }
+}
+.command-fast-note {
+  color: var(--accent-action-text);
+  margin-top: 3px;
+  grid-column: 1 / -1;
+  /* Selection must not move a different command under the pointer before click. */
+  .command-item:not(:only-child) & {
+    grid-area: 1 / 2;
+    margin-top: 0;
+    align-self: center;
+    font-size: var(--fs-tag);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
+.toast.composer-fast {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 6px 3px 12px;
+  & .icon {
+    color: var(--warning);
+  }
+  & > button {
+    display: inline-flex;
+    align-items: center;
+    min-width: 0;
+    min-height: var(--hit-row);
+    padding: 4px 6px;
+  }
+}
+.composer-fast {
+  & button {
+    border-radius: 999px;
+    &:hover:not(:disabled) {
+      background: var(--bg-hover);
+    }
+  }
+}
+.composer-fast-pill {
+  flex-wrap: wrap;
+  column-gap: 0.5ch;
+  text-align: start;
+  & span + span {
+    color: var(--text-secondary);
+  }
+  font-variant-numeric: tabular-nums;
 }
 .mention-name {
   font-size: 13px;
@@ -562,7 +605,7 @@
   overflow-wrap: anywhere;
   font-size: var(--fs-text);
   color: var(--text-secondary);
-  & section:has(.extension-notice, .extension-status, .extension-widget) {
+  & section {
     padding: 3px 0;
   }
 }
@@ -581,26 +624,19 @@
   border-inline-start: 2px solid var(--border);
   padding-inline-start: 6px;
 }
-.extension-notice {
-  display: flex;
-  align-items: center;
+.extension-notices {
+  display: grid;
+  max-width: 100%;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: center;
+  max-height: min(24dvh, 16em);
+  overflow: auto;
+  pointer-events: auto;
   gap: 6px;
-  color: var(--accent-text);
-  &.warning {
-    color: var(--warning);
-  }
-  &.error {
-    color: var(--error);
-  }
-  & .btn-inline {
-    flex: none;
-    min-width: 32px;
-    min-height: 32px;
-    font-size: 14px;
-    line-height: 1;
+  &:empty {
+    display: none;
   }
 }
-
 @media (max-width: 768px), (max-height: 500px) {
   .input-area {
     --composer-radius: 13px;
@@ -692,18 +728,6 @@
     min-width: 0;
     max-width: none;
   }
-  .command-item {
-    flex-wrap: wrap;
-    row-gap: 2px;
-  }
-  .command-source {
-    order: 2;
-  }
-  .command-desc {
-    flex-basis: 100%;
-    margin-left: 0;
-    white-space: normal;
-  }
 }
 
 @media (hover: none) {
@@ -733,7 +757,7 @@
 }
 
 @media (max-width: 768px), (max-height: 500px), (pointer: coarse) {
-  .extension-notice .btn-inline {
+  .extension-notices .toast > .icon-btn {
     min-width: 40px;
     min-height: 40px;
   }

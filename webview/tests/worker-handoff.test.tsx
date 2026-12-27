@@ -1,7 +1,6 @@
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { resetLocaleForTests, setLocaleOverride } from "../src/ui/i18n";
-import { Sidebar } from "../src/sidebar/Sidebar";
 import type { Workspace } from "../src/domain/client";
 import { initFrame } from "./fakeSocket";
 import { renderAgents } from "./helpers/agentsPanel";
@@ -13,7 +12,6 @@ import {
   resetProjectApp,
   stubAppSocket,
 } from "./helpers/projectApp";
-import { sidebarProps } from "./helpers/sidebar";
 import { mountServerHook, receive } from "./helpers/stateTestKit";
 
 const now = 1_800_000_000_000;
@@ -35,27 +33,6 @@ afterEach(() => {
   resetProjectApp();
 });
 
-it("localizes the sidebar your-turn badge without inventing a missing prompt", () => {
-  render(
-    <Sidebar
-      {...sidebarProps({
-        workspaces: [lead, waiting, worker("blank")],
-        projects: [project],
-        activeWsId: lead.id,
-      })}
-    />,
-  );
-  const badge = (name: string) =>
-    within(screen.getByTitle(name).closest<HTMLElement>(".task-item")!)
-      .getByText("Your turn")
-      .closest<HTMLElement>(".session-attention")!;
-  const hasPrompt = badge("modules");
-  expect(hasPrompt.title).toBe(`Your turn: ${prompt}`);
-  expect(badge("blank").getAttribute("title")).toBeNull();
-  act(() => setLocaleOverride("zh-CN"));
-  expect(hasPrompt.title).toBe(`轮到你：${prompt}`);
-  expect(hasPrompt.textContent).toBe("轮到你");
-});
 it("places the actionable question after the folded session brief", () => {
   const { actions } = renderAgents([lead, waiting], { project, overview: true });
   const tag = screen.getByText("your turn");

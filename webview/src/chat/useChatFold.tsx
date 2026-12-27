@@ -14,6 +14,7 @@ type Gesture = {
   height: number;
   offset: number;
   animate: boolean;
+  simple: boolean;
   visible: boolean;
   pinAfterLayout: boolean;
   release?: () => void;
@@ -47,7 +48,7 @@ export function ChatFoldBody({
 
 // A gesture, not a change in intrinsic height, starts the motion. Restored
 // choices, trace pages and virtual window remounts use their settled layout.
-export function useChatFold(open: boolean, toolRow?: BodyRef) {
+export function useChatFold(open: boolean, toolRow?: BodyRef, simple = false) {
   const ownHeader = useRef<HTMLDivElement>(null);
   const header = toolRow ?? ownHeader;
   const toggle = useRef<HTMLButtonElement>(null);
@@ -77,7 +78,7 @@ export function useChatFold(open: boolean, toolRow?: BodyRef) {
     const animate =
       typeof head.animate === "function" &&
       (edge === "bottom" || visible) &&
-      motionMs(getComputedStyle(head), "--motion-panel") > 0;
+      motionMs(getComputedStyle(head), simple ? "--motion-fast" : "--motion-panel") > 0;
     const clip = body.current;
     const content = inner.current;
     const height = clip ? rect(clip).height : 0;
@@ -89,17 +90,18 @@ export function useChatFold(open: boolean, toolRow?: BodyRef) {
       edge,
       host,
       animate,
+      simple,
       visible,
       anchor: edge === "bottom" ? rect(head.parentElement!).bottom : bounds.top,
       headerHeight: bounds.height,
       height,
       pinAfterLayout: !!topHost && !open && !pinNow,
       release: pinNow ? beginTopFold(topHost, open ? height : 0) : undefined,
-      offset: clip && content ? rect(content).top - rect(clip).top : 0,
+      offset: !simple && clip && content ? rect(content).top - rect(clip).top : 0,
     };
     // A length-only summary has nothing to animate yet. Closing it must
     // not mount a late result under an already-collapsed toggle.
-    setExiting(open && animate && !!clip);
+    setExiting(open && animate && !simple && !!clip);
   }
 
   useLayoutEffect(() => {
@@ -129,6 +131,33 @@ export function useChatFold(open: boolean, toolRow?: BodyRef) {
     if (bottom) toggle.current?.focus({ preventScroll: true });
     const clip = body.current;
     const content = inner.current;
+    if (action.simple) {
+      if (bottom || action.visible) pin(true);
+      if (!open || !animate || !clip || !content) {
+        release?.();
+        if (!open) setExiting(false);
+        return;
+      }
+      clip.style.removeProperty("height");
+      const styles = getComputedStyle(head);
+      clip.dataset.folding = "fade";
+      const fade = clip.animate(
+        { opacity: [0, 1] },
+        {
+          duration: motionMs(styles, "--motion-fast"),
+          easing: styles.getPropertyValue("--ease-out").trim(),
+          fill: "both",
+        },
+      );
+      const unwatch = watchMotion(fade, settle);
+      function settle() {
+        unwatch();
+        fade.cancel();
+        delete clip!.dataset.folding;
+        release?.();
+      }
+      return settle;
+    }
     if (!animate || !clip || !content) {
       if (bottom || action.visible) pin(true);
       release?.();
@@ -136,6 +165,8 @@ export function useChatFold(open: boolean, toolRow?: BodyRef) {
     }
     clip.style.removeProperty("height");
     const gap = parseFloat(getComputedStyle(content).marginTop) || 0;
+    // Measure intrinsic height, not the off-screen rows' estimated sizes.
+    clip.dataset.folding = "slide";
     const full = rect(content).height + gap;
     const limit = host?.clientHeight || window.innerHeight;
     const cap = Math.min(full, limit);
@@ -145,7 +176,6 @@ export function useChatFold(open: boolean, toolRow?: BodyRef) {
     const offset = action.offset - gap;
     const from = bottom ? offset - (action.height - start) : action.height ? offset : -cap;
     const to = bottom ? from : open ? 0 : -start;
-    clip.dataset.folding = "";
     clip.style.setProperty("--fold-viewport", `${limit}px`);
     // Fractional tracks follow the intrinsic size if summary details arrive
     // during the reveal. At 1fr the visible viewport is already fully laid out.
@@ -177,21 +207,10 @@ export function useChatFold(open: boolean, toolRow?: BodyRef) {
       frame = requestAnimationFrame(pinFrame);
     };
     if (bottom) frame = requestAnimationFrame(pinFrame);
-    const input = new AbortController();
-    const preference = window.matchMedia("(prefers-reduced-motion: reduce)");
-    preference.addEventListener(
-      "change",
-      () => {
-        if (preference.matches) size.finish();
-      },
-      { signal: input.signal },
-    );
-    const untrack = host && trackFoldMotion(host, settle);
+    const unwatch = watchMotion(size, settle);
     function cancel() {
-      untrack?.();
-      input.abort();
+      unwatch();
       cancelAnimationFrame(frame);
-      size.onfinish = null;
       size.cancel();
       slide.cancel();
       chips?.cancel();
@@ -206,15 +225,37 @@ export function useChatFold(open: boolean, toolRow?: BodyRef) {
       release?.();
       setExiting(false);
     }
-    size.onfinish = settle;
-    // Settle before native input moves the viewport. In particular, no later
-    // trace response or finish handler may take scrolling back from the reader.
-    for (const event of ["wheel", "touchstart", "pointerdown", "keydown"])
-      host?.addEventListener(event, settle, { capture: true, passive: true, signal: input.signal });
     return () => {
       cancel();
       release?.();
     };
+
+    function watchMotion(animation: Animation, settle: () => void) {
+      const input = new AbortController();
+      const preference = window.matchMedia("(prefers-reduced-motion: reduce)");
+      preference.addEventListener(
+        "change",
+        () => {
+          if (preference.matches) animation.finish();
+        },
+        { signal: input.signal },
+      );
+      const untrack = host && trackFoldMotion(host, settle);
+      animation.onfinish = settle;
+      // Settle before native input moves the viewport so the finish handler
+      // cannot take scrolling back from the reader.
+      for (const event of ["wheel", "touchstart", "pointerdown", "keydown"])
+        host?.addEventListener(event, settle, {
+          capture: true,
+          passive: true,
+          signal: input.signal,
+        });
+      return () => {
+        untrack?.();
+        input.abort();
+        animation.onfinish = null;
+      };
+    }
   }, [open, header, toolRow]);
 
   return { header, toggle, body, inner, mounted: open || exiting, prepare };

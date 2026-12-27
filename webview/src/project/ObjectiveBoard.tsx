@@ -1,5 +1,3 @@
-import { STATUS_KEY, PRIORITY_KEY, STAGE_KEY } from "./objectiveLabels";
-import { useProjectT } from "../ui/i18n/project";
 import type { ReactNode, RefObject } from "react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { InlineMd } from "../chat/markdown";
@@ -23,6 +21,8 @@ import {
 } from "./board";
 import { isOpen, type IssueEntry } from "./issues";
 import { ObjectiveDetail } from "./ObjectiveDetail";
+import { STATUS_KEY, PRIORITY_KEY, STAGE_KEY } from "./objectiveLabels";
+import { useProjectT } from "../ui/i18n/project";
 import { brokenFile, FilterChip } from "./parts";
 const STATUSES: ObjectiveStatus[] = ["active", "later", "done", "dropped"];
 const NO_ISSUES: IssueEntry[] = [];
@@ -107,7 +107,71 @@ export function useObjectiveBoard(
   };
 }
 
+export function ObjectiveNav({ state }: { state: ReturnType<typeof useObjectiveBoard> }) {
+  const tr = useProjectT();
+  const { objectives, filter, counts, archivedCount, setFilter, setSelected } = state;
+  const toggleStatus = (s: ObjectiveStatus) =>
+    setFilter((f) => ({
+      ...f,
+      statuses: f.statuses.includes(s) ? f.statuses.filter((x) => x !== s) : [...f.statuses, s],
+    }));
+  const inView = objectives.filter((o) => matches(o, { ...filter, area: null })).length;
+
+  return (
+    <nav className="bp-nav" aria-label={tr("filtersLabel")}>
+      <div className="bp-areas">
+        <button
+          className={`bp-area${filter.area === null ? " active" : ""}`}
+          aria-pressed={filter.area === null}
+          onClick={() => setFilter((f) => ({ ...f, area: null }))}
+        >
+          <span className="bp-area-name">{tr("allAreas")}</span>
+          <span className="bp-count">{inView}</span>
+        </button>
+        {areaCounts(objectives, filter).map((a) => (
+          <button
+            key={a.area}
+            className={`bp-area${filter.area === a.area ? " active" : ""}${a.count ? "" : " empty"}`}
+            aria-pressed={filter.area === a.area}
+            onClick={() => setFilter((f) => ({ ...f, area: a.area }))}
+          >
+            <span className="bp-area-name">{a.area}</span>
+            <span className="bp-count">{a.count}</span>
+          </button>
+        ))}
+      </div>
+      <div className="bp-filters">
+        <div className="bp-statuses" role="group" aria-label={tr("statusGroupLabel")}>
+          {STATUSES.map((s) => (
+            <FilterChip
+              key={s}
+              label={tr(STATUS_KEY[s])}
+              count={counts[s]}
+              pressed={!filter.archive && filter.statuses.includes(s)}
+              disabled={filter.archive}
+              onClick={() => toggleStatus(s)}
+            />
+          ))}
+          {archivedCount > 0 && (
+            <FilterChip
+              className="bp-archive-toggle"
+              label={tr("archiveFilterLabel")}
+              count={archivedCount}
+              pressed={filter.archive}
+              onClick={() => {
+                setSelected(null);
+                setFilter((f) => ({ ...f, archive: !f.archive }));
+              }}
+            />
+          )}
+        </div>
+      </div>
+    </nav>
+  );
+}
+
 export function ObjectiveBoard({
+  children,
   project,
   state,
   sessions,
@@ -117,6 +181,7 @@ export function ObjectiveBoard({
   onOpenSession,
   onOpenIssue,
 }: {
+  children: ReactNode;
   project: Project;
   state: ReturnType<typeof useObjectiveBoard>;
   sessions: Map<string, SessionInfo>;
@@ -126,79 +191,12 @@ export function ObjectiveBoard({
   onOpenSession: (workspaceId: string) => void;
   onOpenIssue: (id: string) => void;
 }) {
-  const {
-    objectives,
-    shown,
-    current,
-    rel,
-    view,
-    filter,
-    counts,
-    archivedCount,
-    selected,
-    setFilter,
-    setSelected,
-  } = state;
   const tr = useProjectT();
+  const { objectives, shown, current, rel, view, filter, selected, setSelected } = state;
   const broken = project.objectives.filter(isBroken);
-  const toggleStatus = (s: ObjectiveStatus) =>
-    setFilter((f) => ({
-      ...f,
-      statuses: f.statuses.includes(s) ? f.statuses.filter((x) => x !== s) : [...f.statuses, s],
-    }));
-  const inView = objectives.filter((o) => matches(o, { ...filter, area: null })).length;
-
   return (
     <div className="bp-body">
-      <nav className="bp-nav" aria-label={tr("filtersLabel")}>
-        <div className="bp-areas">
-          <button
-            className={`bp-area${filter.area === null ? " active" : ""}`}
-            aria-pressed={filter.area === null}
-            onClick={() => setFilter((f) => ({ ...f, area: null }))}
-          >
-            <span className="bp-area-name">{tr("allAreas")}</span>
-            <span className="bp-count">{inView}</span>
-          </button>
-          {areaCounts(objectives, filter).map((a) => (
-            <button
-              key={a.area}
-              className={`bp-area${filter.area === a.area ? " active" : ""}${a.count ? "" : " empty"}`}
-              aria-pressed={filter.area === a.area}
-              onClick={() => setFilter((f) => ({ ...f, area: a.area }))}
-            >
-              <span className="bp-area-name">{a.area}</span>
-              <span className="bp-count">{a.count}</span>
-            </button>
-          ))}
-        </div>
-        <div className="bp-filters">
-          <div className="bp-statuses" role="group" aria-label={tr("statusGroupLabel")}>
-            {STATUSES.map((s) => (
-              <FilterChip
-                key={s}
-                label={tr(STATUS_KEY[s])}
-                count={counts[s]}
-                pressed={!filter.archive && filter.statuses.includes(s)}
-                disabled={filter.archive}
-                onClick={() => toggleStatus(s)}
-              />
-            ))}
-            {archivedCount > 0 && (
-              <FilterChip
-                className="bp-archive-toggle"
-                label={tr("archiveFilterLabel")}
-                count={archivedCount}
-                pressed={filter.archive}
-                onClick={() => {
-                  setSelected(null);
-                  setFilter((f) => ({ ...f, archive: !f.archive }));
-                }}
-              />
-            )}
-          </div>
-        </div>
-      </nav>
+      {children}
 
       <main className="bp-main" ref={mainRef}>
         {!filter.archive && broken.map(brokenFile)}

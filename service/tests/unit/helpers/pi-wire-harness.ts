@@ -9,11 +9,7 @@ import type { PiRpcSpawnOptions } from "../../../src/session/pi-rpc";
 import { piFrames, piReply } from "../../snap/pi-wire";
 
 export function piPanelConnection({ env }: PiRpcSpawnOptions) {
-  return PanelSocket.connect(
-    Number(env!.YAAT_PANEL_PORT),
-    env!.YAAT_PANEL_KEY!,
-    env!.YAAT_PANEL_TOKEN!,
-  );
+  return PanelSocket.connect(Number(env!.YAAT_PANEL_PORT), env!.YAAT_PANEL_TOKEN!);
 }
 
 export function piReadyReport(sessionId: string): PanelReadyReport {

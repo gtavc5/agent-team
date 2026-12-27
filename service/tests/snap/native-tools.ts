@@ -11,7 +11,7 @@ import { yaatLayout } from "../../src/storage/layout";
 import { testDirectory } from "../unit/helpers/temp-directory";
 import { updates } from "./agy-tools.json";
 import { readRecording, recordingPath } from "./harness";
-import { piFrame, piFrames } from "./pi-wire";
+import { piFrames } from "./pi-wire";
 import type { PiFrame } from "./fixture";
 
 import { searchLog } from "./agy-search";
@@ -19,7 +19,7 @@ export { summary } from "./agy-search";
 
 // Replace the final assistant slice of the recorded Pi RPC turn with Pi's own
 // loop and stdout serializer running the provider over recorded ACP updates.
-export async function nativeTape(mode: "compact" | "abort" | "complete" = "complete") {
+export async function nativeTape(mode: "abort" | "complete" = "complete") {
   const dir = testDirectory("native-tools-");
   const layout = yaatLayout(dir);
   const file = layout.acpFullTranscriptFile("session");
@@ -34,7 +34,7 @@ export async function nativeTape(mode: "compact" | "abort" | "complete" = "compl
     [pdf, 8],
   ] as const) {
     fs.writeFileSync(name, "");
-    fs.truncateSync(name, (mode === "compact" ? 20 : size) * mib);
+    fs.truncateSync(name, size * mib);
   }
   const frame = (i: number) => (tape.entries[i] as { frame?: PiFrame }).frame;
   const types = tape.entries.map((_, i) => frame(i)?.type);
@@ -95,7 +95,6 @@ export async function nativeTape(mode: "compact" | "abort" | "complete" = "compl
       frames.push(toJsonEvent(event));
     expect(event.type).not.toBe("tool_execution_start");
   }
-  if (mode === "compact") frames.push(piFrame("compaction_start"), piFrame("compaction_end"));
   const t = tape.entries[start].t;
   tape.entries.splice(start, end - start + 1, ...frames.map((frame) => ({ t, frame })));
   return { tape, dir };

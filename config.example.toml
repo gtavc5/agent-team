@@ -15,12 +15,13 @@
 #     (`[providers.*]` in config.toml is retired and rejected at startup).
 #
 # Reload behavior:
-#   - Changes to `[browser]`, `[runtime]`, `[server.proxy]`, `[hosts.*]`, and `[pi.acp]`
+#   - Changes to `[browser]`, `[preview]`, `[runtime]`, `[server.proxy]`, `[hosts.*]`, and `[pi.acp]`
 #     (including `permissions` and `[pi.acp.proxy]`)
 #     require a service restart.
 #   - Other settings (including `[server].remote_uploads_url`, `[server].restart_command`,
-#     and `[auth]`) hot-reload automatically; changing `[auth].session_secret` invalidates
-#     existing browser cookies on reload.
+#     and `[auth]`) hot-reload automatically, except removing `[auth]` while bound to a
+#     non-loopback host is ignored; changing `[auth].username`, `password`, or
+#     `session_secret` invalidates existing browser cookies on reload.
 
 # ---------------------------------------------------------------------------
 # [runtime] — Optional executable pins (restart required)
@@ -50,15 +51,24 @@
 # no_proxy = "example.internal"
 
 # ---------------------------------------------------------------------------
-# [auth] — Web UI login (omit the entire section to disable authentication)
+# [preview] — Local/LAN verification in the side panel (restart required)
+# Listens on the UI's bind address on first use. For an HTTPS UI, put this
+# port behind a separate HTTPS origin that preserves Host (e.g. Tailscale Serve).
+# One active target per browser; targets share preview-origin storage.
+# [preview]
+# port = 9224
+# preview_origin = "https://host.example:9443"
+
+# ---------------------------------------------------------------------------
+# [auth] — Web UI login (omit on loopback only; required on non-loopback hosts)
 # When present, username, password, and session_secret are all required.
+# Changing username, password, or session_secret signs out active sessions.
 # ---------------------------------------------------------------------------
 [auth]
 username = "agent"
 # Plain-text password compared against login form input. Use a long random value and chmod 600.
 password = "changeme"
 # Random hex string used to sign session cookies (e.g. `openssl rand -hex 32`).
-# Changing it signs out active browser sessions on reload.
 session_secret = "generate-a-random-hex-string"
 max_age_days = 30 # session cookie lifetime in days (default: 30)
 
@@ -130,7 +140,7 @@ delegation = "proactive"
 #   - Role models, thinking levels, and custom descriptions: `~/.pi/agent/settings.json` (`subagents.agentOverrides`, user fields win)
 #   - Plugin feature flags (e.g., re-enabling `workflow-scripts`): `~/.pi/agent/extensions/subagent/config.json` (host `disabledFeatures` replaces YAAT's default list; keep `session-sharing` and `external-machines` disabled unless intended)
 
-# Antigravity ACP uses agy 1.5.30+ on the service PATH. Run `agy login` as the service
+# Antigravity ACP uses agy 1.6.4+ on the service PATH. Run `agy login` as the service
 # user or set GEMINI_API_KEY in the service environment. YAAT prepares the private
 # ACP home, stdio bridge, and hook. A stale [pi.acp].binary is ignored and warned about.
 # See docs/DEPLOY.md#optional-antigravity-acp-runtime (policy changes require a restart).
@@ -147,15 +157,21 @@ delegation = "proactive"
 # upstream_url = "https://daily-cloudcode-pa.googleapis.com" # HTTP(S) origin only
 
 # ---------------------------------------------------------------------------
+# [voice] — Optional dictation vocabulary and exact, case-sensitive corrections.
+# Vocabulary goes to the provider. Replacements run locally once after transcription.
+# Only map unambiguous mishearings. English words match at word boundaries.
+# [voice]
+# vocabulary = ["Alma", "毛玻璃"]
+# replacements = { "AOMA" = "Alma", "双科儿" = "Shorekeeper" }
+
 # [browser] — Optional remote Chrome (restart required)
 # Only enable on trusted single-user machines. Local processes can control
 # the attached profile via the unauthenticated loopback port.
 # Default port 9223 avoids colliding with local Chrome DevTools (9222).
 # Keep the client bridge foreground on-demand (press Ctrl-C to stop).
-# Copy the ready-to-paste connect command from # -> Browser bridge in the UI
-# (or GET /api/browser-bridge/status). Socket recovery requires node on the
-# remote SSH PATH.
-# Agents receive YAAT_BROWSER_CDP_PORT, YAAT_BROWSER_CDP_URL, and
+# Download and copy the install command from # -> Browser bridge. Start
+# yaat-browser-bridge on the Chrome machine for subsequent connections.
+# Agents receive YAAT_BROWSER_CLI, YAAT_BROWSER_BRIDGE_URL, and
 # YAAT_BROWSER_BRIDGE_STATUS_URL automatically when the bridge is bound.
 # ---------------------------------------------------------------------------
 # [browser]
@@ -165,8 +181,8 @@ delegation = "proactive"
 # socket = "~/.cache/yaat/cdp.sock"
 # For TCP, replace socket with BOTH settings below. Start the bridge with
 # --remote-port 19222 instead of --remote-socket and set YAAT_BROWSER_TOKEN
-# privately on the Chrome machine. Non-loopback endpoints require wss://.
-# ws_endpoint = "ws://127.0.0.1:19222/cdp"
+# privately on the Chrome machine. Non-loopback endpoints require https://.
+# http_endpoint = "http://127.0.0.1:19222"
 # token = "<same secret as YAAT_BROWSER_TOKEN>"
 
 # ---------------------------------------------------------------------------

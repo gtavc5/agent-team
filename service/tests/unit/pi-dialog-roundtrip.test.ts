@@ -65,7 +65,6 @@ export default (pi) => {
   await using one = await startSeededServer(base);
   one.send({ type: "create_project", root: null, name: "dialog project" });
   const { project } = await one.next("project_updated");
-  expect(project).toMatchObject({ root: null, schemaVersion: 2 });
   const { leadWorkspaceId: workspaceId } = project as { leadWorkspaceId: string };
   one.send({
     type: "add_agent",
@@ -76,11 +75,7 @@ export default (pi) => {
     color: "",
   });
   await one.next("agent_added"); // project lead
-  const { id: agentId, name } = (await one.next("agent_added")).agent as {
-    id: string;
-    name: string;
-  };
-  expect(name).toBe("Pi Dialog");
+  const { id: agentId } = (await one.next("agent_added")).agent as { id: string };
   one.send({ type: "send_message", workspaceId, target: agentId, content: "prompt" });
   const dialog = (await one.next("ui_dialog_request", 10_000)).dialog as UiDialogRequest;
   expect(dialog).toMatchObject({

@@ -3,7 +3,7 @@ import * as fs from "fs";
 import * as path from "path";
 import type { WebSocket } from "ws";
 import { canRestoreQueuedDraft } from "../../../shared/queued-draft";
-import type { AsideResult } from "../../../shared/workspace-types";
+import { SESSION_ARCHIVE_BUSY, type AsideResult } from "../../../shared/workspace-types";
 import {
   isClientWsType,
   isRecord,
@@ -26,11 +26,13 @@ import { DEPLOY_RETRY } from "./deploy-control";
 import type { ModelCatalog } from "./model-discovery";
 import type { ServerQuotaService } from "./quota-service";
 import type { TranscriptWire } from "./transcript-wire";
+import type { SidebarPreferences } from "./ui-prefs";
 import type { WorkspaceHub } from "./workspace-hub";
 import type { WorkspaceRegistry } from "./workspace-registry";
 import type { WsClientHub } from "./ws-hub";
 
 const READ_ONLY_WS_TYPES: ReadonlySet<ClientWsType> = new Set([
+  "list_turns",
   "load_messages",
   "load_message_details",
   "load_subagent_trace",
@@ -124,6 +126,7 @@ export async function fetchRemoteImages(
 }
 
 export interface WsRouterDeps {
+  uiPrefs: SidebarPreferences;
   uploadsDir: string;
   registry: WorkspaceRegistry;
   asideHub?: AsideHub;
@@ -239,6 +242,15 @@ export class WsMessageRouter {
     ) {
       return reject("Project is sealed");
     }
+    if (
+      !READ_ONLY_WS_TYPES.has(msgType) &&
+      msgType !== "visit_workspace" &&
+      registry.isRelocating(
+        sealedSubject?.id || rawWorkspaceId || undefined,
+        typeof raw.projectId === "string" ? raw.projectId : undefined,
+      )
+    )
+      return reject("Project attachment in progress", true);
     if (aside && !workspace && ASIDE_BLOCKED_WS_TYPES.has(msgType)) {
       return reject("Operation not supported on aside room");
     }
@@ -265,6 +277,8 @@ export class WsMessageRouter {
       }
       case "recheck_codex_auth":
         return void catalog.recheckAuth(true);
+      case "list_turns":
+        return wsHub.sendJson(ws, transcript.listTurns(msg.wsId, msg.reqId));
       case "load_messages":
       case "load_message_details":
       case "load_subagent_trace": {
@@ -297,6 +311,42 @@ export class WsMessageRouter {
         return;
       }
 
+      case "create_chat":
+      case "create_chat_with_agent":
+        return this.projectAction(ws, () => {
+          const chat = workspaceHub.createChat(
+            msg.type === "create_chat_with_agent" ? msg : undefined,
+          );
+          wsHub.sendJson(ws, { type: "chat_created", workspaceId: chat.id });
+        });
+      case "rename_chat":
+        return this.projectAction(ws, () => workspaceHub.renameChat(msg.workspaceId, msg.title));
+      case "promote_chat":
+        return this.projectAction(ws, () => workspaceHub.promoteChat(msg.workspaceId));
+      case "attach_repo": {
+        const root = resolveWorkspacePath(msg.root);
+        if (!root) return reject(`Not a directory: ${msg.root}`);
+        return this.projectAction(ws, () => workspaceHub.attachRepo(msg.projectId, root));
+      }
+      case "order_projects":
+      case "order_sessions":
+      case "visit_workspace":
+        return this.projectAction(ws, () => {
+          const { uiPrefs } = this.deps;
+          if (msg.type === "visit_workspace") {
+            if (!workspace || !uiPrefs.visit(workspace.id)) return;
+          } else if (msg.type === "order_sessions") {
+            if (!projects.get(msg.projectId)) return;
+            uiPrefs.order(
+              [...new Set(msg.ids)].filter(
+                (id) => registry.root(id)?.projectLink?.projectId === msg.projectId,
+              ),
+              msg.projectId,
+            );
+          } else uiPrefs.order([...new Set(msg.ids)].filter((id) => projects.get(id)));
+          wsHub.broadcastUI({ type: "ui_prefs", uiPrefs: uiPrefs.snapshot });
+        });
+
       case "create_workspace": {
         const cwd = resolveWorkspacePath(msg.path);
         if (!cwd) return wsHub.sendError(ws, `Not a directory: ${msg.path}`);
@@ -309,8 +359,7 @@ export class WsMessageRouter {
 
       case "create_project": {
         const pathInput = msg.root;
-        const cwd = msg.cwd === undefined ? undefined : resolveWorkspacePath(msg.cwd);
-        if (msg.cwd !== undefined && !cwd)
+        if (msg.cwd !== undefined && !resolveWorkspacePath(msg.cwd))
           return wsHub.sendError(ws, `Not a directory: ${msg.cwd}`);
         const dir =
           pathInput === null || pathInput === undefined ? null : ensureProjectDir(pathInput);
@@ -322,7 +371,6 @@ export class WsMessageRouter {
               msg.name?.trim() || (root ? path.basename(root) : "Untitled project"),
               root,
               msg.model,
-              cwd ?? undefined,
             );
           } catch (error) {
             if (dir?.created) {
@@ -379,7 +427,7 @@ export class WsMessageRouter {
         return this.projectAction(ws, () => projects.rename(msg.projectId, msg.name));
 
       case "delete_project":
-        return this.projectAction(ws, () => projects.delete(msg.projectId));
+        return this.projectAction(ws, () => workspaceHub.deleteProject(msg.projectId));
 
       case "list_dirs": {
         const prefix = msg.prefix ?? "";
@@ -391,7 +439,7 @@ export class WsMessageRouter {
       }
 
       case "search":
-        return transcript.search(ws, msg.query ?? "", (reply) => wsHub.sendJson(ws, reply));
+        return transcript.search(ws, msg, (reply) => wsHub.sendJson(ws, reply));
 
       case "delete_workspace":
         return workspaceHub.deleteWorkspace(msg.workspaceId);
@@ -500,7 +548,7 @@ export class WsMessageRouter {
         if (!workspace || workspace.isArchived) return;
         if (workspace.projectLink?.role === "lead")
           return wsHub.broadcastError("A lead goes with its project: archive the project");
-        if (!registry.familyIdle(workspace)) return wsHub.broadcastError("Workspace is still busy");
+        if (!registry.familyIdle(workspace)) return wsHub.broadcastError(SESSION_ARCHIVE_BUSY);
         return workspaceHub.archive(workspace);
 
       case "unarchive_workspace": {
@@ -663,6 +711,8 @@ export class WsMessageRouter {
           const send = async () => {
             const missing = this.uploadImages(msg)?.filter((img) => !fs.existsSync(img.path));
             if (missing?.length) await this.deps.fetchRemoteImages(missing);
+            if (registry.isRelocating(msg.parentWorkspaceId))
+              throw new Error("Project attachment in progress");
             return hub.sendAside({
               images: msg.images,
               files: msg.files,
@@ -743,19 +793,23 @@ export class WsMessageRouter {
     msg: Extract<ClientWsMessage, { type: "send_message" }>,
     reject: (message: string, retryable?: boolean) => void,
   ): void {
-    // send_receipt marks admission (persisted and broadcast into the transcript);
+    // send_receipt marks admission or a handled local command;
     // any later failure during dispatchPrompt is a delivery error, not a draft rejection.
     let receiptSent = false;
     let settleAdmission!: () => void;
     const admitted = new Promise<void>((resolve) => {
       settleAdmission = resolve;
     });
-    const sendReceipt = () => {
+    const sendReceipt = (conversational?: boolean) => {
       if (receiptSent) return;
       receiptSent = true;
       settleAdmission();
       if (msg.requestId !== undefined)
-        this.deps.wsHub.sendJson(ws, { type: "send_receipt", requestId: msg.requestId });
+        this.deps.wsHub.sendJson(ws, {
+          type: "send_receipt",
+          requestId: msg.requestId,
+          ...(conversational && { conversational: true }),
+        });
     };
     const images = this.uploadImages(msg);
     const send = async () => {

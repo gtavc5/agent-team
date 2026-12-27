@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import { isChineseLanguage, pickText } from "../../src/config/i18n";
 import { Auth } from "../../src/server/auth";
 import { commandsForLanguage } from "../../src/workspace/commands";
+import { FAST_NOTICE_ID } from "../../../shared/extension-ui";
 import { HostRegistry } from "../../src/session/host";
 import type { SessionConfig } from "../../src/session/types";
 import type { Message } from "../../src/workspace/types";
@@ -61,8 +62,12 @@ function makeWorkspace(language?: () => string | undefined) {
   const registry = new HostRegistry();
   registry.register(host);
   const messages: Message[] = [];
+  const notices: Array<{ id: string; level: string; message: string }> = [];
   const ws = new Workspace("ws-i18n", "i18n", "proj", "local", "/tmp", registry, {
     onNewMessage: (_wsId, msg) => messages.push(msg),
+    onExtensionUi: (e) => {
+      if (e.change.kind === "notify") notices.push(e.change);
+    },
     onStreamEvent: () => {},
     onMessageDone: () => {},
     userLanguage: language,
@@ -83,7 +88,7 @@ function makeWorkspace(language?: () => string | undefined) {
     ],
   });
   ws.addAgent("Allen", "gpt-6.2-sol", "A", "#fff", { effort: "high" });
-  return { ws, host, messages };
+  return { ws, host, messages, notices };
 }
 
 function lastReply(messages: Message[]): string {
@@ -141,7 +146,7 @@ describe("service i18n helpers and commands", () => {
 
   it("localizes Workspace slash command replies when userLanguage is Chinese and preserves English default", async () => {
     const state: { lang?: string } = {};
-    const { ws, host, messages } = makeWorkspace(() => state.lang);
+    const { ws, host, messages, notices } = makeWorkspace(() => state.lang);
 
     // English default
     await ws.sendMessage("/model");
@@ -180,15 +185,15 @@ describe("service i18n helpers and commands", () => {
     await ws.sendMessage("/effort nope");
     expect(lastReply(messages)).toContain("不支持推理强度 `nope`");
     await ws.sendMessage("/fast on");
-    expect(lastReply(messages)).toBe(
-      "**Allen** 的快速模式已 **开启**。响应更快，消耗更高。从下一条消息开始生效。",
-    );
+    expect(notices.at(-1)).toMatchObject({ id: FAST_NOTICE_ID });
+    expect(notices.at(-1)?.message).toContain("快速模式");
     await ws.sendMessage("/fast on");
-    expect(lastReply(messages)).toBe("**Allen** 的快速模式已是 **开启** 状态。");
+    expect(notices.at(-1)?.message).toContain("快速模式");
     await ws.sendMessage("/fast maybe");
-    expect(lastReply(messages)).toContain("用法：`/fast [on|off]`");
+    expect(notices.at(-1)?.level).toBe("warning");
+    expect(notices.at(-1)?.message).toContain("Fast");
     await ws.sendMessage("/fast off");
-    expect(lastReply(messages)).toBe("**Allen** 的快速模式已 **关闭**。从下一条消息开始生效。");
+    expect(notices.at(-1)?.message).toContain("快速模式");
     await ws.sendMessage("/goal");
     expect(lastReply(messages)).toBe(
       "**Allen** 当前没有活跃目标。使用 `/goal <objective>` 设置一个目标。",

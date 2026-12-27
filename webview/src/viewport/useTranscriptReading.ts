@@ -64,6 +64,7 @@ export function useTranscriptReading(
     activeWs,
     connected,
     snapshotReady,
+    hasError,
     transcriptMessages,
     transcript.geometry,
     transcript.indices,
@@ -76,11 +77,20 @@ export function useTranscriptReading(
   // A paged lookup may outlive the click. Fresh input belongs to the reader.
   useEffect(() => {
     if (!snapshot.pendingJump) return;
+    const cancel = (event: Event) => {
+      // Trackpad inertia from browsing the rail can outlive the click.
+      if (
+        event.type === "wheel" &&
+        event.target instanceof Element &&
+        event.target.closest(".time-machine")
+      )
+        return;
+      reader.cancelPendingJump();
+    };
     for (const type of JUMP_CANCEL_INPUTS)
-      window.addEventListener(type, reader.cancelPendingJump, { capture: true, passive: true });
+      window.addEventListener(type, cancel, { capture: true, passive: true });
     return () => {
-      for (const type of JUMP_CANCEL_INPUTS)
-        window.removeEventListener(type, reader.cancelPendingJump, true);
+      for (const type of JUMP_CANCEL_INPUTS) window.removeEventListener(type, cancel, true);
     };
   }, [reader, snapshot.pendingJump]);
 

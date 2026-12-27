@@ -1,14 +1,15 @@
 ---
 name: verify-ci
-description: Run pushless pre-merge Linux and Windows CI verification on a fixed linear candidate SHA via agent-box. Read before fast-forwarding main or reloading live service when a candidate hits the cross-platform CI gate in AGENTS.md — skip for pure webview UI polish, intermediate local iterations, or pure docs changes.
+description: Run pushless Linux and Windows CI verification on a fixed linear candidate SHA via agent-box ONLY when explicitly requested by the owner. Never launch cloud CI runners autonomously.
 ---
 
 # Verify CI via `agent-box`
 
-GitHub Actions ([ci.yml](../../../.github/workflows/ci.yml)) triggers only on pushes and PRs to `main`, so temporary branches run no hosted CI. Pre-merge trigger criteria and linear-integration policy live in [AGENTS.md](../../../AGENTS.md); use this procedure to verify the exact candidate SHA on Linux and Windows without pushing unverified commits.
+GitHub Actions ([ci.yml](../../../.github/workflows/ci.yml)) triggers only on pushes and PRs to `main`, so temporary branches run no hosted CI. Use this procedure **only when explicitly instructed by the owner** to verify an exact candidate SHA on Linux and Windows without pushing unverified commits.
 
 ## Core invariants
 
+- **Explicit owner authorization required (never auto-run):** Never lease `agent-box` / `yaat-box` runners or launch cloud CI on your own initiative (not after a worker finishes, not before merge, and not before push). When a candidate is ready, report the candidate SHA and local verification results; run cloud CI only when the owner explicitly asks for it.
 - **Exact-content discipline:** Assemble the linear candidate first, resolve its full 40-char `TARGET_SHA`, and verify that exact commit on both platforms. Judge re-run invalidation by **file content (`tree` / diff)**, not commit history metadata: a tree-identical squash/reword (`git diff <verified> <final>` empty) or pure docs-only follow-up keeps the prior green result valid, while any code, test, config, or conflict-resolution diff invalidates it.
 - **Serialized and read-only:** Run one verification session at a time so leases do not collide. Never edit code, tests, or workflows inside the verification session, and never re-run a failing step to chase flakiness — report the exact failure and log excerpts verbatim.
 - **Single source of truth:** Read `.github/workflows/ci.yml` **from the checked-out `$TARGET_SHA`** and execute every OS-applicable step, env var, and check in order. Never memorize Node, Pi, Playwright, or command lists from past runs (they drift across commits and OSes).

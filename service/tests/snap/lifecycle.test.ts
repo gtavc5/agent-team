@@ -46,22 +46,13 @@ it("joins Pi lifecycle steps to recorded terminal inference and tool identities"
   }
 });
 
-it("measures ACP streaming without inventing usage and keeps Pi compaction in the original retry turn", async () => {
+it("measures ACP streaming without inventing usage", async () => {
   const acp = await fixture("pi", "antigravity-acp-turn");
   expect(acp.usage).toEqual([]);
   expect(
     acp.rows.map(({ marker }) => marker).filter((marker) => marker === "firstDelta"),
   ).toHaveLength(2);
   expect(acp.rows.some((row) => row.inferenceId || row.promptTokens !== undefined)).toBe(false);
-  const retry = await fixture("pi", "compaction-and-retry");
-  expect(retry.usage).toHaveLength(1);
-  expect(new Set(retry.rows.map(({ turnId }) => turnId)).size).toBe(1);
-  expect(retry.rows.filter(({ kind }) => kind === "compaction")).toHaveLength(1);
-  expect(
-    retry.rows
-      .filter(({ kind, marker }) => kind === "model" && marker === "stepStart")
-      .map(({ trigger }) => trigger),
-  ).toEqual(["user", "retry"]);
 });
 
 it("records Codex usage and lifecycle compaction/tool markers by source, thread, turn and step ID", async () => {

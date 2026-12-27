@@ -19,6 +19,8 @@ import { healViewport, isAtBottom, settleScroller } from "./viewportHeal";
 // History lookup stays contiguous and bounded even when its target is missing.
 const JUMP_PAGE = 200;
 const JUMP_MAX_PAGES = 10;
+const TURN_MAX_PAGES = 40;
+const TURN_PAGE = 50;
 const NO_MESSAGES: Message[] = [];
 
 type ColdPage = { id: string; epoch: number; pending: boolean };
@@ -34,6 +36,7 @@ type PendingJump = {
   asideLoadEpoch?: number;
   asideExpanded?: boolean;
   fromSearch: boolean;
+  turn?: { quote?: (message: Message) => void; advisorId?: string };
   query?: string;
 };
 type TailSlack = ReturnType<typeof attachTranscriptTailSlack>;
@@ -156,7 +159,8 @@ export class TranscriptReader {
         ? p.position
         : undefined;
     const jump = this.state.pendingJump;
-    const jumpId = jump?.wsId === this.ctx.activeWsId ? `msg-${jump.msgId}` : undefined;
+    const jumpId =
+      !jump?.turn?.quote && jump?.wsId === this.ctx.activeWsId ? `msg-${jump.msgId}` : undefined;
     this.win.select(wsId, msgs, jumpId, prepend, wsId ? this.positions.get(wsId) : undefined);
     return {
       content: this.win.contentRef,
@@ -381,6 +385,9 @@ export class TranscriptReader {
       el &&
       ws?.messagesLoaded &&
       this.sessionId === ws.id &&
+      // A pending jump pins the target window. Tracking the old viewport
+      // would request the tail again on every render while history loads.
+      !this.state.pendingJump &&
       this.win.track(el, ws.id, msgs, this.state.following)
     )
       this.setState({});
@@ -535,6 +542,29 @@ export class TranscriptReader {
       this.setState({ pendingJump: { ...jump, asideExpanded: true } });
       return;
     }
+    // A cold sidebar knows which advisor is busy before its parent page
+    // supplies the actual reply. Wait for that bundle before fetching separately.
+    const advisorId = jump.turn?.advisorId;
+    if (advisorId && jump.asideId && !jump.asideMessageId) {
+      const aside = this.asideById(jump.asideId);
+      if (aside && aside.messagesEpoch === this.ctx.connectionEpoch) {
+        const reply = aside.messages.find(
+          (m) => m.agentId === advisorId && m.status === "streaming",
+        );
+        if (reply) return this.setState({ pendingJump: { ...jump, asideMessageId: reply.id } });
+      } else if (
+        aside &&
+        this.ctx.connected &&
+        this.win.geometry.indexById.has("msg-" + jump.msgId)
+      ) {
+        if (this.ctx.refreshPending?.(ws.id) || this.ctx.refreshPending?.(aside.id)) return;
+        if (jump.asideLoadEpoch !== this.ctx.connectionEpoch && this.ctx.loadMessages(aside.id)) {
+          return this.setState({
+            pendingJump: { ...jump, asideLoadEpoch: this.ctx.connectionEpoch },
+          });
+        }
+      }
+    }
     // Aside landing first: only the mounted, expanded turn settles. A turn
     // that exists in loaded messages but is not mounted yet keeps waiting
     // (bounded) while the anchor row mounts; a turn absent from loaded
@@ -593,10 +623,26 @@ export class TranscriptReader {
       // Exhausted aside history: fall through to the anchor landing below.
     }
     const targetId = `msg-${jump.msgId}`;
-    if (this.win.geometry.indexById.has(targetId)) {
+    const index = this.win.geometry.indexById.get(targetId);
+    if (index !== undefined) {
+      // Paging a quote needs the original body, not a mounted row or a scroll.
+      if (jump.turn?.quote) {
+        jump.turn.quote(ws.messages[index]);
+        return this.setState({ pendingJump: null });
+      }
       const target = document.getElementById(targetId);
       const scroller = this.messagesContainerRef.current;
       if (!target || !scroller?.contains(target)) return;
+      if (jump.turn && jump.asideId) {
+        const header = target.parentElement?.querySelector<HTMLElement>(".aside-card-header");
+        if (header)
+          return this.settleJump(header, {
+            anchorEl: target,
+            focus: false,
+            highlightMsgId: null,
+            highlightAsideMsgId: null,
+          });
+      }
       return this.settleJump(target, {
         focus: !jump.fromSearch,
         highlightMsgId: jump.msgId,
@@ -611,13 +657,21 @@ export class TranscriptReader {
     if (!ws?.messagesLoaded) return;
     if (!this.ctx.connected || !this.ctx.snapshotReady || ws.loadingOlder) return;
     const oldest = ws.messages[0];
-    if (ws.hasMore && oldest && jump.pages < JUMP_MAX_PAGES) {
+    const limit = jump.turn ? TURN_MAX_PAGES : JUMP_MAX_PAGES;
+    if (ws.hasMore && oldest && jump.pages < limit) {
       this.rememberPrepend(ws.id, oldest.id);
-      this.ctx.loadMessages(ws.id, oldest.timestamp, JUMP_PAGE);
+      if (!this.ctx.loadMessages(ws.id, oldest.timestamp, jump.turn ? TURN_PAGE : JUMP_PAGE)) {
+        this.prepend = null;
+        this.ctx.setNotice("Could not load older messages.");
+        return this.cancelPendingJump();
+      }
       this.setState({ pendingJump: { ...jump, pages: jump.pages + 1 } });
     } else if (!this.ctx.refreshPending?.(ws.id)) {
       this.setState({ pendingJump: null });
-      if (jump.fromSearch) this.ctx.setNotice("That message is no longer in the history.");
+      if (jump.turn && ws.hasMore && jump.pages >= limit)
+        this.ctx.setNotice("Reached history lookup limit");
+      else if (jump.fromSearch || jump.turn)
+        this.ctx.setNotice("That message is no longer in the history.");
     }
   }
 
@@ -675,7 +729,7 @@ export class TranscriptReader {
     wsId: string,
     msgId: string,
     fromSearch: boolean,
-    aside?: { asideId?: string; asideMessageId?: string; query?: string },
+    options?: Pick<PendingJump, "asideId" | "asideMessageId" | "query" | "turn">,
   ) => {
     const el = this.messagesContainerRef.current;
     this.tailSlack?.finishMotions();
@@ -685,7 +739,7 @@ export class TranscriptReader {
     }
     this.dismissSearch();
     // For same-workspace jumps, reveal the target before the first layout pass.
-    const asideId = aside?.asideId;
+    const asideId = options?.asideId;
     const asideExpanded = !!asideId && this.ctx.activeWsId === wsId;
     if (asideExpanded) this.ctx.expandAside?.(asideId);
     clearTimeout(this.highlightTimer);
@@ -695,9 +749,7 @@ export class TranscriptReader {
       pendingJump: {
         wsId,
         msgId,
-        asideId,
-        asideMessageId: aside?.asideMessageId,
-        query: aside?.query,
+        ...options,
         pages: 0,
         asidePages: 0,
         asideWaits: 0,

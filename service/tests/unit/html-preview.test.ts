@@ -17,7 +17,7 @@ import {
 import { loopbackRequest, type RequestOptions } from "./helpers/loopback-request";
 
 const endpoint = "/api/html-previews";
-const ui = { "X-Agent-Team-UI": "1", "Content-Type": "application/json" };
+const ui = { "Content-Type": "application/json" };
 let root: string;
 let repo: string;
 let notesDir: string;
@@ -129,7 +129,6 @@ describe("HTML preview grants", () => {
 
   it("requires a signed-in UI and rejects opaque and cross-site requests, including ordinary APIs", async () => {
     expect((await create(entry, { cookie: "" })).status).toBe(401);
-    expect((await create(entry, { "X-Agent-Team-UI": "" })).status).toBe(403);
     expect((await create(entry, { origin: "null" })).status).toBe(403);
     expect((await create(entry, { origin: "https://other.example" })).status).toBe(403);
     expect((await create(entry, { "Sec-Fetch-Site": "cross-site" })).status).toBe(403);
@@ -141,6 +140,7 @@ describe("HTML preview grants", () => {
         })
       ).status,
     ).toBe(403);
+    expect((await create(entry, { "Content-Type": "text/plain" })).status).toBe(415);
     expect((await create({ ...entry, path: "demo/style.css" })).status).toBe(400);
   });
 
@@ -201,6 +201,14 @@ describe("HTML preview grants", () => {
       expect((await request(base + name)).status, name).toBe(404);
     const revokeUrl = endpoint + "/" + g.id;
     expect((await request(revokeUrl, { method: "DELETE", headers: ui })).status).toBe(401);
+    expect(
+      (
+        await request(revokeUrl, {
+          method: "DELETE",
+          headers: { cookie, ...ui, origin: "https://other.example" },
+        })
+      ).status,
+    ).toBe(403);
     expect(
       (await request(revokeUrl, { method: "DELETE", headers: { cookie, ...ui } })).status,
     ).toBe(200);

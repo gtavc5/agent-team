@@ -43,7 +43,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/ms-playwright
-          key: playwright-chromium-shell-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright.outputs.version }}
+          key: playwright-chromium-full-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright.outputs.version }}
       - if: runner.os == 'Linux'
         run: |
           pi_binary="$GITHUB_WORKSPACE/node_modules/.bin/pi"
@@ -59,10 +59,10 @@ jobs:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ms-playwright
         run: npx playwright install-deps chromium
       - if: runner.os == 'Linux' && steps.playwright-cache.outputs.cache-hit != 'true'
-        name: Install Playwright Chromium headless shell
+        name: Install Playwright Chromium
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ms-playwright
-        run: npx playwright install --with-deps --only-shell chromium
+        run: npx playwright install --with-deps chromium
       - if: runner.os == 'Linux'
         name: Prove missing Pi fails closed
         run: |

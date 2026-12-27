@@ -3,11 +3,13 @@ import { originLabel } from "../workspace/originLabel";
 import { useT } from "../ui/i18n/chat";
 import { memo, useContext, useMemo, useState } from "react";
 import { DEFAULT_USER, type AgentInfo, type Message, type MessageOrigin } from "../domain/client";
+import { MediaPlayer } from "../media/MediaPlayer";
+import { playbackKind } from "../media/localMedia";
 import { AttachmentChip } from "../ui/AttachmentChip";
 import { copySelectionAsMarkdown } from "../ui/clipboard";
 import { ImageLightbox, PreviewImage } from "./ImageLightbox";
 import { formatFullDateTime, formatMessageTime } from "../ui/format";
-import { isImageAvatar } from "../workspace/avatar";
+import { Avatar } from "../workspace/avatar";
 import { AgentHeading, MessageStatus, ReplyAvatar } from "./AgentMessageHeader";
 import { PendingDeliveryStatus, QueuedBadge } from "./QueuedDelivery";
 import { SessionLinkContext } from "./TimelineBanners";
@@ -44,7 +46,7 @@ function MessageImages({ images }: { images: NonNullable<Message["images"]> }) {
             aria-label={img.name ? undefined : "Preview image"}
             onClick={() => setActive(img)}
           >
-            <PreviewImage src={img.url} alt={img.name} />
+            <PreviewImage chip src={img.url} alt={img.name} />
           </button>
         ) : (
           <img key={i} src={img.url} alt={img.name} />
@@ -68,9 +70,17 @@ export function MessageAttachments({ msg }: { msg: Message }) {
       {msg.images && msg.images.length > 0 && <MessageImages images={msg.images} />}
       {msg.kind === "user" && !!msg.files?.length && (
         <div className="attachment-chips">
-          {msg.files.map((file) => (
-            <AttachmentChip key={file.url} name={file.name} url={file.url} />
-          ))}
+          {msg.files.map(({ name, url }) => {
+            const kind = playbackKind(url);
+            return kind ? (
+              <div className="attachment-media" key={url}>
+                <MediaPlayer kind={kind} src={url} name={name} />
+                <AttachmentChip name={name} url={url} />
+              </div>
+            ) : (
+              <AttachmentChip key={url} name={name} url={url} />
+            );
+          })}
         </div>
       )}
     </>
@@ -196,13 +206,13 @@ export const MessageItem = memo(function MessageItem({
   isTurnTail?: boolean;
 }) {
   const tr = useT();
+  const handleExpand = useMemo(
+    () => (onLoadDetails ? () => onLoadDetails(msg.id) : undefined),
+    [onLoadDetails, msg.id],
+  );
   // Only wired while the message is a summary; once details arrive the
   // prop becomes undefined and the items render their bodies directly.
-  const summarized = msg.detail === "summary";
-  const handleLoadDetails = useMemo(
-    () => (summarized && onLoadDetails ? () => onLoadDetails(msg.id) : undefined),
-    [summarized, onLoadDetails, msg.id],
-  );
+  const handleLoadDetails = msg.detail === "summary" ? handleExpand : undefined;
   const outerLinks = useContext(SessionLinkContext);
   const localDayKey = useContext(LocalDayContext);
   const sessionLinks = useMemo(
@@ -246,6 +256,27 @@ export const MessageItem = memo(function MessageItem({
     [onOpenRaw, msg.id, sender, time],
   );
 
+  const streaming = msg.status === "streaming";
+  const detailEvents = useMemo(
+    () =>
+      (msg.events ?? []).filter(
+        (e) => e.kind !== "text" && e.kind !== "text_delta" && e.kind !== "thinking_delta",
+      ),
+    [msg.events],
+  );
+  const body = msg.content ?? "";
+  const { segments, tailAt, prose } = useMemo(
+    () =>
+      isUser
+        ? { segments: [], tailAt: -1, prose: body }
+        : messageSegments(body, detailEvents, streaming),
+    [isUser, body, detailEvents, streaming],
+  );
+  const segmentBlocks = useMemo(
+    () => segments.map((seg) => timelineBlocks(seg.events)),
+    [segments],
+  );
+
   if (msg.kind === "system") {
     // Older transcripts stored a generated second row for the same uncertain input.
     if (
@@ -265,7 +296,6 @@ export const MessageItem = memo(function MessageItem({
     );
   }
 
-  const streaming = msg.status === "streaming";
   const showMentionAction =
     !isUser && !streaming && !!agent && agents.length > 1 && isTurnTail && !!onMentionAgent;
   const deliveryClass =
@@ -276,24 +306,14 @@ export const MessageItem = memo(function MessageItem({
         : msg.status === "error"
           ? " message-error"
           : "";
-  const events = msg.events ?? [];
-  const detailEvents = events.filter(
-    (e) => e.kind !== "text" && e.kind !== "text_delta" && e.kind !== "thinking_delta",
-  );
-
-  const body = msg.content ?? "";
   const liftedWorkerReport =
     isUser && !compact && from?.role === "worker" && workerAgent
       ? splitLiftedWorkerReport(body)
       : undefined;
   const displayBody = liftedWorkerReport ? liftedWorkerReport.body : body;
-  const { segments, tailAt, prose } = isUser
-    ? { segments: [], tailAt: -1, prose: body }
-    : messageSegments(body, detailEvents, streaming);
   const liveSince = msg.liveThinkingSince;
   const headerLiveSince = agent?.activity ? undefined : liveSince;
   const liveBlock = headerLiveSince != null ? (msg.liveThinking ?? "") : msg.closingThinking;
-  const tailBlocks = tailAt >= 0 ? timelineBlocks(segments[tailAt].events) : [];
 
   const timeTitle = formatFullDateTime(msg.timestamp);
 
@@ -303,7 +323,7 @@ export const MessageItem = memo(function MessageItem({
     <MessageActions
       msg={msg}
       body={prose}
-      canQuote={!isUser && segments.length > 0}
+      canQuote={isUser ? settled && !msg.localCommand && !!body.trim() : segments.length > 0}
       canAside={settled && !pending}
       pending={starting || sending}
       streaming={streaming}
@@ -324,22 +344,7 @@ export const MessageItem = memo(function MessageItem({
             {compact ? null : from ? (
               <div className="avatar-from">{ORIGIN_GLYPH[from.role]}</div>
             ) : isUser ? (
-              <div className="avatar-user">
-                {isImageAvatar(user.avatar) ? (
-                  <img
-                    src={user.avatar}
-                    alt={user.name}
-                    style={{
-                      width: "100%",
-                      height: "100%",
-                      borderRadius: "50%",
-                      objectFit: "cover",
-                    }}
-                  />
-                ) : (
-                  user.avatar
-                )}
-              </div>
+              <Avatar avatar={user.avatar} name={user.name} color="var(--accent-solid)" size={32} />
             ) : (
               <ReplyAvatar agent={agent} />
             )}
@@ -471,10 +476,10 @@ export const MessageItem = memo(function MessageItem({
                             ))}
                           {(seg.events.length > 0 || si === tailAt) && (
                             <StepTimeline
-                              blocks={si === tailAt ? tailBlocks : timelineBlocks(seg.events)}
+                              blocks={segmentBlocks[si]}
                               messageId={msg.id}
                               onCancelSubagent={handleCancelSubagent}
-                              onExpand={onLoadDetails ? () => onLoadDetails(msg.id) : undefined}
+                              onExpand={handleExpand}
                               onLoadDetails={handleLoadDetails}
                               live={si === tailAt ? liveBlock : undefined}
                               liveSince={si === tailAt ? headerLiveSince : undefined}

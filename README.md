@@ -41,12 +41,12 @@ git pull --ff-only && ./scripts/yaat-service.sh deploy-deferred --when-idle --ti
 
 All YAAT settings live in `~/.yaat/config.toml` (or `./.yaat/config.toml` when started directly). See **[config.example.toml](config.example.toml)** for every option and default. Listening `--host` and `--port` live in the OS service unit; Pi provider definitions live in `~/.pi/agent/models.json`.
 
-| Variable              | Default   | Meaning                                    |
-| --------------------- | --------- | ------------------------------------------ |
-| `AGENT_TEAM_PORT`     | `9800`    | HTTP + WebSocket port (direct Node launch) |
-| `AGENT_TEAM_HOST`     | `0.0.0.0` | Listen address (direct Node launch)        |
-| `AGENT_TEAM_BASE_DIR` | `./.yaat` | Instance directory (`~/.yaat` in service)  |
-| `AGENT_TEAM_WEB_DIR`  | bundled   | Built UI directory                         |
+| Variable              | Default                               | Meaning                                    |
+| --------------------- | ------------------------------------- | ------------------------------------------ |
+| `AGENT_TEAM_PORT`     | `9800`                                | HTTP + WebSocket port (direct Node launch) |
+| `AGENT_TEAM_HOST`     | `127.0.0.1` (`0.0.0.0` with `[auth]`) | Listen address (direct Node launch)        |
+| `AGENT_TEAM_BASE_DIR` | `./.yaat`                             | Instance directory (`~/.yaat` in service)  |
+| `AGENT_TEAM_WEB_DIR`  | bundled                               | Built UI directory                         |
 
 ## Documentation map
 

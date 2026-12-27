@@ -63,7 +63,13 @@ import { prepareAgy, agyLaunch, type AgySession } from "./home";
 import type { PiMcpBridge, ToolOmission, PiToolInvocation } from "./mcp/bridge";
 import { resolveUtilityCwd, type PermissionMode, type ToolActivityMode } from "./primitives/config";
 import { resolveAcpModelId } from "./primitives/models";
-import { type PromptParts, buildPromptParts, MAX_PROMPT_BYTES, utf8Bytes } from "./stream/context";
+import {
+  type PromptProjectionOptions,
+  type PromptParts,
+  buildPromptParts,
+  MAX_PROMPT_BYTES,
+  utf8Bytes,
+} from "./stream/context";
 import { canonicalJson } from "./primitives/json";
 import { PiEventWriter } from "./stream/pi-events";
 import { usageFromPrompt } from "./stream/usage";
@@ -102,6 +108,7 @@ interface Replay {
 }
 
 interface SessionUi {
+  projection?(messages: Message[], signal?: AbortSignal): Promise<PromptProjectionOptions>;
   notify(message: string, level: "warning" | "error"): void;
   setRetryStatus(status: string | undefined): void;
 }
@@ -203,6 +210,7 @@ export interface RuntimeSnapshot {
     generation: number;
     sessionId: string;
     modelId: string;
+    observedContextSize?: number;
     confirmedPermissionMode: PermissionMode;
     confirmedAcpModeId: string;
     omittedTools: ToolOmission[];
@@ -355,12 +363,16 @@ export class AntigravityRuntime {
       entries.map(async ([key, pending]) => {
         const binding = await pending;
         const pid = binding.connection.process.pid;
+        const observedContextSize = binding.connection.getObservedContextSize(
+          binding.session.sessionId,
+        );
         return {
           key,
           ...(pid === undefined ? {} : { pid }),
           generation: binding.connection.process.generation,
           sessionId: binding.session.sessionId,
           modelId: binding.modelId,
+          ...(observedContextSize !== undefined ? { observedContextSize } : {}),
           confirmedPermissionMode: binding.mode,
           confirmedAcpModeId: binding.modeId,
           omittedTools: binding.omittedTools,
@@ -468,6 +480,43 @@ export class AntigravityRuntime {
       clearTimeout(timer);
     }
     await this.dropBinding(key, binding, false);
+  }
+
+  // A saved cursor alone cannot prove that agy still has the session. Only
+  // budget a delta against the live binding that would accept this history.
+  async replayContinuation(piSessionId: string, modelId: string, projected: Message[]) {
+    const key = `sid:${piSessionId}`;
+    const binding = await this.bindings.get(key)?.catch(() => undefined);
+    if (!binding) return;
+    const instructions = instructionsFor(projected);
+    const { piToolFingerprint } = await loadSdk();
+    if (
+      this.bindings.get(key) !== this.bindingPromises.get(binding) ||
+      isConnectionDead(binding.connection) ||
+      binding.checkpoint ||
+      binding.turnCompletion ||
+      binding.toolsFenced ||
+      binding.modelId !== modelId ||
+      binding.trust === "divergent" ||
+      binding.credentialId !== localCredentialId(process.env) ||
+      !samePathOrId(binding.cwd, this.sessionCwds.get(piSessionId) ?? process.cwd()) ||
+      binding.mode !== this.permissionMode ||
+      this.confirmedMode(binding) !== this.permissionMode ||
+      binding.readOnly !== readOnlyLaunch(instructions.tools) ||
+      binding.toolFingerprint !== piToolFingerprint(instructions.tools) ||
+      !binding.cursor.count ||
+      binding.delivered?.base !== instructions.base
+    )
+      return;
+    const messages = nonSystemMessages(projected);
+    if (!matchesPrefix(binding.cursor, messages)) return;
+    const unseenStart = unseenBoundary(binding, messages);
+    if (binding.expectedAssistant && unseenStart === binding.cursor.count) return;
+    const update = instructions.prepare(
+      binding.delivered,
+      binding.checkpoints.read(binding.home, binding.session.sessionId),
+    ).text;
+    return { unseenStart, update };
   }
 
   /** Returns the current ACP binding ID, including a saved binding if the process is closed. */
@@ -760,11 +809,26 @@ export class AntigravityRuntime {
       const tools = context.tools ?? [];
       const acpModelId = resolveAcpModelId(model, options.reasoning);
       let replayFrom: number | undefined;
+      const ui =
+        persistent && options.sessionId ? this.sessionUis.get(options.sessionId) : undefined;
+      // Projection is transport-only. Saved cursors and parked tool replies
+      // must continue to match the original Pi messages.
+      const projection = await ui?.projection?.(context.messages, options.signal);
+      this.assertSessionEpoch(key, epoch, sessionEpoch);
       let freshParts: PromptParts | undefined;
       const replay = {
         base: instructions.base,
         context,
-        fresh: () => (freshParts ??= buildPromptParts(context, true, undefined, replayFrom)),
+        fresh: () =>
+          (freshParts ??= buildPromptParts(
+            context,
+            true,
+            undefined,
+            replayFrom,
+            0,
+            "",
+            projection,
+          )),
       };
       const acquire = () =>
         this.getBinding(key, model, acpModelId, writer, tools, options.signal, undefined, replay);
@@ -916,15 +980,7 @@ export class AntigravityRuntime {
         }
         binding.writer = writer;
         const fresh = binding.cursor.count === 0;
-        let unseenStart = binding.cursor.count;
-        const expected = context.messages[unseenStart];
-        if (
-          !fresh &&
-          expected?.role === "assistant" &&
-          binding.expectedAssistant === messageFingerprint(expected)
-        ) {
-          unseenStart += 1;
-        }
+        const unseenStart = unseenBoundary(binding, context.messages);
         const rewritten = binding.expectedAssistant && unseenStart === binding.cursor.count;
         const delivery = instructions.prepare(
           fresh ? undefined : binding.delivered,
@@ -940,6 +996,7 @@ export class AntigravityRuntime {
                 replayFrom,
                 binding.forkPrefix,
                 delivery.text,
+                projection,
               ),
           binding.initialize,
         );
@@ -982,7 +1039,7 @@ export class AntigravityRuntime {
         binding.pending = cursorFor(context.messages);
         // Edited replies and shortened results make the Pi prefix inaccurate
         // for every later step of this ACP session, including after resume.
-        if (rewritten || parts.truncatedToolResults) {
+        if (rewritten || parts.truncatedToolResults || parts.replacedReferences?.length) {
           binding.trust = "divergent";
         }
         if (parts.truncatedToolResults) {
@@ -1017,8 +1074,6 @@ export class AntigravityRuntime {
           binding.delivered = delivery.unconfirmed;
           if (!fresh) this.persistBinding(binding, true);
         }
-        const ui =
-          persistent && options.sessionId ? this.sessionUis.get(options.sessionId) : undefined;
         const response = await binding.connection.prompt(
           { sessionId: binding.session.sessionId, prompt: parts.prompt },
           options.signal,
@@ -1414,11 +1469,10 @@ export class AntigravityRuntime {
             // a dead transport or authentication failure into a history replay.
             if (!restoreRpcError(error) || isConnectionDead(connection) || signal?.aborted)
               throw error;
-            if (
-              !initialize.agentCapabilities?.loadSession &&
-              !missingSession(error, saved.acpSessionId)
-            )
-              throw error;
+            if (!initialize.agentCapabilities?.loadSession) {
+              if (!missingSession(error, saved.acpSessionId)) throw error;
+              this.removeSavedSession(saved.piSessionId, saved.acpSessionId);
+            }
           }
         }
         if (!session && initialize.agentCapabilities?.loadSession === true) {
@@ -1429,7 +1483,7 @@ export class AntigravityRuntime {
             restored = true;
           } catch (error) {
             if (!missingSession(error, saved.acpSessionId)) throw error;
-            this.sessionStore?.remove(saved.piSessionId, saved.acpSessionId);
+            this.removeSavedSession(saved.piSessionId, saved.acpSessionId);
           }
         }
       }
@@ -1809,16 +1863,20 @@ export class AntigravityRuntime {
     // The process exit handler may already have evicted the binding, so match the record by its ACP session,
     // which also spares a newer binding's record.
     if (removeSaved && binding.piSessionId) {
-      try {
-        this.sessionStore?.remove(binding.piSessionId, binding.session.sessionId);
-      } catch {
-        this.discardedSessions.add(binding.piSessionId);
-      }
+      this.removeSavedSession(binding.piSessionId, binding.session.sessionId);
     }
     await Promise.allSettled([
       binding.connection.close(),
       binding.bridge?.close() ?? Promise.resolve(),
     ]);
+  }
+
+  private removeSavedSession(piSessionId: string, acpSessionId: string): void {
+    try {
+      this.sessionStore?.remove(piSessionId, acpSessionId);
+    } catch {
+      this.discardedSessions.add(piSessionId);
+    }
   }
 
   private touchBinding(binding: Binding): void {
@@ -2085,6 +2143,16 @@ function matchesPrefix(cursor: ConversationCursor, messages: Message[]) {
   );
 }
 
+function unseenBoundary(binding: Binding, messages: Message[]) {
+  const { count } = binding.cursor;
+  const expected = messages[count];
+  return count &&
+    expected?.role === "assistant" &&
+    binding.expectedAssistant === messageFingerprint(expected)
+    ? count + 1
+    : count;
+}
+
 function matchesCompletedHistory(
   binding: { cursor: ConversationCursor; expectedAssistant?: string | undefined },
   messages: Message[],
@@ -2121,11 +2189,15 @@ function restoreRpcError(error: unknown) {
     : undefined;
 }
 
-function missingSession(error: unknown, id: string) {
+export function missingSession(error: unknown, id: string): boolean {
   const rpc = restoreRpcError(error);
-  if (rpc?.code !== -32002 || !("data" in rpc)) return false;
-  const data = rpc.data;
-  return !!data && typeof data === "object" && "sessionId" in data && data.sessionId === id;
+  if (rpc?.code !== -32002) return false;
+  const data = "data" in rpc ? rpc.data : undefined;
+  if (data && typeof data === "object" && "sessionId" in data) {
+    return data.sessionId === id;
+  }
+  // agy 1.6.4 omits `data` on -32002 and formats the exact session ID into `message`.
+  return "message" in rpc && rpc.message === `Session not found: ${id}`;
 }
 
 function interrupt(binding: Binding) {

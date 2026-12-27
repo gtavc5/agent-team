@@ -106,7 +106,7 @@ function files(dir: string): string[] {
 describe("Pi golden fixture privacy sentinel", () => {
   it("audits every tape, snapshot and fixture source without printing sensitive matches", () => {
     const paths = [...files(PI_DIR), join(PI_DIR, "../pi-captures.ts")];
-    expect(paths.filter((file) => file.endsWith(".snap.md"))).toHaveLength(13);
+    expect(paths.filter((file) => file.endsWith(".snap.md"))).toHaveLength(12);
     for (const path of paths) {
       expect(path).toMatch(/\.(?:jsonl|snap\.md|ts)$/);
       expect(

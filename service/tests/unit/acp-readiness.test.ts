@@ -6,7 +6,11 @@ import { createAntigravityProvider } from "../../src/acp-provider/provider";
 import { stubAgy } from "../agy-stub";
 import { PiProviderAdapter } from "../../src/session/acp/adapter";
 import { testDirectory } from "./helpers/temp-directory";
-import { inspectAcpRuntime } from "../../src/acp-provider/agy";
+import {
+  agySpawnCommand,
+  inspectAcpRuntime,
+  isSupportedAgyVersion,
+} from "../../src/acp-provider/agy";
 import { syncAgyLogin } from "../../src/acp-provider/auth";
 import { configureAgyHome, agyLaunch } from "../../src/acp-provider/home";
 import { hostAgyOauthTokenPath } from "../../src/storage/host-paths";
@@ -39,22 +43,52 @@ function runtime(version: string) {
     `#!/bin/sh\ncase "$*" in\n--version) echo '${version}' ;;\n*) exit 20 ;;\nesac\n`,
     { mode: 0o700 },
   );
-  return file;
 }
-it("requires an installed agy even for API keys", () => {
-  expect(inspectAcpRuntime({ ...env, GEMINI_API_KEY: "key" }).error).toContain("1.5.30");
+it("formats Windows .cmd/.bat spawns safely and fails closed on metacharacters", () => {
+  const cmd = "C:\\Program Files\\agy\\agy.cmd";
+  expect(
+    agySpawnCommand(cmd, ["usage", "--json"], { ComSpec: "C:\\Windows\\cmd.exe" }, "win32"),
+  ).toEqual({
+    command: "C:\\Windows\\cmd.exe",
+    args: ["/d", "/s", "/c", `""${cmd}" usage --json"`],
+    windowsVerbatimArguments: true,
+  });
+  expect(agySpawnCommand("C:\\bin\\agy.exe", ["--version"], {}, "win32")).toEqual({
+    command: "C:\\bin\\agy.exe",
+    args: ["--version"],
+  });
+  expect(agySpawnCommand("/usr/local/bin/agy", ["--version"], {}, "darwin")).toEqual({
+    command: "/usr/local/bin/agy",
+    args: ["--version"],
+  });
+  expect(agySpawnCommand('C:\\bad"path\\agy.cmd', ["--version"], {}, "win32")).toBeNull();
+  expect(agySpawnCommand("C:\\100%\\agy.bat", ["--version"], {}, "win32")).toBeNull();
+  expect(agySpawnCommand(cmd, ["--version&calc"], {}, "win32")).toBeNull();
 });
-it
-  .skipIf(process.platform === "win32")
-  .each(["1.5.27", "1.5.28", "1.5.29", "1.4.99", "1.5.30-beta", "unknown"])(
-  "rejects agy %s",
-  (version) => {
-    runtime(version);
-    expect(inspectAcpRuntime(env).error).toContain("1.5.30");
-  },
-);
+
+it("requires an installed agy even for API keys", () => {
+  expect(inspectAcpRuntime({ ...env, GEMINI_API_KEY: "key" }).error).toContain("1.6.4");
+});
+it("validates supported agy semver versions against the 1.6.4 floor", () => {
+  for (const [version, supported] of [
+    ["1.5.99", false],
+    ["1.6.3", false],
+    ["0.9.99", false],
+    ["1.6.4-beta", false],
+    ["unknown", false],
+    ["1.6.4", true],
+    ["1.7.0", true],
+    ["2.0.0", true],
+  ] as const) {
+    expect(isSupportedAgyVersion(version)).toBe(supported);
+  }
+});
+it.skipIf(process.platform === "win32")("rejects agy 1.6.3 via subprocess probe", () => {
+  runtime("1.6.3");
+  expect(inspectAcpRuntime(env).error).toContain("1.6.4");
+});
 it.skipIf(process.platform === "win32")("accepts the minimum agy release", () => {
-  runtime("1.5.30");
+  runtime("1.6.4");
   expect(inspectAcpRuntime({ ...env, GEMINI_API_KEY: "key" }).ready).toBe(true);
 });
 it("retains private refreshes, invalidates on email or refresh-token changes, and propagates logout", () => {

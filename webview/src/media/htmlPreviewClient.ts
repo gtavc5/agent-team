@@ -28,10 +28,7 @@ export async function createHtmlPreview(
       : { project: context.projectId, path: filePath, mode, baseUrl };
   const res = await fetch("api/html-previews", {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "X-Agent-Team-UI": "1",
-    },
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ ...payload, snapshotId }),
     signal,
   });
@@ -47,6 +44,5 @@ export async function createHtmlPreview(
 export function revokeHtmlPreview(id: string): void {
   void fetch(`api/html-previews/${encodeURIComponent(id)}`, {
     method: "DELETE",
-    headers: { "X-Agent-Team-UI": "1" },
   }).catch(() => {});
 }

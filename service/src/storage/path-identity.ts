@@ -113,3 +113,13 @@ export function samePathOrId(a: string, b: string) {
       diskSpelling(a) === diskSpelling(b))
   );
 }
+
+type FileIdentity = Pick<fs.BigIntStats, "dev" | "ino" | "size" | "mtimeNs">;
+
+// Windows path queries may omit the volume serial even when the handle reports it.
+export function sameStatIdentity(a: FileIdentity, b: FileIdentity, platform = process.platform) {
+  if (a.ino !== b.ino) return false;
+  if (platform === "win32" && (a.dev === 0n || b.dev === 0n))
+    return a.ino !== 0n && a.size === b.size && a.mtimeNs === b.mtimeNs;
+  return a.dev === b.dev;
+}

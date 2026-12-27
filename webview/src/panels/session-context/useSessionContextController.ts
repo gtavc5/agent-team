@@ -7,11 +7,8 @@ import {
 } from "../../../../shared/session-context";
 import { recordTelemetry } from "../../ui/telemetry";
 import { useContextBrowser, type RawItemScope } from "./useContextBrowser";
-import {
-  contextCacheKey,
-  getCachedSessionContext,
-  useContextSnapshots,
-} from "./useContextSnapshots";
+import { contextCacheKey, getCachedSessionContext } from "./snapshotCache";
+import { useContextSnapshots } from "./useContextSnapshots";
 import { timelineKeyboardStep, useContextTimeline } from "./useContextTimeline";
 import { useSessionContextScope, type SessionContextScopeOptions } from "./useSessionContextScope";
 

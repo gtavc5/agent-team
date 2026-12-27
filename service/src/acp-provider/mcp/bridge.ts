@@ -7,9 +7,11 @@ import {
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { timingSafeEqual } from "node:crypto";
+import { rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { Value } from "typebox/value";
 
+import { PRIVATE_FILE_MODE } from "../../storage/layout";
 import { AntigravityAcpError } from "../primitives/errors";
 import {
   ACP_MCP_TIMEOUT_SECONDS,
@@ -127,6 +129,19 @@ export class PiMcpBridge {
     const address = this.server.address();
     if (!address || typeof address === "string")
       throw new AntigravityAcpError("spawn", "MCP bridge failed to bind");
+    // The bridge lives in the Pi child, outside the main server's listener registry.
+    // Publish only its port and owner PID, never the MCP credentials.
+    const prefix = process.env.YAAT_MCP_LISTENER_PREFIX;
+    if (prefix) {
+      const marker = prefix + address.port;
+      try {
+        writeFileSync(marker, String(process.pid), { mode: PRIVATE_FILE_MODE });
+      } catch (error) {
+        await this.close();
+        throw error;
+      }
+      this.server.once("close", () => rmSync(marker, { force: true }));
+    }
     this.url = `http://127.0.0.1:${address.port}/mcp`;
     return this.descriptor();
   }

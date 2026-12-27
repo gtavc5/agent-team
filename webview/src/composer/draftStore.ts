@@ -2,6 +2,7 @@ import { t } from "../ui/i18n/chat";
 import type { DiscussionRounds } from "../../../shared/room-targets";
 import type { AgentInfo } from "../domain/client";
 import { getDefaultAgent, clearConflictingMention, resolveTargetState } from "./targetRouting";
+import type { Notice } from "../ui/Toast";
 import type { PickItem } from "./multiSelect";
 import type { RefObject } from "react";
 import { sameLogicalModel } from "../../../shared/models";
@@ -20,11 +21,10 @@ import {
   type SendOutcome,
 } from "../domain/client";
 import { fitComposer } from "../viewport/fitComposer";
-import { uploadFile, uploadImage } from "./uploadImage";
+import { restoreImages, uploadFile, uploadImages, type PendingImage } from "./uploadImage";
 
 export type PendingAttachment =
-  | { kind: "image"; file: File | null; preview: string; uploaded: MessageAttachment | null }
-  | { kind: "file"; file: File | null; uploaded: MessageAttachment | null };
+  PendingImage | { kind: "file"; file: File | null; uploaded: MessageAttachment | null };
 
 type QuoteSource = Omit<AsideQuoteSource, "agentId" | "agentName"> & {
   agentId: string | null;
@@ -98,6 +98,13 @@ export type ComposerDraftContext = {
   selectedWsId: RefObject<string | null>;
   hasComposer: boolean;
   sealed: boolean;
+  usesPi?: (
+    workspaceId: string,
+    scope: AsideScope | null,
+    text: string,
+    target: string | null,
+    retry: string[] | null,
+  ) => boolean;
   sendMessage: (
     wsId: string,
     content: string,
@@ -124,7 +131,7 @@ export type ComposerDraftContext = {
   hasAside?: (asideId: string) => boolean;
   cancelQueued: (wsId: string, messageId: string) => Promise<CancelQueuedOutcome>;
   showError: (message: string) => void;
-  setNotice: (notice: string) => void;
+  setNotice: (notice: Notice) => void;
   dismissSuggestions: () => void;
 };
 
@@ -767,8 +774,7 @@ export class ComposerDraftStore {
     const draft = this.captureDraft(workspaceId);
     if (chosen) {
       const text = clearConflictingMention(draft.text, chosen, agents);
-      if (text !== draft.text || draft.recoveredRecipient)
-        this.replaceComposerText(target, text);
+      if (text !== draft.text || draft.recoveredRecipient) this.replaceComposerText(target, text);
     }
     this.publishSnapshot();
     this.focusDraft(target);
@@ -822,7 +828,7 @@ export class ComposerDraftStore {
     const draft = this.captureDraft(key);
     const attachments = files.map((file): PendingAttachment =>
       file.type.startsWith("image/")
-        ? { kind: "image", file, preview: URL.createObjectURL(file), uploaded: null }
+        ? { kind: "image", file, preview: URL.createObjectURL(file), name: file.name }
         : { kind: "file", file, uploaded: null },
     );
     this.storeDraft(key, { ...draft, attachments: [...draft.attachments, ...attachments] });
@@ -891,12 +897,7 @@ export class ComposerDraftStore {
         quote: cancelled.quote ? fromWireQuote(cancelled.quote) : null,
         annotations: [],
         attachments: [
-          ...(cancelled.images ?? []).map((uploaded): PendingAttachment => ({
-            kind: "image",
-            file: null,
-            preview: uploaded.url,
-            uploaded,
-          })),
+          ...restoreImages(cancelled.images ?? []),
           ...files.map((uploaded): PendingAttachment => ({ kind: "file", file: null, uploaded })),
         ],
         note: "",
@@ -906,7 +907,7 @@ export class ComposerDraftStore {
       // recovered draft for the next successful send of that newer one.
       if (this.drafts.get(wsId)?.revision !== authorized.revision) {
         this.recoveredDrafts.set(wsId, recovered);
-        setNotice(t("newerDraftKept"));
+        setNotice({ title: t("newerDraftKept") });
         return;
       }
       this.recoveredDrafts.delete(wsId);
@@ -972,7 +973,10 @@ export class ComposerDraftStore {
     else this.enterDraftAsideScope(workspaceId, destination.anchorMessageId);
   }
 
-  private async preparePayload(submitted: ComposerDraft): Promise<SendPayload> {
+  private async preparePayload(
+    submitted: ComposerDraft,
+    usesPi: () => boolean,
+  ): Promise<SendPayload> {
     let text = draftContent(submitted);
     const images: MessageAttachment[] = [];
     const files: MessageAttachment[] = [];
@@ -980,28 +984,22 @@ export class ComposerDraftStore {
     this.uploading = true;
     this.publishSnapshot();
     try {
-      // A definitively failed send or a partial upload reuses completed uploads on retry.
-      const uploaded = await Promise.allSettled(
-        submitted.attachments.map(async (attachment) => {
-          if (attachment.kind === "image") {
-            attachment.uploaded ??= await uploadImage(attachment.file!);
-            return { kind: "image" as const, value: attachment.uploaded };
-          }
-          attachment.uploaded ??= await uploadFile(attachment.file!);
-          return { kind: "file" as const, value: attachment.uploaded };
-        }),
+      const pending = submitted.attachments.filter((a) => a.kind === "image");
+      const uploads = await Promise.allSettled(
+        submitted.attachments
+          .filter((a) => a.kind === "file")
+          .map(async (attachment) => (attachment.uploaded ??= await uploadFile(attachment.file!))),
       );
-      for (const entry of uploaded) {
+      for (const entry of uploads) {
         if (entry.status === "rejected") throw entry.reason;
-        if (entry.value.kind === "image") images.push(entry.value.value);
-        else files.push(entry.value.value);
+        files.push(entry.value);
       }
       if (submitted.annotations.length) {
         const { prepareAnnotations } = await import("./annotationSend");
-        const prepared = await prepareAnnotations(submitted.annotations, text, images.length);
+        const prepared = await prepareAnnotations(submitted.annotations, text, pending, usesPi);
         images.push(...prepared.images);
         text = prepared.text;
-      }
+      } else images.push(...(await uploadImages(pending, [], usesPi)).flat());
     } catch (e) {
       throw new Error(
         t("attachmentUploadFailed", { error: e instanceof Error ? e.message : String(e) }),
@@ -1108,7 +1106,17 @@ export class ComposerDraftStore {
       const retry = scope?.kind === "live" ? this.activeRetryFor(scope.asideId) : null;
       const payload: SendPayload =
         submitted.attachments.length || submitted.annotations.length
-          ? await this.preparePayload(submitted)
+          ? await this.preparePayload(
+              submitted,
+              () =>
+                this.context.usesPi?.(
+                  wsId,
+                  scope,
+                  draftContent(submitted),
+                  submitted.recoveredRecipient,
+                  retry,
+                ) ?? false,
+            )
           : { content: draftContent(submitted) };
       if (scope) {
         await this.sendToAside(scope, submitted, payload, epoch, retry);

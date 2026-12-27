@@ -202,6 +202,7 @@ it("serializes both provider rotations in place through the controlled Pi auth l
     JSON.stringify({ "kimi-coding": expired, "openai-codex": expired, other }),
   );
   const inode = fs.statSync(file).ino;
+  if (process.platform !== "win32") fs.chmodSync(file, 0o644);
   // Windows may require elevated privileges for file symlinks.
   if (process.platform !== "win32") fs.symlinkSync(file, controlled);
   vi.stubEnv("KIMI_CODE_OAUTH_HOST", "https://kimi.invalid///");
@@ -227,8 +228,12 @@ it("serializes both provider rotations in place through the controlled Pi auth l
     ]),
   ).toEqual(["new", access, "new"]);
   expect(fetcher).toHaveBeenCalledTimes(2);
-  if (process.platform !== "win32") expect(fs.lstatSync(controlled).isSymbolicLink()).toBe(true);
-  expect(fs.statSync(file).ino).toBe(inode);
+  if (process.platform !== "win32") {
+    expect(fs.lstatSync(controlled).isSymbolicLink()).toBe(true);
+    expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+    expect(fs.statSync(file).ino).not.toBe(inode);
+  }
+  expect(fs.readdirSync(path.dirname(file)).filter((name) => name.endsWith(".tmp"))).toEqual([]);
   const updated = { ...expired, refresh: "next", expires: expect.any(Number) as unknown };
   const saved = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, { expires: number }>;
   expect(saved).toEqual({

@@ -173,6 +173,33 @@ body:has(
 .chat-identity {
   display: contents;
 }
+.peek-back {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  grid-column: 2;
+  grid-row: 2;
+  justify-self: start;
+  color: var(--accent);
+  font-size: var(--fs-meta);
+}
+@media (max-width: 768px), (max-height: 500px) {
+  .peek-back {
+    justify-content: center;
+    flex: 0 0 var(--hit-control);
+    height: var(--hit-control);
+    margin-right: -4px;
+    color: var(--text-secondary);
+    & > .icon {
+      width: 18px;
+      height: 18px;
+    }
+    & > span {
+      display: none;
+    }
+  }
+}
 .panel-title {
   grid-column: 1;
   grid-row: 1;
@@ -241,6 +268,7 @@ body:has(
   }
 }
 .agents-chip {
+  anchor-name: --agents-trigger;
   grid-column: 2;
   grid-row: 1;
   display: flex;
@@ -262,12 +290,12 @@ body:has(
       display: none;
     }
   }
-  &[aria-pressed="true"] {
+  &[aria-expanded="true"] {
     background: var(--bg-active);
     color: var(--accent-text);
     border-color: color-mix(in srgb, var(--accent) 42%, var(--border-strong));
   }
-  &:hover:not([aria-pressed="true"]) {
+  &:hover:not([aria-expanded="true"]) {
     background: var(--bg-hover);
     color: var(--text-primary);
     border-color: var(--border-strong);
@@ -633,18 +661,22 @@ body:has(
       calc(10px + env(safe-area-inset-right)) 0 calc(10px + env(safe-area-inset-left));
   }
   .chat-identity {
-    padding-left: clamp(64px, 18vw, 70px);
+    padding-left: 44px;
     display: flex;
     align-items: center;
     min-height: var(--hit-control);
-    gap: 8px;
+    gap: 4px;
+    min-width: 0;
   }
   .app:has(> .mobile-menu-btn[aria-expanded="false"] .attention-badge) .chat-identity {
-    padding-left: clamp(78px, 22vw, 88px);
+    padding-left: 56px;
   }
   .panel-title {
     flex: 1;
     font-size: var(--fs-text);
+    & .title-project {
+      display: none;
+    }
   }
   .app:has(.sheet-scrim) .mobile-menu-btn[aria-expanded="false"] {
     visibility: hidden;
@@ -665,20 +697,43 @@ body:has(
     height: var(--hit-control);
   }
   .agents-chip {
-    max-width: 68%;
-    padding: 2px 8px 2px 5px;
-    gap: 5px;
+    min-width: var(--hit-control);
+    justify-content: center;
+    padding: 2px 5px;
+    gap: 4px;
+    border-color: transparent;
+    background: transparent;
+    &:has(.agent-avatar) .agents-chip-label {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      clip-path: inset(50%);
+    }
     font-size: var(--fs-meta);
     &:not(:has(.agents-chip-avatars > *)) {
       padding-left: 8px;
     }
   }
-  [data-keyboard] .chat-meta-zone {
+  .chat-identity .preview-chip {
+    margin-inline-end: var(--space-2);
+    background: transparent;
+    font-size: var(--fs-tag);
+    padding-inline: 2px;
+    min-width: var(--hit-control);
+  }
+  .chat-header:has(.header-rail[data-compact]) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    & .chat-meta-zone {
+      border: 0;
+    }
+  }
+  [data-keyboard] .chat-meta-zone:not(:has(.header-rail[data-compact])) {
     display: none;
   }
   .chat-meta-zone {
     gap: 4px;
-    border-top: 1px solid var(--glass-divider);
+    padding-left: var(--space-1);
     & .sealed-badge,
     & .ws-info-cwd,
     & .ws-info-spacer,
@@ -712,7 +767,17 @@ body:has(
   }
   .mobile-menu-btn {
     & .attention-badge {
+      position: absolute;
+      left: 22px;
+      top: -5px;
+      padding-inline: 3px;
+      min-width: 16px;
+      height: 16px;
       white-space: nowrap;
+      font-size: 10px;
+      line-height: 16px;
+      background: color-mix(in srgb, var(--accent) 15%, var(--bg-primary));
+      border-radius: 9px;
     }
     height: var(--phone-chip-height);
     /* Anchor the glyph in the first square whether the title or badge is visible. */
@@ -738,6 +803,19 @@ body:has(
   }
 }
 
+@media (max-width: 365px) {
+  .chat-identity:has(.preview-chip) .agents-chip-avatars {
+    & > :first-child {
+      mask-image: none;
+    }
+    & > :not(:first-child) {
+      display: none;
+    }
+  }
+  .chat-identity .agents-chip:not(:has(.agent-avatar)) {
+    max-width: 58px;
+  }
+}
 @media (max-width: 335px) {
   .mobile-menu-btn .sidebar-title {
     display: none;
@@ -769,10 +847,5 @@ body:has(
     & .agents-chip {
       grid-column: 4;
     }
-  }
-}
-@media (max-width: 768px), (max-height: 500px) {
-  .preview-chip + .agents-chip {
-    max-width: 46%;
   }
 }

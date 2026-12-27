@@ -64,7 +64,7 @@ export function withCompetingWriter(baseDir: string, write: () => void) {
   write();
 }
 
-export type TomlTable = Record<string, unknown>;
+type TomlTable = Record<string, unknown>;
 
 export function writeConfig(baseDir: string, config: TomlTable | string) {
   const toml = typeof config === "string" ? config : stringifyToml(config);

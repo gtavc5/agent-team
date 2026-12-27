@@ -16,8 +16,9 @@ it("keeps Queued until the quiet threshold, then shows the current elapsed time 
   const view = render(
     <StreamSilence workspace={workspace("w", { queued: true, agents: [agent("a", busy)] })} />,
   );
-  expect(screen.getByText("Queued")).toBeTruthy();
+  expect(screen.getByRole("img", { name: "Queued" }).title).toBe("Queued");
   advanceTime(1);
+  expect(screen.queryByRole("img", { name: "Queued" })).toBeNull();
   const quiet = screen.getByLabelText("Quiet: No new events for 120s");
   advanceTime(30_000);
   fireEvent.focus(quiet);

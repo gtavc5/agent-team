@@ -8,7 +8,7 @@ export interface AcpModelInfo {
 
 export const PROVIDER_ID = "antigravity-acp";
 export const API_ID = "antigravity-acp";
-export const MAX_CONTEXT_WINDOW = 1_000_000;
+export const MAX_CONTEXT_WINDOW = 1_048_576;
 export const MAX_OUTPUT_TOKENS = 65_536;
 
 // With Pi's default 16,384-token reserve, compact above 433,616, ahead of agy's reported ~500K (#151).

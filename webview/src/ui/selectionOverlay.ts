@@ -46,10 +46,13 @@ let popoverListenersActive = false;
 
 // hidePopover() closes synchronously, but its toggle notification runs in a later task.
 function* liveManagedPopovers() {
+  const modal = document.querySelector('[aria-modal="true"]');
   for (const entry of [...openManagedPopovers].reverse()) {
     const { panel } = entry;
+    // A confirmation portaled out of its owner takes pointer and Escape first.
+    if (modal && !modal.contains(panel)) continue;
     let live = panel.isConnected;
-    if (live && typeof panel.showPopover === "function") {
+    if (live && panel.hasAttribute("popover") && typeof panel.showPopover === "function") {
       try {
         live = panel.matches(":popover-open");
       } catch {}
@@ -60,7 +63,7 @@ function* liveManagedPopovers() {
 }
 
 function dismissManagedEntry(entry: ManagedPopoverEntry) {
-  if (typeof entry.panel.hidePopover === "function") {
+  if (entry.panel.hasAttribute("popover") && typeof entry.panel.hidePopover === "function") {
     try {
       entry.panel.hidePopover();
     } catch {}
@@ -68,6 +71,10 @@ function dismissManagedEntry(entry: ManagedPopoverEntry) {
     removeManagedPopover(entry.panel);
     entry.onDismiss?.();
   }
+}
+
+export function dismissManagedPopovers() {
+  for (const entry of liveManagedPopovers()) dismissManagedEntry(entry);
 }
 
 function onDocumentPointerDown(event: PointerEvent) {
@@ -127,15 +134,9 @@ export function setManagedPopoverOpen(
     return;
   }
   for (const other of [...openManagedPopovers]) {
-    if (other.panel === panel) continue;
+    if (other.panel.contains(panel)) continue;
     removeManagedPopover(other.panel);
-    if (typeof other.panel.hidePopover === "function") {
-      try {
-        other.panel.hidePopover();
-      } catch {}
-    } else {
-      other.onDismiss?.();
-    }
+    dismissManagedEntry(other);
   }
   removeManagedPopover(panel);
   openManagedPopovers.push({ panel, trigger, restoreFocusOnEscape, onDismiss });

@@ -22,7 +22,7 @@ import { ChatFoldBody, useChatFold } from "./useChatFold";
 
 const FOLD_THRESHOLD = 4;
 
-function collectBundleSources(aside: Workspace): AsideQuoteSource[] {
+export function asideBundle(aside: Workspace) {
   const latestByAgent = new Map<string, Message>();
   for (const m of aside.messages) {
     if (m.agentId && isAcceptedAsideReply(m)) {
@@ -36,7 +36,9 @@ function collectBundleSources(aside: Workspace): AsideQuoteSource[] {
   for (const agent of aside.agents) {
     const contextMode = contextModeFor(agent.id);
     const msg = latestByAgent.get(agent.id);
-    if (msg) {
+    const reply = lastReplies.find((r) => r.agentId === agent.id);
+    // A reconnect can refresh the summary before the cached transcript page.
+    if (msg && (!reply?.preview || msg.id === reply.messageId || msg.timestamp > reply.timestamp)) {
       seenAgentIds.add(agent.id);
       sources.push({
         workspaceId: aside.id,
@@ -50,10 +52,8 @@ function collectBundleSources(aside: Workspace): AsideQuoteSource[] {
       });
       continue;
     }
-    const reply = lastReplies.find((r) => r.agentId === agent.id);
     if (reply?.preview) {
       seenAgentIds.add(agent.id);
-      seenAgentIds.add(reply.agentId);
       sources.push({
         workspaceId: aside.id,
         messageId: reply.messageId,
@@ -81,10 +81,15 @@ function collectBundleSources(aside: Workspace): AsideQuoteSource[] {
       ...(contextMode ? { contextMode } : {}),
     });
   }
-  return sources;
+  const all = sources.length > 1;
+  return {
+    sources,
+    label: all ? "Quote all aside conclusions" : "Quote aside conclusion",
+    icon: all ? "quoteAll" : "quote",
+  } as const;
 }
 
-function AsideAvatars({ agents }: { agents: readonly AgentInfo[] }) {
+export function AsideAvatars({ agents }: { agents: readonly AgentInfo[] }) {
   return (
     <span className="aside-avatars">
       {agents.slice(0, 4).map((a) => (
@@ -253,9 +258,7 @@ function AsideCardBody({
     </button>
   ) : null;
 
-  const bundleSources = collectBundleSources(aside);
-  const quoteAll = bundleSources.length >= 2;
-  const quoteLabel = quoteAll ? "Quote all aside conclusions" : "Quote aside conclusion";
+  const bundle = asideBundle(aside);
   const toggleLabel = expanded ? "Collapse" : "Expand";
   const streamingAgents = aside.agents.filter((a) => isAdvisorStreaming(a, aside.messages));
 
@@ -344,19 +347,19 @@ function AsideCardBody({
               <Icon name="stop" />
             </button>
           )}
-          {(expanded || bundleSources.length > 0) && (
+          {(expanded || bundle.sources.length > 0) && (
             <button
               type="button"
               className="btn-inline icon-btn aside-quote-bundle-btn"
-              aria-label={quoteLabel}
-              title={quoteLabel}
-              disabled={bundleSources.length === 0}
+              aria-label={bundle.label}
+              title={bundle.label}
+              disabled={bundle.sources.length === 0}
               onClick={(e) => {
                 e.stopPropagation();
-                onQuoteBundle(aside, bundleSources);
+                onQuoteBundle(aside, bundle.sources);
               }}
             >
-              <Icon name={quoteAll ? "quoteAll" : "quote"} />
+              <Icon name={bundle.icon} />
             </button>
           )}
           <button

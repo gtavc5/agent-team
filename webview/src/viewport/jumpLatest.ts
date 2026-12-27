@@ -15,6 +15,20 @@ export function isMessageRectVisible(
   return messageRect.top < scrollerRect.bottom && messageRect.bottom > scrollerRect.top;
 }
 
+// Read once when opening the activity list. The sidebar needs message
+// identities, not the DOM layout or the reader's anchor ID convention.
+export function visibleAsideReplies() {
+  const host = document.querySelector("[data-transcript-scroller]");
+  const replies = new Set<string>();
+  if (!host) return replies;
+  const bounds = host.getBoundingClientRect();
+  for (const el of host.querySelectorAll<HTMLElement>("[data-aside-reply]")) {
+    if (isMessageRectVisible(bounds, el.getBoundingClientRect()))
+      replies.add(el.dataset.asideReply!);
+  }
+  return replies;
+}
+
 export function findLatestMessageElement(
   scroller: HTMLElement,
   latestMessageId?: string | null,

@@ -622,6 +622,7 @@ export function formatPicksMessage(
   note = "",
   snapshotPath?: string | null,
   imageOffset = 0,
+  cropCounts: number[] = [],
 ): string {
   const trimmedNote = note.trim();
   if (picks.length === 0) return trimmedNote;
@@ -630,8 +631,17 @@ export function formatPicksMessage(
   // change the recipient for names with spaces and break inline code.
   const bodyNote = trimmedNote;
   let imageIndex = imageOffset;
+  let cropIndex = 0;
   const quote = (pick: PickItem, indent = "") => {
-    const crop = pick.region?.file ? `Cropped image #${++imageIndex} attached.\n` : "";
+    let crop = "";
+    if (pick.region?.file) {
+      const start = imageIndex + 1;
+      imageIndex += cropCounts[cropIndex++] ?? 1;
+      crop =
+        start === imageIndex
+          ? `Cropped image #${start} attached.\n`
+          : `Cropped images #${start}–#${imageIndex} attached.\n`;
+    }
     const source = pick.sourceWsId && pick.messageId !== "__page__" ? `From ${pick.author}\n` : "";
     return quoteLines(source + crop + (pick.markdown.trim() || pick.preview), indent);
   };

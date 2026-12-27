@@ -1,5 +1,10 @@
 import type { DiscussionRounds } from "../../../shared/room-targets";
 import { readIndexedStates } from "../workspace/state";
+import { genId } from "../storage/id";
+import { createScratch, removePrivateDirectory, yaatLayout } from "../storage/layout";
+import { existsSync } from "node:fs";
+import { inFolders } from "../project/paths";
+import { prepareAttach, recoverAttach } from "../project/attach";
 import { messageProse } from "../../../shared/reply-workflow";
 import * as path from "path";
 import {
@@ -9,7 +14,7 @@ import {
   type AsideQuoteSource,
 } from "../../../shared/aside";
 import { asideMentions } from "../../../shared/mentions";
-import type { InitFrame } from "../../../shared/ws-protocol";
+import type { AgentChoice, InitFrame } from "../../../shared/ws-protocol";
 import type { AppConfig } from "../config/config";
 import {
   MODEL_OPTIONS,
@@ -21,12 +26,14 @@ import {
 import type { ProjectHost, ProjectManager } from "../project/manager";
 import type { PushCues } from "../push/cues";
 import type { GitScanner } from "../repo/scanner";
+import { gitStatus } from "../repo/git";
 import type { HostRegistry } from "../session/host";
 import type { CommandInfo, MessageStatus } from "../session/types";
 import type { HistoryResidency } from "../workspace/history-residency";
 import type { ScheduleStore } from "../workspace/schedule-store";
 import type {
   WorkspaceInfo,
+  WorkspaceState,
   MessageQuote,
   ProjectLink,
   QuoteSource,
@@ -34,7 +41,7 @@ import type {
 } from "../workspace/types";
 import { originLabel, Workspace, type WorkspaceCallbacks } from "../workspace/workspace";
 import type { AsideHub } from "./aside-hub";
-import { commandsForLanguage } from "../workspace/commands";
+import { commandsForLanguage, type GlobalFastControl } from "../workspace/commands";
 import { DEPLOY_RETRY } from "./deploy-control";
 import { piSessionConfig, type ModelCatalog, type ModelDiscoverySnapshot } from "./model-discovery";
 import type { ServerQuotaService } from "./quota-service";
@@ -59,6 +66,7 @@ export interface WorkspaceHubDeps {
   cues: PushCues;
   wsHub: WsClientHub;
   quotaService: ServerQuotaService;
+  globalFast: GlobalFastControl;
   retries: RateLimitRetryScheduler;
   projects: () => ProjectManager;
   dispatchAllowed: () => boolean;
@@ -67,7 +75,7 @@ export interface WorkspaceHubDeps {
   observeDeployActivity: () => void;
   track: <T>(work: Promise<T>) => Promise<T>;
   onWorkspaceArchived?: (workspaceId: string) => void;
-  cancelPiCompression?: (workspaceId: string) => void;
+  cancelPiCompression: (workspaceId: string) => Promise<void>;
 }
 
 export class WorkspaceHub {
@@ -124,6 +132,8 @@ export class WorkspaceHub {
       models: this.deps.catalog.models,
       codexAuth: this.deps.catalog.auth,
       globalCommands: commandsForLanguage(config.user.language),
+      globalFast: this.deps.globalFast.current(),
+      sessionSearch: true,
       commandsByAgent,
       extensionUi: allWorkspaces.flatMap((w) => w.getExtensionUi()),
       pendingDialogs: allWorkspaces.flatMap((w) => w.getPendingDialogs()),
@@ -141,6 +151,7 @@ export class WorkspaceHub {
   wakeDueSchedules(w: Workspace): void {
     if (
       !this.deps.dispatchAllowed() ||
+      this.deps.registry.isRelocating(w.id) ||
       this.deps.registry.root(w.id) !== w ||
       w.isArchived ||
       this.isProjectSealed(w)
@@ -165,9 +176,133 @@ export class WorkspaceHub {
     return scheduleAction(this.deps.schedules, w, action, args, by);
   }
 
-  makeWorkspace(name: string, cwd: string, hostId?: string, projectLink?: ProjectLink): Workspace {
-    const resolvedHostId = hostId || this.deps.hostRegistry.getDefault()?.id || "local";
+  createChat(choice?: AgentChoice & { title?: string }): Workspace {
+    const models = this.deps.catalog.models;
+    if (choice) {
+      if (!models.some((m) => m.id === choice.model))
+        throw new Error(`Model unavailable: ${choice.model}`);
+      if (choice.effort && !effortLevelsForModel(choice.model, models)?.includes(choice.effort))
+        throw new Error(`${choice.model} has no effort ${choice.effort}`);
+    }
     const id = genId("ws");
+    let name = choice?.title;
+    if (!name) {
+      const names = new Set([...this.deps.registry.roots()].map((w) => w.name));
+      name = "New chat";
+      for (let i = 2; names.has(name); i++) name = `New chat ${i}`;
+    }
+    const chat = this.makeWorkspace(
+      name,
+      createScratch(this.deps.baseDir, id),
+      "local",
+      undefined,
+      id,
+    );
+    try {
+      const preset =
+        choice ?? this.deps.config().presets.find((p) => models.some((m) => m.id === p.model));
+      const model = preset?.model ?? models[0]?.id;
+      if (model)
+        this.addAgentTo(
+          chat,
+          preset?.name ?? "Agent",
+          model,
+          preset?.avatar ?? "A",
+          preset?.color ?? "#8AB4F8",
+          undefined,
+          preset?.effort,
+        );
+      return chat;
+    } catch (error) {
+      this.removeWorkspace(chat.id);
+      throw error;
+    }
+  }
+
+  renameChat(workspaceId: string, title: string) {
+    const chat = this.deps.registry.root(workspaceId);
+    if (!chat || chat.projectLink || chat.isArchived) throw new Error("Chat not found");
+    chat.rename(title);
+    this.deps.wsHub.broadcastUI({ type: "workspace_updated", workspace: this.listInfo(chat) });
+  }
+
+  async promoteChat(workspaceId: string): Promise<void> {
+    await this.relocate(workspaceId);
+  }
+
+  async attachRepo(projectId: string, root: string): Promise<void> {
+    const id = this.deps.projects().get(projectId)?.lead?.workspaceId;
+    if (!id || this.deps.registry.root(id)?.projectLink?.projectId !== projectId)
+      throw new Error("Project lead not found");
+    if (!(await gitStatus(root))) throw new Error("Not a git repository");
+    await this.relocate(id, root);
+  }
+
+  private async relocate(id: string, folder?: string) {
+    const { registry, baseDir, residency } = this.deps;
+    const projects = this.deps.projects();
+    const lead = registry.root(id);
+    if (!lead) throw new Error("Workspace not found");
+    const project = projects.planAttachment(lead, folder);
+    const previousCwd = lead.cwd;
+    if (registry.relocating || !this.deps.dispatchAllowed() || !registry.familyIdle(lead))
+      throw new Error("Wait until the session and its Asides are idle");
+    const family = [lead, ...registry.childrenOf(id)];
+    const ids = new Set(family.map((w) => w.id));
+    for (const saved of readIndexedStates(baseDir)) {
+      if (saved.aside?.parentWorkspaceId === id && !ids.has(saved.id))
+        throw new Error("An Aside is unavailable");
+    }
+    registry.relocating = new Set([...ids, project.id]);
+    try {
+      // Abort only requests termination. Wait for afsctool to release the native files.
+      await Promise.all(family.map((ws) => this.deps.cancelPiCompression(ws.id)));
+      const closed = await Promise.allSettled(family.map((w) => w.closeForAttachment()));
+      let next: WorkspaceState[] | undefined;
+      try {
+        const failure = closed.find((c) => c.status === "rejected");
+        if (failure) throw failure.reason;
+        if (
+          !registry.familyIdle(lead) ||
+          !this.deps.dispatchAllowed() ||
+          family.some((w) => registry.any(w.id) !== w) ||
+          registry.childrenOf(id).length !== family.length - 1
+        )
+          throw new Error("Session changed during attachment");
+        if (folder !== undefined) Object.assign(project, projects.planAttachment(lead, folder));
+        for (const ws of family) residency.flush(ws.id);
+        const states = family.map((w) => w.attachmentState(project.name, project.root ?? w.cwd));
+        states[0].projectLink = { projectId: project.id, role: "lead" };
+        prepareAttach(baseDir, project, states, new Map(family.map((w) => [w.id, w.cwd])));
+        recoverAttach(baseDir);
+        next = states;
+      } finally {
+        // Before intent publication a failed validation can reopen the original
+        // native sessions. An interrupted commit stays fenced until recovery.
+        if (!existsSync(yaatLayout(baseDir).attachIntent))
+          family.forEach((w, i) => w.reopenAfterAttachment(next?.[i] ?? w.getState()));
+      }
+      // A new shell should start in the attached repo. Keep foreground jobs alive.
+      if (lead.cwd !== previousCwd) this.closeTerminal(lead, true);
+      projects.publishAttachment(project, lead);
+      for (const w of family)
+        this.deps.wsHub.broadcastUI({ type: "workspace_updated", workspace: this.listInfo(w) });
+    } finally {
+      if (!existsSync(yaatLayout(baseDir).attachIntent)) {
+        registry.relocating = undefined;
+        this.wakeDueSchedules(lead);
+      }
+    }
+  }
+
+  makeWorkspace(
+    name: string,
+    cwd: string,
+    hostId?: string,
+    projectLink?: ProjectLink,
+    id = genId("ws"),
+  ): Workspace {
+    const resolvedHostId = hostId || this.deps.hostRegistry.getDefault()?.id || "local";
     const workspace = new Workspace(
       id,
       name,
@@ -200,6 +335,16 @@ export class WorkspaceHub {
     return workspace;
   }
 
+  deleteProject(projectId: string): void {
+    // Project deletion detaches the workers rather than removing their workspaces.
+    // Capture them before their links disappear, but only stop jobs after success.
+    const workers = [...this.deps.registry.roots()].filter(
+      (w) => w.projectLink?.projectId === projectId && w.projectLink.role === "worker",
+    );
+    this.deps.projects().delete(projectId);
+    for (const worker of workers) this.closeTerminal(worker, false);
+  }
+
   // Deleting a project's lead deletes the project; a worker leaves its
   // objectives.
   deleteWorkspace(workspaceId: string): void {
@@ -207,7 +352,7 @@ export class WorkspaceHub {
     if (!ws) return;
     const link = ws.projectLink;
     if (link?.role === "lead" && this.deps.projects().get(link.projectId)) {
-      this.deps.projects().delete(link.projectId);
+      this.deleteProject(link.projectId);
       return;
     }
     if (link && this.deps.projects().get(link.projectId)?.status === "sealed")
@@ -219,11 +364,12 @@ export class WorkspaceHub {
   removeWorkspace(workspaceId: string): void {
     const ws = this.deps.registry.root(workspaceId);
     if (!ws) return;
+    this.closeTerminal(ws, false);
     this.deps.asideHub?.().deleteChildrenOf(workspaceId);
     this.deps.schedules.invalidate(workspaceId);
     this.deps.projects().recovery.cancel(ws);
     this.deps.retries.cancelWorkspace(ws);
-    this.deps.cancelPiCompression?.(workspaceId);
+    void this.deps.cancelPiCompression(workspaceId);
     void ws.dispose();
     this.deps.residency.cancel(workspaceId);
     this.deps.registry.delete(workspaceId);
@@ -231,6 +377,19 @@ export class WorkspaceHub {
     this.commandsByAgent.delete(workspaceId);
     this.deps.catalog.refresh();
     this.deps.residency.remove(workspaceId);
+    // A promoted Chat can now have a repo as cwd. Only its original scratch is ours.
+    const { scratchDir } = yaatLayout(this.deps.baseDir);
+    try {
+      const scratch = path.join(scratchDir, workspaceId);
+      // Project deletion detaches workers, which can still use the Lead's scratch.
+      if (existsSync(scratch)) {
+        const inside = inFolders([scratch]);
+        if (!this.deps.registry.all().some((w) => inside(w.cwd)))
+          removePrivateDirectory(scratch, scratchDir);
+      }
+    } catch (error) {
+      console.error("[workspace] scratch cleanup", error);
+    }
     try {
       this.deps.wsHub.broadcastUI({ type: "workspace_deleted", workspaceId });
     } catch (error) {
@@ -278,12 +437,14 @@ export class WorkspaceHub {
     target?: string,
     images?: Array<{ name: string; url: string; path: string }>,
     quote?: MessageQuote,
-    onAccepted?: () => void,
+    onAccepted?: (conversational?: boolean) => void,
     rounds?: DiscussionRounds,
     files?: Array<{ name: string; url: string; path: string }>,
   ): Promise<void> {
     const workspace = this.deps.registry.root(workspaceId);
     if (!workspace) throw new Error("Workspace not found");
+    if (this.deps.registry.isRelocating(workspaceId))
+      throw new Error("Project attachment in progress");
     if (!this.unarchiveWorkspace(workspace)) throw new Error("Workspace could not be loaded");
     const resolvedQuote = quote ? this.hydrateAsideQuote(quote, workspace) : undefined;
     const quoteSource =
@@ -445,7 +606,12 @@ export class WorkspaceHub {
           for (let i = anchorIdx + 1; i < parent.messages.length; i++) {
             const m = parent.messages[i];
             if (m.kind === "system" || m.localCommand) continue;
-            if (m.kind === "user" && parent.messages[i + 1]?.localCommand) continue;
+            if (
+              m.kind === "user" &&
+              parent.messages[i + 1]?.kind === "agent" &&
+              parent.messages[i + 1].localCommand
+            )
+              continue;
             if (ACCEPTED_AFTER_ANCHOR.has(m.status)) {
               stale = true;
               break;
@@ -494,10 +660,18 @@ export class WorkspaceHub {
   // is on disk only, its idle CLI child processes are gone, and the branch
   // scanner skips it. Any interaction that needs the history restores it.
 
+  private closeTerminal(ws: Workspace, idleOnly: boolean): void {
+    void this.deps.hostRegistry
+      .get(ws.hostId)
+      ?.terminals?.remove(ws.id, idleOnly)
+      .catch((error) => console.error("[workspace] terminal cleanup failed", error));
+  }
+
   archive(ws: Workspace): void {
     this.deps.asideHub?.().archiveChildrenOf(ws.id);
     this.deps.schedules.invalidate(ws.id);
     const archivedAt = this.deps.residency.archive(ws);
+    this.closeTerminal(ws, true);
     this.deps.wsHub.broadcastUI({ type: "workspace_archived", workspaceId: ws.id, archivedAt });
     this.deps.onWorkspaceArchived?.(ws.id);
   }
@@ -505,7 +679,7 @@ export class WorkspaceHub {
   unarchiveWorkspace(ws: Workspace): boolean {
     if (!this.deps.residency.load(ws)) return false;
     if (!ws.isArchived) return true;
-    this.deps.cancelPiCompression?.(ws.id);
+    void this.deps.cancelPiCompression(ws.id);
     this.deps.residency.unarchive(ws);
     this.deps.wsHub.broadcastUI({ type: "workspace_unarchived", workspaceId: ws.id });
     // Loading history can change both backend switching and occupancy.
@@ -626,6 +800,7 @@ export class WorkspaceHub {
   private workspaceTurnIdle(workspace: Workspace): void {
     this.deps.projects().workerIdle(workspace);
     this.flushPendingLeadTools(workspace);
+    this.deps.cues.flush(workspace);
   }
 
   private agentCommands(wsId: string, agentId: string, list: CommandInfo[]): void {
@@ -658,7 +833,8 @@ export class WorkspaceHub {
       workspace: (id) => this.deps.registry.root(id),
       asidesOf: (id) =>
         [...this.deps.registry.asides()].filter((w) => w.aside?.parentWorkspaceId === id),
-      createWorkspace: (name, cwd, link, hostId) => this.makeWorkspace(name, cwd, hostId, link),
+      createWorkspace: (name, cwd, link, hostId, id) =>
+        this.makeWorkspace(name, cwd, hostId, link, id),
       addAgent: (w, name, model, avatar, color, effort) =>
         this.addAgentTo(w, name, model, avatar, color, undefined, effort),
       agentPresets: () => this.deps.config().presets,
@@ -684,10 +860,11 @@ export class WorkspaceHub {
       cancelWorkspaceTimers: (w) => this.deps.retries.cancelWorkspace(w),
       sealWorkspaceChildren: (w) =>
         this.deps.asideHub?.().sealChildrenOf(w.id) ?? Promise.resolve(),
-      onWorkerWaiting: (w) => this.deps.cues.waiting(w),
       onWorkersSettling: (w) => this.deps.cues.flush(w),
-      onRecoveredReply: (w, agentId, reply, direct, ids) =>
-        this.deps.cues.conclusion(w, agentId, reply, direct, ids),
+      onRecoveredReply: (w, agentId, reply, direct, ids) => {
+        this.deps.cues.conclusion(w, agentId, reply, direct, ids);
+        this.deps.cues.flush(w);
+      },
       onRecoveryExhausted: (w) => {
         if (w.leadOutage) this.deps.cues.failure(w, w.leadOutage.agentId);
       },
@@ -698,11 +875,16 @@ export class WorkspaceHub {
   }
 
   makeCallbacks(id: string): WorkspaceCallbacks {
+    const backgroundSettled = (w: Workspace) => {
+      this.deps.cues.flush(w);
+      if (w.projectLink?.role === "worker" && w.settledForReply) this.deps.projects().workerIdle(w);
+    };
     const transcriptCallbacks = this.deps.transcript.callbacks((frame) =>
       this.deps.wsHub.broadcastUI(frame),
     );
     return {
       ...transcriptCallbacks,
+      globalFast: this.deps.globalFast,
       onMessageDone: (...args) => {
         transcriptCallbacks.onMessageDone(...args);
         const aside = this.deps.registry.aside(args[0]);
@@ -721,7 +903,7 @@ export class WorkspaceHub {
         else this.deps.retries.scheduleRetry(wsId, agentId, delay);
       },
 
-      onAgentBusy: (wsId, agentId, streamAt) => {
+      onAgentBusy: (wsId, agentId, streamAt, clearedFailure) => {
         this.deps.wsHub.broadcastUI({
           type: "agent_busy",
           workspaceId: wsId,
@@ -729,8 +911,9 @@ export class WorkspaceHub {
           streamAt,
         });
         const ws = this.deps.registry.root(wsId);
-        if (ws) this.deps.projects().showAwaiting(ws);
-        else {
+        if (ws) {
+          this.deps.projects().showAwaiting(ws, clearedFailure);
+        } else {
           const aside = this.deps.registry.aside(wsId);
           if (aside) this.touchAsideParent(aside);
         }
@@ -764,10 +947,11 @@ export class WorkspaceHub {
         if (provider && this.deps.wsHub.size > 0)
           this.deps.quotaService.refresh({ force: false, providers: [provider] });
       },
+      onBackgroundSettled: backgroundSettled,
       onAgentState: (wsId, agentId, state) => {
         this.deps.wsHub.broadcastUI({ type: "agent_state", workspaceId: wsId, agentId, state });
         const ws = this.deps.registry.root(wsId);
-        if (ws) this.deps.projects().showAwaiting(ws, true);
+        if (ws) this.deps.projects().showAwaiting(ws);
         if (ws && state === "idle") this.workspaceTurnIdle(ws);
       },
       onLeadTerminal: (w, agentId, reply, interrupted, liveTurn) => {
@@ -788,7 +972,7 @@ export class WorkspaceHub {
         return aside ? this.deps.asideHub?.().prepareAsideDispatch(aside, msg, envelope) : envelope;
       },
       canDispatch: (w) => {
-        if (!this.deps.dispatchAllowed()) return false;
+        if (!this.deps.dispatchAllowed() || this.deps.registry.isRelocating(w.id)) return false;
         if (w.aside) return Boolean(this.deps.registry.parentOf(w)) && !this.isProjectSealed(w);
         return !this.isProjectSealed(w);
       },
@@ -804,12 +988,17 @@ export class WorkspaceHub {
         this.deps.observeDeployActivity();
         this.deps.wsHub.broadcastUI({ type: "ui_dialog_request", dialog });
         const w = this.deps.registry.root(id);
-        if (w) this.deps.projects().showAwaiting(w, true);
+        if (!w) return;
+        this.deps.projects().showAwaiting(w, true);
+        this.deps.cues.waiting(w, dialog);
       },
       onUiDialogResolved: (dialog) => {
         this.deps.wsHub.broadcastUI({ type: "ui_dialog_resolved", ...dialog });
         const w = this.deps.registry.root(id);
-        if (w) this.deps.projects().showAwaiting(w);
+        if (w) {
+          this.deps.projects().showAwaiting(w, true);
+          backgroundSettled(w);
+        }
       },
       onCommandsUpdate: (agentId, commands) => this.agentCommands(id, agentId, commands),
       onSessionCapabilities: (wsId, agentId) => {
@@ -860,8 +1049,4 @@ function stripLeadingAsideMentions(raw: string, aside: Workspace): string | unde
     offset = end + (raw.slice(end).match(/^[.,，。：:;；!?！？]+/)?.[0].length ?? 0);
   }
   return clipAsidePreview(raw.slice(offset), 200) || undefined;
-}
-
-function genId(prefix: string): string {
-  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }

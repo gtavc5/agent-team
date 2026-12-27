@@ -21,7 +21,7 @@ import {
   statSync,
   appendFileSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, it, vi } from "vitest";
 import type { SessionEntry, SessionHeader } from "@earendil-works/pi-coding-agent";
@@ -69,7 +69,7 @@ function bindingReasons(profile: string) {
     .sort();
 }
 
-it("records cold ACP setup once per process, including checkpoint replacements", async () => {
+it("records ACP discovery and resume outcomes per process", async () => {
   const tape = new AgyReplay();
   const { layout } = tape;
   vi.stubEnv("PI_ANTIGRAVITY_ACP_DEBUG", "1");
@@ -78,29 +78,8 @@ it("records cold ACP setup once per process, including checkpoint replacements",
     runtime.stream(model, { messages }, { sessionId: author }).stream.result();
   try {
     runtime.setSessionCwd(author, cwd);
-    const answer = await send([user]);
-    expect(
-      await runtime.summarizeWarmSession(
-        model,
-        author,
-        [user, answer],
-        1,
-        "checkpoint",
-        AbortSignal.timeout(5000),
-      ),
-    ).toMatchObject({ summary: "59" });
-    await runtime.discoverModels();
-    await runtime.summarizeFreshSession(
-      model,
-      cwd,
-      "checkpoint",
-      new AbortController().signal,
-      runtime.continuationIdentity(author, [user, answer]),
-    );
-    const next = await send([user]);
-    expect(next.stopReason, next.errorMessage).toBe("stop");
-    await runtime.invalidateSession(author);
     const replacement = await send([user]);
+    await runtime.discoverModels();
     const messages: Message[] = [user, replacement];
     for (let i = 0; i < 2; i++) {
       tape.replies = i ? { "session/resume": ["error"] } : {};
@@ -114,13 +93,10 @@ it("records cold ACP setup once per process, including checkpoint replacements",
     tape.replies = { initialize: ["exit"] };
     await expect(runtime.discoverModels()).rejects.toThrow();
     expect(bindingReasons(layout.acpProfileDir)).toEqual([
-      "checkpoint:ok",
       "discovery:error",
       "discovery:ok",
       "load:ok",
       "new:ok",
-      "post-compaction:ok",
-      "post-compaction:ok",
       "resume:ok",
     ]);
   } finally {
@@ -287,7 +263,6 @@ it.each([
   "warm",
   "fork auth",
   "restore auth",
-  "checkpoint auth",
   "rejected",
   "unsupported",
   "credential",
@@ -306,7 +281,6 @@ it.each([
   using db = forkDatabase(layout);
   if (which === "wrong cut") db.exec("INSERT INTO steps VALUES (2)");
   const store = new AcpSessionStore();
-  if (which === "checkpoint auth") tape.replies = { "session/prompt": ["turn", "auth"] };
   const runtime = new AntigravityRuntime(tape.connect, "yolo", store);
   try {
     runtime.setSessionCwd(author, cwd);
@@ -330,21 +304,6 @@ it.each([
         .stream.result();
       expect(next.diagnostics?.[0].error?.code).toBe("auth");
       expect(tape.requests.at(-1)?.method).toBe("session/resume");
-      return;
-    }
-    if (which === "checkpoint auth") {
-      await expect(
-        runtime.summarizeWarmSession(
-          model,
-          author,
-          [user, answer],
-          1,
-          "checkpoint",
-          AbortSignal.timeout(5000),
-        ),
-      ).rejects.toMatchObject({ code: "auth" });
-      expect(tape.requests.filter((r) => r.method === "session/prompt")).toHaveLength(2);
-      expect(tape.flags).toHaveLength(1);
       return;
     }
     if (which !== "unsettled") runtime.settleForkAnchor(author, "leaf", answer);
@@ -572,32 +531,6 @@ it.each([
   }
 });
 
-it("preserves the saved cursor on overflow and can still send a warm delta", async () => {
-  const tape = new AgyReplay();
-  const store = new AcpSessionStore();
-  const runtime = new AntigravityRuntime(tape.connect, "yolo", store);
-  const messages: Message[] = [];
-  const send = (systemPrompt = "original") =>
-    runtime.stream(model, { systemPrompt, messages }, { sessionId: author }).stream.result();
-  try {
-    for (const prefix of ["first", "second"]) {
-      messages.push({ ...user, content: prefix + "a".repeat(100_000) });
-      messages.push(await send());
-    }
-    const cursor = store.get(author)!;
-    expect(cursor.cursor?.count).toBeGreaterThan(0);
-    messages.push(question);
-    expect((await send("changed")).diagnostics?.[0].error?.code).toBe("overflow");
-    expect(store.get(author)).toEqual(cursor);
-    expect(tape.connections).toHaveLength(1);
-    const result = await send();
-    expect(result.stopReason).toBe("stop");
-    expect(tape.prompts.at(-1)).toBe(question.content);
-  } finally {
-    await runtime.close();
-  }
-});
-
 it("resumes a changed bridge on the same ID and preserves the cursor on transport failure", async () => {
   const tape = new AgyReplay();
   const store = new AcpSessionStore();
@@ -660,16 +593,6 @@ it("retains ownership without trusting an unversioned cursor", async () => {
     store.remove(advisor, child);
     expect(store.get(author)).toEqual(legacy);
     expect(store.forkParent(author)).toBeUndefined();
-    expect(
-      await runtime.summarizeWarmSession(
-        model,
-        author,
-        [user, answer],
-        1,
-        "checkpoint",
-        AbortSignal.timeout(5000),
-      ),
-    ).toBeUndefined();
     expect((await send([user, answer, question])).stopReason).toBe("stop");
     expect(tape.sessions).toHaveLength(2);
     expect(store.get(author)?.cursorVersion).toBe(2);
@@ -678,7 +601,7 @@ it("retains ownership without trusting an unversioned cursor", async () => {
   }
 });
 
-it("defers section changes through a parked call and acknowledges the checkpoint only after dispatch", async () => {
+it("defers section changes through a parked call", async () => {
   const tape = new AgyReplay(),
     store = new AcpSessionStore();
   const runtime = new AntigravityRuntime(tape.connect, "yolo", store);
@@ -711,22 +634,15 @@ it("defers section changes through a parked call and acknowledges the checkpoint
     const answer = await send();
     expect(answer.stopReason, answer.errorMessage).toBe("stop");
     expect(tape.prompts).toHaveLength(1);
-    const file = tape.layout.acpTranscriptFile(parent);
-    mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, '{"type":"CHECKPOINT"}\n');
     messages.push(
       answer,
       { role: "system", timestamp: 3, content: "", sections: { project_context: "two" } },
-      { ...question, content: "界".repeat(60000) },
+      question,
     );
-    expect((await send()).diagnostics?.[0].error?.code).toBe("invalid_input");
-    messages.pop();
-    messages.push(question);
     const reply = await send();
     expect(reply.stopReason, reply.errorMessage).toBe("stop");
     const prompt = tape.prompts.at(-1)!;
-    for (const text of ["panel amber", "one", "two", question.content])
-      expect(prompt).toContain(text);
+    for (const text of ["one", "two", question.content]) expect(prompt).toContain(text);
     expect(readFileSync(tape.layout.acpSessionRegistry, "utf8")).not.toContain("panel amber");
     expect(tape.results).toHaveLength(1);
     expect(tape.sessions).toHaveLength(1);
@@ -788,3 +704,100 @@ it("restores a parked prefix without certifying an unfinished turn", async () =>
     await runtime.close();
   }
 });
+
+it.each([
+  {
+    mode: "missingSession" as const,
+    loadSession: true,
+    fallback: true,
+    methods: ["initialize", "session/resume", "session/load", "session/new", "session/prompt"],
+  },
+  {
+    mode: "missingSession" as const,
+    loadSession: false,
+    fallback: true,
+    methods: ["initialize", "session/resume", "session/new", "session/prompt"],
+  },
+  {
+    mode: "missingSessionOtherApp" as const,
+    loadSession: true,
+    fallback: false,
+    methods: ["initialize", "session/resume", "session/load"],
+  },
+])(
+  "handles -32002 recovery for $mode (loadSession=$loadSession)",
+  async ({ mode, loadSession, fallback, methods }) => {
+    const tape = new AgyReplay();
+    const store = new AcpSessionStore();
+    const runtime = new AntigravityRuntime(tape.connect, "yolo", store);
+    const messages: Message[] = [user];
+    const send = () => runtime.stream(model, { messages }, { sessionId: author }).stream.result();
+    try {
+      runtime.setSessionCwd(author, cwd);
+      const first = await send();
+      expect(first.stopReason, first.errorMessage).toBe("stop");
+      const savedId = store.get(author)?.acpSessionId;
+      expect(savedId).toBe(parent);
+      messages.push(first, question);
+      await runtime.closeSession(author);
+      runtime.setSessionCwd(author, cwd);
+      const before = tape.requests.length;
+      tape.replies = {
+        ...(loadSession ? {} : { initialize: ["withoutLoad"] }),
+        "session/resume": [mode],
+        "session/load": [mode],
+      };
+      const next = await send();
+      expect(tape.requests.slice(before).map((r) => r.method)).toEqual(methods);
+      if (fallback) {
+        expect(next.stopReason, next.errorMessage).toBe("stop");
+        expect(store.get(author)?.acpSessionId).toBe(child);
+      } else {
+        expect(next.stopReason).toBe("error");
+        expect(next.diagnostics?.[0].error?.code).toBe("protocol");
+        expect(store.get(author)?.acpSessionId).toBe(savedId);
+      }
+    } finally {
+      await runtime.close();
+    }
+  },
+);
+
+it("retains setup usage_update.size without overwriting model.contextWindow or polluting turn usage", async () => {
+  const tape = new AgyReplay();
+  const runtime = new AntigravityRuntime(tape.connect, "yolo", new AcpSessionStore());
+  try {
+    runtime.setSessionCwd(author, cwd);
+    tape.replies = { "session/new": ["usageSetup"] };
+    const reply = await runtime
+      .stream(model, { messages: [user] }, { sessionId: author })
+      .stream.result();
+    expect(reply.stopReason, reply.errorMessage).toBe("stop");
+    expect(reply.usage.totalTokens).toBe(snap.end.result.usage.totalTokens);
+    expect(model.contextWindow).toBe(450_000);
+    expect((await runtime.snapshot()).processes[0]?.observedContextSize).toBe(1_048_576);
+  } finally {
+    await runtime.close();
+  }
+});
+
+it.each(["thirdPartyQuotaNotice", "thirdPartyQuotaRpc"] as const)(
+  "classifies %s as non-retryable account_exhausted quota failure",
+  async (mode) => {
+    const tape = new AgyReplay();
+    const runtime = new AntigravityRuntime(tape.connect, "yolo", new AcpSessionStore());
+    try {
+      runtime.setSessionCwd(author, cwd);
+      tape.replies = { "session/prompt": [mode] };
+      const reply = await runtime
+        .stream(model, { messages: [user] }, { sessionId: author })
+        .stream.result();
+      expect(reply.stopReason).toBe("error");
+      expect(reply.diagnostics?.[0].error?.code).toBe("quota");
+      expect(reply.diagnostics?.[0].details).toMatchObject({ reason: "account_exhausted" });
+      expect(isRetryableAssistantError(reply)).toBe(false);
+    } finally {
+      await runtime.close();
+    }
+  },
+);

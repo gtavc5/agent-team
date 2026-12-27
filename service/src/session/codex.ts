@@ -303,6 +303,7 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
 
   private turn: CodexActiveTurn | null = null;
   private lastCompacting = false;
+  private nativeGoalActive = false;
   private idleTimer?: NodeJS.Timeout;
   private idleRetirement?: Promise<void>;
 
@@ -320,6 +321,7 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
       !this.client.closed &&
       !this.deployBusy &&
       !this.pendingUiDialogs.length &&
+      !this.nativeGoalActive &&
       !this.config.goal,
     );
   }
@@ -549,10 +551,28 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
     this.config.fast = on || undefined;
   }
 
+  private globalFastActive?: () => boolean;
+
+  setGlobalFastSource(active: () => boolean): void {
+    this.globalFastActive = active;
+  }
+
   setModel(model: string, effort: string | undefined, fast: boolean): void {
     this.config.model = model;
     this.config.effort = effort;
     this.config.fast = fast || undefined;
+  }
+
+  // /goal records the user's objective, not whether Codex accepted or is pursuing it.
+  get goalActive(): boolean {
+    return this.nativeGoalActive;
+  }
+
+  private setNativeGoalActive(active: boolean): void {
+    if (active === this.nativeGoalActive) return;
+    this.nativeGoalActive = active;
+    this.refreshIdleState();
+    this.emit("goalState", this.nativeGoalActive);
   }
 
   setGoal(goal: string | null): void {
@@ -629,6 +649,7 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
       if (client !== this.client) throw new Error("The app-server was replaced while starting.");
       if (this.sessionId !== threadId) this.seenUsageCheckpoints.clear();
       this.observation.openThread(opened, this.sessionId);
+      if (threadId !== this.sessionId) this.setNativeGoalActive(false);
       this.sessionId = threadId;
       this.codexRollout = codexRolloutBinding(threadId, opened.path);
       this.launched = key;
@@ -637,7 +658,10 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
         startupMs: performance.now() - startedAt,
       });
     } catch (e) {
-      if (this.client === client) this.client = null;
+      if (this.client === client) {
+        this.client = null;
+        this.setNativeGoalActive(false);
+      }
       client.close();
       throw e;
     }
@@ -756,12 +780,15 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
   }
 
   private serviceTier(): string {
-    const tier = this.config.fast && this.config.model ? codexFastTier(this.config.model) : null;
+    const tier =
+      this.config.model && (this.config.fast || this.globalFastActive?.())
+        ? codexFastTier(this.config.model)
+        : null;
     // Explicit either way: the user's config.toml may name a tier of its own.
     return tier ?? "default";
   }
 
-  private turnParams(): Record<string, unknown> {
+  private turnParams() {
     const model = this.config.model;
     return {
       ...(model && { model: codexModelId(model) }),
@@ -872,11 +899,14 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
     generation: number,
     evidence?: RecoveryTurnStart,
   ) {
+    // Admission can follow a slow thread open, a queued send or a capacity retry.
+    const params = this.turnParams();
+    this.emit("turn_fast", params.serviceTier !== "default");
     const res = await client.request<{ turn: CodexTurn }>("turn/start", {
       threadId: this.sessionId,
       ...evidence?.params,
       input: texts.map((text) => ({ type: "text", text, text_elements: [] })),
-      ...this.turnParams(),
+      ...params,
     });
     evidence?.acknowledge(res);
     const turn = this.turn;
@@ -1118,6 +1148,7 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
     this.clearIdleTimer();
     const client = this.client;
     this.client = null;
+    this.setNativeGoalActive(false);
     this.syncSteerTurn();
     this.connecting = null;
     if (client?.exited && !client.closed) {
@@ -1139,6 +1170,7 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
     this.clearIdleTimer();
     if (this.turn) this.recovery.discardProof();
     this.client = null;
+    this.setNativeGoalActive(false);
     this.syncSteerTurn();
     this.projector.clearProcessActivity();
     if (this.turn) this.failTurn(reason);
@@ -1392,6 +1424,13 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
       return;
     }
     switch (method) {
+      case "thread/goal/updated":
+      case "thread/goal/cleared":
+        if (root && threadId) {
+          const goal = params.goal as { status?: string } | undefined;
+          this.setNativeGoalActive(method === "thread/goal/updated" && goal?.status === "active");
+        }
+        break;
       case "turn/started": {
         const turnFrame = params.turn as CodexTurn;
         if (!this.turn) {

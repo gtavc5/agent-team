@@ -21,7 +21,7 @@ const frames = [
   "messages/startup",
   "interrupt-abort",
   "extension-ui-dialog",
-  "compaction-and-retry",
+  "messages/retry-failed",
 ].flatMap(piFrames);
 
 // Rebind a matching reply or, for injected command outcomes, the standard

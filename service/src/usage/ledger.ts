@@ -1,4 +1,4 @@
-import { readFileSync, readSync, readdirSync, unlinkSync } from "node:fs";
+import { readFileSync, readdirSync, unlinkSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { yaatLayout, ensurePrivateDir, openPrivateDatabase } from "../storage/layout";
 import { writeAtomicJson } from "../storage/atomic-write";
@@ -6,11 +6,10 @@ import { join } from "node:path";
 import { DatabaseSync, type SQLOutputValue } from "node:sqlite";
 import type { UsageObservation, UsagePrice } from "../../../shared/usage";
 import { loadUsagePricing, type UsagePricingConfig } from "../config/config";
-import { readRegularUnderRoot, withReadOnlySqliteUnderRoot } from "../storage/regular";
+import { withReadOnlySqliteUnderRoot } from "../storage/regular";
 import { channelEstimate } from "./pricing";
 const prep = (db: DatabaseSync, sql: string) => db.prepare(sql);
 const SCHEMA_VERSION = 4;
-const SQLITE_MAGIC = "SQLite format 3\0";
 
 const OBSERVATIONS_SCHEMA = `(
   source TEXT NOT NULL,
@@ -52,31 +51,16 @@ export const OBSERVATION_SELECT = `
   observations.turn_id, observations.tool_calls
 `;
 
-export function hasLegacyUsageSchema(baseDir: string): boolean {
-  try {
-    const { root, usageFile } = yaatLayout(baseDir);
-    return readRegularUnderRoot(root, usageFile, (fd) => {
-      const header = Buffer.alloc(100);
-      const n = readSync(fd, header, 0, 100, 0);
-      if (n < 100 || header.toString("ascii", 0, 16) !== SQLITE_MAGIC) return false;
-      return header.readUInt32BE(60) < SCHEMA_VERSION;
-    });
-  } catch {
-    return false;
-  }
-}
-
 export function withLedger<T>(
   baseDir: string,
   work: (db: DatabaseSync) => T,
-  opts?: { migrateTimeoutMs?: number; allowLegacyUpgrade?: boolean },
+  opts?: { initTimeoutMs?: number },
 ): T {
   const { root, usageFile } = yaatLayout(baseDir);
   const db = openPrivateDatabase(usageFile, undefined, root);
   try {
     db.exec("PRAGMA busy_timeout=50");
-    if (schemaVersion(db) < SCHEMA_VERSION)
-      migrate(db, opts?.migrateTimeoutMs ?? 5000, opts?.allowLegacyUpgrade ?? true);
+    if (schemaVersion(db) !== SCHEMA_VERSION) initSchema(db, opts?.initTimeoutMs ?? 5000);
     return work(db);
   } finally {
     db.close();
@@ -88,20 +72,25 @@ const hasObservationsTable = (db: DatabaseSync) =>
   Boolean(
     db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='observations'").get(),
   );
-function migrate(db: DatabaseSync, migrateTimeoutMs: number, allowLegacyUpgrade: boolean): void {
-  if (!allowLegacyUpgrade && (schemaVersion(db) > 0 || hasObservationsTable(db))) {
-    throw new Error("Deferred legacy usage migration");
-  }
-  if (migrateTimeoutMs > 50) db.exec(`PRAGMA busy_timeout=${migrateTimeoutMs}`);
-  let rebuiltLegacy = false;
+function unsupportedSchemaError(version: number): Error {
+  return new Error(
+    `Unsupported usage ledger schema version ${version} (expected ${SCHEMA_VERSION})`,
+  );
+}
+function initSchema(db: DatabaseSync, initTimeoutMs: number): void {
+  if (initTimeoutMs > 50) db.exec(`PRAGMA busy_timeout=${initTimeoutMs}`);
   try {
-    if (schemaVersion(db) === 0) db.exec("PRAGMA journal_mode=WAL");
+    const initialVersion = schemaVersion(db);
+    if (initialVersion !== 0 || hasObservationsTable(db)) {
+      if (initialVersion === SCHEMA_VERSION) return;
+      throw unsupportedSchemaError(initialVersion);
+    }
+    db.exec("PRAGMA journal_mode=WAL");
     db.exec("BEGIN IMMEDIATE");
     try {
       // Recheck under the write lock: both the service and import worker can open a fresh ledger.
       const version = schemaVersion(db);
-      const fresh = version === 0 && !hasObservationsTable(db);
-      if (fresh) {
+      if (version === 0 && !hasObservationsTable(db)) {
         db.exec(`
           CREATE TABLE IF NOT EXISTS observations ${OBSERVATIONS_SCHEMA};
           CREATE TABLE IF NOT EXISTS acp_cursor (session TEXT PRIMARY KEY, idx INTEGER NOT NULL, partial INTEGER NOT NULL, generation INTEGER NOT NULL DEFAULT 0);
@@ -112,75 +101,8 @@ function migrate(db: DatabaseSync, migrateTimeoutMs: number, allowLegacyUpgrade:
           ${OBSERVATIONS_INDEXES}
           PRAGMA user_version=${SCHEMA_VERSION};
         `);
-      } else if (version < SCHEMA_VERSION) {
-        if (!allowLegacyUpgrade) throw new Error("Deferred legacy usage migration");
-        rebuiltLegacy = true;
-        db.exec(`
-          CREATE TABLE IF NOT EXISTS acp_cursor (session TEXT PRIMARY KEY, idx INTEGER NOT NULL, partial INTEGER NOT NULL, generation INTEGER NOT NULL DEFAULT 0);
-          CREATE TABLE IF NOT EXISTS pi_cursor (session TEXT PRIMARY KEY, inode TEXT NOT NULL, offset INTEGER NOT NULL, partial INTEGER NOT NULL);
-          CREATE TABLE IF NOT EXISTS receipts (source TEXT NOT NULL, session TEXT NOT NULL, id TEXT NOT NULL, dated TEXT NOT NULL, usd REAL NOT NULL, PRIMARY KEY (source,session,id));
-          CREATE TABLE IF NOT EXISTS usage_workspace (source TEXT NOT NULL, session TEXT NOT NULL, workspace TEXT NOT NULL, PRIMARY KEY (source,session,workspace));
-          CREATE INDEX IF NOT EXISTS usage_workspace_workspace ON usage_workspace(workspace,source,session);
-        `);
-        const cursorCols = db.prepare("PRAGMA table_info(acp_cursor)").all();
-        if (!cursorCols.some((c) => c.name === "generation")) {
-          db.exec("ALTER TABLE acp_cursor ADD COLUMN generation INTEGER NOT NULL DEFAULT 0;");
-        }
-        const hasDecoder = db
-          .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='acp_cursor_decoder'")
-          .get();
-        if (hasDecoder) {
-          db.exec(`
-            UPDATE acp_cursor
-            SET generation = COALESCE(
-              (SELECT d.generation FROM acp_cursor_decoder d
-               WHERE d.session = acp_cursor.session AND d.idx = acp_cursor.idx),
-              0
-            );
-            DROP TABLE acp_cursor_decoder;
-          `);
-        }
-        db.exec(`
-          DROP TABLE IF EXISTS journey;
-          CREATE TABLE observations_v4 ${OBSERVATIONS_SCHEMA};
-          WITH src AS MATERIALIZED (
-            SELECT rowid, source, session, id, CASE WHEN json_valid(fact) THEN jsonb(fact) END AS f
-            FROM observations
-            WHERE source IS NOT NULL AND session IS NOT NULL AND id IS NOT NULL
-          )
-          INSERT INTO observations_v4 (
-            source, session, id, unit, timestamp, model, channel,
-            input, cache_read, cache_write, output,
-            price_kind, price_usd, price_as_of,
-            workspace_id, pi_session_id, pi_message_key, turn_id, tool_calls
-          )
-          SELECT
-            source,
-            session,
-            id,
-            CASE WHEN json_type(f,'$.unit')='text' THEN json_extract(f,'$.unit') ELSE '' END,
-            CASE WHEN json_type(f,'$.timestamp') IN ('integer','real') THEN json_extract(f,'$.timestamp') END,
-            CASE WHEN json_type(f,'$.model')='text' THEN json_extract(f,'$.model') END,
-            CASE WHEN json_type(f,'$.channel')='text' THEN json_extract(f,'$.channel') END,
-            CASE WHEN json_type(f,'$.input')='integer' THEN json_extract(f,'$.input') ELSE 0 END,
-            CASE WHEN json_type(f,'$.cacheRead')='integer' THEN json_extract(f,'$.cacheRead') ELSE 0 END,
-            CASE WHEN json_type(f,'$.cacheWrite')='integer' THEN json_extract(f,'$.cacheWrite') ELSE 0 END,
-            CASE WHEN json_type(f,'$.output')='integer' THEN json_extract(f,'$.output') ELSE 0 END,
-            CASE WHEN json_type(f,'$.price.kind')='text' THEN json_extract(f,'$.price.kind') ELSE 'unpriced' END,
-            CASE WHEN json_type(f,'$.price.usd') IN ('integer','real') THEN json_extract(f,'$.price.usd') END,
-            CASE WHEN json_type(f,'$.price.asOf')='text' THEN json_extract(f,'$.price.asOf') END,
-            CASE WHEN json_type(f,'$.workspaceId')='text' THEN json_extract(f,'$.workspaceId') END,
-            CASE WHEN json_type(f,'$.piSessionId')='text' THEN json_extract(f,'$.piSessionId') END,
-            CASE WHEN json_type(f,'$.piMessageKey')='text' THEN json_extract(f,'$.piMessageKey') END,
-            CASE WHEN json_type(f,'$.turnId')='text' THEN json_extract(f,'$.turnId') END,
-            CASE WHEN json_type(f,'$.toolCalls')='array' THEN json_extract(f,'$.toolCalls') END
-          FROM src
-          ORDER BY rowid;
-          DROP TABLE observations;
-          ALTER TABLE observations_v4 RENAME TO observations;
-          ${OBSERVATIONS_INDEXES}
-          PRAGMA user_version=${SCHEMA_VERSION};
-        `);
+      } else if (version !== SCHEMA_VERSION) {
+        throw unsupportedSchemaError(version);
       }
       db.exec("COMMIT");
     } catch (error) {
@@ -188,13 +110,7 @@ function migrate(db: DatabaseSync, migrateTimeoutMs: number, allowLegacyUpgrade:
       throw error;
     }
   } finally {
-    if (migrateTimeoutMs > 50) db.exec("PRAGMA busy_timeout=50");
-  }
-  if (rebuiltLegacy) {
-    // Reclaim freed v3 JSON blob pages when uncontended; skip cleanly if a reader holds a lock.
-    try {
-      db.exec("VACUUM");
-    } catch {}
+    if (initTimeoutMs > 50) db.exec("PRAGMA busy_timeout=50");
   }
 }
 export function insertObservation(
@@ -286,11 +202,8 @@ function insertLive(db: DatabaseSync, fact: UsageObservation) {
 }
 function storeLive(baseDir: string, fact: UsageObservation) {
   try {
-    // Keep live writes non-blocking: spool to pending files if an existing legacy DB needs upgrade.
-    withLedger(baseDir, (db) => insertLive(db, fact), {
-      migrateTimeoutMs: 50,
-      allowLegacyUpgrade: false,
-    });
+    // Keep live writes non-blocking: spool to pending files if the ledger is locked or unavailable.
+    withLedger(baseDir, (db) => insertLive(db, fact), { initTimeoutMs: 50 });
   } catch {
     try {
       const { root, usagePendingDir } = yaatLayout(baseDir);

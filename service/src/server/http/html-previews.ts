@@ -6,7 +6,7 @@ import {
   type HtmlPreviewSnapshot,
 } from "../../repo/html-preview";
 import { resolveProjectPath, type ProjectPaths } from "../../project/paths";
-import { json, readJson } from "./response";
+import { isSameOriginRequest, isUnsafeHttpMethod, json, readJson } from "./response";
 
 type HtmlPreviewMode = "static" | "interactive";
 
@@ -46,21 +46,6 @@ function decodeAssetPath(rawPath: string): string | null {
     decoded.push(d);
   }
   return decoded.join("/");
-}
-
-function isUiRequest(req: http.IncomingMessage): boolean {
-  const { origin, host, "sec-fetch-site": site } = req.headers;
-  if (req.headers["x-agent-team-ui"] !== "1" || (site && site !== "same-origin")) return false;
-  if (origin === undefined) return true;
-  try {
-    const parsed = new URL(origin);
-    if (parsed.origin !== origin || !["http:", "https:"].includes(parsed.protocol)) return false;
-    // TLS termination can rewrite Host on the upstream leg.
-    const forwarded = req.headers["x-forwarded-host"]?.toString().split(",")[0].trim();
-    return site === "same-origin" || parsed.host === host || parsed.host === forwarded;
-  } catch {
-    return false;
-  }
 }
 
 // The UI knows the public mount prefix, which a reverse proxy may strip.
@@ -121,7 +106,8 @@ export class HtmlPreviews {
   }
 
   handle(req: http.IncomingMessage, res: http.ServerResponse, pathname: string): void {
-    if (!isUiRequest(req)) return json(res, 403, { error: "Expected a same-origin UI request" });
+    if (isUnsafeHttpMethod(req.method) && !isSameOriginRequest(req))
+      return json(res, 403, { error: "Expected a same-origin UI request" });
     if (req.method === "POST" && pathname === "/api/html-previews") {
       void this.create(req, res).catch((err: unknown) => {
         if (err instanceof HtmlPreviewError) return json(res, err.status, { error: err.message });
@@ -140,9 +126,6 @@ export class HtmlPreviews {
   }
 
   private async create(req: http.IncomingMessage, res: http.ServerResponse) {
-    if (req.headers["content-type"]?.split(";", 1)[0].trim().toLowerCase() !== "application/json") {
-      return json(res, 415, { error: "Send JSON" });
-    }
     const body = await readJson(req, res, 32 * 1024);
     if (!body) return;
     const {

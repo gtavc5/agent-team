@@ -1,5 +1,5 @@
 import { statelessPiReplay } from "./pi-token-estimate";
-import { providerCapabilities } from "./acp/capabilities";
+import { bundledProvider, providerCapabilities } from "./acp/capabilities";
 import * as path from "node:path";
 import { readJson } from "../storage/atomic-write";
 import type { PiRpcClient, Payload } from "./pi-rpc";
@@ -18,6 +18,15 @@ const compact: CommandInfo = {
   description: "Compact conversation context",
   argumentHint: "[instructions]",
 };
+
+const hiddenExtensions = new Set([
+  "pi-subagents-bridge",
+  "prompt-workflow",
+  "quota",
+  "gemini-acp",
+  "antigravity-acp",
+  "yaat-reload",
+]);
 
 const levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
@@ -59,6 +68,13 @@ export class PiCatalog {
   levels?: string[];
   commands: CommandInfo[] = [];
 
+  get displayCommands() {
+    return this.commands.filter(
+      ({ source, name }) =>
+        source !== "extension" || (!name.startsWith("subagents-") && !hiddenExtensions.has(name)),
+    );
+  }
+
   load(models: Model[], commands: Commands, agentDir: string, catalogOnly?: boolean) {
     const native = commands.map((c) => {
       const { name, source, description = "" } = c;
@@ -81,7 +97,11 @@ export class PiCatalog {
     }
     this.replayModels = new Set(
       models
-        .filter(({ provider, api }) => statelessPiReplay(provider, api))
+        .filter(
+          ({ provider, api }) =>
+            statelessPiReplay(provider, api) ||
+            (provider === bundledProvider.id && api === bundledProvider.id),
+        )
         .map(({ provider, id }) => `${provider}/${id}`),
     );
     this.invalidateFilter();

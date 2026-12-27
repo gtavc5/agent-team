@@ -1,67 +1,83 @@
-import { cleanup, render } from "@testing-library/react";
 import { afterEach, expect, it } from "vitest";
 import { page, userEvent } from "vitest/browser";
-import { App } from "../../src/App";
-import { ServerClient } from "../../src/state/serverClient";
-import { initFrame, messagePage } from "../fakeSocket";
-import { agent, message, workspace } from "../helpers/fixtures";
-import { button, get } from "../helpers/appBrowserKit";
+import { initFrame } from "../fakeSocket";
+import { agent, systemStatusFixture, workspace } from "../helpers/fixtures";
+import {
+  button,
+  cleanupSocketApp,
+  get,
+  mountSocketApp,
+  socketReceiver,
+} from "../helpers/appBrowserKit";
 import { themedViewport } from "../helpers/browser";
 import "../../src/styles.css";
 
-afterEach(() => {
-  cleanup();
-  localStorage.clear();
-  delete document.documentElement.dataset.theme;
-});
+afterEach(cleanupSocketApp);
 
-it("edits a routing mention at the caret, parks marks and moves the whole draft into a new Aside", async () => {
+it("routes slash suggestions and Fast actions to the mentioned agent without sending the draft", async () => {
   await themedViewport(390, 844, "light");
-  const agents = [agent("a", { name: "Alpha" }), agent("b", { name: "Beta", isDefault: false })];
-  const main = workspace("main", { agents });
-  const client = new ServerClient({ mode: "replay" });
-  client.store.setConnected(true);
-  client.handleServerMessage(initFrame([main]));
-  client.handleServerMessage(
-    messagePage(main.id, [
-      message("anchor", { agentId: "a", content: "Explanation" }),
-      message("after", { agentId: "a", content: "Later\n".repeat(8), timestamp: 20 }),
-    ]),
+  const model = {
+    id: "gpt-6.3-astra[1m]",
+    label: "Astra",
+    backend: "codex",
+    fastTier: "priority",
+  } as const;
+  const main = workspace("main", {
+    agents: [
+      agent("a", { name: "Alpha", backend: "pi", effortLevels: ["off"] }),
+      agent("b", {
+        name: "Beta",
+        backend: "codex",
+        model: model.id,
+        isDefault: false,
+        effortLevels: ["low", "high"],
+      }),
+    ],
+  });
+  const { sock } = mountSocketApp(
+    main.id,
+    initFrame([main], {
+      globalFast: { source: "duration", until: Date.now() + 60000 },
+      models: [model],
+      globalCommands: ["fast", "goal", "effort"].map((name) => ({
+        name,
+        source: "panel",
+        argumentHint: "",
+        description: "",
+      })),
+    }),
   );
-  render(<App client={client} />);
-  const input = get<HTMLTextAreaElement>(".chat-input");
-  await page.getByRole("textbox").fill("这里，尾部 @other");
-  input.setSelectionRange(2, 2);
-  await userEvent.keyboard("@B");
-  await page.getByRole("option", { name: /Beta/ }).click();
-  expect(input.value).toBe("这里@Beta ，尾部 @other");
-  await button("Selection mode").click();
-  await expect.element(button("Box selection")).toBeVisible();
-  await page.getByText("Explanation", { exact: true }).click();
-  await button("Review selections (1)").click();
-  await button("To Beta").click();
-  await page
-    .getByRole("group", { name: "Recipient" })
-    .getByRole("button", { name: /Alpha/ })
-    .click();
-  expect(input.value).toBe("这里@Alpha ，尾部 @other");
-  await button("Exit selection mode").click();
-  await button("Edit selections").click();
-  await button("Review selections (1)").click();
-  await button("Move to").click();
-  await button("New Aside on this message").click();
-  await expect.element(button("Exit aside")).toBeVisible();
-  expect(input.value).toBe("这里@Alpha ，尾部 @other");
-  await expect.element(button("Edit selections")).toBeVisible();
-  await expect.element(button("Voice input")).toBeVisible();
-  await button("Edit selections").click();
-  await expect.element(button("Review selections (1)")).toBeVisible();
-  expect(get(".pick-btn-send .agent-avatar")).toBeNull();
-  await userEvent.keyboard("{Escape}");
-  await expect.element(button("Edit selections")).toBeVisible();
-  await expect.element(button("Exit aside")).toBeVisible();
-  await button("Exit aside").click();
-  expect(input.value).toBe("");
-  await expect.element(button("Edit selections")).not.toBeInTheDocument();
-  client.stop();
+  const input = page.getByRole("textbox");
+  expect(button(/^Fast ·/).query()).toBeNull();
+  await input.fill("@Beta /");
+  const menu = page.getByRole("listbox", { name: "Commands" });
+  expect(menu.element().textContent).toContain("Beta · Codex");
+  for (const name of ["/goal", "/effort", "/fast", "/compact"])
+    expect(menu.getByText(name, { exact: true }).element()).toBeTruthy();
+  expect(menu.element().textContent).not.toMatch(/instructions|reload/);
+  await menu.getByText("/compact").click();
+  expect(get<HTMLTextAreaElement>(".chat-input").value).toBe("@Beta /compact ");
+  await input.fill("/");
+  expect(menu.element().textContent).toContain("Alpha · Pi");
+  expect(menu.element().textContent).not.toMatch(/goal|effort|fast/);
+  expect(menu.element().textContent).toContain("[instructions]");
+  expect(menu.element().textContent).toContain("/reload");
+
+  socketReceiver(sock).receive({
+    type: "system_status",
+    ...systemStatusFixture,
+    globalFast: { source: "duration", until: Date.now() + 120000 },
+  });
+  await input.fill("@Beta /fast");
+  await userEvent.keyboard("{Enter}");
+  expect(sock.frames("send_message")).toHaveLength(0);
+  await button("Cancel").click();
+  await input.fill("@Beta unfinished draft");
+  await button(/^Fast ·/).click();
+  expect(sock.frames("send_message")).toHaveLength(0);
+  await button("Turn off for all sessions").click();
+  expect(sock.frames("send_message")).toMatchObject([
+    { workspaceId: main.id, target: "b", content: "/fast off" },
+  ]);
+  expect(get<HTMLTextAreaElement>(".chat-input").value).toBe("@Beta unfinished draft");
 });

@@ -36,7 +36,7 @@ export default defineConfig({
     host: process.env.YAAT_UI_HOST || "127.0.0.1",
     port: 5173,
     proxy: {
-      "^/ws(?:\\?|$)": { target: backend, ws: true },
+      "^/ws(?:/terminal)?(?:\\?|$)": { target: backend, ws: true },
       "^/api(?:/|$)": backend,
       "^/html-preview/": backend,
       "^/upload(?:\\?|$)": backend,

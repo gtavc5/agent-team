@@ -11,7 +11,8 @@ import { PanelSocket, type ToHost } from "./panel-socket";
 export type { PanelReadyReport } from "./panel-dispatch";
 
 export interface PanelSessionRegistration {
-  sessionKey: string;
+  agentId?: string;
+  compactIntent?: () => { inputId?: string; manual: boolean; pending?: string[] };
   dialogs?: QuestionDialogs;
   getToolset: () => PanelToolset | null;
   onTools?: (tools: string[]) => void;
@@ -25,7 +26,7 @@ type Route = PanelSessionRegistration & {
   abort: AbortController;
   bus: EventEmitter;
   peer?: PanelSocket;
-  ready?: PanelReadyReport;
+  ready?: { peer: PanelSocket; report: PanelReadyReport };
 };
 
 // Native Codex quota uses its own app-server RPC; reject `native-*` snapshots over the Pi bridge.
@@ -46,29 +47,30 @@ export class PanelBridge {
   }
 
   registerSession(options: PanelSessionRegistration): string {
-    if (this.closed || this.routes.has(options.sessionKey))
-      throw new Error("Cannot register panel generation");
+    if (this.closed) throw new Error("Cannot register panel generation");
     const token = randomBytes(32);
-    this.routes.set(options.sessionKey, {
+    const credential = token.toString("hex");
+    if (this.routes.has(credential)) throw new Error("Cannot register panel generation");
+    this.routes.set(credential, {
       ...options,
       token,
       version: 0,
       bus: new EventEmitter(),
       abort: new AbortController(),
     });
-    return token.toString("hex");
+    return credential;
   }
 
-  unregisterSession(key: string): void {
-    const route = this.routes.get(key);
-    this.routes.delete(key);
+  unregisterSession(token: string): void {
+    const route = this.routes.get(token);
+    this.routes.delete(token);
     route?.abort.abort(new Error("Panel generation revoked"));
     route?.peer?.close(true);
   }
 
   async close(): Promise<void> {
     this.closed = true;
-    for (const key of this.routes.keys()) this.unregisterSession(key);
+    for (const token of this.routes.keys()) this.unregisterSession(token);
     await this.address?.catch(() => undefined);
     if (!this.server.listening) return;
     const done = once(this.server.close(), "close");
@@ -76,26 +78,56 @@ export class PanelBridge {
     await done;
   }
 
-  private require(key: string): Route {
-    const route = this.routes.get(key);
-    if (!route) throw new Error(`Unknown panel session: ${key}`);
+  private require(token: string): Route {
+    const route = this.routes.get(token);
+    if (!route) throw new Error("Unknown panel session");
     return route;
   }
 
-  notifyToolsetChanged(key: string): void {
-    const route = this.require(key);
+  notifyToolsetChanged(token: string): void {
+    const route = this.require(token);
     route.version++;
     route.peer?.send(panelToolset(route.version, route.getToolset()));
   }
 
-  async waitForReady(key: string, ms: number): Promise<PanelReadyReport> {
-    const route = this.require(key);
+  async waitForReady(token: string, ms: number): Promise<PanelReadyReport> {
+    const route = this.require(token);
     const signal = AbortSignal.any([route.abort.signal, AbortSignal.timeout(ms)]);
-    return route.ready ?? ((await once(route.bus, "ready", { signal }))[0] as PanelReadyReport);
+    if (route.ready && route.ready.peer === route.peer) return route.ready.report;
+    return (await once(route.bus, "ready", { signal }))[0] as PanelReadyReport;
   }
 
-  async request(key: string, control: PanelRequest, ms = 3000): Promise<unknown> {
-    const { peer } = this.require(key);
+  async reload(token: string, ms: number, request: (instanceId: string) => Promise<void>) {
+    const route = this.require(token);
+    const previous = route.ready;
+    if (!previous?.report.instanceId || previous.peer !== route.peer)
+      throw Error("Pi reload is unavailable");
+    const signal = AbortSignal.any([route.abort.signal, AbortSignal.timeout(ms)]);
+    // A toolset update reannounces readiness; a transport reconnect even replaces
+    // the socket. Only a new extension instance on a new peer proves reload.
+    const replacement = async () => {
+      for (;;) {
+        await once(route.bus, "ready", { signal });
+        const next = route.ready;
+        if (
+          next?.report.instanceId &&
+          next.peer === route.peer &&
+          next.peer !== previous.peer &&
+          next.report.instanceId !== previous.report.instanceId
+        )
+          return next;
+      }
+    };
+    const [{ peer, report }] = await Promise.all([
+      replacement(),
+      request(previous.report.instanceId),
+    ]);
+    peer.signal.throwIfAborted();
+    return { report, signal: peer.signal };
+  }
+
+  async request(token: string, control: PanelRequest, ms = 3000): Promise<unknown> {
+    const { peer } = this.require(token);
     if (!peer) throw new Error("Panel connection unavailable");
     return peer.request(control, AbortSignal.timeout(ms));
   }
@@ -123,14 +155,19 @@ export class PanelBridge {
     peer.read<ToHost>(
       (op) => {
         if (!route) {
-          const target = op?.kind === "auth" && this.routes.get(op.key);
           if (
-            !target ||
+            op?.kind !== "auth" ||
             typeof op.token !== "string" ||
-            !/^[\da-f]{64}$/.test(op.token) ||
-            !timingSafeEqual(Buffer.from(op.token, "hex"), target.token)
+            !/^[\da-f]{64}$/.test(op.token)
           )
             return deny();
+          const presented = Buffer.from(op.token, "hex");
+          // Scan every route without early exit so auth timing does not leak matching credentials.
+          let target: Route | undefined;
+          for (const candidate of this.routes.values()) {
+            if (timingSafeEqual(presented, candidate.token)) target = candidate;
+          }
+          if (!target) return deny();
           clearTimeout(deadline);
           route = target;
           route.peer?.close();
@@ -138,7 +175,7 @@ export class PanelBridge {
           peer.send(panelToolset(route.version, route.getToolset()));
           if (route.ready) void route.onReconnect?.().catch(() => undefined);
         } else if (op.kind === "cancel") calls.get(op.id)?.abort();
-        else if (op.kind === "call" || op.kind === "steer") {
+        else if (op.kind === "call" || op.kind === "steer" || op.kind === "continuity") {
           if (typeof op.id !== "string" || !op.id || op.id.length > 128 || calls.has(op.id))
             return peer.close();
           const abort = new AbortController();
@@ -154,7 +191,7 @@ export class PanelBridge {
             })
             .finally(() => calls.delete(op.id));
         } else if (op.kind === "reply") peer.resolve(op);
-        else if (op.kind !== "auth") void this.notify(route, op).catch(() => undefined);
+        else if (op.kind !== "auth") void this.notify(route, peer, op).catch(() => undefined);
         else peer.close();
       },
       () => peer.close(!route),
@@ -163,9 +200,26 @@ export class PanelBridge {
 
   private async invoke(
     route: Route,
-    op: Extract<PanelOp, { kind: "call" | "steer" }>,
+    op: Extract<PanelOp, { kind: "call" | "steer" | "continuity" }>,
     signal: AbortSignal,
   ) {
+    if (op.kind === "continuity") {
+      const tools = route.getToolset();
+      const { inputId, manual, pending } = route.compactIntent?.() ?? { manual: false };
+      if (
+        route.agentId &&
+        tools?.continuity &&
+        Array.isArray(op.keys) &&
+        op.keys.length <= 2048 &&
+        op.keys.every((k) => typeof k === "string" && k.length < 80)
+      )
+        return {
+          ...(await tools.continuity(route.agentId, op.keys, op.task === true, inputId)),
+          manual,
+          pending,
+        };
+      return { activeWork: "", references: {}, manual, pending };
+    }
     if (op.kind === "steer") {
       const open = () => !signal.aborted && Date.now() < op.until;
       if (open()) await route.onOp?.({ kind: "steer", open });
@@ -178,10 +232,12 @@ export class PanelBridge {
 
   private async notify(
     route: Route,
+    peer: PanelSocket,
     op: Extract<PanelOp, { kind: "ready" | "quota" | "jobs_changed" }>,
   ) {
     if (op.kind === "ready") {
-      const ready = (route.ready = readySchema.parse(op.report));
+      const ready = readySchema.parse(op.report);
+      route.ready = { peer, report: ready };
       route.onTools?.(ready.ownerToolNames);
       route.bus.emit("ready", ready);
     } else if (op.kind === "quota")

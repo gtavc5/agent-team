@@ -9,7 +9,7 @@ import { recordTelemetry } from "../ui/telemetry";
 import { PHONE } from "../ui/viewportFacts";
 import { readSetting, writeSetting } from "../workspace/viewSettings";
 
-type PanelId = "agents" | "files" | "changes" | "stats" | "settings";
+type PanelId = "files" | "changes" | "stats" | "settings" | "verification";
 const WORKSPACE_ROOT: FileRef = { path: "." };
 
 // A panel width the user dragged to, saved; null for the automatic one.
@@ -43,8 +43,7 @@ export function useWorkspacePanels({
   activeWsIdRef.current = activeWsId;
   // The side panel open beside the chat: pinned (the chat makes room),
   // floating over it, or maximised over the chat area until it closes.
-  // Pinning persists, and so does a width once dragged; code needs more
-  // room than the lists, so the Files panel has its own.
+  // Pinning persists, and so does a width once dragged.
   const [openPanel, setOpenPanel] = useState<PanelId | null>(null);
   // Pinned unless chosen otherwise: floating over the chat, a panel cuts its
   // lines mid-word and covers Send (its width always leaves the chat room).
@@ -53,11 +52,26 @@ export function useWorkspacePanels({
   // shows its chat.
   const [maxFor, setMaxFor] = useState<string | null>(null);
   const panelMax = maxFor !== null && maxFor === activeWsId;
-  const [listWidth, setListWidth] = useSavedWidth("listPanelWidth");
   const [filesWidth, setFilesWidth] = useSavedWidth("filesPanelWidth");
   const [rawView, setRawView] = useState<{ wsId: string; request: RawViewRequest } | null>(null);
   useEffect(() => setRawView(null), [activeWsId]);
   const activeRawView = rawView?.wsId === activeWsId ? rawView.request : null;
+  const [previewLink, setPreviewLink] = useState<{ wsId: string; url: string }>();
+  useEffect(() => {
+    if (!activeWsId || boardProjectId) return;
+    const preview = (event: Event) => {
+      event.preventDefault();
+      setPreviewLink({ wsId: activeWsId, url: (event as CustomEvent<string>).detail });
+      setRawView(null);
+      setOpenPanel("verification");
+      setMaxFor(null);
+    };
+    window.addEventListener("yaat:preview", preview);
+    return () => window.removeEventListener("yaat:preview", preview);
+  }, [activeWsId, boardProjectId]);
+  useEffect(() => {
+    if (openPanel !== "verification" || previewLink?.wsId !== activeWsId) setPreviewLink(undefined);
+  }, [activeWsId, openPanel, previewLink]);
   const openRawView = useCallback((request: RawViewRequest) => {
     const wsId = activeWsIdRef.current;
     if (wsId) setRawView({ wsId, request });
@@ -116,7 +130,7 @@ export function useWorkspacePanels({
     setPanelPinned(!panelPinned);
   }, [panelPinned]);
   function panelItem(
-    id: Exclude<PanelId, "agents">,
+    id: Exclude<PanelId, "verification">,
     label: string,
     extra?: Pick<RailItem, "quiet">,
   ): RailItem {
@@ -154,6 +168,13 @@ export function useWorkspacePanels({
     panelItem("changes", tr("changes"), { quiet: true }),
     panelItem("stats", tr("sessionContext")),
     panelItem("settings", tr("settingsTitle")),
+    {
+      id: "verification",
+      label: "Verify",
+      icon: "globe",
+      active: !activeRawView && openPanel === "verification",
+      onClick: () => togglePanel("verification"),
+    },
   ];
   const fileScope = activeWsId ?? "";
   const files =
@@ -175,17 +196,13 @@ export function useWorkspacePanels({
     },
     [showFile],
   );
-  const panelChrome = {
+  const filesChrome = {
     pinned: panelPinned,
     maximized: panelMax,
     inert: !!activeRawView,
     onPin: togglePin,
     onMaximize: toggleMax,
     onClose: closePanel,
-  };
-  const listChrome = { ...panelChrome, width: listWidth, onWidth: setListWidth };
-  const filesChrome = {
-    ...panelChrome,
     kind: "wide" as const,
     flush: true,
     width: filesWidth,
@@ -200,8 +217,7 @@ export function useWorkspacePanels({
   }, [panelOpen]);
 
   const panelStyle = {
-    "--panel-target":
-      openPanel === "agents" ? panelWidth("list", listWidth) : panelWidth("wide", filesWidth),
+    "--panel-target": panelWidth("wide", filesWidth),
   } as CSSProperties;
   return {
     panelStyle,
@@ -210,7 +226,6 @@ export function useWorkspacePanels({
     activeRawView,
     openRawView,
     closeRawView,
-    togglePanel,
     openContext,
     hidePanel,
     hidePanelOnPhone,
@@ -221,7 +236,7 @@ export function useWorkspacePanels({
     showFile,
     keepFile,
     fileOpener,
-    listChrome,
     filesChrome,
+    previewLink: previewLink?.wsId === activeWsId ? previewLink : undefined,
   };
 }

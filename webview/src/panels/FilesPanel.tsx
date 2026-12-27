@@ -1,6 +1,7 @@
 import { SegmentedControl } from "../ui/SegmentedControl";
 import type { FileRoot } from "./fileRoots";
 import { useEffect, useState, useRef, type ReactNode } from "react";
+import { FileActions } from "./FileActions";
 import { CopyButton } from "../ui/CopyButton";
 import { DocumentReader, ReaderActions } from "../documents/DocumentReader";
 import { useDocumentNavigation } from "../documents/useDocumentNavigation";
@@ -14,6 +15,8 @@ import { PanelSpinner } from "./SidePanel";
 import { tPanel, usePanelT } from "../ui/i18n/panels";
 import { useFileJson, type FileResponse, type FileView } from "./fileJson";
 import { Icon } from "../ui/Icon";
+import { MediaPlayer } from "../media/MediaPlayer";
+import { playbackKind } from "../media/localMedia";
 import { CopyImageButton, ImagePreview, useImagePreview } from "./ImagePreview";
 import {
   ChangeCount,
@@ -181,7 +184,8 @@ export function FilesPanel({
   const rawUrl = (p: string) => workspaceRawUrl(wsId, p, ref.literalPath);
   const raw = rawUrl(path);
   const filename = path.split(/[\\/]/).pop() || path;
-  const image = useImagePreview(raw, !changesOn && view?.kind === "image" ? view.size : null);
+  const image = useImagePreview(!changesOn && view?.kind === "image" ? raw : undefined);
+  const media = view?.kind === "binary" && playbackKind(raw);
   const go = nav.navigate;
   const open = (p: string) => go({ path: p });
   // A note reads paths as the board does: notes/... in the project's notes,
@@ -257,7 +261,7 @@ export function FilesPanel({
             </button>
           )}
           <span className="clip fp-path" title={shown}>
-            <bdi>{changed ? changed.path : changesOnly ? (root?.label ?? top) : t("changesTitle")}</bdi>
+            <bdi>{changed ? changed.path : changesOnly ? (root?.label ?? top) : "Changes"}</bdi>
           </span>
           {changed && (
             <CopyButton
@@ -276,7 +280,7 @@ export function FilesPanel({
                 <ChangeCount {...changeTotals(list.files)} />
               )}
               <SegmentedControl
-                label={t("compareChanges")}
+                label="Compare changes"
                 value={mode}
                 options={[
                   { value: "branch", label: t("scopeBranch") },
@@ -297,7 +301,7 @@ export function FilesPanel({
                 open(shown);
               }}
             >
-              {t("open")}
+              Open
             </button>
           )}
           {!changesOnly && (
@@ -326,11 +330,10 @@ export function FilesPanel({
                       title={
                         value.base ? (
                           <>
-                            {t("changesAgainstPrefix")}
-                            <span className="changes-base">{value.base}</span>
+                            against <span className="changes-base">{value.base}</span>
                           </>
                         ) : (
-                          t("changesNotCommitted")
+                          "not committed"
                         )
                       }
                       open={setChanged}
@@ -345,7 +348,7 @@ export function FilesPanel({
                             key={scope}
                             scope={scope}
                             files={value[scope]}
-                            title={t(scope === "staged" ? "scopeStaged" : scope === "unstaged" ? "scopeUnstaged" : "scopeUntracked")}
+                            title={scope[0].toUpperCase() + scope.slice(1)}
                             open={(file) => setChanged({ ...file, scope })}
                             closed={folded}
                             toggle={fold}
@@ -353,10 +356,10 @@ export function FilesPanel({
                         ),
                     )
                   ) : (
-                    <div className="file-note">{t("noLocalChanges")}</div>
+                    <div className="file-note">No local changes</div>
                   )}
                   {value.truncated && (
-                    <div className="file-note">{t("changesTruncated")}</div>
+                    <div className="file-note">Only the first files are listed.</div>
                   )}
                 </>
               ))}
@@ -398,60 +401,62 @@ export function FilesPanel({
             <bdi>{shownPath(path, root, roots.length > 1)}</bdi>
           </span>
         </div>
-        <div className="fp-actions">
-          <ReaderActions nav={nav} path={view?.kind === "text" ? path : undefined} />
-          <div className="fp-group">
-            <CopyButton
-              className="fp-btn icon-btn"
-              source={path}
-              label={t("copyPathTitle")}
-              icon="copyPath"
-              text={() => path}
-            />
-          </div>
-        </div>
-        <div className="fp-actions">
-          {(view?.kind === "image" || canDownload) && (
+        <FileActions>
+          <div className="fp-actions">
+            <ReaderActions nav={nav} path={view?.kind === "text" ? path : undefined} />
             <div className="fp-group">
-              {view?.kind === "image" && <CopyImageButton key={raw} raw={raw} preview={image} />}
-              {canDownload && (
-                <>
-                  <a
-                    className="fp-btn icon-btn"
-                    href={raw + "&download=1"}
-                    download={filename}
-                    title={t("downloadFile")}
-                    aria-label={t("downloadFile")}
-                  >
-                    <Icon name="download" />
-                  </a>
-                  <a
-                    className="fp-btn icon-btn"
-                    href={raw}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    title={t("rawFileTitle")}
-                    aria-label={t("rawFile")}
-                  >
-                    <Icon name="external" />
-                  </a>
-                </>
-              )}
+              <CopyButton
+                className="fp-btn icon-btn"
+                source={path}
+                label={t("copyPathTitle")}
+                icon="copyPath"
+                text={() => path}
+              />
             </div>
-          )}
-          <div className="fp-group">
-            <button
-              type="button"
-              className="fp-btn icon-btn fp-toggle"
-              title={t("changesAgainstBaseTitle")}
-              aria-label={t("changesAgainstBaseTitle")}
-              aria-pressed="false"
-              onClick={() => switchMode("branch")}
-            >
-              <Icon name="changes" />
-            </button>
           </div>
-        </div>
+          <div className="fp-actions">
+            {(view?.kind === "image" || canDownload) && (
+              <div className="fp-group">
+                {view?.kind === "image" && <CopyImageButton key={raw} raw={raw} preview={image} />}
+                {canDownload && (
+                  <>
+                    <a
+                      className="fp-btn icon-btn"
+                      href={raw + "&download=1"}
+                      download={filename}
+                      title={t("downloadFile")}
+                      aria-label={t("downloadFile")}
+                    >
+                      <Icon name="download" />
+                    </a>
+                    <a
+                      className="fp-btn icon-btn"
+                      href={raw}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      title={t("rawFileTitle")}
+                      aria-label={t("rawFile")}
+                    >
+                      <Icon name="external" />
+                    </a>
+                  </>
+                )}
+              </div>
+            )}
+            <div className="fp-group">
+              <button
+                type="button"
+                className="fp-btn icon-btn fp-toggle"
+                title={t("changesAgainstBaseTitle")}
+                aria-label={t("changesAgainstBaseTitle")}
+                aria-pressed="false"
+                onClick={() => switchMode("branch")}
+              >
+                <Icon name="changes" />
+              </button>
+            </div>
+          </div>
+        </FileActions>
       </div>
       <div className="fp-body">
         {"loading" in load && <PanelSpinner label={t("loadingFile")} />}
@@ -477,13 +482,17 @@ export function FilesPanel({
           </div>
         )}
         {view?.kind === "image" && <ImagePreview preview={image} alt={path} />}
-        {view?.kind === "binary" && (
-          <div className="file-note">
-            {t("binaryFilePrefix", { size: formatSize(view.size) })}
-            <a href={raw} target="_blank" rel="noopener noreferrer">
-              {t("openRawLink")}
-            </a>
-          </div>
+        {media ? (
+          <MediaPlayer key={raw} kind={media} src={raw} name={filename} />
+        ) : (
+          view?.kind === "binary" && (
+            <div className="file-note">
+              {t("binaryFilePrefix", { size: formatSize(view.size) })}
+              <a href={raw} target="_blank" rel="noopener noreferrer">
+                {t("openRawLink")}
+              </a>
+            </div>
+          )
         )}
       </div>
     </div>

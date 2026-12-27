@@ -1,5 +1,10 @@
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+
+export function previewId(root: string): string {
+  return createHash("sha256").update(root).digest("hex").slice(0, 8);
+}
 
 export interface UiRelease {
   buildId: string;

@@ -58,18 +58,24 @@ class PendingRegistry<T> {
 
 export class SendTracker {
   private next = 0;
-  private readonly pending = new PendingRegistry<(outcome: SendOutcome) => void>();
+  private readonly pending = new PendingRegistry<
+    (outcome: SendOutcome, conversational?: boolean) => void
+  >();
 
   nextId(): string {
     return String(++this.next);
   }
 
-  track(requestId: string, onDone: (outcome: SendOutcome) => void, timeoutMs = 120_000): void {
+  track(
+    requestId: string,
+    onDone: (outcome: SendOutcome, conversational?: boolean) => void,
+    timeoutMs = 120_000,
+  ): void {
     this.pending.register(requestId, onDone, timeoutMs, (finish) => finish("unknown"));
   }
 
-  accept(requestId: string): void {
-    this.pending.take(requestId)?.("accepted");
+  accept(requestId: string, conversational?: boolean): void {
+    this.pending.take(requestId)?.("accepted", conversational);
   }
 
   reject(requestId: string): void {

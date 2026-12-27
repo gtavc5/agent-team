@@ -46,7 +46,7 @@ For copy-paste install commands and quick symptom fixes, start with the [Operato
 
 YAAT runs the official `agy acp` CLI directly. If `agy` is absent or too old, other providers stay unaffected.
 
-1. **Put `agy` 1.5.30+ on the service's `PATH`** (note: background services do not load your interactive shell's `PATH`). Check `agy --version` as the service user. On Windows, install native `agy.exe` (not a `.cmd` wrapper). Remove any legacy `[pi.acp].binary` line from `config.toml`.
+1. **Put `agy` 1.6.4+ on the service's `PATH`** (note: background services do not load your interactive shell's `PATH`). Check `agy --version` as the service user. On Windows, install native `agy.exe` (not a `.cmd` wrapper). Remove any legacy `[pi.acp].binary` line from `config.toml`.
 2. **Authenticate as the service user:** run `agy login` (Google OAuth) or set `GEMINI_API_KEY` in the service environment. After changing the host `agy` login, start a fresh ACP session.
 3. **Verify:** run `./scripts/yaat-service.sh doctor`, check `agy usage --json` (for OAuth quota), and open a fresh `antigravity-acp` session. Restart the service after editing `[pi.acp]` in `config.toml`.
 

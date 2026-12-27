@@ -9,7 +9,6 @@ import type {
 import { yaatLayout } from "../storage/layout";
 import { resolveScratchParentOutsideRoot } from "../storage/regular";
 import { ContextNotFoundError, type ContextItemQuery, type ContextQuery } from "./context-request";
-import { ensureUsageMigrated } from "./service";
 import { UsageReadQueue } from "./read-queue";
 const bundle = join(__dirname, "context-worker.js");
 type ContextJobBase = { baseDir: string; liveContextWindows?: Record<string, number> };
@@ -102,10 +101,7 @@ function run(job: ContextJob): Promise<ContextResult> {
 }
 const reads = new UsageReadQueue("Context reader busy");
 function queuedContextRead(job: ContextJob): Promise<ContextResult> {
-  return reads.read(async () => {
-    await ensureUsageMigrated(job.baseDir).catch(() => {});
-    return run(job);
-  });
+  return reads.read(() => run(job));
 }
 export function sessionContextView(
   baseDir: string,

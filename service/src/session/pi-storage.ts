@@ -1,4 +1,4 @@
-import { diskSpelling, relativeUnder } from "../storage/path-identity";
+import { diskSpelling, relativeUnder, sameStatIdentity } from "../storage/path-identity";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -41,7 +41,12 @@ export type NativeSession = { file: string; id: string };
 
 // Read physical line 1 only. Keep any body bytes from the last read for callers
 // that need evidence, so ownership and body come from the same descriptor.
-function readHeader(fd: number, id: string, cwd: string): Buffer {
+function readHeader(
+  fd: number,
+  id: string,
+  cwd: string,
+  visit?: (header: SessionHeader) => void,
+): Buffer {
   const prefix = Buffer.allocUnsafe(64 * 1024 + 1); // Allow a newline after the last header byte.
   for (let length = 0; length < prefix.length;) {
     const count = fs.readSync(fd, prefix, length, Math.min(4096, prefix.length - length), null);
@@ -57,11 +62,43 @@ function readHeader(fd: number, id: string, cwd: string): Buffer {
         fs.realpathSync.native(header.cwd) !== fs.realpathSync.native(cwd)
       )
         throw new Error("Pi session header does not match this workspace");
+      visit?.(header);
       return prefix.subarray(end + 1, length + count);
     }
     length += count;
   }
   throw new Error("Pi session header exceeds 64 KiB");
+}
+
+// The usage importer checkpoints by inode. Stage a replacement rather than
+// shifting its cursor by editing the header in place. Never parse the body.
+export function stagePiCwd(
+  { file, id }: NativeSession,
+  cwd: string,
+  destination: string,
+  temp: string,
+): void {
+  readRegular(file, (source) => {
+    const target = fs.openSync(temp, "wx", PRIVATE_FILE_MODE);
+    try {
+      const tail = readHeader(source, id, cwd, (header) => {
+        const line = JSON.stringify({ ...header, cwd: diskSpelling(destination) }) + "\n";
+        if (Buffer.byteLength(line) > 64 * 1024)
+          throw new Error("Pi session header exceeds 64 KiB");
+        fs.writeFileSync(target, line);
+      });
+      fs.writeFileSync(target, tail);
+      const buffer = Buffer.allocUnsafe(256 * 1024);
+      for (;;) {
+        const bytes = fs.readSync(source, buffer);
+        if (!bytes) break;
+        fs.writeFileSync(target, buffer.subarray(0, bytes));
+      }
+      fs.fsyncSync(target);
+    } finally {
+      fs.closeSync(target);
+    }
+  });
 }
 
 export function verifySessionHeader({ file, id }: NativeSession, cwd: string): void {
@@ -182,11 +219,7 @@ export function readChildSession(
     // Re-verify dev/ino and realpath on the open fd to close symlink/hardlink swap races.
     readRegular(expected, (fd, size) => {
       const stat = fs.fstatSync(fd, { bigint: true });
-      if (
-        stat.ino === before.ino &&
-        stat.dev === before.dev &&
-        fs.realpathSync.native(expected) === expected
-      )
+      if (sameStatIdentity(stat, before) && fs.realpathSync.native(expected) === expected)
         read(fd, size, stat);
     });
   });

@@ -22,7 +22,7 @@ import { applyNonInteractiveGitEnv } from "./git-env";
 import { applyBrowserBridgeEnv } from "./browser-env";
 import { PI_CAPABILITIES, type BoundarySteer, type SessionEventMeta } from "./handle";
 import { HostSessionBase } from "./session-base";
-import { PanelBridge } from "./panel-bridge";
+import { PanelBridge, type PanelReadyReport } from "./panel-bridge";
 import { PiProviderAdapter, type PiFailure, type NativeTool } from "./acp/adapter";
 import { DEFAULT_IDLE_RETIRE_SECONDS, DEFAULT_PI_SUBAGENTS_DELEGATION } from "../config/config";
 import type {
@@ -72,8 +72,9 @@ const rejected = (error: string, retryable?: boolean): host.SendReceipt =>
 
 type Engine = {
   rpc: PiRpcClient;
-  key: string;
   token: string;
+  agentDir: string;
+  managedRoot?: string;
   acpBoundarySteer: boolean;
   acpTarget?: AcpProcessTarget;
   applying?: Promise<void>;
@@ -96,7 +97,7 @@ function readOnlyToolset(tools: PanelToolset | null): PanelToolset {
     : base.includes(READ_ONLY_ADVISOR_INSTRUCTIONS)
       ? base
       : `${READ_ONLY_ADVISOR_INSTRUCTIONS}\n\n${base}`;
-  return { tools: filtered, instructions };
+  return { tools: filtered, instructions, continuity: tools?.continuity };
 }
 
 const MEDIA_WARN_BYTES = 20 * 1024 * 1024;
@@ -106,6 +107,10 @@ const MEDIA_EXT = new Set(
     " ",
   ),
 );
+
+function pendingText({ text, panelContext }: host.PromptEnvelope) {
+  return panelContext === undefined ? [text] : [text, panelContext];
+}
 
 class Turn {
   readonly id = randomUUID();
@@ -175,6 +180,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
   private isolationFailed = false;
   private routed = false;
   private routing = false;
+  private reloading = false;
   private stopping?: Promise<boolean>;
   private resetting?: Promise<void>;
 
@@ -275,7 +281,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
       async (method, params) => {
         const engine = this.engine;
         if (!engine) throw new Error("Panel connection unavailable");
-        return this.bridge.request(engine.key, { kind: "subagents", method, params });
+        return this.bridge.request(engine.token, { kind: "subagents", method, params });
       },
       targets,
       () => this.file ?? this.sessionId,
@@ -308,7 +314,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
   }
 
   get isRunning() {
-    return !!(this.turn || this.opening);
+    return !!(this.turn || this.opening || this.reloading);
   }
 
   get isCompacting() {
@@ -529,7 +535,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
       return this.catalog.levels;
   }
 
-  getCommands = () => this.catalog.commands;
+  getCommands = () => this.catalog.displayCommands;
 
   getContextUsage() {
     return Promise.resolve(this.formatContextUsage(this.context, this.catalog.applied));
@@ -539,7 +545,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
 
   setPanelTools(tools: PanelToolset | null) {
     this.tools = this.config.readOnly ? readOnlyToolset(tools) : tools;
-    if (this.engine) this.bridge.notifyToolsetChanged(this.engine.key);
+    if (this.engine) this.bridge.notifyToolsetChanged(this.engine.token);
   }
 
   setPiConfig = (config: Partial<host.SessionConfig>) => {
@@ -560,6 +566,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
     if (
       this.life.phase === "ready" &&
       !this.opening &&
+      !this.reloading &&
       !this.routing &&
       !this.idleRetirement &&
       !this.life.engine.rpc.stdinEnded
@@ -712,14 +719,29 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
 
     const { port } = await this.bridge.listen();
     if (generation !== this.generation) throw new Error("Pi startup cancelled");
-    const key = randomUUID();
     const children = this.children;
     const current = () => generation === this.generation && children === this.children;
     const reconcile = async () => {
       if (current()) await children.recover(this.file ?? this.sessionId, !!this.childRoot);
     };
     const token = this.bridge.registerSession({
-      sessionKey: key,
+      agentId: c.agentId,
+      compactIntent: () => ({
+        inputId: this.turn?.envelope?.inputId,
+        // The panel socket can beat compaction_start on stdout. The fenced
+        // command already identifies its origin before either channel replies.
+        manual:
+          this.life.phase === "compacting" &&
+          !!this.turn?.attempt &&
+          this.turn.envelope?.trigger === "user" &&
+          !this.turn.envelope.recovery &&
+          !this.turn.envelope.reportId &&
+          !this.stopping,
+        pending:
+          this.life.phase === "precompacting" && this.turn?.envelope
+            ? pendingText(this.turn.envelope)
+            : undefined,
+      }),
       dialogs: this.questions,
       getToolset: () => (c.readOnly ? readOnlyToolset(this.tools) : this.tools),
       onTools: (names) => {
@@ -742,7 +764,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
     let shutdown: Promise<void> | undefined;
     // Closing can race either the panel handshake or a later catalog RPC.
     const cancel = () => {
-      this.bridge.unregisterSession(key);
+      this.bridge.unregisterSession(token);
       return (shutdown ??= rpc?.shutdown() ?? Promise.resolve());
     };
     try {
@@ -754,7 +776,6 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
         ...process.env,
         ...options.env,
         PI_CODING_AGENT_DIR: agentDir,
-        YAAT_PANEL_KEY: key,
         YAAT_PANEL_TOKEN: token,
         YAAT_PANEL_PORT: String(port),
         ...(this.childRoot
@@ -771,6 +792,8 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
         delete env.YAAT_PI_SUBAGENTS_DELEGATION;
         delete env.YAAT_PI_SUBAGENTS_WORKFLOW_SCRIPTS_DISABLED;
       }
+      // Do not inherit a retired parent-session panel key into newly spawned children.
+      delete env.YAAT_PANEL_KEY;
       if (c.readOnly) env.YAAT_READ_ONLY = "1";
       else delete env.YAAT_READ_ONLY;
       // Strip parent-session markers when YAAT itself runs inside a host Pi or subagent.
@@ -835,7 +858,14 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
       const { rpcFactory } = options;
       const spawnOptions = { binary, cwd, env, args };
       rpc = rpcFactory ? rpcFactory(spawnOptions) : PiRpcClient.spawn(spawnOptions);
-      const engine: Engine = { rpc, key, token, acpBoundarySteer, acpTarget };
+      const engine: Engine = {
+        rpc,
+        token,
+        agentDir,
+        managedRoot: home && layout.root,
+        acpBoundarySteer,
+        acpTarget,
+      };
       if (this.life.phase === "starting") this.life.cancel = cancel;
 
       // Pi creates the session JSONL file lazily on the first persisted message; harden it once it appears.
@@ -860,42 +890,11 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
           void this.close(error.message).catch((closeError: unknown) => {
             console.warn("[pi] process close cleanup failed:", closeError);
           });
-        else this.bridge.unregisterSession(key);
+        else this.bridge.unregisterSession(token);
       });
 
-      const timeoutMs = options.readyTimeoutMs ?? 15_000;
-      const query = <C extends Command>(command: C) =>
-        engine.rpc.call(command, undefined, { timeoutMs });
-      const [state, ready, { models }, { commands }, levels] = await Promise.all([
-        query("get_state"),
-        this.bridge.waitForReady(key, timeoutMs),
-        query("get_available_models"),
-        query("get_commands"),
-        query("get_available_thinking_levels").catch(() => undefined),
-      ]);
-
-      if (generation !== this.generation || state.sessionId !== id)
-        throw new Error("Pi startup identity mismatch");
-      if (this.file && (!state.sessionFile || !samePathOrId(this.file, state.sessionFile)))
-        throw new Error("Pi resumed a different session file");
-      if (this.childRoot && (!ready.subagentsSessionId || !ready.requiredExtensionsRegistered))
-        throw new Error("Pi subagent RPC unavailable");
-
-      this.file = state.sessionFile ?? null;
-      if (this.file && fs.existsSync(this.file)) this.fileMaterialized = true;
-      this.catalog.effort = state.thinkingLevel;
-      this.catalog.levels = levels?.levels;
-      this.catalog.applied = state.model && `${state.model.provider}/${state.model.id}`;
-      this.catalog.load(models, commands, agentDir, options.catalogOnly);
-      if (!this.routed && (!c.model || this.catalog.applied === c.model)) this.catalog.validate();
-      if (!this.routed && !options.catalogOnly) {
-        // A resumed (e.g. aside-forked) session reports the thinking level its
-        // history parked at; apply this agent's configured model/effort now so
-        // the first send does not silently run at the parent's effort.
-        await this.catalog.apply(rpc, undefined, () => generation === this.generation);
-        if (generation !== this.generation) throw new Error("Pi startup identity mismatch");
-      }
-
+      await this.loadCatalog(engine, generation);
+      if (generation !== this.generation) throw new Error("Pi startup identity mismatch");
       if (!resuming) engine.replayModel = this.catalog.applied;
       this.set({ phase: "ready", engine });
       if (!options.catalogOnly)
@@ -903,7 +902,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
           mode: resuming ? "resume" : "cold",
           startupMs: performance.now() - startedAt,
         });
-      this.emit("commands", this.catalog.commands);
+      this.emit("commands", this.getCommands());
       this.emit("thinking_levels");
       if (this.childRoot || this.children.targets.length)
         void reconcile().finally(() => this.refreshIdleState());
@@ -911,6 +910,138 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
       await cancel();
       if (generation === this.generation) this.provider.dispose();
       throw e;
+    }
+  }
+
+  private async loadCatalog(engine: Engine, generation: number, replacement?: PanelReadyReport) {
+    const c = this.config,
+      options = this.options;
+    const timeoutMs = options.readyTimeoutMs ?? 15_000;
+    const query = <C extends Command>(command: C) =>
+      engine.rpc.call(command, undefined, { timeoutMs });
+    const [state, ready, { models }, { commands }, levels] = await Promise.all([
+      query("get_state"),
+      replacement ?? this.bridge.waitForReady(engine.token, timeoutMs),
+      query("get_available_models"),
+      query("get_commands"),
+      query("get_available_thinking_levels").catch((error: unknown) => {
+        if (replacement) throw error;
+        return undefined;
+      }),
+    ]);
+
+    if (generation !== this.generation || state.sessionId !== this.sessionId)
+      throw new Error("Pi startup identity mismatch");
+    if (this.file && (!state.sessionFile || !samePathOrId(this.file, state.sessionFile)))
+      throw new Error("Pi resumed a different session file");
+    if (this.childRoot) {
+      const childId = ready.subagentsSessionId;
+      if (!childId || !ready.requiredExtensionsRegistered)
+        throw Error("Pi subagent RPC unavailable");
+      if (
+        replacement &&
+        childId !== state.sessionId &&
+        (!state.sessionFile || !samePathOrId(state.sessionFile, childId))
+      )
+        throw Error("Pi reloaded a different subagent session");
+    }
+    if (replacement && (state.isStreaming || state.isCompacting || state.pendingMessageCount))
+      throw Error("Pi did not reload the idle session");
+
+    this.file = state.sessionFile ?? null;
+    if (this.file && fs.existsSync(this.file)) this.fileMaterialized = true;
+    this.catalog.effort = state.thinkingLevel;
+    this.catalog.levels = levels?.levels;
+    this.catalog.applied = state.model && `${state.model.provider}/${state.model.id}`;
+    this.catalog.load(models, commands, engine.agentDir, options.catalogOnly);
+    if (!this.routed && (!c.model || this.catalog.applied === c.model)) this.catalog.validate();
+    if (!this.routed && !options.catalogOnly) {
+      // A resumed (e.g. aside-forked) session reports the thinking level its
+      // history parked at; apply this agent's configured model/effort now so
+      // the first send does not silently run at the parent's effort.
+      await this.catalog.apply(engine.rpc, undefined, () => generation === this.generation);
+    }
+  }
+
+  async reload(): Promise<void> {
+    const requireIdle = () => {
+      if (
+        this.disposed ||
+        this.dispatchBlocked ||
+        this.stopping ||
+        this.resetting ||
+        this.turn ||
+        this.children.targets.length ||
+        this.backgroundTaskList.length ||
+        this.pendingUiDialogs.length
+      )
+        throw Error("Pi reload requires an idle session with no active subagents");
+    };
+    requireIdle();
+    if (this.deployBusy) throw Error("Pi reload requires an idle session");
+
+    // Reserve dispatch before cold startup, without creating a Turn or a delivery receipt.
+    this.reloading = true;
+    this.syncRunState();
+    try {
+      const warm = this.engine;
+      await this.ensureStarted();
+      const engine = this.engine;
+      if (
+        !engine ||
+        !this.catalog.commands.some(
+          ({ name, source }) => source === "extension" && name === "yaat-reload",
+        )
+      )
+        throw Error("Pi reload is unavailable");
+      const check = () => {
+        if (this.engine !== engine || this.life.phase !== "ready")
+          throw Error("Pi reload cancelled");
+        requireIdle();
+      };
+      check();
+      if (this.childRoot) {
+        // Recovery reconciles known run IDs only. A cold panel can have no saved
+        // targets while the native session still owns running or queued children.
+        const status = await this.bridge.request(engine.token, {
+          kind: "subagents",
+          method: "status",
+        });
+        const runs = obj(obj(status).asyncSnapshot).runs;
+        if (!Array.isArray(runs)) throw Error("Unable to verify Pi subagent status");
+        if (rows(runs).some(({ state }) => state === "running" || state === "queued"))
+          throw Error("Pi reload requires an idle session with no active subagents");
+        check();
+      }
+      if (warm === engine && engine.managedRoot)
+        prepareControlledPiAgentHome(this.config, engine.managedRoot);
+      const timeoutMs = this.options.readyTimeoutMs ?? 15_000;
+      try {
+        const { report, signal } = await this.bridge.reload(
+          engine.token,
+          timeoutMs,
+          async (instanceId) => {
+            const receipt = await engine.rpc.input("prompt", `/yaat-reload ${instanceId}`, {
+              timeoutMs,
+              onBeforeWrite: check,
+            });
+            if (receipt?.disposition !== "handled") throw Error("Pi did not handle reload");
+          },
+        );
+        check();
+        await this.loadCatalog(engine, this.generation, report);
+        signal.throwIfAborted();
+        check();
+        this.emit("commands", this.getCommands());
+        this.emit("thinking_levels");
+      } catch (error) {
+        // Never dispatch against an unverified or partially replaced extension runner.
+        if (this.engine === engine) await this.close("Pi reload failed");
+        throw error;
+      }
+    } finally {
+      this.reloading = false;
+      this.syncRunState();
     }
   }
 
@@ -957,6 +1088,18 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
         throw new Error("Pi is already processing a turn");
 
       if (!compact) await this.precompactReplay(engine, turn, envelope);
+      else if (
+        this.catalog.applied &&
+        this.catalog.replaysContext(this.catalog.applied) &&
+        this.catalog.find()?.provider === bundledProvider.id
+      ) {
+        // An older checkpoint may itself be the leaf Pi refuses to compact.
+        await this.bridge.request(engine.token, {
+          kind: "replay_check",
+          target: this.catalog.applied,
+          pending: [],
+        });
+      }
       if (this.opening !== turn || this.engine !== engine || (this.turn && this.turn !== turn))
         throw new Error("Prompt dispatch cancelled");
       const wire = encodePrompt(envelope, engine.token);
@@ -1041,9 +1184,12 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
         throw new Error("Prompt dispatch cancelled");
     };
     const checkReplay = async () => {
-      const result = await this.bridge.request(engine.key, {
+      const result = await this.bridge.request(engine.token, {
         kind: "replay_check",
         target,
+        ...(this.catalog.find()?.provider === bundledProvider.id && {
+          pending: pendingText(envelope),
+        }),
       });
       current();
       if (typeof result !== "boolean") throw new Error("Pi replay estimation returned no result");
@@ -1219,13 +1365,15 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
       this.syncSteerTurn();
     }
     const history = () => compactionEntries(this.native, this.config.cwd);
+    const reason = this.life.phase === "precompacting" ? "pre-dispatch" : f.reason;
 
     if (f.type === "compaction_start") {
       const startedAt = Date.now();
       if (
         f.reason === "manual" &&
+        this.life.phase === "compacting" &&
         this.opening?.attempt &&
-        this.opening.envelope?.text.startsWith("/compact")
+        this.opening === turn
       ) {
         turn = this.opening;
         this.opening = undefined;
@@ -1245,7 +1393,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
       this.event({
         kind: "compact",
         phase: "started",
-        content: `Compacting context (${String(f.reason)})`,
+        content: `Compacting context (${String(reason)})`,
       });
       return;
     }
@@ -1254,7 +1402,12 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
       if (f.willRetry) this.provider.retry();
       const at = Date.now();
       const window = this.catalog.find()?.contextWindow;
-      const { event, marker } = completedCompaction(f, window, history, turn?.compactionFloor);
+      const { event, marker } = completedCompaction(
+        { ...f, reason },
+        window,
+        history,
+        turn?.compactionFloor,
+      );
       if (turn) {
         const durationMs =
           turn.compactionStartedAt === undefined
@@ -1852,7 +2005,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
     this.advanceGeneration();
     this.emit("extension_ui", { ...this.identity(), change: { kind: "reset" } });
     this.provider.dispose();
-    if (engine) this.bridge.unregisterSession(engine.key);
+    if (engine) this.bridge.unregisterSession(engine.token);
     const closed = starting
       ? this.cancelStartup(starting)
       : ((isolation ? engine?.rpc.isolateAcp(engine.acpTarget) : engine?.rpc.shutdown()) ??

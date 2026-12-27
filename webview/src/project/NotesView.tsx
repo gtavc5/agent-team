@@ -12,8 +12,11 @@ import { type DocumentNavigation } from "../documents/useDocumentNavigation";
 import type { ReaderTarget } from "../domain/documentTypes";
 import { WIN_DRIVE } from "../ui/fileRef";
 import { useFileJson, type FileView } from "../panels/fileJson";
+import { FileActions } from "../panels/FileActions";
 import { FileIcon } from "../panels/FileIcon";
 import { Icon } from "../ui/Icon";
+import { MediaPlayer } from "../media/MediaPlayer";
+import { playbackKind } from "../media/localMedia";
 import { CopyImageButton, ImagePreview, useImagePreview } from "../panels/ImagePreview";
 import { formatSize, utf8Length } from "../ui/format";
 import { tProject, useProjectT } from "../ui/i18n/project";
@@ -197,7 +200,8 @@ export function FilePreview({
   const result = useFileJson(fileUrl(project, file.path), nav.revision);
   const view = result && "value" in result ? result.value : null;
   const raw = fileUrl(project, file.path, true);
-  const image = useImagePreview(raw, view?.kind === "image" ? view.size : null);
+  const image = useImagePreview(view?.kind === "image" ? raw : undefined);
+  const media = view?.kind === "binary" && playbackKind(raw);
   const found = view?.ref;
   const resolveImage = (ref: string) =>
     fileUrl(project, refFrom(found ?? file.path.replace(/\\/g, "/"), ref), true);
@@ -230,21 +234,23 @@ export function FilePreview({
           <bdi>{file.path}</bdi>
         </span>
         <div className="fp-actions">
-          <ReaderActions nav={nav} path={view?.kind === "text" ? view.path : undefined} />
-          {view && view.kind !== "dir" && (
-            <div className="fp-group">
-              {view.kind === "image" && <CopyImageButton key={raw} raw={raw} preview={image} />}
-              <a
-                className="fp-btn icon-btn"
-                href={raw + "&download=1"}
-                download={name}
-                title={tr("downloadFile")}
-                aria-label={tr("downloadFile")}
-              >
-                <Icon name="download" />
-              </a>
-            </div>
-          )}
+          <FileActions>
+            <ReaderActions nav={nav} path={view?.kind === "text" ? view.path : undefined} />
+            {view && view.kind !== "dir" && (
+              <div className="fp-group">
+                {view.kind === "image" && <CopyImageButton key={raw} raw={raw} preview={image} />}
+                <a
+                  className="fp-btn icon-btn"
+                  href={raw + "&download=1"}
+                  download={name}
+                  title={tr("downloadFile")}
+                  aria-label={tr("downloadFile")}
+                >
+                  <Icon name="download" />
+                </a>
+              </div>
+            )}
+          </FileActions>
           <button
             type="button"
             className="fp-btn icon-btn bn-close"
@@ -301,6 +307,8 @@ export function FilePreview({
           </ProsePathContext.Provider>
         ) : view?.kind === "image" ? (
           <ImagePreview preview={image} alt={name} />
+        ) : media ? (
+          <MediaPlayer key={raw} kind={media} src={raw} name={name} />
         ) : (
           <div className="file-note">{tr("binaryFileNote")}</div>
         )}

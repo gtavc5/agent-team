@@ -12,6 +12,25 @@ async function appWindows() {
     );
   });
 }
+// Chromium's WindowClient.url can still be the initial navigation after
+// history.replaceState. Ask the focused document; a silent tab proves nothing.
+function displayedWorkspace(client) {
+  return new Promise((resolve) => {
+    const { port1, port2 } = new MessageChannel();
+    const finish = (id) => {
+      clearTimeout(timer);
+      port1.close();
+      resolve(id);
+    };
+    const timer = setTimeout(() => finish(null), 300);
+    port1.onmessage = (event) => finish(event.data);
+    try {
+      client.postMessage({ type: "yaat.focus-workspace" }, [port2]);
+    } catch {
+      finish(null);
+    }
+  });
+}
 self.addEventListener("activate", (event) => event.waitUntil(self.clients.claim()));
 self.addEventListener("push", (event) => {
   event.waitUntil(
@@ -28,15 +47,16 @@ self.addEventListener("push", (event) => {
         !["yourTurn", "failed", "reply", "test"].includes(notice.trigger)
       )
         return;
-      if (
-        notice.test !== true &&
-        (await appWindows()).some((c) => c.visibilityState === "visible" && c.focused)
-      )
-        return;
       const wsId = typeof notice.wsId === "string" ? notice.wsId : "";
+      if (notice.test !== true && wsId) {
+        const focused = (await appWindows()).filter(
+          (c) => c.visibilityState === "visible" && c.focused,
+        );
+        if ((await Promise.all(focused.map(displayedWorkspace))).includes(wsId)) return;
+      }
       let error;
       try {
-        await self.registration.showNotification("YAAT", {
+        await self.registration.showNotification(notice.title || root.hostname, {
           body: notice.body,
           tag: `yaat:${wsId}:${notice.trigger}`,
           data: { wsId },

@@ -1,16 +1,40 @@
+import { arrangeModelContext, projectVerifiedReferences } from "../../../shared/context-continuity";
+import { bodyDigest, verifiedProjection, type PiContinuity } from "./acp/capabilities";
 import {
   calculateContextTokens,
   convertToLlm,
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import { getCurrentSystemMessage } from "@earendil-works/pi-ai";
+import { getCurrentSystemMessage, getSystemMessageText } from "@earendil-works/pi-ai";
 import { replayTextTokens, statelessPiReplay } from "./pi-token-estimate";
+
+type Messages = Parameters<typeof convertToLlm>[0];
+
+export function projectStatelessContext(messages: Messages, live: PiContinuity) {
+  const { verifiedReferences, entryIds, activeWork } = verifiedProjection(messages, live);
+  const projected = projectVerifiedReferences(messages, {
+    references: verifiedReferences,
+    entryIds,
+    sha256: bodyDigest,
+  });
+  return arrangeModelContext(projected.messages, {
+    activeWork,
+    makeActiveWorkMessage: (content) => ({
+      role: "custom" as const,
+      customType: "yaat-current-work",
+      content,
+      display: false,
+      timestamp: 0,
+    }),
+  });
+}
 
 export function replayNeedsCompaction(
   model: ExtensionContext["model"],
   sessionManager: Pick<ExtensionContext["sessionManager"], "buildSessionProjection" | "getBranch">,
   modelRegistry: Pick<ExtensionContext["modelRegistry"], "find">,
   target: string,
+  live?: PiContinuity,
 ): boolean {
   if (!model || `${model.provider}/${model.id}` !== target)
     throw new Error("Pi model changed before replay estimation");
@@ -49,31 +73,36 @@ export function replayNeedsCompaction(
   // Pi clamps its request's output ceiling to the space remaining in context.
   const budget = model.contextWindow * 0.83;
   const currentSystem = getCurrentSystemMessage(projection.messages);
+  const projected = live ? projectStatelessContext(projection.messages, live) : projection.messages;
   const messages = convertToLlm([
-    ...projection.messages.filter(({ role }) => role !== "system"),
+    ...projected.filter(({ role }) => role !== "system"),
     ...(currentSystem ? [currentSystem] : []),
   ]);
   let estimate = 0;
   for (const message of messages) {
     estimate += 12;
-    const { content } = message;
-    if (typeof content === "string") estimate += replayTextTokens(content);
-    else
-      for (const block of content) {
-        if (block.type === "text") estimate += replayTextTokens(block.text);
-        else if (block.type === "image")
-          estimate += 1200; // Pi's native per-image estimate.
-        else if (block.type === "toolCall")
-          estimate += replayTextTokens(block.name + JSON.stringify(block.arguments));
-        else if (
-          block.type === "thinking" &&
-          message.role === "assistant" &&
-          message.provider === model.provider &&
-          message.model === model.id &&
-          message.api === model.api
-        )
-          estimate += replayTextTokens(block.thinking);
-      }
+    if (message.role === "system") {
+      estimate += replayTextTokens(getSystemMessageText(message));
+    } else {
+      const { content } = message;
+      if (typeof content === "string") estimate += replayTextTokens(content);
+      else
+        for (const block of content) {
+          if (block.type === "text") estimate += replayTextTokens(block.text);
+          else if (block.type === "image")
+            estimate += 1200; // Pi's native per-image estimate.
+          else if (block.type === "toolCall")
+            estimate += replayTextTokens(block.name + JSON.stringify(block.arguments));
+          else if (
+            block.type === "thinking" &&
+            message.role === "assistant" &&
+            message.provider === model.provider &&
+            message.model === model.id &&
+            message.api === model.api
+          )
+            estimate += replayTextTokens(block.thinking);
+        }
+    }
     if (estimate >= budget) {
       // A persisted checkpoint may still retain an oversized tail. The same
       // check protects both the current send and a later retry or cold resume.

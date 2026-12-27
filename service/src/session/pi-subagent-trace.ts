@@ -60,6 +60,10 @@ export class PiChildTrace {
   finalText?: string;
   lastTool?: string;
 
+  get toolUses() {
+    return this.calls.size || undefined;
+  }
+
   update(
     parent: string | null,
     data: Row,
@@ -69,7 +73,8 @@ export class PiChildTrace {
     this.changed = false;
     this.file = string(data.sessionFile) || this.file;
     this.context = childContext(this.context, context);
-    if (this.file && parent && this.context !== "fork") this.follow(parent, this.file);
+    if (this.file && parent && this.context !== "fork")
+      this.follow(parent, this.file, string(data.runId));
     if (!this.native) this.previews(data, terminal);
     return this.changed ? this.events.slice() : undefined;
   }
@@ -87,7 +92,7 @@ export class PiChildTrace {
     return events;
   }
 
-  private follow(parent: string, file: string) {
+  private follow(parent: string, file: string, runId?: string) {
     const cursor = this.cursor && samePathOrId(this.cursor.path, file) ? this.cursor : undefined;
     if (cursor && cursor.offset >= MAX_BYTES) return;
     readChildSession(parent, file, (fd, size, { dev, ino }) => {
@@ -123,9 +128,21 @@ export class PiChildTrace {
             };
             return;
           }
-          // Both fresh and forked sessions link their parent. Wait for resolved
-          // context before exposing linked history; retry this header on the next poll.
-          if (link != null && this.context !== "fresh") return;
+          // pi-subagents 0.91 workflow rows omit context. Its fresh writer owns
+          // <parent>/<child run>/run-N/session.jsonl. Forks use a separate
+          // forks directory, including under a configured run root.
+          if (link != null && this.context !== "fresh") {
+            const root = path.join(path.dirname(parent), path.basename(parent, ".jsonl"));
+            const parts = path.relative(root, file).split(path.sep);
+            if (
+              parts.length !== 3 ||
+              !runId ||
+              parts[0] !== runId ||
+              !/^run-\d+$/.test(parts[1]) ||
+              parts[2] !== "session.jsonl"
+            )
+              return;
+          }
           header = false;
           this.tokens = undefined;
           this.native = true;

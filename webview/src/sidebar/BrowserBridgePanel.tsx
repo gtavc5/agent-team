@@ -11,6 +11,8 @@ const STATE_META: Record<
   { label: string; icon: IconName; tone: "ok" | "warn" | "error" | "muted" }
 > = {
   connected: { label: "Connected", icon: "check", tone: "ok" },
+  waiting_for_approval: { label: "Waiting for approval", icon: "clock", tone: "warn" },
+  approval_denied: { label: "Approval denied", icon: "alert", tone: "warn" },
   waiting_for_chrome: { label: "Waiting for Chrome", icon: "alert", tone: "warn" },
   waiting_for_client: { label: "Waiting for client", icon: "clock", tone: "muted" },
   bind_failed: { label: "Bind failed", icon: "alert", tone: "error" },
@@ -53,7 +55,8 @@ export function BrowserBridgePanel({
     setLoading(true);
     setError(null);
     onLoadingChange(true);
-    void (async () => {
+    let timer: number;
+    async function poll() {
       try {
         const res = await fetch("api/browser-bridge/status", {
           signal: controller.signal,
@@ -73,10 +76,13 @@ export function BrowserBridgePanel({
         if (!controller.signal.aborted) {
           setLoading(false);
           onLoadingChange(false);
+          timer = window.setTimeout(() => void poll(), 2600);
         }
       }
-    })();
+    }
+    void poll();
     return () => {
+      window.clearTimeout(timer);
       controller.abort();
       onLoadingChange(false);
     };
@@ -124,6 +130,16 @@ export function BrowserBridgePanel({
         )}
       </div>
       <p className="browser-bridge-detail">{status.detail}</p>
+      {status.tabs && status.tabs.state !== "unavailable" && (
+        <p className="browser-bridge-next">
+          Tabs ·{" "}
+          {status.tabs.state === "connected"
+            ? "Connected"
+            : status.tabs.state === "reload_required"
+              ? "Reload required"
+              : "Optional · Not connected"}
+        </p>
+      )}
       {status.bindError && (
         <p className="browser-bridge-error tnum">
           {status.bindError.code ? `${status.bindError.code}: ` : ""}
@@ -131,10 +147,22 @@ export function BrowserBridgePanel({
         </p>
       )}
       {status.nextStep && <p className="browser-bridge-next">{status.nextStep}</p>}
+      {status.scriptPath && (
+        <div className="browser-bridge-actions">
+          <a
+            className="btn-ghost browser-bridge-download"
+            href={status.scriptPath}
+            download={status.scriptFilename ?? "yaat-browser-bridge.mjs"}
+          >
+            <Icon name="download" />
+            <span>Download script</span>
+          </a>
+        </div>
+      )}
       {status.connectCommand && (
         <div className="browser-bridge-command-block">
           <div className="browser-bridge-command-head">
-            <span>Foreground connect (Ctrl-C to stop)</span>
+            <span>Install &amp; start (Ctrl-C to stop)</span>
             <CopyButton
               label="Copy connect command"
               className="browser-bridge-copy"
@@ -145,18 +173,6 @@ export function BrowserBridgePanel({
           <pre className="browser-bridge-cmd">
             <code>{status.connectCommand}</code>
           </pre>
-        </div>
-      )}
-      {status.scriptPath && (
-        <div className="browser-bridge-actions">
-          <a
-            className="btn-ghost browser-bridge-download"
-            href={status.scriptPath}
-            download="browser-bridge.mjs"
-          >
-            <Icon name="download" />
-            <span>Download script</span>
-          </a>
         </div>
       )}
     </div>

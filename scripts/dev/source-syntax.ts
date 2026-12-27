@@ -1,6 +1,7 @@
 import { readFileSync, statSync } from "node:fs";
 import { dirname, extname, join, resolve } from "node:path";
 import { parseSync, Visitor, type ESTree } from "rolldown/utils";
+import { REPO_ROOT } from "./script-paths.mjs";
 
 export function parseSource(file: string, source: string) {
   const parsed = parseSync(file, source, { astType: "ts" });
@@ -50,12 +51,21 @@ function sourceCandidates(base: string): string[] {
   return isSource.test(base) ? [base] : sourceExts.map((suffix) => base + suffix);
 }
 
-// Only follow relative source files. Preserve the service guard's Node-style
-// preference for TypeScript (even directory entries) over JavaScript files.
-export function resolveSource(file: string, specifier: string): string | undefined {
-  if (!/^\.\.?(?:[/\\]|$)/.test(specifier)) return;
-  const base = resolve(dirname(file), specifier.replaceAll("\\", "/"));
-  const directoryOnly = /(?:^|[/\\])\.{1,2}$|[/\\]$/.test(specifier);
+// npm links both applications into node_modules. Resolve their package
+// names to this checkout so a bare workspace import follows the same rules
+// as a relative path, including in a worktree with shared dependencies.
+export function resolveSource(
+  file: string,
+  specifier: string,
+  repo = REPO_ROOT,
+): string | undefined {
+  const name = specifier.split("?", 1)[0].replaceAll("\\", "/");
+  const workspace = /^agent-team-(service|webview)(?:\/(.*))?$/.exec(name);
+  if (!workspace && !/^\.\.?(?:\/|$)/.test(name)) return;
+  const base = workspace
+    ? resolve(repo, workspace[1], workspace[2] ?? "")
+    : resolve(dirname(file), name);
+  const directoryOnly = /(?:^|[/\\])\.{1,2}$|[/\\]$/.test(name);
   const direct = directoryOnly ? [] : sourceCandidates(base);
   const pick = (paths: string[]) => paths.find(isFile);
   const match = pick(direct.filter((path) => isTypeScript.test(path)));

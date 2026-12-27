@@ -23,7 +23,9 @@ export function completedCompaction(
   const status = frame.aborted
     ? "Compaction aborted"
     : success
-      ? "Context compacted"
+      ? row(result.details).mode === "minimal"
+        ? "Minimal checkpoint — earlier context omitted. Original history kept."
+        : "Context compacted"
       : "Compaction ended";
   const content = string(frame.errorMessage) ?? `${status} (${String(frame.reason)})${count}`;
   const event: StreamEvent = { kind: "compact", content, phase: success ? "completed" : "failed" };

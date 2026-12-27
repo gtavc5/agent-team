@@ -225,8 +225,9 @@ it("keeps pre-snapshot names, disables deleted last workspace after snapshot, an
   expect(socket.frames("load_messages").some((f) => f.workspaceId === rootWs.id)).toBe(true);
   // Re-open Usage and delete the last remaining workspace: row must become disabled "Deleted workspace".
   fireEvent.click(button("Usage"));
+  const usage = within(await screen.findByRole("dialog", { name: "Usage" }));
   expect(
-    (await screen.findByRole<HTMLButtonElement>("button", { name: /Only Workspace/ })).disabled,
+    (await usage.findByRole<HTMLButtonElement>("button", { name: /Only Workspace/ })).disabled,
   ).toBe(false);
   act(() => {
     socket.receive({ type: "workspace_deleted", workspaceId: rootWs.id });

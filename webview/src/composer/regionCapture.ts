@@ -1,3 +1,4 @@
+import { cropImage } from "./uploadImage";
 import type { AgentInfo, Message, Workspace } from "../domain/client";
 import { PHONE, readViewportFacts } from "../ui/viewportFacts";
 import {
@@ -165,31 +166,23 @@ function isOriginCleanUrl(url: string): boolean {
 }
 
 async function canvasToCropFile(
-  source: HTMLImageElement,
-  naturalW: number,
-  naturalH: number,
+  img: HTMLImageElement,
   crop: NormalizedCrop,
   fileName: string,
 ): Promise<File | null> {
-  const sx = Math.round(crop.x * naturalW);
-  const sy = Math.round(crop.y * naturalH);
-  const sw = Math.max(1, Math.round((crop.x + crop.width) * naturalW) - sx);
-  const sh = Math.max(1, Math.round((crop.y + crop.height) * naturalH) - sy);
-  // Avoid oversized canvases on phones. Keep a semantic reference when a
-  // native-resolution PNG would exceed the browser's canvas budget.
-  if (sw * sh > 16_777_216) return null;
   try {
-    const canvas = document.createElement("canvas");
-    canvas.width = sw;
-    canvas.height = sh;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return null;
-    ctx.drawImage(source, sx, sy, sw, sh, 0, 0, sw, sh);
-    const blob = await new Promise<Blob | null>((resolve) => {
-      canvas.toBlob((b) => resolve(b), "image/png");
-    });
-    if (!blob) return null;
-    return new File([blob], fileName, { type: "image/png" });
+    let source = img;
+    if (img.dataset.originalSrc) {
+      source = new Image();
+      source.src = img.dataset.originalSrc;
+      await source.decode();
+    }
+    const { naturalWidth: naturalW, naturalHeight: naturalH } = source;
+    const sx = Math.round(crop.x * naturalW);
+    const sy = Math.round(crop.y * naturalH);
+    const sw = Math.max(1, Math.round((crop.x + crop.width) * naturalW) - sx);
+    const sh = Math.max(1, Math.round((crop.y + crop.height) * naturalH) - sy);
+    return await cropImage(source, { x: sx, y: sy, width: sw, height: sh }, fileName);
   } catch {
     return null;
   }
@@ -684,7 +677,7 @@ function captureImageAddon(img: HTMLImageElement, box: ViewportRect) {
   const canPixelCrop =
     img.complete && naturalW > 0 && naturalH > 0 && isOriginCleanUrl(img.currentSrc || img.src);
   const file = canPixelCrop
-    ? canvasToCropFile(img, naturalW, naturalH, crop, `crop-${basenameOf(label) || "region"}.png`)
+    ? canvasToCropFile(img, crop, `crop-${basenameOf(label) || "region"}.png`)
     : null;
 
   return {

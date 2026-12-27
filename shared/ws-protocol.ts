@@ -16,6 +16,7 @@ import type {
   CommandsByAgent,
   DiagnosticIssue,
   GitInfo,
+  GlobalFastState,
   HostInfo,
   IssueModules,
   MessageAttachment,
@@ -25,6 +26,8 @@ import type {
   PrInfo,
   RunState,
   SearchHit,
+  SearchScope,
+  UiPrefs,
   SystemStatus,
   UiDialogIdentity,
   UserProfile,
@@ -38,10 +41,19 @@ import type {
 
 export type ScheduleClientActionType = "schedule_cancel" | "schedule_send_now" | "schedule_dismiss";
 
+export interface AgentChoice {
+  name: string;
+  model: string;
+  avatar: string;
+  color: string;
+  effort?: string;
+}
+
 export type ClientWsMessage =
   | { type: "ping" }
   | { type: "refresh_quota"; force?: boolean; providers?: string[] }
   | { type: "recheck_codex_auth" }
+  | { type: "list_turns"; wsId: string; reqId: string }
   | { type: "load_messages"; workspaceId: string; before?: number | null; limit?: number }
   | { type: "load_message_details"; workspaceId: string; messageId: string }
   | ({ type: "load_subagent_trace"; requestId: number } & TraceTarget & TraceWindow)
@@ -88,18 +100,18 @@ export type ClientWsMessage =
   | { type: "rename_project"; projectId: string; name: string }
   | { type: "delete_project"; projectId: string }
   | { type: "list_dirs"; prefix?: string }
-  | { type: "search"; query?: string }
+  | { type: "search"; query?: string; palette?: boolean; scope?: SearchScope }
+  | { type: "create_chat" }
+  | { type: "rename_chat"; workspaceId: string; title: string }
+  | { type: "promote_chat"; workspaceId: string }
+  | { type: "attach_repo"; projectId: string; root: string }
+  | { type: "order_projects"; ids: string[] }
+  | { type: "order_sessions"; projectId: string; ids: string[] }
+  | { type: "visit_workspace"; workspaceId: string }
   | { type: "delete_workspace"; workspaceId: string }
-  | {
-      type: "add_agent";
-      workspaceId: string;
-      name: string;
-      model: string;
-      avatar: string;
-      color: string;
-      permissionMode?: string;
-      effort?: string;
-    }
+  // Old servers ignore extra create_chat fields and would pick a different agent.
+  | ({ type: "create_chat_with_agent"; title?: string } & AgentChoice)
+  | ({ type: "add_agent"; workspaceId: string; permissionMode?: string } & AgentChoice)
   | {
       type: "set_effort";
       workspaceId: string;
@@ -169,6 +181,7 @@ const CLIENT_WS_TYPE_LIST: readonly ClientWsType[] = [
   "ping",
   "refresh_quota",
   "recheck_codex_auth",
+  "list_turns",
   "load_messages",
   "load_message_details",
   "load_subagent_trace",
@@ -184,6 +197,14 @@ const CLIENT_WS_TYPE_LIST: readonly ClientWsType[] = [
   "delete_project",
   "list_dirs",
   "search",
+  "create_chat",
+  "create_chat_with_agent",
+  "rename_chat",
+  "promote_chat",
+  "attach_repo",
+  "order_projects",
+  "order_sessions",
+  "visit_workspace",
   "delete_workspace",
   "add_agent",
   "set_effort",
@@ -220,6 +241,19 @@ export interface InitConfigPayload {
   telemetryEnabled?: boolean;
 }
 
+export interface TurnDescriptor {
+  inputId: string;
+  replyId?: string;
+  replyTimestamp?: number;
+  timestamp: number;
+  senderName?: string;
+  senderRole?: "user" | "worker" | "lead" | "chat";
+  userPreview: string;
+  agentPreview?: string;
+  agentId?: string;
+  hasAside?: boolean;
+}
+
 export interface WorkspaceMessagesFrame {
   type: "workspace_messages";
   workspaceId: string;
@@ -248,18 +282,22 @@ export interface MessageDoneFrame {
   context?: ContextUsage | null;
   outputSpeed?: OutputSpeed;
   effort?: string;
+  fast?: boolean;
   thinking?: ThinkingStats;
   interrupted?: boolean;
 }
 
 export interface InitFrame {
   type: "init";
+  uiPrefs?: UiPrefs;
+  sessionSearch?: boolean;
   quota?: QuotaState;
   buildId?: string;
   workspaces?: WireWorkspaceInfo[];
   asides?: WireWorkspaceInfo[];
   models: ModelOption[];
   codexAuth?: CodexAuthState | null;
+  globalFast?: GlobalFastState | null;
   globalCommands?: CommandInfo[];
   commandsByAgent?: CommandsByAgent;
   extensionUi?: ExtensionUiSnapshot[];
@@ -273,7 +311,7 @@ export interface InitFrame {
 export type ServerWsMessage =
   | InitFrame
   | { type: "telemetry_config"; telemetryEnabled: boolean }
-  | { type: "workspace_updated"; workspace: WireWorkspaceInfo }
+  | { type: "workspace_updated"; workspace: WireWorkspaceInfo; attentionTitle?: string }
   | {
       type: "workspace_attention";
       workspaceId: string;
@@ -286,6 +324,7 @@ export type ServerWsMessage =
   | { type: "workspace_archived"; workspaceId: string; archivedAt: number }
   | { type: "workspace_unarchived"; workspaceId: string }
   | { type: "workspace_git_update"; workspaceId: string; git: GitInfo | null; pr: PrInfo | null }
+  | { type: "turns_list"; wsId: string; reqId: string; turns: TurnDescriptor[] }
   | WorkspaceMessagesFrame
   | { type: "aside_created"; aside: WireWorkspaceInfo }
   | ({ type: "aside_result"; requestId: string } & AsideResult)
@@ -343,7 +382,9 @@ export type ServerWsMessage =
       ok: boolean;
       error?: string;
     }
-  | { type: "send_receipt"; requestId: string }
+  | { type: "send_receipt"; requestId: string; conversational?: boolean }
+  | { type: "chat_created"; workspaceId: string }
+  | { type: "ui_prefs"; uiPrefs: UiPrefs }
   | {
       type: "schedule_created";
       workspaceId: string;
@@ -352,10 +393,10 @@ export type ServerWsMessage =
       runAt: number;
     }
   | TracePage
-  | { type: "search_results"; query: string; hits: SearchHit[] }
+  | { type: "search_results"; query: string; hits: SearchHit[]; scope?: SearchScope }
   | { type: "dirs"; prefix: string; dirs: string[] }
   | { type: "quota_snapshot"; quota: QuotaState }
-  | ({ type: "system_status" } & SystemStatus)
+  | ({ type: "system_status"; fastCommand?: true } & SystemStatus)
   | { type: "pong" }
   | {
       type: "error";
@@ -379,6 +420,7 @@ const SERVER_WS_TYPE_LIST: readonly ServerWsType[] = [
   "workspace_archived",
   "workspace_unarchived",
   "workspace_git_update",
+  "turns_list",
   "workspace_messages",
   "aside_created",
   "aside_result",
@@ -409,6 +451,8 @@ const SERVER_WS_TYPE_LIST: readonly ServerWsType[] = [
   "cancel_queued_result",
   "steer_queued_result",
   "send_receipt",
+  "chat_created",
+  "ui_prefs",
   "schedule_created",
   "subagent_trace_page",
   "search_results",
@@ -425,6 +469,16 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function isSearchScope(value: unknown): value is SearchScope {
+  return (
+    isRecord(value) &&
+    Object.keys(value).every((key) => key === "workspaceId" || key === "agentId") &&
+    typeof value.workspaceId === "string" &&
+    !!value.workspaceId.trim() &&
+    (value.agentId === undefined || (typeof value.agentId === "string" && !!value.agentId.trim()))
+  );
+}
+
 export function isServerWsMessage(value: unknown): value is ServerWsMessage {
   if (!isRecord(value) || typeof value.type !== "string") return false;
   if (!SERVER_WS_TYPES.has(value.type as ServerWsType)) return false;
@@ -439,6 +493,13 @@ export function isServerWsMessage(value: unknown): value is ServerWsMessage {
       return isRecord(value.workspace) && typeof value.workspace.id === "string";
     case "workspace_attention":
       return typeof value.workspaceId === "string" && typeof value.unread === "number";
+    case "ui_prefs":
+      return (
+        isRecord(value.uiPrefs) &&
+        Array.isArray(value.uiPrefs.projectOrder) &&
+        Array.isArray(value.uiPrefs.recentWsIds)
+      );
+    case "chat_created":
     case "workspace_seen":
     case "workspace_deleted":
     case "workspace_unarchived":
@@ -446,6 +507,12 @@ export function isServerWsMessage(value: unknown): value is ServerWsMessage {
       return typeof value.workspaceId === "string";
     case "workspace_archived":
       return typeof value.workspaceId === "string" && typeof value.archivedAt === "number";
+    case "turns_list":
+      return (
+        typeof value.wsId === "string" &&
+        typeof value.reqId === "string" &&
+        Array.isArray(value.turns)
+      );
     case "workspace_messages":
       return typeof value.workspaceId === "string" && Array.isArray(value.messages);
     case "aside_created":
@@ -554,7 +621,11 @@ export function isServerWsMessage(value: unknown): value is ServerWsMessage {
     case "subagent_trace_page":
       return typeof value.requestId === "number" && Array.isArray(value.events);
     case "search_results":
-      return typeof value.query === "string" && Array.isArray(value.hits);
+      return (
+        typeof value.query === "string" &&
+        Array.isArray(value.hits) &&
+        (value.scope === undefined || isSearchScope(value.scope))
+      );
     case "dirs":
       return typeof value.prefix === "string" && Array.isArray(value.dirs);
     case "quota_snapshot":
@@ -647,8 +718,24 @@ export function parseClientWsMessage(raw: Record<string, unknown>): ParseClientW
   }
 
   switch (type) {
+    case "create_chat":
     case "ping":
       return { ok: true, message: { type } };
+
+    case "attach_repo":
+      if (typeof raw.projectId !== "string" || typeof raw.root !== "string" || !raw.root.trim())
+        return { ok: false, error: "Choose a repository" };
+      return { ok: true, message: { type, projectId: raw.projectId, root: raw.root } };
+
+    case "order_projects":
+    case "order_sessions": {
+      const ids = raw.ids;
+      if (!Array.isArray(ids) || !ids.every((id) => typeof id === "string"))
+        return { ok: false, error: "Invalid sidebar order" };
+      if (type === "order_projects") return { ok: true, message: { type, ids } };
+      if (typeof raw.projectId !== "string") return { ok: false, error: "Missing project" };
+      return { ok: true, message: { type, ids, projectId: raw.projectId } };
+    }
 
     case "recheck_codex_auth":
       return { ok: true, message: { type } };
@@ -674,6 +761,11 @@ export function parseClientWsMessage(raw: Record<string, unknown>): ParseClientW
         },
       };
     }
+
+    case "list_turns":
+      return typeof raw.wsId === "string" && typeof raw.reqId === "string"
+        ? { ok: true, message: { type, wsId: raw.wsId, reqId: raw.reqId } }
+        : { ok: false, error: "Invalid list_turns payload" };
 
     case "load_messages": {
       if (typeof raw.workspaceId !== "string") {
@@ -876,14 +968,26 @@ export function parseClientWsMessage(raw: Record<string, unknown>): ParseClientW
       };
 
     case "search":
+      if (raw.scope !== undefined && (raw.palette !== true || !isSearchScope(raw.scope)))
+        return { ok: false, error: "Invalid search scope" };
       return {
         ok: true,
         message: {
           type,
           ...(optString(raw.query) !== undefined ? { query: optString(raw.query) } : {}),
+          ...(raw.palette === true && { palette: true }),
+          ...(raw.scope !== undefined && { scope: raw.scope }),
         },
       };
 
+    case "rename_chat": {
+      if (typeof raw.workspaceId !== "string" || typeof raw.title !== "string" || !raw.title.trim())
+        return { ok: false, error: "Invalid rename_chat payload" };
+      return { ok: true, message: { type, workspaceId: raw.workspaceId, title: raw.title.trim() } };
+    }
+
+    case "visit_workspace":
+    case "promote_chat":
     case "delete_workspace":
     case "mark_seen":
     case "archive_workspace":
@@ -894,27 +998,39 @@ export function parseClientWsMessage(raw: Record<string, unknown>): ParseClientW
       return { ok: true, message: { type, workspaceId: raw.workspaceId } };
     }
 
+    case "create_chat_with_agent":
     case "add_agent": {
-      if (
-        typeof raw.workspaceId !== "string" ||
-        typeof raw.name !== "string" ||
-        typeof raw.model !== "string"
-      ) {
-        return { ok: false, error: "Invalid add_agent payload" };
+      if (typeof raw.name !== "string" || typeof raw.model !== "string")
+        return { ok: false, error: `Invalid ${type} payload` };
+      const agent = {
+        name: raw.name,
+        model: raw.model,
+        avatar: typeof raw.avatar === "string" ? raw.avatar : "",
+        color: typeof raw.color === "string" ? raw.color : "",
+        ...(optString(raw.effort) ? { effort: optString(raw.effort) } : {}),
+      };
+      if (type === "create_chat_with_agent") {
+        if (
+          !agent.name.trim() ||
+          !agent.model.trim() ||
+          (raw.effort !== undefined && !agent.effort)
+        )
+          return { ok: false, error: "Choose an agent and model" };
+        if (raw.title !== undefined && typeof raw.title !== "string")
+          return { ok: false, error: "Invalid chat title" };
+        return { ok: true, message: { type, ...agent, title: raw.title?.trim() } };
       }
+      if (typeof raw.workspaceId !== "string")
+        return { ok: false, error: "Invalid add_agent payload" };
       return {
         ok: true,
         message: {
           type,
           workspaceId: raw.workspaceId,
-          name: raw.name,
-          model: raw.model,
-          avatar: typeof raw.avatar === "string" ? raw.avatar : "",
-          color: typeof raw.color === "string" ? raw.color : "",
+          ...agent,
           ...(optString(raw.permissionMode) !== undefined
             ? { permissionMode: optString(raw.permissionMode) }
             : {}),
-          ...(optString(raw.effort) ? { effort: optString(raw.effort) } : {}),
         },
       };
     }

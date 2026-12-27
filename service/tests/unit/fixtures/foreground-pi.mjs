@@ -59,7 +59,7 @@ createInterface({ input: panel }).on("line", (line) => {
     },
   });
 });
-send({ kind: "auth", key: env.YAAT_PANEL_KEY, token: env.YAAT_PANEL_TOKEN });
+send({ kind: "auth", token: env.YAAT_PANEL_TOKEN });
 
 const responses = {
   get_state: state,

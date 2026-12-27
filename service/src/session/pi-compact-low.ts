@@ -7,7 +7,7 @@ import {
   SettingsManager,
   type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
-import { collectNativeFiles, providerCapabilities } from "./acp/capabilities";
+import { collectNativeFiles, providerCapabilities, summaryGuidance } from "./acp/capabilities";
 import { replayTextTokens } from "./pi-token-estimate";
 import { row } from "./lf-json";
 
@@ -40,13 +40,18 @@ export default function piCompactLow(pi: ExtensionAPI) {
 
       const levels = getSupportedThinkingLevels(model);
       const effort = levels.includes("low") ? "low" : levels.find((level) => level !== "off");
+      const guidance = summaryGuidance(pi);
+      const trimmedInstructions = customInstructions?.trim();
+      const effectiveInstructions = trimmedInstructions
+        ? `${guidance}\n\n${trimmedInstructions}`
+        : guidance;
       const stream: NonNullable<Parameters<typeof compact>[7]> = (target, context, options) =>
         modelRegistry.streamSimple(target, context, options);
       const retry = SettingsManager.inMemory(pi.getSettings()).getRetrySettings();
       const compaction = await compactHistory(
         preparation,
         model,
-        customInstructions,
+        effectiveInstructions,
         signal,
         effort,
         stream,

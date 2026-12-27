@@ -1,4 +1,4 @@
-import type { CSSProperties } from "react";
+import { useState, type CSSProperties } from "react";
 import type { AgentInfo } from "../domain/client";
 
 export function isImageAvatar(avatar: string): boolean {
@@ -10,7 +10,7 @@ export function isImageAvatar(avatar: string): boolean {
   );
 }
 
-export function Avatar({
+function AvatarContent({
   avatar,
   color,
   name,
@@ -25,34 +25,29 @@ export function Avatar({
   title?: string;
   inline?: boolean;
 }) {
-  const isImg = isImageAvatar(avatar);
+  const [failed, setFailed] = useState(false);
+  const isImg = !failed && isImageAvatar(avatar);
   const Component = inline ? "span" : "div";
   return (
     <Component
       className={`agent-avatar${size <= 24 ? " agent-avatar-compact" : ""}`}
-      style={
-        {
-          "--avatar-color": color,
-          width: `var(--avatar-size-override, ${size}px)`,
-          height: `var(--avatar-size-override, ${size}px)`,
-          background: isImg ? "transparent" : inline ? "var(--bg-tertiary)" : color,
-          color: inline && !isImg ? "var(--text-primary)" : undefined,
-          fontSize: `calc(var(--avatar-size-override, ${size}px) * 0.5)`,
-        } as CSSProperties
-      }
+      data-inline={(inline && !failed) || undefined}
+      style={{ "--avatar-color": color, "--avatar-size": `${size}px` } as CSSProperties}
       title={title ?? name}
     >
       {isImg ? (
-        <img
-          src={avatar}
-          alt={name}
-          style={{ width: "100%", height: "100%", borderRadius: "50%", objectFit: "cover" }}
-        />
+        <img src={avatar} onError={() => setFailed(true)} alt={name} />
+      ) : failed ? (
+        (Array.from(name.trim())[0]?.toUpperCase() ?? "?")
       ) : (
         avatar
       )}
     </Component>
   );
+}
+
+export function Avatar(props: Parameters<typeof AvatarContent>[0]) {
+  return <AvatarContent key={props.avatar} {...props} />;
 }
 
 export function AgentAvatar({

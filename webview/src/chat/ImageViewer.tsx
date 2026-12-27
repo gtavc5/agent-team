@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import type { imageDownloadLink } from "../ui/downloadUrl";
+import { usePreviewSource } from "../media/usePreviewSource";
 import { Icon } from "../ui/Icon";
 import { attachGestures } from "./imageGestures";
 
@@ -20,7 +21,7 @@ export default function ImageViewer({
   const image = useRef<HTMLImageElement>(null);
   const controls = useRef<ReturnType<typeof attachGestures> | null>(null);
   const [percent, setPercent] = useState(100);
-  const [failed, setFailed] = useState(false);
+  const { failed, imageProps, loadOriginal } = usePreviewSource(src, "viewer");
   const close = useRef(onClose);
   close.current = onClose;
   useLayoutEffect(() => {
@@ -42,13 +43,17 @@ export default function ImageViewer({
           <img
             ref={image}
             style={{ width: diagramWidth }}
-            src={src}
+            {...imageProps}
             alt={caption}
             draggable={false}
-            onError={() => setFailed(true)}
           />
         )}
       </div>
+      {loadOriginal && (
+        <button type="button" className="btn-inline lightbox-original" onClick={loadOriginal}>
+          Load original
+        </button>
+      )}
       <div className="lightbox-dock" role="group" aria-label="Image controls">
         <button
           type="button"

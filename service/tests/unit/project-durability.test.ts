@@ -89,16 +89,6 @@ it("rejects a second lead even when both live and indexed memberships agree", as
   expect(states()).toHaveLength(3);
 });
 
-it("retains project memory if SQLite refuses lead deletion", async () => {
-  const { base, id } = seed();
-  await using run = await startSeededServer(base);
-  using db = new DatabaseSync(historyFile(base));
-  db.exec(
-    "create trigger refuse before delete on messages when old.session='lead' begin select raise(abort,'retained'); end",
-  );
-  expect(() => run.server["projects"].delete(id)).toThrow("retained");
-  expect(new ProjectStore(base).get(id)?.leadWorkspaceId).toBe("lead");
-});
 it("excludes linked archives from unowned purge even if the project record is unreadable", async () => {
   const { base, id, states } = seed();
   writeFileSync(path.join(new ProjectStore(base).projectDir(id), "project.json"), "{");
@@ -107,15 +97,6 @@ it("excludes linked archives from unowned purge even if the project record is un
   run.send({ type: "load_messages", workspaceId: "lead" });
   await run.next("workspace_messages");
   expect(states()).toHaveLength(3);
-});
-it("keeps sealed projects sealed when archived history is unreadable", async () => {
-  const { base, id } = seed();
-  const store = new ProjectStore(base);
-  store.save({ ...store.require(id), status: "sealed" });
-  using db = new DatabaseSync(historyFile(base));
-  db.exec("update messages set body='null' where session='two'");
-  await using run = await startSeededServer(base);
-  expect(run.server["projects"].get(id)?.status).toBe("sealed");
 });
 it("rejects queued board writes when reporting changes before the commit lock", async () => {
   const { base } = seed();

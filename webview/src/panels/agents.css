@@ -1,3 +1,34 @@
+.agent-popover {
+  position: fixed;
+  z-index: calc(var(--z-sheet) + 1);
+  top: calc(var(--app-offset, 0px) + env(safe-area-inset-top, 0px) + 52px);
+  left: max(8px, 50vw - 210px);
+  width: min(420px, 100vw - 16px);
+  max-height: min(76dvh, 100dvh - 88px);
+  @supports (top: anchor(bottom)) {
+    position-anchor: --agents-trigger;
+    top: calc(anchor(bottom) + 6px);
+    left: clamp(8px, anchor(left), 100vw - 428px);
+  }
+  display: flex;
+  flex-direction: column;
+  background: var(--overlay-fill);
+  backdrop-filter: var(--overlay-filter);
+  border: var(--overlay-edge);
+  border-radius: var(--popup-radius);
+  box-shadow: var(--island-shadow);
+  color: var(--text-primary);
+  font-size: var(--fs-text);
+  transition: opacity var(--motion-popup) var(--ease-out);
+  @starting-style {
+    opacity: 0;
+  }
+  & .side-panel-body {
+    flex: 0 1 auto;
+    padding-bottom: var(--space-2);
+    overscroll-behavior: contain;
+  }
+}
 .agents-panel {
   display: flex;
   flex-direction: column;
@@ -612,10 +643,35 @@
   .ap-brief-meta {
     overflow-wrap: anywhere;
   }
+  .agent-popover .side-panel-body {
+    padding-top: var(--space-2);
+    &:has(.ap-session-flat) {
+      padding-inline: var(--space-4) 0;
+    }
+  }
   .ap-session.ap-session-flat {
     --ap-pad: 0px;
+    /* A 44px trailing action already contributes the optical end inset. */
+    & :is(.ap-agent-state, .ap-goal, .ap-identity:not(:has(.ap-more)), .ap-meta) {
+      padding-inline-end: var(--space-4);
+    }
+    & .ap-info {
+      margin-inline-end: var(--space-4);
+    }
     & .ap-session-foot {
+      position: relative;
       padding-bottom: 0;
+      border-top: 0;
+      &:not(:has(.ap-icon-action)) {
+        padding-inline-end: var(--space-4);
+      }
+      &::before {
+        content: "";
+        position: absolute;
+        inset: 0 var(--space-4) auto 0;
+        height: 1px;
+        background: var(--glass-divider);
+      }
     }
   }
   .ap-session:not(.ap-session-flat) .ap-agents {

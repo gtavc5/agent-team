@@ -4,6 +4,25 @@
   --chat-gutter-gap: 12px;
 }
 .agent-avatar {
+  width: var(--avatar-size-override, var(--avatar-size));
+  height: var(--avatar-size-override, var(--avatar-size));
+  font-size: calc(var(--avatar-size-override, var(--avatar-size)) * 0.5);
+  background: var(--avatar-color);
+  color: var(--on-solid);
+  &[data-inline] {
+    background: var(--bg-tertiary);
+    color: var(--text-primary);
+  }
+  &:has(> img) {
+    background: transparent;
+  }
+  & > img {
+    width: 100%;
+    height: 100%;
+    border-radius: 50%;
+    object-fit: cover;
+  }
+
   border-radius: 50%;
   display: flex;
   align-items: center;
@@ -302,9 +321,6 @@
     vertical-align: middle;
   }
 }
-.message-live-time {
-  min-width: 5em;
-}
 .compact-header {
   display: flex;
   align-items: center;
@@ -318,17 +334,19 @@
   gap: 6px;
   min-height: 18px;
 }
+.message-agent .message-status > .message-time,
+.status-chip {
+  font-size: var(--fs-meta);
+  line-height: 16px;
+}
 .status-chip {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  font-size: 10px;
-  line-height: 16px;
-  padding: 0 7px;
-  border-radius: var(--radius-sm);
-  color: var(--text-muted);
-  background: var(--bg-tertiary);
-  border: 1px solid var(--border);
+  padding: 0 6px;
+  border-radius: 999px;
+  color: var(--text-secondary);
+  background: var(--glass-well);
+  border: 1px solid var(--glass-divider);
   white-space: nowrap;
 }
 .speed-chip {
@@ -337,17 +355,13 @@
 .ctx-chip {
   gap: 4px;
   padding: 0 7px 0 5px;
-  border-radius: 999px;
-  font-size: 11px;
-  line-height: 16px;
   font-variant-numeric: tabular-nums;
-  color: var(--text-secondary);
   & svg {
     flex: none;
   }
-  &:is(button):hover {
-    border-color: color-mix(in srgb, var(--accent) 48%, var(--border-strong));
-    background: color-mix(in srgb, var(--accent) 7%, var(--bg-tertiary));
+  &:is(button):is(:hover, :focus-visible) {
+    border-color: color-mix(in srgb, var(--accent) 48%, transparent);
+    background: var(--bg-active);
   }
 }
 .ctx-warn {
@@ -802,11 +816,37 @@
   .message {
     padding: 6px var(--chat-gutter-x);
   }
-  .msg-images {
-    --preview-width: 200px;
+  /* History carries URLs without dimensions. Reserve the rows before the
+     mobile previews decode, including when a windowed message remounts. */
+  /* A centred thumbnail moves within its reserved box as it decodes. Let
+     the browser anchor the surrounding text instead of following the image. */
+  .messages :is(.msg-images, .md-image-btn) {
+    overflow-anchor: none;
   }
-  .msg-images img {
-    max-height: 150px;
+  .messages .msg-images {
+    --preview-width: 200px;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 136px), 1fr));
+    grid-auto-rows: 152px;
+    place-items: center start;
+    & img {
+      max-height: 150px;
+    }
+  }
+  .messages .md-image-btn,
+  .messages :is(a, code) > :is(img, .image-failure) {
+    width: 100%;
+    height: clamp(160px, 56vw, 320px);
+    object-fit: scale-down;
+    vertical-align: middle;
+  }
+  .messages .md-image-btn {
+    display: inline-grid;
+    grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+    place-items: center;
+    & > img {
+      max-height: 100%;
+    }
   }
 }
 

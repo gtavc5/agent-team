@@ -56,6 +56,15 @@ const FOLDED_SUBAGENT_ALL_ROLES = new Set([
 const HISTORY_FOLDED = ["pi_search_history", "pi_read_entry", "pi_query_history"];
 
 const ROLE_PANEL_FOLDED_TOOLS = {
+  chat: new Set([
+    ...HISTORY_FOLDED,
+    "pi_read_session",
+    "pi_read_board",
+    "pi_list_issues",
+    "pi_read_issue",
+    "pi_list_projects",
+    "pi_message_project",
+  ]),
   lead: new Set([
     "pi_write_issues",
     "pi_write_issue_group",
@@ -90,7 +99,7 @@ const LEAD_DISPATCH_TOOLS = [
   "pi_message_project",
 ];
 
-const REPORTING_TOOLS = ["pi_finish_task", "pi_report_progress", "pi_current_task"];
+const REPORTING_TOOLS = ["pi_finish_task", "pi_report_progress"];
 
 const PROJECT_READ_TOOLS = [
   "pi_project_status",
@@ -120,6 +129,14 @@ function detectRole(names: ReadonlySet<string>): keyof typeof ROLE_PANEL_FOLDED_
   const hasProjectWrites = PROJECT_WRITE_TOOLS.some((name) => names.has(name));
 
   if (names.has("pi_start_session") && !hasReporting) return "lead";
+  if (
+    !hasReporting &&
+    !hasProjectWrites &&
+    names.has("pi_message_project") &&
+    names.has("pi_list_projects") &&
+    !names.has("pi_current_task")
+  )
+    return "chat";
   if (hasReporting && !hasLeadDispatch) {
     return hasProjectReads || hasProjectWrites ? "reporting_worker" : "isolated_reporting_worker";
   }
@@ -256,6 +273,10 @@ function buildPanelGatewayTool(foldedTools: Tool[]): Tool {
   };
 }
 
+export function isPruned(name: string, isSubagentChild: boolean): boolean {
+  return PRUNED_ALWAYS.has(name) || (!isSubagentChild && PRUNED_NON_SUBAGENT.has(name));
+}
+
 export function transformToolsList(
   tools: Tool[],
   isSubagentChild: boolean,
@@ -268,9 +289,7 @@ export function transformToolsList(
   const eager: Tool[] = [];
   const folded = new Map<string, Tool>();
   for (const tool of tools) {
-    if (PRUNED_ALWAYS.has(tool.name) || (!isSubagentChild && PRUNED_NON_SUBAGENT.has(tool.name))) {
-      continue;
-    }
+    if (isPruned(tool.name, isSubagentChild)) continue;
     if (foldedNames.has(tool.name)) folded.set(tool.name, tool);
     else eager.push(tool);
   }

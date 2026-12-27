@@ -6,7 +6,7 @@ import { expandHome, hostPaths } from "../storage/host-paths";
 import * as storage from "../storage/layout";
 import { readJson, writeAtomicJson, writeAtomicText } from "../storage/atomic-write";
 import { browserSkill } from "./browser-skill";
-import { bundledProvider } from "./acp/capabilities";
+import { acpCompactionSettings, bundledProvider } from "./acp/capabilities";
 import { packageEntry, manifest } from "./pi-package-entry";
 import type { SessionConfig } from "./types";
 import { optional } from "../storage/regular";
@@ -296,9 +296,24 @@ function syncManagedSubagentConfig(dir: string, root: string, merged: Record<str
 const DEFAULT_SUBAGENT_OVERRIDES = {
   scout: { model: "openai-codex/gpt-6.3-astra", thinking: "low" },
   worker: { model: "openai-codex/gpt-6.2-sol", thinking: "medium" },
-  reviewer: { model: "deepseek/deepseek-flash", thinking: "high" },
+  reviewer: { model: "openai-codex/gpt-6.3-astra", thinking: "low" },
   researcher: { model: "antigravity-acp/gemini-helium", thinking: "xhigh" },
 } as const;
+
+const DEFAULT_SUBAGENT_OVERRIDES_BY_PROVIDER: Record<
+  string,
+  Record<string, { model: string; thinking: string }>
+> = {
+  "openai-codex": {
+    reviewer: { model: "antigravity-acp/gemini-helium", thinking: "high" },
+  },
+  "antigravity-acp": {
+    reviewer: { model: "openai-codex/gpt-6.3-astra", thinking: "low" },
+  },
+  "google-ai-ultra": {
+    reviewer: { model: "openai-codex/gpt-6.3-astra", thinking: "low" },
+  },
+};
 
 const externalCliAgents = [
   "claude-code",
@@ -326,21 +341,19 @@ export function writeHomeSettings(
   const values = Object.entries(settings).filter(([key]) => managedSettings.has(key));
   const subagents = { ...row(settings.subagents) };
   const agentOverrides = stripRemovedOverrideFields(subagents.agentOverrides);
+  const byProvider: Record<string, Record<string, unknown>> = {};
   if (
     subagents.agentOverridesByProvider &&
     typeof subagents.agentOverridesByProvider === "object" &&
     !Array.isArray(subagents.agentOverridesByProvider)
   ) {
-    const byProvider: Record<string, unknown> = {};
     for (const [provider, entries] of Object.entries(
       subagents.agentOverridesByProvider as Record<string, unknown>,
     )) {
-      byProvider[provider] =
-        entries && typeof entries === "object" && !Array.isArray(entries)
-          ? stripRemovedOverrideFields(entries)
-          : entries;
+      if (entries && typeof entries === "object" && !Array.isArray(entries)) {
+        byProvider[provider] = stripRemovedOverrideFields(entries);
+      }
     }
-    subagents.agentOverridesByProvider = byProvider;
   }
   const mode = config.piWebResearch ?? "auto";
   const webResearchDir =
@@ -353,6 +366,20 @@ export function writeHomeSettings(
       agentOverrides[name] = { ...defaults, ...row(agentOverrides[name]) };
     }
   }
+  for (const [provider, roles] of Object.entries(DEFAULT_SUBAGENT_OVERRIDES_BY_PROVIDER)) {
+    for (const [name, defaults] of Object.entries(roles)) {
+      if (presetModels.has(defaults.model)) {
+        const providerEntries = byProvider[provider] ?? {};
+        providerEntries[name] = { ...defaults, ...row(providerEntries[name]) };
+        byProvider[provider] = providerEntries;
+      }
+    }
+  }
+  if (Object.keys(byProvider).length > 0) {
+    subagents.agentOverridesByProvider = byProvider;
+  } else {
+    delete subagents.agentOverridesByProvider;
+  }
   for (const name of externalCliAgents) {
     agentOverrides[name] = { disabled: true, ...row(agentOverrides[name]) };
   }
@@ -362,10 +389,17 @@ export function writeHomeSettings(
     // pi-subagents gives later scan directories and normal user/project agents priority.
     subagents.agentScanDirs = [...new Set([webResearchDir, ...dirs])];
   }
+  const catalog =
+    optional(() => readJson<Record<string, unknown>>(piAgentDir, "models-store.json")) ??
+    optional(() => readJson<Record<string, unknown>>(source, "models-store.json"));
+  const models = row(catalog?.[bundledProvider.id]).models;
   const next: Record<string, unknown> = {
+    ...(resolvedPackages.piAntigravityEntryPath && {
+      compaction: acpCompactionSettings(Array.isArray(models) ? models : []),
+    }),
     ...Object.fromEntries(values),
     subagents,
-    skills: [browserSkill(piAgentDir, source)],
+    skills: [browserSkill(piAgentDir)],
     defaultProjectTrust: "always",
     packages,
   };

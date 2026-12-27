@@ -63,8 +63,8 @@ export function parseRoomTargets<T extends RoomAgent>(text: string, agents: read
   let clean = "";
   let offset = 0;
   const prose = roomProse(text);
-  const labels = [...new Set(agents.flatMap((a) => [a.name, a.id]).filter(Boolean))].sort((a, b) =>
-    b.length - a.length,
+  const labels = [...new Set(agents.flatMap((a) => [a.name, a.id]).filter(Boolean))].sort(
+    (a, b) => b.length - a.length,
   );
   const opener = /(?<![A-Za-z0-9._%+\-])[@＠]/g;
   let m: RegExpExecArray | null;
@@ -74,8 +74,7 @@ export function parseRoomTargets<T extends RoomAgent>(text: string, agents: read
     const token = prose.slice(nameStart).match(/^[^\s\0]+/)?.[0] ?? "";
     if (!token) continue;
     const lower = token.toLowerCase();
-    const boundary = (len: number) =>
-      !/[A-Za-z0-9_\-/]/.test(token[len] ?? "");
+    const boundary = (len: number) => !/[A-Za-z0-9_\-/]/.test(token[len] ?? "");
     let name: string | undefined;
     let matched: T | undefined;
     let all = false;

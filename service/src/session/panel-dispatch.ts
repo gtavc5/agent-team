@@ -10,6 +10,7 @@ export const childKey = ({ childId, workflowKey, runId }: Row, index: number) =>
 
 const names = z.array(z.string().min(1).max(256)).max(2048);
 export const readySchema = z.object({
+  instanceId: z.uuid().optional(),
   ownerToolNames: names,
   requiredExtensionsRegistered: z.boolean(),
   subagentsSessionId: z.string().nullable(),
@@ -72,13 +73,14 @@ export type PanelEvent =
 type Call = { kind: "call"; name: string; params: unknown; callId: string };
 export type PanelOp =
   | PanelEvent
+  | { kind: "continuity"; id: string; keys: string[]; task: boolean }
   | (Call & { id: string })
   | { kind: "ready"; report: PanelReadyReport }
   | { kind: "reply"; id: string; result: unknown; error?: string }
   | { kind: "steer"; id: string; until: number };
 export type PanelRequest =
   | { kind: "subagents"; method: string; params?: unknown }
-  | { kind: "replay_check"; target: string };
+  | { kind: "replay_check"; target: string; pending?: string[] };
 
 export function panelToolset(version: number, tools: PanelToolset | null) {
   return {

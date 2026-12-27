@@ -12,15 +12,13 @@ const PREFERRED_MIME_TYPES = [
   "audio/ogg;codecs=opus",
 ];
 
-// Speech-grade mono bitrate (~4 KB/s ≈ 240 KB/min): keeps mobile uploads small
-// and fast without sacrificing speech-to-text accuracy.
-const VOICE_AUDIO_BITS_PER_SECOND = 32_000;
+const VOICE_AUDIO_BITS_PER_SECOND = 48_000;
 
 const VOICE_AUDIO_CONSTRAINTS: MediaTrackConstraints = {
   channelCount: { ideal: 1 },
-  echoCancellation: true,
-  noiseSuppression: true,
-  autoGainControl: true,
+  echoCancellation: false,
+  noiseSuppression: false,
+  autoGainControl: false,
 };
 
 function createMediaRecorder(stream: MediaStream, preferred?: string): MediaRecorder {
@@ -164,19 +162,35 @@ function startMeter(stream: MediaStream, onLevels: (levels: readonly number[]) =
     const analyser = ctx.createAnalyser();
     analyser.fftSize = 2048;
     ctx.createMediaStreamSource(stream).connect(analyser);
-    const samples = new Uint8Array(analyser.fftSize);
+    if (!analyser.getFloatTimeDomainData) {
+      void ctx.close().catch(() => {});
+      return;
+    }
+    const samples = new Float32Array(analyser.fftSize);
+    let interrupted = false;
+    let frames = 0;
+    let voiced = 0;
     let levels = SILENT_METER;
     const timer = setInterval(() => {
-      analyser.getByteTimeDomainData(samples);
+      if (ctx?.state !== "running") {
+        interrupted = true;
+        return;
+      }
+      analyser.getFloatTimeDomainData(samples);
+      frames++;
       let sum = 0;
-      for (const sample of samples) sum += ((sample - 128) / 128) ** 2;
+      for (const sample of samples) sum += sample * sample;
       const rms = Math.sqrt(sum / samples.length);
-      levels = [...levels.slice(1), Math.log1p(100 * rms) / Math.log1p(100)];
+      if (rms >= 0.008) voiced++;
+      levels = [...levels.slice(1), Math.log1p(250 * rms) / Math.log1p(250)];
       onLevels(levels);
     }, 80);
     return () => {
       clearInterval(timer);
+      // The recorder may keep receiving speech while the meter is suspended.
+      const silent = !interrupted && ctx?.state === "running" && frames >= 2 && voiced < 2;
       void ctx?.close().catch(() => {});
+      return silent;
     };
   } catch {
     void ctx?.close().catch(() => {});
@@ -224,13 +238,15 @@ export function captureVoice(
     onElapsed(seconds);
     if (seconds >= limit) finish("draft");
   }, 250);
-  const result = new Promise<Pick<VoiceClip, "blob" | "durationMs" | "mode">>((resolve, reject) => {
+  type Capture = Pick<VoiceClip, "blob" | "durationMs" | "mode">;
+  const result = new Promise<Capture | null>((resolve, reject) => {
     const cleanup = () => {
       signal.removeEventListener("abort", abort);
       recorder.onstop = recorder.onerror = recorder.ondataavailable = null;
       clearInterval(timer);
-      meter?.();
+      const silent = meter?.();
       release();
+      return silent;
     };
     const abort = () => {
       cleanup();
@@ -245,12 +261,14 @@ export function captureVoice(
       reject(new Error("Recording stopped unexpectedly."));
     };
     recorder.onstop = () => {
-      cleanup();
+      const silent = cleanup();
+      durationMs ??= Math.round(performance.now() - started);
+      if (durationMs < 250 || silent) return resolve(null);
       resolve({
         blob: new Blob(chunks, {
           type: recorder.mimeType || chunks[0]?.type || preferred || "audio/webm",
         }),
-        durationMs: durationMs ?? Math.round(performance.now() - started),
+        durationMs,
         mode,
       });
     };
@@ -303,10 +321,12 @@ export function voiceDestination(
     UseVoiceRecorderOptions,
     "draftKey" | "resolveDraftKey" | "workspaces" | "disabled" | "sendRevision"
   >,
+  degraded = false,
 ) {
   if (signal.aborted || !target.workspaces.some((ws) => ws.id === clip.contextWs)) return null;
   // A retry or late result cannot authorize sending a different draft or selection.
   const active =
+    !degraded &&
     !target.disabled &&
     target.draftKey === clip.draftKey &&
     clip.sendRevision === target.sendRevision?.();
@@ -411,6 +431,7 @@ export function useVoiceRecorder({
       dismissError();
       const { signal } = run.controller;
       let text: string;
+      let degraded: boolean;
       try {
         const res = await fetch(voiceRequest(clip, signal, location.href));
         const json: unknown = await res.json().catch(() => null);
@@ -425,6 +446,7 @@ export function useVoiceRecorder({
           );
         }
         text = body.text.trim();
+        degraded = "degraded" in body && body.degraded === true;
       } catch (error) {
         if (signal.aborted) return;
         setFailedClip(clip);
@@ -443,7 +465,7 @@ export function useVoiceRecorder({
           setActivity(null);
         }
       }
-      const destination = voiceDestination(clip, signal, latest.current);
+      const destination = voiceDestination(clip, signal, latest.current, degraded);
       if (!destination) return;
       if (!text) {
         latest.current.onNotice?.("No speech detected.");
@@ -505,9 +527,9 @@ export function useVoiceRecorder({
         setActivity({ draftKey, phase: "recording" });
         const clip = await capture.result;
         if (signal.aborted) return;
-        if (!clip.blob.size) {
+        if (!clip || !clip.blob.size) {
           cancel();
-          latest.current.onNotice?.("No audio recorded.");
+          latest.current.onNotice?.(clip ? "No audio recorded." : "No speech detected.");
           return;
         }
         const context =
@@ -560,6 +582,29 @@ export function useVoiceRecorder({
     }
     if (error && !workspaces.some((w) => w.id === error.contextWs)) dismissError();
   }, [draftKey, workspaces, error, cancel, dismissError]);
+
+  useLayoutEffect(() => {
+    if (phase !== "recording") return;
+    // Starting the recorder blurs the composer, so the second press lands on body.
+    const stop = (event: KeyboardEvent) => {
+      if (
+        event.target !== document.body ||
+        event.defaultPrevented ||
+        event.isComposing ||
+        !event.ctrlKey ||
+        !event.shiftKey ||
+        event.altKey ||
+        event.metaKey ||
+        event.code !== "Semicolon" ||
+        document.querySelector('[aria-modal="true"], dialog[open]')
+      )
+        return;
+      event.preventDefault();
+      if (!event.repeat) current.current?.finish?.("draft");
+    };
+    document.addEventListener("keydown", stop);
+    return () => document.removeEventListener("keydown", stop);
+  }, [phase]);
 
   useLayoutEffect(() => {
     const releaseMic = () => {

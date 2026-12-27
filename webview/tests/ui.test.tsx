@@ -2,8 +2,6 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, fireEvent } from "@testing-library/react";
 import { imageDownloadLink } from "../src/ui/downloadUrl";
 import { MessageItem, EventItem, BannerItem } from "../src/chat/messages";
-import { StreamSilence } from "../src/sidebar/StreamSilence";
-import { workspace } from "./helpers/fixtures";
 import { ConfirmDialog } from "../src/workspace/dialogs";
 import type { Message, StreamEvent } from "../src/domain/client";
 import { summarizeEvent } from "../../service/src/workspace/summary";
@@ -166,30 +164,6 @@ describe("streaming turn footer", () => {
     expect(footer(container)?.textContent).toMatch(/^Bash/);
     rerender(view({ status: "done", waitingSince }));
     expect(footer(container)).toBeNull();
-  });
-
-  it("restores both silence cues after compaction ends with its history still visible", () => {
-    const since = Date.now() - 130_000;
-    const show = (compacting: boolean) => {
-      const owner = { ...agent, busy: true, lastStreamAt: since, compacting };
-      return (
-        <>
-          {messageView([owner])(
-            msg({
-              waitingSince: since,
-              events: [ev("compact", { content: "Compacting context (manual)" })],
-            }),
-          )}
-          <StreamSilence workspace={workspace("w", { agents: [owner] })} />
-        </>
-      );
-    };
-    const item = render(show(true));
-    expect(item.queryByText(/No new events/)).toBeNull();
-    expect(item.queryByText("Quiet")).toBeNull();
-    item.rerender(show(false));
-    expect(item.getByText(/No new events/)).toBeTruthy();
-    expect(item.getByText("Quiet")).toBeTruthy();
   });
 });
 
@@ -364,7 +338,67 @@ describe("live thinking", () => {
 
     rerender(viewAtStart("Weighing the options. Still thinking."));
     expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    advanceTime(100);
     expect(container.querySelector(".live-thinking")!.textContent).toContain("Still thinking.");
+  });
+
+  it("coalesces live thinking deltas but renders the settled event immediately", () => {
+    const startedAt = 10_000;
+    vi.setSystemTime(startedAt);
+    let msg = applyEventsToMessage(live(), [thought("", startedAt)]);
+    const view = render(viewMessage(msg), { reactStrictMode: true });
+    const advance = (event: StreamEvent) => {
+      msg = applyEventsToMessage(msg, [event]);
+      view.rerender(viewMessage(msg));
+    };
+    const first = "Considering options.";
+    const latest = `${first} Checking evidence. Comparing results.`;
+    const final = `${latest} Decision made.`;
+
+    advance(thought(first, startedAt));
+    fireEvent.click(view.getByRole("button", { name: "Expand steps" }));
+    expect(view.getByText(first)).toBeTruthy();
+
+    advanceTime(25);
+    advance(thought(" Checking evidence.", startedAt));
+    expect(view.queryByText(`${first} Checking evidence.`)).toBeNull();
+    advanceTime(25);
+    advance(thought(" Comparing results.", startedAt));
+    advanceTime(49);
+    expect(view.getByText(first)).toBeTruthy();
+    expect(view.queryByText(latest)).toBeNull();
+    advanceTime(1);
+    expect(view.getAllByText(latest)).toHaveLength(1);
+
+    advance(thought(" Decision made.", startedAt));
+    expect(view.queryByText(final)).toBeNull();
+    advance(ev("thinking", { content: final, durationMs: 100 }));
+    expect(view.getByText(final)).toBeTruthy();
+    view.unmount();
+    advanceTime(100);
+  });
+
+  it("clears the live EventItem immediately and cancels a pending flush on unmount", () => {
+    vi.setSystemTime(10_000);
+    const liveEvent = (content: string) => (
+      <EventItem ev={ev("thinking", { content })} liveThinking />
+    );
+    const view = render(liveEvent(""), { reactStrictMode: true });
+    const timers = vi.getTimerCount();
+    view.rerender(liveEvent("First thought."));
+    expect(view.getByText("First thought.")).toBeTruthy();
+    view.rerender(liveEvent("First thought. More detail."));
+    expect(vi.getTimerCount()).toBe(timers + 1);
+
+    view.rerender(liveEvent(""));
+    expect(view.queryByText("First thought.")).toBeNull();
+    expect(vi.getTimerCount()).toBe(timers);
+    view.rerender(liveEvent("New thought."));
+    expect(view.getByText("New thought.")).toBeTruthy();
+    view.rerender(liveEvent("New thought. More detail."));
+    expect(vi.getTimerCount()).toBe(timers + 1);
+    view.unmount();
+    expect(vi.getTimerCount()).toBe(timers);
   });
 
   it.each([false, true])(

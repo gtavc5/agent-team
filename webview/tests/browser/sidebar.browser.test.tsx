@@ -1,35 +1,23 @@
-import { fireEvent } from "@testing-library/react";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { cdp, page, userEvent } from "vitest/browser";
+import { afterEach, beforeEach, expect, it } from "vitest";
+import { page, userEvent } from "vitest/browser";
 import type {} from "@vitest/browser-playwright";
 import type { Workspace } from "../../src/domain/client";
-import { initFrame, searchReply } from "../fakeSocket";
-import {
-  button,
-  cleanupSocketApp,
-  emulateTouch,
-  get,
-  hover,
-  mountSocketApp,
-  socketReceiver,
-  tapCenter,
-} from "../helpers/appBrowserKit";
-import { themedViewport } from "../helpers/browser";
+import { initFrame } from "../fakeSocket";
+import { cleanupSocketApp, get, mountSocketApp, socketReceiver } from "../helpers/appBrowserKit";
 import {
   agent,
   message,
   mobileAttention,
+  objective,
   project,
-  quotaReading,
-  systemStatusFixture,
   workspace,
 } from "../helpers/fixtures";
+import { issue, issueModule } from "../helpers/board";
 import { stubHealth } from "../helpers/sidebar";
 import "../../src/styles.css";
 
 const team = project("team");
 const teamAgent = agent("team-agent");
-const search = () => page.getByPlaceholder("Search messages…");
 const row = (name: string) =>
   [...document.querySelectorAll<HTMLElement>(".task-item")].find(
     (item) => item.querySelector(".task-name-text .clip")?.textContent === name,
@@ -49,419 +37,503 @@ function mountTeam(active: string, sessions: Workspace[], projects = [team]) {
   return { view, sock, ...socketReceiver(sock) };
 }
 
-async function openDrawerByTouch() {
-  await expect.poll(() => document.querySelector(".sidebar-overlay")).toBeNull();
-  await tapCenter(get(".mobile-menu-btn"), true);
-  await expect.poll(() => get(".sidebar").classList.contains("sidebar-open")).toBe(true);
+const phoneSearch = () => page.getByRole("button", { name: /^Search and switch/ });
+
+async function openPhoneDrawer() {
+  await phoneSearch().click();
+  await page
+    .getByRole("dialog", { name: "Command palette" })
+    .getByRole("button", { name: "Workspaces", exact: true })
+    .click();
 }
 
-let touch = false;
-beforeEach(() => {
-  stubHealth();
-});
-afterEach(async () => {
-  cleanupSocketApp();
-  if (touch) await emulateTouch(false);
-  touch = false;
-});
+beforeEach(stubHealth);
+afterEach(cleanupSocketApp);
 
-it("exposes quota refresh, system status, and offline state in the sidebar", async () => {
-  const theme = "light";
-  await themedViewport(1280, 800, theme);
-  vi.stubGlobal("yaatTheme", { get: () => theme, subscribe: () => () => {}, toggle: () => {} });
-  const lead = teamSession("lead");
-  const { receive, sock } = mountTeam(lead.id, [lead]);
-  const quota = quotaReading(Date.now());
-  quota.rows[0].windows.push({ label: "weekly", usedPct: 95 });
-  receive({ type: "quota_snapshot", quota });
-  receive({ type: "system_status", ...systemStatusFixture });
-  await button("Debug tools").click();
-  expect(button("Quota").element().textContent?.trim()).toBe("5");
-  await button("Quota").click();
-  await expect.element(page.getByText("60%", { exact: true })).toBeVisible();
-  await expect.element(page.getByText("5%", { exact: true })).toBeVisible();
-  await button("Refresh quota").click();
-  expect(sock.frames("refresh_quota")).toContainEqual({ type: "refresh_quota", force: true });
-  receive({ type: "quota_snapshot", quota: { ...quota, refreshing: true } });
-  await expect.element(button("Refreshing…")).toBeDisabled();
-  await button("Close quota").click();
-  await expect.element(page.getByRole("progressbar", { name: "CPU" })).toBeVisible();
-  await expect.element(page.getByRole("progressbar", { name: "Mem" })).toBeVisible();
-  expect(get(".system-status-grid select")).toBeNull();
-
-  sock.drop();
-  await expect.poll(() => get(".sidebar-title").textContent).toBe("offline");
-});
-
-it("converges the live failure and unread badges with a fresh sidebar after resume", async () => {
+it("inserts workers and projects on the indicated side without switching sessions", async () => {
   await page.viewport(1280, 800);
-  const lead = teamSession("lead");
-  const failed = teamSession("Resumed", { lastResult: "failed", unread: 0 });
-  const unread = teamSession("Unread", { unread: 1, lastResult: "done" });
-  const live = mountTeam(lead.id, [lead, failed, unread]);
-  const badge = (name: string) => row(name)?.querySelector(".session-attention")?.textContent;
-  const running = () => row(failed.name)?.querySelector(".task-status.running");
-
-  expect(badge(failed.name)).toBe("Failed");
-  expect(get(".ws-group-attention")).toBeNull();
-  live.receive({
-    type: "agent_busy",
-    workspaceId: failed.id,
-    agentId: teamAgent.id,
-    streamAt: Date.now(),
-  });
-  expect(running()).toBeTruthy();
-  expect(badge(failed.name)).toBeUndefined();
-  live.receive({ type: "workspace_attention", workspaceId: failed.id, unread: 0 });
-  live.receive({ type: "agent_idle", workspaceId: failed.id, agentId: teamAgent.id });
-
-  const expectOnlyUnread = () => {
-    expect(row(failed.name)).toBeTruthy();
-    expect(running()).toBeNull();
-    expect(badge(failed.name)).toBeUndefined();
-    expect(badge(unread.name)).toBe("1");
-    expect(get(".ws-group-attention")).toBeNull();
-  };
-  expectOnlyUnread();
-  live.view.unmount();
-  document.getElementById("root")?.remove();
-  mountTeam(lead.id, [lead, { ...failed, lastResult: undefined }, unread]);
-  expectOnlyUnread();
-});
-
-it("aggregates folded group attention badges and archives projects", async () => {
-  await themedViewport(1280, 800, "dark");
-  const name = "batch-img-process";
-  const retryLabel = "Retrying in 3s (1/3)";
-  const lead = teamSession("lead", {
-    agents: [{ ...teamAgent, busy: true, retryLabel }],
-    git: { branch: "fix/sidebar-attention-clarity", dirty: 1, ahead: 0, behind: 0 },
-  });
-  const workers = [teamSession("first"), teamSession("second")];
-  const folder = workspace("Loose session", { cwd: "/src/image-processing-tools", unread: 3 });
-  const { receive, sock } = mountTeam(lead.id, [lead, ...workers, folder], [{ ...team, name }]);
-  const header = get(".ws-group-header.active");
-  const archive = get<HTMLButtonElement>(".ws-group-archive", header);
-  expect(archive.getAttribute("aria-label")).toBe(`Archive ${name} with its sessions`);
-  await button(`Fold ${name}`).click();
-  expect(get(".ws-group-count", header).textContent).toBe("2");
-  expect(get(".session-silence", header).textContent).toBe("Retrying (attempt 1)");
-  const folderHeader = get(".ws-group-header:not(.ws-group-project)");
-  const folderCue = () => get(".ws-group-attention", folderHeader);
-  expect(folderCue().textContent).toBe("1 unread");
-
-  const update = (ws: Workspace) => receive({ type: "workspace_updated", workspace: ws });
-  update({ ...workers[1], unread: 1 });
-  for (const [label, summary, fields] of [
-    ["Failed", "1 failed, 1 unread", { lastResult: "failed" }],
-    ["Your turn", "1 need you, 1 unread", { awaitsUser: true }],
-    ["2 need you", "2 need you", { awaitsUser: true }],
-  ] as const) {
-    update({ ...workers[0], ...fields });
-    if (label === "2 need you") update({ ...workers[1], awaitsUser: true });
-    const badge = page.getByRole("status", { name: `${name}: ${summary}` }).element();
-    expect([badge.textContent, badge.getAttribute("title")]).toEqual([label, summary]);
-  }
-
-  const toggle = button("Unfold image-processing-tools").element();
-  get(".task-delete", header).focus();
-  await userEvent.tab();
-  expect(document.activeElement).toBe(toggle);
-  await userEvent.keyboard("{Enter}");
-  expect(folderCue()).toBeNull();
-  expect(get(".session-attention", row(folder.name)).textContent).toBe("3");
-  await userEvent.keyboard(" ");
-  expect(folderCue().textContent).toBe("1 unread");
-
-  fireEvent.click(archive);
-  expect(sock.frames("archive_project")).toEqual([
-    { type: "archive_project", projectId: team.id, archived: true },
-  ]);
-});
-
-it("keeps the drawer badge through native mobile reading, peeking and resolving", async () => {
-  await page.viewport(390, 844);
-  touch = true;
-  await emulateTouch(true);
-  const consoleError = vi.spyOn(console, "error");
-  vi.spyOn(document, "hasFocus").mockReturnValue(true);
-  localStorage.setItem("wsGroupOverrides", JSON.stringify({ "project:p1": false }));
-  const { active, waiting, unread, workspaces, projects } = mobileAttention(Date.now());
-  const { sock, receive, historyPage } = mountTeam(active.id, workspaces, projects);
-  historyPage(active.id, [], { hasMore: false });
-
-  const menu = () => get<HTMLButtonElement>(".mobile-menu-btn");
-  const expectBadge = async (count: number) => {
-    const name = count
-      ? `Open workspace menu: ${count} background session${count === 1 ? "" : "s"} need${count === 1 ? "s" : ""} attention, 1 your turn${count === 2 ? ", 1 unread" : ""}`
-      : "Open workspace menu: no background sessions need attention";
-    await expect.poll(() => menu().getAttribute("aria-label")).toBe(name);
-    const badge = menu().querySelector(".attention-badge");
-    if (count) expect(badge?.textContent).toBe(String(count));
-    else expect(badge).toBeNull();
-  };
-  const tapRow = async (name: string) => {
-    await expect.poll(() => row(name)).toBeTruthy();
-    await tapCenter(row(name)!, true);
-  };
-
-  await expectBadge(2);
-  receive({ type: "workspace_seen", workspaceId: unread.id });
-  await expectBadge(1);
-  receive({ type: "workspace_updated", workspace: { ...waiting, awaitsUser: false } });
-  await expectBadge(0);
-  receive({ type: "workspace_updated", workspace: waiting });
-  receive({ type: "workspace_attention", workspaceId: unread.id, unread: unread.unread });
-  await expectBadge(2);
-
-  await openDrawerByTouch();
-  await expect
-    .poll(() => menu().getAttribute("aria-label"))
-    .toMatch(/^Close workspace menu: 2 background sessions/);
-  receive({ type: "quota_snapshot", quota: quotaReading(Date.now()) });
-  await expect.element(button("Quota")).toBeVisible();
-  const unfold = button("Unfold Project");
-  await expect.element(unfold).toHaveAttribute("aria-expanded", "false");
-  expect(row(unread.name)).toBeUndefined();
-  await expect
-    .element(page.getByRole("status", { name: "Project: 1 need you, 1 unread" }))
-    .toBeVisible();
-  await tapCenter(unfold.element(), true);
-  await tapRow(unread.name);
-  historyPage(unread.id, [], { hasMore: false });
-  const seen = { type: "mark_seen", workspaceId: unread.id };
-  await expect.poll(() => sock.frames()).toContainEqual(seen);
-  receive({ type: "workspace_seen", workspaceId: unread.id });
-  await expectBadge(1);
-
-  await openDrawerByTouch();
-  await tapRow(waiting.name);
-  await expectBadge(0);
-  await openDrawerByTouch();
-  expect(get(".session-attention", row(waiting.name))).toBeNull();
-  await tapRow(active.name);
-  await expectBadge(1);
-  receive({ type: "workspace_updated", workspace: { ...waiting, lastResult: "failed" } });
-  expect(menu().querySelector(".attention-badge-failed")).toBeTruthy();
-  receive({ type: "workspace_updated", workspace: { ...waiting, awaitsUser: false } });
-  await expectBadge(0);
-  expect(consoleError).not.toHaveBeenCalled();
-});
-
-it("opens a collapsed group's session from search and opens Debug without stealing composer focus", async () => {
-  await page.viewport(1280, 800);
-  const lead = teamSession("lead");
-  const worker = teamSession("Parser worker");
-  const { sock, receive, historyPage } = mountTeam(lead.id, [lead, worker]);
-  historyPage(lead.id, [], { hasMore: false });
-
-  await button("Fold Project").click();
-  expect(row(worker.name)).toBeUndefined();
-
-  const query = "parser";
-  const target = message("parser-hit", {
-    content: "The parser regression is fixed.",
-    agentId: teamAgent.id,
-  });
-  get(".chat-input").focus();
-  await userEvent.click(get(".search-bar .icon"));
-  expect(document.activeElement).toBe(search().element());
-  await cdp().send("Input.imeSetComposition", { text: "par", selectionStart: 3, selectionEnd: 3 });
-  await expect.element(search()).toHaveValue("par");
-  await new Promise((resolve) => setTimeout(resolve, 120));
-  expect(sock.frames("search")).toEqual([]);
-  await cdp().send("Input.insertText", { text: query });
-  await expect.poll(() => sock.frames("search")).toEqual([{ type: "search", query }]);
-  receive(searchReply(query, worker, target));
-  await page.getByText(target.content).click();
-  await expect
-    .poll(() => sock.frames())
-    .toContainEqual(expect.objectContaining({ type: "load_messages", workspaceId: worker.id }));
-  historyPage(worker.id, [target], { hasMore: false });
-  await expect.element(search()).toHaveValue(query);
-  await expect
-    .poll(() => document.querySelector(".message-highlight")?.textContent)
-    .toContain(target.content);
-  await button("Clear search").click();
-  await expect.element(search()).toHaveValue("");
-  expect(document.querySelector(".search-results")).toBeNull();
-  expect(row(worker.name)).toBeTruthy();
-
-  const composer = get(".chat-input");
-  composer.focus();
-  const debug = button("Debug tools");
-  await expect.element(debug).toHaveAttribute("aria-expanded", "false");
-  await debug.click();
-  await expect.element(debug).toHaveAttribute("aria-expanded", "true");
-  await expect.element(button("Capture debug snapshot")).toBeVisible();
-  expect(document.activeElement).toBe(composer);
-});
-
-it("shows the Quiet tooltip on focus and archives a selected session", async () => {
-  await page.viewport(1280, 800);
-  const now = Date.now();
-  vi.spyOn(Date, "now").mockReturnValue(now);
-  const lead = teamSession("lead", {
-    agents: [{ ...teamAgent, busy: true, lastStreamAt: now - 120_000 }],
-  });
-  const worker = teamSession("Worker session");
-  const { sock } = mountTeam(lead.id, [lead, worker]);
-  const header = get(".ws-group-project");
-  const quiet = get(".session-silence-quiet", header);
-  const controls = get(".ws-group-actions", header);
-
-  get(".ws-group-toggle", header).focus();
-  await userEvent.tab();
-  expect(document.activeElement).toBe(quiet);
-  const tooltip = page.getByRole("tooltip");
-  await expect.element(tooltip).toHaveTextContent("No new events for 120s");
-  await userEvent.keyboard("{Escape}");
-  await expect.element(tooltip).not.toBeInTheDocument();
-  await userEvent.tab();
-  await userEvent.tab();
-  expect(document.activeElement).toBe(get(".ws-group-archive", controls));
-
-  fireEvent.click(row(worker.name)!);
-  fireEvent.click(get('[aria-label="Archive session"]', row(worker.name)));
-  expect(sock.frames()).toContainEqual({ type: "archive_workspace", workspaceId: worker.id });
-});
-
-it("hides archive on busy sessions and expands archived projects and workers on the shelf", async () => {
-  await themedViewport(1280, 800, "light");
-  const lead = teamSession("lead");
-  const worker = teamSession("worker", { awaitsUser: true });
-  const archive = project("archived", {
-    name: "Old project",
-    archivedAt: Date.now(),
-    leadWorkspaceId: "old",
-  });
-  const old = workspace("old", {
-    projectLink: { projectId: archive.id, role: "lead" },
-    archivedAt: Date.now(),
-  });
-  const queued = teamSession("Queued worker", { queued: true });
-  const starting = teamSession("Starting worker", {
-    agents: [{ ...teamAgent, busy: true, state: "idle" }],
-  });
-  const past = workspace("Saved worker", {
-    archivedAt: old.archivedAt,
-    projectLink: { projectId: archive.id, role: "worker" },
-  });
-  const { sock } = mountTeam(lead.id, [lead, worker, queued, starting, old, past], [team, archive]);
-  const header = get(".ws-group-project");
-  const shelf = get(".ws-archived-header");
-
-  for (const busy of [queued, starting]) {
-    await hover(row(busy.name)!);
-    expect(row(busy.name)!.querySelector('[aria-label="Archive session"]')).toBeNull();
-  }
-  await hover(row(worker.name)!);
-  fireEvent.click(get('[aria-label="Archive session"]', row(worker.name)));
-  expect(sock.frames("archive_workspace")).toEqual([
-    { type: "archive_workspace", workspaceId: worker.id },
-  ]);
-  expect(header.classList.contains("active")).toBe(true);
-
-  fireEvent.click(shelf);
-  await expect.element(page.getByText(archive.name, { exact: true })).toBeVisible();
-  await page.getByText(archive.name, { exact: true }).click();
-  expect(get(".ws-shelf .ws-group-project").classList.contains("active")).toBe(true);
-  fireEvent.click(get(".ws-shelf .ws-archive-toggle"));
-  expect(
-    [...document.querySelectorAll(".ws-shelf .task-item-archived")].map(
-      (item) => item.querySelector(".task-name-text .clip")?.textContent,
-    ),
-  ).toEqual([past.name]);
-  fireEvent.click(row(past.name)!);
-  expect(row(past.name)!.classList.contains("active")).toBe(true);
-  fireEvent.click(get(".ws-shelf .ws-archive-toggle"));
-  expect(row(past.name)).toBeUndefined();
-  fireEvent.click(shelf);
-  expect(document.querySelector(".ws-shelf .ws-group-project")).toBeNull();
-});
-
-it("keeps project and loose folder actions scoped while navigating the sidebar", async () => {
-  await themedViewport(1280, 800, "light");
-  const worker = teamSession("standalone worker");
-  const folder = workspace("folder", { cwd: "/src/loose" });
-  const old = workspace("dusty", { archivedAt: Date.now() });
-  const { sock } = mountTeam(worker.id, [worker, folder, old]);
-  const header = get(".ws-group-project");
-  fireEvent.click(header);
-  expect(row(worker.name)).toBeUndefined();
-  const loose = get(".ws-group-header:not(.ws-group-project)");
-  await hover(loose);
-  fireEvent.click(get(".ws-group-add", loose));
-  const input = page.getByRole("combobox", { name: "Directory path" });
-  await expect.element(input).toHaveValue(folder.cwd);
-  await userEvent.keyboard("{Escape}");
-  expect(row(worker.name)).toBeUndefined();
-  expect(localStorage.getItem("activeWsId")).toBe(worker.id);
-  fireEvent.doubleClick(get(".ws-group-label", header));
-  const rename = page.getByRole("textbox", { name: "Project name" });
-  await userEvent.keyboard("{Escape}");
-  await expect.element(rename).not.toBeInTheDocument();
-  fireEvent.doubleClick(get(".ws-group-label", header));
-  await rename.fill("  Team name  ");
-  await userEvent.keyboard("{Enter}");
-  expect(sock.frames("rename_project")).toEqual([
-    { type: "rename_project", projectId: team.id, name: "Team name" },
-  ]);
-  expect(localStorage.getItem("activeWsId")).toBe(worker.id);
-  const clear = page.getByTitle("Delete the archived workspaces that belong to no project");
-  await expect.element(clear).not.toBeInTheDocument();
-  fireEvent.click(get(".ws-archived .ws-archived-header"));
-  await page.getByText(old.name, { exact: true }).click();
-  await expect.poll(() => localStorage.getItem("activeWsId")).toBe(old.id);
-  await clear.click();
-  expect(sock.frames("purge_archived")).toHaveLength(0);
-  await button("Delete all").click();
-  expect(sock.frames("purge_archived")).toEqual([{ type: "purge_archived", projectId: null }]);
-});
-
-it("reveals the active loose archive on entry and respects an explicit fold", async () => {
-  await themedViewport(1280, 800, "light");
-  const old = workspace("Previous session", { archivedAt: 1 });
-  const { receive } = mountTeam(old.id, [old]);
-  expect(row(old.name)).toBeTruthy();
-  fireEvent.click(get(".ws-archived-header"));
-  receive({ type: "workspace_updated", workspace: { ...old, lastMessageAt: Date.now() } });
-  expect(row(old.name)).toBeUndefined();
-});
-
-it("renders the browser bridge popover controls from Debug tools", async () => {
-  const bridgePayload = {
-    state: "waiting_for_client",
-    configured: true,
-    configuredPort: 9223,
-    port: 9223,
-    cdpUrl: "http://127.0.0.1:9223",
-    transport: "socket",
-    socket: "/Users/alice/.cache/yaat/cdp.sock",
-    detail:
-      "Waiting for client bridge (socket /Users/alice/.cache/yaat/cdp.sock is not reachable).",
-    nextStep: "Run the foreground connect command on the Chrome machine (press Ctrl-C to stop).",
-    connectCommand:
-      "ssh devbox 'cat /opt/yaat/dist/browser-bridge.mjs' | node --input-type=module - --ssh devbox --remote-socket /Users/alice/.cache/yaat/cdp.sock",
-    scriptPath: "api/browser-bridge/script",
-    checkedAt: "2026-12-22T05:00:00.000Z",
-  };
-  vi.stubGlobal(
-    "fetch",
-    vi.fn((url: string) => {
-      if (url === "api/browser-bridge/status") return Promise.resolve(Response.json(bridgePayload));
-      return Promise.resolve({ ok: true, json: () => Promise.resolve({ issues: [] }) });
-    }),
+  const { sock } = mountTeam(
+    "lead",
+    [teamSession("lead"), ...["A", "B", "C"].map((id) => teamSession(id))],
+    [project("alpha"), project("beta"), team, project("zulu")],
   );
-  await themedViewport(1280, 800, "light");
-  const active = teamSession("bridge-room");
-  mountTeam(active.id, [active]);
-  await button("Debug tools").click();
-  await button("Browser bridge").click();
-  const popover = get(".browser-bridge-popover");
-  await expect.element(page.getByText("Waiting for client", { exact: true })).toBeVisible();
-  expect(popover.querySelector(".browser-bridge-copy")).not.toBeNull();
-  expect(popover.querySelector(".browser-bridge-refresh")).not.toBeNull();
-  expect(popover.querySelector(".browser-bridge-download")).not.toBeNull();
+  await userEvent.dragAndDrop(row("A")!, row("C")!, { targetPosition: { x: 30, y: 4 } });
+  expect(sock.frames("order_sessions")).toEqual([
+    { type: "order_sessions", projectId: team.id, ids: ["B", "A", "C"] },
+  ]);
+  const header = (id: string) => get(`[data-focus-project="${id}"] .ws-group-header`);
+  const first = header("alpha");
+  await userEvent.dragAndDrop(header("zulu"), first, {
+    targetPosition: { x: 30, y: first.clientHeight - 4 },
+  });
+  expect(sock.frames("order_projects")).toEqual([
+    { type: "order_projects", ids: ["alpha", "zulu", team.id, "beta"] },
+  ]);
+  expect(header(team.id).classList.contains("active")).toBe(true);
+});
+
+it("keeps failures and missed schedules in Needs you and peeks without switching projects", async () => {
+  await page.viewport(1280, 800);
+  const lead = teamSession("lead");
+  const failed = teamSession("Resumed", { lastResult: "failed", hasTerminalFailure: true });
+  const unread = teamSession("Unread", { unread: 1, lastResult: "done" });
+  const reviewId = "Review";
+  const other = project("other", { name: "Other team", leadWorkspaceId: reviewId });
+  const review = workspace(reviewId, {
+    projectLink: { projectId: other.id, role: "lead" },
+    agents: [teamAgent],
+    schedules: [
+      {
+        id: "late",
+        workspaceId: reviewId,
+        text: "Review changes",
+        trigger: { kind: "once", runAt: 2 },
+        createdAt: 1,
+        createdBy: "user",
+        triggerId: "review",
+        status: "missed",
+      },
+    ],
+  });
+  const { receive } = mountTeam(lead.id, [lead, failed, unread, review], [team, other]);
+  expect(row(failed.name)!.textContent).not.toContain("Failed");
+  expect(row(unread.name)!.querySelector(".attention-badge")?.textContent).toBe("1");
+  expect(get(".ws-group-header.current .attention-badge")).toBeNull();
+  expect(get("#workspace-sidebar").textContent).not.toContain("Missed");
+
+  const needs = page.getByRole("button", { name: "Needs you", exact: true });
+  expect(needs.element().textContent).toContain("2");
+  await needs.click();
+  const panel = page.getByRole("region", { name: "Needs you" });
+  await expect.element(panel.getByRole("img", { name: "Run failed" })).toBeVisible();
+  await panel.getByRole("button", { name: "Dismiss failure in Resumed" }).click();
+  expect(needs.element().textContent).toContain("1");
+  await panel.getByRole("img", { name: "Missed schedule" }).click();
+  await expect.element(page.getByRole("button", { name: "Back to Project" })).toBeVisible();
+  receive({ type: "workspace_updated", workspace: { ...review, schedules: [] } });
+  await expect.element(needs).not.toBeInTheDocument();
+});
+
+it("shows the current lead and working agents as project focus changes", async () => {
+  await page.viewport(1280, 800);
+  const portrait = (name: string) => agent(name, { name, avatar: `/avatars/${name}.jpg` });
+  const running = (name: string) => ({ ...portrait(name), isDefault: false, busy: true });
+  const idle = { ...portrait("Allen"), isDefault: false };
+  const lead = teamSession("lead", { agents: [idle, portrait("Laffey"), running("Perseus")] });
+  const selected = teamSession("Selected", { agents: [portrait("Ayanami")] });
+  const working = teamSession("Running", {
+    agents: [idle, { ...portrait("Shorekeeper"), state: "idle", busy: true }, running("Ayanami")],
+  });
+  const other = project("other", { name: "Other team", leadWorkspaceId: "other-lead" });
+  const otherLead = workspace("other-lead", {
+    projectLink: { projectId: other.id, role: "lead" },
+    agents: [portrait("Perseus")],
+  });
+  const otherWorker = workspace("Review", {
+    projectLink: { projectId: other.id, role: "worker" },
+    agents: [
+      { ...portrait("Laffey"), busy: true },
+      running("Allen"),
+      running("Shorekeeper"),
+      running("Ayanami"),
+    ],
+  });
+  const members = ["Laffey", "Allen", "Shorekeeper", "Ayanami", "Perseus"];
+  const chat = workspace("Group chat", {
+    agents: members.map((name, i) => ({ ...portrait(name), isDefault: i === 0, busy: i === 4 })),
+  });
+  const duplicate = workspace("Second review", {
+    projectLink: { projectId: other.id, role: "worker" },
+    agents: [{ ...running("Ayanami"), id: "second-ayanami" }],
+  });
+  mountTeam(
+    selected.id,
+    [lead, selected, working, otherLead, otherWorker, duplicate, chat],
+    [team, other],
+  );
+  const portraits = (root: Element) => Array.from(root.querySelectorAll("img"), (img) => img.alt);
+  const current = () => portraits(get(".ws-group-header.current"));
+  expect(current()).toEqual(["Laffey", "Perseus"]);
+  expect(portraits(row(selected.name)!)).toEqual([]);
+  expect(portraits(row(working.name)!)).toEqual(["Shorekeeper", "Ayanami"]);
+  expect(portraits(row(chat.name)!)).toEqual(["Perseus", "Laffey", "Allen"]);
+  const chatLabel = "Agents in Group chat";
+  const chatTrigger = page.getByRole("button", { name: chatLabel, exact: true });
+  expect(chatTrigger.element().textContent).toContain("+2");
+  await chatTrigger.click();
+  const roster = page.getByRole("region", { name: chatLabel });
+  await expect.element(roster).toBeVisible();
+  expect(portraits(roster.element())).toEqual(members);
   await userEvent.keyboard("{Escape}");
+
+  const name = "Agents in Other team";
+  const trigger = page.getByRole("button", { name, exact: true });
+  expect(trigger.element().textContent).toContain("+1");
+  await trigger.click();
+  const panel = page.getByRole("region", { name });
+  await expect.element(panel).toBeVisible();
+  expect(panel.element().textContent).toContain(otherWorker.name);
+  expect(panel.element().textContent).toContain("Ayanami");
+  expect(panel.element().textContent).not.toContain("Perseus");
+  await userEvent.keyboard("{Escape}");
+  await expect.element(trigger).toHaveAttribute("aria-expanded", "false");
+  expect(current()).toEqual(["Laffey", "Perseus"]);
+  await page.getByText("Other projects", { exact: true }).hover();
+  await trigger.hover();
+  await expect.element(panel).toBeVisible();
+  const destination = panel.getByRole("button", { name: /Second review/ });
+  await expect.element(destination).toBeVisible();
+  await destination.hover();
+  await destination.click();
+  await expect.element(page.getByRole("button", { name: "Back to Project" })).toBeVisible();
+  expect(row(duplicate.name)?.classList.contains("active")).toBe(true);
+  expect(current()).toEqual(["Laffey", "Perseus"]);
+  await page.getByText(duplicate.name, { exact: true }).click();
+  expect(current()).toEqual(["Perseus"]);
+  expect(row(duplicate.name)?.classList.contains("active")).toBe(true);
+  expect(page.getByRole("button", { name: "Back to Project" }).query()).toBeNull();
+  await page.getByText(other.name, { exact: true }).click();
+  expect(current()).toEqual(["Perseus"]);
+  expect(get(".ws-group-header.current").classList.contains("active")).toBe(true);
+});
+
+it("separates unread sessions and stopped workers from pending dialog actions on mobile", async () => {
+  await page.viewport(390, 844);
+  const now = Date.now();
+  const { active, waiting, workspaces, projects } = mobileAttention(now);
+  waiting.agents = [{ ...teamAgent, name: "Laffey", avatar: "avatars/Laffey.jpg" }];
+  const { historyPage, receive } = mountTeam(active.id, workspaces, projects);
+  historyPage(active.id, [], { hasMore: false });
+  const menu = get(".mobile-menu-btn");
+  const summary = () => menu.getAttribute("aria-label");
+  expect(summary()).toContain("no sessions need attention");
+  expect(summary()).toContain("1 unread");
+
+  const pendingDialogs = (["questions", "confirm", "select", "editor"] as const).map((method) => ({
+    requestId: method,
+    method,
+    title: "Choose next step",
+    ...(method === "questions" && {
+      questions: [{ id: "step", question: "Continue?", options: [] }],
+    }),
+    ...(method === "select" && { options: ["Allow", "Deny"] }),
+    agentId: teamAgent.id,
+    workspaceId: waiting.id,
+    createdAt: now,
+    timeoutMs: 60_000,
+    expiresAt: now + 60_000,
+    processGeneration: 1,
+  }));
+  receive(initFrame(workspaces, { projects, pendingDialogs }));
+  expect(summary()).toContain("1 session needs attention");
+  expect(summary()).toContain("1 unread");
+  await phoneSearch().click();
+  const quick = page.getByRole("option", { name: /Waiting for confirmation/ });
+  await expect.element(quick.getByRole("img", { name: "Laffey" })).toBeVisible();
+  await expect.element(quick.getByRole("img", { name: "Waiting for confirmation" })).toBeVisible();
+  await page.getByRole("button", { name: "Workspaces", exact: true }).click();
+  const needs = page.getByRole("button", { name: "Needs you", exact: true });
+  expect(needs.element().textContent).toContain("1");
+  expect(row(waiting.name)!.textContent).not.toContain("Your turn");
+  expect(needs.element().querySelector("img")?.alt).toBe("Laffey");
+  await needs.click();
+  const panel = page.getByRole("region", { name: "Needs you" });
+  await expect.element(panel.getByRole("img", { name: "Laffey" })).toBeVisible();
+  for (const reason of [
+    "Waiting for an answer",
+    "Waiting for confirmation",
+    "Choose an option",
+    "Enter a response",
+  ])
+    await expect.element(panel.getByRole("img", { name: reason, exact: true })).toBeVisible();
+
+  const surface = panel.element();
+  await userEvent.keyboard("{Escape}");
+  await expect.element(needs).toHaveAttribute("aria-expanded", "false");
+  // A request can arrive before the browser dispatches the popover's toggle event.
+  (needs.element() as HTMLButtonElement).click();
+  expect(surface.matches(":popover-open")).toBe(true);
+  const incoming = { ...pendingDialogs[1], workspaceId: active.id, title: "Confirm changes" };
+  receive({ type: "ui_dialog_request", dialog: incoming });
+  await expect.element(page.getByRole("dialog", { name: incoming.title })).toBeVisible();
+  await expect.poll(() => surface.matches(":popover-open")).toBe(false);
+  await expect.element(needs).toHaveAttribute("aria-expanded", "false");
+  await page
+    .getByRole("dialog", { name: incoming.title })
+    .getByRole("button", { name: "Confirm" })
+    .click();
+});
+
+it("opens the chosen project when two search scopes have the same name", async () => {
+  await page.viewport(1280, 800);
+  const first = project("first", {
+    name: "Other team",
+    root: "/first",
+    leadWorkspaceId: "first-lead",
+  });
+  const second = project("second", {
+    name: "Other team",
+    root: "/second",
+    leadWorkspaceId: "second-lead",
+  });
+  const worker = workspace("Review notes", {
+    projectLink: { projectId: second.id, role: "worker" },
+  });
+  const other = workspace("Review code", {
+    projectLink: { projectId: first.id, role: "worker" },
+  });
+  const sessions = [teamSession("lead"), other, worker];
+  const { receive } = mountTeam("lead", sessions, [team, first, second]);
+  await userEvent.keyboard("{Control>}k{/Control}");
+  const input = page.getByRole("combobox", { name: "Sessions, files, code…" });
+  await input.fill('@"Other team" Review');
+  expect(page.getByRole("option", { name: /Review/ }).all()).toHaveLength(2);
+  await page.getByRole("button", { name: "Clear scope" }).click();
+  await input.fill("@oth");
+  await page
+    .getByRole("option", { name: /@Other team/ })
+    .nth(1)
+    .click();
+  expect(page.getByRole("option", { name: /Review notes/ }).query()).not.toBeNull();
+  expect(page.getByRole("option", { name: /Review code/ }).query()).toBeNull();
+
+  // An explicit choice must survive a rename, including a new name collision.
+  await page.getByRole("button", { name: "Clear scope" }).click();
+  receive(initFrame(sessions, { projects: [team, first, { ...second, name: "Design" }] }));
+  await input.fill("@des");
+  await userEvent.keyboard("{Enter}");
+  await expect.element(page.getByRole("button", { name: "Clear scope" })).toBeVisible();
+  for (const name of [second.name, second.id]) {
+    receive(initFrame(sessions, { projects: [team, { ...first, name }, second] }));
+    expect(page.getByRole("option", { name: /Review notes/ }).query()).not.toBeNull();
+    expect(page.getByRole("option", { name: /Review code/ }).query()).toBeNull();
+  }
+});
+
+it("browses recent archived workers separately from chats and restores a filtered older session", async () => {
+  await page.viewport(390, 844);
+  const lead = teamSession("lead");
+  const past = Array.from({ length: 5 }, (_, i) =>
+    teamSession(i ? "Review " + i : "Review", { archivedAt: 100 + i }),
+  );
+  const chat = workspace("Archived chat", { archivedAt: 120 });
+  const { sock } = mountTeam(lead.id, [lead, ...past, chat]);
+  await openPhoneDrawer();
+  await page.getByRole("button", { name: "Archived", exact: true }).click();
+  const drawer = page.getByRole("region", { name: "Archived", exact: true });
+  const filter = drawer.getByRole("searchbox");
+  await expect.element(filter).toBeVisible();
+  await expect
+    .element(drawer.getByRole("button", { name: "Open archived Review 4" }))
+    .toBeVisible();
+  expect(drawer.getByRole("button", { name: /Open archived Review/ }).all()).toHaveLength(3);
+  await filter.fill("Review");
+  expect(
+    drawer
+      .getByRole("button", { name: /Open archived Review/ })
+      .all()
+      .map((row) => row.element().getAttribute("aria-label")),
+  ).toEqual(["Open archived Review", "Open archived Review 4", "Open archived Review 3"]);
+  await drawer.getByRole("button", { name: /See all/ }).click();
+  expect(drawer.getByRole("button", { name: /Open archived Review/ }).all()).toHaveLength(5);
+  expect(drawer.getByRole("button", { name: "Open archived Archived chat" }).query()).toBeNull();
+  await filter.fill("Review 1 " + team.name);
+  await drawer.getByRole("button", { name: "Open archived Review 1" }).hover();
+  await drawer.getByRole("button", { name: "Restore Review 1" }).click();
+  expect(sock.frames("unarchive_workspace")).toMatchObject([{ workspaceId: past[1].id }]);
+  expect(location.search).not.toContain("Review");
+});
+
+it("keeps phone Peek back beside the title and opens secondary panels without losing the return target", async () => {
+  await page.viewport(390, 844);
+  const home = teamSession("lead");
+  const other = project("other", { name: "Other team", leadWorkspaceId: "other-lead" });
+  const worker = workspace("worker", {
+    name: "Frontend improvement",
+    projectLink: { projectId: other.id, role: "worker" },
+    agents: [agent("a", { name: "Alice", busy: true, state: "working" })],
+    git: { branch: "stable/frontend", dirty: 88, ahead: 0, behind: 0 },
+  });
+  const { historyPage } = mountTeam(
+    home.id,
+    [
+      home,
+      workspace("other-lead", {
+        projectLink: { projectId: other.id, role: "lead" },
+        agents: [teamAgent],
+      }),
+      worker,
+    ],
+    [team, other],
+  );
+  historyPage(home.id, []);
+  await openPhoneDrawer();
+  const label = "Agents in Other team";
+  await page.getByRole("button", { name: label, exact: true }).click();
+  await page
+    .getByRole("region", { name: label })
+    .getByRole("button", { name: /Frontend improvement/ })
+    .click();
+  historyPage(worker.id, []);
+  const back = page.getByRole("button", { name: "Back to Project" });
+  await expect.element(back).toBeVisible();
+  const bounds = back.element().getBoundingClientRect();
+  const title = get(".panel-title").getBoundingClientRect();
+  expect(title.top).toBeLessThan(bounds.bottom);
+  expect(title.left).toBeGreaterThanOrEqual(bounds.right);
+  await page.getByRole("button", { name: "More panels" }).click();
+  await page.getByRole("button", { name: "Verify", exact: true }).click();
+  await page.getByRole("button", { name: "Close Verify" }).click();
+  await back.click();
+  await expect.element(back).not.toBeInTheDocument();
+});
+
+it("keeps the phone drawer open on project selection until a worker is chosen", async () => {
+  await page.viewport(390, 844);
+  const other = project("other", { name: "Other team", leadWorkspaceId: "other-lead" });
+  const group = { projectId: other.id };
+  const { historyPage, sock } = mountTeam(
+    "lead",
+    [
+      teamSession("lead"),
+      workspace("other-lead", {
+        unread: 1,
+        projectLink: { ...group, role: "lead" },
+        agents: [teamAgent],
+      }),
+      workspace("worker", {
+        name: "Build task",
+        projectLink: { ...group, role: "worker" },
+        agents: [{ ...teamAgent, busy: true, state: "working" }],
+      }),
+    ],
+    [team, other],
+  );
+  historyPage("lead", []);
+  const closeDrawer = page.getByRole("button", { name: /^Close workspace menu:/ });
+  await openPhoneDrawer();
+  const projectName = page
+    .getByTitle("Open the lead of Other team")
+    .getByText(other.name, { exact: true });
+  await projectName.click();
+  await expect.element(closeDrawer).toHaveAttribute("aria-expanded", "true");
+  historyPage("other-lead", [
+    message("update", { agentId: teamAgent.id, content: "Ready for review." }),
+  ]);
+  const seen = () => sock.frames("mark_seen").map((frame) => frame.workspaceId);
+  await expect.element(page.getByText("Build task", { exact: true })).toBeVisible();
+  expect(seen()).not.toContain("other-lead");
+  await expect
+    .element(page.getByRole("button", { name: "Agents in Other team", exact: true }))
+    .toBeVisible();
+  await projectName.click();
+  await expect.element(closeDrawer).toHaveAttribute("aria-expanded", "true");
+  await page.getByText("Build task", { exact: true }).click();
+  await expect.element(phoneSearch()).toHaveAttribute("aria-expanded", "false");
+  expect(get(".panel-title").textContent).toContain("Build task");
+  expect(seen()).not.toContain("other-lead");
+  await openPhoneDrawer();
+  await projectName.click();
+  await closeDrawer.click();
+  await expect.poll(seen).toContain("other-lead");
+});
+
+it("keeps focus in the phone switcher without activating the keyboard", async () => {
+  await page.viewport(390, 844);
+  mountTeam("lead", [teamSession("lead"), teamSession("Review")]);
+  await phoneSearch().click();
+  const dialog = page.getByRole("dialog", { name: "Command palette" });
+  await expect.element(dialog.getByRole("option", { name: /Review/ })).toBeVisible();
+  await expect.element(dialog).toHaveFocus();
+});
+
+it("narrows a phone search to archived sessions or issues within a project", async () => {
+  await page.viewport(320, 640);
+  const second = project("other", {
+    name: "Other team",
+    leadWorkspaceId: "remote",
+    objectives: [objective("draft/nav")],
+  });
+  const { sock } = mountSocketApp(
+    "lead",
+    initFrame(
+      [
+        teamSession("lead"),
+        teamSession("@draft", { archivedAt: 1 }),
+        workspace("remote", { projectLink: { projectId: second.id, role: "lead" } }),
+      ],
+      {
+        projects: [team, second],
+        issues: {
+          [team.id]: [issueModule("ui", { issues: [issue("draft-ui")] })],
+          other: [issueModule("nav", { issues: [issue("draft/nav")] })],
+        },
+      },
+    ),
+  );
+  await phoneSearch().click();
+  const dialog = page.getByRole("dialog", { name: "Command palette" });
+  const button = (name: string) => dialog.getByRole("button", { name, exact: true });
+  await button("Files").click();
+  await expect.element(dialog.getByRole("combobox")).not.toHaveFocus();
+  await button("Archived").click();
+  const input = dialog.getByRole("combobox");
+  await input.fill("@draft");
+  await expect
+    .element(dialog.getByRole("option").getByText("@draft", { exact: true }))
+    .toBeVisible();
+  await input.fill("draft");
+  await button("Issues").click();
+  expect(dialog.getByRole("option").all()).toHaveLength(2);
+  await button("Project").click();
+  await dialog.getByRole("option", { name: /@Other team/ }).click();
+  await expect.element(input).toHaveValue("draft");
+  const result = dialog.getByRole("option");
+  await expect.element(result.getByText("draft/nav", { exact: true })).toBeVisible();
+  await result.click();
+  const detail = page.getByRole("complementary", { name: "Issue draft/nav" });
+  await expect.element(detail.getByText("text of draft/nav", { exact: true })).toBeVisible();
+  expect(sock.frames("search").filter((f) => f.query)).toHaveLength(0);
+});
+
+it("appends late requests without moving an earlier target", async () => {
+  await page.viewport(390, 844);
+  const sessions = [
+    teamSession("lead"),
+    ...Array.from({ length: 8 }, (_, i) => teamSession("Task " + i, { lastMessageAt: i })),
+  ];
+  const snapshot = (...failed: string[]) =>
+    initFrame(
+      sessions.map((w) => ({ ...w, hasTerminalFailure: failed.includes(w.id) })),
+      { projects: [team] },
+    );
+  const { sock } = mountSocketApp("lead", snapshot());
+  const { receive } = socketReceiver(sock);
+  await phoneSearch().click();
+  const list = page.getByRole("listbox", { name: "Results" });
+  await expect.element(list).toBeVisible();
+  const rows = list.getByRole("option");
+  const firstNew = rows.nth(rows.all().length);
+  receive(snapshot("Task 1"));
+  expect(firstNew.getByText("Task 1", { exact: true }).query()).not.toBeNull();
+  receive(snapshot("Task 1", "Task 0"));
+  expect(firstNew.getByText("Task 1", { exact: true }).query()).not.toBeNull();
+  expect(rows.last().getByText("Task 0", { exact: true }).query()).not.toBeNull();
+});
+
+it("edits a chat title inline and cancels without sending a rename", async () => {
+  await page.viewport(1280, 800);
+  const { sock } = mountSocketApp("chat", initFrame([workspace("chat", { name: "Notes" })]));
+  await userEvent.dblClick(row("Notes")!.querySelector(".clip")!);
+  const field = page.getByRole("textbox", { name: "Chat title" });
+  await field.fill("Discard");
+  await userEvent.keyboard("{Escape}");
+  expect(sock.frames("rename_chat")).toEqual([]);
+  await userEvent.hover(row("Notes")!);
+  await page.getByRole("button", { name: "Rename chat" }).click();
+  await field.fill("  Research  ");
+  await userEvent.keyboard("{Enter}");
+  expect(sock.frames("rename_chat")).toEqual([
+    { type: "rename_chat", workspaceId: "chat", title: "Research" },
+  ]);
 });

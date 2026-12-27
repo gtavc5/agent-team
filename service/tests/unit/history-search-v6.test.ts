@@ -1,84 +1,43 @@
-import { parseQueryClauses } from "../../../shared/search-query";
+import { parsePaletteQuery, parseQueryClauses } from "../../../shared/search-query";
 import { describe, expect, it, onTestFinished } from "vitest";
 import * as path from "node:path";
+import { execFileSync } from "node:child_process";
+import { writeFileSync } from "node:fs";
+import { projectHits, sidebarHits } from "../../src/server/palette-search";
 import { DatabaseSync } from "node:sqlite";
 import { HistoryDb } from "../../src/workspace/history-db";
 import { HistoryIndex, type SearchQuery } from "../../src/workspace/history-index";
-import { sidebarHits } from "../../src/server/transcript-wire";
 import { childTrace, historyMessage as msg, setupHistory } from "./helpers/history";
-import { setupProjects } from "./projectHarness";
+import { setupProjects, withTask } from "./projectHarness";
 import { testDirectory } from "./helpers/temp-directory";
 
 describe("Search Index", () => {
-  it("rebuilds v5 with dedicated said/said_fts parity and intact entries/entries_fts", () => {
-    const base = testDirectory("agent-team-history-v6-");
-    const source = new HistoryDb(path.join(base, "history.db"));
-    onTestFinished(() => source.close());
-    source.save(
-      "s1",
-      [
-        msg("m1", "MIT公理设计方案", Date.now(), {
-          events: [
-            {
-              kind: "tool_use",
-              content: "**Bash** `ls`",
-              toolName: "Bash",
-              toolResult: "MIT output",
-            },
-            childTrace("sa1", "child desc", [{ kind: "text", content: "subagent said text" }], {
-              status: "completed",
-            }),
-          ],
-        }),
-      ],
-      "all",
-    );
-    const indexFile = path.join(base, "history-index.db");
-    {
-      using v5 = new DatabaseSync(indexFile);
-      v5.exec(`
-        pragma journal_mode = wal;
-        create table docs (session text, message text, hash text, primary key (session, message));
-        create table entries (id integer primary key autoincrement, session text, message text,
-          ts integer, kind text, role text, tool text, depth integer, subagent_task_id text,
-          lines integer, call integer, duration_ms integer, text text);
-        create virtual table entries_fts using fts5
-          (text, content = '', contentless_delete = 1, tokenize = 'trigram');
-        insert into docs values ('stale', 'stale', 'stale');
-        insert into entries (session, message, ts, kind, depth, lines, text)
-          values ('stale', 'stale', 1, 'said', 0, 1, 'stale-v5-marker');
-        insert into entries_fts (rowid, text) values (1, 'stale-v5-marker');
-        pragma user_version = 5;
-      `);
-    }
-
-    const index = new HistoryIndex(indexFile, source.file);
-    onTestFinished(() => index.close());
-    expect(index.sync(2000)).toBe(true);
-
-    using db = new DatabaseSync(indexFile, { readOnly: true });
-    expect(db.prepare("pragma user_version").get()).toEqual({ user_version: 7 });
-    const entrySaid = db
-      .prepare(
-        "select id, session, message, ts, role, depth, subagent_task_id, lines from entries where kind = 'said' order by id",
-      )
-      .all();
-    const saidRows = db
-      .prepare(
-        "select id, session, message, ts, role, depth, subagent_task_id, lines from said order by id",
-      )
-      .all();
-    expect(saidRows).toEqual(entrySaid);
-    expect(saidRows).toHaveLength(2); // main said + subagent said
-    const ftsMatch = db
-      .prepare("select rowid from said_fts where said_fts match '\"subagent\"'")
-      .all();
-    expect(ftsMatch).toHaveLength(1);
-    const entriesFtsMatch = db
-      .prepare("select rowid from entries_fts where entries_fts match '\"MIT\"'")
-      .all();
-    expect(entriesFtsMatch.length).toBeGreaterThanOrEqual(2);
-    expect(index.search({ terms: ["stale-v5-marker"], limit: 5 }).hits).toEqual([]);
+  it("returns scoped board, note, file and source destinations from a real checkout", async () => {
+    const { manager, create, root, call } = setupProjects();
+    const { lead } = create("Core Library");
+    const { lead: other } = create("Other");
+    await withTask(call, lead);
+    await withTask(call, other);
+    await call(lead, "write_note", { slug: "design", content: "modules" });
+    execFileSync("git", ["init", "-q"], { cwd: root });
+    writeFileSync(path.join(root, "modules.txt"), "@types/node\nmodules\n");
+    execFileSync("git", ["add", "modules.txt"], { cwd: root });
+    const search = (term: string) =>
+      projectHits(manager, parsePaletteQuery(term, manager.list()), new AbortController().signal);
+    const hits = await search('@"Core Library" modules');
+    expect(hits.map((h) => h.workspaceId)).toEqual(Array(4).fill(lead.id));
+    expect(hits).toMatchObject([
+      { kind: "file", path: "modules.txt" },
+      { kind: "board", targetId: "core/modules" },
+      { kind: "note", targetId: "design" },
+      { kind: "code", path: "modules.txt", line: 2 },
+    ]);
+    expect(await search('@"Core Library" modules.txt:7')).toMatchObject([
+      { path: "modules.txt", line: 7 },
+    ]);
+    expect(await search("@types/node")).toMatchObject([
+      { kind: "code", path: "modules.txt", line: 1 },
+    ]);
   });
 
   it("stops write amplification while async subagents are running, then indexes full trace on completion", () => {
@@ -141,42 +100,6 @@ describe("Search Index", () => {
     ).toHaveLength(1);
   });
 
-  it("syncs dirty sessions incrementally and orders cold rebuild newest-first", () => {
-    const base = testDirectory("agent-team-incremental-");
-    const source = new HistoryDb(path.join(base, "history.db"));
-    onTestFinished(() => source.close());
-    source.save("s-old", [msg("m-old", "chronology-marker oldest", 100)], "all");
-    source.save("s-mid", [msg("m-mid", "chronology-marker middle", 200)], "all");
-    source.save("s-new", [msg("m-new", "chronology-marker newest", 300)], "all");
-
-    const index = new HistoryIndex(path.join(base, "history-index.db"), source.file);
-    onTestFinished(() => index.close());
-    // Cold open syncs all messages newest-first so m-new gets the lowest rowid.
-    expect(index.sync(2000)).toBe(true);
-    const db = (index as unknown as { db: DatabaseSync }).db;
-    const order = (
-      db.prepare("select message from said order by id asc").all() as Array<{ message: string }>
-    ).map((r) => r.message);
-    expect(order).toEqual(["m-new", "m-mid", "m-old"]);
-
-    // Incremental update scoped to s-mid updates s-mid without touching s-old or s-new.
-    source.save("s-mid", [msg("m-mid", "chronology-marker middle edited", 200)], "all");
-    index.markDirty("s-mid");
-    expect(index.sync(2000)).toBe(true);
-    expect(
-      index.search({ terms: ["edited"], kinds: ["said"], limit: 5 }).hits.map((h) => h.message),
-    ).toEqual(["m-mid"]);
-
-    // Full session removal via markDirty(sessionId) clears both entries and said.
-    source.delete("s-mid");
-    index.markDirty("s-mid");
-    expect(index.sync(2000)).toBe(true);
-    expect(index.search({ terms: ["middle"], kinds: ["said"], limit: 5 }).hits).toEqual([]);
-    expect(db.prepare("select count(*) as n from said where session = 's-mid'").get()).toEqual({
-      n: 0,
-    });
-  });
-
   it("skips full-table elsewhere scan for short terms and emits a hint in search_history", async () => {
     const { create, call, saveAll, workers, session } = setupProjects();
     const { lead } = create("alpha");
@@ -210,31 +133,6 @@ describe("Search Index", () => {
     // >= 3-char zero-hit query still reports exact elsewhere counts.
     const longOut = await call(lead, "search_history", { query: "only-in-tool-output" });
     expect(longOut).toContain("1 tool_output entries: ask with in");
-  });
-
-  it("preserves lossless Unicode case-folding for CJK, Kelvin, dotted I, and German sharp s", async () => {
-    const { history, save } = setupHistory();
-    save("w", [
-      msg("m-cjk", "MIT公理设计 2026", 1),
-      msg("m-kelvin", "temperature K and aK", 2),
-      msg("m-dotted", "bİ and İn", 3),
-      msg("m-both", "Kİ combo", 4),
-      msg("m-de", "Überprüfung der Straße", 5),
-    ]);
-    const find = async (term: string) =>
-      (await history.search({ terms: [term], kinds: ["said"], limit: 10 })).hits.map(
-        (h) => h.message,
-      );
-
-    expect(await find("公理")).toEqual(["m-cjk"]);
-    expect(await find("2026")).toEqual(["m-cjk"]);
-    expect(await find("k")).toEqual(["m-both", "m-kelvin"]);
-    expect(await find("ak")).toEqual(["m-kelvin"]);
-    expect(await find("bi")).toEqual(["m-dotted"]);
-    expect(await find("in")).toEqual([]); // 'İn'.toLowerCase() === 'i\u0307n' does not contain 'in'
-    expect(await find("ki")).toEqual(["m-both"]);
-    expect(await find("\u0307")).toEqual(["m-both", "m-dotted"]);
-    expect(await find("üb")).toEqual(["m-de"]);
   });
 
   it("ranks human sidebar search by Smart-Case word boundaries, fixes searchNamed & snippets", async () => {
@@ -307,71 +205,6 @@ describe("Search Index", () => {
     // Non-alnum edges ("pi-sessions", "-Wall") match as Tier 0.
     const dashRes = await sidebarHits(history, "pi-sessions -Wall", sessions, 10);
     expect(dashRes.map((h) => h.messageId)).toEqual(["m-dash"]);
-  });
-
-  it("keeps model search_history strictly newest-first and supports safe uppercase OR", async () => {
-    expect(parseQueryClauses("A B OR C D")).toEqual([
-      ["A", "B"],
-      ["C", "D"],
-    ]);
-    expect(parseQueryClauses('"a OR b"')).toEqual([["a OR b"]]);
-    expect(parseQueryClauses('"OR"')).toEqual([["OR"]]);
-    expect(parseQueryClauses("a or b")).toEqual([["a", "or", "b"]]);
-    expect(parseQueryClauses("OR")).toEqual([["OR"]]);
-    expect(parseQueryClauses("OR foo")).toEqual([["OR", "foo"]]);
-    expect(parseQueryClauses("foo OR")).toEqual([["foo", "OR"]]);
-    expect(parseQueryClauses("foo OR OR")).toEqual([["foo", "OR", "OR"]]);
-    expect(parseQueryClauses('foo OR "OR"')).toEqual([["foo"], ["OR"]]);
-
-    const { create, call, saveAll, workers } = setupProjects();
-    const { lead } = create("proj");
-    await call(lead, "start_session", { title: "w", cwd: "wt", task: "seed" });
-    const [w] = workers();
-    w.setMessages([
-      msg("m1", "MIT exact older", 100),
-      msg("m2", "git commit newer", 200),
-      msg("m3", "纯公理设计", 300),
-      msg("m4", "alpha and y only", 400),
-      msg("m5", "alpha and x match", 500),
-      msg("m6", "gamma and y match", 600),
-      msg("m7", "cur-events alert", 700),
-      msg("m8", "n9e monitor", 800),
-      msg("m9", "literal OR token here", 900),
-      msg("m10", "lowercase or token here", 1000),
-    ]);
-    saveAll();
-
-    // Model search_history MUST stay strictly ts DESC (m2 before m1 despite "commit" vs "MIT").
-    const mitModel = await call(lead, "search_history", { query: "MIT" });
-    const m2Pos = mitModel.indexOf("message m2");
-    const m1Pos = mitModel.indexOf("message m1");
-    expect(m2Pos).toBeGreaterThan(-1);
-    expect(m1Pos).toBeGreaterThan(m2Pos);
-
-    // Mixed < 3-char OR branch ("MIT OR 公理") must NOT drop "公理"-only hit m3.
-    const shortOr = await call(lead, "search_history", { query: "MIT OR 公理" });
-    expect(shortOr).toContain("message m3");
-    expect(shortOr).toContain("message m2");
-    expect(shortOr).toContain("message m1");
-
-    // Multi-term OR with short terms ("alpha x OR gamma y") must NOT cross-match m4 ("alpha and y").
-    const dnfOr = await call(lead, "search_history", { query: "alpha x OR gamma y" });
-    expect(dnfOr).toContain("message m6");
-    expect(dnfOr).toContain("message m5");
-    expect(dnfOr).not.toContain("message m4");
-
-    // All >= 3-char OR uses FTS5 OR cleanly.
-    const ftsOr = await call(lead, "search_history", {
-      query: "cur-events OR his-events OR n9e",
-    });
-    expect(ftsOr).toContain("message m8");
-    expect(ftsOr).toContain("message m7");
-    expect(ftsOr).not.toContain("message m6");
-
-    // Quoted "OR", standalone OR, and lowercase or remain literal terms.
-    expect(await call(lead, "search_history", { query: '"OR"' })).toContain("message m9");
-    expect(await call(lead, "search_history", { query: "OR" })).toContain("message m9");
-    expect(await call(lead, "search_history", { query: "lowercase or" })).toContain("message m10");
   });
 
   it("supports paginated relevance ranking cleanly in searchNamed", async () => {

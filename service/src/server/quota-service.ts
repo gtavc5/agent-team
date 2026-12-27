@@ -5,12 +5,13 @@ import {
   type GeminiPool,
 } from "../quota/gemini-pools";
 import { backendForModel } from "../config/presets";
+import { QUOTA_STALE_AFTER } from "../../../shared/quota";
 import { QuotaMonitor, type QuotaRefreshOptions } from "../quota/monitor";
 import { oauthAdapters, type OAuthQuotaContext } from "../quota/oauth";
 import { QuotaAdapterRegistry } from "../quota/registry";
 import { NATIVE_CODEX, providerId, unavailable } from "../quota/schema";
 import { ACP, ACP_PREPARE_STEP } from "../acp-provider/primitives/constants";
-import { type AgyUpdater, inspectAcpRuntime } from "../acp-provider/agy";
+import { inspectAcpRuntime } from "../acp-provider/agy";
 import type { LocalHost } from "../session/host";
 import { AcpQuotaSource, normalizeAcpSnapshot } from "./acp-quota-source";
 import { CodexQuotaSource } from "./native-codex-quota";
@@ -25,7 +26,6 @@ export interface ServerQuotaServiceDeps {
   hasClients: () => boolean;
   piHomeDir?: string;
   hostPiAgentDir?: string;
-  agyUpdater?: AgyUpdater;
   broadcastQuota: (quota: ReturnType<ServerQuotaService["state"]>) => void;
 }
 
@@ -34,7 +34,6 @@ const hasAcpModel = (models: readonly { id: string }[]) =>
 
 export class ServerQuotaService {
   private readonly codexQuota: CodexQuotaSource;
-  private readonly acpQuota: AcpQuotaSource;
   private readonly oauthStore: PiOAuthCredentialStore;
   readonly monitor: QuotaMonitor<OAuthQuotaContext>;
   readonly geminiPools: GeminiPoolRouter;
@@ -47,11 +46,6 @@ export class ServerQuotaService {
       changed: () => deps.broadcastQuota(this.state()),
     });
     this.codexQuota = new CodexQuotaSource(deps.hasCodexQuota);
-    this.acpQuota = new AcpQuotaSource(
-      deps.hasAcpQuota ?? (() => false),
-      undefined,
-      deps.agyUpdater,
-    );
     this.oauthStore = new PiOAuthCredentialStore({
       piHomeDir: deps.piHomeDir,
       hostPiAgentDir: deps.hostPiAgentDir,
@@ -59,7 +53,11 @@ export class ServerQuotaService {
     this.monitor = new QuotaMonitor(
       (quota) => deps.broadcastQuota(this.state(quota)),
       new QuotaAdapterRegistry<OAuthQuotaContext>(
-        [this.codexQuota, this.acpQuota, ...oauthAdapters()],
+        [
+          this.codexQuota,
+          new AcpQuotaSource(deps.hasAcpQuota ?? (() => false)),
+          ...oauthAdapters(),
+        ],
         55_000,
       ),
       deps.dispatchAllowed,
@@ -70,22 +68,8 @@ export class ServerQuotaService {
     return this.monitor.inFlight || this.oauthStore.inFlight;
   }
 
-  get agyUpdateInFlight(): boolean {
-    return this.acpQuota.updateInFlight;
-  }
-
-  maybeUpdateAgy(): void {
-    if (!this.deps.isClosing()) void this.acpQuota.maybeUpdate(process.env);
-  }
-
   stop(): void {
     this.monitor.stop();
-    this.acpQuota.stop();
-  }
-
-  async close(): Promise<void> {
-    this.stop();
-    await this.acpQuota.close();
   }
 
   state(quota = this.monitor.state()) {
@@ -139,8 +123,6 @@ export class ServerQuotaService {
 
   refresh(options?: QuotaRefreshOptions): void {
     if (this.deps.isClosing()) return;
-    // Trigger Windows hidden agy updates even when ACP is unready (e.g., < 1.5.30 or logged out).
-    this.maybeUpdateAgy();
     void this.monitor.refresh(() => this.oauthStore.context(), options);
   }
 
@@ -151,6 +133,25 @@ export class ServerQuotaService {
     return this.monitor.state().rows.some((row) => row.provider === parsed.data)
       ? parsed.data
       : undefined;
+  }
+
+  nextCodexReset(): number | undefined {
+    const now = Date.now();
+    let next: number | undefined;
+    // The monitor retains failed observations and separate limit IDs (e.g. other model pools).
+    for (const row of this.monitor.state().rows) {
+      if (
+        row.provider !== NATIVE_CODEX ||
+        !/^codex$/i.test(row.name) ||
+        row.availability !== "available" ||
+        now - row.observedAt >= QUOTA_STALE_AFTER
+      )
+        continue;
+      for (const { resetsAt } of row.windows) {
+        if (resetsAt && resetsAt > now && (next === undefined || resetsAt < next)) next = resetsAt;
+      }
+    }
+    return next;
   }
 
   onCodexQuotaChanged(wasQuotaConfigured: boolean, notify: boolean): void {

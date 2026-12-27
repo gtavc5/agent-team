@@ -6,6 +6,8 @@ import type {
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import type { Message, Model } from "@earendil-works/pi-ai";
+import { resolveAcpModelId } from "./primitives/models";
 
 import { inspectAcpRuntime } from "./agy";
 import { forkOrigin } from "./acp/fork";
@@ -19,6 +21,7 @@ import {
 } from "./runtime";
 import { acquireSharedRuntime, releaseSharedRuntime } from "./shared-runtime";
 import { completeAntigravityArguments } from "./command-completions";
+import { readContinuity, verifiedProjection } from "./primitives/continuity";
 import { registerCompaction } from "./compaction";
 
 export default function antigravityAcpExtension(pi: ExtensionAPI): void {
@@ -33,6 +36,22 @@ export function registerAntigravityAcp(
   const { runtime, provider } = shared;
   pi.registerProvider(provider);
   registerCompaction(pi, runtime);
+
+  pi.events.on("yaat:acp-replay", (data) => {
+    const request = data as {
+      sessionId: string;
+      model: Model<"antigravity-acp">;
+      projected: Message[];
+      continuation?: ReturnType<typeof runtime.replayContinuation>;
+    };
+    const level = pi.getThinkingLevel();
+    const modelId = resolveAcpModelId(request.model, level === "off" ? undefined : level);
+    request.continuation = runtime.replayContinuation(
+      request.sessionId,
+      modelId,
+      request.projected,
+    );
+  });
 
   function helperLoadout(names: string[], providerId: string | undefined): string[] {
     const helpers = [PERMISSION_TOOL_NAME];
@@ -126,7 +145,7 @@ export function registerAntigravityAcp(
           `Active bindings: ${snapshot.bindings}`,
           formatMetrics(snapshot.metrics),
           ...snapshot.processes.flatMap((item) => [
-            `• pid=${item.pid ?? "?"} generation=${item.generation} model=${item.modelId} confirmedMode=${item.confirmedPermissionMode} acpMode=${item.confirmedAcpModeId} alive=${item.alive} restored=${item.restored} agent=${item.agentVersion ?? "?"} piBridge=${item.piBridge} permission=${item.waitingForPermission} tools=${item.waitingForTools} ignoredStdoutNoise=${item.ignoredStdoutNoiseLines}`,
+            `• pid=${item.pid ?? "?"} generation=${item.generation} model=${item.modelId}${item.observedContextSize ? ` contextSize=${item.observedContextSize}` : ""} confirmedMode=${item.confirmedPermissionMode} acpMode=${item.confirmedAcpModeId} alive=${item.alive} restored=${item.restored} agent=${item.agentVersion ?? "?"} piBridge=${item.piBridge} permission=${item.waitingForPermission} tools=${item.waitingForTools} ignoredStdoutNoise=${item.ignoredStdoutNoiseLines}`,
             `  omitted Pi tools: ${item.omittedTools.length ? item.omittedTools.map((tool) => `${tool.name} (${tool.reason})`).join("; ") : "none"}`,
             ...(verbose && item.stderrTail ? [`  stderr (redacted): ${item.stderrTail}`] : []),
             ...(item.diagnosticsPath ? [`  diagnostics: ${item.diagnosticsPath}`] : []),
@@ -143,7 +162,19 @@ export function registerAntigravityAcp(
   });
 
   function bindSession(ctx: ExtensionContext) {
-    runtime.setSessionUi(ctx.sessionManager.getSessionId(), {
+    const id = ctx.sessionManager.getSessionId();
+    runtime.setSessionUi(id, {
+      projection: async (messages, signal) => {
+        if (ctx.sessionManager.getSessionId() !== id) return {};
+        const task = ctx.sessionManager.getBranch().some((e) => e.type === "compaction");
+        const live = await readContinuity(
+          pi,
+          messages,
+          task,
+          signal ?? new AbortController().signal,
+        );
+        return verifiedProjection(messages, live);
+      },
       notify: (message, level) => ctx.ui.notify(message, level),
       setRetryStatus: (status) => ctx.ui.setStatus("antigravity-acp-retry", status),
     });

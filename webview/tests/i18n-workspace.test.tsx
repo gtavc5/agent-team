@@ -1,12 +1,10 @@
 import { agent, quotaReading, workspace, systemStatusFixture } from "./helpers/fixtures";
 import { sidebarProps } from "./helpers/sidebar";
 import { cliceProject, cliceSessions } from "./helpers/projectApp";
-import { MobileMenuButton } from "../src/sidebar/MobileMenuButton";
 import { cleanup, act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { resetLocaleForTests, setLocaleOverride, setServerLanguage } from "../src/ui/i18n";
 import { tWorkspace, workspaceMessages } from "../src/ui/i18n/workspace";
-import { groupWorkspaces } from "../src/sidebar/groups";
 import type { QuotaRow } from "../../shared/quota";
 import { QuotaPanel } from "../src/sidebar/QuotaPanel";
 import { detailWindowLabel, quotaRowLabels, shortWindowLabel } from "../src/sidebar/quota";
@@ -20,7 +18,7 @@ import {
   CreateProjectDialog,
   CreateWorkspaceDialog,
 } from "../src/workspace/dialogs";
-import { ExtensionUi } from "../src/workspace/ExtensionUi";
+import { ExtensionNotices, ExtensionUi } from "../src/workspace/ExtensionUi";
 import { GitBar } from "../src/workspace/GitBar";
 import { ReportSwitch } from "../src/workspace/ReportSwitch";
 import { RoleTag } from "../src/workspace/RoleTag";
@@ -92,127 +90,6 @@ describe("Sidebar and groups localization", () => {
     fireEvent.change(select, { target: { value: "" } });
     expect(screen.getByRole("combobox", { name: "显示语言" })).toBe(select);
     expect(screen.getByTitle("新建会话")).toBeTruthy();
-  });
-  it("announces failures alongside pending replies in the mobile menu", () => {
-    setServerLanguage("zh-CN");
-    const menu = (yourTurn: number) => (
-      <MobileMenuButton
-        onClick={() => {}}
-        attention={{ count: 1 + yourTurn, failed: 1, yourTurn, unread: 0, missed: 0 }}
-      />
-    );
-    const { rerender } = render(menu(0));
-    expect(screen.getByRole("button", { name: /1 个失败/ })).toBeTruthy();
-    rerender(menu(1));
-    expect(screen.getByRole("button", { name: /1 个等待你回复，1 个失败/ })).toBeTruthy();
-  });
-
-  it("localizes groups fallback label and sidebar controls in zh-CN, falling back cleanly to en", () => {
-    setServerLanguage("简体中文");
-
-    const noPathGroup = groupWorkspaces([{ ...looseArchived, archivedAt: undefined }]);
-    expect(noPathGroup[0].key).toBe("(no path)");
-    expect(noPathGroup[0].label).toBe("（无路径）");
-
-    const { container, rerender } = render(
-      <>
-        <MobileMenuButton
-          expanded={true}
-          onClick={vi.fn()}
-          connected={false}
-          attention={{ count: 0, failed: 0, yourTurn: 0, unread: 0, missed: 0 }}
-        />
-        <Sidebar {...baseProps()} />
-      </>,
-    );
-
-    expect(screen.getByText("离线")).toBeTruthy();
-    expect(
-      render(
-        <MobileMenuButton
-          expanded={true}
-          onClick={vi.fn()}
-          connected={true}
-          attention={{ count: 0, failed: 0, yourTurn: 0, unread: 0, missed: 0 }}
-        />,
-      ).getByText("工作区"),
-    ).toBeTruthy();
-    expect(screen.getByTitle("新建会话")).toBeTruthy();
-    expect(screen.getByTitle("新建项目")).toBeTruthy();
-    expect(screen.getByPlaceholderText("搜索消息…")).toBeTruthy();
-    expect(screen.getByTitle("打开 clice 的 Lead 会话")).toBeTruthy();
-    expect(screen.getByLabelText("折叠 clice")).toBeTruthy();
-    expect(screen.getByTitle("在 clice 中新建会话")).toBeTruthy();
-    expect(screen.getByTitle("归档 clice 及其会话")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "归档 clice 及其会话" })).toBeTruthy();
-    expect(screen.getByTitle("feat/i18n: 2 个已更改文件，领先 1 个提交")).toBeTruthy();
-    expect(screen.getByText("隔离")).toBeTruthy();
-    expect(screen.getByText("轮到你")).toBeTruthy();
-    expect(screen.queryByTitle("1 个等待你回复")).toBeNull();
-    expect(container.querySelector(".system-resources")!.getAttribute("aria-hidden")).toBe("true");
-    fireEvent.click(screen.getByRole("button", { name: "调试工具（服务诊断：离线）" }));
-    expect(screen.getByText("CPU")).toBeTruthy();
-    expect(screen.getByText("内存")).toBeTruthy();
-    expect(screen.getByRole("link", { name: "服务诊断（离线）" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "回放演示" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "捕获调试快照" })).toBeTruthy();
-
-    // Open project archive and loose archive sections
-    fireEvent.click(container.querySelector(".ws-archive-toggle")!);
-    expect(screen.getByTitle("删除 clice 的已归档会话")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "清空" })).toBeTruthy();
-    fireEvent.click(container.querySelector(".ws-archived .ws-archived-header")!);
-    expect(screen.getByTitle("删除不属于任何项目的已归档工作区")).toBeTruthy();
-
-    // Delete session confirm dialog
-    const workerRow = screen.getByTitle("worker-one").closest<HTMLElement>(".task-item")!;
-    fireEvent.click(within(workerRow).getByTitle("删除会话"));
-    const deleteDialog = within(screen.getByRole("dialog"));
-    expect(deleteDialog.getByText("删除 worker-one？")).toBeTruthy();
-    expect(deleteDialog.getByText("此会话及其消息历史将被删除。")).toBeTruthy();
-    expect(deleteDialog.getByRole("button", { name: "取消" })).toBeTruthy();
-    expect(deleteDialog.getByRole("button", { name: "删除会话" })).toBeTruthy();
-    fireEvent.click(deleteDialog.getByRole("button", { name: "取消" }));
-
-    // Search states
-    fireEvent.change(screen.getByPlaceholderText("搜索消息…"), { target: { value: "x" } });
-    expect(screen.getByText("搜索中…")).toBeTruthy();
-    rerender(
-      <>
-        <MobileMenuButton
-          expanded={true}
-          onClick={vi.fn()}
-          connected={false}
-          attention={{ count: 0, failed: 0, yourTurn: 0, unread: 0, missed: 0 }}
-        />
-        <Sidebar {...baseProps({ searchResults: { query: "x", hits: [] } })} />
-      </>,
-    );
-    expect(screen.getByText("无结果")).toBeTruthy();
-
-    // Empty workspaces
-    fireEvent.change(screen.getByPlaceholderText("搜索消息…"), { target: { value: "" } });
-    rerender(
-      <>
-        <MobileMenuButton
-          expanded={true}
-          onClick={vi.fn()}
-          connected={false}
-          attention={{ count: 0, failed: 0, yourTurn: 0, unread: 0, missed: 0 }}
-        />
-        <Sidebar {...baseProps({ workspaces: [], projects: [] })} />
-      </>,
-    );
-    expect(screen.getByText("暂无工作区")).toBeTruthy();
-
-    // Switch reactively back to English
-    act(() => {
-      setLocaleOverride("en");
-    });
-    expect(screen.getByText("Workspaces")).toBeTruthy();
-    expect(screen.getByText("offline")).toBeTruthy();
-    expect(screen.getByText("No workspaces yet")).toBeTruthy();
-    expect(screen.getByRole("link", { name: "Service diagnostics (offline)" })).toBeTruthy();
   });
 });
 
@@ -432,33 +309,35 @@ describe("Workspace controls localization", () => {
 
     const ws = workspace("w1", { agents: [agent("a1", { name: "Alice" })] });
 
-    const ext = render(
-      <ExtensionUi
-        workspace={ws}
-        placement="aboveEditor"
-        dismiss={() => {}}
-        ui={{
-          agents: [
-            { workspaceId: "w1", agentId: "a1", processGeneration: 1, statuses: [], widgets: [] },
-          ],
-          notices: [
-            {
-              kind: "notify",
-              id: "n1",
-              workspaceId: "w1",
-              agentId: "a1",
-              processGeneration: 1,
-              level: "info",
-              message: "ready",
-              expiresAt: NOW + 10_000,
-            },
-          ],
-        }}
-      />,
-    );
+    const uiState = {
+      agents: [
+        {
+          workspaceId: "w1",
+          agentId: "a1",
+          processGeneration: 1,
+          statuses: [{ key: "s1", text: "ready" }],
+          widgets: [],
+        },
+      ],
+      notices: [
+        {
+          kind: "notify" as const,
+          id: "n1",
+          workspaceId: "w1",
+          agentId: "a1",
+          processGeneration: 1,
+          level: "info" as const,
+          message: "ready",
+          expiresAt: NOW + 10_000,
+        },
+      ],
+    };
+    const ext = render(<ExtensionUi workspace={ws} placement="aboveEditor" ui={uiState} />);
     expect(ext.getByRole("region", { name: "Alice 扩展界面" })).toBeTruthy();
-    expect(ext.getByRole("button", { name: "关闭通知" })).toBeTruthy();
     ext.unmount();
+    const notices = render(<ExtensionNotices workspace={ws} ui={uiState} dismiss={() => {}} />);
+    expect(notices.getByRole("button", { name: "关闭通知" })).toBeTruthy();
+    notices.unmount();
 
     const gitBar = render(
       <GitBar

@@ -1,23 +1,27 @@
 import { useT } from "../ui/i18n/chat";
 import { memo, useMemo, useRef } from "react";
-import type { IssueModules } from "../domain/client";
+import type { IssueModules, UiDialogRequest } from "../domain/client";
+import type { BoardTarget } from "../project/board";
 import type { SessionInfo } from "../project/BoardPage";
 import {
   shallowEqual,
-  usePendingDialogs,
+  useSessionDialogs,
   useProjects,
   useServerClient,
   useServerSelector,
   useWorkspaces,
 } from "../state/serverContext";
-import { selectUiDialogs } from "../state/uiDialogs";
+import { dialogSessionId } from "../state/uiDialogs";
 import { Icon } from "../ui/Icon";
 import { recordTelemetry } from "../ui/telemetry";
 import { useDialogKeys } from "../workspace/DialogFrame";
 import { LazyOverlay } from "../workspace/LazyOverlay";
-import { WorkspaceDialogAlert, WorkspaceModals } from "../workspace/WorkspaceModals";
+import {
+  WorkspaceDialogAlert,
+  WorkspaceModals,
+  type ModalControls,
+} from "../workspace/WorkspaceModals";
 import { isAgentActive } from "../workspace/agents";
-import type { BaseModal } from "../workspace/useWorkspaceDialogs";
 
 const loadBoardPage = () =>
   import("../project/BoardPage").then((module) => ({ default: module.BoardPage }));
@@ -84,22 +88,20 @@ export const WorkspaceDialogAlertHost = memo(function WorkspaceDialogAlertHost({
   activeWsId: string | null;
   onSelectWorkspace: (id: string) => void;
 }) {
-  const pendingDialogs = usePendingDialogs();
-  const requests = useMemo(
-    () => selectUiDialogs(pendingDialogs, activeWsId),
-    [pendingDialogs, activeWsId],
+  const client = useServerClient();
+  const requests = useSessionDialogs(activeWsId);
+  return (
+    <WorkspaceDialogAlert
+      requests={requests}
+      onSelectWorkspace={(id) => onSelectWorkspace(dialogSessionId(id, client.getState().asides))}
+    />
   );
-  return <WorkspaceDialogAlert requests={requests} onSelectWorkspace={onSelectWorkspace} />;
 });
 
-export interface WorkspaceModalsHostProps {
+export interface WorkspaceModalsHostProps extends ModalControls {
   activeWsId: string | null;
-  base: BaseModal | null;
-  closeBase: () => void;
-  codexSetupOpen: boolean;
-  openCodexSetup: () => void;
-  closeCodexSetup: () => void;
   boardProjectId: string | null;
+  boardTarget?: BoardTarget;
   leaveBoard: () => void;
   openWorkspace: (
     id: string,
@@ -109,20 +111,20 @@ export interface WorkspaceModalsHostProps {
   askSealProject: (projectId: string) => void;
 }
 
-function WorkspaceModalsOpen({
-  activeWsId,
-  base,
-  closeBase,
-  codexSetupOpen,
-  openCodexSetup,
-  closeCodexSetup,
-  boardProjectId,
-  leaveBoard,
-  openWorkspace,
-  askDeleteProject,
-  askSealProject,
-  requests,
-}: WorkspaceModalsHostProps & { requests: ReturnType<typeof selectUiDialogs> }) {
+function WorkspaceModalsOpen(
+  props: WorkspaceModalsHostProps & { currentDialog?: UiDialogRequest },
+) {
+  const {
+    activeWsId,
+    boardProjectId,
+    boardTarget,
+    leaveBoard,
+    openWorkspace,
+    askDeleteProject,
+    askSealProject,
+    currentDialog,
+    ...dialogs
+  } = props;
   const client = useServerClient();
   const projects = useProjects();
   const workspaces = useWorkspaces();
@@ -166,40 +168,12 @@ function WorkspaceModalsOpen({
     recordTelemetry("panel.close");
     leaveBoard();
   };
-  const connection = useMemo(
-    () => ({
-      ...catalog,
-      recheckCodexAuth: client.recheckCodexAuth,
-      listDirs: client.listDirs,
-      createWorkspace: client.createWorkspace,
-      createProject: client.createProject,
-      purgeArchived: client.purgeArchived,
-      sealProject: client.sealProject,
-      deleteProject: client.deleteProject,
-      addAgent: client.addAgent,
-      interrupt: client.interrupt,
-      setUiDialogDraft: client.setUiDialogDraft,
-      respondUiDialog: client.respondUiDialog,
-    }),
-    [catalog, client],
-  );
-
-  const dialogs = useMemo(
-    () => ({
-      base,
-      closeBase,
-      codexSetupOpen,
-      openCodexSetup,
-      closeCodexSetup,
-      requests,
-    }),
-    [base, closeBase, codexSetupOpen, openCodexSetup, closeCodexSetup, requests],
-  );
-
   return (
     <WorkspaceModals
       dialogs={dialogs}
-      connection={connection}
+      currentDialog={currentDialog}
+      catalog={catalog}
+      actions={client}
       projects={projects}
       workspaces={workspaces}
       board={
@@ -217,6 +191,7 @@ function WorkspaceModalsOpen({
             )}
             properties={{
               project: boardProject,
+              target: boardTarget,
               sessionId: activeWsId,
               issues: issues[boardProject.id] ?? NO_ISSUES,
               sessions: boardSessions,
@@ -246,16 +221,12 @@ function WorkspaceModalsOpen({
 export const WorkspaceModalsHost = memo(function WorkspaceModalsHost(
   props: WorkspaceModalsHostProps,
 ) {
-  const pendingDialogs = usePendingDialogs();
-  const requests = useMemo(
-    () => selectUiDialogs(pendingDialogs, props.activeWsId),
-    [pendingDialogs, props.activeWsId],
-  );
+  const { currentDialog } = useSessionDialogs(props.activeWsId);
   const hasOverlay =
     props.base !== null ||
     props.codexSetupOpen ||
     props.boardProjectId !== null ||
-    requests.currentDialog !== undefined;
+    currentDialog !== undefined;
   if (!hasOverlay) return null;
-  return <WorkspaceModalsOpen {...props} requests={requests} />;
+  return <WorkspaceModalsOpen {...props} currentDialog={currentDialog} />;
 });

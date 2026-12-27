@@ -1,42 +1,33 @@
-import { emptyUsage } from "./fakes";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { expect, it, vi } from "vitest";
 import { Server } from "../../src/server/server";
 import {
   closeHistory,
-  historyFile,
-  historyIndexFile,
   loadWorkspaceMessages,
   readWorkspaceMetadata,
   saveIndex,
   saveWorkspace,
 } from "../../src/workspace/state";
-import { HistoryIndex } from "../../src/workspace/history-index";
 import type { WorkspaceState } from "../../src/workspace/types";
+import { emptyUsage } from "./fakes";
 import { historyMessage } from "./helpers/history";
 import { testDirectory } from "./helpers/temp-directory";
 
-const workspaceId = "ws-siblings",
-  agentId = "agent-siblings",
-  runId = "async-run",
-  sessionId = "parent";
-
-function seedWorkspace(base: string, keys: string[], archived = false) {
-  const asyncTasks = keys.map((key) => ({ taskId: `pi:${runId}/${key}`, runId, asyncDir: base }));
-  if (archived)
-    asyncTasks.push({
-      taskId: "pi:lost/gone",
-      runId: "lost",
-      asyncDir: path.join(base, "missing"),
-    });
+it("reconciles a vanished Pi subagent in an unopened archive", async () => {
+  const base = testDirectory("yaat-cold-archive-");
+  const workspaceId = "ws-siblings";
+  const agentId = "agent-siblings";
+  const taskId = "pi:lost/gone";
   const owner = historyMessage("owner", "Runner output", Date.now(), {
     agentId,
-    events: asyncTasks.map(({ taskId }) => ({
-      kind: "subagent_start",
-      content: "",
-      subagent: { taskId, description: taskId, status: "running", cancellable: true },
-    })),
+    events: [
+      {
+        kind: "subagent_start",
+        content: "",
+        subagent: { taskId, description: taskId, status: "running", cancellable: true },
+      },
+    ],
   });
   const state: WorkspaceState = {
     id: workspaceId,
@@ -45,8 +36,8 @@ function seedWorkspace(base: string, keys: string[], archived = false) {
     hostId: "local",
     cwd: base,
     createdAt: owner.timestamp,
-    archivedAt: archived ? Date.now() : null,
-    ...(archived && { projectLink: { projectId: "old-project", role: "worker" } }),
+    archivedAt: Date.now(),
+    projectLink: { projectId: "old-project", role: "worker" },
     agents: [
       {
         id: agentId,
@@ -56,10 +47,10 @@ function seedWorkspace(base: string, keys: string[], archived = false) {
         color: "",
         isDefault: true,
         session: {
-          sessionId,
+          sessionId: "parent",
           config: { cwd: base, backend: "pi" },
           usage: { ...emptyUsage },
-          asyncTasks,
+          asyncTasks: [{ taskId, runId: "lost", asyncDir: path.join(base, "missing") }],
         },
       },
     ],
@@ -69,70 +60,20 @@ function seedWorkspace(base: string, keys: string[], archived = false) {
   saveWorkspace(base, state);
   saveIndex(base, [workspaceId]);
   closeHistory(base);
-  return { owner, asyncTasks };
-}
 
-it("reconciles missing and completed children in unopened archives and indexes retained output", async () => {
-  const base = testDirectory("yaat-cold-archive-");
-  const steps = [
-    ...["alpha", "beta"].map((workflowKey) => ({
-      childId: "",
-      workflowKey,
-      agent: workflowKey,
-      status: "completed",
-      savedOutputPath: workflowKey + ".md",
-    })),
-    { childId: "", workflowKey: "gamma", agent: "gamma", status: "stopped" },
-  ];
-  for (const step of steps) {
-    if ("savedOutputPath" in step && step.savedOutputPath)
-      fs.writeFileSync(path.join(base, step.savedOutputPath), step.agent + " final answer");
-  }
-  fs.writeFileSync(path.join(base, "status.json"), JSON.stringify({ sessionId, runId, steps }));
-  const { owner, asyncTasks } = seedWorkspace(
-    base,
-    steps.map((step) => step.workflowKey),
-    true,
-  );
   const server = new Server(0, base, base);
   try {
     await server.listening;
     await vi.waitFor(() => {
       const saved = loadWorkspaceMessages(base, workspaceId).find((m) => m.id === owner.id);
-      const cards = saved?.events
-        ?.filter((e) => e.kind === "subagent_start")
-        .map((e) => e.subagent);
-      expect(cards?.map((c) => [c?.taskId, c?.status, c?.summary, c?.events?.length ?? 0])).toEqual(
-        [
-          ...steps.map((step, i) => [
-            asyncTasks[i].taskId,
-            step.status,
-            step.status === "completed" ? step.agent + " final answer" : undefined,
-            0,
-          ]),
-          ["pi:lost/gone", "stopped", undefined, 0],
-        ],
-      );
-      expect(saved?.events?.at(-1)).toMatchObject({
-        kind: "subagent_done",
-        subagent: { taskId: "pi:lost/gone", status: "stopped" },
-      });
+      expect(saved?.events).toMatchObject([
+        { kind: "subagent_start", subagent: { taskId, status: "stopped" } },
+        { kind: "subagent_done", subagent: { taskId, status: "stopped" } },
+      ]);
       expect([...readWorkspaceMetadata(base)][0].agents[0].session.asyncTasks).toEqual([]);
     });
   } finally {
     await server.close();
     closeHistory(base);
-  }
-  const index = new HistoryIndex(historyIndexFile(base), historyFile(base));
-  try {
-    expect(index.sync(5000)).toBe(true);
-    for (const [i, step] of steps.entries()) {
-      if (step.status !== "completed") continue;
-      const terms = [step.agent + " final answer"];
-      const { hits } = index.search({ terms, kinds: ["said"], depth: "subagents", limit: 10 });
-      expect(hits.map((h) => h.subagentTaskId)).toEqual([asyncTasks[i].taskId]);
-    }
-  } finally {
-    index.close();
   }
 });

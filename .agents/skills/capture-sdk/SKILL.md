@@ -50,8 +50,7 @@ See [Pi recordings](../../../service/tests/snap/PI-CAPTURE.md) for provenance an
 npm run capture -- pi scenario
 npm run capture -- pi scenario-widgets
 
-# Offline retry/compaction faults under real Pi CLI (zero quota):
-npm run capture -- pi compaction-and-retry
+# Offline retry exhaustion under the real Pi CLI (zero quota):
 npm run capture -- pi retry-failed
 
 # Passive anonymized get_messages excerpt from an existing Pi v3 transcript:

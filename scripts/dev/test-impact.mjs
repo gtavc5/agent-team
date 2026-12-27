@@ -9,8 +9,6 @@ import { fastFiles, offlinePiJourneys } from "./test-tiers.mjs";
 
 const browser = (name) => `webview/tests/browser/${name}.browser.test.tsx`;
 const e2e = (name) => `service/tests/e2e/${name}.test.ts`;
-const panels = e2e("journey-panels-agents");
-const realistic = e2e("journey-realistic-usage");
 const demo = e2e("demo-browser");
 const annotations = e2e("journey-annotations");
 const sidebar = browser("sidebar");
@@ -23,21 +21,19 @@ export const domains = {
     /\/sidebar\/|SidebarPane|\/quota\//,
     sidebar,
     browser("appearance"),
-    panels,
-    realistic,
+    e2e("journey-panels-agents"),
     demo,
     e2e("telemetry-browser"),
   ],
-  archive: [/archive|project\/(manager|store)|workspace\/state/i, sidebar, panels, demo, realistic],
-  workspace: [/\/workspace\/|workspace-hub/, workbench, panels, realistic, demo],
+  archive: [/archive|project\/(manager|store)|workspace\/state/i, sidebar, demo],
+  workspace: [/\/workspace\/|workspace-hub/, workbench, demo],
   composer: [
     /\/composer\//,
     browser("draft-selection"),
     browser("reader"),
     browser("voice-input"),
-    workbench,
+    browser("region-capture"),
     annotations,
-    realistic,
   ],
   voice: [
     /voice/i,
@@ -54,33 +50,27 @@ export const domains = {
   ],
   board: [
     /\/project\//,
+    browser("board-page"),
     browser("region-capture"),
-    panels,
     demo,
-    e2e("journey-document-reader"),
     e2e("journey-markdown-images"),
   ],
-  usage: [/usage|session-?context/i, browser("usage"), browser("region-capture"), panels],
+  usage: [/usage|session-?context/i, browser("usage"), browser("region-capture")],
   reader: [
     /\/(chat|viewport|documents|media)\/|history|transcript/i,
     browser("reader"),
     browser("raw-viewer"),
     workbench,
-    e2e("journey-history"),
-    e2e("journey-document-reader"),
     e2e("journey-markdown-images"),
     e2e("journey-mermaid"),
     e2e("journey-pilot-subagent"),
-    realistic,
     e2e("telemetry-browser"),
   ],
   diff: [
     /\/(panels|repo)\//,
     workbench,
     browser("region-capture"),
-    panels,
     demo,
-    e2e("journey-document-reader"),
     e2e("journey-markdown-images"),
   ],
   push: [
@@ -89,7 +79,6 @@ export const domains = {
     "webview/tests/sidebar-diagnostics.test.tsx",
     "webview/tests/push-worker.test.ts",
     "service/tests/unit/web-push.test.ts",
-    panels,
   ],
   acp: [
     /acp[-/]/,
@@ -107,19 +96,13 @@ export const domains = {
   ],
   http: [
     /server\/(http|auth|browser-bridge)/,
-    e2e("browser-bridge"),
     e2e("telemetry-browser"),
     demo,
     e2e("journey-ui-preview"),
     e2e("journey-markdown-images"),
   ],
-  queue: [
-    /queue|delivery|dispatcher|stopControl/i,
-    realistic,
-    demo,
-    "webview/tests/queue-journey.test.tsx",
-  ],
-  aside: [/aside/i, browser("aside"), sidebar, panels],
+  queue: [/queue|delivery|dispatcher|stopControl/i, demo, "webview/tests/queue-journey.test.tsx"],
+  aside: [/aside/i, browser("aside"), sidebar],
 };
 
 const slash = (file) => file.replaceAll("\\", "/");
@@ -187,13 +170,13 @@ const owners = {
   diff: /^(diff|git|dirs|files-panel|filesystem-)/,
   push: /^(push-|web-push)/,
   acp: /^(acp-|agy-|ccpa-)/,
-  pi: /^(pi-(?!delivery)|local-pi|subagent-|panel-bridge|sentinel)/,
+  pi: /^(pi-(?!delivery)|local-pi|subagent-|sentinel)/,
   codex: /^(codex-|presets|model-discovery)/,
-  deploy: /^(deploy|web-build|previews|instance-|system|runtime-|apfs-|config|compatibility)/,
+  deploy: /^(deploy|web-build|previews|system|runtime-|apfs-|compatibility)/,
   http: /^(http|html-preview)/,
   queue: /^(queue-|pi-delivery)/,
   aside: /^aside/,
-  tooling: /^(capture-|import-boundaries|test-|corpus-|export-anon-)/,
+  tooling: /^(capture-|import-boundaries|test-|corpus-)/,
 };
 
 export const slowTags = Object.keys(owners);

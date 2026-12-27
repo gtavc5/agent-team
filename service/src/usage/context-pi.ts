@@ -831,6 +831,88 @@ const createToolLifecycleSpan = (): ToolLifecycleSpan => ({
   endCount: 0,
 });
 
+function resolvePiModelStepGroups(
+  allEntries: SessionEntry[],
+  stepAux: ReadonlyArray<{ message: JsonRecord }>,
+  joinedGroupsByKey: ReadonlyMap<string, ModelLifecycleGroup | null>,
+  sessionIdFilter: string,
+): Array<ModelLifecycleGroup | null> {
+  const inferenceCompositeKey = (message: JsonRecord) =>
+    compositeKey(
+      "pi",
+      sessionIdFilter,
+      nonEmptyString(message.provider),
+      nonEmptyString(message.responseId),
+    );
+  const identityCounts = new Map<string, number>();
+  // Count identities across ALL entries so an abandoned sibling cannot appear unique.
+  for (const entry of allEntries) {
+    const message = entry.type === "message" ? asRecord(entry.message) : null;
+    if (message?.role !== "assistant") continue;
+    const responseId = nonEmptyString(message.responseId);
+    if (responseId) {
+      incrementCount(identityCounts, `r:${responseId}`);
+      incrementCount(identityCounts, `c:${inferenceCompositeKey(message)}`);
+    }
+  }
+
+  let hasMessageKeyJoins = false;
+  for (const [key, group] of joinedGroupsByKey) {
+    if (group !== null && key.startsWith("m:")) {
+      hasMessageKeyJoins = true;
+      break;
+    }
+  }
+
+  const stepGroups: Array<ModelLifecycleGroup | null> = Array.from(
+    { length: stepAux.length },
+    () => null,
+  );
+  const unmatchedStepIndices: number[] = [];
+  stepAux.forEach((aux, stepIndex) => {
+    const responseId = nonEmptyString(aux.message.responseId);
+    const compositeId = responseId ? inferenceCompositeKey(aux.message) : null;
+    let matchedGroup: ModelLifecycleGroup | null = null;
+    if (compositeId && identityCounts.get(`c:${compositeId}`) === 1) {
+      matchedGroup = joinedGroupsByKey.get(compositeId) ?? null;
+    }
+    if (!matchedGroup && responseId && identityCounts.get(`r:${responseId}`) === 1) {
+      matchedGroup = joinedGroupsByKey.get(responseId) ?? null;
+    }
+    if (matchedGroup) {
+      stepGroups[stepIndex] = matchedGroup;
+    } else if (hasMessageKeyJoins) {
+      unmatchedStepIndices.push(stepIndex);
+    }
+  });
+
+  if (unmatchedStepIndices.length > 0) {
+    const digestCache = new WeakMap<JsonRecord, string>();
+    const cachedDigest = (message: JsonRecord): string => {
+      let digest = digestCache.get(message);
+      if (digest === undefined) {
+        digest = piMessageDigest(message);
+        digestCache.set(message, digest);
+      }
+      return digest;
+    };
+    const digestCounts = new Map<string, number>();
+    for (const entry of allEntries) {
+      const message = entry.type === "message" ? asRecord(entry.message) : null;
+      if (message?.role !== "assistant") continue;
+      incrementCount(digestCounts, cachedDigest(message));
+    }
+    for (const stepIndex of unmatchedStepIndices) {
+      const digest = cachedDigest(stepAux[stepIndex].message);
+      if (digestCounts.get(digest) === 1) {
+        stepGroups[stepIndex] = joinedGroupsByKey.get(`m:${digest}`) ?? null;
+      }
+    }
+  }
+
+  return stepGroups;
+}
+
 function applyLifecycleTiming(
   baseDir: string,
   workspaceId: string,
@@ -906,45 +988,16 @@ function applyLifecycleTiming(
     }
   }
 
-  const identityCounts = new Map<string, number>();
-  const inferenceCompositeKey = (message: JsonRecord) =>
-    compositeKey(
-      "pi",
-      sessionIdFilter,
-      nonEmptyString(message.provider),
-      nonEmptyString(message.responseId),
-    );
-  // Count identities across ALL entries so an abandoned sibling cannot appear unique.
-  for (const entry of allEntries) {
-    const message = entry.type === "message" ? asRecord(entry.message) : null;
-    if (message?.role !== "assistant") continue;
-    const responseId = nonEmptyString(message.responseId);
-    if (responseId) {
-      incrementCount(identityCounts, `r:${responseId}`);
-      incrementCount(identityCounts, `c:${inferenceCompositeKey(message)}`);
-    }
-    incrementCount(identityCounts, `d:${piMessageDigest(message)}`);
-  }
-
+  const stepGroups = resolvePiModelStepGroups(
+    allEntries,
+    stepAux,
+    joinedGroupsByKey,
+    sessionIdFilter,
+  );
   const toolCallOccurrences = new Map<string, number>();
   const unmatchedTurnToolCalls = new Set<string>();
-  const stepGroups: Array<ModelLifecycleGroup | null> = [];
   stepAux.forEach((aux, stepIndex) => {
-    const responseId = nonEmptyString(aux.message.responseId);
-    const compositeId = responseId ? inferenceCompositeKey(aux.message) : null;
-    const digest = piMessageDigest(aux.message);
-    let matchedGroup: ModelLifecycleGroup | null = null;
-    if (compositeId && identityCounts.get(`c:${compositeId}`) === 1) {
-      matchedGroup = joinedGroupsByKey.get(compositeId) ?? null;
-    }
-    if (!matchedGroup && responseId && identityCounts.get(`r:${responseId}`) === 1) {
-      matchedGroup = joinedGroupsByKey.get(responseId) ?? null;
-    }
-    if (!matchedGroup && identityCounts.get(`d:${digest}`) === 1) {
-      matchedGroup = joinedGroupsByKey.get(`m:${digest}`) ?? null;
-    }
-    stepGroups.push(matchedGroup);
-    const turnId = matchedGroup?.turnId ?? null;
+    const turnId = stepGroups[stepIndex]?.turnId ?? null;
     for (const call of aux.toolCalls) {
       if (turnId === null) {
         unmatchedTurnToolCalls.add(compositeKey(steps[stepIndex].turn, call.toolCallId));

@@ -2,6 +2,9 @@ import { execFileSync } from "node:child_process";
 import { expect, it } from "vitest";
 import { dispatchPanelTool, panelToolset } from "../../src/session/panel-dispatch";
 import type { PanelToolset } from "../../src/session/panel-tools";
+import { ToolSchema } from "@modelcontextprotocol/sdk/types.js";
+import { transformToolsList } from "../../src/acp-provider/mcp/gateway";
+import { Workspace } from "../../src/workspace/workspace";
 import { setupProjects } from "./projectHarness";
 
 const objectiveId = "board/read";
@@ -52,6 +55,46 @@ async function withBoards() {
   await writeBoard(h, other);
   return { ...h, own, other, set: h.manager.toolsFor(own.lead) };
 }
+
+it("gives Chats deferred project reads with an explicit target and folds them on ACP", async () => {
+  const h = await withBoards();
+  const chat = new Workspace("solo", "Solo", "repo", "local", h.root, h.registry);
+  h.workspaces.set(chat.id, chat);
+  const set = h.manager.toolsFor(chat);
+  const projects = await dispatch(set, "list_projects", {});
+  expect(projects?.text).toContain(h.own.project.id);
+  expect(projects?.text).toContain(h.other.project.id);
+  for (const [tool, args] of reads) {
+    expect(await dispatch(set, tool, args)).toMatchObject({ isError: true });
+    expect((await dispatch(set, tool, { ...args, project: "Beta" }))?.text).toContain("Beta");
+  }
+  const deferred = [
+    "search_history",
+    "query_history",
+    "read_session",
+    "read_entry",
+    "read_board",
+    "list_issues",
+    "read_issue",
+    "list_projects",
+    "message_project",
+  ];
+  expect(
+    set.tools
+      .filter((t) => t.tier === "deferred")
+      .map((t) => t.name)
+      .sort(),
+  ).toEqual([...deferred].sort());
+  const catalog = panelToolset(1, set).tools.map(({ name, schema }) =>
+    ToolSchema.parse({
+      name: "pi_" + name,
+      inputSchema: schema,
+    }),
+  );
+  const { tools, folded } = transformToolsList(catalog, false);
+  expect(tools.map((t) => t.name)).toEqual(["pi_ask_questions", "pi_panel_tool"]);
+  expect([...folded.keys()].sort()).toEqual(deferred.map((n) => "pi_" + n).sort());
+});
 
 it("reads the target board and linked issues by name and id, including an archived project", async () => {
   const h = setupProjects();

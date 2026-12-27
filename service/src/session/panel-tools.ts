@@ -1,3 +1,4 @@
+import type { PiContinuity } from "./acp/capabilities";
 import type { z } from "zod";
 import type { QuestionItem } from "../../../shared/questions";
 export interface PanelTool {
@@ -23,4 +24,10 @@ export interface PanelTool {
 export interface PanelToolset {
   instructions: string;
   tools: PanelTool[];
+  continuity?: (
+    agentId: string,
+    keys: string[],
+    task: boolean,
+    excludeInput?: string,
+  ) => Promise<Pick<PiContinuity, "activeWork" | "references">>;
 }

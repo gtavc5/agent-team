@@ -218,9 +218,15 @@ function readUsage(value: unknown) {
   return usage;
 }
 
-// Default loopback CDP listener port avoids colliding with a local Chrome
+// Default loopback RPC listener port avoids colliding with a local Chrome
 // instance using DevTools' standard port 9222.
 export const DEFAULT_BROWSER_BRIDGE_PORT = 9223;
+
+const term = z.string().trim().min(1);
+const voiceSchema = z.strictObject({
+  vocabulary: z.array(term).optional(),
+  replacements: z.record(term, term).optional(),
+});
 
 const browserSchema = z
   .strictObject({
@@ -237,7 +243,7 @@ const browserSchema = z
       .transform((s) => expandHome(s))
       .refine(isAbsolute, "expected an absolute socket path")
       .optional(),
-    ws_endpoint: z
+    http_endpoint: z
       .string()
       .refine((value) => {
         if (!URL.canParse(value)) return false;
@@ -247,11 +253,12 @@ const browserSchema = z
           !url.password &&
           !url.search &&
           !url.hash &&
-          url.pathname === "/cdp" &&
-          (url.protocol === "wss:" ||
-            (url.protocol === "ws:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)))
+          url.pathname === "/" &&
+          (url.protocol === "https:" ||
+            (url.protocol === "http:" &&
+              ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)))
         );
-      }, "expected a loopback ws:// or secure wss:// endpoint ending in /cdp")
+      }, "expected a loopback HTTP or secure HTTPS origin")
       .optional(),
     token: z
       .string()
@@ -259,20 +266,35 @@ const browserSchema = z
       .optional(),
   })
   .refine(
-    ({ socket, ws_endpoint, token }) =>
-      socket ? !ws_endpoint && !token : !!ws_endpoint && !!token,
-    "set either socket or both ws_endpoint and token",
+    ({ socket, http_endpoint, token }) =>
+      socket ? !http_endpoint && !token : !!http_endpoint && !!token,
+    "set either socket or both http_endpoint and token",
   )
-  .refine(({ port, ws_endpoint }) => {
-    if (!ws_endpoint || !URL.canParse(ws_endpoint)) return true;
-    const url = new URL(ws_endpoint);
-    return url.protocol !== "ws:" || url.hostname === "[::1]" || Number(url.port || 80) !== port;
+  .refine(({ port, http_endpoint }) => {
+    if (!http_endpoint || !URL.canParse(http_endpoint)) return true;
+    const url = new URL(http_endpoint);
+    return url.protocol !== "http:" || url.hostname === "[::1]" || Number(url.port || 80) !== port;
   }, "use a different forwarding port");
 
 export type BrowserConfig = z.infer<typeof browserSchema>;
 
+export const DEFAULT_PREVIEW_PORT = 9224;
+
+const previewSchema = z.strictObject({
+  port: z.int().min(1).max(65535).default(DEFAULT_PREVIEW_PORT),
+  preview_origin: z
+    .string()
+    .refine((value) => {
+      const url = URL.parse(value);
+      return !!url && ["https:", "http:"].includes(url.protocol) && url.href === `${url.origin}/`;
+    }, "expected an HTTP or HTTPS origin")
+    .optional(),
+});
+
 export interface AppConfig {
+  voice?: z.infer<typeof voiceSchema>;
   browser?: BrowserConfig;
+  preview?: z.infer<typeof previewSchema>;
   user: { name: string; avatar: string; language?: string };
   presets: AgentPreset[];
   server: ServerConfig;
@@ -430,7 +452,9 @@ export function loadConfig(baseDir: string): AppConfig {
 
   const user = userSchema.parse(parsed.user);
   return {
+    voice: readSection(voiceSchema.optional(), parsed.voice, "voice"),
     browser: readSection(browserSchema.optional(), parsed.browser, "browser"),
+    preview: readSection(previewSchema.optional(), parsed.preview, "preview"),
     server,
     workspace,
     telemetry,

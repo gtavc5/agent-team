@@ -18,7 +18,7 @@ function check(files: Record<string, string>) {
   for (const name of Object.keys(files)) {
     const file = join(repo, name);
     for (const specifier of importSpecifiers(file, readFileSync(file, "utf8"))) {
-      const dep = resolveSource(file, specifier);
+      const dep = resolveSource(file, specifier, repo);
       if (!dep) throw Error("Unresolved fixture import: " + specifier);
       graph.add(file, dep);
     }
@@ -72,3 +72,22 @@ void test("detects a cycle spanning production source roots", () => {
     /Package cycle.*service, shared/,
   );
 });
+
+for (const [from, to] of [
+  ["service/src", "webview/src"],
+  ["webview/src", "service/src"],
+  ["shared", "service/src"],
+  ["shared", "webview/src"],
+]) {
+  void test(`rejects a one-way type import from ${from} to ${to}`, () => {
+    const root = from === "shared" ? ".." : "../..";
+    const files = {
+      [`${from}/consumer.ts`]: `import type { Row } from "${root}/${to}/types";`,
+      [`${to}/types.ts`]: "export type Row = string;",
+    };
+    assert.throws(() => check(files), /Cross-root import/);
+    const pkg = "agent-team-" + to.split("/")[0];
+    files[`${from}/consumer.ts`] = `export type {Row} from "${pkg}/src/types";`;
+    assert.throws(() => check(files), /Cross-root import/);
+  });
+}

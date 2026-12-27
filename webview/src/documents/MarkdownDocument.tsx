@@ -1,3 +1,4 @@
+import { Toast, type Notice } from "../ui/Toast";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { copySelectionAsMarkdown, copyText } from "../ui/clipboard";
 import { DocumentLinkContext, MdBlock, ImagePathContext } from "../chat/markdown";
@@ -97,11 +98,11 @@ export function MarkdownDocument({
   const [headings, setHeadings] = useState<DocumentHeading[]>([]);
   const [activeSlug, setActiveSlug] = useState<string | null>(null);
   const [wide, setWide] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<Notice | null>(null);
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const userScrolledRef = useRef(false);
 
-  const showNotice = useCallback((msg: string) => {
+  const showNotice = useCallback((msg: Notice) => {
     setNotice(msg);
     if (noticeTimer.current !== null) clearTimeout(noticeTimer.current);
     noticeTimer.current = setTimeout(() => {
@@ -160,7 +161,7 @@ export function MarkdownDocument({
       if (!scroller || !article) return false;
       const target = findHeadingElement(article, prefix, frag);
       if (!target) {
-        if (notifyMissing) showNotice(`Section "#${frag}" not found`);
+        if (notifyMissing) showNotice({ title: `Section "#${frag}" not found`, tone: "warning" });
         return false;
       }
       scrollContainerTo(scroller, target);
@@ -245,7 +246,13 @@ export function MarkdownDocument({
     () =>
       documentPlugins(prefix, (slug) => {
         const ref = `./${encodeURIComponent(fileName)}#${slug}`;
-        void copyText(ref).then((ok) => showNotice(ok ? `Copied ${ref}` : "Copy failed"));
+        void copyText(ref).then((ok) =>
+          showNotice(
+            ok
+              ? { title: `Copied ${ref}`, tone: "success" }
+              : { title: "Copy failed", tone: "error" },
+          ),
+        );
       }),
     [prefix, fileName, showNotice],
   );
@@ -302,8 +309,8 @@ export function MarkdownDocument({
         </div>
       </div>
       {notice && (
-        <div className="md-reader-toast" role="status" aria-live="polite">
-          {notice}
+        <div className="md-reader-toast">
+          <Toast {...notice} />
         </div>
       )}
     </div>

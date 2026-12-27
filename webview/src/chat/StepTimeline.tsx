@@ -1,5 +1,5 @@
 import { useT } from "../ui/i18n/chat";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { type StreamEvent } from "../domain/client";
 import { toolNameOf } from "../state/stream";
 import { Icon } from "../ui/Icon";
@@ -55,6 +55,19 @@ function stepTools(regular: StreamEvent[]): string[] {
   return seen;
 }
 
+function isLargeStepBox(events: TimelineEvent[], live?: string): boolean {
+  if (events.length >= 12) return true;
+  let chars = live?.length ?? 0;
+  if (chars >= 24_000) return true;
+  for (const ev of events) {
+    chars +=
+      Math.max(ev.content.length, ev.contentLength ?? 0, ev.bodyLength ?? 0) +
+      (ev.workflowScript?.length ?? 0);
+    if (chars >= 24_000) return true;
+  }
+  return false;
+}
+
 function StepTools({ tools }: { tools: string[] }) {
   const strip = useRef<HTMLSpanElement>(null);
   const track = useRef<HTMLSpanElement>(null);
@@ -97,7 +110,7 @@ function StepTools({ tools }: { tools: string[] }) {
 }
 
 // Live thinking joins the last box without changing the reader's choice to open it.
-function StepBox({
+const StepBox = memo(function StepBox({
   events,
   live,
   liveSince,
@@ -115,13 +128,28 @@ function StepBox({
   const tr = useT();
   const [toggled, setToggled] = useTranscriptChoice<boolean | null>("steps", null);
   const reset = useResetTranscriptChoices();
-  const hasBody = !!live?.trim() || events.some(hasVisibleEventBody);
+  const hasSettledBody = useMemo(() => events.some(hasVisibleEventBody), [events]);
+  const hasBody = hasSettledBody || !!live?.trim();
   const open = hasBody && (toggled ?? defaultOpen);
   const close = () => {
     reset("step:");
     setToggled(false);
   };
-  const fold = useChatFold(open);
+  const largeStepBox = isLargeStepBox(events, live);
+  const fold = useChatFold(open, undefined, largeStepBox);
+  const tools = useMemo(() => stepTools(events), [events]);
+  const summary = useMemo(() => stepSummary(events, tr), [events, tr]);
+  const settledItems = useMemo(
+    () =>
+      fold.mounted
+        ? events.map((ev, i) => (
+            <TranscriptChoiceScope key={i} id={`step:${i}`}>
+              <EventItem ev={ev} onLoadDetails={onLoadDetails} />
+            </TranscriptChoiceScope>
+          ))
+        : null,
+    [fold.mounted, events, onLoadDetails],
+  );
   if (events.length === 0 && live == null && liveSince == null) return null;
   const toggle = () => {
     fold.prepare("top");
@@ -131,22 +159,16 @@ function StepBox({
       setToggled(true);
     }
   };
-  const tools = stepTools(events);
-  const items = fold.mounted
-    ? events.map((ev, i) => (
-        <TranscriptChoiceScope key={i} id={`step:${i}`}>
-          <EventItem ev={ev} onLoadDetails={onLoadDetails} />
-        </TranscriptChoiceScope>
-      ))
-    : [];
   // The persisted event takes the same slot, preserving state inside its Markdown body.
-  if (fold.mounted && live != null) {
-    items.push(
-      <TranscriptChoiceScope key={events.length} id={`step:${events.length}`}>
-        <EventItem ev={{ kind: "thinking", content: live }} liveThinking />
-      </TranscriptChoiceScope>,
-    );
-  }
+  const items =
+    settledItems && live != null
+      ? [
+          ...settledItems,
+          <TranscriptChoiceScope key={events.length} id={`step:${events.length}`}>
+            <EventItem ev={{ kind: "thinking", content: live }} liveThinking />
+          </TranscriptChoiceScope>,
+        ]
+      : settledItems;
   return (
     <div className={`step-group${open ? " open" : ""}`}>
       <div
@@ -170,7 +192,7 @@ function StepBox({
         ) : (
           <span className="trace-header-placeholder" aria-hidden="true" />
         )}
-        {events.length > 0 && <span className="step-summary">{stepSummary(events, tr)}</span>}
+        {events.length > 0 && <span className="step-summary">{summary}</span>}
         {liveSince != null && <StepThinkingStatus since={liveSince} />}
         {!open && tools.length > 0 && <StepTools tools={tools} />}
       </div>
@@ -189,7 +211,7 @@ function StepBox({
       )}
     </div>
   );
-}
+});
 
 // A segment's events in timeline order: each subagent card and banner is a
 // boundary, so the step boxes between them count only what happened there.
@@ -213,7 +235,9 @@ export function StepGroup({
   return <StepTimeline blocks={timelineBlocks(group.events)} {...props} />;
 }
 
-export function StepTimeline({
+const EMPTY_STEPS = { kind: "steps", events: [] } satisfies TimelineBlock;
+
+export const StepTimeline = memo(function StepTimeline({
   blocks,
   messageId,
   onCancelSubagent,
@@ -224,7 +248,7 @@ export function StepTimeline({
   liveSince,
 }: StepTimelineProps) {
   if ((live != null || liveSince != null) && blocks.at(-1)?.kind !== "steps") {
-    blocks = [...blocks, { kind: "steps", events: [] }];
+    blocks = [...blocks, EMPTY_STEPS];
   }
   return (
     <>
@@ -256,7 +280,7 @@ export function StepTimeline({
       })}
     </>
   );
-}
+});
 
 function StepThinkingStatus({ since }: { since: number }) {
   const tr = useT();

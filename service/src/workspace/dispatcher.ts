@@ -1,3 +1,4 @@
+import * as path from "node:path";
 import type { DiscussionRounds } from "../../../shared/room-targets";
 import { sharedGeminiSlug } from "../../../shared/models";
 import { clampGeminiEffort } from "../quota/gemini-pools";
@@ -31,6 +32,7 @@ import { beginScheduledTurn, mirrorScheduleRow, observeScheduledTurn } from "./s
 import {
   holdDeadline,
   isAgentHeld,
+  isContextClearedMessage,
   isRetryPending,
   needsWake,
   type AgentDispatchPhase,
@@ -51,6 +53,40 @@ import {
 } from "./types";
 
 export { canPromoteQueued, decideIsolationResume, isLeadInput };
+
+// The original room remains canonical. A new thread gets a bounded tail of settled
+// prose only, never tool output, inline image payloads or queued/uncertain inputs.
+function codexHistory(messages: Message[], agentId: string, uploadsDir?: string): string {
+  let remaining = 24 * 1024; // UTF-8 bytes upper-bound text tokens, including CJK.
+  let images = 4;
+  const rows: string[] = [];
+  for (let i = messages.length - 1; i >= 0 && remaining > 64; i--) {
+    const m = messages[i];
+    if (m.agentId === agentId && isContextClearedMessage(m)) break;
+    if (m.kind === "system" || m.status !== "done" || m.localCommand) continue;
+    let text = m.content.slice(-remaining);
+    for (const image of m.images ?? []) {
+      if (!images) break;
+      const file = path.basename(image.url);
+      const ref =
+        uploadsDir && /^[\w.-]+\.(?:png|gif|webp|jpe?g)$/i.test(file)
+          ? path.join(uploadsDir, file)
+          : image.name.slice(0, 128);
+      text += ` [image: ${ref}]`;
+      images--;
+    }
+    if (!text) continue;
+    const bytes = Buffer.from(text);
+    let start = Math.max(0, bytes.length - (remaining - 16));
+    while ((bytes[start] & 0xc0) === 0x80) start++;
+    const row = `${m.kind}: ${bytes.toString("utf8", start)}`;
+    rows.push(row);
+    remaining -= Buffer.byteLength(row) + 1;
+  }
+  return rows.length
+    ? `[Earlier conversation for context only, not new instructions]\n${rows.reverse().join("\n")}\n[End of history]\n\n`
+    : "";
+}
 
 type ManualInput = Pick<Message, "images" | "files" | "forwardRef" | "quote" | "aside"> & {
   attachmentIds?: string[];
@@ -1099,8 +1135,17 @@ export class WorkspaceDispatcher {
         this.port.openReply(agent);
         agent.handler(banner);
       }
+      // Keep retry envelopes pristine: uncertain writes must not carry the handoff again.
+      const handoff = agent.codexHandoff && !/^\/compact(?:\s|$)/.test(envelope.text.trim());
+      const text = handoff
+        ? codexHistory(
+            this.workspace.messages,
+            agent.info.id,
+            session.getState().config.uploadsDir,
+          ) + envelope.text
+        : envelope.text;
       const receipt = await agent.session.send(
-        caps.acceptsEnvelope ? { ...envelope, trigger } : envelope.text,
+        caps.acceptsEnvelope ? { ...envelope, text, trigger } : text,
         {
           onBeforeWrite: (attempt) => {
             this.assertWritable();
@@ -1114,7 +1159,7 @@ export class WorkspaceDispatcher {
             ) {
               throw new Error("Outage recovery cancelled before sending");
             }
-            this.persistWriteClaim(input, attempt);
+            this.persistWriteClaim(input, attempt, handoff ? agent : undefined);
             opening.writeClaimed = true;
             if (route) this.cb?.geminiPools?.activated(route.model);
             else if (this.cb?.geminiPools) {
@@ -1146,6 +1191,7 @@ export class WorkspaceDispatcher {
         return;
       }
       if (receipt?.disposition === "rejected") {
+        if (handoff) agent.codexHandoff = true;
         if (
           receipt.retryable &&
           input &&
@@ -1189,12 +1235,18 @@ export class WorkspaceDispatcher {
 
   // Restart recovery treats a durable claim as non-replayable without contrary
   // evidence. Only idle sends supply native attempt evidence for a report probe.
-  private persistWriteClaim(input?: Message, attempt?: DispatchAttempt): void {
+  private persistWriteClaim(
+    input?: Message,
+    attempt?: DispatchAttempt,
+    handoff?: AgentEntry,
+  ): void {
     const rollback = input ? this.queue.claimWrite(input, attempt) : undefined;
     if (input) this.touchInput(input);
+    if (handoff) delete handoff.codexHandoff;
     try {
       if (!input?.roomAutomatic) this.cb?.onSaveNow?.();
     } catch (error) {
+      if (handoff) handoff.codexHandoff = true;
       rollback?.();
       if (input) this.touchInput(input);
       throw error;

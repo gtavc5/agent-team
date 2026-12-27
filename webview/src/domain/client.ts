@@ -110,6 +110,7 @@ export type {
   PrState,
   RunState,
   SearchHit,
+  SearchScope,
   SystemMessageKind,
   SystemStatus,
   TaskState,

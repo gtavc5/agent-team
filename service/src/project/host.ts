@@ -25,7 +25,13 @@ export interface ProjectHost {
   workspaces(): Iterable<Workspace>;
   workspace(id: string): Workspace | undefined;
   asidesOf?(parentWorkspaceId: string): Iterable<Workspace>;
-  createWorkspace(name: string, cwd: string, link: ProjectLink, hostId?: string): Workspace;
+  createWorkspace(
+    name: string,
+    cwd: string,
+    link: ProjectLink,
+    hostId?: string,
+    id?: string,
+  ): Workspace;
   addAgent(
     workspace: Workspace,
     name: string,
@@ -61,7 +67,6 @@ export interface ProjectHost {
   sealWorkspaceChildren?(workspace: Workspace): Promise<void>;
   // Its name or project link changed.
   workspaceChanged(workspace: Workspace): void;
-  onWorkerWaiting?(workspace: Workspace): void;
   onRecoveryExhausted?(workspace: Workspace): void;
   onRecoveredReply?(
     w: Workspace,

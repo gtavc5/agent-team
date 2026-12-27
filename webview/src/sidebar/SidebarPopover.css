@@ -1,4 +1,7 @@
 :is(
+  .needs-popover,
+  .activity-popover,
+  .archive-popover,
   .appearance-popover,
   .previews-popover,
   .voice-settings,
@@ -33,6 +36,9 @@
     display: flex;
     justify-content: space-between;
     align-items: center;
+    @media (max-width: 768px), (max-height: 500px) {
+      padding-left: var(--space-2);
+    }
     & h2 {
       font-size: var(--fs-name);
       color: var(--text-strong);
@@ -51,6 +57,8 @@
 }
 @media (max-width: 768px), (max-height: 500px) {
   :is(
+    .needs-popover,
+    .archive-popover,
     .appearance-popover,
     .previews-popover,
     .voice-settings,
@@ -59,6 +67,14 @@
   ) {
     --edge: var(--space-4);
     --top: calc(var(--float-inset) + 54px + env(safe-area-inset-top));
+  }
+  :is(.needs-popover, .activity-popover, .quota-popover) header {
+    /* Let 44px targets use the popup inset to align their icons with the 34px controls. */
+    margin: -5px -5px 0 0;
+    & > button {
+      flex: none;
+      align-self: flex-start;
+    }
   }
   :is(.appearance-popover, .previews-popover, .voice-settings, .browser-bridge-popover)
     header

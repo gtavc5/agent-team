@@ -10,6 +10,7 @@ export function writeAtomicText(file: string, text: string, beforeRename?: () =>
   try {
     fd = fs.openSync(tmp, "wx", PRIVATE_FILE_MODE);
     fs.writeFileSync(fd, text, "utf8");
+    if (process.platform !== "win32") fs.fchmodSync(fd, PRIVATE_FILE_MODE);
     fs.fsyncSync(fd);
     fs.closeSync(fd);
     fd = null;

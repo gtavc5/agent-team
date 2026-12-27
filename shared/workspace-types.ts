@@ -82,19 +82,20 @@ export interface ProjectLink {
 }
 
 // Who sent a message the user did not type: the project's lead, one of its
-// worker sessions, another project's lead, or the panel about a worker.
+// worker sessions, a peer (project lead or Chat), or the panel about a worker.
 export interface MessageOrigin {
   workspaceId: string;
   name: string;
   role: "lead" | "worker" | "peer" | "panel";
-  // The sender's project, for a peer.
+  // Snapshot the peer kind so promotion cannot relabel earlier messages.
+  chat?: true;
   projectId?: string;
 }
 
 export function originLabel(from: MessageOrigin): string {
   if (from.role === "lead") return "Lead";
   if (from.role === "panel") return `Panel: ${from.name}`;
-  return from.role === "peer" ? `${from.name} (lead)` : from.name;
+  return from.role === "peer" ? `${from.name} (${from.chat ? "chat" : "lead"})` : from.name;
 }
 
 export interface MessageQuote {
@@ -194,6 +195,7 @@ export interface AgentRuntimeFields {
   effectiveEffort?: string;
   // The levels /effort takes for its model.
   effortLevels: string[];
+  supportsFast?: boolean;
   fast: boolean;
   // Codex goal objective in force, if one was set with /goal.
   goal: string | null;
@@ -232,6 +234,8 @@ export interface WireWorkspaceInfo {
   projectLink?: ProjectLink;
   awaitsUser?: boolean;
   awaitsUserPrompt?: string;
+  hasPendingQuestions?: boolean;
+  hasTerminalFailure?: boolean;
   unread?: number;
   lastResult?: "done" | "failed";
   queued?: boolean;
@@ -397,7 +401,13 @@ export interface CommandInfo {
 
 export type CommandsByAgent = Record<string, Record<string, CommandInfo[]>>;
 
+export interface GlobalFastState {
+  until: number;
+  source: "duration" | "reset";
+}
+
 export interface SystemStatus {
+  globalFast?: GlobalFastState | null;
   osName: string;
   osArch: string;
   cpuModel: string;
@@ -409,7 +419,55 @@ export interface SystemStatus {
   hostname: string;
 }
 
+// Archive refusals travel in the existing error message field. Keep its
+// wire spelling and decoding together, independent of the displayed copy.
+export const SESSION_ARCHIVE_BUSY = "Workspace is still busy";
+const BUSY_PREFIX = "Still busy: ";
+const BUSY_SUFFIX = "; stop them first";
+
+export function projectArchiveBusy(sessions: readonly { name: string }[]): string {
+  return BUSY_PREFIX + sessions.map((w) => `"${w.name}"`).join(", ") + BUSY_SUFFIX;
+}
+
+export function archiveBlocker(message: string) {
+  if (message === SESSION_ARCHIVE_BUSY) return { kind: "session" } as const;
+  if (message.startsWith(BUSY_PREFIX + '"') && message.endsWith('"' + BUSY_SUFFIX)) {
+    return {
+      kind: "project",
+      names: message.slice(BUSY_PREFIX.length, -BUSY_SUFFIX.length),
+    } as const;
+  }
+}
+
+export interface UiPrefs {
+  projectOrder: string[];
+  recentWsIds: string[];
+  sessionOrder?: Record<string, string[]>;
+}
+
+export interface SearchScope {
+  workspaceId: string;
+  agentId?: string;
+}
+
 export interface SearchHit {
+  /** Direct agent prose only, resolved in the hit's own workspace. */
+  agentId?: string;
+  kind?:
+    | "file"
+    | "code"
+    | "board"
+    | "note"
+    | "said"
+    | "subagent"
+    | "tool_call"
+    | "thinking"
+    | "tool_output"
+    | "aside";
+  projectId?: string;
+  targetId?: string;
+  path?: string;
+  line?: number;
   workspaceId: string;
   workspaceName: string;
   messageId: string;

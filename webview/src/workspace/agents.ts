@@ -114,6 +114,20 @@ export function sessionState(w: Workspace): SessionState {
   return "idle";
 }
 
+// agent_busy can arrive before the explicit state leaves idle. Preserve that
+// signal for activity indicators without changing delivery queue admission.
+export function isAgentWorking(agent: AgentInfo): boolean {
+  return !!agent.busy || agentQueues(agent);
+}
+
+export function workspaceStatus(ws: Workspace, asideBusy = false) {
+  if (ws.archivedAt != null) return "idle";
+  if (ws.agents.some((agent) => agent.busy)) return "working";
+  const state = sessionState(ws);
+  if (state === "working" || state === "waiting") return state;
+  return asideBusy ? "aside" : "idle";
+}
+
 // "Something is going on": the agent is in a turn, or background work will
 // re-invoke it. Drives the sidebar pulse and the archive guard.
 export function isAgentActive(a: AgentInfo): boolean {

@@ -1,6 +1,7 @@
-import { useId, useRef, useState, type ComponentProps } from "react";
+import { useId, useRef, type ComponentProps } from "react";
 import { createPortal } from "react-dom";
 import { exitPopup } from "../ui/useExitMotion";
+import { usePreviewSource } from "../media/usePreviewSource";
 import { Icon } from "../ui/Icon";
 import { imageDownloadLink } from "../ui/downloadUrl";
 import { useDialogKeys } from "../workspace/DialogFrame";
@@ -9,11 +10,14 @@ import "./ImageLightbox.css";
 
 const loadViewer = () => import("./ImageViewer");
 
-export function PreviewImage(props: ComponentProps<"img">) {
-  const [failed, setFailed] = useState<ComponentProps<"img">["src"]>();
-  if (failed && failed === props.src)
+export function PreviewImage({ chip, ...props }: ComponentProps<"img"> & { chip?: boolean }) {
+  const { failed, imageProps } = usePreviewSource(
+    typeof props.src === "string" ? props.src : undefined,
+    chip ? "chip" : "inline",
+  );
+  if (failed)
     return <span className="image-failure">{props.alt || "Image"} · Preview unavailable</span>;
-  return <img {...props} onError={() => setFailed(props.src)} />;
+  return <img {...props} {...imageProps} />;
 }
 
 // Own focus and Escape even while the gesture module is downloading.

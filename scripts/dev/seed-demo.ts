@@ -1,7 +1,6 @@
 // Seed a dev instance with a remote-free Git clone, worktrees, transcripts and a board.
 // No sessions start. Usage: npm run demo -- .yaat/dev-9801
 import { realPathNear } from "../../service/src/storage/path-identity";
-import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -35,7 +34,7 @@ function seedFileLinks(demo: string) {
   ];
   for (const { file, line } of links) {
     const lines = Array.from({ length: 90 }, (_, i) => `frame ${i + 1}`);
-    lines[line - 1] = randomUUID();
+    lines[line - 1] = `target frame ${line}`;
     fs.writeFileSync(file, lines.join("\n"));
   }
   const drivePath = links[0].file.replaceAll("\\", "\\\\");

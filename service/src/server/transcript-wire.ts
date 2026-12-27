@@ -1,4 +1,6 @@
-import { parseQueryClauses } from "../../../shared/search-query";
+import { agentPreview, userPreview } from "../../../shared/reply-preview";
+import { transcriptTurns } from "../../../shared/turns";
+import { parsePaletteQuery } from "../../../shared/search-query";
 import {
   summarizeHistoryPage,
   toWireEvent,
@@ -11,12 +13,13 @@ import type {
   ClientWsMessage,
   MessageDoneFrame,
   ServerWsMessage,
+  TurnDescriptor,
   WorkspaceMessagesFrame,
 } from "../../../shared/ws-protocol";
 import type { HistoryResidency } from "../workspace/history-residency";
-import type { HistoryService, NamedSession } from "../workspace/history-service";
 import { isEphemeralStreamEvent } from "../workspace/stream-projection";
-import { bestLineTermMatch } from "../workspace/history-index";
+import type { ProjectManager } from "../project/manager";
+import { projectHits, sidebarHits } from "./palette-search";
 import type { Message } from "../workspace/types";
 import type { Workspace, WorkspaceCallbacks } from "../workspace/workspace";
 import type { WorkspaceRegistry } from "./workspace-registry";
@@ -107,10 +110,17 @@ export function messageDetailsFrame(
   };
 }
 
+type SearchRequest = Extract<ClientWsMessage, { type: "search" }>;
+
 interface ClientSearchState {
   seq: number;
   inFlight: boolean;
-  pending?: { seq: number; query: string; reply: (frame: ServerWsMessage) => void };
+  abort?: AbortController;
+  pending?: {
+    seq: number;
+    request: SearchRequest;
+    reply: (frame: ServerWsMessage) => void;
+  };
 }
 
 type TranscriptRequest = Extract<
@@ -124,6 +134,7 @@ export class TranscriptWire {
   constructor(
     private readonly registry: WorkspaceRegistry,
     private readonly residency: HistoryResidency,
+    private readonly projects?: () => ProjectManager,
   ) {}
 
   callbacks(
@@ -153,6 +164,42 @@ export class TranscriptWire {
         this.residency.schedule(args[0]);
       },
     };
+  }
+
+  listTurns(wsId: string, reqId: string): ServerWsMessage {
+    // load_messages has already established residency. Never wake an evicted archive.
+    const workspace = this.registry.root(wsId);
+    const { inputs, replies } = transcriptTurns(
+      workspace?.messagesLoaded ? workspace.getMessages() : [],
+    );
+    const anchors = new Set(
+      this.registry.childrenOf(wsId).map((child) => child.aside?.anchorMessageId),
+    );
+    const turns = inputs.map((input): TurnDescriptor => {
+      const reply = replies.get(input.id);
+      const from = input.from;
+      return {
+        inputId: input.id,
+        timestamp: input.timestamp,
+        senderName: from?.name,
+        senderRole: !from
+          ? "user"
+          : from.role === "peer"
+            ? from.chat
+              ? "chat"
+              : "lead"
+            : from.role === "panel"
+              ? undefined
+              : from.role,
+        userPreview: userPreview(input),
+        replyId: reply?.id,
+        replyTimestamp: reply?.timestamp,
+        agentId: reply?.agentId ?? undefined,
+        agentPreview: reply && agentPreview(reply),
+        hasAside: anchors.has(input.id) || (!!reply && anchors.has(reply.id)),
+      };
+    });
+    return { type: "turns_list", wsId, reqId, turns };
   }
 
   reply(msg: TranscriptRequest, workspace: Workspace | undefined): ServerWsMessage | undefined {
@@ -192,14 +239,16 @@ export class TranscriptWire {
     return frame;
   }
 
-  search(client: object, query: string, reply: (frame: ServerWsMessage) => void): void {
+  search(client: object, request: SearchRequest, reply: (frame: ServerWsMessage) => void): void {
+    const { query = "" } = request;
     let state = this.searchState.get(client);
     if (!state) {
       state = { seq: 0, inFlight: false };
       this.searchState.set(client, state);
     }
     const seq = ++state.seq;
-    if (!query.trim()) {
+    state.abort?.abort();
+    if (!request.scope && !query.trim()) {
       state.pending = undefined;
       if (!state.inFlight) this.searchState.delete(client);
       try {
@@ -208,16 +257,17 @@ export class TranscriptWire {
       return;
     }
     if (state.inFlight) {
-      state.pending = { seq, query, reply };
+      state.pending = { seq, request, reply };
       return;
     }
-    this.runSearch(client, state, seq, query, reply);
+    this.runSearch(client, state, seq, request, reply);
   }
 
   clearSearch(client: object): void {
     const state = this.searchState.get(client);
     if (!state) return;
     state.seq++;
+    state.abort?.abort();
     state.pending = undefined;
     this.searchState.delete(client);
   }
@@ -226,28 +276,50 @@ export class TranscriptWire {
     client: object,
     state: ClientSearchState,
     seq: number,
-    query: string,
+    { query = "", palette = false, scope: session }: SearchRequest,
     reply: (frame: ServerWsMessage) => void,
   ): void {
     state.inFlight = true;
-    const sessions = this.registry.all().map(({ id, name, aside }) => ({
-      id,
-      name: aside ? `${this.registry.root(aside.parentWorkspaceId)?.name ?? name} · Aside` : name,
-    }));
-    void sidebarHits(this.residency.searchIndex, query, sessions, 50)
+    state.abort = new AbortController();
+    const manager = palette && !session ? this.projects?.() : undefined;
+    const scope = manager && parsePaletteQuery(query, manager.list());
+    const candidates = session ? [this.registry.any(session.workspaceId)] : this.registry.all();
+    const sessions = candidates.flatMap((workspace) => {
+      if (!workspace) return [];
+      const { id, name, aside, projectLink } = workspace;
+      const parent = aside && this.registry.root(aside.parentWorkspaceId);
+      const link = aside ? parent?.projectLink : projectLink;
+      if (scope && !scope.includesSession(link?.projectId)) return [];
+      return [{ id, name: aside ? `${parent?.name ?? name} · Aside` : name, aside: !!aside }];
+    });
+    const extras =
+      manager && scope
+        ? projectHits(manager, scope, state.abort.signal).catch(() => [])
+        : undefined;
+    void sidebarHits(this.residency.searchIndex, scope?.query ?? query, sessions, 50, {
+      palette,
+      projectScoped: !!scope?.prefix,
+      session,
+    })
       .catch((error: unknown) => {
         console.error("[search]", error);
         return [];
       })
-      .then((hits) => {
-        if (state.seq === seq) reply({ type: "search_results", query, hits });
+      .then(async (hits) => {
+        if (state.seq !== seq) return;
+        if (!extras || hits.length)
+          reply({ type: "search_results", query, hits, ...(session && { scope: session }) });
+        if (!extras) return;
+        const more = await extras;
+        if ((more.length || !hits.length) && state.seq === seq)
+          reply({ type: "search_results", query, hits: [...more, ...hits] });
       })
       .catch(() => {})
       .finally(() => {
         const next = state.pending;
         state.pending = undefined;
         if (next && state.seq === next.seq) {
-          this.runSearch(client, state, next.seq, next.query, next.reply);
+          this.runSearch(client, state, next.seq, next.request, next.reply);
         } else {
           state.inFlight = false;
           if (!state.pending && this.searchState.get(client) === state) {
@@ -256,46 +328,4 @@ export class TranscriptWire {
         }
       });
   }
-}
-
-import type { SearchHit } from "../../../shared/workspace-types";
-
-const SNIPPET_BEFORE = 24;
-const SNIPPET_AFTER = 56;
-
-export async function sidebarHits(
-  history: HistoryService,
-  query: string,
-  sessions: NamedSession[],
-  limit: number,
-): Promise<SearchHit[]> {
-  const clauses = parseQueryClauses(query);
-  if (clauses.length === 0) return [];
-  const allTerms = clauses.flat();
-  const names = new Map(sessions.map((s) => [s.id, s.name]));
-  const { hits } = await history.searchNamed(
-    {
-      terms: clauses.length === 1 ? clauses[0] : [],
-      ...(clauses.length > 1 && { clauses }),
-      kinds: ["said"],
-      depth: "main",
-      limit,
-      lines: 1,
-      rank: "relevance",
-    },
-    sessions,
-  );
-  return hits.map((h) => {
-    const line = h.lines[0]?.text ?? "";
-    const at = h.snippetAt ?? bestLineTermMatch(line, allTerms)?.at ?? line.length;
-    const start = Math.max(0, at - SNIPPET_BEFORE);
-    const end = Math.min(line.length, at + SNIPPET_AFTER);
-    return {
-      workspaceId: h.session,
-      workspaceName: names.get(h.session) ?? h.session,
-      messageId: h.message,
-      timestamp: h.ts,
-      snippet: `${start > 0 ? "..." : ""}${line.slice(start, end)}${end < line.length ? "..." : ""}`,
-    };
-  });
 }

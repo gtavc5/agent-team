@@ -73,7 +73,9 @@ function serve() {
   });
 
   const collect = () =>
-    void refreshUsage(baseDir).catch(() => console.warn("[usage] ACP reader unavailable"));
+    void refreshUsage(baseDir).catch((error: unknown) =>
+      console.warn("[usage] Source scan failed:", error),
+    );
   const timer = setInterval(collect, 60_000).unref();
   collect();
 

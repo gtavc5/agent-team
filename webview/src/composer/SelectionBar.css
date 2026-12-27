@@ -10,7 +10,6 @@
 
 .pick-bar,
 .pick-tray,
-.pick-shell .voice-error-bar,
 .attached-picks-bar {
   color: var(--text-primary);
   background: var(--overlay-fill);
@@ -19,10 +18,6 @@
   box-shadow: var(--island-shadow);
 }
 
-.pick-shell .voice-error-bar {
-  width: min(100%, 440px);
-  color: var(--error);
-}
 @media (max-width: 420px) {
   .pick-bar .pick-dock-mic.is-recording {
     flex-direction: column;

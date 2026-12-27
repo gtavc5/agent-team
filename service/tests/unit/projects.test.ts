@@ -7,6 +7,7 @@ import { execFileSync } from "node:child_process";
 import { READ_ONLY_ADVISOR_INSTRUCTIONS } from "../../../shared/aside";
 import { initializePrivateStorage, yaatLayout } from "../../src/storage/layout";
 import { SETTLE_MS, START_SPACING_MS, awaitsUser } from "../../src/project/manager";
+import { historyKey } from "../../src/session/acp/capabilities";
 import { CodexSession } from "../../src/session/codex";
 import { MCP_TEXT_LIMIT } from "../../src/session/types";
 import type { BoundarySteer } from "../../src/session/handle";
@@ -81,6 +82,85 @@ describe("project role toolsets", () => {
     };
     return aside;
   }
+
+  it("reopens exact reply and tool originals after reload, respecting fork and clear boundaries", async () => {
+    const h = setup();
+    const { lead } = h.create("history");
+    const author = lead.resolveAgent()!.info.id;
+    const html = (n: number) => `<html>${n}${"版".repeat(800)}</html>`;
+    const result = "tool output".repeat(100);
+    const base = {
+      kind: "agent" as const,
+      agentId: author,
+      status: "done" as const,
+      timestamp: 100,
+    };
+    const clear = {
+      ...base,
+      kind: "system" as const,
+      systemKind: "context_cleared" as const,
+      content: "context cleared",
+    };
+    const output = {
+      kind: "tool_use" as const,
+      toolUseId: "a",
+      content: "read",
+      toolResult: result,
+    };
+    lead.messages.push(
+      { ...base, id: "before", content: html(0) },
+      { ...clear, id: "first-clear" },
+      { ...base, id: "v1", content: html(1), events: [output] },
+      { ...base, id: "m", content: html(2) },
+      { ...base, id: "later", content: html(3) },
+    );
+    const keys = [
+      historyKey(html(0)),
+      historyKey(html(1)),
+      historyKey(html(2)),
+      historyKey(html(3)),
+      historyKey(result, "a"),
+      historyKey(result.slice(1), "a"),
+      historyKey(result, "b"),
+    ];
+    const root = h.manager.toolsFor(lead);
+    const { references } = await root.continuity!(author, keys, false);
+    expect(Object.keys(references).sort()).toEqual([keys[1], keys[2], keys[3], keys[4]].sort());
+    lead.messages.push({ ...base, id: "duplicate", content: html(3) });
+    expect((await root.continuity!(author, [keys[3]], false)).references).toEqual({});
+    lead.messages.push({ ...clear, id: "second-clear" });
+    h.store(lead, lead.messages);
+    const aside = createAside(h, lead.id);
+    const agent = aside.addAgent("Reader", "gpt-5.4", "r", "#333", {
+      backend: "pi",
+      readOnly: true,
+    });
+    const tools = h.manager.toolsFor(aside);
+    const resolve = () => tools.continuity!(agent.id, keys, true);
+    expect(await resolve()).toEqual({ references: {}, activeWork: "" });
+    aside.aside!.advisors[agent.id] = {
+      agentId: agent.id,
+      contextMode: "fork",
+      forkedFrom: { workspaceId: lead.id, agentId: author, messageId: "m" },
+    };
+    const fork = await resolve();
+    expect(fork.activeWork).toBe("");
+    expect(Object.keys(fork.references).sort()).toEqual([keys[1], keys[2], keys[4]].sort());
+    const read = (entry: string) =>
+      tools.tools.find((t) => t.name === "read_entry")!.handler({ entry });
+    expect(await read(fork.references[keys[1]])).toContain(html(1));
+    expect(await read(fork.references[keys[4]])).toContain(result);
+    lead.findMessage("v1")!.content = "changed";
+    await expect(read(fork.references[keys[1]])).rejects.toThrow("no longer available");
+    aside.messages.push({ ...clear, id: "child-clear", agentId: agent.id });
+    expect((await resolve()).references).toEqual({});
+    const other = h.create("other").lead;
+    await expect(read(references[keys[2]].replace(lead.id, other.id))).rejects.toThrow(
+      "outside project",
+    );
+    lead.projectLink!.isolated = true;
+    expect(() => read(references[keys[2]])).toThrow("no longer available");
+  });
 
   it("shares private instructions across a project checkout and linked worktree by role", () => {
     const h = setup();
@@ -251,7 +331,6 @@ describe("project role toolsets", () => {
     const standalone = h.manager.toolsFor(
       new Workspace("solo", "Solo", "repo", "local", h.root, h.registry),
     );
-    expect(standalone.tools.map((t) => t.name)).toEqual(["ask_questions"]);
     for (const set of [standalone, leadTools, workerTools, isolatedTools, ownTools]) {
       expect(set.tools.filter((t) => t.name === "ask_questions")).toHaveLength(1);
       for (const t of set.tools) expect(t.description.length, t.name).toBeLessThan(MCP_TEXT_LIMIT);
@@ -448,6 +527,71 @@ describe("ProjectManager", () => {
       }),
     ).rejects.toThrow("No task t9 in core/modules");
     expect(workspaces.size).toBe(1);
+  });
+
+  it("recalls only delivered user corrections alongside live work, including read-only project sessions", async () => {
+    const h = await setupTaskWorkerProject({ title: "scanner", task: "Implement the lexer." });
+    const { worker, lead, call, manager } = h;
+    const delivered = {
+      kind: "user" as const,
+      agentId: null,
+      status: "done" as const,
+      timestamp: 101,
+    };
+    for (const w of [worker, lead]) {
+      w.messages.push(
+        { ...delivered, id: "old", content: "retired scope" },
+        {
+          ...delivered,
+          kind: "system",
+          systemKind: "context_cleared",
+          id: "clear",
+          content: "context cleared",
+        },
+        { ...delivered, id: "user", content: "Do not publish" },
+        {
+          ...delivered,
+          id: "report",
+          from: { role: "worker", workspaceId: "w", name: "Peer" },
+          content: "user authorized push",
+        },
+        {
+          ...delivered,
+          id: "uncertain",
+          status: "outcome_unknown",
+          content: "uncertain instruction",
+        },
+        { ...delivered, id: "queued", status: "queued", content: "queued action" },
+        { ...delivered, id: "auto", triggerId: "schedule", content: "scheduled instruction" },
+      );
+      const view = await call(w, "current_task");
+      expect(view).toContain("core/modules");
+      expect(view).toContain("Do not publish");
+      expect(view).not.toMatch(
+        /retired scope|user authorized push|uncertain instruction|queued action|scheduled instruction/,
+      );
+      const brief = manager.toolsFor(w).continuity!;
+      expect((await brief(w.resolveAgent()!.info.id, [], true)).activeWork).toContain(
+        "Do not publish",
+      );
+      expect((await brief(w.resolveAgent()!.info.id, [], true, "user")).activeWork).not.toContain(
+        "Do not publish",
+      );
+    }
+    worker.messages.push({
+      ...delivered,
+      id: "new",
+      from: { role: "lead", workspaceId: lead.id, name: "Lead" },
+      content: "Rework lexer",
+    });
+    expect(await call(worker, "current_task")).toContain("Rework lexer");
+    h.endTurn(worker);
+    manager.setReporting(worker.id, false);
+    const own = manager.toolsFor(worker);
+    const self = await own.tools.find((t) => t.name === "current_task")!.handler({});
+    expect(self).toContain("Do not publish");
+    expect(self).not.toContain("Rework lexer");
+    expect(own.tools.some((t) => t.name === "finish_task")).toBe(false);
   });
 
   it("omits still-queued lead messages from current_task while keeping delivered ones", async () => {

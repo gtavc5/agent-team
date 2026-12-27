@@ -23,7 +23,11 @@ export interface PreparedPiFork {
   readonly origin: AsideForkOrigin;
   readonly leafId: string;
   readonly allowWarmFork: boolean;
-  branch(baseDir: string, asideWorkspaceId: string): { sessionId: string; sessionFile: string };
+  branch(
+    baseDir: string,
+    asideWorkspaceId: string,
+    cwd?: string,
+  ): { sessionId: string; sessionFile: string };
 }
 
 function fail(msg: string): never {
@@ -135,12 +139,12 @@ export function prepareWorkspacePiFork(
     origin,
     leafId,
     allowWarmFork,
-    branch(baseDir: string, asideWorkspaceId: string) {
+    branch(baseDir: string, asideWorkspaceId: string, cwd = parent.cwd) {
       const layout = yaatLayout(resolveInstanceDir(baseDir, parent.cwd));
       try {
         const branched = createPiBranchedSession({
           source: { id: native.id, entries: allEntries, allowWarmFork },
-          cwd: parent.cwd,
+          cwd,
           leafId,
           targetDir: layout.piSessionDir(asideWorkspaceId),
           instanceRoot: layout.root,

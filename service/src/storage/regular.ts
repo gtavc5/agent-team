@@ -1,4 +1,4 @@
-import { relativeUnder } from "./path-identity";
+import { relativeUnder, sameStatIdentity } from "./path-identity";
 import fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -86,7 +86,10 @@ export function readRegular<T>(file: string, read: ReadFn<T>) {
   try {
     const s = fs.fstatSync(fd, { bigint: true });
     const own = isWin ? lstatBig(file) : s;
-    check(own.isFile() && s.nlink === 1n && sameId(own, s), `Not a private regular file: ${file}`);
+    check(
+      own.isFile() && s.nlink === 1n && sameStatIdentity(own, s),
+      `Not a private regular file: ${file}`,
+    );
     return read(fd, Number(s.size));
   } finally {
     fs.closeSync(fd);
@@ -185,7 +188,7 @@ export function readRegularFromPinnedDir<T>(p: PinnedDir, rel: Parts, read: Read
   try {
     const s = fs.fstatSync(fd, { bigint: true });
     check(s.isFile() && s.nlink === 1n, `Not a private regular file: ${rel.join("/")}`);
-    if (!isLinux) check(sameId(s, lstatBig(filePath)), `Path changed: ${rel.join("/")}`);
+    if (!isLinux) check(sameStatIdentity(s, lstatBig(filePath)), `Path changed: ${rel.join("/")}`);
     return read(fd, Number(s.size));
   } finally {
     fs.closeSync(fd);
@@ -249,7 +252,7 @@ function statSidecars(dbPath: string, file: string) {
     const s = fs.lstatSync(`${dbPath}${suffix}`, { bigint: true, throwIfNoEntry: false });
     if (!s) return null;
     check(!s.isSymbolicLink() && s.isFile() && s.nlink === 1n, `File changed: ${file}`);
-    return { dev: s.dev, ino: s.ino };
+    return s;
   });
 }
 export function withReadOnlySqliteUnderRoot<T>(
@@ -278,7 +281,7 @@ export function withReadOnlySqliteUnderRoot<T>(
         try {
           readRegularUnderRoot(root, `${file}${suffix}`, (sfd) => {
             const sideBefore = fs.fstatSync(sfd, { bigint: true });
-            if (!sameId(sideBefore, sidecar)) {
+            if (!sameStatIdentity(sideBefore, sidecar)) {
               mutated = true;
               return;
             }
@@ -304,10 +307,10 @@ export function withReadOnlySqliteUnderRoot<T>(
               sideAfter.size !== sideBefore.size ||
               sideAfter.mtimeNs !== sideBefore.mtimeNs ||
               !sameId(mainAfter, opened) ||
-              !sameId(sideAfter, sidecar) ||
+              !sameStatIdentity(sideAfter, sidecar) ||
               !currentSidecar ||
               !sameId(currentSidecar, sidecar) ||
-              !sameId(lstatBig(canon), opened);
+              !sameStatIdentity(lstatBig(canon), opened);
             if (!mutated) target = path.join(tmpDir, "snapshot.sqlite");
           });
         } catch (error) {
@@ -326,7 +329,8 @@ export function withReadOnlySqliteUnderRoot<T>(
         if (attempt === 3)
           throw new IncompleteRegularReadError("SQLite source changed during snapshot copy");
       }
-      if (tmpDir === null) check(sameId(lstatBig(canon), opened), `File changed: ${file}`);
+      if (tmpDir === null)
+        check(sameStatIdentity(lstatBig(canon), opened), `File changed: ${file}`);
       db = new DatabaseSync(target, { readOnly: tmpDir === null, timeout: 5_000 });
       db.exec("BEGIN");
       return work(db);

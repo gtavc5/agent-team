@@ -22,14 +22,19 @@ import type { ProjectBoard } from "./board";
 import type { ProjectHost } from "./host";
 import { oneLine, projectLead, projectMembers } from "./session-view";
 import type { Project, ProjectStore } from "./store";
-import { WORKER_REPORT_NOTICE, selectablePresetNames, type StartSessionArgs } from "./domain";
+import {
+  WORKER_REPORT_NOTICE,
+  selectablePresetNames,
+  type PanelCaller,
+  type StartSessionArgs,
+} from "./domain";
 
 // A lead asked to start everything at once must not spawn a burst of CLI
 // sessions on the user's account: worker tasks go out this far apart.
 export const START_SPACING_MS = 15_000;
 
-// Two leads can keep answering each other with nobody watching; past this
-// many messages between two projects within the window, message_project is
+// Two peers can keep answering each other with nobody watching; past this
+// many messages between two workspaces within the window, message_project is
 // refused until it calms down.
 const PEER_LIMIT = 6;
 const PEER_WINDOW_MS = 10 * 60_000;
@@ -449,35 +454,67 @@ export class ProjectDispatch {
     return `Archived "${w.name}".`;
   }
 
-  messageProject(projectId: string, targetId: string, text: string): string {
+  messageProject(caller: PanelCaller, targetId: string, text: string): string {
     this.assertDispatchAllowed();
-    if (targetId === projectId)
+    const { host, store } = this.deps;
+    if (targetId === caller)
       throw new Error("That is this project; use manage_session with action message");
-    const self = this.deps.requireActive(projectId);
-    const other = this.deps.requireActive(targetId);
-    const lead = projectLead(this.deps.host, other);
-    if (!lead) throw new Error(`Project "${other.name}" has no lead`);
-    const pair = [projectId, targetId].sort().join(" ");
+
+    const self = typeof caller === "string" ? this.deps.requireActive(caller) : undefined;
+    const sender =
+      typeof caller === "string" ? projectLead(host, self) : host.workspace(caller.workspaceId);
+    if (!sender || (!self && (sender.projectLink || sender.aside || sender.isArchived)))
+      throw new Error("Peer sender is unavailable");
+
+    const other = store.get(targetId) && this.deps.requireActive(targetId);
+    const target = other ? projectLead(host, other) : host.workspace(targetId);
+    if (other) {
+      if (!target) throw new Error(`Project "${other.name}" has no lead`);
+      if (!self && (other.archivedAt || target.isArchived))
+        throw new Error(`Project "${other.name}" is archived`);
+    } else {
+      if (!target || target.projectLink || target.aside)
+        throw new Error(`Project or Chat "${targetId}" not found`);
+      if (target.isArchived) throw new Error(`Chat "${target.name}" is archived`);
+      // The lead's own transcript is the reply grant, including queued inputs
+      // and messages reloaded after restart. Do not infer it from prompt text.
+      if (
+        !self ||
+        !host.loadWorkspace(sender) ||
+        !sender
+          .getMessages()
+          .some(({ from }) => from?.role === "peer" && from.chat && from.workspaceId === targetId)
+      )
+        throw new Error(
+          "Only a project lead replying to a Chat that contacted it can message that Chat",
+        );
+    }
+    const pair = [sender.id, target.id].sort().join(" ");
     const now = Date.now();
     const recent = (this.peerLog.get(pair) ?? []).filter((t) => now - t < PEER_WINDOW_MS);
     if (recent.length >= PEER_LIMIT) {
       throw new Error(
-        `${recent.length} messages with "${other.name}" in the last ${PEER_WINDOW_MS / 60_000} minutes; stop here and tell the user`,
+        `${recent.length} messages with "${other?.name ?? target.name}" in the last ${PEER_WINDOW_MS / 60_000} minutes; stop here and tell the user`,
       );
     }
+    const header = self
+      ? `From the lead of project "${self.name}" (${self.id}). If they ask for something, answer with message_project; otherwise no reply is needed.`
+      : `From Chat agent "${sender.name}" (${sender.id}), relaying on behalf of the user. Investigate read-only requests and bug lookups directly. Reply with message_project(project_id="${sender.id}", message=...). For code changes or design handoffs, first verify against this project's actual code and constraints. This relay does not authorize risky changes. Surface findings and trade-offs in a reply or confirm with the user before writing code or dispatching workers for unverified changes.`;
     this.deliver(
-      lead,
+      target,
       text,
       {
-        workspaceId: projectLead(this.deps.host, self)?.id ?? "",
-        name: self.name,
+        workspaceId: sender.id,
+        name: self?.name ?? sender.name,
         role: "peer",
-        projectId,
+        ...(self ? { projectId: self.id } : { chat: true }),
       },
-      `[From the lead of project "${self.name}" (${projectId}). If they ask for something, answer with message_project; otherwise no reply is needed.]\n\n${text}`,
+      `[${header}]\n\n${text}`,
     );
     this.peerLog.set(pair, [...recent, now]);
-    return `Sent to the lead of "${other.name}". An answer, if any, arrives later as a message from that project.`;
+    return other
+      ? `Sent to the lead of "${other.name}". An answer, if any, arrives later as a message from that project.`
+      : `Sent reply to Chat "${target.name}".`;
   }
 }
 

@@ -145,6 +145,7 @@ export interface AgentState extends AgentInfo {
   roomCursor?: number;
   session: SessionState;
   /** Total successful clear operations, independent of the retired history cap. */
+  codexHandoff?: true;
   clearCount?: number;
   /** Materialized retired sessions, newest first, capped at MAX_RETIRED_SESSIONS. */
   retiredSessions?: RetiredAgentSession[];
@@ -192,7 +193,12 @@ export interface WorkspaceState {
   archivedAt?: number | null;
   projectLink?: ProjectLink;
   aside?: AsideState;
-  attention?: { unread: number; lastResult?: WorkspaceInfo["lastResult"]; awaitsUser: boolean };
+  attention?: {
+    unread: number;
+    lastResult?: WorkspaceInfo["lastResult"];
+    awaitsUser: boolean;
+    hasTerminalFailure?: boolean;
+  };
 }
 
 // Mutually exclusive queue-hold / retry states for an agent.
@@ -283,6 +289,7 @@ export type OutputSpeedCache =
 
 export interface AgentLiveState {
   currentMsg: Message | null;
+  turnFast?: boolean;
   // Abort reason active while `session.abort()` runs: a backend may emit its
   // interrupted result synchronously from abort(), before finalizeAbort.
   abortingBy?: "user" | "restart" | "lead";
@@ -323,6 +330,7 @@ export interface AgentEntry {
   discussionTurn?: DiscussionTurn;
   info: AgentInfo;
   session: HostSessionHandle;
+  codexHandoff?: true;
   clearCount: number;
   retiredSessions: RetiredAgentSession[];
   handler: (event: StreamEvent, meta?: SessionEventMeta) => void;

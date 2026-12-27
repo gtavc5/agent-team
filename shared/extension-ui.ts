@@ -8,6 +8,9 @@ export interface UiOwner {
 
 export type Placement = "aboveEditor" | "belowEditor";
 
+// A later Fast command supersedes the previous transient result.
+export const FAST_NOTICE_ID = "panel:fast";
+
 export type Notice = {
   kind: "notify";
   id: string;

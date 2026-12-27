@@ -3,12 +3,17 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { describe, expect, it } from "vitest";
 import { testDirectory } from "./helpers/temp-directory";
-import { PROTOCOL_VERSION } from "@agentclientprotocol/sdk/unstable";
-import { resolveSupervisorEntry } from "../../src/acp-provider/acp/process";
+import { isRetryableAssistantError, type AssistantMessage } from "@earendil-works/pi-ai";
+import { PROTOCOL_VERSION, RequestError } from "@agentclientprotocol/sdk/unstable";
+import { mapSessionUpdate } from "../../src/acp-provider/acp/events";
+import { AntigravityProcess, resolveSupervisorEntry } from "../../src/acp-provider/acp/process";
 import { ACP_PROTOCOL_VERSION, ACP_SDK_VERSION } from "../../src/acp-provider/primitives/constants";
+import { loadConfig } from "../../src/acp-provider/primitives/config";
+import { AntigravityAcpError, redact } from "../../src/acp-provider/primitives/errors";
 import {
   acpRetryStatus,
   contextOverflow,
+  isHardQuotaError,
   parseAcpRetry,
   quotaExhaustion,
   ResourceExhaustionTracker,
@@ -22,6 +27,8 @@ import {
   resolveAcpModelId,
   restoreModels,
 } from "../../src/acp-provider/primitives/models";
+import { missingSession } from "../../src/acp-provider/runtime";
+import { quotaFromPrompt } from "../../src/acp-provider/status";
 import { identifyAcpRoots } from "../../src/session/acp/process-exit";
 
 it("projects sanitized native retry status until progress or prompt disposal", () => {
@@ -328,5 +335,288 @@ describe("absorbed ACP provider", () => {
     }
     expect(fired).toHaveLength(1);
     expect(fired[0]).toContain("Antigravity quota exceeded");
+  });
+
+  it("classifies third-party quota exhaustion as non-retryable without structured metadata", () => {
+    expect(isHardQuotaError("rate limit exceeded")).toBe(false);
+    for (const notice of [
+      "third-party quota reached",
+      "Error 429, Message: third-party quota reached, Status: , Details: []",
+      "5-hour third-party usage limit reached",
+    ]) {
+      expect(quotaExhaustion(notice)).toEqual({});
+    }
+    expect(
+      acpRetryStatus("Run: attempt 1 failed (third-party quota reached), retrying in 4s"),
+    ).toBeUndefined();
+
+    const track = (lines: string[]) => {
+      const events: Array<{ msg: string; hard?: boolean }> = [];
+      const tracker = new ResourceExhaustionTracker((msg, hard) => events.push({ msg, hard }));
+      for (const line of lines) tracker.noteStderrLine(line);
+      return events;
+    };
+
+    // Multi-line 429 without Status: RESOURCE_EXHAUSTED fires immediately on retry #1.
+    const multiLine = track([
+      "Error 429, Message: third-party quota reached, Status: , Details: []",
+      "Encountered retryable api error. retrying in 2s",
+    ]);
+    expect(multiLine).toHaveLength(1);
+    expect(multiLine[0].hard).toBe(true);
+    expect(multiLine[0].msg).toContain("Antigravity quota exceeded");
+    expect(
+      isRetryableAssistantError({
+        role: "assistant",
+        stopReason: "error",
+        errorMessage: multiLine[0].msg,
+      } as AssistantMessage),
+    ).toBe(false);
+
+    // Single-line agy retry log with embedded 429 fires immediately; non-429 does not.
+    const singleLine = track([
+      "Encountered retryable api error. retrying in 2s. Error: Error 429, Message: 5-hour third-party usage limit reached, Status: , Details: []",
+    ]);
+    expect(singleLine).toHaveLength(1);
+    expect(singleLine[0].hard).toBe(true);
+    expect(singleLine[0].msg).toContain("Antigravity quota exceeded");
+    expect(
+      track([
+        "Encountered retryable api error. retrying in 2s. Error: Error 500, Message: prompt quoted third-party quota reached, Status: INTERNAL",
+      ]),
+    ).toEqual([]);
+  });
+
+  it("matches -32002 missing-session errors by data.sessionId or exact agy 1.6.4 message", () => {
+    const id = "11111111-1111-4111-8111-111111111111";
+    const other = "99999999-9999-4999-8999-999999999999";
+    const wrap = (cause: unknown, code: "protocol" | "auth" = "protocol") =>
+      new AntigravityAcpError(code, "rpc", { cause });
+
+    for (const [error, expected] of [
+      [wrap(new RequestError(-32002, `Session not found: ${id}`)), true],
+      [wrap(new RequestError(-32002, `Session not found: ${other}`)), false],
+      [
+        wrap(
+          new RequestError(
+            -32002,
+            `Session not found: ${id} belongs to another app (app data dir "/other") and cannot be loaded or resumed here`,
+          ),
+        ),
+        false,
+      ],
+      [wrap(new RequestError(-32002, `Session not found: ${id}`, {})), true],
+      [wrap(new RequestError(-32002, "Resource not found", { sessionId: id })), true],
+      [wrap(new RequestError(-32002, `Session not found: ${id}`, { sessionId: other })), false],
+      [wrap(new RequestError(-32603, `Session not found: ${id}`)), false],
+      [wrap(new RequestError(-32002, `Session not found: ${id}`), "auth"), false],
+    ] as const) {
+      expect(missingSession(error, id)).toBe(expected);
+    }
+  });
+
+  it("filters zero-usage usage_update frames and allows contextWindow up to 1_048_576 while keeping 450_000 default", () => {
+    expect(FALLBACK_MODELS[0]?.contextWindow).toBe(450_000);
+
+    expect(
+      mapSessionUpdate({
+        sessionId: "acp-1",
+        update: { sessionUpdate: "usage_update", used: 0, size: 1_048_576 },
+      }),
+    ).toEqual([]);
+    expect(
+      mapSessionUpdate({
+        sessionId: "acp-1",
+        update: { sessionUpdate: "usage_update", used: 12_345, size: 1_048_576 },
+      }),
+    ).toEqual([{ type: "usage", used: 12_345 }]);
+    expect(
+      mapSessionUpdate({
+        sessionId: "acp-1",
+        update: { sessionUpdate: "usage_update", used: 0, size: 0 },
+      }),
+    ).toEqual([]);
+
+    const dir = testDirectory("acp-config-");
+    const file = path.join(dir, "config.json");
+    fs.writeFileSync(file, JSON.stringify({ contextWindow: 1_048_576 }));
+    expect(loadConfig(file).contextWindow).toBe(1_048_576);
+    fs.writeFileSync(file, JSON.stringify({ contextWindow: 1_048_577 }));
+    expect(() => loadConfig(file)).toThrow(/1048576/);
+  });
+
+  it("omits out-of-range or non-finite numeric quota reset timestamps without throwing", () => {
+    const prompt = (quota: Record<string, unknown>) =>
+      quotaFromPrompt({ stopReason: "end_turn", _meta: { quota } });
+
+    expect(prompt({ remaining: 5, resetTimestamp: 1_700_000_000 })).toEqual({
+      remaining: 5,
+      resetAt: "2023-11-14T22:13:20.000Z",
+    });
+    expect(prompt({ remaining: 5, resetTimestamp: 1_700_000_000_000 })).toEqual({
+      remaining: 5,
+      resetAt: "2023-11-14T22:13:20.000Z",
+    });
+    expect(prompt({ remaining: 5, resetAt: "2026-12-26T00:00:00Z" })).toEqual({
+      remaining: 5,
+      resetAt: "2026-12-26T00:00:00Z",
+    });
+
+    for (const invalid of [
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      1e16,
+      -1e16,
+      9e15,
+      -9e12,
+    ]) {
+      expect(prompt({ remaining: 5, resetTimestamp: invalid })).toEqual({ remaining: 5 });
+      expect(prompt({ resetTimestamp: invalid })).toBeUndefined();
+    }
+  });
+
+  it("assembles bounded stderr lines before redacting split secrets, overlong lines, and tail truncation", async () => {
+    const secret = "LEAK_SPLIT_SUFFIX_987654";
+    const overlongSecret = "OVERLONG_TAIL_SECRET_1234";
+    const untermSecret = "UNTERM_BEARER_567890";
+    const chunks = [
+      "Authorization: Bearer partOne",
+      `${secret}\ntoken=sk-123456789012`,
+      "TAIL_SK_LEAK\n",
+      `cookie: ${"x".repeat(3000)}`,
+      `${"y".repeat(1500)}${overlongSecret}`,
+      "\n",
+      `old-${"a".repeat(3000)}\nnew-${"b".repeat(2000)}\n`,
+      `Authorization: Bearer ${untermSecret}`,
+    ];
+    const dir = testDirectory("acp-stderr-");
+    const script = [
+      "const rl = require('node:readline').createInterface({ input: process.stdin });",
+      `const chunks = ${JSON.stringify(chunks)};`,
+      "let i = 0;",
+      "const emit = () => process.stderr.write(chunks[i++]);",
+      "emit();",
+      "rl.on('line', (line) => { if (line === 'done') process.exit(0); if (i < chunks.length) emit(); });",
+    ].join("\n");
+
+    const proc = new AntigravityProcess({
+      cwd: dir,
+      nativeCli: { command: process.execPath, args: ["-e", script] },
+      env: process.env,
+    });
+    const lines: string[] = [];
+    proc.onStderrLine((line) => lines.push(line));
+    let received = 0;
+    const waiters = new Set<() => void>();
+    proc.child.stderr.on("data", (chunk: string) => {
+      received += chunk.length;
+      for (const wake of [...waiters]) wake();
+    });
+    const waitBytes = (target: number) =>
+      received >= target
+        ? Promise.resolve()
+        : new Promise<void>((resolve) => {
+            const check = () => {
+              if (received >= target) {
+                waiters.delete(check);
+                resolve();
+              }
+            };
+            waiters.add(check);
+          });
+
+    try {
+      let target = 0;
+      for (let i = 0; i < chunks.length; i++) {
+        target += chunks[i].length;
+        if (i > 0) proc.child.stdin.write("next\n");
+        await waitBytes(target);
+        if (i === 0) expect(proc.stderrTail).not.toContain("partOne");
+        if (i === 1) expect(proc.stderrTail).not.toContain("sk-123456789012");
+        if (i === 4) {
+          expect(proc.stderrTail).toContain("[truncated overlong stderr line]");
+          expect(proc.stderrTail).not.toContain(overlongSecret);
+        }
+      }
+      const ended = new Promise<void>((resolve) => {
+        proc.child.stderr.once("end", () => resolve());
+      });
+      proc.child.stdin.write("done\n");
+      const exit = await proc.exited;
+      await ended;
+      expect(exit.code).toBe(0);
+
+      expect(lines).toEqual([
+        "Authorization: Bearer <redacted>",
+        "token=<redacted>",
+        "[truncated overlong stderr line]",
+        `old-${"a".repeat(3000)}`,
+        `new-${"b".repeat(2000)}`,
+      ]);
+      const combined = lines.join("\n") + "\n" + proc.stderrTail + "\n" + exit.stderrTail;
+      for (const leaked of ["partOne", secret, "TAIL_SK_LEAK", overlongSecret, untermSecret]) {
+        expect(combined).not.toContain(leaked);
+      }
+      expect(exit.stderrTail).not.toContain("old-");
+      expect(exit.stderrTail).toContain(`new-${"b".repeat(2000)}`);
+      expect(proc.stderrTail).toBe(`new-${"b".repeat(2000)}\nAuthorization: Bearer <redacted>`);
+    } finally {
+      await proc.close();
+    }
+
+    const longHead = redact(`head-${"h".repeat(4085)}sk-1234567890abcdef`);
+    expect(longHead).toHaveLength(4_096);
+    expect(longHead).toBe(`head-${"h".repeat(4085)}<redac`);
+    expect(longHead).not.toContain("sk-123");
+  });
+
+  it("suppresses incomplete stderr secret fragments when exit fires before stderr EOF", async () => {
+    const dir = testDirectory("acp-stderr-eof-");
+    const script = [
+      "process.stderr.write('sk-123456');",
+      "const rl = require('node:readline').createInterface({ input: process.stdin });",
+      "rl.once('line', () => process.stderr.write('789012345678\\n', () => process.exit(0)));",
+    ].join("\n");
+    const proc = new AntigravityProcess({
+      cwd: dir,
+      nativeCli: { command: process.execPath, args: ["-e", script] },
+      env: process.env,
+    });
+    const firstChunk = new Promise<void>((resolve) => {
+      let seen = "";
+      const onData = (chunk: string) => {
+        seen += chunk;
+        if (seen.length >= 9) {
+          proc.child.stderr.off("data", onData);
+          resolve();
+        }
+      };
+      proc.child.stderr.on("data", onData);
+    });
+    const ended = new Promise<void>((resolve) => {
+      proc.child.stderr.once("end", () => resolve());
+    });
+    const childClosed = new Promise<void>((resolve) => {
+      proc.child.once("close", () => resolve());
+    });
+
+    try {
+      await firstChunk;
+      // Simulate Node emitting child "exit" while stderr still has buffered bytes.
+      proc.child.emit("exit", 0, null);
+      const exit = await proc.exited;
+      expect(exit.stderrTail).not.toContain("sk-123456");
+
+      proc.child.stdin.write("finish\n");
+      await ended;
+      await childClosed;
+      expect(proc.stderrTail).toBe("<redacted>");
+      expect(proc.stderrTail).not.toContain("sk-123456");
+      expect(proc.stderrTail).not.toContain("789012345678");
+    } finally {
+      if (proc.child.exitCode === null) proc.child.kill("SIGTERM");
+      await proc.close();
+    }
   });
 });

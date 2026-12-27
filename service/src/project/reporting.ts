@@ -125,10 +125,32 @@ export class ProjectReporting {
       this.deps.store.get(w.projectLink.projectId)?.status !== "active"
     )
       return;
-    this.showAwaiting(w, true);
+    this.showAwaiting(w);
     const lead = this.leadOf(w.projectLink.projectId);
     if (lead) this.deps.host.onWorkersSettling?.(lead);
     this.settleAfter(w, SETTLE_MS);
+  }
+
+  // A dialog can change the question flag or prompt preview without changing overall waiting.
+  showAwaiting(w: Workspace, refresh = false): void {
+    const waiting = this.awaitsUser(w);
+    const prompt = waiting ? this.awaitsUserPrompt(w) : undefined;
+    const promptChanged =
+      waiting &&
+      (!this.projectedAwaitsPrompt.has(w) || this.projectedAwaitsPrompt.get(w) !== prompt);
+    if (!refresh && waiting === w.projectedAwaitsUser && !promptChanged) return;
+    if (waiting && !w.projectedAwaitsUser) w.unseen++;
+    w.projectedAwaitsUser = waiting;
+    if (waiting) this.projectedAwaitsPrompt.set(w, prompt);
+    else this.projectedAwaitsPrompt.delete(w);
+    this.deps.host.persistWorkspace(w);
+    this.deps.host.workspaceChanged(w);
+  }
+
+  // Before a client that connects gets the list: the others are told first
+  // what changed unseen (a stop, an archive), so all hold the same.
+  showAllAwaiting(): void {
+    for (const w of this.deps.host.workspaces()) this.showAwaiting(w);
   }
 
   awaitsUserPrompt(w: Workspace): string | undefined {
@@ -140,44 +162,6 @@ export class ProjectReporting {
     }
     const reply = waitingReply(w);
     return reply ? extractWaitingPrompt(reply.content) : undefined;
-  }
-
-  // Only an edge into waiting counts for unseen, while a prompt preview change
-  // while still waiting (e.g. pending dialog arriving or resolving) still
-  // broadcasts so live clients match a fresh init snapshot.
-  showAwaiting(w: Workspace, live = false): void {
-    const waiting = this.awaitsUser(w);
-    const prompt = waiting ? this.awaitsUserPrompt(w) : undefined;
-    const waitingChanged = waiting !== w.projectedAwaitsUser;
-    if (!waitingChanged) {
-      if (!waiting) {
-        this.projectedAwaitsPrompt.delete(w);
-        return;
-      }
-      if (!this.projectedAwaitsPrompt.has(w)) {
-        this.projectedAwaitsPrompt.set(w, prompt);
-        return;
-      }
-      if (this.projectedAwaitsPrompt.get(w) === prompt) return;
-      this.projectedAwaitsPrompt.set(w, prompt);
-      this.deps.host.workspaceChanged(w);
-      return;
-    }
-    w.projectedAwaitsUser = waiting;
-    if (waiting) this.projectedAwaitsPrompt.set(w, prompt);
-    else this.projectedAwaitsPrompt.delete(w);
-    if (waiting) {
-      w.unseen++;
-      if (live) this.deps.host.onWorkerWaiting?.(w);
-    }
-    this.deps.host.persistWorkspace(w);
-    this.deps.host.workspaceChanged(w);
-  }
-
-  // Before a client that connects gets the list: the others are told first
-  // what changed unseen (a stop, an archive), so all hold the same.
-  showAllAwaiting(): void {
-    for (const w of this.deps.host.workspaces()) this.showAwaiting(w);
   }
 
   awaitsUser(w: Workspace): boolean {
@@ -538,12 +522,17 @@ export class ProjectReporting {
   // A reply to a progress report or an older final in a batch is not the Lead's wrap-up.
   finalReportState(w: Workspace, ids: string[]): "none" | "busy" | "ready" {
     const id = w.projectLink!.projectId;
-    const latest = this.journal(id)
-      .list()
-      .filter((row) => row.kind === "final")
-      .at(-1);
-    if (!latest || !ids.includes(latest.leadMessageId)) return "none";
-    return this.workers(id).every((worker) => worker.isArchived || worker.isQuiet)
+    const reports = this.journal(id).list();
+    // A direct reply has no report identity, but it must wait for the same inbox.
+    if (ids.length) {
+      const latest = reports.filter((row) => row.kind === "final").at(-1);
+      if (!latest || !ids.includes(latest.leadMessageId)) return "none";
+    }
+    // A journal append precedes materialization in the workspace queue.
+    if (reports.some((row) => row.leadDelivery.state === "pending")) return "busy";
+    return this.workers(id).every(
+      (worker) => worker.isArchived || worker.projectLink?.unreported || worker.settledForReply,
+    )
       ? "ready"
       : "busy";
   }
@@ -644,6 +633,7 @@ export class ProjectReporting {
     ) {
       for (const agentId of target.agents.keys()) target.dequeueNext(agentId);
     }
+    if (target) this.deps.host.onWorkersSettling?.(target);
   }
 }
 

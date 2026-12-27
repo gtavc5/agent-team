@@ -143,7 +143,6 @@ it(
       const toolsetReady = vi.fn();
       let instructions = "Offline panel tools";
       const token = bridge.registerSession({
-        sessionKey: "staged",
         onTools: toolsetReady,
         getToolset: () => ({
           instructions,
@@ -198,7 +197,6 @@ it(
       const rpc = spawnPi(bundle, "sessions", {
         ...stubAgy(dir),
         YAAT_PANEL_PORT: String(port),
-        YAAT_PANEL_KEY: "staged",
         YAAT_PANEL_TOKEN: token,
         YAAT_PI_SUBAGENTS_ROOT: dir,
         YAAT_PI_ANTIGRAVITY_ENTRY: fixture,
@@ -210,7 +208,7 @@ it(
         else if (event.type === "auto_retry_start") retryStarts.push(event);
       });
       try {
-        const ready = await bridge.waitForReady("staged", 6000);
+        const ready = await bridge.waitForReady(token, 6000);
         expect(ready.ownerToolNames).toEqual(["finish_task"]);
         expect(ready.subagentsSessionId).toBeTruthy();
         expect(ready.requiredExtensionsRegistered).toBe(true);
@@ -232,9 +230,7 @@ it(
             { id: "antigravity-acp", path: fs.realpathSync(fixture) },
           ],
         });
-        expect(await bridge.request("staged", { kind: "subagents", method: "status" })).toBe(
-          "bus-ok",
-        );
+        expect(await bridge.request(token, { kind: "subagents", method: "status" })).toBe("bus-ok");
         expect((await rpc.call("get_commands")).commands.map(({ name }) => name)).toContain(
           "quota",
         );
@@ -292,7 +288,7 @@ it(
           ],
         });
         instructions = "Updated panel tools";
-        bridge.notifyToolsetChanged("staged");
+        bridge.notifyToolsetChanged(token);
         await vi.waitFor(() => expect(toolsetReady).toHaveBeenCalledTimes(2));
         await rpc.input("prompt", "new request");
         await vi.waitFor(() => expect(settled).toHaveBeenCalledTimes(2));

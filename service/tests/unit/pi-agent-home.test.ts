@@ -94,8 +94,19 @@ it("merges managed subagent defaults below host overrides, never emits removed a
   const presetDefaults = {
     scout: { model: "openai-codex/gpt-6.3-astra", thinking: "low" },
     worker: { model: "openai-codex/gpt-6.2-sol", thinking: "medium" },
-    reviewer: { model: "deepseek/deepseek-flash", thinking: "high" },
+    reviewer: { model: "openai-codex/gpt-6.3-astra", thinking: "low" },
     researcher: { model: "antigravity-acp/gemini-helium", thinking: "xhigh" },
+  };
+  const providerDefaults = {
+    "openai-codex": {
+      reviewer: { model: "antigravity-acp/gemini-helium", thinking: "high" },
+    },
+    "antigravity-acp": {
+      reviewer: { model: "openai-codex/gpt-6.3-astra", thinking: "low" },
+    },
+    "google-ai-ultra": {
+      reviewer: { model: "openai-codex/gpt-6.3-astra", thinking: "low" },
+    },
   };
   const allPresets = Object.values(presetDefaults).map(({ model }) => model);
   const prepare = (piWebResearch?: boolean | "auto", piPresetModels?: string[]) => {
@@ -115,6 +126,7 @@ it("merges managed subagent defaults below host overrides, never emits removed a
   const dir = fs.realpathSync(path.resolve(__dirname, "../../../dist/managed-agents"));
   const enabled = {
     ...host,
+    compaction: { modelOverrides: expect.any(Object) as unknown },
     subagents: {
       ...subagents,
       agentScanDirs: [dir, "custom"],
@@ -125,10 +137,11 @@ it("merges managed subagent defaults below host overrides, never emits removed a
         reviewer: { ...presetDefaults.reviewer },
         researcher: { ...presetDefaults.researcher, description: "mine" },
       },
+      agentOverridesByProvider: providerDefaults,
     },
     packages: [],
     defaultProjectTrust: "always",
-    skills: [expect.stringContaining("agent-browser")],
+    skills: [expect.stringContaining("yaat-browser")],
   };
   expect(prepare(true, allPresets)).toEqual(enabled);
   vi.stubEnv("DEEPSEEK_API_KEY", "available");
@@ -141,6 +154,7 @@ it("merges managed subagent defaults below host overrides, never emits removed a
       worker: { ...presetDefaults.worker },
       reviewer: { ...presetDefaults.reviewer },
     },
+    agentOverridesByProvider: providerDefaults,
   });
   // Strip removed 0.91.0 `advertise` keys from inherited host agentOverrides and agentOverridesByProvider
   // without mutating host settings.json.
@@ -236,8 +250,15 @@ it("loads host skills and override instructions in managed Pi and removes obsole
   expect(prepare().piAgentDir).toBe(dir);
   expect(fs.lstatSync(path.join(dir, obsolete), { throwIfNoEntry: false })).toBeUndefined();
   const resources = new DefaultResourceLoader({ cwd, agentDir: dir });
-  await resources.reload();
-  expect(resources.getSkills().skills.map((skill) => skill.name)).toContain("sample");
+  const skills = async () => {
+    await resources.reload();
+    const loaded = resources.getSkills().skills;
+    const browser = loaded.filter((skill) => skill.name === "yaat-browser");
+    expect(browser).toHaveLength(1);
+    expect(browser[0].description).toBeTruthy();
+    return loaded.map((skill) => skill.name);
+  };
+  expect(await skills()).toContain("sample");
   expect(resources.getAgentsFiles().agentsFiles.map((file) => file.content)).toEqual([
     ...(fileLinks ? ["Host override"] : []),
     "Repository instructions",
@@ -250,87 +271,12 @@ it("loads host skills and override instructions in managed Pi and removes obsole
   prepare();
   for (const name of ["skills", override])
     expect(fs.lstatSync(path.join(dir, name), { throwIfNoEntry: false })).toBeUndefined();
-  await resources.reload();
-  expect(resources.getSkills().skills.map((skill) => skill.name)).not.toContain("sample");
+  expect(await skills()).not.toContain("sample");
   expect(resources.getAgentsFiles().agentsFiles.map((file) => file.content)).toEqual([
     ...(fileLinks ? ["Host default"] : []),
     "Repository instructions",
   ]);
   expect(fs.readFileSync(path.join(source, obsolete), "utf8")).toBe("Obsolete host file");
-});
-
-it.runIf(process.platform === "win32")(
-  "keeps refreshed credentials and synchronizes managed file resources without developer mode",
-  () => {
-    const root = testDirectory("pi-home-seed-"),
-      source = path.join(root, "agent"),
-      instance = path.join(root, "instance");
-    const dir = yaatLayout(instance).piHomeDir;
-    fs.mkdirSync(source);
-    for (const name of ["auth.json", "models.json", "AGENTS.override.md"])
-      fs.writeFileSync(path.join(source, name), name === "auth.json" ? "{}" : "initial");
-    const sync = () => prepareControlledPiAgentHome({}, instance, source);
-    sync();
-    const auth = path.join(dir, "auth.json");
-    const hostAuth = path.join(source, "auth.json");
-    const login = JSON.stringify({ "antigravity-acp": { type: "api_key", key: "fixture" } });
-    fs.writeFileSync(hostAuth, login);
-    if (!fs.lstatSync(auth).isSymbolicLink()) {
-      const lock = auth + ".lock";
-      fs.mkdirSync(lock);
-      try {
-        sync();
-        expect(fs.readFileSync(auth, "utf8")).toBe("{}");
-      } finally {
-        fs.rmdirSync(lock);
-      }
-    }
-    sync();
-    expect(fs.readFileSync(auth, "utf8")).toBe(login);
-    // On privileged hosts, replace the link to simulate Pi's private refreshed copy.
-    if (fs.lstatSync(auth).isSymbolicLink()) fs.unlinkSync(auth);
-    fs.writeFileSync(auth, "{}");
-    fs.writeFileSync(path.join(source, "models.json"), "updated");
-    sync();
-    expect(fs.readFileSync(auth, "utf8")).toBe("{}");
-    expect(fs.readFileSync(hostAuth, "utf8")).toBe(login);
-    expect(fs.readFileSync(path.join(dir, "models.json"), "utf8")).toBe("updated");
-    const override = path.join(dir, "AGENTS.override.md");
-    if (fs.lstatSync(override).isSymbolicLink()) fs.unlinkSync(override);
-    fs.writeFileSync(override, "local override");
-    for (const name of ["models.json", "AGENTS.override.md"])
-      fs.unlinkSync(path.join(source, name));
-    sync();
-    expect(fs.existsSync(path.join(dir, "models.json"))).toBe(false);
-    expect(fs.readFileSync(override, "utf8")).toBe("local override");
-  },
-);
-
-it("resolves exactly one browser skill and gives the host priority over instance and bundled copies", async () => {
-  const root = testDirectory("pi-browser-");
-  vi.stubEnv("HOME", root);
-  const source = path.join(root, "agent");
-  const cwd = path.join(root, "repo");
-  fs.mkdirSync(cwd);
-  const load = async () => {
-    const { piAgentDir } = prepareControlledPiAgentHome({}, root, source);
-    const loader = new DefaultResourceLoader({ cwd, agentDir: piAgentDir });
-    await loader.reload();
-    const matches = loader.getSkills().skills.filter((s) => s.name === "agent-browser");
-    expect(matches).toHaveLength(1);
-    return matches[0].description;
-  };
-  expect(await load()).toBeTruthy();
-  for (const [file, description] of [
-    [path.join(root, ".agents/skills/agent-browser/SKILL.md"), "User"],
-    [path.join(yaatLayout(root).piHomeDir, "skills/agent-browser/SKILL.md"), "Local"],
-    [path.join(source, "skills/agent-browser.md"), "Flat"],
-    [path.join(source, "skills/agent-browser/SKILL.md"), "Host"],
-  ]) {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, `---\nname: agent-browser\ndescription: ${description}\n---\n`);
-    expect(await load()).toBe(description);
-  }
 });
 
 it("preserves existing managed skills and override when the host has both", () => {
@@ -470,9 +416,10 @@ it("deduplicates unchanged settings.json writes and rewrites on content, mode, o
   const settingsPath = first.settingsPath;
   expect(JSON.parse(fs.readFileSync(settingsPath, "utf8"))).toEqual({
     enabledModels: ["m1"],
+    compaction: { modelOverrides: expect.any(Object) as unknown },
     subagents: { agentOverrides: disabledCliAgents },
     defaultProjectTrust: "always",
-    skills: [expect.stringContaining("agent-browser")],
+    skills: [expect.stringContaining("yaat-browser")],
     packages: [],
   });
   if (process.platform !== "win32") expect(fs.lstatSync(settingsPath).mode & 0o777).toBe(0o600);
@@ -500,9 +447,10 @@ it("deduplicates unchanged settings.json writes and rewrites on content, mode, o
   if (process.platform !== "win32") expect(afterChanged.mode & 0o777).toBe(0o600);
   expect(JSON.parse(fs.readFileSync(settingsPath, "utf8"))).toEqual({
     enabledModels: ["m2"],
+    compaction: { modelOverrides: expect.any(Object) as unknown },
     subagents: { agentOverrides: disabledCliAgents },
     defaultProjectTrust: "always",
-    skills: [expect.stringContaining("agent-browser")],
+    skills: [expect.stringContaining("yaat-browser")],
     packages: [],
   });
 

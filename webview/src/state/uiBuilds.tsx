@@ -265,7 +265,7 @@ export function UiBuildProvider({
       pending === "busy" ||
       document.querySelector('[data-ui-busy]:not([data-ui-busy="overlay"])')
     ) {
-      window.alert("Wait for the current action to finish before switching.");
+      client.showError("Wait for the current action to finish before switching.");
       return;
     }
     if (pending && !window.confirm("Discard unsent drafts in all sessions?")) return;

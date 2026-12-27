@@ -5,6 +5,7 @@ import { Worker } from "worker_threads";
 import {
   answer,
   HistoryIndex,
+  hasFtsPrefilter,
   matchesNameToken,
   queryClauses,
   querySql,
@@ -101,15 +102,22 @@ export class HistoryService {
       if (!g) groups.set(key, (g = { clauses: stripped, sessions: [] }));
       g.sessions.push(s.id);
     }
-    const queries: SearchQuery[] = [...groups.values()].map((g) => ({
-      ...query,
-      terms: g.clauses.length === 1 ? g.clauses[0] : [],
-      clauses: g.clauses.length > 1 ? g.clauses : undefined,
-      sessions: g.sessions,
-      limit,
-      offset: 0,
-      hints: false,
-    }));
+    // A session title can absorb the only long term. Never turn a palette
+    // query like “project x” into a full scan of every tool body in project.
+    const deep =
+      query.palette && (query.depth === "subagents" || query.kinds?.some((k) => k !== "said"));
+    const queries: SearchQuery[] = [...groups.values()]
+      .filter((g) => !deep || hasFtsPrefilter(g.clauses))
+      .map((g) => ({
+        ...query,
+        terms: g.clauses.length === 1 ? g.clauses[0] : [],
+        clauses: g.clauses.length > 1 ? g.clauses : undefined,
+        sessions: g.sessions,
+        limit,
+        offset: 0,
+        hints: false,
+      }));
+    if (!queries.length) return { hits: [], more: false, pending: 0 };
     const results = (await this.request({
       type: "search_batch",
       queries,

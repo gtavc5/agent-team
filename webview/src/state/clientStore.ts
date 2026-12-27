@@ -12,14 +12,15 @@ import {
   type ModelOption,
   type Project,
   type SearchHit,
+  type SearchScope,
   type SystemStatus,
   type UiDialogRequest,
   type Workspace,
 } from "../domain/client";
-import { sameAgent } from "../../../shared/extension-ui";
+import { FAST_NOTICE_ID, sameAgent } from "../../../shared/extension-ui";
 import type { QuotaState } from "../../../shared/quota";
 import type { UiDialogRequest as WireDialog } from "../../../shared/ui-dialog";
-import type { UiDialogIdentity } from "../../../shared/workspace-types";
+import type { GlobalFastState, UiDialogIdentity } from "../../../shared/workspace-types";
 import type {
   InitFrame,
   MessageDoneFrame,
@@ -45,6 +46,8 @@ export interface ClientState {
   lastUsedTranscripts: string[];
   workspaceIds: ReadonlySet<string>;
   projects: Project[];
+  uiPrefs?: InitFrame["uiPrefs"];
+  sessionSearch?: boolean;
   issues: Record<string, IssueModules>;
   user: typeof DEFAULT_USER;
   presets: AgentPreset[];
@@ -52,11 +55,13 @@ export interface ClientState {
   codexAuth: CodexAuthState | null;
   recheckingCodexAuth: boolean;
   hosts: HostInfo[];
+  globalFast: GlobalFastState | null;
+  fastNoticeUntil: number;
   globalCommands: CommandInfo[];
   commandsByAgent: CommandsByAgent;
   quota: QuotaState | null;
   systemStatus: SystemStatus | null;
-  searchResults: { query: string; hits: SearchHit[] };
+  searchResults: { query: string; hits: SearchHit[]; scope?: SearchScope };
   dirSuggestions: { prefix: string; dirs: string[] };
   extensionUi: LiveUi;
   pendingDialogs: UiDialogRequest[];
@@ -226,6 +231,8 @@ export class ClientStore {
     codexAuth: null,
     recheckingCodexAuth: false,
     hosts: [],
+    globalFast: null,
+    fastNoticeUntil: 0,
     globalCommands: [],
     commandsByAgent: {},
     quota: null,
@@ -526,6 +533,10 @@ export class ClientStore {
         this.applyInit(msg, epoch);
         break;
 
+      case "ui_prefs":
+        this.commit({ uiPrefs: msg.uiPrefs });
+        break;
+
       case "workspace_updated": {
         const info = msg.workspace;
         this.flushStreamEvents();
@@ -647,8 +658,12 @@ export class ClientStore {
         break;
 
       case "extension_ui": {
-        const { extensionUi } = this.state;
+        const { extensionUi, activeTranscriptId } = this.state;
+        const { workspaceId, change } = msg.event;
         this.commit({
+          ...(workspaceId === activeTranscriptId &&
+            change.kind === "notify" &&
+            change.id === FAST_NOTICE_ID && { fastNoticeUntil: 0 }),
           extensionUi: keepUi(extensionUi, receiveUi(extensionUi, msg.event, this.now())),
         });
         break;
@@ -878,6 +893,7 @@ export class ClientStore {
         this.commit({
           searchResults: keepRecord(searchResults, {
             query: msg.query,
+            scope: msg.scope,
             hits: keepList(searchResults.hits, msg.hits),
           }),
         });
@@ -899,8 +915,21 @@ export class ClientStore {
         this.commit({ quota: msg.quota });
         break;
 
-      case "system_status":
+      case "system_status": {
+        const { extensionUi } = this.state;
+        // An explicit command can confirm an unchanged deadline. Natural expiry
+        // also supersedes a local toast, but an ordinary heartbeat must not.
+        const announceFast =
+          msg.fastCommand || msg.globalFast?.until !== this.state.globalFast?.until;
         this.commit({
+          ...(announceFast && {
+            extensionUi: keepUi(extensionUi, {
+              ...extensionUi,
+              notices: extensionUi.notices.filter((notice) => notice.id !== FAST_NOTICE_ID),
+            }),
+          }),
+          globalFast: msg.globalFast ?? null,
+          fastNoticeUntil: announceFast ? this.now() + 5000 : this.state.fastNoticeUntil,
           systemStatus: {
             osName: msg.osName,
             osArch: msg.osArch,
@@ -914,6 +943,7 @@ export class ClientStore {
           },
         });
         break;
+      }
     }
   }
 
@@ -955,6 +985,8 @@ export class ClientStore {
       models: msg.models,
       codexAuth: msg.codexAuth ?? null,
       recheckingCodexAuth: false,
+      globalFast: msg.globalFast ?? null,
+      fastNoticeUntil: 0,
       globalCommands: msg.globalCommands ?? [],
       commandsByAgent: msg.commandsByAgent ?? {},
       extensionUi: {
@@ -964,6 +996,8 @@ export class ClientStore {
       pendingDialogs: keepList(pendingDialogs, reconcileDialogs(pendingDialogs, dialogs, epoch)),
       hosts: msg.hosts || hosts,
       projects: msg.projects ?? [],
+      uiPrefs: msg.uiPrefs,
+      sessionSearch: msg.sessionSearch === true,
       issues: msg.issues ?? {},
       quota: msg.quota ?? null,
       snapshotReady: true,
@@ -1119,8 +1153,9 @@ export class ClientStore {
           m.id !== messageId
             ? m
             : keepRecord(m, {
-                ...withoutLiveTiming(m),
+                ...(status === "streaming" ? m : withoutLiveTiming(m)),
                 status,
+                ...(msg.fast !== undefined && { fast: msg.fast || undefined }),
                 content,
                 ...("queuedFor" in msg && {
                   queuedFor: msg.queuedFor ?? undefined,

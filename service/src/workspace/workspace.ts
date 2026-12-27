@@ -1,3 +1,5 @@
+import { conclusionText } from "../../../shared/reply-preview";
+import { isQuestionDialog } from "../../../shared/ui-dialog";
 import { clampGeminiEffort } from "../quota/gemini-pools";
 import { sharedGeminiSlug, splitAcpEffortModel } from "../../../shared/models";
 import {
@@ -28,6 +30,7 @@ import {
   type Message,
 } from "./types";
 import { canonicalPath, diskSpelling } from "../storage/path-identity";
+import { genId } from "../storage/id";
 import {
   INTERRUPTED_REPLY_MARKER,
   clipAsidePreview,
@@ -74,17 +77,17 @@ import {
   applyEffortChange,
   shouldPersistLocalCommand,
   tryHandleCommand,
+  type GlobalFastControl,
   type WorkspaceCommandContext,
 } from "./commands";
-import {
-  WorkspaceDispatcher,
-  canPromoteQueued,
-  genId,
-  isLeadInput,
-  makeUserMessage,
-} from "./dispatcher";
+import { WorkspaceDispatcher, canPromoteQueued, isLeadInput, makeUserMessage } from "./dispatcher";
 
-import { backendForModel, type Backend, type ModelOption } from "../config/presets";
+import {
+  backendForModel,
+  supportsFastMode,
+  type Backend,
+  type ModelOption,
+} from "../config/presets";
 
 import {
   clearRetry,
@@ -97,7 +100,6 @@ import {
   projectToolProgress,
   projectToolResult,
   projectLiveProgress,
-  conclusionOf,
   withoutLiveTiming,
 } from "./stream-projection";
 
@@ -154,10 +156,14 @@ export { originLabel };
 export type { PreparedPiFork, WorkspaceRateLimit };
 
 type MessageDonePatch = Partial<
-  Pick<Message, "context" | "outputSpeed" | "effort" | "thinking" | "discussion" | "interrupted">
+  Pick<
+    Message,
+    "context" | "outputSpeed" | "effort" | "fast" | "thinking" | "discussion" | "interrupted"
+  >
 >;
 
 export interface WorkspaceCallbacks extends DispatchCallbacks {
+  globalFast?: GlobalFastControl;
   onStreamEvent: (
     wsId: string,
     msg: Message,
@@ -189,8 +195,9 @@ export interface WorkspaceCallbacks extends DispatchCallbacks {
     liveTurn: boolean,
   ) => void;
   onLeadStop?: (workspace: Workspace, agentId?: string) => void;
-  onAgentBusy?: (wsId: string, agentId: string, streamAt: number) => void;
+  onAgentBusy?: (wsId: string, agentId: string, streamAt: number, clearedFailure: boolean) => void;
   onAgentIdle?: (wsId: string, agentId: string) => void;
+  onBackgroundSettled?: (w: Workspace) => void;
   prepareManualInput?: (
     workspace: Workspace,
     agentId: string,
@@ -233,11 +240,9 @@ export class Workspace {
   archivedAt: number | null = null;
   projectLink?: ProjectLink;
   aside?: AsideState;
-  private cachedAsideSummary?: Pick<
-    AsideInfo,
-    "turnCount" | "latestPreview" | "lastReplyByAdvisor" | "lastReplyByModel"
-  >;
+  private cachedAsideSummary?: AsideState["summary"];
   unseen = 0;
+  hasTerminalFailure = false;
   lastResult: WorkspaceInfo["lastResult"];
   // Last projected wait state, persisted so reconnecting does not re-mark it unread.
   projectedAwaitsUser = false;
@@ -317,6 +322,17 @@ export class Workspace {
     );
   }
 
+  rename(name: string) {
+    const previous = this.name;
+    this.name = name;
+    try {
+      this.cb?.onSaveNow?.();
+    } catch (error) {
+      this.name = previous;
+      throw error;
+    }
+  }
+
   get isArchived(): boolean {
     return this.archivedAt !== null;
   }
@@ -340,6 +356,15 @@ export class Workspace {
     for (const a of this.agents.values()) {
       if (this.agentState(a) !== "idle") return false;
       if (this.dispatcher.held(a, now)) return false;
+    }
+    return true;
+  }
+
+  // Goal continuations can span an idle gap between two native turns.
+  get settledForReply(): boolean {
+    if (this.hasPendingDialogs || this.leadOutage || !this.isQuiet) return false;
+    for (const { session, live } of this.agents.values()) {
+      if (live.currentMsg || session.goalActive || session.backgroundTaskList?.length) return false;
     }
     return true;
   }
@@ -439,7 +464,8 @@ export class Workspace {
           m.kind === "user" &&
           m.status !== "queued" &&
           !m.content.trimStart().startsWith("/") &&
-          !this.messages[idx + 1]?.localCommand
+          !m.localCommand &&
+          !(this.messages[idx + 1]?.kind === "agent" && this.messages[idx + 1].localCommand)
         );
       };
       let i = this.messages.length - 1;
@@ -610,15 +636,18 @@ export class Workspace {
   }
 
   private beganTurn(entry: AgentEntry, clearFailure = true): void {
+    const clearedFailure = clearFailure && this.hasTerminalFailure;
+    if (clearedFailure) this.hasTerminalFailure = false;
     if (clearFailure && this.lastResult === "failed") {
       this.lastResult = undefined;
       this.cb?.onAttention?.(this.id, this.unseen, this.lastResult);
     }
     entry.live.lastStreamAt ??= Date.now();
-    this.cb?.onAgentBusy?.(this.id, entry.info.id, entry.live.lastStreamAt);
+    this.cb?.onAgentBusy?.(this.id, entry.info.id, entry.live.lastStreamAt, clearedFailure);
   }
 
   private endedTurn(entry: AgentEntry): void {
+    entry.live.turnFast = undefined;
     entry.live.lastStreamAt = undefined;
     entry.live.retryLabel = undefined;
     this.cb?.onAgentIdle?.(this.id, entry.info.id);
@@ -727,7 +756,7 @@ export class Workspace {
     this.pushMessage(msg);
   }
 
-  private makeAgentMsg(agentId: string): Message {
+  private makeAgentMsg(agentId: string, turnFast?: boolean): Message {
     const session = this.agents.get(agentId)?.session;
     const config = session?.nextTurnOptions ?? session?.getState().config;
     const effort = config?.effort ?? session?.effectiveEffort ?? undefined;
@@ -750,7 +779,7 @@ export class Workspace {
       events: [],
       turnId: genId("turn"),
       effort: effort || undefined,
-      fast: config?.fast ? true : undefined,
+      fast: (turnFast ?? config?.fast) || undefined,
       model: model || undefined,
     });
   }
@@ -781,8 +810,9 @@ export class Workspace {
   private ensureAgentMsg(entry: AgentEntry): Message {
     if (!entry.live.currentMsg) {
       const opening = this.dispatcher.replyOpened(entry);
-      entry.live.currentMsg = this.makeAgentMsg(entry.info.id);
+      entry.live.currentMsg = this.makeAgentMsg(entry.info.id, entry.live.turnFast);
       if (opening?.replyTo) entry.live.currentMsg.replyTo = opening.replyTo;
+      else if (opening?.input) entry.live.currentMsg.replyTo = opening.input.id;
       else if (opening?.envelope.inputId) {
         // Automatic replay re-sends the original envelope with no input row
         // attached: link the reply to that original input (without
@@ -1019,7 +1049,7 @@ export class Workspace {
         if (event.interrupted && entry.turns.input) entry.turns.input.stopped ??= "user";
         if (entry.live.currentMsg) {
           const currentMsg = entry.live.currentMsg;
-          if (!event.interrupted && (concludingText(currentMsg) || entry.turns.input?.finished)) {
+          if (!event.interrupted && (conclusionText(currentMsg) || entry.turns.input?.finished)) {
             const handedOff =
               this.projectLink?.role === "worker" &&
               !this.projectLink.unreported &&
@@ -1204,11 +1234,12 @@ export class Workspace {
     info: AgentInfo,
     session: HostSessionHandle,
     handler: AgentEntry["handler"],
-    persisted?: Pick<AgentState, "clearCount" | "retiredSessions">,
+    persisted?: Pick<AgentState, "clearCount" | "retiredSessions" | "codexHandoff">,
   ): AgentEntry {
     return {
       info,
       session,
+      codexHandoff: persisted?.codexHandoff,
       clearCount: persisted?.clearCount ?? 0,
       retiredSessions:
         persisted?.retiredSessions?.map((retired) => ({
@@ -1252,7 +1283,7 @@ export class Workspace {
     if (!host) throw new Error(`Host not found: ${this.hostId}`);
     if (!host.connected) throw new Error(`Host not connected: ${this.hostId}`);
 
-    const id = `agent-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const id = genId("agent");
     const isDefault = this.agents.size === 0;
 
     const info: AgentInfo = {
@@ -1291,6 +1322,20 @@ export class Workspace {
   ): (e: StreamEvent, meta?: SessionEventMeta) => void {
     const handler = this.createEventHandler(agentId);
     session.on("event", handler);
+    if (session.setGlobalFastSource) {
+      session.setGlobalFastSource(() => Boolean(this.cb?.globalFast?.current()));
+      session.on("turn_fast", (fast: boolean) => {
+        const entry = this.agents.get(agentId);
+        if (entry?.session !== session) return;
+        entry.live.turnFast = fast;
+        // A retry may reuse an already published reply across a tier change.
+        const msg = entry.live.currentMsg;
+        if (msg && Boolean(msg.fast) !== fast) {
+          msg.fast = fast || undefined;
+          this.finished(msg, msg.status, msg.content, undefined, { fast });
+        }
+      });
+    }
     session.on("commands", (cmds: CommandInfo[]) => {
       this.cb?.onCommandsUpdate?.(agentId, cmds);
       this.cb?.onSessionCapabilities?.(this.id, agentId);
@@ -1333,9 +1378,7 @@ export class Workspace {
         processGeneration < (entry.live.extensionUi?.processGeneration ?? 0)
       )
         return;
-      const event = { workspaceId: this.id, agentId, processGeneration, change };
-      entry.live.extensionUi = applyExtensionUi(entry.live.extensionUi, event);
-      this.cb?.onExtensionUi?.(event);
+      this.publishExtensionUi(entry, change, processGeneration);
     });
     session.on("ui_dialog_request", (dialog: UiDialogRequest) => {
       const normalized = { ...dialog, workspaceId: this.id, agentId };
@@ -1361,8 +1404,12 @@ export class Workspace {
       if (!this.agents.get(agentId)?.discussionTurn) this.cb?.onRateLimit?.(this.id, agentId, info);
     });
     session.on("deploy_activity", () => this.cb?.onDeployActivity?.());
+    session.on("goalState", (active: boolean) => {
+      if (!active) this.cb?.onBackgroundSettled?.(this);
+    });
     session.on("backgroundTasks", () => {
       if (session.runState === "waiting") this.cb?.onDeployActivity?.();
+      else if (!session.backgroundTaskList?.length) this.cb?.onBackgroundSettled?.(this);
       this.cb?.onSaveNow?.();
       updateAgent(true);
     });
@@ -1530,6 +1577,7 @@ export class Workspace {
   private commandContext(): WorkspaceCommandContext {
     return {
       userLanguage: () => this.cb?.userLanguage?.(),
+      globalFast: this.cb?.globalFast,
       lastContext: (agent) => this.lastContext(agent),
       agentState: (agent) => this.agentState(agent),
       canSwitchBackend: (agent, state) => this.canSwitchBackend(agent, state),
@@ -1556,7 +1604,7 @@ export class Workspace {
     target?: string,
     images?: Array<{ name: string; url: string; path: string }>,
     quote?: MessageQuote,
-    onAccepted?: () => void,
+    onAccepted?: (conversational?: boolean) => void,
     quoteSource?: QuoteSource,
     rounds: DiscussionRounds = 0,
     files?: Array<{ name: string; url: string; path: string }>,
@@ -1610,24 +1658,29 @@ export class Workspace {
       files?.length || images?.length
         ? null
         : tryHandleCommand(cleanContent.trim(), agent, this.commandContext());
-    let cmdResult = command instanceof Promise ? await command : command;
-    if (cmdResult !== null && typeof cmdResult !== "string") {
+    const cmdResult = command instanceof Promise ? await command : command;
+    if (cmdResult && typeof cmdResult !== "string" && "forward" in cmdResult) {
       cleanContent = cmdResult.forward;
-      cmdResult = null;
       this.cb?.onSaveNow?.();
-    }
-    if (cmdResult !== null) {
+    } else if (cmdResult !== null) {
       this.dispatcher.cancelDiscussion();
-      const userMsg = makeUserMessage(content, "done");
-      this.pushMessage(userMsg);
+      if (typeof cmdResult === "string") {
+        const userMsg = makeUserMessage(content, "done");
+        userMsg.localCommand = true;
+        this.pushMessage(userMsg);
 
-      const agentMsg = this.makeAgentMsg(agent.info.id);
-      agentMsg.content = cmdResult;
-      agentMsg.status = "done";
-      agentMsg.localCommand = true;
-      clearLiveTiming(agentMsg);
-      this.pushMessage(agentMsg);
-      this.finished(agentMsg, "done", cmdResult);
+        const agentMsg = this.makeAgentMsg(agent.info.id);
+        agentMsg.content = cmdResult;
+        agentMsg.status = "done";
+        agentMsg.localCommand = true;
+        clearLiveTiming(agentMsg);
+        this.pushMessage(agentMsg);
+        this.finished(agentMsg, "done", cmdResult);
+      } else if (cmdResult.notice) {
+        this.publishExtensionUi(agent, cmdResult.notice);
+      }
+      // Global Fast changes are announced by system_status. All handled
+      // commands still owe the composer exactly one admission receipt.
       if (shouldPersistLocalCommand(cleanContent.trim())) this.cb?.onSaveNow?.();
       onAccepted?.();
       return;
@@ -1635,13 +1688,20 @@ export class Workspace {
 
     const { prompt, forwardRef } = this.quotedPrompt(cleanContent, agent, quote, quoteSource);
     const input = this.promptWithAttachments(agent, prompt, images, files);
+    const conversational = !cleanContent.trimStart().startsWith("/");
     await this.dispatcher.admitManual(
       agent,
       content,
       input.text,
-      { images: msgImages, files: msgFiles, forwardRef, quote, attachmentIds: input.attachmentIds },
-      !cleanContent.trimStart().startsWith("/"),
-      onAccepted,
+      {
+        images: images?.length ? images.map(({ name, url }) => ({ name, url })) : undefined,
+        files: files?.map(({ name, url }) => ({ name, url })),
+        forwardRef,
+        quote,
+        attachmentIds: input.attachmentIds,
+      },
+      conversational,
+      () => onAccepted?.(conversational),
     );
   }
 
@@ -1831,7 +1891,7 @@ export class Workspace {
     if (!msg.from) entry.turns.pendingFailures = [];
     entry.turns.input = { id: msg.id, replies: [] };
     if (msg.from) entry.turns.delivered = entry.turns.input;
-    entry.live.currentMsg = this.makeAgentMsg(agentId);
+    entry.live.currentMsg = this.makeAgentMsg(agentId, entry.live.turnFast);
     entry.turns.input.replies.push(entry.live.currentMsg.id);
     this.pushMessage(entry.live.currentMsg);
   }
@@ -1861,6 +1921,7 @@ export class Workspace {
   }
 
   private beginDispatchTurn(entry: AgentEntry, envelope: PromptEnvelope): void {
+    entry.live.turnFast = undefined;
     if (entry.live.currentMsg) this.settle(entry.live.currentMsg);
     entry.live.currentMsg = null;
     entry.live.lastStreamAt = undefined;
@@ -1944,6 +2005,16 @@ export class Workspace {
 
   get hasPendingDialogs(): boolean {
     return this.pendingDialogs.size > 0;
+  }
+
+  private publishExtensionUi(
+    agent: AgentEntry,
+    change: ExtensionUiEvent["change"],
+    processGeneration = agent.live.extensionUi?.processGeneration ?? 0,
+  ): void {
+    const event = { workspaceId: this.id, agentId: agent.info.id, processGeneration, change };
+    agent.live.extensionUi = applyExtensionUi(agent.live.extensionUi, event);
+    this.cb?.onExtensionUi?.(event);
   }
 
   getExtensionUi(): ExtensionUiSnapshot[] {
@@ -2182,7 +2253,59 @@ export class Workspace {
     if (scheduleDequeue && !this.disposed) this.dispatcher.scheduleDequeueLater(entry);
   }
 
-  private retireContext(entry: AgentEntry): void {
+  async closeForAttachment(): Promise<void> {
+    const host = this.hostRegistry.get(this.hostId);
+    if (!host?.connected) throw new Error("Host not connected");
+    const closed = await Promise.allSettled(
+      [...this.agents.keys()].map((id) => host.destroySession(id)),
+    );
+    const failed = closed.find((result) => result.status === "rejected");
+    if (failed) throw failed.reason;
+  }
+
+  attachmentState(project: string, cwd: string): WorkspaceState {
+    const { messages: _messages, ...state } = this.getState();
+    state.cwd = cwd;
+    state.normalizedCwd = canonicalPath(cwd);
+    state.project = project;
+    for (const agent of state.agents) {
+      const config = { ...agent.session.config, cwd, normalizedCwd: state.normalizedCwd };
+      if (config.backend === "codex" && agent.session.sessionId) {
+        this.retireContext(this.agents.get(agent.id)!, agent);
+        agent.session = {
+          sessionId: null,
+          usage: emptyUsage(),
+          config,
+        };
+        agent.codexHandoff = true;
+      } else agent.session.config = config;
+    }
+    return state;
+  }
+
+  reopenAfterAttachment(state: WorkspaceState): void {
+    const host = this.hostRegistry.get(this.hostId)!;
+    this.cwd = state.cwd;
+    this.normalizedCwd = canonicalPath(state.cwd);
+    this.project = state.project;
+    this.projectLink = state.projectLink;
+    this.git = null;
+    this.pr = null;
+    for (const agent of state.agents) {
+      const entry = this.agents.get(agent.id)!;
+      entry.session.removeAllListeners();
+      entry.retiredSessions = agent.retiredSessions ?? [];
+      entry.codexHandoff = agent.codexHandoff;
+      entry.session = host.restoreSession(agent.id, agent.session);
+      entry.handler = this.attachSession(agent.id, entry.session);
+      entry.live.runState = undefined;
+      entry.live.activity = null;
+      this.cb?.onSessionReplaced?.(this, entry.session);
+      this.cb?.onCommandsUpdate?.(agent.id, entry.session.getCommands?.() ?? []);
+    }
+  }
+
+  private retireContext(entry: AgentEntry, destination?: AgentState): void {
     const state = entry.session.getState();
     const backend = state.config.backend ?? backendForModel(entry.info.model);
     const sessionId = state.sessionId || null;
@@ -2193,7 +2316,7 @@ export class Workspace {
       sessionFile,
       backend === "pi" ? { sessionId, dataDir: this.storage?.dataDir } : undefined,
     );
-    entry.clearCount++;
+    if (!destination) entry.clearCount++;
     if (backend === "codex" ? !sessionId : !materialized && acpSessionIds.length === 0) return;
     const retired: RetiredAgentSession = {
       id: genId("epoch"),
@@ -2207,7 +2330,10 @@ export class Workspace {
       clearedAt: Date.now(),
       lastPromptTokens,
     };
-    entry.retiredSessions = [retired, ...entry.retiredSessions].slice(0, MAX_RETIRED_SESSIONS);
+    (destination ?? entry).retiredSessions = [retired, ...entry.retiredSessions].slice(
+      0,
+      MAX_RETIRED_SESSIONS,
+    );
   }
 
   clearContext(agentId: string): boolean {
@@ -2219,6 +2345,7 @@ export class Workspace {
     entry.roomCursor = undefined;
     if (this.dispatcher.hasPendingRetry(entry)) this.dispatcher.dropRetry(entry);
     this.retireContext(entry);
+    delete entry.codexHandoff;
     if (entry.session.resetContext) entry.session.resetContext();
     else {
       entry.session.abort();
@@ -2261,6 +2388,7 @@ export class Workspace {
         effort: state.config.effort ?? null,
         effectiveEffort: effectiveEffort || undefined,
         effortLevels: agentEffortLevels(a, a.info.model, this.cb?.modelOptions?.()) ?? [],
+        supportsFast: !!a.session.setFastMode && supportsFastMode(a.info.model),
         fast: Boolean(state.config.fast),
         goal: state.config.goal ?? null,
         backgroundTasks: a.session.backgroundTaskList ?? [],
@@ -2321,6 +2449,7 @@ export class Workspace {
       : (this.cachedAsideSummary ?? this.aside.summary);
     const summary = {
       turnCount: rawSummary?.turnCount ?? 0,
+      topicPreview: rawSummary?.topicPreview,
       latestPreview: rawSummary?.latestPreview ?? "",
       lastReplyByAdvisor: rawSummary?.lastReplyByAdvisor ?? {},
       lastReplyByModel: rawSummary?.lastReplyByModel ?? {},
@@ -2351,6 +2480,8 @@ export class Workspace {
       ...(aside && { aside }),
       unread: this.unseen,
       lastResult: this.lastResult,
+      hasPendingQuestions: this.getPendingDialogs().some(isQuestionDialog),
+      hasTerminalFailure: this.hasTerminalFailure,
       queued: this.hasQueuedInput,
     };
   }
@@ -2383,6 +2514,7 @@ export class Workspace {
         return {
           ...a.info,
           session: a.session.getState(),
+          ...(a.codexHandoff && { codexHandoff: a.codexHandoff }),
           ...(a.clearCount > 0 && { clearCount: a.clearCount }),
           ...(a.retiredSessions.length > 0 && { retiredSessions: a.retiredSessions }),
           ...(delivered && { delivered }),
@@ -2417,6 +2549,7 @@ export class Workspace {
         unread: this.unseen,
         lastResult: this.lastResult,
         awaitsUser: this.projectedAwaitsUser,
+        ...(this.hasTerminalFailure && { hasTerminalFailure: true }),
       },
     });
   }
@@ -2448,6 +2581,7 @@ export class Workspace {
     // Old unread counts included input, placeholders, and system messages.
     ws.unseen = state.attention?.unread ?? 0;
     ws.lastResult = state.attention?.lastResult;
+    ws.hasTerminalFailure = state.attention?.hasTerminalFailure ?? false;
     ws.projectedAwaitsUser = state.attention?.awaitsUser ?? false;
     // No messages: the history could not be read, and a save must not
     // write an empty one over it.
@@ -2592,11 +2726,6 @@ function restoreMessage(
 function answered(msg: Message, content = msg.content): boolean {
   const output = ["thinking", "tool_use", "subagent_start"];
   return !!content.trim() || !!msg.events?.some((e) => output.includes(e.kind));
-}
-
-// A plan or preamble before the last tool call is not the turn's conclusion.
-function concludingText(msg: Message): boolean {
-  return !!conclusionOf(msg);
 }
 
 // A turn the user stopped keeps what it said, marked both structurally and visibly.

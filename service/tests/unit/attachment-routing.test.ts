@@ -22,16 +22,9 @@ it("keeps an attachment name out of mention routing and local commands", async (
       path: join(base, "uploads", "file-123.txt"),
     };
     for (const content of ["Read this", "/model", "＠Reader /model", "@unknown /model", ""]) {
-      await room.sendMessage(
-        content,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        0,
-        [file],
-      );
+      await room.sendMessage(content, undefined, undefined, undefined, undefined, undefined, 0, [
+        file,
+      ]);
       const row = room.messages.at(-1)!;
       expect(row).toMatchObject({
         content,

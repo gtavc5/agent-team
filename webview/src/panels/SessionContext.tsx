@@ -11,7 +11,7 @@ import { ErrorBanner, PanelButton } from "./session-context/primitives";
 import { SessionOverviewCards } from "./session-context/SessionOverviewCards";
 import { useSessionContextController } from "./session-context/useSessionContextController";
 
-export { clearSessionContextCache } from "./session-context/useContextSnapshots";
+export { clearSessionContextCache } from "./session-context/snapshotCache";
 
 /** The webview-side runtime agent shape (mirrors the service AgentRuntimeInfo). */
 export type AgentRuntimeInfo = AgentInfo;

@@ -1,6 +1,6 @@
-import { memo, useCallback, useEffect, useMemo, useState } from "react";
-import { Sidebar, UsageFallback } from "../sidebar/Sidebar";
-import { groupWorkspaces } from "../sidebar/groups";
+import { memo, useCallback, useMemo, useState } from "react";
+import type { Attention } from "../workspace/attention";
+import { Sidebar, type SidebarProps, UsageFallback } from "../sidebar/Sidebar";
 import {
   useConnectionStatus,
   useProjects,
@@ -8,16 +8,17 @@ import {
   useServerSelector,
   useWorkspaces,
 } from "../state/serverContext";
+import type { ActiveAdvisor, Peek } from "../sidebar/AgentStack";
+import { isAgentWorking } from "../workspace/agents";
 import { recordTelemetry } from "../ui/telemetry";
 import type { WorkspaceRef } from "../usage/UsageOverview";
 import { LazyOverlay } from "../workspace/LazyOverlay";
-import { writeSetting } from "../workspace/viewSettings";
 
 const loadUsageDashboard = () =>
   import("../usage/UsageDashboard").then((module) => ({ default: module.UsageDashboard }));
 
-// Mounted only while the Usage sheet is open so SidebarPane never re-renders
-// on aside traffic or snapshot-ready transitions when Usage is closed.
+// Mounted only while the Usage sheet is open so SidebarPane does not subscribe
+// to the full Aside transcript or snapshot-ready transitions.
 function UsageOverlayHost({
   onClose,
   onSelectWorkspace,
@@ -61,13 +62,17 @@ function UsageOverlayHost({
 }
 
 export interface SidebarPaneProps {
+  attention: Attention;
   activeWsId: string | null;
   sidebarOpen: boolean;
-  onSelect: (id: string) => void;
+  onSelect: SidebarProps["onSelect"];
   onDelete: (id: string) => void;
   onDeleteProject: (projectId: string) => void;
-  onJump: (wsId: string, msgId: string, query: string) => void;
-  onSearchClear?: () => void;
+  committedProjectId: string | null;
+  peekWsId: string | null;
+  onPeek: Peek;
+  onOpenPalette: () => void;
+  onCreateChat: () => void;
   onCreate: (path?: string) => void;
   onCreateProject: () => void;
   onReplayDemo: () => void;
@@ -76,13 +81,17 @@ export interface SidebarPaneProps {
 }
 
 export const SidebarPane = memo(function SidebarPane({
+  attention,
   activeWsId,
   sidebarOpen,
   onSelect,
   onDelete,
   onDeleteProject,
-  onJump,
-  onSearchClear,
+  committedProjectId,
+  peekWsId,
+  onPeek,
+  onOpenPalette,
+  onCreateChat,
   onCreate,
   onCreateProject,
   onReplayDemo,
@@ -92,57 +101,38 @@ export const SidebarPane = memo(function SidebarPane({
   const client = useServerClient();
   const workspaces = useWorkspaces();
   const projects = useProjects();
-  const { connected, connectionEpoch } = useConnectionStatus();
-  const searchResults = useServerSelector((s) => s.searchResults);
+  const { connected } = useConnectionStatus();
+  const projectOrder = useServerSelector((s) => s.uiPrefs?.projectOrder);
+  const sessionOrder = useServerSelector((s) => s.uiPrefs?.sessionOrder);
   const quota = useServerSelector((s) => s.quota);
   const systemStatus = useServerSelector((s) => s.systemStatus);
-  const asideBusyKey = useServerSelector((s) => {
-    const parents = new Set<string>();
-    for (const a of s.asides) {
-      if (a.archivedAt != null || !a.aside?.parentWorkspaceId) continue;
-      if (a.queued || a.agents.some((agent) => agent.busy)) parents.add(a.aside.parentWorkspaceId);
-    }
-    return parents.size ? [...parents].sort().join(",") : "";
-  });
-  const asideBusyIds: ReadonlySet<string> = useMemo(
-    () => (asideBusyKey ? new Set(asideBusyKey.split(",")) : new Set()),
-    [asideBusyKey],
+  const asideActivity = useServerSelector(
+    (s) => {
+      // A queued Aside keeps its parent busy for archive purposes but has no working portrait.
+      const parents = new Map<string, ActiveAdvisor[]>();
+      for (const aside of s.asides) {
+        const id = aside.aside?.parentWorkspaceId;
+        if (!id || aside.archivedAt != null) continue;
+        const active = aside.agents
+          .filter(isAgentWorking)
+          .map((agent) => ({ agent, asideId: aside.id }));
+        if (active.length || aside.queued) parents.set(id, [...(parents.get(id) ?? []), ...active]);
+      }
+      return parents;
+    },
+    (prev, next) => {
+      if (prev.size !== next.size) return false;
+      for (const [id, agents] of next) {
+        const old = prev.get(id);
+        if (
+          old?.length !== agents.length ||
+          agents.some((a, i) => old[i].agent !== a.agent || old[i].asideId !== a.asideId)
+        )
+          return false;
+      }
+      return true;
+    },
   );
-
-  const wsGroups = useMemo(
-    () => groupWorkspaces(workspaces, projects, asideBusyIds),
-    [workspaces, projects, asideBusyIds],
-  );
-  const [groupOverrides, setGroupOverrides] = useState<Record<string, boolean>>(() => {
-    try {
-      return JSON.parse(localStorage.getItem("wsGroupOverrides") ?? "{}") as Record<
-        string,
-        boolean
-      >;
-    } catch {
-      return {};
-    }
-  });
-  const toggleGroup = useCallback((key: string, expanded: boolean, onlyCollapsed = false) => {
-    setGroupOverrides((prev) => {
-      if (onlyCollapsed && prev[key] !== false) return prev;
-      const next = { ...prev, [key]: expanded };
-      writeSetting("wsGroupOverrides", JSON.stringify(next));
-      return next;
-    });
-  }, []);
-
-  // Switching into a workspace whose group was explicitly collapsed clears
-  // that override once (e.g. jumping there from search), after which the
-  // group can be collapsed again freely.
-  useEffect(() => {
-    if (!activeWsId) return;
-    const g = wsGroups.find((grp) => grp.workspaces.some((w) => w.id === activeWsId));
-    if (g) toggleGroup(g.key, true, true);
-    // Deliberately keyed on the active workspace only: re-running on every
-    // wsGroups identity change would instantly undo a manual collapse.
-    // oxlint-disable-next-line react/exhaustive-deps
-  }, [activeWsId]);
 
   const [showUsage, setShowUsage] = useState(false);
   const onOpenUsage = useCallback(() => {
@@ -168,23 +158,29 @@ export const SidebarPane = memo(function SidebarPane({
       <Sidebar
         workspaces={workspaces}
         projects={projects}
-        asideBusyIds={asideBusyIds}
+        asideActivity={asideActivity}
         activeWsId={activeWsId}
         connected={connected}
         sidebarOpen={sidebarOpen}
-        connectionEpoch={connectionEpoch}
-        groupOverrides={groupOverrides}
-        searchResults={searchResults}
+        committedProjectId={committedProjectId}
+        peekWsId={peekWsId}
+        attention={attention}
+        projectOrder={projectOrder}
+        sessionOrder={sessionOrder}
         quota={quota}
         onRefreshQuota={client.refreshQuota}
         systemStatus={systemStatus}
         onSelect={onSelect}
         onDelete={onDelete}
         onDeleteProject={onDeleteProject}
-        onToggleGroup={toggleGroup}
-        onSearch={client.searchServer}
-        onJump={onJump}
-        onSearchClear={onSearchClear}
+        onPeek={onPeek}
+        onOpenPalette={onOpenPalette}
+        onCreateChat={onCreateChat}
+        onPromote={client.promoteChat}
+        onAttach={client.attachRepo}
+        onOrderProjects={client.orderProjects}
+        onOrderSessions={client.orderSessions}
+        onRestore={client.unarchiveWorkspace}
         onCreate={onCreate}
         onCreateProject={onCreateProject}
         onCreateIn={onCreate}
@@ -192,6 +188,7 @@ export const SidebarPane = memo(function SidebarPane({
         onPurgeArchived={onPurgeArchived}
         onArchiveWorkspace={client.archiveWorkspace}
         onArchiveProject={onArchiveProject}
+        onRenameChat={client.renameChat}
         onRenameProject={client.renameProject}
         onRestoreProject={onRestoreProject}
         onDebugSnapshot={onDebugSnapshot}

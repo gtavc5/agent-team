@@ -1,7 +1,17 @@
 import { useT, type ChatKey } from "../ui/i18n/chat";
 import { chipClassFor, chipLabelFor, isRunningTool } from "./toolPresentation";
 import { useElapsed } from "./TurnStatus";
-import { Fragment, createContext, memo, useCallback, useContext, useEffect, useRef } from "react";
+import {
+  Fragment,
+  createContext,
+  memo,
+  useCallback,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { type StreamEvent } from "../domain/client";
 import { toolNameOf, toolSummary } from "../state/stream";
 import { CopyButton } from "../ui/CopyButton";
@@ -143,6 +153,48 @@ function PlainToolResult({ text }: { text: string }) {
   );
 }
 
+function useThrottledLiveText(text: string, active: boolean, intervalMs = 100): string {
+  const [displayed, setDisplayed] = useState(active ? text : "");
+  const lastFlushAt = useRef<number | undefined>(undefined);
+  const latestText = useRef(text);
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+
+  useLayoutEffect(() => {
+    if (!active) {
+      latestText.current = "";
+      setDisplayed((prev) => (prev ? "" : prev));
+      return;
+    }
+    return () => {
+      clearTimeout(timer.current);
+      timer.current = undefined;
+      lastFlushAt.current = undefined;
+    };
+  }, [active]);
+
+  // Commit the leading edge before paint and only let the timer read committed text.
+  useLayoutEffect(() => {
+    if (!active) return;
+    latestText.current = text;
+    const now = Date.now();
+    const elapsed = now - (lastFlushAt.current ?? -Infinity);
+    if (text === displayed || !displayed || !text || elapsed >= intervalMs) {
+      clearTimeout(timer.current);
+      timer.current = undefined;
+      if (text !== displayed || lastFlushAt.current === undefined) lastFlushAt.current = now;
+      if (text !== displayed) setDisplayed(text);
+    } else if (timer.current === undefined) {
+      timer.current = setTimeout(() => {
+        timer.current = undefined;
+        lastFlushAt.current = Date.now();
+        setDisplayed(latestText.current);
+      }, intervalMs - elapsed);
+    }
+  }, [active, displayed, intervalMs, text]);
+
+  return !active || !displayed || !text ? text : displayed;
+}
+
 export const EventItem = memo(function EventItem({
   ev,
   onLoadDetails,
@@ -179,6 +231,7 @@ export const EventItem = memo(function EventItem({
   const summarized = !!onLoadDetails;
   const running = useContext(TurnRunningContext) && isRunningTool(ev);
   const runningSecs = useElapsed(running ? ev.startedAt : undefined);
+  const renderedBody = useThrottledLiveText(ev.content, liveThinking);
 
   if (ev.kind === "compact" || ev.kind === "notice" || ev.kind === "retry" || ev.kind === "error") {
     return <BannerItem ev={ev} onLoadDetails={onLoadDetails} />;
@@ -352,7 +405,7 @@ export const EventItem = memo(function EventItem({
         (!liveThinking || body) && (
           <div className="event-content">
             {isThinking ? (
-              <StreamingMdBlock thinking>{body}</StreamingMdBlock>
+              <StreamingMdBlock thinking>{liveThinking ? renderedBody : body}</StreamingMdBlock>
             ) : (
               <MdBlock>{body}</MdBlock>
             )}

@@ -7,7 +7,7 @@ import type { WorkspaceState } from "../../src/workspace/types";
 import { observeBrowserErrors, type ExpectedBrowserError } from "./pilot-assertions";
 import { pilotServer } from "./pilot-server";
 
-export { pilotModel, sandboxAgent } from "./pilot-server";
+export { sandboxAgent } from "./pilot-server";
 
 let sharedBrowser: Promise<Browser> | undefined;
 
@@ -70,12 +70,4 @@ export async function pilotBrowser(
     },
     join(__dirname, "../../../dist/webview"),
   );
-}
-
-export const selectSession = (page: Page, name: string) =>
-  page.locator(".sidebar").getByText(name, { exact: true }).click();
-
-export async function refreshSession(page: Page, ready: () => Promise<unknown>) {
-  await page.reload();
-  await ready();
 }

@@ -1,4 +1,6 @@
+import { FAST_NOTICE_ID, type Notice } from "../../../shared/extension-ui";
 import { sharedGeminiSlug, splitAcpEffortModel } from "../../../shared/models";
+import type { GlobalFastState } from "../../../shared/workspace-types";
 import { isChineseLanguage } from "../config/i18n";
 import {
   MODEL_OPTIONS,
@@ -28,10 +30,18 @@ function noActiveSession(zh: boolean): string {
   return zh ? NO_ACTIVE_SESSION_ZH : NO_ACTIVE_SESSION;
 }
 
-export type CommandOutcome = string | { forward: string } | null;
+type FastResult = { notice: Notice | null };
+export type CommandOutcome = string | { forward: string } | FastResult | null;
+
+export interface GlobalFastControl {
+  current(): GlobalFastState | null;
+  set(state: GlobalFastState | null): void;
+  nextReset(): number | undefined;
+}
 
 export interface WorkspaceCommandContext {
   userLanguage?(): string | undefined;
+  globalFast?: GlobalFastControl;
   lastContext(agent: AgentEntry): ContextUsage | null | undefined;
   agentState(agent: AgentEntry): RunState;
   canSwitchBackend(agent: AgentEntry, state: SessionState): boolean;
@@ -52,7 +62,7 @@ export interface WorkspaceCommandContext {
 }
 
 export function shouldPersistLocalCommand(text: string): boolean {
-  return /^\/fast(?: |$)|^\/(?:model|effort) +\S/.test(text);
+  return /^\/fast(?: +(on|off))?$/i.test(text) || /^\/(?:model|effort) +\S/.test(text);
 }
 
 // A slash command handled here answers locally; other commands go to the backend.
@@ -62,6 +72,23 @@ export function tryHandleCommand(
   ctx: WorkspaceCommandContext,
 ): CommandOutcome | Promise<string> {
   const zh = isChineseLanguage(ctx.userLanguage?.());
+  if (/^\/reload(?:\s|$)/.test(text)) {
+    if (!agent.session.reload)
+      return zh ? "`/reload` 仅在 Pi 会话中可用。" : "`/reload` is available only in Pi sessions.";
+    if (text !== "/reload")
+      return zh ? "用法：`/reload`（不带参数）。" : "Usage: `/reload` (no arguments).";
+    if (ctx.agentState(agent) !== "idle")
+      return zh
+        ? "请等待 Pi 及其子代理完成后再重载。"
+        : "Wait for Pi and its subagents to finish before reloading.";
+    return agent.session
+      .reload()
+      .then(() =>
+        zh
+          ? "已重载 Pi 设置、扩展、技能与提示词。"
+          : "Reloaded Pi settings, extensions, skills and prompts.",
+      );
+  }
   if (hasCompactArguments(text)) {
     const state = agent.session.getState();
     const backend = state.config.backend ?? backendForModel(agent.info.model);
@@ -156,37 +183,70 @@ export function handleGoalCommand(
 export function handleFastCommand(
   arg: string,
   agent: AgentEntry,
-  ctx: Pick<WorkspaceCommandContext, "agentState" | "notifyAgentUpdated" | "userLanguage">,
-): string {
+  ctx: Pick<WorkspaceCommandContext, "notifyAgentUpdated" | "globalFast" | "userLanguage">,
+): FastResult {
   const zh = isChineseLanguage(ctx.userLanguage?.());
-  const model = agent.info.model;
-  const name = agent.info.name;
-  if (!supportsFastMode(model) || !agent.session.setFastMode) {
-    return zh
-      ? `**${name}**（${model}）不支持快速模式。`
-      : `**${name}** (${model}) does not support fast mode.`;
-  }
+  const notify = (message: string, level: Notice["level"] = "info"): FastResult => ({
+    notice: { kind: "notify", id: FAST_NOTICE_ID, level, message },
+  });
+  const { model } = agent.info;
+  const global = ctx.globalFast;
   const current = Boolean(agent.session.getState().config.fast);
-  const want = arg === "" ? !current : arg.toLowerCase();
-  if (want !== true && want !== false && want !== "on" && want !== "off") {
-    return zh
-      ? `用法：\`/fast [on|off]\` —— **${name}** 当前的快速模式为 **${current ? "开启" : "关闭"}**。`
-      : `Usage: \`/fast [on|off]\` — fast mode in this session for **${name}** is currently **${current ? "on" : "off"}**.`;
+  arg = arg.toLowerCase();
+  if (arg === "off" && global?.current()) {
+    global.set(null);
+    if (current) {
+      agent.session.setFastMode?.(false);
+      ctx.notifyAgentUpdated(agent);
+    }
+    return { notice: null };
   }
-  const on = want === true || want === "on";
-  if (on === current) {
-    return zh
-      ? `**${name}** 的快速模式已是 **${on ? "开启" : "关闭"}** 状态。`
-      : `Fast mode in this session for **${name}** is already **${on ? "on" : "off"}**.`;
+  if (!supportsFastMode(model) || !agent.session.setFastMode) {
+    return notify(zh ? `${model} 不支持快速模式。` : `${model} does not support Fast.`, "warning");
   }
+  if (arg === "" && !current && global?.current()) {
+    return notify(zh ? "全局快速模式已开启。" : "Global Fast already on.");
+  }
+  if (arg && arg !== "on" && arg !== "off") {
+    const duration = /^(\d+(?:\.\d+)?)(s|m|h|d)$/.exec(arg);
+    const units: Record<string, number> = { s: 1000, m: 60000, h: 3600000, d: 86400000 };
+    const now = Date.now();
+    const until = duration
+      ? now + Number(duration[1]) * units[duration[2]]
+      : arg === "reset"
+        ? global?.nextReset()
+        : undefined;
+    if (arg === "reset" && !until)
+      return notify(
+        zh ? "当前没有 Codex 配额重置时间。" : "No current Codex quota reset.",
+        "warning",
+      );
+    if (!global || !until || !Number.isSafeInteger(until) || until <= now || until > 8.64e15) {
+      return notify(zh ? "无效的 Fast 设置。" : "Invalid Fast setting.", "warning");
+    }
+    global.set({ until, source: duration ? "duration" : "reset" });
+    return { notice: null };
+  }
+  const on = arg === "" ? !current : arg === "on";
+  if (on === current)
+    return notify(
+      zh
+        ? `当前会话快速模式已${on ? "开启" : "关闭"}。`
+        : `Local Fast already ${on ? "on" : "off"}.`,
+    );
   agent.session.setFastMode(on);
   ctx.notifyAgentUpdated(agent);
-  if (zh) {
-    const cost = on ? "响应更快，消耗更高。" : "";
-    return `**${name}** 的快速模式已 **${on ? "开启" : "关闭"}**。${cost}${appliesWhen(agent, ctx.agentState(agent), true)}`;
-  }
-  const cost = on ? " Faster responses at higher usage." : "";
-  return `Fast mode in this session for **${name}** turned **${on ? "on" : "off"}**.${cost} ${appliesWhen(agent, ctx.agentState(agent), false)}`;
+  if (!on && global?.current())
+    return notify(
+      zh
+        ? "已关闭当前会话快速模式；全局快速模式仍开启。"
+        : "Local Fast off. Global Fast remains on.",
+    );
+  return notify(
+    zh
+      ? `已从下一轮${on ? "开启" : "关闭"}当前会话快速模式。`
+      : `Local Fast ${on ? "on" : "off"} from the next turn.`,
+  );
 }
 
 export function handleModelCommand(

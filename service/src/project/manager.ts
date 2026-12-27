@@ -1,4 +1,9 @@
 import * as path from "path";
+import * as fs from "node:fs";
+import { projectArchiveBusy } from "../../../shared/workspace-types";
+import { genId } from "../storage/id";
+import { createScratch } from "../storage/layout";
+import { diskSpelling } from "../storage/path-identity";
 import { gitHead, repositoryRoot } from "../repo/git";
 import type { PanelToolset } from "../session/panel-tools";
 import { isLeadInput } from "../workspace/delivery-queue";
@@ -6,7 +11,8 @@ import type { Workspace } from "../workspace/workspace";
 import { ProjectBoard } from "./board";
 import { ProjectCommitLock } from "./commit-lock";
 import { ProjectDispatch, START_SPACING_MS } from "./dispatch";
-import type { PanelApi } from "./domain";
+import type { PanelApi, PanelCaller } from "./domain";
+import { historyReferences } from "./history-references";
 import { projectQueries } from "./history-queries";
 import type { ProjectHost, ProjectInfo } from "./host";
 import type { ModuleEntry } from "./issues";
@@ -22,7 +28,8 @@ import { ProjectStore, type Project } from "./store";
 import {
   asideToolset,
   leadToolset,
-  standaloneToolset,
+  chatToolset,
+  questionOnlyToolset,
   withCollaborationContract,
   withProjectLocalInstructions,
   workerToolset,
@@ -159,14 +166,13 @@ export class ProjectManager {
     return this.board.issueSets();
   }
 
-  create(name: string, root: string | null, requestModel?: string, cwd?: string): Project {
-    return this.createProject(name, root, cwd, this.dispatch.resolveModel(requestModel));
+  create(name: string, root: string | null, requestModel?: string): Project {
+    return this.createProject(name, root, this.dispatch.resolveModel(requestModel));
   }
 
   private createProject(
     name: string,
     root: string | null,
-    cwd?: string,
     selection?: { model: string; defaultEffort?: string; impliedEffort?: string },
   ) {
     const taken = root !== null && this.findByRoot(root);
@@ -175,10 +181,17 @@ export class ProjectManager {
     let lead: Workspace | undefined;
     let info: ProjectInfo;
     try {
-      lead = this.host.createWorkspace(`${name} · lead`, root ?? cwd ?? this.baseDir, {
-        projectId: project.id,
-        role: "lead",
-      });
+      const id = genId("ws");
+      lead = this.host.createWorkspace(
+        `${name} · lead`,
+        root ?? createScratch(this.baseDir, id),
+        {
+          projectId: project.id,
+          role: "lead",
+        },
+        undefined,
+        id,
+      );
       project.lead = { hostId: lead.hostId, workspaceId: lead.id };
       this.store.save(project);
       this.board.issues(project.id);
@@ -222,6 +235,38 @@ export class ProjectManager {
     );
   }
 
+  planAttachment(lead: Workspace, folder?: string): Project {
+    const link = lead.projectLink;
+    if (lead.isArchived || lead.aside) throw new Error("Choose a live session");
+    if (folder === undefined) {
+      if (link) throw new Error("Already in a project");
+      return {
+        ...this.store.draft(lead.name, null),
+        lead: { hostId: lead.hostId, workspaceId: lead.id },
+        leadWorkspaceId: lead.id,
+      };
+    }
+    if (link?.role !== "lead") throw new Error("Project lead required");
+    const project = this.requireActive(link.projectId);
+    if (project.root !== null || project.archivedAt || project.lead?.workspaceId !== lead.id)
+      throw new Error("Choose an active project without a repository");
+    const root = diskSpelling(repositoryRoot(folder));
+    if (!fs.existsSync(path.join(root, ".git"))) throw new Error("Not a git repository");
+    const taken = this.findByRoot(root);
+    if (taken)
+      throw new Error(
+        `${root} already belongs to ${taken.name}${taken.archivedAt ? " (archived)" : ""}`,
+      );
+    return { ...project, root };
+  }
+
+  publishAttachment(project: Project, lead: Workspace) {
+    this.store.publish(project);
+    this.board.issues(project.id);
+    this.refreshPanelTools(lead);
+    this.host.broadcast({ type: "project_updated", project: this.projectInfo(project) });
+  }
+
   private findByRoot(root: string): Project | undefined {
     return this.store.list().find((p) => sameRoot(p.root, root));
   }
@@ -255,7 +300,7 @@ export class ProjectManager {
       (w) => !(this.host.isFamilyIdle ? this.host.isFamilyIdle(w) : w.isIdle),
     );
     if (archived && busy.length) {
-      throw new Error(`Still busy: ${busy.map((w) => `"${w.name}"`).join(", ")}; stop them first`);
+      throw new Error(projectArchiveBusy(busy));
     }
     const now = Date.now();
     project.archivedAt = archived ? now : null;
@@ -526,7 +571,33 @@ export class ProjectManager {
   }
 
   toolsFor(workspace: Workspace): PanelToolset {
-    return withCollaborationContract(this.workspaceToolset(workspace));
+    const set = withCollaborationContract(this.workspaceToolset(workspace));
+    const parentId = workspace.aside?.parentWorkspaceId ?? workspace.id;
+    const projectId = (workspace.aside ? this.host.workspace(parentId) : workspace)?.projectLink
+      ?.projectId;
+    const grants = (name: string) => set.tools.some((t) => t.name === name && t.access === "read");
+    if (!grants("current_task") && !grants("read_entry")) return set;
+    set.continuity = async (agentId, keys, task, excludeInput) => {
+      const parent = this.host.workspace(parentId);
+      const link = parent?.projectLink;
+      if (
+        !parent ||
+        link?.projectId !== projectId ||
+        (projectId && this.store.get(projectId)?.status !== "active") ||
+        !workspace.agents.has(agentId)
+      )
+        return { activeWork: "", references: {} };
+      const references =
+        grants("read_entry") && !link?.isolated
+          ? historyReferences(this.host, workspace, agentId, keys)
+          : {};
+      const activeWork =
+        task && !workspace.aside && grants("current_task")
+          ? await this.board.currentTask(workspace.id, undefined, true, excludeInput)
+          : "";
+      return { activeWork, references };
+    };
+    return set;
   }
 
   private workspaceToolset(workspace: Workspace): PanelToolset {
@@ -558,7 +629,12 @@ export class ProjectManager {
           );
         }
       }
-      return asideToolset(this.api, undefined, undefined, language);
+      return asideToolset(
+        this.api,
+        parent && !parent.aside && !link ? { workspaceId: parentId } : undefined,
+        undefined,
+        language,
+      );
     }
     const set = this.roleToolset(workspace);
     if (this.host.scheduleAction && this.host.agentScheduleEnabled?.()) {
@@ -583,7 +659,8 @@ export class ProjectManager {
     const link = workspace.projectLink;
     const project = link && this.store.get(link.projectId);
     const language = this.host.userLanguage?.();
-    if (!link || !project) return standaloneToolset(language);
+    if (!link) return chatToolset(this.api, workspace.id, language);
+    if (!project) return questionOnlyToolset(language);
     const notes = this.store.notesDir(project.id);
     if (link.role !== "lead") {
       return workerToolset(
@@ -738,10 +815,11 @@ export class ProjectManager {
   }
 
   private boardReadProject(
-    projectId: string,
+    caller: PanelCaller,
     project?: string,
     restrictToProject?: boolean,
   ): string {
+    const projectId = typeof caller === "string" ? caller : undefined;
     const target = this.store.resolveProject(projectId, project);
     if (restrictToProject && target.id !== projectId)
       throw new Error("Aside board and issue tools are restricted to the current project");

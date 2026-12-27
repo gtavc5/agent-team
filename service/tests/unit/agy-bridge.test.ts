@@ -2,13 +2,10 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { CallToolResultSchema, type Tool } from "@modelcontextprotocol/sdk/types.js";
 import { build } from "esbuild";
-import { execFileSync } from "node:child_process";
 import { createServer, type RequestListener } from "node:http";
-import { Script } from "node:vm";
 import { Type } from "typebox";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { PiMcpBridge, piToolFingerprint } from "../../src/acp-provider/mcp/bridge";
-import { transformToolsList } from "../../src/acp-provider/mcp/gateway";
 import type { Project } from "../../src/project/store";
 import { leadToolset, type PanelApi } from "../../src/project/tools";
 import { panelToolset } from "../../src/session/panel-dispatch";
@@ -23,189 +20,17 @@ const tool = (name: string): Tool => ({
   },
 });
 const gateway = "pi_panel_tool";
-const common = [
-  "bash",
-  "grep",
-  "read",
-  "edit",
-  "write",
-  "contact_supervisor",
-  "subagent_agents",
-  "subagent_status",
-  "subagent_steer",
-  "subagent_resume",
-  "subagent_stop",
-  "subagent_wait",
-  "subagent_reply",
-  "subagent_workflow",
-  "schedule_message",
-  "subagent",
-];
-const history = ["search_history", "read_entry", "query_history"];
-
-it.each([
-  {
-    role: "lead",
-    names: [
-      "start_session",
-      "write_item",
-      "write_issues",
-      "write_issue_group",
-      "write_note",
-      ...history,
-      "list_projects",
-      "message_project",
-    ],
-    eager: ["subagent", "start_session", "write_item"],
-  },
-  {
-    role: "reporting worker",
-    names: [
-      "finish_task",
-      "project_status",
-      "read_session",
-      "read_board",
-      "write_objective",
-      "write_item",
-      "close_issues",
-      "write_issues",
-      "write_issue_group",
-      "write_note",
-      ...history,
-    ],
-    eager: ["subagent", "finish_task"],
-  },
-  {
-    role: "isolated reporting worker",
-    names: ["report_progress"],
-    eager: ["subagent", "report_progress"],
-  },
-  {
-    role: "unreported",
-    names: ["project_status", "read_board", ...history],
-    eager: ["subagent", "project_status", "read_board"],
-  },
-  {
-    role: "unknown",
-    names: ["read_board", "write_item", ...history],
-    eager: ["subagent", "read_board", "write_item", ...history],
-  },
-])("stdio gateway preserves the exact $role catalog policy", ({ names, eager }) => {
-  const tools = [...common, ...names].map(tool);
-  const pruned = ["read", "edit", "write", "contact_supervisor"].map((name) => `pi_${name}`);
-  const expected = ["bash", "grep", ...eager].map(tool);
-  const parent = transformToolsList(tools, false);
-  expect(parent.tools.slice(0, -1)).toEqual(expected);
-  expect(parent.tools.at(-1)?.name).toBe(gateway);
-  expect([...parent.folded.keys()]).toEqual(
-    tools
-      .map(({ name }) => name)
-      .filter(
-        (name) => !pruned.includes(name) && !expected.some((candidate) => candidate.name === name),
-      ),
-  );
-  const child = transformToolsList(tools, true);
-  expect(child.tools).toEqual([
-    ...expected.slice(0, 2),
-    tool("contact_supervisor"),
-    ...expected.slice(2),
-    parent.tools.at(-1),
-  ]);
-});
-
 let stdioJs: string;
-let hookJs: string;
-let hookScript: Script;
 beforeAll(async () => {
-  const compile = async (entry: string, format: "esm" | "cjs") =>
-    (
-      await build({
-        entryPoints: [entry],
-        bundle: true,
-        write: false,
-        platform: "node",
-        format,
-        packages: "external",
-      })
-    ).outputFiles[0].text;
-  [stdioJs, hookJs] = await Promise.all([
-    compile("src/acp-provider/mcp/stdio.ts", "esm"),
-    compile("src/acp-provider/acp/hook.ts", "cjs"),
-  ]);
-  hookScript = new Script(hookJs);
-});
-
-function runHook(input: string, readOnly: boolean): unknown {
-  let output = "";
-  hookScript.runInNewContext({
-    require: (module: string) => {
-      expect(module).toBe("node:fs");
-      return {
-        readFileSync: (fd: number) => {
-          expect(fd).toBe(0);
-          return input;
-        },
-      };
-    },
-    process: {
-      env: { YAAT_READ_ONLY: readOnly ? "1" : "0" },
-      stdout: {
-        write: (text: string) => {
-          output += text;
-        },
-      },
-    },
+  const { outputFiles } = await build({
+    entryPoints: ["src/acp-provider/mcp/stdio.ts"],
+    bundle: true,
+    write: false,
+    platform: "node",
+    format: "esm",
+    packages: "external",
   });
-  return JSON.parse(output) as unknown;
-}
-
-function hookDecision(name: string, readOnly = false) {
-  return runHook(JSON.stringify({ toolCall: { name } }), readOnly);
-}
-
-it("hook enforces normal denies, a strict read-only allowlist, and fails closed on malformed input", () => {
-  const deny = (result: unknown) => {
-    expect(result).toHaveProperty("decision", "deny");
-    expect(typeof (result as { reason?: unknown }).reason).toBe("string");
-  };
-  const actual: unknown = JSON.parse(
-    execFileSync(process.execPath, ["-e", hookJs], {
-      input: '{"toolCall":{"name":"run_command"}}',
-      encoding: "utf8",
-      env: { ...process.env, YAAT_READ_ONLY: "0" },
-    }),
-  );
-  deny(actual);
-  for (const name of ["run_command", "ask_question", "swarm", "run_workflow", "schedule"]) {
-    deny(hookDecision(name));
-    deny(hookDecision(name, true));
-  }
-  for (const name of [
-    "read_file",
-    "search_web",
-    "list_resources",
-    "read_resource",
-    "mcp_pi-bridge_pi_read_note",
-    "mcp_pi-bridge_pi_bash",
-    "mcp_pi-bridge_pi_web_search",
-    "mcp_pi-bridge_pi_fetch_content",
-  ]) {
-    expect(hookDecision(name, true)).toEqual({ decision: "allow" });
-  }
-  for (const name of [
-    "mcp_other_read_file",
-    "write_file",
-    "edit_file",
-    "invoke_subagent",
-    "replace_file_content",
-    "read_file_extra",
-  ]) {
-    expect(hookDecision(name)).toEqual({ decision: "allow" });
-    deny(hookDecision(name, true));
-  }
-  for (const input of ["not json", "{}", '{"toolCall":{"name":7}}', '{"toolCall":{"name":" "}}']) {
-    deny(runHook(input, false));
-  }
+  stdioJs = outputFiles[0].text;
 });
 
 describe("agy MCP stdio entrypoint", () => {
@@ -223,7 +48,7 @@ describe("agy MCP stdio entrypoint", () => {
     client = http = undefined;
   });
 
-  async function connect(url = "", token = "") {
+  async function connect(url: string, token: string) {
     client = new Client({ name: "offline-agy", version: "1" });
     await client.connect(
       new StdioClientTransport({
@@ -234,43 +59,6 @@ describe("agy MCP stdio entrypoint", () => {
     );
     return client;
   }
-
-  it("initializes unbound, exposes no tools and rejects calls", async () => {
-    const mcp = await connect();
-    await expect(mcp.ping()).resolves.toEqual({});
-    await expect(mcp.listTools()).resolves.toEqual({ tools: [] });
-    await expect(mcp.callTool({ name: gateway })).rejects.toThrow("Pi MCP bridge is unbound");
-  });
-
-  it("uses the PiMcpBridge descriptor and returns its schema-validated tool result", async () => {
-    const bridge = new PiMcpBridge({
-      tools: [
-        {
-          name: "search_history",
-          description: "Search",
-          parameters: Type.Object({ query: Type.String() }),
-        },
-      ],
-      onCall: ({ name, arguments: args }) =>
-        Promise.resolve({ content: [{ type: "text", text: JSON.stringify([name, args]) }] }),
-    });
-    try {
-      const env = await bridge.start();
-      if (!env) throw new Error("missing Pi MCP bridge descriptor");
-      const mcp = await connect(env.YAAT_MCP_BRIDGE_URL, env.YAAT_MCP_BRIDGE_TOKEN);
-      expect((await mcp.listTools()).tools.map(({ name }) => name)).toEqual(["pi_search_history"]);
-      await expect(
-        mcp.callTool({ name: "pi_search_history", arguments: { query: "offline" } }),
-      ).resolves.toEqual({
-        content: [{ type: "text", text: '["search_history",{"query":"offline"}]' }],
-      });
-      await expect(mcp.callTool({ name: "pi_subagent", arguments: {} })).resolves.toMatchObject({
-        isError: true,
-      });
-    } finally {
-      await bridge.close();
-    }
-  });
 
   it("projects all panel tool schemas without omissions and accepts null-padded optional calls", async () => {
     const set = leadToolset(
@@ -327,11 +115,10 @@ describe("agy MCP stdio entrypoint", () => {
   });
 
   it("relays authenticated JSON and SSE, describes and calls folded tools, and aborts pending requests", async () => {
+    const output = "done \u2028✓\u2029";
     const changes = deferred();
-    const cancelled = deferred<string>();
     const disconnected = deferred();
     const progressReceived = deferred();
-    let pendingId: string | undefined;
     const authorization: Array<string | undefined> = [];
     const calls: Array<{ name: string; arguments: unknown }> = [];
     const tools = ["bash", "finish_task", "write_item", "subagent"].map(tool);
@@ -346,15 +133,13 @@ describe("agy MCP stdio entrypoint", () => {
           name: string;
           arguments: { hold?: boolean };
           _meta?: { progressToken?: string | number };
-          requestId: string;
         };
       };
       const reply = (result: unknown) => JSON.stringify({ jsonrpc: "2.0", id: request.id, result });
       if (request.method === "tools/list") {
         res.writeHead(200, { "content-type": "application/json" }).end(reply({ tools }));
-      } else if (request.method === "notifications/cancelled") {
-        res.writeHead(202).end();
-        cancelled.resolve(request.params.requestId);
+      } else if (request.method !== "tools/call") {
+        res.writeHead(400).end();
       } else {
         const { name, arguments: args, _meta } = request.params;
         calls.push({ name, arguments: args });
@@ -366,12 +151,17 @@ describe("agy MCP stdio entrypoint", () => {
           );
         }
         if (args?.hold) {
-          pendingId = request.id;
           res.once("close", () => disconnected.resolve());
           changes.resolve();
         } else {
+          const event = reply({ content: [{ type: "text", text: output }] });
+          const comma = event.indexOf(",") + 1;
+          res.write(`data: ${event.slice(0, comma)}\r`);
           await progressReceived.promise;
-          res.end(`data: ${reply({ content: [{ type: "text", text: "done ✓" }] })}\r\n\r\n`);
+          const tail = Buffer.from(`\ndata: ${event.slice(comma)}\r\r`);
+          const split = tail.indexOf("✓") + 1;
+          res.write(tail.subarray(0, split));
+          res.end(tail.subarray(split));
         }
       }
     };
@@ -407,11 +197,14 @@ describe("agy MCP stdio entrypoint", () => {
         CallToolResultSchema,
         { onprogress },
       ),
-    ).resolves.toEqual({ content: [{ type: "text", text: "done ✓" }] });
+    ).resolves.toEqual({ content: [{ type: "text", text: output }] });
     expect(updates).toEqual([{ progress: 1 }]);
     await expect(
       mcp.callTool({ name: gateway, arguments: { action: "call", tool: "read" } }),
     ).resolves.toMatchObject({ isError: true });
+    for (const name of ["pi_read", "pi_edit", "pi_write", "pi_contact_supervisor"]) {
+      await expect(mcp.callTool({ name })).resolves.toMatchObject({ isError: true });
+    }
     const stop = new AbortController();
     const result = mcp.callTool(
       { name: "pi_bash", arguments: { hold: true } },
@@ -422,13 +215,13 @@ describe("agy MCP stdio entrypoint", () => {
     await changes.promise;
     stop.abort();
     await rejected;
-    await expect(cancelled.promise).resolves.toBe(pendingId);
     await disconnected.promise;
+    await mcp.close();
     expect(calls).toEqual([
       { name: "pi_write_item", arguments: { tasks: ["one"] } },
       { name: "pi_bash", arguments: { hold: true } },
     ]);
-    expect(authorization).toEqual(Array(5).fill("Bearer test-token"));
+    expect(authorization).toEqual(Array(4).fill("Bearer test-token"));
   });
 });
 

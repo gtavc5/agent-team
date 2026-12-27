@@ -12,7 +12,7 @@ import snap from "../../snap/agy-fork.json";
 
 // One replay may launch several real supervisor + CLI pairs in sequence.
 export const REPLAY_TIMEOUT_MS = 30_000;
-const version = "1.6.1"; // Recorded locally from agy --version.
+const version = "1.6.4";
 
 // Reuse one executable and its version cache for the whole Windows suite.
 // POSIX tests modify their own probe and inspect its invocation log.
@@ -69,6 +69,19 @@ interface Request {
   params: { sessionId: string; prompt?: { text?: string; resource?: { text: string } }[] };
 }
 
+type ReplayAction =
+  | "error"
+  | "auth"
+  | "exit"
+  | "withoutFork"
+  | "withoutLoad"
+  | "turn"
+  | "missingSession"
+  | "missingSessionOtherApp"
+  | "thirdPartyQuotaNotice"
+  | "thirdPartyQuotaRpc"
+  | "usageSetup";
+
 export class AgyReplay {
   readonly root = testDirectory("agy-replay-");
   readonly layout = yaatLayout(this.root);
@@ -78,7 +91,7 @@ export class AgyReplay {
   readonly flags: (string | undefined)[] = [];
   readonly connections: AntigravityAcpConnection[] = [];
 
-  replies: Record<string, ("error" | "auth" | "exit" | "withoutFork" | "turn")[]> = {};
+  replies: Record<string, ReplayAction[]> = {};
   constructor() {
     // Runs before testDirectory cleanup even when Vitest times out mid-turn.
     onTestFinished(async () => {
@@ -101,7 +114,6 @@ export class AgyReplay {
     writeFileSync(this.file, "");
   }
 
-  onCheckpointExit?: () => void;
   connect: AntigravityConnectionFactory = (options) => {
     if (this.finished) throw new Error("ACP replay already finished");
     this.flags.push(options.env.YAAT_READ_ONLY);
@@ -121,8 +133,6 @@ export class AgyReplay {
     });
     this.replies = {};
     this.connections.push(connection);
-    if (options.checkpoint && this.onCheckpointExit)
-      void connection.process.exited.then(this.onCheckpointExit);
     return connection;
   };
 

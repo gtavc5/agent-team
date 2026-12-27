@@ -1,6 +1,7 @@
 import { relativeUnder } from "./path-identity.ts";
+import { chmodSync, lstatSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, sep } from "node:path";
+import { dirname, isAbsolute, join, sep } from "node:path";
 
 export const expandHome = (value: string, home = homedir()) =>
   value.replace(/^~(?:[\\/](.*))?$/, (_, suffix: string | undefined) => join(home, suffix ?? ""));
@@ -14,7 +15,6 @@ export function hostPaths(
   const gemini = join(home, ".gemini");
   return {
     piAgent: join(home, ".pi", "agent"),
-    userSkills: join(env.HOME || home, ".agents", "skills"),
     gemini,
     codex: env.CODEX_HOME || join(home, ".codex"),
   };
@@ -24,8 +24,15 @@ export function hostAgyOauthTokenPath(env: NodeJS.ProcessEnv = process.env): str
   return join(hostPaths(env).gemini, "antigravity-cli", "antigravity-oauth-token");
 }
 
-export function hostAgyLastCheckPath(env: NodeJS.ProcessEnv = process.env): string {
-  return join(hostPaths(env).gemini, "antigravity-cli", "last_check.timestamp");
+// npm can unpack the macOS prebuild without its execute bit. Repair it only
+// on a shell launch, not during startup or the read-only doctor probe.
+export function preparePtyHelper(entry: string): void {
+  const root = dirname(dirname(entry));
+  for (const dir of ["build/Release", "build/Debug", `prebuilds/darwin-${process.arch}`]) {
+    const helper = join(root, dir, "spawn-helper");
+    const stat = lstatSync(helper, { throwIfNoEntry: false });
+    if (stat?.isFile() && !(stat.mode & 0o100)) chmodSync(helper, stat.mode | 0o100);
+  }
 }
 
 export function isCodexThreadUuid(thread: unknown): thread is string {

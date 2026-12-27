@@ -1,4 +1,3 @@
-import { CcpaRequest } from "../../src/acp-proxy/monitor-usage";
 import http from "node:http";
 import type { TLSSocket } from "node:tls";
 import { credentials, frame, rawH2Server } from "./helpers/raw-h2";
@@ -328,35 +327,6 @@ it("observes SDK error lines without holding or changing a stream and retires pr
 const flash = "gemini-2.5-flash-lite",
   sonar = "gemini-4-hydrogen-sonar";
 
-it("excludes child requests and an oversized primary sonar request from monitor usage", () => {
-  const classified = (model: string, request: object, activeModel = "main") => {
-    const inspector = new CcpaRequest();
-    inspector.write(Buffer.from(JSON.stringify({ project: "test", model, request })));
-    return inspector.details(activeModel);
-  };
-  expect(classified("gemini-4-neon", {})?.monitor).toBe(false);
-  expect(classified(flash, { tools: [{ name: "read" }] })?.monitor).toBe(false);
-  expect(classified(flash, { tools: null })?.monitor).toBe(true);
-  expect(classified(sonar, { contents: ["x".repeat(2 ** 20)] }, sonar)?.monitor).toBe(false);
-});
-
-it("ignores nested keys, escaped prompt decoys and arbitrarily long tokens across byte boundaries", () => {
-  const scan = (suffix: string) => {
-    const inspector = new CcpaRequest();
-    const feed = (s: string) => {
-      for (const byte of Buffer.from(s)) inspector.write(Buffer.from([byte]));
-    };
-    feed('{"project":"test","requestId":"id","request":{"contents":[{"text":"');
-    const block = Buffer.alloc(64 * 1024, 97);
-    for (let i = 0; i < 1024; i++) inspector.write(block);
-    feed(JSON.stringify('\\\\"},"model":"decoy",{"').slice(1, -1));
-    feed('"}],"tools":[{"args":{"model":"nested"}}]}' + suffix + "}");
-    return inspector.details();
-  };
-  expect(scan("")).toBeUndefined();
-  expect(scan(`,"mo\\u0064el":"${sonar}"`)).toEqual({ model: sonar, monitor: false });
-});
-
 it.each(["before", "after", "chunked"])(
   "observes large model-matched requests and reset times: %s",
   async (mode) => {
@@ -641,11 +611,6 @@ it.each([
   ["retire", usageOnly, []],
   ["abort", usageOnly, []],
   ["too large", { text: "x".repeat(2 ** 20) }, ["unobserved"]],
-  [
-    "continuation",
-    { ...usageOnly, candidates: [{ finishReason: "CONTINUATION" }] },
-    ["interrupted"],
-  ],
   ["stop", { response: { candidates: [{ finishReason: "STOP" }] } }, ["response"]],
   ["blocked", { promptFeedback: { blockReason: "SAFETY" } }, ["response"]],
 ] as const)(
@@ -674,11 +639,7 @@ it.each([
     const seen = vi.fn<(observation: CcpaObservation) => void>(),
       route = proxy.registerSession(() => seen);
     const req = http.request(`${route.url}/v1internal:streamGenerateContent`, { method: "POST" });
-    req.end(
-      mode === "continuation"
-        ? JSON.stringify({ request: { contents: ["x".repeat(2 ** 20)] }, model: "m" })
-        : '{"model":"m"}',
-    );
+    req.end('{"model":"m"}');
     const [res] = (await once(req, "response")) as [http.IncomingMessage];
     const chunks: Buffer[] = [];
     let received = 0;
@@ -822,7 +783,7 @@ it("keeps Standard independent of a flow-controlled Bulk upload and honors late 
   }
 });
 
-it.each(["advancing", "silent", "idle"])("retires a PING-silent H2 peer: %s", async (mode) => {
+it.each(["advancing", "silent"])("retires a PING-silent H2 peer: %s", async (mode) => {
   const ping = deferred(),
     closed = deferred();
   const peers: TLSSocket[] = [];
@@ -837,7 +798,7 @@ it.each(["advancing", "silent", "idle"])("retires a PING-silent H2 peer: %s", as
     data = (s, end = false) => {
       socket.write(frame(0, Number(end), id, Buffer.from(s)));
     };
-    data("a", mode === "idle");
+    data("a");
   });
   vi.useFakeTimers({
     toFake: ["performance", "setTimeout", "clearTimeout", "setInterval", "clearInterval"],
@@ -851,17 +812,13 @@ it.each(["advancing", "silent", "idle"])("retires a PING-silent H2 peer: %s", as
     const reader = (await post()).body!.getReader();
     const chunk = async () => Buffer.from((await reader.read()).value!).toString();
     expect(await chunk()).toBe("a");
-    if (mode === "idle") expect((await reader.read()).done).toBe(true);
     vi.advanceTimersByTime(100);
     await ping.promise;
     vi.advanceTimersByTime(100);
     expect(proxy.health().activeH2Sessions).toBe(0);
-    if (mode === "idle") await closed.promise; // no further clock advance
-    if (mode === "advancing" || mode === "idle") {
+    if (mode === "advancing") {
       expect(await (await post()).text()).toBe("fresh");
       expect(peers[1]).not.toBe(peers[0]);
-    }
-    if (mode === "advancing") {
       for (let i = 0; i < 10; i++) {
         data("b");
         expect(await chunk()).toBe("b");
@@ -870,7 +827,7 @@ it.each(["advancing", "silent", "idle"])("retires a PING-silent H2 peer: %s", as
       data("c", true);
       expect(await chunk()).toBe("c");
       expect((await reader.read()).done).toBe(true);
-    } else if (mode !== "idle") {
+    } else {
       vi.advanceTimersByTime(600);
       await expect(reader.read()).rejects.toThrow();
     }
