@@ -7,6 +7,7 @@ import { ProjectBoard } from "./board";
 import { ProjectCommitLock } from "./commit-lock";
 import { ProjectDispatch, START_SPACING_MS } from "./dispatch";
 import type { PanelApi } from "./domain";
+import { historyReferences } from "./history-references";
 import { projectQueries } from "./history-queries";
 import type { ProjectHost, ProjectInfo } from "./host";
 import type { ModuleEntry } from "./issues";
@@ -526,7 +527,32 @@ export class ProjectManager {
   }
 
   toolsFor(workspace: Workspace): PanelToolset {
-    return withCollaborationContract(this.workspaceToolset(workspace));
+    const set = withCollaborationContract(this.workspaceToolset(workspace));
+    const parentId = workspace.aside?.parentWorkspaceId ?? workspace.id;
+    const projectId = (workspace.aside ? this.host.workspace(parentId) : workspace)?.projectLink
+      ?.projectId;
+    const grants = (name: string) => set.tools.some((t) => t.name === name && t.access === "read");
+    if (!projectId || (!grants("current_task") && !grants("read_entry"))) return set;
+    set.continuity = async (agentId, keys, task, excludeInput) => {
+      const link = this.host.workspace(parentId)?.projectLink;
+      if (
+        !link ||
+        link.projectId !== projectId ||
+        this.store.get(projectId)?.status !== "active" ||
+        !workspace.agents.has(agentId)
+      )
+        return { activeWork: "", references: {} };
+      const references =
+        grants("read_entry") && !link.isolated
+          ? historyReferences(this.host, workspace, agentId, keys)
+          : {};
+      const activeWork =
+        task && !workspace.aside && grants("current_task")
+          ? await this.board.currentTask(workspace.id, undefined, true, excludeInput)
+          : "";
+      return { activeWork, references };
+    };
+    return set;
   }
 
   private workspaceToolset(workspace: Workspace): PanelToolset {

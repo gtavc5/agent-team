@@ -71,7 +71,6 @@ const rejected = (error: string, retryable?: boolean): host.SendReceipt =>
 
 type Engine = {
   rpc: PiRpcClient;
-  key: string;
   token: string;
   acpBoundarySteer: boolean;
   acpTarget?: AcpProcessTarget;
@@ -95,7 +94,7 @@ function readOnlyToolset(tools: PanelToolset | null): PanelToolset {
     : base.includes(READ_ONLY_ADVISOR_INSTRUCTIONS)
       ? base
       : `${READ_ONLY_ADVISOR_INSTRUCTIONS}\n\n${base}`;
-  return { tools: filtered, instructions };
+  return { tools: filtered, instructions, continuity: tools?.continuity };
 }
 
 const MEDIA_WARN_BYTES = 20 * 1024 * 1024;
@@ -105,6 +104,10 @@ const MEDIA_EXT = new Set(
     " ",
   ),
 );
+
+function pendingText({ text, panelContext }: host.PromptEnvelope) {
+  return panelContext === undefined ? [text] : [text, panelContext];
+}
 
 class Turn {
   readonly id = randomUUID();
@@ -271,7 +274,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
       async (method, params) => {
         const engine = this.engine;
         if (!engine) throw new Error("Panel connection unavailable");
-        return this.bridge.request(engine.key, { kind: "subagents", method, params });
+        return this.bridge.request(engine.token, { kind: "subagents", method, params });
       },
       targets,
       () => this.file ?? this.sessionId,
@@ -535,7 +538,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
 
   setPanelTools(tools: PanelToolset | null) {
     this.tools = this.config.readOnly ? readOnlyToolset(tools) : tools;
-    if (this.engine) this.bridge.notifyToolsetChanged(this.engine.key);
+    if (this.engine) this.bridge.notifyToolsetChanged(this.engine.token);
   }
 
   setPiConfig = (config: Partial<host.SessionConfig>) => {
@@ -708,14 +711,29 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
 
     const { port } = await this.bridge.listen();
     if (generation !== this.generation) throw new Error("Pi startup cancelled");
-    const key = randomUUID();
     const children = this.children;
     const current = () => generation === this.generation && children === this.children;
     const reconcile = async () => {
       if (current()) await children.recover(this.file ?? this.sessionId, !!this.childRoot);
     };
     const token = this.bridge.registerSession({
-      sessionKey: key,
+      agentId: c.agentId,
+      compactIntent: () => ({
+        inputId: this.turn?.envelope?.inputId,
+        // The panel socket can beat compaction_start on stdout. The fenced
+        // command already identifies its origin before either channel replies.
+        manual:
+          this.life.phase === "compacting" &&
+          !!this.turn?.attempt &&
+          this.turn.envelope?.trigger === "user" &&
+          !this.turn.envelope.recovery &&
+          !this.turn.envelope.reportId &&
+          !this.stopping,
+        pending:
+          this.life.phase === "precompacting" && this.turn?.envelope
+            ? pendingText(this.turn.envelope)
+            : undefined,
+      }),
       dialogs: this.questions,
       getToolset: () => (c.readOnly ? readOnlyToolset(this.tools) : this.tools),
       onTools: (names) => {
@@ -738,7 +756,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
     let shutdown: Promise<void> | undefined;
     // Closing can race either the panel handshake or a later catalog RPC.
     const cancel = () => {
-      this.bridge.unregisterSession(key);
+      this.bridge.unregisterSession(token);
       return (shutdown ??= rpc?.shutdown() ?? Promise.resolve());
     };
     try {
@@ -750,7 +768,6 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
         ...process.env,
         ...options.env,
         PI_CODING_AGENT_DIR: agentDir,
-        YAAT_PANEL_KEY: key,
         YAAT_PANEL_TOKEN: token,
         YAAT_PANEL_PORT: String(port),
         ...(this.childRoot
@@ -767,6 +784,8 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
         delete env.YAAT_PI_SUBAGENTS_DELEGATION;
         delete env.YAAT_PI_SUBAGENTS_WORKFLOW_SCRIPTS_DISABLED;
       }
+      // Do not inherit a retired parent-session panel key into newly spawned children.
+      delete env.YAAT_PANEL_KEY;
       if (c.readOnly) env.YAAT_READ_ONLY = "1";
       else delete env.YAAT_READ_ONLY;
       // Strip parent-session markers when YAAT itself runs inside a host Pi or subagent.
@@ -831,7 +850,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
       const { rpcFactory } = options;
       const spawnOptions = { binary, cwd, env, args };
       rpc = rpcFactory ? rpcFactory(spawnOptions) : PiRpcClient.spawn(spawnOptions);
-      const engine: Engine = { rpc, key, token, acpBoundarySteer, acpTarget };
+      const engine: Engine = { rpc, token, acpBoundarySteer, acpTarget };
       if (this.life.phase === "starting") this.life.cancel = cancel;
 
       // Pi creates the session JSONL file lazily on the first persisted message; harden it once it appears.
@@ -856,7 +875,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
           void this.close(error.message).catch((closeError: unknown) => {
             console.warn("[pi] process close cleanup failed:", closeError);
           });
-        else this.bridge.unregisterSession(key);
+        else this.bridge.unregisterSession(token);
       });
 
       const timeoutMs = options.readyTimeoutMs ?? 15_000;
@@ -864,7 +883,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
         engine.rpc.call(command, undefined, { timeoutMs });
       const [state, ready, { models }, { commands }, levels] = await Promise.all([
         query("get_state"),
-        this.bridge.waitForReady(key, timeoutMs),
+        this.bridge.waitForReady(token, timeoutMs),
         query("get_available_models"),
         query("get_commands"),
         query("get_available_thinking_levels").catch(() => undefined),
@@ -950,6 +969,18 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
         throw new Error("Pi is already processing a turn");
 
       if (!compact) await this.precompactReplay(engine, turn, envelope);
+      else if (
+        this.catalog.applied &&
+        this.catalog.replaysContext(this.catalog.applied) &&
+        this.catalog.find()?.provider === bundledProvider.id
+      ) {
+        // An older checkpoint may itself be the leaf Pi refuses to compact.
+        await this.bridge.request(engine.token, {
+          kind: "replay_check",
+          target: this.catalog.applied,
+          pending: [],
+        });
+      }
       if (this.opening !== turn || this.engine !== engine || (this.turn && this.turn !== turn))
         throw new Error("Prompt dispatch cancelled");
       const wire = encodePrompt(envelope, engine.token);
@@ -1034,9 +1065,12 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
         throw new Error("Prompt dispatch cancelled");
     };
     const checkReplay = async () => {
-      const result = await this.bridge.request(engine.key, {
+      const result = await this.bridge.request(engine.token, {
         kind: "replay_check",
         target,
+        ...(this.catalog.find()?.provider === bundledProvider.id && {
+          pending: pendingText(envelope),
+        }),
       });
       current();
       if (typeof result !== "boolean") throw new Error("Pi replay estimation returned no result");
@@ -1216,8 +1250,9 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
       const startedAt = Date.now();
       if (
         f.reason === "manual" &&
+        this.life.phase === "compacting" &&
         this.opening?.attempt &&
-        this.opening.envelope?.text.startsWith("/compact")
+        this.opening === turn
       ) {
         turn = this.opening;
         this.opening = undefined;
@@ -1804,7 +1839,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
     this.advanceGeneration();
     this.emit("extension_ui", { ...this.identity(), change: { kind: "reset" } });
     this.provider.dispose();
-    if (engine) this.bridge.unregisterSession(engine.key);
+    if (engine) this.bridge.unregisterSession(engine.token);
     const closed = starting
       ? this.cancelStartup(starting)
       : ((isolate ? engine?.rpc.isolateAcp(engine.acpTarget) : engine?.rpc.shutdown()) ??

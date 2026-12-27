@@ -1,5 +1,6 @@
 import { sharedGeminiSlug } from "../../../shared/models";
 import { clampGeminiEffort } from "../quota/gemini-pools";
+import { genId } from "../storage/id";
 import {
   probePersistedDispatch,
   sessionCapabilities,
@@ -102,10 +103,6 @@ export function makeUserMessage(
 function inputTrigger(input?: Message): InputTrigger {
   const role = input?.from?.role;
   return !input || role === "panel" ? "system" : (role ?? "user");
-}
-
-export function genId(prefix: string): string {
-  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
 // Queue rows live directly on persisted Messages in transcript order, while DeliveryQueue

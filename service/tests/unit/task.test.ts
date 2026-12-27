@@ -3,7 +3,6 @@ import { deferred } from "./helpers/async";
 import { describe, it, expect, vi } from "vitest";
 import { Workspace } from "../../src/workspace/workspace";
 import { createWorkspace, workspaceRegistry } from "./helpers/workspace-fixture";
-import { CODEX_COMPACT_ARGS_ERROR } from "../../src/session/handle";
 import { FakeHost } from "./fakes";
 import { endSessionTurn } from "./helpers/project-scenarios";
 
@@ -53,14 +52,6 @@ describe("unread results", () => {
       unread: 2,
       lastResult: "failed",
     });
-  });
-
-  it("does not clear a failure on standalone Pi compaction", async () => {
-    const { ws, emit, session } = makeWorkspace("provider/model", { backend: "pi" });
-    emit({ kind: "error", content: "failed" });
-    vi.spyOn(session, "send").mockResolvedValue();
-    await ws.sendMessage("/compact");
-    expect(ws.getState().attention).toMatchObject({ unread: 1, lastResult: "failed" });
   });
 
   it("clears a stale failure on dispatch before a fast Codex result arrives", async () => {
@@ -171,27 +162,6 @@ it.each(["gpt-6-astra[1m]", "deepseek-v4-pro"])(
     expect(session.getState().config.fast).toBeUndefined();
   },
 );
-
-it("rejects /compact with arguments pre-admission on Codex while allowing bare /compact and Pi args", async () => {
-  const codex = makeWorkspace("gpt-6-astra[1m]");
-  const accepted = vi.fn();
-  const initialCount = codex.ws.messages.length;
-  await expect(
-    codex.ws.sendMessage("/compact keep benchmarks", undefined, undefined, undefined, accepted),
-  ).rejects.toThrow(CODEX_COMPACT_ARGS_ERROR);
-  expect(accepted).not.toHaveBeenCalled();
-  expect(codex.ws.messages).toHaveLength(initialCount);
-  expect(codex.session.sent).toEqual([]);
-
-  await codex.ws.sendMessage("/compact   ", undefined, undefined, undefined, accepted);
-  expect(accepted).toHaveBeenCalledTimes(1);
-  expect(codex.session.sent).toEqual(["/compact   "]);
-
-  const pi = makeWorkspace("deepseek-v4-pro");
-  await pi.ws.sendMessage("/compact keep benchmarks", undefined, undefined, undefined, accepted);
-  expect(accepted).toHaveBeenCalledTimes(2);
-  expect(pi.session.sent).toEqual(["/compact keep benchmarks"]);
-});
 
 it("the Stop button finishes a reply left streaming even with no turn to interrupt", async () => {
   const { ws, emit, session, agentInfo, agentMsgs } = makeWorkspace();

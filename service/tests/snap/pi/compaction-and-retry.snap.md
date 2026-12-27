@@ -1,8 +1,0 @@
-## 1 system done
-  text "🤖 **A** joined the team"
-## 2 user done
-  text "Retry a sample."
-## 3 agent done
-  text "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
-  compact "Compacting context (overflow)"
-  compact "Context compacted (overflow): 5002 → ~2209 tokens"

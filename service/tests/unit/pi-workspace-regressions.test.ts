@@ -134,6 +134,80 @@ it("rolls back a report on failed save and flushes history before recording canc
   expect(order).toEqual(["saved", "r1:error"]);
 });
 
+// Pi append times pace the replay. They cannot establish RPC start times.
+it("drains queued reports once without recycling Pi during preflight", async () => {
+  // [milliseconds from first persisted report, final line UTF-16 length, multi-byte characters].
+  const attempts = [
+    [0, 307, 0],
+    [439511, 345, 0],
+    [498434, 1390, 0],
+    [532053, 170, 0],
+    [564048, 191, 0],
+    [594944, 172, 0],
+    [625754, 989, 8],
+  ] as const;
+  const [start, end] = fs
+    .readFileSync(path.join(__dirname, "fixtures/pi-compact-overflow.jsonl"), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as { type: string })
+    .filter((frame) => frame.type.startsWith("compaction_"));
+  const h = piHarness(files, { holdPromptReply: true });
+  const { ws, agent } = makeWorkspace({}, h.session);
+  await h.session.ensureStarted();
+  const client = h.clients[0];
+  const prompts = () => client.wire.filter((f) => f.type === "prompt");
+  const rows: Message[] = [];
+  vi.useFakeTimers();
+  try {
+    let previous = 0;
+    for (const [offset, length, wide] of attempts) {
+      await vi.advanceTimersByTimeAsync(offset - previous);
+      previous = offset;
+      const id = String(rows.length + 1).padStart(36, "0");
+      const text = [
+        `[agent-team:report:${id}]`,
+        "x".repeat(70),
+        "",
+        "x".repeat(9),
+        "",
+        "界".repeat(wide).padEnd(length, "x"),
+      ].join("\n");
+      rows.push(
+        ws.ensureReportQueued(
+          id,
+          agent.id,
+          { inputId: id, text, reportId: id },
+          { workspaceId: "worker", name: "Worker", role: "worker" },
+          text,
+        ),
+      );
+      if (rows.length === 1) {
+        ws.dequeueNext(agent.id);
+        await vi.waitFor(() => expect(prompts()).toHaveLength(1));
+        client.event(start);
+      }
+    }
+    await vi.advanceTimersByTimeAsync(739271 - previous);
+    expect(rows.map((r) => r.status)).toEqual(["dispatching", ...Array<string>(6).fill("queued")]);
+    client.event(end);
+    for (const [index, row] of rows.entries()) {
+      await vi.waitFor(() => expect(prompts()).toHaveLength(index + 1));
+      const prompt = prompts()[index];
+      expect(prompt.message).toContain(row.content);
+      client.event({ ...piReply("prompt"), id: prompt.id });
+      client.event(piFrame("agent_start"));
+      client.event(capturedUserEnd(prompt.message));
+      client.event(piFrame("agent_settled"));
+      expect(row.status).toBe("done");
+    }
+    expect(h.clients).toHaveLength(1);
+    expect(prompts()).toHaveLength(7);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it.each(["before write", "busy", "started", "unknown"] as const)(
   "isolates a native wake from a worker report (%s)",
   async (receipt) => {

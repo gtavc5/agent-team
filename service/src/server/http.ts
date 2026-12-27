@@ -1,8 +1,7 @@
-import { scriptFilename } from "./browser-bridge";
 import { canonicalPath, diskSpelling, relativeUnder } from "../storage/path-identity";
 import * as crypto from "crypto";
 import { detectImageExt } from "../storage/image";
-import { json, readBody, readJson } from "./http/response";
+import { isSameOriginRequest, isUnsafeHttpMethod, json, readJson } from "./http/response";
 import { HtmlPreviews } from "./http/html-previews";
 import { VoiceRoutes } from "./http/voice";
 import { yaatLayout, ensurePrivateDir } from "../storage/layout";
@@ -77,7 +76,7 @@ interface HttpOptions {
   diagnostics?: () => RuntimeReport;
   browserBridge?: {
     status: () => Promise<BrowserBridgeStatus>;
-    scriptFile: () => string | null;
+    scriptDownload: () => { file: string; filename: string } | null;
   };
   telemetry?: TelemetryStore;
   push?: PushStore;
@@ -116,9 +115,9 @@ export class HttpHandler {
   authorizeSocket(req: http.IncomingMessage): boolean {
     try {
       // Previews share the production socket, never a worktree-specific endpoint,
-      // and sandboxed opaque-origin documents must never attach over WebSocket.
+      // and sandboxed opaque-origin or cross-site documents must never attach.
       return (
-        req.headers.origin !== "null" &&
+        isSameOriginRequest(req) &&
         parseUiRoute(parseRequestTarget(req.url).pathname).id === null &&
         this.options.auth.isAuthenticated(req)
       );
@@ -167,7 +166,11 @@ export class HttpHandler {
       }
 
       if (this.options.auth.enabled) {
-        if (pathname === "/login") return this.options.auth.handleLogin(req, res);
+        if (pathname === "/login") {
+          if (isUnsafeHttpMethod(req.method) && !isSameOriginRequest(req))
+            return json(res, 403, { error: "Forbidden origin" });
+          return this.options.auth.handleLogin(req, res);
+        }
         // Install metadata must be fetchable without a session: iOS reads the
         // manifest and icons when adding to the home screen.
         const publicAsset =
@@ -193,10 +196,13 @@ export class HttpHandler {
         }
       }
 
-      // Sandboxed content has an opaque origin, even on passwordless installations.
+      // Reject cross-origin/opaque browser writes globally, and opaque-origin reads on private routes.
       if (
-        req.headers.origin === "null" &&
-        (pathname.startsWith("/api/") || pathname === "/upload" || pathname === "/debug/snapshot")
+        (isUnsafeHttpMethod(req.method) && !isSameOriginRequest(req)) ||
+        (req.headers.origin === "null" &&
+          (pathname.startsWith("/api/") ||
+            pathname === "/upload" ||
+            pathname === "/debug/snapshot"))
       )
         return json(res, 403, { error: "Forbidden origin" });
 
@@ -327,12 +333,12 @@ export class HttpHandler {
       }
       if (pathname === "/api/browser-bridge/script" && this.options.browserBridge) {
         if (req.method !== "GET") return json(res, 405, { error: "Expected GET" });
-        const scriptFile = this.options.browserBridge.scriptFile();
-        if (!scriptFile) return json(res, 404, { error: "Browser bridge script unavailable" });
-        const source = await fs.promises.readFile(scriptFile, "utf8");
+        const download = this.options.browserBridge.scriptDownload();
+        if (!download) return json(res, 404, { error: "Browser bridge script unavailable" });
+        const source = await fs.promises.readFile(download.file, "utf8");
         res.writeHead(200, {
           "Content-Type": "text/javascript; charset=utf-8",
-          "Content-Disposition": contentDisposition("attachment", scriptFilename(source)),
+          "Content-Disposition": contentDisposition("attachment", download.filename),
           "Cache-Control": "no-store",
           "X-Content-Type-Options": "nosniff",
           "Content-Security-Policy": "sandbox",
@@ -430,8 +436,6 @@ export class HttpHandler {
       return json(res, 200, { publicKey: this.push.publicKey() });
     if (req.method !== "POST" || !["subscribe", "unsubscribe", "test"].includes(action))
       return json(res, 404, { error: "No such push action" });
-    if (req.headers["content-type"]?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json")
-      return json(res, 415, { error: "Send JSON" });
     const payload = await readJson(req, res, 8192);
     if (!payload) return;
     const body = payload.value;
@@ -498,8 +502,7 @@ export class HttpHandler {
         res.setHeader("X-Content-Type-Options", "nosniff");
         res.setHeader("Content-Security-Policy", "sandbox");
         res.setHeader("ETag", `W/${tag}`);
-        res.setHeader("Last-Modified", stat.mtime.toUTCString());
-        if (avatarNotModified(req, tag, stat.mtimeMs)) res.statusCode = 304;
+        if (avatarNotModified(req, tag)) res.statusCode = 304;
         if (res.statusCode === 304 || req.method === "HEAD") {
           res.end();
           return;
@@ -717,7 +720,7 @@ export class HttpHandler {
     const url = `uploads/${path.basename(saved.file)}`;
     console.log(`[upload] saved ${url} (${saved.size} bytes)`);
     if (filename) return json(res, 200, { url });
-    uploadJson(res, { url, name: imageName });
+    json(res, 200, { url, name: imageName });
   }
 
   // Layout debug snapshots from the webview (see debugSnapshot.ts) land in
@@ -777,27 +780,7 @@ async function storeRequestBody(
   }
 }
 
-function uploadJson(res: http.ServerResponse, body: unknown): void {
-  res.setHeader("Content-Type", "application/json");
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.end(JSON.stringify(body));
-}
-
 const TELEMETRY_BODY_MAX = 8 * 1024;
-
-function sameOriginTelemetry(req: http.IncomingMessage): boolean {
-  const { origin, host, "sec-fetch-site": site } = req.headers;
-  if (!origin || (site !== undefined && site !== "same-origin")) return false;
-  try {
-    const parsed = new URL(origin);
-    if (parsed.origin !== origin || !["http:", "https:"].includes(parsed.protocol)) return false;
-    // Browser-controlled Fetch Metadata also works behind a TLS-terminating
-    // proxy that rewrites Host. Without it, accept only the direct HTTP origin.
-    return site === "same-origin" || (!!host && origin === new URL(`http://${host}`).origin);
-  } catch {
-    return false;
-  }
-}
 
 async function receiveTelemetry(
   req: http.IncomingMessage,
@@ -808,29 +791,16 @@ async function receiveTelemetry(
     res.statusCode = 204;
     res.end();
   };
-  const reject = (status: number, error: string) => {
-    req.resume();
-    json(res, status, { error });
-  };
   if (!store.enabled) {
     req.resume();
     return noContent();
   }
-  if (!sameOriginTelemetry(req)) return reject(403, "Expected a same-origin request");
-  if (req.headers["content-type"]?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json")
-    return reject(415, "Send JSON");
-  if (Number(req.headers["content-length"]) > TELEMETRY_BODY_MAX) return reject(413, "Too large");
-
-  const collected = await readBody(req, res, TELEMETRY_BODY_MAX, "drain");
-  if (collected === undefined || res.writableEnded) return;
+  const payload = await readJson(req, res, TELEMETRY_BODY_MAX, {
+    invalidJsonError: "Invalid telemetry JSON",
+  });
+  if (!payload) return;
   if (!store.enabled) return noContent();
-  let body: unknown;
-  try {
-    body = JSON.parse(collected.toString("utf8"));
-  } catch {
-    return json(res, 400, { error: "Invalid telemetry JSON" });
-  }
-  const batch = telemetryBatchSchema.safeParse(body);
+  const batch = telemetryBatchSchema.safeParse(payload.value);
   if (!batch.success) return json(res, 400, { error: "Invalid telemetry batch" });
   try {
     store.append(batch.data);
@@ -844,26 +814,13 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function avatarNotModified(req: http.IncomingMessage, tag: string, mtimeMs: number): boolean {
+function avatarNotModified(req: http.IncomingMessage, tag: string): boolean {
   if (req.method !== "GET" && req.method !== "HEAD") return false;
   const match = req.headers["if-none-match"];
-  if (match !== undefined) {
-    return (
-      match.trim() === "*" ||
-      match.split(",").some((value) => value.trim().replace(/^W\//, "") === tag)
-    );
-  }
-  const since = req.headers["if-modified-since"];
-  if (!since) return false;
-  // Date.parse also accepts bare years. Limit validators to HTTP dates, including
-  // the obsolete RFC 850 and asctime forms (the latter is implicitly GMT).
-  const asctime = /^[A-Z][a-z]{2} [A-Z][a-z]{2} [ \d]\d \d{2}:\d{2}:\d{2} \d{4}$/.test(since);
-  const date = new Date(asctime ? since + " GMT" : since);
-  if (!(date.getTime() >= Math.floor(mtimeMs / 1000) * 1000)) return false;
+  if (match === undefined) return false;
   return (
-    asctime ||
-    date.toUTCString() === since ||
-    /^[A-Z][a-z]+, \d{2}-[A-Z][a-z]{2}-\d{2} \d{2}:\d{2}:\d{2} GMT$/.test(since)
+    match.trim() === "*" ||
+    match.split(",").some((value) => value.trim().replace(/^W\//, "") === tag)
   );
 }
 

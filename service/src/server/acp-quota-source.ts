@@ -10,13 +10,7 @@ import {
   type QuotaSnapshot,
 } from "../quota/schema";
 import { ACP } from "../acp-provider/primitives/constants";
-import {
-  AgyUpdater,
-  agySpawnCommand,
-  applyAgySpawnEnv,
-  inspectAcpRuntime,
-  resolveAgyCliBinary,
-} from "../acp-provider/agy";
+import { agySpawnCommand, inspectAcpRuntime, resolveAgyCliBinary } from "../acp-provider/agy";
 
 const execFileAsync = promisify(execFile);
 const AGY_USAGE_TIMEOUT_MS = 15_000;
@@ -81,7 +75,7 @@ export async function readAgyUsage(
   if (!binary) return null;
   const target = agySpawnCommand(binary, ["usage", "--json"], env);
   if (!target) return null;
-  const childEnv = applyAgySpawnEnv(env);
+  const childEnv = { ...env };
   if (env.YAAT_AGY_USAGE_KEEP_GEMINI_HOME !== "1") {
     delete childEnv.GEMINI_HOME;
   }
@@ -146,38 +140,15 @@ export function parseAgyUsageQuota(raw: unknown, at = Date.now()): QuotaSnapshot
 
 export class AcpQuotaSource implements QuotaProviderAdapter<unknown> {
   readonly id = ACP;
-  private readonly updater: AgyUpdater;
 
-  constructor(
-    private readonly configured: () => boolean = () => true,
-    private readonly runtimeReady: () => boolean = () => inspectAcpRuntime().ready,
-    updater?: AgyUpdater,
-  ) {
-    this.updater = updater ?? new AgyUpdater();
-  }
-
-  get updateInFlight(): boolean {
-    return this.updater.busy;
-  }
-
-  maybeUpdate(env: NodeJS.ProcessEnv = process.env): Promise<boolean> {
-    return this.updater.maybeUpdate(env);
-  }
-
-  stop(): void {
-    this.updater.stop();
-  }
-
-  close(): Promise<void> {
-    return this.updater.close();
-  }
+  constructor(private readonly configured: () => boolean) {}
 
   isConfigured(): boolean {
-    return this.configured() && this.runtimeReady();
+    return this.configured() && inspectAcpRuntime().ready;
   }
 
   unconfiguredReason(): QuotaSnapshot["reason"] {
-    return this.configured() && !this.runtimeReady()
+    return this.configured() && !inspectAcpRuntime().ready
       ? "waiting for provider setup"
       : "not configured";
   }
@@ -206,10 +177,6 @@ export class AcpQuotaSource implements QuotaProviderAdapter<unknown> {
         return { ...unavailable(ACP, at), reason: "not configured" };
       }
       throw error;
-    } finally {
-      if (!signal.aborted && this.isConfigured()) {
-        void this.updater.maybeUpdate(process.env);
-      }
     }
   }
 }

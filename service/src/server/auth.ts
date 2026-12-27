@@ -1,7 +1,31 @@
 import * as crypto from "crypto";
 import type * as http from "http";
+import * as net from "node:net";
 import type { AuthConfig } from "../config/config";
 import { readBody } from "./http/response";
+
+export function isLoopbackHost(host: string): boolean {
+  const normalized = host
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "");
+  if (normalized === "localhost" || normalized === "::1") return true;
+  const v4 = normalized.startsWith("::ffff:") ? normalized.slice(7) : normalized;
+  if (net.isIPv4(v4)) return v4.startsWith("127.");
+  if (!net.isIPv6(normalized)) return false;
+  try {
+    return new URL(`http://[${normalized}]/`).hostname === "[::1]";
+  } catch {
+    return false;
+  }
+}
+
+function isHttpsRequest(req: http.IncomingMessage): boolean {
+  if ("encrypted" in req.socket && req.socket.encrypted) return true;
+  const forwarded = req.headers["x-forwarded-proto"];
+  const first = Array.isArray(forwarded) ? forwarded[0] : forwarded;
+  return first?.split(",", 1)[0]?.trim().toLowerCase() === "https";
+}
 
 // Cookie sessions for the one configured user. The config is read on every
 // call: config.toml hot-reloads.
@@ -40,15 +64,21 @@ export class Auth {
     const body = await readBody(req, res, 8192, "destroy");
     if (body === undefined) return;
     const params = new URLSearchParams(body.toString());
-    const auth = this.config()!;
+    const auth = this.config();
+    if (!auth) {
+      res.statusCode = 404;
+      res.end();
+      return;
+    }
     const usernameMatches = credentialMatches(params.get("username"), auth.username);
     const passwordMatches = credentialMatches(params.get("password"), auth.password);
     if (usernameMatches && passwordMatches) {
-      const cookie = this.makeSessionCookie();
+      const cookie = this.makeSessionCookie(auth);
       const maxAge = auth.max_age_days * 86400;
+      const secure = isHttpsRequest(req) ? "; Secure" : "";
       res.setHeader(
         "Set-Cookie",
-        `agent_team_session=${cookie}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}`,
+        `agent_team_session=${cookie}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure}`,
       );
       res.statusCode = 302;
       // Relative: the app may live under a reverse-proxy prefix, and a
@@ -68,28 +98,30 @@ export class Auth {
     }
   }
 
-  private signToken(payload: string): string {
-    const auth = this.config();
-    if (!auth) return "";
-    return crypto.createHmac("sha256", auth.session_secret).update(payload).digest("hex");
+  private signToken(auth: AuthConfig, payload: string): string {
+    // Derive the signing key from both session_secret and password so changing
+    // auth.password alone immediately revokes existing session cookies.
+    const key = crypto.createHmac("sha256", auth.session_secret).update(auth.password).digest();
+    return crypto.createHmac("sha256", key).update(payload).digest("hex");
   }
 
-  private makeSessionCookie(): string {
-    const auth = this.config()!;
+  private makeSessionCookie(auth: AuthConfig): string {
     const expires = Date.now() + auth.max_age_days * 86400_000;
     const payload = `${auth.username}:${expires}`;
-    const sig = this.signToken(payload);
-    return `${payload}:${sig}`;
+    return `${payload}:${this.signToken(auth, payload)}`;
   }
 
   private validateSessionCookie(cookie: string): boolean {
-    if (!this.config()) return true;
+    const auth = this.config();
+    if (!auth) return true;
     const parts = cookie.split(":");
     if (parts.length !== 3) return false;
     const [user, expiresStr, sig] = parts;
-    const expires = parseInt(expiresStr);
-    if (isNaN(expires) || Date.now() > expires) return false;
-    const expected = this.signToken(`${user}:${expiresStr}`);
+    if (!/^\d+$/.test(expiresStr)) return false;
+    const expires = Number(expiresStr);
+    if (!Number.isSafeInteger(expires) || Date.now() > expires) return false;
+    if (!credentialMatches(user, auth.username)) return false;
+    const expected = this.signToken(auth, `${user}:${expiresStr}`);
     const sigBuf = Buffer.from(sig);
     const expectedBuf = Buffer.from(expected);
     if (sigBuf.length !== expectedBuf.length) return false;

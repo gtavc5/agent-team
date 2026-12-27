@@ -67,6 +67,7 @@ it("publishes exactly the role-scoped eager and deferred catalogs", () => {
     [
       "ask_questions",
       "project_status",
+      "current_task",
       "start_session",
       "manage_session",
       "stop_session",
@@ -97,7 +98,7 @@ it("publishes exactly the role-scoped eager and deferred catalogs", () => {
   catalog(worker(api, true), reporting, []);
   catalog(
     worker(api, false, true),
-    ["ask_questions", "project_status", "read_session", "read_board", ...reads],
+    ["ask_questions", "current_task", "project_status", "read_session", "read_board", ...reads],
     history,
   );
   expect(worker(api, true, true).tools.some((t) => t.name === "read_note")).toBe(false);

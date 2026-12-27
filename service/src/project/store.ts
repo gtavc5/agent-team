@@ -1,4 +1,5 @@
 import { diskSpelling } from "../storage/path-identity";
+import { genId } from "../storage/id";
 import * as fs from "fs";
 import * as path from "path";
 import {
@@ -173,7 +174,7 @@ export class ProjectStore {
   }
 
   create(name: string, root: string | null): Project {
-    const id = `proj-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const id = genId("proj");
     const project: Project = {
       schemaVersion: 2,
       id,

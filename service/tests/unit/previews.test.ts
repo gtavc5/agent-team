@@ -7,6 +7,7 @@ import { expect, it } from "vitest";
 import { Auth } from "../../src/server/auth";
 import { HttpHandler } from "../../src/server/http";
 import { Previews } from "../../src/server/http/previews";
+import { previewId } from "../../src/storage/ui-release";
 import { seedFile } from "./helpers/fs-test";
 import {
   closeLoopback,
@@ -80,6 +81,7 @@ async function serve() {
   const login = async (route: string) => loopbackRequest(port, route, loginForm, false);
   return {
     web,
+    tree,
     preview,
     build,
     first,
@@ -106,13 +108,14 @@ interface UiInfo {
 }
 
 it("shares auth and data with a live worktree, and confines no-auth previews to direct loopback", async () => {
-  const { request, first, preview, build, disableAuth, close } = await serve();
+  const { request, tree, first, preview, build, disableAuth, close } = await serve();
   try {
     expect((await request("/api/ui")).status).toBe(401);
     disableAuth();
     const info = JSON.parse((await request("/api/ui")).body.toString()) as UiInfo;
     const id = info.previews[0].id;
     expect(id).toMatch(/^[a-f0-9]{8}$/);
+    expect(id).toBe(previewId(tree));
     expect(info.previews[0].publishedAt).toBeGreaterThan(0);
     expect(info.previews).toMatchObject([
       {

@@ -12,6 +12,7 @@ import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { BROWSER_BRIDGE_ENV_KEYS, type BrowserBridgeStatus } from "../../../shared/browser-bridge";
 import { createBridgeServer } from "../../../scripts/browser-bridge.mjs";
 import { BrowserBridgeController } from "../../src/server/browser-bridge";
+import { isLoopbackHost } from "../../src/server/auth";
 import { Server } from "../../src/server/server";
 import { browserSkill } from "../../src/session/browser-skill";
 import { CodexSession } from "../../src/session/codex";
@@ -55,6 +56,7 @@ port = ${port}
     bindError: { code: "EADDRINUSE" },
     scriptPath: "api/browser-bridge/script",
   });
+  expect(status.bindError?.message).toBe(`Failed to bind port ${port} on 127.0.0.1`);
   expect(status.connectCommand).toContain(
     `node ~/Downloads/${status.scriptFilename} --install --ssh devbox --remote-socket `,
   );
@@ -185,6 +187,7 @@ it("distinguishes an unreachable bridge from a stale Chrome port without leaking
   };
   const waiting = await status();
   expect(waiting.state).toBe("waiting_for_client");
+  expect(waiting.endpoint).toBe(`http://127.0.0.1:${upstreamPort}/`);
   expect(waiting.connectCommand).toContain(
     `~/Downloads/${waiting.scriptFilename} --install --ssh workstation --remote-port ${upstreamPort}`,
   );
@@ -331,3 +334,69 @@ it("registers the session CLI and status variables in the managed skill", () => 
   expect(text).toContain("$YAAT_BROWSER_CLI");
   expect(text).toContain("YAAT_BROWSER_BRIDGE_ERROR");
 });
+
+it("refuses starting without [auth] on non-loopback hosts and keeps [auth] active on hot-reload", async () => {
+  expect(isLoopbackHost("127.0.0.1")).toBe(true);
+  expect(isLoopbackHost("127.0.0.2")).toBe(true);
+  expect(isLoopbackHost("localhost")).toBe(true);
+  expect(isLoopbackHost("::1")).toBe(true);
+  expect(isLoopbackHost("[::1]")).toBe(true);
+  expect(isLoopbackHost("0:0:0:0:0:0:0:1")).toBe(true);
+  expect(isLoopbackHost("::ffff:127.0.0.1")).toBe(true);
+  expect(isLoopbackHost("0.0.0.0")).toBe(false);
+  expect(isLoopbackHost("::")).toBe(false);
+  expect(isLoopbackHost("192.168.1.10")).toBe(false);
+  expect(isLoopbackHost("127.0.0.1.evil.test")).toBe(false);
+
+  const noAuthBase = testDirectory("no-auth-bind-");
+  writeFileSync(join(noAuthBase, "config.toml"), "[pi]\nenabled = false\n");
+  vi.stubEnv("AGENT_TEAM_HOST", "0.0.0.0");
+  expect(() => new Server(0, noAuthBase, noAuthBase)).toThrow(/non-loopback host 0\.0\.0\.0/);
+
+  vi.stubEnv("AGENT_TEAM_HOST", "");
+  const loopbackServer = new Server(0, noAuthBase, noAuthBase);
+  onTestFinished(() => loopbackServer.close());
+  const loopbackPort = await loopbackServer.listening;
+  expect((await fetch(`http://127.0.0.1:${loopbackPort}/api/browser-bridge/status`)).status).toBe(
+    200,
+  );
+
+  // Start bound to a non-loopback host with [auth], then remove [auth] on disk.
+  const authBase = testDirectory("auth-reload-");
+  const configFile = join(authBase, "config.toml");
+  const writeConfig = (withAuth: boolean) =>
+    writeFileSync(
+      configFile,
+      `[pi]
+enabled = false
+${
+  withAuth
+    ? `[auth]
+username = "agent"
+password = "secret-password"
+session_secret = "0123456789abcdef0123456789abcdef"
+`
+    : ""
+}`,
+    );
+  writeConfig(true);
+  vi.stubEnv("AGENT_TEAM_HOST", "0.0.0.0");
+  const authServer = new Server(0, authBase, authBase);
+  onTestFinished(() => authServer.close());
+  const authPort = await authServer.listening;
+  expect((await fetch(`http://127.0.0.1:${authPort}/api/browser-bridge/status`)).status).toBe(401);
+
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  onTestFinished(() => warn.mockRestore());
+  writeConfig(false);
+  await expect
+    .poll(
+      () =>
+        warn.mock.calls.some((args) =>
+          String(args[0]).includes("Ignoring removal of [auth] in config.toml"),
+        ),
+      { timeout: 5000 },
+    )
+    .toBe(true);
+  expect((await fetch(`http://127.0.0.1:${authPort}/api/browser-bridge/status`)).status).toBe(401);
+}, 10000);

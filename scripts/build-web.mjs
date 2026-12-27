@@ -1,10 +1,10 @@
 import { diskSpelling } from "../service/src/storage/path-identity.ts";
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { readUiRelease, uiReleaseDir } from "../service/src/storage/ui-release.ts";
+import { previewId, readUiRelease } from "../service/src/storage/ui-release.ts";
 import { publishProductionUi } from "./ops/deploy.ts";
 
 const root = fs.realpathSync.native(path.resolve(import.meta.dirname, ".."));
@@ -16,15 +16,13 @@ function directory(dir) {
   return dir;
 }
 
-function seal(stage) {
-  const hash = createHash("sha256");
+function validateStage(stage) {
   for (const name of fs.readdirSync(stage, { recursive: true }).sort()) {
     const file = path.join(stage, name);
     const stat = fs.lstatSync(file);
     if (stat.isDirectory()) continue;
     if (!stat.isFile() || path.basename(name) === "replay.jsonl")
       throw new Error("Forbidden output: " + name);
-    hash.update(JSON.stringify([name, stat.size])).update(fs.readFileSync(file));
   }
   const html = fs.readFileSync(path.join(stage, "index.html"), "utf8");
   if (!html.includes("</head>") || !/<script\b[^>]*\bsrc=/.test(html))
@@ -34,7 +32,7 @@ function seal(stage) {
     if (!file.startsWith(stage + path.sep) || !fs.statSync(file).isFile())
       throw new Error("Invalid web entry: " + name);
   }
-  return hash.digest("hex").slice(0, 16);
+  return randomBytes(8).toString("hex");
 }
 
 export function publish(target, build) {
@@ -61,7 +59,7 @@ export function publish(target, build) {
     const temp = stage + ".json";
     try {
       build(stage);
-      const buildId = seal(stage);
+      const buildId = validateStage(stage);
       const publishedAt = Date.now();
       const history = current
         ? [{ buildId: current.buildId, retiredAt: publishedAt }, ...current.previous]
@@ -70,13 +68,9 @@ export function publish(target, build) {
         .filter((item) => item.buildId !== buildId)
         .filter((item, i) => i < 2 || item.retiredAt >= publishedAt - 30 * 60_000);
       const destination = path.join(releases, buildId);
-      if (history.some((item) => item.buildId === buildId) && fs.existsSync(destination)) {
-        uiReleaseDir(target, buildId);
-      } else {
-        // Unreferenced directories may be incomplete after interrupted pruning.
-        fs.rmSync(destination, { recursive: true, force: true });
-        fs.renameSync(stage, destination);
-      }
+      // Unreferenced directories may be incomplete after interrupted pruning.
+      fs.rmSync(destination, { recursive: true, force: true });
+      fs.renameSync(stage, destination);
       fs.writeFileSync(temp, JSON.stringify({ buildId, publishedAt, previous }), { flag: "wx" });
       fs.renameSync(temp, pointer);
       const keep = new Set([buildId, ...previous.map((item) => item.buildId)]);
@@ -123,7 +117,7 @@ if (import.meta.main) {
     if (manifest.yaatPreviewVersion !== 1)
       throw new Error("This worktree lacks compatible preview support. Update its webview first.");
     const id = publish(path.join(worktree, "dist", "webview-preview"), build);
-    const route = createHash("sha256").update(worktree).digest("hex").slice(0, 8);
+    const route = previewId(worktree);
     console.log("Published", id, "at /preview/" + route + "/");
   } else {
     const id = await publishProductionUi(root, (webDir) => publish(webDir, build));

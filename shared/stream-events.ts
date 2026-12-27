@@ -93,6 +93,10 @@ function appendLiveTail(current: string, delta: string, maxChars: number): strin
   if (!delta) return current;
   const combined = current + delta;
   if (combined.length <= maxChars) return combined;
+  return truncateLiveTail(combined, maxChars);
+}
+
+function truncateLiveTail(combined: string, maxChars: number): string {
   let body = combined.slice(-(maxChars - LIVE_TRUNCATED_PREFIX.length));
   // Avoid splitting a UTF-16 surrogate pair at the truncation boundary.
   if (body.length > 0 && body.charCodeAt(0) >= 0xdc00 && body.charCodeAt(0) <= 0xdfff) {
@@ -102,7 +106,27 @@ function appendLiveTail(current: string, delta: string, maxChars: number): strin
 }
 
 export function appendLiveThinking(current: string, delta: string): string {
-  return appendLiveTail(current, delta, LIVE_THINKING_MAX_CHARS);
+  const combined = current + delta;
+  if (combined.length <= LIVE_THINKING_MAX_CHARS) return combined;
+
+  const minCut = combined.length - LIVE_THINKING_MAX_CHARS + LIVE_TRUNCATED_PREFIX.length;
+  const searchEnd = Math.min(minCut + LIVE_THINKING_MAX_CHARS / 4, combined.length - 1);
+  let lineCut = 0;
+  // Prefer intact Markdown blocks and leave headroom without discarding a distant tail.
+  for (let cut = minCut + 1; cut <= searchEnd; cut++) {
+    if (combined[cut - 1] !== "\n") continue;
+    lineCut ||= cut;
+    if (combined[cut - 2] !== "\n" && !(cut >= 4 && combined.startsWith("\r\n\r\n", cut - 4)))
+      continue;
+    let paragraphCut = cut;
+    while (combined[paragraphCut] === "\r" || combined[paragraphCut] === "\n") paragraphCut++;
+    if (paragraphCut === combined.length) break;
+    if (paragraphCut >= minCut + 2) {
+      return `${LIVE_TRUNCATED_PREFIX}\n\n${combined.slice(paragraphCut)}`;
+    }
+  }
+  if (lineCut) return `${LIVE_TRUNCATED_PREFIX}\n${combined.slice(lineCut)}`;
+  return truncateLiveTail(combined, LIVE_THINKING_MAX_CHARS);
 }
 
 export function appendLiveToolOutput(current: string, delta: string): string {

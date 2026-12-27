@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { LIVE_THINKING_MAX_CHARS } from "../../../shared/stream-events";
+import { appendLiveThinking, LIVE_THINKING_MAX_CHARS } from "../../../shared/stream-events";
 import { summarizeMessages } from "../../src/workspace/summary";
 import { LocalHost } from "../../src/session/host";
 import { FakeHost, FakeSession } from "./fakes";
@@ -143,6 +143,47 @@ it("bounds in-flight liveThinking to the latest tail and clears it on block or t
   expect(summarizeMessage(reply).liveThinking).toBeUndefined();
   expect(summarizeMessage(reply).liveThinkingSince).toBeUndefined();
   await ws.dispose();
+});
+
+describe("appendLiveThinking", () => {
+  it.each(["\n", "\r\n"])("keeps whole paragraphs and leaves room for later deltas (%j)", (eol) => {
+    const head = `${"a".repeat(1000)}${eol}discard this too`;
+    const body = `## Kept heading${eol}${eol}*${"b".repeat(LIVE_THINKING_MAX_CHARS - 100)}*`;
+    const truncated = appendLiveThinking(head, `${eol}${eol}\r\n\n${body}`);
+    expect(truncated).toBe(`…\n\n${body}`);
+
+    const next = appendLiveThinking(truncated, `${eol}${eol}Next paragraph`);
+    expect(next).toBe(`${truncated}${eol}${eol}Next paragraph`);
+    expect(appendLiveThinking(next, ".")).toBe(`${next}.`);
+  });
+
+  it("falls back to a single newline when the next paragraph is outside the search window", () => {
+    const body = `${"b".repeat(LIVE_THINKING_MAX_CHARS / 2)}\n\n${"c".repeat(LIVE_THINKING_MAX_CHARS / 2 - 100)}`;
+    expect(appendLiveThinking("a".repeat(1024), `\n${body}`)).toBe(`…\n${body}`);
+  });
+
+  it("drops a leading low surrogate when falling back to a character cut", () => {
+    const body = "b".repeat(LIVE_THINKING_MAX_CHARS - 2);
+    expect(appendLiveThinking("discard me😀", body)).toBe(`…${body}`);
+  });
+
+  it("matches Workspace reconnect summaries after repeated paragraph truncation", async () => {
+    const { ws, emit } = makeWorkspace();
+    await ws.sendMessage("go");
+    const reply = ws.messages.find((m) => m.kind === "agent")!;
+    const body = `## Kept heading\n\n${"c".repeat(LIVE_THINKING_MAX_CHARS - 600)}`;
+    const extension = "d".repeat(256);
+    const last = "\n\nAnother paragraph.";
+    const deltas = ["a".repeat(1024), "\n", `\n${"b".repeat(512)}\n\n${body}`, extension, last];
+    let liveThinking = "";
+    for (const content of deltas) {
+      liveThinking = appendLiveThinking(liveThinking, content);
+      emit({ kind: "thinking_delta", content, startedAt: 5000 });
+      expect(summarizeMessage(reply).liveThinking).toBe(liveThinking);
+    }
+    expect(liveThinking).toBe(`…\n\n${body}${extension}${last}`);
+    await ws.dispose();
+  });
 });
 
 describe("Workspace model switching", () => {

@@ -86,7 +86,7 @@ export interface PanelApi {
   searchHistory(projectId: string, search: HistorySearch): Promise<string>;
   readEntry(
     projectId: string,
-    entry: number,
+    entry: number | string,
     from: number,
     count: number,
     fromChar: number,

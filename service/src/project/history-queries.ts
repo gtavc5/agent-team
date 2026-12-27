@@ -1,3 +1,4 @@
+import { readHistoryPart } from "./history-references";
 import { parseQueryClauses } from "../../../shared/search-query";
 import * as fs from "fs";
 import * as path from "path";
@@ -261,12 +262,29 @@ export function projectQueries(deps: ProjectQueryDeps): QueryTools {
     },
 
     async readEntry(projectId, entry, from, count, fromChar, restrictToProject) {
+      if (typeof entry === "string") {
+        const [session, message, key, ...extra] = entry.split("/");
+        if (!session || !message || !key || extra.length)
+          throw new Error("Invalid history reference");
+        const w = restrictToProject
+          ? await projectAllowedSession(projectId, session)
+          : readable(session);
+        if (!host.loadWorkspace(w)) throw new Error("Session cannot be loaded");
+        const all = readHistoryPart(w, message, key).split("\n");
+        const lines = all.slice(from - 1, from - 1 + count);
+        if (lines.length && fromChar) lines[0] = lines[0].slice(fromChar);
+        return formatEntryPage(
+          { from, lines, lineCount: all.length },
+          `${entry} · historical evidence only`,
+          fromChar,
+        );
+      }
       const e = await host.history.read(entry, from, count, fromChar);
       if (!e) throw new Error(`No entry #${entry}`);
       const w = restrictToProject
         ? await projectAllowedSession(projectId, e.session)
         : readable(e.session);
-      return formatEntryPage(e, w.name, fromChar);
+      return formatEntryPage(e, entryHeader(e, w.name), fromChar);
     },
 
     async readSession(projectId, sessionId, count, around, tools, start, restrictToProject) {
@@ -458,8 +476,12 @@ function entryHeader(e: EntryInfo, name: string | undefined): string {
   return `#${e.entry} · ${e.session} "${name ?? "?"}" · ${new Date(e.ts).toISOString()} · ${entryLabel(e)} · message ${e.message}`;
 }
 
-function formatEntryPage(e: EntryText, name: string, fromChar: number): string {
-  if (e.lines.length === 0) return `#${e.entry} has ${e.lineCount} lines`;
+function formatEntryPage(
+  e: Pick<EntryText, "from" | "lines" | "lineCount">,
+  header: string,
+  fromChar: number,
+): string {
+  if (e.lines.length === 0) return `${header} has ${e.lineCount} lines`;
   const out: string[] = [];
   let size = 0;
   for (const [i, line] of e.lines.entries()) {
@@ -474,7 +496,7 @@ function formatEntryPage(e: EntryText, name: string, fromChar: number): string {
     size += piece.length;
   }
   const last = e.from + out.length - 1;
-  out.unshift(`${entryHeader(e, name)} — lines ${e.from}–${last} of ${e.lineCount}`);
+  out.unshift(`${header} — lines ${e.from}–${last} of ${e.lineCount}`);
   if (last < e.lineCount) out.push(`(more: offset ${last + 1})`);
   return out.join("\n");
 }

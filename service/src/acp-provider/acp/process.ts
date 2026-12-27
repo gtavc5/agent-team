@@ -7,8 +7,11 @@ import { fileURLToPath } from "node:url";
 import { redact } from "../primitives/errors";
 import { applyAcpProxyEnvironment } from "./proxy";
 
-const STDERR_LIMIT = 16 * 1024;
+// Match redact()'s 4 KiB cap so complete-line tail eviction keeps the newest lines
+// instead of finish()/timeout errors slicing them off from the head.
+const STDERR_LIMIT = 4 * 1024;
 const STDERR_LINE_LIMIT = 4 * 1024;
+const OVERLONG_STDERR_LINE = "[truncated overlong stderr line]";
 // Longer than supervisor.mjs's 750 ms agent-tree escalation window.
 const KILL_GRACE_MS = 1_500;
 let nextGeneration = 1;
@@ -117,8 +120,10 @@ export class AntigravityProcess {
   readonly input: ReadableStream<Uint8Array>;
   readonly output: WritableStream<Uint8Array>;
   readonly exited: Promise<ProcessExit>;
-  private stderr = "";
+  private stderrLines: string[] = [];
+  private stderrChars = 0;
   private stderrPartial = "";
+  private stderrLineOverflow = false;
   private readonly stderrLineListeners = new Set<(line: string) => void>();
   private ignoredStdoutNoise = 0;
   private settled = false;
@@ -145,19 +150,18 @@ export class AntigravityProcess {
     this.child = child;
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk: string) => {
-      this.stderr = redact((this.stderr + chunk).slice(-STDERR_LIMIT));
-      const lines = (this.stderrPartial + chunk).split("\n");
-      this.stderrPartial = lines.pop()!.slice(-STDERR_LINE_LIMIT);
-      for (const line of lines) {
-        const safe = redact(line.slice(-STDERR_LINE_LIMIT));
-        for (const listener of this.stderrLineListeners) listener(safe);
-      }
+      this.ingestStderr(chunk);
+    });
+    // Only flush a partial line once stderr reaches EOF; Node can emit "exit"
+    // while the rest of a split secret is still buffered in the pipe.
+    child.stderr.once("end", () => {
+      this.flushPendingStderr();
     });
     child.once("error", (cause) => {
       this.finish(resolveExit, null, null, `spawn failed: ${cause.message}`);
     });
     child.once("exit", (code, signal) => {
-      this.finish(resolveExit, code, signal, this.stderr);
+      this.finish(resolveExit, code, signal, this.stderrTail);
     });
 
     this.input = Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>;
@@ -169,7 +173,14 @@ export class AntigravityProcess {
   }
 
   get stderrTail(): string {
-    return this.stderr;
+    if (!this.stderrLineOverflow) return this.stderrLines.join("\n");
+    const lines = [...this.stderrLines, OVERLONG_STDERR_LINE];
+    let chars =
+      this.stderrChars + (this.stderrLines.length > 0 ? 1 : 0) + OVERLONG_STDERR_LINE.length;
+    while (lines.length > 1 && chars > STDERR_LIMIT) {
+      chars -= lines.shift()!.length + 1;
+    }
+    return lines.join("\n");
   }
 
   /** Complete, redacted and length-bounded stderr lines as they arrive. */
@@ -225,6 +236,60 @@ export class AntigravityProcess {
       else this.child.kill(signal);
     } catch {
       // ESRCH means the process tree is already gone.
+    }
+  }
+
+  private ingestStderr(chunk: string): void {
+    let offset = 0;
+    while (offset < chunk.length) {
+      const newline = chunk.indexOf("\n", offset);
+      if (newline === -1) {
+        this.bufferStderrPart(chunk.slice(offset));
+        return;
+      }
+      this.bufferStderrPart(chunk.slice(offset, newline));
+      this.commitStderrLine();
+      offset = newline + 1;
+    }
+  }
+
+  private bufferStderrPart(part: string): void {
+    if (!part || this.stderrLineOverflow) return;
+    if (this.stderrPartial.length + part.length > STDERR_LINE_LIMIT) {
+      this.stderrPartial = "";
+      this.stderrLineOverflow = true;
+      return;
+    }
+    this.stderrPartial += part;
+  }
+
+  private commitStderrLine(): void {
+    const safe = this.takePendingStderrLine();
+    this.appendStderrTail(safe);
+    for (const listener of this.stderrLineListeners) listener(safe);
+  }
+
+  private flushPendingStderr(): void {
+    if (!this.stderrLineOverflow && this.stderrPartial.length === 0) return;
+    this.appendStderrTail(this.takePendingStderrLine());
+  }
+
+  private takePendingStderrLine(): string {
+    if (this.stderrLineOverflow) {
+      this.stderrLineOverflow = false;
+      return OVERLONG_STDERR_LINE;
+    }
+    const line = this.stderrPartial;
+    this.stderrPartial = "";
+    return redact(line.endsWith("\r") ? line.slice(0, -1) : line);
+  }
+
+  private appendStderrTail(line: string): void {
+    this.stderrLines.push(line);
+    this.stderrChars += line.length + (this.stderrLines.length > 1 ? 1 : 0);
+    while (this.stderrLines.length > 1 && this.stderrChars > STDERR_LIMIT) {
+      const dropped = this.stderrLines.shift()!;
+      this.stderrChars -= dropped.length + 1;
     }
   }
 

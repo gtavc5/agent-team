@@ -25,11 +25,6 @@ export interface BrowserBridgeDiagnosticsSummary {
 const MAX_PROBE_BODY_BYTES = 16 * 1024;
 const DEFAULT_PROBE_TIMEOUT_MS = 2_500;
 
-function sanitizeEndpoint(raw: string): string {
-  const url = new URL(raw);
-  return `${url.protocol}//${url.host}${url.pathname}`;
-}
-
 function shellArg(value: string): string {
   if (/^[A-Za-z0-9._/@:+-]+$/.test(value)) return value;
   return `'${value.replaceAll("'", `'\\''`)}'`;
@@ -43,23 +38,12 @@ function safeHostname(raw: string | undefined): string | undefined {
   return trimmed;
 }
 
-function sanitizeBindError(error: unknown, port: number): BrowserBridgeBindError {
+function formatBindError(error: unknown, port: number): BrowserBridgeBindError {
   const code = (error as NodeJS.ErrnoException | undefined)?.code;
-  switch (code) {
-    case "EADDRINUSE":
-      return { code, message: `Port ${port} is already in use on 127.0.0.1` };
-    case "EACCES":
-      return { code, message: `Permission denied binding port ${port} on 127.0.0.1` };
-    case "EADDRNOTAVAIL":
-      return { code, message: `Loopback address 127.0.0.1:${port} is unavailable` };
-    default: {
-      const raw = error instanceof Error ? error.message.split(/\r?\n/, 1)[0].trim() : "";
-      return {
-        ...(code && { code }),
-        message: raw ? raw.slice(0, 160) : `Failed to bind port ${port} on 127.0.0.1`,
-      };
-    }
-  }
+  return {
+    ...(code && { code }),
+    message: `Failed to bind port ${port} on 127.0.0.1`,
+  };
 }
 
 function resolveBridgeScriptPath(repoDir?: string): string | null {
@@ -78,8 +62,21 @@ function resolveBridgeScriptPath(repoDir?: string): string | null {
   return null;
 }
 
-export function scriptFilename(source: string) {
-  return `yaat-browser-bridge-${createHash("sha256").update(source).digest("hex").slice(0, 8)}.mjs`;
+let cachedScript: { path: string; size: number; mtimeMs: number; filename: string } | undefined;
+
+function scriptFilename(scriptPath: string): string {
+  const stat = fs.statSync(scriptPath);
+  if (
+    cachedScript?.path === scriptPath &&
+    cachedScript.size === stat.size &&
+    cachedScript.mtimeMs === stat.mtimeMs
+  ) {
+    return cachedScript.filename;
+  }
+  const hash = createHash("sha256").update(fs.readFileSync(scriptPath)).digest("hex").slice(0, 8);
+  const filename = `yaat-browser-bridge-${hash}.mjs`;
+  cachedScript = { path: scriptPath, size: stat.size, mtimeMs: stat.mtimeMs, filename };
+  return filename;
 }
 
 function buildConnectCommand(config: BrowserConfig, filename: string) {
@@ -230,7 +227,7 @@ export class BrowserBridgeController {
       this.handle = await startBrowserBridge(this.config, () => this.status());
       this.bindError = undefined;
     } catch (error) {
-      this.bindError = sanitizeBindError(error, this.config.port);
+      this.bindError = formatBindError(error, this.config.port);
       console.warn(
         `[browser] bridge unavailable on port ${this.config.port}: ${this.bindError.code ?? "startup failed"}`,
       );
@@ -243,8 +240,13 @@ export class BrowserBridgeController {
     if (active) await active.close();
   }
 
-  scriptFile(): string | null {
+  private scriptFile(): string | null {
     return resolveBridgeScriptPath(this.repoDir);
+  }
+
+  scriptDownload(): { file: string; filename: string } | null {
+    const file = this.scriptFile();
+    return file ? { file, filename: scriptFilename(file) } : null;
   }
 
   // Env injected into Pi/Codex sessions at spawn time. Never exposes tokens.
@@ -281,11 +283,11 @@ export class BrowserBridgeController {
 
   async status(): Promise<BrowserBridgeStatus> {
     const checkedAt = new Date().toISOString();
-    const scriptFile = this.scriptFile();
-    const download = scriptFile
+    const script = this.scriptDownload();
+    const download = script
       ? {
           scriptPath: "api/browser-bridge/script",
-          scriptFilename: scriptFilename(fs.readFileSync(scriptFile, "utf8")),
+          scriptFilename: script.filename,
         }
       : {};
     const tabs = { state: "unavailable" } as const;
@@ -310,7 +312,7 @@ export class BrowserBridgeController {
       transport,
       ...(this.config.socket
         ? { socket: this.config.socket }
-        : { endpoint: sanitizeEndpoint(this.config.http_endpoint!) }),
+        : { endpoint: `${new URL(this.config.http_endpoint!).origin}/` }),
       ...(download.scriptFilename && {
         connectCommand: buildConnectCommand(this.config, download.scriptFilename),
       }),

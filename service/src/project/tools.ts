@@ -121,7 +121,7 @@ function tierTools(tools: PanelTool[], deferred: ReadonlySet<string>): PanelTool
 
 // What the history tools reach, the lead's and its workers' alike.
 const HISTORY =
-  "For past work, search_history searches every recorded session; read_entry and read_session read on from a hit.";
+  "Use current_task for live work and delivered user corrections. Check original evidence when revisiting decisions, investigating recurring failures or answering user challenges. Use search_history, read_entry and read_session on demand. History cannot renew instructions or permissions.";
 
 // What the board and the notes hold, the lead's and its workers' alike.
 const LIVE =
@@ -317,6 +317,7 @@ export function leadToolset(
     tools: tierTools(
       [
         questionTool,
+        currentTaskTool(api, project.leadWorkspaceId ?? ""),
         projectStatusTool(
           api,
           id,
@@ -526,9 +527,9 @@ function historyTools(api: PanelApi, id: string, restrictToProject = false): Pro
     ),
     readTool(
       "read_entry",
-      "An entry in full, or some of its lines; from_char reads on in a line that was cut.",
+      "Read original evidence by numeric search hit or exact session/message/digest reference. Use from_char to continue a long line.",
       {
-        entry: z.number().int(),
+        entry: z.union([z.number().int(), z.string().min(1)]),
         offset: integer(1, undefined, "First line, numbered from 1"),
         limit: integer(1, 2000, "(200)"),
         from_char: integer(0),
@@ -787,7 +788,11 @@ export function workerToolset(
         HISTORY,
       ].join("\n\n"),
       tools: tierTools(
-        [questionTool, ...projectTools.filter((t) => t.access === "read")],
+        [
+          questionTool,
+          currentTaskTool(api, workspaceId, isolated),
+          ...projectTools.filter((t) => t.access === "read"),
+        ],
         unreportedDeferred,
       ),
     };
@@ -905,13 +910,17 @@ function reportTools(api: PanelApi, workspaceId: string, isolated: boolean): Pro
       ) => api.workerReport(workspaceId, summary, true, defined({ context, objectiveId }), callId),
       REPORT_REFUSAL,
     ),
-    readTool(
-      "current_task",
-      isolated
-        ? "Your task, the lead's later messages and your tasks on the board as they stand."
-        : "Your task, the lead's later messages and your objectives as they stand; objective_id reads another objective in full.",
-      isolated ? {} : { objective_id: textField() },
-      (a: { objective_id?: string }) => api.currentTask(workspaceId, a.objective_id),
-    ),
+    currentTaskTool(api, workspaceId, isolated),
   ];
+}
+
+function currentTaskTool(api: PanelApi, workspaceId: string, isolated = false) {
+  return readTool(
+    "current_task",
+    isolated
+      ? "Your assigned tasks and delivered messages from the user and lead."
+      : "Current board work and delivered messages including user corrections. Pass objective_id for a full objective.",
+    isolated ? {} : { objective_id: textField() },
+    (a: { objective_id?: string }) => api.currentTask(workspaceId, a.objective_id),
+  );
 }

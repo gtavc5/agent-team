@@ -1,7 +1,7 @@
 import { act, fireEvent, render } from "@testing-library/react";
 import type {} from "@vitest/browser-playwright";
 import { afterEach, expect, it, vi } from "vitest";
-import { page, userEvent } from "vitest/browser";
+import { cdp, page, userEvent } from "vitest/browser";
 import journey from "../../../service/tests/corpus/anon-journey.jsonl?raw";
 import { readTracePage } from "../../../shared/subagent-trace";
 import { EventItem } from "../../src/chat/messages";
@@ -473,6 +473,110 @@ it("keeps the folded demo reply stable through thought, tool and settlement", as
 
 const traceRows = (length: number) =>
   Array.from({ length }, (_, i) => ({ kind: "thinking", content: `Trace row ${i}.` }));
+
+it("fades a large StepBox open and collapses immediately at either reading anchor", async () => {
+  const { scroll, historyPage } = await boot(1280, "light");
+  const events = traceRows(12).map((ev) => ({
+    ...ev,
+    content: `${ev.content}\n\n${"A paragraph of settled reasoning.\n\n".repeat(5)}`,
+  }));
+  historyPage(chat.id, [
+    ...history(12),
+    prompt(12, {
+      events,
+      content: "",
+      status: "streaming",
+      liveThinkingSince: Date.now(),
+      liveThinking: "Still thinking",
+    }),
+  ]);
+  await bottom(scroll);
+  const group = get("#msg-m12 .step-group");
+  const toggle = get<HTMLButtonElement>(".trace-header-toggle", group);
+  const headerTop = () => get(".step-header", group).getBoundingClientRect().top;
+  const foldBody = () => get(".chat-fold-body", group);
+  const expand = async () => {
+    const anchor = headerTop();
+    fireEvent.click(toggle);
+    const clip = foldBody();
+    expect(clip.dataset.folding).toBe("fade");
+    expect(getComputedStyle(clip).display).toBe("flow-root");
+    expect(getComputedStyle(clip).gridTemplateRows).toBe("none");
+    const keyframes = (clip.getAnimations()[0].effect as KeyframeEffect).getKeyframes();
+    expect(keyframes.map(({ opacity }) => opacity)).toEqual(["0", "1"]);
+    await expect.poll(() => clip.dataset.folding).toBeUndefined();
+    expect(Math.abs(headerTop() - anchor)).toBeLessThanOrEqual(2);
+    return clip;
+  };
+  const clip = await expand();
+  const settled = clip.querySelectorAll(".event:not(.live-thinking)");
+  expect(settled).toHaveLength(12);
+  expect([...settled].every((el) => getComputedStyle(el).contentVisibility === "auto")).toBe(true);
+  expect(getComputedStyle(get(".live-thinking", clip)).contentVisibility).toBe("visible");
+
+  const topAnchor = headerTop();
+  fireEvent.click(toggle);
+  expect(foldBody()).toBeNull();
+  await nextPaint();
+  expect(Math.abs(headerTop() - topAnchor)).toBeLessThanOrEqual(2);
+
+  await expand();
+  await scrollAndPaint(scroll, scroll.scrollHeight);
+  const footer = get(".trace-collapse", group);
+  footer.focus({ preventScroll: true });
+  const groupBottom = () => group.getBoundingClientRect().bottom;
+  const bottomAnchor = groupBottom();
+  await enter();
+  expect(foldBody()).toBeNull();
+  expect(document.activeElement).toBe(toggle);
+  await nextPaint();
+  expect(Math.abs(groupBottom() - bottomAnchor)).toBeLessThanOrEqual(2);
+});
+
+it("measures a small StepBox with all rows visible during its geometric slide", async () => {
+  const { historyPage } = await boot(1280, "light");
+  historyPage(chat.id, [
+    prompt(1, { events: [{ kind: "thinking", content: "a".repeat(23_999) }] }),
+    prompt(2, { events: [{ kind: "thinking", content: "b".repeat(24_000) }] }),
+  ]);
+  const small = get("#msg-m1 .step-group");
+  fireEvent.click(get(".trace-header-toggle", small));
+  const smallClip = get(".chat-fold-body", small);
+  const event = get(".event", smallClip);
+  expect(smallClip.dataset.folding).toBe("slide");
+  expect(getComputedStyle(smallClip).display).toBe("grid");
+  expect(getComputedStyle(event).contentVisibility).toBe("visible");
+  await expect.poll(() => smallClip.dataset.folding).toBeUndefined();
+  expect(getComputedStyle(event).contentVisibility).toBe("auto");
+
+  fireEvent.click(get(".trace-header-toggle", small));
+  await expect.poll(() => get(".chat-fold-body", small)).toBeNull();
+  const huge = get("#msg-m2 .step-group");
+  fireEvent.click(get(".trace-header-toggle", huge));
+  const hugeClip = get(".chat-fold-body", huge);
+  expect(hugeClip.dataset.folding).toBe("fade");
+  expect(getComputedStyle(hugeClip).display).toBe("flow-root");
+  await expect.poll(() => hugeClip.dataset.folding).toBeUndefined();
+});
+
+it("opens a large StepBox without animation under reduced motion", async () => {
+  const browser = cdp();
+  await browser.send("Emulation.setEmulatedMedia", {
+    features: [{ name: "prefers-reduced-motion", value: "reduce" }],
+  });
+  try {
+    const { historyPage } = await boot(1280, "light");
+    historyPage(chat.id, [prompt(1, { events: traceRows(12) })]);
+    const group = get("#msg-m1 .step-group");
+    fireEvent.click(get(".trace-header-toggle", group));
+    const clip = get(".chat-fold-body", group);
+    expect(clip.querySelectorAll(".event")).toHaveLength(12);
+    expect(clip.getAnimations({ subtree: true })).toHaveLength(0);
+    expect(clip.dataset.folding).toBeUndefined();
+  } finally {
+    await browser.send("Emulation.setEmulatedMedia", { features: [] });
+  }
+});
 
 const traceTask = (taskId: string, events: StreamEvent[]) => ({
   kind: "subagent_start",

@@ -11,15 +11,8 @@ import { ACP_PREPARE_STEP } from "../../src/acp-provider/primitives/constants";
 import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
 import type { SessionEventMeta } from "../../src/session/handle";
 import { PiRpcResponseError } from "../../src/session/pi-rpc";
-import { GeminiPoolRouter } from "../../src/quota/gemini-pools";
-import { replayNeedsCompaction } from "../../src/session/pi-replay-context";
 import { PiSession } from "../../src/session/pi";
-import { readLifecycle } from "../../src/session/lifecycle";
-import {
-  createPiBranchedSession,
-  entriesStrict,
-  validatePiLeafChain,
-} from "../../src/session/pi-storage";
+import { createPiBranchedSession, entriesStrict } from "../../src/session/pi-storage";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import type { SessionConfig, SessionState, StreamEvent } from "../../src/session/types";
 
@@ -465,36 +458,6 @@ describe("Pi boundary steering", { tags: ["fast"] }, () => {
     expect(requests(h.client.wire, "steer")).toHaveLength(0);
   });
 
-  it.each([false, true])(
-    "withholds the steer cycle during compaction (retry=%s)",
-    async (retry) => {
-      const h = await setup();
-      const changed = vi.fn();
-      h.session.on("steer_turn_changed", changed);
-      const before = h.session.steerTurnId;
-      expect(before).toEqual(expect.any(String));
-      if (retry) {
-        h.client.event(piFrame("agent_end"));
-        expect(h.session.steerTurnId).toBeNull();
-      }
-      h.client.event(piFrame("compaction_start"));
-      expect(h.session.steerTurnId).toBeNull();
-      await h.boundary();
-      expect(h.claim).not.toHaveBeenCalled();
-      h.client.event(piFrame("compaction_end"));
-      expect(h.session.steerTurnId).toBe(retry ? null : before);
-      if (retry) h.client.event(piFrame("agent_start"));
-      const after = h.session.steerTurnId;
-      if (retry) {
-        expect(after).toEqual(expect.any(String));
-        expect(after).not.toBe(before);
-        h.client.event(piFrame("agent_end"));
-        h.client.event(piFrame("agent_settled"));
-      }
-      expect(changed.mock.calls).toEqual(retry ? [[null], [after], [null]] : [[null], [before]]);
-    },
-  );
-
   it.each([
     ["bundled-default", true, false, undefined],
     ["excluded-package", false, true, undefined],
@@ -740,11 +703,8 @@ describe("PiSession ACP readiness", () => {
       });
       const onBeforeWrite = vi.fn();
       expect(await h.session.send("hello", { onBeforeWrite })).toEqual(rejected);
-      expect(await h.session.send("/compact", { onBeforeWrite })).toEqual(rejected);
       expect(onBeforeWrite).not.toHaveBeenCalled();
-      expect(h.clients[0].wire.some(({ type }) => type === "prompt" || type === "compact")).toBe(
-        false,
-      );
+      expect(h.clients[0].wire.some(({ type }) => type === "prompt")).toBe(false);
 
       installAgyStub(env.YAAT_AGY_BIN);
       expect(await h.session.send("hello", { onBeforeWrite })).toEqual({ disposition: "started" });
@@ -799,93 +759,6 @@ describe("PiSession ACP readiness", () => {
 });
 
 describe("PiSession dispatch and stream state", () => {
-  it.each([false, true])(
-    "settles manual compaction without prompting (empty=%s)",
-    async (empty) => {
-      const h = harness({ state: empty ? undefined : confirmed });
-      const { ws, agent, registry } = workspaceWithPi(h);
-      const events: StreamEvent[] = [];
-      h.session.on("event", (e: StreamEvent) => events.push(e));
-      const sending = empty
-        ? h.session.send("/compact")
-        : ws.sendMessage("/compact Keep\ndecisions", agent.id);
-      const request = await waitForWrite(h, "compact");
-      const client = h.clients[0];
-      if (empty) {
-        const tape = fs.readFileSync(
-          path.join(__dirname, "fixtures/pi-compact-empty.jsonl"),
-          "utf8",
-        );
-        for (const line of tape.trim().split("\n")) {
-          const frame = JSON.parse(line) as Frame;
-          client.event(frame.id ? { ...frame, id: request.id } : frame);
-        }
-        await expect(sending).resolves.toEqual({ disposition: "handled" });
-        expect(events.find((e) => e.kind === "error")?.content).toContain("Nothing to compact");
-      } else {
-        expect(request.customInstructions).toBe("Keep\ndecisions");
-        const result = {
-          summary: "S",
-          firstKeptEntryId: "kept",
-          tokensBefore: 1234,
-          estimatedTokensAfter: 17,
-        };
-        client.event({ type: "compaction_start", reason: "manual" });
-        client.event({ type: "compaction_end", reason: "manual", result });
-        client.respond(request, result);
-        await sending;
-        const expected = { tokens: 17, window: 100, estimated: true };
-        expect(workspaceContext(ws)).toEqual(expected);
-        expect(workspaceContext(Workspace.fromState(ws.getState(), registry))).toEqual(expected);
-      }
-      expect(promptTexts(client.wire)).toEqual([]);
-      expect(h.session.isRunning).toBe(false);
-    },
-  );
-
-  it("pairs recorded compaction timing with the newly appended Pi entry", async () => {
-    const dataDir = temp();
-    const h = harness({ state: confirmed, config: { dataDir } });
-    await h.session.ensureStarted();
-    const start = piFrame("compaction_start");
-    const end = piFrame("compaction_end");
-    const clock = vi.spyOn(Date, "now");
-    try {
-      clock.mockReturnValue(1000);
-      h.emit(start);
-      expect(readLifecycle(dataDir, "workspace")).toEqual([]);
-      fs.appendFileSync(
-        h.state!.sessionFile!,
-        JSON.stringify({
-          ...(end.result as Record<string, unknown>),
-          type: "compaction",
-          id: "actual-compact",
-          parentId: "one",
-          timestamp: new Date(1350).toISOString(),
-        }) + "\n",
-      );
-      clock.mockReturnValue(1350);
-      h.emit(end);
-      expect(readLifecycle(dataDir, "workspace")).toEqual([
-        expect.objectContaining({
-          kind: "compaction",
-          marker: "compaction",
-          source: "pi",
-          sessionId: "saved",
-          piCompactionEntryId: "actual-compact",
-          at: 1350,
-          durationMs: 350,
-        }),
-      ]);
-      clock.mockReturnValue(2000);
-      h.emit(start);
-      h.emit({ ...end, aborted: true });
-      expect(readLifecycle(dataDir, "workspace")).toHaveLength(1);
-    } finally {
-      clock.mockRestore();
-    }
-  });
-
   it("keeps missing terminal context unknown when earlier Pi stats arrive late", async () => {
     const h = harness();
     const { ws, registry, agent } = workspaceWithPi(h);
@@ -940,7 +813,11 @@ describe("PiSession dispatch and stream state", () => {
     expect(requests(client.wire, "set_model")).toMatchObject([
       { provider: target.provider, modelId: target.id },
     ]);
-    client.respond(compact);
+    const tape = fs.readFileSync(path.join(__dirname, "fixtures/pi-compact-empty.jsonl"), "utf8");
+    for (const line of tape.trim().split("\n")) {
+      const frame = JSON.parse(line) as Frame;
+      client.event(frame.id ? { ...frame, id: compact.id } : frame);
+    }
     await expect(sending).resolves.toEqual({ disposition: "handled" });
     await ws.sendMessage("/model mock/test", agent.id);
     expect(ws.getInfo().agents[0].model).toBe(id);
@@ -1619,7 +1496,6 @@ describe("aside fork Pi session anchoring", () => {
   const A = { role: "assistant", content: [{ type: "text", text: "answer" }] };
   const U1 = sessionMessage("u1", null, U);
   const A1 = sessionMessage("a1", "u1", A);
-  const U2 = sessionMessage("u2", "c1", U);
   const E = (type: string, id: string, parentId: string, extra: object = {}) => ({
     type,
     id,
@@ -1685,24 +1561,6 @@ describe("aside fork Pi session anchoring", () => {
     client.event(piFrame("agent_start"));
     finishRecordedAssistant(client.event);
     expect(h.done).toHaveBeenCalledOnce();
-  });
-  it("compaction firstKeptEntryId must be itself or an ancestor on the chain", () => {
-    const dir = temp();
-    for (const firstKeptEntryId of ["a1", "c1"]) {
-      const file = path.join(dir, `${firstKeptEntryId}-compaction.jsonl`);
-      const sessionId = `${firstKeptEntryId}-session`;
-      const compaction = E("compaction", "c1", "a1", { firstKeptEntryId });
-      writeSession(file, sessionId, dir, [U1, A1, compaction, U2]);
-      const branched = branchTo(dir, file, sessionId, "u2", `${firstKeptEntryId}-out`);
-      expect(entriesStrict(branched, dir).at(-1)?.id).toBe("u2");
-    }
-    const file = path.join(dir, "dangling-compaction.jsonl");
-    const dangling = E("compaction", "c1", "a1", { firstKeptEntryId: "missing" });
-    writeSession(file, "dangling-session", dir, [U1, A1, dangling, U2]);
-    expect(() =>
-      validatePiLeafChain(entriesStrict({ file, id: "dangling-session" }, dir), "u2"),
-    ).toThrow("firstKeptEntryId");
-    expect(() => branchTo(dir, file, "dangling-session", "u2", "out")).toThrow("firstKeptEntryId");
   });
   it("branching accepts context_edit replacements and Pi builds the branched context", () => {
     const cases: Array<[unknown, unknown]> = [
@@ -1933,189 +1791,6 @@ describe("PiSession.setRoutedModel", () => {
     expect(h.session.getState().config.model).toBeUndefined();
     expect(client.wire.find(({ type }) => type === "prompt")).toBeUndefined();
   });
-});
-
-describe("cross-provider Pi replay", () => {
-  const target = {
-    ...ultra,
-    name: ultra.id,
-    api: "google-interactions" as const,
-    baseUrl: "https://example.invalid",
-    reasoning: false,
-    input: ["text" as const],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 1_048_576,
-    maxTokens: 1_048_576,
-  };
-  it("dispatches safely after manual selection", { tags: ["fast"] }, () => replay("manual"));
-  it.each([
-    "routed",
-    "cold",
-    "normal",
-    "same provider",
-    "smaller window",
-    "cancelled",
-    "stopped",
-    "oversized retained tail",
-    "mistral replay",
-  ])("dispatches safely after %s selection", replay);
-
-  async function replay(scenario: string) {
-    const selected =
-      scenario === "mistral replay" ? { ...target, api: "mistral-conversations" as const } : target;
-    const previous =
-      scenario === "same provider"
-        ? selected
-        : scenario === "smaller window"
-          ? { ...target, id: "larger", contextWindow: target.contextWindow * 2 }
-          : { ...target, ...acp };
-    const source = scenario === "cold" ? target : previous;
-    const check = (request: { target: string }, file: string) =>
-      replayNeedsCompaction(
-        selected,
-        SessionManager.open(file),
-        { find: () => previous },
-        request.target,
-      );
-    const h = harness({
-      startupModel: source,
-      models: [selected, previous],
-      retire: {},
-      replayCheck: check,
-      state(config) {
-        const state = confirmed({ ...config, model: model(source) });
-        const historical = assistantEnd([{ type: "text", text: "previous answer" }], "stop", {
-          provider: previous.provider,
-          model: previous.id,
-        });
-        const block = '诊断日志：{"status":200,"message":"finished"}\n';
-        const history = Array.from({ length: scenario === "normal" ? 34 : 63 }, (_, index) =>
-          sessionMessage(`old-${index}`, index ? `old-${index - 1}` : null, {
-            role: "user",
-            content: block.repeat(1000),
-          }),
-        );
-        writeSession(state.sessionFile!, state.sessionId!, config.cwd, [
-          ...history,
-          sessionMessage("answer", history.at(-1)!.id, {
-            ...historical.message,
-            usage: { totalTokens: 207_592 },
-          }),
-          sessionMessage("kept", "answer", {
-            role: "user",
-            content: block.repeat(scenario === "oversized retained tail" ? 63_000 : 2100),
-          }),
-        ]);
-        return state;
-      },
-    });
-
-    const routed = scenario === "routed";
-    const geminiPools = routed
-      ? new GeminiPoolRouter({
-          priority: () => ["google-ai-ultra", "antigravity-acp"],
-          acpReady: () => true,
-          acpRows: () => [],
-          changed: () => {},
-        })
-      : undefined;
-    geminiPools?.setModels([acp, ultra].map((physical) => ({ id: model(physical) })));
-    const { ws, agent } = workspaceWithPi(h, { geminiPools }, model(source));
-    const accepted = vi.fn();
-    h.session.on("user_message_accepted", accepted);
-    if (scenario !== "cold") await h.session.ensureStarted();
-    if (scenario !== "cold" && scenario !== "same provider" && !routed) {
-      await ws.sendMessage(`/model ${model(target)}`, agent.id);
-      expect(ws.getInfo().agents[0].model).toBe(model(target));
-    }
-    const sending = ws.sendMessage("One user prompt", agent.id);
-
-    if (scenario !== "normal" && scenario !== "same provider") {
-      const compact = await waitForWrite(h, "compact");
-      const client = h.clients[0];
-      client.event({ ...piFrame("compaction_start"), reason: "manual" });
-      expect(ws.getMessages().flatMap((msg) => msg.events ?? [])).toContainEqual(
-        expect.objectContaining({
-          kind: "compact",
-          content: expect.stringContaining("Compacting context") as unknown,
-        }),
-      );
-      expect(promptTexts(client.wire)).toEqual([]);
-      expect(ws.getMessages().find((msg) => msg.content === "One user prompt")?.status).toBe(
-        "starting",
-      );
-      expect(accepted).not.toHaveBeenCalled();
-      expect(h.done).not.toHaveBeenCalled();
-
-      if (scenario === "cancelled" || scenario === "stopped") {
-        if (scenario === "cancelled") {
-          client.event({
-            ...piFrame("compaction_end"),
-            reason: "manual",
-            aborted: true,
-            result: undefined,
-          });
-          client.respond(compact, undefined, false);
-        } else await ws.interruptAgent(agent.id);
-        await sending;
-        expect(promptTexts(client.wire)).toEqual([]);
-        expect(accepted).not.toHaveBeenCalled();
-        expect(ws.getMessages().find((msg) => msg.content === "One user prompt")?.status).toBe(
-          "error",
-        );
-        expect(fs.readFileSync(client.sessionFile, "utf8")).not.toContain('"type":"compaction"');
-        expect(h.session.isRunning).toBe(false);
-        return;
-      }
-
-      const result = {
-        summary: "Kept history",
-        firstKeptEntryId: "kept",
-        tokensBefore: 1_180_000,
-        estimatedTokensAfter: 23,
-      };
-      fs.appendFileSync(
-        client.sessionFile,
-        JSON.stringify({
-          id: "checkpoint",
-          parentId: "kept",
-          type: "compaction",
-          timestamp: new Date().toISOString(),
-          ...result,
-        }) + "\n",
-      );
-      client.event({ ...piFrame("compaction_end"), reason: "manual", result });
-      expect(promptTexts(client.wire)).toEqual([]);
-      client.respond(compact, result);
-    }
-
-    await sending;
-    const client = h.clients[0];
-    if (scenario === "oversized retained tail") {
-      expect(ws.getMessages().find((msg) => msg.content === "One user prompt")?.status).toBe(
-        "error",
-      );
-      for (const cold of [false, true]) {
-        if (cold) await h.session.retireIdleProcess(new AbortController().signal);
-        await expect(h.session.send("Retry the input")).resolves.toMatchObject({
-          disposition: "rejected",
-          error: expect.stringContaining("retained Pi context exceeds") as unknown,
-        });
-      }
-      expect(h.clients.flatMap(({ wire }) => promptTexts(wire))).toEqual([]);
-      expect(h.clients.flatMap(({ wire }) => requests(wire, "compact"))).toHaveLength(1);
-      return;
-    }
-    expect(promptTexts(client.wire)).toEqual(["One user prompt"]);
-    if (scenario === "normal" || scenario === "same provider")
-      expect(requests(client.wire, "compact")).toEqual([]);
-    client.event(piFrame("agent_start"));
-    client.event(capturedUserEnd("One user prompt"));
-    finishRecordedAssistant(client.event);
-    expect(accepted).toHaveBeenCalledOnce();
-    expect(h.session.isRunning).toBe(false);
-    expect(ws.getMessages().find((msg) => msg.content === "One user prompt")?.status).toBe("done");
-  }
 });
 
 it("resolves legacy effort-qualified ACP model IDs to canonical models while preserving effort intent", async () => {

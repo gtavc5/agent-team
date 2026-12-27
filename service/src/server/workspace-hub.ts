@@ -1,4 +1,5 @@
 import { readIndexedStates } from "../workspace/state";
+import { genId } from "../storage/id";
 import { messageProse } from "../../../shared/reply-workflow";
 import * as path from "path";
 import {
@@ -844,8 +845,4 @@ function stripLeadingAsideMentions(raw: string, aside: Workspace): string | unde
     offset = end + (raw.slice(end).match(/^[.,，。：:;；!?！？]+/)?.[0].length ?? 0);
   }
   return clipAsidePreview(raw.slice(offset), 200) || undefined;
-}
-
-function genId(prefix: string): string {
-  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }

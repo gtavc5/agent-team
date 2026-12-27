@@ -12,6 +12,7 @@ import { PanelBridge } from "./panel-bridge";
 import { PiSession } from "./pi";
 
 import type { UsageRecorder } from "./usage-observation";
+import { genId } from "../storage/id";
 
 import type { HostInfo } from "../../../shared/workspace-types";
 export type { HostInfo };
@@ -174,7 +175,7 @@ export class LocalHost implements Host {
 
   async discoverPiModels(config: SessionConfig): Promise<PiAvailableModel[]> {
     if (this.closing) return [];
-    const agentId = `model-catalog-${Math.random().toString(36).slice(2)}`;
+    const agentId = genId("model-catalog");
     const session = new PiSession(
       { ...config, agentId },
       { catalogOnly: true, ...this.piOptions() },

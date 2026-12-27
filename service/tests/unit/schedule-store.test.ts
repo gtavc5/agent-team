@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
@@ -163,4 +163,33 @@ test("rejects invalid deadlines and blank text without creating a schedule", () 
   expect(() => create(101, { text: "  " })).toThrow("text is required");
   expect(store.list("ws")).toEqual([]);
   expect(wake).not.toHaveBeenCalled();
+});
+
+test("derives triggerId from id on create and preserves legacy stored triggerId values", () => {
+  const created = create(150);
+  expect(created.triggerId).toBe(`schedule-${created.id}`);
+
+  const layout = yaatLayout(root);
+  mkdirSync(layout.stateDir, { recursive: true });
+  const legacy: ScheduledMessage = {
+    id: "legacy-id",
+    triggerId: "schedule-independent-uuid",
+    workspaceId: "ws",
+    text: "legacy wake",
+    trigger: { kind: "once", runAt: 120 },
+    createdBy: "user",
+    createdAt: 100,
+    status: "scheduled",
+  };
+  writeFileSync(layout.schedulesFile, JSON.stringify({ version: 1, entries: [legacy] }));
+  open();
+  now = 120;
+  expect(store.claim("ws", "agent", "agent")).toMatchObject({
+    id: "legacy-id",
+    triggerId: "schedule-independent-uuid",
+    messageId: "schedule-independent-uuid",
+    status: "dispatching",
+  });
+  expect(store.markDispatched("ws", "schedule-independent-uuid")?.status).toBe("dispatched");
+  expect(store.complete("ws", "schedule-independent-uuid")?.turnCompletedAt).toBe(120);
 });

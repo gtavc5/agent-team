@@ -238,7 +238,7 @@ it("reports browser bridge config in doctor without leaking token and warns on b
     configured: true,
     configuredPort: 9223,
     transport: "tcp",
-    bindError: { code: "EADDRINUSE", message: "Port 9223 is already in use on 127.0.0.1" },
+    bindError: { code: "EADDRINUSE", message: "Failed to bind port 9223 on 127.0.0.1" },
   });
   expect(live.facts.browserBridge.value).toBe("bind failed on port 9223 (EADDRINUSE)");
   expect(live.issues).toContainEqual(

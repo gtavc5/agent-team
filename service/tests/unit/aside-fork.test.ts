@@ -207,7 +207,7 @@ describe("Pi branched sessions for aside forks", () => {
     const branched = createPiBranchedSession({ source, cwd, leafId, targetDir });
     return { branched, cwd, records: readPiFile(branched.file) };
   }
-  it("linear v3/tree truncation, labels + compaction remap: no parentSession, yaatInheritedEndId set", () => {
+  it("linear v3/tree truncation, labels: no parentSession, yaatInheritedEndId set", () => {
     const { branched, records, cwd } = branch(linear(), "a1");
     expect(records[0]).toMatchObject({ type: "session", version: 3, id: branched.id, cwd });
     expect(records[0].parentSession).toBeUndefined();
@@ -224,8 +224,7 @@ describe("Pi branched sessions for aside forks", () => {
       piMsgEntry("u1", null, "user", "question"),
       E("label", "lab1", "u1", { targetId: "u1", label: "pinned" }),
       piMsgEntry("k1", "lab1", "assistant", "kept answer"),
-      E("compaction", "c1", "k1", { summary: "s", firstKeptEntryId: "lab1", tokensBefore: 10 }),
-      piMsgEntry("a2", "c1", "assistant", "after compaction"),
+      piMsgEntry("a2", "k1", "assistant", "later answer"),
       piMsgEntry("u3", "a2", "user", "later"),
       E("label", "lab2", "u3", { targetId: "u3", label: "later" }),
     ];
@@ -236,8 +235,6 @@ describe("Pi branched sessions for aside forks", () => {
     expect(relabels).toHaveLength(1);
     expect(relabels[0]).toMatchObject({ targetId: "u1", label: "pinned", parentId: "a2" });
     expect(byId.get("k1")?.parentId).toBe("u1");
-    expect(byId.get("c1")?.parentId).toBe("k1");
-    expect(byId.get("c1")?.firstKeptEntryId).toBe("k1");
   });
   it("fails closed: missing leaf, broken chain and torn files", () => {
     const cwd = tempDir("yaat-fork-cwd-");
@@ -345,30 +342,15 @@ describe("aside fork creation (happy paths)", () => {
     expect(readPiFile(file)[0].yaatForkSourceId).toBeUndefined();
   });
 
-  it("forks an earlier historical Pi reply after later turns and after compaction, truncating at its leaf", async () => {
+  it("forks an earlier historical Pi reply after later turns, truncating at its leaf", async () => {
     const f = makeForkFamily();
     const laterEntries = [
       piMsgEntry("u2", "a1", "user", "later question"),
       piMsgEntry("a2", "u2", "assistant", "later answer"),
-      {
-        type: "compaction",
-        id: "c1",
-        parentId: "a2",
-        timestamp: TS0,
-        summary: "summary",
-        firstKeptEntryId: "a2",
-        tokensBefore: 100,
-      },
-      piMsgEntry("u3", "c1", "user", "post-compaction question"),
-      piMsgEntry("a3", "u3", "assistant", "post-compaction answer"),
     ];
     fs.appendFileSync(f.sessionFile, laterEntries.map((e) => JSON.stringify(e)).join("\n") + "\n");
     f.parent.messages.push(
       testMsg("m-later", "later answer", 2, { agentId: f.parentAgent.id, model: "mock/test" }),
-      testMsg("m-post-compact", "post-compaction answer", 3, {
-        agentId: f.parentAgent.id,
-        model: "mock/test",
-      }),
     );
     const { aside } = await sendAside(f.hub, "check original reply", {
       advisors: [f.forkSpec()],
@@ -377,25 +359,6 @@ describe("aside fork creation (happy paths)", () => {
     const records = readPiFile(agent.session.getState().sessionFile!);
     expect(records[0].yaatInheritedEndId).toBe("a1");
     expect(records.slice(1).map((r) => r.id)).toEqual(["u1", "a1"]);
-
-    const { aside: afterCompact } = await f.hub.sendAside({
-      parentWorkspaceId: WS_PARENT,
-      anchorMessageId: "m-post-compact",
-      content: "check post-compaction reply",
-      advisors: [f.forkSpec()],
-    });
-    const [postAgent] = [...afterCompact.agents.values()];
-    const postRecords = readPiFile(postAgent.session.getState().sessionFile!);
-    expect(postRecords[0].yaatInheritedEndId).toBe("a3");
-    expect(postRecords.slice(1).map((r) => r.id)).toEqual([
-      "u1",
-      "a1",
-      "u2",
-      "a2",
-      "c1",
-      "u3",
-      "a3",
-    ]);
   });
   it("forks unprompted custom_message wakeups, multi-step toolUse replies, duplicate text turns, and replies after a mid-session model switch directly from JSONL", async () => {
     const f = makeForkFamily();
@@ -771,7 +734,7 @@ describe("resolvePiForkLeaf", () => {
     expect(resolvePiForkLeaf(siblingDistinct, { content: "Branch B", timestamp: 1 })).toBe("a2");
   });
 
-  it("rejects /compact rows, interrupted replies, and hides private Pi file paths on read errors", async () => {
+  it("rejects interrupted replies and hides private Pi file paths on read errors", async () => {
     const f = makeForkFamily();
     const thinkingEntry = {
       type: "message",
@@ -795,24 +758,10 @@ describe("resolvePiForkLeaf", () => {
       agentId: f.parentAgent.id,
       events: [{ kind: "thinking", content: "internal reasoning" }],
     });
-    const compactMsg = testMsg("m-compact", "", 3, {
-      agentId: f.parentAgent.id,
-      events: [{ kind: "compact", content: "Context compacted" }],
-    });
     const interruptedMsg = testMsg("m-interrupted", "partial\n\n*\\[interrupted\\]*", 4, {
       agentId: f.parentAgent.id,
     });
-    f.parent.messages.push(thinkMsg, compactMsg, interruptedMsg);
-
-    // /compact row must be rejected even though an earlier thinking-only reply exists.
-    await expect(
-      f.hub.sendAside({
-        parentWorkspaceId: WS_PARENT,
-        anchorMessageId: "m-compact",
-        content: "fork compact?",
-        advisors: [f.forkSpec()],
-      }),
-    ).rejects.toThrow(/completed agent reply/);
+    f.parent.messages.push(thinkMsg, interruptedMsg);
 
     // Interrupted reply with escaped brackets must be rejected server-side.
     await expect(

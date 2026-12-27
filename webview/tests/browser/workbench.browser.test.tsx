@@ -417,7 +417,7 @@ it("retains a usable original link when the browser cannot decode a preview", as
   const modal = page.getByRole("dialog");
   await expect.element(button("Zoom in", modal)).toBeDisabled();
   await expect.element(modal.getByRole("link", { name: "Download" })).toHaveAttribute("href", src);
-  fireEvent.click(get(".lightbox-stage"));
+  fireEvent.click(get(".lightbox-stage", modal.element()));
   await expect.element(modal).not.toBeInTheDocument();
 });
 

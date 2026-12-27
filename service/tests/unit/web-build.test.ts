@@ -34,19 +34,24 @@ it("publishes through a checkout alias but rejects symlinked output directories"
   const target = join(alias, "dist/webview");
   const buildThroughAlias = () => publish(target, (stage) => bundle(stage, "linked"));
   const id = buildThroughAlias();
-  expect(buildThroughAlias()).toBe(id);
-  expect(readUiRelease(web)?.buildId).toBe(id);
+  const nextId = buildThroughAlias();
+  expect(id).toMatch(/^[a-f0-9]{16}$/);
+  expect(nextId).toMatch(/^[a-f0-9]{16}$/);
+  expect(nextId).not.toBe(id);
+  expect(readUiRelease(web)?.buildId).toBe(nextId);
   const redirected = join(repo, "redirected");
   fs.symlinkSync(join(repo, "dist"), redirected, "junction");
   expect(() => publish(join(redirected, "webview"), (stage) => bundle(stage, "unsafe"))).toThrow(
     "Invalid output directory",
   );
-  expect(readUiRelease(web)?.buildId).toBe(id);
+  expect(readUiRelease(web)?.buildId).toBe(nextId);
 });
 
 it("keeps the last complete release on failure and refuses corrupt history", () => {
   const first = build("first");
-  expect(build("first")).toBe(first);
+  expect(first).toMatch(/^[a-f0-9]{16}$/);
+  expect(build("first")).not.toBe(first);
+  const latest = readUiRelease(web)!.buildId;
   for (const name of ["assets/app.js", "replay.jsonl"]) {
     expect(() =>
       publish(web, (stage) => {
@@ -55,8 +60,8 @@ it("keeps the last complete release on failure and refuses corrupt history", () 
         else fs.unlinkSync(join(stage, name));
       }),
     ).toThrow();
-    expect(readUiRelease(web)?.buildId).toBe(first);
-    expect(read(join(uiReleaseDir(web, first), "assets/app.js"))).toBe("first");
+    expect(readUiRelease(web)?.buildId).toBe(latest);
+    expect(read(join(uiReleaseDir(web, latest), "assets/app.js"))).toBe("first");
   }
   const pointer = seedFile(join(web, ".current.json"), '{"previous":[]}');
   expect(() => build("next")).toThrow();

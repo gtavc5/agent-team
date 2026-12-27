@@ -283,10 +283,9 @@ describe("read-only session enforcement", () => {
           if (idIdx >= 0 && args[idIdx + 1]) expectedSessionId = args[idIdx + 1];
           capturedOptions = { args, env };
           const rpc = new MockPiRpc() as unknown as PiRpcClient;
-          const key = env.YAAT_PANEL_KEY ?? "";
           const token = env.YAAT_PANEL_TOKEN ?? "";
           const port = Number(env.YAAT_PANEL_PORT);
-          const client = PanelSocket.connect(port, key, token);
+          const client = PanelSocket.connect(port, token);
           client.read((frame) => {
             if ((frame as { kind?: string }).kind === "toolset") {
               capturedToolset = frame as unknown as {
@@ -704,7 +703,6 @@ describe("read-only session enforcement", () => {
       PI_SUBAGENT_CHILD: undefined,
       YAAT_PI_SUBAGENTS_ROOT: undefined,
       YAAT_PANEL_PORT: String((server.address() as AddressInfo).port),
-      YAAT_PANEL_KEY: "ro-key",
       YAAT_PANEL_TOKEN: "ro-token",
     })) {
       vi.stubEnv(name, value);
@@ -743,9 +741,7 @@ describe("read-only session enforcement", () => {
       },
     };
     for (const fn of hooks.get("session_start") ?? []) fn({}, ctx);
-    await vi.waitFor(() =>
-      expect(frames[0]).toEqual({ kind: "auth", key: "ro-key", token: "ro-token" }),
-    );
+    await vi.waitFor(() => expect(frames[0]).toEqual({ kind: "auth", token: "ro-token" }));
 
     peer.send({
       kind: "toolset",

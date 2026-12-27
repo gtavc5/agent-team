@@ -1,6 +1,6 @@
 import { diskSpelling, relativeUnder } from "../../storage/path-identity";
+import { previewId } from "../../storage/ui-release";
 import { execFile } from "child_process";
-import { createHash } from "crypto";
 import * as fs from "fs";
 import type * as http from "http";
 import * as path from "path";
@@ -77,7 +77,7 @@ export class Previews {
         } catch {
           continue;
         }
-        const id = createHash("sha256").update(root).digest("hex").slice(0, 8);
+        const id = previewId(root);
         if (seen.has(id)) {
           next.delete(id);
           continue;

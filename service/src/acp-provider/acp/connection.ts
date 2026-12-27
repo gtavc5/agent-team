@@ -24,7 +24,7 @@ import {
 import { AntigravityProcess, type AntigravityProcessOptions } from "./process";
 import { PromptWatchdog } from "./prompt-watchdog";
 import { AcpDiagnostics, type AcpOperation, type BindingSetup } from "./diagnostics";
-import { ResourceExhaustionTracker } from "./quota";
+import { quotaExhaustion, ResourceExhaustionTracker } from "./quota";
 import {
   decodeSessionState,
   findSessionSelector,
@@ -60,6 +60,7 @@ export class AntigravityAcpConnection {
   private readonly protocolFailure: Promise<never>;
   private readonly processFailure: Promise<never>;
   private readonly sessions = new Map<string, SessionState>();
+  private readonly observedContextSizes = new Map<string, number>();
   private readonly handlers: AntigravityConnectionHandlers;
   private closePromise?: Promise<void>;
 
@@ -159,6 +160,11 @@ export class AntigravityAcpConnection {
                 }
               : {}),
           });
+        } else if (notification.update.sessionUpdate === "usage_update") {
+          const size = notification.update.size;
+          if (typeof size === "number" && Number.isFinite(size) && size > 0) {
+            this.observedContextSizes.set(notification.sessionId, size);
+          }
         }
         await this.handlers.onUpdate?.(notification);
       })
@@ -332,6 +338,10 @@ export class AntigravityAcpConnection {
     return this.sessions.get(sessionId) ?? {};
   }
 
+  getObservedContextSize(sessionId: string): number | undefined {
+    return this.observedContextSizes.get(sessionId);
+  }
+
   /** A parked Pi tool gets the bounded work-inactivity window, not an absolute deadline. */
   holdPromptWatchdog(sessionId: string): () => void {
     return this.watchdogs.get(sessionId)?.hold() ?? (() => undefined);
@@ -493,12 +503,12 @@ export class AntigravityAcpConnection {
       void this.close().catch(() => undefined);
     });
     // agy retries a 429 without updating or answering; fail the prompt before the idle watchdog.
-    const exhaustion = new ResourceExhaustionTracker((message) => {
+    const exhaustion = new ResourceExhaustionTracker((message, hard) => {
       const nextRetryMs = exhaustion.nextRetryDelayMs;
       rejectStall(
         new AntigravityAcpError("quota", message, {
           details: {
-            reason: "rate_limited",
+            reason: hard ? "account_exhausted" : "rate_limited",
             retries: exhaustion.retryCount,
             ...(nextRetryMs === undefined ? {} : { nextRetryMs: Math.round(nextRetryMs) }),
           },
@@ -581,6 +591,13 @@ function classifyError(error: unknown): Error {
         "Antigravity could not verify authentication. Check the network or run agy login.",
         { cause: error, details: { rpcCode: structured.code, summary: redact(message) } },
       );
+    }
+    if (structured.code !== -32002 && quotaExhaustion(message)) {
+      // "quota exceeded" makes Pi's isRetryableAssistantError return false even when 429 appears in the detail.
+      return new AntigravityAcpError("quota", `Antigravity quota exceeded: ${redact(message)}`, {
+        cause: error,
+        details: { reason: "account_exhausted", rpcCode: structured.code },
+      });
     }
     return new AntigravityAcpError(
       "protocol",

@@ -90,7 +90,7 @@ const LEAD_DISPATCH_TOOLS = [
   "pi_message_project",
 ];
 
-const REPORTING_TOOLS = ["pi_finish_task", "pi_report_progress", "pi_current_task"];
+const REPORTING_TOOLS = ["pi_finish_task", "pi_report_progress"];
 
 const PROJECT_READ_TOOLS = [
   "pi_project_status",

@@ -257,20 +257,6 @@ describe("broadcast parity", () => {
     expect(restored.getState().mediaContext).toBeUndefined();
   });
 
-  it("resets the media counter on successful Pi compaction", async () => {
-    const { tape } = await nativeTape("compact");
-    const { workspaceState, messages } = await captureBroadcast(
-      "pi",
-      tape,
-      await loadFixture("pi", "antigravity-acp-turn"),
-    );
-    const warnings = messages
-      .at(-1)!
-      .events!.filter((e) => e.kind === "notice" && e.level === "warning");
-    expect(warnings).toHaveLength(2);
-    expect(workspaceState.agents[0].session.mediaContext).toBeUndefined();
-  });
-
   it("closes a pending native read on abort without counting the file", async () => {
     const { tape } = await nativeTape("abort");
     const { messages, workspaceState } = await captureBroadcast(
@@ -404,7 +390,6 @@ describe("broadcast parity", () => {
   it.each([
     ["pi", "basic-turn", { tokens: 449, window: 272000, estimated: true }],
     ["pi", "antigravity-acp-turn", { tokens: 15444, window: 1000000, estimated: true }],
-    ["pi", "compaction-and-retry", null],
     ["codex", "session-lifecycle", { window: 258400, estimated: true }],
   ] as const)(
     "%s/%s keeps occupancy through broadcast and workspace reopen",
@@ -414,12 +399,8 @@ describe("broadcast parity", () => {
       registry.register(new LocalHost("local", "Local"));
       const reopened = Workspace.fromState(clone(workspaceState), registry).getInfo();
       const storedReply = reopened.messages.filter((m) => m.kind === "agent").at(-1)!;
-      if (expected === null) {
-        expect(storedReply.context).toBeNull();
-      } else {
-        expect(storedReply.context).toMatchObject(expected);
-        expect(storedReply.context?.tokens).toBeGreaterThan(0);
-      }
+      expect(storedReply.context).toMatchObject(expected);
+      expect(storedReply.context?.tokens).toBeGreaterThan(0);
       expect(liveAgents.get(reopened.agents[0].id)?.context).toEqual(storedReply.context);
       expect(reopened.agents[0].context).toEqual(storedReply.context);
       for (const mode of ["each", "hidden"] as const) {

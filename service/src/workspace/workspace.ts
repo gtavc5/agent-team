@@ -29,6 +29,7 @@ import {
   type Message,
 } from "./types";
 import { canonicalPath, diskSpelling } from "../storage/path-identity";
+import { genId } from "../storage/id";
 import {
   INTERRUPTED_REPLY_MARKER,
   clipAsidePreview,
@@ -75,13 +76,7 @@ import {
   tryHandleCommand,
   type WorkspaceCommandContext,
 } from "./commands";
-import {
-  WorkspaceDispatcher,
-  canPromoteQueued,
-  genId,
-  isLeadInput,
-  makeUserMessage,
-} from "./dispatcher";
+import { WorkspaceDispatcher, canPromoteQueued, isLeadInput, makeUserMessage } from "./dispatcher";
 
 import { backendForModel, type Backend, type ModelOption } from "../config/presets";
 
@@ -1176,7 +1171,7 @@ export class Workspace {
     if (!host) throw new Error(`Host not found: ${this.hostId}`);
     if (!host.connected) throw new Error(`Host not connected: ${this.hostId}`);
 
-    const id = `agent-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const id = genId("agent");
     const isDefault = this.agents.size === 0;
 
     const info: AgentInfo = {

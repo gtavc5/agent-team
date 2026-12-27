@@ -33,7 +33,7 @@ import { ScheduleStore } from "../workspace/schedule-store";
 import { Workspace } from "../workspace/workspace";
 import { isDeepStrictEqual } from "node:util";
 import { BrowserBridgeController } from "./browser-bridge";
-import { Auth } from "./auth";
+import { Auth, isLoopbackHost } from "./auth";
 import { AsideHub } from "./aside-hub";
 import { DeployControl, type DeployTarget } from "./deploy-control";
 import { serviceReport } from "./diagnostics";
@@ -76,6 +76,7 @@ export class Server {
   private uploadsDir: string;
   private hostRegistry: HostRegistry;
   private auth: Auth;
+  private readonly listenHost: string;
   private http: HttpHandler;
   private push: PushStore;
   private cues: PushCues;
@@ -105,6 +106,14 @@ export class Server {
     const layout = yaatLayout(baseDir);
     if (deployTarget) assertDeploySocketPath(yaatLayout(deployTarget.baseDir).deploySocketFile);
     this.config = loadConfig(baseDir);
+    const host =
+      process.env.AGENT_TEAM_HOST?.trim() || (this.config.auth ? "0.0.0.0" : "127.0.0.1");
+    if (!this.config.auth && !isLoopbackHost(host)) {
+      throw new Error(
+        `Refusing to listen on non-loopback host ${host} without [auth] configured in config.toml. Configure [auth] or set AGENT_TEAM_HOST=127.0.0.1.`,
+      );
+    }
+    this.listenHost = host;
     this.browserBridge = new BrowserBridgeController(this.config.browser, repoDir);
     initializePrivateStorage(layout);
     this.baseDir = baseDir;
@@ -285,10 +294,7 @@ export class Server {
           backendCleanup: this.hostRegistry
             .getAll()
             .reduce((n, host) => n + (host.pendingCleanup ?? 0), 0),
-          probes:
-            (this.catalog.checkingAuth ? 1 : 0) +
-            (this.quotaService.inFlight ? 1 : 0) +
-            (this.quotaService.agyUpdateInFlight ? 1 : 0),
+          probes: (this.catalog.checkingAuth ? 1 : 0) + (this.quotaService.inFlight ? 1 : 0),
           retries: this.retries.pendingCount,
           shutdown: this.closing ? 1 : 0,
         }),
@@ -325,7 +331,6 @@ export class Server {
           const probes = [
             ...(this.catalog.checkingAuth ? ["Auth check in progress"] : []),
             ...(this.quotaService.inFlight ? ["Quota refresh in progress"] : []),
-            ...(this.quotaService.agyUpdateInFlight ? ["agy update in progress"] : []),
           ];
           if (probes.length) details.probes = probes;
           return details;
@@ -405,19 +410,13 @@ export class Server {
     void restoring.then(
       () => {
         for (const w of this.registry.roots()) this.workspaceHub.wakeDueSchedules(w);
-        this.quotaService.maybeUpdateAgy();
       },
       () => {},
     );
     // The search index catches up with the history in the background.
     this.residency.searchIndex.changed();
-    let lastAgyUpdatePollAt = Date.now();
     this.statusTimer = setInterval(() => {
       this.quotaService.geminiPools.expire(Date.now());
-      if (!this.closing && this.restored && Date.now() - lastAgyUpdatePollAt >= 15 * 60_000) {
-        lastAgyUpdatePollAt = Date.now();
-        this.quotaService.maybeUpdateAgy();
-      }
       this.broadcastSystemStatus();
     }, 3000);
     this.branchTimer = setInterval(() => {
@@ -429,15 +428,14 @@ export class Server {
       this.sweepArchives();
     }, 3600_000);
 
-    const host = process.env.AGENT_TEAM_HOST || "0.0.0.0";
     this.listening = restoring.then(async () => {
       if (this.closing) return port;
-      this.httpServer.listen(port, host);
+      this.httpServer.listen(port, this.listenHost);
       // ws forwards HTTP errors first. Listen there so a failed bind also settles shutdown.
       await once(this.wss, "listening");
       const bound = (this.httpServer.address() as AddressInfo).port;
       if (sharedPort && !this.closing) await this.startBridge();
-      console.log(`Agent Team server listening on http://${host}:${bound}`);
+      console.log(`Agent Team server listening on http://${this.listenHost}:${bound}`);
       return bound;
     });
     this.controlReady = this.listening.then(() => this.deploy?.listen());
@@ -543,7 +541,8 @@ export class Server {
   }
 
   // Hot-reload config.toml ([runtime], [server.proxy], [hosts.*], and [pi.acp]
-  // stay pinned to startup). watchFile (polling) survives atomic rename-writes editors do.
+  // stay pinned to startup; [auth] removal is ignored on non-loopback binds).
+  // watchFile (polling) survives atomic rename-writes editors do.
   private watchConfig(): void {
     const configPath = yaatLayout(this.baseDir).configFile;
     fs.watchFile(configPath, { interval: 2000 }, () => {
@@ -560,6 +559,12 @@ export class Server {
         next.browser = this.config.browser;
         next.server.proxy = this.config.server.proxy;
         next.pi.acp = this.config.pi.acp;
+        if (!next.auth && this.config.auth && !isLoopbackHost(this.listenHost)) {
+          next.auth = this.config.auth;
+          const warning = `Ignoring removal of [auth] in config.toml while bound to non-loopback host ${this.listenHost}; keeping existing authentication active.`;
+          console.warn(`[config] ${warning}`);
+          this.wsHub.broadcastError(warning);
+        }
         this.config = next;
       } catch (error) {
         return this.wsHub.broadcastError(
@@ -755,7 +760,7 @@ export class Server {
     this.catalog.close();
     this.projects.recovery.close();
     this.telemetry.close();
-    await this.quotaService.close();
+    this.quotaService.stop();
     const retiring = this.deploy?.close();
     if (retiring) await retiring;
     await this.listening.catch(() => undefined);

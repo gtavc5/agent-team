@@ -1,5 +1,5 @@
 import { statelessPiReplay } from "./pi-token-estimate";
-import { providerCapabilities } from "./acp/capabilities";
+import { bundledProvider, providerCapabilities } from "./acp/capabilities";
 import * as path from "node:path";
 import { readJson } from "../storage/atomic-write";
 import type { PiRpcClient, Payload } from "./pi-rpc";
@@ -81,7 +81,11 @@ export class PiCatalog {
     }
     this.replayModels = new Set(
       models
-        .filter(({ provider, api }) => statelessPiReplay(provider, api))
+        .filter(
+          ({ provider, api }) =>
+            statelessPiReplay(provider, api) ||
+            (provider === bundledProvider.id && api === bundledProvider.id),
+        )
         .map(({ provider, id }) => `${provider}/${id}`),
     );
     this.invalidateFilter();

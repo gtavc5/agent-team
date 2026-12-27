@@ -303,32 +303,7 @@ it("reads only committed facts and prices until collector maintenance replays pe
   expect(overview(dir, scope).costs.reported).toBe(0);
 });
 
-it("migrates v0, v1, and v3 JSON ledgers to v4 native columns, spools live writes on v3, and indexes queries", () => {
-  for (const legacyVersion of [0, 1] as const) {
-    const legacyDir = testDirectory(`yaat-usage-v${legacyVersion}-`);
-    const legacyStore = join(legacyDir, "state");
-    mkdirSync(legacyStore);
-    const old = new DatabaseSync(join(legacyStore, "usage.sqlite"));
-    try {
-      old.exec(`CREATE TABLE observations (source TEXT, session TEXT, id TEXT, fact TEXT, PRIMARY KEY(source,session,id));
-        CREATE TABLE journey (source TEXT, session TEXT, id TEXT, fact TEXT, PRIMARY KEY(source,session,id));
-        CREATE TABLE receipts (source TEXT, session TEXT, id TEXT, dated TEXT, usd REAL, PRIMARY KEY(source,session,id));
-        PRAGMA user_version=${legacyVersion};`);
-      old
-        .prepare("INSERT INTO observations VALUES(?,?,?,?)")
-        .run(obs.source, obs.sessionId, obs.id, JSON.stringify(obs));
-    } finally {
-      old.close();
-    }
-    expect(overview(legacyDir, q)).toMatchObject({ count: 1, cacheRead: 96 });
-    expect(
-      withLedger(legacyDir, (db) => db.prepare("PRAGMA user_version").get()?.user_version),
-    ).toBe(4);
-  }
-
-  const v3Store = join(dir, "state");
-  mkdirSync(v3Store);
-  const v3 = new DatabaseSync(join(v3Store, "usage.sqlite"));
+it("initializes fresh v4 ledgers with WAL, indexes queries, and rejects incompatible schemas", () => {
   const minimalFact: UsageObservation = {
     source: "pi",
     sessionId: "s-min",
@@ -351,74 +326,10 @@ it("migrates v0, v1, and v3 JSON ledgers to v4 native columns, spools live write
     channel: "antigravity-acp",
     toolCalls: [{ id: "tc-1", name: "read" }],
   };
-  try {
-    v3.exec(`
-      CREATE TABLE observations (source TEXT NOT NULL, session TEXT NOT NULL, id TEXT NOT NULL, fact TEXT NOT NULL, PRIMARY KEY (source,session,id));
-      ALTER TABLE observations ADD COLUMN timestamp REAL AS (json_extract(fact,'$.timestamp'));
-      ALTER TABLE observations ADD COLUMN unit TEXT AS (json_extract(fact,'$.unit'));
-      CREATE TABLE acp_cursor (session TEXT PRIMARY KEY, idx INTEGER NOT NULL, partial INTEGER NOT NULL);
-      CREATE TABLE acp_cursor_decoder (session TEXT PRIMARY KEY, idx INTEGER NOT NULL, generation INTEGER NOT NULL);
-      CREATE TABLE pi_cursor (session TEXT PRIMARY KEY, inode TEXT NOT NULL, offset INTEGER NOT NULL, partial INTEGER NOT NULL);
-      CREATE TABLE journey (source TEXT NOT NULL, session TEXT NOT NULL, id TEXT NOT NULL, fact TEXT NOT NULL, PRIMARY KEY (source,session,id));
-      CREATE TABLE receipts (source TEXT NOT NULL, session TEXT NOT NULL, id TEXT NOT NULL, dated TEXT NOT NULL, usd REAL NOT NULL, PRIMARY KEY (source,session,id));
-      CREATE TABLE usage_workspace (source TEXT NOT NULL, session TEXT NOT NULL, workspace TEXT NOT NULL, PRIMARY KEY (source,session,workspace));
-      PRAGMA user_version=3;
-    `);
-    const ins = v3.prepare("INSERT INTO observations(source,session,id,fact) VALUES(?,?,?,?)");
-    ins.run(minimalFact.source, minimalFact.sessionId, minimalFact.id, JSON.stringify(minimalFact));
-    ins.run(acpFact.source, acpFact.sessionId, acpFact.id, JSON.stringify(acpFact));
-    ins.run("pi", "s1", "num-chan", JSON.stringify({ ...obs, id: "num-chan", channel: 42 }));
-    ins.run("pi", "s1", "str-42", JSON.stringify({ ...obs, id: "str-42", channel: "42" }));
-    ins.run("pi", "s1", "arr-chan", JSON.stringify({ ...obs, id: "arr-chan", channel: ["x"] }));
-    ins.run("pi", "s1", "str-arr", JSON.stringify({ ...obs, id: "str-arr", channel: '["x"]' }));
-    v3.prepare("INSERT INTO receipts VALUES(?,?,?,?,?)").run(
-      "pi",
-      "s-min",
-      "min-1",
-      "2026-04-12",
-      0.5,
-    );
-    v3.prepare("INSERT INTO acp_cursor VALUES(?,?,?)").run("cur-match", 5, 0);
-    v3.prepare("INSERT INTO acp_cursor_decoder VALUES(?,?,?)").run("cur-match", 5, 1);
-    v3.prepare("INSERT INTO acp_cursor VALUES(?,?,?)").run("cur-mismatch", 7, 0);
-    v3.prepare("INSERT INTO acp_cursor_decoder VALUES(?,?,?)").run("cur-mismatch", 6, 1);
-  } finally {
-    v3.close();
-  }
-
-  // Live writes arriving before worker migration must spool to usage-pending/ without upgrading v3.
-  const liveFact: UsageObservation = { ...obs, id: "live-during-v3", channel: "live-ch" };
-  recordUsage(dir, liveFact);
-  {
-    using checkV3 = new DatabaseSync(join(v3Store, "usage.sqlite"), { readOnly: true });
-    expect(checkV3.prepare("PRAGMA user_version").get()?.user_version).toBe(3);
-  }
-
-  const migrated = overview(dir, q);
-  expect(migrated.availableChannels).toEqual(["42", '["x"]', "antigravity-acp"]);
-  expect(overview(dir, { ...q, channel: "42" }).count).toBe(1);
-  expect(overview(dir, { ...q, channel: '["x"]' }).count).toBe(1);
-  expect(migrated.costs.reported).toBe(0.5);
-  expect(readUsage(dir).some((r) => r.id === "live-during-v3")).toBe(false);
-
-  const rows = readUsage(dir);
-  const minRow = rows.find((r) => r.id === "min-1")!;
-  expect(minRow).toEqual({
-    ...minimalFact,
-    price: { kind: "reported", usd: 0.5, asOf: "2026-04-12" },
-  });
-  expect("channel" in minRow).toBe(false);
-  expect("workspaceId" in minRow).toBe(false);
-  expect("piSessionId" in minRow).toBe(false);
-  expect("piMessageKey" in minRow).toBe(false);
-  expect("turnId" in minRow).toBe(false);
-  expect("toolCalls" in minRow).toBe(false);
-
-  const acpRow = rows.find((r) => r.id === "acp-1")!;
-  expect(acpRow).toEqual(acpFact);
-  expect("asOf" in acpRow.price).toBe(false);
-
+  recordUsage(dir, minimalFact);
+  recordUsage(dir, acpFact);
   writePricing(dir, {
+    receipts: [{ source: "pi", sessionId: "s-min", id: "min-1", asOf: "2026-04-12", usd: 0.5 }],
     schedules: [
       {
         channel: "antigravity-acp",
@@ -432,28 +343,27 @@ it("migrates v0, v1, and v3 JSON ledgers to v4 native columns, spools live write
   });
   maintainUsageLedger(dir);
   maintainUsageLedger(dir);
-  expect(readUsage(dir).filter((r) => r.id === "live-during-v3")).toEqual([liveFact]);
-  expect(readUsage(dir).find((r) => r.id === "acp-1")?.price).toEqual({
-    kind: "channel-estimate",
-    usd: 0.00011,
-    asOf: "2026-04-01",
+
+  const rows = readUsage(dir);
+  const minRow = rows.find((r) => r.id === "min-1")!;
+  expect(minRow).toEqual({
+    ...minimalFact,
+    price: { kind: "reported", usd: 0.5, asOf: "2026-04-12" },
+  });
+  expect("channel" in minRow).toBe(false);
+  expect("workspaceId" in minRow).toBe(false);
+  expect("piSessionId" in minRow).toBe(false);
+  expect("piMessageKey" in minRow).toBe(false);
+  expect("turnId" in minRow).toBe(false);
+  expect("toolCalls" in minRow).toBe(false);
+  expect(rows.find((r) => r.id === "acp-1")).toEqual({
+    ...acpFact,
+    price: { kind: "channel-estimate", usd: 0.00011, asOf: "2026-04-01" },
   });
 
   withLedger(dir, (db) => {
     expect(db.prepare("PRAGMA user_version").get()?.user_version).toBe(4);
-    expect(
-      db
-        .prepare(
-          "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('journey','acp_cursor_decoder')",
-        )
-        .all(),
-    ).toEqual([]);
-    expect(
-      db.prepare("SELECT session, idx, generation FROM acp_cursor ORDER BY session").all(),
-    ).toEqual([
-      { session: "cur-match", idx: 5, generation: 1 },
-      { session: "cur-mismatch", idx: 7, generation: 0 },
-    ]);
+    expect(db.prepare("PRAGMA journal_mode").get()?.journal_mode).toBe("wal");
     const piPlan = db
       .prepare(
         "EXPLAIN QUERY PLAN SELECT id FROM observations WHERE pi_session_id = ? AND source = 'acp'",
@@ -473,6 +383,44 @@ it("migrates v0, v1, and v3 JSON ledgers to v4 native columns, spools live write
       .all();
     expect(String(unpricedPlan[0].detail)).toContain("USING INDEX observations_unpriced");
   });
+
+  for (const [label, version, createTable] of [
+    ["v0-table", 0, "CREATE TABLE observations (source TEXT, session TEXT, id TEXT, fact TEXT);"],
+    ["v3", 3, "CREATE TABLE observations (source TEXT, session TEXT, id TEXT, fact TEXT);"],
+    ["v5", 5, "CREATE TABLE observations (source TEXT, session TEXT, id TEXT);"],
+  ] as const) {
+    const badDir = testDirectory(`yaat-usage-${label}-`);
+    const badStore = join(badDir, "state");
+    mkdirSync(badStore);
+    const badFile = join(badStore, "usage.sqlite");
+    {
+      using bad = new DatabaseSync(badFile);
+      bad.exec(`${createTable} PRAGMA user_version=${version};`);
+    }
+    expect(() => withLedger(badDir, () => {})).toThrow(
+      `Unsupported usage ledger schema version ${version} (expected 4)`,
+    );
+    // Live writes spool instead of throwing or altering an incompatible DB file.
+    recordUsage(badDir, { ...obs, id: `spool-${label}` });
+    using check = new DatabaseSync(badFile, { readOnly: true });
+    expect(check.prepare("PRAGMA user_version").get()?.user_version).toBe(version);
+    expect(check.prepare("PRAGMA journal_mode").get()?.journal_mode).toBe("delete");
+  }
+
+  // A competing write lock on a fresh ledger causes recordUsage to spool without corrupting init.
+  const contendedDir = testDirectory("yaat-usage-fresh-lock-");
+  const contendedState = join(contendedDir, "state");
+  mkdirSync(contendedState);
+  {
+    using lock = new DatabaseSync(join(contendedState, "usage.sqlite"));
+    lock.exec("BEGIN IMMEDIATE");
+    recordUsage(contendedDir, { ...obs, id: "spooled-fresh" });
+  }
+  maintainUsageLedger(contendedDir);
+  expect(
+    withLedger(contendedDir, (db) => db.prepare("PRAGMA user_version").get()?.user_version),
+  ).toBe(4);
+  expect(readUsage(contendedDir).map((r) => r.id)).toEqual(["spooled-fresh"]);
 });
 
 it("floors epoch ms to UTC hours across midnight and merges effort variants before selecting the top six", () => {

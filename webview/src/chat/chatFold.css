@@ -2,13 +2,16 @@
 .chat-fold-slice {
   display: flow-root;
 }
-.chat-fold-body[data-folding] {
+.chat-fold-body[data-folding="slide"] {
   display: grid;
   overflow: clip;
   & > .chat-fold-slice {
     min-width: 0;
     min-height: 0;
     max-height: var(--fold-viewport);
+  }
+  & .events-list > .event {
+    content-visibility: visible;
   }
 }
 .chat-fold-body[inert] {

@@ -18,9 +18,12 @@ export function transcriptPreview(content: string, user: boolean) {
     .trim();
   if (
     user &&
-    content
+    (content
       .replace(/^\s*(?:<USER_REQUEST>\s*)?/u, "")
-      .startsWith("Content of " + RESOURCE_PREFIX + "instructions/")
+      .startsWith("Content of " + RESOURCE_PREFIX) ||
+      /^(?:# Pi session instructions|# Context added outside the warm Antigravity session|# Prior conversation)\n/u.test(
+        cleaned,
+      ))
   ) {
     const heading = REQUEST_BOUNDARY + REQUEST_HEADING;
     const boundary = cleaned.indexOf(heading);

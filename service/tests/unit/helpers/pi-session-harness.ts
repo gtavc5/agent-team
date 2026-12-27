@@ -4,7 +4,6 @@ import type { CcpaOperation } from "../../../src/acp-proxy/limit-evidence";
 import type { CcpaProxy } from "../../../src/acp-proxy/proxy";
 import { PiProviderAdapter } from "../../../src/session/acp/adapter";
 import { PanelBridge } from "../../../src/session/panel-bridge";
-import type { PanelRequest } from "../../../src/session/panel-dispatch";
 import { PiRpcClient, type PiRpcSpawnOptions } from "../../../src/session/pi-rpc";
 import { PiSession, type PiSessionOptions } from "../../../src/session/pi";
 import type { SessionConfig, SessionState, StreamEvent } from "../../../src/session/types";
@@ -34,10 +33,6 @@ export type PiHarnessOverrides = {
   // Withhold the automatic response for this RPC command until the test
   // releases it via clients[i].respond(frame) (startup race tests).
   holdCommand?: string;
-  replayCheck?: (
-    request: Extract<PanelRequest, { kind: "replay_check" }>,
-    sessionFile: string,
-  ) => boolean;
   startupModel?: { provider: string; id: string };
   models?: Array<{
     provider: string;
@@ -86,6 +81,7 @@ export function piHarness(
   const disposition = override.disposition ?? "started";
   const factory = vi.fn((opts: PiRpcSpawnOptions) => {
     expect(register).toHaveBeenCalledTimes(clients.length + 1);
+    expect(opts.env?.YAAT_PANEL_KEY).toBeUndefined();
     expect(opts.env?.YAAT_PANEL_TOKEN).toMatch(/^[a-f\d]{64}$/);
     let model = override.startupModel ?? { provider: "mock", id: "test" };
     let thinkingLevel = "low";
@@ -104,17 +100,6 @@ export function piHarness(
         report.requiredExtensionsRegistered = override.requiredExtensionsRegistered ?? true;
         peer.send({ kind: "ready", report });
       } else if (frame.kind === "call_reply") peer.resolve(frame);
-      else if (frame.kind === "replay_check" && override.replayCheck) {
-        try {
-          peer.send({
-            kind: "reply",
-            id: frame.id,
-            result: override.replayCheck(frame, sessionFile),
-          });
-        } catch (error) {
-          peer.send({ kind: "reply", id: frame.id, error: String(error) });
-        }
-      }
     });
     cleanup.push(() => peer.close());
     const wire: Frame[] = [];

@@ -173,8 +173,7 @@ function acpRows(full: boolean): unknown[] {
       ...(full ? {} : { truncated_fields: ["content"] }),
     }),
     plannerRow(1, "retired ACP answer", 800, 200),
-    acpRow(2, "CHECKPOINT", { content: "retired checkpoint" }),
-    plannerRow(3, "after retired checkpoint", 300, 100),
+    plannerRow(2, "retired second answer", 300, 100),
   ];
 }
 
@@ -291,7 +290,7 @@ describe("Session Context clear epochs", () => {
       selectedEpochId: "epoch-acp",
       model: "antigravity-acp/m1",
       clearCount: 1,
-      summary: { livePromptTokens: 400, compactionCount: 1, contextEditCount: 0 },
+      summary: { livePromptTokens: 400, contextEditCount: 0 },
     });
     expect(retired.timeline.steps.map((step) => step.promptTokens)).toEqual([1000, 400]);
     expect(readItem(base, "acp:0", "epoch-acp", 1)).toMatchObject({

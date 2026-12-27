@@ -52,8 +52,10 @@ const AUTH = { username: "u", password: "p", session_secret: "s1", max_age_days:
 const request = (pathname: string, opts?: RequestOptions) =>
   loopbackRequest(port, pathname, opts, false);
 
-const sign = (secret: string, payload: string) =>
-  crypto.createHmac("sha256", secret).update(payload).digest("hex");
+const sign = (secret: string, password: string, payload: string) => {
+  const key = crypto.createHmac("sha256", secret).update(password).digest();
+  return crypto.createHmac("sha256", key).update(payload).digest("hex");
+};
 
 let sharedCookie: string;
 const authenticated = (pathname: string, options: RequestOptions = {}) =>
@@ -110,11 +112,13 @@ describe("session cookies", () => {
     const past = String(Date.now() - 1000);
     const bad = [
       `${user}:${expires}:${flipped}`,
-      `${user}:${past}:${sign("s1", `${user}:${past}`)}`,
+      `${user}:${past}:${sign("s1", "p", `${user}:${past}`)}`,
       `${user}:${expires}`,
-      `${user}:soon:${sign("s1", `${user}:soon`)}`,
+      `${user}:soon:${sign("s1", "p", `${user}:soon`)}`,
+      `${user}:${expires}abc:${sign("s1", "p", `${user}:${expires}abc`)}`,
       `${user}:${expires}:${sig.slice(0, 10)}`,
       `admin:${expires}:${sig}`,
+      `admin:${expires}:${sign("s1", "p", `admin:${expires}`)}`,
     ];
     for (const v of bad) {
       const res = await request("/", { headers: { Cookie: `agent_team_session=${v}` } });
@@ -126,10 +130,134 @@ describe("session cookies", () => {
       (await request("/", { headers: { Cookie: `a=b;  ${sharedCookie} ; c=d` } })).status,
     ).toBe(200);
 
-    // config.toml hot-reloads: a new secret signs out every session.
-    authConfig = { ...AUTH, session_secret: "s2" };
-    expect((await authenticated("/")).status).toBe(302);
+    // config.toml hot-reloads: changing secret, password, or username signs out every session.
+    for (const next of [
+      { ...AUTH, session_secret: "s2" },
+      { ...AUTH, password: "p2" },
+      { ...AUTH, username: "u2" },
+    ]) {
+      authConfig = next;
+      expect((await authenticated("/")).status).toBe(302);
+    }
     authConfig = { ...AUTH };
+  });
+
+  it("sets Secure on login cookies only when the request arrived over HTTPS", async () => {
+    const plain = await request("/login", loginForm);
+    expect(plain.headers["set-cookie"]?.[0]).not.toMatch(/;\s*Secure\b/i);
+
+    for (const proto of ["https", "https, http", "HTTPS"]) {
+      const res = await request("/login", {
+        ...loginForm,
+        headers: { ...loginForm.headers, "X-Forwarded-Proto": proto },
+      });
+      expect(res.headers["set-cookie"]?.[0], proto).toMatch(/;\s*Secure\b/);
+    }
+    const downgraded = await request("/login", {
+      ...loginForm,
+      headers: { ...loginForm.headers, "X-Forwarded-Proto": "http, https" },
+    });
+    expect(downgraded.headers["set-cookie"]?.[0]).not.toMatch(/;\s*Secure\b/i);
+  });
+
+  it("enforces same-origin provenance on login and unsafe routes without breaking non-browser clients", async () => {
+    expect(
+      (
+        await request("/login", {
+          ...loginForm,
+          headers: { ...loginForm.headers, Origin: "https://other.example" },
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await request("/login", {
+          ...loginForm,
+          headers: { ...loginForm.headers, "Sec-Fetch-Site": "cross-site" },
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await request("/login", {
+          ...loginForm,
+          headers: {
+            ...loginForm.headers,
+            Origin: "https://panel.example",
+            "Sec-Fetch-Site": "same-origin",
+          },
+        })
+      ).status,
+    ).toBe(302);
+    const crossOriginHeaders: Record<string, string>[] = [
+      { Origin: "https://other.example" },
+      { Origin: "null" },
+      { "Sec-Fetch-Site": "cross-site" },
+      { "Sec-Fetch-Site": "same-site" },
+    ];
+    for (const headers of crossOriginHeaders) {
+      expect((await upload("x", headers)).status, JSON.stringify(headers)).toBe(403);
+    }
+    expect((await upload("x", { Origin: `http://127.0.0.1:${port}` })).status).toBe(200);
+    expect(
+      (
+        await upload("x", {
+          Origin: "https://evil.example",
+          "X-Forwarded-Host": "other.example",
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await upload("x", {
+          Origin: "https://panel.example",
+          "X-Forwarded-Host": "panel.example, internal",
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (await authenticated("/api/push/subscribe", { method: "POST", body: "{}" })).status,
+    ).toBe(415);
+    expect(
+      (
+        await authenticated("/api/push/subscribe", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "Content-Length": "9000" },
+          body: "{}",
+        })
+      ).status,
+    ).toBe(413);
+    expect(
+      handler.authorizeSocket({
+        url: "/",
+        headers: {
+          cookie: sharedCookie,
+          host: `127.0.0.1:${port}`,
+          origin: "https://other.example",
+        },
+      } as http.IncomingMessage),
+    ).toBe(false);
+    expect(
+      handler.authorizeSocket({
+        url: "/",
+        headers: {
+          cookie: sharedCookie,
+          host: `127.0.0.1:${port}`,
+          "sec-fetch-site": "cross-site",
+        },
+      } as http.IncomingMessage),
+    ).toBe(false);
+    expect(
+      handler.authorizeSocket({
+        url: "/",
+        headers: {
+          cookie: sharedCookie,
+          host: "127.0.0.1:9999",
+          origin: "https://panel.example",
+          "sec-fetch-site": "same-origin",
+        },
+      } as http.IncomingMessage),
+    ).toBe(true);
   });
 
   it("rejects wrong credentials, unsupported login methods and oversized bodies", async () => {
@@ -558,25 +686,23 @@ describe("static files", () => {
     expect(first.status).toBe(200);
     expect(text(first)).toBe("first");
     const etag = first.headers.etag!;
-    const modified = first.headers["last-modified"]!;
     expect(etag).toMatch(/^W\/"[^"]+"$/);
-    expect(modified).toBe(new Date(time * 1000).toUTCString());
+    expect(first.headers["last-modified"]).toBeUndefined();
     const head = await authenticated(url, { method: "HEAD" });
     expect(head.status).toBe(200);
     expect(head.headers.etag).toBe(etag);
     expect(head.body).toHaveLength(0);
 
-    const invalid = await authenticated(url, { headers: { "If-Modified-Since": "2099" } });
-    expect(invalid.status).toBe(200);
-    expect(text(invalid)).toBe("first");
+    const since = await authenticated(url, {
+      headers: { "If-Modified-Since": new Date(time * 1000).toUTCString() },
+    });
+    expect(since.status).toBe(200);
+    expect(text(since)).toBe("first");
 
     const validators: RequestOptions[] = [
       { headers: { "If-None-Match": etag } },
       { headers: { "If-None-Match": `"other", ${etag.slice(2)}` } },
       { headers: { "If-None-Match": "*" }, method: "HEAD" },
-      { headers: { "If-Modified-Since": modified } },
-      { headers: { "If-Modified-Since": "Tuesday, 14-Nov-23 22:13:20 GMT" } },
-      { headers: { "If-Modified-Since": "Tue Nov 14 22:13:21 2023" } },
     ];
     for (const options of validators) {
       const cached = await authenticated(url, options);
@@ -584,7 +710,6 @@ describe("static files", () => {
       expect(cached.body).toHaveLength(0);
       expect(cached.headers).toMatchObject({
         etag,
-        "last-modified": modified,
         "cache-control": "private, no-cache",
         "content-security-policy": "sandbox",
         "x-content-type-options": "nosniff",
@@ -594,7 +719,7 @@ describe("static files", () => {
     fs.writeFileSync(file, "later");
     fs.utimesSync(file, time, time + 0.5);
     const changed = await authenticated(url, {
-      headers: { "If-None-Match": etag, "If-Modified-Since": modified },
+      headers: { "If-None-Match": etag },
     });
     expect(changed.status).toBe(200);
     expect(text(changed)).toBe("later");
@@ -782,6 +907,7 @@ describe("uploads", () => {
       filename ? { "x-filename": filename } : {},
     );
     expect(res.status).toBe(200);
+    expect(res.headers["access-control-allow-origin"]).toBeUndefined();
     const image = json<{ url: string; name: string }>(res);
     expect(image.name).toBe(name);
     expect(image.url).toMatch(/^uploads\/\d+-[a-z0-9]+\.jpg$/);

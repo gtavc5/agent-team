@@ -109,7 +109,11 @@ function summarize(steps: Step[], compactionCount = 0) {
 // for files containing millions of tiny records within the byte budget.
 const MAX_ITEMS = 10_000;
 const MAX_CALL_INPUT = 4096;
+const MAX_LOCAL_KEY_LEN = 1024;
 const MAX_STEPS = 50_000;
+// Keep normal call_id/turn_id unhashed as raw Map keys while bounding memory on oversized IDs.
+const localKey = (raw: string) =>
+  raw.length <= MAX_LOCAL_KEY_LEN && !raw.startsWith("h:") ? raw : `h:${digest(raw)}`;
 const sanitized = (text: string) =>
   text.replace(/data:image\/[^,\s]+;base64,[\w+/=-]+/gi, "[image]");
 function blocks(value: unknown) {
@@ -457,8 +461,9 @@ class Prompt {
         const input = sanitized(str(p.arguments ?? p.input));
         const tag = shared.shortToolTag(name);
         const summary = shared.formatToolLabel(tag, name, input, "No input");
-        if (str(p.call_id))
-          this.calls.set(digest(str(p.call_id)), {
+        const callId = str(p.call_id);
+        if (callId)
+          this.calls.set(localKey(callId), {
             name,
             step: this.next,
             summary,
@@ -477,9 +482,10 @@ class Prompt {
       }
       case "function_call_output":
       case "custom_tool_call_output": {
-        const id = digest(str(p.call_id));
-        const call = this.calls.get(id);
-        this.calls.delete(id);
+        const callId = str(p.call_id);
+        const key = callId ? localKey(callId) : "";
+        const call = key ? this.calls.get(key) : undefined;
+        if (call) this.calls.delete(key);
         this.add(
           "tool",
           shared.shortToolTag(call?.name ?? "tool"),
@@ -668,7 +674,7 @@ function readRollout(session: SessionState, budget: shared.ByteBudget, itemId?: 
           seen.add(id);
           checkpoint = counts;
           const turnId = str(p.turn_id);
-          const turn = digest(turnId);
+          const turn = localKey(turnId);
           if (!turns.has(turn)) turns.set(turn, turns.size + 1);
           // Older rollouts record the model only on turn_context, sometimes without a turn ID.
           if (turnContext && !turnContext.turn) turnContext.turn = turnId;

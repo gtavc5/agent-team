@@ -13,9 +13,19 @@ const NOTICE = new RegExp(
   "u",
 );
 
+// Verified in agy 1.6.4 hard-quota classification: third-party quota responses may arrive
+// without structured Status: RESOURCE_EXHAUSTED metadata and are non-retryable.
+const HARD_QUOTA_TEXT =
+  /\b(?:third-party quota reached|5-hour third-party usage limit reached)\b/iu;
+
+export function isHardQuotaError(text: string): boolean {
+  return HARD_QUOTA_TEXT.test(text);
+}
+
 export function quotaExhaustion(text: string, now = Date.now()): { resetAt?: string } | undefined {
-  const match = NOTICE.exec(text.trim());
-  if (!match) return undefined;
+  const trimmed = text.trim();
+  const match = NOTICE.exec(trimmed);
+  if (!match) return HARD_QUOTA_TEXT.test(trimmed) ? {} : undefined;
   const [, relative, month, day, year, hours, minutes] = match;
   if (relative) {
     let ms = 0;
@@ -92,7 +102,7 @@ export function acpRetryStatus(line: string): string | undefined {
   const attempt = Number(attemptText);
   const delay = durationMs(duration);
   if (!Number.isSafeInteger(attempt) || attempt < 1 || delay === undefined) return;
-  if (/\b(?:429|RESOURCE_EXHAUSTED)\b/u.test(detail)) return;
+  if (/\b(?:429|RESOURCE_EXHAUSTED)\b/u.test(detail) || HARD_QUOTA_TEXT.test(detail)) return;
   // Native errors may include request URLs, paths, or account details.
   const reason = /\bstream idle timeout\b/iu.test(detail)
     ? "stream idle timeout"
@@ -108,7 +118,7 @@ export function acpRetryStatus(line: string): string | undefined {
 /** Counts 429 RESOURCE_EXHAUSTED retries from agy's stderr; only a retry that follows the
  * exact 429 error counts, so prompt text, model names and other retryable errors do not. */
 export class ResourceExhaustionTracker {
-  private exhausted = false;
+  private pending: "none" | "soft" | "hard" = "none";
   private retries = 0;
   private nextDelayMs: number | undefined;
   private waitedMs = 0;
@@ -118,7 +128,7 @@ export class ResourceExhaustionTracker {
   private retryStatus?: string;
 
   constructor(
-    private readonly onExhausted: (message: string) => void,
+    private readonly onExhausted: (message: string, hard?: boolean) => void,
     private readonly onRetryStatus?: (status: string | undefined) => void,
   ) {}
 
@@ -138,19 +148,28 @@ export class ResourceExhaustionTracker {
       if (status) this.setRetryStatus(status);
     }
     // Each retry follows its own error line; another API error supersedes a 429.
-    if (API_ERROR.test(line)) this.exhausted = EXHAUSTED.test(line);
+    if (API_ERROR.test(line)) {
+      this.pending =
+        /\bError 429, Message: /u.test(line) && HARD_QUOTA_TEXT.test(line)
+          ? "hard"
+          : EXHAUSTED.test(line)
+            ? "soft"
+            : "none";
+    }
     const retry = parseAcpRetry(line);
-    if (!retry || !this.exhausted) return;
-    this.exhausted = false;
+    if (!retry || this.pending === "none") return;
+    const hard = this.pending === "hard";
+    this.pending = "none";
     this.retries += 1;
     this.nextDelayMs = retry.delayMs;
     const delayMs = this.nextDelayMs ?? RESOURCE_EXHAUSTED_UNKNOWN_DELAY_MS;
     this.waitedMs += delayMs;
     if (
+      hard ||
       this.retries > RESOURCE_EXHAUSTED_MAX_RETRIES ||
       this.waitedMs > RESOURCE_EXHAUSTED_GRACE_MS
     ) {
-      this.fire();
+      this.fire(hard);
       return;
     }
     this.clearTimer();
@@ -161,7 +180,7 @@ export class ResourceExhaustionTracker {
   /** The model answered: earlier retries recovered. */
   noteProgress(): void {
     if (this.done) return;
-    this.exhausted = false;
+    this.pending = "none";
     this.retries = 0;
     this.waitedMs = 0;
     this.setRetryStatus(undefined);
@@ -174,7 +193,7 @@ export class ResourceExhaustionTracker {
     this.clearTimer();
   }
 
-  private fire(): void {
+  private fire(hard = false): void {
     this.dispose();
     const times = this.retries === 1 ? "time" : "times";
     const next =
@@ -183,9 +202,14 @@ export class ResourceExhaustionTracker {
         : `next retry in ${Number((this.nextDelayMs / 1_000).toFixed(2))}s`;
     // "quota exceeded" makes Pi's isRetryableAssistantError return false despite "429" and "rate limit".
     this.onExhausted(
-      "Antigravity quota exceeded: the model path refused requests with HTTP 429 RESOURCE_EXHAUSTED (rate limit or entitlement); " +
-        `agy retried ${this.retries} ${times}, ${next}, without a reply. ` +
-        "Retry later or switch to another provider.",
+      hard
+        ? "Antigravity quota exceeded: third-party quota reached (hard quota exhaustion); " +
+            `agy retried ${this.retries} ${times}, ${next}, without a reply. ` +
+            "Retry later or switch to another provider."
+        : "Antigravity quota exceeded: the model path refused requests with HTTP 429 RESOURCE_EXHAUSTED (rate limit or entitlement); " +
+            `agy retried ${this.retries} ${times}, ${next}, without a reply. ` +
+            "Retry later or switch to another provider.",
+      hard,
     );
   }
 

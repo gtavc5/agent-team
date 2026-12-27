@@ -1044,7 +1044,7 @@ export function markdownBlocks(text: string): string[] {
 // A streaming reply grows at its end: parsed block by block, the finished
 // blocks keep their memoized output and only the last one re-parses per
 // frame, instead of the whole reply (quadratic over a long answer).
-export function StreamingMdBlock({
+export const StreamingMdBlock = memo(function StreamingMdBlock({
   children,
   thinking,
   repairFences = true,
@@ -1060,10 +1060,11 @@ export function StreamingMdBlock({
     onOpenRaw,
     workerPrefix,
   );
+  const blocks = useMemo(() => markdownBlocks(text), [text]);
   return (
     <RawBlocksContext.Provider value={rawCtx}>
       <OpenRaw value={onOpenRaw}>
-        {markdownBlocks(text).map((block, i) => (
+        {blocks.map((block, i) => (
           <Fragment key={i}>
             {i > 0 && "\n"}
             <MdChunk
@@ -1079,4 +1080,4 @@ export function StreamingMdBlock({
       </OpenRaw>
     </RawBlocksContext.Provider>
   );
-}
+});

@@ -364,16 +364,14 @@ it.skipIf(!process.env.CI && !process.env.PI_BINARY && !subagents)(
     const store = path.join(home.piAgentDir, "models-store.json");
     expect(fs.lstatSync(store).isFile()).toBe(true);
     const { port } = await bridge.listen();
-    const key = "refresh";
-    const token = bridge.registerSession({ sessionKey: key, getToolset: () => null });
+    const token = bridge.registerSession({ getToolset: () => null });
     const bundle = path.resolve(__dirname, "../../../dist/pi-extension.mjs");
     const rpc = spawn(home.piAgentDir, ["-e", bundle], {
       ...home.env,
       YAAT_PANEL_PORT: String(port),
-      YAAT_PANEL_KEY: key,
       YAAT_PANEL_TOKEN: token,
     });
-    await bridge.waitForReady(key, 8000);
+    await bridge.waitForReady(token, 8000);
     const commands = await commandNames(rpc);
     for (const name of excludedCommands) expect(commands).not.toContain(name);
     let settled = 0;
@@ -576,14 +574,14 @@ async function runDeterministicPiScenario() {
       this: PanelBridge,
       options,
     ) {
-      return register.call(this, {
+      const token = register.call(this, {
         ...options,
         onOp: (op) => {
           if (op.kind === "jobs_changed") {
             capturePanel(op);
             jobsChanged++;
             if (muteJobsChanged && op.completion) {
-              const peer = this["routes"].get(options.sessionKey)?.peer;
+              const peer = this["routes"].get(token)?.peer;
               disconnect = () => peer?.close();
               return;
             }
@@ -591,6 +589,7 @@ async function runDeterministicPiScenario() {
           return options.onOp?.(op);
         },
       });
+      return token;
     });
     const request = vi.spyOn(PanelBridge.prototype, "request");
     const requestsSince = (since: number, method: string) =>

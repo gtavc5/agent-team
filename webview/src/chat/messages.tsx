@@ -195,13 +195,13 @@ export const MessageItem = memo(function MessageItem({
   composerHasDraft?: () => boolean;
   onLoadDetails?: (messageId: string) => void;
 }) {
+  const handleExpand = useMemo(
+    () => (onLoadDetails ? () => onLoadDetails(msg.id) : undefined),
+    [onLoadDetails, msg.id],
+  );
   // Only wired while the message is a summary; once details arrive the
   // prop becomes undefined and the items render their bodies directly.
-  const summarized = msg.detail === "summary";
-  const handleLoadDetails = useMemo(
-    () => (summarized && onLoadDetails ? () => onLoadDetails(msg.id) : undefined),
-    [summarized, onLoadDetails, msg.id],
-  );
+  const handleLoadDetails = msg.detail === "summary" ? handleExpand : undefined;
   const outerLinks = useContext(SessionLinkContext);
   const localDayKey = useContext(LocalDayContext);
   const sessionLinks = useMemo(
@@ -245,6 +245,27 @@ export const MessageItem = memo(function MessageItem({
     [onOpenRaw, msg.id, sender, time],
   );
 
+  const streaming = msg.status === "streaming";
+  const detailEvents = useMemo(
+    () =>
+      (msg.events ?? []).filter(
+        (e) => e.kind !== "text" && e.kind !== "text_delta" && e.kind !== "thinking_delta",
+      ),
+    [msg.events],
+  );
+  const body = msg.content ?? "";
+  const { segments, tailAt, prose } = useMemo(
+    () =>
+      isUser
+        ? { segments: [], tailAt: -1, prose: body }
+        : messageSegments(body, detailEvents, streaming),
+    [isUser, body, detailEvents, streaming],
+  );
+  const segmentBlocks = useMemo(
+    () => segments.map((seg) => timelineBlocks(seg.events)),
+    [segments],
+  );
+
   if (msg.kind === "system") {
     // Older transcripts stored a generated second row for the same uncertain input.
     if (
@@ -264,7 +285,6 @@ export const MessageItem = memo(function MessageItem({
     );
   }
 
-  const streaming = msg.status === "streaming";
   const deliveryClass =
     msg.status === "queued"
       ? " message-queued"
@@ -273,24 +293,14 @@ export const MessageItem = memo(function MessageItem({
         : msg.status === "error"
           ? " message-error"
           : "";
-  const events = msg.events ?? [];
-  const detailEvents = events.filter(
-    (e) => e.kind !== "text" && e.kind !== "text_delta" && e.kind !== "thinking_delta",
-  );
-
-  const body = msg.content ?? "";
   const liftedWorkerReport =
     isUser && !compact && from?.role === "worker" && workerAgent
       ? splitLiftedWorkerReport(body)
       : undefined;
   const displayBody = liftedWorkerReport ? liftedWorkerReport.body : body;
-  const { segments, tailAt, prose } = isUser
-    ? { segments: [], tailAt: -1, prose: body }
-    : messageSegments(body, detailEvents, streaming);
   const liveSince = msg.liveThinkingSince;
   const headerLiveSince = agent?.activity ? undefined : liveSince;
   const liveBlock = headerLiveSince != null ? (msg.liveThinking ?? "") : msg.closingThinking;
-  const tailBlocks = tailAt >= 0 ? timelineBlocks(segments[tailAt].events) : [];
 
   const timeTitle = formatFullDateTime(msg.timestamp);
 
@@ -470,10 +480,10 @@ export const MessageItem = memo(function MessageItem({
                             ))}
                           {(seg.events.length > 0 || si === tailAt) && (
                             <StepTimeline
-                              blocks={si === tailAt ? tailBlocks : timelineBlocks(seg.events)}
+                              blocks={segmentBlocks[si]}
                               messageId={msg.id}
                               onCancelSubagent={handleCancelSubagent}
-                              onExpand={onLoadDetails ? () => onLoadDetails(msg.id) : undefined}
+                              onExpand={handleExpand}
                               onLoadDetails={handleLoadDetails}
                               live={si === tailAt ? liveBlock : undefined}
                               liveSince={si === tailAt ? headerLiveSince : undefined}

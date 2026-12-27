@@ -6,6 +6,8 @@ import { applyEventsToMessage } from "../src/state/stream";
 import { readTracePage } from "../../shared/subagent-trace";
 import { SubagentTraceContext } from "../src/chat/subagentTrace";
 import { TranscriptChoiceScope } from "../src/chat/transcriptChoices";
+import * as transcriptChoices from "../src/chat/transcriptChoices";
+import * as toolPresentation from "../src/chat/toolPresentation";
 import { advanceTime, event, messageView } from "./helpers/appTestKit";
 import { agent, message, workspace } from "./helpers/fixtures";
 import { initFrame, messagePage } from "./fakeSocket";
@@ -249,6 +251,59 @@ describe("MessageItem", () => {
     const { container } = render(view({ ...streamed, status: "done" }));
     const text = container.querySelector(".message-content")!.textContent;
     expect(text).toMatch(/1 thinking.*Answer.*1 tool call/s);
+  });
+
+  it("updates only the live step on thinking deltas and reuses its slot on settlement", () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(10_000);
+      using scopes = vi.spyOn(transcriptChoices, "TranscriptChoiceScope");
+      using chips = vi.spyOn(toolPresentation, "chipClassFor");
+      const onLoadDetails = vi.fn();
+      let streamed = applyEventsToMessage(
+        msg({
+          status: "streaming",
+          events: [
+            event("thinking", { content: "First thought" }),
+            event("tool_use", { toolName: "Read", content: "**Read** `a.ts`" }),
+          ],
+        }),
+        [event("thinking_delta", { content: "Live thought" })],
+      );
+      const dom = render(view(streamed, { onLoadDetails }));
+      fireEvent.click(dom.getByRole("button", { name: "Expand steps" }));
+      const rows = () => Array.from(dom.container.querySelectorAll(".events-list > .event"));
+      const [first, second, live] = rows();
+      expect(first.textContent).toContain("First thought");
+      expect(second.textContent).toContain("a.ts");
+      expect(live.textContent).toBe("Live thought");
+
+      for (const content of [" grows", " again"]) {
+        scopes.mockClear();
+        chips.mockClear();
+        streamed = applyEventsToMessage(streamed, [event("thinking_delta", { content })]);
+        dom.rerender(view(streamed, { onLoadDetails }));
+        advanceTime(100);
+        expect(live.textContent).toBe(streamed.liveThinking);
+        expect(rows()[0]).toBe(first);
+        expect(rows()[1]).toBe(second);
+        expect(rows()[2]).toBe(live);
+        expect(
+          scopes.mock.calls.map(([{ id }]) => id).filter((id) => id.startsWith("step:")),
+        ).toEqual(["step:2"]);
+        expect(chips.mock.calls.some(([name]) => name === "Read")).toBe(false);
+      }
+
+      streamed = applyEventsToMessage(streamed, [
+        event("thinking", { content: "Live thought grows again" }),
+      ]);
+      dom.rerender(view(streamed, { onLoadDetails }));
+      expect(rows()[2]).toBe(live);
+      expect(live.classList.contains("live-thinking")).toBe(false);
+      expect(live.textContent).toContain("Live thought grows again");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

@@ -5,6 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { lock } from "proper-lockfile";
 import { z } from "zod";
 import { codexAccountId, type OAuthQuotaContext } from "../quota/oauth";
+import { writeAtomicText } from "../storage/atomic-write";
 import { hostPaths } from "../storage/host-paths";
 
 const credential = z.looseObject({
@@ -108,7 +109,10 @@ async function refresh(target: string, id: string, signal: AbortSignal) {
     const updated = await rotate(id, entry);
     if (compromised) throw new Error("Pi credential lock compromised");
     data[id] = updated;
-    fs.writeFileSync(target, JSON.stringify(data, null, 2), "utf8");
+    // Write atomically with 0600 mode without touching host ~/.pi/agent directory permissions.
+    writeAtomicText(target, JSON.stringify(data, null, 2), () => {
+      if (compromised) throw new Error("Pi credential lock compromised");
+    });
     return updated.access;
   } finally {
     await release();

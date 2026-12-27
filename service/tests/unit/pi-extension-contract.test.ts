@@ -66,7 +66,6 @@ async function fixture(
   await once(server.listen(0, "127.0.0.1"), "listening");
   for (const [key, value] of Object.entries({
     YAAT_PANEL_PORT: String((server.address() as AddressInfo).port),
-    YAAT_PANEL_KEY: "test",
     YAAT_PANEL_TOKEN: "offline",
     PI_SUBAGENT_CHILD: child === "env" ? "1" : undefined,
     PI_CODING_AGENT_DIR: agentDir,
@@ -119,10 +118,7 @@ async function fixture(
     peer?.close();
     await once(server.close(), "close");
   });
-  if (!child)
-    await vi.waitFor(() =>
-      expect(frames[0]).toEqual({ kind: "auth", key: "test", token: "offline" }),
-    );
+  if (!child) await vi.waitFor(() => expect(frames[0]).toEqual({ kind: "auth", token: "offline" }));
   return {
     run,
     hooks,
@@ -135,202 +131,6 @@ async function fixture(
     end: () => peer.close(),
   };
 }
-it("uses low for Pi summaries without taking over ACP or losing prior files", async () => {
-  const { run, ctx } = await fixture();
-  const signal = new AbortController().signal;
-  const notify = vi.fn();
-  const levels: (string | undefined)[] = [];
-  const modelRegistry = {
-    streamSimple(_model: unknown, _context: unknown, options: { reasoning?: string }) {
-      levels.push(options.reasoning);
-      return {
-        result: () => ({
-          stopReason: "stop",
-          content: [{ type: "text", text: "summary" }],
-          usage: { totalTokens: 17 },
-        }),
-      };
-    },
-  };
-  const summarize = (reason: string, model: object, previous?: { summary: string }) =>
-    run(
-      "session_before_compact",
-      {
-        reason,
-        signal,
-        branchEntries: previous ? [{ ...previous, type: "compaction", fromHook: true }] : [],
-        preparation: {
-          firstKeptEntryId: "tail",
-          tokensBefore: 4000,
-          messagesToSummarize: [{ role: "user", content: "Keep the decision", timestamp: 1 }],
-          previousSummary: previous?.summary,
-          fileOps: {
-            read: new Set(previous ? [] : ["README.md"]),
-            edited: new Set(),
-            written: new Set(),
-          },
-        },
-      },
-      { ...ctx, model, modelRegistry, ui: { notify } },
-    );
-  expect(await summarize("manual", { provider: ACP, reasoning: true })).toBeUndefined();
-  const first = (await summarize("manual", {
-    reasoning: true,
-    contextWindow: 131_072,
-    maxTokens: 131_072,
-  })) as {
-    compaction: { summary: string };
-  };
-  expect(first.compaction).toMatchObject({
-    firstKeptEntryId: "tail",
-    usage: { totalTokens: 17 },
-  });
-  const next = await summarize("threshold", { reasoning: true }, first.compaction);
-  expect(next).toMatchObject({ compaction: { details: { readFiles: ["README.md"] } } });
-  await summarize("overflow", {
-    reasoning: true,
-    thinkingLevelMap: { low: null, minimal: null },
-  });
-  await summarize("manual", { reasoning: false });
-  expect(levels).toEqual(["low", "low", "medium", undefined]);
-  expect(notify).not.toHaveBeenCalled();
-
-  modelRegistry.streamSimple = () => {
-    throw new Error("offline");
-  };
-  expect(await summarize("manual", { reasoning: true })).toEqual({ cancel: true });
-  expect(notify).toHaveBeenCalledWith(expect.stringContaining("offline"), "error");
-});
-
-it.each(["complete", "abort", "error"] as const)(
-  "handles oversized rolling Pi summaries through %s",
-  async (outcome) => {
-    const { run, ctx } = await fixture();
-    const controller = new AbortController();
-    const notify = vi.fn();
-    const calls: { payload: string; summary: string; tokens: number }[] = [];
-    const prefix = "Current turn prefix";
-    const history = ["<segment-a>", "<segment-b>", "<segment-c>"];
-    const usage = {
-      input: 11,
-      output: 2,
-      cacheRead: 3,
-      cacheWrite: 0,
-      totalTokens: 16,
-      reasoning: 1,
-      cost: { input: 1, output: 2, cacheRead: 3, cacheWrite: 0, total: 6 },
-    };
-    const model = { contextWindow: 7000, maxTokens: 1000, reasoning: true };
-    const modelRegistry = {
-      streamSimple(
-        _model: unknown,
-        context: { messages: UserMessage[] },
-        options: { reasoning?: string; maxTokens?: number },
-      ) {
-        expect(options.reasoning).toBe("low");
-        const message = context.messages.at(-1)!;
-        const payload =
-          typeof message.content === "string"
-            ? message.content
-            : message.content
-                .flatMap((block) => (block.type === "text" ? [block.text] : []))
-                .join("");
-        const summary = `[checkpoint-${calls.length + 1}]`;
-        // The fixture model counts one token per three UTF-8 bytes, including its system prompt.
-        const input = Math.ceil(Buffer.byteLength(JSON.stringify(context)) / 3);
-        calls.push({ payload, summary, tokens: input + (options.maxTokens ?? model.maxTokens) });
-        if (calls.length === 2 && outcome === "abort") controller.abort();
-        return {
-          result: () =>
-            calls.length === 2 && outcome === "error"
-              ? { stopReason: "error", errorMessage: "invalid request", content: [], usage }
-              : {
-                  stopReason: "stop",
-                  content: [{ type: "text", text: summary }],
-                  usage,
-                },
-        };
-      },
-    };
-    const checkpoint = "Earlier checkpoint";
-    const user = (content: string) => ({ role: "user", content, timestamp: 1 });
-    const result = await run(
-      "session_before_compact",
-      {
-        customInstructions: "Keep the decisions",
-        signal: controller.signal,
-        branchEntries: [
-          {
-            type: "compaction",
-            summary: checkpoint,
-            fromHook: true,
-            details: { readFiles: ["README.md"] },
-          },
-        ],
-        preparation: {
-          firstKeptEntryId: "tail",
-          tokensBefore: 8300,
-          messagesToSummarize: history.map((name) => user(name + "诊断".repeat(1700))),
-          previousSummary: checkpoint,
-          fileOps: { read: new Set(), edited: new Set(["file.ts"]), written: new Set() },
-          isSplitTurn: true,
-          turnPrefixMessages: [user(prefix)],
-        },
-      },
-      { ...ctx, model, modelRegistry, ui: { notify } },
-    );
-    const chunks = calls.filter(({ payload }) => history.some((id) => payload.includes(id)));
-    expect(chunks.length).toBeGreaterThan(1);
-    for (const [i, { payload }] of chunks.entries()) {
-      expect(payload).toContain(i === 0 ? checkpoint : chunks[i - 1].summary);
-    }
-    for (const call of calls) {
-      expect(call.tokens).toBeLessThanOrEqual(model.contextWindow);
-      expect(call.payload).toContain("Keep the decisions");
-    }
-    if (outcome !== "complete") {
-      expect(result).toEqual({ cancel: true });
-      expect(calls).toHaveLength(2);
-      if (outcome === "abort") expect(notify).not.toHaveBeenCalled();
-      else expect(notify).toHaveBeenCalledWith(expect.stringContaining("invalid request"), "error");
-      return;
-    }
-    expect(chunks.flatMap(({ payload }) => payload.match(/<segment-[abc]>/g) ?? [])).toEqual(
-      history,
-    );
-    const turnPrefix = calls.find(({ payload }) => payload.includes(prefix));
-    expect(turnPrefix).toBeDefined();
-    for (const { summary } of [chunks.at(-1)!, turnPrefix!]) {
-      expect(result).toMatchObject({
-        compaction: { summary: expect.stringContaining(summary) as unknown },
-      });
-    }
-    const n = calls.length;
-    expect(result).toMatchObject({
-      compaction: {
-        firstKeptEntryId: "tail",
-        tokensBefore: 8300,
-        details: { readFiles: ["README.md"], modifiedFiles: ["file.ts"] },
-        usage: {
-          input: usage.input * n,
-          output: usage.output * n,
-          cacheRead: usage.cacheRead * n,
-          cacheWrite: usage.cacheWrite * n,
-          totalTokens: usage.totalTokens * n,
-          reasoning: usage.reasoning * n,
-          cost: {
-            input: usage.cost.input * n,
-            output: usage.cost.output * n,
-            cacheRead: usage.cost.cacheRead * n,
-            cacheWrite: usage.cost.cacheWrite * n,
-            total: usage.cost.total * n,
-          },
-        },
-      },
-    });
-  },
-);
-
 it.skipIf(process.platform !== "linux").each(["~/bin/bash", "file:///bin/bash"])(
   "uses the configured shell %s and the native agy deadline only for ACP at execution time",
 
@@ -514,7 +314,7 @@ it("starts a real branched Pi session: header has no parentSession, verifies, au
     content: [{ type: "text", text: "answer" }],
   });
   const h = await fixture(undefined, undefined, undefined, [], session);
-  expect(h.frames[0]).toEqual({ kind: "auth", key: "test", token: "offline" });
+  expect(h.frames[0]).toEqual({ kind: "auth", token: "offline" });
   h.send(panelToolset(1, tools("branched")));
   await vi.waitFor(() => expect(h.frames.some((frame) => frame.kind === "ready")).toBe(true));
   // Round-trip through the real manager: appending a new message must

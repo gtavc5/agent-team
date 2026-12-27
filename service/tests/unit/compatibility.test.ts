@@ -4,7 +4,6 @@ import { testDirectory } from "./helpers/temp-directory";
 import * as path from "node:path";
 import { LocalHost } from "../../src/session/host";
 import { PiSession } from "../../src/session/pi";
-import { completedCompaction } from "../../src/session/pi-compaction";
 import type { SessionConfig, SessionState } from "../../src/session/types";
 import { globalCommands } from "../../src/workspace/commands";
 import { Server } from "../../src/server/server";
@@ -17,7 +16,6 @@ import {
   saveIndex,
   saveWorkspace,
 } from "../../src/workspace/state";
-import { summarizeEvent } from "../../src/workspace/summary";
 import {
   isContextClearedMessage,
   isInterruptedMessage,
@@ -27,7 +25,6 @@ import {
 } from "../../src/workspace/types";
 import { originLabel as serverOriginLabel, Workspace } from "../../src/workspace/workspace";
 import { INTERRUPTED_REPLY_MARKER, isForkableAnchorReply } from "../../../shared/aside";
-import { isCompletedCompactEvent } from "../../../shared/stream-events";
 import { originLabel as webviewOriginLabel } from "../../../webview/src/domain/client";
 import { yaatLayout } from "../../src/storage/layout";
 import type { WorkspaceRegistry } from "../../src/server/workspace-registry";
@@ -407,48 +404,6 @@ describe("structured state fields, legacy disk compatibility, and unified origin
     expect(isInterruptedMessage(cut)).toBe(true);
     await ws.dispose();
     await crashRestored.dispose();
-  });
-
-  it("handles structured compact phase and legacy compaction prose identically", () => {
-    expect(
-      isCompletedCompactEvent({ kind: "compact", content: "上下文已压缩", phase: "completed" }),
-    ).toBe(true);
-    expect(
-      isCompletedCompactEvent({ kind: "compact", content: "Context compacted", phase: "started" }),
-    ).toBe(false);
-    expect(
-      isCompletedCompactEvent({ kind: "compact", content: "Context compacted", phase: "failed" }),
-    ).toBe(false);
-    expect(
-      isCompletedCompactEvent({
-        kind: "compact",
-        content: "Context compacted (overflow): 5000 → ~2000 tokens",
-      }),
-    ).toBe(true);
-    expect(
-      isCompletedCompactEvent({ kind: "compact", content: "Compacting context (overflow)" }),
-    ).toBe(false);
-
-    const ok = completedCompaction(
-      {
-        reason: "overflow",
-        aborted: false,
-        result: { tokensBefore: 5000, estimatedTokensAfter: 2000 },
-      },
-      100_000,
-      () => undefined,
-    );
-    expect(ok.event.phase).toBe("completed");
-    expect(isCompletedCompactEvent(ok.event)).toBe(true);
-    expect(summarizeEvent(ok.event).phase).toBe("completed");
-
-    const aborted = completedCompaction(
-      { reason: "manual", aborted: true },
-      100_000,
-      () => undefined,
-    );
-    expect(aborted.event.phase).toBe("failed");
-    expect(isCompletedCompactEvent(aborted.event)).toBe(false);
   });
 
   it("formats originLabel identically across server and webview", () => {

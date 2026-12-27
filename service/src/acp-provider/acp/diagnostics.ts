@@ -5,7 +5,7 @@ import { performance } from "node:perf_hooks";
 import { ensurePrivateDir, PRIVATE_FILE_MODE } from "../../storage/layout";
 import { resolveConfigRoot } from "../primitives/config";
 import { AntigravityAcpError } from "../primitives/errors";
-import { parseAcpRetry } from "./quota";
+import { isHardQuotaError, parseAcpRetry } from "./quota";
 
 export const DIAGNOSTIC_FILE_BYTES = 256 * 1024;
 export const DIAGNOSTIC_FILE_COUNT = 10;
@@ -130,7 +130,7 @@ export class AcpDiagnostics {
   }
 
   stderr(line: string): void {
-    if (/429|RESOURCE_EXHAUSTED/iu.test(line))
+    if (/429|RESOURCE_EXHAUSTED/iu.test(line) || isHardQuotaError(line))
       this.write({ event: "stderr", category: "rate-limit" });
     if (/retry|backoff/iu.test(line)) {
       const delay =

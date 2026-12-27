@@ -5,7 +5,7 @@ import { LfJsonLineDecoder } from "./lf-json";
 import type { PanelOp, PanelRequest, PanelToolsetFrame } from "./panel-dispatch";
 
 const limit = 1024 * 1024;
-export type Auth = { kind: "auth"; key: string; token: string };
+export type Auth = { kind: "auth"; token: string };
 export type Reply = { id: string; result?: unknown; error?: string };
 export type ToHost = Auth | PanelOp | { kind: "cancel"; id: string };
 export type ToPi =
@@ -26,9 +26,9 @@ export class PanelSocket {
     socket.once("close", () => this.life.abort(new Error("Panel connection closed")));
   }
 
-  static connect(port: number, key: string, token: string) {
+  static connect(port: number, token: string) {
     const peer = new PanelSocket(createConnection({ host: "127.0.0.1", port }));
-    peer.send({ kind: "auth", key, token });
+    peer.send({ kind: "auth", token });
     return peer;
   }
 

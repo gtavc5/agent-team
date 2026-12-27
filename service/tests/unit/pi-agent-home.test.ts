@@ -94,8 +94,19 @@ it("merges managed subagent defaults below host overrides, never emits removed a
   const presetDefaults = {
     scout: { model: "openai-codex/gpt-6.3-astra", thinking: "low" },
     worker: { model: "openai-codex/gpt-6.2-sol", thinking: "medium" },
-    reviewer: { model: "deepseek/deepseek-flash", thinking: "high" },
+    reviewer: { model: "openai-codex/gpt-6.3-astra", thinking: "low" },
     researcher: { model: "antigravity-acp/gemini-helium", thinking: "xhigh" },
+  };
+  const providerDefaults = {
+    "openai-codex": {
+      reviewer: { model: "antigravity-acp/gemini-helium", thinking: "high" },
+    },
+    "antigravity-acp": {
+      reviewer: { model: "openai-codex/gpt-6.3-astra", thinking: "low" },
+    },
+    "google-ai-ultra": {
+      reviewer: { model: "openai-codex/gpt-6.3-astra", thinking: "low" },
+    },
   };
   const allPresets = Object.values(presetDefaults).map(({ model }) => model);
   const prepare = (piWebResearch?: boolean | "auto", piPresetModels?: string[]) => {
@@ -115,6 +126,7 @@ it("merges managed subagent defaults below host overrides, never emits removed a
   const dir = fs.realpathSync(path.resolve(__dirname, "../../../dist/managed-agents"));
   const enabled = {
     ...host,
+    compaction: { modelOverrides: expect.any(Object) as unknown },
     subagents: {
       ...subagents,
       agentScanDirs: [dir, "custom"],
@@ -125,6 +137,7 @@ it("merges managed subagent defaults below host overrides, never emits removed a
         reviewer: { ...presetDefaults.reviewer },
         researcher: { ...presetDefaults.researcher, description: "mine" },
       },
+      agentOverridesByProvider: providerDefaults,
     },
     packages: [],
     defaultProjectTrust: "always",
@@ -141,6 +154,7 @@ it("merges managed subagent defaults below host overrides, never emits removed a
       worker: { ...presetDefaults.worker },
       reviewer: { ...presetDefaults.reviewer },
     },
+    agentOverridesByProvider: providerDefaults,
   });
   // Strip removed 0.91.0 `advertise` keys from inherited host agentOverrides and agentOverridesByProvider
   // without mutating host settings.json.
@@ -402,6 +416,7 @@ it("deduplicates unchanged settings.json writes and rewrites on content, mode, o
   const settingsPath = first.settingsPath;
   expect(JSON.parse(fs.readFileSync(settingsPath, "utf8"))).toEqual({
     enabledModels: ["m1"],
+    compaction: { modelOverrides: expect.any(Object) as unknown },
     subagents: { agentOverrides: disabledCliAgents },
     defaultProjectTrust: "always",
     skills: [expect.stringContaining("yaat-browser")],
@@ -432,6 +447,7 @@ it("deduplicates unchanged settings.json writes and rewrites on content, mode, o
   if (process.platform !== "win32") expect(afterChanged.mode & 0o777).toBe(0o600);
   expect(JSON.parse(fs.readFileSync(settingsPath, "utf8"))).toEqual({
     enabledModels: ["m2"],
+    compaction: { modelOverrides: expect.any(Object) as unknown },
     subagents: { agentOverrides: disabledCliAgents },
     defaultProjectTrust: "always",
     skills: [expect.stringContaining("yaat-browser")],

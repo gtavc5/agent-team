@@ -1,3 +1,4 @@
+import { FALLBACK_MODELS, restoreModels } from "../../acp-provider/primitives/models";
 import {
   ACP,
   ACP_MCP_TIMEOUT_SECONDS,
@@ -5,6 +6,15 @@ import {
   DEFAULT_BINDING_IDLE_MS,
 } from "../../acp-provider/primitives/constants";
 
+export {
+  bodyDigest,
+  summaryGuidance,
+  verifiedProjection,
+  historyKey,
+  registerContinuity,
+  readContinuity,
+  type PiContinuity,
+} from "../../acp-provider/primitives/continuity";
 export { collectNativeFiles } from "../../acp-provider/acp/events";
 
 const instructions = [
@@ -48,3 +58,21 @@ export function providerCapabilities(id: unknown, api?: unknown) {
 export function allowsBoundarySteer(id: string, extensionLoaded: boolean) {
   return !providerCapabilities(id).explicitSteer || extensionLoaded;
 }
+
+// Pi 1.11 bails out before session_before_compact when its character
+// estimate finds no cut. Only let the bundled provider choose its own
+// retention. It restores the normal recent-token target inside the hook.
+export function acpCompactionSettings(stored: unknown[] = []) {
+  const ids = [...FALLBACK_MODELS, ...restoreModels(stored)].flatMap((m) => [
+    m.id,
+    ...Object.values(m.thinkingLevelMap ?? {}).filter((v): v is string => typeof v === "string"),
+  ]);
+  return {
+    modelOverrides: Object.fromEntries(ids.map((id) => [`${ACP}/${id}`, { keepRecentTokens: 1 }])),
+  };
+}
+
+// The tsx service entry also imports this adapter under CommonJS. Only the
+// ESM Pi extension can load the renderer and its import-only Pi AI package.
+export const acpPromptRenderer = async () =>
+  (await import("../../acp-provider/stream/context")).buildPromptParts;

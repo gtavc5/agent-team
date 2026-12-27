@@ -29,7 +29,7 @@ import type { HostRegistry } from "../session/host";
 import type { PromptEnvelope } from "../session/types";
 import type { SessionConfig } from "../session/types";
 import { asideUserText, buildAsidePrompt, hasAcceptedAsideTurn } from "../workspace/aside-context";
-import { genId } from "../workspace/dispatcher";
+import { genId } from "../storage/id";
 import type { HistoryResidency } from "../workspace/history-residency";
 import type {
   AgentEntry,

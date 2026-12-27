@@ -82,6 +82,7 @@ export class ScheduleStore {
       throw new Error("Schedule time must be a valid future timestamp");
     if (typeof input.text !== "string" || !input.text.trim())
       throw new Error("Schedule text is required");
+    const id = randomUUID();
     const entry: ScheduledMessage = {
       workspaceId: input.workspaceId,
       ...(input.agentId && { agentId: input.agentId }),
@@ -89,8 +90,8 @@ export class ScheduleStore {
       trigger: { kind: "once", runAt: start },
       createdBy: input.createdBy,
       createdAt: now,
-      id: randomUUID(),
-      triggerId: `schedule-${randomUUID()}`,
+      id,
+      triggerId: `schedule-${id}`,
       status: "scheduled",
     };
     this.observeClock(now);

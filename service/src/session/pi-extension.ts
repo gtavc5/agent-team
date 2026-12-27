@@ -1,15 +1,18 @@
 import {
+  convertToLlm,
   createBashToolDefinition,
   SettingsManager,
   type ExtensionAPI,
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
+import { getCurrentSystemPrompt } from "@earendil-works/pi-ai";
 import { once } from "node:events";
 import { Errors } from "typebox/value";
 import { realpathSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { replayNeedsCompaction } from "./pi-replay-context";
+import { statelessPiReplay } from "./pi-token-estimate";
+import { projectStatelessContext, replayNeedsCompaction } from "./pi-replay-context";
 import piCompactLow from "./pi-compact-low";
 import piBashTimeout from "./pi-bash-timeout";
 import piTransientRetry from "./pi-transient-retry";
@@ -20,7 +23,16 @@ import { READ_ONLY_PI_TOOLS } from "../../../shared/aside";
 import { oauthAdapters, type OAuthQuotaContext } from "../quota/oauth";
 import { QuotaAdapterRegistry } from "../quota/registry";
 import type { QuotaWindow } from "../quota/schema";
-import { providerCapabilities, allowsBoundarySteer, bundledProvider } from "./acp/capabilities";
+import {
+  acpPromptRenderer,
+  registerContinuity,
+  readContinuity,
+  verifiedProjection,
+  type PiContinuity,
+  providerCapabilities,
+  allowsBoundarySteer,
+  bundledProvider,
+} from "./acp/capabilities";
 
 import type * as Wire from "./panel-dispatch";
 import { row as object } from "./lf-json";
@@ -83,6 +95,65 @@ async function registerChildExtensions(root: string, sessionId: string, acpEntry
   return api.registerRequiredChildExtensions(options);
 }
 
+// A surviving ACP conversation sends only its delta. After a provider switch
+// or an unacknowledged checkpoint, budget the full rebuild before the write
+// fence, then check the newly persisted projection with the same pending text.
+async function acpReplayNeedsCompaction(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  target: string,
+  pending: string[],
+) {
+  const model = ctx.model;
+  if (
+    model?.provider !== bundledProvider.id ||
+    model.api !== bundledProvider.id ||
+    `${model.provider}/${model.id}` !== target
+  )
+    throw new Error("Pi model changed before ACP replay estimation");
+  const branch = ctx.sessionManager.getBranch();
+  if (!pending.length && branch.at(-1)?.type !== "compaction") return false;
+  for (let i = branch.length - 1; i >= 0; i--) {
+    const e = branch[i];
+    if (e.type === "compaction") break;
+    if (e.type !== "message" || e.message.role !== "assistant") continue;
+    if (e.message.provider === model.provider && e.message.stopReason === "stop") return false;
+    break;
+  }
+  const projected = convertToLlm(ctx.sessionManager.buildSessionProjection().messages);
+  const messages = projected.filter((m) => m.role !== "system");
+  if (!messages.length) return false;
+  const systemPrompt = getCurrentSystemPrompt(projected) || ctx.getSystemPrompt();
+  const live = await readContinuity(
+    pi,
+    messages,
+    branch.some((e) => e.type === "compaction"),
+    ctx.signal ?? AbortSignal.timeout(3000),
+  );
+  for (const content of pending) messages.push({ role: "user", content, timestamp: 0 });
+  const buildPromptParts = await acpPromptRenderer();
+  try {
+    buildPromptParts(
+      { messages, systemPrompt },
+      true,
+      undefined,
+      undefined,
+      0,
+      "",
+      verifiedProjection(messages, live),
+    );
+    return false;
+  } catch (error) {
+    if (object(error).code !== "overflow") throw error;
+    // Pi suppresses compact altogether when the leaf is a checkpoint.
+    // Record this failed rebuild without appending the unsent prompt.
+    const leaf = branch.at(-1);
+    if (leaf?.type === "compaction")
+      pi.appendEntry("yaat-acp-replay-overflow", { checkpoint: leaf.id });
+    return true;
+  }
+}
+
 export default function piExtension(pi: ExtensionAPI) {
   piCompactLow(pi);
   piBashTimeout(pi);
@@ -121,8 +192,7 @@ export default function piExtension(pi: ExtensionAPI) {
     });
   }
   const token = env.YAAT_PANEL_TOKEN;
-  const port = Number(env.YAAT_PANEL_PORT),
-    key = env.YAAT_PANEL_KEY;
+  const port = Number(env.YAAT_PANEL_PORT);
   let peer: PanelSocket | undefined;
   const life = new AbortController();
   const signal = life.signal;
@@ -151,7 +221,18 @@ export default function piExtension(pi: ExtensionAPI) {
   });
 
   // Do not open a panel connection if a detached child loads this via ambient settings.
-  if (!port || !key || !token || env.PI_SUBAGENT_CHILD) return;
+  if (!port || !token || env.PI_SUBAGENT_CHILD) return;
+
+  const unregister = registerContinuity(pi, async ({ keys, task, signal: cancel }) => {
+    if (!peer || !connected) throw new Error("Panel connection unavailable");
+    return (await peer.request(
+      // A colliding tool name can prevent the panel reader from being
+      // registered. In that case no replacement would be recoverable.
+      { kind: "continuity", keys: names().includes("read_entry") ? keys : [], task },
+      AbortSignal.any([cancel, signal, AbortSignal.timeout(2500)]),
+    )) as PiContinuity;
+  });
+  signal.addEventListener("abort", unregister, { once: true });
 
   const rawDelegation = env.YAAT_PI_SUBAGENTS_DELEGATION;
   const subagentDelegation: PiSubagentsDelegation | undefined =
@@ -301,10 +382,25 @@ export default function piExtension(pi: ExtensionAPI) {
   ) {
     const reply = { kind: "reply" as const, id: f.id };
     try {
-      const result =
-        f.kind === "replay_check"
-          ? replayNeedsCompaction(ctx.model, ctx.sessionManager, ctx.modelRegistry, f.target)
-          : await subagents(f.method, f.params);
+      let result: unknown;
+      if (f.kind === "subagents") result = await subagents(f.method, f.params);
+      else if (f.pending) result = await acpReplayNeedsCompaction(pi, ctx, f.target, f.pending);
+      else {
+        const { messages } = ctx.sessionManager.buildSessionProjection();
+        const live = await readContinuity(
+          pi,
+          messages,
+          messages.some((m) => m.role === "compactionSummary"),
+          socket.signal,
+        );
+        result = replayNeedsCompaction(
+          ctx.model,
+          ctx.sessionManager,
+          ctx.modelRegistry,
+          f.target,
+          live,
+        );
+      }
       if (!socket.signal.aborted) socket.send({ ...reply, result });
     } catch (error) {
       if (!socket.signal.aborted) socket.send({ ...reply, error: String(error).slice(0, 1024) });
@@ -376,7 +472,7 @@ export default function piExtension(pi: ExtensionAPI) {
     let restore: string[] = [];
     while (!signal.aborted) {
       try {
-        const socket = (peer = PanelSocket.connect(port, key!, token!));
+        const socket = (peer = PanelSocket.connect(port, token!));
         socket.read<ToPi>((frame) => {
           if (frame.kind === "auth_error") return life.abort();
           if (!connected && frame.kind !== "toolset") return socket.close();
@@ -562,9 +658,24 @@ export default function piExtension(pi: ExtensionAPI) {
     if (authenticated) return { message: authenticated as typeof message };
   });
 
-  pi.on("context", ({ messages }) => {
-    const projected = recovery.projectPiRecoveryContext(messages) as typeof messages | undefined;
-    return projected && { messages: projected };
+  pi.on("context", ({ messages }, ctx) => {
+    const recovered = recovery.projectPiRecoveryContext(messages) as typeof messages | undefined;
+    if (
+      !started ||
+      !connected ||
+      !ctx.model ||
+      !statelessPiReplay(ctx.model.provider, ctx.model.api)
+    )
+      return recovered && { messages: recovered };
+    const current = recovered ?? messages;
+    return readContinuity(
+      pi,
+      current,
+      current.some((m) => m.role === "compactionSummary"),
+      ctx.signal ?? signal,
+    ).then((live) => ({
+      messages: projectStatelessContext(current, live),
+    }));
   });
 
   pi.on("turn_end", async (event, ctx) => {
