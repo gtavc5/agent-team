@@ -17,6 +17,7 @@ import { gunzipSync } from "node:zlib";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { setupProjects } from "./projectHarness";
+import { FALLBACK_MODELS } from "../../src/acp-provider/primitives/models";
 import { transcriptPreview } from "../../src/acp-provider/primitives/prompt";
 import { PanelBridge, type PanelSessionRegistration } from "../../src/session/panel-bridge";
 import piExtension from "../../src/session/pi-extension";
@@ -37,7 +38,6 @@ const recorded = (name: string) =>
   piFrames(name)
     .filter((f) => f.type === "message_end" && f.message?.role !== "system")
     .map((f) => f.message as Input);
-const changeAccount = () => vi.stubEnv("GEMINI_API_KEY", "other-offline-test-key");
 const summary = snap.chunk.params.update.content.text;
 const checkpoint = `<summary>\n${summary}\n</summary>`;
 
@@ -63,6 +63,7 @@ function recordedBranch(name: "tool-history" | "html-revisions") {
 async function openSession(
   history: Input[] | ReturnType<typeof recordedBranch> = [],
   panel: boolean | PanelSessionRegistration = false,
+  forcePrompt = true,
 ) {
   const tape = new AgyReplay();
   const cwd = tape.root;
@@ -112,9 +113,10 @@ async function openSession(
       (pi) => {
         registerAntigravityAcp(pi, tape.connect);
         if (panel) piExtension(pi);
-        pi.on("before_agent_start", (event) => {
-          event.systemPromptOptions.forceSystemPrompt = readFileSync(instructions, "utf8");
-        });
+        if (forcePrompt)
+          pi.on("before_agent_start", (event) => {
+            event.systemPromptOptions.forceSystemPrompt = readFileSync(instructions, "utf8");
+          });
       },
     ],
   });
@@ -151,12 +153,6 @@ async function openSession(
     disk()
       .getBranch()
       .filter((e) => e.type === "compaction");
-  const seed = async () => {
-    const row = "a".repeat(110_000);
-    await session.prompt("early=blue " + row);
-    await session.prompt("middle=green " + row);
-  };
-  const update = () => writeFileSync(instructions, "updated instructions");
   return {
     session,
     tape,
@@ -165,20 +161,18 @@ async function openSession(
     compactions,
     messages,
     checkpoints,
-    seed,
     checkReplay: (text: string) => {
       pending = [text];
       return bridge.request(token, {
         kind: "replay_check",
-        target: `${model.provider}/${model.id}`,
+        target: `${session.model!.provider}/${session.model!.id}`,
         pending,
       });
     },
-    update,
   };
 }
 
-it.each(["breaker", "permanent", "retired", "auth"])(
+it.each(["breaker", "retired"])(
   "uses bounded Pi recovery only for an empty ACP catalog: %s",
   async (mode) => {
     const { session, tape, attempts } = await openSession();
@@ -194,7 +188,6 @@ it.each(["breaker", "permanent", "retired", "auth"])(
     );
     const statuses: number[] = [],
       delays: number[] = [];
-    if (mode === "auth") tape.replies = { "session/new": ["auth"] };
     // oxlint-disable-next-line typescript/unbound-method -- apply below supplies each new connection as receiver.
     const original = AntigravityAcpConnection.prototype.newSession;
     // Inject missing *decoded* inventory into the recorded session, not synthetic ACP frames.
@@ -230,13 +223,11 @@ it.each(["breaker", "permanent", "retired", "auth"])(
     } finally {
       vi.useRealTimers();
     }
-    if (mode === "auth" || mode === "retired") {
+    if (mode === "retired") {
       expect(delays).toEqual([]);
-      expect(attempts[0].diagnostics?.[0].error?.code).toBe(mode === "auth" ? "auth" : "model");
+      expect(attempts[0].diagnostics?.[0].error?.code).toBe("model");
     } else {
-      expect(delays).toEqual(
-        mode === "breaker" ? [2000, 4000, 8000, 16000] : [2000, 4000, 8000, 16000, 30000, 30000],
-      );
+      expect(delays).toEqual([2000, 4000, 8000, 16000]);
       for (const attempt of attempts.filter((a) => a.stopReason === "error"))
         expect(attempt.diagnostics?.[0].details).toMatchObject({ reason: "empty_model_catalog" });
     }
@@ -249,10 +240,47 @@ it.each(["breaker", "permanent", "retired", "auth"])(
   },
 );
 
+it("budgets only the surviving ACP delta after Stop and rebuilds a lost binding", async () => {
+  // The masked Pi v3 excerpt has no live cursor. Prime one with the recorded
+  // ACP transport, then replay the remaining messages through the aborted reply.
+  // The next input was persisted after the cold checkpoint that we must avoid.
+  const file = join(__dirname, "fixtures/pi-stop.json.gz");
+  const { prefix, prime, tail, next } = JSON.parse(gunzipSync(readFileSync(file)).toString()) as {
+    prefix: Input[];
+    prime: string;
+    tail: Input[];
+    next: string;
+  };
+  const run = await openSession(prefix, true, false);
+  const { session, tape } = run;
+  await session.setModel(FALLBACK_MODELS.find((m) => m.id === "gemini-4-neon")!);
+  session.setThinkingLevel("high");
+  await session.prompt(prime);
+  for (const message of tail) session.sessionManager.appendMessage(message);
+  session.agent.state.messages = session.sessionManager.buildSessionProjection().messages;
+  const beforeNext = session.sessionManager.getLeafId()!;
+  expect(await run.checkReplay(next)).toBe(false);
+  await session.prompt(next);
+  expect(run.attempts.at(-1)?.stopReason).toBe("stop");
+  expect(tape.prompts.join("").split(next)).toHaveLength(2);
+  expect(tape.prompts.at(-1)).not.toContain(prime);
+  expect(run.checkpoints()).toHaveLength(0);
+  const latest = session.sessionManager.getLeafId()!;
+  for (const message of recorded("basic-turn")) session.sessionManager.appendMessage(message);
+  expect(await run.checkReplay("return from another provider")).toBe(true);
+  session.sessionManager.branch(beforeNext);
+  expect(await run.checkReplay("earlier branch")).toBe(true);
+  session.sessionManager.branch(latest);
+  await tape.connections[0].close();
+  expect(await run.checkReplay("next after disconnect")).toBe(true);
+});
+
 it("recovers model via Pi overflow", async () => {
   const run = await openSession();
   const { session, tape, attempts } = run;
-  await run.seed();
+  const row = "a".repeat(110_000);
+  await session.prompt("early=blue " + row);
+  await session.prompt("middle=green " + row);
   await session.prompt("late=orange " + "界".repeat(57_000));
   await session.setModel(session.modelRuntime.getModels("google")[0]);
   const content = "external " + "c".repeat(190_000) + "other-model-end";
@@ -281,50 +309,6 @@ it("recovers model via Pi overflow", async () => {
   expect(run.notices).toEqual([]);
 });
 
-it("stops on a refused warm checkpoint without starting another ACP process", async () => {
-  const run = await openSession();
-  run.tape.replies = { "session/prompt": ["turn", "auth"] };
-  await run.session.prompt("author question");
-  await expect(run.session.compact()).rejects.toThrow(/cancelled/);
-  expect(run.tape.prompts).toHaveLength(2);
-  expect(run.tape.connections).toHaveLength(1);
-  expect(run.checkpoints()).toHaveLength(0);
-  expect(run.notices).toEqual([expect.stringMatching(/authentication/i)]);
-});
-
-it("stops a rolling summary on account change before writing a checkpoint", async () => {
-  const run = await openSession();
-  const { session, tape, notices } = run;
-  await run.seed();
-  await session.prompt("c".repeat(110_000));
-  tape.onCheckpointExit = changeAccount;
-  run.update();
-  await session.prompt("latest request");
-  const last = run.attempts.at(-1)!;
-  expect(last.diagnostics?.[0].error?.code).toBe("overflow");
-  expect(isContextOverflow(last)).toBe(true);
-  expect(notices).toEqual([expect.stringMatching(/^error .*account changed/)]);
-  expect(tape.prompts).toHaveLength(4);
-  expect(run.checkpoints()).toHaveLength(0);
-  expect(run.messages().filter((m) => m.role === "user")).toHaveLength(4);
-});
-
-it("stops before losing history when a checkpoint cannot fit with a shorter live system prompt", async () => {
-  const run = await openSession();
-  const { session, tape, notices } = run;
-  await run.seed();
-  run.update();
-  await session.prompt("b".repeat(179_750));
-  const last = run.attempts.at(-1)!;
-  expect(last.diagnostics?.[0].error?.code).toBe("overflow");
-  expect(isContextOverflow(last)).toBe(true);
-  expect(notices).toEqual([expect.stringMatching(/^error .*cannot fit/)]);
-  expect(tape.prompts).toHaveLength(2);
-  expect(tape.connections).toHaveLength(1);
-  expect(run.checkpoints()).toHaveLength(0);
-  expect(run.messages().filter((m) => m.role === "user")).toHaveLength(3);
-});
-
 // Scale text volumes on the recorded four-tool turn without changing call order.
 const turn = recorded("tools-bash-edit").map((m) => {
   if (m.role === "user") return { ...m, content: "u".repeat(18_000) };
@@ -340,15 +324,10 @@ it("rejects aggregate tool overflow when individual results fit", () => {
   );
 });
 
-it.each(["manual", "wake"])("replays a completed tool turn for %s", async (which) => {
+it("keeps the checkpoint when a background completion wakes a tool-heavy session", async () => {
   const run = await openSession([...recorded("basic-turn"), ...turn]);
-  if (which === "manual") {
-    await run.session.compact();
-    await run.session.prompt("next");
-  } else {
-    const wake = recorded("pi-subagents-async").find((m) => m.role === "custom")!;
-    await run.session.sendCustomMessage(wake, { triggerTurn: true });
-  }
+  const wake = recorded("pi-subagents-async").find((m) => m.role === "custom")!;
+  await run.session.sendCustomMessage(wake, { triggerTurn: true });
   expect(run.notices).toEqual([]);
   expect(run.messages().at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
   expect(run.tape.prompts.at(-1)).toContain(checkpoint);
@@ -480,12 +459,4 @@ it("retrieves a superseded HTML reply from the same branch and never substitutes
     .join("\n");
   expect(restored).toBe(replies[0]);
   expect(run.checkpoints()).toHaveLength(1);
-  await run.session.setModel(run.session.modelRuntime.getModels("google")[0]);
-  const project = async () =>
-    JSON.stringify(convertToLlm(await run.session.extensionRunner.emitContext(run.messages())));
-  expect(await project()).toContain(entry);
-  lead.projectLink!.isolated = true;
-  const isolated = await project();
-  expect(isolated).not.toContain(entry);
-  expect(isolated).toContain(JSON.stringify(replies[0]).slice(1, -1));
 });

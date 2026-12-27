@@ -1357,6 +1357,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
       this.syncSteerTurn();
     }
     const history = () => compactionEntries(this.native, this.config.cwd);
+    const reason = this.life.phase === "precompacting" ? "pre-dispatch" : f.reason;
 
     if (f.type === "compaction_start") {
       const startedAt = Date.now();
@@ -1381,7 +1382,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
       this.event({
         kind: "compact",
         phase: "started",
-        content: `Compacting context (${String(f.reason)})`,
+        content: `Compacting context (${String(reason)})`,
       });
       return;
     }
@@ -1390,7 +1391,12 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
       if (f.willRetry) this.provider.retry();
       const at = Date.now();
       const window = this.catalog.find()?.contextWindow;
-      const { event, marker } = completedCompaction(f, window, history, turn?.compactionFloor);
+      const { event, marker } = completedCompaction(
+        { ...f, reason },
+        window,
+        history,
+        turn?.compactionFloor,
+      );
       if (turn) {
         const durationMs =
           turn.compactionStartedAt === undefined

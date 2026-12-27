@@ -6,6 +6,8 @@ import type {
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import type { Message, Model } from "@earendil-works/pi-ai";
+import { resolveAcpModelId } from "./primitives/models";
 
 import { inspectAcpRuntime } from "./agy";
 import { forkOrigin } from "./acp/fork";
@@ -34,6 +36,22 @@ export function registerAntigravityAcp(
   const { runtime, provider } = shared;
   pi.registerProvider(provider);
   registerCompaction(pi, runtime);
+
+  pi.events.on("yaat:acp-replay", (data) => {
+    const request = data as {
+      sessionId: string;
+      model: Model<"antigravity-acp">;
+      projected: Message[];
+      continuation?: ReturnType<typeof runtime.replayContinuation>;
+    };
+    const level = pi.getThinkingLevel();
+    const modelId = resolveAcpModelId(request.model, level === "off" ? undefined : level);
+    request.continuation = runtime.replayContinuation(
+      request.sessionId,
+      modelId,
+      request.projected,
+    );
+  });
 
   function helperLoadout(names: string[], providerId: string | undefined): string[] {
     const helpers = [PERMISSION_TOOL_NAME];

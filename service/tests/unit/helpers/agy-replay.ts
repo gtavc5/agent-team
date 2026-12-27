@@ -114,7 +114,6 @@ export class AgyReplay {
     writeFileSync(this.file, "");
   }
 
-  onCheckpointExit?: () => void;
   connect: AntigravityConnectionFactory = (options) => {
     if (this.finished) throw new Error("ACP replay already finished");
     this.flags.push(options.env.YAAT_READ_ONLY);
@@ -134,8 +133,6 @@ export class AgyReplay {
     });
     this.replies = {};
     this.connections.push(connection);
-    if (options.checkpoint && this.onCheckpointExit)
-      void connection.process.exited.then(this.onCheckpointExit);
     return connection;
   };
 

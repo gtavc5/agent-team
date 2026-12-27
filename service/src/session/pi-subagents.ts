@@ -250,14 +250,19 @@ export class PiSubagents {
     const taskId = key(run, child);
     const card = this.cards.get(taskId);
     const previous = card?.info;
-    if (previous && !isLive(previous.status) && !(output && card?.provisional)) return;
+    const live = isLive(status);
+    if (
+      previous &&
+      !isLive(previous.status) &&
+      (live || !card?.provisional || (!output && data.exitCode == null))
+    )
+      return;
 
     const background = this.runs.get(run);
     seed ??= background?.seeds?.get(child) ?? background?.seeds?.get("");
     const label = (data.label !== child ? human(data.label) : undefined) ?? card?.label;
     const sessionName = human(data.sessionName) ?? card?.sessionName;
     const agentType = human(data.agent) ?? previous?.agentType ?? seed?.agent;
-    const live = isLive(status);
     const trace =
       card?.trace ?? (!previous || isLive(previous.status) ? new PiChildTrace() : undefined);
     const updatedTrace = trace?.update(
@@ -290,7 +295,9 @@ export class PiSubagents {
       : count(usage.totalTokens ?? data.totalTokens);
     const prior = previous?.usage?.totalTokens;
     const tokens = reported == null ? prior : Math.max(prior ?? 0, reported);
-    const toolUses = count(usage.toolUses ?? data.toolUses ?? data.toolCount ?? activity.toolCount);
+    const toolUses =
+      count(usage.toolUses ?? data.toolUses ?? data.toolCount ?? activity.toolCount) ??
+      trace?.toolUses;
     const duration = count(data.durationMs ?? activity.durationMs);
     const since = card?.since ?? (count(data.startedAt) || Date.now());
     const elapsed = duration ?? previous?.usage?.durationMs;
@@ -326,7 +333,7 @@ export class PiSubagents {
               toolUses: toolUses ?? previous?.usage?.toolUses ?? 0,
               durationMs: elapsed ?? previous?.usage?.durationMs ?? 0,
             },
-      durationMs: live ? undefined : (duration ?? previous?.durationMs),
+      durationMs: live && background ? undefined : (duration ?? previous?.durationMs),
       status,
       cancellable: !!background && live,
     };
@@ -355,7 +362,10 @@ export class PiSubagents {
         description: agentType || label || sessionName || seed?.label ? info.description : "",
         events,
       });
-    if (changed) this.show(live ? "subagent_progress" : "subagent_done", info);
+    // A settled workflow child can receive its formal output when the group
+    // returns. Enrichment already updates the existing terminal card.
+    if (changed && (!previous || isLive(previous.status) || previous.status !== status))
+      this.show(live ? "subagent_progress" : "subagent_done", info);
   }
 
   private hasPendingAsyncLaunch(): boolean {
@@ -432,10 +442,17 @@ export class PiSubagents {
     if (workflow.length) workflow.forEach(merge);
     else progress.forEach(merge);
     results.forEach(merge);
+    for (const entry of rows(row(details.workflow).trace)) {
+      if (entry.operation !== "run" || !text(entry.runId) || count(entry.durationMs) == null)
+        continue;
+      const child = children.get(text(entry.key) ?? "");
+      if (child && child.runId === entry.runId) child.durationMs = entry.durationMs;
+    }
 
     for (const [child, data] of children) {
       const exec = row(data.execution);
       const execStatus = text(exec.status);
+      const output = text(data.finalOutput) ?? text(data.error) ?? text(exec.error);
       if (execStatus === "detached" || data.detached === true) {
         const existing = this.cards.get(key(run, child));
         if (done && existing && isLive(existing.info.status) && !existing.info.cancellable) {
@@ -444,7 +461,7 @@ export class PiSubagents {
             child,
             data,
             "stopped",
-            text(data.finalOutput ?? data.error ?? exec.error),
+            output,
             callId,
             seeds?.get(child) ?? seeds?.get(""),
           );
@@ -461,16 +478,25 @@ export class PiSubagents {
             : data.exitCode != null || text(data.error ?? exec.error)
               ? "failed"
               : undefined;
-      const status = done
-        ? mapped && !isLive(mapped)
+      // A workflow reports each child's settlement before the group returns.
+      const status =
+        mapped && !isLive(mapped) && (done || workflow.length)
           ? mapped
-          : fallback
-        : mapped === "queued"
-          ? "queued"
-          : "running";
+          : done
+            ? fallback
+            : mapped === "queued"
+              ? "queued"
+              : "running";
       if (!status) continue;
-      const output = done ? text(data.finalOutput ?? data.error ?? exec.error) : undefined;
-      this.project(run, child, data, status, output, callId, seeds?.get(child) ?? seeds?.get(""));
+      this.project(
+        run,
+        child,
+        data,
+        status,
+        done ? output : undefined,
+        callId,
+        seeds?.get(child) ?? seeds?.get(""),
+      );
     }
   }
 

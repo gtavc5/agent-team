@@ -113,13 +113,6 @@ async function acpReplayNeedsCompaction(
     throw new Error("Pi model changed before ACP replay estimation");
   const branch = ctx.sessionManager.getBranch();
   if (!pending.length && branch.at(-1)?.type !== "compaction") return false;
-  for (let i = branch.length - 1; i >= 0; i--) {
-    const e = branch[i];
-    if (e.type === "compaction") break;
-    if (e.type !== "message" || e.message.role !== "assistant") continue;
-    if (e.message.provider === model.provider && e.message.stopReason === "stop") return false;
-    break;
-  }
   const projected = convertToLlm(ctx.sessionManager.buildSessionProjection().messages);
   const messages = projected.filter((m) => m.role !== "system");
   if (!messages.length) return false;
@@ -130,16 +123,30 @@ async function acpReplayNeedsCompaction(
     branch.some((e) => e.type === "compaction"),
     ctx.signal ?? AbortSignal.timeout(3000),
   );
+  const probe = {
+    sessionId: ctx.sessionManager.getSessionId(),
+    model,
+    projected,
+    continuation: undefined as
+      Promise<{ unseenStart: number; update: string } | undefined> | undefined,
+  };
+  const last = messages
+    .slice()
+    .reverse()
+    .find((m) => m.role === "assistant");
+  if (pending.length && last?.provider === model.provider && last.model === model.id)
+    pi.events.emit("yaat:acp-replay", probe);
+  const warm = await probe.continuation;
   for (const content of pending) messages.push({ role: "user", content, timestamp: 0 });
   const buildPromptParts = await acpPromptRenderer();
   try {
     buildPromptParts(
       { messages, systemPrompt },
-      true,
-      undefined,
+      !warm,
+      warm?.unseenStart,
       undefined,
       0,
-      "",
+      warm?.update,
       verifiedProjection(messages, live),
     );
     return false;

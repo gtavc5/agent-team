@@ -482,6 +482,43 @@ export class AntigravityRuntime {
     await this.dropBinding(key, binding, false);
   }
 
+  // A saved cursor alone cannot prove that agy still has the session. Only
+  // budget a delta against the live binding that would accept this history.
+  async replayContinuation(piSessionId: string, modelId: string, projected: Message[]) {
+    const key = `sid:${piSessionId}`;
+    const binding = await this.bindings.get(key)?.catch(() => undefined);
+    if (!binding) return;
+    const instructions = instructionsFor(projected);
+    const { piToolFingerprint } = await loadSdk();
+    if (
+      this.bindings.get(key) !== this.bindingPromises.get(binding) ||
+      isConnectionDead(binding.connection) ||
+      binding.checkpoint ||
+      binding.turnCompletion ||
+      binding.toolsFenced ||
+      binding.modelId !== modelId ||
+      binding.trust === "divergent" ||
+      binding.credentialId !== localCredentialId(process.env) ||
+      !samePathOrId(binding.cwd, this.sessionCwds.get(piSessionId) ?? process.cwd()) ||
+      binding.mode !== this.permissionMode ||
+      this.confirmedMode(binding) !== this.permissionMode ||
+      binding.readOnly !== readOnlyLaunch(instructions.tools) ||
+      binding.toolFingerprint !== piToolFingerprint(instructions.tools) ||
+      !binding.cursor.count ||
+      binding.delivered?.base !== instructions.base
+    )
+      return;
+    const messages = nonSystemMessages(projected);
+    if (!matchesPrefix(binding.cursor, messages)) return;
+    const unseenStart = unseenBoundary(binding, messages);
+    if (binding.expectedAssistant && unseenStart === binding.cursor.count) return;
+    const update = instructions.prepare(
+      binding.delivered,
+      binding.checkpoints.read(binding.home, binding.session.sessionId),
+    ).text;
+    return { unseenStart, update };
+  }
+
   /** Returns the current ACP binding ID, including a saved binding if the process is closed. */
   getActiveAcpSessionId(piSessionId: string): string | undefined {
     const pending = this.bindings.get(`sid:${piSessionId}`);
@@ -943,15 +980,7 @@ export class AntigravityRuntime {
         }
         binding.writer = writer;
         const fresh = binding.cursor.count === 0;
-        let unseenStart = binding.cursor.count;
-        const expected = context.messages[unseenStart];
-        if (
-          !fresh &&
-          expected?.role === "assistant" &&
-          binding.expectedAssistant === messageFingerprint(expected)
-        ) {
-          unseenStart += 1;
-        }
+        const unseenStart = unseenBoundary(binding, context.messages);
         const rewritten = binding.expectedAssistant && unseenStart === binding.cursor.count;
         const delivery = instructions.prepare(
           fresh ? undefined : binding.delivered,
@@ -2112,6 +2141,16 @@ function matchesPrefix(cursor: ConversationCursor, messages: Message[]) {
     messages.length >= cursor.count &&
     messagesFingerprint(messages.slice(0, cursor.count)) === cursor.digest
   );
+}
+
+function unseenBoundary(binding: Binding, messages: Message[]) {
+  const { count } = binding.cursor;
+  const expected = messages[count];
+  return count &&
+    expected?.role === "assistant" &&
+    binding.expectedAssistant === messageFingerprint(expected)
+    ? count + 1
+    : count;
 }
 
 function matchesCompletedHistory(
