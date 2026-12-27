@@ -20,8 +20,11 @@ import type { Message } from "./types";
 // so any substring (a path, an identifier, Chinese) is found. Built in a
 // worker thread (history-worker.ts); derived, so a new INDEX_VERSION or a
 // deleted or damaged file just rebuilds it.
-const INDEX_VERSION = 9;
+const INDEX_VERSION = 10;
 const COLD_AGE_MS = 7 * 86400_000;
+const TOOL_OUTPUT_COLD_AGE_MS = 3 * 86400_000;
+const coldAgeMs = (kind: EntryKind) =>
+  kind === "tool_output" ? TOOL_OUTPUT_COLD_AGE_MS : COLD_AGE_MS;
 // Level 19 runs synchronously in the index worker. Yield between small
 // chunks, keeping an individual entry intact even when larger.
 const CHUNK_BYTES = 128 * 1024;
@@ -910,9 +913,8 @@ export class HistoryIndex {
   private source: DatabaseSync | null = null;
   // Dirty sessions awaiting diff against history.db; "all" on cold open.
   private dirtySessions: Set<string> | "all" = "all";
-  private latest = new Map<string, number>();
-  private tierChecks = new Set<string>();
-  private nextExpiry = Infinity;
+  // Earliest timestamp when a currently warm entry expires; 0 forces an initial check.
+  private nextExpiry = 0;
   private todo: Array<{ session: string; message: string }> = [];
 
   constructor(
@@ -992,7 +994,8 @@ export class HistoryIndex {
               and not exists (select 1 from entries where chunk_id = old.chunk_id);
           end;
           create index warm_session on entries(session, ts) where chunk_id is null;
-          create index cold_session on entries(session, chunk_id) where chunk_id is not null;
+          create index warm_tool_output_ts on entries(ts) where chunk_id is null and kind = 'tool_output';
+          create index warm_other_ts on entries(ts) where chunk_id is null and kind != 'tool_output';
           create index entries_message on entries (session, message);
           create index entries_ts on entries (ts);
           create index entries_subagent_task_id on entries (subagent_task_id);
@@ -1073,7 +1076,7 @@ export class HistoryIndex {
     }
     if (budgetMs <= 0) return this.todo.length === 0;
     const deadline = start + budgetMs;
-    if (!this.todo.length) return this.balance(deadline);
+    if (!this.todo.length) return this.balance(deadline, true);
     const source = this.openSource();
     const readRow = source?.prepare(
       "select body, hash, ts from messages where session = ? and id = ?",
@@ -1143,7 +1146,6 @@ export class HistoryIndex {
         deleteSaidFts.run(session, message);
         deleteSaid.run(session, message);
         if (row) {
-          const cold = (this.latest.get(session) ?? row.ts) < start - COLD_AGE_MS;
           if (batchSession !== session) flush();
           batchSession = session;
           const ids: Array<number | bigint> = [];
@@ -1163,14 +1165,21 @@ export class HistoryIndex {
               e.durationMs ?? null,
             );
             ids.push(lastInsertRowid);
-            const alias = formulaText(e.text);
-            if (alias !== e.text) insertAlias.run(lastInsertRowid, alias);
+            const age = coldAgeMs(e.kind);
+            const cold = row.ts < start - age;
+            // Palette searches `said` across all time (including cold rows), so keep
+            // formula aliases for all `said` entries, and only for warm non-`said` rows.
+            if (!cold || e.kind === "said") {
+              const alias = formulaText(e.text);
+              if (alias !== e.text) insertAlias.run(lastInsertRowid, alias);
+            }
             if (cold) {
               batch.push({ id: lastInsertRowid, text: e.text });
               bytes += Buffer.byteLength(e.text);
               if (bytes >= CHUNK_BYTES) flush();
             } else {
               writeWarm(lastInsertRowid, e.text);
+              this.nextExpiry = Math.min(this.nextExpiry, row.ts + age);
             }
             if (e.kind === "said") {
               insertSaid.run(
@@ -1202,7 +1211,7 @@ export class HistoryIndex {
       this.markDirty();
       throw e;
     }
-    return !this.todo.length && this.balance(deadline);
+    return !this.todo.length && this.balance(deadline, processed === 0);
   }
 
   private warmWriter() {
@@ -1226,68 +1235,81 @@ export class HistoryIndex {
     rows.forEach((r, i) => move.run(chunk, i, r.id));
   }
 
-  // A session may be partly moved when the worker yields or restarts.
-  // Each transaction replaces one chunk without renumbering any entries.
-  private balance(deadline: number): boolean {
+  // Demote expired warm entries one single-session chunk per transaction,
+  // without renumbering any entry ids.
+  private balance(deadline: number, allowFirst = false): boolean {
     const now = Date.now();
-    if (now > this.nextExpiry) {
-      this.nextExpiry = Infinity;
-      for (const [session, ts] of this.latest) {
-        if (ts + COLD_AGE_MS < now) this.tierChecks.add(session);
-        else this.nextExpiry = Math.min(this.nextExpiry, ts + COLD_AGE_MS);
-      }
-    }
-    if (!this.tierChecks.size) return true;
-    const warm = this.db.prepare(
-      "select id, text from readable where session = ? and chunk_id is null order by ts desc, id desc",
+    if (now <= this.nextExpiry) return true;
+    const toolCutoff = now - TOOL_OUTPUT_COLD_AGE_MS;
+    const otherCutoff = now - COLD_AGE_MS;
+    const expiredToolSession = this.db.prepare(
+      "select session from entries where chunk_id is null and kind = 'tool_output' and ts < ? order by ts asc limit 1",
     );
-    const cold = this.db.prepare(
-      "select chunk_id from entries where session = ? and chunk_id is not null limit 1",
+    const expiredOtherSession = this.db.prepare(
+      "select session from entries where chunk_id is null and kind != 'tool_output' and ts < ? order by ts asc limit 1",
     );
-    const unpack = this.db.prepare("select id,text from readable where chunk_id = ?");
-    const clear = this.write("update entries set chunk_id = null, slot = null where chunk_id = ?");
-    const drop = this.write("delete from cold_chunks where id = ?");
+    const warmExpired = this.db.prepare(
+      `select id, kind, text from readable
+       where session = ? and chunk_id is null and ts < ? and (kind = 'tool_output' or ts < ?)
+       order by ts asc, id asc`,
+    );
     const removeFts = this.write("delete from entries_fts where rowid = ?");
     const removeBody = this.write("delete from entry_bodies where id = ?");
-    const writeWarm = this.warmWriter();
-    for (const session of this.tierChecks) {
-      const latest = this.latest.get(session);
-      while (latest !== undefined) {
-        if (Date.now() >= deadline) return false;
-        const rows: Array<{ id: number; text: string }> = [];
-        const demote = latest < now - COLD_AGE_MS;
-        const chunk = demote ? null : cold.get(session)?.chunk_id;
-        if (demote) {
-          let size = 0;
-          for (const { id, text } of warm.iterate(session)) {
-            rows.push({ id: Number(id), text: String(text) });
-            size += Buffer.byteLength(String(text));
-            if (size >= CHUNK_BYTES) break;
-          }
-          if (!rows.length) break;
-        } else if (chunk == null) break;
-        this.db.exec("begin immediate");
-        try {
-          if (chunk != null) {
-            for (const { id, text } of unpack.iterate(chunk)) writeWarm(Number(id), String(text));
-            clear.run(chunk);
-            drop.run(chunk);
-          } else {
-            this.pack(rows);
-            for (const { id } of rows) {
-              removeFts.run(id);
-              removeBody.run(id);
-            }
-          }
-          this.db.exec("commit");
-        } catch (error) {
-          if (this.db.isTransaction) this.db.exec("rollback");
-          throw error;
-        }
-        this.db.exec("pragma incremental_vacuum(64)");
+    const removeFormulaFts = this.write("delete from formula_fts where rowid = ?");
+    let chunks = 0;
+    while (true) {
+      if ((chunks > 0 || !allowFirst) && Date.now() >= deadline) return false;
+      const target =
+        (expiredToolSession.get(toolCutoff) as { session: string } | undefined) ??
+        (expiredOtherSession.get(otherCutoff) as { session: string } | undefined);
+      if (!target) break;
+      const rows: Array<{ id: number; kind: EntryKind; text: string }> = [];
+      let size = 0;
+      for (const { id, kind, text } of warmExpired.iterate(
+        target.session,
+        toolCutoff,
+        otherCutoff,
+      )) {
+        const str = String(text);
+        rows.push({ id: Number(id), kind: kind as EntryKind, text: str });
+        size += Buffer.byteLength(str);
+        if (size >= CHUNK_BYTES) break;
       }
-      this.tierChecks.delete(session);
+      if (!rows.length) break;
+      this.db.exec("begin immediate");
+      try {
+        this.pack(rows);
+        for (const { id, kind } of rows) {
+          removeFts.run(id);
+          removeBody.run(id);
+          if (kind !== "said") removeFormulaFts.run(id);
+        }
+        this.db.exec("commit");
+      } catch (error) {
+        if (this.db.isTransaction) this.db.exec("rollback");
+        throw error;
+      }
+      chunks++;
+      this.db.exec("pragma incremental_vacuum(64)");
     }
+    const minTool = (
+      this.db
+        .prepare(
+          "select min(ts) as ts from entries where chunk_id is null and kind = 'tool_output'",
+        )
+        .get() as { ts: number | null }
+    ).ts;
+    const minOther = (
+      this.db
+        .prepare(
+          "select min(ts) as ts from entries where chunk_id is null and kind != 'tool_output'",
+        )
+        .get() as { ts: number | null }
+    ).ts;
+    this.nextExpiry = Math.min(
+      minTool != null ? minTool + TOOL_OUTPUT_COLD_AGE_MS : Infinity,
+      minOther != null ? minOther + COLD_AGE_MS : Infinity,
+    );
     return true;
   }
 
@@ -1318,24 +1340,16 @@ export class HistoryIndex {
       scope === "all"
         ? source
             .prepare(
-              "select session, id, hash, status, ts from messages order by ts desc, session, seq",
+              "select session, id, hash, status from messages order by ts desc, session, seq",
             )
             .all()
         : source
             .prepare(
-              "select session, id, hash, status, ts from messages where session in (select value from json_each(?)) order by ts desc, session, seq",
+              "select session, id, hash, status from messages where session in (select value from json_each(?)) order by ts desc, session, seq",
             )
             .all(JSON.stringify(scope))
-    ) as Array<{ session: string; id: string; hash: string; status: string; ts: number }>;
-    if (scope === "all") this.latest.clear();
-    else for (const session of scope) this.latest.delete(session);
+    ) as Array<{ session: string; id: string; hash: string; status: string }>;
     for (const r of msgRows) {
-      if (!this.latest.has(r.session)) {
-        this.latest.set(r.session, r.ts);
-        this.tierChecks.add(r.session);
-        if (r.ts + COLD_AGE_MS >= Date.now())
-          this.nextExpiry = Math.min(this.nextExpiry, r.ts + COLD_AGE_MS);
-      }
       const k = key(r.session, r.id);
       present.add(k);
       if (["streaming", "queued", "starting", "dispatching"].includes(r.status)) continue;
@@ -1487,17 +1501,20 @@ export class HistoryIndex {
       if (q.kinds?.length && q.kinds.length < ENTRY_KINDS.length && q.sessions?.length !== 0) {
         if (hasFtsPrefilter(clauses)) {
           const counts: Partial<Record<EntryKind, number>> = {};
-          for (const cold of [false, true]) {
-            const { from, where, params } = conditions({ ...q, kinds: undefined }, { cold });
-            const stmt = this.db.prepare(
-              `select e.kind,count(*) n from ${from} ${where} group by e.kind`,
-            );
-            for (const { kind, n } of stmt.all(...params) as Array<{
-              kind: EntryKind;
-              n: number;
-            }>) {
-              if (!q.kinds.includes(kind)) counts[kind] = (counts[kind] ?? 0) + n;
-            }
+          const warm = conditions({ ...q, kinds: undefined }, { cold: false });
+          const cold = conditions({ ...q, kinds: undefined }, { cold: true });
+          const stmt = this.db.prepare(
+            `select kind, count(*) n from (
+               select e.id, e.kind from ${warm.from} ${warm.where}
+               union
+               select e.id, e.kind from ${cold.from} ${cold.where}
+             ) group by kind`,
+          );
+          for (const { kind, n } of stmt.all(...warm.params, ...cold.params) as Array<{
+            kind: EntryKind;
+            n: number;
+          }>) {
+            if (!q.kinds.includes(kind)) counts[kind] = n;
           }
           if (Object.keys(counts).length) result.elsewhere = counts;
         } else {
