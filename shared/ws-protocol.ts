@@ -24,6 +24,7 @@ import type {
   PrInfo,
   RunState,
   SearchHit,
+  UiPrefs,
   SystemStatus,
   UiDialogIdentity,
   UserProfile,
@@ -88,7 +89,13 @@ export type ClientWsMessage =
   | { type: "rename_project"; projectId: string; name: string }
   | { type: "delete_project"; projectId: string }
   | { type: "list_dirs"; prefix?: string }
-  | { type: "search"; query?: string }
+  | { type: "search"; query?: string; palette?: boolean }
+  | { type: "create_chat" }
+  | { type: "promote_chat"; workspaceId: string }
+  | { type: "attach_repo"; projectId: string; root: string }
+  | { type: "order_projects"; ids: string[] }
+  | { type: "order_sessions"; projectId: string; ids: string[] }
+  | { type: "visit_workspace"; workspaceId: string }
   | { type: "delete_workspace"; workspaceId: string }
   | {
       type: "add_agent";
@@ -184,6 +191,12 @@ const CLIENT_WS_TYPE_LIST: readonly ClientWsType[] = [
   "delete_project",
   "list_dirs",
   "search",
+  "create_chat",
+  "promote_chat",
+  "attach_repo",
+  "order_projects",
+  "order_sessions",
+  "visit_workspace",
   "delete_workspace",
   "add_agent",
   "set_effort",
@@ -266,6 +279,7 @@ export interface MessageDoneFrame {
 
 export interface InitFrame {
   type: "init";
+  uiPrefs?: UiPrefs;
   quota?: QuotaState;
   buildId?: string;
   workspaces?: WireWorkspaceInfo[];
@@ -356,7 +370,9 @@ export type ServerWsMessage =
       ok: boolean;
       error?: string;
     }
-  | { type: "send_receipt"; requestId: string }
+  | { type: "send_receipt"; requestId: string; conversational?: boolean }
+  | { type: "chat_created"; workspaceId: string }
+  | { type: "ui_prefs"; uiPrefs: UiPrefs }
   | {
       type: "schedule_created";
       workspaceId: string;
@@ -422,6 +438,8 @@ const SERVER_WS_TYPE_LIST: readonly ServerWsType[] = [
   "cancel_queued_result",
   "steer_queued_result",
   "send_receipt",
+  "chat_created",
+  "ui_prefs",
   "schedule_created",
   "subagent_trace_page",
   "search_results",
@@ -452,6 +470,13 @@ export function isServerWsMessage(value: unknown): value is ServerWsMessage {
       return isRecord(value.workspace) && typeof value.workspace.id === "string";
     case "workspace_attention":
       return typeof value.workspaceId === "string" && typeof value.unread === "number";
+    case "ui_prefs":
+      return (
+        isRecord(value.uiPrefs) &&
+        Array.isArray(value.uiPrefs.projectOrder) &&
+        Array.isArray(value.uiPrefs.recentWsIds)
+      );
+    case "chat_created":
     case "workspace_seen":
     case "workspace_deleted":
     case "workspace_unarchived":
@@ -661,8 +686,24 @@ export function parseClientWsMessage(raw: Record<string, unknown>): ParseClientW
   }
 
   switch (type) {
+    case "create_chat":
     case "ping":
       return { ok: true, message: { type } };
+
+    case "attach_repo":
+      if (typeof raw.projectId !== "string" || typeof raw.root !== "string" || !raw.root.trim())
+        return { ok: false, error: "Choose a repository" };
+      return { ok: true, message: { type, projectId: raw.projectId, root: raw.root } };
+
+    case "order_projects":
+    case "order_sessions": {
+      const ids = raw.ids;
+      if (!Array.isArray(ids) || !ids.every((id) => typeof id === "string"))
+        return { ok: false, error: "Invalid sidebar order" };
+      if (type === "order_projects") return { ok: true, message: { type, ids } };
+      if (typeof raw.projectId !== "string") return { ok: false, error: "Missing project" };
+      return { ok: true, message: { type, ids, projectId: raw.projectId } };
+    }
 
     case "recheck_codex_auth":
       return { ok: true, message: { type } };
@@ -900,9 +941,12 @@ export function parseClientWsMessage(raw: Record<string, unknown>): ParseClientW
         message: {
           type,
           ...(optString(raw.query) !== undefined ? { query: optString(raw.query) } : {}),
+          ...(raw.palette === true && { palette: true }),
         },
       };
 
+    case "visit_workspace":
+    case "promote_chat":
     case "delete_workspace":
     case "mark_seen":
     case "archive_workspace":

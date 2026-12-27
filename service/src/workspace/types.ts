@@ -124,6 +124,7 @@ export interface RetiredAgentSession {
 export interface AgentState extends AgentInfo {
   session: SessionState;
   /** Total successful clear operations, independent of the retired history cap. */
+  codexHandoff?: true;
   clearCount?: number;
   /** Materialized retired sessions, newest first, capped at MAX_RETIRED_SESSIONS. */
   retiredSessions?: RetiredAgentSession[];
@@ -293,6 +294,7 @@ export interface AgentTurnHistory {
 export interface AgentEntry {
   info: AgentInfo;
   session: HostSessionHandle;
+  codexHandoff?: true;
   clearCount: number;
   retiredSessions: RetiredAgentSession[];
   handler: (event: StreamEvent, meta?: SessionEventMeta) => void;

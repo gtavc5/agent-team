@@ -187,7 +187,7 @@ export interface WorkspaceCallbacks extends DispatchCallbacks {
     liveTurn: boolean,
   ) => void;
   onLeadStop?: (workspace: Workspace, agentId?: string) => void;
-  onAgentBusy?: (wsId: string, agentId: string, streamAt: number) => void;
+  onAgentBusy?: (wsId: string, agentId: string, streamAt: number, clearedFailure: boolean) => void;
   onAgentIdle?: (wsId: string, agentId: string) => void;
   onBackgroundSettled?: (w: Workspace) => void;
   prepareManualInput?: (
@@ -617,12 +617,14 @@ export class Workspace {
   }
 
   private beganTurn(entry: AgentEntry, clearFailure = true): void {
+    const clearedFailure = clearFailure && this.hasTerminalFailure;
+    if (clearedFailure) this.hasTerminalFailure = false;
     if (clearFailure && this.lastResult === "failed") {
       this.lastResult = undefined;
       this.cb?.onAttention?.(this.id, this.unseen, this.lastResult);
     }
     entry.live.lastStreamAt ??= Date.now();
-    this.cb?.onAgentBusy?.(this.id, entry.info.id, entry.live.lastStreamAt);
+    this.cb?.onAgentBusy?.(this.id, entry.info.id, entry.live.lastStreamAt, clearedFailure);
   }
 
   private endedTurn(entry: AgentEntry): void {
@@ -1146,11 +1148,12 @@ export class Workspace {
     info: AgentInfo,
     session: HostSessionHandle,
     handler: AgentEntry["handler"],
-    persisted?: Pick<AgentState, "clearCount" | "retiredSessions">,
+    persisted?: Pick<AgentState, "clearCount" | "retiredSessions" | "codexHandoff">,
   ): AgentEntry {
     return {
       info,
       session,
+      codexHandoff: persisted?.codexHandoff,
       clearCount: persisted?.clearCount ?? 0,
       retiredSessions:
         persisted?.retiredSessions?.map((retired) => ({
@@ -1513,7 +1516,7 @@ export class Workspace {
     target?: string,
     images?: Array<{ name: string; url: string; path: string }>,
     quote?: MessageQuote,
-    onAccepted?: () => void,
+    onAccepted?: (conversational?: boolean) => void,
     quoteSource?: QuoteSource,
     files?: Array<{ name: string; url: string; path: string }>,
   ): Promise<void> {
@@ -1607,6 +1610,7 @@ export class Workspace {
       prompt = `${preparedAttachments.promptPrefix}${prompt || "Please look at the attached image(s)."}`;
     }
 
+    const conversational = !cleanContent.trimStart().startsWith("/");
     await this.dispatcher.admitManual(
       agent,
       content,
@@ -1618,8 +1622,8 @@ export class Workspace {
         quote,
         attachmentIds,
       },
-      !cleanContent.trimStart().startsWith("/"),
-      onAccepted,
+      conversational,
+      () => onAccepted?.(conversational),
     );
   }
 
@@ -2038,7 +2042,59 @@ export class Workspace {
     if (scheduleDequeue && !this.disposed) this.dispatcher.scheduleDequeueLater(entry);
   }
 
-  private retireContext(entry: AgentEntry): void {
+  async closeForAttachment(): Promise<void> {
+    const host = this.hostRegistry.get(this.hostId);
+    if (!host?.connected) throw new Error("Host not connected");
+    const closed = await Promise.allSettled(
+      [...this.agents.keys()].map((id) => host.destroySession(id)),
+    );
+    const failed = closed.find((result) => result.status === "rejected");
+    if (failed) throw failed.reason;
+  }
+
+  attachmentState(project: string, cwd: string): WorkspaceState {
+    const { messages: _messages, ...state } = this.getState();
+    state.cwd = cwd;
+    state.normalizedCwd = canonicalPath(cwd);
+    state.project = project;
+    for (const agent of state.agents) {
+      const config = { ...agent.session.config, cwd, normalizedCwd: state.normalizedCwd };
+      if (config.backend === "codex" && agent.session.sessionId) {
+        this.retireContext(this.agents.get(agent.id)!, agent);
+        agent.session = {
+          sessionId: null,
+          usage: emptyUsage(),
+          config,
+        };
+        agent.codexHandoff = true;
+      } else agent.session.config = config;
+    }
+    return state;
+  }
+
+  reopenAfterAttachment(state: WorkspaceState): void {
+    const host = this.hostRegistry.get(this.hostId)!;
+    this.cwd = state.cwd;
+    this.normalizedCwd = canonicalPath(state.cwd);
+    this.project = state.project;
+    this.projectLink = state.projectLink;
+    this.git = null;
+    this.pr = null;
+    for (const agent of state.agents) {
+      const entry = this.agents.get(agent.id)!;
+      entry.session.removeAllListeners();
+      entry.retiredSessions = agent.retiredSessions ?? [];
+      entry.codexHandoff = agent.codexHandoff;
+      entry.session = host.restoreSession(agent.id, agent.session);
+      entry.handler = this.attachSession(agent.id, entry.session);
+      entry.live.runState = undefined;
+      entry.live.activity = null;
+      this.cb?.onSessionReplaced?.(this, entry.session);
+      this.cb?.onCommandsUpdate?.(agent.id, entry.session.getCommands?.() ?? []);
+    }
+  }
+
+  private retireContext(entry: AgentEntry, destination?: AgentState): void {
     const state = entry.session.getState();
     const backend = state.config.backend ?? backendForModel(entry.info.model);
     const sessionId = state.sessionId || null;
@@ -2049,7 +2105,7 @@ export class Workspace {
       sessionFile,
       backend === "pi" ? { sessionId, dataDir: this.storage?.dataDir } : undefined,
     );
-    entry.clearCount++;
+    if (!destination) entry.clearCount++;
     if (backend === "codex" ? !sessionId : !materialized && acpSessionIds.length === 0) return;
     const retired: RetiredAgentSession = {
       id: genId("epoch"),
@@ -2063,7 +2119,10 @@ export class Workspace {
       clearedAt: Date.now(),
       lastPromptTokens,
     };
-    entry.retiredSessions = [retired, ...entry.retiredSessions].slice(0, MAX_RETIRED_SESSIONS);
+    (destination ?? entry).retiredSessions = [retired, ...entry.retiredSessions].slice(
+      0,
+      MAX_RETIRED_SESSIONS,
+    );
   }
 
   clearContext(agentId: string): boolean {
@@ -2074,6 +2133,7 @@ export class Workspace {
     entry.turns.pendingFailures = [];
     if (this.dispatcher.hasPendingRetry(entry)) this.dispatcher.dropRetry(entry);
     this.retireContext(entry);
+    delete entry.codexHandoff;
     if (entry.session.resetContext) entry.session.resetContext();
     else {
       entry.session.abort();
@@ -2219,6 +2279,7 @@ export class Workspace {
         return {
           ...a.info,
           session: a.session.getState(),
+          ...(a.codexHandoff && { codexHandoff: a.codexHandoff }),
           ...(a.clearCount > 0 && { clearCount: a.clearCount }),
           ...(a.retiredSessions.length > 0 && { retiredSessions: a.retiredSessions }),
           ...(delivered && { delivered }),

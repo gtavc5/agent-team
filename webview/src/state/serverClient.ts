@@ -271,8 +271,11 @@ export class ServerClient {
         // Answer to a liveness probe; receipt alone clears the timer.
         break;
 
+      case "chat_created":
+        this.onChatCreated?.(msg.workspaceId);
+        break;
       case "send_receipt":
-        this.sendTracker.accept(String(msg.requestId));
+        this.sendTracker.accept(String(msg.requestId), msg.conversational);
         break;
 
       case "schedule_created":
@@ -332,6 +335,17 @@ export class ServerClient {
     if (!this.send({ type: "recheck_codex_auth" })) return;
     this.store.setRecheckingCodexAuth(true);
   };
+
+  onChatCreated?: (id: string) => void;
+  createChat = () => this.send({ type: "create_chat" });
+  promoteChat = (workspaceId: string) => this.send({ type: "promote_chat", workspaceId });
+  attachRepo = (projectId: string, root: string) =>
+    this.send({ type: "attach_repo", projectId, root });
+  orderProjects = (ids: string[]) => this.send({ type: "order_projects", ids });
+  orderSessions = (projectId: string, ids: string[]) =>
+    this.send({ type: "order_sessions", projectId, ids });
+  visitWorkspace = (workspaceId: string) =>
+    this.send({ type: "visit_workspace", workspaceId }, false);
 
   createWorkspace = (name: string, path: string, hostId?: string, projectName?: string): boolean =>
     this.send({ type: "create_workspace", name, path, hostId, projectName });
@@ -468,7 +482,7 @@ export class ServerClient {
   clearContext = (workspaceId: string, agentId: string): boolean =>
     this.send({ type: "clear_context", workspaceId, agentId });
 
-  searchServer = (query: string): boolean => this.send({ type: "search", query });
+  searchServer = (query: string): boolean => this.send({ type: "search", query, palette: true });
 
   listDirs = (prefix: string): boolean => this.send({ type: "list_dirs", prefix });
 
@@ -574,6 +588,7 @@ export class ServerClient {
     quote?: MessageQuote,
     source?: "composer",
     files?: Message["files"],
+    onConversation?: () => void,
   ): Promise<SendOutcome> => {
     if (this.transport.isProbing()) await this.transport.waitForProbe();
     const data: Extract<ClientWsMessage, { type: "send_message" }> = {
@@ -593,7 +608,10 @@ export class ServerClient {
     }
     const outcome = await new Promise<SendOutcome>((resolve) => {
       const requestId = this.sendTracker.nextId();
-      this.sendTracker.track(requestId, resolve);
+      this.sendTracker.track(requestId, (result, conversational) => {
+        resolve(result);
+        if (conversational && source === "composer") onConversation?.();
+      });
       if (!this.send({ ...data, requestId })) {
         this.sendTracker.notSent(requestId);
       }

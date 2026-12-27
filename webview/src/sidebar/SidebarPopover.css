@@ -1,4 +1,5 @@
 :is(
+  .archive-popover,
   .appearance-popover,
   .previews-popover,
   .voice-settings,
@@ -51,6 +52,7 @@
 }
 @media (max-width: 768px), (max-height: 500px) {
   :is(
+    .archive-popover,
     .appearance-popover,
     .previews-popover,
     .voice-settings,

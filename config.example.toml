@@ -15,7 +15,7 @@
 #     (`[providers.*]` in config.toml is retired and rejected at startup).
 #
 # Reload behavior:
-#   - Changes to `[browser]`, `[runtime]`, `[server.proxy]`, `[hosts.*]`, and `[pi.acp]`
+#   - Changes to `[browser]`, `[preview]`, `[runtime]`, `[server.proxy]`, `[hosts.*]`, and `[pi.acp]`
 #     (including `permissions` and `[pi.acp.proxy]`)
 #     require a service restart.
 #   - Other settings (including `[server].remote_uploads_url`, `[server].restart_command`,
@@ -49,6 +49,15 @@
 # http_proxy = "http://127.0.0.1:7890"
 # https_proxy = "http://127.0.0.1:7890"
 # no_proxy = "example.internal"
+
+# ---------------------------------------------------------------------------
+# [preview] — Local/LAN verification in the side panel (restart required)
+# Listens on the UI's bind address on first use. For an HTTPS UI, put this
+# port behind a separate HTTPS origin that preserves Host (e.g. Tailscale Serve).
+# One active target per browser; targets share preview-origin storage.
+# [preview]
+# port = 9224
+# preview_origin = "https://host.example:9443"
 
 # ---------------------------------------------------------------------------
 # [auth] — Web UI login (omit on loopback only; required on non-loopback hosts)

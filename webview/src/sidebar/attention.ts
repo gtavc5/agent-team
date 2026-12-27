@@ -15,7 +15,7 @@ export interface AttentionSummary {
 export function sessionAttention(ws: Workspace): Attention | undefined {
   if (ws.schedules?.some(({ status }) => status === "missed")) return "missed";
   const status = workspaceStatus(ws);
-  if (ws.lastResult === "failed" && status !== "working" && status !== "waiting") return "failed";
+  if (ws.hasTerminalFailure && status !== "working" && status !== "waiting") return "failed";
   if (ws.awaitsUser) return "yourTurn";
   if ((ws.unread ?? 0) > 0) return "unread";
 }

@@ -29,6 +29,12 @@ import {
   validateSnapshotConsistency,
   type SessionIdentity,
 } from "./protocol";
+import {
+  clearSessionContextCache,
+  contextCacheKey,
+  getCachedSessionContext,
+  putCachedSessionContext,
+} from "./snapshotCache";
 import { isContextAuthDenied, type useContextBrowser } from "./useContextBrowser";
 import type { useContextTimeline } from "./useContextTimeline";
 import {
@@ -36,52 +42,6 @@ import {
   type ContextQuery,
   type useSessionContextScope,
 } from "./useSessionContextScope";
-
-const SESSION_CONTEXT_CACHE_LIMIT = 24;
-const snapshotCache = new Map<string, SessionContextResponse>();
-
-export function contextCacheKey(
-  workspaceId: string,
-  agentId: string | null,
-  epochId: string,
-): string {
-  return JSON.stringify([workspaceId, agentId ?? "", epochId]);
-}
-
-export function getCachedSessionContext(key: string): SessionContextResponse | null {
-  const cached = snapshotCache.get(key) ?? null;
-  if (cached) {
-    snapshotCache.delete(key);
-    snapshotCache.set(key, cached);
-  }
-  return cached;
-}
-
-function putCachedSessionContext(key: string, body: SessionContextResponse): void {
-  snapshotCache.delete(key);
-  snapshotCache.set(key, body);
-  if (snapshotCache.size > SESSION_CONTEXT_CACHE_LIMIT) {
-    const oldest = snapshotCache.keys().next().value;
-    if (oldest !== undefined) snapshotCache.delete(oldest);
-  }
-}
-
-export function clearSessionContextCache(): void {
-  snapshotCache.clear();
-}
-
-export function clearSessionContextForWorkspace(workspaceId: string, agentId?: string): void {
-  for (const key of snapshotCache.keys()) {
-    try {
-      const [cachedWs, cachedAgent] = JSON.parse(key) as [string, string, string];
-      if (cachedWs !== workspaceId) continue;
-      if (agentId !== undefined && cachedAgent !== "" && cachedAgent !== agentId) continue;
-      snapshotCache.delete(key);
-    } catch {
-      snapshotCache.delete(key);
-    }
-  }
-}
 
 interface ContextSnapshotOptions {
   snapshot: SessionContextResponse | null;
@@ -303,7 +263,7 @@ export function useContextSnapshots({
           } else if (selectedEpochId !== "current" && message === "HTTP 404") {
             // Another tab can evict a listed epoch. Return to Current so Retry
             // and the epoch picker cannot strand the panel on the stale ID.
-            snapshotCache.delete(scopeKey);
+            clearSessionContextCache(scopeKey);
             selectEpoch("current");
           } else {
             patchRequestState({ snapshotError: message });

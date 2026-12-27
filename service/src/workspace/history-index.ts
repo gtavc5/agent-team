@@ -1,5 +1,6 @@
 import { zstdDecompressSync } from "node:zlib";
 import { compressText, decodeMessageBody } from "./history-db";
+import { formulaText, originalPosition } from "./history-formula";
 import { openPrivateDatabase } from "../storage/layout";
 import * as fs from "fs";
 import {
@@ -19,7 +20,7 @@ import type { Message } from "./types";
 // so any substring (a path, an identifier, Chinese) is found. Built in a
 // worker thread (history-worker.ts); derived, so a new INDEX_VERSION or a
 // deleted or damaged file just rebuilds it.
-const INDEX_VERSION = 7;
+const INDEX_VERSION = 8;
 const COLD_AGE_MS = 7 * 86400_000;
 // Level 19 runs synchronously in the index worker. Yield between small
 // chunks, keeping an individual entry intact even when larger.
@@ -251,6 +252,7 @@ function walk(
 }
 
 export interface SearchQuery {
+  palette?: boolean;
   // Every one must be in the entry: substrings (spaces allowed), any case
   // unless caseSensitive.
   terms: string[];
@@ -637,8 +639,14 @@ function matchingLines(text: string, q: SearchQuery, re: RegExp | null, highligh
   if (q.rank === "relevance" && rawTerms.length > 0 && !re) {
     const rankedMatches: Array<{ i: number; pos: number; tier: number }> = [];
     all.forEach((line, i) => {
-      const m = bestLineTermMatch(line, rawTerms, q.caseSensitive);
-      if (m) rankedMatches.push({ i, pos: m.at, tier: m.tier });
+      const searchable = q.palette ? formulaText(line) : line;
+      const m = bestLineTermMatch(searchable, rawTerms, q.caseSensitive);
+      if (m)
+        rankedMatches.push({
+          i,
+          pos: searchable === line ? m.at : originalPosition(line, m.at),
+          tier: m.tier,
+        });
     });
     rankedMatches.sort((a, b) => a.tier - b.tier || a.i - b.i);
     const shown = rankedMatches.slice(0, max);
@@ -731,7 +739,7 @@ function containsExpr(
 }
 
 const hasTrigrams = (t: string) => [...t].length >= 3;
-function hasFtsPrefilter(clauses: string[][]): boolean {
+export function hasFtsPrefilter(clauses: string[][]): boolean {
   return clauses.length > 0 && clauses.every((c) => c.some(hasTrigrams));
 }
 
@@ -778,7 +786,10 @@ function conditions(q: SearchQuery, opts: { table?: "entries" | "said"; cold?: b
     );
   const clauses = queryClauses(q);
   const phrase = (terms: string[]) => terms.map((t) => `"${t.replaceAll('"', '""')}"`).join(" ");
-  const match = `e.id in (select rowid from ${ftsTable} where ${ftsTable} match ?)`;
+  const aliases = q.palette && clauses.some((c) => c.some((t) => t.includes("\\")));
+  const fts = `select rowid from ${ftsTable}(?)${aliases ? " union select rowid from formula_fts(?)" : ""}`;
+  const match = `e.id in (${fts})`;
+  const bindings = (query: string) => (aliases ? [query, query] : [query]);
   // A short-only OR branch must not be excluded by a trigram prefilter.
   if (opts.cold) add("e.chunk_id is not null");
   const useFts = !opts.cold && hasFtsPrefilter(clauses);
@@ -786,9 +797,9 @@ function conditions(q: SearchQuery, opts: { table?: "entries" | "said"; cold?: b
   if (useFts) {
     const query = clauses.map((c) => `(${phrase(c.filter(hasTrigrams))})`).join(" OR ");
     if (table === "entries") {
-      from = "entries_fts(?) f cross join readable e on e.id = f.rowid";
-      params.unshift(query);
-    } else add(match, query);
+      from = `${aliases ? `(${fts})` : "entries_fts(?)"} f cross join readable e on e.id = f.rowid`;
+      params.unshift(...bindings(query));
+    } else add(match, ...bindings(query));
   }
   // A mixed OR needs every branch verified independently. Preserve FTS
   // Unicode folding for long terms even when a short term needs instr().
@@ -799,7 +810,7 @@ function conditions(q: SearchQuery, opts: { table?: "entries" | "said"; cold?: b
       const indexed = !opts.cold && !q.caseSensitive ? clause.filter(hasTrigrams) : [];
       if (indexed.length && clauses.length > 1) {
         tests.push(match);
-        params.push(phrase(indexed));
+        params.push(...bindings(phrase(indexed)));
       }
       for (const term of clause) {
         if (!q.caseSensitive && hasTrigrams(term)) {
@@ -908,7 +919,11 @@ export class HistoryIndex {
           create index entries_session_ts on entries(session, ts);
           create index entries_kind_ts on entries(kind, ts, id, lines);
           create index entries_tool_ts on entries(tool, ts) where tool is not null;
+          create virtual table formula_fts using fts5 (
+            text, content = '', contentless_delete = 1, tokenize = 'trigram'
+          );
           create trigger remove_entry after delete on entries begin
+            delete from formula_fts where rowid = old.id;
             delete from entry_bodies where id = old.id;
             delete from cold_chunks where id = old.chunk_id
               and not exists (select 1 from entries where chunk_id = old.chunk_id);
@@ -1020,6 +1035,7 @@ export class HistoryIndex {
     const insertSaid = this.write(
       "insert into said (id, session, message, ts, role, depth, subagent_task_id, lines, text) values (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     );
+    const insertAlias = this.write("insert into formula_fts (rowid, text) values (?, ?)");
     const insertSaidFts = this.write("insert into said_fts (rowid, text) values (?, ?)");
 
     // On rebuild, never build a trigram index just to discard it. Group
@@ -1083,6 +1099,8 @@ export class HistoryIndex {
               e.durationMs ?? null,
             );
             ids.push(lastInsertRowid);
+            const alias = formulaText(e.text);
+            if (alias !== e.text) insertAlias.run(lastInsertRowid, alias);
             if (cold) {
               batch.push({ id: lastInsertRowid, text: e.text });
               bytes += Buffer.byteLength(e.text);
@@ -1337,7 +1355,9 @@ export class HistoryIndex {
       }
     }
     candidates ??= select(plan, split && !useFts ? "e.chunk_id is null" : "");
-    if (split) {
+    // Interactive deep search uses postings only. Cold tool bodies have no
+    // postings; decoding every cold chunk on each keystroke stalls the worker.
+    if (split && !q.palette) {
       const cold = conditions(q, { cold: true });
       // Old messages in a recently active session may interleave with
       // cold hits. The extra candidate determines 'more', including ties.
@@ -1366,7 +1386,11 @@ export class HistoryIndex {
       const need = offset + q.limit + 1;
       const buckets: Scored[][] = [[], [], []];
       for (const row of rows) {
-        const score = rankEntry(row.text!, clauses, q.caseSensitive);
+        const score = rankEntry(
+          q.palette ? formulaText(row.text!) : row.text!,
+          clauses,
+          q.caseSensitive,
+        );
         const bucket = buckets[score.tier];
         if (bucket.length < need) bucket.push({ row, ...score });
         // Rows arrive newest first. No later row can outrank a full tier 0.

@@ -52,7 +52,7 @@ in their lazy chunks and share eager rules with their loading surfaces.
 
 Webview imports, including type-only dependencies, point down the following layers (lowest first), with root entries (`App.tsx`, `main.tsx`) at the `shell` layer.
 
-`domain / ui → dev → state → viewport / workspace / media → chat / composer / usage → documents → panels → project → sidebar → shell`
+`domain / ui → dev → state → viewport / workspace / media → chat / composer / usage → documents → panels → project → sidebar / palette → shell`
 
 The static contract checks in `npm run check` enforce both the service and webview layers and detect import cycles within each subsystem.
 
@@ -111,6 +111,12 @@ At an idle dispatch boundary, the dispatcher durably claims the stable `triggerI
 
 The quota sidebar underlines the most recently used Gemini pool. Ultra reports eligibility and allowance exhaustion, not a balance. A missing reset uses a retry cooldown, not an invented reset time. Read-only advisors use the same pool routing and keep their tool restrictions when the physical pool changes. YAAT workers use normal workspace routing. Pi subagents that inherit the parent model inherit its physical pool; explicit agent, workflow and remote machine overrides resolve inside `pi-subagents`, not in YAAT.
 
+### Session navigation and search
+
+`App` keeps the selected workspace (`?ws=`), the pinned project and Peek local to each browser. Palette, archive and attention jumps don't move the pin. A conversational composer receipt can commit its Peek only before the next navigation; a local command still clears its draft but cannot move the pin. `SidebarPreferences` stores explicit project/child order separately from the shared recent-workspace list. A visit moves just one ID to the front, not an entire browser snapshot.
+
+The palette uses the existing search request with `palette: true`. Titles and branches are local. `TranscriptWire` cancels obsolete repository scans and returns history plus Board, note and source destinations. Short terms stay in the `said` table. After removing both the scope and matching title terms, every deep-search alternative must still have a trigram prefilter. Interactive deep search uses indexed postings, not a scan of cold tool bodies. Formula aliases are disposable index data; original text remains authoritative for snippets and offsets.
+
 ## Project orchestration
 
 `ProjectDispatch` applies `[projects].disabled_models` and `disabled_presets` to new leads, worker launch and the Lead dispatch menu. Keep the shared catalog and preset list intact for manual sessions, Aside and model switching. If every model is excluded, a new manual session still creates its project with an empty Lead workspace.
@@ -128,6 +134,8 @@ After compaction both Pi paths place the checkpoint (overall intent, evidence po
 Blocking decisions use the same `ask_questions` tool in standalone, lead, and worker sessions. The session owns each request until the first answer, Cancel, Stop, or its role-scoped deadline (5 minutes in direct and lead sessions, 60 seconds in reporting workers, clamped below shorter known transport ceilings such as 180-second dynamic ACP MCP calls). Clients restore pending requests from the server and per-tab drafts from session storage. Codex Code Mode may yield while the call is pending, so instructions require waiting on the same cell. Threads created without this tool ask in plain text and end the turn.
 
 An optional private `<yaat-dir>/projects/<id>/AGENTS.md` adds instructions alongside the repository's own guidance. Create the file with mode `0600` on Unix. The Lead and non-isolated project sessions receive it on backend start or reopen, including unreported sessions and sessions in linked worktrees. Standalone and isolated sessions are excluded. Missing or blank files within the 32768-byte (32 KiB) limit add nothing. Oversized, unreadable, or invalid files produce a server warning and a prompt notice.
+
+Standalone Chats and projects created without a folder start in private `scratch/<workspace-id>` directories. Promote adopts the existing workspace. Attach repo retires the idle workspace family before snapshotting native state; `project/attach.ts` journals the prepared metadata and native file identities before replacing Pi headers. Startup finishes any interrupted transaction before loading projects or backing up workspaces. A replaced Codex thread retains its old usage binding, with a bounded transcript handoff consumed at the first durable write claim, not on UI admission.
 
 Only explicit session creation assigns a project by repository. Archive restore and startup preserve detached sessions, including deleted worktrees. Project deletion requires an exact indexed membership and a single matching lead. Load all worker histories before changing links, save links before cancellations, and remove the lead last. Recheck worker and lead identity after async work. An unavailable workspace stays indexed, including an Aside with a missing parent.
 

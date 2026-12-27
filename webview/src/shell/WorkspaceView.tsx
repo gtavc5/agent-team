@@ -15,6 +15,8 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
+import { createPortal } from "react-dom";
+import { useManagedPopover } from "../ui/selectionOverlay";
 import { AsideCard } from "../chat/AsideCard";
 import { ColdHistoryHint, HistoryHint } from "../chat/HistoryHint";
 import type { AsideJumpTarget } from "../chat/MessageActions";
@@ -42,12 +44,13 @@ import { fileRoots } from "../panels/fileRoots";
 import type { FilesPanel } from "../panels/FilesPanel";
 import * as filesPanelLoader from "../panels/loadFilesPanel";
 import * as sessionContextLoader from "../panels/loadSessionContext";
-import { clearSessionContextForWorkspace } from "../panels/session-context/useContextSnapshots";
+import { clearSessionContextForWorkspace } from "../panels/session-context/snapshotCache";
 import { Rail } from "../panels/Rail";
 import { RawTextPanel } from "../panels/RawTextPanel";
 import { PanelSpinner, SidePanel } from "../panels/SidePanel";
 import { scopeSessions, scopeSummary, stateSummary } from "../workspace/agents";
 import { useWorkspacePanels } from "../panels/useWorkspacePanels";
+import { VerificationPanel } from "../panels/VerificationPanel";
 import { steerKey } from "../state/serverClient";
 import {
   shallowEqual,
@@ -109,7 +112,7 @@ export interface WorkspaceShellActions extends UiWork {
   saveReadingPosition: () => void;
   forgetReadingPosition: (id: string) => void;
   searchJump: (wsId: string, msgId: string, query: string) => boolean | void;
-  dismissSearch: () => void;
+  openFile: (wsId: string, path: string, line?: number) => void;
   hidePanel: () => void;
   hidePanelOnPhone?: () => void;
 }
@@ -227,14 +230,15 @@ function agentsPanelSessions(
 const loadAgentsPanel = () =>
   import("../panels/AgentsPanel").then(({ AgentsPanel }) => ({ default: AgentsPanel }));
 
-function AgentsPanelHost({
+function AgentPopover({
   project,
   activeWsId,
   connected,
   onOpenCodexSetup,
   actions,
   overview,
-  chrome,
+  trigger,
+  onClose,
 }: {
   project: Project | undefined;
   activeWsId: string;
@@ -242,8 +246,19 @@ function AgentsPanelHost({
   onOpenCodexSetup: () => void;
   actions: AgentsPanelActions;
   overview: boolean;
-  chrome: ReturnType<typeof useWorkspacePanels>["listChrome"];
+  trigger: RefObject<HTMLButtonElement | null>;
+  onClose: () => void;
 }) {
+  const panel = useRef<HTMLDivElement>(null);
+  const sync = useManagedPopover(panel, trigger, {
+    restoreFocusOnEscape: true,
+    onDismiss: onClose,
+  });
+  useLayoutEffect(() => {
+    sync(true);
+    panel.current?.focus({ preventScroll: true });
+    return () => sync(false);
+  }, [sync]);
   const sessions = useServerSelector(
     (s) => agentsPanelSessions(activeWsId, s.workspaces, project),
     sameAgentsPanelSessions,
@@ -253,11 +268,28 @@ function AgentsPanelHost({
     shallowEqual,
   );
   const detail = !overview && sessions.length === 1 ? sessions[0] : undefined;
-  return (
-    <SidePanel
-      title="Agents"
-      actions={
-        detail && (
+  const summary = scopeSummary(sessions, overview ? project : undefined);
+  // Keep native model/action menus above this surface and portaled confirmations above it too.
+  return createPortal(
+    <div
+      ref={panel}
+      id="agent-popover"
+      className="agent-popover"
+      role="dialog"
+      aria-label="Agents"
+      tabIndex={-1}
+      data-ui-busy="overlay"
+    >
+      <header className="side-panel-head">
+        <div className="side-panel-titles">
+          <span className="side-panel-title">Agents</span>
+          {summary && (
+            <span className="side-panel-sub" title={summary}>
+              {summary}
+            </span>
+          )}
+        </div>
+        {detail && (
           <div className="ap-header-actions">
             <RoleTag link={detail.projectLink} name={detail.name} />
             {detail.awaitsUser && sessionState(detail) === "idle" && (
@@ -278,28 +310,39 @@ function AgentsPanelHost({
               </button>
             )}
           </div>
-        )
-      }
-      subtitle={scopeSummary(sessions, overview ? project : undefined)}
-      {...chrome}
-    >
-      <LazyOverlay
-        loader={loadAgentsPanel}
-        properties={{
-          sessions,
-          project,
-          activeWsId,
-          connected,
-          models,
-          codexAuth,
-          onOpenCodexSetup,
-          actions,
-          overview,
-        }}
-        loading={<PanelFallback subject="agents" />}
-        error={(retry) => <PanelFallback subject="agents" failed retry={retry} />}
-      />
-    </SidePanel>
+        )}
+        <button
+          className="side-panel-btn"
+          aria-label="Close Agents"
+          title="Close Agents"
+          onClick={() => {
+            onClose();
+            trigger.current?.focus();
+          }}
+        >
+          <Icon name="close" />
+        </button>
+      </header>
+      <div className="side-panel-body">
+        <LazyOverlay
+          loader={loadAgentsPanel}
+          properties={{
+            sessions,
+            project,
+            activeWsId,
+            connected,
+            models,
+            codexAuth,
+            onOpenCodexSetup,
+            actions,
+            overview,
+          }}
+          loading={<PanelFallback subject="agents" />}
+          error={(retry) => <PanelFallback subject="agents" failed retry={retry} />}
+        />
+      </div>
+    </div>,
+    document.body,
   );
 }
 
@@ -329,7 +372,9 @@ export function PanelFallback({
         type="button"
         className="panel-btn"
         onClick={(event) => {
-          event.currentTarget.closest<HTMLElement>(".side-panel")?.focus({ preventScroll: true });
+          event.currentTarget
+            .closest<HTMLElement>(".side-panel, .agent-popover")
+            ?.focus({ preventScroll: true });
           retry?.();
         }}
       >
@@ -489,6 +534,9 @@ export interface WorkspaceViewProps {
   appRef: RefObject<HTMLDivElement | null>;
   activeWsId: string | null;
   selectedWsId: RefObject<string | null>;
+  onSubmit: (id: string) => () => void;
+  backTo?: string;
+  onBack: () => void;
   boardProjectId: string | null;
   openBoard: (id: string) => void;
   openWorkspace: (id: string, action?: SwitchAction) => boolean;
@@ -505,6 +553,9 @@ export const WorkspaceView = memo(function WorkspaceView({
   appRef,
   activeWsId,
   selectedWsId,
+  onSubmit,
+  backTo,
+  onBack,
   boardProjectId,
   openBoard,
   openWorkspace,
@@ -547,7 +598,8 @@ export const WorkspaceView = memo(function WorkspaceView({
     selectedWsId,
     hasComposer: !!activeWs,
     sealed: projectSealed,
-    sendMessage: client.sendMessage,
+    sendMessage: (id, content, target, images, quote, source, files) =>
+      client.sendMessage(id, content, target, images, quote, source, files, onSubmit(id)),
     sendAside: client.sendAside,
     getAsideAnchorMessageId: (asideId) =>
       client.getState().asides.find((a) => a.id === asideId)?.aside?.anchorMessageId,
@@ -926,7 +978,6 @@ export const WorkspaceView = memo(function WorkspaceView({
     activeRawView,
     openRawView,
     closeRawView,
-    togglePanel,
     openContext,
     hidePanel,
     hidePanelOnPhone,
@@ -939,8 +990,8 @@ export const WorkspaceView = memo(function WorkspaceView({
     showFile,
     keepFile,
     fileOpener,
-    listChrome,
     filesChrome,
+    previewLink,
   } = useWorkspacePanels({
     activeWsId,
     activeWs,
@@ -966,7 +1017,9 @@ export const WorkspaceView = memo(function WorkspaceView({
     },
     saveReadingPosition,
     forgetReadingPosition,
-    dismissSearch,
+    openFile(wsId, path, line) {
+      showFile(wsId, { path, literalPath: true, line }, wsId);
+    },
     searchJump(wsId, msgId, query) {
       if (!workspaceIds.has(wsId))
         return jumpToAside({ asideId: wsId, asideMessageId: msgId }, query);
@@ -978,18 +1031,24 @@ export const WorkspaceView = memo(function WorkspaceView({
     hidePanelOnPhone,
   };
 
+  const agentsTrigger = useRef<HTMLButtonElement>(null);
+  const [agentsVisible, setAgentsVisible] = useState(false);
+  const closeAgents = useCallback(() => setAgentsVisible(false), []);
+  useLayoutEffect(closeAgents, [activeWsId, boardProjectId, closeAgents]);
   const agentActions = useMemo<AgentsPanelActions>(
     () => ({
       onOpen: (id) => {
-        // On a phone the panel covers the chat: step aside for the session.
-        hidePanelOnPhone();
+        closeAgents();
         openWorkspace(id);
       },
       onStop: client.interrupt,
       onArchive: client.archiveWorkspace,
       onRestore: client.unarchiveWorkspace,
       onSetReporting: client.setReporting,
-      onAddAgent: openAddAgent,
+      onAddAgent: (id) => {
+        closeAgents();
+        openAddAgent(id);
+      },
       onClearContext: (id, agentId) => {
         clearSessionContextForWorkspace(id, agentId);
         client.clearContext(id, agentId);
@@ -1001,7 +1060,7 @@ export const WorkspaceView = memo(function WorkspaceView({
       onStopTask: client.cancelSubagent,
       onStopAll: client.abort,
     }),
-    [openWorkspace, hidePanelOnPhone, openAddAgent, client],
+    [openWorkspace, closeAgents, openAddAgent, client],
   );
 
   // Merely having the session open does not read a result below the reader.
@@ -1075,14 +1134,23 @@ export const WorkspaceView = memo(function WorkspaceView({
       })
     : false;
 
-  const agentsVisible = !activeRawView && openPanel === "agents";
-
   return (
     <>
       <div className="main-panel">
         {activeWs ? (
           <>
             <div className="chat-header">
+              {backTo && (
+                <button
+                  type="button"
+                  className="btn-quiet peek-back"
+                  onClick={onBack}
+                  title={`Back to ${backTo}`}
+                >
+                  <Icon name="arrowLeft" />
+                  <span className="clip">Back to {backTo}</span>
+                </button>
+              )}
               <div className="chat-identity">
                 {(() => {
                   const isLead = activeWs.projectLink?.role === "lead" && !!activeProject;
@@ -1107,10 +1175,13 @@ export const WorkspaceView = memo(function WorkspaceView({
                   className="agents-chip"
                   aria-label="Agents and sessions"
                   aria-describedby="agent-status"
-                  aria-pressed={agentsVisible}
+                  ref={agentsTrigger}
+                  aria-haspopup="dialog"
+                  aria-expanded={agentsVisible}
+                  aria-controls={agentsVisible ? "agent-popover" : undefined}
                   title="Agents and sessions"
                   {...telemetryTarget(agentsVisible ? "panel.close" : "panel.agents")}
-                  onClick={() => togglePanel("agents")}
+                  onClick={() => setAgentsVisible(!agentsVisible)}
                 >
                   <span className="agents-chip-avatars">
                     {activeWs.agents.slice(0, 3).map((a) => (
@@ -1499,15 +1570,19 @@ export const WorkspaceView = memo(function WorkspaceView({
                   />
                 )}
               </div>
-              {openPanel === "agents" && (
-                <AgentsPanelHost
+              {agentsVisible && (
+                <AgentPopover
                   project={activeProject}
                   activeWsId={activeWs.id}
                   connected={connected}
-                  onOpenCodexSetup={openCodexSetup}
+                  onOpenCodexSetup={() => {
+                    closeAgents();
+                    openCodexSetup();
+                  }}
                   actions={agentActions}
                   overview={activeWs.projectLink?.role === "lead"}
-                  chrome={listChrome}
+                  trigger={agentsTrigger}
+                  onClose={closeAgents}
                 />
               )}
               {((openPanel === "files" && files) ||
@@ -1527,6 +1602,13 @@ export const WorkspaceView = memo(function WorkspaceView({
                     showFile(activeWs.id, { path }, fileScope);
                   }}
                   chrome={filesChrome}
+                />
+              )}
+              {openPanel === "verification" && (
+                <VerificationPanel
+                  workspace={activeWs}
+                  chrome={filesChrome}
+                  previewLink={previewLink}
                 />
               )}
               {activeRawView && (

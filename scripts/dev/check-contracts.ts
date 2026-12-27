@@ -157,7 +157,7 @@ function checkWebviewLayers() {
       ["documents"],
       ["panels"],
       ["project"],
-      ["sidebar"],
+      ["sidebar", "palette"],
       ["shell"],
     ],
     "shell",

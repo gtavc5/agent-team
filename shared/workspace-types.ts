@@ -412,7 +412,28 @@ export interface SystemStatus {
   hostname: string;
 }
 
+export interface UiPrefs {
+  projectOrder: string[];
+  recentWsIds: string[];
+  sessionOrder?: Record<string, string[]>;
+}
+
 export interface SearchHit {
+  kind?:
+    | "file"
+    | "code"
+    | "board"
+    | "note"
+    | "said"
+    | "subagent"
+    | "tool_call"
+    | "thinking"
+    | "tool_output"
+    | "aside";
+  projectId?: string;
+  targetId?: string;
+  path?: string;
+  line?: number;
   workspaceId: string;
   workspaceName: string;
   messageId: string;

@@ -1,0 +1,40 @@
+.verification-tabs,
+.verification-address {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-1) var(--space-2);
+  border-bottom: 1px solid var(--border);
+}
+.verification-tabs .btn-inline {
+  min-height: var(--hit-control);
+  color: var(--text-muted);
+  &[aria-pressed="true"] {
+    color: var(--accent-text);
+    background: var(--accent-soft);
+  }
+}
+.verification-address input {
+  flex: 1;
+  min-width: 0;
+  min-height: var(--hit-control);
+  padding: 0 var(--space-1);
+  background: transparent;
+  border: 0;
+  font: inherit;
+  font-size: var(--fs-text);
+  color: var(--text-primary);
+}
+.verification-hint {
+  margin: var(--space-3);
+  font-size: var(--fs-meta);
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+.verification-frame {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  border: 0;
+  background: white;
+}

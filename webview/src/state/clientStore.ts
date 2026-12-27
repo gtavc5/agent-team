@@ -44,6 +44,7 @@ export interface ClientState {
   lastUsedTranscripts: string[];
   workspaceIds: ReadonlySet<string>;
   projects: Project[];
+  uiPrefs?: InitFrame["uiPrefs"];
   issues: Record<string, IssueModules>;
   user: typeof DEFAULT_USER;
   presets: AgentPreset[];
@@ -527,6 +528,10 @@ export class ClientStore {
         this.applyInit(msg, epoch);
         break;
 
+      case "ui_prefs":
+        this.commit({ uiPrefs: msg.uiPrefs });
+        break;
+
       case "workspace_updated": {
         const info = msg.workspace;
         this.flushStreamEvents();
@@ -960,6 +965,7 @@ export class ClientStore {
       pendingDialogs: keepList(pendingDialogs, reconcileDialogs(pendingDialogs, dialogs, epoch)),
       hosts: msg.hosts || hosts,
       projects: msg.projects ?? [],
+      uiPrefs: msg.uiPrefs,
       issues: msg.issues ?? {},
       quota: msg.quota ?? null,
       snapshotReady: true,

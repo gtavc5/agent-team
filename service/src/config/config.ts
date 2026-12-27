@@ -272,8 +272,22 @@ const browserSchema = z
 
 export type BrowserConfig = z.infer<typeof browserSchema>;
 
+export const DEFAULT_PREVIEW_PORT = 9224;
+
+const previewSchema = z.strictObject({
+  port: z.int().min(1).max(65535).default(DEFAULT_PREVIEW_PORT),
+  preview_origin: z
+    .string()
+    .refine((value) => {
+      const url = URL.parse(value);
+      return !!url && ["https:", "http:"].includes(url.protocol) && url.href === `${url.origin}/`;
+    }, "expected an HTTP or HTTPS origin")
+    .optional(),
+});
+
 export interface AppConfig {
   browser?: BrowserConfig;
+  preview?: z.infer<typeof previewSchema>;
   user: { name: string; avatar: string; language?: string };
   presets: AgentPreset[];
   server: ServerConfig;
@@ -432,6 +446,7 @@ export function loadConfig(baseDir: string): AppConfig {
   const user = userSchema.parse(parsed.user);
   return {
     browser: readSection(browserSchema.optional(), parsed.browser, "browser"),
+    preview: readSection(previewSchema.optional(), parsed.preview, "preview"),
     server,
     workspace,
     telemetry,

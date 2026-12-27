@@ -97,6 +97,9 @@ export function yaatLayout(instanceDir: string) {
       path.join(lifecyclePendingDir, Buffer.from(id).toString("base64url")),
     telemetryFile: path.join(stateDir, "telemetry.db"),
     schedulesFile: path.join(stateDir, "schedules.json"),
+    attachIntent: path.join(stateDir, "attach.json"),
+    sidebarOrder: path.join(stateDir, "sidebar-order.json"),
+    recentWorkspaces: path.join(stateDir, "recent-workspaces.json"),
     pushDir,
     vapidFile: path.join(pushDir, "vapid.json"),
     subscriptionsFile: path.join(pushDir, "subscriptions.json"),
@@ -124,6 +127,7 @@ export function yaatLayout(instanceDir: string) {
     debugDir: path.join(logsDir, "debug"),
     voiceClipsDir: path.join(logsDir, "voice-clips"),
     runDir,
+    mcpListenerPrefix: path.join(runDir, "mcp-"),
     deploySocketFile: path.join(runDir, "deploy.sock"),
     releasesDir,
     releaseTransactionFile: path.join(releasesDir, "transaction.json"),
@@ -184,6 +188,15 @@ function privateParents(dir: string, root: string, ensure = false): boolean {
     if (ensure) setMode(current, stat, PRIVATE_DIR_MODE);
   }
   return true;
+}
+
+export function createScratch(baseDir: string, workspaceId: string): string {
+  const { root } = yaatLayout(baseDir);
+  const parent = path.join(root, "scratch");
+  ensurePrivateDir(parent, root);
+  const dir = path.join(parent, workspaceId);
+  fs.mkdirSync(dir, { mode: 0o700 });
+  return dir;
 }
 
 export function ensurePrivateDir(dir: string, root = dir): void {

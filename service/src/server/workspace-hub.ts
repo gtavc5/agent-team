@@ -1,5 +1,8 @@
 import { readIndexedStates } from "../workspace/state";
 import { genId } from "../storage/id";
+import { createScratch, yaatLayout } from "../storage/layout";
+import { existsSync } from "node:fs";
+import { prepareAttach, recoverAttach } from "../project/attach";
 import { messageProse } from "../../../shared/reply-workflow";
 import * as path from "path";
 import {
@@ -21,12 +24,14 @@ import {
 import type { ProjectHost, ProjectManager } from "../project/manager";
 import type { PushCues } from "../push/cues";
 import type { GitScanner } from "../repo/scanner";
+import { gitStatus } from "../repo/git";
 import type { HostRegistry } from "../session/host";
 import type { CommandInfo, MessageStatus } from "../session/types";
 import type { HistoryResidency } from "../workspace/history-residency";
 import type { ScheduleStore } from "../workspace/schedule-store";
 import type {
   WorkspaceInfo,
+  WorkspaceState,
   MessageQuote,
   ProjectLink,
   QuoteSource,
@@ -68,7 +73,7 @@ export interface WorkspaceHubDeps {
   observeDeployActivity: () => void;
   track: <T>(work: Promise<T>) => Promise<T>;
   onWorkspaceArchived?: (workspaceId: string) => void;
-  cancelPiCompression?: (workspaceId: string) => void;
+  cancelPiCompression: (workspaceId: string) => Promise<void>;
 }
 
 export class WorkspaceHub {
@@ -131,6 +136,7 @@ export class WorkspaceHub {
   wakeDueSchedules(w: Workspace): void {
     if (
       !this.deps.dispatchAllowed() ||
+      this.deps.registry.isRelocating(w.id) ||
       this.deps.registry.root(w.id) !== w ||
       w.isArchived ||
       this.isProjectSealed(w)
@@ -155,9 +161,116 @@ export class WorkspaceHub {
     return scheduleAction(this.deps.schedules, w, action, args, by);
   }
 
-  makeWorkspace(name: string, cwd: string, hostId?: string, projectLink?: ProjectLink): Workspace {
-    const resolvedHostId = hostId || this.deps.hostRegistry.getDefault()?.id || "local";
+  createChat(): Workspace {
     const id = genId("ws");
+    const names = new Set([...this.deps.registry.roots()].map((w) => w.name));
+    let name = "New chat";
+    for (let i = 2; names.has(name); i++) name = `New chat ${i}`;
+    const chat = this.makeWorkspace(
+      name,
+      createScratch(this.deps.baseDir, id),
+      "local",
+      undefined,
+      id,
+    );
+    try {
+      const models = this.deps.catalog.models;
+      const preset = this.deps.config().presets.find((p) => models.some((m) => m.id === p.model));
+      const model = preset?.model ?? models[0]?.id;
+      if (model)
+        this.addAgentTo(
+          chat,
+          preset?.name ?? "Agent",
+          model,
+          preset?.avatar ?? "A",
+          preset?.color ?? "#8AB4F8",
+          undefined,
+          preset?.effort,
+        );
+      return chat;
+    } catch (error) {
+      this.removeWorkspace(chat.id);
+      throw error;
+    }
+  }
+
+  async promoteChat(workspaceId: string): Promise<void> {
+    await this.relocate(workspaceId);
+  }
+
+  async attachRepo(projectId: string, root: string): Promise<void> {
+    const id = this.deps.projects().get(projectId)?.lead?.workspaceId;
+    if (!id || this.deps.registry.root(id)?.projectLink?.projectId !== projectId)
+      throw new Error("Project lead not found");
+    if (!(await gitStatus(root))) throw new Error("Not a git repository");
+    await this.relocate(id, root);
+  }
+
+  private async relocate(id: string, folder?: string) {
+    const { registry, baseDir, residency } = this.deps;
+    const projects = this.deps.projects();
+    const lead = registry.root(id);
+    if (!lead) throw new Error("Workspace not found");
+    const project = projects.planAttachment(lead, folder);
+    const previousCwd = lead.cwd;
+    if (registry.relocating || !this.deps.dispatchAllowed() || !registry.familyIdle(lead))
+      throw new Error("Wait until the session and its Asides are idle");
+    const family = [lead, ...registry.childrenOf(id)];
+    const ids = new Set(family.map((w) => w.id));
+    for (const saved of readIndexedStates(baseDir)) {
+      if (saved.aside?.parentWorkspaceId === id && !ids.has(saved.id))
+        throw new Error("An Aside is unavailable");
+    }
+    registry.relocating = new Set([...ids, project.id]);
+    try {
+      // Abort only requests termination. Wait for afsctool to release the native files.
+      await Promise.all(family.map((ws) => this.deps.cancelPiCompression(ws.id)));
+      const closed = await Promise.allSettled(family.map((w) => w.closeForAttachment()));
+      let next: WorkspaceState[] | undefined;
+      try {
+        const failure = closed.find((c) => c.status === "rejected");
+        if (failure) throw failure.reason;
+        if (
+          !registry.familyIdle(lead) ||
+          !this.deps.dispatchAllowed() ||
+          family.some((w) => registry.any(w.id) !== w) ||
+          registry.childrenOf(id).length !== family.length - 1
+        )
+          throw new Error("Session changed during attachment");
+        if (folder !== undefined) Object.assign(project, projects.planAttachment(lead, folder));
+        for (const ws of family) residency.flush(ws.id);
+        const states = family.map((w) => w.attachmentState(project.name, project.root ?? w.cwd));
+        states[0].projectLink = { projectId: project.id, role: "lead" };
+        prepareAttach(baseDir, project, states, new Map(family.map((w) => [w.id, w.cwd])));
+        recoverAttach(baseDir);
+        next = states;
+      } finally {
+        // Before intent publication a failed validation can reopen the original
+        // native sessions. An interrupted commit stays fenced until recovery.
+        if (!existsSync(yaatLayout(baseDir).attachIntent))
+          family.forEach((w, i) => w.reopenAfterAttachment(next?.[i] ?? w.getState()));
+      }
+      // A new shell should start in the attached repo. Keep foreground jobs alive.
+      if (lead.cwd !== previousCwd) this.closeTerminal(lead, true);
+      projects.publishAttachment(project, lead);
+      for (const w of family)
+        this.deps.wsHub.broadcastUI({ type: "workspace_updated", workspace: this.listInfo(w) });
+    } finally {
+      if (!existsSync(yaatLayout(baseDir).attachIntent)) {
+        registry.relocating = undefined;
+        this.wakeDueSchedules(lead);
+      }
+    }
+  }
+
+  makeWorkspace(
+    name: string,
+    cwd: string,
+    hostId?: string,
+    projectLink?: ProjectLink,
+    id = genId("ws"),
+  ): Workspace {
+    const resolvedHostId = hostId || this.deps.hostRegistry.getDefault()?.id || "local";
     const workspace = new Workspace(
       id,
       name,
@@ -190,6 +303,16 @@ export class WorkspaceHub {
     return workspace;
   }
 
+  deleteProject(projectId: string): void {
+    // Project deletion detaches the workers rather than removing their workspaces.
+    // Capture them before their links disappear, but only stop jobs after success.
+    const workers = [...this.deps.registry.roots()].filter(
+      (w) => w.projectLink?.projectId === projectId && w.projectLink.role === "worker",
+    );
+    this.deps.projects().delete(projectId);
+    for (const worker of workers) this.closeTerminal(worker, false);
+  }
+
   // Deleting a project's lead deletes the project; a worker leaves its
   // objectives.
   deleteWorkspace(workspaceId: string): void {
@@ -197,7 +320,7 @@ export class WorkspaceHub {
     if (!ws) return;
     const link = ws.projectLink;
     if (link?.role === "lead" && this.deps.projects().get(link.projectId)) {
-      this.deps.projects().delete(link.projectId);
+      this.deleteProject(link.projectId);
       return;
     }
     if (link && this.deps.projects().get(link.projectId)?.status === "sealed")
@@ -209,11 +332,12 @@ export class WorkspaceHub {
   removeWorkspace(workspaceId: string): void {
     const ws = this.deps.registry.root(workspaceId);
     if (!ws) return;
+    this.closeTerminal(ws, false);
     this.deps.asideHub?.().deleteChildrenOf(workspaceId);
     this.deps.schedules.invalidate(workspaceId);
     this.deps.projects().recovery.cancel(ws);
     this.deps.retries.cancelWorkspace(ws);
-    this.deps.cancelPiCompression?.(workspaceId);
+    void this.deps.cancelPiCompression(workspaceId);
     void ws.dispose();
     this.deps.residency.cancel(workspaceId);
     this.deps.registry.delete(workspaceId);
@@ -268,11 +392,13 @@ export class WorkspaceHub {
     target?: string,
     images?: Array<{ name: string; url: string; path: string }>,
     quote?: MessageQuote,
-    onAccepted?: () => void,
+    onAccepted?: (conversational?: boolean) => void,
     files?: Array<{ name: string; url: string; path: string }>,
   ): Promise<void> {
     const workspace = this.deps.registry.root(workspaceId);
     if (!workspace) throw new Error("Workspace not found");
+    if (this.deps.registry.isRelocating(workspaceId))
+      throw new Error("Project attachment in progress");
     if (!this.unarchiveWorkspace(workspace)) throw new Error("Workspace could not be loaded");
     const resolvedQuote = quote ? this.hydrateAsideQuote(quote, workspace) : undefined;
     const quoteSource =
@@ -487,10 +613,18 @@ export class WorkspaceHub {
   // is on disk only, its idle CLI child processes are gone, and the branch
   // scanner skips it. Any interaction that needs the history restores it.
 
+  private closeTerminal(ws: Workspace, idleOnly: boolean): void {
+    void this.deps.hostRegistry
+      .get(ws.hostId)
+      ?.terminals?.remove(ws.id, idleOnly)
+      .catch((error) => console.error("[workspace] terminal cleanup failed", error));
+  }
+
   archive(ws: Workspace): void {
     this.deps.asideHub?.().archiveChildrenOf(ws.id);
     this.deps.schedules.invalidate(ws.id);
     const archivedAt = this.deps.residency.archive(ws);
+    this.closeTerminal(ws, true);
     this.deps.wsHub.broadcastUI({ type: "workspace_archived", workspaceId: ws.id, archivedAt });
     this.deps.onWorkspaceArchived?.(ws.id);
   }
@@ -498,7 +632,7 @@ export class WorkspaceHub {
   unarchiveWorkspace(ws: Workspace): boolean {
     if (!this.deps.residency.load(ws)) return false;
     if (!ws.isArchived) return true;
-    this.deps.cancelPiCompression?.(ws.id);
+    void this.deps.cancelPiCompression(ws.id);
     this.deps.residency.unarchive(ws);
     this.deps.wsHub.broadcastUI({ type: "workspace_unarchived", workspaceId: ws.id });
     // Loading history can change both backend switching and occupancy.
@@ -652,7 +786,8 @@ export class WorkspaceHub {
       workspace: (id) => this.deps.registry.root(id),
       asidesOf: (id) =>
         [...this.deps.registry.asides()].filter((w) => w.aside?.parentWorkspaceId === id),
-      createWorkspace: (name, cwd, link, hostId) => this.makeWorkspace(name, cwd, hostId, link),
+      createWorkspace: (name, cwd, link, hostId, id) =>
+        this.makeWorkspace(name, cwd, hostId, link, id),
       addAgent: (w, name, model, avatar, color, effort) =>
         this.addAgentTo(w, name, model, avatar, color, undefined, effort),
       agentPresets: () => this.deps.config().presets,
@@ -721,7 +856,7 @@ export class WorkspaceHub {
         else this.deps.retries.scheduleRetry(wsId, agentId, delay);
       },
 
-      onAgentBusy: (wsId, agentId, streamAt) => {
+      onAgentBusy: (wsId, agentId, streamAt, clearedFailure) => {
         this.deps.wsHub.broadcastUI({
           type: "agent_busy",
           workspaceId: wsId,
@@ -730,9 +865,7 @@ export class WorkspaceHub {
         });
         const ws = this.deps.registry.root(wsId);
         if (ws) {
-          const failed = ws.hasTerminalFailure;
-          ws.hasTerminalFailure = false;
-          this.deps.projects().showAwaiting(ws, failed);
+          this.deps.projects().showAwaiting(ws, clearedFailure);
         } else {
           const aside = this.deps.registry.aside(wsId);
           if (aside) this.touchAsideParent(aside);
@@ -792,7 +925,7 @@ export class WorkspaceHub {
         return aside ? this.deps.asideHub?.().prepareAsideDispatch(aside, msg, envelope) : envelope;
       },
       canDispatch: (w) => {
-        if (!this.deps.dispatchAllowed()) return false;
+        if (!this.deps.dispatchAllowed() || this.deps.registry.isRelocating(w.id)) return false;
         if (w.aside) return Boolean(this.deps.registry.parentOf(w)) && !this.isProjectSealed(w);
         return !this.isProjectSealed(w);
       },

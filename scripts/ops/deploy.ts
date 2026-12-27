@@ -902,6 +902,10 @@ export async function runDeploy(
           );
           await npm(["run", "build", "-w", "service"], buildEnv);
           assertArtifacts(candDir, "release");
+          // WebShell is optional. Don't reject a usable candidate or older rollback
+          // generation when the platform lacks a native PTY.
+          if (!fs.existsSync(path.join(candDir, "node_modules/node-pty/lib/index.js")))
+            console.warn("WebShell unavailable: release has no staged node-pty runtime");
         }
         if (!knownGood && !stopReason()) {
           const dist = path.join(unit.repo, "dist");

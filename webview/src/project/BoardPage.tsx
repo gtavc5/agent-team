@@ -31,6 +31,7 @@ const NO_MODULES: IssueModules = [];
 // the same way, a switch away. The lead keeps the board up to date.
 export const BoardPage = memo(function BoardPage({
   project,
+  target,
   sessionId,
   issues = NO_MODULES,
   sessions,
@@ -42,6 +43,7 @@ export const BoardPage = memo(function BoardPage({
   onDelete,
 }: {
   project: Project;
+  target?: { kind: "board" | "note"; id: string };
   sessionId?: string | null;
   issues?: IssueModules;
   sessions: Map<string, SessionInfo>;
@@ -112,6 +114,27 @@ export const BoardPage = memo(function BoardPage({
     },
     [activate, reset],
   );
+  const opened = useRef<typeof target>(undefined);
+  useLayoutEffect(() => {
+    if (!target || opened.current === target) return;
+    opened.current = target;
+    if (target.kind === "note") openRef(`notes/${target.id}.md`);
+    else if (objectives.some((o) => o.id === target.id)) openObjective(target.id);
+    else if (issueBoard.entries.some((e) => e.issue.id === target.id)) issueRefs?.open(target.id);
+    else {
+      activate("issues");
+      setIssueFilter((filter) => ({ ...filter, search: target.id }));
+    }
+  }, [
+    target,
+    openRef,
+    objectives,
+    openObjective,
+    issueBoard.entries,
+    issueRefs,
+    activate,
+    setIssueFilter,
+  ]);
   const closeFile = () => {
     reset({ path: "" });
     if (fileFrom) activate(fileFrom);

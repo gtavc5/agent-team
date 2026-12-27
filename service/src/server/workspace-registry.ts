@@ -9,6 +9,16 @@ import type { Workspace } from "../workspace/workspace";
 export class WorkspaceRegistry implements WorkspaceLookup {
   private readonly rootMap = new Map<string, Workspace>();
   private readonly asideMap = new Map<string, Workspace>();
+  relocating?: Set<string>;
+
+  isRelocating(workspaceId?: string, projectId?: string): boolean {
+    if (!this.relocating) return false;
+    return (
+      (!workspaceId && !projectId) ||
+      this.relocating.has(workspaceId ?? "") ||
+      this.relocating.has(projectId ?? "")
+    );
+  }
 
   root(id: string): Workspace | undefined {
     return this.rootMap.get(id);

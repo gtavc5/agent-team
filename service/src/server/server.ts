@@ -8,9 +8,10 @@ import * as http from "http";
 import type { AddressInfo } from "net";
 import { WebSocketServer, type WebSocket } from "ws";
 import { startCcpaProxy, type CcpaProxy } from "../acp-proxy/proxy";
-import { loadConfig, type AppConfig } from "../config/config";
+import { DEFAULT_PREVIEW_PORT, loadConfig, type AppConfig } from "../config/config";
 import { applyRuntimeEnvironment, RuntimeConfigError } from "../config/runtime";
 import { ProjectManager } from "../project/manager";
+import { recoverAttach } from "../project/attach";
 import { PushCues } from "../push/cues";
 import { PushStore } from "../push/store";
 import type { QuotaMonitor } from "../quota/monitor";
@@ -40,16 +41,35 @@ import { DeployControl, type DeployTarget } from "./deploy-control";
 import { serviceReport } from "./diagnostics";
 import { HttpHandler } from "./http";
 import { Previews } from "./http/previews";
+import { json } from "./http/response";
+import { PreviewServer } from "./preview-server";
+import { TerminalRegistry } from "./terminal-registry";
 import { VoiceRoutes } from "./http/voice";
 import { ModelCatalog, type ModelDiscoverySnapshot } from "./model-discovery";
 import { ServerQuotaService } from "./quota-service";
 import { RateLimitRetryScheduler } from "./retry-scheduler";
 import { SystemMonitor } from "./system";
 import { TranscriptWire } from "./transcript-wire";
+import { SidebarPreferences } from "./ui-prefs";
 import { WorkspaceHub } from "./workspace-hub";
 import { WorkspaceRegistry } from "./workspace-registry";
 import { WsClientHub } from "./ws-hub";
 import { WsMessageRouter, fetchRemoteImages, type RemoteImage } from "./ws-router";
+
+// A killed Pi child cannot unlink its marker. Don't reserve an ephemeral port
+// after it has been recycled for a development server.
+function liveMcpListener(file: string): boolean {
+  if (!fs.existsSync(file)) return false;
+  try {
+    const pid = Number(fs.readFileSync(file, "utf8"));
+    if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code !== "ESRCH" && code !== "ENOENT";
+  }
+}
 
 export class Server {
   private readonly browserBridge: BrowserBridgeController;
@@ -57,6 +77,8 @@ export class Server {
   // The port it listens on, once it does: the one the system chose for 0.
   readonly listening: Promise<number>;
   private wss: WebSocketServer;
+  private readonly terminalSockets = new WebSocketServer({ noServer: true, maxPayload: 1 << 20 });
+  private readonly preview: PreviewServer;
   private readonly registry = new WorkspaceRegistry();
   private config: AppConfig;
   private readonly telemetry: TelemetryStore;
@@ -90,6 +112,7 @@ export class Server {
   private readonly workspaceHub: WorkspaceHub;
   private readonly asideHub: AsideHub;
   private readonly wsRouter: WsMessageRouter;
+  private readonly uiPrefs: SidebarPreferences;
   private system = new SystemMonitor();
   private globalFast: GlobalFastState | null = null;
   private git: GitScanner<Workspace>;
@@ -118,9 +141,11 @@ export class Server {
     this.listenHost = host;
     this.browserBridge = new BrowserBridgeController(this.config.browser, repoDir);
     initializePrivateStorage(layout);
+    recoverAttach(baseDir);
     this.baseDir = baseDir;
     this.uploadsDir = layout.uploadsDir;
     ensurePrivateDir(this.uploadsDir, layout.root);
+    ensurePrivateDir(layout.runDir, layout.root);
     this.telemetry = new TelemetryStore(baseDir, this.config.telemetry);
     applyRuntimeEnvironment(this.config.server.proxy);
     process.env.YAAT_ACP_PERMISSIONS = this.config.pi.acp?.permissions ?? "yolo";
@@ -170,7 +195,8 @@ export class Server {
         if (this.recoveryReady) this.retries.resumeQueue(w);
       },
     );
-    this.transcript = new TranscriptWire(this.registry, this.residency);
+    this.transcript = new TranscriptWire(this.registry, this.residency, () => this.projects);
+    this.uiPrefs = new SidebarPreferences(layout);
     this.catalog = new ModelCatalog({
       sessionModels: () =>
         this.registry
@@ -274,7 +300,7 @@ export class Server {
       onWorkspaceArchived: (id) => {
         if (!this.closing && !this.deploy?.sealed) this.apfsCompressor.compress(id);
       },
-      cancelPiCompression: (id) => void this.apfsCompressor.cancel(id),
+      cancelPiCompression: (id) => this.apfsCompressor.cancel(id),
     });
     this.projects = new ProjectManager(baseDir, this.workspaceHub.projectHost());
     this.asideHub = new AsideHub({
@@ -297,6 +323,7 @@ export class Server {
       clearRuntimeCaches: (w) => this.workspaceHub.clearRuntimeCaches(w),
     });
     this.wsRouter = new WsMessageRouter({
+      uiPrefs: this.uiPrefs,
       uploadsDir: this.uploadsDir,
       registry: this.registry,
       asideHub: this.asideHub,
@@ -420,15 +447,58 @@ export class Server {
         }),
       ),
     });
-    this.httpServer = http.createServer((req, res) => this.http.handle(req, res));
+    this.preview = new PreviewServer({
+      host,
+      port: this.config.preview?.port ?? DEFAULT_PREVIEW_PORT,
+      previewOrigin: this.config.preview?.preview_origin,
+      internalPort: (candidate) => {
+        const main = this.httpServer.address() as AddressInfo | null;
+        const bridge = this.browserBridge.diagnosticsSummary();
+        return (
+          candidate === main?.port ||
+          candidate === bridge.configuredPort ||
+          candidate === bridge.port ||
+          (this.ccpaProxy !== undefined &&
+            candidate === Number(new URL(this.ccpaProxy.url).port)) ||
+          this.hostRegistry.getAll().some((local) => candidate === local.panelPort) ||
+          liveMcpListener(layout.mcpListenerPrefix + candidate)
+        );
+      },
+    });
+    this.httpServer = http.createServer((req, res) => {
+      res.setHeader("Content-Security-Policy", "frame-ancestors 'self'");
+      if (req.method !== "POST" || req.url !== "/api/preview") return this.http.handle(req, res);
+      if (this.closing || !this.http.authorizeSocket(req))
+        return json(res, 403, { error: "Preview not authorized" });
+      void this.preview
+        .open(req, res)
+        .catch(() => json(res, 500, { error: "Preview unavailable" }));
+    });
     this.wss = new WebSocketServer({
-      server: this.httpServer,
-      verifyClient: (info: { req: http.IncomingMessage }) => this.http.authorizeSocket(info.req),
+      noServer: true,
       // History pages and stream events are highly repetitive JSON; deflate
       // cuts them several-fold, which matters most on mobile links.
       perMessageDeflate: { threshold: 1024 },
     });
-    this.wss.on("connection", (ws) => this.onConnect(ws));
+    this.httpServer.on("upgrade", (req, socket, head) => {
+      const reject = (status: string) =>
+        socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\n\r\n`);
+      if (this.closing || !this.http.authorizeSocket(req)) return reject("401 Unauthorized");
+      const route = req.url?.split("?", 1)[0];
+      if (route === "/" || route === "/ws") {
+        return this.wss.handleUpgrade(req, socket, head, (ws) => this.onConnect(ws));
+      }
+      if (route !== "/ws/terminal") return reject("404 Not Found");
+      const id = new URL(req.url!, "http://localhost").searchParams.get("wsId");
+      const workspace = id && this.registry.root(id);
+      const host = workspace && this.hostRegistry.get(workspace.hostId);
+      if (!workspace || workspace.isArchived || !host || !host.connected || !host.terminals)
+        return reject("404 Not Found");
+      const terminals = host.terminals;
+      this.terminalSockets.handleUpgrade(req, socket, head, (ws) =>
+        terminals.attach(ws, workspace.id, workspace.cwd),
+      );
+    });
     this.wsHub.startHeartbeat();
 
     // Give the UI first claim on a shared port. Otherwise make the bridge
@@ -461,8 +531,7 @@ export class Server {
     this.listening = restoring.then(async () => {
       if (this.closing) return port;
       this.httpServer.listen(port, this.listenHost);
-      // ws forwards HTTP errors first. Listen there so a failed bind also settles shutdown.
-      await once(this.wss, "listening");
+      await once(this.httpServer, "listening");
       const bound = (this.httpServer.address() as AddressInfo).port;
       if (sharedPort && !this.closing) await this.startBridge();
       console.log(`Agent Team server listening on http://${this.listenHost}:${bound}`);
@@ -516,7 +585,11 @@ export class Server {
           },
           () => this.ccpaProxy,
           this.backendLifecycle,
-          () => this.browserBridge.sessionEnv(),
+          () => ({
+            ...this.browserBridge.sessionEnv(),
+            YAAT_MCP_LISTENER_PREFIX: yaatLayout(this.baseDir).mcpListenerPrefix,
+          }),
+          new TerminalRegistry(),
         ),
       );
     }
@@ -552,10 +625,10 @@ export class Server {
     this.wsHub.attach(ws, (client, msg) => this.wsRouter.handleMessage(client, msg));
     ws.on("close", () => this.transcript.clearSearch(ws));
     this.projects.showAllAwaiting();
-    this.wsHub.sendJson(
-      ws,
-      this.workspaceHub.initPayload(this.http.buildId(), this.telemetry.enabled),
-    );
+    this.wsHub.sendJson(ws, {
+      ...this.workspaceHub.initPayload(this.http.buildId(), this.telemetry.enabled),
+      uiPrefs: this.uiPrefs.snapshot,
+    });
     this.wsHub.sendJson(ws, this.getSystemStatus());
     this.quotaService.refresh({ force: false });
   }
@@ -597,6 +670,7 @@ export class Server {
         const next = loadConfig(this.baseDir);
         // Service-level environment is fixed for the lifetime of this process.
         next.browser = this.config.browser;
+        next.preview = this.config.preview;
         next.server.proxy = this.config.server.proxy;
         next.pi.acp = this.config.pi.acp;
         if (!next.auth && this.config.auth && !isLoopbackHost(this.listenHost)) {
@@ -804,7 +878,7 @@ export class Server {
     const retiring = this.deploy?.close();
     if (retiring) await retiring;
     await this.listening.catch(() => undefined);
-    await this.browserBridge.close();
+    await Promise.all([this.browserBridge.close(), this.preview.close()]);
     this.wsHub.stopHeartbeat();
     this.projects.close();
     fs.unwatchFile(yaatLayout(this.baseDir).configFile);
@@ -832,7 +906,9 @@ export class Server {
       .catch((error: unknown) => console.error("[close] ACP proxy shutdown failed", error));
     await this.residency.close();
     this.wsHub.terminateAll();
+    for (const socket of this.terminalSockets.clients) socket.terminate();
     await Promise.all([
+      new Promise<void>((resolve) => this.terminalSockets.close(() => resolve())),
       new Promise<void>((resolve) => this.wss.close(() => resolve())),
       new Promise<void>((resolve) => this.httpServer.close(() => resolve())),
     ]);

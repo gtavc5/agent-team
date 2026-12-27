@@ -125,6 +125,25 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
 .chat-identity {
   display: contents;
 }
+.peek-back {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  grid-column: 2;
+  grid-row: 2;
+  justify-self: start;
+  color: var(--accent);
+  font-size: var(--fs-meta);
+}
+@media (max-width: 768px), (max-height: 500px) {
+  .peek-back {
+    align-self: flex-start;
+    margin-left: 70px;
+    max-width: calc(100% - 70px);
+    min-height: var(--hit-control);
+  }
+}
 .panel-title {
   grid-column: 1;
   grid-row: 1;
@@ -193,6 +212,7 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
   }
 }
 .agents-chip {
+  anchor-name: --agents-trigger;
   grid-column: 2;
   grid-row: 1;
   display: flex;
@@ -214,12 +234,12 @@ body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:
       display: none;
     }
   }
-  &[aria-pressed="true"] {
+  &[aria-expanded="true"] {
     background: var(--bg-active);
     color: var(--accent-text);
     border-color: color-mix(in srgb, var(--accent) 42%, var(--border-strong));
   }
-  &:hover:not([aria-pressed="true"]) {
+  &:hover:not([aria-expanded="true"]) {
     background: var(--bg-hover);
     color: var(--text-primary);
     border-color: var(--border-strong);

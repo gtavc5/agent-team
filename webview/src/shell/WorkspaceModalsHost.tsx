@@ -100,6 +100,7 @@ export interface WorkspaceModalsHostProps {
   openCodexSetup: () => void;
   closeCodexSetup: () => void;
   boardProjectId: string | null;
+  boardTarget?: { kind: "board" | "note"; id: string };
   leaveBoard: () => void;
   openWorkspace: (
     id: string,
@@ -117,6 +118,7 @@ function WorkspaceModalsOpen({
   openCodexSetup,
   closeCodexSetup,
   boardProjectId,
+  boardTarget,
   leaveBoard,
   openWorkspace,
   askDeleteProject,
@@ -217,6 +219,7 @@ function WorkspaceModalsOpen({
             )}
             properties={{
               project: boardProject,
+              target: boardTarget,
               sessionId: activeWsId,
               issues: issues[boardProject.id] ?? NO_ISSUES,
               sessions: boardSessions,

@@ -5,6 +5,31 @@ import esbuild from "esbuild";
 const watch = process.argv.includes("--watch");
 const outdir = path.resolve(process.env.YAAT_BUILD_OUT_DIR ?? "../dist");
 const built = new Set();
+
+// An instance's releases need not be under the checkout. Stage the native runtime
+// beside server.js, without build intermediates, sources or other platforms.
+function stagePty() {
+  const root = path.resolve(import.meta.dirname, "../node_modules/node-pty");
+  const target = path.join(outdir, "node_modules/node-pty");
+  const native = [
+    "build/Release",
+    "build/Debug",
+    `prebuilds/${process.platform}-${process.arch}`,
+  ].find((dir) => fs.existsSync(path.join(root, dir, "pty.node")));
+  if (
+    !native ||
+    (process.platform === "darwin" && !fs.existsSync(path.join(root, native, "spawn-helper")))
+  ) {
+    console.warn("WebShell unavailable: no node-pty binary for this platform");
+    return;
+  }
+  for (const name of ["package.json", "LICENSE", "lib", native])
+    fs.cpSync(path.join(root, name), path.join(target, name), {
+      recursive: true,
+      filter: (src) => !/\.(map|pdb|test\.js)$/.test(src) && !src.endsWith("obj.target"),
+    });
+  if (process.platform === "darwin") fs.chmodSync(path.join(target, native, "spawn-helper"), 0o755);
+}
 const releaseMarker = (name) => ({
   name: "release-marker",
   setup(build) {
@@ -12,6 +37,7 @@ const releaseMarker = (name) => ({
       if (errors.length) built.delete(name);
       else built.add(name);
       if (name === "server" && !errors.length) {
+        stagePty();
         for (const file of ["browser-bridge.mjs", "yaat-browser.mjs"])
           fs.copyFileSync(
             path.resolve(import.meta.dirname, "../scripts", file),
@@ -70,6 +96,7 @@ const common = {
 const builds = [
   {
     ...common,
+    external: ["node-pty"],
     // The search index runs in a worker thread (history-service.ts).
     entryPoints: {
       server: "src/index.ts",

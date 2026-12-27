@@ -450,9 +450,31 @@ export function FileRefCode({
   );
 }
 
+// This only chooses a click affordance; the listener resolves and pins the address.
+function previewLocal(event: React.MouseEvent<HTMLAnchorElement>) {
+  if (event.button || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+  const { href, hostname, protocol } = event.currentTarget;
+  if (!/^https?:$/.test(protocol)) return;
+  const [a, b] = hostname.split(".").map(Number);
+  const local =
+    /^\d{1,3}(?:\.\d{1,3}){3}$/.test(hostname) &&
+    (a === 127 ||
+      a === 10 ||
+      (a === 192 && b === 168) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 100 && b >= 64 && b <= 127));
+  if (
+    !local &&
+    !/^(?:\[::1\]|\[f[cd][0-9a-f]{2}:.*\]|[\w-]+|.+\.(?:local|lan|ts\.net))$/i.test(hostname)
+  )
+    return;
+  if (!window.dispatchEvent(new CustomEvent("yaat:preview", { detail: href, cancelable: true })))
+    event.preventDefault();
+}
+
 // A link must never navigate the app itself: a home-screen app has no back
 // button, and agents link local paths ([a.cpp:514](/home/...)) that the
-// server answers with "Not found". Web links open a new tab; the rest show
+// server answers with "Not found". Web links open a preview or new tab; the rest show
 // as code with the target on hover, and open in the file viewer.
 function Link({ href, children, node: _node, ...rest }: ComponentProps<"a"> & ExtraProps) {
   const openable = useOpenable();
@@ -466,7 +488,7 @@ function Link({ href, children, node: _node, ...rest }: ComponentProps<"a"> & Ex
     );
   if (href && /^(https?:|mailto:)/i.test(href)) {
     return (
-      <a {...rest} href={href} target="_blank" rel="noopener noreferrer">
+      <a {...rest} href={href} target="_blank" rel="noopener noreferrer" onClick={previewLocal}>
         <InLink.Provider value={true}>{children}</InLink.Provider>
       </a>
     );

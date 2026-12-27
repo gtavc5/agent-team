@@ -1,4 +1,8 @@
 import * as path from "path";
+import * as fs from "node:fs";
+import { genId } from "../storage/id";
+import { createScratch } from "../storage/layout";
+import { diskSpelling } from "../storage/path-identity";
 import { gitHead, repositoryRoot } from "../repo/git";
 import type { PanelToolset } from "../session/panel-tools";
 import { isLeadInput } from "../workspace/delivery-queue";
@@ -160,14 +164,13 @@ export class ProjectManager {
     return this.board.issueSets();
   }
 
-  create(name: string, root: string | null, requestModel?: string, cwd?: string): Project {
-    return this.createProject(name, root, cwd, this.dispatch.resolveModel(requestModel));
+  create(name: string, root: string | null, requestModel?: string): Project {
+    return this.createProject(name, root, this.dispatch.resolveModel(requestModel));
   }
 
   private createProject(
     name: string,
     root: string | null,
-    cwd?: string,
     selection?: { model: string; defaultEffort?: string; impliedEffort?: string },
   ) {
     const taken = root !== null && this.findByRoot(root);
@@ -176,10 +179,17 @@ export class ProjectManager {
     let lead: Workspace | undefined;
     let info: ProjectInfo;
     try {
-      lead = this.host.createWorkspace(`${name} · lead`, root ?? cwd ?? this.baseDir, {
-        projectId: project.id,
-        role: "lead",
-      });
+      const id = genId("ws");
+      lead = this.host.createWorkspace(
+        `${name} · lead`,
+        root ?? createScratch(this.baseDir, id),
+        {
+          projectId: project.id,
+          role: "lead",
+        },
+        undefined,
+        id,
+      );
       project.lead = { hostId: lead.hostId, workspaceId: lead.id };
       this.store.save(project);
       this.board.issues(project.id);
@@ -221,6 +231,38 @@ export class ProjectManager {
       { projectId: project.id, role: "worker", unreported: true },
       hostId,
     );
+  }
+
+  planAttachment(lead: Workspace, folder?: string): Project {
+    const link = lead.projectLink;
+    if (lead.isArchived || lead.aside) throw new Error("Choose a live session");
+    if (folder === undefined) {
+      if (link) throw new Error("Already in a project");
+      return {
+        ...this.store.draft(lead.name, null),
+        lead: { hostId: lead.hostId, workspaceId: lead.id },
+        leadWorkspaceId: lead.id,
+      };
+    }
+    if (link?.role !== "lead") throw new Error("Project lead required");
+    const project = this.requireActive(link.projectId);
+    if (project.root !== null || project.archivedAt || project.lead?.workspaceId !== lead.id)
+      throw new Error("Choose an active project without a repository");
+    const root = diskSpelling(repositoryRoot(folder));
+    if (!fs.existsSync(path.join(root, ".git"))) throw new Error("Not a git repository");
+    const taken = this.findByRoot(root);
+    if (taken)
+      throw new Error(
+        `${root} already belongs to ${taken.name}${taken.archivedAt ? " (archived)" : ""}`,
+      );
+    return { ...project, root };
+  }
+
+  publishAttachment(project: Project, lead: Workspace) {
+    this.store.publish(project);
+    this.board.issues(project.id);
+    this.refreshPanelTools(lead);
+    this.host.broadcast({ type: "project_updated", project: this.projectInfo(project) });
   }
 
   private findByRoot(root: string): Project | undefined {

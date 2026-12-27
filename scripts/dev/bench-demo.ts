@@ -118,7 +118,7 @@ export async function runDemoBrowserSuite(options: DemoSuiteOptions = {}) {
     const visible = (locator: Locator, timeout = 5_000) => locator.waitFor({ timeout });
     const hidden = (locator: Locator, timeout = 5_000) =>
       locator.waitFor({ state: "hidden", timeout });
-    const panel = page.getByRole("complementary", { name: /^(Files|Changes|Agents)$/ });
+    const panel = page.getByRole("complementary", { name: /^(Files|Changes)$/ });
     const files = panel.locator(".files-panel");
     const closeSidePanel = () => panel.getByRole("button", { name: /^Close / }).click();
     const lead = page.locator(".ws-group-project .ws-group-label", { hasText: "agent-team" });
@@ -182,15 +182,18 @@ export async function runDemoBrowserSuite(options: DemoSuiteOptions = {}) {
     // Search from the lead so opening an archived hit must switch transcripts.
     await lead.click();
     await transcript("分成两件事");
-    const searchInput = page.locator(".search-bar input");
+    await page.locator(".search-bar").click();
+    const searchInput = page.getByPlaceholder("Sessions, files, code…");
     const query = "TemplateResolver";
     await searchInput.fill(query);
-    const searchHit = page.locator(".search-result-item", { hasText: "parser crash" }).first();
+    const searchHit = page.getByRole("option").filter({ hasText: "parser crash" }).first();
     await searchHit.click({ timeout: 10_000 });
     await transcript("TemplateResolver::resolve");
-    strictEqual(await searchInput.inputValue(), query, "Opening a result should keep the query");
-    await visible(searchHit);
-    await searchInput.fill("");
+    await hidden(searchInput);
+    await page.waitForFunction((needle) => {
+      const current = CSS.highlights.get("search-current")?.values().next().value;
+      return current instanceof Range && current.toString() === needle;
+    }, query);
     await hidden(searchHit);
     await lead.click();
     await transcript("分成两件事");
@@ -424,12 +427,14 @@ export async function runDemoBrowserSuite(options: DemoSuiteOptions = {}) {
     // Agents panel from Lead (project overview: sessions, models, effort, context, quota/system).
     await lead.click();
     await page.getByRole("button", { name: "Agents and sessions" }).click();
-    const agents = page.getByRole("complementary", { name: "Agents", exact: true });
+    const agents = page.getByRole("dialog", { name: "Agents", exact: true });
     await visible(agents, 10_000);
     const mobileCard = agents.getByRole("region", { name: "mobile panels", exact: true });
     await visible(mobileCard);
     await mobileCard.getByRole("button", { name: "Unfold mobile panels" }).click();
     await visible(mobileCard.getByRole("combobox", { name: /'s model$/ }));
+    await agents.getByRole("button", { name: "Close Agents" }).click();
+    await visible(panel);
     await closeSidePanel();
     await hidden(panel);
     journeysVerified.push("side-panels-files-diff-agents");
@@ -520,11 +525,9 @@ export async function runDemoBrowserSuite(options: DemoSuiteOptions = {}) {
       maxCommitMs: round(rawReplay.maxCommitMs, 2),
     };
 
-    // Verify standalone Archived section from replayFixture ("old-experiment") expands and collapses.
-    const standaloneArchive = page.locator(".ws-archived .ws-archived-header");
-    const oldExperiment = page.locator(".ws-archived .task-item-archived", {
-      hasText: "old-experiment",
-    });
+    // Standalone replay sessions live in the archive shelf.
+    const standaloneArchive = page.getByRole("button", { name: "Archived", exact: true });
+    const oldExperiment = page.getByRole("button", { name: "Open archived old-experiment" });
     await standaloneArchive.click({ timeout: 5_000 });
     await visible(oldExperiment);
     await standaloneArchive.click({ timeout: 5_000 });

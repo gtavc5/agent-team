@@ -354,7 +354,7 @@ export class AsideHub {
       const fork = parent.preparePiFork(anchorMsg, spec.model);
       forkOrigin = fork.origin;
       // Branch now: the advisor's Pi session starts from this file, never fresh.
-      branched = fork.branch(this.deps.baseDir, aside.id);
+      branched = fork.branch(this.deps.baseDir, aside.id, aside.cwd);
     }
     const prior = forked
       ? undefined

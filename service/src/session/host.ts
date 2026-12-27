@@ -1,3 +1,4 @@
+import type { WebSocket } from "ws";
 import type { HostSessionHandle } from "./handle";
 
 import type { QuotaSnapshot } from "../quota/schema";
@@ -27,9 +28,25 @@ export interface Host {
   replaceSession?(agentId: string, config: SessionConfig): HostSessionHandle;
   destroySession(agentId: string): Promise<void>;
   restoreSession(agentId: string, state: SessionState): HostSessionHandle;
+  readonly terminals?: {
+    attach(socket: WebSocket, workspaceId: string, cwd: string): void;
+    remove(workspaceId: string, idleOnly?: boolean): Promise<void>;
+    close(): Promise<void>;
+  };
   readonly pendingCleanup?: number;
+  readonly panelPort?: number;
   discoverPiModels?(config: SessionConfig): Promise<PiAvailableModel[]>;
   close?(): Promise<void>;
+}
+
+// Observe the lazy bind, without opening a panel listener just to check a preview.
+class HostPanel extends PanelBridge {
+  port?: number;
+  override async listen() {
+    const address = await super.listen();
+    this.port = address.port;
+    return address;
+  }
 }
 
 export class LocalHost implements Host {
@@ -38,7 +55,10 @@ export class LocalHost implements Host {
   readonly type = "local" as const;
   readonly connected = true;
   private sessions = new Map<string, HostSessionHandle>();
-  private panel?: PanelBridge;
+  private panel?: HostPanel;
+  get panelPort() {
+    return this.panel?.port;
+  }
   private closing?: Promise<void>;
   private readonly retiring = new Set<Promise<void>>();
 
@@ -57,6 +77,7 @@ export class LocalHost implements Host {
     private readonly ccpaProxy?: () => ProviderProxy | undefined,
     private readonly backendObserver?: BackendObserver,
     private readonly sessionEnv?: () => Record<string, string>,
+    readonly terminals?: Host["terminals"],
   ) {
     this.id = id;
     this.label = label;
@@ -68,7 +89,7 @@ export class LocalHost implements Host {
 
   private piOptions() {
     return {
-      panel: (this.panel ??= new PanelBridge()),
+      panel: (this.panel ??= new HostPanel()),
       provider: new PiProviderAdapter(this.ccpaProxy?.()),
     };
   }
@@ -191,6 +212,7 @@ export class LocalHost implements Host {
 
   close(): Promise<void> {
     this.closing ??= Promise.allSettled([
+      this.terminals?.close(),
       ...this.retiring,
       ...[...this.sessions.keys()].map((id) => this.destroySession(id)),
     ]).then(async (results) => {

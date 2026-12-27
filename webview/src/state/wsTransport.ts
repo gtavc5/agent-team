@@ -57,6 +57,12 @@ const wsTelemetry: Record<ClientWsType, WsTelemetry> = {
   clear_context: "caller",
   search: "caller",
 
+  create_chat: "excluded",
+  promote_chat: "excluded",
+  attach_repo: "excluded",
+  order_projects: "excluded",
+  order_sessions: "excluded",
+  visit_workspace: "excluded",
   ping: "excluded",
   mark_seen: "excluded",
   list_dirs: "excluded",

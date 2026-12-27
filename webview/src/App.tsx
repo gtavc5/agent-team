@@ -13,6 +13,9 @@ import { flushSync } from "react-dom";
 import { SessionLinkContext } from "./chat/messages";
 import { MobileMenuButton } from "./sidebar/MobileMenuButton";
 import { SidebarPane } from "./shell/SidebarPane";
+import { CommandPalette } from "./palette/CommandPalette";
+import { useProjectFocus } from "./shell/useProjectFocus";
+import { readSetting, writeSetting } from "./workspace/viewSettings";
 import {
   BoardFallback,
   WorkspaceDialogAlertHost,
@@ -32,6 +35,7 @@ import {
   useServerSelector,
 } from "./state/serverContext";
 import { UiBuildProvider } from "./state/uiBuilds";
+import { dismissManagedPopovers } from "./ui/selectionOverlay";
 import { recordTelemetry } from "./ui/telemetry";
 import { recordTelemetryEvent } from "./ui/telemetryEvents";
 import { useMedia } from "./ui/useMedia";
@@ -109,7 +113,7 @@ const NOOP_SHELL_ACTIONS: WorkspaceShellActions = {
   saveReadingPosition: () => {},
   forgetReadingPosition: () => {},
   searchJump: () => {},
-  dismissSearch: () => {},
+  openFile: () => {},
   hidePanel: () => {},
   hidePanelOnPhone: () => {},
 };
@@ -192,10 +196,20 @@ function AppShell() {
     setRenderedWsId(id);
   }, []);
 
-  const [desktopSidebar, setDesktopSidebar] = useState({
-    width: SIDEBAR_DEFAULT,
+  const { current, peekWsId, navigate, onSubmit, back } = useProjectFocus(activeWsId);
+  const [palette, setPalette] = useState(false);
+  const openPalette = useCallback(() => setPalette(true), []);
+  const [desktopSidebar, setDesktopSidebar] = useState(() => ({
+    width: Math.min(
+      SIDEBAR_MAX,
+      Math.max(SIDEBAR_MIN, Number(readSetting("sidebarWidth")) || SIDEBAR_DEFAULT),
+    ),
     collapsed: false,
-  });
+  }));
+  useEffect(
+    () => writeSetting("sidebarWidth", String(desktopSidebar.width)),
+    [desktopSidebar.width],
+  );
   const sidebarWidth = desktopSidebar.collapsed ? 0 : desktopSidebar.width;
   const [sidebarOpen, setSidebarOpen] = useState(false);
   // The drawer's overlay outlives it a moment: the second tap of a double
@@ -250,13 +264,15 @@ function AppShell() {
   }, []);
 
   const [requestedBoardId, setBoardProjectId] = useState<string | null>(null);
+  const [boardTarget, setBoardTarget] = useState<{ kind: "note" | "board"; id: string }>();
   const boardProjectId = useProject(requestedBoardId ?? undefined)?.id ?? null;
   useEffect(() => {
     if (requestedBoardId && !boardProjectId) {
       setBoardProjectId((current) => (current === requestedBoardId ? null : current));
     }
   }, [requestedBoardId, boardProjectId]);
-  const openBoard = useCallback((id: string) => {
+  const openBoard = useCallback((id: string, kind?: "board" | "note", targetId?: string) => {
+    setBoardTarget(kind && targetId ? { kind, id: targetId } : undefined);
     setSidebarOpen(false);
     shellActionsRef.current.hidePanelOnPhone?.();
     setBoardProjectId((current) => {
@@ -269,13 +285,14 @@ function AppShell() {
 
   const selectWorkspace = useCallback(
     (id: string, action: SwitchAction = "workspace.switch") => {
+      navigate(null);
       if (id === selectedWsId.current) return false;
       if (action) recordTelemetry(action);
       shellActionsRef.current.saveReadingPosition();
       setActiveWsId(id);
       return true;
     },
-    [setActiveWsId],
+    [setActiveWsId, navigate],
   );
   const onSelectWorkspace = useCallback(
     (id: string, action?: SwitchAction) => {
@@ -314,13 +331,48 @@ function AppShell() {
     setSidebarOpen(false);
   }, [client, selectWorkspace]);
 
-  const clearSearch = useCallback(() => shellActionsRef.current.dismissSearch(), []);
-  const jumpFromSearch = useCallback((wsId: string, msgId: string, query: string) => {
-    setSidebarOpen(false);
-    shellActionsRef.current.hidePanelOnPhone?.();
-    const changed = shellActionsRef.current.searchJump(wsId, msgId, query);
-    recordTelemetry("search.jump", changed ? "switched" : "stayed");
-  }, []);
+  const onPeek = useCallback(
+    (id: string, action?: SwitchAction) => {
+      if (!client.getState().workspaceIds.has(id)) return false;
+      leaveBoard();
+      shellActionsRef.current.hidePanelOnPhone?.();
+      onSelectWorkspace(id, action);
+      navigate(id);
+      return true;
+    },
+    [client, leaveBoard, navigate, onSelectWorkspace],
+  );
+  const peekFromSidebar = useCallback(
+    (id: string) => onPeek(id, "workspace.sidebar_switch"),
+    [onPeek],
+  );
+  const onBack = useCallback(() => {
+    const id = back();
+    if (id) onSelectWorkspace(id);
+  }, [back, onSelectWorkspace]);
+  const createChat = useCallback(() => {
+    if (!client.createChat()) setNotice("Not connected. Reconnect to start a chat.");
+  }, [client]);
+  useEffect(() => {
+    client.onChatCreated = (id) => {
+      leaveBoard();
+      shellActionsRef.current.hidePanel();
+      onSelectWorkspace(id);
+    };
+    return () => {
+      client.onChatCreated = undefined;
+    };
+  }, [client, leaveBoard, onSelectWorkspace]);
+  const jumpFromSearch = useCallback(
+    (wsId: string, msgId: string, query: string) => {
+      setSidebarOpen(false);
+      shellActionsRef.current.hidePanelOnPhone?.();
+      const changed = shellActionsRef.current.searchJump(wsId, msgId, query);
+      if (changed !== undefined) navigate(selectedWsId.current);
+      recordTelemetry("search.jump", changed ? "switched" : "stayed");
+    },
+    [navigate],
+  );
 
   const phone = useMedia(PHONE);
   const toggleWorkspaceMenu = useCallback(() => {
@@ -342,16 +394,20 @@ function AppShell() {
         event.altKey ||
         event.shiftKey ||
         !(event.metaKey || event.ctrlKey) ||
-        event.key.toLowerCase() !== "b" ||
+        !["b", "k", "n"].includes(event.key.toLowerCase()) ||
         document.querySelector('[aria-modal="true"], dialog[open]')
       )
         return;
       event.preventDefault();
-      if (!event.repeat) toggleWorkspaceMenu();
+      if (event.repeat) return;
+      dismissManagedPopovers();
+      if (event.key.toLowerCase() === "k") openPalette();
+      else if (event.key.toLowerCase() === "n") createChat();
+      else toggleWorkspaceMenu();
     };
     document.addEventListener("keydown", shortcut);
     return () => document.removeEventListener("keydown", shortcut);
-  }, [toggleWorkspaceMenu]);
+  }, [toggleWorkspaceMenu, createChat, openPalette]);
 
   useEffect(() => {
     const sw = navigator.serviceWorker;
@@ -392,6 +448,18 @@ function AppShell() {
   }, [activeWsId]);
 
   const hasActiveWs = useServerSelector((s) => !!activeWsId && s.workspaceIds.has(activeWsId));
+  const prefsAvailable = useServerSelector((s) => !!s.uiPrefs && s.snapshotReady);
+  const lastVisit = useRef<string | null>(null);
+  useEffect(() => {
+    if (
+      prefsAvailable &&
+      hasActiveWs &&
+      activeWsId &&
+      lastVisit.current !== activeWsId &&
+      client.visitWorkspace(activeWsId)
+    )
+      lastVisit.current = activeWsId;
+  }, [activeWsId, hasActiveWs, client, prefsAvailable]);
   const fallbackWsId = useServerSelector((s) => {
     if (s.workspaces.length === 0) return activeWsId;
     if (activeWsId && s.workspaceIds.has(activeWsId)) return activeWsId;
@@ -409,8 +477,11 @@ function AppShell() {
   });
   useEffect(() => {
     if (selectedWsId.current !== activeWsId) return;
-    if (fallbackWsId !== activeWsId) setActiveWsId(fallbackWsId);
-  }, [fallbackWsId, activeWsId, setActiveWsId]);
+    if (fallbackWsId !== activeWsId) {
+      navigate(null);
+      setActiveWsId(fallbackWsId);
+    }
+  }, [fallbackWsId, activeWsId, setActiveWsId, navigate]);
 
   const toasts = <ToastHost notice={notice} onClearNotice={clearNotice} />;
 
@@ -424,6 +495,18 @@ function AppShell() {
         onClickCapture={recordTelemetryEvent}
       >
         {!hasActiveWs && toasts}
+        {palette && (
+          <CommandPalette
+            activeWsId={activeWsId}
+            onClose={() => setPalette(false)}
+            onPeek={onPeek}
+            onJump={jumpFromSearch}
+            onFile={(id, path, line) => {
+              if (onPeek(id)) shellActionsRef.current.openFile(id, path, line);
+            }}
+            onBoard={openBoard}
+          />
+        )}
         <WorkspaceDialogAlertHost activeWsId={activeWsId} onSelectWorkspace={onSelectWorkspace} />
         <MobileMenuButton
           activeWsId={activeWsId}
@@ -445,12 +528,15 @@ function AppShell() {
         >
           <SidebarPane
             activeWsId={activeWsId}
-            sidebarOpen={sidebarOpen}
+            sidebarOpen={phone ? sidebarOpen : !desktopSidebar.collapsed}
+            committedProjectId={current?.id ?? null}
+            peekWsId={peekWsId}
+            onPeek={peekFromSidebar}
+            onOpenPalette={openPalette}
+            onCreateChat={createChat}
             onSelect={onSelectSidebar}
             onDelete={onDeleteWorkspace}
             onDeleteProject={askDeleteProject}
-            onJump={jumpFromSearch}
-            onSearchClear={clearSearch}
             onCreate={onCreateWorkspace}
             onCreateProject={onCreateProject}
             onReplayDemo={onReplayDemo}
@@ -528,6 +614,9 @@ function AppShell() {
           appRef={appRef}
           activeWsId={activeWsId}
           selectedWsId={selectedWsId}
+          onSubmit={onSubmit}
+          backTo={peekWsId ? current?.name : undefined}
+          onBack={onBack}
           boardProjectId={boardProjectId}
           openBoard={openBoard}
           openWorkspace={openWorkspace}
@@ -548,6 +637,7 @@ function AppShell() {
           openCodexSetup={openCodexSetup}
           closeCodexSetup={closeCodexSetup}
           boardProjectId={boardProjectId}
+          boardTarget={boardTarget}
           leaveBoard={leaveBoard}
           openWorkspace={openWorkspace}
           askDeleteProject={askDeleteProject}
