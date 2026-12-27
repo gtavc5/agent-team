@@ -27,6 +27,12 @@ const DEFAULT_PROGRESS_KEEPALIVE_MS = 15_000;
 export const BASH_TIMEOUT_CAP_SECONDS = ACP_MCP_TIMEOUT_SECONDS - 10;
 // Pi's built-in bash takes seconds and rejects a timeout whose milliseconds exceed setTimeout's limit.
 export const PI_BASH_MAX_TIMEOUT_SECONDS = 2_147_483_647 / 1000;
+// Gemini on ACP occasionally terminates with STOP right after a prose preamble
+// ending in a colon instead of switching into a functionCall. Keep this
+// workaround in the ACP projection layer so shared questions.ts stays
+// provider-agnostic.
+const ASK_QUESTIONS_ACP_GUIDANCE =
+  "Prefer calling this tool directly with no prose preamble (put brief context in `question`). If you must explain findings first, keep it concise and never end with a hanging colon—after a long report, plain-text numbered choices are safer than mixing long prose with this tool call.";
 
 interface BridgeTool {
   mcpName: string;
@@ -294,12 +300,18 @@ function projectTools(tools: readonly Tool[], omissions: ToolOmission[]): Bridge
     output.push({
       mcpName,
       piName: tool.name,
-      description: tool.description,
+      description: projectDescription(tool.name, tool.description),
       inputSchema,
       originalSchema: tool.parameters,
     });
   }
   return output;
+}
+
+function projectDescription(piName: string, description: string): string {
+  if (piName !== "ask_questions") return description;
+  const trimmed = description.trimEnd();
+  return trimmed ? `${trimmed} ${ASK_QUESTIONS_ACP_GUIDANCE}` : ASK_QUESTIONS_ACP_GUIDANCE;
 }
 
 async function readJson(request: IncomingMessage): Promise<unknown> {
