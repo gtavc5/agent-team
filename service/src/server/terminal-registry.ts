@@ -22,6 +22,7 @@ type Session = {
   stopping?: Promise<void>;
 };
 const windows = process.platform === "win32";
+import { hiddenConsoleOptions } from "../storage/hidden-console";
 const run = promisify(execFile);
 
 function spawnShell(cwd: string, size: Size) {
@@ -56,7 +57,7 @@ async function foreground({ pty, shell }: Session): Promise<string | undefined> 
     for (const id of pids) {
       if (id === child.pid || id === pty.pid) continue;
       const { stdout } = await run("tasklist", ["/FI", `PID eq ${id}`, "/FO", "CSV", "/NH"], {
-        windowsHide: true,
+        ...hiddenConsoleOptions,
         timeout: 3000,
       });
       const job = /^"([^"]+)"/.exec(stdout.trim())?.[1];
@@ -72,7 +73,7 @@ async function foreground({ pty, shell }: Session): Promise<string | undefined> 
 async function stopTree({ pty, exited }: Session): Promise<void> {
   if (windows) {
     await run("taskkill", ["/PID", String(pty.pid), "/T", "/F"], {
-      windowsHide: true,
+      ...hiddenConsoleOptions,
       timeout: 3000,
     }).catch(() => pty.kill());
     await exited;

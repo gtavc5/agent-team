@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { hiddenConsoleOptions } from "../../src/storage/hidden-console";
+
+const execFileAsync = promisify(execFile);
 
 describe("hiddenConsoleOptions", () => {
   it("never allocates a visible console on Windows", () => {
@@ -9,14 +12,12 @@ describe("hiddenConsoleOptions", () => {
   });
 
   it("still runs git and returns stdout with these options", async () => {
-    const out = await new Promise<string>((resolve, reject) => {
-      execFile(
-        "git",
-        ["rev-parse", "--is-inside-work-tree"],
-        { cwd: process.cwd(), encoding: "utf-8", timeout: 10_000, ...hiddenConsoleOptions },
-        (err, stdout) => (err ? reject(err) : resolve(stdout.trim())),
-      );
+    const { stdout } = await execFileAsync("git", ["rev-parse", "--is-inside-work-tree"], {
+      cwd: process.cwd(),
+      encoding: "utf-8",
+      timeout: 10_000,
+      ...hiddenConsoleOptions,
     });
-    expect(out).toBe("true");
+    expect(stdout.trim()).toBe("true");
   });
 });

@@ -10,6 +10,7 @@ import { basename, join } from "node:path";
 import { z } from "zod";
 import { DEEPSEEK_ORIGIN, deepSeekVoiceKey } from "../../session/pi-web-research";
 import { writeAtomicJson, writeAtomicStream } from "../../storage/atomic-write";
+import { hiddenConsoleOptions } from "../../storage/hidden-console";
 import { hostPaths } from "../../storage/host-paths";
 import { ensurePrivateDir, yaatLayout } from "../../storage/layout";
 import { isContextClearedMessage } from "../../workspace/types";
@@ -421,7 +422,7 @@ async function dirtyFiles(ws: Workspace) {
     const { stdout } = await promisify(execFile)(
       "git",
       ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--no-renames"],
-      { cwd: ws.cwd, timeout: 300 },
+      { cwd: ws.cwd, ...hiddenConsoleOptions, timeout: 300 },
     );
     return [
       ...new Set(

@@ -6,6 +6,7 @@ import type * as http from "http";
 import * as path from "path";
 import { promisify } from "util";
 import { Assets } from "./assets";
+import { hiddenConsoleOptions } from "../../storage/hidden-console";
 
 const git = promisify(execFile);
 
@@ -66,7 +67,7 @@ export class Previews {
       const { stdout } = await git(
         "git",
         ["-C", this.anchor, "worktree", "list", "--porcelain", "-z"],
-        { timeout: 2000 },
+        { ...hiddenConsoleOptions, timeout: 2000 },
       );
       for (const record of stdout.split("\0\0")) {
         const [line, ...fields] = record.split("\0");
