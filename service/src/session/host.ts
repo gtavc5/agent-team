@@ -2,12 +2,13 @@ import type { WebSocket } from "ws";
 import type { HostSessionHandle } from "./handle";
 
 import type { QuotaSnapshot } from "../quota/schema";
+import { RunGate } from "../storage/run-gate";
 import { PiProviderAdapter, type ProviderProxy } from "./acp/adapter";
 import type { BackendObserver } from "./backend-lifecycle";
 import type { RateLimitSnapshot } from "./codex-rpc";
 
 import type { SessionConfig, SessionState } from "./types";
-import type { PiAvailableModel } from "../config/presets";
+import type { Backend, PiAvailableModel } from "../config/presets";
 import { CodexSession } from "./codex";
 import { PanelBridge } from "./panel-bridge";
 import { PiSession } from "./pi";
@@ -17,6 +18,8 @@ import { genId } from "../storage/id";
 
 import type { HostInfo } from "../../../shared/workspace-types";
 export type { HostInfo };
+
+export type PiConfigUpdate = Parameters<NonNullable<HostSessionHandle["setPiConfig"]>>[0];
 
 export interface Host {
   readonly id: string;
@@ -35,6 +38,9 @@ export interface Host {
   };
   readonly pendingCleanup?: number;
   readonly panelPort?: number;
+  getAvailableModels?(filter?: (workspaceId: string | undefined) => boolean): PiAvailableModel[];
+  getLiveBackends?(filter?: (workspaceId: string | undefined) => boolean): Set<Backend>;
+  setPiConfig?(config: PiConfigUpdate): void;
   discoverPiModels?(config: SessionConfig): Promise<PiAvailableModel[]>;
   close?(): Promise<void>;
 }
@@ -55,15 +61,21 @@ export class LocalHost implements Host {
   readonly type = "local" as const;
   readonly connected = true;
   private sessions = new Map<string, HostSessionHandle>();
+  // Catalog-only probes participate in shutdown but not workspace discovery or reload.
+  private readonly tracked = new Map<
+    string,
+    { session: HostSessionHandle; workspaceId?: string; backend: Backend }
+  >();
   private panel?: HostPanel;
   get panelPort() {
     return this.panel?.port;
   }
   private closing?: Promise<void>;
+  private readonly gate = new RunGate();
   private readonly retiring = new Set<Promise<void>>();
 
   get pendingCleanup(): number {
-    return this.retiring.size;
+    return this.gate.pending;
   }
 
   constructor(
@@ -108,7 +120,33 @@ export class LocalHost implements Host {
       });
     }
     this.sessions.set(agentId, session);
+    const backend = session.getState().config.backend;
+    if (backend === "pi" || backend === "codex") {
+      this.tracked.set(agentId, { session, workspaceId, backend });
+    }
     return session;
+  }
+
+  getAvailableModels(filter?: (workspaceId: string | undefined) => boolean): PiAvailableModel[] {
+    const models: PiAvailableModel[] = [];
+    for (const entry of this.tracked.values()) {
+      if (filter && !filter(entry.workspaceId)) continue;
+      if (entry.session.getAvailableModels) models.push(...entry.session.getAvailableModels());
+    }
+    return models;
+  }
+
+  getLiveBackends(filter?: (workspaceId: string | undefined) => boolean): Set<Backend> {
+    const backends = new Set<Backend>();
+    for (const entry of this.tracked.values()) {
+      if (filter && !filter(entry.workspaceId)) continue;
+      backends.add(entry.backend);
+    }
+    return backends;
+  }
+
+  setPiConfig(config: PiConfigUpdate): void {
+    for (const entry of this.tracked.values()) entry.session.setPiConfig?.(config);
   }
 
   private untrackBackend(session: HostSessionHandle) {
@@ -138,7 +176,7 @@ export class LocalHost implements Host {
       // replacement session, while tracking disposal so host shutdown still awaits child exit.
       this.untrackBackend(old);
       old.removeAllListeners();
-      const retirement = this.disposeSession(old);
+      const retirement = this.gate.track(this.disposeSession(old));
       this.retiring.add(retirement);
       void retirement
         .finally(() => this.retiring.delete(retirement))
@@ -153,6 +191,7 @@ export class LocalHost implements Host {
     const session = this.sessions.get(agentId);
     if (!session) return;
     this.sessions.delete(agentId);
+    this.tracked.delete(agentId);
     this.untrackBackend(session);
     await this.disposeSession(session);
   }
@@ -171,7 +210,7 @@ export class LocalHost implements Host {
     config: SessionConfig,
     restored?: SessionState,
   ): HostSessionHandle {
-    if (this.closing) throw new Error("LocalHost is closing");
+    if (this.gate.isClosed) throw new Error("LocalHost is closing");
     const cfg = { ...config, agentId };
     const recorder = this.workspaceUsageRecorder(cfg.workspaceId);
     let session: HostSessionHandle;
@@ -195,7 +234,7 @@ export class LocalHost implements Host {
   }
 
   async discoverPiModels(config: SessionConfig): Promise<PiAvailableModel[]> {
-    if (this.closing) return [];
+    if (this.gate.isClosed) return [];
     const agentId = genId("model-catalog");
     const session = new PiSession(
       { ...config, agentId },
@@ -211,6 +250,7 @@ export class LocalHost implements Host {
   }
 
   close(): Promise<void> {
+    this.gate.close();
     this.closing ??= Promise.allSettled([
       this.terminals?.close(),
       ...this.retiring,
@@ -250,5 +290,21 @@ export class HostRegistry {
 
   getAllInfo(): HostInfo[] {
     return this.getAll().map((h) => h.getInfo());
+  }
+
+  getAvailableModels(filter?: (workspaceId: string | undefined) => boolean): PiAvailableModel[] {
+    return this.getAll().flatMap((h) => h.getAvailableModels?.(filter) ?? []);
+  }
+
+  getLiveBackends(filter?: (workspaceId: string | undefined) => boolean): Set<Backend> {
+    const backends = new Set<Backend>();
+    for (const host of this.getAll()) {
+      for (const backend of host.getLiveBackends?.(filter) ?? []) backends.add(backend);
+    }
+    return backends;
+  }
+
+  setPiConfig(config: PiConfigUpdate): void {
+    for (const host of this.getAll()) host.setPiConfig?.(config);
   }
 }

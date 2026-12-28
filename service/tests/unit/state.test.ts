@@ -3,7 +3,9 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, expect, it } from "vitest";
+import { HostRegistry, LocalHost } from "../../src/session/host";
 import { yaatLayout } from "../../src/storage/layout";
+import { Workspace } from "../../src/workspace/workspace";
 import {
   closeHistory,
   historyFile,
@@ -185,3 +187,31 @@ it.each(["workspaceIndexFile", "historyFile"] as const)(
     expect(fs.existsSync(file)).toBe(false);
   },
 );
+
+it("persists workspace sealed state across reload and rejects non-boolean values", async () => {
+  const registry = new HostRegistry();
+  registry.register(new LocalHost("local", "Local"));
+  const ws = new Workspace(id, "Sealed", "project", "local", base, registry);
+  expect(ws.sealed).toBe(false);
+  expect("sealed" in ws.getState()).toBe(false);
+
+  await ws.seal();
+  expect(ws.sealed).toBe(true);
+  expect(ws.deployBusyReason).toBeUndefined();
+  saveWorkspace(base, ws.getState());
+  saveIndex(base, [id]);
+  closeHistory(base);
+
+  const [loaded] = loadAll(base);
+  expect(loaded.sealed).toBe(true);
+  expect(loaded.messages).toBeUndefined();
+  const restored = Workspace.fromState(loaded, registry);
+  expect(restored.sealed).toBe(true);
+  expect(restored.deployBusyReason).toBeUndefined();
+  expect(restored.getState().sealed).toBe(true);
+
+  const file = yaatLayout(base).workspaceMetadataFile(id);
+  const raw = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
+  fs.writeFileSync(file, JSON.stringify({ ...raw, sealed: "yes" }));
+  expect(() => [...readIndexedStates(base)]).toThrow("Invalid workspace metadata");
+});

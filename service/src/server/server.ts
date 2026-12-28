@@ -27,6 +27,7 @@ import {
   initializePrivateStorage,
   yaatLayout,
 } from "../storage/layout";
+import { RunGate } from "../storage/run-gate";
 import { TelemetryStore } from "../storage/telemetry";
 import { recordUsage } from "../usage/ledger";
 import { HistoryResidency } from "../workspace/history-residency";
@@ -53,7 +54,6 @@ import { TerminalRegistry } from "./terminal-registry";
 import { VoiceRoutes } from "./http/voice";
 import { ModelCatalog, type ModelDiscoverySnapshot } from "./model-discovery";
 import { ServerQuotaService } from "./quota-service";
-import { RateLimitRetryScheduler } from "./retry-scheduler";
 import { SystemMonitor } from "./system";
 import { TranscriptWire } from "./transcript-wire";
 import { SidebarPreferences } from "./ui-prefs";
@@ -96,11 +96,10 @@ export class Server {
   private readonly catalog: ModelCatalog;
   private workspaceStateLoaded = false;
   private ccpaProxy?: CcpaProxy;
-  private closing = false;
+  private readonly runGate = new RunGate();
   private closePromise?: Promise<void>;
   private readonly deploy?: DeployControl;
   readonly controlReady: Promise<void>;
-  private pendingWork = 0;
   private restored = false;
   private recoveryReady = false;
   private uploadsDir: string;
@@ -115,7 +114,6 @@ export class Server {
   private readonly quota: QuotaMonitor<OAuthQuotaContext>;
   private readonly apfsCompressor: ApfsPiSessionCompressor;
   private readonly backendLifecycle: BackendLifecycleCoordinator;
-  private readonly retries: RateLimitRetryScheduler;
   private readonly workspaceHub: WorkspaceHub;
   private readonly asideHub: AsideHub;
   private readonly wsRouter: WsMessageRouter;
@@ -161,7 +159,7 @@ export class Server {
     this.cues = new PushCues(
       (w) =>
         this.restored &&
-        !this.closing &&
+        !this.runGate.isClosed &&
         (!w.projectLink || this.projects.get(w.projectLink.projectId)?.archivedAt == null),
       (w, ids) => this.projects.finalReportState(w, ids),
       (notice) => {
@@ -183,7 +181,7 @@ export class Server {
     this.schedules = new ScheduleStore(baseDir, {
       onWake: (id) => {
         const workspace = this.registry.root(id);
-        if (!workspace || this.closing) return;
+        if (!workspace || this.runGate.isClosed) return;
         this.wsHub.broadcastUI({
           type: "workspace_updated",
           workspace: this.workspaceHub.listInfo(workspace),
@@ -199,22 +197,17 @@ export class Server {
       (w) => {
         if (!this.workspaceStateLoaded || this.isProjectSealed(w)) return;
         this.projects.reconcileHistory(w);
-        if (this.recoveryReady) this.retries.resumeQueue(w);
+        if (this.recoveryReady) w.resumeQueue();
       },
     );
     this.transcript = new TranscriptWire(this.registry, this.residency, () => this.projects);
     this.uiPrefs = new SidebarPreferences(layout);
     this.catalog = new ModelCatalog({
       sessionModels: () =>
-        this.registry
-          .all()
-          .flatMap((w) =>
-            this.isProjectSealed(w)
-              ? []
-              : [...w.agents.values()].flatMap(
-                  ({ session }) => session.getAvailableModels?.() ?? [],
-                ),
-          ),
+        this.hostRegistry.getAvailableModels((workspaceId) => {
+          const w = workspaceId ? this.registry.any(workspaceId) : undefined;
+          return Boolean(w && !this.isProjectSealed(w));
+        }),
       geminiPriority: () => this.config.pi?.gemini_pool_priority,
       modelsChanged: (previous, current) => {
         this.quotaService.onModelsChanged(previous, current);
@@ -229,7 +222,7 @@ export class Server {
       hasCodexQuota: () => this.catalog.hasCodexQuota,
       hasAcpQuota: () => this.catalog.models.some((m) => m.id.startsWith("antigravity-acp/")),
       dispatchAllowed: () => this.dispatchAllowed,
-      isClosing: () => this.closing,
+      isClosing: () => this.runGate.isClosed,
       hasClients: () => this.wsHub.size > 0,
       piHomeDir: layout.piHomeDir,
       broadcastQuota: (quota) => {
@@ -262,18 +255,6 @@ export class Server {
           pr: w.pr,
         }),
     );
-    this.retries = new RateLimitRetryScheduler({
-      workspace: (id) => {
-        const w = this.registry.any(id);
-        return w && !this.isProjectSealed(w) ? w : undefined;
-      },
-      loadWorkspace: (w) => this.residency.load(w),
-      schedulePersist: (wsId) => this.residency.schedule(wsId),
-      takeStartSlot: (delay) => this.projects.takeStartSlot(delay),
-      onWorkerIdle: (w) => {
-        if (!w.aside) this.projects.workerIdle(w);
-      },
-    });
     this.workspaceHub = new WorkspaceHub({
       baseDir,
       uploadsDir: this.uploadsDir,
@@ -297,15 +278,15 @@ export class Server {
       cues: this.cues,
       wsHub: this.wsHub,
       quotaService: this.quotaService,
-      retries: this.retries,
       projects: () => this.projects,
       dispatchAllowed: () => this.dispatchAllowed,
+      isClosing: () => this.runGate.isClosed,
       isRestored: () => this.restored,
       isRecoveryReady: () => this.recoveryReady,
       observeDeployActivity: () => this.deploy?.observe(true),
       track: (work) => this.track(work),
       onWorkspaceArchived: (id) => {
-        if (!this.closing && !this.deploy?.sealed) this.apfsCompressor.compress(id);
+        if (this.runGate.allowed) this.apfsCompressor.compress(id);
       },
       cancelPiCompression: (id) => this.apfsCompressor.cancel(id),
     });
@@ -324,9 +305,10 @@ export class Server {
       isProjectSealed: (w) => this.isProjectSealed(w),
       toolsFor: (w) => this.projects.toolsFor(w),
       makeCallbacks: (id) => this.workspaceHub.makeCallbacks(id),
+      attachEvents: (w) => this.workspaceHub.attachEvents(w),
       listInfo: (w) => this.workspaceHub.listInfo(w),
       unarchiveWorkspace: (w) => this.workspaceHub.unarchiveWorkspace(w),
-      cancelRetries: (w) => this.retries.cancelWorkspace(w),
+      cancelRetries: (w) => w.cancelAllRetries(),
       clearRuntimeCaches: (w) => this.workspaceHub.clearRuntimeCaches(w),
     });
     this.wsRouter = new WsMessageRouter({
@@ -354,13 +336,13 @@ export class Server {
           ...this.projects.deployBlockers(),
           bootstrap: this.restored ? 0 : 1,
           workspaces: this.registry.all().filter((w) => w.deployBusy).length,
-          requests: this.pendingWork + this.wsRouter.pendingSendCount,
+          requests: this.runGate.pending + this.wsRouter.pendingSendCount,
           backendCleanup: this.hostRegistry
             .getAll()
             .reduce((n, host) => n + (host.pendingCleanup ?? 0), 0),
           probes: (this.catalog.checkingAuth ? 1 : 0) + (this.quotaService.inFlight ? 1 : 0),
-          retries: this.retries.pendingCount,
-          shutdown: this.closing ? 1 : 0,
+          retries: this.registry.all().reduce((n, w) => n + w.pendingRetryCount, 0),
+          shutdown: this.runGate.isClosed ? 1 : 0,
         }),
         async (signal) => {
           const results = await Promise.allSettled(
@@ -400,6 +382,7 @@ export class Server {
           return details;
         },
         (top) => this.collectMemory(top),
+        this.runGate,
       );
 
     this.http = new HttpHandler({
@@ -479,7 +462,7 @@ export class Server {
     this.httpServer = http.createServer((req, res) => {
       res.setHeader("Content-Security-Policy", "frame-ancestors 'self'");
       if (req.method !== "POST" || req.url !== "/api/preview") return this.http.handle(req, res);
-      if (this.closing || !this.http.authorizeSocket(req))
+      if (this.runGate.isClosed || !this.http.authorizeSocket(req))
         return json(res, 403, { error: "Preview not authorized" });
       void this.preview
         .open(req, res)
@@ -494,7 +477,8 @@ export class Server {
     this.httpServer.on("upgrade", (req, socket, head) => {
       const reject = (status: string) =>
         socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\n\r\n`);
-      if (this.closing || !this.http.authorizeSocket(req)) return reject("401 Unauthorized");
+      if (this.runGate.isClosed || !this.http.authorizeSocket(req))
+        return reject("401 Unauthorized");
       const route = req.url?.split("?", 1)[0];
       if (route === "/" || route === "/ws") {
         return this.wss.handleUpgrade(req, socket, head, (ws) => this.onConnect(ws));
@@ -534,18 +518,18 @@ export class Server {
       void this.git.scan();
     }, 3000);
     this.archiveTimer = setInterval(() => {
-      if (!this.recoveryReady || this.closing) return;
+      if (!this.recoveryReady || this.runGate.isClosed) return;
       this.backup();
       this.sweepArchives();
       this.recordMemorySample("hourly");
     }, 3600_000);
 
     this.listening = restoring.then(async () => {
-      if (this.closing) return port;
+      if (this.runGate.isClosed) return port;
       this.httpServer.listen(port, this.listenHost);
       await once(this.httpServer, "listening");
       const bound = (this.httpServer.address() as AddressInfo).port;
-      if (sharedPort && !this.closing) await this.startBridge();
+      if (sharedPort && !this.runGate.isClosed) await this.startBridge();
       console.log(`Agent Team server listening on http://${this.listenHost}:${bound}`);
       return bound;
     });
@@ -564,27 +548,26 @@ export class Server {
         upstreamUrl: proxy?.upstream_url,
       });
     }
-    if (this.closing) return;
+    if (this.runGate.isClosed) return;
     if (!sharedPort) await this.startBridge();
-    if (this.closing) return;
+    if (this.runGate.isClosed) return;
     this.watchConfig();
     const restoring = this.restoreState();
     void this.git.scan();
     await restoring;
 
-    if (!this.closing) {
+    if (!this.runGate.isClosed) {
       this.sweepArchives();
       this.recordMemorySample("startup");
     }
   }
 
   private get dispatchAllowed(): boolean {
-    return !this.closing && !this.deploy?.sealed;
+    return this.runGate.allowed;
   }
 
   private track<T>(work: Promise<T>): Promise<T> {
-    this.pendingWork++;
-    return work.finally(() => this.pendingWork--);
+    return this.runGate.track(work);
   }
 
   private initHosts(): HostRegistry {
@@ -666,9 +649,9 @@ export class Server {
 
   private recordMemorySample(reason: MemorySampleReason): void {
     const run = async () => {
-      if (this.closing) return;
+      if (this.runGate.isClosed) return;
       const report = await this.collectMemory(5);
-      if (this.closing) return;
+      if (this.runGate.isClosed) return;
       appendMemorySample(this.baseDir, toMemorySample(report, reason));
     };
     this.memorySamplePending = this.memorySamplePending
@@ -704,7 +687,7 @@ export class Server {
       const previousProjects = this.config.projects;
       const previousTelemetry = this.config.telemetry;
       const previousGeminiPriority = this.config.pi.gemini_pool_priority;
-      if (this.closing) return;
+      if (this.runGate.isClosed) return;
       try {
         const next = loadConfig(this.baseDir);
         // Service-level environment is fixed for the lifetime of this process.
@@ -763,9 +746,7 @@ export class Server {
         maxLiveBackends: this.config.workspace.max_live_backends,
       });
       const piConfig = this.workspaceHub.piConfig();
-      for (const workspace of this.registry.all()) {
-        for (const agent of workspace.agents.values()) agent.session.setPiConfig?.(piConfig);
-      }
+      this.hostRegistry.setPiConfig(piConfig);
       if (!isDeepStrictEqual(previousGeminiPriority, this.config.pi.gemini_pool_priority)) {
         this.catalog.refresh();
       }
@@ -844,14 +825,24 @@ export class Server {
         this.workspaceHub.makeCallbacks(wsState.id),
         { dataDir: this.baseDir, uploadsDir: this.uploadsDir },
       );
+      this.workspaceHub.attachEvents(workspace);
       this.registry.add(workspace);
       // Turns the stop cut short are written (and searchable) right away.
       if (workspace.hasChanges()) this.residency.flush(workspace.id);
-      if (!workspace.aside) this.workspaceHub.applyPanelTools(workspace);
+      if (!workspace.aside && !workspace.sealed) this.workspaceHub.applyPanelTools(workspace);
     }
-    for (const aside of this.registry.asides()) this.workspaceHub.applyPanelTools(aside);
+    for (const aside of this.registry.asides()) {
+      if (!this.isProjectSealed(aside)) this.workspaceHub.applyPanelTools(aside);
+    }
+    await Promise.all(
+      this.registry
+        .all()
+        .filter((w) => w.sealed)
+        .map((w) => w.releaseSealedSessions()),
+    );
     this.workspaceStateLoaded = true;
-    for (const w of this.registry.roots()) if (w.isArchived) this.schedules.invalidate(w.id);
+    for (const w of this.registry.roots())
+      if (w.isArchived || w.sealed) this.schedules.invalidate(w.id);
     this.residency.settleOnRestore((workspace) => {
       workspace.settleStartingOnRestore();
       workspace.settlePlainDispatchingOnRestore();
@@ -865,15 +856,22 @@ export class Server {
   }
 
   private async resumeRestoredWork(): Promise<void> {
-    if (this.closing) return;
+    if (this.runGate.isClosed) return;
     for (const project of this.projects.list()) {
-      await this.projects.drainInbox(project.id, false);
       if (project.status === "sealed") {
-        await this.projects.sealProject(project.id, project.sealedReason ?? undefined);
-        this.workspaceHub.removeProjectRuntimeCaches(project.id);
-      }
+        const members = [...this.registry.roots()].filter(
+          (w) => w.projectLink?.projectId === project.id,
+        );
+        const alreadySealed = members.every(
+          (w) => w.sealed && this.registry.childrenOf(w.id).every((child) => child.sealed),
+        );
+        if (!alreadySealed) {
+          await this.projects.sealProject(project.id, project.sealedReason ?? undefined);
+          this.workspaceHub.removeProjectRuntimeCaches(project.id);
+        }
+      } else await this.projects.drainInbox(project.id, false);
     }
-    if (this.closing) return;
+    if (this.runGate.isClosed) return;
     // Messages still queued when the server went down, and retries of turns
     // a rate limit paused; spaced out so a restart does not start many CLI
     // sessions at once.
@@ -881,14 +879,10 @@ export class Server {
       if (workspace.isArchived || this.isProjectSealed(workspace)) continue;
       for (const [agentId] of workspace.agents) {
         if (workspace.hasPendingWake(agentId)) {
-          this.retries.scheduleRetry(
-            workspace.id,
-            agentId,
-            (workspace.retryDeadline(agentId) ?? 0) - Date.now(),
-          );
+          workspace.scheduleRetry(agentId, (workspace.retryDeadline(agentId) ?? 0) - Date.now());
         }
       }
-      this.retries.resumeQueue(workspace);
+      workspace.resumeQueue();
     }
 
     this.projects.archiveShelved();
@@ -906,7 +900,7 @@ export class Server {
   }
 
   private async closeOnce(): Promise<void> {
-    this.closing = true;
+    this.runGate.close();
     this.backendLifecycle.close();
     await this.apfsCompressor.close();
     this.schedules.close();
@@ -921,7 +915,7 @@ export class Server {
     this.wsHub.stopHeartbeat();
     this.projects.close();
     fs.unwatchFile(yaatLayout(this.baseDir).configFile);
-    this.retries.close();
+    for (const ws of this.registry.all()) ws.cancelAllRetries();
     if (this.statusTimer) clearInterval(this.statusTimer);
     if (this.branchTimer) clearInterval(this.branchTimer);
     await this.git.pending; // git retains its Windows cwd until the scan process exits.

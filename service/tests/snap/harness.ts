@@ -240,6 +240,9 @@ export async function replay(
   for (const entry of ws.agents.values()) entry.session.setPanelTools?.(tools);
   const events: StreamEvent[] = [];
   const states: string[] = [];
+  ws.on((event) => {
+    if (event.type === "agent_state") states.push(event.state);
+  });
   const limits: Replay["limits"] = [];
   const seen = new Set<HostSessionHandle>();
   const attach = () => {
@@ -247,7 +250,6 @@ export async function replay(
       if (seen.has(s)) continue;
       seen.add(s);
       s.on("event", (e: StreamEvent) => events.push(JSON.parse(JSON.stringify(e)) as StreamEvent));
-      s.on("runState", (st: string) => states.push(st));
       s.on("rateLimit", (info: Replay["limits"][number]) => limits.push(info));
     }
   };
@@ -316,6 +318,7 @@ export async function replay(
     await flush();
     player.finish();
   } finally {
+    ws.cancelAllRetries();
     CodexSession.hooks = null;
   }
 
@@ -399,16 +402,15 @@ async function replayPi(
   const callbacks: WorkspaceCallbacks = {
     ...noopCallbacks,
     ...cb,
-    onUiDialogRequest: (dialog) => {
-      pi.dialogs.push({ kind: "request", id: dialog.requestId });
-      cb?.onUiDialogRequest?.(dialog);
-    },
-    onUiDialogResolved: (dialog) => {
-      pi.dialogs.push({ kind: "resolved", id: dialog.requestId });
-      cb?.onUiDialogResolved?.(dialog);
-    },
   };
   const ws = new Workspace("ws", "t", "p", "local", dir, registry, callbacks);
+  ws.on((event) => {
+    if (event.type === "ui_dialog_request") {
+      pi.dialogs.push({ kind: "request", id: event.dialog.requestId });
+    } else if (event.type === "ui_dialog_resolved") {
+      pi.dialogs.push({ kind: "resolved", id: event.dialog.requestId });
+    }
+  });
   const agent = ws.addAgent("A", rec.header.model || DEFAULT_MODEL.pi, "🤖", "#888", {
     backend: "pi",
     // The tape's RPC transport never launches Pi or loads the bridge bundle.
@@ -516,6 +518,7 @@ async function replayPi(
     };
   } finally {
     try {
+      ws.cancelAllRetries();
       await Promise.all(sessions.map((s) => s.dispose()));
       await project?.close();
     } finally {

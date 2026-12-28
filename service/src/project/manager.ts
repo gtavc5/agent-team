@@ -547,6 +547,9 @@ export class ProjectManager {
           sealedAt: Date.now(),
           sealedReason: reason ?? null,
         });
+      // Mark members sealed synchronously before async child/session teardown so
+      // WorkspaceHub.isProjectSealed() reflects the persisted project seal immediately.
+      for (const w of members) w.sealed = true;
       this.dispatch.cancelProjectTimers(id);
       this.reporting.clearProjectMembers(members);
       for (const w of members) {

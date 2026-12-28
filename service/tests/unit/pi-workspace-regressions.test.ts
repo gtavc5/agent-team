@@ -345,8 +345,7 @@ it("replays a refused scheduled input once and automatically releases B after an
   let now = Date.now();
   const schedules = new ScheduleStore(files.tempDir(), { now: () => now, onWake() {} });
   files.cleanup.push(() => schedules.close());
-  const onRateLimit = vi.fn();
-  const h = acpQueue({ schedules, onRateLimit });
+  const h = acpQueue({ schedules });
   schedules.create({
     workspaceId: h.ws.id,
     text: "A",
@@ -368,7 +367,10 @@ it("replays a refused scheduled input once and automatically releases B after an
   h.settle();
   expect(h.ws.messages.find((m) => m.status === "error")?.content).toBe(refusal);
   expect(h.done.mock.lastCall?.[0]).not.toHaveProperty("networkFailure");
-  expect(onRateLimit).not.toHaveBeenCalled();
+  expect(h.ws.messages.some((m) => m.kind === "system" && /limit|quota/i.test(m.content))).toBe(
+    false,
+  );
+  expect(h.ws.pendingRetryCount).toBe(0);
   expect(h.prompts()).toEqual([original]);
   exited.resolve();
   await vi.waitFor(() => expect(h.prompts()).toEqual([original, original]));

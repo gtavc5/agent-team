@@ -56,21 +56,23 @@ export function setupProjects(onSaveNow?: WorkspaceCallbacks["onSaveNow"]) {
     history.changed();
   };
   const saved: string[] = [];
+  const attach = (w: Workspace) =>
+    w.on((event) => {
+      if (event.type === "lead_terminal")
+        manager.recovery.terminal(event.workspace, event.agentId, event.reply, event.interrupted);
+      else if (event.type === "lead_stop") manager.recovery.stop(event.workspace, event.agentId);
+      else if (event.type === "agent_idle") manager.workerIdle(workspaces.get(event.workspaceId)!);
+      else if (event.type === "agent_state" && event.state === "idle")
+        manager.workerIdle(workspaces.get(event.workspaceId)!);
+    });
   const cb: WorkspaceCallbacks = {
     ...workspaceCallbacks,
-    onLeadTerminal: (w, agentId, reply, interrupted) =>
-      manager.recovery.terminal(w, agentId, reply, interrupted),
-    onLeadStop: (w, agentId) => manager.recovery.stop(w, agentId),
     prepareManualInput: (w, agentId, pair) => manager.recovery.manual(w, agentId, pair),
     onSaveNow,
     onReportDeliveryState: (reportId, state, meta) => {
       for (const w of workspaces.values())
         if (w.leadOutage?.batch?.id === reportId)
           manager.mirrorReportDelivery(w, reportId, state, meta);
-    },
-    onAgentIdle: (wsId) => manager.workerIdle(workspaces.get(wsId)!),
-    onAgentState: (wsId, _agentId, state) => {
-      if (state === "idle") manager.workerIdle(workspaces.get(wsId)!);
     },
   };
   let n = 0;
@@ -79,6 +81,7 @@ export function setupProjects(onSaveNow?: WorkspaceCallbacks["onSaveNow"]) {
     workspace: (id) => workspaces.get(id),
     createWorkspace: (name, cwd, link) => {
       const w = new Workspace(`ws-${++n}`, name, "repo", "local", cwd, registry, cb);
+      attach(w);
       w.projectLink = link;
       workspaces.set(w.id, w);
       return w;
@@ -145,6 +148,7 @@ export function setupProjects(onSaveNow?: WorkspaceCallbacks["onSaveNow"]) {
   // A workspace as a restart brings it back from its saved state.
   const restart = (w: Workspace) => {
     const back = Workspace.fromState(w.getState(), registry, cb);
+    attach(back);
     void w.dispose();
     workspaces.set(w.id, back);
     return back;

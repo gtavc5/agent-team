@@ -612,7 +612,7 @@ describe("server project boundaries", () => {
     saveWorkspace(base, { ...lead, attention: { unread: 0, awaitsUser: true } });
     closeHistory(base);
     const push = capturePushes();
-    const { frames, port } = await start();
+    const { frames, port, stop } = await start();
     expect(initialWorkspace(frames, "ws-lead").awaitsUser).toBeUndefined();
     sessionsByAgent.get("a-lead")!.emit("ui_dialog_request", {
       workspaceId: "ws-lead",
@@ -655,6 +655,31 @@ describe("server project boundaries", () => {
       awaitsUser: true,
       hasPendingQuestions: false,
     });
+    // The original dialog is still pending at shutdown. Its resolution must not
+    // schedule a metadata save after the final flush has captured the roster.
+    useRecoveryClock();
+    await stop();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(readState(base, "ws-lead").agents.map((a) => a.id)).toEqual(["a-lead"]);
+  });
+
+  it("does not schedule settlement for a deleted worker with an open question", async () => {
+    const { send, waitForFrame, rpc } = await startSeeded(true);
+    const worker = sessionsByAgent.get("a-live")!;
+    const dialogs = new QuestionDialogs(
+      () => ({ workspaceId: "ws-live", agentId: "a-live", processGeneration: 1 }),
+      (event, dialog) => worker.emit(event, dialog),
+    );
+    const answer = dialogs.ask(
+      [{ id: "review", question: "Review?", options: [] }],
+      new AbortController().signal,
+    );
+    await waitForFrame("ui_dialog_request", "worker question");
+    send({ type: "delete_workspace", workspaceId: "ws-live" });
+    await waitForFrame("workspace_deleted", "worker deletion");
+    dialogs.stop();
+    await answer;
+    expect((await rpc({ cmd: "status" })).blockers).toMatchObject({ projectTimers: 0 });
   });
 
   it("removes an agent's queued row for connected clients", async () => {
@@ -716,6 +741,20 @@ describe("server project boundaries", () => {
     await (await start()).stop();
     for (const id of ["ws-lead", "ws-live"])
       expect(readState(base, id).archivedAt).toBeGreaterThan(0);
+  });
+
+  it("drops schedules on restart when a project seal persisted before runtime cleanup", async () => {
+    const { server, start, stop } = await startSeeded();
+    server["schedules"].create({
+      workspaceId: "ws-live",
+      text: "check back later",
+      trigger: { kind: "once", runAt: Date.now() + 3600_000 },
+      createdBy: "user",
+    });
+    await server["projects"].sealProject("proj-1");
+    await stop();
+    const { frames } = await start();
+    expect(initialWorkspace(frames, "ws-live").schedules).toEqual([]);
   });
 
   it("auto-archives an idle project on sweep, respects pending schedules, and keeps restore grace across restart", async () => {

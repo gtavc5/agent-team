@@ -694,7 +694,10 @@ describe("codex sessions through the workspace", () => {
     "notifies idle after early turn completion or transport loss (lost=%s)",
     async (lost) => {
       const idle: boolean[] = [];
-      const ws = makeWorkspace({ onAgentIdle: () => idle.push(ws.isIdle) }).ws;
+      const ws = makeWorkspace().ws;
+      ws.on((event) => {
+        if (event.type === "agent_idle") idle.push(ws.isIdle);
+      });
       if (lost) server.hold.add("turn/start");
       else server.after["turn/start"] = [server.turnCompletedLine()];
       const sending = ws.sendMessage("first");
@@ -717,17 +720,17 @@ describe("codex sessions through the workspace", () => {
     async (mode) => {
       const requested: UiDialogRequest[] = [];
       const resolved: unknown[] = [];
-      const cb: Partial<WorkspaceCallbacks> = {
-        onUiDialogRequest: (d) => requested.push(d),
-        onUiDialogResolved: (d) => resolved.push(d),
-      };
-      let { ws, agent } = makeWorkspace(cb);
+      let { ws, agent } = makeWorkspace();
       if (mode === "restored") {
         const saved = structuredClone(ws.getState());
         delete saved.agents[0].session.config.agentId;
-        ws = Workspace.fromState(saved, localRegistry(), { ...workspaceCallbacks, ...cb });
+        ws = Workspace.fromState(saved, localRegistry(), workspaceCallbacks);
         agent = ws.resolveAgent()!.info;
       }
+      ws.on((event) => {
+        if (event.type === "ui_dialog_request") requested.push(event.dialog);
+        else if (event.type === "ui_dialog_resolved") resolved.push(event.dialog);
+      });
       const session = ws.agents.get(agent.id)!.session;
       session.setPanelTools?.(questionOnlyToolset());
       await sendWorkspaceTurn(ws, "ask");

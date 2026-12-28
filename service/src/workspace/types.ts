@@ -170,6 +170,7 @@ export interface WorkspaceState {
   lastActivityAt?: number;
   lastPreview?: string;
   archivedAt?: number | null;
+  sealed?: boolean;
   projectLink?: ProjectLink;
   aside?: AsideState;
   attention?: {
@@ -282,6 +283,7 @@ export interface AgentDispatchState {
   activeReportId?: string;
   scheduledTurn?: { row: Message; ended: boolean };
   dequeueTimer?: ReturnType<typeof setTimeout>;
+  retryTimer?: ReturnType<typeof setTimeout>;
 }
 
 export interface AgentTurnHistory {
@@ -341,7 +343,8 @@ export interface DispatchCallbacks {
     GeminiPoolRouter,
     "select" | "exhausted" | "unavailable" | "activated" | "catalogKnown"
   >;
-  onRouteWake?: (wsId: string, agentId: string, delayMs?: number) => void;
+  takeStartSlot?: (earliest?: number) => number;
+  onWorkerIdle?: () => void;
   canDequeue?: () => boolean;
   // Rebuilds a queued aside prompt at dispatch time so a failed prior turn
   // does not strip anchor context, images, or carry-forward from the next.

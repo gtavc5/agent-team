@@ -78,6 +78,7 @@ interface DispatchWorkspace {
 interface DispatchPort {
   isDisposed(): boolean;
   canDispatch(): boolean;
+  ensureLoaded(): boolean;
   prepareManualInput(agentId: string, pair: boolean): ManualInputAdmission | undefined;
   updateInput(
     msg: Message,
@@ -208,10 +209,126 @@ export class WorkspaceDispatcher {
   clearTimers(entry: AgentEntry): void {
     clearTimeout(entry.dispatch.dequeueTimer);
     entry.dispatch.dequeueTimer = undefined;
+    this.cancelRetry(entry);
     if (entry.dispatch.phase.kind === "opening") {
       clearTimeout(entry.dispatch.phase.deliveryTimer);
       entry.dispatch.phase.deliveryTimer = undefined;
     }
+  }
+
+  get pendingRetryCount(): number {
+    let count = 0;
+    for (const entry of this.workspace.agents.values()) {
+      if (entry.dispatch.retryTimer !== undefined) count++;
+    }
+    return count;
+  }
+
+  scheduleRetry(agentId: string, delayMs: number): void {
+    const entry = this.workspace.agents.get(agentId);
+    if (!entry) return;
+    clearTimeout(entry.dispatch.retryTimer);
+    const earliest = Math.max(delayMs, 1000);
+    const wait = Math.min(this.cb?.takeStartSlot?.(earliest) ?? earliest, 2_147_483_647);
+    entry.dispatch.retryTimer = setTimeout(() => {
+      entry.dispatch.retryTimer = undefined;
+      if (this.port.isDisposed() || this.workspace.agents.get(agentId) !== entry) return;
+      if (!needsWake(entry.dispatch.hold) || this.workspace.isArchived) return;
+      const remaining = (holdDeadline(entry.dispatch.hold) ?? 0) - Date.now();
+      if (remaining > 0) {
+        this.scheduleRetry(agentId, remaining);
+        return;
+      }
+      // A turn whose output could not be saved does not run; try later.
+      if (!this.port.ensureLoaded()) {
+        this.scheduleRetry(agentId, 60_000);
+        return;
+      }
+      if (!needsWake(entry.dispatch.hold)) return;
+      if (!this.retryLast(agentId)) this.dequeueNext(agentId);
+      this.cb?.onPersist?.();
+      this.cb?.onWorkerIdle?.();
+    }, wait);
+  }
+
+  private cancelRetry(entry: AgentEntry): void {
+    clearTimeout(entry.dispatch.retryTimer);
+    entry.dispatch.retryTimer = undefined;
+  }
+
+  cancelAllRetries(): void {
+    for (const entry of this.workspace.agents.values()) this.cancelRetry(entry);
+  }
+
+  resumeQueue(): void {
+    if (this.workspace.isArchived) return;
+    for (const [agentId, entry] of this.workspace.agents) {
+      if (needsWake(entry.dispatch.hold) || !this.queue.hasQueued(agentId)) continue;
+      this.cancelRetry(entry);
+      const wait = Math.min(this.cb?.takeStartSlot?.(1000) ?? 1000, 2_147_483_647);
+      entry.dispatch.retryTimer = setTimeout(() => {
+        entry.dispatch.retryTimer = undefined;
+        if (
+          !this.port.isDisposed() &&
+          this.workspace.agents.get(agentId) === entry &&
+          !this.workspace.isArchived &&
+          !needsWake(entry.dispatch.hold)
+        )
+          this.dequeueNext(agentId);
+      }, wait);
+    }
+  }
+
+  // Rate-limit recovery policy:
+  // Queue-only cooldowns use the same timer, but retryLast only releases the hold.
+  // Keep the original envelope only for an unanswered prompt; after progress, a
+  // queued input takes over, otherwise retryLast sends one continuation.
+  handleRateLimit(agentId: string, info: WorkspaceRateLimit): void {
+    if (!this.isWritable()) return;
+    const entry = this.workspace.agents.get(agentId);
+    if (!entry) return;
+    const agentName = entry.info.name;
+    const now = Date.now();
+    const gemini = info.geminiRetry;
+    if (gemini !== undefined) {
+      const scheduled = this.scheduleRateLimitPause(agentId, gemini.at, now, gemini.model);
+      if (!scheduled) return;
+      this.workspace.postSystemMessage(
+        gemini.at > now
+          ? `⏳ **${agentName}** is waiting for Gemini quota until ${new Date(gemini.at).toLocaleTimeString("en-US")}.`
+          : `↻ **${agentName}** is switching Gemini quota pools.`,
+      );
+      this.cb?.onPersist?.();
+      // The terminal dispatch boundary runs an immediate failover; only a future
+      // reset needs a start-slot timer.
+      if (gemini.at > now) this.scheduleRetry(agentId, gemini.at - now);
+      return;
+    }
+    const reset = info.resetsAt ? info.resetsAt * 1000 + 60_000 : 0;
+    const strictReset = (info.resetsAt ?? 0) * 1000;
+    if (info.turnFinal && (!Number.isFinite(strictReset) || strictReset <= now)) return;
+    // Preserve native Codex backoff when its reset is stale or absent.
+    const retryAt = reset > now ? reset : now + 31 * 60_000;
+    const cap = info.rateLimitType === "seven_day" ? 8 * 86400_000 : 6 * 3600_000;
+    const delay = info.turnFinal
+      ? strictReset - now
+      : Math.min(Math.max(retryAt - now, 60_000), cap);
+    const scheduled = this.scheduleRateLimitPause(agentId, now + delay, now);
+    if (!scheduled) return;
+    const at = new Date(now + delay).toLocaleTimeString("en-US");
+    const limit =
+      info.rateLimitType === "seven_day"
+        ? "weekly"
+        : info.rateLimitType === "five_hour"
+          ? "5-hour"
+          : "usage";
+    this.workspace.postSystemMessage(
+      scheduled.hasEnvelope
+        ? `⏳ **${agentName}** hit the ${limit} limit — auto-retrying at ${at}.`
+        : `⏳ **${agentName}** hit the ${limit} limit — it will be told to carry on at ${at}.`,
+    );
+    this.cb?.onPersist?.();
+    this.scheduleRetry(agentId, delay);
   }
 
   replyOpened(
@@ -727,10 +844,10 @@ export class WorkspaceDispatcher {
     if (entry.dispatch.hold.kind !== "none") return;
     this.pauseAgent(entry.info.id, until, true, { mode: "queue", physicalModel });
     this.workspace.postSystemMessage(
-      `⏳ **${entry.info.name}** is waiting for Gemini quota until ${new Date(until).toLocaleTimeString()}.`,
+      `⏳ **${entry.info.name}** is waiting for Gemini quota until ${new Date(until).toLocaleTimeString("en-US")}.`,
     );
     this.cb?.onSaveNow?.();
-    this.cb?.onRouteWake?.(this.workspace.id, entry.info.id, until - Date.now());
+    this.scheduleRetry(entry.info.id, until - Date.now());
   }
 
   // `banner` opens the reply of a turn no message of the user's started.
@@ -1292,7 +1409,7 @@ export class WorkspaceDispatcher {
   }
 
   // A turn ended. A retry that fell due while it ran goes now, through the
-  // process already up: the start slots space new ones (the server's timer).
+  // process already up: the start slots space new ones.
   private afterTurn(agentId: string): void {
     const entry = this.workspace.agents.get(agentId);
     if (
@@ -1425,9 +1542,9 @@ export class WorkspaceDispatcher {
     entry.dispatch.hold = { kind: "queue_cooldown", until };
     this.cb?.onAgentUpdated?.(this.workspace.id, this.workspace.agentInfo(entry));
     this.workspace.postSystemMessage(
-      `⏳ **${entry.info.name}** hit a rate limit without a reset time. Queued messages can resume at ${new Date(until).toLocaleTimeString()}. The failed input won't be retried.`,
+      `⏳ **${entry.info.name}** hit a rate limit without a reset time. Queued messages can resume at ${new Date(until).toLocaleTimeString("en-US")}. The failed input won't be retried.`,
     );
-    this.cb?.onRouteWake?.(this.workspace.id, id, delay);
+    this.scheduleRetry(id, delay);
   }
 
   // Hold an agent's queue until `until`; with `retry`, a rate-limit backoff
@@ -1588,11 +1705,7 @@ export class WorkspaceDispatcher {
   dropRetry(entry: AgentEntry, clearEnvelope = false): void {
     if (clearEnvelope) entry.dispatch.lastEnvelope = undefined;
     if (!needsWake(entry.dispatch.hold)) return;
-    if (
-      entry.dispatch.hold.kind === "queue_cooldown" ||
-      (entry.dispatch.hold.kind === "rate_limit_retry" && entry.dispatch.hold.gemini)
-    )
-      this.cb?.onRouteWake?.(this.workspace.id, entry.info.id);
+    this.cancelRetry(entry);
     entry.dispatch.hold = { kind: "none" };
     this.cb?.onAgentUpdated?.(this.workspace.id, this.workspace.agentInfo(entry));
   }
@@ -1621,7 +1734,7 @@ export class WorkspaceDispatcher {
         const delay = 60_000;
         const pending = { ...hold, until: Date.now() + delay };
         entry.dispatch.hold = pending;
-        this.cb?.onRouteWake?.(this.workspace.id, agentId, delay);
+        this.scheduleRetry(agentId, delay);
         void session.ensureStarted().then(
           () => {
             if (
@@ -1648,7 +1761,7 @@ export class WorkspaceDispatcher {
           until: route.retryAt,
           gemini: { ...hold.gemini, physicalModel: route.model },
         };
-        this.cb?.onRouteWake?.(this.workspace.id, agentId, route.retryAt - Date.now());
+        this.scheduleRetry(agentId, route.retryAt - Date.now());
         return false;
       }
       if (

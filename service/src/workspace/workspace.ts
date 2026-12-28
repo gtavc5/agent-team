@@ -35,8 +35,6 @@ import { canonicalPath, diskSpelling } from "../storage/path-identity";
 import { genId } from "../storage/id";
 import {
   INTERRUPTED_REPLY_MARKER,
-  clipAsidePreview,
-  computeAsideSummary,
   formatAsideDivider,
   formatAsideQuotePrompt,
   type AsideSummaryAgent,
@@ -44,7 +42,6 @@ import {
 import { isOutstandingSubagentStatus } from "../../../shared/subagent-status";
 import { isCompletedCompactEvent } from "../../../shared/stream-events";
 import { toolCallFor } from "../../../shared/stream-projection";
-import { applyExtensionUi } from "../../../shared/extension-ui";
 import {
   SessionConfig,
   StreamEvent,
@@ -54,7 +51,6 @@ import {
   RunState,
   MessageStatus,
   PromptEnvelope,
-  ExtensionUiEvent,
   ExtensionUiSnapshot,
   UiDialogRequest,
   UiDialogResponse,
@@ -72,6 +68,15 @@ import {
 import { HostRegistry } from "../session/host";
 import { inspectSessionFileEvidence } from "../session/session-evidence";
 import { prepareWorkspacePiFork, type PreparedPiFork } from "./aside-fork";
+import {
+  asideForwardRef,
+  normalizeAsideState,
+  persistAsideState,
+  projectAsideInfo as buildAsideInfo,
+  resolveAsideSummary,
+} from "./aside-state";
+import type { WorkspaceEvent as BaseWorkspaceEvent } from "./events";
+import { ExtensionUiState } from "./extension-ui";
 import {
   agentEffortLevels,
   applyEffortChange,
@@ -103,30 +108,6 @@ import {
   withoutLiveTiming,
 } from "./stream-projection";
 
-export function asideForwardRef(
-  quote: MessageQuote,
-  sources: NonNullable<MessageQuote["sources"]>,
-): ForwardRef {
-  return {
-    messageId: quote.messageId || sources[0].messageId,
-    ...(quote.workspaceId && { workspaceId: quote.workspaceId }),
-    ...(quote.asideId && { asideId: quote.asideId }),
-    ...(quote.anchorMessageId && { anchorMessageId: quote.anchorMessageId }),
-    sources: sources.map((s) => ({
-      agentName: s.agentName,
-      ...(s.agentAvatar !== undefined && { agentAvatar: s.agentAvatar }),
-      messageId: s.messageId,
-      ...(s.contextMode !== undefined && { contextMode: s.contextMode }),
-    })),
-    fromAgent: sources.length === 1 ? sources[0].agentName : "Aside",
-    fromAvatar: sources[0]?.agentAvatar ?? "",
-    preview:
-      sources.length === 1
-        ? clipAsidePreview(sources[0].content, 80)
-        : sources.map((s) => `${s.agentName}: ${clipAsidePreview(s.content, 60)}`).join(" | "),
-  };
-}
-
 function makeForwardRef(
   messageId: string,
   author: { name: string; avatar: string },
@@ -153,6 +134,7 @@ function quoteProvenance(workspaceId: string, source?: QuoteSource): string {
 
 // How the panel names a message's sender (canonical format shared with webview).
 export { originLabel };
+export type WorkspaceEvent = BaseWorkspaceEvent<Workspace>;
 export type { PreparedPiFork, WorkspaceRateLimit };
 
 export interface WorkspaceCallbacks extends DispatchCallbacks {
@@ -180,36 +162,15 @@ export interface WorkspaceCallbacks extends DispatchCallbacks {
       aside?: Message["aside"];
     },
   ) => void;
-  onLeadTerminal?: (
-    workspace: Workspace,
-    agentId: string,
-    reply: Message,
-    interrupted: boolean,
-    liveTurn: boolean,
-  ) => void;
-  onLeadStop?: (workspace: Workspace, agentId?: string) => void;
-  onAgentBusy?: (wsId: string, agentId: string, streamAt: number, clearedFailure: boolean) => void;
-  onAgentIdle?: (wsId: string, agentId: string) => void;
-  onBackgroundSettled?: (w: Workspace) => void;
   prepareManualInput?: (
     workspace: Workspace,
     agentId: string,
     pair: boolean,
   ) => ManualInputAdmission | undefined;
-  onExtensionUi?: (event: ExtensionUiEvent) => void;
-  onUiDialogRequest?: (dialog: UiDialogRequest) => void;
-  onUiDialogResolved?: (
-    dialog: Pick<UiDialogRequest, "workspaceId" | "agentId" | "processGeneration" | "requestId">,
-  ) => void;
-  onCommandsUpdate?: (agentId: string, commands: CommandInfo[]) => void;
-  onSessionCapabilities?: (wsId: string, agentId: string) => void;
   ensureLoaded?: (ws: Workspace) => boolean;
   canDispatch?: (ws: Workspace) => boolean;
   onDeployActivity?: () => void;
   trackCleanup?: (work: Promise<void>) => Promise<void>;
-  onRateLimit?: (wsId: string, agentId: string, info: WorkspaceRateLimit) => void;
-  onAgentActivity?: (wsId: string, agentId: string, activity: string | null) => void;
-  onAgentState?: (wsId: string, agentId: string, state: RunState) => void;
   modelOptions?(): ModelOption[];
   piConfig?: () => Partial<SessionConfig>;
   onSessionReplaced?: (workspace: Workspace, session: HostSessionHandle) => void;
@@ -223,13 +184,17 @@ export class Workspace {
   hostId: string;
   cwd: string;
   normalizedCwd: string;
-  private readonly pendingDialogs = new Map<string, UiDialogRequest>();
+  private readonly extensionUi: ExtensionUiState;
+  private readonly eventListeners = new Set<(event: WorkspaceEvent) => void>();
   agents = new Map<string, AgentEntry>();
   messages: Message[] = [];
   createdAt: number;
   // Timestamp of the newest message; maintained so it survives unloading.
   lastActivityAt: number;
   archivedAt: number | null = null;
+  // Persisted permanent seal copied from the owning project so hot-path checks
+  // never reach upward into ProjectManager. Separate from `disposed`.
+  sealed = false;
   projectLink?: ProjectLink;
   aside?: AsideState;
   private cachedAsideSummary?: AsideState["summary"];
@@ -274,26 +239,18 @@ export class Workspace {
     this.cwd = hostId === "local" ? diskSpelling(cwd) : cwd;
     this.normalizedCwd = canonicalPath(normalizedCwd ?? cwd);
     this.hostRegistry = hostRegistry;
-    if (aside) {
-      const { parentWorkspaceId, anchorMessageId, anchor, advisors, summary } = aside;
-      this.aside = { parentWorkspaceId, anchorMessageId, anchor, advisors, summary };
-      // Old advisor records carried display metadata, never session permissions.
-      for (const [id, advisor] of Object.entries(this.aside.advisors)) {
-        if ("readOnlyEnforcement" in advisor) {
-          const { readOnlyEnforcement: _legacyEnforcement, ...rest } = advisor;
-          this.aside = { ...this.aside, advisors: { ...this.aside.advisors, [id]: rest } };
-        }
-      }
-    }
+    this.aside = normalizeAsideState(aside);
     this.cachedAsideSummary = this.aside?.summary;
+    this.extensionUi = new ExtensionUiState(id, (event) => this.emit(event));
     this.createdAt = Date.now();
     this.lastActivityAt = this.createdAt;
     this.cb = cb;
     this.dispatcher = new WorkspaceDispatcher(
       this,
       {
-        isDisposed: () => this.disposed,
+        isDisposed: () => this.sealed || this.disposed,
         canDispatch: () => cb?.canDispatch?.(this) !== false,
+        ensureLoaded: () => cb?.ensureLoaded?.(this) ?? true,
         prepareManualInput: (agentId, pair) => cb?.prepareManualInput?.(this, agentId, pair),
         updateInput: this.finished.bind(this),
         forgetChanges: (rows) => {
@@ -362,7 +319,7 @@ export class Workspace {
 
   // Classifies why a staged service cutover must wait on this workspace.
   get deployBusyReason(): string | undefined {
-    if (this.disposed) return undefined;
+    if (this.sealed || this.disposed) return undefined;
     if (this.hasPendingDialogs) return "pending_dialog";
     if (!this.isIdle) {
       if (this.messages.some((m) => isInFlightMessageStatus(m.status))) return "active_turn";
@@ -387,7 +344,7 @@ export class Workspace {
   }
 
   async retireIdleProcesses(signal: AbortSignal): Promise<void> {
-    if (this.disposed) return;
+    if (this.sealed || this.disposed) return;
     if (this.deployBusy) throw new Error("Workspace is busy");
     const results = await Promise.allSettled(
       [...this.agents.values()].map(async ({ session }) => {
@@ -547,6 +504,22 @@ export class Workspace {
     this.dispatcher.clearRetry(agentId);
   }
 
+  get pendingRetryCount(): number {
+    return this.dispatcher.pendingRetryCount;
+  }
+
+  scheduleRetry(agentId: string, delayMs: number): void {
+    this.dispatcher.scheduleRetry(agentId, delayMs);
+  }
+
+  cancelAllRetries(): void {
+    this.dispatcher.cancelAllRetries();
+  }
+
+  resumeQueue(): void {
+    this.dispatcher.resumeQueue();
+  }
+
   // Encapsulates rate-limit pause admission so server/ never mutates AgentEntry internals.
   scheduleRateLimitPause(
     agentId: string,
@@ -626,6 +599,17 @@ export class Workspace {
     this.cb?.onStreamEvent(this.id, msg, timed, streamAt, retryLabel);
   }
 
+  on(listener: (event: WorkspaceEvent) => void): () => void {
+    this.eventListeners.add(listener);
+    return () => {
+      this.eventListeners.delete(listener);
+    };
+  }
+
+  private emit(event: WorkspaceEvent): void {
+    for (const listener of this.eventListeners) listener(event);
+  }
+
   private beganTurn(entry: AgentEntry, clearFailure = true): void {
     const clearedFailure = clearFailure && this.hasTerminalFailure;
     if (clearedFailure) this.hasTerminalFailure = false;
@@ -634,14 +618,20 @@ export class Workspace {
       this.cb?.onAttention?.(this.id, this.unseen, this.lastResult);
     }
     entry.live.lastStreamAt ??= Date.now();
-    this.cb?.onAgentBusy?.(this.id, entry.info.id, entry.live.lastStreamAt, clearedFailure);
+    this.emit({
+      type: "agent_busy",
+      workspaceId: this.id,
+      agentId: entry.info.id,
+      streamAt: entry.live.lastStreamAt,
+      clearedFailure,
+    });
   }
 
   private endedTurn(entry: AgentEntry): void {
     entry.live.turnFast = undefined;
     entry.live.lastStreamAt = undefined;
     entry.live.retryLabel = undefined;
-    this.cb?.onAgentIdle?.(this.id, entry.info.id);
+    this.emit({ type: "agent_idle", workspaceId: this.id, agentId: entry.info.id });
   }
 
   private recordResult(result: NonNullable<WorkspaceInfo["lastResult"]>, addUnread = true): void {
@@ -697,6 +687,7 @@ export class Workspace {
   }
 
   private asideSummaryAgents(): AsideSummaryAgent[] {
+    if (!this.aside || !this.messagesLoaded) return [];
     return [...this.agents.values()].map((a) => ({
       id: a.info.id,
       name: a.info.name,
@@ -711,7 +702,13 @@ export class Workspace {
   unloadMessages(): void {
     if (this.messagesLoaded) {
       if (this.aside) {
-        this.cachedAsideSummary = computeAsideSummary(this.messages, this.asideSummaryAgents());
+        this.cachedAsideSummary = resolveAsideSummary(
+          this.aside,
+          this.messages,
+          this.messagesLoaded,
+          this.cachedAsideSummary,
+          this.asideSummaryAgents(),
+        );
       }
       this.cachedLastPreview = summarizeLastPreview(this.messages) ?? this.cachedLastPreview;
     }
@@ -1048,7 +1045,14 @@ export class Workspace {
               interrupted: currentMsg.interrupted,
             }),
           );
-          this.cb?.onLeadTerminal?.(this, entry.info.id, currentMsg, !!event.interrupted, true);
+          this.emit({
+            type: "lead_terminal",
+            workspace: this,
+            agentId: entry.info.id,
+            reply: currentMsg,
+            interrupted: !!event.interrupted,
+            liveTurn: true,
+          });
           if (answered(currentMsg)) this.dispatcher.onTurnAnswered(entry, true);
         }
         this.finishReply(entry);
@@ -1120,7 +1124,7 @@ export class Workspace {
           contentOffset: msg.content.length,
         });
         this.touch([msg.id]);
-        if (retry) this.cb?.onRateLimit?.(this.id, agentId, retry);
+        if (retry) this.dispatcher.handleRateLimit(agentId, retry);
         else if (
           meta?.queueCooldown &&
           activeTurn &&
@@ -1131,13 +1135,14 @@ export class Workspace {
           this.dispatcher.pauseLimitedQueue(entry);
         this.streamed(msg, projected);
         this.finishMessage(msg, "error", definedFields({ context: msg.context }));
-        this.cb?.onLeadTerminal?.(
-          this,
-          entry.info.id,
-          msg,
-          false,
-          !!activeTurn && !confirmed && !recovery?.retry,
-        );
+        this.emit({
+          type: "lead_terminal",
+          workspace: this,
+          agentId: entry.info.id,
+          reply: msg,
+          interrupted: false,
+          liveTurn: !!activeTurn && !confirmed && !recovery?.retry,
+        });
         this.finishReply(entry);
         if (failedWorkerTurn) this.cb?.onSaveNow?.();
         return;
@@ -1264,8 +1269,8 @@ export class Workspace {
       });
     }
     session.on("commands", (cmds: CommandInfo[]) => {
-      this.cb?.onCommandsUpdate?.(agentId, cmds);
-      this.cb?.onSessionCapabilities?.(this.id, agentId);
+      this.emit({ type: "commands_update", workspaceId: this.id, agentId, commands: cmds });
+      this.emit({ type: "session_capabilities", workspaceId: this.id, agentId });
     });
     const updateAgent = (transient: boolean) => {
       const entry = this.agents.get(agentId);
@@ -1297,46 +1302,18 @@ export class Workspace {
     session.on("effort_preset_cleared", () => updateAgent(false));
     session.on("config_applied", () => updateAgent(false));
     this.dispatcher.attachSession(agentId, session);
-    session.on("extension_ui", ({ processGeneration, change }: ExtensionUiEvent) => {
-      const entry = this.agents.get(agentId);
-      if (
-        !entry ||
-        entry.session !== session ||
-        processGeneration < (entry.live.extensionUi?.processGeneration ?? 0)
-      )
-        return;
-      this.publishExtensionUi(entry, change, processGeneration);
-    });
-    session.on("ui_dialog_request", (dialog: UiDialogRequest) => {
-      const normalized = { ...dialog, workspaceId: this.id, agentId };
-      this.pendingDialogs.set(
-        dialogKey(agentId, normalized.processGeneration, normalized.requestId),
-        normalized,
-      );
-      this.cb?.onUiDialogRequest?.(normalized);
-    });
-    session.on("ui_dialog_resolved", (dialog: UiDialogRequest) => {
-      if (
-        !this.pendingDialogs.delete(dialogKey(agentId, dialog.processGeneration, dialog.requestId))
-      )
-        return;
-      this.cb?.onUiDialogResolved?.({
-        workspaceId: this.id,
-        agentId,
-        processGeneration: dialog.processGeneration,
-        requestId: dialog.requestId,
-      });
-    });
+    this.extensionUi.attachSession(agentId, session, () => this.agents.get(agentId));
     session.on("rateLimit", (info: { rateLimitType?: string; resetsAt?: number }) => {
-      this.cb?.onRateLimit?.(this.id, agentId, info);
+      this.dispatcher.handleRateLimit(agentId, info);
     });
     session.on("deploy_activity", () => this.cb?.onDeployActivity?.());
     session.on("goalState", (active: boolean) => {
-      if (!active) this.cb?.onBackgroundSettled?.(this);
+      if (!active) this.emit({ type: "background_settled", workspace: this });
     });
     session.on("backgroundTasks", () => {
       if (session.runState === "waiting") this.cb?.onDeployActivity?.();
-      else if (!session.backgroundTaskList?.length) this.cb?.onBackgroundSettled?.(this);
+      else if (!session.backgroundTaskList?.length)
+        this.emit({ type: "background_settled", workspace: this });
       this.cb?.onSaveNow?.();
       updateAgent(true);
     });
@@ -1357,7 +1334,7 @@ export class Workspace {
         else delete entry.turns.input.waiting;
       }
       if (state !== "idle") this.cb?.onDeployActivity?.();
-      this.cb?.onAgentState?.(this.id, agentId, state);
+      this.emit({ type: "agent_state", workspaceId: this.id, agentId, state });
       if (entry) this.cb?.onAgentUpdated?.(this.id, this.agentInfo(entry), true);
       // A turn a session's abort ended has no terminal event; this is the
       // one signal that the queue may move.
@@ -1366,7 +1343,7 @@ export class Workspace {
     session.on("activity", (activity: string | null) => {
       const entry = this.agents.get(agentId);
       if (entry) entry.live.activity = activity;
-      this.cb?.onAgentActivity?.(this.id, agentId, activity);
+      this.emit({ type: "agent_activity", workspaceId: this.id, agentId, activity });
     });
     return handler;
   }
@@ -1381,7 +1358,8 @@ export class Workspace {
     this.dispatcher.trackRemovedAgent(agentId, cleanup);
     this.finalizeAbort(entry, false, "user", false);
     this.agents.delete(agentId);
-    this.cb?.onCommandsUpdate?.(agentId, []);
+    this.extensionUi.clearAgent(agentId);
+    this.emit({ type: "commands_update", workspaceId: this.id, agentId, commands: [] });
 
     if (entry.info.isDefault && this.agents.size > 0) {
       const first = this.agents.values().next().value!;
@@ -1412,6 +1390,8 @@ export class Workspace {
   // forget it, without starting anything still queued.
   async dispose(): Promise<void> {
     this.disposed = true;
+    this.dispatcher.cancelAllRetries();
+    this.extensionUi.clear();
     await Promise.all(
       [...this.agents].map(([agentId, entry]) => this.releaseSession(agentId, entry)),
     );
@@ -1490,12 +1470,18 @@ export class Workspace {
     });
     this.clearProgressTimer(agent);
     this.dispatcher.clearTimers(agent);
+    this.extensionUi.clearAgent(agent.info.id);
     agent.session = session;
     agent.handler = this.attachSession(agent.info.id, session);
     agent.live.runState = undefined;
     agent.live.activity = null;
     this.cb?.onSessionReplaced?.(this, session);
-    this.cb?.onCommandsUpdate?.(agent.info.id, session.getCommands?.() ?? []);
+    this.emit({
+      type: "commands_update",
+      workspaceId: this.id,
+      agentId: agent.info.id,
+      commands: session.getCommands?.() ?? [],
+    });
     return undefined;
   }
 
@@ -1566,7 +1552,7 @@ export class Workspace {
         this.pushMessage(agentMsg);
         this.finished(agentMsg, "done", cmdResult);
       } else if (cmdResult.notice) {
-        this.publishExtensionUi(agent, cmdResult.notice);
+        this.extensionUi.publish(agent, cmdResult.notice);
       }
       // Global Fast changes are announced by system_status. All handled
       // commands still owe the composer exactly one admission receipt.
@@ -1863,27 +1849,15 @@ export class Workspace {
   }
 
   get hasPendingDialogs(): boolean {
-    return this.pendingDialogs.size > 0;
-  }
-
-  private publishExtensionUi(
-    agent: AgentEntry,
-    change: ExtensionUiEvent["change"],
-    processGeneration = agent.live.extensionUi?.processGeneration ?? 0,
-  ): void {
-    const event = { workspaceId: this.id, agentId: agent.info.id, processGeneration, change };
-    agent.live.extensionUi = applyExtensionUi(agent.live.extensionUi, event);
-    this.cb?.onExtensionUi?.(event);
+    return this.extensionUi.hasPendingDialogs;
   }
 
   getExtensionUi(): ExtensionUiSnapshot[] {
-    return [...this.agents.values()].flatMap((entry) =>
-      entry.live.extensionUi ? [entry.live.extensionUi] : [],
-    );
+    return this.extensionUi.getExtensionUi(this.agents.values());
   }
 
   getPendingDialogs(): UiDialogRequest[] {
-    return [...this.pendingDialogs.values()];
+    return this.extensionUi.getPendingDialogs();
   }
 
   respondToUiDialog(
@@ -1892,14 +1866,19 @@ export class Workspace {
     requestId: string,
     response: UiDialogResponse,
   ) {
-    if (!this.pendingDialogs.has(dialogKey(agentId, generation, requestId))) return "not_found";
-    return (
-      this.agents.get(agentId)?.session.respondToUiDialog?.(requestId, response) ?? "not_found"
+    return this.extensionUi.respondToUiDialog(
+      agentId,
+      generation,
+      requestId,
+      response,
+      () => this.agents.get(agentId)?.session,
     );
   }
 
   async seal(): Promise<void> {
+    this.sealed = true;
     this.disposed = true;
+    this.extensionUi.clear();
     this.dispatcher.seal();
     await Promise.allSettled(
       [...this.agents].map(async ([agentId, entry]) => {
@@ -1908,6 +1887,15 @@ export class Workspace {
       }),
     );
     this.cb?.onSaveNow?.();
+  }
+
+  // Restored handles still supply metadata. Release them without loading or rewriting history.
+  async releaseSealedSessions(): Promise<void> {
+    if (!this.sealed) return;
+    this.disposed = true;
+    await Promise.allSettled(
+      [...this.agents].map(([agentId, entry]) => this.releaseSession(agentId, entry)),
+    );
   }
 
   dequeueNext(agentId: string): void {
@@ -1960,13 +1948,13 @@ export class Workspace {
   abortAgent(agentId: string): void {
     const entry = this.agents.get(agentId);
     if (!entry) return;
-    this.cb?.onLeadStop?.(this, agentId);
+    this.emit({ type: "lead_stop", workspace: this, agentId });
     this.abortEntry(entry, "user");
     if (this.projectLink?.role === "worker") this.cb?.onSaveNow?.();
   }
 
   abortAll(by: "user" | "restart" | "lead" = "user"): void {
-    if (by === "user") this.cb?.onLeadStop?.(this);
+    if (by === "user") this.emit({ type: "lead_stop", workspace: this });
     for (const entry of this.agents.values()) this.abortEntry(entry, by);
     if (by === "user" && this.projectLink?.role === "worker") this.cb?.onSaveNow?.();
   }
@@ -2005,7 +1993,7 @@ export class Workspace {
   async interruptAgent(agentId: string): Promise<void> {
     const entry = this.agents.get(agentId);
     if (!entry) return;
-    this.cb?.onLeadStop?.(this, agentId);
+    this.emit({ type: "lead_stop", workspace: this, agentId });
     if (this.dispatcher.hasPendingRetry(entry)) this.dispatcher.dropRetry(entry);
     const session = entry.session;
     const opening = this.dispatcher.opening(entry);
@@ -2116,7 +2104,12 @@ export class Workspace {
       entry.live.runState = undefined;
       entry.live.activity = null;
       this.cb?.onSessionReplaced?.(this, entry.session);
-      this.cb?.onCommandsUpdate?.(agent.id, entry.session.getCommands?.() ?? []);
+      this.emit({
+        type: "commands_update",
+        workspaceId: this.id,
+        agentId: agent.id,
+        commands: entry.session.getCommands?.() ?? [],
+      });
     }
   }
 
@@ -2248,22 +2241,13 @@ export class Workspace {
   }
 
   private projectAsideInfo(): AsideInfo | undefined {
-    if (!this.aside) return undefined;
-    const rawSummary = this.messagesLoaded
-      ? computeAsideSummary(this.messages, this.asideSummaryAgents())
-      : (this.cachedAsideSummary ?? this.aside.summary);
-    const summary = {
-      turnCount: rawSummary?.turnCount ?? 0,
-      topicPreview: rawSummary?.topicPreview,
-      latestPreview: rawSummary?.latestPreview ?? "",
-      lastReplyByAdvisor: rawSummary?.lastReplyByAdvisor ?? {},
-      lastReplyByModel: rawSummary?.lastReplyByModel ?? {},
-    };
-    const { summary: _persistedSummary, ...asideState } = this.aside;
-    return {
-      ...asideState,
-      ...summary,
-    };
+    return buildAsideInfo(
+      this.aside,
+      this.messages,
+      this.messagesLoaded,
+      this.cachedAsideSummary,
+      this.asideSummaryAgents(),
+    );
   }
 
   getInfo(includeMessages = true): WorkspaceInfo {
@@ -2337,24 +2321,15 @@ export class Workspace {
         ? (summarizeLastPreview(this.messages) ?? this.cachedLastPreview)
         : this.cachedLastPreview,
       archivedAt: this.archivedAt,
+      ...(this.sealed ? { sealed: true } : {}),
       projectLink: this.projectLink ?? undefined,
-      aside: this.aside
-        ? (() => {
-            const rawSummary = this.messagesLoaded
-              ? computeAsideSummary(this.messages, this.asideSummaryAgents())
-              : (this.cachedAsideSummary ?? this.aside.summary);
-            const summary = rawSummary
-              ? {
-                  ...rawSummary,
-                  lastReplyByModel: rawSummary.lastReplyByModel ?? {},
-                }
-              : undefined;
-            return {
-              ...this.aside,
-              ...(summary ? { summary } : undefined),
-            };
-          })()
-        : undefined,
+      aside: persistAsideState(
+        this.aside,
+        this.messages,
+        this.messagesLoaded,
+        this.cachedAsideSummary,
+        this.asideSummaryAgents(),
+      ),
       attention: {
         unread: this.unseen,
         lastResult: this.lastResult,
@@ -2386,6 +2361,8 @@ export class Workspace {
     ws.createdAt = state.createdAt;
     ws.archivedAt = state.archivedAt ?? null;
     ws.cachedLastPreview = state.lastPreview;
+    ws.sealed = state.sealed === true;
+    if (ws.sealed) ws.disposed = true;
     ws.projectLink = state.projectLink;
     ws.leadOutage = state.leadOutage;
     // Old unread counts included input, placeholders, and system messages.
@@ -2506,10 +2483,6 @@ function isInFlightMessageStatus(status: MessageStatus): boolean {
 
 function isUnsettledMessageStatus(status: MessageStatus): boolean {
   return status === "queued" || isInFlightMessageStatus(status);
-}
-
-function dialogKey(agentId: string, generation: number, requestId: string): string {
-  return `${agentId}:${generation}:${requestId}`;
 }
 
 function activeSubagentTaskIds(session: SessionState): Set<string> {
