@@ -238,9 +238,9 @@ export function AsideTurnRow({
         >
           <div className="aside-turn-gutter">
             {advisor ? (
-              <AgentAvatar agent={advisor} size={22} />
+              <AgentAvatar agent={advisor} size={26} />
             ) : (
-              <Avatar avatar="?" color="var(--border-strong)" name="Advisor" size={22} />
+              <Avatar avatar="?" color="var(--border-strong)" name="Advisor" size={26} />
             )}
           </div>
           <div className="aside-turn-body">

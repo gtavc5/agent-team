@@ -276,7 +276,7 @@ body:has(
   align-items: center;
   gap: 6px;
   min-width: 0;
-  min-height: 26px;
+  min-height: 30px;
   max-width: min(32vw, 24rem);
   padding: 2px 9px 2px 2px;
   font-size: var(--fs-meta);
@@ -333,8 +333,8 @@ body:has(
     box-shadow: 0 0 0 1px var(--border-strong);
   }
   & > :not(:last-child) {
-    /* Cut a clean crescent around the next 20px avatar (-6px overlap => center at 100% + 4px) so overlapping rings stay legible on any pill tint. */
-    mask-image: radial-gradient(circle at calc(100% + 4px) 50%, transparent 11px, black 11.5px);
+    /* Cut a clean crescent around the next 24px avatar (-6px overlap => center at 100% + 6px) so overlapping rings stay legible on any pill tint. */
+    mask-image: radial-gradient(circle at calc(100% + 6px) 50%, transparent 13px, black 13.5px);
   }
   & > * + * {
     margin-left: -6px;

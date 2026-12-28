@@ -342,6 +342,9 @@
   display: flex;
   align-items: flex-start;
   gap: 8px;
+  & > .agent-avatar {
+    margin-top: 2px;
+  }
 }
 .ap-agent-main {
   flex: 1;
@@ -557,7 +560,7 @@
 
 /* Agent background tasks */
 .tp-tasks {
-  margin: -2px 0 2px 30px;
+  margin: -2px 0 2px 38px;
 }
 .tp-task {
   display: flex;
@@ -628,16 +631,16 @@
   }
   /* Align the first avatar with the status dot and both names with the title. */
   .ap-brief {
-    padding: 0 var(--ap-pad) 12px calc(var(--hit-row) - 21px);
+    padding: 0 var(--ap-pad) 12px calc(var(--hit-row) - 25px);
     gap: 8px 10px;
-    line-height: 18px;
+    line-height: 20px;
   }
   .ap-brief-agent {
     display: grid;
     grid-template-columns: auto minmax(0, max-content) auto;
     align-items: start;
     & .agent-avatar {
-      margin-top: 1px;
+      margin-top: 0;
     }
   }
   .ap-brief-meta {
@@ -674,9 +677,6 @@
       }
     }
   }
-  .ap-session:not(.ap-session-flat) .ap-agents {
-    padding-inline-start: calc(var(--hit-row) - 30px - var(--ap-pad));
-  }
   .ap-session:has(.ap-brief .ap-actions) {
     position: relative;
     &:not(.open) .ap-session-head,
@@ -695,9 +695,6 @@
     --fs-text: 14px;
     --fs-meta: 13px;
     --fs-tag: 12px;
-  }
-  .ap-agent > .agent-avatar {
-    margin-top: 5px;
   }
   .ap-agent-name {
     font-size: var(--fs-name);

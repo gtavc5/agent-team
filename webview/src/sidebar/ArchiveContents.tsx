@@ -82,7 +82,7 @@ export default function ArchiveContents({
         >
           <span className="ws-avatars">
             {agents.length ? (
-              agents.slice(0, 3).map((a) => <AgentAvatar key={a.id} agent={a} inline size={18} />)
+              agents.slice(0, 3).map((a) => <AgentAvatar key={a.id} agent={a} inline size={22} />)
             ) : (
               <Icon name="folder" />
             )}

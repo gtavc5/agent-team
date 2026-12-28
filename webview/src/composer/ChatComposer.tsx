@@ -787,7 +787,7 @@ export const ChatComposer = memo(function ChatComposer({
               >
                 <span className="quote-bar-agent">
                   {quoteAgent ? (
-                    <AgentAvatar agent={quoteAgent} size={16} />
+                    <AgentAvatar agent={quoteAgent} size={18} />
                   ) : primaryQuote.from ? (
                     "◆"
                   ) : (
@@ -904,7 +904,7 @@ export const ChatComposer = memo(function ChatComposer({
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => applyMention(a)}
             >
-              <Avatar avatar={a.avatar} color={a.color} name={a.name} size={20} />
+              <Avatar avatar={a.avatar} color={a.color} name={a.name} size={24} />
               <span className="clip mention-name">{a.name}</span>
               {a.contextMode === "fork" && <span className="mention-context">(fork)</span>}
               {a.model && (
@@ -1049,7 +1049,7 @@ export const ChatComposer = memo(function ChatComposer({
                             avatar={source.agentAvatar ?? author.slice(0, 1)}
                             color={source.agentColor ?? "var(--accent)"}
                             name={author}
-                            size={16}
+                            size={18}
                             inline
                           />
                           <span className="quote-bundle-chip-name">{author}</span>
@@ -1063,7 +1063,7 @@ export const ChatComposer = memo(function ChatComposer({
                             avatar={source.agentAvatar ?? author.slice(0, 1)}
                             color={source.agentColor ?? "var(--accent)"}
                             name={author}
-                            size={16}
+                            size={18}
                             inline
                           />
                           <span className="quote-bundle-chip-name">{author}</span>

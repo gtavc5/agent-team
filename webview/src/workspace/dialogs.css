@@ -214,8 +214,8 @@
 }
 .agent-dialog {
   display: grid;
-  width: 486px;
-  grid-template-columns: 136px minmax(0, 1fr);
+  width: 502px;
+  grid-template-columns: 152px minmax(0, 1fr);
   column-gap: 16px;
   & .dialog-title {
     grid-column: 1 / -1;
@@ -247,7 +247,7 @@
   }
 }
 .preset-list {
-  --preset-height: max(40px, var(--hit-row));
+  --preset-height: max(48px, var(--hit-row));
   grid-row: 2 / 4;
   position: relative;
   align-self: start;
@@ -313,12 +313,12 @@
     grid-template-columns: minmax(0, 1fr);
   }
   .preset-list {
-    --preset-height: 56px;
+    --preset-height: 68px;
   }
   .preset-item {
     flex-direction: column;
     justify-content: center;
-    gap: 3px;
+    gap: 5px;
     padding: 0 3px;
     font-size: var(--fs-meta);
     & .clip {

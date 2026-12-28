@@ -1,6 +1,6 @@
 :root {
   --chat-gutter-x: 20px;
-  --chat-avatar-size: 32px;
+  --chat-avatar-size: 42px;
   --chat-gutter-gap: 12px;
 }
 .agent-avatar {
@@ -15,6 +15,10 @@
   }
   &:has(> img) {
     background: transparent;
+    box-shadow:
+      0 0 0 1.5px
+        color-mix(in srgb, var(--avatar-color, var(--border-strong)) 38%, var(--border-strong)),
+      0 1px 3px color-mix(in srgb, var(--shadow-ink) 14%, transparent);
   }
   & > img {
     width: 100%;
@@ -33,6 +37,10 @@
 }
 .agent-avatar-compact {
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--avatar-color, var(--border)) 18%, var(--border));
+  &:has(> img) {
+    box-shadow: 0 0 0 1px
+      color-mix(in srgb, var(--avatar-color, var(--border-strong)) 32%, var(--border-strong));
+  }
 }
 .avatar-user,
 .avatar-from {
@@ -156,9 +164,9 @@
   grid-row: 1;
   align-self: start;
   width: var(--chat-avatar-size);
-  /* Avatar stays in row 1 alongside the 2-line .message-meta (never spans into .message-body),
-     aligned to the visible ink span rather than line-box height so it stays flush when wrapping. */
-  margin-top: 3px;
+  /* Avatar stays in row 1 alongside .message-meta (never spans into .message-body);
+     .message-meta centers vertically against the circle and expands downward on wrap. */
+  margin-top: 0;
   --avatar-size-override: var(--chat-avatar-size);
 }
 .message-meta {
@@ -171,7 +179,7 @@
 }
 .message:has(> .message-gutter):not(.message-compact) > .message-meta {
   min-height: var(--chat-avatar-size);
-  justify-content: space-between;
+  justify-content: center;
 }
 .message-body {
   min-width: 0;
@@ -200,11 +208,8 @@
 /* Narrow containers (phones & split desktop) switch to top avatar row + full-width body. */
 @container transcript (max-width: 560px) {
   .message:has(> .message-gutter) {
-    --chat-avatar-size: 30px;
+    --chat-avatar-size: 36px;
     --chat-gutter-gap: 10px;
-    & > .message-gutter {
-      margin-top: 2px;
-    }
     & > .message-body {
       grid-column: 1 / -1;
       margin-top: 6px;
@@ -663,8 +668,11 @@
   & > :not(:first-child) {
     margin-left: -4px;
   }
-  & > * {
-    box-shadow: 0 0 0 1.5px var(--bg-secondary);
+  & > .agent-avatar {
+    box-shadow:
+      0 0 0 1px
+        color-mix(in srgb, var(--avatar-color, var(--border-strong)) 32%, var(--border-strong)),
+      0 0 0 2px var(--bg-secondary);
     border-radius: 50%;
   }
 }

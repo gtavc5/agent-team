@@ -93,7 +93,7 @@ export function AsideAvatars({ agents }: { agents: readonly AgentInfo[] }) {
   return (
     <span className="aside-avatars">
       {agents.slice(0, 4).map((a) => (
-        <AgentAvatar key={a.id} agent={a} size={20} inline />
+        <AgentAvatar key={a.id} agent={a} size={24} inline />
       ))}
     </span>
   );

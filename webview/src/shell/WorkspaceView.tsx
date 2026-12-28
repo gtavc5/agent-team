@@ -1387,7 +1387,7 @@ export const WorkspaceView = memo(function WorkspaceView({
                 >
                   <span className="agents-chip-avatars">
                     {activeWs.agents.slice(0, 3).map((a) => (
-                      <AgentAvatar key={a.id} agent={a} size={20} />
+                      <AgentAvatar key={a.id} agent={a} size={24} />
                     ))}
                   </span>
                   <span

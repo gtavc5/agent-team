@@ -68,7 +68,7 @@ function ActivityRows({ rows, onPeek }: { rows: Portrait[]; onPeek: Peek }) {
               onPeek(sessionId, advisor && { id: advisor.asideId, agentId: advisor.agent.id });
             }}
           >
-            {i === 0 && <AgentAvatar agent={agent} size={24} inline />}
+            {i === 0 && <AgentAvatar agent={agent} size={30} inline />}
             <span>
               {i === 0 ? (
                 <strong>{agent.name}</strong>
@@ -191,7 +191,7 @@ export function AgentStack({
           <>
             {visible.map(({ agent, working }) => (
               <span key={agent.id} className={working ? "working" : undefined}>
-                <AgentAvatar agent={agent} size={18} inline />
+                <AgentAvatar agent={agent} size={22} inline />
               </span>
             ))}
             {portraits.length > visible.length && (

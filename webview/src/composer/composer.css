@@ -544,7 +544,7 @@
   border: 1px solid var(--quote-bar-border);
   border-radius: var(--radius);
   border-left: 3px solid var(--accent);
-  line-height: 16px;
+  line-height: 18px;
   transition:
     opacity var(--motion-popup) var(--ease-out),
     background-color var(--motion-fast) var(--ease-out),
@@ -576,7 +576,7 @@
   white-space: nowrap;
   font-size: 12px;
   font-weight: 600;
-  line-height: 16px;
+  line-height: 18px;
   color: var(--text-primary);
 }
 .quote-bar-preview {
@@ -851,8 +851,14 @@
 }
 .target-select-caret {
   flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
   font-size: 10px;
   color: var(--text-muted);
+  & .icon {
+    width: 12px;
+    height: 12px;
+  }
 }
 .target-select-popover {
   position: absolute;
@@ -994,7 +1000,7 @@
     display: none;
   }
   .input-row .target-select-btn {
-    max-width: 52px;
+    max-width: 64px;
   }
 }
 /* On narrow screens the pending time must still fit when Queue joins Stop.

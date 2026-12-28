@@ -94,7 +94,7 @@ export function TargetAgentSelect(props: TargetAgentSelectProps) {
         title={triggerLabel}
         onClick={() => setOpen((v) => !v)}
       >
-        <AgentAvatar agent={effectiveAgent} size={16} />
+        <AgentAvatar agent={effectiveAgent} size={20} />
         <span className="target-select-at" aria-hidden="true">
           @
         </span>
@@ -128,7 +128,7 @@ export function TargetAgentSelect(props: TargetAgentSelectProps) {
                 className={`target-select-option${isBaseSelected ? " selected" : ""}`}
                 onClick={() => select(a)}
               >
-                <AgentAvatar agent={a} size={18} />
+                <AgentAvatar agent={a} size={22} />
                 <span className="target-select-option-main">
                   <span className="target-select-option-name">{a.name}</span>
                   <span className="target-select-option-model">{shortModel(a.model)}</span>

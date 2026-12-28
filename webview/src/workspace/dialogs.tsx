@@ -251,7 +251,7 @@ export function AddAgentDialog({
             }}
           >
             <span aria-hidden="true">
-              <Avatar avatar={p.avatar} color={p.color} name={p.name} size={28} inline />
+              <Avatar avatar={p.avatar} color={p.color} name={p.name} size={36} inline />
             </span>
             <span className="clip" title={p.name}>
               {p.name}

@@ -295,7 +295,7 @@ function SessionCard({
               <div className="ap-brief">
                 {w.agents.map((a) => (
                   <span key={a.id} className="ap-brief-agent">
-                    <AgentAvatar agent={a} size={16} />
+                    <AgentAvatar agent={a} size={20} />
                     <span className="clip" style={{ color: agentNameColor(a.color) }}>
                       {a.name}
                     </span>
@@ -650,7 +650,7 @@ function AgentRow({
   return (
     <>
       <div className={`ap-agent as-${state}`}>
-        <AgentAvatar agent={a} size={22} />
+        <AgentAvatar agent={a} size={30} />
         <div className="ap-agent-main">
           <div className="ap-agent-top">
             <div className="ap-identity">

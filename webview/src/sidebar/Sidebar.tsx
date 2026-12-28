@@ -228,7 +228,7 @@ function NeedsYou({
         <>
           Needs you
           <span className="attention-badge attention-badge-needs">{attention.items.length}</span>
-          <NeedsAvatars agents={attention.items.flatMap((item) => item.agents)} size={18} />
+          <NeedsAvatars agents={attention.items.flatMap((item) => item.agents)} size={22} />
         </>
       }
     >
@@ -243,7 +243,7 @@ function NeedsYou({
                 onPeek(id);
               }}
             >
-              {agents.length ? <NeedsAvatars agents={agents} size={26} /> : <Icon name="agents" />}
+              {agents.length ? <NeedsAvatars agents={agents} size={30} /> : <Icon name="agents" />}
               <span className="needs-title">
                 <strong className="clip">{name}</strong>
                 <small className="clip">{context}</small>
