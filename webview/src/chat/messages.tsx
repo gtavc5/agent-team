@@ -344,7 +344,7 @@ export const MessageItem = memo(function MessageItem({
             {compact ? null : from ? (
               <div className="avatar-from">{ORIGIN_GLYPH[from.role]}</div>
             ) : isUser ? (
-              <Avatar avatar={user.avatar} name={user.name} color="var(--accent-solid)" size={36} />
+              <Avatar avatar={user.avatar} name={user.name} color="var(--accent-solid)" size={32} />
             ) : (
               <ReplyAvatar agent={agent} />
             )}
