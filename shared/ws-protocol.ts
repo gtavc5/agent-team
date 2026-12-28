@@ -5,7 +5,7 @@ import type { QuestionAnswer } from "./questions";
 import type { QuotaState } from "./quota";
 import type { StreamEvent, ThinkingStats } from "./stream-events";
 import type { TracePage, TraceTarget, TraceWindow } from "./subagent-trace";
-import type { UiDialogRequest } from "./ui-dialog";
+import type { UiDialogRequest, UiDialogResolveReason } from "./ui-dialog";
 import type {
   AgentPreset,
   AsideResult,
@@ -369,8 +369,12 @@ export type ServerWsMessage =
   | { type: "codex_auth_update"; codexAuth?: CodexAuthState | null }
   | { type: "extension_ui"; event: ExtensionUiEvent }
   | { type: "ui_dialog_request"; dialog: UiDialogRequest }
-  | ({ type: "ui_dialog_rejected"; reason: string } & UiDialogIdentity)
-  | ({ type: "ui_dialog_resolved"; dialog?: UiDialogRequest } & UiDialogIdentity)
+  | ({ type: "ui_dialog_rejected"; reason: string; expired?: boolean } & UiDialogIdentity)
+  | ({
+      type: "ui_dialog_resolved";
+      dialog?: UiDialogRequest;
+      reason?: UiDialogResolveReason;
+    } & UiDialogIdentity)
   | { type: "agent_added"; workspaceId: string; agent: WireAgentInfo }
   | { type: "agent_updated"; workspaceId: string; agent: WireAgentInfo }
   | { type: "agent_removed"; workspaceId: string; agentId: string }
@@ -498,6 +502,14 @@ const SERVER_WS_TYPE_LIST: readonly ServerWsType[] = [
 
 export const SERVER_WS_TYPES: ReadonlySet<ServerWsType> = new Set(SERVER_WS_TYPE_LIST);
 
+const UI_DIALOG_RESOLVE_REASONS: ReadonlySet<UiDialogResolveReason> = new Set([
+  "answered",
+  "cancelled",
+  "timed_out",
+  "stopped",
+  "not_found",
+]);
+
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -579,15 +591,19 @@ export function isServerWsMessage(value: unknown): value is ServerWsMessage {
         typeof value.workspaceId === "string" &&
         typeof value.agentId === "string" &&
         typeof value.processGeneration === "number" &&
-        typeof value.requestId === "string"
+        typeof value.requestId === "string" &&
+        (value.expired === undefined || typeof value.expired === "boolean")
       );
     case "ui_dialog_resolved":
       return (
-        (isRecord(value.dialog) && typeof value.dialog.requestId === "string") ||
-        (typeof value.workspaceId === "string" &&
-          typeof value.agentId === "string" &&
-          typeof value.processGeneration === "number" &&
-          typeof value.requestId === "string")
+        (value.reason === undefined ||
+          (typeof value.reason === "string" &&
+            UI_DIALOG_RESOLVE_REASONS.has(value.reason as UiDialogResolveReason))) &&
+        ((isRecord(value.dialog) && typeof value.dialog.requestId === "string") ||
+          (typeof value.workspaceId === "string" &&
+            typeof value.agentId === "string" &&
+            typeof value.processGeneration === "number" &&
+            typeof value.requestId === "string"))
       );
     case "agent_added":
     case "agent_updated":

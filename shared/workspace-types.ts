@@ -246,6 +246,8 @@ export interface WireWorkspaceInfo {
   archivedAt?: number | null;
   projectLink?: ProjectLink;
   awaitsUser?: boolean;
+  pendingDecision?: boolean;
+  needsReview?: boolean;
   hasPendingQuestions?: boolean;
   hasTerminalFailure?: boolean;
   unread?: number;

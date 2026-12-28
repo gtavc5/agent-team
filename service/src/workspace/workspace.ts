@@ -55,6 +55,7 @@ import {
   PromptEnvelope,
   ExtensionUiSnapshot,
   UiDialogRequest,
+  UiDialogResponder,
   UiDialogResponse,
   emptyUsage,
   definedFields,
@@ -204,8 +205,8 @@ export class Workspace {
   unseen = 0;
   hasTerminalFailure = false;
   lastResult: WorkspaceInfo["lastResult"];
-  // Last projected wait state, persisted so reconnecting does not re-mark it unread.
-  projectedAwaitsUser = false;
+  // Persist only aggregate waiting. Process-local dialogs cannot survive a restart.
+  projectedAttention = { pendingDecision: false, needsReview: false };
   // False once the history has been unloaded (archived workspace). Every
   // path that touches `messages` must call ensureLoaded via the server first.
   messagesLoaded = true;
@@ -1390,7 +1391,7 @@ export class Workspace {
     this.dispatcher.trackRemovedAgent(agentId, cleanup);
     this.finalizeAbort(entry, false, "user", false);
     this.agents.delete(agentId);
-    this.extensionUi.clearAgent(agentId);
+    this.extensionUi.flushPendingDialogs(agentId);
     this.emit({ type: "commands_update", workspaceId: this.id, agentId, commands: [] });
 
     if (entry.info.isDefault && this.agents.size > 0) {
@@ -1423,7 +1424,7 @@ export class Workspace {
   async dispose(): Promise<void> {
     this.disposed = true;
     this.dispatcher.cancelAllRetries();
-    this.extensionUi.clear();
+    this.extensionUi.flushPendingDialogs();
     await Promise.all(
       [...this.agents].map(([agentId, entry]) => this.releaseSession(agentId, entry)),
     );
@@ -1502,7 +1503,7 @@ export class Workspace {
     });
     this.clearProgressTimer(agent);
     this.dispatcher.clearTimers(agent);
-    this.extensionUi.clearAgent(agent.info.id);
+    this.extensionUi.flushPendingDialogs(agent.info.id);
     agent.session = session;
     agent.handler = this.attachSession(agent.info.id, session);
     agent.live.runState = undefined;
@@ -1925,12 +1926,14 @@ export class Workspace {
     generation: number,
     requestId: string,
     response: UiDialogResponse,
+    actor: UiDialogResponder = "user",
   ) {
     return this.extensionUi.respondToUiDialog(
       agentId,
       generation,
       requestId,
       response,
+      actor,
       () => this.agents.get(agentId)?.session,
     );
   }
@@ -1938,7 +1941,7 @@ export class Workspace {
   async seal(): Promise<void> {
     this.sealed = true;
     this.disposed = true;
-    this.extensionUi.clear();
+    this.extensionUi.flushPendingDialogs();
     this.dispatcher.seal();
     await Promise.allSettled(
       [...this.agents].map(async ([agentId, entry]) => {
@@ -2393,7 +2396,7 @@ export class Workspace {
       attention: {
         unread: this.unseen,
         lastResult: this.lastResult,
-        awaitsUser: this.projectedAwaitsUser,
+        awaitsUser: this.projectedAttention.pendingDecision || this.projectedAttention.needsReview,
         ...(this.hasTerminalFailure && { hasTerminalFailure: true }),
       },
     });
@@ -2429,7 +2432,7 @@ export class Workspace {
     ws.unseen = state.attention?.unread ?? 0;
     ws.lastResult = state.attention?.lastResult;
     ws.hasTerminalFailure = state.attention?.hasTerminalFailure ?? false;
-    ws.projectedAwaitsUser = state.attention?.awaitsUser ?? false;
+    ws.projectedAttention.needsReview = state.attention?.awaitsUser ?? false;
     // No messages: the history could not be read, and a save must not
     // write an empty one over it.
     ws.messagesLoaded = Array.isArray(state.messages);

@@ -17,7 +17,7 @@ import {
 import { configureTelemetry, recordTelemetry } from "../ui/telemetry";
 import { ClientStore, HIDDEN_FLUSH_MS, type ClientState } from "./clientStore";
 import type { LiveNotice } from "./extensionUi";
-import { clearQuestionDraft, reconcileQuestionDrafts } from "./questionDrafts";
+import { clearQuestionDraft, loadQuestionDraft, reconcileQuestionDrafts } from "./questionDrafts";
 import {
   AsideResultTracker,
   CancelQueuedTracker,
@@ -73,6 +73,7 @@ export class ServerClient {
       retainInactive: this.mode === "live",
       onReconcileQuestionDrafts: reconcileQuestionDrafts,
       onClearQuestionDraft: clearQuestionDraft,
+      onLoadQuestionDraft: loadQuestionDraft,
     });
     this.steerTracker = new SteerQueuedTracker((keys) => this.store.setPendingSteers(keys));
     this.transport = new WsTransport({
@@ -342,6 +343,10 @@ export class ServerClient {
     this.store.setActiveTranscript(workspaceId);
   };
 
+  dismissExpiredDialog = (key: string): void => {
+    this.store.dismissExpiredDialog(key);
+  };
+
   dismissNotice = (notice: LiveNotice): void => {
     this.store.dismissNotice(notice);
   };
@@ -557,6 +562,7 @@ export class ServerClient {
     if (sent) {
       this.store.updateDialog(dialog, {
         answeredEpoch: this.transport.getEpoch(),
+        cancelling: answer.cancelled,
         rejection: undefined,
       });
     }

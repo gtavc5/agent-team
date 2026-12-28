@@ -143,8 +143,15 @@ export function useLastError(): string | null {
 export function useSessionDialogs(activeWsId: string | null) {
   return useServerSelector(
     (s) => selectUiDialogs(s.pendingDialogs, activeWsId, s.asides),
-    shallowEqual,
+    (a, b) =>
+      a.currentDialog === b.currentDialog &&
+      a.otherDialogCount === b.otherDialogCount &&
+      shallowArrayEqual(a.otherDialogs, b.otherDialogs),
   );
+}
+
+export function useExpiredDialogs() {
+  return useServerSelector((s) => s.expiredDialogs);
 }
 
 export function useAgentCommands(

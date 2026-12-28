@@ -6,6 +6,7 @@ import type {
   ContextUsage,
   DispatchAttempt,
   UiDialogRequest,
+  UiDialogResponder,
   UiDialogResponse,
   UiDialogResult,
   PromptEnvelope,
@@ -204,6 +205,7 @@ export interface HostSessionHandle extends EventEmitter {
   respondToUiDialog?(
     requestId: string,
     response: UiDialogResponse,
+    actor?: UiDialogResponder,
   ): UiDialogResult | Promise<UiDialogResult>;
   getAvailableModels?(): PiAvailableModel[];
   getAvailableThinkingLevels?(model: string): string[] | undefined;

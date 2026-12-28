@@ -21,10 +21,11 @@ it("selects the earliest request per scope and counts distinct other sessions", 
   const current = makeDialog("b"),
     tied = makeDialog("a");
   const other = makeDialog("c", "x", 0),
+    sameOther = makeDialog("e", "x"),
     later = makeDialog("d", "y", 3);
-  expect(selectUiDialogs([later, current, tied, other, makeDialog("e", "x")], "w")).toEqual({
+  expect(selectUiDialogs([later, current, tied, other, sameOther], "w")).toEqual({
     currentDialog: tied,
-    otherDialog: other,
+    otherDialogs: [other, sameOther, later],
     otherDialogCount: 2,
   });
   expect(uiDialogKey(tied)).not.toBe(uiDialogKey({ ...tied, processGeneration: 2 }));
@@ -104,7 +105,7 @@ it("restores a multi-question draft on remount, submits structured answers and d
   fireEvent.click(twoGroup.getByLabelText("Other"));
   fireEvent.change(twoGroup.getByLabelText("Other response"), { target: { value: "Another" } });
   first.unmount();
-  render(modal);
+  const restored = render(modal);
   fireEvent.click(screen.getByText("Stop turn"));
   expect(stop).toHaveBeenCalledOnce();
   expect(respond).not.toHaveBeenCalled();
@@ -117,6 +118,17 @@ it("restores a multi-question draft on remount, submits structured answers and d
       { id: "two", selected: ["Gamma", "Delta"], other: "Another" },
     ],
   });
+  restored.rerender(
+    <UiDialogModal
+      onDraftChange={vi.fn()}
+      dialog={{ ...dialog, expired: true }}
+      onRespond={respond}
+      onStop={stop}
+    />,
+  );
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "Submit" }).disabled).toBe(true);
+  expect(screen.getByLabelText<HTMLInputElement>("Beta").matches(":disabled")).toBe(true);
+  expect(screen.getByRole("button", { name: "Copy draft" })).toBeTruthy();
 });
 
 it("renders Other by default on optioned questions, submits it, and hides Other when isOther is false", () => {

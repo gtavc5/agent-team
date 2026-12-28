@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { fireEvent } from "@testing-library/react";
+import { fireEvent, screen, within } from "@testing-library/react";
+import { workspace } from "./helpers/fixtures";
 import {
   bootProjectApp as boot,
   cliceProject,
@@ -13,6 +14,71 @@ const { lead, worker } = cliceSessions(NOW);
 
 beforeEach(setupProjectApp);
 afterEach(resetProjectApp);
+
+it("opens a standalone Chat for its Aside question and preserves the Aside draft on timeout", () => {
+  const chat = workspace("chat", { name: "Scratch" });
+  const aside = workspace("aside", {
+    aside: {
+      parentWorkspaceId: chat.id,
+      anchorMessageId: "m",
+      anchor: { messageId: "m", author: "A", content: "Hello" },
+      advisors: {},
+      turnCount: 0,
+      latestPreview: "",
+      lastReplyByAdvisor: {},
+      lastReplyByModel: {},
+    },
+  });
+  const identity = {
+    workspaceId: aside.id,
+    agentId: "a",
+    processGeneration: 1,
+    requestId: "question",
+  };
+  const dialog = {
+    ...identity,
+    method: "questions",
+    title: "Choose",
+    createdAt: NOW,
+    expiresAt: NOW + 60_000,
+    timeoutMs: 60_000,
+    questions: [{ id: "q", question: "Which mode?", options: [{ label: "Quick" }] }],
+  };
+  const { recv, sock } = boot([lead, chat], [cliceProject(NOW)], lead.id, {
+    asides: [aside],
+    pendingDialogs: [dialog],
+  });
+  const alert = within(screen.getByRole("alert"));
+  expect(alert.getByText("Which mode?")).toBeTruthy();
+  expect(alert.getByText("Quick")).toBeTruthy();
+  fireEvent.click(alert.getByRole("button", { name: "Open session" }));
+  const modal = within(screen.getByRole("dialog", { name: "Choose" }));
+  fireEvent.click(modal.getByLabelText("Quick"));
+  fireEvent.click(modal.getByText("Submit"));
+  expect(sock.frames("ui_dialog_response")).toMatchObject([identity]);
+  recv({ type: "ui_dialog_resolved", ...identity, reason: "timed_out" });
+  const receipt = within(screen.getByRole("alert"));
+  expect(receipt.getByRole("button", { name: "Copy draft" })).toBeTruthy();
+  fireEvent.click(receipt.getByRole("button", { name: "Dismiss" }));
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("does not report a late answer when cancelling an untouched expired prompt", () => {
+  const identity = { workspaceId: lead.id, agentId: "a", processGeneration: 1, requestId: "end" };
+  const dialog = {
+    ...identity,
+    method: "confirm",
+    title: "Continue?",
+    createdAt: NOW - 60_000,
+    expiresAt: NOW,
+    timeoutMs: 60_000,
+  };
+  const { recv, sock } = boot([lead], [cliceProject(NOW)], lead.id, { pendingDialogs: [dialog] });
+  fireEvent.click(within(screen.getByRole("dialog")).getByText("Cancel"));
+  expect(sock.frames("ui_dialog_response")).toMatchObject([{ ...identity, cancelled: true }]);
+  recv({ type: "ui_dialog_resolved", ...identity, reason: "timed_out" });
+  expect(screen.queryByRole("alert")).toBeNull();
+});
 
 describe("archiving from the chat header", () => {
   it("is offered for a session, not for a lead, which goes with its project", () => {

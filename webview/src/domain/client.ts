@@ -16,8 +16,10 @@ import type {
   AsideState,
   ResolvedAsidePersona,
 } from "../../../shared/aside";
+import type { QuestionAnswer, QuestionItem } from "../../../shared/questions";
 import type { UiDialogRequest as WireDialog } from "../../../shared/ui-dialog";
 import type {
+  UiDialogIdentity,
   WireAgentInfo,
   WireMessage,
   WireProjectInfo,
@@ -115,7 +117,13 @@ export type {
   TaskState,
   UserProfile,
 } from "../../../shared/workspace-types";
-export type { UiDialogAnswer, UiDialogMethod } from "../../../shared/ui-dialog";
+export type { QuestionAnswer, QuestionItem } from "../../../shared/questions";
+export type {
+  UiDialogAnswer,
+  UiDialogMethod,
+  UiDialogResolveReason,
+} from "../../../shared/ui-dialog";
+export type { UiDialogIdentity } from "../../../shared/workspace-types";
 
 // One quote-jump contract for composer bars and transcript forward
 // references: `messageId` is the anchor (parent) message used as the
@@ -171,10 +179,23 @@ export const DEFAULT_USER = { name: "You", avatar: "avatars/header.jpg" };
 
 export interface DialogClientState {
   answeredEpoch?: number;
+  cancelling?: boolean;
   draft?: string;
   rejection?: string;
+  expired?: boolean;
 }
 export type UiDialogRequest = WireDialog & DialogClientState;
+
+export interface ExpiredDialogNotice {
+  key: string;
+  identity: UiDialogIdentity;
+  workspaceId: string;
+  title: string;
+  questions?: QuestionItem[];
+  reason: string;
+  draft?: QuestionAnswer[];
+  textDraft?: string;
+}
 
 export type SendOutcome = "not_sent" | "rejected" | "accepted" | "unknown";
 

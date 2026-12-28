@@ -728,6 +728,7 @@ async function runDeterministicPiScenario() {
         await seen("ui_dialog_resolved", (f) => f.requestId === dialog.requestId, offset);
         expect(await piResolution).toEqual([
           expect.objectContaining({ requestId: dialog.requestId, cancelled: kind === "timeout" }),
+          kind === "timeout" ? "timed_out" : "answered",
         ]);
         await done(lead, `pi-e2e-selected:${kind === "click" ? "blue" : "cancelled"}`);
         expect(session(lead).pendingUiDialogs).toEqual([]);

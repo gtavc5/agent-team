@@ -4,6 +4,8 @@ import type {
   ExtensionUiEvent,
   ExtensionUiSnapshot,
   UiDialogRequest,
+  UiDialogResolveReason,
+  UiDialogResponder,
   UiDialogResponse,
 } from "../session/types";
 import type { ExtensionUiNotification } from "./events";
@@ -71,10 +73,10 @@ export class ExtensionUiState {
       );
       this.emit({ type: "ui_dialog_request", dialog: normalized });
     });
-    session.on("ui_dialog_resolved", (dialog: UiDialogRequest) => {
+    session.on("ui_dialog_resolved", (dialog: UiDialogRequest, reason?: UiDialogResolveReason) => {
       const key = dialogKey(agentId, dialog.processGeneration, dialog.requestId);
       const pending = this.pendingDialogs.get(key);
-      if (pending) this.dropDialog(key, pending);
+      if (pending) this.dropDialog(key, pending, reason);
     });
   }
 
@@ -83,28 +85,28 @@ export class ExtensionUiState {
     generation: number,
     requestId: string,
     response: UiDialogResponse,
+    actor: UiDialogResponder,
     getSession: () => HostSessionHandle | undefined,
   ) {
+    if (actor !== "user") return "forbidden";
     if (!this.pendingDialogs.has(dialogKey(agentId, generation, requestId))) return "not_found";
-    return getSession()?.respondToUiDialog?.(requestId, response) ?? "not_found";
+    return getSession()?.respondToUiDialog?.(requestId, response, actor) ?? "not_found";
   }
 
-  private dropDialog(key: string, dialog: UiDialogRequest): void {
+  private dropDialog(key: string, dialog: UiDialogRequest, reason?: UiDialogResolveReason): void {
     this.pendingDialogs.delete(key);
     const { workspaceId, agentId, processGeneration, requestId } = dialog;
     this.emit({
       type: "ui_dialog_resolved",
+      reason,
       dialog: { workspaceId, agentId, processGeneration, requestId },
     });
   }
 
-  clearAgent(agentId: string): void {
+  flushPendingDialogs(agentId?: string): void {
     for (const [key, dialog] of this.pendingDialogs) {
-      if (dialog.agentId === agentId) this.dropDialog(key, dialog);
+      if (agentId === undefined || dialog.agentId === agentId)
+        this.dropDialog(key, dialog, "stopped");
     }
-  }
-
-  clear(): void {
-    for (const [key, dialog] of this.pendingDialogs) this.dropDialog(key, dialog);
   }
 }

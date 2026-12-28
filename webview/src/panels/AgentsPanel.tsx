@@ -1,5 +1,16 @@
 import { Fragment, memo, useId, useLayoutEffect, useRef, useState } from "react";
-import type { AgentInfo, CodexAuthState, ModelOption, Project, Workspace } from "../domain/client";
+import type {
+  AgentInfo,
+  CodexAuthState,
+  ExpiredDialogNotice,
+  ModelOption,
+  Project,
+  UiDialogRequest,
+  Workspace,
+} from "../domain/client";
+import { dialogSessionId, uiDialogKey } from "../state/uiDialogs";
+import { DialogPreview, DraftNotice } from "../workspace/WorkspaceDialogAlert";
+import { PrBadge } from "../workspace/GitBar";
 import { AgentAvatar } from "../workspace/avatar";
 import { ConfirmDialog } from "../workspace/dialogs";
 import {
@@ -76,6 +87,10 @@ export const AgentsPanel = memo(function AgentsPanel({
   onOpenCodexSetup,
   actions,
   overview = false,
+  pendingDialogs = [],
+  expiredDialogs = [],
+  asides = [],
+  onDismissExpiredDialog,
 }: {
   sessions: Workspace[];
   project: Project | undefined;
@@ -86,6 +101,10 @@ export const AgentsPanel = memo(function AgentsPanel({
   onOpenCodexSetup?: () => void;
   actions: AgentsPanelActions;
   overview?: boolean;
+  pendingDialogs?: UiDialogRequest[];
+  expiredDialogs?: ExpiredDialogNotice[];
+  asides?: Workspace[];
+  onDismissExpiredDialog?: (key: string) => void;
 }) {
   const single = !overview && sessions.length === 1;
   // Keyed by the view too: a card folded in the overview comes unfolded
@@ -103,6 +122,9 @@ export const AgentsPanel = memo(function AgentsPanel({
       actions={actions}
       defaultOpen={!overview}
       flat={flat}
+      dialogs={pendingDialogs.filter((d) => dialogSessionId(d.workspaceId, asides) === w.id)}
+      expired={expiredDialogs.filter((d) => dialogSessionId(d.workspaceId, asides) === w.id)}
+      onDismissExpiredDialog={onDismissExpiredDialog}
     />
   );
   if (single) return <div className="agents-panel">{card(sessions[0], true)}</div>;
@@ -194,6 +216,9 @@ function SessionCard({
   actions,
   defaultOpen,
   flat = false,
+  dialogs,
+  expired,
+  onDismissExpiredDialog,
 }: {
   session: Workspace;
   project: Project | undefined;
@@ -205,6 +230,9 @@ function SessionCard({
   actions: AgentsPanelActions;
   defaultOpen: boolean;
   flat?: boolean;
+  dialogs: UiDialogRequest[];
+  expired: ExpiredDialogNotice[];
+  onDismissExpiredDialog?: (key: string) => void;
 }) {
   const { open, moving, detail, toggle } = useSessionDisclosure(defaultOpen);
   const state = sessionState(w);
@@ -223,6 +251,13 @@ function SessionCard({
   const name = sessionName(w, project);
   const tasks = workCount([w]);
   const branch = w.git?.branch;
+  const questions = dialogs.filter((d) => d.method === "questions" && d.questions?.length);
+  const decision = dialogs.length > 0 || w.pendingDecision;
+  const tag = decision ? (
+    !questions.length && <span className="decision-tag">decision</span>
+  ) : w.needsReview && state === "idle" ? (
+    <span className="review-tag">review</span>
+  ) : null;
   const stop = readOnly ? null : (
     <button
       className="panel-btn danger ap-icon-action"
@@ -260,6 +295,7 @@ function SessionCard({
             <span className="clip" title={w.name}>
               {name}
             </span>
+            {tag}
           </button>
           {open && !readOnly && state !== "archived" ? (
             <button
@@ -277,10 +313,22 @@ function SessionCard({
           )}
         </header>
       )}
+      {flat && tag && <div className="ap-info">{tag}</div>}
+      {questions.map((dialog) => (
+        <DialogPreview
+          key={uiDialogKey(dialog)}
+          dialog={dialog}
+          onOpen={() => actions.onOpen(w.id)}
+        />
+      ))}
+      {onDismissExpiredDialog &&
+        expired.map((notice) => (
+          <DraftNotice key={notice.key} notice={notice} onDismiss={onDismissExpiredDialog} />
+        ))}
       {!flat && (
         <div className="ap-fold" inert={open} aria-hidden={open}>
           <div inert={moving}>
-            {(!open || moving) && (w.agents.length > 0 || canStop) && (
+            {(!open || moving) && (w.agents.length > 0 || canStop || w.pr != null) && (
               <div className="ap-brief">
                 {w.agents.map((a) => (
                   <span key={a.id} className="ap-brief-agent">
@@ -294,6 +342,7 @@ function SessionCard({
                   </span>
                 ))}
                 {tasks > 0 && <span className="ap-brief-tasks">{tasks} in background</span>}
+                {w.pr && <PrBadge pr={w.pr} compact />}
                 {canStop && <span className="ap-actions">{stop}</span>}
               </div>
             )}
@@ -349,6 +398,7 @@ function SessionCard({
                 {(w.cwd || branch) && (
                   <CheckoutDetails cwd={w.cwd} branch={branch} dirty={w.git?.dirty} />
                 )}
+                {w.pr && <PrBadge pr={w.pr} compact />}
                 {readOnly ? (
                   <span className="ap-readonly sealed-badge">Sealed (read-only)</span>
                 ) : (

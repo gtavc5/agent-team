@@ -24,6 +24,9 @@ it("keeps the newest extension snapshot and resolves each dropped dialog once", 
   const second = ws.addAgent("B", "model", "", "#000", { backend: "pi" });
   host.lastSession!.emit("ui_dialog_request", request);
   expect(ws.getPendingDialogs().map((d) => d.agentId)).toEqual([agent.id, second.id]);
+  expect(
+    ws.respondToUiDialog(agent.id, 2, "r1", { requestId: "r1", confirmed: true }, "lead"),
+  ).toBe("forbidden");
   ws.removeAgent(agent.id);
   session.emit("ui_dialog_resolved", request);
   expect(ws.getPendingDialogs().map((d) => d.agentId)).toEqual([second.id]);
@@ -32,7 +35,9 @@ it("keeps the newest extension snapshot and resolves each dropped dialog once", 
   );
   await ws.dispose();
   expect(ws.hasPendingDialogs).toBe(false);
-  expect(seen.filter((e) => e.type === "ui_dialog_resolved").map((e) => e.dialog)).toEqual(
+  const resolved = seen.filter((e) => e.type === "ui_dialog_resolved");
+  expect(resolved.map((e) => e.reason)).toEqual(["stopped", "stopped"]);
+  expect(resolved.map((e) => e.dialog)).toEqual(
     [agent.id, second.id].map((agentId) => ({
       workspaceId: ws.id,
       agentId,

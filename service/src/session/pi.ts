@@ -193,7 +193,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
 
   private readonly questions = new QuestionDialogs(
     () => (this.turn && !this.stopping ? this.identity() : undefined),
-    (e, r) => this.emit(e, r),
+    (e, r, reason) => this.emit(e, r, reason),
     () => {
       const seconds = PiProviderAdapter.capabilities(
         this.turn?.provider ?? this.catalog.applied?.split("/", 1)[0],
@@ -230,7 +230,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
         },
         onDialogResolved: (request) => {
           this.refreshIdleState();
-          this.emit("ui_dialog_resolved", request);
+          this.emit("ui_dialog_resolved", request, request.reason);
         },
       },
       options.dialogFallbackTimeoutMs ?? 110_000,
@@ -1841,10 +1841,15 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
     return { workspaceId, agentId, processGeneration: this.generation };
   }
 
-  respondToUiDialog(id: string, r: host.UiDialogResponse): host.UiDialogResult {
-    const question = this.questions.respond(id, r);
+  respondToUiDialog(
+    id: string,
+    r: host.UiDialogResponse,
+    actor: host.UiDialogResponder = "user",
+  ): host.UiDialogResult {
+    if (actor !== "user") return "forbidden";
+    const question = this.questions.respond(id, r, actor);
     if (question !== "not_found") return question;
-    return this.extUi.respond(id, r);
+    return this.extUi.respond(id, r, actor);
   }
 
   private cancelDialogs() {

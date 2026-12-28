@@ -1,11 +1,17 @@
 import type { UiDialogIdentity } from "../../../shared/workspace-types";
-import type { CommandInfo, ExtensionUiEvent, RunState, UiDialogRequest } from "../session/types";
+import type {
+  CommandInfo,
+  ExtensionUiEvent,
+  RunState,
+  UiDialogRequest,
+  UiDialogResolveReason,
+} from "../session/types";
 import type { Message } from "./types";
 
 export type ExtensionUiNotification =
   | { type: "extension_ui"; event: ExtensionUiEvent }
   | { type: "ui_dialog_request"; dialog: UiDialogRequest }
-  | { type: "ui_dialog_resolved"; dialog: UiDialogIdentity };
+  | { type: "ui_dialog_resolved"; dialog: UiDialogIdentity; reason?: UiDialogResolveReason };
 
 // Workspace binds W at the composition boundary; this module has no dependency on it.
 export type WorkspaceEvent<W = { readonly id: string }> =

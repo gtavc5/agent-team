@@ -131,10 +131,17 @@ export class ProjectReporting {
 
   // A dialog can change the question flag without changing overall waiting.
   showAwaiting(w: Workspace, refresh = false): void {
-    const waiting = this.awaitsUser(w);
-    if (!refresh && waiting === w.projectedAwaitsUser) return;
-    if (waiting && !w.projectedAwaitsUser) w.unseen++;
-    w.projectedAwaitsUser = waiting;
+    const next = this.attentionState(w);
+    const prev = w.projectedAttention;
+    if (
+      !refresh &&
+      next.pendingDecision === prev.pendingDecision &&
+      next.needsReview === prev.needsReview
+    )
+      return;
+    if (!prev.pendingDecision && (next.pendingDecision || (next.needsReview && !prev.needsReview)))
+      w.unseen++;
+    w.projectedAttention = next;
     this.deps.host.persistWorkspace(w);
     this.deps.host.workspaceChanged(w);
   }
@@ -145,12 +152,18 @@ export class ProjectReporting {
     for (const w of this.deps.host.workspaces()) this.showAwaiting(w);
   }
 
-  awaitsUser(w: Workspace): boolean {
+  attentionState(w: Workspace) {
     const link = w.projectLink;
-    return (
-      w.hasPendingDialogs ||
-      (!!link && !this.deps.store.get(link.projectId)?.archivedAt && awaitsUser(w))
-    );
+    return {
+      pendingDecision: w.hasPendingDialogs,
+      needsReview:
+        !!link && !this.deps.store.get(link.projectId)?.archivedAt && workerNeedsReview(w),
+    };
+  }
+
+  awaitsUser(w: Workspace): boolean {
+    const { pendingDecision, needsReview } = this.attentionState(w);
+    return pendingDecision || needsReview;
   }
 
   // After a restart: workers that still owe their lead a word (a turn the
@@ -614,8 +627,7 @@ export class ProjectReporting {
 // the task or on what the user wrote since, ended without calling finish_task
 // and was not superseded by a later successful finish_task in the workspace.
 // Not what it answered the lead later, nor a turn that failed or was cut off.
-export function awaitsUser(w: Workspace): boolean {
-  if (w.hasPendingDialogs) return true;
+function workerNeedsReview(w: Workspace): boolean {
   const link = w.projectLink;
   if (link?.role !== "worker" || link.unreported) return false;
   if (w.isArchived || !w.messagesLoaded || !w.isQuiet) return false;
@@ -631,6 +643,10 @@ export function awaitsUser(w: Workspace): boolean {
     if (lastFinish >= 0 && messages.indexOf(last) <= lastFinish) return false;
     return !replies.some(finishedTask);
   });
+}
+
+export function awaitsUser(w: Workspace): boolean {
+  return w.hasPendingDialogs || workerNeedsReview(w);
 }
 
 function lastFinishIndex(messages: Message[]): number {

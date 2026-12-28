@@ -1314,6 +1314,24 @@ describe("a worker that goes idle without reporting", () => {
     expect(awaitsUser(afterFollowUp)).toBe(true);
   });
 
+  it("counts a fresh decision over a pending review only once", async () => {
+    const { w, manager, session, say, endTurn } = await started();
+    say("Done — thoughts?");
+    endTurn(w);
+    expect(manager.attentionState(w)).toEqual({ pendingDecision: false, needsReview: true });
+    const before = w.unseen;
+    session(w).emit("ui_dialog_request", {
+      processGeneration: 1,
+      requestId: "decision",
+      method: "confirm",
+      title: "Continue?",
+    });
+    manager.showAwaiting(w, true);
+    manager.showAwaiting(w, true);
+    expect(manager.attentionState(w)).toEqual({ pendingDecision: true, needsReview: true });
+    expect(w.unseen).toBe(before + 1);
+  });
+
   it("leaves to the user across a restart what they took over", async () => {
     const { w, say, told, endTurn, askNext, restart, recheckAndSettle } = await started();
     await askNext("which commit?");

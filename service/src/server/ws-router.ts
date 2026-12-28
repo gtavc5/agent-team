@@ -400,31 +400,39 @@ export class WsMessageRouter {
         const { workspaceId, agentId, processGeneration, requestId, value, confirmed, cancelled } =
           msg;
         const identity = { workspaceId, agentId, processGeneration, requestId };
-        const result = anyWorkspace?.respondToUiDialog(agentId, processGeneration, requestId, {
+        const result = anyWorkspace?.respondToUiDialog(
+          agentId,
+          processGeneration,
           requestId,
-          answers: msg.answers,
-          value,
-          confirmed,
-          cancelled: cancelled === true,
-        });
+          {
+            requestId,
+            answers: msg.answers,
+            value,
+            confirmed,
+            cancelled: cancelled === true,
+          },
+          "user",
+        );
         void Promise.resolve(result ?? "not_found")
           .then((outcome) => {
-            if (outcome === "invalid")
+            if (outcome === "forbidden")
+              return rejectDialog("Only the user can answer this question.");
+            if (outcome === "invalid") return rejectDialog("Check your answer and try again.");
+            if (outcome === "expired")
               wsHub.sendJson(ws, {
                 type: "ui_dialog_rejected",
                 ...identity,
-                reason: "Check your answer and try again.",
+                expired: true,
+                reason: "This request expired before your answer arrived.",
               });
-            if (outcome === "not_found")
-              wsHub.sendJson(ws, { type: "ui_dialog_resolved", ...identity });
+            else if (outcome === "not_found")
+              wsHub.sendJson(ws, {
+                type: "ui_dialog_resolved",
+                ...identity,
+                reason: "not_found",
+              });
           })
-          .catch((error) =>
-            wsHub.sendJson(ws, {
-              type: "ui_dialog_rejected",
-              ...identity,
-              reason: errorMessage(error),
-            }),
-          );
+          .catch((error) => rejectDialog(errorMessage(error)));
         return;
       }
 

@@ -219,6 +219,8 @@ function sameAgentsPanelSessions(a: Workspace[], b: Workspace[]): boolean {
           w.git === other.git &&
           w.pr === other.pr &&
           w.projectLink === other.projectLink &&
+          w.pendingDecision === other.pendingDecision &&
+          w.needsReview === other.needsReview &&
           w.lastMessageAt === other.lastMessageAt &&
           w.createdAt === other.createdAt &&
           (w.agents === other.agents ||
@@ -276,8 +278,15 @@ function AgentPopover({
     (s) => agentsPanelSessions(activeWsId, s.workspaces, project),
     sameAgentsPanelSessions,
   );
-  const { models, codexAuth } = useServerSelector(
-    (s) => ({ models: s.models, codexAuth: s.codexAuth }),
+  const client = useServerClient();
+  const { models, codexAuth, pendingDialogs, expiredDialogs, asides } = useServerSelector(
+    (s) => ({
+      models: s.models,
+      codexAuth: s.codexAuth,
+      pendingDialogs: s.pendingDialogs,
+      expiredDialogs: s.expiredDialogs,
+      asides: s.asides,
+    }),
     shallowEqual,
   );
   const detail = !overview && sessions.length === 1 ? sessions[0] : undefined;
@@ -344,6 +353,10 @@ function AgentPopover({
             onOpenCodexSetup,
             actions,
             overview,
+            asides,
+            pendingDialogs,
+            expiredDialogs,
+            onDismissExpiredDialog: client.dismissExpiredDialog,
           }}
           loading={<PanelFallback subject="agents" />}
           error={(retry) => <PanelFallback subject="agents" failed retry={retry} />}

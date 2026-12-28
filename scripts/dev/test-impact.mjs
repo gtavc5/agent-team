@@ -160,7 +160,7 @@ const owners = {
   sidebar: /^(sidebar-|quota|oauth-quota|gemini-|pwa|debugSnapshot)/,
   archive: /^(history|server-history|workspace-backup|summary)/,
   workspace:
-    /^(workspace-(?!backup)|server$|state|ws-router|client-store|recovery-|context-clear|lifecycle-|task|session-tasks|schedule|app$|components|dialog-|lazy-|ui$|agents-|add-agent|panel-actions|worker-report|network-)/,
+    /^(workspace-(?!backup)|server$|state|ws-router|client-store|recovery-|context-clear|lifecycle-|task|session-tasks|schedule|app$|components|dialog-|questions$|lazy-|ui$|agents-|add-agent|panel-actions|worker-report|network-)/,
   composer: /^(composer-|ime|attachment-)/,
   voice: /^voice/,
   selection: /^(multi-select|copy)/,

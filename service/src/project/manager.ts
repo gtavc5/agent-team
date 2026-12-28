@@ -717,6 +717,10 @@ export class ProjectManager {
     this.reporting.showAllAwaiting();
   }
 
+  attentionState(w: Workspace) {
+    return this.reporting.attentionState(w);
+  }
+
   awaitsUser(w: Workspace): boolean {
     return this.reporting.awaitsUser(w);
   }

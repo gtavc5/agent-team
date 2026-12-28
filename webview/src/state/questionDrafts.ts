@@ -1,4 +1,8 @@
-import { allowsOtherOption, type QuestionAnswer } from "../../../shared/questions";
+import {
+  allowsOtherOption,
+  type QuestionAnswer,
+  type QuestionItem,
+} from "../../../shared/questions";
 import type { UiDialogRequest } from "../../../shared/ui-dialog";
 import type { UiDialogIdentity } from "../../../shared/workspace-types";
 import { uiDialogKey } from "./uiDialogs";
@@ -44,8 +48,41 @@ export function clearQuestionDraft(dialog: UiDialogIdentity) {
     /* storage unavailable */
   }
 }
-export function reconcileQuestionDrafts(dialogs: UiDialogRequest[]) {
-  const live = new Set(dialogs.map(key));
+export function hasQuestionDraftContent(draft: readonly QuestionAnswer[] | undefined): boolean {
+  return Boolean(
+    draft?.some(
+      (a) => a.selected.length > 0 || (a.other !== undefined && a.other.trim().length > 0),
+    ),
+  );
+}
+export function formatQuestionDraft(
+  questions: readonly QuestionItem[] | undefined,
+  draft: readonly QuestionAnswer[] | undefined,
+): string {
+  if (!draft?.length) return "";
+  return draft
+    .map((answer) => {
+      const prompt = questions?.find((q) => q.id === answer.id)?.question ?? answer.id;
+      const parts = [...answer.selected];
+      if (answer.other?.trim()) parts.push(answer.other);
+      if (!parts.length) return "";
+      return `${prompt}: ${parts.join(", ")}`;
+    })
+    .filter(Boolean)
+    .join("\n");
+}
+export function expiredDraftText(
+  questions: readonly QuestionItem[] | undefined,
+  draft: readonly QuestionAnswer[] | undefined,
+  textDraft: string | undefined,
+): string {
+  return formatQuestionDraft(questions, draft) || (textDraft?.trim() ? textDraft : "");
+}
+export function reconcileQuestionDrafts(
+  dialogs: UiDialogRequest[],
+  preserved: readonly UiDialogIdentity[] = [],
+) {
+  const live = new Set([...dialogs, ...preserved].map(key));
   try {
     for (const k of Object.keys(sessionStorage))
       if (k.startsWith(prefix) && !live.has(k)) sessionStorage.removeItem(k);

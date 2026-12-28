@@ -1,10 +1,15 @@
 import { expect, it, onTestFinished, vi } from "vitest";
 import type WebSocket from "ws";
-import { MAX_ADMITTED_REQUEST_IDS, parseClientWsMessage } from "../../../shared/ws-protocol";
+import {
+  isServerWsMessage,
+  MAX_ADMITTED_REQUEST_IDS,
+  parseClientWsMessage,
+} from "../../../shared/ws-protocol";
 import { newMessageFrame } from "../../src/server/transcript-wire";
 import { WorkspaceHub, type WorkspaceHubDeps } from "../../src/server/workspace-hub";
 import { WorkspaceRegistry } from "../../src/server/workspace-registry";
 import { WsMessageRouter, type WsRouterDeps } from "../../src/server/ws-router";
+import { QuestionDialogs } from "../../src/session/questions";
 import { RunGate } from "../../src/storage/run-gate";
 import { makeUserMessage } from "../../src/workspace/dispatcher";
 import { closeHistory, loadAll, saveIndex, saveWorkspace } from "../../src/workspace/state";
@@ -12,6 +17,72 @@ import { Workspace } from "../../src/workspace/workspace";
 import { FakeHost } from "./fakes";
 import { testDirectory } from "./helpers/temp-directory";
 import { createWorkspace } from "./helpers/workspace-fixture";
+import { setupProjects } from "./projectHarness";
+
+it.each(["root", "aside"] as const)(
+  "returns late and missing receipts for standalone Chat %s questions",
+  async (kind) => {
+    const h = setupProjects();
+    const registry = new WorkspaceRegistry();
+    const chat = new Workspace("chat", "Chat", "repo", "local", h.root, h.registry);
+    h.workspaces.set(chat.id, chat);
+    registry.add(chat);
+    const ws =
+      kind === "root" ? chat : new Workspace("aside", "Aside", "repo", "local", h.root, h.registry);
+    if (kind === "aside") {
+      ws.aside = {
+        parentWorkspaceId: chat.id,
+        anchorMessageId: "m",
+        anchor: { messageId: "m", author: "A", content: "Hi" },
+        advisors: {},
+      };
+      registry.add(ws);
+    }
+    h.host.addAgent(ws, "Assistant", "gpt-5.4", "a", "#333");
+    const agent = ws.resolveAgent()!.info;
+    const owner = { workspaceId: ws.id, agentId: agent.id, processGeneration: 1 };
+    const session = h.session(ws);
+    const dialogs = new QuestionDialogs(
+      () => owner,
+      (event, dialog, reason) => session.emit(event, dialog, reason),
+      () => 0,
+    );
+    Object.assign(session, { respondToUiDialog: dialogs.respond.bind(dialogs) });
+    const questions = [{ id: "q", question: "Where?", options: [] }];
+    const signal = new AbortController().signal;
+    // Read-only Asides accept session UI requests but never gain a write tool.
+    const result =
+      kind === "root"
+        ? session.projectTool("ask_questions").handler({ questions }, signal, undefined, dialogs)
+        : dialogs.ask(questions, signal);
+    const { requestId } = dialogs.requests[0];
+    const identity = { ...owner, requestId };
+    const sent: unknown[] = [];
+    const router = new WsMessageRouter({
+      registry,
+      workspaceHub: { isProjectSealed: () => false },
+      dispatchAllowed: () => true,
+      wsHub: { sendJson: (_ws: WebSocket, frame: unknown) => sent.push(frame) },
+    } as unknown as WsRouterDeps);
+    const answer = { requestId, answers: [{ id: "q", selected: [], other: "Here" }] };
+    expect(ws.respondToUiDialog(agent.id, 1, requestId, answer, "lead")).toBe("forbidden");
+    const send = () =>
+      router.handleMessage({} as WebSocket, {
+        type: "ui_dialog_response",
+        ...identity,
+        answers: answer.answers,
+      });
+    send();
+    expect(JSON.parse(await result)).toMatchObject({ status: "timed_out" });
+    send();
+    await Promise.resolve();
+    expect(sent).toMatchObject([
+      { type: "ui_dialog_rejected", ...identity, expired: true },
+      { type: "ui_dialog_resolved", ...identity, reason: "not_found" },
+    ]);
+    expect(sent.every(isServerWsMessage)).toBe(true);
+  },
+);
 
 it("requires an explicit archive purge scope", () => {
   const type = "purge_archived";
@@ -76,7 +147,12 @@ function sends() {
     quotaService: { state: () => null },
     globalFast: { current: () => null },
     hostRegistry,
-    projects: () => ({ list: () => [], issueSets: () => ({}), awaitsUser: () => false }),
+    projects: () => ({
+      list: () => [],
+      issueSets: () => ({}),
+      awaitsUser: () => false,
+      attentionState: () => ({ pendingDecision: false, needsReview: false }),
+    }),
     schedules: { list: () => [] },
   } as unknown as WorkspaceHubDeps);
   const fetchImages = vi.fn(async () => {});

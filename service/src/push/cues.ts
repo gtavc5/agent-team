@@ -8,9 +8,10 @@ import type { PushNotice } from "./store";
 // transition (or the last worker settling) may release it.
 export class PushCues {
   private notified = new WeakSet<TurnInput>();
+  private notifiedMessages = new WeakSet<Message>();
   private pending = new WeakMap<
     Workspace,
-    { agentId: string; turn: TurnInput; ids: string[]; body: string }
+    { agentId: string; turn: TurnInput; reply: Message; ids: string[]; body: string }
   >();
   private failedOutages = new WeakSet<NonNullable<Workspace["leadOutage"]>>();
 
@@ -66,18 +67,34 @@ export class PushCues {
     const msg = w.findMessage(input.id);
     if (msg?.kind !== "user" || msg.localCommand || (msg.from && msg.from.role !== "worker"))
       return;
-    this.conclusion(w, agentId, reply, !msg.from, [msg.id]);
+    this.conclusion(w, agentId, reply, !msg.from, [msg.id], input);
   }
 
-  conclusion(w: Workspace, agentId: string, reply: Message, direct: boolean, ids: string[]) {
-    const turn = w.agentInput(agentId);
-    if (!turn || turn.stopped || !this.active(w) || this.notified.has(turn)) return;
+  conclusion(
+    w: Workspace,
+    agentId: string,
+    reply: Message,
+    direct: boolean,
+    ids: string[],
+    turn = w.agentInput(agentId),
+  ) {
+    if (
+      !turn ||
+      turn.stopped ||
+      !this.active(w) ||
+      w.agentInput(agentId) !== turn ||
+      !turn.replies.includes(reply.id) ||
+      this.notified.has(turn) ||
+      this.notifiedMessages.has(reply)
+    )
+      return;
     const text = conclusionText(reply);
     this.pending.delete(w);
     if (!text) return;
     this.pending.set(w, {
       agentId,
       turn,
+      reply,
       ids: direct ? [] : ids,
       body: replyPreview(text),
     });
@@ -86,12 +103,13 @@ export class PushCues {
   flush(w: Workspace) {
     const pending = this.pending.get(w);
     if (!pending) return;
-    const { agentId, turn, ids, body } = pending;
+    const { agentId, turn, reply, ids, body } = pending;
     if (
       !this.active(w) ||
       w.agentInput(agentId) !== turn ||
       turn.stopped ||
-      this.notified.has(turn)
+      this.notified.has(turn) ||
+      this.notifiedMessages.has(reply)
     ) {
       this.pending.delete(w);
       return;
@@ -102,6 +120,7 @@ export class PushCues {
     this.pending.delete(w);
     if (state === "ready") {
       this.notified.add(turn);
+      this.notifiedMessages.add(reply);
       this.send(w, agentId, "reply", body);
     }
   }

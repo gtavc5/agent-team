@@ -6,6 +6,8 @@ import {
   type CommandInfo,
   type CommandsByAgent,
   type DialogClientState,
+  type ExpiredDialogNotice,
+  type QuestionAnswer,
   type HostInfo,
   type IssueModules,
   type ModelOption,
@@ -30,6 +32,10 @@ import type {
 import { emptyUi, receiveUi, withoutOwner, type LiveNotice, type LiveUi } from "./extensionUi";
 import { applyStreamBatch, mergeLatestPage, withoutLiveTiming, type PendingEvent } from "./stream";
 import { retainInactiveTranscripts } from "./transcriptRetention";
+import { hasQuestionDraftContent } from "./questionDrafts";
+import { uiDialogKey } from "./uiDialogs";
+
+const MAX_EXPIRED_DIALOGS = 5;
 
 // Hidden tabs get no animation frames; stream events still need applying.
 export const HIDDEN_FLUSH_MS = 1_000;
@@ -73,6 +79,7 @@ export interface ClientState {
   dirSuggestions: { prefix: string; dirs: string[] };
   extensionUi: LiveUi;
   pendingDialogs: UiDialogRequest[];
+  expiredDialogs: ExpiredDialogNotice[];
   pendingSteers: ReadonlySet<string>;
 }
 
@@ -110,7 +117,8 @@ export interface ClientStoreOptions {
   retainInactive?: boolean;
   scheduler?: FlushScheduler;
   now?: () => number;
-  onReconcileQuestionDrafts?: (dialogs: WireDialog[]) => void;
+  onReconcileQuestionDrafts?: (dialogs: WireDialog[], preserved: UiDialogIdentity[]) => void;
+  onLoadQuestionDraft?: (dialog: WireDialog) => QuestionAnswer[];
   onClearQuestionDraft?: (dialog: UiDialogIdentity) => void;
 }
 
@@ -131,12 +139,14 @@ function reconcileDialogs(
   return snapshot.map((dialog) => {
     const previous = pending.find((item) => sameDialog(item, dialog));
     if (!previous) return dialog;
-    const { answeredEpoch, draft, rejection } = previous;
+    const { answeredEpoch, draft, rejection, expired } = previous;
     const next = {
       ...dialog,
       draft,
       rejection,
+      expired,
       answeredEpoch: epoch === undefined || epoch === answeredEpoch ? answeredEpoch : undefined,
+      cancelling: previous.cancelling,
     };
     return keepRecord(previous, next);
   });
@@ -304,6 +314,7 @@ export class ClientStore {
     dirSuggestions: { prefix: "", dirs: [] },
     extensionUi: emptyUi,
     pendingDialogs: [],
+    expiredDialogs: [],
     pendingSteers: new Set(),
   };
   private readonly listeners = new Set<() => void>();
@@ -585,6 +596,57 @@ export class ClientStore {
     this.commit(this.retainBoth(nextWorkspaces, asides));
   }
 
+  dismissExpiredDialog(key: string): void {
+    const { expiredDialogs } = this.state;
+    const entry = expiredDialogs.find((e) => e.key === key);
+    if (!entry) return;
+    this.options.onClearQuestionDraft?.(entry.identity);
+    this.commit({ expiredDialogs: expiredDialogs.filter((e) => e !== entry) });
+  }
+
+  // A refreshed snapshot may be the first evidence that an expired request has closed.
+  private closedDrafts(live: readonly UiDialogIdentity[]) {
+    let expired = this.state.expiredDialogs;
+    for (const d of this.state.pendingDialogs) {
+      if ((d.expired || d.expiresAt <= this.now()) && !live.some((item) => sameDialog(d, item)))
+        expired = this.preserveDraft(
+          d,
+          d.rejection ?? "This request is no longer active.",
+          expired,
+        );
+    }
+    return expired;
+  }
+
+  private preserveDraft(
+    dialog: UiDialogRequest,
+    reason: string,
+    expiredDialogs = this.state.expiredDialogs,
+  ) {
+    const { workspaceId, agentId, processGeneration, requestId, title, questions } = dialog;
+    const identity = { workspaceId, agentId, processGeneration, requestId };
+    const key = uiDialogKey(identity);
+    const draft = questions && this.options.onLoadQuestionDraft?.(dialog);
+    const textDraft = dialog.draft;
+    if (
+      !hasQuestionDraftContent(draft) &&
+      !textDraft?.trim() &&
+      (dialog.answeredEpoch === undefined || dialog.cancelling)
+    ) {
+      this.options.onClearQuestionDraft?.(identity);
+      return expiredDialogs;
+    }
+    const next = [
+      ...expiredDialogs,
+      { key, identity, workspaceId, title, questions, draft, textDraft, reason },
+    ];
+    if (next.length > MAX_EXPIRED_DIALOGS) {
+      const evicted = next.shift()!;
+      this.options.onClearQuestionDraft?.(evicted.identity);
+    }
+    return next;
+  }
+
   updateDialog(identity: UiDialogIdentity, patch: DialogClientState): void {
     const { pendingDialogs } = this.state;
     this.commit({
@@ -780,21 +842,45 @@ export class ClientStore {
         break;
       }
 
-      case "ui_dialog_rejected":
-        this.updateDialog(msg, { answeredEpoch: undefined, rejection: String(msg.reason) });
+      case "ui_dialog_rejected": {
+        this.updateDialog(msg, {
+          answeredEpoch: undefined,
+          cancelling: undefined,
+          rejection: msg.reason,
+          expired: msg.expired,
+        });
+        // A synchronous timeout broadcast can precede the sender's rejection.
+        if (msg.expired && this.state.expiredDialogs.some((e) => sameDialog(e.identity, msg))) {
+          this.commit({
+            expiredDialogs: this.state.expiredDialogs.map((e) =>
+              sameDialog(e.identity, msg) ? { ...e, reason: msg.reason } : e,
+            ),
+          });
+        }
         break;
+      }
 
       case "ui_dialog_resolved": {
-        // Current servers replay the request; accepting the identity fields
-        // directly also makes resolution tolerant of older broadcasts.
-        const dialog: UiDialogIdentity = msg.dialog ?? msg;
-        this.options.onClearQuestionDraft?.(dialog);
+        const identity = msg.dialog ?? msg;
         const { pendingDialogs } = this.state;
+        const dialog = pendingDialogs.find((d) => sameDialog(d, identity));
+        const { reason } = msg;
+        let expiredDialogs = this.state.expiredDialogs;
+        if (!reason || reason === "answered" || reason === "cancelled") {
+          this.options.onClearQuestionDraft?.(identity);
+        } else if (dialog) {
+          expiredDialogs = this.preserveDraft(
+            dialog,
+            reason === "timed_out"
+              ? "This request timed out."
+              : reason === "stopped"
+                ? "The turn stopped."
+                : (dialog.rejection ?? "This request is no longer active."),
+          );
+        }
         this.commit({
-          pendingDialogs: keepList(
-            pendingDialogs,
-            pendingDialogs.filter((d) => !sameDialog(d, dialog)),
-          ),
+          pendingDialogs: dialog ? pendingDialogs.filter((d) => d !== dialog) : pendingDialogs,
+          expiredDialogs,
         });
         break;
       }
@@ -1112,7 +1198,11 @@ export class ClientStore {
     const asides = merge(incomingAsides, previousAsides);
     const { config } = msg;
     const dialogs = msg.pendingDialogs ?? [];
-    this.options.onReconcileQuestionDrafts?.(dialogs);
+    const expiredDialogs = this.closedDrafts(dialogs);
+    this.options.onReconcileQuestionDrafts?.(
+      dialogs,
+      expiredDialogs.map((e) => e.identity),
+    );
     this.commit({
       ...this.retainBoth(keepList(previous, workspaces), keepList(previousAsides, asides)),
       workspaceIds: keepSet(
@@ -1133,6 +1223,7 @@ export class ClientStore {
         notices: [],
       },
       pendingDialogs: keepList(pendingDialogs, reconcileDialogs(pendingDialogs, dialogs, epoch)),
+      expiredDialogs,
       hosts: msg.hosts || hosts,
       projects: msg.projects ?? [],
       uiPrefs: msg.uiPrefs,
@@ -1209,7 +1300,10 @@ export class ClientStore {
 
     const patch: Partial<ClientState> = {};
     if (nextExtensionUi !== this.state.extensionUi) patch.extensionUi = nextExtensionUi;
-    if (nextDialogs !== this.state.pendingDialogs) patch.pendingDialogs = nextDialogs;
+    if (nextDialogs !== this.state.pendingDialogs) {
+      patch.pendingDialogs = nextDialogs;
+      patch.expiredDialogs = this.closedDrafts(nextDialogs);
+    }
 
     const frameById = new Map<string, WorkspaceMessagesFrame>();
     for (const frame of allFrames) {

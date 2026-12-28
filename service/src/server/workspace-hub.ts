@@ -96,7 +96,11 @@ export class WorkspaceHub {
     const info = w.getInfo(false);
     if (w.aside) return info;
     info.schedules = this.deps.schedules.list(w.id);
-    return this.deps.projects().awaitsUser(w) ? { ...info, awaitsUser: true } : info;
+    const { pendingDecision, needsReview } = this.deps.projects().attentionState(w);
+    if (pendingDecision || needsReview) info.awaitsUser = true;
+    if (pendingDecision) info.pendingDecision = true;
+    if (needsReview) info.needsReview = true;
+    return info;
   }
 
   initPayload(buildId: string, telemetryEnabled: boolean): InitFrame {
@@ -999,7 +1003,11 @@ export class WorkspaceHub {
         return;
       }
       case "ui_dialog_resolved": {
-        this.deps.wsHub.broadcastUI({ type: "ui_dialog_resolved", ...event.dialog });
+        this.deps.wsHub.broadcastUI({
+          type: "ui_dialog_resolved",
+          ...event.dialog,
+          reason: event.reason,
+        });
         // Disposal clears the agent roster after the final shutdown flush.
         if (this.deps.isClosing()) return;
         const w = this.deps.registry.root(event.dialog.workspaceId);

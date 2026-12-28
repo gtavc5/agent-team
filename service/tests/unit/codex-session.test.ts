@@ -729,7 +729,7 @@ describe("codex sessions through the workspace", () => {
       }
       ws.on((event) => {
         if (event.type === "ui_dialog_request") requested.push(event.dialog);
-        else if (event.type === "ui_dialog_resolved") resolved.push(event.dialog);
+        else if (event.type === "ui_dialog_resolved") resolved.push(event);
       });
       const session = ws.agents.get(agent.id)!.session;
       session.setPanelTools?.(questionOnlyToolset());
@@ -746,7 +746,28 @@ describe("codex sessions through the workspace", () => {
       ).toBe("accepted");
       const res = (await call) as { contentItems: { text: string }[] };
       expect(JSON.parse(res.contentItems[0].text)).toEqual({ status: "answered", answers });
-      expect(resolved).toEqual([{ workspaceId, agentId, processGeneration, requestId }]);
+      expect(resolved).toEqual([
+        {
+          type: "ui_dialog_resolved",
+          reason: "answered",
+          dialog: { workspaceId, agentId, processGeneration, requestId },
+        },
+      ]);
+      const late = toolCall("ask_questions", { questions });
+      const next = requested[1];
+      const now = vi.spyOn(Date, "now").mockReturnValue(next.expiresAt);
+      try {
+        expect(
+          await ws.respondToUiDialog(agentId, processGeneration, next.requestId, {
+            requestId: next.requestId,
+            answers,
+          }),
+        ).toBe("expired");
+      } finally {
+        now.mockRestore();
+      }
+      await late;
+      expect(resolved[1]).toMatchObject({ reason: "timed_out" });
       expect(ws.getPendingDialogs()).toEqual([]);
       session.emit("ui_dialog_request", { ...dialog, workspaceId: "", agentId: "" });
       expect(requested.at(-1)).toEqual(dialog);

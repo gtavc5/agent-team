@@ -623,11 +623,16 @@ describe("server project boundaries", () => {
     const update = () =>
       workspaceUpdates(frames, "ws-lead").find((workspace) => workspace.awaitsUser);
     await until(() => Boolean(update()), "live lead wait");
-    expect(update()).toMatchObject({ unread: 1, awaitsUser: true, hasPendingQuestions: false });
+    expect(update()).toMatchObject({
+      unread: 1,
+      awaitsUser: true,
+      pendingDecision: true,
+      hasPendingQuestions: false,
+    });
     expect(push).not.toHaveBeenCalled();
     const dialogs = new QuestionDialogs(
       () => ({ workspaceId: "ws-lead", agentId: "a-lead", processGeneration: 1 }),
-      (event, dialog) => sessionsByAgent.get("a-lead")!.emit(event, dialog),
+      (event, dialog, reason) => sessionsByAgent.get("a-lead")!.emit(event, dialog, reason),
     );
     const question = dialogs.ask(
       [{ id: "branch", question: "使用哪个分支？", options: [] }],
@@ -640,7 +645,10 @@ describe("server project boundaries", () => {
     expect(push.mock.calls.flat()).toEqual([
       { trigger: "yourTurn", title: "demo / Lead", wsId: "ws-lead", body: "使用哪个分支？" },
     ]);
-    expect(await reconnectSnapshot(port, "ws-lead")).toMatchObject({ hasPendingQuestions: true });
+    expect(await reconnectSnapshot(port, "ws-lead")).toMatchObject({
+      pendingDecision: true,
+      hasPendingQuestions: true,
+    });
     const updatesBeforeResolve = workspaceUpdates(frames, "ws-lead").length;
     dialogs.stop();
     await question;
@@ -650,6 +658,7 @@ describe("server project boundaries", () => {
         workspaceUpdates(frames, "ws-lead").length > updatesBeforeResolve,
       "resolved",
     );
+    expect(framesOfType(frames, "ui_dialog_resolved").at(-1)).toMatchObject({ reason: "stopped" });
     expect(workspaceUpdates(frames, "ws-lead").at(-1)).toMatchObject({
       unread: 1,
       awaitsUser: true,

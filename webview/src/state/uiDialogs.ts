@@ -20,7 +20,7 @@ export function selectUiDialogs(
   asides: readonly Workspace[] = [],
 ) {
   let currentDialog: UiDialogRequest | undefined;
-  let otherDialog: UiDialogRequest | undefined;
+  const otherDialogs: UiDialogRequest[] = [];
   const otherWorkspaces = new Set<string>();
   for (const dialog of dialogs) {
     const sessionId = dialogSessionId(dialog.workspaceId, asides);
@@ -28,8 +28,9 @@ export function selectUiDialogs(
       if (!currentDialog || compareUiDialogs(dialog, currentDialog) < 0) currentDialog = dialog;
     } else {
       otherWorkspaces.add(sessionId);
-      if (!otherDialog || compareUiDialogs(dialog, otherDialog) < 0) otherDialog = dialog;
+      otherDialogs.push(dialog);
     }
   }
-  return { currentDialog, otherDialog, otherDialogCount: otherWorkspaces.size };
+  otherDialogs.sort(compareUiDialogs);
+  return { currentDialog, otherDialogs, otherDialogCount: otherWorkspaces.size };
 }

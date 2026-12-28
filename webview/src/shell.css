@@ -451,6 +451,21 @@ body[data-motion-off] {
   background: var(--warning);
   animation: var(--motion-animation, pulse) 1.5s infinite;
 }
+.pr-checks-unknown {
+  flex-shrink: 0;
+  font-size: var(--fs-tag);
+  line-height: 14px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.pr-card-compact {
+  max-width: 100%;
+  flex-shrink: 0;
+  padding: 0 6px;
+  gap: 4px;
+  font-size: var(--fs-tag);
+  line-height: 18px;
+}
 .pr-number {
   font-weight: 600;
   white-space: nowrap;
