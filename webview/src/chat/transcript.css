@@ -1,6 +1,6 @@
 :root {
   --chat-gutter-x: 20px;
-  --chat-avatar-size: 42px;
+  --chat-avatar-size: 36px;
   --chat-gutter-gap: 12px;
 }
 .agent-avatar {
@@ -208,7 +208,7 @@
 /* Narrow containers (phones & split desktop) switch to top avatar row + full-width body. */
 @container transcript (max-width: 560px) {
   .message:has(> .message-gutter) {
-    --chat-avatar-size: 36px;
+    --chat-avatar-size: 32px;
     --chat-gutter-gap: 10px;
     & > .message-body {
       grid-column: 1 / -1;

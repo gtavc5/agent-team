@@ -272,8 +272,8 @@ it("renders circular upgraded avatars without clipping or overflow across deskto
   socketReceiver(sock).historyPage(lead.id, history, { hasMore: false });
   await settleAnimations();
 
-  expectCircularAvatar(get("#msg-m1 .message-gutter .agent-avatar"), 42);
-  expectCircularAvatar(get("#msg-m2 .message-gutter .agent-avatar"), 42);
+  expectCircularAvatar(get("#msg-m1 .message-gutter .agent-avatar"), 36);
+  expectCircularAvatar(get("#msg-m2 .message-gutter .agent-avatar"), 36);
   expectNoHorizontalOverflow(get(".messages"));
 
   const chipAvatars = [
@@ -338,8 +338,8 @@ it("renders circular upgraded avatars without clipping or overflow across deskto
   // Mobile dark (375x812) & ultra-narrow light (320x640, <= 360px compact target selector)
   await themedViewport(375, 812, "dark");
   await settleAnimations();
-  expectCircularAvatar(get("#msg-m1 .message-gutter .agent-avatar"), 36);
-  expectCircularAvatar(get("#msg-m2 .message-gutter .agent-avatar"), 36);
+  expectCircularAvatar(get("#msg-m1 .message-gutter .agent-avatar"), 32);
+  expectCircularAvatar(get("#msg-m2 .message-gutter .agent-avatar"), 32);
   expectCircularAvatar(get(".agents-chip-avatars > .agent-avatar"), 24);
   expectNoHorizontalOverflow(get(".messages"));
   expectNoHorizontalOverflow(document.documentElement);
@@ -347,7 +347,7 @@ it("renders circular upgraded avatars without clipping or overflow across deskto
 
   await themedViewport(320, 640, "light");
   await settleAnimations();
-  expectCircularAvatar(get("#msg-m2 .message-gutter .agent-avatar"), 36);
+  expectCircularAvatar(get("#msg-m2 .message-gutter .agent-avatar"), 32);
   expectNoHorizontalOverflow(get(".messages"));
   expectNoHorizontalOverflow(document.documentElement);
   const narrowTargetBtn = get(".target-select-btn");
