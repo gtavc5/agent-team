@@ -50,6 +50,9 @@ import { StopControl } from "./StopControl";
 import type { ComposerDraftStore, ComposerDraftTarget } from "./draftStore";
 import { useComposerDraftState } from "./useComposerDraft";
 
+import type { Activation } from "./CaptureTools";
+import type { TranscriptReader } from "../viewport/transcriptReader";
+
 let captureToolsPromise: Promise<typeof import("./CaptureTools")> | null = null;
 function loadCaptureTools() {
   return (captureToolsPromise ??= import("./CaptureTools"));
@@ -147,6 +150,7 @@ export interface ChatComposerProps {
   showJumpToLatest: boolean;
   onJumpToLatest: () => void;
   onJumpToMessage: (msgId: string) => void;
+  onJumpToMark?: TranscriptReader["jumpToMark"];
   onJumpToAside?: (target: AsideJumpTarget) => void;
   onOpenSchedule: (
     workspaceId: string,
@@ -182,6 +186,7 @@ export const ChatComposer = memo(function ChatComposer({
   onJumpToLatest,
   onJumpToMessage,
   onJumpToAside,
+  onJumpToMark,
   onOpenSchedule,
   dismissSuggestionsRef,
   toasts,
@@ -236,20 +241,20 @@ export const ChatComposer = memo(function ChatComposer({
     handleSend,
   } = draftStore;
 
-  const [activation, setActivation] = useState<{ kind: "pen" | "mic" | "box"; ws: string } | null>(
-    null,
-  );
+  const [activation, setActivation] = useState<Activation | null>(null);
   const [capturing, setCapturing] = useState(false);
   const [picking, setPicking] = useState(false);
   const draftKey = draftTarget?.key ?? workspace.id;
-  const canBoxFromOverlay = !projectSealed && !capturing;
+  const agents = isLiveAside && resolvedAside ? resolvedAside.agents : workspace.agents;
+  const hasAgents = isDraftAside || agents.length > 0;
+  const canBoxFromOverlay = !projectSealed && !capturing && hasAgents;
 
   useEffect(() => {
     if (!canBoxFromOverlay) return;
-    return subscribeBoxCapture(() => {
+    return subscribeBoxCapture((kind) => {
       void loadCaptureTools();
       blurActiveTextInput();
-      setActivation({ kind: "box", ws: draftKey });
+      setActivation({ kind, ws: draftKey });
     });
   }, [canBoxFromOverlay, draftKey]);
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
@@ -294,8 +299,6 @@ export const ChatComposer = memo(function ChatComposer({
   );
 
   const stopTargetWs = isLiveAside && resolvedAside ? resolvedAside : workspace;
-  const agents = isLiveAside && resolvedAside ? resolvedAside.agents : workspace.agents;
-  const hasAgents = isDraftAside ? true : agents.length > 0;
   const voiceDisabled = !hasAgents || projectSealed || sending || uploading;
   const startVoice = () => {
     blurActiveTextInput();
@@ -1068,7 +1071,7 @@ export const ChatComposer = memo(function ChatComposer({
                 annotations,
                 note,
                 draftTarget,
-                onJumpToAside,
+                onJumpToMark,
                 targetAgent,
                 hasDraftPicks,
                 canSend,
@@ -1086,7 +1089,7 @@ export const ChatComposer = memo(function ChatComposer({
             active={picking}
             count={annotations.length}
             disabled={projectSealed || capturing}
-            onPick={() => setActivation({ kind: "pen", ws: draftKey })}
+            onPick={() => setActivation({ kind: "toggle", ws: draftKey })}
             onAttach={
               hasAgents
                 ? () => {

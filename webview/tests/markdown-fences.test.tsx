@@ -89,9 +89,11 @@ it("installs CSP before any snippet and grants JS only to the selected source", 
   const md = "```HTML\n" + html + "\n```";
   const { container, getByRole, getByText, rerender } = render(<MdBlock>{md}</MdBlock>);
   const frame = () => container.querySelector("iframe")!;
-  expect(frame().getAttribute("sandbox")).toBe("");
+  expect(frame().getAttribute("sandbox")).toBe("allow-scripts");
   const doc = frame().getAttribute("srcdoc")!;
-  expect(doc.slice(0, doc.indexOf("<img"))).toContain("script-src 'none'");
+  expect(doc.slice(0, doc.indexOf("<img"))).toMatch(
+    /script-src 'nonce-([a-f0-9]{32})';.*<script nonce="\1"/,
+  );
   expect(doc).toContain("connect-src 'none'");
   expect(getByText(/External resources blocked/)).toBeTruthy();
   expect(selectionToMarkdown(container.innerHTML)).toBe(md);
@@ -99,10 +101,10 @@ it("installs CSP before any snippet and grants JS only to the selected source", 
   expect(frame().getAttribute("sandbox")).toBe("allow-scripts");
   expect(frame().getAttribute("srcdoc")).toContain("script-src 'unsafe-inline'");
   rerender(<MdBlock>{md.replace(">1<", ">2<")}</MdBlock>);
-  expect(frame().getAttribute("sandbox")).toBe("");
+  expect(frame().srcdoc).toContain("script-src 'nonce-");
   fireEvent.click(getByRole("button", { name: "Run JS" }));
   fireEvent.click(getByRole("button", { name: "JS On" }));
-  expect(frame().getAttribute("sandbox")).toBe("");
+  expect(frame().srcdoc).toContain("script-src 'nonce-");
   fireEvent.click(getByRole("button", { name: "Source" }));
   expect(frame()).toBeNull();
   expect(container.querySelector("pre")?.textContent).toBe(html.replace(">1<", ">2<") + "\n");

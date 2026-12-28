@@ -1,6 +1,14 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, fireEvent } from "@testing-library/react";
+import { act, render, fireEvent, within } from "@testing-library/react";
 import { imageDownloadLink } from "../src/ui/downloadUrl";
+import { StepTimeline } from "../src/chat/StepTimeline";
+import { NestedTraceContext } from "../src/chat/TimelineCards";
+import {
+  attachTranscriptTailSlack,
+  hasTranscriptTailSlack,
+} from "../src/viewport/transcriptTailSlack";
+import { scrollFollowsTail } from "../src/viewport/readingAnchor";
+import { isAtBottom } from "../src/viewport/viewportHeal";
 import { MessageItem, EventItem, BannerItem } from "../src/chat/messages";
 import { ConfirmDialog } from "../src/workspace/dialogs";
 import type { Message, StreamEvent } from "../src/domain/client";
@@ -678,4 +686,201 @@ it.each([
   const url = new URL(link.href, document.baseURI);
   expect(url.pathname).toBe("/uploads/shot.png");
   expect(Object.fromEntries(url.searchParams)).toEqual({ name, download: "1" });
+});
+
+describe("StepTimeline left-rail skip-to-end", () => {
+  const events: StreamEvent[] = [
+    ev("thinking", { content: "Checking layout." }),
+    ev("tool_use", { toolName: "Read", content: "**Read** `a.ts`" }),
+  ];
+
+  function mockRect(el: Element, top: number, bottom: number) {
+    vi.spyOn(el, "getBoundingClientRect").mockReturnValue({
+      top,
+      bottom,
+      left: 0,
+      right: 400,
+      width: 400,
+      height: bottom - top,
+      x: 0,
+      y: top,
+      toJSON: () => ({}),
+    });
+  }
+
+  function renderInScroller({
+    nested = false,
+    defaultOpen = true,
+  }: { nested?: boolean; defaultOpen?: boolean } = {}) {
+    const timeline = (
+      <StepTimeline blocks={[{ kind: "steps", events }]} defaultOpen={defaultOpen} />
+    );
+    return render(
+      <div className="messages">
+        {nested ? (
+          <NestedTraceContext.Provider value={true}>{timeline}</NestedTraceContext.Provider>
+        ) : (
+          timeline
+        )}
+      </div>,
+    );
+  }
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it("toggles cleanly from both .trace-header-toggle and .step-header without double-firing", () => {
+    const { container } = renderInScroller({ defaultOpen: false });
+    const toggle = container.querySelector<HTMLButtonElement>(
+      ".step-group > .trace-header-toggle",
+    )!;
+    const header = container.querySelector<HTMLElement>(".step-group > .step-header")!;
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    fireEvent.click(header);
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(header);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("shows the sticky skip button only on an outer open StepBox scrolled mid-trace", () => {
+    const observed = new Map<Element, () => void>();
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        private targets: Element[] = [];
+        constructor(private resized: () => void) {}
+        observe(target: Element) {
+          this.targets.push(target);
+          observed.set(target, this.resized);
+        }
+        disconnect() {
+          for (const target of this.targets) observed.delete(target);
+        }
+      },
+    );
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      cb(0);
+      return 1;
+    });
+    const { container, queryByRole } = renderInScroller();
+    const scroller = container.querySelector<HTMLElement>(".messages")!;
+    const header = container.querySelector<HTMLElement>(".step-header")!;
+    const footer = container.querySelector<HTMLElement>(".trace-collapse-footer")!;
+
+    // At top: header visible -> hidden.
+    mockRect(scroller, 0, 500);
+    mockRect(header, 10, 34);
+    mockRect(footer, 800, 828);
+    fireEvent.scroll(scroller);
+    expect(queryByRole("button", { name: "Jump to end of steps" })).toBeNull();
+
+    // Single-update jump from below viewport straight into the middle -> visible.
+    mockRect(header, 620, 644);
+    mockRect(footer, 1400, 1428);
+    fireEvent.scroll(scroller);
+    expect(queryByRole("button", { name: "Jump to end of steps" })).toBeNull();
+    mockRect(header, -100, -76);
+    mockRect(footer, 800, 828);
+    fireEvent.scroll(scroller);
+    expect(queryByRole("button", { name: "Jump to end of steps" })).not.toBeNull();
+
+    // Near tail: footer inside reading viewport -> hidden.
+    mockRect(footer, 460, 488);
+    fireEvent.scroll(scroller);
+    expect(queryByRole("button", { name: "Jump to end of steps" })).toBeNull();
+
+    // A tool fold can move the footer without changing its size or scrolling the host.
+    mockRect(footer, 800, 828);
+    act(() => observed.get(footer.closest(".chat-fold-body")!)?.());
+    expect(queryByRole("button", { name: "Jump to end of steps" })).not.toBeNull();
+
+    // Nested inside a subagent: never renders a competing guide rail or skip button.
+    const nested = renderInScroller({ nested: true });
+    const nestedScroller = nested.container.querySelector<HTMLElement>(".messages")!;
+    const nestedGroup = nested.container.querySelector<HTMLElement>(".step-group")!;
+    const nestedHeader = nested.container.querySelector<HTMLElement>(".step-header")!;
+    const nestedFooter = nested.container.querySelector<HTMLElement>(".trace-collapse-footer")!;
+    mockRect(nestedScroller, 0, 500);
+    mockRect(nestedHeader, -100, -76);
+    mockRect(nestedFooter, 800, 828);
+    fireEvent.scroll(nestedScroller);
+    expect(nestedGroup.classList.contains("step-group-nested")).toBe(true);
+    expect(nestedGroup.querySelector(".step-rail-col")).toBeNull();
+    expect(within(nestedGroup).queryByRole("button", { name: "Jump to end of steps" })).toBeNull();
+  });
+
+  it("scrolls BottomCollapse into view without collapsing, respects reduced motion, keeps follow off via tail slack, and preserves BottomCollapse focus restore", () => {
+    const scrollTo = vi.fn();
+    let reduced = false;
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      cb(0);
+      return 1;
+    });
+    vi.stubGlobal("matchMedia", () => ({
+      get matches() {
+        return reduced;
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    }));
+
+    const { container, getByRole } = renderInScroller();
+    const scroller = container.querySelector<HTMLElement>(".messages")!;
+    const header = container.querySelector<HTMLElement>(".step-header")!;
+    const footer = container.querySelector<HTMLElement>(".trace-collapse-footer")!;
+    const toggle = container.querySelector<HTMLButtonElement>(
+      ".step-group > .trace-header-toggle",
+    )!;
+    const onPin = vi.fn();
+    const slack = attachTranscriptTailSlack(scroller, scroller, onPin);
+    try {
+      Object.defineProperty(scroller, "scrollHeight", { value: 1600, configurable: true });
+      Object.defineProperty(scroller, "clientHeight", { value: 500, configurable: true });
+      scroller.scrollTop = 200;
+      scroller.scrollTo = scrollTo;
+
+      mockRect(scroller, 0, 500);
+      mockRect(header, -120, -96);
+      mockRect(footer, 900, 928);
+      fireEvent.scroll(scroller);
+
+      const skip = getByRole("button", { name: "Jump to end of steps" });
+      fireEvent.click(skip, { detail: 1 });
+      expect(scrollTo).toHaveBeenLastCalledWith({ top: 1078, behavior: "smooth" });
+      expect(hasTranscriptTailSlack(scroller)).toBe(false);
+      expect(footer.classList.contains("landed")).toBe(true);
+      expect(toggle.getAttribute("aria-expanded")).toBe("true");
+
+      // Reduced motion uses instant scroll and skips landing highlight.
+      footer.classList.remove("landed");
+      reduced = true;
+      fireEvent.click(skip, { detail: 0 });
+      expect(scrollTo).toHaveBeenLastCalledWith({ top: 1078, behavior: "instant" });
+      expect(footer.classList.contains("landed")).toBe(false);
+      expect(document.activeElement).toBe(footer.querySelector("button"));
+
+      // Commit a reserved near-tail landing before resize can restore the old anchor.
+      reduced = false;
+      mockRect(footer, 1400, 1428);
+      fireEvent.click(skip, { detail: 1 });
+      expect(scrollTo).toHaveBeenLastCalledWith({ top: 1578, behavior: "instant" });
+      expect(hasTranscriptTailSlack(scroller)).toBe(true);
+      expect(onPin).toHaveBeenCalledTimes(1);
+      expect(scrollFollowsTail(false, 1578, 200, 0, isAtBottom(scroller, 1), true)).toBe(false);
+
+      // Existing BottomCollapse closes the group and restores focus to .trace-header-toggle.
+      fireEvent.click(footer.querySelector<HTMLButtonElement>("button")!);
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+      expect(document.activeElement).toBe(toggle);
+    } finally {
+      slack.dispose();
+    }
+  });
 });

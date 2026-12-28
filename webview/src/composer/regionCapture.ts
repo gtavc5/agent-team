@@ -1,16 +1,18 @@
 import { cropImage } from "./uploadImage";
 import type { AgentInfo, Message, Workspace } from "../domain/client";
+import { capturePreview, type FrameCapture } from "../media/previewSelection";
 import { PHONE, readViewportFacts } from "../ui/viewportFacts";
 import {
   basenameOf,
   truncatePreview,
   domPathOf,
+  resolveDomPath,
   messageAuthorOf,
   type Intent,
   type PickItem,
 } from "./multiSelect";
 
-import { MESSAGE_ROW, rowAsideId, rowMessageId } from "./textInk";
+import { findMessageRow, MESSAGE_ROW, rowAsideId, rowMessageId } from "./textInk";
 import type {
   RegionMeta,
   ViewportRect,
@@ -231,6 +233,8 @@ function safeClosest(el: Element | null, selector: string): Element | null {
 
 function surfaceLabelOf(el: Element | null): string {
   if (!el) return "Page";
+  if (el.closest(".lightbox")) return "Image preview";
+  if (el.closest(".aside-card")) return "Aside";
   const popover = safeClosest(el, ":popover-open");
   if (popover && !popover.closest(REGION_IGNORE_SELECTOR)) {
     return popover.getAttribute("aria-label")?.trim() || "Menu";
@@ -529,23 +533,114 @@ function svgBoxCoords(svg: SVGSVGElement, hit: ViewportRect): string | null {
   return null;
 }
 
-// A single text node can contain the whole file or chat code block.
-function sourceLines(el: Element, hit: ViewportRect) {
-  const style = getComputedStyle(el);
-  const top =
-    hit.top -
-    el.getBoundingClientRect().top -
-    el.clientTop -
-    parseFloat(style.paddingTop) +
-    el.scrollTop;
-  const lineHeight = parseFloat(style.lineHeight);
-  if (!Number.isFinite(lineHeight) || lineHeight <= 0) return [];
-  const first = Math.max(0, Math.floor(top / lineHeight));
-  const last = Math.max(0, Math.ceil((top + hit.height) / lineHeight));
-  return (el.textContent ?? "").split("\n", last).slice(first);
+function firstMatchingOffset(start: number, end: number, matches: (offset: number) => boolean) {
+  while (start < end) {
+    const mid = start + Math.floor((end - start) / 2);
+    if (matches(mid)) end = mid;
+    else start = mid + 1;
+  }
+  return start;
 }
 
-function collectIntersectingContent(hits: Map<Element, ViewportRect>): {
+function sourceLines(el: Element, hits: Map<Element, ViewportRect>, box: ViewportRect) {
+  const style = getComputedStyle(el);
+  const lineHeight = el.matches(".code-view .code-text") ? parseFloat(style.lineHeight) : NaN;
+  const origin =
+    el.getBoundingClientRect().top + el.clientTop + parseFloat(style.paddingTop) - el.scrollTop;
+  const rows = new Map<number, string>();
+  const range = document.createRange();
+  let remaining = MAX_DUMP_HTML_CHARS;
+
+  const visit = (parent: Element) => {
+    const hit = hits.get(parent);
+    const visible = hit && intersect(toBounds(box), toBounds(hit));
+    // PlainText's block chunks can intersect even when their inline code wrapper
+    // has no box of its own.
+    if (!visible && !(parent.parentElement === el && parent.matches("code"))) return;
+    const bounds = visible && toBounds(visible);
+    for (const node of parent.childNodes) {
+      if (remaining <= 0) break;
+      if (node instanceof Element) {
+        visit(node);
+      } else if (bounds && node instanceof Text && node.length) {
+        const rectAt = (offset: number) => {
+          range.setStart(node, offset);
+          range.setEnd(node, offset + 1);
+          return range.getBoundingClientRect();
+        };
+        // Within a preformatted text node, vertical offsets are ordered even when
+        // a source line wraps. Seek into the box without laying out a Range over
+        // the full node or splitting all preceding lines.
+        let start = firstMatchingOffset(
+          0,
+          node.length,
+          (offset) => rectAt(offset).bottom > bounds.top,
+        );
+        while (start < node.length && remaining > 0) {
+          const rect = rectAt(start);
+          if (rect.height === 0 || rect.top >= bounds.bottom) break;
+          const end = firstMatchingOffset(
+            start + 1,
+            node.length,
+            (offset) => rectAt(offset).top > rect.top,
+          );
+          range.setStart(node, start);
+          range.setEnd(node, end);
+          if ([...range.getClientRects()].some((r) => intersect(r, bounds))) {
+            const row =
+              lineHeight > 0
+                ? Math.floor(((rect.top + rect.bottom) / 2 - origin) / lineHeight) + 1
+                : rect.top;
+            const text = node.data
+              .slice(start, Math.min(end, start + remaining))
+              .replace(/\r?\n$/, "");
+            rows.set(row, (rows.get(row) ?? "") + text);
+            remaining -= text.length + 1;
+          }
+          start = end;
+        }
+      }
+    }
+  };
+  visit(el);
+  return [...rows]
+    .sort(([a], [b]) => a - b)
+    .map(([row, text]) => ({ text, number: lineHeight > 0 ? row : undefined }));
+}
+
+function textWithChildSpacing(el: Element, hits: Map<Element, ViewportRect>, limit: number) {
+  let remaining = limit;
+  function read(parent: Element): string {
+    // Layout separates these items without a text node; plain inline markup
+    // can instead split a single word and must keep its original spacing.
+    const separatesChildren =
+      parent.childElementCount > 0 && /(?:flex|grid)$/.test(getComputedStyle(parent).display);
+    let text = "";
+    for (const child of parent.childNodes) {
+      if (remaining <= 0) break;
+      let next = "";
+      if (child instanceof Text) {
+        next = child.data.slice(0, remaining);
+        remaining -= next.length;
+      } else if (child instanceof Element && hits.has(child)) {
+        next = read(child);
+      }
+      if (!next) continue;
+      if (text && separatesChildren) {
+        text += " ";
+        remaining--;
+      }
+      text += next;
+    }
+    return text;
+  }
+  return read(el);
+}
+
+function collectIntersectingContent(
+  hits: Map<Element, ViewportRect>,
+  preLines: Map<Element, ReturnType<typeof sourceLines>>,
+): {
   lines: string[];
   controls: string[];
   surfaces: string[];
@@ -592,10 +687,11 @@ function collectIntersectingContent(hits: Map<Element, ViewportRect>): {
   };
 
   const range = document.createRange();
+  const unitTexts = new Map<Element, string>();
   for (const [el, hit] of hits) {
     if (
       el.matches(
-        `.chat-header, .sidebar, .input-row, .input-area, .board-page, .usage-page, .dialog, .side-panel, .files-panel, .side-rail, .pen-tools-popup, ${FLOATING_MENU_SELECTOR}`,
+        `.lightbox, .chat-header, .sidebar, .input-row, .input-area, .board-page, .usage-page, .dialog, .side-panel, .files-panel, .side-rail, .pen-tools-popup, ${FLOATING_MENU_SELECTOR}`,
       ) ||
       safeClosest(el, ":popover-open") === el
     ) {
@@ -608,7 +704,9 @@ function collectIntersectingContent(hits: Map<Element, ViewportRect>): {
       recordPrimary(el, hit);
     }
     if (el.matches("pre")) {
-      for (const line of sourceLines(el, hit)) pushLine(line);
+      for (const { text, number } of preLines.get(el) ?? []) {
+        if (text.trim()) pushLine(number === undefined ? text : `${number}: ${text}`);
+      }
       recordPrimary(el, hit);
     }
     if (el.closest(".diff-row, pre, .diagram-preview--mermaid")) continue;
@@ -618,7 +716,10 @@ function collectIntersectingContent(hits: Map<Element, ViewportRect>): {
       if (![...range.getClientRects()].some((r) => intersect(r, toBounds(hit)))) continue;
       recordPrimary(el, hit);
       const unit = el.closest(SEMANTIC_UNIT_SELECTOR);
-      const unitText = unit && hits.has(unit) ? unit.textContent : null;
+      if (unit && hits.has(unit) && !unitTexts.has(unit)) {
+        unitTexts.set(unit, textWithChildSpacing(unit, hits, 321));
+      }
+      const unitText = unit ? unitTexts.get(unit) : undefined;
       pushLine(unitText && unitText.length <= 320 ? unitText : node.textContent);
     }
     if (!el.matches("button, a, textarea, input, select, [role='button'], [aria-label]")) continue;
@@ -640,8 +741,7 @@ function collectIntersectingContent(hits: Map<Element, ViewportRect>): {
     const label = (
       el.getAttribute("aria-label") ||
       el.getAttribute("title") ||
-      el.textContent ||
-      ""
+      textWithChildSpacing(el, hits, MAX_REGION_TEXT)
     )
       .replace(/\s+/g, " ")
       .trim();
@@ -751,7 +851,11 @@ function selectorPathOf(el: Element): string {
   return parts.join(" > ");
 }
 
-function sanitizeSubtreeHtml(el: Element, hits: Map<Element, ViewportRect>): string {
+function sanitizeSubtreeHtml(
+  el: Element,
+  hits: Map<Element, ViewportRect>,
+  preLines: Map<Element, ReturnType<typeof sourceLines>>,
+): string {
   // Clone only intersecting branches. Deep cloning the drawer would also
   // serialize unseen files, out-of-view code and preview capabilities.
   function copy(node: Element): Element {
@@ -761,7 +865,11 @@ function sanitizeSubtreeHtml(el: Element, hits: Map<Element, ViewportRect>): str
         clone.removeAttribute(attr);
     }
     if (node.matches("pre")) {
-      clone.textContent = sourceLines(node, hits.get(node)!).join("\n");
+      clone.textContent =
+        preLines
+          .get(node)
+          ?.map(({ text }) => text)
+          .join("\n") ?? "";
       return clone;
     }
     for (const child of node.childNodes) {
@@ -781,14 +889,27 @@ function sanitizeSubtreeHtml(el: Element, hits: Map<Element, ViewportRect>): str
 
 function buildRegionDomDump(
   hits: Map<Element, ViewportRect>,
+  preLines: Map<Element, ReturnType<typeof sourceLines>>,
   box: ViewportRect,
   crop: NormalizedCrop,
   surface: string,
 ): RegionDomDump {
   const candidates = [...hits.keys()];
+  const metricText = new Map<Element, string>();
   // Keep concise leaf/semantic elements for geometry+styles, capped to avoid bloated dumps.
-  const interesting = candidates.filter((el) => {
+  const isInteresting = (el: Element) => {
     if (el.parentElement?.closest("pre")) return false;
+    if (
+      (el.childElementCount === 0 && el.matches("span, div")) ||
+      el.matches("dt, dd, strong, time") ||
+      [...el.classList].some((name) => name.startsWith("ctx-"))
+    ) {
+      const text = textWithChildSpacing(el, hits, 121).replace(/\s+/g, " ").trim();
+      if (text) {
+        metricText.set(el, text);
+        return true;
+      }
+    }
     const tag = el.tagName;
     if (
       tag === "BUTTON" ||
@@ -812,8 +933,13 @@ function buildRegionDomDump(
         `.chat-header, .panel-title, .agents-chip, .sidebar, .task-item, .ws-group-header, .input-area, .input-row, .message, .aside-turn, .step-group, .subagent-item, .side-panel, .files-panel, .diff-row, .code-view, .board-page, .usage-page, .dialog, .pen-tools-popup, ${FLOATING_MENU_SELECTOR}, .diagram-preview--mermaid, .status-chip`,
       ) || safeClosest(el, ":popover-open") === el
     );
-  });
-  const pickedEls = (interesting.length > 0 ? interesting : candidates).slice(0, MAX_DUMP_ELEMENTS);
+  };
+  const pickedEls: Element[] = [];
+  for (const el of candidates) {
+    if (isInteresting(el)) pickedEls.push(el);
+    if (pickedEls.length >= MAX_DUMP_ELEMENTS) break;
+  }
+  if (!pickedEls.length) pickedEls.push(...candidates.slice(0, MAX_DUMP_ELEMENTS));
 
   const elements: RegionElementDump[] = pickedEls.map((el) => {
     const r = el.getBoundingClientRect();
@@ -823,9 +949,8 @@ function buildRegionDomDump(
     const rawText =
       el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement
         ? el.value || el.placeholder || ""
-        : el.childElementCount === 0 && !el.closest("pre")
-          ? (el.textContent ?? "")
-          : "";
+        : (metricText.get(el) ??
+          (el.childElementCount === 0 && !el.closest("pre") ? (el.textContent ?? "") : ""));
     const text = truncatePreview(rawText, 120) || undefined;
     return {
       selector: selectorPathOf(el),
@@ -891,7 +1016,7 @@ function buildRegionDomDump(
     },
     crop,
     elements,
-    html: htmlRoots.map((el) => sanitizeSubtreeHtml(el, hits)),
+    html: htmlRoots.map((el) => sanitizeSubtreeHtml(el, hits, preLines)),
   };
 }
 
@@ -928,7 +1053,7 @@ export async function uploadRegionSnapshot(picks: PickItem[]): Promise<string | 
 // Anchor a box to the innermost scrollport that fully contains it so selections
 // spanning across a container edge do not clip to one side. Drafts may outlive a
 // modal or a workspace, so they must not retain detached DOM trees.
-function scrollAnchorFor(box: ViewportRect) {
+function scrollAnchorFor(box: ViewportRect): RegionMeta["scrollAnchor"] {
   const bounds = toBounds(box);
   let host = document.elementFromPoint?.(box.left + box.width / 2, box.top + box.height / 2);
   while (host) {
@@ -949,30 +1074,52 @@ function scrollAnchorFor(box: ViewportRect) {
   return undefined;
 }
 
+export function anchorHost(anchor: NonNullable<RegionMeta["scrollAnchor"]>) {
+  const host = anchor.host.deref();
+  if (host?.isConnected) return host;
+  // Virtualization replaces a message's scrollport. A panel has no such
+  // identity: never reattach its box to an unrelated panel at the same path.
+  const { row } = anchor;
+  const message = row && findMessageRow(row.messageId, row.asideId);
+  return message ? resolveDomPath(message, row.path) : null;
+}
+
+export function anchoredBox(
+  host: Element,
+  anchor: NonNullable<RegionMeta["scrollAnchor"]>,
+  box: ViewportRect,
+) {
+  const rect = host.getBoundingClientRect();
+  return {
+    ...box,
+    left: anchor.left + rect.left - host.scrollLeft,
+    top: anchor.top + rect.top - host.scrollTop,
+  };
+}
+
 export function trackRegion(strip: HTMLElement, region: RegionMeta) {
   const anchor = region.scrollAnchor;
   const box = region.viewportRect;
   if (!anchor || !box) return;
-  const host = anchor.host.deref();
-  if (!host?.isConnected) {
-    strip.hidden = true;
-    return;
-  }
-
-  // Resolve clipping ancestors once at setup to avoid getComputedStyle on every scroll frame.
-  const clipAncestors = collectOverflowClipAncestors(host) ?? [];
-
+  let host: Element | null = null;
+  let clipAncestors: NonNullable<ReturnType<typeof collectOverflowClipAncestors>> = [];
   const update = () => {
-    if (!host.isConnected) {
+    if (!host?.isConnected) {
+      observer?.disconnect();
+      host = anchorHost(anchor);
+      if (host) {
+        clipAncestors = collectOverflowClipAncestors(host) ?? [];
+        observer?.observe(host);
+        for (const clip of clipAncestors) observer?.observe(clip.el);
+      }
+    }
+    if (!host) {
       strip.hidden = true;
       return;
     }
-    const rect = host.getBoundingClientRect();
-    const left = anchor.left + rect.left - host.scrollLeft;
-    const top = anchor.top + rect.top - host.scrollTop;
     const withinHost = intersect(
-      rect,
-      toBounds({ left, top, width: box.width, height: box.height }),
+      host.getBoundingClientRect(),
+      toBounds(anchoredBox(host, anchor, box)),
     );
     const visible = withinHost ? clipRectByAncestors(withinHost, clipAncestors) : null;
     strip.hidden = !visible;
@@ -982,12 +1129,8 @@ export function trackRegion(strip: HTMLElement, region: RegionMeta) {
     strip.style.width = `${visible.width}px`;
     strip.style.height = `${visible.height}px`;
   };
-  update();
   const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(update) : null;
-  if (observer) {
-    observer.observe(host);
-    for (const clip of clipAncestors) observer.observe(clip.el);
-  }
+  update();
   window.addEventListener("scroll", update, true);
   window.addEventListener("resize", update);
   return () => {
@@ -1008,9 +1151,14 @@ export async function capturePageRegion(
 ): Promise<PickItem | null> {
   if (box.width < 8 || box.height < 8) return null;
   const hits = collectHits(appRoot, box);
-  const collected = collectIntersectingContent(hits);
+  const preLines = new Map<Element, ReturnType<typeof sourceLines>>();
+  for (const el of hits.keys()) {
+    if (el.matches("pre")) preLines.set(el, sourceLines(el, hits, box));
+  }
+  const collected = collectIntersectingContent(hits, preLines);
   let bestImg: { el: HTMLImageElement; hit: ViewportRect; score: number } | null = null;
   let mermaidAddon: ReturnType<typeof captureMermaidAddon> = null;
+  const previews: Promise<FrameCapture | null>[] = [];
   for (const [el, hit] of hits) {
     if (
       el instanceof HTMLImageElement &&
@@ -1030,6 +1178,14 @@ export async function capturePageRegion(
       const score = selected.width * selected.height;
       if (!bestImg || score > bestImg.score) bestImg = { el, hit: selected, score };
     }
+    if (
+      el instanceof HTMLIFrameElement &&
+      el.matches(".html-preview-frame") &&
+      previews.length < 4
+    ) {
+      const selected = intersect(toBounds(hit), toBounds(box));
+      if (selected) previews.push(capturePreview(el, selected));
+    }
     if (!mermaidAddon && el.matches(".diagram-preview--mermaid")) {
       mermaidAddon = captureMermaidAddon(el, box);
     }
@@ -1043,6 +1199,7 @@ export async function capturePageRegion(
   if (
     !imgAddon &&
     !mermaidAddon &&
+    !previews.length &&
     !collected.lines.length &&
     !collected.controls.length &&
     !fallbackEl
@@ -1061,7 +1218,7 @@ export async function capturePageRegion(
   // Only anchor visual wash to a single message when the entire selection lives inside that one message.
   const onlyMessage =
     collected.touchedMessages.size === 1 &&
-    collected.surfaces.every((s) => s === "Chat" || s === "Tool step")
+    collected.surfaces.every((s) => s === "Chat" || s === "Tool step" || s === "Aside")
       ? [...collected.touchedMessages][0]
       : imgAddon?.msgEl && collected.surfaces.length === 0
         ? imgAddon.msgEl
@@ -1077,7 +1234,7 @@ export async function capturePageRegion(
     : undefined;
 
   const surfaceList = [...collected.surfaces];
-  if (imgAddon && !surfaceList.includes("Image")) surfaceList.unshift("Image");
+  if (imgAddon && !surfaceList.includes("Image preview")) surfaceList.unshift("Image");
   if (mermaidAddon && !surfaceList.includes("Mermaid")) surfaceList.unshift("Mermaid");
   const surface = surfaceList.length > 0 ? surfaceList.join(" · ") : surfaceLabelOf(fallbackEl);
   const sources = collected.surfaces
@@ -1089,15 +1246,45 @@ export async function capturePageRegion(
 
   const primaryCrop = imgAddon?.crop ?? mermaidAddon?.crop ?? pageCrop;
   const scrollAnchor = scrollAnchorFor(box);
-  const nestedScroll = onlyMessage?.contains(scrollAnchor?.host.deref() ?? null);
+  const host = scrollAnchor?.host.deref();
+  const nestedScroll = host && onlyMessage && onlyMessage.contains(host);
+  if (nestedScroll && scrollAnchor && msgId) {
+    const path = domPathOf(onlyMessage, host);
+    if (path) scrollAnchor.row = { messageId: msgId, asideId, path };
+  }
   const messageRect = onlyMessage && !nestedScroll ? messageRectFor(onlyMessage, box) : undefined;
-  const dump = buildRegionDomDump(hits, box, primaryCrop, surface);
-  const file = await imgAddon?.file;
+  const dump = buildRegionDomDump(hits, preLines, box, primaryCrop, surface);
+  const imageFile = await imgAddon?.file;
+  let file = imageFile;
   const parts: string[] = [];
-  const filePath = [...hits.keys()]
-    .find((el) => el.matches(".files-panel"))
-    ?.querySelector(".fp-path")?.textContent;
-  if (filePath) collected.lines.unshift(filePath);
+  for (const preview of await Promise.all(previews)) {
+    if (!preview) continue;
+    const { file: crop, ...meta } = preview;
+    (dump.previews ??= []).push(meta);
+    file ??= crop;
+    parts.push(
+      [
+        [meta.label, meta.heading, meta.viewport, `scroll (${meta.scrollX}, ${meta.scrollY})`]
+          .filter(Boolean)
+          .join(" · "),
+        meta.text,
+        meta.svg,
+      ]
+        .filter(Boolean)
+        .join("\n"),
+    );
+  }
+  const paths = new Set<string>();
+  for (const el of hits.keys()) {
+    const pathEl = el.matches(".files-panel")
+      ? el.querySelector(".fp-path")
+      : el.matches(".bn-preview")
+        ? el.querySelector(".bn-path")
+        : null;
+    const path = pathEl?.getAttribute("title")?.trim() || pathEl?.textContent?.trim();
+    if (path && !dump.previews?.some((p) => p.label === path)) paths.add(path);
+  }
+  collected.lines.unshift(...paths);
   if (imgAddon) {
     const { asset, label, crop } = imgAddon;
     // Markdown links to uploads resolve as checkout files. Keep the scoped source literal.
@@ -1105,7 +1292,7 @@ export async function capturePageRegion(
     const fence = "`".repeat(
       1 + Math.max(0, ...(citation.match(/`+/g) ?? []).map((s) => s.length)),
     );
-    const source = file ? `${fence} ${citation} ${fence}` : `![${label}](${asset})`;
+    const source = imageFile || !asset ? `${fence} ${citation} ${fence}` : `![${label}](${asset})`;
     parts.push(`${source}\nSelected image region (${formatCropPct(crop)})`);
   }
   if (mermaidAddon) {
@@ -1128,14 +1315,16 @@ export async function capturePageRegion(
     }
   }
 
-  const previewText = imgAddon
-    ? imgAddon.label
-    : mermaidAddon
-      ? mermaidAddon.labels.length > 0
-        ? `Mermaid: ${mermaidAddon.labels.join(" · ")}`
-        : "Mermaid diagram"
-      : (collected.lines[0] ??
-        (collected.controls.length > 0 ? `${surface}: ${collected.controls[0]}` : surface));
+  const previewText =
+    dump.previews?.[0]?.text ||
+    (imgAddon
+      ? imgAddon.label
+      : mermaidAddon
+        ? mermaidAddon.labels.length > 0
+          ? `Mermaid: ${mermaidAddon.labels.join(" · ")}`
+          : "Mermaid diagram"
+        : (collected.lines[0] ??
+          (collected.controls.length > 0 ? `${surface}: ${collected.controls[0]}` : surface)));
 
   return {
     sourceWsId,

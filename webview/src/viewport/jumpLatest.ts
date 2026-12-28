@@ -1,3 +1,5 @@
+import { TAIL_DETACH_DISTANCE } from "./readingAnchor";
+
 export interface ViewportRect {
   top: number;
   bottom: number;
@@ -29,51 +31,17 @@ export function visibleAsideReplies() {
   return replies;
 }
 
-export function findLatestMessageElement(
+export function isTranscriptTailAhead(
   scroller: HTMLElement,
-  latestMessageId?: string | null,
-): HTMLElement | null {
-  if (latestMessageId) {
-    const byId = document.getElementById(`msg-${latestMessageId}`);
-    if (byId && scroller.contains(byId)) return byId;
-  }
-  const content = scroller.firstElementChild;
-  // In windowed transcripts (`data-loaded-messages`), an absent `#msg-<id>` means the tail is unmounted offscreen;
-  // never mistake the last mounted historical row for the true latest message.
-  if (!content || content.hasAttribute("data-loaded-messages")) return null;
-  for (let child = content.lastElementChild; child; child = child.previousElementSibling) {
-    if (
-      child instanceof HTMLElement &&
-      (child.classList.contains("message") ||
-        child.classList.contains("system-message") ||
-        child.classList.contains("message-render-error"))
-    ) {
-      return child;
-    }
-  }
-  return null;
-}
-
-export function isLatestMessageVisible(
-  scroller: HTMLElement | null,
-  latestMessageId?: string | null,
+  tail: Element,
+  latestMessageId: string,
 ): boolean {
-  if (!scroller) return false;
-  const latestEl = findLatestMessageElement(scroller, latestMessageId);
-  if (!latestEl) return false;
-  return isMessageRectVisible(scroller.getBoundingClientRect(), latestEl.getBoundingClientRect());
-}
-
-export function shouldShowJumpToLatest({
-  following,
-  messagesLoaded,
-  messageCount,
-  latestVisible,
-}: {
-  following: boolean;
-  messagesLoaded?: boolean;
-  messageCount: number;
-  latestVisible: boolean;
-}): boolean {
-  return !following && !!messagesLoaded && messageCount > 0 && !latestVisible;
+  // If the latest message is unmounted, the marker follows an estimated spacer.
+  if (!scroller.contains(document.getElementById(`msg-${latestMessageId}`))) return true;
+  // Match Jump's scroll destination: include any trailing Aside, but ignore
+  // the blank floor held below this marker by a top-anchored fold collapse.
+  return (
+    tail.getBoundingClientRect().top - scroller.getBoundingClientRect().bottom >
+    TAIL_DETACH_DISTANCE
+  );
 }

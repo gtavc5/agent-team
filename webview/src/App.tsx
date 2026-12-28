@@ -1,5 +1,6 @@
 import { archiveBlocker } from "../../shared/workspace-types";
 import { Toast, type Notice } from "./ui/Toast";
+import { suppressMotionUntilPointerEnd } from "./ui/useExitMotion";
 import {
   memo,
   useCallback,
@@ -204,6 +205,15 @@ function AppShell() {
 
   const appRef = useRef<HTMLDivElement>(null);
   const dragOrigin = useRef(0);
+  const sidebarResize = useRef<{ pointerId: number; release: () => void } | null>(null);
+  const endSidebarResize = useCallback((pointerId?: number) => {
+    const active = sidebarResize.current;
+    if (!active) return;
+    if (pointerId !== undefined && active.pointerId !== pointerId) return;
+    sidebarResize.current = null;
+    active.release();
+  }, []);
+  useEffect(() => () => endSidebarResize(), [endSidebarResize]);
   const sidebarRef = useRef<HTMLDivElement>(null);
   const shellActionsRef = useRef<WorkspaceShellActions>(NOOP_SHELL_ACTIONS);
 
@@ -676,7 +686,7 @@ function AppShell() {
             );
           }}
           onPointerDown={(event) => {
-            if (event.button !== 0) return;
+            if (event.button !== 0 || sidebarResize.current) return;
             // Snapping the sidebar shut removes its box while the handle keeps capture.
             const handle = event.currentTarget;
             handle.style.setProperty(
@@ -687,7 +697,12 @@ function AppShell() {
               handle.getBoundingClientRect().left +
               handle.offsetWidth / 2 -
               (sidebarRef.current?.offsetWidth ?? 0);
-            handle.setPointerCapture(event.pointerId);
+            handle.setPointerCapture?.(event.pointerId);
+            const entry = { pointerId: event.pointerId, release: () => {} };
+            entry.release = suppressMotionUntilPointerEnd(handle, event.pointerId, () => {
+              if (sidebarResize.current === entry) sidebarResize.current = null;
+            });
+            sidebarResize.current = entry;
           }}
           onPointerMove={(event) => {
             const handle = event.currentTarget;
@@ -695,7 +710,9 @@ function AppShell() {
               "--resize-y",
               `${event.clientY - handle.getBoundingClientRect().top}px`,
             );
-            if (!handle.hasPointerCapture(event.pointerId)) return;
+            const active = sidebarResize.current;
+            if (!active || active.pointerId !== event.pointerId) return;
+            if (!handle.hasPointerCapture?.(event.pointerId)) return;
             const rawWidth = Math.round(event.clientX - dragOrigin.current);
             setDesktopSidebar((sidebar) =>
               rawWidth < SIDEBAR_SNAP
@@ -706,6 +723,9 @@ function AppShell() {
                   },
             );
           }}
+          onPointerUp={(event) => endSidebarResize(event.pointerId)}
+          onPointerCancel={(event) => endSidebarResize(event.pointerId)}
+          onLostPointerCapture={(event) => endSidebarResize(event.pointerId)}
           onDoubleClick={() => setDesktopSidebar({ width: SIDEBAR_DEFAULT, collapsed: false })}
           onKeyDown={(event) => {
             if (!["Enter", "ArrowLeft", "ArrowRight"].includes(event.key)) return;

@@ -1,3 +1,4 @@
+import type { RefObject } from "react";
 import { Icon } from "../ui/Icon";
 import { telemetryTarget } from "../ui/telemetryEvents";
 
@@ -6,11 +7,13 @@ export function BottomCollapse({
   label,
   action,
   tool,
+  footerRef,
 }: {
   onClick: () => void;
   label: string;
   action: "trace.step_toggle" | "trace.subagent_toggle" | "trace.tool_toggle";
   tool?: "input" | "output";
+  footerRef?: RefObject<HTMLDivElement | null>;
 }) {
   const button = (
     <button
@@ -26,5 +29,11 @@ export function BottomCollapse({
       {!tool && label}
     </button>
   );
-  return tool ? button : <div className="trace-collapse-footer">{button}</div>;
+  return tool ? (
+    button
+  ) : (
+    <div className="trace-collapse-footer" ref={footerRef}>
+      {button}
+    </div>
+  );
 }

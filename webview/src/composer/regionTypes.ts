@@ -1,3 +1,4 @@
+import type { FrameCapture } from "../media/previewSelection";
 import type { ViewportFacts } from "../ui/viewportFacts";
 export interface ViewportRect {
   left: number;
@@ -56,6 +57,7 @@ export interface RegionDomDump {
   crop: NormalizedCrop;
   elements: RegionElementDump[];
   html: string[];
+  previews?: Omit<FrameCapture, "file">[];
 }
 
 export interface RegionMeta {
@@ -63,7 +65,12 @@ export interface RegionMeta {
   crop: NormalizedCrop;
   file?: File;
   viewportRect?: ViewportRect;
-  scrollAnchor?: { host: WeakRef<Element>; left: number; top: number };
+  scrollAnchor?: {
+    host: WeakRef<Element>;
+    left: number;
+    top: number;
+    row?: { messageId: string; asideId?: string; path: string };
+  };
   messageRect?: { left: number; top: number; width: number; height: number };
   dump?: RegionDomDump;
 }

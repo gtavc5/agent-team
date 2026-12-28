@@ -2,6 +2,7 @@ import { Avatar } from "../src/workspace/avatar";
 import { afterEach, describe, it, expect, vi } from "vitest";
 import { act, render, fireEvent, within } from "@testing-library/react";
 import { MessageBoundary, SubAgentItem } from "../src/chat/messages";
+import { SidePanel } from "../src/panels/SidePanel";
 import type { StreamEvent, Message } from "../src/domain/client";
 import { applyEventsToMessage } from "../src/state/stream";
 import { readTracePage } from "../../shared/subagent-trace";
@@ -489,4 +490,56 @@ it("shows a monogram after an image error and retries when the avatar changes", 
   expect(view.getByText("A")).toBeTruthy();
   view.rerender(avatar("avatars/b.jpg"));
   expect(view.getByRole("img").getAttribute("src")).toBe("avatars/b.jpg");
+});
+
+describe("SidePanel resize motion suppression", () => {
+  const pointerEvent = (type: string, pointerId: number, extra: MouseEventInit = {}) => {
+    const ev = new MouseEvent(type, { bubbles: true, cancelable: true, ...extra });
+    Object.defineProperty(ev, "pointerId", { value: pointerId });
+    return ev;
+  };
+
+  it("suppresses motion during a primary resize drag and isolates secondary pointers", () => {
+    const panelProps = (maximized: boolean) => ({
+      title: "Files",
+      maximized,
+      width: null,
+      onMaximize: () => {},
+      onClose: () => {},
+      onWidth: () => {},
+    });
+    const view = render(
+      <SidePanel {...panelProps(false)}>
+        <div>body</div>
+      </SidePanel>,
+    );
+    const handle = view.container.querySelector(".side-panel-resize")!;
+    fireEvent(handle, pointerEvent("pointerdown", 1, { button: 2, clientX: 300, clientY: 100 }));
+    expect(document.body.hasAttribute("data-motion-off")).toBe(false);
+
+    // Multitouch: a second finger pressing and lifting must not end finger 1's hold.
+    fireEvent(handle, pointerEvent("pointerdown", 1, { button: 0, clientX: 300, clientY: 100 }));
+    expect(document.body.hasAttribute("data-motion-off")).toBe(true);
+    fireEvent(handle, pointerEvent("pointerdown", 2, { button: 0, clientX: 302, clientY: 100 }));
+    fireEvent(handle, pointerEvent("pointerup", 2, { button: 0 }));
+    expect(document.body.hasAttribute("data-motion-off")).toBe(true);
+    fireEvent(handle, pointerEvent("pointerup", 1, { button: 0 }));
+    expect(document.body.hasAttribute("data-motion-off")).toBe(false);
+
+    // Window blur clears both motion suppression and active drag so the next drag works.
+    fireEvent(handle, pointerEvent("pointerdown", 3, { button: 0, clientX: 300, clientY: 100 }));
+    expect(document.body.hasAttribute("data-motion-off")).toBe(true);
+    window.dispatchEvent(new Event("blur"));
+    expect(document.body.hasAttribute("data-motion-off")).toBe(false);
+
+    fireEvent(handle, pointerEvent("pointerdown", 4, { button: 0, clientX: 300, clientY: 100 }));
+    expect(document.body.hasAttribute("data-motion-off")).toBe(true);
+    view.rerender(
+      <SidePanel {...panelProps(true)}>
+        <div>body</div>
+      </SidePanel>,
+    );
+    expect(document.body.hasAttribute("data-motion-off")).toBe(false);
+    view.unmount();
+  });
 });

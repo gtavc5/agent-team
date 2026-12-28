@@ -5,16 +5,29 @@ import { ComposerDraftStore } from "../src/composer/draftStore";
 import { ServerClient } from "../src/state/serverClient";
 import { agent, workspace } from "./helpers/fixtures";
 import { CodeCard } from "../src/chat/CodeCard";
+import { capture } from "../src/media/previewCapture";
 import { buildTextIndex, extractAnchorMarkdown } from "../src/composer/textInk";
 import { describe, it, expect } from "vitest";
 import {
   applyTextHighlight,
+  buildPreviewPick,
   formatPicksMessage,
   movePick,
   orderedCropFiles,
-  recolorPick,
   type PickItem,
 } from "../src/composer/multiSelect";
+it("answers a preview box request even before the document has a body", async () => {
+  const body = document.body;
+  body.remove();
+  let result: ReturnType<typeof capture>;
+  try {
+    result = capture(1, { left: 10, top: 10, width: 20, height: 20 });
+  } finally {
+    document.documentElement.append(body);
+  }
+  await expect(result).resolves.toMatchObject({ type: "box", id: 1, result: null });
+});
+
 describe("highlighter pure helpers", () => {
   const mk = (
     i: number,
@@ -100,6 +113,19 @@ describe("highlighter pure helpers", () => {
     expect(agentMentions(inline.text, agents).map((m) => m.agent.id)).toEqual(["b"]);
   });
 
+  it("keeps preview citations and exact text with chat picks and voice notes", () => {
+    const html = buildPreviewPick(
+      { id: "frame-a", label: "/docs/demo.html" },
+      { start: 12, end: 26, exact: "Quoted article", heading: "Results" },
+      "ask",
+    );
+    const output = formatPicksMessage([html, mk(2, "Chat reply")], "Compare these");
+    expect(output).toContain("> From /docs/demo.html · Results\n  > Quoted article");
+    expect(output).not.toContain("frame-a");
+    expect(output).toContain("> Chat reply");
+    expect(output.endsWith("Compare these")).toBe(true);
+  });
+
   it("groups by intent while retaining item numbers and an explicit recipient", () => {
     const output = formatPicksMessage(
       [mk(1, "@media"), mk(2, "proposal", "adopt"), mk(3, "typo", "fix")],
@@ -140,23 +166,26 @@ describe("highlighter pure helpers", () => {
     const full = "alpha beta gamma delta";
     const first = mkAnchorPick(0, 10, full, "ask"); // "alpha beta"
     const second = mkAnchorPick(6, 16, full, "ask"); // "beta gamma"
-    const merged = applyTextHighlight([first], second);
+    const { picks: merged } = applyTextHighlight([first], second);
     expect(merged).toHaveLength(1);
     expect(merged[0].anchor?.exact).toBe("alpha beta gamma");
 
     // Painting middle with coral ("fix") splits the amber highlight into left + right without stacking!
     const middleFix = mkAnchorPick(6, 10, full, "fix"); // "beta"
-    const split = applyTextHighlight(merged, middleFix);
+    const { picks: split } = applyTextHighlight(merged, middleFix);
     expect(split.map((p) => [p.intent, p.anchor?.exact.trim()])).toEqual([
       ["ask", "alpha"],
       ["ask", "gamma"],
       ["fix", "beta"],
     ]);
 
-    // Recoloring middleFix back to ask merges all three back into one clean span!
-    const rejoined = recolorPick(split, middleFix.key, "ask");
-    expect(rejoined).toHaveLength(1);
-    expect(rejoined[0].intent).toBe("ask");
+    const { picks, key } = applyTextHighlight(
+      split,
+      { ...middleFix, intent: "ask" },
+      null,
+      middleFix.key,
+    );
+    expect(picks).toMatchObject([{ key, intent: "ask", anchor: { exact: "alpha beta gamma" } }]);
   });
 
   it("reorders picks cleanly without mutating the source array", () => {

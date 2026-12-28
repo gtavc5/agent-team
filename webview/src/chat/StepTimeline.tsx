@@ -1,4 +1,13 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  memo,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent,
+} from "react";
 import { type StreamEvent } from "../domain/client";
 import { toolNameOf } from "../state/stream";
 import { Icon } from "../ui/Icon";
@@ -10,10 +19,16 @@ import {
   useTranscriptChoice,
 } from "./transcriptChoices";
 import { ChatFoldBody, useChatFold } from "./useChatFold";
+import { reserveTranscriptTailSlack } from "../viewport/transcriptTailSlack";
 
 import { EventItem, hasVisibleEventBody } from "./EventItem";
 import { chipClassFor, chipLabelFor } from "./toolPresentation";
-import { TimelineBlockItem, timelineBlockKey, type TraceScope } from "./TimelineCards";
+import {
+  NestedTraceContext,
+  TimelineBlockItem,
+  timelineBlockKey,
+  type TraceScope,
+} from "./TimelineCards";
 import { BottomCollapse } from "./TraceCollapse";
 import { useElapsed } from "./TurnStatus";
 function stepSummary(regular: StreamEvent[]): string {
@@ -116,6 +131,10 @@ const StepBox = memo(function StepBox({
 }) {
   const [toggled, setToggled] = useTranscriptChoice<boolean | null>("steps", null);
   const reset = useResetTranscriptChoices();
+  const nested = useContext(NestedTraceContext);
+  const footerRef = useRef<HTMLDivElement>(null);
+  const landTimerRef = useRef<number | undefined>(undefined);
+  const [isMid, setIsMid] = useState(false);
   const hasSettledBody = useMemo(() => events.some(hasVisibleEventBody), [events]);
   const hasBody = hasSettledBody || !!live?.trim();
   const open = hasBody && (toggled ?? defaultOpen);
@@ -138,13 +157,101 @@ const StepBox = memo(function StepBox({
         : null,
     [fold.mounted, events, onLoadDetails],
   );
+  useEffect(() => () => window.clearTimeout(landTimerRef.current), []);
+  useEffect(() => {
+    if (!open || nested) {
+      setIsMid(false);
+      return;
+    }
+    const head = fold.header.current;
+    const footer = footerRef.current;
+    const body = fold.body.current;
+    const host = head?.closest<HTMLElement>(".messages");
+    if (!head || !footer || !body || !host) {
+      setIsMid(false);
+      return;
+    }
+    const TOP_INSET = 6;
+    const BOTTOM_INSET = 24;
+    let frame = 0;
+    const measure = () => {
+      const hr = head.getBoundingClientRect();
+      const fr = footer.getBoundingClientRect();
+      const sr = host.getBoundingClientRect();
+      setIsMid(hr.bottom <= sr.top + TOP_INSET && fr.top >= sr.bottom - BOTTOM_INSET);
+    };
+    const schedule = () => {
+      if (frame) return;
+      if (typeof requestAnimationFrame === "function") {
+        frame = -1;
+        const id = requestAnimationFrame(() => {
+          frame = 0;
+          measure();
+        });
+        // Guard synchronous rAF shims that invoke the callback before returning.
+        if (frame === -1) frame = id;
+      } else {
+        measure();
+      }
+    };
+    measure();
+    host.addEventListener("scroll", schedule, { passive: true });
+    let ro: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(schedule);
+      ro.observe(host);
+      // Inner tool folds move the footer without resizing it.
+      ro.observe(body);
+    }
+    return () => {
+      if (frame > 0 && typeof cancelAnimationFrame === "function") cancelAnimationFrame(frame);
+      host.removeEventListener("scroll", schedule);
+      ro?.disconnect();
+    };
+  }, [open, nested, fold.header, fold.body]);
   if (events.length === 0 && live == null && liveSince == null) return null;
+  const showSkip = open && !nested && isMid;
   const toggle = () => {
     fold.prepare("top");
     if (open) close();
     else {
       (onExpand ?? onLoadDetails)?.();
       setToggled(true);
+    }
+  };
+  const skipToEnd = (event: MouseEvent<HTMLButtonElement>) => {
+    const footer = footerRef.current;
+    const host = footer?.closest<HTMLElement>(".messages");
+    if (!footer || !host) return;
+    const hostRect = host.getBoundingClientRect();
+    const footerRect = footer.getBoundingClientRect();
+    const maxScroll = Math.max(0, host.scrollHeight - host.clientHeight);
+    const rawTarget = Math.max(0, host.scrollTop + (footerRect.top - hostRect.top) - 22);
+    // Reserve slack when landing near the bottom so the transcript reader does
+    // not treat a clamped skip as reaching the tail and re-engage follow.
+    const needsSlack = rawTarget > maxScroll - 2;
+    const slackTop = Math.max(Math.ceil(rawTarget), Math.ceil(maxScroll) + 2);
+    const reserved = needsSlack && reserveTranscriptTailSlack(host, slackTop);
+    const targetTop = reserved ? rawTarget : Math.min(rawTarget, maxScroll);
+    const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
+    if (typeof host.scrollTo === "function") {
+      // Commit a reserved landing before the new floor's ResizeObserver can
+      // restore the old reader anchor and cancel an in-flight smooth scroll.
+      host.scrollTo({ top: targetTop, behavior: reduced || reserved ? "instant" : "smooth" });
+    } else {
+      host.scrollTop = targetTop;
+    }
+    if (event.detail === 0) {
+      footer.querySelector<HTMLButtonElement>("button")?.focus({ preventScroll: true });
+    }
+    if (!reduced) {
+      footer.classList.remove("landed");
+      void footer.offsetWidth;
+      footer.classList.add("landed");
+      window.clearTimeout(landTimerRef.current);
+      landTimerRef.current = window.setTimeout(() => {
+        footerRef.current?.classList.remove("landed");
+      }, 900);
     }
   };
   // The persisted event takes the same slot, preserving state inside its Markdown body.
@@ -158,44 +265,63 @@ const StepBox = memo(function StepBox({
         ]
       : settledItems;
   return (
-    <div className={`step-group${open ? " open" : ""}`}>
+    <div className={`step-group${open ? " open" : ""}${nested ? " step-group-nested" : ""}`}>
+      {hasBody ? (
+        <button
+          type="button"
+          className="events-toggle trace-header-toggle"
+          ref={fold.toggle}
+          aria-expanded={open}
+          {...telemetryTarget("trace.step_toggle")}
+          aria-label={open ? "Collapse steps" : "Expand steps"}
+          title={open ? "Collapse steps" : "Expand steps"}
+          onClick={toggle}
+        >
+          <Icon name="chevron" />
+        </button>
+      ) : (
+        <span className="trace-header-placeholder" aria-hidden="true" />
+      )}
       <div
         className={`step-header${hasBody ? "" : " step-header-static"}`}
         ref={fold.header}
         {...telemetryTarget(hasBody ? "trace.step_toggle" : undefined)}
         onClick={hasBody ? toggle : undefined}
       >
-        {hasBody ? (
-          <button
-            type="button"
-            className="events-toggle trace-header-toggle"
-            ref={fold.toggle}
-            aria-expanded={open}
-            {...telemetryTarget("trace.step_toggle")}
-            aria-label={open ? "Collapse steps" : "Expand steps"}
-            title={open ? "Collapse steps" : "Expand steps"}
-          >
-            <Icon name="chevron" />
-          </button>
-        ) : (
-          <span className="trace-header-placeholder" aria-hidden="true" />
-        )}
         {events.length > 0 && <span className="step-summary">{summary}</span>}
         {liveSince != null && <StepThinkingStatus since={liveSince} />}
         {!open && tools.length > 0 && <StepTools tools={tools} />}
       </div>
       {fold.mounted && (
-        <ChatFoldBody body={fold.body} inner={fold.inner} open={open} className="events-list">
-          {items}
-          <BottomCollapse
-            onClick={() => {
-              fold.prepare("bottom");
-              close();
-            }}
-            label="Collapse steps"
-            action="trace.step_toggle"
-          />
-        </ChatFoldBody>
+        <>
+          {!nested && (
+            <div className="step-rail-col" aria-hidden={!showSkip}>
+              {showSkip && (
+                <button
+                  type="button"
+                  className="step-rail-skip"
+                  aria-label="Jump to end of steps"
+                  title="Jump to end of steps"
+                  onClick={skipToEnd}
+                >
+                  <Icon name="arrowDownToLine" />
+                </button>
+              )}
+            </div>
+          )}
+          <ChatFoldBody body={fold.body} inner={fold.inner} open={open} className="events-list">
+            {items}
+            <BottomCollapse
+              footerRef={footerRef}
+              onClick={() => {
+                fold.prepare("bottom");
+                close();
+              }}
+              label="Collapse steps"
+              action="trace.step_toggle"
+            />
+          </ChatFoldBody>
+        </>
       )}
     </div>
   );

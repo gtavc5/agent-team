@@ -6,7 +6,7 @@ import {
   revokeHtmlPreview,
   type HtmlPreviewGrantResponse,
 } from "./htmlPreviewClient";
-import type { HtmlPreviewMode, HtmlViewportPreset } from "./htmlPreviewPolicy";
+import { previewToken, type HtmlPreviewMode, type HtmlViewportPreset } from "./htmlPreviewPolicy";
 
 export function HtmlPreview({
   context,
@@ -19,9 +19,15 @@ export function HtmlPreview({
   viewport: HtmlViewportPreset;
   onViewport: (preset: HtmlViewportPreset) => void;
 }) {
-  const [request, setRequest] = useState<{ mode: HtmlPreviewMode; snapshotId?: string }>({
+  // Ink follows the immutable snapshot across script permission changes, not the rotating URL.
+  const [request, setRequest] = useState<{
+    mode: HtmlPreviewMode;
+    snapshotId?: string;
+    documentId: string;
+  }>(() => ({
     mode: "static",
-  });
+    documentId: previewToken(),
+  }));
   const [grant, setGrant] = useState<HtmlPreviewGrantResponse>();
   const [error, setError] = useState<string>();
   const active = useRef<string | undefined>(undefined);
@@ -71,7 +77,7 @@ export function HtmlPreview({
         onClick={() => {
           setError(undefined);
           if (active.current) revokeHtmlPreview(active.current);
-          setRequest({ mode: "static" });
+          setRequest({ mode: "static", documentId: previewToken() });
         }}
       >
         Reload
@@ -89,6 +95,8 @@ export function HtmlPreview({
         grant && {
           kind: "url",
           ...grant,
+          documentId: request.documentId,
+          path,
           title: path.split(/[\\/]/).pop() || path,
           openInNewTabUrl: grant.url,
           onToggleMode: () => {
@@ -96,6 +104,7 @@ export function HtmlPreview({
             setRequest({
               mode: grant.mode === "interactive" ? "static" : "interactive",
               snapshotId: grant.id,
+              documentId: request.documentId,
             });
           },
         }

@@ -9,10 +9,14 @@
   --sidebar-space: calc(var(--sidebar-width) + 2 * var(--float-inset));
   --reserve: calc(var(--sidebar-space) + env(safe-area-inset-left));
 }
-body:has(.app[data-viewport-healing], .resize-handle:active, .side-panel-resize:active) {
+/* Toggled via suppressMotion() instead of body:has(...) *: a root-level :has()
+   with a universal descendant selector invalidates the entire document on every
+   DOM mutation, freezing Mermaid's synchronous SVG text measurements. */
+body[data-motion-off] {
   --motion-exit: 0ms;
   --motion-dismiss: 0ms;
   --motion-panel: 0ms;
+  &,
   & *,
   & *::before,
   & *::after {

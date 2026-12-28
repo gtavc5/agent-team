@@ -1,3 +1,4 @@
+import { suppressMotion } from "../ui/useExitMotion";
 import { hasTranscriptTailSlack } from "./transcriptTailSlack";
 
 // iOS standalone (home-screen) web apps have a WebKit bug: the first time the
@@ -79,14 +80,17 @@ export function healViewport(
   const top = scroller?.scrollTop ?? 0;
   const bottom = following && scroller != null && scroller.clientHeight > 0 && isAtBottom(scroller);
   const display = shell.style.display;
-  shell.setAttribute("data-viewport-healing", "");
-  shell.style.display = "none";
-  void shell.offsetHeight;
-  shell.style.display = display;
-  // Commit the visible styles while transitions are still disabled, so the
-  // subtree's @starting-style rules can't replay on the display flip.
-  void shell.offsetHeight;
-  shell.removeAttribute("data-viewport-healing");
+  const release = suppressMotion(shell.ownerDocument.body);
+  try {
+    shell.style.display = "none";
+    void shell.offsetHeight;
+    shell.style.display = display;
+    // Commit the visible styles while transitions are still disabled, so the
+    // subtree's @starting-style rules can't replay on the display flip.
+    void shell.offsetHeight;
+  } finally {
+    release();
+  }
   if (scroller) {
     scroller.scrollTop = top;
     settleScroller(scroller, bottom);

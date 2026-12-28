@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import esbuild from "esbuild";
+import { bundlePreview, previewProgramModule } from "../scripts/preview-program.ts";
 
 const watch = process.argv.includes("--watch");
 const outdir = path.resolve(process.env.YAAT_BUILD_OUT_DIR ?? "../dist");
@@ -84,6 +85,16 @@ const piSessionManagerOnly = {
   },
 };
 
+const previewProgram = {
+  name: "preview-program",
+  setup(build) {
+    build.onLoad({ filter: previewProgramModule }, () => {
+      const { source, inputs } = bundlePreview(path.resolve(import.meta.dirname, ".."));
+      return { contents: source, loader: "text", watchFiles: inputs };
+    });
+  },
+};
+
 /** @type {import('esbuild').BuildOptions} */
 const common = {
   bundle: true,
@@ -108,7 +119,7 @@ const builds = [
       js: 'var __yaat_import_meta_url = require("node:url").pathToFileURL(__filename).href;',
     },
     define: { "import.meta.url": "__yaat_import_meta_url" },
-    plugins: [piSessionManagerOnly, releaseMarker("server")],
+    plugins: [piSessionManagerOnly, previewProgram, releaseMarker("server")],
   },
   {
     ...common,

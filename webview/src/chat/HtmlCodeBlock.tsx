@@ -1,6 +1,6 @@
 import { detectHtmlFeatures } from "../../../shared/html-features";
 import { useState } from "react";
-import { buildSnippetSrcdoc, sandboxAttrFor } from "../media/htmlPreviewPolicy";
+import { PreviewFrame } from "../media/PreviewFrame";
 import { CodeCard, type CodeCardProps } from "./CodeCard";
 
 import { Icon } from "../ui/Icon";
@@ -58,14 +58,7 @@ export function HtmlCodeBlock({
       preview={
         !streaming && (
           <div className="html-preview is-compact">
-            <iframe
-              key={mode}
-              title="HTML snippet preview"
-              className="html-preview-frame"
-              sandbox={sandboxAttrFor(mode)}
-              referrerPolicy="no-referrer"
-              srcDoc={buildSnippetSrcdoc(props.source, mode)}
-            />
+            <PreviewFrame title="HTML snippet preview" source={props.source} mode={mode} />
           </div>
         )
       }

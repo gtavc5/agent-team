@@ -1,9 +1,10 @@
 // @module-tag mixed-tier
 import { act, fireEvent, screen } from "@testing-library/react";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { summarizeHistoryPage } from "../../service/src/workspace/summary";
 import type { Message as ServerMessage } from "../../service/src/workspace/types";
-import { AUTO_RELOAD } from "../src/domain/client";
+import { AUTO_RELOAD, type Message } from "../src/domain/client";
+import { beginTopFold } from "../src/viewport/transcriptTailSlack";
 import { FakeSocket, initFrame, messagePage, searchReply } from "./fakeSocket";
 import { advanceTime, flushEffects } from "./helpers/appTestKit";
 import { agent, message, project, workspace } from "./helpers/fixtures";
@@ -35,9 +36,9 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-function boot() {
-  const { sock } = mountStateApp(snapshot());
-  receive(sock, messagePage(session.id, []));
+function boot(messages: Message[] = [], init = snapshot()) {
+  const { sock } = mountStateApp(init);
+  receive(sock, messagePage(session.id, messages));
   advanceTime(20);
   return sock;
 }
@@ -256,6 +257,125 @@ it("keeps the history in order when an older page is answered after a resync", a
   const start = all.findIndex(({ id }) => `msg-${id}` === ids[0]);
   expect(ids).toContain("msg-m10");
   expect(ids).toEqual(all.slice(start, start + ids.length).map(({ id }) => `msg-${id}`));
+  expect(document.getElementById("msg-m249")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Jump to latest" }));
+  expect(document.getElementById("msg-m249")).not.toBeNull();
+  expect(screen.queryByRole("button", { name: "Jump to latest" })).toBeNull();
+});
+
+describe("Jump to latest", () => {
+  const jump = () => screen.queryByRole("button", { name: "Jump to latest" });
+  const reply = message("tail", { agentId: "a1", content: "A long reply" });
+
+  // jsdom does not lay out rows or clamp scroll offsets.
+  function layoutLatest(id: string, height: number) {
+    const host = document.querySelector<HTMLElement>("[data-transcript-scroller]")!;
+    const content = host.firstElementChild as HTMLElement;
+    const tail = content.lastElementChild!;
+    const row = document.getElementById(`msg-${id}`)!;
+    const viewportHeight = 1172;
+    let top = 0;
+    const layout = { height };
+    const scrollHeight = () =>
+      Math.max(
+        layout.height,
+        viewportHeight + Number(content.style.minBlockSize.match(/(\d+)px/)?.[1] ?? 0),
+      );
+    Object.defineProperties(host, {
+      clientHeight: { get: () => viewportHeight },
+      scrollHeight: { get: scrollHeight },
+      scrollTop: {
+        get: () => top,
+        set: (value: number) =>
+          (top = Math.max(0, Math.min(value, scrollHeight() - viewportHeight))),
+      },
+    });
+    host.getBoundingClientRect = () => new DOMRect(0, 0, 800, viewportHeight);
+    content.getBoundingClientRect = () => new DOMRect(0, -top, 800, scrollHeight());
+    row.getBoundingClientRect = () => new DOMRect(0, -top, 800, layout.height);
+    tail.getBoundingClientRect = () => new DOMRect(0, layout.height - top, 800, 0);
+    const scroll = (scrollTop: number) => fireEvent.scroll(host, { target: { scrollTop } });
+    scroll(scrollHeight());
+    return { host, layout, scroll };
+  }
+
+  it("offers a jump halfway through a tall turn and follows later growth after the click", () => {
+    const sock = boot([reply]);
+    const { host, layout, scroll } = layoutLatest(reply.id, 19_848);
+    scroll(host.scrollTop - 150);
+    expect(jump()).toBeNull();
+    scroll(9_924);
+    fireEvent.click(screen.getByRole("button", { name: "Jump to latest" }));
+    expect(host.scrollTop).toBe(host.scrollHeight - host.clientHeight);
+    expect(jump()).toBeNull();
+    layout.height += 500;
+    receive(sock, messagePage(session.id, [{ ...reply, status: "streaming" }]));
+    expect(host.scrollTop).toBe(host.scrollHeight - host.clientHeight);
+    expect(jump()).toBeNull();
+  });
+
+  it("offers a jump when a detached streaming tail grows without a scroll event", () => {
+    const resize = new Set<() => void>();
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(private cb: ResizeObserverCallback) {}
+        private notify = () => this.cb([], this);
+        observe(target: Element) {
+          if (target.hasAttribute("data-transcript-scroller")) resize.add(this.notify);
+        }
+        unobserve() {}
+        disconnect() {
+          resize.delete(this.notify);
+        }
+      },
+    );
+    boot([{ ...reply, status: "streaming" }]);
+    const { host, layout, scroll } = layoutLatest(reply.id, 19_848);
+    scroll(host.scrollTop - 30);
+    expect(jump()).toBeNull();
+    layout.height += 500;
+    act(() => resize.forEach((notify) => notify()));
+    expect(jump()).not.toBeNull();
+  });
+
+  it("ignores the blank floor added by a top-anchored fold collapse", () => {
+    boot([reply]);
+    const { host, layout } = layoutLatest(reply.id, 19_848);
+    act(() => {
+      const complete = beginTopFold(host, 600);
+      layout.height -= 600;
+      complete();
+    });
+    expect(layout.height - host.scrollTop).toBeLessThan(host.clientHeight);
+    expect(host.scrollHeight).toBeGreaterThan(layout.height + 150);
+    expect(jump()).toBeNull();
+  });
+
+  it("offers the live tail at the bottom of a detached history window", async () => {
+    const old = message("old", { agentId: "a1", content: "A cold reply" });
+    const latest = { ...reply, timestamp: 2 };
+    const sock = boot([latest], initFrame([session], { historyWindow: true }));
+    fireEvent.change(openPalette(), { target: { value: "cold" } });
+    await act(() => vi.dynamicImportSettled());
+    receive(sock, searchReply("cold", session, old));
+    fireEvent.click(screen.getByRole("option"));
+    expect(sock.frames("load_messages").at(-1)?.around).toBe(old.id);
+    receive(sock, { ...messagePage(session.id, [old]), around: old.id, hasNewer: true });
+    const { host } = layoutLatest(old.id, 500);
+    // Forward scroll at the bottom can reattach only at the live tail.
+    fireEvent.wheel(host, { deltaY: 100, deltaX: 0 });
+    const requestCount = sock.frames("load_messages").length;
+    fireEvent.click(screen.getByRole("button", { name: "Jump to latest" }));
+    const [request] = sock.frames("load_messages").slice(requestCount);
+    expect(request).toMatchObject({ workspaceId: session.id });
+    expect([request.before, request.after, request.around].every((value) => value == null)).toBe(
+      true,
+    );
+    receive(sock, messagePage(session.id, [latest]));
+    expect(screen.getByText(latest.content)).toBeTruthy();
+    expect(jump()).toBeNull();
+  });
 });
 
 it("does not jump to a local namesake when the quote source is gone", async () => {

@@ -17,6 +17,7 @@ import {
 import { loopbackRequest, type RequestOptions } from "./helpers/loopback-request";
 
 const endpoint = "/api/html-previews";
+const embed = (url: string) => `/${url}?embed=${crypto.randomBytes(16).toString("hex")}`;
 const ui = { "Content-Type": "application/json" };
 let root: string;
 let repo: string;
@@ -171,6 +172,17 @@ describe("HTML preview grants", () => {
     expect(csp).toContain("script-src 'none'");
     expect(csp).toContain("connect-src 'none'");
     expect(csp).not.toContain("allow-same-origin");
+    expect(doc.body).toEqual(fs.readFileSync(join(repo, entry.path)));
+    const embedded = await request(embed(g.url));
+    const nonce = /^<!doctype html><script nonce="([a-f0-9]{32})"/.exec(
+      embedded.body.toString(),
+    )?.[1];
+    expect(nonce).toBeTruthy();
+    expect(embedded.body.toString().endsWith(doc.body.toString())).toBe(true);
+    expect(embedded.headers["content-security-policy"]).toContain("sandbox allow-scripts;");
+    expect(embedded.headers["content-security-policy"]).toContain(`script-src 'nonce-${nonce}';`);
+    expect(embedded.headers["content-security-policy"]).not.toContain("allow-same-origin");
+    expect((await request(embed(g.url))).headers["content-security-policy"]).not.toContain(nonce);
     const head = await request(url, { method: "HEAD" });
     expect(head.headers["content-length"]).toBe(String(doc.body.length));
     expect(head.body.length).toBe(0);
@@ -229,7 +241,12 @@ describe("HTML preview grants", () => {
     expect((await request("/" + first.url)).status).toBe(404);
     const doc = await request("/" + next.url);
     expect(doc.body.toString()).toBe("original");
-    expect(doc.headers["content-security-policy"]).toContain("sandbox allow-scripts");
+    expect(doc.headers["content-security-policy"]).toContain("sandbox allow-scripts;");
+    const embedded = await request(embed(next.url));
+    expect(embedded.body.toString()).toMatch(/^<!doctype html><script nonce="[a-f0-9]{32}"/);
+    expect(embedded.headers["content-security-policy"]).toEqual(
+      doc.headers["content-security-policy"],
+    );
     await request(endpoint + "/" + next.id, { method: "DELETE", headers: { cookie, ...ui } });
     expect((await create({ ...input, snapshotId: next.id, mode: "interactive" })).status).toBe(410);
   });

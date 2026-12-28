@@ -26,7 +26,7 @@ it("uses one live thinking marker and detects duplicated live markers and tool l
   expect(container.querySelectorAll(".step-header .chip-live")).toHaveLength(1);
   expect(container.querySelector(".turn-footer")).toBeNull();
   expect(auditChatRedundancy(container)).toEqual([]);
-  fireEvent.click(container.querySelector(".step-header > .trace-header-toggle")!);
+  fireEvent.click(container.querySelector(".step-group > .trace-header-toggle")!);
   const body = container.querySelector(".event-tool_use .event-content")!;
   expect(body.textContent).toContain("+new");
   expect(body.textContent).not.toContain("src/file.ts");

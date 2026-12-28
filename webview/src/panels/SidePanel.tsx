@@ -1,5 +1,6 @@
-import { exitPanel, useExitMotion } from "../ui/useExitMotion";
+import { exitPanel, suppressMotionUntilPointerEnd, useExitMotion } from "../ui/useExitMotion";
 import {
+  useCallback,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -7,6 +8,7 @@ import {
   type CSSProperties,
   type ReactNode,
 } from "react";
+import { PanelPenContext, requestBoxCapture, useBoxCaptureAvailable } from "../ui/selectionOverlay";
 import { Icon } from "../ui/Icon";
 
 const PANEL_MIN_WIDTH = 264;
@@ -68,8 +70,27 @@ export function SidePanel({
   focusKey?: string;
   children: ReactNode;
 }) {
-  const drag = useRef<{ x: number; w: number; max: number } | null>(null);
+  const drag = useRef<{
+    pointerId: number;
+    x: number;
+    w: number;
+    max: number;
+    release: () => void;
+  } | null>(null);
+  const endResize = useCallback((pointerId?: number) => {
+    const active = drag.current;
+    if (!active) return;
+    if (pointerId !== undefined && active.pointerId !== pointerId) return;
+    drag.current = null;
+    active.release();
+  }, []);
+  useEffect(() => {
+    if (maximized) endResize();
+  }, [maximized, endResize]);
+  useEffect(() => () => endResize(), [endResize]);
   const self = useRef<HTMLElement>(null);
+  const canPick = useBoxCaptureAvailable();
+  const [pen, setPen] = useState(false);
   const inertRef = useRef(inert);
   inertRef.current = inert;
   const setResizeY = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -123,25 +144,37 @@ export function SidePanel({
             onDoubleClick={() => onWidth(null)}
             onPointerEnter={setResizeY}
             onPointerDown={(e) => {
-              if (e.button !== 0) return;
+              if (e.button !== 0 || drag.current) return;
               setResizeY(e);
               e.currentTarget.setPointerCapture?.(e.pointerId);
               const panel = self.current!;
               const rect = panel.getBoundingClientRect();
-              drag.current = {
+              const entry = {
+                pointerId: e.pointerId,
                 x: e.clientX,
                 w: rect.width,
                 max: Math.max(PANEL_MIN_WIDTH, availableWidth(panel) - MIN_CHAT_WIDTH),
+                release: () => {},
               };
+              entry.release = suppressMotionUntilPointerEnd(e.currentTarget, e.pointerId, () => {
+                if (drag.current === entry) drag.current = null;
+              });
+              drag.current = entry;
             }}
             onPointerMove={(e) => {
               setResizeY(e);
-              if (!drag.current || !(e.buttons & 1)) return;
-              const next = drag.current.w + drag.current.x - e.clientX;
-              onWidth(Math.round(Math.min(drag.current.max, Math.max(PANEL_MIN_WIDTH, next))));
+              const active = drag.current;
+              if (!active || active.pointerId !== e.pointerId) return;
+              if (!(e.buttons & 1)) {
+                endResize(e.pointerId);
+                return;
+              }
+              const next = active.w + active.x - e.clientX;
+              onWidth(Math.round(Math.min(active.max, Math.max(PANEL_MIN_WIDTH, next))));
             }}
-            onPointerUp={() => (drag.current = null)}
-            onPointerCancel={() => (drag.current = null)}
+            onPointerUp={(e) => endResize(e.pointerId)}
+            onPointerCancel={(e) => endResize(e.pointerId)}
+            onLostPointerCapture={(e) => endResize(e.pointerId)}
           />
         )}
         <header className="side-panel-head">
@@ -153,6 +186,20 @@ export function SidePanel({
               </span>
             )}
           </div>
+          {canPick && (
+            <button
+              type="button"
+              className="side-panel-btn"
+              data-box-capture-trigger=""
+              aria-label={pen ? "Highlight text" : "Box select"}
+              title={
+                pen ? "Highlight text or select a region" : "Select a region to attach to chat"
+              }
+              onClick={() => requestBoxCapture(pen ? "pen" : "box")}
+            >
+              <Icon name={pen ? "pen" : "box"} />
+            </button>
+          )}
           {actions}
           <button
             className="side-panel-btn side-panel-max"
@@ -184,7 +231,9 @@ export function SidePanel({
             <Icon name="close" />
           </button>
         </header>
-        <div className={`side-panel-body${flush ? " flush" : ""}`}>{children}</div>
+        <div className={`side-panel-body${flush ? " flush" : ""}`}>
+          <PanelPenContext value={setPen}>{children}</PanelPenContext>
+        </div>
       </aside>
     </>
   );

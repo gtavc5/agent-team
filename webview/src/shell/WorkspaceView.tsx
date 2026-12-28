@@ -81,7 +81,6 @@ import { FileOpenContext, workspaceRawUrl } from "../ui/fileRef";
 import { formatRelative } from "../ui/format";
 import { recordTelemetry } from "../ui/telemetry";
 import { telemetryTarget } from "../ui/telemetryEvents";
-import { shouldShowJumpToLatest } from "../viewport/jumpLatest";
 import { useTranscriptReading } from "../viewport/useTranscriptReading";
 import { GitBar } from "../workspace/GitBar";
 import { LazyOverlay } from "../workspace/LazyOverlay";
@@ -667,7 +666,7 @@ export const WorkspaceView = memo(function WorkspaceView({
     transcript,
     following,
     isFollowingTail,
-    latestVisible,
+    showJumpToLatest,
     pendingJump,
     jumpProgress,
     cancelPendingJump,
@@ -683,6 +682,7 @@ export const WorkspaceView = memo(function WorkspaceView({
     dismissSearch,
     startAsideJump,
     jumpToMessageInActiveWs,
+    jumpToMark,
     jumpToLatest,
     saveReadingPosition,
     forgetReadingPosition,
@@ -1168,14 +1168,6 @@ export const WorkspaceView = memo(function WorkspaceView({
   const isAnyRunning = activeWs?.agents.some(isAgentActive) ?? false;
   const scheduleAvailable =
     !!activeWs && activeWs.archivedAt == null && activeWs.agents.length > 0 && !projectSealed;
-  const showJumpToLatest = activeWs
-    ? shouldShowJumpToLatest({
-        following,
-        messagesLoaded: activeWs.messagesLoaded,
-        messageCount: activeWs.messages.length,
-        latestVisible,
-      })
-    : false;
 
   return (
     <>
@@ -1618,6 +1610,7 @@ export const WorkspaceView = memo(function WorkspaceView({
                     projectSealed={projectSealed}
                     showJumpToLatest={showJumpToLatest}
                     onJumpToLatest={jumpToLatest}
+                    onJumpToMark={jumpToMark}
                     onJumpToMessage={jumpToMessageInActiveWs}
                     onJumpToAside={jumpToAside}
                     onCreateWorkspace={onCreateWorkspace}
