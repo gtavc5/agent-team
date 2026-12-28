@@ -787,6 +787,13 @@
   margin-bottom: 8px;
 }
 .bi-group-title {
+  width: fit-content;
+  border-radius: var(--radius-xs);
+  outline-offset: 2px;
+  &:focus {
+    color: var(--accent-text);
+    outline: 2px solid var(--focus-ring);
+  }
   font-size: var(--fs-name);
   font-weight: 600;
   color: var(--text-strong);

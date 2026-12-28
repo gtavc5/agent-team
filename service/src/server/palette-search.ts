@@ -1,8 +1,9 @@
 import { readdir } from "node:fs/promises";
+import { setImmediate } from "node:timers/promises";
 import { excludesMatch, parseSearchQuery, scoreFileClauses } from "../../../shared/search-query";
 import { SEARCH_FILES_PAGE_SIZE } from "../../../shared/ws-protocol";
 import type { SearchHit, SearchScope } from "../../../shared/workspace-types";
-import type { ProjectInfo } from "../project/host";
+import type { Project } from "../project/store";
 import type { ProjectManager } from "../project/manager";
 import { readNote } from "../project/notes";
 import { repoHits, searchRoot } from "../repo/search";
@@ -20,102 +21,98 @@ export interface SearchHitsPage {
   more: boolean;
 }
 
-export async function projectHitsPage(
+type SearchProject = Pick<
+  Project,
+  "id" | "name" | "root" | "leadWorkspaceId" | "createdAt" | "archivedAt"
+>;
+type ProjectSearch = { projects: readonly SearchProject[]; query: string };
+
+function destination(p: SearchProject) {
+  return p.leadWorkspaceId
+    ? {
+        projectId: p.id,
+        workspaceId: p.leadWorkspaceId,
+        workspaceName: p.name,
+        timestamp: p.createdAt,
+        messageId: "",
+      }
+    : null;
+}
+
+const NOTE_LIMIT = 20;
+
+export async function noteHits(
   manager: ProjectManager,
-  { projects, query }: { projects: readonly ProjectInfo[]; query: string },
+  { projects, query }: ProjectSearch,
   signal: AbortSignal,
-  {
-    includeRepo = false,
-    activeProjectId,
-    offset = 0,
-  }: { includeRepo?: boolean; activeProjectId?: string; offset?: number } = {},
-): Promise<SearchHitsPage> {
-  if (!query || signal.aborted) return { hits: [], more: false };
+): Promise<SearchHit[]> {
   const parsed = parseSearchQuery(formulaText(query));
-  if (parsed.authors.length > 0 || parsed.clauses.length === 0) return { hits: [], more: false };
-  const issues = manager.issueSets();
-  const roots = new Set<string>();
+  if (parsed.authors.length || !parsed.clauses.length) return [];
   const hits: SearchHit[] = [];
-  const files: SearchHit[] = [];
-  const code: SearchHit[] = [];
-  const activeProject =
-    includeRepo && activeProjectId ? projects.find((p) => p.id === activeProjectId) : undefined;
-  const remaining = activeProject ? projects.filter((p) => p !== activeProject) : projects;
-  const queue = remaining.values();
-  async function scanProject(p: ProjectInfo) {
-    if (signal.aborted || !p.leadWorkspaceId) return;
-    const common = {
-      projectId: p.id,
-      workspaceId: p.leadWorkspaceId,
-      workspaceName: p.name,
-      timestamp: p.createdAt,
-      messageId: "",
-    };
-    const add = (kind: "board" | "note", targetId: string, text: string) => {
-      if (hits.length >= SEARCH_FILES_PAGE_SIZE) return;
+  for (const p of projects) {
+    if (signal.aborted) break;
+    const common = destination(p);
+    const dir = manager.paths(p.id)?.notesDir;
+    if (!common || !dir) continue;
+    let scanned = 0;
+    for (const name of await readdir(dir).catch(() => [])) {
+      if (!name.endsWith(".md")) continue;
+      // readNote is synchronous. Yield between batches for superseding socket requests.
+      if (scanned > 0 && scanned % 8 === 0) await setImmediate();
+      scanned++;
+      if (signal.aborted) return hits;
+      let note;
+      try {
+        note = readNote(dir, name.slice(0, -3));
+      } catch {
+        continue; // Missing, invalid or unsafe note.
+      }
+      const text = `${note.slug} ${note.content}`;
       const lower = formulaText(text).toLowerCase();
-      if (excludesMatch(lower, parsed.excludes)) return;
       const matchedClause = parsed.clauses.find((clause) =>
         clause.every((t) => lower.includes(t.toLowerCase())),
       );
-      if (!matchedClause) return;
-      const at = originalPosition(text, lower.indexOf(matchedClause[0].toLowerCase()));
-      if (at >= 0)
+      if (matchedClause && !excludesMatch(lower, parsed.excludes)) {
+        const at = originalPosition(text, lower.indexOf(matchedClause[0].toLowerCase()));
         hits.push({
           ...common,
-          kind,
-          targetId,
+          kind: "note",
+          targetId: note.slug,
           snippet: text.slice(Math.max(0, at - 60), at + 140),
         });
-    };
-    if (includeRepo) {
-      if (p.archivedAt || !p.root || signal.aborted) return;
-      const key = await searchRoot(p.root, signal).catch(() => null);
-      if (!key || roots.has(key) || signal.aborted) return;
-      roots.add(key);
-      // Collect per-project bounded hits first so active-project and exact/boundary
-      // relevance are ranked globally before the page slice.
-      const repoLimit = Math.min(200, Math.max(16, offset + SEARCH_FILES_PAGE_SIZE + 1));
-      for (const hit of await repoHits(p.root, query, signal, repoLimit)) {
-        (hit.kind === "file" ? files : code).push({ ...common, ...hit });
-      }
-      return;
-    }
-    for (const o of p.objectives) {
-      if ("error" in o) continue;
-      add(
-        "board",
-        o.id,
-        [
-          o.id,
-          o.title,
-          o.goal,
-          o.context,
-          o.notes,
-          ...o.tasks.map((t) => t.text),
-          ...o.decisions.flatMap((d) => [d.question, d.outcome]),
-        ].join(" "),
-      );
-    }
-    for (const m of issues[p.id] ?? []) {
-      if ("error" in m) continue;
-      for (const group of [m, ...m.groups]) {
-        add("board", group.id, [group.id, group.title, group.notes].join(" "));
-        for (const issue of group.issues) add("board", issue.id, `${issue.id} ${issue.text}`);
+        if (hits.length >= NOTE_LIMIT) return hits;
       }
     }
-    const dir = manager.paths(p.id)?.notesDir;
-    if (dir)
-      for (const name of await readdir(dir).catch(() => [])) {
-        if (signal.aborted) return;
-        if (!name.endsWith(".md")) continue;
-        try {
-          const note = readNote(dir, name.slice(0, -3));
-          add("note", note.slug, `${note.slug} ${note.content}`);
-        } catch {
-          /* Missing, invalid or unsafe note. */
-        }
-      }
+  }
+  return hits;
+}
+
+export async function repoHitsPage(
+  { projects, query }: ProjectSearch,
+  signal: AbortSignal,
+  { activeProjectId, offset = 0 }: { activeProjectId?: string; offset?: number } = {},
+): Promise<SearchHitsPage> {
+  const parsed = parseSearchQuery(query);
+  if (parsed.authors.length || !parsed.clauses.length) return { hits: [], more: false };
+  const roots = new Set<string>();
+  const files: SearchHit[] = [];
+  const code: SearchHit[] = [];
+  const activeProject = activeProjectId
+    ? projects.find((p) => p.id === activeProjectId)
+    : undefined;
+  const remaining = activeProject ? projects.filter((p) => p !== activeProject) : projects;
+  const queue = remaining.values();
+  async function scanProject(p: SearchProject) {
+    const common = destination(p);
+    if (!common || p.archivedAt || !p.root || signal.aborted) return;
+    const key = await searchRoot(p.root, signal).catch(() => null);
+    if (!key || roots.has(key) || signal.aborted) return;
+    roots.add(key);
+    // Rank bounded per-project hits globally before slicing the page.
+    const repoLimit = Math.min(200, offset + SEARCH_FILES_PAGE_SIZE + 1);
+    for (const hit of await repoHits(p.root, parsed, signal, repoLimit)) {
+      (hit.kind === "file" ? files : code).push({ ...common, ...hit });
+    }
   }
   async function scan() {
     for (const p of queue) {
@@ -127,7 +124,6 @@ export async function projectHitsPage(
   // linked worktree from another project cannot claim its root first.
   if (activeProject) await scanProject(activeProject);
   await Promise.all([scan(), scan()]);
-  if (!includeRepo) return { hits, more: false };
   const projectBoost = (hit: SearchHit) =>
     activeProjectId && hit.projectId === activeProjectId ? 1 : 0;
   // Total deterministic ordering across concurrent project scans so pagination
@@ -156,15 +152,6 @@ export async function projectHitsPage(
       files.length > offset + SEARCH_FILES_PAGE_SIZE ||
       code.length > offset + SEARCH_FILES_PAGE_SIZE,
   };
-}
-
-export async function projectHits(
-  manager: ProjectManager,
-  input: { projects: readonly ProjectInfo[]; query: string },
-  signal: AbortSignal,
-  opts: { includeRepo?: boolean; activeProjectId?: string } = {},
-): Promise<SearchHit[]> {
-  return (await projectHitsPage(manager, input, signal, opts)).hits;
 }
 
 const SNIPPET_BEFORE = 24;

@@ -3,6 +3,7 @@ import {
   useEffect,
   useEffectEvent,
   useLayoutEffect,
+  useMemo,
   useId,
   useRef,
   useState,
@@ -12,7 +13,6 @@ import {
   parsePaletteQuery,
   parseSearchQuery,
   scoreFileClauses,
-  type ParsedSearchQuery,
 } from "../../../shared/search-query";
 import {
   MAX_SEARCH_OFFSET,
@@ -22,7 +22,7 @@ import {
 import type { AgentInfo, SearchHit, SearchScope, Workspace } from "../domain/client";
 import {
   useConnectionStatus,
-  useProjects,
+  shallowEqual,
   useServerClient,
   useServerSelector,
   useWorkspaces,
@@ -32,17 +32,18 @@ import { Icon } from "../ui/Icon";
 import { isImeKeyEvent } from "../ui/ime";
 import { recordTelemetry } from "../ui/telemetry";
 import { formatRelative } from "../ui/format";
-import type { BoardTarget } from "../project/board";
-import { issueEntries } from "../project/issues";
+import { searchBoard, type BoardTarget } from "../project/board";
+import { scoreLocalQuery } from "../ui/localSearch";
+import { matchQuickPrefix, type Category, type Picker } from "./prefix";
+import type { PaletteAction } from "./actions";
 import { NeedReasons, NeedsAvatars, type Attention } from "../workspace/attention";
-import { workspaceStatus } from "../workspace/agents";
+import { sessionFields, workspaceStatus } from "../workspace/agents";
 import { useQuickSwitch } from "./quickSwitch";
 import { AgentAvatar } from "../workspace/avatar";
 import Hit from "./Snippet";
 
-export type Picker = "session" | "agent" | "project";
-type Category = "Archived" | "Issues" | "Files";
 interface Props {
+  actions: PaletteAction[];
   needs: Attention["items"];
   focusSearch: boolean;
   onWorkspaces?: () => void;
@@ -62,7 +63,8 @@ type Row = { group: string; key: string; score?: number } & (
   | { scope: string; name: string; root?: string | null }
   | { fromAuthor: string; authorAgent?: AgentInfo; subtitle?: string }
   | { hit: SearchHit }
-  | { issue: string; text: string; projectId: string; projectName: string }
+  | { action: PaletteAction }
+  | { target: BoardTarget; text: string; projectId: string; projectName: string }
   | { agent: AgentInfo }
   | { loadMore: true }
 );
@@ -70,70 +72,22 @@ type Row = { group: string; key: string; score?: number } & (
 const groups = {
   said: "Messages",
   aside: "Asides",
-  board: "Board",
-  note: "Notes",
   subagent: "Subagents",
   tool_call: "Tool calls",
   thinking: "Thinking",
   tool_output: "Tool output",
   file: "Files",
   code: "Code",
+  board: "Board",
+  note: "Notes",
 } as const;
 
 const GROUP_ORDER = Object.values(groups);
-
-// Score local rows (Sessions / Issues) with full OR, AND, "quoted phrase", and -exclude semantics.
-function scoreLocalQuery(
-  fields: readonly (string | null | undefined)[],
-  parsed: ParsedSearchQuery,
-  fuzzy: (query: string, fields: (string | null | undefined)[]) => number | null,
-): number | null {
-  const joined = fields.filter(Boolean).join(" ");
-  if (excludesMatch(joined, parsed.excludes)) return null;
-  if (parsed.richClauses.length === 0) return 0;
-  const lowerFields = fields.map((f) => (f ?? "").toLowerCase());
-  let best: number | null = null;
-  for (const clause of parsed.richClauses) {
-    let total = 0;
-    let matched = true;
-    for (const term of clause) {
-      if (term.quoted) {
-        const needle = term.text.toLowerCase();
-        if (!lowerFields.some((f) => f.includes(needle))) {
-          matched = false;
-          break;
-        }
-        total += 100;
-      } else {
-        const s = fuzzy(term.text, [...fields]);
-        if (s === null) {
-          matched = false;
-          break;
-        }
-        total += s;
-      }
-    }
-    if (matched && (best === null || total > best)) best = total;
-  }
-  return best;
-}
-
-// Alfred-style quick prefixes at the start of the query (after any @project scope).
-type QuickPrefix =
-  | { kind: "category"; category: Category; rest: string }
-  | { kind: "picker"; picker: Picker; rest: string };
-
-function matchQuickPrefix(text: string): QuickPrefix | null {
-  if (text.startsWith("'")) return { kind: "category", category: "Files", rest: text.slice(1) };
-  if (/^f\s/i.test(text)) return { kind: "category", category: "Files", rest: text.slice(2) };
-  if (/^i\s/i.test(text)) return { kind: "category", category: "Issues", rest: text.slice(2) };
-  if (/^a\s/i.test(text)) return { kind: "category", category: "Archived", rest: text.slice(2) };
-  if (/^s\s/i.test(text)) return { kind: "picker", picker: "session", rest: text.slice(2) };
-  return null;
-}
+const byScore = (a: Row, b: Row) => (b.score ?? 0) - (a.score ?? 0);
 
 export default function CommandPalette({
   initial,
+  actions,
   needs,
   focusSearch,
   onWorkspaces,
@@ -148,13 +102,22 @@ export default function CommandPalette({
 }: Props) {
   const client = useServerClient();
   const workspaces = useWorkspaces();
-  const projects = useProjects();
+  const projects = useServerSelector(
+    (s) =>
+      s.projects.map(({ id, name, root, archivedAt, objectives }) => ({
+        id,
+        name,
+        root,
+        archivedAt,
+        objectives,
+      })),
+    (a, b) => a.length === b.length && a.every((p, i) => shallowEqual(p, b[i])),
+  );
   const issues = useServerSelector((s) => s.issues);
-  const initialPrefix = matchQuickPrefix(initial.text);
+  const initialPrefix = focusSearch ? matchQuickPrefix(initial.text) : null;
   const [category, setCategory] = useState<Category | undefined>(() =>
     initialPrefix?.kind === "category" ? initialPrefix.category : undefined,
   );
-  const results = useServerSelector((s) => s.searchResults);
   const { connected, connectionEpoch, snapshotReady } = useConnectionStatus();
   const [value, setValue] = useState(() =>
     initialPrefix?.kind === "category"
@@ -167,57 +130,70 @@ export default function CommandPalette({
   const [filter, setFilter] = useState(() =>
     initialPrefix?.kind === "picker" ? initialPrefix.rest : "",
   );
-  const initialPickerApplied = useRef(false);
-  useEffect(() => {
-    if (initialPickerApplied.current) return;
-    initialPickerApplied.current = true;
-    if (initialPrefix?.kind === "picker") setPicker(initialPrefix.picker);
-  }, [initialPrefix, setPicker]);
   const supportsSession = useServerSelector((s) => s.sessionSearch);
   const room = within && workspaces.find((w) => w.id === within.workspaceId);
   const author = room?.agents.find((a) => a.id === within?.agentId);
   const [selected, setSelected] = useState("");
   const [showSyntax, setShowSyntax] = useState(false);
   const [loadingMoreOffset, setLoadingMoreOffset] = useState<number | null>(null);
-  const [composing, setComposing] = useState(false);
+  const [composition, setComposition] = useState<string>();
+  const composing = composition !== undefined;
   const compositionEnd = useRef(initial.compositionEnd);
   const started = useRef(false);
   const input = useRef<HTMLInputElement>(null);
   const list = useId();
   const query = value.trim();
   // Session-scoped text is literal, even when it starts with @project.
-  const scope = within ? undefined : parsePaletteQuery(value, projects);
+  const actionMode = category === "Actions";
+  const scope = useMemo(
+    () => (within || actionMode ? undefined : parsePaletteQuery(value, projects)),
+    [value, projects, within, actionMode],
+  );
   const term = scope?.query ?? query;
-  const parsedTerm = parseSearchQuery(term);
-  const fileRankClauses = parsedTerm.clauses;
+  const parsedTerm = useMemo(() => parseSearchQuery(term), [term]);
+
   // Keep the wire query intact. Only a trailing space commits the scope pill.
   const prefix = scope && /\s$/.test(scope.prefix) ? scope.prefix : "";
   const typed = prefix ? value.trimStart().slice(prefix.length) : value;
   const unavailable = !!within && (!room || !supportsSession);
   const wantFiles = category === "Files";
   const local = category && !wantFiles;
-  const request =
-    !local && (term || within) && !unavailable && !composing && !picker ? query : null;
+  const request = !local && (term || within) && !unavailable && !picker ? query : null;
 
   const activeWs = activeWsId ? workspaces.find((w) => w.id === activeWsId) : undefined;
   const activeProjectId = activeWs?.projectLink?.projectId;
 
+  const remote = request !== null;
+  // An intermediate response can arrive while the next request is debouncing.
+  // Keep the last displayed page until a response matches the committed query.
+  const results = useServerSelector(
+    (s) => s.searchResults,
+    (previous, next) => previous === next || (remote && next.query !== request),
+  );
+
+  const inFlight = useRef(false);
+  useEffect(() => {
+    if (!remote) return;
+    return () => {
+      if (inFlight.current && client.getState().connected) client.searchServer("");
+      inFlight.current = false;
+    };
+  }, [client, remote]);
+
   useEffect(() => {
     setLoadingMoreOffset(null);
     if (!connected || !snapshotReady || request === null) return;
-    let sent = false;
+
     const timer = setTimeout(() => {
-      sent = client.searchServer(request, within, wantFiles, activeProjectId);
+      const sent = client.searchServer(request, within, wantFiles, activeProjectId);
+      if (sent) inFlight.current = true;
       if (sent && !started.current) {
         started.current = true;
         recordTelemetry("search.start");
       }
     }, 150);
-    // Cancel the previous repo scan immediately, not after the next debounce.
-    return () => {
-      clearTimeout(timer);
-      if (sent && client.getState().connected) client.searchServer("");
-    };
+    // The next request supersedes the previous scan on the server.
+    return () => clearTimeout(timer);
   }, [
     client,
     request,
@@ -234,14 +210,66 @@ export default function CommandPalette({
   const owner = (w: Workspace) => w.projectLink && byProject.get(w.projectLink.projectId);
   const archivedAt = (w: Workspace) => w.archivedAt ?? owner(w)?.archivedAt;
   const home = !picker && !within && !query && !category;
-  const { order, activeAsides } = useQuickSwitch(home, workspaces, activeWsId, needs, archivedAt);
+  const { order, activeAsides, switchRank } = useQuickSwitch(
+    home,
+    workspaces,
+    activeWsId,
+    needs,
+    archivedAt,
+  );
   const addSession = (group: string, session: Workspace) =>
     rows.push({ group, key: session.id, session });
-  const byScore = (a: Row, b: Row) => (b.score ?? 0) - (a.score ?? 0);
   const choosingProject =
-    picker === "project" || (!picker && !within && query.startsWith("@") && !scope?.prefix);
+    picker === "project" ||
+    (!picker && !within && !actionMode && query.startsWith("@") && !scope?.prefix);
   const authorMatch = !picker && !category ? /(?:^|\s)from:([^\s"]*)$/i.exec(typed) : null;
   const choosingAuthor = authorMatch !== null;
+  // Message deltas replace Workspace objects. Match only a projection of
+  // searchable fields, then attach the live workspace for display and Peek.
+  const candidates = useServerSelector(
+    (s) => s.workspaces.map((ws) => ({ id: ws.id, fields: sessionFields(ws, owner(ws)?.name) })),
+    (a, b) =>
+      a.length === b.length &&
+      a.every(({ id, fields }, i) => id === b[i].id && shallowEqual(fields, b[i].fields)),
+  );
+  const findSessions =
+    picker === "session" || (!picker && !within && !home && (!category || category === "Archived"));
+  const sessionScores = useMemo(() => {
+    const scores = new Map<string, number>();
+    if (findSessions) {
+      const parsed = picker ? parseSearchQuery(filter) : parsedTerm;
+      for (const { id, fields } of candidates) {
+        const score = scoreLocalQuery(parsed, fields);
+        if (score !== null) scores.set(id, score);
+      }
+    }
+    return scores;
+  }, [findSessions, candidates, picker, filter, parsedTerm]);
+  const boardRows = useMemo(() => {
+    if (!scope || picker || (category !== "Issues" && (category || !term))) return [];
+    const matches: Row[] = [];
+    for (const project of scope.projects) {
+      for (const { target, text, score } of searchBoard(
+        project,
+        issues[project.id] ?? [],
+        parsedTerm,
+      )) {
+        matches.push({
+          group: target.kind === "objective" ? "Objectives" : "Issues",
+          score,
+          key: JSON.stringify([project.id, target.kind, target.moduleId, target.id]),
+          target,
+          text,
+          projectId: project.id,
+          projectName: project.name,
+        });
+      }
+    }
+    return matches.sort(
+      (a, b) =>
+        Number(a.group === "Objectives") - Number(b.group === "Objectives") || byScore(a, b),
+    );
+  }, [scope, picker, category, term, issues, parsedTerm]);
   if (picker === "agent") {
     for (const agent of room?.agents ?? []) {
       const score = fuzzyScore(filter, [agent.name, agent.model]);
@@ -255,40 +283,14 @@ export default function CommandPalette({
       if (!ws || ws.id === activeWsId || archivedAt(ws) != null) continue;
       addSession(group, ws);
     }
-  } else if (!picker && category === "Issues" && scope) {
-    if (parsedTerm.authors.length === 0) {
-      for (const p of scope.projects) {
-        for (const { issue } of issueEntries(issues[p.id] ?? [])) {
-          const fields = [issue.id, p.name, issue.text, ...issue.tags];
-          const score = scoreLocalQuery(fields, parsedTerm, fuzzyScore);
-          if (score === null) continue;
-          rows.push({
-            group: "Issues",
-            score,
-            key: "issue/" + p.id + "/" + issue.id,
-            issue: issue.id,
-            text: issue.text,
-            projectName: p.name,
-            projectId: p.id,
-          });
-        }
-      }
-      rows.sort(byScore);
-    }
-  } else if (
-    picker === "session" ||
-    (!picker && !within && !wantFiles && parsedTerm.authors.length === 0)
-  ) {
+  } else if (findSessions) {
     for (const ws of workspaces) {
       if (scope && !scope.includesSession(ws.projectLink?.projectId)) continue;
       const past = archivedAt(ws) != null;
       if (category === "Archived" && !past) continue;
       if (!category && !picker && past) continue;
-      const fields = [ws.name, owner(ws)?.name, ws.git?.branch];
-      const score = picker
-        ? fuzzyScore(filter, fields)
-        : scoreLocalQuery(fields, parsedTerm, fuzzyScore);
-      if (score === null) continue;
+      const score = sessionScores.get(ws.id);
+      if (score === undefined) continue;
       const group =
         picker && ws.id === activeWsId ? "This session" : past ? "Archived" : "Sessions";
       rows.push({ group, key: ws.id, session: ws, score });
@@ -298,6 +300,9 @@ export default function CommandPalette({
         Number(b.group === "This session") - Number(a.group === "This session") ||
         Number(a.group === "Archived") - Number(b.group === "Archived") ||
         byScore(a, b) ||
+        ((picker ? filter : term)
+          ? (switchRank.get(b.key) ?? 0) - (switchRank.get(a.key) ?? 0)
+          : 0) ||
         ("session" in a && "session" in b
           ? a.group === "Archived"
             ? archivedAt(b.session)! - archivedAt(a.session)!
@@ -306,6 +311,23 @@ export default function CommandPalette({
           : 0),
     );
   }
+  rows.push(...boardRows);
+  const showActions =
+    !picker &&
+    !within &&
+    !prefix &&
+    (actionMode || (!category && !!term && !choosingProject && !choosingAuthor));
+  const actionRows = useMemo(() => {
+    if (!showActions) return [];
+    const matches: Row[] = [];
+    for (const action of actions) {
+      const score = scoreLocalQuery(parsedTerm, [action.label, ...action.aliases]);
+      if (score !== null && (actionMode || score >= 900))
+        matches.push({ group: "Actions", key: "action/" + action.id, action, score });
+    }
+    return matches.sort(byScore);
+  }, [actions, parsedTerm, actionMode, showActions]);
+  rows.push(...actionRows);
   if (choosingProject) {
     const text = picker ? filter : query.slice(1);
     const suggestions: Row[] = [];
@@ -370,31 +392,48 @@ export default function CommandPalette({
     }
   }
   // Legacy servers omit `results.files` and return all hit kinds in one batch.
-  const filesAligned = results.files === undefined || results.files === wantFiles;
-  const waiting =
-    request !== null &&
-    (results.query !== request ||
-      results.scope?.workspaceId !== within?.workspaceId ||
-      results.scope?.agentId !== within?.agentId ||
-      !filesAligned);
-  if (request !== null && !waiting) {
+  const compatible =
+    (results.files === undefined || results.files === wantFiles) &&
+    results.scope?.workspaceId === within?.workspaceId &&
+    results.scope?.agentId === within?.agentId;
+  const waiting = remote && (!compatible || results.query !== request);
+  const stale = waiting || composing;
+  const remoteTerm = waiting
+    ? results.scope
+      ? results.query
+      : parsePaletteQuery(results.query, projects).query
+    : term;
+  if (remote && compatible) {
+    const previous = waiting ? parseSearchQuery(remoteTerm) : parsedTerm;
+    const seen = new Set<string>();
     const grouped = new Map<string, Row[]>();
     for (const hit of results.hits) {
       const isRepoHit = hit.kind === "file" || hit.kind === "code";
       if (wantFiles ? !isRepoHit : isRepoHit) continue;
-      if (isRepoHit && parsedTerm.authors.length > 0) continue;
+      if (isRepoHit && previous.authors.length > 0) continue;
       if (
-        parsedTerm.excludes.length > 0 &&
-        excludesMatch(`${hit.path ?? ""} ${hit.snippet}`, parsedTerm.excludes)
+        previous.excludes.length > 0 &&
+        excludesMatch(`${hit.path ?? ""} ${hit.snippet}`, previous.excludes)
       )
         continue;
       const group = groups[hit.kind ?? "said"];
+      const key = JSON.stringify([
+        group,
+        hit.workspaceId,
+        hit.messageId,
+        hit.projectId,
+        hit.targetId,
+        hit.path,
+        hit.line,
+      ]);
+      if (seen.has(key)) continue;
+      seen.add(key);
       const matches = grouped.get(group) ?? [];
       const fileScore =
-        hit.kind === "file" && hit.path ? scoreFileClauses(hit.path, fileRankClauses) : 0;
+        hit.kind === "file" && hit.path ? scoreFileClauses(hit.path, previous.clauses) : 0;
       matches.push({
         group,
-        key: group + "/" + matches.length,
+        key,
         hit,
         ...(isRepoHit && { score: fileScore }),
       });
@@ -436,12 +475,15 @@ export default function CommandPalette({
   if (hasMoreResults) {
     rows.push({ group: "More", key: "__load_more__", loadMore: true });
   }
-  const index = Math.max(
-    0,
-    rows.findIndex((row) => row.key === selected),
-  );
+  const index = selected
+    ? rows.findIndex((row) => row.key === selected)
+    : rows.findIndex((row) => !waiting || !("hit" in row));
   const currentRow = rows[index];
-  const active = rows.length ? `${list}-${index}` : undefined;
+  const active = currentRow ? `${list}-${index}` : undefined;
+  const selectedKey = currentRow?.key;
+  useLayoutEffect(() => {
+    if (!selected && selectedKey) setSelected(selectedKey);
+  }, [selected, selectedKey]);
   useEffect(() => {
     if (!index) document.getElementById(list)?.scrollTo?.(0, 0);
     else if (active) document.getElementById(active)?.scrollIntoView?.({ block: "nearest" });
@@ -450,13 +492,15 @@ export default function CommandPalette({
   const resumeKeys = useEffectEvent(() => {
     if (!rows.length) return;
     const target = rows[((initial.move % rows.length) + rows.length) % rows.length];
-    if (initial.enter) choose(target);
+    // A buffered Enter may navigate, but must never invoke an unseen command.
+    if (initial.enter && !("action" in target)) choose(target);
     else if (initial.move) setSelected(target.key);
   });
+  const resumed = useRef(false);
   useLayoutEffect(() => {
     // A warm dialog owns initial focus and must first remember its opener.
-    if (!initial.focused) return;
-    initial.focused = false;
+    if (!initial.focused || resumed.current) return;
+    resumed.current = true;
     input.current?.focus();
     resumeKeys();
   }, [initial]);
@@ -464,16 +508,25 @@ export default function CommandPalette({
   const availableTabs: readonly (Category | undefined)[] =
     scope?.chats && category !== "Files" && category !== "Issues"
       ? [undefined, "Archived"]
-      : [undefined, "Files", "Issues", "Archived"];
+      : [undefined, "Files", "Issues", "Archived", ...(!prefix ? ["Actions" as const] : [])];
 
   function change(text: string) {
     setValue(text);
     setSelected("");
   }
   function handleInputChange(nextTyped: string) {
-    if (!picker && !within && !category) {
+    // Cancelling composition can emit both compositionend and input with the
+    // unchanged value. Keep the selected destination, even if it disappeared.
+    if (nextTyped === (picker ? filter : typed)) return;
+    if (picker) {
+      setSelected("");
+      setFilter(nextTyped);
+      return;
+    }
+    if (focusSearch && !within && !category) {
       const quick = matchQuickPrefix(nextTyped);
       if (quick?.kind === "picker") {
+        setValue(prefix);
         setFilter(quick.rest);
         setPicker(quick.picker);
         setSelected("");
@@ -515,14 +568,16 @@ export default function CommandPalette({
     pick();
   }
   function groupTitle(group: string) {
-    if (!home || (group !== "Active" && group !== "Needs you")) return group;
+    if (!home || !["Active", "Needs you", "Unread"].includes(group)) return group;
     const changed = rows.some(
       (row) =>
         row.group === group &&
         "session" in row &&
-        (group === "Active"
-          ? workspaceStatus(row.session, activeAsides.has(row.key)) === "idle"
-          : !needs.some((n) => n.id === row.key)),
+        (group === "Unread"
+          ? !row.session.unread
+          : group === "Active"
+            ? workspaceStatus(row.session, activeAsides.has(row.key)) === "idle"
+            : !needs.some((n) => n.id === row.key)),
     );
     return changed ? "Sessions" : group;
   }
@@ -531,6 +586,7 @@ export default function CommandPalette({
     pick();
   }
   function choose(row: Row) {
+    if (stale && ("hit" in row || "loadMore" in row)) return;
     if ("agent" in row) {
       if (!room) return;
       setWithin({ workspaceId: room.id, agentId: row.agent.id });
@@ -565,7 +621,8 @@ export default function CommandPalette({
       return;
     }
     onClose();
-    if ("issue" in row) return onBoard(row.projectId, { kind: "issue", id: row.issue });
+    if ("action" in row) return row.action.run();
+    if ("target" in row) return onBoard(row.projectId, row.target);
     if ("session" in row) return onPeek(row.session.id);
     const { workspaceId, path, line, kind, projectId, targetId, messageId } = row.hit;
     if (path && (kind === "file" || kind === "code")) return onFile(workspaceId, path, line);
@@ -585,19 +642,23 @@ export default function CommandPalette({
     simpleToken((activeWs?.agents.find((a) => a.isDefault) ?? activeWs?.agents[0])?.name, 12) ??
     "agent";
 
+  const hint = (label: string, example: string) =>
+    focusSearch ? label + "…  " + example : label + "…";
   const placeholder = picker
     ? `Find a${picker === "agent" ? "n" : ""} ${picker}…`
-    : within
-      ? `Search in ${room?.name ?? "session"}…  "exact" -skip`
-      : category === "Files"
-        ? "Files & code…  config.ts  router.ts:42  -test"
-        : category === "Issues"
-          ? "Filter issues…  compaction  -done"
-          : category === "Archived"
-            ? `Search archived…  @${sampleProject} -old`
-            : prefix
-              ? `Search…  from:${sampleAuthor} "exact" -skip`
-              : `Search…  @${sampleProject} from:${sampleAuthor} "exact" -skip`;
+    : category === "Actions"
+      ? "Find an action…"
+      : within
+        ? hint(`Search in ${room?.name ?? "session"}`, '"exact" -skip')
+        : category === "Files"
+          ? hint("Files & code", "config.ts  router.ts:42  -test")
+          : category === "Issues"
+            ? hint("Issues & objectives", "compaction  -done")
+            : category === "Archived"
+              ? hint("Search archived", `@${sampleProject} -old`)
+              : prefix
+                ? hint("Search", `from:${sampleAuthor} "exact" -skip`)
+                : hint("Search", `@${sampleProject} from:${sampleAuthor} "exact" -skip`);
 
   return (
     <>
@@ -625,23 +686,24 @@ export default function CommandPalette({
           aria-label="Sessions, files, code…"
           placeholder={placeholder}
           autoComplete="off"
+          autoCorrect="off"
+          autoCapitalize="off"
+          spellCheck={false}
+          enterKeyHint="search"
           aria-expanded="true"
           aria-controls={list}
           aria-activedescendant={active}
-          value={picker ? filter : typed}
+          value={composition ?? (picker ? filter : typed)}
           onChange={(e) => {
-            if (picker) {
-              setSelected("");
-              setFilter(e.target.value);
-            } else if (composing || (e.nativeEvent as InputEvent).isComposing) {
-              change(prefix + e.target.value);
-            } else handleInputChange(e.target.value);
+            if (composing || (e.nativeEvent as InputEvent).isComposing)
+              setComposition(e.target.value);
+            else handleInputChange(e.target.value);
           }}
-          onCompositionStart={() => setComposing(true)}
+          onCompositionStart={(e) => setComposition(e.currentTarget.value)}
           onCompositionEnd={(e) => {
             compositionEnd.current = e.timeStamp;
-            setComposing(false);
-            if (!picker) handleInputChange(e.currentTarget.value);
+            setComposition(undefined);
+            handleInputChange(e.currentTarget.value);
           }}
           onKeyDown={(e) => {
             if (isImeKeyEvent(e, composing, compositionEnd.current)) return;
@@ -702,7 +764,7 @@ export default function CommandPalette({
             if (!rows.length) return;
             if (e.key === "Enter") {
               e.preventDefault();
-              choose(rows[index]);
+              if (currentRow) choose(currentRow);
             } else if (
               e.key === "ArrowDown" ||
               e.key === "ArrowUp" ||
@@ -710,7 +772,11 @@ export default function CommandPalette({
             ) {
               e.preventDefault();
               const down = e.key === "ArrowDown" || e.key === "n";
-              setSelected(rows[(index + (down ? 1 : -1) + rows.length) % rows.length].key);
+              setSelected(
+                rows[
+                  ((index < 0 && !down ? 0 : index) + (down ? 1 : -1) + rows.length) % rows.length
+                ].key,
+              );
             }
           }}
         />
@@ -751,7 +817,7 @@ export default function CommandPalette({
                 })}
               </div>
             )}
-            {!within && !prefix && (
+            {!within && !prefix && category !== "Actions" && (
               <button
                 type="button"
                 className="btn-inline btn-quiet"
@@ -760,18 +826,20 @@ export default function CommandPalette({
                 Project <Icon name="chevronDown" />
               </button>
             )}
-            <button
-              type="button"
-              className="btn-inline btn-quiet"
-              aria-label="Choose session"
-              title={room?.name ?? "Search in a session"}
-              onClick={() => pick("session")}
-            >
-              <span className="clip">
-                {within ? (room?.name ?? "Session unavailable") : "In session"}
-              </span>
-              <Icon name="chevronDown" />
-            </button>
+            {category !== "Actions" && (
+              <button
+                type="button"
+                className="btn-inline btn-quiet"
+                aria-label="Choose session"
+                title={room?.name ?? "Search in a session"}
+                onClick={() => pick("session")}
+              >
+                <span className="clip">
+                  {within ? (room?.name ?? "Session unavailable") : "In session"}
+                </span>
+                <Icon name="chevronDown" />
+              </button>
+            )}
             {within && room && (room.agents.length > 1 || within.agentId) && (
               <button
                 type="button"
@@ -829,6 +897,7 @@ export default function CommandPalette({
               }
               role="option"
               aria-selected={i === index}
+              aria-disabled={(("hit" in row || "loadMore" in row) && stale) || undefined}
               aria-busy={"loadMore" in row ? loadingMore : undefined}
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => choose(row)}
@@ -851,13 +920,27 @@ export default function CommandPalette({
                   need={needs.find((n) => n.id === row.session.id)}
                   aside={activeAsides.has(row.session.id)}
                 />
-              ) : "issue" in row ? (
+              ) : "action" in row ? (
                 <>
-                  <span className="palette-type">Issue</span>
+                  <span className="palette-type">Action</span>
+                  <div className="palette-main">
+                    <strong>{row.action.label}</strong>
+                  </div>
+                  {row.action.shortcut && (
+                    <span>
+                      <kbd>{row.action.shortcut}</kbd>
+                    </span>
+                  )}
+                </>
+              ) : "target" in row ? (
+                <>
+                  <span className="palette-type">
+                    {row.target.kind[0].toUpperCase() + row.target.kind.slice(1)}
+                  </span>
                   <div className="palette-main">
                     <strong>
                       <span className="palette-project clip">{row.projectName}</span>
-                      <span className="clip">{row.issue}</span>
+                      <span className="clip">{row.target.id}</span>
                     </strong>
                     <span className="palette-hit">{row.text}</span>
                   </div>
@@ -869,7 +952,7 @@ export default function CommandPalette({
                   <span className="clip">{row.agent.model}</span>
                 </>
               ) : "hit" in row ? (
-                <Hit hit={row.hit} term={term} scoped={!!within} />
+                <Hit hit={row.hit} term={remoteTerm} scoped={!!within} />
               ) : "scope" in row ? (
                 <>
                   <span className="palette-type">{row.key === "chats" ? "Chats" : "Project"}</span>
@@ -945,8 +1028,12 @@ export default function CommandPalette({
           </span>
           <span>Exclude</span>
           <span>
-            <code>@{sampleProject}</code> <code>from:{sampleAuthor}</code> <code>'file</code>{" "}
-            <code>s </code>
+            <code>@{sampleProject}</code> <code>from:{sampleAuthor}</code>{" "}
+            {focusSearch && (
+              <>
+                <code>'file</code> <code>s </code>
+              </>
+            )}
           </span>
           <span>Scope</span>
         </div>
@@ -1063,6 +1150,11 @@ function QuickRow({
         {ws.name}
       </strong>
       {project !== ws.name && <small className="clip">{project ?? "Chats"}</small>}
+      {!!ws.unread && (
+        <span role="img" className="attention-badge" aria-label={`${ws.unread} unread`}>
+          {ws.unread}
+        </span>
+      )}
       {need && <NeedReasons reasons={need.reasons} />}
     </>
   );

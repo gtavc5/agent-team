@@ -82,23 +82,27 @@ export function VerificationPanel({
   workspace,
   chrome,
   previewLink,
+  shell,
+  selectTab,
 }: {
   workspace: Workspace;
   chrome: ReturnType<typeof useWorkspacePanels>["filesChrome"];
   previewLink?: { url: string };
+  shell: boolean;
+  selectTab: ReturnType<typeof useWorkspacePanels>["selectVerificationTab"];
 }) {
-  const [shell, setShell] = useState(false);
-  useEffect(() => {
-    if (previewLink) setShell(false);
-  }, [previewLink]);
   return (
     <SidePanel title="Verify" subtitle={workspace.name} {...chrome}>
       <div className="verification-tabs">
-        <button className="btn-inline" aria-pressed={!shell} onClick={() => setShell(false)}>
+        <button
+          className="btn-inline"
+          aria-pressed={!shell}
+          onClick={() => selectTab("verification")}
+        >
           <Icon name="globe" />
           Preview
         </button>
-        <button className="btn-inline" aria-pressed={shell} onClick={() => setShell(true)}>
+        <button className="btn-inline" aria-pressed={shell} onClick={() => selectTab("terminal")}>
           <Icon name="input" />
           WebShell
         </button>

@@ -676,13 +676,18 @@ export class ServerClient {
     this.send({ type: "cancel_subagent", workspaceId: wsId, agentId, taskId });
   };
 
-  // Plays the synthetic rendering-review fixture through the same dispatch
-  // path as live server frames. Returns the demo workspace id.
-  startReplayDemo = (): string => {
-    void import("../dev/replayFixture").then(({ startDemoReplay }) =>
-      startDemoReplay(this.handleServerMessage).catch((e) => console.error("[replay-demo]", e)),
-    );
-    return "replay-demo";
+  // The lazy replay deletes and then creates its workspace on separate frames.
+  // Selecting before creation would trigger the missing-workspace fallback.
+  startReplayDemo = (onCreated: (id: string) => void): void => {
+    void import("../dev/replayFixture")
+      .then(({ startDemoReplay, DEMO_WS_ID }) =>
+        startDemoReplay((frame) => {
+          this.handleServerMessage(frame);
+          if (frame.type === "workspace_created" && frame.workspace.id === DEMO_WS_ID)
+            onCreated(DEMO_WS_ID);
+        }),
+      )
+      .catch((e) => console.error("[replay-demo]", e));
   };
 
   // Resolves to whether the message went out; the caller keeps the draft

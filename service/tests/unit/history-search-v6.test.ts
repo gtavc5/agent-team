@@ -3,7 +3,7 @@ import { describe, expect, it, onTestFinished } from "vitest";
 import * as path from "node:path";
 import { execFileSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
-import { projectHits, sidebarHits } from "../../src/server/palette-search";
+import { noteHits, repoHitsPage, sidebarHits } from "../../src/server/palette-search";
 import { DatabaseSync } from "node:sqlite";
 import { HistoryDb } from "../../src/workspace/history-db";
 import { HistoryIndex, type SearchQuery } from "../../src/workspace/history-index";
@@ -12,38 +12,33 @@ import { setupProjects, withTask } from "./projectHarness";
 import { testDirectory } from "./helpers/temp-directory";
 
 describe("Search Index", () => {
-  it("returns scoped board, note, file and source destinations from a real checkout", async () => {
+  it("returns scoped note, file and source destinations from a real checkout", async () => {
     const { manager, create, root, call } = setupProjects();
     const { lead } = create("Core Library");
     const { lead: other } = create("Other");
     await withTask(call, lead);
-    await withTask(call, other);
+    await call(other, "write_note", { slug: "other", content: "modules" });
     await call(lead, "write_note", { slug: "design", content: "modules" });
     execFileSync("git", ["init", "-q"], { cwd: root });
     writeFileSync(path.join(root, "modules.txt"), "@types/node\nmodules\n");
     execFileSync("git", ["add", "modules.txt"], { cwd: root });
-    const search = (term: string, includeRepo = false) =>
-      projectHits(manager, parsePaletteQuery(term, manager.list()), new AbortController().signal, {
-        includeRepo,
-      });
-    // Default search returns board + note destinations without mixing repo files/code.
-    const defaultHits = await search('@"Core Library" modules', false);
-    expect(defaultHits.map((h) => h.workspaceId)).toEqual(Array(2).fill(lead.id));
-    expect(defaultHits).toMatchObject([
-      { kind: "board", targetId: "core/modules" },
-      { kind: "note", targetId: "design" },
-    ]);
+    const scope = (term: string) => parsePaletteQuery(term, manager.listMetadata());
+    const { signal } = new AbortController();
+    const files = async (term: string) => (await repoHitsPage(scope(term), signal)).hits;
+    // A matching objective is already visible locally. Only the scoped note comes over the wire.
+    const defaultHits = await noteHits(manager, scope('@"Core Library" modules'), signal);
+    expect(defaultHits).toMatchObject([{ kind: "note", targetId: "design", workspaceId: lead.id }]);
     // Explicit Files search returns repo file + code destinations.
-    const repoResults = await search('@"Core Library" modules', true);
+    const repoResults = await files('@"Core Library" modules');
     expect(repoResults.map((h) => h.workspaceId)).toEqual(Array(2).fill(lead.id));
     expect(repoResults).toMatchObject([
       { kind: "file", path: "modules.txt" },
       { kind: "code", path: "modules.txt", line: 2 },
     ]);
-    expect(await search('@"Core Library" modules.txt:7', true)).toMatchObject([
+    expect(await files('@"Core Library" modules.txt:7')).toMatchObject([
       { path: "modules.txt", line: 7 },
     ]);
-    expect(await search("@types/node", true)).toMatchObject([
+    expect(await files("@types/node")).toMatchObject([
       { kind: "code", path: "modules.txt", line: 1 },
     ]);
   });

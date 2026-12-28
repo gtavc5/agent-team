@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import * as os from "node:os";
 import { decodeMessageBody } from "../../src/workspace/history-db";
-import { projectHits, projectHitsPage } from "../../src/server/palette-search";
+import { repoHitsPage } from "../../src/server/palette-search";
 // Real Server and history.db, with offline sessions.
 import { describe, it, expect, beforeEach, afterEach, onTestFinished, vi } from "vitest";
 import * as fs from "fs";
@@ -457,7 +457,7 @@ describe("a real server saving histories", () => {
         fs.mkdirSync(path.dirname(full), { recursive: true });
         fs.writeFileSync(full, "hello\n");
       }
-      return { id, name, root, leadWorkspaceId: `ws-${id}`, createdAt: 1, objectives: [] };
+      return { id, name, root, leadWorkspaceId: `ws-${id}`, createdAt: 1 };
     };
     const projA = makeProj(
       "a",
@@ -481,13 +481,13 @@ describe("a real server saving histories", () => {
         `needle ${"x".repeat(220)} skip-far`,
       ].join("\n") + "\n",
     );
-    const projects = [projA, projB, active] as never;
-    const mgr = { issueSets: () => ({}), paths: () => undefined } as never;
-    const run = (query: string) =>
-      projectHits(mgr, { projects, query }, new AbortController().signal, {
-        includeRepo: true,
-        activeProjectId: "active",
-      });
+    const projects = [projA, projB, active];
+    const run = async (query: string) =>
+      (
+        await repoHitsPage({ projects, query }, new AbortController().signal, {
+          activeProjectId: "active",
+        })
+      ).hits;
 
     // Active-project basename match beats 32 mid-word directory hits before the 20-hit cap.
     const mitFiles = (await run("MIT")).filter((h) => h.kind === "file");
@@ -509,19 +509,55 @@ describe("a real server saving histories", () => {
     // Reversed project input order still produces identical pagination order.
     const key = (h: { projectId?: string; path?: string; line?: number }) =>
       `${h.projectId}:${h.path}:${h.line}`;
-    const fwd = await projectHitsPage(
-      mgr,
-      { projects: [projA, projB] as never, query: "hello" },
+    const fwd = await repoHitsPage(
+      { projects: [projA, projB], query: "hello" },
       new AbortController().signal,
-      { includeRepo: true, offset: 0 },
     );
-    const rev = await projectHitsPage(
-      mgr,
-      { projects: [projB, projA] as never, query: "hello" },
+    const rev = await repoHitsPage(
+      { projects: [projB, projA], query: "hello" },
       new AbortController().signal,
-      { includeRepo: true, offset: 0 },
     );
     expect(fwd.hits.map(key)).toEqual(rev.hits.map(key));
+  });
+
+  it("supersedes pending note and repository searches without a clearing request", async () => {
+    const lead = ws("ws-lead", []);
+    const fixture = seed([lead]);
+    const store = new ProjectStore(fixture.base);
+    const project = store.create("Core Library", fixture.root);
+    store.save({ ...project, lead: { hostId: "local", workspaceId: lead.state.id } });
+    saveWorkspace(fixture.base, {
+      ...lead.state,
+      cwd: fixture.root,
+      projectLink: { projectId: project.id, role: "lead" },
+    });
+    for (let i = 0; i < 24; i++)
+      fs.writeFileSync(path.join(store.notesDir(project.id), `note-${i}.md`), "design module");
+    execFileSync("git", ["init", "-q"], { cwd: fixture.root });
+    fs.writeFileSync(path.join(fixture.root, "modules.txt"), "notes");
+    await using running = await start(fixture);
+    const wire = running.server["transcript"];
+    const client = {};
+    const responses: unknown[] = [];
+    // Submit synchronously so the second request always arrives during the first scan.
+    const search = (query: string, files = false) =>
+      wire.search(client, { type: "search", query, palette: true, files }, (reply) =>
+        responses.push(reply),
+      );
+    search("design");
+    search("modules.txt", true);
+    await vi.waitFor(() =>
+      expect(responses).toMatchObject([
+        { query: "modules.txt", hits: [{ kind: "file", path: "modules.txt" }] },
+      ]),
+    );
+    responses.length = 0;
+    search("modules.txt", true);
+    const query = "@“Core Library” “design module”。";
+    search(query);
+    await vi.waitFor(() =>
+      expect(responses).toMatchObject([{ query, hits: Array(20).fill({ kind: "note" }) }]),
+    );
   });
 
   it("supports Google AND, -exclude, from:author, and multi-term snippets in palette search", async () => {

@@ -127,6 +127,7 @@ export interface WorkspaceShellActions extends UiWork {
   revealAside: (wsId: string, anchorId: string, asideId: string, advisorId: string) => void;
   searchJump: (wsId: string, msgId: string, query: string) => boolean | void;
   openFile: (wsId: string, path: string, line?: number) => void;
+  showPanel: (id: "files" | "stats" | "terminal" | "agents") => void;
   hidePanel: () => void;
   hidePanelOnPhone?: () => void;
 }
@@ -1007,6 +1008,8 @@ export const WorkspaceView = memo(function WorkspaceView({
 
   const {
     openPanel,
+    showPanel,
+    selectVerificationTab,
     activeRawView,
     openRawView,
     closeRawView,
@@ -1032,7 +1035,14 @@ export const WorkspaceView = memo(function WorkspaceView({
     openBoard,
   });
 
+  const agentsTrigger = useRef<HTMLButtonElement>(null);
+  const [agentsVisible, setAgentsVisible] = useState(false);
   shellActionsRef.current = {
+    showPanel(id) {
+      setAgentsVisible(id === "agents");
+      if (id === "agents") recordTelemetry("panel.agents");
+      else showPanel(id);
+    },
     pendingWork: () => draftStore.pendingWork(),
     reading: () => {
       if (
@@ -1066,8 +1076,6 @@ export const WorkspaceView = memo(function WorkspaceView({
     hidePanelOnPhone,
   };
 
-  const agentsTrigger = useRef<HTMLButtonElement>(null);
-  const [agentsVisible, setAgentsVisible] = useState(false);
   const closeAgents = useCallback(() => setAgentsVisible(false), []);
   useLayoutEffect(closeAgents, [activeWsId, boardProjectId, closeAgents]);
   const agentActions = useMemo<AgentsPanelActions>(
@@ -1667,12 +1675,14 @@ export const WorkspaceView = memo(function WorkspaceView({
                   chrome={filesChrome}
                 />
               )}
-              {openPanel === "verification" && (
+              {(openPanel === "verification" || openPanel === "terminal") && (
                 <Suspense fallback={null}>
                   <LazyVerificationPanel
                     workspace={activeWs}
                     chrome={filesChrome}
                     previewLink={previewLink}
+                    shell={openPanel === "terminal"}
+                    selectTab={selectVerificationTab}
                   />
                 </Suspense>
               )}

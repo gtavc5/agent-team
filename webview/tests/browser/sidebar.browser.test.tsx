@@ -2,7 +2,8 @@ import { afterEach, beforeEach, expect, it } from "vitest";
 import { page, userEvent } from "vitest/browser";
 import type {} from "@vitest/browser-playwright";
 import type { Workspace } from "../../src/domain/client";
-import { FakeSocket, initFrame } from "../fakeSocket";
+import { fireEvent } from "@testing-library/react";
+import { FakeSocket, initFrame, searchReply } from "../fakeSocket";
 import { cleanupSocketApp, get, mountSocketApp, socketReceiver } from "../helpers/appBrowserKit";
 import {
   agent,
@@ -337,6 +338,8 @@ it("browses recent archived workers separately from chats and restores a filtere
   await drawer.getByRole("button", { name: /See all/ }).click();
   expect(drawer.getByRole("button", { name: /Open archived Review/ }).all()).toHaveLength(5);
   expect(drawer.getByRole("button", { name: "Open archived Archived chat" }).query()).toBeNull();
+  await filter.fill("“Review 1” AND Agent OR Missing -closed");
+  expect(drawer.getByRole("button", { name: /Open archived Review/ }).all()).toHaveLength(1);
   await filter.fill("Review 1 " + team.name);
   await drawer.getByRole("button", { name: "Open archived Review 1" }).hover();
   await drawer.getByRole("button", { name: "Restore Review 1" }).click();
@@ -439,12 +442,23 @@ it("keeps the phone drawer open on project selection until a worker is chosen", 
 });
 
 it("keeps focus in the phone switcher without activating the keyboard", async () => {
-  await page.viewport(390, 844);
+  await page.viewport(375, 812);
   mountTeam("lead", [teamSession("lead"), teamSession("Review")]);
   await phoneSearch().click();
   const dialog = page.getByRole("dialog", { name: "Command palette" });
   await expect.element(dialog.getByRole("option", { name: /Review/ })).toBeVisible();
   await expect.element(dialog).toHaveFocus();
+  const input = dialog.getByRole("combobox");
+  for (const text of ["i think", "a site", "s Review", "f main", "'file"]) {
+    await input.fill(text);
+    await expect.element(input).toHaveValue(text);
+    await expect
+      .element(dialog.getByRole("button", { name: "All", exact: true }))
+      .toHaveAttribute("aria-pressed", "true");
+  }
+  await input.clear();
+  await dialog.getByRole("button", { name: "Actions", exact: true }).click();
+  await expect.element(dialog.getByRole("option", { name: /New Chat/ })).toBeVisible();
 });
 
 it("narrows a phone search to archived sessions or issues within a project", async () => {
@@ -482,13 +496,18 @@ it("narrows a phone search to archived sessions or issues within a project", asy
   await expect
     .element(dialog.getByRole("option").getByText("@draft", { exact: true }))
     .toBeVisible();
+  await input.fill("Agent -old");
+  await expect.element(dialog.getByRole("option", { name: /@draft/ })).toBeVisible();
   await input.fill("draft");
   await button("Issues").click();
-  expect(dialog.getByRole("option").all()).toHaveLength(2);
+  expect(dialog.getByRole("option").all()).toHaveLength(3);
   await button("Project").click();
   await dialog.getByRole("option", { name: /@Other team/ }).click();
   await expect.element(input).toHaveValue("draft");
-  const result = dialog.getByRole("option");
+  await expect
+    .element(dialog.getByRole("option", { name: /Objective .*draft\/nav/ }))
+    .toBeVisible();
+  const result = dialog.getByRole("option", { name: /Issue .*draft\/nav/ });
   await expect.element(result.getByText("draft/nav", { exact: true })).toBeVisible();
   await result.click();
   const detail = page.getByRole("complementary", { name: "Issue draft/nav" });
@@ -504,7 +523,11 @@ it("appends late requests without moving an earlier target", async () => {
   ];
   const snapshot = (...failed: string[]) =>
     initFrame(
-      sessions.map((w) => ({ ...w, hasTerminalFailure: failed.includes(w.id) })),
+      sessions.map((w) => ({
+        ...w,
+        unread: w.id === "Task 0" ? 2 : 0,
+        hasTerminalFailure: failed.includes(w.id),
+      })),
       { projects: [team] },
     );
   const { sock } = mountSocketApp("lead", snapshot());
@@ -514,11 +537,12 @@ it("appends late requests without moving an earlier target", async () => {
   await expect.element(list).toBeVisible();
   const rows = list.getByRole("option");
   const firstNew = rows.nth(rows.all().length);
+  expect(list.getByRole("option", { name: /Task 0.*2 unread/ }).query()).not.toBeNull();
   receive(snapshot("Task 1"));
   expect(firstNew.getByText("Task 1", { exact: true }).query()).not.toBeNull();
-  receive(snapshot("Task 1", "Task 0"));
+  receive(snapshot("Task 1", "Task 2"));
   expect(firstNew.getByText("Task 1", { exact: true }).query()).not.toBeNull();
-  expect(rows.last().getByText("Task 0", { exact: true }).query()).not.toBeNull();
+  expect(rows.last().getByText("Task 2", { exact: true }).query()).not.toBeNull();
 });
 
 it("edits a chat title inline and cancels without sending a rename", async () => {
@@ -605,12 +629,24 @@ it("keeps default search free of repo spam, highlights split file matches, filte
     name: "Other lead",
     projectLink: { projectId: other.id, role: "lead" },
   });
-  const { sock, receive } = mountTeam(lead.id, [lead, review, otherLead], [team, other]);
+  const { sock } = mountSocketApp(
+    lead.id,
+    initFrame([lead, review, otherLead], {
+      projects: [{ ...team, objectives: [objective("draft/nav")] }, other],
+      issues: { [team.id]: [issueModule("ui", { issues: [issue("draft-ui")] })] },
+    }),
+  );
+  const { receive } = socketReceiver(sock);
 
   await userEvent.keyboard("{Control>}k{/Control}");
   const dialog = page.getByRole("dialog", { name: "Command palette" });
   const input = dialog.getByRole("combobox");
 
+  await input.fill("draft");
+  await expect
+    .element(dialog.getByRole("option", { name: /Objective .*draft\/nav/ }))
+    .toBeVisible();
+  await expect.element(dialog.getByRole("option", { name: /Issue .*draft-ui/ })).toBeVisible();
   // 1. Default All hides repo file spam; Tab switches to Files, ranks boundary hits first, and highlights split paths.
   await input.fill("MIT");
   await expect.poll(() => sock.frames("search").find((f) => f.query === "MIT")).toBeTruthy();
@@ -806,4 +842,60 @@ it("fetches unread peek preview on demand without marking the session read", asy
   expect(sock.frames("mark_seen").filter((f) => f.workspaceId === "ws-cold-unread")).toHaveLength(
     0,
   );
+});
+
+it("keeps committed results through composition and won't open a replacement selection", async () => {
+  await page.viewport(1280, 800);
+  const lead = teamSession("lead");
+  localStorage.setItem("sessionSwitches", JSON.stringify(["Review work", "Review work"]));
+  const { sock, receive } = mountTeam("lead", [
+    lead,
+    teamSession("Review work", { lastMessageAt: 1 }),
+    teamSession("Review plan"),
+  ]);
+  await userEvent.keyboard("{Control>}k{/Control}");
+  const dialog = page.getByRole("dialog", { name: "Command palette" });
+  const input = dialog.getByRole("combobox");
+  for (const value of ["I think", "A site", "F main", "S Review"]) {
+    await input.fill(value);
+    expect((input.element() as HTMLInputElement).value).toBe(value);
+  }
+  await input.fill("Review");
+  await expect.poll(() => sock.frames("search").at(-1)?.query).toBe("Review");
+  await expect
+    .element(dialog.getByRole("option").first().getByText("Review work", { exact: true }))
+    .toBeVisible();
+  const first = message("earlier", { content: "Review proposal" });
+  const second = message("later", { content: "Review summary" });
+  receive(searchReply("Review", lead, first, second));
+  fireEvent.compositionStart(input.element());
+  await input.fill("pinyin");
+  const option = (name: RegExp) => dialog.getByRole("option", { name });
+  expect(option(/Review work/).query()).not.toBeNull();
+  expect(option(/proposal/).query()).not.toBeNull();
+  fireEvent.compositionEnd(input.element());
+  await expect.poll(() => sock.frames("search").at(-1)?.query).toBe("pinyin");
+  expect(sock.frames("search").some((f) => f.query === "")).toBe(false);
+  await expect.element(option(/proposal/)).toHaveAttribute("aria-disabled", "true");
+  receive(searchReply("pinyin", lead, first, second));
+  await userEvent.keyboard("{ArrowDown}");
+  fireEvent.compositionStart(input.element());
+  await input.fill("pinyinsh");
+  await input.fill("pinyin");
+  fireEvent.compositionEnd(input.element());
+  expect(
+    option(/summary/)
+      .element()
+      .getAttribute("aria-selected"),
+  ).toBe("true");
+  receive(searchReply("pinyin", lead, second, first));
+  await expect.element(option(/summary/)).toHaveAttribute("aria-selected", "true");
+  receive(searchReply("pinyin", lead, first));
+  await expect.element(option(/summary/)).not.toBeInTheDocument();
+  // Exercise the user's Enter outside Safari's composition-confirmation window.
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  await userEvent.keyboard("{Enter}");
+  await expect.element(dialog).toBeVisible();
+  await input.clear();
+  await expect.poll(() => sock.frames("search").at(-1)?.query).toBe("");
 });

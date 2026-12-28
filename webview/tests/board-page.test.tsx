@@ -39,6 +39,17 @@ describe("board relations", () => {
 });
 
 describe("BoardPage", () => {
+  it("finds objectives by decision, context and task alongside fuzzy title matches", () => {
+    const { container, getByRole } = page();
+    const search = getByRole("searchbox");
+    fireEvent.change(search, {
+      target: { value: '"64 bits" AND "index" AND closure OR toolchian' },
+    });
+    expect(cardIds(container)).toEqual(["foundation/identity"]);
+    fireEvent.change(search, { target: { value: "declaraiton -identity OR refactro" } });
+    expect(cardIds(container)).toEqual(["cli/refactor"]);
+  });
+
   it("opens an objective in full and walks its dependencies", () => {
     const { getByText, container, onOpenSession } = page();
     fireEvent.click(getByText("Rename across the project"));

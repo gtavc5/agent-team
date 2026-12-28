@@ -1,6 +1,6 @@
 import { fireEvent, render } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { page } from "vitest/browser";
+import { page, userEvent } from "vitest/browser";
 import type {} from "@vitest/browser-playwright";
 import { MdBlock } from "../../src/chat/markdown";
 import type { UiDialogRequest } from "../../src/domain/client";
@@ -133,4 +133,34 @@ it("shows a rejected question answer and preserves its selection", async () => {
   await expect.element(form.getByRole("status")).toHaveTextContent(reason);
   await expect.element(form.getByRole("button", { name: "Submit" })).toBeEnabled();
   await expect.element(form.getByRole("radio", { name: "Continue" })).toBeChecked();
+});
+
+it("opens active workspace panels directly and launches Usage from the palette", async () => {
+  await themedViewport(1280, 840, "light");
+  vi.stubGlobal("fetch", () => Promise.resolve(new Response(null, { status: 404 })));
+  const ws = workspace("current", { agents: [agent("a")] });
+  mountSocketApp(ws.id, initFrame([ws]));
+  const run = async (name: RegExp) => {
+    fireEvent.keyDown(document, { key: "k", ctrlKey: true });
+    await button("Actions").click();
+    await page.getByRole("option", { name }).click();
+  };
+  await button("Files").click();
+  await run(/Open Files/);
+  await expect.element(page.getByRole("complementary", { name: "Files" })).toBeVisible();
+  await run(/Open Session Context/);
+  await expect.element(page.getByRole("complementary", { name: "Session context" })).toBeVisible();
+  const url = "http://localhost:5173/editor";
+  window.dispatchEvent(new CustomEvent("yaat:preview", { detail: url, cancelable: true }));
+  const address = page.getByRole("textbox", { name: "Preview address" });
+  await expect.element(address).toHaveValue(url);
+  await run(/Open Terminal/);
+  await expect.element(button("WebShell")).toHaveAttribute("aria-pressed", "true");
+  await button("Preview").click();
+  expect((address.element() as HTMLInputElement).value).toBe(url);
+  await run(/Open Agents/);
+  await expect.element(page.getByRole("dialog", { name: "Agents" })).toBeVisible();
+  await userEvent.keyboard("{Escape}");
+  await run(/Usage/);
+  await expect.element(page.getByRole("dialog", { name: "Usage" })).toBeVisible();
 });

@@ -8,7 +8,8 @@ import { recordTelemetry } from "../ui/telemetry";
 import { PHONE } from "../ui/viewportFacts";
 import { readSetting, writeSetting } from "../workspace/viewSettings";
 
-type PanelId = "files" | "changes" | "stats" | "verification";
+type VerificationTab = "verification" | "terminal";
+type PanelId = "files" | "changes" | "stats" | VerificationTab;
 const WORKSPACE_ROOT: FileRef = { path: "." };
 
 // A panel width the user dragged to, saved; null for the automatic one.
@@ -54,6 +55,7 @@ export function useWorkspacePanels({
   const [rawView, setRawView] = useState<{ wsId: string; request: RawViewRequest } | null>(null);
   useEffect(() => setRawView(null), [activeWsId]);
   const activeRawView = rawView?.wsId === activeWsId ? rawView.request : null;
+  const verifying = openPanel === "verification" || openPanel === "terminal";
   const [previewLink, setPreviewLink] = useState<{ wsId: string; url: string }>();
   useEffect(() => {
     if (!activeWsId || boardProjectId) return;
@@ -68,19 +70,20 @@ export function useWorkspacePanels({
     return () => window.removeEventListener("yaat:preview", preview);
   }, [activeWsId, boardProjectId]);
   useEffect(() => {
-    if (openPanel !== "verification" || previewLink?.wsId !== activeWsId) setPreviewLink(undefined);
-  }, [activeWsId, openPanel, previewLink]);
+    if (!verifying || previewLink?.wsId !== activeWsId) setPreviewLink(undefined);
+  }, [activeWsId, verifying, previewLink]);
   const openRawView = useCallback((request: RawViewRequest) => {
     const wsId = activeWsIdRef.current;
     if (wsId) setRawView({ wsId, request });
   }, []);
   const closeRawView = useCallback(() => setRawView(null), []);
-  const openContext = useCallback(() => {
-    recordTelemetry("panel.stats");
+  const showPanel = useCallback((id: "files" | "stats" | "terminal") => {
+    if (id !== "terminal") recordTelemetry(id === "stats" ? "panel.stats" : "panel.files");
     setRawView(null);
-    setOpenPanel("stats");
+    setOpenPanel(id);
     setMaxFor(null);
   }, []);
+  const openContext = useCallback(() => showPanel("stats"), [showPanel]);
   const togglePanel = useCallback(
     (id: PanelId) => {
       if (activeRawView) {
@@ -128,7 +131,7 @@ export function useWorkspacePanels({
     setPanelPinned(!panelPinned);
   }, [panelPinned]);
   function panelItem(
-    id: Exclude<PanelId, "verification">,
+    id: Exclude<PanelId, VerificationTab>,
     label: string,
     extra?: Pick<RailItem, "quiet">,
   ): RailItem {
@@ -163,8 +166,8 @@ export function useWorkspacePanels({
       id: "verification",
       label: "Verify",
       icon: "globe",
-      active: !activeRawView && openPanel === "verification",
-      onClick: () => togglePanel("verification"),
+      active: !activeRawView && verifying,
+      onClick: () => togglePanel(verifying ? openPanel : "verification"),
     },
   ];
   const fileScope = activeWsId ?? "";
@@ -214,6 +217,8 @@ export function useWorkspacePanels({
     panelStyle,
     panelAnimateWidth,
     openPanel,
+    showPanel,
+    selectVerificationTab: (tab: VerificationTab) => setOpenPanel(tab),
     activeRawView,
     openRawView,
     closeRawView,

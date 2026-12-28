@@ -22,7 +22,7 @@ import {
 import type { HistoryResidency } from "../workspace/history-residency";
 import { isEphemeralStreamEvent } from "../workspace/stream-projection";
 import type { ProjectManager } from "../project/manager";
-import { projectHitsPage, sidebarHitsPage } from "./palette-search";
+import { noteHits, repoHitsPage, sidebarHitsPage } from "./palette-search";
 import type { Message } from "../workspace/types";
 import type { Workspace, WorkspaceCallbacks } from "../workspace/workspace";
 import type { WorkspaceRegistry } from "./workspace-registry";
@@ -311,7 +311,46 @@ export class TranscriptWire {
     state.inFlight = true;
     state.abort = new AbortController();
     const manager = palette && !session ? this.projects?.() : undefined;
-    const scope = manager && parsePaletteQuery(query, manager.list());
+    const scope = manager && parsePaletteQuery(query, manager.listMetadata());
+    const meta = {
+      ...(session && { scope: session }),
+      ...(palette && { files }),
+      ...(offset > 0 && { offset }),
+    };
+    const finish = () => {
+      const next = state.pending;
+      state.pending = undefined;
+      if (next && state.seq === next.seq) {
+        this.runSearch(client, state, next.seq, next.request, next.reply);
+      } else {
+        state.inFlight = false;
+        if (!state.pending && this.searchState.get(client) === state) {
+          this.searchState.delete(client);
+        }
+      }
+    };
+    if (files) {
+      const done = scope
+        ? repoHitsPage(scope, state.abort.signal, { activeProjectId, offset }).catch(() => ({
+            hits: [],
+            more: false,
+          }))
+        : Promise.resolve({ hits: [], more: false });
+      void done
+        .then((page) => {
+          if (state.seq === seq)
+            reply({
+              type: "search_results",
+              query,
+              hits: page.hits,
+              more: page.more,
+              ...meta,
+            });
+        })
+        .catch(() => {})
+        .finally(finish);
+      return;
+    }
     const candidates = (
       session ? [this.registry.any(session.workspaceId)] : this.registry.all()
     ).filter((w): w is Workspace => !!w);
@@ -348,48 +387,10 @@ export class TranscriptWire {
         author = { agentIds: [...(exact.size > 0 ? exact : prefix)] };
       }
     }
-    const extras =
-      manager && scope && !author && (files || offset === 0)
-        ? projectHitsPage(manager, scope, state.abort.signal, {
-            includeRepo: files,
-            activeProjectId,
-            offset: files ? offset : 0,
-          }).catch(() => ({ hits: [], more: false }))
+    const notes =
+      manager && scope && !author && offset === 0
+        ? noteHits(manager, scope, state.abort.signal).catch(() => [])
         : undefined;
-    const meta = {
-      ...(session && { scope: session }),
-      ...(palette && { files }),
-      ...(offset > 0 && { offset }),
-    };
-    const finish = () => {
-      const next = state.pending;
-      state.pending = undefined;
-      if (next && state.seq === next.seq) {
-        this.runSearch(client, state, next.seq, next.request, next.reply);
-      } else {
-        state.inFlight = false;
-        if (!state.pending && this.searchState.get(client) === state) {
-          this.searchState.delete(client);
-        }
-      }
-    };
-    if (files) {
-      const done = extras ?? Promise.resolve({ hits: [], more: false });
-      void done
-        .then((page) => {
-          if (state.seq === seq)
-            reply({
-              type: "search_results",
-              query,
-              hits: page.hits,
-              more: page.more,
-              ...meta,
-            });
-        })
-        .catch(() => {})
-        .finally(finish);
-      return;
-    }
     void sidebarHitsPage(this.residency.searchIndex, effectiveQuery, sessions, SEARCH_PAGE_SIZE, {
       palette,
       projectScoped: !!scope?.prefix,
@@ -403,14 +404,14 @@ export class TranscriptWire {
       })
       .then(async ({ hits, more }) => {
         if (state.seq !== seq) return;
-        if (!extras || hits.length) reply({ type: "search_results", query, hits, more, ...meta });
-        if (!extras) return;
-        const extraPage = await extras;
-        if ((extraPage.hits.length || !hits.length) && state.seq === seq)
+        if (!notes || hits.length) reply({ type: "search_results", query, hits, more, ...meta });
+        if (!notes) return;
+        const noteResults = await notes;
+        if ((noteResults.length || !hits.length) && state.seq === seq)
           reply({
             type: "search_results",
             query,
-            hits: [...hits, ...extraPage.hits],
+            hits: [...hits, ...noteResults],
             more,
             ...meta,
           });

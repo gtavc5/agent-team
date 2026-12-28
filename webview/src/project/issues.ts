@@ -104,9 +104,7 @@ export function issueMatches(e: IssueEntry, f: IssueFilter): boolean {
     return false;
   }
   if (f.tags.length && !e.issue.tags.some((t) => f.tags.includes(t))) return false;
-  const q = f.search.trim().toLowerCase();
-  if (!q) return true;
-  return [e.issue.id, e.issue.text, ...e.issue.tags].join("\n").toLowerCase().includes(q);
+  return true;
 }
 
 // Every module with how many of its issues the filter shows, so the numbers

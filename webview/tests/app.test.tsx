@@ -6,7 +6,7 @@ import type { Message as ServerMessage } from "../../service/src/workspace/types
 import { AUTO_RELOAD } from "../src/domain/client";
 import { FakeSocket, initFrame, messagePage, searchReply } from "./fakeSocket";
 import { advanceTime, flushEffects } from "./helpers/appTestKit";
-import { agent, message, workspace } from "./helpers/fixtures";
+import { agent, message, project, workspace } from "./helpers/fixtures";
 import {
   latestSocket,
   mountStateApp,
@@ -125,6 +125,21 @@ function openPalette() {
   fireEvent.keyDown(document, { key: "k", metaKey: true });
   return screen.getByRole("combobox", { name: "Sessions, files, code…" });
 }
+
+it("applies the session picker before cold Enter and consumes the warm prefix", async () => {
+  mountStateApp(initFrame([workspace("Alpha"), workspace("Beta")], { sessionSearch: true }));
+  const input = () =>
+    screen.getByRole<HTMLInputElement>("combobox", { name: "Sessions, files, code…" });
+  for (const prefix of [["s Beta"], ["s", "s ", "Beta"]]) {
+    openPalette();
+    for (const value of prefix) fireEvent.change(input(), { target: { value } });
+    fireEvent.keyDown(input(), { key: "Enter" });
+    await act(() => vi.dynamicImportSettled());
+    expect(input().placeholder).toContain("Search in Beta");
+    expect(input().value).toBe("");
+    fireEvent.keyDown(input(), { key: "Escape" });
+  }
+});
 
 it("bounces to Recent in Peek and commits only a conversation accepted before navigating away", async () => {
   const a = workspace("w1", {
@@ -261,4 +276,84 @@ it("does not jump to a local namesake when the quote source is gone", async () =
   await flushEffects(() => receive(sock, messagePage(other.id, [])));
   expect(document.querySelector("#msg-m.message-highlight")).toBeNull();
   expect(screen.getByText("That message is no longer in the history.")).toBeTruthy();
+});
+
+it("matches strong action aliases in All and typo matches only in Actions", async () => {
+  const sock = boot();
+  openPalette();
+  await act(() => vi.dynamicImportSettled());
+  const input = screen.getByRole("combobox", { name: "Sessions, files, code…" });
+  const archive = () => screen.queryByRole("option", { name: /Archive Current Session/ });
+  fireEvent.change(input, { target: { value: "归档" } });
+  expect(archive()).not.toBeNull();
+  fireEvent.change(input, { target: { value: "archvie" } });
+  expect(archive()).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Actions" }));
+  fireEvent.click(archive()!);
+  expect(sock.frames("archive_workspace")).toMatchObject([{ workspaceId: session.id }]);
+});
+
+it("checks action destinations again when a workspace changes under the palette", async () => {
+  const worker = { ...session, projectLink: { projectId: "team", role: "worker" as const } };
+  const team = project("team");
+  const { sock } = mountStateApp(initFrame([worker], { projects: [team] }));
+  openPalette();
+  await act(() => vi.dynamicImportSettled());
+  fireEvent.click(screen.getByRole("button", { name: "Actions" }));
+  const action = (name: RegExp) => screen.queryByRole("option", { name });
+  expect(action(/Current Project Board/)).not.toBeNull();
+  expect(action(/Open Terminal/)).not.toBeNull();
+  expect(action(/New Project/)).not.toBeNull();
+  expect(action(/New Chat/)?.textContent).toContain("⌘N");
+  expect(action(/Capture Debug Snapshot/)?.textContent).toContain("Alt+Shift+S");
+  const archive = screen.getByRole("option", { name: /Archive Current Session/ });
+  act(() => {
+    sock.receive(initFrame([{ ...worker, queued: true }], { projects: [team] }));
+    archive.click();
+  });
+  expect(sock.frames("archive_workspace")).toEqual([]);
+  openPalette();
+  fireEvent.click(screen.getByRole("button", { name: "Actions" }));
+  expect(action(/Archive Current Session/)).toBeNull();
+  receive(sock, initFrame([worker], { projects: [{ ...team, status: "sealed" }] }));
+  expect(action(/Open Terminal/)).toBeNull();
+  expect(action(/Archive Current Session/)).toBeNull();
+  expect(action(/Current Project Board/)).not.toBeNull();
+  receive(sock, initFrame([{ ...session, archivedAt: 12 }]));
+  expect(action(/Current Project Board/)).toBeNull();
+  expect(action(/Open Terminal/)).toBeNull();
+  expect(action(/Archive Current Session/)).toBeNull();
+  act(() => sock.drop());
+  expect(action(/New Project/)).toBeNull();
+  expect(action(/Toggle Sidebar/)?.textContent).toContain("⌘B");
+  expect(action(/Replay Demo/)).not.toBeNull();
+});
+
+it("returns to a recreated Replay Demo unless the user navigates during replay startup", async () => {
+  boot();
+  const replay = async () => {
+    openPalette();
+    await act(() => vi.dynamicImportSettled());
+    fireEvent.click(screen.getByRole("button", { name: "Actions" }));
+    fireEvent.click(screen.getByRole("option", { name: /Replay Demo/ }));
+    await act(() => vi.dynamicImportSettled());
+  };
+  const creation = () =>
+    act(async () => {
+      await vi.advanceTimersByTimeAsync(250);
+    });
+  await replay();
+  await creation();
+  expect(location.search).toBe("?ws=replay-demo");
+  await replay();
+  expect(location.search).toBe("?ws=w1");
+  await creation();
+  expect(location.search).toBe("?ws=replay-demo");
+
+  await replay();
+  const field = openPalette();
+  fireEvent.change(field, { target: { value: session.name } });
+  fireEvent.keyDown(field, { key: "Enter" });
+  await creation();
+  expect(location.search).toBe("?ws=w1");
 });

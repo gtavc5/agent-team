@@ -1,4 +1,4 @@
-import { memo, useCallback, useMemo, useState } from "react";
+import { memo, useCallback, useMemo } from "react";
 import type { Attention } from "../workspace/attention";
 import { Sidebar, type SidebarProps, UsageFallback } from "../sidebar/Sidebar";
 import {
@@ -10,16 +10,15 @@ import {
 } from "../state/serverContext";
 import type { ActiveAdvisor, Peek } from "../sidebar/AgentStack";
 import { isAgentWorking } from "../workspace/agents";
-import { recordTelemetry } from "../ui/telemetry";
 import type { WorkspaceRef } from "../usage/UsageOverview";
 import { LazyOverlay } from "../workspace/LazyOverlay";
 
 const loadUsageDashboard = () =>
   import("../usage/UsageDashboard").then((module) => ({ default: module.UsageDashboard }));
 
-// Mounted only while the Usage sheet is open so SidebarPane does not subscribe
+// Mounted only while the Usage sheet is open so App does not subscribe
 // to the full Aside transcript or snapshot-ready transitions.
-function UsageOverlayHost({
+export function UsageOverlayHost({
   onClose,
   onSelectWorkspace,
 }: {
@@ -72,6 +71,7 @@ export interface SidebarPaneProps {
   peekWsId: string | null;
   onPeek: Peek;
   onOpenPalette: () => void;
+  onOpenUsage: () => void;
   onCreateChat: () => void;
   onCreate: (path?: string) => void;
   onCreateProject: () => void;
@@ -91,6 +91,7 @@ export const SidebarPane = memo(function SidebarPane({
   peekWsId,
   onPeek,
   onOpenPalette,
+  onOpenUsage,
   onCreateChat,
   onCreate,
   onCreateProject,
@@ -134,16 +135,6 @@ export const SidebarPane = memo(function SidebarPane({
     },
   );
 
-  const [showUsage, setShowUsage] = useState(false);
-  const onOpenUsage = useCallback(() => {
-    setShowUsage((open) => {
-      if (open) return true;
-      recordTelemetry("usage.open", "open");
-      return true;
-    });
-  }, []);
-  const onCloseUsage = useCallback(() => setShowUsage(false), []);
-
   const onArchiveProject = useCallback(
     (projectId: string) => client.archiveProject(projectId, true),
     [client],
@@ -154,47 +145,44 @@ export const SidebarPane = memo(function SidebarPane({
   );
 
   return (
-    <>
-      <Sidebar
-        workspaces={workspaces}
-        projects={projects}
-        asideActivity={asideActivity}
-        activeWsId={activeWsId}
-        connected={connected}
-        sidebarOpen={sidebarOpen}
-        committedProjectId={committedProjectId}
-        peekWsId={peekWsId}
-        attention={attention}
-        projectOrder={projectOrder}
-        sessionOrder={sessionOrder}
-        quota={quota}
-        onRefreshQuota={client.refreshQuota}
-        systemStatus={systemStatus}
-        onSelect={onSelect}
-        onDelete={onDelete}
-        onDeleteProject={onDeleteProject}
-        onPeek={onPeek}
-        onOpenPalette={onOpenPalette}
-        onCreateChat={onCreateChat}
-        onPromote={client.promoteChat}
-        onAttach={client.attachRepo}
-        onOrderProjects={client.orderProjects}
-        onOrderSessions={client.orderSessions}
-        onRestore={client.unarchiveWorkspace}
-        onCreate={onCreate}
-        onCreateProject={onCreateProject}
-        onCreateIn={onCreate}
-        onReplayDemo={onReplayDemo}
-        onPurgeArchived={onPurgeArchived}
-        onArchiveWorkspace={client.archiveWorkspace}
-        onArchiveProject={onArchiveProject}
-        onRenameChat={client.renameChat}
-        onRenameProject={client.renameProject}
-        onRestoreProject={onRestoreProject}
-        onDebugSnapshot={onDebugSnapshot}
-        onOpenUsage={onOpenUsage}
-      />
-      {showUsage && <UsageOverlayHost onClose={onCloseUsage} onSelectWorkspace={onSelect} />}
-    </>
+    <Sidebar
+      workspaces={workspaces}
+      projects={projects}
+      asideActivity={asideActivity}
+      activeWsId={activeWsId}
+      connected={connected}
+      sidebarOpen={sidebarOpen}
+      committedProjectId={committedProjectId}
+      peekWsId={peekWsId}
+      attention={attention}
+      projectOrder={projectOrder}
+      sessionOrder={sessionOrder}
+      quota={quota}
+      onRefreshQuota={client.refreshQuota}
+      systemStatus={systemStatus}
+      onSelect={onSelect}
+      onDelete={onDelete}
+      onDeleteProject={onDeleteProject}
+      onPeek={onPeek}
+      onOpenPalette={onOpenPalette}
+      onCreateChat={onCreateChat}
+      onPromote={client.promoteChat}
+      onAttach={client.attachRepo}
+      onOrderProjects={client.orderProjects}
+      onOrderSessions={client.orderSessions}
+      onRestore={client.unarchiveWorkspace}
+      onCreate={onCreate}
+      onCreateProject={onCreateProject}
+      onCreateIn={onCreate}
+      onReplayDemo={onReplayDemo}
+      onPurgeArchived={onPurgeArchived}
+      onArchiveWorkspace={client.archiveWorkspace}
+      onArchiveProject={onArchiveProject}
+      onRenameChat={client.renameChat}
+      onRenameProject={client.renameProject}
+      onRestoreProject={onRestoreProject}
+      onDebugSnapshot={onDebugSnapshot}
+      onOpenUsage={onOpenUsage}
+    />
   );
 });

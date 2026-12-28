@@ -15,14 +15,26 @@ type QueryToken =
   | { kind: "exclude"; text: string }
   | { kind: "author"; text: string };
 
+function normalizeQuotes(text: string) {
+  return text.replace(/[“”＂]/g, '"').replace(/[‘’]/g, "'");
+}
+
+// Preserve punctuation-only searches instead of turning them into match-all.
+function normalizeSearchQuery(text: string) {
+  const normalized = normalizeQuotes(text.trimEnd());
+  return normalized.replace(/[。.，,？！?!]+$/u, "").trimEnd() || normalized;
+}
+
 // Tokenize Google/Alfred search syntax:
 // - from:name / from:"Multi Word" -> author filter
 // - -word / -"phrase" (not --flag or lone -) -> exclude filter
 // - "quoted phrase" -> literal positive term
 // - unquoted uppercase OR / AND between positive terms -> disjunction / conjunction
-export function parseSearchQuery(query: string): ParsedSearchQuery {
+export function parseSearchQuery(query: string, { dictation = true } = {}): ParsedSearchQuery {
   const raw = [
-    ...query.matchAll(/from:"([^"]+)"|from:(\S+)|-"([^"]+)"|-([^\s"-]\S*)|"([^"]+)"|(\S+)/gi),
+    ...(dictation ? normalizeSearchQuery(query) : query).matchAll(
+      /from:"([^"]+)"|from:(\S+)|-"([^"]+)"|-([^\s"-]\S*)|"([^"]+)"|(\S+)/gi,
+    ),
   ];
   const tokens: QueryToken[] = [];
   for (const m of raw) {
@@ -152,7 +164,7 @@ export function parsePaletteQuery<T extends { id: string; name: string }>(
   input: string,
   all: readonly T[],
 ) {
-  const source = input.trimStart();
+  const source = normalizeQuotes(input.trimStart());
   const match = /^@(?:"([^"]+)"|(\S+))(?:\s+|$)/.exec(source);
   const key = (match?.[1] ?? match?.[2])?.toLowerCase();
   const chats = key === "chats";

@@ -1,7 +1,11 @@
 import { execFile, spawn } from "node:child_process";
 import { realpath } from "node:fs/promises";
 import { promisify } from "node:util";
-import { excludesMatch, parseSearchQuery, scoreFileClauses } from "../../../shared/search-query";
+import {
+  excludesMatch,
+  type ParsedSearchQuery,
+  scoreFileClauses,
+} from "../../../shared/search-query";
 
 const exec = promisify(execFile);
 
@@ -121,12 +125,10 @@ async function source(
 
 export async function repoHits(
   cwd: string,
-  query: string,
+  parsed: ParsedSearchQuery,
   signal: AbortSignal,
   limit = 16,
 ): Promise<RepoHit[]> {
-  const parsed = parseSearchQuery(query);
-  if (parsed.authors.length > 0 || parsed.clauses.length === 0) return [];
   const lineMatch =
     parsed.clauses.length === 1 && parsed.clauses[0].length === 1
       ? /:(\d+)$/.exec(parsed.clauses[0][0])

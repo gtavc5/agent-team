@@ -15,8 +15,9 @@ import { SessionLinkContext } from "./chat/messages";
 import type { Peek } from "./sidebar/AgentStack";
 import { useAttention } from "./workspace/attention";
 import { MobileMenuButton } from "./sidebar/MobileMenuButton";
-import { SidebarPane } from "./shell/SidebarPane";
+import { SidebarPane, UsageOverlayHost } from "./shell/SidebarPane";
 import type { BoardTarget } from "./project/board";
+import { usePaletteActions } from "./palette/actions";
 import { PaletteHost } from "./palette/PaletteHost";
 import { useProjectFocus } from "./shell/useProjectFocus";
 import { readSetting, rememberSwitch, writeSetting } from "./workspace/viewSettings";
@@ -133,6 +134,7 @@ const NOOP_SHELL_ACTIONS: WorkspaceShellActions = {
   revealAside: () => {},
   searchJump: () => {},
   openFile: () => {},
+  showPanel: () => {},
   hidePanel: () => {},
   hidePanelOnPhone: () => {},
 };
@@ -248,6 +250,16 @@ function AppShell() {
     return () => clearTimeout(t);
   }, [sidebarOpen]);
 
+  const [showUsage, setShowUsage] = useState(false);
+  const onOpenUsage = useCallback(() => {
+    setShowUsage((open) => {
+      if (open) return true;
+      recordTelemetry("usage.open", "open");
+      return true;
+    });
+  }, []);
+  const onCloseUsage = useCallback(() => setShowUsage(false), []);
+
   const [baseModal, setBaseModal] = useState<BaseModal | null>(null);
   const closeBaseModal = useCallback(() => setBaseModal(null), []);
   // Setup can sit above Add Agent; keep its draft mounted while sign-in runs.
@@ -307,8 +319,12 @@ function AppShell() {
   }, []);
   const leaveBoard = useCallback(() => setBoardProjectId(null), []);
 
+  // A replay can remove the selected workspace before recreating it. Only a
+  // deliberate selection (even of the fallback itself) supersedes that request.
+  const navigationGeneration = useRef(0);
   const selectWorkspace = useCallback(
     (id: string, action: SwitchAction = "workspace.switch") => {
+      navigationGeneration.current++;
       navigate(null);
       if (id === selectedWsId.current) return false;
       if (action) {
@@ -357,9 +373,11 @@ function AppShell() {
     [client, setActiveWsId],
   );
   const onReplayDemo = useCallback(() => {
-    const wsId = client.startReplayDemo();
-    selectWorkspace(wsId);
+    const generation = navigationGeneration.current;
     setSidebarOpen(false);
+    client.startReplayDemo((id) => {
+      if (navigationGeneration.current === generation) selectWorkspace(id);
+    });
   }, [client, selectWorkspace]);
 
   const onPeek = useCallback(
@@ -523,6 +541,37 @@ function AppShell() {
     }
   }, [fallbackWsId, activeWsId, setActiveWsId, navigate]);
 
+  const paletteHandlers = useMemo(() => {
+    const show: WorkspaceShellActions["showPanel"] = (panel) => {
+      setSidebarOpen(false);
+      shellActionsRef.current.showPanel(panel);
+    };
+    return {
+      chat: createChat,
+      project: onCreateProject,
+      board: openBoard,
+      usage: onOpenUsage,
+      sidebar: toggleWorkspaceMenu,
+      files: () => show("files"),
+      terminal: () => show("terminal"),
+      context: () => show("stats"),
+      agents: () => show("agents"),
+      archive: client.archiveWorkspace,
+      snapshot: () => void takeSnapshot().catch(() => {}),
+      replay: onReplayDemo,
+    };
+  }, [
+    client,
+    createChat,
+    onCreateProject,
+    openBoard,
+    onOpenUsage,
+    toggleWorkspaceMenu,
+    takeSnapshot,
+    onReplayDemo,
+  ]);
+  const actions = usePaletteActions(palette, activeWsId, selectedWsId, paletteHandlers);
+
   const toasts = (
     <>
       <WorkspaceDialogAlertHost activeWsId={activeWsId} onSelectWorkspace={onPeek} />
@@ -542,6 +591,7 @@ function AppShell() {
         {!hasActiveWs && <div className="toasts">{toasts}</div>}
         {palette && (
           <PaletteHost
+            actions={actions}
             focusSearch={!phone}
             needs={attention.items}
             onWorkspaces={
@@ -589,6 +639,7 @@ function AppShell() {
             peekWsId={peekWsId}
             onPeek={peekFromSidebar}
             onOpenPalette={openPalette}
+            onOpenUsage={onOpenUsage}
             onCreateChat={createChat}
             onSelect={onSelectSidebar}
             onDelete={onDeleteWorkspace}
@@ -686,6 +737,9 @@ function AppShell() {
           shellActionsRef={shellActionsRef}
         />
 
+        {showUsage && (
+          <UsageOverlayHost onClose={onCloseUsage} onSelectWorkspace={onSelectSidebar} />
+        )}
         <WorkspaceModalsHost
           activeWsId={activeWsId}
           base={baseModal}

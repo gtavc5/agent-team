@@ -514,3 +514,24 @@
     }
   }
 }
+
+.palette-row[aria-disabled="true"] {
+  opacity: 0.55;
+  cursor: default;
+}
+@media (max-width: 768px), (max-height: 500px) {
+  .palette-tabs {
+    flex-basis: 100%;
+    padding: 0;
+    margin: 0;
+    border: 0;
+  }
+  .palette-filters .palette-tab {
+    flex: 1 0 auto;
+    min-height: var(--hit-row);
+    padding-inline: 2px;
+    &::after {
+      content: none;
+    }
+  }
+}

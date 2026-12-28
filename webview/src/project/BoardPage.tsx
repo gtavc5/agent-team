@@ -18,8 +18,8 @@ import { PHONE } from "../ui/viewportFacts";
 import type { BoardTarget, SessionInfo } from "./board";
 import "./BoardPage.css";
 import { STATUS_LABEL } from "./ObjectiveDetail";
-import { OPEN_STATES } from "./issues";
-import { IssueBoard, IssueNav, ISSUE_STATE_LABEL, useIssueBoard } from "./IssuesView";
+import { DEFAULT_ISSUE_FILTER, OPEN_STATES } from "./issues";
+import { IssueBoard, IssueNav, ISSUE_STATES, ISSUE_STATE_LABEL, useIssueBoard } from "./IssuesView";
 import { NameInput } from "./NameInput";
 import { useDocumentNavigation } from "../documents/useDocumentNavigation";
 import { NotesView, reachable } from "./NotesView";
@@ -123,17 +123,35 @@ export const BoardPage = memo(function BoardPage({
     },
     [activate, reset],
   );
+  const revealGroup = useRef<string | undefined>(undefined);
   const opened = useRef<typeof target>(undefined);
   useLayoutEffect(() => {
     if (!target || opened.current === target) return;
     opened.current = target;
     if (target.kind === "note") openRef(`notes/${target.id}.md`);
-    else if (target.kind === "issue") openIssue(target.id);
-    else if (objectives.some((o) => o.id === target.id)) openObjective(target.id);
-    else if (issueBoard.entries.some((e) => e.issue.id === target.id)) openIssue(target.id);
+    else if (
+      target.kind === "objective" ||
+      (target.kind === "board" && objectives.some((o) => o.id === target.id))
+    )
+      openObjective(target.id);
+    else if (
+      target.kind === "issue" ||
+      (target.kind === "board" && issueBoard.entries.some((e) => e.issue.id === target.id))
+    )
+      openIssue(target.id);
     else {
+      const moduleTarget =
+        target.kind === "module" ||
+        (target.kind === "board" && issueBoard.modules.some((m) => m.id === target.id));
+      const module = moduleTarget
+        ? target.id
+        : (target.moduleId ??
+          issueBoard.modules.find((m) => m.groups.some((g) => g.id === target.id))?.id);
+      if (!module) return;
       activate("issues");
-      setIssueFilter((filter) => ({ ...filter, search: target.id }));
+      setSelectedIssue(null);
+      revealGroup.current = moduleTarget ? undefined : target.id;
+      setIssueFilter({ ...DEFAULT_ISSUE_FILTER, module, states: ISSUE_STATES });
     }
   }, [
     target,
@@ -141,9 +159,11 @@ export const BoardPage = memo(function BoardPage({
     objectives,
     openObjective,
     issueBoard.entries,
+    issueBoard.modules,
     openIssue,
     activate,
     setIssueFilter,
+    setSelectedIssue,
   ]);
   const closeFile = () => {
     reset({ path: "" });
@@ -209,8 +229,15 @@ export const BoardPage = memo(function BoardPage({
       ? shownIssues.some((e) => e.issue.id === selectedIssue)
       : shown.some((o) => o.id === selected);
   useEffect(() => {
-    if (!opensOn.current) mainRef.current?.scrollTo?.(0, 0);
-  }, [mode, view, filter.archive]);
+    if (mode === "issues" && issueFilter.module && revealGroup.current) {
+      const heading = [
+        ...(mainRef.current?.querySelectorAll<HTMLElement>("[data-group]") ?? []),
+      ].find((el) => el.dataset.group === revealGroup.current);
+      revealGroup.current = undefined;
+      heading?.focus();
+      heading?.scrollIntoView?.({ block: "center" });
+    } else if (!opensOn.current) mainRef.current?.scrollTo?.(0, 0);
+  }, [mode, view, filter.archive, issueFilter]);
 
   const viewPicker = mode === "objectives" && (
     <SegmentedControl
@@ -227,7 +254,7 @@ export const BoardPage = memo(function BoardPage({
   const filters = showIssues ? (
     <IssueNav
       modules={issueBoard.modules}
-      entries={issueBoard.entries}
+      entries={issueBoard.ranked}
       filter={issueFilter}
       onFilter={setIssueFilter}
     />

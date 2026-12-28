@@ -1,5 +1,9 @@
 import { expect, test } from "vitest";
-import { fuzzyScore } from "../src/ui/fuzzy";
+import { scoreLocalQuery } from "../src/ui/localSearch";
+import { parseSearchQuery } from "../../shared/search-query";
+function local(query: string, fields: string[]) {
+  return scoreLocalQuery(parseSearchQuery(query), fields);
+}
 
 const cases: [string, string[], boolean][] = [
   ["voice。", ["Laffey: iOS Voice, Single-Row Mic & Top-Priority Box"], true],
@@ -70,22 +74,40 @@ const cases: [string, string[], boolean][] = [
   ["贺望兰", ["strelizia-guan-governance", "strelizia"], false],
 ];
 test.each(cases)("dictated query %s against %j", (query, fields, expected) => {
-  expect(fuzzyScore(query, fields) !== null).toBe(expected);
+  expect(local(query, fields) !== null).toBe(expected);
 });
 
 test("exact, prefix, compound, separated and approximate matches rank in order", () => {
   const scores = ["yaat", "yaat · lead", "yaat-model-reorg", "build YAAT", "YAAAT"].map((t) =>
-    fuzzyScore("yaat", [t]),
+    local("yaat", [t]),
   );
   expect(scores).not.toContain(null);
   for (let i = 1; i < scores.length; i++) expect(scores[i - 1]).toBeGreaterThan(scores[i]!);
-  expect(fuzzyScore("yaat", ["yaat-model-reorg"])).toBeGreaterThan(fuzzyScore("yaat", ["yacht"])!);
-  expect(fuzzyScore("web shell", ["Build WebShell"])).toBeGreaterThan(
-    fuzzyScore("web shell", ["Web preview and shell"])!,
+  expect(local("yaat", ["yaat-model-reorg"])).toBeGreaterThan(local("yaat", ["yacht"])!);
+  expect(local("web shell", ["Build WebShell"])).toBeGreaterThan(
+    local("web shell", ["Web preview and shell"])!,
   );
-  expect(fuzzyScore("pixiv", cases[27][1])).not.toBeNull();
-  expect(fuzzyScore("pixiv", ["Pixel"])).toBeNull();
+  expect(local("pixiv", cases[27][1])).not.toBeNull();
+  expect(local("pixiv", ["Pixel"])).toBeNull();
 });
 test("punctuation alone does not show all results", () => {
-  for (const query of ["。", "..."]) expect(fuzzyScore(query, ["Anything"])).toBeNull();
+  for (const query of ["。", "..."]) expect(local(query, ["Anything"])).toBeNull();
+});
+
+test("quoted hits beat approximate alternatives, and clause length gives no bonus", () => {
+  const quoted = '"exact phrase" OR yaat';
+  expect(local(quoted, ["An exact phrase"])).toBeGreaterThan(local(quoted, ["YAAAT"])!);
+  const alternatives = "yaat OR web shell";
+  expect(local(alternatives, ["yaat"])).toBeGreaterThan(
+    local(alternatives, ["Web preview and shell"])!,
+  );
+});
+
+test("normalizes dictation and keeps body terms literal across fields", () => {
+  const fields = ["Build WebShell"];
+  const score = (q: string) =>
+    scoreLocalQuery(parseSearchQuery(q), fields, ["agent's log from yesterday"]);
+  expect(score("web AND “agent’s log”。，？！")).not.toBeNull();
+  expect(score("web ＂agent’s log＂ -yesterday.")).toBeNull();
+  expect(score("web yesterdya")).toBeNull();
 });

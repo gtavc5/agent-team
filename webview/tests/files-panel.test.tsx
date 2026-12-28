@@ -159,6 +159,8 @@ it("VerificationPanel blocks HTTP and public-suffix previews on HTTPS while allo
     );
     return render(
       <VerificationPanel
+        shell={false}
+        selectTab={() => {}}
         workspace={ws}
         chrome={chrome}
         previewLink={{ url: "http://127.0.0.1:18765/" }}

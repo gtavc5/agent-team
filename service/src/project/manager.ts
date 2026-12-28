@@ -158,8 +158,12 @@ export class ProjectManager {
     this.board.close();
   }
 
+  listMetadata(): Project[] {
+    return this.store.list();
+  }
+
   list(): ProjectInfo[] {
-    return this.store.list().map((p) => this.projectInfo(p));
+    return this.listMetadata().map((p) => this.projectInfo(p));
   }
 
   issueSets(): Record<string, ModuleEntry[]> {
