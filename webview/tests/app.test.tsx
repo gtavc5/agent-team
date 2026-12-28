@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { summarizeHistoryPage } from "../../service/src/workspace/summary";
 import type { Message as ServerMessage } from "../../service/src/workspace/types";
 import { AUTO_RELOAD, type Message } from "../src/domain/client";
+import { RECONNECT_RECONCILE_TIMEOUT_MS } from "../src/state/requestTrackers";
 import { beginTopFold } from "../src/viewport/transcriptTailSlack";
 import { FakeSocket, initFrame, messagePage, searchReply } from "./fakeSocket";
 import { advanceTime, flushEffects } from "./helpers/appTestKit";
@@ -63,6 +64,38 @@ it("keeps newer input through a late send receipt", { tags: ["fast"] }, async ()
   receive(sock, { type: "send_receipt", requestId: sent.requestId });
   await flushEffects();
   expect(composer().value).toBe("second");
+});
+
+it("preserves a draft when reconnect cannot confirm admission", { tags: ["fast"] }, async () => {
+  const first = boot();
+  const draft = "keep this if the receipt is lost";
+  fireEvent.change(composer(), { target: { value: draft } });
+  fireEvent.keyDown(composer(), { key: "Enter" });
+  expect(first.frames("send_message")).toHaveLength(1);
+  act(() => first.drop());
+  advanceTime(2_000);
+  const next = latestSocket();
+  await flushEffects(() => openSocket(next, { ...snapshot(), admittedRequestIds: {} }));
+  receive(next, messagePage(session.id, []));
+  await flushEffects(() => vi.advanceTimersByTime(RECONNECT_RECONCILE_TIMEOUT_MS - 2_000));
+  expect(composer().value).toBe(draft);
+  expect(screen.getByText("Delivery unconfirmed")).toBeTruthy();
+  expect(next.frames("send_message")).toEqual([]);
+});
+
+it("preserves a confirmed global Fast command draft if the receipt is lost", async () => {
+  const first = boot([], {
+    ...snapshot(),
+    globalFast: { until: Date.now() + 60_000, source: "duration" },
+  });
+  fireEvent.change(composer(), { target: { value: "/fast" } });
+  fireEvent.keyDown(composer(), { key: "Enter" });
+  fireEvent.click(screen.getByRole("button", { name: "Turn off for all sessions" }));
+  expect(first.frames("send_message")).toMatchObject([{ content: "/fast off" }]);
+  act(() => first.drop());
+  await flushEffects(() => vi.advanceTimersByTime(RECONNECT_RECONCILE_TIMEOUT_MS));
+  expect(composer().value).toBe("/fast");
+  expect(screen.getByText("Delivery unconfirmed")).toBeTruthy();
 });
 
 it("does not send on IME confirmation", { tags: ["fast"] }, async () => {
@@ -142,65 +175,72 @@ it("applies the session picker before cold Enter and consumes the warm prefix", 
   }
 });
 
-it("bounces to Recent in Peek and commits only a conversation accepted before navigating away", async () => {
-  const a = workspace("w1", {
-    agents: session.agents,
-    projectLink: { projectId: "p1", role: "lead" },
-  });
-  const b = workspace("w2", {
-    agents: session.agents,
-    projectLink: { projectId: "p2", role: "lead" },
-  });
-  const projects = [a, b].map((ws) => ({
-    id: ws.projectLink!.projectId,
-    name: ws.id,
-    root: null,
-    createdAt: 1,
-    leadWorkspaceId: ws.id,
-    objectives: [],
-  }));
-  localStorage.setItem("activeWsId", a.id);
-  const { sock } = mountStateApp(
-    initFrame([a, b], {
+it.each(["receipt", "reconnect"])(
+  "commits only an accepted Peek conversation before navigating away (%s)",
+  async (proof) => {
+    const a = workspace("w1", {
+      agents: session.agents,
+      projectLink: { projectId: "p1", role: "lead" },
+    });
+    const b = workspace("w2", {
+      agents: session.agents,
+      projectLink: { projectId: "p2", role: "lead" },
+    });
+    const projects = [a, b].map((ws) => ({
+      id: ws.projectLink!.projectId,
+      name: ws.id,
+      root: null,
+      createdAt: 1,
+      leadWorkspaceId: ws.id,
+      objectives: [],
+    }));
+    localStorage.setItem("activeWsId", a.id);
+    const init = initFrame([a, b], {
       projects,
       uiPrefs: { projectOrder: ["p2", "p1"], recentWsIds: [a.id, b.id] },
-    }),
-  );
-  receive(sock, messagePage(a.id, []));
-  const peek = async () => {
-    fireEvent.keyDown(openPalette(), { key: "Enter" });
-    await act(() => vi.dynamicImportSettled());
-    receive(sock, messagePage(b.id, []));
-    advanceTime(20);
-    expect(location.search).toBe("?ws=w2");
-    expect(localStorage.getItem("committedProjectId")).toBe("p1");
-  };
-  const enterDraft = async (value: string) => {
-    await flushEffects(() => {
-      fireEvent.change(composer(), { target: { value } });
-      fireEvent.keyDown(composer(), { key: "Enter" });
     });
-    return sock.frames("send_message").at(-1)!.requestId;
-  };
-  await peek();
-  receive(sock, { type: "send_receipt", requestId: await enterDraft("/model") });
-  await flushEffects();
-  const first = await enterDraft("first");
-  fireEvent.click(screen.getByRole("button", { name: "Back to w1" }));
-  await peek();
-  receive(sock, { type: "send_receipt", requestId: first, conversational: true });
-  await flushEffects();
-  expect(screen.getByRole("button", { name: "Back to w1" })).toBeTruthy();
-  receive(sock, {
-    type: "send_receipt",
-    requestId: await enterDraft("second"),
-    conversational: true,
-  });
-  await flushEffects();
-  expect(localStorage.getItem("committedProjectId")).toBe("p2");
-  expect(screen.queryByRole("button", { name: "Back to w1" })).toBeNull();
-  expect(sock.frames("order_projects")).toEqual([]);
-});
+    const { sock } = mountStateApp(init);
+    receive(sock, messagePage(a.id, []));
+    const peek = async () => {
+      fireEvent.keyDown(openPalette(), { key: "Enter" });
+      await act(() => vi.dynamicImportSettled());
+      receive(sock, messagePage(b.id, []));
+      advanceTime(20);
+      expect(location.search).toBe("?ws=w2");
+      expect(localStorage.getItem("committedProjectId")).toBe("p1");
+    };
+    const enterDraft = async (value: string) => {
+      await flushEffects(() => {
+        fireEvent.change(composer(), { target: { value } });
+        fireEvent.keyDown(composer(), { key: "Enter" });
+      });
+      return String(sock.frames("send_message").at(-1)!.requestId);
+    };
+    await peek();
+    receive(sock, { type: "send_receipt", requestId: await enterDraft("/model") });
+    await flushEffects();
+    const first = await enterDraft("first");
+    fireEvent.click(screen.getByRole("button", { name: "Back to w1" }));
+    await peek();
+    receive(sock, { type: "send_receipt", requestId: first, conversational: true });
+    await flushEffects();
+    expect(screen.getByRole("button", { name: "Back to w1" })).toBeTruthy();
+    const second = await enterDraft("second");
+    if (proof === "receipt") {
+      receive(sock, { type: "send_receipt", requestId: second, conversational: true });
+    } else {
+      act(() => sock.drop());
+      advanceTime(2_000);
+      await flushEffects(() =>
+        openSocket(latestSocket(), { ...init, admittedRequestIds: { [b.id]: { [second]: true } } }),
+      );
+    }
+    await flushEffects();
+    expect(localStorage.getItem("committedProjectId")).toBe("p2");
+    expect(screen.queryByRole("button", { name: "Back to w1" })).toBeNull();
+    expect(sock.frames("order_projects")).toEqual([]);
+  },
+);
 
 it("keeps the history in order when an older page is answered after a resync", async () => {
   const all = Array.from({ length: 250 }, (_, i): ServerMessage => ({

@@ -691,9 +691,11 @@ describe("ProjectManager", () => {
     expect(steer).not.toHaveBeenCalled();
     expect(report).toMatchObject({
       status: "queued",
-      content: "Finished:\n\ndone on branch modules",
+      content: "done on branch modules",
+      reportKind: "final",
       from: { workspaceId: worker.id, name: "modules" },
     });
+    expect(report.queuedEnvelope?.text).toContain("Finished:\n\ndone on branch modules");
     expect(objectives()[0].tasks[0].state).toBe("review");
     expect(manager.finalReportState(lead, [report.id])).toBe("busy");
     endTurn(worker);
@@ -1200,11 +1202,12 @@ describe("a worker that goes idle without reporting", () => {
   });
 
   it("says nothing more once it finished, but a progress report is not one", async () => {
-    const { w, call, say, told, endTurn, ask, endAndSettle, finish } = await started();
+    const { w, lead, call, session, say, told, endTurn, ask, endAndSettle, finish } =
+      await started();
     say("Done.");
     await finish("merged");
     await endAndSettle();
-    expect(told()).toEqual(["Finished:\n\nmerged"]);
+    expect(told()).toEqual(["merged"]);
 
     // A follow-up queued behind the turn that reported is owed its own.
     await ask("the API docs");
@@ -1216,10 +1219,20 @@ describe("a worker that goes idle without reporting", () => {
     say("Stopping here for now.");
     await endAndSettle();
     expect(told().slice(1)).toEqual([
-      "Finished:\n\nAPI docs written",
-      "Progress:\n\nREADME half done",
+      "API docs written",
+      "README half done",
       note("its turn ended", "and the README", "Stopping here for now."),
     ]);
+    const workerReports = lead.getMessages().filter((m) => m.from?.workspaceId === w.id);
+    expect(workerReports.map((m) => m.reportKind)).toEqual([
+      "final",
+      "final",
+      "progress",
+      undefined,
+    ]);
+    expect(session(lead).sent[0]).toContain("Finished:\n\nmerged");
+    expect(workerReports[1].queuedEnvelope?.text).toContain("Finished:\n\nAPI docs written");
+    expect(workerReports[2].queuedEnvelope?.text).toContain("Progress:\n\nREADME half done");
   });
 
   it("carries on once: cut off again, the lead is told", async () => {

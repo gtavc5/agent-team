@@ -4,6 +4,7 @@ import type { WebSocket } from "ws";
 import { canRestoreQueuedDraft } from "../../../shared/queued-draft";
 import { SESSION_ARCHIVE_BUSY, type AsideResult } from "../../../shared/workspace-types";
 import {
+  isAdmittedIntentId,
   isClientWsType,
   isRecord,
   parseClientWsMessage,
@@ -143,8 +144,13 @@ export interface WsRouterDeps {
   restartServer: () => Promise<void>;
 }
 
+type SendAdmissionResult =
+  | { admitted: true; conversational?: boolean }
+  | { admitted: false; message: string; retryable?: true };
+
 export class WsMessageRouter {
   private readonly sendOrder = new Map<string, Promise<void>>();
+  private readonly inFlightSends = new Map<string, Promise<SendAdmissionResult>>();
 
   constructor(private readonly deps: WsRouterDeps) {}
 
@@ -790,29 +796,68 @@ export class WsMessageRouter {
     msg: Extract<ClientWsMessage, { type: "send_message" }>,
     reject: (message: string, retryable?: boolean) => void,
   ): void {
-    // send_receipt marks admission or a handled local command;
-    // any later failure during dispatchPrompt is a delivery error, not a draft rejection.
+    const { workspaceId: wsId, requestId } = msg;
+    const { workspaceHub, wsHub } = this.deps;
+    const intentId = isAdmittedIntentId(requestId) ? requestId : undefined;
+    const intentKey = intentId ? `${wsId}\0${intentId}` : undefined;
+    const reply = (conversational?: boolean) => {
+      if (requestId !== undefined) {
+        wsHub.sendJson(ws, {
+          type: "send_receipt",
+          requestId,
+          ...(conversational && { conversational: true }),
+        });
+      }
+    };
+
+    if (intentId) {
+      const prior = workspaceHub.getRequestAdmission(wsId, intentId);
+      if (prior !== undefined) return reply(prior);
+    }
+    const existing = intentKey ? this.inFlightSends.get(intentKey) : undefined;
+    if (existing) {
+      void this.deps.track(
+        existing.then((result) => {
+          // Attachment or a seal can start while this socket is awaiting the first send.
+          const block = workspaceHub.sendBlock(wsId);
+          if (block) reject(block.message, block.retryable);
+          else if (result.admitted) reply(result.conversational);
+          else reject(result.message, result.retryable);
+        }),
+      );
+      return;
+    }
+
+    // After admission, a dispatch error cannot undo the receipt or reject the draft.
     let receiptSent = false;
-    let settleAdmission!: () => void;
-    const admitted = new Promise<void>((resolve) => {
-      settleAdmission = resolve;
+    let finish!: (result: SendAdmissionResult) => void;
+    const admitted = new Promise<SendAdmissionResult>((resolve) => {
+      finish = resolve;
     });
+    if (intentKey) this.inFlightSends.set(intentKey, admitted);
+    const settleAdmission = (result: SendAdmissionResult) => {
+      if (intentKey && this.inFlightSends.get(intentKey) === admitted) {
+        this.inFlightSends.delete(intentKey);
+      }
+      finish(result);
+    };
     const sendReceipt = (conversational?: boolean) => {
       if (receiptSent) return;
       receiptSent = true;
-      settleAdmission();
-      if (msg.requestId !== undefined)
-        this.deps.wsHub.sendJson(ws, {
-          type: "send_receipt",
-          requestId: msg.requestId,
-          ...(conversational && { conversational: true }),
-        });
+      settleAdmission({ admitted: true, conversational });
+      reply(conversational);
+    };
+    const failAdmission = (message: string, retryable?: true) => {
+      settleAdmission({ admitted: false, message, retryable });
+      reject(message, retryable);
     };
     const images = this.uploadImages(msg);
     const send = async () => {
+      const block = workspaceHub.sendBlock(wsId);
+      if (block) return failAdmission(block.message, block.retryable);
       try {
-        await this.deps.workspaceHub.sendMessage(
-          msg.workspaceId,
+        await workspaceHub.sendMessage(
+          wsId,
           msg.content,
           msg.target,
           images,
@@ -824,29 +869,28 @@ export class WsMessageRouter {
               throw new Error("Uploaded file is unavailable");
             return { name, url, path: file };
           }),
+          intentId,
         );
         sendReceipt();
       } catch (error) {
-        settleAdmission();
-        if (receiptSent) this.deps.wsHub.sendError(ws, errorMessage(error));
-        else reject(errorMessage(error));
+        if (receiptSent) wsHub.sendError(ws, errorMessage(error));
+        else {
+          const blocked = workspaceHub.sendBlock(wsId);
+          failAdmission(blocked?.message ?? errorMessage(error), blocked?.retryable);
+        }
       }
     };
     // Sends keep their order even when one waits on an image download.
-    const wsId = msg.workspaceId;
     const missing = images?.filter((img) => !fs.existsSync(img.path)) ?? [];
     const prev = this.sendOrder.get(wsId);
     if (!prev && missing.length === 0) return void this.deps.track(send());
     const next = (prev ?? Promise.resolve())
       .then(() => (missing.length ? this.deps.fetchRemoteImages(missing) : undefined))
-      .then(() => {
+      .then(async () => {
         void this.deps.track(send());
-        return admitted;
+        await admitted;
       })
-      .catch((error: unknown) => {
-        settleAdmission();
-        reject(String(error));
-      });
+      .catch((error: unknown) => failAdmission(String(error)));
     this.sendOrder.set(wsId, next);
     void next.finally(() => {
       if (this.sendOrder.get(wsId) === next) this.sendOrder.delete(wsId);

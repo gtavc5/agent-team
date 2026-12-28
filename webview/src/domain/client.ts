@@ -106,6 +106,7 @@ export type {
   ProjectLink,
   ProjectRole,
   PrState,
+  ReportKind,
   RunState,
   SearchHit,
   SearchScope,

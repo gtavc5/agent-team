@@ -28,6 +28,8 @@ export type MessageStatus =
 
 export type SystemMessageKind = "context_cleared";
 
+export type ReportKind = "final" | "progress" | "failure";
+
 export interface GitInfo {
   branch: string | null;
   // Modified + untracked entries in the working tree.
@@ -120,8 +122,11 @@ export interface WireMessage {
   events?: StreamEvent[];
   turnId?: string;
   triggerId?: string;
+  clientRequestId?: string;
+  clientRequestConversational?: true;
   localCommand?: boolean;
   systemKind?: SystemMessageKind;
+  reportKind?: ReportKind;
   interrupted?: boolean;
   images?: MessageAttachment[];
   files?: MessageAttachment[];

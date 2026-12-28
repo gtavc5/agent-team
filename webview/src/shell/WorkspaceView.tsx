@@ -31,7 +31,7 @@ import type { AsideJumpTarget } from "../chat/MessageActions";
 import { DiagramCacheScope } from "../chat/diagramCache";
 import { LocalDayProvider } from "../chat/localDay";
 import { ImagePathContext, ExcerptSearch } from "../chat/markdown";
-import { MessageBoundary, MessageItem, workerReportPrefix } from "../chat/messages";
+import { MessageBoundary, MessageItem } from "../chat/messages";
 import { SubagentTraceContext } from "../chat/subagentTrace";
 import { TranscriptChoiceScope, type TranscriptChoices } from "../chat/transcriptChoices";
 import { ChatComposer } from "../composer/ChatComposer";
@@ -1433,10 +1433,11 @@ export const WorkspaceView = memo(function WorkspaceView({
                                               ? activeWs.agents
                                               : settledAgents
                                           }
-                                          workerAgent={
+                                          reportAuthor={
                                             msg.kind === "user" &&
                                             msg.from?.role === "worker" &&
-                                            workerReportPrefix(msg.content)
+                                            (msg.reportKind === "final" ||
+                                              msg.reportKind === "progress")
                                               ? workerAgents.get(msg.from.workspaceId)
                                               : undefined
                                           }

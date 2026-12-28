@@ -86,8 +86,9 @@ it("loads sandboxed PNG and SVG images in chat, Files and Notes", async () => {
               },
             ),
             {
-              ...userMessage("report", "Finished:\n\n![Result](figures/pixel.png)", 2),
+              ...userMessage("report", "![Result](figures/pixel.png)", 2),
               from: { role: "worker", workspaceId: "author", name: "Author" },
+              reportKind: "final",
             },
           ],
         },
@@ -135,6 +136,7 @@ it("loads sandboxed PNG and SVG images in chat, Files and Notes", async () => {
       await preview.getByRole("button", { name: "Close" }).click();
       await chat.getByRole("button", { name: "Expand", exact: true }).click();
       await loaded("Detail");
+      await chat.getByText(/Pilot Agent Finished:$/).waitFor();
       const result = await loaded("Result");
       const author = page.locator(".task-item", { hasText: "Author" });
       await author.hover();

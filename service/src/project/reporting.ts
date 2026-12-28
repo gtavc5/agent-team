@@ -570,9 +570,10 @@ export class ProjectReporting {
           const agent = target.resolveAgent();
           if (!agent || (target.isArchived && !this.deps.host.restoreWorkspace(target))) continue;
           const failure = report.kind === "failure";
+          const content = report.payload.text ?? "";
           const body = failure
-            ? (report.payload.text ?? "")
-            : `${report.kind === "final" ? "Finished" : "Progress"}:\n\n${report.payload.text}`;
+            ? content
+            : `${report.kind === "final" ? "Finished" : "Progress"}:\n\n${content}`;
           const header = failure
             ? silentNoticeHeader(report.workerName, report.workerWsId)
             : `[From session "${report.workerName}" (${report.workerWsId})]`;
@@ -585,7 +586,8 @@ export class ProjectReporting {
               name: report.workerName,
               role: failure ? "panel" : "worker",
             },
-            body,
+            content,
+            report.kind,
           );
           journal.updateLeadDelivery(report.reportId, { state: "enqueued" });
         }

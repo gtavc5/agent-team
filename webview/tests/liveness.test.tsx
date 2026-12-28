@@ -3,9 +3,10 @@ import { claimReload } from "../src/state/uiBuilds";
 import { uiUrl, productionRoot } from "../src/ui/builds";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { act } from "@testing-library/react";
+import { RECONNECT_RECONCILE_TIMEOUT_MS, SendTracker } from "../src/state/requestTrackers";
 import { PROBE_TIMEOUT_MS, HEARTBEAT_MS } from "../src/state/serverClient";
-import { FakeSocket, initFrame } from "./fakeSocket";
-import { workspace } from "./helpers/fixtures";
+import { FakeSocket, initFrame, messagePage } from "./fakeSocket";
+import { message, workspace } from "./helpers/fixtures";
 import {
   advanceTime,
   latestSocket,
@@ -62,8 +63,10 @@ describe("sending", () => {
       await act(async () => {
         ws.receive(init);
         sent = result.current.sendMessage("w", "send once");
-        if (event === "disconnect") ws.drop();
-        else {
+        if (event === "disconnect") {
+          ws.drop();
+          vi.advanceTimersByTime(RECONNECT_RECONCILE_TIMEOUT_MS);
+        } else {
           for (let i = 0; i < Math.ceil(120_000 / HEARTBEAT_MS); i++) {
             vi.advanceTimersByTime(HEARTBEAT_MS);
             ws.receive(pong);
@@ -75,6 +78,67 @@ describe("sending", () => {
       expect(sentMessages()).toHaveLength(1);
     },
   );
+
+  it.each(["conversation snapshot", "local command snapshot", "history", "live message"])(
+    "reconciles a dropped receipt from %s",
+    async (proof) => {
+      const { result, ws } = connected();
+      const onConversation = vi.fn();
+      const conversational = proof !== "local command snapshot";
+      const text = conversational ? "send once" : "/model";
+      let sent!: ReturnType<typeof result.current.sendMessage>;
+      act(() => {
+        sent = result.current.sendMessage(
+          "w",
+          text,
+          undefined,
+          undefined,
+          undefined,
+          "composer",
+          undefined,
+          onConversation,
+        );
+        if (proof !== "live message") ws.drop();
+      });
+      const requestId = String(sentMessages()[0].requestId);
+      expect(requestId).toMatch(/^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/);
+      const row = message("admitted", {
+        kind: "user",
+        content: text,
+        clientRequestId: requestId,
+        clientRequestConversational: true,
+      });
+      if (proof === "live message") {
+        receive(ws, { type: "new_message", workspaceId: "w", message: row });
+      } else {
+        advanceTime(2_000);
+        const next = latestSocket();
+        act(() =>
+          openSocket(next, {
+            ...initFrame([W]),
+            admittedRequestIds: proof === "history" ? {} : { w: { [requestId]: conversational } },
+          }),
+        );
+        if (proof === "history") {
+          receive(next, messagePage("other", [row]));
+          expect(onConversation).not.toHaveBeenCalled();
+          receive(next, messagePage("w", [row]));
+        }
+      }
+      expect(await sent).toBe("accepted");
+      expect(onConversation).toHaveBeenCalledTimes(conversational ? 1 : 0);
+      expect(sentMessages()).toHaveLength(1);
+    },
+  );
+
+  it("creates a distinct send UUID even when randomUUID is unavailable", () => {
+    const id = new SendTracker().nextId();
+    const getRandomValues = crypto.getRandomValues.bind(crypto);
+    vi.stubGlobal("crypto", { getRandomValues });
+    const otherId = new SendTracker().nextId();
+    expect(otherId).not.toBe(id);
+    expect(otherId).toMatch(/^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/);
+  });
 
   it.each(["pong", "timeout"])(
     "holds a send until the foreground probe gets %s",

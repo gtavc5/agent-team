@@ -252,10 +252,7 @@ export function scanMarkdownSpans(text: string, splitFences: boolean): Array<[nu
 // Pre-parse substitution: fast-path returns the exact original string when <= 24 KB
 // or when no block exceeds budget. Otherwise replaces oversized blocks with intact
 // placeholder fences so the Markdown parser runs once on bounded input.
-export function planSource(
-  text: string,
-  options?: { aggregateCap?: number; workerPrefix?: string },
-): SourcePlan {
+export function planSource(text: string, options?: { aggregateCap?: number }): SourcePlan {
   if (text.length <= MAX_MD_BLOCK_CHARS) {
     return { text, raws: [], marker: EXCERPT_LANG_PREFIX };
   }
@@ -267,7 +264,6 @@ export function planSource(
   const raws: RawBlock[] = [];
   const parts: string[] = [];
   const cap = options?.aggregateCap;
-  const prefix = options?.workerPrefix;
   let kept = 0;
 
   const emitRaw = (slice: string, unwrap: boolean) => {
@@ -291,24 +287,7 @@ export function planSource(
     const [start, end] = spans[i];
     const block = text.slice(start, end);
     if (block.length > MAX_MD_BLOCK_CHARS) {
-      if (
-        i === 0 &&
-        prefix &&
-        block.startsWith(prefix) &&
-        (block[prefix.length] === "\n" ||
-          (block[prefix.length] === "\r" && block[prefix.length + 1] === "\n"))
-      ) {
-        const rest = block.slice(prefix.length + (block[prefix.length] === "\r" ? 2 : 1));
-        parts.push(`${prefix}\n\n`);
-        kept += prefix.length + 2;
-        if (rest.length > MAX_MD_BLOCK_CHARS) emitRaw(rest, true);
-        else {
-          parts.push(rest);
-          kept += rest.length;
-        }
-      } else {
-        emitRaw(block, true);
-      }
+      emitRaw(block, true);
       continue;
     }
     if (cap !== undefined && kept + block.length > cap) {

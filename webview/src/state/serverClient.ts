@@ -142,7 +142,7 @@ export class ServerClient {
   };
 
   private failInFlightRequests(steerError?: string): void {
-    this.sendTracker.failAll();
+    this.sendTracker.markDisconnected();
     this.cancelTracker.failAll();
     this.steerTracker.failAll(steerError);
     this.turnRequest = undefined;
@@ -158,6 +158,7 @@ export class ServerClient {
       case "init": {
         configureTelemetry(msg.config?.telemetryEnabled === true);
         this.store.applyFrame(msg, this.transport.getEpoch());
+        this.sendTracker.reconcileInit(msg.admittedRequestIds);
         const { workspaces, asides } = this.store.getState();
         const ids = new Set([...workspaces, ...asides].map((w) => w.id));
         for (const id of this.wantedDetails.keys()) if (!ids.has(id)) this.wantedDetails.delete(id);
@@ -201,6 +202,7 @@ export class ServerClient {
         }
         this.store.applyFrame(msg);
         const { workspaces, asides } = this.store.getState();
+        for (const message of msg.messages) this.sendTracker.reconcileMessage(workspaceId, message);
         for (const page of [msg, ...(msg.asides ?? [])]) {
           const wanted = this.wantedDetails.get(page.workspaceId);
           if (!wanted?.size) continue;
@@ -261,6 +263,11 @@ export class ServerClient {
 
       case "subagent_trace_page":
         this.traceTracker.deliver(msg);
+        break;
+
+      case "new_message":
+        this.store.applyFrame(msg);
+        this.sendTracker.reconcileMessage(msg.workspaceId, msg.message);
         break;
 
       case "message_removed":
@@ -721,7 +728,7 @@ export class ServerClient {
     }
     const outcome = await new Promise<SendOutcome>((resolve) => {
       const requestId = this.sendTracker.nextId();
-      this.sendTracker.track(requestId, (result, conversational) => {
+      this.sendTracker.track(requestId, wsId, (result, conversational) => {
         resolve(result);
         if (conversational && source === "composer") onConversation?.();
       });

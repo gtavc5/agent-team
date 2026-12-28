@@ -128,7 +128,8 @@ it("reports only the failed Lead input that did not already finish", async () =>
   await vi.advanceTimersByTimeAsync(SETTLE_MS);
   const reports = () =>
     lead.messages.filter((m) => m.from?.workspaceId === worker.id).map((m) => m.content);
-  expect(reports()).toEqual(["Finished:\n\nParser verified"]);
+  expect(reports()).toEqual(["Parser verified"]);
+  expect(lead.messages.find((m) => m.from?.workspaceId === worker.id)?.reportKind).toBe("final");
 
   await messageWorker(call, lead, worker)("Check tests too");
   failSessionTurn(session(worker), "429 model_cooldown");

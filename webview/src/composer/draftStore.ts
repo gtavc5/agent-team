@@ -1034,7 +1034,7 @@ export class ComposerDraftStore {
         "composer",
         payload.files,
       );
-      if (outcome === "not_sent" || outcome === "rejected") return;
+      if (outcome !== "accepted") return;
       const current = this.drafts.get(wsId);
       // A slow send must not clear a newer or concurrently recovered draft.
       if (current?.revision !== submitted.revision) return;

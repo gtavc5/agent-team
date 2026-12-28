@@ -301,6 +301,16 @@ export interface MessageDoneFrame {
   interrupted?: boolean;
 }
 
+export const MAX_ADMITTED_REQUEST_IDS = 128;
+
+export function isAdmittedIntentId(value: unknown): value is string {
+  // Old clients sent per-tab counters as strings; those must never deduplicate across tabs.
+  return (
+    typeof value === "string" &&
+    /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i.test(value)
+  );
+}
+
 export interface InitFrame {
   type: "init";
   uiPrefs?: UiPrefs;
@@ -317,6 +327,8 @@ export interface InitFrame {
   commandsByAgent?: CommandsByAgent;
   extensionUi?: ExtensionUiSnapshot[];
   pendingDialogs?: UiDialogRequest[];
+  // Workspace ID -> send UUID -> whether admission was conversational.
+  admittedRequestIds?: Record<string, Record<string, boolean>>;
   config: InitConfigPayload;
   hosts?: HostInfo[];
   projects?: WireProjectInfo[];
@@ -631,7 +643,7 @@ export function isServerWsMessage(value: unknown): value is ServerWsMessage {
         typeof value.ok === "boolean"
       );
     case "send_receipt":
-      return value.requestId !== undefined;
+      return typeof value.requestId === "string";
     case "schedule_created":
       return typeof value.runAt === "number";
     case "subagent_trace_page":

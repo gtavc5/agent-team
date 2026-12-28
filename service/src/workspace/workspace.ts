@@ -2,6 +2,8 @@ import { conclusionText } from "../../../shared/reply-preview";
 import { summarizeLastPreview, summarizeTurnProgress } from "../../../shared/peek-summary";
 import { isQuestionDialog } from "../../../shared/ui-dialog";
 import { routeMessage } from "../../../shared/mentions";
+import type { ReportKind } from "../../../shared/workspace-types";
+import { isAdmittedIntentId, MAX_ADMITTED_REQUEST_IDS } from "../../../shared/ws-protocol";
 import { clampGeminiEffort } from "../quota/gemini-pools";
 import { sharedGeminiSlug, splitAcpEffortModel } from "../../../shared/models";
 import {
@@ -219,6 +221,8 @@ export class Workspace {
   // Messages changed since the history was last saved; new and dropped
   // ones are found without it (HistoryDb.save).
   private changed = new Set<string>();
+  // Recent admissions outlive the socket and host handle, not this transcript's residency.
+  private readonly admittedRequestIds = new Map<string, boolean>();
 
   constructor(
     id: string,
@@ -266,6 +270,8 @@ export class Workspace {
           this.endedTurn(entry);
         },
         replaceSteeredReply: (entry, msg) => this.replaceSteeredReply(entry, msg),
+        recordAdmission: (msg) =>
+          this.recordAdmission(msg.clientRequestId, msg.clientRequestConversational),
       },
       cb,
     );
@@ -697,6 +703,30 @@ export class Workspace {
     }));
   }
 
+  getRequestAdmission(requestId: string | undefined): boolean | undefined {
+    return requestId === undefined ? undefined : this.admittedRequestIds.get(requestId);
+  }
+
+  getRecentAdmissions(): Record<string, boolean> | undefined {
+    if (this.admittedRequestIds.size) return Object.fromEntries(this.admittedRequestIds);
+  }
+
+  private recordAdmission(requestId: string | undefined, conversational = false): void {
+    if (!isAdmittedIntentId(requestId)) return;
+    this.admittedRequestIds.set(requestId, conversational);
+    if (this.admittedRequestIds.size > MAX_ADMITTED_REQUEST_IDS) {
+      this.admittedRequestIds.delete(this.admittedRequestIds.keys().next().value!);
+    }
+  }
+
+  private seedAdmissions(): void {
+    this.admittedRequestIds.clear();
+    for (const msg of this.messages) {
+      if (msg.kind === "user")
+        this.recordAdmission(msg.clientRequestId, msg.clientRequestConversational);
+    }
+  }
+
   // Drop the history from memory (it stays on disk). Only meaningful for an
   // idle workspace; the server persists before calling this.
   unloadMessages(): void {
@@ -714,6 +744,7 @@ export class Workspace {
     }
     this.messages = [];
     this.messagesLoaded = false;
+    this.admittedRequestIds.clear();
     this.dispatcher.clearRuntimeState();
     for (const entry of this.agents.values()) entry.live.currentMsg = null;
   }
@@ -727,6 +758,7 @@ export class Workspace {
     }
     this.messages = messages;
     this.messagesLoaded = true;
+    this.seedAdmissions();
     this.cachedAsideSummary = undefined;
     this.cachedLastPreview = summarizeLastPreview(messages) ?? this.cachedLastPreview;
     const last = messages[messages.length - 1];
@@ -1517,8 +1549,15 @@ export class Workspace {
     onAccepted?: (conversational?: boolean) => void,
     quoteSource?: QuoteSource,
     files?: Array<{ name: string; url: string; path: string }>,
+    requestId?: string,
   ): Promise<void> {
     this.dispatcher.assertWritable();
+    const intentId = isAdmittedIntentId(requestId) ? requestId : undefined;
+    const previousAdmission = this.getRequestAdmission(intentId);
+    if (previousAdmission !== undefined) {
+      onAccepted?.(previousAdmission);
+      return;
+    }
     const routed = routeMessage(
       content,
       [...this.agents.values()].map(({ info }) => info),
@@ -1535,28 +1574,47 @@ export class Workspace {
       ? null
       : tryHandleCommand(cleanContent.trim(), agent, this.commandContext());
     const cmdResult = command instanceof Promise ? await command : command;
+    if (command instanceof Promise) this.dispatcher.assertWritable();
     if (cmdResult && typeof cmdResult !== "string" && "forward" in cmdResult) {
       cleanContent = cmdResult.forward;
       this.cb?.onSaveNow?.();
     } else if (cmdResult !== null) {
       if (typeof cmdResult === "string") {
-        const userMsg = makeUserMessage(content, "done");
-        userMsg.localCommand = true;
-        this.pushMessage(userMsg);
-
+        const userMsg = makeUserMessage(content, "done", {
+          localCommand: true,
+          ...(intentId && { clientRequestId: intentId }),
+        });
         const agentMsg = this.makeAgentMsg(agent.info.id);
         agentMsg.content = cmdResult;
         agentMsg.status = "done";
         agentMsg.localCommand = true;
         clearLiveTiming(agentMsg);
-        this.pushMessage(agentMsg);
+
+        const previousActivity = this.lastActivityAt;
+        this.lastActivityAt = Math.max(previousActivity, userMsg.timestamp, agentMsg.timestamp);
+        const start = this.messages.length;
+        this.messages.push(userMsg, agentMsg);
+        this.touch([userMsg.id, agentMsg.id]);
+        // Never expose an admission proof for command rows a failed save rolls back.
+        try {
+          if (shouldPersistLocalCommand(cleanContent.trim())) this.cb?.onSaveNow?.();
+        } catch (error) {
+          this.messages.splice(start, 2);
+          this.changed.delete(userMsg.id);
+          this.changed.delete(agentMsg.id);
+          this.lastActivityAt = previousActivity;
+          throw error;
+        }
+        this.recordAdmission(intentId);
+        this.cb?.onNewMessage(this.id, userMsg);
+        this.cb?.onNewMessage(this.id, agentMsg);
         this.finished(agentMsg, "done", cmdResult);
-      } else if (cmdResult.notice) {
-        this.extensionUi.publish(agent, cmdResult.notice);
+      } else {
+        if (cmdResult.notice) this.extensionUi.publish(agent, cmdResult.notice);
+        // Fast notices have no transcript row. Only this process can reconcile them.
+        if (shouldPersistLocalCommand(cleanContent.trim())) this.cb?.onSaveNow?.();
+        this.recordAdmission(intentId);
       }
-      // Global Fast changes are announced by system_status. All handled
-      // commands still owe the composer exactly one admission receipt.
-      if (shouldPersistLocalCommand(cleanContent.trim())) this.cb?.onSaveNow?.();
       onAccepted?.();
       return;
     }
@@ -1623,6 +1681,7 @@ export class Workspace {
         forwardRef,
         quote,
         attachmentIds,
+        clientRequestId: intentId,
       },
       conversational,
       () => onAccepted?.(conversational),
@@ -1824,8 +1883,9 @@ export class Workspace {
     envelope: PromptEnvelope,
     from: MessageOrigin,
     content: string,
+    reportKind?: ReportKind,
   ): Message {
-    return this.dispatcher.ensureReportQueued(id, agentId, envelope, from, content);
+    return this.dispatcher.ensureReportQueued(id, agentId, envelope, from, content, reportKind);
   }
 
   settleStartingOnRestore(): void {
@@ -2409,6 +2469,7 @@ export class Workspace {
       if (restoreMessage(msg, activeTasks.get(msg.agentId ?? ""))) ws.touch([msg.id]);
       return msg;
     });
+    ws.seedAdmissions();
     ws.dispatcher.restoreQueue(new Set(state.agents.map((a) => a.id)));
     const lastMsg = ws.messages[ws.messages.length - 1];
     ws.lastActivityAt = Math.max(

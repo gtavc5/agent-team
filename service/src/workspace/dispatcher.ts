@@ -1,5 +1,6 @@
 import * as path from "node:path";
 import { sharedGeminiSlug } from "../../../shared/models";
+import type { ReportKind } from "../../../shared/workspace-types";
 import { clampGeminiEffort } from "../quota/gemini-pools";
 import { genId } from "../storage/id";
 import {
@@ -51,7 +52,10 @@ import {
 
 export { canPromoteQueued, decideIsolationResume, isLeadInput };
 
-type ManualInput = Pick<Message, "images" | "files" | "forwardRef" | "quote" | "aside"> & {
+type ManualInput = Pick<
+  Message,
+  "images" | "files" | "forwardRef" | "quote" | "aside" | "clientRequestId"
+> & {
   attachmentIds?: string[];
 };
 
@@ -92,6 +96,7 @@ interface DispatchPort {
   openReply(entry: AgentEntry): void;
   endTurn(entry: AgentEntry, settleReply?: boolean): void;
   replaceSteeredReply(entry: AgentEntry, msg: Message): void;
+  recordAdmission(msg: Message): void;
 }
 
 export function makeUserMessage(
@@ -496,7 +501,7 @@ export class WorkspaceDispatcher {
     agent: AgentEntry,
     content: string,
     prompt: string,
-    { images, files, forwardRef, quote, aside, attachmentIds }: ManualInput,
+    { images, files, forwardRef, quote, aside, attachmentIds, clientRequestId }: ManualInput,
     allowPair: boolean,
     onAccepted?: () => void,
   ): Promise<void> | undefined {
@@ -505,6 +510,10 @@ export class WorkspaceDispatcher {
       images,
       files,
       forwardRef,
+      ...(clientRequestId && {
+        clientRequestId,
+        ...(allowPair && { clientRequestConversational: true }),
+      }),
       ...(aside && { aside }),
       ...(busy && { quote }),
       ...(aside &&
@@ -1149,6 +1158,7 @@ export class WorkspaceDispatcher {
       throw error;
     }
     admission?.committed();
+    if (msg.clientRequestId) this.port.recordAdmission(msg);
     if (msg.timestamp > this.workspace.lastActivityAt)
       this.workspace.lastActivityAt = msg.timestamp;
     if (panelMessage && envelope.reportId)
@@ -1296,6 +1306,7 @@ export class WorkspaceDispatcher {
     envelope: PromptEnvelope,
     from: MessageOrigin,
     content: string,
+    reportKind?: ReportKind,
   ): Message {
     const existing = this.workspace.findMessage(id);
     if (existing) {
@@ -1312,7 +1323,12 @@ export class WorkspaceDispatcher {
       }
       return existing;
     }
-    const msg = makeUserMessage(content, "queued", { id, queuedFor: agentId, from });
+    const msg = makeUserMessage(content, "queued", {
+      id,
+      queuedFor: agentId,
+      from,
+      ...(reportKind ? { reportKind } : {}),
+    });
     this.enqueue(msg, agentId, envelope, "queued");
     return msg;
   }

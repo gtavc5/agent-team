@@ -108,6 +108,12 @@ export class WorkspaceHub {
         .map((w) => [w.id, Object.fromEntries(this.commandsByAgent.get(w.id) ?? [])]),
     );
     const allWorkspaces = registry.all();
+    const admissions: Array<[string, Record<string, boolean>]> = [];
+    for (const w of registry.roots()) {
+      if (w.isArchived || this.isProjectSealed(w) || registry.isRelocating(w.id)) continue;
+      const receipts = w.getRecentAdmissions();
+      if (receipts) admissions.push([w.id, receipts]);
+    }
     return {
       type: "init",
       quota: this.deps.quotaService.state(),
@@ -125,6 +131,7 @@ export class WorkspaceHub {
       commandsByAgent,
       extensionUi: allWorkspaces.flatMap((w) => w.getExtensionUi()),
       pendingDialogs: allWorkspaces.flatMap((w) => w.getPendingDialogs()),
+      admittedRequestIds: Object.fromEntries(admissions),
       config: {
         presets: config.presets,
         user: config.user,
@@ -437,6 +444,22 @@ export class WorkspaceHub {
     this.finishAgentAdded(workspace, agent);
   }
 
+  sendBlock(workspaceId: string): { message: string; retryable?: true } | undefined {
+    if (!this.deps.dispatchAllowed()) return { message: DEPLOY_RETRY, retryable: true };
+    const workspace = this.deps.registry.root(workspaceId);
+    if (!workspace) return { message: "Workspace not found" };
+    if (this.isProjectSealed(workspace)) return { message: "Project is sealed" };
+    if (this.deps.registry.isRelocating(workspaceId)) {
+      return { message: "Project attachment in progress", retryable: true };
+    }
+    return undefined;
+  }
+
+  getRequestAdmission(workspaceId: string, requestId: string): boolean | undefined {
+    if (this.sendBlock(workspaceId)) return undefined;
+    return this.deps.registry.root(workspaceId)?.getRequestAdmission(requestId);
+  }
+
   async sendMessage(
     workspaceId: string,
     content: string,
@@ -445,11 +468,11 @@ export class WorkspaceHub {
     quote?: MessageQuote,
     onAccepted?: (conversational?: boolean) => void,
     files?: Array<{ name: string; url: string; path: string }>,
+    requestId?: string,
   ): Promise<void> {
-    const workspace = this.deps.registry.root(workspaceId);
-    if (!workspace) throw new Error("Workspace not found");
-    if (this.deps.registry.isRelocating(workspaceId))
-      throw new Error("Project attachment in progress");
+    const block = this.sendBlock(workspaceId);
+    if (block) throw new Error(block.message);
+    const workspace = this.deps.registry.root(workspaceId)!;
     if (!this.unarchiveWorkspace(workspace)) throw new Error("Workspace could not be loaded");
     const resolvedQuote = quote ? this.hydrateAsideQuote(quote, workspace) : undefined;
     const quoteSource =
@@ -466,6 +489,7 @@ export class WorkspaceHub {
       onAccepted,
       quoteSource,
       files,
+      requestId,
     );
     this.deps.residency.schedule(workspaceId);
   }

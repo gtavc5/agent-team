@@ -468,7 +468,7 @@ export const ChatComposer = memo(function ChatComposer({
     if (!targetAgent || !fastUntil || Date.now() >= fastUntil) return;
     dismissSuggestions();
     const outcome = await client.sendMessage(workspace.id, command, targetAgent.id);
-    if (commandDraft && (outcome === "accepted" || outcome === "unknown")) {
+    if (commandDraft && outcome === "accepted") {
       draftStore.clearTextIfMatches(workspace.id, commandDraft);
     }
   };
