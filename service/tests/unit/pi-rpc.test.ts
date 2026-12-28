@@ -279,7 +279,7 @@ describe("PiRpcClient", () => {
 const temporaryDirectories: string[] = [];
 afterEach(() => {
   for (const directory of temporaryDirectories.splice(0))
-    fs.rmSync(directory, { recursive: true, force: true });
+    fs.rmSync(directory, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
 });
 
 describe("Pi RPC process-tree shutdown", () => {

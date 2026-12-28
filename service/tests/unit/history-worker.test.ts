@@ -24,7 +24,7 @@ beforeAll(() => {
     logLevel: "silent",
   });
 });
-afterAll(() => fs.rmSync(out, { recursive: true, force: true }));
+afterAll(() => fs.rmSync(out, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 }));
 
 afterEach(() => {
   vi.useRealTimers();

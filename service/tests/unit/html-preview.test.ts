@@ -106,7 +106,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await closeLoopback(server);
-  fs.rmSync(root, { recursive: true, force: true });
+  fs.rmSync(root, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
 });
 
 describe("HTML preview grants", () => {

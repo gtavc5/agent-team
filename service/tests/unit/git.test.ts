@@ -18,8 +18,8 @@ beforeAll(() => {
 });
 
 afterAll(() => {
-  fs.rmSync(repo, { recursive: true, force: true });
-  fs.rmSync(plain, { recursive: true, force: true });
+  fs.rmSync(repo, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+  fs.rmSync(plain, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
 });
 
 describe("gitStatus", () => {

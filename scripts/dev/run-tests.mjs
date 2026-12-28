@@ -105,7 +105,10 @@ async function runSelected(tier, args) {
   const { impactArgs, isIgnoredDoc } = await import("./test-impact.mjs");
   const slow = tier === "slow";
   const { plan, json, dryRun } = impactArgs(args, slow);
-  const { selected, skipped, mode } = plan;
+  const { selected, skipped, mode, explicit = [] } = plan;
+  const full = mode === "full";
+  const fullMessage =
+    "Review the impact and explicitly name each required tag with npm run test:slow -- <tags>.";
   if (json) {
     console.log(JSON.stringify(plan, null, 2));
     return 0;
@@ -119,10 +122,8 @@ async function runSelected(tier, args) {
     for (const { file, reasons } of selected) console.log(`${file} — ${reasons.join(", ")}`);
     return 0;
   }
-  if (mode === "full")
-    throw Error(
-      "Review the impact and explicitly name each required tag with npm run test:slow -- <tags>.",
-    );
+  if (full && !explicit.length) throw Error(fullMessage);
+  if (full) console.log(`[impact] Running ${explicit.length} explicit CI-only file(s), not Slow.`);
   if (mode === "targeted" && !selected.length) {
     if (!plan.files.length)
       throw Error(
@@ -133,7 +134,7 @@ async function runSelected(tier, args) {
     console.log("[impact] Documentation changes only. No tests run.");
     return 0;
   }
-  const groups = Object.groupBy(selected, (test) => test.suite);
+  const groups = Object.groupBy(full ? explicit : selected, (test) => test.suite);
   const paths = (name) => (groups[name] ?? []).map((test) => test.file);
   const workers = localWorkers();
   const run = (name, workspace, suite, flags) => {
@@ -188,7 +189,12 @@ async function runSelected(tier, args) {
       : paths("e2e").length
         ? "e2e"
         : "unit";
-  return withTestLock(lock, () => timed(tier, execute));
+  const result = await withTestLock(lock, () => timed(tier, execute));
+  if (full) {
+    console.error(fullMessage);
+    return result || 1;
+  }
+  return result;
 }
 
 async function runRoot(tier, args) {
@@ -217,6 +223,8 @@ async function runRoot(tier, args) {
     );
   const browser = () =>
     workspaceRun("webview", "browser", ["--from-suite", `--maxWorkers=${workers}`]);
+  // Shared CI suites intentionally do not use the selective planner or its ciOnlyFiles
+  // exclusion. Only Linux-offline Pi journeys have a separate execution phase.
   const localJourneys = () =>
     workspaceRun("service", "e2e", [
       "--from-suite",

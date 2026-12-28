@@ -13,15 +13,23 @@ import {
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { REPO_ROOT } from "./script-paths.mjs";
-import { fastFiles, mixedFiles, offlinePiJourneys } from "./test-tiers.mjs";
-import { domains, impactArgs, planImpact, planSlow, slowTags, suite } from "./test-impact.mjs";
+import { ciOnlyFiles, fastFiles, mixedFiles, offlinePiJourneys } from "./test-tiers.mjs";
+import {
+  domains,
+  impactArgs,
+  planImpact,
+  planSlow,
+  sharedShell,
+  slowTags,
+  suite,
+} from "./test-impact.mjs";
 
 test("exact test paths override harness fallback, even across runners", () => {
   const files = [
     "scripts/dev/test-impact.test.mjs",
     "service/tests/e2e/journey-markdown-images.test.ts",
     "service/tests/unit/web-push.test.ts",
-    "webview/tests/browser/sidebar.browser.test.tsx",
+    "webview/tests/browser/voice-input.browser.test.tsx",
     "webview/tests/voice-input.test.tsx",
   ];
   const { plan, dryRun } = impactArgs(["--json", "--files", ...files, files[0]]);
@@ -48,18 +56,16 @@ test("real import chains and overlapping journey tags select only affected files
     assert.ok(selected.get(file)?.includes(reason), file + " " + reason);
   expectReason("webview/tests/sidebar-diagnostics.test.tsx", `imports: ${sidebar}`);
   expectReason("webview/tests/app.test.tsx", `imports: ${sidebar}`);
-  expectReason("webview/tests/browser/sidebar.browser.test.tsx", `sidebar: ${sidebar}`);
-  expectReason("service/tests/e2e/journey-panels-agents.test.ts", `sidebar: ${sidebar}`);
+  assert.ok(!selected.has("service/tests/e2e/demo-browser.test.ts"));
   expectReason("service/tests/unit/web-push.test.ts", `imports: ${push}`);
   expectReason("webview/tests/push-worker.test.ts", `push: ${push}`);
   expectReason("webview/tests/voice-input.test.tsx", `imports: ${voice}`);
   expectReason("webview/tests/browser/voice-input.browser.test.tsx", `voice: ${voice}`);
-  expectReason("service/tests/e2e/journey-annotations.test.ts", `composer: ${voice}`);
   assert.ok(!selected.has("service/tests/e2e/journey-mermaid.test.ts"));
   assert.ok(!selected.has("service/tests/e2e/pi-deterministic.test.ts"));
 });
 
-test("composer selection and Markdown image journeys survive the shell boundary", () => {
+test("composer geometry and shared Markdown navigation survive the shell boundary", () => {
   const stop = "webview/src/composer/StopControl.tsx";
   const css = "webview/src/composer/composer.css";
   const markdown = "webview/src/chat/markdown.tsx";
@@ -69,11 +75,78 @@ test("composer selection and Markdown image journeys survive the shell boundary"
       ({ file, reasons }) => file === target && reasons.some((reason) => reason.endsWith(source)),
     );
   assert.equal(new Set(selected.map((test) => test.file)).size, selected.length);
-  for (const source of [stop, css]) {
-    assert.ok(affected("webview/tests/browser/draft-selection.browser.test.tsx", source));
-    assert.ok(affected("webview/tests/browser/region-capture.browser.test.tsx", source));
-  }
+  for (const source of [stop, css])
+    assert.ok(affected("webview/tests/browser/voice-input.browser.test.tsx", source));
+  assert.ok(affected("service/tests/e2e/journey-mermaid.test.ts", markdown));
   assert.ok(affected("service/tests/e2e/journey-markdown-images.test.ts", markdown));
+  assert.ok(!selected.some(({ file }) => file === "service/tests/e2e/demo-browser.test.ts"));
+});
+
+test("shared shells reach their browser consumers without widening isolated panel leaves", () => {
+  const panel = "webview/src/panels/SidePanel.tsx";
+  const codex = "webview/tests/browser/codex-setup.browser.test.tsx";
+  const images = "service/tests/e2e/journey-markdown-images.test.ts";
+  const voice = "webview/tests/browser/voice-input.browser.test.tsx";
+  const preview = "service/tests/e2e/journey-ui-preview.test.ts";
+  const scenarios = [
+    [panel, [codex, images]],
+    ["webview/src/panels/panel-shell.css", [codex, images]],
+    ["webview/src/panels/Rail.tsx", [codex, images]],
+    ["webview/src/panels/useWorkspacePanels.ts", [codex, images]],
+    ["webview/src/workspace/dialogs.css", [codex, images]],
+    ["webview/src/workspace/DialogFrame.tsx", [codex]],
+    ["webview/src/ui/selectionOverlay.ts", [codex, voice, preview]],
+    ["webview/src/ui/useExitMotion.ts", [codex, voice, preview]],
+  ];
+  const plan = planImpact(scenarios.map(([input]) => input));
+  assert.equal(plan.mode, "targeted");
+  for (const [input, expected] of scenarios)
+    for (const file of expected)
+      assert.ok(
+        plan.selected.some(
+          (item) =>
+            item.file === file && item.reasons.some((reason) => reason.endsWith(`: ${input}`)),
+        ),
+        `${input} -> ${file}`,
+      );
+  const leaf = planImpact(["webview/src/panels/FilesPanel.tsx"]);
+  assert.equal(leaf.mode, "targeted");
+  assert.ok(!leaf.selected.some(({ file }) => file === codex));
+});
+
+test("CI-only files stay out of Slow and automatic impact but run by exact or changed path", () => {
+  const file = "webview/tests/browser/codex-setup.browser.test.tsx";
+  const tiers = { ciOnly: [file] };
+  assert.ok(planSlow(["codex"]).selected.some((item) => item.file === file));
+  assert.ok(!planSlow(slowTags, tiers).selected.some((item) => item.file === file));
+  const panel = "webview/src/panels/SidePanel.tsx";
+  assert.ok(!planImpact([panel], tiers).selected.some((item) => item.file === file));
+  const changed = planImpact([panel, file], tiers).selected.find((item) => item.file === file);
+  assert.deepEqual(changed, { file, suite: "browser", reasons: ["changed test"] });
+  assert.deepEqual(impactArgs(["--files", file], false, tiers).plan.selected, [changed]);
+  const full = planImpact([file, "package.json"], tiers);
+  assert.equal(full.mode, "full");
+  assert.deepEqual(full.explicit, [changed]);
+  assert.equal(full.selected.filter((item) => item.file === file).length, 1);
+  for (const ciFile of ciOnlyFiles) {
+    assert.ok(!planSlow(slowTags).selected.some((item) => item.file === ciFile), ciFile);
+    assert.deepEqual(
+      impactArgs(["--files", ciFile]).plan.selected.map((item) => item.file),
+      [ciFile],
+    );
+  }
+});
+
+test("verify-ci is owned by the tooling Slow tag", () => {
+  const file = "scripts/dev/verify-ci.test.ts";
+  assert.deepEqual(
+    planSlow(["tooling"]).selected.find((item) => item.file === file),
+    {
+      file,
+      suite: "tooling",
+      reasons: ["tooling"],
+    },
+  );
 });
 
 test("global edits explain full Slow and preserve its Fast and CI exclusions", () => {
@@ -103,7 +176,7 @@ test("global changes keep removed tests visible in the preview", () => {
 });
 
 test("every domain target exists and belongs to a test runner", () => {
-  for (const [, ...files] of Object.values(domains))
+  for (const [, ...files] of [...Object.values(domains), ...Object.values(sharedShell)])
     for (const file of files) {
       assert.ok(suite(file), file);
       assert.ok(statSync(join(REPO_ROOT, file)).isFile(), file);
@@ -134,7 +207,9 @@ test("Slow covers the local inventory exactly once outside Fast, with every jour
     globSync(patterns, { cwd: REPO_ROOT }).map((file) => file.replaceAll("\\", "/"));
   const slow = planSlow(slowTags).selected.map((test) => test.file);
   const mapped = new Set(Object.values(domains).flatMap(([, ...files]) => files));
-  const expected = inventory("scripts/dev/*.test.{ts,mjs}");
+  const ciOnly = new Set(ciOnlyFiles);
+  assert.equal(ciOnly.size, ciOnlyFiles.length, "duplicate CI-only test paths");
+  const expected = inventory("scripts/dev/*.test.{ts,mjs}").filter((file) => !ciOnly.delete(file));
   for (const workspace of ["service", "webview"]) {
     const expand = (patterns) => inventory(patterns.map((pattern) => workspace + "/" + pattern));
     const fast = expand(fastFiles[workspace]);
@@ -145,10 +220,12 @@ test("Slow covers the local inventory exactly once outside Fast, with every jour
       if (["browser", "e2e"].includes(suite(file))) assert.ok(mapped.has(file), file);
       const split = readFileSync(join(REPO_ROOT, file), "utf8").includes("@module-tag mixed-tier");
       assert.equal(mixed.includes(file), split, file);
-      if (fast.includes(file)) assert.ok(!split, file);
+      if (ciOnly.delete(file)) assert.ok(!fast.includes(file) && !split, file);
+      else if (fast.includes(file)) assert.ok(!split, file);
       else expected.push(file);
     }
   }
+  assert.deepEqual([...ciOnly], [], "CI-only tests must belong to an unfiltered CI suite");
   assert.deepEqual(slow, expected.sort());
 });
 

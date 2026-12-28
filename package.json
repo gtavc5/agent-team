@@ -24,6 +24,7 @@
     "test:impact": "node scripts/dev/run-tests.mjs root impact",
     "test:slow": "node scripts/dev/run-tests.mjs root slow",
     "test:ci": "node scripts/dev/run-tests.mjs root ci",
+    "verify:ci": "node scripts/dev/verify-ci.ts",
     "typecheck": "node scripts/dev/run-tests.mjs root typecheck",
     "lint": "oxlint --type-aware",
     "fmt": "prettier --write .",

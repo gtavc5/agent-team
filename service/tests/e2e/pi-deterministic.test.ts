@@ -281,7 +281,7 @@ it.skipIf(!process.env.CI && !process.env.PI_BINARY && !subagents)(
         await bridge.close();
         api.closeAllConnections();
         await new Promise<void>((resolve) => api.close(() => resolve()));
-        fs.rmSync(root, { recursive: true, force: true });
+        fs.rmSync(root, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
       }
     });
     await once(api.listen(0, "127.0.0.1"), "listening");
@@ -1211,7 +1211,7 @@ async function runDeterministicPiScenario() {
     vi.unstubAllEnvs();
     for (const dir of dirs)
       await collectFailure(() => {
-        fs.rmSync(dir, { recursive: true, force: true });
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
         expect(fs.existsSync(dir)).toBe(false);
       });
     if (failures.length === 1) throw failures[0];

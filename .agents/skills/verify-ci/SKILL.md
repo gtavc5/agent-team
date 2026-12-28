@@ -1,29 +1,25 @@
 ---
 name: verify-ci
-description: Run pushless Linux and Windows CI verification on a fixed linear candidate SHA via agent-box ONLY when explicitly requested by the owner. Never launch cloud CI runners autonomously.
+description: Run pushless pre-merge Linux and Windows CI verification on a fixed linear candidate SHA via agent-box. Read before fast-forwarding main or reloading live service when a candidate hits the cross-platform CI gate in AGENTS.md — skip for pure webview UI polish, intermediate local iterations, or pure docs changes.
 ---
 
 # Verify CI via `agent-box`
 
-GitHub Actions ([ci.yml](../../../.github/workflows/ci.yml)) triggers only on pushes and PRs to `main`, so temporary branches run no hosted CI. Use this procedure **only when explicitly instructed by the owner** to verify an exact candidate SHA on Linux and Windows without pushing unverified commits.
+Run cloud CI only on explicit owner instruction or under the lead's pre-authorized gate in AGENTS.md. Use one persistent, dedicated CI verification session per project. Reuse it across candidates instead of spawning and archiving disposable CI sessions. Keep verification read-only on the candidate: the lead assembles the fixed linear commit first. Judge invalidation by file contents: a tree-identical squash/reword or a docs-only follow-up keeps a prior green result valid; a code, test, config or conflict-resolution change invalidates it. See [AGENTS.md](../../../AGENTS.md#development-and-test-tiers) for gate triggers and owner overrides.
 
-## Core invariants
+From an installed candidate checkout:
 
-- **Explicit owner authorization required (never auto-run):** Never lease `agent-box` / `yaat-box` runners or launch cloud CI on your own initiative (not after a worker finishes, not before merge, and not before push). When a candidate is ready, report the candidate SHA and local verification results; run cloud CI only when the owner explicitly asks for it.
-- **Exact-content discipline:** Assemble the linear candidate first, resolve its full 40-char `TARGET_SHA`, and verify that exact commit on both platforms. Judge re-run invalidation by **file content (`tree` / diff)**, not commit history metadata: a tree-identical squash/reword (`git diff <verified> <final>` empty) or pure docs-only follow-up keeps the prior green result valid, while any code, test, config, or conflict-resolution diff invalidates it.
-- **Serialized and read-only:** Run one verification session at a time so leases do not collide. Never edit code, tests, or workflows inside the verification session, and never re-run a failing step to chase flakiness — report the exact failure and log excerpts verbatim.
-- **Single source of truth:** Read `.github/workflows/ci.yml` **from the checked-out `$TARGET_SHA`** and execute every OS-applicable step, env var, and check in order. Never memorize Node, Pi, Playwright, or command lists from past runs (they drift across commits and OSes).
+```sh
+npm run verify:ci -- --preflight --ref <candidate-ref>
+npm run verify:ci -- --ref <candidate-ref>
+```
 
-## Execution flow
+- `--preflight` is read-only on the checkout and GitHub and leases **zero** runners. It checks the `box` executable, GitHub CLI authentication, worktree status, exact commit, repository visibility, pushed ancestor, delta bundle bytes, and matching warm leases reported by `box ls`. Without `--ref` a dirty worktree is rejected. An explicit `--ref` always tests the named **committed** content, never uncommitted files.
+- `BOX_NOT_FOUND` (exit `2`): stop and ask the user whether to install `agent-box` (`box`), push to run hosted GitHub Actions `ci.yml`, or skip CI. Do not install, push or skip on your own. Discovery is `--box <path>`, `YAAT_BOX_BIN`, `PATH`, then `~/.local/bin/box`. Never improvise SSH or Cloudflare tunnel wrappers.
+- The runner fetches the public base directly from GitHub. Only the incremental bundle crosses the tunnel; an already pushed target needs no bundle. With a private repository or no reachable base, stop. With explicit authorization, `--full-snapshot` transfers the committed tree and the single original commit object, **not** full `.git` history. Never upload a full-history bundle.
+- The [checked-in verifier](../../../scripts/dev/verify-ci.ts) reads [.github/workflows/ci.yml](../../../.github/workflows/ci.yml) at the candidate SHA and verifies the clean, detached checkout before executing the applicable steps in order. `setup-node` checks the version seeded by `agent-box`; incompatible workflow changes fail closed. On warm reuse the verifier replaces the checkout and clears stale outputs. It skips `npm ci` only if the lockfile and tracked install inputs still match, and takes the workflow's cache-hit branch only when the exact cache key and complete Chromium installation match. Use `--fresh` for an intentional cold run (for example, to verify an install or cache change).
+- Linux and Windows run serially. An existing `in_progress` lease with a ready host for the exact repository and OS is reused automatically. Use `--os <linux|windows> --lease <id>` to require a specific ready runner; `--fresh` bypasses reuse. `--minutes` (default 45, range 5–120) sets a new lease duration, not an extension of a retained lease.
+- The verifier requests automatic release only after PASS and checks that the Actions run is `completed`. Failures, interrupts and timeouts retain the lease. If `box up` itself errors before reporting a ready host, its own provisioning cleanup may have run; treat retention as unverified. The verifier prints the lease ID and exact rerun command when it can safely unlock the workspace; when transport or lock ownership is unverified, it keeps the lease and reports that reuse is unverified. Do not reset a busy workspace. Run `box down <id>` before PASS only on explicit owner instruction.
+- Stop on the first failing OS unless `--keep-going` is set. Continue to the other OS only after the first has been safely retained or released. Rerun after fixing the failure, not to reroll for green.
 
-1. **Pack pushlessly (pass a ref, never a bare SHA):** `git bundle create` rejects a raw 40-char SHA (`Refusing to create empty bundle`). Pack a ref resolving to `$TARGET_SHA` (e.g. `HEAD`, the candidate branch, or a temporary ref) in an ephemeral temp directory outside the repo alongside an ephemeral Ed25519 keypair (strip key comments from `pubkey`).
-2. **Lease bounded runners (`agent-box.yml` on ref `agent-box`):** Dispatch bounded leases (e.g. `minutes=45` or `60`, never the 340-minute default) with `lease`, `pubkey`, `minutes`, and `os` (`linux` / `windows`). Prefer releasing one OS before starting the next when lease headroom is tight. If SSH setup fails (e.g. tunnel startup error) or the `agent-box` branch pins an outdated runner action, cancel the failed lease cleanly and report the blocker instead of looping.
-3. **Assert `HEAD` and run `ci.yml` faithfully:** Transfer the bundle into a clean checkout on the runner and assert `git rev-parse HEAD == $TARGET_SHA` first. On **Windows**, run `run:` steps via `pwsh` (matching hosted `windows-latest` quoting and `npm.ps1` semantics) and confirm `ci.yml`'s pre-checkout Git/temp settings (`core.autocrlf`, `TMP`/`TEMP`) are active. Record runner OS/image, Node version, per-step exit codes, and wall-clock durations against the 10-minute hosted CI budget (noting cold-cache setup overhead).
-4. **Unconditional cleanup (`try/finally`):** Fetch failing or summary logs before stopping each runner. Delete uploaded bundles, scratch checkouts, and temp scripts on the runner, trigger graceful lease stop (`touch ~/.box/stop`, or cancel the Actions run if SSH is unreachable), confirm every dispatched `agent-box` run reaches `completed`, and remove the local ephemeral work directory.
-
-## Required report
-
-- **Candidate SHA:** exact 40-char SHA verified on both runners.
-- **Linux result:** runner OS/Node, step-for-step `ci.yml` alignment at `$TARGET_SHA`, per-step pass/fail and wall-clock durations, plus failure log excerpts.
-- **Windows result:** runner OS/Node/`pwsh`, `ci.yml` alignment at `$TARGET_SHA`, per-step pass/fail and duration vs. the 10-minute budget, plus failure log excerpts.
-- **Cleanup confirmation:** every lease run ID confirmed `completed`, runner scratch deleted, and local ephemeral keys/bundles removed.
+Report the exact SHA, each OS/image and Node version (PowerShell on Windows), failures and relevant logs, and step and total wall times against the workflow job budget. Report a retained lease ID or completed Actions run ID for each OS. Missing completion evidence is unverified cleanup, not a pass.

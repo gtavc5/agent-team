@@ -5,77 +5,77 @@ import { dirname, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { REPO_ROOT } from "./script-paths.mjs";
 import { importSpecifiers, resolveSource } from "./source-syntax.ts";
-import { fastFiles, offlinePiJourneys } from "./test-tiers.mjs";
+import { ciOnlyFiles, fastFiles, offlinePiJourneys } from "./test-tiers.mjs";
 
 const browser = (name) => `webview/tests/browser/${name}.browser.test.tsx`;
 const e2e = (name) => `service/tests/e2e/${name}.test.ts`;
 const demo = e2e("demo-browser");
-const annotations = e2e("journey-annotations");
-const sidebar = browser("sidebar");
-const workbench = browser("workbench");
+const codexSetup = browser("codex-setup");
+const voiceInput = browser("voice-input");
+const uiBuilds = browser("ui-builds");
+const markdownImages = e2e("journey-markdown-images");
+const telemetryBrowser = e2e("telemetry-browser");
+
+// App and WorkspaceView are graph cut points. Map the exercised shared chrome,
+// not every test that happens to mount App and not every leaf inside a panel.
+export const sharedShell = {
+  "panel shell": [
+    /^webview\/src\/panels\/(SidePanel\.tsx|panel-shell\.css|Rail\.tsx|useWorkspacePanels\.ts)$/,
+    codexSetup,
+    demo,
+    markdownImages,
+    telemetryBrowser,
+  ],
+  "dialog shell": [
+    /^webview\/src\/(workspace\/(DialogFrame\.tsx|dialogs\.css)|shell\/WorkspaceModalsHost\.tsx)$/,
+    codexSetup,
+    demo,
+    markdownImages,
+    telemetryBrowser,
+  ],
+  "overlay shell": [
+    /^webview\/src\/ui\/(selectionOverlay|useExitMotion)\.ts$/,
+    codexSetup,
+    voiceInput,
+    demo,
+    markdownImages,
+    e2e("journey-ui-preview"),
+  ],
+};
 
 // Black-box coverage across bundles, HTTP, sockets and the global CSS entry.
 // Match every applicable row. Keep file names explicit so renames fail the contract test.
 export const domains = {
   sidebar: [
     /\/sidebar\/|SidebarPane|\/quota\//,
-    sidebar,
-    browser("appearance"),
-    e2e("journey-panels-agents"),
+    "webview/tests/sidebar-diagnostics.test.tsx",
     demo,
-    e2e("telemetry-browser"),
+    telemetryBrowser,
   ],
-  archive: [/archive|project\/(manager|store)|workspace\/state/i, sidebar, demo],
-  workspace: [/\/workspace\/|workspace-hub/, workbench, demo],
-  composer: [
-    /\/composer\//,
-    browser("draft-selection"),
-    browser("reader"),
-    browser("voice-input"),
-    browser("region-capture"),
-    annotations,
-  ],
+  archive: [/archive|project\/(manager|store)|workspace\/state/i, demo],
+  workspace: [/\/workspace\/|workspace-hub/, demo],
+  composer: [/\/composer\//, voiceInput, "webview/tests/voice-input.test.tsx"],
   voice: [
     /voice/i,
-    browser("voice-input"),
+    voiceInput,
     "webview/tests/voice-input.test.tsx",
     "service/tests/unit/voice.test.ts",
   ],
   selection: [
     /selection|select|annotation|region|capture|penTools|textInk/i,
-    browser("draft-selection"),
-    browser("region-capture"),
-    browser("reader"),
-    annotations,
+    "webview/tests/multi-select.test.tsx",
   ],
-  board: [
-    /\/project\//,
-    browser("board-page"),
-    browser("region-capture"),
-    demo,
-    e2e("journey-markdown-images"),
-  ],
-  usage: [/usage|session-?context/i, browser("usage"), browser("region-capture")],
+  board: [/\/project\//, browser("board-page"), demo, markdownImages],
+  usage: [/usage|session-?context/i, "service/tests/unit/session-context.test.ts"],
   reader: [
-    /\/(chat|viewport|documents|media)\/|history|transcript/i,
-    browser("reader"),
-    browser("raw-viewer"),
-    workbench,
-    e2e("journey-markdown-images"),
+    /\/(chat|viewport|documents|media)\/|history|transcript|\/RawTextPanel\.tsx$/i,
+    markdownImages,
     e2e("journey-mermaid"),
-    e2e("journey-pilot-subagent"),
-    e2e("telemetry-browser"),
+    telemetryBrowser,
   ],
-  diff: [
-    /\/(panels|repo)\//,
-    workbench,
-    browser("region-capture"),
-    demo,
-    e2e("journey-markdown-images"),
-  ],
+  diff: [/\/(panels|repo)\//, demo, markdownImages],
   push: [
     /push/i,
-    sidebar,
     "webview/tests/sidebar-diagnostics.test.tsx",
     "webview/tests/push-worker.test.ts",
     "service/tests/unit/web-push.test.ts",
@@ -86,23 +86,23 @@ export const domains = {
     "service/tests/unit/agy-bridge.test.ts",
     e2e("pi-extension"),
   ],
-  pi: [/session\/pi[.-]|subagent/i, e2e("pi-extension"), e2e("journey-pilot-subagent")],
-  codex: [/codex/i, browser("codex-setup"), "service/tests/unit/codex-session.test.ts"],
+  pi: [/session\/pi[.-]|subagent/i, e2e("pi-extension")],
+  codex: [/codex/i, codexSetup, "service/tests/unit/codex-session.test.ts"],
   deploy: [
     /deploy|preview|builds/i,
-    browser("ui-builds"),
+    uiBuilds,
     e2e("journey-ui-preview"),
     "service/tests/unit/deploy.test.ts",
   ],
   http: [
     /server\/(http|auth|browser-bridge)/,
-    e2e("telemetry-browser"),
+    telemetryBrowser,
     demo,
     e2e("journey-ui-preview"),
-    e2e("journey-markdown-images"),
+    markdownImages,
   ],
   queue: [/queue|delivery|dispatcher|stopControl/i, demo, "webview/tests/queue-journey.test.tsx"],
-  aside: [/aside/i, browser("aside"), sidebar],
+  aside: [/aside/i, "webview/tests/aside.test.tsx", "service/tests/unit/aside.test.ts"],
 };
 
 const slash = (file) => file.replaceAll("\\", "/");
@@ -176,7 +176,7 @@ const owners = {
   http: /^(http|html-preview)/,
   queue: /^(queue-|pi-delivery)/,
   aside: /^aside/,
-  tooling: /^(capture-|import-boundaries|test-|corpus-)/,
+  tooling: /^(capture-|import-boundaries|test-|corpus-|verify-ci$)/,
 };
 
 export const slowTags = Object.keys(owners);
@@ -188,7 +188,7 @@ function testFiles() {
   ]).filter(suite);
 }
 
-export function planSlow(tags) {
+export function planSlow(tags, { ciOnly = ciOnlyFiles } = {}) {
   if (!tags.length || tags.some((tag) => !slowTags.includes(tag)))
     throw Error(`Specify Slow tags explicitly. Available tags: ${slowTags.join(", ")}`);
   const fast = new Set(
@@ -198,10 +198,11 @@ export function planSlow(tags) {
       ),
     ),
   );
+  const localExclusions = new Set([...offline, ...ciOnly]);
   const selected = [];
   let skipped = 0;
   for (const file of testFiles()) {
-    if (offline.has(file)) continue;
+    if (localExclusions.has(file)) continue;
     if (fast.has(file)) {
       skipped++;
       continue;
@@ -221,9 +222,11 @@ export function planSlow(tags) {
 
 export const isIgnoredDoc = (file) => /^(docs\/|\.agents\/.*\.md$|[^/]+\.md$)/.test(file);
 
-export function planImpact(changed) {
+export function planImpact(changed, { ciOnly = ciOnlyFiles } = {}) {
   const files = [...new Set(changed)].sort();
   const tests = testFiles();
+  const ciOnlySet = new Set(ciOnly);
+  const localExclusions = new Set([...offline, ...ciOnly]);
   const selected = new Map();
   const reasons = [];
   const removed = [];
@@ -253,24 +256,23 @@ export function planImpact(changed) {
     for (const file of production) {
       const direct = consumers(graph, file, true);
       const sources = [...direct].filter((dep) => source.test(dep));
-      const tags = Object.entries(domains).filter(([, [pattern]]) =>
-        sources.some((dep) => pattern.test(dep)),
+      const matches = [...Object.entries(domains), ...Object.entries(sharedShell)].filter(
+        ([, [pattern]]) => sources.some((dep) => pattern.test(dep)),
       );
-      for (const [tag, [, ...targets]] of tags)
+      for (const [tag, [, ...targets]] of matches)
         for (const target of targets) {
           if (!tests.includes(target)) throw Error(`Missing ${tag} test: ${target}`);
-          add(target, `${tag}: ${file}`);
+          if (!localExclusions.has(target)) add(target, `${tag}: ${file}`);
         }
       const all = consumers(graph, file, false);
       // A journey booting Server or App does not exercise every route or panel.
       // For mapped modules only, tags own that edge. Keep all unit dependencies.
-      const journeys = tags.length ? direct : all;
-      let covered = tags.length > 0;
+      const journeys = matches.length ? direct : all;
+      let covered = matches.length > 0;
       for (const test of tests) {
-        if (offline.has(test)) continue;
         const imports = ["browser", "e2e"].includes(suite(test)) ? journeys : all;
         if (imports.has(test)) {
-          add(test, `imports: ${file}`);
+          if (!localExclusions.has(test)) add(test, `imports: ${file}`);
           covered = true;
         }
       }
@@ -278,19 +280,29 @@ export function planImpact(changed) {
     }
   }
   const notes = [...reasons, ...removed.map((file) => `removed test: ${file}`)];
-  if (reasons.length) return { ...planSlow(slowTags), mode: "full", files, reasons: notes };
+  const exact = (file) => ({ file, suite: suite(file), reasons: selected.get(file) });
+  if (reasons.length) {
+    const slow = planSlow(slowTags, { ciOnly });
+    const explicit = files.filter((file) => ciOnlySet.has(file) && selected.has(file)).map(exact);
+    return {
+      ...slow,
+      mode: "full",
+      files,
+      reasons: notes,
+      explicit,
+      selected: [...slow.selected, ...explicit],
+    };
+  }
   return {
     mode: "targeted",
     files,
     reasons: notes,
-    selected: tests
-      .filter((file) => selected.has(file))
-      .map((file) => ({ file, suite: suite(file), reasons: selected.get(file) })),
-    skipped: tests.filter((file) => !selected.has(file) && !offline.has(file)).length,
+    selected: tests.filter((file) => selected.has(file)).map(exact),
+    skipped: tests.filter((file) => !selected.has(file) && !localExclusions.has(file)).length,
   };
 }
 
-export function impactArgs(args, slow = false) {
+export function impactArgs(args, slow = false, tiers) {
   const { values, positionals } = parseArgs({
     args,
     allowPositionals: true,
@@ -305,7 +317,7 @@ export function impactArgs(args, slow = false) {
   const dryRun = values.json || values["dry-run"];
   if (slow) {
     if (values.files) throw Error("Use test:impact for exact files.");
-    return { plan: planSlow([...new Set(positionals)]), json: values.json, dryRun };
+    return { plan: planSlow([...new Set(positionals)], tiers), json: values.json, dryRun };
   }
   let files;
   if (values.files) {
@@ -335,5 +347,5 @@ export function impactArgs(args, slow = false) {
       ...git("ls-files", "--others", "--exclude-standard", "-z"),
     ];
   }
-  return { plan: planImpact(files), json: values.json, dryRun };
+  return { plan: planImpact(files, tiers), json: values.json, dryRun };
 }

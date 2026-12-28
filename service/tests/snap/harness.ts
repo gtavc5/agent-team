@@ -521,7 +521,7 @@ async function replayPi(
     } finally {
       player.close();
       await panel.close();
-      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
     }
   }
 }

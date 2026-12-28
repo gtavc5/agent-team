@@ -52,7 +52,8 @@ beforeAll(() => {
 });
 
 afterAll(() => {
-  for (const d of dirs.splice(0)) fs.rmSync(d, { recursive: true, force: true });
+  for (const d of dirs.splice(0))
+    fs.rmSync(d, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
 });
 
 describe("a branch's changes", () => {

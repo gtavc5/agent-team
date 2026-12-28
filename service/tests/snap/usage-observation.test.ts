@@ -190,6 +190,6 @@ it("keeps stable Codex usage identity across restore", async () => {
     expect(stored).toHaveLength(counts.size);
     expect(stored.filter((row) => row.id === redeliveredId)).toEqual([pair[0]]);
   } finally {
-    rmSync(baseDir, { recursive: true, force: true });
+    rmSync(baseDir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
   }
 });
