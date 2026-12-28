@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { hiddenConsoleOptions } from "../../storage/hidden-console";
 import type { FileHandle } from "node:fs/promises";
 
 const MAX_BYTES = 32 * 1024 * 1024;
@@ -77,7 +78,7 @@ async function convert(file: FileHandle, size: number, format: string, width: st
       ],
       {
         encoding: "buffer",
-        windowsHide: true,
+        ...hiddenConsoleOptions,
         env: { PATH: process.env.PATH },
         timeout: 10000,
         killSignal: "SIGKILL",

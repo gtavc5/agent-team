@@ -1,4 +1,5 @@
 import { canonicalPath, diskSpelling, realPathNear, relativeUnder } from "../storage/path-identity";
+import { hiddenConsoleOptions } from "../storage/hidden-console";
 import { execFile } from "child_process";
 import * as fs from "fs";
 import * as os from "os";
@@ -137,7 +138,7 @@ function repoFiles(root: string): Promise<string[]> {
           encoding: "utf-8",
           timeout: 5000,
           maxBuffer: 64 * 1024 * 1024,
-          windowsHide: true,
+          ...hiddenConsoleOptions,
         },
         (err, stdout) => resolve(err ? [] : stdout.split("\0").filter(Boolean)),
       );

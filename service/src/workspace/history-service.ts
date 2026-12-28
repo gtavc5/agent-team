@@ -1,4 +1,5 @@
 import { spawn } from "child_process";
+import { hiddenConsoleOptions } from "../storage/hidden-console";
 import * as fs from "fs";
 import * as path from "path";
 import { Worker } from "worker_threads";
@@ -158,7 +159,7 @@ export class HistoryService {
     }
     return new Promise((resolve, reject) => {
       const child = spawn(process.execPath, [this.workerFile], {
-        windowsHide: true,
+        ...hiddenConsoleOptions,
         stdio: ["pipe", "pipe", "inherit"],
       });
       let out = "";

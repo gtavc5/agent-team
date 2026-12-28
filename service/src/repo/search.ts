@@ -1,4 +1,5 @@
 import { execFile, spawn } from "node:child_process";
+import { hiddenConsoleOptions } from "../storage/hidden-console";
 import { realpath } from "node:fs/promises";
 import { promisify } from "node:util";
 
@@ -52,7 +53,7 @@ async function source(
     cwd,
     signal,
     timeout: 3000,
-    windowsHide: true,
+    ...hiddenConsoleOptions,
     stdio: ["ignore", "pipe", "ignore"],
   });
   let missing = false;
@@ -101,7 +102,7 @@ export async function repoHits(
       signal,
       timeout: 3000,
       maxBuffer: 16 * 1024 * 1024,
-      windowsHide: true,
+      ...hiddenConsoleOptions,
     })
       .then(({ stdout }) =>
         stdout

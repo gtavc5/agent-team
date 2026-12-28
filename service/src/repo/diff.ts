@@ -1,4 +1,5 @@
 import { execFile } from "child_process";
+import { hiddenConsoleOptions } from "../storage/hidden-console";
 import * as fs from "fs";
 import * as path from "path";
 
@@ -66,7 +67,13 @@ function git(cwd: string, args: string[], ok: number[] = []): Promise<string | n
     execFile(
       "git",
       args,
-      { cwd, encoding: "utf-8", timeout: 15_000, maxBuffer: 64 * 1024 * 1024, windowsHide: true },
+      {
+        cwd,
+        encoding: "utf-8",
+        timeout: 15_000,
+        maxBuffer: 64 * 1024 * 1024,
+        ...hiddenConsoleOptions,
+      },
       (err, stdout) => {
         if (!err) resolve(stdout);
         else resolve(typeof err.code === "number" && ok.includes(err.code) ? stdout : null);

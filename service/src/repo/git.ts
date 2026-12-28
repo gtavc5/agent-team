@@ -1,4 +1,5 @@
 import { execFile, execFileSync } from "child_process";
+import { hiddenConsoleOptions } from "../storage/hidden-console";
 import * as path from "path";
 
 // Branch/PR lookups run on a timer across every live workspace folder, so
@@ -12,7 +13,13 @@ function run(cmd: string, args: string[], cwd: string, timeout: number): Promise
     execFile(
       cmd,
       args,
-      { cwd, encoding: "utf-8", timeout, maxBuffer: 4 * 1024 * 1024, windowsHide: true },
+      {
+        cwd,
+        encoding: "utf-8",
+        timeout,
+        maxBuffer: 4 * 1024 * 1024,
+        ...hiddenConsoleOptions,
+      },
       (err, stdout) => resolve(err ? null : stdout),
     );
   });
@@ -67,7 +74,12 @@ export function repositoryRoot(cwd: string): string {
     const common = execFileSync(
       "git",
       ["-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"],
-      { encoding: "utf-8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"], windowsHide: true },
+      {
+        encoding: "utf-8",
+        timeout: 5000,
+        stdio: ["ignore", "pipe", "ignore"],
+        ...hiddenConsoleOptions,
+      },
     ).trim();
     return path.basename(common) === ".git" ? path.normalize(path.dirname(common)) : cwd;
   } catch {

@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { hiddenConsoleOptions } from "../../storage/hidden-console";
 
 export class VoiceError extends Error {
   constructor(
@@ -57,7 +58,7 @@ export function pcmWav(audio: Buffer, extension: string, maxSeconds: number, sig
         signal,
         timeout: 15_000,
         killSignal: "SIGKILL",
-        windowsHide: true,
+        ...hiddenConsoleOptions,
         stdio: ["pipe", "pipe", "ignore"],
         env: { PATH: process.env.PATH },
       },

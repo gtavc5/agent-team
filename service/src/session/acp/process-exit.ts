@@ -1,4 +1,5 @@
 import { relativeUnder, samePathOrId } from "../../storage/path-identity";
+import { hiddenConsoleOptions } from "../../storage/hidden-console";
 import { resolveAgyCliBinary } from "../../acp-provider/agy";
 import { execFile } from "node:child_process";
 import * as fs from "node:fs";
@@ -277,7 +278,7 @@ async function snapshot(): Promise<ProcessRow[]> {
     // Windows PowerShell + CIM startup can exceed 5s under loaded CI runners.
     timeout: windows ? 15_000 : 5000,
     maxBuffer: 8 << 20,
-    windowsHide: true,
+    ...hiddenConsoleOptions,
   });
   return windows ? parseWindowsSnapshot(stdout) : parsePosixSnapshot(stdout);
 }

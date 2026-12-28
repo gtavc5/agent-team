@@ -1,4 +1,5 @@
 import { execSync } from "node:child_process";
+import { hiddenConsoleOptions } from "../storage/hidden-console";
 
 // Pi interpolates $NAME / ${NAME} in credential fields, with $$ and $! escaping
 // literal "$" and "!" (see Pi's models.json apiKey contract).
@@ -20,6 +21,7 @@ export function resolveProviderApiKey(raw: string, env: NodeJS.ProcessEnv = proc
       output = execSync(command, {
         encoding: "utf8",
         timeout: 10_000,
+        ...hiddenConsoleOptions,
         stdio: ["ignore", "pipe", "ignore"],
       });
     } catch {
