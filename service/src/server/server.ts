@@ -9,6 +9,7 @@ import type { AddressInfo } from "net";
 import { WebSocketServer, type WebSocket } from "ws";
 import { startCcpaProxy, type CcpaProxy } from "../acp-proxy/proxy";
 import { DEFAULT_PREVIEW_PORT, loadConfig, type AppConfig } from "../config/config";
+import { refreshWorkspaceStateIdentities } from "../config/agent-identity";
 import { applyRuntimeEnvironment, RuntimeConfigError } from "../config/runtime";
 import { ProjectManager } from "../project/manager";
 import { recoverAttach } from "../project/attach";
@@ -731,6 +732,25 @@ export class Server {
       }
     }
     if (languageChanged) this.workspaceHub.refreshCommandLanguage();
+    if (
+      !isDeepStrictEqual(previousPresets, this.config.presets) ||
+      !isDeepStrictEqual(previousProjects, this.config.projects)
+    ) {
+      const identityOptions = { presets: this.config.presets, lead: this.config.projects };
+      for (const workspace of this.registry.all()) {
+        const updated = workspace.refreshAgentIdentities(identityOptions);
+        for (const agent of updated) {
+          this.wsHub.broadcastAgentUpdated(workspace.id, agent);
+        }
+        if (updated.length) {
+          try {
+            this.residency.flush(workspace.id);
+          } catch (error) {
+            console.error(`[state] ${workspace.id}: identity refresh not saved`, error);
+          }
+        }
+      }
+    }
     this.wsHub.broadcastUI({ type: "identities_update", user: this.config.user, presets });
     const telemetry = this.config.telemetry;
     if (
@@ -826,6 +846,12 @@ export class Server {
       for (const agent of wsState.agents) {
         if (agent.session.config.backend === "pi") Object.assign(agent.session.config, piConfig);
       }
+      // Refresh preset/lead display identities before restoring agents so both
+      // runtime state and persisted metadata pick up renamed presets/avatars.
+      const identitiesRefreshed = refreshWorkspaceStateIdentities(wsState, {
+        presets: this.config.presets,
+        lead: this.config.projects,
+      });
       const workspace = Workspace.fromState(
         wsState,
         this.hostRegistry,
@@ -834,7 +860,7 @@ export class Server {
       );
       this.registry.add(workspace);
       // Turns the stop cut short are written (and searchable) right away.
-      if (workspace.hasChanges()) this.residency.flush(workspace.id);
+      if (identitiesRefreshed || workspace.hasChanges()) this.residency.flush(workspace.id);
       if (!workspace.aside) this.workspaceHub.applyPanelTools(workspace);
     }
     for (const aside of this.registry.asides()) this.workspaceHub.applyPanelTools(aside);
