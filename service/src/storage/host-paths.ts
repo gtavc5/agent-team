@@ -24,6 +24,10 @@ export function hostAgyOauthTokenPath(env: NodeJS.ProcessEnv = process.env): str
   return join(hostPaths(env).gemini, "antigravity-cli", "antigravity-oauth-token");
 }
 
+export function hostAgyLastCheckPath(env: NodeJS.ProcessEnv = process.env): string {
+  return join(hostPaths(env).gemini, "antigravity-cli", "last_check.timestamp");
+}
+
 // npm can unpack the macOS prebuild without its execute bit. Repair it only
 // on a shell launch, not during startup or the read-only doctor probe.
 export function preparePtyHelper(entry: string): void {

@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { writeAtomicText } from "../storage/atomic-write";
 import { acpProfileLayout, ensurePrivateDir, restrictPrivateFile } from "../storage/layout";
-import { inspectAcpRuntime } from "./agy";
+import { applyAgySpawnEnv, inspectAcpRuntime } from "./agy";
 import { syncAgyLogin } from "./auth";
 import { AntigravityAcpError } from "./primitives/errors";
 import { resolvePiAgentDir } from "./primitives/config";
@@ -78,5 +78,5 @@ export function agyLaunch(
   delete env.YAAT_CCPA_OWNER;
   delete env.YAAT_CCPA_ROUTE_URL;
   if (env.AGY_ACP_CCPA_BASE_URL) args.push("--cloud_code_endpoint", env.AGY_ACP_CCPA_BASE_URL);
-  return { nativeCli: { command, args }, env: { ...env, ...childEnv } };
+  return { nativeCli: { command, args }, env: applyAgySpawnEnv({ ...env, ...childEnv }) };
 }

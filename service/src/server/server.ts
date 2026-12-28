@@ -516,13 +516,19 @@ export class Server {
     void restoring.then(
       () => {
         for (const w of this.registry.roots()) this.workspaceHub.wakeDueSchedules(w);
+        this.quotaService.maybeUpdateAgy();
       },
       () => {},
     );
     // The search index catches up with the history in the background.
     this.residency.searchIndex.changed();
+    let lastAgyUpdatePollAt = Date.now();
     this.statusTimer = setInterval(() => {
       this.quotaService.geminiPools.expire(Date.now());
+      if (!this.closing && this.restored && Date.now() - lastAgyUpdatePollAt >= 15 * 60_000) {
+        lastAgyUpdatePollAt = Date.now();
+        this.quotaService.maybeUpdateAgy();
+      }
       this.broadcastSystemStatus();
     }, 3000);
     this.branchTimer = setInterval(() => {
@@ -901,7 +907,7 @@ export class Server {
     this.catalog.close();
     this.projects.recovery.close();
     this.telemetry.close();
-    this.quotaService.stop();
+    await this.quotaService.close();
     const retiring = this.deploy?.close();
     if (retiring) await retiring;
     await this.listening.catch(() => undefined);
