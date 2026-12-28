@@ -1,4 +1,5 @@
 import { conclusionText } from "../../../shared/reply-preview";
+import { resolveAgentIdentity, type AgentIdentityRefreshOptions } from "../config/agent-identity";
 import { isQuestionDialog } from "../../../shared/ui-dialog";
 import { clampGeminiEffort } from "../quota/gemini-pools";
 import { sharedGeminiSlug, splitAcpEffortModel } from "../../../shared/models";
@@ -2397,6 +2398,42 @@ export class Workspace {
         outputSpeed,
       }),
     };
+  }
+
+  // Applies current preset and lead identities to persisted agents in memory.
+  // Returns changed agents so the caller can broadcast and persist them.
+  refreshAgentIdentities(options: AgentIdentityRefreshOptions): AgentRuntimeInfo[] {
+    const isLeadWorkspace = this.projectLink?.role === "lead";
+    const updated: AgentRuntimeInfo[] = [];
+    for (const entry of this.agents.values()) {
+      const next = resolveAgentIdentity(
+        {
+          name: entry.info.name,
+          avatar: entry.info.avatar,
+          color: entry.info.color,
+          model: entry.info.model,
+        },
+        {
+          ...options,
+          isLeadAgent: isLeadWorkspace && (entry.info.isDefault || this.agents.size === 1),
+        },
+      );
+      if (
+        next.name !== entry.info.name ||
+        next.avatar !== entry.info.avatar ||
+        next.color !== entry.info.color
+      ) {
+        const advisor = this.aside?.advisors[entry.info.id];
+        if (advisor?.presetName !== undefined && advisor.presetName === entry.info.name) {
+          advisor.presetName = next.name;
+        }
+        entry.info.name = next.name;
+        entry.info.avatar = next.avatar;
+        entry.info.color = next.color;
+        updated.push(this.agentInfo(entry));
+      }
+    }
+    return updated;
   }
 
   // Undefined hides occupancy for fresh, cleared, and archived histories.
