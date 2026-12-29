@@ -303,3 +303,27 @@ it("renders browser bridge states, install command, download link, and refresh",
   expect(panel.textContent).toContain("Waiting for Chrome");
   expect(panel.textContent).toContain("Tabs · Optional · Not connected");
 });
+
+it("renders active and cancelled host review status pills in the sidebar", async () => {
+  stubHealth([]);
+  await openSidebar({
+    projects: [project("p")],
+    committedProjectId: "p",
+    workspaces: [
+      workspace("lead", { projectLink: { projectId: "p", role: "lead" } }),
+      workspace("active-author", {
+        name: "Slice A",
+        projectLink: { projectId: "p", role: "worker" },
+        reviewStatus: { state: "active", round: 1, maxRounds: 2, reviewerName: "Opus" },
+      }),
+      workspace("cancelled-author", {
+        name: "Slice B",
+        projectLink: { projectId: "p", role: "worker" },
+        pendingLeadReview: true,
+        reviewStatus: { state: "cancelled", round: 1, maxRounds: 2, reviewerName: "Opus" },
+      }),
+    ],
+  });
+  expect(screen.getByText("Review 1/2 · Opus")).toBeTruthy();
+  expect(screen.getByText("Review cancelled — you stepped in")).toBeTruthy();
+});

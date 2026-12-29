@@ -37,4 +37,5 @@ export type WorkspaceEvent<W = { readonly id: string }> =
       interrupted: boolean;
       liveTurn: boolean;
     }
-  | { type: "lead_stop"; workspace: W; agentId?: string };
+  | { type: "lead_stop"; workspace: W; agentId?: string }
+  | { type: "user_input"; workspace: W };

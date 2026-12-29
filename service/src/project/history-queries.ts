@@ -195,13 +195,20 @@ export function projectQueries(deps: ProjectQueryDeps): QueryTools {
         const dialog = w.hasPendingDialogs ? "; pending dialog waiting for the user" : "";
         const userReview =
           w.isQuiet && w.projectedAttention.needsReview ? "; waiting for user review" : "";
-        const leadReview = w.pendingLeadReview ? "; pending Lead review" : "";
+        const reviewNote =
+          w.reviewStatus?.state === "active"
+            ? `; in review ${w.reviewStatus.round}/${w.reviewStatus.maxRounds} by ${w.reviewStatus.reviewerName}`
+            : w.reviewStatus?.state === "cancelled"
+              ? "; review cancelled (user stepped in), pending Lead review"
+              : w.pendingLeadReview
+                ? "; pending Lead review"
+                : "";
         const tasks = workBySession.get(w.id);
         const linked = tasks?.length ? ` — tasks: ${tasks.join(", ")}` : "";
         const excerpt = last ? ` — last reply: ${oneLine(last.content, 160)}` : "";
         const own = w.projectLink?.unreported ? " (the user's own: does not report to you)" : "";
         out.push(
-          `- ${w.id} "${w.name}"${own} in ${w.cwd} — ${state}${dialog}${linked}${excerpt}${userReview}${leadReview}`,
+          `- ${w.id} "${w.name}"${own} in ${w.cwd} — ${state}${dialog}${linked}${excerpt}${userReview}${reviewNote}`,
         );
       }
       if (archived)

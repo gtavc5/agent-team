@@ -19,7 +19,13 @@ import {
   SEARCH_FILES_PAGE_SIZE,
   SEARCH_PAGE_SIZE,
 } from "../../../shared/ws-protocol";
-import type { AgentInfo, SearchHit, SearchScope, Workspace } from "../domain/client";
+import {
+  reviewTagLabel,
+  type AgentInfo,
+  type SearchHit,
+  type SearchScope,
+  type Workspace,
+} from "../domain/client";
 import {
   useConnectionStatus,
   shallowEqual,
@@ -1150,7 +1156,10 @@ function QuickRow({
         {ws.name}
       </strong>
       {project !== ws.name && <small className="clip">{project ?? "Chats"}</small>}
-      {ws.pendingLeadReview && <span className="review-tag">Lead review</span>}
+      {(() => {
+        const label = reviewTagLabel(ws);
+        return label ? <span className="review-tag">{label}</span> : null;
+      })()}
       {!!ws.unread && (
         <span role="img" className="attention-badge" aria-label={`${ws.unread} unread`}>
           {ws.unread}

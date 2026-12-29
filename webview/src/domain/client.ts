@@ -70,7 +70,11 @@ export type {
   ThinkingStats,
   ToolInput,
 } from "../../../shared/stream-events";
-export { isContextClearedMessage, originLabel } from "../../../shared/workspace-types";
+export {
+  isContextClearedMessage,
+  originLabel,
+  reviewTagLabel,
+} from "../../../shared/workspace-types";
 export type {
   AgentPreset,
   AsideResult,

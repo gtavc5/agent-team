@@ -97,13 +97,14 @@ export class WorkspaceHub {
     const info = w.getInfo(false);
     if (w.aside) return info;
     info.schedules = this.deps.schedules.list(w.id);
-    const { pendingDecision, needsReview, pendingLeadReview } = this.deps
+    const { pendingDecision, needsReview, pendingLeadReview, reviewStatus } = this.deps
       .projects()
       .attentionState(w);
     if (pendingDecision || needsReview) info.awaitsUser = true;
     if (pendingDecision) info.pendingDecision = true;
     if (needsReview) info.needsReview = true;
     if (pendingLeadReview) info.pendingLeadReview = true;
+    if (reviewStatus) info.reviewStatus = reviewStatus;
     return info;
   }
 
@@ -1099,8 +1100,15 @@ export class WorkspaceHub {
           this.deps.cues.terminal(event.workspace, event.agentId, event.reply, event.interrupted);
         return;
       case "lead_stop":
-        if (!event.workspace.aside)
+        if (!event.workspace.aside) {
           this.deps.projects().recovery.stop(event.workspace, event.agentId);
+          this.deps.projects().userIntervention(event.workspace, "user_stop");
+        }
+        return;
+      case "user_input":
+        if (!event.workspace.aside) {
+          this.deps.projects().userIntervention(event.workspace, "user_message");
+        }
         return;
     }
   }

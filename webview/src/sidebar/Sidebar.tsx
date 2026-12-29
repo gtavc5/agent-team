@@ -14,7 +14,7 @@ import {
   useRef,
   type ReactNode,
 } from "react";
-import type { Workspace, Project, SystemStatus } from "../domain/client";
+import { reviewTagLabel, type Workspace, type Project, type SystemStatus } from "../domain/client";
 import { archivedFolderLabel, groupWorkspaces, type WorkspaceGroup } from "./groups";
 import { Icon, type IconName } from "../ui/Icon";
 import {
@@ -771,7 +771,15 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
                 {ws.name}
               </span>
             </span>
-            {!archived && ws.pendingLeadReview && <span className="review-tag">Lead review</span>}
+            {!archived &&
+              (() => {
+                const label = reviewTagLabel(ws);
+                return label ? (
+                  <span className="review-tag" title={label}>
+                    {label}
+                  </span>
+                ) : null;
+              })()}
             {archived ? (
               <span className="task-time">{time}</span>
             ) : (

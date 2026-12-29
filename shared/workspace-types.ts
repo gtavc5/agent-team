@@ -30,6 +30,25 @@ export type SystemMessageKind = "context_cleared";
 
 export type ReportKind = "final" | "progress" | "failure";
 
+export type ReviewMode = "code_blind" | "report_challenge";
+export type ReviewVerdict = "pass" | "rework" | "escalate";
+
+export interface ReviewStatus {
+  state: "active" | "cancelled";
+  round: number;
+  maxRounds: number;
+  reviewerName: string;
+}
+
+export function reviewTagLabel(
+  ws: Pick<WireWorkspaceInfo, "pendingLeadReview" | "reviewStatus">,
+): string | null {
+  const s = ws.reviewStatus;
+  if (s?.state === "active") return `Review ${s.round}/${s.maxRounds} · ${s.reviewerName}`;
+  if (s?.state === "cancelled") return "Review cancelled — you stepped in";
+  return ws.pendingLeadReview ? "Lead review" : null;
+}
+
 export interface GitInfo {
   branch: string | null;
   // Modified + untracked entries in the working tree.
@@ -251,6 +270,7 @@ export interface WireWorkspaceInfo {
   pendingDecision?: boolean;
   needsReview?: boolean;
   pendingLeadReview?: boolean;
+  reviewStatus?: ReviewStatus;
   hasPendingQuestions?: boolean;
   hasTerminalFailure?: boolean;
   unread?: number;

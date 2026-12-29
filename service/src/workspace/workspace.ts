@@ -212,6 +212,7 @@ export class Workspace {
   // are process-local and pending Lead review is rebuilt from the journal.
   projectedAttention = { pendingDecision: false, needsReview: false };
   pendingLeadReview = false;
+  reviewStatus?: import("../../../shared/workspace-types").ReviewStatus;
   // False once the history has been unloaded (archived workspace). Every
   // path that touches `messages` must call ensureLoaded via the server first.
   messagesLoaded = true;
@@ -1738,7 +1739,10 @@ export class Workspace {
         clientRequestId: intentId,
       },
       conversational,
-      () => onAccepted?.(conversational),
+      () => {
+        if (conversational) this.emit({ type: "user_input", workspace: this });
+        onAccepted?.(conversational);
+      },
     );
   }
 

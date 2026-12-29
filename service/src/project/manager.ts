@@ -84,6 +84,18 @@ export class ProjectManager {
         this.reporting.dropQueuedFromLead(w);
         this.reporting.markAnswered(w);
       },
+      onLeadIntervention: (projectId, sessionId) => {
+        if (this.reporting.cancelReviewLoopsLocked(projectId, sessionId, "lead_intervention")) {
+          queueMicrotask(() => {
+            if (this.store.get(projectId)?.status === "active")
+              void this.reporting
+                .drainInbox(projectId)
+                .catch((error) =>
+                  console.error(`[projects] ${projectId}: lead intervention drain failed`, error),
+                );
+          });
+        }
+      },
     });
     this.reporting = new ProjectReporting({
       onWorkChanged: (id) => {
@@ -110,6 +122,12 @@ export class ProjectManager {
       cancelTimer: (t) => this.dispatch.cancelTimer(t),
       assertDispatchAllowed: () => this.dispatch.assertDispatchAllowed(),
       deliver: (target, text, from, prompt) => this.dispatch.deliver(target, text, from, prompt),
+      dispatchProxyInspect: (projectId, authorReport) =>
+        this.dispatch.dispatchProxyInspect(projectId, authorReport),
+      dispatchProxyRework: (projectId, authorReport, evidenceReport) =>
+        this.dispatch.dispatchProxyRework(projectId, authorReport, evidenceReport),
+      applyProxyAccept: (projectId, authorReport, evidenceReport) =>
+        this.dispatch.applyProxyAccept(projectId, authorReport, evidenceReport),
     });
     this.recovery = new LeadRecovery({
       journal: (w) => this.reporting.journal(w.projectLink!.projectId),
@@ -505,6 +523,8 @@ export class ProjectManager {
     for (const w of workers) {
       if (!reports) {
         w.pendingLeadReview = false;
+        w.reviewStatus = undefined;
+        void this.reporting.cancelReviewLoops(w, "session_unavailable");
         this.clearLeadWork(w, reports === undefined);
       }
       this.refreshPanelTools(w);
@@ -558,8 +578,10 @@ export class ProjectManager {
     await this.commitLock
       .run(id, () => {
         const project = this.store.get(id);
-        if (project?.status === "active" && this.leadOnline(project))
+        if (project?.status === "active" && this.leadOnline(project)) {
+          this.reporting.cancelReviewLoopsLocked(id, workspace.id, "session_unavailable");
           this.board.forgetSession(id, workspace.id);
+        }
       })
       .catch((error) => console.error("[projects] forget", error));
   }
@@ -751,6 +773,10 @@ export class ProjectManager {
     this.reporting.workerIdle(w);
   }
 
+  userIntervention(w: Workspace, reason: "user_message" | "user_stop"): void {
+    void this.reporting.cancelReviewLoops(w, reason);
+  }
+
   showAwaiting(w: Workspace, live = false): void {
     this.reporting.showAwaiting(w, live);
   }
@@ -818,6 +844,23 @@ export class ProjectManager {
         if (project?.status === "active" && this.leadOnline(project)) {
           this.reporting.reconcileWork(id, worker.id);
           this.reporting.refreshReviews(id);
+          const hasHeldForWorker = this.reporting
+            .journal(id)
+            .list()
+            .some(
+              (r) =>
+                r.leadDelivery.state === "held_for_review" &&
+                r.reviewRoute?.role === "author" &&
+                r.reviewRoute.binding.sessionId === worker.id,
+            );
+          if (hasHeldForWorker) {
+            queueMicrotask(() => {
+              if (this.store.get(id)?.status === "active")
+                void this.reporting
+                  .drainInbox(id)
+                  .catch((error) => console.error("[projects] review reconcile", error));
+            });
+          }
         }
       })
       .catch((error) => console.error("[projects] assignment settlement", error));

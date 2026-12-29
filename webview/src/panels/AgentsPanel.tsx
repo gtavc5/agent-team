@@ -1,12 +1,13 @@
 import { Fragment, memo, useId, useLayoutEffect, useRef, useState } from "react";
-import type {
-  AgentInfo,
-  CodexAuthState,
-  ExpiredDialogNotice,
-  ModelOption,
-  Project,
-  UiDialogRequest,
-  Workspace,
+import {
+  reviewTagLabel,
+  type AgentInfo,
+  type CodexAuthState,
+  type ExpiredDialogNotice,
+  type ModelOption,
+  type Project,
+  type UiDialogRequest,
+  type Workspace,
 } from "../domain/client";
 import { dialogSessionId, uiDialogKey } from "../state/uiDialogs";
 import { DialogPreview, DraftNotice } from "../workspace/WorkspaceDialogAlert";
@@ -255,11 +256,16 @@ function SessionCard({
   const branch = w.git?.branch;
   const questions = dialogs.filter((d) => d.method === "questions" && d.questions?.length);
   const decision = dialogs.length > 0 || w.pendingDecision;
-  const tag = ((decision && !questions.length) || w.needsReview || w.pendingLeadReview) && (
+  const reviewTag = reviewTagLabel(w);
+  const tag = ((decision && !questions.length) || w.needsReview || !!reviewTag) && (
     <>
       {decision && !questions.length && <span className="decision-tag">decision</span>}
       {w.needsReview && <span className="review-tag">Your review</span>}
-      {w.pendingLeadReview && <span className="review-tag">Lead review</span>}
+      {reviewTag && (
+        <span className="review-tag" title={reviewTag}>
+          {reviewTag}
+        </span>
+      )}
     </>
   );
   const stop = readOnly ? null : (

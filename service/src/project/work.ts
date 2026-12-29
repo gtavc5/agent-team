@@ -71,14 +71,17 @@ export function outstandingAssignments(
       m.from?.role !== "lead" ||
       m.from.workspaceId !== leadId ||
       m.status !== "done" ||
-      (!hasItems(a) && !a.inspectReportId && !a.objectiveId)
+      (!hasItems(a) && !a.inspectReportId && !a.objectiveId && !a.review && !a.reviewRoute)
     )
       continue;
     const used = reports.flatMap((r) =>
       r.assignment?.assignmentId === m.id ? [r.assignment] : [],
     );
     const rest = remaining(a, used);
-    if (hasItems(rest) || (!used.length && (a.inspectReportId || a.objectiveId)))
+    if (
+      hasItems(rest) ||
+      (!used.length && (a.inspectReportId || a.objectiveId || a.review || a.reviewRoute))
+    )
       choices.push({ ...a, ...rest });
   }
   return choices;
@@ -205,6 +208,7 @@ export function reviewableReports(
   journal: ReportJournalStore,
   workerId?: string,
   reportId?: string,
+  includeHeld = false,
 ) {
   // Projection skips unreadable board rows. Verdict commits still re-read
   // the addressed objective from disk and fail closed on a broken file.
@@ -215,6 +219,7 @@ export function reviewableReports(
     const a = r.assignment;
     if (
       !a ||
+      (!includeHeld && r.leadDelivery.state === "held_for_review") ||
       (workerId !== undefined && r.workerWsId !== workerId) ||
       (reportId !== undefined && reportId !== r.reportId)
     )
@@ -253,9 +258,10 @@ export function planVerdict(
   lead: Workspace,
   workerId: string,
   args: ManageWork,
+  includeHeld = false,
 ) {
   selected(args);
-  const choices = reviewableReports(board, id, journal, workerId, args.reportId);
+  const choices = reviewableReports(board, id, journal, workerId, args.reportId, includeHeld);
   const [target] = choices;
   if (
     choices.length !== 1 ||

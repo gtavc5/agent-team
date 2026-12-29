@@ -33,6 +33,25 @@ const textField = (description?: string) => optional(z.string(), description);
 const boolField = (description?: string) => optional(z.boolean(), description);
 
 const textList = (description?: string) => optional(z.array(z.string()), description);
+const wholeList = textList("The whole list");
+const integer = (min: number, max?: number, description?: string) => {
+  const schema = z.number().int().min(min);
+  return optional(max === undefined ? schema : schema.max(max), description);
+};
+const reviewFields = {
+  review_session_id: textField(
+    "Bind a reporting worker session to review finish_task deliveries directly without waking Lead mid-loop",
+  ),
+  review_mode: optional(
+    z.enum(["code_blind", "report_challenge"]),
+    "code_blind omits author narrative on R1 and requires clean commits; report_challenge sends the author report",
+  ),
+  max_rounds: integer(
+    1,
+    10,
+    "Hard round cap before escalating to Lead (default 2 code_blind, 4 report_challenge)",
+  ),
+};
 const scopeFields = {
   inspect_report_id: textField(
     "Commission independent verification of this exact report (start or message)",
@@ -41,11 +60,7 @@ const scopeFields = {
   task_id: textField("One task instead of task_ids"),
   task_ids: textList("Tasks of one objective"),
   issue_ids: textList("Project issues"),
-};
-const wholeList = textList("The whole list");
-const integer = (min: number, max?: number, description?: string) => {
-  const schema = z.number().int().min(min);
-  return optional(max === undefined ? schema : schema.max(max), description);
+  ...reviewFields,
 };
 
 type ProjectTool = PanelTool;
@@ -371,7 +386,7 @@ export function leadToolset(
         "Stay lightweight: answer facts settled by existing evidence, update board/notes, and make small, settled edits here without creating a worktree, objective, or worker.",
         "Delegate substantial work — investigations needing reproduction, capture, or multi-clue tracing, plus branch/PR work, multi-file changes, slow/full tests, visual checks, and non-trivial rework — using worktrees for code changes to keep main clean, unless asked to keep it here; hand off inline work if it grows.",
         'Check project_status. Prefer manage_session (message) for a fitting idle reporting worker; else start_session with a task, naming the session (split multi-module work into disjoint slices). When a substantial task has independent investigation or execution paths, note useful parallel branches in the initial brief, leaving subagent choice and execution details to the worker. When retiring a mechanism, state kept external contracts and the retired mechanism (no LOC quotas). Any scope exclusion or "do not port/implement" constraint in a worker brief must cite either an explicit user decision or a verified code blocker—never an unread hunch.',
-        "YAAT supplies bounded Work Context only for explicit assignments. Name the goal and constraints for free-form work. Include validation criteria not on the linked board. Use inspect_report_id for independent verification and evidence_report_id on rework to return the original evidence.",
+        "YAAT supplies bounded Work Context only for explicit assignments. Name the goal and constraints for free-form work. Include validation criteria not on the linked board. Do not double-review routine slices that already ran repo self-review; use inspect_report_id only when independent verification is needed beyond self-review, and evidence_report_id on rework to return the original evidence. To avoid relaying between an author and a reviewer across rounds, bind review_session_id (with review_mode: code_blind or report_challenge, and max_rounds) at dispatch: the host routes deliveries and rework directly until pass (auto-accepted on the board, not merged), escalation, budget exhaustion, or intervention.",
         "After starting or messaging a worker, you MUST end your turn once no independent work remains. Delegating and ending your turn completes the ready step. Keeping the turn open blocks [From session …] reports. The panel wakes you asynchronously when workers report. Never sleep or poll read_session or project_status to wait for workers.",
         "Message workers only for authorized work (including agreed acceptance criteria or rework), outside requests, or turn recovery below (queued runs after the current turn; steered enters it); never just to ask for a report.",
         [
@@ -446,6 +461,9 @@ export function leadToolset(
               task_ids: taskIds,
               issue_ids: issueIds,
               inspect_report_id: inspectReportId,
+              review_session_id: reviewSessionId,
+              review_mode: reviewMode,
+              max_rounds: maxRounds,
               isolated,
               ...args
             },
@@ -462,6 +480,9 @@ export function leadToolset(
                 taskIds,
                 issueIds,
                 inspectReportId,
+                reviewSessionId,
+                reviewMode,
+                maxRounds,
                 isolated: isolated || undefined,
               }),
               callId,
@@ -491,6 +512,9 @@ export function leadToolset(
               report_id: reportId,
               inspect_report_id: inspectReportId,
               evidence_report_id: evidenceReportId,
+              review_session_id: reviewSessionId,
+              review_mode: reviewMode,
+              max_rounds: maxRounds,
             },
             _signal,
             callId,
@@ -506,7 +530,10 @@ export function leadToolset(
               inspectReportId !== undefined ||
               objectiveId !== undefined ||
               taskIds !== undefined ||
-              issueIds !== undefined;
+              issueIds !== undefined ||
+              reviewSessionId !== undefined ||
+              reviewMode !== undefined ||
+              maxRounds !== undefined;
             if (action === "archive") {
               if (message !== undefined || scoped || reportId !== undefined)
                 throw new Error("archive takes only session_id");
@@ -532,6 +559,9 @@ export function leadToolset(
                 reportId,
                 inspectReportId,
                 evidenceReportId,
+                reviewSessionId,
+                reviewMode,
+                maxRounds,
               }),
               callId,
             );
@@ -1053,6 +1083,10 @@ function reportTools(api: PanelApi, workspaceId: string, isolated: boolean): Pro
     assignment_id: textField("Input ID when ambiguous"),
     task_ids: textList("Only these tasks"),
     issue_ids: textList("Only these issues"),
+    verdict: optional(
+      z.enum(["pass", "rework", "escalate"]),
+      "Required when finishing a host-routed review assignment (pass, rework, or escalate)",
+    ),
   };
   return [
     writeTool(
@@ -1064,13 +1098,14 @@ function reportTools(api: PanelApi, workspaceId: string, isolated: boolean): Pro
     ),
     writeTool(
       "finish_task",
-      "Report completion or cancellation to the lead. Move only the outstanding delivered assignment or selected subset to review, pending Lead acceptance. After direct user critique or rework wait for explicit sign-off, a request to report back, or a later Lead request within its scope. An unrelated reply cannot release that work. Include a brief User corrections: line when reporting if the user redirected you.",
+      "Report completion or cancellation to the lead. Move only the outstanding delivered assignment or selected subset to review, pending Lead acceptance. When finishing a host-routed review assignment, include verdict (pass, rework, or escalate). After direct user critique or rework wait for explicit sign-off, a request to report back, or a later Lead request within its scope. An unrelated reply cannot release that work. Include a brief User corrections: line when reporting if the user redirected you.",
       isolated
         ? {
             summary: finishShape.summary,
             assignment_id: finishShape.assignment_id,
             task_ids: finishShape.task_ids,
             issue_ids: finishShape.issue_ids,
+            verdict: finishShape.verdict,
           }
         : finishShape,
       (
@@ -1081,6 +1116,7 @@ function reportTools(api: PanelApi, workspaceId: string, isolated: boolean): Pro
           assignment_id: assignmentId,
           task_ids: taskIds,
           issue_ids: issueIds,
+          verdict,
         }: z.infer<z.ZodObject<typeof finishShape>>,
         _signal,
         callId,
@@ -1089,7 +1125,7 @@ function reportTools(api: PanelApi, workspaceId: string, isolated: boolean): Pro
           workspaceId,
           summary,
           true,
-          defined({ context, objectiveId, assignmentId, taskIds, issueIds }),
+          defined({ context, objectiveId, assignmentId, taskIds, issueIds, verdict }),
           callId,
         ),
       REPORT_REFUSAL,

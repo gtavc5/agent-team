@@ -1,7 +1,14 @@
 import * as fs from "fs";
 import * as path from "path";
 import { formatReportMarker, type MessageStatus, type PromptEnvelope } from "../session/types";
-import type { Assignment, Message, WorkScope, WorkReferences } from "../workspace/types";
+import type {
+  Assignment,
+  Message,
+  ReviewBinding,
+  ReviewVerdict,
+  WorkReferences,
+  WorkScope,
+} from "../workspace/types";
 import { writeAtomicJson } from "../storage/atomic-write";
 import type { Task } from "./objectives";
 import type { ReportKind } from "../../../shared/workspace-types";
@@ -9,7 +16,41 @@ import type { ReportKind } from "../../../shared/workspace-types";
 export type { ReportKind };
 export type ReportBoardState = "not_applicable" | "pending" | "applied";
 export type ReportLeadDeliveryState =
-  "pending" | "enqueued" | "dispatching" | "sent_to_pi" | "outcome_unknown" | "error" | "settled";
+  | "held_for_review"
+  | "pending"
+  | "enqueued"
+  | "dispatching"
+  | "sent_to_pi"
+  | "outcome_unknown"
+  | "error"
+  | "settled";
+
+export interface ReviewGitSnapshot {
+  cwd: string;
+  baseSha: string;
+  headSha: string;
+  previousHeadSha?: string;
+  rebased?: boolean;
+  diffStat?: string;
+  diffExcerpt?: string;
+}
+
+export interface ReviewRouteMeta {
+  role: "author" | "reviewer";
+  binding: ReviewBinding;
+  round: number;
+  // On author reports: durable inspect inputId once routed to the reviewer.
+  inspectInputId?: string;
+  // On reviewer reports: the held author reportId being reviewed.
+  targetReportId?: string;
+  verdict?: ReviewVerdict;
+  git?: ReviewGitSnapshot;
+  cancelledReason?: string;
+  // Settled inside the host-routed loop without a separate Lead receipt.
+  resolvedInternally?: true;
+  // Mechanical summary prepended when waking Lead at loop termination.
+  leadDigest?: string;
+}
 
 export interface FrozenContextWrite {
   objectiveInstanceId?: string;
@@ -54,6 +95,7 @@ export interface ReportJournalEntry {
   payload: { text?: string; context?: string; objectiveId?: string; userContext?: string };
   // Survives compaction so partial deliveries and verdicts still resolve.
   assignment?: Assignment;
+  reviewRoute?: ReviewRouteMeta;
   source?: { projectId: string; leadWsId: string; digest: string; batchMessageId?: string };
   boardWarning?: string;
   frozenPlan: FrozenReportPlan | null;
@@ -78,6 +120,8 @@ export interface WorkAction extends WorkScope, WorkReferences {
   inputId?: string;
   reportId?: string;
   expectedUpdatedAt?: number;
+  review?: ReviewBinding;
+  by?: { reviewWsId: string; round: number };
   // Retain previous task rows only until the worker input settles.
   before?: Task[];
   state: "pending" | "waiting" | "applied" | "skipped";
@@ -118,6 +162,7 @@ export function buildReportEnvelope(
 }
 
 const DELIVERY_RANK = new Map<ReportLeadDeliveryState, number>([
+  ["held_for_review", -1],
   ["pending", 0],
   ["enqueued", 1],
   ["dispatching", 2],
@@ -180,8 +225,39 @@ export function decideReportDelivery(
 
 function compactEntry(entry: ReportJournalEntry): ReportJournalEntry {
   const deliveredBatch = entry.source?.batchMessageId && entry.leadDelivery.state === "sent_to_pi";
-  if (entry.boardState === "pending" || (!deliveredBatch && entry.leadDelivery.state !== "settled"))
+  if (
+    entry.boardState === "pending" ||
+    entry.leadDelivery.state === "held_for_review" ||
+    (!deliveredBatch && entry.leadDelivery.state !== "settled")
+  )
     return entry;
+  // Reports settled inside a host review loop have no Lead receipt row, so
+  // keep their text intact for WorkContext.resolve() while dropping diff blobs.
+  if (entry.reviewRoute?.resolvedInternally) {
+    const keepText = entry.payload.text !== undefined ? { text: entry.payload.text } : {};
+    const git = entry.reviewRoute.git
+      ? {
+          cwd: entry.reviewRoute.git.cwd,
+          baseSha: entry.reviewRoute.git.baseSha,
+          headSha: entry.reviewRoute.git.headSha,
+          ...(entry.reviewRoute.git.previousHeadSha && {
+            previousHeadSha: entry.reviewRoute.git.previousHeadSha,
+          }),
+          ...(entry.reviewRoute.git.rebased && { rebased: true }),
+        }
+      : undefined;
+    const samePayload =
+      Object.keys(entry.payload).length === Object.keys(keepText).length &&
+      entry.payload.text === keepText.text;
+    const sameGit = !entry.reviewRoute.git?.diffExcerpt && !entry.reviewRoute.git?.diffStat;
+    if (entry.frozenPlan === null && samePayload && sameGit) return entry;
+    return {
+      ...entry,
+      payload: keepText,
+      frozenPlan: null,
+      reviewRoute: git ? { ...entry.reviewRoute, git } : entry.reviewRoute,
+    };
+  }
   if (entry.frozenPlan === null && !Object.keys(entry.payload).length) return entry;
   // The bridge forwards Pi's toolCallId and Codex sends the app-server callId.
   // Neither gives the hub a retry expiry or durable acknowledgement of the
@@ -291,6 +367,100 @@ export class ReportJournalStore {
     boardWarning?: string,
   ): ReportJournalEntry {
     return this.update(reportId, (entry) => ({ ...entry, boardState, boardWarning }));
+  }
+
+  updateReviewRoute(reportId: string, patch: Partial<ReviewRouteMeta>): ReportJournalEntry {
+    return this.update(reportId, (entry) => ({
+      ...entry,
+      reviewRoute: entry.reviewRoute ? { ...entry.reviewRoute, ...patch } : undefined,
+    }));
+  }
+
+  releaseHeldReport(
+    reportId: string,
+    opts?: { leadDigest?: string; cancelledReason?: string },
+  ): ReportJournalEntry {
+    return this.update(reportId, (entry) => {
+      const reviewRoute = entry.reviewRoute
+        ? {
+            ...entry.reviewRoute,
+            ...(opts?.leadDigest !== undefined && { leadDigest: opts.leadDigest }),
+            ...(opts?.cancelledReason !== undefined && { cancelledReason: opts.cancelledReason }),
+          }
+        : undefined;
+      return {
+        ...entry,
+        reviewRoute,
+        leadDelivery:
+          entry.leadDelivery.state === "held_for_review"
+            ? { ...entry.leadDelivery, state: "pending" }
+            : entry.leadDelivery,
+      };
+    });
+  }
+
+  settleHeldReport(reportId: string, patch?: Partial<ReviewRouteMeta>): ReportJournalEntry {
+    return this.update(reportId, (entry) => ({
+      ...entry,
+      reviewRoute: entry.reviewRoute
+        ? { ...entry.reviewRoute, ...patch, resolvedInternally: true }
+        : undefined,
+      leadDelivery:
+        entry.leadDelivery.state === "held_for_review"
+          ? { ...entry.leadDelivery, state: "settled", settledAt: Date.now() }
+          : entry.leadDelivery,
+    }));
+  }
+
+  // Atomically settles the reviewer verdict report and transitions the target
+  // author report in one journal rename, preventing a mid-transition crash
+  // from stranding the author report without a replayable verdict.
+  completeReviewRound(
+    reviewerReportId: string,
+    authorReportId: string,
+    authorTransition: { kind: "settle" } | { kind: "release"; leadDigest: string },
+  ): void {
+    const now = Date.now();
+    const entries = this.entries.map((entry) => {
+      if (entry.reportId === reviewerReportId) {
+        return {
+          ...entry,
+          reviewRoute: entry.reviewRoute
+            ? { ...entry.reviewRoute, resolvedInternally: true as const }
+            : undefined,
+          leadDelivery:
+            entry.leadDelivery.state === "held_for_review"
+              ? { ...entry.leadDelivery, state: "settled" as const, settledAt: now }
+              : entry.leadDelivery,
+        };
+      }
+      if (entry.reportId === authorReportId) {
+        if (authorTransition.kind === "settle") {
+          return {
+            ...entry,
+            reviewRoute: entry.reviewRoute
+              ? { ...entry.reviewRoute, resolvedInternally: true as const }
+              : undefined,
+            leadDelivery:
+              entry.leadDelivery.state === "held_for_review"
+                ? { ...entry.leadDelivery, state: "settled" as const, settledAt: now }
+                : entry.leadDelivery,
+          };
+        }
+        return {
+          ...entry,
+          reviewRoute: entry.reviewRoute
+            ? { ...entry.reviewRoute, leadDigest: authorTransition.leadDigest }
+            : undefined,
+          leadDelivery:
+            entry.leadDelivery.state === "held_for_review"
+              ? { ...entry.leadDelivery, state: "pending" as const }
+              : entry.leadDelivery,
+        };
+      }
+      return entry;
+    });
+    this.persist(entries);
   }
 
   // Bind only after the recovery row is durable. A later Codex delta may

@@ -137,7 +137,16 @@ export async function projectActivity(
       const r = reportId && reports.get(reportId);
       if (!r || r.source?.projectId !== id || r.source.leadWsId !== leadId || !member(r.workerWsId))
         return;
-      if (r.leadDelivery.state === "pending" && !r.source.batchMessageId) link.state = "pending";
+      if (r.reviewRoute?.resolvedInternally) {
+        link.state = "delivered";
+        link.workspaceId = r.workerWsId;
+        return;
+      }
+      if (
+        (r.leadDelivery.state === "pending" || r.leadDelivery.state === "held_for_review") &&
+        !r.source.batchMessageId
+      )
+        link.state = "pending";
       checks.push({
         probe: {
           leadId,

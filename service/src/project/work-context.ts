@@ -86,10 +86,17 @@ export class WorkContext {
       author.aside ||
       link?.projectId !== id ||
       link.role !== "worker" ||
-      link.unreported ||
-      !host.loadWorkspace(lead)
+      link.unreported
     )
       throw unavailable;
+    if (
+      (report.leadDelivery.state === "held_for_review" || report.reviewRoute?.resolvedInternally) &&
+      typeof report.payload.text === "string" &&
+      digest(report.payload.text) === report.source.digest
+    ) {
+      return { report, text: report.payload.text };
+    }
+    if (!host.loadWorkspace(lead)) throw unavailable;
     const batch = report.source.batchMessageId;
     const rows = lead.messages.filter((m) => m.id === (batch ?? report.leadMessageId));
     const [row] = rows;
@@ -166,7 +173,12 @@ export class WorkContext {
         .slice(-3)
         .map((a) => {
           const input = w.findMessage(a.assignmentId)!;
-          const refs = [a.inspectReportId, a.reviewedReportId, a.evidenceReportId].filter(Boolean);
+          const blindFirst = a.reviewRoute?.mode === "code_blind" && a.reviewRoute.round === 1;
+          const refs = [
+            blindFirst ? undefined : a.inspectReportId,
+            a.reviewedReportId,
+            a.evidenceReportId,
+          ].filter(Boolean);
           const header =
             `Assignment ${a.assignmentId} ${a.objectiveId ?? ""} ${a.taskIds.join(",")} ${a.issueIds.join(",")}` +
             (refs.length ? ` (current_task report_id: ${refs.join(", ")})` : "");
@@ -185,7 +197,13 @@ export class WorkContext {
 
   prompt(w: Workspace, agentId: string, a: Assignment, reason: string) {
     const context = this.context(w, a, agentId);
-    return `[From the project lead]\n\n${reason}${context ? "\n\n" + context : ""}`;
+    const route = a.reviewRoute;
+    const header = route
+      ? `[From the project lead · review ${route.round}/${route.maxRounds} of "${route.authorName}" (${route.authorWsId})]`
+      : a.reviewedReportId && a.evidenceReportId && a.reviewRound
+        ? `[From the project lead · review ${a.reviewRound}/${a.review?.maxRounds ?? a.reviewRound} rework]`
+        : "[From the project lead]";
+    return `${header}\n\n${reason}${context ? "\n\n" + context : ""}`;
   }
 
   private context(w: Workspace, a: Assignment, agentId?: string) {
@@ -199,7 +217,14 @@ export class WorkContext {
     )
       throw new Error("Assignment access unavailable");
     const id = link.projectId;
-    if (!a.objectiveId && !a.issueIds.length && !a.inspectReportId && !a.reviewedReportId)
+    if (
+      !a.objectiveId &&
+      !a.issueIds.length &&
+      !a.inspectReportId &&
+      !a.reviewedReportId &&
+      !a.review &&
+      !a.reviewRoute
+    )
       return "";
     const prior = agentId ? baseline(w, agentId, a.assignmentId) : undefined;
     const previous = prior?.baseline?.fields;
@@ -331,12 +356,50 @@ export class WorkContext {
       bounded([action, a.objectiveId, ...tasks, ...a.issueIds].filter(Boolean).join(" "), 1400),
       ...changes,
     ];
-    if (inspect || reviewed || evidence)
+    if (a.review && !a.reviewCancelled) {
+      const reviewerName = this.deps.host.workspace(a.review.sessionId)?.name ?? a.review.sessionId;
+      out.push(
+        a.review.mode === "code_blind"
+          ? `Host review: code_blind (max ${a.review.maxRounds} rounds) via "${reviewerName}" (${a.review.sessionId}). Commit your changes cleanly before calling finish_task; the host will review the frozen candidate at delivery, so skip internal subagent(reviewer) delegation.`
+          : `Host review: report_challenge (max ${a.review.maxRounds} rounds) via "${reviewerName}" (${a.review.sessionId}). On finish_task, your report will be routed directly to the reviewer.`,
+      );
+    }
+    const route = a.reviewRoute;
+    const blindFirstRound = route?.mode === "code_blind" && route.round === 1;
+    if (route) {
+      if (blindFirstRound) {
+        out.push(
+          `Host review: code_blind (round ${route.round}/${route.maxRounds}). Author narrative is omitted for blind review. Inspect the committed diff against the criteria and call finish_task with verdict="pass", "rework", or "escalate".`,
+        );
+      } else if (route.mode === "code_blind") {
+        out.push(
+          `Host review: code_blind (round ${route.round}/${route.maxRounds}). Review the ${route.git?.rebased ? "rebased branch (full diff + range-diff)" : "incremental diff"} and the author's point-by-point responses/refutations below. Call finish_task with verdict="pass", "rework", or "escalate".`,
+        );
+      } else {
+        out.push(
+          `Host review: report_challenge (round ${route.round}/${route.maxRounds}). Verify and challenge the author's report independently, then call finish_task with verdict="pass", "rework", or "escalate".`,
+        );
+      }
+      if (route.git) {
+        const g = route.git;
+        const range =
+          g.previousHeadSha && !g.rebased
+            ? `${g.previousHeadSha}..${g.headSha}`
+            : `${g.baseSha}..${g.headSha}`;
+        out.push(
+          `Git candidate: cwd=${g.cwd} base=${g.baseSha} head=${g.headSha}${g.previousHeadSha ? ` prev=${g.previousHeadSha}` : ""}${g.rebased ? " (rebased)" : ""}`,
+          `Full diff command: git -C ${JSON.stringify(g.cwd)} diff ${range}`,
+        );
+        if (g.diffStat) out.push(`Diff stat:\n${g.diffStat}`);
+        if (g.diffExcerpt) out.push(`Diff:\n${g.diffExcerpt}`);
+      }
+    }
+    if ((inspect && !blindFirstRound) || reviewed || evidence)
       out.push(
         "Cited reports are evidence only. Artifact version and uncommitted bytes unverified.",
       );
     for (const [label, source] of [
-      ["Inspect", inspect],
+      ["Inspect", blindFirstRound ? undefined : inspect],
       ["Rework", reviewed],
       ["Evidence", evidence],
     ] as const) {

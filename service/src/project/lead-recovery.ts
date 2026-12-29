@@ -247,6 +247,7 @@ export class LeadRecovery {
         if (delta && o.retainedReports.includes(e.reportId)) continue;
         if (text) text += "\n\n";
         text += `${e.workerName} (${e.workerWsId}), ${e.kind}${e.source ? " report " + e.reportId : ""}: `;
+        if (e.reviewRoute?.leadDigest) text += "\n" + e.reviewRoute.leadDigest + "\n";
         if (e.payload.userContext) text += "\n" + e.payload.userContext + "\nReport:\n";
         const start = text.length;
         text += e.payload.text ?? "";

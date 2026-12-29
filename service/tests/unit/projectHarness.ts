@@ -60,7 +60,11 @@ export function setupProjects(onSaveNow?: WorkspaceCallbacks["onSaveNow"]) {
     w.on((event) => {
       if (event.type === "lead_terminal")
         manager.recovery.terminal(event.workspace, event.agentId, event.reply, event.interrupted);
-      else if (event.type === "lead_stop") manager.recovery.stop(event.workspace, event.agentId);
+      else if (event.type === "lead_stop") {
+        manager.recovery.stop(event.workspace, event.agentId);
+        manager.userIntervention(event.workspace, "user_stop");
+      } else if (event.type === "user_input")
+        manager.userIntervention(event.workspace, "user_message");
       else if (event.type === "agent_idle") manager.workerIdle(workspaces.get(event.workspaceId)!);
       else if (event.type === "agent_state" && event.state === "idle")
         manager.workerIdle(workspaces.get(event.workspaceId)!);

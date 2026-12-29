@@ -23,6 +23,9 @@ import type {
   MessageQuote,
   ProjectLink,
   ProjectRole,
+  ReviewMode,
+  ReviewStatus,
+  ReviewVerdict,
   SystemMessageKind,
   WireMessage,
   WireWorkspaceInfo,
@@ -42,6 +45,9 @@ export type {
   MessageQuote,
   ProjectLink,
   ProjectRole,
+  ReviewMode,
+  ReviewStatus,
+  ReviewVerdict,
   SystemMessageKind,
 };
 export type {
@@ -112,6 +118,32 @@ export interface WorkReferences {
   evidenceReportId?: string;
 }
 
+export interface ReviewBinding {
+  sessionId: string;
+  mode: ReviewMode;
+  maxRounds: number;
+  // HEAD captured at dispatch so code_blind covers all commits even on local main.
+  baseSha?: string;
+}
+
+export interface ReviewRouteContext {
+  reportId: string;
+  authorWsId: string;
+  authorName: string;
+  mode: ReviewMode;
+  round: number;
+  maxRounds: number;
+  git?: {
+    cwd: string;
+    baseSha: string;
+    headSha: string;
+    previousHeadSha?: string;
+    rebased?: boolean;
+    diffStat?: string;
+    diffExcerpt?: string;
+  };
+}
+
 export interface Assignment extends WorkScope, WorkReferences {
   // Only the bounded criteria actually supplied with the assignment.
   criteria?: Array<{ task?: string; issue?: string; text: string }>;
@@ -119,6 +151,10 @@ export interface Assignment extends WorkScope, WorkReferences {
   baseline?: { agentId: string; fields: Record<string, string> };
   assignmentId: string;
   reviewedReportId?: string;
+  review?: ReviewBinding;
+  reviewCancelled?: string;
+  reviewRoute?: ReviewRouteContext;
+  reviewRound?: number;
   stopped?: true;
 }
 
