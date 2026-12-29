@@ -3,6 +3,7 @@ import { AgentAvatar } from "../workspace/avatar";
 import { clipAsidePreview, type AgentInfo, type Workspace } from "../domain/client";
 import type { ComposerDraftStore, ComposerDraftTarget } from "./draftStore";
 import { trackRegion } from "./regionCapture";
+import { SendAvatar } from "./SendAvatar";
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Icon } from "../ui/Icon";
@@ -212,6 +213,7 @@ function BoxCaptureOverlay({
 
 interface SelectionRouting {
   recipient: AgentInfo | null;
+  suggestion?: AgentInfo;
   workspace: Workspace;
   asides: Workspace[];
   draftTarget: ComposerDraftTarget;
@@ -221,6 +223,7 @@ interface SelectionRouting {
 
 function TrayFooter({
   recipient,
+  suggestion,
   workspace,
   asides,
   draftTarget,
@@ -232,13 +235,17 @@ function TrayFooter({
   const [menu, setMenu] = useState<"recipient" | "room" | null>(null);
   const { text, note, asideScope } = store.getSnapshot();
   const choose = (agent: AgentInfo) => {
-    const token = "@" + agent.name;
-    const replace = (value: string, match: { start: number; end: number }) =>
-      value.slice(0, match.start) + token + value.slice(match.end);
-    const match = agentMentions(text, workspace.agents)[0];
-    const spoken = agentMentions(note, workspace.agents)[0];
-    if (!match && spoken) store.setNote(draftTarget.key, replace(note, spoken));
-    else store.replaceComposerText(draftTarget, match ? replace(text, match) : token + " " + text);
+    const matches = agentMentions(`${text}\n\n${note}`, workspace.agents);
+    const split = text.length + 2;
+    let written = text;
+    let spoken = note;
+    for (const { start, end } of matches.reverse()) {
+      if (start < split) written = written.slice(0, start) + "@" + agent.name + written.slice(end);
+      else spoken = spoken.slice(0, start - split) + "@" + agent.name + spoken.slice(end - split);
+    }
+    if (written !== text) store.replaceComposerText(draftTarget, written);
+    if (spoken !== note) store.setNote(draftTarget.key, spoken);
+    store.setRecipient(draftTarget, matches.length ? null : agent.id);
     setMenu(null);
   };
   const anchor =
@@ -317,6 +324,19 @@ function TrayFooter({
           >
             <span className="clip">To {recipient.name}</span>
             <Icon name="chevronDown" className="pick-tray-caret" />
+          </button>
+        )}
+        {suggestion && (
+          <button
+            type="button"
+            className="recipient-chip ghost"
+            aria-label={`Switch to ${suggestion.name}`}
+            title={`Switch to ${suggestion.name}`}
+            onClick={() => choose(suggestion)}
+          >
+            <Icon name="arrowLeft" />
+            <AgentAvatar agent={suggestion} size={18} inline />
+            <span className="clip">{suggestion.name}</span>
           </button>
         )}
         <button
@@ -811,11 +831,7 @@ export function SelectionBar({
                 onClick={handleSendClick}
               >
                 <Icon name={targetBusy ? "queue" : "up"} />
-                {routing.recipient && (
-                  <span className="pick-send-avatar" title={routing.recipient.name}>
-                    <AgentAvatar agent={routing.recipient} size={16} />
-                  </span>
-                )}
+                <SendAvatar agent={routing.recipient} />
               </button>
             </>
           ) : editingPick ? (
@@ -974,11 +990,7 @@ export function SelectionBar({
                 onClick={handleSendClick}
               >
                 <Icon name={targetBusy ? "queue" : "up"} />
-                {routing.recipient && (
-                  <span className="pick-send-avatar" title={routing.recipient.name}>
-                    <AgentAvatar agent={routing.recipient} size={16} />
-                  </span>
-                )}
+                <SendAvatar agent={routing.recipient} />
               </button>
             </>
           )}

@@ -1,11 +1,13 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import {
-  summarizeLastExchange,
-  summarizeLastPreview,
-  summarizeTurnProgress,
-} from "../../../shared/peek-summary";
+import { summarizeLastExchange, summarizeTurnProgress } from "../../../shared/peek-summary";
 import type { AgentTurnProgress } from "../../../shared/workspace-types";
-import { clipAsidePreview, type AgentInfo, type Workspace } from "../domain/client";
+import {
+  clipAsidePreview,
+  originLabel,
+  type AgentInfo,
+  type Message,
+  type Workspace,
+} from "../domain/client";
 import { useConnectionStatus, useServerClient, useServerSelector } from "../state/serverContext";
 import { visibleAsideReplies } from "../viewport/jumpLatest";
 import { AgentAvatar } from "../workspace/avatar";
@@ -77,6 +79,35 @@ function hasCurrentTailMessages(session: Workspace | undefined, epoch: number): 
     session.messages.length > 0 &&
     (session.messagesEpoch === epoch || !session.messagesLoaded)
   );
+}
+
+// Keep the prompt row (and its sender) paired with this agent. A room's
+// newest prompt may belong to someone else, or still be queued behind this turn.
+function peekExchange({ messages, agents }: Workspace, agentId: string) {
+  let prompt: Message | undefined;
+  let reply: Message | undefined;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m.kind === "agent" && m.agentId === agentId) {
+      if (reply) continue;
+      if (prompt && m.status !== "streaming") break;
+      reply = m;
+      prompt = undefined;
+    } else if (!prompt && m.kind === "user") {
+      const recipient = m.to ?? m.queuedFor;
+      const addressed = recipient ? recipient === agentId : agents.length === 1;
+      if (reply?.replyTo ? m.id === reply.replyTo : addressed) {
+        prompt = m;
+        if (reply) break;
+      }
+    }
+  }
+  const pair = prompt ? [prompt] : [];
+  if (reply) pair.push(reply);
+  return {
+    ...summarizeLastExchange(pair),
+    sender: prompt?.from ? originLabel(prompt.from) : "You",
+  };
 }
 
 function resolveTurnProgress(
@@ -335,46 +366,22 @@ export default function ActivityRows({ rows, onPeek, onClose }: ActivityRowsProp
             );
 
             const exchange = hasCurrentTailMessages(targetSession, epoch)
-              ? summarizeLastExchange(
-                  targetSession!.messages,
-                  targetSession!.agents.length > 1 ? targetAgent.id : undefined,
-                )
+              ? peekExchange(targetSession!, targetAgent.id)
               : undefined;
-
-            let promptPreview: string | undefined;
-            let replyPreviewText: string | undefined;
-            if (advisor) {
-              const promptMsg =
-                turn?.replyTo &&
-                aside?.messages.find((m) => m.id === turn.replyTo && m.kind === "user");
-              const rawPrompt =
-                exchange?.prompt ||
-                (promptMsg && promptMsg.content) ||
-                aside?.aside?.anchor.content;
-              promptPreview = rawPrompt ? clipAsidePreview(rawPrompt, 100) : undefined;
-              const rawReply = !inView && (progress?.preview || exchange?.reply);
-              const clipped = rawReply ? clipAsidePreview(rawReply, 140) : undefined;
-              const key = aside && clipped ? aside.id + "/" + clipped : undefined;
-              if (key && !seen.has(key)) {
-                seen.add(key);
-                replyPreviewText = clipped;
-              }
-            } else {
-              promptPreview = exchange?.prompt ? clipAsidePreview(exchange.prompt, 100) : undefined;
-              const freshLocalPreview =
-                exchange?.reply ||
-                (hasCurrentTailMessages(session, epoch)
-                  ? summarizeLastPreview(
-                      session.messages,
-                      session.agents.length > 1 ? agent.id : undefined,
-                    )
-                  : undefined);
-              replyPreviewText = working
-                ? progress?.preview || freshLocalPreview || session.lastPreview
-                : freshLocalPreview || session.lastPreview;
-              if (replyPreviewText && promptPreview && replyPreviewText === promptPreview) {
-                replyPreviewText = undefined;
-              }
+            const anchor = !exchange?.prompt ? aside?.aside?.anchor : undefined;
+            const prompt = exchange?.prompt || anchor?.content;
+            const promptPreview = prompt && clipAsidePreview(prompt, 100);
+            // Progress and lastPreview can both be the prompt itself before
+            // the first reply. Only use these untyped hints for a cold tail.
+            let replyPreviewText = exchange
+              ? exchange.reply
+              : progress?.preview ||
+                (!advisor && session.agents.length === 1 ? session.lastPreview : undefined);
+            if (advisor && replyPreviewText) {
+              const clipped = clipAsidePreview(replyPreviewText, 140);
+              const key = advisor.asideId + "/" + clipped;
+              replyPreviewText = inView || seen.has(key) ? undefined : clipped;
+              if (replyPreviewText) seen.add(key);
             }
 
             const isHighlighted = ring === "unread" || ring === "error" || ring === "warn";
@@ -450,7 +457,9 @@ export default function ActivityRows({ rows, onPeek, onClose }: ActivityRowsProp
                   />
                   {promptPreview && (
                     <span className="activity-prompt">
-                      <span className="activity-prompt-label">You</span>
+                      <span className="activity-prompt-label clip">
+                        {anchor?.author ?? exchange?.sender}
+                      </span>{" "}
                       <span className="activity-prompt-text">{promptPreview}</span>
                     </span>
                   )}

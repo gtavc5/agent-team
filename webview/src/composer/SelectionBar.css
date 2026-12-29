@@ -466,6 +466,18 @@
   padding: 8px 12px;
   border-top: 1px solid var(--glass-divider);
 }
+.pick-tray-foot .recipient-chip {
+  flex-shrink: 0;
+  margin: 0;
+}
+@media (max-width: 420px) {
+  .pick-tray-foot:has(.recipient-chip) {
+    gap: 4px;
+    & :is(.pick-tray-recipient, .pick-btn-attach) {
+      padding-inline: 6px;
+    }
+  }
+}
 .pick-tray-recipient {
   display: inline-flex;
   align-items: center;
@@ -983,15 +995,6 @@
 
 .pick-btn-send {
   position: relative;
-}
-
-.pick-send-avatar {
-  position: absolute;
-  right: -4px;
-  bottom: -4px;
-  border-radius: 50%;
-  box-shadow: 0 0 0 2px var(--overlay-fill);
-  pointer-events: none;
 }
 
 .pick-choices {

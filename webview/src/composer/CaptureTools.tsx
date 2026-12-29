@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, type RefObject } from "react";
 import type { Workspace, AgentInfo } from "../domain/client";
-import { useServerSelector, useWorkspaceAsides } from "../state/serverContext";
+import { useServerSelector } from "../state/serverContext";
 import type { TranscriptReader } from "../viewport/transcriptReader";
 
 import { type PickItem } from "./multiSelect";
@@ -23,13 +23,14 @@ export default function CaptureTools({
   note,
   draftTarget,
   onJumpToMark,
-  targetAgent,
+  recipient,
+  asides,
+  suggestion,
   hasDraftPicks,
   canSend,
   targetBusy,
   onSend,
   disabled,
-  inAside,
 }: {
   workspace: Workspace;
   draftStore: ComposerDraftStore;
@@ -42,16 +43,16 @@ export default function CaptureTools({
   note: string;
   draftTarget: ComposerDraftTarget;
   onJumpToMark?: TranscriptReader["jumpToMark"];
-  targetAgent: AgentInfo | null;
+  recipient: AgentInfo | null;
+  asides: Workspace[];
+  suggestion?: AgentInfo;
   hasDraftPicks: boolean;
   canSend: boolean;
   targetBusy: boolean;
   onSend: () => void;
   disabled: boolean;
-  inAside: boolean;
 }) {
   const workspaces = useServerSelector((s) => s.workspaces);
-  const asides = useWorkspaceAsides(workspace.id);
   const { key } = draftTarget;
   const picks = useMessagePicks(
     workspace,
@@ -206,7 +207,8 @@ export default function CaptureTools({
           canSend={!disabled && hasDraftPicks && canSend}
           disabled={disabled}
           targetBusy={targetBusy}
-          recipient={!inAside && workspace.agents.length > 1 ? targetAgent : null}
+          recipient={recipient}
+          suggestion={suggestion}
           workspace={workspace}
           asides={asides}
           draftTarget={draftTarget}

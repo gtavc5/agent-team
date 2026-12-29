@@ -1,5 +1,5 @@
 import { Toast } from "../ui/Toast";
-import { asideMentions, mentionTrigger } from "../../../shared/mentions";
+import { agentMentions, asideMentions, mentionTrigger } from "../../../shared/mentions";
 import { resolveRecipient } from "../../../shared/recipients";
 import {
   lazy,
@@ -29,6 +29,7 @@ import {
   useConnectionStatus,
   useServerClient,
   useServerSelector,
+  useWorkspaceAsides,
 } from "../state/serverContext";
 import { exitPopup } from "../ui/useExitMotion";
 import { formatShortDateTime } from "../ui/format";
@@ -46,6 +47,7 @@ import { shortModel } from "../workspace/models";
 import { AsideComposerBar, useAsideScope } from "./AsideComposerBar";
 import { PenTools } from "./PenTools";
 import { SchedulePopover } from "./SchedulePopover";
+import { SendAvatar } from "./SendAvatar";
 import { StopControl } from "./StopControl";
 import type { ComposerDraftStore, ComposerDraftTarget } from "./draftStore";
 import { useComposerDraftState } from "./useComposerDraft";
@@ -267,10 +269,11 @@ export const ChatComposer = memo(function ChatComposer({
   const [dismissed, setDismissed] = useState<{
     draft: typeof draftTarget;
     quote: typeof quotedMsg;
+    annotations: typeof annotations;
   }>();
   useEffect(() => {
-    if (!text && !note && !quotedMsg) setDismissed(undefined);
-  }, [text, note, quotedMsg]);
+    if (!text && !note && !quotedMsg && !annotations.length) setDismissed(undefined);
+  }, [text, note, quotedMsg, annotations]);
   const [asideInviting, setAsideInviting] = useState(false);
   const [showCommands, setShowCommands] = useState(false);
   const [confirmFast, setConfirmFast] = useState<{
@@ -333,6 +336,8 @@ export const ChatComposer = memo(function ChatComposer({
     !quotedMsg?.aside && quotedMsg?.sources.length === 1 && quoteWsId === workspace.id
       ? primaryQuote
       : undefined;
+  const needsCapture = activation || annotations.length > 0 || note;
+  const asides = useWorkspaceAsides(needsCapture ? workspace.id : null);
   const route = inAsideScope
     ? null
     : resolveRecipient(
@@ -343,7 +348,10 @@ export const ChatComposer = memo(function ChatComposer({
           (!quotedMsg.aside.parentWorkspaceId || quotedMsg.aside.parentWorkspaceId === workspace.id)
           ? { anchorMessageId: quotedMsg.aside.anchorMessageId }
           : roomQuote,
-        dismissed?.draft === draftTarget && dismissed.quote === quotedMsg,
+        dismissed?.draft === draftTarget &&
+          dismissed.quote === quotedMsg &&
+          dismissed.annotations === annotations,
+        { annotations, asides },
       );
   const multiple = route && route.mentions.length > 1;
   const anchor =
@@ -561,7 +569,8 @@ export const ChatComposer = memo(function ChatComposer({
     : chip
       ? `Remove recipient ${chip.name}`
       : undefined;
-  const dismissRecipient = () => setDismissed({ draft: draftTarget, quote: quotedMsg });
+  const dismissRecipient = () =>
+    setDismissed({ draft: draftTarget, quote: quotedMsg, annotations });
   const toggleRecipient = () => {
     if (!draftTarget) return;
     if (!ghost) dismissRecipient();
@@ -597,15 +606,22 @@ export const ChatComposer = memo(function ChatComposer({
       const trigger = mentionTrigger(val, cursor);
       setMentionQuery(null);
       if (!draftTarget || !trigger) return;
-      const lock = !inAsideScope && agents.length > 1 && !val.slice(0, trigger.start).trim();
+      const tail = val.slice(cursor);
+      // A different inline mention would silently override a chip. Keep both
+      // visible so the multiple-recipient guard can resolve the conflict.
+      const leading = !inAsideScope && agents.length > 1 && !val.slice(0, trigger.start).trim();
+      const lock =
+        leading &&
+        !agentMentions(`${tail}\n\n${note}`, agents).some(
+          ({ agent }) => agent.id !== candidate.key,
+        );
       if (lock) draftStore.setRecipient(draftTarget, candidate.key);
       const before = lock ? "" : val.slice(0, trigger.start) + `@${token} `;
-      const tail = val.slice(cursor);
-      replaceComposerText(draftTarget, lock ? tail.replace(/^[ \t]+/, "") : before + tail);
+      replaceComposerText(draftTarget, before + (leading ? tail.replace(/^[ \t]+/, "") : tail));
       draftStore.focusDraft(draftTarget);
       textareaRef.current?.setSelectionRange(before.length, before.length);
     },
-    [agents.length, inAsideScope, draftStore, draftTarget, replaceComposerText, textareaRef],
+    [agents, note, inAsideScope, draftStore, draftTarget, replaceComposerText, textareaRef],
   );
 
   const handleFileSelect = (e: ChangeEvent<HTMLInputElement>) => {
@@ -619,7 +635,8 @@ export const ChatComposer = memo(function ChatComposer({
     !isDraftAside || (asideScope?.kind === "draft" && asideScope.picks.length > 0);
   const canSend =
     (!!text.trim() || !!note || annotations.length > 0 || attachments.length > 0) && hasDraftPicks;
-  const showPrimary = !targetBusy || canSend || sending || uploading;
+  const recipient = !inAsideScope && agents.length > 1 ? targetAgent : null;
+  const showPrimary = !!recipient || !targetBusy || canSend || sending || uploading;
   // Chip and Queue mount after the input event, changing the available line width.
   useLayoutEffect(() => {
     if (textareaRef.current) fitComposer(textareaRef.current);
@@ -1145,7 +1162,7 @@ export const ChatComposer = memo(function ChatComposer({
             </div>
           </div>
         )}
-        {draftTarget && (activation || annotations.length > 0 || note) && (
+        {draftTarget && needsCapture && (
           <Suspense fallback={<span data-ui-busy="" />}>
             <CaptureTools
               {...{
@@ -1160,14 +1177,15 @@ export const ChatComposer = memo(function ChatComposer({
                 note,
                 draftTarget,
                 onJumpToMark,
-                targetAgent,
+                recipient,
+                asides,
+                suggestion: ghost,
                 hasDraftPicks,
                 canSend: canSend && !multiple,
                 targetBusy,
               }}
               disabled={!hasAgents || projectSealed || uploading || sending}
               onSend={sendDraft}
-              inAside={inAsideScope}
             />
           </Suspense>
         )}
@@ -1341,6 +1359,7 @@ export const ChatComposer = memo(function ChatComposer({
               }
             >
               <Icon name={uploading ? "pending" : targetBusy ? "queue" : "up"} />
+              <SendAvatar agent={recipient} />
             </button>
           )}
         </ComposerInputRow>

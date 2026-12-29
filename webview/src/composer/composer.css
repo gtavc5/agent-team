@@ -151,9 +151,31 @@
     stroke-width: 1.7;
   }
 }
-.btn-primary-slot {
+.pick-send-avatar {
+  position: absolute;
+  right: -4px;
+  bottom: -4px;
+  border-radius: 50%;
+  box-shadow: 0 0 0 2px var(--send-surface, var(--overlay-fill));
+  pointer-events: none;
+}
+.input-row .btn-primary-slot {
+  position: relative;
+  --send-surface: var(--island-strong);
+  & .pick-send-avatar {
+    /* Leave the dock's rounded focus outline visible around the cutout. */
+    right: -2px;
+    bottom: -2px;
+  }
   background: var(--accent-solid);
   color: var(--on-solid);
+  &:disabled:has(.pick-send-avatar) {
+    opacity: 1;
+    background: color-mix(in srgb, var(--accent-solid) 40%, transparent);
+    & > .icon {
+      opacity: 0.65;
+    }
+  }
   &:hover:not(:disabled) {
     background: var(--accent-hover);
   }

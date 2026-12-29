@@ -155,6 +155,57 @@ it("resolves one main recipient from prose, locks, quoted anchors and delivered 
   ).toBe("a");
 });
 
+it("keeps the last conversational addressee across forwarded commands", () => {
+  const agents = [
+    { id: "a", name: "Lead" },
+    { id: "b", name: "Ayanami" },
+  ];
+  const turn = {
+    kind: "user" as const,
+    agentId: null,
+    id: "u",
+    to: "b",
+    content: "/home/foo/bar.ts check this",
+  };
+  const commands = ["@Lead /compact", " /usage", "/my-tool arg", "/skill:example arg"].map(
+    (content, i) => ({
+      ...turn,
+      id: `cmd${i}`,
+      to: "a",
+      content,
+    }),
+  );
+  expect(resolveRecipient({ agents, messages: [turn, ...commands] }, "", null).target.id).toBe("b");
+});
+
+it("attributes room and Aside references without guessing from mixed or page-only selections", () => {
+  const agents = [
+    { id: "a", name: "Lead" },
+    { id: "b", name: "Ayanami" },
+    { id: "c", name: "Reader" },
+  ];
+  const user = { kind: "user" as const, agentId: null, id: "u", content: "question" };
+  const messages = [
+    user,
+    { kind: "agent" as const, agentId: "b", id: "r", replyTo: "u", content: "answer" },
+    { kind: "agent" as const, agentId: "c", id: "s", content: "schema.sql" },
+    { ...user, id: "last", to: "a" },
+  ];
+  const room = { id: "room", agents, messages };
+  const asides = [{ id: "side", aside: { parentWorkspaceId: room.id, anchorMessageId: "u" } }];
+  const page = { messageId: "__page__" };
+  const aside = { sourceWsId: "side", messageId: "advice" };
+  const picks = (annotations: { messageId: string; sourceWsId?: string }[], messageId?: string) =>
+    resolveRecipient(room, "schema.sql", null, { messageId }, false, { annotations, asides })
+      .suggestion?.id;
+  expect.soft(resolveRecipient(room, "", null, { anchorMessageId: "u" }).target.id).toBe("b");
+  expect.soft(picks([aside])).toBe("b");
+  expect.soft(picks([page, { messageId: "u", sourceWsId: room.id }, { messageId: "r" }])).toBe("b");
+  expect.soft(picks([aside, { messageId: "s" }])).toBeUndefined();
+  expect.soft(picks([page])).toBeUndefined();
+  expect.soft(picks([{ messageId: "s" }], "u")).toBe("b");
+});
+
 it("shares prose offsets, longest names, unique model aliases and triggers with the composer", () => {
   const roster = [
     { name: "Ann", id: "a-1", model: "antigravity-acp/gemini-4-neon" },

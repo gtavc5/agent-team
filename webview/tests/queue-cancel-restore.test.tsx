@@ -1,5 +1,6 @@
 import { fireEvent, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { resolveRecipient } from "../../shared/recipients";
 import { initFrame, messagePage } from "./fakeSocket";
 import { flushEffects } from "./helpers/appTestKit";
 import { agent, message, workspace } from "./helpers/fixtures";
@@ -23,8 +24,54 @@ function sharedRoom() {
   const input = document.querySelector<HTMLTextAreaElement>("textarea.chat-input")!;
   const type = (value: string) => fireEvent.change(input, { target: { value } });
   const quote = () => fireEvent.click(document.querySelector("#msg-reply .btn-quote")!);
-  return { sock, input, type, quote };
+  return { sock, input, type, quote, agents };
 }
+
+it("offers the other speaker only when quoting the latest of three replies", async () => {
+  const { sock, input, type, quote, agents } = sharedRoom();
+  const other = message("earlier", { agentId: "b", content: "Other view" });
+  const first = message("first", { agentId: "a", content: "First point" });
+  const latest = message("reply", { agentId: "a", content: "Second point" });
+  const turn = message("ask", { kind: "user", agentId: null, to: "a", content: "Continue" });
+  const history = [other, first, turn, latest];
+  const quoted = { messageId: latest.id, agentId: latest.agentId };
+  const detached = { agents, messages: history, hasNewer: true };
+  const outside = { agents, messages: [other, { ...first, id: "extra" }, first, turn, latest] };
+  expect(resolveRecipient(detached, "", null, quoted).suggestion).toBeUndefined();
+  expect(resolveRecipient(outside, "", null, quoted).suggestion).toBeUndefined();
+  receive(sock, messagePage("room", history));
+  advanceTime(20);
+  type("你看看呢？");
+  fireEvent.click(document.querySelector("#msg-first .btn-quote")!);
+  expect(screen.queryByRole("button", { name: /Beta.*Tab/ })).toBeNull();
+  quote();
+  expect(screen.getByTitle("Send to Alpha")).toBeTruthy();
+  expect(screen.getByRole("button", { name: /Beta.*Tab/ })).toBeTruthy();
+  fireEvent.keyDown(input, { key: "Tab" });
+  await flushEffects(() => fireEvent.keyDown(input, { key: "Enter" }));
+  expect(sock.frames("send_message")).toMatchObject([
+    { target: "b", quote: { messageId: "reply", agentId: "a" } },
+  ]);
+});
+
+it("suggests a quoted user turn's recipient without changing its author", async () => {
+  const { sock, input, type } = sharedRoom();
+  const question = message("question", {
+    kind: "user",
+    agentId: null,
+    to: "b",
+    content: "question",
+  });
+  receive(sock, messagePage("room", [question, { ...question, id: "latest", to: "a" }]));
+  advanceTime(20);
+  fireEvent.click(document.querySelector("#msg-question .btn-quote")!);
+  type("follow up");
+  fireEvent.keyDown(input, { key: "Tab" });
+  await flushEffects(() => fireEvent.keyDown(input, { key: "Enter" }));
+  expect(sock.frames("send_message")).toMatchObject([
+    { target: "b", quote: { messageId: "question", agentId: null } },
+  ]);
+});
 
 it("accepts a quote suggestion only on plain Tab and unlocks at the start of the draft", () => {
   const { input, type, quote } = sharedRoom();
@@ -35,13 +82,13 @@ it("accepts a quote suggestion only on plain Tab and unlocks at the start of the
   expect(fireEvent.keyDown(input, { key: "Tab", shiftKey: true })).toBe(true);
   expect(fireEvent.keyDown(input, { key: "Tab", isComposing: true })).toBe(true);
   expect(fireEvent.keyDown(input, { key: "Tab" })).toBe(false);
-  expect(screen.getByTitle("Queue message for Beta")).toBeTruthy();
+  expect(within(screen.getByTitle("Queue message for Beta")).queryByTitle("Beta")).toBeTruthy();
   input.setSelectionRange(0, 2);
   expect(fireEvent.keyDown(input, { key: "Backspace" })).toBe(true);
   input.setSelectionRange(0, 0);
   expect(fireEvent.keyDown(input, { key: "Backspace" })).toBe(false);
   expect(tab()).toBeNull();
-  expect(screen.getByTitle("Send to Alpha")).toBeTruthy();
+  expect(within(screen.getByTitle("Send to Alpha")).queryByTitle("Alpha")).toBeTruthy();
 });
 
 it("keeps the resting recipient on Enter and consumes Escape on a suggestion", async () => {
@@ -65,6 +112,9 @@ it("locks a leading pick, preserves prose picks and moves multiple mentions only
   fireEvent.keyDown(input, { key: "Tab" });
   expect(input.value).toBe("ask @Alpha ");
   expect(screen.getByTitle("Send to Alpha")).toBeTruthy();
+  fireEvent.change(input, { target: { value: "@Be ask @Alpha ", selectionStart: 3 } });
+  fireEvent.keyDown(input, { key: "Tab" });
+  expect(input.value).toBe("@Beta ask @Alpha ");
   type("ask @Alpha @Beta ");
   await flushEffects(() => fireEvent.keyDown(input, { key: "Enter" }));
   expect(sock.frames("send_message")).toHaveLength(0);

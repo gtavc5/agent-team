@@ -1746,6 +1746,7 @@
 }
 .activity-prompt-label {
   flex: none;
+  max-width: 40%;
   font-size: var(--fs-tag);
   font-weight: 600;
   color: var(--text-secondary);

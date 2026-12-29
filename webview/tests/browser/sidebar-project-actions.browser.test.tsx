@@ -403,6 +403,56 @@ it("maps avatar rings cleanly, hides idle avatars, peeks idle rows via eye, and 
   expect(rowOf("Aside host").querySelector(".ring-error")).toBeNull();
 });
 
+it("shows the actual sender once in Peek until the agent writes a reply", async () => {
+  await themedViewport(1280, 800, "light");
+  const ws = workspace("room", {
+    name: "Routing",
+    agents: [
+      agent("worker", { name: "Shorekeeper", busy: true, state: "working" }),
+      agent("other", { name: "Ayanami", isDefault: false }),
+    ],
+  });
+  const { sock } = mountSocketApp(ws.id, initFrame([ws]));
+  const rx = socketReceiver(sock);
+  const task = message("task", {
+    kind: "user",
+    agentId: null,
+    to: "worker",
+    timestamp: 1,
+    from: { role: "lead", name: "Project", workspaceId: "lead" },
+    content:
+      "Work on topic branch feat/recipient-routing-ux. Keep changes strictly to the frontend and preserve message history contracts.",
+  });
+  const turn = message("turn", {
+    agentId: "worker",
+    status: "streaming",
+    content: "",
+    timestamp: 2,
+    replyTo: task.id,
+  });
+  rx.historyPage(ws.id, [task, turn]);
+  await page.getByRole("button", { name: "Agents in Routing" }).click();
+  const peek = page.getByRole("region", { name: "Agents in Routing" });
+  await expect.element(peek.getByText(/Work on topic branch/).first()).toBeVisible();
+  expect.soft(peek.element().textContent).toContain("Lead");
+  expect.soft(peek.element().textContent).not.toContain("You");
+  expect.soft(peek.element().textContent?.match(/Work on topic branch/g)).toHaveLength(1);
+  rx.historyPage(ws.id, [
+    task,
+    { ...turn, content: "Checked the composer." },
+    message("another", {
+      kind: "user",
+      agentId: null,
+      to: "other",
+      content: "Other agent request",
+      timestamp: 3,
+    }),
+  ]);
+  await expect.element(peek.getByText("Checked the composer.")).toBeVisible();
+  expect(peek.element().textContent).not.toContain("Other agent request");
+  expect(peek.element().textContent).toContain("Work on topic branch");
+});
+
 it("caps crowded project Peek to 3 entries with Show more and updates live on mobile long-press Peek", async () => {
   await themedViewport(390, 844, "dark");
   await emulateTouch(true);

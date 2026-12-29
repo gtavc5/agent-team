@@ -11,13 +11,14 @@ import "../../src/composer/VoiceBar.css";
 import { VoiceSettings } from "../../src/sidebar/VoiceSettings";
 import { trimmedHtml } from "../../src/dev/debugSnapshot";
 import { initFrame } from "../fakeSocket";
-import { agent, workspace } from "../helpers/fixtures";
+import { agent, message, workspace } from "../helpers/fixtures";
 import {
   button,
   cleanupSocketApp,
   emulateTouch,
   get,
   mountSocketApp,
+  socketReceiver,
   tapCenter,
 } from "../helpers/appBrowserKit";
 import { themedViewport } from "../helpers/browser";
@@ -155,6 +156,38 @@ it("rejects accidental taps and sustained silence before upload", async () => {
   }
 });
 
+it("switches both send buttons from the selection tray without inserting a mention", async () => {
+  await themedViewport(360, 800, "dark");
+  const ws = workspace("room", {
+    agents: [
+      agent("a", { name: "Lead" }),
+      agent("b", { name: "Beta", isDefault: false, busy: true }),
+    ],
+  });
+  const { sock } = mountSocketApp(ws.id, initFrame([ws]));
+  socketReceiver(sock).historyPage(ws.id, [message("reply", { agentId: "b", content: "Answer" })]);
+  const input = page.getByRole("textbox", { name: /Message .*@ to switch/ });
+  await input.fill("explain");
+  await button("Selection mode").click();
+  await expect.element(button("Review selections (0)")).toBeVisible();
+  await page.getByText("Answer", { exact: true }).click();
+  await button("Review selections (1)").click();
+  await expect.element(button("Switch to Beta")).toBeVisible();
+  await button("To Lead").click();
+  await button(/Beta$/, page.getByRole("group", { name: "Recipient" })).click();
+  expect((input.element() as HTMLTextAreaElement).value).toBe("explain");
+  await expect.element(button("Queue").getByTitle("Beta", { exact: true })).toBeVisible();
+  await expect
+    .element(button("Queue selections").getByTitle("Beta", { exact: true }))
+    .toBeVisible();
+  await input.fill("ask @Lead and @Lead ");
+  await button("To Lead").click();
+  await button(/Beta$/, page.getByRole("group", { name: "Recipient" })).click();
+  await expect.element(input).toHaveValue("ask @Beta and @Beta ");
+  await button("Queue selections").click();
+  await expect.poll(() => sock.frames("send_message")[0]?.target).toBe("b");
+});
+
 it("keeps the inline recipient and busy composer controls usable at phone width", async () => {
   await themedViewport(1280, 800, "light");
   const ws = workspace("room", {
@@ -197,8 +230,9 @@ it("keeps the inline recipient and busy composer controls usable at phone width"
     expect(Math.abs(center(el) - center(input))).toBeLessThan(2);
   }
   expect(row.scrollWidth).toBeLessThanOrEqual(row.clientWidth);
-  // Queue appears only once the draft has text. A paste must fit at the new width.
   await userEvent.clear(input);
+  await expect.element(button("Queue")).toBeDisabled();
+  await expect.element(button("Queue").getByTitle("Perseus", { exact: true })).toBeVisible();
   await page.elementLocator(input).fill("Review this plan");
   expect(input.value).toBe("Review this plan");
   expect(input.scrollHeight).toBe(input.clientHeight);
