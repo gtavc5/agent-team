@@ -7,8 +7,6 @@ import {
   attachTranscriptTailSlack,
   hasTranscriptTailSlack,
 } from "../src/viewport/transcriptTailSlack";
-import { scrollFollowsTail } from "../src/viewport/readingAnchor";
-import { isAtBottom } from "../src/viewport/viewportHeal";
 import { MessageItem, EventItem, BannerItem } from "../src/chat/messages";
 import { ConfirmDialog } from "../src/workspace/dialogs";
 import type { Message, StreamEvent } from "../src/domain/client";
@@ -816,12 +814,17 @@ describe("StepTimeline left-rail skip-to-end", () => {
     expect(within(nestedGroup).queryByRole("button", { name: "Jump to end of steps" })).toBeNull();
   });
 
-  it("scrolls BottomCollapse into view without collapsing, respects reduced motion, keeps follow off via tail slack, and preserves BottomCollapse focus restore", () => {
-    const scrollTo = vi.fn();
+  it("smoothly glides BottomCollapse to the bottom of the reading viewport in one click, tracks dynamic layout growth, cancels on user input, respects reduced motion, and preserves BottomCollapse focus restore", () => {
     let reduced = false;
+    let nextFrameId = 1;
+    const frames = new Map<number, FrameRequestCallback>();
     vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
-      cb(0);
-      return 1;
+      const id = nextFrameId++;
+      frames.set(id, cb);
+      return id;
+    });
+    vi.stubGlobal("cancelAnimationFrame", (id: number) => {
+      frames.delete(id);
     });
     vi.stubGlobal("matchMedia", () => ({
       get matches() {
@@ -830,9 +833,15 @@ describe("StepTimeline left-rail skip-to-end", () => {
       addEventListener() {},
       removeEventListener() {},
     }));
+    const flushFrames = (now: number) => {
+      const pending = [...frames.entries()];
+      frames.clear();
+      for (const [, cb] of pending) cb(now);
+    };
 
     const { container, getByRole } = renderInScroller();
     const scroller = container.querySelector<HTMLElement>(".messages")!;
+    const group = container.querySelector<HTMLElement>(".step-group")!;
     const header = container.querySelector<HTMLElement>(".step-header")!;
     const footer = container.querySelector<HTMLElement>(".trace-collapse-footer")!;
     const toggle = container.querySelector<HTMLButtonElement>(
@@ -841,39 +850,124 @@ describe("StepTimeline left-rail skip-to-end", () => {
     const onPin = vi.fn();
     const slack = attachTranscriptTailSlack(scroller, scroller, onPin);
     try {
-      Object.defineProperty(scroller, "scrollHeight", { value: 1600, configurable: true });
+      let contentHeight = 2000;
+      let footerDocTop = 1100;
+      Object.defineProperty(scroller, "scrollHeight", {
+        get: () => contentHeight,
+        configurable: true,
+      });
       Object.defineProperty(scroller, "clientHeight", { value: 500, configurable: true });
       scroller.scrollTop = 200;
-      scroller.scrollTo = scrollTo;
 
       mockRect(scroller, 0, 500);
-      mockRect(header, -120, -96);
-      mockRect(footer, 900, 928);
+      vi.spyOn(header, "getBoundingClientRect").mockImplementation(() => ({
+        top: 80 - scroller.scrollTop,
+        bottom: 104 - scroller.scrollTop,
+        left: 0,
+        right: 400,
+        width: 400,
+        height: 24,
+        x: 0,
+        y: 80 - scroller.scrollTop,
+        toJSON: () => ({}),
+      }));
+      vi.spyOn(footer, "getBoundingClientRect").mockImplementation(() => ({
+        top: footerDocTop - scroller.scrollTop,
+        bottom: footerDocTop + 28 - scroller.scrollTop,
+        left: 0,
+        right: 400,
+        width: 400,
+        height: 28,
+        x: 0,
+        y: footerDocTop - scroller.scrollTop,
+        toJSON: () => ({}),
+      }));
       fireEvent.scroll(scroller);
+      flushFrames(16);
 
       const skip = getByRole("button", { name: "Jump to end of steps" });
       fireEvent.click(skip, { detail: 1 });
-      expect(scrollTo).toHaveBeenLastCalledWith({ top: 1078, behavior: "smooth" });
+
+      // While skipping: data-skipping disables content-visibility deferral, tail-slack is NOT created,
+      // and TranscriptReader's pending motion guard stays active.
+      expect(group.hasAttribute("data-skipping")).toBe(true);
+      expect(scroller.hasAttribute("data-skipping")).toBe(true);
+      expect(slack.pending).toBe(true);
       expect(hasTranscriptTailSlack(scroller)).toBe(false);
+      expect(footer.classList.contains("landed")).toBe(false);
+
+      // Frame 1 moves immediately (no 1-frame dead delay); simulate off-screen events
+      // expanding mid-flight (footer moves down by +300px) and verify smooth re-targeting.
+      flushFrames(100);
+      const firstFrameTop = scroller.scrollTop;
+      expect(firstFrameTop).toBeGreaterThan(200);
+      expect(firstFrameTop).toBeLessThan(684);
+      footerDocTop = 1400;
+      contentHeight = 2300;
+      flushFrames(220);
+      expect(scroller.scrollTop).toBeGreaterThan(firstFrameTop);
+      expect(scroller.scrollTop).toBeLessThan(984);
+
+      // Arrival lands footer.bottom at scroller.bottom - 56 (1400 + 28 - 500 + 56 = 984),
+      // clears data-skipping, releases pending motion, and highlights BottomCollapse on arrival.
+      flushFrames(700);
+      expect(scroller.scrollTop).toBe(984);
+      expect(footer.getBoundingClientRect().bottom).toBe(444);
+      expect(group.hasAttribute("data-skipping")).toBe(false);
+      expect(scroller.hasAttribute("data-skipping")).toBe(false);
+      expect(slack.pending).toBe(false);
       expect(footer.classList.contains("landed")).toBe(true);
       expect(toggle.getAttribute("aria-expanded")).toBe("true");
+      expect(onPin).toHaveBeenCalledTimes(1);
 
-      // Reduced motion uses instant scroll and skips landing highlight.
+      // Keyboard skip transfers focus once on activation; moving focus elsewhere
+      // mid-glide (e.g. clicking the composer) must not have focus stolen on arrival.
+      const externalInput = document.createElement("textarea");
+      document.body.append(externalInput);
+      try {
+        footer.classList.remove("landed");
+        scroller.scrollTop = 200;
+        fireEvent.scroll(scroller);
+        flushFrames(760);
+        fireEvent.click(getByRole("button", { name: "Jump to end of steps" }), { detail: 0 });
+        expect(document.activeElement).toBe(footer.querySelector("button"));
+        externalInput.focus();
+        expect(document.activeElement).toBe(externalInput);
+        flushFrames(800);
+        flushFrames(1300);
+        expect(document.activeElement).toBe(externalInput);
+      } finally {
+        externalInput.remove();
+      }
+
+      // User wheel input cancels an in-flight glide immediately without forcing arrival.
       footer.classList.remove("landed");
+      scroller.scrollTop = 200;
+      fireEvent.scroll(scroller);
+      flushFrames(800);
+      fireEvent.click(getByRole("button", { name: "Jump to end of steps" }), { detail: 1 });
+      flushFrames(900);
+      flushFrames(960);
+      const interruptedTop = scroller.scrollTop;
+      fireEvent.wheel(scroller, { deltaY: -40 });
+      flushFrames(1500);
+      expect(scroller.scrollTop).toBe(interruptedTop);
+      expect(group.hasAttribute("data-skipping")).toBe(false);
+      expect(footer.classList.contains("landed")).toBe(false);
+
+      // Near-tail skip clamps cleanly to maxScroll (putting BottomCollapse right above composer)
+      // with zero artificial tail slack, and reduced motion lands immediately with keyboard focus.
       reduced = true;
-      fireEvent.click(skip, { detail: 0 });
-      expect(scrollTo).toHaveBeenLastCalledWith({ top: 1078, behavior: "instant" });
+      scroller.scrollTop = 200;
+      footerDocTop = 1972;
+      contentHeight = 2000; // maxScroll = 1500; rawTarget = 1972 + 28 - 500 + 28 = 1528 -> clamped 1500
+      fireEvent.scroll(scroller);
+      flushFrames(1600);
+      fireEvent.click(getByRole("button", { name: "Jump to end of steps" }), { detail: 0 });
+      expect(scroller.scrollTop).toBe(1500);
+      expect(hasTranscriptTailSlack(scroller)).toBe(false);
       expect(footer.classList.contains("landed")).toBe(false);
       expect(document.activeElement).toBe(footer.querySelector("button"));
-
-      // Commit a reserved near-tail landing before resize can restore the old anchor.
-      reduced = false;
-      mockRect(footer, 1400, 1428);
-      fireEvent.click(skip, { detail: 1 });
-      expect(scrollTo).toHaveBeenLastCalledWith({ top: 1578, behavior: "instant" });
-      expect(hasTranscriptTailSlack(scroller)).toBe(true);
-      expect(onPin).toHaveBeenCalledTimes(1);
-      expect(scrollFollowsTail(false, 1578, 200, 0, isAtBottom(scroller, 1), true)).toBe(false);
 
       // Existing BottomCollapse closes the group and restores focus to .trace-header-toggle.
       fireEvent.click(footer.querySelector<HTMLButtonElement>("button")!);

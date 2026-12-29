@@ -67,6 +67,44 @@ export function summarizeLastPreview(
   return undefined;
 }
 
+export function summarizeLastExchange(
+  messages: readonly WireMessage[],
+  agentId?: string | null,
+): { prompt?: string; reply?: string } {
+  let replyIndex = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m.kind === "agent" && (!agentId || m.agentId === agentId)) {
+      replyIndex = i;
+      break;
+    }
+  }
+  if (replyIndex >= 0) {
+    const replyMsg = messages[replyIndex];
+    const reply = messagePreview(replyMsg);
+    const prompt = findTurnPromptPreview(messages, replyIndex, replyMsg.replyTo);
+    // If a newer user turn sits after the last agent reply, prefer it as the latest prompt.
+    let newerPrompt: string | undefined;
+    for (let i = messages.length - 1; i > replyIndex; i--) {
+      if (messages[i].kind === "user") {
+        newerPrompt = messagePreview(messages[i]);
+        if (newerPrompt) break;
+      }
+    }
+    return {
+      ...(newerPrompt || prompt ? { prompt: newerPrompt ?? prompt } : {}),
+      ...(reply ? { reply } : {}),
+    };
+  }
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].kind === "user") {
+      const prompt = messagePreview(messages[i]);
+      if (prompt) return { prompt };
+    }
+  }
+  return {};
+}
+
 function findTurnPromptPreview(
   messages: readonly WireMessage[],
   replyIndex: number,

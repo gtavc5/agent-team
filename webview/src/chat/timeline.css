@@ -65,9 +65,16 @@
 .step-group:not(.open) > .step-rail-col {
   overflow: clip;
 }
-.step-rail-col:has(.step-rail-skip:hover, .step-rail-skip:focus-visible)::before {
+.step-rail-col:has(.step-rail-skip:hover, .step-rail-skip:focus-visible)::before,
+.step-group[data-skipping] > .step-rail-col::before {
   width: 2.5px;
   background: var(--accent);
+}
+.step-group[data-skipping] > .chat-fold-body .events-list > .event {
+  content-visibility: visible;
+}
+.messages[data-skipping] {
+  overflow-anchor: none;
 }
 .step-rail-skip {
   position: sticky;
@@ -95,9 +102,17 @@
     opacity: 0;
     transform: translateY(-2px) scale(0.92);
   }
+  &::after {
+    content: "";
+    position: absolute;
+    inset: -6px -5px -6px -8px;
+  }
   &:hover {
     border-color: var(--accent);
     color: var(--accent);
+  }
+  &:active {
+    transform: translateY(0) scale(var(--press-scale));
   }
   & .icon {
     width: 13px;
@@ -154,9 +169,12 @@
   margin-top: 6px;
   border-top: 1px solid var(--border);
   border-radius: 0 0 var(--radius-sm) var(--radius-sm);
-  transition: background-color var(--motion-std) var(--ease-out);
+  transition:
+    background-color var(--motion-std) var(--ease-out),
+    border-top-color var(--motion-std) var(--ease-out);
   &.landed {
     background: var(--accent-soft);
+    border-top-color: color-mix(in srgb, var(--accent) 45%, var(--border));
   }
 }
 .trace-collapse {
@@ -911,11 +929,6 @@
 }
 
 @media (max-width: 768px), (max-height: 500px), (pointer: coarse) {
-  .step-rail-skip::after {
-    content: "";
-    position: absolute;
-    inset: -6px -4px -6px -8px;
-  }
   .trace-collapse {
     min-height: 44px;
     padding: 8px 12px;

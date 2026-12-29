@@ -225,6 +225,7 @@ export class TranscriptReader {
   }
 
   private pinOffset(el: HTMLElement, following: boolean) {
+    if (el.scrollTop !== this.lastTop) this.echoTop = el.scrollTop;
     this.lastTop = el.scrollTop;
     this.savePosition(following);
     this.setState({ following, latestTailAhead: this.latestTailAheadNow() });
@@ -793,16 +794,17 @@ export class TranscriptReader {
     const hadSlack = this.tailSlack?.active ?? false;
     const wasFollowing = this.state.following;
     if (upward) this.tailSlack?.trim(el.scrollTop);
-    const nextFollowing = this.ctx.activeWs?.hasNewer
-      ? false
-      : scrollFollowsTail(
-          wasFollowing,
-          el.scrollTop,
-          this.lastTop,
-          el.scrollHeight - el.scrollTop - el.clientHeight,
-          isAtBottom(el, 1),
-          hadSlack,
-        );
+    const nextFollowing =
+      this.ctx.activeWs?.hasNewer || (this.tailSlack?.pending && !wasFollowing)
+        ? false
+        : scrollFollowsTail(
+            wasFollowing,
+            el.scrollTop,
+            this.lastTop,
+            el.scrollHeight - el.scrollTop - el.clientHeight,
+            isAtBottom(el, 1),
+            hadSlack,
+          );
     this.lastTop = el.scrollTop;
     // Commit the visible window before reading an anchor from a spacer.
     const shifted = this.win.track(el, this.ctx.activeWs?.id, this.messages, nextFollowing, true);

@@ -1,8 +1,15 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { summarizeLastPreview, summarizeTurnProgress } from "../../../shared/peek-summary";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import {
+  summarizeLastExchange,
+  summarizeLastPreview,
+  summarizeTurnProgress,
+} from "../../../shared/peek-summary";
 import type { AgentTurnProgress } from "../../../shared/workspace-types";
 import { clipAsidePreview, type AgentInfo, type Workspace } from "../domain/client";
 import { useConnectionStatus, useServerClient, useServerSelector } from "../state/serverContext";
+import { Icon } from "../ui/Icon";
+import { useManagedPopover } from "../ui/selectionOverlay";
 import { visibleAsideReplies } from "../viewport/jumpLatest";
 import { agentState, isAgentWorking } from "../workspace/agents";
 import { AgentAvatar } from "../workspace/avatar";
@@ -22,18 +29,44 @@ function isSubagentToolName(name: string | undefined): boolean {
   return !!name && SUBAGENT_TOOL_NAMES.has(name.toLowerCase());
 }
 
+export type PortraitRing = "error" | "warn" | "working" | "subagent" | "unread" | "idle";
+
+const RING_RANK: Record<PortraitRing, number> = {
+  error: 5,
+  warn: 4,
+  working: 3,
+  subagent: 2,
+  unread: 1,
+  idle: 0,
+};
+
 export interface ActiveAdvisor {
   agent: AgentInfo;
   asideId: string;
+  status?: "working" | "retrying" | "failed" | "unread" | "queued";
+  activityAt?: number;
+}
+
+export function hasBusyAside(advisors?: readonly ActiveAdvisor[]): boolean {
+  return !!advisors?.some(
+    (a) =>
+      a.status === undefined ||
+      a.status === "working" ||
+      a.status === "retrying" ||
+      a.status === "queued",
+  );
 }
 
 interface RowDetail {
   session: Workspace;
   agent: AgentInfo;
+  ring: PortraitRing;
   working: boolean;
   waiting: boolean;
   unreadCount: number;
   failed: boolean;
+  missedLabel?: string;
+  activityAt: number;
   // Non-redundant session/role label shown only when multiple sessions are aggregated.
   context?: string;
   advisor?: ActiveAdvisor;
@@ -42,18 +75,19 @@ interface RowDetail {
 interface Portrait {
   sessionId: string;
   agent: AgentInfo;
+  ring: PortraitRing;
   working: boolean;
-  unread: boolean;
-  failed: boolean;
+  activityAt: number;
   details: RowDetail[];
 }
 
 export type Peek = (id: string, aside?: { id: string; agentId: string }) => void;
 
-function liveStatusText(agent: AgentInfo): string | undefined {
+function liveStatusText(agent: AgentInfo, missedLabel?: string): string | undefined {
   if (agent.retryLabel) return agent.retryLabel;
   if (agent.networkWaiting) return "Waiting for network";
   if (agent.compacting) return "Compacting…";
+  if (missedLabel) return missedLabel;
   if (agent.activity && agent.activity.toLowerCase() !== "working") return agent.activity;
   return undefined;
 }
@@ -92,14 +126,16 @@ function ProgressLine({
   agent,
   working,
   waiting,
+  missedLabel,
   progress,
 }: {
   agent: AgentInfo;
   working: boolean;
   waiting: boolean;
+  missedLabel?: string;
   progress: AgentTurnProgress | undefined;
 }) {
-  const override = liveStatusText(agent);
+  const override = liveStatusText(agent, missedLabel);
   if (override) {
     return (
       <span className="activity-progress">
@@ -175,29 +211,63 @@ function ProgressLine({
     );
   }
 
-  if (waiting) return null;
+  if (waiting) {
+    return (
+      <span className="activity-progress">
+        <span className="activity-phase">Waiting on background work…</span>
+      </span>
+    );
+  }
   return null;
 }
 
 const PEEK_TAIL_LOAD_BUDGET = 8;
+const PEEK_DEFAULT_ROWS = 3;
 
-function needsPeekTailLoad(
-  session: Workspace,
-  agent: AgentInfo,
-  working: boolean,
-  unreadCount: number,
-  epoch: number,
-  advisor?: ActiveAdvisor,
-): boolean {
+function needsPeekTailLoad(session: Workspace, epoch: number, advisor?: ActiveAdvisor): boolean {
   if (advisor || session.hasNewer) return false;
-  if (!working && unreadCount <= 0) return false;
   if (session.messagesLoaded && session.messagesEpoch === epoch) return false;
-  return !session.lastPreview || (working && !agent.turnProgress);
+  return true;
 }
 
-function ActivityRows({ rows, onPeek }: { rows: Portrait[]; onPeek: Peek }) {
+function stateBadge(detail: RowDetail): { label: string; className: string } | null {
+  switch (detail.ring) {
+    case "error":
+      return { label: "Failed", className: "activity-state is-failed" };
+    case "warn":
+      return {
+        label: detail.missedLabel ? "Missed" : "Retrying",
+        className: "activity-state is-warn",
+      };
+    case "working":
+      return null;
+    case "subagent":
+      return {
+        label: detail.advisor ? "Running" : "Waiting",
+        className: "activity-state is-subagent",
+      };
+    case "unread":
+      return {
+        label: detail.unreadCount > 1 ? `${detail.unreadCount} new` : "Unread",
+        className: "activity-state is-unread",
+      };
+    default:
+      return { label: "Idle", className: "activity-state" };
+  }
+}
+
+export function ActivityRows({
+  rows,
+  onPeek,
+  onClose,
+}: {
+  rows: Portrait[];
+  onPeek: Peek;
+  onClose?: () => void;
+}) {
   // Snapshot visibility on opening so scrolling doesn't move targets under the pointer.
   const [visible, setVisible] = useState(new Set<string>());
+  const [expanded, setExpanded] = useState(false);
   useLayoutEffect(() => {
     setVisible(visibleAsideReplies());
   }, []);
@@ -208,20 +278,34 @@ function ActivityRows({ rows, onPeek }: { rows: Portrait[]; onPeek: Peek }) {
   // Bound tail fetches to at most PEEK_TAIL_LOAD_BUDGET unique sessions per popover opening.
   const requestedIds = useRef(new Set<string>());
 
+  // Cap by visible destination entries (not portrait groups) so merged Asides
+  // of the same model never blow past the 3-entry budget on mobile or desktop.
+  const totalEntries = rows.reduce((sum, row) => sum + row.details.length, 0);
+  const displayedRows: Portrait[] = [];
+  if (expanded || totalEntries <= PEEK_DEFAULT_ROWS) {
+    displayedRows.push(...rows);
+  } else {
+    let remaining = PEEK_DEFAULT_ROWS;
+    for (const row of rows) {
+      if (remaining <= 0) break;
+      if (row.details.length <= remaining) {
+        displayedRows.push(row);
+        remaining -= row.details.length;
+      } else {
+        displayedRows.push({ ...row, details: row.details.slice(0, remaining) });
+        remaining = 0;
+      }
+    }
+  }
+  const hiddenCount = expanded ? 0 : Math.max(0, totalEntries - PEEK_DEFAULT_ROWS);
+
   const eligibleIds: string[] = [];
   const eligibleSet = new Set<string>();
-  for (const row of rows) {
+  for (const row of displayedRows) {
     for (const detail of row.details) {
       if (
         !eligibleSet.has(detail.session.id) &&
-        needsPeekTailLoad(
-          detail.session,
-          detail.agent,
-          detail.working,
-          detail.unreadCount,
-          epoch,
-          detail.advisor,
-        )
+        needsPeekTailLoad(detail.session, epoch, detail.advisor)
       ) {
         eligibleSet.add(detail.session.id);
         eligibleIds.push(detail.session.id);
@@ -251,150 +335,180 @@ function ActivityRows({ rows, onPeek }: { rows: Portrait[]; onPeek: Peek }) {
     }
   }, [client, connected, epoch, requestKey]);
 
-  return rows.map(({ sessionId, agent: portraitAgent, working: portraitWorking, details }) => (
-    <div key={sessionId + "/" + portraitAgent.id} className="activity-agent">
-      {details.map(
-        ({ session, agent, working, waiting, unreadCount, failed, context, advisor }, i) => {
-          const aside = advisor && asides.find((a) => a.id === advisor.asideId);
-          const turn =
-            aside?.messagesEpoch === epoch
-              ? aside.messages.find(
-                  (m) => m.agentId === advisor?.agent.id && m.status === "streaming",
+  return (
+    <>
+      {displayedRows.map(({ sessionId, agent: portraitAgent, details }) => (
+        <div key={sessionId + "/" + portraitAgent.id} className="activity-agent">
+          {details.map((detail, i) => {
+            const { session, agent, ring, working, waiting, missedLabel, context, advisor } =
+              detail;
+            const aside = advisor && asides.find((a) => a.id === advisor.asideId);
+            const targetSession = advisor ? aside : session;
+            const targetAgent = advisor ? advisor.agent : agent;
+            const turn =
+              aside?.messagesEpoch === epoch
+                ? aside.messages.find(
+                    (m) => m.agentId === advisor?.agent.id && m.status === "streaming",
+                  )
+                : undefined;
+            const inView = turn && visible.has(turn.id);
+            const progress = resolveTurnProgress(
+              targetSession,
+              targetAgent,
+              working,
+              waiting,
+              epoch,
+            );
+
+            const exchange = hasCurrentTailMessages(targetSession, epoch)
+              ? summarizeLastExchange(
+                  targetSession!.messages,
+                  targetSession!.agents.length > 1 ? targetAgent.id : undefined,
                 )
               : undefined;
-          const inView = turn && visible.has(turn.id);
-          const progress = resolveTurnProgress(
-            advisor ? aside : session,
-            advisor ? advisor.agent : agent,
-            working,
-            waiting,
-            epoch,
-          );
 
-          const freshLocalPreview = hasCurrentTailMessages(session, epoch)
-            ? summarizeLastPreview(
-                session.messages,
-                session.agents.length > 1 ? agent.id : undefined,
-              )
-            : undefined;
-
-          let preview: string | undefined;
-          if (advisor) {
-            // A summary may still describe a completed turn. Use only the live reply, prompt, or anchor.
-            const prompt =
-              turn?.replyTo &&
-              aside?.messages.find((m) => m.id === turn.replyTo && m.kind === "user");
-            const rawTopic =
-              !inView &&
-              (progress?.preview || (prompt && prompt.content) || aside?.aside?.anchor.content);
-            const clipped = rawTopic ? clipAsidePreview(rawTopic, 120) : undefined;
-            const key = aside && clipped ? aside.id + "/" + clipped : undefined;
-            if (key && !seen.has(key)) {
-              seen.add(key);
-              preview = clipped;
-            }
-          } else if (working) {
-            preview = progress?.preview || freshLocalPreview || session.lastPreview;
-          } else {
-            preview = freshLocalPreview || session.lastPreview;
-          }
-
-          const isUnread = !working && !advisor && unreadCount > 0;
-          const loadingPreview = connected && !preview && pendingLoadIds.has(session.id);
-          const showFallbackModel = !working && !waiting && !preview && !advisor && !loadingPreview;
-          const stateTag = working
-            ? null
-            : isUnread
-              ? failed
-                ? "Failed"
-                : unreadCount > 1
-                  ? `${unreadCount} new`
-                  : "Unread"
-              : waiting
-                ? "Waiting"
-                : "Idle";
-          const stateClass = isUnread
-            ? failed
-              ? "activity-state is-failed"
-              : "activity-state is-unread"
-            : "activity-state";
-
-          return (
-            <button
-              type="button"
-              key={advisor?.asideId ?? i}
-              className={isUnread ? (failed ? "is-unread is-failed" : "is-unread") : undefined}
-              onClick={(e) => {
-                e.currentTarget.closest("section")?.hidePopover();
-                onPeek(sessionId, advisor && { id: advisor.asideId, agentId: advisor.agent.id });
-              }}
-            >
-              {i === 0 && <AgentAvatar agent={portraitAgent} size={24} inline />}
-              <span className="activity-body">
-                <span className="activity-head">
-                  <span className="activity-title">
-                    {i === 0 ? (
-                      <strong className="clip">{portraitAgent.name}</strong>
-                    ) : (
-                      <span className="sr-only">{portraitAgent.name}</span>
-                    )}
-                    {advisor && (
-                      <>
-                        {" "}
-                        <span className="activity-badge">Aside</span>
-                      </>
-                    )}
-                    {context && (
-                      <>
-                        {" "}
-                        <span className="activity-context clip">{context}</span>
-                      </>
-                    )}
-                  </span>
-                  {portraitWorking && i === 0 ? (
-                    <span className="task-status running" aria-label="Working" role="img" />
-                  ) : (
-                    stateTag && (
-                      <>
-                        {" "}
-                        <span className={stateClass}>{stateTag}</span>
-                      </>
+            let promptPreview: string | undefined;
+            let replyPreviewText: string | undefined;
+            if (advisor) {
+              const promptMsg =
+                turn?.replyTo &&
+                aside?.messages.find((m) => m.id === turn.replyTo && m.kind === "user");
+              const rawPrompt =
+                exchange?.prompt ||
+                (promptMsg && promptMsg.content) ||
+                aside?.aside?.anchor.content;
+              promptPreview = rawPrompt ? clipAsidePreview(rawPrompt, 100) : undefined;
+              const rawReply = !inView && (progress?.preview || exchange?.reply);
+              const clipped = rawReply ? clipAsidePreview(rawReply, 140) : undefined;
+              const key = aside && clipped ? aside.id + "/" + clipped : undefined;
+              if (key && !seen.has(key)) {
+                seen.add(key);
+                replyPreviewText = clipped;
+              }
+            } else {
+              promptPreview = exchange?.prompt ? clipAsidePreview(exchange.prompt, 100) : undefined;
+              const freshLocalPreview =
+                exchange?.reply ||
+                (hasCurrentTailMessages(session, epoch)
+                  ? summarizeLastPreview(
+                      session.messages,
+                      session.agents.length > 1 ? agent.id : undefined,
                     )
-                  )}
-                </span>{" "}
-                <ProgressLine
-                  agent={advisor ? advisor.agent : agent}
-                  working={working}
-                  waiting={waiting}
-                  progress={progress}
-                />
-                {preview && (
-                  <>
-                    {" "}
-                    <span className={isUnread ? "activity-topic is-unread" : "activity-topic"}>
-                      {preview}
+                  : undefined);
+              replyPreviewText = working
+                ? progress?.preview || freshLocalPreview || session.lastPreview
+                : freshLocalPreview || session.lastPreview;
+              if (replyPreviewText && promptPreview && replyPreviewText === promptPreview) {
+                replyPreviewText = undefined;
+              }
+            }
+
+            const isHighlighted = ring === "unread" || ring === "error" || ring === "warn";
+            const loadingPreview =
+              connected && !replyPreviewText && !promptPreview && pendingLoadIds.has(session.id);
+            const showFallbackModel =
+              !working &&
+              !waiting &&
+              !replyPreviewText &&
+              !promptPreview &&
+              !advisor &&
+              !loadingPreview;
+            const badge = stateBadge(detail);
+            const rowClass =
+              ring === "error"
+                ? "is-unread is-failed"
+                : ring === "warn"
+                  ? "is-unread is-warn"
+                  : ring === "unread"
+                    ? "is-unread"
+                    : undefined;
+
+            return (
+              <button
+                type="button"
+                key={advisor?.asideId ?? i}
+                className={rowClass}
+                onClick={(e) => {
+                  e.currentTarget.closest("section")?.hidePopover?.();
+                  onClose?.();
+                  onPeek(sessionId, advisor && { id: advisor.asideId, agentId: advisor.agent.id });
+                }}
+              >
+                {i === 0 && <AgentAvatar agent={portraitAgent} size={24} inline />}
+                <span className="activity-body">
+                  <span className="activity-head">
+                    <span className="activity-title">
+                      {i === 0 ? (
+                        <strong className="clip">{portraitAgent.name}</strong>
+                      ) : (
+                        <span className="sr-only">{portraitAgent.name}</span>
+                      )}
+                      {advisor && (
+                        <>
+                          {" "}
+                          <span className="activity-badge">Aside</span>
+                        </>
+                      )}
+                      {context && (
+                        <>
+                          {" "}
+                          <span className="activity-context clip">{context}</span>
+                        </>
+                      )}
                     </span>
-                  </>
-                )}
-                {loadingPreview && !working && (
-                  <>
-                    {" "}
-                    <span className="activity-phase">Loading…</span>
-                  </>
-                )}
-                {showFallbackModel && (
-                  <>
-                    {" "}
+                    {ring === "working" && i === 0 ? (
+                      <span className="task-status running" aria-label="Working" role="img" />
+                    ) : (
+                      badge && (
+                        <>
+                          {" "}
+                          <span className={badge.className}>{badge.label}</span>
+                        </>
+                      )
+                    )}
+                  </span>{" "}
+                  <ProgressLine
+                    agent={targetAgent}
+                    working={working}
+                    waiting={waiting}
+                    missedLabel={missedLabel}
+                    progress={progress}
+                  />
+                  {promptPreview && (
+                    <span className="activity-prompt">
+                      <span className="activity-prompt-label">You</span>
+                      <span className="activity-prompt-text">{promptPreview}</span>
+                    </span>
+                  )}
+                  {replyPreviewText && (
+                    <span className={isHighlighted ? "activity-topic is-unread" : "activity-topic"}>
+                      {replyPreviewText}
+                    </span>
+                  )}
+                  {loadingPreview && !working && <span className="activity-phase">Loading…</span>}
+                  {showFallbackModel && (
                     <span className="activity-model">{shortModel(agent.model)}</span>
-                  </>
-                )}
-              </span>
-            </button>
-          );
-        },
+                  )}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      ))}
+      {hiddenCount > 0 && (
+        <button
+          type="button"
+          className="activity-more-rows"
+          onClick={(e) => {
+            e.stopPropagation();
+            setExpanded(true);
+          }}
+        >
+          Show {hiddenCount} more
+        </button>
       )}
-    </div>
-  ));
+    </>
+  );
 }
 
 function lastResponder(ws: Workspace, fallback: AgentInfo | undefined): AgentInfo | undefined {
@@ -410,28 +524,21 @@ function lastResponder(ws: Workspace, fallback: AgentInfo | undefined): AgentInf
   return fallback;
 }
 
-export function AgentStack({
-  label,
-  activeWsId,
-  onPeek,
-  sessions,
-  mode,
-  sidebarOpen,
-  asideActivity,
-}: {
-  label: string;
+export interface BuildRowsOptions {
   activeWsId: string | null;
-  onPeek: Peek;
-  sessions: Workspace[];
   mode: "lead" | "worker" | "project" | "chat";
-  sidebarOpen: boolean;
   asideActivity?: ReadonlyMap<string, ActiveAdvisor[]>;
-}) {
+  activeFailureSources?: ReadonlySet<string>;
+  includeIdle?: boolean;
+}
+
+export function buildPortraitRows(sessions: Workspace[], opts: BuildRowsOptions): Portrait[] {
+  const { activeWsId, mode, asideActivity, activeFailureSources, includeIdle = false } = opts;
   const rows: Portrait[] = [];
   const collapsed = mode === "project";
+
   // A shared portrait may have multiple destinations. Only merge activities within a session.
   function add(sessionId: string, agent: AgentInfo, detail: RowDetail) {
-    const isUnread = !detail.working && !detail.advisor && detail.unreadCount > 0;
     const existing =
       (collapsed || detail.advisor) &&
       rows.find(
@@ -442,20 +549,20 @@ export function AgentStack({
           (collapsed || sameLogicalModel(member.model, agent.model)),
       );
     if (existing) {
-      if (detail.advisor && !existing.working && agentState(existing.agent) === "idle") {
+      if (detail.advisor && existing.ring === "idle") {
         existing.details = [];
       }
+      if (RING_RANK[detail.ring] > RING_RANK[existing.ring]) existing.ring = detail.ring;
       existing.working ||= detail.working;
-      existing.unread ||= isUnread;
-      existing.failed ||= isUnread && detail.failed;
+      existing.activityAt = Math.max(existing.activityAt, detail.activityAt);
       existing.details.push(detail);
     } else {
       rows.push({
         sessionId,
         agent,
+        ring: detail.ring,
         working: detail.working,
-        unread: isUnread,
-        failed: isUnread && detail.failed,
+        activityAt: detail.activityAt,
         details: [detail],
       });
     }
@@ -466,17 +573,33 @@ export function AgentStack({
       ws.projectLink?.role === "lead" && (ws.agents.find((a) => a.isDefault) ?? ws.agents[0]);
     const agents = lead ? [lead, ...ws.agents.filter((a) => a !== lead)] : ws.agents;
     const unreadCount = ws.id === activeWsId ? 0 : (ws.unread ?? 0);
-    const failed = ws.lastResult === "failed";
+    const missed = ws.schedules?.filter((s) => s.status === "missed") ?? [];
+    const baseAt = ws.lastMessageAt ?? ws.createdAt;
+    const hasFailure =
+      !!ws.hasTerminalFailure && (activeFailureSources ? activeFailureSources.has(ws.id) : true);
     const defaultAgent = lead || (ws.agents.find((a) => a.isDefault) ?? ws.agents[0]);
-    const responder = unreadCount > 0 ? lastResponder(ws, defaultAgent) : undefined;
+    const responder =
+      unreadCount > 0 || hasFailure || includeIdle ? lastResponder(ws, defaultAgent) : undefined;
+
     for (const agent of agents) {
+      const retrying = !!agent.retryLabel || !!agent.networkWaiting;
       const working = isAgentWorking(agent);
       const waiting = !working && agentState(agent) === "waiting";
-      const showForUnread = unreadCount > 0 && agent === responder;
-      if (!working && mode !== "chat" && !(mode === "lead" && agent === lead) && !showForUnread)
-        continue;
-      // Avoid repeating "Lead" next to an agent already named "Lead", or repeating
-      // the session title already shown in the popover header.
+      const missedSchedule = missed.find((s) =>
+        s.agentId ? s.agentId === agent.id : agent === defaultAgent,
+      );
+      const failedForAgent = hasFailure && agent === responder;
+      const unreadForAgent = unreadCount > 0 && agent === responder;
+
+      let ring: PortraitRing = "idle";
+      if (failedForAgent) ring = "error";
+      else if (retrying || missedSchedule) ring = "warn";
+      else if (working) ring = "working";
+      else if (waiting) ring = "subagent";
+      else if (unreadForAgent) ring = "unread";
+
+      if (ring === "idle" && !(includeIdle && agent === responder)) continue;
+
       const context = collapsed
         ? agent === lead
           ? agent.name.toLowerCase() === "lead"
@@ -489,50 +612,105 @@ export function AgentStack({
       add(ws.id, agent, {
         session: ws,
         agent,
-        working,
+        ring,
+        working: ring === "working" || (ring === "warn" && working),
         waiting,
-        unreadCount: showForUnread ? unreadCount : 0,
-        failed: showForUnread && failed,
+        unreadCount: unreadForAgent ? unreadCount : 0,
+        failed: failedForAgent,
+        missedLabel: missedSchedule ? `Missed: ${missedSchedule.text}` : undefined,
+        activityAt: agent.lastStreamAt ?? baseAt,
         context,
       });
     }
   }
 
   for (const ws of sessions) {
+    const baseAt = ws.lastMessageAt ?? ws.createdAt;
     for (const advisor of asideActivity?.get(ws.id) ?? []) {
+      const status = advisor.status ?? "working";
+      if (status === "queued") continue;
+      if (status === "failed" && activeFailureSources && !activeFailureSources.has(advisor.asideId))
+        continue;
+      const at = advisor.activityAt ?? baseAt;
+      const ring: PortraitRing =
+        status === "failed"
+          ? "error"
+          : status === "retrying"
+            ? "warn"
+            : status === "working"
+              ? "subagent"
+              : "unread";
       const context = collapsed ? ws.name : undefined;
       add(ws.id, advisor.agent, {
         session: ws,
         agent: advisor.agent,
-        working: true,
+        ring,
+        working: status === "working" || status === "retrying",
         waiting: false,
-        unreadCount: 0,
-        failed: false,
+        unreadCount: status === "unread" ? 1 : 0,
+        failed: status === "failed",
+        activityAt: at,
         context,
         advisor,
       });
     }
   }
 
-  if (!rows.length) return null;
-  const rank = (p: Portrait) => (p.working ? 2 : p.unread ? 1 : 0);
-  const orderedRows = collapsed ? [...rows].sort((a, b) => rank(b) - rank(a)) : rows;
+  return rows.sort((a, b) => RING_RANK[b.ring] - RING_RANK[a.ring] || b.activityAt - a.activityAt);
+}
+
+export function hasActivePortraits(sessions: Workspace[], opts: BuildRowsOptions): boolean {
+  return buildPortraitRows(sessions, { ...opts, includeIdle: false }).length > 0;
+}
+
+const RING_CLASS: Record<PortraitRing, string | undefined> = {
+  error: "ring-error",
+  warn: "ring-warn",
+  working: "ring-working",
+  subagent: "ring-subagent",
+  unread: "ring-unread",
+  idle: undefined,
+};
+
+export function AgentStack({
+  label,
+  activeWsId,
+  onPeek,
+  sessions,
+  mode,
+  sidebarOpen,
+  asideActivity,
+  activeFailureSources,
+}: {
+  label: string;
+  activeWsId: string | null;
+  onPeek: Peek;
+  sessions: Workspace[];
+  mode: "lead" | "worker" | "project" | "chat";
+  sidebarOpen: boolean;
+  asideActivity?: ReadonlyMap<string, ActiveAdvisor[]>;
+  activeFailureSources?: ReadonlySet<string>;
+}) {
+  const activeRows = buildPortraitRows(sessions, {
+    activeWsId,
+    mode,
+    asideActivity,
+    activeFailureSources,
+    includeIdle: false,
+  });
+  if (!activeRows.length) return null;
+
+  const collapsed = mode === "project";
   const portraits = collapsed
-    ? orderedRows.filter(
+    ? activeRows.filter(
         ({ agent }, i) =>
-          orderedRows.findIndex(
+          activeRows.findIndex(
             ({ agent: a }) => a.name === agent.name && a.avatar === agent.avatar,
           ) === i,
       )
-    : orderedRows;
-  // Keep the full roster in chat order in the popover. Prioritize working/unread
-  // agents only when a chat would otherwise hide them behind the count.
-  const limit = 3;
-  const ranked =
-    mode === "chat" && portraits.length > limit
-      ? [...portraits].sort((a, b) => rank(b) - rank(a))
-      : portraits;
-  const visible = collapsed || mode === "chat" ? ranked.slice(0, limit) : ranked;
+    : activeRows;
+  // Always show the latest 3 active/highest-severity portraits on the row.
+  const visible = portraits.slice(0, 3);
 
   return (
     <span className="agent-stack" onClick={(e) => e.stopPropagation()}>
@@ -545,13 +723,8 @@ export function AgentStack({
         className="activity-popover"
         triggerContent={
           <>
-            {visible.map(({ agent, working, unread, failed }) => (
-              <span
-                key={agent.id}
-                className={
-                  working ? "working" : unread ? (failed ? "unread failed" : "unread") : undefined
-                }
-              >
+            {visible.map(({ agent, ring }) => (
+              <span key={agent.id} className={RING_CLASS[ring]}>
                 <AgentAvatar agent={agent} size={18} inline />
               </span>
             ))}
@@ -561,8 +734,160 @@ export function AgentStack({
           </>
         }
       >
-        {(open) => open && <ActivityRows rows={orderedRows} onPeek={onPeek} />}
+        {(open) => open && <ActivityRows rows={activeRows} onPeek={onPeek} />}
       </SidebarPopover>
     </span>
+  );
+}
+
+// Quiet desktop eye button for rows that currently have no avatar stack
+// (idle & read sessions), exposing the exact same Peek popover on hover/click.
+export function RowPeekButton({
+  label,
+  sessions,
+  activeWsId,
+  mode,
+  sidebarOpen,
+  asideActivity,
+  activeFailureSources,
+  onPeek,
+}: {
+  label: string;
+  sessions: Workspace[];
+  activeWsId: string | null;
+  mode: "lead" | "worker" | "project" | "chat";
+  sidebarOpen: boolean;
+  asideActivity?: ReadonlyMap<string, ActiveAdvisor[]>;
+  activeFailureSources?: ReadonlySet<string>;
+  onPeek: Peek;
+}) {
+  return (
+    <span className="row-peek-host" onClick={(e) => e.stopPropagation()}>
+      <SidebarPopover
+        label={`Peek ${label}`}
+        heading={label}
+        icon="eye"
+        sidebarOpen={sidebarOpen}
+        hoverPreview
+        triggerClass="row-peek-trigger"
+        className="activity-popover"
+      >
+        {(open) =>
+          open && (
+            <ActivityRows
+              rows={buildPortraitRows(sessions, {
+                activeWsId,
+                mode,
+                asideActivity,
+                activeFailureSources,
+                includeIdle: true,
+              })}
+              onPeek={onPeek}
+            />
+          )
+        }
+      </SidebarPopover>
+    </span>
+  );
+}
+
+// Controlled bottom Peek sheet used by mobile long-press on any sidebar row.
+// Resolves session IDs against the live store so on-demand tail loads and status
+// updates populate immediately while the sheet is open.
+export function MobilePeekSheet({
+  target,
+  workspaces,
+  activeWsId,
+  asideActivity,
+  activeFailureSources,
+  sidebarOpen,
+  onPeek,
+  onClose,
+}: {
+  target: {
+    label: string;
+    sessionIds: string[];
+    mode: "lead" | "worker" | "project" | "chat";
+  } | null;
+  workspaces: Workspace[];
+  activeWsId: string | null;
+  asideActivity?: ReadonlyMap<string, ActiveAdvisor[]>;
+  activeFailureSources?: ReadonlySet<string>;
+  sidebarOpen: boolean;
+  onPeek: Peek;
+  onClose: () => void;
+}) {
+  const id = useId();
+  const panel = useRef<HTMLElement>(null);
+  const trigger = useRef<HTMLElement>(null);
+  const syncManagedPopover = useManagedPopover(panel, trigger, {
+    restoreFocusOnEscape: false,
+    onDismiss: onClose,
+  });
+
+  useLayoutEffect(() => {
+    const el = panel.current;
+    if (!target) {
+      syncManagedPopover(false);
+      return;
+    }
+    if (el && typeof el.showPopover === "function") {
+      try {
+        if (!el.matches(":popover-open")) el.showPopover();
+      } catch {}
+    }
+    syncManagedPopover(true);
+  }, [target, syncManagedPopover]);
+
+  useEffect(() => {
+    if (!sidebarOpen && target) onClose();
+  }, [sidebarOpen, target, onClose]);
+
+  if (!target) return null;
+  const liveById = new Map(workspaces.map((w) => [w.id, w]));
+  const liveSessions = target.sessionIds
+    .map((wsId) => liveById.get(wsId))
+    .filter((w): w is Workspace => !!w && w.archivedAt == null);
+  const rows = buildPortraitRows(liveSessions, {
+    activeWsId,
+    mode: target.mode,
+    asideActivity,
+    activeFailureSources,
+    includeIdle: true,
+  });
+
+  return createPortal(
+    <section
+      id={id}
+      ref={panel}
+      className="activity-popover mobile-peek-sheet"
+      aria-label={`Peek ${target.label}`}
+      popover="manual"
+      data-popover-surface=""
+      onClick={(e) => e.stopPropagation()}
+      onToggle={(event) => {
+        if (event.newState === "closed") {
+          syncManagedPopover(false);
+          onClose();
+        }
+      }}
+    >
+      <header>
+        <h2>{target.label}</h2>
+        <button
+          type="button"
+          aria-label={`Close peek ${target.label.toLowerCase()}`}
+          title="Close"
+          onClick={() => {
+            panel.current?.hidePopover?.();
+            onClose();
+          }}
+        >
+          <Icon name="close" />
+        </button>
+      </header>
+      <ActivityRows rows={rows} onPeek={onPeek} onClose={onClose} />
+    </section>,
+    document.body,
   );
 }

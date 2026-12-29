@@ -49,6 +49,7 @@ export const domains = {
   sidebar: [
     /\/sidebar\/|SidebarPane|\/quota\/|\/workspace\/attention\.tsx|\/palette\/CommandPalette\.tsx/,
     browser("work-attention"),
+    browser("sidebar-project-actions"),
     "webview/tests/sidebar-diagnostics.test.tsx",
     demo,
     telemetryBrowser,
@@ -70,6 +71,7 @@ export const domains = {
   usage: [/usage|session-?context/i, "service/tests/unit/session-context.test.ts"],
   reader: [
     /\/(chat|viewport|documents|media)\/|history|transcript|\/RawTextPanel\.tsx$/i,
+    browser("chat-step-skip"),
     markdownImages,
     e2e("journey-mermaid"),
     telemetryBrowser,

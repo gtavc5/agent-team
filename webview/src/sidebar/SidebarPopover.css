@@ -1,6 +1,7 @@
 :is(
   .needs-popover,
   .activity-popover,
+  .promote-popover,
   .archive-popover,
   .appearance-popover,
   .previews-popover,
@@ -68,7 +69,7 @@
     --edge: var(--space-4);
     --top: calc(var(--float-inset) + 54px + env(safe-area-inset-top));
   }
-  :is(.needs-popover, .activity-popover, .quota-popover) header {
+  :is(.needs-popover, .activity-popover, .promote-popover, .quota-popover) header {
     /* Let 44px targets use the popup inset to align their icons with the 34px controls. */
     margin: -5px -5px 0 0;
     & > button {

@@ -1,4 +1,4 @@
-import { memo, useCallback, useMemo } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Attention } from "../workspace/attention";
 import { Sidebar, type SidebarProps, UsageFallback } from "../sidebar/Sidebar";
 import {
@@ -9,7 +9,7 @@ import {
   useWorkspaces,
 } from "../state/serverContext";
 import type { ActiveAdvisor, Peek } from "../sidebar/AgentStack";
-import { isAgentWorking } from "../workspace/agents";
+import { agentState, isAgentWorking } from "../workspace/agents";
 import type { WorkspaceRef } from "../usage/UsageOverview";
 import { LazyOverlay } from "../workspace/LazyOverlay";
 
@@ -107,33 +107,90 @@ export const SidebarPane = memo(function SidebarPane({
   const sessionOrder = useServerSelector((s) => s.uiPrefs?.sessionOrder);
   const quota = useServerSelector((s) => s.quota);
   const systemStatus = useServerSelector((s) => s.systemStatus);
-  const asideActivity = useServerSelector(
-    (s) => {
-      // A queued Aside keeps its parent busy for archive purposes but has no working portrait.
-      const parents = new Map<string, ActiveAdvisor[]>();
-      for (const aside of s.asides) {
-        const id = aside.aside?.parentWorkspaceId;
-        if (!id || aside.archivedAt != null) continue;
-        const active = aside.agents
-          .filter(isAgentWorking)
-          .map((agent) => ({ agent, asideId: aside.id }));
-        if (active.length || aside.queued) parents.set(id, [...(parents.get(id) ?? []), ...active]);
+  const asides = useServerSelector((s) => s.asides);
+  // Track Asides that finish a live turn while their parent is inactive so
+  // historical persisted aside.unread counts never cause false unread avatars.
+  const prevBusyAsides = useRef(new Set<string>());
+  const [unreadAsideIds, setUnreadAsideIds] = useState<ReadonlySet<string>>(() => new Set());
+  useEffect(() => {
+    const busyNow = new Set<string>();
+    const newlyDone: string[] = [];
+    const seenOnActive: string[] = [];
+    for (const aside of asides) {
+      const parentId = aside.aside?.parentWorkspaceId;
+      if (!parentId || aside.archivedAt != null) continue;
+      const isBusy = aside.agents.some((a) => isAgentWorking(a) || agentState(a) === "waiting");
+      if (isBusy) {
+        busyNow.add(aside.id);
+      } else if (prevBusyAsides.current.has(aside.id) && parentId !== activeWsId) {
+        newlyDone.push(aside.id);
       }
-      return parents;
-    },
-    (prev, next) => {
-      if (prev.size !== next.size) return false;
-      for (const [id, agents] of next) {
-        const old = prev.get(id);
-        if (
-          old?.length !== agents.length ||
-          agents.some((a, i) => old[i].agent !== a.agent || old[i].asideId !== a.asideId)
-        )
-          return false;
+      if (parentId === activeWsId) seenOnActive.push(aside.id);
+    }
+    prevBusyAsides.current = busyNow;
+    if (newlyDone.length || seenOnActive.length) {
+      setUnreadAsideIds((old) => {
+        let changed = false;
+        const next = new Set(old);
+        for (const id of newlyDone) {
+          if (!next.has(id)) {
+            next.add(id);
+            changed = true;
+          }
+        }
+        for (const id of seenOnActive) {
+          if (next.delete(id)) changed = true;
+        }
+        return changed ? next : old;
+      });
+    }
+  }, [asides, activeWsId]);
+
+  const asideActivity = useMemo(() => {
+    const parents = new Map<string, ActiveAdvisor[]>();
+    for (const aside of asides) {
+      const id = aside.aside?.parentWorkspaceId;
+      if (!id || aside.archivedAt != null) continue;
+      const entries: ActiveAdvisor[] = [];
+      const defaultAgent = aside.agents.find((a) => a.isDefault) ?? aside.agents[0];
+      const baseAt = aside.lastMessageAt ?? aside.createdAt;
+      for (const agent of aside.agents) {
+        const retrying = !!agent.retryLabel || !!agent.networkWaiting;
+        const working = isAgentWorking(agent) || agentState(agent) === "waiting";
+        const failed = !!aside.hasTerminalFailure && agent === defaultAgent;
+        const unread = unreadAsideIds.has(aside.id) && id !== activeWsId && agent === defaultAgent;
+        if (failed) {
+          entries.push({ agent, asideId: aside.id, status: "failed", activityAt: baseAt });
+        } else if (retrying) {
+          entries.push({
+            agent,
+            asideId: aside.id,
+            status: "retrying",
+            activityAt: agent.lastStreamAt ?? baseAt,
+          });
+        } else if (working) {
+          entries.push({
+            agent,
+            asideId: aside.id,
+            status: "working",
+            activityAt: agent.lastStreamAt ?? baseAt,
+          });
+        } else if (unread) {
+          entries.push({ agent, asideId: aside.id, status: "unread", activityAt: baseAt });
+        }
       }
-      return true;
-    },
-  );
+      if (!entries.length && aside.queued && defaultAgent) {
+        entries.push({
+          agent: defaultAgent,
+          asideId: aside.id,
+          status: "queued",
+          activityAt: baseAt,
+        });
+      }
+      if (entries.length) parents.set(id, [...(parents.get(id) ?? []), ...entries]);
+    }
+    return parents;
+  }, [asides, unreadAsideIds, activeWsId]);
 
   const onArchiveProject = useCallback(
     (projectId: string) => client.archiveProject(projectId, true),

@@ -19,7 +19,7 @@ import {
   useTranscriptChoice,
 } from "./transcriptChoices";
 import { ChatFoldBody, useChatFold } from "./useChatFold";
-import { reserveTranscriptTailSlack } from "../viewport/transcriptTailSlack";
+import { pinTranscriptMotion, trackFoldMotion } from "../viewport/transcriptTailSlack";
 
 import { EventItem, hasVisibleEventBody } from "./EventItem";
 import { chipClassFor, chipLabelFor } from "./toolPresentation";
@@ -134,11 +134,13 @@ const StepBox = memo(function StepBox({
   const nested = useContext(NestedTraceContext);
   const footerRef = useRef<HTMLDivElement>(null);
   const landTimerRef = useRef<number | undefined>(undefined);
+  const cancelSkipRef = useRef<(() => void) | null>(null);
   const [isMid, setIsMid] = useState(false);
   const hasSettledBody = useMemo(() => events.some(hasVisibleEventBody), [events]);
   const hasBody = hasSettledBody || !!live?.trim();
   const open = hasBody && (toggled ?? defaultOpen);
   const close = () => {
+    cancelSkipRef.current?.();
     reset("step:");
     setToggled(false);
   };
@@ -157,7 +159,13 @@ const StepBox = memo(function StepBox({
         : null,
     [fold.mounted, events, onLoadDetails],
   );
-  useEffect(() => () => window.clearTimeout(landTimerRef.current), []);
+  useEffect(
+    () => () => {
+      cancelSkipRef.current?.();
+      window.clearTimeout(landTimerRef.current);
+    },
+    [],
+  );
   useEffect(() => {
     if (!open || nested) {
       setIsMid(false);
@@ -223,36 +231,139 @@ const StepBox = memo(function StepBox({
     const footer = footerRef.current;
     const host = footer?.closest<HTMLElement>(".messages");
     if (!footer || !host) return;
-    const hostRect = host.getBoundingClientRect();
-    const footerRect = footer.getBoundingClientRect();
-    const maxScroll = Math.max(0, host.scrollHeight - host.clientHeight);
-    const rawTarget = Math.max(0, host.scrollTop + (footerRect.top - hostRect.top) - 22);
-    // Reserve slack when landing near the bottom so the transcript reader does
-    // not treat a clamped skip as reaching the tail and re-engage follow.
-    const needsSlack = rawTarget > maxScroll - 2;
-    const slackTop = Math.max(Math.ceil(rawTarget), Math.ceil(maxScroll) + 2);
-    const reserved = needsSlack && reserveTranscriptTailSlack(host, slackTop);
-    const targetTop = reserved ? rawTarget : Math.min(rawTarget, maxScroll);
-    const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
-    if (typeof host.scrollTo === "function") {
-      // Commit a reserved landing before the new floor's ResizeObserver can
-      // restore the old reader anchor and cancel an in-flight smooth scroll.
-      host.scrollTo({ top: targetTop, behavior: reduced || reserved ? "instant" : "smooth" });
-    } else {
-      host.scrollTop = targetTop;
-    }
-    if (event.detail === 0) {
-      footer.querySelector<HTMLButtonElement>("button")?.focus({ preventScroll: true });
-    }
-    if (!reduced) {
+    cancelSkipRef.current?.();
+    const group = footer.closest<HTMLElement>(".step-group");
+    const keyboard = event.detail === 0;
+    const isReduced = () =>
+      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
+    // Land BottomCollapse cleanly at the bottom of the reading viewport—above
+    // the composer, .messages's 20px bottom fade mask, and any floating
+    // .jump-latest pill—rather than hoisting it to the top.
+    const LANDING_BOTTOM_MARGIN = 56;
+    const computeTargetTop = () => {
+      const hostRect = host.getBoundingClientRect();
+      const footerRect = footer.getBoundingClientRect();
+      const maxScroll = Math.max(0, host.scrollHeight - host.clientHeight);
+      const rawTarget =
+        host.scrollTop + (footerRect.bottom - hostRect.bottom) + LANDING_BOTTOM_MARGIN;
+      return Math.max(0, Math.min(rawTarget, maxScroll));
+    };
+    const triggerLanding = () => {
+      if (isReduced()) return;
       footer.classList.remove("landed");
       void footer.offsetWidth;
       footer.classList.add("landed");
       window.clearTimeout(landTimerRef.current);
       landTimerRef.current = window.setTimeout(() => {
         footerRef.current?.classList.remove("landed");
-      }, 900);
+      }, 750);
+    };
+    const releaseSkipping = (anchorFooter: boolean) => {
+      const before = anchorFooter ? footer.getBoundingClientRect().top : 0;
+      if (group) delete group.dataset.skipping;
+      delete host.dataset.skipping;
+      if (anchorFooter) {
+        const delta = footer.getBoundingClientRect().top - before;
+        if (Math.abs(delta) >= 0.5) host.scrollTop = Math.max(0, host.scrollTop + delta);
+      }
+    };
+
+    let frame = 0;
+    let settled = false;
+    const input = new AbortController();
+    let untrack = () => {};
+    const finish = (completed: boolean) => {
+      if (settled) return;
+      settled = true;
+      if (frame > 0 && typeof cancelAnimationFrame === "function") cancelAnimationFrame(frame);
+      frame = 0;
+      input.abort();
+      if (cancelSkipRef.current === cancel) cancelSkipRef.current = null;
+      if (completed) {
+        host.scrollTop = computeTargetTop();
+        releaseSkipping(true);
+        pinTranscriptMotion(host);
+        untrack();
+        triggerLanding();
+      } else {
+        releaseSkipping(false);
+        untrack();
+      }
+    };
+    const cancel = () => finish(false);
+    cancelSkipRef.current = cancel;
+    // Track before revealing content-visibility: auto rows so TranscriptReader's
+    // ResizeObserver does not restore the pre-skip anchor and fight the scroll.
+    untrack = trackFoldMotion(host, cancel);
+    if (group) group.dataset.skipping = "";
+    host.dataset.skipping = "";
+
+    // Transfer keyboard ownership once on activation so arrival never steals
+    // focus back if the user moved into the composer mid-glide.
+    if (keyboard) {
+      footer.querySelector<HTMLButtonElement>("button")?.focus({ preventScroll: true });
     }
+
+    let startTop = host.scrollTop;
+    const initialTarget = computeTargetTop();
+    const distance = initialTarget - startTop;
+    if (distance <= 0.5 || isReduced() || typeof window.requestAnimationFrame !== "function") {
+      finish(true);
+      return;
+    }
+
+    const duration = Math.round(Math.min(440, Math.max(220, 180 + Math.sqrt(distance) * 3)));
+    let startTime: number | null = null;
+    let expectedTop = startTop;
+    const easeOutQuart = (t: number) => 1 - (1 - t) ** 4;
+    const step = (now: number, ranSync: boolean) => {
+      if (settled) return;
+      if (ranSync) {
+        finish(true);
+        return;
+      }
+      const ts = Number.isFinite(now) && now > 0 ? now : performance.now();
+      if (startTime === null) startTime = Math.max(0, ts - 16);
+      const shift = host.scrollTop - expectedTop;
+      if (Math.abs(shift) >= 0.5) startTop += shift;
+      const t = Math.min(1, (ts - startTime) / duration);
+      const targetTop = computeTargetTop();
+      if (t >= 1 || Math.abs(targetTop - host.scrollTop) < 0.5) {
+        finish(true);
+        return;
+      }
+      const nextTop = startTop + (targetTop - startTop) * easeOutQuart(t);
+      host.scrollTop = nextTop;
+      expectedTop = host.scrollTop;
+      scheduleFrame();
+    };
+    const scheduleFrame = () => {
+      let ranSync = false;
+      let returned = false;
+      const id = window.requestAnimationFrame((now) => {
+        if (!returned) ranSync = true;
+        step(now, ranSync);
+      });
+      returned = true;
+      frame = ranSync ? 0 : id;
+    };
+
+    const preference = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+    preference?.addEventListener(
+      "change",
+      () => {
+        if (preference.matches) finish(true);
+      },
+      { signal: input.signal },
+    );
+    for (const type of ["wheel", "touchstart", "pointerdown", "keydown"] as const) {
+      host.addEventListener(type, cancel, {
+        capture: true,
+        passive: true,
+        signal: input.signal,
+      });
+    }
+    scheduleFrame();
   };
   // The persisted event takes the same slot, preserving state inside its Markdown body.
   const items =

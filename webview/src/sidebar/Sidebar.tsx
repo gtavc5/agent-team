@@ -3,12 +3,34 @@ import type { ArchiveActions } from "./ArchiveContents";
 import { LazyOverlay } from "../workspace/LazyOverlay";
 import { SidebarPopover } from "./SidebarPopover";
 import type { QuotaState } from "../../../shared/quota";
-import { memo, useState, useEffect, useLayoutEffect, useMemo, useRef, type ReactNode } from "react";
+import {
+  memo,
+  useCallback,
+  useId,
+  useState,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  type ReactNode,
+} from "react";
 import type { Workspace, Project, SystemStatus } from "../domain/client";
 import { archivedFolderLabel, groupWorkspaces, type WorkspaceGroup } from "./groups";
 import { Icon, type IconName } from "../ui/Icon";
-import { isSelectionOverlayActive, isSelectionOverlayTarget } from "../ui/selectionOverlay";
-import { AgentStack, type ActiveAdvisor, type Peek } from "./AgentStack";
+import {
+  isSelectionOverlayActive,
+  isSelectionOverlayTarget,
+  useManagedPopover,
+} from "../ui/selectionOverlay";
+import {
+  AgentStack,
+  hasActivePortraits,
+  hasBusyAside,
+  MobilePeekSheet,
+  RowPeekButton,
+  type ActiveAdvisor,
+  type Peek,
+} from "./AgentStack";
 import { DEFAULT_BRANCH, workspaceStatus } from "../workspace/agents";
 import { formatRelative } from "../ui/format";
 import { RoleTag } from "../workspace/RoleTag";
@@ -82,38 +104,8 @@ function gitTitle(git: { dirty: number; ahead: number; behind: number }): string
   return parts.length ? parts.join(", ") : "clean";
 }
 
-function SessionWait({ workspace }: { workspace: Workspace }) {
-  const retry = workspace.agents.find((a) => a.retryLabel)?.retryLabel;
-  if (retry) {
-    const attempt = retry.match(/\bRetrying (?:in \d+s )?\((\d+)\b/)?.[1];
-    return (
-      <span className="session-silence tnum" title={retry}>
-        <span className="clip">{attempt ? `Retrying (attempt ${attempt})` : "Retrying"}</span>
-      </span>
-    );
-  }
-  return <StreamSilence workspace={workspace} />;
-}
-
-function SessionCue({
-  workspace,
-  connected,
-  activeWsId,
-}: {
-  workspace: Workspace;
-  connected: boolean;
-  activeWsId: string | null;
-}) {
-  const count = workspace.id === activeWsId ? 0 : (workspace.unread ?? 0);
-  if (!count) return connected ? <SessionWait workspace={workspace} /> : null;
-  return (
-    <span
-      className="session-attention attention-badge"
-      title={`${count} unread result${count === 1 ? "" : "s"}`}
-    >
-      {count}
-    </span>
-  );
+function SessionCue({ workspace, connected }: { workspace: Workspace; connected: boolean }) {
+  return connected ? <StreamSilence workspace={workspace} /> : null;
 }
 
 function GroupActions({ label, children }: { label: string; children: ReactNode }) {
@@ -170,6 +162,154 @@ function GroupActions({ label, children }: { label: string; children: ReactNode 
       </button>
       {children}
     </span>
+  );
+}
+
+function PromoteChatButton({
+  name,
+  sidebarOpen,
+  onConfirm,
+}: {
+  name: string;
+  sidebarOpen: boolean;
+  onConfirm: () => void;
+}) {
+  const id = useId();
+  const [open, setOpen] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const panel = useRef<HTMLElement>(null);
+  const cancelRef = useRef<HTMLButtonElement>(null);
+  const close = useCallback(() => {
+    const el = panel.current;
+    if (el && typeof el.hidePopover === "function") {
+      try {
+        if (el.matches(":popover-open")) el.hidePopover();
+      } catch {}
+    }
+    setOpen(false);
+  }, []);
+  const syncManagedPopover = useManagedPopover(panel, trigger, {
+    restoreFocusOnEscape: true,
+    onDismiss: () => setOpen(false),
+  });
+
+  useLayoutEffect(() => {
+    const el = panel.current;
+    if (!open) {
+      syncManagedPopover(false);
+      return;
+    }
+    if (el && typeof el.showPopover === "function") {
+      try {
+        if (!el.matches(":popover-open")) el.showPopover();
+      } catch {}
+    }
+    syncManagedPopover(true);
+    cancelRef.current?.focus({ preventScroll: true });
+  }, [open, syncManagedPopover]);
+
+  useEffect(() => {
+    if (!sidebarOpen && open) close();
+  }, [sidebarOpen, open, close]);
+
+  useEffect(() => {
+    if (!open || !trigger.current || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(([entry]) => {
+      if (!entry.isIntersecting) close();
+    });
+    observer.observe(trigger.current);
+    const closeForDialog = () => {
+      if (document.activeElement?.closest('[aria-modal="true"]')) close();
+    };
+    closeForDialog();
+    document.addEventListener("focusin", closeForDialog);
+    return () => {
+      document.removeEventListener("focusin", closeForDialog);
+      observer.disconnect();
+    };
+  }, [open, close]);
+
+  return (
+    <>
+      <button
+        ref={trigger}
+        type="button"
+        className="task-archive promote-trigger"
+        aria-label="Promote to project"
+        title="Promote to project"
+        aria-expanded={open}
+        aria-controls={open ? id : undefined}
+        onClick={(e) => {
+          e.stopPropagation();
+          setOpen((prev) => !prev);
+        }}
+      >
+        <Icon name="up" />
+      </button>
+      {open &&
+        createPortal(
+          <section
+            id={id}
+            ref={panel}
+            className="promote-popover"
+            role="dialog"
+            aria-label={`Promote ${name} to project`}
+            popover="manual"
+            data-popover-surface=""
+            onClick={(e) => e.stopPropagation()}
+            onKeyDown={(e) => e.stopPropagation()}
+            onToggle={(event) => {
+              if (event.newState === "closed") {
+                syncManagedPopover(false);
+                setOpen(false);
+              }
+            }}
+          >
+            <header>
+              <h2>Promote to project?</h2>
+              <button
+                type="button"
+                aria-label="Close promote confirmation"
+                title="Close"
+                onClick={() => {
+                  close();
+                  trigger.current?.focus({ preventScroll: true });
+                }}
+              >
+                <Icon name="close" />
+              </button>
+            </header>
+            <p className="promote-body">
+              Turn <strong className="promote-target">{name}</strong> into a project lead. You can
+              add sessions and attach a repo later; this cannot be undone.
+            </p>
+            <div className="promote-actions">
+              <button
+                ref={cancelRef}
+                type="button"
+                className="btn-secondary"
+                onClick={() => {
+                  close();
+                  trigger.current?.focus({ preventScroll: true });
+                }}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={() => {
+                  close();
+                  onConfirm();
+                }}
+              >
+                Promote
+              </button>
+            </div>
+          </section>,
+          document.body,
+        )}
+    </>
   );
 }
 
@@ -234,12 +374,13 @@ function NeedsYou({
     >
       {(open) =>
         open &&
-        attention.items.map(({ id, name, context, reasons, agents, failedAt }) => (
+        attention.items.map(({ id, name, context, reasons, agents, failureKeys }) => (
           <div key={id} className="needs-row">
             <button
               type="button"
               onClick={(e) => {
                 e.currentTarget.closest("section")?.hidePopover();
+                if (failureKeys?.length) attention.markFailureSeen(failureKeys);
                 onPeek(id);
               }}
             >
@@ -250,17 +391,17 @@ function NeedsYou({
               </span>
               <NeedReasons reasons={reasons} />
             </button>
-            {failedAt != null && (
+            {failureKeys?.length ? (
               <button
                 type="button"
                 className="btn-inline icon-btn"
                 aria-label={`Dismiss failure in ${name}`}
                 title="Dismiss failure"
-                onClick={() => attention.dismissFailure(id, failedAt)}
+                onClick={() => attention.dismissFailure(failureKeys)}
               >
                 <Icon name="close" />
               </button>
-            )}
+            ) : null}
           </div>
         ))
       }
@@ -282,6 +423,55 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
   const [attach, setAttach] = useState<Project | null>(null);
   const [renaming, setRenaming] = useState<string | null>(null);
   const [archiveId, setArchiveId] = useState<string | null>(null);
+  const [mobilePeek, setMobilePeek] = useState<{
+    label: string;
+    sessionIds: string[];
+    mode: "lead" | "worker" | "project" | "chat";
+  } | null>(null);
+  const longPressTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const longPressOrigin = useRef<{ x: number; y: number } | null>(null);
+  const suppressClick = useRef(false);
+  useEffect(() => () => clearTimeout(longPressTimer.current), []);
+  const clearLongPress = useCallback(() => {
+    clearTimeout(longPressTimer.current);
+    longPressTimer.current = undefined;
+    longPressOrigin.current = null;
+  }, []);
+  function longPressProps(
+    label: string,
+    sessions: Workspace[],
+    mode: "lead" | "worker" | "project" | "chat",
+  ) {
+    if (!sessions.length) return {};
+    const sessionIds = sessions.map((s) => s.id);
+    return {
+      onTouchStart: (e: React.TouchEvent<HTMLElement>) => {
+        if (e.touches.length !== 1) return;
+        const target = e.target as HTMLElement | null;
+        if (target?.closest("button, input, a")) return;
+        const touch = e.touches[0];
+        clearLongPress();
+        longPressOrigin.current = { x: touch.clientX, y: touch.clientY };
+        longPressTimer.current = setTimeout(() => {
+          suppressClick.current = true;
+          setMobilePeek({ label, sessionIds, mode });
+          longPressTimer.current = undefined;
+        }, 420);
+      },
+      onTouchMove: (e: React.TouchEvent<HTMLElement>) => {
+        const origin = longPressOrigin.current;
+        if (!origin || !e.touches.length) return;
+        const touch = e.touches[0];
+        if (Math.hypot(touch.clientX - origin.x, touch.clientY - origin.y) > 10) clearLongPress();
+      },
+      onTouchEnd: clearLongPress,
+      onTouchCancel: clearLongPress,
+      onContextMenu: (e: React.MouseEvent<HTMLElement>) => {
+        if (suppressClick.current) e.preventDefault();
+      },
+    };
+  }
+  const activeFailureSources = p.attention?.activeFailureSources;
   const deleting = p.workspaces.find((ws) => ws.id === deleteId);
   const model = useMemo(
     () => groupWorkspaces(p.workspaces, p.projects, p.projectOrder, p.sessionOrder),
@@ -480,8 +670,18 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
           {renameInput(ws, "Chat title", p.onRenameChat)}
         </div>
       );
-    const state = archived ? "idle" : workspaceStatus(ws, p.asideActivity?.has(ws.id));
-    const hasAdvisors = !!p.asideActivity?.get(ws.id)?.length;
+    const state = archived
+      ? "idle"
+      : workspaceStatus(ws, hasBusyAside(p.asideActivity?.get(ws.id)));
+    const rowMode = group ? "worker" : "chat";
+    const rowHasAvatars =
+      !archived &&
+      hasActivePortraits([ws], {
+        activeWsId: p.activeWsId,
+        mode: rowMode,
+        asideActivity: p.asideActivity,
+        activeFailureSources,
+      });
     const owner = ws.projectLink && owners.get(ws.projectLink.projectId);
     const canArchive =
       !archived &&
@@ -498,27 +698,28 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
         role="button"
         tabIndex={0}
         {...(group && !archived && !peek ? reorder(ws.id, group) : { onKeyDown: activate })}
+        {...(!archived ? longPressProps(ws.name, [ws], rowMode) : {})}
         className={`task-item ${archived ? "task-item-archived " : ""}${ws.id === p.activeWsId ? "active" : ""}`}
         title={ws.cwd}
-        onClick={() => (archived || owner?.archivedAt != null ? p.onPeek : p.onSelect)(ws.id)}
+        onClick={() => {
+          if (suppressClick.current) {
+            suppressClick.current = false;
+            return;
+          }
+          (archived || owner?.archivedAt != null ? p.onPeek : p.onSelect)(ws.id);
+        }}
       >
-        {!archived &&
-          (!group ||
-            state === "working" ||
-            hasAdvisors ||
-            (ws.id !== p.activeWsId && (ws.unread ?? 0) > 0)) && (
-            <AgentStack
-              onPeek={p.onPeek}
-              activeWsId={p.activeWsId}
-              asideActivity={p.asideActivity}
-              label={ws.name}
-              sessions={[ws]}
-              mode={group ? "worker" : "chat"}
-              sidebarOpen={p.sidebarOpen ?? true}
-            />
-          )}
-        {(state === "waiting" || (state === "aside" && !hasAdvisors)) && (
-          <div className={`task-status ${state}`} aria-hidden="true" />
+        {rowHasAvatars && (
+          <AgentStack
+            onPeek={p.onPeek}
+            activeWsId={p.activeWsId}
+            asideActivity={p.asideActivity}
+            activeFailureSources={activeFailureSources}
+            label={ws.name}
+            sessions={[ws]}
+            mode={rowMode}
+            sidebarOpen={p.sidebarOpen ?? true}
+          />
         )}
         <div className="task-info">
           <div className="task-name">
@@ -536,18 +737,34 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
             {archived ? (
               <span className="task-time">{time}</span>
             ) : (
-              <SessionCue activeWsId={p.activeWsId} workspace={ws} connected={p.connected} />
+              <SessionCue workspace={ws} connected={p.connected} />
             )}
           </div>
           {folder && <div className="task-meta">{folder}</div>}
         </div>
         <span className="task-hover">
+          {!archived && !rowHasAvatars && (
+            <RowPeekButton
+              label={ws.name}
+              sessions={[ws]}
+              activeWsId={p.activeWsId}
+              mode={rowMode}
+              sidebarOpen={p.sidebarOpen ?? true}
+              asideActivity={p.asideActivity}
+              activeFailureSources={activeFailureSources}
+              onPeek={p.onPeek}
+            />
+          )}
           {canRename &&
             ws.id === p.activeWsId &&
             rowAction("pen", "Rename chat", () => setRenaming(ws.id))}
-          {!archived &&
-            !ws.projectLink &&
-            rowAction("up", "Promote to project", () => p.onPromote(ws.id))}
+          {!archived && !ws.projectLink && (
+            <PromoteChatButton
+              name={ws.name}
+              sidebarOpen={p.sidebarOpen ?? true}
+              onConfirm={() => p.onPromote(ws.id)}
+            />
+          )}
           {canArchive &&
             rowAction("archive", "Archive session", () => p.onArchiveWorkspace!(ws.id))}
           {archived && owner?.status !== "sealed" && (
@@ -568,19 +785,22 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
     );
   }
   function renderGroup(group: WorkspaceGroup) {
-    const { project, lead, items, past, live } = group;
+    const { project, lead, items, past } = group;
     const { id, name } = project;
     const expanded = group === current;
     const peek =
       !expanded &&
       (lead?.id === p.peekWsId ? lead : [...items, ...past].find((w) => w.id === p.peekWsId));
-    const unread = !expanded && live.filter((w) => w.id !== p.activeWsId && w.unread).length;
     const sessions = (lead ? [lead] : [])
       .concat(expanded ? [] : items)
       .filter((w) => w !== peek && w.archivedAt == null);
-    const hasAdvisors = sessions.some((w) => p.asideActivity?.get(w.id)?.length);
-    const statuses = sessions.map((w) => workspaceStatus(w, p.asideActivity?.has(w.id)));
-    const status = (["working", "waiting", "aside"] as const).find((s) => statuses.includes(s));
+    const groupMode = expanded ? "lead" : "project";
+    const groupHasAvatars = hasActivePortraits(sessions, {
+      activeWsId: p.activeWsId,
+      mode: groupMode,
+      asideActivity: p.asideActivity,
+      activeFailureSources,
+    });
     const git = lead?.git;
     const editing = renaming === id;
     const canEdit = project.status !== "sealed" && !project.archivedAt;
@@ -596,20 +816,26 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
           {...(!expanded && !project.archivedAt && !editing
             ? reorder(id)
             : { onKeyDown: activate })}
+          {...(!editing && !project.archivedAt ? longPressProps(name, sessions, groupMode) : {})}
           onClick={() => {
+            if (suppressClick.current) {
+              suppressClick.current = false;
+              return;
+            }
             if (!target || editing) return;
             if (project.archivedAt) p.onPeek(target.id);
             else p.onSelect(target.id, "project");
           }}
         >
-          {(expanded || status === "working" || hasAdvisors || !!unread) && (
+          {groupHasAvatars && (
             <AgentStack
               onPeek={p.onPeek}
               activeWsId={p.activeWsId}
               asideActivity={p.asideActivity}
+              activeFailureSources={activeFailureSources}
               label={name}
               sessions={sessions}
-              mode={expanded ? "lead" : "project"}
+              mode={groupMode}
               sidebarOpen={p.sidebarOpen ?? true}
             />
           )}
@@ -648,28 +874,26 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
           )}
           {!editing && (
             <span className="ws-group-status">
-              {(status === "waiting" || (status === "aside" && !hasAdvisors)) && (
-                <span className={`task-status ${status}`} aria-hidden="true" />
-              )}
-              {unread ? (
-                <span
-                  className="attention-badge"
-                  title={`${unread} unread session${unread === 1 ? "" : "s"}`}
-                >
-                  {unread}
-                </span>
-              ) : (
-                lead && (
-                  <SessionCue activeWsId={p.activeWsId} workspace={lead} connected={p.connected} />
-                )
-              )}
-              {!expanded && !unread && items.length > 0 && (
+              {lead && <SessionCue workspace={lead} connected={p.connected} />}
+              {!expanded && items.length > 0 && (
                 <span className="ws-group-count">{items.length}</span>
               )}
             </span>
           )}
           {!editing && canEdit && (
             <GroupActions label={name}>
+              {!groupHasAvatars && sessions.length > 0 && (
+                <RowPeekButton
+                  label={name}
+                  sessions={sessions}
+                  activeWsId={p.activeWsId}
+                  mode={groupMode}
+                  sidebarOpen={p.sidebarOpen ?? true}
+                  asideActivity={p.asideActivity}
+                  activeFailureSources={activeFailureSources}
+                  onPeek={p.onPeek}
+                />
+              )}
               {rowAction(
                 project.root ? "plus" : "folder",
                 project.root ? `New session in ${name}` : "Attach repo",
@@ -687,6 +911,20 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
               )}
               {lead && deleteButton(lead)}
             </GroupActions>
+          )}
+          {!editing && !canEdit && !groupHasAvatars && sessions.length > 0 && (
+            <span className="ws-group-actions">
+              <RowPeekButton
+                label={name}
+                sessions={sessions}
+                activeWsId={p.activeWsId}
+                mode={groupMode}
+                sidebarOpen={p.sidebarOpen ?? true}
+                asideActivity={p.asideActivity}
+                activeFailureSources={activeFailureSources}
+                onPeek={p.onPeek}
+              />
+            </span>
           )}
         </div>
         {peek && <div className="ws-group-items">{sessionRow(peek, group, true)}</div>}
@@ -749,7 +987,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
         </button>
         <NeedsYou attention={p.attention} sidebarOpen={p.sidebarOpen} onPeek={p.onPeek} />
         <span ref={dragImage} aria-hidden="true" className="ws-drag-image" />
-        <div className="task-list" ref={list}>
+        <div className="task-list" ref={list} data-offline={!p.connected ? "" : undefined}>
           {current && <h3 className="ws-section">Current project</h3>}
           {current && renderGroup(current)}
           {other.length > 0 && <h3 className="ws-section">Other projects</h3>}
@@ -846,6 +1084,16 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
           onClose={() => setDeleteId(null)}
         />
       )}
+      <MobilePeekSheet
+        target={mobilePeek}
+        workspaces={p.workspaces}
+        activeWsId={p.activeWsId}
+        asideActivity={p.asideActivity}
+        activeFailureSources={activeFailureSources}
+        sidebarOpen={p.sidebarOpen ?? true}
+        onPeek={p.onPeek}
+        onClose={() => setMobilePeek(null)}
+      />
     </>
   );
 });
