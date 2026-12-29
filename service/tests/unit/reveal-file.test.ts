@@ -105,10 +105,12 @@ it("reveals the resolved absolute path for a local request", async () => {
   expect(spyReveal).toHaveBeenCalledWith(binPath);
 });
 
-it("validates revealable paths and spawns explorer visibly without windowsHide", async () => {
+it("validates revealable paths and spawns explorer visibly on Windows", async () => {
   expect(isRevealableLocalPath('C:\\a"b.txt')).toBe(false);
   expect(isRevealableLocalPath("\\\\nas\\share\\x")).toBe(false);
+  expect(isRevealableLocalPath("//nas/share/x")).toBe(false);
   expect(isRevealableLocalPath("C:\\ok\\x.bin")).toBe(true);
+  expect(isRevealableLocalPath("/Users/alice/ok/x.bin")).toBe(true);
 
   const fakeChild = {
     unref: vi.fn(),
@@ -118,7 +120,7 @@ it("validates revealable paths and spawns explorer visibly without windowsHide",
     },
   };
   const fakeSpawn = vi.fn(() => fakeChild) as unknown as typeof spawn;
-  await revealInFileExplorer("C:\\ok folder\\file.bin", fakeSpawn);
+  await revealInFileExplorer("C:\\ok folder\\file.bin", fakeSpawn, "win32");
   const call = (fakeSpawn as unknown as ReturnType<typeof vi.fn>).mock.calls[0];
   expect(call[0]).toBe("explorer.exe");
   expect(call[1]).toEqual(['/select,"C:\\ok folder\\file.bin"']);
@@ -129,4 +131,31 @@ it("validates revealable paths and spawns explorer visibly without windowsHide",
     windowsVerbatimArguments: true,
   });
   expect(fakeChild.unref).toHaveBeenCalled();
+});
+
+it("reveals files in Finder on macOS via /usr/bin/open -R and rejects unsupported platforms", async () => {
+  const fakeChild = {
+    unref: vi.fn(),
+    once: (ev: string, cb: (err?: Error) => void) => {
+      if (ev === "spawn") cb();
+      return fakeChild;
+    },
+  };
+  const fakeSpawn = vi.fn(() => fakeChild) as unknown as typeof spawn;
+  await revealInFileExplorer("/Users/alice/my folder/archive.bin", fakeSpawn, "darwin");
+  const call = (fakeSpawn as unknown as ReturnType<typeof vi.fn>).mock.calls[0];
+  expect(call[0]).toBe("/usr/bin/open");
+  expect(call[1]).toEqual(["-R", "/Users/alice/my folder/archive.bin"]);
+  expect(call[2]).toMatchObject({
+    detached: true,
+    stdio: "ignore",
+  });
+  expect(fakeChild.unref).toHaveBeenCalled();
+
+  await expect(revealInFileExplorer("-a", fakeSpawn, "darwin")).rejects.toThrow(
+    "Not a path that can be revealed",
+  );
+  await expect(revealInFileExplorer("/tmp/file.bin", fakeSpawn, "linux")).rejects.toThrow(
+    "Reveal requires Windows or macOS",
+  );
 });

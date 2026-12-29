@@ -539,8 +539,8 @@ export const panelMessages = {
     "zh-CN": "查看原始文件",
   },
   openRawLocalTitle: {
-    en: "Reveal this file in File Explorer",
-    "zh-CN": "在 Windows 文件资源管理器中定位并选中此文件",
+    en: "Reveal this file in the system file manager",
+    "zh-CN": "在系统文件管理器中定位并选中此文件",
   },
   retry: { en: "Retry", "zh-CN": "重试" },
 
