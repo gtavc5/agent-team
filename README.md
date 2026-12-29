@@ -1,6 +1,6 @@
 # YAAT (Agent Team)
 
-A self-hosted web and mobile panel for running a team of coding agents: one long-lived **lead** per repository and autonomous **workers** you can join in any browser or phone home-screen app. Runs Pi (including optional Antigravity ACP) and Codex (`codex app-server`).
+A self-hosted web and mobile panel for running a team of coding agents: one long-lived **lead** per project and autonomous **workers** you can join in any browser or phone home-screen app. Runs Pi (including optional Antigravity ACP) and Codex (`codex app-server`).
 
 ## Install (line by line)
 
@@ -39,7 +39,7 @@ git pull --ff-only && ./scripts/yaat-service.sh deploy-deferred --when-idle --ti
 
 ## Configuration & environment
 
-All YAAT settings live in `~/.yaat/config.toml` (or `./.yaat/config.toml` when started directly). See **[config.example.toml](config.example.toml)** for every option and default. Listening `--host` and `--port` live in the OS service unit; Pi provider definitions live in `~/.pi/agent/models.json`.
+All YAAT settings live in `~/.yaat/config.toml` (or `./.yaat/config.toml` when started directly). See **[config.example.toml](config.example.toml)** for every option and default. Service `--host`, `--port`, `--base-dir`, and `--label` live in the OS service unit; Pi provider definitions live in `~/.pi/agent/models.json`.
 
 | Variable              | Default                               | Meaning                                    |
 | --------------------- | ------------------------------------- | ------------------------------------------ |
@@ -62,7 +62,7 @@ All YAAT settings live in `~/.yaat/config.toml` (or `./.yaat/config.toml` when s
 - **[AGENTS.md](AGENTS.md)** — repository invariants, commenting rules, test tiers, and task routing.
 - **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — subsystem ownership, import layers, runtime layout, and protocol/state-machine contracts.
 - **[docs/UI_ZEN.md](docs/UI_ZEN.md)** — UI vocabulary, CSS cascade, and visual invariants.
-- **Subsystem contracts:** [Subagent Trace](docs/SUBAGENT_TRACE.md) · [Agent Schedule Tool](docs/AGENT_SCHEDULE.md) · [Usage & Session Context](service/src/usage/README.md) · [Pilot Corpus](service/tests/corpus/README.md).
+- **Subsystem contracts:** [Work Handoffs](docs/WORK_HANDOFFS.md) · [Subagent Trace](docs/SUBAGENT_TRACE.md) · [Agent Schedule Tool](docs/AGENT_SCHEDULE.md) · [Usage & Session Context](service/src/usage/README.md) · [Pilot Corpus](service/tests/corpus/README.md).
 
 ## Foreground development
 

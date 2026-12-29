@@ -94,7 +94,7 @@ max_live_backends = 4
 
 # ---------------------------------------------------------------------------
 # [telemetry] — Local self-hosted UI interaction telemetry (opt-in)
-# Stored only on your YAAT instance; nothing is uploaded to third parties.
+# Stored only on your YAAT instance (ui_events + needs_dismissals); nothing is uploaded.
 # ---------------------------------------------------------------------------
 [telemetry]
 enabled = false
@@ -129,7 +129,7 @@ type = "local"
 [pi.web_research]
 # With pi-subagents, enable researcher and evidence-auditor when Pi has a
 # DeepSeek key ("auto"), always (true), or never (false). Independent of enabledModels.
-# Standalone DeepSeek Search & Fetch cost ¥5 per 1,000 successful non-empty requests.
+# DeepSeek Search & Fetch is billed separately from model tokens.
 # Set enabled = false to opt out even with a key. Reloads on the next Pi launch.
 enabled = "auto"
 
@@ -144,12 +144,11 @@ delegation = "proactive"
 # Antigravity ACP uses agy 1.6.4+ on the service PATH. Run `agy login` as the service
 # user or set GEMINI_API_KEY in the service environment. YAAT prepares the private
 # ACP home, stdio bridge, and hook. A stale [pi.acp].binary is ignored and warned about.
-# See docs/DEPLOY.md#optional-antigravity-acp-runtime (policy changes require a restart).
+# See docs/DEPLOY.md#optional-antigravity-acp-runtime.
 # [pi.acp]
-# Binding timeout: positive integer seconds, default 300 (5 minutes).
-# PI_ANTIGRAVITY_BINDING_IDLE_MS wins. Changes to [pi.acp] require a restart.
+# Binding timeout: positive integer seconds, default 300 (5 minutes); PI_ANTIGRAVITY_BINDING_IDLE_MS wins.
 # binding_idle_seconds = 300
-# permissions = "auto_edit"  # default | auto_edit | yolo
+# permissions = "yolo"  # default | auto_edit | yolo (default: yolo)
 
 # Built-in loopback CCPA proxy for Antigravity ACP traffic (restart required).
 # An existing AGY_ACP_CCPA_BASE_URL environment variable takes precedence.
@@ -165,7 +164,7 @@ delegation = "proactive"
 # vocabulary = ["Alma", "毛玻璃"]
 # replacements = { "AOMA" = "Alma", "双科儿" = "Shorekeeper" }
 
-# [browser] — Optional remote Chrome (restart required)
+# [browser] — Optional remote Chrome or Edge (restart required)
 # Only enable on trusted single-user machines. Local processes can control
 # the attached profile via the unauthenticated loopback port.
 # Default port 9223 avoids colliding with local Chrome DevTools (9222).
@@ -224,7 +223,7 @@ language = "简体中文"
 # `name`, `avatar`, and `color` are required per entry; `model`, `effort`, and
 # `when_to_use` are optional. `when_to_use` is shown only to project leads in `project_status`.
 # YAAT applies Pi subagent defaults only when a preset names the exact provider/model ID.
-# See docs/DEPLOY.md#optional-pi-web-research for the IDs and host override rules.
+# See docs/ARCHITECTURE.md#pi-subagent-defaults for the IDs and host override rules.
 # ---------------------------------------------------------------------------
 # [[agent_presets]]
 # name = "Scout"

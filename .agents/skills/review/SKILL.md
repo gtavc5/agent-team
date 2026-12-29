@@ -13,15 +13,14 @@ Give an independent reviewer the goal, external contracts and fixed diff, not th
 ## Author workflow
 
 1. Confirm checkout, base, tip and `git status --short`. Freeze the candidate in a unique `/tmp/*.patch` with `git diff --binary HEAD` (working tree), `--cached` (staged only) or `git diff --binary <before> <after>` (range; use the merge base for a branch). Include untracked files with `git diff --no-index --binary -- /dev/null <file>` (exit 1 means differences). `chmod 444` the patch and keep the checkout fixed during review.
-2. Unless the host explicitly reviews the frozen candidate at delivery, request fresh read-only review with checkout and patch paths. On Pi use `subagent` with `agent: "reviewer"` and `options: { skill: "review" }`; on Codex use a native read-only subagent. If unavailable, report the unreviewed scope without switching CLIs.
+2. Unless host Work Context explicitly binds a `review_session_id` (`code_blind`) review of the frozen candidate at delivery, request fresh read-only review with checkout and patch paths. On Pi use `subagent` with `agent: "reviewer"` and `options: { skill: "review" }`; on Codex use a native read-only subagent. If unavailable, report the unreviewed scope without switching CLIs.
 3. Treat findings as hypotheses. Reproduce before fixing; refute with evidence. One pass normally suffices. Request a delta review only for architectural, public or wire changes, a new unreviewed module or an explicit request. Escalate unresolved findings after two autonomous rounds. Run [final gates](../../../AGENTS.md#development-and-test-tiers) on the settled candidate.
 
 ## Reviewer lenses
 
 For each finding give a location, reachable scenario, consequence and smallest reproducer. Block only material P0/P1 failures caused or exposed by the diff.
 
-- **Trust and intent.** The owner, delegated agents and YAAT children share one trust domain. Check model mistakes, inconsistent state, races and network/filesystem failures, not hypothetical hostile insiders. Distinguish intentional boundaries with normal exits from defaults that override explicit intent. Apply the [personal-tool principles](../../../AGENTS.md#invariants).
-- **Evidence and value.** For each check, hash, limit or reconfirmation, what concrete failure does it prevent that existing mechanisms miss? Flag redundant defenses and abstractions without a real bug, boundary or measurable hot-path benefit.
+- **Trust, intent & value.** Apply [AGENTS.md invariants](../../../AGENTS.md#invariants): one trust domain (check model mistakes, races, and I/O failures, not hostile insiders); distinguish intentional boundaries with normal exits from defaults overriding explicit intent; flag checks, hashes, limits, or abstractions lacking a concrete failure they prevent.
 - **Events and concurrency.** Compare live delivery with reconnect snapshots. Trace queue, cancel and steer races, mid-turn restart and cross-session isolation using [stream-debug](../stream-debug/SKILL.md).
 - **Storage.** Check instance and checkout paths against `service/src/storage/layout.ts`, host tools against `host-paths.ts`, and repository paths against `repo/` and `project/paths.ts`. Check file modes, migration safety and writes outside those boundaries.
 - **UI.** Require rendered evidence of geometry, focus and visible states per [UI_ZEN.md](../../../docs/UI_ZEN.md).

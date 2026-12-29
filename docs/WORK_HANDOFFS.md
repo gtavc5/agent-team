@@ -1,29 +1,12 @@
 # Work handoffs across project sessions
 
-Proposed design against `b0f7d8dd`, tracked under Board objective `project/work-handoffs`. See [project orchestration](ARCHITECTURE.md#project-orchestration) for current behavior.
-
-## Objective
-
-**`project/work-handoffs` · Evidence-based delegation and review**
-
-Let a user give one goal to a Lead and independent specialists. A specialist can develop and challenge a solution, another session can test it, and the original specialist can continue from the exact failure evidence. The user can intervene without becoming the courier or maintaining a parallel task log.
-
-The first milestone must work with the Board closed. For example, the user asks an engineer to integrate a solver improvement and a specialist to establish correctness. The specialist chooses the approach. The engineer can request independent verification without paraphrasing the proof. A failed benchmark returns to the same specialist with the sample, revision and outstanding criterion. A successful proof alone does not establish performance.
-
-### Work in dependency order
-
-1. **P0 · Bind work.** Support multiple tasks per dispatch, precise delivery, partial review and explicit rework. Preserve ordinary follow-ups and isolate stale reports.
-2. **P0 · Transfer evidence.** Send bounded work context, support third-party inspection and return original evidence. Verify restart, retries, compaction and missing sources.
-3. **P1 · Keep the user in control.** Surface direct corrections and unresolved handoffs. Preserve user-directed work, Stop and attention behavior.
-4. **P1 · Show dispatch.** Add optional issue ownership, a compact objective summary and drill-down to actual deliveries and reviews. Compare live and reopened views.
-
-User-owned session participation without Lead management, composer-assisted discussion and cross-backend handoff are separate questions. None is required for this flow.
+Live contract for scoped assignment, evidence transfer, and Lead-bound review loops across project sessions. See [project orchestration](ARCHITECTURE.md#project-orchestration) for runtime overview.
 
 ## One dispatch, one scope
 
 Use the durable input message in the receiving workspace to identify a dispatch. A session can receive unrelated assignments over time. A dispatch names one objective when it covers tasks, plus the selected task and issue IDs. A task ID is local to its objective. An issue can link to several objectives, including through a group or module. Do not infer one from an ambiguous link.
 
-| Action                                                            | Proposed effect                                                                                                                                                                                                       |
+| Action                                                            | Effect                                                                                                                                                                                                                |
 | ----------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `start_session` or a new assignment via `manage_session(message)` | Accept explicit `task_ids` and `issue_ids`. Preserve existing single-task calls. Validate the whole selection before dispatch. Link eligible tasks to this assignment and worker. Leave unrelated work alone.         |
 | Ordinary `message`                                                | Preserve questions, corrections and supplementary instructions. No implicit assignment, acceptance or reopening. A supplement does not erase the current assignment.                                                  |
@@ -53,7 +36,7 @@ The [report journal](../service/src/project/report-journal.ts) owns report text,
 
 Only older entries compacted without text depend on Lead history. Resolve the unique receipt by message ID. For a [recovery batch](../service/src/project/lead-recovery.ts), use the exact range for that report ID and worker, never a text search or the latest submission. Board jump links still need the corresponding message even when the journal has the text.
 
-Today [ProjectManager](../service/src/project/manager.ts) serializes starts through the [project lock](../service/src/project/commit-lock.ts) but dispatches ordinary messages directly. Route assignment changes, rework and verdicts through the serialized writer. Recheck membership, current targets and permission at commit. Keep the pending-dialog check before dispatch.
+[ProjectManager](../service/src/project/manager.ts) serializes starts, assignment changes, rework, and verdicts (`startSession`, `manageWork`) through the [project lock](../service/src/project/commit-lock.ts) while ordinary unbound messages (`messageSession`) dispatch directly. Recheck membership, current targets, permission, and pending dialogs before dispatch.
 
 Resolve retries by call identity before choosing a target. Persist the resolved report and subset with the action before applying effects. A retry after R1 must not select R2 just because R2 is now the sole pending report. A fresh call without a verifiable link needs an explicit target.
 
@@ -65,13 +48,10 @@ Reject invalid explicit IDs before journaling a new call. If the target disappea
 
 Keep user messages attributed to their original recipients. Supply bounded references to relevant corrections throughout the assignment, including earlier constraints when the last message is only sign-off. After direct user critique or rework, wait for explicit sign-off, a request to report back, or a later Lead follow-up within its scope. Keep pending questions, user attention and pending Lead review distinct. Only clear cues for the inputs actually answered. Preserve attention on later user turns across restart.
 
-Extend the existing Objective card and detail pane. Show assigned sessions, work in review and the latest evidenced handoff. Expand issue history on demand and link to the source. Keep the dependency graph about objectives. A busy session alone does not show which task it is executing. Missing history must be visible as such. No new default context sharing, timer or per-project workflow database is required. A Lead-bound review loop is supported when explicitly attached at dispatch (`review_session_id`, `review_mode`, `max_rounds`): the host acts as Lead's proxy over `report-journal.ts` (`held_for_review`), routes author deliveries and bounded rework directly under a hard round cap, auto-accepts on `pass` with a wake digest (integration/merge stays with Lead and the user), and permanently cancels back to ordinary Lead review on user Stop, admitted Lead intervention or author `report_progress` (not direct user messages). This mechanism guards against hallucination, anchoring and state drift under benign worker agents rather than adversarial actors.
+Extend the existing Objective card and detail pane. Show assigned sessions, work in review and the latest evidenced handoff. Expand issue history on demand and link to the source. Keep the dependency graph about objectives. Missing history must be visible as such. No new default context sharing, timer or per-project workflow database is required.
 
-## Acceptance scenarios
+A Lead-bound review loop is supported when explicitly attached at dispatch (`review_session_id`, `review_mode`, `max_rounds`; mutually exclusive with `inspect_report_id` and rejected on `accept`):
 
-- Delegate three tasks once. Accept two and return the third with evidence. Unmentioned items stay unchanged. A delayed verdict on the old report cannot accept the revision.
-- Reuse the worker for a new task, then ask an unrelated question. The answer leaves the new task in progress and the previous delivery closed. A user can interrupt, revise a constraint and release the work without repeating it to the Lead.
-- Give a separate reviewer an exact, identifiable report. Return its failure evidence to the author. Check the actual content each recipient receives and the exclusion of unrelated chat.
-- Simulate an invalid ID, a deleted objective, a lost acknowledgement and a restart between writes. Check persisted effects and recipient messages for missing, duplicate or misapplied work.
-- Recover several reports in one outage batch. After journal compaction, archive and index rebuild, resolve each source independently. Deleting the Lead message removes the jump target but leaves journal-backed reports readable. Older reports without text become unavailable.
-- Verify that normal chat, isolated work, Stop, direct user follow-ups and progress notices keep their existing behavior. Live and reconnected clients must agree on work status and source links.
+- **`review_mode` & `max_rounds`:** `code_blind` (default `max_rounds = 2`) omits author narrative on R1, requires clean tracked commits (ignoring untracked files), captures host Git SHAs/diffs (`range-diff` on rebase), and instructs the author to skip internal `subagent(reviewer)`; `report_challenge` (default `max_rounds = 4`) forwards the author's report directly. `max_rounds` must be an integer in `1..10`.
+- **Host proxy routing:** The host holds deliveries in `report-journal.ts` (`held_for_review`), routes deliveries and bounded rework directly under the round cap, and settles reviewer `finish_task(verdict="pass" | "rework" | "escalate")`: `pass` auto-accepts on the board (integration/merge stays with Lead and the user) and wakes Lead with a digest; `rework` under budget routes back to the author; `escalate` or `budget_exhausted` wakes Lead.
+- **Cancellation & fallback:** Permanently cancels back to ordinary Lead review on `user_stop`, admitted `lead_intervention`, `author_progress` (`report_progress`), `reviewer_failed`, `reviewer_silent`, or `reviewer_unavailable` — never on direct user chat messages. This mechanism guards against hallucination, anchoring and state drift under benign worker agents rather than adversarial actors.
