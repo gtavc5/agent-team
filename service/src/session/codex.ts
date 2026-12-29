@@ -117,6 +117,7 @@ class CodexActiveTurn {
   constructor(
     public awaitingPrompt: boolean,
     public compacting: boolean,
+    public model: string | undefined,
   ) {}
 
   waitForTurnId(): Promise<void> {
@@ -364,6 +365,10 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
     // leaves the original request open, while an accepted one invalidates it.
     if (this.questionInterrupt) await this.questionInterrupt;
     return this.questions.respond(id, response, actor);
+  }
+
+  get effectiveModel() {
+    return this.turn?.model ?? this.config.model;
   }
 
   get isRunning(): boolean {
@@ -779,6 +784,7 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
   ) {
     // Admission can follow a slow thread open, a queued send or a capacity retry.
     const params = this.turnParams();
+    if (this.turn) this.turn.model = this.config.model;
     this.emit("turn_fast", params.serviceTier !== "default");
     const res = await client.request<{ turn: CodexTurn }>("turn/start", {
       threadId: this.sessionId,
@@ -1065,7 +1071,7 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
     this.clearIdleTimer();
     this.advanceGeneration();
     this.questionInterrupt = undefined;
-    this.turn = new CodexActiveTurn(withPrompt, compacting);
+    this.turn = new CodexActiveTurn(withPrompt, compacting, this.config.model);
     this.refreshIdleState();
     this.observation.resetTurnAttempt();
     this.recovery.discardAttempt();
@@ -1463,6 +1469,10 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
             usage.modelContextWindow,
           )
         : null;
+    if (this.turn.context && !this.isCompacting) {
+      this.context = this.turn.context;
+      this.emit("context", this.context);
+    }
   }
 
   // Updates are sparse: a missing window keeps the one seen last.
@@ -1478,7 +1488,7 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
   }
 
   getContextUsage(): Promise<Record<string, unknown> | null> {
-    return Promise.resolve(this.formatContextUsage(this.context, this.config.model));
+    return Promise.resolve(this.formatContextUsage(this.context, this.effectiveModel));
   }
 
   async getUsageInfo(): Promise<Record<string, unknown> | null> {

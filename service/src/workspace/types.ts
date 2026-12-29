@@ -254,6 +254,7 @@ export type ContextCache =
   | {
       readonly resolved: true;
       readonly value: ContextUsage | null | undefined;
+      readonly model?: string;
       readonly revision: number;
     };
 

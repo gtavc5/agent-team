@@ -92,6 +92,7 @@ import { WorkspaceDispatcher, canPromoteQueued, isLeadInput, makeUserMessage } f
 
 import {
   backendForModel,
+  findModelOption,
   supportsFastMode,
   type Backend,
   type ModelOption,
@@ -791,6 +792,7 @@ export class Workspace {
     const entry = this.agents.get(agentId);
     const model =
       this.dispatcher.geminiLogicalModel(entry) ??
+      (session?.isRunning ? session.effectiveModel : undefined) ??
       (entry && this.cb?.geminiPools && sharedGeminiSlug(entry.info.model)
         ? entry.info.model
         : config?.model) ??
@@ -862,11 +864,27 @@ export class Workspace {
     this.finishMessage(message, message.status);
   }
 
-  private updateLastContext(entry: AgentEntry, context: ContextUsage | null | undefined): number {
-    const revision = entry.live.context.revision + 1;
-    entry.live.context = { resolved: true, value: context, revision };
+  private updateLastContext(
+    entry: AgentEntry,
+    context: ContextUsage | null | undefined,
+    model = entry.session.effectiveModel ?? entry.info.model,
+  ): void {
+    const previous = entry.live.context;
+    // Even identical readings supersede pending stats from an earlier turn.
+    const revision = previous.revision + 1;
+    entry.live.context = { resolved: true, value: context, model, revision };
+    if (
+      previous.resolved &&
+      previous.model === model &&
+      (previous.value === context ||
+        (previous.value &&
+          context &&
+          previous.value.tokens === context.tokens &&
+          previous.value.window === context.window &&
+          previous.value.estimated === context.estimated))
+    )
+      return;
     this.cb?.onAgentUpdated?.(this.id, this.agentInfo(entry), true);
-    return revision;
   }
 
   private recordTerminalContext(
@@ -877,16 +895,22 @@ export class Workspace {
   ): void {
     if (context === undefined) return;
     msg.context = context;
-    const revision = this.updateLastContext(entry, context);
-    if (!pending) return;
-    // Pi reads terminal stats without delaying settlement or queue delivery.
+    if (!pending) {
+      this.updateLastContext(entry, context, msg.model);
+      return;
+    }
+    // Keep the last step visible while Pi reads terminal stats without blocking the queue.
+    const revision = entry.live.context.revision + 1;
+    entry.live.context = { ...entry.live.context, revision };
     void pending.then((reported) => {
-      if (!reported || this.agents.get(entry.info.id) !== entry) return;
+      if (this.agents.get(entry.info.id) !== entry) return;
+      if (entry.live.context.revision === revision)
+        this.updateLastContext(entry, reported, msg.model);
+      if (!reported) return;
       if (!this.messagesLoaded && !this.cb?.ensureLoaded?.(this)) return;
       const stored = this.findMessage(msg.id);
       if (!stored) return;
       stored.context = reported;
-      if (entry.live.context.revision === revision) this.updateLastContext(entry, reported);
       this.finishMessage(stored, stored.status, { context: reported });
     });
   }
@@ -1287,6 +1311,10 @@ export class Workspace {
   ): (e: StreamEvent, meta?: SessionEventMeta) => void {
     const handler = this.createEventHandler(agentId);
     session.on("event", handler);
+    session.on("context", (context) => {
+      const entry = this.agents.get(agentId);
+      if (entry?.session === session && session.isRunning) this.updateLastContext(entry, context);
+    });
     if (session.setGlobalFastSource) {
       session.setGlobalFastSource(() => Boolean(this.cb?.globalFast?.current()));
       session.on("turn_fast", (fast: boolean) => {
@@ -1504,6 +1532,11 @@ export class Workspace {
     this.clearProgressTimer(agent);
     this.dispatcher.clearTimers(agent);
     this.extensionUi.flushPendingDialogs(agent.info.id);
+    agent.live.context = {
+      resolved: true,
+      value: undefined,
+      revision: agent.live.context.revision + 1,
+    };
     agent.session = session;
     agent.handler = this.attachSession(agent.info.id, session);
     agent.live.runState = undefined;
@@ -2282,7 +2315,24 @@ export class Workspace {
   // stop the search so older occupancy never resurfaces.
   private lastContext(a: AgentEntry): ContextUsage | null | undefined {
     if (this.isArchived || !this.messagesLoaded) return undefined;
-    if (a.live.context.resolved) return a.live.context.value;
+    const cached = a.live.context.resolved ? a.live.context : this.resolveHistoryContext(a);
+    if (!cached.value) return cached.value;
+    // Native usage can report a smaller effective window than the catalog. Only
+    // substitute the catalog window when another model will consume this history.
+    const model = a.session.effectiveModel ?? a.info.model;
+    const context = cached.value;
+    if (cached.model === model) return context;
+    const window =
+      a.session.getAvailableModels?.().find((m) => m.id === model)?.contextWindow ??
+      this.cb?.modelOptions?.().find((m) => m.id === model)?.contextWindow ??
+      findModelOption(model)?.contextWindow;
+    return window && window > 0 && Number.isSafeInteger(window) && window !== context.window
+      ? { ...context, window }
+      : context;
+  }
+
+  private resolveHistoryContext(a: AgentEntry) {
+    let model: string | undefined;
     let found: ContextUsage | null | undefined;
     for (let i = this.messages.length - 1; i >= 0; i--) {
       const m = this.messages[i];
@@ -2292,6 +2342,8 @@ export class Workspace {
       if (isContextClearedMessage(m)) break;
       if (m.context !== undefined) {
         found = m.context;
+        // A missing source model is not evidence of a switch. Preserve its native window.
+        model = m.model ?? a.info.model;
         break;
       }
       if (isCompactedMessage(m)) {
@@ -2299,8 +2351,8 @@ export class Workspace {
         break;
       }
     }
-    a.live.context = { resolved: true, value: found, revision: a.live.context.revision };
-    return found;
+    a.live.context = { resolved: true, value: found, model, revision: a.live.context.revision };
+    return a.live.context;
   }
 
   private projectAsideInfo(): AsideInfo | undefined {

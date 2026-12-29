@@ -223,6 +223,7 @@ describe("Workspace model switching", () => {
         expect(restored.getInfo().agents[0].canSwitchBackend).toBe(true);
         await restored.sendMessage("/model demo/model");
         expect(restored.getState().agents[0].session.config.backend).toBe("pi");
+        expect(restored.getInfo(false).agents[0].context).toBeUndefined();
       } finally {
         await host.close();
       }
