@@ -33,6 +33,12 @@ import {
 
 type Fetched<T> = FileResponse<T> | { loading: true };
 
+function isLocalBrowser(): boolean {
+  if (typeof window === "undefined") return false;
+  const h = window.location.hostname;
+  return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]";
+}
+
 function renderFetched<T>(state: Fetched<T>, render: (value: T) => ReactNode) {
   if ("loading" in state) return <PanelSpinner label={tPanel("loadingChanges")} />;
   if ("error" in state) return <div className="file-note file-error">{state.error}</div>;
@@ -166,6 +172,27 @@ export function FilesPanel({
     setMode(next);
     onModeChange?.(next);
     setChanged(null);
+  };
+  const [revealing, setRevealing] = useState(false);
+  const openBinaryRaw = () => {
+    if (revealing) return;
+    setRevealing(true);
+    fetch("api/file/reveal", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ws: wsId,
+        path: ref.path,
+        ...(ref.literalPath ? { literal: true } : {}),
+      }),
+    })
+      .then((res) => {
+        if (!res.ok) window.open(raw, "_blank", "noopener,noreferrer");
+      })
+      .catch(() => {
+        window.open(raw, "_blank", "noopener,noreferrer");
+      })
+      .finally(() => setRevealing(false));
   };
   const [folded, setFolded] = useState<ReadonlySet<string>>(new Set());
   const fold = (folder: string) =>
@@ -488,7 +515,20 @@ export function FilesPanel({
           view?.kind === "binary" && (
             <div className="file-note">
               {t("binaryFilePrefix", { size: formatSize(view.size) })}
-              <a href={raw} target="_blank" rel="noopener noreferrer">
+              <a
+                href={raw}
+                target="_blank"
+                rel="noopener noreferrer"
+                title={isLocalBrowser() ? t("openRawLocalTitle") : undefined}
+                onClick={
+                  isLocalBrowser()
+                    ? (e) => {
+                        e.preventDefault();
+                        openBinaryRaw();
+                      }
+                    : undefined
+                }
+              >
                 {t("openRawLink")}
               </a>
             </div>

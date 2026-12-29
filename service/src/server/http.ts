@@ -7,6 +7,7 @@ import {
 import * as crypto from "crypto";
 import { detectImageExt } from "../storage/image";
 import { isSameOriginRequest, isUnsafeHttpMethod, json, readJson } from "./http/response";
+import { isRevealableLocalPath, revealInFileExplorer } from "./http/reveal-file";
 import { HtmlPreviews } from "./http/html-previews";
 import { VoiceRoutes } from "./http/voice";
 import { yaatLayout, ensurePrivateDir } from "../storage/layout";
@@ -125,6 +126,7 @@ interface HttpOptions {
   workspacesOf?: () => WorkspaceMatchInfo[];
   voice?: VoiceRoutes;
   onSettingsUpdated?: () => Promise<void> | void;
+  revealFile?: (abs: string) => Promise<void>;
 }
 
 // HTTP routes and the shared session boundary for WebSocket upgrades.
@@ -425,6 +427,9 @@ export class HttpHandler {
       )
         return this.handleFile(url, pathname === "/api/file/raw", res);
 
+      if (req.method === "POST" && pathname === "/api/file/reveal")
+        return void (await this.handleRevealFile(req, res));
+
       if (req.method === "GET" && (pathname === "/api/diff" || pathname === "/api/diff/file"))
         return this.handleDiff(url, pathname === "/api/diff/file", res);
 
@@ -655,6 +660,55 @@ export class HttpHandler {
   // Sessions of a project write notes/... for its notes, as its board does;
   // a file at that path in the workspace's own folder comes first. A note
   // comes with `ref`, its notes/... path, for the notes/... links in it.
+  private async handleRevealFile(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+  ): Promise<void> {
+    if (!localRequest(req)) {
+      req.resume();
+      json(res, 403, { error: "Available only to a local browser" });
+      return;
+    }
+    if (
+      req.headers["content-type"]?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json"
+    ) {
+      req.resume();
+      json(res, 415, { error: "Send JSON" });
+      return;
+    }
+    const payload = await readJson(req, res, 16 * 1024);
+    if (!payload) return;
+    const rawBody: unknown = payload.value;
+    if (!rawBody || typeof rawBody !== "object") {
+      json(res, 400, { error: "Not a path that can be revealed" });
+      return;
+    }
+    const body = rawBody as { ws?: unknown; path?: unknown; literal?: unknown };
+    const input = typeof body.path === "string" ? body.path : null;
+    if (input === null || input.length > 4096 || !isRevealableLocalPath(input)) {
+      json(res, 400, { error: "Not a path that can be revealed" });
+      return;
+    }
+    const ws = typeof body.ws === "string" ? body.ws : "";
+    const abs = this.workspacePath(ws, input || ".", body.literal === true).abs;
+    if (!path.isAbsolute(abs) || !isRevealableLocalPath(abs)) {
+      json(res, 400, { error: "Not a local path" });
+      return;
+    }
+    try {
+      const st = await fs.promises.stat(abs);
+      if (!st.isFile() && !st.isDirectory()) {
+        json(res, 400, { error: "Not a regular file" });
+        return;
+      }
+      await (this.options.revealFile ?? revealInFileExplorer)(abs);
+      json(res, 200, { ok: true });
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException | undefined)?.code;
+      json(res, code === "ENOENT" || code === "ENOTDIR" ? 404 : 500, { error: errorMessage(e) });
+    }
+  }
+
   private workspacePath(
     ws: string,
     input: string,

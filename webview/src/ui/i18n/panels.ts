@@ -538,6 +538,10 @@ export const panelMessages = {
     en: "open raw",
     "zh-CN": "查看原始文件",
   },
+  openRawLocalTitle: {
+    en: "Reveal this file in File Explorer",
+    "zh-CN": "在 Windows 文件资源管理器中定位并选中此文件",
+  },
   retry: { en: "Retry", "zh-CN": "重试" },
 
   // SessionContext panel

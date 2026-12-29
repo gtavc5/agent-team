@@ -8,6 +8,27 @@ const built = new Set();
 
 // An instance's releases need not be under the checkout. Stage the native runtime
 // beside server.js, without build intermediates, sources or other platforms.
+function copyStageTree(src, dest) {
+  const keep = (p) => !/\.(map|pdb|test\.js)$/.test(p) && !p.endsWith("obj.target");
+  if (!keep(src)) return;
+  const stat = fs.statSync(src);
+  if (stat.isDirectory()) {
+    fs.mkdirSync(dest, { recursive: true });
+    for (const entry of fs.readdirSync(src))
+      copyStageTree(path.join(src, entry), path.join(dest, entry));
+    return;
+  }
+  // Windows locks loaded .node binaries in running servers: never rewrite identical bytes.
+  if (
+    fs.existsSync(dest) &&
+    fs.statSync(dest).size === stat.size &&
+    fs.readFileSync(src).equals(fs.readFileSync(dest))
+  )
+    return;
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  fs.copyFileSync(src, dest);
+}
+
 function stagePty() {
   const root = path.resolve(import.meta.dirname, "../node_modules/node-pty");
   const target = path.join(outdir, "node_modules/node-pty");
@@ -24,10 +45,7 @@ function stagePty() {
     return;
   }
   for (const name of ["package.json", "LICENSE", "lib", native])
-    fs.cpSync(path.join(root, name), path.join(target, name), {
-      recursive: true,
-      filter: (src) => !/\.(map|pdb|test\.js)$/.test(src) && !src.endsWith("obj.target"),
-    });
+    copyStageTree(path.join(root, name), path.join(target, name));
   if (process.platform === "darwin") fs.chmodSync(path.join(target, native, "spawn-helper"), 0o755);
 }
 const releaseMarker = (name) => ({
