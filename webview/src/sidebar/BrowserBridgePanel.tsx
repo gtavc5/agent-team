@@ -13,7 +13,7 @@ const STATE_META: Record<
   connected: { label: "Connected", icon: "check", tone: "ok" },
   waiting_for_approval: { label: "Waiting for approval", icon: "clock", tone: "warn" },
   approval_denied: { label: "Approval denied", icon: "alert", tone: "warn" },
-  waiting_for_chrome: { label: "Waiting for Chrome", icon: "alert", tone: "warn" },
+  waiting_for_chrome: { label: "Waiting for browser", icon: "alert", tone: "warn" },
   waiting_for_client: { label: "Waiting for client", icon: "clock", tone: "muted" },
   bind_failed: { label: "Bind failed", icon: "alert", tone: "error" },
   unconfigured: { label: "Unconfigured", icon: "info", tone: "muted" },

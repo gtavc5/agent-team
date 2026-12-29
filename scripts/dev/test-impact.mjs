@@ -99,6 +99,7 @@ export const domains = {
   ],
   http: [
     /server\/(http|auth|browser-bridge)/,
+    e2e("browser-bridge"),
     telemetryBrowser,
     demo,
     e2e("journey-ui-preview"),

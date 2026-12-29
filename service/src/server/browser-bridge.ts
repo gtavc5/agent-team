@@ -8,6 +8,7 @@ import type { AddressInfo } from "node:net";
 import { createHash } from "node:crypto";
 import type {
   BrowserBridgeBindError,
+  BrowserBridgeBrowser,
   BrowserBridgeTabs,
   BrowserBridgeStatus,
   BrowserBridgeTransport,
@@ -108,18 +109,26 @@ function upstream(config: BrowserConfig, rpc: boolean, timeout: number) {
   });
 }
 
-const details = {
-  connected: "Chrome is connected.",
-  waiting_for_chrome: "Open Chrome and enable chrome://inspect/#remote-debugging.",
-  waiting_for_approval: "Approve remote debugging in Chrome.",
-  approval_denied: "Chrome declined the connection. Run targets to retry.",
-};
+function browserDetails(browser?: BrowserBridgeBrowser) {
+  const name =
+    browser === "edge" ? "Microsoft Edge" : browser === "chrome" ? "Chrome" : "The browser";
+  const inspect = browser
+    ? `${browser}://inspect/#remote-debugging`
+    : "chrome://inspect/#remote-debugging or edge://inspect/#remote-debugging";
+  return {
+    connected: `${name} is connected.`,
+    waiting_for_chrome: `Enable remote debugging at ${inspect}.`,
+    waiting_for_approval: `Approve remote debugging in ${browser ? name : "your browser"}.`,
+    approval_denied: `${name} declined the connection. Run targets to retry.`,
+  };
+}
+
 async function probe(
   config: BrowserConfig,
-): Promise<Pick<BrowserBridgeStatus, "state" | "detail" | "tabs">> {
+): Promise<Pick<BrowserBridgeStatus, "state" | "browser" | "detail" | "tabs">> {
   const unavailable = {
     state: "waiting_for_client",
-    detail: "Start the bridge on the Chrome machine.",
+    detail: "Enable remote debugging in Chrome or Edge, then start the bridge on that machine.",
     tabs: { state: "unavailable" },
   } as const;
   try {
@@ -138,10 +147,18 @@ async function probe(
       body += String(chunk);
       if (body.length > MAX_PROBE_BODY_BYTES) return unavailable;
     }
-    const { state, tabs } = JSON.parse(body) as {
-      state: keyof typeof details;
+    const {
+      state,
+      browser: reportedBrowser,
+      tabs,
+    } = JSON.parse(body) as {
+      state: keyof ReturnType<typeof browserDetails>;
+      browser?: unknown;
       tabs?: BrowserBridgeTabs;
     };
+    const browser =
+      reportedBrowser === "chrome" || reportedBrowser === "edge" ? reportedBrowser : undefined;
+    const details = browserDetails(browser);
     if (!Object.hasOwn(details, state)) return unavailable;
     const summary: BrowserBridgeTabs = { state: "unavailable" };
     if (
@@ -153,7 +170,7 @@ async function probe(
         summary.extensionVersion = tabs.extensionVersion;
       if (typeof tabs.expectedVersion === "string") summary.expectedVersion = tabs.expectedVersion;
     }
-    return { state, detail: details[state], tabs: summary };
+    return { state, browser, detail: details[state], tabs: summary };
   } catch {
     return unavailable;
   }
@@ -194,6 +211,7 @@ async function startBrowserBridge(
       else res.destroy();
     });
     out.on("response", (reply) => {
+      // RPC replies can carry full-page PNGs. Stream them without the status probe's body limit.
       reply.on("error", () => res.destroy());
       res.writeHead(reply.statusCode ?? 502);
       reply.pipe(res);

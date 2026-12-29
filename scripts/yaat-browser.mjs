@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import http from "node:http";
 import { once } from "node:events";
+import { writeFile } from "node:fs/promises";
 import { parseArgs } from "node:util";
 
 async function request(op, params) {
@@ -35,6 +36,10 @@ async function main() {
       times: { type: "string" },
       delay: { type: "string" },
       "max-chars": { type: "string" },
+      selector: { type: "string" },
+      "max-elements": { type: "string" },
+      out: { type: "string" },
+      "full-page": { type: "boolean" },
       links: { type: "boolean" },
       "older-than-days": { type: "string" },
     },
@@ -45,7 +50,7 @@ async function main() {
     if (!Number.isFinite(value)) throw new Error("Invalid --" + key);
     return value;
   };
-  const [command, targetId, arg] = positionals;
+  const [command, targetId, arg, value] = positionals;
   const timeoutMs = num("timeout");
   switch (command) {
     case "status":
@@ -81,8 +86,31 @@ async function main() {
       return request("bg.text", { targetId, maxChars: num("max-chars"), links: values.links });
     case "eval":
       return request("bg.eval", { targetId, expression: arg });
+    case "snapshot":
+      return request("bg.snapshot", {
+        targetId,
+        selector: values.selector,
+        maxElements: num("max-elements"),
+      });
+    case "click":
+      return request("bg.click", { targetId, selector: arg, timeoutMs });
+    case "fill":
+    case "type":
+    case "select":
+      return request("bg." + command, { targetId, selector: arg, value, timeoutMs });
+    case "press":
+      return request("bg.press", { targetId, key: arg, selector: value, timeoutMs });
+    case "screenshot": {
+      const result = await request("bg.screenshot", { targetId, fullPage: values["full-page"] });
+      const path = values.out;
+      if (path === undefined) return result;
+      const png = Buffer.from(result.base64, "base64");
+      await writeFile(path, png, { flag: "wx", mode: 0o600 });
+      return { path, bytes: png.length, format: "png" };
+    }
+    case "activate":
     case "close":
-      return request("bg.close", { targetId });
+      return request("bg." + command, { targetId });
     case "tabs": {
       if (targetId === "close")
         return request("tabs.close", {
@@ -94,7 +122,7 @@ async function main() {
     }
   }
   throw new Error(
-    "Expected status, targets, open, navigate, wait, scroll, text, eval, close or tabs list|groups|open|close",
+    "Expected status, targets, open, navigate, wait, scroll, text, eval, snapshot, click, fill, type, press, select, screenshot, activate, close or tabs list|groups|open|close",
   );
 }
 

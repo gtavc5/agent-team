@@ -170,7 +170,7 @@ delegation = "proactive"
 # Default port 9223 avoids colliding with local Chrome DevTools (9222).
 # Keep the client bridge foreground on-demand (press Ctrl-C to stop).
 # Download and copy the install command from # -> Browser bridge. Start
-# yaat-browser-bridge on the Chrome machine for subsequent connections.
+# yaat-browser-bridge on the machine running Chrome or Edge for subsequent connections.
 # Agents receive YAAT_BROWSER_CLI, YAAT_BROWSER_BRIDGE_URL, and
 # YAAT_BROWSER_BRIDGE_STATUS_URL automatically when the bridge is bound.
 # ---------------------------------------------------------------------------
@@ -181,7 +181,7 @@ delegation = "proactive"
 # socket = "~/.cache/yaat/cdp.sock"
 # For TCP, replace socket with BOTH settings below. Start the bridge with
 # --remote-port 19222 instead of --remote-socket and set YAAT_BROWSER_TOKEN
-# privately on the Chrome machine. Non-loopback endpoints require https://.
+# privately on the browser machine. Non-loopback endpoints require https://.
 # http_endpoint = "http://127.0.0.1:19222"
 # token = "<same secret as YAAT_BROWSER_TOKEN>"
 

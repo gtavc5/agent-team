@@ -293,15 +293,26 @@ it("renders browser bridge states, install command, download link, and refresh",
   await refresh({ ...base, port: 9223, state: "waiting_for_client", detail: "Start the bridge." });
   expect(panel.textContent).toContain("Waiting for client");
   expect(panel.textContent).toContain("127.0.0.1:9223 (socket)");
-  await refresh({
-    ...base,
-    port: 9223,
-    state: "waiting_for_chrome",
-    detail: "Open Chrome.",
-    tabs: { state: "waiting_for_extension" },
-  });
-  expect(panel.textContent).toContain("Waiting for Chrome");
-  expect(panel.textContent).toContain("Tabs · Optional · Not connected");
+  for (const [browser, detail] of [
+    ["edge", "Enable remote debugging at edge://inspect/#remote-debugging."],
+    ["chrome", "Enable remote debugging at chrome://inspect/#remote-debugging."],
+    [
+      undefined,
+      "Enable remote debugging at chrome://inspect/#remote-debugging or edge://inspect/#remote-debugging.",
+    ],
+  ] as const) {
+    await refresh({
+      ...base,
+      port: 9223,
+      state: "waiting_for_chrome",
+      browser,
+      detail,
+      tabs: { state: "waiting_for_extension" },
+    });
+    expect(panel.textContent).toContain("Waiting for browser");
+    expect(panel.textContent).toContain(detail);
+    expect(panel.textContent).toContain("Tabs · Optional · Not connected");
+  }
 });
 
 it("renders active and cancelled host review status pills in the sidebar", async () => {
