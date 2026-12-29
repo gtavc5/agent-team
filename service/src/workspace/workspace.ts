@@ -2272,6 +2272,9 @@ export class Workspace {
   clearContext(agentId: string): boolean {
     const entry = this.agents.get(agentId);
     if (!entry) return false;
+    if (!entry.session.isRunning && entry.dispatch.phase.kind === "idle") {
+      entry.session.releaseUnverifiedIsolation?.();
+    }
     if (this.dispatcher.dispatchHeld(entry)) return false;
     if (this.hasWork(entry) && entry.turns.input) entry.turns.input.stopped = "user";
     entry.turns.pendingFailures = [];

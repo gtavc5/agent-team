@@ -8,7 +8,7 @@ import {
   openPiSession,
 } from "../unit/helpers/pi-wire-harness";
 import type { ToPi, PanelSocket } from "../../src/session/panel-socket";
-import { expect } from "vitest";
+import { expect, vi } from "vitest";
 import { PiRpcClient, type PiRpcSpawnOptions } from "../../src/session/pi-rpc";
 import type { Entry, PiFrame } from "./fixture";
 
@@ -26,6 +26,7 @@ export class PiRpcPlayer {
   private peer?: PanelSocket;
   private stdout?: PassThrough;
   private exit?: (code: number) => void;
+  private rpc?: PiRpcClient;
   private promptCount = 0;
   private input?: PiFrame;
   private snapshot?: unknown;
@@ -95,8 +96,18 @@ export class PiRpcPlayer {
     const { child, exit } = fakePiChild(stdout);
     this.exit = exit;
     stdin.on("finish", () => exit(0));
-    return new PiRpcClient({ stdin, stdout, child }, { requestTimeoutMs: 1500 });
+    return (this.rpc = new PiRpcClient({ stdin, stdout, child }, { requestTimeoutMs: 1500 }));
   };
+
+  failAcpIsolation(error: Extract<Entry, { acpFault: unknown }>["acpFault"]["isolationError"]) {
+    const rpc = this.rpc;
+    if (!rpc) throw new Error("No Pi connection to isolate");
+    // Only the OS-probe outcome is injected; the RPC transport actually closes.
+    vi.spyOn(rpc, "isolateAcp").mockImplementationOnce(async () => {
+      await rpc.shutdown();
+      throw new Error(error);
+    });
+  }
 
   private persistPrompt(command: PiFrame): void {
     const parentId = this.promptCount ? `entry-${this.promptCount}` : null;

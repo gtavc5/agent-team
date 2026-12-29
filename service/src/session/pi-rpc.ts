@@ -9,7 +9,11 @@ import { EventEmitter, once } from "node:events";
 import type { Readable, Writable } from "node:stream";
 import { LfJsonLineDecoder } from "./lf-json";
 import { promisify } from "node:util";
-import { captureAcpExit, type AcpProcessTarget } from "./acp/process-exit";
+import {
+  AcpProcessStillRunningError,
+  captureAcpExit,
+  type AcpProcessTarget,
+} from "./acp/process-exit";
 import { retireOnEof } from "./retire";
 import { explainSpawnError } from "./spawn-error";
 import { windowsPiEntry } from "./pi-package-entry";
@@ -252,14 +256,34 @@ export class PiRpcClient extends EventEmitter {
 
   async isolateAcp(target?: AcpProcessTarget): Promise<void> {
     const child = this.transport.child;
-    let confirm: (() => Promise<void>) | undefined;
+    let captured: Awaited<ReturnType<typeof captureAcpExit>> | undefined;
     try {
       if (child && !child.pid) throw Error("Pi process identity unavailable");
-      if (child?.pid) confirm = await captureAcpExit(child.pid, target);
+      if (child?.pid) captured = await captureAcpExit(child.pid, target);
     } finally {
-      await this.shutdown();
+      try {
+        await this.shutdown();
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const piAlive = !!child && child.exitCode === null && child.signalCode === null;
+        if (captured) {
+          const checkExited = captured.checkExited;
+          const probe = async () =>
+            (!child || child.exitCode !== null || child.signalCode !== null) &&
+            (await checkExited());
+          throw new AcpProcessStillRunningError(probe, message);
+        }
+        if (piAlive) {
+          throw new AcpProcessStillRunningError(
+            () => Promise.resolve(child.exitCode !== null || child.signalCode !== null),
+            message,
+            true,
+          );
+        }
+        throw error;
+      }
     }
-    await confirm?.();
+    await captured?.confirm();
   }
 
   async shutdown(totalTimeoutMs = 10_000): Promise<void> {

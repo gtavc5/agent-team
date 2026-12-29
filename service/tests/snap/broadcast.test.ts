@@ -5,8 +5,13 @@ import type { StreamEvent } from "../../src/session/types";
 import { LocalHost, HostRegistry } from "../../src/session/host";
 import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
 import { type AgentRuntimeInfo } from "../../src/workspace/types";
-import { summarizeMessages, toWireEvent, wireMessage } from "../../src/workspace/summary";
-import { streamEventFrame } from "../../src/server/transcript-wire";
+import { summarizeMessages, toWireEvent } from "../../src/workspace/summary";
+import {
+  messageDetailsFrame,
+  newMessageFrame,
+  streamEventFrame,
+  workspaceMessagesFrame,
+} from "../../src/server/transcript-wire";
 import { readTracePage } from "../../../shared/subagent-trace";
 import type { ServerWsMessage } from "../../../shared/ws-protocol";
 import { nativeTape, summary } from "./native-tools";
@@ -39,13 +44,13 @@ async function captureBroadcast(backend: Backend, rec: Recording, fixture: Fixtu
   const frames: Frame[] = [];
   const liveAgents = new Map<string, AgentRuntimeInfo>();
   const at = () => Date.now();
+  let heldParity: { live: Frame[]; page: ServerWsMessage; details: ServerWsMessage[] } | undefined;
   const cb: WorkspaceCallbacks = {
     onAgentUpdated: (_ws, agent) => {
       liveAgents.set(agent.id, clone(agent));
       frames.push({ type: "agent_updated", t: at(), agent: clone(agent) });
     },
-    onNewMessage: (_ws, message) =>
-      frames.push({ type: "new_message", t: at(), message: clone(wireMessage(message)) }),
+    onNewMessage: (ws, message) => frames.push({ ...clone(newMessageFrame(ws, message)), t: at() }),
     onStreamEvent: (...args) => {
       const frame = streamEventFrame(...args);
       frames.push({ ...clone(frame), t: at() });
@@ -84,9 +89,20 @@ async function captureBroadcast(backend: Backend, rec: Recording, fixture: Fixtu
         ...clone(patch ?? {}),
       }),
   };
-  const replayed = await replaySnap(backend, rec, fixture, cb);
+  const replayed = await replaySnap(backend, rec, fixture, cb, undefined, undefined, (name, ws) => {
+    if (name !== "afterStop") return;
+    heldParity = {
+      live: clone(frames),
+      page: clone(workspaceMessagesFrame(ws, undefined, undefined)),
+      details: ws.messages
+        .filter((m) => m.kind === "agent")
+        .map((reply) => clone(messageDetailsFrame(ws.id, reply))),
+    };
+  });
   return {
     frames,
+    heldParity,
+    workspace: replayed.workspace,
     messages: replayed.messages,
     workspaceState: replayed.workspaceState,
     liveAgents,
@@ -177,6 +193,7 @@ const FIXTURES: Array<[Backend, string]> = [
   ["codex", "session-lifecycle"],
   ["pi", "basic-turn"],
   ["pi", "antigravity-acp-turn"],
+  ["pi", "acp-isolation-hold"],
   ["pi", "tools-bash-edit"],
   ["pi", "crash-and-restore"],
   ["pi", "pi-subagents-foreground"],
@@ -467,10 +484,8 @@ describe("broadcast parity", () => {
   for (const [backend, name] of FIXTURES) {
     for (const mode of ["each", "hidden"] as const) {
       it(`${backend}/${name} (${mode} flush): client converges on the whole message, live view closed`, async () => {
-        const { frames, messages, workspaceState, liveAgents } = await replayBroadcast(
-          backend,
-          name,
-        );
+        const { frames, heldParity, workspace, messages, workspaceState, liveAgents } =
+          await replayBroadcast(backend, name);
         for (const agent of liveAgents.values()) expect(agent.compacting).toBeUndefined();
         // Thinking deltas are relayed, never persisted.
         const deltas = frames.filter(
@@ -507,6 +522,31 @@ describe("broadcast parity", () => {
             clone((sm.events ?? []).map(toWireEvent)),
           );
         });
+        if (name === "acp-isolation-hold") {
+          expect(heldParity).toBeDefined();
+          const heldLive = clientFold(heldParity!.live, mode).msgs;
+          const heldReopened = clientFold(
+            [
+              { ...heldParity!.page, t: 0 },
+              ...heldParity!.details.map((frame) => ({ ...frame, t: 0 })),
+            ],
+            mode,
+          ).msgs;
+          expect(heldLive.some((m) => m.kind === "user" && m.status === "queued")).toBe(true);
+          expect(clone(heldReopened)).toEqual(clone(heldLive));
+
+          const page = workspaceMessagesFrame(workspace, undefined, undefined);
+          // Reconnect initially receives summaries; expand each reply as a reader would.
+          const replies = messages.filter((message) => message.kind === "agent");
+          const reopened = clientFold(
+            [
+              { ...page, t: 0 },
+              ...replies.map((reply) => ({ ...messageDetailsFrame(workspace.id, reply), t: 0 })),
+            ],
+            mode,
+          ).msgs;
+          expect(clone(reopened)).toEqual(clone(msgs));
+        }
         for (const span of spans) expect(span.closedAt, span.messageId).not.toBeNull();
         if (backend === "pi" && hasThinking) {
           expect(

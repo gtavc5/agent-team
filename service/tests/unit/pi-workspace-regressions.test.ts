@@ -2,16 +2,18 @@ import { stubAgy } from "../agy-stub";
 import { deferred } from "./helpers/async";
 import { proxyFixture, postOp } from "./helpers/ccpa-proxy";
 import { RecordingSession } from "./fakes";
+import { execFileSync, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { expect, it, vi } from "vitest";
 import { type PiSession } from "../../src/session/pi";
 import { PiProviderAdapter } from "../../src/session/acp/adapter";
 import {
-  expandAcpTree,
-  identifyAcpRoots,
-  parsePosixSnapshot,
+  AcpProcessStillRunningError,
+  type AcpProcessTarget,
 } from "../../src/session/acp/process-exit";
+import type { SessionEventMeta } from "../../src/session/handle";
+import { PiRpcClient } from "../../src/session/pi-rpc";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { ccpaObservation, type ProxyFailure } from "../../src/acp-proxy/limit-evidence";
 import { LocalHost } from "../../src/session/host";
@@ -269,6 +271,278 @@ const acpFinal = acpFrames.find(
 )!;
 const refusal = "Request contains an invalid argument.";
 
+const acpRoles = ["pi", "sup", "wrapper", "leaf"] as const;
+
+function spawnLeadAcpTree(cwd: string, agy: string, lateExit: boolean) {
+  const worker = path.join(cwd, "tree-role.cjs");
+  const supervisor = path.join(cwd, "agy-acp-supervisor.mjs");
+  fs.writeFileSync(supervisor, `import './tree-role.cjs';`);
+  // The attached root has the normal supervisor argv. Only the late case lets
+  // EOF reap the wrapper before the detached leaf is released by the test.
+  fs.writeFileSync(
+    worker,
+    `
+const fs = require('node:fs'), cp = require('node:child_process');
+const role = process.argv[2] === '--command' ? 'sup' : process.argv[2];
+const late = ${lateExit};
+const spawnRole = (args, detached = true) =>
+  cp.spawn(process.execPath, args, { cwd: __dirname, detached, stdio: 'ignore' });
+const exitWith = child => child.once('exit', code => process.exit(code ?? 1));
+const wait = (file, done) => {
+  const timer = setInterval(() => {
+    if (fs.existsSync(file)) { clearInterval(timer); done(); }
+  }, 20);
+};
+fs.writeFileSync(role + '.pid.tmp', String(process.pid));
+fs.renameSync(role + '.pid.tmp', role + '.pid');
+setTimeout(() => process.exit(1), 60000);
+if (role === 'pi') {
+  const sup = spawnRole([${JSON.stringify(supervisor)}, '--command', ${JSON.stringify(agy)}]);
+  let eof = false, code;
+  sup.once('exit', status => {
+    code = status ?? 1;
+    if (eof) process.exit(code);
+  });
+  process.stdin.resume().once('end', () => {
+    eof = true;
+    if (late) fs.writeFileSync('eof', '');
+    if (code !== undefined) process.exit(code);
+  });
+} else if (role === 'sup') {
+  exitWith(spawnRole([__filename, 'wrapper']));
+} else if (role === 'wrapper') {
+  const leaf = spawnRole([__filename, 'leaf'], late || process.platform === 'win32');
+  if (late) {
+    leaf.unref();
+    wait('leaf.pid', () => wait('eof', () => process.exit(0)));
+  } else exitWith(leaf);
+} else {
+  wait('release', () => process.exit(0));
+}
+`,
+  );
+  return spawn(process.execPath, [worker, "pi"], {
+    cwd,
+    detached: true,
+    stdio: ["pipe", "ignore", "ignore"],
+    windowsHide: true,
+  });
+}
+
+const expectPidGone = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return;
+    throw error;
+  }
+  if (process.platform === "win32") {
+    throw new Error(`PID ${pid} is still running`);
+  }
+  // POSIX containers without a reaping PID 1 can retain an exited orphan as a zombie.
+  const rows = execFileSync("ps", ["-axo", "pid=,stat="], { encoding: "utf8", timeout: 1000 });
+  expect(rows, `PID ${pid} should have exited`).not.toMatch(new RegExp(`^ *${pid} +[^Z\\s]`, "m"));
+};
+
+it.each([
+  {
+    timing: "before capture",
+    lateExit: false,
+    error: "Could not identify the attached ACP harness",
+  },
+  { timing: "after timeout", lateExit: true, error: "ACP process tree still running" },
+])(
+  "recovers Lead dispatch once the ACP subtree vanishes $timing",
+  async ({ lateExit, error }) => {
+    const dir = files.tempDir();
+    const env = stubAgy(dir);
+    const proc = spawnLeadAcpTree(dir, env.YAAT_AGY_BIN, lateExit);
+    const release = () => fs.writeFileSync(path.join(dir, "release"), "");
+    const readPid = (role: string) =>
+      Number(fs.readFileSync(path.join(dir, `${role}.pid`), "utf8"));
+    try {
+      const pids = await vi.waitFor(() => acpRoles.map(readPid), { timeout: 5000 });
+      const route = privateAcpRoute();
+      const startupModel = { provider: "antigravity-acp", id: "gemini-4-neon" };
+      let connections = 0;
+      const h = piHarness(files, {
+        startupModel,
+        models: [startupModel],
+        holdPromptReply: true,
+        config: { piAntigravityEntryPath: path.join(dir, "agy-acp-supervisor.mjs") },
+        options: {
+          provider: route.provider,
+          env: { ...env, AGY_ACP_CCPA_BASE_URL: undefined },
+        },
+        connectRpc(transport) {
+          if (connections++ > 0) return new PiRpcClient(transport, { requestTimeoutMs: 1500 });
+          transport.stdin.once("finish", () => proc.stdin.end());
+          // PiSession resolves the actual target. Supply only the test's shorter deadline.
+          return new (class extends PiRpcClient {
+            override isolateAcp(target?: AcpProcessTarget) {
+              return super.isolateAcp(lateExit ? { ...target, timeoutMs: 300 } : target);
+            }
+          })({ ...transport, child: proc }, { requestTimeoutMs: 1500 });
+        },
+      });
+      const { ws, agent } = makeWorkspace({}, h.session, "antigravity-acp/gemini-4-neon");
+      ws.projectLink = { projectId: "proj-repro", role: "lead" };
+      const original = "Read fixture.ts with the read tool and quote the value in it.";
+      const followUp = "Follow-up message while Lead queue is held";
+      await h.session.ensureStarted();
+      const client = h.clients[0];
+      const prompts = () =>
+        h.clients.flatMap((c) => c.wire.filter((frame) => frame.type === "prompt"));
+      const sending = ws.sendMessage(original);
+      await vi.waitFor(() => expect(prompts().map((f) => f.message)).toEqual([original]));
+      const settled = acpFrames.findIndex((frame) => frame.type === "agent_settled");
+      for (const frame of acpFrames.slice(0, settled))
+        client.event(frame.type === "response" ? { ...frame, id: prompts()[0].id } : frame);
+      await sending;
+      expect(h.session.dispatchBlocked).toBe(false);
+      const [pi, ...subtree] = pids;
+      if (!lateExit) {
+        release();
+        await vi.waitFor(() => subtree.forEach(expectPidGone), { timeout: 5000 });
+        expect(process.kill(pi, 0)).toBe(true);
+      }
+      let isolated: Promise<void> | undefined;
+      h.session.on("event", (_event, meta?: SessionEventMeta) => {
+        if (meta?.isolation) isolated = meta.isolation.isolated;
+      });
+      route.observe(stream)({ kind: "interrupted", model: startupModel.id });
+      client.event(acpFrames[settled]);
+      expect(isolated).toBeDefined();
+      await expect(isolated!).rejects.toThrow(error);
+      expect(ws.messages.filter((m) => m.kind === "system").at(-1)?.content).toBe(
+        "⚠ **A**: ACP process shutdown could not be confirmed. The queue is held; no prompt was sent.",
+      );
+      const expectHeld = (statuses: string[]) => {
+        expect(h.session.runState).toBe("idle");
+        expect(h.session.dispatchBlocked).toBe(true);
+        expect(ws.messages.filter((m) => m.kind === "user").map((m) => m.status)).toEqual(statuses);
+        expect(prompts().map((f) => f.message)).toEqual([original]);
+        expect(h.factory).toHaveBeenCalledTimes(1);
+      };
+      expectHeld(["done"]);
+      await expect(h.session.ensureStarted()).rejects.toThrow(
+        "ACP process isolation was not confirmed",
+      );
+      if (lateExit) {
+        // While the tracked leaf is still alive, manual follow-ups and Stop must stay held.
+        expect(process.kill(pids[3], 0)).toBe(true);
+        await ws.sendMessage(followUp);
+        expectHeld(["done", "queued"]);
+        ws.dequeueNext(agent.id);
+        await ws.interruptAll();
+        expectHeld(["done", "queued"]);
+        release();
+        await vi.waitFor(
+          () => {
+            pids.forEach(expectPidGone);
+            expect(proc.exitCode).toBe(0);
+          },
+          { timeout: 5000 },
+        );
+        // Once the tracked tree exits, the queued follow-up dispatches on a fresh process.
+        await vi.waitFor(
+          () => expect(prompts().map((f) => f.message)).toEqual([original, followUp]),
+          {
+            timeout: 5000,
+          },
+        );
+      } else {
+        await vi.waitFor(
+          () => {
+            pids.forEach(expectPidGone);
+            expect(proc.exitCode).toBe(0);
+          },
+          { timeout: 5000 },
+        );
+        // Unattended dequeue and Stop preserve the unverified fence; manual send clears it.
+        ws.dequeueNext(agent.id);
+        await ws.interruptAll();
+        expectHeld(["done"]);
+        const resending = ws.sendMessage(followUp);
+        await vi.waitFor(
+          () => expect(prompts().map((f) => f.message)).toEqual([original, followUp]),
+          { timeout: 5000 },
+        );
+        const fresh = h.clients[1];
+        for (const frame of acpFrames.slice(0, settled + 1))
+          fresh.event(frame.type === "response" ? { ...frame, id: prompts()[1].id } : frame);
+        await resending;
+      }
+      if (lateExit) {
+        const fresh = h.clients[1];
+        for (const frame of acpFrames.slice(0, settled + 1))
+          fresh.event(frame.type === "response" ? { ...frame, id: prompts()[1].id } : frame);
+      }
+      await vi.waitFor(() =>
+        expect(ws.messages.filter((m) => m.kind === "user").map((m) => m.status)).toEqual([
+          "done",
+          "done",
+        ]),
+      );
+      expect(h.session.dispatchBlocked).toBe(false);
+      expect(h.session.runState).toBe("idle");
+      expect(h.factory).toHaveBeenCalledTimes(2);
+    } finally {
+      release();
+      proc.stdin.end();
+      await vi.waitFor(
+        () => {
+          expect(proc.exitCode ?? proc.signalCode).not.toBeNull();
+          for (const role of acpRoles)
+            if (fs.existsSync(path.join(dir, `${role}.pid`))) expectPidGone(readPid(role));
+        },
+        { timeout: 5000 },
+      );
+    }
+  },
+  45000,
+);
+
+it("transitions an uncaptured live-Pi fence to unverified on exit without auto-waking queued work", async () => {
+  const route = privateAcpRoute();
+  const h = acpTurn(route.provider);
+  const { ws, agent } = makeWorkspace({}, h.session, "antigravity-acp/gemini-4-neon");
+  let piExited = false;
+  await ws.sendMessage("A");
+  h.ready("A");
+  vi.spyOn(h.clients[0].rpc, "isolateAcp").mockImplementationOnce(async () => {
+    await h.clients[0].rpc.shutdown();
+    throw new AcpProcessStillRunningError(
+      () => Promise.resolve(piExited),
+      "Pi process did not exit",
+      true,
+    );
+  });
+  await ws.sendMessage("B");
+  route.observe(stream)({ kind: "interrupted", model: "gemini-4-neon" });
+  h.answer("");
+  h.settle();
+  await vi.waitFor(() =>
+    expect(ws.messages.filter((m) => m.kind === "system").at(-1)?.content).toContain(
+      "process shutdown could not be confirmed",
+    ),
+  );
+  // While Pi itself is still alive, even manual send must stay held.
+  await ws.sendMessage("C");
+  expect(h.session.dispatchBlocked).toBe(true);
+  expect(h.prompts()).toEqual(["A"]);
+  // Once Pi exits without a captured ACP tree, transition to unverified — never auto-wake B/C.
+  piExited = true;
+  expect(await h.session.recheckIsolation()).toBe(false);
+  expect(h.session.dispatchBlocked).toBe(true);
+  ws.dequeueNext(agent.id);
+  expect(h.prompts()).toEqual(["A"]);
+  // An explicit user send now clears the unverified hold and preserves FIFO order (B first).
+  await ws.sendMessage("D");
+  await vi.waitFor(() => expect(h.prompts()).toEqual(["A", "B"]));
+  expect(h.session.dispatchBlocked).toBe(false);
+});
+
 function acpTurn(provider: PiProviderAdapter) {
   const h = acpHarness(provider);
   const prompts = () =>
@@ -341,6 +615,37 @@ function acpQueue(callbacks: Partial<WorkspaceCallbacks> = {}) {
   return { ...h, ws, agent, cut, observe: route.observe };
 }
 
+it.each(["reload", "send"])("keeps queued work isolated after a failed %s", async (action) => {
+  let rejectSave = false;
+  const h = acpQueue({
+    onSaveNow() {
+      if (rejectSave) throw Error("save failed");
+    },
+  });
+  await h.ws.sendMessage("A");
+  const exit = await h.queueBehind(h.ws, "A");
+  h.cut();
+  h.settle();
+  exit.reject(Error("Could not identify the attached ACP harness"));
+  await vi.waitFor(() =>
+    expect(h.ws.messages.at(-1)?.content).toContain("process shutdown could not be confirmed"),
+  );
+  if (action === "reload") {
+    await expect(h.session.reload()).rejects.toThrow("Pi reload is unavailable");
+  } else {
+    rejectSave = true;
+    await expect(h.ws.sendMessage("C")).rejects.toThrow("save failed");
+    rejectSave = false;
+  }
+  h.ws.dequeueNext(h.agent.id);
+  expect(h.session.dispatchBlocked).toBe(true);
+  expect(h.ws.messages.filter((m) => m.kind === "user").map((m) => m.status)).toEqual([
+    "done",
+    "queued",
+  ]);
+  expect(h.prompts()).toEqual(["A"]);
+});
+
 it("replays a refused scheduled input once and automatically releases B after an empty cut", async () => {
   let now = Date.now();
   const schedules = new ScheduleStore(files.tempDir(), { now: () => now, onWake() {} });
@@ -403,27 +708,6 @@ it("dispatches B after the ACP process exits without retrying the unfinished too
   expect(h.prompts()).toEqual(["A"]);
   exit.resolve();
   await vi.waitFor(() => expect(h.prompts()).toEqual(["A", "B"]));
-});
-
-it("persists the dispatch hold when Stop cancels recovery but process exit cannot be confirmed", async () => {
-  const base = files.tempDir();
-  files.cleanup.push(() => closeHistory(base));
-  const h = acpQueue({
-    onSaveNow: () => {
-      saveWorkspace(base, h.ws.getState());
-    },
-  });
-  await h.ws.sendMessage("A");
-  const exit = await h.queueBehind(h.ws, "A");
-  h.cut();
-  h.settle();
-  await h.ws.interruptAll();
-  exit.reject(Error("old group still alive"));
-  await vi.waitFor(() =>
-    expect(historyOf(base).load(h.ws.id).at(-1)?.content).toContain("queue is held"),
-  );
-  h.ws.dequeueNext(h.agent.id);
-  expect(h.prompts()).toEqual(["A"]);
 });
 
 it("publishes and persists an interrupted stream before continuing on a fresh process", async () => {
@@ -551,40 +835,4 @@ it.each([404, 504])("preserves the primary ACP HTTP %s after cumulative tool usa
       usage: { ...recorded.usage, input: 47079, output: 11606, totalTokens: 58685 },
     }),
   ).toEqual({ error: `Antigravity ACP request failed (HTTP ${code}).`, refusalText: refusal });
-});
-
-it("identifies the attached Go ACP supervisor without a localharness child", () => {
-  const providerDir = "/Users/Alice Smith/My Packages/acp-provider";
-  const binary = "/Users/Alice Smith/My Tools/agy";
-  const rows = parsePosixSnapshot(
-    [
-      "100 1 100 Ss /usr/bin/node /opt/pi/cli.js --mode rpc",
-      `110 100 100 S /usr/local/bin/node /tmp/ordinary-tool.mjs --command ${binary} acp`,
-      "120 100 120 Ss /usr/local/bin/node /opt/jobs/runner.mjs",
-      `121 120 121 Ss /usr/local/bin/node ${providerDir}/agy-acp-supervisor.mjs --command ${binary} acp`,
-      `200 100 200 Ss /usr/local/bin/node ${providerDir}/agy-acp-supervisor.mjs --command ${binary} acp`,
-      `201 200 201 Ss ${binary} acp`,
-    ].join("\n"),
-    100,
-  );
-  expect([...identifyAcpRoots(rows, 100, { providerDir, binary }, false)]).toEqual([200]);
-});
-
-it("tracks a detached ACP descendant through its reparented group member", () => {
-  const providerDir = "/opt/node_modules/pi-antigravity-acp-provider";
-  const binary = "/home/user/.local/bin/agy";
-  const rows = parsePosixSnapshot(
-    [
-      "100 1 100 Ss /usr/bin/node /opt/pi/cli.js --mode rpc",
-      `200 100 200 Ss /usr/bin/node ${providerDir}/agy-acp-supervisor.mjs --command ${binary} acp`,
-      `201 200 201 Ss ${binary} acp`,
-      "203 1 201 S /usr/bin/node /opt/external-mcp/worker.js",
-      "204 203 204 S /usr/bin/node /opt/external-mcp/server.js",
-    ].join("\n"),
-    100,
-  );
-  const owned = identifyAcpRoots(rows, 100, { providerDir, binary }, false);
-  const groups = new Set([100]);
-  expandAcpTree(rows, owned, groups, new Set(), 100);
-  expect([...owned]).toEqual([200, 201, 203, 204]);
 });

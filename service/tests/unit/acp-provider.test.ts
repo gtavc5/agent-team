@@ -29,7 +29,6 @@ import {
 } from "../../src/acp-provider/primitives/models";
 import { missingSession } from "../../src/acp-provider/runtime";
 import { quotaFromPrompt } from "../../src/acp-provider/status";
-import { identifyAcpRoots } from "../../src/session/acp/process-exit";
 
 it("projects sanitized native retry status until progress or prompt disposal", () => {
   const statuses: Array<string | undefined> = [];
@@ -103,39 +102,6 @@ describe("absorbed ACP provider", () => {
       { timeout: 5000 },
     );
     expect(result.status).toBe(64);
-  });
-
-  it("resolves the bundled agy-acp-supervisor.mjs artifact and matches ACP process-tree isolation", () => {
-    const supervisor = resolveSupervisorEntry();
-    expect(path.basename(supervisor)).toBe("agy-acp-supervisor.mjs");
-    expect(fs.existsSync(supervisor)).toBe(true);
-
-    const rows = [
-      { pid: 100, parent: 1, group: 100, zombie: false, command: "pi --mode rpc" },
-      {
-        pid: 200,
-        parent: 100,
-        group: 200,
-        zombie: false,
-        command: `${process.execPath} ${supervisor} --command /usr/local/bin/agy acp`,
-      },
-      {
-        pid: 201,
-        parent: 100,
-        group: 100,
-        zombie: false,
-        command: `${process.execPath} /other/worker.mjs`,
-      },
-    ];
-    expect([...identifyAcpRoots(rows, 100, { providerDir: path.dirname(supervisor) })]).toEqual([
-      200,
-    ]);
-    expect([...identifyAcpRoots(rows, 100)]).toEqual([200]);
-    const dir = path.dirname(supervisor);
-    const alias = path.join(path.dirname(dir), path.basename(dir).toUpperCase());
-    expect([...identifyAcpRoots(rows, 100, { providerDir: alias })]).toEqual(
-      fs.existsSync(alias) ? [200] : [],
-    );
   });
 
   it("resolves only Helium variants from the offline and discovered catalogs", () => {

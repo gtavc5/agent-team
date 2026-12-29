@@ -13,6 +13,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { expect, vi } from "vitest";
 import type { SessionConfig, StreamEvent } from "../../src/session/types";
 import { PiSession } from "../../src/session/pi";
+import { PiProviderAdapter, type ProviderProxy } from "../../src/session/acp/adapter";
 import { PanelBridge, type PanelSessionRegistration } from "../../src/session/panel-bridge";
 import { ProjectManager, type ProjectHost } from "../../src/project/manager";
 import { ObjectiveStore } from "../../src/project/objectives";
@@ -223,8 +224,9 @@ export async function replay(
   cb?: WorkspaceCallbacks,
   usageRecorder?: UsageRecorder,
   lifecycleDir?: string,
+  onCheck?: (name: string, ws: Workspace) => void,
 ): Promise<Replay> {
-  if (backend === "pi") return replayPi(rec, fixture, cb, usageRecorder, lifecycleDir);
+  if (backend === "pi") return replayPi(rec, fixture, cb, usageRecorder, lifecycleDir, onCheck);
   const model = rec.header.model || DEFAULT_MODEL[backend];
   const host = new SnapHost("local", "Local", undefined, usageRecorder);
   const registry = new HostRegistry();
@@ -340,6 +342,7 @@ async function replayPi(
   cb?: WorkspaceCallbacks,
   usageRecorder?: UsageRecorder,
   lifecycleDir?: string,
+  onCheck?: (name: string, ws: Workspace) => void,
 ): Promise<Replay> {
   const base = Date.parse(rec.header.recordedAt) - (rec.entries.at(-1)?.t ?? 0);
   if (vi.isFakeTimers()) vi.setSystemTime(base);
@@ -367,6 +370,16 @@ async function replayPi(
     context?.contextWindow ?? 1000,
   );
   const env = stubAgy(dir);
+  let monitor: Parameters<ProviderProxy["registerSession"]>[0] | undefined;
+  const proxy: ProviderProxy | undefined = rec.entries.some((entry) => "acpFault" in entry)
+    ? {
+        url: "http://127.0.0.1:12345",
+        registerSession(listener) {
+          monitor = listener;
+          return { url: this.url, dispose: () => (monitor = undefined) };
+        },
+      }
+    : undefined;
   const sessions: PiSession[] = [];
   const events: StreamEvent[] = [];
   const states: string[] = [];
@@ -389,7 +402,8 @@ async function replayPi(
             recordUsage: this.workspaceUsageRecorder(config.workspaceId)?.recordUsage,
             rpcFactory: player.connect,
             readyTimeoutMs: 1500,
-            env,
+            provider: proxy && new PiProviderAdapter(proxy),
+            env: proxy ? { ...env, AGY_ACP_CCPA_BASE_URL: undefined } : env,
           },
         );
         sessions.push(session);
@@ -402,8 +416,17 @@ async function replayPi(
   const callbacks: WorkspaceCallbacks = {
     ...noopCallbacks,
     ...cb,
+    onNewMessage(id, message) {
+      cb?.onNewMessage(id, message);
+      if (
+        message.kind === "system" &&
+        message.content.includes("process shutdown could not be confirmed")
+      )
+        handled.emit("isolation_warning");
+    },
   };
   const ws = new Workspace("ws", "t", "p", "local", dir, registry, callbacks);
+  if (fixture.piLead) ws.projectLink = { projectId: "proj-repro", role: "lead" };
   ws.on((event) => {
     if (event.type === "ui_dialog_request") {
       pi.dialogs.push({ kind: "request", id: event.dialog.requestId });
@@ -429,8 +452,10 @@ async function replayPi(
       ws.agentInfo(ws.agents.get(agent.id)!).lastStreamAt,
       ws.messages.at(-1)?.waitingSince,
     ];
+    let isolationArmed = false;
     for (const entry of rec.entries) {
       const type = "frame" in entry && (entry.frame as PiFrame).type;
+      if (isolationArmed) expect(type).toBe("agent_settled");
       const beforeRetry = (type === "auto_retry_start" || type === "auto_retry_end") && clocks();
       if (vi.isFakeTimers()) vi.setSystemTime(base + entry.t);
       if ("step" in entry) {
@@ -469,6 +494,8 @@ async function replayPi(
             const checkpoint: PiCheckpoint = {
               steerTurnId: session.steerTurnId,
               runState: session.runState,
+              dispatchBlocked: session.dispatchBlocked,
+              connections: player.connections,
               userStatuses: ws.messages.filter((m) => m.kind === "user").map((m) => m.status),
               prompts: player.sent.filter((m) => m.type === "prompt").map((m) => String(m.message)),
               terminalCount: events.filter((e) => e.kind === "result" || e.kind === "error").length,
@@ -489,14 +516,28 @@ async function replayPi(
                 ?.generation,
             };
             pi.checkpoints[step.name] = structuredClone(checkpoint);
+            onCheck?.(step.name, ws);
             break;
           }
           default:
             throw new Error(`Unsupported Pi step ${step.op}`);
         }
       } else if ("sent" in entry) await player.expect(entry.sent as PiFrame);
-      else if ("frame" in entry) player.play(entry.frame as PiFrame);
-      else if ("panel" in entry) {
+      else if ("acpFault" in entry) {
+        const observe = monitor?.("streamGenerateContent");
+        if (!observe) throw new Error("ACP fault needs an admitted provider turn");
+        observe(entry.acpFault.observation);
+        player.failAcpIsolation(entry.acpFault.isolationError);
+        isolationArmed = true;
+      } else if ("frame" in entry) {
+        // The warning fences both the isolation rejection and the Workspace's handling of it.
+        const warning = isolationArmed
+          ? once(handled, "isolation_warning", { signal: AbortSignal.timeout(1500) })
+          : undefined;
+        player.play(entry.frame as PiFrame);
+        if (warning) await warning;
+        isolationArmed = false;
+      } else if ("panel" in entry) {
         const done = once(handled, "jobs_changed", { signal: AbortSignal.timeout(1500) });
         player.panel(entry.panel);
         await done;
@@ -505,6 +546,7 @@ async function replayPi(
       await flush();
       if (beforeRetry) expect(clocks()).toEqual(beforeRetry);
     }
+    expect(isolationArmed, "acpFault must precede agent_settled").toBe(false);
     player.finish();
     await Promise.all(running);
     project?.verify();

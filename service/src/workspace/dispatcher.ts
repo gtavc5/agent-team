@@ -453,6 +453,12 @@ export class WorkspaceDispatcher {
         this.requeueOrDropUnreported(stale);
       }
     });
+    session.on("isolation_cleared", () => {
+      const entry = this.workspace.agents.get(agentId);
+      if (entry?.session !== session) return;
+      this.cb?.onAgentUpdated?.(this.workspace.id, this.workspace.agentInfo(entry));
+      this.scheduleDequeueLater(entry);
+    });
   }
 
   removingAgent(entry: AgentEntry): void {
@@ -565,6 +571,8 @@ export class WorkspaceDispatcher {
       busy ? "queued" : "starting",
       admission,
     );
+    // Only a committed manual admission can release previously held work.
+    agent.session.releaseUnverifiedIsolation?.();
     const sending = busy ? undefined : this.dispatchPrompt(agent, msg.queuedEnvelope!, msg);
     onAccepted?.();
     return sending;
@@ -1544,7 +1552,11 @@ export class WorkspaceDispatcher {
   // for that agent and dispatch its stored prompt.
   dequeueNext(agentId: string, preferredPhysical?: string): void {
     const entry = this.workspace.agents.get(agentId);
-    if (!this.canDequeue() || !entry || this.dispatchHeld(entry) || this.held(entry)) return;
+    if (!this.canDequeue() || !entry || this.held(entry)) return;
+    if (this.dispatchHeld(entry)) {
+      if (entry.session.dispatchBlocked) void entry.session.recheckIsolation?.();
+      return;
+    }
     const route = this.route(entry, preferredPhysical);
     if (
       route?.retryAt !== undefined &&
