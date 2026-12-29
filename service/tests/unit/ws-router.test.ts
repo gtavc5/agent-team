@@ -98,6 +98,56 @@ it("requires an explicit archive purge scope", () => {
   }
 });
 
+it("parses set_default_agent and optional promote_chat.primaryAgentId", () => {
+  const workspaceId = "room";
+  for (const message of [
+    { type: "set_default_agent", workspaceId, agentId: "agent" },
+    { type: "promote_chat", workspaceId },
+    { type: "promote_chat", workspaceId, primaryAgentId: "agent" },
+  ])
+    expect(parseClientWsMessage(message)).toEqual({ ok: true, message });
+  for (const raw of [
+    { type: "set_default_agent", workspaceId },
+    { type: "set_default_agent", workspaceId, agentId: 1 },
+    { type: "set_default_agent", agentId: "agent" },
+    { type: "promote_chat", workspaceId, primaryAgentId: null },
+    { type: "promote_chat", workspaceId, primaryAgentId: 1 },
+  ])
+    expect(parseClientWsMessage(raw)).toEqual({ ok: false, error: `Invalid ${raw.type} payload` });
+});
+
+it("rejects default changes outside a live main room and refuses unknown agents", () => {
+  const h = sends();
+  const first = h.ws.resolveAgent()!;
+  const other = h.ws.addAgent("Standby", first.info.model, "S", "blue", {});
+  const aside = new Workspace("aside", "Aside", h.ws.cwd, h.ws.hostId, h.dir, h.hostRegistry);
+  aside.aside = {
+    parentWorkspaceId: h.ws.id,
+    anchorMessageId: "anchor",
+    anchor: { messageId: "anchor", author: "User", content: "Anchor" },
+    advisors: {},
+  };
+  h.registry.add(aside);
+  const change = (workspaceId: string, agentId = other.id) =>
+    h.handle({ type: "set_default_agent", workspaceId, agentId });
+  change(aside.id);
+  h.ws.archivedAt = 1;
+  change(h.ws.id);
+  h.ws.archivedAt = null;
+  h.ws.sealed = true;
+  change(h.ws.id);
+  h.ws.sealed = false;
+  change(h.ws.id, "unknown");
+  expect(h.frames.filter((f) => f.type === "error").map((f) => f.message)).toEqual([
+    "Operation not supported on aside room",
+    "Workspace is archived",
+    "Project is sealed",
+    "Agent not found",
+  ]);
+  expect(h.ws.resolveAgent()).toBe(first);
+  expect(h.save).not.toHaveBeenCalled();
+});
+
 const uuid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
 
 function holdImage() {
@@ -194,6 +244,7 @@ function sends() {
     fetchImages,
     flush,
     send,
+    handle: (message: object) => router.handleMessage(tabs[0], message),
   };
 }
 

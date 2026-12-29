@@ -76,12 +76,16 @@ export function SchedulePopover({
         type="button"
         className={`composer-schedule-trigger${missed ? " has-missed" : ""}`}
         title={triggerTitle}
+        aria-label={missed ? `${schedules.length} unsent` : triggerTitle}
         aria-expanded={open}
         aria-controls={open ? id : undefined}
         onClick={() => setOpen(!open)}
       >
         {missed ? (
-          <span className="clip">{schedules.length} unsent</span>
+          <span className="clip">
+            {schedules.length}
+            <span className="composer-schedule-suffix"> unsent</span>
+          </span>
         ) : (
           <>
             <Icon name="clock" />

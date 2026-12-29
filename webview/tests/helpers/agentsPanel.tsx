@@ -17,6 +17,7 @@ export function agentsActions(
     onAddAgent: action(),
     onClearContext: action(),
     onRemoveAgent: action(),
+    onSetDefaultAgent: action(),
     onSetModel: action(),
     onSetEffort: action(),
     onStopTask: action(),

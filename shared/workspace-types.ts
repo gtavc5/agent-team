@@ -133,6 +133,8 @@ export interface WireMessage {
   forwardRef?: ForwardRef;
   quote?: MessageQuote;
   from?: MessageOrigin;
+  // The addressee survives delivery; queuedFor only describes unfinished work.
+  to?: string;
   queuedFor?: string;
   pendingDelivery?: "starting" | "sending";
   replyTo?: string;

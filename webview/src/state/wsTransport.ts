@@ -61,6 +61,7 @@ const wsTelemetry: Record<ClientWsType, WsTelemetry> = {
   create_chat_with_agent: "excluded",
   rename_chat: "excluded",
   promote_chat: "excluded",
+  set_default_agent: "excluded",
   attach_repo: "excluded",
   order_projects: "excluded",
   order_sessions: "excluded",

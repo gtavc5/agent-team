@@ -27,6 +27,7 @@ export default function CaptureTools({
   hasDraftPicks,
   canSend,
   targetBusy,
+  onSend,
   disabled,
   inAside,
 }: {
@@ -45,6 +46,7 @@ export default function CaptureTools({
   hasDraftPicks: boolean;
   canSend: boolean;
   targetBusy: boolean;
+  onSend: () => void;
   disabled: boolean;
   inAside: boolean;
 }) {
@@ -87,6 +89,14 @@ export default function CaptureTools({
     handleJumpToPick,
   } = picks;
 
+  // A transcript can add a mention. Submit only after the composer displays that revision.
+  const spokenSend = useRef<ReturnType<typeof draftStore.getSnapshot> | null>(null);
+  useLayoutEffect(() => {
+    if (!spokenSend.current) return;
+    const current = spokenSend.current === draftStore.getSnapshot();
+    spokenSend.current = null;
+    if (current) onSend();
+  });
   const voice = useVoiceRecorder({
     context: () => {
       const { quotedMsg } = draftStore.getSnapshot();
@@ -123,7 +133,8 @@ export default function CaptureTools({
     onTranscript: (text, id, mode, asNote) => {
       if (asNote) draftStore.setNote(id, appendTranscriptToDraft(draftStore.noteFor(id), text));
       else draftStore.appendTranscript(id, appendTranscriptToDraft(draftStore.textFor(id), text));
-      if (id === key && mode === "send" && hasDraftPicks) void draftStore.handleSend(draftTarget);
+      if (id === key && mode === "send" && hasDraftPicks)
+        spokenSend.current = draftStore.getSnapshot();
     },
   });
   const wasSending = useRef(false);
@@ -191,7 +202,7 @@ export default function CaptureTools({
           onJump={handleJumpToPick}
           onClear={handleClearDraftPicks}
           onExit={exitPickMode}
-          onSendNow={() => void draftStore.handleSend(draftTarget)}
+          onSendNow={onSend}
           canSend={!disabled && hasDraftPicks && canSend}
           disabled={disabled}
           targetBusy={targetBusy}

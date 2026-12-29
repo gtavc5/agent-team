@@ -132,10 +132,8 @@ export function asideMentions<T extends Participant>(content: string, roster: re
 export function routeMessage<T extends Participant>(content: string, roster: readonly T[]) {
   const match = agentMentions(content, roster)[0];
   if (!match) return { content };
-  const before = content.slice(0, match.start);
-  const after = content.slice(match.end);
   return {
     agent: match.agent,
-    content: (before + (/\s$/.test(before) ? after.replace(/^[ \t]+/, "") : after)).trim(),
+    content: content.slice(0, match.start).trim() ? content : content.slice(match.end).trim(),
   };
 }

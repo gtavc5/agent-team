@@ -384,6 +384,11 @@
 .ap-agent-name {
   font-weight: 600;
 }
+.ap-primary-lead {
+  display: inline-flex;
+  flex: none;
+  color: var(--text-secondary);
+}
 .ap-working {
   flex: none;
   color: var(--accent-text);

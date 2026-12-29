@@ -187,6 +187,7 @@ function sameAgentPanelMetadata(a: AgentInfo, b: AgentInfo): boolean {
     a === b ||
     (a.id === b.id &&
       a.name === b.name &&
+      a.isDefault === b.isDefault &&
       a.color === b.color &&
       a.avatar === b.avatar &&
       a.model === b.model &&
@@ -1111,6 +1112,7 @@ export const WorkspaceView = memo(function WorkspaceView({
         client.clearContext(id, agentId);
       },
       onRemoveAgent: client.removeAgent,
+      onSetDefaultAgent: client.setDefaultAgent,
       // Through the chat, so the switch shows where it happened.
       onSetModel: (id, agentId, model) => void client.sendMessage(id, `/model ${model}`, agentId),
       onSetEffort: client.setEffort,

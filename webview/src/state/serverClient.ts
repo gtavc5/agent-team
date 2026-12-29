@@ -382,7 +382,8 @@ export class ServerClient {
     if (!this.send({ type: "rename_chat", workspaceId, title }))
       this.store.setLastError("Not connected. Reconnect to rename a chat.");
   };
-  promoteChat = (workspaceId: string) => this.send({ type: "promote_chat", workspaceId });
+  promoteChat = (workspaceId: string, primaryAgentId?: string) =>
+    this.send({ type: "promote_chat", workspaceId, primaryAgentId });
   attachRepo = (projectId: string, root: string) =>
     this.send({ type: "attach_repo", projectId, root });
   orderProjects = (ids: string[]) => this.send({ type: "order_projects", ids });
@@ -522,6 +523,9 @@ export class ServerClient {
 
   removeAgent = (workspaceId: string, agentId: string): boolean =>
     this.send({ type: "remove_agent", workspaceId, agentId });
+
+  setDefaultAgent = (workspaceId: string, agentId: string): boolean =>
+    this.send({ type: "set_default_agent", workspaceId, agentId });
 
   clearContext = (workspaceId: string, agentId: string): boolean =>
     this.send({ type: "clear_context", workspaceId, agentId });

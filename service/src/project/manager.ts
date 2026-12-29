@@ -5,6 +5,7 @@ import { genId } from "../storage/id";
 import { createScratch } from "../storage/layout";
 import { diskSpelling } from "../storage/path-identity";
 import { gitHead, repositoryRoot } from "../repo/git";
+import type { HostSessionHandle } from "../session/handle";
 import type { PanelToolset } from "../session/panel-tools";
 import { isLeadInput } from "../workspace/delivery-queue";
 import type { Workspace } from "../workspace/workspace";
@@ -30,6 +31,7 @@ import {
   asideToolset,
   leadToolset,
   chatToolset,
+  forAgent,
   questionOnlyToolset,
   withCollaborationContract,
   withProjectLocalInstructions,
@@ -613,28 +615,29 @@ export class ProjectManager {
     const projectId = (workspace.aside ? this.host.workspace(parentId) : workspace)?.projectLink
       ?.projectId;
     const grants = (name: string) => set.tools.some((t) => t.name === name && t.access === "read");
-    if (!grants("current_task") && !grants("read_entry")) return set;
-    set.continuity = async (agentId, keys, task, excludeInput) => {
-      const parent = this.host.workspace(parentId);
-      const link = parent?.projectLink;
-      if (
-        !parent ||
-        link?.projectId !== projectId ||
-        (projectId && this.store.get(projectId)?.status !== "active") ||
-        !workspace.agents.has(agentId)
-      )
-        return { activeWork: "", references: {} };
-      const references =
-        grants("read_entry") && !link?.isolated
-          ? historyReferences(this.host, workspace, agentId, keys)
-          : {};
-      const activeWork =
-        task && !workspace.aside && grants("current_task")
-          ? await this.board.currentTask(workspace.id, undefined, true, excludeInput)
-          : "";
-      return { activeWork, references };
-    };
-    return set;
+    if (grants("current_task") || grants("read_entry")) {
+      set.continuity = async (agentId, keys, task, excludeInput) => {
+        const parent = this.host.workspace(parentId);
+        const link = parent?.projectLink;
+        if (
+          !parent ||
+          link?.projectId !== projectId ||
+          (projectId && this.store.get(projectId)?.status !== "active") ||
+          !workspace.agents.has(agentId)
+        )
+          return { activeWork: "", references: {} };
+        const references =
+          grants("read_entry") && !link?.isolated
+            ? historyReferences(this.host, workspace, agentId, keys)
+            : {};
+        const activeWork =
+          task && !workspace.aside && grants("current_task")
+            ? await this.board.currentTask(workspace.id, undefined, true, excludeInput)
+            : "";
+        return { activeWork, references };
+      };
+    }
+    return forAgent(set, workspace, agentId ?? workspace.resolveAgent()?.info.id);
   }
 
   private workspaceToolset(workspace: Workspace, agentId?: string): PanelToolset {
@@ -696,7 +699,10 @@ export class ProjectManager {
     const link = workspace.projectLink;
     const project = link && this.store.get(link.projectId);
     const language = this.host.userLanguage?.();
-    if (!link) return chatToolset(this.api, workspace.id, language);
+    if (!link) {
+      const name = workspace.agents.size === 1 ? workspace.resolveAgent()?.info.name : undefined;
+      return chatToolset(this.api, workspace.id, name, language);
+    }
     if (!project) return questionOnlyToolset(language);
     const notes = this.store.notesDir(project.id);
     if (link.role !== "lead") {
@@ -727,10 +733,17 @@ export class ProjectManager {
     );
   }
 
+  applyPanelTools(w: Workspace, replacedSession?: HostSessionHandle): void {
+    for (const { info, session } of w.agents.values()) {
+      if (!replacedSession || session === replacedSession)
+        session.setPanelTools?.(this.toolsFor(w, info.id));
+    }
+  }
+
   private refreshPanelTools(w: Workspace): void {
-    for (const a of w.agents.values()) a.session.setPanelTools?.(this.toolsFor(w, a.info.id));
+    this.applyPanelTools(w);
     if (!w.aside && this.host.asidesOf) {
-      for (const aside of this.host.asidesOf(w.id)) this.refreshPanelTools(aside);
+      for (const aside of this.host.asidesOf(w.id)) this.applyPanelTools(aside);
     }
   }
 

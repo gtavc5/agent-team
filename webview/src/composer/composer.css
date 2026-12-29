@@ -2,6 +2,7 @@
   --composer-radius: 15px;
   --composer-inset: 5px;
   --composer-control: 36px;
+  container: composer / inline-size;
   position: relative;
   flex-shrink: 0;
 }
@@ -63,7 +64,7 @@
 }
 .input-row .chat-input {
   flex: 1;
-  min-width: 5ch;
+  min-width: 8ch;
   background: transparent;
   border: 0;
   padding: calc((var(--composer-control) - 1lh) / 2) 6px;
@@ -81,6 +82,58 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
+}
+.recipient-chip {
+  position: relative;
+  display: inline-flex;
+  flex-shrink: 1;
+  min-width: 0;
+  max-width: 30%;
+  gap: 4px;
+  align-items: center;
+  justify-content: center;
+  margin-block: 5px;
+  height: 26px;
+  padding-inline: 4px 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-action-text);
+  font-size: var(--fs-meta);
+  border: 1px solid transparent;
+  &.ghost {
+    background: transparent;
+    border: 1px dashed var(--border);
+    color: var(--text-secondary);
+    & .icon {
+      rotate: 180deg;
+    }
+  }
+  &:hover {
+    border-color: currentColor;
+  }
+  & kbd {
+    font-size: var(--fs-tag);
+    color: var(--text-muted);
+  }
+  & .icon {
+    width: 14px;
+    height: 14px;
+  }
+  &::after {
+    content: "";
+    position: absolute;
+    inset: -10px 0;
+  }
+}
+.recipient-guard {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 10px;
+  font-size: var(--fs-meta);
+  color: var(--text-secondary);
+  border-bottom: 1px solid var(--border);
 }
 .input-row :is(.btn-primary-slot, .composer-tool, .btn-abort, .composer-schedule-trigger) {
   display: inline-flex;
@@ -800,6 +853,51 @@
   }
 }
 
+@container composer (width < 400px) {
+  .recipient-chip {
+    width: 26px;
+    padding: 0;
+    margin-inline: 5px;
+    & > :not(.agent-avatar) {
+      display: none;
+    }
+    &::after {
+      inset-inline: -10px;
+    }
+  }
+  .input-row:has(.recipient-chip) {
+    column-gap: 4px;
+    & .chat-input {
+      padding-inline: 2px;
+    }
+  }
+  .recipient-chip.ghost {
+    border-color: var(--accent-action-text);
+  }
+  .input-row:has(.recipient-chip):has(.composer-schedule) {
+    flex-wrap: nowrap;
+    & .composer-schedule {
+      order: 0;
+      flex: 0 1 var(--composer-control);
+    }
+    & .composer-schedule-trigger {
+      width: 100%;
+      padding: 0;
+    }
+    &
+      :is(
+        .composer-schedule-time,
+        .composer-schedule-count,
+        .composer-schedule-suffix,
+        .stop-count
+      ) {
+      display: none;
+    }
+    & .btn-voice {
+      margin-left: 0;
+    }
+  }
+}
 .composer-dock:not(.fused) {
   display: contents;
 }

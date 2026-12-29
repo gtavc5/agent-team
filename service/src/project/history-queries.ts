@@ -1,4 +1,5 @@
 import { readHistoryPart } from "./history-references";
+import { recipientOf } from "../../../shared/recipients";
 import { parseSearchQuery } from "../../../shared/search-query";
 import * as fs from "fs";
 import * as path from "path";
@@ -325,10 +326,16 @@ export function projectQueries(deps: ProjectQueryDeps): QueryTools {
         entries.set(e.message, list);
       }
       for (const m of shown) {
+        const recipient =
+          agents.size > 1 && m.kind === "user" && !m.from
+            ? agents.get(recipientOf(m, messages) ?? "")
+            : undefined;
         const who = m.from
           ? originLabel(m.from)
           : m.kind === "user"
-            ? "user"
+            ? recipient
+              ? `user → ${recipient}`
+              : "user"
             : (agents.get(m.agentId ?? "") ?? "agent");
         const calls = (m.events ?? []).filter((e) => e.kind === "tool_use").length;
         const list = entries.get(m.id);

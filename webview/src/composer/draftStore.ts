@@ -75,7 +75,7 @@ export type ComposerDraftSnapshot = {
   target: ComposerDraftTarget | null;
   annotations: PickItem[];
   attachments: PendingAttachment[];
-  recoveredRecipient: string | null;
+  targetAgentId: string | null;
   text: string;
   note: string;
   sending: boolean;
@@ -131,7 +131,7 @@ type ComposerDraft = {
   quote: QuotedComposerMessage | null;
   annotations: PickItem[];
   attachments: PendingAttachment[];
-  recoveredRecipient: string | null;
+  targetAgentId: string | null;
   note: string;
 };
 type VersionedDraft = ComposerDraft & { revision: number };
@@ -140,7 +140,7 @@ const EMPTY_DRAFT: ComposerDraft = {
   quote: null,
   annotations: [],
   attachments: [],
-  recoveredRecipient: null,
+  targetAgentId: null,
   note: "",
 };
 
@@ -161,7 +161,7 @@ function combineDrafts(a: ComposerDraft, b: ComposerDraft): ComposerDraft {
     quote: a.quote ?? b.quote,
     annotations: [...a.annotations, ...b.annotations],
     attachments: [...a.attachments, ...b.attachments],
-    recoveredRecipient: null,
+    targetAgentId: a.targetAgentId,
   };
 }
 
@@ -250,7 +250,7 @@ function fromWireQuote(quote: MessageQuote): QuotedComposerMessage {
 function sameDraft(a: ComposerDraft, b: ComposerDraft): boolean {
   return (
     a.text === b.text &&
-    a.recoveredRecipient === b.recoveredRecipient &&
+    a.targetAgentId === b.targetAgentId &&
     a.note === b.note &&
     a.quote === b.quote &&
     a.annotations === b.annotations &&
@@ -347,7 +347,7 @@ export class ComposerDraftStore {
       quotedMsg: inAside ? this.visibleDraft.quote : (this.activeQuote ?? this.visibleDraft.quote),
       annotations: this.visibleDraft.annotations,
       attachments: this.visibleDraft.attachments,
-      recoveredRecipient: this.visibleDraft.recoveredRecipient,
+      targetAgentId: this.visibleDraft.targetAgentId,
       text: this.visibleDraft.text,
       note: this.visibleDraft.note,
       sending: this.sending,
@@ -368,7 +368,7 @@ export class ComposerDraftStore {
       next.quotedMsg === previous.quotedMsg &&
       next.annotations === previous.annotations &&
       next.attachments === previous.attachments &&
-      next.recoveredRecipient === previous.recoveredRecipient &&
+      next.targetAgentId === previous.targetAgentId &&
       next.text === previous.text &&
       next.note === previous.note &&
       next.sending === previous.sending &&
@@ -664,19 +664,25 @@ export class ComposerDraftStore {
 
   recordTextEdit = ({ key }: ComposerDraftTarget, text: string): void => {
     // The revision bump disarms any retry pinned to the previous revision.
-    this.storeDraft(key, { ...this.captureDraft(key), text, recoveredRecipient: null });
+    this.storeDraft(key, { ...this.captureDraft(key), text });
     this.publishSnapshot();
   };
 
   replaceComposerText = ({ key }: ComposerDraftTarget, text: string): void => {
-    this.applyDraft(key, { ...this.captureDraft(key), text, recoveredRecipient: null }, true);
+    this.applyDraft(key, { ...this.captureDraft(key), text }, true);
+    this.publishSnapshot();
+  };
+
+  setRecipient = (target: ComposerDraftTarget, targetAgentId: string | null): void => {
+    if (!this.isActiveTarget(target) || this.asideScope) return;
+    this.storeDraft(target.key, { ...this.captureDraft(target.key), targetAgentId });
     this.publishSnapshot();
   };
 
   clearTextIfMatches = (wsId: string, expectedText: string): boolean => {
     const current = this.drafts.get(wsId);
     if (!current || current.text !== expectedText) return false;
-    this.applyDraft(wsId, { ...current, text: "", recoveredRecipient: null }, false);
+    this.applyDraft(wsId, { ...current, text: "", targetAgentId: null }, false);
     this.publishSnapshot();
     return true;
   };
@@ -804,7 +810,7 @@ export class ComposerDraftStore {
           ...files.map((uploaded): PendingAttachment => ({ kind: "file", file: null, uploaded })),
         ],
         note: "",
-        recoveredRecipient: cancelled.queuedFor ?? null,
+        targetAgentId: cancelled.to ?? cancelled.queuedFor ?? null,
       };
       // A newer draft was never approved for replacement. Keep the
       // recovered draft for the next successful send of that newer one.
@@ -850,7 +856,7 @@ export class ComposerDraftStore {
 
   resolveDraftKey = (key: string) => this.graduated.get(key) ?? key;
 
-  moveDraft(target: ComposerDraftTarget, destination: DraftDestination) {
+  moveDraft(target: ComposerDraftTarget, destination: DraftDestination, picks?: DraftAsidePick[]) {
     if (!this.isActiveTarget(target) || this.sending || this.isAsideInviting) return;
     const { workspaceId, key } = target;
     const to =
@@ -876,7 +882,18 @@ export class ComposerDraftStore {
     this.storeDraft(key, EMPTY_DRAFT);
     if (destination.kind === "main") this.exitAsideScope(target);
     else if (destination.kind === "live") this.enterAsideScope(workspaceId, destination.asideId);
-    else this.enterDraftAsideScope(workspaceId, destination.anchorMessageId);
+    else {
+      if (picks) {
+        // A parked Aside keeps its choices; aliases of a model share one advisor seat.
+        const merged = [...(this.advisorsByAnchor.get(to) ?? [])];
+        for (const pick of picks) {
+          if (!merged.some((p) => sameLogicalModel(p.model, pick.model))) merged.push(pick);
+        }
+        this.advisorsByAnchor.set(to, merged);
+      }
+      this.enterDraftAsideScope(workspaceId, destination.anchorMessageId);
+      if (picks && this.snapshotTarget) this.setAsidePickerOpen(this.snapshotTarget, false);
+    }
   }
 
   private async preparePayload(
@@ -985,10 +1002,10 @@ export class ComposerDraftStore {
       if (a.kind === "image" && a.file) URL.revokeObjectURL(a.preview);
   }
 
-  handleSend = async ({
-    workspaceId: wsId,
-    key: targetKey,
-  }: ComposerDraftTarget): Promise<void> => {
+  handleSend = async (
+    { workspaceId: wsId, key: targetKey }: ComposerDraftTarget,
+    recipient: string | null,
+  ): Promise<void> => {
     const { sealed, showError, selectedWsId } = this.context;
     if (
       this.activeDraftKey() !== targetKey ||
@@ -1012,13 +1029,8 @@ export class ComposerDraftStore {
           ? await this.preparePayload(
               submitted,
               () =>
-                this.context.usesPi?.(
-                  wsId,
-                  scope,
-                  draftContent(submitted),
-                  submitted.recoveredRecipient,
-                  retry,
-                ) ?? false,
+                this.context.usesPi?.(wsId, scope, draftContent(submitted), recipient, retry) ??
+                false,
             )
           : { content: draftContent(submitted) };
       if (scope) {
@@ -1028,7 +1040,7 @@ export class ComposerDraftStore {
       const outcome = await this.context.sendMessage(
         wsId,
         payload.content,
-        submitted.recoveredRecipient ?? undefined,
+        recipient ?? undefined,
         payload.images,
         toWireQuote(pickedQuote ?? submitted.quote),
         "composer",

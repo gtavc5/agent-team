@@ -167,18 +167,30 @@ function GroupActions({ label, children }: { label: string; children: ReactNode 
 
 function PromoteChatButton({
   name,
+  agents,
   sidebarOpen,
   onConfirm,
 }: {
   name: string;
+  agents: Workspace["agents"];
   sidebarOpen: boolean;
-  onConfirm: () => void;
+  onConfirm: (primaryAgentId?: string) => void;
 }) {
   const id = useId();
   const [open, setOpen] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLElement>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
+  const pickerRef = useRef<HTMLSelectElement>(null);
+  const [choice, setChoice] = useState<string>();
+  const primaryAgentId =
+    agents.length > 1
+      ? (
+          agents.find((agent) => agent.id === choice) ??
+          agents.find((agent) => agent.isDefault) ??
+          agents[0]
+        ).id
+      : undefined;
   const close = useCallback(() => {
     const el = panel.current;
     if (el && typeof el.hidePopover === "function") {
@@ -205,7 +217,7 @@ function PromoteChatButton({
       } catch {}
     }
     syncManagedPopover(true);
-    cancelRef.current?.focus({ preventScroll: true });
+    (pickerRef.current ?? cancelRef.current)?.focus({ preventScroll: true });
   }, [open, syncManagedPopover]);
 
   useEffect(() => {
@@ -241,6 +253,7 @@ function PromoteChatButton({
         aria-controls={open ? id : undefined}
         onClick={(e) => {
           e.stopPropagation();
+          setChoice(undefined);
           setOpen((prev) => !prev);
         }}
       >
@@ -283,6 +296,26 @@ function PromoteChatButton({
               Turn <strong className="promote-target">{name}</strong> into a project lead. You can
               add sessions and attach a repo later; this cannot be undone.
             </p>
+            {primaryAgentId !== undefined && (
+              <>
+                <label className="promote-primary">
+                  Primary Lead
+                  <Icon name="lead" />
+                  <select
+                    ref={pickerRef}
+                    value={primaryAgentId}
+                    onChange={(event) => setChoice(event.target.value)}
+                  >
+                    {agents.map((agent) => (
+                      <option key={agent.id} value={agent.id}>
+                        {agent.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <p className="promote-body">The other agents stay in this session.</p>
+              </>
+            )}
             <div className="promote-actions">
               <button
                 ref={cancelRef}
@@ -300,7 +333,7 @@ function PromoteChatButton({
                 className="btn-primary"
                 onClick={() => {
                   close();
-                  onConfirm();
+                  onConfirm(primaryAgentId);
                 }}
               >
                 Promote
@@ -333,7 +366,7 @@ export interface SidebarProps extends ArchiveActions {
   onSelect: (wsId: string, source?: "project" | "session") => void;
   onOpenPalette: () => void;
   onCreateChat: () => void;
-  onPromote: (wsId: string) => void;
+  onPromote: (wsId: string, primaryAgentId?: string) => void;
   onAttach: (projectId: string, root: string) => void;
   onOrderProjects: (ids: string[]) => void;
   onOrderSessions: (projectId: string, ids: string[]) => void;
@@ -761,8 +794,9 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
           {!archived && !ws.projectLink && (
             <PromoteChatButton
               name={ws.name}
+              agents={ws.agents}
               sidebarOpen={p.sidebarOpen ?? true}
-              onConfirm={() => p.onPromote(ws.id)}
+              onConfirm={(primaryAgentId) => p.onPromote(ws.id, primaryAgentId)}
             />
           )}
           {canArchive &&

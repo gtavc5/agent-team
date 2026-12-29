@@ -15,6 +15,37 @@ describe("typed WS protocol and structured state live-vs-reconnect parity", () =
     vi.unstubAllGlobals();
   });
 
+  it("applies recipient changes even after queuedFor clears", () => {
+    const store = new ClientStore({ retainInactive: false });
+    const ws = workspace("w", { agents: [agent("a"), agent("b")] });
+    const row = message("u", {
+      kind: "user",
+      agentId: null,
+      content: "report",
+      to: "a",
+      queuedFor: "a",
+      status: "queued",
+    });
+    try {
+      store.applyFrame(initFrame([ws]), 1);
+      store.applyFrame(messagePage(ws.id, [row]));
+      store.applyFrame({
+        type: "message_done",
+        workspaceId: ws.id,
+        messageId: row.id,
+        content: row.content,
+        status: "done",
+        queuedFor: null,
+        to: "b",
+      });
+      const live = store.getState().workspaces[0].messages[0];
+      expect(live.to).toBe("b");
+      expect(live.queuedFor).toBeUndefined();
+    } finally {
+      store.dispose();
+    }
+  });
+
   it("produces identical interrupted and context-cleared state across live delivery and fresh reconnect snapshot", () => {
     const ws = workspace("ws-1", { agents: [agent("a-1")] });
     const interruptedWireMsg = message("m-reply", {

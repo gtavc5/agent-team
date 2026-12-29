@@ -18,7 +18,10 @@ afterEach(async () => {
   cleanupSocketApp();
 });
 
-function mountProjects(sidebarWidth?: number) {
+function mountProjects(
+  sidebarWidth?: number,
+  chatAgents = [agent("a5", { name: "Laffey", isDefault: true })],
+) {
   if (sidebarWidth !== undefined) {
     localStorage.setItem("sidebarWidth", String(sidebarWidth));
   }
@@ -55,7 +58,7 @@ function mountProjects(sidebarWidth?: number) {
     name: "gj75 gj76 check",
     project: "scratch",
     cwd: "/tmp/scratch",
-    agents: [agent("a5", { name: "Laffey", isDefault: true })],
+    agents: chatAgents,
   });
   const projects = [
     project("p1", { name: "yaat", root: "/repo/yaat" }),
@@ -141,6 +144,7 @@ it("confirms chat promotion in an anchored popover beside the sidebar before sen
   await expect.element(dialog).toBeVisible();
   await expect.element(trigger).toHaveAttribute("aria-expanded", "true");
   expect(document.activeElement?.textContent).toBe("Cancel");
+  expect(dialog.getByRole("combobox").elements()).toHaveLength(0);
 
   const sidebarRect = box("#workspace-sidebar");
   const popoverRect = box(".promote-popover");
@@ -162,6 +166,36 @@ it("confirms chat promotion in an anchored popover beside the sidebar before sen
   expect(sock.frames("promote_chat")).toEqual([{ type: "promote_chat", workspaceId: "ws-chat-1" }]);
   expect(localStorage.getItem("activeWsId")).toBe("ws-lead-1");
 });
+
+it.each([true, false])(
+  "promotes a multi-agent Chat with a primary picker (has default: %s)",
+  async (hasDefault) => {
+    await themedViewport(1280, 800, "light");
+    const { sock } = mountProjects(undefined, [
+      agent("a5", { name: "Laffey", isDefault: false }),
+      agent("a6", { name: "Ayanami", isDefault: hasDefault }),
+      agent("a7", { name: "Javelin", isDefault: false }),
+    ]);
+    const sidebar = page.elementLocator(get("#workspace-sidebar"));
+    await sidebar.getByText("gj75 gj76 check", { exact: true }).hover();
+    await sidebar.getByRole("button", { name: "Promote to project" }).click();
+    const dialog = page.getByRole("dialog", { name: "Promote gj75 gj76 check to project" });
+    const picker = dialog.getByRole("combobox", { name: "Primary Lead" });
+    await expect.element(picker).toHaveValue(hasDefault ? "a6" : "a5");
+    await expect.element(picker).toHaveFocus();
+    await expect.element(dialog.getByText("The other agents stay in this session.")).toBeVisible();
+    if (hasDefault) await picker.selectOptions("a7");
+    expect(sock.frames("promote_chat")).toHaveLength(0);
+    await dialog.getByRole("button", { name: "Promote", exact: true }).click();
+    expect(sock.frames("promote_chat")).toEqual([
+      {
+        type: "promote_chat",
+        workspaceId: "ws-chat-1",
+        primaryAgentId: hasDefault ? "a7" : "a5",
+      },
+    ]);
+  },
+);
 
 it("maps avatar rings cleanly, hides idle avatars, peeks idle rows via eye, and splits failure ack vs dismiss", async () => {
   await themedViewport(1280, 800, "light");

@@ -159,6 +159,7 @@ export interface WorkspaceCallbacks extends DispatchCallbacks {
     content: string,
     events?: StreamEvent[],
     patch?: Partial<Pick<Message, "context" | "effort" | "fast" | "thinking" | "interrupted">> & {
+      to?: string | null;
       queuedFor?: string | null;
       quote?: MessageQuote | null;
       steering?: boolean;
@@ -631,6 +632,7 @@ export class Workspace {
     const queue =
       msg?.kind === "user"
         ? {
+            to: msg.to ?? null,
             queuedFor: msg.queuedFor ?? null,
             steering: msg.steering ?? false,
             // Rebuilt aside metadata (included) rides every input update so
@@ -739,7 +741,14 @@ export class Workspace {
     content: string,
     extra?: Pick<Message, "agentId" | "events" | "context" | "systemKind">,
   ): void {
-    const msg: Message = definedFields({
+    this.pushMessage(this.systemMessage(content, extra));
+  }
+
+  private systemMessage(
+    content: string,
+    extra?: Pick<Message, "agentId" | "events" | "context" | "systemKind">,
+  ): Message {
+    return definedFields({
       id: genId("msg"),
       kind: "system",
       agentId: extra?.agentId ?? null,
@@ -750,7 +759,6 @@ export class Workspace {
       context: extra?.context,
       systemKind: extra?.systemKind,
     });
-    this.pushMessage(msg);
   }
 
   private makeAgentMsg(agentId: string, turnFast?: boolean): Message {
@@ -1444,12 +1452,38 @@ export class Workspace {
     this.agents.clear();
   }
 
-  setDefaultAgent(agentId: string): boolean {
+  // Attachment commits the idle room separately; an ordinary switch commits its queue and notice here.
+  setDefaultAgent(agentId: string, commit?: { notice?: string }): boolean {
     const entry = this.agents.get(agentId);
     if (!entry) return false;
+    if (entry.info.isDefault) return true;
 
-    for (const a of this.agents.values()) {
-      a.info.isDefault = a.info.id === agentId;
+    const previous = this.resolveAgent();
+    const wasDefault = entry.info.isDefault;
+    const defaults = [...this.agents.values()].filter((a) => a.info.isDefault);
+    for (const a of defaults) a.info.isDefault = false;
+    entry.info.isDefault = true;
+    if (commit) {
+      const notice = commit.notice ? this.systemMessage(commit.notice) : undefined;
+      const lastActivityAt = this.lastActivityAt;
+      if (notice) {
+        this.messages.push(notice);
+        this.lastActivityAt = Math.max(notice.timestamp, lastActivityAt);
+      }
+      try {
+        this.dispatcher.transferDefaultQueue(
+          previous === entry ? undefined : previous?.info.id,
+          entry,
+          () => this.cb?.onSaveNow?.(),
+        );
+      } catch (error) {
+        entry.info.isDefault = wasDefault;
+        for (const a of defaults) a.info.isDefault = true;
+        if (notice) this.messages.pop();
+        this.lastActivityAt = lastActivityAt;
+        throw error;
+      }
+      if (notice) this.cb?.onNewMessage(this.id, notice);
     }
     return true;
   }
@@ -1600,6 +1634,7 @@ export class Workspace {
     } else if (cmdResult !== null) {
       if (typeof cmdResult === "string") {
         const userMsg = makeUserMessage(content, "done", {
+          to: agent.info.id,
           localCommand: true,
           ...(intentId && { clientRequestId: intentId }),
         });

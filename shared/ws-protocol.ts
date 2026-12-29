@@ -116,7 +116,7 @@ export type ClientWsMessage =
     }
   | { type: "create_chat" }
   | { type: "rename_chat"; workspaceId: string; title: string }
-  | { type: "promote_chat"; workspaceId: string }
+  | { type: "promote_chat"; workspaceId: string; primaryAgentId?: string }
   | { type: "attach_repo"; projectId: string; root: string }
   | { type: "order_projects"; ids: string[] }
   | { type: "order_sessions"; projectId: string; ids: string[] }
@@ -132,6 +132,7 @@ export type ClientWsMessage =
       effort: string;
     }
   | { type: "remove_agent"; workspaceId: string; agentId: string }
+  | { type: "set_default_agent"; workspaceId: string; agentId: string }
   | {
       type: "send_message";
       workspaceId: string;
@@ -221,6 +222,7 @@ const CLIENT_WS_TYPE_LIST: readonly ClientWsType[] = [
   "add_agent",
   "set_effort",
   "remove_agent",
+  "set_default_agent",
   "send_message",
   "abort",
   "interrupt",
@@ -288,6 +290,7 @@ export interface MessageDoneFrame {
   content: string;
   events?: StreamEvent[];
   queued?: boolean;
+  to?: string | null;
   queuedFor?: string | null;
   canPromote?: boolean;
   steering?: boolean;
@@ -1063,8 +1066,23 @@ export function parseClientWsMessage(raw: Record<string, unknown>): ParseClientW
       return { ok: true, message: { type, workspaceId: raw.workspaceId, title: raw.title.trim() } };
     }
 
+    case "promote_chat": {
+      if (
+        typeof raw.workspaceId !== "string" ||
+        (raw.primaryAgentId !== undefined && typeof raw.primaryAgentId !== "string")
+      )
+        return { ok: false, error: "Invalid promote_chat payload" };
+      return {
+        ok: true,
+        message: {
+          type,
+          workspaceId: raw.workspaceId,
+          ...(raw.primaryAgentId !== undefined && { primaryAgentId: raw.primaryAgentId }),
+        },
+      };
+    }
+
     case "visit_workspace":
-    case "promote_chat":
     case "delete_workspace":
     case "mark_seen":
     case "archive_workspace":
@@ -1131,6 +1149,7 @@ export function parseClientWsMessage(raw: Record<string, unknown>): ParseClientW
     }
 
     case "remove_agent":
+    case "set_default_agent":
     case "clear_context": {
       if (typeof raw.workspaceId !== "string" || typeof raw.agentId !== "string") {
         return { ok: false, error: `Invalid ${type} payload` };

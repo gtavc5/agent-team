@@ -4,7 +4,12 @@ import { deferred } from "./helpers/async";
 import { describe, it, expect, beforeEach, afterEach, onTestFinished, vi } from "vitest";
 import { execFileSync } from "node:child_process";
 import * as fs from "fs";
-import { savedAgent as agent, serverDirectories, watchClient } from "./helpers/seeded-server";
+import {
+  connectClient,
+  savedAgent as agent,
+  serverDirectories,
+  watchClient,
+} from "./helpers/seeded-server";
 import { DeployControl } from "../../src/server/deploy-control";
 import * as path from "path";
 import WebSocket from "ws";
@@ -22,6 +27,7 @@ import {
   saveWorkspace,
 } from "../../src/workspace/state";
 import type { SessionConfig } from "../../src/session/types";
+import { makeUserMessage } from "../../src/workspace/dispatcher";
 import * as codex from "../../src/session/codex";
 import { LocalHost } from "../../src/session/host";
 import { PiSession } from "../../src/session/pi";
@@ -351,6 +357,368 @@ describe("server project boundaries", () => {
     expect(initialWorkspace((await dirs.start()).frames, id).name).toBe("Research");
   });
 
+  it("refreshes Chat rosters across add, remove, restore and session replacement", async () => {
+    const dirs = seed();
+    const { frames, init, send, stop, waitForFrame } = await dirs.start();
+    const model = (init.models as { id: string; backend: string }[]).find(
+      (choice) => choice.backend === "codex",
+    )!.id;
+    const readerModel = "mock/test";
+    send({
+      type: "create_chat_with_agent",
+      title: "Notes",
+      name: "Writer",
+      model,
+      avatar: "W",
+      color: "blue",
+    });
+    await waitForFrame("chat_created", "chat");
+    const workspaceId = frames.find(frameOfType("chat_created"))!.workspaceId as string;
+    const writer = readState(dirs.base, workspaceId).agents[0].id;
+    const instructions = (id: string) => sessionsByAgent.get(id)!.panelTools!.instructions;
+    expect.soft(instructions(writer)).toContain("You are Writer in this Chat");
+
+    const add = async (name: string, agentModel = model) => {
+      send({
+        type: "add_agent",
+        workspaceId,
+        name,
+        model: agentModel,
+        avatar: name[0],
+        color: "blue",
+      });
+      const matches = (f: Frame) => (f.agent as { name: string }).name === name;
+      await waitForFrame("agent_added", name, matches);
+      return (framesOfType(frames, "agent_added").find(matches)!.agent as { id: string }).id;
+    };
+    const editor = await add("Editor");
+    const reader = await add("Reader", readerModel);
+    for (const [id, name] of [
+      [writer, "Writer"],
+      [editor, "Editor"],
+      [reader, "Reader"],
+    ]) {
+      const prompt = instructions(id);
+      expect.soft(prompt).toContain(`You are ${name}.`);
+      expect.soft(prompt).toContain("Also here:");
+      expect.soft(prompt).toContain(`read_session panel tool with session_id="${workspaceId}"`);
+      expect
+        .soft(prompt)
+        .toContain(
+          "Each agent replies to the user independently and cannot see the others' turns.",
+        );
+      expect.soft(prompt).not.toContain("joined the team");
+    }
+    expect
+      .soft(instructions(writer))
+      .toContain(`Also here: Editor (${model}), Reader (${readerModel})`);
+    expect
+      .soft(instructions(editor))
+      .toContain(`Also here: Writer (${model}, primary), Reader (${readerModel})`);
+    expect
+      .soft(instructions(reader))
+      .toContain(`Also here: Writer (${model}, primary), Editor (${model})`);
+    expect(sessionsByAgent.get(editor)!.projectTool("read_session").tier).toBe("deferred");
+
+    send({ type: "remove_agent", workspaceId, agentId: writer });
+    await waitForFrame("agent_removed", "primary removal", (f) => f.agentId === writer);
+    const autoPromotion = (f: Frame) => {
+      const agent = f.agent as { id: string; isDefault: boolean };
+      return agent.id === editor && agent.isDefault;
+    };
+    await waitForFrame("agent_updated", "new primary broadcast", autoPromotion);
+    const remaining = () => {
+      expect.soft(instructions(editor)).toContain(`Also here: Reader (${readerModel})`);
+      expect.soft(instructions(reader)).toContain(`Also here: Editor (${model}, primary)`);
+      for (const id of [editor, reader]) expect.soft(instructions(id)).not.toContain("Writer");
+    };
+    remaining();
+    await stop();
+    const restored = await dirs.start();
+    remaining();
+
+    restored.send({
+      type: "send_message",
+      workspaceId,
+      target: reader,
+      content: `/model ${model}`,
+    });
+    await restored.waitForFrame("agent_updated", "Reader model changed", (f) => {
+      const agent = f.agent as { id: string; model: string };
+      return agent.id === reader && agent.model === model;
+    });
+    expect(sessionsByAgent.get(reader)!.getState().config.backend).toBe("codex");
+    expect(instructions(reader)).toContain(`You are Reader. Also here: Editor (${model}, primary)`);
+  });
+
+  it("switches the primary Lead without moving manual, steering or in-flight work", async () => {
+    const workspaceId = "ws-lead";
+    const oldId = "a-lead";
+    const nextId = "a-standby";
+    const { base, start } = seed();
+    const saved = readState(base, workspaceId);
+    saved.agents.push({ ...agent(nextId, "Standby", saved.cwd), avatar: "S", isDefault: false });
+    saveWorkspace(base, saved);
+    const { server, port, frames, send, waitForFrame } = await start();
+    const workspace = server["registry"].root(workspaceId)!;
+    const lead = sessionsByAgent.get(oldId)!;
+    const standby = sessionsByAgent.get(nextId)!;
+    const worker = sessionsByAgent.get("a-live")!;
+    const from = { workspaceId: "ws-live", name: "Live", role: "worker" } as const;
+    send({ type: "send_message", workspaceId, target: oldId, content: "Lead turn" });
+    send({ type: "send_message", workspaceId, target: nextId, content: "Standby turn" });
+    await until(() => lead.isRunning && standby.isRunning, "both active turns");
+    send({ type: "send_message", workspaceId, target: oldId, content: "Manual for Lead" });
+    await until(() => newMessage(frames, "Manual for Lead", "queued"), "addressed manual input");
+    expect(workspace.deliver("Peer message", from, "Peer message")).toBe("queued");
+    const report = worker.projectTool("report_progress");
+    await report.handler({ text: "Queued report" });
+    await until(
+      () =>
+        newMessage(frames, "Peer message", "queued") &&
+        newMessage(frames, "Queued report", "queued"),
+      "peer and report queued live",
+    );
+    // Leave one journaled report pending until the default change wakes the inbox.
+    vi.spyOn(server["projects"]["reporting"], "drainInbox").mockResolvedValueOnce();
+    await report.handler({ text: "Pending report" });
+    expect(workspace.messages.some((m) => m.content === "Pending report")).toBe(false);
+
+    const fenced = [
+      makeUserMessage("Steering peer", "queued", { from, queuedFor: oldId, steering: true }),
+      makeUserMessage("Dispatching peer", "dispatching", { from, queuedFor: oldId }),
+    ];
+    for (const row of fenced) {
+      row.queuedEnvelope = { inputId: row.id, text: row.content };
+      workspace.messages.push(row);
+    }
+    workspace.touch(fenced.map((row) => row.id));
+    const reportOnlyId = "report-without-origin";
+    const reportOnly = makeUserMessage("Report without origin", "queued", {
+      id: reportOnlyId,
+      queuedFor: oldId,
+      queuedEnvelope: {
+        inputId: reportOnlyId,
+        reportId: reportOnlyId,
+        text: "Report without origin",
+      },
+    });
+    const pairedManual = makeUserMessage("Manual with outage context", "queued", {
+      to: oldId,
+      queuedFor: oldId,
+    });
+    pairedManual.queuedEnvelope = {
+      inputId: pairedManual.id,
+      text: pairedManual.content,
+      reportId: "outage-manual",
+      panelContext: "Prior Lead context",
+    };
+    workspace.messages.push(reportOnly, pairedManual);
+    workspace.touch([reportOnlyId, pairedManual.id]);
+
+    const byContent = (content: string) =>
+      workspace.messages.find((row) => row.content === content)!;
+    const moved = [byContent("Peer message").id, byContent("Queued report").id, reportOnlyId];
+    const manual = byContent("Manual for Lead").id;
+    const change = { type: "set_default_agent", workspaceId, agentId: nextId };
+    vi.spyOn(historyOf(base), "save").mockImplementationOnce(() => {
+      throw new Error("history write failed");
+    });
+    const failed = frames.length;
+    send(change);
+    await waitForFrame("error", "failed switch", (f) => f.message === "history write failed");
+    expect.soft(workspace.resolveAgent()?.info.id).toBe(oldId);
+    expect.soft(readState(base, workspaceId).agents.find((a) => a.isDefault)?.id).toBe(oldId);
+    expect.soft(frames.slice(failed).filter((f) => f.workspaceId === workspaceId)).toEqual([]);
+    for (const id of moved) expect.soft(workspace.findMessage(id)?.queuedFor).toBe(oldId);
+
+    const mark = frames.length;
+    send(change);
+    await until(
+      () => newMessage(frames, "Pending report", "queued"),
+      "replacement Lead inbox drain",
+    );
+    const updates = frames.slice(mark).filter(workspaceFrame("agent_updated", workspaceId));
+    expect(updates.map((f) => f.agent)).toMatchObject([
+      { id: oldId, isDefault: false },
+      { id: nextId, isDefault: true },
+    ]);
+    for (const id of moved) {
+      expect(frames.slice(mark)).toContainEqual(
+        expect.objectContaining({
+          type: "message_done",
+          messageId: id,
+          status: "queued",
+          to: nextId,
+          queuedFor: nextId,
+        }),
+      );
+    }
+    const pinned = [manual, pairedManual.id, ...fenced.map((row) => row.id)];
+    expect(
+      frames
+        .slice(mark)
+        .some((f) => f.type === "message_done" && pinned.includes(f.messageId as string)),
+    ).toBe(false);
+    expect(lead.sent).toEqual(["Lead turn"]);
+    expect(standby.sent).toEqual(["Standby turn"]);
+    expect(lead.isRunning && standby.isRunning).toBe(true);
+    expect(lead.panelTools!.instructions).toContain(
+      `Standby (${saved.agents[1].model}, primary — receives worker reports and project messages)`,
+    );
+    expect(standby.panelTools!.instructions).toContain(
+      `Also here: Lead (${saved.agents[0].model})`,
+    );
+
+    const notice =
+      "S **Standby** is now primary Lead and receives worker reports and project messages.";
+    expect(newMessageFrames(frames)).toContainEqual(
+      expect.objectContaining({ kind: "system", content: notice }),
+    );
+    send(change);
+    send({ type: "ping" });
+    await waitForFrame("pong", "no-op processed");
+    expect(frames.slice(mark).filter(workspaceFrame("agent_updated", workspaceId))).toEqual(
+      updates,
+    );
+    expect(newMessageFrames(frames).filter((row) => row.content === notice)).toHaveLength(1);
+
+    const assertHistory = (rows: Message[]) => {
+      for (const id of [...moved, byContent("Pending report").id])
+        expect(rows.find((row) => row.id === id)).toMatchObject({
+          status: "queued",
+          to: nextId,
+          queuedFor: nextId,
+        });
+      for (const id of pinned)
+        expect(rows.find((row) => row.id === id)).toMatchObject({ to: oldId, queuedFor: oldId });
+      for (const row of fenced)
+        expect(rows.find((m) => m.id === row.id)).toMatchObject({
+          status: row.status,
+          ...(row.steering && { steering: true }),
+        });
+      expect(rows.filter((row) => row.content === notice)).toHaveLength(1);
+    };
+    const persisted = readState(base, workspaceId);
+    expect(persisted.agents.map((a) => [a.id, a.isDefault])).toEqual([
+      [oldId, false],
+      [nextId, true],
+    ]);
+    assertHistory(persisted.messages!);
+    const fresh = await connectClient(port);
+    expect(
+      initialWorkspace(fresh.frames, workspaceId).agents.map((a) => [a.id, a.isDefault]),
+    ).toEqual([
+      [oldId, false],
+      [nextId, true],
+    ]);
+    fresh.send({ type: "load_messages", workspaceId });
+    assertHistory((await fresh.next("workspace_messages")).messages as Message[]);
+    standby.emit("event", { kind: "result", content: "" });
+    await until(
+      () => standby.sent.includes("Peer message"),
+      "standby receives transferred peer input",
+    );
+    expect(lead.sent).toEqual(["Lead turn"]);
+  });
+
+  it("promotes a multi-agent Chat with the chosen primary and keeps all names and Lead tools", async () => {
+    const { base, port, frames, init, send, waitForFrame } = await startSeeded();
+    const model = (init.models as { id: string; backend: string }[]).find(
+      (m) => m.backend === "codex",
+    )!.id;
+    send({
+      type: "create_chat_with_agent",
+      title: "Research",
+      name: "Writer",
+      model,
+      avatar: "W",
+      color: "blue",
+    });
+    await waitForFrame("chat_created", "Chat creation");
+    const workspaceId = frames.find(frameOfType("chat_created"))!.workspaceId as string;
+    const writer = readState(base, workspaceId).agents[0].id;
+    send({ type: "add_agent", workspaceId, name: "Editor", model, avatar: "E", color: "blue" });
+    const editorAdded = (f: Frame) => (f.agent as { name: string }).name === "Editor";
+    await waitForFrame("agent_added", "Editor added", editorAdded);
+    const editor = (framesOfType(frames, "agent_added").find(editorAdded)!.agent as { id: string })
+      .id;
+
+    const promote = (primaryAgentId: string) =>
+      send({ type: "promote_chat", workspaceId, primaryAgentId });
+    promote("missing");
+    await waitForFrame("error", "unknown primary rejected", (f) => f.message === "Agent not found");
+    send({ type: "send_message", workspaceId, target: writer, content: "Active research" });
+    await waitForLaunch(1, "Writer turn");
+    promote(editor);
+    await waitForFrame(
+      "error",
+      "busy Chat not promoted",
+      (f) => f.message === "Wait until the session and its Asides are idle",
+    );
+    expect((await reconnectSnapshot(port, workspaceId)).agents).toMatchObject([
+      { id: writer, isDefault: true },
+      { id: editor, isDefault: false },
+    ]);
+    launches[0].emit("event", { kind: "result", content: "" });
+    await waitForFrame(
+      "message_done",
+      "Writer finished",
+      (f) => workspaceFrame("message_done", workspaceId)(f) && f.status === "done" && !f.to,
+    );
+    const db = historyOf(base);
+    const save = db.save.bind(db);
+    const writeFailure = vi.spyOn(db, "save").mockImplementation((id, rows, changed) => {
+      if (id === workspaceId && rows.some((m) => m.content.includes("is now primary Lead"))) {
+        writeFailure.mockRestore();
+        throw new Error("primary Lead notice write failed");
+      }
+      return save(id, rows, changed);
+    });
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    promote(editor);
+    const notice =
+      "E **Editor** is now primary Lead and receives worker reports and project messages.";
+    await waitForFrame(
+      "new_message",
+      "primary Lead notice",
+      (f) => (f.message as Message).content === notice,
+    );
+    send({ type: "ping" });
+    await waitForFrame("pong", "promotion completed");
+    expect
+      .soft(
+        hasFrame(frames, "workspace_updated", (f) => {
+          const w = f.workspace as { id: string; projectLink?: { role: string } };
+          return w.id === workspaceId && w.projectLink?.role === "lead";
+        }),
+      )
+      .toBe(true);
+    expect(framesOfType(frames, "error").map((f) => f.message)).not.toContain(
+      "primary Lead notice write failed",
+    );
+    expect(errors).toHaveBeenCalledWith(expect.any(String), expect.any(Error));
+    const snapshot = await reconnectSnapshot(port, workspaceId);
+    expect(snapshot).toMatchObject({
+      name: "Research",
+      projectLink: { role: "lead" },
+      agents: [
+        { name: "Writer", id: writer, isDefault: false },
+        { name: "Editor", id: editor, isDefault: true },
+      ],
+    });
+    const saved = readState(base, workspaceId);
+    expect(saved.agents).toMatchObject(
+      snapshot.agents.map(({ id, name, isDefault }) => ({ id, name, isDefault })),
+    );
+    await until(
+      () => readState(base, workspaceId).messages!.some((m) => m.content === notice),
+      "primary Lead notice saved after retry",
+    );
+    for (const id of [writer, editor])
+      expect(sessionsByAgent.get(id)!.projectTool("manage_session")).toBeDefined();
+  });
+
   it("deletes a Chat's private scratch directory with its files", async () => {
     const { base, frames, send, waitForFrame } = await startSeeded();
     send({ type: "create_chat" });
@@ -481,7 +849,7 @@ describe("server project boundaries", () => {
   });
 
   it("admits sends in order after a slow image and before cold dispatch completes", async () => {
-    const { server, frames, rpc, prompt } = await startSeeded(true);
+    const { server, port, frames, rpc, prompt, waitForFrame } = await startSeeded(true);
     const releaseColdStart = holdFirstSend(sessionsByAgent.get("a-lead")!);
     const download = deferred();
     const imageHost = server as unknown as {
@@ -506,6 +874,10 @@ describe("server project boundaries", () => {
       "cold-1",
       "cold-2",
     ]);
+    const row = frames.find((f) => (f.message as Message)?.content === "queued while cold")!;
+    const receipt = framesOfType(frames, "send_receipt")[1];
+    expect(frames.indexOf(row)).toBeLessThan(frames.indexOf(receipt));
+    expect(row.message).toMatchObject({ to: "a-lead", queuedFor: "a-lead" });
     expect(launches).toHaveLength(0);
     const status = await rpc({ cmd: "status" });
     expect(status.blockers).toMatchObject({ workspaces: 1 });
@@ -523,6 +895,16 @@ describe("server project boundaries", () => {
       "queued follow-up dispatched after cold start turn",
     );
     launches[0].emit("event", { kind: "result", content: "" });
+    const id = (row.message as Message).id;
+    const settled = (f: Frame) => f.messageId === id && f.status === "done";
+    await waitForFrame("message_done", "queued input settled", settled);
+    expect(frames.find(settled)).toMatchObject({ to: "a-lead", queuedFor: null });
+    const fresh = await connectClient(port);
+    fresh.send({ type: "load_messages", workspaceId: "ws-lead" });
+    const page = await fresh.next("workspace_messages");
+    const input = (page.messages as Message[]).find((m) => m.id === id);
+    expect(input).toMatchObject({ status: "done", to: "a-lead" });
+    expect(input?.queuedFor).toBeUndefined();
   });
 
   it(
@@ -706,6 +1088,43 @@ describe("server project boundaries", () => {
       "message_removed",
       "agent queue cleared",
       (f) => f.workspaceId === workspaceId && f.messageId === id && f.queued === false,
+    );
+  });
+
+  it("removes manual queue rows and transfers peer messages when removing the primary", async () => {
+    const workspaceId = "ws-live";
+    const { base, start } = seed();
+    const saved = readState(base, workspaceId);
+    saved.agents.push({ ...agent("a-heir", "Heir", saved.cwd), isDefault: false });
+    saveWorkspace(base, saved);
+    const { server, frames, send, prompt, waitForFrame } = await start();
+    const workspace = server["registry"].root(workspaceId)!;
+    prompt(workspaceId, "First turn");
+    await waitForLaunch(1, "busy worker");
+    prompt(workspaceId, "Remove with agent");
+    await until(() => newMessage(frames, "Remove with agent", "queued"), "manual input queued");
+    const manual = newMessageFrames(frames).find((m) => m.content === "Remove with agent")!;
+    expect(
+      workspace.deliver(
+        "Keep queued",
+        { workspaceId: "ws-lead", name: "Lead", role: "lead" },
+        "Keep queued",
+      ),
+    ).toBe("queued");
+    const peer = workspace.messages.find((m) => m.content === "Keep queued")!;
+    send({ type: "remove_agent", workspaceId, agentId: "a-live" });
+    await waitForFrame("message_removed", "manual input removed", (f) => f.messageId === manual.id);
+    expect(framesOfType(frames, "message_done")).toContainEqual(
+      expect.objectContaining({
+        messageId: peer.id,
+        status: "queued",
+        to: "a-heir",
+        queuedFor: "a-heir",
+      }),
+    );
+    await until(
+      () => sessionsByAgent.get("a-heir")!.sent.includes("Keep queued"),
+      "peer input delivered to heir",
     );
   });
 

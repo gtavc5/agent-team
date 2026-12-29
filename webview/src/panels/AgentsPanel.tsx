@@ -61,6 +61,7 @@ export interface AgentsPanelActions extends TaskActions {
   onAddAgent: (workspaceId: string) => void;
   onClearContext: (workspaceId: string, agentId: string) => void;
   onRemoveAgent: (workspaceId: string, agentId: string) => void;
+  onSetDefaultAgent: (workspaceId: string, agentId: string) => void;
   onSetModel: (workspaceId: string, agentId: string, model: string) => void;
   onSetEffort: (workspaceId: string, agentId: string, effort: string) => void;
 }
@@ -237,6 +238,7 @@ function SessionCard({
   const { open, moving, detail, toggle } = useSessionDisclosure(defaultOpen);
   const state = sessionState(w);
   const readOnly = project?.status === "sealed";
+  const lead = w.projectLink?.role === "lead";
   const repeated = (text: string) => w.name === text || w.name.endsWith(` · ${text}`);
   const work = project
     ? sessionWork(w.id, project.objectives).filter(
@@ -338,6 +340,7 @@ function SessionCard({
                     <span className="clip" style={{ color: agentNameColor(a.color) }}>
                       {a.name}
                     </span>
+                    {lead && a.isDefault && <PrimaryLeadMark />}
                     <span className={`ap-brief-meta as-${agentState(a)}`}>
                       {brief(a, connected)}
                     </span>
@@ -369,6 +372,12 @@ function SessionCard({
                       onOpenCodexSetup={onOpenCodexSetup}
                       onClear={() => actions.onClearContext(w.id, a.id)}
                       onRemove={() => actions.onRemoveAgent(w.id, a.id)}
+                      lead={lead}
+                      onSetDefault={
+                        w.agents.length > 1 && !a.isDefault
+                          ? () => actions.onSetDefaultAgent(w.id, a.id)
+                          : undefined
+                      }
                       onModel={(model) => actions.onSetModel(w.id, a.id, model)}
                       onEffort={(effort) => actions.onSetEffort(w.id, a.id, effort)}
                     />
@@ -529,21 +538,36 @@ function brief(a: AgentInfo, connected: boolean): string {
   return a.context ? formatTokens(a.context.tokens) : a.context === null ? "ctx unknown" : "";
 }
 
+function PrimaryLeadMark() {
+  const label = "Primary Lead — receives worker reports and project messages";
+  return (
+    <span className="ap-primary-lead" role="img" aria-label={label} title={label}>
+      <Icon name="lead" />
+    </span>
+  );
+}
+
 function AgentActions({
   name,
   choose,
+  lead,
+  onSetDefault,
 }: {
   name: string;
   choose: (action: "clear" | "remove") => void;
+  lead: boolean;
+  onSetDefault?: () => void;
 }) {
   const id = useId();
   const trigger = useRef<HTMLButtonElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const syncManagedPopover = useManagedPopover(list, trigger, { restoreFocusOnEscape: true });
-  function confirm(action: "clear" | "remove") {
+  function close() {
     list.current?.hidePopover();
-    // The trigger stays visible throughout confirmation and receives focus on dismissal.
     trigger.current?.focus({ preventScroll: true });
+  }
+  function confirm(action: "clear" | "remove") {
+    close();
     choose(action);
   }
   return (
@@ -582,6 +606,17 @@ function AgentActions({
           if (visible) list.current?.querySelector("button")?.focus({ preventScroll: true });
         }}
       >
+        {onSetDefault && (
+          <button
+            type="button"
+            onClick={() => {
+              close();
+              onSetDefault();
+            }}
+          >
+            <Icon name="lead" /> {lead ? "Set as primary Lead" : "Set as default"}
+          </button>
+        )}
         <button
           type="button"
           aria-label={`Clear ${name}'s context`}
@@ -607,6 +642,8 @@ function AgentRow({
   onOpenCodexSetup,
   onClear,
   onRemove,
+  lead,
+  onSetDefault,
   onModel,
   onEffort,
 }: {
@@ -619,6 +656,8 @@ function AgentRow({
   onOpenCodexSetup?: () => void;
   onClear: () => void;
   onRemove: () => void;
+  lead: boolean;
+  onSetDefault?: () => void;
   onModel: (model: string) => void;
   onEffort: (effort: string) => void;
 }) {
@@ -666,6 +705,7 @@ function AgentRow({
               >
                 {a.name}
               </span>
+              {lead && a.isDefault && <PrimaryLeadMark />}
               {working && (
                 <span className="ap-working" title="working">
                   working
@@ -687,7 +727,14 @@ function AgentRow({
                   {pct}% / {formatTokens(ctx.window)}
                 </span>
               )}
-              {!archived && !readOnly && <AgentActions name={a.name} choose={setConfirmation} />}
+              {!archived && !readOnly && (
+                <AgentActions
+                  name={a.name}
+                  choose={setConfirmation}
+                  lead={lead}
+                  onSetDefault={onSetDefault}
+                />
+              )}
             </div>
             <span className="ap-meta">
               {hasModelSelect ? (

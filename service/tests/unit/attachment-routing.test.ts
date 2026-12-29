@@ -1,4 +1,10 @@
-import { agentMentions, asideMentions, mentionTrigger } from "../../../shared/mentions";
+import {
+  agentMentions,
+  asideMentions,
+  mentionTrigger,
+  routeMessage,
+} from "../../../shared/mentions";
+import { recipientOf, resolveRecipient } from "../../../shared/recipients";
 import { wireMessage } from "../../src/workspace/summary";
 import { join } from "node:path";
 import { it, expect } from "vitest";
@@ -79,12 +85,74 @@ it("routes only the first matching room mention in prose and keeps package names
     await room.sendMessage(literal + "\n这里＠pErSeUs，帮我 @Reader");
     expect(room.messages.at(-1)).toMatchObject({
       queuedFor: other.id,
-      queuedEnvelope: { text: literal + "\n这里，帮我 @Reader" },
+      queuedEnvelope: { text: literal + "\n这里＠pErSeUs，帮我 @Reader" },
     });
+    const text = "我同意 @Perseus 的看法";
+    await room.sendMessage(text, main.id);
+    expect(room.messages.at(-1)).toMatchObject({
+      to: main.id,
+      queuedFor: main.id,
+      queuedEnvelope: { text },
+    });
+    await room.sendMessage("  @Perseus /model");
+    expect(room.messages.at(-2)).toMatchObject({ localCommand: true, to: other.id });
   } finally {
     await room.dispose();
     await host.close();
   }
+});
+
+it("resolves one main recipient from prose, locks, quoted anchors and delivered rows", () => {
+  const agents = [
+    { id: "a", name: "Ann" },
+    { id: "b", name: "Ann Lee", isDefault: true },
+    { id: "c", name: "Reader" },
+  ];
+  const user = { id: "u", kind: "user" as const, agentId: null, content: "hello" };
+  const reply = {
+    kind: "agent" as const,
+    id: "reply",
+    agentId: "a",
+    replyTo: user.id,
+    content: "schema.sql",
+  };
+  const messages = [
+    user,
+    reply,
+    { ...user, id: "cmd", localCommand: true, to: "b" },
+    { ...user, id: "schedule", triggerId: "task", to: "c" },
+    {
+      ...user,
+      id: "peer",
+      from: { role: "lead" as const, name: "Lead", workspaceId: "w" },
+      to: "c",
+    },
+    { ...reply, id: "anchor", agentId: "c", replyTo: undefined },
+    { ...reply, id: "gone", agentId: "removed", replyTo: undefined },
+  ];
+  const room = { agents, messages };
+  expect(recipientOf(user, messages)).toBe("a");
+  expect(recipientOf({ ...user, queuedFor: "b" }, messages)).toBe("b");
+  expect(recipientOf({ ...user, queuedFor: "b", to: "c" }, messages)).toBe("c");
+  for (const [text, lock, anchorMessageId, id] of [
+    ["Ann Lee: ask @Ann", "c", "anchor", "a"],
+    ["Ann Lee，hello", "a", "anchor", "a"],
+    ["  Ann Lee：hello", null, "anchor", "b"],
+    ["ann lee, hi", null, "anchor", "b"],
+    ["Ann Lee 刚才说的不对", null, "anchor", "c"],
+    ["Ann Leeway: hello", null, "anchor", "c"],
+    ["hello", null, "u", "a"],
+    ["hello", null, "gone", "a"],
+    ["hello", null, undefined, "a"],
+  ] as const)
+    expect(resolveRecipient(room, text, lock, { anchorMessageId }).target.id).toBe(id);
+  expect(resolveRecipient({ agents, messages: [] }, "", null).target.id).toBe("b");
+  expect(resolveRecipient(room, "@Ann @Ann `@Ann Lee`", "b").mentions).toEqual([agents[0]]);
+  expect(resolveRecipient(room, "@Ann @Ann Lee", "c").mentions).toEqual(agents.slice(0, 2));
+  expect(routeMessage("  @Ann /model", agents).content).toBe("/model");
+  expect(
+    resolveRecipient({ agents, messages: [reply] }, "check schema.sql", null).suggestion?.id,
+  ).toBe("a");
 });
 
 it("shares prose offsets, longest names, unique model aliases and triggers with the composer", () => {

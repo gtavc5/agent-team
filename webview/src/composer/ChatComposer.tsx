@@ -1,5 +1,6 @@
 import { Toast } from "../ui/Toast";
-import { agentMentions, asideMentions, mentionTrigger } from "../../../shared/mentions";
+import { asideMentions, mentionTrigger } from "../../../shared/mentions";
+import { resolveRecipient } from "../../../shared/recipients";
 import {
   lazy,
   Suspense,
@@ -43,7 +44,6 @@ import { agentQueues } from "../workspace/agents";
 import { AgentAvatar, Avatar } from "../workspace/avatar";
 import { shortModel } from "../workspace/models";
 import { AsideComposerBar, useAsideScope } from "./AsideComposerBar";
-import { AsideModelList } from "./AsideModelList";
 import { PenTools } from "./PenTools";
 import { SchedulePopover } from "./SchedulePopover";
 import { StopControl } from "./StopControl";
@@ -58,6 +58,9 @@ function loadCaptureTools() {
   return (captureToolsPromise ??= import("./CaptureTools"));
 }
 const CaptureTools = lazy(loadCaptureTools);
+const AsideModelList = lazy(async () => ({
+  default: (await import("./AsideModelList")).AsideModelList,
+}));
 
 function blurActiveTextInput() {
   const active = document.activeElement;
@@ -113,6 +116,8 @@ function chooseSuggestion<T extends { name: string }>(
 ): boolean {
   if (!options.length) return false;
   const { key } = event;
+  if (key === "Tab" && (event.shiftKey || event.ctrlKey || event.altKey || event.metaKey))
+    return false;
   if (!["ArrowDown", "ArrowUp", "Enter", "Tab", "Escape"].includes(key)) return false;
   event.preventDefault();
   if (key === "Escape") dismiss();
@@ -206,7 +211,7 @@ export const ChatComposer = memo(function ChatComposer({
     annotations,
     text,
     note,
-    recoveredRecipient,
+    targetAgentId,
     sending,
     uploading,
     asideScope,
@@ -259,6 +264,13 @@ export const ChatComposer = memo(function ChatComposer({
   }, [canBoxFromOverlay, draftKey]);
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const [mentionIdx, setMentionIdx] = useState(0);
+  const [dismissed, setDismissed] = useState<{
+    draft: typeof draftTarget;
+    quote: typeof quotedMsg;
+  }>();
+  useEffect(() => {
+    if (!text && !note && !quotedMsg) setDismissed(undefined);
+  }, [text, note, quotedMsg]);
   const [asideInviting, setAsideInviting] = useState(false);
   const [showCommands, setShowCommands] = useState(false);
   const [confirmFast, setConfirmFast] = useState<{
@@ -316,25 +328,58 @@ export const ChatComposer = memo(function ChatComposer({
   const retryTargetBusy = retryTargetAgents.some((a) => agentQueues(a));
   const retryTargetNames = retryTargetAgents.map((a) => a.name).join(", ");
   const routingText = [text, note].join("\n\n");
+  // Composer quotes always use a sources tuple; only Aside bundles become wire sources.
+  const roomQuote =
+    !quotedMsg?.aside && quotedMsg?.sources.length === 1 && quoteWsId === workspace.id
+      ? primaryQuote
+      : undefined;
+  const route = inAsideScope
+    ? null
+    : resolveRecipient(
+        workspace,
+        routingText,
+        targetAgentId,
+        quotedMsg?.aside &&
+          (!quotedMsg.aside.parentWorkspaceId || quotedMsg.aside.parentWorkspaceId === workspace.id)
+          ? { anchorMessageId: quotedMsg.aside.anchorMessageId }
+          : roomQuote,
+        dismissed?.draft === draftTarget && dismissed.quote === quotedMsg,
+      );
+  const multiple = route && route.mentions.length > 1;
+  const anchor =
+    multiple && roomQuote
+      ? workspace.messages.find((m) => m.id === roomQuote.messageId)
+      : undefined;
+  const alreadyAnchored = useServerSelector(
+    (s) =>
+      !!anchor &&
+      s.asides.some(
+        ({ aside }) =>
+          aside?.parentWorkspaceId === workspace.id && aside.anchorMessageId === anchor.id,
+      ),
+  );
+  const canContinue =
+    anchor &&
+    !alreadyAnchored &&
+    (anchor.status === "done" || anchor.status === "error" || anchor.status === "outcome_unknown");
   const mentioned = isLiveAside
     ? asideMentions(
         routingText,
         agents.map((a) => ({ ...a, presetName: resolvedAside?.aside?.advisors[a.id]?.presetName })),
       )
-    : agentMentions(routingText, agents).slice(0, 1);
-  const targetAgent = isDraftAside
-    ? null
-    : (retryTargetAgents[0] ??
-      agents.find((a) => a.id === recoveredRecipient) ??
-      mentioned[0]?.agent ??
-      selectedAsideAgent ??
-      agents.find((a) => a.id === predictedAsideAgentId) ??
-      agents.find((a) => a.isDefault) ??
-      agents[0] ??
-      null);
+    : [];
+  const targetAgent = route
+    ? (route.target ?? null)
+    : isDraftAside
+      ? null
+      : (retryTargetAgents[0] ??
+        mentioned[0]?.agent ??
+        selectedAsideAgent ??
+        agents.find((a) => a.id === predictedAsideAgentId) ??
+        null);
   const targetBusy = retryTargetAgents.length
     ? retryTargetBusy
-    : mentioned.length && !recoveredRecipient
+    : mentioned.length
       ? mentioned.some(({ agent }) => agentQueues(agent))
       : !!targetAgent && agentQueues(targetAgent);
   const stoppableAgents =
@@ -421,7 +466,7 @@ export const ChatComposer = memo(function ChatComposer({
     const timer = setTimeout(() => setFastNotice(false), remaining);
     return () => clearTimeout(timer);
   }, [noticeUntil, globalUntil]);
-  const leading = mentioned[0];
+  const leading = route?.leading;
   const commandText =
     leading && !text.slice(0, leading.start).trim() && leading.end <= text.length
       ? text.slice(leading.end).trimStart()
@@ -509,7 +554,26 @@ export const ChatComposer = memo(function ChatComposer({
       );
   };
 
+  const ghost = !activeCmd && !mentionAgents.length ? route?.suggestion : undefined;
+  const chip = ghost ?? (route?.locked ? targetAgent : null);
+  const chipAction = ghost
+    ? `Switch to ${ghost.name} (Tab)`
+    : chip
+      ? `Remove recipient ${chip.name}`
+      : undefined;
+  const dismissRecipient = () => setDismissed({ draft: draftTarget, quote: quotedMsg });
+  const toggleRecipient = () => {
+    if (!draftTarget) return;
+    if (!ghost) dismissRecipient();
+    draftStore.setRecipient(draftTarget, ghost?.id ?? null);
+    draftStore.focusDraft(draftTarget);
+  };
+  const sendDraft = () => {
+    if (!draftTarget || multiple) return;
+    void handleSend(draftTarget, targetAgent?.id ?? null);
+  };
   const sendFromComposer = () => {
+    if (multiple) return;
     if (fastUntil && Date.now() < fastUntil && globalOnly && commandText.trim() === "/fast") {
       requestFast(text);
       return;
@@ -522,7 +586,7 @@ export const ChatComposer = memo(function ChatComposer({
       openSchedule("command")
     )
       return;
-    if (draftTarget) void handleSend(draftTarget);
+    sendDraft();
   };
 
   const applyMention = useCallback(
@@ -533,12 +597,15 @@ export const ChatComposer = memo(function ChatComposer({
       const trigger = mentionTrigger(val, cursor);
       setMentionQuery(null);
       if (!draftTarget || !trigger) return;
-      const before = val.slice(0, trigger.start) + `@${token} `;
-      replaceComposerText(draftTarget, before + val.slice(cursor));
+      const lock = !inAsideScope && agents.length > 1 && !val.slice(0, trigger.start).trim();
+      if (lock) draftStore.setRecipient(draftTarget, candidate.key);
+      const before = lock ? "" : val.slice(0, trigger.start) + `@${token} `;
+      const tail = val.slice(cursor);
+      replaceComposerText(draftTarget, lock ? tail.replace(/^[ \t]+/, "") : before + tail);
       draftStore.focusDraft(draftTarget);
       textareaRef.current?.setSelectionRange(before.length, before.length);
     },
-    [draftStore, draftTarget, replaceComposerText, textareaRef],
+    [agents.length, inAsideScope, draftStore, draftTarget, replaceComposerText, textareaRef],
   );
 
   const handleFileSelect = (e: ChangeEvent<HTMLInputElement>) => {
@@ -553,6 +620,10 @@ export const ChatComposer = memo(function ChatComposer({
   const canSend =
     (!!text.trim() || !!note || annotations.length > 0 || attachments.length > 0) && hasDraftPicks;
   const showPrimary = !targetBusy || canSend || sending || uploading;
+  // Chip and Queue mount after the input event, changing the available line width.
+  useLayoutEffect(() => {
+    if (textareaRef.current) fitComposer(textareaRef.current);
+  }, [chipAction, showPrimary, textareaRef]);
   const primaryLabel = uploading ? "Uploading..." : targetBusy ? "Queue" : "Send";
 
   const handleKeyDown = (e: KeyboardEvent) => {
@@ -585,6 +656,19 @@ export const ChatComposer = memo(function ChatComposer({
       )
     )
       return;
+    if (ghost && e.key === "Escape") {
+      e.preventDefault();
+      dismissRecipient();
+      return;
+    }
+    if (
+      (ghost && e.key === "Tab" && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) ||
+      (route?.locked && e.key === "Backspace" && textareaRef.current?.selectionEnd === 0)
+    ) {
+      e.preventDefault();
+      toggleRecipient();
+      return;
+    }
     if (e.key === "Escape" && inAsideScope) {
       e.preventDefault();
       // Mid-batch the picker must stay open so staged failure/retry state
@@ -632,7 +716,7 @@ export const ChatComposer = memo(function ChatComposer({
   };
 
   const isBundledQuote = !!quotedMsg?.aside && (!inAsideScope || quotedMsg.sources.length > 1);
-  const isFusedDock = inAsideScope || isBundledQuote;
+  const isFusedDock = inAsideScope || isBundledQuote || multiple;
 
   return (
     <div
@@ -846,27 +930,31 @@ export const ChatComposer = memo(function ChatComposer({
         </div>
       )}
       {inAsideScope && asideScope && asideScope.pickerOpen && !projectSealed && (
-        <AsideModelList
-          scope={asideScope}
-          parentWorkspace={workspace}
-          activeAside={isLiveAside ? resolvedAside : undefined}
-          anchorMessage={
-            anchorMessageId ? workspace.messages.find((m) => m.id === anchorMessageId) : undefined
-          }
-          onToggleDraftPick={(pick) => draftTarget && draftStore.toggleDraftPick(draftTarget, pick)}
-          onUpdateDraftPick={(model, patch) =>
-            draftTarget && draftStore.updateDraftPick(draftTarget, model, patch)
-          }
-          onSelectAsideAgent={selectAsideAgent}
-          onCreateSession={onCreateWorkspace}
-          onInvitingChange={setAsideInviting}
-          projectSealed={projectSealed}
-          onClose={(reason) => {
-            if (asideInviting) return;
-            if (draftTarget) draftStore.setAsidePickerOpen(draftTarget, false);
-            if (draftTarget && reason === "escape") draftStore.focusDraft(draftTarget);
-          }}
-        />
+        <Suspense fallback={<span data-ui-busy="" />}>
+          <AsideModelList
+            scope={asideScope}
+            parentWorkspace={workspace}
+            activeAside={isLiveAside ? resolvedAside : undefined}
+            anchorMessage={
+              anchorMessageId ? workspace.messages.find((m) => m.id === anchorMessageId) : undefined
+            }
+            onToggleDraftPick={(pick) =>
+              draftTarget && draftStore.toggleDraftPick(draftTarget, pick)
+            }
+            onUpdateDraftPick={(model, patch) =>
+              draftTarget && draftStore.updateDraftPick(draftTarget, model, patch)
+            }
+            onSelectAsideAgent={selectAsideAgent}
+            onCreateSession={onCreateWorkspace}
+            onInvitingChange={setAsideInviting}
+            projectSealed={projectSealed}
+            onClose={(reason) => {
+              if (asideInviting) return;
+              if (draftTarget) draftStore.setAsidePickerOpen(draftTarget, false);
+              if (draftTarget && reason === "escape") draftStore.focusDraft(draftTarget);
+            }}
+          />
+        </Suspense>
       )}
       {mentionQuery !== null && mentionAgents.length > 0 && (
         <div ref={exitPopup} className="mention-popup" role="listbox" aria-label="Mention agent">
@@ -1074,13 +1162,41 @@ export const ChatComposer = memo(function ChatComposer({
                 onJumpToMark,
                 targetAgent,
                 hasDraftPicks,
-                canSend,
+                canSend: canSend && !multiple,
                 targetBusy,
               }}
               disabled={!hasAgents || projectSealed || uploading || sending}
+              onSend={sendDraft}
               inAside={inAsideScope}
             />
           </Suspense>
+        )}
+        {multiple && draftTarget && (
+          <div className="recipient-guard" role="alert">
+            Mention one agent at a time.
+            {canContinue && (
+              <button
+                type="button"
+                className="btn-inline"
+                disabled={sending || projectSealed}
+                onClick={() =>
+                  draftStore.moveDraft(
+                    draftTarget,
+                    { kind: "draft", anchorMessageId: anchor.id },
+                    route.mentions.map(({ name, model, avatar, color }) => ({
+                      name,
+                      model,
+                      avatar,
+                      color,
+                      carryForward: false,
+                    })),
+                  )
+                }
+              >
+                Continue in Aside
+              </button>
+            )}
+          </div>
         )}
         <ComposerInputRow capturing={capturing} textareaRef={textareaRef}>
           <input ref={fileInputRef} type="file" multiple hidden onChange={handleFileSelect} />
@@ -1103,6 +1219,21 @@ export const ChatComposer = memo(function ChatComposer({
             }
             onSchedule={scheduleAvailable ? () => openSchedule("button") : undefined}
           />
+          {chip && (
+            <button
+              type="button"
+              className={`recipient-chip${ghost ? " ghost" : ""}`}
+              title={chipAction}
+              aria-label={chipAction}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={toggleRecipient}
+            >
+              {ghost && <Icon name="arrowLeft" />}
+              <AgentAvatar agent={chip} size={18} inline />
+              <span className="clip">{chip.name}</span>
+              {ghost ? <kbd>Tab</kbd> : <Icon name="close" />}
+            </button>
+          )}
           <textarea
             ref={textareaRef}
             className="chat-input"
@@ -1141,12 +1272,10 @@ export const ChatComposer = memo(function ChatComposer({
                     ? selectedAsideAgent
                       ? `Reply to ${selectedAsideAgent.name}...`
                       : "Ask aside, or @mention an advisor..."
-                    : window.matchMedia?.(PHONE).matches
-                      ? agents.length > 1
-                        ? "Message, or @ an agent"
-                        : "Message, or / for commands"
-                      : agents.length > 1
-                        ? "Type / for commands, @ to mention an agent..."
+                    : agents.length > 1 && targetAgent
+                      ? `Message ${targetAgent.name}, @ to switch...`
+                      : window.matchMedia?.(PHONE).matches
+                        ? "Message, or / for commands"
                         : "Type / for commands, or send a message..."
             }
             rows={1}
@@ -1190,7 +1319,9 @@ export const ChatComposer = memo(function ChatComposer({
             <button
               className="btn-primary-slot"
               onClick={sendFromComposer}
-              disabled={!canSend || !hasAgents || sending || uploading || projectSealed}
+              disabled={
+                !canSend || !!multiple || !hasAgents || sending || uploading || projectSealed
+              }
               aria-busy={sending || uploading || undefined}
               aria-label={primaryLabel}
               title={

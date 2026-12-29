@@ -1379,6 +1379,7 @@ export class ClientStore {
                 status,
                 ...(msg.fast !== undefined && { fast: msg.fast || undefined }),
                 content,
+                ...("to" in msg && { to: msg.to ?? undefined }),
                 ...("queuedFor" in msg && {
                   queuedFor: msg.queuedFor ?? undefined,
                   canPromote: msg.canPromote === true || undefined,

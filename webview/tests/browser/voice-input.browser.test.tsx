@@ -1,6 +1,6 @@
 import { cleanup, render } from "@testing-library/react";
 import { afterEach, expect, it, onTestFinished } from "vitest";
-import { page } from "vitest/browser";
+import { page, userEvent } from "vitest/browser";
 import {
   captureVoice,
   voiceRequest,
@@ -153,6 +153,57 @@ it("rejects accidental taps and sustained silence before upload", async () => {
   } finally {
     await ctx.close();
   }
+});
+
+it("keeps the inline recipient and busy composer controls usable at phone width", async () => {
+  await themedViewport(1280, 800, "light");
+  const ws = workspace("room", {
+    agents: [agent("a"), agent("b", { name: "Perseus", isDefault: false, busy: true })],
+    schedules: [
+      {
+        id: "s",
+        workspaceId: "room",
+        triggerId: "t",
+        text: "follow up",
+        status: "missed",
+        trigger: { kind: "once", runAt: 2 },
+        createdAt: 1,
+        createdBy: "user",
+      },
+    ],
+  });
+  mountSocketApp(ws.id, initFrame([ws]));
+  const input = get<HTMLTextAreaElement>(".chat-input");
+  await userEvent.type(input, "@Per{Tab}hello");
+  const chip = button("Remove recipient Perseus");
+  await expect.element(chip).toBeVisible();
+  await expect.element(chip.getByText("Perseus")).toBeVisible();
+  const center = (el: Element) =>
+    el.getBoundingClientRect().top + el.getBoundingClientRect().height / 2;
+  expect(Math.abs(center(chip.element()) - center(input))).toBeLessThan(2);
+  await themedViewport(360, 800, "dark");
+  await expect.element(chip.getByText("Perseus")).not.toBeVisible();
+  const row = get(".input-row");
+  for (const el of [
+    chip.element(),
+    input,
+    get(".btn-pick-toggle"),
+    button("Voice input").element(),
+    button("1 unsent").element(),
+    button("Stop Perseus").element(),
+    button("Queue").element(),
+  ]) {
+    expect(el.getBoundingClientRect().width).toBeGreaterThan(0);
+    expect(Math.abs(center(el) - center(input))).toBeLessThan(2);
+  }
+  expect(row.scrollWidth).toBeLessThanOrEqual(row.clientWidth);
+  // Queue appears only once the draft has text. A paste must fit at the new width.
+  await userEvent.clear(input);
+  await page.elementLocator(input).fill("Review this plan");
+  expect(input.value).toBe("Review this plan");
+  expect(input.scrollHeight).toBe(input.clientHeight);
+  await chip.click();
+  await expect.element(button("Send")).toBeEnabled();
 });
 
 it("blurs the active mobile textarea synchronously when tapping Voice input and dismissing an error", async () => {

@@ -197,6 +197,7 @@ describe("WorkspaceDispatcher boundary steers", () => {
       row.content,
       undefined,
       {
+        to: agent.id,
         queuedFor: null,
         steering: false,
       },
@@ -207,7 +208,7 @@ describe("WorkspaceDispatcher boundary steers", () => {
     const restored = Workspace.fromState(claimed, registry);
     onTestFinished(() => restored.dispose());
     restored.settlePlainDispatchingOnRestore();
-    expect(restored.findMessage(row.id)?.status).toBe("outcome_unknown");
+    expect(restored.findMessage(row.id)).toMatchObject({ status: "outcome_unknown", to: agent.id });
     restored.dequeueNext(agent.id);
     expect(host.lastSession!.sent).toEqual(["first queued"]);
   });
@@ -414,7 +415,7 @@ describe("Queue durability", () => {
       "error",
       "idle write fail",
       undefined,
-      { queuedFor: null, steering: false },
+      { to: ws4.getInfo().agents[0].id, queuedFor: null, steering: false },
     );
   });
 

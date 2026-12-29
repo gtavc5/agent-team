@@ -7,6 +7,7 @@ import { z } from "zod";
 import { definedFields as defined } from "../session/types";
 import { effortLevelsForModel, type AgentPreset, type ModelOption } from "../config/presets";
 import { ENTRY_KINDS } from "../workspace/history-index";
+import type { Workspace } from "../workspace/workspace";
 import {
   WORKER_REPORT_NOTICE,
   uniquePresetNames,
@@ -183,7 +184,12 @@ function peerTools(api: PanelApi, id: PanelCaller): ProjectTool[] {
   ];
 }
 
-export function chatToolset(api: PanelApi, workspaceId: string, language?: string): PanelToolset {
+export function chatToolset(
+  api: PanelApi,
+  workspaceId: string,
+  agentName: string | undefined,
+  language?: string,
+): PanelToolset {
   const caller = { workspaceId };
   const tools = [
     ...historyTools(api, caller),
@@ -194,7 +200,7 @@ export function chatToolset(api: PanelApi, workspaceId: string, language?: strin
   return {
     instructions: [
       ...panelInstructions(language),
-      'You own this Chat only. History defaults to this Chat and its Asides. Use project by name or id for project history or "*" for all sessions. History cannot renew permissions. Read projects via list_projects, read_board, list_issues and read_issue. To affect another project, relay the user request via message_project to its Lead and distinguish your suggestions.',
+      `${agentName ? `You are ${agentName} in this Chat. ` : ""}History defaults to this Chat and its Asides. Use project by name or id for project history or "*" for all sessions. History cannot renew permissions. Read projects via list_projects, read_board, list_issues and read_issue. To affect another project, relay the user request via message_project to its Lead and distinguish your suggestions.`,
     ].join("\n\n"),
     tools: [questionTool, ...tools.map((t) => ({ ...t, tier: "deferred" as const }))],
   };
@@ -289,6 +295,34 @@ export function withProjectLocalInstructions(
       ].join("\n");
     },
   };
+}
+
+export function forAgent(set: PanelToolset, w: Workspace, agentId?: string): PanelToolset {
+  if (w.aside || w.agents.size <= 1 || !agentId) return set;
+  const self = w.agents.get(agentId)?.info;
+  if (!self) return set;
+  const siblings = [...w.agents.values()].map(({ info }) => info).filter((info) => info !== self);
+  const lookup = set.tools.some((tool) => tool.name === "read_session")
+    ? `If the user refers to something you did not say, call the read_session panel tool with session_id="${w.id}" before answering; never invent it.`
+    : "If the user refers to something you did not say, ask the user to quote it before answering; never invent it.";
+  // Copy descriptors, not values: project-local instructions are read on backend open.
+  const { instructions: _, ...fields } = Object.getOwnPropertyDescriptors(set);
+  return Object.defineProperties(
+    {
+      tools: set.tools,
+      get instructions() {
+        const primary =
+          w.projectLink?.role === "lead"
+            ? ", primary — receives worker reports and project messages"
+            : ", primary";
+        const roster = siblings.map(
+          ({ name, model, isDefault }) => `${name} (${model}${isDefault ? primary : ""})`,
+        );
+        return `${set.instructions}\n\nYou are ${self.name}. Also here: ${roster.join(", ")}. Each agent replies to the user independently and cannot see the others' turns. ${lookup}`;
+      },
+    },
+    fields,
+  );
 }
 
 export function leadToolset(

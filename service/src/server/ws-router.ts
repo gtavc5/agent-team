@@ -47,6 +47,7 @@ const SEALED_BLOCKED_WS_TYPES: ReadonlySet<ClientWsType> = new Set([
   "clear_context",
   "add_agent",
   "remove_agent",
+  "set_default_agent",
   "set_reporting",
   "delete_workspace",
   "cancel_queued",
@@ -64,6 +65,7 @@ export const ASIDE_BLOCKED_WS_TYPES: ReadonlySet<ClientWsType> = new Set([
   "send_message",
   "add_agent",
   "remove_agent",
+  "set_default_agent",
   "archive_workspace",
   "unarchive_workspace",
   "delete_workspace",
@@ -327,7 +329,9 @@ export class WsMessageRouter {
       case "rename_chat":
         return this.projectAction(ws, () => workspaceHub.renameChat(msg.workspaceId, msg.title));
       case "promote_chat":
-        return this.projectAction(ws, () => workspaceHub.promoteChat(msg.workspaceId));
+        return this.projectAction(ws, () =>
+          workspaceHub.promoteChat(msg.workspaceId, msg.primaryAgentId),
+        );
       case "attach_repo": {
         const root = resolveWorkspacePath(msg.root);
         if (!root) return reject(`Not a directory: ${msg.root}`);
@@ -500,17 +504,26 @@ export class WsMessageRouter {
         return;
       }
 
+      case "set_default_agent":
+        return this.projectAction(ws, () =>
+          workspaceHub.setDefaultAgent(msg.workspaceId, msg.agentId),
+        );
+
       case "remove_agent": {
         const { workspaceId, agentId } = msg;
         if (!workspace) return;
         if (workspace.agents.has(agentId))
           schedules.invalidate(workspaceId, workspace.agents.size === 1 ? undefined : agentId);
+        const wasDefault = workspace.agents.get(agentId)?.info.isDefault;
         const dropped = workspace.removeAgent(agentId);
         if (!dropped) return;
+        workspaceHub.applyPanelTools(workspace);
         residency.flush(workspaceId);
         for (const messageId of dropped)
           wsHub.broadcastMessageRemoved(workspaceId, messageId, workspace.hasQueuedInput);
         wsHub.broadcastUI({ type: "agent_removed", workspaceId, agentId });
+        const promoted = wasDefault && workspace.resolveAgent();
+        if (promoted) wsHub.broadcastAgentUpdated(workspaceId, workspace.agentInfo(promoted));
         projects.leadAgentsChanged(workspace);
         workspaceHub.wakeDueSchedules(workspace);
         return;

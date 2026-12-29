@@ -25,6 +25,7 @@ import type { ProjectHost, ProjectManager } from "../project/manager";
 import type { PushCues } from "../push/cues";
 import type { GitScanner } from "../repo/scanner";
 import { gitStatus } from "../repo/git";
+import type { HostSessionHandle } from "../session/handle";
 import type { HostRegistry } from "../session/host";
 import type { CommandInfo, MessageStatus } from "../session/types";
 import type { HistoryResidency } from "../workspace/history-residency";
@@ -228,8 +229,50 @@ export class WorkspaceHub {
     this.deps.wsHub.broadcastUI({ type: "workspace_updated", workspace: this.listInfo(chat) });
   }
 
-  async promoteChat(workspaceId: string): Promise<void> {
-    await this.relocate(workspaceId);
+  setDefaultAgent(workspaceId: string, agentId: string): void {
+    const { registry, residency, wsHub } = this.deps;
+    if (registry.aside(workspaceId)) throw new Error("Operation not supported on aside room");
+    const workspace = registry.root(workspaceId);
+    if (!workspace) throw new Error("Workspace not found");
+    if (this.isProjectSealed(workspace)) throw new Error("Project is sealed");
+    if (workspace.isArchived) throw new Error("Workspace is archived");
+    if (registry.isRelocating(workspaceId)) throw new Error("Project attachment in progress");
+    const agent = workspace.agents.get(agentId);
+    if (!agent) throw new Error("Agent not found");
+    if (agent.info.isDefault) return;
+    if (!residency.load(workspace)) throw new Error("Session history unavailable");
+
+    const previous = workspace.resolveAgent();
+    const notice =
+      workspace.projectLink?.role === "lead" ? this.primaryLeadNotice(agent.info) : undefined;
+    try {
+      workspace.setDefaultAgent(agentId, { notice });
+    } catch (error) {
+      // Metadata is written before the history transaction. Restore it if the latter failed.
+      try {
+        residency.flush(workspaceId);
+      } catch (rollbackError) {
+        console.error(
+          `[workspace] ${workspaceId}: could not persist primary switch rollback`,
+          rollbackError,
+        );
+        residency.schedule(workspaceId);
+      }
+      throw error;
+    }
+    if (previous && previous !== agent)
+      wsHub.broadcastAgentUpdated(workspaceId, workspace.agentInfo(previous));
+    wsHub.broadcastAgentUpdated(workspaceId, workspace.agentInfo(agent));
+    this.applyPanelTools(workspace);
+    this.deps.projects().leadAgentsChanged(workspace);
+  }
+
+  private primaryLeadNotice(primary: AgentInfo): string {
+    return `${primary.avatar} **${primary.name}** is now primary Lead and receives worker reports and project messages.`;
+  }
+
+  async promoteChat(workspaceId: string, primaryAgentId?: string): Promise<void> {
+    await this.relocate(workspaceId, undefined, primaryAgentId);
   }
 
   async attachRepo(projectId: string, root: string): Promise<void> {
@@ -240,14 +283,21 @@ export class WorkspaceHub {
     await this.relocate(id, root);
   }
 
-  private async relocate(id: string, folder?: string) {
+  private async relocate(id: string, folder?: string, primaryAgentId?: string) {
     const { registry, baseDir, residency } = this.deps;
     const projects = this.deps.projects();
     const lead = registry.root(id);
     if (!lead) throw new Error("Workspace not found");
+    if (this.isProjectSealed(lead)) throw new Error("Project is sealed");
     const project = projects.planAttachment(lead, folder);
+    if (primaryAgentId !== undefined && !lead.agents.has(primaryAgentId))
+      throw new Error("Agent not found");
     const previousCwd = lead.cwd;
-    if (registry.relocating || !this.deps.dispatchAllowed() || !registry.familyIdle(lead))
+    if (registry.relocating || !this.deps.dispatchAllowed())
+      throw new Error("Wait until the session and its Asides are idle");
+    if (folder === undefined && lead.agents.size && !residency.load(lead))
+      throw new Error("Session history unavailable");
+    if (!registry.familyIdle(lead))
       throw new Error("Wait until the session and its Asides are idle");
     const family = [lead, ...registry.childrenOf(id)];
     const ids = new Set(family.map((w) => w.id));
@@ -261,6 +311,10 @@ export class WorkspaceHub {
       await Promise.all(family.map((ws) => this.deps.cancelPiCompression(ws.id)));
       const closed = await Promise.allSettled(family.map((w) => w.closeForAttachment()));
       let next: WorkspaceState[] | undefined;
+      const priorDefaults =
+        primaryAgentId === undefined
+          ? []
+          : [...lead.agents.values()].map(({ info }) => [info, info.isDefault] as const);
       try {
         const failure = closed.find((c) => c.status === "rejected");
         if (failure) throw failure.reason;
@@ -273,6 +327,8 @@ export class WorkspaceHub {
           throw new Error("Session changed during attachment");
         if (folder !== undefined) Object.assign(project, projects.planAttachment(lead, folder));
         for (const ws of family) residency.flush(ws.id);
+        if (primaryAgentId !== undefined && !lead.setDefaultAgent(primaryAgentId))
+          throw new Error("Agent not found");
         const states = family.map((w) => w.attachmentState(project.name, project.root ?? w.cwd));
         states[0].projectLink = { projectId: project.id, role: "lead" };
         prepareAttach(baseDir, project, states, new Map(family.map((w) => [w.id, w.cwd])));
@@ -281,14 +337,26 @@ export class WorkspaceHub {
       } finally {
         // Before intent publication a failed validation can reopen the original
         // native sessions. An interrupted commit stays fenced until recovery.
-        if (!existsSync(yaatLayout(baseDir).attachIntent))
+        if (!existsSync(yaatLayout(baseDir).attachIntent)) {
+          if (!next) for (const [info, isDefault] of priorDefaults) info.isDefault = isDefault;
           family.forEach((w, i) => w.reopenAfterAttachment(next?.[i] ?? w.getState()));
+        }
       }
       // A new shell should start in the attached repo. Keep foreground jobs alive.
       if (lead.cwd !== previousCwd) void this.closeTerminal(lead, true);
       projects.publishAttachment(project, lead);
       for (const w of family)
         this.deps.wsHub.broadcastUI({ type: "workspace_updated", workspace: this.listInfo(w) });
+      const primary = folder === undefined ? lead.resolveAgent()?.info : undefined;
+      if (primary) {
+        lead.postSystemMessage(this.primaryLeadNotice(primary));
+        try {
+          residency.flush(lead.id);
+        } catch (error) {
+          console.error(`[workspace] ${lead.id}: could not persist primary Lead notice`, error);
+          residency.schedule(lead.id);
+        }
+      }
     } finally {
       if (!existsSync(yaatLayout(baseDir).attachIntent)) {
         registry.relocating = undefined;
@@ -419,7 +487,7 @@ export class WorkspaceHub {
 
   finishAgentAdded(workspace: Workspace, agent: AgentInfo): void {
     const entry = workspace.agents.get(agent.id);
-    entry?.session.setPanelTools?.(this.deps.projects().toolsFor(workspace, agent.id));
+    this.applyPanelTools(workspace);
     this.deps.residency.flush(workspace.id);
     // With its runtime state (effort, the levels it takes), as agent_updated sends it.
     this.agentCommands(workspace.id, agent.id, []);
@@ -766,18 +834,17 @@ export class WorkspaceHub {
       this.staleLeadToolWorkspaces.delete(workspace.id);
       return;
     }
-    // Never mutate panel tools on an active/busy Lead mid-conversation so prompt cache is preserved.
+    // Defer catalog/config changes while the Lead is busy. Roster changes apply immediately.
     if (!workspace.isIdle) {
       this.staleLeadToolWorkspaces.add(workspace.id);
       return;
     }
-    this.staleLeadToolWorkspaces.delete(workspace.id);
     this.applyPanelTools(workspace);
   }
 
-  applyPanelTools(workspace: Workspace): void {
-    for (const agent of workspace.agents.values())
-      agent.session.setPanelTools?.(this.deps.projects().toolsFor(workspace, agent.info.id));
+  applyPanelTools(workspace: Workspace, replacedSession?: HostSessionHandle): void {
+    this.deps.projects().applyPanelTools(workspace, replacedSession);
+    if (!replacedSession) this.staleLeadToolWorkspaces.delete(workspace.id);
   }
 
   flushPendingLeadTools(workspace: Workspace): void {
@@ -1103,9 +1170,7 @@ export class WorkspaceHub {
       },
       modelOptions: () => this.deps.catalog.models,
       piConfig: () => this.piConfig(),
-      onSessionReplaced: (workspace, session, agentId) => {
-        session.setPanelTools?.(this.deps.projects().toolsFor(workspace, agentId));
-      },
+      onSessionReplaced: (workspace, session) => this.applyPanelTools(workspace, session),
     };
   }
 }
