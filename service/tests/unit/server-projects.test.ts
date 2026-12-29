@@ -1006,3 +1006,103 @@ describe("server quota and retry wiring", () => {
     );
   });
 });
+
+it("keeps pending questions, user review and Lead review independent live and after reconnect", async () => {
+  const { frames, port, prompt } = await startSeeded();
+  const session_id = "ws-live",
+    objective_id = "parser/test";
+  const lead = sessionsByAgent.get("a-lead")!,
+    worker = sessionsByAgent.get("a-live")!;
+  const act = (action: string, args: Record<string, unknown> = {}) =>
+    lead.projectTool("manage_session").handler({ session_id, action, ...args });
+  await lead
+    .projectTool("write_objective")
+    .handler({ objective_id, title: "Parser", goal: "Test" });
+  await lead.projectTool("write_item").handler({ objective_id, action: "add", tasks: ["Verify"] });
+  await act("message", { message: "Verify", objective_id, task_id: "t1" });
+  await worker.projectTool("finish_task").handler({ summary: "verified" });
+  worker.emit("event", { kind: "result", content: "" });
+  const flags = (w?: {
+    pendingDecision?: boolean;
+    needsReview?: boolean;
+    pendingLeadReview?: boolean;
+    awaitsUser?: boolean;
+  }) => [!!w?.pendingDecision, !!w?.needsReview, !!w?.pendingLeadReview, !!w?.awaitsUser];
+  const check = async (decision: boolean, user: boolean, review: boolean) => {
+    const expected = [decision, user, review, decision || user];
+    const live = () => flags(workspaceUpdates(frames, session_id).at(-1));
+    await until(() => live().join() === expected.join(), "live worker cues " + expected.join());
+    expect(flags(await reconnectSnapshot(port, session_id))).toEqual(expected);
+  };
+  await check(false, false, true);
+  prompt(session_id, "Can you revise that?");
+  await until(() => worker.sent.length === 2, "direct correction delivered");
+  worker.emit("event", { kind: "text_delta", content: "Please check this change." });
+  worker.emit("event", { kind: "result", content: "" });
+  await check(false, true, true);
+  const dialogs = new QuestionDialogs(
+    () => ({ workspaceId: session_id, agentId: "a-live", processGeneration: 1 }),
+    (event, dialog, reason) => worker.emit(event, dialog, reason),
+  );
+  const answer = dialogs.ask(
+    [{ id: "q", question: "Use this?", options: [] }],
+    new AbortController().signal,
+  );
+  await check(true, true, true);
+  dialogs.stop();
+  await answer;
+  await check(false, true, true);
+  await act("accept");
+  await check(false, true, false);
+  await expect(act("archive")).rejects.toThrow(/waiting for the user/);
+});
+
+it("refreshes board work for a silent verdict and serves the same verified receipt after reconnect", async () => {
+  const { frames, port } = await startSeeded();
+  const lead = sessionsByAgent.get("a-lead")!,
+    worker = sessionsByAgent.get("a-live")!;
+  const objective_id = "work/test",
+    session_id = "ws-live";
+  const read = async (query = "") => {
+    const response = await fetch(
+      `http://127.0.0.1:${port}/api/project/work?project=proj-1${query}`,
+    );
+    expect(response.status).toBe(200);
+    return (await response.json()) as import("../../../shared/workspace-types").WorkActivity[];
+  };
+  await lead.projectTool("write_objective").handler({ objective_id, title: "Work", goal: "Ship" });
+  await lead.projectTool("write_item").handler({ objective_id, action: "add", tasks: ["Check"] });
+  const manage = lead.projectTool("manage_session");
+  await manage.handler({
+    session_id,
+    action: "message",
+    objective_id,
+    task_id: "t1",
+    message: "Check",
+  });
+  await worker.projectTool("finish_task").handler({ summary: "Checked" });
+  worker.emit("event", { kind: "result", content: "" });
+  const [report] = await read();
+  expect(report.kind).toBe("report");
+  expect(report.links[0]).toMatchObject({ workspaceId: "ws-lead", state: "delivered" });
+  const latest = () =>
+    framesOfType(frames, "project_updated").at(-1)
+      ?.project as import("../../../shared/workspace-types").WireProjectInfo;
+  await manage.handler({ session_id, action: "accept", report_id: report.links[0].reportId });
+  await until(
+    () => latest()?.objectives.some((o) => "tasks" in o && o.tasks[0]?.state === "done"),
+    "live accepted objective",
+  );
+  const events = await read("&objective=" + objective_id);
+  expect(events.map((e) => e.kind)).toEqual(["accept", "report", "dispatch"]);
+  expect(events[0].links[0].messageId).toBe(report.links[0].messageId);
+  const socket = new WebSocket(`ws://127.0.0.1:${port}/`);
+  try {
+    const fresh = initialFrame((await watchClient(socket, until)).frames).projects;
+    expect(fresh).toEqual([latest()]);
+    expect(await read()).toEqual([events[0]]);
+    expect(await read("&objective=" + objective_id)).toEqual(events);
+  } finally {
+    socket.close();
+  }
+});

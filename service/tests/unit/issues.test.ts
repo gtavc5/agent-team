@@ -125,6 +125,35 @@ describe("issue tools", () => {
     return env;
   }
 
+  it("persists and clears a responsible session without waking or dispatching", async () => {
+    const h = await withModule();
+    await h.leadTool("start_session", { cwd: "wt", title: "Owner", task: "Initial" });
+    const [worker] = h.workers();
+    await h.call(worker, "finish_task", { summary: "Ready" });
+    h.endTurn(worker);
+    await h.leadTool("manage_session", { action: "archive", session_id: worker.id });
+    const before = h.session(worker).sent.slice();
+    const read = () => new IssueStore(h.dir).get("hosting")!.groups[0].issues[0];
+    await h.writeIssues({
+      id: "owner",
+      module: "hosting",
+      group: "chain",
+      text: "empty",
+      session: "missing",
+    });
+    expect(read().session).toBe("missing");
+    await h.writeIssues({ id: "owner", session: worker.id });
+    expect(read().session).toBe(worker.id);
+    expect(await h.leadTool("read_issue", { id: "owner" })).toContain(worker.id);
+    await h.writeIssues({ id: "owner", session: "" });
+    expect(read()).not.toHaveProperty("session");
+    expect(fs.readFileSync(h.file("hosting"), "utf8")).not.toContain("session =");
+    expect(h.workers()).toHaveLength(1);
+    expect(h.session(worker).sent).toEqual(before);
+    expect(worker.hasQueuedInput).toBe(false);
+    expect(worker.isArchived).toBe(true);
+  });
+
   it("create issues in a group with the next id, and list them under it", async () => {
     const { writeIssues, leadTool } = await withModule();
     const created = await writeIssues(

@@ -139,8 +139,12 @@ export const panelMessages = {
     "zh-CN": "待决策",
   },
   reviewTag: {
-    en: "review",
+    en: "Your review",
     "zh-CN": "待复核",
+  },
+  leadReviewTag: {
+    en: "Lead review",
+    "zh-CN": "待 Lead 审阅",
   },
   highlightText: { en: "Highlight text", "zh-CN": "高亮文本" },
   boxSelect: { en: "Box select", "zh-CN": "框选区域" },

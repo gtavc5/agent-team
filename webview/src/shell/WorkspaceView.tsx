@@ -242,6 +242,7 @@ function sameAgentsPanelSessions(a: Workspace[], b: Workspace[]): boolean {
           w.awaitsUserPrompt === other.awaitsUserPrompt &&
           w.pendingDecision === other.pendingDecision &&
           w.needsReview === other.needsReview &&
+          w.pendingLeadReview === other.pendingLeadReview &&
           w.lastMessageAt === other.lastMessageAt &&
           w.createdAt === other.createdAt &&
           (w.agents === other.agents ||

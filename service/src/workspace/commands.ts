@@ -1,5 +1,5 @@
 import { FAST_NOTICE_ID, type Notice } from "../../../shared/extension-ui";
-import { sharedGeminiSlug, splitAcpEffortModel } from "../../../shared/models";
+import { sameLogicalModel, sharedGeminiSlug, splitAcpEffortModel } from "../../../shared/models";
 import type { GlobalFastState } from "../../../shared/workspace-types";
 import { isChineseLanguage } from "../config/i18n";
 import {
@@ -114,7 +114,9 @@ export function tryHandleCommand(
     );
   }
   if (text === "/context") {
-    return formatContextUsage(ctx.lastContext(agent), agent.info.model, zh);
+    const active = agent.session.effectiveModel;
+    const model = active && !sameLogicalModel(active, agent.info.model) ? active : agent.info.model;
+    return formatContextUsage(ctx.lastContext(agent), model, zh);
   }
   if (text === "/effort" || text.startsWith("/effort ")) {
     return handleEffortCommand(text.slice("/effort".length).trim(), agent, ctx);

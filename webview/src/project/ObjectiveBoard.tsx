@@ -1,3 +1,5 @@
+import type { WorkActivity } from "../../../shared/workspace-types";
+import { useActivity, describeActivity } from "./WorkHistory";
 import type { ReactNode, RefObject } from "react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { InlineMd } from "../chat/markdown";
@@ -280,6 +282,7 @@ function ObjectiveList({
   issues: Map<string, IssueEntry[]>;
   onSelect: (id: string) => void;
 }) {
+  const latest = useActivity("summary");
   const boxRef = useRef<HTMLDivElement>(null);
   useEffect(() => reveal(boxRef.current, selected), [selected]);
   const areas = [...new Set(objectives.map((o) => o.area))];
@@ -297,6 +300,7 @@ function ObjectiveList({
               <ObjectiveCard
                 key={o.id}
                 objective={o}
+                latest={latest === null ? null : latest?.find((item) => item.objectiveId === o.id)}
                 rel={rel.get(o.id)!}
                 selected={o.id === selected}
                 sessions={sessions}
@@ -313,6 +317,7 @@ function ObjectiveList({
 
 function ObjectiveCard({
   objective: o,
+  latest,
   rel,
   selected,
   sessions,
@@ -320,6 +325,7 @@ function ObjectiveCard({
   onSelect,
 }: {
   objective: Objective;
+  latest?: WorkActivity | null;
   rel: Relations;
   selected: boolean;
   sessions: Map<string, SessionInfo>;
@@ -330,7 +336,14 @@ function ObjectiveCard({
   const { done, total } = progress(o);
   const toDecide = openDecisions(o);
   const st = o.archived ? null : stage(o, rel);
-  const live = o.sessions.filter((s) => sessions.get(s)?.state === "working");
+  const assigned = [
+    ...new Set([
+      ...o.sessions,
+      ...o.tasks.flatMap((t) => (t.session && t.state !== "dropped" ? [t.session] : [])),
+    ]),
+  ];
+  const review = o.tasks.filter((t) => t.state === "review").length;
+  const names = assigned.map((id) => sessions.get(id)?.name ?? "Missing session");
   return (
     <button
       data-objective={o.id}
@@ -374,7 +387,7 @@ function ObjectiveCard({
             {tr(openIssues === 1 ? "issueCountOne" : "issueCountMany", { count: openIssues })}
           </span>
         )}
-        {st && (
+        {st && st !== "review" && (
           <span className={`bp-stage stage-${st.replace(" ", "-")}`}>
             {st === "blocked"
               ? tr("stageBlockedBy", { count: rel.blockedBy.length })
@@ -386,11 +399,18 @@ function ObjectiveCard({
             {tr("archivedRelative", { time: formatRelative(o.updatedAt) })}
           </span>
         )}
-        {live.length > 0 && (
-          <span className="bp-live" title={live.map((s) => sessions.get(s)!.name).join(", ")}>
-            <span className="streaming-dot" /> {live.length}
+        {review > 0 && <span className="bp-review">{tr("inReviewCount", { count: review })}</span>}
+        {names.length > 0 && (
+          <span className="clip bp-assigned" title={names.join(", ")}>
+            {names.length === 1 ? names[0] : tr("assignedSessionsCount", { count: names.length })}
           </span>
         )}
+        {latest && (
+          <span className="clip bp-handoff">
+            {describeActivity(latest)} · {sessions.get(latest.workerId)?.name ?? "Missing session"}
+          </span>
+        )}
+        {latest === null && o.tasks.some((t) => t.assignmentId) && <span>History unavailable</span>}
       </span>
     </button>
   );

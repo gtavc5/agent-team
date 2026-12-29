@@ -103,6 +103,7 @@ export interface WorkspaceModalsHostProps extends ModalControls {
   activeWsId: string | null;
   boardProjectId: string | null;
   boardTarget?: BoardTarget;
+  jumpToMessage: (id: string, message: string, query: string) => void;
   leaveBoard: () => void;
   openWorkspace: (
     id: string,
@@ -119,6 +120,7 @@ function WorkspaceModalsOpen(
     activeWsId,
     boardProjectId,
     boardTarget,
+    jumpToMessage,
     leaveBoard,
     openWorkspace,
     askDeleteProject,
@@ -130,6 +132,7 @@ function WorkspaceModalsOpen(
   const projects = useProjects();
   const workspaces = useWorkspaces();
   const issues = useServerSelector((s) => s.issues);
+  const epoch = useServerSelector((s) => s.connectionEpoch);
   const catalog = useServerSelector(
     (s) => ({
       presets: s.presets,
@@ -144,10 +147,11 @@ function WorkspaceModalsOpen(
 
   // Sessions as the board shows them, stable across stream frames.
   const sessionsKey = workspaces
+    .filter((w) => w.projectLink?.projectId === boardProjectId)
     .map((w) => {
       const state =
         w.archivedAt != null ? "archived" : w.agents.some(isAgentActive) ? "working" : "idle";
-      return `${w.id}\u0000${w.name}\u0000${state}`;
+      return `${w.id}\u0000${w.name}\u0000${state}\u0000${w.projectLink?.unreported ? "own" : ""}`;
     })
     .join("\u0001");
   const boardSessions = useMemo(
@@ -183,9 +187,11 @@ function WorkspaceModalsOpen(
         issues: issues[boardProject.id] ?? NO_ISSUES,
         sessions: boardSessions,
         onClose: closeBoard,
-        onOpenSession: (id) => {
+        epoch,
+        onOpenSession: (id, messageId) => {
           leaveBoard();
-          openWorkspace(id);
+          if (messageId) jumpToMessage(id, messageId, "");
+          else openWorkspace(id);
         },
         onRename: (name) => client.renameProject(boardProject.id, name),
         onArchive:

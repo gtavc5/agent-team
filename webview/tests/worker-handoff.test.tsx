@@ -36,7 +36,7 @@ afterEach(() => {
 
 it("places the actionable question after the folded session brief", () => {
   const { actions } = renderAgents([lead, waiting], { project, overview: true });
-  const tag = screen.getByText("review");
+  const tag = screen.getByText("Your review");
   expect(tag.title).toBe(`Your turn: ${prompt}`);
   const preview = screen.getByRole("button", { name: prompt });
   expect(preview.title).toBe(prompt);

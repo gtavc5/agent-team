@@ -869,6 +869,7 @@ export const workspaceMessages = {
   stackLoading: { en: "Loading…", "zh-CN": "加载中…" },
   stackLead: { en: "Lead", "zh-CN": "主代理" },
   stackLeadSession: { en: "Lead session", "zh-CN": "主会话" },
+  needReview: { en: "Waiting for your review", "zh-CN": "等待你的审阅" },
   needAsk: { en: "Waiting for an answer", "zh-CN": "等待回复" },
   needConfirm: { en: "Waiting for confirmation", "zh-CN": "等待确认" },
   needSelect: { en: "Choose an option", "zh-CN": "等待选择" },

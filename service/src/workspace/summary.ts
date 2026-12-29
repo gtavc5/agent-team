@@ -161,6 +161,9 @@ export function wireMessage(m: Message, opts?: WireMessageOptions): Message {
   if (
     !hasSubagent &&
     !hasLegacyAnchor &&
+    m.workerInput === undefined &&
+    m.assignment === undefined &&
+    m.reportBatch === undefined &&
     m.queuedEnvelope === undefined &&
     m.dispatchAttempt === undefined &&
     m.asideQuote === undefined &&
@@ -175,6 +178,9 @@ export function wireMessage(m: Message, opts?: WireMessageOptions): Message {
 function wireFields(m: Message, opts?: WireMessageOptions): Message {
   // Strip server-only fields (including legacy persisted piForkAnchor paths).
   const {
+    workerInput: _workerInput,
+    assignment: _assignment,
+    reportBatch: _reportBatch,
     queuedEnvelope: _queued,
     dispatchAttempt: _attempt,
     asideQuote: _asideQuote,

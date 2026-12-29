@@ -1,3 +1,5 @@
+import type { WorkProbe } from "./work-source";
+import type { WorkLink } from "../../../shared/workspace-types";
 import { spawn } from "child_process";
 import { hiddenConsoleOptions } from "../storage/hidden-console";
 import * as fs from "fs";
@@ -161,6 +163,10 @@ export class HistoryService {
       count,
       fromChar,
     }) as Promise<EntryText | null>;
+  }
+
+  workSources(probes: WorkProbe[]) {
+    return this.request({ type: "work", probes }) as Promise<WorkLink["state"][]>;
   }
 
   entries(session: string, messages: string[]): Promise<Array<EntryInfo & { head: string }>> {

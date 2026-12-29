@@ -8,6 +8,7 @@ import { clampGeminiEffort } from "../quota/gemini-pools";
 import { sharedGeminiSlug, splitAcpEffortModel } from "../../../shared/models";
 import {
   isContextClearedMessage,
+  isInterruptedMessage,
   needsWake,
   originLabel,
   type AsideDividerMeta,
@@ -94,6 +95,7 @@ import { WorkspaceDispatcher, canPromoteQueued, isLeadInput, makeUserMessage } f
 
 import {
   backendForModel,
+  findModelOption,
   supportsFastMode,
   type Backend,
   type ModelOption,
@@ -186,7 +188,7 @@ export interface WorkspaceCallbacks extends DispatchCallbacks {
   modelOptions?(): ModelOption[];
   piConfig?: () => Partial<SessionConfig>;
   userLanguage?: () => string | undefined;
-  onSessionReplaced?: (workspace: Workspace, session: HostSessionHandle) => void;
+  onSessionReplaced?: (workspace: Workspace, session: HostSessionHandle, agentId: string) => void;
 }
 
 export class Workspace {
@@ -215,8 +217,10 @@ export class Workspace {
   unseen = 0;
   hasTerminalFailure = false;
   lastResult: WorkspaceInfo["lastResult"];
-  // Persist only aggregate waiting. Process-local dialogs cannot survive a restart.
+  // The aggregate suppresses duplicate unread increments on restore. Dialogs
+  // are process-local and pending Lead review is rebuilt from the journal.
   projectedAttention = { pendingDecision: false, needsReview: false };
+  pendingLeadReview = false;
   // False once the history has been unloaded (archived workspace). Every
   // path that touches `messages` must call ensureLoaded via the server first.
   messagesLoaded = true;
@@ -447,7 +451,6 @@ export class Workspace {
     }
     return out;
   }
-
   pendingTurnFailures(): PendingTurnFailure[] {
     return [...this.agents.values()].flatMap((a) => a.turns.pendingFailures);
   }
@@ -488,7 +491,7 @@ export class Workspace {
     }
   }
 
-  // Capture the turns covered by finish_task, not newer turns seen on replay.
+  // Identify the Lead input currently being answered when selecting a verdict.
   currentInputIds(): string[] {
     const ids = new Set<string>();
     for (const a of this.agents.values()) {
@@ -499,10 +502,20 @@ export class Workspace {
   }
 
   // A successful finish_task clears the attention cue for the turns it covers.
-  markFinished(inputIds: readonly string[]): void {
+  markFinished(inputIds: readonly string[], partial = false): void {
     for (const a of this.agents.values()) {
       const turn = a.turns.input ?? a.turns.delivered;
       if (turn && inputIds.includes(turn.id)) turn.finished = true;
+    }
+    // A partial delivery answers this turn but does not release earlier
+    // requests for user review of the remaining work.
+    if (partial) return;
+    for (const id of inputIds) {
+      const delivered = this.findMessage(id)?.workerInput;
+      if (!delivered || delivered.finished) continue;
+      delivered.finished = true;
+      delete delivered.needsReview;
+      this.touch([id]);
     }
   }
 
@@ -800,6 +813,7 @@ export class Workspace {
     const entry = this.agents.get(agentId);
     const model =
       this.dispatcher.geminiLogicalModel(entry) ??
+      (session?.isRunning ? session.effectiveModel : undefined) ??
       (entry && this.cb?.geminiPools && sharedGeminiSlug(entry.info.model)
         ? entry.info.model
         : config?.model) ??
@@ -881,11 +895,27 @@ export class Workspace {
     this.finishMessage(message, message.status);
   }
 
-  private updateLastContext(entry: AgentEntry, context: ContextUsage | null | undefined): number {
-    const revision = entry.live.context.revision + 1;
-    entry.live.context = { resolved: true, value: context, revision };
+  private updateLastContext(
+    entry: AgentEntry,
+    context: ContextUsage | null | undefined,
+    model = entry.session.effectiveModel ?? entry.info.model,
+  ): void {
+    const previous = entry.live.context;
+    // Even identical readings supersede pending stats from an earlier turn.
+    const revision = previous.revision + 1;
+    entry.live.context = { resolved: true, value: context, model, revision };
+    if (
+      previous.resolved &&
+      previous.model === model &&
+      (previous.value === context ||
+        (previous.value &&
+          context &&
+          previous.value.tokens === context.tokens &&
+          previous.value.window === context.window &&
+          previous.value.estimated === context.estimated))
+    )
+      return;
     this.cb?.onAgentUpdated?.(this.id, this.agentInfo(entry), true);
-    return revision;
   }
 
   private updateLastOutputSpeed(
@@ -911,16 +941,22 @@ export class Workspace {
   ): void {
     if (context === undefined) return;
     msg.context = context;
-    const revision = this.updateLastContext(entry, context);
-    if (!pending) return;
-    // Pi reads terminal stats without delaying settlement or queue delivery.
+    if (!pending) {
+      this.updateLastContext(entry, context, msg.model);
+      return;
+    }
+    // Keep the last step visible while Pi reads terminal stats without blocking the queue.
+    const revision = entry.live.context.revision + 1;
+    entry.live.context = { ...entry.live.context, revision };
     void pending.then((reported) => {
-      if (!reported || this.agents.get(entry.info.id) !== entry) return;
+      if (this.agents.get(entry.info.id) !== entry) return;
+      if (entry.live.context.revision === revision)
+        this.updateLastContext(entry, reported, msg.model);
+      if (!reported) return;
       if (!this.messagesLoaded && !this.cb?.ensureLoaded?.(this)) return;
       const stored = this.findMessage(msg.id);
       if (!stored) return;
       stored.context = reported;
-      if (entry.live.context.revision === revision) this.updateLastContext(entry, reported);
       this.finishMessage(stored, stored.status, { context: reported });
     });
   }
@@ -1109,6 +1145,23 @@ export class Workspace {
             this.aside && event.interrupted && entry.live.abortingBy === "restart"
               ? "outcome_unknown"
               : "done";
+          const turn = entry.turns.input;
+          const input = turn && this.findMessage(turn.id);
+          const delivery = input?.workerInput;
+          if (
+            delivery &&
+            !turn?.finished &&
+            !delivery.finished &&
+            !turn?.stopped &&
+            !event.interrupted &&
+            (!input.from ||
+              input.assignment ||
+              (input.from.role === "panel" && this.findMessage(delivery.scopeId)?.assignment) ||
+              input === this.messages.find((m) => m.kind !== "system"))
+          ) {
+            delivery.needsReview = true;
+            this.touch([input.id]);
+          }
           currentMsg.status = terminalStatus;
           clearLiveTiming(currentMsg);
           // The retry succeeded; "API retry 2/10 in 5s" is no longer true.
@@ -1367,6 +1420,10 @@ export class Workspace {
   ): (e: StreamEvent, meta?: SessionEventMeta) => void {
     const handler = this.createEventHandler(agentId);
     session.on("event", handler);
+    session.on("context", (context) => {
+      const entry = this.agents.get(agentId);
+      if (entry?.session === session && session.isRunning) this.updateLastContext(entry, context);
+    });
     if (session.setGlobalFastSource) {
       session.setGlobalFastSource(() => Boolean(this.cb?.globalFast?.current()));
       session.on("turn_fast", (fast: boolean) => {
@@ -1586,11 +1643,16 @@ export class Workspace {
     this.clearProgressTimer(agent);
     this.dispatcher.clearTimers(agent);
     this.extensionUi.flushPendingDialogs(agent.info.id);
+    agent.live.context = {
+      resolved: true,
+      value: undefined,
+      revision: agent.live.context.revision + 1,
+    };
     agent.session = session;
     agent.handler = this.attachSession(agent.info.id, session);
     agent.live.runState = undefined;
     agent.live.activity = null;
-    this.cb?.onSessionReplaced?.(this, session);
+    this.cb?.onSessionReplaced?.(this, session, agent.info.id);
     this.emit({
       type: "commands_update",
       workspaceId: this.id,
@@ -1974,9 +2036,10 @@ export class Workspace {
     text: string,
     from: MessageOrigin,
     prompt: string,
+    assignment?: Message["assignment"],
     id?: string,
   ): "sent" | "queued" | "steered" {
-    return this.dispatcher.deliver(text, from, prompt, id);
+    return this.dispatcher.deliver(text, from, prompt, assignment, id);
   }
 
   private beginDispatchTurn(entry: AgentEntry, envelope: PromptEnvelope): void {
@@ -2364,7 +2427,7 @@ export class Workspace {
       entry.handler = this.attachSession(agent.id, entry.session);
       entry.live.runState = undefined;
       entry.live.activity = null;
-      this.cb?.onSessionReplaced?.(this, entry.session);
+      this.cb?.onSessionReplaced?.(this, entry.session, agent.id);
       this.emit({
         type: "commands_update",
         workspaceId: this.id,
@@ -2521,7 +2584,24 @@ export class Workspace {
   // stop the search so older occupancy never resurfaces.
   private lastContext(a: AgentEntry): ContextUsage | null | undefined {
     if (this.isArchived || !this.messagesLoaded) return undefined;
-    if (a.live.context.resolved) return a.live.context.value;
+    const cached = a.live.context.resolved ? a.live.context : this.resolveHistoryContext(a);
+    if (!cached.value) return cached.value;
+    // Native usage can report a smaller effective window than the catalog. Only
+    // substitute the catalog window when another model will consume this history.
+    const model = a.session.effectiveModel ?? a.info.model;
+    const context = cached.value;
+    if (cached.model === model) return context;
+    const window =
+      a.session.getAvailableModels?.().find((m) => m.id === model)?.contextWindow ??
+      this.cb?.modelOptions?.().find((m) => m.id === model)?.contextWindow ??
+      findModelOption(model)?.contextWindow;
+    return window && window > 0 && Number.isSafeInteger(window) && window !== context.window
+      ? { ...context, window }
+      : context;
+  }
+
+  private resolveHistoryContext(a: AgentEntry) {
+    let model: string | undefined;
     let found: ContextUsage | null | undefined;
     for (let i = this.messages.length - 1; i >= 0; i--) {
       const m = this.messages[i];
@@ -2531,6 +2611,8 @@ export class Workspace {
       if (isContextClearedMessage(m)) break;
       if (m.context !== undefined) {
         found = m.context;
+        // A missing source model is not evidence of a switch. Preserve its native window.
+        model = m.model ?? a.info.model;
         break;
       }
       if (isCompactedMessage(m)) {
@@ -2538,8 +2620,8 @@ export class Workspace {
         break;
       }
     }
-    a.live.context = { resolved: true, value: found, revision: a.live.context.revision };
-    return found;
+    a.live.context = { resolved: true, value: found, model, revision: a.live.context.revision };
+    return a.live.context;
   }
 
   private lastOutputSpeed(a: AgentEntry): OutputSpeed | undefined {
@@ -2797,7 +2879,56 @@ export class Workspace {
       }
     }
 
+    if (
+      state.attention?.awaitsUser &&
+      ws.projectLink?.role === "worker" &&
+      !ws.projectLink.unreported &&
+      !ws.messages.some((m) => m.workerInput)
+    )
+      ws.restoreReview();
     return ws;
+  }
+
+  // Upgrade an aggregate wait only with a completed, attributable reply.
+  // A persisted dialog alone expires with the owning process.
+  private restoreReview() {
+    const reply = [...this.messages].reverse().find((m) => m.kind === "agent" && !m.localCommand);
+    if (
+      !reply?.agentId ||
+      reply.status !== "done" ||
+      isInterruptedMessage(reply) ||
+      reply.events?.some(
+        (e) =>
+          e.kind === "tool_use" && e.toolName === "mcp__panel__finish_task" && !e.toolResultIsError,
+      )
+    )
+      return;
+    const turn = this.agents.get(reply.agentId)?.turns.delivered;
+    const inputId = reply.replyTo ?? (turn?.replies.includes(reply.id) ? turn.id : undefined);
+    const input = inputId && this.findMessage(inputId);
+    if (
+      !input ||
+      input.status !== "done" ||
+      input.triggerId ||
+      input.localCommand ||
+      (input.from &&
+        ((!input.assignment && input !== this.messages.find((m) => m.kind !== "system")) ||
+          turn?.finished ||
+          turn?.stopped))
+    )
+      return;
+    const task = turn && !turn.finished && !turn.stopped ? this.findMessage(turn.id) : undefined;
+    if (task?.assignment && task !== input) {
+      task.workerInput = { agentId: reply.agentId, order: 1, scopeId: task.id };
+      this.touch([task.id]);
+    }
+    input.workerInput = {
+      agentId: reply.agentId,
+      order: task?.workerInput ? 2 : 1,
+      scopeId: task?.assignment ? task.id : input.id,
+      needsReview: true,
+    };
+    this.touch([input.id]);
   }
 }
 

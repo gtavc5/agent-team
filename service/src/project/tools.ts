@@ -32,6 +32,15 @@ const textField = (description?: string) => optional(z.string(), description);
 const boolField = (description?: string) => optional(z.boolean(), description);
 
 const textList = (description?: string) => optional(z.array(z.string()), description);
+const scopeFields = {
+  inspect_report_id: textField(
+    "Commission independent verification of this exact report (start or message)",
+  ),
+  objective_id: textField("Required to assign tasks"),
+  task_id: textField("One task instead of task_ids"),
+  task_ids: textList("Tasks of one objective"),
+  issue_ids: textList("Project issues"),
+};
 const wholeList = textList("The whole list");
 const integer = (min: number, max?: number, description?: string) => {
   const schema = z.number().int().min(min);
@@ -327,7 +336,8 @@ export function leadToolset(
         'Discussion or answering design questions authorizes no work: act or dispatch only on explicit execution/rework requests, staying on the active problem without pitching other work or pressing for sign-off. "You" lets you pick who executes unless a session is named.',
         "Stay lightweight: answer facts settled by existing evidence, update board/notes, and make small, settled edits here without creating a worktree, objective, or worker.",
         "Delegate substantial work — investigations needing reproduction, capture, or multi-clue tracing, plus branch/PR work, multi-file changes, slow/full tests, visual checks, and non-trivial rework — using worktrees for code changes to keep main clean, unless asked to keep it here; hand off inline work if it grows.",
-        'Check project_status. Prefer manage_session (message) for a fitting idle reporting worker; else start_session with a self-contained task, naming the session (split multi-module work into disjoint slices). When a substantial task has independent investigation or execution paths, note useful parallel branches in the initial brief, leaving subagent choice and execution details to the worker. When retiring a mechanism, state kept external contracts and the retired mechanism (no LOC quotas). Any scope exclusion or "do not port/implement" constraint in a worker brief must cite either an explicit user decision or a verified code blocker—never an unread hunch.',
+        'Check project_status. Prefer manage_session (message) for a fitting idle reporting worker; else start_session with a task, naming the session (split multi-module work into disjoint slices). When a substantial task has independent investigation or execution paths, note useful parallel branches in the initial brief, leaving subagent choice and execution details to the worker. When retiring a mechanism, state kept external contracts and the retired mechanism (no LOC quotas). Any scope exclusion or "do not port/implement" constraint in a worker brief must cite either an explicit user decision or a verified code blocker—never an unread hunch.',
+        "YAAT supplies bounded Work Context only for explicit assignments. Name the goal and constraints for free-form work. Include validation criteria not on the linked board. Use inspect_report_id for independent verification and evidence_report_id on rework to return the original evidence.",
         "After starting or messaging a worker, you MUST end your turn once no independent work remains. Delegating and ending your turn completes the ready step. Keeping the turn open blocks [From session …] reports. The panel wakes you asynchronously when workers report. Never sleep or poll read_session or project_status to wait for workers.",
         "Message workers only for authorized work (including agreed acceptance criteria or rework), outside requests, or turn recovery below (queued runs after the current turn; steered enters it); never just to ask for a report.",
         [
@@ -340,14 +350,14 @@ export function leadToolset(
       [
         "User-created or unreported sessions (marked in project_status) are not yours to message, stop, or archive.",
         "No panel notice if the user messages or stops a reporting worker: leave it alone unless asked to continue/rework there (use manage_session, not a duplicate), and surface ownership/worktree blockers.",
-        "A “Your turn” badge alone does not block dispatch (check project_status), but a pending dialog does. An initial worker turn that ends cleanly without finish_task may await the user without waking you. If a worker asks the user a question, name the waiting session; never answer for the user, relay, chase, or poll.",
+        "A worker waiting for the user cannot be archived. A pending dialog also blocks dispatch. An initial worker turn that ends cleanly without finish_task may await the user without waking you. If a worker asks the user a question, name the waiting session; never answer for the user, relay, chase, or poll.",
       ].join("\n"),
       [
-        "[From session …]: Finished reports move tasks to review; mark done tasks done (dropped if called off), delete the objective once all work is done, and clear board traces of anything replaced. Save User corrections: only for cross-task decisions. Read read_session or diff only if unclear/risky. If agreed acceptance items are missing and the user has not stepped in, message that worker to finish them; bring trade-offs, broken premises, or stalled rework to the user. Within the execution scope the user authorized, carry out any ready step of the agreed plan before summarizing briefly. Surface progress only if it changes the plan.",
+        "[From session …]: Finished reports move covered tasks to review. Accept verified items via manage_session (drop cancelled tasks via write_item), delete the objective once all work is done, and clear board traces of anything replaced. Save User corrections: only for cross-task decisions. Read read_session or diff only if unclear/risky. If agreed acceptance items are missing and the user has not stepped in, request rework of those items with the reason; bring trade-offs, broken premises, or stalled rework to the user. Within the execution scope the user authorized, carry out any ready step of the agreed plan before summarizing briefly. Surface progress only if it changes the plan.",
         "[From the panel, about session …]: Turn failed or ended without finish_task. Retry once; if it fails again, tell the user. Panel resumes restart-cut turns once; if cut again, tell the worker to continue.",
       ].join("\n"),
       "Keep finished idle workers visible while awaiting user review, merge/deploy observation, or likely follow-up/rework. Once a reporting worker's work has no remaining follow-up (settled, adopted/superseded one-off investigation, or cancelled), archive it via manage_session (archive) at wrap-up — and scan other idle reporting workers you own when wrapping up — as well as before reusing/removing its worktree or on request; never archive user-created or unreported sessions.",
-      "One objective per piece of work. Workers record plan/finish progress (read board/session). Record user decisions, even in passing; add, move (todo → doing → review → done), record outcomes, and remove items via write_item.",
+      "One objective per piece of work. Workers record plan/finish progress (read board/session). Review worker deliveries via manage_session (accept or rework). Use write_item for manual task changes and decisions, including those made in passing.",
       LIVE,
       ISSUES,
       `Use read_note and write_note for designs/plans under ${notesDir} outliving one task.`,
@@ -389,15 +399,25 @@ export function leadToolset(
             ),
             model: textField("Model override"),
             effort: textField("Reasoning effort override, one the model supports"),
-            objective_id: textField(),
-            task_id: textField(
-              "Requires objective_id and an existing task (add via write_item first, or omit task_id); moves a todo task to doing",
-            ),
+            ...scopeFields,
             isolated: boolField(
-              "For one self-contained task: the worker gets only ask_questions, report_progress, finish_task and current_task, sees its own tasks and nothing else of the project, and leaves objective progress to you",
+              "For one self-contained task: the worker gets only ask_questions, report_progress, finish_task and current_task, sees only assigned work and explicitly cited reports, and leaves objective progress to you",
             ),
           },
-          ({ effort, objective_id: objectiveId, task_id: taskId, isolated, ...args }) =>
+          (
+            {
+              effort,
+              objective_id: objectiveId,
+              task_id: taskId,
+              task_ids: taskIds,
+              issue_ids: issueIds,
+              inspect_report_id: inspectReportId,
+              isolated,
+              ...args
+            },
+            _signal,
+            callId,
+          ) =>
             api.startSession(
               id,
               defined({
@@ -405,26 +425,82 @@ export function leadToolset(
                 effort: nonEmpty(effort),
                 objectiveId,
                 taskId,
+                taskIds,
+                issueIds,
+                inspectReportId,
                 isolated: isolated || undefined,
               }),
+              callId,
             ),
         ),
         ...historyTools(api, id),
         writeTool(
           "manage_session",
-          `Message a reporting worker (queued if busy), or archive an idle one. A later message restores it. ${WORKER_REPORT_NOTICE}`,
+          `Message a worker (queued if busy). Include scope to assign work, omit for chat. Accept silently or rework with a reason, defaulting to all remaining items of the report being answered. Neither closes issues. Archive an idle worker, a later message restores it. ${WORKER_REPORT_NOTICE}`,
           {
-            action: z.enum(["message", "archive"]),
+            action: z.enum(["message", "archive", "accept", "rework"]),
             session_id: z.string(),
-            message: textField("Required only for message"),
+            message: textField("Required for message and rework"),
+            report_id: textField("Required for accept/rework unless unambiguous"),
+            evidence_report_id: textField("Cite another report for accept or send it with rework"),
+            ...scopeFields,
           },
-          ({ action, session_id, message }) => {
-            if (action === "message") {
-              if (message === undefined) throw new Error("message is required");
-              return api.messageSession(id, session_id, message);
+          (
+            {
+              action,
+              session_id,
+              message,
+              objective_id: objectiveId,
+              task_id,
+              task_ids,
+              issue_ids: issueIds,
+              report_id: reportId,
+              inspect_report_id: inspectReportId,
+              evidence_report_id: evidenceReportId,
+            },
+            _signal,
+            callId,
+          ) => {
+            if (task_id !== undefined && task_ids !== undefined)
+              throw new Error("Use task_id or task_ids");
+            const taskIds = task_id === undefined ? task_ids : [task_id];
+            if (inspectReportId !== undefined && action !== "message")
+              throw new Error("inspect_report_id requires message");
+            if (evidenceReportId !== undefined && action !== "accept" && action !== "rework")
+              throw new Error("evidence_report_id requires accept or rework");
+            const scoped =
+              inspectReportId !== undefined ||
+              objectiveId !== undefined ||
+              taskIds !== undefined ||
+              issueIds !== undefined;
+            if (action === "archive") {
+              if (message !== undefined || scoped || reportId !== undefined)
+                throw new Error("archive takes only session_id");
+              return api.archiveSession(id, session_id);
             }
-            if (message !== undefined) throw new Error("archive does not take message");
-            return api.archiveSession(id, session_id);
+            if (action === "message") {
+              if (reportId !== undefined) throw new Error("message does not take report_id");
+              if (message === undefined) throw new Error("message is required");
+              if (!scoped) return api.messageSession(id, session_id, message);
+            }
+            if (action === "accept" && message !== undefined) throw new Error("accept is silent");
+            if (action === "rework" && !message?.trim())
+              throw new Error("rework needs a reason in message");
+            return api.manageWork(
+              id,
+              session_id,
+              defined({
+                action,
+                message,
+                objectiveId,
+                taskIds,
+                issueIds,
+                reportId,
+                inspectReportId,
+                evidenceReportId,
+              }),
+              callId,
+            );
           },
         ),
         writeTool(
@@ -650,7 +726,9 @@ function boardTools(
         reason: textField("For the status or priority; a new one without it clears it"),
         progress: textField(`Where it stands now (changes ≤${LIMITS.context})`),
         depends_on: wholeList,
-        notes: textField(`Links to design docs (changes ≤${LIMITS.notes})`),
+        notes: textField(
+          `Links to design docs. Use note:slug or note:slug@version to share a Note reference (changes ≤${LIMITS.notes})`,
+        ),
       },
       ({ objective_id: objectiveId, progress: context, depends_on: dependsOn, ...patch }) =>
         api.writeObjective(
@@ -699,6 +777,7 @@ const issuePatch = z
     id: textField("Left out, a new one gets the next MM-DD#N"),
     module: textField("Required for a new one; another moves it"),
     group: textField('"" ungroups'),
+    session: textField('Responsible session ID. "" clears ownership. Never dispatches work.'),
     issue_state: optional(z.enum(ISSUE_STATES)),
     evidence: optional(z.enum([...EVIDENCE, ""]), '"" clears'),
     tags: wholeList,
@@ -811,7 +890,7 @@ const REPORT_REFUSAL =
 
 // What an isolated worker is told instead.
 const OWN_TASK =
-  "You work on this one task alone from the task, repository, and messages here. The project's board, notes, issues, history, and other sessions are off-limits, including their backing files. Call current_task when unsure after a long task or compaction. finish_task moves your tasks to review. When replacing something, remove its obsolete traces across the repository (code, tests, docs, guides, skills, scripts, comments) and name what it replaced in finish_task.";
+  "You work on this one task alone from the task, repository, and messages here. Only the supplied assignment and explicitly cited report pages are shared. The project's board, notes, issues, history, and other sessions are off-limits, including their backing files. Call current_task when unsure after a long task or compaction. finish_task moves covered tasks to review. When replacing something, remove its obsolete traces across the repository (code, tests, docs, guides, skills, scripts, comments) and name what it replaced in finish_task.";
 
 // A worker's tools; an isolated one, kept to its own task, gets only those
 // that report to the lead and recall the task. One that does not report
@@ -853,12 +932,12 @@ export function workerToolset(
       ...panelInstructions(language),
       "Own the scoped task: decide internal/authorized details yourself without sign-off, and never ship hacks or silently weaken active external contracts. When retiring a mechanism, execute Delete-First: delete paths, shims, and test assertions serving only it first (keeping active-contract coverage), keeping nothing as legacy—part of the task, not scope creep. On repeated check/test/build failures without a new hypothesis, stop blind retries and investigate the root cause. If unresolved, report the evidence and remaining gaps. Use report_progress only when the lead must act (broken premise, blocker, or ambiguity code/docs cannot settle), with evidence and the decision needed. For user choices (product, taste, unscoped authorization), ask the user—not the lead—here. Discussion tasks start work only when asked.",
       "Pre-authorized for pi-subagents (subagent): split parallel writers by disjoint files or worktree: true.",
-      "Do not send status updates or milestones to the lead. For autonomous lead tasks or lead follow-ups, call finish_task once when done or called off with changes, location (branch/commits/PR), remainder, removed traces, and a brief User corrections: line if redirected.",
+      "Do not send status updates or milestones to the lead. For autonomous lead tasks or lead follow-ups, call finish_task once per delivery when done or called off with changes, location (branch/commits/PR), remainder, removed traces, and a brief User corrections: line if redirected.",
       "Prefixes: [From the project lead] (lead), [From the panel] (panel); others are the user's. Answer direct user questions first (checking needed facts) before resuming work; on a user redirect or [From the project lead] update, adjust course before continuing an old plan. Answer lead follow-ups directly (on stop, or report_progress while running). Once the user steps in directly to critique, stop, or iterate with you, reply to the user and wait—never auto-call finish_task after user-directed rework (even if an earlier commit or report changed); only call finish_task once the user explicitly signs off or asks you to report back, or when finishing a later [From the project lead] follow-up.",
       ...(isolated
         ? [OWN_TASK]
         : [
-            "Assigned tasks start doing; mark picked-up tasks doing. finish_task writes progress and moves doing tasks to review; delete obsolete items first. Else write only for plan changes, decisions, or cross-board findings.",
+            "Assigned tasks start doing; mark picked-up tasks doing. finish_task writes progress and moves covered tasks to review; delete obsolete items first. Else write only for plan changes, decisions, or cross-board findings.",
             "Replacements finish only when old traces are gone from repo (code/tests/docs/skills/scripts/comments) and board: search by name, keep what holds, name obsolete objectives in finish_task.",
             LIVE,
             ISSUES,
@@ -937,6 +1016,9 @@ function reportTools(api: PanelApi, workspaceId: string, isolated: boolean): Pro
     summary: z.string(),
     progress: textField(`Your objective's progress (changes ≤${LIMITS.context})`),
     objective_id: textField("When you work on more than one"),
+    assignment_id: textField("Input ID when ambiguous"),
+    task_ids: textList("Only these tasks"),
+    issue_ids: textList("Only these issues"),
   };
   return [
     writeTool(
@@ -948,30 +1030,74 @@ function reportTools(api: PanelApi, workspaceId: string, isolated: boolean): Pro
     ),
     writeTool(
       "finish_task",
-      "Report the task done, or called off, to the lead once per lead-assigned turn; moves your doing tasks to review. Do not call automatically after direct user critique or rework—wait for the user's explicit sign-off first. Include a brief User corrections: line when reporting if the user redirected you.",
-      isolated ? { summary: finishShape.summary } : finishShape,
+      "Report completion or cancellation to the lead. Move only the outstanding delivered assignment or selected subset to review, pending Lead acceptance. After direct user critique or rework wait for explicit sign-off, a request to report back, or a later Lead request within its scope. An unrelated reply cannot release that work. Include a brief User corrections: line when reporting if the user redirected you.",
+      isolated
+        ? {
+            summary: finishShape.summary,
+            assignment_id: finishShape.assignment_id,
+            task_ids: finishShape.task_ids,
+            issue_ids: finishShape.issue_ids,
+          }
+        : finishShape,
       (
         {
           summary,
           progress: context,
           objective_id: objectiveId,
+          assignment_id: assignmentId,
+          task_ids: taskIds,
+          issue_ids: issueIds,
         }: z.infer<z.ZodObject<typeof finishShape>>,
         _signal,
         callId,
-      ) => api.workerReport(workspaceId, summary, true, defined({ context, objectiveId }), callId),
+      ) =>
+        api.workerReport(
+          workspaceId,
+          summary,
+          true,
+          defined({ context, objectiveId, assignmentId, taskIds, issueIds }),
+          callId,
+        ),
       REPORT_REFUSAL,
     ),
-    currentTaskTool(api, workspaceId, isolated),
+    currentTaskTool(api, workspaceId, isolated, true),
   ];
 }
 
-function currentTaskTool(api: PanelApi, workspaceId: string, isolated = false) {
+function currentTaskTool(api: PanelApi, workspaceId: string, isolated = false, reporting = false) {
+  const paging = {
+    report_id: textField("Read one delivered report reference"),
+    offset: integer(0, undefined, "Use next_offset for the next page"),
+  };
+  const objective = { objective_id: textField("Read a full objective") };
+  const shape = reporting
+    ? isolated
+      ? paging
+      : { ...objective, ...paging }
+    : isolated
+      ? {}
+      : objective;
   return readTool(
     "current_task",
-    isolated
-      ? "Your assigned tasks and delivered messages from the user and lead."
-      : "Current board work and delivered messages including user corrections. Pass objective_id for a full objective.",
-    isolated ? {} : { objective_id: textField() },
-    (a: { objective_id?: string }) => api.currentTask(workspaceId, a.objective_id),
+    (isolated ? "Your assigned tasks" : "Current board work") +
+      " and delivered corrections." +
+      (reporting ? " Supply report_id alone to page through cited evidence." : ""),
+    shape,
+    ({
+      objective_id,
+      report_id,
+      offset,
+    }: {
+      objective_id?: string;
+      report_id?: string;
+      offset?: number;
+    }) => {
+      if (reporting && report_id !== undefined) {
+        if (objective_id !== undefined) throw new Error("Read one report or objective at a time");
+        return api.readReport(workspaceId, report_id, offset ?? 0);
+      }
+      if (offset !== undefined) throw new Error("offset needs report_id");
+      return api.currentTask(workspaceId, objective_id);
+    },
   );
 }

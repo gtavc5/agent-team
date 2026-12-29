@@ -1222,6 +1222,7 @@ function QuickRow({
         {ws.name}
       </strong>
       {project !== ws.name && <small className="clip">{project ?? tr("typeChats")}</small>}
+      {ws.pendingLeadReview && <span className="review-tag">Lead review</span>}
       {!!ws.unread && (
         <span
           role="img"

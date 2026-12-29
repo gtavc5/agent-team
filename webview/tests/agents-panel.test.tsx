@@ -80,7 +80,7 @@ it("shows decisions on folded running workers, separates review and never report
   fireEvent.click(busy.getByRole("button", { name: "Open & answer" }));
   expect(actions.onOpen).toHaveBeenCalledWith(working.id);
   const review = within(within(container).getByRole("region", { name: idle.name }));
-  expect(review.getByText("review")).toBeTruthy();
+  expect(review.getByText("Your review")).toBeTruthy();
   expect(review.queryByRole("link")).toBeNull();
 });
 

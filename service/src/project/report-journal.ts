@@ -1,8 +1,9 @@
 import * as fs from "fs";
 import * as path from "path";
 import { formatReportMarker, type MessageStatus, type PromptEnvelope } from "../session/types";
-import type { Message } from "../workspace/types";
+import type { Assignment, Message, WorkScope, WorkReferences } from "../workspace/types";
 import { writeAtomicJson } from "../storage/atomic-write";
+import type { Task } from "./objectives";
 import type { ReportKind } from "../../../shared/workspace-types";
 
 export type { ReportKind };
@@ -11,6 +12,7 @@ export type ReportLeadDeliveryState =
   "pending" | "enqueued" | "dispatching" | "sent_to_pi" | "outcome_unknown" | "error" | "settled";
 
 export interface FrozenContextWrite {
+  objectiveInstanceId?: string;
   objectiveId: string;
   expectedPrevUpdatedAt: number | null;
   context: string;
@@ -21,11 +23,14 @@ export interface FrozenTaskTransition {
   objectiveId: string;
   taskId: string;
   expectedSession: string;
+  assignmentId: string;
+  reportId: string;
 }
 
 export interface FrozenReportPlan {
   answeredInputIds: string[];
   finishedInputIds?: string[];
+  partial?: boolean;
   contextWrite: FrozenContextWrite | null;
   taskTransitions: FrozenTaskTransition[];
 }
@@ -45,7 +50,12 @@ export interface ReportJournalEntry {
   workerWsId: string;
   workerName: string;
   leadMessageId: string;
-  payload: { text?: string; context?: string; objectiveId?: string };
+  userInputIds?: string[];
+  payload: { text?: string; context?: string; objectiveId?: string; userContext?: string };
+  // Survives compaction so partial deliveries and verdicts still resolve.
+  assignment?: Assignment;
+  source?: { projectId: string; leadWsId: string; digest: string; batchMessageId?: string };
+  boardWarning?: string;
   frozenPlan: FrozenReportPlan | null;
   boardState: ReportBoardState;
   leadDelivery: ReportLeadDelivery;
@@ -59,7 +69,22 @@ export type NewReportJournalEntry = Omit<
   payload: ReportJournalEntry["payload"] & { text: string };
 };
 
+export interface WorkAction extends WorkScope, WorkReferences {
+  seq?: number;
+  action: "start" | "message" | "accept" | "rework";
+  callId: string;
+  workerWsId: string;
+  leadWsId: string;
+  inputId?: string;
+  reportId?: string;
+  expectedUpdatedAt?: number;
+  // Retain previous task rows only until the worker input settles.
+  before?: Task[];
+  state: "pending" | "waiting" | "applied" | "skipped";
+}
+
 interface JournalSnapshot {
+  actions?: WorkAction[];
   version: 1;
   nextSeq: number;
   entries: ReportJournalEntry[];
@@ -67,6 +92,7 @@ interface JournalSnapshot {
 
 export interface ReportJournalStoreOptions {
   beforeRename?: () => void;
+  onWorkChanged?: () => void;
 }
 
 export function reportLeadMessageId(reportId: string): string {
@@ -153,7 +179,9 @@ export function decideReportDelivery(
 }
 
 function compactEntry(entry: ReportJournalEntry): ReportJournalEntry {
-  if (entry.boardState === "pending" || entry.leadDelivery.state !== "settled") return entry;
+  const deliveredBatch = entry.source?.batchMessageId && entry.leadDelivery.state === "sent_to_pi";
+  if (entry.boardState === "pending" || (!deliveredBatch && entry.leadDelivery.state !== "settled"))
+    return entry;
   if (entry.frozenPlan === null && !Object.keys(entry.payload).length) return entry;
   // The bridge forwards Pi's toolCallId and Codex sends the app-server callId.
   // Neither gives the hub a retry expiry or durable acknowledgement of the
@@ -163,10 +191,12 @@ function compactEntry(entry: ReportJournalEntry): ReportJournalEntry {
 }
 
 export class ReportJournalStore {
+  revision = 0;
   private file: string | null = null;
   private entries: ReportJournalEntry[] = [];
   private nextSeq = 1;
   private legacy = false;
+  private actions: WorkAction[] = [];
 
   constructor(private readonly options: ReportJournalStoreOptions = {}) {}
 
@@ -174,6 +204,7 @@ export class ReportJournalStore {
     const file = path.join(projectDir, "inbox.json");
     let entries: ReportJournalEntry[] = [];
     let nextSeq = 1;
+    let actions: WorkAction[] = [];
     let legacy = false;
     if (fs.existsSync(file)) {
       const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as
@@ -189,6 +220,7 @@ export class ReportJournalStore {
       ) {
         entries = parsed.entries;
         nextSeq = parsed.nextSeq!;
+        actions = parsed.actions ?? [];
       } else {
         throw new Error(
           `Invalid report journal "${file}": expected an array or version 1 snapshot`,
@@ -204,11 +236,26 @@ export class ReportJournalStore {
         nextSeq = Math.max(nextSeq, entry.seq + 1);
       }
     }
+    this.actions = actions;
+    this.revision = entries.length || actions.length ? 1 : 0;
     this.file = file;
     this.entries = entries;
     this.nextSeq = nextSeq;
     this.legacy = legacy;
     return this.list();
+  }
+
+  workActions(): readonly WorkAction[] {
+    return this.actions;
+  }
+
+  saveAction(action: WorkAction): void {
+    const actions = [...this.actions];
+    const i = actions.findIndex((a) => a.callId === action.callId);
+    // Reports and verdicts share one durable order even on a coarse clock.
+    if (i < 0) actions.push({ ...action, seq: this.nextSeq });
+    else actions[i] = { ...action, seq: actions[i].seq };
+    this.persist(this.entries, this.nextSeq + (i < 0 ? 1 : 0), actions);
   }
 
   list(): ReportJournalEntry[] {
@@ -238,8 +285,24 @@ export class ReportJournalStore {
     return { entry: this.entries.at(-1)!, duplicate: false };
   }
 
-  updateBoardState(reportId: string, boardState: ReportBoardState): ReportJournalEntry {
-    return this.update(reportId, (entry) => ({ ...entry, boardState }));
+  updateBoardState(
+    reportId: string,
+    boardState: ReportBoardState,
+    boardWarning?: string,
+  ): ReportJournalEntry {
+    return this.update(reportId, (entry) => ({ ...entry, boardState, boardWarning }));
+  }
+
+  // Bind only after the recovery row is durable. A later Codex delta may
+  // omit retained reports, so keep the original message for those IDs.
+  bindBatch(message: Message): void {
+    const ids = new Set(message.reportBatch?.parts.map((part) => part.reportId));
+    const entries = this.entries.map((e) =>
+      e.source && ids.has(e.reportId)
+        ? { ...e, source: { ...e.source, batchMessageId: message.id } }
+        : e,
+    );
+    if (entries.some((entry, i) => entry !== this.entries[i])) this.persist(entries);
   }
 
   updateLeadDelivery(reportId: string, receipt: ReportLeadDelivery, row?: DeliveryRow): void {
@@ -289,11 +352,26 @@ export class ReportJournalStore {
       this.persist(entries);
   }
 
-  private persist(entries: ReportJournalEntry[], nextSeq = this.nextSeq): void {
+  private persist(
+    entries: ReportJournalEntry[],
+    nextSeq = this.nextSeq,
+    actions = this.actions,
+  ): void {
     if (!this.file) throw new Error("Report journal is not loaded; call load(projectDir) first");
-    const snapshot: JournalSnapshot = { version: 1, nextSeq, entries: entries.map(compactEntry) };
+    const snapshot: JournalSnapshot = {
+      version: 1,
+      nextSeq,
+      actions,
+      entries: entries.map(compactEntry),
+    };
     writeAtomicJson(this.file, snapshot, this.options.beforeRename);
+    this.actions = actions;
     this.entries = snapshot.entries;
+    const revision = ++this.revision;
+    if (this.options.onWorkChanged)
+      queueMicrotask(() => {
+        if (this.revision === revision) this.options.onWorkChanged?.();
+      });
     this.nextSeq = nextSeq;
     this.legacy = false;
   }

@@ -439,10 +439,66 @@
   color: var(--error);
   background: var(--error-soft);
 }
-.bp-live {
-  display: inline-flex;
+.bp-review {
+  color: var(--warning);
+}
+.bp-assigned {
+  max-width: 55%;
+  color: var(--text-secondary);
+}
+.bp-handoff {
+  flex-basis: 100%;
+  max-width: 100%;
+}
+.bp-task-status,
+.bp-activity-line,
+.bp-owner-line {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
   align-items: center;
-  gap: 4px;
+  color: var(--text-secondary);
+  font-size: var(--fs-meta);
+}
+.bp-owner {
+  max-width: 100%;
+  font-size: var(--fs-meta);
+  color: var(--text-secondary);
+}
+.bp-owner-line {
+  color: var(--text-muted);
+  margin-bottom: 8px;
+}
+.bp-activity {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  & li {
+    padding-block: 7px;
+  }
+  & li + li {
+    border-top: 1px solid var(--glass-divider);
+  }
+  & strong {
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+  & .bp-id {
+    overflow-wrap: anywhere;
+  }
+}
+.bp-source,
+.bp-disclosure {
+  color: var(--accent-text);
+  font-size: var(--fs-meta);
+  padding-inline: 2px;
+  & .icon {
+    width: 12px;
+    height: 12px;
+  }
+}
+.bp-disclosure[aria-expanded="true"] .icon {
+  transform: rotate(90deg);
 }
 
 /* Dependency graph */

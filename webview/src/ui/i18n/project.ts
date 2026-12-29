@@ -222,6 +222,8 @@ export const projectMessages = {
   },
 
   // Objective cards & dependency graph
+  inReviewCount: { en: "{count} in review", "zh-CN": "{count} 个复核中" },
+  assignedSessionsCount: { en: "{count} sessions", "zh-CN": "{count} 个会话" },
   tasksProgressTitle: {
     en: "{done} of {total} tasks done",
     "zh-CN": "已完成 {done}/{total} 个任务",

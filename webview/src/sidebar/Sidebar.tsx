@@ -532,6 +532,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
                 {ws.name}
               </span>
             </span>
+            {!archived && ws.pendingLeadReview && <span className="review-tag">Lead review</span>}
             {archived ? (
               <span className="task-time">{time}</span>
             ) : (

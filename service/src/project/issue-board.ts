@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { checkId, checkLength, type Objective, type Stamp } from "./objectives";
 import {
   EVIDENCE,
@@ -34,6 +35,7 @@ export interface IssueFilter {
 // is created. Given lists replace the old ones; "" clears evidence, and a
 // group of "" takes it out of its group.
 export interface IssuePatch {
+  session?: string;
   id?: string;
   module?: string;
   group?: string;
@@ -221,6 +223,7 @@ export class IssueBoard {
             : undefined;
         const issue: Issue = {
           ...at?.issue,
+          ...(!at && { instanceId: randomUUID() }),
           id: p.id ?? this.store.allocate([...index.byId.keys(), ...named]),
           state: p.state ?? at?.issue.state ?? "open",
           text: p.text ?? at!.issue.text,
@@ -232,6 +235,8 @@ export class IssueBoard {
           delete issue.commit;
           Object.assign(issue, written);
         }
+        if (p.session === "") delete issue.session;
+        else if (p.session !== undefined) issue.session = p.session;
         if (p.evidence === "") delete issue.evidence;
         else if (p.evidence !== undefined) issue.evidence = p.evidence;
         const to = targetGroup ?? target;
@@ -474,6 +479,7 @@ function flags(x: Issue, includeTags = true): string[] {
   return [
     x.state !== "open" ? x.state : "",
     x.evidence ?? "",
+    x.session ? "owner " + x.session : "",
     ...(includeTags ? x.tags : []),
   ].filter(Boolean);
 }

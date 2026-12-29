@@ -1,6 +1,7 @@
 import { useProjectT, type ProjectMessageKey } from "../ui/i18n/project";
 import {
   useCallback,
+  useContext,
   useEffect,
   useMemo,
   useRef,
@@ -8,6 +9,7 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
+import { IssueActivity, WorkContext } from "./WorkHistory";
 import { InlineMd, NoLinks, type IssueRefs } from "../chat/markdown";
 import type { Evidence, IssueModule, IssueModules, IssueState, Objective } from "../domain/client";
 import { rankBoardItems, scoreIssue } from "./board";
@@ -231,6 +233,15 @@ export function IssueList({
   );
 }
 
+function Owner({ id }: { id: string }) {
+  const session = useContext(WorkContext)!.sessions.get(id);
+  return (
+    <span className="bp-owner clip" title={id}>
+      {session ? `${session.name} · ${session.state}` : "Missing session"}
+    </span>
+  );
+}
+
 function IssueRow({
   entry: { issue: x },
   selected,
@@ -250,6 +261,7 @@ function IssueRow({
     >
       <span className="bi-row-top">
         <span className="clip bp-id">{x.id}</span>
+        {x.session && <Owner id={x.session} />}
         {x.evidence && (
           <span className={`bi-evidence ev-${x.evidence}`} title={tr(EVIDENCE_KEY[x.evidence])}>
             {x.evidence}
@@ -315,7 +327,13 @@ export function IssueDetail({
         {e.module.title}
         {e.group && <> › {e.group.title}</>}
       </p>
+      {x.session && (
+        <div className="bp-owner-line">
+          Owner <Owner id={x.session} />
+        </div>
+      )}
       {detailMarkdown(x.text)}
+      <IssueActivity id={x.id} />
       {e.group?.notes && (
         <DetailSection title={tr("sectionIssueGroupNotes")}>
           {detailMarkdown(e.group.notes)}
@@ -465,7 +483,7 @@ export function IssueBoard({
       {currentIssue &&
         links(
           <IssueDetail
-            key={currentIssue.issue.id}
+            key={currentIssue.issue.instanceId ?? currentIssue.issue.id}
             entry={currentIssue}
             objectives={objectives}
             onSelectObjective={openObjective}

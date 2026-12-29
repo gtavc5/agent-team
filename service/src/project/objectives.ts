@@ -232,6 +232,7 @@ export class ObjectiveStore {
 }
 
 const KEYS = new Set([
+  "instance_id",
   "title",
   "goal",
   "status",
@@ -247,7 +248,7 @@ const KEYS = new Set([
   "tasks",
   "decisions",
 ]);
-const TASK_KEYS = new Set(["id", "text", "state", "session"]);
+const TASK_KEYS = new Set(["id", "text", "state", "session", "assignment_id", "report_id"]);
 const DECISION_KEYS = new Set(["id", "question", "outcome"]);
 
 export function parse(id: string, text: string, mtimeMs = Date.now()): Objective {
@@ -279,6 +280,7 @@ export function parse(id: string, text: string, mtimeMs = Date.now()): Objective
   return {
     id,
     area: id.split("/")[0],
+    ...optional("instanceId", str("instance_id")),
     title: str("title", true),
     // A dropped objective may be only its title and the reason.
     goal: str("goal", status !== "dropped") ?? "",
@@ -298,6 +300,8 @@ export function parse(id: string, text: string, mtimeMs = Date.now()): Objective
         text: field("text") ?? "",
         state,
         ...optional("session", field("session")),
+        ...optional("assignmentId", field("assignment_id")),
+        ...optional("reportId", field("report_id")),
       };
     }),
     decisions: decisionRows.map((o, i) => {
@@ -410,6 +414,7 @@ export function serialize(o: Objective): string {
     lines.push(`updated = ${new Date(o.updatedAt).toISOString()}`);
     return lines.join("\n") + "\n";
   }
+  put("instance_id", o.instanceId);
   put("goal", o.goal);
   lines.push(`status = "${o.status}"`, `priority = "${o.priority}"`);
   put("reason", o.reason);
@@ -425,7 +430,9 @@ export function serialize(o: Objective): string {
   for (const t of o.tasks) {
     lines.push("", "[[tasks]]", `id = ${tomlString(t.id)}`, `text = ${tomlString(t.text)}`);
     lines.push(`state = "${t.state}"`);
-    if (t.session) lines.push(`session = ${tomlString(t.session)}`);
+    put("session", t.session);
+    put("assignment_id", t.assignmentId);
+    put("report_id", t.reportId);
   }
   for (const d of o.decisions) {
     lines.push("", "[[decisions]]", `id = ${tomlString(d.id)}`);

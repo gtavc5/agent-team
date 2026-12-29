@@ -254,6 +254,7 @@ export interface WireWorkspaceInfo {
   awaitsUserPrompt?: string;
   pendingDecision?: boolean;
   needsReview?: boolean;
+  pendingLeadReview?: boolean;
   hasPendingQuestions?: boolean;
   hasTerminalFailure?: boolean;
   unread?: number;
@@ -279,6 +280,8 @@ export interface ObjectiveTask {
   text: string;
   state: TaskState;
   session?: string;
+  assignmentId?: string;
+  reportId?: string;
 }
 
 export interface ObjectiveDecision {
@@ -289,6 +292,7 @@ export interface ObjectiveDecision {
 
 export interface Objective {
   id: string;
+  instanceId?: string;
   area: string;
   title: string;
   goal: string;
@@ -322,6 +326,8 @@ export type Evidence = (typeof EVIDENCE)[number];
 
 export interface Issue {
   id: string;
+  session?: string;
+  instanceId?: string;
   state: IssueState;
   evidence?: Evidence;
   tags: string[];
@@ -356,7 +362,27 @@ export interface ProjectLead {
   workspaceId: string;
 }
 
+export interface WorkLink {
+  kind: "dispatch" | "report" | "reviewed" | "evidence" | "inspection";
+  reportId?: string;
+  state: "delivered" | "queued" | "rejected" | "unknown" | "unavailable" | "pending";
+  workspaceId?: string;
+  messageId?: string;
+}
+
+export interface WorkActivity {
+  seq: number;
+  kind: "dispatch" | "inspect" | "report" | "accept" | "rework";
+  workerId: string;
+  objectiveId?: string;
+  taskIds: string[];
+  issueIds: string[];
+  links: WorkLink[];
+  skipped?: boolean;
+}
+
 export interface WireProjectInfo {
+  workRevision?: number;
   id: string;
   name: string;
   root: string | null;

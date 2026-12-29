@@ -657,6 +657,42 @@ describe("codex sessions through the workspace", () => {
     return { ws, agent };
   }
 
+  it("publishes the active Codex window until a model switch takes effect", async () => {
+    let live;
+    const { ws } = makeWorkspace({
+      onAgentUpdated: (_, agent) => {
+        live = agent.context;
+      },
+    });
+    await ws.sendMessage("first");
+    server.startTurn();
+    server.userMessage("u1", null);
+    server.notify("thread/tokenUsage/updated", { threadId: "thr_1", turnId: "turn_1" });
+    const observed = { tokens: 53_229, window: 258_400, estimated: true };
+    expect.soft(live).toEqual(observed);
+    await ws.sendMessage("/model gpt-6-astra[1m]");
+    expect.soft(ws.getInfo(false).agents[0].context).toEqual(observed);
+    await ws.sendMessage("/context");
+    expect.soft(ws.messages.at(-1)?.content).toContain("**Model:** gpt-6-astra\n");
+    await ws.sendMessage("follow up");
+    const row = ws.messages.at(-1)!;
+    expect(ws.promoteQueuedToCurrentTurn(row.id, "turn_1")).toBe(true);
+    await flush();
+    server.userMessage("u2", row.id, "turn_1");
+    server.completeTurn();
+    const switched = { ...observed, window: 872_000 };
+    expect.soft(live).toEqual(switched);
+    expect.soft(ws.messages.at(-1)).toMatchObject({ model: "gpt-6-astra", context: observed });
+    expect
+      .soft(Workspace.fromState(ws.getState(), localRegistry()).getInfo(false).agents[0].context)
+      .toEqual(switched);
+    await ws.sendMessage("/model gpt-6.2-sol");
+    expect(live).toEqual({ ...observed, window: 500_000 });
+    expect(ws.messages.find((m) => m.kind === "agent" && !m.localCommand)?.context).toEqual(
+      observed,
+    );
+  });
+
   it("hands off recent history once across a lost first Codex write without changing the transcript", async () => {
     const turnInputTexts = () =>
       server.sent("turn/start").map((p) => (p.input as Array<{ text: string }>)[0].text);

@@ -7,7 +7,10 @@ export default fixture({
   steps: [
     { op: "send", text: "pi-e2e-lead-plan" },
     { op: "panelCall", callId: "objective" },
-    { op: "send", text: "[From the project lead]\n\npi-e2e-worker-notes" },
+    {
+      op: "send",
+      text: "[From the project lead]\n\npi-e2e-worker-notes\n\n[Work Context · full]\nAssignment pi-e2e/suite t1 exercise Pi Worker\nGoal: run scenario",
+    },
     { op: "panelCall", callId: "note" },
     { op: "send", text: "pi-e2e-finish" },
     { op: "panelCall", callId: "report" },

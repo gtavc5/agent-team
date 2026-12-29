@@ -337,6 +337,10 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
       : null;
   }
 
+  get effectiveModel() {
+    return this.engine ? this.catalog.applied : this.config.model;
+  }
+
   get effectiveEffort() {
     return this.catalog.effort ?? null;
   }
@@ -572,20 +576,15 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
       !this.life.engine.rpc.stdinEnded
     ) {
       const generation = this.generation;
-      void this.applyOptions(this.life.engine)
-        .then(() => {
-          if (this.generation === generation && this.life.phase === "ready")
-            this.emit("config_applied");
-        })
-        .catch((error: unknown) => {
-          if (this.generation !== generation || this.config.model !== next) return;
-          const reason = error instanceof Error ? error.message : String(error);
-          this.event({
-            kind: "notice",
-            level: "warning",
-            content: `Could not apply Pi settings for ${next}: ${reason}`,
-          });
+      void this.applyOptions(this.life.engine).catch((error: unknown) => {
+        if (this.generation !== generation || this.config.model !== next) return;
+        const reason = error instanceof Error ? error.message : String(error);
+        this.event({
+          kind: "notice",
+          level: "warning",
+          content: `Could not apply Pi settings for ${next}: ${reason}`,
         });
+      });
     }
   }
 
@@ -636,11 +635,18 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
     const apply = async () => {
       if (this.engine !== engine || this.life.phase !== "ready")
         throw Error("Pi is not ready for a model change");
+      const previous = this.catalog.applied;
       await this.catalog.apply(
         engine.rpc,
         route,
         () => this.engine === engine && this.life.phase === "ready",
       );
+      if (
+        this.engine === engine &&
+        this.life.phase === "ready" &&
+        (previous !== this.catalog.applied || (!this.opening && !route))
+      )
+        this.emit("config_applied");
     };
     this.activeApplies++;
     this.refreshIdleState();
@@ -1566,15 +1572,23 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
     turn.firstDeltaAt = undefined;
     turn.firstDelta = false;
     if (speed) this.event({ kind: "output_speed", content: "", outputSpeed: speed });
-    this.engine!.replayModel =
-      message.provider &&
-      message.model &&
-      message.stopReason !== "error" &&
-      message.stopReason !== "aborted" &&
-      (Number(totalTokens) ||
-        Number(input) + Number(output) + Number(cacheRead) + Number(cacheWrite)) > 0
-        ? `${message.provider}/${message.model}`
-        : undefined;
+    // Pi's calculateContextTokens describes the whole request at this boundary,
+    // including retained output and cache hits. Never accumulate across tool steps.
+    const tokens =
+      Number(totalTokens) ||
+      Number(input) + Number(output) + Number(cacheRead) + Number(cacheWrite);
+    const valid = message.stopReason !== "error" && message.stopReason !== "aborted" && tokens > 0;
+    const model =
+      message.provider && message.model ? `${message.provider}/${message.model}` : undefined;
+    this.engine!.replayModel = valid ? model : undefined;
+    if (valid) {
+      const window = this.catalog.find(model)?.contextWindow ?? this.catalog.find()?.contextWindow;
+      const context = estimatedContext(tokens, window);
+      if (context) {
+        this.context = context;
+        this.emit("context", context);
+      }
+    }
     if (PiProviderAdapter.capabilities(message.provider, msg.api).stateful) this.acpBound = true;
     turn.stoppedMessage = message.stopReason === "stop" ? message : undefined;
     const classified = message.stopReason === "error" ? this.provider.classify(message) : undefined;
@@ -2034,6 +2048,16 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
       : ((isolation ? engine?.rpc.isolateAcp(engine.acpTarget) : engine?.rpc.shutdown()) ??
         Promise.resolve());
     this.set({ phase: "closing", closed, isolation });
+    // With no engine the selected model owns the next prompt. An idle retirement
+    // has no runState transition to publish the new window.
+    if (
+      engine &&
+      !turn &&
+      !this.disposed &&
+      this.config.model &&
+      this.config.model !== this.catalog.applied
+    )
+      this.emit("config_applied");
     try {
       await closed;
     } catch (error) {

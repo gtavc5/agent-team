@@ -219,6 +219,8 @@ export class IssueStore {
 const MODULE_KEYS = new Set(["title", "notes", "objectives", "updated", "issues", "groups"]);
 const GROUP_KEYS = new Set(["id", "title", "notes", "objectives", "issues"]);
 const ISSUE_KEYS = new Set([
+  "instance_id",
+  "session",
   "id",
   "state",
   "evidence",
@@ -260,9 +262,13 @@ function parseIssue(raw: Raw, where: string): Issue {
     throw new Error(`${where}written must be a date and time`);
   }
   const commit = f.str("commit");
+  const instanceId = f.str("instance_id");
+  const session = f.str("session");
   return {
     id,
     state,
+    ...(instanceId && { instanceId }),
+    ...(session && { session }),
     ...(evidence !== undefined && { evidence: evidence as Evidence }),
     tags: f.strings("tags"),
     text: f.str("text", true),
@@ -324,6 +330,8 @@ export function serializeModule(m: IssueModule): string {
   if (m.notes) lines.push(`notes = ${tomlString(m.notes)}`);
   const issue = (header: string, x: Issue) => {
     lines.push("", header, `id = ${tomlString(x.id)}`);
+    if (x.session) lines.push(`session = ${tomlString(x.session)}`);
+    if (x.instanceId) lines.push(`instance_id = ${tomlString(x.instanceId)}`);
     if (x.state !== "open") lines.push(`state = "${x.state}"`);
     if (x.evidence) lines.push(`evidence = "${x.evidence}"`);
     list("tags", x.tags);

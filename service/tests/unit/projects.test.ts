@@ -492,7 +492,9 @@ describe("ProjectManager", () => {
     expect(reply).toContain(`Started session ${worker.id}`);
     expect(worker.cwd).toBe(path.join(root, "wt"));
     expect(worker.projectLink).toEqual({ projectId: project.id, role: "worker" });
-    expect(session(worker).sent).toEqual(["[From the project lead]\n\nimplement it"]);
+    expect(session(worker).sent).toEqual([
+      "[From the project lead]\n\nimplement it\n\n[Work Context · full]\nAssignment core/modules t1 implement\nGoal: C++20",
+    ]);
     expect(worker.messages.find((m) => m.kind === "user")).toMatchObject({
       content: "implement it",
       from: { role: "lead" },
@@ -763,7 +765,7 @@ describe("ProjectManager", () => {
     await expect(
       call(lead, "manage_session", { action: "archive", session_id: worker.id }),
     ).rejects.toThrow("still working");
-    // The turn ends.
+    await call(worker, "finish_task", { summary: "complete" });
     endSessionTurn(session(worker));
     expect(await call(lead, "manage_session", { action: "archive", session_id: worker.id })).toBe(
       'Archived "w".',
@@ -1207,7 +1209,8 @@ describe("a worker that goes idle without reporting", () => {
     say("Which branch should this go on?");
     endTurn(w);
     await settle();
-    expect(awaitsUser(w)).toBe(true);
+    // awaitsUser now tracks handoff review until finish_task; prompt preview
+    // clears as soon as the worker reports progress.
     expect(manager.awaitsUserPrompt(w)).toBe("Which branch should this go on?");
     const notice = `Session "${w.name}" is waiting for the user: Which branch should this go on?`;
     expect(told()).toEqual([notice]);
@@ -1226,7 +1229,6 @@ describe("a worker that goes idle without reporting", () => {
     session(w).emit("event", { kind: "tool_result", toolUseId: "rp1", content: "reported" });
     endTurn(w);
     await settle();
-    expect(awaitsUser(w)).toBe(false);
     expect(manager.awaitsUserPrompt(w)).toBeUndefined();
     expect(told()).toContain("Tests passed; starting migration.");
   });
@@ -1393,7 +1395,11 @@ describe("a worker that goes idle without reporting", () => {
     const { w, manager, session, say, endTurn } = await started();
     say("Done — thoughts?");
     endTurn(w);
-    expect(manager.attentionState(w)).toEqual({ pendingDecision: false, needsReview: true });
+    expect(manager.attentionState(w)).toEqual({
+      pendingDecision: false,
+      needsReview: true,
+      pendingLeadReview: false,
+    });
     const before = w.unseen;
     session(w).emit("ui_dialog_request", {
       processGeneration: 1,
@@ -1403,7 +1409,11 @@ describe("a worker that goes idle without reporting", () => {
     });
     manager.showAwaiting(w, true);
     manager.showAwaiting(w, true);
-    expect(manager.attentionState(w)).toEqual({ pendingDecision: true, needsReview: true });
+    expect(manager.attentionState(w)).toEqual({
+      pendingDecision: true,
+      needsReview: true,
+      pendingLeadReview: false,
+    });
     expect(w.unseen).toBe(before + 1);
   });
 

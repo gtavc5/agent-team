@@ -79,4 +79,7 @@ export interface ProjectHost {
   broadcast(msg: ServerWsMessage): void;
 }
 
-export type ProjectInfo = Project & { objectives: Array<Objective | BrokenObjective> };
+export type ProjectInfo = Project & {
+  workRevision?: number;
+  objectives: Array<Objective | BrokenObjective>;
+};

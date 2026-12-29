@@ -238,7 +238,7 @@ function moreExcerpts(sessions, snap, versions) {
       { objective_id: "pi-e2e/suite", title: "Pi E2E", goal: "run scenario" },
     ],
     [
-      "[From the project lead]\n\npi-e2e-worker-notes",
+      "[From the project lead]\n\npi-e2e-worker-notes\n\n[Work Context · full]\nAssignment pi-e2e/suite t1 exercise Pi Worker\nGoal: run scenario",
       "write_note",
       "note",
       { slug: "design", content: "pi-e2e note body", expected_version: null },

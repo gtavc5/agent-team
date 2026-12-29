@@ -522,6 +522,10 @@ export class WorkspaceDispatcher {
     if (dropped.length) {
       const droppedSet = new Set(dropped);
       this.workspace.messages = this.workspace.messages.filter((m) => !droppedSet.has(m.id));
+      if (queued.some((m) => droppedSet.has(m.id) && m.assignment)) {
+        this.cb?.onSaveNow?.();
+        this.cb?.onAssignmentSettled?.(this.workspace.id);
+      }
     }
     if (heir && dropped.length < queued.length) {
       this.scheduleDequeue(heir, 0, () => this.dequeueNext(heir.info.id));
@@ -905,6 +909,19 @@ export class WorkspaceDispatcher {
     );
   }
 
+  // A queued delta may outlive its baseline or its evidence grant. Rebuild
+  // before any idle, direct-steer or boundary-steer send, never after a claim.
+  private refreshAssignment(msg: Message, agentId: string): boolean {
+    if (!msg.assignment || !msg.queuedEnvelope || !this.cb?.prepareAssignment) return true;
+    try {
+      msg.queuedEnvelope.text = this.cb.prepareAssignment(this.workspace.id, agentId, msg);
+      return true;
+    } catch (error) {
+      this.completeDispatch(msg, "error", String(error));
+      return false;
+    }
+  }
+
   private nextBoundarySteer(
     agentId: string,
     session: HostSessionHandle,
@@ -927,7 +944,7 @@ export class WorkspaceDispatcher {
       explicitOnly,
       Boolean(this.workspace.projectLink?.unreported),
     );
-    if (!msg) return;
+    if (!msg || !this.refreshAssignment(msg, agentId)) return;
     const envelope: PromptEnvelope = msg.queuedEnvelope ?? { inputId: msg.id, text: msg.content };
     const context = this.promptWithRoomContext(entry, envelope, msg);
     const promotedForTurn = () => !!turnId && this.queue.isPromotedForTurn(msg, turnId);
@@ -947,6 +964,14 @@ export class WorkspaceDispatcher {
           !this.workspace.messages.includes(msg)
         )
           return false;
+        if (msg.assignment) {
+          try {
+            this.cb?.checkAssignmentEvidence?.(this.workspace.id, msg);
+          } catch (error) {
+            this.completeDispatch(msg, "error", String(error));
+            return false;
+          }
+        }
         const wasSteered = !!msg.steering;
         const rollback = this.queue.claimWrite(msg);
         try {
@@ -982,6 +1007,7 @@ export class WorkspaceDispatcher {
 
   // The native RPC admits the input. Read, unread, and lost delivery are later receipts.
   private async steer(agent: AgentEntry, msg: Message, expectedTurnId?: string): Promise<void> {
+    if (expectedTurnId && !this.refreshAssignment(msg, agent.info.id)) return;
     const context = this.promptWithRoomContext(agent, msg.queuedEnvelope!, msg);
     this.rememberSteeringContext(agent, msg.id, context.through);
     let taken: boolean;
@@ -1033,6 +1059,7 @@ export class WorkspaceDispatcher {
     text: string,
     from: MessageOrigin,
     prompt: string,
+    assignment?: Message["assignment"],
     id?: string,
   ): "sent" | "queued" | "steered" {
     this.assertWritable();
@@ -1046,6 +1073,7 @@ export class WorkspaceDispatcher {
     const msg = makeUserMessage(text, queued ? "queued" : "starting", {
       id,
       from,
+      ...(assignment && { id: assignment.assignmentId, assignment }),
       queuedFor: agent.info.id,
       ...(steering && { steering: true }),
     });
@@ -1288,6 +1316,12 @@ export class WorkspaceDispatcher {
             ) {
               throw new Error("Outage recovery cancelled before sending");
             }
+            // Cold startup can yield after composing evidence. Check again
+            // before the backend write, including a rate-limit replay.
+            const origin =
+              input ??
+              (trigger === "retry" ? this.workspace.findMessage(envelope.inputId) : undefined);
+            if (origin?.assignment) this.cb?.checkAssignmentEvidence?.(this.workspace.id, origin);
             this.persistWriteClaim(input, attempt, handoff ? agent : undefined);
             opening.writeClaimed = true;
             if (route) this.cb?.geminiPools?.activated(route.model);
@@ -1465,6 +1499,9 @@ export class WorkspaceDispatcher {
     this.workspace.messages.push(...messages);
     this.workspace.touch(messages.map((message) => message.id));
     admission?.stage();
+    const batch = this.workspace.leadOutage?.batch;
+    if (batch?.parts?.length && envelope?.reportId === batch.id)
+      (panelMessage ?? msg).reportBatch = { id: batch.id, parts: batch.parts };
     try {
       this.cb?.onSaveNow?.();
     } catch (error) {
@@ -1501,6 +1538,36 @@ export class WorkspaceDispatcher {
     const parent = msg.roomParent ? this.workspace.findMessage(msg.roomParent) : undefined;
     const hadParentQuote = !!parent?.quote;
     this.forgetSteeringContext(msg);
+    this.workspace.touch([msg.id]);
+    const link = this.workspace.projectLink;
+    if (
+      status === "done" &&
+      msg.queuedFor &&
+      link?.role === "worker" &&
+      !link.unreported &&
+      !this.workspace.aside &&
+      !msg.triggerId &&
+      !msg.localCommand &&
+      !/^\/(compact|quota|usage)(?:\s|$)/.test(msg.content.trim())
+    ) {
+      let latest: Message["workerInput"];
+      for (const m of this.workspace.messages) {
+        if (m.workerInput && m.workerInput.order > (latest?.order ?? 0)) latest = m.workerInput;
+      }
+      const scope = latest && this.workspace.findMessage(latest.scopeId);
+      // A supplement belongs to the open request. An unbound question
+      // after delivery starts its own span, even on a reused worker.
+      const inherit =
+        scope &&
+        !scope.workerInput?.finished &&
+        !scope.assignment?.stopped &&
+        (!msg.from || scope.from);
+      msg.workerInput = {
+        agentId: msg.queuedFor,
+        order: (latest?.order ?? 0) + 1,
+        scopeId: !msg.assignment && inherit ? scope.id : msg.id,
+      };
+    }
     const { quote, reportId } = this.queue.settle(msg, status);
     if (msg.roomAutomatic) {
       this.automaticInputs.delete(msg.id);
@@ -1512,6 +1579,7 @@ export class WorkspaceDispatcher {
     if (status === "done" && visible?.roomRecipients && !visible.roomSequence)
       visible.roomSequence = ++this.roomClock;
     this.cb?.onSaveNow?.();
+    if (msg.assignment) this.cb?.onAssignmentSettled?.(this.workspace.id);
     if (msg.triggerId && this.cb?.schedules)
       mirrorScheduleRow(this.cb.schedules, this.workspace.id, msg);
     if (reportId)
@@ -1818,6 +1886,7 @@ export class WorkspaceDispatcher {
         break;
       }
       if (!isLeadInput(msg.from) || !this.workspace.projectLink?.unreported) {
+        if (!this.refreshAssignment(msg, agentId)) continue;
         const queued = msg.queuedEnvelope ?? { inputId: msg.id, text: msg.content };
         let envelope = queued;
         if (msg.aside) {
@@ -2237,8 +2306,9 @@ export class WorkspaceDispatcher {
       this.cb?.onMessageRemoved?.(this.workspace.id, panelId);
     }
     const reportId = envelope?.reportId ?? removed.dispatchAttempt?.reportId;
+    if (reportId || removed.assignment) this.cb?.onSaveNow?.();
+    if (removed.assignment) this.cb?.onAssignmentSettled?.(this.workspace.id);
     if (reportId) {
-      this.cb?.onSaveNow?.();
       this.cb?.onReportDeliveryState?.(reportId, "error", {
         errorMessage: "Cancelled by user",
       });

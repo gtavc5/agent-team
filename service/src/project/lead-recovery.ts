@@ -1,5 +1,6 @@
-import type { LeadOutage, Message, ManualInputAdmission } from "../workspace/types";
+import type { LeadOutage, Message, ManualInputAdmission, ReportPart } from "../workspace/types";
 import { randomUUID } from "node:crypto";
+import { pairedPanelMessageId } from "../workspace/delivery-queue";
 import type { Workspace } from "../workspace/workspace";
 import {
   decideReportDelivery,
@@ -195,7 +196,22 @@ export class LeadRecovery {
     if (this.closed || availability === "gone") return;
     const o = w.leadOutage;
     if (!o || o.phase === "held") return;
-    if (o.phase === "sending") return this.hold(w, true);
+    if (o.phase === "sending") {
+      // History is flushed before the journal mirror. A paired panel row
+      // exists even for queued manual inputs, so check its actual user row.
+      const batch = o.batch;
+      if (batch) {
+        const panel = w.messages.find((m) => m.reportBatch?.id === batch.id);
+        const input = batch.manual
+          ? w.messages.find((m) => pairedPanelMessageId(m.id) === panel?.id)
+          : panel;
+        if (panel && input?.status === "done") {
+          this.host.journal(w).bindBatch(panel);
+          batch.admitted = true;
+        }
+      }
+      return this.hold(w, true);
+    }
     if (availability === "unavailable" || Date.now() >= o.deadline) return this.stop(w);
     this.schedule(w, true);
   }
@@ -220,33 +236,41 @@ export class LeadRecovery {
     const reportId = `outage-${o.id}-${++o.attempts}`;
     o.phase = "sending";
     o.batch = { id: reportId, reports: entries.map((e) => e.reportId), manual };
-    const notice = (e: (typeof entries)[number]) =>
-      `${e.workerName} (${e.workerWsId}), ${e.kind}: ${e.payload.text ?? ""}`;
-    // Codex retains admitted user inputs. Never append an old notice again;
-    // Pi projects a replacement context before the provider request instead.
+    // Track exact UTF-16 ranges while assembling the durable panel message.
+    // A report can itself contain separators or another worker's header.
+    const render = (delta: boolean) => {
+      const parts: ReportPart[] = [];
+      let text = delta
+        ? ""
+        : `Lead network interruption at ${new Date(o.started).toISOString()}: ${o.reason}`;
+      for (const e of entries) {
+        if (delta && o.retainedReports.includes(e.reportId)) continue;
+        if (text) text += "\n\n";
+        text += `${e.workerName} (${e.workerWsId}), ${e.kind}${e.source ? " report " + e.reportId : ""}: `;
+        if (e.payload.userContext) text += "\n" + e.payload.userContext + "\nReport:\n";
+        const start = text.length;
+        text += e.payload.text ?? "";
+        if (e.source && !w.findMessage(e.leadMessageId))
+          parts.push({ reportId: e.reportId, workerWsId: e.workerWsId, start, end: text.length });
+      }
+      if (!delta) text += "\n\nInspect prior work before repeating any tool action.";
+      return { text, parts };
+    };
+    // Native Codex keeps prior inputs. Its manual panel row only contains the delta.
     const delta =
       o.supersedes.length && w.agents.get(o.agentId)?.session.getState().config.backend === "codex"
-        ? entries
-            .filter((e) => !o.retainedReports.includes(e.reportId))
-            .map(notice)
-            .join("\n\n")
+        ? render(true)
         : undefined;
-    const full = [
-      `Lead network interruption at ${new Date(o.started).toISOString()}: ${o.reason}`,
-      ...entries.map(notice),
-      "Inspect prior work before repeating any tool action.",
-    ].join("\n\n");
+    const panel = manual && delta ? delta : render(false);
+    o.batch.parts = panel.parts;
     return {
       reportId,
       recovery: {
         outageId: o.id,
         supersedes: [...o.supersedes],
-        ...(delta !== undefined && { delta }),
+        ...(delta && { delta: delta.text }),
       },
-      text:
-        manual && delta !== undefined
-          ? delta || "No new worker reports since the previous recovery attempt."
-          : full,
+      text: panel.text || "No new worker reports since the previous recovery attempt.",
     };
   }
 
@@ -347,6 +371,8 @@ export class LeadRecovery {
     const o = w.leadOutage;
     if (!o?.batch || o.batch.id !== id) return false;
     if (state === "sent_to_pi") {
+      const panel = w.messages.find((m) => m.reportBatch?.id === id);
+      if (panel) this.host.journal(w).bindBatch(panel);
       o.batch.admitted = true;
       this.complete(w);
     } else if (

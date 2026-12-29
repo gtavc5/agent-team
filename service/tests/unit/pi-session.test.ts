@@ -1,5 +1,7 @@
 // @module-tag mixed-tier
 import { stubAgy } from "../agy-stub";
+import { once } from "node:events";
+import { historyMessage } from "./helpers/history";
 import { deferred } from "./helpers/async";
 import { emptyUsage } from "./fakes";
 import * as fs from "node:fs";
@@ -40,11 +42,11 @@ function promptTexts(wire: Frame[] = []) {
   return requests(wire, "prompt").map((frame) => frame.message);
 }
 
-function waitForWrite(h: SessionHarness, type: string) {
+function waitForWrite(h: SessionHarness, type: string, index = 0) {
   return vi.waitFor(() => {
-    const frame = h.clients[0]?.wire.find((item) => item.type === type);
+    const frame = h.clients[0]?.wire.filter((item) => item.type === type)[index];
     expect(frame).toBeDefined();
-    return frame!;
+    return frame;
   });
 }
 
@@ -347,6 +349,90 @@ describe("PiSession ACP readiness", () => {
 });
 
 describe("PiSession dispatch and stream state", () => {
+  it("projects the confirmed Pi window over previous usage across a switch and restore", async () => {
+    const large = { provider: "mock", id: "large", contextWindow: 1_000_000 };
+    const h = harness({
+      models: [{ provider: "mock", id: "test", contextWindow: 131_072 }, large],
+    });
+    let live;
+    const options: WorkspaceCallbacks = {
+      ...workspaceCallbacks,
+      modelOptions: () => [
+        { id: "mock/large", label: "Large", backend: "pi", contextWindow: large.contextWindow },
+      ],
+      onAgentUpdated: (_, agent) => {
+        live = agent.context;
+      },
+    };
+    const { ws, agent, registry } = workspaceWithPi(h, options);
+    const context = { tokens: 78_000, window: 131_072, estimated: true as const };
+    ws.messages.push(
+      historyMessage("reply", "done", 1, { agentId: agent.id, model: agent.model, context }),
+    );
+    await h.session.ensureStarted();
+    expect(workspaceContext(ws)).toEqual(context);
+    const applied = once(h.session, "config_applied");
+    await ws.sendMessage("/model mock/large");
+    await applied;
+    const expected = { ...context, window: 1_000_000 };
+    expect.soft(live).toEqual(expected);
+    await ws.sendMessage("/context");
+    expect.soft(ws.messages.at(-1)?.content).toContain("78.0k / 1000.0k");
+    const restored = Workspace.fromState(ws.getState(), registry, options);
+    expect(workspaceContext(restored)).toEqual(expected);
+    expect(restored.messages.find((m) => m.id === "reply")?.context?.window).toBe(131_072);
+  });
+
+  it.each(["send", "retire"])(
+    "tracks Pi tool steps and late stats through a deferred switch on %s",
+    async (boundary) => {
+      const h = harness({
+        models: [
+          { provider: "mock", id: "test", contextWindow: 272_000 },
+          { provider: "mock", id: "large", contextWindow: 1_000_000 },
+        ],
+        retire: {},
+        holdCommand: "get_session_stats",
+      });
+      let live;
+      const { ws } = workspaceWithPi(h, {
+        onAgentUpdated: (_, agent) => {
+          live = agent.context;
+        },
+      });
+      await ws.sendMessage("first");
+      readRecordedPrompt(h.emit);
+      finishRecordedAssistant(h.emit);
+      const first = ws.messages.at(-1)!;
+      const stats = await waitForWrite(h, "get_session_stats");
+      await ws.sendMessage("tools");
+      readRecordedPrompt(h.emit);
+      const reply = ws.messages.at(-1)!;
+      const tape = piFrames("tools-bash-edit");
+      const steps = tape.filter((f) => f.type === "message_end" && f.message?.role === "assistant");
+      h.emit(steps[0]);
+      expect.soft(live).toEqual({ tokens: 1337, window: 272_000, estimated: true });
+      await ws.sendMessage("/model mock/large");
+      h.emit(steps[1]);
+      h.emit(steps[2]);
+      h.clients[0].respond(stats, piFrame("response", { command: "get_session_stats" }).data);
+      await vi.waitFor(() => expect(first.context?.tokens).toBe(449));
+      expect.soft(workspaceContext(ws)).toEqual({ tokens: 1464, window: 272_000, estimated: true });
+      h.emit(steps[3]);
+      h.emit(steps[4]);
+      h.emit(piFrame("agent_settled"));
+      const second = await waitForWrite(h, "get_session_stats", 1);
+      expect(live).toEqual({ tokens: 1556, window: 272_000, estimated: true });
+      h.clients[0].respond(second, tape.find((f) => f.command === "get_session_stats")!.data);
+      await vi.waitFor(() => expect(reply.context?.tokens).toBe(1556));
+      if (boundary === "send") await ws.sendMessage("next");
+      else expect(await h.session.tryAutoRetire("lru_cap")).toBe(true);
+      expect(live).toEqual(workspaceContext(ws));
+      expect(live).toEqual({ tokens: 1556, window: 1_000_000, estimated: true });
+      expect(reply.context?.window).toBe(272_000);
+    },
+  );
+
   it("keeps missing terminal context unknown when earlier Pi stats arrive late", async () => {
     const h = harness();
     const { ws, registry, agent } = workspaceWithPi(h);
@@ -369,7 +455,10 @@ describe("PiSession dispatch and stream state", () => {
     );
     expect(secondReply.context).toBeNull();
     expect(workspaceContext(ws)).toBeNull();
-    expect(workspaceContext(Workspace.fromState(ws.getState(), registry))).toBeNull();
+    const restored = Workspace.fromState(ws.getState(), registry);
+    expect(workspaceContext(restored)).toBeNull();
+    await restored.sendMessage("/model mock/large");
+    expect(workspaceContext(restored)).toBeNull();
   });
 
   it("applies updated Pi model filters to /model and /compact in the same session", async () => {

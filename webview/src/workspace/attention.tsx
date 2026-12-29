@@ -14,7 +14,8 @@ const dialogReasons = {
   editor: "Input",
 } as const satisfies Record<UiDialogRequest["method"], string>;
 
-export type Reason = (typeof dialogReasons)[keyof typeof dialogReasons] | "Failed" | "Missed";
+export type Reason =
+  (typeof dialogReasons)[keyof typeof dialogReasons] | "Failed" | "Missed" | "Review";
 
 interface Need {
   id: string;
@@ -25,8 +26,8 @@ interface Need {
   failedAt?: number;
 }
 
-// A single destination can have several pending actions. The server's
-// awaitsUser also covers stopped workers, which aren't requests for input.
+// Only user actions belong in Needs you. Lead review is a session status,
+// even when it coexists with a question or a request for user review.
 export function useAttention(activeWsId: string | null) {
   const [dismissed, setDismissed] = useState<Record<string, number>>({});
   const dismissFailure = useCallback((id: string, at: number) => {
@@ -52,8 +53,9 @@ export function useAttention(activeWsId: string | null) {
         const missed = ws.schedules?.filter((s) => s.status === "missed");
         const at = ws.lastMessageAt ?? ws.createdAt;
         const failed = ws.hasTerminalFailure && dismissed[ws.id] !== at;
-        if (!dialogs && !missed?.length && !failed) continue;
+        if (!dialogs && !missed?.length && !failed && !ws.needsReview) continue;
         const reasons: Reason[] = [...new Set(dialogs?.map((d) => dialogReasons[d.method]))];
+        if (ws.needsReview) reasons.push("Review");
         if (failed) reasons.push("Failed");
         if (missed?.length) reasons.push("Missed");
         const agents = new Map<string, AgentInfo>();
@@ -107,6 +109,7 @@ export function useAttention(activeWsId: string | null) {
 export type Attention = ReturnType<typeof useAttention>;
 
 const reasonIcons = {
+  Review: ["eye", "needReview"],
   Ask: ["question", "needAsk"],
   Confirm: ["check", "needConfirm"],
   Select: ["outline", "needSelect"],

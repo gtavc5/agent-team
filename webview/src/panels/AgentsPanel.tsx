@@ -250,23 +250,33 @@ function SessionCard({
   const branch = w.git?.branch;
   const questions = dialogs.filter((d) => d.method === "questions" && d.questions?.length);
   const decision = dialogs.length > 0 || w.pendingDecision;
-  const awaits = Boolean((w.awaitsUser || decision || w.needsReview) && state === "idle");
+  const awaits = Boolean(
+    (w.awaitsUser || decision || w.needsReview || w.pendingLeadReview) && state === "idle",
+  );
   const awaitsPrompt =
     !questions.length && awaits ? w.awaitsUserPrompt?.trim() || undefined : undefined;
   const tagTitle = awaitsPrompt
     ? t("yourTurnWithPrompt", { prompt: awaitsPrompt })
     : t("waitingForReplyTitle");
-  const tag = decision ? (
-    !questions.length && (
-      <span className="decision-tag" title={tagTitle}>
-        {t("decisionTag")}
-      </span>
-    )
-  ) : w.needsReview && state === "idle" ? (
-    <span className="review-tag" title={tagTitle}>
-      {t("reviewTag")}
-    </span>
-  ) : null;
+  const tag = ((decision && !questions.length) || w.needsReview || w.pendingLeadReview) && (
+    <>
+      {decision && !questions.length && (
+        <span className="decision-tag" title={tagTitle}>
+          {t("decisionTag")}
+        </span>
+      )}
+      {w.needsReview && (
+        <span className="review-tag" title={tagTitle}>
+          {t("reviewTag")}
+        </span>
+      )}
+      {w.pendingLeadReview && (
+        <span className="review-tag" title={tagTitle}>
+          {t("leadReviewTag")}
+        </span>
+      )}
+    </>
+  );
   const stop = readOnly ? null : (
     <button
       className="panel-btn danger ap-icon-action"

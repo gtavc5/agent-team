@@ -112,6 +112,10 @@ const SNAPSHOT_LIMIT = 8 * 1024 * 1024;
 const FILE_UPLOAD_PREFIX = "file-";
 
 interface HttpOptions {
+  projectActivity?: (
+    id: string,
+    target: import("../project/activity").WorkTarget,
+  ) => Promise<import("../../../shared/workspace-types").WorkActivity[]>;
   auth: Auth;
   webDir: string;
   uploadsDir: string;
@@ -332,6 +336,27 @@ export class HttpHandler {
         if (!/^\d{1,3}$/.test(raw) || days < 1 || days > 365)
           return json(res, 400, { error: "days must be an integer from 1 to 365" });
         return json(res, 200, this.options.telemetry.summary(days));
+      }
+
+      if (
+        req.method === "GET" &&
+        pathname === "/api/project/work" &&
+        this.options.projectActivity
+      ) {
+        const project = url.searchParams.get("project");
+        const objective = url.searchParams.get("objective");
+        const issue = url.searchParams.get("issue");
+        if (!project || (objective !== null && issue !== null) || objective === "" || issue === "")
+          return json(res, 400, { error: "Invalid work target" });
+        try {
+          const items = await this.options.projectActivity(
+            project,
+            objective ? { objective } : issue ? { issue } : "summary",
+          );
+          return json(res, 200, items);
+        } catch {
+          return json(res, 404, { error: "Work history unavailable" });
+        }
       }
 
       if (req.method === "GET" && pathname === "/api/usage/overview") {

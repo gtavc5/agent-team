@@ -1,3 +1,4 @@
+import { WorkContext } from "./WorkHistory";
 import { exitPanel } from "../ui/useExitMotion";
 import type { ReactNode } from "react";
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
@@ -37,6 +38,7 @@ const NO_MODULES: IssueModules = [];
 export const BoardPage = memo(function BoardPage({
   project,
   target,
+  epoch,
   sessionId,
   issues = NO_MODULES,
   sessions,
@@ -49,11 +51,12 @@ export const BoardPage = memo(function BoardPage({
 }: {
   project: Project;
   target?: BoardTarget;
+  epoch?: number;
   sessionId?: string | null;
   issues?: IssueModules;
   sessions: Map<string, SessionInfo>;
   onClose: () => void;
-  onOpenSession: (workspaceId: string) => void;
+  onOpenSession: (workspaceId: string, messageId?: string) => void;
   onRename: (name: string) => void;
   // File the project away (true) or bring it back (false).
   onArchive?: (archived: boolean) => void;
@@ -408,45 +411,47 @@ export const BoardPage = memo(function BoardPage({
           </div>
         </header>
 
-        {showNotes ? (
-          links(
-            <NotesView
-              project={project.id}
-              nav={nav}
-              onOpen={(path) => {
-                setFileFrom(null);
-                returnScroll.current = null;
-                if (nav.current.target.path) nav.navigate({ path });
-                else reset({ path });
-              }}
-              onClose={closeFile}
-            />,
-          )
-        ) : showIssues ? (
-          <IssueBoard
-            issues={issues}
-            state={issueBoard}
-            objectives={objectives}
-            mainRef={mainRef}
-            links={links}
-            openObjective={openObjective}
-          >
-            {!phone && filters}
-          </IssueBoard>
-        ) : (
-          <ObjectiveBoard
-            project={project}
-            state={objectiveBoard}
-            sessions={sessions}
-            byObjective={issueBoard.byObjective}
-            mainRef={mainRef}
-            links={links}
-            onOpenSession={onOpenSession}
-            onOpenIssue={openIssue}
-          >
-            {!phone && filters}
-          </ObjectiveBoard>
-        )}
+        <WorkContext.Provider value={{ project, epoch, sessions, open: onOpenSession }}>
+          {showNotes ? (
+            links(
+              <NotesView
+                project={project.id}
+                nav={nav}
+                onOpen={(path) => {
+                  setFileFrom(null);
+                  returnScroll.current = null;
+                  if (nav.current.target.path) nav.navigate({ path });
+                  else reset({ path });
+                }}
+                onClose={closeFile}
+              />,
+            )
+          ) : showIssues ? (
+            <IssueBoard
+              issues={issues}
+              state={issueBoard}
+              objectives={objectives}
+              mainRef={mainRef}
+              links={links}
+              openObjective={openObjective}
+            >
+              {!phone && filters}
+            </IssueBoard>
+          ) : (
+            <ObjectiveBoard
+              project={project}
+              state={objectiveBoard}
+              sessions={sessions}
+              byObjective={issueBoard.byObjective}
+              mainRef={mainRef}
+              links={links}
+              onOpenSession={onOpenSession}
+              onOpenIssue={openIssue}
+            >
+              {!phone && filters}
+            </ObjectiveBoard>
+          )}
+        </WorkContext.Provider>
       </div>
     </div>
   );

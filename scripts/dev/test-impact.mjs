@@ -47,8 +47,9 @@ export const sharedShell = {
 // Match every applicable row. Keep file names explicit so renames fail the contract test.
 export const domains = {
   sidebar: [
-    /\/sidebar\/|SidebarPane|\/quota\//,
+    /\/sidebar\/|SidebarPane|\/quota\/|\/workspace\/attention\.tsx|\/palette\/CommandPalette\.tsx/,
     browser("appearance"),
+    browser("work-attention"),
     "webview/tests/sidebar-diagnostics.test.tsx",
     demo,
     telemetryBrowser,

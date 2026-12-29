@@ -69,6 +69,9 @@ export function setupProjects(onSaveNow?: WorkspaceCallbacks["onSaveNow"]) {
     ...workspaceCallbacks,
     prepareManualInput: (w, agentId, pair) => manager.recovery.manual(w, agentId, pair),
     onSaveNow,
+    checkAssignmentEvidence: (wsId, msg) => manager.checkAssignmentEvidence(wsId, msg),
+    prepareAssignment: (wsId, agentId, input) => manager.prepareAssignment(wsId, agentId, input),
+    onAssignmentSettled: (wsId) => manager.assignmentSettled(wsId),
     onReportDeliveryState: (reportId, state, meta) => {
       for (const w of workspaces.values())
         if (w.leadOutage?.batch?.id === reportId)
@@ -88,7 +91,7 @@ export function setupProjects(onSaveNow?: WorkspaceCallbacks["onSaveNow"]) {
     },
     addAgent: (w, name, model, avatar, color, effort) => {
       const agent = w.addAgent(name, model, avatar, color, { backend: "codex", effort });
-      w.agents.get(agent.id)!.session.setPanelTools?.(manager.toolsFor(w));
+      w.agents.get(agent.id)!.session.setPanelTools?.(manager.toolsFor(w, agent.id));
     },
     removeWorkspace: (id) => {
       void workspaces.get(id)?.dispose();

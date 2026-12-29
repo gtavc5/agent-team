@@ -437,7 +437,10 @@ async function replayPi(
         const step = entry.step;
         switch (step.op) {
           case "send":
-            running.push(ws.sendMessage(step.text));
+            // The second prompt in the Panel clip is a Lead dispatch. The tape
+            // preserves the model prompt, while the panel displays just its body.
+            if (project && step.i === 2) await project.assign();
+            else running.push(ws.sendMessage(step.text));
             break;
           case "image": {
             const name = "pixel.png";
@@ -552,7 +555,7 @@ function makePiProject(dir: string, registry: HostRegistry, worker: Workspace, s
       workspaces.delete(id);
     },
     archiveWorkspace: () => false,
-    restoreWorkspace: () => false,
+    restoreWorkspace: (w) => w === worker,
     loadWorkspace: () => true,
     history,
     isLeadOnline: () => true,
@@ -576,12 +579,25 @@ function makePiProject(dir: string, registry: HostRegistry, worker: Workspace, s
     priority: "normal",
     dependsOn: [],
     decisions: [],
-    sessions: [worker.id],
-    tasks: [{ id: "t1", text: "Replay a sample.", state: "doing", session: worker.id }],
+    sessions: [],
+    tasks: [{ id: "t1", text: "exercise Pi Worker", state: "todo" }],
     updatedAt: Date.now(),
   });
   session.setPanelTools(manager.toolsFor(worker));
   return {
+    assign() {
+      const lead = workspaces.get(project.leadWorkspaceId!)!;
+      return manager
+        .toolsFor(lead)
+        .tools.find((t) => t.name === "manage_session")!
+        .handler({
+          action: "message",
+          session_id: worker.id,
+          message: "pi-e2e-worker-notes",
+          objective_id: "pi-e2e/suite",
+          task_id: "t1",
+        });
+    },
     verify() {
       expect(fs.readFileSync(path.join(store.notesDir(project.id), "design.md"), "utf8")).toContain(
         "pi-e2e note body",
@@ -591,12 +607,19 @@ function makePiProject(dir: string, registry: HostRegistry, worker: Workspace, s
         context: "reviewed by scenario",
         tasks: [{ id: "t1", state: "review", session: worker.id }],
       });
-      expect(new ReportJournalStore().load(store.projectDir(project.id))).toEqual([
+      const release = worker.messages.find(
+        (m) => m.kind === "user" && m.content === "pi-e2e-finish",
+      )!;
+      const entries = new ReportJournalStore().load(store.projectDir(project.id));
+      const { userContext, ...payload } = entries[0].payload;
+      expect(userContext).toContain(release.id);
+      expect(payload).toEqual({ text: "pi-e2e-worker-report", context: "reviewed by scenario" });
+      expect(entries).toEqual([
         expect.objectContaining({
           callId: "report",
           boardState: "applied",
           leadDelivery: { state: "enqueued" },
-          payload: { text: "pi-e2e-worker-report", context: "reviewed by scenario" },
+          userInputIds: [release.id],
         }),
       ]);
     },

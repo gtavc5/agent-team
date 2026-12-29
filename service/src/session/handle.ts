@@ -139,7 +139,8 @@ export interface BoundarySteer {
   finish(outcome: "read" | "handled" | "rejected" | "outcome_unknown"): void;
 }
 
-export interface HostSessionHandle extends EventEmitter {
+export interface HostSessionHandle extends EventEmitter<{ context: [ContextUsage] }> {
+  readonly effectiveModel?: string;
   readonly capabilities?: SessionCapabilities;
   sessionId: string | null;
   usage: UsageStats;
