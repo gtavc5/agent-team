@@ -944,7 +944,7 @@ async function storeRequestBody(
   }
 }
 
-const TELEMETRY_BODY_MAX = 8 * 1024;
+const TELEMETRY_BODY_MAX = 32 * 1024;
 
 async function receiveTelemetry(
   req: http.IncomingMessage,

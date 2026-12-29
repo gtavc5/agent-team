@@ -312,7 +312,9 @@ it("maps avatar rings cleanly, hides idle avatars, peeks idle rows via eye, and 
   await peekBtn.click();
   const peekRegion = page.getByRole("region", { name: "Peek Idle chat" });
   await expect.element(peekRegion).toBeVisible();
-  expect(peekRegion.element().textContent).toContain("Summarize the sidebar changes");
+  await expect
+    .poll(() => peekRegion.element().textContent)
+    .toContain("Summarize the sidebar changes");
   expect(peekRegion.element().textContent).toContain(
     "All sidebar rings now follow severity order.",
   );
@@ -352,7 +354,7 @@ it("maps avatar rings cleanly, hides idle avatars, peeks idle rows via eye, and 
   const needsTrigger = sidebar.getByRole("button", { name: /Needs you/ });
   await expect.element(needsTrigger).toBeVisible();
   await needsTrigger.click();
-  await page.getByRole("button", { name: "Dismiss failure in Failed chat" }).click();
+  await page.getByRole("button", { name: "Dismiss Failed chat" }).click();
   await expect.poll(() => document.querySelector(".needs-trigger")).toBeNull();
   expect(rowOf("Failed chat").querySelector(".ring-error")).toBeNull();
 
@@ -372,7 +374,7 @@ it("maps avatar rings cleanly, hides idle avatars, peeks idle rows via eye, and 
   });
   expect(rowOf("Aside host").querySelector(".ring-error")).not.toBeNull();
   await sidebar.getByRole("button", { name: /Needs you/ }).click();
-  await page.getByRole("button", { name: "Dismiss failure in Aside host" }).click();
+  await page.getByRole("button", { name: "Dismiss Aside host" }).click();
   await expect.poll(() => document.querySelector(".needs-trigger")).toBeNull();
   expect(rowOf("Aside host").querySelector(".ring-error")).toBeNull();
 });

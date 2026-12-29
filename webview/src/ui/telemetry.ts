@@ -1,5 +1,6 @@
 import {
   TELEMETRY_BATCH_MAX,
+  type NeedsDismissalDetail,
   type TelemetryAction,
   type TelemetryBatch,
   type TelemetryEvent,
@@ -35,6 +36,7 @@ export function configureTelemetry(next: boolean): void {
 export function recordTelemetry(
   action: TelemetryAction,
   outcome: TelemetryOutcome = "trigger",
+  detail?: NeedsDismissalDetail,
 ): void {
   if (!enabled || pending.length >= TELEMETRY_BATCH_MAX) return;
   try {
@@ -49,6 +51,7 @@ export function recordTelemetry(
       layout: matchMedia(PHONE).matches ? "narrow" : "wide",
       action,
       outcome,
+      ...(detail ? { detail } : {}),
     });
     if (pending.length >= FLUSH_SIZE) void flush();
     else if (timer === undefined)

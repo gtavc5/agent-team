@@ -407,36 +407,41 @@ function NeedsYou({
     >
       {(open) =>
         open &&
-        attention.items.map(({ id, name, context, reasons, agents, failureKeys }) => (
-          <div key={id} className="needs-row">
-            <button
-              type="button"
-              onClick={(e) => {
-                e.currentTarget.closest("section")?.hidePopover();
-                if (failureKeys?.length) attention.markFailureSeen(failureKeys);
-                onPeek(id);
-              }}
-            >
-              {agents.length ? <NeedsAvatars agents={agents} size={26} /> : <Icon name="agents" />}
-              <span className="needs-title">
-                <strong className="clip">{name}</strong>
-                <small className="clip">{context}</small>
-              </span>
-              <NeedReasons reasons={reasons} />
-            </button>
-            {failureKeys?.length ? (
+        attention.items.map((item) => {
+          const { id, name, context, reasons, agents, failureKeys } = item;
+          return (
+            <div key={id} className="needs-row">
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.currentTarget.closest("section")?.hidePopover();
+                  if (failureKeys?.length) attention.markFailureSeen(failureKeys);
+                  onPeek(id);
+                }}
+              >
+                {agents.length ? (
+                  <NeedsAvatars agents={agents} size={26} />
+                ) : (
+                  <Icon name="agents" />
+                )}
+                <span className="needs-title">
+                  <strong className="clip">{name}</strong>
+                  <small className="clip">{context}</small>
+                </span>
+                <NeedReasons reasons={reasons} />
+              </button>
               <button
                 type="button"
                 className="btn-inline icon-btn"
-                aria-label={`Dismiss failure in ${name}`}
-                title="Dismiss failure"
-                onClick={() => attention.dismissFailure(failureKeys)}
+                aria-label={`Dismiss ${name}`}
+                title="Dismiss"
+                onClick={() => attention.dismissNeed(item)}
               >
                 <Icon name="close" />
               </button>
-            ) : null}
-          </div>
-        ))
+            </div>
+          );
+        })
       }
     </SidebarPopover>
   );

@@ -68,6 +68,7 @@ export const ACTIVE_TELEMETRY_ACTIONS = [
   "dialog.add_project",
   "dialog.add_session",
   "dialog.respond",
+  "needs.dismiss",
 ] as const;
 // Older clients and stored history still use these names.
 export const LEGACY_TELEMETRY_ACTIONS = [
@@ -83,16 +84,64 @@ export const TELEMETRY_ACTIONS = [
 export const TELEMETRY_BATCH_MAX = 50;
 export const TELEMETRY_MAX_ACTION_GAP = 60_000;
 
+export const NEEDS_DISMISS_ROLES = [
+  "lead",
+  "worker",
+  "worker_unreported",
+  "worker_isolated",
+  "chat",
+] as const;
+export const NEEDS_DISMISS_REASONS = [
+  "Ask",
+  "Confirm",
+  "Failed",
+  "Input",
+  "Missed",
+  "Review",
+  "Select",
+] as const;
+export const NEEDS_DISMISS_WORKSPACE_STATES = ["idle", "working", "waiting", "error"] as const;
+export const NEEDS_DISMISS_DIALOG_METHODS = [
+  "questions",
+  "confirm",
+  "select",
+  "input",
+  "editor",
+] as const;
+
 export type TelemetryLayout = (typeof TELEMETRY_LAYOUTS)[number];
 export type TelemetryOutcome = (typeof TELEMETRY_OUTCOMES)[number];
 export type TelemetryAction = (typeof TELEMETRY_ACTIONS)[number];
 export type TelemetryConfirmation = Extract<TelemetryAction, `confirm.${string}`>;
+export type NeedsDismissRole = (typeof NEEDS_DISMISS_ROLES)[number];
+export type NeedsDismissReason = (typeof NEEDS_DISMISS_REASONS)[number];
+export type NeedsDismissWorkspaceState = (typeof NEEDS_DISMISS_WORKSPACE_STATES)[number];
+export type NeedsDismissDialogMethod = (typeof NEEDS_DISMISS_DIALOG_METHODS)[number];
+
+// Structured local-debug context for `needs.dismiss`: opaque IDs and state
+// enums only — no display names, chat text, or filesystem paths.
+export interface NeedsDismissalDetail {
+  workspace_id: string;
+  project_id: string | null;
+  role: NeedsDismissRole;
+  reasons: NeedsDismissReason[];
+  workspace_state: NeedsDismissWorkspaceState;
+  unread: number;
+  is_active: boolean;
+  pending_lead_review: boolean;
+  has_terminal_failure: boolean;
+  failed_aside_count: number;
+  missed_count: number;
+  dialog_methods: NeedsDismissDialogMethod[];
+  idle_ms: number;
+}
 
 export interface TelemetryEvent {
   ts: number;
   layout: TelemetryLayout;
   action: TelemetryAction;
   outcome: TelemetryOutcome;
+  detail?: NeedsDismissalDetail;
 }
 
 export interface TelemetryBatch {

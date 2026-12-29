@@ -3,11 +3,19 @@ import { yaatLayout, type YaatLayout, openPrivateDatabase } from "./layout";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import {
+  NEEDS_DISMISS_DIALOG_METHODS,
+  NEEDS_DISMISS_REASONS,
+  NEEDS_DISMISS_ROLES,
+  NEEDS_DISMISS_WORKSPACE_STATES,
   TELEMETRY_ACTIONS,
   TELEMETRY_BATCH_MAX,
   TELEMETRY_LAYOUTS,
   TELEMETRY_MAX_ACTION_GAP as MAX_ACTION_GAP,
   TELEMETRY_OUTCOMES,
+  type NeedsDismissDialogMethod,
+  type NeedsDismissReason,
+  type NeedsDismissRole,
+  type NeedsDismissWorkspaceState,
   type TelemetryBatch,
 } from "../../../shared/telemetry";
 
@@ -20,7 +28,34 @@ const DAY = 86_400_000;
 const PRUNE_INTERVAL = 3600_000;
 // Tolerate ordinary clock skew without letting future-dated rows evade retention.
 const MAX_CLOCK_SKEW = 5 * 60_000;
-function validOutcome({ action, outcome }: TelemetryBatch["events"][number]): boolean {
+const OPAQUE_ID = /^[A-Za-z0-9._:-]{1,128}$/;
+
+const needsDismissalDetailSchema = z.strictObject({
+  workspace_id: z.string().regex(OPAQUE_ID),
+  project_id: z.string().regex(OPAQUE_ID).nullable(),
+  role: z.enum(NEEDS_DISMISS_ROLES),
+  reasons: z
+    .array(z.enum(NEEDS_DISMISS_REASONS))
+    .min(1)
+    .max(NEEDS_DISMISS_REASONS.length)
+    .refine((items) => new Set(items).size === items.length),
+  workspace_state: z.enum(NEEDS_DISMISS_WORKSPACE_STATES),
+  unread: z.number().int().min(0).max(100_000),
+  is_active: z.boolean(),
+  pending_lead_review: z.boolean(),
+  has_terminal_failure: z.boolean(),
+  failed_aside_count: z.number().int().min(0).max(1_000),
+  missed_count: z.number().int().min(0).max(1_000),
+  dialog_methods: z
+    .array(z.enum(NEEDS_DISMISS_DIALOG_METHODS))
+    .max(NEEDS_DISMISS_DIALOG_METHODS.length)
+    .refine((items) => new Set(items).size === items.length),
+  idle_ms: z.number().int().min(0).max(315_360_000_000),
+});
+
+function validOutcome({ action, outcome, detail }: TelemetryBatch["events"][number]): boolean {
+  if (action === "needs.dismiss") return outcome === "trigger" && detail !== undefined;
+  if (detail !== undefined) return false;
   switch (action) {
     case "search.jump":
       return outcome === "stayed" || outcome === "switched";
@@ -53,6 +88,7 @@ export const telemetryBatchSchema = z.strictObject({
           layout: z.enum(TELEMETRY_LAYOUTS),
           action: z.enum(TELEMETRY_ACTIONS),
           outcome: z.enum(TELEMETRY_OUTCOMES),
+          detail: needsDismissalDetailSchema.optional(),
         })
         .refine(validOutcome),
     )
@@ -101,6 +137,26 @@ export class TelemetryStore {
           outcome TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS ui_events_ts ON ui_events(ts);
+        CREATE TABLE IF NOT EXISTS needs_dismissals (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          ts INTEGER NOT NULL,
+          tab_run_id TEXT NOT NULL,
+          layout TEXT NOT NULL,
+          workspace_id TEXT NOT NULL,
+          project_id TEXT,
+          role TEXT NOT NULL,
+          reasons TEXT NOT NULL,
+          workspace_state TEXT NOT NULL,
+          unread INTEGER NOT NULL,
+          is_active INTEGER NOT NULL,
+          pending_lead_review INTEGER NOT NULL,
+          has_terminal_failure INTEGER NOT NULL,
+          failed_aside_count INTEGER NOT NULL,
+          missed_count INTEGER NOT NULL,
+          dialog_methods TEXT NOT NULL,
+          idle_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS needs_dismissals_ts ON needs_dismissals(ts);
       `);
       this.prune(db, Date.now());
       return (this.db = db);
@@ -111,7 +167,9 @@ export class TelemetryStore {
   }
 
   private prune(db: DatabaseSync, now: number): void {
-    db.prepare("DELETE FROM ui_events WHERE ts < ?").run(now - this.config.retention_days * DAY);
+    const cutoff = now - this.config.retention_days * DAY;
+    db.prepare("DELETE FROM ui_events WHERE ts < ?").run(cutoff);
+    db.prepare("DELETE FROM needs_dismissals WHERE ts < ?").run(cutoff);
   }
 
   private maintain(): void {
@@ -129,11 +187,40 @@ export class TelemetryStore {
     const insert = db.prepare(
       "INSERT INTO ui_events (ts, tab_run_id, layout, action, outcome) VALUES (?, ?, ?, ?, ?)",
     );
+    const insertDismiss = db.prepare(`
+      INSERT INTO needs_dismissals (
+        ts, tab_run_id, layout, workspace_id, project_id, role, reasons,
+        workspace_state, unread, is_active, pending_lead_review,
+        has_terminal_failure, failed_aside_count, missed_count,
+        dialog_methods, idle_ms
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
     db.exec("BEGIN");
     try {
-      for (const { ts, layout, action, outcome } of batch.events) {
-        if (ts >= now - this.config.retention_days * DAY && ts <= now + MAX_CLOCK_SKEW)
+      for (const { ts, layout, action, outcome, detail } of batch.events) {
+        if (ts >= now - this.config.retention_days * DAY && ts <= now + MAX_CLOCK_SKEW) {
           insert.run(ts, batch.tab_run_id, layout, action, outcome);
+          if (action === "needs.dismiss" && detail) {
+            insertDismiss.run(
+              ts,
+              batch.tab_run_id,
+              layout,
+              detail.workspace_id,
+              detail.project_id,
+              detail.role,
+              JSON.stringify([...detail.reasons].sort()),
+              detail.workspace_state,
+              detail.unread,
+              detail.is_active ? 1 : 0,
+              detail.pending_lead_review ? 1 : 0,
+              detail.has_terminal_failure ? 1 : 0,
+              detail.failed_aside_count,
+              detail.missed_count,
+              JSON.stringify([...detail.dialog_methods].sort()),
+              detail.idle_ms,
+            );
+          }
+        }
       }
       db.exec("COMMIT");
     } catch (error) {
@@ -153,6 +240,7 @@ export class TelemetryStore {
         transitions: [],
         triples: [],
         recentChains: [],
+        needsDismissals: { byPattern: [], recent: [] },
       };
     const query = (sql: string) => db.prepare(sql).all(cutoff);
     const counts = query(`
@@ -207,6 +295,43 @@ export class TelemetryStore {
         currentByTab.delete(tab_run_id);
       }
     }
+    const dismissalPatterns = query(`
+      SELECT project_id, role, reasons, is_active, (unread > 0) AS had_unread, count(*) AS count
+      FROM needs_dismissals WHERE ts >= ?
+      GROUP BY project_id, role, reasons, is_active, had_unread
+      ORDER BY count DESC, project_id, role, reasons
+      LIMIT 50
+    `).map((row) => ({
+      project_id: (row.project_id as string | null) ?? null,
+      role: row.role as NeedsDismissRole,
+      reasons: JSON.parse(String(row.reasons)) as NeedsDismissReason[],
+      is_active: Boolean(row.is_active),
+      had_unread: Boolean(row.had_unread),
+      count: Number(row.count),
+    }));
+    const recentDismissals = query(`
+      SELECT ts, layout, workspace_id, project_id, role, reasons, workspace_state,
+        unread, is_active, pending_lead_review, has_terminal_failure,
+        failed_aside_count, missed_count, dialog_methods, idle_ms
+      FROM needs_dismissals WHERE ts >= ?
+      ORDER BY ts DESC, id DESC LIMIT 50
+    `).map((row) => ({
+      ts: Number(row.ts),
+      layout: String(row.layout),
+      workspace_id: String(row.workspace_id),
+      project_id: (row.project_id as string | null) ?? null,
+      role: row.role as NeedsDismissRole,
+      reasons: JSON.parse(String(row.reasons)) as NeedsDismissReason[],
+      workspace_state: row.workspace_state as NeedsDismissWorkspaceState,
+      unread: Number(row.unread),
+      is_active: Boolean(row.is_active),
+      pending_lead_review: Boolean(row.pending_lead_review),
+      has_terminal_failure: Boolean(row.has_terminal_failure),
+      failed_aside_count: Number(row.failed_aside_count),
+      missed_count: Number(row.missed_count),
+      dialog_methods: JSON.parse(String(row.dialog_methods)) as NeedsDismissDialogMethod[],
+      idle_ms: Number(row.idle_ms),
+    }));
     return {
       enabled: true,
       days,
@@ -214,6 +339,10 @@ export class TelemetryStore {
       transitions,
       triples,
       recentChains: segments.map((segment) => segment.reverse()),
+      needsDismissals: {
+        byPattern: dismissalPatterns,
+        recent: recentDismissals,
+      },
     };
   }
 

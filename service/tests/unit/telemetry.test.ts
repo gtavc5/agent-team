@@ -2,8 +2,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import type { TelemetryEvent } from "../../../shared/telemetry";
-import { TelemetryStore } from "../../src/storage/telemetry";
+import type { NeedsDismissalDetail, TelemetryEvent } from "../../../shared/telemetry";
+import { telemetryBatchSchema, TelemetryStore } from "../../src/storage/telemetry";
 
 const run = "a".repeat(32);
 const event = (ts: number, outcome: TelemetryEvent["outcome"] = "open"): TelemetryEvent => ({
@@ -11,6 +11,23 @@ const event = (ts: number, outcome: TelemetryEvent["outcome"] = "open"): Telemet
   layout: "wide",
   action: "confirm.clear_context",
   outcome,
+});
+
+const dismissDetail = (overrides: Partial<NeedsDismissalDetail> = {}): NeedsDismissalDetail => ({
+  workspace_id: "ws-1797412285595-9yu90x",
+  project_id: "proj-1796015155256-n91t",
+  role: "worker",
+  reasons: ["Review"],
+  workspace_state: "idle",
+  unread: 0,
+  is_active: false,
+  pending_lead_review: false,
+  has_terminal_failure: false,
+  failed_aside_count: 0,
+  missed_count: 0,
+  dialog_methods: [],
+  idle_ms: 45_000,
+  ...overrides,
 });
 
 it("keeps exactly-60-second ties together and retains only the latest ten action segments", () => {
@@ -28,6 +45,142 @@ it("keeps exactly-60-second ties together and retains only the latest ten action
         .reverse()
         .map((step) => [step]),
     ]);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+  }
+});
+
+it("stores, aggregates, validates, and prunes structured needs.dismiss telemetry", () => {
+  const dir = mkdtempSync(join(tmpdir(), "yaat-telemetry-dismiss-"));
+  const now = Date.now();
+  const detailA = dismissDetail();
+  const detailB = dismissDetail({
+    workspace_id: "ws-chat-1",
+    project_id: null,
+    role: "chat",
+    reasons: ["Failed", "Missed"],
+    workspace_state: "error",
+    unread: 2,
+    is_active: true,
+    has_terminal_failure: true,
+    missed_count: 1,
+    idle_ms: 1200,
+  });
+
+  // Schema rejects free text/spaces in opaque IDs and detail on unrelated actions.
+  expect(
+    telemetryBatchSchema.safeParse({
+      tab_run_id: run,
+      events: [
+        { ts: now, layout: "wide", action: "needs.dismiss", outcome: "trigger", detail: detailA },
+      ],
+    }).success,
+  ).toBe(true);
+  expect(
+    telemetryBatchSchema.safeParse({
+      tab_run_id: run,
+      events: [
+        {
+          ts: now,
+          layout: "wide",
+          action: "needs.dismiss",
+          outcome: "trigger",
+          detail: dismissDetail({ workspace_id: "bad / name with spaces" }),
+        },
+      ],
+    }).success,
+  ).toBe(false);
+  expect(
+    telemetryBatchSchema.safeParse({
+      tab_run_id: run,
+      events: [
+        { ts: now, layout: "wide", action: "chat.send", outcome: "trigger", detail: detailA },
+      ],
+    }).success,
+  ).toBe(false);
+  expect(
+    telemetryBatchSchema.safeParse({
+      tab_run_id: run,
+      events: [{ ts: now, layout: "wide", action: "needs.dismiss", outcome: "trigger" }],
+    }).success,
+  ).toBe(false);
+
+  const store = new TelemetryStore(dir, { enabled: true, retention_days: 7 });
+  try {
+    store.append(
+      {
+        tab_run_id: run,
+        events: [
+          // Expired row should be dropped on append.
+          {
+            ts: now - 10 * 86_400_000,
+            layout: "wide",
+            action: "needs.dismiss",
+            outcome: "trigger",
+            detail: detailA,
+          },
+          {
+            ts: now - 2000,
+            layout: "wide",
+            action: "needs.dismiss",
+            outcome: "trigger",
+            detail: detailA,
+          },
+          {
+            ts: now - 1000,
+            layout: "wide",
+            action: "needs.dismiss",
+            outcome: "trigger",
+            detail: detailA,
+          },
+          {
+            ts: now,
+            layout: "narrow",
+            action: "needs.dismiss",
+            outcome: "trigger",
+            detail: detailB,
+          },
+        ],
+      },
+      now,
+    );
+
+    const report = store.summary(30, now);
+    expect(report.counts).toEqual([
+      { layout: "narrow", action: "needs.dismiss", outcome: "trigger", count: 1 },
+      { layout: "wide", action: "needs.dismiss", outcome: "trigger", count: 2 },
+    ]);
+    expect(report.needsDismissals.byPattern).toEqual([
+      {
+        project_id: "proj-1796015155256-n91t",
+        role: "worker",
+        reasons: ["Review"],
+        is_active: false,
+        had_unread: false,
+        count: 2,
+      },
+      {
+        project_id: null,
+        role: "chat",
+        reasons: ["Failed", "Missed"],
+        is_active: true,
+        had_unread: true,
+        count: 1,
+      },
+    ]);
+    expect(report.needsDismissals.recent).toHaveLength(3);
+    expect(report.needsDismissals.recent[0]).toMatchObject({
+      layout: "narrow",
+      workspace_id: "ws-chat-1",
+      project_id: null,
+      role: "chat",
+      reasons: ["Failed", "Missed"],
+      unread: 2,
+      is_active: true,
+      has_terminal_failure: true,
+      missed_count: 1,
+    });
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
