@@ -138,7 +138,18 @@ export async function gitReviewSnapshot(
       error: "code_blind review requires a Git repository with at least one commit.",
     };
   }
-  const porcelain = await run("git", ["--no-optional-locks", "status", "--porcelain"], cwd, 5000);
+  const porcelain = await run(
+    "git",
+    [
+      "--no-optional-locks",
+      "status",
+      "--porcelain",
+      "--untracked-files=no",
+      "--ignore-submodules=untracked",
+    ],
+    cwd,
+    5000,
+  );
   if (porcelain === null) {
     return { ok: false, error: "Could not inspect Git working tree status for code_blind review." };
   }
@@ -146,7 +157,7 @@ export async function gitReviewSnapshot(
     return {
       ok: false,
       error:
-        "Working tree has uncommitted changes; commit or clean them before finish_task in code_blind review mode.",
+        "Working tree has uncommitted changes to tracked files; commit or clean them before finish_task in code_blind review mode.",
     };
   }
   let baseSha: string | undefined;

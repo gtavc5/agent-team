@@ -67,7 +67,7 @@ it("refuses ambiguous membership and unreadable archives before detaching any wo
     expect(() => projects.delete(id)).toThrow(/history/);
     expect(states().map((w) => w.projectLink?.projectId)).toEqual([id, id, id]);
     db.exec("update messages set body=(select body from original) where session='two'");
-    projects.delete(id);
+    await projects.delete(id);
     expect(states().map((w) => [w.id, w.projectLink])).toEqual([
       ["one", undefined],
       ["two", undefined],

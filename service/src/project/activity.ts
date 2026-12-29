@@ -154,7 +154,6 @@ export async function projectActivity(
           messageId: r.source.batchMessageId ?? r.leadMessageId,
           receipt: {
             reportId: r.reportId,
-            digest: r.source.digest,
             batch: !!r.source.batchMessageId,
           },
         },

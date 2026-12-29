@@ -147,8 +147,8 @@ export class HistoryResidency {
     historyOf(this.baseDir).forget(ws.id);
   }
 
-  archive(ws: Workspace): number {
-    ws.abortAll();
+  archive(ws: Workspace, by: "user" | "lead" = "user"): number {
+    ws.abortAll(by);
     ws.settleForArchive();
     ws.archivedAt = Date.now();
     this.evictArchive(ws);

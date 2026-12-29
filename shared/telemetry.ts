@@ -29,6 +29,7 @@ export const ACTIVE_TELEMETRY_ACTIONS = [
   "project.rename",
   "project.archive",
   "project.seal",
+  "project.unseal",
   "project.delete",
   "agent.effort",
   "agent.reporting",

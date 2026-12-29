@@ -44,7 +44,7 @@ const reviewFields = {
   ),
   review_mode: optional(
     z.enum(["code_blind", "report_challenge"]),
-    "code_blind omits author narrative on R1 and requires clean commits; report_challenge sends the author report",
+    "code_blind omits author narrative on R1 and requires committing tracked changes; report_challenge sends the author report",
   ),
   max_rounds: integer(
     1,
@@ -399,7 +399,7 @@ export function leadToolset(
       [
         "User-created or unreported sessions (marked in project_status) are not yours to message, stop, or archive.",
         "No panel notice if the user messages or stops a reporting worker: leave it alone unless asked to continue/rework there (use manage_session, not a duplicate), and surface ownership/worktree blockers.",
-        "A worker waiting for the user cannot be archived. A pending dialog also blocks dispatch. An initial worker turn that ends cleanly without finish_task may await the user without waking you. If a worker asks the user a question, name the waiting session; never answer for the user, relay, chase, or poll.",
+        "A pending user dialog blocks both archive and dispatch. An initial worker turn that ends cleanly without finish_task may await the user without waking you. If a worker asks the user a question, name the waiting session; never answer for the user, relay, chase, or poll.",
       ].join("\n"),
       [
         "[From session …]: Finished reports move covered tasks to review. Accept verified items via manage_session (drop cancelled tasks via write_item), delete the objective once all work is done, and clear board traces of anything replaced. Save User corrections: only for cross-task decisions. Read read_session or diff only if unclear/risky. If agreed acceptance items are missing and the user has not stepped in, request rework of those items with the reason; bring trade-offs, broken premises, or stalled rework to the user. Within the execution scope the user authorized, carry out any ready step of the agreed plan before summarizing briefly. Surface progress only if it changes the plan.",
@@ -491,7 +491,7 @@ export function leadToolset(
         ...historyTools(api, id),
         writeTool(
           "manage_session",
-          `Message a worker (queued if busy). Include scope to assign work, omit for chat. Accept silently or rework with a reason, defaulting to all remaining items of the report being answered. Neither closes issues. Archive an idle worker, a later message restores it. ${WORKER_REPORT_NOTICE}`,
+          `Message a worker (queued if busy). Include scope to assign work, omit for chat. Accept silently or rework with a reason, defaulting to all remaining items of the report being answered. Neither closes issues. Archive an idle worker without a pending dialog; a later message restores it. ${WORKER_REPORT_NOTICE}`,
           {
             action: z.enum(["message", "archive", "accept", "rework"]),
             session_id: z.string(),

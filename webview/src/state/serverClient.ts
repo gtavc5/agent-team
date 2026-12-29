@@ -404,6 +404,8 @@ export class ServerClient {
   sealProject = (projectId: string, reason?: string): boolean =>
     this.send({ type: "seal_project", projectId, reason });
 
+  unsealProject = (projectId: string): boolean => this.send({ type: "unseal_project", projectId });
+
   deleteProject = (projectId: string): boolean => this.send({ type: "delete_project", projectId });
 
   archiveProject = (projectId: string, archived: boolean): boolean =>

@@ -26,17 +26,6 @@ function applicationKey(key: string) {
 
 class PushApiError extends Error {}
 
-// Only display fixed diagnostics from the push API, never proxy or transport details.
-const pushDiagnostics = new Set([
-  "Invalid push subscription",
-  "Subscription limit reached",
-  "Push service unavailable",
-  "No such push action",
-  "Send JSON",
-  "Too large",
-  "Invalid JSON",
-]);
-
 type PushStatus = { text: string; tone?: "saved" | "error" };
 
 function failure(error: unknown, fallback: string) {
@@ -55,13 +44,12 @@ async function api<T = unknown>(action: string, body?: unknown) {
         },
   );
   if (!r.ok) {
-    if (r.status === 401) throw new PushApiError("Sign in to manage notifications");
     const data: unknown = await r.json().catch(() => null);
     if (data && typeof data === "object" && "error" in data) {
       const { error } = data;
-      if (typeof error === "string" && pushDiagnostics.has(error)) throw new PushApiError(error);
+      if (typeof error === "string" && error.trim()) throw new PushApiError(error);
     }
-    throw new Error("Push service unavailable");
+    throw new PushApiError("Push service unavailable");
   }
   return r.json() as Promise<T>;
 }

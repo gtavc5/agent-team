@@ -194,12 +194,9 @@ function WorkspaceModalsOpen(
           else openWorkspace(id);
         },
         onRename: (name) => client.renameProject(boardProject.id, name),
-        onArchive:
-          boardProject.status === "sealed"
-            ? undefined
-            : (archived) => client.archiveProject(boardProject.id, archived),
-        onSeal:
-          boardProject.status === "sealed" ? undefined : () => askSealProject(boardProject.id),
+        onArchive: (archived) => client.archiveProject(boardProject.id, archived),
+        onSeal: () => askSealProject(boardProject.id),
+        onUnseal: () => client.unsealProject(boardProject.id),
         onDelete: () => askDeleteProject(boardProject.id),
       }}
     />

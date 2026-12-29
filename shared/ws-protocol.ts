@@ -91,6 +91,7 @@ export type ClientWsMessage =
       cwd?: string;
     }
   | { type: "seal_project"; projectId: string; reason?: string }
+  | { type: "unseal_project"; projectId: string }
   | {
       type: "ui_dialog_response";
       workspaceId: string;
@@ -205,6 +206,7 @@ const CLIENT_WS_TYPE_LIST: readonly ClientWsType[] = [
   "create_workspace",
   "create_project",
   "seal_project",
+  "unseal_project",
   "ui_dialog_response",
   "rename_project",
   "delete_project",
@@ -1016,9 +1018,10 @@ export function parseClientWsMessage(raw: Record<string, unknown>): ParseClientW
       return { ok: true, message: { type, projectId: raw.projectId, name: raw.name } };
     }
 
+    case "unseal_project":
     case "delete_project": {
       if (typeof raw.projectId !== "string") {
-        return { ok: false, error: "Invalid delete_project payload" };
+        return { ok: false, error: `Invalid ${type} payload` };
       }
       return { ok: true, message: { type, projectId: raw.projectId } };
     }

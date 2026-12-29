@@ -21,7 +21,7 @@ interface HtmlPreviewGrant {
   scopePrefix: string;
 }
 
-const GRANT_TTL_MS = 5 * 60_000;
+const GRANT_TTL_MS = 60 * 60_000;
 const MAX_ACTIVE_GRANTS = 16;
 const MAX_RETAINED_BYTES = 128 * 1024 * 1024;
 const PREVIEW_ROUTE = /^\/html-preview\/([A-Za-z0-9_-]{43})\/(.+)$/;
@@ -246,13 +246,18 @@ export class HtmlPreviews {
     if (!match) return fail();
     const [, capability, rawAssetPath] = match;
     const grant = this.grants.get(capability);
-    if (!grant || grant.expiresAt <= Date.now()) return fail();
+    const now = Date.now();
+    if (!grant || grant.expiresAt <= now) return fail();
 
     const key = decodeAssetPath(rawAssetPath);
     if (!key) return fail(404);
 
     const asset = grant.snapshot.assets.get(key);
     if (!asset) return fail(404);
+
+    grant.expiresAt = now + this.ttlMs;
+    clearTimeout(grant.timer);
+    grant.timer = setTimeout(() => this.revoke(capability), this.ttlMs).unref();
 
     res.statusCode = 200;
     res.setHeader("Content-Type", asset.contentType);

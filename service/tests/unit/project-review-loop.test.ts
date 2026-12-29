@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { SETTLE_MS, START_SPACING_MS } from "../../src/project/manager";
+import { LIMITS } from "../../src/project/objectives";
 import { ReportJournalStore } from "../../src/project/report-journal";
 import { endSessionTurn, failSessionTurn } from "./helpers/project-scenarios";
 import { setupProjects, useRecoveryClock } from "./projectHarness";
@@ -87,9 +88,18 @@ it("routes report_challenge rounds directly between author and reviewer and auto
   expect(h.session(author).sent.at(-1)).toContain("Host review: report_challenge (max 4 rounds)");
 
   // Round 1: author finishes -> routed directly to reviewer, Lead stays silent.
-  const r1Ack = await h.call(author, "finish_task", { summary: "Proof v1: bound holds for all n" });
+  const initialContext = h.objectives()[0].context;
+  const finish = h.session(author).projectTool("finish_task").handler;
+  const payload = {
+    summary: "Proof v1: bound holds for all n",
+    progress: "x".repeat(LIMITS.context + 1),
+  };
+  const r1Ack = await finish(payload, undefined, "r1-finish");
   h.endTurn(author);
   expect(r1Ack).toContain("round 1/4");
+  expect(r1Ack).toMatch(/context was not written:.*over the 1000/);
+  expect(await finish(payload, undefined, "r1-finish")).toBe(r1Ack);
+  expect(h.objectives()[0].context).toBe(initialContext);
   await vi.advanceTimersByTimeAsync(START_SPACING_MS);
   expect(h.lead.messages.filter((m) => m.from?.role === "worker")).toEqual([]);
   expect(author.reviewStatus).toEqual({
@@ -178,9 +188,14 @@ it("enforces clean commits, R1 blindness, R2 incremental/range-diff, and SHA dig
     /uncommitted changes/,
   );
 
-  // Commit 1: R1 blind omits author narrative and passes base..head diff.
-  git(h.wtDir, "add", ".");
+  git(h.wtDir, "add", "app.ts");
+  await expect(
+    h.call(author, "finish_task", { summary: "staged but not committed" }),
+  ).rejects.toThrow(/uncommitted changes/);
+
+  // Commit 1: R1 blind omits author narrative and passes base..head diff, not scratch files.
   git(h.wtDir, "commit", "-m", "feat: v2");
+  fs.writeFileSync(path.join(h.wtDir, "untracked.txt"), "not part of the candidate");
   const head1 = git(h.wtDir, "rev-parse", "HEAD");
   await h.call(author, "finish_task", { summary: "SECRET_NARRATIVE_MUST_NOT_APPEAR_IN_R1" });
   h.endTurn(author);
@@ -190,6 +205,8 @@ it("enforces clean commits, R1 blindness, R2 incremental/range-diff, and SHA dig
   expect(r1Prompt).toContain(`base=${h.baseSha} head=${head1}`);
   expect(r1Prompt).toContain("+export const v = 2;");
   expect(r1Prompt).not.toContain("SECRET_NARRATIVE_MUST_NOT_APPEAR_IN_R1");
+  expect(r1Prompt).not.toContain("not part of the candidate");
+  fs.unlinkSync(path.join(h.wtDir, "untracked.txt"));
 
   // R1 rework -> R2 fast-forward commit sends incremental diff + author refutation.
   await h.call(h.reviewer, "finish_task", { summary: "F1: export v=3 instead", verdict: "rework" });
@@ -275,7 +292,7 @@ it("escalates to Lead without accepting on max_rounds exhaustion or explicit esc
   expect(h.session(h.lead).sent.at(-1)).toContain("Review escalated (1/3)");
 });
 
-it("permanently cancels active loops on user intervention, report_progress, or reviewer failure", async () => {
+it("keeps an active review on user input but cancels it on user Stop", async () => {
   const h = await setupReviewBoard();
   await h.run("start_session", {
     title: "author",
@@ -293,8 +310,12 @@ it("permanently cancels active loops on user intervention, report_progress, or r
   await vi.advanceTimersByTimeAsync(START_SPACING_MS);
   expect(author.reviewStatus?.state).toBe("active");
 
-  // User steps into author -> cancels loop, releases report to Lead, marks cancelled status.
   await author.sendMessage("Actually change the requirement first.");
+  await vi.advanceTimersByTimeAsync(0);
+  expect(author.reviewStatus?.state).toBe("active");
+  expect(h.lead.messages.filter((m) => m.from?.role === "worker")).toEqual([]);
+
+  author.abortAll("user");
   await vi.advanceTimersByTimeAsync(0);
   expect(author.reviewStatus?.state).toBe("cancelled");
   expect(author.pendingLeadReview).toBe(true);
@@ -330,6 +351,66 @@ it("permanently cancels active loops on user intervention, report_progress, or r
   await h.call(author, "finish_task", { summary: "Direct to Lead after stop", task_ids: ["t2"] });
   expect(h.session(h.reviewer).sent.length).toBe(beforeRevSent);
   expect(h.lead.messages.some((m) => m.content === "Direct to Lead after stop")).toBe(true);
+});
+
+it("keeps a held review after rejected Lead operations and releases it only after successful archive", async () => {
+  const h = await setupReviewBoard();
+  await h.run("start_session", {
+    title: "author",
+    cwd: "wt",
+    objective_id,
+    task_id: "t1",
+    task: "Work",
+    review_session_id: h.reviewer.id,
+    review_mode: "report_challenge",
+  });
+  await vi.advanceTimersByTimeAsync(START_SPACING_MS);
+  const author = h.workers()[1];
+  await h.call(author, "finish_task", { summary: "Held candidate" });
+  const manage = (args: Record<string, unknown>) =>
+    h.run("manage_session", { session_id: author.id, ...args });
+  const message = { action: "message", message: "Follow-up" };
+  const archive = { action: "archive" };
+  const leadReports = () => h.lead.messages.filter((m) => m.from?.role === "worker");
+  const rejectWithoutReleasing = async (args: Record<string, unknown>, error: RegExp) => {
+    await expect(manage(args)).rejects.toThrow(error);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(author.reviewStatus?.state).toBe("active");
+    expect(leadReports()).toEqual([]);
+  };
+
+  await rejectWithoutReleasing(archive, /still working/);
+  await rejectWithoutReleasing({ ...message, review_session_id: author.id }, /different worker/);
+  await rejectWithoutReleasing({ ...message, inspect_report_id: "missing" }, /unavailable/);
+  await rejectWithoutReleasing({ action: "accept", report_id: "missing" }, /current report_id/);
+  h.host.dispatchAllowed = () => false;
+  await rejectWithoutReleasing({ ...message, objective_id }, /Deployment is sealing/);
+  h.host.dispatchAllowed = () => true;
+  const restore = vi.spyOn(h.host, "restoreWorkspace").mockReturnValue(false);
+  await rejectWithoutReleasing(message, /cannot be loaded/);
+  await rejectWithoutReleasing({ ...message, objective_id }, /cannot be loaded/);
+  restore.mockRestore();
+
+  h.endTurn(author);
+  const dialog = {
+    workspaceId: author.id,
+    agentId: author.resolveAgent()!.info.id,
+    processGeneration: 1,
+    requestId: "confirm-archive",
+    method: "confirm",
+    title: "Continue?",
+  };
+  h.session(author).emit("ui_dialog_request", dialog);
+  await rejectWithoutReleasing(message, /waiting for the user in a dialog/);
+  await rejectWithoutReleasing({ ...message, objective_id }, /waiting for the user in a dialog/);
+  await rejectWithoutReleasing(archive, /waiting for the user in a dialog/);
+  h.session(author).emit("ui_dialog_resolved", dialog);
+
+  expect(await manage(archive)).toBe('Archived "author".');
+  await vi.advanceTimersByTimeAsync(0);
+  expect(author.isArchived).toBe(true);
+  expect(leadReports().map((m) => m.content)).toEqual(["Held candidate"]);
+  expect(h.session(h.lead).sent.at(-1)).toContain("Lead intervened directly");
 });
 
 it("releases held report to Lead when reviewer turn fails without a verdict and reconciles held reports after restart", async () => {
@@ -434,7 +515,7 @@ it("recovers from a persisted proxy action missing its reviewer input instead of
   expect(h.session(h.lead).sent.at(-1)).toContain("Prior proxy inspect delivery did not persist");
 });
 
-it("cancels pending bindings when user messages the reviewer mid-rework or author sends report_progress pre-R1", async () => {
+it("keeps a rework binding on user input to the reviewer but cancels a binding on report_progress", async () => {
   const h = await setupReviewBoard();
   await h.run("start_session", {
     title: "author",
@@ -458,16 +539,17 @@ it("cancels pending bindings when user messages the reviewer mid-rework or autho
   // While author is working on R2, user sends a direct message to the REVIEWER.
   await h.reviewer.sendMessage("Hold on, let's change the review rubric.");
   await vi.advanceTimersByTimeAsync(0);
-  const revSentBefore = h.session(h.reviewer).sent.length;
-  await h.call(author, "finish_task", { summary: "R2 after reviewer intervention" });
+  h.endTurn(h.reviewer);
+  await h.call(author, "finish_task", { summary: "R2 after reviewer input" });
   h.endTurn(author);
   await vi.advanceTimersByTimeAsync(START_SPACING_MS);
-  expect(h.session(h.reviewer).sent.length).toBe(revSentBefore);
-  expect(h.lead.messages.some((m) => m.content === "R2 after reviewer intervention")).toBe(true);
+  expect(h.session(h.reviewer).sent.at(-1)).toContain("R2 after reviewer input");
+  expect(h.lead.messages.filter((m) => m.from?.role === "worker")).toEqual([]);
+  await h.call(h.reviewer, "finish_task", { summary: "Verified", verdict: "pass" });
+  h.endTurn(h.reviewer);
+  h.endTurn(h.lead);
 
   // Pre-R1 report_progress from author cancels the bound review loop before first finish_task.
-  h.endTurn(h.lead);
-  h.endTurn(h.reviewer);
   await h.run("manage_session", {
     action: "message",
     session_id: author.id,

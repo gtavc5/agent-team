@@ -6,12 +6,20 @@ const denied = new Map([
     "ask_question",
     "ask_question is disabled in YAAT; use mcp_pi-bridge_pi_ask_questions or ask in plain text and end your turn.",
   ],
-  ...["swarm", "run_workflow", "schedule"].map((name): [string, string] => [
-    name,
-    `${name} is disabled in YAAT.`,
-  ]),
+  ...["swarm", "schedule"].map((name): [string, string] => [name, `${name} is disabled in YAAT.`]),
 ]);
 const readOnly = new Set(["read_file", "search_web", "list_resources", "read_resource"]);
+
+function disabledByConfig(name: string): boolean {
+  const policy = process.env.YAAT_ACP_DISABLED_TOOLS;
+  if (policy === undefined) return name === "run_workflow";
+  try {
+    const disabled: unknown = JSON.parse(policy);
+    return !Array.isArray(disabled) || disabled.includes(name);
+  } catch {
+    return true;
+  }
+}
 
 function denialReason(): string | undefined {
   let name: unknown;
@@ -29,9 +37,8 @@ function denialReason(): string | undefined {
     if (!readOnly.has(name) && !name.startsWith("mcp_pi-bridge_")) {
       return "Tool is unavailable in read-only YAAT sessions.";
     }
-    return undefined;
   }
-  return denied.get(name);
+  return denied.get(name) ?? (disabledByConfig(name) ? `${name} is disabled in YAAT.` : undefined);
 }
 
 const reason = denialReason();

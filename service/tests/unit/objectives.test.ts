@@ -313,7 +313,7 @@ describe("the lead's objective tools", () => {
     const write = writeObjective({ objective_id: "a/x", title: "x", goal: "g", progress: "c" });
     // Enter the project lock and reach the Git lookup before deleting the project.
     await Promise.resolve();
-    manager.delete(project.id);
+    await manager.delete(project.id);
     await expect(write).rejects.toThrow(`No project ${project.id}`);
     await expect(
       writeObjective({ objective_id: "core/late", title: "late", goal: "g" }),

@@ -301,13 +301,7 @@ describe("runtime memory diagnostics", () => {
     const status = await control.request({ cmd: "status" });
     await control.request({
       cmd: "seal",
-      pid: status.pid,
       bootId: status.bootId,
-      releaseId: status.releaseId,
-      installedRepoDir: status.installedRepoDir,
-      baseDir: status.baseDir,
-      label: status.label,
-      port: status.port,
       deployId: "dep-1",
     });
     expect(control.sealed).toBe(true);

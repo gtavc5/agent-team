@@ -1,5 +1,5 @@
 import type { QuestionDialogs } from "./questions";
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import { createServer, type AddressInfo, type Socket } from "node:net";
 import type { PanelToolset } from "./panel-tools";
@@ -21,7 +21,6 @@ export interface PanelSessionRegistration {
 }
 
 type Route = PanelSessionRegistration & {
-  token: Buffer;
   version: number;
   abort: AbortController;
   bus: EventEmitter;
@@ -48,12 +47,10 @@ export class PanelBridge {
 
   registerSession(options: PanelSessionRegistration): string {
     if (this.closed) throw new Error("Cannot register panel generation");
-    const token = randomBytes(32);
-    const credential = token.toString("hex");
+    const credential = randomBytes(32).toString("hex");
     if (this.routes.has(credential)) throw new Error("Cannot register panel generation");
     this.routes.set(credential, {
       ...options,
-      token,
       version: 0,
       bus: new EventEmitter(),
       abort: new AbortController(),
@@ -161,12 +158,7 @@ export class PanelBridge {
             !/^[\da-f]{64}$/.test(op.token)
           )
             return deny();
-          const presented = Buffer.from(op.token, "hex");
-          // Scan every route without early exit so auth timing does not leak matching credentials.
-          let target: Route | undefined;
-          for (const candidate of this.routes.values()) {
-            if (timingSafeEqual(presented, candidate.token)) target = candidate;
-          }
+          const target = this.routes.get(op.token);
           if (!target) return deny();
           clearTimeout(deadline);
           route = target;

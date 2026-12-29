@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as http from "node:http";
@@ -155,8 +155,8 @@ describe("HTML preview grants", () => {
       singleFile: false,
       truncated: false,
     });
-    expect(g.expiresAt).toBeGreaterThanOrEqual(start + 300_000);
-    expect(g.expiresAt).toBeLessThanOrEqual(Date.now() + 300_000);
+    expect(g.expiresAt).toBeGreaterThanOrEqual(start + 3_600_000);
+    expect(g.expiresAt).toBeLessThanOrEqual(Date.now() + 3_600_000);
     const url = "/" + g.url;
     const base = url.slice(0, url.lastIndexOf("/") + 1);
     const doc = await request(url);
@@ -307,6 +307,27 @@ describe("HTML preview grants", () => {
     for (let i = 0; i < 3; i++) await grant(input);
     expect((await request("/" + first.url)).status).toBe(404);
     expect((await request("/" + second.url)).status).toBe(200);
+  });
+
+  it("renews a preview on successful asset GET and HEAD, but not on a missing asset", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const minute = 60_000;
+    try {
+      const preview = await grant(entry);
+      const asset = "/" + preview.url.replace("index.html", "style.css");
+      vi.advanceTimersByTime(50 * minute);
+      expect((await request(asset)).status).toBe(200);
+      vi.advanceTimersByTime(20 * minute);
+      expect((await request(asset, { method: "HEAD" })).status).toBe(200);
+      vi.advanceTimersByTime(50 * minute);
+      expect((await request(asset)).status).toBe(200);
+      vi.advanceTimersByTime(50 * minute);
+      expect((await request(asset.replace("style.css", "missing.css"))).status).toBe(404);
+      vi.advanceTimersByTime(10 * minute);
+      expect((await request(asset)).status).toBe(404);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("fails closed when a grant reaches its expiration time", async () => {

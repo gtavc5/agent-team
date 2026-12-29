@@ -78,7 +78,6 @@ export class ProjectManager {
       host: this.host,
       requireActive: (id) => this.requireActive(id),
       journal: (id) => this.reporting.journal(id),
-      awaitsUser: (w) => this.awaitsUser(w),
       onQueuedMessage: (w) => this.reporting.showAwaiting(w),
       onStopWorker: (w) => {
         this.reporting.dropQueuedFromLead(w);
@@ -456,7 +455,7 @@ export class ProjectManager {
   }
 
   private checkedMembers(id: string) {
-    this.requireActive(id);
+    this.store.require(id);
     const members = this.members(id);
     const lead = this.leadOf(id);
     if (
@@ -548,9 +547,22 @@ export class ProjectManager {
       this.clearLeadWork(w, true);
   }
 
-  delete(id: string): void {
+  delete(id: string): void | Promise<void> {
+    // A sealed project may still be releasing handles. Never reopen a worker
+    // while that teardown can still detach its listeners.
+    if (this.store.require(id).status === "sealed") {
+      return this.commitLock.run(id, async () => {
+        const { lead, workers } = this.checkedMembers(id);
+        await this.reopenMembers(workers, () => this.changeLinks(workers));
+        this.deleteLead(id, lead, workers);
+      });
+    }
     const { lead, workers } = this.checkedMembers(id);
     this.changeLinks(workers);
+    this.deleteLead(id, lead, workers);
+  }
+
+  private deleteLead(id: string, lead: Workspace, workers: Workspace[]): void {
     this.recovery.cancel(lead);
     this.host.removeWorkspace(lead.id);
     try {
@@ -616,6 +628,43 @@ export class ProjectManager {
     });
   }
 
+  unsealProject(id: string): Promise<void> {
+    return this.commitLock.run(id, async () => {
+      const project = this.store.require(id);
+      if (project.status === "active") return;
+      const { lead, workers } = this.checkedMembers(id);
+      const members = [lead, ...workers];
+      await this.reopenMembers(members, () =>
+        this.store.save({ ...project, status: "active", sealedAt: null, sealedReason: null }),
+      );
+      for (const w of members) {
+        this.refreshPanelTools(w);
+        this.host.workspaceChanged(w);
+      }
+      this.changed(id);
+    });
+  }
+
+  private async reopenMembers(members: Workspace[], commit: () => void): Promise<void> {
+    const children = members.flatMap((w) => [...(this.host.asidesOf?.(w.id) ?? [])]);
+    const rooms = [...members, ...children].filter((w) => w.sealed);
+    for (const w of rooms) this.requireHistory(w);
+    // Persist rooms first: on a crash the still-sealed project drives startup repair.
+    try {
+      for (const w of rooms) {
+        w.unseal();
+        this.host.saveWorkspaceNow(w);
+      }
+      commit();
+    } catch (error) {
+      // Keep the lock until every handle is released, even if the same disk
+      // failure also prevents saving the rollback. Report the original error.
+      await Promise.allSettled(rooms.map((w) => w.seal()));
+      throw error;
+    }
+    for (const child of children) this.host.workspaceChanged(child);
+  }
+
   // The user switches whether a worker session reports to the lead. One
   // that stops loses what the lead had queued for it.
   setReporting(workspaceId: string, reports: boolean): void {
@@ -623,6 +672,7 @@ export class ProjectManager {
     const link = w?.projectLink;
     if (!w || link?.role !== "worker")
       throw new Error("Only a project's sessions report to its lead");
+    this.requireActive(link.projectId);
     const { workers } = this.checkedMembers(link.projectId);
     if (!workers.includes(w)) throw new Error("Session no longer belongs to this project");
     if (!reports === (link.unreported === true)) return;
@@ -773,8 +823,8 @@ export class ProjectManager {
     this.reporting.workerIdle(w);
   }
 
-  userIntervention(w: Workspace, reason: "user_message" | "user_stop"): void {
-    void this.reporting.cancelReviewLoops(w, reason);
+  userStopped(w: Workspace): void {
+    void this.reporting.cancelReviewLoops(w, "user_stop");
   }
 
   showAwaiting(w: Workspace, live = false): void {

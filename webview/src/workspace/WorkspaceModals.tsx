@@ -122,7 +122,7 @@ export function WorkspaceModals(props: WorkspaceModalsProps) {
       {base?.kind === "sealProject" && (
         <ConfirmDialog
           title="Seal project"
-          body="Sealing stops its sessions and makes its history, board and notes permanently read-only."
+          body="Sealing stops its sessions and makes its history, board and notes read-only until you unseal the project."
           confirmLabel="Seal project"
           danger
           onConfirm={() => actions.sealProject(base.projectId)}

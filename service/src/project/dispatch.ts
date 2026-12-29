@@ -64,7 +64,6 @@ export interface ProjectDispatchDeps {
   journal(id: string): ReportJournalStore;
   host: ProjectHost;
   requireActive(id: string): Project;
-  awaitsUser(w: Workspace): boolean;
   onQueuedMessage(w: Workspace): void;
   onStopWorker(w: Workspace): void;
   onLeadIntervention?(projectId: string, sessionId: string): void;
@@ -245,10 +244,25 @@ export class ProjectDispatch {
     prompt: string,
     assignment?: Assignment,
   ): "sent" | "queued" | "steered" {
+    this.prepareDelivery(target);
+    return this.deliverPrepared(target, text, from, prompt, assignment);
+  }
+
+  private prepareDelivery(target: Workspace): void {
     this.assertDispatchAllowed();
-    if (target.agents.size === 0) throw new Error(`"${target.name}" has no agent`);
+    if (!target.resolveAgent()) throw new Error(`"${target.name}" has no agent`);
+    target.assertWritable();
     if (!this.deps.host.restoreWorkspace(target))
       throw new Error(`"${target.name}" cannot be loaded`);
+  }
+
+  private deliverPrepared(
+    target: Workspace,
+    text: string,
+    from: MessageOrigin,
+    prompt: string,
+    assignment?: Assignment,
+  ) {
     const outcome = target.deliver(text, from, prompt, assignment);
     this.deps.host.persistWorkspace(target);
     return outcome;
@@ -263,7 +277,7 @@ export class ProjectDispatch {
   ) {
     const delay = this.spaceStart(target);
     const lead = projectLead(this.deps.host, this.deps.store.get(projectId));
-    const outcome = this.deliver(
+    const outcome = this.deliverPrepared(
       target,
       text,
       { workspaceId: lead?.id ?? "", name: "lead", role: "lead" },
@@ -507,7 +521,7 @@ export class ProjectDispatch {
     w: Workspace,
     action: WorkAction,
     text?: string,
-    extra?: { reviewRoute?: ReviewRouteContext; reviewRound?: number },
+    extra?: { reviewRoute?: ReviewRouteContext; reviewRound?: number; leadIntervention?: boolean },
   ) {
     const { inputId, objectiveId, taskIds, issueIds, reportId } = action;
     if (inputId) {
@@ -544,6 +558,9 @@ export class ProjectDispatch {
     const prompt = assignment
       ? this.context.prompt(w, w.resolveAgent()!.info.id, assignment, text!)
       : undefined;
+    if (assignment) this.prepareDelivery(w);
+    // Cancel only after validation, but before a new review binding is delivered.
+    if (extra?.leadIntervention) this.deps.onLeadIntervention?.(id, w.id);
     journal.saveAction(action);
     let delay = 0;
     if (assignment) {
@@ -754,8 +771,8 @@ export class ProjectDispatch {
     const w = this.managed(id, sid);
     const saved = this.retry(id, callId, args.action, sid);
     if (saved) return saved;
-    this.deps.onLeadIntervention?.(id, sid);
-    const lead = projectLead(this.deps.host, this.deps.store.get(id))!;
+    const lead = projectLead(this.deps.host, this.deps.store.get(id));
+    if (!lead) throw new Error("Project lead unavailable");
     if (args.action === "message" && !w.messagesLoaded && !this.deps.host.loadWorkspace(w))
       throw new Error("Worker history unavailable");
     if (
@@ -783,16 +800,17 @@ export class ProjectDispatch {
       inputId: args.action === "accept" ? undefined : randomUUID(),
       state: "pending",
     };
-    const { warning } = this.dispatchWork(id, w, action, args.message);
+    const { warning } = this.dispatchWork(id, w, action, args.message, { leadIntervention: true });
     return `Recorded ${action.action} for ${sid} ${action.reportId ?? ""} (${describeWork(action)}).${warning}${action.inputId ? " " + WORKER_REPORT_NOTICE : ""}`;
   }
 
   messageSession(projectId: string, sessionId: string, text: string): string {
     this.assertDispatchAllowed();
     const w = this.managed(projectId, sessionId);
-    this.deps.onLeadIntervention?.(projectId, sessionId);
     // A real dialog blocks new messages; the inferred “Your turn” badge does not.
     if (w.hasPendingDialogs) throw new Error(`"${w.name}" is waiting for the user in a dialog`);
+    this.prepareDelivery(w);
+    this.deps.onLeadIntervention?.(projectId, sessionId);
     const { delay, outcome } = this.deliverFromLead(projectId, w, text);
     // A queued follow-up clears “Your turn” before the agent starts its next turn.
     if (outcome === "queued") this.deps.onQueuedMessage(w);
@@ -820,12 +838,15 @@ export class ProjectDispatch {
   archiveSession(projectId: string, sessionId: string): string {
     const w = this.managed(projectId, sessionId);
     if (w.isArchived) return `"${w.name}" is already archived.`;
-    if (this.deps.awaitsUser(w))
-      throw new Error(`"${w.name}" is waiting for the user. Leave it open.`);
-    this.deps.onLeadIntervention?.(projectId, sessionId);
-    if (!this.deps.host.archiveWorkspace(w)) {
+    if (
+      w.hasPendingDialogs ||
+      [...(this.deps.host.asidesOf?.(w.id) ?? [])].some((aside) => aside.hasPendingDialogs)
+    )
+      throw new Error(`"${w.name}" is waiting for the user in a dialog. Leave it open.`);
+    if (!this.deps.host.archiveWorkspace(w, "lead")) {
       throw new Error(`"${w.name}" is still working or has queued messages; stop it first`);
     }
+    this.deps.onLeadIntervention?.(projectId, sessionId);
     return `Archived "${w.name}".`;
   }
 

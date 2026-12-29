@@ -6,7 +6,7 @@ import { boardProject, renderBoard, issue, issueModule } from "../helpers/board"
 import { button, cleanupSocketApp, mountSocketApp, socketReceiver } from "../helpers/appBrowserKit";
 import { initFrame } from "../fakeSocket";
 import type { WorkActivity } from "../../../shared/workspace-types";
-import { objective, workspace, agent } from "../helpers/fixtures";
+import { objective, workspace, agent, project } from "../helpers/fixtures";
 
 afterEach(cleanup);
 
@@ -21,6 +21,46 @@ it("keeps the phone search field focused when clearing a restored query", async 
   await expect.element(search).toHaveValue("codec");
   await search.fill("");
   await expect.element(search).toHaveFocus();
+});
+
+it("offers unseal and confirmed project deletion from a sealed Board without exposing other edits", async () => {
+  await page.viewport(1280, 800);
+  const lead = workspace("lead", {
+    agents: [agent("l")],
+    projectLink: { projectId: "p1", role: "lead" },
+  });
+  const sealed = project("p1", { name: "History", status: "sealed" });
+  const { sock } = mountSocketApp(lead.id, initFrame([lead], { projects: [sealed] }));
+  try {
+    await button(/^Objectives of/).click();
+    const board = page.getByRole("dialog", { name: "History objectives" });
+    await expect.element(board.getByText("Sealed (read-only)")).toBeVisible();
+    expect(button("History", board).elements()).toHaveLength(0);
+    const actions = button("Project actions", board);
+    await actions.click();
+    const menu = board.getByRole("group", { name: "Project actions" });
+    await expect.element(button("Unseal project", menu)).toBeVisible();
+    expect(
+      menu
+        .getByRole("button")
+        .elements()
+        .map((entry) => entry.textContent),
+    ).toEqual(["Unseal project", "Delete project"]);
+
+    await button("Unseal project", menu).click();
+    expect(sock.frames("unseal_project")).toEqual([{ type: "unseal_project", projectId: "p1" }]);
+    await expect.element(board.getByText("Sealed (read-only)")).toBeVisible();
+
+    await actions.click();
+    await button("Delete project", menu).click();
+    const confirmation = page.getByRole("dialog", { name: "Delete project History" });
+    await expect.element(confirmation).toBeVisible();
+    expect(sock.frames("delete_project")).toEqual([]);
+    await button("Delete project", confirmation).click();
+    expect(sock.frames("delete_project")).toEqual([{ type: "delete_project", projectId: "p1" }]);
+  } finally {
+    cleanupSocketApp();
+  }
 });
 
 it("opens original Board receipts, updates verdicts and loads issue activity only on expansion", async () => {

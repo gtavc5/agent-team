@@ -110,6 +110,8 @@ git pull --ff-only && ./scripts/yaat-service.sh deploy-deferred --when-idle --ti
 
 `deploy-status` prints plain-language `Waiting on:` items (active sessions, timers, probes) while waiting. Add `--json` for structured machine fields (`blockers`, `blockingWorkspaces`, `blockerDetails`).
 
+If the deploy log says `seal error: Target identity mismatch` after an upgrade or rollback, check that the running instance and checkout are the intended ones. Older servers require a longer seal request. To upgrade one, let active work finish and use the immediate deployment below from an external terminal.
+
 ### Immediate force deployment & rollback
 
 From an **external terminal** only:

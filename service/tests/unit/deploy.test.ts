@@ -1,16 +1,40 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { expect, it } from "vitest";
+import { expect, it, onTestFinished } from "vitest";
+import { DeployControl } from "../../src/server/deploy-control";
 import { yaatLayout } from "../../src/storage/layout";
-import { pruneReleases, readPointer, runDeploy } from "../../../scripts/ops/deploy.ts";
+import {
+  controlRequest,
+  pruneReleases,
+  readPointer,
+  runDeploy,
+} from "../../../scripts/ops/deploy.ts";
 import { seedFile } from "./helpers/fs-test";
 import { testDirectory } from "./helpers/temp-directory";
 
 function releases() {
-  const repo = fs.realpathSync(testDirectory("yaat-deploy-"));
+  const repo = fs.realpathSync(testDirectory("yd-"));
   const root = path.join(repo, ".yaat", "releases");
   fs.mkdirSync(root, { recursive: true, mode: 0o700 });
   return { repo, root };
+}
+
+function testUnit(repo: string) {
+  return {
+    os: process.platform === "darwin" ? "Darwin" : "Linux",
+    repo,
+    instance: yaatLayout(path.join(repo, "base")),
+    label: "com.yaat.test",
+    uid: "17",
+    port: "19991",
+    host: "127.0.0.1",
+    unitDir: repo,
+    plistDir: repo,
+    systemctl: "systemctl",
+    systemdRun: "systemd-run",
+    launchctl: "launchctl",
+    dryRun: false,
+  } as const;
 }
 
 it.skipIf(process.platform === "win32")(
@@ -56,6 +80,61 @@ function seedRelease(target: string) {
 }
 
 it.skipIf(process.platform === "win32")(
+  "sends minimal seal and unseal requests over the deploy socket when deferred cutover is cancelled",
+  async () => {
+    const { root, repo } = releases();
+    const unit = testUnit(repo);
+    const releaseId = "gen-current";
+    const deployId = "next";
+    await seedRelease(path.join(root, releaseId));
+    fs.symlinkSync(releaseId, path.join(root, "current"));
+    const control = new DeployControl(
+      {
+        installedRepoDir: repo,
+        releaseId,
+        baseDir: unit.instance.root,
+        label: unit.label,
+        port: Number(unit.port),
+      },
+      () => ({}),
+      () => {
+        seedFile(path.join(root, "cancel"), `${deployId}\n`);
+        return Promise.resolve();
+      },
+      () => {},
+    );
+    onTestFinished(() => control.close());
+    await control.listen();
+    const { bootId } = control.status();
+    const requests: unknown[] = [];
+
+    const result = await runDeploy(
+      unit,
+      { id: deployId, mode: "deferred" },
+      {
+        stage: seedRelease,
+        restart: () => Promise.reject(new Error("Cancelled deploy must not restart")),
+        listProcesses: () => Promise.resolve(""),
+        request: (base, msg, timeout) => {
+          requests.push(msg);
+          return controlRequest(base, msg, timeout);
+        },
+      },
+    );
+
+    expect(result.phase).toBe("cancelled");
+    expect(requests).toEqual([
+      { cmd: "status" },
+      { cmd: "status" },
+      { cmd: "seal", bootId, deployId },
+      { cmd: "unseal", bootId, deployId },
+    ]);
+    expect(control.sealed).toBe(false);
+    expect(readPointer(root, "current")).toBe(releaseId);
+  },
+);
+
+it.skipIf(process.platform === "win32")(
   "retains the verified prior generation rather than the crashed candidate after recovery",
   async () => {
     const { root, repo } = releases();
@@ -73,21 +152,7 @@ it.skipIf(process.platform === "win32")(
         prior: "gen-v1",
       }),
     );
-    const unit = {
-      os: process.platform === "darwin" ? "Darwin" : "Linux",
-      repo,
-      instance: yaatLayout(path.join(repo, "base")),
-      label: "com.yaat.test",
-      uid: "17",
-      port: "19991",
-      host: "127.0.0.1",
-      unitDir: repo,
-      plistDir: repo,
-      systemctl: "systemctl",
-      systemdRun: "systemd-run",
-      launchctl: "launchctl",
-      dryRun: false,
-    } as const;
+    const unit = testUnit(repo);
     const deps = {
       stage: seedRelease,
       restart: () => Promise.resolve(),

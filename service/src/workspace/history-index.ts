@@ -1,4 +1,4 @@
-import { reportText, type WorkProbe } from "./work-source";
+import { reportRange, type WorkProbe } from "./work-source";
 import type { WorkLink } from "../../../shared/workspace-types";
 import { zstdDecompressSync } from "node:zlib";
 import { compressText, decodeMessageBody } from "./history-db";
@@ -1385,7 +1385,7 @@ export class HistoryIndex {
         }
         if (m.id !== messageId || m.kind !== "user") return "unavailable";
         if (receipt) {
-          if (reportText(m, leadId, workerId, receipt) === undefined) return "unavailable";
+          if (!reportRange(m, leadId, workerId, receipt)) return "unavailable";
         } else if (
           m.assignment?.assignmentId !== messageId ||
           m.from?.role !== "lead" ||

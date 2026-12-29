@@ -310,7 +310,7 @@ export async function localChanges(dir: string): Promise<LocalChanges> {
 // A path in the repository as the list gave it: relative, never out of it.
 function checkPath(p: string): string {
   const n = path.posix.normalize(p.split(path.sep).join("/"));
-  if (!p || path.isAbsolute(p) || n.startsWith("../") || n === ".." || p.startsWith("-")) {
+  if (!p || path.isAbsolute(p) || n.startsWith("../") || n === "..") {
     throw new Error(`Not a path in the repository: ${p}`);
   }
   return n;
@@ -324,14 +324,15 @@ export async function fileDiff(
 ): Promise<FileDiff> {
   if (scope !== "branch" && scope !== "staged" && scope !== "unstaged" && scope !== "untracked")
     throw new Error("Invalid diff scope");
-  if (scope === "branch" && !/^([0-9a-f]{7,40}|HEAD)$/.test(against))
+  if (scope === "branch" && !/^([0-9a-fA-F]{7,64}|HEAD)$/.test(against))
     throw new Error(`Not a commit: ${against}`);
   const top = (await git(dir, ["rev-parse", "--show-toplevel"]))?.trim();
   if (!top) throw new NotARepository(dir);
   const p = checkPath(file.path);
+  // No-index treats a bare `-` as stdin even after `--`.
   const out =
     scope === "untracked" || (scope === "branch" && file.untracked)
-      ? await git(top, ["diff", "--no-index", "--no-color", "--", "/dev/null", p], [1])
+      ? await git(top, ["diff", "--no-index", "--no-color", "--", "/dev/null", `./${p}`], [1])
       : await git(top, [
           "--literal-pathspecs",
           "diff",

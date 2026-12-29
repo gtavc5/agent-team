@@ -198,7 +198,7 @@ export class Workspace {
   // Timestamp of the newest message; maintained so it survives unloading.
   lastActivityAt: number;
   archivedAt: number | null = null;
-  // Persisted permanent seal copied from the owning project so hot-path checks
+  // Persisted seal copied from the owning project so hot-path checks
   // never reach upward into ProjectManager. Separate from `disposed`.
   sealed = false;
   projectLink?: ProjectLink;
@@ -1739,10 +1739,7 @@ export class Workspace {
         clientRequestId: intentId,
       },
       conversational,
-      () => {
-        if (conversational) this.emit({ type: "user_input", workspace: this });
-        onAccepted?.(conversational);
-      },
+      () => onAccepted?.(conversational),
     );
   }
 
@@ -1876,6 +1873,10 @@ export class Workspace {
     if (msg.from) return { name: originLabel(msg.from), avatar: "◆" };
     if (sourceSession && msg.agentId !== null) return { name: sourceSession, avatar: "◆" };
     return { name: "User", avatar: "👤" };
+  }
+
+  assertWritable(): void {
+    this.dispatcher.assertWritable();
   }
 
   deliver(
@@ -2012,6 +2013,19 @@ export class Workspace {
       }),
     );
     this.cb?.onSaveNow?.();
+  }
+
+  unseal(): void {
+    if (!this.sealed) return;
+    const host = this.hostRegistry.get(this.hostId);
+    if (!host?.connected) throw new Error(`Host not connected: ${this.hostId}`);
+    // Seal destroyed the registered handles and listeners, not the conversation.
+    for (const [id, entry] of this.agents) {
+      entry.session = host.restoreSession(id, entry.session.getState());
+      entry.handler = this.attachSession(id, entry.session);
+    }
+    // The dispatcher reads these flags through isDisposed on every admission.
+    this.sealed = this.disposed = false;
   }
 
   // Restored handles still supply metadata. Release them without loading or rewriting history.

@@ -746,20 +746,27 @@ describe("ProjectManager", () => {
     expect(manager.finalReportState(lead, ["progress"])).toBe("none");
   });
 
-  it("writes the objective's context with the finished report, and sends nothing when it is refused", async () => {
-    const { worker, lead, call, objectives, session } = await setupTaskWorkerProject(moduleTask);
-    const { finish } = workerCommands(call, lead, worker);
-    session(lead).isRunning = true;
-    await expect(finish("done", "x".repeat(1001))).rejects.toThrow(
-      "The context is 1001 characters",
-    );
-    expect(lead.messages.some((m) => m.from?.role === "worker")).toBe(false);
-    expect(objectives()[0].tasks[0].state).toBe("doing");
-    await finish("done", "Modules scan; docs left.");
-    expect(objectives()[0]).toMatchObject({ context: "Modules scan; docs left." });
-    expect(objectives()[0].tasks[0].state).toBe("review");
-    expect(objectives()[0].contextWritten).toBeGreaterThan(0);
-  });
+  it.each(["Modules scan; docs left.", "x".repeat(1001)])(
+    "delivers the finished report and writes only fitting board context (case %#)",
+    async (progress) => {
+      const { worker, lead, call, objectives, session } = await setupTaskWorkerProject(moduleTask);
+      const { finish } = workerCommands(call, lead, worker);
+      session(lead).isRunning = true;
+      const before = objectives()[0].context;
+      const ack = await finish("done", progress);
+      expect(lead.messages.filter((m) => m.from?.role === "worker").map((m) => m.content)).toEqual([
+        "done",
+      ]);
+      expect(objectives()[0].tasks[0].state).toBe("review");
+      if (progress.length > 1000) {
+        expect(ack).toContain("The context is 1001 characters");
+        expect(objectives()[0].context).toBe(before);
+      } else {
+        expect(objectives()[0].context).toBe(progress);
+        expect(objectives()[0].contextWritten).toBeGreaterThan(0);
+      }
+    },
+  );
 
   it("lets a worker keep the board: its new objective and the task it takes up name it", async () => {
     const { lead, call, workers, objectives } = setupLeadProject("clice");
@@ -1236,10 +1243,11 @@ describe("a worker that goes idle without reporting", () => {
     session(w).emit("event", {
       kind: "tool_result",
       toolUseId: "f1",
-      content: "The context is 1200 characters, over the 1000 the board takes.",
+      content:
+        "Select one outstanding assignment with assignment_id and a valid subset: none delivered",
       isError: true,
     });
-    session(w).emit("event", { kind: "text_delta", content: "Shall I shorten it?" });
+    session(w).emit("event", { kind: "text_delta", content: "Which task should I report?" });
     endSessionTurn(session(w));
     expect(awaitsUser(w)).toBe(true);
   });

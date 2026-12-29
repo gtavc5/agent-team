@@ -407,25 +407,24 @@ export class WorkspaceHub {
     return workspace;
   }
 
-  deleteProject(projectId: string): void {
+  async deleteProject(projectId: string): Promise<void> {
     // Project deletion detaches the workers rather than removing their workspaces.
     // Capture them before their links disappear, but only stop jobs after success.
     const workers = [...this.deps.registry.roots()].filter(
       (w) => w.projectLink?.projectId === projectId && w.projectLink.role === "worker",
     );
-    this.deps.projects().delete(projectId);
+    await this.deps.projects().delete(projectId);
     for (const worker of workers) void this.closeTerminal(worker, false);
   }
 
   // Deleting a project's lead deletes the project; a worker leaves its
   // objectives.
-  deleteWorkspace(workspaceId: string): void {
+  deleteWorkspace(workspaceId: string): void | Promise<void> {
     const ws = this.deps.registry.root(workspaceId);
     if (!ws) return;
     const link = ws.projectLink;
     if (link?.role === "lead" && this.deps.projects().get(link.projectId)) {
-      this.deleteProject(link.projectId);
-      return;
+      return this.deleteProject(link.projectId);
     }
     if (ws.sealed) throw new Error("Project is sealed");
     void this.deps.projects().forget(ws);
@@ -771,10 +770,10 @@ export class WorkspaceHub {
       .catch((error) => console.error("[workspace] terminal cleanup failed", error));
   }
 
-  archive(ws: Workspace): void {
+  archive(ws: Workspace, by: "user" | "lead" = "user"): void {
     this.deps.asideHub?.().archiveChildrenOf(ws.id);
     this.deps.schedules.invalidate(ws.id);
-    const archivedAt = this.deps.residency.archive(ws);
+    const archivedAt = this.deps.residency.archive(ws, by);
     void this.closeTerminal(ws, true);
     this.deps.wsHub.broadcastUI({ type: "workspace_archived", workspaceId: ws.id, archivedAt });
     this.deps.onWorkspaceArchived?.(ws.id);
@@ -946,9 +945,9 @@ export class WorkspaceHub {
       removeWorkspace: (id) => this.removeWorkspace(id),
       isFamilyIdle: (w) => this.deps.registry.familyIdle(w),
       hasPendingSchedules: (w) => this.deps.schedules.hasPending(w.id),
-      archiveWorkspace: (w) => {
+      archiveWorkspace: (w, by) => {
         if (!this.deps.registry.familyIdle(w)) return false;
-        if (!w.isArchived) this.archive(w);
+        if (!w.isArchived) this.archive(w, by);
         return true;
       },
       restoreWorkspace: (w) => this.unarchiveWorkspace(w),
@@ -1102,12 +1101,7 @@ export class WorkspaceHub {
       case "lead_stop":
         if (!event.workspace.aside) {
           this.deps.projects().recovery.stop(event.workspace, event.agentId);
-          this.deps.projects().userIntervention(event.workspace, "user_stop");
-        }
-        return;
-      case "user_input":
-        if (!event.workspace.aside) {
-          this.deps.projects().userIntervention(event.workspace, "user_message");
+          this.deps.projects().userStopped(event.workspace);
         }
         return;
     }

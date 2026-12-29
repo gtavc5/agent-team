@@ -46,6 +46,7 @@ export const BoardPage = memo(function BoardPage({
   onRename,
   onArchive,
   onSeal,
+  onUnseal,
   onDelete,
 }: {
   project: Project;
@@ -60,6 +61,7 @@ export const BoardPage = memo(function BoardPage({
   // File the project away (true) or bring it back (false).
   onArchive?: (archived: boolean) => void;
   onSeal?: () => void;
+  onUnseal?: () => void;
   onDelete: () => void;
 }) {
   const [mode, setMode] = useState<"objectives" | "issues" | "notes">("objectives");
@@ -365,14 +367,13 @@ export const BoardPage = memo(function BoardPage({
               </span>
             )}
             <div className="bp-head-actions">
-              {!sealed && (
-                <ProjectActionsMenu
-                  archived={Boolean(project.archivedAt)}
-                  onArchive={onArchive}
-                  onSeal={onSeal}
-                  onDelete={onDelete}
-                />
-              )}
+              <ProjectActionsMenu
+                archived={Boolean(project.archivedAt)}
+                onArchive={sealed ? undefined : onArchive}
+                onSeal={sealed ? undefined : onSeal}
+                onUnseal={sealed ? onUnseal : undefined}
+                onDelete={onDelete}
+              />
               {canBoxCapture && (
                 <button
                   type="button"
@@ -490,11 +491,13 @@ function ProjectActionsMenu({
   archived,
   onArchive,
   onSeal,
+  onUnseal,
   onDelete,
 }: {
   archived: boolean;
   onArchive?: (archived: boolean) => void;
   onSeal?: () => void;
+  onUnseal?: () => void;
   onDelete: () => void;
 }) {
   const id = useId();
@@ -559,6 +562,12 @@ function ProjectActionsMenu({
           <button type="button" className="bp-action-seal" onClick={() => choose(onSeal)}>
             <Icon name="alert" />
             <span>Seal project</span>
+          </button>
+        )}
+        {onUnseal && (
+          <button type="button" onClick={() => choose(onUnseal)}>
+            <Icon name="undo" />
+            <span>Unseal project</span>
           </button>
         )}
         <button type="button" className="bp-action-delete" onClick={() => choose(onDelete)}>

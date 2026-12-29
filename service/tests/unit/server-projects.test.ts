@@ -754,10 +754,101 @@ describe("server project boundaries", () => {
 
     const scratch = path.join(base, "scratch", id);
     expect(fs.existsSync(scratch)).toBe(true);
+    send({ type: "seal_project", projectId });
+    await waitForFrame(
+      "project_updated",
+      "seal",
+      (f) => (f.project as Project).status === "sealed",
+    );
     send({ type: "delete_project", projectId });
     await waitForFrame("project_deleted", "project deletion");
     expect(fs.existsSync(scratch)).toBe(false);
     expect(fs.existsSync(path.join(root, ".git"))).toBe(true);
+  });
+
+  it("preserves the original unseal failure when rollback also fails and allows a retry", async () => {
+    const { server } = await startSeeded();
+    const projects = server["projects"];
+    await projects.sealProject("proj-1");
+    const flush = vi
+      .spyOn(server["residency"], "flush")
+      .mockImplementationOnce(() => {
+        throw new Error("unseal write failed");
+      })
+      .mockImplementation(() => {
+        throw new Error("rollback write failed");
+      });
+    try {
+      await expect(projects.unsealProject("proj-1")).rejects.toThrow("unseal write failed");
+      expect(server["registry"].all().every((w) => w.sealed)).toBe(true);
+    } finally {
+      flush.mockRestore();
+    }
+    await projects.unsealProject("proj-1");
+    expect(projects.get("proj-1")?.status).toBe("active");
+  });
+
+  it("reopens a sealed family after restart and releases workers when its sealed lead is deleted", async () => {
+    const { base, start } = seed();
+    const worker = readState(base, "ws-live");
+    saveWorkspace(base, {
+      ...worker,
+      id: "ws-child",
+      projectLink: undefined,
+      agents: [agent("a-child", "Advisor", worker.cwd)],
+      aside: {
+        parentWorkspaceId: worker.id,
+        anchorMessageId: "anchor",
+        anchor: { messageId: "anchor", author: "User", content: "note" },
+        advisors: { "a-child": { agentId: "a-child" } },
+      },
+    });
+    saveIndex(base, ["ws-lead", "ws-w", worker.id, "ws-child"]);
+    const first = await start();
+    first.server["registry"].root(worker.id)!.postSystemMessage("before seal");
+    const projectId = "proj-1";
+    const projects = first.server["projects"];
+    await projects.sealProject(projectId);
+    await projects.unsealProject(projectId);
+    expect(sessionsByAgent.get("a-live")?.panelTools?.tools.map((t) => t.name)).toContain(
+      "finish_task",
+    );
+    expect(sessionsByAgent.get("a-child")?.getState().config.readOnly).toBe(true);
+    await projects.sealProject(projectId, "done");
+    await first.stop();
+    const { server, send, waitForFrame, prompt, frames } = await start();
+    const live = server["registry"].root(worker.id)!;
+    expect(live.messagesLoaded).toBe(false);
+    expect(server["registry"].aside("ws-child")?.sealed).toBe(true);
+    send({ type: "unseal_project", projectId });
+    await waitForFrame(
+      "project_updated",
+      "unseal",
+      (f) => (f.project as Project).status === "active",
+    );
+    expect(server["projects"].get(projectId)).toMatchObject({ sealedAt: null, sealedReason: null });
+    expect(live.messages.map((m) => m.content)).toContain("before seal");
+    for (const id of ["ws-lead", "ws-w", worker.id, "ws-child"]) {
+      expect(server["registry"].any(id)?.sealed).toBe(false);
+      expect(workspaceUpdates(frames, id).length).toBeGreaterThan(0);
+    }
+    prompt("ws-lead", "reopened");
+    await waitForLaunch(1, "unsealed lead");
+    expect(launches[0].sent[0]).toContain("reopened");
+    await server["projects"].sealProject(projectId);
+    send({ type: "delete_workspace", workspaceId: "ws-lead" });
+    await waitForFrame("project_deleted", "sealed lead deletion");
+    expect(live.projectLink).toBeUndefined();
+    expect(sessionsByAgent.get("a-live")!.panelTools!.tools.map((t) => t.name)).not.toContain(
+      "finish_task",
+    );
+    expect(server["registry"].aside("ws-child")?.sealed).toBe(false);
+    prompt(worker.id, "standalone");
+    await waitForLaunch(2, "detached worker");
+    expect(launches[1].sent[0]).toContain("standalone");
+    const saved = [...readWorkspaceMetadata(base)];
+    expect(saved.map((w) => w.id).sort()).toEqual(["ws-child", "ws-live", "ws-w"]);
+    expect(saved.every((w) => !w.sealed && !w.projectLink)).toBe(true);
   });
 
   it("closes the detached worker shell but keeps its working directory on project deletion", async () => {
@@ -839,7 +930,7 @@ describe("server project boundaries", () => {
     expect(
       Object.fromEntries(Object.entries(status.blockers).filter(([, count]) => count)),
     ).toEqual({});
-    expect(await rpc({ ...status, cmd: "seal", deployId: "job" })).toMatchObject({
+    expect(await rpc({ cmd: "seal", bootId: status.bootId, deployId: "job" })).toMatchObject({
       sealed: true,
       commitReady: true,
       blockers: { projectTimers: 0 },
@@ -1468,12 +1559,13 @@ it("keeps pending questions, user review and Lead review independent live and af
     new AbortController().signal,
   );
   await check(true, true, true);
+  await expect(act("archive")).rejects.toThrow(/waiting for the user in a dialog/);
   dialogs.stop();
   await answer;
   await check(false, true, true);
   await act("accept");
   await check(false, true, false);
-  await expect(act("archive")).rejects.toThrow(/waiting for the user/);
+  await expect(act("archive")).resolves.toContain("Archived");
 });
 
 it("refreshes board work for a silent verdict and serves the same verified receipt after reconnect", async () => {

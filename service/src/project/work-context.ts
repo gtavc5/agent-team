@@ -1,5 +1,4 @@
-import { reportText } from "../workspace/work-source";
-import { createHash } from "node:crypto";
+import { reportRange } from "../workspace/work-source";
 import { isContextClearedMessage, type Assignment } from "../workspace/types";
 import type { Workspace } from "../workspace/workspace";
 import type { ProjectBoard } from "./board";
@@ -24,10 +23,6 @@ function bounded(text: string, limit: number) {
   return text.length <= limit ? text : text.slice(0, endOf(text, limit)) + " …[truncated]";
 }
 
-function digest(text: string) {
-  return createHash("sha256").update(text).digest("hex");
-}
-
 function baseline(w: Workspace, agentId: string, inputId: string) {
   const agent = w.agents.get(agentId);
   if (!agent || agent.codexHandoff || agent.session.isCompacting) return;
@@ -48,7 +43,7 @@ function baseline(w: Workspace, agentId: string, inputId: string) {
 }
 
 // Inputs grant access to individual receipts, never to a worker's transcript.
-// Both admission and later pages resolve against canonical history.
+// Both admission and later pages resolve against the project journal.
 export class WorkContext {
   constructor(
     private readonly deps: {
@@ -89,14 +84,10 @@ export class WorkContext {
       link.unreported
     )
       throw unavailable;
-    if (
-      (report.leadDelivery.state === "held_for_review" || report.reviewRoute?.resolvedInternally) &&
-      typeof report.payload.text === "string" &&
-      digest(report.payload.text) === report.source.digest
-    ) {
-      return { report, text: report.payload.text };
-    }
-    if (!host.loadWorkspace(lead)) throw unavailable;
+    const { text } = report.payload;
+    if (typeof text === "string") return { report, text };
+    // Older compactions discarded the body once the Lead received it.
+    if (text !== undefined || !host.loadWorkspace(lead)) throw unavailable;
     const batch = report.source.batchMessageId;
     const rows = lead.messages.filter((m) => m.id === (batch ?? report.leadMessageId));
     const [row] = rows;
@@ -108,13 +99,9 @@ export class WorkContext {
       (row.status !== "done" && !(row.status === "queued" && pairedReceipt))
     )
       throw unavailable;
-    const text = reportText(row, lead.id, author.id, {
-      reportId,
-      digest: report.source.digest,
-      batch: !!batch,
-    });
-    if (text === undefined) throw unavailable;
-    return { report, text };
+    const range = reportRange(row, lead.id, author.id, { reportId, batch: !!batch });
+    if (!range) throw unavailable;
+    return { report, text: row.content.slice(range.start, range.end) };
   }
 
   page(worker: Workspace, reportId: string, offset: number) {
@@ -233,8 +220,8 @@ export class WorkContext {
     const field = (name: string, value: string, limit: number) => {
       if (!value) return;
       const line = name + ": " + bounded(value, limit);
-      fields[name] = digest(line);
-      if (previous?.[name] !== fields[name]) changes.push(line);
+      fields[name] = line;
+      if (previous?.[name] !== line) changes.push(line);
     };
     const inspect = a.inspectReportId && this.resolve(id, a.inspectReportId);
     const reviewed = a.reviewedReportId && this.resolve(id, a.reviewedReportId);

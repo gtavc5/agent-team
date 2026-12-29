@@ -1,11 +1,14 @@
-import { fireEvent, render } from "@testing-library/react";
+import { act, fireEvent, render } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { HtmlPreview } from "../src/media/HtmlPreview";
 import { RawTextPanel } from "../src/panels/RawTextPanel";
 import { bindPreview, listenToPreviews } from "../src/media/previewSelection";
 import { buildExcerpt } from "../src/ui/planSource";
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
 
 it("accepts only bounded actions on the port bound to the expected opaque frame and token", async () => {
   const { container } = render(
@@ -97,7 +100,8 @@ it("warns about incomplete snippets, and never transfers script permission to an
   expect(container.querySelector("iframe")?.srcdoc).toContain("script-src 'nonce-");
 });
 
-it("embeds only the frame and keeps the raw URL for a new tab, rotates the snapshot and revokes it on close", async () => {
+it("keeps the preview past its initial expiry, rotates the snapshot and revokes it on close", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
   const requests: unknown[] = [];
   const deleted: string[] = [];
   vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
@@ -115,7 +119,7 @@ it("embeds only the frame and keeps the raw URL for a new tab, rotates the snaps
       truncated: true,
     });
   });
-  const { container, findByRole, getByText, unmount } = render(
+  const { container, getByRole, getByText, unmount } = render(
     <HtmlPreview
       context={{ kind: "workspace", wsId: "w" }}
       path="demo.html"
@@ -123,12 +127,21 @@ it("embeds only the frame and keeps the raw URL for a new tab, rotates the snaps
       onViewport={() => {}}
     />,
   );
-  const link = () => findByRole("link", { name: "Open preview in a new tab" });
+  const link = async () => {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    return getByRole("link", { name: "Open preview in a new tab" });
+  };
   expect((await link()).getAttribute("href")).toBe("/preview/static");
   expect(container.querySelector("iframe")?.getAttribute("src")).toMatch(
     /^\/preview\/static\?embed=[a-f0-9]{32}$/,
   );
   expect(getByText("Some folder assets omitted")).toBeTruthy();
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(60_000);
+  });
+  expect(container.querySelector("iframe")?.getAttribute("src")).toMatch(/^\/preview\/static\?/);
   fireEvent.click(getByText("Run JS"));
   expect(container.querySelector('select[aria-label="Viewport width"]')).not.toBeNull();
   expect((await link()).getAttribute("href")).toBe("/preview/interactive");

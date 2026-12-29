@@ -670,8 +670,8 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
   }
   function deleteButton(ws: Workspace) {
     const owner = ws.projectLink && owners.get(ws.projectLink.projectId);
-    if (owner?.status === "sealed") return null;
     const project = ws.projectLink?.role === "lead" ? owner?.id : undefined;
+    if (owner?.status === "sealed" && (!project || !p.onDeleteProject)) return null;
     return rowAction(
       "close",
       project ? "Delete project" : "Delete session",
@@ -851,6 +851,8 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
     const git = lead?.git;
     const editing = renaming === id;
     const canEdit = project.status !== "sealed" && !project.archivedAt;
+    const leadDelete = lead && (canEdit || project.status === "sealed") && deleteButton(lead);
+    const hasActions = canEdit || Boolean(leadDelete);
     const open = archiveId === id;
     const target = lead ?? items[0] ?? past[0];
     return (
@@ -927,7 +929,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
               )}
             </span>
           )}
-          {!editing && canEdit && (
+          {!editing && hasActions && (
             <GroupActions label={name}>
               {!groupHasAvatars && sessions.length > 0 && (
                 <RowPeekButton
@@ -941,25 +943,27 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
                   onPeek={p.onPeek}
                 />
               )}
-              {rowAction(
-                project.root ? "plus" : "folder",
-                project.root ? `New session in ${name}` : "Attach repo",
-                () => {
-                  if (project.root) p.onCreateIn(project.root);
-                  else setAttach(project);
-                },
-                "ws-group-add",
-              )}
-              {rowAction(
-                "archive",
-                `Archive ${name} with its sessions`,
-                () => p.onArchiveProject?.(id),
-                "task-archive ws-group-archive",
-              )}
-              {lead && deleteButton(lead)}
+              {canEdit &&
+                rowAction(
+                  project.root ? "plus" : "folder",
+                  project.root ? `New session in ${name}` : "Attach repo",
+                  () => {
+                    if (project.root) p.onCreateIn(project.root);
+                    else setAttach(project);
+                  },
+                  "ws-group-add",
+                )}
+              {canEdit &&
+                rowAction(
+                  "archive",
+                  `Archive ${name} with its sessions`,
+                  () => p.onArchiveProject?.(id),
+                  "task-archive ws-group-archive",
+                )}
+              {leadDelete}
             </GroupActions>
           )}
-          {!editing && !canEdit && !groupHasAvatars && sessions.length > 0 && (
+          {!editing && !hasActions && !groupHasAvatars && sessions.length > 0 && (
             <span className="ws-group-actions">
               <RowPeekButton
                 label={name}

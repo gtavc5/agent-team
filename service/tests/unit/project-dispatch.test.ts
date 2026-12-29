@@ -61,7 +61,7 @@ it("blocks a pending dialog but accepts a Lead message while the unfinished task
 it.each(["direct message", "backend slash command", "Stop"])(
   "suppresses old panel notices after user %s, but accepts Lead operations and resumes notices",
   async (action) => {
-    const { worker, lead, call, endTurn, session, restart, manager, host } =
+    const { worker, lead, call, endTurn, session, restart, manager } =
       await setupWorkerProject(task);
     const backend = session(worker);
     if (action !== "Stop") {
@@ -93,12 +93,9 @@ it.each(["direct message", "backend slash command", "Stop"])(
 
     const args = { session_id: worker.id };
     expect(await call(lead, "stop_session", args)).toBe('Stopped "worker".');
-    const archive = call(lead, "manage_session", { ...args, action: "archive" });
-    if (action === "Stop") expect(await archive).toBe('Archived "worker".');
-    else {
-      await expect(archive).rejects.toThrow(/waiting for the user/);
-      expect(host.archiveWorkspace(restored)).toBe(true);
-    }
+    expect(await call(lead, "manage_session", { ...args, action: "archive" })).toBe(
+      'Archived "worker".',
+    );
     expect(restored.isArchived).toBe(true);
 
     const message = messageWorker(call, lead, restored);
@@ -597,6 +594,9 @@ it("pages only delivered evidence and rechecks project, source and isolated reci
   expect(prompt).toContain("Excerpt");
   expect(prompt).toContain(report_id);
   expect(prompt).not.toMatch(/tail|Goal: Ship/);
+  // The Lead's transcript can be cold or unavailable without blocking journal pages.
+  const load = h.host.loadWorkspace.bind(h.host);
+  h.host.loadWorkspace = (w) => w !== h.lead && load(w);
   let text = "",
     offset: number | null = 0;
   do {
@@ -609,6 +609,7 @@ it("pages only delivered evidence and rechecks project, source and isolated reci
     offset = page.next_offset;
   } while (offset !== null);
   expect(text).toBe(summary);
+  h.host.loadWorkspace = load;
   expect(h.manager.toolsFor(target).tools.map((t) => t.name)).not.toContain("read_session");
   await expect(read.handler({ report_id: "other" })).rejects.toThrow(/delivered/);
   const aside = h.host.createWorkspace("Aside", h.root, author.projectLink!);
@@ -787,7 +788,7 @@ it("sends bounded attributed references from the delivered assignment through sh
   h.session(w).emit("event", { kind: "text_delta", content: "Ready for your review." });
   h.endTurn(w);
   const origin = w.messages.find((m) => m.content === correction)!;
-  await expect(h.manage({ action: "archive" })).rejects.toThrow(/waiting for the user/);
+  expect(h.manager.awaitsUser(w)).toBe(true);
   await h.call(w, "report_progress", { text: "Need a decision." });
   expect(h.manager.awaitsUser(w)).toBe(true);
   h.endTurn(h.lead);
@@ -829,7 +830,14 @@ it("keeps user attention when a different assignment is reported", async () => {
   await h.call(w, "finish_task", { summary: "second only", task_ids: ["t2"] });
   h.endTurn(w);
   expect(h.session(h.lead).sent[0]).not.toContain("Please revise");
-  await expect(h.manage({ action: "archive" })).rejects.toThrow(/waiting for the user/);
+  expect(h.manager.awaitsUser(w)).toBe(true);
+  h.endTurn(h.lead);
+  const pastCutoff = Date.now() - 2 * 86_400_000;
+  h.project.createdAt = h.lead.lastActivityAt = w.lastActivityAt = pastCutoff;
+  h.manager.sweepArchives(1);
+  expect(w.isArchived).toBe(false);
+  expect(await h.manage({ action: "archive" })).toContain("Archived");
+  expect(w.isArchived).toBe(true);
 });
 
 it.each(["user release", "unbound Lead question"])(
@@ -884,7 +892,7 @@ it("drops the Lead review cue when project deletion releases a worker", async ()
   const [w] = h.workers();
   await h.call(w, "finish_task", { summary: "done" });
   expect(h.manager.attentionState(w).pendingLeadReview).toBe(true);
-  h.manager.delete(h.project.id);
+  await h.manager.delete(h.project.id);
   expect(h.manager.attentionState(w).pendingLeadReview).toBe(false);
 });
 

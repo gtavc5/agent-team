@@ -43,6 +43,15 @@ async function reportFixture() {
   const inboxFile = path.join(projectDir, "inbox.json");
   const journal = () => new ReportJournalStore().load(projectDir);
   const firstReport = () => journal()[0];
+  // Emulate a pre-upgrade compaction: only the Lead receipt still holds text.
+  const compactLegacyFirst = () => {
+    const snapshot = JSON.parse(readFileSync(inboxFile, "utf8")) as {
+      entries: ReturnType<typeof journal>;
+    };
+    snapshot.entries[0].payload = {};
+    snapshot.entries[0].source!.digest = "0".repeat(64);
+    writeFileSync(inboxFile, JSON.stringify(snapshot));
+  };
   const restart = () => {
     for (const w of f.workspaces.values()) void w.dispose();
     f.workspaces.clear();
@@ -104,6 +113,7 @@ async function reportFixture() {
     original,
     invoke: call,
     stageQueuedReport,
+    compactLegacyFirst,
     inboxFile,
     firstReport,
     journal,
@@ -288,7 +298,8 @@ it("retains exact per-report sources across outage compaction, archive, restart 
     h.endTurn(h.lead);
     await vi.advanceTimersByTimeAsync(0);
     const reports = h.journal();
-    expect(reports.map((r) => r.payload)).toEqual([{}, {}]);
+    expect(reports.map((r) => r.payload)).toEqual([{ text: first }, { text: second }]);
+    expect(reports[0].source).not.toHaveProperty("digest");
     const batch = reports[0].source!.batchMessageId!;
     expect(reports[1].source!.batchMessageId).toBe(batch);
     expect(h.lead.findMessage(batch)?.content).toContain(first);
@@ -307,6 +318,7 @@ it("retains exact per-report sources across outage compaction, archive, restart 
     await h.host.history.close();
     rmSync(h.host.history.file);
     expect((await search()).hits).toHaveLength(1);
+    h.compactLegacyFirst();
     const { lead, manager } = h.restart();
     h.store(lead, lead.messages);
     expect(await manager.activity(h.project.id, { objective: "core/modules" })).toEqual(work);
@@ -337,19 +349,22 @@ it("retains exact per-report sources across outage compaction, archive, restart 
       missing.find((e) => e.kind === "report" && e.workerId === h.worker.id)?.links[0],
     ).toMatchObject({ state: "unavailable" });
     await expect(inspect(0)).rejects.toThrow(/unavailable/);
-    expect(h.workers()).toHaveLength(3);
+    await inspect(1);
+    expect(h.workers()).toHaveLength(4);
   } finally {
     vi.useRealTimers();
   }
 });
 
-it("verifies the exact compacted Lead receipt before rework and rejects ambiguous or edited history", async () => {
+it("resolves a legacy single report by its unique Lead receipt without a content digest", async () => {
   const h = await reportFixture();
-  const { lead, manager, drain } = await h.stageQueuedReport();
-  await drain();
-  h.endTurn(lead);
+  const staged = await h.stageQueuedReport();
+  await staged.drain();
+  h.endTurn(staged.lead);
+  h.save(staged.lead);
+  h.compactLegacyFirst();
+  const { lead, manager } = h.restart();
   const r = h.firstReport();
-  expect(r.payload).toEqual({});
   const receipt = lead.findMessage(r.leadMessageId)!;
   const invoke = () =>
     manager
@@ -364,10 +379,7 @@ it("verifies the exact compacted Lead receipt before rework and rejects ambiguou
   lead.messages.push({ ...receipt });
   await expect(invoke()).rejects.toThrow(/ambiguous/);
   lead.messages.pop();
-  receipt.content = "edited";
-  await expect(invoke()).rejects.toThrow(/unavailable/);
   expect(h.workspaces.get(h.worker.id)!.hasQueuedInput).toBe(false);
-  receipt.content = "done";
   await invoke();
   expect(
     h.workspaces
@@ -417,15 +429,12 @@ it("restores a later direct review request and fences it from the earlier report
   h.endTurn(h.worker);
   h.save(h.worker);
   h.save(h.lead);
-  const { lead, manager, drain } = h.restart();
+  const { manager, drain } = h.restart();
   await drain(false);
   const w = h.workspaces.get(h.worker.id)!;
   await h.invoke(w, "finish_task", { summary: "ready" }, "first");
   expect(manager.awaitsUser(w)).toBe(true);
   expect(w.pendingLeadReview).toBe(true);
-  await expect(
-    h.call(lead, "manage_session", { action: "archive", session_id: w.id }),
-  ).rejects.toThrow(/waiting for the user/);
   await w.sendMessage("Please report back");
   await h.call(w, "finish_task", { summary: "Revision confirmed" });
   h.endTurn(w);
@@ -442,9 +451,7 @@ it("retains a genuine pending review from before per-input receipts", async () =
   expect(state.attention?.awaitsUser).toBe(true);
   for (const m of state.messages!) delete m.workerInput;
   saveWorkspace(h.base, state);
-  const { manager, lead } = h.restart();
+  const { manager } = h.restart();
   manager.showAllAwaiting();
-  await expect(
-    h.call(lead, "manage_session", { action: "archive", session_id: h.worker.id }),
-  ).rejects.toThrow(/waiting for the user/);
+  expect(manager.awaitsUser(h.workspaces.get(h.worker.id)!)).toBe(true);
 });

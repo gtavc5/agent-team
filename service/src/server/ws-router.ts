@@ -49,7 +49,6 @@ const SEALED_BLOCKED_WS_TYPES: ReadonlySet<ClientWsType> = new Set([
   "remove_agent",
   "set_default_agent",
   "set_reporting",
-  "delete_workspace",
   "cancel_queued",
   "steer_queued",
   "archive_workspace",
@@ -394,6 +393,9 @@ export class WsMessageRouter {
         });
       }
 
+      case "unseal_project":
+        return this.projectAction(ws, () => projects.unsealProject(msg.projectId));
+
       case "seal_project":
         return this.projectAction(ws, async () => {
           await projects.sealProject(msg.projectId, msg.reason);
@@ -459,7 +461,7 @@ export class WsMessageRouter {
         return transcript.search(ws, msg, (reply) => wsHub.sendJson(ws, reply));
 
       case "delete_workspace":
-        return workspaceHub.deleteWorkspace(msg.workspaceId);
+        return this.projectAction(ws, () => workspaceHub.deleteWorkspace(msg.workspaceId));
 
       case "add_agent": {
         if (!workspace) return wsHub.sendError(ws, "Workspace not found");
@@ -596,7 +598,7 @@ export class WsMessageRouter {
           const link = w.projectLink;
           if ((link?.projectId ?? null) !== scope) continue;
           if (link?.role === "lead") continue;
-          workspaceHub.deleteWorkspace(w.id);
+          void workspaceHub.deleteWorkspace(w.id);
         }
         return;
       }

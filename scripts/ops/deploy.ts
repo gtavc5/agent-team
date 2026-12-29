@@ -667,7 +667,7 @@ export async function runDeploy(
     const unseal = async () => {
       if (!sealedByUs || !priorBoot) return;
       sealedByUs = false;
-      await rpc({ cmd: "unseal", ...priorBoot, deployId: id }).catch(() => {});
+      await rpc({ cmd: "unseal", bootId: priorBoot.bootId, deployId: id }).catch(() => {});
     };
     const boot = async (release: string): Promise<ServerIdentity | undefined> => {
       setPointer(root, "current", release);
@@ -720,7 +720,7 @@ export async function runDeploy(
           let sealed: unknown;
           try {
             sealed = await rpc(
-              { cmd: "seal", ...priorBoot, deployId: id },
+              { cmd: "seal", bootId: priorBoot!.bootId, deployId: id },
               Math.max(1000, Math.min(10_000, deadline - now())),
             );
           } catch (err) {
@@ -741,7 +741,7 @@ export async function runDeploy(
               lastWaiting = "";
             }
           }
-          await rpc({ cmd: "unseal", ...priorBoot, deployId: id }).catch(() => {});
+          await rpc({ cmd: "unseal", bootId: priorBoot!.bootId, deployId: id }).catch(() => {});
         }
         if (!stopReason()) await pause(Math.min(500, Math.max(1, deadline - now())));
       }

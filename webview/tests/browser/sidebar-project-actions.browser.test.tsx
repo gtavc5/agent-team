@@ -109,6 +109,30 @@ it("reveals direct project actions on desktop hover at default 256px width witho
   await expect.element(page.getByRole("dialog")).toBeVisible();
 });
 
+it("deletes a sealed project through its lead without offering session deletion", async () => {
+  await themedViewport(1280, 800, "light");
+  const lead = workspace("lead", {
+    agents: [agent("a")],
+    projectLink: { projectId: "p1", role: "lead" },
+  });
+  const worker = workspace("worker", { projectLink: { projectId: "p1", role: "worker" } });
+  const sealed = project("p1", { name: "History", status: "sealed" });
+  const { sock } = mountSocketApp(lead.id, initFrame([lead, worker], { projects: [sealed] }));
+  const sidebar = page.elementLocator(get("#workspace-sidebar"));
+  await sidebar.getByText("History", { exact: true }).hover();
+  expect(
+    sidebar.getByRole("button", { name: "Delete session", exact: true }).elements(),
+  ).toHaveLength(0);
+  await sidebar.getByRole("button", { name: "Delete project", exact: true }).click();
+  const confirm = page.getByRole("dialog", { name: "Delete project History" });
+  await expect.element(confirm).toBeVisible();
+  expect(sock.frames("delete_project", "delete_workspace")).toEqual([]);
+  await confirm.getByRole("button", { name: "Delete project", exact: true }).click();
+  expect(sock.frames("delete_project", "delete_workspace")).toEqual([
+    { type: "delete_project", projectId: "p1" },
+  ]);
+});
+
 it("keeps direct project actions usable at minimum 200px desktop sidebar width by yielding branch text", async () => {
   await themedViewport(1280, 800, "light");
   mountProjects(200);

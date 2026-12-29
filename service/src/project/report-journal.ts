@@ -96,7 +96,7 @@ export interface ReportJournalEntry {
   // Survives compaction so partial deliveries and verdicts still resolve.
   assignment?: Assignment;
   reviewRoute?: ReviewRouteMeta;
-  source?: { projectId: string; leadWsId: string; digest: string; batchMessageId?: string };
+  source?: { projectId: string; leadWsId: string; digest?: string; batchMessageId?: string };
   boardWarning?: string;
   frozenPlan: FrozenReportPlan | null;
   boardState: ReportBoardState;
@@ -231,39 +231,22 @@ function compactEntry(entry: ReportJournalEntry): ReportJournalEntry {
     (!deliveredBatch && entry.leadDelivery.state !== "settled")
   )
     return entry;
-  // Reports settled inside a host review loop have no Lead receipt row, so
-  // keep their text intact for WorkContext.resolve() while dropping diff blobs.
-  if (entry.reviewRoute?.resolvedInternally) {
-    const keepText = entry.payload.text !== undefined ? { text: entry.payload.text } : {};
-    const git = entry.reviewRoute.git
-      ? {
-          cwd: entry.reviewRoute.git.cwd,
-          baseSha: entry.reviewRoute.git.baseSha,
-          headSha: entry.reviewRoute.git.headSha,
-          ...(entry.reviewRoute.git.previousHeadSha && {
-            previousHeadSha: entry.reviewRoute.git.previousHeadSha,
-          }),
-          ...(entry.reviewRoute.git.rebased && { rebased: true }),
-        }
-      : undefined;
-    const samePayload =
-      Object.keys(entry.payload).length === Object.keys(keepText).length &&
-      entry.payload.text === keepText.text;
-    const sameGit = !entry.reviewRoute.git?.diffExcerpt && !entry.reviewRoute.git?.diffStat;
-    if (entry.frozenPlan === null && samePayload && sameGit) return entry;
-    return {
-      ...entry,
-      payload: keepText,
-      frozenPlan: null,
-      reviewRoute: git ? { ...entry.reviewRoute, git } : entry.reviewRoute,
-    };
+  // Tool retries have no expiry. Retain every call's identity and original
+  // report text independently of Lead transcript retention.
+  let { reviewRoute } = entry;
+  const git = reviewRoute?.git;
+  if (reviewRoute && git && ("diffExcerpt" in git || "diffStat" in git)) {
+    const { diffExcerpt: _excerpt, diffStat: _stat, ...refs } = git;
+    reviewRoute = { ...reviewRoute, git: refs };
   }
-  if (entry.frozenPlan === null && !Object.keys(entry.payload).length) return entry;
-  // The bridge forwards Pi's toolCallId and Codex sends the app-server callId.
-  // Neither gives the hub a retry expiry or durable acknowledgement of the
-  // tool result. Keep every settled call's deduplication tombstone for the
-  // project's lifetime, not just the latest calls or a wall-clock window.
-  return { ...entry, payload: {}, frozenPlan: null };
+  if (
+    entry.frozenPlan === null &&
+    reviewRoute === entry.reviewRoute &&
+    Object.keys(entry.payload).every((key) => key === "text")
+  )
+    return entry;
+  const { text } = entry.payload;
+  return { ...entry, payload: text === undefined ? {} : { text }, frozenPlan: null, reviewRoute };
 }
 
 export class ReportJournalStore {

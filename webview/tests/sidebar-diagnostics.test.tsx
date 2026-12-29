@@ -174,10 +174,10 @@ it("replaces a stale subscription, sends a test, and unsubscribes only on explic
 });
 
 it.each([
-  ["Invalid push subscription", "Invalid push subscription"],
-  ["Proxy failed: https://push.example/private-token", "Notification update failed. Try again."],
+  ["Push relay is temporarily unavailable", "Push relay is temporarily unavailable"],
+  ["", "Push service unavailable"],
 ])(
-  "rolls back a rejected push subscription and shows only safe status (%s)",
+  "rolls back a rejected push subscription and shows the API error or fallback (%s)",
   async (error, expected) => {
     const { unsubscribe } = stubPush();
     pushRoutes({ "api/push/subscribe": () => Response.json({ error }, { status: 400 }) });

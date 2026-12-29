@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { stripInterruptedReplyMarker } from "../../../shared/aside";
 import { gitReviewSnapshot, type GitReviewSnapshotResult } from "../repo/git";
 import type { Assignment, Message, MessageOrigin, ReviewStatus } from "../workspace/types";
@@ -7,7 +7,7 @@ import type { ProjectBoard } from "./board";
 import type { ProjectCommitLock } from "./commit-lock";
 import type { ProjectHost } from "./host";
 import type { LeadRecovery } from "./lead-recovery";
-import { LIMITS, checkLength, type Objective, type Stamp } from "./objectives";
+import { LIMITS, checkLength, type Stamp } from "./objectives";
 import {
   ReportJournalStore,
   buildReportEnvelope,
@@ -186,10 +186,7 @@ export class ProjectReporting {
           maxRounds: route.binding.maxRounds,
           reviewerName,
         });
-      } else if (
-        route.cancelledReason === "user_message" ||
-        route.cancelledReason === "user_stop"
-      ) {
+      } else if (route.cancelledReason === "user_stop") {
         const hasBoardItems = !!(
           entry.assignment?.taskIds.length || entry.assignment?.issueIds.length
         );
@@ -492,7 +489,6 @@ export class ProjectReporting {
     id: string,
     sessionId: string,
     reason:
-      | "user_message"
       | "user_stop"
       | "author_progress"
       | "lead_intervention"
@@ -550,12 +546,7 @@ export class ProjectReporting {
 
   async cancelReviewLoops(
     w: Workspace,
-    reason:
-      | "user_message"
-      | "user_stop"
-      | "lead_intervention"
-      | "reviewer_silent"
-      | "session_unavailable",
+    reason: "user_stop" | "lead_intervention" | "reviewer_silent" | "session_unavailable",
   ): Promise<void> {
     const link = w.projectLink;
     if (!link || link.role !== "worker") return;
@@ -785,11 +776,10 @@ export class ProjectReporting {
           this.deps.board.requireObjective(id, finish.objectiveId);
         let contextWrite: FrozenReportPlan["contextWrite"] = null;
         if (finish.context && !w.projectLink?.isolated) {
-          let target: Objective | undefined;
           try {
             if (assignment && !assignment.objectiveId)
               throw new Error("assignment has no objective");
-            target = this.deps.board.contextTarget(
+            const target = this.deps.board.contextTarget(
               id,
               w.id,
               assignment?.objectiveId ?? finish.objectiveId,
@@ -805,15 +795,10 @@ export class ProjectReporting {
                     t.state === "doing",
                 ))
             ) {
-              target = undefined;
               throw new Error("assignment no longer matches the objective");
             }
-          } catch (error) {
-            unwritten = ` The context was not written: ${error instanceof Error ? error.message : String(error)}.`;
-          }
-          if (finish.context !== target?.context) {
-            checkLength("The context", finish.context, LIMITS.context);
-            if (target)
+            if (finish.context !== target.context) {
+              checkLength("The context", finish.context, LIMITS.context);
               contextWrite = {
                 objectiveId: target.id,
                 objectiveInstanceId: target.instanceId,
@@ -821,6 +806,10 @@ export class ProjectReporting {
                 context: finish.context,
                 stamp: { at: receivedAt, commit: stamp?.commit },
               };
+            }
+          } catch (error) {
+            const reason = error instanceof Error ? error.message : String(error);
+            unwritten = ` The context was not written: ${reason.replace(/\.$/, "")}.`;
           }
         }
         const covered = span.filter(
@@ -845,20 +834,15 @@ export class ProjectReporting {
         reportId,
         assignment,
         reviewRoute,
-        source: final
-          ? {
-              projectId: id,
-              leadWsId: owner.workspaceId,
-              digest: createHash("sha256").update(text).digest("hex"),
-            }
-          : undefined,
+        source: final ? { projectId: id, leadWsId: owner.workspaceId } : undefined,
         callId,
         kind: final ? "final" : "progress",
         workerWsId: w.id,
         workerName: w.name,
         userInputIds: userContext ? corrections.map((m) => m.id) : undefined,
-        payload: { text, ...finish, userContext },
+        payload: { text, ...finish, ...(unwritten && { context: undefined }), userContext },
         frozenPlan,
+        boardWarning: unwritten || undefined,
         boardState: final ? "pending" : "not_applicable",
         leadDelivery: { state: initialDelivery },
         createdAt: receivedAt,
@@ -873,20 +857,19 @@ export class ProjectReporting {
           console.error(`[projects] ${id}: report recorded, worker save pending`, error);
         }
       }
-      return { ack: `${online && !waiting ? sent : saved}${unwritten}`, online, reportId };
+      return { ack: online && !waiting ? sent : saved, online, reportId };
     });
     if (online)
       await this.drainInbox(id).catch((error) =>
         console.error(`[projects] ${id}: report saved; drain failed`, error),
       );
     const entry = this.journal(id).getByReportId(committedReportId)!;
-    const warning =
-      entry.boardWarning ??
-      (online && entry.boardState === "pending"
+    const pending =
+      online && entry.boardState === "pending"
         ? " Report recorded, board update pending. Correct the board separately, do not resubmit."
-        : "");
+        : "";
     const routeAck = reviewRouteAck(entry, this.deps.host);
-    return (routeAck ?? ack) + warning;
+    return (routeAck ?? ack) + (entry.boardWarning ?? "") + pending;
   }
 
   private applyFrozenReport(
@@ -1136,7 +1119,7 @@ export class ProjectReporting {
             journal.updateBoardState(
               report.reportId,
               "applied",
-              " Board update skipped: worker no longer reports here.",
+              `${report.boardWarning ?? ""} Board update skipped: worker no longer reports here.`,
             );
             continue;
           }
@@ -1151,8 +1134,8 @@ export class ProjectReporting {
               report.reportId,
               "applied",
               skipped.length
-                ? ` Report recorded. Skipped board updates: ${skipped.join(", ")}. Correct the board separately.`
-                : undefined,
+                ? `${report.boardWarning ?? ""} Report recorded. Skipped board updates: ${skipped.join(", ")}. Correct the board separately.`
+                : report.boardWarning,
             );
           } catch (error) {
             console.error(`[projects] ${id}: report recorded, board update pending`, error);
@@ -1387,7 +1370,6 @@ function reviewChain(
 
 function cancelDigest(reason: string, round: number, maxRounds: number): string {
   switch (reason) {
-    case "user_message":
     case "user_stop":
       return `Review loop cancelled at round ${round}/${maxRounds} — user stepped in. Returned to Lead review; leave the session alone until the user finishes or asks you to act.`;
     case "author_progress":
