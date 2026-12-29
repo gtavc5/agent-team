@@ -64,10 +64,14 @@
 .messages.is-pick-mode .message-content .banner * {
   cursor: default;
 }
-.messages.is-pick-mode .message-content .step-header,
-.messages.is-pick-mode .message-content .subagent-header,
-.messages.is-pick-mode .message-content .banner-toggle {
+.messages.is-pick-mode
+  .message-content
+  :is(.step-header, .trace-header-toggle, .step-rail-skip, .subagent-header, .banner-toggle) {
   cursor: pointer;
+}
+
+.messages.is-pick-mode .message-highlight:has(.ink-strip[data-editing="true"])::before {
+  content: none;
 }
 
 /* Dedicated isolated ink overlay layer (never mutates React Markdown DOM). */
@@ -85,26 +89,35 @@
   pointer-events: none;
   transition: opacity var(--motion-fast) var(--ease-out);
 }
-.ink-strip[data-intent="ask"] {
+:is(.ink-strip, .page-box-strip)[data-intent="ask"] {
+  --ink-outline: color-mix(in srgb, var(--warning) 60%, transparent);
   background: var(--ink-ask);
 }
-.ink-strip[data-intent="adopt"] {
+:is(.ink-strip, .page-box-strip)[data-intent="adopt"] {
+  --ink-outline: color-mix(in srgb, var(--success) 60%, transparent);
   background: var(--ink-adopt);
 }
-.ink-strip[data-intent="fix"] {
+:is(.ink-strip, .page-box-strip)[data-intent="fix"] {
+  --ink-outline: color-mix(in srgb, var(--error) 60%, transparent);
   background: var(--ink-fix);
 }
-.ink-strip[data-intent="ask"][data-editing="true"] {
-  background: color-mix(in srgb, var(--warning) 36%, transparent);
-  box-shadow: inset 0 -1.5px 0 color-mix(in srgb, var(--warning) 65%, transparent);
+:is(.ink-strip, .page-box-strip)[data-editing="true"] {
+  box-shadow: inset 0 0 0 1px var(--ink-outline);
 }
-.ink-strip[data-intent="adopt"][data-editing="true"] {
-  background: color-mix(in srgb, var(--success) 36%, transparent);
-  box-shadow: inset 0 -1.5px 0 color-mix(in srgb, var(--success) 65%, transparent);
+:is(.ink-strip, .page-box-strip)[data-dimmed="true"] {
+  opacity: 0.38;
 }
-.ink-strip[data-intent="fix"][data-editing="true"] {
-  background: color-mix(in srgb, var(--error) 40%, transparent);
-  box-shadow: inset 0 -1.5px 0 color-mix(in srgb, var(--error) 70%, transparent);
+:is(.ink-strip, .page-box-strip).is-jump-pulsing {
+  animation: ink-jump-pulse var(--motion-std) var(--ease-out);
+}
+@keyframes ink-jump-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  40% {
+    opacity: 0.68;
+  }
 }
 .ink-strip[data-live="true"] {
   transition: none;
@@ -177,19 +190,11 @@
   position: fixed;
   border-radius: 6px;
   pointer-events: none;
+  opacity: 1;
   transition: opacity var(--motion-fast) var(--ease-out);
 }
-.page-box-strip.intent-ask {
-  background: var(--ink-ask);
-}
-.page-box-strip.intent-adopt {
-  background: var(--ink-adopt);
-}
-.page-box-strip.intent-fix {
-  background: var(--ink-fix);
-}
-.page-box-strip.is-editing {
-  box-shadow: inset 0 0 0 2px var(--accent-solid);
+.page-box-strip:not(:disabled) {
+  pointer-events: auto;
 }
 
 /* Whole-page Box capture overlay (touch-action: none set before gesture) */
@@ -966,6 +971,7 @@
 
 @media (prefers-reduced-motion: reduce) {
   .ink-strip,
+  .page-box-strip,
   .pick-dock-icon,
   .pick-pen-btn,
   .pick-dock-mic,

@@ -38,6 +38,52 @@ const project: Project = {
   })),
 };
 
+it("shows decisions on folded running workers, separates review and never reports missing checks as passing", () => {
+  const pr = {
+    number: 42,
+    url: "https://example.org/42",
+    state: "open" as const,
+    title: "Fix",
+    draft: false,
+    checks: null,
+  };
+  const working = ws("busy", {
+    agents: [agent("a", { state: "working", busy: true })],
+    pendingDecision: true,
+    pr,
+  });
+  const idle = ws("reviewer", { agents: [agent("b")], needsReview: true, pr: null });
+  const { container, actions } = renderAgents([working, idle], {
+    overview: true,
+    pendingDialogs: [
+      {
+        workspaceId: working.id,
+        agentId: "a",
+        processGeneration: 1,
+        requestId: "question",
+        method: "questions",
+        title: "Choose",
+        createdAt: NOW,
+        expiresAt: NOW + 60_000,
+        timeoutMs: 60_000,
+        questions: [{ id: "q", question: "Which mode?", options: [{ label: "Quick" }] }],
+      },
+    ],
+  });
+  const busy = within(within(container).getByRole("region", { name: working.name }));
+  expect(busy.getByText("decision")).toBeTruthy();
+  expect(busy.getByText("Which mode?")).toBeTruthy();
+  expect(busy.getByText("Quick")).toBeTruthy();
+  expect(busy.getByLabelText("Time remaining").textContent).toMatch(/s left/);
+  expect(busy.getByRole("link").textContent).toContain("#42");
+  expect(busy.getByText("no checks")).toBeTruthy();
+  fireEvent.click(busy.getByRole("button", { name: "Open & answer" }));
+  expect(actions.onOpen).toHaveBeenCalledWith(working.id);
+  const review = within(within(container).getByRole("region", { name: idle.name }));
+  expect(review.getByText("review")).toBeTruthy();
+  expect(review.queryByRole("link")).toBeNull();
+});
+
 describe("the agents panel in the app", () => {
   beforeEach(stubAppSocket);
   afterEach(() => vi.unstubAllGlobals());

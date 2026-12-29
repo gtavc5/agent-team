@@ -22,6 +22,7 @@ const worker = (id: string, fields: Partial<Workspace> = {}) =>
   workspace(id, {
     projectLink: { projectId: project.id, role: "worker" },
     awaitsUser: true,
+    needsReview: true,
     agents: [agent(id)],
     ...fields,
   });
@@ -35,7 +36,7 @@ afterEach(() => {
 
 it("places the actionable question after the folded session brief", () => {
   const { actions } = renderAgents([lead, waiting], { project, overview: true });
-  const tag = screen.getByText("your turn");
+  const tag = screen.getByText("review");
   expect(tag.title).toBe(`Your turn: ${prompt}`);
   const preview = screen.getByRole("button", { name: prompt });
   expect(preview.title).toBe(prompt);
@@ -45,19 +46,19 @@ it("places the actionable question after the folded session brief", () => {
   expect(actions.onOpen).toHaveBeenCalledWith("w1");
   act(() => setLocaleOverride("zh-CN"));
   expect(tag.title).toBe(`轮到你：${prompt}`);
-  expect(tag.textContent).toBe("待回复");
+  expect(tag.textContent).toBe("待复核");
 });
 it("does not offer empty, stale, busy or archived questions", () => {
   const sessions = [
     worker("absent"),
     worker("blank", { awaitsUserPrompt: "  " }),
-    worker("stale", { awaitsUser: false, awaitsUserPrompt: prompt }),
+    worker("stale", { awaitsUser: false, needsReview: false, awaitsUserPrompt: prompt }),
     worker("busy", { agents: [agent("a", { state: "working" })], awaitsUserPrompt: prompt }),
     worker("archived", { archivedAt: now, awaitsUserPrompt: prompt }),
   ];
   const { container } = renderAgents(sessions, { project });
   expect(container.querySelectorAll(".ap-awaits-prompt")).toHaveLength(0);
-  expect(container.querySelector('[aria-label="absent"] .awaits-tag')?.getAttribute("title")).toBe(
+  expect(container.querySelector('[aria-label="absent"] .review-tag')?.getAttribute("title")).toBe(
     "Waiting for your reply",
   );
 });

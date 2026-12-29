@@ -7,6 +7,8 @@ import {
   type CommandInfo,
   type CommandsByAgent,
   type DialogClientState,
+  type ExpiredDialogNotice,
+  type QuestionAnswer,
   type HostInfo,
   type IssueModules,
   type ModelOption,
@@ -18,6 +20,7 @@ import {
   type Workspace,
 } from "../domain/client";
 import { FAST_NOTICE_ID, sameAgent } from "../../../shared/extension-ui";
+import { summarizeLastPreview } from "../../../shared/peek-summary";
 import type { QuotaState } from "../../../shared/quota";
 import type { UiDialogRequest as WireDialog } from "../../../shared/ui-dialog";
 import type { GlobalFastState, UiDialogIdentity } from "../../../shared/workspace-types";
@@ -30,6 +33,10 @@ import type {
 import { emptyUi, receiveUi, withoutOwner, type LiveNotice, type LiveUi } from "./extensionUi";
 import { applyStreamBatch, mergeLatestPage, withoutLiveTiming, type PendingEvent } from "./stream";
 import { retainInactiveTranscripts } from "./transcriptRetention";
+import { hasQuestionDraftContent } from "./questionDrafts";
+import { uiDialogKey } from "./uiDialogs";
+
+const MAX_EXPIRED_DIALOGS = 5;
 
 // Hidden tabs get no animation frames; stream events still need applying.
 export const HIDDEN_FLUSH_MS = 1_000;
@@ -48,6 +55,7 @@ export interface ClientState {
   projects: Project[];
   uiPrefs?: InitFrame["uiPrefs"];
   sessionSearch?: boolean;
+  historyWindow?: boolean;
   issues: Record<string, IssueModules>;
   user: typeof DEFAULT_USER;
   presets: AgentPreset[];
@@ -61,10 +69,18 @@ export interface ClientState {
   commandsByAgent: CommandsByAgent;
   quota: QuotaState | null;
   systemStatus: SystemStatus | null;
-  searchResults: { query: string; hits: SearchHit[]; scope?: SearchScope };
+  searchResults: {
+    query: string;
+    hits: SearchHit[];
+    scope?: SearchScope;
+    files?: boolean;
+    more?: boolean;
+    offset?: number;
+  };
   dirSuggestions: { prefix: string; dirs: string[] };
   extensionUi: LiveUi;
   pendingDialogs: UiDialogRequest[];
+  expiredDialogs: ExpiredDialogNotice[];
   pendingSteers: ReadonlySet<string>;
 }
 
@@ -102,7 +118,8 @@ export interface ClientStoreOptions {
   retainInactive?: boolean;
   scheduler?: FlushScheduler;
   now?: () => number;
-  onReconcileQuestionDrafts?: (dialogs: WireDialog[]) => void;
+  onReconcileQuestionDrafts?: (dialogs: WireDialog[], preserved: UiDialogIdentity[]) => void;
+  onLoadQuestionDraft?: (dialog: WireDialog) => QuestionAnswer[];
   onClearQuestionDraft?: (dialog: UiDialogIdentity) => void;
 }
 
@@ -123,12 +140,14 @@ function reconcileDialogs(
   return snapshot.map((dialog) => {
     const previous = pending.find((item) => sameDialog(item, dialog));
     if (!previous) return dialog;
-    const { answeredEpoch, draft, rejection } = previous;
+    const { answeredEpoch, draft, rejection, expired } = previous;
     const next = {
       ...dialog,
       draft,
       rejection,
+      expired,
       answeredEpoch: epoch === undefined || epoch === answeredEpoch ? answeredEpoch : undefined,
+      cancelling: previous.cancelling,
     };
     return keepRecord(previous, next);
   });
@@ -180,6 +199,41 @@ function applyMessagesPageToWorkspace(
 ): Workspace {
   const incoming = frame.messages;
   const hasMore = Boolean(frame.hasMore);
+  const around = frame.around ?? null;
+  if (around != null) {
+    // Reject stale or cancelled anchored jumps so late replies never overwrite
+    // the user's current transcript window.
+    if (w.loadingAround !== around) return w;
+    // Missing target: leave the current transcript intact so the reader can notify.
+    if (incoming.length === 0)
+      return { ...w, loadingOlder: false, loadingNewer: false, loadingAround: undefined };
+    const hasNewer = Boolean(frame.hasNewer);
+    return {
+      ...w,
+      messages: keepList(w.messages, incoming),
+      messagesLoaded: true,
+      ...(hasNewer ? {} : { messagesEpoch: epoch }),
+      hasMore,
+      hasNewer,
+      loadingOlder: false,
+      loadingNewer: false,
+      loadingAround: undefined,
+    };
+  }
+  const after = frame.after ?? null;
+  if (after != null) {
+    if (!w.messagesLoaded || !w.hasNewer || after !== w.messages.at(-1)?.timestamp) return w;
+    const existingIds = new Set(w.messages.map((m) => m.id));
+    const newMsgs = incoming.filter((m) => !existingIds.has(m.id));
+    const hasNewer = Boolean(frame.hasNewer);
+    return {
+      ...w,
+      messages: newMsgs.length ? [...w.messages, ...newMsgs] : w.messages,
+      ...(hasNewer ? {} : { messagesEpoch: epoch }),
+      hasNewer,
+      loadingNewer: false,
+    };
+  }
   // Set on older-page replies; null/absent on a fetch of the newest page.
   const before = frame.before ?? null;
   if (before != null) {
@@ -194,6 +248,22 @@ function applyMessagesPageToWorkspace(
       loadingOlder: false,
     };
   }
+  // Returning from a detached historical slice replaces it cleanly instead of
+  // splicing a disjoint old window onto the live tail.
+  if (w.hasNewer) {
+    return {
+      ...w,
+      messages: keepList(w.messages, incoming),
+      messagesLoaded: true,
+      messagesEpoch: epoch,
+      lastPreview: summarizeLastPreview(incoming) ?? w.lastPreview,
+      hasMore,
+      hasNewer: false,
+      loadingOlder: false,
+      loadingNewer: false,
+      loadingAround: undefined,
+    };
+  }
   // The newest page wins where it overlaps even a contiguous live tail.
   const merged = mergeLatestPage(w.messages, incoming);
   // A complete snapshot can prove an older cached row was removed.
@@ -206,9 +276,13 @@ function applyMessagesPageToWorkspace(
     // An unpaged reply stamps this epoch (roots and bundled asides alike),
     // so an open aside waits for its parent instead of refetching standalone.
     messagesEpoch: epoch,
+    lastPreview: summarizeLastPreview(messages) ?? w.lastPreview,
     hasMore: messages.length > incoming.length ? !w.messagesLoaded || w.hasMore : hasMore,
+    hasNewer: false,
     // A newest-page reply cannot complete a request still targeting the same cursor.
     loadingOlder: !!w.loadingOlder && messages[0]?.timestamp === w.messages[0]?.timestamp,
+    loadingNewer: false,
+    loadingAround: undefined,
   };
 }
 
@@ -241,6 +315,7 @@ export class ClientStore {
     dirSuggestions: { prefix: "", dirs: [] },
     extensionUi: emptyUi,
     pendingDialogs: [],
+    expiredDialogs: [],
     pendingSteers: new Set(),
   };
   private readonly listeners = new Set<() => void>();
@@ -463,6 +538,46 @@ export class ClientStore {
     );
   }
 
+  markLoadingNewer(workspaceId: string, after: number): void {
+    this.updateWorkspace(workspaceId, (w) =>
+      w.messagesLoaded && w.hasNewer && w.messages.at(-1)?.timestamp === after
+        ? { ...w, loadingNewer: true }
+        : w,
+    );
+  }
+
+  markLoadingAround(workspaceId: string, around: string): void {
+    this.updateWorkspace(workspaceId, (w) => ({ ...w, loadingAround: around }));
+  }
+
+  cancelLoadingAround(workspaceId: string): void {
+    this.updateWorkspace(workspaceId, (w) =>
+      w.loadingAround !== undefined ? { ...w, loadingAround: undefined } : w,
+    );
+  }
+
+  clearLoadingHistory(workspaceIds?: Iterable<string>): void {
+    const ids = workspaceIds ? new Set(workspaceIds) : null;
+    const clear = (list: Workspace[]) =>
+      keepList(
+        list,
+        list.map((w) =>
+          (!ids || ids.has(w.id)) && (w.loadingOlder || w.loadingNewer || w.loadingAround)
+            ? keepRecord(w, {
+                ...w,
+                loadingOlder: false,
+                loadingNewer: false,
+                loadingAround: undefined,
+              })
+            : w,
+        ),
+      );
+    this.commit({
+      workspaces: clear(this.state.workspaces),
+      asides: clear(this.state.asides),
+    });
+  }
+
   // Failed root refresh: advance only the root epoch, leaving the aside's
   // older epoch (and cached messages/loaded state) untouched.
   markRefreshAttempted(workspaceIds: Iterable<string>): void {
@@ -480,6 +595,57 @@ export class ClientStore {
     );
     if (nextWorkspaces === workspaces) return;
     this.commit(this.retainBoth(nextWorkspaces, asides));
+  }
+
+  dismissExpiredDialog(key: string): void {
+    const { expiredDialogs } = this.state;
+    const entry = expiredDialogs.find((e) => e.key === key);
+    if (!entry) return;
+    this.options.onClearQuestionDraft?.(entry.identity);
+    this.commit({ expiredDialogs: expiredDialogs.filter((e) => e !== entry) });
+  }
+
+  // A refreshed snapshot may be the first evidence that an expired request has closed.
+  private closedDrafts(live: readonly UiDialogIdentity[]) {
+    let expired = this.state.expiredDialogs;
+    for (const d of this.state.pendingDialogs) {
+      if ((d.expired || d.expiresAt <= this.now()) && !live.some((item) => sameDialog(d, item)))
+        expired = this.preserveDraft(
+          d,
+          d.rejection ?? "This request is no longer active.",
+          expired,
+        );
+    }
+    return expired;
+  }
+
+  private preserveDraft(
+    dialog: UiDialogRequest,
+    reason: string,
+    expiredDialogs = this.state.expiredDialogs,
+  ) {
+    const { workspaceId, agentId, processGeneration, requestId, title, questions } = dialog;
+    const identity = { workspaceId, agentId, processGeneration, requestId };
+    const key = uiDialogKey(identity);
+    const draft = questions && this.options.onLoadQuestionDraft?.(dialog);
+    const textDraft = dialog.draft;
+    if (
+      !hasQuestionDraftContent(draft) &&
+      !textDraft?.trim() &&
+      (dialog.answeredEpoch === undefined || dialog.cancelling)
+    ) {
+      this.options.onClearQuestionDraft?.(identity);
+      return expiredDialogs;
+    }
+    const next = [
+      ...expiredDialogs,
+      { key, identity, workspaceId, title, questions, draft, textDraft, reason },
+    ];
+    if (next.length > MAX_EXPIRED_DIALOGS) {
+      const evicted = next.shift()!;
+      this.options.onClearQuestionDraft?.(evicted.identity);
+    }
+    return next;
   }
 
   updateDialog(identity: UiDialogIdentity, patch: DialogClientState): void {
@@ -543,11 +709,15 @@ export class ClientStore {
         const isAside = !!info.aside || this.state.asides.some((w) => w.id === info.id);
         const merge = (w: Workspace) => ({
           ...info,
+          lastPreview: info.lastPreview ?? w.lastPreview,
           messages: w.messages,
           messagesLoaded: w.messagesLoaded,
           messagesEpoch: w.messagesEpoch,
           hasMore: w.hasMore,
+          hasNewer: w.hasNewer,
           loadingOlder: w.loadingOlder,
+          loadingNewer: w.loadingNewer,
+          loadingAround: w.loadingAround,
         });
         if (isAside) {
           const asides =
@@ -677,21 +847,45 @@ export class ClientStore {
         break;
       }
 
-      case "ui_dialog_rejected":
-        this.updateDialog(msg, { answeredEpoch: undefined, rejection: String(msg.reason) });
+      case "ui_dialog_rejected": {
+        this.updateDialog(msg, {
+          answeredEpoch: undefined,
+          cancelling: undefined,
+          rejection: msg.reason,
+          expired: msg.expired,
+        });
+        // A synchronous timeout broadcast can precede the sender's rejection.
+        if (msg.expired && this.state.expiredDialogs.some((e) => sameDialog(e.identity, msg))) {
+          this.commit({
+            expiredDialogs: this.state.expiredDialogs.map((e) =>
+              sameDialog(e.identity, msg) ? { ...e, reason: msg.reason } : e,
+            ),
+          });
+        }
         break;
+      }
 
       case "ui_dialog_resolved": {
-        // Current servers replay the request; accepting the identity fields
-        // directly also makes resolution tolerant of older broadcasts.
-        const dialog: UiDialogIdentity = msg.dialog ?? msg;
-        this.options.onClearQuestionDraft?.(dialog);
+        const identity = msg.dialog ?? msg;
         const { pendingDialogs } = this.state;
+        const dialog = pendingDialogs.find((d) => sameDialog(d, identity));
+        const { reason } = msg;
+        let expiredDialogs = this.state.expiredDialogs;
+        if (!reason || reason === "answered" || reason === "cancelled") {
+          this.options.onClearQuestionDraft?.(identity);
+        } else if (dialog) {
+          expiredDialogs = this.preserveDraft(
+            dialog,
+            reason === "timed_out"
+              ? "This request timed out."
+              : reason === "stopped"
+                ? "The turn stopped."
+                : (dialog.rejection ?? "This request is no longer active."),
+          );
+        }
         this.commit({
-          pendingDialogs: keepList(
-            pendingDialogs,
-            pendingDialogs.filter((d) => !sameDialog(d, dialog)),
-          ),
+          pendingDialogs: dialog ? pendingDialogs.filter((d) => d !== dialog) : pendingDialogs,
+          expiredDialogs,
         });
         break;
       }
@@ -761,6 +955,7 @@ export class ClientStore {
           lastStreamAt: agent.lastStreamAt,
           compacting: agent.compacting,
           retryLabel: agent.retryLabel,
+          turnProgress: agent.turnProgress ?? undefined,
         }));
         break;
       }
@@ -771,12 +966,18 @@ export class ClientStore {
 
       case "new_message":
         this.flushStreamEvents();
-        this.updateWorkspace(msg.workspaceId, (w) => ({
-          ...w,
-          messages: [...w.messages, msg.message],
-          lastMessageAt: Math.max(w.lastMessageAt ?? w.createdAt, msg.message.timestamp),
-          queued: msg.queued ?? w.queued,
-        }));
+        this.updateWorkspace(msg.workspaceId, (w) => {
+          const messages = w.hasNewer ? w.messages : [...w.messages, msg.message];
+          const preview = summarizeLastPreview([msg.message]);
+          return {
+            ...w,
+            // Never splice live tail messages onto a detached historical slice.
+            messages,
+            ...(preview && { lastPreview: preview }),
+            lastMessageAt: Math.max(w.lastMessageAt ?? w.createdAt, msg.message.timestamp),
+            queued: msg.queued ?? w.queued,
+          };
+        });
         break;
 
       case "stream_event":
@@ -814,6 +1015,7 @@ export class ClientStore {
           compacting: undefined,
           lastStreamAt: undefined,
           retryLabel: undefined,
+          turnProgress: undefined,
         }));
         break;
 
@@ -838,7 +1040,10 @@ export class ClientStore {
           messages: keepList(w.messages, []),
           messagesLoaded: false,
           hasMore: false,
+          hasNewer: false,
           loadingOlder: false,
+          loadingNewer: false,
+          loadingAround: undefined,
         }));
         break;
 
@@ -890,11 +1095,37 @@ export class ClientStore {
 
       case "search_results": {
         const { searchResults } = this.state;
+        const sameQuery =
+          msg.query === searchResults.query &&
+          msg.files === searchResults.files &&
+          msg.scope?.workspaceId === searchResults.scope?.workspaceId &&
+          msg.scope?.agentId === searchResults.scope?.agentId;
+        const isAppend = typeof msg.offset === "number" && msg.offset > 0 && sameQuery;
+        let nextHits: SearchHit[];
+        if (isAppend) {
+          const keyOf = (h: SearchHit) =>
+            `${h.kind ?? "said"}\0${h.workspaceId}\0${h.messageId}\0${h.path ?? ""}\0${h.line ?? ""}\0${h.targetId ?? ""}`;
+          const seen = new Set(searchResults.hits.map(keyOf));
+          const merged = [...searchResults.hits];
+          for (const hit of msg.hits) {
+            const k = keyOf(hit);
+            if (!seen.has(k)) {
+              seen.add(k);
+              merged.push(hit);
+            }
+          }
+          nextHits = merged;
+        } else {
+          nextHits = keepList(searchResults.hits, msg.hits);
+        }
         this.commit({
           searchResults: keepRecord(searchResults, {
             query: msg.query,
             scope: msg.scope,
-            hits: keepList(searchResults.hits, msg.hits),
+            files: msg.files,
+            more: msg.more,
+            offset: msg.offset ?? 0,
+            hits: nextHits,
           }),
         });
         break;
@@ -961,10 +1192,12 @@ export class ClientStore {
         return old?.messagesLoaded
           ? keepRecord(old, {
               ...w,
+              lastPreview: w.lastPreview ?? old.lastPreview,
               messages: old.messages,
               messagesLoaded: true,
               messagesEpoch: old.messagesEpoch,
               hasMore: old.hasMore,
+              hasNewer: old.hasNewer,
             })
           : w;
       });
@@ -973,7 +1206,11 @@ export class ClientStore {
     const asides = merge(incomingAsides, previousAsides);
     const { config } = msg;
     const dialogs = msg.pendingDialogs ?? [];
-    this.options.onReconcileQuestionDrafts?.(dialogs);
+    const expiredDialogs = this.closedDrafts(dialogs);
+    this.options.onReconcileQuestionDrafts?.(
+      dialogs,
+      expiredDialogs.map((e) => e.identity),
+    );
     this.commit({
       ...this.retainBoth(keepList(previous, workspaces), keepList(previousAsides, asides)),
       workspaceIds: keepSet(
@@ -994,10 +1231,12 @@ export class ClientStore {
         notices: [],
       },
       pendingDialogs: keepList(pendingDialogs, reconcileDialogs(pendingDialogs, dialogs, epoch)),
+      expiredDialogs,
       hosts: msg.hosts || hosts,
       projects: msg.projects ?? [],
       uiPrefs: msg.uiPrefs,
       sessionSearch: msg.sessionSearch === true,
+      historyWindow: msg.historyWindow === true,
       issues: msg.issues ?? {},
       quota: msg.quota ?? null,
       snapshotReady: true,
@@ -1069,7 +1308,10 @@ export class ClientStore {
 
     const patch: Partial<ClientState> = {};
     if (nextExtensionUi !== this.state.extensionUi) patch.extensionUi = nextExtensionUi;
-    if (nextDialogs !== this.state.pendingDialogs) patch.pendingDialogs = nextDialogs;
+    if (nextDialogs !== this.state.pendingDialogs) {
+      patch.pendingDialogs = nextDialogs;
+      patch.expiredDialogs = this.closedDrafts(nextDialogs);
+    }
 
     const frameById = new Map<string, WorkspaceMessagesFrame>();
     for (const frame of allFrames) {
@@ -1144,10 +1386,8 @@ export class ClientStore {
     const pendingDelivery =
       status === "starting" || status === "dispatching" ? msg.pendingDelivery : undefined;
     this.flushStreamEvents();
-    this.updateWorkspace(workspaceId, (w) => ({
-      ...w,
-      queued: msg.queued ?? w.queued,
-      messages: keepList(
+    this.updateWorkspace(workspaceId, (w) => {
+      const nextMessages = keepList(
         w.messages,
         w.messages.map((m) =>
           m.id !== messageId
@@ -1176,8 +1416,16 @@ export class ClientStore {
                   : {}),
               }),
         ),
-      ),
-    }));
+      );
+      const doneMsg = nextMessages.find((m) => m.id === messageId);
+      const preview = !w.hasNewer && doneMsg ? summarizeLastPreview([doneMsg]) : undefined;
+      return {
+        ...w,
+        queued: msg.queued ?? w.queued,
+        messages: nextMessages,
+        ...(preview && { lastPreview: preview }),
+      };
+    });
   }
 
   dispose(): void {

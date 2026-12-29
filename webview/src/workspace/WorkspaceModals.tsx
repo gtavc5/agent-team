@@ -1,8 +1,7 @@
 import { useT } from "../ui/i18n/chat";
-import { Toast } from "../ui/Toast";
 import type { ComponentProps, ReactNode } from "react";
 import type { Project, UiDialogRequest, Workspace } from "../domain/client";
-import { uiDialogKey, type selectUiDialogs } from "../state/uiDialogs";
+import { uiDialogKey } from "../state/uiDialogs";
 import {
   AddAgentDialog,
   CodexSetupDialog,
@@ -11,6 +10,8 @@ import {
   CreateWorkspaceDialog,
 } from "./dialogs";
 import { UiDialogModal } from "./UiDialogModal";
+
+export { WorkspaceDialogAlert } from "./WorkspaceDialogAlert";
 
 export type BaseModal =
   | { kind: "createSession"; path?: string }
@@ -182,37 +183,6 @@ export function WorkspaceModals(props: WorkspaceModalsProps) {
         />
       )}
     </>
-  );
-}
-
-export function WorkspaceDialogAlert({
-  requests: { currentDialog, otherDialog, otherDialogCount },
-  onSelectWorkspace,
-}: {
-  requests: ReturnType<typeof selectUiDialogs>;
-  onSelectWorkspace: (id: string) => void;
-}) {
-  const tr = useT();
-  if (currentDialog || !otherDialog) return null;
-  return (
-    <div className="ui-dialog-alert">
-      <Toast
-        role="alert"
-        tone="warning"
-        title={tr("otherSessionsWaiting", {
-          count: otherDialogCount,
-          plural: otherDialogCount === 1 ? "" : "s",
-        })}
-      >
-        <button
-          type="button"
-          className="btn-inline btn-quiet"
-          onClick={() => onSelectWorkspace(otherDialog.workspaceId)}
-        >
-          {tr("openSession")}
-        </button>
-      </Toast>
-    </div>
   );
 }
 

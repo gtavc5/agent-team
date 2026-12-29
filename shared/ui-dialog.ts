@@ -2,6 +2,12 @@ import type { QuestionAnswer, QuestionItem } from "./questions";
 
 export type UiDialogMethod = "select" | "confirm" | "input" | "editor" | "questions";
 
+export type UiDialogResolveReason =
+  "answered" | "cancelled" | "timed_out" | "stopped" | "not_found";
+
+export type UiDialogActor = "user";
+export type UiDialogResult = "accepted" | "invalid" | "not_found" | "expired" | "forbidden";
+
 export interface UiDialogRequest {
   requestId: string;
   workspaceId: string;

@@ -15,9 +15,19 @@ import {
   type ComponentProps,
   type ReactNode,
 } from "react";
+import { gfmFromMarkdown } from "mdast-util-gfm";
+import { gfm, type Options as GfmOptions } from "micromark-extension-gfm";
+import type { Processor } from "unified";
 import Markdown, { defaultUrlTransform, type ExtraProps, type Options } from "react-markdown";
-import remarkGfm from "remark-gfm";
-import remarkCjkFriendly from "remark-cjk-friendly";
+import remarkCjkFriendly from "remark-cjk-friendly/parseOnly";
+
+// react-markdown only parses Markdown; skipping remark-gfm's gfmToMarkdown
+// keeps mdast-util-to-markdown and table/width serializers out of the initial bundle.
+function remarkGfm(this: Processor, options?: GfmOptions | null) {
+  const data = this.data() as Record<string, unknown[]>;
+  (data.micromarkExtensions ??= []).push(gfm(options ?? {}));
+  (data.fromMarkdownExtensions ??= []).push(gfmFromMarkdown());
+}
 import { PlainText } from "../ui/PlainText";
 import { CHAT_AGGREGATE_CAP, planSource, scanMarkdownSpans, type RawBlock } from "../ui/planSource";
 import { prepareSource } from "./mdSource";
@@ -34,9 +44,6 @@ import { codeText } from "../ui/clipboard";
 import { useLocale } from "../ui/i18n";
 import { t, useT } from "../ui/i18n/chat";
 import { CopyButton } from "../ui/CopyButton";
-import { AgentAvatar } from "../workspace/avatar";
-import { agentNameColor } from "../workspace/agents";
-import type { AgentInfo } from "../domain/client";
 import { DiagramPreview, useDiagramPreview } from "./DiagramPreview";
 import type { DiagramLanguage } from "./diagramTypes";
 
@@ -715,53 +722,6 @@ function remarkDetails() {
   return walk;
 }
 
-type WorkerReport = { agent: AgentInfo; prefix: string };
-const WorkerReportContext = createContext<WorkerReport | null>(null);
-
-export function WorkerReportPrefix({ agent, prefix }: { agent: AgentInfo; prefix: string }) {
-  return (
-    <span className="worker-report-prefix">
-      <span className="worker-report-avatar">
-        <AgentAvatar agent={agent} size={16} inline />
-      </span>
-      <span className="worker-report-agent" style={{ color: agentNameColor(agent.color) }}>
-        {agent.name}
-      </span>{" "}
-      {prefix}
-    </span>
-  );
-}
-
-function WorkerReportIdentity() {
-  const report = useContext(WorkerReportContext);
-  if (!report) return null;
-  return <WorkerReportPrefix agent={report.agent} prefix={report.prefix} />;
-}
-
-// Decorate the first parsed text token in place so a soft line ending, a
-// Setext underline, or any other Markdown after the prefix keeps its meaning.
-function remarkWorkerReport(prefix: string) {
-  return () => (tree: MdNode) => {
-    const walk = (node: MdNode): boolean => {
-      for (const [index, child] of (node.children ?? []).entries()) {
-        if (child.type === "text") {
-          if (child.value?.startsWith(prefix)) {
-            child.value = child.value.slice(prefix.length);
-            node.children!.splice(index, 0, {
-              type: "workerReportIdentity",
-              data: { hName: "worker-report-identity" },
-            });
-          }
-          return true;
-        }
-        if (walk(child)) return true;
-      }
-      return false;
-    };
-    walk(tree);
-  };
-}
-
 function MarkdownImage({ node: _node, src, alt, ...rest }: ComponentProps<"img"> & ExtraProps) {
   const inLink = useContext(InLink);
   const [open, setOpen] = useState(false);
@@ -792,7 +752,6 @@ const mdComponents = {
   table: ScrollTable,
   a: Link,
   code: InlineCode,
-  "worker-report-identity": WorkerReportIdentity,
 };
 // CommonMark opens **…** only where the ** is not stuck between a letter
 // and punctuation: in Chinese prose ("状态是**“done”**。") it stayed literal.
@@ -856,8 +815,6 @@ type MdBlockProps = {
   excerpt?: boolean;
   onOpenRaw?: (block: RawBlock, opener: HTMLElement) => void;
   diagramSlot?: string;
-  workerAgent?: AgentInfo;
-  workerPrefix?: string;
 };
 
 const MdChunk = memo(function MdChunk({
@@ -865,8 +822,6 @@ const MdChunk = memo(function MdChunk({
   thinking,
   diagramSlot,
   extensions,
-  workerAgent,
-  workerPrefix,
 }: Omit<MdBlockProps, "excerpt" | "onOpenRaw">) {
   useLocale();
   const { text, hasMath } = useMemo(() => prepareSource(children, thinking), [children, thinking]);
@@ -885,36 +840,32 @@ const MdChunk = memo(function MdChunk({
   const remark = math?.remark ?? mdRemarkPlugins;
   const remarkPlugins = useMemo(
     () =>
-      refs || paths || workerPrefix || extensions
+      refs || paths || extensions
         ? [
             ...(remark ?? []),
             ...(refs ? [remarkIssueRefs(refs.pattern)] : []),
             ...(paths ? [remarkProsePaths(paths)] : []),
             ...(extensions?.remarkPlugins ?? []),
-            ...(workerPrefix ? [remarkWorkerReport(workerPrefix)] : []),
           ]
         : remark,
-    [refs, paths, remark, workerPrefix, extensions],
+    [refs, paths, remark, extensions],
   );
   const rehype = math?.rehype;
   const rehypePlugins = useMemo(
     () => (extensions ? [...(rehype ?? []), ...(extensions.rehypePlugins ?? [])] : rehype),
     [extensions, rehype],
   );
-  const report = workerAgent && workerPrefix ? { agent: workerAgent, prefix: workerPrefix } : null;
   const block = (
-    <WorkerReportContext.Provider value={report}>
-      <MarkdownSource.Provider value={text}>
-        <Markdown
-          remarkPlugins={remarkPlugins}
-          rehypePlugins={rehypePlugins}
-          components={extensions ? { ...mdComponents, ...extensions.components } : mdComponents}
-          urlTransform={urlTransform}
-        >
-          {text}
-        </Markdown>
-      </MarkdownSource.Provider>
-    </WorkerReportContext.Provider>
+    <MarkdownSource.Provider value={text}>
+      <Markdown
+        remarkPlugins={remarkPlugins}
+        rehypePlugins={rehypePlugins}
+        components={extensions ? { ...mdComponents, ...extensions.components } : mdComponents}
+        urlTransform={urlTransform}
+      >
+        {text}
+      </Markdown>
+    </MarkdownSource.Provider>
   );
   return diagramSlot ? <DiagramSlot value={diagramSlot}>{block}</DiagramSlot> : block;
 });
@@ -924,16 +875,14 @@ function usePlannedMarkdown(
   repairFences: boolean,
   excerpt: boolean,
   onOpenRaw?: (block: RawBlock, opener: HTMLElement) => void,
-  workerPrefix?: string,
 ) {
   const showExcerpt = excerpt || Boolean(onOpenRaw);
   const plan = useMemo(
     () =>
       planSource(repairFences ? repairMarkdownFences(source) : source, {
         aggregateCap: showExcerpt ? CHAT_AGGREGATE_CAP : undefined,
-        workerPrefix,
       }),
-    [source, repairFences, showExcerpt, workerPrefix],
+    [source, repairFences, showExcerpt],
   );
   const rawCtx = useMemo(
     () =>
@@ -948,23 +897,14 @@ export const MdBlock = memo(function MdBlock({
   repairFences = true,
   excerpt = false,
   onOpenRaw,
-  workerPrefix,
   ...rest
 }: MdBlockProps) {
-  const { text, rawCtx } = usePlannedMarkdown(
-    children,
-    repairFences,
-    excerpt,
-    onOpenRaw,
-    workerPrefix,
-  );
+  const { text, rawCtx } = usePlannedMarkdown(children, repairFences, excerpt, onOpenRaw);
   // Keep Provider mounted unconditionally so crossing 24 KB never remounts chunks.
   return (
     <RawBlocksContext.Provider value={rawCtx}>
       <OpenRaw value={onOpenRaw}>
-        <MdChunk {...rest} workerPrefix={workerPrefix}>
-          {text}
-        </MdChunk>
+        <MdChunk {...rest}>{text}</MdChunk>
       </OpenRaw>
     </RawBlocksContext.Provider>
   );
@@ -1082,16 +1022,8 @@ export const StreamingMdBlock = memo(function StreamingMdBlock({
   repairFences = true,
   excerpt = false,
   onOpenRaw,
-  workerAgent,
-  workerPrefix,
 }: MdBlockProps) {
-  const { text, rawCtx } = usePlannedMarkdown(
-    children,
-    repairFences,
-    excerpt,
-    onOpenRaw,
-    workerPrefix,
-  );
+  const { text, rawCtx } = usePlannedMarkdown(children, repairFences, excerpt, onOpenRaw);
   const blocks = useMemo(() => markdownBlocks(text), [text]);
   return (
     <RawBlocksContext.Provider value={rawCtx}>
@@ -1099,12 +1031,7 @@ export const StreamingMdBlock = memo(function StreamingMdBlock({
         {blocks.map((block, i) => (
           <Fragment key={i}>
             {i > 0 && "\n"}
-            <MdChunk
-              thinking={thinking}
-              workerAgent={i === 0 ? workerAgent : undefined}
-              workerPrefix={i === 0 ? workerPrefix : undefined}
-              diagramSlot={i ? `chunk:${i}` : undefined}
-            >
+            <MdChunk thinking={thinking} diagramSlot={i ? `chunk:${i}` : undefined}>
               {block}
             </MdChunk>
           </Fragment>

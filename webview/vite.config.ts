@@ -5,6 +5,7 @@ import react from "@vitejs/plugin-react";
 import { bundleBudget } from "./vite.budget.ts";
 import { elkWorkerAlias } from "./vite.elk.ts";
 import { graphvizWasmAsset } from "./vite.graphviz.ts";
+import { previewProgram } from "./vite.preview.ts";
 
 const backend = `http://127.0.0.1:${process.env.AGENT_TEAM_PORT || 9800}`;
 const outDir = "../dist/webview";
@@ -13,6 +14,7 @@ export default defineConfig({
   plugins: [
     react(),
     graphvizWasmAsset(),
+    previewProgram(),
     elkWorkerAlias(),
     bundleBudget(),
     (() => {
@@ -83,7 +85,7 @@ export default defineConfig({
             },
             {
               name: "markdown-vendor",
-              test: /[\\/]node_modules[\\/](?:react-markdown|remark-(?:parse|rehype|gfm|cjk-friendly)|turndown)[\\/]/,
+              test: /[\\/]node_modules[\\/](?:react-markdown|remark-(?:parse|rehype|gfm|cjk-friendly)|micromark-extension-gfm|mdast-util-gfm|turndown)[\\/]/,
               includeDependenciesRecursively: true,
             },
             {

@@ -158,8 +158,12 @@ export class ProjectManager {
     this.board.close();
   }
 
+  listMetadata(): Project[] {
+    return this.store.list();
+  }
+
   list(): ProjectInfo[] {
-    return this.store.list().map((p) => this.projectInfo(p));
+    return this.listMetadata().map((p) => this.projectInfo(p));
   }
 
   issueSets(): Record<string, ModuleEntry[]> {
@@ -543,6 +547,9 @@ export class ProjectManager {
           sealedAt: Date.now(),
           sealedReason: reason ?? null,
         });
+      // Mark members sealed synchronously before async child/session teardown so
+      // WorkspaceHub.isProjectSealed() reflects the persisted project seal immediately.
+      for (const w of members) w.sealed = true;
       this.dispatch.cancelProjectTimers(id);
       this.reporting.clearProjectMembers(members);
       for (const w of members) {
@@ -712,6 +719,10 @@ export class ProjectManager {
 
   awaitsUserPrompt(w: Workspace): string | undefined {
     return this.reporting.awaitsUserPrompt(w);
+  }
+
+  attentionState(w: Workspace) {
+    return this.reporting.attentionState(w);
   }
 
   awaitsUser(w: Workspace): boolean {

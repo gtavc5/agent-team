@@ -221,6 +221,7 @@ describe("AgentsPanel and SessionTasks localization", () => {
     const awaiting = makeWorkspace("w2", {
       name: "review",
       awaitsUser: true,
+      needsReview: true,
       agents: [],
       projectLink: { projectId: "p1", role: "worker" },
     });
@@ -275,7 +276,7 @@ describe("AgentsPanel and SessionTasks localization", () => {
     expect(dialog.getByRole("button", { name: "清空上下文" })).toBeTruthy();
 
     const awaitingCard = within(container.querySelector('[aria-label="review"]') as HTMLElement);
-    expect(awaitingCard.getByText("待回复")).toBeTruthy();
+    expect(awaitingCard.getByText("待复核")).toBeTruthy();
     expect(awaitingCard.getByTitle("等待你的回复")).toBeTruthy();
     expect(awaitingCard.getByText("暂无代理。")).toBeTruthy();
     expect(awaitingCard.getByLabelText("归档")).toBeTruthy();

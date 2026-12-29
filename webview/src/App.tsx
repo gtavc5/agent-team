@@ -1,6 +1,7 @@
 import { t, useT } from "./ui/i18n/chat";
 import { archiveBlocker } from "../../shared/workspace-types";
 import { Toast, type Notice } from "./ui/Toast";
+import { suppressMotionUntilPointerEnd } from "./ui/useExitMotion";
 import {
   memo,
   useCallback,
@@ -16,8 +17,9 @@ import { SessionLinkContext } from "./chat/messages";
 import type { Peek } from "./sidebar/AgentStack";
 import { useAttention } from "./workspace/attention";
 import { MobileMenuButton } from "./sidebar/MobileMenuButton";
-import { SidebarPane } from "./shell/SidebarPane";
+import { SidebarPane, UsageOverlayHost } from "./shell/SidebarPane";
 import type { BoardTarget } from "./project/board";
+import { usePaletteActions } from "./palette/actions";
 import { PaletteHost } from "./palette/PaletteHost";
 import { useProjectFocus } from "./shell/useProjectFocus";
 import { readSetting, rememberSwitch, writeSetting } from "./workspace/viewSettings";
@@ -134,6 +136,7 @@ const NOOP_SHELL_ACTIONS: WorkspaceShellActions = {
   revealAside: () => {},
   searchJump: () => {},
   openFile: () => {},
+  showPanel: () => {},
   hidePanel: () => {},
   hidePanelOnPhone: () => {},
 };
@@ -203,6 +206,15 @@ function AppShell() {
 
   const appRef = useRef<HTMLDivElement>(null);
   const dragOrigin = useRef(0);
+  const sidebarResize = useRef<{ pointerId: number; release: () => void } | null>(null);
+  const endSidebarResize = useCallback((pointerId?: number) => {
+    const active = sidebarResize.current;
+    if (!active) return;
+    if (pointerId !== undefined && active.pointerId !== pointerId) return;
+    sidebarResize.current = null;
+    active.release();
+  }, []);
+  useEffect(() => () => endSidebarResize(), [endSidebarResize]);
   const sidebarRef = useRef<HTMLDivElement>(null);
   const shellActionsRef = useRef<WorkspaceShellActions>(NOOP_SHELL_ACTIONS);
 
@@ -248,6 +260,16 @@ function AppShell() {
     const t = setTimeout(() => setSidebarShield(false), 400);
     return () => clearTimeout(t);
   }, [sidebarOpen]);
+
+  const [showUsage, setShowUsage] = useState(false);
+  const onOpenUsage = useCallback(() => {
+    setShowUsage((open) => {
+      if (open) return true;
+      recordTelemetry("usage.open", "open");
+      return true;
+    });
+  }, []);
+  const onCloseUsage = useCallback(() => setShowUsage(false), []);
 
   const [baseModal, setBaseModal] = useState<BaseModal | null>(null);
   const closeBaseModal = useCallback(() => setBaseModal(null), []);
@@ -308,8 +330,12 @@ function AppShell() {
   }, []);
   const leaveBoard = useCallback(() => setBoardProjectId(null), []);
 
+  // A replay can remove the selected workspace before recreating it. Only a
+  // deliberate selection (even of the fallback itself) supersedes that request.
+  const navigationGeneration = useRef(0);
   const selectWorkspace = useCallback(
     (id: string, action: SwitchAction = "workspace.switch") => {
+      navigationGeneration.current++;
       navigate(null);
       if (id === selectedWsId.current) return false;
       if (action) {
@@ -358,9 +384,11 @@ function AppShell() {
     [client, setActiveWsId],
   );
   const onReplayDemo = useCallback(() => {
-    const wsId = client.startReplayDemo();
-    selectWorkspace(wsId);
+    const generation = navigationGeneration.current;
     setSidebarOpen(false);
+    client.startReplayDemo((id) => {
+      if (navigationGeneration.current === generation) selectWorkspace(id);
+    });
   }, [client, selectWorkspace]);
 
   const onPeek = useCallback(
@@ -524,6 +552,37 @@ function AppShell() {
     }
   }, [fallbackWsId, activeWsId, setActiveWsId, navigate]);
 
+  const paletteHandlers = useMemo(() => {
+    const show: WorkspaceShellActions["showPanel"] = (panel) => {
+      setSidebarOpen(false);
+      shellActionsRef.current.showPanel(panel);
+    };
+    return {
+      chat: createChat,
+      project: onCreateProject,
+      board: openBoard,
+      usage: onOpenUsage,
+      sidebar: toggleWorkspaceMenu,
+      files: () => show("files"),
+      terminal: () => show("terminal"),
+      context: () => show("stats"),
+      agents: () => show("agents"),
+      archive: client.archiveWorkspace,
+      snapshot: () => void takeSnapshot().catch(() => {}),
+      replay: onReplayDemo,
+    };
+  }, [
+    client,
+    createChat,
+    onCreateProject,
+    openBoard,
+    onOpenUsage,
+    toggleWorkspaceMenu,
+    takeSnapshot,
+    onReplayDemo,
+  ]);
+  const actions = usePaletteActions(palette, activeWsId, selectedWsId, paletteHandlers);
+
   const toasts = (
     <>
       <WorkspaceDialogAlertHost activeWsId={activeWsId} onSelectWorkspace={onPeek} />
@@ -543,6 +602,7 @@ function AppShell() {
         {!hasActiveWs && <div className="toasts">{toasts}</div>}
         {palette && (
           <PaletteHost
+            actions={actions}
             focusSearch={!phone}
             needs={attention.items}
             onWorkspaces={
@@ -590,6 +650,7 @@ function AppShell() {
             peekWsId={peekWsId}
             onPeek={peekFromSidebar}
             onOpenPalette={openPalette}
+            onOpenUsage={onOpenUsage}
             onCreateChat={createChat}
             onSelect={onSelectSidebar}
             onDelete={onDeleteWorkspace}
@@ -630,7 +691,7 @@ function AppShell() {
             );
           }}
           onPointerDown={(event) => {
-            if (event.button !== 0) return;
+            if (event.button !== 0 || sidebarResize.current) return;
             // Snapping the sidebar shut removes its box while the handle keeps capture.
             const handle = event.currentTarget;
             handle.style.setProperty(
@@ -641,7 +702,12 @@ function AppShell() {
               handle.getBoundingClientRect().left +
               handle.offsetWidth / 2 -
               (sidebarRef.current?.offsetWidth ?? 0);
-            handle.setPointerCapture(event.pointerId);
+            handle.setPointerCapture?.(event.pointerId);
+            const entry = { pointerId: event.pointerId, release: () => {} };
+            entry.release = suppressMotionUntilPointerEnd(handle, event.pointerId, () => {
+              if (sidebarResize.current === entry) sidebarResize.current = null;
+            });
+            sidebarResize.current = entry;
           }}
           onPointerMove={(event) => {
             const handle = event.currentTarget;
@@ -649,7 +715,9 @@ function AppShell() {
               "--resize-y",
               `${event.clientY - handle.getBoundingClientRect().top}px`,
             );
-            if (!handle.hasPointerCapture(event.pointerId)) return;
+            const active = sidebarResize.current;
+            if (!active || active.pointerId !== event.pointerId) return;
+            if (!handle.hasPointerCapture?.(event.pointerId)) return;
             const rawWidth = Math.round(event.clientX - dragOrigin.current);
             setDesktopSidebar((sidebar) =>
               rawWidth < SIDEBAR_SNAP
@@ -660,6 +728,9 @@ function AppShell() {
                   },
             );
           }}
+          onPointerUp={(event) => endSidebarResize(event.pointerId)}
+          onPointerCancel={(event) => endSidebarResize(event.pointerId)}
+          onLostPointerCapture={(event) => endSidebarResize(event.pointerId)}
           onDoubleClick={() => setDesktopSidebar({ width: SIDEBAR_DEFAULT, collapsed: false })}
           onKeyDown={(event) => {
             if (!["Enter", "ArrowLeft", "ArrowRight"].includes(event.key)) return;
@@ -691,6 +762,9 @@ function AppShell() {
           shellActionsRef={shellActionsRef}
         />
 
+        {showUsage && (
+          <UsageOverlayHost onClose={onCloseUsage} onSelectWorkspace={onSelectSidebar} />
+        )}
         <WorkspaceModalsHost
           activeWsId={activeWsId}
           base={baseModal}

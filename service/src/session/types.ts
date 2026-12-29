@@ -135,9 +135,16 @@ export interface SendHooks {
 
 export type { ExtensionUiEvent, ExtensionUiSnapshot, UiChange } from "../../../shared/extension-ui";
 
-export type UiDialogResult = "accepted" | "invalid" | "not_found";
+export type UiDialogResponder =
+  import("../../../shared/ui-dialog").UiDialogActor | "lead" | "system";
 
-export type { UiDialogMethod, UiDialogRequest, UiDialogResponse } from "../../../shared/ui-dialog";
+export type {
+  UiDialogResult,
+  UiDialogMethod,
+  UiDialogRequest,
+  UiDialogResolveReason,
+  UiDialogResponse,
+} from "../../../shared/ui-dialog";
 
 export interface DispatchedReportProbeResult {
   found: boolean;

@@ -39,12 +39,8 @@ import type {
   MessageQuote,
   WorkspaceInfo,
 } from "../workspace/types";
-import {
-  asideForwardRef,
-  originLabel,
-  Workspace,
-  type WorkspaceCallbacks,
-} from "../workspace/workspace";
+import { asideForwardRef } from "../workspace/aside-state";
+import { originLabel, Workspace, type WorkspaceCallbacks } from "../workspace/workspace";
 import type { WorkspaceRegistry } from "./workspace-registry";
 import type { WsClientHub } from "./ws-hub";
 
@@ -64,6 +60,7 @@ export interface AsideHubDeps {
   isProjectSealed: (w: Workspace) => boolean;
   toolsFor: (w: Workspace) => ReturnType<import("../project/manager").ProjectManager["toolsFor"]>;
   makeCallbacks: (id: string) => WorkspaceCallbacks;
+  attachEvents?: (workspace: Workspace) => void;
   listInfo: (w: Workspace) => WorkspaceInfo;
   unarchiveWorkspace: (w: Workspace) => boolean;
   cancelRetries: (w: Workspace) => void;
@@ -864,6 +861,7 @@ export class AsideHub {
           advisors: {},
         },
       );
+      this.deps.attachEvents?.(aside);
       // Registered only after all advisors/branches succeed; failures leave no discoverable aside.
     }
     // Existing aside stays archived untouched until advisors below succeed.

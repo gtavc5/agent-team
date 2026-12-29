@@ -7,6 +7,7 @@ import {
   yaatLayout,
   ensurePrivateDir,
 } from "../storage/layout";
+import type { RunGate } from "../storage/run-gate";
 import { performance } from "node:perf_hooks";
 
 export const DEPLOY_RETRY = "Deployment is sealing this server. Retry shortly.";
@@ -51,6 +52,8 @@ export class DeployControl {
     private readonly leaseMs = 20_000,
     private readonly blockingWorkspaces?: () => BlockingWorkspace[],
     private readonly blockerDetails?: () => BlockerDetails,
+    private readonly memory?: (top?: number) => Promise<unknown>,
+    private readonly gate?: RunGate,
   ) {}
 
   get sealed(): boolean {
@@ -61,6 +64,7 @@ export class DeployControl {
     if (!lease || lease !== this.lease) return;
     clearTimeout(lease.timer);
     this.lease = undefined;
+    if (!this.retiring) this.gate?.unseal();
     lease.controller.abort();
     if (!this.retiring && !this.closed) queueMicrotask(this.resumed);
   }
@@ -97,7 +101,19 @@ export class DeployControl {
     };
   }
 
-  async request(msg: Record<string, unknown>) {
+  request(msg: { cmd: "memory"; top?: number }): Promise<unknown>;
+  request(msg: Record<string, unknown>): Promise<ReturnType<DeployControl["status"]>>;
+  async request(msg: Record<string, unknown>): Promise<unknown> {
+    if (msg.cmd === "memory") {
+      if (!this.memory) throw new Error("Unavailable command");
+      const rawTop = msg.top;
+      if (
+        rawTop !== undefined &&
+        (typeof rawTop !== "number" || !Number.isInteger(rawTop) || rawTop < 1 || rawTop > 100)
+      )
+        throw new Error("Invalid top value");
+      return this.memory(rawTop);
+    }
     const state = this.status();
     if (msg.cmd === "status") {
       // A sealed dependency install can outlast the crash-recovery lease.
@@ -130,6 +146,7 @@ export class DeployControl {
       return this.status();
     }
     if (this.sealed || Object.values(state.blockers).some(Boolean)) return state;
+    if (this.gate && !this.gate.seal()) return state;
     const lease: Lease = {
       id,
       expires: performance.now() + this.leaseMs,
@@ -149,6 +166,7 @@ export class DeployControl {
     } finally {
       this.retiring = false;
       this.retirement = undefined;
+      if (!this.lease) this.gate?.unseal();
       if (!this.lease && !this.closed) queueMicrotask(this.resumed);
     }
     return this.status();

@@ -49,6 +49,9 @@
   }
   &.ap-session-flat {
     --ap-pad: 4px;
+    & > .ap-info:first-child {
+      border-top: 0;
+    }
     background: transparent;
     border: 0;
     border-radius: 0;
@@ -150,6 +153,18 @@
   min-width: 0;
   padding-block: 12px;
   border-top: 1px solid var(--glass-divider);
+}
+.ap-session > .dialog-preview {
+  margin: 0 var(--ap-pad) 10px;
+  padding-inline-start: 8px;
+  border-inline-start: 2px solid var(--warning);
+}
+.decision-tag,
+.review-tag {
+  flex: none;
+  color: var(--warning);
+  font-size: var(--fs-tag);
+  font-weight: 600;
 }
 .ap-dirty {
   display: block;
@@ -658,7 +673,8 @@
     & :is(.ap-agent-state, .ap-goal, .ap-identity:not(:has(.ap-more)), .ap-meta) {
       padding-inline-end: var(--space-4);
     }
-    & .ap-info {
+    & .ap-info,
+    & > .dialog-preview {
       margin-inline-end: var(--space-4);
     }
     & .ap-session-foot {
@@ -688,6 +704,10 @@
       inset-inline-end: 0;
       top: min(50%, 38px);
       translate: 0 -50%;
+    }
+    /* Keep Stop's touch target inside the header, clear of Open & answer. */
+    &:has(> .dialog-preview) .ap-brief .ap-actions {
+      top: calc(var(--hit-row) / 2);
     }
   }
   .agents-panel {

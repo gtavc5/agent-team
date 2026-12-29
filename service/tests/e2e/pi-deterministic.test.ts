@@ -281,7 +281,7 @@ it.skipIf(!process.env.CI && !process.env.PI_BINARY && !subagents)(
         await bridge.close();
         api.closeAllConnections();
         await new Promise<void>((resolve) => api.close(() => resolve()));
-        fs.rmSync(root, { recursive: true, force: true });
+        fs.rmSync(root, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
       }
     });
     await once(api.listen(0, "127.0.0.1"), "listening");
@@ -728,6 +728,7 @@ async function runDeterministicPiScenario() {
         await seen("ui_dialog_resolved", (f) => f.requestId === dialog.requestId, offset);
         expect(await piResolution).toEqual([
           expect.objectContaining({ requestId: dialog.requestId, cancelled: kind === "timeout" }),
+          kind === "timeout" ? "timed_out" : "answered",
         ]);
         await done(lead, `pi-e2e-selected:${kind === "click" ? "blue" : "cancelled"}`);
         expect(session(lead).pendingUiDialogs).toEqual([]);
@@ -1211,7 +1212,7 @@ async function runDeterministicPiScenario() {
     vi.unstubAllEnvs();
     for (const dir of dirs)
       await collectFailure(() => {
-        fs.rmSync(dir, { recursive: true, force: true });
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
         expect(fs.existsSync(dir)).toBe(false);
       });
     if (failures.length === 1) throw failures[0];

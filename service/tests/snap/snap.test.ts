@@ -126,13 +126,8 @@ describe("native Codex background work", () => {
         });
       if (end === "finish") tape.entries.push(...finish);
       if (end === "exit") tape.entries.push(close);
-      const states: string[] = [];
-      const result = await replay("codex", tape, await loadFixture("codex", "session-lifecycle"), {
-        onNewMessage() {},
-        onMessageDone() {},
-        onStreamEvent() {},
-        onAgentState: (_ws, _agent, state) => states.push(state),
-      });
+      const result = await replay("codex", tape, await loadFixture("codex", "session-lifecycle"));
+      const states = result.states;
       const session = result.sessions[0];
       if (end === "abort") {
         expect(session.isRunning).toBe(false);

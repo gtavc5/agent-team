@@ -133,14 +133,23 @@ export class ProjectReporting {
 
   // A dialog can change the question flag or prompt preview without changing overall waiting.
   showAwaiting(w: Workspace, refresh = false): void {
-    const waiting = this.awaitsUser(w);
+    const next = this.attentionState(w);
+    const prev = w.projectedAttention;
+    const waiting = next.pendingDecision || next.needsReview;
     const prompt = waiting ? this.awaitsUserPrompt(w) : undefined;
     const promptChanged =
       waiting &&
       (!this.projectedAwaitsPrompt.has(w) || this.projectedAwaitsPrompt.get(w) !== prompt);
-    if (!refresh && waiting === w.projectedAwaitsUser && !promptChanged) return;
-    if (waiting && !w.projectedAwaitsUser) w.unseen++;
-    w.projectedAwaitsUser = waiting;
+    if (
+      !refresh &&
+      next.pendingDecision === prev.pendingDecision &&
+      next.needsReview === prev.needsReview &&
+      !promptChanged
+    )
+      return;
+    if (!prev.pendingDecision && (next.pendingDecision || (next.needsReview && !prev.needsReview)))
+      w.unseen++;
+    w.projectedAttention = next;
     if (waiting) this.projectedAwaitsPrompt.set(w, prompt);
     else this.projectedAwaitsPrompt.delete(w);
     this.deps.host.persistWorkspace(w);
@@ -164,12 +173,18 @@ export class ProjectReporting {
     return reply ? extractWaitingPrompt(reply.content) : undefined;
   }
 
-  awaitsUser(w: Workspace): boolean {
+  attentionState(w: Workspace) {
     const link = w.projectLink;
-    return (
-      w.hasPendingDialogs ||
-      (!!link && !this.deps.store.get(link.projectId)?.archivedAt && awaitsUser(w))
-    );
+    return {
+      pendingDecision: w.hasPendingDialogs,
+      needsReview:
+        !!link && !this.deps.store.get(link.projectId)?.archivedAt && workerNeedsReview(w),
+    };
+  }
+
+  awaitsUser(w: Workspace): boolean {
+    const { pendingDecision, needsReview } = this.attentionState(w);
+    return pendingDecision || needsReview;
   }
 
   // After a restart: workers that still owe their lead a word (a turn the
@@ -599,9 +614,10 @@ export class ProjectReporting {
           const agent = target.resolveAgent();
           if (!agent || (target.isArchived && !this.deps.host.restoreWorkspace(target))) continue;
           const failure = report.kind === "failure";
+          const content = report.payload.text ?? "";
           const body = failure
-            ? (report.payload.text ?? "")
-            : `${report.kind === "final" ? "Finished" : "Progress"}:\n\n${report.payload.text}`;
+            ? content
+            : `${report.kind === "final" ? "Finished" : "Progress"}:\n\n${content}`;
           const header = failure
             ? silentNoticeHeader(report.workerName, report.workerWsId)
             : `[From session "${report.workerName}" (${report.workerWsId})]`;
@@ -614,7 +630,8 @@ export class ProjectReporting {
               name: report.workerName,
               role: failure ? "panel" : "worker",
             },
-            body,
+            content,
+            report.kind,
           );
           journal.updateLeadDelivery(report.reportId, { state: "enqueued" });
         }
@@ -641,11 +658,6 @@ export class ProjectReporting {
 // the task or on what the user wrote since, ended without calling finish_task
 // and was not superseded by a later successful finish_task in the workspace.
 // Not what it answered the lead later, nor a turn that failed or was cut off.
-export function awaitsUser(w: Workspace): boolean {
-  if (w.hasPendingDialogs) return true;
-  return waitingReply(w) !== undefined;
-}
-
 function waitingReply(w: Workspace): Message | undefined {
   const link = w.projectLink;
   if (link?.role !== "worker" || link.unreported) return undefined;
@@ -677,6 +689,14 @@ function waitingReply(w: Workspace): Message | undefined {
     }
   }
   return best;
+}
+
+function workerNeedsReview(w: Workspace): boolean {
+  return waitingReply(w) !== undefined;
+}
+
+export function awaitsUser(w: Workspace): boolean {
+  return w.hasPendingDialogs || workerNeedsReview(w);
 }
 
 function lastReportIndex(messages: Message[]): number {

@@ -7,7 +7,8 @@ import {
   type QuestionItem,
 } from "../../../shared/questions";
 import type { UiDialogRequest } from "../../../shared/ui-dialog";
-import { loadQuestionDraft, saveQuestionDraft } from "../state/questionDrafts";
+import { formatQuestionDraft, loadQuestionDraft, saveQuestionDraft } from "../state/questionDrafts";
+import { CopyButton } from "../ui/CopyButton";
 
 function QuestionField({
   question: q,
@@ -82,12 +83,14 @@ function QuestionField({
 export function QuestionForm({
   dialog,
   disabled,
+  expired = false,
   cancel,
   stop,
   submit,
 }: {
   dialog: UiDialogRequest;
   disabled: boolean;
+  expired?: boolean;
   cancel: ReactNode;
   stop: () => void;
   submit: (answers: QuestionAnswer[]) => void;
@@ -95,20 +98,22 @@ export function QuestionForm({
   const tr = useWorkspaceT();
   const [answers, setAnswers] = useState(() => loadQuestionDraft(dialog));
   const questions = dialog.questions ?? [];
+  const draftText = expired ? formatQuestionDraft(questions, answers) : "";
   return (
     <form
       onSubmit={(e) => {
         e.preventDefault();
-        if (validQuestionAnswers(questions, answers)) submit(answers);
+        if (!expired && validQuestionAnswers(questions, answers)) submit(answers);
       }}
     >
-      <fieldset disabled={disabled} className="question-fields">
+      <fieldset disabled={disabled || expired} className="question-fields">
         {questions.map((q, i) => (
           <QuestionField
             key={q.id}
             question={q}
             answer={answers[i]}
             change={(a) => {
+              if (expired) return;
               const next = answers.map((v, j) => (i === j ? a : v));
               saveQuestionDraft(dialog, next);
               setAnswers(next);
@@ -125,11 +130,19 @@ export function QuestionForm({
         >
           {tr("stopTurn")}
         </button>
+        {draftText && (
+          <CopyButton
+            className="btn-secondary icon-btn"
+            label={tr("copyDraft")}
+            text={() => draftText}
+            source={draftText}
+          />
+        )}
         {cancel}
         <button
           type="submit"
           className="btn-primary"
-          disabled={disabled || !validQuestionAnswers(questions, answers)}
+          disabled={disabled || expired || !validQuestionAnswers(questions, answers)}
         >
           {tr("submit")}
         </button>

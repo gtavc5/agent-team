@@ -42,6 +42,52 @@ const issuePage = (p = project, modules = issues) => {
 };
 
 describe("the issues view", () => {
+  it("lands on a module or its group without putting an ID in the search field", () => {
+    const { update } = renderBoard(project, {
+      issues,
+      target: { kind: "module", id: "14-features" },
+    });
+    expect(rows()).toEqual(["10-06#1"]);
+    update(project, { target: { kind: "group", moduleId: "02-hosting", id: "chain" } });
+    expect(screen.getByRole<HTMLInputElement>("searchbox").value).toBe("");
+    expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Host chains" }));
+    expect(rows()).toContain("09-23#12");
+    expect(rows()).not.toContain("10-06#1");
+  });
+
+  it("orders modules, groups and rows by their best match and counts filtered issues", () => {
+    issuePage(project, [
+      mod("other", {
+        issues: [
+          issue("report", { text: "mentions F7" }),
+          issue("obsolete", { text: "F7 obsolete" }),
+        ],
+      }),
+      mod("ui", {
+        groups: [
+          {
+            id: "labels",
+            title: "Labels",
+            issues: [issue("label", { text: "also mentions F7" })],
+            objectives: [],
+          },
+          {
+            id: "drawer",
+            title: "Drawer",
+            issues: [issue("badge", { text: "F7" }), issue("F7")],
+            objectives: [],
+          },
+        ],
+      }),
+    ]);
+    const search = screen.getByRole("searchbox");
+    fireEvent.change(search, { target: { value: "F7 -obsolete" } });
+    expect(rows()).toEqual(["F7", "badge", "label", "report"]);
+    expect(nav().getByRole("button", { name: /All modules\s*4$/ })).toBeTruthy();
+    fireEvent.change(search, { target: { value: 'drawer AND "F7" OR "also mentions"' } });
+    expect(rows().sort()).toEqual(["F7", "badge", "label"]);
+  });
+
   it("exposes the full tag in the issue list and detail", () => {
     const longTag = "cross-platform-".repeat(6);
     const { container } = issuePage(project, [

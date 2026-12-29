@@ -37,7 +37,7 @@ beforeEach(() => {
 afterEach(() => {
   store.close();
   vi.useRealTimers();
-  rmSync(root, { recursive: true, force: true });
+  rmSync(root, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
 });
 
 test("claims by current route and wall time without waiting for the timer", () => {

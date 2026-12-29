@@ -1,4 +1,6 @@
 import * as crypto from "crypto";
+import { previewBridge } from "../../../../shared/html-preview-bridge";
+import program from "./preview-program";
 import type * as http from "http";
 import {
   buildHtmlPreviewSnapshot,
@@ -15,7 +17,8 @@ interface HtmlPreviewGrant {
   timer: NodeJS.Timeout;
   expiresAt: number;
   snapshot: HtmlPreviewSnapshot;
-  csp: string;
+  mode: HtmlPreviewMode;
+  scopePrefix: string;
 }
 
 const GRANT_TTL_MS = 5 * 60_000;
@@ -63,9 +66,14 @@ function deriveOriginBase(req: http.IncomingMessage, clientBase: unknown): strin
   }
 }
 
-function buildDocumentCsp(mode: HtmlPreviewMode, scopePrefix: string): string {
-  const sandbox = mode === "interactive" ? "sandbox allow-scripts" : "sandbox";
-  const scriptSrc = mode === "interactive" ? `'unsafe-inline' ${scopePrefix}` : "'none'";
+function buildDocumentCsp(mode: HtmlPreviewMode, scopePrefix: string, nonce?: string): string {
+  const sandbox = mode === "interactive" || nonce ? "sandbox allow-scripts" : "sandbox";
+  const scriptSrc =
+    mode === "interactive"
+      ? `'unsafe-inline' ${scopePrefix}`
+      : nonce
+        ? `'nonce-${nonce}'`
+        : "'none'";
   const connectSrc = mode === "interactive" ? scopePrefix : "'none'";
   return [
     sandbox,
@@ -208,7 +216,8 @@ export class HtmlPreviews {
       expiresAt,
       timer: setTimeout(() => this.revoke(capability), Math.max(0, expiresAt - Date.now())).unref(),
       snapshot: snap,
-      csp: buildDocumentCsp(previewMode, originBase + prefix),
+      mode: previewMode,
+      scopePrefix: originBase + prefix,
     });
     json(res, 200, {
       id,
@@ -247,7 +256,7 @@ export class HtmlPreviews {
 
     res.statusCode = 200;
     res.setHeader("Content-Type", asset.contentType);
-    res.setHeader("Content-Length", asset.body.length);
+    let body = asset.body;
     res.setHeader("Cache-Control", "private, no-store");
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Referrer-Policy", "no-referrer");
@@ -255,7 +264,18 @@ export class HtmlPreviews {
 
     if (asset.ext === ".html" || asset.ext === ".htm") {
       res.setHeader("Permissions-Policy", PERMISSIONS_POLICY);
-      res.setHeader("Content-Security-Policy", grant.csp);
+      const token = new URLSearchParams(req.url?.split("?")[1]).get("embed");
+      const embed = key === grant.snapshot.entryName && token && /^[a-f0-9]{32}$/.test(token);
+      const nonce = embed ? crypto.randomBytes(16).toString("hex") : undefined;
+      if (nonce && token) {
+        // No untrusted bytes before the parser-blocking script, even for malformed documents.
+        const source = asset.body.toString("utf8").replace(/^\s*<!doctype\s+html\s*>/i, "");
+        body = Buffer.from(`<!doctype html>${previewBridge(nonce, token, program)}${source}`);
+      }
+      res.setHeader(
+        "Content-Security-Policy",
+        buildDocumentCsp(grant.mode, grant.scopePrefix, nonce),
+      );
     } else if (asset.ext === ".svg") {
       res.setHeader("Access-Control-Allow-Origin", "*");
       res.setHeader(
@@ -266,6 +286,7 @@ export class HtmlPreviews {
       res.setHeader("Access-Control-Allow-Origin", "*");
     }
 
-    res.end(req.method === "HEAD" ? undefined : asset.body);
+    res.setHeader("Content-Length", body.length);
+    res.end(req.method === "HEAD" ? undefined : body);
   }
 }

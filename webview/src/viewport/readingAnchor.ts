@@ -56,6 +56,8 @@ export function restoreReadingPosition(el: HTMLElement, position: ReadingPositio
   el.scrollTop += row.top - el.getBoundingClientRect().top - Math.max(position.offset, -row.height);
 }
 
+export const TAIL_DETACH_DISTANCE = 150;
+
 // Upward or far-off-bottom motion releases following; reaching bottom reattaches unless trimming slack.
 export function scrollFollowsTail(
   following: boolean,
@@ -67,7 +69,9 @@ export function scrollFollowsTail(
 ): boolean {
   const upward = scrollTop < lastTop;
   if (!(hadSlack && upward) && atBottom) return true;
-  return scrollTop !== lastTop && (upward || distFromBottom > 150) ? false : following;
+  return scrollTop !== lastTop && (upward || distFromBottom > TAIL_DETACH_DISTANCE)
+    ? false
+    : following;
 }
 
 export type ResizeAction = "reattach-bottom" | "pin-bottom" | "restore-anchor" | "none";

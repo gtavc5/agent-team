@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useRef, useSyncExternalStore, type RefObject } from "react";
+import {
+  createContext,
+  useCallback,
+  useEffect,
+  useRef,
+  useSyncExternalStore,
+  type RefObject,
+} from "react";
 
 export const SELECTION_OVERLAY_SELECTOR =
   ".btn-pick-toggle, .pick-shell, .box-capture-overlay, .page-box-layer, [data-box-capture-trigger]";
@@ -176,7 +183,9 @@ export function useManagedPopover(
   );
 }
 
-type BoxCaptureListener = () => void;
+export const PanelPenContext = createContext<((available: boolean) => void) | null>(null);
+
+type BoxCaptureListener = (mode: "box" | "pen") => void;
 const boxCaptureListeners = new Set<BoxCaptureListener>();
 const availabilityListeners = new Set<() => void>();
 
@@ -205,8 +214,8 @@ export function useBoxCaptureAvailable(): boolean {
   );
 }
 
-export function requestBoxCapture(): boolean {
+export function requestBoxCapture(mode: "box" | "pen" = "box"): boolean {
   if (boxCaptureListeners.size === 0) return false;
-  for (const listener of boxCaptureListeners) listener();
+  for (const listener of boxCaptureListeners) listener(mode);
   return true;
 }

@@ -186,6 +186,12 @@ export class HistoryDb {
     this.nextSeq.delete(session);
   }
 
+  cacheStats(): { sessions: number; entries: number } {
+    let entries = 0;
+    for (const hashes of this.written.values()) entries += hashes.size;
+    return { sessions: this.written.size, entries };
+  }
+
   // Everything in the file itself, none left in its -wal: a copy of
   // history.db alone is then the whole history.
   checkpoint(): void {

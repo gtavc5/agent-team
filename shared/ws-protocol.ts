@@ -7,7 +7,7 @@ import type { QuotaState } from "./quota";
 import { discussionRounds, type DiscussionRounds } from "./room-targets.ts";
 import type { StreamEvent, ThinkingStats } from "./stream-events";
 import type { TracePage, TraceTarget, TraceWindow } from "./subagent-trace";
-import type { UiDialogRequest } from "./ui-dialog";
+import type { UiDialogRequest, UiDialogResolveReason } from "./ui-dialog";
 import type {
   AgentPreset,
   AsideResult,
@@ -54,7 +54,14 @@ export type ClientWsMessage =
   | { type: "refresh_quota"; force?: boolean; providers?: string[] }
   | { type: "recheck_codex_auth" }
   | { type: "list_turns"; wsId: string; reqId: string }
-  | { type: "load_messages"; workspaceId: string; before?: number | null; limit?: number }
+  | {
+      type: "load_messages";
+      workspaceId: string;
+      before?: number | null;
+      after?: number | null;
+      around?: string | null;
+      limit?: number;
+    }
   | { type: "load_message_details"; workspaceId: string; messageId: string }
   | ({ type: "load_subagent_trace"; requestId: number } & TraceTarget & TraceWindow)
   | {
@@ -100,7 +107,15 @@ export type ClientWsMessage =
   | { type: "rename_project"; projectId: string; name: string }
   | { type: "delete_project"; projectId: string }
   | { type: "list_dirs"; prefix?: string }
-  | { type: "search"; query?: string; palette?: boolean; scope?: SearchScope }
+  | {
+      type: "search";
+      query?: string;
+      palette?: boolean;
+      scope?: SearchScope;
+      files?: boolean;
+      activeProjectId?: string;
+      offset?: number;
+    }
   | { type: "create_chat" }
   | { type: "rename_chat"; workspaceId: string; title: string }
   | { type: "promote_chat"; workspaceId: string }
@@ -259,9 +274,12 @@ export interface WorkspaceMessagesFrame {
   workspaceId: string;
   messages: WireMessage[];
   hasMore?: boolean;
+  hasNewer?: boolean;
   extensionUi?: ExtensionUiSnapshot[];
   pendingDialogs?: UiDialogRequest[];
   before?: number | null;
+  after?: number | null;
+  around?: string | null;
   asides?: WorkspaceMessagesFrame[];
 }
 
@@ -287,10 +305,21 @@ export interface MessageDoneFrame {
   interrupted?: boolean;
 }
 
+export const MAX_ADMITTED_REQUEST_IDS = 128;
+
+export function isAdmittedIntentId(value: unknown): value is string {
+  // Old clients sent per-tab counters as strings; those must never deduplicate across tabs.
+  return (
+    typeof value === "string" &&
+    /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i.test(value)
+  );
+}
+
 export interface InitFrame {
   type: "init";
   uiPrefs?: UiPrefs;
   sessionSearch?: boolean;
+  historyWindow?: boolean;
   quota?: QuotaState;
   buildId?: string;
   workspaces?: WireWorkspaceInfo[];
@@ -302,6 +331,8 @@ export interface InitFrame {
   commandsByAgent?: CommandsByAgent;
   extensionUi?: ExtensionUiSnapshot[];
   pendingDialogs?: UiDialogRequest[];
+  // Workspace ID -> send UUID -> whether admission was conversational.
+  admittedRequestIds?: Record<string, Record<string, boolean>>;
   config: InitConfigPayload;
   hosts?: HostInfo[];
   projects?: WireProjectInfo[];
@@ -343,8 +374,12 @@ export type ServerWsMessage =
   | { type: "codex_auth_update"; codexAuth?: CodexAuthState | null }
   | { type: "extension_ui"; event: ExtensionUiEvent }
   | { type: "ui_dialog_request"; dialog: UiDialogRequest }
-  | ({ type: "ui_dialog_rejected"; reason: string } & UiDialogIdentity)
-  | ({ type: "ui_dialog_resolved"; dialog?: UiDialogRequest } & UiDialogIdentity)
+  | ({ type: "ui_dialog_rejected"; reason: string; expired?: boolean } & UiDialogIdentity)
+  | ({
+      type: "ui_dialog_resolved";
+      dialog?: UiDialogRequest;
+      reason?: UiDialogResolveReason;
+    } & UiDialogIdentity)
   | { type: "agent_added"; workspaceId: string; agent: WireAgentInfo }
   | { type: "agent_updated"; workspaceId: string; agent: WireAgentInfo }
   | { type: "agent_removed"; workspaceId: string; agentId: string }
@@ -393,7 +428,15 @@ export type ServerWsMessage =
       runAt: number;
     }
   | TracePage
-  | { type: "search_results"; query: string; hits: SearchHit[]; scope?: SearchScope }
+  | {
+      type: "search_results";
+      query: string;
+      hits: SearchHit[];
+      scope?: SearchScope;
+      files?: boolean;
+      more?: boolean;
+      offset?: number;
+    }
   | { type: "dirs"; prefix: string; dirs: string[] }
   | { type: "quota_snapshot"; quota: QuotaState }
   | ({ type: "system_status"; fastCommand?: true } & SystemStatus)
@@ -464,6 +507,14 @@ const SERVER_WS_TYPE_LIST: readonly ServerWsType[] = [
 ];
 
 export const SERVER_WS_TYPES: ReadonlySet<ServerWsType> = new Set(SERVER_WS_TYPE_LIST);
+
+const UI_DIALOG_RESOLVE_REASONS: ReadonlySet<UiDialogResolveReason> = new Set([
+  "answered",
+  "cancelled",
+  "timed_out",
+  "stopped",
+  "not_found",
+]);
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -548,15 +599,19 @@ export function isServerWsMessage(value: unknown): value is ServerWsMessage {
         typeof value.workspaceId === "string" &&
         typeof value.agentId === "string" &&
         typeof value.processGeneration === "number" &&
-        typeof value.requestId === "string"
+        typeof value.requestId === "string" &&
+        (value.expired === undefined || typeof value.expired === "boolean")
       );
     case "ui_dialog_resolved":
       return (
-        (isRecord(value.dialog) && typeof value.dialog.requestId === "string") ||
-        (typeof value.workspaceId === "string" &&
-          typeof value.agentId === "string" &&
-          typeof value.processGeneration === "number" &&
-          typeof value.requestId === "string")
+        (value.reason === undefined ||
+          (typeof value.reason === "string" &&
+            UI_DIALOG_RESOLVE_REASONS.has(value.reason as UiDialogResolveReason))) &&
+        ((isRecord(value.dialog) && typeof value.dialog.requestId === "string") ||
+          (typeof value.workspaceId === "string" &&
+            typeof value.agentId === "string" &&
+            typeof value.processGeneration === "number" &&
+            typeof value.requestId === "string"))
       );
     case "agent_added":
     case "agent_updated":
@@ -615,7 +670,7 @@ export function isServerWsMessage(value: unknown): value is ServerWsMessage {
         typeof value.ok === "boolean"
       );
     case "send_receipt":
-      return value.requestId !== undefined;
+      return typeof value.requestId === "string";
     case "schedule_created":
       return typeof value.runAt === "number";
     case "subagent_trace_page":
@@ -711,6 +766,10 @@ function parseAsideAdvisorSpec(raw: unknown): AsideAdvisorSpec | null {
   return raw as unknown as AsideAdvisorSpec;
 }
 
+export const SEARCH_PAGE_SIZE = 50;
+export const SEARCH_FILES_PAGE_SIZE = 20;
+export const MAX_SEARCH_OFFSET = 50_000;
+
 export function parseClientWsMessage(raw: Record<string, unknown>): ParseClientWsResult {
   const type = raw.type;
   if (!isClientWsType(type)) {
@@ -773,12 +832,26 @@ export function parseClientWsMessage(raw: Record<string, unknown>): ParseClientW
       }
       const before =
         raw.before === null ? null : typeof raw.before === "number" ? raw.before : undefined;
+      const after =
+        raw.after === null ? null : typeof raw.after === "number" ? raw.after : undefined;
+      const around =
+        raw.around === null
+          ? null
+          : typeof raw.around === "string" && raw.around.length > 0
+            ? raw.around
+            : undefined;
+      const activeCursors = [before != null, after != null, around != null].filter(Boolean).length;
+      if (activeCursors > 1) {
+        return { ok: false, error: `Invalid ${type} payload` };
+      }
       return {
         ok: true,
         message: {
           type,
           workspaceId: raw.workspaceId,
           ...(before !== undefined ? { before } : {}),
+          ...(after !== undefined ? { after } : {}),
+          ...(around !== undefined ? { around } : {}),
           ...(optNumber(raw.limit) !== undefined ? { limit: optNumber(raw.limit) } : {}),
         },
       };
@@ -967,18 +1040,33 @@ export function parseClientWsMessage(raw: Record<string, unknown>): ParseClientW
         },
       };
 
-    case "search":
+    case "search": {
       if (raw.scope !== undefined && (raw.palette !== true || !isSearchScope(raw.scope)))
         return { ok: false, error: "Invalid search scope" };
+      const rawOffset = raw.offset;
+      if (
+        rawOffset !== undefined &&
+        (typeof rawOffset !== "number" ||
+          !Number.isInteger(rawOffset) ||
+          rawOffset < 0 ||
+          rawOffset > MAX_SEARCH_OFFSET)
+      )
+        return { ok: false, error: "Invalid search offset" };
       return {
         ok: true,
         message: {
           type,
           ...(optString(raw.query) !== undefined ? { query: optString(raw.query) } : {}),
           ...(raw.palette === true && { palette: true }),
+          ...(raw.files === true && { files: true }),
+          ...(optString(raw.activeProjectId) !== undefined
+            ? { activeProjectId: optString(raw.activeProjectId) }
+            : {}),
+          ...(rawOffset !== undefined && rawOffset > 0 && { offset: rawOffset }),
           ...(raw.scope !== undefined && { scope: raw.scope }),
         },
       };
+    }
 
     case "rename_chat": {
       if (typeof raw.workspaceId !== "string" || typeof raw.title !== "string" || !raw.title.trim())

@@ -8,16 +8,13 @@ import { FakeHost } from "./fakes";
 const restoreWorkspace = (state: ReturnType<Workspace["getState"]>, host?: FakeHost) =>
   Workspace.fromState(state, workspaceRegistry(host));
 
-function makeWorkspace(
-  model = "gpt-5.6-terra",
-  callbacks: Parameters<typeof createWorkspace>[1] = {},
-) {
+function makeWorkspace(model = "gpt-5.6-terra") {
   const host = new FakeHost();
   const {
     ws,
     agent: agentInfo,
     emit,
-  } = createWorkspace(host, callbacks, model, {
+  } = createWorkspace(host, {}, model, {
     backend: model.startsWith("gpt-") ? "codex" : "pi",
   });
   const session = host.lastSession!;
@@ -106,10 +103,10 @@ it.each(["gpt-6-astra[1m]", "deepseek-v4-pro"])(
   "only enables /fast for supported models (%s)",
   async (model) => {
     let notice: string | undefined;
-    const { ws, session, emit, agentMsgs } = makeWorkspace(model, {
-      onExtensionUi: ({ change }) => {
-        if (change.kind === "notify") notice = change.message;
-      },
+    const { ws, session, emit, agentMsgs } = makeWorkspace(model);
+    ws.on((event) => {
+      if (event.type === "extension_ui" && event.event.change.kind === "notify")
+        notice = event.event.change.message;
     });
     const before = ws.messages.length;
     await ws.sendMessage("/fast on");

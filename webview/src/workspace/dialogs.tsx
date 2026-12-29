@@ -1,6 +1,6 @@
 import { useState, useRef, useEffect, useMemo, useId, type CSSProperties } from "react";
 import { catalogMatch, splitAcpEffortModel } from "../../../shared/models";
-import type { TelemetryAction, TelemetryConfirmation } from "../../../shared/telemetry";
+import type { TelemetryAction } from "../../../shared/telemetry";
 import { recordTelemetry } from "../ui/telemetry";
 import { useWorkspaceT } from "../ui/i18n/workspace";
 import { EffortSelect, effortOf } from "./EffortSelect";
@@ -11,67 +11,8 @@ import { DialogFrame } from "./DialogFrame";
 import { copyText } from "../ui/clipboard";
 
 import { dedupeLogicalModels, isCodexSetup, needsCodexSetup, usableModels } from "./models";
+export { ConfirmDialog } from "./ConfirmDialog";
 export const CODEX_LOGIN_COMMAND = "npx codex login";
-
-// Small modal confirmation used for destructive actions (purging archived
-// workspaces). Enter confirms, Escape cancels.
-export function ConfirmDialog({
-  title,
-  body,
-  confirmLabel,
-  danger = false,
-  telemetryAction,
-  onConfirm,
-  onClose,
-}: {
-  title: string;
-  body: string;
-  confirmLabel?: string;
-  danger?: boolean;
-  telemetryAction?: TelemetryConfirmation;
-  onConfirm: () => void;
-  onClose: () => void;
-}) {
-  const tr = useWorkspaceT();
-  const resolvedConfirmLabel = confirmLabel ?? tr("confirm");
-  const opened = useRef<TelemetryConfirmation>(undefined);
-  useEffect(() => {
-    if (telemetryAction && opened.current !== telemetryAction)
-      recordTelemetry(telemetryAction, "open");
-    opened.current = telemetryAction;
-  }, [telemetryAction]);
-  const cancel = () => {
-    if (telemetryAction) recordTelemetry(telemetryAction, "cancel");
-    onClose();
-  };
-  return (
-    <DialogFrame title={title} className="dialog-confirm" onClose={cancel}>
-      <p className="dialog-body">{body}</p>
-      <div className="dialog-actions">
-        <button
-          data-dialog-focus={danger ? "" : undefined}
-          type="button"
-          className="btn-secondary"
-          onClick={cancel}
-        >
-          {tr("cancel")}
-        </button>
-        <button
-          data-dialog-focus={danger ? undefined : ""}
-          type="button"
-          className={danger ? "btn-danger" : "btn-primary"}
-          onClick={() => {
-            if (telemetryAction) recordTelemetry(telemetryAction, "confirm");
-            onConfirm();
-            onClose();
-          }}
-        >
-          {resolvedConfirmLabel}
-        </button>
-      </div>
-    </DialogFrame>
-  );
-}
 
 function cancelAddDialog(
   action: Extract<TelemetryAction, `dialog.add_${string}`>,
@@ -210,7 +151,7 @@ export function AddAgentDialog({
   return (
     <DialogFrame
       className="agent-dialog"
-      title={newChat ? "New chat" : tr("addAgentTitle")}
+      title={newChat ? tr("newChatTitle") : tr("addAgentTitle")}
       onClose={cancel}
       suspended={suspended}
       onSubmit={(event) => {
@@ -263,12 +204,12 @@ export function AddAgentDialog({
       <div className="agent-settings">
         {newChat && (
           <label className="dialog-field chat-title">
-            <span>Chat title</span>
+            <span>{tr("chatTitleLabel")}</span>
             <input
               data-dialog-focus
               value={title}
               onChange={(e) => setTitle(e.target.value)}
-              placeholder="New chat"
+              placeholder={tr("newChatTitle")}
             />
           </label>
         )}
@@ -293,7 +234,7 @@ export function AddAgentDialog({
         </div>
 
         <label className="dialog-field">
-          <span>{newChat ? "Agent name" : tr("nameOrUsePreset")}</span>
+          <span>{newChat ? tr("agentNameLabel") : tr("nameOrUsePreset")}</span>
           <input
             data-dialog-focus={newChat ? undefined : true}
             value={customName}
@@ -315,7 +256,11 @@ export function AddAgentDialog({
           </label>
         )}
       </div>
-      <FormActions label={newChat ? "Create chat" : tr("add")} disabled={!model} onClose={cancel} />
+      <FormActions
+        label={newChat ? tr("createChat") : tr("add")}
+        disabled={!model}
+        onClose={cancel}
+      />
     </DialogFrame>
   );
 }

@@ -10,6 +10,7 @@ import {
 } from "react";
 import { InlineMd, NoLinks, type IssueRefs } from "../chat/markdown";
 import type { Evidence, IssueModule, IssueModules, IssueState, Objective } from "../domain/client";
+import { rankBoardItems, scoreIssue } from "./board";
 import { formatRelative } from "../ui/format";
 import {
   DEFAULT_ISSUE_FILTER,
@@ -157,12 +158,14 @@ export function IssueNav({
 export function IssueList({
   shown,
   grouped,
+  fullModule,
   selected,
   onSelect,
 }: {
   shown: IssueEntry[];
   // All modules: each under its title.
   grouped: boolean;
+  fullModule?: IssueModule;
   selected: string | null;
   onSelect: (id: string) => void;
 }) {
@@ -174,15 +177,16 @@ export function IssueList({
     );
     el?.scrollIntoView?.({ block: "nearest" });
   }, [selected]);
-  const modules = [...new Set(shown.map((e) => e.module))];
+  const modules = fullModule ? [fullModule] : [...new Set(shown.map((e) => e.module))];
   return (
     <div ref={boxRef}>
       {modules.map((m) => {
         const mine = shown.filter((e) => e.module === m);
         const groups = [...new Set(mine.map((e) => e.group))];
+        if (fullModule) groups.push(...m.groups.filter((g) => !groups.includes(g)));
         return (
           <section key={m.id} className="bp-group">
-            {grouped && (
+            {(grouped || !mine.length) && (
               <h3 className="bp-group-title bi-module-title" title={m.id}>
                 {m.title}
               </h3>
@@ -196,7 +200,9 @@ export function IssueList({
               <div key={g?.id ?? ""} className="bi-group">
                 {g && (
                   <div className="bi-group-head">
-                    <h4 className="bi-group-title">{g.title}</h4>
+                    <h4 className="bi-group-title" tabIndex={-1} data-group={g.id}>
+                      {g.title}
+                    </h4>
                     {g.notes && (
                       <p className="bi-group-notes">
                         <InlineMd>{issueSummary(g.notes)}</InlineMd>
@@ -345,9 +351,13 @@ export function useIssueBoard(issues: IssueModules, activate: (mode: "issues") =
   );
   const entries = useMemo(() => issueEntries(issues), [issues]);
   const byObjective = useMemo(() => issuesByObjective(entries), [entries]);
+  const ranked = useMemo(
+    () => rankBoardItems(entries, issueFilter.search, scoreIssue),
+    [entries, issueFilter.search],
+  );
   const shownIssues = useMemo(
-    () => entries.filter((e) => issueMatches(e, issueFilter)),
-    [entries, issueFilter],
+    () => ranked.filter((e) => issueMatches(e, issueFilter)),
+    [ranked, issueFilter],
   );
   const currentIssue = entries.find((e) => e.issue.id === selectedIssue) ?? null;
   const openIssues = entries.filter(isOpen).length;
@@ -358,7 +368,7 @@ export function useIssueBoard(issues: IssueModules, activate: (mode: "issues") =
       setSelectedIssue(id);
       if (entry)
         setIssueFilter((filter) =>
-          issueMatches(entry, filter)
+          ranked.includes(entry) && issueMatches(entry, filter)
             ? filter
             : {
                 ...DEFAULT_ISSUE_FILTER,
@@ -366,7 +376,7 @@ export function useIssueBoard(issues: IssueModules, activate: (mode: "issues") =
               },
         );
     },
-    [activate, entries],
+    [activate, entries, ranked],
   );
   const issueRefs = useMemo<IssueRefs | null>(() => {
     const pattern = issueIdPattern(entries.map((e) => e.issue.id));
@@ -378,6 +388,7 @@ export function useIssueBoard(issues: IssueModules, activate: (mode: "issues") =
   return {
     modules,
     entries,
+    ranked,
     byObjective,
     shownIssues,
     currentIssue,
@@ -411,6 +422,15 @@ export function IssueBoard({
   const tr = useProjectT();
   const { entries, issueFilter, shownIssues, currentIssue, selectedIssue, setSelectedIssue } =
     state;
+  // A module or group can still carry notes after its last issue was closed.
+  const fullModule =
+    issueFilter.module &&
+    !issueFilter.search &&
+    !issueFilter.tags.length &&
+    !issueFilter.evidence.length &&
+    issueFilter.states.length === ISSUE_STATES.length
+      ? state.modules.find((m) => m.id === issueFilter.module)
+      : undefined;
   const brokenModules = issues.filter(isBrokenModule);
   const duplicates = useMemo(() => duplicateIds(issues), [issues]);
   return (
@@ -426,15 +446,16 @@ export function IssueBoard({
             })}
           </div>
         ))}
-        {entries.length === 0 ? (
+        {!fullModule && entries.length === 0 ? (
           brokenModules.length === 0 && <div className="bp-empty">{tr("emptyIssues")}</div>
-        ) : shownIssues.length === 0 ? (
+        ) : !fullModule && shownIssues.length === 0 ? (
           <div className="bp-empty">{tr("nothingMatches")}</div>
         ) : (
           links(
             <IssueList
               shown={shownIssues}
               grouped={issueFilter.module === null}
+              fullModule={fullModule}
               selected={selectedIssue}
               onSelect={setSelectedIssue}
             />,

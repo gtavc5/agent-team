@@ -19,7 +19,7 @@ import {
 import { configureTelemetry, recordTelemetry } from "../ui/telemetry";
 import { ClientStore, HIDDEN_FLUSH_MS, type ClientState } from "./clientStore";
 import type { LiveNotice } from "./extensionUi";
-import { clearQuestionDraft, reconcileQuestionDrafts } from "./questionDrafts";
+import { clearQuestionDraft, loadQuestionDraft, reconcileQuestionDrafts } from "./questionDrafts";
 import {
   AsideResultTracker,
   CancelQueuedTracker,
@@ -63,6 +63,7 @@ export class ServerClient {
   // several owners (jump seek, opened aside card, workspace sync) can ask
   // for the same first page in one commit, and it must go out once.
   private readonly initialLoads = new Set<string>();
+  private readonly messagePeeks = new Map<string, Array<(msg: Message | undefined) => void>>();
   private stopped = true;
   private tabCue?: { title: string; icon: HTMLLinkElement };
   private turnSequence = 0;
@@ -74,6 +75,7 @@ export class ServerClient {
       retainInactive: this.mode === "live",
       onReconcileQuestionDrafts: reconcileQuestionDrafts,
       onClearQuestionDraft: clearQuestionDraft,
+      onLoadQuestionDraft: loadQuestionDraft,
     });
     this.steerTracker = new SteerQueuedTracker((keys) => this.store.setPendingSteers(keys));
     this.transport = new WsTransport({
@@ -83,10 +85,13 @@ export class ServerClient {
       },
       onOpen: (epoch) => {
         this.initialLoads.clear();
+        this.messagePeeks.clear();
         this.store.setConnected(true, epoch);
         this.refreshQuota(false);
       },
       onClose: () => {
+        this.messagePeeks.clear();
+        this.store.clearLoadingHistory();
         this.failInFlightRequests(UNKNOWN_STEER_ERROR);
         this.store.setConnected(false);
         this.store.setRecheckingCodexAuth(false);
@@ -140,7 +145,7 @@ export class ServerClient {
   };
 
   private failInFlightRequests(steerError?: string): void {
-    this.sendTracker.failAll();
+    this.sendTracker.markDisconnected();
     this.cancelTracker.failAll();
     this.steerTracker.failAll(steerError);
     this.turnRequest = undefined;
@@ -156,6 +161,7 @@ export class ServerClient {
       case "init": {
         configureTelemetry(msg.config?.telemetryEnabled === true);
         this.store.applyFrame(msg, this.transport.getEpoch());
+        this.sendTracker.reconcileInit(msg.admittedRequestIds);
         const { workspaces, asides } = this.store.getState();
         const ids = new Set([...workspaces, ...asides].map((w) => w.id));
         for (const id of this.wantedDetails.keys()) if (!ids.has(id)) this.wantedDetails.delete(id);
@@ -176,18 +182,30 @@ export class ServerClient {
       }
       case "workspace_messages": {
         const { workspaceId } = msg;
-        // Only a first-page reply retires an initial load; a paged (older)
+        if (msg.around != null && msg.messages.length <= 1) {
+          const peekKey = `${workspaceId}\0${msg.around}`;
+          const callbacks = this.messagePeeks.get(peekKey);
+          if (callbacks) {
+            this.messagePeeks.delete(peekKey);
+            const found = msg.messages.find((m) => m.id === msg.around);
+            for (const cb of callbacks) cb(found);
+            const ws = this.store.getState().workspaces.find((w) => w.id === workspaceId);
+            if (ws?.loadingAround !== msg.around) break;
+          }
+        }
+        // Only a first-page reply retires an initial load; a paged (older/newer/around)
         // reply must not clear a still-pending first page.
-        if (!msg.before) this.initialLoads.delete(workspaceId);
+        if (!msg.before && !msg.after && !msg.around) this.initialLoads.delete(workspaceId);
         if (Array.isArray(msg.asides)) {
           for (const child of msg.asides) {
-            if (!child.before) {
+            if (!child.before && !child.after && !child.around) {
               this.initialLoads.delete(child.workspaceId);
             }
           }
         }
         this.store.applyFrame(msg);
         const { workspaces, asides } = this.store.getState();
+        for (const message of msg.messages) this.sendTracker.reconcileMessage(workspaceId, message);
         for (const page of [msg, ...(msg.asides ?? [])]) {
           const wanted = this.wantedDetails.get(page.workspaceId);
           if (!wanted?.size) continue;
@@ -250,6 +268,11 @@ export class ServerClient {
         this.traceTracker.deliver(msg);
         break;
 
+      case "new_message":
+        this.store.applyFrame(msg);
+        this.sendTracker.reconcileMessage(msg.workspaceId, msg.message);
+        break;
+
       case "message_removed":
         this.cancelTracker.noteMessageRemoved(msg.workspaceId, msg.messageId);
         this.store.applyFrame(msg);
@@ -299,9 +322,11 @@ export class ServerClient {
           // on that root's epoch so they can load themselves standalone.
           if (typeof msg.workspaceId === "string" && msg.workspaceId) {
             this.store.markRefreshAttempted([msg.workspaceId]);
+            this.store.clearLoadingHistory([msg.workspaceId]);
             this.initialLoads.delete(msg.workspaceId);
           } else {
             this.store.markRefreshAttempted(this.initialLoads);
+            this.store.clearLoadingHistory();
             this.initialLoads.clear();
           }
         }
@@ -318,6 +343,10 @@ export class ServerClient {
     // Transcript choices reset when the reader switches rooms.
     this.wantedDetails.clear();
     this.store.setActiveTranscript(workspaceId);
+  };
+
+  dismissExpiredDialog = (key: string): void => {
+    this.store.dismissExpiredDialog(key);
   };
 
   dismissNotice = (notice: LiveNotice): void => {
@@ -499,8 +528,22 @@ export class ServerClient {
   clearContext = (workspaceId: string, agentId: string): boolean =>
     this.send({ type: "clear_context", workspaceId, agentId });
 
-  searchServer = (query: string, scope?: SearchScope): boolean =>
-    this.send({ type: "search", query, scope, palette: true });
+  searchServer = (
+    query: string,
+    scope?: SearchScope,
+    files?: boolean,
+    activeProjectId?: string,
+    offset?: number,
+  ): boolean =>
+    this.send({
+      type: "search",
+      query,
+      scope,
+      palette: true,
+      ...(files && { files: true }),
+      ...(activeProjectId && { activeProjectId }),
+      ...(offset && offset > 0 ? { offset } : {}),
+    });
 
   listDirs = (prefix: string): boolean => this.send({ type: "list_dirs", prefix });
 
@@ -521,6 +564,7 @@ export class ServerClient {
     if (sent) {
       this.store.updateDialog(dialog, {
         answeredEpoch: this.transport.getEpoch(),
+        cancelling: answer.cancelled,
         rejection: undefined,
       });
     }
@@ -555,6 +599,67 @@ export class ServerClient {
     return requested;
   };
 
+  loadMessagesAfter = (wsId: string, after: number, pageSize = 50): boolean => {
+    const requested = this.send({
+      type: "load_messages",
+      workspaceId: wsId,
+      after,
+      limit: pageSize,
+    });
+    if (requested) {
+      recordTelemetry("chat.history_page");
+      this.store.markLoadingNewer(wsId, after);
+    }
+    return requested;
+  };
+
+  loadMessagesAround = (wsId: string, around: string, pageSize = 60): boolean => {
+    const requested = this.send({
+      type: "load_messages",
+      workspaceId: wsId,
+      around,
+      limit: pageSize,
+    });
+    if (requested) {
+      recordTelemetry("chat.history_page");
+      this.store.markLoadingAround(wsId, around);
+    }
+    return requested;
+  };
+
+  cancelLoadingAround = (wsId: string): void => {
+    this.store.cancelLoadingAround(wsId);
+  };
+
+  // Fetch a single cold message (e.g. quoting from Time Machine) without moving the transcript window.
+  peekMessage = (
+    wsId: string,
+    messageId: string,
+    receive: (msg: Message | undefined) => void,
+  ): (() => void) => {
+    const key = `${wsId}\0${messageId}`;
+    const existing = this.messagePeeks.get(key);
+    if (existing) {
+      existing.push(receive);
+    } else {
+      const requested = this.send({
+        type: "load_messages",
+        workspaceId: wsId,
+        around: messageId,
+        limit: 1,
+      });
+      if (!requested) return () => {};
+      this.messagePeeks.set(key, [receive]);
+    }
+    return () => {
+      const list = this.messagePeeks.get(key);
+      if (!list) return;
+      const idx = list.indexOf(receive);
+      if (idx >= 0) list.splice(idx, 1);
+      if (list.length === 0) this.messagePeeks.delete(key);
+    };
+  };
+
   // An open trace can refetch as new events arrive. Its toggle is tracked
   // at the UI, not here at the effect-driven request.
   requestSubagentTrace = (
@@ -586,13 +691,18 @@ export class ServerClient {
     this.send({ type: "cancel_subagent", workspaceId: wsId, agentId, taskId });
   };
 
-  // Plays the synthetic rendering-review fixture through the same dispatch
-  // path as live server frames. Returns the demo workspace id.
-  startReplayDemo = (): string => {
-    void import("../dev/replayFixture").then(({ startDemoReplay }) =>
-      startDemoReplay(this.handleServerMessage).catch((e) => console.error("[replay-demo]", e)),
-    );
-    return "replay-demo";
+  // The lazy replay deletes and then creates its workspace on separate frames.
+  // Selecting before creation would trigger the missing-workspace fallback.
+  startReplayDemo = (onCreated: (id: string) => void): void => {
+    void import("../dev/replayFixture")
+      .then(({ startDemoReplay, DEMO_WS_ID }) =>
+        startDemoReplay((frame) => {
+          this.handleServerMessage(frame);
+          if (frame.type === "workspace_created" && frame.workspace.id === DEMO_WS_ID)
+            onCreated(DEMO_WS_ID);
+        }),
+      )
+      .catch((e) => console.error("[replay-demo]", e));
   };
 
   // Resolves to whether the message went out; the caller keeps the draft
@@ -628,7 +738,7 @@ export class ServerClient {
     }
     const outcome = await new Promise<SendOutcome>((resolve) => {
       const requestId = this.sendTracker.nextId();
-      this.sendTracker.track(requestId, (result, conversational) => {
+      this.sendTracker.track(requestId, wsId, (result, conversational) => {
         resolve(result);
         if (conversational && source === "composer") onConversation?.();
       });

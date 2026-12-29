@@ -56,38 +56,89 @@ class PendingRegistry<T> {
   }
 }
 
+export const RECONNECT_RECONCILE_TIMEOUT_MS = 10_000;
+
+function createIntentId(): string {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  // randomUUID needs a secure context; getRandomValues also works on plain HTTP.
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 15) | 64;
+  bytes[8] = (bytes[8] & 63) | 128;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+type PendingSend = {
+  workspaceId: string;
+  onDone: (outcome: SendOutcome, conversational?: boolean) => void;
+  expiresAt: number;
+  disconnected?: true;
+};
+
 export class SendTracker {
-  private next = 0;
-  private readonly pending = new PendingRegistry<
-    (outcome: SendOutcome, conversational?: boolean) => void
-  >();
+  private readonly pending = new PendingRegistry<PendingSend>();
 
   nextId(): string {
-    return String(++this.next);
+    return createIntentId();
   }
 
   track(
     requestId: string,
-    onDone: (outcome: SendOutcome, conversational?: boolean) => void,
+    workspaceId: string,
+    onDone: PendingSend["onDone"],
     timeoutMs = 120_000,
   ): void {
-    this.pending.register(requestId, onDone, timeoutMs, (finish) => finish("unknown"));
+    this.pending.register(
+      requestId,
+      { workspaceId, onDone, expiresAt: Date.now() + timeoutMs },
+      timeoutMs,
+      (send) => send.onDone("unknown"),
+    );
+  }
+
+  markDisconnected(): void {
+    const now = Date.now();
+    for (const id of [...this.pending.keys()]) {
+      const send = this.pending.get(id)!;
+      if (send.disconnected) continue;
+      send.disconnected = true;
+      const ms = Math.max(0, Math.min(send.expiresAt - now, RECONNECT_RECONCILE_TIMEOUT_MS));
+      this.pending.register(id, send, ms, (entry) => entry.onDone("unknown"));
+    }
+  }
+
+  reconcileInit(admittedRequestIds: Record<string, Record<string, boolean>> | undefined): void {
+    if (!admittedRequestIds) return;
+    for (const id of [...this.pending.keys()]) {
+      const send = this.pending.get(id);
+      const conversational = send && admittedRequestIds[send.workspaceId]?.[id];
+      // The snapshot is bounded and may precede admission. A later page can still prove it.
+      if (typeof conversational === "boolean") this.accept(id, conversational);
+    }
+  }
+
+  reconcileMessage(workspaceId: string, message: Message): void {
+    const id = message.clientRequestId;
+    if (!id || message.kind !== "user") return;
+    if (this.pending.get(id)?.workspaceId === workspaceId) {
+      this.accept(id, message.clientRequestConversational);
+    }
   }
 
   accept(requestId: string, conversational?: boolean): void {
-    this.pending.take(requestId)?.("accepted", conversational);
+    this.pending.take(requestId)?.onDone("accepted", conversational);
   }
 
   reject(requestId: string): void {
-    this.pending.take(requestId)?.("rejected");
+    this.pending.take(requestId)?.onDone("rejected");
   }
 
   notSent(requestId: string): void {
-    this.pending.take(requestId)?.("not_sent");
+    this.pending.take(requestId)?.onDone("not_sent");
   }
 
   failAll(): void {
-    for (const finish of this.pending.drain()) finish("unknown");
+    for (const send of this.pending.drain()) send.onDone("unknown");
   }
 }
 

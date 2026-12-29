@@ -180,6 +180,7 @@ const FIXTURES: Array<[Backend, string]> = [
   ["pi", "tools-bash-edit"],
   ["pi", "crash-and-restore"],
   ["pi", "pi-subagents-foreground"],
+  ["pi", "pi-subagents-foreground-error"],
   ["pi", "pi-subagents-async"],
   ["pi", "pi-subagents-busy"],
   ["pi", "panel-tools-roundtrip"],
@@ -550,12 +551,16 @@ describe("broadcast parity", () => {
           const done = frames.filter(
             (f) => f.type === "stream_event" && (f.event as StreamEvent).kind === "subagent_done",
           );
-          expect(done).toHaveLength(2);
+          const previews =
+            name === "pi-subagents-foreground"
+              ? [["hold_fixture"], ["bash", "bash"]]
+              : name === "pi-subagents-foreground-error"
+                ? [["hold_fixture"]]
+                : [[], []];
+          expect(done).toHaveLength(previews.length);
           const registry = new HostRegistry();
           registry.register(new LocalHost("local", "Local"));
           const reopened = Workspace.fromState(clone(workspaceState), registry).getInfo();
-          const previews =
-            name === "pi-subagents-foreground" ? [["hold_fixture"], ["bash", "bash"]] : [[], []];
           for (const [child, frame] of done.entries()) {
             const toolNames = previews[child];
             const subagent = (frame.event as StreamEvent).subagent!;
@@ -563,10 +568,13 @@ describe("broadcast parity", () => {
             expect(subagent.events).toBeUndefined();
             const index = messages.findIndex((m) => m.id === frame.messageId);
             const taskId = subagent.taskId;
+            const stored = messages[index].events?.find(
+              (e) => e.kind === "subagent_done" && e.subagent?.taskId === taskId,
+            )?.subagent;
             const page = readTracePage(1, messages[index].events, taskId, { limit: 2 });
             expect(page).toMatchObject({
               events: toolNames.map((toolName) => ({ kind: "tool_use", toolName })),
-              result: subagent.summary,
+              result: stored?.summary,
               totalEvents: toolNames.length,
               revision: subagent.transcriptRevision,
               hasMore: false,

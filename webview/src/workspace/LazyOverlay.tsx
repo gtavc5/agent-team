@@ -23,6 +23,8 @@ type OverlayProps<P extends object> = {
   contentKey?: Key;
   properties: P;
   loading: ReactNode;
+  // Replacing the native input mid-composition would interrupt the IME.
+  holdLoading?: boolean;
   error: (retry: () => void) => ReactNode;
 };
 
@@ -43,6 +45,7 @@ function LoadAttempt<P extends object>({
   contentKey,
   properties,
   loading,
+  holdLoading,
   error,
   retry,
 }: OverlayProps<P> & { retry: () => void }) {
@@ -80,6 +83,7 @@ function LoadAttempt<P extends object>({
     };
   }, [loader]);
 
+  if (holdLoading) return loading;
   if (current.failed) return error(retry);
   const Content = current.content;
   if (!Content) return loading;

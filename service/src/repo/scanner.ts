@@ -72,7 +72,8 @@ export class GitScanner<T extends GitTarget> {
       // A failed lookup keeps the previous PR unless the branch moved, so a
       // flaky gh call does not make the link flicker.
       const next = pr ?? (branchChanged ? null : entry.pr);
-      if (!sameFields(entry.pr, next, "url", "title", "state", "draft", "checks")) entry.pr = next;
+      if (!sameFields(entry.pr, next, "number", "url", "title", "state", "draft", "checks", "base"))
+        entry.pr = next;
     }
 
     // Push to every target that is out of date: the folder changed, or the

@@ -1,5 +1,5 @@
 import { readHistoryPart } from "./history-references";
-import { parseQueryClauses } from "../../../shared/search-query";
+import { parseSearchQuery } from "../../../shared/search-query";
 import * as fs from "fs";
 import * as path from "path";
 import { QUOTA_STALE_AFTER, type QuotaState } from "../../../shared/quota";
@@ -232,7 +232,7 @@ export function projectQueries(deps: ProjectQueryDeps): QueryTools {
       const kinds: EntryKind[] =
         requestedKinds ??
         (search.call ? ["tool_output"] : search.tool ? ["tool_call", "tool_output"] : ["said"]);
-      const clauses = parseQueryClauses(query ?? "");
+      const { clauses } = parseSearchQuery(query ?? "", { dictation: false });
       const result = await host.history.search({
         ...search,
         terms: clauses.length === 1 ? clauses[0] : [],

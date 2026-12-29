@@ -6,6 +6,8 @@ import { formatRelative } from "../ui/format";
 import type { SessionInfo } from "./board";
 import {
   primaryObjectiveId,
+  rankBoardItems,
+  scoreObjective,
   areaCounts,
   compareObjectives,
   isBroken,
@@ -54,16 +56,17 @@ export function useObjectiveBoard(
     [project.objectives],
   );
   const rel = useMemo(() => relations(objectives), [objectives]);
-  const shown = useMemo(
-    () => objectives.filter((o) => matches(o, filter)).sort(compareObjectives),
-    [objectives, filter],
+  const ranked = useMemo(
+    () => rankBoardItems([...objectives].sort(compareObjectives), filter.search, scoreObjective),
+    [objectives, filter.search],
   );
+  const shown = useMemo(() => ranked.filter((o) => matches(o, filter)), [ranked, filter]);
   const current = objectives.find((o) => o.id === selected) ?? null;
-  const onBoard = objectives.filter((o) => !o.archived);
+  const onBoard = ranked.filter((o) => !o.archived && (!filter.area || o.area === filter.area));
   const counts = Object.fromEntries(
     STATUSES.map((s) => [s, onBoard.filter((o) => o.status === s).length]),
   ) as Record<ObjectiveStatus, number>;
-  const archivedCount = objectives.length - onBoard.length;
+  const archivedCount = objectives.filter((o) => o.archived).length;
 
   // A selection whose objective is gone (deleted by the lead) is dropped, so
   // it neither swallows the next Escape nor comes back by itself.
@@ -81,7 +84,7 @@ export function useObjectiveBoard(
     activate();
     setSelected(id);
     // One the filter hides is shown: its archive or its status, all areas.
-    if (o && !matches(o, filter)) {
+    if (o && !shown.includes(o)) {
       setFilter({
         area: null,
         statuses: [...new Set([...filter.statuses, o.status])],
@@ -92,6 +95,7 @@ export function useObjectiveBoard(
   };
   return {
     objectives,
+    ranked,
     shown,
     current,
     rel,
@@ -109,13 +113,13 @@ export function useObjectiveBoard(
 
 export function ObjectiveNav({ state }: { state: ReturnType<typeof useObjectiveBoard> }) {
   const tr = useProjectT();
-  const { objectives, filter, counts, archivedCount, setFilter, setSelected } = state;
+  const { objectives, ranked, filter, counts, archivedCount, setFilter, setSelected } = state;
   const toggleStatus = (s: ObjectiveStatus) =>
     setFilter((f) => ({
       ...f,
       statuses: f.statuses.includes(s) ? f.statuses.filter((x) => x !== s) : [...f.statuses, s],
     }));
-  const inView = objectives.filter((o) => matches(o, { ...filter, area: null })).length;
+  const inView = ranked.filter((o) => matches(o, { ...filter, area: null })).length;
 
   return (
     <nav className="bp-nav" aria-label={tr("filtersLabel")}>
@@ -128,7 +132,7 @@ export function ObjectiveNav({ state }: { state: ReturnType<typeof useObjectiveB
           <span className="bp-area-name">{tr("allAreas")}</span>
           <span className="bp-count">{inView}</span>
         </button>
-        {areaCounts(objectives, filter).map((a) => (
+        {areaCounts(objectives, ranked, filter).map((a) => (
           <button
             key={a.area}
             className={`bp-area${filter.area === a.area ? " active" : ""}${a.count ? "" : " empty"}`}
@@ -213,6 +217,7 @@ export function ObjectiveBoard({
             objectives={shown}
             rel={rel}
             grouped={filter.area === null}
+            searching={!!filter.search.trim()}
             selected={selected}
             sessions={sessions}
             issues={byObjective}
@@ -260,6 +265,7 @@ function ObjectiveList({
   objectives,
   rel,
   grouped,
+  searching,
   selected,
   sessions,
   issues,
@@ -268,6 +274,7 @@ function ObjectiveList({
   objectives: Objective[];
   rel: Map<string, Relations>;
   grouped: boolean;
+  searching: boolean;
   selected: string | null;
   sessions: Map<string, SessionInfo>;
   issues: Map<string, IssueEntry[]>;
@@ -275,10 +282,10 @@ function ObjectiveList({
 }) {
   const boxRef = useRef<HTMLDivElement>(null);
   useEffect(() => reveal(boxRef.current, selected), [selected]);
+  const areas = [...new Set(objectives.map((o) => o.area))];
+  if (!searching) areas.sort();
   const groups = grouped
-    ? [...new Set(objectives.map((o) => o.area))]
-        .sort()
-        .map((area) => ({ area, items: objectives.filter((o) => o.area === area) }))
+    ? areas.map((area) => ({ area, items: objectives.filter((o) => o.area === area) }))
     : [{ area: null, items: objectives }];
   return (
     <div ref={boxRef}>

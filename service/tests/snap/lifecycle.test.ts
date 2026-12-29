@@ -22,7 +22,7 @@ async function fixture(
     const rows = readLifecycle(dir, "ws");
     return { rows, ...replayed };
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
   }
 }
 

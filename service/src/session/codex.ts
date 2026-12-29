@@ -64,6 +64,7 @@ import {
   type SessionConfig,
   type SessionState,
   type StreamEvent,
+  type UiDialogResponder,
   type UiDialogResponse,
 } from "./types";
 import { isTokenCount, type UsageRecorder } from "./usage-observation";
@@ -429,7 +430,7 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
       agentId: this.config.agentId ?? "",
       processGeneration: this.generation,
     }),
-    (e, r) => this.emit(e, r),
+    (e, r, reason) => this.emit(e, r, reason),
   );
 
   private readonly recovery = new CodexRecovery();
@@ -480,11 +481,16 @@ export class CodexSession extends HostSessionBase implements ManagedBackend {
     return this.questions.requests;
   }
 
-  async respondToUiDialog(id: string, response: UiDialogResponse) {
+  async respondToUiDialog(
+    id: string,
+    response: UiDialogResponse,
+    actor: UiDialogResponder = "user",
+  ) {
+    if (actor !== "user") return "forbidden";
     // A reply racing Stop waits for the interrupt decision. A failed interrupt
     // leaves the original request open, while an accepted one invalidates it.
     if (this.questionInterrupt) await this.questionInterrupt;
-    return this.questions.respond(id, response);
+    return this.questions.respond(id, response, actor);
   }
 
   get isRunning(): boolean {

@@ -31,6 +31,11 @@ export function historyOf(baseDir: string): HistoryDb {
   return histories.get(file)!;
 }
 
+export function historyCacheStats(baseDir: string): { sessions: number; entries: number } {
+  const file = diskSpelling(historyFile(baseDir));
+  return histories.get(file)?.cacheStats() ?? { sessions: 0, entries: 0 };
+}
+
 export function closeHistory(baseDir: string): void {
   const file = diskSpelling(historyFile(baseDir));
   histories.get(file)?.close();
@@ -101,6 +106,7 @@ function indexedState(value: unknown, id: string, file: string): WorkspaceState 
     !Number.isFinite(value.createdAt) ||
     (value.lastActivityAt !== undefined && !Number.isFinite(value.lastActivityAt)) ||
     (value.archivedAt != null && !Number.isFinite(value.archivedAt)) ||
+    (value.sealed !== undefined && typeof value.sealed !== "boolean") ||
     !Array.isArray(value.agents) ||
     !value.agents.every(validIndexedAgent) ||
     new Set(value.agents.map((agent: { id: string }) => agent.id)).size !== value.agents.length ||
@@ -217,8 +223,8 @@ export function loadAll(baseDir: string, onUnavailable?: Unavailable): Workspace
     }
     if (!results.length && !fs.statSync(layout.historyFile, { throwIfNoEntry: false })?.size)
       throw new Error("Missing workspace history database");
-    // Archived histories stay on disk until opened.
-    if (ws.archivedAt == null) {
+    // Archived and sealed histories stay on disk until opened.
+    if (ws.archivedAt == null && !ws.sealed) {
       try {
         ws.messages = loadWorkspaceMessages(baseDir, ws.id);
       } catch (error) {

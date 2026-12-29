@@ -31,7 +31,7 @@ beforeAll(() => {
   fs.symlinkSync(base, path.join(root, "out"), dirLink);
 });
 
-afterAll(() => fs.rmSync(base, { recursive: true, force: true }));
+afterAll(() => fs.rmSync(base, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 }));
 
 it("maps board paths and confines symlinks to the project", () => {
   const link = path.join(base, "repo-link");

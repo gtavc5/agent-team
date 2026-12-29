@@ -9,8 +9,8 @@ export const transportMessages = {
     "zh-CN": "未连接。请重新连接后再试。",
   },
   deliveryUnconfirmed: {
-    en: "Delivery is unconfirmed. Check the conversation before sending again.",
-    "zh-CN": "尚未确认送达。请先查看会话，再决定是否重发。",
+    en: "Delivery unconfirmed\nCheck the conversation before sending again.",
+    "zh-CN": "尚未确认送达\n请先查看会话，再决定是否重发。",
   },
   deliveryNotSent: {
     en: "Not connected: the message was not sent. You can retry.",

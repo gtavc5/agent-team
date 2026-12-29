@@ -1,5 +1,5 @@
 import { useT } from "../ui/i18n/chat";
-import { memo, useMemo, useRef } from "react";
+import { lazy, memo, Suspense, useMemo, useRef } from "react";
 import type { IssueModules, UiDialogRequest } from "../domain/client";
 import type { BoardTarget } from "../project/board";
 import type { SessionInfo } from "../project/BoardPage";
@@ -11,20 +11,21 @@ import {
   useServerSelector,
   useWorkspaces,
 } from "../state/serverContext";
-import { dialogSessionId } from "../state/uiDialogs";
+import { dialogSessionId, uiDialogKey } from "../state/uiDialogs";
 import { Icon } from "../ui/Icon";
 import { recordTelemetry } from "../ui/telemetry";
 import { useDialogKeys } from "../workspace/DialogFrame";
 import { LazyOverlay } from "../workspace/LazyOverlay";
-import {
-  WorkspaceDialogAlert,
-  WorkspaceModals,
-  type ModalControls,
-} from "../workspace/WorkspaceModals";
+import { UiDialogModal } from "../workspace/UiDialogModal";
+import { WorkspaceDialogAlert } from "../workspace/WorkspaceDialogAlert";
+import type { ModalControls } from "../workspace/WorkspaceModals";
 import { isAgentActive } from "../workspace/agents";
 
 const loadBoardPage = () =>
   import("../project/BoardPage").then((module) => ({ default: module.BoardPage }));
+const LazyWorkspaceModals = lazy(() =>
+  import("../workspace/WorkspaceModals").then((module) => ({ default: module.WorkspaceModals })),
+);
 
 const NO_ISSUES: IssueModules = [];
 
@@ -168,53 +169,62 @@ function WorkspaceModalsOpen(
     recordTelemetry("panel.close");
     leaveBoard();
   };
-  return (
-    <WorkspaceModals
-      dialogs={dialogs}
-      currentDialog={currentDialog}
-      catalog={catalog}
-      actions={client}
-      projects={projects}
-      workspaces={workspaces}
-      board={
-        boardProject && (
-          <LazyOverlay
-            loader={loadBoardPage}
-            loading={<BoardFallback projectName={boardProject.name} onClose={closeBoard} />}
-            error={(retry) => (
-              <BoardFallback
-                projectName={boardProject.name}
-                onClose={closeBoard}
-                failed
-                retry={retry}
-              />
-            )}
-            properties={{
-              project: boardProject,
-              target: boardTarget,
-              sessionId: activeWsId,
-              issues: issues[boardProject.id] ?? NO_ISSUES,
-              sessions: boardSessions,
-              onClose: closeBoard,
-              onOpenSession: (id) => {
-                leaveBoard();
-                openWorkspace(id);
-              },
-              onRename: (name) => client.renameProject(boardProject.id, name),
-              onArchive:
-                boardProject.status === "sealed"
-                  ? undefined
-                  : (archived) => client.archiveProject(boardProject.id, archived),
-              onSeal:
-                boardProject.status === "sealed"
-                  ? undefined
-                  : () => askSealProject(boardProject.id),
-              onDelete: () => askDeleteProject(boardProject.id),
-            }}
-          />
-        )
-      }
+  const board = boardProject ? (
+    <LazyOverlay
+      loader={loadBoardPage}
+      loading={<BoardFallback projectName={boardProject.name} onClose={closeBoard} />}
+      error={(retry) => (
+        <BoardFallback projectName={boardProject.name} onClose={closeBoard} failed retry={retry} />
+      )}
+      properties={{
+        project: boardProject,
+        target: boardTarget,
+        sessionId: activeWsId,
+        issues: issues[boardProject.id] ?? NO_ISSUES,
+        sessions: boardSessions,
+        onClose: closeBoard,
+        onOpenSession: (id) => {
+          leaveBoard();
+          openWorkspace(id);
+        },
+        onRename: (name) => client.renameProject(boardProject.id, name),
+        onArchive:
+          boardProject.status === "sealed"
+            ? undefined
+            : (archived) => client.archiveProject(boardProject.id, archived),
+        onSeal:
+          boardProject.status === "sealed" ? undefined : () => askSealProject(boardProject.id),
+        onDelete: () => askDeleteProject(boardProject.id),
+      }}
     />
+  ) : null;
+  const hasBaseDialog = dialogs.base !== null || dialogs.codexSetupOpen;
+  return (
+    <>
+      {board}
+      {currentDialog && (
+        <UiDialogModal
+          key={uiDialogKey(currentDialog)}
+          dialog={currentDialog}
+          onDraftChange={client.setUiDialogDraft}
+          onRespond={client.respondUiDialog}
+          onStop={() =>
+            client.interrupt(currentDialog.workspaceId, [currentDialog.agentId], currentDialog)
+          }
+        />
+      )}
+      {hasBaseDialog && (
+        <Suspense fallback={null}>
+          <LazyWorkspaceModals
+            dialogs={dialogs}
+            catalog={catalog}
+            actions={client}
+            projects={projects}
+            workspaces={workspaces}
+          />
+        </Suspense>
+      )}
+    </>
   );
 }
 

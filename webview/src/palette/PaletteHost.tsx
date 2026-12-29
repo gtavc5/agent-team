@@ -1,9 +1,10 @@
-import { useRef, useState, type ComponentProps } from "react";
+import { useState, type ComponentProps } from "react";
 import { isImeKeyEvent } from "../ui/ime";
+import { usePaletteT } from "../ui/i18n/palette";
 import { Icon } from "../ui/Icon";
 import { DialogFrame } from "../workspace/DialogFrame";
 import { LazyOverlay } from "../workspace/LazyOverlay";
-import type { Picker } from "./CommandPalette";
+import { matchQuickPrefix, type Picker } from "./prefix";
 import "./palette.css";
 
 const loadPalette = () => import("./CommandPalette");
@@ -14,18 +15,35 @@ export function PaletteHost(
     "initial" | "picker" | "setPicker"
   >,
 ) {
+  const tr = usePaletteT();
   const [picker, setPicker] = useState<Picker>();
   // Keep the modal and the first keystrokes while the search chunk loads.
-  const initial = useRef({
+  const [initial, setInitial] = useState({
     text: "",
     move: 0,
     enter: false,
     focused: false,
+    composing: false,
     compositionEnd: -Infinity,
-  }).current;
+  });
+  function beginComposition() {
+    setInitial((prev) => ({ ...prev, composing: true, enter: false, move: 0 }));
+  }
+  function commit(text: string, compositionEnd = initial.compositionEnd) {
+    const quick = props.focusSearch ? matchQuickPrefix(text) : null;
+    setPicker(quick?.kind === "picker" ? quick.picker : undefined);
+    setInitial((prev) => ({
+      ...prev,
+      text,
+      composing: false,
+      compositionEnd,
+      enter: false,
+      move: 0,
+    }));
+  }
   return (
     <DialogFrame
-      title="Command palette"
+      title={tr("commandPalette")}
       className="palette"
       initialFocus={props.focusSearch ? undefined : null}
       overlayClass="palette-overlay"
@@ -34,43 +52,48 @@ export function PaletteHost(
     >
       <LazyOverlay
         loader={loadPalette}
+        holdLoading={initial.composing}
         properties={{ ...props, initial, picker, setPicker }}
         loading={
           <div className="palette-input">
             <Icon name="search" />
             <input
               data-dialog-focus
-              placeholder="Sessions, files, code…"
+              placeholder={tr("sessionsFilesCode")}
               role="combobox"
               aria-expanded="false"
               aria-busy="true"
-              aria-label="Sessions, files, code…"
+              aria-label={tr("sessionsFilesCode")}
+              autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="off"
+              spellCheck={false}
+              enterKeyHint="search"
               defaultValue={initial.text}
-              onFocus={() => {
-                initial.focused = true;
-              }}
-              onCompositionEnd={(e) => {
-                initial.compositionEnd = e.timeStamp;
-              }}
+              onFocus={() => setInitial((prev) => ({ ...prev, focused: true }))}
+              onCompositionStart={beginComposition}
+              onCompositionEnd={(e) => commit(e.currentTarget.value, e.timeStamp)}
               onChange={(e) => {
-                initial.text = e.target.value;
-                initial.enter = false;
-                initial.move = 0;
+                if (initial.composing) return;
+                if ((e.nativeEvent as InputEvent).isComposing) beginComposition();
+                else commit(e.target.value);
               }}
               onKeyDown={(e) => {
-                if (initial.enter || isImeKeyEvent(e, false, initial.compositionEnd)) return;
+                if (initial.enter || isImeKeyEvent(e, initial.composing, initial.compositionEnd))
+                  return;
                 if (e.key === "ArrowDown" || e.key === "ArrowUp") {
                   e.preventDefault();
-                  initial.move += e.key === "ArrowDown" ? 1 : -1;
-                } else if (e.key === "Enter") initial.enter = true;
+                  const delta = e.key === "ArrowDown" ? 1 : -1;
+                  setInitial((prev) => ({ ...prev, move: prev.move + delta }));
+                } else if (e.key === "Enter") setInitial((prev) => ({ ...prev, enter: true }));
               }}
             />
             {props.onWorkspaces && (
               <button
                 type="button"
                 className="palette-close"
-                aria-label="Close palette"
-                title="Close palette"
+                aria-label={tr("closePalette")}
+                title={tr("closePalette")}
                 onClick={props.onClose}
               >
                 <Icon name="close" />
@@ -81,15 +104,15 @@ export function PaletteHost(
         error={(retry) => (
           <div className="palette-input">
             <button className="btn-secondary" onClick={retry}>
-              Retry loading search
+              {tr("retryLoadingSearch")}
             </button>
             {props.onWorkspaces && (
               <button className="btn-ghost" onClick={props.onWorkspaces}>
-                Workspaces
+                {tr("workspaces")}
               </button>
             )}
             <button className="btn-ghost" onClick={props.onClose}>
-              Cancel
+              {tr("cancel")}
             </button>
           </div>
         )}

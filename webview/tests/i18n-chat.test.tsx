@@ -458,12 +458,11 @@ describe("App shell localization", () => {
         title: "Confirm",
         message: "Proceed?",
         createdAt: 1,
+        expiresAt: Date.now() + 30_000,
       },
     });
 
-    expect(container.querySelector(".ui-dialog-alert")!.textContent).toContain(
-      "还有 1 个会话等待你的回复",
-    );
+    expect(screen.getByRole("alert").textContent).toContain("1 个会话需要你处理");
     expect(screen.getByRole("button", { name: "打开会话" })).toBeTruthy();
     expect(container.querySelector(".chat-header .sealed-badge")!.textContent).toBe(
       "已封存（只读）",
@@ -484,9 +483,7 @@ describe("App shell localization", () => {
     act(() => {
       setLocaleOverride("en");
     });
-    expect(container.querySelector(".ui-dialog-alert")!.textContent).toContain(
-      "1 other session waiting for your response",
-    );
+    expect(screen.getByRole("alert").textContent).toContain("1 session needs you");
     expect(screen.getByRole("button", { name: "Open session" })).toBeTruthy();
     expect(container.querySelector(".chat-header .sealed-badge")!.textContent).toBe(
       "Sealed (read-only)",

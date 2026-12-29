@@ -1,7 +1,9 @@
 import { readdir } from "node:fs/promises";
-import { parseQueryClauses } from "../../../shared/search-query";
+import { setImmediate } from "node:timers/promises";
+import { excludesMatch, parseSearchQuery, scoreFileClauses } from "../../../shared/search-query";
+import { SEARCH_FILES_PAGE_SIZE } from "../../../shared/ws-protocol";
 import type { SearchHit, SearchScope } from "../../../shared/workspace-types";
-import type { ProjectInfo } from "../project/host";
+import type { Project } from "../project/store";
 import type { ProjectManager } from "../project/manager";
 import { readNote } from "../project/notes";
 import { repoHits, searchRoot } from "../repo/search";
@@ -14,94 +16,161 @@ import {
   type SearchQuery,
 } from "../workspace/history-index";
 
-export async function projectHits(
-  manager: ProjectManager,
-  { projects, query }: { projects: readonly ProjectInfo[]; query: string },
-  signal: AbortSignal,
-): Promise<SearchHit[]> {
-  if (!query || signal.aborted) return [];
-  const issues = manager.issueSets();
-  const needle = formulaText(query).toLowerCase();
-  const roots = new Set<string>();
-  const hits: SearchHit[] = [];
-  const files: SearchHit[] = [];
-  const code: SearchHit[] = [];
-  const queue = projects.values();
-  async function scan() {
-    for (const p of queue) {
-      if (signal.aborted) return;
-      if (!p.leadWorkspaceId) continue;
-      const common = {
+export interface SearchHitsPage {
+  hits: SearchHit[];
+  more: boolean;
+}
+
+type SearchProject = Pick<
+  Project,
+  "id" | "name" | "root" | "leadWorkspaceId" | "createdAt" | "archivedAt"
+>;
+type ProjectSearch = { projects: readonly SearchProject[]; query: string };
+
+function destination(p: SearchProject) {
+  return p.leadWorkspaceId
+    ? {
         projectId: p.id,
         workspaceId: p.leadWorkspaceId,
         workspaceName: p.name,
         timestamp: p.createdAt,
         messageId: "",
-      };
-      const add = (kind: "board" | "note", targetId: string, text: string) => {
-        if (hits.length >= 20) return;
-        const at = originalPosition(text, formulaText(text).toLowerCase().indexOf(needle));
-        if (at >= 0)
-          hits.push({
-            ...common,
-            kind,
-            targetId,
-            snippet: text.slice(Math.max(0, at - 60), at + 140),
-          });
-      };
-      for (const o of p.objectives) {
-        if ("error" in o) continue;
-        add(
-          "board",
-          o.id,
-          [
-            o.id,
-            o.title,
-            o.goal,
-            o.context,
-            o.notes,
-            ...o.tasks.map((t) => t.text),
-            ...o.decisions.flatMap((d) => [d.question, d.outcome]),
-          ].join(" "),
-        );
       }
-      for (const m of issues[p.id] ?? []) {
-        if ("error" in m) continue;
-        for (const group of [m, ...m.groups]) {
-          add("board", group.id, [group.id, group.title, group.notes].join(" "));
-          for (const issue of group.issues) add("board", issue.id, `${issue.id} ${issue.text}`);
-        }
+    : null;
+}
+
+const NOTE_LIMIT = 20;
+
+export async function noteHits(
+  manager: ProjectManager,
+  { projects, query }: ProjectSearch,
+  signal: AbortSignal,
+): Promise<SearchHit[]> {
+  const parsed = parseSearchQuery(formulaText(query));
+  if (parsed.authors.length || !parsed.clauses.length) return [];
+  const hits: SearchHit[] = [];
+  for (const p of projects) {
+    if (signal.aborted) break;
+    const common = destination(p);
+    const dir = manager.paths(p.id)?.notesDir;
+    if (!common || !dir) continue;
+    let scanned = 0;
+    for (const name of await readdir(dir).catch(() => [])) {
+      if (!name.endsWith(".md")) continue;
+      // readNote is synchronous. Yield between batches for superseding socket requests.
+      if (scanned > 0 && scanned % 8 === 0) await setImmediate();
+      scanned++;
+      if (signal.aborted) return hits;
+      let note;
+      try {
+        note = readNote(dir, name.slice(0, -3));
+      } catch {
+        continue; // Missing, invalid or unsafe note.
       }
-      const dir = manager.paths(p.id)?.notesDir;
-      if (dir)
-        for (const name of await readdir(dir).catch(() => [])) {
-          if (signal.aborted) return;
-          if (!name.endsWith(".md")) continue;
-          try {
-            const note = readNote(dir, name.slice(0, -3));
-            add("note", note.slug, `${note.slug} ${note.content}`);
-          } catch {
-            /* Missing, invalid or unsafe note. */
-          }
-        }
-      if (p.archivedAt || !p.root || signal.aborted) continue;
-      const key = await searchRoot(p.root, signal).catch(() => null);
-      if (!key || roots.has(key) || signal.aborted) continue;
-      roots.add(key);
-      for (const hit of await repoHits(p.root, query, signal)) {
-        const bucket = hit.kind === "file" ? files : code;
-        if (bucket.length < 20) bucket.push({ ...common, ...hit });
+      const text = `${note.slug} ${note.content}`;
+      const lower = formulaText(text).toLowerCase();
+      const matchedClause = parsed.clauses.find((clause) =>
+        clause.every((t) => lower.includes(t.toLowerCase())),
+      );
+      if (matchedClause && !excludesMatch(lower, parsed.excludes)) {
+        const at = originalPosition(text, lower.indexOf(matchedClause[0].toLowerCase()));
+        hits.push({
+          ...common,
+          kind: "note",
+          targetId: note.slug,
+          snippet: text.slice(Math.max(0, at - 60), at + 140),
+        });
+        if (hits.length >= NOTE_LIMIT) return hits;
       }
     }
   }
+  return hits;
+}
+
+export async function repoHitsPage(
+  { projects, query }: ProjectSearch,
+  signal: AbortSignal,
+  { activeProjectId, offset = 0 }: { activeProjectId?: string; offset?: number } = {},
+): Promise<SearchHitsPage> {
+  const parsed = parseSearchQuery(query);
+  if (parsed.authors.length || !parsed.clauses.length) return { hits: [], more: false };
+  const roots = new Set<string>();
+  const files: SearchHit[] = [];
+  const code: SearchHit[] = [];
+  const activeProject = activeProjectId
+    ? projects.find((p) => p.id === activeProjectId)
+    : undefined;
+  const remaining = activeProject ? projects.filter((p) => p !== activeProject) : projects;
+  const queue = remaining.values();
+  async function scanProject(p: SearchProject) {
+    const common = destination(p);
+    if (!common || p.archivedAt || !p.root || signal.aborted) return;
+    const key = await searchRoot(p.root, signal).catch(() => null);
+    if (!key || roots.has(key) || signal.aborted) return;
+    roots.add(key);
+    // Rank bounded per-project hits globally before slicing the page.
+    const repoLimit = Math.min(200, offset + SEARCH_FILES_PAGE_SIZE + 1);
+    for (const hit of await repoHits(p.root, parsed, signal, repoLimit)) {
+      (hit.kind === "file" ? files : code).push({ ...common, ...hit });
+    }
+  }
+  async function scan() {
+    for (const p of queue) {
+      if (signal.aborted) return;
+      await scanProject(p);
+    }
+  }
+  // Reserve the active project's Git common dir before scanning siblings so a
+  // linked worktree from another project cannot claim its root first.
+  if (activeProject) await scanProject(activeProject);
   await Promise.all([scan(), scan()]);
-  return [...files, ...hits, ...code];
+  const projectBoost = (hit: SearchHit) =>
+    activeProjectId && hit.projectId === activeProjectId ? 1 : 0;
+  // Total deterministic ordering across concurrent project scans so pagination
+  // offsets never skip or repeat hits when projects finish in different orders.
+  files.sort(
+    (a, b) =>
+      projectBoost(b) - projectBoost(a) ||
+      scoreFileClauses(b.path ?? "", parsed.clauses) -
+        scoreFileClauses(a.path ?? "", parsed.clauses) ||
+      (a.path?.length ?? 0) - (b.path?.length ?? 0) ||
+      (a.path ?? "").localeCompare(b.path ?? "") ||
+      (a.projectId ?? "").localeCompare(b.projectId ?? ""),
+  );
+  code.sort(
+    (a, b) =>
+      projectBoost(b) - projectBoost(a) ||
+      (a.projectId ?? "").localeCompare(b.projectId ?? "") ||
+      (a.path ?? "").localeCompare(b.path ?? "") ||
+      (a.line ?? 0) - (b.line ?? 0),
+  );
+  const pageFiles = files.slice(offset, offset + SEARCH_FILES_PAGE_SIZE);
+  const pageCode = code.slice(offset, offset + SEARCH_FILES_PAGE_SIZE);
+  return {
+    hits: [...pageFiles, ...pageCode],
+    more:
+      files.length > offset + SEARCH_FILES_PAGE_SIZE ||
+      code.length > offset + SEARCH_FILES_PAGE_SIZE,
+  };
 }
 
 const SNIPPET_BEFORE = 24;
 const SNIPPET_AFTER = 56;
+const MULTI_BEFORE = 18;
+const MULTI_AFTER = 34;
 
-export async function sidebarHits(
+function clipSnippet(line: string, at: number, before: number, after: number): string {
+  const start = Math.max(0, at - before);
+  const end = Math.min(line.length, at + after);
+  return `${start > 0 ? "..." : ""}${line.slice(start, end)}${end < line.length ? "..." : ""}`;
+}
+
+export interface AuthorFilter {
+  agentIds?: string[];
+  role?: "user" | "agent";
+}
+
+export async function sidebarHitsPage(
   history: HistoryService,
   query: string,
   sessions: (NamedSession & { aside?: boolean })[],
@@ -110,22 +179,37 @@ export async function sidebarHits(
     palette = false,
     projectScoped,
     session,
-  }: { palette?: boolean; projectScoped?: boolean; session?: SearchScope } = {},
-): Promise<SearchHit[]> {
-  const clauses = parseQueryClauses(palette ? formulaText(query) : query);
-  if (clauses.length === 0 && !session) return [];
+    author,
+    offset = 0,
+  }: {
+    palette?: boolean;
+    projectScoped?: boolean;
+    session?: SearchScope;
+    author?: AuthorFilter;
+    offset?: number;
+  } = {},
+): Promise<SearchHitsPage> {
+  const parsed = parseSearchQuery(palette ? formulaText(query) : query);
+  const { clauses, excludes } = parsed;
+  const hasAuthor = !!(author?.role || author?.agentIds !== undefined);
+  if (clauses.length === 0 && !session && !hasAuthor) return { hits: [], more: false };
   const allTerms = clauses.flat();
   const names = new Map(sessions.map((s) => [s.id, s]));
-  if (session && !names.has(session.workspaceId)) return [];
-  const search = (kinds: EntryKind[], depth?: SearchQuery["depth"]) => {
+  if (session && !names.has(session.workspaceId)) return { hits: [], more: false };
+  const multiTerm = clauses.some((c) => c.length > 1);
+  const search = (kinds: EntryKind[], depth?: SearchQuery["depth"], pageOffset = 0) => {
     const filter: SearchQuery = {
       palette,
       terms: clauses.length === 1 ? clauses[0] : [],
       ...(clauses.length > 1 && { clauses }),
+      ...(excludes.length > 0 && { excludes }),
+      ...(author?.role && { role: author.role }),
+      ...(author?.agentIds !== undefined && !session?.agentId && { agentIds: author.agentIds }),
       kinds,
       depth,
       limit: depth === "main" ? limit : Math.ceil(limit / 3),
-      lines: 1,
+      ...(pageOffset > 0 && { offset: pageOffset }),
+      lines: multiTerm ? 2 : 1,
       rank: "relevance",
     };
     // A selected session is already known. Match all terms in prose, even
@@ -139,37 +223,70 @@ export async function sidebarHits(
         })
       : history.searchNamed(filter, sessions);
   };
-  const searches = [search(["said"], "main")];
-  if (palette && !session && hasFtsPrefilter(clauses)) {
+  const searches = [search(["said"], "main", offset)];
+  if (offset === 0 && palette && !session && !hasAuthor && hasFtsPrefilter(clauses)) {
     if (projectScoped)
       searches.push(search(["said"], "subagents"), search(["subagent", "tool_call"]));
     if (clauses.every((c) => c.length > 1 || [...c[0]].length >= 5 || c[0].startsWith("\\")))
       searches.push(search(["thinking", "tool_output"]));
   }
-  const hits = (await Promise.all(searches)).flatMap((r) => r.hits);
-  return hits.map((h) => {
-    const line = h.lines[0]?.text ?? "";
-    const at = allTerms.length
-      ? (h.snippetAt ?? bestLineTermMatch(line, allTerms)?.at ?? line.length)
-      : 0;
-    const start = Math.max(0, at - SNIPPET_BEFORE);
-    const end = Math.min(line.length, at + SNIPPET_AFTER);
-    return {
-      workspaceId: h.session,
-      ...(h.agentId && { agentId: h.agentId }),
-      workspaceName: names.get(h.session)?.name ?? h.session,
-      ...(palette && {
-        kind: names.get(h.session)?.aside
-          ? ("aside" as const)
-          : h.kind === "said" && h.depth
-            ? ("subagent" as const)
-            : h.kind === "error"
-              ? undefined
-              : h.kind,
-      }),
-      messageId: h.message,
-      timestamp: h.ts,
-      snippet: `${start > 0 ? "..." : ""}${line.slice(start, end)}${end < line.length ? "..." : ""}`,
-    };
-  });
+  const results = await Promise.all(searches);
+  const more = results[0]?.more === true;
+  const hits = results.flatMap((r) => r.hits);
+  return {
+    more,
+    hits: hits.map((h) => {
+      let snippet: string;
+      if (multiTerm && h.lines.length >= 2) {
+        snippet = h.lines
+          .slice(0, 2)
+          .map((entry, idx) => {
+            const at =
+              idx === 0 && h.snippetAt != null
+                ? h.snippetAt
+                : (bestLineTermMatch(entry.text, allTerms)?.at ?? 0);
+            return clipSnippet(entry.text, at, MULTI_BEFORE, MULTI_AFTER);
+          })
+          .join(" ··· ");
+      } else {
+        const line = h.lines[0]?.text ?? "";
+        const at = allTerms.length
+          ? (h.snippetAt ?? bestLineTermMatch(line, allTerms)?.at ?? line.length)
+          : 0;
+        snippet = clipSnippet(line, at, SNIPPET_BEFORE, SNIPPET_AFTER);
+      }
+      return {
+        workspaceId: h.session,
+        ...(h.agentId && { agentId: h.agentId }),
+        workspaceName: names.get(h.session)?.name ?? h.session,
+        ...(palette && {
+          kind: names.get(h.session)?.aside
+            ? ("aside" as const)
+            : h.kind === "said" && h.depth
+              ? ("subagent" as const)
+              : h.kind === "error"
+                ? undefined
+                : h.kind,
+        }),
+        messageId: h.message,
+        timestamp: h.ts,
+        snippet,
+      };
+    }),
+  };
+}
+
+export async function sidebarHits(
+  history: HistoryService,
+  query: string,
+  sessions: (NamedSession & { aside?: boolean })[],
+  limit: number,
+  opts: {
+    palette?: boolean;
+    projectScoped?: boolean;
+    session?: SearchScope;
+    author?: AuthorFilter;
+  } = {},
+): Promise<SearchHit[]> {
+  return (await sidebarHitsPage(history, query, sessions, limit, opts)).hits;
 }

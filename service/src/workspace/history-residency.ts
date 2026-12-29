@@ -31,6 +31,10 @@ export class HistoryResidency {
 
   readonly searchIndex: HistoryService;
 
+  get pendingSaveCount(): number {
+    return this.timers.size;
+  }
+
   constructor(
     private readonly baseDir: string,
     private readonly lookup: WorkspaceLookup,
@@ -49,6 +53,7 @@ export class HistoryResidency {
 
   settleOnRestore(settle: (workspace: Workspace) => void): void {
     for (const ws of this.lookup.all()) {
+      if (ws.sealed) continue;
       if (!ws.messagesLoaded && !historyOf(this.baseDir).hasUnfinishedDispatch(ws.id)) continue;
       if (this.load(ws)) settle(ws);
       if (ws.isArchived && ws.messagesLoaded) this.evictArchive(ws);
@@ -73,6 +78,8 @@ export class HistoryResidency {
   }
 
   async close(): Promise<void> {
+    // Teardown events can arrive after flushAll; never write a disposed workspace.
+    for (const id of this.timers.keys()) this.cancel(id);
     await this.searchIndex.close();
     closeHistory(this.baseDir);
   }

@@ -246,3 +246,7 @@ export function sessionName(w: Workspace, project: Project | undefined): string 
     ? w.name.slice(prefix.length)
     : w.name;
 }
+
+export function sessionFields(ws: Workspace, project?: string) {
+  return [ws.name, project, ws.git?.branch, ...ws.agents.map((agent) => agent.name)];
+}

@@ -97,12 +97,16 @@ async function registerChildExtensions(root: string, sessionId: string, acpEntry
 
 // A surviving ACP conversation sends only its delta. After a provider switch
 // or an unacknowledged checkpoint, budget the full rebuild before the write
+const DEFAULT_ACP_REPLAY_RESTORE_TIMEOUT_MS = 50_000;
+
 // fence, then check the newly persisted projection with the same pending text.
 async function acpReplayNeedsCompaction(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
   target: string,
   pending: string[],
+  requestSignal?: AbortSignal,
+  restoreTimeoutMs = DEFAULT_ACP_REPLAY_RESTORE_TIMEOUT_MS,
 ) {
   const model = ctx.model;
   if (
@@ -117,48 +121,67 @@ async function acpReplayNeedsCompaction(
   const messages = projected.filter((m) => m.role !== "system");
   if (!messages.length) return false;
   const systemPrompt = getCurrentSystemPrompt(projected) || ctx.getSystemPrompt();
+  const signal =
+    requestSignal && ctx.signal
+      ? AbortSignal.any([requestSignal, ctx.signal])
+      : (requestSignal ?? ctx.signal);
   const live = await readContinuity(
     pi,
     messages,
     branch.some((e) => e.type === "compaction"),
-    ctx.signal ?? AbortSignal.timeout(3000),
+    signal ? AbortSignal.any([signal, AbortSignal.timeout(3000)]) : AbortSignal.timeout(3000),
   );
-  const probe = {
-    sessionId: ctx.sessionManager.getSessionId(),
-    model,
-    projected,
-    continuation: undefined as
-      Promise<{ unseenStart: number; update: string } | undefined> | undefined,
-  };
   const last = messages
     .slice()
     .reverse()
     .find((m) => m.role === "assistant");
-  if (pending.length && last?.provider === model.provider && last.model === model.id)
-    pi.events.emit("yaat:acp-replay", probe);
-  const warm = await probe.continuation;
   for (const content of pending) messages.push({ role: "user", content, timestamp: 0 });
   const buildPromptParts = await acpPromptRenderer();
+  const projection = verifiedProjection(messages, live);
+  // Check cold replay first (pure CPU): short sessions never need to probe or
+  // restore an ACP binding early just to decide whether compaction is required.
   try {
-    buildPromptParts(
-      { messages, systemPrompt },
-      !warm,
-      warm?.unseenStart,
-      undefined,
-      0,
-      warm?.update,
-      verifiedProjection(messages, live),
-    );
+    buildPromptParts({ messages, systemPrompt }, true, undefined, undefined, 0, "", projection);
     return false;
   } catch (error) {
     if (object(error).code !== "overflow") throw error;
-    // Pi suppresses compact altogether when the leaf is a checkpoint.
-    // Record this failed rebuild without appending the unsent prompt.
-    const leaf = branch.at(-1);
-    if (leaf?.type === "compaction")
-      pi.appendEntry("yaat-acp-replay-overflow", { checkpoint: leaf.id });
-    return true;
   }
+  if (pending.length && last?.provider === model.provider && last.model === model.id) {
+    const restoreTimeout = AbortSignal.timeout(Math.max(1, restoreTimeoutMs));
+    const restoreSignal = signal ? AbortSignal.any([signal, restoreTimeout]) : restoreTimeout;
+    const probe = {
+      sessionId: ctx.sessionManager.getSessionId(),
+      model,
+      projected,
+      signal: restoreSignal,
+      continuation: undefined as
+        Promise<{ unseenStart: number; update: string } | undefined> | undefined,
+    };
+    pi.events.emit("yaat:acp-replay", probe);
+    const warm = await probe.continuation;
+    if (warm) {
+      try {
+        buildPromptParts(
+          { messages, systemPrompt },
+          false,
+          warm.unseenStart,
+          undefined,
+          0,
+          warm.update,
+          projection,
+        );
+        return false;
+      } catch (error) {
+        if (object(error).code !== "overflow") throw error;
+      }
+    }
+  }
+  // Pi suppresses compact altogether when the leaf is a checkpoint.
+  // Record this failed rebuild without appending the unsent prompt.
+  const leaf = branch.at(-1);
+  if (leaf?.type === "compaction")
+    pi.appendEntry("yaat-acp-replay-overflow", { checkpoint: leaf.id });
+  return true;
 }
 
 export default function piExtension(pi: ExtensionAPI) {
@@ -400,7 +423,15 @@ export default function piExtension(pi: ExtensionAPI) {
     try {
       let result: unknown;
       if (f.kind === "subagents") result = await subagents(f.method, f.params);
-      else if (f.pending) result = await acpReplayNeedsCompaction(pi, ctx, f.target, f.pending);
+      else if (f.pending)
+        result = await acpReplayNeedsCompaction(
+          pi,
+          ctx,
+          f.target,
+          f.pending,
+          socket.signal,
+          f.timeoutMs,
+        );
       else {
         const { messages } = ctx.sessionManager.buildSessionProjection();
         const live = await readContinuity(

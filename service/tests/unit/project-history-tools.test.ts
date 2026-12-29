@@ -100,6 +100,7 @@ describe("the lead's history tools at their limits", () => {
     });
     const [worker] = workers();
     saveAll();
+    expect(await call(lead, "search_history", { query: "overflow?" })).not.toContain(worker.id);
     expect(await call(lead, "search_history", { query: "lexer overflow" })).toContain(
       `${worker.id} "lexer overflow"`,
     );

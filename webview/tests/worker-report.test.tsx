@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { within } from "@testing-library/react";
-import type { MessageOrigin } from "../src/domain/client";
+import type { ReportKind } from "../src/domain/client";
 import { agent, message } from "./helpers/fixtures";
 import {
   bootProjectApp,
@@ -18,8 +18,8 @@ const source = {
   ...worker,
   agents: [agent("other", { isDefault: false }), agent("laffey", { name: "Laffey" })],
 };
-const report = (id: string, content: string, from: MessageOrigin = origin) =>
-  message(id, { kind: "user", agentId: null, content, from, timestamp: NOW });
+const report = (id: string, content: string, reportKind?: ReportKind) =>
+  message(id, { kind: "user", agentId: null, content, from: origin, reportKind, timestamp: NOW });
 const row = (id: string) => within(document.getElementById(`msg-${id}`)!);
 const status = (id: string) =>
   document.querySelector(`#msg-${id} .message-status > .worker-report-prefix`);
@@ -33,11 +33,21 @@ const showReports = (...messages: ReturnType<typeof report>[]) => {
 beforeEach(setupProjectApp);
 afterEach(resetProjectApp);
 
-it("attributes a worker report to the source workspace's default agent", () => {
-  showReports(report("progress", "Progress:\r\n\r\nThe build is still running."));
-  expect(status("progress")?.textContent).toContain("Laffey Progress:");
-  expect(document.querySelector("#msg-progress .message-content")?.textContent).not.toMatch(
-    /^Progress:/,
+it("renders structured report labels above unmodified Markdown", () => {
+  const { recv } = showReports(
+    report("progress", "Build status\n---\n\nStill running.", "progress"),
+    report("final", "All checks passed.", "final"),
+    report("plain", "Finished:\n\nJust text."),
   );
-  expect(row("progress").getByText("The build is still running.")).toBeTruthy();
+  expect(status("progress")?.textContent).toContain("Laffey Progress:");
+  expect(status("final")?.textContent).toContain("Laffey Finished:");
+  expect(status("plain")).toBeNull();
+  expect(row("progress").getByRole("heading", { name: "Build status" })).toBeTruthy();
+  expect(row("progress").getByText("Still running.")).toBeTruthy();
+  expect(row("final").getByText("All checks passed.")).toBeTruthy();
+  expect(row("plain").getByText("Finished:")).toBeTruthy();
+
+  recv({ type: "workspace_deleted", workspaceId: worker.id });
+  frame();
+  expect(status("final")?.textContent).toBe("Finished:");
 });

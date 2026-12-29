@@ -8,7 +8,7 @@ import { createPortal } from "react-dom";
 import { Icon } from "../ui/Icon";
 import { promoteSelectionLayers } from "../ui/selectionOverlay";
 import type { Intent, PickItem } from "./multiSelect";
-import type { RegionMeta, ViewportRect } from "./regionTypes";
+import type { ViewportRect } from "./regionTypes";
 import { formatElapsed, VoiceErrorBanner } from "./VoiceRecorder";
 import type { VoiceRecorderController } from "./useVoiceRecorder";
 
@@ -70,29 +70,40 @@ const MIN_BOX_PX = 10;
 
 // Keyed per pick so trackRegion attaches once on mount (or when region changes)
 // instead of tearing down observers and scroll listeners on every parent render.
-const PageBoxStrip = memo(function PageBoxStrip({
-  region,
-  intent,
-  editing,
+export const PageBoxStrip = memo(function PageBoxStrip({
+  pick,
+  editingKey,
+  onEdit,
 }: {
-  region: RegionMeta;
-  intent: Intent;
-  editing: boolean;
+  pick: PickItem;
+  editingKey?: string;
+  onEdit?: (key: string) => void;
 }) {
-  const stripRef = useRef<HTMLDivElement>(null);
+  const { key: pickKey, preview, intent, region } = pick;
+  const editing = editingKey === pickKey;
+  const stripRef = useRef<HTMLButtonElement>(null);
   useLayoutEffect(() => {
     const el = stripRef.current;
-    if (!el) return;
-    return trackRegion(el, region);
+    if (el && region) return trackRegion(el, region);
   }, [region]);
 
-  const vr = region.viewportRect!;
+  const vr = region?.viewportRect;
+  if (!vr) return null;
   return (
-    <div
+    <button
+      type="button"
       ref={stripRef}
-      className={`page-box-strip intent-${intent}${editing ? " is-editing" : ""}`}
+      className="page-box-strip"
+      aria-label={`Edit selection: ${preview}`}
+      aria-pressed={editing}
+      disabled={!onEdit}
+      data-pick-key={pickKey}
+      data-intent={intent}
+      data-editing={editing || undefined}
+      data-dimmed={(!!editingKey && !editing) || undefined}
+      onClick={() => onEdit?.(pickKey)}
       style={
-        region.scrollAnchor
+        region?.scrollAnchor
           ? undefined
           : {
               left: `${vr.left}px`,
@@ -330,7 +341,7 @@ export function SelectionBar({
   picks,
   activeIntent,
   onSelectIntent,
-  boxArmed = false,
+  boxArmed,
   onToggleBox,
   onCaptureBox,
   editingPick,
@@ -345,8 +356,8 @@ export function SelectionBar({
   onRecolor,
   onRemove,
   onMove,
-  onExpandBlock,
-  onExpandWhole,
+  onExpand,
+  onEditPagePick,
   onJump,
   onClear,
   onExit,
@@ -361,9 +372,9 @@ export function SelectionBar({
   picks: PickItem[];
   activeIntent: Intent;
   onSelectIntent: (intent: Intent) => void;
-  boxArmed?: boolean;
-  onToggleBox?: () => void;
-  onCaptureBox?: (box: ViewportRect) => void | Promise<void>;
+  boxArmed: boolean;
+  onToggleBox: () => void;
+  onCaptureBox: (box: ViewportRect) => void | Promise<void>;
   editingPick: PickItem | null;
   onCancelEdit: () => void;
   adjustEdge: "start" | "end" | null;
@@ -376,8 +387,8 @@ export function SelectionBar({
   onRecolor: (key: string, intent: Intent) => void;
   onRemove: (key: string) => void;
   onMove: (index: number, delta: -1 | 1) => void;
-  onExpandBlock: (key: string) => void;
-  onExpandWhole: (key: string) => void;
+  onExpand: (pick: PickItem, scope: "block" | "message") => void;
+  onEditPagePick: (key: string) => void;
   onJump: (pick: PickItem) => void;
   onClear: () => void;
   onExit: () => void;
@@ -544,21 +555,19 @@ export function SelectionBar({
   return createPortal(
     <>
       {pageRegions.length > 0 && (
-        <div popover="manual" className="page-box-layer" aria-hidden="true">
+        <div popover="manual" className="page-box-layer" aria-hidden={boxArmed || undefined}>
           {pageRegions.map((p) => (
             <PageBoxStrip
               key={p.key}
-              region={p.region!}
-              intent={p.intent}
-              editing={editingPick?.key === p.key}
+              pick={p}
+              editingKey={editingPick?.key}
+              onEdit={boxArmed ? undefined : onEditPagePick}
             />
           ))}
         </div>
       )}
 
-      {boxArmed && onCaptureBox && (
-        <BoxCaptureOverlay intent={activeIntent} onCapture={onCaptureBox} />
-      )}
+      {boxArmed && <BoxCaptureOverlay intent={activeIntent} onCapture={onCaptureBox} />}
 
       <div
         ref={shellRef}
@@ -579,17 +588,15 @@ export function SelectionBar({
         {trayVisible && (
           <div className="pick-tray" role="region" aria-label="Selections">
             <div className="pick-tray-head">
-              {onToggleBox && (
-                <button
-                  type="button"
-                  className="pick-tray-btn"
-                  onClick={onToggleBox}
-                  aria-label={boxLabel}
-                  title={boxLabel}
-                >
-                  <Icon name={boxArmed ? "pen" : "box"} />
-                </button>
-              )}
+              <button
+                type="button"
+                className="pick-tray-btn"
+                onClick={onToggleBox}
+                aria-label={boxLabel}
+                title={boxLabel}
+              >
+                <Icon name={boxArmed ? "pen" : "box"} />
+              </button>
               {canUndo && (
                 <button
                   type="button"
@@ -647,9 +654,11 @@ export function SelectionBar({
                         className="pick-tray-body"
                         onClick={() => onJump(pick)}
                         title={
-                          pick.messageId === "__page__"
-                            ? "Edit selection"
-                            : "Go to message and edit selection"
+                          pick.previewId
+                            ? "Go to highlighted text"
+                            : pick.messageId === "__page__"
+                              ? "Go to region and edit selection"
+                              : "Go to message and edit selection"
                         }
                       >
                         <span className="pick-tray-preview">{pick.preview}</span>
@@ -668,21 +677,23 @@ export function SelectionBar({
                             type="button"
                             className="pick-tray-text-btn"
                             title="Select the whole block"
-                            onClick={() => onExpandBlock(pick.key)}
+                            onClick={() => onExpand(pick, "block")}
                           >
                             Block
                           </button>
                         )}
-                        {pick.kind !== "message" && pick.messageId !== "__page__" && (
-                          <button
-                            type="button"
-                            className="pick-tray-text-btn"
-                            title="Select the whole message"
-                            onClick={() => onExpandWhole(pick.key)}
-                          >
-                            Message
-                          </button>
-                        )}
+                        {!pick.previewId &&
+                          pick.kind !== "message" &&
+                          pick.messageId !== "__page__" && (
+                            <button
+                              type="button"
+                              className="pick-tray-text-btn"
+                              title="Select the whole message"
+                              onClick={() => onExpand(pick, "message")}
+                            >
+                              Message
+                            </button>
+                          )}
                         <button
                           type="button"
                           className="pick-tray-btn"
@@ -900,23 +911,21 @@ export function SelectionBar({
                 className="pick-dock-icon"
                 aria-label={boxArmed ? "Exit box selection" : "Exit selection mode"}
                 title={boxArmed ? "Exit box selection (Esc)" : "Exit selection mode (Esc)"}
-                onClick={boxArmed && onToggleBox ? onToggleBox : onExit}
+                onClick={boxArmed ? onToggleBox : onExit}
               >
                 <Icon name="close" />
               </button>
               <IntentButtons selected={activeIntent} onSelect={onSelectIntent} />
-              {onToggleBox && (
-                <button
-                  type="button"
-                  className={`pick-dock-icon pick-dock-box${boxArmed ? " is-active" : ""}`}
-                  aria-pressed={boxArmed}
-                  aria-label="Box selection"
-                  title={`${boxLabel} (B)`}
-                  onClick={onToggleBox}
-                >
-                  <Icon name="box" />
-                </button>
-              )}
+              <button
+                type="button"
+                className={`pick-dock-icon pick-dock-box${boxArmed ? " is-active" : ""}`}
+                aria-pressed={boxArmed}
+                aria-label="Box selection"
+                title={`${boxLabel} (B)`}
+                onClick={onToggleBox}
+              >
+                <Icon name="box" />
+              </button>
               <button
                 type="button"
                 className={`pick-count-btn${count > 0 || note.length > 0 ? " has-picks" : ""}`}

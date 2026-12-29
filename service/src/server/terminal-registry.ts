@@ -70,12 +70,26 @@ async function foreground({ pty, shell }: Session): Promise<string | undefined> 
   return job;
 }
 
-async function stopTree({ pty, exited }: Session): Promise<void> {
+async function stopTree({ pty, exited }: Session, onStopped?: () => void): Promise<void> {
   if (windows) {
-    await run("taskkill", ["/PID", String(pty.pid), "/T", "/F"], {
-      ...hiddenConsoleOptions,
-      timeout: 3000,
-    }).catch(() => pty.kill());
+    let killed = false;
+    try {
+      await run("taskkill", ["/PID", String(pty.pid), "/T", "/F"], {
+        ...hiddenConsoleOptions,
+        timeout: 3000,
+      });
+      killed = true;
+    } catch {
+      /* Process may already have exited; fall back to node-pty teardown below. */
+    }
+    try {
+      pty.kill();
+    } catch {
+      /* PTY may already be closed. */
+    }
+    // Notify viewers once taskkill confirms the shell tree is gone, before node-pty's
+    // 1s ConPTY socket flush completes, so callers do not race live CWD handles on Windows.
+    if (killed) onStopped?.();
     await exited;
     return;
   }
@@ -108,6 +122,7 @@ async function stopTree({ pty, exited }: Session): Promise<void> {
     }
     await delay(40);
   }
+  onStopped?.();
   await exited;
 }
 
@@ -282,16 +297,22 @@ export class TerminalRegistry {
       if (await foreground(session)) return;
       if (this.sessions.get(workspaceId) !== session || session.stopping) return;
     }
-    for (const socket of session.viewers.keys())
-      end(socket, this.closed ? "Server restarted" : "Shell closed");
-    session.stopping = stopTree(session)
+    const reason = this.closed ? "Server restarted" : "Shell closed";
+    const notifyEnded = () => {
+      for (const socket of session.viewers.keys()) end(socket, reason);
+      session.viewers.clear();
+    };
+    session.stopping = stopTree(session, notifyEnded)
       .catch(async (error) => {
         // A missing process inventory must not leave the root shell running.
         session.pty.kill(windows ? undefined : "SIGKILL");
         await session.exited;
         throw error;
       })
-      .finally(() => this.sessions.delete(workspaceId));
+      .finally(() => {
+        notifyEnded();
+        this.sessions.delete(workspaceId);
+      });
     return session.stopping;
   }
 

@@ -139,3 +139,40 @@ it("keeps the cached root history epoch until the replacement page arrives", () 
     messages: [{ id: "fresh" }],
   });
 });
+
+it("keeps detached around windows isolated from live tail arrivals and dedupes timestamp ties", () => {
+  const store = new ClientStore({ retainInactive: false });
+  const root = workspace("root");
+  store.setConnected(true, 1);
+  store.applyFrame({ ...initFrame([root]), historyWindow: true }, 1);
+  store.markLoadingAround(root.id, "m10");
+  store.applyFrame({
+    type: "workspace_messages",
+    workspaceId: root.id,
+    around: "m10",
+    hasMore: true,
+    hasNewer: true,
+    messages: [message("m9", { timestamp: 9 }), message("m10", { timestamp: 10 })],
+  });
+
+  // Live tail arrivals must not splice onto the detached historical slice.
+  store.applyFrame({
+    type: "new_message",
+    workspaceId: root.id,
+    message: message("m101", { timestamp: 101 }),
+  });
+  expect(store.getState().workspaces[0].messages.map((m) => m.id)).toEqual(["m9", "m10"]);
+  expect(store.getState().workspaces[0].lastMessageAt).toBe(101);
+
+  // Forward paging dedupes timestamp ties cleanly.
+  store.markLoadingNewer(root.id, 10);
+  store.applyFrame({
+    type: "workspace_messages",
+    workspaceId: root.id,
+    after: 10,
+    hasNewer: false,
+    messages: [message("m10", { timestamp: 10 }), message("m11", { timestamp: 11 })],
+  });
+  expect(store.getState().workspaces[0].messages.map((m) => m.id)).toEqual(["m9", "m10", "m11"]);
+  store.dispose();
+});

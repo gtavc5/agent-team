@@ -1,5 +1,20 @@
-import { useState, useRef, useCallback, useEffect, useLayoutEffect } from "react";
-import type { Workspace, AsideJumpTarget } from "../domain/client";
+import { useState, useRef, useCallback, useEffect, useLayoutEffect, useEffectEvent } from "react";
+import {
+  listenToPreviews,
+  refreshPreviewInk,
+  type PreviewListener,
+} from "../media/previewSelection";
+import type { Workspace } from "../domain/client";
+import { bindInkGestures, inkShortcut, type InkShortcut } from "../ui/inkGestures";
+import {
+  endpointExcerpt,
+  resolveOffsetAtPoint,
+  snapToGrapheme,
+  wordRangeAt,
+} from "../ui/textGeometry";
+import { promoteSelectionLayers } from "../ui/selectionOverlay";
+import type { TranscriptReader } from "../viewport/transcriptReader";
+import { usePickJump } from "./usePickJump";
 import type { ComposerDraftStore } from "./draftStore";
 import {
   applyTextHighlight,
@@ -7,7 +22,7 @@ import {
   buildTextPick,
   buildWholeMessagePick,
   movePick,
-  recolorPick,
+  buildPreviewPick,
   resolveDomPath,
   resolveMediaPickTarget,
   resolvePickTarget,
@@ -20,28 +35,16 @@ import {
   rowAsideId,
   rowMessageId,
   MESSAGE_ROW,
-  endpointExcerpt,
   hitTestPaintedInk,
   INK_EXCLUDED_SELECTOR,
   paintInkLayers,
-  resolveOffsetAtPoint,
   restoreTextAnchor,
-  snapToGrapheme,
-  wordRangeAt,
   type InkOverlayItem,
   type PaintedHit,
   type TextIndex,
 } from "./textInk";
 import type { ViewportRect } from "./regionTypes";
 import { capturePageRegion } from "./regionCapture";
-
-const HOLD_ARM_MS = 180;
-const SCROLL_SLOP_PX = 8;
-const SLIDE_PAINT_DX_PX = 3;
-const PAINT_DRAG_PX = 4;
-const NATIVE_SCROLL_ABORT_PX = 12;
-const AUTOSCROLL_EDGE_PX = 28;
-const AUTOSCROLL_MAX_PX_S = 260;
 
 const DRAG_EXCLUDED_SELECTOR =
   ".aside-turn-header, .message-header, .compact-header, .step-header, .subagent-header, .banner-toggle, .history-hint";
@@ -64,16 +67,10 @@ interface LiveStroke {
   msgEl: Element;
   index: TextIndex;
   anchorOffset: number;
-  headOffset: number;
   start: number;
   end: number;
   intent: Intent;
-  snapWords: boolean;
 }
-
-type TouchPhase = "idle" | "pending" | "armed" | "paint" | "scroll" | "cancelled";
-
-export type MessagePicks = ReturnType<typeof useMessagePicks>;
 
 export function useMessagePicks(
   activeWs: Workspace,
@@ -81,7 +78,7 @@ export function useMessagePicks(
   annotations: PickItem[],
   messagesContainerRef: React.RefObject<HTMLDivElement | null>,
   asides: readonly Workspace[],
-  onJumpToAside?: (target: AsideJumpTarget) => void,
+  onJumpToMark?: TranscriptReader["jumpToMark"],
 ) {
   const draftKey = store.getSnapshot().target?.key;
   const sources = useRef(new Map<string, Workspace>());
@@ -89,7 +86,12 @@ export function useMessagePicks(
 
   const rowFor = useCallback(
     (item: PickItem) =>
-      findMessageRow(item.messageId, item.sourceWsId === activeWs.id ? undefined : item.sourceWsId),
+      item.previewId
+        ? null
+        : findMessageRow(
+            item.messageId,
+            item.sourceWsId === activeWs.id ? undefined : item.sourceWsId,
+          ),
     [activeWs.id],
   );
   const sourceFor = useCallback(
@@ -107,19 +109,14 @@ export function useMessagePicks(
   const [pickTrayOpen, setPickTrayOpen] = useState(false);
   const activeIntentRef = useRef(activeIntent);
   activeIntentRef.current = activeIntent;
-  const boxArmedRef = useRef(boxArmed);
-  boxArmedRef.current = boxArmed;
   const editingKeyRef = useRef(editingKey);
   editingKeyRef.current = editingKey;
   const adjustEdgeRef = useRef(adjustEdge);
   adjustEdgeRef.current = adjustEdge;
   const liveStrokeRef = useRef<LiveStroke | null>(null);
-  const isPaintingRef = useRef(false);
   const generation = useRef(0);
   const paintedHitsRef = useRef<PaintedHit[]>([]);
   const rafPaintRef = useRef<number | null>(null);
-  const lastGestureHandledAtRef = useRef(0);
-
   const blurActiveInput = useCallback(() => {
     const active = document.activeElement;
     if (active instanceof HTMLTextAreaElement || active instanceof HTMLInputElement) {
@@ -140,6 +137,21 @@ export function useMessagePicks(
     [draftKey, store],
   );
 
+  const edit = useCallback((key: string | null) => {
+    setEditingKey(key);
+    setAdjustEdge(null);
+  }, []);
+  const commitText = useCallback(
+    (item: PickItem, index?: TextIndex | null, replaceKey?: string) => {
+      commitPicks((prev) => {
+        const result = applyTextHighlight(prev, item, index, replaceKey);
+        if (replaceKey && editingKeyRef.current === replaceKey) setEditingKey(result.key);
+        return result.picks;
+      });
+    },
+    [commitPicks],
+  );
+
   const paintNow = useCallback(() => {
     const container = messagesContainerRef.current;
     if (!container) return;
@@ -157,6 +169,7 @@ export function useMessagePicks(
       regionRect: p.region?.messageRect,
       wholeMessage: p.kind === "message",
       editing: p.key === editingKeyRef.current,
+      dimmed: editingKeyRef.current !== null && p.key !== editingKeyRef.current,
     }));
     const live = liveStrokeRef.current;
     if (live && live.end > live.start) {
@@ -189,40 +202,40 @@ export function useMessagePicks(
 
   const clearLiveStroke = useCallback(() => {
     liveStrokeRef.current = null;
-    isPaintingRef.current = false;
     setLiveExcerpt(null);
     schedulePaint();
-  }, [isPaintingRef, schedulePaint]);
+  }, [schedulePaint]);
 
-  const enterPickMode = useCallback(() => {
-    blurActiveInput();
-    setUndoStack([]);
-    setBoxArmed(false);
-    setEditingKey(null);
-    setAdjustEdge(null);
-    setLiveExcerpt(null);
-    setPickTrayOpen(false);
-    setPickMode(true);
-  }, [blurActiveInput]);
-
-  const enterBoxMode = useCallback(() => {
-    enterPickMode();
-    setBoxArmed(true);
-  }, [enterPickMode]);
-
+  const switchTool = useCallback(
+    (box: boolean) => {
+      edit(null);
+      setPickTrayOpen(false);
+      setBoxArmed(box);
+    },
+    [edit],
+  );
+  const toggleBoxArmed = useCallback(() => switchTool(!boxArmed), [boxArmed, switchTool]);
   const exitPickMode = useCallback(() => {
     liveStrokeRef.current = null;
-    isPaintingRef.current = false;
     generation.current++;
     setPickMode(false);
-    setBoxArmed(false);
     setUndoStack([]);
-    setEditingKey(null);
-    setAdjustEdge(null);
     setLiveExcerpt(null);
-    setPickTrayOpen(false);
-  }, [isPaintingRef]);
-
+    switchTool(false);
+  }, [switchTool]);
+  const activate = useCallback(
+    (mode: "pen" | "box" | "toggle") => {
+      if (pickMode && mode === "toggle") return exitPickMode();
+      if (pickMode) promoteSelectionLayers();
+      else {
+        blurActiveInput();
+        setPickMode(true);
+      }
+      switchTool(mode === "box");
+    },
+    [pickMode, exitPickMode, blurActiveInput, switchTool],
+  );
+  const enterPickMode = useCallback(() => activate("pen"), [activate]);
   useLayoutEffect(() => {
     exitPickMode();
   }, [draftKey, exitPickMode]);
@@ -320,7 +333,6 @@ export function useMessagePicks(
   const commitLiveStroke = useCallback(() => {
     const live = liveStrokeRef.current;
     liveStrokeRef.current = null;
-    isPaintingRef.current = false;
     setLiveExcerpt(null);
     if (!live || live.end <= live.start) {
       schedulePaint();
@@ -337,10 +349,9 @@ export function useMessagePicks(
       schedulePaint();
       return;
     }
-    setEditingKey(null);
-    setAdjustEdge(null);
-    commitPicks((prev) => applyTextHighlight(prev, item, live.index));
-  }, [commitPicks, isPaintingRef, schedulePaint, sourceFor]);
+    edit(null);
+    commitText(item, live.index);
+  }, [commitText, edit, schedulePaint, sourceFor]);
 
   const adjustEditedBoundary = useCallback(
     (msgEl: Element, x: number, y: number, target: Element | null) => {
@@ -376,14 +387,10 @@ export function useMessagePicks(
       if (nextEnd <= nextStart) return false;
       const updated = buildTextPick(msg, ws, index, nextStart, nextEnd, current.intent);
       if (!updated) return false;
-      commitPicks((prev) => {
-        const rest = prev.filter((p) => p.key !== key);
-        return applyTextHighlight(rest, updated, index);
-      });
-      setEditingKey(updated.key);
+      commitText(updated, index, key);
       return true;
     },
-    [commitPicks, rowFor, sourceFor, store],
+    [commitText, rowFor, sourceFor, store],
   );
 
   const handleTapOnContent = useCallback(
@@ -402,14 +409,12 @@ export function useMessagePicks(
 
       const hit = hitTestPaintedInk(paintedHitsRef.current, x, y);
       if (hit) {
-        setAdjustEdge(null);
-        setEditingKey(hit.key);
+        edit(hit.key);
         return true;
       }
 
       if (editingKeyRef.current) {
-        setEditingKey(null);
-        setAdjustEdge(null);
+        edit(null);
         return true;
       }
 
@@ -418,7 +423,7 @@ export function useMessagePicks(
         const item = buildBlockPick(msg, ws, mediaTarget, activeIntentRef.current);
         const existing = store.getSnapshot().annotations.find((p) => p.key === item.key);
         if (existing) {
-          setEditingKey(existing.key);
+          edit(existing.key);
           return true;
         }
         commitPicks((prev) => [...prev, item]);
@@ -454,45 +459,19 @@ export function useMessagePicks(
         blockPath,
       );
       if (!item) return false;
-      commitPicks((prev) => applyTextHighlight(prev, item, index));
+      commitText(item, index);
       return true;
     },
-    [adjustEditedBoundary, commitPicks, sourceFor, store],
+    [adjustEditedBoundary, commitPicks, commitText, edit, sourceFor, store],
   );
 
-  // Native touch + pointer gesture arbitration & selection suppression while pickMode is active.
+  const cancelGesture = useRef<(() => void) | null>(null);
   useEffect(() => {
     const container = messagesContainerRef.current;
-    if (!pickMode || !container) return;
-
-    let touchPhase: TouchPhase = "idle";
-    let touchId: number | null = null;
-    let touchStartX = 0;
-    let touchStartY = 0;
-    let touchStartScrollTop = 0;
-    let lastPaintScrollTop = 0;
-    let isAutoScrolling = false;
-    let touchTarget: Element | null = null;
-    let touchMsgEl: Element | null = null;
-    let holdTimer: ReturnType<typeof setTimeout> | null = null;
-    let autoScrollRaf: number | null = null;
-    let lastTouchX = 0;
-    let lastTouchY = 0;
-    let lastFrameTs = 0;
-
-    const stopAutoScroll = () => {
-      if (autoScrollRaf != null) {
-        cancelAnimationFrame(autoScrollRaf);
-        autoScrollRaf = null;
-      }
-    };
-    const clearHoldTimer = () => {
-      if (holdTimer != null) {
-        clearTimeout(holdTimer);
-        holdTimer = null;
-      }
-    };
-
+    if (!pickMode || boxArmed || !container) return;
+    const events = new AbortController();
+    const { signal } = events;
+    let handledAt = 0;
     const updateStrokeAt = (x: number, y: number) => {
       const live = liveStrokeRef.current;
       if (!live) return;
@@ -507,50 +486,11 @@ export function useMessagePicks(
       }
       if (offset == null) return;
       const { start, end } = computeRange(live.index, live.anchorOffset, offset);
-      live.headOffset = offset;
       live.start = start;
       live.end = end;
       const nextExcerpt = endpointExcerpt(live.index.text, offset);
       setLiveExcerpt((prev) => (prev === nextExcerpt ? prev : nextExcerpt));
       schedulePaint();
-    };
-
-    const runAutoScroll = (ts: number) => {
-      if (!isPaintingRef.current || !liveStrokeRef.current) {
-        autoScrollRaf = null;
-        return;
-      }
-      const rect = container.getBoundingClientRect();
-      const dt = lastFrameTs ? Math.min(0.05, (ts - lastFrameTs) / 1000) : 0.016;
-      lastFrameTs = ts;
-      let delta = 0;
-      if (lastTouchY < rect.top + AUTOSCROLL_EDGE_PX) {
-        const ratio = Math.min(
-          1,
-          (rect.top + AUTOSCROLL_EDGE_PX - lastTouchY) / AUTOSCROLL_EDGE_PX,
-        );
-        delta = -AUTOSCROLL_MAX_PX_S * ratio * dt;
-      } else if (lastTouchY > rect.bottom - AUTOSCROLL_EDGE_PX) {
-        const ratio = Math.min(
-          1,
-          (lastTouchY - (rect.bottom - AUTOSCROLL_EDGE_PX)) / AUTOSCROLL_EDGE_PX,
-        );
-        delta = AUTOSCROLL_MAX_PX_S * ratio * dt;
-      }
-      if (delta !== 0) {
-        isAutoScrolling = true;
-        container.scrollTop += delta;
-        lastPaintScrollTop = container.scrollTop;
-        isAutoScrolling = false;
-        updateStrokeAt(lastTouchX, lastTouchY);
-      }
-      autoScrollRaf = requestAnimationFrame(runAutoScroll);
-    };
-
-    const startAutoScroll = () => {
-      if (autoScrollRaf != null) return;
-      lastFrameTs = 0;
-      autoScrollRaf = requestAnimationFrame(runAutoScroll);
     };
 
     const beginLiveStroke = (msgEl: Element, x: number, y: number): boolean => {
@@ -566,249 +506,47 @@ export function useMessagePicks(
         msgEl,
         index,
         anchorOffset: pt.offset,
-        headOffset: pt.offset,
         start,
         end,
         intent: activeIntentRef.current,
-        snapWords: true,
       };
-      isPaintingRef.current = true;
       setLiveExcerpt(endpointExcerpt(index.text, end));
       schedulePaint();
       return true;
     };
 
-    const cancelTouch = () => {
-      clearHoldTimer();
-      stopAutoScroll();
-      touchPhase = "cancelled";
-      touchId = null;
-      touchTarget = null;
-      touchMsgEl = null;
-      clearLiveStroke();
-    };
-
-    const onTouchStart = (e: TouchEvent) => {
-      if (e.touches.length > 1) {
-        if (touchPhase !== "idle") cancelTouch();
-        return;
-      }
-      const touch = e.changedTouches[0];
-      if (!touch) return;
-      const target = touch.target instanceof Element ? touch.target : null;
-      const msgEl = isPickableDragTarget(target);
-      if (!target || !msgEl) return;
-
-      touchId = touch.identifier;
-      touchPhase = "pending";
-      touchStartX = touch.clientX;
-      touchStartY = touch.clientY;
-      touchStartScrollTop = container.scrollTop;
-      lastPaintScrollTop = container.scrollTop;
-      lastTouchX = touch.clientX;
-      lastTouchY = touch.clientY;
-      touchTarget = target;
-      touchMsgEl = msgEl;
-
-      clearHoldTimer();
-      holdTimer = setTimeout(() => {
-        holdTimer = null;
-        if (touchPhase !== "pending" || !touchMsgEl) return;
-        if (beginLiveStroke(touchMsgEl, touchStartX, touchStartY)) {
-          touchPhase = "armed";
-          lastPaintScrollTop = container.scrollTop;
-        }
-      }, HOLD_ARM_MS);
-    };
-
-    const findTouch = (list: TouchList, id: number): Touch | null => {
-      for (let i = 0; i < list.length; i++) {
-        if (list[i].identifier === id) return list[i];
-      }
-      return null;
-    };
-
-    const onTouchMove = (e: TouchEvent) => {
-      if (touchId == null) return;
-      const touch = findTouch(e.touches, touchId);
-      if (!touch) return;
-      lastTouchX = touch.clientX;
-      lastTouchY = touch.clientY;
-      const dx = touch.clientX - touchStartX;
-      const dy = touch.clientY - touchStartY;
-      const absDx = Math.abs(dx);
-      const absDy = Math.abs(dy);
-      const dist = Math.hypot(dx, dy);
-
-      if (touchPhase === "pending") {
-        // Horizontal or diagonal slide paints immediately (0ms) so marker dragging feels native,
-        // while straight vertical swipes hand off cleanly to 60fps native scrolling.
-        if (absDx >= SLIDE_PAINT_DX_PX && absDx >= absDy * 0.7) {
-          clearHoldTimer();
-          if (e.cancelable) e.preventDefault();
-          if (touchMsgEl && beginLiveStroke(touchMsgEl, touchStartX, touchStartY)) {
-            touchPhase = "paint";
-            lastPaintScrollTop = container.scrollTop;
-            startAutoScroll();
-            updateStrokeAt(touch.clientX, touch.clientY);
-          } else {
-            touchPhase = "scroll";
+    cancelGesture.current = bindInkGestures(
+      container,
+      {
+        hit: isPickableDragTarget,
+        tap(_row, target, x, y) {
+          if (
+            target.closest(".message-content, .msg-images") ||
+            hitTestPaintedInk(paintedHitsRef.current, x, y)
+          ) {
+            handledAt = Date.now();
+            handleTapOnContent(target, x, y);
           }
-          return;
-        }
-        if (absDy >= SCROLL_SLOP_PX && absDy > absDx * 1.35) {
-          clearHoldTimer();
-          touchPhase = "scroll";
-        }
-        return;
-      }
-
-      if (touchPhase === "armed") {
-        if (
-          !e.cancelable &&
-          Math.abs(container.scrollTop - touchStartScrollTop) > NATIVE_SCROLL_ABORT_PX
-        ) {
-          cancelTouch();
-          touchPhase = "scroll";
-          return;
-        }
-        if (e.cancelable) e.preventDefault();
-        if (dist >= PAINT_DRAG_PX) {
-          touchPhase = "paint";
-          lastPaintScrollTop = container.scrollTop;
-          startAutoScroll();
-          updateStrokeAt(touch.clientX, touch.clientY);
-        }
-        return;
-      }
-
-      if (touchPhase === "paint") {
-        if (
-          !e.cancelable &&
-          !isAutoScrolling &&
-          Math.abs(container.scrollTop - lastPaintScrollTop) > NATIVE_SCROLL_ABORT_PX
-        ) {
-          cancelTouch();
-          return;
-        }
-        if (e.cancelable) e.preventDefault();
-        lastPaintScrollTop = container.scrollTop;
-        updateStrokeAt(touch.clientX, touch.clientY);
-      }
-    };
-
-    const onTouchEnd = (e: TouchEvent) => {
-      if (touchId == null) return;
-      const touch = findTouch(e.changedTouches, touchId);
-      if (!touch) return;
-      clearHoldTimer();
-      stopAutoScroll();
-      const phase = touchPhase;
-      const target = touchTarget;
-      touchPhase = "idle";
-      touchId = null;
-      touchTarget = null;
-      touchMsgEl = null;
-
-      if (phase === "paint" || phase === "armed") {
-        lastGestureHandledAtRef.current = Date.now();
-        commitLiveStroke();
-        return;
-      }
-      if (
-        phase === "pending" &&
-        target &&
-        (target.closest(".message-content, .msg-images") ||
-          hitTestPaintedInk(paintedHitsRef.current, touch.clientX, touch.clientY))
-      ) {
-        lastGestureHandledAtRef.current = Date.now();
-        handleTapOnContent(target, touch.clientX, touch.clientY);
-      }
-    };
-
-    // Desktop Pointer Events (mouse / pen; touch is arbitrated by touch listeners above).
-    let pointerId: number | null = null;
-    let pointerStartX = 0;
-    let pointerStartY = 0;
-    let pointerTarget: Element | null = null;
-    let pointerMsgEl: Element | null = null;
-    let pointerDragging = false;
-
-    const onPointerDown = (e: PointerEvent) => {
-      if (e.pointerType === "touch" || e.button !== 0) return;
-      const target = e.target instanceof Element ? e.target : null;
-      const msgEl = isPickableDragTarget(target);
-      if (!target || !msgEl) return;
-
-      pointerId = e.pointerId;
-      pointerStartX = e.clientX;
-      pointerStartY = e.clientY;
-      lastTouchX = e.clientX;
-      lastTouchY = e.clientY;
-      pointerTarget = target;
-      pointerMsgEl = msgEl;
-      pointerDragging = false;
-    };
-
-    const onPointerMove = (e: PointerEvent) => {
-      if (pointerId == null || e.pointerId !== pointerId) return;
-      lastTouchX = e.clientX;
-      lastTouchY = e.clientY;
-      if (!pointerDragging) {
-        if (Math.hypot(e.clientX - pointerStartX, e.clientY - pointerStartY) < PAINT_DRAG_PX) {
-          return;
-        }
-        if (!pointerMsgEl || !beginLiveStroke(pointerMsgEl, pointerStartX, pointerStartY)) {
-          pointerId = null;
-          return;
-        }
-        pointerDragging = true;
-        try {
-          container.setPointerCapture?.(e.pointerId);
-        } catch {}
-        startAutoScroll();
-      }
-      e.preventDefault();
-      updateStrokeAt(e.clientX, e.clientY);
-    };
-
-    const endPointer = (e: PointerEvent, commit: boolean) => {
-      if (pointerId == null || e.pointerId !== pointerId) return;
-      stopAutoScroll();
-      const wasDragging = pointerDragging;
-      const target = pointerTarget;
-      pointerId = null;
-      pointerTarget = null;
-      pointerMsgEl = null;
-      pointerDragging = false;
-      try {
-        if (container.hasPointerCapture?.(e.pointerId)) {
-          container.releasePointerCapture(e.pointerId);
-        }
-      } catch {}
-
-      if (wasDragging) {
-        lastGestureHandledAtRef.current = Date.now();
-        if (commit) commitLiveStroke();
-        else clearLiveStroke();
-      } else if (
-        commit &&
-        target &&
-        (target.closest(".message-content, .msg-images") ||
-          hitTestPaintedInk(paintedHitsRef.current, e.clientX, e.clientY))
-      ) {
-        lastGestureHandledAtRef.current = Date.now();
-        handleTapOnContent(target, e.clientX, e.clientY);
-      }
-    };
-
-    const onPointerUp = (e: PointerEvent) => endPointer(e, true);
-    const onPointerCancel = (e: PointerEvent) => endPointer(e, false);
-
+        },
+        begin: beginLiveStroke,
+        move: updateStrokeAt,
+        finish() {
+          handledAt = Date.now();
+          commitLiveStroke();
+        },
+        cancel: clearLiveStroke,
+      },
+      signal,
+    );
     const onClickCapture = (e: MouseEvent) => {
       const target = e.target instanceof Element ? e.target : null;
       if (!target) return;
-      if (target.closest(".step-header, .subagent-header, .banner-toggle, .history-hint")) return;
+      if (
+        target.closest(
+          ".step-header, .trace-header-toggle, .step-rail-skip, .subagent-header, .banner-toggle, .history-hint",
+        )
+      )
+        return;
       const inContent = target.closest(".message-content, .msg-images");
       if (!inContent) {
         if (target.closest(".message-avatar-btn, .from-author")) {
@@ -820,7 +558,7 @@ export function useMessagePicks(
       e.preventDefault();
       e.stopPropagation();
       // If pointerup/touchend didn't precede this click (e.g. keyboard or synthetic click), handle tap now.
-      if (Date.now() - lastGestureHandledAtRef.current > 350) {
+      if (Date.now() - handledAt > 350) {
         handleTapOnContent(target, e.clientX, e.clientY);
       }
     };
@@ -830,131 +568,127 @@ export function useMessagePicks(
       if (target?.closest(".message-content, .msg-images")) e.preventDefault();
     };
 
-    const onVisibilityChange = () => {
-      if (document.visibilityState === "hidden") cancelTouch();
-    };
-
-    container.addEventListener("touchstart", onTouchStart, { passive: true });
-    container.addEventListener("touchmove", onTouchMove, { passive: false });
-    container.addEventListener("touchend", onTouchEnd, { passive: true });
-    container.addEventListener("touchcancel", cancelTouch, { passive: true });
-    container.addEventListener("pointerdown", onPointerDown);
-    container.addEventListener("pointermove", onPointerMove);
-    container.addEventListener("pointerup", onPointerUp);
-    container.addEventListener("pointercancel", onPointerCancel);
-    container.addEventListener("click", onClickCapture, true);
-    container.addEventListener("selectstart", preventNativeSelection);
-    container.addEventListener("contextmenu", preventNativeSelection);
-    container.addEventListener("dragstart", preventNativeSelection);
-    document.addEventListener("visibilitychange", onVisibilityChange);
-
+    container.addEventListener("click", onClickCapture, { capture: true, signal });
+    for (const type of ["selectstart", "contextmenu", "dragstart"])
+      container.addEventListener(type, preventNativeSelection, { signal });
     return () => {
-      clearHoldTimer();
-      stopAutoScroll();
-      container.removeEventListener("touchstart", onTouchStart);
-      container.removeEventListener("touchmove", onTouchMove);
-      container.removeEventListener("touchend", onTouchEnd);
-      container.removeEventListener("touchcancel", cancelTouch);
-      container.removeEventListener("pointerdown", onPointerDown);
-      container.removeEventListener("pointermove", onPointerMove);
-      container.removeEventListener("pointerup", onPointerUp);
-      container.removeEventListener("pointercancel", onPointerCancel);
-      container.removeEventListener("click", onClickCapture, true);
-      container.removeEventListener("selectstart", preventNativeSelection);
-      container.removeEventListener("contextmenu", preventNativeSelection);
-      container.removeEventListener("dragstart", preventNativeSelection);
-      document.removeEventListener("visibilitychange", onVisibilityChange);
+      events.abort();
+      cancelGesture.current = null;
     };
   }, [
     pickMode,
+    boxArmed,
     messagesContainerRef,
-    isPaintingRef,
     schedulePaint,
     commitLiveStroke,
     clearLiveStroke,
     handleTapOnContent,
   ]);
-
   const handleUndo = useCallback(() => {
     const prev = undoStack.at(-1);
     if (!prev || !draftKey || store.getSnapshot().target?.key !== draftKey) return;
     store.attachAnnotations(draftKey, prev);
     setUndoStack(undoStack.slice(0, -1));
-    setEditingKey(null);
-    setAdjustEdge(null);
+    edit(null);
     if (prev.length === 0) setPickTrayOpen(false);
-  }, [draftKey, store, undoStack]);
+  }, [draftKey, store, undoStack, edit]);
 
+  const runShortcut = useEffectEvent((key: InkShortcut) => {
+    if (key === "Escape") {
+      if (boxArmed) switchTool(false);
+      else if (liveStrokeRef.current) cancelGesture.current?.();
+      else if (adjustEdge) setAdjustEdge(null);
+      else if (editingKey) edit(null);
+      else if (pickTrayOpen) setPickTrayOpen(false);
+      else exitPickMode();
+    } else if (key === "undo") handleUndo();
+    else if (key === "b") toggleBoxArmed();
+    else setActiveIntent(({ 1: "ask", 2: "adopt", 3: "fix" } as const)[key]);
+  });
   useEffect(() => {
     if (!pickMode) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.isComposing) return;
-      const target = e.target;
+    const onKeyDown = (event: KeyboardEvent) => {
+      const key = inkShortcut(event);
+      if (!key) return;
+      const target = event.target;
       if (
-        e.key !== "Escape" &&
-        target instanceof HTMLElement &&
-        (target.isContentEditable || target.matches("input, textarea, select"))
+        key !== "Escape" &&
+        key !== "undo" &&
+        target instanceof Element &&
+        !target.closest(".pick-shell, .page-box-layer, [data-box-capture-trigger]") &&
+        target.closest(
+          'button, a[href], summary, [tabindex="0"], [role="button"], [role="menuitem"]',
+        )
       )
         return;
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        if (boxArmedRef.current) {
-          setBoxArmed(false);
-        } else if (liveStrokeRef.current) {
-          clearLiveStroke();
-        } else if (adjustEdgeRef.current) {
-          setAdjustEdge(null);
-        } else if (editingKeyRef.current) {
-          setEditingKey(null);
-        } else if (pickTrayOpen) {
-          setPickTrayOpen(false);
-        } else {
-          exitPickMode();
-        }
-        return;
-      }
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z" && !e.shiftKey) {
-        e.preventDefault();
-        handleUndo();
-        return;
-      }
-      if (!e.metaKey && !e.ctrlKey && !e.altKey) {
-        if (
-          target instanceof Element &&
-          target.closest(
-            'button, a[href], summary, [tabindex="0"], [role="button"], [role="menuitem"]',
-          )
-        )
-          return;
-        if (e.key === "1") setActiveIntent("ask");
-        else if (e.key === "2") setActiveIntent("adopt");
-        else if (e.key === "3") setActiveIntent("fix");
-        else if (e.key.toLowerCase() === "b") {
-          e.preventDefault();
-          setEditingKey(null);
-          setAdjustEdge(null);
-          setPickTrayOpen(false);
-          setBoxArmed((v) => !v);
-        }
-      }
+      event.preventDefault();
+      if (key === "Escape") event.stopImmediatePropagation();
+      runShortcut(key);
     };
-    // Capture phase ensures Pick/Box handles Escape before underlying overlays or popovers.
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [pickMode, pickTrayOpen, clearLiveStroke, exitPickMode, handleUndo]);
+  }, [pickMode]);
+
+  const inkFor = useEffectEvent<PreviewListener["ink"]>((id) => {
+    const picks = annotations
+      .filter((p) => p.previewId === id && p.anchor)
+      .map((p) => ({
+        key: p.key,
+        start: p.anchor!.start,
+        end: p.anchor!.end,
+        intent: p.intent,
+      }));
+    const own = picks.some((p) => p.key === editingKey);
+    return {
+      picking: true,
+      active: !boxArmed,
+      intent: activeIntent,
+      editingKey: own ? editingKey : editingKey ? "other" : null,
+      adjustEdge: own ? adjustEdge : null,
+      picks,
+    };
+  });
+  const onPreview = useEffectEvent<PreviewListener["action"]>((frame, action) => {
+    if (action.type === "shortcut") return runShortcut(action.key);
+    if (boxArmed) return;
+    if (action.type === "live") return setLiveExcerpt(action.excerpt || null);
+    if (action.type === "edit") {
+      if (
+        action.key === null ||
+        annotations.some((p) => p.previewId === frame.id && p.key === action.key)
+      )
+        edit(action.key);
+      return;
+    }
+    const current =
+      adjustEdge && annotations.find((p) => p.previewId === frame.id && p.key === editingKey);
+    commitText(
+      buildPreviewPick(frame, action, current ? current.intent : activeIntent),
+      null,
+      current ? current.key : undefined,
+    );
+    if (!current) edit(null);
+    else setAdjustEdge(null);
+  });
+  useLayoutEffect(() => {
+    if (pickMode) return listenToPreviews({ ink: inkFor, action: onPreview });
+  }, [pickMode]);
+  useLayoutEffect(() => {
+    if (pickMode) refreshPreviewInk();
+  }, [annotations, adjustEdge, activeIntent, boxArmed, editingKey, pickMode]);
 
   const handleRecolorPick = useCallback(
     (key: string, intent: Intent) => {
       const item = store.getSnapshot().annotations.find((p) => p.key === key);
-      if (!item) return;
-      const msgEl = rowFor(item);
-      const index = msgEl ? buildTextIndex(msgEl) : null;
-      commitPicks((prev) => recolorPick(prev, key, intent, index));
+      if (!item || item.intent === intent) return;
+      const updated = { ...item, intent };
+      if (!item.anchor)
+        return commitPicks((prev) => prev.map((p) => (p.key === key ? updated : p)));
+      const row = rowFor(item);
+      commitText(updated, row ? buildTextIndex(row) : null, key);
     },
-    [commitPicks, rowFor, store],
+    [store, commitPicks, commitText, rowFor],
   );
-
   const handleRemoveDraftPick = useCallback(
     (key: string) => {
       commitPicks((prev) => {
@@ -962,12 +696,9 @@ export function useMessagePicks(
         if (!remaining.length) setPickTrayOpen(false);
         return remaining;
       });
-      if (editingKeyRef.current === key) {
-        setEditingKey(null);
-        setAdjustEdge(null);
-      }
+      if (editingKeyRef.current === key) edit(null);
     },
-    [commitPicks],
+    [commitPicks, edit],
   );
 
   const handleMoveDraftPick = useCallback(
@@ -979,81 +710,51 @@ export function useMessagePicks(
 
   const handleClearDraftPicks = useCallback(() => {
     commitPicks(() => []);
-    setEditingKey(null);
-    setAdjustEdge(null);
+    edit(null);
     setPickTrayOpen(false);
-  }, [commitPicks]);
+  }, [commitPicks, edit]);
 
-  const handleExpandPickToBlock = useCallback(
-    (key: string) => {
-      const item = store.getSnapshot().annotations.find((p) => p.key === key);
-      const ws = item?.sourceWsId && sources.current.get(item.sourceWsId);
-      const msg = ws ? ws.messages.find((m) => m.id === item?.messageId) : undefined;
-      if (!item || !ws || !msg || !item.blockPath) return;
-      const msgEl = rowFor(item);
-      if (!msgEl) return;
-      const target = resolveDomPath(msgEl, item.blockPath);
-      if (!target) return;
-      const resolved = resolvePickTarget(target, msgEl);
-      if (!resolved) return;
-      const expanded = buildBlockPick(msg, ws, resolved, item.intent);
-      commitPicks((prev) => {
-        const filtered = prev.filter((p) => p.key !== key && p.key !== expanded.key);
-        const idx = prev.findIndex((p) => p.key === key);
-        const next = [...filtered];
-        next.splice(Math.max(0, Math.min(idx, next.length)), 0, expanded);
-        return next;
-      });
-      if (editingKeyRef.current === key) setEditingKey(expanded.key);
-    },
-    [commitPicks, rowFor, store],
-  );
-
-  const handleExpandPickToWhole = useCallback(
-    (key: string) => {
-      const item = store.getSnapshot().annotations.find((p) => p.key === key);
-      const ws = item?.sourceWsId && sources.current.get(item.sourceWsId);
-      const msg = ws ? ws.messages.find((m) => m.id === item?.messageId) : undefined;
-      if (!item || !ws || !msg) return;
-      const whole = buildWholeMessagePick(msg, ws, item.intent);
-      commitPicks((prev) => {
-        const idx = prev.findIndex((p) => p.key === key);
-        const filtered = prev.filter((p) => p.key !== key && p.key !== whole.key);
-        const next = [...filtered];
-        next.splice(Math.max(0, Math.min(idx, next.length)), 0, whole);
-        return next;
-      });
-      if (editingKeyRef.current === key) setEditingKey(whole.key);
-    },
-    [commitPicks, store],
-  );
-
-  const handleJumpToPick = useCallback(
-    (pick: PickItem) => {
-      const ws = pick.sourceWsId ? sources.current.get(pick.sourceWsId) : undefined;
-      if (ws?.aside && onJumpToAside) {
-        onJumpToAside({
-          rootWorkspaceId: ws.aside.parentWorkspaceId,
-          messageId: ws.aside.anchorMessageId,
-          asideId: ws.id,
-          asideMessageId: pick.messageId,
-        });
-      } else {
-        rowFor(pick)?.scrollIntoView({ behavior: "smooth", block: "center" });
+  const handleExpandPick = useCallback(
+    (item: PickItem, scope: "block" | "message") => {
+      const ws = item.sourceWsId && sources.current.get(item.sourceWsId);
+      if (!ws) return;
+      const msg = ws.messages.find((m) => m.id === item.messageId);
+      if (!msg) return;
+      let expanded: PickItem;
+      if (scope === "message") expanded = buildWholeMessagePick(msg, ws, item.intent);
+      else {
+        const row = rowFor(item);
+        if (!row || !item.blockPath) return;
+        const target = resolveDomPath(row, item.blockPath);
+        const block = target && resolvePickTarget(target, row);
+        if (!block) return;
+        expanded = buildBlockPick(msg, ws, block, item.intent);
       }
-      setEditingKey(pick.key);
+      commitPicks((prev) =>
+        prev.filter((p) => p.key !== expanded.key).map((p) => (p.key === item.key ? expanded : p)),
+      );
+      if (editingKeyRef.current === item.key) edit(expanded.key);
+    },
+    [commitPicks, edit, rowFor],
+  );
+
+  const editingPick = editingKey ? (annotations.find((p) => p.key === editingKey) ?? null) : null;
+  const jump = usePickJump(messagesContainerRef, activeWs.id, editingPick, onJumpToMark);
+  const handleEditPagePick = useCallback(
+    (key: string) => {
+      edit(key);
       setPickTrayOpen(false);
     },
-    [onJumpToAside, rowFor],
+    [edit],
   );
-
-  const toggleBoxArmed = useCallback(() => {
-    setEditingKey(null);
-    setAdjustEdge(null);
-    setPickTrayOpen(false);
-    setBoxArmed((v) => !v);
-  }, []);
-
+  const handleJumpToPick = useCallback(
+    (pick: PickItem) => {
+      handleEditPagePick(pick.key);
+      setBoxArmed(false);
+      jump(pick);
+    },
+    [jump, handleEditPagePick],
+  );
   const handleCaptureBox = useCallback(
     async (box: ViewportRect) => {
       const appRoot = document.querySelector(".app") ?? document.body;
@@ -1073,19 +774,15 @@ export function useMessagePicks(
     [activeWs, asides, commitPicks],
   );
 
-  const editingPick = editingKey ? (annotations.find((p) => p.key === editingKey) ?? null) : null;
-
   return {
     pickMode,
     activeIntent,
     setActiveIntent,
     boxArmed,
-    setBoxArmed,
     toggleBoxArmed,
     handleCaptureBox,
-    editingKey,
     editingPick,
-    setEditingKey,
+    edit,
     adjustEdge,
     setAdjustEdge,
     liveExcerpt,
@@ -1093,16 +790,15 @@ export function useMessagePicks(
     handleUndo,
     pickTrayOpen,
     setPickTrayOpen,
-    isPaintingRef,
     enterPickMode,
-    enterBoxMode,
+    activate,
     exitPickMode,
     handleRecolorPick,
     handleRemoveDraftPick,
     handleMoveDraftPick,
     handleClearDraftPicks,
-    handleExpandPickToBlock,
-    handleExpandPickToWhole,
+    handleExpandPick,
+    handleEditPagePick,
     handleJumpToPick,
   };
 }

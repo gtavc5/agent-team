@@ -90,6 +90,15 @@ describe("agy MCP stdio entrypoint", () => {
       expect(listed.find((t) => t.name === gateway)?.description).toContain(
         "pi_write_issues(issues: object[])",
       );
+      // ACP projection adds Gemini preamble guidance on pi_ask_questions without mutating shared questions.ts.
+      const sharedAskDesc = wire.tools.find((t) => t.name === "ask_questions")?.description ?? "";
+      expect(sharedAskDesc).not.toContain("prose preamble");
+      expect(listed.find((t) => t.name === "pi_ask_questions")?.description).toContain(
+        "Prefer calling this tool directly with no prose preamble",
+      );
+      expect(listed.find((t) => t.name === "pi_manage_session")?.description).not.toContain(
+        "prose preamble",
+      );
       const invoke = (name: string, args: Record<string, unknown>) =>
         mcp.callTool({ name, arguments: args });
       const archive = { action: "archive", session_id: "w", message: null };

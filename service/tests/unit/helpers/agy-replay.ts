@@ -73,6 +73,7 @@ type ReplayAction =
   | "error"
   | "auth"
   | "exit"
+  | "stall"
   | "withoutFork"
   | "withoutLoad"
   | "turn"

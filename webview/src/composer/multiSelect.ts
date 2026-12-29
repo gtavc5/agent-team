@@ -36,6 +36,7 @@ export interface PickItem {
   author: string;
   markdown: string;
   preview: string;
+  previewId?: string;
   anchor?: TextAnchor;
   region?: RegionMeta;
 }
@@ -70,8 +71,13 @@ const EXCLUDED_SELECTOR =
 
 const CHROME_SELECTOR = MARKDOWN_CHROME;
 
-function textPickKey(messageId: string, start: number, end: number, sourceWsId?: string): string {
-  return `text:${sourceWsId}:${messageId}:${start}:${end}`;
+export function textPickKey(
+  messageId: string,
+  start: number,
+  end: number,
+  sourceWsId?: string,
+): string {
+  return `text:${sourceWsId ?? "preview"}:${messageId}:${start}:${end}`;
 }
 
 export function messageAuthorOf(msg: Message, agents: AgentInfo[], inAside = false): string {
@@ -281,6 +287,26 @@ export function buildTextPick(
     markdown: markdown || anchor.exact,
     preview: truncatePreview(preview || anchor.exact) || "Excerpt",
     anchor,
+  };
+}
+
+export function buildPreviewPick(
+  frame: { id: string; label: string },
+  { start, end, exact, heading }: { start: number; end: number; exact: string; heading: string },
+  intent: Intent,
+): PickItem {
+  const messageId = `html:${frame.id}`;
+  return {
+    key: textPickKey(messageId, start, end),
+    messageId,
+    previewId: frame.id,
+    blockPath: null,
+    kind: "text",
+    intent,
+    author: [frame.label, heading].filter(Boolean).join(" · "),
+    markdown: exact,
+    preview: truncatePreview(exact),
+    anchor: { messageId, start, end, exact, prefix: "", suffix: "" },
   };
 }
 
@@ -513,17 +539,20 @@ function mergeTwoTextPicks(a: PickItem, b: PickItem, index?: TextIndex | null): 
   };
 }
 
+// Adjusting or recoloring a span can merge it with its neighbors. Return the
+// surviving identity here so callers never have to rediscover it by geometry.
 export function applyTextHighlight(
   picks: PickItem[],
   incoming: PickItem,
   index?: TextIndex | null,
-): PickItem[] {
-  if (!incoming.anchor) return togglePick(picks, incoming);
+  replaceKey?: string,
+) {
   let merged = incoming;
   const next: PickItem[] = [];
   let insertAt = -1;
 
   for (const item of picks) {
+    if (item.key === replaceKey) continue;
     if (
       item.sourceWsId !== incoming.sourceWsId ||
       item.messageId !== incoming.messageId ||
@@ -560,29 +589,7 @@ export function applyTextHighlight(
 
   if (insertAt >= 0) next.splice(insertAt, 0, merged);
   else next.push(merged);
-  return next;
-}
-
-export function recolorPick(
-  picks: PickItem[],
-  key: string,
-  intent: Intent,
-  index?: TextIndex | null,
-): PickItem[] {
-  const target = picks.find((p) => p.key === key);
-  if (!target || target.intent === intent) return picks;
-  const updated: PickItem = { ...target, intent };
-  if (!updated.anchor) {
-    return picks.map((p) => (p.key === key ? updated : p));
-  }
-  const rest = picks.filter((p) => p.key !== key);
-  return applyTextHighlight(rest, updated, index);
-}
-
-function togglePick(picks: PickItem[], item: PickItem): PickItem[] {
-  const idx = picks.findIndex((p) => p.key === item.key);
-  if (idx >= 0) return [...picks.slice(0, idx), ...picks.slice(idx + 1)];
-  return [...picks, item];
+  return { picks: next, key: merged.key };
 }
 
 export function movePick(picks: PickItem[], fromIndex: number, delta: -1 | 1): PickItem[] {
@@ -642,7 +649,10 @@ export function formatPicksMessage(
           ? `Cropped image #${start} attached.\n`
           : `Cropped images #${start}–#${imageIndex} attached.\n`;
     }
-    const source = pick.sourceWsId && pick.messageId !== "__page__" ? `From ${pick.author}\n` : "";
+    const source =
+      (pick.previewId || pick.sourceWsId) && pick.messageId !== "__page__"
+        ? `From ${pick.author}\n`
+        : "";
     return quoteLines(source + crop + (pick.markdown.trim() || pick.preview), indent);
   };
 

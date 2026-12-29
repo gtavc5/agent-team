@@ -197,7 +197,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
 
   private readonly questions = new QuestionDialogs(
     () => (this.turn && !this.stopping ? this.identity() : undefined),
-    (e, r) => this.emit(e, r),
+    (e, r, reason) => this.emit(e, r, reason),
     () => {
       const seconds = PiProviderAdapter.capabilities(
         this.turn?.provider ?? this.catalog.applied?.split("/", 1)[0],
@@ -234,7 +234,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
         },
         onDialogResolved: (request) => {
           this.refreshIdleState();
-          this.emit("ui_dialog_resolved", request);
+          this.emit("ui_dialog_resolved", request, request.reason);
         },
       },
       options.dialogFallbackTimeoutMs ?? 110_000,
@@ -1184,13 +1184,21 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
         throw new Error("Prompt dispatch cancelled");
     };
     const checkReplay = async () => {
-      const result = await this.bridge.request(engine.token, {
-        kind: "replay_check",
-        target,
-        ...(this.catalog.find()?.provider === bundledProvider.id && {
-          pending: pendingText(envelope),
-        }),
-      });
+      const isAcp = this.catalog.find()?.provider === bundledProvider.id;
+      const result = await this.bridge.request(
+        engine.token,
+        {
+          kind: "replay_check",
+          target,
+          ...(isAcp && {
+            pending: pendingText(envelope),
+            // Shorter than the 60s host bridge timeout so the extension aborts
+            // and cleans up a stalled agy restore before the host rejects dispatch.
+            timeoutMs: 50_000,
+          }),
+        },
+        isAcp ? 60_000 : undefined,
+      );
       current();
       if (typeof result !== "boolean") throw new Error("Pi replay estimation returned no result");
       return result;
@@ -1690,7 +1698,15 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
       return;
     }
 
-    if (SUBAGENT_RUN_TOOLS.has(name)) this.children.tool(id, result.details, done);
+    const content = done ? extractPiToolResultText(result.content) : undefined;
+    if (SUBAGENT_RUN_TOOLS.has(name)) {
+      this.children.tool(
+        id,
+        result.details,
+        done,
+        done ? { isError: f.isError === true, content } : undefined,
+      );
+    }
     if (f.type === "tool_execution_update" && turn.tools.has(id)) this.emit("stream_progress");
     if (done) {
       const call = turn.tools.get(id);
@@ -1700,7 +1716,7 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
         kind: "tool_result",
         toolName: call?.name ?? name,
         toolUseId: id,
-        content: extractPiToolResultText(result.content),
+        content: content ?? "",
         isError: f.isError === true,
         durationMs: call && Date.now() - call.start,
       });
@@ -1729,6 +1745,8 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
     // Pi may retain a native queued steer after abort; settlement alone is not a rejection.
     this.uncertain(turn, "Pi settled without confirming the input");
     this.cancelDialogs();
+    // Synchronous foreground subagent calls cannot outlive turn settlement.
+    this.children.endForeground();
     if (!turn.envelope || turn.accepted)
       this.emit("agent_settled", { inputId: turn.envelope?.inputId });
 
@@ -1866,10 +1884,15 @@ export class PiSession extends HostSessionBase implements ManagedBackend {
     return { workspaceId, agentId, processGeneration: this.generation };
   }
 
-  respondToUiDialog(id: string, r: host.UiDialogResponse): host.UiDialogResult {
-    const question = this.questions.respond(id, r);
+  respondToUiDialog(
+    id: string,
+    r: host.UiDialogResponse,
+    actor: host.UiDialogResponder = "user",
+  ): host.UiDialogResult {
+    if (actor !== "user") return "forbidden";
+    const question = this.questions.respond(id, r, actor);
     if (question !== "not_found") return question;
-    return this.extUi.respond(id, r);
+    return this.extUi.respond(id, r, actor);
   }
 
   private cancelDialogs() {

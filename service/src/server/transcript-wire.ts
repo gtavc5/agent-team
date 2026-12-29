@@ -1,7 +1,9 @@
 import { agentPreview, userPreview } from "../../../shared/reply-preview";
 import { transcriptTurns } from "../../../shared/turns";
-import { parsePaletteQuery } from "../../../shared/search-query";
+import { parsePaletteQuery, parseSearchQuery } from "../../../shared/search-query";
 import {
+  summarizeHistoryAfter,
+  summarizeHistoryAround,
   summarizeHistoryPage,
   toWireEvent,
   toWireStreamEvent,
@@ -9,17 +11,18 @@ import {
   type WireMessageOptions,
 } from "../workspace/summary";
 import { readTracePage } from "../../../shared/subagent-trace";
-import type {
-  ClientWsMessage,
-  MessageDoneFrame,
-  ServerWsMessage,
-  TurnDescriptor,
-  WorkspaceMessagesFrame,
+import {
+  SEARCH_PAGE_SIZE,
+  type ClientWsMessage,
+  type MessageDoneFrame,
+  type ServerWsMessage,
+  type TurnDescriptor,
+  type WorkspaceMessagesFrame,
 } from "../../../shared/ws-protocol";
 import type { HistoryResidency } from "../workspace/history-residency";
 import { isEphemeralStreamEvent } from "../workspace/stream-projection";
 import type { ProjectManager } from "../project/manager";
-import { projectHits, sidebarHits } from "./palette-search";
+import { noteHits, repoHitsPage, sidebarHitsPage } from "./palette-search";
 import type { Message } from "../workspace/types";
 import type { Workspace, WorkspaceCallbacks } from "../workspace/workspace";
 import type { WorkspaceRegistry } from "./workspace-registry";
@@ -76,25 +79,41 @@ export function workspaceMessagesFrame(
   cursor: number | null | undefined,
   requested: number | undefined,
   asides?: WorkspaceMessagesFrame[],
+  windowCursor?: { after?: number | null; around?: string | null },
 ): WorkspaceMessagesFrame {
-  const before = cursor ?? Infinity;
   const limit =
     typeof requested === "number" && Number.isFinite(requested)
       ? Math.min(200, Math.max(0, Math.trunc(requested)))
       : 50;
-  const page = summarizeHistoryPage(workspace.getMessages(), before, limit, {
+  const opts = {
     agents: workspace.agents,
     unreported: workspace.projectLink?.unreported,
-  });
-  return {
-    type: "workspace_messages",
+  };
+  const around = windowCursor?.around ?? null;
+  const after = windowCursor?.after ?? null;
+  const base = {
+    type: "workspace_messages" as const,
     workspaceId: workspace.id,
-    ...page,
     extensionUi: workspace.getExtensionUi(),
     pendingDialogs: workspace.getPendingDialogs(),
+    ...(asides?.length ? { asides } : undefined),
+  };
+  if (around) {
+    const page = summarizeHistoryAround(workspace.getMessages(), around, limit, opts);
+    return { ...base, ...page, around };
+  }
+  if (after != null) {
+    const page = summarizeHistoryAfter(workspace.getMessages(), after, limit, opts);
+    return { ...base, ...page, after };
+  }
+  const before = cursor ?? Infinity;
+  const page = summarizeHistoryPage(workspace.getMessages(), before, limit, opts);
+  return {
+    ...base,
+    ...page,
+    ...(before === Infinity ? { hasNewer: false } : undefined),
     // Echoed so the client can distinguish a prepend from a newest-page resync.
     before: before === Infinity ? null : before,
-    ...(asides?.length ? { asides } : undefined),
   };
 }
 
@@ -215,7 +234,10 @@ export class TranscriptWire {
       const message = workspace.findMessage(msg.messageId);
       return message && messageDetailsFrame(workspace.id, message);
     }
-    const frame = workspaceMessagesFrame(workspace, msg.before, msg.limit);
+    const frame = workspaceMessagesFrame(workspace, msg.before, msg.limit, undefined, {
+      after: msg.after,
+      around: msg.around,
+    });
     if (!workspace.aside && this.registry.asideCount > 0) {
       const anchorIds = new Set(frame.messages.map((m) => m.id));
       const asideFrames: WorkspaceMessagesFrame[] = [];
@@ -276,56 +298,125 @@ export class TranscriptWire {
     client: object,
     state: ClientSearchState,
     seq: number,
-    { query = "", palette = false, scope: session }: SearchRequest,
+    {
+      query = "",
+      palette = false,
+      scope: session,
+      files = false,
+      activeProjectId,
+      offset = 0,
+    }: SearchRequest,
     reply: (frame: ServerWsMessage) => void,
   ): void {
     state.inFlight = true;
     state.abort = new AbortController();
     const manager = palette && !session ? this.projects?.() : undefined;
-    const scope = manager && parsePaletteQuery(query, manager.list());
-    const candidates = session ? [this.registry.any(session.workspaceId)] : this.registry.all();
-    const sessions = candidates.flatMap((workspace) => {
-      if (!workspace) return [];
-      const { id, name, aside, projectLink } = workspace;
-      const parent = aside && this.registry.root(aside.parentWorkspaceId);
-      const link = aside ? parent?.projectLink : projectLink;
-      if (scope && !scope.includesSession(link?.projectId)) return [];
-      return [{ id, name: aside ? `${parent?.name ?? name} · Aside` : name, aside: !!aside }];
+    const scope = manager && parsePaletteQuery(query, manager.listMetadata());
+    const meta = {
+      ...(session && { scope: session }),
+      ...(palette && { files }),
+      ...(offset > 0 && { offset }),
+    };
+    const finish = () => {
+      const next = state.pending;
+      state.pending = undefined;
+      if (next && state.seq === next.seq) {
+        this.runSearch(client, state, next.seq, next.request, next.reply);
+      } else {
+        state.inFlight = false;
+        if (!state.pending && this.searchState.get(client) === state) {
+          this.searchState.delete(client);
+        }
+      }
+    };
+    if (files) {
+      const done = scope
+        ? repoHitsPage(scope, state.abort.signal, { activeProjectId, offset }).catch(() => ({
+            hits: [],
+            more: false,
+          }))
+        : Promise.resolve({ hits: [], more: false });
+      void done
+        .then((page) => {
+          if (state.seq === seq)
+            reply({
+              type: "search_results",
+              query,
+              hits: page.hits,
+              more: page.more,
+              ...meta,
+            });
+        })
+        .catch(() => {})
+        .finally(finish);
+      return;
+    }
+    const candidates = (
+      session ? [this.registry.any(session.workspaceId)] : this.registry.all()
+    ).filter((w): w is Workspace => !!w);
+    const scopedWorkspaces = candidates.filter((workspace) => {
+      const parent = workspace.aside && this.registry.root(workspace.aside.parentWorkspaceId);
+      const link = workspace.aside ? parent?.projectLink : workspace.projectLink;
+      return !scope || scope.includesSession(link?.projectId);
     });
-    const extras =
-      manager && scope
-        ? projectHits(manager, scope, state.abort.signal).catch(() => [])
+    const sessions = scopedWorkspaces.map((workspace) => {
+      const parent = workspace.aside && this.registry.root(workspace.aside.parentWorkspaceId);
+      return {
+        id: workspace.id,
+        name: workspace.aside ? `${parent?.name ?? workspace.name} · Aside` : workspace.name,
+        aside: !!workspace.aside,
+      };
+    });
+    const effectiveQuery = scope?.query ?? query;
+    const parsed = parseSearchQuery(effectiveQuery);
+    let author: { role?: "user" | "agent"; agentIds?: string[] } | undefined;
+    if (parsed.authors.length > 0 && !session?.agentId) {
+      const needles = parsed.authors.map((a) => a.toLowerCase());
+      if (needles.some((a) => a === "user" || a === "me")) {
+        author = { role: "user" };
+      } else {
+        const exact = new Set<string>();
+        const prefix = new Set<string>();
+        for (const ws of scopedWorkspaces) {
+          for (const agent of ws.agents.values()) {
+            const lower = agent.info.name.toLowerCase();
+            if (needles.some((n) => lower === n)) exact.add(agent.info.id);
+            else if (needles.some((n) => lower.startsWith(n))) prefix.add(agent.info.id);
+          }
+        }
+        author = { agentIds: [...(exact.size > 0 ? exact : prefix)] };
+      }
+    }
+    const notes =
+      manager && scope && !author && offset === 0
+        ? noteHits(manager, scope, state.abort.signal).catch(() => [])
         : undefined;
-    void sidebarHits(this.residency.searchIndex, scope?.query ?? query, sessions, 50, {
+    void sidebarHitsPage(this.residency.searchIndex, effectiveQuery, sessions, SEARCH_PAGE_SIZE, {
       palette,
       projectScoped: !!scope?.prefix,
       session,
+      author,
+      offset,
     })
       .catch((error: unknown) => {
         console.error("[search]", error);
-        return [];
+        return { hits: [], more: false };
       })
-      .then(async (hits) => {
+      .then(async ({ hits, more }) => {
         if (state.seq !== seq) return;
-        if (!extras || hits.length)
-          reply({ type: "search_results", query, hits, ...(session && { scope: session }) });
-        if (!extras) return;
-        const more = await extras;
-        if ((more.length || !hits.length) && state.seq === seq)
-          reply({ type: "search_results", query, hits: [...more, ...hits] });
+        if (!notes || hits.length) reply({ type: "search_results", query, hits, more, ...meta });
+        if (!notes) return;
+        const noteResults = await notes;
+        if ((noteResults.length || !hits.length) && state.seq === seq)
+          reply({
+            type: "search_results",
+            query,
+            hits: [...hits, ...noteResults],
+            more,
+            ...meta,
+          });
       })
       .catch(() => {})
-      .finally(() => {
-        const next = state.pending;
-        state.pending = undefined;
-        if (next && state.seq === next.seq) {
-          this.runSearch(client, state, next.seq, next.request, next.reply);
-        } else {
-          state.inFlight = false;
-          if (!state.pending && this.searchState.get(client) === state) {
-            this.searchState.delete(client);
-          }
-        }
-      });
+      .finally(finish);
   }
 }

@@ -2,7 +2,13 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { PanelTool } from "./panel-tools";
 import { validQuestionAnswers, type QuestionItem } from "../../../shared/questions";
-import type { UiDialogRequest, UiDialogResponse, UiDialogResult } from "./types";
+import type {
+  UiDialogRequest,
+  UiDialogResolveReason,
+  UiDialogResponder,
+  UiDialogResponse,
+  UiDialogResult,
+} from "./types";
 import type { UiOwner } from "../../../shared/extension-ui";
 
 const label = z.string().trim().min(1).max(256);
@@ -47,7 +53,10 @@ export const workerQuestionTool: PanelTool = createQuestionTool(WORKER_QUESTION_
 export class QuestionDialogs {
   private readonly pending = new Map<
     string,
-    { request: UiDialogRequest; finish: (result: object) => void }
+    {
+      request: UiDialogRequest;
+      finish: (status: UiDialogResolveReason, answers?: UiDialogResponse["answers"]) => void;
+    }
   >();
 
   constructor(
@@ -55,6 +64,7 @@ export class QuestionDialogs {
     private readonly emit: (
       event: "ui_dialog_request" | "ui_dialog_resolved",
       dialog: UiDialogRequest,
+      reason?: UiDialogResolveReason,
     ) => void,
     private readonly maxTimeoutMs?: () => number | undefined,
   ) {}
@@ -91,44 +101,51 @@ export class QuestionDialogs {
       expiresAt: createdAt + effectiveTimeoutMs,
     };
     return new Promise((resolve) => {
-      const finish = (result: object) => {
+      const finish = (status: UiDialogResolveReason, answers?: UiDialogResponse["answers"]) => {
         if (!this.pending.delete(requestId)) return;
         clearTimeout(timer);
         signal.removeEventListener("abort", stop);
-        this.emit("ui_dialog_resolved", request);
-        resolve(JSON.stringify(result));
+        this.emit("ui_dialog_resolved", request, status);
+        resolve(
+          JSON.stringify(
+            answers ? { status, answers } : { status, message: "No answer obtained." },
+          ),
+        );
       };
-      const stop = () => finish({ status: "stopped", message: "No answer obtained." });
-      const timer = setTimeout(
-        () => finish({ status: "timed_out", message: "No answer obtained." }),
-        effectiveTimeoutMs,
-      ).unref();
+      const stop = () => finish("stopped");
+      const timer = setTimeout(() => finish("timed_out"), effectiveTimeoutMs).unref();
       this.pending.set(requestId, { request, finish });
       signal.addEventListener("abort", stop, { once: true });
       this.emit("ui_dialog_request", request);
     });
   }
 
-  respond(id: string, answer: UiDialogResponse): UiDialogResult {
+  respond(id: string, answer: UiDialogResponse, actor: UiDialogResponder = "user"): UiDialogResult {
+    if (actor !== "user") return "forbidden";
     const p = this.pending.get(id);
     if (!p) return "not_found";
-    if (Date.now() >= p.request.expiresAt)
-      p.finish({ status: "timed_out", message: "No answer obtained." });
-    else if (answer.cancelled) p.finish({ status: "cancelled", message: "No answer obtained." });
-    else if (
+    if (Date.now() >= p.request.expiresAt) {
+      p.finish("timed_out");
+      return answer.cancelled ? "accepted" : "expired";
+    }
+    if (answer.cancelled) {
+      p.finish("cancelled");
+      return "accepted";
+    }
+    if (
       Array.isArray(answer.answers) &&
       validQuestionAnswers(p.request.questions!, answer.answers)
-    )
-      p.finish({
-        status: "answered",
-        answers: answer.answers.map(({ id, selected, other }) => ({ id, selected, other })),
-      });
-    else return "invalid";
-    return "accepted";
+    ) {
+      p.finish(
+        "answered",
+        answer.answers.map(({ id, selected, other }) => ({ id, selected, other })),
+      );
+      return "accepted";
+    }
+    return "invalid";
   }
 
   stop() {
-    for (const p of this.pending.values())
-      p.finish({ status: "stopped", message: "No answer obtained." });
+    for (const p of this.pending.values()) p.finish("stopped");
   }
 }

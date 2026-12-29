@@ -4,6 +4,7 @@ import { MdBlock } from "../src/chat/markdown";
 import { languageFor } from "../src/documents/CodeView";
 import { fileIconName } from "../src/panels/FileIcon";
 import { FilesPanel } from "../src/panels/FilesPanel";
+import { VerificationPanel } from "../src/panels/VerificationPanel";
 import { FileOpenContext } from "../src/ui/fileRef";
 import { directory, textFile } from "./helpers/fileFixtures";
 
@@ -132,4 +133,69 @@ it("FilesPanel offers a download of the original PNG", async () => {
   const link = screen.getByRole("link", { name: "Download" });
   expect(link.getAttribute("href")).toBe("api/file/raw?ws=w1&path=%2Fw%2Fa.png&download=1");
   expect(link.getAttribute("download")).toBe("a.png");
+});
+
+it("VerificationPanel blocks HTTP and public-suffix previews on HTTPS while allowing same-site HTTPS subdomains", async () => {
+  const ws = {
+    id: "w1",
+    name: "Verify",
+    agents: [],
+    messages: [],
+    createdAt: 1,
+    cwd: "/tmp",
+  } as never;
+  const chrome = {
+    onClose: vi.fn(),
+    onResize: vi.fn(),
+    width: 480,
+    minWidth: 320,
+    maxWidth: 720,
+  } as never;
+  const mount = (pageUrl: string, previewUrl: string) => {
+    vi.stubGlobal("location", new URL(pageUrl));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => Promise.resolve(Response.json({ url: previewUrl }))),
+    );
+    return render(
+      <VerificationPanel
+        shell={false}
+        selectTab={() => {}}
+        workspace={ws}
+        chrome={chrome}
+        previewLink={{ url: "http://127.0.0.1:18765/" }}
+      />,
+    );
+  };
+
+  // Real Mixed Content failure on HTTPS page receiving an HTTP preview origin.
+  const mixed = mount(
+    "https://yaat.example.com:9225/",
+    "http://127.0.0.1:9224/__yaat_open?grant=1",
+  );
+  const mixedStatus = await screen.findByRole("status");
+  expect(mixedStatus.textContent).toContain("Cannot embed HTTP preview");
+  expect(mixedStatus.querySelector("button")?.textContent).toContain("Open in new tab");
+  expect(screen.queryByTitle("Live preview")).toBeNull();
+  mixed.unmount();
+
+  // Same-site HTTPS subdomain embeds inline.
+  const sameSite = mount(
+    "https://yaat.example.com:9225/",
+    "https://preview.example.com:9225/__yaat_open?grant=2",
+  );
+  const frame = await screen.findByTitle("Live preview");
+  expect(frame.getAttribute("src")).toBe("https://preview.example.com:9225/__yaat_open?grant=2");
+  sameSite.unmount();
+
+  // Sibling public-suffix domains (e.g. github.io) must not bypass cross-site blocking.
+  const pubSuffix = mount(
+    "https://alice.github.io:9225/",
+    "https://bob.github.io:9225/__yaat_open?grant=3",
+  );
+  const crossStatus = await screen.findByRole("status");
+  expect(crossStatus.textContent).toContain("cannot embed inline");
+  expect(crossStatus.querySelector("button")?.textContent).toContain("Open in new tab");
+  expect(screen.queryByTitle("Live preview")).toBeNull();
+  pubSuffix.unmount();
 });

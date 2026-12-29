@@ -1,8 +1,9 @@
 import { SearchHits } from "./searchHits";
+import { revealMark, type ScrollMark } from "./revealMark";
 import type { KeyboardEvent, RefObject } from "react";
 import { projectAsideDisplayItems } from "../domain/client";
 import type { AsideJumpTarget, Message, Workspace } from "../domain/client";
-import { isLatestMessageVisible } from "./jumpLatest";
+import { isTranscriptTailAhead } from "./jumpLatest";
 import {
   classifyResizeAction,
   readingAnchorElement,
@@ -16,14 +17,18 @@ import { attachTranscriptTailSlack, watchForwardTranscriptScroll } from "./trans
 import { sameKey, TranscriptWindow } from "./transcriptWindow";
 import { healViewport, isAtBottom, settleScroller } from "./viewportHeal";
 
-// History lookup stays contiguous and bounded even when its target is missing.
+// History lookup stays contiguous and bounded on older servers without `around`.
 const JUMP_PAGE = 200;
 const JUMP_MAX_PAGES = 10;
-const TURN_MAX_PAGES = 40;
-const TURN_PAGE = 50;
+const AROUND_PAGE = 60;
 const NO_MESSAGES: Message[] = [];
 
 type ColdPage = { id: string; epoch: number; pending: boolean };
+export interface JumpProgress {
+  label?: string;
+  loaded: number;
+  around: boolean;
+}
 type PendingJump = {
   wsId: string;
   // Anchor (parent) message: the window anchor and fallback landing row.
@@ -31,13 +36,15 @@ type PendingJump = {
   asideId?: string;
   asideMessageId?: string;
   pages: number;
+  aroundRequested?: boolean;
   asidePages: number;
   asideWaits: number;
   asideLoadEpoch?: number;
   asideExpanded?: boolean;
   fromSearch: boolean;
-  turn?: { quote?: (message: Message) => void; advisorId?: string };
+  turn?: { quote?: (message: Message) => void; advisorId?: string; label?: string };
   query?: string;
+  mark?: ScrollMark;
 };
 type TailSlack = ReturnType<typeof attachTranscriptTailSlack>;
 
@@ -48,9 +55,18 @@ export interface TranscriptReadingContext {
   connected: boolean;
   snapshotReady: boolean;
   connectionEpoch: number;
+  historyWindow?: boolean;
   hasError: boolean;
   refreshPending?: (wsId: string) => boolean;
   loadMessages: (wsId: string, before?: number, pageSize?: number) => boolean;
+  loadMessagesAfter?: (wsId: string, after: number, pageSize?: number) => boolean;
+  loadMessagesAround?: (wsId: string, around: string, pageSize?: number) => boolean;
+  cancelLoadingAround?: (wsId: string) => void;
+  peekMessage?: (
+    wsId: string,
+    msgId: string,
+    onResult: (msg: Message | undefined) => void,
+  ) => () => void;
   setNotice: (notice: string) => void;
   // Aside targets live outside the root transcript: the shell owns their
   // local fold choices and the aside records, the reader owns the seek.
@@ -68,7 +84,7 @@ export class TranscriptReader {
   private readonly win = new TranscriptWindow(this.messagesContainerRef);
   private state = {
     following: true,
-    latestVisible: true,
+    latestTailAhead: false,
     highlightMsgId: null as string | null,
     highlightAsideMsgId: null as string | null,
     coldPage: null as ColdPage | null,
@@ -82,11 +98,14 @@ export class TranscriptReader {
   private prepend: PrependAnchor | null = null;
   private msgCount = 0;
   private wasStreaming = false;
+  private wasDetached = false;
+  private restoreAroundTried = new Map<string, string>();
   private committedGeometry: TranscriptWindow["geometry"] | null = null;
   private layoutKey: readonly unknown[] = [];
   private tailSlack: TailSlack | null = null;
   private observer: ResizeObserver | undefined;
   private hits?: SearchHits;
+  private cancelPeek: (() => void) | null = null;
   private highlightTimer: ReturnType<typeof setTimeout> | undefined;
   private loadSync = { id: null as string | null, epoch: -1, ready: false, loaded: true };
 
@@ -103,8 +122,18 @@ export class TranscriptReader {
   isFollowingTail = () => this.state.following;
   forgetReadingPosition = (id: string) => {
     this.positions.delete(id);
+    this.restoreAroundTried.delete(id);
   };
-  cancelPendingJump = () => this.setState({ pendingJump: null });
+  clearPendingPeek = () => {
+    this.cancelPeek?.();
+    this.cancelPeek = null;
+  };
+  cancelPendingJump = () => {
+    this.clearPendingPeek();
+    const jump = this.state.pendingJump;
+    if (jump?.aroundRequested) this.ctx.cancelLoadingAround?.(jump.wsId);
+    this.setState({ pendingJump: null });
+  };
   dismissSearch = () => {
     this.hits?.dispose();
     this.hits = undefined;
@@ -118,6 +147,7 @@ export class TranscriptReader {
     if (this.hits.center(host, delta)) this.commitScroll(host, null, true, { following: false });
   };
   dispose() {
+    this.clearPendingPeek();
     this.hits?.dispose();
     clearTimeout(this.highlightTimer);
   }
@@ -134,19 +164,17 @@ export class TranscriptReader {
     return this.ctx.activeWs?.messages ?? NO_MESSAGES;
   }
 
-  private latestVisibleNow() {
+  private latestTailAheadNow() {
     const ws = this.ctx.activeWs;
+    if (ws?.hasNewer) return true;
     const el = this.messagesContainerRef.current;
-    return (
-      !!el &&
-      !!ws?.messagesLoaded &&
-      ws.messages.length > 0 &&
-      isLatestMessageVisible(el, ws.messages.at(-1)?.id)
-    );
+    const tail = this.win.contentRef.current?.lastElementChild;
+    const latest = ws?.messagesLoaded && ws.messages.at(-1);
+    return !!(el && tail && latest && isTranscriptTailAhead(el, tail, latest.id));
   }
 
   private syncLatest() {
-    this.setState({ latestVisible: this.latestVisibleNow() });
+    this.setState({ latestTailAhead: this.latestTailAheadNow() });
   }
 
   selectWindow() {
@@ -181,6 +209,7 @@ export class TranscriptReader {
     if (!pos.following && pos.id)
       pos.timestamp = ws.messages.find((m) => `msg-${m.id}` === pos.id)?.timestamp;
     this.positions.set(ws.id, pos);
+    this.restoreAroundTried.delete(ws.id);
   }
 
   private commitScroll(
@@ -192,13 +221,13 @@ export class TranscriptReader {
     if (pos) restoreReadingPosition(el, pos);
     this.echoTop = this.lastTop = el.scrollTop;
     if (save) this.savePosition(patch?.following ?? this.state.following);
-    this.setState({ ...patch, latestVisible: this.latestVisibleNow() });
+    this.setState({ ...patch, latestTailAhead: this.latestTailAheadNow() });
   }
 
   private pinOffset(el: HTMLElement, following: boolean) {
     this.lastTop = el.scrollTop;
     this.savePosition(following);
-    this.setState({ following, latestVisible: this.latestVisibleNow() });
+    this.setState({ following, latestTailAhead: this.latestTailAheadNow() });
   }
 
   private rememberPrepend(wsId: string, firstId: string) {
@@ -223,8 +252,19 @@ export class TranscriptReader {
     }
   }
 
+  private loadNewerAtBottom() {
+    const el = this.messagesContainerRef.current;
+    const ws = this.ctx.activeWs;
+    if (!el || !ws || this.sessionId !== ws.id || !ws.hasNewer || ws.loadingNewer) return;
+    const remaining = el.scrollHeight - el.clientHeight - el.scrollTop;
+    const newest = ws.messages.at(-1);
+    if (remaining < 120 && newest) {
+      this.ctx.loadMessagesAfter?.(ws.id, newest.timestamp);
+    }
+  }
+
   private followTail(el: HTMLElement) {
-    if (!this.state.following) return;
+    if (!this.state.following || this.ctx.activeWs?.hasNewer) return;
     // Native scrolling updates scrollTop before the scroll event arrives; never undo upward moves.
     if (el.scrollTop < this.lastTop && !isAtBottom(el, 1)) {
       this.savePosition(false);
@@ -243,6 +283,11 @@ export class TranscriptReader {
     this.loadSync = { id: activeWsId, epoch: connectionEpoch, ready, loaded };
     const patch: Partial<typeof this.state> = {};
     if (prev.id !== activeWsId) {
+      this.clearPendingPeek();
+      if (this.state.pendingJump?.aroundRequested) {
+        this.ctx.cancelLoadingAround?.(this.state.pendingJump.wsId);
+        patch.pendingJump = null;
+      }
       this.hits?.dispose();
       this.hits = undefined;
       patch.search = null;
@@ -283,7 +328,7 @@ export class TranscriptReader {
         (slack.active || (!this.state.following && isAtBottom(host, 1))),
       () => {
         slack.clear();
-        this.pinOffset(host, isAtBottom(host, 1));
+        this.pinOffset(host, !this.ctx.activeWs?.hasNewer && isAtBottom(host, 1));
       },
     );
     let observer: ResizeObserver | undefined;
@@ -335,9 +380,12 @@ export class TranscriptReader {
             this.lastTop,
           );
           if (action === "reattach-bottom") {
-            nextFollowing = true;
-            this.lastTop = host.scrollTop;
-            this.savePosition(true);
+            // A resize can reach the bottom of a historical slice, not the live tail.
+            if (!this.ctx.activeWs?.hasNewer) {
+              nextFollowing = true;
+              this.lastTop = host.scrollTop;
+              this.savePosition(true);
+            }
           } else if (action === "pin-bottom") host.scrollTop = host.scrollHeight;
           else if (action === "restore-anchor") {
             const saved = this.positions.get(this.sessionId ?? "");
@@ -349,7 +397,7 @@ export class TranscriptReader {
         }
         this.setState({
           ...(nextFollowing !== undefined && { following: nextFollowing }),
-          latestVisible: this.latestVisibleNow(),
+          latestTailAhead: this.latestTailAheadNow(),
         });
         prevH = nextH;
         prevRange = nextRange;
@@ -405,10 +453,11 @@ export class TranscriptReader {
       this.sessionId = null;
       return this.syncLatest();
     }
-    const saved = this.positions.get(ws.id) ?? { following: true };
+    let saved = this.positions.get(ws.id) ?? { following: true };
     const oldest = msgs[0];
     // The newest page can be disjoint even if cached history let us restore first.
     if (
+      !this.state.pendingJump &&
       !saved.following &&
       saved.timestamp != null &&
       ws.hasMore &&
@@ -416,20 +465,39 @@ export class TranscriptReader {
       oldest.timestamp >= saved.timestamp &&
       !this.win.geometry.indexById.has(saved.id ?? "")
     ) {
-      this.sessionId = null;
-      this.setState({ following: false, latestVisible: this.latestVisibleNow() });
-      if (this.ctx.connected && this.ctx.snapshotReady && !ws.loadingOlder)
-        this.ctx.loadMessages(ws.id, oldest.timestamp, JUMP_PAGE);
-      return;
+      const savedMsgId = saved.id?.startsWith("msg-") ? saved.id.slice(4) : undefined;
+      if (savedMsgId && this.restoreAroundTried.get(ws.id) === savedMsgId && !ws.loadingAround) {
+        // Anchored restore already returned empty (message gone); fall back to tail instead of looping.
+        this.restoreAroundTried.delete(ws.id);
+        this.positions.delete(ws.id);
+        saved = { following: true };
+      } else {
+        this.sessionId = null;
+        this.setState({ following: false, latestTailAhead: this.latestTailAheadNow() });
+        if (this.ctx.connected && this.ctx.snapshotReady && !ws.loadingOlder && !ws.loadingAround) {
+          if (this.ctx.historyWindow && this.ctx.loadMessagesAround && savedMsgId) {
+            this.restoreAroundTried.set(ws.id, savedMsgId);
+            this.ctx.loadMessagesAround(ws.id, savedMsgId, AROUND_PAGE);
+          } else {
+            this.ctx.loadMessages(ws.id, oldest.timestamp, JUMP_PAGE);
+          }
+        }
+        return;
+      }
+    }
+    if (!saved.following && saved.id && this.win.geometry.indexById.has(saved.id)) {
+      this.restoreAroundTried.delete(ws.id);
     }
     const streaming = msgs.some((m) => m.status === "streaming");
+    const detached = !!ws.hasNewer;
     if (this.sessionId !== ws.id) {
       this.sessionId = ws.id;
       this.prepend = null;
       this.win.clearRestore();
       this.msgCount = msgs.length;
       this.wasStreaming = streaming;
-      return this.commitScroll(el, saved, false, { following: saved.following });
+      this.wasDetached = detached;
+      return this.commitScroll(el, saved, false, { following: !detached && saved.following });
     }
     const pending = this.win.consumeRestore(ws.id);
     if (pending) {
@@ -438,8 +506,10 @@ export class TranscriptReader {
     }
     const prevCount = this.msgCount;
     const wasStreaming = this.wasStreaming;
+    const wasDetached = this.wasDetached;
     this.msgCount = msgs.length;
     this.wasStreaming = streaming;
+    this.wasDetached = detached;
 
     const anchor = this.prepend;
     if (anchor?.wsId === ws.id && msgs[0]?.id !== anchor.firstId) {
@@ -466,6 +536,9 @@ export class TranscriptReader {
     ) {
       // A refreshed page can change spacer estimates without resizing the viewport.
       this.commitScroll(el, saved, true);
+    }
+    if (wasDetached && !detached && this.state.following) {
+      return this.commitScroll(el, { following: true }, true);
     }
     if (msgs.length > prevCount || streaming || wasStreaming) this.followTail(el);
     this.syncLatest();
@@ -518,12 +591,15 @@ export class TranscriptReader {
     if (after !== before) this.echoTop = after;
     this.setState({
       pendingJump: null,
-      highlightMsgId: opts.highlightMsgId,
-      highlightAsideMsgId: opts.highlightAsideMsgId,
+      highlightMsgId: jump?.mark ? null : opts.highlightMsgId,
+      highlightAsideMsgId: jump?.mark ? null : opts.highlightAsideMsgId,
       following: false,
-      latestVisible: this.latestVisibleNow(),
+      latestTailAhead: this.latestTailAheadNow(),
     });
-    if (!this.hits)
+    // A newly mounted row already jumped instantly. Correct its alignment in
+    // the same motion, before spacer reconciliation can interrupt a smooth scroll.
+    if (jump?.mark) revealMark(scroller, jump.mark, "instant");
+    else if (!this.hits)
       this.highlightTimer = setTimeout(
         () => this.setState({ highlightMsgId: null, highlightAsideMsgId: null }),
         2000,
@@ -533,7 +609,7 @@ export class TranscriptReader {
   private resolvePendingJump() {
     const jump = this.state.pendingJump;
     if (!jump) return;
-    if (this.ctx.activeWsId !== jump.wsId) return this.setState({ pendingJump: null });
+    if (this.ctx.activeWsId !== jump.wsId) return this.cancelPendingJump();
     const ws = this.ctx.activeWs;
     if (!ws?.messagesLoaded) return;
     // Wait for the destination workspace before writing its earlier-turn fold.
@@ -655,12 +731,30 @@ export class TranscriptReader {
   private pageRootJump(jump: PendingJump) {
     const ws = this.ctx.activeWs;
     if (!ws?.messagesLoaded) return;
-    if (!this.ctx.connected || !this.ctx.snapshotReady || ws.loadingOlder) return;
+    if (!this.ctx.connected || !this.ctx.snapshotReady || ws.loadingOlder || ws.loadingAround)
+      return;
+    // Anchored window jump: one O(1) round-trip centered on the target without pulling
+    // thousands of intermediate messages into browser memory.
+    if (this.ctx.historyWindow && this.ctx.loadMessagesAround && !jump.turn?.quote) {
+      if (jump.aroundRequested) {
+        if (!this.ctx.refreshPending?.(ws.id)) {
+          this.setState({ pendingJump: null });
+          if (jump.fromSearch || jump.turn)
+            this.ctx.setNotice("That message is no longer in the history.");
+        }
+        return;
+      }
+      if (!this.ctx.loadMessagesAround(ws.id, jump.msgId, AROUND_PAGE)) {
+        this.ctx.setNotice("Could not load older messages.");
+        return this.cancelPendingJump();
+      }
+      this.setState({ pendingJump: { ...jump, aroundRequested: true } });
+      return;
+    }
     const oldest = ws.messages[0];
-    const limit = jump.turn ? TURN_MAX_PAGES : JUMP_MAX_PAGES;
-    if (ws.hasMore && oldest && jump.pages < limit) {
+    if (ws.hasMore && oldest && jump.pages < JUMP_MAX_PAGES) {
       this.rememberPrepend(ws.id, oldest.id);
-      if (!this.ctx.loadMessages(ws.id, oldest.timestamp, jump.turn ? TURN_PAGE : JUMP_PAGE)) {
+      if (!this.ctx.loadMessages(ws.id, oldest.timestamp, JUMP_PAGE)) {
         this.prepend = null;
         this.ctx.setNotice("Could not load older messages.");
         return this.cancelPendingJump();
@@ -668,7 +762,7 @@ export class TranscriptReader {
       this.setState({ pendingJump: { ...jump, pages: jump.pages + 1 } });
     } else if (!this.ctx.refreshPending?.(ws.id)) {
       this.setState({ pendingJump: null });
-      if (jump.turn && ws.hasMore && jump.pages >= limit)
+      if (jump.turn && ws.hasMore && jump.pages >= JUMP_MAX_PAGES)
         this.ctx.setNotice("Reached history lookup limit");
       else if (jump.fromSearch || jump.turn)
         this.ctx.setNotice("That message is no longer in the history.");
@@ -691,31 +785,32 @@ export class TranscriptReader {
       this.prepend.top = el.scrollTop;
       this.prepend.position = rememberReadingPosition(el, false);
     }
-    const latestVisible = this.latestVisibleNow();
     const echo = this.echoTop;
     this.echoTop = null;
-    if (echo === el.scrollTop || this.sessionId !== this.ctx.activeWsId)
-      return this.setState({ latestVisible });
+    if (echo === el.scrollTop || this.sessionId !== this.ctx.activeWsId) return this.syncLatest();
     const moved = el.scrollTop !== this.lastTop;
     const upward = el.scrollTop < this.lastTop;
     const hadSlack = this.tailSlack?.active ?? false;
     const wasFollowing = this.state.following;
     if (upward) this.tailSlack?.trim(el.scrollTop);
-    const nextFollowing = scrollFollowsTail(
-      wasFollowing,
-      el.scrollTop,
-      this.lastTop,
-      el.scrollHeight - el.scrollTop - el.clientHeight,
-      isAtBottom(el, 1),
-      hadSlack,
-    );
+    const nextFollowing = this.ctx.activeWs?.hasNewer
+      ? false
+      : scrollFollowsTail(
+          wasFollowing,
+          el.scrollTop,
+          this.lastTop,
+          el.scrollHeight - el.scrollTop - el.clientHeight,
+          isAtBottom(el, 1),
+          hadSlack,
+        );
     this.lastTop = el.scrollTop;
     // Commit the visible window before reading an anchor from a spacer.
     const shifted = this.win.track(el, this.ctx.activeWs?.id, this.messages, nextFollowing, true);
-    this.setState({ following: nextFollowing, latestVisible });
+    this.setState({ following: nextFollowing, latestTailAhead: this.latestTailAheadNow() });
     if (shifted) return;
     if (moved || wasFollowing !== nextFollowing) this.saveReadingPosition();
     this.loadOlderAtTop();
+    this.loadNewerAtBottom();
   };
 
   // A starting row can grow the tail without adding a message.
@@ -729,8 +824,30 @@ export class TranscriptReader {
     wsId: string,
     msgId: string,
     fromSearch: boolean,
-    options?: Pick<PendingJump, "asideId" | "asideMessageId" | "query" | "turn">,
+    options?: Pick<PendingJump, "asideId" | "asideMessageId" | "query" | "turn" | "mark">,
   ) => {
+    this.clearPendingPeek();
+    if (
+      options?.turn?.quote &&
+      !options.asideId &&
+      this.ctx.historyWindow &&
+      this.ctx.peekMessage
+    ) {
+      const loaded =
+        this.ctx.activeWs?.id === wsId
+          ? this.ctx.activeWs.messages.find((m) => m.id === msgId)
+          : undefined;
+      if (loaded) {
+        options.turn.quote(loaded);
+        return;
+      }
+      const quote = options.turn.quote;
+      this.cancelPeek = this.ctx.peekMessage(wsId, msgId, (found) => {
+        this.cancelPeek = null;
+        if (found && this.ctx.activeWsId === wsId) quote(found);
+      });
+      return;
+    }
     const el = this.messagesContainerRef.current;
     this.tailSlack?.finishMotions();
     if (el && wsId === this.sessionId && this.tailSlack?.active) {
@@ -767,19 +884,62 @@ export class TranscriptReader {
     });
   };
 
+  jumpToMark = (messageId: string, asideId: string | undefined, mark: ScrollMark) => {
+    const host = this.messagesContainerRef.current;
+    const wsId = this.ctx.activeWsId;
+    if (!host || !wsId) return;
+    const row = document.getElementById(asideId ? `aside-msg:${messageId}` : `msg-${messageId}`);
+    if (row && host.contains(row)) {
+      this.cancelPendingJump();
+      this.setState({ following: false });
+      return revealMark(host, mark);
+    }
+    const anchor = asideId ? this.asideById(asideId)?.aside?.anchorMessageId : messageId;
+    if (!anchor) return;
+    this.startJump(wsId, anchor, false, {
+      mark,
+      asideId,
+      asideMessageId: asideId ? messageId : undefined,
+    });
+    mark.signal.addEventListener(
+      "abort",
+      () => {
+        if (this.state.pendingJump?.mark === mark) this.cancelPendingJump();
+      },
+      { once: true },
+    );
+  };
+
   jumpToMessageInActiveWs = (msgId: string) => {
     if (this.ctx.activeWsId) this.startJump(this.ctx.activeWsId, msgId, false);
   };
 
   jumpToLatest = () => {
+    this.clearPendingPeek();
     this.dismissSearch();
+    const ws = this.ctx.activeWs;
+    if (ws) this.ctx.cancelLoadingAround?.(ws.id);
     const el = this.messagesContainerRef.current;
     if (!el) return;
     this.tailSlack?.finishMotions();
     this.tailSlack?.clear();
     clearTimeout(this.highlightTimer);
     this.echoTop = this.prepend = null;
-    this.win.moveTo(this.ctx.activeWs?.id, { following: true });
+    if (ws?.hasNewer) {
+      // Drop the detached historical slice and fetch the authoritative live tail.
+      this.win.moveTo(ws.id, { following: true });
+      this.positions.set(ws.id, { following: true });
+      this.ctx.loadMessages(ws.id);
+      this.setState({
+        pendingJump: null,
+        highlightMsgId: null,
+        highlightAsideMsgId: null,
+        following: true,
+        latestTailAhead: true,
+      });
+      return;
+    }
+    this.win.moveTo(ws?.id, { following: true });
     el.scrollTop = el.scrollHeight;
     this.lastTop = el.scrollTop;
     if (this.ctx.activeWsId) this.positions.set(this.ctx.activeWsId, { following: true });
@@ -788,7 +948,7 @@ export class TranscriptReader {
       highlightMsgId: null,
       highlightAsideMsgId: null,
       following: true,
-      latestVisible: true,
+      latestTailAhead: false,
     });
   };
 

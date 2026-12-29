@@ -1,5 +1,61 @@
 import { useLayoutEffect, type RefObject } from "react";
 
+const motionSuppressionCounts = new WeakMap<HTMLElement, number>();
+
+// Toggle a ref-counted attribute on <body> instead of `body:has(...) *`: a root
+// :has() paired with a universal descendant selector invalidates the whole
+// document on every DOM mutation, turning Mermaid's SVG text measurements into
+// a multi-second main-thread freeze.
+export function suppressMotion(root: HTMLElement | null = document.body): () => void {
+  if (!root) return () => {};
+  let active = true;
+  const next = (motionSuppressionCounts.get(root) ?? 0) + 1;
+  motionSuppressionCounts.set(root, next);
+  if (next === 1) root.setAttribute("data-motion-off", "");
+  return () => {
+    if (!active) return;
+    active = false;
+    const remaining = (motionSuppressionCounts.get(root) ?? 1) - 1;
+    if (remaining <= 0) {
+      motionSuppressionCounts.delete(root);
+      root.removeAttribute("data-motion-off");
+    } else {
+      motionSuppressionCounts.set(root, remaining);
+    }
+  };
+}
+
+// Keep motion suppressed for the lifetime of a pointer press/drag even when
+// pointer capture is unavailable or the resize handle unmounts mid-drag.
+export function suppressMotionUntilPointerEnd(
+  target: HTMLElement,
+  pointerId?: number,
+  onEnd?: () => void,
+): () => void {
+  const doc = target.ownerDocument;
+  const win = doc.defaultView;
+  const releaseMotion = suppressMotion(doc.body);
+  let done = false;
+  const cleanup = () => {
+    if (done) return;
+    done = true;
+    win?.removeEventListener("pointerup", onPointerEnd, true);
+    win?.removeEventListener("pointercancel", onPointerEnd, true);
+    win?.removeEventListener("blur", cleanup);
+    releaseMotion();
+    onEnd?.();
+  };
+  const onPointerEnd = (event: PointerEvent) => {
+    if (pointerId !== undefined && event.pointerId !== undefined && event.pointerId !== pointerId)
+      return;
+    cleanup();
+  };
+  win?.addEventListener("pointerup", onPointerEnd, true);
+  win?.addEventListener("pointercancel", onPointerEnd, true);
+  win?.addEventListener("blur", cleanup);
+  return cleanup;
+}
+
 // CSS minification may rewrite milliseconds as seconds. Web Animations
 // always interprets a numeric duration as milliseconds.
 export function motionMs(style: CSSStyleDeclaration, token: string) {

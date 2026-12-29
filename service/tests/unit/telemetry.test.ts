@@ -30,6 +30,6 @@ it("keeps exactly-60-second ties together and retains only the latest ten action
     ]);
   } finally {
     store.close();
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
   }
 });

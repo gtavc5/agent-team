@@ -301,7 +301,6 @@ it("preserves existing managed skills and override when the host has both", () =
 });
 
 it("merges host pi-subagents config overrides into a managed regular file, strips removed 0.91.0 keys, preserves host timeoutMs, and cleans stale managed tool descriptions", () => {
-  if (process.platform === "win32") return;
   const root = testDirectory("pi-agent-home-subagent-");
   const source = path.join(root, "agent");
   const instance = path.join(root, "instance");
@@ -340,11 +339,17 @@ it("merges host pi-subagents config overrides into a managed regular file, strip
     fs.lstatSync(path.join(dir, "extensions", "unrelated.ts"), { throwIfNoEntry: false }),
   ).toBeUndefined();
 
-  // Also clean up a stale symlink in managed pi-home without touching the host target.
-  fs.symlinkSync(path.join(source, desc), path.join(dir, desc), "file");
+  // Also clean up stale symlinks in managed pi-home without touching host targets.
+  if (process.platform !== "win32") {
+    fs.symlinkSync(path.join(source, desc), path.join(dir, desc), "file");
+    fs.unlinkSync(path.join(dir, subCfg));
+    fs.symlinkSync(path.join(source, subCfg), path.join(dir, subCfg), "file");
+  }
   fs.unlinkSync(path.join(source, subCfg));
   const second = prepareControlledPiAgentHome({}, instance, source);
   expect(second.workflowScriptsDisabled).toBe(true);
+  expect(fs.lstatSync(path.join(dir, subCfg)).isSymbolicLink()).toBe(false);
+  expect(fs.lstatSync(path.join(dir, subCfg)).isFile()).toBe(true);
   const defaults = JSON.parse(fs.readFileSync(path.join(dir, subCfg), "utf8")) as Record<
     string,
     unknown

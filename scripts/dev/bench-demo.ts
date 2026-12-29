@@ -183,7 +183,7 @@ export async function runDemoBrowserSuite(options: DemoSuiteOptions = {}) {
     await lead.click();
     await transcript("分成两件事");
     await page.locator(".search-bar").click();
-    const searchInput = page.getByPlaceholder("Sessions, files, code…");
+    const searchInput = page.getByRole("combobox", { name: "Sessions, files, code…" });
     const query = "TemplateResolver";
     await searchInput.fill(query);
     const searchHit = page.getByRole("option").filter({ hasText: "parser crash" }).first();
@@ -493,9 +493,9 @@ export async function runDemoBrowserSuite(options: DemoSuiteOptions = {}) {
 
     await page.getByRole("button", { name: "Replay demo", exact: true }).click();
 
-    // Select the newly created "🎬 Replay Demo" workspace in the sidebar so the
-    // streaming replay renders live in the active viewport.
-    await worker("Replay Demo").click({ timeout: 10_000 });
+    await page.waitForURL((url) => url.searchParams.get("ws") === "replay-demo", {
+      timeout: 10_000,
+    });
 
     // Wait for all replay frames to finish streaming through the live client pipeline.
     await page.waitForFunction("Boolean(window.__yaatDemoReplay?.done)", undefined, {

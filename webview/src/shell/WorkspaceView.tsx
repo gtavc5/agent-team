@@ -7,7 +7,9 @@ import { RoleTag } from "../workspace/RoleTag";
 import { TimeMachineRail } from "./TimeMachineRail";
 import { PreviewChip } from "./PreviewChip";
 import {
+  lazy,
   memo,
+  Suspense,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -22,13 +24,19 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { useManagedPopover } from "../ui/selectionOverlay";
+import { suppressMotionUntilPointerEnd } from "../ui/useExitMotion";
 import { AsideCard } from "../chat/AsideCard";
-import { ColdHistoryHint, HistoryHint } from "../chat/HistoryHint";
+import {
+  ColdHistoryHint,
+  HistoryHint,
+  HistoryNewerHint,
+  JumpLoadingHint,
+} from "../chat/HistoryHint";
 import type { AsideJumpTarget } from "../chat/MessageActions";
 import { DiagramCacheScope } from "../chat/diagramCache";
 import { LocalDayProvider } from "../chat/localDay";
 import { ImagePathContext, ExcerptSearch } from "../chat/markdown";
-import { MessageBoundary, MessageItem, workerReportPrefix } from "../chat/messages";
+import { MessageBoundary, MessageItem } from "../chat/messages";
 import { SubagentTraceContext } from "../chat/subagentTrace";
 import { TranscriptChoiceScope, type TranscriptChoices } from "../chat/transcriptChoices";
 import { ChatComposer } from "../composer/ChatComposer";
@@ -52,12 +60,17 @@ import * as sessionContextLoader from "../panels/loadSessionContext";
 import * as settingsPanelLoader from "../panels/loadSettingsPanel";
 import { clearSessionContextForWorkspace } from "../panels/session-context/snapshotCache";
 import { Rail } from "../panels/Rail";
-import { RawTextPanel } from "../panels/RawTextPanel";
 import { PanelSpinner, SidePanel } from "../panels/SidePanel";
 import { scopeSessions, scopeSummary, stateSummary } from "../workspace/agents";
 import { useWorkspacePanels } from "../panels/useWorkspacePanels";
-import { VerificationPanel } from "../panels/VerificationPanel";
 import { steerKey } from "../state/serverClient";
+
+const LazyVerificationPanel = lazy(() =>
+  import("../panels/VerificationPanel").then((m) => ({ default: m.VerificationPanel })),
+);
+const LazyRawTextPanel = lazy(() =>
+  import("../panels/RawTextPanel").then((m) => ({ default: m.RawTextPanel })),
+);
 import {
   shallowEqual,
   useConnectionStatus,
@@ -74,7 +87,6 @@ import { FileOpenContext, workspaceRawUrl } from "../ui/fileRef";
 import { formatRelative } from "../ui/format";
 import { recordTelemetry } from "../ui/telemetry";
 import { telemetryTarget } from "../ui/telemetryEvents";
-import { shouldShowJumpToLatest } from "../viewport/jumpLatest";
 import { useTranscriptReading } from "../viewport/useTranscriptReading";
 import { GitBar } from "../workspace/GitBar";
 import {
@@ -132,6 +144,7 @@ export interface WorkspaceShellActions extends UiWork {
   revealAside: (wsId: string, anchorId: string, asideId: string, advisorId: string) => void;
   searchJump: (wsId: string, msgId: string, query: string) => boolean | void;
   openFile: (wsId: string, path: string, line?: number) => void;
+  showPanel: (id: "files" | "stats" | "terminal" | "agents") => void;
   hidePanel: () => void;
   hidePanelOnPhone?: () => void;
 }
@@ -227,6 +240,8 @@ function sameAgentsPanelSessions(a: Workspace[], b: Workspace[]): boolean {
           w.projectLink === other.projectLink &&
           w.awaitsUser === other.awaitsUser &&
           w.awaitsUserPrompt === other.awaitsUserPrompt &&
+          w.pendingDecision === other.pendingDecision &&
+          w.needsReview === other.needsReview &&
           w.lastMessageAt === other.lastMessageAt &&
           w.createdAt === other.createdAt &&
           (w.agents === other.agents ||
@@ -285,8 +300,15 @@ function AgentPopover({
     (s) => agentsPanelSessions(activeWsId, s.workspaces, project),
     sameAgentsPanelSessions,
   );
-  const { models, codexAuth } = useServerSelector(
-    (s) => ({ models: s.models, codexAuth: s.codexAuth }),
+  const client = useServerClient();
+  const { models, codexAuth, pendingDialogs, expiredDialogs, asides } = useServerSelector(
+    (s) => ({
+      models: s.models,
+      codexAuth: s.codexAuth,
+      pendingDialogs: s.pendingDialogs,
+      expiredDialogs: s.expiredDialogs,
+      asides: s.asides,
+    }),
     shallowEqual,
   );
   const detail = !overview && sessions.length === 1 ? sessions[0] : undefined;
@@ -353,6 +375,10 @@ function AgentPopover({
             onOpenCodexSetup,
             actions,
             overview,
+            asides,
+            pendingDialogs,
+            expiredDialogs,
+            onDismissExpiredDialog: client.dismissExpiredDialog,
           }}
           loading={<PanelFallback subject="agents" />}
           error={(retry) => <PanelFallback subject="agents" failed retry={retry} />}
@@ -596,7 +622,16 @@ function ChatLaneResizeHandle({
     startX: number;
     startWidth: number;
     geometry: ReturnType<typeof readChatLaneGeometry>;
+    release: () => void;
   } | null>(null);
+  const endResize = useCallback((pointerId?: number) => {
+    const active = drag.current;
+    if (!active) return;
+    if (pointerId !== undefined && active.pointerId !== pointerId) return;
+    drag.current = null;
+    active.release();
+  }, []);
+  useEffect(() => () => endResize(), [endResize]);
   const setResizeY = (e: React.PointerEvent<HTMLDivElement>) => {
     e.currentTarget.style.setProperty(
       "--resize-y",
@@ -625,18 +660,23 @@ function ChatLaneResizeHandle({
       }}
       onPointerEnter={setResizeY}
       onPointerDown={(e) => {
-        if (e.button !== 0) return;
+        if (e.button !== 0 || drag.current) return;
         const column = columnRef.current;
         const lane = laneRef.current;
         if (!column || !lane) return;
         setResizeY(e);
         e.currentTarget.setPointerCapture?.(e.pointerId);
-        drag.current = {
+        const entry = {
           pointerId: e.pointerId,
           startX: e.clientX,
           startWidth: lane.getBoundingClientRect().width,
           geometry: readChatLaneGeometry(column),
+          release: () => {},
         };
+        entry.release = suppressMotionUntilPointerEnd(e.currentTarget, e.pointerId, () => {
+          if (drag.current === entry) drag.current = null;
+        });
+        drag.current = entry;
       }}
       onPointerMove={(e) => {
         setResizeY(e);
@@ -654,17 +694,11 @@ function ChatLaneResizeHandle({
             : leftChatDragWidth(e.clientX, active.startWidth, active.startX, active.geometry),
         );
       }}
-      onPointerUp={(e) => {
-        if (drag.current?.pointerId === e.pointerId) drag.current = null;
-      }}
-      onPointerCancel={(e) => {
-        if (drag.current?.pointerId === e.pointerId) drag.current = null;
-      }}
-      onLostPointerCapture={() => {
-        drag.current = null;
-      }}
+      onPointerUp={(e) => endResize(e.pointerId)}
+      onPointerCancel={(e) => endResize(e.pointerId)}
+      onLostPointerCapture={(e) => endResize(e.pointerId)}
       onDoubleClick={() => {
-        drag.current = null;
+        endResize();
         onWidthChange(null);
       }}
       onKeyDown={(e) => {
@@ -751,6 +785,7 @@ export const WorkspaceView = memo(function WorkspaceView({
   const { connected, snapshotReady, connectionEpoch } = useConnectionStatus();
   const workspaceIds = useWorkspaceIds();
   const user = useServerSelector((s) => s.user);
+  const historyWindow = useServerSelector((s) => s.historyWindow === true);
   const hasError = useServerSelector((s) => s.lastError !== null);
   const hasAnyWorkspaces = useServerSelector((s) => s.workspaces.length > 0);
   const pendingSteers = useServerSelector((s) => s.pendingSteers);
@@ -774,44 +809,9 @@ export const WorkspaceView = memo(function WorkspaceView({
     [setNotice],
   );
 
-  const draftStore = useComposerDraftController({
-    workspaceId: activeWs?.id ?? null,
-    selectedWsId,
-    agents: activeWs?.agents,
-    hasComposer: !!activeWs,
-    sealed: projectSealed,
-    sendMessage: (id, content, target, images, quote, source, discussionRounds, files) =>
-      client.sendMessage(
-        id,
-        content,
-        target,
-        images,
-        quote,
-        source,
-        discussionRounds,
-        files,
-        onSubmit(id),
-      ),
-    sendAside: client.sendAside,
-    getAsideAnchorMessageId: (asideId) =>
-      client.getState().asides.find((a) => a.id === asideId)?.aside?.anchorMessageId,
-    findAsideIdByAnchor: (parentWorkspaceId, anchorMessageId) =>
-      client
-        .getState()
-        .asides.find(
-          (a) =>
-            a.aside?.parentWorkspaceId === parentWorkspaceId &&
-            a.aside?.anchorMessageId === anchorMessageId,
-        )?.id,
-    hasAside: (asideId) => client.getState().asides.some((a) => a.id === asideId),
-    cancelQueued: client.cancelQueued,
-    showError: client.showError,
-    setNotice,
-    dismissSuggestions,
-  });
-
   const activeWsRef = useRef(activeWs);
   activeWsRef.current = activeWs;
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   // A workspace switch used to remount and reset every fold.
   // oxlint-disable-next-line react/exhaustive-deps
@@ -866,8 +866,11 @@ export const WorkspaceView = memo(function WorkspaceView({
     transcript,
     following,
     isFollowingTail,
-    latestVisible,
+    showJumpToLatest,
     pendingJump,
+    jumpProgress,
+    cancelPendingJump,
+    clearPendingPeek,
     highlightMsgId,
     highlightAsideMsgId,
     onStartingRow,
@@ -879,25 +882,73 @@ export const WorkspaceView = memo(function WorkspaceView({
     dismissSearch,
     startAsideJump,
     jumpToMessageInActiveWs,
+    jumpToMark,
     jumpToLatest,
     saveReadingPosition,
     forgetReadingPosition,
   } = useTranscriptReading({
     appRef,
-    textareaRef: draftStore.textareaRef,
+    textareaRef,
     activeWsId,
     activeWs,
     connected,
     snapshotReady,
     connectionEpoch,
+    historyWindow,
     setActiveTranscript: client.setActiveTranscript,
     hasError,
     loadMessages: client.loadMessages,
+    loadMessagesAfter: client.loadMessagesAfter,
+    loadMessagesAround: client.loadMessagesAround,
+    cancelLoadingAround: client.cancelLoadingAround,
+    peekMessage: client.peekMessage,
     refreshPending: client.refreshPending,
     setNotice: showNotice,
     getAside: (asideId: string) => client.getState().asides.find((a) => a.id === asideId),
     expandAside: forceExpandAside,
     asides: workspaceAsides,
+  });
+
+  const draftStore = useComposerDraftController({
+    workspaceId: activeWs?.id ?? null,
+    selectedWsId,
+    agents: activeWs?.agents,
+    textareaRef,
+    hasComposer: !!activeWs,
+    sealed: projectSealed,
+    sendMessage: (id, content, target, images, quote, source, discussionRounds, files) => {
+      if (activeWsRef.current?.id === id) {
+        if (activeWsRef.current.hasNewer) jumpToLatest();
+        else cancelPendingJump();
+      }
+      return client.sendMessage(
+        id,
+        content,
+        target,
+        images,
+        quote,
+        source,
+        discussionRounds,
+        files,
+        onSubmit(id),
+      );
+    },
+    sendAside: client.sendAside,
+    getAsideAnchorMessageId: (asideId) =>
+      client.getState().asides.find((a) => a.id === asideId)?.aside?.anchorMessageId,
+    findAsideIdByAnchor: (parentWorkspaceId, anchorMessageId) =>
+      client
+        .getState()
+        .asides.find(
+          (a) =>
+            a.aside?.parentWorkspaceId === parentWorkspaceId &&
+            a.aside?.anchorMessageId === anchorMessageId,
+        )?.id,
+    hasAside: (asideId) => client.getState().asides.some((a) => a.id === asideId),
+    cancelQueued: client.cancelQueued,
+    showError: client.showError,
+    setNotice,
+    dismissSuggestions,
   });
 
   // Keep data-inactive-transcript-bytes accurate without subscribing WorkspaceView
@@ -981,6 +1032,7 @@ export const WorkspaceView = memo(function WorkspaceView({
 
   const handleQuote = useCallback(
     (msg: Message) => {
+      clearPendingPeek();
       const target = draftStore.getSnapshot().target;
       if (!target || selectedWsId.current !== target.workspaceId) return;
       draftStore.setQuote(target, {
@@ -996,7 +1048,7 @@ export const WorkspaceView = memo(function WorkspaceView({
       });
       if (target.key !== target.workspaceId) draftStore.focusDraft(target);
     },
-    [draftStore, selectedWsId],
+    [clearPendingPeek, draftStore, selectedWsId],
   );
 
   const quoteAside = useCallback(
@@ -1167,6 +1219,8 @@ export const WorkspaceView = memo(function WorkspaceView({
 
   const {
     openPanel,
+    showPanel,
+    selectVerificationTab,
     activeRawView,
     openRawView,
     closeRawView,
@@ -1192,7 +1246,14 @@ export const WorkspaceView = memo(function WorkspaceView({
     openBoard,
   });
 
+  const agentsTrigger = useRef<HTMLButtonElement>(null);
+  const [agentsVisible, setAgentsVisible] = useState(false);
   shellActionsRef.current = {
+    showPanel(id) {
+      setAgentsVisible(id === "agents");
+      if (id === "agents") recordTelemetry("panel.agents");
+      else showPanel(id);
+    },
     pendingWork: () => draftStore.pendingWork(),
     reading: () => {
       if (
@@ -1226,8 +1287,6 @@ export const WorkspaceView = memo(function WorkspaceView({
     hidePanelOnPhone,
   };
 
-  const agentsTrigger = useRef<HTMLButtonElement>(null);
-  const [agentsVisible, setAgentsVisible] = useState(false);
   const closeAgents = useCallback(() => setAgentsVisible(false), []);
   useLayoutEffect(closeAgents, [activeWsId, boardProjectId, closeAgents]);
   const agentActions = useMemo<AgentsPanelActions>(
@@ -1320,14 +1379,6 @@ export const WorkspaceView = memo(function WorkspaceView({
   const isAnyRunning = activeWs?.agents.some(isAgentActive) ?? false;
   const scheduleAvailable =
     !!activeWs && activeWs.archivedAt == null && activeWs.agents.length > 0 && !projectSealed;
-  const showJumpToLatest = activeWs
-    ? shouldShowJumpToLatest({
-        following,
-        messagesLoaded: activeWs.messagesLoaded,
-        messageCount: activeWs.messages.length,
-        latestVisible,
-      })
-    : false;
 
   return (
     <>
@@ -1621,10 +1672,11 @@ export const WorkspaceView = memo(function WorkspaceView({
                                               ? activeWs.agents
                                               : settledAgents
                                           }
-                                          workerAgent={
+                                          reportAuthor={
                                             msg.kind === "user" &&
                                             msg.from?.role === "worker" &&
-                                            workerReportPrefix(msg.content)
+                                            (msg.reportKind === "final" ||
+                                              msg.reportKind === "progress")
                                               ? workerAgents.get(msg.from.workspaceId)
                                               : undefined
                                           }
@@ -1746,6 +1798,10 @@ export const WorkspaceView = memo(function WorkspaceView({
                                     })}
                                     {spacer(next, total)}
                                   </DiagramCacheScope>
+                                  <HistoryNewerHint
+                                    hasNewer={!!activeWs.hasNewer}
+                                    loading={!!activeWs.loadingNewer}
+                                  />
                                 </>
                               );
                             })()}
@@ -1755,6 +1811,14 @@ export const WorkspaceView = memo(function WorkspaceView({
                       <div aria-hidden="true" style={{ overflowAnchor: "none" }} />
                     </div>
                   </div>
+                  {jumpProgress && (
+                    <JumpLoadingHint
+                      label={jumpProgress.label}
+                      loaded={jumpProgress.loaded}
+                      around={jumpProgress.around}
+                      onCancel={cancelPendingJump}
+                    />
+                  )}
 
                   {search && search.count > 1 && (
                     <div className="search-stepper tnum" role="group" aria-label="Message matches">
@@ -1792,6 +1856,7 @@ export const WorkspaceView = memo(function WorkspaceView({
                     projectSealed={projectSealed}
                     showJumpToLatest={showJumpToLatest}
                     onJumpToLatest={jumpToLatest}
+                    onJumpToMark={jumpToMark}
                     onJumpToMessage={jumpToMessageInActiveWs}
                     onJumpToAside={jumpToAside}
                     onCreateWorkspace={onCreateWorkspace}
@@ -1804,6 +1869,8 @@ export const WorkspaceView = memo(function WorkspaceView({
                   <TimeMachineRail
                     key={activeWs.id}
                     workspace={activeWs}
+                    column={chatColumnRef}
+                    lane={chatLaneRef}
                     scroller={messagesContainerRef}
                     pendingJump={pendingJump}
                     asideByAnchor={asideByAnchor}
@@ -1856,19 +1923,25 @@ export const WorkspaceView = memo(function WorkspaceView({
                   <SettingsPanelHost onSaved={showNotice} />
                 </SidePanel>
               )}
-              {openPanel === "verification" && (
-                <VerificationPanel
-                  workspace={activeWs}
-                  chrome={filesChrome}
-                  previewLink={previewLink}
-                />
+              {(openPanel === "verification" || openPanel === "terminal") && (
+                <Suspense fallback={null}>
+                  <LazyVerificationPanel
+                    workspace={activeWs}
+                    chrome={filesChrome}
+                    previewLink={previewLink}
+                    shell={openPanel === "terminal"}
+                    selectTab={selectVerificationTab}
+                  />
+                </Suspense>
               )}
               {activeRawView && (
-                <RawTextPanel
-                  view={activeRawView}
-                  initialWidth={filesChrome.width}
-                  onClose={closeRawView}
-                />
+                <Suspense fallback={null}>
+                  <LazyRawTextPanel
+                    view={activeRawView}
+                    initialWidth={filesChrome.width}
+                    onClose={closeRawView}
+                  />
+                </Suspense>
               )}
             </div>
           </>

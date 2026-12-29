@@ -7,6 +7,9 @@ import { boardProject, boardProps } from "./helpers/board";
 import { UsageFallback } from "../src/sidebar/Sidebar";
 import { LazyOverlay } from "../src/workspace/LazyOverlay";
 import { deferred } from "./helpers/deferred";
+import { FakeSocket, initFrame } from "./fakeSocket";
+import { workspace } from "./helpers/fixtures";
+import { mountStateApp } from "./helpers/stateTestKit";
 
 type Loaded = { default: ComponentType<{ close: () => void }> };
 const recovered: Loaded = { default: () => <p>Recovered overlay</p> };
@@ -110,4 +113,27 @@ it("contains a failed chunk, preserves the app, and retries with a fresh loader"
   await act(() => second.promise);
   expect(screen.getByText("Recovered overlay")).toBeTruthy();
   expect(loader).toHaveBeenCalledTimes(2);
+});
+
+it("keeps the composing input through chunk resolution without replaying its prefix or Enter", async () => {
+  vi.stubGlobal("WebSocket", FakeSocket);
+  try {
+    mountStateApp(initFrame([workspace("Alpha"), workspace("Beta")], { sessionSearch: true }));
+    const input = () =>
+      screen.getByRole<HTMLInputElement>("combobox", { name: "Sessions, files, code…" });
+    fireEvent.keyDown(document, { key: "k", metaKey: true });
+    expect(input().getAttribute("aria-busy")).toBe("true");
+    fireEvent.compositionStart(input());
+    fireEvent.change(input(), { target: { value: "s Beta" } });
+    fireEvent.keyDown(input(), { key: "Enter" });
+    await act(() => vi.dynamicImportSettled());
+    expect(input().value).toBe("s Beta");
+    fireEvent.change(input(), { target: { value: "" } });
+    fireEvent.compositionEnd(input());
+    expect(screen.getByRole("button", { name: "All", pressed: true })).toBeTruthy();
+    expect(input().value).toBe("");
+    expect(document.activeElement).toBe(input());
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

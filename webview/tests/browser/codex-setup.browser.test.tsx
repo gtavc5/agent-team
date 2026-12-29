@@ -34,7 +34,9 @@ it("opens Codex setup from Add Agent and unlocks the model after recheck", async
   );
   await page.getByRole("button", { name: "Agents and sessions" }).click();
   await page.getByRole("button", { name: "+ Agent" }).click();
-  const name = screen.getByRole<HTMLInputElement>("textbox", { name: "Name (or use preset)" });
+  const name = await screen.findByRole<HTMLInputElement>("textbox", {
+    name: "Name (or use preset)",
+  });
   fireEvent.change(name, { target: { value: "Draft name" } });
   const trigger = get<HTMLButtonElement>("#add-agent-model");
   const addOverlay = get(".dialog-overlay");

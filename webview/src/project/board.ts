@@ -1,7 +1,18 @@
-import type { BrokenObjective, Objective, ObjectiveStatus, Priority } from "../domain/client";
+import { parseSearchQuery, type ParsedSearchQuery } from "../../../shared/search-query";
+import type {
+  BrokenObjective,
+  IssueModules,
+  Objective,
+  ObjectiveStatus,
+  Priority,
+  Project,
+} from "../domain/client";
+import { scoreLocalQuery } from "../ui/localSearch";
+import { isBrokenModule, issueEntries, issueSummary, type IssueEntry } from "./issues";
 
 export interface BoardTarget {
-  kind: "board" | "note" | "issue";
+  kind: "board" | "note" | "issue" | "objective" | "module" | "group";
+  moduleId?: string;
   id: string;
 }
 
@@ -120,24 +131,131 @@ export function matches(o: Objective, f: BoardFilter): boolean {
   if (!!o.archived !== f.archive) return false;
   if (f.area && o.area !== f.area) return false;
   if (!f.archive && !f.statuses.includes(o.status)) return false;
-  const q = f.search.trim().toLowerCase();
-  if (!q) return true;
-  return [o.id, o.title, o.goal, o.reason ?? "", ...o.tasks.map((t) => t.text)]
-    .join("\n")
-    .toLowerCase()
-    .includes(q);
+  return true;
+}
+
+// ID punctuation is meaningful ("10-06#1" vs "10-06#14"). Give literal
+// IDs priority over titles even when the fuzzy scorer folds punctuation.
+function scoreBoardItem(
+  parsed: ParsedSearchQuery,
+  id: string,
+  fields: (string | undefined)[],
+  bodies: (string | undefined)[],
+) {
+  const score = scoreLocalQuery(parsed, [id, ...fields], bodies);
+  if (score === null) return null;
+  const exact = parsed.clauses.some(
+    (c) => c.length === 1 && c[0].toLowerCase() === id.toLowerCase(),
+  );
+  return exact ? score + 2000 : score;
+}
+
+// The list and all filter counts share a single ranked pass. Grouping by
+// first occurrence then orders each level by its best surviving match.
+export function rankBoardItems<T>(
+  items: T[],
+  search: string,
+  score: (item: T, query: ParsedSearchQuery) => number | null,
+) {
+  if (!search.trim()) return items;
+  const parsed = parseSearchQuery(search);
+  if (parsed.authors.length) return [];
+  return items
+    .flatMap((item) => {
+      const value = score(item, parsed);
+      return value === null ? [] : [{ item, value }];
+    })
+    .sort((a, b) => b.value - a.value)
+    .map((hit) => hit.item);
+}
+
+export function scoreObjective(o: Objective, parsed: ParsedSearchQuery, project?: string) {
+  return scoreBoardItem(
+    parsed,
+    o.id,
+    [o.title, o.area, project],
+    [
+      o.goal,
+      o.reason,
+      o.context,
+      o.notes,
+      ...o.tasks.map((t) => t.text),
+      ...o.decisions.flatMap((d) => [d.question, d.outcome]),
+    ],
+  );
+}
+
+export function scoreIssue(
+  { issue, group, module }: IssueEntry,
+  parsed: ParsedSearchQuery,
+  project?: string,
+) {
+  // Some issue descriptions start with a single multi-KB paragraph.
+  return scoreBoardItem(
+    parsed,
+    issue.id,
+    [
+      issueSummary(issue.text.slice(0, 160)),
+      ...issue.tags,
+      group?.id,
+      group?.title,
+      module.id,
+      module.title,
+      project,
+    ],
+    [issue.text, group?.notes, module.notes],
+  );
+}
+
+export function searchBoard(
+  project: Pick<Project, "name" | "objectives">,
+  issues: IssueModules,
+  parsed: ParsedSearchQuery,
+) {
+  const hits: Array<{ target: BoardTarget; text: string; score: number }> = [];
+  if (parsed.authors.length) return hits;
+  for (const entry of issueEntries(issues)) {
+    const score = scoreIssue(entry, parsed, project.name);
+    if (score !== null)
+      hits.push({
+        target: { kind: "issue", id: entry.issue.id },
+        text: issueSummary(entry.issue.text),
+        score,
+      });
+  }
+  for (const m of issues) {
+    if (isBrokenModule(m)) continue;
+    for (const g of [m, ...m.groups]) {
+      const score = scoreBoardItem(parsed, g.id, [g.title, project.name], [g.notes]);
+      if (score !== null)
+        hits.push({
+          target:
+            g === m ? { kind: "module", id: m.id } : { kind: "group", id: g.id, moduleId: m.id },
+          text: g.title,
+          score,
+        });
+    }
+  }
+  for (const o of project.objectives) {
+    if (isBroken(o)) continue;
+    const score = scoreObjective(o, parsed, project.name);
+    if (score !== null)
+      hits.push({ target: { kind: "objective", id: o.id }, text: o.title, score });
+  }
+  return hits;
 }
 
 // Every area with how many of its objectives the filter shows, so the
 // numbers in the nav are the cards the user gets.
 export function areaCounts(
   objectives: Objective[],
+  ranked: Objective[],
   filter: BoardFilter,
 ): Array<{ area: string; count: number }> {
   const names = [...new Set(objectives.map((o) => o.area))].sort();
   return names.map((area) => ({
     area,
-    count: objectives.filter((o) => matches(o, { ...filter, area })).length,
+    count: ranked.filter((o) => matches(o, { ...filter, area })).length,
   }));
 }
 

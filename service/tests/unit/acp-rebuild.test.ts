@@ -24,6 +24,7 @@ import piExtension from "../../src/session/pi-extension";
 import { acpCompactionSettings } from "../../src/session/acp/capabilities";
 import { performance } from "node:perf_hooks";
 import { AntigravityAcpConnection } from "../../src/acp-provider/acp/connection";
+import { AcpSessionStore } from "../../src/acp-provider/acp/session-store";
 import { proxyFixture, postOp } from "./helpers/ccpa-proxy";
 import { registerAntigravityAcp } from "../../src/acp-provider/extension";
 import { buildPromptParts, MAX_PROMPT_BYTES } from "../../src/acp-provider/stream/context";
@@ -64,25 +65,31 @@ async function openSession(
   history: Input[] | ReturnType<typeof recordedBranch> = [],
   panel: boolean | PanelSessionRegistration = false,
   forcePrompt = true,
+  opts?: { tape?: AgyReplay; sessionFile?: string; leafId?: string; persistentStore?: boolean },
 ) {
-  const tape = new AgyReplay();
+  const tape = opts?.tape ?? new AgyReplay();
   const cwd = tape.root;
   const instructions = join(cwd, "AGENTS.md");
-  writeFileSync(instructions, "initial instructions");
+  if (!opts?.sessionFile) writeFileSync(instructions, "initial instructions");
   const dir = join(cwd, "sessions");
-  const sessionManager = SessionManager.create(cwd, dir);
-  if (Array.isArray(history)) {
-    for (const message of history) sessionManager.appendMessage(message);
-  } else {
-    mkdirSync(dir, { recursive: true });
-    const file = sessionManager.getSessionFile()!;
-    const entries = [sessionManager.getHeader(), ...history.branch];
-    writeFileSync(file, entries.map((e) => JSON.stringify(e)).join("\n") + "\n");
-    sessionManager.setSessionFile(file);
-    writeFileSync(
-      instructions,
-      getCurrentSystemPrompt(convertToLlm(sessionManager.buildSessionProjection().messages)),
-    );
+  const sessionManager = opts?.sessionFile
+    ? SessionManager.open(opts.sessionFile)
+    : SessionManager.create(cwd, dir);
+  if (opts?.leafId) sessionManager.branch(opts.leafId);
+  if (!opts?.sessionFile) {
+    if (Array.isArray(history)) {
+      for (const message of history) sessionManager.appendMessage(message);
+    } else {
+      mkdirSync(dir, { recursive: true });
+      const file = sessionManager.getSessionFile()!;
+      const entries = [sessionManager.getHeader(), ...history.branch];
+      writeFileSync(file, entries.map((e) => JSON.stringify(e)).join("\n") + "\n");
+      sessionManager.setSessionFile(file);
+      writeFileSync(
+        instructions,
+        getCurrentSystemPrompt(convertToLlm(sessionManager.buildSessionProjection().messages)),
+      );
+    }
   }
   let pending: string[] | undefined;
   const bridge = new PanelBridge();
@@ -97,7 +104,6 @@ async function openSession(
     vi.stubEnv("YAAT_PI_SUBAGENTS_ROOT", undefined);
     vi.stubEnv("PI_SUBAGENT_CHILD", undefined);
   }
-  onTestFinished(() => bridge.close());
   const settingsManager = SettingsManager.inMemory({
     compaction: acpCompactionSettings(),
     retry: { enabled: true, maxRetries: 6, baseDelayMs: 2000, maxAgentDelayMs: 30000 },
@@ -111,7 +117,11 @@ async function openSession(
     noPromptTemplates: true,
     extensionFactories: [
       (pi) => {
-        registerAntigravityAcp(pi, tape.connect);
+        registerAntigravityAcp(
+          pi,
+          tape.connect,
+          opts?.persistentStore ? new AcpSessionStore() : undefined,
+        );
         if (panel) piExtension(pi);
         if (forcePrompt)
           pi.on("before_agent_start", (event) => {
@@ -129,10 +139,15 @@ async function openSession(
     tools: ["read", "antigravity_acp_permission"],
   });
   const runner = session.extensionRunner;
-  onTestFinished(async () => {
+  let closed = false;
+  const shutdown = async () => {
+    if (closed) return;
+    closed = true;
     await runner.emit({ type: "session_shutdown", reason: "quit" });
     session.dispose();
-  });
+    await bridge.close();
+  };
+  onTestFinished(shutdown);
   const notices: string[] = [];
   await session.bindExtensions({
     uiContext: {
@@ -147,7 +162,8 @@ async function openSession(
     if (e.type === "message_end" && e.message.role === "assistant") attempts.push(e.message);
     if (e.type === "compaction_end") compactions.push(e);
   });
-  const disk = () => SessionManager.open(sessionManager.getSessionFile()!);
+  const sessionFile = sessionManager.getSessionFile()!;
+  const disk = () => SessionManager.open(sessionFile);
   const messages = () => disk().buildSessionProjection().messages;
   const checkpoints = () =>
     disk()
@@ -155,19 +171,26 @@ async function openSession(
       .filter((e) => e.type === "compaction");
   return {
     session,
+    sessionFile,
     tape,
     notices,
     attempts,
     compactions,
     messages,
     checkpoints,
-    checkReplay: (text: string) => {
+    shutdown,
+    checkReplay: (text: string, timeoutMs?: number) => {
       pending = [text];
-      return bridge.request(token, {
-        kind: "replay_check",
-        target: `${session.model!.provider}/${session.model!.id}`,
-        pending,
-      });
+      return bridge.request(
+        token,
+        {
+          kind: "replay_check",
+          target: `${session.model!.provider}/${session.model!.id}`,
+          pending,
+          ...(timeoutMs !== undefined && { timeoutMs }),
+        },
+        30_000,
+      );
     },
   };
 }
@@ -240,7 +263,7 @@ it.each(["breaker", "retired"])(
   },
 );
 
-it("budgets only the surviving ACP delta after Stop and rebuilds a lost binding", async () => {
+it("budgets surviving ACP deltas after Stop and restores across restart before compacting", async () => {
   // The masked Pi v3 excerpt has no live cursor. Prime one with the recorded
   // ACP transport, then replay the remaining messages through the aborted reply.
   // The next input was persisted after the cold checkpoint that we must avoid.
@@ -251,28 +274,96 @@ it("budgets only the surviving ACP delta after Stop and rebuilds a lost binding"
     tail: Input[];
     next: string;
   };
-  const run = await openSession(prefix, true, false);
-  const { session, tape } = run;
-  await session.setModel(FALLBACK_MODELS.find((m) => m.id === "gemini-4-neon")!);
-  session.setThinkingLevel("high");
-  await session.prompt(prime);
-  for (const message of tail) session.sessionManager.appendMessage(message);
-  session.agent.state.messages = session.sessionManager.buildSessionProjection().messages;
-  const beforeNext = session.sessionManager.getLeafId()!;
-  expect(await run.checkReplay(next)).toBe(false);
-  await session.prompt(next);
-  expect(run.attempts.at(-1)?.stopReason).toBe("stop");
-  expect(tape.prompts.join("").split(next)).toHaveLength(2);
+  const first = await openSession(prefix, true, false, { persistentStore: true });
+  const neon = FALLBACK_MODELS.find((m) => m.id === "gemini-4-neon")!;
+  await first.session.setModel(neon);
+  first.session.setThinkingLevel("high");
+  await first.session.prompt(prime);
+  for (const message of tail) first.session.sessionManager.appendMessage(message);
+  first.session.agent.state.messages =
+    first.session.sessionManager.buildSessionProjection().messages;
+  const beforeNext = first.session.sessionManager.getLeafId()!;
+  expect(await first.checkReplay(next)).toBe(false);
+  await first.session.prompt(next);
+  expect(first.attempts.at(-1)?.stopReason).toBe("stop");
+  expect(first.tape.prompts.join("").split(next)).toHaveLength(2);
+  expect(first.tape.prompts.at(-1)).not.toContain(prime);
+  expect(first.checkpoints()).toHaveLength(0);
+  const latest = first.session.sessionManager.getLeafId()!;
+  for (const message of recorded("basic-turn")) first.session.sessionManager.appendMessage(message);
+  expect(await first.checkReplay("return from another provider")).toBe(true);
+  first.session.sessionManager.branch(beforeNext);
+  expect(await first.checkReplay("earlier branch")).toBe(true);
+  first.session.sessionManager.branch(latest);
+  const { sessionFile, tape } = first;
+  await first.shutdown();
+
+  // Reopen the persisted transcript on a fresh runtime (server restart / idle_ttl respawn).
+  const resumed = await openSession([], true, false, {
+    tape,
+    sessionFile,
+    leafId: latest,
+    persistentStore: true,
+  });
+  await resumed.session.setModel(neon);
+  resumed.session.setThinkingLevel("high");
+  const connectionsBefore = tape.connections.length;
+  const sessionsBefore = tape.sessions.length;
+  expect(await resumed.checkReplay("next after restart")).toBe(false);
+  expect(tape.connections).toHaveLength(connectionsBefore + 1);
+  expect(tape.sessions).toHaveLength(sessionsBefore);
+  await resumed.session.prompt("next after restart");
+  expect(resumed.attempts.at(-1)?.stopReason).toBe("stop");
+  expect(tape.connections).toHaveLength(connectionsBefore + 1);
+  expect(tape.sessions).toHaveLength(sessionsBefore);
+  expect(tape.prompts.at(-1)).toContain("next after restart");
   expect(tape.prompts.at(-1)).not.toContain(prime);
-  expect(run.checkpoints()).toHaveLength(0);
-  const latest = session.sessionManager.getLeafId()!;
-  for (const message of recorded("basic-turn")) session.sessionManager.appendMessage(message);
-  expect(await run.checkReplay("return from another provider")).toBe(true);
-  session.sessionManager.branch(beforeNext);
-  expect(await run.checkReplay("earlier branch")).toBe(true);
-  session.sessionManager.branch(latest);
-  await tape.connections[0].close();
-  expect(await run.checkReplay("next after disconnect")).toBe(true);
+  expect(resumed.checkpoints()).toHaveLength(0);
+  await resumed.shutdown();
+
+  // Transient transport failure and stalled restore must propagate (never force
+  // compaction or discard the saved session), then succeed cleanly on retry.
+  const transient = await openSession([], true, false, {
+    tape,
+    sessionFile,
+    persistentStore: true,
+  });
+  await transient.session.setModel(neon);
+  transient.session.setThinkingLevel("high");
+  tape.replies["session/resume"] = ["exit"];
+  await expect(transient.checkReplay("next after transient crash")).rejects.toThrow();
+  tape.replies["session/resume"] = ["stall"];
+  const stalledConnectionsBefore = tape.connections.length;
+  await expect(transient.checkReplay("next after stalled restore", 250)).rejects.toThrow();
+  await tape.connections[stalledConnectionsBefore].process.exited;
+  expect(tape.connections[stalledConnectionsBefore].process.alive).toBe(false);
+  expect(await transient.checkReplay("next after retry")).toBe(false);
+  expect(transient.checkpoints()).toHaveLength(0);
+  await transient.shutdown();
+
+  // If agy actually evicted the saved session (-32002), restart must attempt
+  // restore (no session/new) and still require compaction.
+  tape.replies["session/resume"] = ["missingSession"];
+  tape.replies["session/load"] = ["missingSession"];
+  const evicted = await openSession([], true, false, {
+    tape,
+    sessionFile,
+    persistentStore: true,
+  });
+  await evicted.session.setModel(neon);
+  evicted.session.setThinkingLevel("high");
+  const evictedConnectionsBefore = tape.connections.length;
+  const evictedSessionsBefore = tape.sessions.length;
+  const restoreRequestsBefore = tape.requests.filter(
+    (r) => r.method === "session/resume" || r.method === "session/load",
+  ).length;
+  expect(await evicted.checkReplay("next after missing session")).toBe(true);
+  expect(tape.connections).toHaveLength(evictedConnectionsBefore + 1);
+  expect(tape.sessions).toHaveLength(evictedSessionsBefore);
+  expect(
+    tape.requests.filter((r) => r.method === "session/resume" || r.method === "session/load")
+      .length,
+  ).toBeGreaterThan(restoreRequestsBefore);
 });
 
 it("recovers model via Pi overflow", async () => {

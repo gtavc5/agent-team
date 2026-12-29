@@ -11,7 +11,6 @@ import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspac
 import { PiSession } from "../../src/session/pi";
 import type { SessionConfig, SessionState, StreamEvent } from "../../src/session/types";
 
-import { RateLimitRetryScheduler } from "../../src/server/retry-scheduler";
 import { formatReportMarker } from "../../src/session/types";
 import { piFrame, piFrames } from "../snap/pi-wire";
 import { piHarness, privateAcpRoute, type PiHarnessOverrides } from "./helpers/pi-session-harness";
@@ -719,17 +718,8 @@ describe("PiSession dispatch and stream state", () => {
       const receipts: string[] = [];
       const { ws, agent, registry } = workspaceWithPi(h, {
         onReportDeliveryState: (id, state) => receipts.push(`${id}:${state}`),
-        onRouteWake: (id, agentId, delay) =>
-          delay === undefined
-            ? retries.cancelRetry(id, agentId)
-            : retries.scheduleRetry(id, agentId, delay),
-      });
-      const retries = new RateLimitRetryScheduler({
-        workspace: () => ws,
-        loadWorkspace: (w) => w.messagesLoaded,
-        schedulePersist: () => {},
+        ensureLoaded: (w) => w.messagesLoaded,
         takeStartSlot: (delay = 0) => delay,
-        onWorkerIdle: () => {},
       });
       await h.session.ensureStarted();
       vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
@@ -816,7 +806,7 @@ describe("PiSession dispatch and stream state", () => {
         }
         await restored.dispose();
       } finally {
-        retries.close();
+        ws.cancelAllRetries();
         vi.useRealTimers();
       }
     },

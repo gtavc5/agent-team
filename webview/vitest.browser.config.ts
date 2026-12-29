@@ -3,11 +3,18 @@ import react from "@vitejs/plugin-react";
 import { defineConfig } from "vitest/config";
 
 import { elkWorkerAlias } from "./vite.elk.ts";
+import { previewProgram } from "./vite.preview.ts";
 
 export default defineConfig({
-  plugins: [react(), elkWorkerAlias()],
+  plugins: [react(), elkWorkerAlias(), previewProgram()],
   optimizeDeps: {
-    include: ["hast-util-to-jsx-runtime", "react-dom/client"],
+    include: [
+      "hast-util-to-jsx-runtime",
+      "mdast-util-gfm",
+      "micromark-extension-gfm",
+      "react-dom/client",
+      "remark-cjk-friendly/parseOnly",
+    ],
   },
   test: {
     include: ["tests/browser/**/*.browser.test.{ts,tsx}"],

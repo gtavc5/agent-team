@@ -10,7 +10,9 @@ export interface PiExtensionUiHost {
   sendResponse(payload: RpcExtensionUIResponse): void;
   onExtensionUi(event: host.ExtensionUiEvent): void;
   onDialogRequest(request: host.UiDialogRequest): void;
-  onDialogResolved(request: host.UiDialogRequest & { cancelled: boolean }): void;
+  onDialogResolved(
+    request: host.UiDialogRequest & { cancelled: boolean; reason: host.UiDialogResolveReason },
+  ): void;
 }
 
 // `.slice(0, n)` operates on UTF-16 code units; strip any trailing split lead surrogate.
@@ -87,36 +89,55 @@ export class PiExtensionUi {
       const { type: _type, id: requestId, ...dialog } = f;
       const timing = { timeoutMs, createdAt, expiresAt: createdAt + timeoutMs };
       const request = { ...this.host.identity(), ...dialog, requestId, ...timing };
-      const timer = setTimeout(() => this.cancel(id), timeoutMs).unref();
+      const timer = setTimeout(() => this.finish(id, "timed_out"), timeoutMs).unref();
       this.dialogs.set(id, { request, timer });
       this.host.onDialogRequest(request);
     }
   }
 
-  respond(id: string, r: host.UiDialogResponse): host.UiDialogResult {
+  respond(
+    id: string,
+    r: host.UiDialogResponse,
+    actor: host.UiDialogResponder = "user",
+  ): host.UiDialogResult {
+    if (actor !== "user") return "forbidden";
     const pending = this.dialogs.get(id);
     if (!pending) return "not_found";
     if (r.requestId !== id) return "invalid";
-    const { request, timer } = pending;
-    const cancelled = r.cancelled || Date.now() >= request.expiresAt;
+    const { request } = pending;
+    if (Date.now() >= request.expiresAt) {
+      this.finish(id, "timed_out");
+      return r.cancelled ? "accepted" : "expired";
+    }
     const valid =
       request.method === "confirm" ? typeof r.confirmed === "boolean" : typeof r.value === "string";
-    if (!cancelled && (!valid || (request.options && !request.options.includes(r.value!))))
+    if (!r.cancelled && (!valid || (request.options && !request.options.includes(r.value!))))
       return "invalid";
-    const answer = request.method === "confirm" ? { confirmed: r.confirmed! } : { value: r.value! };
-    const value = cancelled ? { cancelled: true as const } : answer;
-    clearTimeout(timer);
-    this.dialogs.delete(id);
-    this.host.sendResponse({ type: "extension_ui_response", id, ...value });
-    this.host.onDialogResolved({ ...request, cancelled: !!cancelled });
+    this.finish(id, r.cancelled ? "cancelled" : "answered", r);
     return "accepted";
   }
 
-  cancel(id: string): void {
-    this.respond(id, { requestId: id, cancelled: true });
+  private finish(
+    id: string,
+    reason: host.UiDialogResolveReason,
+    answer?: host.UiDialogResponse,
+  ): void {
+    const pending = this.dialogs.get(id);
+    if (!pending) return;
+    const { request, timer } = pending;
+    clearTimeout(timer);
+    this.dialogs.delete(id);
+    const cancelled = reason !== "answered";
+    const value = cancelled
+      ? { cancelled: true as const }
+      : request.method === "confirm"
+        ? { confirmed: answer!.confirmed! }
+        : { value: answer!.value! };
+    this.host.sendResponse({ type: "extension_ui_response", id, ...value });
+    this.host.onDialogResolved({ ...request, cancelled, reason });
   }
 
   cancelAll(): void {
-    for (const id of [...this.dialogs.keys()]) this.cancel(id);
+    for (const id of [...this.dialogs.keys()]) this.finish(id, "stopped");
   }
 }

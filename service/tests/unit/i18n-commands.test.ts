@@ -65,9 +65,6 @@ function makeWorkspace(language?: () => string | undefined) {
   const notices: Array<{ id: string; level: string; message: string }> = [];
   const ws = new Workspace("ws-i18n", "i18n", "proj", "local", "/tmp", registry, {
     onNewMessage: (_wsId, msg) => messages.push(msg),
-    onExtensionUi: (e) => {
-      if (e.change.kind === "notify") notices.push(e.change);
-    },
     onStreamEvent: () => {},
     onMessageDone: () => {},
     userLanguage: language,
@@ -86,6 +83,11 @@ function makeWorkspace(language?: () => string | undefined) {
         effortLevels: ["low", "medium", "high"],
       },
     ],
+  });
+  ws.on((event) => {
+    if (event.type === "extension_ui" && event.event.change.kind === "notify") {
+      notices.push(event.event.change);
+    }
   });
   ws.addAgent("Allen", "gpt-6.2-sol", "A", "#fff", { effort: "high" });
   return { ws, host, messages, notices };

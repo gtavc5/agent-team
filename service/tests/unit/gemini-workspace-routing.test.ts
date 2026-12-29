@@ -1,6 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { DEFAULT_GEMINI_POOL_PRIORITY, GeminiPoolRouter } from "../../src/quota/gemini-pools";
-import { RateLimitRetryScheduler } from "../../src/server/retry-scheduler";
 import type { SessionEventMeta } from "../../src/session/handle";
 import type {
   PromptEnvelope,
@@ -73,20 +72,15 @@ function harness(model = acp, { readOnly = false, ultraFirst = model.startsWith(
     router.setModels(catalog);
     return router;
   };
-  const retries = new RateLimitRetryScheduler({
-    workspace: () => ws,
-    loadWorkspace: () => true,
-    schedulePersist: () => {},
-    takeStartSlot: (ms = 0) => ms,
-    onWorkerIdle: () => {},
-  });
+  const idle = vi.fn();
+  const observe = (w: Workspace) =>
+    w.on((event) => {
+      if (event.type === "agent_idle") idle(event.workspaceId, event.agentId);
+    });
   const callbacks = {
     ...workspaceCallbacks,
     geminiPools: newPools(),
-    onAgentIdle: vi.fn(),
-    onRateLimit: retries.handleRateLimit.bind(retries),
-    onRouteWake: (id: string, agent: string, ms?: number) =>
-      ms === undefined ? retries.cancelRetry(id, agent) : retries.scheduleRetry(id, agent, ms),
+    takeStartSlot: (ms = 0) => ms,
   };
   const room = createWorkspace(host, callbacks, model, {
     backend: "pi",
@@ -94,6 +88,7 @@ function harness(model = acp, { readOnly = false, ultraFirst = model.startsWith(
     readOnly,
   });
   let ws: Workspace = room.ws;
+  observe(ws);
   const id = room.agent.id;
   return {
     get ws() {
@@ -106,14 +101,14 @@ function harness(model = acp, { readOnly = false, ultraFirst = model.startsWith(
       return callbacks.geminiPools;
     },
     id,
-    retries,
-    idle: callbacks.onAgentIdle,
+    idle,
     restore() {
       const state = structuredClone(ws.getState());
-      retries.close();
+      ws.cancelAllRetries();
       callbacks.geminiPools = newPools(false);
       ws = Workspace.fromState(state, room.registry, callbacks);
-      retries.scheduleRetry(ws.id, id, ws.retryDeadline(id)! - Date.now());
+      observe(ws);
+      ws.scheduleRetry(id, ws.retryDeadline(id)! - Date.now());
     },
   };
 }
@@ -130,7 +125,7 @@ async function exhaustBoth() {
   expect(h.session.getState().config).toMatchObject({ model: acp, effort: "xhigh" });
   h.session.limit(20000);
   h.session.limit(20000); // duplicate terminal notification
-  expect(h.retries.pendingCount).toBe(1);
+  expect(h.ws.pendingRetryCount).toBe(1);
   expect(h.ws.messages.filter((m) => m.content.includes("waiting for Gemini"))).toHaveLength(1);
   expect(h.ws.getState().agents[0].geminiRetry).toEqual({ mode: "resume", physicalModel: ultra });
   return h;
@@ -143,7 +138,7 @@ it.each(["wake", "stop", "restart"])(
     if (scenario === "stop") {
       await h.ws.interruptAgent(h.id);
       expect(h.ws.isRetryPending(h.id)).toBe(false);
-      expect(h.retries.pendingCount).toBe(0);
+      expect(h.ws.pendingRetryCount).toBe(0);
     }
     const prior = h.session.sent.length;
     await advance(7999);
@@ -151,7 +146,7 @@ it.each(["wake", "stop", "restart"])(
     await advance(1);
     expect(h.session.sent.slice(prior)).toEqual(scenario === "stop" ? [] : ["work"]);
     if (scenario !== "stop") expect(h.session.routedModel).toBe(ultra);
-    expect(h.retries.pendingCount).toBe(0);
+    expect(h.ws.pendingRetryCount).toBe(0);
     expect(h.ws.messages.filter((m) => m.kind === "user")).toHaveLength(1);
   },
 );
@@ -173,7 +168,7 @@ it.each([false, true])(
     gate.resolve();
     await advance();
     expect(h.session.sent).toEqual([]);
-    expect(h.retries.pendingCount).toBe(stop ? 0 : 1);
+    expect(h.ws.pendingRetryCount).toBe(stop ? 0 : 1);
     await advance(7000);
     expect(h.session.sent).toEqual(stop ? [] : ["work"]);
     if (!stop) expect(h.session.routedModel).toBe(acp);
@@ -257,11 +252,11 @@ it.each(["ensureStarted", "setRoutedModel", "Stop"] as const)(
 );
 
 it("records a plan denial on an Ultra-only model without retrying", async () => {
-  const { ws, pools, session, retries } = harness(`${google}/gemini-3.5-flash-lite`);
+  const { ws, pools, session } = harness(`${google}/gemini-3.5-flash-lite`);
   await ws.sendMessage("work");
   session.settle({ rateLimit: { rateLimitType: "ultra_unavailable", turnFinal: true } });
   await advance();
   expect(pools.ultraRow().availability).toBe("unavailable");
   expect(session.sent).toEqual(["work"]);
-  expect(retries.pendingCount).toBe(0);
+  expect(ws.pendingRetryCount).toBe(0);
 });

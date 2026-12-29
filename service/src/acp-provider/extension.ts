@@ -11,6 +11,7 @@ import { resolveAcpModelId } from "./primitives/models";
 
 import { inspectAcpRuntime } from "./agy";
 import { forkOrigin } from "./acp/fork";
+import type { AcpSessionStore } from "./acp/session-store";
 import { permissionModeLabel } from "./primitives/config";
 import { ACP_PROTOCOL_VERSION, ACP_SDK_VERSION, PACKAGE_VERSION } from "./primitives/constants";
 import {
@@ -31,8 +32,9 @@ export default function antigravityAcpExtension(pi: ExtensionAPI): void {
 export function registerAntigravityAcp(
   pi: ExtensionAPI,
   connectionFactory?: AntigravityConnectionFactory,
+  sessionStore?: AcpSessionStore,
 ): void {
-  const shared = acquireSharedRuntime(connectionFactory);
+  const shared = acquireSharedRuntime(connectionFactory, sessionStore);
   const { runtime, provider } = shared;
   pi.registerProvider(provider);
   registerCompaction(pi, runtime);
@@ -42,14 +44,17 @@ export function registerAntigravityAcp(
       sessionId: string;
       model: Model<"antigravity-acp">;
       projected: Message[];
+      signal?: AbortSignal;
       continuation?: ReturnType<typeof runtime.replayContinuation>;
     };
     const level = pi.getThinkingLevel();
     const modelId = resolveAcpModelId(request.model, level === "off" ? undefined : level);
     request.continuation = runtime.replayContinuation(
       request.sessionId,
+      request.model,
       modelId,
       request.projected,
+      request.signal,
     );
   });
 

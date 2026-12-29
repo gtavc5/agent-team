@@ -18,10 +18,12 @@ interface Props {
   scroller: RefObject<HTMLDivElement | null>;
   ready: boolean;
   historyFraction: number;
+  loadedSpanFraction?: number;
+  hasNewer?: boolean;
   turns: () => string[];
   readingTurn: () => string | undefined;
   preview: (id: string) => ReactNode;
-  go: (id: string) => void;
+  go: (id: string, asideId?: string, label?: string) => void;
 }
 
 const clamp = (value: number, max: number) => Math.max(0, Math.min(value, max));
@@ -30,6 +32,8 @@ export default function MobileTimeMachine({
   scroller,
   ready,
   historyFraction,
+  loadedSpanFraction,
+  hasNewer = false,
   turns,
   readingTurn,
   preview,
@@ -50,10 +54,10 @@ export default function MobileTimeMachine({
     y: number;
     paused?: boolean;
   }>();
-  // The scrollable DOM only covers the loaded suffix of the conversation.
-  const progress = useEffectEvent(
-    (local: number) => historyFraction + local * (1 - historyFraction),
-  );
+  // The scrollable DOM covers only the loaded slice of the conversation.
+  const span = loadedSpanFraction ?? Math.max(0, 1 - historyFraction);
+  const progress = useEffectEvent((local: number) => historyFraction + local * span);
+  const atLiveTail = useEffectEvent((host: HTMLDivElement) => !hasNewer && isAtBottom(host));
   const snapshot = useEffectEvent(() => {
     const ids = turns();
     const pinned = pin.current && ids.indexOf(pin.current.id);
@@ -61,7 +65,7 @@ export default function MobileTimeMachine({
     return {
       ids,
       index:
-        scroller.current && isAtBottom(scroller.current)
+        scroller.current && atLiveTail(scroller.current)
           ? ids.length - 1
           : Math.max(0, ids.indexOf(readingTurn() ?? "")),
     };
@@ -92,7 +96,7 @@ export default function MobileTimeMachine({
         const view = host.getBoundingClientRect();
         if (!row || row.bottom <= view.top || row.top >= view.bottom) pin.current = undefined;
       }
-      const tail = !pin.current && isAtBottom(host);
+      const tail = !pin.current && atLiveTail(host);
       const mode = tail ? "tail" : hide !== undefined ? "scroll" : "idle";
       const y = pin.current
         ? height * pin.current.fraction
@@ -117,7 +121,7 @@ export default function MobileTimeMachine({
       if (touchTop !== undefined && touchTop !== host.scrollTop) {
         // A small scroll to read around a jump keeps the same handhold
         // while the chosen prompt is still in view.
-        if (isAtBottom(host)) pin.current = undefined;
+        if (atLiveTail(host)) pin.current = undefined;
         touchTop = host.scrollTop;
         clearTimeout(hide);
         hide = window.setTimeout(() => {
@@ -182,7 +186,7 @@ export default function MobileTimeMachine({
       const y = clamp(e.changedTouches[0].clientY - top, height);
       pin.current = { id: ids[index], fraction: y / height };
       setTrack({ height, y, mode: "idle" });
-      jump(ids[index]);
+      jump(ids[index], undefined, `${index + 1} / ${ids.length}`);
     };
     const listeners = new AbortController();
     const passive = { signal: listeners.signal, passive: true };
@@ -255,7 +259,7 @@ export default function MobileTimeMachine({
 
 // The same marks fan out from the thumb. Moving the whole grip during
 // scroll should not rebuild the scale, and dragging should never lag a frame.
-const TurnScale = memo(function TurnScale({
+export const TurnScale = memo(function TurnScale({
   mode,
   before,
   after,

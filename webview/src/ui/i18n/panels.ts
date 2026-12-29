@@ -134,6 +134,74 @@ export const panelMessages = {
     en: "your turn",
     "zh-CN": "待回复",
   },
+  decisionTag: {
+    en: "decision",
+    "zh-CN": "待决策",
+  },
+  reviewTag: {
+    en: "review",
+    "zh-CN": "待复核",
+  },
+  highlightText: { en: "Highlight text", "zh-CN": "高亮文本" },
+  boxSelect: { en: "Box select", "zh-CN": "框选区域" },
+  highlightOrSelectTitle: {
+    en: "Highlight text or select a region",
+    "zh-CN": "高亮文本或框选区域",
+  },
+  selectRegionTitle: {
+    en: "Select a region to attach to chat",
+    "zh-CN": "框选区域并附加到对话",
+  },
+  verifyTitle: { en: "Verify", "zh-CN": "验证" },
+  verifyPreviewTab: { en: "Preview", "zh-CN": "预览" },
+  verifyWebShellTab: { en: "WebShell", "zh-CN": "终端" },
+  verifyRestoreForShell: {
+    en: "Restore this workspace to open a shell.",
+    "zh-CN": "请先恢复此工作区以打开终端。",
+  },
+  verifyPreviewAddress: { en: "Preview address", "zh-CN": "预览地址" },
+  verifyLoadPreview: { en: "Load preview", "zh-CN": "加载预览" },
+  verifyOpenInNewTab: { en: "Open in new tab", "zh-CN": "在新标签页打开" },
+  verifyReplacePrompt: {
+    en: "Replace {origin} across this browser? Only one service can be previewed at a time.",
+    "zh-CN": "在当前浏览器中替换 {origin}？同一时间只能预览一个服务。",
+  },
+  verifyReplace: { en: "Replace", "zh-CN": "替换" },
+  verifyEnterHint: {
+    en: "Enter a local, LAN or Tailscale address reachable from the YAAT host.",
+    "zh-CN": "输入 YAAT 主机可访问的本机、局域网或 Tailscale 地址。",
+  },
+  verifyLivePreview: { en: "Live preview", "zh-CN": "实时预览" },
+  verifySwitchedOtherTab: {
+    en: "Preview switched to {origin} in another tab.",
+    "zh-CN": "另一标签页已将预览切换为 {origin}。",
+  },
+  verifyClearedOtherTab: {
+    en: "Preview cleared in another tab.",
+    "zh-CN": "另一标签页已清除预览。",
+  },
+  verifyInvalidAddress: {
+    en: "Enter a local HTTP or HTTPS address without credentials.",
+    "zh-CN": "请输入不含凭据的本地 HTTP 或 HTTPS 地址。",
+  },
+  verifyAllowPopups: {
+    en: "Allow pop-ups to open a new tab.",
+    "zh-CN": "请允许弹出窗口以在新标签页打开。",
+  },
+  verifyUnavailable: { en: "Preview unavailable", "zh-CN": "预览不可用" },
+  verifySeparateOrigin: {
+    en: "A separate preview origin is required.",
+    "zh-CN": "需要独立的预览源地址。",
+  },
+  verifyMixedContent: {
+    en: "Cannot embed HTTP preview inside an HTTPS page. Configure [preview].preview_origin with an HTTPS origin, or open it in a new tab.",
+    "zh-CN":
+      "无法在 HTTPS 页面内嵌 HTTP 预览。请在 [preview].preview_origin 中配置 HTTPS 源，或在新标签页打开。",
+  },
+  verifyCrossSite: {
+    en: "Preview origin is on another site and cannot embed inline.",
+    "zh-CN": "预览源位于跨站域名，无法内嵌显示。",
+  },
   gitDirtyCount: {
     en: "{count} changed",
     "zh-CN": "{count} 处更改",

@@ -1,4 +1,5 @@
 import { Icon, type IconName } from "../ui/Icon";
+import { tWorkspace, useWorkspaceT, type WorkspaceMessageKey } from "../ui/i18n/workspace";
 import { AgentAvatar } from "./avatar";
 import { useCallback, useState } from "react";
 import type { AgentInfo, UiDialogRequest } from "../domain/client";
@@ -71,7 +72,7 @@ export function useAttention(activeWsId: string | null) {
         items.push({
           id: ws.id,
           name: ws.name,
-          context: [owner?.name ?? "Chats", ...agents.keys()].join(" · "),
+          context: [owner?.name ?? tWorkspace("chatsGroup"), ...agents.keys()].join(" · "),
           agents: [...agents.values()],
           reasons,
           failedAt: failed ? at : undefined,
@@ -106,13 +107,13 @@ export function useAttention(activeWsId: string | null) {
 export type Attention = ReturnType<typeof useAttention>;
 
 const reasonIcons = {
-  Ask: ["question", "Waiting for an answer"],
-  Confirm: ["check", "Waiting for confirmation"],
-  Select: ["outline", "Choose an option"],
-  Input: ["pen", "Enter a response"],
-  Missed: ["clock", "Missed schedule"],
-  Failed: ["alert", "Run failed"],
-} as const satisfies Record<Reason, readonly [IconName, string]>;
+  Ask: ["question", "needAsk"],
+  Confirm: ["check", "needConfirm"],
+  Select: ["outline", "needSelect"],
+  Input: ["pen", "needInput"],
+  Missed: ["clock", "needMissed"],
+  Failed: ["alert", "needFailed"],
+} as const satisfies Record<Reason, readonly [IconName, WorkspaceMessageKey]>;
 
 export function NeedsAvatars({ agents, size }: { agents: AgentInfo[]; size: number }) {
   const visible = new Map(agents.map((a) => [a.name, a]));
@@ -126,10 +127,12 @@ export function NeedsAvatars({ agents, size }: { agents: AgentInfo[]; size: numb
 }
 
 export function NeedReasons({ reasons }: { reasons: Reason[] }) {
+  const tr = useWorkspaceT();
   return (
     <span className="needs-reasons">
       {reasons.map((reason) => {
-        const [icon, description] = reasonIcons[reason];
+        const [icon, descriptionKey] = reasonIcons[reason];
+        const description = tr(descriptionKey);
         return (
           <span
             key={reason}

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Workspace } from "../domain/client";
 import { productionRoot } from "../ui/builds";
+import { tPanel, usePanelT } from "../ui/i18n/panels";
 import { Icon } from "../ui/Icon";
 import { readSetting, writeSetting } from "../workspace/viewSettings";
 import { SidePanel } from "./SidePanel";
@@ -14,34 +15,103 @@ const LEASE = "verification.origin";
 
 type Request = { url: string; tab: boolean };
 
+function isIpLiteral(host: string): boolean {
+  return /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) || host.includes(":");
+}
+
+// Common multi-label public/shared suffixes where two sibling subdomains are
+// treated as cross-site by browsers (so SameSite=Lax cookies will not send).
+const SHARED_PARENT_SECOND_LABELS = new Set([
+  "co",
+  "com",
+  "net",
+  "org",
+  "gov",
+  "edu",
+  "ac",
+  "ne",
+  "or",
+  "go",
+  "mil",
+  "github",
+  "gitlab",
+  "pages",
+  "vercel",
+  "netlify",
+  "workers",
+  "ts",
+  "herokuapp",
+  "appspot",
+  "amazonaws",
+  "cloudfront",
+  "azurewebsites",
+  "fly",
+  "onrender",
+]);
+
+function isLikelyPublicSuffix(labels: readonly string[]): boolean {
+  if (labels.length < 2) return true;
+  if (labels.length === 2) {
+    return SHARED_PARENT_SECOND_LABELS.has(labels[0]);
+  }
+  return false;
+}
+
+// Same-host (different port) and sibling/nested subdomains of a private registrable
+// domain share a site so SameSite=Lax preview cookies work inside an iframe.
+function sameSitePreviewHost(previewHost: string, pageHost: string): boolean {
+  const a = previewHost.toLowerCase().replace(/\.$/, "");
+  const b = pageHost.toLowerCase().replace(/\.$/, "");
+  if (a === b) return true;
+  if (isIpLiteral(a) || isIpLiteral(b)) return false;
+  const aParts = a.split(".");
+  const bParts = b.split(".");
+  if (aParts.length < 2 || bParts.length < 2) return false;
+  if (a.endsWith(`.${b}`) && !isLikelyPublicSuffix(bParts)) return true;
+  if (b.endsWith(`.${a}`) && !isLikelyPublicSuffix(aParts)) return true;
+  if (aParts.length >= 3 && bParts.length >= 3) {
+    const parentA = aParts.slice(1);
+    const parentB = bParts.slice(1);
+    if (parentA.join(".") === parentB.join(".") && !isLikelyPublicSuffix(parentA)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function VerificationPanel({
   workspace,
   chrome,
   previewLink,
+  shell,
+  selectTab,
 }: {
   workspace: Workspace;
   chrome: ReturnType<typeof useWorkspacePanels>["filesChrome"];
   previewLink?: { url: string };
+  shell: boolean;
+  selectTab: ReturnType<typeof useWorkspacePanels>["selectVerificationTab"];
 }) {
-  const [shell, setShell] = useState(false);
-  useEffect(() => {
-    if (previewLink) setShell(false);
-  }, [previewLink]);
+  const t = usePanelT();
   return (
-    <SidePanel title="Verify" subtitle={workspace.name} {...chrome}>
+    <SidePanel title={t("verifyTitle")} subtitle={workspace.name} {...chrome}>
       <div className="verification-tabs">
-        <button className="btn-inline" aria-pressed={!shell} onClick={() => setShell(false)}>
+        <button
+          className="btn-inline"
+          aria-pressed={!shell}
+          onClick={() => selectTab("verification")}
+        >
           <Icon name="globe" />
-          Preview
+          {t("verifyPreviewTab")}
         </button>
-        <button className="btn-inline" aria-pressed={shell} onClick={() => setShell(true)}>
+        <button className="btn-inline" aria-pressed={shell} onClick={() => selectTab("terminal")}>
           <Icon name="input" />
-          WebShell
+          {t("verifyWebShellTab")}
         </button>
       </div>
       {shell ? (
         workspace.archivedAt ? (
-          <p className="verification-hint">Restore this workspace to open a shell.</p>
+          <p className="verification-hint">{t("verifyRestoreForShell")}</p>
         ) : (
           <WebShell wsId={workspace.id} />
         )
@@ -53,9 +123,11 @@ export function VerificationPanel({
 }
 
 function Preview({ link }: { link?: { url: string } }) {
+  const t = usePanelT();
   const [address, setAddress] = useState(() => link?.url ?? readSetting(LEASE) ?? "");
   const [frame, setFrame] = useState<string>();
   const [notice, setNotice] = useState("");
+  const [canOpenInTab, setCanOpenInTab] = useState(false);
   const [replace, setReplace] = useState<{ from: string; request: Request }>();
   const current = useRef<AbortController | null>(null);
 
@@ -65,10 +137,11 @@ function Preview({ link }: { link?: { url: string } }) {
       current.current?.abort();
       setReplace(undefined);
       setFrame(undefined);
+      setCanOpenInTab(false);
       setNotice(
         event.newValue
-          ? `Preview switched to ${event.newValue} in another tab.`
-          : "Preview cleared in another tab.",
+          ? tPanel("verifySwitchedOtherTab", { origin: event.newValue })
+          : tPanel("verifyClearedOtherTab"),
       );
     };
     window.addEventListener("storage", changed);
@@ -82,15 +155,16 @@ function Preview({ link }: { link?: { url: string } }) {
     current.current?.abort();
     setReplace(undefined);
     setNotice("");
+    setCanOpenInTab(false);
     const raw = request.url.trim();
     const target = URL.parse(/^https?:\/\//i.test(raw) ? raw : `http://${raw}`);
     if (!target || target.username || target.password)
-      return setNotice("Enter a local HTTP or HTTPS address without credentials.");
+      return setNotice(tPanel("verifyInvalidAddress"));
     const from = readSetting(LEASE);
     if (from && from !== target.origin && confirmed !== from) return setReplace({ from, request });
     // Reserve the tab during the user's gesture, not after the network round trip.
     const tab = request.tab ? window.open("about:blank", "_blank") : null;
-    if (request.tab && !tab) return setNotice("Allow pop-ups to open a new tab.");
+    if (request.tab && !tab) return setNotice(tPanel("verifyAllowPopups"));
     if (tab) tab.opener = null;
     const controller = new AbortController();
     current.current = controller;
@@ -104,17 +178,21 @@ function Preview({ link }: { link?: { url: string } }) {
       });
       const body = (await response.json()) as { url?: string; error?: string };
       if (controller.signal.aborted) return;
-      if (!response.ok || !body.url) throw new Error(body.error ?? "Preview unavailable");
+      if (!response.ok || !body.url) throw new Error(body.error ?? tPanel("verifyUnavailable"));
       const preview = new URL(body.url);
       if (preview.origin === location.origin || !/^https?:$/.test(preview.protocol))
-        throw new Error("A separate preview origin is required.");
-      if (
-        !tab &&
-        ((location.protocol === "https:" && preview.protocol === "http:") ||
-          preview.hostname !== location.hostname)
-      ) {
-        setNotice("Open in a new tab, or configure an HTTPS preview origin on this host.");
-        return;
+        throw new Error(tPanel("verifySeparateOrigin"));
+      if (!tab) {
+        if (location.protocol === "https:" && preview.protocol === "http:") {
+          setCanOpenInTab(true);
+          setNotice(tPanel("verifyMixedContent"));
+          return;
+        }
+        if (!sameSitePreviewHost(preview.hostname, location.hostname)) {
+          setCanOpenInTab(true);
+          setNotice(tPanel("verifyCrossSite"));
+          return;
+        }
       }
       writeSetting(LEASE, target.origin);
       if (tab) {
@@ -124,7 +202,7 @@ function Preview({ link }: { link?: { url: string } }) {
     } catch (error) {
       tab?.close();
       if (!controller.signal.aborted)
-        setNotice(error instanceof Error ? error.message : "Preview unavailable");
+        setNotice(error instanceof Error ? error.message : tPanel("verifyUnavailable"));
     } finally {
       if (current.current === controller) current.current = null;
     }
@@ -145,7 +223,7 @@ function Preview({ link }: { link?: { url: string } }) {
         }}
       >
         <input
-          aria-label="Preview address"
+          aria-label={t("verifyPreviewAddress")}
           placeholder="localhost:5173"
           autoComplete="off"
           spellCheck={false}
@@ -158,8 +236,8 @@ function Preview({ link }: { link?: { url: string } }) {
         <button
           type="submit"
           className="side-panel-btn"
-          title="Load preview"
-          aria-label="Load preview"
+          title={t("verifyLoadPreview")}
+          aria-label={t("verifyLoadPreview")}
           disabled={!address.trim()}
         >
           <Icon name="play" />
@@ -167,8 +245,8 @@ function Preview({ link }: { link?: { url: string } }) {
         <button
           type="button"
           className="side-panel-btn"
-          title="Open in new tab"
-          aria-label="Open in new tab"
+          title={t("verifyOpenInNewTab")}
+          aria-label={t("verifyOpenInNewTab")}
           disabled={!address.trim()}
           onClick={() => void open({ url: address, tab: true })}
         >
@@ -177,28 +255,37 @@ function Preview({ link }: { link?: { url: string } }) {
       </form>
       {replace ? (
         <div className="verification-hint" role="status">
-          Replace {replace.from} across this browser? Only one service can be previewed at a time.{" "}
+          {t("verifyReplacePrompt", { origin: replace.from })}{" "}
           <button className="btn-inline" onClick={() => void open(replace.request, replace.from)}>
-            Replace
+            {t("verifyReplace")}
           </button>
           <button className="btn-inline" onClick={() => setReplace(undefined)}>
-            Cancel
+            {t("cancel")}
           </button>
         </div>
       ) : notice ? (
-        <div className="verification-hint" role="status">
-          {notice}
+        <div
+          className={canOpenInTab ? "verification-hint verification-fallback" : "verification-hint"}
+          role="status"
+        >
+          <span>{notice}</span>
+          {canOpenInTab && (
+            <button
+              type="button"
+              className="btn-inline"
+              onClick={() => void open({ url: address, tab: true })}
+            >
+              <Icon name="external" />
+              {t("verifyOpenInNewTab")}
+            </button>
+          )}
         </div>
       ) : (
-        !frame && (
-          <p className="verification-hint">
-            Enter a local, LAN or Tailscale address reachable from the YAAT host.
-          </p>
-        )
+        !frame && <p className="verification-hint">{t("verifyEnterHint")}</p>
       )}
       {frame && (
         <iframe
-          title="Live preview"
+          title={t("verifyLivePreview")}
           className="verification-frame"
           sandbox="allow-scripts allow-same-origin allow-forms allow-modals allow-downloads"
           referrerPolicy="no-referrer"

@@ -48,7 +48,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await closeLoopback(server);
-  fs.rmSync(base, { recursive: true, force: true });
+  fs.rmSync(base, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
 });
 
 it("returns 401 instead of a login redirect for an unauthenticated raw preview", async () => {

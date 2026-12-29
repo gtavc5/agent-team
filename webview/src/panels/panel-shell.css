@@ -94,10 +94,6 @@
   &:has(> .side-panel[data-companion].maximized) {
     --panel-width: var(--panel-max-width);
   }
-  &:has(.side-panel-resize:active),
-  &:has(.side-panel-resize:active) > .chat-column {
-    transition: none;
-  }
 }
 .sheet-scrim {
   display: none;
@@ -164,9 +160,6 @@
     width: var(--own-width);
     &.maximized {
       width: var(--panel-max-width);
-    }
-    &:has(.side-panel-resize:active) {
-      transition: none;
     }
   }
   .workspace-body > .side-panel[data-companion] {

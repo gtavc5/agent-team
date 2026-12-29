@@ -96,6 +96,7 @@ export type ComposerDraftContext = {
   agents?: AgentInfo[];
   workspaceId: string | null;
   selectedWsId: RefObject<string | null>;
+  textareaRef?: RefObject<HTMLTextAreaElement | null>;
   hasComposer: boolean;
   sealed: boolean;
   usesPi?: (
@@ -287,7 +288,7 @@ function sameDraft(a: ComposerDraft, b: ComposerDraft): boolean {
 }
 
 export class ComposerDraftStore {
-  readonly textareaRef = { current: null as HTMLTextAreaElement | null };
+  readonly textareaRef: { current: HTMLTextAreaElement | null };
 
   private readonly locks = new Map<string, string>();
   private readonly graduated = new Map<string, string>();
@@ -310,6 +311,7 @@ export class ComposerDraftStore {
   private snapshot: ComposerDraftSnapshot;
 
   constructor(private context: ComposerDraftContext) {
+    this.textareaRef = context.textareaRef ?? { current: null };
     this.snapshot = this.readSnapshot();
   }
 
@@ -1132,7 +1134,7 @@ export class ComposerDraftStore {
         routing.targetAgents.length > 1 ? (submitted.rounds ?? 0) : undefined,
         payload.files,
       );
-      if (outcome === "not_sent" || outcome === "rejected") return;
+      if (outcome !== "accepted") return;
       const current = this.drafts.get(wsId);
       // A slow send must not clear a newer or concurrently recovered draft.
       if (current?.revision !== submitted.revision) return;

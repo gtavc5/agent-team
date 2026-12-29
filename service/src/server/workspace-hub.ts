@@ -20,7 +20,6 @@ import {
   MODEL_OPTIONS,
   backendForModel,
   effortLevelsForModel,
-  type Backend,
   type ModelOption,
 } from "../config/presets";
 import type { ProjectHost, ProjectManager } from "../project/manager";
@@ -39,13 +38,17 @@ import type {
   QuoteSource,
   AgentInfo,
 } from "../workspace/types";
-import { originLabel, Workspace, type WorkspaceCallbacks } from "../workspace/workspace";
+import {
+  originLabel,
+  Workspace,
+  type WorkspaceCallbacks,
+  type WorkspaceEvent,
+} from "../workspace/workspace";
 import type { AsideHub } from "./aside-hub";
 import { commandsForLanguage, type GlobalFastControl } from "../workspace/commands";
 import { DEPLOY_RETRY } from "./deploy-control";
 import { piSessionConfig, type ModelCatalog, type ModelDiscoverySnapshot } from "./model-discovery";
 import type { ServerQuotaService } from "./quota-service";
-import type { RateLimitRetryScheduler } from "./retry-scheduler";
 import { scheduleAction } from "../workspace/schedule-store";
 import type { TranscriptWire } from "./transcript-wire";
 import type { WorkspaceRegistry } from "./workspace-registry";
@@ -67,9 +70,9 @@ export interface WorkspaceHubDeps {
   wsHub: WsClientHub;
   quotaService: ServerQuotaService;
   globalFast: GlobalFastControl;
-  retries: RateLimitRetryScheduler;
   projects: () => ProjectManager;
   dispatchAllowed: () => boolean;
+  isClosing: () => boolean;
   isRestored: () => boolean;
   isRecoveryReady: () => boolean;
   observeDeployActivity: () => void;
@@ -86,10 +89,7 @@ export class WorkspaceHub {
 
   isProjectSealed(w: Workspace): boolean {
     const subject = this.deps.registry.sealSubject(w);
-    return (
-      !!subject?.projectLink &&
-      this.deps.projects().get(subject.projectLink.projectId)?.status === "sealed"
-    );
+    return Boolean(w.sealed || subject?.sealed);
   }
 
   // A workspace as the list shows it: no history.
@@ -98,10 +98,13 @@ export class WorkspaceHub {
     if (w.aside) return info;
     info.schedules = this.deps.schedules.list(w.id);
     const projects = this.deps.projects();
-    if (projects.awaitsUser(w)) {
+    const { pendingDecision, needsReview } = projects.attentionState(w);
+    if (pendingDecision || needsReview) {
       info.awaitsUser = true;
       info.awaitsUserPrompt = projects.awaitsUserPrompt(w);
     }
+    if (pendingDecision) info.pendingDecision = true;
+    if (needsReview) info.needsReview = true;
     return info;
   }
 
@@ -121,6 +124,12 @@ export class WorkspaceHub {
         .map((w) => [w.id, Object.fromEntries(this.commandsByAgent.get(w.id) ?? [])]),
     );
     const allWorkspaces = registry.all();
+    const admissions: Array<[string, Record<string, boolean>]> = [];
+    for (const w of registry.roots()) {
+      if (w.isArchived || this.isProjectSealed(w) || registry.isRelocating(w.id)) continue;
+      const receipts = w.getRecentAdmissions();
+      if (receipts) admissions.push([w.id, receipts]);
+    }
     return {
       type: "init",
       quota: this.deps.quotaService.state(),
@@ -134,9 +143,11 @@ export class WorkspaceHub {
       globalCommands: commandsForLanguage(config.user.language),
       globalFast: this.deps.globalFast.current(),
       sessionSearch: true,
+      historyWindow: true,
       commandsByAgent,
       extensionUi: allWorkspaces.flatMap((w) => w.getExtensionUi()),
       pendingDialogs: allWorkspaces.flatMap((w) => w.getPendingDialogs()),
+      admittedRequestIds: Object.fromEntries(admissions),
       config: {
         presets: config.presets,
         user: config.user,
@@ -283,7 +294,7 @@ export class WorkspaceHub {
           family.forEach((w, i) => w.reopenAfterAttachment(next?.[i] ?? w.getState()));
       }
       // A new shell should start in the attached repo. Keep foreground jobs alive.
-      if (lead.cwd !== previousCwd) this.closeTerminal(lead, true);
+      if (lead.cwd !== previousCwd) void this.closeTerminal(lead, true);
       projects.publishAttachment(project, lead);
       for (const w of family)
         this.deps.wsHub.broadcastUI({ type: "workspace_updated", workspace: this.listInfo(w) });
@@ -322,6 +333,7 @@ export class WorkspaceHub {
       workspace.pr = cached.pr;
     }
     workspace.projectLink = projectLink;
+    this.attachEvents(workspace);
     this.deps.registry.add(workspace);
     try {
       this.deps.residency.flush(id);
@@ -342,7 +354,7 @@ export class WorkspaceHub {
       (w) => w.projectLink?.projectId === projectId && w.projectLink.role === "worker",
     );
     this.deps.projects().delete(projectId);
-    for (const worker of workers) this.closeTerminal(worker, false);
+    for (const worker of workers) void this.closeTerminal(worker, false);
   }
 
   // Deleting a project's lead deletes the project; a worker leaves its
@@ -355,8 +367,7 @@ export class WorkspaceHub {
       this.deleteProject(link.projectId);
       return;
     }
-    if (link && this.deps.projects().get(link.projectId)?.status === "sealed")
-      throw new Error("Project is sealed");
+    if (ws.sealed) throw new Error("Project is sealed");
     void this.deps.projects().forget(ws);
     this.removeWorkspace(workspaceId);
   }
@@ -364,22 +375,22 @@ export class WorkspaceHub {
   removeWorkspace(workspaceId: string): void {
     const ws = this.deps.registry.root(workspaceId);
     if (!ws) return;
-    this.closeTerminal(ws, false);
+    const terminalClosed = this.closeTerminal(ws, false);
     this.deps.asideHub?.().deleteChildrenOf(workspaceId);
     this.deps.schedules.invalidate(workspaceId);
     this.deps.projects().recovery.cancel(ws);
-    this.deps.retries.cancelWorkspace(ws);
     void this.deps.cancelPiCompression(workspaceId);
+    // Dialog resolution during disposal must not settle a deleted worker.
+    this.deps.registry.delete(workspaceId);
     void ws.dispose();
     this.deps.residency.cancel(workspaceId);
-    this.deps.registry.delete(workspaceId);
     this.staleLeadToolWorkspaces.delete(workspaceId);
     this.commandsByAgent.delete(workspaceId);
     this.deps.catalog.refresh();
     this.deps.residency.remove(workspaceId);
     // A promoted Chat can now have a repo as cwd. Only its original scratch is ours.
     const { scratchDir } = yaatLayout(this.deps.baseDir);
-    try {
+    const cleanupScratch = () => {
       const scratch = path.join(scratchDir, workspaceId);
       // Project deletion detaches workers, which can still use the Lead's scratch.
       if (existsSync(scratch)) {
@@ -387,8 +398,26 @@ export class WorkspaceHub {
         if (!this.deps.registry.all().some((w) => inside(w.cwd)))
           removePrivateDirectory(scratch, scratchDir);
       }
+    };
+    try {
+      cleanupScratch();
     } catch (error) {
-      console.error("[workspace] scratch cleanup", error);
+      const code = (error as NodeJS.ErrnoException).code;
+      if (
+        process.platform === "win32" &&
+        terminalClosed &&
+        (code === "EPERM" || code === "EBUSY")
+      ) {
+        void terminalClosed.finally(() => {
+          try {
+            cleanupScratch();
+          } catch (retryError) {
+            console.error("[workspace] scratch cleanup", retryError);
+          }
+        });
+      } else {
+        console.error("[workspace] scratch cleanup", error);
+      }
     }
     try {
       this.deps.wsHub.broadcastUI({ type: "workspace_deleted", workspaceId });
@@ -431,6 +460,22 @@ export class WorkspaceHub {
     this.finishAgentAdded(workspace, agent);
   }
 
+  sendBlock(workspaceId: string): { message: string; retryable?: true } | undefined {
+    if (!this.deps.dispatchAllowed()) return { message: DEPLOY_RETRY, retryable: true };
+    const workspace = this.deps.registry.root(workspaceId);
+    if (!workspace) return { message: "Workspace not found" };
+    if (this.isProjectSealed(workspace)) return { message: "Project is sealed" };
+    if (this.deps.registry.isRelocating(workspaceId)) {
+      return { message: "Project attachment in progress", retryable: true };
+    }
+    return undefined;
+  }
+
+  getRequestAdmission(workspaceId: string, requestId: string): boolean | undefined {
+    if (this.sendBlock(workspaceId)) return undefined;
+    return this.deps.registry.root(workspaceId)?.getRequestAdmission(requestId);
+  }
+
   async sendMessage(
     workspaceId: string,
     content: string,
@@ -440,11 +485,11 @@ export class WorkspaceHub {
     onAccepted?: (conversational?: boolean) => void,
     rounds?: DiscussionRounds,
     files?: Array<{ name: string; url: string; path: string }>,
+    requestId?: string,
   ): Promise<void> {
-    const workspace = this.deps.registry.root(workspaceId);
-    if (!workspace) throw new Error("Workspace not found");
-    if (this.deps.registry.isRelocating(workspaceId))
-      throw new Error("Project attachment in progress");
+    const block = this.sendBlock(workspaceId);
+    if (block) throw new Error(block.message);
+    const workspace = this.deps.registry.root(workspaceId)!;
     if (!this.unarchiveWorkspace(workspace)) throw new Error("Workspace could not be loaded");
     const resolvedQuote = quote ? this.hydrateAsideQuote(quote, workspace) : undefined;
     const quoteSource =
@@ -462,6 +507,7 @@ export class WorkspaceHub {
       quoteSource,
       rounds,
       files,
+      requestId,
     );
     this.deps.residency.schedule(workspaceId);
   }
@@ -660,8 +706,8 @@ export class WorkspaceHub {
   // is on disk only, its idle CLI child processes are gone, and the branch
   // scanner skips it. Any interaction that needs the history restores it.
 
-  private closeTerminal(ws: Workspace, idleOnly: boolean): void {
-    void this.deps.hostRegistry
+  private closeTerminal(ws: Workspace, idleOnly: boolean): Promise<void> | undefined {
+    return this.deps.hostRegistry
       .get(ws.hostId)
       ?.terminals?.remove(ws.id, idleOnly)
       .catch((error) => console.error("[workspace] terminal cleanup failed", error));
@@ -671,7 +717,7 @@ export class WorkspaceHub {
     this.deps.asideHub?.().archiveChildrenOf(ws.id);
     this.deps.schedules.invalidate(ws.id);
     const archivedAt = this.deps.residency.archive(ws);
-    this.closeTerminal(ws, true);
+    void this.closeTerminal(ws, true);
     this.deps.wsHub.broadcastUI({ type: "workspace_archived", workspaceId: ws.id, archivedAt });
     this.deps.onWorkspaceArchived?.(ws.id);
   }
@@ -719,14 +765,10 @@ export class WorkspaceHub {
   }
 
   modelDiscoverySnapshot(): ModelDiscoverySnapshot {
-    const liveBackends = new Set<Backend>();
-    for (const workspace of this.deps.registry.all()) {
-      if (workspace.isArchived) continue;
-      for (const { session } of workspace.agents.values()) {
-        const backend = session.getState().config.backend;
-        if (backend === "pi" || backend === "codex") liveBackends.add(backend);
-      }
-    }
+    const liveBackends = this.deps.hostRegistry.getLiveBackends((workspaceId) => {
+      const workspace = workspaceId ? this.deps.registry.any(workspaceId) : undefined;
+      return Boolean(workspace && !workspace.isArchived && !this.isProjectSealed(workspace));
+    });
     return this.deps.catalog.snapshot(this.deps.config(), liveBackends);
   }
 
@@ -857,7 +899,7 @@ export class WorkspaceHub {
       history: this.deps.residency.searchIndex,
       persistWorkspace: (w) => this.deps.residency.schedule(w.id),
       saveWorkspaceNow: (w) => this.deps.residency.flush(w.id),
-      cancelWorkspaceTimers: (w) => this.deps.retries.cancelWorkspace(w),
+      cancelWorkspaceTimers: (w) => w.cancelAllRetries(),
       sealWorkspaceChildren: (w) =>
         this.deps.asideHub?.().sealChildrenOf(w.id) ?? Promise.resolve(),
       onWorkersSettling: (w) => this.deps.cues.flush(w),
@@ -874,11 +916,140 @@ export class WorkspaceHub {
     };
   }
 
+  attachEvents(workspace: Workspace): () => void {
+    return workspace.on((event) => this.handleWorkspaceEvent(event));
+  }
+
+  private backgroundSettled(w: Workspace): void {
+    this.deps.cues.flush(w);
+    if (w.projectLink?.role === "worker" && w.settledForReply) this.deps.projects().workerIdle(w);
+  }
+
+  private handleWorkspaceEvent(event: WorkspaceEvent): void {
+    switch (event.type) {
+      case "agent_busy": {
+        this.deps.wsHub.broadcastUI({
+          type: "agent_busy",
+          workspaceId: event.workspaceId,
+          agentId: event.agentId,
+          streamAt: event.streamAt,
+        });
+        const ws = this.deps.registry.root(event.workspaceId);
+        if (ws) this.deps.projects().showAwaiting(ws, event.clearedFailure);
+        else {
+          const aside = this.deps.registry.aside(event.workspaceId);
+          if (aside) this.touchAsideParent(aside);
+        }
+        return;
+      }
+      case "agent_idle": {
+        this.deps.wsHub.broadcastUI({
+          type: "agent_idle",
+          workspaceId: event.workspaceId,
+          agentId: event.agentId,
+        });
+        const ws = this.deps.registry.any(event.workspaceId);
+        if (!ws) return;
+        if (!ws.aside) {
+          // A finished turn is the moment a PR is likely to have appeared or
+          // moved; refresh it on the next scan instead of waiting a minute.
+          this.deps.git.requestPrRefresh(ws.cwd);
+          this.workspaceTurnIdle(ws);
+        } else {
+          this.touchAsideParent(ws);
+          this.deps.wsHub.broadcastUI({
+            type: "workspace_updated",
+            workspace: this.listInfo(ws),
+          });
+        }
+        const agent = ws.agents.get(event.agentId);
+        const provider =
+          agent &&
+          this.deps.quotaService.providerForModel(
+            agent.session.getState().config.model ?? agent.info.model,
+          );
+        if (provider && this.deps.wsHub.size > 0)
+          this.deps.quotaService.refresh({ force: false, providers: [provider] });
+        return;
+      }
+      case "agent_state": {
+        this.deps.wsHub.broadcastUI({
+          type: "agent_state",
+          workspaceId: event.workspaceId,
+          agentId: event.agentId,
+          state: event.state,
+        });
+        const ws = this.deps.registry.root(event.workspaceId);
+        if (ws) this.deps.projects().showAwaiting(ws);
+        if (ws && event.state === "idle") this.workspaceTurnIdle(ws);
+        return;
+      }
+      case "agent_activity":
+        this.deps.wsHub.broadcastUI({
+          type: "agent_activity",
+          workspaceId: event.workspaceId,
+          agentId: event.agentId,
+          activity: event.activity,
+        });
+        return;
+      case "commands_update":
+        this.agentCommands(event.workspaceId, event.agentId, event.commands);
+        return;
+      case "session_capabilities": {
+        this.deps.catalog.refresh();
+        const w = this.deps.registry.any(event.workspaceId);
+        const agent = w?.agents.get(event.agentId);
+        if (w && agent)
+          this.deps.wsHub.broadcastAgentUpdated(event.workspaceId, w.agentInfo(agent));
+        return;
+      }
+      case "extension_ui":
+        this.deps.wsHub.broadcastUI({ type: "extension_ui", event: event.event });
+        return;
+      case "ui_dialog_request": {
+        this.deps.observeDeployActivity();
+        this.deps.wsHub.broadcastUI({ type: "ui_dialog_request", dialog: event.dialog });
+        const w = this.deps.registry.root(event.dialog.workspaceId);
+        if (w) {
+          this.deps.projects().showAwaiting(w, true);
+          this.deps.cues.waiting(w, event.dialog);
+        }
+        return;
+      }
+      case "ui_dialog_resolved": {
+        this.deps.wsHub.broadcastUI({
+          type: "ui_dialog_resolved",
+          ...event.dialog,
+          reason: event.reason,
+        });
+        // Disposal clears the agent roster after the final shutdown flush.
+        if (this.deps.isClosing()) return;
+        const w = this.deps.registry.root(event.dialog.workspaceId);
+        if (w) {
+          this.deps.projects().showAwaiting(w, true);
+          this.backgroundSettled(w);
+        }
+        return;
+      }
+      case "background_settled":
+        this.backgroundSettled(event.workspace);
+        return;
+      case "lead_terminal":
+        if (event.workspace.aside) return;
+        this.deps
+          .projects()
+          .recovery.terminal(event.workspace, event.agentId, event.reply, event.interrupted);
+        if (event.liveTurn)
+          this.deps.cues.terminal(event.workspace, event.agentId, event.reply, event.interrupted);
+        return;
+      case "lead_stop":
+        if (!event.workspace.aside)
+          this.deps.projects().recovery.stop(event.workspace, event.agentId);
+        return;
+    }
+  }
+
   makeCallbacks(id: string): WorkspaceCallbacks {
-    const backgroundSettled = (w: Workspace) => {
-      this.deps.cues.flush(w);
-      if (w.projectLink?.role === "worker" && w.settledForReply) this.deps.projects().workerIdle(w);
-    };
     const transcriptCallbacks = this.deps.transcript.callbacks((frame) =>
       this.deps.wsHub.broadcastUI(frame),
     );
@@ -898,70 +1069,12 @@ export class WorkspaceHub {
       },
       schedules: this.deps.schedules,
       geminiPools: this.deps.quotaService.geminiPools,
-      onRouteWake: (wsId, agentId, delay) => {
-        if (delay === undefined) this.deps.retries.cancelRetry(wsId, agentId);
-        else this.deps.retries.scheduleRetry(wsId, agentId, delay);
+      takeStartSlot: (delay) => this.deps.projects().takeStartSlot(delay),
+      onWorkerIdle: () => {
+        const ws = this.deps.registry.root(id);
+        if (ws) this.deps.projects().workerIdle(ws);
       },
 
-      onAgentBusy: (wsId, agentId, streamAt, clearedFailure) => {
-        this.deps.wsHub.broadcastUI({
-          type: "agent_busy",
-          workspaceId: wsId,
-          agentId,
-          streamAt,
-        });
-        const ws = this.deps.registry.root(wsId);
-        if (ws) {
-          this.deps.projects().showAwaiting(ws, clearedFailure);
-        } else {
-          const aside = this.deps.registry.aside(wsId);
-          if (aside) this.touchAsideParent(aside);
-        }
-      },
-      onAgentIdle: (wsId, agentId) => {
-        this.deps.wsHub.broadcastUI({
-          type: "agent_idle",
-          workspaceId: wsId,
-          agentId,
-        });
-        const ws = this.deps.registry.any(wsId);
-        if (!ws) return;
-        if (!ws.aside) {
-          // A finished turn is the moment a PR is likely to have appeared or
-          // moved; refresh it on the next scan instead of waiting a minute.
-          this.deps.git.requestPrRefresh(ws.cwd);
-          this.workspaceTurnIdle(ws);
-        } else {
-          this.touchAsideParent(ws);
-          this.deps.wsHub.broadcastUI({
-            type: "workspace_updated",
-            workspace: this.listInfo(ws),
-          });
-        }
-        const agent = ws.agents.get(agentId);
-        const provider =
-          agent &&
-          this.deps.quotaService.providerForModel(
-            agent.session.getState().config.model ?? agent.info.model,
-          );
-        if (provider && this.deps.wsHub.size > 0)
-          this.deps.quotaService.refresh({ force: false, providers: [provider] });
-      },
-      onBackgroundSettled: backgroundSettled,
-      onAgentState: (wsId, agentId, state) => {
-        this.deps.wsHub.broadcastUI({ type: "agent_state", workspaceId: wsId, agentId, state });
-        const ws = this.deps.registry.root(wsId);
-        if (ws) this.deps.projects().showAwaiting(ws);
-        if (ws && state === "idle") this.workspaceTurnIdle(ws);
-      },
-      onLeadTerminal: (w, agentId, reply, interrupted, liveTurn) => {
-        if (w.aside) return;
-        this.deps.projects().recovery.terminal(w, agentId, reply, interrupted);
-        if (liveTurn) this.deps.cues.terminal(w, agentId, reply, interrupted);
-      },
-      onLeadStop: (w, agentId) => {
-        if (!w.aside) this.deps.projects().recovery.stop(w, agentId);
-      },
       prepareManualInput: (w, agentId, pair) =>
         w.aside ? undefined : this.deps.projects().recovery.manual(w, agentId, pair),
       onSaveNow: () => this.deps.residency.flush(id),
@@ -983,31 +1096,6 @@ export class WorkspaceHub {
         const w = this.deps.registry.root(id);
         if (w) this.deps.projects().mirrorReportDelivery(w, reportId, state, meta);
       },
-      onExtensionUi: (event) => this.deps.wsHub.broadcastUI({ type: "extension_ui", event }),
-      onUiDialogRequest: (dialog) => {
-        this.deps.observeDeployActivity();
-        this.deps.wsHub.broadcastUI({ type: "ui_dialog_request", dialog });
-        const w = this.deps.registry.root(id);
-        if (!w) return;
-        this.deps.projects().showAwaiting(w, true);
-        this.deps.cues.waiting(w, dialog);
-      },
-      onUiDialogResolved: (dialog) => {
-        this.deps.wsHub.broadcastUI({ type: "ui_dialog_resolved", ...dialog });
-        const w = this.deps.registry.root(id);
-        if (w) {
-          this.deps.projects().showAwaiting(w, true);
-          backgroundSettled(w);
-        }
-      },
-      onCommandsUpdate: (agentId, commands) => this.agentCommands(id, agentId, commands),
-      onSessionCapabilities: (wsId, agentId) => {
-        this.deps.catalog.refresh();
-        const w = this.deps.registry.any(wsId);
-        const agent = w?.agents.get(agentId);
-        if (w && agent) this.deps.wsHub.broadcastAgentUpdated(wsId, w.agentInfo(agent));
-      },
-      onRateLimit: (wsId, agentId, info) => this.deps.retries.handleRateLimit(wsId, agentId, info),
       onMessageRemoved: (wsId, messageId) => {
         const w = this.deps.registry.any(wsId);
         this.deps.wsHub.broadcastMessageRemoved(wsId, messageId, w?.hasQueuedInput);
@@ -1018,14 +1106,6 @@ export class WorkspaceHub {
       onAgentUpdated: (wsId, agent, transient) => {
         this.deps.wsHub.broadcastAgentUpdated(wsId, agent);
         if (!transient) this.deps.residency.schedule(wsId);
-      },
-      onAgentActivity: (wsId, agentId, activity) => {
-        this.deps.wsHub.broadcastUI({
-          type: "agent_activity",
-          workspaceId: wsId,
-          agentId,
-          activity,
-        });
       },
       modelOptions: () => this.deps.catalog.models,
       piConfig: () => this.piConfig(),

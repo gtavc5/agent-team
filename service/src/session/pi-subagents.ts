@@ -96,12 +96,15 @@ function statusOf(value: unknown) {
 type Card = {
   info: SubAgentInfo;
   since: number;
+  foreground?: { callId: string; run: string; child: string };
   trace?: PiChildTrace;
   label?: string;
   sessionName?: string;
   // True until an authoritative final output arrives (tail snapshots can still be replaced).
   provisional?: boolean;
 };
+
+type ToolOutcome = { isError?: boolean; content?: string };
 
 type CallMode = "ignore" | "launch" | "foreground";
 type Run = {
@@ -347,6 +350,7 @@ export class PiSubagents {
     this.cards.set(taskId, {
       info,
       since,
+      foreground: card?.foreground ?? (!background && callId ? { callId, run, child } : undefined),
       label,
       sessionName,
       provisional,
@@ -380,7 +384,29 @@ export class PiSubagents {
     if (!byChild.size) this.hints.delete(runId);
   }
 
-  tool(callId: string, value: unknown, done: boolean) {
+  private settleCall(callId: string, outcome?: ToolOutcome, seeds?: Map<string, Seed>) {
+    // pi-subagents throws on foreground tool errors (finalizeToolResult), so Pi emits
+    // tool_execution_end with details: {}. Settle any live foreground cards bound to this call.
+    const status: Status = outcome?.isError ? "failed" : "stopped";
+    const output = text(outcome?.content)?.trim();
+    for (const card of this.cards.values()) {
+      const fg = card.foreground;
+      if (fg?.callId !== callId || !isLive(card.info.status) || card.info.cancellable) continue;
+      this.project(
+        fg.run,
+        fg.child,
+        {},
+        status,
+        output,
+        callId,
+        seeds?.get(fg.child) ?? seeds?.get(""),
+      );
+      const settled = this.cards.get(card.info.taskId);
+      if (settled) settled.trace = undefined;
+    }
+  }
+
+  tool(callId: string, value: unknown, done: boolean, outcome?: ToolOutcome) {
     const mode = this.calls.get(callId);
     const seeds = this.seeds.get(callId);
     if (done) {
@@ -390,7 +416,10 @@ export class PiSubagents {
     if (mode === "ignore") return;
 
     const details = row(value);
-    if (details.mode === "management") return;
+    if (details.mode === "management") {
+      if (done) this.settleCall(callId, outcome, seeds);
+      return;
+    }
 
     const run = text(details.runId) ?? text(details.asyncId) ?? callId;
     const asyncDir = text(details.asyncDir);
@@ -498,6 +527,7 @@ export class PiSubagents {
         seeds?.get(child) ?? seeds?.get(""),
       );
     }
+    if (done) this.settleCall(callId, outcome, seeds);
   }
 
   refresh(): Promise<void> {

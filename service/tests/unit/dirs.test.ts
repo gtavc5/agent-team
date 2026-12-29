@@ -16,7 +16,7 @@ beforeAll(() => {
 });
 
 afterAll(() => {
-  fs.rmSync(root, { recursive: true, force: true });
+  fs.rmSync(root, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
 });
 
 describe("completeDirs", () => {

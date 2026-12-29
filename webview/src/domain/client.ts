@@ -16,8 +16,10 @@ import type {
   AsideState,
   ResolvedAsidePersona,
 } from "../../../shared/aside";
+import type { QuestionAnswer, QuestionItem } from "../../../shared/questions";
 import type { UiDialogRequest as WireDialog } from "../../../shared/ui-dialog";
 import type {
+  UiDialogIdentity,
   UserProfile,
   WireAgentInfo,
   WireMessage,
@@ -108,6 +110,7 @@ export type {
   ProjectLink,
   ProjectRole,
   PrState,
+  ReportKind,
   RunState,
   SearchHit,
   SearchScope,
@@ -116,7 +119,13 @@ export type {
   TaskState,
   UserProfile,
 } from "../../../shared/workspace-types";
-export type { UiDialogAnswer, UiDialogMethod } from "../../../shared/ui-dialog";
+export type { QuestionAnswer, QuestionItem } from "../../../shared/questions";
+export type {
+  UiDialogAnswer,
+  UiDialogMethod,
+  UiDialogResolveReason,
+} from "../../../shared/ui-dialog";
+export type { UiDialogIdentity } from "../../../shared/workspace-types";
 
 // One quote-jump contract for composer bars and transcript forward
 // references: `messageId` is the anchor (parent) message used as the
@@ -150,13 +159,17 @@ export const AUTO_RELOAD_TARGET = "agentTeamAutoReloadTarget";
 export interface Workspace extends Omit<WireWorkspaceInfo, "messages"> {
   messages: Message[];
   hasMore?: boolean;
+  // True when showing a detached historical window that does not reach the live tail.
+  hasNewer?: boolean;
   messagesLoaded?: boolean;
   // Connection epoch of the last unpaged history fetch for this workspace:
   // an open aside whose stamp lags the current epoch is stale across a
   // reconnect and must refetch even though cached messages are retained.
   messagesEpoch?: number;
-  // An older page has been requested and not yet arrived.
+  // An older, newer, or anchored history page has been requested and not yet arrived.
   loadingOlder?: boolean;
+  loadingNewer?: boolean;
+  loadingAround?: string;
 }
 
 export type ScheduleAction = "schedule_cancel" | "schedule_send_now" | "schedule_dismiss";
@@ -170,10 +183,23 @@ export const DEFAULT_USER: UserIdentity = { name: "You", avatar: "avatars/header
 
 export interface DialogClientState {
   answeredEpoch?: number;
+  cancelling?: boolean;
   draft?: string;
   rejection?: string;
+  expired?: boolean;
 }
 export type UiDialogRequest = WireDialog & DialogClientState;
+
+export interface ExpiredDialogNotice {
+  key: string;
+  identity: UiDialogIdentity;
+  workspaceId: string;
+  title: string;
+  questions?: QuestionItem[];
+  reason: string;
+  draft?: QuestionAnswer[];
+  textDraft?: string;
+}
 
 export type SendOutcome = "not_sent" | "rejected" | "accepted" | "unknown";
 

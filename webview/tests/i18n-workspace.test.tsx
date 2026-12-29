@@ -5,6 +5,7 @@ import { cleanup, act, fireEvent, render, screen, within } from "@testing-librar
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { resetLocaleForTests, setLocaleOverride, setServerLanguage } from "../src/ui/i18n";
 import { tWorkspace, workspaceMessages } from "../src/ui/i18n/workspace";
+import { paletteMessages, tPalette } from "../src/ui/i18n/palette";
 import type { QuotaRow } from "../../shared/quota";
 import { QuotaPanel } from "../src/sidebar/QuotaPanel";
 import { detailWindowLabel, quotaRowLabels, shortWindowLabel } from "../src/sidebar/quota";
@@ -43,6 +44,15 @@ describe("workspace i18n catalog", () => {
       expect(entry["zh-CN"].trim().length, `${key}.zh-CN`).toBeGreaterThan(0);
       expect(placeholders(entry["zh-CN"]), `${key} placeholders`).toEqual(placeholders(entry.en));
     }
+    for (const [key, entry] of Object.entries(paletteMessages)) {
+      expect(entry.en.trim().length, `palette.${key}.en`).toBeGreaterThan(0);
+      expect(entry["zh-CN"].trim().length, `palette.${key}.zh-CN`).toBeGreaterThan(0);
+      expect(placeholders(entry["zh-CN"]), `palette.${key} placeholders`).toEqual(
+        placeholders(entry.en),
+      );
+    }
+    expect(tPalette("actionChat", undefined, "en")).toBe("New Chat");
+    expect(tPalette("actionChat", undefined, "zh-CN")).toBe("新建聊天");
     expect(tWorkspace("deleteSessionTitle", { name: "demo" }, "en")).toBe("Delete demo?");
     expect(tWorkspace("deleteSessionTitle", { name: "demo" }, "zh-CN")).toBe("删除 demo？");
   });
@@ -415,7 +425,7 @@ describe("Workspace controls localization", () => {
     act(() => {
       resetLocaleForTests();
     });
-    expect(modalScope.getByLabelText("Time remaining").textContent).toMatch(/s remaining$/);
+    expect(modalScope.getByLabelText("Time remaining").textContent).toMatch(/s left$/);
     expect(modalScope.getByRole("button", { name: "Cancel" })).toBeTruthy();
     expect(modalScope.getByRole("status").textContent).toBe(
       "Answer sent; waiting for the session…",

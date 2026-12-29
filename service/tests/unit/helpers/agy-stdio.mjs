@@ -53,6 +53,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   const key = replies[method]?.shift() ?? defaults[method];
   if (!key) throw Error("Unexpected method " + method);
   if (key === "exit") process.exit(1);
+  if (key === "stall") continue;
   if (key === "turn") {
     if (existsSync(file + ".read")) await readFiles();
     send({ ...snap.chunk, params: { ...snap.chunk.params, sessionId: params.sessionId } });

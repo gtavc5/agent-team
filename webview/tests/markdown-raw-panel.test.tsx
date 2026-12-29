@@ -2,9 +2,73 @@ import { fireEvent, render } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { HtmlPreview } from "../src/media/HtmlPreview";
 import { RawTextPanel } from "../src/panels/RawTextPanel";
+import { bindPreview, listenToPreviews } from "../src/media/previewSelection";
 import { buildExcerpt } from "../src/ui/planSource";
 
 afterEach(() => vi.unstubAllGlobals());
+
+it("accepts only bounded actions on the port bound to the expected opaque frame and token", async () => {
+  const { container } = render(
+    <>
+      <iframe />
+      <iframe />
+    </>,
+  );
+  const [target, other] = container.querySelectorAll("iframe");
+  const action = vi.fn();
+  const stop = listenToPreviews({
+    ink: () => ({
+      active: true,
+      picking: true,
+      intent: "ask",
+      editingKey: null,
+      adjustEdge: null,
+      picks: [],
+    }),
+    action,
+  });
+  const unbind = bindPreview(target, "secret", "frame", "Report");
+  const channels: MessageChannel[] = [];
+  function connect(source: HTMLIFrameElement, token: string, origin = "null") {
+    const channel = new MessageChannel();
+    channels.push(channel);
+    window.dispatchEvent(
+      new MessageEvent("message", {
+        source: source.contentWindow,
+        origin,
+        data: { type: "yaat-preview", token },
+        ports: [channel.port1],
+      }),
+    );
+    return channel.port2;
+  }
+  try {
+    const hit = { type: "stroke", start: 1, end: 5, heading: "Title", exact: "Test" };
+    connect(other, "secret");
+    connect(target, "wrong");
+    connect(target, "secret", location.origin);
+    const port = connect(target, "secret");
+    port.postMessage("{");
+    port.postMessage(JSON.stringify({ ...hit, end: 6 }));
+    port.postMessage(JSON.stringify({ ...hit, heading: "x".repeat(241) }));
+    port.postMessage(JSON.stringify({ ...hit, heading: `html-preview/${"a".repeat(43)}/hidden` }));
+    port.postMessage(JSON.stringify({ type: "shortcut", key: "Enter" }));
+    port.postMessage(JSON.stringify({ ...hit, html: "<script>untrusted</script>" }));
+    await vi.waitFor(() =>
+      expect(action).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ id: "frame", label: "Report" }),
+        hit,
+      ),
+    );
+  } finally {
+    stop();
+    unbind();
+    for (const channel of channels) {
+      channel.port1.close();
+      channel.port2.close();
+    }
+  }
+});
 
 it("warns about incomplete snippets, and never transfers script permission to another block", () => {
   const panel = (source: string) => (
@@ -26,14 +90,14 @@ it("warns about incomplete snippets, and never transfers script permission to an
   expect(getByText("Incomplete fence")).toBeTruthy();
   expect(getByText("External resources blocked")).toBeTruthy();
   fireEvent.click(getByText("Run JS"));
-  expect(container.querySelector("iframe")?.getAttribute("sandbox")).toBe("allow-scripts");
+  expect(container.querySelector("iframe")?.srcdoc).toContain("script-src 'unsafe-inline'");
   rerender(panel("<script>2</script>"));
-  expect(container.querySelector("iframe")?.getAttribute("sandbox")).toBe("");
+  expect(container.querySelector("iframe")?.srcdoc).toContain("script-src 'nonce-");
   rerender(panel('<img src="https://example.test/a"><script>1</script>'));
-  expect(container.querySelector("iframe")?.getAttribute("sandbox")).toBe("");
+  expect(container.querySelector("iframe")?.srcdoc).toContain("script-src 'nonce-");
 });
 
-it("uses the file grant URL for the frame and new tab, rotates the snapshot and revokes it on close", async () => {
+it("embeds only the frame and keeps the raw URL for a new tab, rotates the snapshot and revokes it on close", async () => {
   const requests: unknown[] = [];
   const deleted: string[] = [];
   vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
@@ -61,7 +125,9 @@ it("uses the file grant URL for the frame and new tab, rotates the snapshot and 
   );
   const link = () => findByRole("link", { name: "Open preview in a new tab" });
   expect((await link()).getAttribute("href")).toBe("/preview/static");
-  expect(container.querySelector("iframe")?.getAttribute("src")).toBe("/preview/static");
+  expect(container.querySelector("iframe")?.getAttribute("src")).toMatch(
+    /^\/preview\/static\?embed=[a-f0-9]{32}$/,
+  );
   expect(getByText("Some folder assets omitted")).toBeTruthy();
   fireEvent.click(getByText("Run JS"));
   expect(container.querySelector('select[aria-label="Viewport width"]')).not.toBeNull();

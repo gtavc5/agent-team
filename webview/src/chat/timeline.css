@@ -1,11 +1,109 @@
 .step-group {
   container: step-box / inline-size;
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr);
+  grid-template-rows: auto auto;
+  column-gap: 4px;
   margin: 4px 0;
+  min-width: 0;
   border-left: 2px solid var(--border-strong);
-  padding-left: 10px;
   transition: border-left-color var(--motion-fast) var(--ease-out);
-  &.open {
+  &:not(.open) {
+    grid-template-rows: auto;
+  }
+  &:not(.step-group-nested):is(.open, :has(> .chat-fold-body[data-folding])) {
+    border-left-color: transparent;
+  }
+  &.step-group-nested.open {
     border-left-color: var(--accent-soft);
+  }
+}
+.step-group > :is(.trace-header-toggle, .trace-header-placeholder) {
+  grid-column: 1;
+  grid-row: 1;
+  align-self: center;
+  justify-self: center;
+  width: 22px;
+  height: 22px;
+}
+.step-group > .step-header {
+  grid-column: 2;
+  grid-row: 1;
+}
+.step-group > .chat-fold-body {
+  grid-column: 2;
+  grid-row: 2;
+  min-width: 0;
+}
+.step-rail-col {
+  grid-column: 1;
+  grid-row: 2;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  min-height: 0;
+  &::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 50%;
+    width: 2px;
+    transform: translateX(-50%);
+    border-radius: 2px;
+    background: var(--border-strong);
+    pointer-events: none;
+    transition:
+      width var(--motion-fast) var(--ease-out),
+      background-color var(--motion-fast) var(--ease-out);
+  }
+}
+.step-group.open > .step-rail-col::before {
+  background: color-mix(in srgb, var(--accent) 36%, transparent);
+}
+.step-group:not(.open) > .step-rail-col {
+  overflow: clip;
+}
+.step-rail-col:has(.step-rail-skip:hover, .step-rail-skip:focus-visible)::before {
+  width: 2.5px;
+  background: var(--accent);
+}
+.step-rail-skip {
+  position: sticky;
+  top: 10px;
+  z-index: 4;
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent-text);
+  background: var(--overlay-fill);
+  backdrop-filter: var(--overlay-filter);
+  border: 1px solid color-mix(in srgb, var(--accent-text) 28%, var(--border-strong));
+  box-shadow: var(--shadow-small);
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  transition:
+    opacity var(--motion-fast) var(--ease-out),
+    transform var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out),
+    color var(--motion-fast) var(--ease-out);
+  @starting-style {
+    opacity: 0;
+    transform: translateY(-2px) scale(0.92);
+  }
+  &:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+  & .icon {
+    width: 13px;
+    height: 13px;
+    stroke-width: 1.75;
+    flex: none;
   }
 }
 .step-header {
@@ -39,6 +137,14 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  color: var(--text-muted);
+  transition: color var(--motion-fast) var(--ease-out);
+  &:hover {
+    color: var(--text-primary);
+  }
+}
+.step-group:has(> .step-header:hover) > .trace-header-toggle {
+  color: var(--text-primary);
 }
 :is(.trace-header-toggle, .tool-toggle)[aria-expanded="true"] .icon:last-child {
   transform: rotate(90deg);
@@ -47,6 +153,11 @@
   display: flex;
   margin-top: 6px;
   border-top: 1px solid var(--border);
+  border-radius: 0 0 var(--radius-sm) var(--radius-sm);
+  transition: background-color var(--motion-std) var(--ease-out);
+  &.landed {
+    background: var(--accent-soft);
+  }
 }
 .trace-collapse {
   flex: 1;
@@ -144,20 +255,13 @@
 }
 
 @container step-box (max-width: 460px) {
+  .step-group > :is(.trace-header-toggle, .trace-header-placeholder) {
+    align-self: start;
+  }
   .step-header {
     position: relative;
     flex-wrap: wrap;
     row-gap: 2px;
-    padding-left: 16px;
-    & > :is(.events-toggle, .trace-header-placeholder) {
-      position: absolute;
-      left: 0;
-      top: 2px;
-      height: 18px;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-    }
   }
   .step-group:has(> .chat-fold-body[data-folding="slide"]) > .step-header {
     align-content: start;
@@ -764,7 +868,6 @@
 
 @media (max-width: 768px), (max-height: 500px) {
   .step-group {
-    padding-left: 6px;
     margin: 3px 0;
   }
   .event {
@@ -808,6 +911,11 @@
 }
 
 @media (max-width: 768px), (max-height: 500px), (pointer: coarse) {
+  .step-rail-skip::after {
+    content: "";
+    position: absolute;
+    inset: -6px -4px -6px -8px;
+  }
   .trace-collapse {
     min-height: 44px;
     padding: 8px 12px;

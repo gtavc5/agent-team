@@ -15,6 +15,7 @@ export const ICONS = {
   minus: "M3.5 8h9",
   jump: "M4 3v5.5a2 2 0 0 0 2 2h7M10 7.5l3 3-3 3",
   arrowDown: "M8 3v10M4.5 9.5 8 13l3.5-3.5",
+  arrowDownToLine: "M8 2.75v7.5M4.75 7.25 8 10.5l3.25-3.25M4 13h8",
   arrowLeft: "M13 8H3M6.5 4.5 3 8l3.5 3.5",
   mic: "M8 2a2 2 0 0 1 2 2v4a2 2 0 0 1-4 0V4a2 2 0 0 1 2-2zM4.5 7.5a3.5 3.5 0 0 0 7 0M8 11v3M6 14h4",
 

@@ -30,6 +30,8 @@ export type MessageStatus =
 
 export type SystemMessageKind = "context_cleared";
 
+export type ReportKind = "final" | "progress" | "failure";
+
 export interface GitInfo {
   branch: string | null;
   // Modified + untracked entries in the working tree.
@@ -122,8 +124,11 @@ export interface WireMessage {
   events?: StreamEvent[];
   turnId?: string;
   triggerId?: string;
+  clientRequestId?: string;
+  clientRequestConversational?: true;
   localCommand?: boolean;
   systemKind?: SystemMessageKind;
+  reportKind?: ReportKind;
   interrupted?: boolean;
   images?: MessageAttachment[];
   files?: MessageAttachment[];
@@ -178,6 +183,17 @@ export interface AgentBaseInfo {
   backend?: Backend;
 }
 
+export interface AgentTurnProgress {
+  toolCount: number;
+  lastTool?: string;
+  phase?: "thinking" | "tool" | "replying";
+  subagentCount?: number;
+  subagentLabel?: string;
+  backgroundCount?: number;
+  backgroundLabel?: string;
+  preview?: string;
+}
+
 export interface AgentRuntimeFields {
   // Both capability and identity: null unless this specific turn can accept manual steering.
   steerTurnId: string | null;
@@ -187,6 +203,7 @@ export interface AgentRuntimeFields {
   retryPending: boolean;
   state: RunState;
   activity: string | null;
+  turnProgress?: AgentTurnProgress | null;
   compacting?: boolean;
   lastStreamAt?: number;
   retryLabel?: string;
@@ -230,10 +247,13 @@ export interface WireWorkspaceInfo {
   messages: WireMessage[];
   createdAt: number;
   lastMessageAt?: number;
+  lastPreview?: string;
   archivedAt?: number | null;
   projectLink?: ProjectLink;
   awaitsUser?: boolean;
   awaitsUserPrompt?: string;
+  pendingDecision?: boolean;
+  needsReview?: boolean;
   hasPendingQuestions?: boolean;
   hasTerminalFailure?: boolean;
   unread?: number;

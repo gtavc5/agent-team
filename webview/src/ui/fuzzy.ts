@@ -56,7 +56,10 @@ function hanMatch(q: string, field: string) {
   return false;
 }
 
-export function fuzzyScore(query: string, fields: (string | null | undefined)[]): number | null {
+export function fuzzyScore(
+  query: string,
+  fields: readonly (string | null | undefined)[],
+): number | null {
   if (!query.trim()) return 0;
   const tokens = words(query);
   if (!tokens.length) return null;

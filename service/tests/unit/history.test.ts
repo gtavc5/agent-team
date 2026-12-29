@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { zstdDecompressSync } from "node:zlib";
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi, onTestFinished } from "vitest";
 import * as fs from "fs";
 import { DatabaseSync } from "node:sqlite";
 import { childTrace, historyMessage as msg, setupHistory as setup } from "./helpers/history";
@@ -235,10 +235,14 @@ it("keeps unchanged legacy JSON and hashes stable alongside compressed saves", a
   expect(store.load("s")).toEqual([edited, other]);
 });
 
-it("moves an entire session between tiers without changing entry ids, calls or paging", async () => {
+it("demotes entries by age across mixed sessions without changing entry ids, calls or paging", async () => {
+  const day = 86400_000;
+  let now = Date.now();
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+  onTestFinished(() => clock.mockRestore());
+
   const { base, save, history } = setup();
-  const now = Date.now();
-  const old = now - 8 * 86400_000;
+  const t0 = now - 2 * day;
   const output = (id: string, ts: number, marker = "Zebra") =>
     msg(id, "sidebar prose", ts, {
       events: [
@@ -250,10 +254,9 @@ it("moves an entire session between tiers without changing entry ids, calls or p
         },
       ],
     });
-  const inactive = [output("cold", old), output("older", old - 1, "zebra")];
-  const recent = msg("recent", "recent", now);
-  save("a", [...inactive, recent]);
-  save("b", [output("warm", now), output("interleaved", old - 1)]);
+  const olderMsgs = [output("cold", t0), output("older", t0 - 1, "zebra")];
+  save("a", olderMsgs);
+  save("b", [output("warm", now), output("interleaved", t0 - 1)]);
   const q = { terms: ["zebra"], kinds: ["tool_output"], limit: 20 } satisfies SearchQuery;
   const initial = await history.search(q);
   const ids = initial.hits.map((h) => h.entry);
@@ -264,11 +267,21 @@ it("moves an entire session between tiers without changing entry ids, calls or p
   expect(count(fts)).toBe(4);
   const warm = db.prepare("select body from entry_bodies where id = ?").get(ids[0])!;
   expect(zstdDecompressSync(warm.body as Uint8Array).toString()).toBe("before\nZebra ςςς\nafter");
-  save("a", inactive);
+
+  // Advance +2d: t0 entries are now 4d old (tool_output >3d cold; said/tool_call <7d warm),
+  // while "warm" in session b is 2d old (still warm). Appending a recent message to session a
+  // must not keep its 4d-old tool_output warm.
+  now += 2 * day;
+  const recent = msg("recent", "recent", now);
+  save("a", [...olderMsgs, recent]);
   expect(await history.search(q)).toEqual(initial);
-  expect(count(fts)).toBe(2);
-  expect(count("entry_bodies join entries using(id) where session='a'")).toBe(0);
-  expect(count("cold_chunks")).toBe(1);
+  expect(count(fts)).toBe(1);
+  expect(count("cold_chunks")).toBe(2);
+  expect(count("entries where session='b' and chunk_id is null and kind='tool_output'")).toBe(1);
+  expect(count("entries where session='b' and chunk_id is not null and kind='tool_output'")).toBe(
+    1,
+  );
+  expect(count("entries where session='a' and chunk_id is null and kind='tool_call'")).toBe(2);
   expect(count("said_fts('sidebar')")).toBe(4);
   for (const [offset, entry] of ids.entries()) {
     const page = await history.search({ ...q, limit: 1, offset });
@@ -278,8 +291,8 @@ it("moves an entire session between tiers without changing entry ids, calls or p
   }
   const find = async (over: Partial<SearchQuery>) =>
     (await history.search({ ...q, ...over })).hits.map((h) => h.message);
-  expect(await find({ since: old + 1 })).toEqual(["warm"]);
-  const scoped = { until: old + 1, sessions: ["a"], call: "über", tool: "run" };
+  expect(await find({ since: t0 + 1 })).toEqual(["warm"]);
+  const scoped = { until: t0 + 1, sessions: ["a"], call: "über", tool: "run" };
   expect(await find({ ...scoped, terms: ["σσσ", "zebra"], depth: "main" })).toEqual([
     "cold",
     "older",
@@ -297,12 +310,12 @@ it("moves an entire session between tiers without changing entry ids, calls or p
   const sql = historySql(history, "a", "b");
   const grouped = "select kind,count(*) n,sum(lines) l from entries group by kind order by kind";
   expect(await sql(grouped)).toEqual([
-    { kind: "said", n: 4, l: 4 },
+    { kind: "said", n: 5, l: 5 },
     { kind: "tool_call", n: 4, l: 4 },
     { kind: "tool_output", n: 4, l: 12 },
   ]);
   const tools = "select tool,max(ts) t from entries where tool is not null group by tool";
-  expect(await sql(tools)).toEqual([{ tool: "mcp__Run", t: now }]);
+  expect(await sql(tools)).toEqual([{ tool: "mcp__Run", t: t0 + 2 * day }]);
   const matches = "select rowid from entries_fts where entries_fts match 'zebra'";
   const texts = await sql(
     `select text from entries where id in (${matches}) order by ts desc,id desc`,
@@ -312,10 +325,116 @@ it("moves an entire session between tiers without changing entry ids, calls or p
   );
   const json = "select json_extract(body,'$.content') c from messages where id='cold'";
   expect(await sql(json)).toEqual([{ c: "sidebar prose" }]);
-  save("a", [...inactive, recent]);
+
+  // Advance +4d more: t0 entries are now 8d old (all kinds cold), "warm" is 6d old
+  // (tool_output cold, tool_call/said still warm), and adding a fresh message never re-warms cold rows.
+  now += 4 * day;
+  save("a", [...olderMsgs, recent, msg("newest", "newest", now)]);
   expect(await history.search(q)).toEqual(initial);
-  expect(count(fts)).toBe(4);
-  expect(count("cold_chunks")).toBe(0);
+  expect(count(fts)).toBe(0);
+  expect(
+    count("entries where session='a' and message in ('cold','older') and chunk_id is null"),
+  ).toBe(0);
+  expect(
+    count("entries where session='b' and message='warm' and chunk_id is null and kind='tool_call'"),
+  ).toBe(1);
+  expect(count("said_fts('sidebar')")).toBe(4);
+});
+
+it("enforces 3d tool_output vs 7d other warm windows and prunes cold non-said formula_fts aliases", async () => {
+  const day = 86400_000;
+  let now = Date.now();
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+  onTestFinished(() => clock.mockRestore());
+
+  const { base, save, history } = setup();
+  const makeMsg = (id: string, ts: number) =>
+    msg(id, `prose ${id} α → β \\to`, ts, {
+      events: [
+        { kind: "thinking", content: `thought ${id} ∑` },
+        {
+          kind: "tool_use",
+          toolName: "Bash",
+          content: `**Bash** \`calc ${id} ×\``,
+          toolResult: `out ${id} ∇`,
+        },
+      ],
+    });
+  // Single active long-lived session with 1d (all warm), 5d (tool_output cold, others warm),
+  // and 9d (all entries cold; said kept in said_fts + formula_fts).
+  save("lead", [
+    makeMsg("m9", now - 9 * day),
+    makeMsg("m5", now - 5 * day),
+    makeMsg("m1", now - 1 * day),
+  ]);
+  const palette = (query: string) =>
+    sidebarHits(history, query, [{ id: "lead", name: "lead" }], 20, {
+      palette: true,
+      projectScoped: true,
+    }).then((hits) => hits.map((h) => `${h.messageId}:${h.kind}`));
+
+  expect(await palette("\\to")).toEqual(["m1:said", "m5:said", "m9:said"]);
+  expect(await palette("\\nabla")).toEqual(["m1:tool_output"]);
+  expect(await palette("\\sum")).toEqual(["m1:thinking", "m5:thinking"]);
+  expect(await palette("\\times")).toEqual(["m1:tool_call", "m5:tool_call"]);
+
+  // Direct non-palette search still finds cold entries across all ages.
+  expect(
+    (await history.search({ terms: ["out m5"], kinds: ["tool_output"], limit: 5 })).hits.map(
+      (h) => h.message,
+    ),
+  ).toEqual(["m5"]);
+  expect(
+    (await history.search({ terms: ["out m9"], kinds: ["tool_output"], limit: 5 })).hits.map(
+      (h) => h.message,
+    ),
+  ).toEqual(["m9"]);
+
+  using db = new DatabaseSync(historyIndexFile(base), { readOnly: true });
+  const formulaRows = () =>
+    db
+      .prepare(
+        `select e.message, e.kind, e.chunk_id is not null as cold
+         from entries e where e.id in (select rowid from formula_fts('"\\to"')
+           union select rowid from formula_fts('"\\nabla"')
+           union select rowid from formula_fts('"\\sum"')
+           union select rowid from formula_fts('"\\times"'))
+         order by e.message, e.kind`,
+      )
+      .all();
+  expect(formulaRows()).toEqual([
+    { message: "m1", kind: "said", cold: 0 },
+    { message: "m1", kind: "thinking", cold: 0 },
+    { message: "m1", kind: "tool_call", cold: 0 },
+    { message: "m1", kind: "tool_output", cold: 0 },
+    { message: "m5", kind: "said", cold: 0 },
+    { message: "m5", kind: "thinking", cold: 0 },
+    { message: "m5", kind: "tool_call", cold: 0 },
+    { message: "m9", kind: "said", cold: 1 },
+  ]);
+
+  // Advance +3d so balance() demotes m1 tool_output (now 4d) and m5 non-tool_output (now 8d).
+  now += 3 * day;
+  expect(await palette("\\to")).toEqual(["m1:said", "m5:said", "m9:said"]);
+  expect(await palette("\\nabla")).toEqual([]);
+  expect(await palette("\\sum")).toEqual(["m1:thinking"]);
+  expect(await palette("\\times")).toEqual(["m1:tool_call"]);
+  expect(formulaRows()).toEqual([
+    { message: "m1", kind: "said", cold: 0 },
+    { message: "m1", kind: "thinking", cold: 0 },
+    { message: "m1", kind: "tool_call", cold: 0 },
+    { message: "m5", kind: "said", cold: 1 },
+    { message: "m9", kind: "said", cold: 1 },
+  ]);
+  // Palette elsewhere counts must not double-count cold `said` rows matching both formula_fts and literal text.
+  const fallback = await history.search({
+    palette: true,
+    terms: ["\\to"],
+    kinds: ["tool_output"],
+    limit: 5,
+  });
+  expect(fallback.hits).toEqual([]);
+  expect(fallback.elsewhere).toEqual({ said: 3 });
 });
 
 it("preserves SQLite text comparison and UTF-8 boundaries in both tiers", async () => {
@@ -334,4 +453,18 @@ it("preserves SQLite text comparison and UTF-8 boundaries in both tiers", async 
   expect(await sql(`${matches} 'abc OR 123'`)).toEqual([{ n: 4 }]);
   const cold = historySql(history, "cold");
   expect(await cold(`${matches} 'abc'`)).toEqual([{ n: 1 }]);
+});
+
+it("round-trips structured reportKind on saved worker report messages", () => {
+  const { base, save } = setup();
+  const store = historyOf(base);
+  const report = msg("r1", "done on branch", 1, {
+    kind: "user",
+    agentId: null,
+    reportKind: "final",
+    from: { workspaceId: "w", name: "modules", role: "worker" },
+  });
+  save("lead", [report]);
+  store.forget("lead");
+  expect(store.load("lead")).toEqual([report]);
 });

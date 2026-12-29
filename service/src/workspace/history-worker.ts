@@ -1,3 +1,4 @@
+import * as v8 from "node:v8";
 import { parentPort, workerData } from "worker_threads";
 import {
   answer,
@@ -32,7 +33,12 @@ if (parentPort) {
   };
   port.on(
     "message",
-    (msg: { changed: true; sessions?: string[] } | { id: number; req: IndexRequest }) => {
+    (
+      msg:
+        | { changed: true; sessions?: string[] }
+        | { id: number; control: "memory" }
+        | { id: number; req: IndexRequest },
+    ) => {
       if ("changed" in msg) {
         if (msg.sessions?.length) {
           for (const sessionId of msg.sessions) index.markDirty(sessionId);
@@ -40,6 +46,30 @@ if (parentPort) {
           index.markDirty();
         }
         wake();
+        return;
+      }
+      if ("control" in msg) {
+        const mem = process.memoryUsage();
+        const heap = v8.getHeapStatistics();
+        port.postMessage({
+          id: msg.id,
+          result: {
+            memory: {
+              rss: mem.rss,
+              heapTotal: mem.heapTotal,
+              heapUsed: mem.heapUsed,
+              external: mem.external,
+              arrayBuffers: mem.arrayBuffers,
+            },
+            v8: {
+              totalHeapSize: heap.total_heap_size,
+              usedHeapSize: heap.used_heap_size,
+              heapSizeLimit: heap.heap_size_limit,
+              mallocedMemory: heap.malloced_memory,
+              externalMemory: heap.external_memory,
+            },
+          },
+        });
         return;
       }
       try {

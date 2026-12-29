@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, type RefObject } from "react";
-import type { Workspace, AgentInfo, AsideJumpTarget } from "../domain/client";
+import type { Workspace, AgentInfo } from "../domain/client";
 import { useServerSelector, useWorkspaceAsides } from "../state/serverContext";
-import { promoteSelectionLayers } from "../ui/selectionOverlay";
+import type { TranscriptReader } from "../viewport/transcriptReader";
 
 import { type PickItem } from "./multiSelect";
 import type { ComposerDraftStore, ComposerDraftTarget } from "./draftStore";
@@ -10,7 +10,7 @@ import { SelectionBar, AttachedPicksBar } from "./SelectionBar";
 import { VoiceBar, VoiceErrorBanner } from "./VoiceRecorder";
 import { useVoiceRecorder, appendTranscriptToDraft } from "./useVoiceRecorder";
 
-type Activation = { kind: "mic" | "pen" | "box"; ws: string };
+export type Activation = { kind: "mic" | "pen" | "box" | "toggle"; ws: string };
 export default function CaptureTools({
   workspace,
   draftStore,
@@ -22,7 +22,7 @@ export default function CaptureTools({
   annotations,
   note,
   draftTarget,
-  onJumpToAside,
+  onJumpToMark,
   targetAgent,
   hasDraftPicks,
   canSend,
@@ -40,7 +40,7 @@ export default function CaptureTools({
   annotations: PickItem[];
   note: string;
   draftTarget: ComposerDraftTarget;
-  onJumpToAside?: (target: AsideJumpTarget) => void;
+  onJumpToMark?: TranscriptReader["jumpToMark"];
   targetAgent: AgentInfo | null;
   hasDraftPicks: boolean;
   canSend: boolean;
@@ -57,18 +57,17 @@ export default function CaptureTools({
     annotations,
     messagesContainerRef,
     asides,
-    onJumpToAside,
+    onJumpToMark,
   );
   const {
     pickMode,
     activeIntent,
     setActiveIntent,
     boxArmed,
-    setBoxArmed,
     toggleBoxArmed,
     handleCaptureBox,
     editingPick,
-    setEditingKey,
+    edit,
     adjustEdge,
     setAdjustEdge,
     liveExcerpt,
@@ -77,14 +76,14 @@ export default function CaptureTools({
     pickTrayOpen,
     setPickTrayOpen,
     enterPickMode,
-    enterBoxMode,
+    activate,
     exitPickMode,
     handleRecolorPick,
     handleRemoveDraftPick,
     handleMoveDraftPick,
     handleClearDraftPicks,
-    handleExpandPickToBlock,
-    handleExpandPickToWhole,
+    handleExpandPick,
+    handleEditPagePick,
     handleJumpToPick,
   } = picks;
 
@@ -139,16 +138,8 @@ export default function CaptureTools({
     consumed.current = activation;
     if (activation.ws !== key) return;
     if (activation.kind === "mic") voice.start();
-    else if (activation.kind === "box") {
-      if (pickMode) {
-        setBoxArmed(true);
-        promoteSelectionLayers();
-      } else {
-        enterBoxMode();
-      }
-    } else if (pickMode) exitPickMode();
-    else enterPickMode();
-  }, [activation, key, voice, pickMode, setBoxArmed, exitPickMode, enterPickMode, enterBoxMode]);
+    else activate(activation.kind);
+  }, [activation, key, voice, activate]);
   useLayoutEffect(() => {
     setPicking(pickMode);
     setCapturing(!pickMode && (voice.phase !== "idle" || voice.requesting));
@@ -184,10 +175,7 @@ export default function CaptureTools({
           onToggleBox={toggleBoxArmed}
           onCaptureBox={handleCaptureBox}
           editingPick={editingPick}
-          onCancelEdit={() => {
-            setEditingKey(null);
-            setAdjustEdge(null);
-          }}
+          onCancelEdit={() => edit(null)}
           adjustEdge={adjustEdge}
           onSetAdjustEdge={setAdjustEdge}
           liveExcerpt={liveExcerpt}
@@ -198,8 +186,8 @@ export default function CaptureTools({
           onRecolor={handleRecolorPick}
           onRemove={handleRemoveDraftPick}
           onMove={handleMoveDraftPick}
-          onExpandBlock={handleExpandPickToBlock}
-          onExpandWhole={handleExpandPickToWhole}
+          onExpand={handleExpandPick}
+          onEditPagePick={handleEditPagePick}
           onJump={handleJumpToPick}
           onClear={handleClearDraftPicks}
           onExit={exitPickMode}

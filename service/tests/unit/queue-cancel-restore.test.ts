@@ -510,7 +510,10 @@ describe("Agent holds", () => {
     ws.endPause(agent.id);
     // A second pause request while a future retry is already active is ignored.
     expect(ws.scheduleRateLimitPause(agent.id, now + 120_000, now)).toBeNull();
+    ws.scheduleRetry(agent.id, 60_000);
+    expect(ws.pendingRetryCount).toBe(1);
     ws.clearRetry(agent.id);
+    expect(ws.pendingRetryCount).toBe(0);
     expect(ws.getState().agents[0].pausedUntil).toBeUndefined();
   });
 });

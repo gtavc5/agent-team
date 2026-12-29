@@ -1,5 +1,6 @@
 import { isOutstandingSubagentStatus } from "../../../shared/subagent-status";
 import type { Message, Workspace } from "../domain/client";
+import { summarizeLastPreview } from "../../../shared/peek-summary";
 
 export const INACTIVE_TRANSCRIPT_BUDGET = 1024 * 1024;
 
@@ -105,10 +106,13 @@ export function retainInactiveTranscripts(
     const loaded = messages.length > 0 && workspace.messagesLoaded === true;
     retained[index] = {
       ...workspace,
+      lastPreview: workspace.lastPreview ?? summarizeLastPreview(workspace.messages),
       messages,
       messagesLoaded: loaded,
       hasMore: loaded,
+      hasNewer: loaded ? workspace.hasNewer : false,
       loadingOlder: false,
+      loadingNewer: false,
     };
     bytes -= cost;
     if (bytes <= budget) break;

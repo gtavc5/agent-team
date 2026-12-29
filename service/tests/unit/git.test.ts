@@ -1,9 +1,11 @@
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import { execFileSync, execSync } from "child_process";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
+import * as gitMod from "../../src/repo/git";
 import { gitBranch, gitStatus, getPrInfo, parseGitStatus, parsePrJson } from "../../src/repo/git";
+import { GitScanner, type GitTarget } from "../../src/repo/scanner";
 
 let repo: string;
 let plain: string;
@@ -18,8 +20,8 @@ beforeAll(() => {
 });
 
 afterAll(() => {
-  fs.rmSync(repo, { recursive: true, force: true });
-  fs.rmSync(plain, { recursive: true, force: true });
+  fs.rmSync(repo, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+  fs.rmSync(plain, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
 });
 
 describe("gitStatus", () => {
@@ -119,5 +121,60 @@ describe("getPrInfo", () => {
     expect(await getPrInfo(repo, "master")).toBeNull();
     expect(await getPrInfo(repo, "HEAD")).toBeNull();
     expect(await getPrInfo(repo, null)).toBeNull();
+  });
+});
+
+describe("GitScanner", () => {
+  it("detects PR number and base changes and keeps null PR distinct from passing", async () => {
+    const statusSpy = vi.spyOn(gitMod, "gitStatus").mockResolvedValue({
+      branch: "feat/x",
+      dirty: 0,
+      ahead: 0,
+      behind: 0,
+    });
+    const basePr: gitMod.PrInfo = {
+      number: 10,
+      url: "https://example.test/pull/10",
+      title: "Same title",
+      state: "open",
+      draft: false,
+      checks: "success",
+      base: "main",
+    };
+    const prSpy = vi.spyOn(gitMod, "getPrInfo").mockResolvedValueOnce(basePr);
+    try {
+      const target: GitTarget = { cwd: repo, git: null, pr: null };
+      const changes: Array<gitMod.PrInfo | null> = [];
+      const scanner = new GitScanner(
+        () => [target],
+        (t) => changes.push(t.pr),
+      );
+      await scanner.scan();
+      expect(changes).toEqual([basePr]);
+
+      // Changing number alone triggers an update.
+      const renumbered: gitMod.PrInfo = { ...basePr, number: 11 };
+      prSpy.mockResolvedValueOnce(renumbered);
+      scanner.requestPrRefresh(repo);
+      await scanner.scan();
+      expect(changes.at(-1)).toEqual(renumbered);
+
+      // Changing base alone triggers an update.
+      const retargeted: gitMod.PrInfo = { ...renumbered, base: "release" };
+      prSpy.mockResolvedValueOnce(retargeted);
+      scanner.requestPrRefresh(repo);
+      await scanner.scan();
+      expect(changes.at(-1)).toEqual(retargeted);
+
+      // Moving to a branch with no PR clears pr to null (distinct from passing).
+      statusSpy.mockResolvedValue({ branch: "feat/no-pr", dirty: 0, ahead: 0, behind: 0 });
+      prSpy.mockResolvedValueOnce(null);
+      await scanner.scan();
+      expect(target.pr).toBeNull();
+      expect(changes.at(-1)).toBeNull();
+    } finally {
+      statusSpy.mockRestore();
+      prSpy.mockRestore();
+    }
   });
 });

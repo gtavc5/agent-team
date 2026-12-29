@@ -2,20 +2,27 @@ import { agentMentions } from "../../../shared/mentions";
 import { originLabel } from "../workspace/originLabel";
 import { useT } from "../ui/i18n/chat";
 import { memo, useContext, useMemo, useState } from "react";
-import { DEFAULT_USER, type AgentInfo, type Message, type MessageOrigin } from "../domain/client";
+import {
+  DEFAULT_USER,
+  type AgentInfo,
+  type Message,
+  type MessageOrigin,
+  type ReportKind,
+} from "../domain/client";
 import { MediaPlayer } from "../media/MediaPlayer";
 import { playbackKind } from "../media/localMedia";
 import { AttachmentChip } from "../ui/AttachmentChip";
 import { copySelectionAsMarkdown } from "../ui/clipboard";
 import { ImageLightbox, PreviewImage } from "./ImageLightbox";
 import { formatFullDateTime, formatMessageTime } from "../ui/format";
-import { Avatar } from "../workspace/avatar";
+import { agentNameColor } from "../workspace/agents";
+import { AgentAvatar, Avatar } from "../workspace/avatar";
 import { AgentHeading, MessageStatus, ReplyAvatar } from "./AgentMessageHeader";
 import { PendingDeliveryStatus, QueuedBadge } from "./QueuedDelivery";
 import { SessionLinkContext } from "./TimelineBanners";
 import { timelineBlocks } from "./events";
 import { LocalDayContext, parseLocalDayKey } from "./localDay";
-import { MdBlock, StreamingMdBlock, WorkerReportPrefix } from "./markdown";
+import { MdBlock, StreamingMdBlock } from "./markdown";
 import type { RawBlock, RawViewRequest } from "../ui/planSource";
 import { TranscriptChoiceScope } from "./transcriptChoices";
 
@@ -34,6 +41,7 @@ export { BannerItem, SessionLinkContext } from "./TimelineBanners";
 export { SubAgentItem } from "./TimelineCards";
 
 function MessageImages({ images }: { images: NonNullable<Message["images"]> }) {
+  const tr = useT();
   const [active, setActive] = useState<{ name: string; url: string } | null>(null);
   return (
     <div className="msg-images">
@@ -43,7 +51,7 @@ function MessageImages({ images }: { images: NonNullable<Message["images"]> }) {
             key={i}
             type="button"
             className="msg-image-btn"
-            aria-label={img.name ? undefined : "Preview image"}
+            aria-label={img.name ? undefined : tr("previewImage")}
             onClick={() => setActive(img)}
           >
             <PreviewImage chip src={img.url} alt={img.name} />
@@ -87,37 +95,22 @@ export function MessageAttachments({ msg }: { msg: Message }) {
   );
 }
 
-const SETEXT_WORKER_REPORT = /^(Finished|Progress):\r?\n\s*[-=]+\s*(?:\r?\n|$)/;
-
-export function workerReportPrefix(content: string): string | undefined {
-  return /^(Finished|Progress):(?=\r?\n|$)/.exec(content)?.[0];
-}
-
-function splitLiftedWorkerReport(content: string): { prefix: string; body: string } | undefined {
-  const match = /^(Finished|Progress):(?:\r?\n(?:[ \t]*\r?\n)?|$)/.exec(content);
-  if (!match || SETEXT_WORKER_REPORT.test(content)) return undefined;
-  return { prefix: `${match[1]}:`, body: content.slice(match[0].length) };
+function reportKindLabel(
+  kind: ReportKind | undefined,
+  tr: ReturnType<typeof useT>,
+): string | undefined {
+  if (kind === "final") return tr("reportFinished");
+  if (kind === "progress") return tr("reportProgress");
+  return undefined;
 }
 
 export function renderMentionContent(
   content: string,
   agents: AgentInfo[],
-  workerAgent?: AgentInfo,
   onOpenRaw?: (block: RawBlock, opener: HTMLElement) => void,
 ) {
   const match = agentMentions(content, agents)[0];
-  if (match?.start !== 0) {
-    const workerPrefix = workerAgent && workerReportPrefix(content);
-    return (
-      <MdBlock
-        onOpenRaw={onOpenRaw}
-        workerAgent={workerPrefix ? workerAgent : undefined}
-        workerPrefix={workerPrefix}
-      >
-        {content}
-      </MdBlock>
-    );
-  }
+  if (match?.start !== 0) return <MdBlock onOpenRaw={onOpenRaw}>{content}</MdBlock>;
   const rest = content.slice(match.end).trimStart();
   return (
     <>
@@ -154,7 +147,7 @@ export const MessageItem = memo(function MessageItem({
   user = DEFAULT_USER,
   msg,
   agents,
-  workerAgent,
+  reportAuthor,
   compact,
   highlight,
   asideAnchored,
@@ -180,7 +173,7 @@ export const MessageItem = memo(function MessageItem({
 }: {
   msg: Message;
   agents: AgentInfo[];
-  workerAgent?: AgentInfo;
+  reportAuthor?: AgentInfo;
   user?: typeof DEFAULT_USER;
   compact?: boolean;
   highlight?: boolean;
@@ -306,11 +299,7 @@ export const MessageItem = memo(function MessageItem({
         : msg.status === "error"
           ? " message-error"
           : "";
-  const liftedWorkerReport =
-    isUser && !compact && from?.role === "worker" && workerAgent
-      ? splitLiftedWorkerReport(body)
-      : undefined;
-  const displayBody = liftedWorkerReport ? liftedWorkerReport.body : body;
+  const reportLabel = from?.role === "worker" ? reportKindLabel(msg.reportKind, tr) : undefined;
   const liveSince = msg.liveThinkingSince;
   const headerLiveSince = agent?.activity ? undefined : liveSince;
   const liveBlock = headerLiveSince != null ? (msg.liveThinking ?? "") : msg.closingThinking;
@@ -388,8 +377,23 @@ export const MessageItem = memo(function MessageItem({
                 <span className="message-time" title={timeTitle}>
                   {time}
                 </span>
-                {liftedWorkerReport && workerAgent && (
-                  <WorkerReportPrefix agent={workerAgent} prefix={liftedWorkerReport.prefix} />
+                {reportLabel && (
+                  <span className="worker-report-prefix">
+                    {reportAuthor && (
+                      <>
+                        <span className="worker-report-avatar">
+                          <AgentAvatar agent={reportAuthor} size={16} inline />
+                        </span>
+                        <span
+                          className="worker-report-agent"
+                          style={{ color: agentNameColor(reportAuthor.color) }}
+                        >
+                          {reportAuthor.name}
+                        </span>{" "}
+                      </>
+                    )}
+                    {reportLabel}
+                  </span>
                 )}
                 {(queued || (sending && msg.steering)) && (
                   <QueuedBadge
@@ -453,14 +457,9 @@ export const MessageItem = memo(function MessageItem({
             <MessageAttachments msg={msg} />
 
             {isUser
-              ? displayBody && (
+              ? body && (
                   <div className="message-content" onCopy={copySelectionAsMarkdown}>
-                    {renderMentionContent(
-                      displayBody,
-                      agents,
-                      !liftedWorkerReport && from?.role === "worker" ? workerAgent : undefined,
-                      openMessageRaw,
-                    )}
+                    {renderMentionContent(body, agents, openMessageRaw)}
                   </div>
                 )
               : segments.length > 0 && (

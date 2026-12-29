@@ -1,7 +1,9 @@
-import { useState } from "react";
+import { memo, useState } from "react";
 import type { Workspace } from "../domain/client";
 import { formatRelative } from "../ui/format";
-import { fuzzyScore } from "../ui/fuzzy";
+import { sessionFields } from "../workspace/agents";
+import { scoreLocalQuery } from "../ui/localSearch";
+import { parseSearchQuery } from "../../../shared/search-query";
 import { Icon } from "../ui/Icon";
 import { SegmentedControl } from "../ui/SegmentedControl";
 import { AgentAvatar } from "../workspace/avatar";
@@ -16,7 +18,7 @@ export interface ArchiveActions {
 
 const tabs = ["All", "Projects", "Sessions", "Chats"].map((label) => ({ value: label, label }));
 
-export default function ArchiveContents({
+function ArchiveContents({
   groups,
   archived,
   owners,
@@ -25,12 +27,13 @@ export default function ArchiveContents({
 }: ReturnType<typeof groupWorkspaces> & { p: ArchiveActions; now?: number }) {
   const [query, setQuery] = useState("");
   const [tab, setTab] = useState("All");
+  const parsed = parseSearchQuery(query);
   const all = tab === "All";
   const owner = (ws: Workspace) => ws.projectLink && owners.get(ws.projectLink.projectId);
   const projects = groups
     .flatMap((g) => {
       if (g.project.archivedAt == null) return [];
-      const score = fuzzyScore(query, [g.project.name]);
+      const score = scoreLocalQuery(parsed, [g.project.name]);
       return score === null ? [] : [{ g, score, at: g.project.archivedAt }];
     })
     .sort((a, b) => b.score - a.score || b.at - a.at)
@@ -38,12 +41,7 @@ export default function ArchiveContents({
   // groupWorkspaces already supplies newest first, preserved for tied scores.
   const matches = archived
     .flatMap((ws) => {
-      const score = fuzzyScore(query, [
-        ws.name,
-        owner(ws)?.name,
-        ws.git?.branch,
-        ...ws.agents.map((a) => a.name),
-      ]);
+      const score = scoreLocalQuery(parsed, sessionFields(ws, owner(ws)?.name));
       return score === null ? [] : [{ ws, score }];
     })
     .sort((a, b) => b.score - a.score);
@@ -171,3 +169,23 @@ export default function ArchiveContents({
     </div>
   );
 }
+
+// Sidebar rebuilds groups on live message updates. Only archived rows, their
+// owners and the project leads shown here can affect this open shelf.
+export default memo(
+  ArchiveContents,
+  (a, b) =>
+    a.now === b.now &&
+    a.p.onPeek === b.p.onPeek &&
+    a.p.onRestore === b.p.onRestore &&
+    a.p.onRestoreProject === b.p.onRestoreProject &&
+    a.p.onPurgeArchived === b.p.onPurgeArchived &&
+    a.archived.length === b.archived.length &&
+    a.archived.every((ws, i) => ws === b.archived[i]) &&
+    a.groups.length === b.groups.length &&
+    a.groups.every(
+      ({ project, lead }, i) =>
+        project === b.groups[i].project &&
+        (project.archivedAt == null || lead === b.groups[i].lead),
+    ),
+);

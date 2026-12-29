@@ -40,6 +40,12 @@ import { InvalidSubscription } from "../push/transport";
 import type { Auth } from "./auth";
 import type { BrowserBridgeStatus } from "../../../shared/browser-bridge";
 import { formatReport, type RuntimeReport } from "./diagnostics";
+import {
+  DEFAULT_MEMORY_TOP,
+  MAX_MEMORY_TOP,
+  formatMemoryReport,
+  type MemoryDiagnosticsReport,
+} from "./memory-diagnostics";
 import { NotRegularFile, readFileView, resolveFilePath } from "../repo/files";
 import { changes, localChanges, fileDiff, NotARepository } from "../repo/diff";
 import { boardRef, findBySuffix, resolveProjectPath, type ProjectPaths } from "../project/paths";
@@ -115,6 +121,7 @@ interface HttpOptions {
   projectOf?: (projectId: string) => ProjectPaths | undefined;
   notesOf?: (workspaceId: string) => string | undefined;
   diagnostics?: () => RuntimeReport;
+  memoryDiagnostics?: (top?: number) => Promise<MemoryDiagnosticsReport>;
   browserBridge?: {
     status: () => Promise<BrowserBridgeStatus>;
     scriptDownload: () => { file: string; filename: string } | null;
@@ -414,6 +421,27 @@ export class HttpHandler {
           res.setHeader("Content-Type", "text/plain; charset=utf-8");
           res.setHeader("Cache-Control", "no-store");
           res.end(formatReport(report));
+        } else json(res, 200, report);
+        return;
+      }
+
+      if (
+        req.method === "GET" &&
+        pathname === "/api/diagnostics/memory" &&
+        this.options.memoryDiagnostics
+      ) {
+        const rawTop = url.searchParams.get("top");
+        let top = DEFAULT_MEMORY_TOP;
+        if (rawTop !== null) {
+          top = Number(rawTop);
+          if (!/^\d{1,3}$/.test(rawTop) || top < 1 || top > MAX_MEMORY_TOP)
+            return json(res, 400, { error: `top must be an integer from 1 to ${MAX_MEMORY_TOP}` });
+        }
+        const report = await this.options.memoryDiagnostics(top);
+        if (url.searchParams.get("format") === "text") {
+          res.setHeader("Content-Type", "text/plain; charset=utf-8");
+          res.setHeader("Cache-Control", "no-store");
+          res.end(formatMemoryReport(report));
         } else json(res, 200, report);
         return;
       }

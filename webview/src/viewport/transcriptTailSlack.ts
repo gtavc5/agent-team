@@ -19,6 +19,12 @@ export function beginTopFold(host: HTMLElement, collapseBy: number): () => void 
   return readers.get(host)?.begin(collapseBy) ?? noop;
 }
 
+// Local downward skip near the bottom must keep the reader off the tail instead
+// of clamping onto the last pixel and silently re-engaging follow.
+export function reserveTranscriptTailSlack(host: HTMLElement, targetTop: number): boolean {
+  return readers.get(host)?.reserve(targetTop) ?? false;
+}
+
 export function attachTranscriptTailSlack(
   host: HTMLElement,
   content: HTMLElement,
@@ -83,6 +89,13 @@ export function attachTranscriptTailSlack(
         reconcile();
         onPin();
       };
+    },
+    reserve(top: number) {
+      if (top <= 0 || hold?.pending) return false;
+      hold = { top, pending: false };
+      setFloor(top);
+      onPin();
+      return true;
     },
     clear,
     trim,

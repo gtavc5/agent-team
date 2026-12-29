@@ -1,19 +1,18 @@
-import { useEffect, useMemo, useRef, useState, type Ref, type ReactNode } from "react";
+import { useContext, useEffect, useMemo, useRef, useState, type Ref, type ReactNode } from "react";
 import { detectHtmlFeatures } from "../../../shared/html-features";
 import { Icon } from "../ui/Icon";
-import {
-  buildSnippetSrcdoc,
-  sandboxAttrFor,
-  type HtmlPreviewMode,
-  type HtmlViewportPreset,
-} from "./htmlPreviewPolicy";
+import { PanelPenContext } from "../ui/selectionOverlay";
+import { PreviewFrame } from "./PreviewFrame";
+import { type HtmlPreviewMode, type HtmlViewportPreset } from "./htmlPreviewPolicy";
 
 const widths = { responsive: null, mobile: 375, tablet: 768, desktop: 1280 };
 
 type Frame =
   | {
       kind: "url";
+      documentId: string;
       url: string;
+      path: string;
       title: string;
       mode: HtmlPreviewMode;
       onToggleMode: () => void;
@@ -51,10 +50,11 @@ export function HtmlStage({
   const source = frame?.kind === "srcdoc" ? frame.source : undefined;
   const mode = frame?.kind === "url" ? frame.mode : enabled ? "interactive" : "static";
   const running = mode === "interactive";
-  const srcDoc = useMemo(
-    () => (source === undefined ? undefined : buildSnippetSrcdoc(source, mode)),
-    [source, mode],
-  );
+  const setPanelPen = useContext(PanelPenContext);
+  useEffect(() => {
+    setPanelPen?.(true);
+    return () => setPanelPen?.(false);
+  }, [setPanelPen]);
   const features = useMemo(
     () => (source === undefined ? undefined : detectHtmlFeatures(source)),
     [source],
@@ -117,14 +117,14 @@ export function HtmlStage({
             className={`html-preview-frame-shell${width ? " is-sized" : ""}`}
             style={width ? { width: width * scale } : undefined}
           >
-            <iframe
-              key={frame.kind === "url" ? frame.url : mode}
+            <PreviewFrame
               title={frame.title}
-              sandbox={sandboxAttrFor(mode)}
-              referrerPolicy="no-referrer"
-              src={frame.kind === "url" ? frame.url : undefined}
-              srcDoc={srcDoc}
-              className="html-preview-frame"
+              documentId={frame.kind === "url" ? frame.documentId : undefined}
+              label={frame.kind === "url" ? frame.path : frame.title}
+              mode={mode}
+              viewport={viewport}
+              url={frame.kind === "url" ? frame.url : undefined}
+              source={source}
               style={
                 width
                   ? {

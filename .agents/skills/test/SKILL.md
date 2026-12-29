@@ -48,7 +48,7 @@ State the intended scope first. Slow requires individual tags. Bare calls, unkno
 
 ```sh
 npm run test:slow -- voice selection
-npm run test:impact -- --files webview/tests/browser/sidebar.browser.test.tsx
+npm run test:impact -- --files webview/tests/browser/voice-input.browser.test.tsx
 npm run test:impact -- --dry-run --files webview/src/sidebar/Sidebar.tsx
 npm run --silent test:impact -- --json HEAD
 ```
@@ -58,5 +58,6 @@ For impact, use one Git base (default `HEAD`, includes staged, unstaged and untr
 [Selector](../../../scripts/dev/test-impact.mjs) rules:
 
 - Test files take precedence, including tooling tests. Run whole files, including Fast cases. Deleted tests are reported. Linux offline Pi journeys require their CI environment and are never inferred locally.
-- Trace relative imports through sources and helpers. For browser and E2E paths through App, WorkspaceView or Server, domain tags supply black-box coverage. Update tags when moving journeys. Check dynamic boundaries manually.
-- Full mode only reports required tags and reasons. Execution requires listing the tags with `npm run test:slow -- <tags>`. Triggers include four or more source subsystems (workspace + first directory below `src`), server and UI entries, WorkspaceView, global styles and tokens, core WebSocket routing and client state, missing or uncovered sources, and any non-test outside source subsystems (shared, harness, build, lockfiles, test helpers). Root Markdown, docs and agent guides are ignored. Use full Slow for broad changes even if static analysis misses their reach.
+- `ciOnlyFiles` are whole files in both CI inventories, excluded from local Slow and automatic impact fanout. An exact or directly changed test path runs on demand. If that diff also requires full Slow, the explicit CI-only files run and impact still reports the outstanding Slow tags.
+- Trace relative imports through sources and helpers. For browser and E2E paths through App, WorkspaceView or Server, domain tags and shared-shell mappings supply black-box coverage. Update mappings when moving journeys. Check dynamic boundaries manually.
+- Full mode reports required Slow tags and reasons; it never starts the full Slow suite. Execution requires listing the tags with `npm run test:slow -- <tags>`. Triggers include four or more source subsystems (workspace + first directory below `src`), server and UI entries, WorkspaceView, global styles and tokens, core WebSocket routing and client state, missing or uncovered sources, and any non-test outside source subsystems (shared, harness, build, lockfiles, test helpers). Root Markdown, docs and agent guides are ignored. Use full Slow for broad changes even if static analysis misses their reach.

@@ -1,7 +1,8 @@
 import { QuestionForm } from "./QuestionForm";
-import { useEffect, useState } from "react";
 import { useWorkspaceT } from "../ui/i18n/workspace";
 import type { UiDialogAnswer, UiDialogRequest } from "../domain/client";
+import { CopyButton } from "../ui/CopyButton";
+import { formatDialogCountdown, useCountdownNow } from "../ui/useCountdownNow";
 
 import { DialogFrame } from "./DialogFrame";
 
@@ -19,17 +20,16 @@ export function UiDialogModal({
   const tr = useWorkspaceT();
   const value = dialog.draft ?? dialog.prefill ?? "";
   const answered = dialog.answeredEpoch !== undefined;
-  const [now, setNow] = useState(() => Date.now());
+  const now = useCountdownNow(dialog.expiresAt);
+  const countdown = formatDialogCountdown(dialog.expiresAt, now);
+  const expired = Boolean(dialog.expired || countdown.expired);
+  const submitDisabled = answered || expired;
   const respond = (answer: UiDialogAnswer) => {
-    if (!answered) onRespond(dialog, answer);
+    if (answered) return;
+    if (expired && !answer.cancelled) return;
+    onRespond(dialog, answer);
   };
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, []);
 
-  const remainingMs = Math.max(0, dialog.expiresAt - now);
-  const remaining = Math.ceil(remainingMs / 1000);
   const cancel = (
     <button
       type="button"
@@ -50,10 +50,10 @@ export function UiDialogModal({
       }
       titleAside={
         <span
-          className={`ui-dialog-countdown${remainingMs === 0 ? " expired" : ""}`}
+          className={`ui-dialog-countdown${expired ? " expired" : ""}`}
           aria-label={tr("timeRemainingLabel")}
         >
-          {remainingMs > 0 ? tr("secondsRemaining", { seconds: remaining }) : tr("expired")}
+          {expired ? tr("expiredTitle") : countdown.label}
         </span>
       }
       className={`ui-dialog ui-dialog-${dialog.method}`}
@@ -69,6 +69,7 @@ export function UiDialogModal({
         <QuestionForm
           dialog={dialog}
           disabled={answered}
+          expired={expired}
           cancel={cancel}
           stop={onStop}
           submit={(answers) => respond({ answers })}
@@ -83,7 +84,7 @@ export function UiDialogModal({
               type="button"
               className="ui-dialog-option"
               data-dialog-primary={index === 0 ? "" : undefined}
-              disabled={answered}
+              disabled={submitDisabled}
               onClick={() => respond({ value: option })}
             >
               {option}
@@ -99,7 +100,7 @@ export function UiDialogModal({
             type="button"
             className="btn-primary"
             data-dialog-primary
-            disabled={answered}
+            disabled={submitDisabled}
             onClick={() => respond({ confirmed: true })}
           >
             {tr("confirm")}
@@ -122,6 +123,7 @@ export function UiDialogModal({
                 value={value}
                 placeholder={dialog.placeholder}
                 disabled={answered}
+                readOnly={expired}
                 onChange={(event) => onDraftChange(dialog, event.target.value)}
               />
             ) : (
@@ -130,14 +132,23 @@ export function UiDialogModal({
                 value={value}
                 placeholder={dialog.placeholder}
                 disabled={answered}
+                readOnly={expired}
                 rows={8}
                 onChange={(event) => onDraftChange(dialog, event.target.value)}
               />
             )}
           </label>
           <div className="dialog-actions">
+            {expired && value && (
+              <CopyButton
+                className="btn-secondary icon-btn"
+                label={tr("copyDraft")}
+                text={() => value}
+                source={value}
+              />
+            )}
             {cancel}
-            <button type="submit" className="btn-primary" disabled={answered}>
+            <button type="submit" className="btn-primary" disabled={submitDisabled}>
               {tr("submit")}
             </button>
           </div>
@@ -145,9 +156,9 @@ export function UiDialogModal({
       )}
 
       {dialog.method === "select" && <div className="dialog-actions">{cancel}</div>}
-      {(answered || dialog.rejection) && (
+      {(answered || expired || dialog.rejection) && (
         <div className="ui-dialog-sent" role="status">
-          {answered ? tr("answerSentWaiting") : dialog.rejection}
+          {answered ? tr("answerSentWaiting") : (dialog.rejection ?? tr("requestExpired"))}
         </div>
       )}
     </DialogFrame>
