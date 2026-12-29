@@ -1,5 +1,4 @@
 import { spawn } from "node:child_process";
-import { hiddenConsoleOptions } from "../../storage/hidden-console";
 
 export function isRevealableLocalPath(abs: string): boolean {
   return (
@@ -13,7 +12,10 @@ export function isRevealableLocalPath(abs: string): boolean {
 
 /**
  * Reveal and select a local file in Windows File Explorer without allocating a console.
- * `windowsVerbatimArguments` keeps the embedded quotes around the path intact for explorer.exe.
+ * `explorer.exe` is a GUI subsystem binary, so `windowsHide: true` passes `SW_HIDE` in
+ * `STARTUPINFO` and causes Explorer to create an invisible (`IsWindowVisible === false`)
+ * window. `detached: true` with `windowsHide: false` avoids any console while keeping the
+ * Explorer window visible. `windowsVerbatimArguments` preserves the quotes around `abs`.
  */
 export function revealInFileExplorer(abs: string, spawnImpl: typeof spawn = spawn): Promise<void> {
   if (process.platform !== "win32") return Promise.reject(new Error("Reveal requires Windows"));
@@ -23,7 +25,8 @@ export function revealInFileExplorer(abs: string, spawnImpl: typeof spawn = spaw
   return new Promise<void>((resolve, reject) => {
     let settled = false;
     const child = spawnImpl("explorer.exe", [`/select,"${abs}"`], {
-      ...hiddenConsoleOptions,
+      detached: true,
+      windowsHide: false,
       stdio: "ignore",
       windowsVerbatimArguments: true,
     });

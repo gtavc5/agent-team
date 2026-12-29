@@ -105,7 +105,7 @@ it("reveals the resolved absolute path for a local request", async () => {
   expect(spyReveal).toHaveBeenCalledWith(binPath);
 });
 
-it("validates revealable paths and spawns explorer hidden without console allocation", async () => {
+it("validates revealable paths and spawns explorer visibly without windowsHide", async () => {
   expect(isRevealableLocalPath('C:\\a"b.txt')).toBe(false);
   expect(isRevealableLocalPath("\\\\nas\\share\\x")).toBe(false);
   expect(isRevealableLocalPath("C:\\ok\\x.bin")).toBe(true);
@@ -123,8 +123,8 @@ it("validates revealable paths and spawns explorer hidden without console alloca
   expect(call[0]).toBe("explorer.exe");
   expect(call[1]).toEqual(['/select,"C:\\ok folder\\file.bin"']);
   expect(call[2]).toMatchObject({
-    windowsHide: true,
-    detached: process.platform === "win32",
+    windowsHide: false,
+    detached: true,
     stdio: "ignore",
     windowsVerbatimArguments: true,
   });
