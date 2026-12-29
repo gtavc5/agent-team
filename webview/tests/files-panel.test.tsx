@@ -151,11 +151,11 @@ it("VerificationPanel blocks HTTP and public-suffix previews on HTTPS while allo
     minWidth: 320,
     maxWidth: 720,
   } as never;
-  const mount = (pageUrl: string, previewUrl: string) => {
+  const mount = (pageUrl: string, previewUrl: string, shared = false) => {
     vi.stubGlobal("location", new URL(pageUrl));
     vi.stubGlobal(
       "fetch",
-      vi.fn(() => Promise.resolve(Response.json({ url: previewUrl }))),
+      vi.fn(() => Promise.resolve(Response.json({ url: previewUrl, shared }))),
     );
     return render(
       <VerificationPanel
@@ -179,14 +179,41 @@ it("VerificationPanel blocks HTTP and public-suffix previews on HTTPS while allo
   expect(screen.queryByTitle("Live preview")).toBeNull();
   mixed.unmount();
 
-  // Same-site HTTPS subdomain embeds inline.
+  // Other tabs' independent listeners never replace the current inline preview.
+  localStorage.setItem("verification.origin", "http://localhost:3000");
   const sameSite = mount(
     "https://yaat.example.com:9225/",
     "https://preview.example.com:9225/__yaat_open?grant=2",
   );
   const frame = await screen.findByTitle("Live preview");
   expect(frame.getAttribute("src")).toBe("https://preview.example.com:9225/__yaat_open?grant=2");
+  act(() => {
+    window.dispatchEvent(
+      new StorageEvent("storage", {
+        key: "verification.origin",
+        newValue: "http://localhost:5173",
+      }),
+    );
+  });
+  expect(screen.getByTitle("Live preview")).toBe(frame);
   sameSite.unmount();
+
+  const lease = "verification.shared:https://preview.example.com:9225";
+  localStorage.setItem(lease, "http://localhost:3000");
+  const shared = mount(
+    "https://yaat.example.com:9225/",
+    "https://preview.example.com:9225/__yaat_open?grant=4",
+    true,
+  );
+  expect((await screen.findByRole("status")).textContent).toContain(
+    "Replace http://localhost:3000",
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Replace" }));
+  expect(await screen.findByTitle("Live preview")).toBeTruthy();
+  expect(localStorage.getItem(lease)).toBe("http://127.0.0.1:18765");
+  shared.unmount();
+  localStorage.removeItem(lease);
+  localStorage.removeItem("verification.origin");
 
   // Sibling public-suffix domains (e.g. github.io) must not bypass cross-site blocking.
   const pubSuffix = mount(

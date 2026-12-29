@@ -41,12 +41,20 @@ export function validateUsageChannels(channels: readonly string[]): void {
     throw new RangeError("Invalid channel filter");
 }
 
-/** Windows have an exclusive UTC end. Pin `until` to continue a page across midnight. */
+function parseUsageTimestamp(value: string): number {
+  const ms = Number(value);
+  if (!/^\d+$/.test(value) || !Number.isFinite(new Date(ms).getTime()))
+    throw new RangeError("Expected Unix milliseconds within the UTC date range");
+  return ms;
+}
+
+/** Windows use [since, until). A preset can pin its exclusive end with `until`. */
 export function parseUsageRequest(params: URLSearchParams, now = Date.now()): UsageRequest {
   const allowed = new Set([
     "range",
     "granularity",
     "refresh",
+    "since",
     "until",
     "source",
     "channel",
@@ -63,28 +71,40 @@ export function parseUsageRequest(params: URLSearchParams, now = Date.now()): Us
       throw new RangeError("Invalid usage filter");
   }
 
+  const start = params.get("since");
+  const end = params.get("until");
   const range = params.get("range") ?? "30d";
   const source = params.get("source");
   if (!["24h", "7d", "30d", "90d"].includes(range)) throw new RangeError("Invalid usage range");
-  const granularity = params.get("granularity") ?? (range === "24h" ? "hour" : "day");
+  let since: number, until: number;
+  let defaultHourly: boolean;
+  if (start !== null) {
+    if (params.has("range") || end === null)
+      throw new RangeError("Custom usage windows require since and until without a preset");
+    since = parseUsageTimestamp(start);
+    until = parseUsageTimestamp(end);
+    if (since >= until) throw new RangeError("Invalid usage window");
+    defaultHourly = until - since <= 7 * DAY;
+  } else {
+    defaultHourly = range === "24h";
+    // Include the current partial bucket in unpinned preset windows.
+    const boundary = params.get("granularity") === "hour" || defaultHourly ? DAY / 24 : DAY;
+    until = end === null ? (Math.floor(now / boundary) + 1) * boundary : Number(end);
+    if (end !== null && (!/^\d{1,13}$/.test(end) || until <= 0))
+      throw new RangeError("Expected an exclusive Unix millisecond end");
+    since = until - (range === "24h" ? DAY : parseInt(range, 10) * DAY);
+  }
+  const granularity = params.get("granularity") ?? (defaultHourly ? "hour" : "day");
   if (granularity !== "hour" && granularity !== "day") throw new RangeError("Invalid bucket size");
-  if (granularity === "hour" && range !== "24h" && range !== "7d")
+  if (granularity === "hour" && until - since > 7 * DAY)
     throw new RangeError("Hourly range too long");
   if (params.has("refresh") && params.get("refresh") !== "1")
     throw new RangeError("Invalid refresh");
   if (source !== null && source !== "pi" && source !== "acp" && source !== "codex")
     throw new RangeError("Invalid backend source");
 
-  // Snap unpinned queries up to the next UTC hour/day boundary so the current partial bucket
-  // is included inside `[since, until)`.
-  const end = params.get("until");
-  const boundary = granularity === "hour" || range === "24h" ? DAY / 24 : DAY;
-  const until = end === null ? (Math.floor(now / boundary) + 1) * boundary : Number(end);
-  if (end !== null && (!/^\d{1,13}$/.test(end) || until <= 0))
-    throw new RangeError("Expected an exclusive Unix millisecond end");
-
   const filters: UsageFilters = {
-    since: until - (range === "24h" ? DAY : parseInt(range, 10) * DAY),
+    since,
     granularity,
     until,
     ...(source && { source }),

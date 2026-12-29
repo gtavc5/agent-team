@@ -14,11 +14,7 @@ import {
   parseSearchQuery,
   scoreFileClauses,
 } from "../../../shared/search-query";
-import {
-  MAX_SEARCH_OFFSET,
-  SEARCH_FILES_PAGE_SIZE,
-  SEARCH_PAGE_SIZE,
-} from "../../../shared/ws-protocol";
+import { SEARCH_FILES_PAGE_SIZE, SEARCH_PAGE_SIZE } from "../../../shared/ws-protocol";
 import {
   reviewTagLabel,
   type AgentInfo,
@@ -462,7 +458,7 @@ export default function CommandPalette({
     }
   }
   const currentOffset = results.offset ?? 0;
-  const pageSize = wantFiles ? SEARCH_FILES_PAGE_SIZE : SEARCH_PAGE_SIZE;
+  const nextOffset = currentOffset + (wantFiles ? SEARCH_FILES_PAGE_SIZE : SEARCH_PAGE_SIZE);
   const loadingMore =
     loadingMoreOffset !== null && !waiting && currentOffset < loadingMoreOffset && connected;
   const legacyCapped =
@@ -473,10 +469,7 @@ export default function CommandPalette({
     !wantFiles &&
     results.hits.filter((h) => (h.kind ?? "said") === "said").length >= SEARCH_PAGE_SIZE;
   const hasMoreResults =
-    request !== null &&
-    !waiting &&
-    results.more === true &&
-    currentOffset + pageSize <= MAX_SEARCH_OFFSET;
+    request !== null && !waiting && results.more === true && Number.isSafeInteger(nextOffset);
   const resultCount = rows.length;
   if (hasMoreResults) {
     rows.push({ group: "More", key: "__load_more__", loadMore: true });
@@ -619,11 +612,10 @@ export default function CommandPalette({
       return;
     }
     if ("loadMore" in row) {
-      if (loadingMore || request === null || !connected) return;
-      const nextOffset = currentOffset + pageSize;
-      if (nextOffset > MAX_SEARCH_OFFSET) return;
-      setLoadingMoreOffset(nextOffset);
-      client.searchServer(request, within, wantFiles, activeProjectId, nextOffset);
+      if (loadingMore || !hasMoreResults || request === null || !connected || !snapshotReady)
+        return;
+      if (client.searchServer(request, within, wantFiles, activeProjectId, nextOffset))
+        setLoadingMoreOffset(nextOffset);
       return;
     }
     onClose();

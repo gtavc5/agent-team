@@ -9,6 +9,14 @@ import {
   readPointer,
   runDeploy,
 } from "../../../scripts/ops/deploy.ts";
+import {
+  assertRegisteredTarget,
+  plistPath,
+  renderLinuxUnit,
+  renderPlist,
+  restartService,
+  serviceEnv,
+} from "../../../scripts/ops/unit.ts";
 import { seedFile } from "./helpers/fs-test";
 import { testDirectory } from "./helpers/temp-directory";
 
@@ -131,6 +139,135 @@ it.skipIf(process.platform === "win32")(
     ]);
     expect(control.sealed).toBe(false);
     expect(readPointer(root, "current")).toBe(releaseId);
+  },
+);
+
+it.skipIf(process.platform === "win32").each([
+  { mode: "force", linked: false },
+  { mode: "deferred", linked: true },
+] as const)(
+  "$mode preserves an owner-customized registration (linked: $linked)",
+  async ({ mode, linked }) => {
+    const { root, repo } = releases();
+    const calls = path.join(repo, "manager-calls");
+    const manager = path.join(repo, "manager");
+    const unit = { ...testUnit(repo), systemctl: manager, launchctl: manager };
+    seedFile(
+      manager,
+      `#!/bin/sh
+printf '%s\\n' "$*" >> "\${0%/*}/manager-calls"
+case "$1" in
+  bootout) touch "\${0%/*}/unloaded";;
+  print) [ ! -f "\${0%/*}/unloaded" ];;
+esac
+`,
+    );
+    fs.chmodSync(manager, 0o700);
+    const isMac = unit.os === "Darwin";
+    const file = isMac ? plistPath(unit) : path.join(repo, `${unit.label}.service`);
+    const installed = linked ? path.join(repo, "owner-registration") : file;
+    const ownerUnit = { ...unit, host: "0.0.0.0" };
+    const contents = isMac
+      ? renderPlist(
+          unit.label,
+          ["/bin/bash", path.join(repo, "scripts/start-server.sh")],
+          { ...serviceEnv(ownerUnit), OWNER_SETTING: "keep" },
+          "<key>ProcessType</key><string>Background</string>\n<key>ThrottleInterval</key><integer>19</integer>",
+        )
+      : renderLinuxUnit(ownerUnit).replace(
+          "RestartSec=3",
+          "# Owner-tuned restart policy\nRestartSec=19\nEnvironment=OWNER_SETTING=keep",
+        );
+    seedFile(installed, contents);
+    if (linked) fs.symlinkSync(path.basename(installed), file);
+    const releaseId = "gen-current";
+    await seedRelease(path.join(root, releaseId));
+    fs.symlinkSync(releaseId, path.join(root, "current"));
+    const control = new DeployControl(
+      {
+        installedRepoDir: repo,
+        releaseId,
+        baseDir: unit.instance.root,
+        label: unit.label,
+        port: Number(unit.port),
+      },
+      () => ({}),
+      () => Promise.resolve(),
+      () => {},
+    );
+    onTestFinished(() => control.close());
+    await control.listen();
+
+    const result = await runDeploy(
+      unit,
+      { id: "next", mode, quiet: true },
+      {
+        stage: seedRelease,
+        restart: () => restartService(unit, process.env, undefined, true),
+        verifyRegistration: () => assertRegisteredTarget(unit),
+        verifyRelease: () => Promise.resolve(),
+        listProcesses: () => Promise.resolve(""),
+      },
+    );
+
+    expect(result.phase).toBe("succeeded");
+    expect(readPointer(root, "current")).toBe("gen-next");
+    expect(fs.readFileSync(installed, "utf8")).toBe(contents);
+    if (linked) expect(fs.readlinkSync(file)).toBe(path.basename(installed));
+    const job = `gui/${unit.uid}/${unit.label}`;
+    expect(fs.readFileSync(calls, "utf8")).toBe(
+      isMac ? `print ${job}\nkickstart -k ${job}\n` : `--user restart ${unit.label}.service\n`,
+    );
+  },
+);
+
+it.skipIf(process.platform === "win32")(
+  "rejects mismatched systemd targets even when old identity strings remain",
+  () => {
+    const { repo } = releases();
+    const unit = { ...testUnit(repo), os: "Linux" as const };
+    const file = path.join(repo, `${unit.label}.service`);
+    const contents = renderLinuxUnit(unit);
+    for (const directive of [
+      'Environment="YAAT_SERVICE_LABEL=someone-else"',
+      'Environment="AGENT_TEAM_BASE_DIR=/wrong-instance"',
+      'Environment="AGENT_TEAM_PORT=20000"',
+      "ExecStart=\nExecStart=/wrong-checkout/scripts/start-server.sh",
+    ]) {
+      seedFile(file, contents.replace("[Install]", `${directive}\n\n[Install]`));
+      expect(() => assertRegisteredTarget(unit)).toThrow(
+        "does not match this checkout and instance",
+      );
+    }
+    seedFile(
+      file,
+      contents.replace(
+        `Environment="AGENT_TEAM_PORT=${unit.port}"`,
+        `# Environment="AGENT_TEAM_PORT=${unit.port}"`,
+      ),
+    );
+    expect(() => assertRegisteredTarget(unit)).toThrow("does not match this checkout and instance");
+    fs.unlinkSync(file);
+    fs.symlinkSync(repo, file);
+    expect(() => assertRegisteredTarget(unit)).toThrow("Expected a regular service file");
+  },
+);
+
+it.skipIf(process.platform !== "darwin")(
+  "rejects a launchd Program overriding the registered launcher",
+  () => {
+    const { repo } = releases();
+    const unit = testUnit(repo);
+    seedFile(
+      plistPath(unit),
+      renderPlist(
+        unit.label,
+        ["/bin/bash", path.join(repo, "scripts/start-server.sh")],
+        serviceEnv(unit),
+        "<key>Program</key><string>/wrong-checkout/scripts/start-server.sh</string>",
+      ),
+    );
+    expect(() => assertRegisteredTarget(unit)).toThrow("does not match this checkout and instance");
   },
 );
 

@@ -1,7 +1,7 @@
 import { readdir } from "node:fs/promises";
 import { setImmediate } from "node:timers/promises";
 import { excludesMatch, parseSearchQuery, scoreFileClauses } from "../../../shared/search-query";
-import { SEARCH_FILES_PAGE_SIZE } from "../../../shared/ws-protocol";
+import { SEARCH_FILES_PAGE_SIZE, SEARCH_NOTES_PAGE_SIZE } from "../../../shared/ws-protocol";
 import type { SearchHit, SearchScope } from "../../../shared/workspace-types";
 import type { Project } from "../project/store";
 import type { ProjectManager } from "../project/manager";
@@ -39,15 +39,14 @@ function destination(p: SearchProject) {
     : null;
 }
 
-const NOTE_LIMIT = 20;
-
 export async function noteHits(
   manager: ProjectManager,
   { projects, query }: ProjectSearch,
   signal: AbortSignal,
-): Promise<SearchHit[]> {
+  offset = 0,
+): Promise<SearchHitsPage> {
   const parsed = parseSearchQuery(formulaText(query));
-  if (parsed.authors.length || !parsed.clauses.length) return [];
+  if (parsed.authors.length || !parsed.clauses.length) return { hits: [], more: false };
   const hits: SearchHit[] = [];
   for (const p of projects) {
     if (signal.aborted) break;
@@ -55,12 +54,12 @@ export async function noteHits(
     const dir = manager.paths(p.id)?.notesDir;
     if (!common || !dir) continue;
     let scanned = 0;
-    for (const name of await readdir(dir).catch(() => [])) {
+    for (const name of (await readdir(dir).catch(() => [])).sort()) {
       if (!name.endsWith(".md")) continue;
       // readNote is synchronous. Yield between batches for superseding socket requests.
       if (scanned > 0 && scanned % 8 === 0) await setImmediate();
       scanned++;
-      if (signal.aborted) return hits;
+      if (signal.aborted) return { hits, more: false };
       let note;
       try {
         note = readNote(dir, name.slice(0, -3));
@@ -73,6 +72,11 @@ export async function noteHits(
         clause.every((t) => lower.includes(t.toLowerCase())),
       );
       if (matchedClause && !excludesMatch(lower, parsed.excludes)) {
+        if (offset > 0) {
+          offset--;
+          continue;
+        }
+        if (hits.length === SEARCH_NOTES_PAGE_SIZE) return { hits, more: true };
         const at = originalPosition(text, lower.indexOf(matchedClause[0].toLowerCase()));
         hits.push({
           ...common,
@@ -80,11 +84,10 @@ export async function noteHits(
           targetId: note.slug,
           snippet: text.slice(Math.max(0, at - 60), at + 140),
         });
-        if (hits.length >= NOTE_LIMIT) return hits;
       }
     }
   }
-  return hits;
+  return { hits, more: false };
 }
 
 export async function repoHitsPage(
@@ -109,7 +112,7 @@ export async function repoHitsPage(
     if (!key || roots.has(key) || signal.aborted) return;
     roots.add(key);
     // Rank bounded per-project hits globally before slicing the page.
-    const repoLimit = Math.min(200, offset + SEARCH_FILES_PAGE_SIZE + 1);
+    const repoLimit = offset + SEARCH_FILES_PAGE_SIZE + 1;
     for (const hit of await repoHits(p.root, parsed, signal, repoLimit)) {
       (hit.kind === "file" ? files : code).push({ ...common, ...hit });
     }
@@ -137,12 +140,11 @@ export async function repoHitsPage(
       (a.path ?? "").localeCompare(b.path ?? "") ||
       (a.projectId ?? "").localeCompare(b.projectId ?? ""),
   );
+  // Keep each repository's native path/line order. Re-sorting its growing
+  // prefix with localeCompare would move hits across already delivered pages.
   code.sort(
     (a, b) =>
-      projectBoost(b) - projectBoost(a) ||
-      (a.projectId ?? "").localeCompare(b.projectId ?? "") ||
-      (a.path ?? "").localeCompare(b.path ?? "") ||
-      (a.line ?? 0) - (b.line ?? 0),
+      projectBoost(b) - projectBoost(a) || (a.projectId ?? "").localeCompare(b.projectId ?? ""),
   );
   const pageFiles = files.slice(offset, offset + SEARCH_FILES_PAGE_SIZE);
   const pageCode = code.slice(offset, offset + SEARCH_FILES_PAGE_SIZE);

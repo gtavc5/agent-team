@@ -494,7 +494,7 @@ describe("a real server saving histories", () => {
     expect(mitFiles).toHaveLength(20);
     expect(mitFiles[0]).toMatchObject({ projectId: "active", path: "MIT-LICENSE.md" });
 
-    // OR evaluates all clauses; code -exclude runs on full lines before 4-hit cap; from: suppresses repo hits.
+    // OR evaluates all clauses; code -exclude runs on full lines; from: suppresses repo hits.
     expect((await run("nonexistent OR MIT-LICENSE")).some((h) => h.path === "MIT-LICENSE.md")).toBe(
       true,
     );
@@ -520,7 +520,35 @@ describe("a real server saving histories", () => {
     expect(fwd.hits.map(key)).toEqual(rev.hits.map(key));
   });
 
-  it("supersedes pending note and repository searches without a clearing request", async () => {
+  it("returns file and code matches past the 200th result of one repository", async () => {
+    const { root } = seed([]);
+    execFileSync("git", ["init", "-q"], { cwd: root });
+    const filenames = Array.from({ length: 221 }, (_, i) => `needle-${100 + i}.txt`);
+    for (const name of filenames) fs.writeFileSync(path.join(root, name), "");
+    fs.writeFileSync(
+      path.join(root, "code.txt"),
+      "needle" +
+        "x".repeat(1_100_000) +
+        "\n" +
+        "needle\n".repeat(220) +
+        "x".repeat(450) +
+        " needle\n",
+    );
+    const projects = [{ id: "repo", name: "Repo", root, leadWorkspaceId: "ws", createdAt: 1 }];
+    for (const offset of [180, 200, 220, 240]) {
+      const page = await repoHitsPage({ projects, query: "needle" }, new AbortController().signal, {
+        offset,
+      });
+      const expected = filenames.slice(offset, offset + 20);
+      expect(page.more, `offset ${offset}`).toBe(offset + 20 < filenames.length);
+      expect(page.hits.filter((h) => h.kind === "file").map((h) => h.path)).toEqual(expected);
+      expect(page.hits.filter((h) => h.kind === "code").map((h) => [h.path, h.line])).toEqual(
+        expected.map((_, i) => ["code.txt", offset + i + 2]),
+      );
+    }
+  });
+
+  it("supersedes pending searches and continues note-only results past the first page", async () => {
     const lead = ws("ws-lead", []);
     const fixture = seed([lead]);
     const store = new ProjectStore(fixture.base);
@@ -555,9 +583,28 @@ describe("a real server saving histories", () => {
     search("modules.txt", true);
     const query = "@“Core Library” “design module”。";
     search(query);
-    await vi.waitFor(() =>
-      expect(responses).toMatchObject([{ query, hits: Array(20).fill({ kind: "note" }) }]),
+    await vi.waitFor(() => expect(responses).toHaveLength(1));
+    expect(responses).toMatchObject([
+      { query, hits: Array(20).fill({ kind: "note" }), more: true },
+    ]);
+    running.send({ type: "search", query, palette: true, offset: 50 });
+    const second = await running.next("search_results");
+    expect(second).toMatchObject({
+      query,
+      offset: 50,
+      hits: Array(4).fill({ kind: "note" }),
+      more: false,
+    });
+    const slugs = (hits: unknown) => (hits as { targetId: string }[]).map((h) => h.targetId);
+    expect([...slugs((responses[0] as Frame).hits), ...slugs(second.hits)].sort()).toEqual(
+      Array.from({ length: 24 }, (_, i) => `note-${i}`).sort(),
     );
+    running.send({ type: "search", query, palette: true, offset: 50_050 });
+    expect(await running.next("search_results")).toMatchObject({
+      offset: 50_050,
+      hits: [],
+      more: false,
+    });
   });
 
   it("supports Google AND, -exclude, from:author, and multi-term snippets in palette search", async () => {
@@ -605,15 +652,25 @@ describe("a real server saving histories", () => {
     ]);
   });
 
-  it("paginates palette search with more flag and offset without duplicates", async () => {
+  it("offers palette continuation only once history and notes have both contributed", async () => {
     const msgs = Array.from({ length: 65 }, (_, i) =>
       msg(`m-${i}`, `包含高频字的消息 的 编号 ${i}`, 1000 + i),
     );
-    await using server = await start(seed([ws("ws-page", msgs, 5)]));
+    const room = ws("ws-page", msgs, 5);
+    const fixture = seed([room]);
+    const store = new ProjectStore(fixture.base);
+    const project = store.create("Core Library", fixture.root);
+    store.save({ ...project, lead: { hostId: "local", workspaceId: room.state.id } });
+    fs.writeFileSync(path.join(store.notesDir(project.id), "design.md"), "项目的设计");
+    await using server = await start(fixture);
 
     server.send({ type: "search", query: "的", palette: true });
+    const preview = await server.next("search_results");
+    expect(preview.hits).toHaveLength(50);
+    expect(preview.more).toBeUndefined();
     const page1 = await server.next("search_results");
-    expect((page1.hits as unknown[]).length).toBe(50);
+    expect(page1.hits).toHaveLength(51);
+    expect((page1.hits as unknown[]).at(-1)).toMatchObject({ kind: "note", targetId: "design" });
     expect(page1.more).toBe(true);
     expect(page1.offset).toBeUndefined();
 

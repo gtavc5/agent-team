@@ -54,7 +54,8 @@
 # [preview] — Local/LAN verification in the side panel (restart required)
 # Listens on the UI's bind address on first use. For an HTTPS UI, put this
 # port behind a separate HTTPS origin that preserves Host (e.g. Tailscale Serve).
-# One active target per browser; targets share preview-origin storage.
+# Without preview_origin, the first app uses this port and additional apps
+# use ephemeral ports. A fixed preview_origin shares one app per browser.
 # [preview]
 # port = 9224
 # preview_origin = "https://host.example:9443"

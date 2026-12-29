@@ -762,7 +762,8 @@ function parseAsideAdvisorSpec(raw: unknown): AsideAdvisorSpec | null {
 
 export const SEARCH_PAGE_SIZE = 50;
 export const SEARCH_FILES_PAGE_SIZE = 20;
-export const MAX_SEARCH_OFFSET = 50_000;
+export const SEARCH_NOTES_PAGE_SIZE = 20;
+const MAX_SIDEBAR_SEARCH_OFFSET = 50_000;
 
 export function parseClientWsMessage(raw: Record<string, unknown>): ParseClientWsResult {
   const type = raw.type;
@@ -1042,9 +1043,9 @@ export function parseClientWsMessage(raw: Record<string, unknown>): ParseClientW
       if (
         rawOffset !== undefined &&
         (typeof rawOffset !== "number" ||
-          !Number.isInteger(rawOffset) ||
+          !Number.isSafeInteger(rawOffset) ||
           rawOffset < 0 ||
-          rawOffset > MAX_SEARCH_OFFSET)
+          (raw.palette !== true && rawOffset > MAX_SIDEBAR_SEARCH_OFFSET))
       )
         return { ok: false, error: "Invalid search offset" };
       return {

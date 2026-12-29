@@ -61,8 +61,6 @@ export interface DeployState {
   error?: string;
   logFile?: string;
   errorDetail?: string;
-  unitDrift?: boolean;
-  hint?: string;
   updatedAt: string;
 }
 
@@ -641,7 +639,6 @@ export async function runDeploy(
     const logFile =
       opts.mode === "rollback" ? undefined : prepareLog(unit, id, opts.mode !== "deferred");
     let tail = "";
-    let registration: Unit | undefined;
     const setPhase = (phase: DeployPhase, extra: Partial<DeployState> = {}) =>
       writeState(root, {
         id,
@@ -650,10 +647,6 @@ export async function runDeploy(
         prior,
         phase,
         logFile,
-        unitDrift: registration && true,
-        hint:
-          registration &&
-          "Run ./scripts/yaat-service.sh install --no-build from an external shell to update service registration",
         ...extra,
       });
     const clearLegacyTx = () => {
@@ -671,10 +664,7 @@ export async function runDeploy(
     };
     const boot = async (release: string): Promise<ServerIdentity | undefined> => {
       setPointer(root, "current", release);
-      if (registration && release === candidate && force) {
-        await svc.register(registration, false, opts.quiet);
-        registration = undefined;
-      } else await doRestart();
+      await doRestart();
       return (await verify(release, priorBoot)) ?? undefined;
     };
 
@@ -805,7 +795,10 @@ export async function runDeploy(
               () => true,
               () => false,
             ));
-          if (!alreadyOk) priorBoot = (await boot(recoverTarget)) ?? priorBoot;
+          if (!alreadyOk) {
+            if (probe !== null) verifyReg?.();
+            priorBoot = (await boot(recoverTarget)) ?? priorBoot;
+          }
           clearLegacyTx();
           interrupted = false;
           cur = knownGood = recoverTarget;
@@ -918,18 +911,9 @@ export async function runDeploy(
         }
       }
 
-      const builtUnderSeal = sealedByUs;
       if (opts.mode === "deferred" && !sealedByUs) await seal();
-      if (opts.mode !== "rollback" && (force || opts.mode === "deferred"))
-        registration = svc.driftedRegistration(unit);
-      // daemon-reload does not restart the service. Check ownership again after
-      // this potentially slow manager call, before committing the pointer swap.
-      const reloadLinux = registration?.os === "Linux";
-      if (registration && reloadLinux && !stopReason()) {
-        await svc.register(registration, "reload", opts.quiet);
-        registration = undefined;
-      }
-      if (sealedByUs && (builtUnderSeal || reloadLinux) && !stopReason()) await renew();
+      if (opts.mode !== "rollback" && !stopReason()) verifyReg?.();
+      if (sealedByUs && !stopReason()) await renew();
       const abortReason = stopReason();
       if (abortReason) return finishAborted(abortReason);
 
@@ -1041,7 +1025,6 @@ function formatState(state: DeployState | null, root: string, warningCount = 0):
   const footer = [
     state.recoveryRequired && "  Recovery: ./scripts/yaat-service.sh deploy --force",
     state.logFile && `  Log: ${stripLineBreaks(state.logFile)}`,
-    state.hint && `  ${stripLineBreaks(state.hint)}`,
     state.errorDetail && `  Detail: ${stripLineBreaks(state.errorDetail)}`,
     state.error && `  Error: ${stripLineBreaks(state.error.split("\n")[0])}`,
   ].filter((x): x is string => Boolean(x));

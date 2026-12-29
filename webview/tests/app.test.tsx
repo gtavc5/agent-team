@@ -438,6 +438,34 @@ it("does not jump to a local namesake when the quote source is gone", async () =
   expect(screen.getByText("That message is no longer in the history.")).toBeTruthy();
 });
 
+it("continues and appends note results when the palette reports more at offset 50,000", async () => {
+  const sock = boot();
+  const query = "noteworthy";
+  fireEvent.change(openPalette(), { target: { value: query } });
+  await act(() => vi.dynamicImportSettled());
+  advanceTime(150);
+  const notes = (start: number, count: number) =>
+    Array.from({ length: count }, (_, i) => ({
+      kind: "note",
+      projectId: "core",
+      targetId: `design-${start + i}`,
+      workspaceId: session.id,
+      workspaceName: session.name,
+      messageId: "",
+      timestamp: 1,
+      snippet: `${query} design ${start + i}`,
+    }));
+  const response = { type: "search_results", query, files: false };
+  receive(sock, { ...response, hits: notes(1, 20), offset: 50_000, more: true });
+  fireEvent.click(screen.getByRole("option", { name: "Show more" }));
+  expect(sock.frames("search").at(-1)).toMatchObject({ query, palette: true, offset: 50_050 });
+  expect(screen.getByRole("option", { name: "Loading more…" })).toBeTruthy();
+  receive(sock, { ...response, hits: notes(21, 1), offset: 50_050, more: false });
+  expect(screen.getAllByRole("option")).toHaveLength(21);
+  expect(screen.getByRole("option", { name: /design 21/ })).toBeTruthy();
+  expect(screen.queryByRole("option", { name: "Show more" })).toBeNull();
+});
+
 it("matches strong action aliases in All and typo matches only in Actions", async () => {
   const sock = boot();
   openPalette();

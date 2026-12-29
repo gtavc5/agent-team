@@ -15,7 +15,15 @@ import { dependencyPlan } from "./dependencies.ts";
 import { health } from "./health.ts";
 import { pathEntry } from "./paths.ts";
 import { runtime, writePins } from "./runtime.ts";
-import { CommandExit, command, manage, register, showLogs, succeeds, uninstall } from "./unit.ts";
+import {
+  CommandExit,
+  command,
+  installRegistration,
+  manage,
+  showLogs,
+  succeeds,
+  uninstall,
+} from "./unit.ts";
 import { usage } from "./usage.ts";
 import { CliError, emit, errorMessage } from "./values.ts";
 
@@ -81,7 +89,7 @@ async function main(args: string[]) {
             `[dry-run] pin runtime in [runtime] in ${configFile}:\n  node: ${tools.node}\n  npm: ${tools.npm}\n  pi: ${tools.pi}`,
           );
       } else writePins(repo, base, tools, json);
-      await register(u, flag("no-start"), json);
+      await installRegistration(u, flag("no-start"), json);
       return done({ label: u.label, dependencySync });
     }
     case "start":

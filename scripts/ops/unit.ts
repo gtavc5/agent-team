@@ -6,6 +6,7 @@ import {
   openSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
@@ -18,7 +19,7 @@ import {
 } from "../../service/src/storage/layout.ts";
 import { samePathOrId } from "../../service/src/storage/path-identity.ts";
 import { absolutePath, pathEntry } from "./paths.ts";
-import { emit } from "./values.ts";
+import { emit, isRecord } from "./values.ts";
 
 export type Platform = "Linux" | "Darwin";
 export interface Unit {
@@ -146,43 +147,131 @@ export function ensureLog(file: string, root = join(file, ".."), exclusive = fal
 
 const managerTimeout = () => Number(process.env.YAAT_SERVICE_CMD_TIMEOUT_MS) || 30_000;
 
+// Identity is read from direct unit directives, not from comments or stale
+// assignments shadowed by a later directive in the same registration file.
+function systemdWords(value: string): string[] | undefined {
+  const word = /(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|((?:[^\s'"\\]|\\.)+))(?=\s|$)\s*/y;
+  const words: string[] = [];
+  while (word.lastIndex < value.length) {
+    const match = word.exec(value);
+    if (!match) return;
+    const escapes: Record<string, string> = {
+      a: "\x07",
+      b: "\b",
+      f: "\f",
+      n: "\n",
+      r: "\r",
+      t: "\t",
+      v: "\v",
+      s: " ",
+      '"': '"',
+      "'": "'",
+      "\\": "\\",
+    };
+    const text = (match[1] ?? match[2] ?? match[3]).replace(
+      /\\(x[\da-fA-F]{2}|u[\da-fA-F]{4}|U[\da-fA-F]{8}|[0-7]{3}|.)/g,
+      (_, code: string) => {
+        if (code.length === 1) return escapes[code] ?? "\0";
+        const numeric = /[xuU]/.test(code[0]) ? parseInt(code.slice(1), 16) : parseInt(code, 8);
+        return numeric <= 0x10ffff ? String.fromCodePoint(numeric) : "\0";
+      },
+    );
+    if (text.includes("\0")) return;
+    words.push(text);
+  }
+  return words;
+}
+
+function literalSystemdValue(value: string | undefined): string | undefined {
+  if (value === undefined || value.replaceAll("%%", "").includes("%")) return;
+  return value.replaceAll("%%", "%");
+}
+
+function linuxRegistration(file: string) {
+  const env = new Map<string, string>();
+  const starts: string[][] = [];
+  const unset: string[] = [];
+  let inService = false;
+  const text = readFileSync(file, "utf8")
+    .replace(/^[\t ]*[#;][^\r\n]*(?:\r?\n|$)/gm, "")
+    .replace(/\\\r?\n/g, " ");
+  for (const line of text.split(/\r?\n/).map((line) => line.trim())) {
+    if (line.startsWith("[")) inService = line === "[Service]";
+    if (!inService) continue;
+    const match = /^(Environment|ExecStart|UnsetEnvironment)\s*=\s*(.*)$/.exec(line);
+    if (!match) continue;
+    const [, key, value] = match;
+    const words = systemdWords(value);
+    if (!words) return;
+    if (key === "ExecStart") {
+      if (words.length) starts.push(words);
+      else starts.length = 0;
+    } else if (key === "UnsetEnvironment") {
+      if (words.length) unset.push(...words);
+      else unset.length = 0;
+    } else if (words.length) {
+      for (const word of words) {
+        const eq = word.indexOf("=");
+        if (eq > 0) env.set(word.slice(0, eq), word.slice(eq + 1));
+      }
+    } else env.clear();
+  }
+  for (const entry of unset) {
+    const eq = entry.indexOf("=");
+    if (eq === -1) env.delete(entry);
+    else if (env.get(entry.slice(0, eq)) === entry.slice(eq + 1)) env.delete(entry.slice(0, eq));
+  }
+  const args = starts.length === 1 && !starts[0]?.includes(";") ? starts[0] : undefined;
+  const program = args?.[0]?.replace(/^[-:+!]+/, "");
+  const script = args?.[1];
+  return {
+    launcher: literalSystemdValue(
+      program === "/bin/bash" ? (script?.includes("$") ? undefined : script) : program,
+    ),
+    label: literalSystemdValue(env.get("YAAT_SERVICE_LABEL")),
+    baseDir: literalSystemdValue(env.get("AGENT_TEAM_BASE_DIR")),
+    port: literalSystemdValue(env.get("AGENT_TEAM_PORT")),
+  };
+}
+
+function launchdRegistration(file: string) {
+  const result = spawnSync("/usr/bin/plutil", ["-convert", "json", "-o", "-", "--", file], {
+    encoding: "utf8",
+    timeout: managerTimeout(),
+  });
+  if (result.error) throw result.error;
+  if (result.status !== 0) return;
+  const plist: unknown = JSON.parse(result.stdout);
+  if (!isRecord(plist) || !isRecord(plist.EnvironmentVariables)) return;
+  const args: unknown[] = Array.isArray(plist.ProgramArguments) ? plist.ProgramArguments : [];
+  const program = plist.Program ?? args[0];
+  return {
+    launcher: program === "/bin/bash" ? args[1] : program,
+    label: plist.Label,
+    baseDir: plist.EnvironmentVariables.AGENT_TEAM_BASE_DIR,
+    port: plist.EnvironmentVariables.AGENT_TEAM_PORT,
+  };
+}
+
 export function assertRegisteredTarget(u: Unit): void {
   const isMac = u.os === "Darwin";
   const file = isMac ? plistPath(u) : unitPath(u);
-  if (!existsSync(file))
+  const stat = statSync(file, { throwIfNoEntry: false });
+  if (!stat)
     throw new Error(
       `Service registration not found at ${file} (run 'scripts/yaat-service.sh install' first)`,
     );
-  const raw = readFileSync(file, "utf8");
-  const launcher = join(u.repo, "scripts/start-server.sh");
-  // Match existing launchd entries by filesystem spelling without folding the
-  // label, port, XML keys, or unrelated environment variables.
-  const text = isMac
-    ? raw
-        .replace(/>\s+</g, "><")
-        .replace(/<string>([^<]*)<\/string>/g, (tag: string, value: string) => {
-          if (!value.startsWith("/")) return tag;
-          const decoded = value
-            .replaceAll("&lt;", "<")
-            .replaceAll("&gt;", ">")
-            .replaceAll("&quot;", '"')
-            .replaceAll("&apos;", "'")
-            .replaceAll("&amp;", "&");
-          for (const expected of [launcher, u.instance.root]) {
-            if (samePathOrId(expected, decoded)) return xmlString(expected);
-          }
-          return tag;
-        })
-    : raw;
-  const kv = (k: string, v: string) =>
-    isMac ? `<key>${k}</key>${xmlString(v)}` : `Environment=${systemdQuote(`${k}=${v}`)}`;
-  const expected = [
-    isMac ? xmlString(launcher) : `ExecStart=${systemdQuote(launcher)}`,
-    isMac ? kv("Label", u.label) : kv("YAAT_SERVICE_LABEL", u.label),
-    kv("AGENT_TEAM_BASE_DIR", u.instance.root),
-    kv("AGENT_TEAM_PORT", u.port),
-  ];
-  if (expected.some((needle) => !text.includes(needle)))
+  if (!stat.isFile()) throw new Error(`Expected a regular service file at ${file}`);
+  const registration = isMac ? launchdRegistration(file) : linuxRegistration(file);
+  if (
+    !registration ||
+    registration.label !== u.label ||
+    registration.port !== u.port ||
+    typeof registration.launcher !== "string" ||
+    !samePathOrId(join(u.repo, "scripts/start-server.sh"), registration.launcher) ||
+    typeof registration.baseDir !== "string" ||
+    !samePathOrId(u.instance.root, registration.baseDir)
+  )
     throw new Error(`Service registration at ${file} does not match this checkout and instance`);
 }
 
@@ -295,29 +384,11 @@ ${plistLogs(...(logs(u) as [string, string]))}`,
     : renderLinuxUnit(u);
 }
 
-// Deploy refreshes the template, never the operator's installed network binding.
-export function driftedRegistration(u: Unit): Unit | undefined {
-  const file = u.os === "Darwin" ? plistPath(u) : unitPath(u);
-  const stat = pathEntry(file);
-  if (!stat) return;
-  if (!stat.isFile()) throw new Error(`Expected a regular service file at ${file}`);
-  assertRegisteredTarget(u);
-  const raw = readFileSync(file, "utf8");
-  const host =
-    u.os === "Darwin"
-      ? raw.match(/<key>AGENT_TEAM_HOST<\/key>\s*<string>([^<]*)<\/string>/)?.[1]
-      : raw.match(/^Environment="AGENT_TEAM_HOST=([^"]*)"$/m)?.[1]?.replaceAll("%%", "%");
-  if (!host || /[&"\\]/.test(host)) throw new Error(`Cannot preserve installed host in ${file}`);
-  const installed = { ...u, host };
-  return raw === renderRegistration(installed) ? undefined : installed;
-}
-
-export async function register(u: Unit, noStart: boolean | "reload", quiet = false): Promise<void> {
+export async function installRegistration(u: Unit, noStart: boolean, quiet = false): Promise<void> {
   const isMac = u.os === "Darwin";
   const dir = isMac ? u.plistDir : u.unitDir;
   const file = isMac ? plistPath(u) : unitPath(u);
   const content = renderRegistration(u);
-  const prior = noStart === "reload" ? readFileSync(file) : undefined;
   if (u.dryRun) {
     if (!quiet) console.log(`[dry-run] mkdir -p ${shellQuote(dir)} && write ${file}`);
   } else {
@@ -333,7 +404,7 @@ export async function register(u: Unit, noStart: boolean | "reload", quiet = fal
       });
     if (!quiet) console.log(`Wrote ${file}`);
   }
-  if (noStart === true) return;
+  if (noStart) return;
   const opts: SpawnSyncOptions = quiet ? { stdio: "ignore" } : {};
   if (isMac) {
     await unloadLaunchd(u, quiet);
@@ -341,16 +412,10 @@ export async function register(u: Unit, noStart: boolean | "reload", quiet = fal
     else await bootstrapLaunchd(u, file);
   } else {
     const defaultDir = absolutePath(join(homedir(), ".config/systemd/user"));
-    try {
-      command(u.systemctl, ["--user", "daemon-reload"], u.dryRun, {
-        ...opts,
-        timeout: managerTimeout(),
-      });
-    } catch (error) {
-      if (prior) writeFileSync(file, prior);
-      throw error;
-    }
-    if (prior) return;
+    command(u.systemctl, ["--user", "daemon-reload"], u.dryRun, {
+      ...opts,
+      timeout: managerTimeout(),
+    });
     command(
       u.systemctl,
       ["--user", "enable", "--now", u.unitDir === defaultDir ? serviceName(u) : file],

@@ -12,6 +12,7 @@ import {
 } from "../workspace/summary";
 import { readTracePage } from "../../../shared/subagent-trace";
 import {
+  SEARCH_NOTES_PAGE_SIZE,
   SEARCH_PAGE_SIZE,
   type ClientWsMessage,
   type MessageDoneFrame,
@@ -387,9 +388,15 @@ export class TranscriptWire {
         author = { agentIds: [...(exact.size > 0 ? exact : prefix)] };
       }
     }
+    // The palette advances by a history page; notes contribute a smaller page
+    // of their own without advancing the search by the number of visible rows.
+    const noteOffset = Math.floor(offset / SEARCH_PAGE_SIZE) * SEARCH_NOTES_PAGE_SIZE;
     const notes =
-      manager && scope && !author && offset === 0
-        ? noteHits(manager, scope, state.abort.signal).catch(() => [])
+      manager && scope?.projects.some((p) => p.leadWorkspaceId) && !author
+        ? noteHits(manager, scope, state.abort.signal, noteOffset).catch(() => ({
+            hits: [],
+            more: false,
+          }))
         : undefined;
     void sidebarHitsPage(this.residency.searchIndex, effectiveQuery, sessions, SEARCH_PAGE_SIZE, {
       palette,
@@ -404,15 +411,20 @@ export class TranscriptWire {
       })
       .then(async ({ hits, more }) => {
         if (state.seq !== seq) return;
-        if (!notes || hits.length) reply({ type: "search_results", query, hits, more, ...meta });
-        if (!notes) return;
-        const noteResults = await notes;
-        if ((noteResults.length || !hits.length) && state.seq === seq)
+        if (!notes) {
+          reply({ type: "search_results", query, hits, more, ...meta });
+          return;
+        }
+        // The initial history results may render early, but the palette cannot
+        // advance until both sources have contributed to the page.
+        if (offset === 0 && hits.length) reply({ type: "search_results", query, hits, ...meta });
+        const notePage = await notes;
+        if (state.seq === seq)
           reply({
             type: "search_results",
             query,
-            hits: [...hits, ...noteResults],
-            more,
+            hits: [...hits, ...notePage.hits],
+            more: more || notePage.more,
             ...meta,
           });
       })

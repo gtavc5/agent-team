@@ -10,7 +10,7 @@ import "./verification.css";
 
 // Only the origin is shared. Keep paths, queries and bootstrap capabilities out
 // of persisted settings; the routing cookie belongs to the preview listener.
-const LEASE = "verification.origin";
+const LAST_TARGET = "verification.origin";
 
 type Request = { url: string; tab: boolean };
 
@@ -121,16 +121,17 @@ export function VerificationPanel({
 }
 
 function Preview({ link }: { link?: { url: string } }) {
-  const [address, setAddress] = useState(() => link?.url ?? readSetting(LEASE) ?? "");
+  const [address, setAddress] = useState(() => link?.url ?? readSetting(LAST_TARGET) ?? "");
   const [frame, setFrame] = useState<string>();
   const [notice, setNotice] = useState("");
   const [canOpenInTab, setCanOpenInTab] = useState(false);
   const [replace, setReplace] = useState<{ from: string; request: Request }>();
   const current = useRef<AbortController | null>(null);
+  const sharedLease = useRef<string | undefined>(undefined);
 
   useEffect(() => {
     const changed = (event: StorageEvent) => {
-      if (event.key !== LEASE) return;
+      if (event.key !== sharedLease.current) return;
       current.current?.abort();
       setReplace(undefined);
       setFrame(undefined);
@@ -157,8 +158,6 @@ function Preview({ link }: { link?: { url: string } }) {
     const target = URL.parse(/^https?:\/\//i.test(raw) ? raw : `http://${raw}`);
     if (!target || target.username || target.password)
       return setNotice("Enter a local HTTP or HTTPS address without credentials.");
-    const from = readSetting(LEASE);
-    if (from && from !== target.origin && confirmed !== from) return setReplace({ from, request });
     // Reserve the tab during the user's gesture, not after the network round trip.
     const tab = request.tab ? window.open("about:blank", "_blank") : null;
     if (request.tab && !tab) return setNotice("Allow pop-ups to open a new tab.");
@@ -173,7 +172,7 @@ function Preview({ link }: { link?: { url: string } }) {
         body: JSON.stringify({ url: target.href }),
         signal: controller.signal,
       });
-      const body = (await response.json()) as { url?: string; error?: string };
+      const body = (await response.json()) as { url?: string; error?: string; shared?: boolean };
       if (controller.signal.aborted) return;
       if (!response.ok || !body.url) throw new Error(body.error ?? "Preview unavailable");
       const preview = new URL(body.url);
@@ -193,9 +192,17 @@ function Preview({ link }: { link?: { url: string } }) {
           return;
         }
       }
-      writeSetting(LEASE, target.origin);
+      const lease = body.shared ? `verification.shared:${preview.origin}` : undefined;
+      const from = lease && readSetting(lease);
+      if (from && from !== target.origin && confirmed !== from) {
+        tab?.close();
+        return setReplace({ from, request });
+      }
+      sharedLease.current = lease;
+      if (lease) writeSetting(lease, target.origin);
+      writeSetting(LAST_TARGET, target.origin);
       if (tab) {
-        if (from !== target.origin) setFrame(undefined);
+        if (lease && from !== target.origin) setFrame(undefined);
         tab.location.replace(preview.href);
       } else setFrame(preview.href);
     } catch (error) {
@@ -254,7 +261,7 @@ function Preview({ link }: { link?: { url: string } }) {
       </form>
       {replace ? (
         <div className="verification-hint" role="status">
-          Replace {replace.from} across this browser? Only one service can be previewed at a time.{" "}
+          Replace {replace.from} on the shared preview origin across this browser?{" "}
           <button className="btn-inline" onClick={() => void open(replace.request, replace.from)}>
             Replace
           </button>

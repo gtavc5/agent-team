@@ -63,7 +63,7 @@ Internal ACP home layout, tool-folding rules, and proxy behavior live in [docs/A
 
 ### Troubleshooting macOS: Apple Silicon E-core throttling / stale plist
 
-**Symptoms:** only Efficiency cores busy while Performance cores sit idle, slow builds/tests, or `deploy-status` reports `unitDrift`.
+**Symptoms:** only Efficiency cores busy while Performance cores sit idle, slow builds or tests.
 
 **Check (read-only):**
 
@@ -95,6 +95,8 @@ Pass custom `--host`, `--port`, `--base-dir`, or `--label` flags if your install
 - **Keep running after SSH logout:** run `loginctl enable-linger "$USER"` once.
 
 ## Updating & self-deployment
+
+Deployments preserve your installed systemd unit or launchd plist, including symlinks and local settings. Use `install` only when you intend to write the current template; it replaces local edits, including in a linked file.
 
 YAAT keeps strictly two release generations on disk (`current` and `previous` under `.yaat/releases/`), syncs `node_modules` automatically when `package-lock.json` changes, and prunes older generations after each deploy or rollback. Deploy logs are saved under `~/.yaat/logs/deploy/<id>.log`.
 

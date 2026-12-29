@@ -128,19 +128,26 @@ function TrendChart({
     ro.observe(el);
     return () => ro.disconnect();
   }, [valid]);
-  const byStart = new Map(data.trend.map((row) => [Date.parse(row.day), row]));
-  // Densify hourly detail into readable display bars; raw window validation above stays hourly.
+  // Group sparse UTC buckets before filling display gaps so large empty ranges stay cheap.
   const groupSize = Math.max(
     granularity === "hour" && bucketCount > 48 ? (mobile ? 6 : 4) : 1,
     granularity === "hour" && mobile && bucketCount > 12 ? 2 : 1,
     granularity === "day" && mobile && bucketCount > 45 ? 7 : 1,
+    granularity === "day" ? Math.ceil(bucketCount / 90) : 1,
   );
   const rawCount = valid ? bucketCount : 0;
+  const groups = new Map<number, TrendRow[]>();
+  for (const row of data.trend) {
+    const index = (Date.parse(row.day) - first) / step;
+    if (!(index >= 0 && index < rawCount && Number.isInteger(index))) continue;
+    const group = Math.floor(index / groupSize);
+    const present = groups.get(group);
+    if (present) present.push(row);
+    else groups.set(group, [row]);
+  }
   const displayRows = Array.from({ length: Math.ceil(rawCount / groupSize) }, (_, gi) => {
-    const present = Array.from({ length: groupSize }, (_, j) =>
-      byStart.get(first + (gi * groupSize + j) * step),
-    ).filter((r): r is TrendRow => r !== undefined);
-    if (!present.length) return undefined;
+    const present = groups.get(gi);
+    if (!present) return undefined;
     const models = new Map<string | null, number>();
     for (const { model, tokens } of present.flatMap((r) => r.models))
       models.set(model, (models.get(model) ?? 0) + tokens);
@@ -304,7 +311,15 @@ function TrendChart({
     );
     return () => (cancelAnimationFrame(frame1), cancelAnimationFrame(frame2));
   }, [bucketKey, reduced, W]);
-  const subText = `${groupSize === 7 ? "UTC week" : groupSize > 1 && granularity === "hour" ? `UTC ${groupSize}h · hourly` : `UTC ${granularity}`}${channelLabel ? ` · ${channelLabel}` : ""}`;
+  const interval =
+    groupSize === 1
+      ? granularity
+      : granularity === "hour"
+        ? `${groupSize}h · hourly`
+        : groupSize === 7
+          ? "week"
+          : `${groupSize} days`;
+  const subText = `UTC ${interval}${channelLabel ? ` · ${channelLabel}` : ""}`;
   const spotTokens = presentRows.reduce((sum, row) => sum + (spotSeries?.tokens(row) ?? 0), 0);
   const totalPresent = presentRows.reduce((s, r) => s + totalTokens(r), 0);
   const descText = `${new Date(since).toISOString()} to ${new Date(until).toISOString()} (end exclusive). ${bucketCount} UTC ${granularity} buckets. ${peak > 0 ? `Peak ${count.format(peak)} tokens.` : "No dated tokens returned."} Cache read share uses the right axis, ${floor}% to 100%. Gaps have no prompt tokens.`;

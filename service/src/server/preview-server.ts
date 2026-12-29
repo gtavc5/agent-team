@@ -47,7 +47,7 @@ function onHost(address: string): boolean {
   return contains(local, address);
 }
 
-const reserved = /^(?:agent_team_session|__yaat_preview)\s*=/i;
+const reserved = /^(?:agent_team_session\s*=|__yaat_(?:preview|app))/i;
 const hopHeaders = new Set([
   "connection",
   "keep-alive",
@@ -58,15 +58,8 @@ const hopHeaders = new Set([
   "host",
   "origin",
   "referer",
-  "authorization",
-  "www-authenticate",
-  "authentication-info",
   "forwarded",
   "x-real-ip",
-  "x-api-key",
-  "x-auth-token",
-  "x-access-token",
-  "x-authorization",
   "x-original-url",
   "x-rewrite-url",
   "cookie",
@@ -99,13 +92,40 @@ function safeHeaders(input: http.IncomingHttpHeaders): http.OutgoingHttpHeaders 
   return headers;
 }
 
-function appCookies(response: http.IncomingMessage): string[] {
-  return (response.headers["set-cookie"] ?? []).filter(
-    (cookie) =>
-      /^[!#$%&'*+.^_`|~0-9A-Za-z-]+=/.test(cookie) &&
-      !reserved.test(cookie) &&
-      !/;\s*domain\s*=/i.test(cookie),
-  );
+const sessionSeconds = 12 * 3600;
+
+// Ports isolate Web Storage, not cookies. Scope server cookies to the preview
+// session and keep them out of other apps' document.cookie on the same host.
+function appCookies(response: http.IncomingMessage, prefix: string): string[] {
+  return (response.headers["set-cookie"] ?? [])
+    .filter(
+      (cookie) =>
+        /^[!#$%&'*+.^_`|~0-9A-Za-z-]+=/.test(cookie) &&
+        !reserved.test(cookie) &&
+        !/;\s*domain\s*=/i.test(cookie),
+    )
+    .map((cookie) => {
+      // Persistent cookies under a random prefix become unreachable after expiry.
+      // Preserve shorter lifetimes and deletions, including Max-Age precedence.
+      const until = Date.now() + sessionSeconds * 1000;
+      const scoped = cookie
+        .replace(/;\s*max-age\s*=\s*(\d+)\s*(?=;|$)/gi, (raw, seconds) =>
+          Number(seconds) > sessionSeconds ? `; Max-Age=${sessionSeconds}` : raw,
+        )
+        .replace(/;\s*expires\s*=([^;]*)/gi, (raw, date: string) =>
+          Date.parse(date) > until ? `; Expires=${new Date(until).toUTCString()}` : raw,
+        );
+      return prefix + scoped + (/;\s*httponly(?:;|$)/i.test(cookie) ? "" : "; HttpOnly");
+    });
+}
+
+function redirect(raw: string, path: string, target: URL): string | undefined {
+  if (/^[/\\]{2}/.test(raw.trim())) return;
+  const location = URL.parse(raw, new URL(path, target));
+  if (!location || !["http:", "https:"].includes(location.protocol)) return;
+  if (location.origin === target.origin)
+    return location.pathname.startsWith("//") ? undefined : pathOf(location);
+  if (/^https?:\/\//i.test(raw)) return location.href;
 }
 
 function pathOf(url: URL): string {
@@ -117,61 +137,21 @@ function token(): string {
 }
 
 export class PreviewServer {
-  private readonly server = http.createServer((req, res) => this.handle(req, res));
-  private readonly grants = new Map<string, Target>();
-  private readonly sessions = new Map<
-    string,
-    Target & { clients: Set<Duplex | http.ServerResponse>; timer: NodeJS.Timeout }
-  >();
-  private readonly connections = new Set<Duplex>();
-  private starting?: Promise<number>;
+  private readonly listeners = new Map<string, PreviewListener>();
   private closed = false;
 
-  constructor(private readonly options: PreviewOptions) {
-    this.server.on("connection", (socket) => {
-      this.connections.add(socket);
-      socket.once("close", () => this.connections.delete(socket));
-    });
-    this.server.on("upgrade", (req, socket, head) => {
-      socket.on("error", () => socket.destroy());
-      this.handle(req, socket, head);
-    });
-  }
-
-  private listen(): Promise<number> {
-    return (this.starting ??= new Promise<number>((resolve, reject) => {
-      this.server.once("error", reject);
-      this.server.listen(this.options.port, this.options.host, () => {
-        this.server.off("error", reject);
-        resolve((this.server.address() as AddressInfo).port);
-      });
-    }).catch((error) => {
-      this.starting = undefined;
-      throw error;
-    }));
-  }
-
-  private revoke(key: string): void {
-    const session = this.sessions.get(key);
-    if (!session) return;
-    clearTimeout(session.timer);
-    this.sessions.delete(key);
-    for (const client of session.clients) client.destroy();
-  }
+  constructor(private readonly options: PreviewOptions) {}
 
   async close(): Promise<void> {
     this.closed = true;
-    for (const key of this.sessions.keys()) this.revoke(key);
-    this.grants.clear();
-    await this.starting?.catch(() => undefined);
-    for (const socket of this.connections) socket.destroy();
-    await new Promise<void>((resolve) => this.server.close(() => resolve()));
+    await Promise.all([...this.listeners.values()].map((listener) => listener.close()));
+    this.listeners.clear();
   }
 
   private blocked(port: number, addresses: LookupAddress[]): boolean {
-    const listener = this.server.address() as AddressInfo | null;
     return (
-      (port === listener?.port || this.options.internalPort(port)) &&
+      (this.options.internalPort(port) ||
+        [...this.listeners.values()].some((l) => l.port === port)) &&
       addresses.some(({ address }) => onHost(address))
     );
   }
@@ -203,13 +183,25 @@ export class PreviewServer {
       return json(res, 403, { error: "Preview requires a loopback, LAN or Tailscale address" });
     }
     if (this.closed) return json(res, 503, { error: "Preview unavailable" });
-    const listenerPort = await this.listen().catch(() => null);
-    if (this.closed || !listenerPort)
-      return json(res, 503, { error: "Cannot start preview listener" });
-    if (this.blocked(port, addresses))
-      return json(res, 403, { error: "Cannot preview an internal service" });
     const scheme = req.headers["x-forwarded-proto"] === "https" ? "https" : "http";
     const main = URL.parse(req.headers.origin ?? `${scheme}://${req.headers.host}`);
+    const shared = !!this.options.previewOrigin;
+    const key = this.options.previewOrigin ?? url.origin;
+    if (this.blocked(port, addresses))
+      return json(res, 403, { error: "Cannot preview an internal service" });
+    let listener = this.listeners.get(key);
+    if (!listener) {
+      listener = new PreviewListener(
+        this.options.host,
+        this.listeners.size ? 0 : this.options.port,
+        (p, addrs) => this.blocked(p, addrs),
+        () => this.listeners.delete(key),
+      );
+      this.listeners.set(key, listener);
+    }
+    const listenerPort = await listener.ready.catch(() => null);
+    if (this.closed || !listenerPort)
+      return json(res, 503, { error: "Cannot start preview listener" });
     const preview = URL.parse(
       this.options.previewOrigin ?? `http://${main?.hostname}:${listenerPort}`,
     );
@@ -220,11 +212,13 @@ export class PreviewServer {
       preview.href !== `${preview.origin}/` ||
       preview.origin === main.origin
     ) {
+      listener.releaseIfIdle();
       return json(res, 400, {
         error: "Configure a separate preview_origin",
       });
     }
     if (
+      this.blocked(port, addresses) ||
       url.origin === main.origin ||
       url.origin === preview.origin ||
       (addresses.some(({ address }) => onHost(address)) &&
@@ -232,12 +226,95 @@ export class PreviewServer {
           (origin) => Number(origin.port || (origin.protocol === "https:" ? 443 : 80)) === port,
         ))
     ) {
+      listener.releaseIfIdle();
       return json(res, 403, { error: "Cannot preview an internal service" });
     }
-    const grant = token();
-    this.grants.set(grant, { url, hostname, addresses, port, preview });
-    setTimeout(() => this.grants.delete(grant), 30_000).unref();
-    json(res, 200, { url: `${preview.origin}/__yaat_open?grant=${grant}` });
+    const grant = listener.grant({ url, hostname, addresses, port, preview });
+    json(res, 200, { shared, url: `${preview.origin}/__yaat_open?grant=${grant}` });
+  }
+}
+
+class PreviewListener {
+  private readonly server = http.createServer((req, res) => this.handle(req, res));
+  private readonly grants = new Map<string, Target & { timer: NodeJS.Timeout }>();
+  private readonly sessions = new Map<
+    string,
+    Target & {
+      prefix: string;
+      clients: Set<Duplex | http.ServerResponse>;
+      timer: NodeJS.Timeout;
+    }
+  >();
+  private readonly connections = new Set<Duplex>();
+  readonly ready: Promise<number>;
+  private closed = false;
+
+  constructor(
+    host: string,
+    port: number,
+    private readonly blocked: (port: number, addresses: LookupAddress[]) => boolean,
+    private readonly remove: () => void,
+  ) {
+    this.server.on("connection", (socket) => {
+      this.connections.add(socket);
+      socket.once("close", () => this.connections.delete(socket));
+    });
+    this.server.on("upgrade", (req, socket, head) => {
+      socket.on("error", () => socket.destroy());
+      this.handle(req, socket, head);
+    });
+    this.ready = new Promise<number>((resolve, reject) => {
+      this.server.once("error", reject);
+      this.server.listen(port, host, () => {
+        this.server.off("error", reject);
+        resolve(this.port!);
+      });
+    }).catch((error) => {
+      remove();
+      throw error;
+    });
+  }
+
+  get port() {
+    return (this.server.address() as AddressInfo | null)?.port;
+  }
+
+  grant(target: Target): string {
+    const key = token();
+    const timer = setTimeout(() => {
+      this.grants.delete(key);
+      this.releaseIfIdle();
+    }, 30_000).unref();
+    this.grants.set(key, { ...target, timer });
+    return key;
+  }
+
+  releaseIfIdle(): void {
+    // Let other open requests awaiting the same listen() publish their grants.
+    queueMicrotask(() => {
+      if (!this.sessions.size && !this.grants.size && !this.closed) {
+        this.remove();
+        void this.close();
+      }
+    });
+  }
+
+  private revoke(key: string): void {
+    const session = this.sessions.get(key);
+    if (!session) return;
+    clearTimeout(session.timer);
+    this.sessions.delete(key);
+    for (const client of session.clients) client.destroy();
+  }
+
+  async close(): Promise<void> {
+    this.closed = true;
+    for (const key of this.sessions.keys()) this.revoke(key);
+    for (const grant of this.grants.values()) clearTimeout(grant.timer);
+    this.grants.clear();
+    await this.ready.catch(() => undefined);
+    for (const socket of this.connections) socket.destroy();
+    await new Promise<void>((resolve) => this.server.close(() => resolve()));
   }
 
   private handle(
@@ -254,14 +331,15 @@ export class PreviewServer {
     if (!/^\/(?![\\/])/.test(path) || req.headers["service-worker"] !== undefined || this.closed)
       return deny();
     const cookies = req.headers.cookie?.split(";").map((s) => s.trim()) ?? [];
-    const key =
-      cookies.find((s) => s.startsWith("__yaat_preview="))?.slice("__yaat_preview=".length) ?? "";
+    const route = `__yaat_preview_${this.port}=`;
+    const key = cookies.find((s) => s.startsWith(route))?.slice(route.length) ?? "";
     const session = this.sessions.get(key);
     if (path.split("?", 1)[0] === "/__yaat_open") {
       const grant = new URL(path, "http://localhost").searchParams.get("grant") ?? "";
       const target = this.grants.get(grant);
       if (!res || req.method !== "GET" || !target || target.preview.host !== req.headers.host)
         return deny();
+      clearTimeout(target.timer);
       this.grants.delete(grant);
       // A second view of the same service must not drop the first view's HMR socket.
       const same =
@@ -272,13 +350,17 @@ export class PreviewServer {
       if (same) clearTimeout(session.timer);
       this.sessions.set(id, {
         ...target,
+        prefix: same ? session.prefix : `__yaat_app_${token()}_`,
         clients: same ? session.clients : new Set(),
-        timer: setTimeout(() => this.revoke(id), 12 * 3600_000).unref(),
+        timer: setTimeout(() => {
+          this.revoke(id);
+          this.releaseIfIdle();
+        }, sessionSeconds * 1000).unref(),
       });
       const secure = target.preview.protocol === "https:" ? "; Secure" : "";
       res
         .writeHead(302, {
-          "set-cookie": `__yaat_preview=${id}; Path=/; HttpOnly; SameSite=Lax${secure}`,
+          "set-cookie": `${route}${id}; Path=/; HttpOnly; SameSite=Lax${secure}`,
           "cache-control": "no-store",
           "referrer-policy": "no-referrer",
           location: pathOf(target.url),
@@ -299,7 +381,10 @@ export class PreviewServer {
     const headers = safeHeaders(req.headers);
     headers.host = url.host;
     if (req.headers.origin || !res) headers.origin = url.origin;
-    const cookie = cookies.filter((s) => !reserved.test(s)).join("; ");
+    const cookie = cookies
+      .filter((s) => s.startsWith(session.prefix))
+      .map((s) => s.slice(session.prefix.length))
+      .join("; ");
     if (cookie) headers.cookie = cookie;
     if (!res) {
       headers.connection = "Upgrade";
@@ -338,11 +423,9 @@ export class PreviewServer {
       }
       const output = safeHeaders(reply.headers);
       output["cache-control"] = "no-store";
-      output["set-cookie"] = appCookies(reply);
-      const location =
-        reply.headers.location && URL.parse(reply.headers.location, new URL(path, url));
-      if (location && location.origin === url.origin && !location.pathname.startsWith("//"))
-        output.location = pathOf(location);
+      output["set-cookie"] = appCookies(reply, session.prefix);
+      const location = reply.headers.location && redirect(reply.headers.location, path, url);
+      if (location) output.location = location;
       reply.on("error", () => res.destroy());
       res.writeHead(reply.statusCode, output);
       reply.pipe(res);
@@ -351,12 +434,17 @@ export class PreviewServer {
       req.pipe(upstream);
       return;
     }
-    forwardUpgrade(upstream, client, head);
+    forwardUpgrade(upstream, client, session.prefix, head);
     upstream.end();
   }
 }
 
-function forwardUpgrade(upstream: http.ClientRequest, client: Duplex, head?: Buffer): void {
+function forwardUpgrade(
+  upstream: http.ClientRequest,
+  client: Duplex,
+  prefix: string,
+  head?: Buffer,
+): void {
   upstream.on("upgrade", (reply, remote, extra) => {
     if (
       client.destroyed ||
@@ -379,7 +467,7 @@ function forwardUpgrade(upstream: http.ClientRequest, client: Duplex, head?: Buf
       const value = reply.headers[name];
       if (typeof value === "string") lines.push(`${name}: ${value}`);
     }
-    for (const cookie of appCookies(reply)) lines.push(`Set-Cookie: ${cookie}`);
+    for (const cookie of appCookies(reply, prefix)) lines.push(`Set-Cookie: ${cookie}`);
     client.write(lines.join("\r\n") + "\r\n\r\n", "latin1");
     if (extra.length) client.write(extra);
     if (head?.length) remote.write(head);
